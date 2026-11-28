@@ -278,9 +278,48 @@ _SEX_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 _STAGE_NUM_RE = re.compile(r"\b(?:stage\s*)?(iv|iii|ii|i|0|4|3|2|1)[a-c]?\b", re.I)
 _ROMAN_STAGE = {"0": 0.0, "i": 1.0, "1": 1.0, "ii": 2.0, "2": 2.0, "iii": 3.0, "3": 3.0, "iv": 4.0, "4": 4.0}
+_T_CAT_RE = re.compile(r"\b[cpyr]*t([0-4])\b|\b[cpyr]*t([0-4])[a-d]\b", re.I)
+_N_CAT_RE = re.compile(r"\b[cpyr]*n([0-3])\b|\b[cpyr]*n([0-3])[a-c]\b", re.I)
+_M_CAT_RE = re.compile(r"\b[cpyr]*m(1)[a-c]?\b", re.I)
 _HIGH_GRADE_RE = re.compile(r"\b(high[\s-]*grade|poorly differentiated|grade\s*[34]|grade\s*iii|grade\s*iv|undifferentiated)\b", re.I)
+_TOX_GRADE_RE = re.compile(r"\b(?:grade|gr\.?)\s*([1-5])\b", re.I)
 _BIO_CLEAN_RE = re.compile(r"[^A-Z0-9+-]+")
 _EVENT_TYPES_ORDER = ("clinical_note", "imaging_report", "pathology_report", "ngs_report")
+
+_TOXICITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("tox_fatigue", re.compile(r"\b(fatigue|asthenia|malaise|lethargy)\b", re.I)),
+    ("tox_nausea_vomiting", re.compile(r"\b(nausea|vomit|emesis)\b", re.I)),
+    ("tox_neutropenia", re.compile(r"\b(neutropeni|agranulocyt|anc\b|leukopeni)", re.I)),
+    ("tox_neuropathy", re.compile(r"\b(neuropath|paresthesi|numbness|tingling)\b", re.I)),
+    ("tox_diarrhea", re.compile(r"\b(diarrhea|colitis)\b", re.I)),
+    ("tox_thrombocytopenia", re.compile(r"\b(thrombocytopeni|low platelet)", re.I)),
+    ("tox_anemia", re.compile(r"\b(anemi|low hemoglobin)\b", re.I)),
+    ("tox_rash_dermatitis", re.compile(r"\b(rash|dermatit|prurit|skin toxic|hand[\s-]*foot|palmar[\s-]*plantar)", re.I)),
+    ("tox_mucositis_stomatitis", re.compile(r"\b(mucositi|stomatiti|oral ulcer|esophagiti)", re.I)),
+    ("tox_hepatotoxicity", re.compile(r"\b(hepatotox|transaminit|hepatiti|elevated\s+(?:ast|alt|liver|bilirubin))", re.I)),
+    ("tox_nephrotoxicity", re.compile(r"\b(nephrotox|acute kidney|renal\s+(?:impair|insuff|fail|injur)|elevated creatinine)", re.I)),
+    ("tox_pneumonitis", re.compile(r"\b(pneumoniti|interstitial lung|pulmonary toxic)", re.I)),
+    ("tox_thyroid_endocrine", re.compile(r"\b(hypothyroid|hyperthyroid|thyroiditi|adrenal insuff|hypophysiti|endocrin)", re.I)),
+    ("tox_cardiotoxicity", re.compile(r"\b(cardiotox|myocarditi|heart failure|lvef|qtc|arrhythmi|hypertension)", re.I)),
+    ("tox_infection_febrile", re.compile(r"\b(febrile|sepsis|infection|pneumonia|bacteremi|fever)", re.I)),
+    ("tox_constipation", re.compile(r"\b(constipat|ileus)\b", re.I)),
+    ("tox_anorexia_weight", re.compile(r"\b(anorexi|decreased appetite|weight loss|cachexi)\b", re.I)),
+    ("tox_pain_myalgia", re.compile(r"\b(myalgi|arthralgi|bone pain|pain)\b", re.I)),
+    ("tox_alopecia", re.compile(r"\b(alopeci|hair loss)\b", re.I)),
+)
+
+_MET_SITE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("met_bone", re.compile(r"\b(bone|osseous|skeletal|vertebr|spine|rib|pelvi[cs])\s+(?:met|lesion|involv|disease)|metasta\w*\s+to\s+(?:the\s+)?(?:bone|spine|skeleton)", re.I)),
+    ("met_liver", re.compile(r"\b(liver|hepatic)\s+(?:met|lesion|mass|involv|disease)|metasta\w*\s+to\s+(?:the\s+)?liver", re.I)),
+    ("met_lung", re.compile(r"\b(lung|pulmonary)\s+(?:met|nodule|lesion|disease)|metasta\w*\s+to\s+(?:the\s+)?lung", re.I)),
+    ("met_brain_cns", re.compile(r"\b(brain|cerebral|intracranial|leptomeningeal|cns)\s+(?:met|lesion|disease|involv)|metasta\w*\s+to\s+(?:the\s+)?brain", re.I)),
+    ("met_lymph_node", re.compile(r"\b(lymph node|nodal|lymphadenopath|mediastinal|retroperitoneal|supraclavicular)\s+(?:met|involv|disease|enlarg)", re.I)),
+    ("met_pleural", re.compile(r"\b(pleura|pleural effusion|pleural\s+met)", re.I)),
+    ("met_peritoneal", re.compile(r"\b(peritone|omental|carcinomatosis|ascites)", re.I)),
+    ("met_adrenal", re.compile(r"\b(adrenal)\s+(?:met|lesion|mass|nodule)", re.I)),
+    ("met_soft_tissue", re.compile(r"\b(soft tissue|subcutaneous|muscle|distant skin)\s+(?:met|lesion)", re.I)),
+    ("met_marrow", re.compile(r"\b(bone marrow)\s+(?:involv|met|infiltrat)", re.I)),
+)
 
 
 # ==============================================================================
@@ -493,25 +532,37 @@ def _clean_biomarker_name(name: Any) -> str:
     raw = str(name or "").upper().strip()
     if not raw:
         return ""
-    # Normalize common aliases
-    if raw in ("PDL1", "PD-L1", "CD274"):
+    # Normalize common clinical aliases to prevent redundant duplicate factors
+    if raw in ("PDL1", "PD-L1", "CD274", "PD-L1 (CD274)", "PDL-1"):
         return "PD-L1"
-    if raw in ("ERBB2", "HER-2", "HER2/NEU", "HER2"):
+    if raw in ("ERBB2", "HER-2", "HER2/NEU", "HER2", "HER-2/NEU"):
         return "HER2"
-    if raw in ("KI67", "KI-67", "MKI67"):
+    if raw in ("KI67", "KI-67", "MKI67", "KI 67"):
         return "KI-67"
-    if raw in ("MSI-H", "MSI", "MMR", "DMMR"):
+    if raw in ("MSI-H", "MSI", "MMR", "DMMR", "MICROSATELLITE INSTABILITY"):
         return "MSI"
-    if raw in ("ESR1", "ER", "ESTROGEN RECEPTOR"):
+    if raw in ("ESR1", "ER", "ESTROGEN RECEPTOR", "ESTROGEN RECEPTOR (ER)", "ESTROGEN_RECEPTOR_ER"):
         return "ER"
-    if raw in ("PGR", "PR", "PROGESTERONE RECEPTOR"):
+    if raw in ("PGR", "PR", "PROGESTERONE RECEPTOR", "PROGESTERONE RECEPTOR (PR)", "PROGESTERONE_RECEPTOR_PR"):
         return "PR"
+    if raw in ("P53", "TP53"):
+        return "TP53"
+    if raw in ("TMB", "TUMOR MUTATIONAL BURDEN", "TUMOR MUTATION BURDEN"):
+        return "TMB"
     cleaned = _BIO_CLEAN_RE.sub("_", raw).strip("_")
+    if cleaned in ("ESTROGEN_RECEPTOR_ER", "ESTROGEN_RECEPTOR"):
+        return "ER"
+    if cleaned in ("PROGESTERONE_RECEPTOR_PR", "PROGESTERONE_RECEPTOR"):
+        return "PR"
+    if cleaned in ("P53",):
+        return "TP53"
     return cleaned[:24]
 
 
 def _clean_agent_name(agent: Any) -> str:
     s = re.sub(r"[^a-z0-9-]+", "_", str(agent or "").lower().strip()).strip("_")
+    if s in ("5-fluorouracil", "5_fluorouracil", "5-fu", "5_fu", "5fu"):
+        return "fluorouracil"
     return s[:28]
 
 
@@ -626,23 +677,31 @@ def extract_note_timeline_features(notes: list[dict[str, Any]]) -> np.ndarray:
 def fit_v23_factor_vocab(
     train_records: dict[str, dict[str, list[dict[str, Any]]]],
     *,
-    top_k_biomarkers: int = 60,
-    top_k_agents: int = 20,
+    top_k_biomarkers: int = 250,
+    top_k_neg_biomarkers: int = 100,
+    top_k_agents: int = 100,
     min_count: int = 10,
 ) -> dict[str, Any]:
-    """Fit biomarker & drug-agent factor vocabulary strictly on the training split."""
+    """Fit expanded (~580-factor) clinical vocabulary strictly on the training split."""
     bio_pos_cnt: Counter[str] = Counter()
+    bio_neg_cnt: Counter[str] = Counter()
     agent_cnt: Counter[str] = Counter()
     eff_min = max(2, min(min_count, max(2, len(train_records) // 25)))
 
     for items in train_records.values():
-        seen_b: set[str] = set()
+        seen_bp: set[str] = set()
+        seen_bn: set[str] = set()
         for b in items.get("biomarkers") or ():
             bname = _clean_biomarker_name(b.get("biomarker"))
             res = str(b.get("result") or "").lower().strip()
-            if bname and res == "positive" and bname not in seen_b:
+            if not bname:
+                continue
+            if res == "positive" and bname not in seen_bp:
                 bio_pos_cnt[bname] += 1
-                seen_b.add(bname)
+                seen_bp.add(bname)
+            elif res == "negative" and bname not in seen_bn:
+                bio_neg_cnt[bname] += 1
+                seen_bn.add(bname)
         seen_a: set[str] = set()
         for t in items.get("treatments") or ():
             for ag in t.get("agents") or ():
@@ -652,6 +711,7 @@ def fit_v23_factor_vocab(
                     seen_a.add(aname)
 
     biomarkers = [k for k, c in bio_pos_cnt.most_common(top_k_biomarkers) if c >= eff_min]
+    neg_biomarkers = [k for k, c in bio_neg_cnt.most_common(top_k_neg_biomarkers) if c >= eff_min]
     agents = [k for k, c in agent_cnt.most_common(top_k_agents) if c >= eff_min]
 
     names: list[str] = []
@@ -661,40 +721,77 @@ def fit_v23_factor_vocab(
         names.append(name)
         is_binary.append(binary)
 
-    # Demographics (2)
+    # Demographics (2 — ALWAYS columns 0 & 1 so rebuild-factors preserves note-parsed values!)
     _add("demo_age", False)
     _add("demo_sex_female", True)
-    # Diagnosis / staging core (4)
+    # Diagnosis & TNM staging (11)
     _add("diag_stage_ordinal", False)
     _add("diag_stage_iv_metastatic", True)
     _add("diag_high_grade", True)
     _add("diag_count", False)
+    _add("diag_t_ordinal", False)
+    _add("diag_t34_locally_advanced", True)
+    _add("diag_n_ordinal", False)
+    _add("diag_n_positive", True)
+    _add("diag_m_distant", True)
+    _add("diag_localized_extent", True)
+    _add("diag_regional_extent", True)
     # Cancer organ groups (15 — all except 'other')
     for cg in CANCER_GROUPS[:-1]:
         _add(f"site_{cg}", True)
     # Histologies (14)
     for hname, _ in _HISTOLOGY_PATTERNS:
         _add(hname, True)
-    # Aggregate biomarker summary (4)
+    # Aggregate biomarker summary & alteration classes (12)
     _add("bio_n_tested", False)
     _add("bio_n_positive", False)
+    _add("bio_n_negative", False)
     _add("bio_has_ngs", True)
     _add("bio_has_ihc", True)
-    # Specific canonical biomarkers (up to 60)
+    _add("bio_has_fish_pcr", True)
+    _add("bio_has_amplification", True)
+    _add("bio_has_deletion_loss", True)
+    _add("bio_has_fusion", True)
+    _add("bio_has_msi_high", True)
+    _add("bio_has_mss", True)
+    _add("bio_has_germline", True)
+    # Specific positive biomarkers (up to 250) + tested-negative biomarkers (up to 100)
     for bname in biomarkers:
         _add(f"bio_{bname}_pos", True)
-    # Treatment summary (6) + drug classes (10) + specific agents (up to 20)
+    for bname in neg_biomarkers:
+        _add(f"bio_{bname}_neg", True)
+    # Treatment summary, setting, best response, end reason (19)
     _add("tx_count", False)
     _add("tx_max_line", False)
     _add("tx_had_systemic", True)
     _add("tx_had_surgery", True)
     _add("tx_had_radiation", True)
     _add("tx_had_transplant", True)
+    _add("tx_set_metastatic", True)
+    _add("tx_set_definitive", True)
+    _add("tx_set_adjuvant", True)
+    _add("tx_set_neoadjuvant", True)
+    _add("tx_set_maintenance", True)
+    _add("tx_resp_cr", True)
+    _add("tx_resp_pr", True)
+    _add("tx_resp_sd", True)
+    _add("tx_resp_pd", True)
+    _add("tx_end_progression", True)
+    _add("tx_end_toxicity", True)
+    _add("tx_end_completed", True)
+    _add("tx_active_ongoing", True)
+    # Drug classes (10) + specific agents (up to 100)
     for cname, _ in _DRUG_CLASS_PATTERNS:
         _add(cname, True)
     for aname in agents:
         _add(f"agent_{aname}", True)
-    # Trajectory events (7)
+    # Treatment toxicities summary (3) + canonical toxicity families (19)
+    _add("tox_count", False)
+    _add("tox_any_grade2_plus", True)
+    _add("tox_any_grade3_plus", True)
+    for tname, _ in _TOXICITY_PATTERNS:
+        _add(tname, True)
+    # Trajectory events (7) + metastatic organ sites (10)
     _add("ev_had_progression", True)
     _add("ev_n_progressions", False)
     _add("ev_had_remission", True)
@@ -702,15 +799,20 @@ def fit_v23_factor_vocab(
     _add("ev_had_recurrence", True)
     _add("ev_had_hospitalization", True)
     _add("ev_had_hospice", True)
-    # Procedures (5)
+    for mname, _ in _MET_SITE_PATTERNS:
+        _add(mname, True)
+    # Procedures (7)
     _add("proc_count", False)
     _add("proc_had_resection", True)
     _add("proc_had_bone_marrow", True)
     _add("proc_had_biopsy", True)
     _add("proc_had_cytology", True)
+    _add("proc_had_blood_liquid", True)
+    _add("proc_had_malignant_specimen", True)
 
     return {
         "biomarkers": biomarkers,
+        "neg_biomarkers": neg_biomarkers,
         "agents": agents,
         "factor_names": names,
         "factor_is_binary": is_binary,
@@ -726,8 +828,10 @@ def featurize_v23_patient(
 ) -> tuple[np.ndarray, int]:
     """Convert one patient's ``mmai-clinical-extraction-v4`` record into a float32 factor vector."""
     biomarkers = vocab["biomarkers"]
+    neg_biomarkers = vocab.get("neg_biomarkers") or []
     agents = vocab["agents"]
     bio_idx = {b: i for i, b in enumerate(biomarkers)}
+    neg_bio_idx = {b: i for i, b in enumerate(neg_biomarkers)}
     agent_idx = {a: i for i, a in enumerate(agents)}
 
     diags = items.get("diagnoses") or ()
@@ -736,11 +840,13 @@ def featurize_v23_patient(
     evs = items.get("events") or ()
     procs = items.get("procedures") or ()
 
-    # Staging & diagnosis attributes
+    # Staging, TNM, & diagnosis attributes
     stage_vals: list[float] = []
-    stage_iv = 0.0
-    high_grade = 0.0
+    t_vals: list[float] = []
+    n_vals: list[float] = []
+    stage_iv = high_grade = m_distant = loc_ext = reg_ext = 0.0
     hist_blob_parts: list[str] = []
+    met_blob_parts: list[str] = []
     for d in diags:
         st_raw = str(d.get("stage_group") or d.get("stage") or "").strip()
         m_st = _STAGE_NUM_RE.search(st_raw)
@@ -750,43 +856,91 @@ def featurize_v23_patient(
                 stage_vals.append(sv)
                 if sv >= 4.0:
                     stage_iv = 1.0
-        ext = str(d.get("extent_at_diagnosis") or "").lower()
-        m_cat = str(d.get("m_category") or "").lower()
-        if "metast" in ext or "distant" in ext or m_cat.startswith("m1"):
+        t_raw = str(d.get("t_category") or "").strip()
+        m_t = _T_CAT_RE.search(t_raw)
+        if m_t:
+            t_vals.append(float(m_t.group(1) or m_t.group(2)))
+        n_raw = str(d.get("n_category") or "").strip()
+        m_n = _N_CAT_RE.search(n_raw)
+        if m_n:
+            n_vals.append(float(m_n.group(1) or m_n.group(2)))
+        m_raw = str(d.get("m_category") or "").strip()
+        if _M_CAT_RE.search(m_raw):
+            m_distant = 1.0
             stage_iv = 1.0
+        ext = str(d.get("extent_at_diagnosis") or "").lower()
+        if "metast" in ext or "distant" in ext:
+            stage_iv = 1.0
+            m_distant = 1.0
+        if "local" in ext:
+            loc_ext = 1.0
+        if "region" in ext or "nodal" in ext:
+            reg_ext = 1.0
         gr = f"{d.get('grade') or ''} {d.get('histology') or ''}"
         if _HIGH_GRADE_RE.search(gr):
             high_grade = 1.0
         hist_blob_parts.append(str(d.get("histology") or ""))
+        met_blob_parts.append(str(d.get("extent_at_diagnosis") or ""))
 
     stage_ord = max(stage_vals) if stage_vals else (4.0 if stage_iv > 0.5 else float("nan"))
+    t_ord = max(t_vals) if t_vals else float("nan")
+    t34_flag = 1.0 if (t_vals and max(t_vals) >= 3.0) else 0.0
+    n_ord = max(n_vals) if n_vals else float("nan")
+    n_pos_flag = 1.0 if (n_vals and max(n_vals) >= 1.0) else 0.0
     cancer_group = _classify_cancer_group(items)
     cg_id = CANCER_GROUP_TO_ID[cancer_group]
     hist_blob = " ".join(hist_blob_parts)
 
-    # Biomarkers
+    # Biomarkers (positive, tested-negative, assay methods, & alteration classes)
     bio_vec = np.zeros(len(biomarkers), dtype=np.float32)
-    n_bio_pos = 0
-    has_ngs = 0.0
-    has_ihc = 0.0
+    neg_bio_vec = np.zeros(len(neg_biomarkers), dtype=np.float32)
+    n_bio_pos = n_bio_neg = 0
+    has_ngs = has_ihc = has_fish_pcr = 0.0
+    has_amp = has_del = has_fus = has_msih = has_mss = has_germ = 0.0
     for b in bios:
         meth = str(b.get("method") or "").lower()
         if "ngs" in meth or "seq" in meth:
             has_ngs = 1.0
         if "ihc" in meth or "immuno" in meth:
             has_ihc = 1.0
+        if "fish" in meth or "pcr" in meth or "ish" in meth or "flow" in meth:
+            has_fish_pcr = 1.0
+        alt = f"{b.get('alteration') or ''} {b.get('value') or ''}".lower()
+        if "amplif" in alt or "gain" in alt:
+            has_amp = 1.0
+        if "delet" in alt or "loss" in alt:
+            has_del = 1.0
+        if "fusion" in alt or "rearrang" in alt or "translocat" in alt:
+            has_fus = 1.0
+        if "msi-h" in alt or "msi high" in alt or "microsatellite instability-high" in alt or "dmmr" in alt:
+            has_msih = 1.0
+        if "mss" in alt or "microsatellite stable" in alt or "pmmr" in alt:
+            has_mss = 1.0
+        if "germline" in str(b.get("origin") or "").lower():
+            has_germ = 1.0
         res = str(b.get("result") or "").lower().strip()
+        bname = _clean_biomarker_name(b.get("biomarker"))
         if res == "positive":
             n_bio_pos += 1
-            bname = _clean_biomarker_name(b.get("biomarker"))
             idx = bio_idx.get(bname)
             if idx is not None:
                 bio_vec[idx] = 1.0
+        elif res == "negative":
+            n_bio_neg += 1
+            nidx = neg_bio_idx.get(bname)
+            if nidx is not None:
+                neg_bio_vec[nidx] = 1.0
 
-    # Treatments
+    # Treatments, settings, responses, end reasons, agents, & toxicities
     max_line = 0.0
     had_sys = had_surg = had_rad = had_txp = 0.0
+    set_met = set_def = set_adj = set_neo = set_mnt = 0.0
+    resp_cr = resp_pr = resp_sd = resp_pd = 0.0
+    end_prog = end_tox = end_comp = tx_act = 0.0
+    tox_count = 0
+    tox_g2 = tox_g3 = 0.0
     tx_blob_parts: list[str] = []
+    tox_blob_parts: list[str] = []
     agent_vec = np.zeros(len(agents), dtype=np.float32)
     for t in txs:
         ttype = str(t.get("treatment_type") or "").lower()
@@ -798,6 +952,36 @@ def featurize_v23_patient(
             had_rad = 1.0
         elif "transplant" in ttype:
             had_txp = 1.0
+        tset = str(t.get("setting") or "").lower()
+        if "metast" in tset or "advanced" in tset or "palliat" in tset:
+            set_met = 1.0
+        elif "definit" in tset or "curat" in tset:
+            set_def = 1.0
+        elif "neoadj" in tset:
+            set_neo = 1.0
+        elif "adjuv" in tset:
+            set_adj = 1.0
+        elif "maint" in tset:
+            set_mnt = 1.0
+        tresp = str(t.get("best_response") or "").lower()
+        if "complete" in tresp:
+            resp_cr = 1.0
+        elif "partial" in tresp:
+            resp_pr = 1.0
+        elif "stable" in tresp:
+            resp_sd = 1.0
+        elif "progress" in tresp:
+            resp_pd = 1.0
+        tend = str(t.get("end_reason") or "").lower()
+        if "progress" in tend or "relaps" in tend or "refract" in tend:
+            end_prog = 1.0
+        elif "toxic" in tend or "intoler" in tend or "adverse" in tend:
+            end_tox = 1.0
+        elif "complet" in tend or "planned" in tend:
+            end_comp = 1.0
+        tstat = str(t.get("treatment_status") or "").lower()
+        if "ongoing" in tstat or "active" in tstat or "continu" in tstat:
+            tx_act = 1.0
         try:
             ln = float(t.get("line_of_therapy") or 0)
             if 0.0 <= ln <= 15.0:
@@ -811,13 +995,34 @@ def featurize_v23_patient(
             idx = agent_idx.get(aname)
             if idx is not None:
                 agent_vec[idx] = 1.0
+        for tx_item in t.get("toxicities") or ():
+            if isinstance(tx_item, dict):
+                tstr = f"{tx_item.get('grade') or ''} {tx_item.get('toxicity') or tx_item.get('name') or tx_item.get('term') or ''}"
+            else:
+                tstr = str(tx_item)
+            tstr_s = tstr.strip()
+            if not tstr_s:
+                continue
+            tox_count += 1
+            tox_blob_parts.append(tstr_s)
+            mg = _TOX_GRADE_RE.search(tstr_s)
+            if mg:
+                gv = int(mg.group(1))
+                if gv >= 2:
+                    tox_g2 = 1.0
+                if gv >= 3:
+                    tox_g3 = 1.0
     tx_blob = " ".join(tx_blob_parts)
+    tox_blob = " ".join(tox_blob_parts)
 
-    # Events
+    # Events & metastatic organ sites
     n_prog = 0
     had_rem = had_nmet = had_rec = had_hosp = had_hospc = 0.0
     for ev in evs:
         et = str(ev.get("event_type") or "").lower()
+        desc = str(ev.get("description") or "")
+        if desc:
+            met_blob_parts.append(desc)
         if et == "progression":
             n_prog += 1
         elif et == "remission":
@@ -830,9 +1035,10 @@ def featurize_v23_patient(
             had_hosp = 1.0
         elif et == "hospice_enrollment":
             had_hospc = 1.0
+    met_blob = " ".join(met_blob_parts)
 
     # Procedures
-    had_resect = had_bm = had_biop = had_cyto = 0.0
+    had_resect = had_bm = had_biop = had_cyto = had_blood = had_malig = 0.0
     for pr in procs:
         pg = str(pr.get("procedure_group") or "").lower()
         if "resection" in pg or "surg" in pg:
@@ -843,6 +1049,11 @@ def featurize_v23_patient(
             had_biop = 1.0
         elif "cytolog" in pg or "aspirat" in pg:
             had_cyto = 1.0
+        elif "blood" in pg:
+            had_blood = 1.0
+        sres = f"{pr.get('specimen_result') or ''} {pr.get('result_text') or ''}".lower()
+        if "malignan" in sres or "carcinoma" in sres or "positive" in sres:
+            had_malig = 1.0
 
     vals: list[float] = [
         float(age_years),
@@ -851,17 +1062,65 @@ def featurize_v23_patient(
         float(stage_iv),
         float(high_grade),
         float(len(diags)),
+        float(t_ord),
+        t34_flag,
+        float(n_ord),
+        n_pos_flag,
+        m_distant,
+        loc_ext,
+        reg_ext,
     ]
     for cg in CANCER_GROUPS[:-1]:
         vals.append(1.0 if cancer_group == cg else 0.0)
     for _, hpat in _HISTOLOGY_PATTERNS:
         vals.append(1.0 if hpat.search(hist_blob) else 0.0)
-    vals.extend([float(len(bios)), float(n_bio_pos), has_ngs, has_ihc])
+    vals.extend(
+        [
+            float(len(bios)),
+            float(n_bio_pos),
+            float(n_bio_neg),
+            has_ngs,
+            has_ihc,
+            has_fish_pcr,
+            has_amp,
+            has_del,
+            has_fus,
+            has_msih,
+            has_mss,
+            has_germ,
+        ]
+    )
     vals.extend(bio_vec.tolist())
-    vals.extend([float(len(txs)), max_line, had_sys, had_surg, had_rad, had_txp])
+    vals.extend(neg_bio_vec.tolist())
+    vals.extend(
+        [
+            float(len(txs)),
+            max_line,
+            had_sys,
+            had_surg,
+            had_rad,
+            had_txp,
+            set_met,
+            set_def,
+            set_adj,
+            set_neo,
+            set_mnt,
+            resp_cr,
+            resp_pr,
+            resp_sd,
+            resp_pd,
+            end_prog,
+            end_tox,
+            end_comp,
+            tx_act,
+        ]
+    )
     for _, dpat in _DRUG_CLASS_PATTERNS:
         vals.append(1.0 if dpat.search(tx_blob) else 0.0)
     vals.extend(agent_vec.tolist())
+    vals.extend([float(tox_count), tox_g2, tox_g3])
+    for _, tpat in _TOXICITY_PATTERNS:
+        vals.append(1.0 if tpat.search(tox_blob) else 0.0)
     vals.extend(
         [
             1.0 if n_prog > 0 else 0.0,
@@ -871,11 +1130,19 @@ def featurize_v23_patient(
             had_rec,
             had_hosp,
             had_hospc,
+        ]
+    )
+    for _, mpat in _MET_SITE_PATTERNS:
+        vals.append(1.0 if mpat.search(met_blob) else 0.0)
+    vals.extend(
+        [
             float(len(procs)),
             had_resect,
             had_bm,
             had_biop,
             had_cyto,
+            had_blood,
+            had_malig,
         ]
     )
     return np.asarray(vals, dtype=np.float32), cg_id
@@ -1267,6 +1534,128 @@ def prepare_v23_cache(
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(
         f"[mmai_v23] Cache complete in {(time.monotonic() - t0)/60:.1f}m -> {out_dir}",
+        file=sys.stderr,
+        flush=True,
+    )
+    return manifest
+
+
+def rebuild_v23_cache_factors(
+    cache_dir: str | Path,
+    *,
+    extraction_source: str | Path | None = None,
+    allow_partial_extractions: bool = False,
+    top_k_biomarkers: int = 250,
+    top_k_neg_biomarkers: int = 100,
+    top_k_agents: int = 100,
+    min_count: int = 10,
+    num_io_threads: int = 16,
+) -> dict[str, Any]:
+    """Refresh ``causal_factors.fp32.npy`` and ``manifest.json['vocab']`` in-place on CPU.
+
+    Leaves the pre-embedded ``sent_embs.fp16.npy`` / ``sent_offsets.int64.npy`` /
+    ``timeline_meta.fp32.npy`` arrays completely untouched and preserves note-parsed
+    ``demo_age`` / ``demo_sex_female`` from the existing cache.
+    """
+    t0 = time.monotonic()
+    cdir = Path(cache_dir)
+    manifest_path = cdir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    ext_src = Path(extraction_source) if extraction_source is not None else Path(manifest["extraction_source"])
+
+    old_names = list((manifest.get("vocab") or {}).get("factor_names") or [])
+    has_demo_cols = len(old_names) >= 2 and old_names[0] == "demo_age" and old_names[1] == "demo_sex_female"
+
+    active_splits = [sp for sp in manifest.get("splits", {}) if (cdir / sp / "patient_ids.json").is_file()]
+    split_pids: dict[str, list[str]] = {}
+    demo_by_pid: dict[str, tuple[float, float]] = {}
+    all_pids: set[str] = set()
+    for sp in active_splits:
+        sp_dir = cdir / sp
+        pids = json.loads((sp_dir / "patient_ids.json").read_text(encoding="utf-8"))
+        split_pids[sp] = pids
+        all_pids.update(pids)
+        if has_demo_cols and (sp_dir / "causal_factors.fp32.npy").is_file():
+            old_f = np.load(sp_dir / "causal_factors.fp32.npy")
+            if len(old_f) == len(pids) and old_f.shape[1] >= 2:
+                for pid, row in zip(pids, old_f[:, :2]):
+                    demo_by_pid[pid] = (float(row[0]), float(row[1]))
+
+    print(
+        f"[mmai_v23] Loading extraction records for {len(all_pids):,} cached patients from {ext_src} ...",
+        file=sys.stderr,
+        flush=True,
+    )
+    records = load_v23_extraction_records(
+        ext_src,
+        target_pids=all_pids,
+        allow_partial=allow_partial_extractions,
+        num_threads=num_io_threads,
+    )
+
+    vocab_pids = [pid for pid in split_pids.get("train_unseen", []) if pid in records]
+    if not vocab_pids:
+        vocab_pids = [pid for sp in active_splits if sp.startswith("train") for pid in split_pids[sp] if pid in records]
+    if not vocab_pids:
+        vocab_pids = [pid for pid in all_pids if pid in records]
+    vocab = fit_v23_factor_vocab(
+        {pid: records[pid] for pid in vocab_pids},
+        top_k_biomarkers=top_k_biomarkers,
+        top_k_neg_biomarkers=top_k_neg_biomarkers,
+        top_k_agents=top_k_agents,
+        min_count=min_count,
+    )
+    print(
+        f"[mmai_v23] Fitted expanded vocab strictly on {len(vocab_pids):,} train patients: "
+        f"{len(vocab['factor_names'])} factors ({len(vocab['biomarkers'])} pos biomarkers, "
+        f"{len(vocab['neg_biomarkers'])} neg biomarkers, {len(vocab['agents'])} agents)",
+        file=sys.stderr,
+        flush=True,
+    )
+
+    empty_items: dict[str, list[dict[str, Any]]] = {
+        "diagnoses": [],
+        "biomarkers": [],
+        "treatments": [],
+        "events": [],
+        "procedures": [],
+    }
+    for sp in active_splits:
+        sp_dir = cdir / sp
+        pids = split_pids[sp]
+        f_rows: list[np.ndarray] = []
+        cg_rows: list[int] = []
+        for pid in pids:
+            age_y, sex_f = demo_by_pid.get(pid, (float("nan"), float("nan")))
+            vec, cg_id = featurize_v23_patient(
+                records.get(pid, empty_items), vocab, age_years=age_y, sex_female=sex_f
+            )
+            f_rows.append(vec)
+            cg_rows.append(cg_id)
+        f_mat = (
+            np.stack(f_rows, axis=0).astype(np.float32)
+            if f_rows
+            else np.empty((0, len(vocab["factor_names"])), dtype=np.float32)
+        )
+        cg_arr = np.asarray(cg_rows, dtype=np.int32)
+        tmp_f = sp_dir / "causal_factors.fp32.tmp.npy"
+        tmp_g = sp_dir / "cancer_group.int32.tmp.npy"
+        np.save(tmp_f, f_mat)
+        np.save(tmp_g, cg_arr)
+        os.replace(tmp_f, sp_dir / "causal_factors.fp32.npy")
+        os.replace(tmp_g, sp_dir / "cancer_group.int32.npy")
+        manifest["splits"][sp]["cancer_group_counts"] = {
+            CANCER_GROUPS[g]: int(c) for g, c in sorted(Counter(cg_rows).items())
+        }
+
+    manifest["vocab"] = vocab
+    manifest["factors_rebuilt_elapsed_s"] = round(time.monotonic() - t0, 2)
+    tmp_m = cdir / "manifest.json.tmp"
+    tmp_m.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_m, manifest_path)
+    print(
+        f"[mmai_v23] Rebuilt factors ({len(vocab['factor_names'])} cols) across {len(all_pids):,} "
+        f"patients in {time.monotonic() - t0:.1f}s -> {cdir}",
         file=sys.stderr,
         flush=True,
     )
@@ -1866,6 +2255,19 @@ def _build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--num-io-threads", default=16, type=int)
     pr.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
 
+    rb = sub.add_parser(
+        "rebuild-factors",
+        help="Refresh causal_factors.fp32.npy & vocab in-place on CPU without re-embedding notes",
+    )
+    rb.add_argument("--cache-dir", required=True, type=Path)
+    rb.add_argument("--extraction-source", default=None, type=Path)
+    rb.add_argument("--allow-partial-extractions", action="store_true")
+    rb.add_argument("--top-k-biomarkers", default=250, type=int)
+    rb.add_argument("--top-k-neg-biomarkers", default=100, type=int)
+    rb.add_argument("--top-k-agents", default=100, type=int)
+    rb.add_argument("--min-count", default=10, type=int)
+    rb.add_argument("--num-io-threads", default=16, type=int)
+
     ev = sub.add_parser("evaluate", help="Evaluate a Tabular PFN or Option B model on v23 test/val")
     ev.add_argument("--cache-dir", required=True, type=Path)
     ev.add_argument("--split", default="test")
@@ -1906,6 +2308,30 @@ def main(argv: list[str] | None = None) -> None:
             num_io_threads=args.num_io_threads,
         )
         print(json.dumps({"splits": manifest["splits"], "elapsed_s": manifest["elapsed_s"]}, indent=2))
+    elif args.cmd == "rebuild-factors":
+        manifest = rebuild_v23_cache_factors(
+            cache_dir=args.cache_dir,
+            extraction_source=args.extraction_source,
+            allow_partial_extractions=args.allow_partial_extractions,
+            top_k_biomarkers=args.top_k_biomarkers,
+            top_k_neg_biomarkers=args.top_k_neg_biomarkers,
+            top_k_agents=args.top_k_agents,
+            min_count=args.min_count,
+            num_io_threads=args.num_io_threads,
+        )
+        v = manifest["vocab"]
+        print(
+            json.dumps(
+                {
+                    "num_factors": len(v["factor_names"]),
+                    "pos_biomarkers": len(v["biomarkers"]),
+                    "neg_biomarkers": len(v.get("neg_biomarkers") or []),
+                    "agents": len(v["agents"]),
+                    "elapsed_s": manifest["factors_rebuilt_elapsed_s"],
+                },
+                indent=2,
+            )
+        )
     elif args.cmd == "evaluate":
         from oci.tabular_pfn.training import load_tabular_run
         from .option_b import load_option_b_run

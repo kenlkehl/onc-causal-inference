@@ -281,7 +281,10 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
        reserved for zero-shot evaluation. Uses balanced round-robin head/tail multi-note
        sentence extraction (`note_sentences_balanced`, cap `320` clauses across all ~14
        notes/patient) pre-embedded once into a memory-mapped fp16 cache, paired with
-       train-only clinical factors (~147 covariates extracted from `mmai-clinical-extraction-v4`)
+       train-only clinical factors (~580 covariates extracted from `mmai-clinical-extraction-v4`
+       covering TNM staging, positive & tested-negative biomarkers, alteration classes, drug
+       agents, settings, responses, discontinuation reasons, toxicities, and metastatic sites;
+       refreshable in-place on CPU via `python -m oci.longitudinal.mmai_v23 rebuild-factors`)
        and GPU chunked context-only SentKM MaxSim (`< 50 MB` VRAM) re-equated on the fly
        across single-cancer (65%) and pan-cancer (35%) cohorts in notes-only (55%) and
        hybrid structured+long-note (45%) modes across 4 causal DGP regimes (`sparse_clinical`,

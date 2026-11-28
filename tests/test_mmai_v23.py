@@ -26,6 +26,7 @@ from oci.longitudinal.mmai_v23 import (
     parse_demographics_from_notes,
     prepare_v23_cache,
     project_cached_sent_km,
+    rebuild_v23_cache_factors,
     resolve_v23_splits,
 )
 from oci.longitudinal.option_b import (
@@ -429,6 +430,18 @@ def test_prepare_cache_sample_episode_and_query_blind_sent_km(tmp_path):
             assert torch.isfinite(ep["X_ctx"]).all()
         else:
             assert ep["X_ctx"].shape[1] > 8 + TIMELINE_META_DIM
+
+    # Verify in-place CPU rebuild_v23_cache_factors preserves sent_embs & note-parsed demographics
+    old_embs_mtime = (cache_dir / "train_unseen" / "sent_embs.fp16.npy").stat().st_mtime_ns
+    old_demo = store.causal_factors[:, :2].copy()
+    rebuilt = rebuild_v23_cache_factors(cache_dir, num_io_threads=2)
+    assert (cache_dir / "train_unseen" / "sent_embs.fp16.npy").stat().st_mtime_ns == old_embs_mtime
+    assert "diag_t_ordinal" in rebuilt["vocab"]["factor_names"]
+    assert "tox_fatigue" in rebuilt["vocab"]["factor_names"]
+    assert "tx_resp_cr" in rebuilt["vocab"]["factor_names"]
+    assert "met_bone" in rebuilt["vocab"]["factor_names"]
+    store_after = MMAIv23EpisodeStore(cache_dir, split="train_unseen")
+    assert np.allclose(store_after.causal_factors[:, :2], old_demo, equal_nan=True)
 
 
 def test_option_b_three_way_v23_training_resume_and_eval(tmp_path):
