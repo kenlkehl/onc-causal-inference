@@ -11,6 +11,12 @@ CLINICAL_SYSTEM_PROMPT = """You are an expert clinical researcher and oncologist
 You provide precise, structured responses that can be parsed programmatically.
 Always respond with valid JSON when requested."""
 
+NOTE_OUTPUT_FORMAT = (
+    "\nFor this clinical-document request, return only the document as readable text, "
+    "with clinical section headings where appropriate. Do not return JSON, dictionaries, "
+    "XML wrappers, or fenced code blocks."
+)
+
 
 # =============================================================================
 # Explicit Feature Generation Prompt

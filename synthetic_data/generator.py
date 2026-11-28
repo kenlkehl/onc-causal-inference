@@ -16,13 +16,19 @@ import pandas as pd
 from tqdm import tqdm
 
 from .config import SyntheticDataConfig
-from .llm_client import LLMClient
+from .llm_client import (
+    LLMClient,
+    parse_json_response,
+    strip_reasoning_blocks,
+    unwrap_plain_text_document,
+)
 from .prompts import (
     CLINICAL_SYSTEM_PROMPT,
     CONFOUNDER_GENERATION_PROMPT,
     REGRESSION_EQUATION_PROMPT,
     SUMMARY_STATISTICS_PROMPT,
     NOTE_EXPANSION_PROMPT,
+    NOTE_OUTPUT_FORMAT,
     DRUG_PERTURBATION_MAP,
     DOCUMENTATION_TIMELINE_INSTRUCTION,
     format_confounder_list,
@@ -1670,34 +1676,58 @@ def _enforce_positivity(
 # Two-stage generation helpers
 # ============================================================================
 
-def _parse_event_timeline(timeline_text: str) -> List[Dict[str, str]]:
-    """
-    Parse event timeline text into structured events.
+_TIMELINE_BLOCK_RE = re.compile(
+    r'<(\w+)>\s*(.*?)(?=\n\s*(?:[-*•]\s+|\d+[.)]\s+)?<\w+>|\Z)',
+    re.DOTALL,
+)
+_TAGGED_EVENT_LINE_RE = re.compile(
+    r'^\s*(?:[-*•]\s+|\d+[.)]\s+)?<(\w+)>\s*(.*?)(?:\s*</\1>)?\s*$',
+    re.DOTALL,
+)
 
-    The primary prompt asks for lines starting with <event_type> tags, but
-    some hosted models return JSON arrays with event_type/event_text fields.
-    Returns list of dicts with 'event_type' and 'event_text' keys.
-    """
-    json_events = _parse_event_timeline_json(timeline_text)
-    if json_events:
-        return json_events
 
-    pattern = re.compile(r'<(\w+)>\s*(.*?)(?=\n\s*<\w+>|\Z)', re.DOTALL)
-    events = []
-    for event_type, event_text in pattern.findall(timeline_text):
-        text = event_text.strip()
-        if text:
+def _strip_closing_tag(event_type: str, text: str) -> str:
+    return re.sub(rf'\s*</{re.escape(event_type)}>\s*$', '', text, flags=re.IGNORECASE).strip()
+
+
+def _parse_tagged_timeline_text(text: str) -> List[Dict[str, str]]:
+    """Parse newline-delimited ``<event_type> event_text`` blocks (with optional bullets/closing tags)."""
+    cleaned = _strip_json_code_fence(strip_reasoning_blocks(text))
+    events: List[Dict[str, str]] = []
+    for raw_type, raw_text in _TIMELINE_BLOCK_RE.findall(cleaned):
+        etype = raw_type.strip().lower()
+        body = _strip_closing_tag(raw_type.strip(), raw_text.strip())
+        if etype and body:
             events.append({
-                "event_type": event_type.strip(),
-                "event_text": text,
+                "event_type": etype,
+                "event_text": body,
             })
     return events
 
 
+def _parse_event_timeline(timeline_text: str) -> List[Dict[str, str]]:
+    """
+    Parse event timeline text into structured events.
+
+    The primary prompt asks for lines starting with <event_type> tags, but hosted
+    models also return JSON objects/arrays of event dicts or tagged event strings
+    (e.g. ``{"events": ["<demographics> ...", "<clinical_note> ..."]}``), Markdown
+    fences, bulleted lists, or reasoning prefixes. Returns list of dicts with
+    ``event_type`` and ``event_text`` keys.
+    """
+    if not isinstance(timeline_text, str) or not timeline_text.strip():
+        return []
+    cleaned = strip_reasoning_blocks(timeline_text)
+    json_events = _parse_event_timeline_json(cleaned)
+    if json_events:
+        return json_events
+    return _parse_tagged_timeline_text(cleaned)
+
+
 def _strip_json_code_fence(text: str) -> str:
-    """Strip a Markdown JSON code fence if the model wrapped its response."""
+    """Strip a Markdown code fence if the model wrapped its response."""
     stripped = text.strip()
-    fence_match = re.match(r"^```(?:json)?\s*(.*?)\s*```$", stripped, re.DOTALL | re.IGNORECASE)
+    fence_match = re.match(r"^```(?:[a-zA-Z0-9_-]+)?\s*\n?(.*?)\n?\s*```$", stripped, re.DOTALL)
     if fence_match:
         return fence_match.group(1).strip()
     return stripped
@@ -1705,27 +1735,15 @@ def _strip_json_code_fence(text: str) -> str:
 
 def _load_timeline_json(text: str) -> Optional[Any]:
     """Load a JSON timeline from a possibly fenced or prefixed model response."""
-    stripped = _strip_json_code_fence(text)
-    decoder = json.JSONDecoder()
-
-    candidates = [stripped]
-    for delimiter in ("[", "{"):
-        idx = stripped.find(delimiter)
-        if idx > 0:
-            candidates.append(stripped[idx:])
-
-    for candidate in candidates:
-        try:
-            value, _ = decoder.raw_decode(candidate)
-            return value
-        except json.JSONDecodeError:
-            continue
-    return None
+    try:
+        return parse_json_response(text, expect_type=(dict, list))
+    except ValueError:
+        return None
 
 
 def _event_type_from_json(value: Any) -> str:
     event_type = str(value or "").strip()
-    event_type = event_type.strip("<>").strip()
+    event_type = event_type.strip("<>").strip().lower()
     return event_type
 
 
@@ -1744,31 +1762,56 @@ def _event_text_from_json(event: Dict[str, Any]) -> str:
 
 
 def _parse_event_timeline_json(timeline_text: str) -> List[Dict[str, str]]:
-    """Parse Gemini-style JSON event arrays into the internal event format."""
+    """Parse JSON event arrays/objects (dict items OR ``<tag> text`` string items)."""
     loaded = _load_timeline_json(timeline_text)
     if loaded is None:
         return []
 
     if isinstance(loaded, dict):
-        for key in ("events", "timeline", "event_timeline"):
+        unwrapped = None
+        for key in ("events", "timeline", "event_timeline", "items", "history"):
             if isinstance(loaded.get(key), list):
-                loaded = loaded[key]
+                unwrapped = loaded[key]
                 break
+        if unwrapped is None and len(loaded) == 1:
+            only_val = next(iter(loaded.values()))
+            if isinstance(only_val, list):
+                unwrapped = only_val
+        loaded = unwrapped
 
     if not isinstance(loaded, list):
         return []
 
-    events = []
+    events: List[Dict[str, str]] = []
     for item in loaded:
+        if isinstance(item, str):
+            m = _TAGGED_EVENT_LINE_RE.match(item)
+            if m:
+                etype = m.group(1).strip().lower()
+                body = _strip_closing_tag(m.group(1).strip(), m.group(2).strip())
+                if etype and body:
+                    events.append({"event_type": etype, "event_text": body})
+            else:
+                events.extend(_parse_tagged_timeline_text(item))
+            continue
         if not isinstance(item, dict):
             continue
         event_type = _event_type_from_json(item.get("event_type", item.get("type", "")))
-        event_text = _event_text_from_json(item)
-        if event_type and event_text:
-            events.append({
-                "event_type": event_type,
-                "event_text": event_text,
-            })
+        if event_type:
+            event_text = _event_text_from_json(item)
+            if event_text:
+                events.append({
+                    "event_type": event_type,
+                    "event_text": event_text,
+                })
+        elif len(item) == 1:
+            only_k, only_v = next(iter(item.items()))
+            etype = _event_type_from_json(only_k)
+            if etype and isinstance(only_v, str) and only_v.strip():
+                events.append({
+                    "event_type": etype,
+                    "event_text": only_v.strip(),
+                })
     return events
 
 
@@ -2542,13 +2585,14 @@ def _generate_single_patient(
             try:
                 note_text = client.generate(
                     prompt=expansion_prompt,
-                    system_prompt=CLINICAL_SYSTEM_PROMPT,
+                    system_prompt=CLINICAL_SYSTEM_PROMPT + NOTE_OUTPUT_FORMAT,
                     temperature=0.5,
                     max_tokens=history_max_tokens,
                 )
                 if note_text is None:
                     logger.warning(f"Patient {patient_idx}, event {event_idx}: LLM returned None for note expansion")
                     continue
+                note_text = unwrap_plain_text_document(note_text)
             except Exception as e:
                 logger.error(f"Patient {patient_idx}, event {event_idx}: Failed to expand note: {e}")
                 continue
@@ -2649,10 +2693,12 @@ def _post_treatment_text(
         try:
             text = client.generate(
                 prompt=prompt,
-                system_prompt=CLINICAL_SYSTEM_PROMPT,
+                system_prompt=CLINICAL_SYSTEM_PROMPT + NOTE_OUTPUT_FORMAT,
                 temperature=0.5,
                 max_tokens=max_tokens,
             )
+            if isinstance(text, str):
+                text = unwrap_plain_text_document(text)
         except Exception as e:
             logger.error(f"Patient {patient_idx}, post-treatment note {note_idx}: Failed: {e}")
             continue

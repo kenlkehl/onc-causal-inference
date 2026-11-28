@@ -33,7 +33,7 @@ from .generator import (
     potential_outcome_probabilities,
     scale_equation_coefficients,
 )
-from .llm_client import LLMClient
+from .llm_client import LLMClient, unwrap_plain_text_document
 from .longitudinal_history import (
     DAYS_PER_YEAR,
     LEGACY_STREAMS,
@@ -352,6 +352,7 @@ def _render_llm_note(
             client.config.max_tokens,
             lambda t: _validate_note(t, allow_sex_terms=allow_sex_terms),
             system_prompt=CLINICAL_SYSTEM_PROMPT + NOTE_OUTPUT_FORMAT,
+            normalize=unwrap_plain_text_document,
         )
         note["text"] = text.strip()
         return
@@ -376,6 +377,7 @@ def _render_llm_note(
         client.config.max_tokens,
         lambda t: _validate_note(t, allow_sex_terms=allow_sex_terms),
         system_prompt=CLINICAL_SYSTEM_PROMPT + NOTE_OUTPUT_FORMAT,
+        normalize=unwrap_plain_text_document,
     )
     note["text"] = f"{text.strip()} ECOG performance status: {ecog}"
 

@@ -16,9 +16,14 @@ import time
 import numpy as np
 import pandas as pd
 
-from .llm_client import LLMClient
+from .llm_client import LLMClient, unwrap_plain_text_document
 from . import generator as g
-from .prompts import CLINICAL_SYSTEM_PROMPT, NOTE_EXPANSION_PROMPT, build_event_timeline_prompt
+from .prompts import (
+    CLINICAL_SYSTEM_PROMPT,
+    NOTE_EXPANSION_PROMPT,
+    NOTE_OUTPUT_FORMAT,
+    build_event_timeline_prompt,
+)
 from .structured_data import convert_structured_event_to_text
 
 LOGGER = logging.getLogger(__name__)
@@ -51,25 +56,22 @@ def _checkpoint(path, identity, value):
     _write_json(path, {"identity": identity, "value": value, "sha256": _digest(value)})
 
 
-NOTE_OUTPUT_FORMAT = (
-    "\nFor this clinical-document request, return only the document as readable text, "
-    "with clinical section headings where appropriate. Do not return JSON, dictionaries, "
-    "XML wrappers, or fenced code blocks."
-)
-
-
 def _request(client, path, identity, prompt, temperature, max_tokens, validate,
-             system_prompt=CLINICAL_SYSTEM_PROMPT):
+             system_prompt=CLINICAL_SYSTEM_PROMPT, normalize=None):
     request = dict(prompt=prompt, system_prompt=system_prompt,
                    temperature=temperature, max_tokens=max_tokens)
     request_id = _digest({"generation": identity, "request": request})
     cached = _read_checkpoint(path, request_id)
     if cached is not None:
+        if normalize is not None:
+            cached = normalize(cached)
         validate(cached)
         return cached
     for attempt in range(3):
         try:
             text = client.generate(**request)
+            if normalize is not None:
+                text = normalize(text)
             validate(text)
             _checkpoint(path, request_id, text)
             return text
@@ -129,7 +131,8 @@ def _patient(base, config, client, output, identity):
             )
             text = _request(client, requests / f"note_{index:03d}.json", identity,
                             prompt, 0.5, max_tokens, _clinical_document,
-                            system_prompt=CLINICAL_SYSTEM_PROMPT + NOTE_OUTPUT_FORMAT)
+                            system_prompt=CLINICAL_SYSTEM_PROMPT + NOTE_OUTPUT_FORMAT,
+                            normalize=unwrap_plain_text_document)
             # Independent RNG makes text assembly invariant to worker count/resume.
             rng = random.Random(f"{config.seed}:{patient_id}:{index}")
             if rng.random() < config.drug_perturbation_prob:

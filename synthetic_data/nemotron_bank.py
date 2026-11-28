@@ -16,6 +16,7 @@ import time
 
 from openai import APIConnectionError, APIStatusError, OpenAI
 
+from .llm_client import parse_json_response
 from .saved_dgp import _checkpoint, _digest, _read_checkpoint
 from .study_designs import (
     MEASUREMENTS,
@@ -180,7 +181,7 @@ class Author:
 
 
 def parse_questions(text):
-    rows = json.loads(text)["questions"]
+    rows = parse_json_response(text, expect_type=dict)["questions"]
     if not isinstance(rows, list) or len(rows) != SITE_QUESTIONS:
         raise ValueError("Return exactly five questions")
     fields = {"population", "control", "treatment", "outcome", "horizon_days"}
@@ -201,7 +202,7 @@ def parse_questions(text):
 
 
 def parse_findings(text):
-    rows = json.loads(text)["findings"]
+    rows = parse_json_response(text, expect_type=dict)["findings"]
     if not isinstance(rows, list):
         raise ValueError("Return an array of findings")
     valid = {}

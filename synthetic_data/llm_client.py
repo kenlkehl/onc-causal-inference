@@ -5,7 +5,7 @@ import logging
 import json
 import re
 import threading
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Tuple, Type, Union
 
 try:
     from openai import OpenAI
@@ -18,6 +18,149 @@ from .config import LLMConfig
 logger = logging.getLogger(__name__)
 
 _NEMOTRON_3_5_RE = re.compile(r"nemotron[-_ ]?3[._]5(?![0-9])", re.IGNORECASE)
+_REASONING_BLOCK_RE = re.compile(
+    r"(?:<(?:think|reasoning)>.*?</(?:think|reasoning)>|<\|channel>thought.*?<channel\|>)\s*",
+    re.DOTALL | re.IGNORECASE,
+)
+_FENCED_BLOCK_RE = re.compile(
+    r"^\s*```(?:[a-zA-Z0-9_-]+)?\s*\n?(.*?)\n?\s*```\s*$",
+    re.DOTALL,
+)
+_DOCUMENT_JSON_KEYS = (
+    "document",
+    "clinical_document",
+    "note",
+    "clinical_note",
+    "note_text",
+    "text",
+    "content",
+    "report",
+    "narrative",
+)
+
+
+def strip_reasoning_blocks(text: str) -> str:
+    """Remove leading/inline closed reasoning blocks when non-empty answer text remains."""
+    if not isinstance(text, str) or not text:
+        return text
+    cleaned = _REASONING_BLOCK_RE.sub("", text).strip()
+    return cleaned if cleaned else text.strip()
+
+
+def parse_json_response(
+    text: str,
+    *,
+    expect_type: Optional[Union[Type[Any], Tuple[Type[Any], ...]]] = None,
+) -> Any:
+    """Parse a JSON object or array from an LLM response robustly.
+
+    Handles reasoning blocks (``<think>...</think>``), Markdown code fences,
+    leading/trailing commentary, and nested JSON structures via
+    ``json.JSONDecoder.raw_decode`` instead of fragile regexes.
+    """
+    if not isinstance(text, str):
+        raise ValueError(f"Expected string LLM response for JSON parsing, got {type(text).__name__}")
+    cleaned = strip_reasoning_blocks(text).strip()
+    if not cleaned:
+        raise ValueError("Empty LLM response; could not parse JSON")
+
+    def _matches(val: Any) -> bool:
+        return expect_type is None or isinstance(val, expect_type)
+
+    candidates = [cleaned]
+    fence_match = re.search(r"```(?:json)?\s*\n?(.*?)\n?\s*```", cleaned, re.DOTALL | re.IGNORECASE)
+    if fence_match:
+        fenced = fence_match.group(1).strip()
+        if fenced and fenced != cleaned:
+            candidates.append(fenced)
+
+    for cand in candidates:
+        try:
+            direct = json.loads(cand)
+        except json.JSONDecodeError:
+            continue
+        if _matches(direct):
+            return direct
+
+    # Scan with JSONDecoder to handle prose prefixes, inline braces, and nested structures.
+    decoder = json.JSONDecoder()
+    allow_obj = expect_type is None or (
+        isinstance(expect_type, tuple) and dict in expect_type
+    ) or expect_type is dict
+    allow_arr = expect_type is None or (
+        isinstance(expect_type, tuple) and list in expect_type
+    ) or expect_type is list
+    openers = set()
+    if allow_obj:
+        openers.add("{")
+    if allow_arr:
+        openers.add("[")
+    if not openers:
+        openers = {"{", "["}
+
+    decoded: list[tuple[int, int, Any]] = []
+    for start, ch in enumerate(cleaned):
+        if ch not in openers:
+            continue
+        try:
+            val, consumed = decoder.raw_decode(cleaned[start:])
+        except json.JSONDecodeError:
+            continue
+        if _matches(val):
+            decoded.append((start + consumed, start, val))
+
+    if decoded:
+        # Prefer the value ending latest; break ties in favor of the outermost (earliest-starting) one.
+        _end, _start, val = max(decoded, key=lambda item: (item[0], -item[1]))
+        return val
+
+    raise ValueError(f"Could not parse JSON from LLM response: {cleaned[:500]}...")
+
+
+def unwrap_plain_text_document(text: str) -> str:
+    """Unwrap accidental Markdown fences or single-document JSON wrappers around prose.
+
+    Leaves genuine multi-field structured JSON payloads untouched so downstream
+    validators (e.g. ``_clinical_document``) still catch non-prose dumps loudly.
+    """
+    if not isinstance(text, str):
+        return text
+    cleaned = strip_reasoning_blocks(text).strip()
+    if not cleaned:
+        return cleaned
+
+    # Unwrap a single outer Markdown code fence (e.g. ```markdown ... ``` or ```text ... ```)
+    fence = _FENCED_BLOCK_RE.match(cleaned)
+    if fence:
+        inner = fence.group(1).strip()
+        if inner:
+            cleaned = inner
+
+    # Unwrap an accidental JSON document wrapper (e.g. {"note": "..."} or {"document": "..."})
+    if cleaned.startswith(("{", "[")):
+        try:
+            parsed = json.loads(cleaned)
+        except json.JSONDecodeError:
+            return cleaned
+        if isinstance(parsed, dict):
+            # Named clinical-document wrapper key when dict only holds one text body (+ optional simple metadata)
+            for key in _DOCUMENT_JSON_KEYS:
+                val = parsed.get(key)
+                if isinstance(val, str) and val.strip() and len(parsed) <= 2:
+                    other_vals = [v for k, v in parsed.items() if k != key]
+                    if all(isinstance(v, (str, int, float, type(None))) for v in other_vals):
+                        return val.strip()
+            # Single-key dict holding a prose string (not a short scalar/code)
+            if len(parsed) == 1:
+                only_val = next(iter(parsed.values()))
+                if isinstance(only_val, str) and len(only_val.strip()) >= 20:
+                    return only_val.strip()
+        elif isinstance(parsed, list) and parsed and all(isinstance(x, str) and x.strip() for x in parsed):
+            # Do not collapse tagged event timelines like ["<demographics> ...", ...]
+            if not any(re.match(r"^\s*<\w+>", x) for x in parsed):
+                return "\n\n".join(x.strip() for x in parsed)
+
+    return cleaned
 
 
 def is_nemotron_3_5(model_name: Optional[str]) -> bool:
@@ -83,10 +226,13 @@ class LLMClient:
 
     def _content(self, response):
         choice = response.choices[0]
+        raw = choice.message.content
         if self.config.reject_incomplete:
-            if choice.finish_reason != "stop" or not (choice.message.content or "").strip():
+            if choice.finish_reason != "stop" or not (raw or "").strip():
                 raise ValueError(f"Incomplete generation: finish_reason={choice.finish_reason!r}")
-        return choice.message.content
+        if isinstance(raw, str):
+            return strip_reasoning_blocks(raw)
+        return raw
     
     def _request_sampling_kwargs(
         self, temperature: Optional[float], max_tokens: Optional[int]
@@ -209,35 +355,5 @@ class LLMClient:
     
     @staticmethod
     def _parse_json(text: str) -> Dict[str, Any]:
-        """
-        Parse JSON from LLM response, handling code blocks and extra text.
-        
-        Args:
-            text: Raw LLM response text
-            
-        Returns:
-            Parsed JSON dictionary
-        """
-        # Try direct parse first
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError:
-            pass
-        
-        # Try to extract JSON from code block
-        code_block_match = re.search(r'```(?:json)?\s*\n?(.*?)\n?```', text, re.DOTALL)
-        if code_block_match:
-            try:
-                return json.loads(code_block_match.group(1).strip())
-            except json.JSONDecodeError:
-                pass
-        
-        # Try to find JSON object in text
-        json_match = re.search(r'\{.*\}', text, re.DOTALL)
-        if json_match:
-            try:
-                return json.loads(json_match.group(0))
-            except json.JSONDecodeError:
-                pass
-        
-        raise ValueError(f"Could not parse JSON from LLM response: {text[:500]}...")
+        """Parse a JSON object from an LLM response, handling fences, reasoning, and commentary."""
+        return parse_json_response(text, expect_type=dict)

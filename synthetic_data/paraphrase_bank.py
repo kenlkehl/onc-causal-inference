@@ -16,6 +16,7 @@ import re
 from tempfile import NamedTemporaryFile
 import time
 
+from .llm_client import parse_json_response
 from .saved_dgp import _checkpoint, _digest, _read_checkpoint
 from .study_designs import DEFAULT_BANK, load_bank
 
@@ -197,7 +198,7 @@ class _NemotronParaphraser:
                 last_err = ValueError(f"Incomplete generation ({choice.finish_reason})")
                 continue
             try:
-                parsed = json.loads(content)
+                parsed = parse_json_response(content, expect_type=dict)
                 validated = validator(parsed)
                 _checkpoint(path, identity, {"parsed": parsed})
                 return validated

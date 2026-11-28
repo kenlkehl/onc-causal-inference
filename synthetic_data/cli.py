@@ -16,6 +16,7 @@ from tqdm import tqdm
 from .config import SyntheticDataConfig, LLMConfig, StructuredDataConfig, DEFAULT_CLINICAL_QUESTION
 from .dgp_terms import NONLINEARITIES
 from .generator import generate_synthetic_dataset
+from .llm_client import parse_json_response
 
 logger = logging.getLogger(__name__)
 
@@ -120,15 +121,9 @@ def parse_extraction_response(
     response = strip_reasoning_prefix(response, reasoning_marker)
     response = response.strip()
 
-    json_match = re.search(r'\{[^{}]*\}', response, re.DOTALL)
-    if json_match:
-        json_str = json_match.group(0)
-    else:
-        json_str = response
-
     try:
-        parsed = json.loads(json_str)
-    except json.JSONDecodeError:
+        parsed = parse_json_response(response, expect_type=dict)
+    except ValueError:
         logger.warning(f"Could not parse JSON response: {response[:200]}")
         result = {}
         for conf in confounders:
