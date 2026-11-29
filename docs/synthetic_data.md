@@ -823,6 +823,25 @@ Saved-DGP expansion is designed for long runs:
   resume in that directory.
 - Each request is tried three times. Truncated responses are rejected rather
   than stored as partial records, and the run stops after ten patients fail.
+- **General LLM response normalization & timeline parsing (`synthetic_data/llm_client.py`,
+  `synthetic_data/generator.py`):** All `LLMClient` calls automatically strip closed
+  reasoning blocks (`<think>...</think>`, `<reasoning>...</reasoning>`,
+  `<|channel>thought...<channel|>`). Structured JSON callers (`LLMClient._parse_json`,
+  `paraphrase_bank.py`, `nemotron_bank.py`, `cli.py`) share `parse_json_response`
+  (`json.JSONDecoder.raw_decode` scanning with fence/commentary handling). Plain-text
+  clinical note callers share `NOTE_OUTPUT_FORMAT` and `unwrap_plain_text_document`
+  (unwrapping accidental Markdown fences or single-document JSON wrappers like
+  `{"note": "..."}` while letting `_clinical_document` reject multi-field JSON dumps).
+  Event-timeline parsing (`_parse_event_timeline`) accepts raw `<tag>` lines, Markdown
+  fences/bullets, optional closing tags, JSON dict arrays, single-key event dicts, and
+  JSON string arrays (`{"events": ["<demographics> ...", "<clinical_note> ..."]}` commonly
+  emitted by Nemotron 3.5).
+- **Multi-cancer Nemotron-120B benchmark generator (`scripts/generate_multicancer_complex_benchmarks.py`):**
+  Generates both Part 1 (six held-out wide `P = 99–100` longitudinal Full-LLM cohorts across
+  myeloma, glioma, bladder, endometrial, breast, and cervical cancer, auto-re-equated into
+  `artifacts/llm_eval_cohorts_complex`) and Part 2 (120-feature 2-stage LLM clinical prose
+  corpora across myeloma, HCC, mCRC, and ER+ breast cancer under
+  `/data1/ken/pcori_dev/oci_bench_complex/corpora`).
 - An exclusive lock (`.generation.lock`) prevents two processes from writing
   the same directory.
 - In addition to `dataset.parquet` and `metadata.json` (which records the

@@ -196,7 +196,27 @@ $$\mathcal{L} = \mathcal{L}_{\text{outcome}}^{\text{sinh-129}} + 2.0\,\mathcal{L
 | **Run 2 (v2 7.38M, Decoupled)** | `artifacts/tabular_causal_pfn_v2_p2000` | v2 3-family OCI mixture (`50/25/25`) | `15,000` / `120,000` | `80..3,000` / `20..2,000` | **Complete** (`best = s13,000`) | `0.1187` (`within_r = +0.502`) | **`0.1150`** | **`+0.503`** | **`0.895`** (sig) | **`0.032 / 0.015` (`2.1×`)** |
 | **Run 3 (v3 18.88M, H200 Flagship)** | `artifacts/tabular_causal_pfn_v3_h200` | v3 5-family + fragmented + colliders (`30/15/20/18/17`) | `30,000` / `360,000` (`16.79h`) | `80..8,000` / `20..3,500` | **Complete** (`best = s25,000`) | `0.1189` (5-fam) / **`0.0979`** (nemotron) | **`0.1149`** (`0.0941` @ `N=4k`) | `+0.437` (**`+0.703`** @ `N=4k`) | **`0.905`** (**`0.959`** @ `N=4k`) | **`0.014 / 0.009` (`1.6×`)** |
 | **Run 4 (v4 34.60M, H200 Pairwise-ARD)** | `artifacts/tabular_causal_pfn_v4_h200` | v4 de-aliased 6-family interacting + cosine-MaxSim (`20/12/18/18/16/16`) | `40,000` / `480,000` (`34.23h`) | `80..8,000` / `20..3,500` | **Complete (`best = s40,000`)** | **`0.1277`** (6-fam; `0.1064` nemotron; Arm `0.1471`, ScrR `0.2018`) | **`0.1290`** (**`0.1083`** @ `N=4k`) | `+0.351` (**`+0.552`** @ `N=4k`) | `0.857` (**`0.934`** @ `N=4k`) | **`0.014 / 0.008` (`1.8×` @ `N=4k`)** |
-| **Run 5 (v5 34.60M, H200 Universal Epistasis & Dense)** | `artifacts/tabular_causal_pfn_v5_h200` | v5 de-aliased 7-family universal + `dense_conf=0.30` (`16/10/16/16/14/14/14`) | `45,000` / `540,000` | `80..8,000` / `20..3,500` | **Queued / Ready** | `—` | `—` | `—` | `—` | `—` |
+| **Run 5 (v5 34.60M, H200 Universal Epistasis & Dense)** | `artifacts/tabular_causal_pfn_v5_h200` | v5 de-aliased 7-family universal + `dense_conf=0.30` (`16/10/16/16/14/14/14`) | `45,000` / `540,000` (`53.97h`) | `80..8,000` / `20..3,500` | **Complete (`best = s45,000`)** | **`0.1175`** (7-fam; **`0.1046`** nemotron; Arm `0.1426`, ScrR `0.2198`) | **`0.1156`** (**`0.1123`** @ `N=4k`) | `+0.350` (**`+0.524`** @ `N=4k`) | `0.864` (**`0.932`** @ `N=4k`) | **`0.009 / 0.006` (`1.5×` @ `N=4k`)** |
+
+### Final Held-Out Stress Tests: v5 (`34.60M`, `45,000` steps / `540k` studies, `best = s45,000`) on 7-Family Universal Suite
+
+Monotonic dev-eval scaling on 64 fixed held-out 7-family studies (`P = 500, N_ctx = 800`, Arm-Mean `0.1535`, Scr-32 Ridge-R `0.1608`): `cate_rmse = 0.1349 (1k) → 0.1296 (10k) → 0.1267 (18k) → 0.1263 (27k) → 0.1264 (31k) → 0.1259 (40k) → 0.1257 (45k)` (`within_r = +0.274 → +0.375 → +0.399 → +0.401 → +0.414 → +0.422`, `risk_rmse = 0.1798 → 0.1662 → 0.1637 → 0.1622`, `role_auroc = 0.810 → 0.843`, `null_hte = 0.0645 → 0.0579`). An empirical audit across 600 sampled v5 prior studies verified that v5 stays predominantly sparse rather than over-dense (`91%` sparse, median `9` confounders / `5` modifiers, `0.0%` >100 active covariates).
+
+| Benchmark | `cate_rmse` ↓ | Arm-Mean ↓ | Scr-32 Ridge-R ↓ | `within_r` ↑ | `pool_r` ↑ | `risk_rmse` ↓ | `prop_rmse` ↓ | `ate_rmse` ↓ | `null_hte` ↓ | `role_auroc` ↑ | `g_e` (Conf / Inst) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **7-Family Mix `P = 50` (`N=800`)** | **`0.1206`** | `0.1479` | `0.1932` | `+0.387` | `+0.699` | `0.1598` | `0.1570` | `0.0399` | `0.0573` | `0.832` | `0.011 / 0.009` |
+| **7-Family Mix `P = 200` (`N=800`)** | **`0.1121`** | `0.1386` | `0.1717` | `+0.393` | `+0.725` | `0.1539` | `0.1699` | `0.0402` | `0.0592` | `0.860` | `0.009 / 0.007` |
+| **7-Family Mix `P = 500` (`N=800`)** | **`0.1175`** | `0.1426` | `0.2198` | `+0.373` | `+0.734` | `0.1542` | `0.1705` | `0.0414` | `0.0544` | `0.859` | `0.008 / 0.005` |
+| **7-Family Mix `P = 2,000` (`N=800`)** | **`0.1156`** | `0.1400` | `0.1722` | `+0.350` | `+0.692` | `0.1555` | `0.1772` | `0.0390` | `0.0551` | `0.864` | `0.007 / 0.004` |
+| **7-Family Mix `P = 3,500` (`N=800`)** | **`0.1214`** | `0.1439` | `0.1805` | `+0.373` | `+0.725` | `0.1574` | `0.1831` | `0.0379` | `0.0626` | `0.858` | `0.006 / 0.004` |
+| **7-Family Mix `P = 2,000` (`N=4,000`)** | **`0.1123`** | `0.1461` | `0.1949` | **`+0.524`** | **`+0.764`** | **`0.1354`** | **`0.1642`** | **`0.0250`** | **`0.0510`** | **`0.932`** | `0.009 / 0.006` |
+| `nemotron_design P = 500` / `2,000` | **`0.1046` / `0.1126`** | `0.1542` / `0.1474` | `0.2786` / `0.2392` | **`+0.555` / `+0.486`** | **`+0.799` / `+0.740`** | **`0.1442` / `0.1493`** | `0.1694` / `0.1750` | `0.0388` / `0.0405` | **`0.0522`** / `0.0549` | `0.922` / `0.917` | `0.009/0.004` |
+| `reequation_calc P = 500` / `2,000` | **`0.1202` / `0.1233`** | `0.1481` / `0.1518` | `0.1688` / `0.1641` | **`+0.396` / `+0.367`** | `+0.678` / `+0.716` | `0.1550` / `0.1613` | `0.1719` / `0.1708` | `0.0358` / `0.0395` | **`0.0474`** / `0.0646` | `0.919` / `0.908` | `0.009/0.007` |
+| `sparse_oci P = 500` / `2,000` | `0.1247` / `0.1290` | `0.1467` / `0.1467` | `0.1555` / `0.1660` | `+0.349` / `+0.257` | `+0.707` / `+0.649` | `0.1546` / `0.1679` | `0.1828` / `0.1915` | `0.0375` / `0.0441` | `0.0618` / `0.0705` | `0.824` / `0.830` | `0.007/0.004` |
+| `causal_scm P = 500` / `2,000` | **`0.1214` / `0.1146`** | `0.1486` / `0.1356` | `0.1585` / `0.1576` | **`+0.475` / `+0.394`** | `+0.709` / `+0.698` | `0.1526` / `0.1567` | `0.1723` / `0.1793` | `0.0394` / `0.0419` | `0.0589` / `0.0561` | `0.922` / `0.916` | `0.008/0.007` |
+| `tree_subgroup P = 500` / `2,000` | **`0.1291` / `0.1248`** | `0.1454` / `0.1364` | `0.1586` / `0.1730` | **`+0.311` / `+0.259`** | `+0.693` / `+0.664` | `0.1584` / `0.1652` | `0.1759` / `0.1767` | `0.0345` / `0.0375` | `0.0610` / `0.0628` | `0.807` / `0.805` | `0.006/0.004` |
+| `interacting_clinical P = 500` / `2,000` | **`0.1340` / `0.1313`** | `0.1450` / `0.1459` | `0.1669` / `0.1586` | **`+0.257` / `+0.196`** | **`+0.668` / `+0.631`** | `0.1741` / `0.1708` | `0.1884` / `0.1816` | `0.0386` / `0.0333` | `0.0566` / `0.0507` | `0.809` / `0.802` | `0.006/0.004` |
+| `universal_nonparametric P = 500` / `2,000` | **`0.1216` / `0.1256`** | `0.1302` / `0.1356` | `0.1465` / `0.1612` | `+0.237` / `+0.222` | `+0.654` / `+0.676` | `0.1752` / `0.1790` | `0.1848` / `0.1938` | `0.0371` / `0.0312` | `0.0531` / `0.0531` | `0.756` / `0.769` | `0.005/0.003` |
 
 ### Final Held-Out Stress Tests: v4 (`34.60M`, `40,000` steps / `480k` studies, `best = s40,000`) on 6-Family Interacting Suite
 
@@ -317,7 +337,9 @@ Evaluated **v1 (`step 12,000`)** and **v2 (`best_checkpoint.pt`, `step 13,000`)*
 | v3 `SparseTabularCausalPFN` (raw, *hit `miss>0.55` shortcut*) | `0.2036` | `0.1752` | `+0.1540` | `+0.217` | `+0.277` | `0.0832` | `0.3214` | `10.55s` |
 | **v3 `SparseTabularCausalPFN` (`max_miss <= 0.55`, diagnostic)** | **`0.1150`** | **`0.0864`** | `+0.0414` | **`+0.568`** | **`+0.577`** | `—` | **`0.1843`** | `~10s` |
 | v4 `SparseTabularCausalPFN` (s13k, *32.5% trained*, raw unmasked) | `0.1214` | `0.0940` | `+0.0456` | `+0.451` | `+0.447` | `0.0770` | `0.1845` | `11.27s` |
-| **v4 `SparseTabularCausalPFN` (`s40k` final, raw unmasked, `P=6,796`)** | **`0.1190`** | **`0.0915`** | **`+0.0420`** | **`+0.477`** | **`+0.458`** | `0.086` | **`0.1848`** | **`~1.1s`** |
+| **v4 `SparseTabularCausalPFN` (`s40k` final, raw unmasked, `P=6,796`)** | `0.1190` | `0.0915` | `+0.0420` | `+0.477` | `+0.458` | `0.086` | `0.1848` | `~1.1s` |
+| **Option B `v6 (s800)` [`tab-head`, raw unmasked, `P=6,796`]** | **`0.1127`** | **`0.0855`** | **`+0.0233`** | **`+0.479`** | **`+0.471`** | `—` | `0.1854` | `~1.1s` |
+| **v5 `SparseTabularCausalPFN` (`s45k` final, raw unmasked, `P=6,796`)** | `0.1221` | `0.0944` | `+0.0442` | `+0.447` | `+0.410` | `—` | **`0.1838`** | `~1.2s` |
 
 - **Blind confounder discovery (zero knowledge of column names):** **11 of the top 11** ranked confounders across ~1,600 columns were direct LLM extractions of all 3 true confounders (`neutrophil_to_lymphocyte_ratio (5/5) p_any_c=0.880`, `age (5/5) 0.395`, `biological_sex==female/male`, `age_group==adult/elderly`, `gender==Female/Male`, `sex==female/male`, `age_at_diagnosis`).
 - **Blind modifier discovery:** Weaker at `N_fit = 800` (`p_any_m ≤ 0.095`), though `brain_metastases_progression_status`, `brain_lesion_characteristics`, `chronic_kidney_disease_status`, and `pemetrexed_cycle_status` surfaced in the top 12.
@@ -338,7 +360,9 @@ Evaluated **v1 (`step 12,000`)** and **v2 (`best_checkpoint.pt`, `step 13,000`)*
 | v3 `SparseTabularCausalPFN` (raw, *hit `miss>0.55` shortcut*) | `0.2225` | `0.1821` | `+0.1420` | `+0.604` | `+0.621` | `0.1441` | `0.3252` | `11.56s` |
 | **v3 `SparseTabularCausalPFN` (`max_miss <= 0.55`, diagnostic)** | `0.1966` | `0.1593` | **`+0.1046`** | `+0.641` | `+0.623` | `—` | `0.2118` | `~10s` |
 | v4 `SparseTabularCausalPFN` (s13k, *32.5% trained*, raw unmasked) | `0.2176` | `0.1747` | `+0.1298` | `+0.585` | `+0.570` | `0.1430` | `0.2163` | `9.36s` |
-| **v4 `SparseTabularCausalPFN` (`s40k` final, raw unmasked, `P=6,560`)** | **`0.1906`** | **`0.1506`** | **`+0.0872`** | **`+0.627`** | **`+0.616`** | `—` | `0.2025` | **`~1.1s`** |
+| **v4 `SparseTabularCausalPFN` (`s40k` final, raw unmasked, `P=6,560`)** | `0.1906` | `0.1506` | `+0.0873` | `+0.627` | `+0.616` | `—` | `0.2025` | `~1.1s` |
+| **Option B `v6 (s800)` [`tab-head`, raw unmasked, `P=6,560`]** | **`0.1883`** | **`0.1479`** | **`+0.0847`** | `+0.629` | `+0.620` | `—` | `0.2046` | `~1.1s` |
+| **v5 `SparseTabularCausalPFN` (`s45k` final, raw unmasked, `P=6,560`)** | `0.1927` | `0.1527` | `+0.0978` | **`+0.638`** | **`+0.625`** | `—` | `0.2064` | `~1.2s` |
 
 - **Blind confounder discovery:** Top 12 ranked confounders were again dominated by all 3 true confounders (`neutrophil_to_lymphocyte_ratio (5/5) p_any_c=0.788`, `gender==male/female`, `ecog_components==ECOG 2/1`, `biological_sex`, `activity_tolerance==ECOG 1`, `performance_status==1`, `functional_capacity==impaired`).
 - **Blind modifier discovery:** Top 5 ranked modifiers surfaced `comprehensive_metabolic_panel_status`, `renal_profile_stability`, and **`creatinine_clearance (5/5)`** — which received the **highest `gate_tau = 0.143`** across all ~1,500 columns.
@@ -350,21 +374,25 @@ Evaluated **v1 (`step 12,000`)** and **v2 (`best_checkpoint.pt`, `step 13,000`)*
 
 ### Next External Benchmarks & Section 5: Out-of-Family Complex Tabular Stress Benchmark (`S7`–`S12b` + 5 Non-NSCLC Oncology Contexts)
 
-Evaluated finished **Tabular v4 (`s40k`)** strictly **zero-shot** (`N_ctx = 800`, `N_q = 200`, `TabularPreprocessor` fitted on context only) across **51 complex out-of-family cells (`10,200` held-out queries)** in `/data1/ken/pcori_dev/oci_bench_complex/` (`scripts/eval_option_a_v4.py`, `artifacts/eval_option_a_v4/summary.md`):
+Evaluated finished **Tabular v4 (`s40k`)**, **Option B `v6 (s800)` [`tab-head`]**, and **Tabular v5 (`s45k`)** strictly **zero-shot** (`N_ctx = 800`, `N_q = 200`, `TabularPreprocessor` fitted on context only) across the **exact same 51 complex out-of-family cells (`10,200` held-out queries)** in `/data1/ken/pcori_dev/oci_bench_complex/` (`scripts/eval_option_a_v4.py`, `artifacts/tabular_causal_pfn_v5_h200/eval_option_a/summary.md`):
 
-| Group (`3` seeds each) | `zero_cate_rmse` | **PFN-v4 `cate_rmse` ↓** | `within_r` ↑ | `pool_r` ↑ | `prop_rmse` ↓ | `ate_rmse` ↓ | Regime |
-|---|---:|---:|---:|---:|---:|---:|---|
-| **OVERALL (51 cells)** | `0.2446` | **`0.1793`** | **`+0.252`** | **`+0.628`** | `0.2029` | **`0.0471`** | Mixed complex OOD |
-| `S7` (null-HTE nonlinear conf.) | `0.0000` | **`0.0596`** | `+0.000` | `+0.000` | **`0.1035`** | `0.0425` | Clean null shrinkage |
-| `S8` (pure-epistatic crossover) | `0.0835` | `0.0895` | `+0.099` | `+0.056` | `0.1813` | `0.0372` | **Frontier #1 (motivated v5 all-pairs scan)** |
-| `S9` (multi-way subgroup trees) | `0.2491` | **`0.1956`** | **`+0.607`** | `+0.584` | `0.1719` | `0.0538` | Strong zero-shot tree HTE |
-| `S10` (Bochner RFF + rational) | `0.4249` | **`0.2077`** | **`+0.606`** | **`+0.807`** | **`0.1364`** | `0.1148` | Strong OOD nonparametric GP transfer |
-| `S11` (composite) | `0.1520` | **`0.1294`** | **`+0.408`** | `+0.524` | `0.1600` | **`0.0265`** | Strong composite transfer |
-| `S12a` / `S12b` (NSCLC 120-feat dense) | `0.2350` / `0.3045` | **`0.1677` / `0.1939`** | `+0.294` / `+0.261` | `+0.592` / `+0.628` | `0.1897` / `0.2294` | `0.0348` / `0.0577` | Dense `15–50` variable width |
-| `mc_breast_er_pos` `S12a` / `S12b` | `0.2598` / `0.2047` | `0.2035` / `0.1894` | `+0.169` / `+0.141` | `+0.302` / `+0.394` | `0.2241` / `0.2373` | `0.0289` / `0.0182` | **Frontier #2 (motivated v5 `dense_conf=0.30`, `attn_slots=64`)** |
-| `mc_hcc` `S12a` / `S12b` | `0.2369` / `0.2126` | `0.1673` / `0.2002` | `+0.347` / `+0.122` | `+0.670` / `+0.338` | `0.2086` / `0.2170` | `0.0218` / `0.0360` | Multi-cancer 120-feat dense |
-| `mc_mcrc` `S12a` / `S12b` | `0.3185` / `0.1945` | `0.2175` / `0.1795` | `+0.217` / `+0.130` | `+0.531` / `+0.341` | `0.2470` / `0.2032` | `0.0597` / `0.0163` | Multi-cancer 120-feat dense |
-| `mc_mcrpc` `S12a` / `S12b` | `0.1710` / `0.2362` | `0.1535` / `0.1852` | `+0.121` / `+0.232` | `+0.167` / `+0.478` | `0.2118` / `0.2012` | `0.0217` / `0.0581` | Multi-cancer 120-feat dense |
-| `mc_myeloma` `S12a` / `S12b` | `0.2708` / `0.2966` | `0.2154` / `0.2053` | `+0.102` / `+0.168` | `+0.549` / `+0.637` | `0.2379` / `0.2292` | `0.0172` / `0.0477` | Multi-cancer 120-feat dense |
+| Group (`3` seeds each) | `zero_cate` | **v4 (`s40k`) `cate` / `wr` / `prop`** | **OptB v6 (`s800`) `cate` / `wr`** | **v5 (`s45k`) `cate` / `wr` / `prop`** | Regime & v4 → v5 Delta |
+|---|---:|---:|---:|---:|---|
+| **OVERALL (51 cells)** | `0.2446` | **`0.1793`** / `+0.252` / `0.2029` | `0.1795` / `+0.252` | `0.1798` / `+0.251` / **`0.1999`** | Better `prop` (`-0.003`), tied overall CATE |
+| `S7` (null-HTE nonlinear conf.) | `0.0000` | `0.0596` / `+0.000` / `0.1035` | `0.0550` / `+0.000` | **`0.0541`** / `+0.000` / **`0.1023`** | **Clear v5 win (`-0.0055` null RMSE)** |
+| `S8` (pure-epistatic crossover) | `0.0835` | **`0.0895`** / **`+0.100`** / **`0.1813`** | `0.0893` / `+0.066` | `0.0911` / `+0.079` / `0.1832` | **Still SNR-limited at `N=800` binary (`P=120`)** |
+| `S9` (multi-way subgroup trees) | `0.2491` | `0.1956` / `+0.607` / `0.1719` | `0.1967` / `+0.603` | **`0.1902`** / **`+0.644`** / **`0.1656`** | **Clear v5 win (`+0.037` within-r, `-0.006` prop)** |
+| `S10` (Bochner RFF + rational) | `0.4249` | `0.2077` / `+0.605` / `0.1364` | **`0.2043`** / `+0.625` | `0.2160` / **`+0.627`** / **`0.1355`** | Higher `within_r` (`+0.627`), higher ATE (`0.133` vs `0.115`) |
+| `S11` (composite) | `0.1520` | `0.1294` / `+0.409` / `0.1600` | **`0.1289`** / **`+0.426`** | `0.1312` / `+0.285` / **`0.1530`** | Better `prop` (`-0.007`), weaker `wr` |
+| `S12a` / `S12b` (NSCLC 120-feat dense) | `0.235 / 0.305` | `0.1677 / 0.1939` (`+0.294/+0.260`) | `0.1697 / 0.1951` | `0.1681 /` **`0.1930`** (**`+0.303/+0.291`**, `prop 0.185/0.224`) | **Stronger dense `within_r` & `prop` (`-0.005`)** |
+| `mc_breast_er_pos` `S12a` / `S12b` | `0.260 / 0.205` | `0.2035 / 0.1894` (`+0.169/+0.141`) | `0.2030 / 0.1898` | **`0.2012 / 0.1882`** (**`+0.213/+0.159`**) | **Clear v5 dense win (`+0.044` wr on `S12a`)** |
+| `mc_hcc` `S12a` / `S12b` | `0.237 / 0.213` | **`0.1673`** / `0.2002` (`+0.346/+0.122`) | `0.1690 / 0.2007` | `0.1683 /` **`0.1999`** (`+0.310/`**`+0.136`**) | Mixed (`S12b` better, `S12a` slightly lower) |
+| `mc_mcrc` `S12a` / `S12b` | `0.319 / 0.195` | **`0.2175`** / `0.1795` (`+0.217/+0.130`) | `0.2188 /` **`0.1789`** | `0.2234 / 0.1802` (`+0.208/+0.121`, `prop -0.005`) | Better `prop`, higher `S12a` ATE |
+| `mc_mcrpc` `S12a` / `S12b` | `0.171 / 0.236` | `0.1535 / 0.1852` (`+0.121/+0.233`) | **`0.1528`** / `0.1853` | `0.1539 /` **`0.1839`** (`+0.117/`**`+0.247`**) | Stronger `S12b` dense (`+0.014` wr, `-0.003` prop) |
+| `mc_myeloma` `S12a` / `S12b` | `0.271 / 0.297` | **`0.2155 / 0.2053`** (`+0.102/+0.168`) | `0.2158 / 0.2069` | `0.2162 / 0.2057` (**`+0.109`**/`+0.168`, `prop -0.006`) | Lower `prop`, higher `S12a` `within_r` |
 
 - **Finished Stage-2 v4 `s40k` role-discovery confirmation:** On raw unmasked `seed101` (`P = 6,796`), the top 4 calibrated signal columns (`p_signal >= 0.50`) had **100% precision on all 3 true confounders** (`age_at_diagnosis 0.768`, `age 0.762`, `neutrophil_to_lymphocyte_ratio 0.666`, `biological_sex==male 0.552`); on `seed102` (`P = 6,560`), it nailed `neutrophil_to_lymphocyte_ratio (0.765)`, `gender==male (0.485)`, and **`creatinine_clearance (0.634, modifier)`** as the #1 modifier — completely eliminating v3's missingness shortcut.
+- **Empirical v4 vs. v5 Synthesis:**
+  1. **Where v5 improved cleanly:** Every held-out synthetic tabular width (`P = 50: 0.1292 → 0.1206`, `P = 500: 0.1277 → 0.1175`, `P = 2,000: 0.1290 → 0.1156`, `P = 3,500: 0.1256 → 0.1214`), every shared family (`interacting_clinical` `+0.226/+0.162 → +0.257/+0.196`, `causal_scm` `+0.458/+0.377 → +0.475/+0.394`, `tree_subgroup`, `nemotron_design`), null shrinkage (`S7 0.0596 → 0.0541`), multi-way tree subgroups (`S9 0.1956/+0.607 → 0.1902/+0.644`), dense confounding propensity (`Suite 4 prop 0.2029 → 0.1999`), dense `S12b` & `mc_breast_er_pos` (`+0.169 → +0.213`), and Option A Full-LLM `N=200` (`within_r +0.079`) & `dense_50_50` (`within_r +0.307`).
+  2. **Key empirical limit observed on `S8` pure epistasis:** Even with exact all-pairs Robinson scanning (`_robinson_epistasis_all_pairs`) and `38%` pure epistasis in `interacting_clinical`, `S8` (`P = 120`, `N_ctx = 800`, binary outcome, strictly zero main effect on $T$/$Y$/1D HTE) remained near `0.091 / +0.079`, indicating an information-theoretic SNR floor at `N = 800` binary outcomes when scanning $\binom{P}{2} \approx 7{,}140$ candidate pairs (individual interaction $z$-stats sit near the Bonferroni noise ceiling $\sqrt{4\log P}$).
+  3. **Sparse vs. dense calibration trade-off:** Doubling `dense_conf_prob` (`0.15 → 0.30`) + adding `universal_nonparametric` slightly traded sparse-regime ATE calibration (`S0/seed101: 0.1221` vs `v4 0.1190` / `OptB v6 0.1127`; `S10` ATE `0.133` vs `0.115`) in exchange for stronger dense/tree/small-`N` robustness — making v5 an ideal warm-start backbone for Option B `v7` multimodal continued pre-training.

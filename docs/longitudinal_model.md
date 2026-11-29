@@ -277,31 +277,47 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
        Enforces exact patient-disjointness from `TinyOncBERT`'s curated note cutoff
        (`notes_read = 564,224` in `artifacts/tinyoncbert_6l_384d/work/curated/manifest.json`),
        isolating the `37,631` `v23` `train` patients never read by `TinyOncBERT`
-       (`train_unseen`) while keeping `validation` (`8,470`) and `test` (`8,340`) strictly
-       reserved for zero-shot evaluation. Uses balanced round-robin head/tail multi-note
-       sentence extraction (`note_sentences_balanced`, cap `320` clauses across all ~14
-       notes/patient) pre-embedded once into a memory-mapped fp16 cache, paired with
-       train-only clinical factors (~580 covariates extracted from `mmai-clinical-extraction-v4`
-       covering TNM staging, positive & tested-negative biomarkers, alteration classes, drug
-       agents, settings, responses, discontinuation reasons, toxicities, and metastatic sites;
-       refreshable in-place on CPU via `python -m oci.longitudinal.mmai_v23 rebuild-factors`)
-       and GPU chunked context-only SentKM MaxSim (`< 50 MB` VRAM) re-equated on the fly
-       across single-cancer (65%) and pan-cancer (35%) cohorts in notes-only (55%) and
-       hybrid structured+long-note (45%) modes across 4 causal DGP regimes (`sparse_clinical`,
-       `null_hte`, `epistatic_subgroup`, `dense_nonlinear`).
+       (`37,421` with ≥1 non-empty sentence in `train_unseen`, ~53% of `v23` `train`) while
+       keeping `validation` (`8,422` cached / `8,470` total) and `test` (`8,296` cached /
+       `8,340` total) strictly reserved for zero-shot evaluation. Uses balanced round-robin
+       head/tail multi-note sentence extraction (`note_sentences_balanced`, cap `320` clauses
+       across all ~14 notes/patient) pre-embedded once into a memory-mapped fp16 cache
+       (`artifacts/mmai_v23_option_b_cache`), paired with `579` train-only clinical covariates
+       extracted from `mmai-clinical-extraction-v4` (`250` positive biomarkers, `100`
+       tested-negative biomarkers, `100` drug agents, plus `129` TNM/staging, sites,
+       histologies, alteration classes, settings, responses, discontinuation reasons,
+       toxicities, metastatic sites, clinical events, procedures, and note-parsed demographics;
+       refreshable in-place on CPU in ~7.5 min via
+       `python -m oci.longitudinal.mmai_v23 rebuild-factors`) and GPU chunked context-only
+       SentKM MaxSim (`< 50 MB` VRAM) re-equated on the fly across single-cancer (65%) and
+       pan-cancer (35%) cohorts in notes-only (55%) and hybrid structured+long-note (45%) modes
+       across 4 causal DGP regimes (`sparse_clinical`, `null_hte`, `epistatic_subgroup`,
+       `dense_nonlinear`).
      - **5-stream longitudinal simulator (`nemotron_5000.json.gz` `split == "train"` +
        `nemotron_5000_paraphrases.json.gz`; 50% in `v6`, 25% in `v7`):** outcome, CATE, and
        propensity losses across labs, vitals, encounters, PROs, and notes.
      - **Pure-tabular replay (`oci.tabular_pfn.prior.sample_tabular_study`; 50% in `v6`, 40%
        in `v7`):** matches the initial tabular checkpoint's exact `PriorConfig` with full
        6-class role and screener supervision to prevent tabular forgetting.
+   - **Validation selection & host-RAM hardening (`v7`):** Executes `v23` episode generation
+     directly in the main process (reading only fp16 memmaps, zero worker duplication), caps
+     worker arena fragmentation (`MALLOC_ARENA_MAX=2 TOKENIZERS_PARALLELISM=false
+     NUM_WORKERS=3`), evaluates both `nemotron_5000` held-out and `mmai/v23` `validation`
+     every 100 steps, and selects `best_checkpoint.pt` by the 50/50 composite
+     `selection_cate_rmse = 0.5 * (long_cate_rmse + v23_cate_rmse)`.
 
 ```bash
 # Option A zero-shot benchmark suite (default lean sent_256 + ablations)
 ./scripts/run_option_a_eval_h200.sh
 
-# 1. One-time TinyOncBERT-disjoint MMAI v23 pre-embedding & factor cache (~5-7 min on 1x H200)
+# 1. One-time TinyOncBERT-disjoint MMAI v23 pre-embedding & 579-factor cache (~30 min on 1x H200)
 ./scripts/prepare_mmai_v23_cache_h200.sh
+
+# Optional: refresh factor vocabulary/matrices in-place on CPU without re-embedding sentences (~7.5 min)
+python -m oci.longitudinal.mmai_v23 rebuild-factors \
+  --cache-dir artifacts/mmai_v23_option_b_cache \
+  --v23-dir /ksg/kehl_mm_data/mmai/v23/data/no_phi \
+  --extractions-dir /ksg/kehl_mm_data/mmai-clinical-extraction-v4
 
 # 2. Option B v7 continued multimodal pre-training (Tabular v5 + lean sent_256 + 3-way v23 mixing)
 ./scripts/run_longitudinal_option_b_lean_h200.sh
