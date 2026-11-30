@@ -191,8 +191,8 @@ done
 # FULL OPTION-A & COMPLEX OUT-OF-FAMILY BENCHMARK SUITE (STAGE-2 + LLM + S7-S12b)
 # ==============================================================================
 echo "=== Evaluating v5 on Stage-2, Full-LLM cohorts, Complex Full-LLM, and S7-S12b ==="
-"${PYTHON}" "${REPO_ROOT}/scripts/eval_option_a_v4.py" \
-  --tabular-v4-dir "${RUN_DIR}" \
+"${PYTHON}" "${REPO_ROOT}/scripts/eval_multimodal_suite.py" \
+  --tabular-dir "${RUN_DIR}" \
   --backbone-path "${RUN_ROOT}/tinyoncbert_6l_384d" \
   --run5-dir "${RUN_ROOT}/longitudinal_tinyoncbert_v5" \
   --output-dir "${RUN_DIR}/eval_option_a" \

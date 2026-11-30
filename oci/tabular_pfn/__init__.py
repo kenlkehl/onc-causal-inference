@@ -1,8 +1,9 @@
 """High-dimensional sparse tabular causal foundation model (SparseTabularCausalPFN).
 
-Designed for Stage-2 / all-evidence extracted candidate tables with up to P = 2,000+
+Designed for Stage-2 / all-evidence extracted candidate tables with up to P = 3,500+
 candidate features where most columns are noise, collinear duplicates, or pure
-instruments, and only a sparse subset are confounders, prognostics, or effect modifiers.
+instruments, and only a sparse (or dense) subset are confounders, prognostics, or
+effect modifiers.
 """
 
 from .model import (

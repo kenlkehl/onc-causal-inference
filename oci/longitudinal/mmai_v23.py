@@ -1,4 +1,4 @@
-"""MMAI v23 long-note pan-cancer oncology corpus integration for Option B (v7).
+"""MMAI v23 long-note pan-cancer oncology corpus integration for Option B continued pre-training.
 
 Provides:
   1. Exact patient-disjoint split resolution against TinyOncBERT's curated note cutoff
@@ -9,9 +9,9 @@ Provides:
   2. Dual-format ``mmai-clinical-extraction-v4`` structured patient record parsing
      (supporting both consolidated ``patient_records.parquet`` and live checkpoint JSONs in
      ``.n5000_all_nemotron.checkpoints/patient_records/``) with strict train-only clinical
-     vocabulary construction (~130+ note-verified covariates across demographics, stage,
-     organ-system site, histology, biomarkers, prior therapies/agents, trajectory events,
-     and procedures).
+     vocabulary construction (~579 note-verified covariates across demographics, TNM/stage,
+     organ-system site, histology, positive & tested-negative biomarkers, prior therapies/agents,
+     toxicities, metastatic sites, trajectory events, and procedures).
   3. Streaming one-time frozen ``TinyOncBERT`` sentence pre-embedding cache builder using
      balanced multi-note sentence extraction (``note_sentences_balanced``, cap ``320`` clauses
      across all ~14 notes/patient so late/impression/NGS clauses are never truncated) written
@@ -24,7 +24,8 @@ Provides:
 
 CLI:
   python -m oci.longitudinal.mmai_v23 prepare --output-dir artifacts/mmai_v23_option_b_cache
-  python -m oci.longitudinal.mmai_v23 evaluate --cache-dir artifacts/mmai_v23_option_b_cache ...
+  python -m oci.longitudinal.mmai_v23 rebuild-factors --cache-dir artifacts/mmai_v23_option_b_cache
+  python -m oci.longitudinal.mmai_v23 evaluate --cache-dir artifacts/mmai_v23_option_b_cache --split validation ...
 """
 
 from __future__ import annotations
@@ -2268,9 +2269,9 @@ def _build_parser() -> argparse.ArgumentParser:
     rb.add_argument("--min-count", default=10, type=int)
     rb.add_argument("--num-io-threads", default=16, type=int)
 
-    ev = sub.add_parser("evaluate", help="Evaluate a Tabular PFN or Option B model on v23 test/val")
+    ev = sub.add_parser("evaluate", help="Evaluate a Tabular PFN or Option B model on v23 val/test")
     ev.add_argument("--cache-dir", required=True, type=Path)
-    ev.add_argument("--split", default="test")
+    ev.add_argument("--split", default="validation")
     ev.add_argument("--tabular-run-dir", default=None, type=Path)
     ev.add_argument("--option-b-run-dir", default=None, type=Path)
     ev.add_argument("--backbone-path", default=DEFAULT_BACKBONE_PATH, type=Path)

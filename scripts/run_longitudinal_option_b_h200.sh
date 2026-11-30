@@ -43,7 +43,7 @@ fi
 
 RUN_ROOT="${RUN_ROOT:-${REPO_ROOT}/artifacts}"
 RUN_DIR="${RUN_DIR:-${RUN_ROOT}/longitudinal_option_b_v6}"
-TABULAR_V4_DIR="${TABULAR_V4_DIR:-${RUN_ROOT}/tabular_causal_pfn_v4_h200}"
+TABULAR_INIT_DIR="${TABULAR_INIT_DIR:-${TABULAR_V4_DIR:-${RUN_ROOT}/tabular_causal_pfn_v4_h200}}"
 BACKBONE_PATH="${BACKBONE_PATH:-${RUN_ROOT}/tinyoncbert_6l_384d}"
 STRUCTURED_INIT_DIR="${STRUCTURED_INIT_DIR:-${RUN_ROOT}/longitudinal_tinyoncbert_v5}"
 PARAPHRASE_BANK="${PARAPHRASE_BANK:-${REPO_ROOT}/synthetic_data/designs/nemotron_5000_paraphrases.json.gz}"
@@ -54,7 +54,7 @@ NUM_WORKERS="${NUM_WORKERS:-6}"
 echo "=== Option B (v6) Hybrid Warm-Started Multimodal Fine-Tuning ==="
 echo "Using PYTHON=${PYTHON}"
 echo "Using RUN_DIR=${RUN_DIR}"
-echo "Using TABULAR_V4_DIR=${TABULAR_V4_DIR}"
+echo "Using TABULAR_INIT_DIR=${TABULAR_INIT_DIR}"
 echo "Using BACKBONE_PATH=${BACKBONE_PATH}"
 echo "Using STRUCTURED_INIT_DIR=${STRUCTURED_INIT_DIR}"
 echo "Using PARAPHRASE_BANK=${PARAPHRASE_BANK}"
@@ -65,7 +65,7 @@ echo "Using STEPS=${STEPS} NUM_WORKERS=${NUM_WORKERS} DEVICE=${DEVICE}"
 # ==============================================================================
 "${PYTHON}" -m oci.longitudinal.option_b train \
   --run-dir "${RUN_DIR}" \
-  --tabular-init-dir "${TABULAR_V4_DIR}" \
+  --tabular-init-dir "${TABULAR_INIT_DIR}" \
   --backbone-path "${BACKBONE_PATH}" \
   --structured-init-dir "${STRUCTURED_INIT_DIR}" \
   --paraphrase-bank "${PARAPHRASE_BANK}" \
@@ -122,11 +122,11 @@ echo "=== Running 1,000-study held-out paraphrased evaluation for Option B (v6) 
   --output "${RUN_DIR}/eval_n5000_1000studies.json"
 
 # ==============================================================================
-# STAGE 3: FULL HEAD-TO-HEAD BENCHMARK (STAGE-2 + 16 LLM + 44 COMPLEX LLM + COMPLEX TABULAR)
+# STAGE 3: FULL HEAD-TO-HEAD BENCHMARK (STAGE-2 + REALISTIC LLM + COMPLEX LLM + COMPLEX TABULAR)
 # ==============================================================================
 echo "=== Running full Option A vs Option B (v6) vs Run 5 benchmark suite ==="
-"${PYTHON}" "${REPO_ROOT}/scripts/eval_option_a_v4.py" \
-  --tabular-v4-dir "${TABULAR_V4_DIR}" \
+"${PYTHON}" "${REPO_ROOT}/scripts/eval_multimodal_suite.py" \
+  --tabular-dir "${TABULAR_INIT_DIR}" \
   --backbone-path "${BACKBONE_PATH}" \
   --run5-dir "${STRUCTURED_INIT_DIR}" \
   --option-b-run-dir "${RUN_DIR}" \

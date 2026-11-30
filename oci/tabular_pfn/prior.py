@@ -1,47 +1,53 @@
-"""Vectorized OCI-aligned 6-family high-dimensional sparse tabular causal prior.
+"""Vectorized OCI-aligned 7-family high-dimensional sparse & dense tabular causal prior.
 
 Generates synthetic observational studies with N up to 10,000+ and P up to 4,000+
-candidate features by mixing six fast vectorized DGP families:
+candidate features by mixing seven fast vectorized DGP families:
 
-  1. ``sparse_oci`` (default 20%):
-     High-dimensional all-evidence clinical tables with 50–99.5% noise, explicit
+  1. ``sparse_oci`` (default 16%):
+     High-dimensional all-evidence clinical tables with 50–99.5% noise (and optional
+     dense confounding regimes up to 42 confounders / 26 modifiers), explicit
      6-class causal roles (``noise``, ``instrument``, ``prognostic``, ``confounder``,
      ``modifier``, ``dual_role``), multi-level mutually exclusive Dirichlet one-hot
-     categorical blocks, heavy-tailed labs & zero-inflated counts, optional dense
-     weak-confounding regimes, collinear noisy proxies, block-correlated factor
-     noise, rich 1D nonlinearities + confounder×confounder / confounder×modifier /
-     modifier×modifier interactions (20% pure-epistatic), optional unmeasured
-     confounding (Z-bias!), Stage-1 LLM extraction noise, fragmented synonymous
+     categorical blocks, heavy-tailed labs & zero-inflated counts, collinear noisy
+     proxies, block-correlated factor noise, rich 1D nonlinearities + confounder×confounder /
+     confounder×modifier / modifier×modifier interactions (20% pure-epistatic), optional
+     unmeasured confounding (Z-bias!), Stage-1 LLM extraction noise, fragmented synonymous
      extraction clusters, MCAR/MAR/MNAR + 3-state EHR documentation, occasional
      RCTs, strictly null-HTE studies, and both ``logOR`` and additive ``RD`` scales.
-  2. ``reequation_calc`` (default 12%):
+  2. ``reequation_calc`` (default 10%):
      Exact vectorized implementation of OCI's ``sample_size_calculator/engine.R``
      and ``synthetic_data/reequation.py`` tabular DGP family with optional
      confounder×confounder and confounder×modifier interactions embedded inside
      ``P = 20..4,000`` realistic Stage-2 noise/proxy/instrument/fragmented columns.
-  3. ``nemotron_design`` (default 18% when bundled ``nemotron_5000.json.gz`` exists):
+  3. ``nemotron_design`` (default 16% when bundled ``nemotron_5000.json.gz`` exists):
      Direct tabular episodes drawn from the 4,000 ``split == "train"`` oncology
      study designs in ``synthetic_data/designs/nemotron_5000.json.gz`` with rich
      clinical interactions embedded inside ``P = 20..4,000`` candidate columns.
      The 1,000 ``split == "held_out"`` designs (including 3 unseen cancers) are
      strictly excluded from training and reserved for zero-shot eval.
-  4. ``tree_subgroup`` (default 18%):
+  4. ``tree_subgroup`` (default 16%):
      Clinical decision-tree / multi-way biomarker rule-list subgroup DGP (depth 2–4
      conjunctions including explicit confounder×modifier rules, discontinuous
      cutoffs, piecewise subgroups, near-positivity pockets).
-  5. ``causal_scm`` (default 16%):
+  5. ``causal_scm`` (default 14%):
      General nonlinear Structural Causal Model (layered DAG + 2-layer MLP treatment,
      prognostic, and joint confounder×modifier HTE surfaces) with explicit
      observed-parent and latent-parent M-bias colliders, heavy tails, dense weak
      confounding, and harsh positivity.
-  6. ``interacting_clinical`` (default 16%):
+  6. ``interacting_clinical`` (default 14%):
      Interaction-heavy clinical & multimodal-embedding hybrid prior: coupled
      confounder×confounder propensity interactions, prognostic×confounder outcome
      interactions, strong confounder×modifier / prognostic×modifier /
-     modifier×modifier HTE (30% pure-epistatic crossover with zero marginal modifier
-     slope!), and in 50% of wide cohorts a bounded correlated cosine-MaxSim
+     modifier×modifier HTE (up to 38% pure-epistatic crossover with zero marginal
+     modifier slope!), and in 50% of wide cohorts a bounded correlated cosine-MaxSim
      embedding block mimicking frozen clinical-text representations (e.g.
      ``TinyOncBERT SentKM``) coupled with structured covariates.
+  7. ``universal_nonparametric`` (default 14%):
+     Firewall-clean universal nonparametric, higher-order epistatic, and ultra-dense
+     prior mixing localized Gaussian/Laplace RBF kernel mixtures, 1-to-3-way MARS
+     spline hinge products, 3-layer Swish residual neural fields, and orthogonalized
+     2-/3-way epistasis across both sparse and ultra-dense (15–42 confounders,
+     10–32 modifiers) regimes.
 """
 
 from dataclasses import dataclass

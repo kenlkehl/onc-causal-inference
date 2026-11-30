@@ -1,4 +1,4 @@
-"""Option A shared multimodal feature builder and Option B (v6) hybrid warm-started fine-tuning.
+"""Option A shared multimodal feature builder and Option B hybrid warm-started continued pre-training.
 
 Architecture overview
 ---------------------
@@ -10,20 +10,22 @@ Architecture overview
   and 128-d lexical 1-3gram SVD) and feeds them directly into a frozen
   ``SparseTabularCausalPFN`` head.
 
-* **Option B (v6 Hybrid Warm-Started Fine-Tuning):**
+* **Option B (Hybrid Warm-Started Continued Multimodal Pre-Training):**
   Keeps ``TinyOncBERT`` completely frozen (preserving full-LLM note generalization and avoiding
   10x BERT backprop overhead), keeps all explicit Option-A columns unmixed, and appends
   ``learned_temporal_dim`` (default 24) trainable trajectory columns produced by a lightweight
   ``StructuredTemporalEncoder`` (labs, vitals, encounters, PROs ``EventTransformer`` +
   ``CrossModalTimeline``, optionally warm-started from Longitudinal Run 5) alongside the explicit
-  columns. A ``SparseTabularCausalPFN`` head warm-started from Tabular v4 is lightly fine-tuned
-  jointly with the temporal encoder on a 50/50 mixture of:
-    1. Longitudinal multimodal episodes (``nemotron_5000.json.gz`` ``split == "train"`` +
+  columns. A warm-started ``SparseTabularCausalPFN`` head (e.g. Tabular v4 or v5) is lightly
+  fine-tuned jointly with the temporal encoder on a 2-way or 3-way mixture of:
+    1. Optional long-note pan-cancer MMAI v23 episodes (``TinyOncBERT``-disjoint
+       ``train_unseen`` split; notes-only and hybrid structured+long-note modes).
+    2. Longitudinal 5-stream multimodal episodes (``nemotron_5000.json.gz`` ``split == "train"`` +
        ``nemotron_5000_paraphrases.json.gz``; outcome + CATE + propensity losses, no role loss).
-    2. Pure-tabular replay episodes (``oci.tabular_pfn.prior.sample_tabular_study`` matching
-       Tabular v4's exact ``PriorConfig`` on ``design_split == "train"``; full 6-class role +
-       screener + causal losses), plus an optional L2-SP anchor toward the pretrained Tabular v4
-       weights to prevent tabular forgetting.
+    3. Pure-tabular replay episodes (``oci.tabular_pfn.prior.sample_tabular_study`` matching
+       the initial tabular checkpoint's exact ``PriorConfig`` on ``design_split == "train"``;
+       full 6-class role + screener + causal losses), plus an optional L2-SP anchor toward the
+       pretrained tabular weights to prevent tabular forgetting.
 """
 
 from __future__ import annotations
@@ -903,10 +905,10 @@ def _apply_pairs_diff(
 
 
 # ==============================================================================
-# 4. OPTION B HYBRID MODEL (FROZEN TINYONCBERT + TEMPORAL ENCODER + TABULAR V4)
+# 4. OPTION B HYBRID MODEL (FROZEN TINYONCBERT + TEMPORAL ENCODER + TABULAR PFN)
 # ==============================================================================
 class MultimodalTabularPFN(nn.Module):
-    """Option B (v6) hybrid multimodal CausalPFN with frozen clinical text encoder."""
+    """Option B hybrid multimodal CausalPFN with frozen clinical text encoder."""
 
     def __init__(
         self,
@@ -1685,7 +1687,7 @@ class MultimodalTabularPFN(nn.Module):
         *,
         precision: str = "auto",
     ):
-        """End-to-end longitudinal multimodal forward pass (frozen TinyOncBERT + temporal + Tabular v4)."""
+        """End-to-end longitudinal multimodal forward pass (frozen TinyOncBERT + temporal + Tabular PFN)."""
         device = self.centers.device
         X_exp_ctx, X_exp_q, _ = extract_option_a_features(
             context_rows,
@@ -1775,7 +1777,7 @@ def load_option_b_run(
     prefer_best: bool = True,
     backbone_override: str | Path | None = None,
 ) -> tuple[MultimodalTabularPFN, dict]:
-    """Load a trained Option B (v6) checkpoint cleanly for evaluation or resuming."""
+    """Load a trained Option B checkpoint cleanly for evaluation or resuming."""
     run_dir = Path(run_dir)
     ckpt_path = run_dir / "best_checkpoint.pt"
     if not prefer_best or not ckpt_path.is_file():
@@ -2656,11 +2658,11 @@ def train_option_b(
 # ==============================================================================
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Option B (v6) hybrid warm-started multimodal CausalPFN trainer & evaluator"
+        description="Option B hybrid warm-started multimodal CausalPFN trainer & evaluator"
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    tr = sub.add_parser("train", help="Train or resume Option B (v6) hybrid multimodal model")
+    tr = sub.add_parser("train", help="Train or resume Option B hybrid multimodal model")
     tr.add_argument("--run-dir", required=True, type=Path)
     tr.add_argument("--tabular-init-dir", required=True, type=Path)
     tr.add_argument("--backbone-path", required=True, type=Path)
@@ -2718,7 +2720,7 @@ def _build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--device", default="cuda")
     tr.add_argument("--no-resume", action="store_true")
 
-    ev = sub.add_parser("evaluate", help="Evaluate trained Option B (v6) on held-out studies")
+    ev = sub.add_parser("evaluate", help="Evaluate trained Option B model on held-out studies")
     ev.add_argument("--run-dir", required=True, type=Path)
     ev.add_argument("--backbone-path", default=None, type=Path)
     ev.add_argument("--studies", type=int, default=1000)

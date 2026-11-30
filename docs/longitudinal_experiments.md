@@ -22,7 +22,7 @@ All seven runs share the five-stream multimodal input schema (`notes`, `labs`, `
 | **Run 4 (Single-Stage Paraphrased)** (`longitudinal_tinybert_paraphrased`, `run_longitudinal_paraphrased_h200.sh`) | `21.05M` / `v4` | `TinyBERT_General_4L_312D`, unfrozen (`128` grad pts) | Identical to Run 3 | Identical to Run 3 | Identical to Run 3 (exact 1-variable DGP ablation) | Identical to Run 3 (`1,200` steps, `9,600` studies) | **Paraphrased** (`--paraphrase-bank`) |
 | **Run 5 (`TinyOncBERT` v5)** (`longitudinal_tinyoncbert_v5`, `run_longitudinal_tinyoncbert_h200.sh`) | `29.45M` / `v4` | `TinyOncBERT` (6L/384D/6H, 22.7M, PubMedBERT vocab), unfrozen (`128` grad pts) | `note_slots=16`, `per_slot_note_temporal`, 32-tok overlap + sentence-level MaxSim | Same as Run 1 | `solver_dim=256` + `lexical_dim=128` + `sentence_concept_dim=128` (context-only spherical k-means MaxSim) + `--block-ridge` (2D LOO-CV grid shrinking text vs. struct blocks separately), `ridge_grid_size=7` + 2-layer residual PFN | Single-stage log-uniform `N=100..10,000`, `N_q=64`, `accum=8`, `1,200` steps (`9,600` studies), `lr=4e-4 / note_lr=2e-5`, warmup 30, cosine | Paraphrased (`--paraphrase-bank`) |
 | **Option B (`v6` Hybrid Continued Pre-Training)** (`longitudinal_option_b_v6`, `run_longitudinal_option_b_h200.sh`) | **`36.6M`** trainable (+ `22.7M` frozen BERT) | **`TinyOncBERT` (22.7M), permanently FROZEN** (`eval()`, zero grads) | Context-fitted `TinyOncBERT` SentKM (`option_a_full` 1,077 cols) | **`StructuredTemporalEncoder`** (4 structured `EventTransformer`s + `CrossModalTimeline` warm-started from Run 5's 203 tensors → `24` learned temporal cols appended alongside explicit cols) | **Warm-started `SparseTabularCausalPFN` v4 (`s40k`)** (ARD spike-and-slab + decoupled `e_r` + symmetric pairwise interactions + 8L/320W/40S residual TabPFN) via exact differentiable hybrid forward pass | **50/50 mixed episodes** (`50%` longitudinal `N=100..5,000` + `50%` pure-tabular replay w/ 6-class role loss), `accum=8`, `1,200` steps (`s1197`, best `s800`), `temporal_lr=2e-4`, `tabular_lr=3e-5`, L2-SP anchor `1e-4` | **Paraphrased** (`--paraphrase-bank`) + 6-family tabular replay |
-| **Option B (`v7` Disjoint MMAI v23 + Lean `sent_256`, Active)** (`longitudinal_option_b_v7`, `prepare_mmai_v23_cache_h200.sh` + `run_longitudinal_option_b_lean_h200.sh`) | **`36.6M`** trainable (+ `22.7M` frozen BERT) | **`TinyOncBERT` (22.7M), permanently FROZEN** (`eval()`, zero grads) | Lean **`sent_256`** (`476` explicit cols) + balanced 320-clause multi-note `v23` SentKM (`note_sentences_balanced`) | Same `StructuredTemporalEncoder` (`24` learned temporal cols → `500` total) | **Warm-started `SparseTabularCausalPFN` v5 (`s45k`)** (all-pairs epistasis scanner + `attn_slots=64` + 7-fam universal prior) | **3-way mixed episodes** (`35%` `TinyOncBERT`-disjoint `mmai/v23` `train_unseen` [`37,421` pts, `579` clinical factors] + `25%` `nemotron_5000` 5-stream + `40%` pure-tabular v5 replay), `accum=8`, `1,200` steps, `num_workers=3`, `MALLOC_ARENA_MAX=2` | **Real 14-note pan-cancer `v23`** (`train_unseen`) + Paraphrased + Tabular v5 replay |
+| **Option B (`v7` Disjoint MMAI v23 + Lean `sent_256`, Complete)** (`longitudinal_option_b_v7`, `prepare_mmai_v23_cache_h200.sh` + `run_longitudinal_option_b_lean_h200.sh`) | **`36.6M`** trainable (+ `22.7M` frozen BERT) | **`TinyOncBERT` (22.7M), permanently FROZEN** (`eval()`, zero grads) | Lean **`sent_256`** (`476` explicit cols) + balanced 320-clause multi-note `v23` SentKM (`note_sentences_balanced`) | Same `StructuredTemporalEncoder` (`24` learned temporal cols → `500` total) | **Warm-started `SparseTabularCausalPFN` v5 (`s45k`)** (all-pairs epistasis scanner + `attn_slots=64` + 7-fam universal prior) | **3-way mixed episodes** (`35%` `TinyOncBERT`-disjoint `mmai/v23` `train_unseen` [`37,421` pts, `579` clinical factors] + `25%` `nemotron_5000` 5-stream + `40%` pure-tabular v5 replay), `accum=8`, `1,200` steps (`6.38h`, best `s1,100`), `num_workers=3`, `MALLOC_ARENA_MAX=2` | **Real 14-note pan-cancer `v23`** (`train_unseen`) + Paraphrased + Tabular v5 replay |
 
 ### 1.2 Training Objectives & Loss Functions
 
@@ -86,7 +86,7 @@ Reference baselines on these 32 studies: `arm_mean cate_rmse = 0.1160`, observat
 | **Run 4 (Single-Stage Paraphrased)** | `longitudinal_tinybert_paraphrased` | Exact 1-variable ablation of Run 3 with `--paraphrase-bank` (`nemotron_5000_paraphrases.json.gz`, 2,902 findings × ~10 paraphrases + EHR sections + filler) | Paraphrased | Complete (1200 + 1k eval) | `0.0987` | `+0.1593` | `+0.7321` | `0.1876` | `0.1697` | `0.0365` |
 | **Run 5 (`TinyOncBERT` v5)** | `longitudinal_tinyoncbert_v5` | `TinyOncBERT` (22.7M) + `--sentence-concept-dim 128` + `--lexical-dim 128` + `--block-ridge` + `--paraphrase-bank` | Paraphrased | **Complete (1200 + 1k eval)** | `0.0941` (s1200) | `+0.2078` (s1000) / `+0.2030` (s1200) | `+0.7631` (s1200) | `0.1662` (s1000) / `0.1665` (s1200) | `0.1387` (s1000) / `0.1388` (s1200) | `0.0287` (s1200) |
 | **Option B (`v6` Hybrid, Complete)** | `longitudinal_option_b_v6` | Frozen `TinyOncBERT` + unmixed `option_a_full` (1,077) + `24`-d `StructuredTemporalEncoder` (Run 5 warm-start) + warm-started `SparseTabularCausalPFN` v4 (`s40k`), 50/50 tabular replay + L2-SP anchor | Paraphrased (+ 6-fam tabular replay) | **Complete (`s1,197`; best = `s800`)** | **`0.0762`** (s800; `0.0800` @ s0) | **`+0.5040`** (s800; `+0.5087` @ s600) | **`+0.8540`** (s800; `+0.8319` @ s0) | **`0.1287`** (s800; `0.1283` @ s1100) | **`0.1168`** (s800; `0.1165` @ s400) | **`0.0239`** (s800; `0.0227` @ s100) |
-| **Option B (`v7` Disjoint v23 + Lean `sent_256`, Active)** | `longitudinal_option_b_v7` | Frozen `TinyOncBERT` + lean `sent_256` (476) + `24`-d `StructuredTemporalEncoder` + warm-started `SparseTabularCausalPFN` v5 (`s45k`), 3-way mixing (`35%` disjoint `v23` 579-factor + `25%` `nemotron_5000` + `40%` tabular v5 replay) | Real 14-note `v23` + Paraphrased + 7-fam tabular | **Active (`s133 / 1,200`; best = `s100`)** | `0.0802` (s100; `0.0832` @ s0) | `+0.4827` (s100; `+0.4305` @ s0) | `+0.8353` (s100; `+0.8147` @ s0) | `0.1375` (s100; `0.1422` @ s0) | **`0.1091`** (s100; **`0.1084`** @ s0) | **`0.0224`** (s100; **`0.0206`** @ s0) |
+| **Option B (`v7` Disjoint v23 + Lean `sent_256`, Complete)** | `longitudinal_option_b_v7` | Frozen `TinyOncBERT` + lean `sent_256` (476) + `24`-d `StructuredTemporalEncoder` + warm-started `SparseTabularCausalPFN` v5 (`s45k`), 3-way mixing (`35%` disjoint `v23` 579-factor + `25%` `nemotron_5000` + `40%` tabular v5 replay) | Real 14-note `v23` + Paraphrased + 7-fam tabular | **Complete (`s1,200`; best = `s1,100` + 1k eval)** | `0.0768` (s1100; `0.0832` @ s0) | **`+0.5264`** (s1100; `+0.4305` @ s0) | `+0.8531` (s1100; `+0.8147` @ s0) | `0.1335` (s1100; `0.1422` @ s0) | **`0.1093`** (s1100; **`0.1084`** @ s0) | **`0.0214`** (s1100; **`0.0206`** @ s0) |
 
 *(Run 5 host-RAM note: Run 5 was SIGKILLed by the Linux OOM killer at step 400 — fixed by capping `_EpisodePrefetcher._max_inflight` to `6`, nested eval workers to `<= 2`, and adding `del rows` / `gc.collect()` + glibc `malloc_trim(0)` in `oci/longitudinal/training.py` — and again at step 700 while sharing host RAM with Tabular v3's 16 workers; resumed cleanly from step 600 with `--num-workers 6` and passed step 700 cleanly.)*
 
@@ -155,7 +155,8 @@ Baselines across all 1,000 held-out studies: `zero = 0.1455`, observational LOO-
 | **Run 2 (Wide Hybrid)** | `0.1028` | `+0.1440` | `+0.7069` | `+0.7584` | `0.1791` | `0.1275` | `0.0395` | `+0.0010` |
 | **Run 3 (Single-Stage Plain)** | **`0.0962`** | **`+0.1870`** | **`+0.7502`** | **`+0.7923`** | **`0.1583`** | **`0.1199`** | **`0.0315`** | **`-0.0023`** |
 | **Run 4 (Single-Stage Paraphrased)** *(eval on paraphrased notes)* | `0.1048` | `+0.1103` | `+0.6924` | `+0.7454` | `0.1988` | `0.1672` | `0.0442` | `-0.0034` |
-| **Run 5 (`TinyOncBERT` v5)** *(eval on paraphrased notes)* | **`0.0987`** | **`+0.1553`** | **`+0.7344`** | **`+0.7841`** | **`0.1748`** | **`0.1391`** | **`0.0352`** | **`-0.0014`** |
+| **Run 5 (`TinyOncBERT` v5)** *(eval on paraphrased notes)* | `0.0987` | `+0.1553` | `+0.7344` | `+0.7841` | `0.1748` | `0.1391` | `0.0352` | `-0.0014` |
+| **Option B (`v7`, `s1,100`)** *(eval on paraphrased notes)* | **`0.0820`** | **`+0.4652`** | **`+0.8262`** | **`+0.8518`** | **`0.1429`** | **`0.1137`** | **`0.0278`** | **`-0.0014`** |
 
 ### Zero-Shot Generalization to Unseen Cancers (1,000 studies)
 
@@ -163,12 +164,14 @@ Baselines across all 1,000 held-out studies: `zero = 0.1455`, observational LOO-
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | **Run 2** | `seen_cancer_new_question` | 250 | `0.1028` | `+0.1422` | `+0.7213` | `0.1791` | `0.1271` | `0.0390` |
 | | `unseen_cancer` (3 held-out cancers) | 750 | `0.1028` | `+0.1446` | `+0.7017` | `0.1791` | `0.1276` | `0.0397` |
-| **Run 3** | `seen_cancer_new_question` | 250 | **`0.0966`** | **`+0.1883`** | **`+0.7599`** | **`0.1590`** | **`0.1195`** | **`0.0321`** |
-| | `unseen_cancer` (3 held-out cancers) | 750 | **`0.0961`** | **`+0.1865`** | **`+0.7467`** | **`0.1580`** | **`0.1201`** | **`0.0313`** |
+| **Run 3** | `seen_cancer_new_question` | 250 | `0.0966` | `+0.1883` | `+0.7599` | `0.1590` | `0.1195` | `0.0321` |
+| | `unseen_cancer` (3 held-out cancers) | 750 | `0.0961` | `+0.1865` | `+0.7467` | `0.1580` | `0.1201` | `0.0313` |
 | **Run 4** | `seen_cancer_new_question` | 250 | `0.1044` | `+0.1163` | `+0.7109` | `0.1997` | `0.1605` | `0.0425` |
 | | `unseen_cancer` (3 held-out cancers) | 750 | `0.1050` | `+0.1084` | `+0.6857` | `0.1985` | `0.1694` | `0.0448` |
 | **Run 5** | `seen_cancer_new_question` | 250 | `0.0991` | `+0.1522` | `+0.7454` | `0.1754` | `0.1348` | `0.0345` |
-| *(paraphrased)* | `unseen_cancer` (3 held-out cancers) | 750 | **`0.0986`** | **`+0.1563`** | `+0.7305` | **`0.1746`** | `0.1405` | `0.0355` |
+| *(paraphrased)* | `unseen_cancer` (3 held-out cancers) | 750 | `0.0986` | `+0.1563` | `+0.7305` | `0.1746` | `0.1405` | `0.0355` |
+| **Option B `v7`** | `seen_cancer_new_question` | 250 | **`0.0815`** | **`+0.4665`** | **`+0.8364`** | `0.1439` | **`0.1089`** | **`0.0261`** |
+| *(paraphrased)* | `unseen_cancer` (3 held-out cancers) | 750 | **`0.0821`** | **`+0.4647`** | **`+0.8226`** | **`0.1425`** | **`0.1153`** | **`0.0284`** |
 
 ### Performance by Candidate Width (1,000 studies)
 
@@ -178,18 +181,22 @@ Baselines across all 1,000 held-out studies: `zero = 0.1455`, observational LOO-
 | | `21–50` | 308 | `0.1036` | `+0.1519` | `0.1759` | `0.1240` | `0.0373` |
 | | `51–80` | 295 | `0.1044` | `+0.1334` | `0.1836` | `0.1356` | `0.0405` |
 | | `81–100` | 202 | `0.1058` | `+0.1463` | `0.1887` | `0.1416` | `0.0420` |
-| **Run 3** | `3–20` | 195 | **`0.0880`** | **`+0.1837`** | **`0.1399`** | **`0.0935`** | **`0.0293`** |
-| | `21–50` | 308 | **`0.0974`** | **`+0.1900`** | **`0.1554`** | **`0.1154`** | **`0.0301`** |
-| | `51–80` | 295 | **`0.0982`** | **`+0.1815`** | **`0.1642`** | **`0.1285`** | **`0.0330`** |
-| | `81–100` | 202 | **`0.0991`** | **`+0.1936`** | **`0.1701`** | **`0.1354`** | **`0.0333`** |
+| **Run 3** | `3–20` | 195 | `0.0880` | `+0.1837` | `0.1399` | `0.0935` | `0.0293` |
+| | `21–50` | 308 | `0.0974` | `+0.1900` | `0.1554` | `0.1154` | `0.0301` |
+| | `51–80` | 295 | `0.0982` | `+0.1815` | `0.1642` | `0.1285` | `0.0330` |
+| | `81–100` | 202 | `0.0991` | `+0.1936` | `0.1701` | `0.1354` | `0.0333` |
 | **Run 4** | `3–20` | 195 | `0.1035` | `+0.0755` | `0.1959` | `0.1636` | `0.0502` |
 | | `21–50` | 308 | `0.1065` | `+0.1092` | `0.1996` | `0.1722` | `0.0430` |
 | | `51–80` | 295 | `0.1042` | `+0.1245` | `0.1987` | `0.1643` | `0.0427` |
 | | `81–100` | 202 | `0.1044` | `+0.1249` | `0.2003` | `0.1672` | `0.0419` |
-| **Run 5** | `3–20` | 195 | **`0.0927`** | `+0.1488` | **`0.1589`** | **`0.1157`** | `0.0356` |
-| *(paraphrased)* | `21–50` | 308 | `0.1001` | `+0.1623` | `0.1743` | `0.1415` | **`0.0345`** |
+| **Run 5** | `3–20` | 195 | `0.0927` | `+0.1488` | `0.1589` | `0.1157` | `0.0356` |
+| *(paraphrased)* | `21–50` | 308 | `0.1001` | `+0.1623` | `0.1743` | `0.1415` | `0.0345` |
 | | `51–80` | 295 | `0.1000` | `+0.1444` | `0.1793` | `0.1430` | `0.0351` |
-| | `81–100` | 202 | `0.1005` | **`+0.1668`** | `0.1833` | `0.1499` | `0.0362` |
+| | `81–100` | 202 | `0.1005` | `+0.1668` | `0.1833` | `0.1499` | `0.0362` |
+| **Option B `v7`** | `3–20` | 195 | **`0.0702`** | **`+0.5383`** | **`0.1191`** | **`0.0850`** | **`0.0251`** |
+| *(paraphrased)* | `21–50` | 308 | **`0.0844`** | **`+0.4620`** | **`0.1436`** | **`0.1134`** | **`0.0282`** |
+| | `51–80` | 295 | **`0.0840`** | **`+0.4387`** | **`0.1476`** | **`0.1202`** | **`0.0278`** |
+| | `81–100` | 202 | **`0.0855`** | **`+0.4383`** | **`0.1553`** | **`0.1279`** | **`0.0296`** |
 
 ---
 
@@ -385,14 +392,51 @@ After all 6 new Part-1 wide `P = 99–100` multi-cancer Nemotron-120B cohorts (`
 | ↳ `nonparametric_s10` (`20` cohorts) | PFN-v5 (`s45k`) [`sent_256`] vs Run 5 | `0.2144` vs **`0.2120`** | **`+0.380`** vs `+0.292` | **`+0.796`** | `—` | **`0.2590`** | `0.0789` vs **`0.0571`** |
 | ↳ `epistatic_s8` (`20` cohorts) | PFN-v5 (`s45k`) [`sent_256`] vs Run 5 | `0.0907` vs **`0.0852`** | `-0.002` vs `+0.004` | `-0.012` | `—` | **`0.2575`** | `0.0546` vs **`0.0468`** |
 
-### Live Trajectory: Option B (`v7`) 3-Way Continued Pre-Training (`artifacts/longitudinal_option_b_v7`, Active)
+### Completed Trajectory & Unified Apples-to-Apples Head-to-Head: Option B (`v7`) vs. `v6` / `PFN-v5` / `PFN-v4` (`artifacts/longitudinal_option_b_v7`, `artifacts/eval_head_to_head_v6_vs_v7`)
 
-Warm-started from finished **Tabular v5 (`s45,000`)** + Run 5 structured encoder (`203` tensors), lean **`sent_256` (`500` cols)**, 3-way mixing (`35%` `TinyOncBERT`-disjoint `mmai/v23` `train_unseen` [`37,421` pts, `579` clinical factors] + `25%` `nemotron_5000` 5-stream + `40%` pure-tabular v5 replay), `grad_accum=8`, `num_workers=3`, `MALLOC_ARENA_MAX=2`. Evaluated every 100 steps on all three held-out guards (`nemotron_5000` `N=5,000`, `mmai/v23` `validation` `N=800`, and pure-tabular v5 guard `N=800, P=500`), selecting `best_checkpoint.pt` by 50/50 composite `selection_cate_rmse = 0.5 * (long_cate + v23_cate)`:
+Warm-started from finished **Tabular v5 (`s45,000`)** + Run 5 structured encoder (`203` tensors), lean **`sent_256` (`500` cols)**, 3-way mixing (`35%` `TinyOncBERT`-disjoint `mmai/v23` `train_unseen` [`37,421` pts, `579` clinical factors] + `25%` `nemotron_5000` 5-stream + `40%` pure-tabular v5 replay), `grad_accum=8`, `num_workers=3`, `MALLOC_ARENA_MAX=2`. Completed all `1,200 / 1,200` steps in `6.38h` (`22,975s`) on 1× H200, selecting `best_checkpoint.pt` at **step `1,100`** via the 50/50 composite `selection_cate_rmse = 0.5 * (long_cate + v23_val_cate)`:
 
 | Step | Long. `cate` ↓ | Long. `wr` ↑ | Long. `risk` ↓ | Long. `prop` ↓ | **`v23` Val `cate` ↓** | **`v23` Val `wr` ↑** | **`v23` Val `pool_r` ↑** | **`v23` Val `prop` ↓** | Tab Guard `cate` / `role_auc` | `sel_cate` ↓ |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `0` *(zero-shot v5 `s45k`)* | `0.0832` | `+0.4305` | `0.1422` | **`0.1084`** | `0.1466` | `+0.1254` | `+0.5837` | `0.2084` | `0.1157` / `0.8326` | `0.1149` |
-| **`100`** *(best so far; active at `s133`)* | **`0.0802`** | **`+0.4827`** | **`0.1375`** | `0.1091` | **`0.1425`** | **`+0.1343`** | **`+0.5979`** | **`0.2080`** | `0.1174` / `0.8309` | **`0.1114`** |
+| `0` *(zero-shot v5 `s45k`)* | `0.0832` | `+0.4305` | `0.1422` | **`0.1084`** | `0.1466` | `+0.1254` | `+0.5837` | `0.2084` | **`0.1157`** / **`0.8326`** | `0.1149` |
+| `100` | `0.0802` | `+0.4827` | `0.1375` | `0.1091` | `0.1425` | `+0.1343` | `+0.5979` | `0.2080` | `0.1174` / `0.8309` | `0.1114` |
+| `200` | `0.0803` | `+0.4895` | `0.1355` | `0.1123` | `0.1399` | `+0.1273` | `+0.6091` | `0.2075` | `0.1178` / `0.8304` | `0.1101` |
+| `400` | `0.0793` | `+0.5031` | `0.1360` | `0.1084` | **`0.1383`** | `+0.1256` | **`+0.6187`** | `0.2073` | `0.1169` / `0.8292` | `0.1088` |
+| `600` | `0.0785` | `+0.5178` | `0.1349` | `0.1096` | `0.1397` | `+0.1244` | `+0.6122` | **`0.2069`** | `0.1165` / `0.8317` | `0.1091` |
+| `800` | `0.0773` | `+0.5188` | `0.1334` | `0.1096` | `0.1398` | `+0.1147` | `+0.6118` | `0.2070` | `0.1161` / `0.8321` | `0.1085` |
+| **`1100` *(best_checkpoint.pt)*** | **`0.0768`** | **`+0.5264`** | `0.1335` | `0.1093` | `0.1398` | `+0.1165` | `+0.6123` | `0.2071` | `0.1160` / `0.8319` | **`0.1083`** |
+| `1200` | `0.0769` | `+0.5260` | **`0.1335`** | `0.1093` | `0.1398` | `+0.1164` | `+0.6123` | `0.2071` | `0.1161` / `0.8318` | `0.1083` |
+
+#### Apples-to-Apples 4-Way Head-to-Head (`PFN-v4 s40k` vs. `PFN-v5 s45k` vs. `Option-B v6 s800` vs. `Option-B v7 s1100`, `artifacts/eval_head_to_head_v6_vs_v7/`)
+
+Evaluated simultaneously on the **exact same expanded benchmark sets** (`Stage-2`, all **`22`** Realistic Full-LLM cohorts, all **`65`** Complex Full-LLM cohorts, all **`51`** Complex Tabular cells) and on **`64` fresh `mmai/v23` `validation` studies** (`seed = 888001`, strictly disjoint from `v7`'s 32 `seed = 777001` checkpoint-selection studies; the final `mmai/v23` `test` split remains strictly reserved):
+
+| Benchmark Suite / Slice | `PFN-v4 (s40k)` | `PFN-v5 (s45k)` | `Option-B v6 (s800)` | `Option-B v7 (s1100)` |
+|---|---:|---:|---:|---:|
+| **Suite 1: OCI Stage-2 `S0/seed101`** *(RMSE / `r` / bias)* | `0.1190` / `+0.478` / `+0.0420` | `0.1221` / `+0.447` / `+0.0442` | **`0.1127` / `+0.479` / `+0.0233`** | `0.1206` / `+0.410` / `+0.0398` |
+| **Suite 1: OCI Stage-2 `S0/seed102`** *(RMSE / `r` / bias)* | `0.1906` / `+0.627` / `+0.0873` | `0.1927` / `+0.638` / `+0.0978` | `0.1883` / `+0.629` / **`+0.0847`** | **`0.1880` / `+0.656`** / `+0.0957` |
+| **Suite 2: `22` Realistic Full-LLM (`N=800`)** *(cate / `wr` / `pr` / ate)* | `0.1104` / `+0.218` / `+0.774` / `0.0430` *(`sent_256`)* | `0.1112` / `+0.218` / `+0.770` / `0.0433` *(`sent_256`)* | **`0.1073` / `+0.283`** / `+0.792` / **`0.0415`** | `0.1076` / `+0.243` / **`+0.793`** / `0.0437` |
+| **Suite 2: `22` Realistic Full-LLM (`N=200`)** *(cate / `wr` / `pr` / risk)* | `0.1348` / `+0.070` / `+0.644` / `0.1965` *(`sent_256`)* | **`0.1310`** / `+0.082` / **`+0.668`** / `0.1971` *(`sent_256`)* | `0.1363` / **`+0.088`** / `+0.633` / `0.1920` | `0.1339` / `+0.085` / `+0.659` / **`0.1912`** |
+| **Suite 3: `65` Complex Full-LLM (`N=800`)** *(cate / `wr` / `pr` / risk)* | `0.1747` / `+0.239` / `+0.724` / `0.2266` *(`sent_256`)* | `0.1762` / `+0.228` / `+0.715` / `0.2267` *(`sent_256`)* | **`0.1730` / `+0.245` / `+0.733` / `0.2216`** | `0.1765` / `+0.239` / `+0.725` / `0.2233` |
+| ↳ `dense_50_50` (`5` wide `P=100` cohorts) | `0.1973` / `+0.298` / **`+0.659`** | **`0.1970` / `+0.307`** / `+0.654` | `0.1989` / `+0.244` / `+0.653` | `0.2003` / `+0.293` / `+0.651` |
+| ↳ `nonparametric_s10` (`20` cohorts) | `0.2117` / `+0.371` / `+0.806` | `0.2144` / `+0.379` / `+0.795` | **`0.2070` / `+0.422` / `+0.819`** | `0.2144` / `+0.405` / `+0.808` |
+| ↳ `composite_var_width` (`20` cohorts) | `0.1932` / `+0.291` / `+0.630` | **`0.1914` / `+0.314`** *(`opt_a_full`)* | `0.1937` / `+0.291` / `+0.629` | `0.1949` / `+0.288` / `+0.628` |
+| ↳ `epistatic_s8` (`20` cohorts) | `0.0853` / **`+0.040`** / `+0.004` | `0.0908` / `-0.005` / `-0.015` | **`0.0841`** / `+0.024` / `+0.001` | `0.0852` / `+0.009` / `-0.008` |
+| **Suite 4: `51` Complex Tabular (`[tab-head]`)** *(cate / `wr` / prop / ate)* | **`0.1793` / `+0.252`** / `0.2029` / **`0.0471`** | `0.1798` / `+0.251` / **`0.1999`** / `0.0500` | `0.1795` / **`+0.252`** / `0.2037` / `0.0485` | `0.1812` / `+0.249` / `0.2011` / `0.0546` *(`S7 0.0498`, `S8 0.0874`, `S9 +0.650`)* |
+| **`mmai/v23` `validation` (`64` fresh studies, `N=800`)** *(cate / `wr` / `pr` / prop)* | `0.1326` / `+0.159` / `+0.589` / `0.1880` | `0.1346` / `+0.151` / `+0.577` / `0.1883` | `0.1316` / `+0.163` / `+0.593` / `0.1878` | **`0.1288` / `+0.171` / `+0.609` / `0.1857`** |
+| ↳ `v23` `hybrid` (`33` studies, notes + partial factors) | `0.1345` / `+0.243` | `0.1354` / `+0.248` | `0.1329` / `+0.257` | **`0.1297` / `+0.292`** |
+| ↳ `v23` `notes_only` (`31` studies, zero structured factors) | `0.1307` / **`+0.070`** | `0.1338` / `+0.048` | `0.1302` / `+0.063` | **`0.1279`** / `+0.043` |
+| ↳ `v23` by DGP (`dense` / `epi` / `null` / `sparse` cate) | `0.150 / 0.127 / 0.087 / 0.147` | `0.150 / 0.131 / 0.090 / 0.150` | `0.149 / 0.127 / 0.083 / 0.147` | **`0.146 / 0.126 / 0.079 / 0.143`** |
+
+*(Reference baselines: Longitudinal Run 5 `s1200` on the same `22` / `65` cohorts scored `0.1243 / +0.117` at `N=800`, `0.1375 / +0.030` at `N=200`, and `0.1777 / +0.174` on Complex; Arm-Mean on the `64` `v23` `validation` studies scored `cate_rmse = 0.1370`.)*
+
+- **Key Empirical Findings from the `v6` vs. `v7` Head-to-Head:**
+  1. **Where `Option-B v7` clearly wins:** Long-note pan-cancer **`mmai/v23` `validation`** across every DGP regime (`0.1288 / +0.171 / +0.609` vs. `v6 0.1316 / +0.163` and `PFN-v5 0.1346 / +0.151`, jumping `hybrid` `within_r` from `+0.248 → +0.292`), **small-`N` (`N=200`) Realistic Full-LLM** (`0.1339 / +0.659 / risk 0.1912` vs. `v6 0.1363 / +0.633`, validating lean `sent_256` against `N=200 < P=1,101` variance inflation), **`dense_50_50` `within_r`** (`+0.293` vs. `v6 +0.244`), **Stage-2 `seed102`** (`0.1880 / +0.656`), **`S7` null-HTE** (`0.0498`, first model below `0.050`), **`S8` RMSE** (`0.0874`), **`S9` tree `within_r`** (`+0.650`), and **`nemotron_5000` 1,000-study held-out** (`0.0820 / +0.465 / +0.826`, zero unseen-cancer drop).
+  2. **Where `Option-B v6` remains ahead:** **Stage-2 `seed101`** (`0.1127 / +0.0233` bias), **`N=800` Realistic Full-LLM `within_r` & ATE** (`+0.283 / 0.0415` vs. `v7 +0.243 / 0.0437`), **Suite 3 `nonparametric_s10`** (`0.2070 / +0.422` vs. `v7 0.2144 / +0.405`), and **Suite 4 ATE calibration** (`0.0485` vs. `v7 0.0546`).
+  3. **Exact root causes (actionable for `v8`):**
+     - *Base-head inheritance:* `v6` inherited `PFN-v4`'s tighter sparse/`S10`/`seed101` ATE calibration, whereas `v7` inherited `PFN-v5`'s stronger dense/tree/small-`N` profile.
+     - *`notes_only` unmeasured-confounding pressure & reduced replay:* Spending `35%` on `v23` (55% `notes_only` where unobserved-to-SentKM confounders create residual ATE bias) while cutting pure-tabular replay `50% → 40%` and `nemotron_5000` `50% → 25%` sharpened `v7`'s null shrinkage (`S7`, `v23 null_hte`) at a `+0.0046` Suite-4 ATE drift cost.
+     - *14-note `notes_only` representation ceiling:* Across all four models, `v23` `notes_only` `within_r` stayed `+0.043–0.070` while `hybrid` reached **`+0.292`**, proving unsupervised 256-cluster SentKM over 320 sentences cannot reliably surface fine-grained single-biomarker modifiers from 5,000-word multi-note charts without either outcome/treatment-guided sentence retrieval or extracted clinical concepts.
 
 #### `N_ctx = 200` (small cohort regime, 3,200 held-out query patients)
 

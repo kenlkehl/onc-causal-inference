@@ -1,4 +1,4 @@
-"""Unit and integration tests for Option A shared features and Option B (v6) hybrid fine-tuning."""
+"""Unit and integration tests for Option A shared features and Option B hybrid fine-tuning."""
 
 from __future__ import annotations
 
@@ -459,9 +459,9 @@ def test_train_resume_and_evaluate_option_b_end_to_end(tmp_path):
     assert np.isfinite(ev["risk_rmse"])
 
 
-def test_eval_option_a_v4_helpers():
-    script_path = Path(__file__).resolve().parents[1] / "scripts" / "eval_option_a_v4.py"
-    spec = importlib.util.spec_from_file_location("eval_option_a_v4", script_path)
+def test_eval_multimodal_suite_helpers():
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "eval_multimodal_suite.py"
+    spec = importlib.util.spec_from_file_location("eval_multimodal_suite", script_path)
     mod = importlib.util.module_from_spec(spec)
     assert spec is not None and spec.loader is not None
     spec.loader.exec_module(mod)
@@ -482,6 +482,12 @@ def test_eval_option_a_v4_helpers():
     assert s["cate_rmse"] < 0.06
     assert s["within_r"] > 0.9
 
+    assert mod.infer_tabular_names("artifacts/tabular_causal_pfn_v4_h200") == ("Tabular v4", "PFN-v4")
+    assert mod.infer_tabular_names("artifacts/tabular_causal_pfn_v5_h200") == ("Tabular v5", "PFN-v5")
+    assert mod.infer_option_b_names("artifacts/longitudinal_option_b_v6") == ("Option B (v6)", "Option-B v6")
+    assert mod.infer_option_b_names("artifacts/longitudinal_option_b_v7") == ("Option B (v7)", "Option-B v7")
+
+    # Legacy JSON keys (tabular_v4_dir / suite2_llm16) still render cleanly
     md = mod.build_markdown_summary(
         {
             "meta": {
@@ -500,3 +506,49 @@ def test_eval_option_a_v4_helpers():
     )
     assert "Option A / Tabular v4 Evaluation Summary" in md
     assert "PFN-v4 (s40000) [option_a_full]" in md
+    assert "Suite 2: 1 Full-LLM Realistic Cohorts" in md
+
+    # Canonical version-agnostic JSON keys (tabular_dir / suite2_llm_realistic)
+    s22 = dict(s, cohorts=22)
+    md_v7 = mod.build_markdown_summary(
+        {
+            "meta": {
+                "tabular_dir": "artifacts/tabular_causal_pfn_v5_h200",
+                "tabular_step": 45000,
+                "extra_tabular_runs": [
+                    {
+                        "dir": "artifacts/tabular_causal_pfn_v4_h200",
+                        "step": 40000,
+                        "name": "Tabular v4",
+                        "label": "PFN-v4 (s40000)",
+                    }
+                ],
+                "run5_dir": "artifacts/longitudinal_tinyoncbert_v5",
+                "run5_step": 1200,
+                "option_b_runs": [
+                    {
+                        "dir": "artifacts/longitudinal_option_b_v6",
+                        "step": 800,
+                        "name": "Option B (v6)",
+                        "label": "Option-B v6 (s800)",
+                    },
+                    {
+                        "dir": "artifacts/longitudinal_option_b_v7",
+                        "step": 1100,
+                        "name": "Option B (v7)",
+                        "label": "Option-B v7 (s1100)",
+                    },
+                ],
+            },
+            "suite2_llm_realistic": {
+                "overall": {"800": {"Option-B v7 (s1100)": s22}},
+                "by_group": {},
+            },
+        }
+    )
+    assert "# Option A / Tabular v5 Evaluation Summary" in md_v7
+    assert "**Tabular v5 checkpoint:**" in md_v7
+    assert "**Tabular v4 checkpoint:**" in md_v7
+    assert "**Option B (v6) checkpoint:**" in md_v7
+    assert "**Option B (v7) checkpoint:**" in md_v7
+    assert "Suite 2: 22 Full-LLM Realistic Cohorts" in md_v7

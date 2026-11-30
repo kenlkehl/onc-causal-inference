@@ -250,11 +250,11 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
      (`604`), `option_a_temp128` (`693`), and `option_a_full` (`1,077` = `220` summary +
      `153` NaN-preserving nadir/peak/delta + `64` ICD/CPT SVD + `256` all-note SentKM +
      `256` latest-note SentKM + `128` LexSVD).
-   - **Production benchmark suite:** `scripts/eval_option_a_v4.py` /
-     `scripts/run_option_a_eval_h200.sh` evaluates real OCI Stage-2 catalogs, Full-LLM
+   - **Production benchmark suite:** `scripts/eval_multimodal_suite.py` /
+     `scripts/run_multimodal_eval_h200.sh` evaluates real OCI Stage-2 catalogs, Full-LLM
      realistic cohorts, complex out-of-family Full-LLM cohorts, and complex tabular
-     `S7`–`S12b` stress cohorts head-to-head against Run 5 (and optionally an Option B
-     checkpoint via `--option-b-run-dir`).
+     `S7`–`S12b` stress cohorts head-to-head against Run 5 and one or more Option B
+     checkpoints via `--option-b-run-dir` (repeatable).
 
 2. **Option B (`v6 / v7`) — Continued Multimodal Pre-Training for Zero-Shot Use (`MultimodalTabularPFN`):**
    Option B is **not** per-dataset applied fitting (compare `oci/longitudinal/adapt.py`
@@ -307,8 +307,8 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
      `selection_cate_rmse = 0.5 * (long_cate_rmse + v23_cate_rmse)`.
 
 ```bash
-# Option A zero-shot benchmark suite (default lean sent_256 + ablations)
-./scripts/run_option_a_eval_h200.sh
+# Full multimodal & tabular benchmark suite (Option A / Option B / Run 5)
+./scripts/run_multimodal_eval_h200.sh
 
 # 1. One-time TinyOncBERT-disjoint MMAI v23 pre-embedding & 579-factor cache (~30 min on 1x H200)
 ./scripts/prepare_mmai_v23_cache_h200.sh
@@ -316,8 +316,7 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
 # Optional: refresh factor vocabulary/matrices in-place on CPU without re-embedding sentences (~7.5 min)
 python -m oci.longitudinal.mmai_v23 rebuild-factors \
   --cache-dir artifacts/mmai_v23_option_b_cache \
-  --v23-dir /ksg/kehl_mm_data/mmai/v23/data/no_phi \
-  --extractions-dir /ksg/kehl_mm_data/mmai-clinical-extraction-v4
+  --extraction-source /ksg/kehl_mm_data/mmai-clinical-extraction-v4
 
 # 2. Option B v7 continued multimodal pre-training (Tabular v5 + lean sent_256 + 3-way v23 mixing)
 ./scripts/run_longitudinal_option_b_lean_h200.sh
@@ -331,9 +330,9 @@ python -m oci.longitudinal.option_b train --run-dir artifacts/longitudinal_optio
   --v23-cache-dir artifacts/mmai_v23_option_b_cache --v23-prob 0.35 --multimodal-prob 0.25 \
   --feature-preset sent_256 --steps 1200 --num-workers 3 --device cuda
 
-# Zero-shot evaluation on strictly held-out MMAI v23 test split
+# Zero-shot evaluation on held-out MMAI v23 validation split (keeping --split test reserved for final eval)
 python -m oci.longitudinal.mmai_v23 evaluate \
-  --cache-dir artifacts/mmai_v23_option_b_cache --split test \
+  --cache-dir artifacts/mmai_v23_option_b_cache --split validation \
   --tabular-run-dir artifacts/tabular_causal_pfn_v5_h200 \
   --option-b-run-dir artifacts/longitudinal_option_b_v7 --device cuda
 ```

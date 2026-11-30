@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""Production Option A (and Option B head-to-head) evaluation suite for finished Tabular v4.
+"""Production Option A (and Option B head-to-head) evaluation suite for Tabular / Option B PFNs.
 
 Evaluates:
   Suite 1: Real OCI Stage-2 extracted all-evidence catalogs (S0/n1000/seed101 & seed102, raw unmasked)
-  Suite 2: All 16 Full-LLM realistic cohorts (artifacts/llm_eval_cohorts/, N_ctx = 800 and N_ctx = 200)
-  Suite 3: All 44 complex out-of-family Full-LLM cohorts (artifacts/llm_eval_cohorts_complex/:
+  Suite 2: Full-LLM realistic cohorts (artifacts/llm_eval_cohorts/, N_ctx = 800 and N_ctx = 200)
+  Suite 3: Complex out-of-family Full-LLM cohorts (artifacts/llm_eval_cohorts_complex/:
            epistatic_s8, nonparametric_s10, composite_var_width, dense_50_50; N_ctx = 800)
   Suite 4: Complex tabular oracle stress cohorts (/data1/ken/pcori_dev/oci_bench_complex/:
            S7..S12b + 5 non-NSCLC oncology contexts under multi_context/)
 
-Compares finished SparseTabularCausalPFN v4 (zero-shot Option A feature presets) head-to-head
-against Longitudinal Run 5 (step 1200) and optionally a trained Option B (v6) checkpoint
-(--option-b-run-dir). Saves structured JSON and a Markdown report.
+Compares SparseTabularCausalPFN (zero-shot Option A feature presets) head-to-head
+against Longitudinal Run 5 and one or more Option B checkpoints (--option-b-run-dir,
+repeatable) and optional extra Tabular checkpoints (--extra-tabular-dir, repeatable).
+Derives model version labels and cohort counts dynamically from checkpoint directories
+and discovered datasets. Saves structured JSON and a Markdown report.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ import argparse
 import glob
 import json
 from pathlib import Path
+import re
 import sys
 import time
 
@@ -59,6 +62,50 @@ _META_TRUE_COLS = frozenset(
         "true_ite",
     }
 )
+
+
+_VERSION_TAG_RE = re.compile(r"(?:^|[_\-/])(v\d+[a-z0-9]*)(?:$|[_\-/])", re.IGNORECASE)
+
+
+def infer_tabular_names(run_dir: Path | str | None) -> tuple[str, str]:
+    """Infer human title and short table prefix from a tabular checkpoint directory name."""
+    if not run_dir:
+        return "Tabular PFN", "PFN"
+    name = Path(run_dir).name
+    m = _VERSION_TAG_RE.search(name)
+    if m:
+        ver = m.group(1).lower()
+        return f"Tabular {ver}", f"PFN-{ver}"
+    return f"Tabular ({name})", f"PFN ({name})"
+
+
+def infer_option_b_names(run_dir: Path | str | None) -> tuple[str, str]:
+    """Infer human title and short table prefix from an Option B checkpoint directory name."""
+    if not run_dir:
+        return "Option B", "Option-B"
+    name = Path(run_dir).name
+    m = _VERSION_TAG_RE.search(name)
+    if m:
+        ver = m.group(1).lower()
+        return f"Option B ({ver})", f"Option-B {ver}"
+    return f"Option B ({name})", f"Option-B ({name})"
+
+
+def _suite_cohort_count(suite: dict | None) -> int | None:
+    if not suite:
+        return None
+    overall = suite.get("overall")
+    if not isinstance(overall, dict) or not overall:
+        return None
+    first_val = next(iter(overall.values()))
+    if isinstance(first_val, dict):
+        if "cohorts" in first_val:
+            return int(first_val["cohorts"])
+        if first_val:
+            inner = next(iter(first_val.values()))
+            if isinstance(inner, dict) and "cohorts" in inner:
+                return int(inner["cohorts"])
+    return None
 
 
 def summarize_multimodal_records(records: list[dict]) -> dict:
@@ -273,32 +320,41 @@ def run_stage2_suite(
 
 
 # ==============================================================================
-# SUITE 2 & 3: FULL-LLM MULTIMODAL COHORT BENCHMARKS (16 REALISTIC + 44 COMPLEX)
+# SUITE 2 & 3: FULL-LLM MULTIMODAL COHORT BENCHMARKS (REALISTIC + COMPLEX)
 # ==============================================================================
 @torch.inference_mode()
 def run_multimodal_cohort_suite(
     suite_name: str,
     cohort_items: list[tuple[str, str, Path]],  # (group_tag, cohort_name, parquet_path)
-    tab_v4,
-    v4_label: str,
+    tab_model,
+    tab_label: str,
     backbone,
     tokenizer,
     run5_model,
     run5_label: str,
-    option_b_model,
-    option_b_label: str,
+    option_b_models: list[tuple[str, object]],
     presets: list[str],
     n_ctx_list: tuple[int, ...],
     device: str,
+    *,
+    extra_tabular_models: list[tuple[str, object]] | None = None,
+    extra_tabular_presets: list[str] | None = None,
 ) -> dict:
     if not cohort_items:
         return {}
 
-    method_names = [f"{v4_label} [{p}]" for p in presets]
+    extra_tab = list(extra_tabular_models or [])
+    extra_pres = list(extra_tabular_presets) if extra_tabular_presets else list(presets)
+    all_presets = list(dict.fromkeys(list(presets) + (extra_pres if extra_tab else [])))
+
+    method_names = [f"{tab_label} [{p}]" for p in presets]
+    for et_label, _ in extra_tab:
+        for p in extra_pres:
+            method_names.append(f"{et_label} [{p}]")
     if run5_model is not None:
         method_names.append(run5_label)
-    if option_b_model is not None:
-        method_names.append(option_b_label)
+    for ob_label, _ in option_b_models:
+        method_names.append(ob_label)
 
     # Track overall and per-group records
     overall: dict[int, dict[str, list[dict]]] = {
@@ -341,17 +397,29 @@ def run_multimodal_cohort_suite(
             y_c = torch.from_numpy(y_all[:eff_ctx]).to(device)
 
             cached_explicit: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
-            for preset in presets:
+            for preset in all_presets:
                 fcfg = OPTION_A_PRESETS[preset]
                 Xc, Xq, _ = assemble_option_a_features_from_precomputed(
                     pre, 0, eff_ctx, q_start, q_end, fcfg
                 )
                 cached_explicit[preset] = (Xc, Xq)
-                p0, p1, ep = _score_tabular_model(tab_v4, Xc, t_c, y_c, Xq)
+
+            for preset in presets:
+                Xc, Xq = cached_explicit[preset]
+                p0, p1, ep = _score_tabular_model(tab_model, Xc, t_c, y_c, Xq)
                 rec = {"p0": p0, "p1": p1, "e": ep, "t0": t0_q, "t1": t1_q, "te": te_q}
-                mname = f"{v4_label} [{preset}]"
+                mname = f"{tab_label} [{preset}]"
                 overall[n_ctx][mname].append(rec)
                 grp_bucket[n_ctx][mname].append(rec)
+
+            for et_label, et_model in extra_tab:
+                for preset in extra_pres:
+                    Xc, Xq = cached_explicit[preset]
+                    p0, p1, ep = _score_tabular_model(et_model, Xc, t_c, y_c, Xq)
+                    rec = {"p0": p0, "p1": p1, "e": ep, "t0": t0_q, "t1": t1_q, "te": te_q}
+                    mname = f"{et_label} [{preset}]"
+                    overall[n_ctx][mname].append(rec)
+                    grp_bucket[n_ctx][mname].append(rec)
 
             if run5_model is not None:
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
@@ -369,12 +437,12 @@ def run_multimodal_cohort_suite(
                 overall[n_ctx][run5_label].append(rec5)
                 grp_bucket[n_ctx][run5_label].append(rec5)
 
-            if option_b_model is not None:
+            for ob_label, ob_model in option_b_models:
                 # Reuse precomputed explicit Option-A features matching Option B's feature_cfg!
                 ob_Xc, ob_Xq, _ = assemble_option_a_features_from_precomputed(
-                    pre, 0, eff_ctx, q_start, q_end, option_b_model.feature_cfg
+                    pre, 0, eff_ctx, q_start, q_end, ob_model.feature_cfg
                 )
-                ol_b, pl_b, sc_b, _ = option_b_model.forward_multimodal_from_explicit(
+                ol_b, pl_b, sc_b, _ = ob_model.forward_multimodal_from_explicit(
                     ob_Xc,
                     ob_Xq,
                     rows[:eff_ctx],
@@ -382,7 +450,7 @@ def run_multimodal_cohort_suite(
                     t_ctx=t_c,
                     y_ctx=y_c,
                 )
-                mb, _ = option_b_model.risk_stats(ol_b, sc_b)
+                mb, _ = ob_model.risk_stats(ol_b, sc_b)
                 p0_b, p1_b = mb.float().cpu().unbind(dim=1)
                 recb = {
                     "p0": p0_b.numpy(),
@@ -392,8 +460,8 @@ def run_multimodal_cohort_suite(
                     "t1": t1_q,
                     "te": te_q,
                 }
-                overall[n_ctx][option_b_label].append(recb)
-                grp_bucket[n_ctx][option_b_label].append(recb)
+                overall[n_ctx][ob_label].append(recb)
+                grp_bucket[n_ctx][ob_label].append(recb)
 
         if idx % 4 == 0 or idx == len(cohort_items):
             print(
@@ -549,18 +617,34 @@ def run_complex_tabular_suite(
 # MARKDOWN REPORT BUILDER
 # ==============================================================================
 def build_markdown_summary(payload: dict) -> str:
+    meta = payload["meta"]
+    tab_dir = meta.get("tabular_dir") or meta.get("tabular_v4_dir")
+    tab_step = meta.get("tabular_step", meta.get("tabular_v4_step"))
+    tab_title, _ = infer_tabular_names(tab_dir)
+    if meta.get("tabular_name"):
+        tab_title = str(meta["tabular_name"])
+
     lines = [
-        "# Option A / Tabular v4 Evaluation Summary",
+        f"# Option A / {tab_title} Evaluation Summary",
         "",
-        f"- **Tabular v4 checkpoint:** `{payload['meta']['tabular_v4_dir']}` (step `{payload['meta']['tabular_v4_step']}`)",
+        f"- **{tab_title} checkpoint:** `{tab_dir}` (step `{tab_step}`)",
     ]
-    if payload["meta"].get("run5_step") is not None:
+    for et in meta.get("extra_tabular_runs") or []:
+        et_title = et.get("name") or infer_tabular_names(et.get("dir"))[0]
+        lines.append(f"- **{et_title} checkpoint:** `{et['dir']}` (step `{et['step']}`)")
+    if meta.get("run5_step") is not None:
         lines.append(
-            f"- **Longitudinal Run 5 checkpoint:** `{payload['meta']['run5_dir']}` (step `{payload['meta']['run5_step']}`)"
+            f"- **Longitudinal Run 5 checkpoint:** `{meta['run5_dir']}` (step `{meta['run5_step']}`)"
         )
-    if payload["meta"].get("option_b_step") is not None:
+    ob_runs = meta.get("option_b_runs")
+    if ob_runs:
+        for ob in ob_runs:
+            ob_title = ob.get("name") or infer_option_b_names(ob.get("dir"))[0]
+            lines.append(f"- **{ob_title} checkpoint:** `{ob['dir']}` (step `{ob['step']}`)")
+    elif meta.get("option_b_step") is not None:
+        ob_title = meta.get("option_b_name") or infer_option_b_names(meta.get("option_b_dir"))[0]
         lines.append(
-            f"- **Option B (v6) checkpoint:** `{payload['meta']['option_b_dir']}` (step `{payload['meta']['option_b_step']}`)"
+            f"- **{ob_title} checkpoint:** `{meta['option_b_dir']}` (step `{meta['option_b_step']}`)"
         )
     lines.append("")
 
@@ -578,13 +662,19 @@ def build_markdown_summary(payload: dict) -> str:
                 )
             lines.append("")
 
-    for key, title in (
-        ("suite2_llm16", "Suite 2: 16 Full-LLM Realistic Cohorts"),
-        ("suite3_llm_complex", "Suite 3: 44 Complex Out-of-Family Full-LLM Cohorts"),
+    suite2 = payload.get("suite2_llm_realistic") or payload.get("suite2_llm16")
+    for suite, base_title in (
+        (suite2, "Suite 2: {n} Full-LLM Realistic Cohorts"),
+        (payload.get("suite3_llm_complex"), "Suite 3: {n} Complex Out-of-Family Full-LLM Cohorts"),
     ):
-        suite = payload.get(key)
         if not suite:
             continue
+        n_coh = _suite_cohort_count(suite)
+        title = (
+            base_title.format(n=n_coh)
+            if n_coh is not None
+            else base_title.replace("{n} ", "")
+        )
         lines.append(f"## {title}")
         lines.append("")
         for n_ctx, methods in suite["overall"].items():
@@ -612,7 +702,13 @@ def build_markdown_summary(payload: dict) -> str:
 
     if payload.get("suite4_complex_tabular"):
         s4 = payload["suite4_complex_tabular"]
-        lines.append("## Suite 4: Complex Out-of-Family Tabular Stress Cohorts (`S7`–`S12b` + 5 Oncology Contexts)")
+        n_s4 = _suite_cohort_count(s4)
+        s4_hdr = (
+            f"## Suite 4: {n_s4} Complex Out-of-Family Tabular Stress Cohorts (`S7`–`S12b` + 5 Oncology Contexts)"
+            if n_s4 is not None
+            else "## Suite 4: Complex Out-of-Family Tabular Stress Cohorts (`S7`–`S12b` + 5 Oncology Contexts)"
+        )
+        lines.append(s4_hdr)
         lines.append("")
         lines.append("| Group | Method | CATE RMSE | Within-r | Pool-r | Prop RMSE | ATE RMSE |")
         lines.append("|---|---|---:|---:|---:|---:|---:|")
@@ -632,12 +728,41 @@ def build_markdown_summary(payload: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _unique_label(base: str, seen: set[str], fallback_tag: str) -> str:
+    if base not in seen:
+        seen.add(base)
+        return base
+    alt = f"{base} [{fallback_tag}]"
+    i = 2
+    while alt in seen:
+        alt = f"{base} [{fallback_tag}#{i}]"
+        i += 1
+    seen.add(alt)
+    return alt
+
+
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Option A / Tabular v4 complete benchmark suite")
+    p = argparse.ArgumentParser(description="Multimodal & Tabular PFN complete benchmark suite")
     p.add_argument(
+        "--tabular-dir",
         "--tabular-v4-dir",
+        dest="tabular_dir",
         type=Path,
-        default=REPO / "artifacts/tabular_causal_pfn_v4_h200",
+        default=REPO / "artifacts/tabular_causal_pfn_v5_h200",
+    )
+    p.add_argument(
+        "--extra-tabular-dir",
+        action="append",
+        type=Path,
+        default=[],
+        help="Optional additional Tabular PFN checkpoint directory (repeatable for head-to-head runs).",
+    )
+    p.add_argument(
+        "--extra-tabular-presets",
+        nargs="+",
+        choices=sorted(OPTION_A_PRESETS),
+        default=None,
+        help="Option A presets to evaluate on --extra-tabular-dir models (defaults to --presets / --complex-presets).",
     )
     p.add_argument(
         "--backbone-path",
@@ -649,11 +774,17 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=REPO / "artifacts/longitudinal_tinyoncbert_v5",
     )
-    p.add_argument("--option-b-run-dir", type=Path, default=None)
+    p.add_argument(
+        "--option-b-run-dir",
+        action="append",
+        type=Path,
+        default=[],
+        help="Trained Option B checkpoint directory (repeatable for head-to-head comparisons).",
+    )
     p.add_argument(
         "--output-dir",
         type=Path,
-        default=REPO / "artifacts/eval_option_a_v4",
+        default=REPO / "artifacts/eval_multimodal_suite",
     )
     p.add_argument(
         "--stage2-roots",
@@ -665,7 +796,9 @@ def parse_args() -> argparse.Namespace:
         ],
     )
     p.add_argument(
+        "--llm-realistic-dir",
         "--llm16-dir",
+        dest="llm_realistic_dir",
         type=Path,
         default=REPO / "artifacts/llm_eval_cohorts",
     )
@@ -692,7 +825,12 @@ def parse_args() -> argparse.Namespace:
         default=["sent_256", "option_a_full"],
     )
     p.add_argument("--skip-stage2", action="store_true")
-    p.add_argument("--skip-llm16", action="store_true")
+    p.add_argument(
+        "--skip-llm-realistic",
+        "--skip-llm16",
+        dest="skip_llm_realistic",
+        action="store_true",
+    )
     p.add_argument("--skip-llm-complex", action="store_true")
     p.add_argument("--skip-complex-tabular", action="store_true")
     p.add_argument("--skip-run5", action="store_true")
@@ -705,11 +843,29 @@ def main() -> None:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     dev = args.device
     t0 = time.monotonic()
+    seen_labels: set[str] = set()
 
-    tab_v4, v4_meta = load_tabular_run(args.tabular_v4_dir, dev, prefer_best=True)
-    v4_step = int(v4_meta.get("step", -1))
-    v4_label = f"PFN-v4 (s{v4_step})"
-    print(f"Loaded Tabular v4 (step={v4_step}) on {dev} in {time.monotonic() - t0:.1f}s", flush=True)
+    tab_model, tab_meta = load_tabular_run(args.tabular_dir, dev, prefer_best=True)
+    tab_step = int(tab_meta.get("step", -1))
+    tab_title, tab_prefix = infer_tabular_names(args.tabular_dir)
+    tab_label = _unique_label(f"{tab_prefix} (s{tab_step})", seen_labels, args.tabular_dir.name)
+    print(f"Loaded {tab_title} (step={tab_step}) on {dev} in {time.monotonic() - t0:.1f}s", flush=True)
+
+    extra_tabular_models: list[tuple[str, object]] = []
+    extra_tabular_meta: list[dict] = []
+    for et_dir in args.extra_tabular_dir:
+        if not et_dir.is_dir():
+            print(f"[warn] Skipping missing extra tabular dir: {et_dir}", flush=True)
+            continue
+        et_m, et_meta = load_tabular_run(et_dir, dev, prefer_best=True)
+        et_step = int(et_meta.get("step", -1))
+        et_title, et_prefix = infer_tabular_names(et_dir)
+        et_label = _unique_label(f"{et_prefix} (s{et_step})", seen_labels, et_dir.name)
+        extra_tabular_models.append((et_label, et_m))
+        extra_tabular_meta.append(
+            {"dir": str(et_dir), "step": et_step, "name": et_title, "label": et_label}
+        )
+        print(f"Loaded {et_title} ({et_label})", flush=True)
 
     tokenizer = AutoTokenizer.from_pretrained(args.backbone_path)
     backbone = AutoModel.from_pretrained(args.backbone_path).to(dev).eval()
@@ -727,60 +883,76 @@ def main() -> None:
             run5_model, _ = load_longitudinal_run(args.run5_dir, dev, note_batch_size=128)
             run5_model.load_state_dict(ck5["weights"], strict=True)
             run5_model.eval()
-            run5_label = f"Longitudinal Run 5 (s{run5_step})"
+            run5_label = _unique_label(f"Longitudinal Run 5 (s{run5_step})", seen_labels, args.run5_dir.name)
             print(f"Loaded {run5_label}", flush=True)
 
-    option_b_model = None
-    option_b_step = None
-    option_b_label = ""
-    if args.option_b_run_dir is not None and args.option_b_run_dir.is_dir():
-        option_b_model, ob_meta = load_option_b_run(
-            args.option_b_run_dir,
+    option_b_models: list[tuple[str, object]] = []
+    option_b_meta: list[dict] = []
+    for ob_dir in args.option_b_run_dir:
+        if not ob_dir.is_dir():
+            print(f"[warn] Skipping missing Option B dir: {ob_dir}", flush=True)
+            continue
+        ob_m, ob_s = load_option_b_run(
+            ob_dir,
             device=dev,
             prefer_best=True,
             backbone_override=args.backbone_path,
         )
-        option_b_step = int(ob_meta.get("step", -1))
-        option_b_label = f"Option-B v6 (s{option_b_step})"
-        print(f"Loaded {option_b_label}", flush=True)
+        ob_step = int(ob_s.get("step", -1))
+        ob_title, ob_prefix = infer_option_b_names(ob_dir)
+        ob_label = _unique_label(f"{ob_prefix} (s{ob_step})", seen_labels, ob_dir.name)
+        option_b_models.append((ob_label, ob_m))
+        option_b_meta.append(
+            {"dir": str(ob_dir), "step": ob_step, "name": ob_title, "label": ob_label}
+        )
+        print(f"Loaded {ob_title} ({ob_label})", flush=True)
 
-    tabular_models: list[tuple[str, object]] = [(v4_label, tab_v4)]
-    if option_b_model is not None:
-        tabular_models.append((f"{option_b_label} [tab-head]", option_b_model.tabular_head))
+    tabular_models: list[tuple[str, object]] = [(tab_label, tab_model)]
+    tabular_models.extend(extra_tabular_models)
+    for ob_label, ob_m in option_b_models:
+        tabular_models.append((f"{ob_label} [tab-head]", ob_m.tabular_head))
 
+    first_ob = option_b_meta[0] if option_b_meta else None
     payload: dict = {
         "meta": {
             "device": dev,
-            "tabular_v4_dir": str(args.tabular_v4_dir),
-            "tabular_v4_step": v4_step,
+            "tabular_dir": str(args.tabular_dir),
+            "tabular_step": tab_step,
+            "tabular_name": tab_title,
+            "tabular_label": tab_label,
+            "extra_tabular_runs": extra_tabular_meta,
             "backbone_path": str(args.backbone_path),
             "run5_dir": str(args.run5_dir),
             "run5_step": run5_step,
-            "option_b_dir": str(args.option_b_run_dir) if args.option_b_run_dir else None,
-            "option_b_step": option_b_step,
+            "option_b_dir": first_ob["dir"] if first_ob else None,
+            "option_b_step": first_ob["step"] if first_ob else None,
+            "option_b_name": first_ob["name"] if first_ob else None,
+            "option_b_label": first_ob["label"] if first_ob else None,
+            "option_b_runs": option_b_meta,
         }
     }
 
     if not args.skip_stage2:
         payload["suite1_stage2"] = run_stage2_suite(tabular_models, args.stage2_roots, dev)
 
-    if not args.skip_llm16 and args.llm16_dir.is_dir():
-        cpaths = sorted(Path(p) for p in glob.glob(str(args.llm16_dir / "*/dataset.parquet")))
-        items = [("realistic_llm16", p.parent.name, p) for p in cpaths]
-        payload["suite2_llm16"] = run_multimodal_cohort_suite(
-            "SUITE 2 — 16 FULL-LLM REALISTIC COHORTS",
+    if not args.skip_llm_realistic and args.llm_realistic_dir.is_dir():
+        cpaths = sorted(Path(p) for p in glob.glob(str(args.llm_realistic_dir / "*/dataset.parquet")))
+        items = [("realistic_llm", p.parent.name, p) for p in cpaths]
+        payload["suite2_llm_realistic"] = run_multimodal_cohort_suite(
+            f"SUITE 2 — {len(items)} FULL-LLM REALISTIC COHORTS",
             items,
-            tab_v4,
-            v4_label,
+            tab_model,
+            tab_label,
             backbone,
             tokenizer,
             run5_model,
             run5_label,
-            option_b_model,
-            option_b_label,
+            option_b_models,
             args.presets,
             (800, 200),
             dev,
+            extra_tabular_models=extra_tabular_models,
+            extra_tabular_presets=args.extra_tabular_presets,
         )
 
     if not args.skip_llm_complex and args.llm_complex_dir.is_dir():
@@ -789,19 +961,25 @@ def main() -> None:
         )
         items = [(p.parent.parent.name, p.parent.name, p) for p in cpaths]
         payload["suite3_llm_complex"] = run_multimodal_cohort_suite(
-            "SUITE 3 — 44 COMPLEX FULL-LLM COHORTS",
+            f"SUITE 3 — {len(items)} COMPLEX FULL-LLM COHORTS",
             items,
-            tab_v4,
-            v4_label,
+            tab_model,
+            tab_label,
             backbone,
             tokenizer,
             run5_model,
             run5_label,
-            option_b_model,
-            option_b_label,
+            option_b_models,
             args.complex_presets,
             (800,),
             dev,
+            extra_tabular_models=extra_tabular_models,
+            extra_tabular_presets=(
+                [p for p in args.extra_tabular_presets if p in args.complex_presets]
+                or args.extra_tabular_presets
+                if args.extra_tabular_presets
+                else None
+            ),
         )
 
     if not args.skip_complex_tabular:
@@ -814,7 +992,7 @@ def main() -> None:
     md_path = args.output_dir / "summary.md"
     json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     md_path.write_text(build_markdown_summary(payload), encoding="utf-8")
-    print(f"\nSaved Option A evaluation outputs:\n  JSON: {json_path}\n  MD:   {md_path}", flush=True)
+    print(f"\nSaved multimodal evaluation outputs:\n  JSON: {json_path}\n  MD:   {md_path}", flush=True)
 
 
 if __name__ == "__main__":

@@ -9,7 +9,8 @@
 #   - 35% (3/8 micro-steps): TinyOncBERT-disjoint MMAI v23 train_unseen (~14-note pan-cancer charts)
 #   - 25% (2/8 micro-steps): nemotron_5000 5-stream longitudinal simulator (labs/vitals/PROs/notes)
 #   - 40% (3/8 micro-steps): pure-tabular Tabular v5 replay (with full role + screener supervision)
-# and evaluates zero-shot on held-out v23 validation during training + v23 test at completion.
+# and evaluates zero-shot on held-out v23 validation during training + post-training (keeping
+# the final v23 test split strictly reserved unless V23_FINAL_EVAL_SPLIT=test is set).
 #
 # Usage:
 #   ./scripts/run_longitudinal_option_b_lean_h200.sh
@@ -138,10 +139,11 @@ echo "=== Running 1,000-study held-out paraphrased evaluation ==="
   --output "${RUN_DIR}/eval_n5000_1000studies.json"
 
 if [[ -f "${V23_CACHE_DIR}/manifest.json" ]]; then
-  echo "=== Running strictly held-out MMAI v23 TEST-split evaluation (Tabular init vs Option B v7) ==="
+  V23_FINAL_EVAL_SPLIT="${V23_FINAL_EVAL_SPLIT:-validation}"
+  echo "=== Running held-out MMAI v23 ${V23_FINAL_EVAL_SPLIT}-split evaluation (Tabular init vs Option B) ==="
   "${PYTHON}" -m oci.longitudinal.mmai_v23 evaluate \
     --cache-dir "${V23_CACHE_DIR}" \
-    --split test \
+    --split "${V23_FINAL_EVAL_SPLIT}" \
     --tabular-run-dir "${TABULAR_INIT_DIR}" \
     --option-b-run-dir "${RUN_DIR}" \
     --backbone-path "${BACKBONE_PATH}" \
@@ -150,12 +152,12 @@ if [[ -f "${V23_CACHE_DIR}/manifest.json" ]]; then
     --query-size 128 \
     --sent-km-k 256 \
     --device "${DEVICE}" \
-    --output "${RUN_DIR}/eval_v23_test.json"
+    --output "${RUN_DIR}/eval_v23_${V23_FINAL_EVAL_SPLIT}.json"
 fi
 
 echo "=== Running full Option A vs Option B vs Run 5 benchmark suite ==="
-"${PYTHON}" "${REPO_ROOT}/scripts/eval_option_a_v4.py" \
-  --tabular-v4-dir "${TABULAR_INIT_DIR}" \
+"${PYTHON}" "${REPO_ROOT}/scripts/eval_multimodal_suite.py" \
+  --tabular-dir "${TABULAR_INIT_DIR}" \
   --backbone-path "${BACKBONE_PATH}" \
   --run5-dir "${STRUCTURED_INIT_DIR}" \
   --option-b-run-dir "${RUN_DIR}" \

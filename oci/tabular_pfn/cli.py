@@ -1,5 +1,5 @@
 """CLI for training, evaluating, and running zero-shot tabular causal inference
-with SparseTabularCausalPFN on high-dimensional (up to P = 2,000+) candidate tables.
+with SparseTabularCausalPFN on high-dimensional (up to P = 3,500+) candidate tables.
 """
 
 import argparse

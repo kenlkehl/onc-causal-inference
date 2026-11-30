@@ -1,6 +1,6 @@
 """High-dimensional Sparse Tabular CausalPFN (``SparseTabularCausalPFN``).
 
-Scales cleanly to P = 2,000+ candidate features and N = 10,000+ patients via:
+Scales cleanly to P = 3,500+ candidate features and N = 10,000+ patients via:
   1. Strictly context-only standardization & O(N * P) observational per-column
      sufficient statistics (separating confounders, prognostics, modifiers,
      pure instruments, and collinear duplicates).

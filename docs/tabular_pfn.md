@@ -1,6 +1,6 @@
 # Sparse Tabular CausalPFN (`oci.tabular_pfn`)
 
-`oci.tabular_pfn` implements `SparseTabularCausalPFN`, a zero-shot tabular causal foundation model designed specifically for high-dimensional, noisy, sparse-signal candidate tables such as those produced by OCI's all-evidence Stage-2 workflow (scaling cleanly to $P = 2{,}000+$ candidate columns and $N = 10{,}000+$ patients).
+`oci.tabular_pfn` implements `SparseTabularCausalPFN`, a zero-shot tabular causal foundation model designed specifically for high-dimensional, noisy, sparse-signal (and dense) candidate tables such as those produced by OCI's all-evidence Stage-2 workflow (scaling cleanly to $P = 3{,}500+$ candidate columns and $N = 10{,}000+$ patients).
 
 ## Architecture Overview
 
@@ -64,7 +64,7 @@ NUM_WORKERS=16 ./scripts/run_tabular_pfn_v5_h200.sh
 # Out-of-fold zero-shot predictions for every patient in a Stage-2 cohort (5-fold cross-fitted)
 # Supports .json or .csv for --role-report and prints top confounders, modifiers, & instruments
 python -m oci.tabular_pfn.cli predict \
-  --run-dir artifacts/tabular_causal_pfn_p2000 \
+  --run-dir artifacts/tabular_causal_pfn_v5_h200 \
   --context path/to/stage2_catalog.parquet \
   --cv-folds 5 \
   --output predictions.parquet \
@@ -97,4 +97,4 @@ Measured after a 6.1-minute, 500-step proof-of-concept training run (2.11M param
 | **`P = 500`** | **`0.1246`** | `0.1490` | `0.1480` | `0.1634` | `0.2392` | **`+0.440`** (`+0.324`) | `0.0765` | `0.872 / 0.878` | `0.53 / 0.33` | `22.0 ms` / `143 MB` |
 | **`P = 2,000`** | **`0.1323`** | `0.1630` | `—` | `0.1467` | `0.2376` | **`+0.388`** (`+0.302`) | `0.0711` | **`0.863 / 0.866`** | **`0.42 / 0.29`** | **`27.5 ms` / `170 MB`** |
 
-For the full architectural iteration history, bug-fix notes, 3-family zero-shot out-of-distribution transfer results, and ongoing H200 training run tracker, see [`docs/tabular_pfn_experiments.md`](tabular_pfn_experiments.md).
+For the full architectural iteration history, bug-fix notes, 7-family zero-shot out-of-distribution transfer results, and H200 training run tracker, see [`docs/tabular_pfn_experiments.md`](tabular_pfn_experiments.md).
