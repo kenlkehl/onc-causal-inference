@@ -65,6 +65,30 @@ replacing blurry hashed `LexSVD` with correlation-deduplicated unhashed clinical
 beating OCI's hours-long `Qwen3.6-35B` Stage-2 Ensemble on `RMSE`, `MAE`, `ATE bias`, and
 `Risk RMSE` while approaching its `r = +0.678`).
 
+### Empirical take-home from the completed 6-suite `Option-B v8` evaluation
+
+The full 6-suite post-training evaluation of `Option-B v8 (s1300)` (documented in
+[`docs/longitudinal_experiments.md`](../longitudinal_experiments.md)) independently confirmed
+both halves of this diagnosis:
+
+- **What `v8`'s 5-stream numeric encoder proved:** On 14-note pan-cancer `mmai/v23`
+  `validation` (`64` studies, identical explicit features), adding HTR's trainable
+  `ChunkNumberSummary` stream cut CATE RMSE by `-0.0071` (`0.1305 → 0.1234`), raised overall
+  `within_r` by **+52%** (`+0.105 → +0.160`), and achieved **2.3× higher `notes_only`
+  `within_r`** (`+0.035 → +0.081`), winning all 4 DGP families. Rebalancing pure-tabular
+  replay to `50%` also restored Suite-4 calibration to a new best `within_r = +0.257` and
+  `prop_rmse = 0.1988`, alongside new records on OCI Stage-2 `seed102` (`0.1843 / r +0.674`),
+  Suite-2 `risk_rmse` (`0.1622` @ `N=800`, `0.1893` @ `N=200`), and `epistatic_s8` (`0.0826`).
+  Enabling balanced multi-note sentence extraction (`cap = 320`) also lifted even zero-shot
+  `PFN-v5 [sent_256]` on Suite 2 (`0.1112 / +0.218 → 0.1102 / +0.242`) and Suite 3
+  (`0.1762 → 0.1751`).
+- **What `v8`'s remaining gaps confirmed:** Even with 50% tabular replay and a tighter L2-SP
+  anchor (`2e-4`), jointly updating `tabular_head` under noisy `notes_only` episodes still
+  left residual head-shrinkage drag on `dense_50_50` (`wr +0.234` vs. frozen `PFN-v5 +0.278`),
+  `composite_var_width` (`0.1951` vs. `0.1904`), and `S0/n5000` raw notes (`r +0.444` vs.
+  `+0.525` on identical explicit features) — confirming that freezing `tabular_head` outright
+  is strictly cleaner than balancing replay ratios against noisy-note drift.
+
 ## 3. What to freeze versus what to train
 
 Each subsystem's trainability in Stage 3 reflects its statistical role and failure modes:

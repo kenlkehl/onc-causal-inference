@@ -615,8 +615,9 @@ an independent confirmation. See
 | [Serving](docs/serving.md) | LLM endpoints, managed vLLM pools, and hardware presets |
 | [Optional extensions](docs/optional_extensions.md) | Optional Stage 2 steps and the standalone `oci run` workflows |
 | [Synthetic data](docs/synthetic_data.md) | The synthetic cohort generator, causal roles, generation-time factors, re-equation, bundled cohorts, and oracle columns |
-| [Longitudinal causal model](docs/longitudinal_model.md) | End-to-end causal training across LLM-designed oncology studies using notes, labs, encounters, vitals, and PRO-CTCAE histories |
-| [Longitudinal PFN experiments](docs/longitudinal_experiments.md) | Training runs, diagnostic probes, `TinyOncBERT` distillation, Option A/B (v6/v7) continued multimodal pre-training, Full-LLM realistic & complex multi-cancer benchmarks, and cross-fit adaptation results |
+| [Longitudinal causal model](docs/longitudinal_model.md) | End-to-end and 3-stage frozen-head multimodal CausalPFN training across LLM-designed oncology studies using notes (with unsupervised numeric anchoring and HTR `ChunkNumberSummary`), labs, encounters, vitals, and PRO-CTCAE histories |
+| [Longitudinal PFN experiments](docs/longitudinal_experiments.md) | Training runs, diagnostic probes, `TinyOncBERT` distillation, Option A/B multimodal pre-training (`v6`–`v8`), 3-stage frozen-head multimodal PFN, `S0/n5000` raw-note ablations, Full-LLM benchmarks, and cross-fit adaptation results |
+| [Frozen-head multimodal PFN design note](docs/design_notes/frozen_head_multimodal_pfn.md) | Architectural design note on the 3-stage pipeline, ATE-vs-CATE error decomposition, freeze-vs-train rationale, frozen-ARD cold-start warmup, and negative raw-note ablations |
 | [Sparse tabular CausalPFN](docs/tabular_pfn.md) | Zero-shot high-dimensional tabular causal foundation model (`oci.tabular_pfn`) for Stage-2 candidate tables up to `P = 3,500+` features, with calibrated confounder/modifier/instrument role reports |
 | [Sparse tabular PFN experiments](docs/tabular_pfn_experiments.md) | Architectural design log, bug fixes, 7-family universal prior iterations (v1–v5), calibration ablations, and synthetic + real Stage-2 benchmarks |
 | [Benchmarks](docs/benchmarks.md) | The scenario registry, seeds and the confirmatory rule, the benchmark commands, metrics, and caveats |
