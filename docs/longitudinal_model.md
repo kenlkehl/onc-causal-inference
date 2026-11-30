@@ -339,7 +339,8 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
         with rebalanced `50%` pure-tabular replay / `25%` `mmai/v23` v2 / `25%` `nemotron_5000`
         (`35%` notes-only dropout) and tighter L2-SP anchor (`2e-4`) to combine raw-note numeric
         causality with `v6`-grade sparse tabular ATE calibration.
-   - **Production 3-Stage Frozen-Head Multimodal Pipeline (`scripts/train_multimodal_pfn_h200.sh`):**
+   - **Production 3-Stage Frozen-Head Multimodal Pipeline (`scripts/train_multimodal_pfn_h200.sh`;
+     see [design note](design_notes/frozen_head_multimodal_pfn.md)):**
      Consolidates the final architecture into a clean, self-contained 3-stage training recipe with
      **zero legacy warm-start chain**:
      1. **Stage 1 (frozen):** Distilled clinical text encoder (`TinyOncBERT`, `artifacts/tinyoncbert_6l_384d`).

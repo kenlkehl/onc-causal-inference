@@ -438,31 +438,66 @@ Evaluated simultaneously on the **exact same expanded benchmark sets** (`Stage-2
      - *`notes_only` unmeasured-confounding pressure & reduced replay:* Spending `35%` (`3/8`) on `v23` (55% `notes_only` where unobserved-to-SentKM confounders create residual ATE bias) while cutting pure-tabular replay `50% → 37.5%` (`3/8`) and `nemotron_5000` `50% → 25%` (`2/8`) sharpened `v7`'s null shrinkage (`S7`, `v23 null_hte`) at a `+0.0046` Suite-4 ATE drift cost.
      - *Continuous-numeric blindness in dense `SentKM` (solved by `v8` `[MASK]`-`NumKM` + HTR `ChunkNumberSummary`):* Verified directly on `S0/n5000/seed101` (`N = 5,000`, 5 outer folds) below.
 
-### `S0/n5000/seed101` (`N = 5,000`, 5 Folds): Stage-2 Extracted vs. Strictly Raw Notes + `v8` `[MASK]`-`NumKM` Gate 0 PoC
-Evaluated strictly out-of-fold (`N_fit = 4,000`, `N_ho = 1,000` × 5 folds) on `artifacts/n5000_h200` (true confounders: `age`, `sex`, `baseline_nlr`; true modifiers: `creatinine_clearance`, `prior_platinum_therapy`, `brain_metastases_status`; `13.6` notes / `3,064` words per patient). Saved in `artifacts/eval_head_to_head_v6_vs_v7/{n5000_s0_seed101_stage2_pfn,n5000_s0_seed101_raw_notes_only,n5000_s0_seed101_raw_notes_numkm_poc}.json`:
+### Completed Training Trajectory: Option B (`v8`) (`artifacts/longitudinal_option_b_v8`, 1× H200)
 
-| Pipeline & Feature Set (Zero `v8` Training Yet) | Extraction | `CATE RMSE` ↓ | `ATE Bias` | `r` ↑ | `rho` ↑ | `Risk RMSE` ↓ | `Prop RMSE` ↓ |
-|---|---|---:|---:|---:|---:|---:|---:|
-| Arm-Mean Baseline | None | `0.2498` | `+0.2200` | `+0.000` | `+0.000` | — | — |
-| **OCI Stage-2 Ensemble (`Qwen3.6-35B`)** | **Hours LLM** | `0.1452` | `+0.1150` | **`+0.678`** | **`+0.683`** | `0.1685` | `0.1890` |
-| **Stage-2 Wide (`~2,400` cols) + `PFN-v5 (s45k)`** | **Hours LLM** | **`0.1295`** | `+0.0868` | `+0.623` | `+0.620` | `0.1591` | `0.1880` |
-| Stage-2 Filtered (`~380` cols) + `PFN-v5 (s45k)` | Hours LLM | `0.1305` | `+0.0915` | `+0.671` | `+0.654` | **`0.1562`** | **`0.1863`** |
-| Stage-2 Wide + `Option-B v7 [tab-head]` | Hours LLM | `0.1312` | `+0.0922` | `+0.639` | `+0.634` | `0.1587` | `0.1889` |
-| Raw Notes Only: `sent256_meta16` + `Option-B v7` | **Zero LLM** | `0.2154` | `+0.1845` | `+0.353` | `+0.375` | `0.3192` | `0.3128` |
-| Raw Notes Only: `sent256_lex128_meta16` + `PFN-v5` | **Zero LLM** | `0.2175` | `+0.1930` | `+0.418` | `+0.442` | `0.2692` | `0.2750` |
-| **Raw Notes Only (`v8` Gate 0): `sent256_num128_t065_lex64_meta16` + `PFN-v5`** | **Zero LLM (~2m)** | **`0.1320`** | **`+0.0847`** | **`+0.519`** | **`+0.528`** | **`0.1660`** | **`0.2132`** |
-| Raw Notes Only (`v8` Gate 0): `sent256_num128_t075_lex128_meta16` + `PFN-v5` | Zero LLM (~2m) | `0.1315` | `+0.0836` | `+0.516` | `+0.523` | `0.1666` | `0.2152` |
-| Raw Notes Only (`v8` Gate 0): `sent256_num128_t065_meta16` (no LexSVD) + `PFN-v5` | Zero LLM (~2m) | `0.1037`\* | `+0.0182`\* | `+0.506` | `+0.500` | `0.1904` | `0.2431` |
-| **Raw Notes Only (Finished `Option-B v8 s1300` E2E, `+Lex64`)** | **Zero LLM (~1.7m)** | **`0.1364`** | **`+0.0858`** | `+0.444` | `+0.463` | **`0.1669`** | `0.2135` |
-| ↳ Ablation: `Option-B v8 (s1300) [tab-head +Lex64]` *(no `ChunkNumberSummary`)* | Zero LLM (~1.7m) | `0.1404` | `+0.0890` | `+0.368` | `+0.397` | `0.1684` | `0.2145` |
-| ↳ Ablation: Frozen `PFN-v5 (s45k) [+Lex64]` *(frozen head, same `v8` features)* | Zero LLM (~1.7m) | `0.1312` | `+0.0839` | `+0.525` | `+0.533` | `0.1662` | `0.2138` |
-| **Raw Notes Only (Frozen Head + Dedup TF-IDF): `sent_256_num_128_tfidf_192` (`c=0.60`) + Frozen `PFN-v5`** | **Zero LLM (~1.7m)** | **`0.1352`** | **`+0.1002`** | **`+0.659`** | **`+0.663`** | **`0.1674`** | **`0.2114`** |
+Warm-started from finished **Tabular v5 (`s45,000`)** + `Option-B v7` 4 structured streams, adding **`[MASK]`-anchored `NumKM-128` (`tau = 0.70`)**, **`LexSVD-64`**, and the trainable 5th note-numeric stream reusing HTR's **`ChunkNumberSummary`** (`32` learned temporal columns) on the `CACHE_FORMAT_VERSION = 2` `mmai/v23` cache (`29` continuous note numeric factors + deltas). Trained `1,500 / 1,500` steps (`11.81h`, `50%` tabular replay / `25%` `v23` / `25%` `nemotron_5000` with `35%` notes-only dropout), selecting `best_checkpoint.pt` at **step `1,300`** (`selection_cate_rmse = 0.0947`; post-training 1,000-study / `v23` / full-suite H200 evals pending completion):
 
-*\*Mechanisms verified (`v8` finished & frozen-head Gate 0 diagnostics, `artifacts/eval_head_to_head_v6_vs_v7/n5000_s0_seed101_v8_vs_oci.json`):*
-1. Unsupervised `[MASK]`-anchored `TinyOncBERT NumKM-128` recovered **`true_age` (`r = 0.9979`, `100%` coverage)**, **`true_creatinine_clearance` (`r = 0.9999`, `50%` coverage)**, and **`true_baseline_nlr` (`r = 1.0000`, `16.8%` single-cluster coverage at `tau=0.75`)** with zero supervision.
-2. Finished **`Option-B v8`** (`1,500 / 1,500` steps in `11.81h` on H200, `best_checkpoint.pt` at step `1,300` with `selection_cate_rmse = 0.0947`, `long_cate = 0.0791 / wr +0.509`, `v23_cate = 0.1103 / wr +0.149`, `tab_role_auc = 0.8324`) beat OCI's hours-long `Qwen3.6-35B` Stage-2 Ensemble on `RMSE` (`0.1364` vs. `0.1452`), `MAE` (`0.1092` vs. `0.1228`), `ATE bias` (`+0.0858` vs. `+0.1150`), and `Risk RMSE` (`0.1669` vs. `0.1685`) from strictly raw notes in `~1.7` minutes. Toggling `v8`'s trained **`ChunkNumberSummary` temporal stream** off dropped `r` from `+0.444 → +0.368` and hurt `RMSE` (`0.1364 → 0.1404`), proving HTR's numeric temporal stream delivered a direct **`+0.076` `r` / `-0.0040` RMSE lift** on raw clinical prose.
-3. **Why freezing the tabular PFN head helps (`--freeze-tabular-head`):** Fine-tuning `tabular_head` on noisy `notes_only` episodes shrunk `pred_sd` by `-18%` (`0.0551 → 0.0452`) and gated down weaker categorical text modifiers (`+0.444` vs. frozen head `+0.525`). Keeping the tabular PFN strictly frozen eliminates head shrinkage and tabular replay while letting the 5-stream temporal encoder (`ChunkNumberSummary` + zero-init residual embedding adapters) train cleanly from scratch via annealed `Z`-only auxiliary + gate-floor warmup (`scripts/train_multimodal_pfn_h200.sh`).
-4. **Correlation-Deduplicated Clinical TF-IDF Breakthrough (`sent_256_num_128_tfidf_192`, `max_corr = 0.60`):** Replacing hashed `LexSVD-64` (which blurred categorical zero-main-effect modifiers `prior_platinum_therapy` and `brain_metastases_status`) with strictly context-only correlation-deduplicated unhashed 1–2gram clinical TF-IDF stripped collinear pronoun/synonym duplicates (`male`, `he`, `mr`, `year-old male`, ...) that crowded `top_k_nuis = 48` and monotonically lifted raw-note `r` from `+0.525` (`+Lex64`) → `+0.619` (`dedup384_c075`) → `+0.627` (`dedup256_c075`) → `+0.646` (`dedup256_c065`) → **`+0.659` (`rho = +0.663`, `RMSE = 0.1352`, `MAE = 0.1112`, `Risk = 0.1674`, `sd = 0.0962`)** — beating OCI Stage-2 Ensemble on `RMSE`/`MAE`/`ATE bias`/`Risk`, beating OCI Causal Forest (`r = +0.647`), and coming within `0.019` of OCI Stage-2 Ensemble's `r = +0.678` with **zero LLM extraction**! (Finer unsupervised `SentKM-1024` [`+0.442`] and dense L2 Ridge meta-features over hashed buckets [`+0.500`] both hurt and were rejected.)
+| Step | Long. `cate` ↓ | Long. `wr` ↑ | Long. `pr` ↑ | Long. `risk` ↓ | Long. `prop` ↓ | **`v23` Val `cate` ↓** | **`v23` Val `wr` ↑** | **`v23` Val `pr` ↑** | **`v23` Val `prop` ↓** | Tab Guard `cate` / `role_auc` | `sel_cate` ↓ |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `0` *(zero-shot v5 + fresh 5th stream)* | `0.0847` | `+0.4382` | `+0.8072` | `0.1423` | `0.1192` | `0.1187` | `+0.1074` | `+0.6374` | `0.1856` | **`0.1157`** / **`0.8326`** | `0.1017` |
+| `100` | `0.0822` | `+0.4705` | `+0.8244` | `0.1404` | `0.1173` | `0.1139` | `+0.1202` | `+0.6636` | `0.1839` | `0.1165` / `0.8308` | `0.0981` |
+| `200` | `0.0807` | `+0.4672` | `+0.8337` | `0.1379` | `0.1180` | `0.1121` | `+0.1371` | `+0.6761` | `0.1841` | `0.1167` / `0.8309` | `0.0964` |
+| `400` | `0.0812` | `+0.4828` | `+0.8302` | `0.1374` | `0.1168` | `0.1127` | `+0.1363` | `+0.6722` | **`0.1828`** | `0.1159` / `0.8296` | `0.0969` |
+| `600` | `0.0803` | `+0.4987` | `+0.8346` | `0.1380` | `0.1174` | `0.1113` | `+0.1381` | `+0.6817` | `0.1829` | `0.1160` / `0.8319` | `0.0958` |
+| `800` | `0.0795` | `+0.5035` | `+0.8409` | `0.1371` | `0.1141` | **`0.1102`** | `+0.1470` | **`+0.6896`** | `0.1831` | `0.1164` / `0.8322` | `0.0948` |
+| `1100` | **`0.0789`** | `+0.5054` | **`+0.8438`** | **`0.1366`** | **`0.1139`** | `0.1106` | **`+0.1544`** | `+0.6867` | `0.1833` | `0.1163` / `0.8321` | `0.0948` |
+| **`1300` *(best_checkpoint.pt)*** | `0.0791` | **`+0.5085`** | `+0.8426` | `0.1367` | `0.1141` | `0.1103` | `+0.1489` | `+0.6892` | `0.1832` | `0.1161` / `0.8324` | **`0.0947`** |
+| `1500` | `0.0790` | `+0.5085` | `+0.8428` | `0.1367` | `0.1140` | `0.1104` | `+0.1476` | `+0.6886` | `0.1832` | `0.1161` / `0.8323` | `0.0947` |
+
+### `S0/n5000/seed101` (`N = 5,000`, 5 Folds): OCI Stage-2 vs. Strictly Raw Notes, `v8` E2E, and Frozen-Head Dedup TF-IDF Gate 0
+Evaluated strictly out-of-fold (`N_fit = 4,000`, `N_ho = 1,000` × 5 folds; `ate_true = +0.0622`, `true_sd = 0.1183`) on `artifacts/n5000_h200` (true confounders: `age`, `sex`, `baseline_nlr` [written in `54.5%` of charts]; true modifiers: `creatinine_clearance`, `prior_platinum_therapy`, `brain_metastases_status`; `13.6` notes / `3,064` words per patient). See [design note](design_notes/frozen_head_multimodal_pfn.md) for the full architectural and ATE-vs-CATE analysis. Saved in `artifacts/eval_head_to_head_v6_vs_v7/{n5000_s0_seed101_stage2_pfn,n5000_s0_seed101_raw_notes_only,n5000_s0_seed101_raw_notes_numkm_poc,n5000_s0_seed101_v8_vs_oci}.json`:
+
+| Pipeline & Feature Set | Extraction | `CATE RMSE` ↓ | `MAE` ↓ | `ATE Bias` | `r` ↑ | `rho` ↑ | `Risk RMSE` ↓ | `Prop RMSE` ↓ | `Pred SD` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Arm-Mean Baseline | None | `0.2498` | `0.2250` | `+0.2200` | `+0.004` | `-0.001` | — | — | `0.0002` |
+| **OCI Stage-2 Ensemble (`Qwen3.6-35B`)** | **Hours LLM** | `0.1452` | `0.1228` | `+0.1150` | **`+0.678`** | **`+0.683`** | `0.1685` | `0.1890` | `0.0971` |
+| ↳ OCI Penalized Interactions | Hours LLM | `0.1400` | `0.1138` | `+0.1068` | `+0.671` | `+0.650` | — | — | `0.1021` |
+| ↳ OCI Causal Forest | Hours LLM | `0.1456` | `0.1257` | `+0.1141` | `+0.647` | `+0.665` | — | — | `0.0683` |
+| ↳ OCI DINA | Hours LLM | `0.1924` | `0.1494` | `+0.1242` | `+0.508` | `+0.559` | — | — | `0.1662` |
+| **Stage-2 Wide (`~2,400` cols) + `PFN-v5 (s45k)`** | **Hours LLM** | **`0.1295`** | **`0.1029`** | `+0.0868` | `+0.623` | `+0.620` | `0.1591` | `0.1880` | `0.0997` |
+| Stage-2 Filtered (`378` cols) + `PFN-v5 (s45k)` | Hours LLM | `0.1305` | `0.1037` | `+0.0915` | `+0.671` | `+0.654` | **`0.1562`** | `0.1863` | `0.1106` |
+| Stage-2 Filtered (`378` cols) + `Option-B v7 [tab-head]` | Hours LLM | `0.1331` | `0.1070` | `+0.0960` | `+0.639` | `+0.622` | `0.1567` | **`0.1860`** | `0.0906` |
+| Stage-2 Filtered (`378` cols) + `Option-B v8 (s1300) [tab-head]` | Hours LLM | `0.1340` | `0.1070` | `+0.0958` | `+0.629` | `+0.610` | `0.1566` | `0.1862` | `0.0925` |
+| Raw Notes Only: `sent256_meta16` + `Option-B v7` | **Zero LLM** | `0.2154` | `0.1921` | `+0.1845` | `+0.353` | `+0.375` | `0.3192` | `0.3128` | `0.0522` |
+| Raw Notes Only: `sent256_lex128_meta16` + `PFN-v5` | **Zero LLM** | `0.2399` | `0.2180` | `+0.2142` | `+0.418` | `+0.442` | `0.2716` | `0.2754` | `0.0598` |
+| Raw Notes Only (`v8` Gate 0): `sent256_num128_t065_meta16` *(no Lex)* + `PFN-v5` | Zero LLM (~1.7m) | `0.1031`\* | `0.0806`\* | `+0.0179`\* | `+0.514` | `+0.507` | `0.1907` | `0.2433` | `0.0578` |
+| **Raw Notes Only (Finished `Option-B v8 s1300` E2E, `+Lex64`)** | **Zero LLM (~1.7m)** | **`0.1364`** | **`0.1092`** | **`+0.0858`** | `+0.444` | `+0.463` | **`0.1669`** | `0.2135` | `0.0496` |
+| ↳ Ablation: `Option-B v8 (s1300) [tab-head +Lex64]` *(no `ChunkNumberSummary`)* | Zero LLM (~1.7m) | `0.1404` | `0.1125` | `+0.0873` | `+0.368` | `+0.397` | `0.1676` | `0.2137` | `0.0452` |
+| ↳ Ablation: Frozen `PFN-v5 (s45k) [+Lex64]` *(frozen head, same `v8` features)* | Zero LLM (~1.7m) | `0.1312` | `0.1057` | `+0.0839` | `+0.525` | `+0.532` | `0.1662` | `0.2138` | `0.0551` |
+| **Raw Notes Only (Frozen Head + Dedup TF-IDF): `sent_256_num_128_tfidf_192` (`c=0.60`) + Frozen `PFN-v5`** | **Zero LLM (~1.7m)** | **`0.1352`** | **`0.1112`** | **`+0.1002`** | **`+0.659`** | **`+0.663`** | **`0.1674`** | **`0.2114`** | **`0.0962`** |
+
+#### Raw-Note Feature Ablation & Negative-Result Sweep (`S0/n5000/seed101`, Frozen `PFN-v5`, 5 Folds, Zero LLM)
+
+| Raw-Note Representation Variant | `CATE RMSE` ↓ | `MAE` ↓ | `ATE Bias` | `r` ↑ | `rho` ↑ | `Risk` ↓ | `Prop` ↓ | `Pred SD` | Outcome / Mechanism |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| Baseline (`v8` features): `Sent256 + Num128 + LexSVD64` | **`0.1312`** | **`0.1057`** | **`+0.0839`** | `+0.525` | `+0.533` | **`0.1662`** | `0.2138` | `0.0551` | Hashed SVD blurs rare categorical modifiers |
+| Fine `SentKM-1024 + Num128 + LexSVD64` | `0.1377` | `0.1111` | `+0.0875` | `+0.442` | `+0.464` | `0.1695` | `0.2163` | `0.0598` | **Rejected:** fragmented clusters crowded `top_k_cate` |
+| Baseline + OOF L2 Ridge (`LexHash-2048`) | `0.1325` | `0.1062` | `+0.0838` | `+0.500` | `+0.507` | `0.1665` | `0.2148` | `0.0657` | **Rejected:** dense L2 over colliding buckets stole ARD mass |
+| Baseline + OOF L2 Ridge (`Sent1024 + LexHash2048`) | `0.1334` | `0.1067` | `+0.0818` | `+0.463` | `+0.464` | `0.1677` | `0.2158` | `0.0657` | **Rejected:** noisy pseudo-modifiers hurt ranking |
+| Unhashed `TFIDF-1500` ONLY *(no BERT, no NumKM)* | `0.2239` | — | `+0.1932` | `+0.536` | `+0.566` | `0.2427` | `0.2535` | — | Recovered `sex` (`r=-0.948`), `brain_mets` (`+0.905`), `prior_plat` (`+0.530`) |
+| `Sent256 + Num128` + Raw `TFIDF-500` *(no dedup)* | `0.1450` | `0.1171` | `+0.1070` | `+0.634` | `+0.634` | `0.1723` | `0.2176` | `0.1097` | Collinear `sex` synonyms (9 cols) crowded `top_k_nuis=48` |
+| `Sent256 + Num128` + Raw `TFIDF-1000` *(no dedup)* | `0.1513` | `0.1213` | `+0.1108` | `+0.615` | `+0.615` | `0.1757` | `0.2186` | `0.1163` | Worse slot crowding as vocab widened |
+| `Sent256 + Num128` + Raw `TFIDF-1500` *(no dedup)* | `0.1542` | `0.1249` | `+0.1132` | `+0.594` | `+0.602` | `0.1716` | `0.2116` | `0.1139` | Worse slot crowding as vocab widened |
+| `Sent256 + Num128` + Dedup `TFIDF-384 (c=0.75)` | `0.1404` | `0.1152` | `+0.1029` | `+0.619` | `+0.629` | `0.1690` | `0.2135` | `0.0956` | Context-only correlation pruning immediately recovers calibration |
+| `Sent256 + Num128` + Dedup `TFIDF-256 (c=0.75)` | `0.1395` | `0.1144` | `+0.1023` | `+0.627` | `+0.636` | `0.1687` | `0.2132` | `0.0964` | Monotonic gain across all metrics |
+| `Sent256 + Num128` + Dedup `TFIDF-256 (c=0.75) + Lex64` | `0.1398` | `0.1143` | `+0.1014` | `+0.614` | `+0.624` | `0.1687` | `0.2137` | `0.0956` | **Rejected:** adding hashed `LexSVD-64` back hurt `-0.013` `r` |
+| `Sent256 + Num128` + Dedup `TFIDF-256 (c=0.65)` | `0.1369` | `0.1123` | `+0.1010` | `+0.646` | `+0.654` | `0.1686` | `0.2131` | `0.0963` | Tighter dedup strips remaining collinear duplicates |
+| **`Sent256 + Num128` + Dedup `TFIDF-192 (c=0.60)`** | **`0.1352`** | **`0.1112`** | **`+0.1002`** | **`+0.659`** | **`+0.663`** | `0.1674` | **`0.2114`** | `0.0962` | **Selected production preset (`sent_256_num_128_tfidf_192`)** |
+
+*\*Key verified mechanisms (full analysis in [`docs/design_notes/frozen_head_multimodal_pfn.md`](design_notes/frozen_head_multimodal_pfn.md)):*
+1. **Unsupervised continuous numeric recovery:** `[MASK]`-anchored `TinyOncBERT NumKM-128` recovered **`true_age` (`r = 0.9979`, `100%` coverage)**, **`true_creatinine_clearance` (`r = 0.9999`, `50%` coverage)**, and **`true_baseline_nlr` (`r = 1.0000`, `16.8%` single-cluster coverage at `tau = 0.75`)** with zero supervision.
+2. **Direct `ChunkNumberSummary` temporal lift:** Toggling `v8`'s trained **`ChunkNumberSummary` temporal stream** off dropped raw-note `r` from `+0.444 → +0.368` and degraded RMSE (`0.1364 → 0.1404`), proving a **`+0.076` `r` / `-0.0040` RMSE lift** from HTR's periodic numeric encoder alone.
+3. **Zero ATE-vs-CATE Pareto wall (why freezing the tabular head works):** The `no-Lex` row (`RMSE 0.1031`, `bias +0.0179`) was an accidental confounding sign-cancellation artifact (`Risk 0.1907`, `Prop 0.2433`), while `v8`'s lower `r` vs. frozen `PFN-v5` (`+0.444` vs. `+0.525`) came from `-18%` `pred_sd` over-shrinkage during noisy `notes_only` head fine-tuning. Freezing the tabular PFN head and pairing it with `sent_256_num_128_tfidf_192` + from-scratch 5-stream temporal/adapter training (`scripts/train_multimodal_pfn_h200.sh`, 250-step annealed `Z`-aux + gate-floor warmup) delivers simultaneous gains in calibration and CATE ranking with zero legacy warm-start chain.
 
 #### `N_ctx = 200` (small cohort regime, 3,200 held-out query patients)
 

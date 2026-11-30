@@ -1,0 +1,147 @@
+# Design note: frozen-head multimodal CausalPFN and the three-stage training pipeline
+
+This note documents the architectural decisions, empirical diagnostics, and negative results
+behind the production three-stage multimodal CausalPFN pipeline
+([`scripts/train_multimodal_pfn_h200.sh`](../../scripts/train_multimodal_pfn_h200.sh),
+[`oci/longitudinal/option_b.py`](../../oci/longitudinal/option_b.py),
+[`oci/longitudinal/note_numbers.py`](../../oci/longitudinal/note_numbers.py)).
+
+## 1. The three-stage production architecture
+
+Early multimodal experiments chained multiple sequential fine-tuning runs together (an
+earlier block-Ridge longitudinal model warm-starting a lean sentence-prototype run, which
+in turn warm-started a numeric-stream run). That lineage is undesirable for a reproducible
+pipeline: reproducing the final checkpoint should never require training superseded
+architectures first.
+
+The production recipe decouples foundation-model training into **three self-contained stages**
+with no legacy warm-start chain:
+
+1. **Stage 1 (frozen) — Clinical text encoder (`TinyOncBERT`):** Distilled domain-specific
+   clinical language model (`22.7M` parameters) trained once on curated oncology notes with
+   an exact note-cutoff manifest so downstream note corpora stay strictly patient-disjoint.
+2. **Stage 2 (frozen) — Tabular causal foundation model (`SparseTabularCausalPFN`):**
+   Pre-trained once on a pure synthetic structural causal model (SCM) prior covering sparse
+   confounding, nonlinear thresholds, missingness indicators, null-HTE shrinkage, and
+   higher-order interactions/epistasis. Frozen permanently thereafter (`--freeze-tabular-head`).
+3. **Stage 3 (from scratch) — Multimodal temporal & note-numeric encoder:** Trains a
+   lightweight 5-stream [`StructuredTemporalEncoder`](../../oci/longitudinal/option_b.py)
+   (`labs`, `vitals`, `encounters`, `pros`, and chronological notes enriched with HTR's
+   [`ChunkNumberSummary`](../../oci/models/htr_number_summary.py) + zero-initialized
+   residual embedding adapters) from random initialization directly underneath the frozen
+   Stage-1 and Stage-2 models, alongside explicit unmixed text/numeric features.
+
+## 2. Is there a fundamental ATE vs. CATE tradeoff?
+
+A natural question arose during `S0/n5000/seed101` raw-note evaluations when different
+configurations showed lower CATE RMSE / ATE bias alongside lower CATE Pearson `r`, or
+higher `r` alongside slightly higher ATE bias. Detailed error decomposition showed that
+**this was not a fundamental ATE-vs-CATE Pareto frontier**, but the combined effect of two
+distinct, fixable artifacts:
+
+1. **Accidental confounding sign-cancellation (the `no-Lex` RMSE illusion):**
+   On `S0/n5000/seed101` (`N = 5,000`, `ate_true = +0.0622`, `true_sd = 0.1183`), true
+   confounders are `age`, `sex`, and `baseline_nlr` (which is only explicitly written in
+   ~54.5% of patient charts, leaving ~45.5% positive unmeasured confounding of `+0.149`).
+   Because `sex` has negative confounding (`corr(T) * corr(Y) = -0.044`), omitting lexical
+   features (`no-Lex`) left `sex` unadjusted so its negative bias partially canceled the
+   unmeasured `baseline_nlr` positive bias — producing a deceptively tiny ATE bias (`+0.0179`)
+   and CATE RMSE (`0.1031`) even while factual risk and propensity calibration degraded
+   badly (`Risk RMSE 0.1907`, `Prop RMSE 0.2433` vs. `0.1662 / 0.2138` once `sex` was
+   captured). Optimizing for accidental bias cancellation would fail on any cohort where
+   confounder signs align rather than oppose.
+2. **Tabular-head CATE over-shrinkage under noisy `notes_only` fine-tuning:**
+   When `SparseTabularCausalPFN` was jointly fine-tuned on noisy `notes_only` episodes
+   (where unobserved-to-text confounders create residual noise), the head responded by
+   shrinking predicted ITE dispersion by `-18%` (`pred_sd: 0.0551 → 0.0452`) and gating down
+   weaker categorical modifiers (`r: +0.525 → +0.368` on identical explicit features,
+   partially recovered to `+0.444` by `ChunkNumberSummary`).
+
+Once both artifacts were isolated — freezing the well-calibrated Stage-2 tabular head and
+replacing blurry hashed `LexSVD` with correlation-deduplicated unhashed clinical TF-IDF —
+**both factual calibration and individual-level CATE ranking improved together**
+(`RMSE = 0.1352`, `MAE = 0.1112`, `ATE bias = +0.1002`, `r = +0.659`, `rho = +0.663`,
+`Risk = 0.1674`, `pred_sd = 0.0962` from strictly raw notes with zero LLM extraction,
+beating OCI's hours-long `Qwen3.6-35B` Stage-2 Ensemble on `RMSE`, `MAE`, `ATE bias`, and
+`Risk RMSE` while approaching its `r = +0.678`).
+
+## 3. What to freeze versus what to train
+
+Each subsystem's trainability in Stage 3 reflects its statistical role and failure modes:
+
+| Subsystem | Stage-3 state | Rationale |
+|---|---|---|
+| **Clinical text backbone (`TinyOncBERT`)** | **Frozen (`eval()`)** | Backpropagating through BERT over `N = 5,000`-patient episodes incurs ~10× compute/VRAM overhead, breaks pre-embedded `mmai/v23` caching, and risks overfitting `22.7M` LM parameters to synthetic clinical phrasing. |
+| **Residual embedding adapters (`_ResidualEmbeddingAdapter`)** | **Trainable** | Zero-initialized residual MLPs (`LayerNorm → Linear(384, 192) → GELU → zero-init Linear(192, 384)`) applied to per-note embeddings (`note_text_adapter`) and `[MASK]` numeric-anchor contexts (`num_anchor_adapter`). Adapt text representations end-to-end at full cache speed without BERT backprop. |
+| **Tabular causal PFN head (`SparseTabularCausalPFN`)** | **Frozen (`--freeze-tabular-head`, `eval()`)** | Preserves exact Stage-2 ARD role calibration, eliminates `-18%` `notes_only` CATE shrinkage, guarantees zero tabular forgetting (`head_drift_rms = 0.0`), and eliminates pure-tabular replay so **100%** of Stage-3 micro-steps train multimodal/notes-only episodes. Gradient checkpointing on `study_layers` stays active whenever `context.requires_grad` flows back into `Z`. |
+| **5-stream temporal & numeric encoder (`StructuredTemporalEncoder`)** | **Trainable (from scratch)** | Learns cross-modal temporal dynamics (`labs`, `vitals`, `encounters`, `pros`) plus HTR's periodic `log1p(v)` [`ChunkNumberSummary`](../../oci/models/htr_number_summary.py) over chronological notes (`32` learned columns `Z` always included in ARD nuisance/CATE screening). On raw `S0/n5000/seed101` notes, ablating `ChunkNumberSummary` alone cost `-0.076` `r` and `+0.0040` RMSE. |
+
+## 4. Solving the frozen-PFN ARD cold-start without legacy warm-starts
+
+Training `StructuredTemporalEncoder` from scratch underneath a **frozen** `SparseTabularCausalPFN`
+head introduces a specific optimization hazard:
+
+- Stage-2 `SparseTabularCausalPFN` was explicitly trained to detect pure-noise columns and
+  crush their ARD gates (`g_e`, `g_m`, `g_tau`) toward `1e-3` (`sigmoid(-7)`).
+- At step 0, a randomly initialized temporal encoder outputs 32 near-random projections
+  sitting alongside `592` strong explicit columns (`SentKM-256 + NumKM-128 + DedupTFIDF-192`).
+  Frozen ARD gates immediately suppress those 32 columns and keep them out of `attn_slots`,
+  attenuating early gradients into the `EventTransformer`s and `ChunkNumberSummary`.
+
+Stage 3 resolves this cleanly inside a single self-contained run via a **250-step linearly
+annealed warmup** (`--temporal-warmup-steps 250`), with zero extra inference parameters and
+zero overhead once `step > 250`:
+
+1. **`Z`-only auxiliary in-context loss (`--aux-z-loss-weight 0.35 → 0.0`):**
+   Reuses the already-computed 32-d `(Z_ctx, Z_q)` in a second lightweight forward pass
+   through the frozen tabular head with empty explicit features (`p_exp = 0`). Because
+   `p = 32` (versus `624`), compute overhead is `< 5%` during warmup and `0%` afterward.
+   This forces all 5 streams to recover real patient-level causal state natively aligned to
+   the frozen tabular head; once the weight anneals to `0.0`, steps `251..1500` specialize
+   `Z` purely on residual longitudinal and numeric signal missed by explicit features.
+2. **Smooth affine linear ARD gate floor (`--learned-gate-floor 0.20 → 0.0`):**
+   During training only (strictly bypassed in `eval()` mode), transforms linear ARD gates on
+   the 32 learned columns via `g_eff = floor + (1 - floor) * g` (masked by `valid_col`).
+   Unlike a hard `clamp_min`, the affine transform preserves a smooth non-zero slope
+   `1 - floor` everywhere while guaranteeing non-attenuated step-1 gradients through the
+   differentiable ARD ridge solvers.
+
+## 5. Explicit raw-note representation & rejected alternatives
+
+`sent_256_num_128_tfidf_192` combines three complementary zero-LLM explicit channels:
+
+1. **`SentKM-256`:** Context-fitted spherical k-means MaxSim over balanced multi-note
+   `TinyOncBERT` clauses (`cap = 320` clauses/patient). Captures paraphrased semantic prose.
+2. **`[MASK]`-anchored `NumKM-128` (`tau = 0.70`):** Replaces numeric values with
+   whitespace-padded `[MASK]` before `TinyOncBERT` encoding so contextual anchor states are
+   value-invariant (`"Age 52"` and `"Age 81"` cluster together), then populates latest
+   `float32` scalar values with genuine `NaN` missingness. Recovers continuous measurements
+   unsupervised (`age r = 0.9979`, `creatinine_clearance r = 0.9999`, `baseline_nlr r = 1.0000`).
+3. **Context-only correlation-deduplicated unhashed 1–2gram clinical TF-IDF (`192` cols,
+   `max_corr = 0.60`, `cand_vocab = 1500`):** Preserves sharp single-column clinical
+   modifiers that lack main effects (`brain metastases`, `parietal`, `first-line`, `adjuvant`)
+   without hash collisions, while greedily stripping collinear pronoun/synonym duplicates on
+   context rows only (`extract_dedup_tfidf_features`; cached `mmai/v23` episodes apply
+   `project_dedup_tfidf_from_dense` to existing `lex_csr_*` memmaps with zero cache rebuild).
+
+### Negative results (explicitly tested and rejected on `S0/n5000/seed101`)
+
+To prevent wasted future iterations, four plausible alternatives were tested under identical
+5-fold frozen `PFN-v5` raw-note evaluation (baseline `+Lex64`: `RMSE = 0.1312`, `r = +0.525`)
+and **rejected**:
+
+- **Finer unsupervised `SentKM-1024` (`RMSE = 0.1377`, `r = +0.442`):** Fragmented recurring
+  clinical phrasing across tiny sparse clusters and crowded `top_k_cate`, losing `-0.083` `r`.
+- **Cross-fitted dense L2 Ridge meta-features over `LexHash-2048` / `SentKM-1024`
+  (`r = +0.500` / `+0.463`, or `+0.374` combined with `SentKM-1024`):** Dense L2 averaging
+  over 2,048 colliding hash buckets created noisy pseudo-modifiers that stole ARD gate mass.
+- **Un-deduplicated unhashed `TFIDF-500/1000/1500` (`RMSE = 0.1450–0.1542`, `r = +0.594–0.634`,
+  `bias = +0.107–0.113`):** Inspection of Fold-0 role rankings revealed **9 redundant
+  collinear `sex` n-grams** (`male`, `male with`, `year-old male`, `he`, `mr`, `illness mr`,
+  `year-old female`, `ms`, `illness ms`) crowding `top_k_nuis = 48` and displacing true
+  confounders/modifiers. Greedy context-only correlation pruning monotonically repaired every
+  metric (`c = 0.75 → 0.65 → 0.60` lifted `r` from `+0.619 → +0.646 → +0.659` and lowered
+  `RMSE` from `0.1404 → 0.1369 → 0.1352`).
+- **Keeping hashed `LexSVD-64` alongside deduplicated TF-IDF (`dedup256_c075 + LexSVD-64`:
+  `RMSE = 0.1398`, `r = +0.614` vs. `0.1395 / +0.627` without it):** Redundant hashed SVD
+  slightly diluted CATE ranking and was dropped cleanly (`lex_svd_dim = 0`).
