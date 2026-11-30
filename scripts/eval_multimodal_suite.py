@@ -373,6 +373,11 @@ def run_multimodal_cohort_suite(
         need_num_any = any(OPTION_A_PRESETS[p].num_km_k > 0 for p in all_presets) or any(
             getattr(ob_m.feature_cfg, "num_km_k", 0) > 0 for _, ob_m in option_b_models
         )
+        need_tfidf_any = any(
+            getattr(OPTION_A_PRESETS[p], "lex_tfidf_dim", 0) > 0 for p in all_presets
+        ) or any(
+            getattr(ob_m.feature_cfg, "lex_tfidf_dim", 0) > 0 for _, ob_m in option_b_models
+        )
         need_ns_any = any(
             getattr(getattr(ob_m, "temporal_encoder", None), "has_note_numeric", False)
             for _, ob_m in option_b_models
@@ -389,6 +394,7 @@ def run_multimodal_cohort_suite(
             need_nadir_peak=True,
             need_icd=True,
             need_lex=True,
+            need_tfidf=need_tfidf_any,
             need_sent=True,
             need_latest_sent=True,
             need_num=need_num_any,

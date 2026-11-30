@@ -339,30 +339,54 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
         with rebalanced `50%` pure-tabular replay / `25%` `mmai/v23` v2 / `25%` `nemotron_5000`
         (`35%` notes-only dropout) and tighter L2-SP anchor (`2e-4`) to combine raw-note numeric
         causality with `v6`-grade sparse tabular ATE calibration.
+   - **Production 3-Stage Frozen-Head Multimodal Pipeline (`scripts/train_multimodal_pfn_h200.sh`):**
+     Consolidates the final architecture into a clean, self-contained 3-stage training recipe with
+     **zero legacy warm-start chain**:
+     1. **Stage 1 (frozen):** Distilled clinical text encoder (`TinyOncBERT`, `artifacts/tinyoncbert_6l_384d`).
+     2. **Stage 2 (frozen):** Pure-tabular causal foundation model (`SparseTabularCausalPFN`, kept
+        strictly frozen via `--freeze-tabular-head` so there is zero weight drift, zero tabular
+        forgetting, zero HTE over-shrinkage on noisy notes, and zero pure-tabular replay needed).
+     3. **Stage 3 (from scratch):** Train the 5-stream `StructuredTemporalEncoder` (`labs`, `vitals`,
+        `encounters`, `pros`, and chronological notes with HTR's `ChunkNumberSummary` + zero-init
+        residual embedding adapters `--enable-text-adapter` for per-note and numeric-anchor states)
+        cleanly from random initialization underneath the frozen Stage-1 and Stage-2 backbones on
+        100% multimodal/notes-only episodes (50% backbone-disjoint `mmai/v23` + 50% `nemotron_5000`),
+        paired with:
+        - **Context-Only Correlation-Deduplicated Unhashed Clinical TF-IDF
+          (`sent_256_num_128_tfidf_192`, zero LLM):** Replaces hashed `LexSVD` with unhashed
+          1–2gram clinical TF-IDF (`cand_vocab = 1500`) pruned strictly on context rows to `192`
+          columns with pairwise `|r| <= 0.60` (`extract_dedup_tfidf_features`, plus
+          `project_dedup_tfidf_from_dense` on cached `mmai/v23` `lex_csr_*` memmaps for zero cache
+          rebuild), eliminating both hash collisions and pronoun/synonym slot crowding.
+        - **Annealed From-Scratch Temporal Warmup (`--aux-z-loss-weight 0.35
+          --learned-gate-floor 0.20 --temporal-warmup-steps 250`):** During steps `1..250`,
+          combines a `Z`-only auxiliary in-context loss (`0.35 → 0.0`) with a smooth affine linear
+          ARD gate floor on the 32 learned columns (`0.20 → 0.0`) so all 5 streams wake up cleanly
+          under the frozen tabular PFN head without needing any legacy warm-start, then decays
+          strictly to `0.0` for steps `251..1500` (and at all eval/inference calls) for pure
+          residual specialization alongside explicit features.
 
 ```bash
-# Full multimodal & tabular benchmark suite (Option A / Option B / Run 5)
+# --- Production 3-Stage Multimodal CausalPFN (Self-Contained, Zero Legacy Warm-Start) ---
+# Stage 3a (one-time note cache, ~10 min on H200; skipped if cache already exists):
+python -m oci.longitudinal.mmai_v23 prepare \
+  --output-dir artifacts/mmai_v23_multimodal_cache \
+  --backbone-path artifacts/tinyoncbert_6l_384d
+
+# Stage 3b (from-scratch 5-stream temporal+adapter training under frozen text + frozen tabular PFN):
+./scripts/train_multimodal_pfn_h200.sh
+
+# Full multimodal & tabular benchmark suite
 ./scripts/run_multimodal_eval_h200.sh
 
-# --- Option B v7 (legacy v1 cache) ---
-./scripts/prepare_mmai_v23_cache_h200.sh
-./scripts/run_longitudinal_option_b_lean_h200.sh
-
-# --- Option B v8 (End-to-End Text + [MASK]-NumKM + HTR ChunkNumberSummary) ---
-# 1. One-time TinyOncBERT-disjoint MMAI v23 v8 cache (sent + [MASK] num + note stream + lex CSR + 29 continuous factors)
-./scripts/prepare_mmai_v23_cache_v8_h200.sh
-
-# 2. Option B v8 training (PFN-v5 head + v7/Run5 structured warm-start + 5-stream ChunkNumberSummary + 50/25/25 replay)
-./scripts/run_longitudinal_option_b_v8_h200.sh
-
-# Optional: refresh factor vocabulary/matrices in-place on CPU without re-embedding notes
+# Optional: refresh mmai/v23 factor vocabulary/matrices in-place on CPU without re-embedding notes
 python -m oci.longitudinal.mmai_v23 rebuild-factors \
-  --cache-dir artifacts/mmai_v23_option_b_v8_cache \
+  --cache-dir artifacts/mmai_v23_multimodal_cache \
   --extraction-source /ksg/kehl_mm_data/mmai-clinical-extraction-v4
 
 # Zero-shot evaluation on held-out MMAI v23 validation split (keeping --split test strictly reserved)
 python -m oci.longitudinal.mmai_v23 evaluate \
-  --cache-dir artifacts/mmai_v23_option_b_v8_cache --split validation \
+  --cache-dir artifacts/mmai_v23_multimodal_cache --split validation \
   --tabular-run-dir artifacts/tabular_causal_pfn_v5_h200 \
-  --option-b-run-dir artifacts/longitudinal_option_b_v8 --device cuda
+  --option-b-run-dir artifacts/multimodal_causal_pfn --device cuda
 ```

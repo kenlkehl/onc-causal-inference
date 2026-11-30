@@ -21,6 +21,7 @@ over raw longitudinal clinical notes:
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 import inspect
@@ -1300,3 +1301,218 @@ def parse_clinical_numeric_factors_from_notes(notes: Sequence[Any]) -> np.ndarra
         if len(vals) >= 2:
             out[base_off + d_i] = float(vals[-1] - vals[0])
     return out
+
+
+# ==============================================================================
+# 4. CONTEXT-ONLY CORRELATION-DEDUPLICATED UNHASHED CLINICAL TF-IDF
+# ==============================================================================
+_CLINICAL_TFIDF_TOK_RE = re.compile(r"\b[a-zA-Z][a-zA-Z0-9_-]{1,}\b")
+
+
+def patient_clinical_ngrams(notes: Sequence[Any]) -> Counter[str]:
+    """Extract row-independent clinical 1-2gram counts across one patient's pretreatment notes."""
+    counts: Counter[str] = Counter()
+    for note in notes or ():
+        text = note.get("text") if isinstance(note, dict) else note
+        if not text:
+            continue
+        toks = _CLINICAL_TFIDF_TOK_RE.findall(str(text).lower())
+        if not toks:
+            continue
+        counts.update(toks)
+        if len(toks) >= 2:
+            counts.update(f"{toks[i]} {toks[i + 1]}" for i in range(len(toks) - 1))
+    return counts
+
+
+@torch.no_grad()
+def dedup_correlated_columns(
+    X_ctx: torch.Tensor,
+    *,
+    max_cols: int = 192,
+    max_corr: float = 0.60,
+) -> torch.Tensor:
+    """Strictly context-only greedy correlation deduplication preventing synonym slot crowding.
+
+    Sorts candidate columns by descending context standard deviation and greedily retains up to
+    ``max_cols`` columns whose pairwise absolute Pearson correlation on ``X_ctx`` stays at or
+    below ``max_corr``. Never reads query rows or labels (zero leakage).
+    """
+    dev = X_ctx.device
+    n_ctx, p = X_ctx.shape
+    if n_ctx < 2 or p == 0 or max_cols <= 0:
+        return torch.empty((0,), device=dev, dtype=torch.long)
+
+    Xc = X_ctx.float()
+    Xc = Xc - Xc.mean(dim=0, keepdim=True)
+    sd = Xc.std(dim=0, keepdim=True)
+    valid = (sd[0] > 1e-6)
+    if not bool(valid.any()):
+        return torch.empty((0,), device=dev, dtype=torch.long)
+
+    Xn = Xc / sd.clamp_min(1e-6)
+    R_abs = ((Xn.T @ Xn) / max(n_ctx - 1, 1)).abs().cpu().numpy()
+    order = torch.argsort(sd[0], descending=True, stable=True).cpu().tolist()
+    valid_cpu = valid.cpu().tolist()
+
+    kept: list[int] = []
+    thresh = float(max_corr)
+    for idx in order:
+        if not valid_cpu[idx]:
+            continue
+        if kept and float(R_abs[idx, kept].max()) > thresh:
+            continue
+        kept.append(int(idx))
+        if len(kept) >= int(max_cols):
+            break
+    return torch.tensor(kept, device=dev, dtype=torch.long)
+
+
+@torch.no_grad()
+def project_dedup_tfidf_from_dense(
+    raw_ctx: torch.Tensor,
+    raw_q: torch.Tensor,
+    *,
+    max_cols: int = 192,
+    max_corr: float = 0.60,
+    min_df_frac: float = 0.02,
+    max_df_frac: float = 0.95,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply context-only IDF reweighting + L2 row-norm + correlation dedup to dense count tables.
+
+    Used on cached ``mmai/v23`` sparse lexical count arrays (``lex_csr_*``) so cached-note
+    training matches live inference geometry without requiring a cache rebuild.
+    """
+    dev = raw_ctx.device
+    n_ctx, p = raw_ctx.shape
+    n_q = raw_q.shape[0]
+    if max_cols <= 0 or n_ctx < 2 or p == 0:
+        return (
+            torch.empty((n_ctx, 0), device=dev, dtype=torch.float32),
+            torch.empty((n_q, 0), device=dev, dtype=torch.float32),
+        )
+
+    c_f = raw_ctx.float()
+    q_f = raw_q.float()
+    df = (c_f > 0.0).sum(dim=0).float()
+    lo_df = max(2.0, math.ceil(min_df_frac * n_ctx))
+    hi_df = max(lo_df, math.floor(max_df_frac * n_ctx))
+    cand = (df >= lo_df) & (df <= hi_df)
+    if not bool(cand.any()):
+        cand = df >= 1.0
+    if not bool(cand.any()):
+        return (
+            torch.zeros((n_ctx, max_cols), device=dev, dtype=torch.float32),
+            torch.zeros((n_q, max_cols), device=dev, dtype=torch.float32),
+        )
+
+    cand_idx = torch.nonzero(cand, as_tuple=False).squeeze(-1)
+    idf = torch.log((1.0 + float(n_ctx)) / (1.0 + df[cand_idx])) + 1.0
+    tf_c = F.normalize(c_f[:, cand_idx] * idf[None, :], p=2, dim=-1)
+    tf_q = F.normalize(q_f[:, cand_idx] * idf[None, :], p=2, dim=-1)
+
+    kept = dedup_correlated_columns(tf_c, max_cols=max_cols, max_corr=max_corr)
+    if len(kept) == 0:
+        return (
+            torch.zeros((n_ctx, max_cols), device=dev, dtype=torch.float32),
+            torch.zeros((n_q, max_cols), device=dev, dtype=torch.float32),
+        )
+    out_c = tf_c[:, kept]
+    out_q = tf_q[:, kept]
+    if out_c.shape[1] < max_cols:
+        out_c = F.pad(out_c, (0, max_cols - out_c.shape[1]))
+        out_q = F.pad(out_q, (0, max_cols - out_q.shape[1]))
+    return out_c, out_q
+
+
+@torch.no_grad()
+def extract_dedup_tfidf_features(
+    ctx_ngrams: Sequence[Counter[str]],
+    q_ngrams: Sequence[Counter[str]],
+    device: str | torch.device,
+    *,
+    max_cols: int = 192,
+    max_corr: float = 0.60,
+    cand_vocab: int = 1500,
+    min_df_frac: float = 0.02,
+    max_df_frac: float = 0.95,
+) -> tuple[torch.Tensor, torch.Tensor, list[str]]:
+    """Build strictly context-fitted, correlation-deduplicated unhashed 1-2gram TF-IDF features.
+
+    Avoids hash collisions (preserving crisp single-column clinical modifiers like
+    ``"brain metastases"`` and ``"first-line"``) while stripping collinear pronoun/synonym
+    duplicates (e.g., ``male`` / ``he`` / ``mr`` / ``year-old male``) strictly on context.
+    """
+    dev = torch.device(device)
+    n_ctx = len(ctx_ngrams)
+    n_q = len(q_ngrams)
+    if max_cols <= 0 or n_ctx < 2:
+        return (
+            torch.empty((n_ctx, 0), device=dev, dtype=torch.float32),
+            torch.empty((n_q, 0), device=dev, dtype=torch.float32),
+            [],
+        )
+
+    # 1. Context-only DF & total TF selection (strictly zero query leakage!)
+    df_cnt: Counter[str] = Counter()
+    tf_tot: Counter[str] = Counter()
+    for cnt in ctx_ngrams:
+        if not cnt:
+            continue
+        df_cnt.update(cnt.keys())
+        tf_tot.update(cnt)
+
+    lo_df = max(2, int(math.ceil(min_df_frac * n_ctx)))
+    hi_df = max(lo_df, int(math.floor(max_df_frac * n_ctx)))
+    eligible = [t for t, d in df_cnt.items() if lo_df <= d <= hi_df]
+    if not eligible:
+        eligible = [t for t, d in df_cnt.items() if d >= 1]
+    if not eligible:
+        return (
+            torch.zeros((n_ctx, max_cols), device=dev, dtype=torch.float32),
+            torch.zeros((n_q, max_cols), device=dev, dtype=torch.float32),
+            [f"tfidf_pad_{i}" for i in range(max_cols)],
+        )
+
+    # Deterministic tie-breaking by (-total_tf, term)
+    eligible.sort(key=lambda t: (-tf_tot[t], t))
+    vocab = eligible[: max(int(cand_vocab), int(max_cols))]
+    term_to_idx = {t: i for i, t in enumerate(vocab)}
+    v_size = len(vocab)
+    idf_np = np.asarray(
+        [math.log((1.0 + n_ctx) / (1.0 + df_cnt[t])) + 1.0 for t in vocab],
+        dtype=np.float32,
+    )
+
+    def _featurize(ng_list: Sequence[Counter[str]]) -> torch.Tensor:
+        mat = np.zeros((len(ng_list), v_size), dtype=np.float32)
+        for r_i, cnt in enumerate(ng_list):
+            if not cnt:
+                continue
+            for term, c_val in cnt.items():
+                col = term_to_idx.get(term)
+                if col is not None and c_val > 0:
+                    mat[r_i, col] = (1.0 + math.log(float(c_val))) * idf_np[col]
+        t_mat = torch.from_numpy(mat).to(dev)
+        return F.normalize(t_mat, p=2, dim=-1)
+
+    tf_c = _featurize(ctx_ngrams)
+    tf_q = _featurize(q_ngrams)
+
+    kept_idx = dedup_correlated_columns(tf_c, max_cols=max_cols, max_corr=max_corr)
+    if len(kept_idx) == 0:
+        return (
+            torch.zeros((n_ctx, max_cols), device=dev, dtype=torch.float32),
+            torch.zeros((n_q, max_cols), device=dev, dtype=torch.float32),
+            [f"tfidf_pad_{i}" for i in range(max_cols)],
+        )
+
+    out_c = tf_c[:, kept_idx]
+    out_q = tf_q[:, kept_idx]
+    kept_names = [f"tfidf:{vocab[int(i)]}" for i in kept_idx.cpu().tolist()]
+    if out_c.shape[1] < max_cols:
+        pad_n = max_cols - out_c.shape[1]
+        out_c = F.pad(out_c, (0, pad_n))
+        out_q = F.pad(out_q, (0, pad_n))
+        kept_names.extend(f"tfidf_pad_{i}" for i in range(pad_n))
+    return out_c, out_q, kept_names

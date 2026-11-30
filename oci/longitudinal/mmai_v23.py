@@ -71,6 +71,7 @@ from .note_numbers import (
     note_clauses_with_notes,
     parse_clinical_numeric_factors_from_notes,
     project_cached_num_km,
+    project_dedup_tfidf_from_dense,
 )
 
 DEFAULT_V23_ROOT = Path("/ksg/kehl_mm_data/mmai/v23/data/no_phi")
@@ -2318,6 +2319,8 @@ class MMAIv23EpisodeStore:
         num_km_k: int = 0,
         num_km_tau: float = 0.70,
         lex_svd_dim: int = 0,
+        lex_tfidf_dim: int = 0,
+        lex_tfidf_max_corr: float = 0.60,
         include_note_stream: bool = False,
         within_cancer_prob: float = 0.65,
         notes_only_prob: float = 0.55,
@@ -2548,12 +2551,19 @@ class MMAIv23EpisodeStore:
             text_ctx_parts.append(n_c)
             text_q_parts.append(n_q_t)
 
-        if lex_svd_dim > 0 and self.has_lex_cache:
+        if (lex_svd_dim > 0 or lex_tfidf_dim > 0) and self.has_lex_cache:
             c_lex = self._materialize_lex_rows(ctx_idx, dev)
             q_lex = self._materialize_lex_rows(q_idx, dev)
-            mu_l, basis_l, rms_l = _fit_lexical_basis(c_lex, lex_svd_dim)
-            text_ctx_parts.append(((c_lex - mu_l) @ basis_l) / rms_l)
-            text_q_parts.append(((q_lex - mu_l) @ basis_l) / rms_l)
+            if lex_svd_dim > 0:
+                mu_l, basis_l, rms_l = _fit_lexical_basis(c_lex, lex_svd_dim)
+                text_ctx_parts.append(((c_lex - mu_l) @ basis_l) / rms_l)
+                text_q_parts.append(((q_lex - mu_l) @ basis_l) / rms_l)
+            if lex_tfidf_dim > 0:
+                tf_c, tf_q = project_dedup_tfidf_from_dense(
+                    c_lex, q_lex, max_cols=lex_tfidf_dim, max_corr=lex_tfidf_max_corr
+                )
+                text_ctx_parts.append(tf_c)
+                text_q_parts.append(tf_q)
 
         tl_all = self.timeline_meta[sel]
         tl_ctx = torch.from_numpy(tl_all[:eff_ctx]).to(dev)
@@ -2642,12 +2652,14 @@ def evaluate_on_v23(
     num_km_k: int = 0,
     num_km_tau: float = 0.70,
     lex_svd_dim: int = 0,
+    lex_tfidf_dim: int = 0,
+    lex_tfidf_max_corr: float = 0.60,
     numeric_factor_boost: float = 0.0,
     seed: int = 777_001,
     notes_only_prob: float = 0.55,
     prior: PriorConfig = PriorConfig(),
 ) -> dict[str, Any]:
-    """Evaluate a ``SparseTabularCausalPFN`` or ``MultimodalTabularPFN`` (v6/v7/v8) on v23."""
+    """Evaluate a ``SparseTabularCausalPFN`` or ``MultimodalTabularPFN`` on ``mmai/v23``."""
     was_training = tabular_head.training
     tabular_head.eval()
     device = tabular_head.centers.device
@@ -2660,6 +2672,7 @@ def evaluate_on_v23(
     )
     eff_num_km_k = int(num_km_k) if store.has_num_cache else 0
     eff_lex_dim = int(lex_svd_dim) if store.has_lex_cache else 0
+    eff_lex_tfidf_dim = int(lex_tfidf_dim) if store.has_lex_cache else 0
 
     sq_cate, sq_zero, sq_arm, sq_risk, sq_prop = [], [], [], [], []
     ate_errs, within_rs = [], []
@@ -2679,6 +2692,8 @@ def evaluate_on_v23(
             num_km_k=eff_num_km_k,
             num_km_tau=num_km_tau,
             lex_svd_dim=eff_lex_dim,
+            lex_tfidf_dim=eff_lex_tfidf_dim,
+            lex_tfidf_max_corr=lex_tfidf_max_corr,
             include_note_stream=use_note_stream,
             notes_only_prob=notes_only_prob,
             numeric_factor_boost=numeric_factor_boost,
@@ -2769,6 +2784,7 @@ def evaluate_on_v23(
         "sent_km_k": sent_km_k,
         "num_km_k": eff_num_km_k,
         "lex_svd_dim": eff_lex_dim,
+        "lex_tfidf_dim": eff_lex_tfidf_dim,
         "used_note_stream": use_note_stream,
         "cate_rmse": float(np.sqrt(np.mean(np.concatenate(sq_cate)))),
         "zero_cate_rmse": float(np.sqrt(np.mean(np.concatenate(sq_zero)))),
@@ -2838,6 +2854,8 @@ def _build_parser() -> argparse.ArgumentParser:
     ev.add_argument("--num-km-k", default=None, type=int)
     ev.add_argument("--num-km-tau", default=0.70, type=float)
     ev.add_argument("--lex-svd-dim", default=None, type=int)
+    ev.add_argument("--lex-tfidf-dim", default=None, type=int)
+    ev.add_argument("--lex-tfidf-max-corr", default=None, type=float)
     ev.add_argument("--numeric-factor-boost", default=0.0, type=float)
     ev.add_argument("--notes-only-prob", default=0.55, type=float)
     ev.add_argument("--seed", default=777_001, type=int)
@@ -2926,6 +2944,16 @@ def main(argv: list[str] | None = None) -> None:
                 else (64 if store.has_lex_cache else 0)
             )
         )
+        eff_lex_tfidf_d = (
+            args.lex_tfidf_dim
+            if args.lex_tfidf_dim is not None
+            else (int(ob_m.feature_cfg.lex_tfidf_dim) if ob_m is not None else 0)
+        )
+        eff_lex_tfidf_mc = (
+            args.lex_tfidf_max_corr
+            if args.lex_tfidf_max_corr is not None
+            else (float(ob_m.feature_cfg.lex_tfidf_max_corr) if ob_m is not None else 0.60)
+        )
         if args.tabular_run_dir is not None:
             tab_m, tab_s = load_tabular_run(args.tabular_run_dir, device=args.device, prefer_best=True)
             res_t = evaluate_on_v23(
@@ -2938,6 +2966,8 @@ def main(argv: list[str] | None = None) -> None:
                 num_km_k=eff_num_k,
                 num_km_tau=args.num_km_tau,
                 lex_svd_dim=eff_lex_d,
+                lex_tfidf_dim=eff_lex_tfidf_d,
+                lex_tfidf_max_corr=eff_lex_tfidf_mc,
                 numeric_factor_boost=args.numeric_factor_boost,
                 seed=args.seed,
                 notes_only_prob=args.notes_only_prob,
@@ -2964,6 +2994,8 @@ def main(argv: list[str] | None = None) -> None:
                 num_km_k=eff_num_k,
                 num_km_tau=args.num_km_tau,
                 lex_svd_dim=eff_lex_d,
+                lex_tfidf_dim=eff_lex_tfidf_d,
+                lex_tfidf_max_corr=eff_lex_tfidf_mc,
                 numeric_factor_boost=args.numeric_factor_boost,
                 seed=args.seed,
                 notes_only_prob=args.notes_only_prob,

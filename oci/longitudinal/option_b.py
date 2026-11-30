@@ -31,7 +31,7 @@ Architecture overview
 from __future__ import annotations
 
 import argparse
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass, replace
 import inspect
@@ -127,7 +127,9 @@ from .note_numbers import (
     NoteNumericStreamData,
     NumberMentionBatch,
     encode_cohort_notes_and_numbers,
+    extract_dedup_tfidf_features,
     fit_and_project_num_km,
+    patient_clinical_ngrams,
     slice_number_mention_batch,
 )
 from .training import (
@@ -161,9 +163,10 @@ class OptionAFeatureConfig:
 
     Defaults to the lean ``sent_256`` structure (220-d structured summary + 256-d context-fitted
     TinyOncBERT spherical k-means sentence MaxSim = 476 columns), which outperformed wider
-    collinear feature tables zero-shot on full-LLM cohorts. Option B v8 extends this with
-    study-adaptive ``[MASK]``-anchored continuous numeric columns (``num_km_k``) and balanced
-    multi-note clause extraction (``use_balanced_sentences``).
+    collinear feature tables zero-shot on full-LLM cohorts. Optional extensions add study-adaptive
+    ``[MASK]``-anchored continuous numeric columns (``num_km_k``), balanced multi-note clause
+    extraction (``use_balanced_sentences``), and strictly context-only correlation-deduplicated
+    unhashed 1-2gram clinical TF-IDF columns (``lex_tfidf_dim``, ``lex_tfidf_max_corr``).
     """
 
     include_nadir_peak: bool = False
@@ -171,6 +174,9 @@ class OptionAFeatureConfig:
     sent_km_k: int = 256
     include_latest_sent_km: bool = False
     lex_svd_dim: int = 0
+    lex_tfidf_dim: int = 0
+    lex_tfidf_max_corr: float = 0.60
+    lex_tfidf_cand_vocab: int = 1500
     num_km_k: int = 0
     num_km_tau: float = 0.70
     use_balanced_sentences: bool = False
@@ -227,6 +233,32 @@ OPTION_A_PRESETS: dict[str, OptionAFeatureConfig] = {
         sent_km_k=256,
         include_latest_sent_km=False,
         lex_svd_dim=128,
+        num_km_k=128,
+        num_km_tau=0.70,
+        use_balanced_sentences=True,
+    ),
+    "sent_256_num_128_tfidf_192": OptionAFeatureConfig(
+        include_nadir_peak=False,
+        icd_svd_dim=0,
+        sent_km_k=256,
+        include_latest_sent_km=False,
+        lex_svd_dim=0,
+        lex_tfidf_dim=192,
+        lex_tfidf_max_corr=0.60,
+        lex_tfidf_cand_vocab=1500,
+        num_km_k=128,
+        num_km_tau=0.70,
+        use_balanced_sentences=True,
+    ),
+    "sent_256_num_128_tfidf_256": OptionAFeatureConfig(
+        include_nadir_peak=False,
+        icd_svd_dim=0,
+        sent_km_k=256,
+        include_latest_sent_km=False,
+        lex_svd_dim=0,
+        lex_tfidf_dim=256,
+        lex_tfidf_max_corr=0.65,
+        lex_tfidf_cand_vocab=1500,
         num_km_k=128,
         num_km_tau=0.70,
         use_balanced_sentences=True,
@@ -434,6 +466,7 @@ class PrecomputedCohortFeatures:
     nb: NumberMentionBatch | None = None
     note_stream: NoteNumericStreamData | None = None
     x_note_meta: torch.Tensor | None = None  # optional (N, 16) timeline meta for notes-only mode
+    note_ngrams: list[Counter[str]] | None = None  # optional per-patient 1-2gram counts for clinical TF-IDF
 
 
 @torch.no_grad()
@@ -446,6 +479,7 @@ def precompute_cohort_raw_features(
     need_nadir_peak: bool = True,
     need_icd: bool = True,
     need_lex: bool = True,
+    need_tfidf: bool = False,
     need_sent: bool = True,
     need_latest_sent: bool = True,
     need_num: bool = False,
@@ -483,6 +517,9 @@ def precompute_cohort_raw_features(
         ).to(dev)
         if need_lex
         else None
+    )
+    note_ngrams = (
+        [patient_clinical_ngrams(r.get("notes") or ()) for r in rows] if need_tfidf else None
     )
     x_note_meta = None
     if need_note_meta:
@@ -539,6 +576,7 @@ def precompute_cohort_raw_features(
         nb=nb,
         note_stream=note_stream,
         x_note_meta=x_note_meta,
+        note_ngrams=note_ngrams,
     )
 
 
@@ -627,6 +665,21 @@ def assemble_option_a_features_from_precomputed(
         q_parts.append(z_q)
         names.extend(f"lex_svd_{i}" for i in range(z_c.shape[1]))
 
+    if cfg.lex_tfidf_dim > 0:
+        if pre.note_ngrams is None:
+            raise ValueError("PrecomputedCohortFeatures missing note_ngrams (need_tfidf=True)")
+        tf_c, tf_q, tf_names = extract_dedup_tfidf_features(
+            pre.note_ngrams[ctx_start:ctx_end],
+            pre.note_ngrams[q_start:q_end],
+            pre.x_struct.device,
+            max_cols=cfg.lex_tfidf_dim,
+            max_corr=cfg.lex_tfidf_max_corr,
+            cand_vocab=cfg.lex_tfidf_cand_vocab,
+        )
+        ctx_parts.append(tf_c)
+        q_parts.append(tf_q)
+        names.extend(tf_names)
+
     if (not include_struct) and pre.x_note_meta is not None:
         ctx_parts.append(pre.x_note_meta[ctx_start:ctx_end])
         q_parts.append(pre.x_note_meta[q_start:q_end])
@@ -668,6 +721,7 @@ def extract_option_a_features_and_stream(
         need_nadir_peak=include_struct and cfg.include_nadir_peak,
         need_icd=include_struct and cfg.icd_svd_dim > 0,
         need_lex=cfg.lex_svd_dim > 0,
+        need_tfidf=cfg.lex_tfidf_dim > 0,
         need_sent=cfg.sent_km_k > 0,
         need_latest_sent=cfg.sent_km_k > 0 and cfg.include_latest_sent_km,
         need_num=cfg.num_km_k > 0,
@@ -724,10 +778,15 @@ class OptionBConfig:
     note_hidden_dim: int = 384
     note_numeric_queries: int = 8
     note_numeric_frequencies: int = HTR_NUMBER_FREQUENCIES
+    enable_text_adapter: bool = False
+    text_adapter_bottleneck: int = 192
+    freeze_tabular_head: bool = False
 
     def __post_init__(self):
         if self.learned_temporal_dim < 0:
             raise ValueError("learned_temporal_dim must be non-negative")
+        if self.enable_text_adapter and not self.enable_note_numeric_stream:
+            raise ValueError("enable_text_adapter requires enable_note_numeric_stream=True")
         if self.learned_temporal_dim > 0:
             if min(self.event_width, self.event_layers, self.event_heads, self.temporal_chunk_size) < 1:
                 raise ValueError("Invalid StructuredTemporalEncoder dimensions")
@@ -737,22 +796,47 @@ class OptionBConfig:
                 self.note_hidden_dim, self.note_numeric_queries, self.note_numeric_frequencies
             ) < 1:
                 raise ValueError("Invalid note numeric stream dimensions")
+            if self.enable_text_adapter and self.text_adapter_bottleneck < 1:
+                raise ValueError("text_adapter_bottleneck must be positive")
+
+
+class _ResidualEmbeddingAdapter(nn.Module):
+    """Zero-initialized residual MLP adapting frozen TinyOncBERT embeddings without BERT backprop.
+
+    Initialized to an exact identity map (``fc2`` weight and bias zeroed) so warm-starting from
+    an existing temporal encoder preserves step-0 behavior bit-for-bit while allowing end-to-end
+    specialization of per-note and numeric-anchor clinical representations.
+    """
+
+    def __init__(self, dim: int, bottleneck: int = 192):
+        super().__init__()
+        self.norm = nn.LayerNorm(int(dim))
+        self.fc1 = nn.Linear(int(dim), int(bottleneck))
+        self.fc2 = nn.Linear(int(bottleneck), int(dim))
+        nn.init.zeros_(self.fc2.weight)
+        nn.init.zeros_(self.fc2.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.numel() == 0:
+            return x
+        return x + self.fc2(F.gelu(self.fc1(self.norm(x))))
 
 
 class StructuredTemporalEncoder(nn.Module):
     """Lightweight trainable cross-modal encoder over longitudinal structured & note-numeric streams.
 
     Encodes timestamped ``labs``, ``vitals``, ``encounters``, and ``pros`` (and, when
-    ``enable_note_numeric_stream=True`` in Option B v8, chronological clinical notes enriched
-    with HTR's zero-initialized ``ChunkNumberSummary``) via ``EventTransformer`` +
-    ``CrossModalTimeline``, projecting to ``learned_temporal_dim`` strictly finite columns that
-    append cleanly alongside unmixed explicit Option-A columns.
+    ``enable_note_numeric_stream=True``, chronological clinical notes enriched with HTR's
+    zero-initialized ``ChunkNumberSummary`` and optional residual embedding adapter layers) via
+    ``EventTransformer`` + ``CrossModalTimeline``, projecting to ``learned_temporal_dim`` strictly
+    finite columns that append cleanly alongside unmixed explicit Option-A columns.
     """
 
     def __init__(self, cfg: OptionBConfig):
         super().__init__()
         self.cfg = cfg
         self.has_note_numeric = bool(cfg.enable_note_numeric_stream)
+        self.has_text_adapter = bool(cfg.enable_note_numeric_stream and cfg.enable_text_adapter)
         width = cfg.event_width
         ev_cfg = SimpleNamespace(
             event_width=width,
@@ -782,6 +866,13 @@ class StructuredTemporalEncoder(nn.Module):
         )
         n_modalities = len(STRUCTURED_STREAMS)
         if self.has_note_numeric:
+            if self.has_text_adapter:
+                self.note_text_adapter = _ResidualEmbeddingAdapter(
+                    int(cfg.note_hidden_dim), int(cfg.text_adapter_bottleneck)
+                )
+                self.num_anchor_adapter = _ResidualEmbeddingAdapter(
+                    int(cfg.note_hidden_dim), int(cfg.text_adapter_bottleneck)
+                )
             self.note_proj = nn.Linear(int(cfg.note_hidden_dim), width)
             self.note_number_summary = ChunkNumberSummary(
                 hidden_dim=int(cfg.note_hidden_dim),
@@ -914,9 +1005,14 @@ class StructuredTemporalEncoder(nn.Module):
             )
             total_notes = int(len(ns.note_embs))
             if total_notes > 0:
-                note_h = self.note_proj(ns.note_embs.to(device=device, dtype=dtype))
+                note_in = ns.note_embs.to(device=device, dtype=dtype)
+                m_ctx_in = ns.mention_ctx.to(device=device, dtype=dtype)
+                if self.has_text_adapter:
+                    note_in = self.note_text_adapter(note_in)
+                    m_ctx_in = self.num_anchor_adapter(m_ctx_in)
+                note_h = self.note_proj(note_in)
                 num_delta = self.note_number_summary(
-                    ns.mention_ctx.to(device=device),
+                    m_ctx_in.float(),
                     ns.mention_vals.to(device=device),
                     ns.mention_note_idx.to("cpu", dtype=torch.long),
                     total_notes,
@@ -1025,6 +1121,8 @@ class StructuredTemporalEncoder(nn.Module):
             "note_number_summary.",
             "note_num_stream.",
             "note_num_summary.",
+            "note_text_adapter.",
+            "num_anchor_adapter.",
         )
 
         for k, v in dst.items():
@@ -1208,6 +1306,12 @@ class MultimodalTabularPFN(nn.Module):
         for param in self.backbone.parameters():
             param.requires_grad_(False)
 
+        # Optional strict PFN-head freeze: zero head drift, zero tabular forgetting, zero HTE shrinkage
+        if self.option_b_cfg.freeze_tabular_head:
+            self.tabular_head.eval()
+            for param in self.tabular_head.parameters():
+                param.requires_grad_(False)
+
         if self.tokenizer.pad_token is None:
             if self.tokenizer.eos_token is not None:
                 self.tokenizer.pad_token = self.tokenizer.eos_token
@@ -1228,6 +1332,8 @@ class MultimodalTabularPFN(nn.Module):
         super().train(mode)
         # Keep clinical language backbone strictly frozen in eval mode at all times.
         self.backbone.eval()
+        if self.option_b_cfg.freeze_tabular_head:
+            self.tabular_head.eval()
         return self
 
     def risk_stats(self, logits: torch.Tensor, scale: ArmScale):
@@ -1261,12 +1367,14 @@ class MultimodalTabularPFN(nn.Module):
         M_exp_ctx: torch.Tensor | None = None,
         M_exp_q: torch.Tensor | None = None,
         always_screen_learned_cols: bool | None = None,
+        learned_gate_floor: float = 0.0,
     ) -> tuple[torch.Tensor, torch.Tensor, ArmScale, TabularMemory]:
         """Exact differentiable ``SparseTabularCausalPFN`` forward preserving gradients into ``Z``.
 
-        Explicit features ``X_exp`` (which may contain genuine NaNs in Nadir/Peak) are standardized
-        under ``torch.no_grad()`` identically to ``SparseTabularCausalPFN._standardize_context``,
-        while finite learned temporal columns ``Z`` are standardized differentiably and appended.
+        Explicit features ``X_exp`` (which may contain genuine NaNs in Nadir/Peak, or be empty
+        with ``p_exp == 0`` for auxiliary ``Z``-only warmup) are standardized under
+        ``torch.no_grad()`` identically to ``SparseTabularCausalPFN._standardize_context``, while
+        finite learned temporal columns ``Z`` are standardized differentiably and appended.
         """
         head = self.tabular_head
         cfg = head.cfg
@@ -1286,40 +1394,56 @@ class MultimodalTabularPFN(nn.Module):
             n_ctx, p_exp = X_exp_ctx.shape
             d_l = Z_ctx.shape[1]
             p = p_exp + d_l
+            eff_floor = (
+                float(learned_gate_floor)
+                if (self.training and learned_gate_floor > 0.0 and d_l > 0)
+                else 0.0
+            )
             scale = ArmScale.from_context(t_f, y_f)
 
             # 1. Context standardization: explicit columns (no_grad, NaN-safe) + learned columns (diff)
-            Xe_s, Xe2_s, Me_s, ce_mu, ce_sd, xe2_mu, xe2_sd, valid_e = _standardize_context(
-                X_exp_ctx, M_exp_ctx
-            )
             Zl_s, Zl2_s, Ml_s, cl_mu, cl_sd, zl2_mu, zl2_sd, valid_l = (
                 _standardize_learned_context_diff(Z_ctx)
             )
-            X_s = torch.cat([Xe_s, Zl_s], dim=1)
-            X2_s = torch.cat([Xe2_s, Zl2_s], dim=1)
-            M_s = torch.cat([Me_s, Ml_s], dim=1)
-            col_mean = torch.cat([ce_mu, cl_mu], dim=1)
-            col_sd = torch.cat([ce_sd, cl_sd], dim=1)
-            x2_mean = torch.cat([xe2_mu, zl2_mu], dim=1)
-            x2_sd = torch.cat([xe2_sd, zl2_sd], dim=1)
-            valid_col = torch.cat([valid_e, valid_l], dim=0)
+            if p_exp > 0:
+                Xe_s, Xe2_s, Me_s, ce_mu, ce_sd, xe2_mu, xe2_sd, valid_e = _standardize_context(
+                    X_exp_ctx, M_exp_ctx
+                )
+                X_s = torch.cat([Xe_s, Zl_s], dim=1)
+                X2_s = torch.cat([Xe2_s, Zl2_s], dim=1)
+                M_s = torch.cat([Me_s, Ml_s], dim=1)
+                col_mean = torch.cat([ce_mu, cl_mu], dim=1)
+                col_sd = torch.cat([ce_sd, cl_sd], dim=1)
+                x2_mean = torch.cat([xe2_mu, zl2_mu], dim=1)
+                x2_sd = torch.cat([xe2_sd, zl2_sd], dim=1)
+                valid_col = torch.cat([valid_e, valid_l], dim=0)
+            else:
+                X_s, X2_s, M_s = Zl_s, Zl2_s, Ml_s
+                col_mean, col_sd, x2_mean, x2_sd, valid_col = (
+                    cl_mu, cl_sd, zl2_mu, zl2_sd, valid_l
+                )
 
             X_sat = M_c = xsat_mean = xsat_sd = miss_mean = miss_sd = miss_weight = None
             if v3:
-                obs_exp_ctx = torch.isfinite(X_exp_ctx.float()).float()
-                Xsat_e, Mc_e, xs_mu_e, xs_sd_e, mm_e, ms_e, mw_e = _compute_v3_basis_context(
-                    Xe_s, Me_s, obs_exp_ctx, valid_e
-                )
                 Xsat_l, Mc_l, xs_mu_l, xs_sd_l, mm_l, ms_l, mw_l = (
                     _compute_learned_v3_basis_context_diff(Zl_s, valid_l)
                 )
-                X_sat = torch.cat([Xsat_e, Xsat_l], dim=1)
-                M_c = torch.cat([Mc_e, Mc_l], dim=1)
-                xsat_mean = torch.cat([xs_mu_e, xs_mu_l], dim=1)
-                xsat_sd = torch.cat([xs_sd_e, xs_sd_l], dim=1)
-                miss_mean = torch.cat([mm_e, mm_l], dim=1)
-                miss_sd = torch.cat([ms_e, ms_l], dim=1)
-                miss_weight = torch.cat([mw_e, mw_l], dim=1)
+                if p_exp > 0:
+                    obs_exp_ctx = torch.isfinite(X_exp_ctx.float()).float()
+                    Xsat_e, Mc_e, xs_mu_e, xs_sd_e, mm_e, ms_e, mw_e = _compute_v3_basis_context(
+                        Xe_s, Me_s, obs_exp_ctx, valid_e
+                    )
+                    X_sat = torch.cat([Xsat_e, Xsat_l], dim=1)
+                    M_c = torch.cat([Mc_e, Mc_l], dim=1)
+                    xsat_mean = torch.cat([xs_mu_e, xs_mu_l], dim=1)
+                    xsat_sd = torch.cat([xs_sd_e, xs_sd_l], dim=1)
+                    miss_mean = torch.cat([mm_e, mm_l], dim=1)
+                    miss_sd = torch.cat([ms_e, ms_l], dim=1)
+                    miss_weight = torch.cat([mw_e, mw_l], dim=1)
+                else:
+                    X_sat, M_c = Xsat_l, Mc_l
+                    xsat_mean, xsat_sd = xs_mu_l, xs_sd_l
+                    miss_mean, miss_sd, miss_weight = mm_l, ms_l, mw_l
 
             col_stats, raw_nuis_prio = _column_sufficient_stats(
                 X_s, X2_s, M_s, t_f, y_f, valid_col, X_sat=X_sat, M_c=M_c
@@ -1333,7 +1457,9 @@ class MultimodalTabularPFN(nn.Module):
             nuis_score = raw_nuis_prio + 1.5 * nuis_screen_logits
             nuis_score = torch.where(valid_col, nuis_score, nuis_score.new_full((), -1e5))
 
-            if keep_learned and d_l > 0:
+            if p_exp == 0:
+                nuis_idx = torch.arange(0, d_l, device=X_s.device, dtype=torch.long)
+            elif keep_learned and d_l > 0:
                 k1_exp = min(p_exp, cfg.top_k_nuis)
                 exp_idx = torch.topk(nuis_score[:p_exp], k1_exp, largest=True).indices
                 learned_idx = torch.arange(p_exp, p, device=X_s.device, dtype=torch.long)
@@ -1393,6 +1519,20 @@ class MultimodalTabularPFN(nn.Module):
                 g_e_nl = g_e_nl * v_nuis
                 g_m_lin = g_m_lin * v_nuis
                 g_m_nl = g_m_nl * v_nuis
+
+            if eff_floor > 0.0:
+                # Smooth affine gate floor on learned columns during early from-scratch warmup
+                is_l_nuis = nuis_idx >= p_exp
+                g_e_lin = torch.where(
+                    is_l_nuis, (eff_floor + (1.0 - eff_floor) * g_e_lin) * v_nuis, g_e_lin
+                )
+                g_m_lin = torch.where(
+                    is_l_nuis, (eff_floor + (1.0 - eff_floor) * g_m_lin) * v_nuis, g_m_lin
+                )
+                if cfg.decouple_rlearner_propensity:
+                    g_er_lin = torch.where(
+                        is_l_nuis, (eff_floor + (1.0 - eff_floor) * g_er_lin) * v_nuis, g_er_lin
+                    )
 
             # Round-1 symmetric pairwise interaction basis (differentiable wrt X_s)
             nuis_pair_a = nuis_pair_b = nuis_pair_mean = nuis_pair_sd = nuis_pair_weight = nuis_pair_valid = None
@@ -1552,7 +1692,9 @@ class MultimodalTabularPFN(nn.Module):
             mod_score = raw_mod_prio + 1.5 * mod_screen_logits
             mod_score = torch.where(valid_col, mod_score, mod_score.new_full((), -1e5))
 
-            if keep_learned and d_l > 0:
+            if p_exp == 0:
+                cate_idx = torch.arange(0, d_l, device=X_s.device, dtype=torch.long)
+            elif keep_learned and d_l > 0:
                 k2_exp = min(p_exp, cfg.top_k_cate)
                 exp_cate_idx = torch.topk(mod_score[:p_exp], k2_exp, largest=True).indices
                 learned_idx = torch.arange(p_exp, p, device=X_s.device, dtype=torch.long)
@@ -1584,6 +1726,12 @@ class MultimodalTabularPFN(nn.Module):
             if v3:
                 g_tau_lin, g_tau_nl, g_tau_sat, g_tau_miss = cate_gates.unbind(dim=-1)
                 g_tau_lin = g_tau_lin * v_cate
+                if eff_floor > 0.0:
+                    g_tau_lin = torch.where(
+                        cate_idx >= p_exp,
+                        (eff_floor + (1.0 - eff_floor) * g_tau_lin) * v_cate,
+                        g_tau_lin,
+                    )
                 g_tau_nl = g_tau_nl * v_cate
                 g_tau_sat = g_tau_sat * v_cate
                 g_tau_miss = g_tau_miss * v_cate
@@ -1657,6 +1805,12 @@ class MultimodalTabularPFN(nn.Module):
             else:
                 g_tau_lin, g_tau_nl = cate_gates.unbind(dim=-1)
                 g_tau_lin = g_tau_lin * v_cate
+                if eff_floor > 0.0:
+                    g_tau_lin = torch.where(
+                        cate_idx >= p_exp,
+                        (eff_floor + (1.0 - eff_floor) * g_tau_lin) * v_cate,
+                        g_tau_lin,
+                    )
                 g_tau_nl = g_tau_nl * v_cate
                 full_ge[nuis_idx] = torch.maximum(g_er_lin, g_er_nl)
                 full_gm[nuis_idx] = torch.maximum(g_m_lin, g_m_nl)
@@ -1759,7 +1913,12 @@ class MultimodalTabularPFN(nn.Module):
             context = head._assemble_context(ctx_slots, t_f, y_f, scale)
             attn_memories = []
             use_bf16 = context.is_cuda and torch.cuda.is_bf16_supported()
-            use_ckpt = head.training and ((v5 and n_ctx > 1200) or (v4 and n_ctx > 4000))
+            use_ckpt = (
+                self.training
+                and torch.is_grad_enabled()
+                and (head.training or context.requires_grad)
+                and ((v5 and n_ctx > 1200) or (v4 and n_ctx > 4000))
+            )
             with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_bf16):
                 for i, layer in enumerate(head.study_layers):
                     if use_ckpt:
@@ -1778,25 +1937,31 @@ class MultimodalTabularPFN(nn.Module):
             mem.attn_memories = attn_memories
 
             # 8. Differentiable query scoring
-            Xe_qs, Xe2_qs, Me_qs = _apply_standardize(
-                X_exp_q, M_exp_q, ce_mu, ce_sd, xe2_mu, xe2_sd, valid_e
-            )
             Zl_qs, Zl2_qs, Ml_qs = _apply_learned_standardize_diff(
                 Z_q, cl_mu, cl_sd, zl2_mu, zl2_sd, valid_l
             )
-            Xq_s = torch.cat([Xe_qs, Zl_qs], dim=1)
-            Xq2_s = torch.cat([Xe2_qs, Zl2_qs], dim=1)
-            Mq_s = torch.cat([Me_qs, Ml_qs], dim=1)
+            if p_exp > 0:
+                Xe_qs, Xe2_qs, Me_qs = _apply_standardize(
+                    X_exp_q, M_exp_q, ce_mu, ce_sd, xe2_mu, xe2_sd, valid_e
+                )
+                Xq_s = torch.cat([Xe_qs, Zl_qs], dim=1)
+                Xq2_s = torch.cat([Xe2_qs, Zl2_qs], dim=1)
+                Mq_s = torch.cat([Me_qs, Ml_qs], dim=1)
+            else:
+                Xq_s, Xq2_s, Mq_s = Zl_qs, Zl2_qs, Ml_qs
 
             Xq_sat = Mq_c = None
             if v3:
-                obs_exp_q = torch.isfinite(X_exp_q.float()).float()
-                Xsat_eq, Mc_eq = _apply_v3_basis(
-                    Xe_qs, Me_qs, obs_exp_q, valid_e, xs_mu_e, xs_sd_e, mm_e, ms_e, mw_e
-                )
                 Xsat_lq, Mc_lq = _apply_learned_v3_basis_diff(Zl_qs, valid_l, xs_mu_l, xs_sd_l)
-                Xq_sat = torch.cat([Xsat_eq, Xsat_lq], dim=1)
-                Mq_c = torch.cat([Mc_eq, Mc_lq], dim=1)
+                if p_exp > 0:
+                    obs_exp_q = torch.isfinite(X_exp_q.float()).float()
+                    Xsat_eq, Mc_eq = _apply_v3_basis(
+                        Xe_qs, Me_qs, obs_exp_q, valid_e, xs_mu_e, xs_sd_e, mm_e, ms_e, mw_e
+                    )
+                    Xq_sat = torch.cat([Xsat_eq, Xsat_lq], dim=1)
+                    Mq_c = torch.cat([Mc_eq, Mc_lq], dim=1)
+                else:
+                    Xq_sat, Mq_c = Xsat_lq, Mc_lq
 
             n_q = len(Xq_s)
             ones_q = torch.ones((n_q, 1), device=Xq_s.device, dtype=torch.float32)
@@ -1939,8 +2104,10 @@ class MultimodalTabularPFN(nn.Module):
         y_ctx: torch.Tensor | None = None,
         note_stream: NoteNumericStreamData | None = None,
         precision: str = "auto",
+        learned_gate_floor: float = 0.0,
+        aux_z_collector: list | None = None,
     ):
-        """Run Option B given precomputed explicit Option-A features (fast for multi-preset eval)."""
+        """Run multimodal PFN given precomputed explicit Option-A features (fast for multi-preset eval)."""
         device = self.centers.device
         if t_ctx is None or y_ctx is None:
             t_ctx, y_ctx = binary_observations(context_rows, device)
@@ -1969,7 +2136,18 @@ class MultimodalTabularPFN(nn.Module):
             Z_all = self.temporal_encoder(all_rows, note_stream=ns)
         Z_ctx = Z_all[:n_ctx]
         Z_q = Z_all[n_ctx:]
-        return self._condition_and_query_hybrid(X_exp_ctx, Z_ctx, t_ctx, y_ctx, X_exp_q, Z_q)
+        out = self._condition_and_query_hybrid(
+            X_exp_ctx, Z_ctx, t_ctx, y_ctx, X_exp_q, Z_q, learned_gate_floor=learned_gate_floor
+        )
+        if aux_z_collector is not None and Z_ctx.shape[1] > 0:
+            empty_c = X_exp_ctx.new_empty((len(X_exp_ctx), 0))
+            empty_q = X_exp_q.new_empty((len(X_exp_q), 0))
+            aux_z_collector.append(
+                self._condition_and_query_hybrid(
+                    empty_c, Z_ctx, t_ctx, y_ctx, empty_q, Z_q, learned_gate_floor=learned_gate_floor
+                )
+            )
+        return out
 
     def forward_notes_only_from_explicit(
         self,
@@ -1981,11 +2159,13 @@ class MultimodalTabularPFN(nn.Module):
         y_ctx: torch.Tensor,
         *,
         precision: str = "auto",
+        learned_gate_floor: float = 0.0,
+        aux_z_collector: list | None = None,
     ):
-        """Run end-to-end notes-only Option B (v8) with ``NoteNumberTemporalEncoder`` + Tabular head.
+        """Run end-to-end notes-only multimodal PFN with ``StructuredTemporalEncoder`` + Tabular head.
 
         Used by both cached ``mmai/v23`` episodes and raw-notes-only cohorts (zero structured streams).
-        Falls back cleanly to ``self.tabular_head`` for v6/v7 checkpoints without a note-numeric stream.
+        Falls back cleanly to ``self.tabular_head`` for checkpoints without a note-numeric stream.
         """
         device = self.centers.device
         if (
@@ -1998,7 +2178,18 @@ class MultimodalTabularPFN(nn.Module):
         with _autocast(device, precision):
             Z_ctx = self.temporal_encoder(None, note_stream=note_stream_ctx)
             Z_q = self.temporal_encoder(None, note_stream=note_stream_q)
-        return self._condition_and_query_hybrid(X_exp_ctx, Z_ctx, t_ctx, y_ctx, X_exp_q, Z_q)
+        out = self._condition_and_query_hybrid(
+            X_exp_ctx, Z_ctx, t_ctx, y_ctx, X_exp_q, Z_q, learned_gate_floor=learned_gate_floor
+        )
+        if aux_z_collector is not None and Z_ctx.shape[1] > 0:
+            empty_c = X_exp_ctx.new_empty((len(X_exp_ctx), 0))
+            empty_q = X_exp_q.new_empty((len(X_exp_q), 0))
+            aux_z_collector.append(
+                self._condition_and_query_hybrid(
+                    empty_c, Z_ctx, t_ctx, y_ctx, empty_q, Z_q, learned_gate_floor=learned_gate_floor
+                )
+            )
+        return out
 
     def forward(
         self,
@@ -2007,6 +2198,8 @@ class MultimodalTabularPFN(nn.Module):
         *,
         notes_only: bool = False,
         precision: str = "auto",
+        learned_gate_floor: float = 0.0,
+        aux_z_collector: list | None = None,
     ):
         """End-to-end longitudinal multimodal (or notes-only) forward pass."""
         device = self.centers.device
@@ -2030,7 +2223,15 @@ class MultimodalTabularPFN(nn.Module):
             ns_ctx = note_stream.slice_patients(0, n_ctx) if note_stream is not None else None
             ns_q = note_stream.slice_patients(n_ctx, n_tot) if note_stream is not None else None
             return self.forward_notes_only_from_explicit(
-                X_exp_ctx, X_exp_q, ns_ctx, ns_q, t_ctx, y_ctx, precision=precision
+                X_exp_ctx,
+                X_exp_q,
+                ns_ctx,
+                ns_q,
+                t_ctx,
+                y_ctx,
+                precision=precision,
+                learned_gate_floor=learned_gate_floor,
+                aux_z_collector=aux_z_collector,
             )
         return self.forward_multimodal_from_explicit(
             X_exp_ctx,
@@ -2039,6 +2240,8 @@ class MultimodalTabularPFN(nn.Module):
             query_rows,
             note_stream=note_stream,
             precision=precision,
+            learned_gate_floor=learned_gate_floor,
+            aux_z_collector=aux_z_collector,
         )
 
 
@@ -2409,6 +2612,9 @@ def train_option_b(
     weight_decay: float = 1e-2,
     tabular_weight_decay: float = 1e-4,
     anchor_weight: float = 1e-4,
+    aux_z_loss_weight: float = 0.0,
+    learned_gate_floor: float = 0.0,
+    temporal_warmup_steps: int = 0,
     warmup_steps: int = 30,
     save_every: int = 100,
     eval_every: int = 100,
@@ -2439,7 +2645,11 @@ def train_option_b(
     prior_dict = dict(tab_init_saved.get("prior") or asdict(PriorConfig()))
     prior_dict["design_split"] = "train"  # strictly enforce train-only designs during training!
     prior = PriorConfig(**prior_dict)
-    anchor_snapshot_cpu = _snapshot_tabular_weights(tab_init_model) if anchor_weight > 0.0 else None
+    anchor_snapshot_cpu = (
+        _snapshot_tabular_weights(tab_init_model)
+        if (anchor_weight > 0.0 and not option_b_cfg.freeze_tabular_head)
+        else None
+    )
 
     start_step = 0
     best_eval_cate = float("inf")
@@ -2518,8 +2728,12 @@ def train_option_b(
             "tabular_min_features": tabular_min_features,
             "tabular_max_features": tabular_max_features,
             "temporal_lr": temporal_lr,
-            "tabular_lr": tabular_lr,
-            "anchor_weight": anchor_weight,
+            "tabular_lr": 0.0 if option_b_cfg.freeze_tabular_head else tabular_lr,
+            "freeze_tabular_head": bool(option_b_cfg.freeze_tabular_head),
+            "anchor_weight": 0.0 if option_b_cfg.freeze_tabular_head else anchor_weight,
+            "aux_z_loss_weight": float(aux_z_loss_weight),
+            "learned_gate_floor": float(learned_gate_floor),
+            "temporal_warmup_steps": int(temporal_warmup_steps),
             "best_eval_cate_rmse": best_eval_cate,
         }
         if bank is not None:
@@ -2542,6 +2756,8 @@ def train_option_b(
     v23_num_km_k = int(model.feature_cfg.num_km_k)
     v23_num_km_tau = float(model.feature_cfg.num_km_tau)
     v23_lex_svd_dim = int(model.feature_cfg.lex_svd_dim)
+    v23_lex_tfidf_dim = int(model.feature_cfg.lex_tfidf_dim)
+    v23_lex_tfidf_max_corr = float(model.feature_cfg.lex_tfidf_max_corr)
     v23_use_note_stream = bool(
         model.temporal_encoder is not None and model.temporal_encoder.has_note_numeric
     )
@@ -2559,6 +2775,7 @@ def train_option_b(
                 f"disjoint_train_only={v23_train_store.manifest.get('disjoint_train_only')}, "
                 f"sent_km_k={v23_sent_km_k}, num_km_k={v23_num_km_k if v23_train_store.has_num_cache else 0}, "
                 f"lex_svd_dim={v23_lex_svd_dim if v23_train_store.has_lex_cache else 0}, "
+                f"lex_tfidf_dim={v23_lex_tfidf_dim if v23_train_store.has_lex_cache else 0}, "
                 f"note_stream={v23_use_note_stream and v23_train_store.has_note_stream_cache})",
                 file=sys.stderr,
                 flush=True,
@@ -2572,29 +2789,42 @@ def train_option_b(
                 flush=True,
             )
 
+    head_frozen = bool(model.option_b_cfg.freeze_tabular_head)
     del tab_init_model
     anchor_snapshot = (
         {k: v.to(dev) for k, v in anchor_snapshot_cpu.items()}
-        if anchor_snapshot_cpu is not None
+        if (anchor_snapshot_cpu is not None and not head_frozen)
         else None
     )
     del anchor_snapshot_cpu
 
     # Separate parameter groups: faster LR for lightweight temporal encoder, gentle LR for Tabular head
     param_groups = []
+    temp_group_idx: int | None = None
+    tab_group_idx: int | None = None
     if model.temporal_encoder is not None:
         temp_params = [p for p in model.temporal_encoder.parameters() if p.requires_grad]
         if temp_params:
+            temp_group_idx = len(param_groups)
             param_groups.append(
                 {"params": temp_params, "lr": temporal_lr, "weight_decay": weight_decay}
             )
     tab_params = [p for p in model.tabular_head.parameters() if p.requires_grad]
     if tab_params:
+        tab_group_idx = len(param_groups)
         param_groups.append(
             {"params": tab_params, "lr": tabular_lr, "weight_decay": tabular_weight_decay}
         )
     if not param_groups:
         raise RuntimeError("No trainable parameters found in MultimodalTabularPFN")
+    if head_frozen:
+        n_temp_params = sum(p.numel() for p in param_groups[temp_group_idx]["params"]) if temp_group_idx is not None else 0
+        print(
+            f"[option_b] Tabular PFN head STRICTLY FROZEN (0 head updates, 0 tabular replay); "
+            f"training {n_temp_params:,} temporal+adapter params at lr={temporal_lr:g}",
+            file=sys.stderr,
+            flush=True,
+        )
 
     optimizer = torch.optim.AdamW(param_groups)
     scheduler = get_cosine_schedule_with_warmup(
@@ -2610,8 +2840,10 @@ def train_option_b(
     train_designs = split_designs(bank, "train") if bank is not None else None
     pbank_str = str(pbank_local) if pbank_local is not None else None
     prior_train_dict = asdict(replace(prior, design_split="train"))
+    cached_tab_ev: dict | None = None
 
     def _run_dual_eval(cur_step: int, elapsed_s: float) -> dict:
+        nonlocal cached_tab_ev
         t_ev = time.monotonic()
         _release_host_memory()
         if dev.type == "cuda":
@@ -2634,18 +2866,23 @@ def train_option_b(
         _release_host_memory()
         tab_ev = None
         if tabular_eval_studies > 0:
-            tab_ev = evaluate_tabular(
-                model.tabular_head,
-                studies=tabular_eval_studies,
-                context_size=tabular_eval_context,
-                query_size=tabular_query_size,
-                num_features=tabular_eval_features,
-                prior=prior,
-                seed=900_001,
-                compute_baselines=False,
-                num_workers=eval_workers,
-            )
-            _release_host_memory()
+            if head_frozen and cached_tab_ev is not None:
+                tab_ev = cached_tab_ev
+            else:
+                tab_ev = evaluate_tabular(
+                    model.tabular_head,
+                    studies=tabular_eval_studies,
+                    context_size=tabular_eval_context,
+                    query_size=tabular_query_size,
+                    num_features=tabular_eval_features,
+                    prior=prior,
+                    seed=900_001,
+                    compute_baselines=False,
+                    num_workers=eval_workers,
+                )
+                if head_frozen:
+                    cached_tab_ev = tab_ev
+                _release_host_memory()
         v23_ev = None
         if v23_val_store is not None and evaluate_on_v23_fn is not None and v23_eval_studies > 0:
             v23_eval_target = (
@@ -2661,6 +2898,8 @@ def train_option_b(
                 num_km_k=v23_num_km_k if v23_val_store.has_num_cache else 0,
                 num_km_tau=v23_num_km_tau,
                 lex_svd_dim=v23_lex_svd_dim if v23_val_store.has_lex_cache else 0,
+                lex_tfidf_dim=v23_lex_tfidf_dim if v23_val_store.has_lex_cache else 0,
+                lex_tfidf_max_corr=v23_lex_tfidf_max_corr,
                 numeric_factor_boost=v23_numeric_factor_boost,
                 seed=777_001,
                 notes_only_prob=v23_notes_only_prob,
@@ -2732,7 +2971,24 @@ def train_option_b(
         return {"step": start_step, "best_eval_cate_rmse": best_eval_cate}
 
     # Build deterministic 2-way or 3-way micro-step schedule per gradient accumulation step
-    if v23_train_store is not None and v23_prob > 0.0:
+    if head_frozen:
+        if model.temporal_encoder is None:
+            raise ValueError("freeze_tabular_head=True requires learned_temporal_dim > 0")
+        n_tab_per_step = 0
+        if v23_train_store is not None and v23_prob > 0.0:
+            if not (v23_use_note_stream and v23_train_store.has_note_stream_cache):
+                raise ValueError(
+                    "freeze_tabular_head=True with v23_prob > 0 requires "
+                    "enable_note_numeric_stream=True and a v2 MMAI v23 cache with note streams"
+                )
+            tot_w = float(v23_prob) + float(multimodal_prob)
+            v23_frac = (float(v23_prob) / tot_w) if tot_w > 0.0 else 0.5
+            n_v23_per_step = max(0, min(grad_accum_steps, int(round(grad_accum_steps * v23_frac))))
+            n_mm_per_step = grad_accum_steps - n_v23_per_step
+        else:
+            n_v23_per_step = 0
+            n_mm_per_step = grad_accum_steps
+    elif v23_train_store is not None and v23_prob > 0.0:
         n_v23_per_step = max(0, min(grad_accum_steps, int(round(grad_accum_steps * v23_prob))))
         n_mm_per_step = max(
             0, min(grad_accum_steps - n_v23_per_step, int(round(grad_accum_steps * multimodal_prob)))
@@ -2812,12 +3068,20 @@ def train_option_b(
     ) as prefetcher:
         for step in range(start_step + 1, steps + 1):
             optimizer.zero_grad(set_to_none=True)
-            mm_losses, tab_losses, v23_losses = [], [], []
+            mm_losses, tab_losses, v23_losses, aux_z_losses = [], [], [], []
             mm_cates, tab_cates, v23_cates = [], [], []
             mm_props, tab_roles, v23_props = [], [], []
             mm_n_list, tab_n_list, tab_p_list = [], [], []
             v23_n_list, v23_p_list = [], []
             valid_micros = 0
+
+            # Annealed from-scratch temporal warmup (decays linearly to 0 after temporal_warmup_steps)
+            if temporal_warmup_steps > 0:
+                w_scale = max(0.0, 1.0 - float(step - 1) / float(temporal_warmup_steps))
+            else:
+                w_scale = 1.0
+            cur_aux_z_weight = float(aux_z_loss_weight) * w_scale
+            cur_gate_floor = float(learned_gate_floor) * w_scale
 
             kinds = _step_kinds(step)
             for micro_idx, kind_sched in enumerate(kinds):
@@ -2836,6 +3100,8 @@ def train_option_b(
                         num_km_k=v23_num_km_k if v23_train_store.has_num_cache else 0,
                         num_km_tau=v23_num_km_tau,
                         lex_svd_dim=v23_lex_svd_dim if v23_train_store.has_lex_cache else 0,
+                        lex_tfidf_dim=v23_lex_tfidf_dim if v23_train_store.has_lex_cache else 0,
+                        lex_tfidf_max_corr=v23_lex_tfidf_max_corr,
                         include_note_stream=want_ns,
                         within_cancer_prob=v23_within_cancer_prob,
                         notes_only_prob=v23_notes_only_prob,
@@ -2843,6 +3109,7 @@ def train_option_b(
                         prior=prior,
                     )
                     oracle = torch.stack([ep["true_y0_q"], ep["true_y1_q"]], dim=1)
+                    aux_out: list = []
                     if want_ns and ep.get("note_stream_ctx") is not None:
                         ol, pl, sc, _ = model.forward_notes_only_from_explicit(
                             ep["X_ctx"],
@@ -2852,6 +3119,8 @@ def train_option_b(
                             ep["t_ctx"],
                             ep["y_ctx"],
                             precision=precision,
+                            learned_gate_floor=cur_gate_floor,
+                            aux_z_collector=aux_out if cur_aux_z_weight > 0.0 else None,
                         )
                     else:
                         ol, pl, sc, _ = model.forward_tabular(
@@ -2860,10 +3129,19 @@ def train_option_b(
                     ep_loss, parts = model.tabular_head.loss_components(
                         ol, pl, sc, oracle, ep["true_prop_q"], true_roles=None
                     )
+                    total_ep_loss = ep_loss
+                    if aux_out and cur_aux_z_weight > 0.0:
+                        ol_z, pl_z, sc_z, _ = aux_out[0]
+                        z_loss, _ = model.tabular_head.loss_components(
+                            ol_z, pl_z, sc_z, oracle, ep["true_prop_q"], true_roles=None
+                        )
+                        if torch.isfinite(z_loss):
+                            total_ep_loss = total_ep_loss + cur_aux_z_weight * z_loss
+                            aux_z_losses.append(float(z_loss.detach().item()))
                     ep_meta = ep["meta"]
-                    del ep
-                    if torch.isfinite(ep_loss):
-                        (ep_loss / grad_accum_steps).backward()
+                    del ep, aux_out
+                    if torch.isfinite(total_ep_loss) and total_ep_loss.requires_grad:
+                        (total_ep_loss / grad_accum_steps).backward()
                         valid_micros += 1
                         v23_losses.append(float(ep_loss.detach().item()))
                         v23_cates.append(float(parts["cate_loss"]))
@@ -2892,15 +3170,30 @@ def train_option_b(
                     if multimodal_notes_only_prob > 0.0:
                         drop_rng = np.random.default_rng([seed, step, micro_idx, 104729])
                         mm_notes_only = bool(drop_rng.random() < multimodal_notes_only_prob)
+                    aux_out = []
                     ol, pl, sc, _ = model(
-                        ctx_rows, q_rows, notes_only=mm_notes_only, precision=precision
+                        ctx_rows,
+                        q_rows,
+                        notes_only=mm_notes_only,
+                        precision=precision,
+                        learned_gate_floor=cur_gate_floor,
+                        aux_z_collector=aux_out if cur_aux_z_weight > 0.0 else None,
                     )
                     ep_loss, parts = model.tabular_head.loss_components(
                         ol, pl, sc, oracle, true_prop, true_roles=None
                     )
-                    del rows, ctx_rows, q_rows
-                    if torch.isfinite(ep_loss):
-                        (ep_loss / grad_accum_steps).backward()
+                    total_ep_loss = ep_loss
+                    if aux_out and cur_aux_z_weight > 0.0:
+                        ol_z, pl_z, sc_z, _ = aux_out[0]
+                        z_loss, _ = model.tabular_head.loss_components(
+                            ol_z, pl_z, sc_z, oracle, true_prop, true_roles=None
+                        )
+                        if torch.isfinite(z_loss):
+                            total_ep_loss = total_ep_loss + cur_aux_z_weight * z_loss
+                            aux_z_losses.append(float(z_loss.detach().item()))
+                    del rows, ctx_rows, q_rows, aux_out
+                    if torch.isfinite(total_ep_loss) and total_ep_loss.requires_grad:
+                        (total_ep_loss / grad_accum_steps).backward()
                         valid_micros += 1
                         mm_losses.append(float(ep_loss.detach().item()))
                         mm_cates.append(float(parts["cate_loss"]))
@@ -2966,8 +3259,16 @@ def train_option_b(
             rec = {
                 "step": step,
                 "event": "train",
-                "temporal_lr": float(optimizer.param_groups[0]["lr"]),
-                "tabular_lr": float(optimizer.param_groups[-1]["lr"]),
+                "temporal_lr": (
+                    float(optimizer.param_groups[temp_group_idx]["lr"])
+                    if temp_group_idx is not None
+                    else 0.0
+                ),
+                "tabular_lr": (
+                    float(optimizer.param_groups[tab_group_idx]["lr"])
+                    if tab_group_idx is not None
+                    else 0.0
+                ),
                 "mm_loss": float(np.mean(mm_losses)) if mm_losses else None,
                 "mm_cate_loss": float(np.mean(mm_cates)) if mm_cates else None,
                 "mm_prop_loss": float(np.mean(mm_props)) if mm_props else None,
@@ -2978,6 +3279,9 @@ def train_option_b(
                 "tab_cate_loss": float(np.mean(tab_cates)) if tab_cates else None,
                 "tab_role_loss": float(np.mean(tab_roles)) if tab_roles else None,
                 "anchor_loss": anchor_val,
+                "aux_z_loss": float(np.mean(aux_z_losses)) if aux_z_losses else None,
+                "aux_z_weight": cur_aux_z_weight,
+                "learned_gate_floor": cur_gate_floor,
                 "head_drift_rms": drift_rms,
                 "mean_mm_n": float(np.mean(mm_n_list)) if mm_n_list else None,
                 "mean_v23_n": float(np.mean(v23_n_list)) if v23_n_list else None,
@@ -3072,8 +3376,12 @@ def _build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--enable-note-numeric-stream", action="store_true")
     tr.add_argument("--note-numeric-queries", type=int, default=8)
     tr.add_argument("--note-numeric-frequencies", type=int, default=HTR_NUMBER_FREQUENCIES)
+    tr.add_argument("--enable-text-adapter", action="store_true")
+    tr.add_argument("--text-adapter-bottleneck", type=int, default=192)
+    tr.add_argument("--freeze-tabular-head", action="store_true")
     tr.add_argument("--feature-preset", choices=sorted(OPTION_A_PRESETS), default="sent_256")
     tr.add_argument("--num-km-tau", type=float, default=None)
+    tr.add_argument("--lex-tfidf-max-corr", type=float, default=None)
     tr.add_argument("--steps", type=int, default=1200)
     tr.add_argument("--grad-accum-steps", type=int, default=8)
     tr.add_argument("--multimodal-prob", type=float, default=0.5)
@@ -3091,6 +3399,9 @@ def _build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--weight-decay", type=float, default=1e-2)
     tr.add_argument("--tabular-weight-decay", type=float, default=1e-4)
     tr.add_argument("--anchor-weight", type=float, default=1e-4)
+    tr.add_argument("--aux-z-loss-weight", type=float, default=0.0)
+    tr.add_argument("--learned-gate-floor", type=float, default=0.0)
+    tr.add_argument("--temporal-warmup-steps", type=int, default=0)
     tr.add_argument("--warmup-steps", type=int, default=30)
     tr.add_argument("--save-every", type=int, default=100)
     tr.add_argument("--eval-every", type=int, default=100)
@@ -3139,10 +3450,15 @@ def main(argv: list[str] | None = None) -> None:
             enable_note_numeric_stream=bool(args.enable_note_numeric_stream),
             note_numeric_queries=args.note_numeric_queries,
             note_numeric_frequencies=args.note_numeric_frequencies,
+            enable_text_adapter=bool(args.enable_text_adapter),
+            text_adapter_bottleneck=args.text_adapter_bottleneck,
+            freeze_tabular_head=bool(args.freeze_tabular_head),
         )
         feat_cfg = OPTION_A_PRESETS[args.feature_preset]
         if args.num_km_tau is not None:
             feat_cfg = replace(feat_cfg, num_km_tau=float(args.num_km_tau))
+        if args.lex_tfidf_max_corr is not None:
+            feat_cfg = replace(feat_cfg, lex_tfidf_max_corr=float(args.lex_tfidf_max_corr))
         summary = train_option_b(
             run_dir=args.run_dir,
             tabular_init_dir=args.tabular_init_dir,
@@ -3181,6 +3497,9 @@ def main(argv: list[str] | None = None) -> None:
             weight_decay=args.weight_decay,
             tabular_weight_decay=args.tabular_weight_decay,
             anchor_weight=args.anchor_weight,
+            aux_z_loss_weight=args.aux_z_loss_weight,
+            learned_gate_floor=args.learned_gate_floor,
+            temporal_warmup_steps=args.temporal_warmup_steps,
             warmup_steps=args.warmup_steps,
             save_every=args.save_every,
             eval_every=args.eval_every,
