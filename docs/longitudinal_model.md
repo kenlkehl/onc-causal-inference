@@ -305,34 +305,64 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
      NUM_WORKERS=3`), evaluates both `nemotron_5000` held-out and `mmai/v23` `validation`
      every 100 steps, and selects `best_checkpoint.pt` by the 50/50 composite
      `selection_cate_rmse = 0.5 * (long_cate_rmse + v23_cate_rmse)`.
+   - **End-to-End Text + Numeric Pipeline (`v8`, `oci/longitudinal/note_numbers.py` +
+     `oci/models/htr_number_summary.py`):** Solves `SentKM`'s blindness to continuous numerical
+     magnitudes in raw clinical prose (`age`, `NLR`, `creatinine clearance`, labs, vitals, tumor
+     dimensions) by combining **two complementary numeric channels** with context-only lexical SVD:
+     1. **Channel A — Study-Adaptive `[MASK]`-Anchored `NumKM` (`num_km_k = 128`, `tau = 0.70`,
+        explicit continuous columns):** Reuses HTR's `HTR_NUMBER_PATTERN` to detect numeric
+        measurements while skipping clinical identifiers (`R05.9`, `T2N0`, `BRCA1`), dates,
+        hyphenated specimen IDs, and list bullets; replaces each number span with whitespace-padded
+        `[MASK]` so frozen `TinyOncBERT` emits value-invariant contextual anchor states (grouping
+        `age 52` and `age 81` into one concept and deduplicating masked templates across patients).
+        Strictly context-only GPU spherical k-means routes mentions to their best centroid (`>= tau`)
+        and populates exact latest-in-timeline `float32` scalar values with genuine `NaN`
+        missingness plus context-only outlier winsorization and heavy-tail `log1p` — giving
+        `SparseTabularCausalPFN` true continuous numeric columns for its `[X, X^2, tanh(1.5 X),
+        M_c]` ARD and pairwise interaction solver.
+     2. **Channel B — Trainable 5-Stream `NoteNumberTemporalEncoder` reusing HTR
+        `ChunkNumberSummary` (`enable_note_numeric_stream = True`, `learned_temporal_dim = 32`):**
+        Directly embeds HTR's Gorishniy periodic `log1p(v)` + gated `[ctx, val, ctx * val]`
+        zero-initialized multi-query `ChunkNumberSummary` per chronological note onto per-note
+        pooled `TinyOncBERT` embeddings (zero extra BERT pass), feeding a 5th `EventTransformer`
+        (`note_num`) alongside `labs`, `vitals`, `encounters`, and `pros` into a 5-modality
+        `CrossModalTimeline`. Works seamlessly on both hybrid EHR+notes cohorts and strictly
+        notes-only charts (including cached `mmai/v23` v2 episodes and `nemotron_5000` 35%
+        notes-only dropout episodes).
+     3. **`mmai/v23` v2 Cache (`CACHE_FORMAT_VERSION = 2`) & Rebalanced 3-Way Replay:**
+        `prepare_mmai_v23_cache_v8_h200.sh` adds compact memory-mapped sidecars (`num_embs`,
+        `num_vals`, `num_pos`, `num_note_local`, `note_embs`, `note_days`, sparse CSR `lex_csr_*`,
+        and `29` note-verified continuous clinical measurements & longitudinal deltas across ECOG,
+        tumor cm, CBC/CMP labs, BP, BMI, PD-L1/Ki-67/TMB, tumor markers) strictly preserving
+        `TinyOncBERT`-disjoint splits (`train_unseen` / `validation` / `test`, keeping `test`
+        reserved). `run_longitudinal_option_b_v8_h200.sh` trains `1,500` steps on `sent_256_num_128_lex_64`
+        with rebalanced `50%` pure-tabular replay / `25%` `mmai/v23` v2 / `25%` `nemotron_5000`
+        (`35%` notes-only dropout) and tighter L2-SP anchor (`2e-4`) to combine raw-note numeric
+        causality with `v6`-grade sparse tabular ATE calibration.
 
 ```bash
 # Full multimodal & tabular benchmark suite (Option A / Option B / Run 5)
 ./scripts/run_multimodal_eval_h200.sh
 
-# 1. One-time TinyOncBERT-disjoint MMAI v23 pre-embedding & 579-factor cache (~30 min on 1x H200)
+# --- Option B v7 (legacy v1 cache) ---
 ./scripts/prepare_mmai_v23_cache_h200.sh
-
-# Optional: refresh factor vocabulary/matrices in-place on CPU without re-embedding sentences (~7.5 min)
-python -m oci.longitudinal.mmai_v23 rebuild-factors \
-  --cache-dir artifacts/mmai_v23_option_b_cache \
-  --extraction-source /ksg/kehl_mm_data/mmai-clinical-extraction-v4
-
-# 2. Option B v7 continued multimodal pre-training (Tabular v5 + lean sent_256 + 3-way v23 mixing)
 ./scripts/run_longitudinal_option_b_lean_h200.sh
 
-# Direct CLI (3-way v23 + nemotron_5000 + tabular replay)
-python -m oci.longitudinal.option_b train --run-dir artifacts/longitudinal_option_b_v7 \
-  --tabular-init-dir artifacts/tabular_causal_pfn_v5_h200 \
-  --backbone-path artifacts/tinyoncbert_6l_384d \
-  --structured-init-dir artifacts/longitudinal_tinyoncbert_v5 \
-  --paraphrase-bank synthetic_data/designs/nemotron_5000_paraphrases.json.gz \
-  --v23-cache-dir artifacts/mmai_v23_option_b_cache --v23-prob 0.35 --multimodal-prob 0.25 \
-  --feature-preset sent_256 --steps 1200 --num-workers 3 --device cuda
+# --- Option B v8 (End-to-End Text + [MASK]-NumKM + HTR ChunkNumberSummary) ---
+# 1. One-time TinyOncBERT-disjoint MMAI v23 v8 cache (sent + [MASK] num + note stream + lex CSR + 29 continuous factors)
+./scripts/prepare_mmai_v23_cache_v8_h200.sh
 
-# Zero-shot evaluation on held-out MMAI v23 validation split (keeping --split test reserved for final eval)
+# 2. Option B v8 training (PFN-v5 head + v7/Run5 structured warm-start + 5-stream ChunkNumberSummary + 50/25/25 replay)
+./scripts/run_longitudinal_option_b_v8_h200.sh
+
+# Optional: refresh factor vocabulary/matrices in-place on CPU without re-embedding notes
+python -m oci.longitudinal.mmai_v23 rebuild-factors \
+  --cache-dir artifacts/mmai_v23_option_b_v8_cache \
+  --extraction-source /ksg/kehl_mm_data/mmai-clinical-extraction-v4
+
+# Zero-shot evaluation on held-out MMAI v23 validation split (keeping --split test strictly reserved)
 python -m oci.longitudinal.mmai_v23 evaluate \
-  --cache-dir artifacts/mmai_v23_option_b_cache --split validation \
+  --cache-dir artifacts/mmai_v23_option_b_v8_cache --split validation \
   --tabular-run-dir artifacts/tabular_causal_pfn_v5_h200 \
-  --option-b-run-dir artifacts/longitudinal_option_b_v7 --device cuda
+  --option-b-run-dir artifacts/longitudinal_option_b_v8 --device cuda
 ```

@@ -370,6 +370,17 @@ def run_multimodal_cohort_suite(
         q_start = min(800, max(n_total - 200, int(0.8 * n_total)))
         q_end = n_total
 
+        need_num_any = any(OPTION_A_PRESETS[p].num_km_k > 0 for p in all_presets) or any(
+            getattr(ob_m.feature_cfg, "num_km_k", 0) > 0 for _, ob_m in option_b_models
+        )
+        need_ns_any = any(
+            getattr(getattr(ob_m, "temporal_encoder", None), "has_note_numeric", False)
+            for _, ob_m in option_b_models
+        )
+        need_bal_any = any(OPTION_A_PRESETS[p].use_balanced_sentences for p in all_presets) or any(
+            getattr(ob_m.feature_cfg, "use_balanced_sentences", False)
+            for _, ob_m in option_b_models
+        )
         pre = precompute_cohort_raw_features(
             rows,
             device,
@@ -380,6 +391,9 @@ def run_multimodal_cohort_suite(
             need_lex=True,
             need_sent=True,
             need_latest_sent=True,
+            need_num=need_num_any,
+            need_note_stream=need_ns_any,
+            balanced_sentences=need_bal_any,
         )
         t_all = np.asarray([r["treatment_indicator"] for r in rows], dtype=np.float32)
         y_all = np.asarray([r["outcome_indicator"] for r in rows], dtype=np.float32)
@@ -438,10 +452,34 @@ def run_multimodal_cohort_suite(
                 grp_bucket[n_ctx][run5_label].append(rec5)
 
             for ob_label, ob_model in option_b_models:
-                # Reuse precomputed explicit Option-A features matching Option B's feature_cfg!
+                # Reuse precomputed explicit Option-A features & note stream matching Option B's config!
                 ob_Xc, ob_Xq, _ = assemble_option_a_features_from_precomputed(
                     pre, 0, eff_ctx, q_start, q_end, ob_model.feature_cfg
                 )
+                ob_ns = None
+                if pre.note_stream is not None and getattr(
+                    getattr(ob_model, "temporal_encoder", None), "has_note_numeric", False
+                ):
+                    ns_ctx = pre.note_stream.slice_patients(0, eff_ctx)
+                    ns_q = pre.note_stream.slice_patients(q_start, q_end)
+                    # Concatenate context + query note streams cleanly when eff_ctx < q_start
+                    if eff_ctx == q_start:
+                        ob_ns = pre.note_stream.slice_patients(0, q_end)
+                    else:
+                        from oci.longitudinal.note_numbers import NoteNumericStreamData
+
+                        n_c_notes = len(ns_ctx.note_embs)
+                        ob_ns = NoteNumericStreamData(
+                            note_embs=torch.cat([ns_ctx.note_embs, ns_q.note_embs], dim=0),
+                            note_times=torch.cat([ns_ctx.note_times, ns_q.note_times], dim=0),
+                            note_days=ns_ctx.note_days + ns_q.note_days,
+                            note_lengths=ns_ctx.note_lengths + ns_q.note_lengths,
+                            mention_ctx=torch.cat([ns_ctx.mention_ctx, ns_q.mention_ctx], dim=0),
+                            mention_vals=torch.cat([ns_ctx.mention_vals, ns_q.mention_vals], dim=0),
+                            mention_note_idx=torch.cat(
+                                [ns_ctx.mention_note_idx, ns_q.mention_note_idx + n_c_notes], dim=0
+                            ),
+                        )
                 ol_b, pl_b, sc_b, _ = ob_model.forward_multimodal_from_explicit(
                     ob_Xc,
                     ob_Xq,
@@ -449,6 +487,7 @@ def run_multimodal_cohort_suite(
                     rows[q_start:q_end],
                     t_ctx=t_c,
                     y_ctx=y_c,
+                    note_stream=ob_ns,
                 )
                 mb, _ = ob_model.risk_stats(ol_b, sc_b)
                 p0_b, p1_b = mb.float().cpu().unbind(dim=1)

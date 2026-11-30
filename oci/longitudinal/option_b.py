@@ -59,6 +59,7 @@ from transformers import (
 from synthetic_data.paraphrase_bank import load_paraphrase_bank
 from synthetic_data.study_designs import DEFAULT_BANK, load_bank
 
+from oci.models.htr_number_summary import ChunkNumberSummary, HTR_NUMBER_FREQUENCIES
 from oci.tabular_pfn.model import (
     SparseTabularCausalPFN,
     TabularMemory,
@@ -122,6 +123,13 @@ from .model import (
     _predict_ridge,
     _project_sentence_maxsim,
 )
+from .note_numbers import (
+    NoteNumericStreamData,
+    NumberMentionBatch,
+    encode_cohort_notes_and_numbers,
+    fit_and_project_num_km,
+    slice_number_mention_batch,
+)
 from .training import (
     DESIGN_BANK_FILENAME,
     PARAPHRASE_BANK_FILENAME,
@@ -153,7 +161,9 @@ class OptionAFeatureConfig:
 
     Defaults to the lean ``sent_256`` structure (220-d structured summary + 256-d context-fitted
     TinyOncBERT spherical k-means sentence MaxSim = 476 columns), which outperformed wider
-    collinear feature tables zero-shot on full-LLM cohorts.
+    collinear feature tables zero-shot on full-LLM cohorts. Option B v8 extends this with
+    study-adaptive ``[MASK]``-anchored continuous numeric columns (``num_km_k``) and balanced
+    multi-note clause extraction (``use_balanced_sentences``).
     """
 
     include_nadir_peak: bool = False
@@ -161,6 +171,10 @@ class OptionAFeatureConfig:
     sent_km_k: int = 256
     include_latest_sent_km: bool = False
     lex_svd_dim: int = 0
+    num_km_k: int = 0
+    num_km_tau: float = 0.70
+    use_balanced_sentences: bool = False
+    max_sentences: int = 320
     sent_batch_size: int = 256
     sent_max_length: int = 96
 
@@ -186,6 +200,36 @@ OPTION_A_PRESETS: dict[str, OptionAFeatureConfig] = {
         sent_km_k=256,
         include_latest_sent_km=False,
         lex_svd_dim=128,
+    ),
+    "sent_256_num_128": OptionAFeatureConfig(
+        include_nadir_peak=False,
+        icd_svd_dim=0,
+        sent_km_k=256,
+        include_latest_sent_km=False,
+        lex_svd_dim=0,
+        num_km_k=128,
+        num_km_tau=0.70,
+        use_balanced_sentences=True,
+    ),
+    "sent_256_num_128_lex_64": OptionAFeatureConfig(
+        include_nadir_peak=False,
+        icd_svd_dim=0,
+        sent_km_k=256,
+        include_latest_sent_km=False,
+        lex_svd_dim=64,
+        num_km_k=128,
+        num_km_tau=0.70,
+        use_balanced_sentences=True,
+    ),
+    "sent_256_num_128_lex_128": OptionAFeatureConfig(
+        include_nadir_peak=False,
+        icd_svd_dim=0,
+        sent_km_k=256,
+        include_latest_sent_km=False,
+        lex_svd_dim=128,
+        num_km_k=128,
+        num_km_tau=0.70,
+        use_balanced_sentences=True,
     ),
     "option_a_temp128": OptionAFeatureConfig(
         include_nadir_peak=True,
@@ -387,6 +431,9 @@ class PrecomputedCohortFeatures:
     lex_raw: torch.Tensor | None  # (N, LEX_BUCKETS) float32
     sb_all: SentenceBatch | None
     sb_latest: SentenceBatch | None
+    nb: NumberMentionBatch | None = None
+    note_stream: NoteNumericStreamData | None = None
+    x_note_meta: torch.Tensor | None = None  # optional (N, 16) timeline meta for notes-only mode
 
 
 @torch.no_grad()
@@ -401,6 +448,11 @@ def precompute_cohort_raw_features(
     need_lex: bool = True,
     need_sent: bool = True,
     need_latest_sent: bool = True,
+    need_num: bool = False,
+    need_note_stream: bool = False,
+    need_note_meta: bool = False,
+    balanced_sentences: bool = False,
+    max_sentences: int = 320,
     sent_batch_size: int = 256,
     sent_max_length: int = 96,
 ) -> PrecomputedCohortFeatures:
@@ -432,8 +484,40 @@ def precompute_cohort_raw_features(
         if need_lex
         else None
     )
+    x_note_meta = None
+    if need_note_meta:
+        from .mmai_v23 import extract_note_timeline_features
+
+        x_note_meta = torch.from_numpy(
+            np.asarray(
+                [extract_note_timeline_features(r.get("notes") or ()) for r in rows],
+                dtype=np.float32,
+            )
+        ).to(dev)
+
     sb_all = sb_latest = None
-    if need_sent:
+    nb = None
+    note_stream = None
+    if need_num or need_note_stream or balanced_sentences:
+        if backbone is None or tokenizer is None:
+            raise ValueError(
+                "backbone and tokenizer are required when need_num/need_note_stream/balanced_sentences=True"
+            )
+        sb_all, sb_latest, nb, note_stream = encode_cohort_notes_and_numbers(
+            rows,
+            backbone,
+            tokenizer,
+            dev,
+            need_sent=need_sent,
+            need_latest_sent=need_sent and need_latest_sent,
+            need_num=need_num,
+            need_note_stream=need_note_stream,
+            balanced_sentences=balanced_sentences,
+            max_sentences=max_sentences,
+            batch_size=sent_batch_size,
+            max_length=sent_max_length,
+        )
+    elif need_sent:
         if backbone is None or tokenizer is None:
             raise ValueError("backbone and tokenizer are required when need_sent=True")
         sb_all, sb_latest = encode_cohort_sentences(
@@ -452,6 +536,9 @@ def precompute_cohort_raw_features(
         lex_raw=lex_raw,
         sb_all=sb_all,
         sb_latest=sb_latest,
+        nb=nb,
+        note_stream=note_stream,
+        x_note_meta=x_note_meta,
     )
 
 
@@ -463,30 +550,37 @@ def assemble_option_a_features_from_precomputed(
     q_start: int,
     q_end: int,
     cfg: OptionAFeatureConfig,
+    *,
+    include_struct: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, list[str]]:
     """Assemble strictly context-fitted explicit multimodal features ``(X_ctx, X_q, names)``."""
-    ctx_parts: list[torch.Tensor] = [pre.x_struct[ctx_start:ctx_end]]
-    q_parts: list[torch.Tensor] = [pre.x_struct[q_start:q_end]]
-    names: list[str] = [f"struct_{i}" for i in range(pre.x_struct.shape[1])]
+    ctx_parts: list[torch.Tensor] = []
+    q_parts: list[torch.Tensor] = []
+    names: list[str] = []
 
-    if cfg.include_nadir_peak:
-        if pre.x_nadir_peak is None:
-            raise ValueError("PrecomputedCohortFeatures missing x_nadir_peak")
-        ctx_parts.append(pre.x_nadir_peak[ctx_start:ctx_end])
-        q_parts.append(pre.x_nadir_peak[q_start:q_end])
-        names.extend(_nadir_peak_feature_names())
+    if include_struct:
+        ctx_parts.append(pre.x_struct[ctx_start:ctx_end])
+        q_parts.append(pre.x_struct[q_start:q_end])
+        names.extend(f"struct_{i}" for i in range(pre.x_struct.shape[1]))
 
-    if cfg.icd_svd_dim > 0:
-        if pre.code_raw is None:
-            raise ValueError("PrecomputedCohortFeatures missing code_raw")
-        c_raw = pre.code_raw[ctx_start:ctx_end]
-        q_raw = pre.code_raw[q_start:q_end]
-        mu, basis, rms = _fit_lexical_basis(c_raw, cfg.icd_svd_dim)
-        z_c = ((c_raw - mu) @ basis) / rms
-        z_q = ((q_raw - mu) @ basis) / rms
-        ctx_parts.append(z_c)
-        q_parts.append(z_q)
-        names.extend(f"icd_svd_{i}" for i in range(z_c.shape[1]))
+        if cfg.include_nadir_peak:
+            if pre.x_nadir_peak is None:
+                raise ValueError("PrecomputedCohortFeatures missing x_nadir_peak")
+            ctx_parts.append(pre.x_nadir_peak[ctx_start:ctx_end])
+            q_parts.append(pre.x_nadir_peak[q_start:q_end])
+            names.extend(_nadir_peak_feature_names())
+
+        if cfg.icd_svd_dim > 0:
+            if pre.code_raw is None:
+                raise ValueError("PrecomputedCohortFeatures missing code_raw")
+            c_raw = pre.code_raw[ctx_start:ctx_end]
+            q_raw = pre.code_raw[q_start:q_end]
+            mu, basis, rms = _fit_lexical_basis(c_raw, cfg.icd_svd_dim)
+            z_c = ((c_raw - mu) @ basis) / rms
+            z_q = ((q_raw - mu) @ basis) / rms
+            ctx_parts.append(z_c)
+            q_parts.append(z_q)
+            names.extend(f"icd_svd_{i}" for i in range(z_c.shape[1]))
 
     if cfg.sent_km_k > 0:
         if pre.sb_all is None:
@@ -511,6 +605,16 @@ def assemble_option_a_features_from_precomputed(
                 q_parts.append(sl_q)
                 names.extend(f"sent_latest_km_{i}" for i in range(sl_c.shape[1]))
 
+    if cfg.num_km_k > 0:
+        if pre.nb is None:
+            raise ValueError("PrecomputedCohortFeatures missing nb (NumberMentionBatch)")
+        ctx_nb = slice_number_mention_batch(pre.nb, ctx_start, ctx_end)
+        q_nb = slice_number_mention_batch(pre.nb, q_start, q_end)
+        n_c, n_q = fit_and_project_num_km(ctx_nb, q_nb, cfg.num_km_k, tau=cfg.num_km_tau)
+        ctx_parts.append(n_c)
+        q_parts.append(n_q)
+        names.extend(f"num_km_{i}" for i in range(n_c.shape[1]))
+
     if cfg.lex_svd_dim > 0:
         if pre.lex_raw is None:
             raise ValueError("PrecomputedCohortFeatures missing lex_raw")
@@ -523,9 +627,61 @@ def assemble_option_a_features_from_precomputed(
         q_parts.append(z_q)
         names.extend(f"lex_svd_{i}" for i in range(z_c.shape[1]))
 
+    if (not include_struct) and pre.x_note_meta is not None:
+        ctx_parts.append(pre.x_note_meta[ctx_start:ctx_end])
+        q_parts.append(pre.x_note_meta[q_start:q_end])
+        names.extend(f"note_meta_{i}" for i in range(pre.x_note_meta.shape[1]))
+
+    if not ctx_parts:
+        dev = pre.x_struct.device
+        return (
+            torch.empty((ctx_end - ctx_start, 0), device=dev, dtype=torch.float32),
+            torch.empty((q_end - q_start, 0), device=dev, dtype=torch.float32),
+            names,
+        )
     X_ctx = torch.cat(ctx_parts, dim=1)
     X_q = torch.cat(q_parts, dim=1)
     return X_ctx, X_q, names
+
+
+@torch.no_grad()
+def extract_option_a_features_and_stream(
+    context_rows: list[dict],
+    query_rows: list[dict],
+    backbone,
+    tokenizer,
+    device: str | torch.device,
+    cfg: OptionAFeatureConfig = OptionAFeatureConfig(),
+    *,
+    need_note_stream: bool = False,
+    include_struct: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, list[str], NoteNumericStreamData | None]:
+    """Extract strictly context-fitted explicit features plus optional ``NoteNumericStreamData``."""
+    all_rows = list(context_rows) + list(query_rows)
+    n_ctx = len(context_rows)
+    n_tot = len(all_rows)
+    pre = precompute_cohort_raw_features(
+        all_rows,
+        device,
+        backbone=backbone,
+        tokenizer=tokenizer,
+        need_nadir_peak=include_struct and cfg.include_nadir_peak,
+        need_icd=include_struct and cfg.icd_svd_dim > 0,
+        need_lex=cfg.lex_svd_dim > 0,
+        need_sent=cfg.sent_km_k > 0,
+        need_latest_sent=cfg.sent_km_k > 0 and cfg.include_latest_sent_km,
+        need_num=cfg.num_km_k > 0,
+        need_note_stream=need_note_stream,
+        need_note_meta=not include_struct,
+        balanced_sentences=cfg.use_balanced_sentences,
+        max_sentences=cfg.max_sentences,
+        sent_batch_size=cfg.sent_batch_size,
+        sent_max_length=cfg.sent_max_length,
+    )
+    X_ctx, X_q, names = assemble_option_a_features_from_precomputed(
+        pre, 0, n_ctx, n_ctx, n_tot, cfg, include_struct=include_struct
+    )
+    return X_ctx, X_q, names, pre.note_stream
 
 
 @torch.no_grad()
@@ -538,23 +694,17 @@ def extract_option_a_features(
     cfg: OptionAFeatureConfig = OptionAFeatureConfig(),
 ) -> tuple[torch.Tensor, torch.Tensor, list[str]]:
     """Extract strictly context-fitted explicit multimodal features for ``(context_rows, query_rows)``."""
-    all_rows = list(context_rows) + list(query_rows)
-    n_ctx = len(context_rows)
-    n_tot = len(all_rows)
-    pre = precompute_cohort_raw_features(
-        all_rows,
+    X_ctx, X_q, names, _ = extract_option_a_features_and_stream(
+        context_rows,
+        query_rows,
+        backbone,
+        tokenizer,
         device,
-        backbone=backbone,
-        tokenizer=tokenizer,
-        need_nadir_peak=cfg.include_nadir_peak,
-        need_icd=cfg.icd_svd_dim > 0,
-        need_lex=cfg.lex_svd_dim > 0,
-        need_sent=cfg.sent_km_k > 0,
-        need_latest_sent=cfg.sent_km_k > 0 and cfg.include_latest_sent_km,
-        sent_batch_size=cfg.sent_batch_size,
-        sent_max_length=cfg.sent_max_length,
+        cfg,
+        need_note_stream=False,
+        include_struct=True,
     )
-    return assemble_option_a_features_from_precomputed(pre, 0, n_ctx, n_ctx, n_tot, cfg)
+    return X_ctx, X_q, names
 
 
 # ==============================================================================
@@ -570,6 +720,10 @@ class OptionBConfig:
     event_heads: int = 4
     temporal_chunk_size: int = 1024
     always_screen_learned_cols: bool = True
+    enable_note_numeric_stream: bool = False
+    note_hidden_dim: int = 384
+    note_numeric_queries: int = 8
+    note_numeric_frequencies: int = HTR_NUMBER_FREQUENCIES
 
     def __post_init__(self):
         if self.learned_temporal_dim < 0:
@@ -579,19 +733,26 @@ class OptionBConfig:
                 raise ValueError("Invalid StructuredTemporalEncoder dimensions")
             if self.event_width % self.event_heads != 0:
                 raise ValueError("event_width must be divisible by event_heads")
+            if self.enable_note_numeric_stream and min(
+                self.note_hidden_dim, self.note_numeric_queries, self.note_numeric_frequencies
+            ) < 1:
+                raise ValueError("Invalid note numeric stream dimensions")
 
 
 class StructuredTemporalEncoder(nn.Module):
-    """Lightweight trainable cross-modal encoder over structured longitudinal event streams.
+    """Lightweight trainable cross-modal encoder over longitudinal structured & note-numeric streams.
 
-    Encodes timestamped ``labs``, ``vitals``, ``encounters``, and ``pros`` via ``EventTransformer``
-    + ``CrossModalTimeline`` and projects to ``learned_temporal_dim`` strictly finite columns that
+    Encodes timestamped ``labs``, ``vitals``, ``encounters``, and ``pros`` (and, when
+    ``enable_note_numeric_stream=True`` in Option B v8, chronological clinical notes enriched
+    with HTR's zero-initialized ``ChunkNumberSummary``) via ``EventTransformer`` +
+    ``CrossModalTimeline``, projecting to ``learned_temporal_dim`` strictly finite columns that
     append cleanly alongside unmixed explicit Option-A columns.
     """
 
     def __init__(self, cfg: OptionBConfig):
         super().__init__()
         self.cfg = cfg
+        self.has_note_numeric = bool(cfg.enable_note_numeric_stream)
         width = cfg.event_width
         ev_cfg = SimpleNamespace(
             event_width=width,
@@ -619,9 +780,21 @@ class StructuredTemporalEncoder(nn.Module):
         self.streams = nn.ModuleDict(
             {name: EventTransformer(ev_cfg, num_queries=1) for name in STRUCTURED_STREAMS}
         )
-        self.cross_modal = CrossModalTimeline(ev_cfg, len(STRUCTURED_STREAMS))
+        n_modalities = len(STRUCTURED_STREAMS)
+        if self.has_note_numeric:
+            self.note_proj = nn.Linear(int(cfg.note_hidden_dim), width)
+            self.note_number_summary = ChunkNumberSummary(
+                hidden_dim=int(cfg.note_hidden_dim),
+                model_dim=width,
+                num_queries=int(cfg.note_numeric_queries),
+                num_frequencies=int(cfg.note_numeric_frequencies),
+            )
+            self.note_num_stream = EventTransformer(ev_cfg, num_queries=1)
+            self.note_num_summary = _SummaryProjector(3, width)
+            n_modalities += 1
+        self.cross_modal = CrossModalTimeline(ev_cfg, n_modalities)
 
-        in_dim = (len(STRUCTURED_STREAMS) + 1) * width
+        in_dim = (n_modalities + 1) * width
         self.out_proj = nn.Sequential(
             nn.LayerNorm(in_dim),
             nn.Linear(in_dim, width),
@@ -694,14 +867,24 @@ class StructuredTemporalEncoder(nn.Module):
         vec = torch.tensor([pro_stream_summary(s) for s in streams], device=device, dtype=dtype)
         return self.pro_summary(vec).unsqueeze(1)
 
-    def _encode_chunk(self, rows: list[dict]) -> torch.Tensor:
-        n_patients = len(rows)
+    def _encode_chunk(
+        self,
+        rows: list[dict] | None,
+        note_stream: NoteNumericStreamData | None = None,
+    ) -> torch.Tensor:
+        if rows is not None:
+            n_patients = len(rows)
+        elif note_stream is not None:
+            n_patients = note_stream.num_patients
+        else:
+            return self.labs.weight.new_empty((0, self.cfg.learned_temporal_dim), dtype=torch.float32)
+
         stream_summaries = []
         per_patient_tokens: list[list[torch.Tensor]] = [[] for _ in range(n_patients)]
         per_patient_days: list[list[float]] = [[] for _ in range(n_patients)]
 
         for modality_idx, (name, encoder) in enumerate(self.streams.items()):
-            streams = [row.get(name) or [] for row in rows]
+            streams = [row.get(name) or [] for row in rows] if rows is not None else [[] for _ in range(n_patients)]
             lengths = [len(s) for s in streams]
             times = [t for stream in streams for t in event_times(stream)]
             flat_events = [event for stream in streams for event in stream]
@@ -721,6 +904,61 @@ class StructuredTemporalEncoder(nn.Module):
                         per_patient_tokens[p_idx].append(chunk)
                         per_patient_days[p_idx].extend(float(e["day_from_index"]) for e in stream)
 
+        if self.has_note_numeric:
+            device = self.labs.weight.device
+            dtype = self.labs.weight.dtype
+            ns = (
+                note_stream
+                if note_stream is not None
+                else NoteNumericStreamData.empty(n_patients, int(self.cfg.note_hidden_dim), device)
+            )
+            total_notes = int(len(ns.note_embs))
+            if total_notes > 0:
+                note_h = self.note_proj(ns.note_embs.to(device=device, dtype=dtype))
+                num_delta = self.note_number_summary(
+                    ns.mention_ctx.to(device=device),
+                    ns.mention_vals.to(device=device),
+                    ns.mention_note_idx.to("cpu", dtype=torch.long),
+                    total_notes,
+                ).to(dtype=dtype)
+                note_vals = note_h + num_delta
+                note_times_list = ns.note_times.detach().cpu().tolist()
+            else:
+                note_vals = self.labs.weight.new_empty(0, self.cfg.event_width)
+                note_times_list = []
+
+            note_encoded = self.note_num_stream(note_vals, note_times_list, ns.note_lengths)
+
+            # 3-d trajectory residual: [log1p(n_notes), log1p(n_numeric_mentions), recency]
+            if total_notes > 0 and len(ns.mention_note_idx) > 0:
+                m_per_note = torch.bincount(
+                    ns.mention_note_idx.to("cpu", dtype=torch.long), minlength=total_notes
+                ).tolist()
+            else:
+                m_per_note = [0] * total_notes
+            sum_rows = []
+            cursor = 0
+            for n_len, d_list in zip(ns.note_lengths, ns.note_days, strict=True):
+                n_m = sum(m_per_note[cursor : cursor + n_len]) if n_len > 0 else 0
+                cursor += n_len
+                recency = math.log1p(max(0.0, -float(d_list[-1]))) if d_list else 0.0
+                sum_rows.append([math.log1p(n_len), math.log1p(n_m), recency])
+            note_traj = self.note_num_summary(
+                torch.tensor(sum_rows, device=device, dtype=dtype)
+            ).unsqueeze(1)
+            stream_summaries.append(note_encoded + note_traj)
+
+            if total_notes > 0:
+                mod_vec = self.cross_modal.modality.weight[len(STRUCTURED_STREAMS)]
+                time_vec = self.cross_modal.clock(ns.note_times.to(device=device, dtype=dtype))
+                aligned_n = note_vals + time_vec + mod_vec
+                for p_idx, (chunk, d_list) in enumerate(
+                    zip(aligned_n.split(ns.note_lengths), ns.note_days, strict=True)
+                ):
+                    if d_list:
+                        per_patient_tokens[p_idx].append(chunk)
+                        per_patient_days[p_idx].extend(float(d) for d in d_list)
+
         fused_inputs = [
             (
                 torch.cat(chunks, dim=0)
@@ -731,64 +969,95 @@ class StructuredTemporalEncoder(nn.Module):
             for chunks, days in zip(per_patient_tokens, per_patient_days, strict=True)
         ]
         fused = self.cross_modal(fused_inputs)  # (N, 1, D)
-        slots = torch.cat([*stream_summaries, fused], dim=1)  # (N, 5, D)
+        slots = torch.cat([*stream_summaries, fused], dim=1)  # (N, M+1, D)
         return self.out_proj(slots.reshape(n_patients, -1)).float()
 
-    def forward(self, rows: list[dict]) -> torch.Tensor:
-        if not rows:
+    def forward(
+        self,
+        rows: list[dict] | None,
+        note_stream: NoteNumericStreamData | None = None,
+    ) -> torch.Tensor:
+        n_patients = (
+            len(rows)
+            if rows is not None
+            else (note_stream.num_patients if note_stream is not None else 0)
+        )
+        if n_patients == 0:
             return self.labs.weight.new_empty((0, self.cfg.learned_temporal_dim), dtype=torch.float32)
         chunk = self.cfg.temporal_chunk_size
-        if len(rows) <= chunk:
-            return self._encode_chunk(rows)
+        if n_patients <= chunk:
+            return self._encode_chunk(rows, note_stream)
         outputs = []
-        for start in range(0, len(rows), chunk):
-            sub = rows[start : start + chunk]
+        for start in range(0, n_patients, chunk):
+            end = min(n_patients, start + chunk)
+            sub_rows = rows[start:end] if rows is not None else None
+            sub_ns = note_stream.slice_patients(start, end) if note_stream is not None else None
             if self.training and torch.is_grad_enabled():
                 # Dummy requires_grad tensor satisfies PyTorch checkpoint when inputs are Python dicts.
                 dummy = self.labs.weight.new_zeros(1, requires_grad=True)
                 out = checkpoint(
-                    lambda _d, _sub=sub: self._encode_chunk(_sub),
+                    lambda _d, _sr=sub_rows, _sn=sub_ns: self._encode_chunk(_sr, _sn),
                     dummy,
                     use_reentrant=False,
                 )
             else:
-                out = self._encode_chunk(sub)
+                out = self._encode_chunk(sub_rows, sub_ns)
             outputs.append(out)
         return torch.cat(outputs, dim=0)
 
     def load_from_longitudinal_checkpoint(self, run_dir_or_ckpt: str | Path) -> dict:
-        """Warm-start structured stream encoders cleanly from a ``CausalStudyModel`` checkpoint."""
+        """Warm-start structured stream encoders from a ``CausalStudyModel`` or Option B checkpoint."""
         path = Path(run_dir_or_ckpt)
         if path.is_dir():
             best = path / "best_checkpoint.pt"
             path = best if best.is_file() else (path / "checkpoint.pt")
         saved = torch.load(path, map_location="cpu", weights_only=False)
-        src = saved.get("weights", saved)
+        is_option_b_src = isinstance(saved, dict) and isinstance(saved.get("temporal_weights"), dict)
+        src = saved["temporal_weights"] if is_option_b_src else saved.get("weights", saved)
+        prefix = "" if is_option_b_src else "patient."
         dst = self.state_dict()
         loaded = 0
         skipped = 0
         mismatched: list[str] = []
+        optional_prefixes = (
+            "out_proj.",
+            "note_proj.",
+            "note_number_summary.",
+            "note_num_stream.",
+            "note_num_summary.",
+        )
 
         for k, v in dst.items():
-            src_key = f"patient.{k}"
-            if src_key in src and tuple(src[src_key].shape) == tuple(v.shape):
-                dst[k] = src[src_key].to(dtype=v.dtype).clone()
-                loaded += 1
-            elif k == "cross_modal.modality.weight":
-                # CausalStudyModel cross_modal has modality 0 = notes, 1..4 = labs/vitals/encounters/pros
-                if (
-                    src_key in src
-                    and src[src_key].shape[0] == v.shape[0] + 1
-                    and src[src_key].shape[1] == v.shape[1]
-                ):
-                    dst[k] = src[src_key][1:].to(dtype=v.dtype).clone()
+            src_key = f"{prefix}{k}"
+            if k == "cross_modal.modality.weight" and src_key in src:
+                sw = src[src_key]
+                if sw.shape[1] != v.shape[1]:
+                    skipped += 1
+                    mismatched.append(k)
+                elif not is_option_b_src and sw.shape[0] == len(STRUCTURED_STREAMS) + 1:
+                    # CausalStudyModel cross_modal has modality 0 = notes, 1..4 = labs/vitals/encounters/pros
+                    new_w = v.clone()
+                    new_w[: len(STRUCTURED_STREAMS)] = sw[1:].to(dtype=v.dtype)
+                    dst[k] = new_w
+                    loaded += 1
+                elif is_option_b_src and sw.shape[0] == v.shape[0]:
+                    dst[k] = sw.to(dtype=v.dtype).clone()
+                    loaded += 1
+                elif is_option_b_src and sw.shape[0] == len(STRUCTURED_STREAMS) and v.shape[0] == len(STRUCTURED_STREAMS) + 1:
+                    # Warm-starting v8 (5 modalities) from v6/v7 (4 structured modalities)
+                    new_w = v.clone()
+                    new_w[: len(STRUCTURED_STREAMS)] = sw.to(dtype=v.dtype)
+                    dst[k] = new_w
                     loaded += 1
                 else:
                     skipped += 1
                     mismatched.append(k)
+            elif src_key in src and tuple(src[src_key].shape) == tuple(v.shape):
+                dst[k] = src[src_key].to(dtype=v.dtype).clone()
+                loaded += 1
             else:
                 skipped += 1
-                if not k.startswith("out_proj."):
+                if not k.startswith(optional_prefixes):
                     mismatched.append(k)
 
         if mismatched:
@@ -799,6 +1068,7 @@ class StructuredTemporalEncoder(nn.Module):
         self.load_state_dict(dst, strict=True)
         return {
             "source": str(path),
+            "source_kind": "option_b" if is_option_b_src else "longitudinal",
             "source_step": int(saved.get("step", -1)) if isinstance(saved, dict) else -1,
             "loaded_tensors": loaded,
             "skipped_tensors": skipped,
@@ -924,6 +1194,10 @@ class MultimodalTabularPFN(nn.Module):
         self.backbone = backbone
         self.tokenizer = tokenizer
         self.backbone_path = backbone_path
+        if option_b_cfg.enable_note_numeric_stream and hasattr(backbone, "config"):
+            bh = int(backbone.config.hidden_size)
+            if bh != int(option_b_cfg.note_hidden_dim):
+                option_b_cfg = replace(option_b_cfg, note_hidden_dim=bh)
         self.option_b_cfg = option_b_cfg
         self.feature_cfg = feature_cfg
         self.tabular_head = tabular_head
@@ -1663,6 +1937,7 @@ class MultimodalTabularPFN(nn.Module):
         *,
         t_ctx: torch.Tensor | None = None,
         y_ctx: torch.Tensor | None = None,
+        note_stream: NoteNumericStreamData | None = None,
         precision: str = "auto",
     ):
         """Run Option B given precomputed explicit Option-A features (fast for multi-preset eval)."""
@@ -1674,10 +1949,55 @@ class MultimodalTabularPFN(nn.Module):
 
         all_rows = list(context_rows) + list(query_rows)
         n_ctx = len(context_rows)
+        ns = note_stream
+        if self.temporal_encoder.has_note_numeric and ns is None:
+            _, _, _, ns = encode_cohort_notes_and_numbers(
+                all_rows,
+                self.backbone,
+                self.tokenizer,
+                device,
+                need_sent=False,
+                need_latest_sent=False,
+                need_num=False,
+                need_note_stream=True,
+                balanced_sentences=self.feature_cfg.use_balanced_sentences,
+                max_sentences=self.feature_cfg.max_sentences,
+                batch_size=self.feature_cfg.sent_batch_size,
+                max_length=self.feature_cfg.sent_max_length,
+            )
         with _autocast(device, precision):
-            Z_all = self.temporal_encoder(all_rows)
+            Z_all = self.temporal_encoder(all_rows, note_stream=ns)
         Z_ctx = Z_all[:n_ctx]
         Z_q = Z_all[n_ctx:]
+        return self._condition_and_query_hybrid(X_exp_ctx, Z_ctx, t_ctx, y_ctx, X_exp_q, Z_q)
+
+    def forward_notes_only_from_explicit(
+        self,
+        X_exp_ctx: torch.Tensor,
+        X_exp_q: torch.Tensor,
+        note_stream_ctx: NoteNumericStreamData | None,
+        note_stream_q: NoteNumericStreamData | None,
+        t_ctx: torch.Tensor,
+        y_ctx: torch.Tensor,
+        *,
+        precision: str = "auto",
+    ):
+        """Run end-to-end notes-only Option B (v8) with ``NoteNumberTemporalEncoder`` + Tabular head.
+
+        Used by both cached ``mmai/v23`` episodes and raw-notes-only cohorts (zero structured streams).
+        Falls back cleanly to ``self.tabular_head`` for v6/v7 checkpoints without a note-numeric stream.
+        """
+        device = self.centers.device
+        if (
+            self.temporal_encoder is None
+            or not self.temporal_encoder.has_note_numeric
+            or note_stream_ctx is None
+            or note_stream_q is None
+        ):
+            return self.tabular_head(X_exp_ctx, t_ctx, y_ctx, X_exp_q)
+        with _autocast(device, precision):
+            Z_ctx = self.temporal_encoder(None, note_stream=note_stream_ctx)
+            Z_q = self.temporal_encoder(None, note_stream=note_stream_q)
         return self._condition_and_query_hybrid(X_exp_ctx, Z_ctx, t_ctx, y_ctx, X_exp_q, Z_q)
 
     def forward(
@@ -1685,20 +2005,40 @@ class MultimodalTabularPFN(nn.Module):
         context_rows: list[dict],
         query_rows: list[dict],
         *,
+        notes_only: bool = False,
         precision: str = "auto",
     ):
-        """End-to-end longitudinal multimodal forward pass (frozen TinyOncBERT + temporal + Tabular PFN)."""
+        """End-to-end longitudinal multimodal (or notes-only) forward pass."""
         device = self.centers.device
-        X_exp_ctx, X_exp_q, _ = extract_option_a_features(
+        need_ns = bool(
+            self.temporal_encoder is not None and self.temporal_encoder.has_note_numeric
+        )
+        X_exp_ctx, X_exp_q, _, note_stream = extract_option_a_features_and_stream(
             context_rows,
             query_rows,
             self.backbone,
             self.tokenizer,
             device,
             self.feature_cfg,
+            need_note_stream=need_ns,
+            include_struct=not notes_only,
         )
+        if notes_only:
+            t_ctx, y_ctx = binary_observations(context_rows, device)
+            n_ctx = len(context_rows)
+            n_tot = n_ctx + len(query_rows)
+            ns_ctx = note_stream.slice_patients(0, n_ctx) if note_stream is not None else None
+            ns_q = note_stream.slice_patients(n_ctx, n_tot) if note_stream is not None else None
+            return self.forward_notes_only_from_explicit(
+                X_exp_ctx, X_exp_q, ns_ctx, ns_q, t_ctx, y_ctx, precision=precision
+            )
         return self.forward_multimodal_from_explicit(
-            X_exp_ctx, X_exp_q, context_rows, query_rows, precision=precision
+            X_exp_ctx,
+            X_exp_q,
+            context_rows,
+            query_rows,
+            note_stream=note_stream,
+            precision=precision,
         )
 
 
@@ -2049,11 +2389,13 @@ def train_option_b(
     v23_query_size: int = 128,
     v23_notes_only_prob: float = 0.55,
     v23_within_cancer_prob: float = 0.65,
+    v23_numeric_factor_boost: float = 0.50,
     option_b_cfg: OptionBConfig = OptionBConfig(),
     feature_cfg: OptionAFeatureConfig = OptionAFeatureConfig(),
     steps: int = 1200,
     grad_accum_steps: int = 8,
     multimodal_prob: float = 0.5,
+    multimodal_notes_only_prob: float = 0.0,
     min_context_size: int = 100,
     context_size: int = 5000,
     query_size: int = 64,
@@ -2159,12 +2501,14 @@ def train_option_b(
             "steps": steps,
             "grad_accum_steps": grad_accum_steps,
             "multimodal_prob": multimodal_prob,
+            "multimodal_notes_only_prob": multimodal_notes_only_prob,
             "v23_cache_dir": str(v23_cache_dir) if v23_cache_dir is not None else None,
             "v23_prob": float(v23_prob) if v23_cache_dir is not None else 0.0,
             "v23_train_split": v23_train_split if v23_cache_dir is not None else None,
             "v23_eval_split": v23_eval_split if v23_cache_dir is not None else None,
             "v23_notes_only_prob": v23_notes_only_prob if v23_cache_dir is not None else None,
             "v23_within_cancer_prob": v23_within_cancer_prob if v23_cache_dir is not None else None,
+            "v23_numeric_factor_boost": v23_numeric_factor_boost if v23_cache_dir is not None else None,
             "min_context_size": min_context_size,
             "context_size": context_size,
             "query_size": query_size,
@@ -2195,6 +2539,12 @@ def train_option_b(
     v23_val_store = None
     evaluate_on_v23_fn = None
     v23_sent_km_k = model.feature_cfg.sent_km_k if model.feature_cfg.sent_km_k > 0 else 256
+    v23_num_km_k = int(model.feature_cfg.num_km_k)
+    v23_num_km_tau = float(model.feature_cfg.num_km_tau)
+    v23_lex_svd_dim = int(model.feature_cfg.lex_svd_dim)
+    v23_use_note_stream = bool(
+        model.temporal_encoder is not None and model.temporal_encoder.has_note_numeric
+    )
     if v23_cache_dir is not None:
         from .mmai_v23 import MMAIv23EpisodeStore, evaluate_on_v23 as _eval_v23
 
@@ -2207,7 +2557,9 @@ def train_option_b(
                 f"{v23_train_store.num_patients:,} patients, "
                 f"cutoff={v23_train_store.manifest.get('tinyoncbert_notes_cutoff', 0):,}, "
                 f"disjoint_train_only={v23_train_store.manifest.get('disjoint_train_only')}, "
-                f"sent_km_k={v23_sent_km_k})",
+                f"sent_km_k={v23_sent_km_k}, num_km_k={v23_num_km_k if v23_train_store.has_num_cache else 0}, "
+                f"lex_svd_dim={v23_lex_svd_dim if v23_train_store.has_lex_cache else 0}, "
+                f"note_stream={v23_use_note_stream and v23_train_store.has_note_stream_cache})",
                 file=sys.stderr,
                 flush=True,
             )
@@ -2296,13 +2648,20 @@ def train_option_b(
             _release_host_memory()
         v23_ev = None
         if v23_val_store is not None and evaluate_on_v23_fn is not None and v23_eval_studies > 0:
+            v23_eval_target = (
+                model if (v23_use_note_stream and v23_val_store.has_note_stream_cache) else model.tabular_head
+            )
             v23_ev = evaluate_on_v23_fn(
-                model.tabular_head,
+                v23_eval_target,
                 v23_val_store,
                 studies=v23_eval_studies,
                 context_size=v23_eval_context,
                 query_size=v23_query_size,
                 sent_km_k=v23_sent_km_k,
+                num_km_k=v23_num_km_k if v23_val_store.has_num_cache else 0,
+                num_km_tau=v23_num_km_tau,
+                lex_svd_dim=v23_lex_svd_dim if v23_val_store.has_lex_cache else 0,
+                numeric_factor_boost=v23_numeric_factor_boost,
                 seed=777_001,
                 notes_only_prob=v23_notes_only_prob,
                 prior=prior,
@@ -2467,20 +2826,37 @@ def train_option_b(
                     ep_rng = np.random.default_rng([seed, step, micro_idx, 7919])
                     n_ctx_ep = _sample_log_uniform_int(ep_rng, v23_min_context, v23_max_context)
                     v23_seed = 2 * (seed * 100_000 + step * 100 + micro_idx + 1)
+                    want_ns = bool(v23_use_note_stream and v23_train_store.has_note_stream_cache)
                     ep = v23_train_store.sample_episode(
                         v23_seed,
                         n_ctx_ep,
                         v23_query_size,
                         dev,
                         sent_km_k=v23_sent_km_k,
+                        num_km_k=v23_num_km_k if v23_train_store.has_num_cache else 0,
+                        num_km_tau=v23_num_km_tau,
+                        lex_svd_dim=v23_lex_svd_dim if v23_train_store.has_lex_cache else 0,
+                        include_note_stream=want_ns,
                         within_cancer_prob=v23_within_cancer_prob,
                         notes_only_prob=v23_notes_only_prob,
+                        numeric_factor_boost=v23_numeric_factor_boost,
                         prior=prior,
                     )
                     oracle = torch.stack([ep["true_y0_q"], ep["true_y1_q"]], dim=1)
-                    ol, pl, sc, _ = model.forward_tabular(
-                        ep["X_ctx"], ep["t_ctx"], ep["y_ctx"], ep["X_q"]
-                    )
+                    if want_ns and ep.get("note_stream_ctx") is not None:
+                        ol, pl, sc, _ = model.forward_notes_only_from_explicit(
+                            ep["X_ctx"],
+                            ep["X_q"],
+                            ep["note_stream_ctx"],
+                            ep["note_stream_q"],
+                            ep["t_ctx"],
+                            ep["y_ctx"],
+                            precision=precision,
+                        )
+                    else:
+                        ol, pl, sc, _ = model.forward_tabular(
+                            ep["X_ctx"], ep["t_ctx"], ep["y_ctx"], ep["X_q"]
+                        )
                     ep_loss, parts = model.tabular_head.loss_components(
                         ol, pl, sc, oracle, ep["true_prop_q"], true_roles=None
                     )
@@ -2512,7 +2888,13 @@ def train_option_b(
                         device=dev,
                         dtype=torch.float32,
                     )
-                    ol, pl, sc, _ = model(ctx_rows, q_rows, precision=precision)
+                    mm_notes_only = False
+                    if multimodal_notes_only_prob > 0.0:
+                        drop_rng = np.random.default_rng([seed, step, micro_idx, 104729])
+                        mm_notes_only = bool(drop_rng.random() < multimodal_notes_only_prob)
+                    ol, pl, sc, _ = model(
+                        ctx_rows, q_rows, notes_only=mm_notes_only, precision=precision
+                    )
                     ep_loss, parts = model.tabular_head.loss_components(
                         ol, pl, sc, oracle, true_prop, true_roles=None
                     )
@@ -2680,16 +3062,22 @@ def _build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--v23-query-size", type=int, default=128)
     tr.add_argument("--v23-notes-only-prob", type=float, default=0.55)
     tr.add_argument("--v23-within-cancer-prob", type=float, default=0.65)
+    tr.add_argument("--v23-numeric-factor-boost", type=float, default=0.50)
     tr.add_argument("--learned-temporal-dim", type=int, default=24)
     tr.add_argument("--event-width", type=int, default=128)
     tr.add_argument("--event-layers", type=int, default=2)
     tr.add_argument("--event-heads", type=int, default=4)
     tr.add_argument("--temporal-chunk-size", type=int, default=1024)
     tr.add_argument("--no-always-screen-learned", action="store_true")
+    tr.add_argument("--enable-note-numeric-stream", action="store_true")
+    tr.add_argument("--note-numeric-queries", type=int, default=8)
+    tr.add_argument("--note-numeric-frequencies", type=int, default=HTR_NUMBER_FREQUENCIES)
     tr.add_argument("--feature-preset", choices=sorted(OPTION_A_PRESETS), default="sent_256")
+    tr.add_argument("--num-km-tau", type=float, default=None)
     tr.add_argument("--steps", type=int, default=1200)
     tr.add_argument("--grad-accum-steps", type=int, default=8)
     tr.add_argument("--multimodal-prob", type=float, default=0.5)
+    tr.add_argument("--multimodal-notes-only-prob", type=float, default=0.0)
     tr.add_argument("--min-context-size", type=int, default=100)
     tr.add_argument("--context-size", type=int, default=5000)
     tr.add_argument("--query-size", type=int, default=64)
@@ -2748,8 +3136,13 @@ def main(argv: list[str] | None = None) -> None:
             event_heads=args.event_heads,
             temporal_chunk_size=args.temporal_chunk_size,
             always_screen_learned_cols=not args.no_always_screen_learned,
+            enable_note_numeric_stream=bool(args.enable_note_numeric_stream),
+            note_numeric_queries=args.note_numeric_queries,
+            note_numeric_frequencies=args.note_numeric_frequencies,
         )
         feat_cfg = OPTION_A_PRESETS[args.feature_preset]
+        if args.num_km_tau is not None:
+            feat_cfg = replace(feat_cfg, num_km_tau=float(args.num_km_tau))
         summary = train_option_b(
             run_dir=args.run_dir,
             tabular_init_dir=args.tabular_init_dir,
@@ -2768,11 +3161,13 @@ def main(argv: list[str] | None = None) -> None:
             v23_query_size=args.v23_query_size,
             v23_notes_only_prob=args.v23_notes_only_prob,
             v23_within_cancer_prob=args.v23_within_cancer_prob,
+            v23_numeric_factor_boost=args.v23_numeric_factor_boost,
             option_b_cfg=opt_b_cfg,
             feature_cfg=feat_cfg,
             steps=args.steps,
             grad_accum_steps=args.grad_accum_steps,
             multimodal_prob=args.multimodal_prob,
+            multimodal_notes_only_prob=args.multimodal_notes_only_prob,
             min_context_size=args.min_context_size,
             context_size=args.context_size,
             query_size=args.query_size,

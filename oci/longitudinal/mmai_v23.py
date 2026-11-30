@@ -60,8 +60,18 @@ from oci.tabular_pfn.prior import (
     _standardize_vec,
 )
 
-from .events import note_sentences_balanced
-from .model import _BIDIRECTIONAL_MODELS
+from .events import LEXICAL_BUCKETS, note_lexical_vector, note_sentences_balanced
+from .model import _BIDIRECTIONAL_MODELS, _fit_lexical_basis
+from .note_numbers import (
+    CLINICAL_NUMERIC_FACTOR_NAMES,
+    NoteNumericStreamData,
+    days_to_event_times,
+    encode_masked_number_templates,
+    extract_sentence_number_mentions,
+    note_clauses_with_notes,
+    parse_clinical_numeric_factors_from_notes,
+    project_cached_num_km,
+)
 
 DEFAULT_V23_ROOT = Path("/ksg/kehl_mm_data/mmai/v23/data/no_phi")
 DEFAULT_V23_NOTES_PARQUET = (
@@ -87,7 +97,7 @@ DEFAULT_TINYONCBERT_MANIFEST = (
 )
 DEFAULT_BACKBONE_PATH = Path(__file__).resolve().parents[2] / "artifacts" / "tinyoncbert_6l_384d"
 
-CACHE_FORMAT_VERSION = 1
+CACHE_FORMAT_VERSION = 2
 TIMELINE_META_DIM = 16
 V23_DGP_MODES = ("sparse_clinical", "null_hte", "epistatic_subgroup", "dense_nonlinear")
 
@@ -810,11 +820,15 @@ def fit_v23_factor_vocab(
     _add("proc_had_cytology", True)
     _add("proc_had_blood_liquid", True)
     _add("proc_had_malignant_specimen", True)
+    # Continuous note-verified clinical measurements & longitudinal deltas (29, non-binary)
+    for cname in CLINICAL_NUMERIC_FACTOR_NAMES:
+        _add(cname, False)
 
     return {
         "biomarkers": biomarkers,
         "neg_biomarkers": neg_biomarkers,
         "agents": agents,
+        "clinical_numeric_names": list(CLINICAL_NUMERIC_FACTOR_NAMES),
         "factor_names": names,
         "factor_is_binary": is_binary,
     }
@@ -826,6 +840,7 @@ def featurize_v23_patient(
     *,
     age_years: float = float("nan"),
     sex_female: float = float("nan"),
+    note_numeric_factors: np.ndarray | None = None,
 ) -> tuple[np.ndarray, int]:
     """Convert one patient's ``mmai-clinical-extraction-v4`` record into a float32 factor vector."""
     biomarkers = vocab["biomarkers"]
@@ -1146,6 +1161,12 @@ def featurize_v23_patient(
             had_malig,
         ]
     )
+    num_names = vocab.get("clinical_numeric_names") or []
+    if num_names:
+        if note_numeric_factors is not None and len(note_numeric_factors) == len(num_names):
+            vals.extend(float(x) for x in note_numeric_factors)
+        else:
+            vals.extend([float("nan")] * len(num_names))
     return np.asarray(vals, dtype=np.float32), cg_id
 
 
@@ -1205,13 +1226,33 @@ def _encode_sentence_list(
     return out
 
 
-class _SplitWriter:
-    """Streaming writer appending fp16 embeddings straight to disk for low peak host RAM."""
+def _finalize_fp16_bin_to_npy(bin_path: Path, npy_path: Path, n_rows: int, dim: int) -> None:
+    """Convert a raw streamed fp16 binary file cleanly into a memmap-friendly ``.npy`` file."""
+    mm = np.lib.format.open_memmap(npy_path, mode="w+", dtype=np.float16, shape=(n_rows, dim))
+    if n_rows > 0:
+        row_bytes = dim * 2
+        chunk_rows = 65536
+        cursor = 0
+        with bin_path.open("rb") as rfh:
+            while cursor < n_rows:
+                take = min(chunk_rows, n_rows - cursor)
+                raw = rfh.read(take * row_bytes)
+                mm[cursor : cursor + take] = np.frombuffer(raw, dtype=np.float16).reshape(take, dim)
+                cursor += take
+        mm.flush()
+    del mm
+    if bin_path.is_file():
+        bin_path.unlink()
 
-    def __init__(self, split_dir: Path, hidden_size: int):
+
+class _SplitWriter:
+    """Streaming writer appending fp16 embeddings & v8 numeric/note/lexical sidecars to disk."""
+
+    def __init__(self, split_dir: Path, hidden_size: int, *, include_v8_numeric: bool = True):
         self.split_dir = split_dir
         self.split_dir.mkdir(parents=True, exist_ok=True)
         self.hidden_size = hidden_size
+        self.include_v8_numeric = bool(include_v8_numeric)
         self.bin_path = split_dir / "_sent_embs.fp16.bin"
         self._bin_fh = self.bin_path.open("wb")
         self.offsets: list[int] = [0]
@@ -1220,6 +1261,24 @@ class _SplitWriter:
         self.factor_rows: list[np.ndarray] = []
         self.cancer_groups: list[int] = []
 
+        if self.include_v8_numeric:
+            self.num_bin_path = split_dir / "_num_embs.fp16.bin"
+            self._num_bin_fh = self.num_bin_path.open("wb")
+            self.num_offsets: list[int] = [0]
+            self.num_vals_chunks: list[np.ndarray] = []
+            self.num_pos_chunks: list[np.ndarray] = []
+            self.num_note_local_chunks: list[np.ndarray] = []
+
+            self.note_bin_path = split_dir / "_note_embs.fp16.bin"
+            self._note_bin_fh = self.note_bin_path.open("wb")
+            self.note_offsets: list[int] = [0]
+            self.note_days_chunks: list[np.ndarray] = []
+
+            self.lex_indptr: list[int] = [0]
+            self.lex_indices_chunks: list[np.ndarray] = []
+            self.lex_data_chunks: list[np.ndarray] = []
+            self.note_num_factor_rows: list[np.ndarray] = []
+
     def append_patient(
         self,
         patient_id: str,
@@ -1227,6 +1286,15 @@ class _SplitWriter:
         timeline_meta: np.ndarray,
         causal_factors: np.ndarray,
         cancer_group: int,
+        *,
+        num_embs_fp16: np.ndarray | None = None,
+        num_vals: np.ndarray | None = None,
+        num_pos: np.ndarray | None = None,
+        num_note_local: np.ndarray | None = None,
+        note_embs_fp16: np.ndarray | None = None,
+        note_days: np.ndarray | None = None,
+        lex_vec: np.ndarray | None = None,
+        note_numeric_factors: np.ndarray | None = None,
     ) -> None:
         if embs_fp16.ndim != 2 or embs_fp16.shape[1] != self.hidden_size:
             raise ValueError(f"Expected (M, {self.hidden_size}) fp16 array, got {embs_fp16.shape}")
@@ -1238,33 +1306,58 @@ class _SplitWriter:
         self.factor_rows.append(np.asarray(causal_factors, dtype=np.float32))
         self.cancer_groups.append(int(cancer_group))
 
+        if self.include_v8_numeric:
+            ne = (
+                num_embs_fp16
+                if num_embs_fp16 is not None
+                else np.empty((0, self.hidden_size), dtype=np.float16)
+            )
+            nv = num_vals if num_vals is not None else np.empty((0,), dtype=np.float32)
+            np_pos = num_pos if num_pos is not None else np.empty((0,), dtype=np.float16)
+            nnl = num_note_local if num_note_local is not None else np.empty((0,), dtype=np.int16)
+            if len(ne) > 0:
+                self._num_bin_fh.write(np.ascontiguousarray(ne, dtype=np.float16).tobytes())
+                self.num_vals_chunks.append(np.asarray(nv, dtype=np.float32))
+                self.num_pos_chunks.append(np.asarray(np_pos, dtype=np.float16))
+                self.num_note_local_chunks.append(np.asarray(nnl, dtype=np.int16))
+            self.num_offsets.append(self.num_offsets[-1] + int(len(ne)))
+
+            nte = (
+                note_embs_fp16
+                if note_embs_fp16 is not None
+                else np.empty((0, self.hidden_size), dtype=np.float16)
+            )
+            ntd = note_days if note_days is not None else np.empty((0,), dtype=np.float32)
+            if len(nte) > 0:
+                self._note_bin_fh.write(np.ascontiguousarray(nte, dtype=np.float16).tobytes())
+                self.note_days_chunks.append(np.asarray(ntd, dtype=np.float32))
+            self.note_offsets.append(self.note_offsets[-1] + int(len(nte)))
+
+            if lex_vec is not None:
+                lv = np.asarray(lex_vec, dtype=np.float32)
+                nz = np.flatnonzero(lv > 0.0)
+                if len(nz) > 0:
+                    self.lex_indices_chunks.append(nz.astype(np.int16))
+                    self.lex_data_chunks.append(lv[nz].astype(np.float16))
+                self.lex_indptr.append(self.lex_indptr[-1] + int(len(nz)))
+            else:
+                self.lex_indptr.append(self.lex_indptr[-1])
+
+            if note_numeric_factors is not None:
+                self.note_num_factor_rows.append(np.asarray(note_numeric_factors, dtype=np.float32))
+            else:
+                self.note_num_factor_rows.append(
+                    np.full(len(CLINICAL_NUMERIC_FACTOR_NAMES), np.nan, dtype=np.float32)
+                )
+
     def finalize(self) -> dict[str, Any]:
         self._bin_fh.close()
         total_sents = self.offsets[-1]
         n_pats = len(self.patient_ids)
 
-        # Convert raw binary fp16 stream into a standard memmap-friendly .npy file cleanly
-        npy_path = self.split_dir / "sent_embs.fp16.npy"
-        mm = np.lib.format.open_memmap(
-            npy_path, mode="w+", dtype=np.float16, shape=(total_sents, self.hidden_size)
+        _finalize_fp16_bin_to_npy(
+            self.bin_path, self.split_dir / "sent_embs.fp16.npy", total_sents, self.hidden_size
         )
-        if total_sents > 0:
-            row_bytes = self.hidden_size * 2
-            chunk_rows = 65536
-            cursor = 0
-            with self.bin_path.open("rb") as rfh:
-                while cursor < total_sents:
-                    take = min(chunk_rows, total_sents - cursor)
-                    raw = rfh.read(take * row_bytes)
-                    mm[cursor : cursor + take] = np.frombuffer(raw, dtype=np.float16).reshape(
-                        take, self.hidden_size
-                    )
-                    cursor += take
-            mm.flush()
-        del mm
-        if self.bin_path.is_file():
-            self.bin_path.unlink()
-
         np.save(self.split_dir / "sent_offsets.int64.npy", np.asarray(self.offsets, dtype=np.int64))
         tl_mat = (
             np.stack(self.timeline_rows, axis=0).astype(np.float32)
@@ -1285,7 +1378,8 @@ class _SplitWriter:
         (self.split_dir / "patient_ids.json").write_text(
             json.dumps(self.patient_ids), encoding="utf-8"
         )
-        return {
+
+        summary: dict[str, Any] = {
             "num_patients": n_pats,
             "total_sentences": total_sents,
             "mean_sentences_per_patient": round(total_sents / max(n_pats, 1), 2),
@@ -1293,6 +1387,83 @@ class _SplitWriter:
                 CANCER_GROUPS[g]: int(c) for g, c in sorted(Counter(self.cancer_groups).items())
             },
         }
+        if self.include_v8_numeric:
+            self._num_bin_fh.close()
+            self._note_bin_fh.close()
+            total_nums = self.num_offsets[-1]
+            total_notes = self.note_offsets[-1]
+
+            _finalize_fp16_bin_to_npy(
+                self.num_bin_path, self.split_dir / "num_embs.fp16.npy", total_nums, self.hidden_size
+            )
+            np.save(
+                self.split_dir / "num_vals.fp32.npy",
+                np.concatenate(self.num_vals_chunks, axis=0)
+                if self.num_vals_chunks
+                else np.empty((0,), dtype=np.float32),
+            )
+            np.save(
+                self.split_dir / "num_pos.fp16.npy",
+                np.concatenate(self.num_pos_chunks, axis=0)
+                if self.num_pos_chunks
+                else np.empty((0,), dtype=np.float16),
+            )
+            np.save(
+                self.split_dir / "num_note_local.int16.npy",
+                np.concatenate(self.num_note_local_chunks, axis=0)
+                if self.num_note_local_chunks
+                else np.empty((0,), dtype=np.int16),
+            )
+            np.save(
+                self.split_dir / "num_offsets.int64.npy",
+                np.asarray(self.num_offsets, dtype=np.int64),
+            )
+
+            _finalize_fp16_bin_to_npy(
+                self.note_bin_path,
+                self.split_dir / "note_embs.fp16.npy",
+                total_notes,
+                self.hidden_size,
+            )
+            np.save(
+                self.split_dir / "note_days.fp32.npy",
+                np.concatenate(self.note_days_chunks, axis=0)
+                if self.note_days_chunks
+                else np.empty((0,), dtype=np.float32),
+            )
+            np.save(
+                self.split_dir / "note_offsets.int64.npy",
+                np.asarray(self.note_offsets, dtype=np.int64),
+            )
+
+            np.save(
+                self.split_dir / "lex_csr_indptr.int64.npy",
+                np.asarray(self.lex_indptr, dtype=np.int64),
+            )
+            np.save(
+                self.split_dir / "lex_csr_indices.int16.npy",
+                np.concatenate(self.lex_indices_chunks, axis=0)
+                if self.lex_indices_chunks
+                else np.empty((0,), dtype=np.int16),
+            )
+            np.save(
+                self.split_dir / "lex_csr_data.fp16.npy",
+                np.concatenate(self.lex_data_chunks, axis=0)
+                if self.lex_data_chunks
+                else np.empty((0,), dtype=np.float16),
+            )
+            nnf_mat = (
+                np.stack(self.note_num_factor_rows, axis=0).astype(np.float32)
+                if self.note_num_factor_rows
+                else np.empty((0, len(CLINICAL_NUMERIC_FACTOR_NAMES)), dtype=np.float32)
+            )
+            np.save(self.split_dir / "note_numeric_factors.fp32.npy", nnf_mat)
+
+            summary["total_numeric_mentions"] = total_nums
+            summary["mean_numeric_mentions_per_patient"] = round(total_nums / max(n_pats, 1), 2)
+            summary["total_notes"] = total_notes
+            summary["mean_notes_per_patient"] = round(total_notes / max(n_pats, 1), 2)
+        return summary
 
 
 def prepare_v23_cache(
@@ -1306,6 +1477,7 @@ def prepare_v23_cache(
     tinyoncbert_notes_cutoff: int | None = None,
     include_seen_train: bool = False,
     allow_partial_extractions: bool = False,
+    include_v8_numeric: bool = True,
     max_sentences_per_patient: int = 320,
     min_sentence_chars: int = 12,
     sent_batch_size: int = 1024,
@@ -1315,7 +1487,7 @@ def prepare_v23_cache(
     device: str = "cuda",
     num_io_threads: int = 16,
 ) -> dict[str, Any]:
-    """Build memory-mapped frozen TinyOncBERT + extracted-factor cache for MMAI v23.
+    """Build memory-mapped frozen TinyOncBERT + numeric/note/lexical + factor cache for MMAI v23.
 
     Streams ``all_synthetic_notes.parquet`` in a single sequential pass, flushing each
     patient immediately once all of their notes arrive so peak host RAM stays low (<2 GB).
@@ -1382,7 +1554,7 @@ def prepare_v23_cache(
     print(
         f"[mmai_v23] Fitted clinical factor vocab strictly on {len(vocab_pids):,} train patients: "
         f"{len(vocab['factor_names'])} factors ({len(vocab['biomarkers'])} biomarkers, "
-        f"{len(vocab['agents'])} drug agents)",
+        f"{len(vocab['agents'])} drug agents, {len(vocab.get('clinical_numeric_names') or [])} continuous note numerics)",
         file=sys.stderr,
         flush=True,
     )
@@ -1393,8 +1565,12 @@ def prepare_v23_cache(
     for p in backbone.parameters():
         p.requires_grad_(False)
     hidden_size = int(backbone.config.hidden_size)
+    mask_token = str(getattr(tokenizer, "mask_token", None) or "[MASK]")
 
-    writers = {sp: _SplitWriter(out_dir / sp, hidden_size) for sp in active_splits}
+    writers = {
+        sp: _SplitWriter(out_dir / sp, hidden_size, include_v8_numeric=include_v8_numeric)
+        for sp in active_splits
+    }
 
     # Stream all_synthetic_notes.parquet in a single pass, flushing completed patients immediately
     pf = pq.ParquetFile(notes_parquet)
@@ -1418,26 +1594,87 @@ def prepare_v23_cache(
             return
         all_sents: list[str] = []
         per_pat_spans: list[tuple[int, int]] = []
-        per_pat_meta: list[tuple[str, str, np.ndarray, np.ndarray, int]] = []
+        per_pat_sent_nidx: list[list[int]] = []
+        per_pat_note_days: list[list[float]] = []
+        per_pat_meta: list[tuple[str, str, np.ndarray, np.ndarray, int, np.ndarray | None, np.ndarray | None]] = []
+
+        # Deduplicated numeric [MASK] templates within this flush batch
+        tpl_to_id: dict[str, int] = {}
+        uniq_tpls: list[str] = []
+        tpl_counts: list[int] = []
+        per_pat_raw_nums: list[list[tuple[int, int, float, float, int]]] = []
+        clause_parse_cache: dict[str, tuple[str, tuple[float, ...]]] = {}
 
         for sp, pid, pat_notes in ready_batch:
             # Sort chronologically by (date, event_number)
             pat_notes.sort(key=lambda x: (x.get("date") or "", int(x.get("event_number") or 0)))
-            sents = note_sentences_balanced(
-                pat_notes,
-                max_sentences=max_sentences_per_patient,
-                min_chars=min_sentence_chars,
-            )
+            if include_v8_numeric:
+                clauses_meta, note_days = note_clauses_with_notes(
+                    pat_notes,
+                    max_sentences=max_sentences_per_patient,
+                    min_chars=min_sentence_chars,
+                    numeric_min_chars=5,
+                    balanced=True,
+                )
+                sents = [c for c, _, _ in clauses_meta]
+                s_nidxs = [ni for _, ni, _ in clauses_meta]
+            else:
+                sents = note_sentences_balanced(
+                    pat_notes,
+                    max_sentences=max_sentences_per_patient,
+                    min_chars=min_sentence_chars,
+                )
+                s_nidxs = []
+                note_days = []
+                clauses_meta = []
+
             s0 = len(all_sents)
             all_sents.extend(sents)
             per_pat_spans.append((s0, len(all_sents)))
+            per_pat_sent_nidx.append(s_nidxs)
+            per_pat_note_days.append(note_days)
 
             tl_meta = extract_note_timeline_features(pat_notes)
             age_y, sex_f = parse_demographics_from_notes(pat_notes)
+            note_num_fac = parse_clinical_numeric_factors_from_notes(pat_notes)
             factors, cg_id = featurize_v23_patient(
-                records[pid], vocab, age_years=age_y, sex_female=sex_f
+                records[pid],
+                vocab,
+                age_years=age_y,
+                sex_female=sex_f,
+                note_numeric_factors=note_num_fac,
             )
-            per_pat_meta.append((sp, pid, tl_meta, factors, cg_id))
+            lex_v = (
+                np.asarray(note_lexical_vector(pat_notes), dtype=np.float32)
+                if include_v8_numeric
+                else None
+            )
+            per_pat_meta.append((sp, pid, tl_meta, factors, cg_id, lex_v, note_num_fac))
+
+            if include_v8_numeric:
+                pat_nums: list[tuple[int, int, float, float, int]] = []
+                for cl, n_idx, n_pos in clauses_meta:
+                    parsed = clause_parse_cache.get(cl)
+                    if parsed is None:
+                        parsed = extract_sentence_number_mentions(cl, mask_token=mask_token)
+                        clause_parse_cache[cl] = parsed
+                    masked, vals = parsed
+                    if not vals:
+                        continue
+                    tid = tpl_to_id.get(masked)
+                    if tid is None:
+                        tid = len(uniq_tpls)
+                        tpl_to_id[masked] = tid
+                        uniq_tpls.append(masked)
+                        tpl_counts.append(len(vals))
+                    elif len(vals) > tpl_counts[tid]:
+                        tpl_counts[tid] = len(vals)
+                    for s_i, v in enumerate(vals):
+                        pat_nums.append((tid, s_i, v, n_pos, n_idx))
+                # Sort mentions chronologically by local note_idx so downstream ChunkNumberSummary
+                # receives sorted chunk_index on any sliced cohort!
+                pat_nums.sort(key=lambda item: item[4])
+                per_pat_raw_nums.append(pat_nums)
 
         # Deduplicate sentences within this flush batch before TinyOncBERT forward pass!
         uniq_map: dict[str, int] = {}
@@ -1459,11 +1696,94 @@ def prepare_v23_cache(
             batch_size=sent_batch_size,
             max_length=sent_max_length,
         )
-        for (sp, pid, tl_meta, factors, cg_id), (s0, s1) in zip(
-            per_pat_meta, per_pat_spans, strict=True
+
+        anchor_embs_fp16 = None
+        slot_indices: list[list[int]] = []
+        if include_v8_numeric and uniq_tpls:
+            anchor_embs_t, slot_indices = encode_masked_number_templates(
+                uniq_tpls,
+                tpl_counts,
+                backbone,
+                tokenizer,
+                dev,
+                batch_size=sent_batch_size,
+                max_length=sent_max_length,
+            )
+            anchor_embs_fp16 = anchor_embs_t.to(torch.float16).cpu().numpy()
+
+        for p_local, ((sp, pid, tl_meta, factors, cg_id, lex_v, note_num_fac), (s0, s1)) in enumerate(
+            zip(per_pat_meta, per_pat_spans, strict=True)
         ):
-            pat_embs = uniq_embs[remap[s0:s1]] if s1 > s0 else np.empty((0, hidden_size), dtype=np.float16)
-            writers[sp].append_patient(pid, pat_embs, tl_meta, factors, cg_id)
+            pat_embs = (
+                uniq_embs[remap[s0:s1]] if s1 > s0 else np.empty((0, hidden_size), dtype=np.float16)
+            )
+            if not include_v8_numeric:
+                writers[sp].append_patient(pid, pat_embs, tl_meta, factors, cg_id)
+                continue
+
+            # Pool per-note embeddings directly from pat_embs (zero extra BERT pass)
+            n_days_list = per_pat_note_days[p_local]
+            n_notes_p = len(n_days_list)
+            if n_notes_p > 0:
+                note_sum = np.zeros((n_notes_p, hidden_size), dtype=np.float32)
+                note_cnt = np.zeros((n_notes_p,), dtype=np.float32)
+                for local_s, n_i in enumerate(per_pat_sent_nidx[p_local]):
+                    if 0 <= n_i < n_notes_p:
+                        note_sum[n_i] += pat_embs[local_s].astype(np.float32)
+                        note_cnt[n_i] += 1.0
+                has_c = note_cnt > 0
+                if np.any(has_c):
+                    note_sum[has_c] /= note_cnt[has_c, None]
+                    norms = np.linalg.norm(note_sum[has_c], axis=1, keepdims=True)
+                    note_sum[has_c] /= np.maximum(norms, 1e-8)
+                note_embs_p = note_sum.astype(np.float16)
+                note_days_p = np.asarray(n_days_list, dtype=np.float32)
+            else:
+                note_embs_p = np.empty((0, hidden_size), dtype=np.float16)
+                note_days_p = np.empty((0,), dtype=np.float32)
+
+            # Gather patient's sorted numeric mentions
+            pat_raw_m = per_pat_raw_nums[p_local]
+            if pat_raw_m and anchor_embs_fp16 is not None:
+                m_rows, m_vals, m_pos, m_nloc = [], [], [], []
+                for tid, s_i, v, n_pos, n_idx in pat_raw_m:
+                    slots = slot_indices[tid]
+                    if s_i < len(slots) and 0 <= n_idx < max(n_notes_p, 1):
+                        m_rows.append(slots[s_i])
+                        m_vals.append(v)
+                        m_pos.append(n_pos)
+                        m_nloc.append(min(n_idx, 32767))
+                if m_rows:
+                    num_e_p = anchor_embs_fp16[np.asarray(m_rows, dtype=np.int64)]
+                    num_v_p = np.asarray(m_vals, dtype=np.float32)
+                    num_p_p = np.asarray(m_pos, dtype=np.float16)
+                    num_n_p = np.asarray(m_nloc, dtype=np.int16)
+                else:
+                    num_e_p = np.empty((0, hidden_size), dtype=np.float16)
+                    num_v_p = np.empty((0,), dtype=np.float32)
+                    num_p_p = np.empty((0,), dtype=np.float16)
+                    num_n_p = np.empty((0,), dtype=np.int16)
+            else:
+                num_e_p = np.empty((0, hidden_size), dtype=np.float16)
+                num_v_p = np.empty((0,), dtype=np.float32)
+                num_p_p = np.empty((0,), dtype=np.float16)
+                num_n_p = np.empty((0,), dtype=np.int16)
+
+            writers[sp].append_patient(
+                pid,
+                pat_embs,
+                tl_meta,
+                factors,
+                cg_id,
+                num_embs_fp16=num_e_p,
+                num_vals=num_v_p,
+                num_pos=num_p_p,
+                num_note_local=num_n_p,
+                note_embs_fp16=note_embs_p,
+                note_days=note_days_p,
+                lex_vec=lex_v,
+                note_numeric_factors=note_num_fac,
+            )
 
         encoded_patients += len(ready_batch)
         ready_batch.clear()
@@ -1515,7 +1835,9 @@ def prepare_v23_cache(
 
     split_summaries = {sp: w.finalize() for sp, w in writers.items()}
     manifest = {
-        "format_version": CACHE_FORMAT_VERSION,
+        "format_version": CACHE_FORMAT_VERSION if include_v8_numeric else 1,
+        "has_v8_numeric": bool(include_v8_numeric),
+        "lexical_buckets": LEXICAL_BUCKETS if include_v8_numeric else 0,
         "notes_parquet": str(notes_parquet),
         "meta_parquet": str(meta_parquet) if meta_parquet is not None else None,
         "extraction_source": str(extraction_source),
@@ -1554,9 +1876,9 @@ def rebuild_v23_cache_factors(
 ) -> dict[str, Any]:
     """Refresh ``causal_factors.fp32.npy`` and ``manifest.json['vocab']`` in-place on CPU.
 
-    Leaves the pre-embedded ``sent_embs.fp16.npy`` / ``sent_offsets.int64.npy`` /
-    ``timeline_meta.fp32.npy`` arrays completely untouched and preserves note-parsed
-    ``demo_age`` / ``demo_sex_female`` from the existing cache.
+    Leaves pre-embedded ``sent_embs.fp16.npy`` / ``num_embs.fp16.npy`` / ``note_embs.fp16.npy``
+    arrays completely untouched and preserves note-parsed ``demo_age``, ``demo_sex_female``,
+    and ``note_numeric_factors.fp32.npy`` (when present).
     """
     t0 = time.monotonic()
     cdir = Path(cache_dir)
@@ -1570,6 +1892,7 @@ def rebuild_v23_cache_factors(
     active_splits = [sp for sp in manifest.get("splits", {}) if (cdir / sp / "patient_ids.json").is_file()]
     split_pids: dict[str, list[str]] = {}
     demo_by_pid: dict[str, tuple[float, float]] = {}
+    num_fac_by_pid: dict[str, np.ndarray] = {}
     all_pids: set[str] = set()
     for sp in active_splits:
         sp_dir = cdir / sp
@@ -1581,6 +1904,12 @@ def rebuild_v23_cache_factors(
             if len(old_f) == len(pids) and old_f.shape[1] >= 2:
                 for pid, row in zip(pids, old_f[:, :2]):
                     demo_by_pid[pid] = (float(row[0]), float(row[1]))
+        nnf_path = sp_dir / "note_numeric_factors.fp32.npy"
+        if nnf_path.is_file():
+            nnf = np.load(nnf_path)
+            if len(nnf) == len(pids):
+                for pid, row in zip(pids, nnf):
+                    num_fac_by_pid[pid] = row
 
     print(
         f"[mmai_v23] Loading extraction records for {len(all_pids):,} cached patients from {ext_src} ...",
@@ -1629,7 +1958,11 @@ def rebuild_v23_cache_factors(
         for pid in pids:
             age_y, sex_f = demo_by_pid.get(pid, (float("nan"), float("nan")))
             vec, cg_id = featurize_v23_patient(
-                records.get(pid, empty_items), vocab, age_years=age_y, sex_female=sex_f
+                records.get(pid, empty_items),
+                vocab,
+                age_years=age_y,
+                sex_female=sex_f,
+                note_numeric_factors=num_fac_by_pid.get(pid),
             )
             f_rows.append(vec)
             cg_rows.append(cg_id)
@@ -1829,17 +2162,150 @@ class MMAIv23EpisodeStore:
         self.factor_is_binary = np.asarray(self.manifest["vocab"]["factor_is_binary"], dtype=bool)
         self.num_patients = len(self.patient_ids)
 
+        # Optional v8 (CACHE_FORMAT_VERSION >= 2) numeric, note-stream, and lexical sidecars
+        self.has_num_cache = (
+            (sp_dir / "num_embs.fp16.npy").is_file()
+            and (sp_dir / "num_vals.fp32.npy").is_file()
+            and (sp_dir / "num_pos.fp16.npy").is_file()
+            and (sp_dir / "num_offsets.int64.npy").is_file()
+        )
+        if self.has_num_cache:
+            self.num_embs = np.load(sp_dir / "num_embs.fp16.npy", mmap_mode="r")
+            self.num_vals = np.load(sp_dir / "num_vals.fp32.npy", mmap_mode="r")
+            self.num_pos = np.load(sp_dir / "num_pos.fp16.npy", mmap_mode="r")
+            self.num_offsets = np.load(sp_dir / "num_offsets.int64.npy")
+            self.num_note_local = (
+                np.load(sp_dir / "num_note_local.int16.npy", mmap_mode="r")
+                if (sp_dir / "num_note_local.int16.npy").is_file()
+                else None
+            )
+        else:
+            self.num_embs = self.num_vals = self.num_pos = self.num_offsets = self.num_note_local = None
+
+        self.has_note_stream_cache = (
+            self.has_num_cache
+            and self.num_note_local is not None
+            and (sp_dir / "note_embs.fp16.npy").is_file()
+            and (sp_dir / "note_days.fp32.npy").is_file()
+            and (sp_dir / "note_offsets.int64.npy").is_file()
+        )
+        if self.has_note_stream_cache:
+            self.note_embs = np.load(sp_dir / "note_embs.fp16.npy", mmap_mode="r")
+            self.note_days = np.load(sp_dir / "note_days.fp32.npy", mmap_mode="r")
+            self.note_offsets = np.load(sp_dir / "note_offsets.int64.npy")
+        else:
+            self.note_embs = self.note_days = self.note_offsets = None
+
+        self.has_lex_cache = (
+            (sp_dir / "lex_csr_indptr.int64.npy").is_file()
+            and (sp_dir / "lex_csr_indices.int16.npy").is_file()
+            and (sp_dir / "lex_csr_data.fp16.npy").is_file()
+        )
+        if self.has_lex_cache:
+            self.lex_indptr = np.load(sp_dir / "lex_csr_indptr.int64.npy")
+            self.lex_indices = np.load(sp_dir / "lex_csr_indices.int16.npy", mmap_mode="r")
+            self.lex_data = np.load(sp_dir / "lex_csr_data.fp16.npy", mmap_mode="r")
+            self.lex_buckets = int(self.manifest.get("lexical_buckets") or LEXICAL_BUCKETS)
+        else:
+            self.lex_indptr = self.lex_indices = self.lex_data = None
+            self.lex_buckets = 0
+
         # Pre-index patients by cancer group for fast realistic single-cancer cohort draws
         self.group_to_indices: dict[int, np.ndarray] = {}
         for g in np.unique(self.cancer_group):
             self.group_to_indices[int(g)] = np.where(self.cancer_group == g)[0]
 
-        # Precompute split-level median fill values for continuous factors (e.g. age, stage)
+        # Precompute split-level median fill values for continuous factors (e.g. age, stage, labs)
         self._col_medians = np.zeros(self.causal_factors.shape[1], dtype=np.float32)
         for j in range(self.causal_factors.shape[1]):
             col = self.causal_factors[:, j]
             fin = col[np.isfinite(col)]
             self._col_medians[j] = float(np.median(fin)) if len(fin) > 0 else 0.0
+
+    def _materialize_lex_rows(self, indices: np.ndarray, device: torch.device) -> torch.Tensor:
+        assert self.has_lex_cache
+        n = len(indices)
+        dense = np.zeros((n, self.lex_buckets), dtype=np.float32)
+        for row_i, p_idx in enumerate(indices):
+            s0 = int(self.lex_indptr[p_idx])
+            s1 = int(self.lex_indptr[p_idx + 1])
+            if s1 > s0:
+                cols = np.asarray(self.lex_indices[s0:s1], dtype=np.int64)
+                vals = np.asarray(self.lex_data[s0:s1], dtype=np.float32)
+                dense[row_i, cols] = vals
+        return torch.from_numpy(dense).to(device)
+
+    def _gather_note_stream(
+        self, indices: np.ndarray, device: torch.device
+    ) -> NoteNumericStreamData:
+        assert self.has_note_stream_cache
+        dim = int(self.note_embs.shape[1])
+        note_e_chunks: list[np.ndarray] = []
+        note_days_lists: list[list[float]] = []
+        note_lengths: list[int] = []
+        flat_times: list[list[float]] = []
+
+        m_e_chunks: list[np.ndarray] = []
+        m_v_chunks: list[np.ndarray] = []
+        m_gn_chunks: list[np.ndarray] = []
+        note_base = 0
+
+        for p_idx in indices:
+            n0 = int(self.note_offsets[p_idx])
+            n1 = int(self.note_offsets[p_idx + 1])
+            n_len = n1 - n0
+            note_lengths.append(n_len)
+            if n_len > 0:
+                note_e_chunks.append(np.asarray(self.note_embs[n0:n1], dtype=np.float32))
+                d_arr = np.asarray(self.note_days[n0:n1], dtype=np.float32).tolist()
+                note_days_lists.append(d_arr)
+                flat_times.extend(days_to_event_times(d_arr))
+
+                m0 = int(self.num_offsets[p_idx])
+                m1 = int(self.num_offsets[p_idx + 1])
+                if m1 > m0:
+                    loc = np.clip(
+                        np.asarray(self.num_note_local[m0:m1], dtype=np.int64), 0, n_len - 1
+                    )
+                    m_e_chunks.append(np.asarray(self.num_embs[m0:m1], dtype=np.float32))
+                    m_v_chunks.append(np.asarray(self.num_vals[m0:m1], dtype=np.float32))
+                    m_gn_chunks.append(loc + note_base)
+            else:
+                note_days_lists.append([])
+            note_base += n_len
+
+        if note_e_chunks:
+            note_embs_t = torch.from_numpy(np.concatenate(note_e_chunks, axis=0)).to(device)
+            note_times_t = torch.tensor(flat_times, device=device, dtype=torch.float32)
+        else:
+            note_embs_t = torch.empty((0, dim), device=device, dtype=torch.float32)
+            note_times_t = torch.empty((0, 3), device=device, dtype=torch.float32)
+
+        if m_e_chunks:
+            m_ctx_t = torch.from_numpy(np.concatenate(m_e_chunks, axis=0)).to(device)
+            m_val_t = torch.from_numpy(np.concatenate(m_v_chunks, axis=0)).to(device)
+            m_gn_t = torch.from_numpy(np.concatenate(m_gn_chunks, axis=0)).to("cpu", dtype=torch.long)
+            # Ensure global note index order (already sorted per patient in v2 caches, defensive guard)
+            if len(m_gn_t) > 1 and bool((m_gn_t[1:] < m_gn_t[:-1]).any()):
+                ord_m = torch.argsort(m_gn_t, stable=True)
+                m_gn_t = m_gn_t[ord_m]
+                ord_dev = ord_m.to(device)
+                m_ctx_t = m_ctx_t[ord_dev]
+                m_val_t = m_val_t[ord_dev]
+        else:
+            m_ctx_t = torch.empty((0, dim), device=device, dtype=torch.float32)
+            m_val_t = torch.empty((0,), device=device, dtype=torch.float32)
+            m_gn_t = torch.empty((0,), device="cpu", dtype=torch.long)
+
+        return NoteNumericStreamData(
+            note_embs=note_embs_t,
+            note_times=note_times_t,
+            note_days=note_days_lists,
+            note_lengths=note_lengths,
+            mention_ctx=m_ctx_t,
+            mention_vals=m_val_t,
+            mention_note_idx=m_gn_t,
+        )
 
     def sample_episode(
         self,
@@ -1849,8 +2315,13 @@ class MMAIv23EpisodeStore:
         device: str | torch.device,
         *,
         sent_km_k: int = 256,
+        num_km_k: int = 0,
+        num_km_tau: float = 0.70,
+        lex_svd_dim: int = 0,
+        include_note_stream: bool = False,
         within_cancer_prob: float = 0.65,
         notes_only_prob: float = 0.55,
+        numeric_factor_boost: float = 0.0,
         dgp_mode: str | None = None,
         prior: PriorConfig = PriorConfig(),
     ) -> dict[str, Any]:
@@ -1878,18 +2349,19 @@ class MMAIv23EpisodeStore:
         ctx_idx = sel[:eff_ctx]
         q_idx = sel[eff_ctx:]
 
-        # 2. Extract cohort's real mmai-clinical-extraction-v4 latent factors & filter non-degenerate columns
+        # 2. Extract cohort's real mmai-clinical-extraction-v4 + note-numeric latent factors
         F_raw = self.causal_factors[sel].copy()
         F_fill = np.where(np.isfinite(F_raw), F_raw, self._col_medians[None, :]).astype(np.float32)
         col_std = F_fill.std(axis=0)
         col_mean = F_fill.mean(axis=0)
+        col_obs_frac = np.isfinite(F_raw).mean(axis=0)
         valid_cols: list[int] = []
         for j in range(F_fill.shape[1]):
             if self.factor_is_binary[j]:
                 if 0.03 <= col_mean[j] <= 0.97:
                     valid_cols.append(j)
             else:
-                if col_std[j] > 0.08:
+                if col_std[j] > 0.08 and col_obs_frac[j] >= 0.10:
                     valid_cols.append(j)
         if len(valid_cols) < 4:
             # Fallback to highest-variance columns if cohort is unusually homogeneous
@@ -1910,6 +2382,17 @@ class MMAIv23EpisodeStore:
         is_null_hte = mode == "null_hte"
 
         perm = rng.permutation(n_avail)
+        # Optional boost so continuous note-grounded clinical measurements (age, Hgb, Cr, tumor cm,
+        # ECOG, longitudinal deltas) regularly serve as confounders & modifiers!
+        if numeric_factor_boost > 0.0 and rng.random() < numeric_factor_boost:
+            cont_locs = np.flatnonzero(~valid_bin)
+            if len(cont_locs) > 0:
+                n_front = min(len(cont_locs), int(rng.integers(1, min(4, len(cont_locs)) + 1)))
+                picked_cont = rng.choice(cont_locs, size=n_front, replace=False)
+                picked_set = set(picked_cont.tolist())
+                rest = np.asarray([int(i) for i in perm if int(i) not in picked_set], dtype=np.int64)
+                perm = np.concatenate([picked_cont, rest], axis=0)
+
         if mode == "dense_nonlinear":
             n_conf = min(int(rng.integers(8, min(24, max(9, n_avail // 2)) + 1)), max(2, n_avail - 2))
             rem = n_avail - n_conf
@@ -2043,19 +2526,46 @@ class MMAIv23EpisodeStore:
             t_signal, y_base, ht_part, not is_null_hte, prior, rng
         )
 
-        # 4. Compute strictly context-only GPU spherical k-means MaxSim over real 14-note charts
+        # 4. Compute strictly context-only GPU SentKM + optional NumKM + optional LexSVD
         s_ctx, s_q = project_cached_sent_km(
             self.sent_embs, self.sent_offsets, ctx_idx, q_idx, sent_km_k, dev
         )
+        text_ctx_parts = [s_ctx]
+        text_q_parts = [s_q]
+
+        if num_km_k > 0 and self.has_num_cache:
+            n_c, n_q_t = project_cached_num_km(
+                self.num_embs,
+                self.num_vals,
+                self.num_pos,
+                self.num_offsets,
+                ctx_idx,
+                q_idx,
+                num_km_k,
+                dev,
+                tau=num_km_tau,
+            )
+            text_ctx_parts.append(n_c)
+            text_q_parts.append(n_q_t)
+
+        if lex_svd_dim > 0 and self.has_lex_cache:
+            c_lex = self._materialize_lex_rows(ctx_idx, dev)
+            q_lex = self._materialize_lex_rows(q_idx, dev)
+            mu_l, basis_l, rms_l = _fit_lexical_basis(c_lex, lex_svd_dim)
+            text_ctx_parts.append(((c_lex - mu_l) @ basis_l) / rms_l)
+            text_q_parts.append(((q_lex - mu_l) @ basis_l) / rms_l)
+
         tl_all = self.timeline_meta[sel]
         tl_ctx = torch.from_numpy(tl_all[:eff_ctx]).to(dev)
         tl_q = torch.from_numpy(tl_all[eff_ctx:]).to(dev)
+        text_ctx_parts.append(tl_ctx)
+        text_q_parts.append(tl_q)
 
-        # 5. Assemble observed input columns: notes-only (55%) vs hybrid structured + long-note (45%)
+        # 5. Assemble observed input columns: notes-only vs hybrid structured + long-note
         is_notes_only = bool(rng.random() < notes_only_prob)
         if is_notes_only:
-            X_ctx = torch.cat([s_ctx, tl_ctx], dim=1)
-            X_q = torch.cat([s_q, tl_q], dim=1)
+            X_ctx = torch.cat(text_ctx_parts, dim=1)
+            X_q = torch.cat(text_q_parts, dim=1)
             obs_mode = "notes_only"
         else:
             # Reveal a random 30-70% subset of active factors as structured columns while keeping
@@ -2080,13 +2590,21 @@ class MMAIv23EpisodeStore:
                 X_struct_np[miss_mask] = np.nan
             X_s_ctx = torch.from_numpy(X_struct_np[:eff_ctx]).to(dev)
             X_s_q = torch.from_numpy(X_struct_np[eff_ctx:]).to(dev)
-            X_ctx = torch.cat([X_s_ctx, s_ctx, tl_ctx], dim=1)
-            X_q = torch.cat([X_s_q, s_q, tl_q], dim=1)
+            X_ctx = torch.cat([X_s_ctx, *text_ctx_parts], dim=1)
+            X_q = torch.cat([X_s_q, *text_q_parts], dim=1)
             obs_mode = "hybrid"
 
+        note_stream_ctx = note_stream_q = None
+        if include_note_stream and self.has_note_stream_cache:
+            note_stream_ctx = self._gather_note_stream(ctx_idx, dev)
+            note_stream_q = self._gather_note_stream(q_idx, dev)
+
+        n_active_cont = int(np.sum(~valid_bin[np.unique(np.concatenate([c_loc, ht_locs]))]))
         return {
             "X_ctx": X_ctx,
             "X_q": X_q,
+            "note_stream_ctx": note_stream_ctx,
+            "note_stream_q": note_stream_q,
             "t_ctx": torch.from_numpy(t_obs[:eff_ctx]).to(dev),
             "y_ctx": torch.from_numpy(y_obs[:eff_ctx]).to(dev),
             "true_y0_q": torch.from_numpy(true_y0[eff_ctx:]).to(dev),
@@ -2104,6 +2622,7 @@ class MMAIv23EpisodeStore:
                 "p": int(X_ctx.shape[1]),
                 "n_conf": int(len(c_loc)),
                 "n_mod": int(len(ht_locs)),
+                "n_active_continuous": n_active_cont,
             },
         }
 
@@ -2120,14 +2639,27 @@ def evaluate_on_v23(
     context_size: int = 800,
     query_size: int = 128,
     sent_km_k: int = 256,
+    num_km_k: int = 0,
+    num_km_tau: float = 0.70,
+    lex_svd_dim: int = 0,
+    numeric_factor_boost: float = 0.0,
     seed: int = 777_001,
     notes_only_prob: float = 0.55,
     prior: PriorConfig = PriorConfig(),
 ) -> dict[str, Any]:
-    """Evaluate a ``SparseTabularCausalPFN`` (or ``MultimodalTabularPFN.tabular_head``) on v23."""
+    """Evaluate a ``SparseTabularCausalPFN`` or ``MultimodalTabularPFN`` (v6/v7/v8) on v23."""
     was_training = tabular_head.training
     tabular_head.eval()
     device = tabular_head.centers.device
+
+    use_note_stream = bool(
+        store.has_note_stream_cache
+        and hasattr(tabular_head, "forward_notes_only_from_explicit")
+        and getattr(tabular_head, "temporal_encoder", None) is not None
+        and getattr(tabular_head.temporal_encoder, "has_note_numeric", False)
+    )
+    eff_num_km_k = int(num_km_k) if store.has_num_cache else 0
+    eff_lex_dim = int(lex_svd_dim) if store.has_lex_cache else 0
 
     sq_cate, sq_zero, sq_arm, sq_risk, sq_prop = [], [], [], [], []
     ate_errs, within_rs = [], []
@@ -2144,10 +2676,29 @@ def evaluate_on_v23(
             query_size,
             device,
             sent_km_k=sent_km_k,
+            num_km_k=eff_num_km_k,
+            num_km_tau=num_km_tau,
+            lex_svd_dim=eff_lex_dim,
+            include_note_stream=use_note_stream,
             notes_only_prob=notes_only_prob,
+            numeric_factor_boost=numeric_factor_boost,
             prior=prior,
         )
-        ol, pl, sc, _ = tabular_head(ep["X_ctx"], ep["t_ctx"], ep["y_ctx"], ep["X_q"])
+        if use_note_stream and ep.get("note_stream_ctx") is not None:
+            ol, pl, sc, _ = tabular_head.forward_notes_only_from_explicit(
+                ep["X_ctx"],
+                ep["X_q"],
+                ep["note_stream_ctx"],
+                ep["note_stream_q"],
+                ep["t_ctx"],
+                ep["y_ctx"],
+            )
+        elif hasattr(tabular_head, "forward_tabular"):
+            ol, pl, sc, _ = tabular_head.forward_tabular(
+                ep["X_ctx"], ep["t_ctx"], ep["y_ctx"], ep["X_q"]
+            )
+        else:
+            ol, pl, sc, _ = tabular_head(ep["X_ctx"], ep["t_ctx"], ep["y_ctx"], ep["X_q"])
         pred_m, _ = tabular_head.risk_stats(ol, sc)
         pred_np = pred_m.float().cpu().numpy()
         pred_ite = pred_np[:, 1] - pred_np[:, 0]
@@ -2215,6 +2766,10 @@ def evaluate_on_v23(
         "split": store.split,
         "studies": studies,
         "context_size": context_size,
+        "sent_km_k": sent_km_k,
+        "num_km_k": eff_num_km_k,
+        "lex_svd_dim": eff_lex_dim,
+        "used_note_stream": use_note_stream,
         "cate_rmse": float(np.sqrt(np.mean(np.concatenate(sq_cate)))),
         "zero_cate_rmse": float(np.sqrt(np.mean(np.concatenate(sq_zero)))),
         "arm_mean_cate_rmse": float(np.sqrt(np.mean(np.concatenate(sq_arm)))),
@@ -2247,6 +2802,7 @@ def _build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--tinyoncbert-notes-cutoff", default=None, type=int)
     pr.add_argument("--include-seen-train", action="store_true")
     pr.add_argument("--allow-partial-extractions", action="store_true")
+    pr.add_argument("--no-v8-numeric", action="store_true", help="Build legacy v1 cache without numeric/note/lex sidecars")
     pr.add_argument("--max-sentences-per-patient", default=320, type=int)
     pr.add_argument("--min-sentence-chars", default=12, type=int)
     pr.add_argument("--sent-batch-size", default=1024, type=int)
@@ -2279,6 +2835,10 @@ def _build_parser() -> argparse.ArgumentParser:
     ev.add_argument("--context-size", default=800, type=int)
     ev.add_argument("--query-size", default=128, type=int)
     ev.add_argument("--sent-km-k", default=256, type=int)
+    ev.add_argument("--num-km-k", default=None, type=int)
+    ev.add_argument("--num-km-tau", default=0.70, type=float)
+    ev.add_argument("--lex-svd-dim", default=None, type=int)
+    ev.add_argument("--numeric-factor-boost", default=0.0, type=float)
     ev.add_argument("--notes-only-prob", default=0.55, type=float)
     ev.add_argument("--seed", default=777_001, type=int)
     ev.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -2299,6 +2859,7 @@ def main(argv: list[str] | None = None) -> None:
             tinyoncbert_notes_cutoff=args.tinyoncbert_notes_cutoff,
             include_seen_train=args.include_seen_train,
             allow_partial_extractions=args.allow_partial_extractions,
+            include_v8_numeric=not args.no_v8_numeric,
             max_sentences_per_patient=args.max_sentences_per_patient,
             min_sentence_chars=args.min_sentence_chars,
             sent_batch_size=args.sent_batch_size,
@@ -2339,6 +2900,32 @@ def main(argv: list[str] | None = None) -> None:
 
         store = MMAIv23EpisodeStore(args.cache_dir, split=args.split)
         results: dict[str, Any] = {}
+        ob_m = ob_s = None
+        if args.option_b_run_dir is not None:
+            ob_m, ob_s = load_option_b_run(
+                args.option_b_run_dir,
+                device=args.device,
+                prefer_best=True,
+                backbone_override=args.backbone_path,
+            )
+        eff_num_k = (
+            args.num_km_k
+            if args.num_km_k is not None
+            else (
+                int(ob_m.feature_cfg.num_km_k)
+                if ob_m is not None
+                else (128 if store.has_num_cache else 0)
+            )
+        )
+        eff_lex_d = (
+            args.lex_svd_dim
+            if args.lex_svd_dim is not None
+            else (
+                int(ob_m.feature_cfg.lex_svd_dim)
+                if ob_m is not None
+                else (64 if store.has_lex_cache else 0)
+            )
+        )
         if args.tabular_run_dir is not None:
             tab_m, tab_s = load_tabular_run(args.tabular_run_dir, device=args.device, prefer_best=True)
             res_t = evaluate_on_v23(
@@ -2348,25 +2935,36 @@ def main(argv: list[str] | None = None) -> None:
                 context_size=args.context_size,
                 query_size=args.query_size,
                 sent_km_k=args.sent_km_k,
+                num_km_k=eff_num_k,
+                num_km_tau=args.num_km_tau,
+                lex_svd_dim=eff_lex_d,
+                numeric_factor_boost=args.numeric_factor_boost,
                 seed=args.seed,
                 notes_only_prob=args.notes_only_prob,
             )
             res_t["checkpoint_step"] = int(tab_s.get("step", -1))
             results["tabular_pfn"] = res_t
-        if args.option_b_run_dir is not None:
-            ob_m, ob_s = load_option_b_run(
-                args.option_b_run_dir,
-                device=args.device,
-                prefer_best=True,
-                backbone_override=args.backbone_path,
+        if ob_m is not None:
+            ob_target = (
+                ob_m
+                if (
+                    ob_m.temporal_encoder is not None
+                    and ob_m.temporal_encoder.has_note_numeric
+                    and store.has_note_stream_cache
+                )
+                else ob_m.tabular_head
             )
             res_b = evaluate_on_v23(
-                ob_m.tabular_head,
+                ob_target,
                 store,
                 studies=args.studies,
                 context_size=args.context_size,
                 query_size=args.query_size,
                 sent_km_k=args.sent_km_k,
+                num_km_k=eff_num_k,
+                num_km_tau=args.num_km_tau,
+                lex_svd_dim=eff_lex_d,
+                numeric_factor_boost=args.numeric_factor_boost,
                 seed=args.seed,
                 notes_only_prob=args.notes_only_prob,
             )

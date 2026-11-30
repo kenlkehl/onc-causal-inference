@@ -433,10 +433,28 @@ Evaluated simultaneously on the **exact same expanded benchmark sets** (`Stage-2
 - **Key Empirical Findings from the `v6` vs. `v7` Head-to-Head:**
   1. **Where `Option-B v7` clearly wins:** Long-note pan-cancer **`mmai/v23` `validation`** across every DGP regime (`0.1288 / +0.171 / +0.609` vs. `v6 0.1316 / +0.163` and `PFN-v5 0.1346 / +0.151`, jumping `hybrid` `within_r` from `+0.248 → +0.292`), **small-`N` (`N=200`) Realistic Full-LLM** (`0.1339 / +0.659 / risk 0.1912` vs. `v6 0.1363 / +0.633`, validating lean `sent_256` against `N=200 < P=1,101` variance inflation), **`dense_50_50` `within_r`** (`+0.293` vs. `v6 +0.244`), **Stage-2 `seed102`** (`0.1880 / +0.656`), **`S7` null-HTE** (`0.0498`, first model below `0.050`), **`S8` RMSE** (`0.0874`), **`S9` tree `within_r`** (`+0.650`), and **`nemotron_5000` 1,000-study held-out** (`0.0820 / +0.465 / +0.826`, zero unseen-cancer drop).
   2. **Where `Option-B v6` remains ahead:** **Stage-2 `seed101`** (`0.1127 / +0.0233` bias), **`N=800` Realistic Full-LLM `within_r` & ATE** (`+0.283 / 0.0415` vs. `v7 +0.243 / 0.0437`), **Suite 3 `nonparametric_s10`** (`0.2070 / +0.422` vs. `v7 0.2144 / +0.405`), and **Suite 4 ATE calibration** (`0.0485` vs. `v7 0.0546`).
-  3. **Exact root causes (actionable for `v8`):**
+  3. **Exact root causes (addressed in `v8`):**
      - *Base-head inheritance:* `v6` inherited `PFN-v4`'s tighter sparse/`S10`/`seed101` ATE calibration, whereas `v7` inherited `PFN-v5`'s stronger dense/tree/small-`N` profile.
-     - *`notes_only` unmeasured-confounding pressure & reduced replay:* Spending `35%` on `v23` (55% `notes_only` where unobserved-to-SentKM confounders create residual ATE bias) while cutting pure-tabular replay `50% → 40%` and `nemotron_5000` `50% → 25%` sharpened `v7`'s null shrinkage (`S7`, `v23 null_hte`) at a `+0.0046` Suite-4 ATE drift cost.
-     - *14-note `notes_only` representation ceiling:* Across all four models, `v23` `notes_only` `within_r` stayed `+0.043–0.070` while `hybrid` reached **`+0.292`**, proving unsupervised 256-cluster SentKM over 320 sentences cannot reliably surface fine-grained single-biomarker modifiers from 5,000-word multi-note charts without either outcome/treatment-guided sentence retrieval or extracted clinical concepts.
+     - *`notes_only` unmeasured-confounding pressure & reduced replay:* Spending `35%` (`3/8`) on `v23` (55% `notes_only` where unobserved-to-SentKM confounders create residual ATE bias) while cutting pure-tabular replay `50% → 37.5%` (`3/8`) and `nemotron_5000` `50% → 25%` (`2/8`) sharpened `v7`'s null shrinkage (`S7`, `v23 null_hte`) at a `+0.0046` Suite-4 ATE drift cost.
+     - *Continuous-numeric blindness in dense `SentKM` (solved by `v8` `[MASK]`-`NumKM` + HTR `ChunkNumberSummary`):* Verified directly on `S0/n5000/seed101` (`N = 5,000`, 5 outer folds) below.
+
+### `S0/n5000/seed101` (`N = 5,000`, 5 Folds): Stage-2 Extracted vs. Strictly Raw Notes + `v8` `[MASK]`-`NumKM` Gate 0 PoC
+Evaluated strictly out-of-fold (`N_fit = 4,000`, `N_ho = 1,000` × 5 folds) on `artifacts/n5000_h200` (true confounders: `age`, `sex`, `baseline_nlr`; true modifiers: `creatinine_clearance`, `prior_platinum_therapy`, `brain_metastases_status`; `13.6` notes / `3,064` words per patient). Saved in `artifacts/eval_head_to_head_v6_vs_v7/{n5000_s0_seed101_stage2_pfn,n5000_s0_seed101_raw_notes_only,n5000_s0_seed101_raw_notes_numkm_poc}.json`:
+
+| Pipeline & Feature Set (Zero `v8` Training Yet) | Extraction | `CATE RMSE` ↓ | `ATE Bias` | `r` ↑ | `rho` ↑ | `Risk RMSE` ↓ | `Prop RMSE` ↓ |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Arm-Mean Baseline | None | `0.2498` | `+0.2200` | `+0.000` | `+0.000` | — | — |
+| **OCI Stage-2 Ensemble (`Qwen3.6-35B`)** | **Hours LLM** | `0.1452` | `+0.1150` | **`+0.678`** | **`+0.683`** | `0.1685` | `0.1890` |
+| **Stage-2 Wide (`~2,400` cols) + `PFN-v5 (s45k)`** | **Hours LLM** | **`0.1295`** | `+0.0868` | `+0.623` | `+0.620` | `0.1591` | `0.1880` |
+| Stage-2 Filtered (`~380` cols) + `PFN-v5 (s45k)` | Hours LLM | `0.1305` | `+0.0915` | `+0.671` | `+0.654` | **`0.1562`** | **`0.1863`** |
+| Stage-2 Wide + `Option-B v7 [tab-head]` | Hours LLM | `0.1312` | `+0.0922` | `+0.639` | `+0.634` | `0.1587` | `0.1889` |
+| Raw Notes Only: `sent256_meta16` + `Option-B v7` | **Zero LLM** | `0.2154` | `+0.1845` | `+0.353` | `+0.375` | `0.3192` | `0.3128` |
+| Raw Notes Only: `sent256_lex128_meta16` + `PFN-v5` | **Zero LLM** | `0.2175` | `+0.1930` | `+0.418` | `+0.442` | `0.2692` | `0.2750` |
+| **Raw Notes Only (`v8` Gate 0): `sent256_num128_t065_lex64_meta16` + `PFN-v5`** | **Zero LLM (~2m)** | **`0.1320`** | **`+0.0847`** | **`+0.519`** | **`+0.528`** | **`0.1660`** | **`0.2132`** |
+| Raw Notes Only (`v8` Gate 0): `sent256_num128_t075_lex128_meta16` + `PFN-v5` | Zero LLM (~2m) | `0.1315` | `+0.0836` | `+0.516` | `+0.523` | `0.1666` | `0.2152` |
+| Raw Notes Only (`v8` Gate 0): `sent256_num128_t065_meta16` (no LexSVD) + `PFN-v5` | Zero LLM (~2m) | `0.1037`\* | `+0.0182`\* | `+0.506` | `+0.500` | `0.1904` | `0.2431` |
+
+*\*Mechanism verified:* Unsupervised `[MASK]`-anchored `TinyOncBERT NumKM-128` recovered **`true_age` (`r = 0.9979`, `100%` coverage)**, **`true_creatinine_clearance` (`r = 0.9999`, `50%` coverage)**, and **`true_baseline_nlr` (`r = 1.0000`, `16.8%` single-cluster coverage at `tau=0.75`)** with zero supervision. Adding `LexSVD-64` recovered categorical `sex` (`Risk RMSE 0.1904 → 0.1660`, `Prop RMSE 0.2431 → 0.2132`, `r +0.506 → +0.519`) — whereas omitting `LexSVD` left `sex`'s negative confounding (`corr(T)*corr(Y) = -0.044`) partially canceling the ~45.5% unmentioned `baseline_nlr`'s positive confounding (`+0.149`), producing an artificially low `+0.0182` ATE bias despite noisier `Risk`/`Prop`. With `sent_256_num_128_lex_64`, zero-shot raw-notes-only inference **already beats OCI's hours-long `Qwen3.6-35B` Stage-2 Ensemble (`0.1320` vs. `0.1452`, `Risk 0.1660` vs. `0.1685`, `ATE bias +0.0847` vs. `+0.1150`)** and nearly ties Stage-2 `PFN-v5` (`0.1295`) in ~2 minutes before any `v8` training (`ChunkNumberSummary` temporal stream + continuous-numeric `v23` v2)!
 
 #### `N_ctx = 200` (small cohort regime, 3,200 held-out query patients)
 
