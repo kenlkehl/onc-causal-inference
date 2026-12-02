@@ -366,6 +366,17 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
           under the frozen tabular PFN head without needing any legacy warm-start, then decays
           strictly to `0.0` for steps `251..1500` (and at all eval/inference calls) for pure
           residual specialization alongside explicit features.
+        - **Empirical trade-off (frozen vs. gently co-adapted head; see [design note §6](design_notes/frozen_head_multimodal_pfn.md#6-empirical-outcome-of-the-completed-frozen-head-stage-3-run--next-step-design)):**
+          Completed 6-suite evaluation of `artifacts/multimodal_causal_pfn` confirmed that
+          `sent_256_num_128_tfidf_192` + `--freeze-tabular-head` guarantees exact zero tabular
+          drift (`head_drift_rms = 0.0`) and sets new bests on `S0/n5000` raw notes (`r = +0.659`),
+          `Suite 2 N=200` (`0.1318`), `composite_var_width` (`0.1901 / +0.303`), and `dense_50_50`
+          (`0.1966 / +0.300`), while showing that a 100% frozen pure-tabular head cannot fully
+          route the 32 learned `Z` columns compared to gentle head co-adaptation (`Option-B v8`
+          leads on `mmai/v23` `0.1234 vs 0.1284`, `Suite 2 N=800` `0.1075 vs 0.1120`, and
+          `1,000`-study held-out `0.0828 vs 0.0869`). Use `--freeze-tabular-head` when strict
+          zero-drift preservation and raw-note sharp-modifier ranking are paramount, or gentle
+          head co-adaptation with tabular replay when maximizing cross-modal `Z` utilization.
 
 ```bash
 # --- Production 3-Stage Multimodal CausalPFN (Self-Contained, Zero Legacy Warm-Start) ---

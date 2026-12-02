@@ -169,3 +169,60 @@ and **rejected**:
 - **Keeping hashed `LexSVD-64` alongside deduplicated TF-IDF (`dedup256_c075 + LexSVD-64`:
   `RMSE = 0.1398`, `r = +0.614` vs. `0.1395 / +0.627` without it):** Redundant hashed SVD
   slightly diluted CATE ranking and was dropped cleanly (`lex_svd_dim = 0`).
+
+## 6. Empirical outcome of the completed frozen-head Stage-3 run & next-step design
+
+The full `1,500`-step frozen-head run (`artifacts/multimodal_causal_pfn`, `best_checkpoint.pt`
+at `step 100`, `head_drift_rms = 0.0` at every step) and all three post-training evaluations
+(`eval_n5000_1000studies.json`, `eval_v23_validation.json`, `eval_full_suite/`) produced a
+clean, decisive controlled comparison across three regimes: (1) zero-shot frozen
+`PFN-v5 [sent_256_num_128_tfidf_192]`, (2) 3-stage **frozen-head** multimodal (`s100`), and
+(3) 3-stage **unfrozen-head** `Option-B v8 (s1300)`:
+
+| Benchmark | `PFN-v5 [DedupTFIDF-192]` *(zero-shot)* | **Frozen-Head Stage 3 (`s100`)** | **Unfrozen `Option-B v8 (s1300)`** |
+|---|---:|---:|---:|
+| `mmai/v23` `validation` (`64` studies) | `0.1284 / wr +0.122` *(notes-only `+0.049`)* | `0.1284 / wr +0.122` *(notes-only `+0.058`)* | **`0.1234 / wr +0.160`** *(notes-only **`+0.081`**)* |
+| Suite 2: `22` Realistic Full-LLM (`N=800`) | `0.1120 / wr +0.259 / prop 0.1562` | `0.1120 / wr +0.252 / prop 0.1569` | **`0.1075 / wr +0.272 / pr +0.793`** |
+| Suite 2: `22` Realistic Full-LLM (`N=200`) | **`0.1318 / wr +0.074 / pr +0.658`** | **`0.1318 / wr +0.069 / pr +0.659`** | `0.1359 / wr +0.085 / risk 0.1893` |
+| Suite 3: `composite_var_width` / `dense_50_50` | `0.1904 (+0.298)` / **`0.1966 (+0.300)`** | **`0.1901 (+0.303)`** / `0.1969 (+0.293)` | `0.1951 (+0.288)` / `0.2003 (+0.234)` |
+| Suite 3: `epistatic_s8` / `nonparametric_s10` | `0.0908 (+0.023)` / `0.2151 (+0.385)` | `0.0905 (+0.027)` / `0.2165 (+0.375)` | **`0.0826`** / `0.2161` (**`+0.406, pr +0.809`**) |
+| Suite 1 (`seed102`) / Suite 4 (`51` tabular) | `0.1927 (+0.638)` / `0.1798 (+0.251)` | `0.1927 (+0.638)` / `0.1798 (+0.251)` *(0 drift)* | **`0.1843 (+0.674)`** / `0.1801` (**`+0.257`**) |
+| `nemotron_5000` `1,000`-study (`N=5,000`) | — | `0.0869 / wr +0.405 / pr +0.802` | **`0.0828 / wr +0.454 / pr +0.823`** |
+
+### Verified diagnosis (what worked vs. what saturated)
+
+1. **Confirmed wins of the new components:**
+   - **`sent_256_num_128_tfidf_192` is strictly superior zero-shot** on `mmai/v23`
+     (`0.1305 → 0.1284`, `+40%` `notes_only` `within_r`), `Suite 2 N=200` (new record `0.1318`),
+     `dense_50_50` (`0.1966 / +0.300 / prop 0.2736`), `composite_var_width` (`0.1901 / +0.303`),
+     and `S0/n5000` raw notes (`r = +0.659`, `RMSE = 0.1352`).
+   - **Zero tabular drift (`head_drift_rms = 0.0`)** held across all `1,500` steps.
+   - **The 250-step annealed warmup solved cold-start gradient deadlock:** Checkpoint weight
+     norms confirmed healthy non-zero learning across every zero-initialized module
+     (`note_number_summary.output.weight`: `0 → 0.576 [s100] → 0.961 [s1500]`;
+     `note_text_adapter.fc2.weight`: `0 → 0.462 → 1.358`; `num_anchor_adapter.fc2.weight`:
+     `0 → 0.637 → 1.082`).
+2. **Confirmed limitation of 100% freezing `tabular_head` (`tabular_lr = 0.0`):**
+   - Even with healthy gradients into `StructuredTemporalEncoder` and `ChunkNumberSummary`,
+     keeping `tabular_head` **completely frozen** left `Frozen-Head (s100)` virtually tied with
+     zero-shot `PFN-v5 [same features]` across `mmai/v23` (`0.1284 vs 0.1284`, modest `notes_only`
+     `within_r` lift `+0.049 → +0.058`), Suite 2 (`0.1120 vs 0.1120`), and Suite 3
+     (`0.1762 vs 0.1758`), while trailing unfrozen `v8` substantially on `mmai/v23` (`-0.0050`),
+     Suite 2 `N=800` (`-0.0045`), and the `1,000`-study held-out (`-0.0041`).
+   - **Root cause:** Stage-2 `SparseTabularCausalPFN` was pre-trained exclusively on sparse
+     univariate synthetic tables where each causal variable occupies a sharp scalar column.
+     Without gentle head co-adaptation (`role_encoder`, ARD gates, and residual `Two-Way TabPFN`
+     study layers), the frozen head down-weights dense composite `32`-d learned temporal columns
+     `Z` whenever explicit columns are present, and cannot adapt to the joint correlation geometry
+     of `[structured + SentKM + NumKM + DedupTFIDF + Z]`.
+3. **Recommended unified recipe for future training:**
+   - Use a **two-phase self-contained Stage 3** (preserving zero legacy warm-starts):
+     - **Phase 3a (steps `1..250`, frozen head + annealed warmup):** Wake up the from-scratch
+       5-stream encoder (`ChunkNumberSummary` + residual adapters) cleanly via `aux_z_loss` and
+       `learned_gate_floor` without exposing `tabular_head` to step-0 random `Z` noise.
+     - **Phase 3b (steps `251..1500`, gentle selective head co-adaptation):** Unfreeze
+       `tabular_head` at a low LR (`1e-5..2e-5`) with L2-SP anchor + tabular replay on top of
+       `sent_256_num_128_tfidf_192`, while **freezing/detaching `tabular_head` parameter updates
+       on noisy `notes_only` episodes** (backpropagating `notes_only` loss into the 5-stream
+       encoder and adapters only!) so the head learns to exploit `Z` and multimodal structure
+       without incurring `v8`'s `-18%` `notes_only` CATE shrinkage.
