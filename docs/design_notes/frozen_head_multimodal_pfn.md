@@ -215,14 +215,20 @@ clean, decisive controlled comparison across three regimes: (1) zero-shot frozen
      study layers), the frozen head down-weights dense composite `32`-d learned temporal columns
      `Z` whenever explicit columns are present, and cannot adapt to the joint correlation geometry
      of `[structured + SentKM + NumKM + DedupTFIDF + Z]`.
-3. **Recommended unified recipe for future training:**
-   - Use a **two-phase self-contained Stage 3** (preserving zero legacy warm-starts):
-     - **Phase 3a (steps `1..250`, frozen head + annealed warmup):** Wake up the from-scratch
-       5-stream encoder (`ChunkNumberSummary` + residual adapters) cleanly via `aux_z_loss` and
-       `learned_gate_floor` without exposing `tabular_head` to step-0 random `Z` noise.
-     - **Phase 3b (steps `251..1500`, gentle selective head co-adaptation):** Unfreeze
-       `tabular_head` at a low LR (`1e-5..2e-5`) with L2-SP anchor + tabular replay on top of
-       `sent_256_num_128_tfidf_192`, while **freezing/detaching `tabular_head` parameter updates
-       on noisy `notes_only` episodes** (backpropagating `notes_only` loss into the 5-stream
-       encoder and adapters only!) so the head learns to exploit `Z` and multimodal structure
-       without incurring `v8`'s `-18%` `notes_only` CATE shrinkage.
+3. **Implemented unified recipe (`scripts/train_multimodal_pfn_h200.sh`, `artifacts/multimodal_causal_pfn_coadapt`):**
+   - Implemented directly in `oci/longitudinal/option_b.py` via `--tabular-freeze-steps 250`
+     and `--detach-head-on-notes-only` as a **two-phase self-contained Stage 3** (preserving
+     zero legacy warm-starts; `FREEZE_TABULAR_HEAD=1` retains the permanent frozen-head option):
+     - **Phase 3a (steps `1..250`, frozen head + annealed warmup):** Holds `tabular_head`
+       strictly frozen (`lr = 0`, `head_drift_rms = 0`, `0%` tabular replay) while waking up
+       the from-scratch 5-stream encoder (`ChunkNumberSummary` + residual adapters) via
+       `aux_z_loss` (`0.35 → 0.0`) and `learned_gate_floor` (`0.20 → 0.0`) without exposing
+       `tabular_head` to step-0 random `Z` noise.
+     - **Phase 3b (steps `251..1500`, selective gentle head co-adaptation):** Gently unfreezes
+       `tabular_head` (`tabular_lr = 2e-5`, L2-SP `anchor_weight = 2e-4`, `50%` pure-tabular
+       replay / `25%` `mmai/v23` / `25%` `nemotron_5000`) on `sent_256_num_128_tfidf_192`, while
+       **temporarily freezing `tabular_head` on noisy `notes_only` micro-steps**
+       (`--detach-head-on-notes-only`: backpropagating `notes_only` loss through the head into
+       the 5-stream encoder and adapters only, with exact zero head parameter gradients) so the
+       head learns to route `Z` and multimodal structure without incurring `v8`'s `-18%`
+       `notes_only` CATE shrinkage.

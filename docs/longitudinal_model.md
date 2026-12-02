@@ -339,44 +339,35 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
         with rebalanced `50%` pure-tabular replay / `25%` `mmai/v23` v2 / `25%` `nemotron_5000`
         (`35%` notes-only dropout) and tighter L2-SP anchor (`2e-4`) to combine raw-note numeric
         causality with `v6`-grade sparse tabular ATE calibration.
-   - **Production 3-Stage Frozen-Head Multimodal Pipeline (`scripts/train_multimodal_pfn_h200.sh`;
+   - **Production 3-Stage Multimodal Pipeline (`scripts/train_multimodal_pfn_h200.sh`;
      see [design note](design_notes/frozen_head_multimodal_pfn.md)):**
      Consolidates the final architecture into a clean, self-contained 3-stage training recipe with
      **zero legacy warm-start chain**:
      1. **Stage 1 (frozen):** Distilled clinical text encoder (`TinyOncBERT`, `artifacts/tinyoncbert_6l_384d`).
-     2. **Stage 2 (frozen):** Pure-tabular causal foundation model (`SparseTabularCausalPFN`, kept
-        strictly frozen via `--freeze-tabular-head` so there is zero weight drift, zero tabular
-        forgetting, zero HTE over-shrinkage on noisy notes, and zero pure-tabular replay needed).
-     3. **Stage 3 (from scratch):** Train the 5-stream `StructuredTemporalEncoder` (`labs`, `vitals`,
-        `encounters`, `pros`, and chronological notes with HTR's `ChunkNumberSummary` + zero-init
-        residual embedding adapters `--enable-text-adapter` for per-note and numeric-anchor states)
-        cleanly from random initialization underneath the frozen Stage-1 and Stage-2 backbones on
-        100% multimodal/notes-only episodes (50% backbone-disjoint `mmai/v23` + 50% `nemotron_5000`),
-        paired with:
-        - **Context-Only Correlation-Deduplicated Unhashed Clinical TF-IDF
-          (`sent_256_num_128_tfidf_192`, zero LLM):** Replaces hashed `LexSVD` with unhashed
-          1–2gram clinical TF-IDF (`cand_vocab = 1500`) pruned strictly on context rows to `192`
-          columns with pairwise `|r| <= 0.60` (`extract_dedup_tfidf_features`, plus
-          `project_dedup_tfidf_from_dense` on cached `mmai/v23` `lex_csr_*` memmaps for zero cache
-          rebuild), eliminating both hash collisions and pronoun/synonym slot crowding.
-        - **Annealed From-Scratch Temporal Warmup (`--aux-z-loss-weight 0.35
-          --learned-gate-floor 0.20 --temporal-warmup-steps 250`):** During steps `1..250`,
-          combines a `Z`-only auxiliary in-context loss (`0.35 → 0.0`) with a smooth affine linear
-          ARD gate floor on the 32 learned columns (`0.20 → 0.0`) so all 5 streams wake up cleanly
-          under the frozen tabular PFN head without needing any legacy warm-start, then decays
-          strictly to `0.0` for steps `251..1500` (and at all eval/inference calls) for pure
-          residual specialization alongside explicit features.
-        - **Empirical trade-off (frozen vs. gently co-adapted head; see [design note §6](design_notes/frozen_head_multimodal_pfn.md#6-empirical-outcome-of-the-completed-frozen-head-stage-3-run--next-step-design)):**
-          Completed 6-suite evaluation of `artifacts/multimodal_causal_pfn` confirmed that
-          `sent_256_num_128_tfidf_192` + `--freeze-tabular-head` guarantees exact zero tabular
-          drift (`head_drift_rms = 0.0`) and sets new bests on `S0/n5000` raw notes (`r = +0.659`),
-          `Suite 2 N=200` (`0.1318`), `composite_var_width` (`0.1901 / +0.303`), and `dense_50_50`
-          (`0.1966 / +0.300`), while showing that a 100% frozen pure-tabular head cannot fully
-          route the 32 learned `Z` columns compared to gentle head co-adaptation (`Option-B v8`
-          leads on `mmai/v23` `0.1234 vs 0.1284`, `Suite 2 N=800` `0.1075 vs 0.1120`, and
-          `1,000`-study held-out `0.0828 vs 0.0869`). Use `--freeze-tabular-head` when strict
-          zero-drift preservation and raw-note sharp-modifier ranking are paramount, or gentle
-          head co-adaptation with tabular replay when maximizing cross-modal `Z` utilization.
+     2. **Stage 2 (base head):** Pure-tabular causal foundation model (`SparseTabularCausalPFN`,
+        `artifacts/tabular_causal_pfn_v5_h200`).
+     3. **Stage 3 (from scratch, two-phase selective co-adaptation):** Trains the 5-stream
+        `StructuredTemporalEncoder` (`labs`, `vitals`, `encounters`, `pros`, and chronological
+        notes with HTR's `ChunkNumberSummary` + zero-init residual embedding adapters
+        `--enable-text-adapter` for per-note and numeric-anchor states) cleanly from random
+        initialization alongside **context-only correlation-deduplicated unhashed clinical TF-IDF**
+        (`sent_256_num_128_tfidf_192`, `max_corr = 0.60`, `cand_vocab = 1500`):
+        - **Phase 3a (steps `1..250`, frozen-head annealed warmup):** Holds `tabular_head`
+          strictly frozen (`--tabular-freeze-steps 250`, `tabular_lr = 0.0`, `head_drift_rms = 0.0`,
+          `0%` tabular replay → `50%` `mmai/v23` + `50%` `nemotron_5000`) while combining a
+          `Z`-only auxiliary in-context loss (`--aux-z-loss-weight 0.35 → 0.0`) with a smooth
+          affine linear ARD gate floor (`--learned-gate-floor 0.20 → 0.0`) so all 5 streams wake
+          up cleanly without legacy warm-starts.
+        - **Phase 3b (steps `251..1500`, selective gentle head co-adaptation):** Gently unfreezes
+          `tabular_head` (`--tabular-lr 2e-5`, L2-SP `--anchor-weight 2e-4`) on a rebalanced 3-way
+          mixture (`25%` `mmai/v23` + `25%` `nemotron_5000` + `50%` pure-tabular replay) with
+          `--detach-head-on-notes-only` enabled — temporarily freezing `tabular_head` on noisy
+          `notes_only` micro-steps so causal gradients train `ChunkNumberSummary` + residual
+          adapters without inducing unmeasured-confounding CATE shrinkage on `tabular_head`.
+          *(Pass `FREEZE_TABULAR_HEAD=1` / `--freeze-tabular-head` to run the permanent
+          zero-drift frozen-head ablation evaluated in `artifacts/multimodal_causal_pfn`; see
+          [design note §6](design_notes/frozen_head_multimodal_pfn.md#6-empirical-outcome-of-the-completed-frozen-head-stage-3-run--next-step-design)
+          for the full frozen vs. co-adapted empirical comparison.)*
 
 ```bash
 # --- Production 3-Stage Multimodal CausalPFN (Self-Contained, Zero Legacy Warm-Start) ---

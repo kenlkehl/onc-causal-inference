@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 import inspect
 import json
@@ -2573,6 +2574,86 @@ def _sample_log_uniform_int(rng: np.random.Generator, lo: int, hi: int) -> int:
     return int(max(lo, min(hi, round(val))))
 
 
+def _set_tabular_head_trainable(model: MultimodalTabularPFN, trainable: bool) -> None:
+    """Toggle ``requires_grad`` and train/eval mode on ``model.tabular_head`` atomically."""
+    head = model.tabular_head
+    for param in head.parameters():
+        param.requires_grad_(trainable)
+    head.train(trainable)
+
+
+@contextmanager
+def _temporary_freeze_tabular_head(model: MultimodalTabularPFN, freeze: bool):
+    """Temporarily freeze ``model.tabular_head`` during a single micro-step.
+
+    Gradients still flow faithfully through the frozen head back into
+    ``model.temporal_encoder`` (and residual text/numeric adapters), while
+    ``tabular_head`` parameters accumulate zero gradient from this micro-step.
+    """
+    if not freeze:
+        yield
+        return
+    head = model.tabular_head
+    was_training = head.training
+    prev_req = [param.requires_grad for param in head.parameters()]
+    head.eval()
+    for param in head.parameters():
+        param.requires_grad_(False)
+    try:
+        yield
+    finally:
+        for param, req in zip(head.parameters(), prev_req):
+            param.requires_grad_(req)
+        head.train(was_training)
+
+
+def _build_option_b_scheduler(
+    optimizer: torch.optim.Optimizer,
+    *,
+    steps: int,
+    warmup_steps: int,
+    tab_group_idx: int | None,
+    tabular_freeze_steps: int,
+) -> torch.optim.lr_scheduler.LambdaLR:
+    """Build cosine-with-warmup scheduler with optional delayed Phase-3b unfreeze for tabular head."""
+    total_steps = max(int(steps), 1)
+    wu = min(max(int(warmup_steps), 0), total_steps)
+    freeze_k = max(0, int(tabular_freeze_steps))
+    if freeze_k <= 0 or tab_group_idx is None:
+        return get_cosine_schedule_with_warmup(
+            optimizer,
+            num_warmup_steps=wu,
+            num_training_steps=total_steps,
+        )
+
+    def _temp_lambda(cur_step: int) -> float:
+        if wu > 0 and cur_step < wu:
+            return float(cur_step) / float(max(1, wu))
+        progress = float(cur_step - wu) / float(max(1, total_steps - wu))
+        progress = min(1.0, max(0.0, progress))
+        return 0.5 * (1.0 + math.cos(math.pi * progress))
+
+    rem = max(1, total_steps - freeze_k)
+    tab_wu = min(max(1, wu), rem)
+
+    def _tab_lambda(cur_step: int) -> float:
+        if cur_step < freeze_k:
+            return 0.0
+        pos = cur_step - freeze_k
+        if pos < tab_wu:
+            return float(pos + 1) / float(tab_wu)
+        peak_pos = tab_wu - 1
+        decay_steps = max(1, rem - peak_pos)
+        progress = min(1.0, max(0.0, float(pos - peak_pos) / float(decay_steps)))
+        return 0.5 * (1.0 + math.cos(math.pi * progress))
+
+    lambdas = [
+        _tab_lambda if idx == tab_group_idx else _temp_lambda
+        for idx in range(len(optimizer.param_groups))
+    ]
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lambdas)
+
+
 def train_option_b(
     *,
     run_dir: str | Path,
@@ -2615,6 +2696,8 @@ def train_option_b(
     aux_z_loss_weight: float = 0.0,
     learned_gate_floor: float = 0.0,
     temporal_warmup_steps: int = 0,
+    tabular_freeze_steps: int = 0,
+    detach_head_on_notes_only: bool = False,
     warmup_steps: int = 30,
     save_every: int = 100,
     eval_every: int = 100,
@@ -2734,6 +2817,8 @@ def train_option_b(
             "aux_z_loss_weight": float(aux_z_loss_weight),
             "learned_gate_floor": float(learned_gate_floor),
             "temporal_warmup_steps": int(temporal_warmup_steps),
+            "tabular_freeze_steps": 0 if option_b_cfg.freeze_tabular_head else int(max(0, tabular_freeze_steps)),
+            "detach_head_on_notes_only": bool(detach_head_on_notes_only),
             "best_eval_cate_rmse": best_eval_cate,
         }
         if bank is not None:
@@ -2790,6 +2875,9 @@ def train_option_b(
             )
 
     head_frozen = bool(model.option_b_cfg.freeze_tabular_head)
+    effective_freeze_steps = 0 if head_frozen else max(0, int(tabular_freeze_steps))
+    if effective_freeze_steps > 0 and model.temporal_encoder is None:
+        raise ValueError("tabular_freeze_steps > 0 requires learned_temporal_dim > 0")
     del tab_init_model
     anchor_snapshot = (
         {k: v.to(dev) for k, v in anchor_snapshot_cpu.items()}
@@ -2825,17 +2913,41 @@ def train_option_b(
             file=sys.stderr,
             flush=True,
         )
+    elif effective_freeze_steps > 0 or detach_head_on_notes_only:
+        n_temp_params = sum(p.numel() for p in param_groups[temp_group_idx]["params"]) if temp_group_idx is not None else 0
+        n_tab_params = sum(p.numel() for p in tab_params)
+        p2_range = (
+            f"steps {effective_freeze_steps + 1}..{steps}"
+            if effective_freeze_steps < steps
+            else "none (freeze_steps >= steps)"
+        )
+        print(
+            f"[option_b] 2-phase selective co-adaptation: Phase 3a frozen-head warmup "
+            f"(steps 1..{min(effective_freeze_steps, steps)}, 0% tabular replay) -> Phase 3b gentle co-adaptation "
+            f"({p2_range}, tab_lr={tabular_lr:g}, anchor={anchor_weight:g}, "
+            f"detach_head_on_notes_only={bool(detach_head_on_notes_only)}); "
+            f"temporal={n_temp_params:,} params, tabular={n_tab_params:,} params",
+            file=sys.stderr,
+            flush=True,
+        )
 
     optimizer = torch.optim.AdamW(param_groups)
-    scheduler = get_cosine_schedule_with_warmup(
+    scheduler = _build_option_b_scheduler(
         optimizer,
-        num_warmup_steps=min(warmup_steps, max(steps, 1)),
-        num_training_steps=max(steps, 1),
+        steps=steps,
+        warmup_steps=warmup_steps,
+        tab_group_idx=tab_group_idx,
+        tabular_freeze_steps=effective_freeze_steps,
     )
     if saved_opt_state is not None:
         optimizer.load_state_dict(saved_opt_state)
     if saved_sched_state is not None:
         scheduler.load_state_dict(saved_sched_state)
+        # Re-sync param-group LRs against active schedule (important if resuming across phase boundary or extended steps)
+        for grp, base_lr, fn in zip(
+            optimizer.param_groups, scheduler.base_lrs, scheduler.lr_lambdas
+        ):
+            grp["lr"] = base_lr * fn(scheduler.last_epoch)
 
     train_designs = split_designs(bank, "train") if bank is not None else None
     pbank_str = str(pbank_local) if pbank_local is not None else None
@@ -2866,7 +2978,8 @@ def train_option_b(
         _release_host_memory()
         tab_ev = None
         if tabular_eval_studies > 0:
-            if head_frozen and cached_tab_ev is not None:
+            head_still_frozen = bool(head_frozen or (cur_step <= effective_freeze_steps))
+            if head_still_frozen and cached_tab_ev is not None:
                 tab_ev = cached_tab_ev
             else:
                 tab_ev = evaluate_tabular(
@@ -2880,7 +2993,7 @@ def train_option_b(
                     compute_baselines=False,
                     num_workers=eval_workers,
                 )
-                if head_frozen:
+                if head_still_frozen:
                     cached_tab_ev = tab_ev
                 _release_host_memory()
         v23_ev = None
@@ -2970,42 +3083,51 @@ def train_option_b(
     if start_step >= steps:
         return {"step": start_step, "best_eval_cate_rmse": best_eval_cate}
 
-    # Build deterministic 2-way or 3-way micro-step schedule per gradient accumulation step
-    if head_frozen:
+    # Build deterministic phase-aware micro-step schedule per gradient accumulation step.
+    # During Phase 3a (frozen tabular head: freeze_tabular_head or step <= effective_freeze_steps),
+    # 0% pure-tabular replay is run so 100% of micro-steps train the multimodal temporal encoder.
+    def _frozen_phase_counts() -> tuple[int, int, int]:
         if model.temporal_encoder is None:
-            raise ValueError("freeze_tabular_head=True requires learned_temporal_dim > 0")
-        n_tab_per_step = 0
+            raise ValueError("Frozen tabular head phase requires learned_temporal_dim > 0")
         if v23_train_store is not None and v23_prob > 0.0:
             if not (v23_use_note_stream and v23_train_store.has_note_stream_cache):
                 raise ValueError(
-                    "freeze_tabular_head=True with v23_prob > 0 requires "
+                    "Frozen tabular head phase with v23_prob > 0 requires "
                     "enable_note_numeric_stream=True and a v2 MMAI v23 cache with note streams"
                 )
             tot_w = float(v23_prob) + float(multimodal_prob)
             v23_frac = (float(v23_prob) / tot_w) if tot_w > 0.0 else 0.5
-            n_v23_per_step = max(0, min(grad_accum_steps, int(round(grad_accum_steps * v23_frac))))
-            n_mm_per_step = grad_accum_steps - n_v23_per_step
-        else:
-            n_v23_per_step = 0
-            n_mm_per_step = grad_accum_steps
-    elif v23_train_store is not None and v23_prob > 0.0:
-        n_v23_per_step = max(0, min(grad_accum_steps, int(round(grad_accum_steps * v23_prob))))
-        n_mm_per_step = max(
-            0, min(grad_accum_steps - n_v23_per_step, int(round(grad_accum_steps * multimodal_prob)))
-        )
-        n_tab_per_step = grad_accum_steps - n_v23_per_step - n_mm_per_step
+            nv = max(0, min(grad_accum_steps, int(round(grad_accum_steps * v23_frac))))
+            return nv, grad_accum_steps - nv, 0
+        return 0, grad_accum_steps, 0
+
+    if head_frozen:
+        n_v23_p1, n_mm_p1, n_tab_p1 = _frozen_phase_counts()
+        n_v23_p2, n_mm_p2, n_tab_p2 = n_v23_p1, n_mm_p1, n_tab_p1
     else:
-        n_v23_per_step = 0
-        n_mm_per_step = max(0, min(grad_accum_steps, int(round(grad_accum_steps * multimodal_prob))))
-        n_tab_per_step = grad_accum_steps - n_mm_per_step
+        if v23_train_store is not None and v23_prob > 0.0:
+            n_v23_p2 = max(0, min(grad_accum_steps, int(round(grad_accum_steps * v23_prob))))
+            n_mm_p2 = max(
+                0,
+                min(grad_accum_steps - n_v23_p2, int(round(grad_accum_steps * multimodal_prob))),
+            )
+            n_tab_p2 = grad_accum_steps - n_v23_p2 - n_mm_p2
+        else:
+            n_v23_p2 = 0
+            n_mm_p2 = max(0, min(grad_accum_steps, int(round(grad_accum_steps * multimodal_prob))))
+            n_tab_p2 = grad_accum_steps - n_mm_p2
+        if effective_freeze_steps > 0:
+            n_v23_p1, n_mm_p1, n_tab_p1 = _frozen_phase_counts()
+        else:
+            n_v23_p1, n_mm_p1, n_tab_p1 = n_v23_p2, n_mm_p2, n_tab_p2
 
     def _step_kinds(cur_step: int) -> list[str]:
         step_rng = np.random.default_rng([seed, cur_step, 4099])
-        kinds = (
-            ["v23"] * n_v23_per_step
-            + ["multimodal"] * n_mm_per_step
-            + ["tabular"] * n_tab_per_step
-        )
+        if head_frozen or cur_step <= effective_freeze_steps:
+            nv, nm, nt = n_v23_p1, n_mm_p1, n_tab_p1
+        else:
+            nv, nm, nt = n_v23_p2, n_mm_p2, n_tab_p2
+        kinds = ["v23"] * nv + ["multimodal"] * nm + ["tabular"] * nt
         step_rng.shuffle(kinds)
         return kinds
 
@@ -3061,12 +3183,15 @@ def train_option_b(
                         ),
                     )
 
-    prefetch_workers = num_workers if (n_mm_per_step + n_tab_per_step) > 0 else 0
+    prefetch_workers = num_workers if (n_mm_p1 + n_mm_p2 + n_tab_p2) > 0 else 0
     model.train()
     with _MixedEpisodePrefetcher(
         _train_jobs(), num_workers=prefetch_workers, max_inflight=max_inflight
     ) as prefetcher:
         for step in range(start_step + 1, steps + 1):
+            cur_head_frozen = bool(head_frozen or (step <= effective_freeze_steps))
+            if not head_frozen:
+                _set_tabular_head_trainable(model, not cur_head_frozen)
             optimizer.zero_grad(set_to_none=True)
             mm_losses, tab_losses, v23_losses, aux_z_losses = [], [], [], []
             mm_cates, tab_cates, v23_cates = [], [], []
@@ -3074,6 +3199,7 @@ def train_option_b(
             mm_n_list, tab_n_list, tab_p_list = [], [], []
             v23_n_list, v23_p_list = [], []
             valid_micros = 0
+            n_head_detached_micros = 0
 
             # Annealed from-scratch temporal warmup (decays linearly to 0 after temporal_warmup_steps)
             if temporal_warmup_steps > 0:
@@ -3109,45 +3235,52 @@ def train_option_b(
                         prior=prior,
                     )
                     oracle = torch.stack([ep["true_y0_q"], ep["true_y1_q"]], dim=1)
-                    aux_out: list = []
-                    if want_ns and ep.get("note_stream_ctx") is not None:
-                        ol, pl, sc, _ = model.forward_notes_only_from_explicit(
-                            ep["X_ctx"],
-                            ep["X_q"],
-                            ep["note_stream_ctx"],
-                            ep["note_stream_q"],
-                            ep["t_ctx"],
-                            ep["y_ctx"],
-                            precision=precision,
-                            learned_gate_floor=cur_gate_floor,
-                            aux_z_collector=aux_out if cur_aux_z_weight > 0.0 else None,
-                        )
-                    else:
-                        ol, pl, sc, _ = model.forward_tabular(
-                            ep["X_ctx"], ep["t_ctx"], ep["y_ctx"], ep["X_q"]
-                        )
-                    ep_loss, parts = model.tabular_head.loss_components(
-                        ol, pl, sc, oracle, ep["true_prop_q"], true_roles=None
-                    )
-                    total_ep_loss = ep_loss
-                    if aux_out and cur_aux_z_weight > 0.0:
-                        ol_z, pl_z, sc_z, _ = aux_out[0]
-                        z_loss, _ = model.tabular_head.loss_components(
-                            ol_z, pl_z, sc_z, oracle, ep["true_prop_q"], true_roles=None
-                        )
-                        if torch.isfinite(z_loss):
-                            total_ep_loss = total_ep_loss + cur_aux_z_weight * z_loss
-                            aux_z_losses.append(float(z_loss.detach().item()))
                     ep_meta = ep["meta"]
-                    del ep, aux_out
-                    if torch.isfinite(total_ep_loss) and total_ep_loss.requires_grad:
-                        (total_ep_loss / grad_accum_steps).backward()
-                        valid_micros += 1
-                        v23_losses.append(float(ep_loss.detach().item()))
-                        v23_cates.append(float(parts["cate_loss"]))
-                        v23_props.append(float(parts["propensity_loss"]))
-                        v23_n_list.append(int(ep_meta["n_ctx"]))
-                        v23_p_list.append(int(ep_meta["p"]))
+                    v23_is_notes_only = bool(ep_meta.get("obs_mode") == "notes_only")
+                    detach_head_now = bool(
+                        detach_head_on_notes_only and v23_is_notes_only and not cur_head_frozen
+                    )
+                    aux_out: list = []
+                    with _temporary_freeze_tabular_head(model, detach_head_now):
+                        if want_ns and ep.get("note_stream_ctx") is not None:
+                            ol, pl, sc, _ = model.forward_notes_only_from_explicit(
+                                ep["X_ctx"],
+                                ep["X_q"],
+                                ep["note_stream_ctx"],
+                                ep["note_stream_q"],
+                                ep["t_ctx"],
+                                ep["y_ctx"],
+                                precision=precision,
+                                learned_gate_floor=cur_gate_floor,
+                                aux_z_collector=aux_out if cur_aux_z_weight > 0.0 else None,
+                            )
+                        else:
+                            ol, pl, sc, _ = model.forward_tabular(
+                                ep["X_ctx"], ep["t_ctx"], ep["y_ctx"], ep["X_q"]
+                            )
+                        ep_loss, parts = model.tabular_head.loss_components(
+                            ol, pl, sc, oracle, ep["true_prop_q"], true_roles=None
+                        )
+                        total_ep_loss = ep_loss
+                        if aux_out and cur_aux_z_weight > 0.0:
+                            ol_z, pl_z, sc_z, _ = aux_out[0]
+                            z_loss, _ = model.tabular_head.loss_components(
+                                ol_z, pl_z, sc_z, oracle, ep["true_prop_q"], true_roles=None
+                            )
+                            if torch.isfinite(z_loss):
+                                total_ep_loss = total_ep_loss + cur_aux_z_weight * z_loss
+                                aux_z_losses.append(float(z_loss.detach().item()))
+                        del ep, aux_out
+                        if torch.isfinite(total_ep_loss) and total_ep_loss.requires_grad:
+                            (total_ep_loss / grad_accum_steps).backward()
+                            valid_micros += 1
+                            if detach_head_now:
+                                n_head_detached_micros += 1
+                            v23_losses.append(float(ep_loss.detach().item()))
+                            v23_cates.append(float(parts["cate_loss"]))
+                            v23_props.append(float(parts["propensity_loss"]))
+                            v23_n_list.append(int(ep_meta["n_ctx"]))
+                            v23_p_list.append(int(ep_meta["p"]))
                     continue
 
                 meta, kind, payload, prov = prefetcher.next_item()
@@ -3170,35 +3303,41 @@ def train_option_b(
                     if multimodal_notes_only_prob > 0.0:
                         drop_rng = np.random.default_rng([seed, step, micro_idx, 104729])
                         mm_notes_only = bool(drop_rng.random() < multimodal_notes_only_prob)
+                    detach_head_now = bool(
+                        detach_head_on_notes_only and mm_notes_only and not cur_head_frozen
+                    )
                     aux_out = []
-                    ol, pl, sc, _ = model(
-                        ctx_rows,
-                        q_rows,
-                        notes_only=mm_notes_only,
-                        precision=precision,
-                        learned_gate_floor=cur_gate_floor,
-                        aux_z_collector=aux_out if cur_aux_z_weight > 0.0 else None,
-                    )
-                    ep_loss, parts = model.tabular_head.loss_components(
-                        ol, pl, sc, oracle, true_prop, true_roles=None
-                    )
-                    total_ep_loss = ep_loss
-                    if aux_out and cur_aux_z_weight > 0.0:
-                        ol_z, pl_z, sc_z, _ = aux_out[0]
-                        z_loss, _ = model.tabular_head.loss_components(
-                            ol_z, pl_z, sc_z, oracle, true_prop, true_roles=None
+                    with _temporary_freeze_tabular_head(model, detach_head_now):
+                        ol, pl, sc, _ = model(
+                            ctx_rows,
+                            q_rows,
+                            notes_only=mm_notes_only,
+                            precision=precision,
+                            learned_gate_floor=cur_gate_floor,
+                            aux_z_collector=aux_out if cur_aux_z_weight > 0.0 else None,
                         )
-                        if torch.isfinite(z_loss):
-                            total_ep_loss = total_ep_loss + cur_aux_z_weight * z_loss
-                            aux_z_losses.append(float(z_loss.detach().item()))
-                    del rows, ctx_rows, q_rows, aux_out
-                    if torch.isfinite(total_ep_loss) and total_ep_loss.requires_grad:
-                        (total_ep_loss / grad_accum_steps).backward()
-                        valid_micros += 1
-                        mm_losses.append(float(ep_loss.detach().item()))
-                        mm_cates.append(float(parts["cate_loss"]))
-                        mm_props.append(float(parts["propensity_loss"]))
-                        mm_n_list.append(n_ctx_ep)
+                        ep_loss, parts = model.tabular_head.loss_components(
+                            ol, pl, sc, oracle, true_prop, true_roles=None
+                        )
+                        total_ep_loss = ep_loss
+                        if aux_out and cur_aux_z_weight > 0.0:
+                            ol_z, pl_z, sc_z, _ = aux_out[0]
+                            z_loss, _ = model.tabular_head.loss_components(
+                                ol_z, pl_z, sc_z, oracle, true_prop, true_roles=None
+                            )
+                            if torch.isfinite(z_loss):
+                                total_ep_loss = total_ep_loss + cur_aux_z_weight * z_loss
+                                aux_z_losses.append(float(z_loss.detach().item()))
+                        del rows, ctx_rows, q_rows, aux_out
+                        if torch.isfinite(total_ep_loss) and total_ep_loss.requires_grad:
+                            (total_ep_loss / grad_accum_steps).backward()
+                            valid_micros += 1
+                            if detach_head_now:
+                                n_head_detached_micros += 1
+                            mm_losses.append(float(ep_loss.detach().item()))
+                            mm_cates.append(float(parts["cate_loss"]))
+                            mm_props.append(float(parts["propensity_loss"]))
+                            mm_n_list.append(n_ctx_ep)
                 else:
                     ep = payload
                     X = ep["X"]
@@ -3242,16 +3381,24 @@ def train_option_b(
 
             anchor_val = 0.0
             drift_rms = 0.0
-            if anchor_weight > 0.0 and anchor_snapshot is not None:
-                anc_pen, drift_rms = _anchor_penalty(model.tabular_head, anchor_snapshot)
-                anc_loss = anchor_weight * anc_pen
-                if torch.isfinite(anc_loss):
-                    anc_loss.backward()
-                    anchor_val = float(anc_loss.detach().item())
+            if anchor_snapshot is not None:
+                has_tab_grad = (not cur_head_frozen) and any(p.grad is not None for p in tab_params)
+                if anchor_weight > 0.0 and has_tab_grad:
+                    anc_pen, drift_rms = _anchor_penalty(model.tabular_head, anchor_snapshot)
+                    anc_loss = anchor_weight * anc_pen
+                    if torch.isfinite(anc_loss):
+                        anc_loss.backward()
+                        anchor_val = float(anc_loss.detach().item())
+                else:
+                    with torch.no_grad():
+                        _, drift_rms = _anchor_penalty(model.tabular_head, anchor_snapshot)
 
             if valid_micros > 0:
-                all_trainable = [p for grp in param_groups for p in grp["params"]]
-                torch.nn.utils.clip_grad_norm_(all_trainable, max_norm=1.0)
+                all_trainable = [
+                    p for grp in param_groups for p in grp["params"] if p.grad is not None
+                ]
+                if all_trainable:
+                    torch.nn.utils.clip_grad_norm_(all_trainable, max_norm=1.0)
                 optimizer.step()
             scheduler.step()
 
@@ -3266,9 +3413,11 @@ def train_option_b(
                 ),
                 "tabular_lr": (
                     float(optimizer.param_groups[tab_group_idx]["lr"])
-                    if tab_group_idx is not None
+                    if (tab_group_idx is not None and not cur_head_frozen)
                     else 0.0
                 ),
+                "tabular_head_frozen": cur_head_frozen,
+                "n_head_detached_micros": n_head_detached_micros,
                 "mm_loss": float(np.mean(mm_losses)) if mm_losses else None,
                 "mm_cate_loss": float(np.mean(mm_cates)) if mm_cates else None,
                 "mm_prop_loss": float(np.mean(mm_props)) if mm_props else None,
@@ -3402,6 +3551,17 @@ def _build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--aux-z-loss-weight", type=float, default=0.0)
     tr.add_argument("--learned-gate-floor", type=float, default=0.0)
     tr.add_argument("--temporal-warmup-steps", type=int, default=0)
+    tr.add_argument(
+        "--tabular-freeze-steps",
+        type=int,
+        default=0,
+        help="Hold tabular_head frozen (0%% tabular replay, lr=0) for steps 1..K before Phase-3b co-adaptation.",
+    )
+    tr.add_argument(
+        "--detach-head-on-notes-only",
+        action="store_true",
+        help="In Phase 3b, freeze tabular_head on notes_only micro-steps so gradients train temporal+adapters without inducing head CATE shrinkage.",
+    )
     tr.add_argument("--warmup-steps", type=int, default=30)
     tr.add_argument("--save-every", type=int, default=100)
     tr.add_argument("--eval-every", type=int, default=100)
@@ -3500,6 +3660,8 @@ def main(argv: list[str] | None = None) -> None:
             aux_z_loss_weight=args.aux_z_loss_weight,
             learned_gate_floor=args.learned_gate_floor,
             temporal_warmup_steps=args.temporal_warmup_steps,
+            tabular_freeze_steps=args.tabular_freeze_steps,
+            detach_head_on_notes_only=bool(args.detach_head_on_notes_only),
             warmup_steps=args.warmup_steps,
             save_every=args.save_every,
             eval_every=args.eval_every,

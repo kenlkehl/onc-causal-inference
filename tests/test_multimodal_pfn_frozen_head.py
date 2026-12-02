@@ -38,6 +38,8 @@ from oci.longitudinal.option_b import (
     OptionBConfig,
     StructuredTemporalEncoder,
     _ResidualEmbeddingAdapter,
+    _build_option_b_scheduler,
+    _temporary_freeze_tabular_head,
     extract_option_a_features,
     load_option_b_run,
     save_option_b_checkpoint,
@@ -697,3 +699,285 @@ def test_explicit_dedup_tfidf_extraction_and_notes_only_forward(tmp_path):
     assert ol_mm.shape == (6, 2, 17) and pl_mm.shape == (6,)
     assert ol_no.shape == (6, 2, 17) and pl_no.shape == (6,)
     assert torch.isfinite(ol_mm).all() and torch.isfinite(ol_no).all()
+
+
+def test_two_phase_scheduler_delay_warmup_and_resume():
+    p_temp = torch.nn.Parameter(torch.ones(4))
+    p_tab = torch.nn.Parameter(torch.ones(4))
+    opt = torch.optim.AdamW(
+        [{"params": [p_temp], "lr": 2e-4}, {"params": [p_tab], "lr": 2e-5}]
+    )
+    sched = _build_option_b_scheduler(
+        opt, steps=10, warmup_steps=2, tab_group_idx=1, tabular_freeze_steps=3
+    )
+    temp_lrs, tab_lrs = [], []
+    for _ in range(10):
+        temp_lrs.append(opt.param_groups[0]["lr"])
+        tab_lrs.append(opt.param_groups[1]["lr"])
+        opt.step()
+        sched.step()
+
+    # Phase 3a (steps 1..3): tabular LR strictly 0.0
+    assert tab_lrs[0] == 0.0 and tab_lrs[1] == 0.0 and tab_lrs[2] == 0.0
+    # Phase 3b (steps 4..5): smooth linear ramp 0.5x -> 1.0x base tabular LR
+    assert tab_lrs[3] == pytest.approx(1e-5)
+    assert tab_lrs[4] == pytest.approx(2e-5)
+    # Cosine decay afterward: still positive on step 10, then hits 0.0 right after step 10
+    assert tab_lrs[5] < tab_lrs[4] and 0.0 < tab_lrs[9] < tab_lrs[5]
+    assert opt.param_groups[1]["lr"] == pytest.approx(0.0, abs=1e-12)
+    # Temporal LR wakes up immediately and decays smoothly across all 10 steps
+    assert temp_lrs[1] == pytest.approx(1e-4) and temp_lrs[2] == pytest.approx(2e-4)
+    assert temp_lrs[9] < temp_lrs[2]
+
+    # Verify resume from step 3 reproduces exact remaining Phase-3b LRs
+    opt_r = torch.optim.AdamW(
+        [{"params": [p_temp], "lr": 2e-4}, {"params": [p_tab], "lr": 2e-5}]
+    )
+    sched_r = _build_option_b_scheduler(
+        opt_r, steps=10, warmup_steps=2, tab_group_idx=1, tabular_freeze_steps=3
+    )
+    for _ in range(3):
+        opt_r.step()
+        sched_r.step()
+    saved_sd = sched_r.state_dict()
+
+    opt_r2 = torch.optim.AdamW(
+        [{"params": [p_temp], "lr": 2e-4}, {"params": [p_tab], "lr": 2e-5}]
+    )
+    sched_r2 = _build_option_b_scheduler(
+        opt_r2, steps=10, warmup_steps=2, tab_group_idx=1, tabular_freeze_steps=3
+    )
+    sched_r2.load_state_dict(saved_sd)
+    for grp, base_lr, fn in zip(opt_r2.param_groups, sched_r2.base_lrs, sched_r2.lr_lambdas):
+        grp["lr"] = base_lr * fn(sched_r2.last_epoch)
+    resumed_tab_lrs = []
+    for _ in range(7):
+        resumed_tab_lrs.append(opt_r2.param_groups[1]["lr"])
+        opt_r2.step()
+        sched_r2.step()
+    assert resumed_tab_lrs == pytest.approx(tab_lrs[3:])
+
+
+def test_temporary_freeze_tabular_head_preserves_existing_grads_and_routes_to_temporal(tmp_path):
+    backbone, tok, b_dir = _make_tiny_bert(tmp_path)
+    rows = _simulate_rows_with_clinical_notes(24, seed=959)
+    fcfg = OptionAFeatureConfig(
+        sent_km_k=6,
+        num_km_k=6,
+        lex_svd_dim=0,
+        lex_tfidf_dim=12,
+        lex_tfidf_max_corr=0.60,
+        use_balanced_sentences=True,
+        sent_batch_size=16,
+        sent_max_length=32,
+    )
+    cfg = OptionBConfig(
+        learned_temporal_dim=8,
+        event_width=32,
+        event_layers=1,
+        event_heads=4,
+        enable_note_numeric_stream=True,
+        note_hidden_dim=32,
+        note_numeric_queries=4,
+        enable_text_adapter=True,
+        text_adapter_bottleneck=16,
+        freeze_tabular_head=False,
+    )
+    model = MultimodalTabularPFN(
+        backbone, tok, SparseTabularCausalPFN(_tiny_tabular_pfn_config()), cfg, fcfg, backbone_path=str(b_dir)
+    )
+    model.train()
+    assert model.tabular_head.training
+
+    ctx_rows, q_rows = rows[:18], rows[18:]
+    oracle = torch.tensor([[r["true_y0"], r["true_y1"]] for r in q_rows], dtype=torch.float32)
+    true_prop = torch.tensor([r["true_treatment_prob"] for r in q_rows], dtype=torch.float32)
+
+    # Micro-step 1 (clean hybrid): populates tabular_head grads
+    ol1, pl1, sc1, _ = model(ctx_rows, q_rows, notes_only=False, precision="fp32")
+    loss1, _ = model.tabular_head.loss_components(ol1, pl1, sc1, oracle, true_prop, true_roles=None)
+    loss1.backward()
+    snap_tab_grads = {
+        k: (p.grad.detach().clone() if p.grad is not None else None)
+        for k, p in model.tabular_head.named_parameters()
+    }
+    assert any(g is not None and float(g.abs().sum()) > 0.0 for g in snap_tab_grads.values())
+
+    # Clear ONLY temporal grads so we can prove micro-step 2 routes fresh grads into temporal_encoder
+    for p in model.temporal_encoder.parameters():
+        p.grad = None
+
+    # Micro-step 2 (notes_only with detached head): MUST leave tabular_head grads bit-identical!
+    with _temporary_freeze_tabular_head(model, True):
+        assert not model.tabular_head.training
+        assert all(not p.requires_grad for p in model.tabular_head.parameters())
+        ol2, pl2, sc2, _ = model(ctx_rows, q_rows, notes_only=True, precision="fp32")
+        loss2, _ = model.tabular_head.loss_components(ol2, pl2, sc2, oracle, true_prop, true_roles=None)
+        loss2.backward()
+
+    # Restored state + exact zero change on tabular_head grads + non-zero grads on temporal & ChunkNumberSummary
+    assert model.tabular_head.training
+    assert all(p.requires_grad for p in model.tabular_head.parameters())
+    for k, p in model.tabular_head.named_parameters():
+        prev_g = snap_tab_grads[k]
+        if prev_g is None:
+            assert p.grad is None, f"Detached notes_only micro-step created grad on {k}"
+        else:
+            assert torch.equal(prev_g, p.grad), f"Detached notes_only micro-step mutated grad on {k}"
+    assert float(model.temporal_encoder.out_proj[3].weight.grad.abs().sum().item()) > 0.0
+    assert float(model.temporal_encoder.note_number_summary.output.weight.grad.abs().sum().item()) > 0.0
+
+
+def test_two_phase_selective_coadaptation_training_and_notes_only_detach_end_to_end(tmp_path):
+    _, _, b_dir = _make_tiny_bert(tmp_path)
+    tab_init_dir = tmp_path / "tab_pfn_init"
+    torch.manual_seed(83)
+    tab_m = SparseTabularCausalPFN(_tiny_tabular_pfn_config())
+    init_tab_state = {k: v.detach().clone() for k, v in tab_m.state_dict().items()}
+    save_tabular_checkpoint(
+        tab_init_dir / "best_checkpoint.pt", tab_m, None, 10, {"mock": True}, PriorConfig(design_split="train")
+    )
+
+    opt_b_cfg = OptionBConfig(
+        learned_temporal_dim=6,
+        event_width=32,
+        event_layers=1,
+        event_heads=4,
+        enable_note_numeric_stream=True,
+        note_hidden_dim=32,
+        note_numeric_queries=4,
+        enable_text_adapter=True,
+        text_adapter_bottleneck=16,
+        freeze_tabular_head=False,
+    )
+    feat_cfg = OptionAFeatureConfig(
+        sent_km_k=6,
+        num_km_k=6,
+        lex_svd_dim=0,
+        lex_tfidf_dim=12,
+        lex_tfidf_max_corr=0.60,
+        use_balanced_sentences=True,
+        sent_batch_size=16,
+        sent_max_length=48,
+    )
+
+    # Part A: Phase 3a (steps 1..2, frozen head) -> save -> resume into Phase 3b (steps 3..5, gentle unfreeze)
+    run_dir = tmp_path / "two_phase_coadapt"
+    common_kwargs = dict(
+        run_dir=run_dir,
+        tabular_init_dir=tab_init_dir,
+        backbone_path=b_dir,
+        structured_init_dir=None,
+        design_bank_path=None,
+        option_b_cfg=opt_b_cfg,
+        feature_cfg=feat_cfg,
+        grad_accum_steps=2,
+        multimodal_prob=0.50,
+        multimodal_notes_only_prob=0.50,
+        min_context_size=16,
+        context_size=20,
+        query_size=6,
+        tabular_min_context=16,
+        tabular_max_context=20,
+        tabular_query_size=6,
+        tabular_min_features=12,
+        tabular_max_features=16,
+        temporal_lr=5e-3,
+        tabular_lr=2e-3,
+        anchor_weight=2e-4,
+        aux_z_loss_weight=0.35,
+        learned_gate_floor=0.20,
+        temporal_warmup_steps=2,
+        tabular_freeze_steps=2,
+        detach_head_on_notes_only=True,
+        warmup_steps=1,
+        save_every=2,
+        eval_every=2,
+        eval_studies=1,
+        eval_context_size=18,
+        eval_query_size=6,
+        tabular_eval_studies=1,
+        tabular_eval_context=18,
+        tabular_eval_features=14,
+        eval_step_zero=True,
+        seed=42,
+        precision="fp32",
+        num_workers=0,
+        device="cpu",
+    )
+
+    s1 = train_option_b(**common_kwargs, steps=2, resume=False)
+    assert s1["step"] == 2
+    loaded_p1, _ = load_option_b_run(run_dir, device="cpu", prefer_best=False)
+    # After Phase 3a, tabular_head MUST be bit-for-bit identical to Stage 2 while temporal_encoder learned
+    for k, orig_v in init_tab_state.items():
+        assert torch.equal(orig_v, loaded_p1.tabular_head.state_dict()[k]), f"Phase 3a drifted {k}!"
+    assert float(loaded_p1.temporal_encoder.note_number_summary.output.weight.abs().sum().item()) > 0.0
+
+    # Resume across exact Phase 3a -> Phase 3b boundary (steps 3..5)
+    s2 = train_option_b(**common_kwargs, steps=5, resume=True)
+    assert s2["step"] == 5
+    loaded_p2, _ = load_option_b_run(run_dir, device="cpu", prefer_best=False)
+    tab_changed = any(
+        not torch.equal(orig_v, loaded_p2.tabular_head.state_dict()[k])
+        for k, orig_v in init_tab_state.items()
+    )
+    assert tab_changed, "Expected Phase 3b to gently update tabular_head on clean multimodal/tabular episodes!"
+
+    recs = [
+        json.loads(line)
+        for line in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    tr = [r for r in recs if r["event"] == "train"]
+    assert len(tr) == 5
+    # Steps 1-2: Phase 3a frozen head, 0% tabular replay, 0 drift
+    for r in tr[:2]:
+        assert r["tabular_head_frozen"] is True
+        assert r["tabular_lr"] == 0.0
+        assert r["tab_loss"] is None
+        assert r["head_drift_rms"] == 0.0
+    # Steps 3-5: Phase 3b unfrozen head, tabular replay active, warmup annealed to 0
+    for r in tr[2:]:
+        assert r["tabular_head_frozen"] is False
+        assert r["tab_loss"] is not None and np.isfinite(r["tab_loss"])
+        assert r["aux_z_weight"] == 0.0 and r["learned_gate_floor"] == 0.0
+    # Logged after scheduler.step(): steps 3 & 4 still > 0, post-step-5 decays cleanly to 0.0
+    assert tr[2]["tabular_lr"] > 0.0 and tr[3]["tabular_lr"] > 0.0
+    assert tr[4]["tabular_lr"] == pytest.approx(0.0, abs=1e-12)
+    # Step 3 measures pre-step drift (0.0 right out of Phase 3a); steps 4-5 reflect Phase 3b updates (> 0.0)
+    assert tr[2]["head_drift_rms"] == 0.0
+    assert tr[3]["head_drift_rms"] > 0.0 and tr[4]["head_drift_rms"] > 0.0
+
+    # Part B: Pure notes_only Phase 3b (n_tab=0, notes_only=1.0) with detach_head_on_notes_only=True
+    # proves tabular_head stays bit-for-bit untouched while temporal_encoder still updates!
+    run_no = tmp_path / "phase3b_pure_notes_only_detach"
+    train_option_b(
+        **{
+            **common_kwargs,
+            "run_dir": run_no,
+            "steps": 3,
+            "tabular_freeze_steps": 0,
+            "temporal_warmup_steps": 0,
+            "aux_z_loss_weight": 0.0,
+            "learned_gate_floor": 0.0,
+            "multimodal_prob": 1.0,
+            "multimodal_notes_only_prob": 1.0,
+            "eval_step_zero": False,
+            "eval_every": 0,
+            "save_every": 3,
+            "resume": False,
+        }
+    )
+    loaded_no, _ = load_option_b_run(run_no, device="cpu", prefer_best=False)
+    for k, orig_v in init_tab_state.items():
+        assert torch.equal(
+            orig_v, loaded_no.tabular_head.state_dict()[k]
+        ), f"notes_only detach leaked weight change into tabular_head.{k}!"
+    assert float(loaded_no.temporal_encoder.note_number_summary.output.weight.abs().sum().item()) > 0.0
+    no_recs = [
+        json.loads(line)
+        for line in (run_no / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip() and json.loads(line)["event"] == "train"
+    ]
+    assert all(r["n_head_detached_micros"] == 2 and r["head_drift_rms"] == 0.0 for r in no_recs)

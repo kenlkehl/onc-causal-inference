@@ -1,13 +1,25 @@
 #!/usr/bin/env bash
 #
-# Production Stage-3 Training: Self-Contained Frozen-Head Multimodal Longitudinal CausalPFN.
+# Production Stage-3 Training: Self-Contained 2-Phase Selective-Co-Adaptation Multimodal CausalPFN.
 #
-# Complete 3-stage reproducible pipeline (zero legacy warm-start chain):
+# Complete 3-stage reproducible pipeline (zero legacy Run 5 / v6 / v7 / v8 warm-start chain):
 #   Stage 1 (frozen): Clinical text encoder      (TEXT_BACKBONE_DIR, TinyOncBERT)
-#   Stage 2 (frozen): Tabular causal PFN head    (TABULAR_PFN_DIR, SparseTabularCausalPFN)
-#   Stage 3 (this):   From-scratch 5-stream MultimodalTemporalEncoder trained underneath the
-#                     frozen Stage-1 & Stage-2 models (zero head drift, zero tabular forgetting,
-#                     zero pure-tabular replay needed).
+#   Stage 2 (base):   Tabular causal PFN head    (TABULAR_PFN_DIR, SparseTabularCausalPFN)
+#   Stage 3 (this):   From-scratch 5-stream MultimodalTemporalEncoder trained cleanly in two phases:
+#       * Phase 3a (steps 1..250, frozen-head warmup):
+#           - Tabular head strictly frozen (--tabular-freeze-steps 250, lr=0, head_drift=0,
+#             0% tabular replay -> 50% mmai/v23 + 50% nemotron_5000).
+#           - Annealed Z-only auxiliary in-context loss (0.35 -> 0.0) + smooth affine linear ARD
+#             gate floor (0.20 -> 0.0) wake up all 5 streams, HTR's ChunkNumberSummary, and both
+#             zero-init residual text/numeric adapters natively aligned to the Stage-2 head.
+#       * Phase 3b (steps 251..1500, selective gentle head co-adaptation):
+#           - Gently unfreezes tabular_head (lr=2e-5, L2-SP anchor=2e-4, 50% pure-tabular replay /
+#             25% mmai/v23 / 25% nemotron_5000) so its role_encoder, ARD gates, and Two-Way TabPFN
+#             layers learn to route the 32 learned Z columns and [SentKM + NumKM + DedupTFIDF].
+#           - --detach-head-on-notes-only holds tabular_head frozen during noisy notes_only
+#             micro-steps (50% of v23, 35% of nemotron_5000) so full causal gradients still flow
+#             through the head into ChunkNumberSummary + residual adapters WITHOUT inducing
+#             unmeasured-confounding CATE shrinkage on tabular_head.
 #
 # Explicit text & numeric representation (sent_256_num_128_tfidf_192, zero LLM extraction):
 #   - Frozen clinical sentence prototypes (SentKM-256)
@@ -15,23 +27,11 @@
 #   - Strictly context-only correlation-deduplicated unhashed 1-2gram clinical TF-IDF
 #     (192 cols, max_corr=0.60, cand_vocab=1500)
 #
-# Trainable 5-stream temporal & note-numeric encoder (trained cleanly from scratch):
-#   - Timestamped labs, vitals, encounters, and PROs EventTransformers
-#   - Chronological note stream with HTR's ChunkNumberSummary + zero-init residual embedding
-#     adapters (per-note & numeric-anchor contexts) -> CrossModalTimeline -> 32 learned cols (Z)
-#   - Annealed from-scratch temporal warmup (steps 1..250 -> 0.0 for steps 251..1500):
-#       * Z-only auxiliary in-context loss (0.35 -> 0.0) so all 5 streams learn full clinical
-#         state representations natively aligned to the frozen tabular PFN head.
-#       * Learned-column linear ARD gate floor (0.20 -> 0.0) preventing step-0 ARD suppression.
-#
-# Training mixture (grad_accum_steps=8, 0% tabular replay):
-#   - 50% (4/8 micro-steps): Backbone-disjoint MMAI v23 long-note cache (55% notes-only, 50% numeric boost)
-#   - 50% (4/8 micro-steps): nemotron_5000 5-stream longitudinal simulator (35% notes-only dropout)
-#
 # Strictly keeps mmai/v23 test split reserved (uses validation split for all monitoring & eval).
 #
 # Usage:
-#   ./scripts/train_multimodal_pfn_h200.sh
+#   ./scripts/train_multimodal_pfn_h200.sh                           # default 2-phase co-adapt
+#   FREEZE_TABULAR_HEAD=1 ./scripts/train_multimodal_pfn_h200.sh     # permanent frozen-head ablation
 #
 set -euo pipefail
 
@@ -58,7 +58,14 @@ fi
 RUN_ROOT="${RUN_ROOT:-${REPO_ROOT}/artifacts}"
 TEXT_BACKBONE_DIR="${TEXT_BACKBONE_DIR:-${RUN_ROOT}/tinyoncbert_6l_384d}"
 TABULAR_PFN_DIR="${TABULAR_PFN_DIR:-${RUN_ROOT}/tabular_causal_pfn_v5_h200}"
-RUN_DIR="${RUN_DIR:-${RUN_ROOT}/multimodal_causal_pfn}"
+FREEZE_TABULAR_HEAD="${FREEZE_TABULAR_HEAD:-0}"
+if [[ -z "${RUN_DIR:-}" ]]; then
+  if [[ "${FREEZE_TABULAR_HEAD}" == "1" ]]; then
+    RUN_DIR="${RUN_ROOT}/multimodal_causal_pfn"
+  else
+    RUN_DIR="${RUN_ROOT}/multimodal_causal_pfn_coadapt"
+  fi
+fi
 PARAPHRASE_BANK="${PARAPHRASE_BANK:-${REPO_ROOT}/synthetic_data/designs/nemotron_5000_paraphrases.json.gz}"
 
 if [[ -z "${V23_CACHE_DIR:-}" ]]; then
@@ -76,6 +83,33 @@ AUX_Z_LOSS_WEIGHT="${AUX_Z_LOSS_WEIGHT:-0.35}"
 LEARNED_GATE_FLOOR="${LEARNED_GATE_FLOOR:-0.20}"
 TEMPORAL_WARMUP_STEPS="${TEMPORAL_WARMUP_STEPS:-250}"
 
+HEAD_ARGS=()
+if [[ "${FREEZE_TABULAR_HEAD}" == "1" ]]; then
+  HEAD_MODE_LABEL="permanently frozen (lr=0, 0% tabular replay)"
+  TABULAR_LR="0.0"
+  ANCHOR_WEIGHT="0.0"
+  DEFAULT_V23_PROB="0.50"
+  DEFAULT_MM_PROB="0.50"
+  HEAD_ARGS=(--freeze-tabular-head)
+else
+  TABULAR_FREEZE_STEPS="${TABULAR_FREEZE_STEPS:-250}"
+  TABULAR_LR="${TABULAR_LR:-2e-5}"
+  ANCHOR_WEIGHT="${ANCHOR_WEIGHT:-2e-4}"
+  DEFAULT_V23_PROB="0.25"
+  DEFAULT_MM_PROB="0.25"
+  HEAD_MODE_LABEL="2-phase selective co-adaptation (frozen s1..${TABULAR_FREEZE_STEPS}, then lr=${TABULAR_LR}, anchor=${ANCHOR_WEIGHT}, detach_notes_only=1)"
+  HEAD_ARGS=(
+    --tabular-freeze-steps "${TABULAR_FREEZE_STEPS}"
+    --detach-head-on-notes-only
+    --tabular-min-context 80
+    --tabular-max-context 4000
+    --tabular-query-size 128
+    --tabular-min-features 20
+    --tabular-max-features 2500
+    --tabular-weight-decay 1e-4
+  )
+fi
+
 # Optional warm-start override (disabled by default for a clean, self-contained 3-stage pipeline)
 STRUCTURED_INIT_ARGS=()
 if [[ -n "${STRUCTURED_INIT_DIR:-}" ]] && [[ "${STRUCTURED_INIT_DIR}" != "none" ]]; then
@@ -87,10 +121,10 @@ fi
 
 V23_ARGS=()
 USE_V23=0
-if [[ -f "${V23_CACHE_DIR}/manifest.json" ]] && [[ "${V23_PROB:-0.50}" != "0" ]] && [[ "${V23_PROB:-0.50}" != "0.0" ]]; then
+if [[ -f "${V23_CACHE_DIR}/manifest.json" ]] && [[ "${V23_PROB:-${DEFAULT_V23_PROB}}" != "0" ]] && [[ "${V23_PROB:-${DEFAULT_V23_PROB}}" != "0.0" ]]; then
   USE_V23=1
-  V23_PROB="${V23_PROB:-0.50}"
-  MULTIMODAL_PROB="${MULTIMODAL_PROB:-0.50}"
+  V23_PROB="${V23_PROB:-${DEFAULT_V23_PROB}}"
+  MULTIMODAL_PROB="${MULTIMODAL_PROB:-${DEFAULT_MM_PROB}}"
   V23_ARGS=(
     --v23-cache-dir "${V23_CACHE_DIR}"
     --v23-prob "${V23_PROB}"
@@ -101,7 +135,7 @@ if [[ -f "${V23_CACHE_DIR}/manifest.json" ]] && [[ "${V23_PROB:-0.50}" != "0" ]]
     --v23-min-context "${V23_MIN_CONTEXT:-120}"
     --v23-max-context "${V23_MAX_CONTEXT:-4000}"
     --v23-query-size "${V23_QUERY_SIZE:-128}"
-    --v23-notes-only-prob "${V23_NOTES_ONLY_PROB:-0.55}"
+    --v23-notes-only-prob "${V23_NOTES_ONLY_PROB:-0.50}"
     --v23-within-cancer-prob "${V23_WITHIN_CANCER_PROB:-0.65}"
     --v23-numeric-factor-boost "${V23_NUMERIC_FACTOR_BOOST:-0.50}"
   )
@@ -109,14 +143,18 @@ else
   echo "WARNING: ${V23_CACHE_DIR}/manifest.json not found! Build the note cache once via:" >&2
   echo "  ${PYTHON} -m oci.longitudinal.mmai_v23 prepare --output-dir ${V23_CACHE_DIR} --backbone-path ${TEXT_BACKBONE_DIR}" >&2
   V23_PROB="0.0"
-  MULTIMODAL_PROB="${MULTIMODAL_PROB:-1.0}"
+  if [[ "${FREEZE_TABULAR_HEAD}" == "1" ]]; then
+    MULTIMODAL_PROB="${MULTIMODAL_PROB:-1.0}"
+  else
+    MULTIMODAL_PROB="${MULTIMODAL_PROB:-0.50}"
+  fi
 fi
 
-echo "=== Production Stage-3 Multimodal CausalPFN (Frozen Text + Frozen Tabular Head, From-Scratch 5-Stream Encoder) ==="
+echo "=== Production Stage-3 Multimodal CausalPFN (Self-Contained 3-Stage Pipeline) ==="
 echo "Using PYTHON=${PYTHON}"
 echo "Using RUN_DIR=${RUN_DIR}"
 echo "Using TEXT_BACKBONE_DIR=${TEXT_BACKBONE_DIR} (FROZEN)"
-echo "Using TABULAR_PFN_DIR=${TABULAR_PFN_DIR} (FROZEN)"
+echo "Using TABULAR_PFN_DIR=${TABULAR_PFN_DIR} (${HEAD_MODE_LABEL})"
 echo "Using STRUCTURED_INIT=${STRUCTURED_INIT_LABEL}"
 echo "Using WARMUP: aux_z_loss_weight=${AUX_Z_LOSS_WEIGHT}, learned_gate_floor=${LEARNED_GATE_FLOOR}, temporal_warmup_steps=${TEMPORAL_WARMUP_STEPS}"
 echo "Using USE_V23=${USE_V23} V23_CACHE_DIR=${V23_CACHE_DIR} V23_PROB=${V23_PROB} MULTIMODAL_PROB=${MULTIMODAL_PROB}"
@@ -135,7 +173,6 @@ echo "Using STEPS=${STEPS} NUM_WORKERS=${NUM_WORKERS} DEVICE=${DEVICE}"
   --note-numeric-queries "${NOTE_NUMERIC_QUERIES:-8}" \
   --enable-text-adapter \
   --text-adapter-bottleneck "${TEXT_ADAPTER_BOTTLENECK:-192}" \
-  --freeze-tabular-head \
   --learned-temporal-dim "${LEARNED_TEMPORAL_DIM:-32}" \
   --event-width 128 \
   --event-layers 2 \
@@ -149,9 +186,9 @@ echo "Using STEPS=${STEPS} NUM_WORKERS=${NUM_WORKERS} DEVICE=${DEVICE}"
   --context-size 5000 \
   --query-size 64 \
   --temporal-lr "${TEMPORAL_LR:-2e-4}" \
-  --tabular-lr 0.0 \
+  --tabular-lr "${TABULAR_LR}" \
   --weight-decay 1e-2 \
-  --anchor-weight 0.0 \
+  --anchor-weight "${ANCHOR_WEIGHT}" \
   --aux-z-loss-weight "${AUX_Z_LOSS_WEIGHT}" \
   --learned-gate-floor "${LEARNED_GATE_FLOOR}" \
   --temporal-warmup-steps "${TEMPORAL_WARMUP_STEPS}" \
@@ -168,6 +205,7 @@ echo "Using STEPS=${STEPS} NUM_WORKERS=${NUM_WORKERS} DEVICE=${DEVICE}"
   --precision auto \
   --num-workers "${NUM_WORKERS}" \
   --device "${DEVICE}" \
+  "${HEAD_ARGS[@]}" \
   "${V23_ARGS[@]}"
 
 echo "=== Running 1,000-study held-out paraphrased evaluation ==="
