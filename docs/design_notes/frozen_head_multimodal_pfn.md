@@ -256,6 +256,9 @@ zero legacy warm-start) confirmed every hypothesis from Section 6:
 | **`mmai/v23` `validation` (`64`)** *(cate / `wr` / prop)* | `0.1284 / +0.122 / 0.1836` | `0.1284 / +0.122 / 0.1842` | **`0.1234`** / `+0.160` / `0.1833` | `0.1237` / **`+0.1775` / `0.1817`** *(new best `wr`/`prop`!)* |
 | ↳ `v23` `hybrid` / `notes_only` `wr` | `+0.196` / `+0.049` | `+0.187` / `+0.058` | `+0.239` / `+0.081` | **`+0.263` / `+0.092`** *(notes-only `prop 0.1997`!)* |
 | **`nemotron_5000` `1,000`-study** *(cate / `wr` / ate)* | — | `0.0869 / +0.405 / 0.0295` | `0.0828` / **`+0.454`** / `0.0280` | **`0.0827`** / `+0.451` / **`0.0278`** *(0 unseen-cancer drop)* |
+| **`S0/n5000/seed101` Raw Notes (`N_ctx=4k`, 5 folds, zero LLM)** *(RMSE / `r` / `rho` / prop)* | **`0.1348 / +0.665 / +0.669`** / `0.2102` | `0.1366 / +0.634 / +0.645` / `0.2102` | `0.1364 / +0.444 / +0.463` / `0.2135` | `0.1378 / +0.613 / +0.621` / **`0.2086`** *(+0.169 `r` over `v8`!)* |
+
+*(Note on `S0/n5000/seed101` raw notes, `artifacts/multimodal_causal_pfn_coadapt/eval_n5000_s0_seed101.json`, `124.8s` total on H200: on this single-baseline `N_ctx = 4,000` cohort, all three `sent_256_num_128_tfidf_192` pipelines beat OCI's hours-long `Qwen3.6-35B` Stage-2 Ensemble [`0.1452 / MAE 0.1228 / bias +0.1150 / Risk 0.1685`] on RMSE/MAE/bias and leap `+0.169` to `+0.221` Pearson `r` over `Option-B v8 [+Lex64]`; untouched `PFN-v5 [DedupTFIDF-192]` reaches `RMSE 0.1348 / r +0.665 / rho +0.669 / sd 0.0971` — within `0.013` `r` of OCI's LLM pipeline in `~84s` — because `Co-Adapt`'s Phase-3b head only saw `N <= 800` during Stage 3 and `always_screen_learned_cols=True` adds 32 extra dense `Z` columns even when no longitudinal trajectory signal is present.)*
 
 This closes the design loop cleanly: **Phase-3a frozen-head warmup** removes the need for any
 legacy warm-start chain, **Phase-3b gentle co-adaptation** unlocks full utilization of the 32
