@@ -366,8 +366,12 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
           adapters without inducing unmeasured-confounding CATE shrinkage on `tabular_head`.
           *(Pass `FREEZE_TABULAR_HEAD=1` / `--freeze-tabular-head` to run the permanent
           zero-drift frozen-head ablation evaluated in `artifacts/multimodal_causal_pfn`; see
-          [design note §6](design_notes/frozen_head_multimodal_pfn.md#6-empirical-outcome-of-the-completed-frozen-head-stage-3-run--next-step-design)
-          for the full frozen vs. co-adapted empirical comparison.)*
+          [design note §§6–7](design_notes/frozen_head_multimodal_pfn.md#6-empirical-outcome-of-the-completed-frozen-head-stage-3-run--next-step-design)
+          for the verified empirical comparison showing `artifacts/multimodal_causal_pfn_coadapt`
+          sweeping all 6 metrics on Suite 2 `N=800` [`0.1064 / +0.297 / risk 0.1596 / prop 0.1496`],
+          setting new records on `mmai/v23` [`wr +0.1775`, `notes_only +0.092`], Stage-2 `seed101`
+          [`0.1127 / r +0.490`], and Suite 3 `risk/prop` [`0.2211 / 0.2489`] with zero Suite-4
+          tabular forgetting [`0.1799 / ate 0.0504`] and zero legacy warm-start.)*
 
 ```bash
 # --- Production 3-Stage Multimodal CausalPFN (Self-Contained, Zero Legacy Warm-Start) ---

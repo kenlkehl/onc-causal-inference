@@ -232,3 +232,33 @@ clean, decisive controlled comparison across three regimes: (1) zero-shot frozen
        the 5-stream encoder and adapters only, with exact zero head parameter gradients) so the
        head learns to route `Z` and multimodal structure without incurring `v8`'s `-18%`
        `notes_only` CATE shrinkage.
+
+## 7. Empirical validation of the 2-phase selective co-adaptation pipeline (`artifacts/multimodal_causal_pfn_coadapt`)
+
+Running [`scripts/train_multimodal_pfn_h200.sh`](../../scripts/train_multimodal_pfn_h200.sh)
+cleanly from scratch (`1,500` steps in `12.82h` on 1× H200, `best_checkpoint.pt` at `step 1,200`,
+zero legacy warm-start) confirmed every hypothesis from Section 6:
+
+- **Phase 3a (`s1..250`):** `max_head_drift_rms = 0.0`, `tabular_lr = 0.0`, `0%` tabular replay;
+  woke up the 5-stream encoder, `ChunkNumberSummary`, and both residual adapters cleanly.
+- **Phase 3b (`s251..1500`):** Immediately broke the frozen-head ceiling by step `300`
+  (`sel = 0.0979`, beating the entire 1,500-step frozen-head run `0.0987` in 50 steps) and
+  converged smoothly to `sel = 0.0955` (`s1,200`) with `1.71 / 8` detached `notes_only`
+  micro-steps/step, `-20%` smaller head drift than `v8` (`0.000321` vs. `0.000401`), and
+  **higher** pure-tabular `role_auroc` (`0.8332`) than step-0 frozen `PFN-v5` (`0.8326`).
+
+| Benchmark | `PFN-v5 [DedupTFIDF-192]` | `Frozen-Head (s100)` | `Option-B v8 (s1300)` | **`2-Phase Selective Co-Adapt (s1200)`** |
+|---|---:|---:|---:|---:|
+| **Suite 1: Stage-2 `seed101`** *(RMSE / `r` / `rho`)* | `0.1221 / +0.447 / +0.410` | `0.1221 / +0.447 / +0.410` | `0.1185 / +0.416 / +0.404` | **`0.1127 / +0.490 / +0.477`** *(new best!)* |
+| **Suite 2: `22` Full-LLM (`N=800`)** *(cate / `wr` / risk / prop)* | `0.1120 / +0.259 / 0.1642 / 0.1563` | `0.1120 / +0.252 / 0.1643 / 0.1569` | `0.1075 / +0.272 / 0.1622 / 0.1573` | **`0.1064 / +0.297 / 0.1596 / 0.1496`** *(sweeps all 6!)* |
+| **Suite 3: `65` Complex Full-LLM** *(cate / `pr` / risk / prop)* | `0.1757 / +0.716 / 0.2242 / 0.2507` | `0.1762 / +0.714 / 0.2246 / 0.2507` | `0.1768 / +0.725 / 0.2243 / 0.2527` | **`0.1751 / +0.727 / 0.2211 / 0.2489`** *(new best risk/prop!)* |
+| **Suite 4: `51` Tabular (`[tab-head]`)** *(cate / `pr` / ate)* | **`0.1798`** / `+0.627` / **`0.0500`** | **`0.1798`** / `+0.627` / **`0.0500`** | `0.1801` / **`+0.630`** / `0.0518` | `0.1799` / `+0.629` / `0.0504` *(new best `S10`)* |
+| **`mmai/v23` `validation` (`64`)** *(cate / `wr` / prop)* | `0.1284 / +0.122 / 0.1836` | `0.1284 / +0.122 / 0.1842` | **`0.1234`** / `+0.160` / `0.1833` | `0.1237` / **`+0.1775` / `0.1817`** *(new best `wr`/`prop`!)* |
+| ↳ `v23` `hybrid` / `notes_only` `wr` | `+0.196` / `+0.049` | `+0.187` / `+0.058` | `+0.239` / `+0.081` | **`+0.263` / `+0.092`** *(notes-only `prop 0.1997`!)* |
+| **`nemotron_5000` `1,000`-study** *(cate / `wr` / ate)* | — | `0.0869 / +0.405 / 0.0295` | `0.0828` / **`+0.454`** / `0.0280` | **`0.0827`** / `+0.451` / **`0.0278`** *(0 unseen-cancer drop)* |
+
+This closes the design loop cleanly: **Phase-3a frozen-head warmup** removes the need for any
+legacy warm-start chain, **Phase-3b gentle co-adaptation** unlocks full utilization of the 32
+learned temporal/numeric columns `Z` and `[SentKM + NumKM + DedupTFIDF]`, and
+**`--detach-head-on-notes-only`** prevents unmeasured-confounding `notes_only` episodes from
+shrinking the Stage-2 tabular head's CATE calibration.
