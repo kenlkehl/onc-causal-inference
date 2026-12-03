@@ -30,8 +30,9 @@
 # Strictly keeps mmai/v23 test split reserved (uses validation split for all monitoring & eval).
 #
 # Usage:
-#   ./scripts/train_multimodal_pfn_h200.sh                           # default 2-phase co-adapt
-#   FREEZE_TABULAR_HEAD=1 ./scripts/train_multimodal_pfn_h200.sh     # permanent frozen-head ablation
+#   ./scripts/train_multimodal_pfn_h200.sh                                                    # default 2-phase co-adapt
+#   FREEZE_CATE_GATES=1 SCREEN_LEARNED_WARMUP_ONLY=1 ./scripts/train_multimodal_pfn_h200.sh   # CATE-locked + merit-screened Z
+#   FREEZE_TABULAR_HEAD=1 ./scripts/train_multimodal_pfn_h200.sh                              # permanent frozen-head ablation
 #
 set -euo pipefail
 
@@ -59,9 +60,13 @@ RUN_ROOT="${RUN_ROOT:-${REPO_ROOT}/artifacts}"
 TEXT_BACKBONE_DIR="${TEXT_BACKBONE_DIR:-${RUN_ROOT}/tinyoncbert_6l_384d}"
 TABULAR_PFN_DIR="${TABULAR_PFN_DIR:-${RUN_ROOT}/tabular_causal_pfn_v5_h200}"
 FREEZE_TABULAR_HEAD="${FREEZE_TABULAR_HEAD:-0}"
+FREEZE_CATE_GATES="${FREEZE_CATE_GATES:-0}"
+SCREEN_LEARNED_WARMUP_ONLY="${SCREEN_LEARNED_WARMUP_ONLY:-0}"
 if [[ -z "${RUN_DIR:-}" ]]; then
   if [[ "${FREEZE_TABULAR_HEAD}" == "1" ]]; then
     RUN_DIR="${RUN_ROOT}/multimodal_causal_pfn"
+  elif [[ "${FREEZE_CATE_GATES}" == "1" ]] || [[ "${SCREEN_LEARNED_WARMUP_ONLY}" == "1" ]]; then
+    RUN_DIR="${RUN_ROOT}/multimodal_causal_pfn_coadapt_cate_locked"
   else
     RUN_DIR="${RUN_ROOT}/multimodal_causal_pfn_coadapt"
   fi
@@ -97,7 +102,7 @@ else
   ANCHOR_WEIGHT="${ANCHOR_WEIGHT:-2e-4}"
   DEFAULT_V23_PROB="0.25"
   DEFAULT_MM_PROB="0.25"
-  HEAD_MODE_LABEL="2-phase selective co-adaptation (frozen s1..${TABULAR_FREEZE_STEPS}, then lr=${TABULAR_LR}, anchor=${ANCHOR_WEIGHT}, detach_notes_only=1)"
+  HEAD_MODE_LABEL="2-phase selective co-adaptation (frozen s1..${TABULAR_FREEZE_STEPS}, then lr=${TABULAR_LR}, anchor=${ANCHOR_WEIGHT}, detach_notes_only=1, freeze_cate_gates=${FREEZE_CATE_GATES}, screen_learned_warmup_only=${SCREEN_LEARNED_WARMUP_ONLY})"
   HEAD_ARGS=(
     --tabular-freeze-steps "${TABULAR_FREEZE_STEPS}"
     --detach-head-on-notes-only
@@ -108,6 +113,12 @@ else
     --tabular-max-features 2500
     --tabular-weight-decay 1e-4
   )
+  if [[ "${FREEZE_CATE_GATES}" == "1" ]]; then
+    HEAD_ARGS+=(--freeze-cate-gates)
+  fi
+fi
+if [[ "${SCREEN_LEARNED_WARMUP_ONLY}" == "1" ]]; then
+  HEAD_ARGS+=(--screen-learned-during-warmup-only)
 fi
 
 # Optional warm-start override (disabled by default for a clean, self-contained 3-stage pipeline)
@@ -250,3 +261,19 @@ echo "=== Running full Multimodal & Tabular PFN benchmark suite ==="
   --complex-presets sent_256 sent_256_num_128_tfidf_192 option_a_full \
   --output-dir "${RUN_DIR}/eval_full_suite" \
   --device "${DEVICE}"
+
+if [[ -f "${RUN_ROOT}/n5000_h200/data/dataset.parquet" ]]; then
+  echo "=== Running S0/n5000/seed101 5-fold strictly-raw-notes & Stage-2 evaluation ==="
+  N5000_EXTRA_ARGS=()
+  if [[ -f "${RUN_ROOT}/multimodal_causal_pfn_coadapt/best_checkpoint.pt" ]] && [[ "${RUN_DIR}" != "${RUN_ROOT}/multimodal_causal_pfn_coadapt" ]]; then
+    N5000_EXTRA_ARGS+=(--extra-run-dir "${RUN_ROOT}/multimodal_causal_pfn_coadapt")
+  fi
+  "${PYTHON}" "${REPO_ROOT}/scripts/eval_n5000_raw_notes.py" \
+    --run-dir "${RUN_DIR}" \
+    ${N5000_EXTRA_ARGS[@]+"${N5000_EXTRA_ARGS[@]}"} \
+    --tabular-dir "${TABULAR_PFN_DIR}" \
+    --backbone-path "${TEXT_BACKBONE_DIR}" \
+    --cohort-dir "${RUN_ROOT}/n5000_h200" \
+    --device "${DEVICE}" \
+    --output "${RUN_DIR}/eval_n5000_s0_seed101.json"
+fi

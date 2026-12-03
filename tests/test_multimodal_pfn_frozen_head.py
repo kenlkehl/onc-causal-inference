@@ -39,6 +39,8 @@ from oci.longitudinal.option_b import (
     StructuredTemporalEncoder,
     _ResidualEmbeddingAdapter,
     _build_option_b_scheduler,
+    _is_cate_gate_param,
+    _set_tabular_head_trainable,
     _temporary_freeze_tabular_head,
     extract_option_a_features,
     load_option_b_run,
@@ -981,3 +983,210 @@ def test_two_phase_selective_coadaptation_training_and_notes_only_detach_end_to_
         if line.strip() and json.loads(line)["event"] == "train"
     ]
     assert all(r["n_head_detached_micros"] == 2 and r["head_drift_rms"] == 0.0 for r in no_recs)
+
+
+def test_freeze_cate_gates_and_screen_learned_warmup_only_unit(tmp_path):
+    backbone, tok, b_dir = _make_tiny_bert(tmp_path)
+    rows = _simulate_rows_with_clinical_notes(24, seed=1019)
+    tab_cfg = _tiny_tabular_pfn_config()
+    fcfg = OptionAFeatureConfig(
+        sent_km_k=6,
+        num_km_k=6,
+        lex_svd_dim=0,
+        lex_tfidf_dim=12,
+        lex_tfidf_max_corr=0.60,
+        use_balanced_sentences=True,
+        sent_batch_size=16,
+        sent_max_length=32,
+    )
+    opt_cfg = OptionBConfig(
+        learned_temporal_dim=6,
+        event_width=32,
+        event_layers=1,
+        event_heads=4,
+        always_screen_learned_cols=False,
+        enable_note_numeric_stream=True,
+        note_hidden_dim=32,
+        note_numeric_queries=4,
+        enable_text_adapter=True,
+        text_adapter_bottleneck=16,
+        freeze_tabular_head=False,
+        freeze_cate_gates=True,
+    )
+    model = MultimodalTabularPFN(
+        backbone,
+        tok,
+        SparseTabularCausalPFN(tab_cfg),
+        opt_cfg,
+        fcfg,
+        backbone_path=str(b_dir),
+    )
+
+    # 1. Verify CATE-gating params are locked while nuisance/role/study params stay trainable
+    locked = [n for n, p in model.tabular_head.named_parameters() if not p.requires_grad]
+    unlocked = [n for n, p in model.tabular_head.named_parameters() if p.requires_grad]
+    assert locked and unlocked
+    assert all(_is_cate_gate_param(n) for n in locked)
+    assert all(not _is_cate_gate_param(n) for n in unlocked)
+    assert any(n.startswith("cate_col_layers.") for n in locked)
+    assert any(n.startswith("cate_gate_head.") for n in locked)
+    assert any(n.startswith("cate_pair_gate_head.") for n in locked)
+    assert "log_lam_tau" in locked
+    assert any(n.startswith("arm_cal.") for n in locked)
+    assert any(n.startswith("nuis_col_layers.") for n in unlocked)
+    assert any(n.startswith("study_layers.") for n in unlocked)
+
+    # 2. Phase-3b unfreeze helper and temporary notes_only detach MUST preserve locked CATE params
+    _set_tabular_head_trainable(model, False)
+    assert all(not p.requires_grad for p in model.tabular_head.parameters())
+    _set_tabular_head_trainable(model, True)
+    for n, p in model.tabular_head.named_parameters():
+        assert p.requires_grad is (not _is_cate_gate_param(n)), f"Lock violated on {n}"
+    with _temporary_freeze_tabular_head(model, True):
+        assert all(not p.requires_grad for p in model.tabular_head.parameters())
+    for n, p in model.tabular_head.named_parameters():
+        assert p.requires_grad is (not _is_cate_gate_param(n)), f"Temp freeze broke lock on {n}"
+
+    # 3. Verify competitive merit-based screening (default False) vs per-call warmup override (True)
+    ctx_rows, q_rows = rows[:18], rows[18:]
+    model.eval()
+    with torch.no_grad():
+        _, _, _, mem_merit = model(ctx_rows, q_rows, notes_only=False, precision="fp32")
+        _, _, _, mem_force = model(
+            ctx_rows,
+            q_rows,
+            notes_only=False,
+            precision="fp32",
+            always_screen_learned_cols=True,
+        )
+    assert len(mem_merit.nuis_idx) == tab_cfg.top_k_nuis
+    assert len(mem_merit.cate_idx) == tab_cfg.top_k_cate
+    assert len(mem_force.nuis_idx) == tab_cfg.top_k_nuis + 6
+    assert len(mem_force.cate_idx) == tab_cfg.top_k_cate + 6
+
+    # 4. Backward-compatibility: legacy OptionBConfig dict lacking freeze_cate_gates defaults False
+    legacy_dict = {
+        "learned_temporal_dim": 32,
+        "event_width": 128,
+        "event_layers": 2,
+        "event_heads": 4,
+        "always_screen_learned_cols": True,
+        "enable_note_numeric_stream": True,
+        "enable_text_adapter": True,
+        "freeze_tabular_head": False,
+    }
+    restored = OptionBConfig(**legacy_dict)
+    assert restored.freeze_cate_gates is False
+
+
+def test_freeze_cate_gates_and_warmup_only_screening_end_to_end(tmp_path):
+    _, _, b_dir = _make_tiny_bert(tmp_path)
+    tab_init_dir = tmp_path / "tab_pfn_init"
+    torch.manual_seed(97)
+    tab_m = SparseTabularCausalPFN(_tiny_tabular_pfn_config())
+    init_tab_state = {k: v.detach().clone() for k, v in tab_m.state_dict().items()}
+    save_tabular_checkpoint(
+        tab_init_dir / "best_checkpoint.pt", tab_m, None, 10, {"mock": True}, PriorConfig(design_split="train")
+    )
+
+    opt_b_cfg = OptionBConfig(
+        learned_temporal_dim=6,
+        event_width=32,
+        event_layers=1,
+        event_heads=4,
+        always_screen_learned_cols=True,  # train_option_b must flip to False when warmup-only is set
+        enable_note_numeric_stream=True,
+        note_hidden_dim=32,
+        note_numeric_queries=4,
+        enable_text_adapter=True,
+        text_adapter_bottleneck=16,
+        freeze_tabular_head=False,
+        freeze_cate_gates=True,
+    )
+    feat_cfg = OptionAFeatureConfig(
+        sent_km_k=6,
+        num_km_k=6,
+        lex_svd_dim=0,
+        lex_tfidf_dim=12,
+        lex_tfidf_max_corr=0.60,
+        use_balanced_sentences=True,
+        sent_batch_size=16,
+        sent_max_length=48,
+    )
+
+    run_dir = tmp_path / "coadapt_cate_locked"
+    common_kwargs = dict(
+        run_dir=run_dir,
+        tabular_init_dir=tab_init_dir,
+        backbone_path=b_dir,
+        structured_init_dir=None,
+        design_bank_path=None,
+        option_b_cfg=opt_b_cfg,
+        feature_cfg=feat_cfg,
+        grad_accum_steps=2,
+        multimodal_prob=0.50,
+        multimodal_notes_only_prob=0.50,
+        min_context_size=16,
+        context_size=20,
+        query_size=6,
+        tabular_min_context=16,
+        tabular_max_context=20,
+        tabular_query_size=6,
+        tabular_min_features=12,
+        tabular_max_features=16,
+        temporal_lr=5e-3,
+        tabular_lr=2e-3,
+        anchor_weight=2e-4,
+        aux_z_loss_weight=0.35,
+        learned_gate_floor=0.20,
+        temporal_warmup_steps=2,
+        screen_learned_during_warmup_only=True,
+        tabular_freeze_steps=2,
+        detach_head_on_notes_only=True,
+        warmup_steps=1,
+        save_every=2,
+        eval_every=2,
+        eval_studies=1,
+        eval_context_size=18,
+        eval_query_size=6,
+        tabular_eval_studies=1,
+        tabular_eval_context=18,
+        tabular_eval_features=14,
+        eval_step_zero=True,
+        seed=42,
+        precision="fp32",
+        num_workers=0,
+        device="cpu",
+    )
+
+    # Phase 3a (steps 1..2) -> save -> resume into Phase 3b (steps 3..5)
+    s1 = train_option_b(**common_kwargs, steps=2, resume=False)
+    assert s1["step"] == 2
+    s2 = train_option_b(**common_kwargs, steps=5, resume=True)
+    assert s2["step"] == 5
+
+    loaded, saved = load_option_b_run(run_dir, device="cpu", prefer_best=False)
+    assert loaded.option_b_cfg.freeze_cate_gates is True
+    assert loaded.option_b_cfg.always_screen_learned_cols is False
+    assert saved["settings"]["freeze_cate_gates"] is True
+    assert saved["settings"]["screen_learned_during_warmup_only"] is True
+
+    # Locked CATE-gating params MUST be bit-for-bit untouched across all 5 steps; non-locked params MUST update!
+    cur_state = loaded.tabular_head.state_dict()
+    non_cate_changed = False
+    for k, orig_v in init_tab_state.items():
+        if _is_cate_gate_param(k):
+            assert torch.equal(orig_v, cur_state[k]), f"Locked CATE-gate param {k} drifted!"
+        elif not torch.equal(orig_v, cur_state[k]):
+            non_cate_changed = True
+    assert non_cate_changed, "Expected non-CATE tabular_head parameters to co-adapt in Phase 3b!"
+    assert float(loaded.temporal_encoder.note_number_summary.output.weight.abs().sum().item()) > 0.0
+
+    tr = [
+        json.loads(line)
+        for line in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip() and json.loads(line)["event"] == "train"
+    ]
+    assert len(tr) == 5
+    assert [r["screen_learned_active"] for r in tr] == [True, True, False, False, False]
+    assert all(r["freeze_cate_gates"] is True for r in tr)

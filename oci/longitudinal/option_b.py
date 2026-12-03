@@ -153,6 +153,18 @@ from .training import (
 
 OPTION_B_CHECKPOINT_VERSION = 1
 STRUCTURED_STREAMS = ("labs", "vitals", "encounters", "pros")
+CATE_GATE_PARAM_PREFIXES: tuple[str, ...] = (
+    "cate_col_layers.",
+    "cate_gate_head.",
+    "cate_pair_gate_head.",
+    "log_lam_tau",
+    "arm_cal.",
+)
+
+
+def _is_cate_gate_param(name: str) -> bool:
+    """Return True if ``name`` belongs to the CATE ARD gating / calibration stack."""
+    return any(name == prefix or name.startswith(prefix) for prefix in CATE_GATE_PARAM_PREFIXES)
 
 
 # ==============================================================================
@@ -782,6 +794,7 @@ class OptionBConfig:
     enable_text_adapter: bool = False
     text_adapter_bottleneck: int = 192
     freeze_tabular_head: bool = False
+    freeze_cate_gates: bool = False
 
     def __post_init__(self):
         if self.learned_temporal_dim < 0:
@@ -1312,6 +1325,10 @@ class MultimodalTabularPFN(nn.Module):
             self.tabular_head.eval()
             for param in self.tabular_head.parameters():
                 param.requires_grad_(False)
+        elif self.option_b_cfg.freeze_cate_gates:
+            for name, param in self.tabular_head.named_parameters():
+                if _is_cate_gate_param(name):
+                    param.requires_grad_(False)
 
         if self.tokenizer.pad_token is None:
             if self.tokenizer.eos_token is not None:
@@ -2105,6 +2122,7 @@ class MultimodalTabularPFN(nn.Module):
         y_ctx: torch.Tensor | None = None,
         note_stream: NoteNumericStreamData | None = None,
         precision: str = "auto",
+        always_screen_learned_cols: bool | None = None,
         learned_gate_floor: float = 0.0,
         aux_z_collector: list | None = None,
     ):
@@ -2138,7 +2156,14 @@ class MultimodalTabularPFN(nn.Module):
         Z_ctx = Z_all[:n_ctx]
         Z_q = Z_all[n_ctx:]
         out = self._condition_and_query_hybrid(
-            X_exp_ctx, Z_ctx, t_ctx, y_ctx, X_exp_q, Z_q, learned_gate_floor=learned_gate_floor
+            X_exp_ctx,
+            Z_ctx,
+            t_ctx,
+            y_ctx,
+            X_exp_q,
+            Z_q,
+            always_screen_learned_cols=always_screen_learned_cols,
+            learned_gate_floor=learned_gate_floor,
         )
         if aux_z_collector is not None and Z_ctx.shape[1] > 0:
             empty_c = X_exp_ctx.new_empty((len(X_exp_ctx), 0))
@@ -2160,6 +2185,7 @@ class MultimodalTabularPFN(nn.Module):
         y_ctx: torch.Tensor,
         *,
         precision: str = "auto",
+        always_screen_learned_cols: bool | None = None,
         learned_gate_floor: float = 0.0,
         aux_z_collector: list | None = None,
     ):
@@ -2180,7 +2206,14 @@ class MultimodalTabularPFN(nn.Module):
             Z_ctx = self.temporal_encoder(None, note_stream=note_stream_ctx)
             Z_q = self.temporal_encoder(None, note_stream=note_stream_q)
         out = self._condition_and_query_hybrid(
-            X_exp_ctx, Z_ctx, t_ctx, y_ctx, X_exp_q, Z_q, learned_gate_floor=learned_gate_floor
+            X_exp_ctx,
+            Z_ctx,
+            t_ctx,
+            y_ctx,
+            X_exp_q,
+            Z_q,
+            always_screen_learned_cols=always_screen_learned_cols,
+            learned_gate_floor=learned_gate_floor,
         )
         if aux_z_collector is not None and Z_ctx.shape[1] > 0:
             empty_c = X_exp_ctx.new_empty((len(X_exp_ctx), 0))
@@ -2199,6 +2232,7 @@ class MultimodalTabularPFN(nn.Module):
         *,
         notes_only: bool = False,
         precision: str = "auto",
+        always_screen_learned_cols: bool | None = None,
         learned_gate_floor: float = 0.0,
         aux_z_collector: list | None = None,
     ):
@@ -2231,6 +2265,7 @@ class MultimodalTabularPFN(nn.Module):
                 t_ctx,
                 y_ctx,
                 precision=precision,
+                always_screen_learned_cols=always_screen_learned_cols,
                 learned_gate_floor=learned_gate_floor,
                 aux_z_collector=aux_z_collector,
             )
@@ -2241,6 +2276,7 @@ class MultimodalTabularPFN(nn.Module):
             query_rows,
             note_stream=note_stream,
             precision=precision,
+            always_screen_learned_cols=always_screen_learned_cols,
             learned_gate_floor=learned_gate_floor,
             aux_z_collector=aux_z_collector,
         )
@@ -2575,10 +2611,18 @@ def _sample_log_uniform_int(rng: np.random.Generator, lo: int, hi: int) -> int:
 
 
 def _set_tabular_head_trainable(model: MultimodalTabularPFN, trainable: bool) -> None:
-    """Toggle ``requires_grad`` and train/eval mode on ``model.tabular_head`` atomically."""
+    """Toggle ``requires_grad`` and train/eval mode on ``model.tabular_head`` atomically.
+
+    Respects permanent ``freeze_cate_gates`` locks so locked CATE-gating parameters
+    remain strictly frozen during Phase-3b co-adaptation.
+    """
     head = model.tabular_head
-    for param in head.parameters():
-        param.requires_grad_(trainable)
+    lock_cate = bool(model.option_b_cfg.freeze_cate_gates)
+    for name, param in head.named_parameters():
+        if lock_cate and _is_cate_gate_param(name):
+            param.requires_grad_(False)
+        else:
+            param.requires_grad_(trainable)
     head.train(trainable)
 
 
@@ -2696,6 +2740,7 @@ def train_option_b(
     aux_z_loss_weight: float = 0.0,
     learned_gate_floor: float = 0.0,
     temporal_warmup_steps: int = 0,
+    screen_learned_during_warmup_only: bool = False,
     tabular_freeze_steps: int = 0,
     detach_head_on_notes_only: bool = False,
     warmup_steps: int = 30,
@@ -2722,6 +2767,9 @@ def train_option_b(
     ckpt_path = run_dir / "checkpoint.pt"
     best_path = run_dir / "best_checkpoint.pt"
     metrics_path = run_dir / "metrics.jsonl"
+
+    if screen_learned_during_warmup_only and option_b_cfg.always_screen_learned_cols:
+        option_b_cfg = replace(option_b_cfg, always_screen_learned_cols=False)
 
     # Load Tabular init (always needed for initial weights and/or anchor snapshot!)
     tab_init_model, tab_init_saved = load_tabular_run(tabular_init_dir, device="cpu", prefer_best=True)
@@ -2813,10 +2861,12 @@ def train_option_b(
             "temporal_lr": temporal_lr,
             "tabular_lr": 0.0 if option_b_cfg.freeze_tabular_head else tabular_lr,
             "freeze_tabular_head": bool(option_b_cfg.freeze_tabular_head),
+            "freeze_cate_gates": bool(option_b_cfg.freeze_cate_gates),
             "anchor_weight": 0.0 if option_b_cfg.freeze_tabular_head else anchor_weight,
             "aux_z_loss_weight": float(aux_z_loss_weight),
             "learned_gate_floor": float(learned_gate_floor),
             "temporal_warmup_steps": int(temporal_warmup_steps),
+            "screen_learned_during_warmup_only": bool(screen_learned_during_warmup_only),
             "tabular_freeze_steps": 0 if option_b_cfg.freeze_tabular_head else int(max(0, tabular_freeze_steps)),
             "detach_head_on_notes_only": bool(detach_head_on_notes_only),
             "best_eval_cate_rmse": best_eval_cate,
@@ -2913,9 +2963,14 @@ def train_option_b(
             file=sys.stderr,
             flush=True,
         )
-    elif effective_freeze_steps > 0 or detach_head_on_notes_only:
+    elif effective_freeze_steps > 0 or detach_head_on_notes_only or model.option_b_cfg.freeze_cate_gates or screen_learned_during_warmup_only:
         n_temp_params = sum(p.numel() for p in param_groups[temp_group_idx]["params"]) if temp_group_idx is not None else 0
         n_tab_params = sum(p.numel() for p in tab_params)
+        n_locked_cate = sum(
+            p.numel()
+            for n, p in model.tabular_head.named_parameters()
+            if model.option_b_cfg.freeze_cate_gates and _is_cate_gate_param(n)
+        )
         p2_range = (
             f"steps {effective_freeze_steps + 1}..{steps}"
             if effective_freeze_steps < steps
@@ -2925,8 +2980,11 @@ def train_option_b(
             f"[option_b] 2-phase selective co-adaptation: Phase 3a frozen-head warmup "
             f"(steps 1..{min(effective_freeze_steps, steps)}, 0% tabular replay) -> Phase 3b gentle co-adaptation "
             f"({p2_range}, tab_lr={tabular_lr:g}, anchor={anchor_weight:g}, "
-            f"detach_head_on_notes_only={bool(detach_head_on_notes_only)}); "
-            f"temporal={n_temp_params:,} params, tabular={n_tab_params:,} params",
+            f"detach_head_on_notes_only={bool(detach_head_on_notes_only)}, "
+            f"freeze_cate_gates={bool(model.option_b_cfg.freeze_cate_gates)}, "
+            f"screen_learned_warmup_only={bool(screen_learned_during_warmup_only)}); "
+            f"temporal={n_temp_params:,} params, tabular_trainable={n_tab_params:,} params, "
+            f"cate_locked={n_locked_cate:,} params",
             file=sys.stderr,
             flush=True,
         )
@@ -3208,6 +3266,15 @@ def train_option_b(
                 w_scale = 1.0
             cur_aux_z_weight = float(aux_z_loss_weight) * w_scale
             cur_gate_floor = float(learned_gate_floor) * w_scale
+            cur_screen_learned: bool | None = (
+                True
+                if (
+                    screen_learned_during_warmup_only
+                    and temporal_warmup_steps > 0
+                    and step <= temporal_warmup_steps
+                )
+                else None
+            )
 
             kinds = _step_kinds(step)
             for micro_idx, kind_sched in enumerate(kinds):
@@ -3251,6 +3318,7 @@ def train_option_b(
                                 ep["t_ctx"],
                                 ep["y_ctx"],
                                 precision=precision,
+                                always_screen_learned_cols=cur_screen_learned,
                                 learned_gate_floor=cur_gate_floor,
                                 aux_z_collector=aux_out if cur_aux_z_weight > 0.0 else None,
                             )
@@ -3313,6 +3381,7 @@ def train_option_b(
                             q_rows,
                             notes_only=mm_notes_only,
                             precision=precision,
+                            always_screen_learned_cols=cur_screen_learned,
                             learned_gate_floor=cur_gate_floor,
                             aux_z_collector=aux_out if cur_aux_z_weight > 0.0 else None,
                         )
@@ -3417,6 +3486,12 @@ def train_option_b(
                     else 0.0
                 ),
                 "tabular_head_frozen": cur_head_frozen,
+                "freeze_cate_gates": bool(model.option_b_cfg.freeze_cate_gates),
+                "screen_learned_active": bool(
+                    model.option_b_cfg.always_screen_learned_cols
+                    if cur_screen_learned is None
+                    else cur_screen_learned
+                ),
                 "n_head_detached_micros": n_head_detached_micros,
                 "mm_loss": float(np.mean(mm_losses)) if mm_losses else None,
                 "mm_cate_loss": float(np.mean(mm_cates)) if mm_cates else None,
@@ -3522,12 +3597,22 @@ def _build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--event-heads", type=int, default=4)
     tr.add_argument("--temporal-chunk-size", type=int, default=1024)
     tr.add_argument("--no-always-screen-learned", action="store_true")
+    tr.add_argument(
+        "--screen-learned-during-warmup-only",
+        action="store_true",
+        help="Force all learned Z columns into ARD solvers only during temporal_warmup_steps (Phase 3a); revert to merit-based top-K screening in Phase 3b and inference.",
+    )
     tr.add_argument("--enable-note-numeric-stream", action="store_true")
     tr.add_argument("--note-numeric-queries", type=int, default=8)
     tr.add_argument("--note-numeric-frequencies", type=int, default=HTR_NUMBER_FREQUENCIES)
     tr.add_argument("--enable-text-adapter", action="store_true")
     tr.add_argument("--text-adapter-bottleneck", type=int, default=192)
     tr.add_argument("--freeze-tabular-head", action="store_true")
+    tr.add_argument(
+        "--freeze-cate-gates",
+        action="store_true",
+        help="Permanently freeze tabular_head CATE ARD gating & calibration layers (cate_col_layers, cate_gate_head, cate_pair_gate_head, log_lam_tau, arm_cal) during Phase-3b co-adaptation.",
+    )
     tr.add_argument("--feature-preset", choices=sorted(OPTION_A_PRESETS), default="sent_256")
     tr.add_argument("--num-km-tau", type=float, default=None)
     tr.add_argument("--lex-tfidf-max-corr", type=float, default=None)
@@ -3606,13 +3691,15 @@ def main(argv: list[str] | None = None) -> None:
             event_layers=args.event_layers,
             event_heads=args.event_heads,
             temporal_chunk_size=args.temporal_chunk_size,
-            always_screen_learned_cols=not args.no_always_screen_learned,
+            always_screen_learned_cols=(not args.no_always_screen_learned)
+            and (not args.screen_learned_during_warmup_only),
             enable_note_numeric_stream=bool(args.enable_note_numeric_stream),
             note_numeric_queries=args.note_numeric_queries,
             note_numeric_frequencies=args.note_numeric_frequencies,
             enable_text_adapter=bool(args.enable_text_adapter),
             text_adapter_bottleneck=args.text_adapter_bottleneck,
             freeze_tabular_head=bool(args.freeze_tabular_head),
+            freeze_cate_gates=bool(args.freeze_cate_gates),
         )
         feat_cfg = OPTION_A_PRESETS[args.feature_preset]
         if args.num_km_tau is not None:
@@ -3660,6 +3747,7 @@ def main(argv: list[str] | None = None) -> None:
             aux_z_loss_weight=args.aux_z_loss_weight,
             learned_gate_floor=args.learned_gate_floor,
             temporal_warmup_steps=args.temporal_warmup_steps,
+            screen_learned_during_warmup_only=bool(args.screen_learned_during_warmup_only),
             tabular_freeze_steps=args.tabular_freeze_steps,
             detach_head_on_notes_only=bool(args.detach_head_on_notes_only),
             warmup_steps=args.warmup_steps,
