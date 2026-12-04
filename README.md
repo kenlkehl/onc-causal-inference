@@ -605,7 +605,9 @@ an independent confirmation. See
 `python -m oci.evaluation.sealed` scores the in-context causal foundation
 models and classical baselines (arm means, AIPW, T-, R-, and DR-learners, a
 causal forest) on exported cohorts with equal cohort weights and
-cluster-bootstrap intervals. `heldout_bench/` generates those cohorts with its
+cluster-bootstrap intervals. The baselines' settings were selected once on a
+quarter of the validation cohorts from a grid declared in advance
+(`scripts/tune_cate_baselines.py`). `heldout_bench/` generates those cohorts with its
 own mechanisms, contexts, and note writer (Claude Haiku 5.5 through a
 Databricks AI Gateway endpoint): a visible validation arm and two sealed test
 arms whose metrics stay hidden until both pre-registered runs are logged.

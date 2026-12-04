@@ -45,8 +45,27 @@ and carry bootstrap p-values; primary endpoints are Holm-adjusted.
 same features as the method they are compared with and preprocessed on context
 rows only: arm means, a constant cross-fitted AIPW ATE, T-, R-, and DR-learners
 with elastic-net or histogram gradient-boosting nuisances, and a causal forest.
-Their settings are frozen in `benchmarks/baseline_hparams.json` and may change
-only on the validation tier. `oci/evaluation/sealed_featurizers.py` provides a
+The doubly robust and R-learners clip cross-fitted propensities to
+`propensity_clip` (default 0.02–0.98). Their settings are frozen in
+`benchmarks/baseline_hparams.json` and may change only on the validation tier.
+They were chosen once by `scripts/tune_cate_baselines.py run` from the grid
+declared in advance in `benchmarks/baseline_tuning_v1.json`:
+
+* tuning cohorts: in each validation corpus, the 3 of 12 draws with the
+  smallest salted SHA-256, at every context size (192 of 768 cohorts);
+* candidates: per baseline, the product of its listed settings, the first being
+  the settings before tuning;
+* selection: the lowest equal-weight mean CATE RMSE on the tuning cohorts, with
+  ties going to the earlier candidate.
+
+The script featurizes each tuning cohort once and fits every candidate on the
+cached matrices, and writes `report.md`, `report.json`, and
+`baseline_hparams_selected.json`. `scripts/tune_cate_baselines.py holdout
+--results RESULTS.json` summarizes a validation run on the cohorts outside the
+tuning subset, on the tuning cohorts, and on all cohorts; validation results
+for the baselines are reported both ways.
+
+`oci/evaluation/sealed_featurizers.py` provides a
 label-free featurizer for text cohorts (TF-IDF SVD, the most recent value of
 every `words number` pair, and the structured stream summary), fitted on each
 cohort's context rows. `oci/evaluation/pfn_inference.py` adds statistical

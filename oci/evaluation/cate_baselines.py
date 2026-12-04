@@ -29,7 +29,7 @@ from oci.evaluation.cate_metrics import CohortPrediction
 from oci.models.causal_forest_head import summarize_doubly_robust_scores
 from oci.models.elastic_net_nuisance import ElasticNetLogisticClassifier
 
-#: Propensity clip applied by every doubly robust and R-learner baseline.
+#: Default propensity clip of the doubly robust and R-learner baselines (``propensity_clip``).
 PROPENSITY_CLIP = (0.02, 0.98)
 DEFAULT_SPEC_PATH = Path(__file__).resolve().parents[2] / "benchmarks" / "baseline_hparams.json"
 
@@ -159,8 +159,9 @@ def _crossfit_nuisances(
     folds: int,
     seed: int,
     arm_models: bool,
+    clip: tuple[float, float] = PROPENSITY_CLIP,
 ) -> dict[str, np.ndarray]:
-    """Out-of-fold e(x), and either m(x) = E[Y|x] or the per-arm mu0(x), mu1(x)."""
+    """Out-of-fold e(x) clipped to ``clip``, and either m(x) = E[Y|x] or the per-arm mu0(x), mu1(x)."""
 
     n = X.shape[0]
     e = np.empty(n)
@@ -175,7 +176,7 @@ def _crossfit_nuisances(
                 target[held] = _proba(_fit_probability(factory, X[rows], y[rows]), X[held])
         else:
             m[held] = _proba(_fit_probability(factory, X[train], y[train]), X[held])
-    e = np.clip(e, *PROPENSITY_CLIP)
+    e = np.clip(e, *clip)
     out = {"e": e}
     if arm_models:
         out.update(mu0=mu0, mu1=mu1)
@@ -188,6 +189,13 @@ def _aipw_scores(
     t: np.ndarray, y: np.ndarray, e: np.ndarray, mu0: np.ndarray, mu1: np.ndarray
 ) -> np.ndarray:
     return mu1 - mu0 + t * (y - mu1) / e - (1.0 - t) * (y - mu0) / (1.0 - e)
+
+
+def _clip_bounds(value: Any) -> tuple[float, float]:
+    lo, hi = (float(v) for v in value)
+    if not 0.0 < lo < 0.5 < hi < 1.0:
+        raise ValueError(f"propensity_clip must satisfy 0 < low < 0.5 < high < 1, got {value!r}")
+    return lo, hi
 
 
 # ---------------------------------------------------------------------------
@@ -248,13 +256,17 @@ class AIPWConstant:
     nuisance: str = "enet"
     nuisance_params: Mapping[str, Any] = field(default_factory=dict)
     folds: int = 5
+    propensity_clip: tuple[float, float] = PROPENSITY_CLIP
     name: str = "aipw_constant"
 
     def fit(self, X, t, y, *, seed: int = 0) -> "AIPWConstant":
         X, t, y = _validate_context(X, t, y)
         Z = ContextPreprocessor().fit_transform(X)
         factory = _classifier_factory(self.nuisance, self.nuisance_params, seed)
-        nuis = _crossfit_nuisances(Z, t, y, factory, folds=self.folds, seed=seed, arm_models=True)
+        nuis = _crossfit_nuisances(
+            Z, t, y, factory, folds=self.folds, seed=seed, arm_models=True,
+            clip=_clip_bounds(self.propensity_clip),
+        )
         self.summary_ = summarize_doubly_robust_scores(
             _aipw_scores(t, y, nuis["e"], nuis["mu0"], nuis["mu1"])
         )
@@ -307,6 +319,7 @@ class RLearner:
     nuisance_params: Mapping[str, Any] = field(default_factory=dict)
     final_params: Mapping[str, Any] = field(default_factory=dict)
     folds: int = 5
+    propensity_clip: tuple[float, float] = PROPENSITY_CLIP
     name: str = "r_learner"
 
     def fit(self, X, t, y, *, seed: int = 0) -> "RLearner":
@@ -314,7 +327,10 @@ class RLearner:
         self.pre_ = ContextPreprocessor().fit(X)
         Z = self.pre_.transform(X)
         factory = _classifier_factory(self.nuisance, self.nuisance_params, seed)
-        nuis = _crossfit_nuisances(Z, t, y, factory, folds=self.folds, seed=seed, arm_models=False)
+        nuis = _crossfit_nuisances(
+            Z, t, y, factory, folds=self.folds, seed=seed, arm_models=False,
+            clip=_clip_bounds(self.propensity_clip),
+        )
         t_res = t - nuis["e"]
         y_res = y - nuis["m"]
         weight = t_res**2
@@ -340,6 +356,7 @@ class DRLearner:
     nuisance_params: Mapping[str, Any] = field(default_factory=dict)
     final_params: Mapping[str, Any] = field(default_factory=dict)
     folds: int = 5
+    propensity_clip: tuple[float, float] = PROPENSITY_CLIP
     name: str = "dr_learner"
 
     def fit(self, X, t, y, *, seed: int = 0) -> "DRLearner":
@@ -347,7 +364,10 @@ class DRLearner:
         self.pre_ = ContextPreprocessor().fit(X)
         Z = self.pre_.transform(X)
         factory = _classifier_factory(self.nuisance, self.nuisance_params, seed)
-        nuis = _crossfit_nuisances(Z, t, y, factory, folds=self.folds, seed=seed, arm_models=True)
+        nuis = _crossfit_nuisances(
+            Z, t, y, factory, folds=self.folds, seed=seed, arm_models=True,
+            clip=_clip_bounds(self.propensity_clip),
+        )
         psi = _aipw_scores(t, y, nuis["e"], nuis["mu0"], nuis["mu1"])
         self.summary_ = summarize_doubly_robust_scores(psi)
         self.tau_ = _regressor_factory(self.final, self.final_params, seed)().fit(Z, psi)
@@ -431,9 +451,11 @@ def build_baselines(spec: Mapping[str, Any]) -> list[CateBaseline]:
 
     Each entry has ``name`` (the method label), ``type`` (one of
     ``arm_mean``, ``aipw_constant``, ``t_learner``, ``r_learner``,
-    ``dr_learner``, ``causal_forest``), and type-specific settings. Named
-    parameter blocks under ``spec["learners"]`` may be referenced by
-    ``nuisance_params``/``final_params`` strings.
+    ``dr_learner``, ``causal_forest``), and type-specific settings
+    (``propensity_clip``, a ``[low, high]`` pair, for ``aipw_constant``,
+    ``r_learner``, and ``dr_learner``). Named parameter blocks under
+    ``spec["learners"]`` may be referenced by ``nuisance_params``,
+    ``final_params``, or ``forest_params`` strings.
     """
 
     learners = spec.get("learners", {})

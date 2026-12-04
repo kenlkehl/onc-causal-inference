@@ -1,0 +1,116 @@
+{
+  "schema_version": "oci_baseline_tuning_v1",
+  "rule": "Pre-declared tuning grid for benchmarks/baseline_hparams.json, run once on the validation arm by scripts/tune_cate_baselines.py. Tuning cohorts: in every validation corpus, the draws_per_corpus DGP draws with the smallest SHA-256 of salt:corpus_key:dgp, at every context size. Each baseline takes the candidate with the lowest equal-weight mean of criterion over the tuning cohorts (estimand true_ite); a candidate within tie_tolerance of the best that is listed earlier wins. The first candidate of every baseline is the setting before tuning. Validation results are reported on all validation cohorts and on the cohorts outside the tuning subset.",
+  "arm": "validation",
+  "salt": "oci_baseline_tuning_v1",
+  "draws_per_corpus": 3,
+  "criterion": "cate_rmse",
+  "tie_tolerance": 1e-06,
+  "methods_file": "benchmarks/sealed_methods_run1.json",
+  "methods_entry": "baselines",
+  "blocks": {
+    "enet_classifier": {
+      "l1_ratio": 0.8, "cv_folds": 3, "regularization_grid_size": 10,
+      "minimum_log10_c": -3.0, "maximum_log10_c": 2.0, "max_iter": 2000, "tolerance": 0.001, "n_jobs": 1
+    },
+    "enet_classifier_l1_05": {
+      "l1_ratio": 0.5, "cv_folds": 3, "regularization_grid_size": 10,
+      "minimum_log10_c": -3.0, "maximum_log10_c": 2.0, "max_iter": 2000, "tolerance": 0.001, "n_jobs": 1
+    },
+    "enet_classifier_strong": {
+      "l1_ratio": 0.8, "cv_folds": 3, "regularization_grid_size": 10,
+      "minimum_log10_c": -3.0, "maximum_log10_c": 0.0, "max_iter": 2000, "tolerance": 0.001, "n_jobs": 1
+    },
+    "hgb_classifier": {
+      "max_iter": 300, "learning_rate": 0.05, "max_leaf_nodes": 15, "min_samples_leaf": 20,
+      "l2_regularization": 1.0, "early_stopping": true, "validation_fraction": 0.15, "n_iter_no_change": 20
+    },
+    "hgb_classifier_shallow": {
+      "max_iter": 200, "learning_rate": 0.05, "max_depth": 3, "max_leaf_nodes": 7, "min_samples_leaf": 30,
+      "l2_regularization": 5.0, "max_features": 0.5, "early_stopping": true, "validation_fraction": 0.15,
+      "n_iter_no_change": 20
+    },
+    "hgb_classifier_depth2": {
+      "max_iter": 300, "learning_rate": 0.03, "max_depth": 2, "max_leaf_nodes": 4, "min_samples_leaf": 40,
+      "l2_regularization": 10.0, "max_features": 0.3, "early_stopping": true, "validation_fraction": 0.15,
+      "n_iter_no_change": 20
+    },
+    "enet_final": {
+      "l1_ratio": [0.1, 0.5, 0.9, 1.0], "n_alphas": 30, "cv": 5, "max_iter": 5000, "tol": 0.0001
+    },
+    "enet_final_eps003": {
+      "l1_ratio": [0.1, 0.5, 0.9, 1.0], "n_alphas": 30, "eps": 0.03, "cv": 5, "max_iter": 5000, "tol": 0.0001
+    },
+    "enet_final_eps01": {
+      "l1_ratio": [0.5, 1.0], "n_alphas": 30, "eps": 0.1, "cv": 5, "max_iter": 5000, "tol": 0.0001
+    },
+    "hgb_final": {
+      "max_iter": 200, "learning_rate": 0.05, "max_leaf_nodes": 15, "min_samples_leaf": 40,
+      "l2_regularization": 1.0, "early_stopping": true, "validation_fraction": 0.15, "n_iter_no_change": 20
+    },
+    "hgb_final_depth2": {
+      "max_iter": 150, "learning_rate": 0.03, "max_depth": 2, "max_leaf_nodes": 4, "min_samples_leaf": 80,
+      "l2_regularization": 10.0, "max_features": 0.5, "early_stopping": true, "validation_fraction": 0.15,
+      "n_iter_no_change": 20
+    },
+    "hgb_final_stumps": {
+      "max_iter": 100, "learning_rate": 0.02, "max_depth": 1, "max_leaf_nodes": 2, "min_samples_leaf": 100,
+      "l2_regularization": 10.0, "early_stopping": true, "validation_fraction": 0.15, "n_iter_no_change": 20
+    },
+    "forest": {"n_estimators": 400, "min_samples_leaf": 10, "n_jobs": 4},
+    "forest_leaf25": {"n_estimators": 400, "min_samples_leaf": 25, "n_jobs": 4},
+    "forest_leaf50": {"n_estimators": 400, "min_samples_leaf": 50, "n_jobs": 4},
+    "forest_leaf25_depth6": {"n_estimators": 400, "min_samples_leaf": 25, "max_depth": 6, "n_jobs": 4}
+  },
+  "candidates": {
+    "arm_mean": {"type": "arm_mean", "axes": {}},
+    "aipw_constant_enet": {
+      "type": "aipw_constant", "nuisance": "enet",
+      "axes": {"nuisance_params": ["enet_classifier"], "propensity_clip": [[0.02, 0.98], [0.05, 0.95]]}
+    },
+    "t_learner_enet": {
+      "type": "t_learner", "nuisance": "enet",
+      "axes": {"nuisance_params": ["enet_classifier", "enet_classifier_l1_05", "enet_classifier_strong"]}
+    },
+    "t_learner_hgb": {
+      "type": "t_learner", "nuisance": "hgb",
+      "axes": {"nuisance_params": ["hgb_classifier", "hgb_classifier_shallow", "hgb_classifier_depth2"]}
+    },
+    "r_learner_enet": {
+      "type": "r_learner", "nuisance": "enet", "final": "enet",
+      "axes": {
+        "nuisance_params": ["enet_classifier"],
+        "final_params": ["enet_final", "enet_final_eps003", "enet_final_eps01"],
+        "propensity_clip": [[0.02, 0.98], [0.05, 0.95]]
+      }
+    },
+    "dr_learner_enet": {
+      "type": "dr_learner", "nuisance": "enet", "final": "enet",
+      "axes": {
+        "nuisance_params": ["enet_classifier"],
+        "final_params": ["enet_final", "enet_final_eps003", "enet_final_eps01"],
+        "propensity_clip": [[0.02, 0.98], [0.05, 0.95]]
+      }
+    },
+    "r_learner_hgb": {
+      "type": "r_learner", "nuisance": "hgb", "final": "hgb",
+      "axes": {
+        "nuisance_params": ["hgb_classifier", "hgb_classifier_shallow", "hgb_classifier_depth2"],
+        "final_params": ["hgb_final", "hgb_final_depth2", "hgb_final_stumps"],
+        "propensity_clip": [[0.02, 0.98], [0.05, 0.95]]
+      }
+    },
+    "dr_learner_hgb": {
+      "type": "dr_learner", "nuisance": "hgb", "final": "hgb",
+      "axes": {
+        "nuisance_params": ["hgb_classifier", "hgb_classifier_shallow", "hgb_classifier_depth2"],
+        "final_params": ["hgb_final", "hgb_final_depth2", "hgb_final_stumps"],
+        "propensity_clip": [[0.02, 0.98], [0.05, 0.95]]
+      }
+    },
+    "causal_forest": {
+      "type": "causal_forest",
+      "axes": {"forest_params": ["forest", "forest_leaf25", "forest_leaf50", "forest_leaf25_depth6"]}
+    }
+  }
+}
