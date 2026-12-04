@@ -397,3 +397,18 @@ python -m oci.longitudinal.mmai_v23 evaluate \
   --tabular-run-dir artifacts/tabular_causal_pfn_v5_h200 \
   --option-b-run-dir artifacts/multimodal_causal_pfn --device cuda
 ```
+
+Evaluation seeds come from the tier registry (`benchmarks/pfn_tiers.json`):
+without `--seed`, `mmai_v23 evaluate` uses the `validation_final` seed and
+`option_b evaluate` the `validation_final` seed and the validation part of the
+Nemotron held-out designs (a salted hash of each design ID assigns a quarter
+to `selection`). Option B's training-time dual evaluation uses the
+`selection` seeds and designs, so checkpoint choice never sees the final
+evaluation studies. Each evaluation JSON adds a `harness` block scored by
+`oci/evaluation/cate_metrics.py` with an arm-mean baseline.
+`scripts/eval_multimodal_suite.py` gives models rows without oracle columns
+(and query rows without labels), runs classical baselines on Suites 2–4
+(`--baselines NAMES`, `--no-baselines`), and builds Suite 4 features from the
+cohort's measured-feature list, excluding unmeasured confounders and
+post-treatment columns. See
+[Evaluating the causal foundation models](pfn_evaluation.md).

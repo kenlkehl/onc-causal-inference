@@ -2,11 +2,12 @@
 
 from concurrent.futures import ProcessPoolExecutor
 import ctypes
-from dataclasses import asdict, replace
+from dataclasses import asdict, fields, replace
 import gc
 import json
 import math
 import os
+from collections.abc import Sequence
 from pathlib import Path
 import sys
 import time
@@ -15,7 +16,9 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from .model import CHECKPOINT_FORMAT_VERSION, SparseTabularCausalPFN, TabularModelConfig
+from oci.evaluation.cate_metrics import CohortPrediction, CohortTruth, score_cohorts, summarize
+
+from .model import SparseTabularCausalPFN, TabularModelConfig, checkpoint_format_version
 from .prior import DGP_FAMILIES, ROLE_TO_ID, PriorConfig, sample_tabular_study
 
 
@@ -114,9 +117,12 @@ def _baseline_r_learner(X_ctx, t_ctx, y_ctx, X_q, *, screen_k: int | None = None
     col_mean = (np.where(nan_c, 0.0, X_ctx) * obs).sum(axis=0) / np.maximum(obs.sum(axis=0), 1.0)
     Xc = np.where(nan_c, col_mean[None, :], X_ctx.astype(np.float64))
     Xq = np.where(nan_q, col_mean[None, :], X_q.astype(np.float64))
+    # Standardize both context and query rows with the context mean and SD.
+    mu = Xc.mean(axis=0, keepdims=True)
     sd = Xc.std(axis=0, keepdims=True)
-    Xc = (Xc - Xc.mean(axis=0, keepdims=True)) / np.where(sd > 1e-6, sd, 1.0)
-    Xq = (Xq - Xc.mean(axis=0, keepdims=True)) / np.where(sd > 1e-6, sd, 1.0)
+    sd = np.where(sd > 1e-6, sd, 1.0)
+    Xc = (Xc - mu) / sd
+    Xq = (Xq - mu) / sd
 
     if screen_k is not None and Xc.shape[1] > screen_k:
         # Strictly observational univariate screening on (T, Y)
@@ -159,7 +165,7 @@ def save_tabular_checkpoint(
     tmp = path.with_suffix(path.suffix + ".tmp")
     torch.save(
         {
-            "format_version": CHECKPOINT_FORMAT_VERSION,
+            "format_version": checkpoint_format_version(model.cfg),
             "step": int(step),
             "model": asdict(model.cfg),
             "prior": asdict(prior),
@@ -170,6 +176,15 @@ def save_tabular_checkpoint(
         tmp,
     )
     os.replace(tmp, path)
+
+
+def saved_prior_config(saved: dict) -> PriorConfig:
+    """A checkpoint's saved ``PriorConfig`` (fields unknown to this version are dropped)."""
+
+    raw = dict(saved.get("prior") or {})
+    known = {f.name for f in fields(PriorConfig)}
+    kwargs = {k: (tuple(v) if isinstance(v, list) else v) for k, v in raw.items() if k in known}
+    return PriorConfig(**kwargs)
 
 
 def load_tabular_run(
@@ -203,8 +218,16 @@ def evaluate_tabular(
     seed: int = 100_001,
     compute_baselines: bool = True,
     num_workers: int = 0,
+    episode_seeds: Sequence[int] | None = None,
 ) -> dict:
-    """Evaluate SparseTabularCausalPFN on held-out sparse high-P synthetic studies."""
+    """Evaluate SparseTabularCausalPFN on held-out sparse high-P synthetic studies.
+
+    Episode seeds are odd (training episodes use even seeds): ``episode_seeds``
+    when given (normally from ``oci.evaluation.tiers.TierRegistry``), otherwise
+    ``2 * (seed + i) + 1`` for ``i < studies``. The result keeps the historical
+    pooled keys and adds ``harness``: per-method cohort-level summaries from
+    ``oci.evaluation.cate_metrics`` (each study is one bootstrap cluster).
+    """
     was_training = model.training
     model.eval()
     device = model.centers.device
@@ -213,9 +236,15 @@ def evaluate_tabular(
     eval_prior = replace(prior, design_split="held_out")
     prior_dict = asdict(eval_prior)
     # Odd seeds reserved for held-out evaluation (even seeds for training)
+    if episode_seeds is None:
+        episode_seeds = [2 * (int(seed) + i) + 1 for i in range(studies)]
+    episode_seeds = [int(s) for s in episode_seeds]
+    if any(s % 2 == 0 for s in episode_seeds):
+        raise ValueError("evaluation episode seeds must be odd; even seeds are training episodes")
+    studies = len(episode_seeds)
     tasks = [
-        (seed + 2 * i + 1, context_size, query_size, num_features, prior_dict, family)
-        for i in range(studies)
+        (ep_seed, context_size, query_size, num_features, prior_dict, family)
+        for ep_seed in episode_seeds
     ]
 
     if num_workers > 0 and studies > 1:
@@ -231,6 +260,8 @@ def evaluate_tabular(
     null_cates, non_null_cates = [], []
     role_aucs = []
     conf_ge, inst_ge = [], []
+    harness_preds: list = []
+    harness_truths: dict = {}
     fam_sq: dict[str, list[np.ndarray]] = {}
     fam_wr: dict[str, list[float]] = {}
     fam_arm_sq: dict[str, list[np.ndarray]] = {}
@@ -273,6 +304,15 @@ def evaluate_tabular(
         all_e.append(e_np)
         all_te.append(te_q)
 
+        cohort = f"study_{idx_ep:05d}"
+        harness_truths[cohort] = CohortTruth(
+            cohort_id=cohort, true_ite=tcate_q, true_y0=t0_q, true_y1=t1_q, true_prop=te_q
+        )
+        harness_preds.append(
+            CohortPrediction(cohort_id=cohort, method="tabular_pfn", cate=cate_np,
+                             mu0=p0_np, mu1=p1_np, prop=e_np)
+        )
+
         fam = str(ep["meta"].get("family", "sparse_oci"))
         if not ep["meta"]["is_null_hte"] and cate_np.std() > 1e-8 and tcate_q.std() > 1e-8:
             r_ep = float(np.corrcoef(cate_np, tcate_q)[0, 1])
@@ -309,12 +349,19 @@ def evaluate_tabular(
         arm_ep = np.full_like(tcate_q, y1_bar - y0_bar)
         all_arm_cate.append(arm_ep)
         fam_arm_sq.setdefault(fam, []).append((arm_ep - tcate_q) ** 2)
+        harness_preds.append(CohortPrediction(cohort_id=cohort, method="arm_mean_raw", cate=arm_ep))
 
         if compute_baselines:
             # Dense Ridge only when P <= 600 (keep eval snappy); screened top-32 always runs
             if X_ctx.shape[1] <= 600:
                 all_ridge_cate.append(_baseline_r_learner(X_ctx, t_ctx, y_ctx, X_q, screen_k=None))
+                harness_preds.append(
+                    CohortPrediction(cohort_id=cohort, method="dense_ridge_r", cate=all_ridge_cate[-1])
+                )
             all_screen_cate.append(_baseline_r_learner(X_ctx, t_ctx, y_ctx, X_q, screen_k=32))
+            harness_preds.append(
+                CohortPrediction(cohort_id=cohort, method="screened_ridge_r", cate=all_screen_cate[-1])
+            )
 
         if studies >= 50 and idx_ep % 25 == 0:
             print(f"[tabular-eval] {idx_ep}/{studies} studies done", file=sys.stderr, flush=True)
@@ -366,7 +413,17 @@ def evaluate_tabular(
         }
         for fam_name, sq_list in sorted(fam_sq.items())
     }
+    out["episode_seeds"] = [int(episode_seeds[0]), int(episode_seeds[-1])]
+    out["harness"] = summarize(score_cohorts(harness_preds, harness_truths), n_boot=1000)
     return out
+
+
+def selection_episode_seeds(studies: int) -> list[int]:
+    """Mid-training monitor seeds (the tier registry's ``selection`` purpose)."""
+
+    from oci.evaluation.tiers import TierRegistry
+
+    return TierRegistry.load().episode_seeds("tabular_prior", "selection", studies)
 
 
 def run_tabular_training(
@@ -559,9 +616,9 @@ def run_tabular_training(
                     query_size=query_size,
                     num_features=eval_num_features,
                     prior=prior,
-                    seed=seed + 500_001,
                     compute_baselines=True,
                     num_workers=min(num_workers, 4),
+                    episode_seeds=selection_episode_seeds(eval_studies),
                 )
                 for k, v in ev.items():
                     if isinstance(v, (int, float)):

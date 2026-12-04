@@ -1,0 +1,454 @@
+"""Unit tests for the independent held-out benchmark generator (``heldout_bench``)."""
+
+from __future__ import annotations
+
+import ast
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+from heldout_bench import registry, schema
+from heldout_bench.contexts import CONTEXTS
+from heldout_bench.mechanisms import Draw, build_draw, choose_cut, modifier_value
+from heldout_bench.projection import identified_ite, projected_ite
+from heldout_bench.prompts import note_messages
+from heldout_bench.qc import check_fact, find_forbidden, forbidden_patterns, ordering_ok
+from heldout_bench.render import RenderSettings, render_patient
+from heldout_bench.scaffold import NotePlan, build_plan
+from heldout_bench.streams import build_longitudinal_plan, sample_longitudinal, stream_columns
+from heldout_bench.transport import FakeChatClient, echo_note
+from heldout_bench.world import sample_world
+from heldout_bench.writer_guard import WriterRefused, check_writer, classify
+
+REPO = Path(__file__).resolve().parents[1]
+PACKAGE = REPO / "heldout_bench"
+
+
+# ---------------------------------------------------------------------------
+# Independence
+
+
+def _imports(path: Path) -> set[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            names.add(node.module.split(".")[0])
+    return names
+
+
+def test_heldout_bench_never_imports_oci_or_synthetic_data():
+    allowed = {"heldout_bench", "numpy", "scipy", "pandas", "pyarrow", "sklearn", "__future__"}
+    stdlib = set(sys.stdlib_module_names)
+    for path in sorted(PACKAGE.glob("*.py")):
+        extra = _imports(path) - allowed - stdlib
+        assert not extra, f"{path.name} imports {extra}"
+    code = ("import sys, heldout_bench.cli, heldout_bench.export, heldout_bench.streams; "
+            "bad = [m for m in sys.modules if m.split('.')[0] in ('oci', 'synthetic_data')]; "
+            "print(','.join(bad))")
+    out = subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == ""
+
+
+def test_nothing_in_oci_or_synthetic_data_imports_heldout_bench():
+    for root in (REPO / "oci", REPO / "synthetic_data"):
+        for path in root.rglob("*.py"):
+            assert "heldout_bench" not in _imports(path), path
+
+
+def test_schema_copies_match_their_sources():
+    from oci.evaluation import heldout_data, tiers
+    from oci.longitudinal import events
+    from synthetic_data.longitudinal import NOTE_SEPARATOR
+
+    assert schema.STREAMS == events.STREAMS
+    assert schema.NOTE_SEPARATOR == NOTE_SEPARATOR
+    assert schema.PANELS == events.PANELS
+    for name, unit in schema.LAB_UNITS.items():
+        assert events.LAB_UNITS[name] == unit
+    assert schema.VITAL_FIELDS == tuple(events.VITAL_SCALES)
+    assert schema.PRO_INSTRUMENT == events.PRO_INSTRUMENT
+    assert schema.RECALL_DAYS == events.RECALL_DAYS
+    assert schema.PRO_ITEMS == events.PRO_ITEMS
+    assert schema.EXPORT_SCHEMA == heldout_data.EXPORT_SCHEMA
+    assert schema.INPUT_COLUMNS == heldout_data.INPUT_COLUMNS
+    assert schema.LABEL_COLUMNS == heldout_data.LABEL_COLUMNS
+    assert set(heldout_data.FORBIDDEN_PREFIXES) <= set(schema.FORBIDDEN_INPUT_PREFIXES)
+    assert schema.SEALED_MARKER == tiers.SEALED_MARKER
+
+
+# ---------------------------------------------------------------------------
+# Registry
+
+
+@pytest.mark.parametrize("arm,generator,total,secondary,shift", [
+    ("validation", "notes_only", 12, 2, 0),
+    ("test_iid", "notes_only", 16, 3, 4),
+    ("test_shift", "notes_only", 16, 2, 8),
+    ("validation", "longitudinal", 12, 0, 0),
+    ("test_iid", "longitudinal", 16, 1, 4),
+    ("test_shift", "longitudinal", 16, 0, 8),
+])
+def test_draw_schedule_matches_the_spec(arm, generator, total, secondary, shift):
+    schedule = registry.draw_schedule(arm, generator)
+    assert len(schedule) == total
+    assert sum(cell != "primary" for _, cell in schedule) == secondary
+    shift_classes = {"S1", "S2", "S3", "L4", "L5", "L6"}
+    assert sum(m in shift_classes for m, _ in schedule) == shift
+    if arm == "validation":
+        assert not any(m in shift_classes for m, _ in schedule)
+
+
+def test_shift_contexts_are_disjoint_and_seeds_differ_by_purpose(tmp_path):
+    assert not set(registry.VALIDATION_CONTEXTS) & set(registry.SHIFT_CONTEXTS)
+    states = {registry.seed_sequence(1, "validation", "notes_only", 0, p).generate_state(2).tobytes()
+              for p in registry.PURPOSE_CODES}
+    assert len(states) == len(registry.PURPOSE_CODES)
+    with pytest.raises(ValueError):
+        registry.entropy_for("test_iid")
+    with pytest.raises(FileNotFoundError):
+        registry.entropy_for("test_iid", tmp_path)
+    value = registry.entropy_for("test_iid", tmp_path, create=True)
+    assert registry.entropy_for("test_shift", tmp_path) == value
+    assert registry.entropy_for("validation") == registry.PUBLISHED_ENTROPY["validation"]
+
+
+# ---------------------------------------------------------------------------
+# Writer guard
+
+
+class _Served:
+    def __init__(self, model, served):
+        self.model = model
+        self._served = served
+
+    def served_models(self):
+        return self._served
+
+
+def test_writer_guard():
+    assert classify("thinkingmachines/Inkling-2-Mini") == "allowed"
+    assert classify("nvidia/Nemotron-3") == "denied"
+    assert classify("inkling-distilled-from-qwen") == "denied"
+    assert classify("meta-llama/Llama-4") == "fallback"
+    assert classify("mystery-model") == "unknown"
+    assert check_writer(_Served("inkling-2-mini", ["inkling-2-mini"]))["family"] == "allowed"
+    for model, served, kwargs in [("gemma-4", ["gemma-4"], {}), ("mystery", ["mystery"], {}),
+                                  ("llama-4", ["llama-4"], {}), ("inkling-2-mini", ["other"], {}),
+                                  ("inkling-2-mini", ["inkling-2-mini", "qwen3"], {})]:
+        with pytest.raises(WriterRefused):
+            check_writer(_Served(model, served), **kwargs)
+    assert check_writer(_Served("llama-4", ["llama-4"]), allow_fallback=True)["family"] == "fallback"
+    assert classify("claude-haiku-5-5") == "allowed"
+
+
+class _Tokens:
+    def __init__(self):
+        self.calls = []
+
+    def token(self, *, force=False):
+        self.calls.append(force)
+        return f"tok{1 + sum(self.calls)}"
+
+
+def _gateway(tmp_path, replies, **kwargs):
+    """A gateway client whose POSTs pop ``replies`` (dicts, or HTTP status codes to raise)."""
+
+    import urllib.error
+
+    from heldout_bench.transport import DatabricksGatewayClient
+
+    sent = []
+
+    def post(url, headers, data):
+        sent.append((url, dict(headers), json.loads(data)))
+        reply = replies.pop(0)
+        if isinstance(reply, int):
+            raise urllib.error.HTTPError(url, reply, "x", {}, None)
+        return reply
+
+    client = DatabricksGatewayClient("ai_gateway_model_services_prod.lab_proj.lab_proj-claude-haiku-5-5",
+                                     host="https://example.invalid/", cache_dir=tmp_path / "cache",
+                                     tokens=_Tokens(), post=post, **kwargs)
+    return client, sent
+
+
+def _reply(text="Note body.", model="claude-haiku-5-5", stop="end_turn"):
+    return {"model": model, "stop_reason": stop,
+            "content": [{"type": "thinking", "thinking": "plan"}, {"type": "text", "text": text}],
+            "usage": {"input_tokens": 100, "cache_read_input_tokens": 20, "output_tokens": 30}}
+
+
+def test_databricks_gateway_client(tmp_path, monkeypatch):
+    from heldout_bench import transport
+
+    monkeypatch.setattr(transport.time, "sleep", lambda s: None)
+    client, sent = _gateway(tmp_path, [_reply(), 429, _reply("Second.", stop="max_tokens"), 401, _reply("Third.")])
+    assert check_writer(client) == {
+        "model": client.model, "served": ["claude-haiku-5-5"], "family": "allowed",
+        "transport": "databricks_ai_gateway_anthropic_messages", "effort": "low",
+        "sampling": "provider default (temperature, top_p, and seed are not sent)"}
+    messages = [{"role": "system", "content": "SYS"}, {"role": "user", "content": "write"}]
+    first = client.complete(messages, seed=1, temperature=0.8, top_p=0.95, max_tokens=4000)
+    url, headers, body = sent[-1]
+    assert url == "https://example.invalid/ai-gateway/anthropic/v1/messages"
+    assert headers["Authorization"] == "Bearer tok1"
+    assert set(body) == {"model", "max_tokens", "messages", "system", "output_config"}
+    assert body["system"][0]["text"] == "SYS" and body["messages"] == [{"role": "user", "content": "write"}]
+    assert (first.text, first.finish_reason, first.prompt_tokens, first.completion_tokens) == ("Second.", "length", 120, 30)
+    # The cache returns the same completion without a request; another seed is a new request.
+    again = client.complete(messages, seed=1, temperature=0.1, top_p=0.5, max_tokens=4000)
+    assert again.cached and again.text == "Second."
+    third = client.complete(messages, seed=2, temperature=0.8, top_p=0.95, max_tokens=4000)
+    assert third.text == "Third." and client.tokens.calls[-2:] == [True, False]
+    assert sent[-1][1]["Authorization"] == "Bearer tok2"
+    assert len(sent) == 5
+
+    other, _ = _gateway(tmp_path / "b", [_reply(), _reply(model="claude-sonnet-5-5")])
+    check_writer(other)
+    with pytest.raises(transport.GatewayError):
+        other.complete(messages, seed=1, temperature=0.8, top_p=0.95, max_tokens=4000)
+    bad, _ = _gateway(tmp_path / "c", [400])
+    with pytest.raises(transport.GatewayError):
+        bad.complete(messages, seed=1, temperature=0.8, top_p=0.95, max_tokens=4000)
+    denied, _ = _gateway(tmp_path / "d", [_reply(model="qwen3-235b")])
+    with pytest.raises(WriterRefused):
+        check_writer(denied)
+
+    config = tmp_path / "databrickscfg"
+    config.write_text("[unity-gateway]\nhost = https://adb-1.example.invalid/\n")
+    assert transport.databricks_host("unity-gateway", config) == "https://adb-1.example.invalid"
+    with pytest.raises(transport.GatewayError):
+        transport.databricks_host("missing", config)
+
+
+# ---------------------------------------------------------------------------
+# Mechanisms and projection
+
+
+@pytest.fixture(scope="module")
+def corpus():
+    return sample_world(CONTEXTS["dlbcl"], 1000, np.random.default_rng(1))
+
+
+def _draw(corpus, mechanism, regime, cell="primary", seed=0):
+    return build_draw(corpus.table, CONTEXTS["dlbcl"], dgp="d00", mechanism=mechanism, cell=cell,
+                      regime=regime, generator="notes_only", rng=np.random.default_rng(seed))
+
+
+@pytest.mark.parametrize("mechanism", ["V1", "V2", "V3", "V4", "V5", "S1", "S2", "S3"])
+def test_null_regime_has_zero_effect_and_real_confounding(corpus, mechanism):
+    draw = _draw(corpus, mechanism, "null")
+    out = draw.evaluate(corpus.table)
+    assert np.all(out["true_ite"] == 0)
+    assert abs(draw.achieved["naive_bias"]) >= 0.04
+    assert out["true_prop"].min() >= 0.03 and out["true_prop"].max() <= 0.97
+
+
+@pytest.mark.parametrize("mechanism", ["V1", "V3"])
+def test_regime_signs_on_subgroup_modifiers(corpus, mechanism):
+    for seed in range(3):
+        benefit = _draw(corpus, mechanism, "benefit", seed=seed)
+        g = modifier_value(corpus.table, CONTEXTS["dlbcl"], benefit.modifier) > 0
+        ite = benefit.evaluate(corpus.table)["true_ite"]
+        assert ite.max() < 0 and ite[g].mean() < ite[~g].mean()
+        harm = _draw(corpus, mechanism, "harm", seed=seed)
+        assert harm.evaluate(corpus.table)["true_ite"].min() >= 0
+        crossover = _draw(corpus, mechanism, "crossover", seed=seed)
+        g = modifier_value(corpus.table, CONTEXTS["dlbcl"], crossover.modifier) > 0
+        ite = crossover.evaluate(corpus.table)["true_ite"]
+        assert ite[~g].max() < 0 < ite[g].min()
+        for draw in (benefit, harm, crossover):
+            assert abs(draw.achieved["ate"]) <= 0.15 + 1e-9
+
+
+def test_targets_and_prevalence(corpus):
+    for seed in range(4):
+        draw = _draw(corpus, "V1", "benefit", seed=seed)
+        assert abs(draw.achieved["treat_rate"] - draw.targets["treat_rate"]) < 0.01
+        assert abs(draw.achieved["control_risk"] - draw.targets["control_risk"]) < 0.01
+        assert abs(draw.achieved["ite_sd"] - draw.targets["ite_sd"]) < 0.005
+        assert abs(draw.modifier["prevalence"] - draw.modifier["prevalence_target"]) <= 0.01
+    x = np.array([1, 1, 2, 2, 2, 3, 4, 5, 6, 7], dtype=float)
+    cut, prevalence = choose_cut(x, "below", 0.25)
+    assert (cut, prevalence) == (1.0, 0.2)
+
+
+def test_draw_json_round_trip_and_positivity(corpus):
+    draw = _draw(corpus, "V2", "crossover", cell="secondary_positivity", seed=3)
+    copy = Draw.from_json(json.loads(json.dumps(draw.to_json())))
+    a, b = draw.evaluate(corpus.table), copy.evaluate(corpus.table)
+    assert all(np.array_equal(a[k], b[k]) for k in a)
+    mask = draw.positivity_mask(corpus.table)
+    assert mask.any() and np.all(a["true_prop"][mask] == draw.positivity["treatment"])
+    assert np.array_equal(a["true_in_overlap"], ~mask)
+    sampled = draw.sample(corpus.table, np.random.default_rng(0))
+    assert set(np.unique(sampled["treatment"])) <= {0, 1}
+    assert np.all(sampled["treatment"][mask] == draw.positivity["treatment"])
+
+
+def test_projection_reproduces_primary_truth_and_shrinks_unidentified(corpus):
+    primary = _draw(corpus, "V1", "crossover", seed=1)
+    truth = primary.evaluate(corpus.table)["true_ite"]
+    assert np.array_equal(identified_ite(primary, corpus.table, np.random.default_rng(0)), truth)
+    projected = projected_ite(primary, corpus.table, np.random.default_rng(0), n_simulated=30_000)
+    assert np.corrcoef(projected, truth)[0, 1] > 0.99
+    latent = _draw(corpus, "V", "benefit", cell="secondary_latent", seed=2)
+    truth = latent.evaluate(corpus.table)["true_ite"]
+    projected = identified_ite(latent, corpus.table, np.random.default_rng(0), n_simulated=30_000)
+    assert 0.5 < np.corrcoef(projected, truth)[0, 1] < 0.999
+    assert projected.std() < truth.std()
+
+
+# ---------------------------------------------------------------------------
+# QC and prompts
+
+
+@pytest.mark.parametrize("check,text,expected", [
+    ({"type": "negated", "terms": ["falls"], "patterns": []}, "No falls in six months.", True),
+    ({"type": "negated", "terms": ["falls"], "patterns": []}, "No chest pain, reports two falls.", False),
+    ({"type": "negated", "terms": ["falls"], "patterns": []}, "Falls: none.", True),
+    ({"type": "affirmed", "terms": ["diabetes"], "patterns": []}, "PMH: HTN, diabetes, no CHF", True),
+    ({"type": "affirmed", "terms": ["diabetes"], "patterns": []}, "No diabetes.", False),
+    ({"type": "numeric", "value": 0.95, "decimals": 2, "terms": ["cr"], "factors": [1.0], "strict": True},
+     "Cr 0.95 mg/dL", True),
+    ({"type": "numeric", "value": 0.95, "decimals": 2, "terms": ["cr"], "factors": [1.0], "strict": True},
+     "Cr 0.95 (prior Cr 1.10)", False),
+    ({"type": "numeric", "value": 245.0, "decimals": 0, "terms": ["plt"], "factors": [1.0, 1000.0],
+      "strict": True}, "Plt 245,000", True),
+    ({"type": "numeric", "value": 4.0, "decimals": 1, "terms": ["albumin"], "factors": [1.0], "strict": True},
+     "albumin 4", True),
+])
+def test_fact_checks(check, text, expected):
+    assert check_fact(check, text) is expected
+
+
+def test_unlisted_lab_values_are_flagged():
+    from heldout_bench.qc import check_note
+    from heldout_bench.scaffold import Fact, NoteSpec, numeric_check
+
+    note = NoteSpec(index=0, day=-5, note_type="progress",
+                    facts=[Fact("lab:creatinine:0", "causal", "creatinine", "Serum creatinine 0.95 mg/dL",
+                                numeric_check(0.95, 2, ("creatinine", "cr"), strict=True))])
+    assert check_note(note, "Cr 0.95 mg/dL. Lungs clear.", []).passed
+    assert check_note(note, "Cr 0.95 mg/dL, WBC 7.2, albumin 3.1", []).unlisted == ["albumin", "wbc"]
+    assert check_note(note, "Cr 0.95 mg/dL. ECOG 1.", []).unlisted == ["ecog"]
+
+
+def test_denials_of_present_findings_are_flagged():
+    from heldout_bench.qc import check_note, contradiction_checks
+    from heldout_bench.scaffold import NotePlan, NoteSpec, binary_facts, medication_text
+    from heldout_bench.world import COMORBIDITIES, DEFICITS
+
+    items = {item.name: item for item in (*COMORBIDITIES, *DEFICITS)}
+    first = NoteSpec(index=0, day=-30, note_type="consult",
+                     facts=[binary_facts(items["weight_loss"], True, "deficit"),
+                            binary_facts(items["limited_support"], True, "deficit"),
+                            binary_facts(items["heart_failure"], True, "comorbidity"),
+                            binary_facts(items["prior_mi"], False, "comorbidity")])
+    second = NoteSpec(index=1, day=-5, note_type="progress")
+    plan = NotePlan("p", "cll", "first line", [first, second])
+    opposite = contradiction_checks(plan)
+    assert set(opposite) == {"weight_loss", "limited_support", "heart_failure"}
+    assert check_note(second, "Lives with his wife.", [], opposite).contradicted == ["limited_support"]
+    assert check_note(second, "Social: adequate family support.", [], opposite).contradicted == ["limited_support"]
+    assert check_note(second, "Denies fevers, night sweats, or weight loss.", [], opposite).contradicted == ["weight_loss"]
+    assert check_note(second, "No CHF exacerbation history; HF noted.", [], opposite).contradicted == ["heart_failure"]
+    for text in ("Report any weight loss or fevers.", "No MI. No chest pain.", "Fall precautions reviewed.",
+                 "Lives with a dog at home.", "No family support nearby."):
+        assert check_note(second, text, [], opposite).passed, text
+    # The note carrying the fact is checked by the fact itself; abbreviations satisfy the facts.
+    assert check_note(first, "Unintentional wt loss >5% in 6 months. PMH: HF. Denies prior MI. Lives alone.", [],
+                      opposite).passed
+    assert medication_text(1) == "takes 1 prescription medication daily"
+    assert medication_text(4) == "takes 4 prescription medications daily"
+
+
+def test_forbidden_content_and_prompts():
+    patterns = forbidden_patterns("hnscc")
+    assert find_forbidden("eGFR 55; plan to start cisplatin", patterns)
+    assert not find_forbidden("left arm swelling; creatinine 0.9", patterns)
+    for key, context in CONTEXTS.items():
+        world = sample_world(context, 12, np.random.default_rng(2))
+        for i in range(12):
+            plan = build_plan(world, i, f"p{i}", np.random.default_rng(i))
+            assert ordering_ok(plan)
+            for note in plan.notes:
+                for message in note_messages(plan, note):
+                    assert not find_forbidden(message["content"], forbidden_patterns(key))
+                    assert "true_" not in message["content"]
+
+
+# ---------------------------------------------------------------------------
+# Rendering
+
+
+def _flaky(drop: str, fix_after: int | None):
+    """Echo writer that omits facts containing ``drop`` until ``fix_after`` repairs."""
+
+    def respond(messages, seed):
+        attempt = sum(m["role"] == "assistant" for m in messages)
+        text = echo_note(messages, seed)
+        if fix_after is None or attempt < fix_after:
+            text = "\n".join(line for line in text.splitlines() if drop not in line)
+        return text
+
+    return respond
+
+
+def test_render_repairs_drops_and_resumes_from_cache(tmp_path):
+    world = sample_world(CONTEXTS["mesothelioma"], 4, np.random.default_rng(3))
+    plan = build_plan(world, 0, "p0", np.random.default_rng(0))
+    fixed = render_patient(plan, FakeChatClient(_flaky("ECOG", 1)), "mesothelioma", 7)
+    assert fixed.kept and fixed.repairs >= 1
+    dropped = render_patient(plan, FakeChatClient(_flaky("ECOG", None)), "mesothelioma", 7,
+                             RenderSettings(max_repairs=2))
+    assert not dropped.kept and any(f.startswith("ecog") for f in dropped.failure["failed"])
+
+    first = FakeChatClient(echo_note, cache_dir=tmp_path / "cache")
+    a = render_patient(plan, first, "mesothelioma", 7)
+    second = FakeChatClient(lambda m, s: "WRONG", cache_dir=tmp_path / "cache")
+    b = render_patient(plan, second, "mesothelioma", 7)
+    assert second.calls == 0 and a.texts == b.texts and b.cached == b.requests
+    assert NotePlan.from_json(json.loads(json.dumps(plan.to_json()))) == plan
+
+
+# ---------------------------------------------------------------------------
+# Longitudinal streams
+
+
+def test_longitudinal_rows_pass_the_events_readers_and_notes_match_streams():
+    from oci.longitudinal import events
+
+    world = sample_longitudinal(CONTEXTS["aml_older"], 40, np.random.default_rng(4))
+    for i in range(40):
+        columns = stream_columns(world, i)
+        for name in ("labs", "encounters", "vitals", "pros"):
+            events.event_times(columns[name])
+        for event in columns["labs"]:
+            events.lab_features(event)
+            if event["panel"] != "LDH":
+                events.lab_features(event, strict=True)
+        for event in columns["pros"]:
+            events.pro_features(event, strict=True)
+        events.patient_summary_vector({**columns, "notes": []})
+        plan = build_longitudinal_plan(world, i, f"p{i}", np.random.default_rng(i))
+        assert ordering_ok(plan)
+        streams = world.patients[i]
+        for note in plan.notes:
+            values = streams.labs_on(note.day)
+            for fact in note.facts:
+                if fact.fact_id.startswith("lab:"):
+                    from heldout_bench.world import LABS
+
+                    assert values[LABS[fact.variable].component] == fact.check["value"]
+        assert render_patient(plan, FakeChatClient(echo_note), "aml_older", i).kept
+    table = world.table
+    assert table["ldh"].notna().all() and table["pro_fatigue"].notna().all()
+    assert table["ecog"].between(0, 4).all()

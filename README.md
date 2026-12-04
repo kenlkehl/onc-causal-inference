@@ -600,6 +600,25 @@ Run pilots first; a planning grid gives a provisional size that still needs
 an independent confirmation. See
 [Sample-size calculator](docs/sample_size_calculator.md).
 
+## Evaluate the causal foundation models
+
+`python -m oci.evaluation.sealed` scores the in-context causal foundation
+models and classical baselines (arm means, AIPW, T-, R-, and DR-learners, a
+causal forest) on exported cohorts with equal cohort weights and
+cluster-bootstrap intervals. `heldout_bench/` generates those cohorts with its
+own mechanisms, contexts, and note writer (Claude Haiku 5.5 through a
+Databricks AI Gateway endpoint): a visible validation arm and two sealed test
+arms whose metrics stay hidden until both pre-registered runs are logged.
+
+```bash
+python -m heldout_bench.cli generate --arm validation --writer databricks --model GATEWAY_ENDPOINT_NAME
+python -m heldout_bench.cli finalize --arm validation
+python -m oci.evaluation.sealed run --tier validation --run-kind v1 --methods METHODS.json
+```
+
+See [Evaluating the causal foundation models](docs/pfn_evaluation.md) and the
+[held-out benchmark specification](docs/design_notes/heldout_benchmark_spec.md).
+
 ## Documentation
 
 | Guide | Scope |
@@ -619,8 +638,11 @@ an independent confirmation. See
 | [Longitudinal PFN experiments](docs/longitudinal_experiments.md) | Training runs, diagnostic probes, `TinyOncBERT` distillation, Option A/B multimodal pre-training (`v6`–`v8`), 3-stage frozen-head multimodal PFN, `S0/n5000` raw-note ablations, Full-LLM benchmarks, and cross-fit adaptation results |
 | [Frozen-head multimodal PFN design note](docs/design_notes/frozen_head_multimodal_pfn.md) | Architectural design note on the 3-stage pipeline, ATE-vs-CATE error decomposition, freeze-vs-train rationale, frozen-ARD cold-start warmup, and negative raw-note ablations |
 | [Training datasets & evaluation benchmarks](docs/datasets_and_benchmarks.md) | Reference tables detailing construction of Stage 1 (`TinyOncBERT`), Stage 2 (7-family tabular prior), Stage 3 (multimodal `mmai/v23` + `nemotron_5000`), all 6 evaluation suites, and leakage/isolation guarantees |
-| [Sparse tabular CausalPFN](docs/tabular_pfn.md) | Zero-shot high-dimensional tabular causal foundation model (`oci.tabular_pfn`) for Stage-2 candidate tables up to `P = 3,500+` features, with calibrated confounder/modifier/instrument role reports |
+| [Sparse tabular CausalPFN](docs/tabular_pfn.md) | Zero-shot high-dimensional tabular causal foundation model (`oci.tabular_pfn`) for Stage-2 candidate tables up to `P = 3,500+` features, with calibrated confounder/modifier/instrument role reports, numerical settings, and training presets (`train --preset v5_fixed`) |
 | [Sparse tabular PFN experiments](docs/tabular_pfn_experiments.md) | Architectural design log, bug fixes, 7-family universal prior iterations (v1–v5), calibration ablations, and synthetic + real Stage-2 benchmarks |
+| [Evaluating the causal foundation models](docs/pfn_evaluation.md) | Tiers, metrics, classical baselines, the held-out cohort generator (`heldout_bench`), and the sealed evaluator |
+| [Held-out benchmark specification](docs/design_notes/heldout_benchmark_spec.md) | Contexts, world model, mechanisms, notes, QC, splits, export, and seeds of `heldout_bench` |
+| [Sealed evaluation pre-registration](docs/design_notes/pfn_sealed_preregistration.md) | Run kinds, the pre-registered model fixes (exact leave-one-out ridges, no squared channel on binary columns, Stream-A confounder signs), retraining recipes, and the deviation log |
 | [Benchmarks](docs/benchmarks.md) | The scenario registry, seeds and the confirmatory rule, the benchmark commands, metrics, and caveats |
 | [Sample-size calculator](docs/sample_size_calculator.md) | Simulation-based sample sizes for discovering effect modifiers with a binary outcome, with Stage 2's orthogonal tests or a lasso: the dashboard, inputs, mechanism, selectors, and outputs |
 | [R-learner weighting](docs/design_notes/r_learner_weighting.md) | Design note on weighted and unweighted effect objectives |

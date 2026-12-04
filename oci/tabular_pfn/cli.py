@@ -4,22 +4,39 @@ with SparseTabularCausalPFN on high-dimensional (up to P = 3,500+) candidate tab
 
 import argparse
 import csv
+import hashlib
 import json
 import os
-from pathlib import Path
+import subprocess
+import sys
 import tempfile
+from dataclasses import asdict, replace
+from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
-from .model import SparseTabularCausalPFN, TabularModelConfig, format_role_summary
+from .model import (
+    LOO_MODES,
+    SparseTabularCausalPFN,
+    TabularModelConfig,
+    format_role_summary,
+)
 from .preprocessing import TabularPreprocessor, read_tabular_file
+from .presets import PRESETS, RUN_KEYS, cli_defaults, get_preset, preset_sha256
 from .prior import DGP_FAMILIES, ROLE_NAMES, PriorConfig
-from .training import evaluate_tabular, load_tabular_run, run_tabular_training
+from .training import (
+    evaluate_tabular,
+    load_tabular_run,
+    run_tabular_training,
+    saved_prior_config,
+)
 
 OVERLAP_MARGIN = 0.05
+#: Column-name prefixes never used as model features (oracle and simulation truth).
+ORACLE_COLUMN_PREFIXES = ("true_", "oracle_", "ground_truth")
 
 
 @torch.inference_mode()
@@ -96,7 +113,7 @@ def predict_tabular(
         feature_cols = [
             c
             for c in ctx_tbl.column_names
-            if c not in exclude and not c.startswith("true_")
+            if c not in exclude and not c.lower().startswith(ORACLE_COLUMN_PREFIXES)
         ]
 
     need_roles = role_report_path is not None or print_roles
@@ -283,6 +300,81 @@ def predict_tabular(
     return len(q_ids)
 
 
+TRAIN_ARGS_FILE = "train_args.json"
+
+
+def _requested_preset(argv: list[str]) -> dict | None:
+    """The resolved preset named by ``--preset`` in ``argv`` (``None`` when absent or unknown)."""
+
+    name = None
+    for i, arg in enumerate(argv):
+        if arg == "--preset" and i + 1 < len(argv):
+            name = argv[i + 1]
+        elif arg.startswith("--preset="):
+            name = arg.split("=", 1)[1]
+    return get_preset(name) if name in PRESETS else None
+
+
+def _code_provenance() -> dict:
+    """SHA-256 of the ``oci/tabular_pfn`` sources and, when available, the git state."""
+
+    root = Path(__file__).resolve().parent
+    digest = hashlib.sha256()
+    for path in sorted(root.glob("*.py")):
+        digest.update(path.name.encode() + b"\0" + path.read_bytes() + b"\0")
+    out = {"tabular_pfn_sources_sha256": digest.hexdigest()}
+    try:
+        def git(*cmd):
+            return subprocess.run(["git", *cmd], cwd=root, capture_output=True, text=True, check=True).stdout.strip()
+
+        out["git_commit"] = git("rev-parse", "HEAD")
+        out["git_tabular_pfn_dirty"] = bool(git("status", "--porcelain", "--", "."))
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    return out
+
+
+def _run_args(args) -> dict:
+    return {key: getattr(args, key) for key in RUN_KEYS}
+
+
+def _write_train_args(args, cfg: TabularModelConfig, prior: PriorConfig, preset: dict | None) -> None:
+    """Record the resolved recipe in ``RUN_DIR/train_args.json`` (and how it differs from the preset)."""
+
+    record = {
+        "preset": None if preset is None else preset["name"],
+        "run": _run_args(args),
+        "prior": json.loads(json.dumps(asdict(prior))),
+        "model": asdict(cfg),
+        **_code_provenance(),
+    }
+    if preset is not None:
+        record["preset_sha256"] = preset_sha256(preset)
+        record["differences_from_preset"] = {
+            f"{part}.{key}": {"preset": preset[part][key], "used": record[part][key]}
+            for part in ("run", "prior", "model")
+            for key in preset[part]
+            if record[part][key] != preset[part][key]
+        }
+    args.run_dir.mkdir(parents=True, exist_ok=True)
+    (args.run_dir / TRAIN_ARGS_FILE).write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+
+
+def _check_resume_args(args, preset: dict | None) -> None:
+    """A run trained from a preset resumes only with that preset and its recorded training settings."""
+
+    path = args.run_dir / TRAIN_ARGS_FILE
+    saved = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    requested = None if preset is None else preset["name"]
+    if saved.get("preset") != requested and (saved or requested is not None):
+        raise SystemExit(f"{path} records preset {saved.get('preset')!r}; resume was given {requested!r}")
+    if requested is None:
+        return
+    changed = {k: (saved["run"].get(k), v) for k, v in _run_args(args).items() if saved["run"].get(k) != v}
+    if changed:
+        raise SystemExit(f"resume settings differ from {path} (saved, given): {changed}")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -294,10 +386,26 @@ def main(argv=None):
     for p in (p_train, p_resume, p_eval, p_pred):
         p.add_argument("--run-dir", type=Path, required=True)
         p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-        p.add_argument("--seed", type=int, default=42)
+        if p is p_eval:
+            p.add_argument(
+                "--seed",
+                type=int,
+                default=None,
+                help="Development seed base (episodes 2*(seed+i)+1). Omit to use the tier "
+                "registry's validation_final seeds (benchmarks/pfn_tiers.json).",
+            )
+        else:
+            p.add_argument("--seed", type=int, default=42)
 
     for p in (p_train, p_resume):
-        p.add_argument("--steps", type=int, required=True)
+        p.add_argument(
+            "--preset",
+            choices=sorted(PRESETS),
+            default=None,
+            help="Named recipe (oci/tabular_pfn/presets.py) supplying the defaults of the training, "
+            "prior, and model flags; explicit flags still override it. Required on resume of a preset run.",
+        )
+        p.add_argument("--steps", type=int, default=None, help="Total optimizer steps (required without --preset).")
         p.add_argument("--save-every", type=int, default=250)
         p.add_argument("--eval-every", type=int, default=250)
         p.add_argument("--eval-studies", type=int, default=48)
@@ -343,7 +451,9 @@ def main(argv=None):
     for key, value in vars(defaults).items():
         flag = "--" + key.replace("_", "-")
         if isinstance(value, bool):
-            p_train.add_argument(flag, action="store_true", default=value)
+            p_train.add_argument(flag, action=argparse.BooleanOptionalAction, default=value)
+        elif key == "loo_mode":
+            p_train.add_argument(flag, choices=LOO_MODES, default=value)
         else:
             arg_type = float if isinstance(value, float) else int
             p_train.add_argument(flag, type=arg_type, default=value)
@@ -352,9 +462,15 @@ def main(argv=None):
     p_eval.add_argument("--context-size", type=int, default=800)
     p_eval.add_argument("--query-size", type=int, default=128)
     p_eval.add_argument("--num-features", type=int, default=None)
-    p_eval.add_argument("--min-features", type=int, default=20)
-    p_eval.add_argument("--max-features", type=int, default=2000)
-    p_eval.add_argument("--null-hte-prob", type=float, default=0.25)
+    p_eval.add_argument("--min-features", type=int, default=None, help="Override the run's saved prior.")
+    p_eval.add_argument("--max-features", type=int, default=None, help="Override the run's saved prior.")
+    p_eval.add_argument("--null-hte-prob", type=float, default=None, help="Override the run's saved prior.")
+    p_eval.add_argument(
+        "--checkpoint",
+        choices=("best", "final"),
+        default="best",
+        help="best_checkpoint.pt when present (the default), or checkpoint.pt.",
+    )
     p_eval.add_argument("--family", choices=("all", *DGP_FAMILIES), default="all")
     p_eval.add_argument("--design-bank", type=str, default=None)
     p_eval.add_argument("--num-workers", type=int, default=0)
@@ -374,7 +490,15 @@ def main(argv=None):
     p_pred.add_argument("--treatment-col", default="treatment_indicator")
     p_pred.add_argument("--outcome-col", default="outcome_indicator")
 
+    argv = list(sys.argv[1:] if argv is None else argv)
+    preset = _requested_preset(argv)
+    if preset is not None and argv[0] in ("train", "resume"):
+        (p_train if argv[0] == "train" else p_resume).set_defaults(**cli_defaults(preset, command=argv[0]))
     args = parser.parse_args(argv)
+    if args.command in ("train", "resume") and args.steps is None:
+        parser.error("--steps is required without --preset")
+    if args.command == "resume":
+        _check_resume_args(args, preset)
     if args.command in ("train", "resume"):
         cfg = (
             TabularModelConfig(**{k: getattr(args, k) for k in vars(defaults)})
@@ -405,6 +529,7 @@ def main(argv=None):
                 design_bank_path=args.design_bank,
                 design_split="train",
             )
+            _write_train_args(args, cfg, prior, preset)
         else:
             prior = PriorConfig()
         run_tabular_training(
@@ -431,14 +556,29 @@ def main(argv=None):
             init_from=getattr(args, "init_from", None),
         )
     elif args.command == "evaluate":
-        model, _ = load_tabular_run(args.run_dir, args.device)
-        prior = PriorConfig(
-            min_features=args.min_features,
-            max_features=args.max_features,
-            null_hte_prob=args.null_hte_prob,
-            design_bank_path=args.design_bank,
-            design_split="held_out",
+        model, saved = load_tabular_run(
+            args.run_dir, args.device, prefer_best=args.checkpoint == "best"
         )
+        prior = saved_prior_config(saved)
+        overrides = {
+            key: value
+            for key, value in (
+                ("min_features", args.min_features),
+                ("max_features", args.max_features),
+                ("null_hte_prob", args.null_hte_prob),
+                ("design_bank_path", args.design_bank),
+            )
+            if value is not None
+        }
+        prior = replace(prior, **overrides, design_split="held_out")
+        if args.seed is None:
+            from oci.evaluation.tiers import TierRegistry
+
+            episode_seeds = TierRegistry.load().episode_seeds(
+                "tabular_prior", "validation_final", args.studies
+            )
+        else:
+            episode_seeds = [2 * (args.seed + i) + 1 for i in range(args.studies)]
         metrics = evaluate_tabular(
             model,
             studies=args.studies,
@@ -447,9 +587,9 @@ def main(argv=None):
             num_features=args.num_features,
             prior=prior,
             family=None if args.family == "all" else args.family,
-            seed=args.seed,
             compute_baselines=not args.no_baselines,
             num_workers=args.num_workers,
+            episode_seeds=episode_seeds,
         )
         print(json.dumps(metrics, indent=2))
     else:

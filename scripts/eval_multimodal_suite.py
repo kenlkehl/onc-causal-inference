@@ -64,6 +64,109 @@ _META_TRUE_COLS = frozenset(
 )
 
 
+#: Column prefixes stripped from every row before it reaches a model.
+_ORACLE_PREFIXES = ("true_", "oracle_", "ground_truth", "doc_")
+#: Label columns stripped from query rows before they reach a model.
+_LABEL_COLUMNS = ("treatment_indicator", "outcome_indicator")
+#: Classical baselines reported beside the foundation models (benchmarks/baseline_hparams.json).
+DEFAULT_SUITE_BASELINES = ("arm_mean", "aipw_constant_enet", "r_learner_hgb", "causal_forest")
+
+
+def strip_model_rows(rows: list[dict], *, labels: bool) -> list[dict]:
+    """Rows without oracle columns (and, for query rows, without treatment/outcome)."""
+
+    drop = _LABEL_COLUMNS if labels else ()
+    return [
+        {k: v for k, v in r.items() if not str(k).lower().startswith(_ORACLE_PREFIXES) and k not in drop}
+        for r in rows
+    ]
+
+
+def suite4_feature_columns(metadata: dict, columns: list[str]) -> list[str]:
+    """Oracle-covariate features of a complex cell: the documented features only.
+
+    Built from ``metadata["features"]`` (as ``true_<name>``), excluding every
+    unmeasured confounder's oracle column and any post-treatment column, so
+    the model never sees a variable the scenario defines as unobserved.
+    """
+
+    excluded = {u.get("oracle_column") for u in metadata.get("unmeasured_confounders") or []}
+    post = metadata.get("post_treatment") or []
+    if isinstance(post, dict):
+        post = list(post.get("columns", [])) + list(post.get("oracle_columns", []))
+    for item in post:
+        if isinstance(item, dict):
+            excluded.update({item.get("oracle_column"), item.get("column")})
+        else:
+            excluded.add(str(item))
+    available = set(columns)
+    return [
+        f"true_{name}"
+        for name in metadata.get("features") or []
+        if f"true_{name}" in available and f"true_{name}" not in excluded
+        and f"true_{name}" not in _META_TRUE_COLS
+    ]
+
+
+def build_suite_baselines(names: list[str] | tuple[str, ...]) -> list:
+    if not names:
+        return []
+    from oci.evaluation.cate_baselines import build_baselines, load_baseline_spec
+
+    spec, _ = load_baseline_spec()
+    chosen = [b for b in build_baselines(spec) if b.name in set(names)]
+    missing = set(names) - {b.name for b in chosen}
+    if missing:
+        raise ValueError(f"unknown baselines {sorted(missing)}")
+    return chosen
+
+
+def _np(x) -> np.ndarray:
+    if isinstance(x, torch.Tensor):
+        return x.detach().float().cpu().numpy()
+    return np.asarray(x, dtype=np.float64)
+
+
+def baseline_pairs(baselines, Xc, t_ctx, y_ctx, Xq, *, cohort_id: str, truth_rec: dict, suffix: str = ""):
+    """(prediction, truth) pairs for each classical baseline on one cohort's matrices."""
+
+    from dataclasses import replace
+
+    from oci.evaluation.cate_baselines import predict_cohort
+    from oci.evaluation.cate_metrics import CohortTruth
+
+    t0 = np.asarray(truth_rec["t0"], dtype=np.float64)
+    t1 = np.asarray(truth_rec["t1"], dtype=np.float64)
+    truth = CohortTruth(cohort_id=cohort_id, true_ite=t1 - t0, true_y0=t0, true_y1=t1,
+                        true_prop=truth_rec.get("te"))
+    out = []
+    for baseline in baselines:
+        pred = predict_cohort(baseline, _np(Xc), _np(t_ctx), _np(y_ctx), _np(Xq),
+                              cohort_id=cohort_id, seed=0)
+        out.append((replace(pred, method=f"{pred.method}{suffix}"), truth))
+    return out
+
+
+def harness_summary(method_records: dict[str, list[dict]], extra_pairs: list | None = None) -> dict:
+    """Cohort-level summaries (oci.evaluation.cate_metrics) of every method's records.
+
+    Records of one method are in cohort order, so the i-th record of every
+    method belongs to cohort ``cohort_{i}``; each cohort is its own cluster.
+    """
+
+    from oci.evaluation.cate_metrics import records_to_pairs, score_cohorts, summarize
+
+    pairs = []
+    for method, recs in method_records.items():
+        tagged = [{**r, "cohort": f"cohort_{i:04d}"} for i, r in enumerate(recs)]
+        pairs.extend(records_to_pairs(tagged, method=method))
+    pairs.extend(extra_pairs or [])
+    if not pairs:
+        return {}
+    truths = {truth.cohort_id: truth for _, truth in pairs}
+    return summarize(score_cohorts([pred for pred, _ in pairs], truths), n_boot=1000)
+
+
 _VERSION_TAG_RE = re.compile(r"(?:^|[_\-/])(v\d+[a-z0-9]*)(?:$|[_\-/])", re.IGNORECASE)
 
 
@@ -207,7 +310,7 @@ def run_stage2_suite(
             feat_df = pd.read_csv(csv_path, low_memory=False)
             feat_df = feat_df.set_index("_oci_row_id").loc[row_ids].reset_index()
             feat_cols = [
-                c for c in feat_df.columns if c != "_oci_row_id" and not c.startswith("true_")
+                c for c in feat_df.columns if c != "_oci_row_id" and not c.lower().startswith(_ORACLE_PREFIXES)
             ]
             val_m = folds == f
             tr_m = ~val_m
@@ -339,9 +442,14 @@ def run_multimodal_cohort_suite(
     *,
     extra_tabular_models: list[tuple[str, object]] | None = None,
     extra_tabular_presets: list[str] | None = None,
+    baselines: list | None = None,
 ) -> dict:
     if not cohort_items:
         return {}
+    baselines = list(baselines or [])
+    baseline_preset = presets[0] if presets else None
+    extra_pairs: dict[int, list] = {n_ctx: [] for n_ctx in n_ctx_list}
+    processed = 0
 
     extra_tab = list(extra_tabular_models or [])
     extra_pres = list(extra_tabular_presets) if extra_tabular_presets else list(presets)
@@ -365,10 +473,22 @@ def run_multimodal_cohort_suite(
     use_bf16 = str(device).startswith("cuda") and torch.cuda.is_bf16_supported()
 
     for idx, (tag, cname, cpath) in enumerate(cohort_items, 1):
-        rows = pq.read_table(cpath).to_pylist()
-        n_total = len(rows)
+        raw_rows = pq.read_table(cpath).to_pylist()
+        n_total = len(raw_rows)
         q_start = min(800, max(n_total - 200, int(0.8 * n_total)))
         q_end = n_total
+        # Truth is read now and kept apart; models only ever see stripped rows.
+        t_all = np.asarray([r["treatment_indicator"] for r in raw_rows], dtype=np.float32)
+        y_all = np.asarray([r["outcome_indicator"] for r in raw_rows], dtype=np.float32)
+        t0_q = np.asarray([r["true_y0"] for r in raw_rows[q_start:q_end]], dtype=np.float32)
+        t1_q = np.asarray([r["true_y1"] for r in raw_rows[q_start:q_end]], dtype=np.float32)
+        te_q = np.asarray([r["true_treatment_prob"] for r in raw_rows[q_start:q_end]], dtype=np.float32)
+        rows = strip_model_rows(raw_rows[:q_start], labels=False) + strip_model_rows(
+            raw_rows[q_start:], labels=True
+        )
+        del raw_rows
+        cohort_id = f"cohort_{processed:04d}"
+        processed += 1
 
         need_num_any = any(OPTION_A_PRESETS[p].num_km_k > 0 for p in all_presets) or any(
             getattr(ob_m.feature_cfg, "num_km_k", 0) > 0 for _, ob_m in option_b_models
@@ -401,11 +521,6 @@ def run_multimodal_cohort_suite(
             need_note_stream=need_ns_any,
             balanced_sentences=need_bal_any,
         )
-        t_all = np.asarray([r["treatment_indicator"] for r in rows], dtype=np.float32)
-        y_all = np.asarray([r["outcome_indicator"] for r in rows], dtype=np.float32)
-        t0_q = np.asarray([r["true_y0"] for r in rows[q_start:q_end]], dtype=np.float32)
-        t1_q = np.asarray([r["true_y1"] for r in rows[q_start:q_end]], dtype=np.float32)
-        te_q = np.asarray([r["true_treatment_prob"] for r in rows[q_start:q_end]], dtype=np.float32)
 
         grp_bucket = by_group.setdefault(
             tag, {n_ctx: {m: [] for m in method_names} for n_ctx in n_ctx_list}
@@ -423,6 +538,15 @@ def run_multimodal_cohort_suite(
                     pre, 0, eff_ctx, q_start, q_end, fcfg
                 )
                 cached_explicit[preset] = (Xc, Xq)
+
+            if baselines and baseline_preset is not None:
+                Xc_b, Xq_b = cached_explicit[baseline_preset]
+                extra_pairs[n_ctx].extend(
+                    baseline_pairs(baselines, Xc_b, t_all[:eff_ctx], y_all[:eff_ctx], Xq_b,
+                                   cohort_id=cohort_id,
+                                   truth_rec={"t0": t0_q, "t1": t1_q, "te": te_q},
+                                   suffix=f" [{baseline_preset}]")
+                )
 
             for preset in presets:
                 Xc, Xq = cached_explicit[preset]
@@ -529,6 +653,9 @@ def run_multimodal_cohort_suite(
             }
             for tag in sorted(by_group)
         },
+        "harness": {
+            str(n_ctx): harness_summary(overall[n_ctx], extra_pairs[n_ctx]) for n_ctx in n_ctx_list
+        },
     }
 
     for n_ctx in n_ctx_list:
@@ -564,7 +691,11 @@ def run_complex_tabular_suite(
     tabular_models: list[tuple[str, object]],
     bench_root: Path,
     device: str,
+    baselines: list | None = None,
 ) -> dict:
+    baselines = list(baselines or [])
+    extra_pairs: list = []
+    processed = 0
     if not bench_root.is_dir():
         print(f"[suite4] Skipping missing complex tabular root: {bench_root}", flush=True)
         return {}
@@ -593,13 +724,12 @@ def run_complex_tabular_suite(
         tbl = pq.read_table(pq_path)
         n = tbl.num_rows
         n_ctx = min(800, int(0.8 * n))
-        feat_cols = [
-            c
-            for c in tbl.column_names
-            if c.startswith("true_") and c not in _META_TRUE_COLS
-        ]
+        metadata = json.loads((pq_path.parent / "metadata.json").read_text(encoding="utf-8"))
+        feat_cols = suite4_feature_columns(metadata, tbl.column_names)
         if not feat_cols:
             continue
+        cohort_id = f"cohort_{processed:04d}"
+        processed += 1
         ctx_tbl = tbl.slice(0, n_ctx)
         q_tbl = tbl.slice(n_ctx, n - n_ctx)
         pre = TabularPreprocessor()
@@ -625,6 +755,11 @@ def run_complex_tabular_suite(
             rec = {"p0": p0, "p1": p1, "e": ep, "t0": t0_q, "t1": t1_q, "te": te_q}
             overall[lbl].append(rec)
             grp_rec[lbl].append(rec)
+        if baselines:
+            extra_pairs.extend(
+                baseline_pairs(baselines, X_ctx, t_ctx, y_ctx, X_q, cohort_id=cohort_id,
+                               truth_rec={"t0": t0_q, "t1": t1_q, "te": te_q})
+            )
 
         if idx % 15 == 0 or idx == len(cells):
             print(
@@ -639,6 +774,8 @@ def run_complex_tabular_suite(
             grp: {lbl: summarize_multimodal_records(by_group[grp][lbl]) for lbl, _ in tabular_models}
             for grp in sorted(by_group)
         },
+        "harness": harness_summary(overall, extra_pairs),
+        "feature_rule": "metadata features minus unmeasured-confounder and post-treatment oracle columns",
     }
     print(f"\n{'=' * 102}")
     print(f"SUITE 4 — COMPLEX OUT-OF-FAMILY TABULAR BENCHMARK ({len(cells)} cells, N_ctx=800)")
@@ -770,6 +907,21 @@ def build_markdown_summary(payload: dict) -> str:
                 )
         lines.append("")
 
+    from oci.evaluation.cate_metrics import to_markdown
+
+    harness_sections = [
+        ("Suite 2", payload.get("suite2_llm_realistic")),
+        ("Suite 3", payload.get("suite3_llm_complex")),
+    ]
+    for title, suite in harness_sections:
+        for n_ctx, table in ((suite or {}).get("harness") or {}).items():
+            if table:
+                lines += [f"## {title} cohort-level harness (N_ctx = {n_ctx}; mean [95% CI])", "",
+                          to_markdown(table), ""]
+    s4h = (payload.get("suite4_complex_tabular") or {}).get("harness")
+    if s4h:
+        lines += ["## Suite 4 cohort-level harness (mean [95% CI])", "", to_markdown(s4h), ""]
+
     return "\n".join(lines) + "\n"
 
 
@@ -788,6 +940,12 @@ def _unique_label(base: str, seen: set[str], fallback_tag: str) -> str:
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Multimodal & Tabular PFN complete benchmark suite")
+    p.add_argument(
+        "--baselines",
+        default=",".join(DEFAULT_SUITE_BASELINES),
+        help="Comma-separated classical baselines (benchmarks/baseline_hparams.json) for Suites 2-4.",
+    )
+    p.add_argument("--no-baselines", action="store_true", help="Skip the classical baselines.")
     p.add_argument(
         "--tabular-dir",
         "--tabular-v4-dir",
@@ -977,6 +1135,10 @@ def main() -> None:
         }
     }
 
+    suite_baselines = build_suite_baselines(
+        [] if args.no_baselines else [b.strip() for b in args.baselines.split(",") if b.strip()]
+    )
+
     if not args.skip_stage2:
         payload["suite1_stage2"] = run_stage2_suite(tabular_models, args.stage2_roots, dev)
 
@@ -998,6 +1160,7 @@ def main() -> None:
             dev,
             extra_tabular_models=extra_tabular_models,
             extra_tabular_presets=args.extra_tabular_presets,
+            baselines=suite_baselines,
         )
 
     if not args.skip_llm_complex and args.llm_complex_dir.is_dir():
@@ -1025,11 +1188,12 @@ def main() -> None:
                 if args.extra_tabular_presets
                 else None
             ),
+            baselines=suite_baselines,
         )
 
     if not args.skip_complex_tabular:
         payload["suite4_complex_tabular"] = run_complex_tabular_suite(
-            tabular_models, args.complex_tabular_dir, dev
+            tabular_models, args.complex_tabular_dir, dev, baselines=suite_baselines
         )
 
     payload["meta"]["total_elapsed_s"] = round(time.monotonic() - t0, 2)

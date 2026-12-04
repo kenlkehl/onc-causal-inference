@@ -22,8 +22,9 @@ User documentation: `README.md` (entry point) and `docs/` — `glossary.md`,
 `configuration.md`, `serving.md`, `optional_extensions.md`,
 `synthetic_data.md`, `longitudinal_model.md`, `longitudinal_experiments.md`,
 `nemotron_design_bank.md`, `tabular_pfn.md`, `tabular_pfn_experiments.md`,
-`benchmarks.md`, `standalone_htr.md`,
-`sample_size_calculator.md`, and `design_notes/`.
+`benchmarks.md`, `pfn_evaluation.md`, `standalone_htr.md`,
+`sample_size_calculator.md`, and `design_notes/` (including
+`heldout_benchmark_spec.md` and `pfn_sealed_preregistration.md`).
 
 ## Entry points
 
@@ -43,7 +44,9 @@ User documentation: `README.md` (entry point) and `docs/` — `glossary.md`,
 | `python -m synthetic_data.cli reequation` | `synthetic_data/reequation.py` (`reequation_cohort`) | Recompute treatment and outcome over an existing synthetic cohort's true characteristics for a scenario (no LLM; text copied unchanged; refuses cohorts with post-treatment notes) |
 | `python -m synthetic_data.cli longitudinal` | `synthetic_data/` (`longitudinal.py`, `longitudinal_history.py`, `designed_history.py`, `paraphrase_bank.py`, `pro_ctcae.py`, `study_designs.py`, `nemotron_bank.py`) | Generate five-stream longitudinal oncology cohorts (`notes`, `labs`, `encounters`, `vitals`, `pros`) with calibrated study-specific causal mechanisms (offline, paraphrase-sidecar, or realistic full-LLM notes; bundled 5,000-design Nemotron bank in `synthetic_data/designs/nemotron_5000.json.gz`, plus `design-bank` and `paraphrase-bank` authoring) |
 | `python -m oci.longitudinal.cli` | `oci/longitudinal/` (`events.py`, `model.py`, `training.py`, `adapt.py`, `cli.py`, `tinyoncbert.py`) | `train`, `resume`, `evaluate`, `predict` (zero-shot), and `adapt-predict` (K-fold cross-fitted episodic factual adaptation with frozen CATE/calibration heads and automatic zero-shot safety gate) for the cross-modal longitudinal patient encoder and hybrid differentiable in-context R-learner + residual two-way CausalPFN study model (TinyBERT default note encoder or distilled `TinyOncBERT`, multi-query token attention + max + mean pooling, 32-token overlapping lossless windowing, optional per-slot longitudinal note temporal pooling `--per-slot-note-temporal`, optional study-adaptive lexical SVD `--lexical-dim`, study-adaptive sentence-concept MaxSim `--sentence-concept-dim`, and 2D block-weighted Ridge `--block-ridge`, configurable `--ridge-grid-size`, log-uniform context sampling `--context-size-sampling` & `--eval-context-size`, explicit per-stream longitudinal slope summaries, open-vocabulary lab/PRO/encounter inputs, sinh-warped logit histogram outcome head, direct CATE loss, propensity head, observational LOO-CV Ridge baseline, partial-grad/frozen backbone scaling + CPU prefetching up to N=10,000, and real-EHR-compatible prediction outputs) |
-| `python -m oci.tabular_pfn.cli` | `oci/tabular_pfn/` (`prior.py`, `preprocessing.py`, `model.py`, `training.py`, `cli.py`) | High-dimensional sparse tabular causal foundation model (`SparseTabularCausalPFN`) for Stage-2 / all-evidence candidate tables up to `P = 3,500+` features and `N = 10,000+` patients, pretrained on a de-aliased 6-family interacting causal mixture prior (`sparse_oci`, `reequation_calc`, `nemotron_design`, `tree_subgroup` multi-way rules, `causal_scm` DAG/MLP + M-bias colliders, and `interacting_clinical` with pure-epistatic crossover HTE + correlated cosine-MaxSim embedding blocks; fragmented synonymous Stage-1 extractions, heavy tails, MNAR/3-state EHR documentation, unmeasured confounding, `logOR`/`RD` scales): $O(N \cdot P)$ observational column statistics, $O(P)$ DeepSets role encoder + Round-1 top-$K$ pairwise-complete co-observed correlation-biased column attention + decoupled 4-channel + symmetric pairwise ARD LOO-CV Ridge nuisances (`X, X^2, tanh, M_c, X_a X_b`), Round-2 all-$P$ adjusted Robinson + confounder-modulated $O(8 N P)$ interaction scan + pairwise ARD R-learner, residual two-way TabPFN attention (auto gradient-checkpointed above `N=4,000`) + 129-bin sinh posterior head, `--cv-folds` out-of-fold scoring, Normalized Saerens EM role calibration, and `.csv`/`.json` `--role-report` + `--print-roles` summaries |
+| `python -m oci.tabular_pfn.cli` | `oci/tabular_pfn/` (`prior.py`, `preprocessing.py`, `model.py`, `training.py`, `presets.py`, `cli.py`), `scripts/run_tabular_pfn_v5_fixed_h200.sh` | High-dimensional sparse tabular causal foundation model (`SparseTabularCausalPFN`) for Stage-2 / all-evidence candidate tables up to `P = 3,500+` features and `N = 10,000+` patients, pretrained on a de-aliased 6-family interacting causal mixture prior (`sparse_oci`, `reequation_calc`, `nemotron_design`, `tree_subgroup` multi-way rules, `causal_scm` DAG/MLP + M-bias colliders, and `interacting_clinical` with pure-epistatic crossover HTE + correlated cosine-MaxSim embedding blocks; fragmented synonymous Stage-1 extractions, heavy tails, MNAR/3-state EHR documentation, unmeasured confounding, `logOR`/`RD` scales): $O(N \cdot P)$ observational column statistics, $O(P)$ DeepSets role encoder + Round-1 top-$K$ pairwise-complete co-observed correlation-biased column attention + decoupled 4-channel + symmetric pairwise ARD LOO-CV Ridge nuisances (`X, X^2, tanh, M_c, X_a X_b`), Round-2 all-$P$ adjusted Robinson + confounder-modulated $O(8 N P)$ interaction scan + pairwise ARD R-learner, residual two-way TabPFN attention (auto gradient-checkpointed above `N=4,000`) + 129-bin sinh posterior head, `--cv-folds` out-of-fold scoring, Normalized Saerens EM role calibration, and `.csv`/`.json` `--role-report` + `--print-roles` summaries; numerical fixes behind legacy defaults (`--loo-mode exact`, `--loo-max-leverage`, `--zero-x2-binary`; checkpoints with a fix are format 2), `train --preset` (`v5_s45k_legacy`, `v5_fixed`) with `RUN_DIR/train_args.json`, and resume refusing a different preset or training setting |
+| `python -m oci.evaluation.sealed` | `oci/evaluation/` (`sealed.py`, `sealed_report.py`, `sealed_methods.py`, `sealed_featurizers.py`, `heldout_data.py`, `cate_metrics.py`, `cate_baselines.py`, `pfn_inference.py`, `tiers.py`), `benchmarks/{baseline_hparams,pfn_tiers}.json`, `benchmarks/sealed_ledger.jsonl` | Foundation-model evaluation on `heldout_bench` exports: `run`/`predict`/`seal` (predict on input files only, freeze and hash per-cohort predictions, verify, close the reader, then load the oracle and score with equal cohort weights and two-stage cluster-bootstrap intervals); the methods file (schema `oci_sealed_methods_v1`) lists `baselines` suites (classical CATE baselines on a featurizer's matrices) and `python` factories; the test tier prints counts and hashes only, writes metrics under `$OCI_HELDOUT_ORACLE_ROOT/sealed_results/`, and logs to the ledger (`run1` before `run2`, each once); `status`; `unseal` (both run kinds with matching pre-registration, manifest, tier-registry, baseline-settings, and evaluation-code hashes) |
+| `python -m heldout_bench.cli` | `heldout_bench/` (`registry.py`, `contexts.py`, `world.py`, `streams.py`, `mechanisms.py`, `projection.py`, `scaffold.py`, `prompts.py`, `qc.py`, `render.py`, `transport.py`, `writer_guard.py`, `export.py`, `schema.py`) | Independent held-out cohort generator (`docs/design_notes/heldout_benchmark_spec.md`): `generate` (resumable; `notes_only` and `longitudinal` generators; pilot, validation, `test_iid`, `test_shift` arms; notes by Claude Haiku 5.5 on a Databricks AI Gateway endpoint (`--writer databricks`, Databricks CLI login; or an OpenAI-compatible server with `--writer openai`), an allowed family checked by `writer_guard.py`; QC with repair and drop, including denials of present findings; SHA-256 request cache, the only route to byte-identical reruns because Claude takes no seed), `finalize` (arm manifest), `verify`, `report` (pilot/validation throughput and QC), `freeze` (`heldout_bench/FREEZE.json`; test arms refuse to generate without a matching record) |
 | `./run_sample_size_calculator.sh` | `sample_size_calculator/` (`app.py`, `population.py`, `orthogonal_tests.py`, `engine.R`, `run.R`, `binary_selection_methods.R`, `index.html`, `app.js`) | Modifier-selection sample-size calculator: a loopback web dashboard (`--port`, `--runs-dir`; runs in `artifacts/sample_size_calculator/`) or one run with `--config CONFIG.json --output NEW_DIR`; simulates binary-outcome studies from a tabular DGP and reports how often a selector meets sensitivity and false-positive-rate targets per sample size: `selector: "lasso"` (Gao DINA lasso for log OR, Zhao residual lasso for RD) or `"orthogonal_tests"` (Stage 2's `candidate_tests` and `combine_and_select` with Stage 2's defaults, BH at `modifier_q`); standard-library Python plus R (`glmnet`, `jsonlite`); the orthogonal tests need the OCI environment (`PYTHON=.venv/bin/python`) |
 
 Helper scripts: `scripts/detect_all_evidence_hardware.py` (GPU and worker
@@ -65,6 +68,15 @@ oci/
 │                                     #   materialize, configs, aggregate metrics)
 ├── evaluation/benchmark_ceiling.py   # Oracle-covariate ceiling via estimate_outer_fold
 ├── evaluation/benchmark_driver.py    # run_benchmark.sh: generation, materialize, configs, runs, aggregate
+├── evaluation/cate_metrics.py        # Per-cohort CATE metrics, equal-weight aggregation, cluster bootstrap, Holm
+├── evaluation/cate_baselines.py      # Classical CATE baselines (arm mean, AIPW, T/R/DR learners, causal forest)
+├── evaluation/pfn_inference.py       # Cross-fitted PFN nuisances, AIPW ATE interval, BLP
+├── evaluation/tiers.py               # Seed tiers (benchmarks/pfn_tiers.json), design split, SEALED guard
+├── evaluation/heldout_data.py        # heldout_bench export reader (allow-listed inputs; oracle after freeze)
+├── evaluation/sealed.py              # python -m oci.evaluation.sealed (predict, freeze, score, ledger, unseal)
+├── evaluation/sealed_report.py       # Sealed-run summaries, primary endpoints, unsealed report
+├── evaluation/sealed_methods.py      # Methods-file adapters (baselines suites, python factories)
+├── evaluation/sealed_featurizers.py  # Label-free text and stream featurizer for the baselines
 ├── extraction/                       # `oci run` extraction: explicit_features, complete_paged,
 │                                     #   contract_lexical_context, llm_routing, cache
 ├── models/
@@ -88,6 +100,7 @@ oci/
 │   ├── preprocessing.py              # Context-only mixed-type + 3-state EHR missingness preprocessor
 │   ├── model.py                      # SparseTabularCausalPFN (2-round pairwise ARD R-learner + TabPFN) + Saerens EM role calibration
 │   ├── training.py                   # Async-prefetched training, resume, warm-start (--init-from), and 6-family held-out evaluation
+│   ├── presets.py                    # Named training recipes (v5_s45k_legacy, v5_fixed) for `train --preset`
 │   └── cli.py                        # `python -m oci.tabular_pfn.cli` (train, resume, evaluate, predict + CSV/JSON role reports)
 ├── utils/calibration.py              # Platt calibration of nuisance predictions
 └── inference/
@@ -143,6 +156,15 @@ oci/
     └── applied.py, applied_explicit_feature_forest.py, agentic_explicit_feature_forest.py,
         agentic_attention_variable_forest.py, multi_model_agentic_forest.py
 ```
+
+`heldout_bench/` also sits beside `oci/` and is not in the wheel. It imports
+only the standard library, numpy, scipy, pandas, pyarrow, and scikit-learn,
+never `oci` or `synthetic_data`, and nothing in `oci/` or `synthetic_data/`
+imports it (`tests/test_heldout_bench.py` checks both directions and that its
+copied schema constants still match `oci/longitudinal/events.py` and
+`oci/evaluation/heldout_data.py`). Test-arm oracles, render caches, QC details,
+and the test seed entropy live under `$OCI_HELDOUT_ORACLE_ROOT/heldout_v1/`;
+test-arm input directories carry a `SEALED` marker.
 
 `sample_size_calculator/` sits beside `oci/` and `synthetic_data/` but is not
 in the wheel (`[tool.setuptools.packages.find]`). `app.py` and `population.py`
@@ -339,6 +361,20 @@ Configuration rules:
 - Tune benchmark settings only on the development seeds of
   `benchmarks/seeds.json`; confirmatory seeds are used once per commit and
   scenario (`docs/benchmarks.md`).
+- The sealed evaluation's model fixes, retraining recipes, and endpoints are
+  pre-registered in `docs/design_notes/pfn_sealed_preregistration.md`; changes
+  after a part is fixed go in its deviation log. Model fixes sit behind config
+  fields whose defaults reproduce the legacy outputs bit for bit
+  (`tests/fixtures/tabular_pfn_legacy_golden.pt`), and `run1` scores format 1
+  models only.
+- Foundation-model checkpoint selection uses the tier registry's `selection`
+  seeds and designs, never the `validation_final` ones; evaluation episode
+  seeds are odd and training seeds even (`oci/evaluation/tiers.py`).
+- `heldout_bench` test-arm metrics stay sealed: only `python -m
+  oci.evaluation.sealed` reads test-arm data, the test tier prints counts and
+  hashes only, and metrics are read only through `unseal`. No training or
+  tuning path reads `heldout_bench` test data, and baseline settings
+  (`benchmarks/baseline_hparams.json`) change only on the validation tier.
 - Keep outer held-out rows unavailable to inner-fold discovery, review,
   selection, and definition search.
 - LLM prompts never contain dataset paths or names, synthetic-generation

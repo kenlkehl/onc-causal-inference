@@ -2679,6 +2679,10 @@ def evaluate_on_v23(
     all_pred_ite, all_true_ite = [], []
     by_mode: dict[str, dict[str, list]] = {}
     by_obs: dict[str, dict[str, list]] = {}
+    from oci.evaluation.cate_metrics import CohortPrediction, CohortTruth, score_cohorts, summarize
+
+    harness_preds: list = []
+    harness_truths: dict = {}
 
     for i in range(studies):
         # Odd seeds strictly reserved for held-out evaluation!
@@ -2738,6 +2742,13 @@ def evaluate_on_v23(
         ate_errs.append(float(pred_ite.mean() - true_ite.mean()) ** 2)
         all_pred_ite.append(pred_ite)
         all_true_ite.append(true_ite)
+        cohort = f"study_{i:05d}"
+        harness_truths[cohort] = CohortTruth(cohort_id=cohort, true_ite=true_ite, true_y0=true_y0,
+                                             true_y1=true_y1, true_prop=true_prop)
+        harness_preds.append(CohortPrediction(cohort_id=cohort, method="model", cate=pred_ite,
+                                              mu0=pred_np[:, 0], mu1=pred_np[:, 1], prop=pred_prop))
+        harness_preds.append(CohortPrediction(cohort_id=cohort, method="arm_mean_raw",
+                                              cate=np.full(true_ite.shape, arm_ite)))
 
         w_r = None
         if float(true_ite.std()) > 1e-5 and float(pred_ite.std()) > 1e-5:
@@ -2796,6 +2807,8 @@ def evaluate_on_v23(
         "ate_rmse": float(np.sqrt(np.mean(ate_errs))),
         "by_dgp_mode": _summarize_buckets(by_mode),
         "by_obs_mode": _summarize_buckets(by_obs),
+        "eval_seed": int(seed),
+        "harness": summarize(score_cohorts(harness_preds, harness_truths), n_boot=1000),
     }
 
 
@@ -2858,10 +2871,24 @@ def _build_parser() -> argparse.ArgumentParser:
     ev.add_argument("--lex-tfidf-max-corr", default=None, type=float)
     ev.add_argument("--numeric-factor-boost", default=0.0, type=float)
     ev.add_argument("--notes-only-prob", default=0.55, type=float)
-    ev.add_argument("--seed", default=777_001, type=int)
+    ev.add_argument(
+        "--seed",
+        default=None,
+        type=int,
+        help="Development seed base. Omit to use the tier registry's validation_final base "
+        "(benchmarks/pfn_tiers.json); mid-training selection uses the selection base.",
+    )
     ev.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ev.add_argument("--output", default=None, type=Path)
     return parser
+
+
+def _v23_eval_seed(seed: int | None) -> int:
+    if seed is not None:
+        return int(seed)
+    from oci.evaluation.tiers import TierRegistry
+
+    return TierRegistry.load().base_seed("mmai_v23", "validation_final")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -2969,7 +2996,7 @@ def main(argv: list[str] | None = None) -> None:
                 lex_tfidf_dim=eff_lex_tfidf_d,
                 lex_tfidf_max_corr=eff_lex_tfidf_mc,
                 numeric_factor_boost=args.numeric_factor_boost,
-                seed=args.seed,
+                seed=_v23_eval_seed(args.seed),
                 notes_only_prob=args.notes_only_prob,
             )
             res_t["checkpoint_step"] = int(tab_s.get("step", -1))
@@ -2997,7 +3024,7 @@ def main(argv: list[str] | None = None) -> None:
                 lex_tfidf_dim=eff_lex_tfidf_d,
                 lex_tfidf_max_corr=eff_lex_tfidf_mc,
                 numeric_factor_boost=args.numeric_factor_boost,
-                seed=args.seed,
+                seed=_v23_eval_seed(args.seed),
                 notes_only_prob=args.notes_only_prob,
             )
             res_b["checkpoint_step"] = int(ob_s.get("step", -1))

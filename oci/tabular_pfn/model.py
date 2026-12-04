@@ -42,6 +42,18 @@ CATE_PAIR_STAT_DIM = 4
 NUM_ROLES = len(ROLE_NAMES)
 
 
+LOO_MODES = ("clamp_legacy", "exact")
+#: Checkpoint format of a model with any pre-registered numerical fix switched on.
+FIXED_FORMAT_VERSION = 2
+
+
+def checkpoint_format_version(cfg: "TabularModelConfig") -> int:
+    """1 for legacy numerics (format 1 behaviour); 2 when ``loo_mode`` or ``zero_x2_binary`` differ."""
+
+    return CHECKPOINT_FORMAT_VERSION if (cfg.loo_mode == "clamp_legacy" and not cfg.zero_x2_binary) \
+        else FIXED_FORMAT_VERSION
+
+
 @dataclass(frozen=True)
 class TabularModelConfig:
     col_dim: int = 128
@@ -63,6 +75,10 @@ class TabularModelConfig:
     pair_top_k: int = 16
     use_v5_epistasis: bool = False
     epi_pair_k: int = 32
+    # Pre-registered fixes (format 2). The defaults reproduce the legacy (format 1) model.
+    loo_mode: str = "clamp_legacy"  # "clamp_legacy" | "exact"
+    loo_max_leverage: float = 0.98  # used by loo_mode="exact"
+    zero_x2_binary: bool = False
 
     def __post_init__(self):
         if (
@@ -92,6 +108,10 @@ class TabularModelConfig:
             raise ValueError("use_v4_interactions requires use_v3_solver_basis=True")
         if self.use_v5_epistasis and not self.use_v4_interactions:
             raise ValueError("use_v5_epistasis requires use_v4_interactions=True")
+        if self.loo_mode not in LOO_MODES:
+            raise ValueError(f"loo_mode must be one of {LOO_MODES}")
+        if not 0.0 < self.loo_max_leverage <= 1.0:
+            raise ValueError("loo_max_leverage must be in (0, 1]")
 
 
 @dataclass
@@ -157,6 +177,7 @@ class TabularMemory:
     cate_pair_weight: torch.Tensor | None = None
     cate_pair_valid: torch.Tensor | None = None
     g_ptau: torch.Tensor | None = None
+    x2_valid: torch.Tensor | None = None  # (P,) bool; set when cfg.zero_x2_binary
 
     def max_gate(self, kind: str) -> torch.Tensor:
         if kind == "er":
@@ -173,8 +194,51 @@ class TabularMemory:
         return torch.stack(valid, dim=-1).max(dim=-1).values
 
 
-def _fit_ard_loo_cv_ridge(A_ctx, y_ctx, lambdas, cv_temp, *, intercept_reg=1e-4):
-    """Differentiable closed-form batched LOO-CV Ridge via Cholesky (exact, strictly PD, fp32)."""
+def _exact_loo_residuals(A_ctx, y_ctx, lambdas, intercept_reg):
+    """Exact ridge LOO residuals and leverages in fp64, one row per penalty.
+
+    With the diagonal penalty ``P`` (``lambda`` on every column, ``intercept_reg``
+    on column 0) and ``A~ = A P^{-1/2}``, ``I - H = (A~ A~^T + I)^{-1}``, so the LOO
+    residual is ``[(A~A~^T + I)^{-1} y]_i / [(A~A~^T + I)^{-1}]_ii`` (used when
+    ``D >= N``); otherwise the primal form ``(y - y_hat) / (1 - h)`` with ``h``
+    from the fp64 Cholesky factor, without clamping.
+    """
+
+    with torch.autocast(device_type=A_ctx.device.type, enabled=False):
+        A = A_ctx.double()
+        y = y_ctx.double()
+        n, d = A.shape
+        pen = lambdas.double()[:, None].expand(-1, d).clone()
+        pen[:, 0] = intercept_reg
+        if d >= n:
+            A_t = A.unsqueeze(0) / pen.sqrt().unsqueeze(1)  # (K, N, D)
+            eye = torch.eye(n, device=A.device, dtype=A.dtype)
+            gram = A_t @ A_t.transpose(1, 2) + eye  # (K, N, N), eigenvalues >= 1
+            chol = torch.linalg.cholesky(gram)
+            inv = torch.cholesky_solve(eye.expand(len(lambdas), -1, -1), chol)  # (I - H)
+            diag = torch.diagonal(inv, dim1=1, dim2=2)
+            resid = (inv @ y.unsqueeze(-1)).squeeze(-1) / diag
+            return resid, 1.0 - diag
+        chol = torch.linalg.cholesky((A.T @ A).unsqueeze(0) + torch.diag_embed(pen))
+        w = torch.cholesky_solve((A.T @ y).unsqueeze(0).expand(len(lambdas), -1).unsqueeze(-1), chol).squeeze(-1)
+        V = torch.linalg.solve_triangular(chol, A.T.unsqueeze(0).expand(len(lambdas), -1, -1), upper=False)
+        h = (V * V).sum(dim=1)
+        resid = (y.unsqueeze(0) - (A @ w.T).T) / (1.0 - h)
+        return resid, h
+
+
+def _fit_ard_loo_cv_ridge(A_ctx, y_ctx, lambdas, cv_temp, *, intercept_reg=1e-4, loo_mode="clamp_legacy",
+                          max_leverage=None):
+    """Differentiable closed-form batched LOO-CV Ridge via Cholesky (strictly PD, fp32).
+
+    ``loo_mode="clamp_legacy"`` (format 1) computes the leverage in fp32 and
+    clamps ``1 - h`` at 0.01, which understates LOO errors of weakly penalized
+    fits when ``D`` approaches or exceeds ``N``. ``loo_mode="exact"`` uses
+    :func:`_exact_loo_residuals` and leaves out of the penalty blend every
+    penalty whose largest leverage exceeds ``max_leverage`` (all penalties are
+    kept when none qualifies). The weights and Cholesky factor (used for query
+    predictions) are the same in both modes.
+    """
     d = A_ctx.shape[1]
     k = len(lambdas)
     G = A_ctx.T @ A_ctx  # (D, D)
@@ -186,6 +250,24 @@ def _fit_ard_loo_cv_ridge(A_ctx, y_ctx, lambdas, cv_temp, *, intercept_reg=1e-4)
     chol = torch.linalg.cholesky(G.unsqueeze(0) + pen)  # (K, D, D)
     w = torch.cholesky_solve(rhs, chol).squeeze(-1)  # (K, D)
 
+    if loo_mode == "exact":
+        resid64, h64 = _exact_loo_residuals(A_ctx, y_ctx, lambdas, intercept_reg)
+        loo_resid = resid64.to(A_ctx.dtype)
+        loo_mse = loo_resid.square().mean(dim=1)  # (K,)
+        y_loo_k = y_ctx.unsqueeze(0) - loo_resid
+        keep = torch.ones_like(loo_mse, dtype=torch.bool)
+        if max_leverage is not None:
+            max_h = h64.detach().amax(dim=1)
+            keep = max_h <= max_leverage
+            if not bool(keep.any()):
+                keep = torch.ones_like(keep)
+        kept = loo_mse.detach()[keep]
+        scale = kept.std(unbiased=False).clamp_min(1e-5)
+        logits = -cv_temp * (loo_mse - kept.min()) / scale
+        alpha = F.softmax(torch.where(keep, logits, torch.full_like(logits, float("-inf"))), dim=0)
+        w_blend = (alpha[:, None] * w).sum(dim=0)
+        y_loo = (alpha[:, None] * y_loo_k).sum(dim=0)
+        return RidgeFit(weights=w_blend, chol=chol, alpha=alpha), y_loo
     V = torch.linalg.solve_triangular(
         chol, A_ctx.T.unsqueeze(0).expand(k, -1, -1), upper=False
     )  # (K, D, N)
@@ -232,6 +314,20 @@ def _standardize_context(X_ctx: torch.Tensor, M_ctx: torch.Tensor | None = None)
     X2_sd = X2_c.std(dim=0, unbiased=False, keepdim=True).clamp_min(1e-4)
     X2_s = (X2_c / X2_sd).clamp(-6.0, 6.0) * valid_col.float().unsqueeze(0)
     return X_s, X2_s, M_s, col_mean, col_sd, X2_mu, X2_sd, valid_col
+
+
+@torch.no_grad()
+def _x2_valid_columns(X_ctx: torch.Tensor, valid_col: torch.Tensor) -> torch.Tensor:
+    """Columns with more than two distinct observed context values (X^2 is affine in X otherwise)."""
+
+    X_f = X_ctx.float()
+    finite = torch.isfinite(X_f)
+    inf = torch.full_like(X_f, float("inf"))
+    col_min = torch.where(finite, X_f, inf).amin(dim=0)
+    col_max = torch.where(finite, X_f, -inf).amax(dim=0)
+    tol = 1e-6 * torch.maximum(col_min.abs(), col_max.abs()).nan_to_num(0.0, 0.0, 0.0).clamp_min(1.0)
+    middle = finite & (X_f > (col_min + tol)) & (X_f < (col_max - tol))
+    return valid_col & middle.any(dim=0)
 
 
 @torch.no_grad()
@@ -917,6 +1013,11 @@ class SparseTabularCausalPFN(nn.Module):
         self.register_buffer("centers", centers)
         self.register_buffer("bin_widths", local_width)
 
+    def _loo_kwargs(self) -> dict:
+        if self.cfg.loo_mode == "exact":
+            return {"loo_mode": "exact", "max_leverage": float(self.cfg.loo_max_leverage)}
+        return {}
+
     @staticmethod
     def _empirical_corr(X_sel: torch.Tensor) -> torch.Tensor:
         Xn = F.normalize(X_sel - X_sel.mean(dim=0, keepdim=True), p=2, dim=0)
@@ -1094,6 +1195,10 @@ class SparseTabularCausalPFN(nn.Module):
             X_s, X2_s, M_s, col_mean, col_sd, x2_mean, x2_sd, valid_col = _standardize_context(
                 X_ctx, M_ctx
             )
+            x2_valid = None
+            if self.cfg.zero_x2_binary:
+                x2_valid = _x2_valid_columns(X_ctx, valid_col)
+                X2_s = X2_s * x2_valid.float().unsqueeze(0)
             X_sat = M_c = xsat_mean = xsat_sd = miss_mean = miss_sd = miss_weight = None
             if v3:
                 obs_ctx = torch.isfinite(X_ctx.float()).float()
@@ -1242,7 +1347,7 @@ class SparseTabularCausalPFN(nn.Module):
             cv_temp = F.softplus(self.log_cv_temp.float()) + 0.1
 
             lam_e = self.log_lam_e.float().exp().clamp(0.05, lam_hi)
-            prop_fit, e_loo = _fit_ard_loo_cv_ridge(A_e, t_f, lam_e, cv_temp)
+            prop_fit, e_loo = _fit_ard_loo_cv_ridge(A_e, t_f, lam_e, cv_temp, **self._loo_kwargs())
             e_loo = e_loo.clamp(0.02, 0.98)
 
             if self.cfg.decouple_rlearner_propensity:
@@ -1262,7 +1367,7 @@ class SparseTabularCausalPFN(nn.Module):
                         [ones, X_nuis * g_er_lin[None, :], X2_nuis * g_er_nl[None, :]], dim=1
                     )
                 lam_er = self.log_lam_er.float().exp().clamp(0.05, lam_hi)
-                r_prop_fit, e_r_loo = _fit_ard_loo_cv_ridge(A_er, t_f, lam_er, cv_temp)
+                r_prop_fit, e_r_loo = _fit_ard_loo_cv_ridge(A_er, t_f, lam_er, cv_temp, **self._loo_kwargs())
                 e_r_loo = e_r_loo.clamp(0.02, 0.98)
             else:
                 g_er_lin, g_er_nl = g_e_lin, g_e_nl
@@ -1270,7 +1375,7 @@ class SparseTabularCausalPFN(nn.Module):
                 r_prop_fit, e_r_loo = prop_fit, e_loo
 
             lam_m = self.log_lam_m.float().exp().clamp(0.05, lam_hi)
-            out_fit, m_loo = _fit_ard_loo_cv_ridge(A_m, y_f, lam_m, cv_temp)
+            out_fit, m_loo = _fit_ard_loo_cv_ridge(A_m, y_f, lam_m, cv_temp, **self._loo_kwargs())
 
             # 5. Round-2 ALL-P Adjusted Robinson Interaction Scan -> Role Posteriors & CATE Set
             t_res = t_f - e_r_loo
@@ -1418,7 +1523,9 @@ class SparseTabularCausalPFN(nn.Module):
                 )
             B_ctx = t_res.unsqueeze(-1) * A_tau
             lam_tau = self.log_lam_tau.float().exp().clamp(0.05, lam_hi)
-            cate_fit, _ = _fit_ard_loo_cv_ridge(B_ctx, y_res, lam_tau, cv_temp, intercept_reg=0.05)
+            cate_fit, _ = _fit_ard_loo_cv_ridge(
+                B_ctx, y_res, lam_tau, cv_temp, intercept_reg=0.05, **self._loo_kwargs()
+            )
 
             # 7. Select top attn_slots columns across (e_r, m, tau) gates for residual Two-Way TabPFN
             if v4 and g_ptau is not None and len(g_ptau) > 0:
@@ -1451,6 +1558,7 @@ class SparseTabularCausalPFN(nn.Module):
                 x2_mean=x2_mean,
                 x2_sd=x2_sd,
                 valid_col=valid_col,
+                x2_valid=x2_valid,
                 col_embs=h_col2,
                 role_logits=role_logits,
                 nuis_screen_logits=nuis_screen_logits,
@@ -1535,6 +1643,8 @@ class SparseTabularCausalPFN(nn.Module):
         X_s, X2_s, M_s = _apply_standardize(
             X_q, M_q, mem.col_mean, mem.col_sd, mem.x2_mean, mem.x2_sd, mem.valid_col
         )
+        if mem.x2_valid is not None:
+            X2_s = X2_s * mem.x2_valid.float().unsqueeze(0)
         X_sat = M_c = None
         if v3:
             obs_q = torch.isfinite(X_q.float()).float()

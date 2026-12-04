@@ -1,0 +1,193 @@
+"""``python -m heldout_bench.cli``: freeze, generate, finalize, verify, report.
+
+Test arms (``test_iid``, ``test_shift``) need the sealed root
+(``$OCI_HELDOUT_ORACLE_ROOT`` or ``--sealed-root``) and a matching
+``heldout_bench/FREEZE.json``; their output is counts and hashes only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+
+from heldout_bench import registry
+from heldout_bench.export import (
+    DEFAULT_INPUT_ROOT,
+    ExportError,
+    arm_paths,
+    finalize_arm,
+    generate_corpus,
+    verify_arm,
+    verify_freeze,
+    write_freeze,
+)
+from heldout_bench.render import RenderSettings
+from heldout_bench.transport import DatabricksGatewayClient, FakeChatClient, GatewayError, OpenAIChatClient, echo_note
+from heldout_bench.writer_guard import WriterRefused, check_writer
+
+ORACLE_ENV = "OCI_HELDOUT_ORACLE_ROOT"
+# max_tokens covers Claude's thinking as well as the note; billing follows the tokens produced.
+DEFAULT_MAX_TOKENS = {"openai": 900, "databricks": 4000}
+
+
+def _sealed_root(args) -> str | None:
+    return args.sealed_root or os.environ.get(ORACLE_ENV)
+
+
+def _print(obj) -> None:
+    print(json.dumps(obj, sort_keys=True))
+
+
+def _client(args, paths):
+    if args.fake_writer:
+        if args.arm in registry.SEALED_ARMS:
+            raise ExportError("the fake writer is refused for test arms")
+        if Path(args.input_root or DEFAULT_INPUT_ROOT).resolve() == DEFAULT_INPUT_ROOT.resolve():
+            raise ExportError("the fake writer needs an --input-root other than the default")
+        client = FakeChatClient(echo_note, model="fake-echo", cache_dir=paths.request_cache)
+        return client, {"model": "fake-echo", "served": ["fake-echo"], "family": "fake"}
+    if args.writer == "databricks":
+        if not args.model:
+            raise ExportError("--model (the full gateway endpoint name) is required with --writer databricks")
+        try:
+            client = DatabricksGatewayClient(args.model, profile=args.databricks_profile, host=args.databricks_host,
+                                             effort=args.effort, cache_dir=paths.request_cache)
+        except GatewayError as exc:
+            raise ExportError(str(exc)) from None
+    else:
+        if not args.base_url or not args.model:
+            raise ExportError("--base-url and --model are required (or --writer databricks, or --fake-writer)")
+        api_key = os.environ.get(args.api_key_env) if args.api_key_env else None
+        client = OpenAIChatClient(args.base_url, args.model, api_key=api_key, cache_dir=paths.request_cache)
+    try:
+        return client, check_writer(client, allow_fallback=args.allow_fallback_writer)
+    except (GatewayError, WriterRefused) as exc:
+        raise ExportError(str(exc)) from None
+
+
+def cmd_freeze(args) -> int:
+    record = write_freeze()
+    _print(record)
+    return 0
+
+
+def cmd_generate(args) -> int:
+    arm = args.arm
+    sealed = arm in registry.SEALED_ARMS
+    if sealed:
+        verify_freeze()
+    paths = arm_paths(arm, args.input_root, _sealed_root(args))
+    entropy = registry.entropy_for(arm, paths.sealed_root, create=sealed)
+    client, writer = _client(args, paths)
+    writer_kind = "fake" if args.fake_writer else args.writer
+    max_tokens = args.max_tokens or DEFAULT_MAX_TOKENS.get(writer_kind, RenderSettings.max_tokens)
+    settings = RenderSettings(workers=args.workers, max_tokens=max_tokens)
+    generators = registry.GENERATORS if args.generator == "both" else (args.generator,)
+    selected = set(args.corpus or [])
+    progress = (lambda msg: print(msg, file=sys.stderr, flush=True)) if not args.quiet else None
+    for generator in generators:
+        for index, context, corpus in registry.ARMS[arm].corpora():
+            if selected and corpus not in selected:
+                continue
+            summary = generate_corpus(arm, generator, index, context, corpus, entropy=entropy, client=client,
+                                      writer=writer, paths=paths, settings=settings,
+                                      n_simulated=args.n_simulated, progress=progress)
+            keys = ("arm", "generator", "corpus", "draws", "patients_rendered", "patients_kept",
+                    "patients_dropped", "drop_rule_met", "requests", "repairs")
+            _print({k: summary[k] for k in keys})
+    return 0
+
+
+def cmd_finalize(args) -> int:
+    paths = arm_paths(args.arm, args.input_root, _sealed_root(args))
+    manifest = finalize_arm(paths)
+    _print({"arm": args.arm, "corpora": len(manifest["corpora"]), "files": len(manifest["files"])})
+    return 0
+
+
+def cmd_verify(args) -> int:
+    paths = arm_paths(args.arm, args.input_root, _sealed_root(args))
+    _print(verify_arm(paths))
+    return 0
+
+
+def cmd_report(args) -> int:
+    """Throughput and QC for pilot and validation corpora (refused for test arms)."""
+
+    if args.arm in registry.SEALED_ARMS:
+        raise ExportError("test arms report counts only (see `verify`)")
+    paths = arm_paths(args.arm, args.input_root, None)
+    for done in sorted(paths.input_dir.glob("*/*/corpus.json")):
+        summary = json.loads(done.read_text())
+        detail_path = paths.corpus_cache(summary["generator"], summary["corpus"]) / "qc_detail.json"
+        detail = json.loads(detail_path.read_text()) if detail_path.is_file() else {}
+        hours = detail.get("wall_seconds", 0.0) / 3600.0
+        kept = summary["patients_kept"]
+        _print({
+            "corpus": f"{summary['generator']}/{summary['corpus']}",
+            "rendered": summary["patients_rendered"], "kept": kept,
+            "notes": summary["notes"], "requests": summary["requests"], "repairs": summary["repairs"],
+            "truncated": summary["truncated"],
+            "first_pass_fact_rate": round(1 - summary["first_attempt_failed"] / max(1, summary["checked_facts"]), 4),
+            "drop_rate": round(summary["patients_dropped"] / max(1, summary["patients_rendered"]), 4),
+            "completion_tokens_per_note": round(summary["completion_tokens"] / max(1, summary["notes"]), 1),
+            "prompt_tokens_per_request": round(summary["prompt_tokens"] / max(1, summary["requests"]), 1),
+            "patients_per_hour": round(summary["patients_rendered"] / hours, 1) if hours > 0 else None,
+            "failures_by_fact": detail.get("failures_by_fact", {}),
+            "repairs_by_reason": dict(sorted(detail.get("repairs_by_reason", {}).items(), key=lambda kv: -kv[1])),
+        })
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python -m heldout_bench.cli", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("freeze", help="record the spec and code hashes in heldout_bench/FREEZE.json")
+
+    def common(p):
+        p.add_argument("--arm", required=True, choices=sorted(registry.ARMS))
+        p.add_argument("--input-root", default=None, help=f"default {DEFAULT_INPUT_ROOT}")
+        p.add_argument("--sealed-root", default=None, help=f"default ${ORACLE_ENV}")
+
+    gen = sub.add_parser("generate", help="generate corpora (resumable)")
+    common(gen)
+    gen.add_argument("--generator", default="both", choices=["both", *registry.GENERATORS])
+    gen.add_argument("--corpus", action="append", help="only these corpus IDs (repeatable)")
+    gen.add_argument("--writer", default="openai", choices=["openai", "databricks"],
+                     help="openai: an OpenAI-compatible server (--base-url); databricks: a Claude endpoint of "
+                          "the Databricks AI Gateway through the Databricks CLI login")
+    gen.add_argument("--base-url", help="OpenAI-compatible endpoint, e.g. http://host:8000/v1 (--writer openai)")
+    gen.add_argument("--model", help="served model ID (openai) or full gateway endpoint name (databricks)")
+    gen.add_argument("--api-key-env", default=None, help="environment variable holding the API key (openai)")
+    gen.add_argument("--databricks-profile", default="unity-gateway", help="Databricks CLI profile (databricks)")
+    gen.add_argument("--databricks-host", default=None, help="workspace URL (default: the profile's host)")
+    gen.add_argument("--effort", default="low", choices=["low", "medium", "high"],
+                     help="Claude effort (databricks; default low)")
+    gen.add_argument("--max-tokens", type=int, default=None,
+                     help="per-request cap (default 900 for openai, 4000 for databricks)")
+    gen.add_argument("--workers", type=int, default=32, help="concurrent patients")
+    gen.add_argument("--allow-fallback-writer", action="store_true")
+    gen.add_argument("--fake-writer", action="store_true", help="echo writer for dry runs (non-default root)")
+    gen.add_argument("--n-simulated", type=int, default=200_000, help="simulated patients per projection")
+    gen.add_argument("--quiet", action="store_true")
+    for name in ("finalize", "verify", "report"):
+        common(sub.add_parser(name))
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    handlers = {"freeze": cmd_freeze, "generate": cmd_generate, "finalize": cmd_finalize,
+                "verify": cmd_verify, "report": cmd_report}
+    try:
+        return handlers[args.command](args)
+    except ExportError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -336,13 +337,14 @@ def main() -> None:
         else (primary_dir / "eval_n5000_s0_seed101.json")
     )
 
-    # 1. Load OCI Stage-2 predictions + oracle dataset
+    # 1. Load OCI Stage-2 predictions and the model inputs. Oracle columns are
+    #    read only after every prediction below is frozen and hashed.
     pred_df = (
         pd.read_csv(pred_csv)
         .sort_values("_oci_row_id")
         .reset_index(drop=True)
     )
-    ds = pd.read_parquet(dataset_pq).reset_index(drop=True)
+    ds = pd.read_parquet(dataset_pq, columns=["patient_id", "clinical_text"]).reset_index(drop=True)
     if not np.array_equal(
         pred_df["_oci_row_id"].to_numpy(dtype=np.int64), np.arange(len(ds))
     ):
@@ -354,29 +356,16 @@ def main() -> None:
     fold_ids = sorted(np.unique(folds).tolist())
     t_all = pred_df["treatment"].to_numpy(dtype=np.float32)
     y_all = pred_df["outcome"].to_numpy(dtype=np.float32)
-    truth_ite = ds["true_ite"].to_numpy(dtype=np.float64)
-    true_prop = ds["true_treatment_prob"].to_numpy(dtype=np.float64)
-    true_y0 = ds["true_y0"].to_numpy(dtype=np.float64)
-    true_y1 = ds["true_y1"].to_numpy(dtype=np.float64)
     n_patients = len(ds)
-
-    oci_ens_m = compute_metrics(
-        pred_df["estimated_cate"].to_numpy(dtype=np.float64),
-        truth_ite,
-        prop=pred_df["propensity"].to_numpy(dtype=np.float64),
-        true_prop=true_prop,
-        mu0=pred_df["mu0"].to_numpy(dtype=np.float64),
-        mu1=pred_df["mu1"].to_numpy(dtype=np.float64),
-        true_y0=true_y0,
-        true_y1=true_y1,
-    )
-    print(
-        f"[OCI Stage-2 Ensemble] RMSE={oci_ens_m['rmse']:.4f} MAE={oci_ens_m['mae']:.4f} "
-        f"ATE_bias={oci_ens_m['ate_bias']:+.4f} r={oci_ens_m['pearson']:+.3f} "
-        f"rho={oci_ens_m['spearman']:+.3f} Risk={oci_ens_m['risk_rmse']:.4f} "
-        f"Prop={oci_ens_m['prop_rmse']:.4f}",
-        flush=True,
-    )
+    # Every method's out-of-fold predictions, frozen before oracle data is read.
+    frozen_preds: dict[str, dict[str, np.ndarray]] = {
+        "oci_stage2_ensemble": {
+            "cate": pred_df["estimated_cate"].to_numpy(dtype=np.float64),
+            "prop": pred_df["propensity"].to_numpy(dtype=np.float64),
+            "mu0": pred_df["mu0"].to_numpy(dtype=np.float64),
+            "mu1": pred_df["mu1"].to_numpy(dtype=np.float64),
+        }
+    }
 
     # 2. Load multimodal models (+ optional frozen tabular baseline)
     all_run_dirs: list[Path] = []
@@ -736,26 +725,15 @@ def main() -> None:
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         dt = time.perf_counter() - ts
-        m = compute_metrics(
-            pred_cate,
-            truth_ite,
-            prop=pred_prop,
-            true_prop=true_prop,
-            mu0=pred_y0,
-            mu1=pred_y1,
-            true_y0=true_y0,
-            true_y1=true_y1,
-        )
-        m["inference_s"] = round(dt, 2)
-        m["feature_sig"] = _sig_tag(sig)
-        m["n_explicit_cols"] = int(fold_cache_by_sig[sig][0][5].shape[1])
-        raw_results[name] = m
-        print(
-            f"  [RAW] {name:<50s} RMSE={m['rmse']:.4f} MAE={m['mae']:.4f} "
-            f"ATE_bias={m['ate_bias']:+.4f} r={m['pearson']:+.3f} rho={m['spearman']:+.3f} "
-            f"Risk={m['risk_rmse']:.4f} Prop={m['prop_rmse']:.4f} ({dt:.2f}s)",
-            flush=True,
-        )
+        frozen_preds[f"raw::{name}"] = {
+            "cate": pred_cate, "prop": pred_prop, "mu0": pred_y0, "mu1": pred_y1,
+        }
+        raw_results[name] = {
+            "inference_s": round(dt, 2),
+            "feature_sig": _sig_tag(sig),
+            "n_explicit_cols": int(fold_cache_by_sig[sig][0][5].shape[1]),
+        }
+        print(f"  [RAW] {name:<50s} predicted ({dt:.2f}s)", flush=True)
         return fold0_mem
 
     def _run_e2e(model_obj):
@@ -837,7 +815,8 @@ def main() -> None:
                 feat_cols = [
                     c
                     for c in feat_df.columns
-                    if c != "_oci_row_id" and not c.startswith("true_")
+                    if c != "_oci_row_id"
+                    and not c.lower().startswith(("true_", "oracle_", "ground_truth"))
                 ]
                 val_m = folds == f
                 tr_m = ~val_m
@@ -891,26 +870,71 @@ def main() -> None:
                     if device.type == "cuda":
                         torch.cuda.synchronize(device)
                     dt = time.perf_counter() - ts
-                    m = compute_metrics(
-                        pc,
-                        truth_ite,
-                        prop=pp,
-                        true_prop=true_prop,
-                        mu0=p0_a,
-                        mu1=p1_a,
-                        true_y0=true_y0,
-                        true_y1=true_y1,
-                    )
-                    m["inference_s"] = round(dt, 2)
-                    var_res["methods"][label] = m
-                    print(
-                        f"  [S2]  {label:<50s} RMSE={m['rmse']:.4f} MAE={m['mae']:.4f} "
-                        f"ATE_bias={m['ate_bias']:+.4f} r={m['pearson']:+.3f} "
-                        f"rho={m['spearman']:+.3f} Risk={m['risk_rmse']:.4f} "
-                        f"Prop={m['prop_rmse']:.4f} ({dt:.2f}s)",
-                        flush=True,
-                    )
+                    frozen_preds[f"{variant}::{label}"] = {
+                        "cate": pc, "prop": pp, "mu0": p0_a, "mu1": p1_a,
+                    }
+                    var_res["methods"][label] = {"inference_s": round(dt, 2)}
+                    print(f"  [S2]  {label:<50s} predicted ({dt:.2f}s)", flush=True)
             stage2_results[variant] = var_res
+
+    # =========================================================================
+    # FREEZE: hash every prediction, save them, and only then read the oracle.
+    # =========================================================================
+    digest = hashlib.sha256()
+    for key in sorted(frozen_preds):
+        digest.update(key.encode() + b"\x00")
+        for field in ("cate", "prop", "mu0", "mu1"):
+            digest.update(np.ascontiguousarray(frozen_preds[key][field], dtype="<f8").tobytes())
+    prediction_sha256 = digest.hexdigest()
+    pred_npz = out_json.with_suffix(".predictions.npz")
+    pred_npz.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(
+        pred_npz,
+        **{f"{key}|{field}": arr for key, d in frozen_preds.items() for field, arr in d.items()},
+    )
+    print(f"\nFroze {len(frozen_preds)} prediction sets: sha256={prediction_sha256}", flush=True)
+
+    oracle = pd.read_parquet(
+        dataset_pq, columns=["true_ite", "true_treatment_prob", "true_y0", "true_y1"]
+    ).reset_index(drop=True)
+    truth_ite = oracle["true_ite"].to_numpy(dtype=np.float64)
+    true_prop = oracle["true_treatment_prob"].to_numpy(dtype=np.float64)
+    true_y0 = oracle["true_y0"].to_numpy(dtype=np.float64)
+    true_y1 = oracle["true_y1"].to_numpy(dtype=np.float64)
+
+    def _score(key: str) -> dict[str, Any]:
+        d = frozen_preds[key]
+        return compute_metrics(d["cate"], truth_ite, prop=d["prop"], true_prop=true_prop,
+                               mu0=d["mu0"], mu1=d["mu1"], true_y0=true_y0, true_y1=true_y1)
+
+    oci_ens_m = _score("oci_stage2_ensemble")
+    for name in raw_results:
+        raw_results[name] = {**_score(f"raw::{name}"), **raw_results[name]}
+    for variant, var_res in stage2_results.items():
+        for label in var_res["methods"]:
+            var_res["methods"][label] = {**_score(f"{variant}::{label}"), **var_res["methods"][label]}
+            m = var_res["methods"][label]
+            print(
+                f"  [S2]  {variant}/{label:<40s} RMSE={m['rmse']:.4f} r={m['pearson']:+.3f} "
+                f"rho={m['spearman']:+.3f} Risk={m['risk_rmse']:.4f} Prop={m['prop_rmse']:.4f}",
+                flush=True,
+            )
+
+    # Fold-level harness: each outer fold's held-out rows are one cohort.
+    from oci.evaluation.cate_metrics import CohortPrediction, CohortTruth, score_cohorts, summarize
+
+    harness_truths = {}
+    harness_preds = []
+    for f in fold_ids:
+        val = folds == f
+        cid = f"fold_{f}"
+        harness_truths[cid] = CohortTruth(cohort_id=cid, true_ite=truth_ite[val], true_y0=true_y0[val],
+                                          true_y1=true_y1[val], true_prop=true_prop[val])
+        for key, d in frozen_preds.items():
+            harness_preds.append(CohortPrediction(cohort_id=cid, method=key, cate=d["cate"][val],
+                                                  mu0=d["mu0"][val], mu1=d["mu1"][val],
+                                                  prop=d["prop"][val]))
+    harness = summarize(score_cohorts(harness_preds, harness_truths), n_boot=1000)
 
     # Markdown summary table to stdout
     print("\n### Summary — S0/n5000/seed101 (5 Exact Outer Folds, Raw Notes Only)\n", flush=True)
@@ -946,6 +970,9 @@ def main() -> None:
             for e in loaded_models
         ],
         "tabular_baseline": tab_label if tab_base is not None else None,
+        "prediction_sha256": prediction_sha256,
+        "predictions_file": str(pred_npz),
+        "harness_by_fold": harness,
         "oci_stage2_ensemble": oci_ens_m,
         "raw_notes_only": {
             "tinyoncbert_encode_s": round(enc_s, 2),

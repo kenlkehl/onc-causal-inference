@@ -1,0 +1,482 @@
+"""Classical CATE baselines for in-context foundation-model evaluations.
+
+Every baseline learns from a cohort's context rows ``(X, T, Y)`` and predicts
+its query rows from ``X`` alone, on exactly the feature matrix the foundation
+model receives. Preprocessing (imputation, missingness indicators,
+standardization) is fitted on context rows only. Outcomes and treatments are
+binary; CATEs are risk differences.
+
+Hyperparameters come from a frozen specification
+(``benchmarks/baseline_hparams.json``); they may be changed only on the
+validation tier, and the specification's SHA-256 is recorded with results.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+import hashlib
+import json
+from pathlib import Path
+from typing import Any, Protocol
+
+import numpy as np
+from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
+from sklearn.linear_model import ElasticNetCV
+from sklearn.model_selection import StratifiedKFold
+
+from oci.evaluation.cate_metrics import CohortPrediction
+from oci.models.causal_forest_head import summarize_doubly_robust_scores
+from oci.models.elastic_net_nuisance import ElasticNetLogisticClassifier
+
+#: Propensity clip applied by every doubly robust and R-learner baseline.
+PROPENSITY_CLIP = (0.02, 0.98)
+DEFAULT_SPEC_PATH = Path(__file__).resolve().parents[2] / "benchmarks" / "baseline_hparams.json"
+
+
+# ---------------------------------------------------------------------------
+# Context-only preprocessing
+# ---------------------------------------------------------------------------
+@dataclass
+class ContextPreprocessor:
+    """Mean-impute, add missingness indicators, and standardize using context rows only.
+
+    Columns with no observed context value or no variation are dropped; a
+    missingness indicator is added for every kept column with any missing
+    context value. Standardized values are clipped to ``[-clip, clip]``.
+    """
+
+    clip: float = 10.0
+    keep_: np.ndarray | None = field(default=None, init=False)
+    mean_: np.ndarray | None = field(default=None, init=False)
+    sd_: np.ndarray | None = field(default=None, init=False)
+    indicator_cols_: np.ndarray | None = field(default=None, init=False)
+    indicator_mean_: np.ndarray | None = field(default=None, init=False)
+    indicator_sd_: np.ndarray | None = field(default=None, init=False)
+
+    def fit(self, X: np.ndarray) -> "ContextPreprocessor":
+        X = np.asarray(X, dtype=np.float64)
+        if X.ndim != 2:
+            raise ValueError("feature matrix must be two-dimensional")
+        observed = np.isfinite(X)
+        counts = observed.sum(axis=0)
+        filled = np.where(observed, X, 0.0)
+        mean = filled.sum(axis=0) / np.maximum(counts, 1)
+        centered = np.where(observed, X - mean, 0.0)
+        var = (centered**2).sum(axis=0) / np.maximum(counts, 1)
+        keep = (counts >= 2) & (var > 1e-12)
+        self.keep_ = np.flatnonzero(keep)
+        self.mean_ = mean[keep]
+        self.sd_ = np.sqrt(var[keep])
+        missing_any = (~observed[:, keep]).any(axis=0)
+        indicators = (~observed[:, keep][:, missing_any]).astype(np.float64)
+        ind_sd = indicators.std(axis=0)
+        usable = ind_sd > 1e-12
+        self.indicator_cols_ = np.flatnonzero(missing_any)[usable]
+        self.indicator_mean_ = indicators.mean(axis=0)[usable]
+        self.indicator_sd_ = ind_sd[usable]
+        return self
+
+    def transform(self, X: np.ndarray) -> np.ndarray:
+        if self.keep_ is None:
+            raise RuntimeError("ContextPreprocessor must be fitted first")
+        X = np.asarray(X, dtype=np.float64)[:, self.keep_]
+        observed = np.isfinite(X)
+        values = np.where(observed, (X - self.mean_) / self.sd_, 0.0)
+        values = np.clip(values, -self.clip, self.clip)
+        missing = (~observed[:, self.indicator_cols_]).astype(np.float64)
+        indicators = (missing - self.indicator_mean_) / self.indicator_sd_
+        return np.hstack([values, indicators]) if indicators.size else values
+
+    def fit_transform(self, X: np.ndarray) -> np.ndarray:
+        return self.fit(X).transform(X)
+
+
+# ---------------------------------------------------------------------------
+# Learner factories
+# ---------------------------------------------------------------------------
+class _ConstantClassifier:
+    """Smoothed constant probability, used when an arm has a single outcome class."""
+
+    def __init__(self, y: np.ndarray) -> None:
+        self.p = float((np.sum(y) + 0.5) / (len(y) + 1.0))
+
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        p = np.full(X.shape[0], self.p)
+        return np.column_stack([1.0 - p, p])
+
+
+def _classifier_factory(kind: str, params: Mapping[str, Any], seed: int) -> Callable[[], Any]:
+    if kind == "enet":
+        return lambda: ElasticNetLogisticClassifier(random_state=seed, **params)
+    if kind == "hgb":
+        return lambda: HistGradientBoostingClassifier(random_state=seed, **params)
+    raise ValueError(f"unknown nuisance learner {kind!r}")
+
+
+def _regressor_factory(kind: str, params: Mapping[str, Any], seed: int) -> Callable[[], Any]:
+    if kind == "enet":
+        return lambda: ElasticNetCV(random_state=seed, **params)
+    if kind == "hgb":
+        return lambda: HistGradientBoostingRegressor(random_state=seed, **params)
+    raise ValueError(f"unknown final learner {kind!r}")
+
+
+def _fit_probability(factory: Callable[[], Any], X: np.ndarray, y: np.ndarray) -> Any:
+    y = np.asarray(y, dtype=int)
+    if y.size == 0:
+        raise ValueError("cannot fit a nuisance model on zero rows")
+    if np.unique(y).size < 2 or min(np.sum(y), np.sum(1 - y)) < 2:
+        return _ConstantClassifier(y)
+    model = factory()
+    params = model.get_params() if hasattr(model, "get_params") else {}
+    if params.get("early_stopping") is True:
+        # A stratified validation split needs at least one row of each class.
+        if int(np.ceil(float(params.get("validation_fraction") or 0.1) * y.size)) < 2:
+            model.set_params(early_stopping=False)
+    return model.fit(X, y)
+
+
+def _proba(model: Any, X: np.ndarray) -> np.ndarray:
+    return np.asarray(model.predict_proba(X), dtype=np.float64)[:, 1]
+
+
+def _folds(t: np.ndarray, y: np.ndarray, k: int, seed: int) -> list[tuple[np.ndarray, np.ndarray]]:
+    strata = 2 * np.asarray(t, dtype=int) + np.asarray(y, dtype=int)
+    smallest = np.bincount(strata, minlength=4)
+    smallest = smallest[smallest > 0].min()
+    n_splits = int(max(2, min(k, smallest)))
+    splitter = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    return list(splitter.split(np.zeros_like(strata), strata))
+
+
+def _crossfit_nuisances(
+    X: np.ndarray,
+    t: np.ndarray,
+    y: np.ndarray,
+    factory: Callable[[], Any],
+    *,
+    folds: int,
+    seed: int,
+    arm_models: bool,
+) -> dict[str, np.ndarray]:
+    """Out-of-fold e(x), and either m(x) = E[Y|x] or the per-arm mu0(x), mu1(x)."""
+
+    n = X.shape[0]
+    e = np.empty(n)
+    m = np.empty(n)
+    mu0 = np.empty(n)
+    mu1 = np.empty(n)
+    for train, held in _folds(t, y, folds, seed):
+        e[held] = _proba(_fit_probability(factory, X[train], t[train]), X[held])
+        if arm_models:
+            for arm, target in ((0, mu0), (1, mu1)):
+                rows = train[t[train] == arm]
+                target[held] = _proba(_fit_probability(factory, X[rows], y[rows]), X[held])
+        else:
+            m[held] = _proba(_fit_probability(factory, X[train], y[train]), X[held])
+    e = np.clip(e, *PROPENSITY_CLIP)
+    out = {"e": e}
+    if arm_models:
+        out.update(mu0=mu0, mu1=mu1)
+    else:
+        out["m"] = m
+    return out
+
+
+def _aipw_scores(
+    t: np.ndarray, y: np.ndarray, e: np.ndarray, mu0: np.ndarray, mu1: np.ndarray
+) -> np.ndarray:
+    return mu1 - mu0 + t * (y - mu1) / e - (1.0 - t) * (y - mu0) / (1.0 - e)
+
+
+# ---------------------------------------------------------------------------
+# Baselines
+# ---------------------------------------------------------------------------
+class CateBaseline(Protocol):
+    """A classical CATE method fitted on context rows and evaluated on query rows."""
+
+    name: str
+
+    def fit(self, X: np.ndarray, t: np.ndarray, y: np.ndarray, *, seed: int) -> "CateBaseline":
+        ...
+
+    def predict(self, X: np.ndarray) -> dict[str, Any]:
+        ...
+
+
+def _validate_context(X: np.ndarray, t: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, ...]:
+    X = np.asarray(X, dtype=np.float64)
+    t = np.asarray(t, dtype=np.float64).reshape(-1)
+    y = np.asarray(y, dtype=np.float64).reshape(-1)
+    if X.ndim != 2 or X.shape[0] != t.shape[0] or t.shape != y.shape:
+        raise ValueError("context X, t, and y must be aligned")
+    if not set(np.unique(t)).issubset({0.0, 1.0}) or not set(np.unique(y)).issubset({0.0, 1.0}):
+        raise ValueError("treatment and outcome must be binary")
+    if np.unique(t).size < 2:
+        raise ValueError("context must contain both treatment arms")
+    return X, t, y
+
+
+@dataclass
+class ArmMean:
+    """Difference of smoothed arm event rates; the same rule as ``ArmScale.from_context``."""
+
+    name: str = "arm_mean"
+
+    def fit(self, X, t, y, *, seed: int = 0) -> "ArmMean":
+        _, t, y = _validate_context(X, t, y)
+        self.rate0_ = float((y[t == 0].sum() + 0.5) / ((t == 0).sum() + 1.0))
+        self.rate1_ = float((y[t == 1].sum() + 0.5) / ((t == 1).sum() + 1.0))
+        self.prop_ = float(t.mean())
+        return self
+
+    def predict(self, X) -> dict[str, Any]:
+        n = np.asarray(X).shape[0]
+        return {
+            "cate": np.full(n, self.rate1_ - self.rate0_),
+            "mu0": np.full(n, self.rate0_),
+            "mu1": np.full(n, self.rate1_),
+            "prop": np.full(n, self.prop_),
+        }
+
+
+@dataclass
+class AIPWConstant:
+    """A constant CATE equal to the cross-fitted AIPW ATE of the context rows (clipped to [-1, 1]), with its CI."""
+
+    nuisance: str = "enet"
+    nuisance_params: Mapping[str, Any] = field(default_factory=dict)
+    folds: int = 5
+    name: str = "aipw_constant"
+
+    def fit(self, X, t, y, *, seed: int = 0) -> "AIPWConstant":
+        X, t, y = _validate_context(X, t, y)
+        Z = ContextPreprocessor().fit_transform(X)
+        factory = _classifier_factory(self.nuisance, self.nuisance_params, seed)
+        nuis = _crossfit_nuisances(Z, t, y, factory, folds=self.folds, seed=seed, arm_models=True)
+        self.summary_ = summarize_doubly_robust_scores(
+            _aipw_scores(t, y, nuis["e"], nuis["mu0"], nuis["mu1"])
+        )
+        return self
+
+    def predict(self, X) -> dict[str, Any]:
+        n = np.asarray(X).shape[0]
+        s = self.summary_
+        # A risk difference lies in [-1, 1]; tiny contexts can push the AIPW mean outside it.
+        ate = float(np.clip(s["ate"], -1.0, 1.0))
+        return {
+            "cate": np.full(n, ate),
+            "ate": ate,
+            "ate_lo": float(np.clip(s["ate_ci_lower"], -1.0, 1.0)),
+            "ate_hi": float(np.clip(s["ate_ci_upper"], -1.0, 1.0)),
+        }
+
+
+@dataclass
+class TLearner:
+    """Separate outcome models per arm; CATE = mu1(x) - mu0(x)."""
+
+    nuisance: str = "enet"
+    nuisance_params: Mapping[str, Any] = field(default_factory=dict)
+    name: str = "t_learner"
+
+    def fit(self, X, t, y, *, seed: int = 0) -> "TLearner":
+        X, t, y = _validate_context(X, t, y)
+        self.pre_ = ContextPreprocessor().fit(X)
+        Z = self.pre_.transform(X)
+        factory = _classifier_factory(self.nuisance, self.nuisance_params, seed)
+        self.m0_ = _fit_probability(factory, Z[t == 0], y[t == 0])
+        self.m1_ = _fit_probability(factory, Z[t == 1], y[t == 1])
+        self.e_ = _fit_probability(factory, Z, t)
+        return self
+
+    def predict(self, X) -> dict[str, Any]:
+        Z = self.pre_.transform(X)
+        mu0 = _proba(self.m0_, Z)
+        mu1 = _proba(self.m1_, Z)
+        return {"cate": mu1 - mu0, "mu0": mu0, "mu1": mu1, "prop": _proba(self.e_, Z)}
+
+
+@dataclass
+class RLearner:
+    """Robinson R-learner: cross-fitted e(x), m(x); weighted regression of the residual ratio."""
+
+    nuisance: str = "enet"
+    final: str = "enet"
+    nuisance_params: Mapping[str, Any] = field(default_factory=dict)
+    final_params: Mapping[str, Any] = field(default_factory=dict)
+    folds: int = 5
+    name: str = "r_learner"
+
+    def fit(self, X, t, y, *, seed: int = 0) -> "RLearner":
+        X, t, y = _validate_context(X, t, y)
+        self.pre_ = ContextPreprocessor().fit(X)
+        Z = self.pre_.transform(X)
+        factory = _classifier_factory(self.nuisance, self.nuisance_params, seed)
+        nuis = _crossfit_nuisances(Z, t, y, factory, folds=self.folds, seed=seed, arm_models=False)
+        t_res = t - nuis["e"]
+        y_res = y - nuis["m"]
+        weight = t_res**2
+        pseudo = y_res / t_res
+        self.tau_ = _regressor_factory(self.final, self.final_params, seed)().fit(
+            Z, pseudo, sample_weight=weight
+        )
+        self.e_ = _fit_probability(factory, Z, t)
+        return self
+
+    def predict(self, X) -> dict[str, Any]:
+        Z = self.pre_.transform(X)
+        cate = np.clip(np.asarray(self.tau_.predict(Z), dtype=np.float64), -1.0, 1.0)
+        return {"cate": cate, "prop": _proba(self.e_, Z)}
+
+
+@dataclass
+class DRLearner:
+    """DR-learner: regress cross-fitted AIPW pseudo-outcomes on x; also reports the AIPW ATE."""
+
+    nuisance: str = "enet"
+    final: str = "enet"
+    nuisance_params: Mapping[str, Any] = field(default_factory=dict)
+    final_params: Mapping[str, Any] = field(default_factory=dict)
+    folds: int = 5
+    name: str = "dr_learner"
+
+    def fit(self, X, t, y, *, seed: int = 0) -> "DRLearner":
+        X, t, y = _validate_context(X, t, y)
+        self.pre_ = ContextPreprocessor().fit(X)
+        Z = self.pre_.transform(X)
+        factory = _classifier_factory(self.nuisance, self.nuisance_params, seed)
+        nuis = _crossfit_nuisances(Z, t, y, factory, folds=self.folds, seed=seed, arm_models=True)
+        psi = _aipw_scores(t, y, nuis["e"], nuis["mu0"], nuis["mu1"])
+        self.summary_ = summarize_doubly_robust_scores(psi)
+        self.tau_ = _regressor_factory(self.final, self.final_params, seed)().fit(Z, psi)
+        self.m0_ = _fit_probability(factory, Z[t == 0], y[t == 0])
+        self.m1_ = _fit_probability(factory, Z[t == 1], y[t == 1])
+        self.e_ = _fit_probability(factory, Z, t)
+        return self
+
+    def predict(self, X) -> dict[str, Any]:
+        Z = self.pre_.transform(X)
+        s = self.summary_
+        return {
+            "cate": np.clip(np.asarray(self.tau_.predict(Z), dtype=np.float64), -1.0, 1.0),
+            "mu0": _proba(self.m0_, Z),
+            "mu1": _proba(self.m1_, Z),
+            "prop": _proba(self.e_, Z),
+            "ate": s["ate"],
+            "ate_lo": s["ate_ci_lower"],
+            "ate_hi": s["ate_ci_upper"],
+        }
+
+
+@dataclass
+class CausalForest:
+    """EconML CausalForestDML with elastic-net nuisances (``CausalForestHead``)."""
+
+    forest_params: Mapping[str, Any] = field(default_factory=dict)
+    name: str = "causal_forest"
+
+    def fit(self, X, t, y, *, seed: int = 0) -> "CausalForest":
+        from oci.models.causal_forest_head import CausalForestHead
+
+        X, t, y = _validate_context(X, t, y)
+        self.pre_ = ContextPreprocessor().fit(X)
+        Z = self.pre_.transform(X)
+        self.head_ = CausalForestHead(
+            random_state=seed, outcome_type="binary", **dict(self.forest_params)
+        ).fit(Z, t, y)
+        self.ate_ = self.head_.training_doubly_robust_ate()
+        return self
+
+    def predict(self, X) -> dict[str, Any]:
+        Z = self.pre_.transform(X)
+        pred = self.head_.predict(Z, return_ci=True)
+        e_hat, _ = self.head_.nuisance_predictions(Z)
+        out = {
+            "cate": np.asarray(pred["tau_pred"], dtype=np.float64),
+            "prop": np.clip(e_hat, *PROPENSITY_CLIP),
+            "ate": self.ate_["ate"],
+            "ate_lo": self.ate_["ate_ci_lower"],
+            "ate_hi": self.ate_["ate_ci_upper"],
+        }
+        if "tau_lower" in pred and "tau_upper" in pred:
+            out["cate_lo"] = np.asarray(pred["tau_lower"], dtype=np.float64)
+            out["cate_hi"] = np.asarray(pred["tau_upper"], dtype=np.float64)
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Specification and cohort helpers
+# ---------------------------------------------------------------------------
+_BASELINE_TYPES: dict[str, type] = {
+    "arm_mean": ArmMean,
+    "aipw_constant": AIPWConstant,
+    "t_learner": TLearner,
+    "r_learner": RLearner,
+    "dr_learner": DRLearner,
+    "causal_forest": CausalForest,
+}
+
+
+def load_baseline_spec(path: str | Path = DEFAULT_SPEC_PATH) -> tuple[dict[str, Any], str]:
+    """Read a baseline specification and return it with the SHA-256 of its bytes."""
+
+    raw = Path(path).read_bytes()
+    return json.loads(raw), hashlib.sha256(raw).hexdigest()
+
+
+def build_baselines(spec: Mapping[str, Any]) -> list[CateBaseline]:
+    """Instantiate the baselines listed in ``spec["baselines"]``.
+
+    Each entry has ``name`` (the method label), ``type`` (one of
+    ``arm_mean``, ``aipw_constant``, ``t_learner``, ``r_learner``,
+    ``dr_learner``, ``causal_forest``), and type-specific settings. Named
+    parameter blocks under ``spec["learners"]`` may be referenced by
+    ``nuisance_params``/``final_params`` strings.
+    """
+
+    learners = spec.get("learners", {})
+    baselines: list[CateBaseline] = []
+    for entry in spec["baselines"]:
+        entry = dict(entry)
+        kind = entry.pop("type")
+        if kind not in _BASELINE_TYPES:
+            raise ValueError(f"unknown baseline type {kind!r}")
+        for key in ("nuisance_params", "final_params", "forest_params"):
+            if isinstance(entry.get(key), str):
+                entry[key] = dict(learners[entry[key]])
+        baselines.append(_BASELINE_TYPES[kind](**entry))
+    return baselines
+
+
+def predict_cohort(
+    baseline: CateBaseline,
+    X_ctx: np.ndarray,
+    t_ctx: np.ndarray,
+    y_ctx: np.ndarray,
+    X_q: np.ndarray,
+    *,
+    cohort_id: str,
+    corpus_id: str | None = None,
+    dgp_id: str | None = None,
+    seed: int = 0,
+) -> CohortPrediction:
+    """Fit ``baseline`` on a cohort's context rows and return its frozen query predictions."""
+
+    out = baseline.fit(X_ctx, t_ctx, y_ctx, seed=seed).predict(X_q)
+    return CohortPrediction(
+        cohort_id=cohort_id,
+        method=baseline.name,
+        corpus_id=corpus_id,
+        dgp_id=dgp_id,
+        cate=out["cate"],
+        mu0=out.get("mu0"),
+        mu1=out.get("mu1"),
+        prop=out.get("prop"),
+        cate_lo=out.get("cate_lo"),
+        cate_hi=out.get("cate_hi"),
+        ate=out.get("ate"),
+        ate_lo=out.get("ate_lo"),
+        ate_hi=out.get("ate_hi"),
+    )

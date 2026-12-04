@@ -57,7 +57,34 @@ Training draws log-uniform $N_{\text{ctx}} \in [80, 8{,}000]$ and $P \in [20, 3{
 # attn_slots=64, auto checkpointing above N_ctx=1,200) + auto-resume & post-training Option A suite
 NUM_WORKERS=16 ./scripts/run_tabular_pfn_v5_h200.sh
 # Sharing host RAM with another training run: NUM_WORKERS=8 ./scripts/run_tabular_pfn_v5_h200.sh
+
+# Pre-registered retrain: the v5 recipe and seed with the numerical fixes on (preset v5_fixed);
+# rerun to resume; no post-training evaluation (use the validation tier and the sealed harness)
+PYTHON=/path/to/python ./scripts/run_tabular_pfn_v5_fixed_h200.sh
+
+# Any preset directly (explicit flags override the preset and are recorded in train_args.json)
+python -m oci.tabular_pfn.cli train --run-dir RUN_DIR --preset v5_fixed --num-workers 12
 ```
+
+### Numerical settings and presets
+
+Two `TabularModelConfig` fields control the leave-one-out ridges and the squared channel. Their
+defaults keep the legacy behaviour, so a checkpoint saved without them predicts exactly as before
+(`tests/fixtures/tabular_pfn_legacy_golden.pt`):
+
+| Field (flag) | Legacy default | Fixed setting |
+|---|---|---|
+| `loo_mode` (`--loo-mode`) | `clamp_legacy`: primal hat diagonal with `1 - h` clamped | `exact`: exact leave-one-out residuals in fp64 (dual form when columns >= rows, primal otherwise, no clamp) |
+| `loo_max_leverage` (`--loo-max-leverage`) | `0.98` (used only by `exact`) | Penalties whose largest leverage exceeds it leave the LOO-CV blend (none do when all exceed it) |
+| `zero_x2_binary` (`--zero-x2-binary`) | off | The squared channel is zeroed on columns with at most two distinct context values (mask computed on context rows at conditioning time) |
+
+A checkpoint trained with either fix on is saved as format 2 (`format_version`); legacy ones are
+format 1. Named recipes live in `oci/tabular_pfn/presets.py`:
+
+| Preset | Recipe |
+|---|---|
+| `v5_s45k_legacy` | The v5 run (`scripts/run_tabular_pfn_v5_h200.sh`): prior, architecture, optimizer, 45,000 steps, seed 42, legacy numerics. Equals the saved recipe of `artifacts/tabular_causal_pfn_v5_h200` |
+| `v5_fixed` | The same with `loo_mode="exact"`, `loo_max_leverage=0.98`, and `zero_x2_binary=True` ([pre-registration](design_notes/pfn_sealed_preregistration.md)). The model to evaluate is the last checkpoint (`checkpoint.pt`) |
 
 ### Zero-Shot Prediction + Calibrated Feature Role Report on Any Tabular Cohort
 ```bash
@@ -83,9 +110,9 @@ Every column in `--role-report` (`.csv` or `.json`) reports:
 
 Key CLI flags across subcommands (`python -m oci.tabular_pfn.cli {train,resume,evaluate,predict}`):
 - `predict`: `--cv-folds K` (stratified out-of-fold predictions for all $N$ patients + fold-averaged role report), `--context-size K` or `--queries FILE`, `--role-report PATH.{csv,json}`, `--print-roles` (print summary without writing a file), `--role-summary-top-k 15` (`0` disables stdout table), `--uncalibrated-roles` (disable EM sparsity calibration), `--query-batch-size 512`.
-- `evaluate`: `--num-features P`, `--family {all,sparse_oci,reequation_calc,nemotron_design,tree_subgroup,causal_scm,interacting_clinical,universal_nonparametric}` (always locks `nemotron_design` to the 1,000 `split == "held_out"` designs), `--no-baselines`.
-- `train` (v5 flags): `--use-v5-epistasis`, `--epi-pair-k 32`, `--pair-top-k 20`, `--top-k-nuis 160`, `--top-k-cate 128`, `--attn-slots 64`, `--dense-conf-prob 0.30`.
-- `resume`: `--run-dir DIR --steps TOTAL_STEPS` resumes optimizer state, model config, and saved prior seamlessly.
+- `evaluate`: `--num-features P`, `--family {all,sparse_oci,reequation_calc,nemotron_design,tree_subgroup,causal_scm,interacting_clinical,universal_nonparametric}` (always locks `nemotron_design` to the 1,000 `split == "held_out"` designs), `--no-baselines`, `--checkpoint {best,final}` (`best_checkpoint.pt` when present, the default, or `checkpoint.pt`). The prior is the run's saved `PriorConfig`; `--min-features`, `--max-features`, `--null-hte-prob`, and `--design-bank` override it. Without `--seed`, episodes use the tier registry's `validation_final` seeds (`benchmarks/pfn_tiers.json`); `--seed S` uses the development seeds `2*(S+i)+1` (always odd, so never a training episode). The output adds `episode_seeds` and a `harness` block scored by `oci/evaluation/cate_metrics.py` (equal study weights, cluster-bootstrap intervals) for the model, an arm-mean baseline, and the ridge R-learners. The training monitor scores the registry's `selection` seeds. See [Evaluating the causal foundation models](pfn_evaluation.md).
+- `train` (v5 flags): `--use-v5-epistasis`, `--epi-pair-k 32`, `--pair-top-k 20`, `--top-k-nuis 160`, `--top-k-cate 128`, `--attn-slots 64`, `--dense-conf-prob 0.30`. Numerical settings: `--loo-mode {clamp_legacy,exact}`, `--loo-max-leverage`, `--zero-x2-binary`. Every boolean model flag also has a `--no-` form. `--preset NAME` supplies the defaults of the training, prior, and model flags (explicit flags override it; `--steps` is then optional). Every `train` writes `RUN_DIR/train_args.json`: the resolved training settings, prior, and model config, the preset and any flag that differs from it, the SHA-256 of the `oci/tabular_pfn` sources, and the git commit.
+- `resume`: `--run-dir DIR --steps TOTAL_STEPS` resumes optimizer state, model config, and saved prior. A run trained with `--preset` resumes only with the same `--preset` (which then supplies `--steps` and the other training settings) and refuses training settings that differ from `train_args.json`.
 
 ## Proof-of-Concept Stress-Test Benchmark (`P = 50, 500, 2,000`)
 

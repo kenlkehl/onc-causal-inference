@@ -1,0 +1,148 @@
+# Evaluating the causal foundation models
+
+This page describes how the in-context causal foundation models (the tabular
+`SparseTabularCausalPFN` in `oci/tabular_pfn/` and the multimodal models in
+`oci/longitudinal/`) are evaluated against classical baselines, and how the
+held-out cohorts for that evaluation are generated. The generator's design is
+specified in [the held-out benchmark specification](design_notes/heldout_benchmark_spec.md).
+
+## Tiers
+
+| Tier | Data | Use | Who sees metrics |
+|---|---|---|---|
+| Development | Suites 1–4, Eval 1 and 2, the S0 development seeds | continuity with earlier experiments | everyone; reported as development results |
+| Validation | `heldout_bench` `validation` arm (both generators) | tuning, checkpoint selection, baseline settings | everyone |
+| Sealed test | `heldout_bench` `test_iid` and `test_shift` arms | scored once per run kind; metrics only at `unseal` | nobody until both run kinds are logged |
+
+`benchmarks/pfn_tiers.json` gives every generator and purpose its own seed
+range (`oci/evaluation/tiers.py`): training streams use even episode seeds,
+evaluation streams odd ones, and the `selection` (checkpoint choice during
+training) and `validation_final` purposes never overlap. The Nemotron held-out
+designs are split by a salted hash of the design ID into a selection quarter
+and a validation remainder. `assert_not_test_tier` refuses to read any path
+under a `SEALED` marker unless the caller is the sealed evaluator.
+
+## Metrics and baselines
+
+`oci/evaluation/cate_metrics.py` scores each cohort (one context and its query
+rows) and aggregates cohorts with equal weights:
+
+* `cate_rmse`, its decomposition into the ATE error (`ate_abs`, `ate_bias`)
+  and the `centered_rmse` of the deviations from each side's mean;
+* `het_skill = 1 − Σ((p − p̄) − (t − t̄))² / Σ(t − t̄)²` on cohorts with real
+  heterogeneity (a constant prediction scores 0), Pearson and Spearman
+  correlations (a collapsed prediction scores 0, and the collapsed fraction is
+  reported), and `false_het_sd` on null cohorts;
+* risk and propensity RMSE and interval coverage and width where a method
+  reports them.
+
+Two reference rows accompany every table: a zero prediction and the oracle
+constant ATE. Confidence intervals come from a two-stage cluster bootstrap
+(corpus, then draw); paired method differences are bootstrapped the same way
+and carry bootstrap p-values; primary endpoints are Holm-adjusted.
+
+`oci/evaluation/cate_baselines.py` holds the classical baselines, run on the
+same features as the method they are compared with and preprocessed on context
+rows only: arm means, a constant cross-fitted AIPW ATE, T-, R-, and DR-learners
+with elastic-net or histogram gradient-boosting nuisances, and a causal forest.
+Their settings are frozen in `benchmarks/baseline_hparams.json` and may change
+only on the validation tier. `oci/evaluation/sealed_featurizers.py` provides a
+label-free featurizer for text cohorts (TF-IDF SVD, the most recent value of
+every `words number` pair, and the structured stream summary), fitted on each
+cohort's context rows. `oci/evaluation/pfn_inference.py` adds statistical
+inference to the PFNs: cross-fitted nuisances, an AIPW ATE with an
+influence-function interval, and the best linear projection test.
+
+The development scripts report the same harness:
+`oci.tabular_pfn.cli evaluate`, `oci.longitudinal.option_b evaluate`,
+`oci.longitudinal.mmai_v23 evaluate`, `scripts/eval_multimodal_suite.py`
+(classical baselines on Suites 2–4; `--baselines`, `--no-baselines`), and
+`scripts/eval_n5000_raw_notes.py` (predictions are frozen and hashed before the
+oracle columns are read) each add a `harness` block.
+
+## Generating held-out cohorts
+
+`heldout_bench/` (a top-level package outside the wheel) generates the
+validation and sealed-test cohorts. It never imports `oci` or `synthetic_data`,
+uses its own contexts, mechanisms, and HTTP clients, and writes every note with
+a model family used nowhere in training or tuning: Claude Haiku 5.5 through a
+Databricks Unity AI Gateway endpoint (`--writer databricks`, authenticated by
+the Databricks CLI login of the `--databricks-profile`, default
+`unity-gateway`). The writer guard refuses Nemotron, Gemma, gpt-oss, and
+Qwen-family models. Claude 5.5 models take no temperature, top-p, or seed, so a
+rerun is byte-identical only from the request cache. Two
+generators produce each arm in the Suite 2 row schema: `notes_only` (dated
+notes, empty structured streams) and `longitudinal` (notes plus labs,
+encounters, vitals, and PRO-CTCAE forms from a latent physiological
+simulation).
+
+```bash
+# Dry run with the echo writer (any non-default input root)
+python -m heldout_bench.cli generate --arm pilot --input-root /tmp/hb_dry --fake-writer
+# Pilot with the real writer, then its throughput and QC report
+WRITER="--writer databricks --model ai_gateway_model_services_prod.<schema>.<schema>-claude-haiku-5-5"
+python -m heldout_bench.cli generate --arm pilot $WRITER
+python -m heldout_bench.cli finalize --arm pilot
+python -m heldout_bench.cli report --arm pilot
+# Validation arm (resumable; --generator and --corpus restrict the work)
+python -m heldout_bench.cli generate --arm validation $WRITER
+python -m heldout_bench.cli finalize --arm validation
+python -m heldout_bench.cli verify --arm validation
+# After the specification is approved: record its hash and the code hash
+python -m heldout_bench.cli freeze
+# Test arms (need the freeze record and the sealed root; output is counts and hashes)
+export OCI_HELDOUT_ORACLE_ROOT=/path/outside/the/repository   # holds a SEALED marker file
+python -m heldout_bench.cli generate --arm test_iid $WRITER
+python -m heldout_bench.cli finalize --arm test_iid
+```
+
+`generate` options for the writer: `--writer databricks` (`--model` is the full
+gateway endpoint name; `--databricks-profile`, `--databricks-host`, `--effort`,
+default `low`) or `--writer openai` (`--base-url`, `--model`, `--api-key-env`);
+`--max-tokens` (default 4,000 for the gateway, which counts thinking, and 900
+otherwise), `--workers` (concurrent patients, default 32),
+`--allow-fallback-writer`, and `--fake-writer` (echo writer for dry runs). The
+`report` subcommand prints, per corpus, the first-attempt fact pass rate,
+repairs by reason, drops, truncations, tokens, and patients per hour.
+
+Inputs go to `artifacts/heldout_v1/{arm}/` (`--input-root`). Validation and
+pilot oracles sit beside their inputs; test-arm oracles, render caches, QC
+details, and the test seed entropy live under
+`$OCI_HELDOUT_ORACLE_ROOT/heldout_v1/`. Requests are cached by their SHA-256,
+so an interrupted `generate` resumes and a rerun is byte-identical.
+
+## The sealed evaluator
+
+`python -m oci.evaluation.sealed` predicts, freezes, and scores methods listed
+in a methods file (schema `oci_sealed_methods_v1`; `oci/evaluation/sealed_methods.py`):
+
+```json
+{"schema_version": "oci_sealed_methods_v1", "primary_comparator": "causal_forest",
+ "methods": [{"name": "baselines", "kind": "baselines", "spec": "benchmarks/baseline_hparams.json",
+              "featurizer": {"kind": "python", "factory": "oci.evaluation.sealed_featurizers:text_stream"},
+              "role": "baseline"}]}
+```
+
+```bash
+# Validation (or pilot): predict, freeze, verify, score, and print the report
+python -m oci.evaluation.sealed run --tier validation --run-kind v1 --methods METHODS.json
+# Sealed test: run1 on the legacy (format 1) checkpoints, run2 with the pre-registered fixes
+python -m oci.evaluation.sealed run --tier test --run-kind run1 --methods METHODS.json \
+  --preregistration docs/design_notes/pfn_sealed_preregistration.md
+python -m oci.evaluation.sealed status
+python -m oci.evaluation.sealed unseal
+```
+
+Each run reads only the input files (an allow-list of columns, every file
+checked against the arm manifest), writes per-cohort predictions and their
+SHA-256 digest, re-verifies them, closes the input reader, and only then loads
+the oracle. On the test tier the console and logs show counts and hashes only
+(a float in any message is an error); metrics are written to
+`$OCI_HELDOUT_ORACLE_ROOT/sealed_results/<run_kind>.json`, and the ledger
+`benchmarks/sealed_ledger.jsonl` records the checkpoint, manifest, tier
+registry, pre-registration, baseline-settings, and evaluation-code hashes with
+the git state and prediction digest. Each run kind is sealed once, `run1`
+before `run2`. `unseal` refuses until both are logged with matching hashes,
+then writes and prints one report covering both runs, the primary endpoints
+(Holm-adjusted), the run-2-minus-run-1 change per model lineage, and whether
+re-predicted methods reproduced their run-1 predictions.

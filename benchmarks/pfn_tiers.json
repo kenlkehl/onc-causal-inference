@@ -1,0 +1,44 @@
+{
+  "schema_version": "oci_pfn_tiers_v1",
+  "rule": "Seeds and design splits for foundation-model training monitors, validation, and sealed tests. Checkpoint selection uses only the 'selection' purpose; final in-repo evaluations use 'validation_final'; the heldout_bench test arms are scored only through `python -m oci.evaluation.sealed`. Integer seed ranges of different purposes must not overlap, and none may overlap a training stream (`oci.evaluation.tiers.TierRegistry.assert_disjoint`).",
+  "design_split_salt": "oci-pfn-tiers-v1",
+  "generators": {
+    "tabular_prior": {
+      "seed_formula": "2 * (base + i) + 1",
+      "training_formula": "seed * 100000 + 2 * (step * grad_accum + i)",
+      "purposes": {
+        "selection": {"base": 250001, "max_studies": 512},
+        "validation_final": {"base": 350001, "max_studies": 20000}
+      }
+    },
+    "mmai_v23": {
+      "seed_formula": "2 * (base + i) + 1",
+      "training_formula": "2 * (seed * 100000 + step * 100 + micro + 1)",
+      "purposes": {
+        "selection": {"base": 777001, "max_studies": 256},
+        "validation_final": {"base": 881001, "max_studies": 20000}
+      }
+    },
+    "nemotron_longitudinal": {
+      "seed_formula": "SeedSequence([base, step]) with held-out parity",
+      "design_splits": {
+        "selection": "held_out_selection",
+        "validation_final": "held_out_validation"
+      },
+      "selection_fraction": 0.25,
+      "purposes": {
+        "selection": {"base": 4242},
+        "validation_final": {"base": 5353}
+      }
+    }
+  },
+  "heldout_bench": {
+    "tiers": {
+      "pilot": {"seed_offset": 90000000},
+      "validation": {"seed_offset": 10000000},
+      "test_iid": {"seed_offset": 20000000},
+      "test_shift": {"seed_offset": 30000000}
+    },
+    "sealed_tiers": ["test_iid", "test_shift"]
+  }
+}

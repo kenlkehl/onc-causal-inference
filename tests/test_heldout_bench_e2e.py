@@ -1,0 +1,145 @@
+"""End to end: heldout_bench export with a fake writer -> HeldoutInputReader -> sealed evaluator."""
+
+from __future__ import annotations
+
+import json
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from heldout_bench import cli as bench_cli
+from heldout_bench import export, registry
+from heldout_bench.export import ExportError, arm_paths, finalize_arm, generate_corpus, verify_arm
+from heldout_bench.transport import FakeChatClient, echo_note
+from oci.evaluation import sealed
+from oci.evaluation.cate_metrics import CohortPrediction
+from oci.evaluation.heldout_data import HeldoutInputReader, INPUT_COLUMNS
+from oci.evaluation.tiers import TierViolation
+
+WRITER = {"model": "fake-echo", "served": ["fake-echo"], "family": "fake"}
+
+
+class ArmMeanMethod:
+    """Constant CATE = treated minus control outcome rate of the context."""
+
+    def __init__(self, name: str):
+        self.name = name
+
+    def identity(self):
+        return {"kind": "arm_mean_test", "format_version": 1}
+
+    def predict(self, inputs):
+        t, y = inputs.t_ctx, inputs.y_ctx
+        mu1, mu0 = y[t == 1].mean(), y[t == 0].mean()
+        n = len(inputs.query)
+        return [CohortPrediction(cohort_id=inputs.spec.cohort_id, method=self.name, cate=np.full(n, mu1 - mu0),
+                                 mu0=np.full(n, mu0), mu1=np.full(n, mu1))]
+
+
+def make_arm_mean(name: str) -> ArmMeanMethod:
+    return ArmMeanMethod(name)
+
+
+@pytest.fixture
+def small_arms(monkeypatch):
+    arms = dict(registry.ARMS)
+    arms["pilot"] = registry.ArmConfig("pilot", ("cll",), 1, 40, query_size=10, pool_size=24,
+                                       context_sizes=(12, 24))
+    arms["test_iid"] = registry.ArmConfig("test_iid", ("hnscc",), 1, 40, query_size=10, pool_size=24,
+                                          context_sizes=(12, 24))
+    monkeypatch.setattr(registry, "ARMS", arms)
+    return arms
+
+
+def _generate(arm, generator, paths, entropy, cache):
+    index, context, corpus = registry.ARMS[arm].corpora()[0]
+    client = FakeChatClient(echo_note, model="fake-echo", cache_dir=cache)
+    return generate_corpus(arm, generator, index, context, corpus, entropy=entropy, client=client, writer=WRITER,
+                           paths=paths, n_simulated=4000)
+
+
+def test_pilot_export_reader_and_sealed_evaluator(small_arms, tmp_path):
+    paths = arm_paths("pilot", tmp_path / "inputs")
+    entropy = registry.entropy_for("pilot")
+    for generator in registry.GENERATORS:
+        summary = _generate("pilot", generator, paths, entropy, paths.request_cache)
+        assert summary["patients_kept"] >= 34 and summary["draws"] == 2
+    manifest = finalize_arm(paths)
+    assert not any("oracle" in name for name in manifest["files"])
+    assert verify_arm(paths)["cohorts"] == 2 * 2 * 2
+
+    reader = HeldoutInputReader(tmp_path / "inputs", ["pilot"])
+    specs = reader.cohorts()
+    assert len(specs) == 8
+    for spec in specs:
+        inputs = reader.inputs(spec)
+        assert set(inputs.patients.columns) <= set(INPUT_COLUMNS)
+        assert len(inputs.query) == 10 and inputs.n_ctx == spec.n_ctx
+        assert set(np.unique(inputs.t_ctx)) == {0.0, 1.0}
+        frame = inputs.patients
+        assert frame["clinical_text"].str.contains(r"\[Day -\d+\]").all()
+        if spec.generator == "longitudinal":
+            assert all(len(v) > 0 for v in frame["labs"])
+        else:
+            assert all(len(v) == 0 for v in frame["labs"])
+    # Rerunning a finished corpus is a no-op; the same request cache gives identical files.
+    before = (paths.corpus_input("notes_only", "cll_01") / "patients.parquet").read_bytes()
+    _generate("pilot", "notes_only", paths, entropy, paths.request_cache)
+    assert (paths.corpus_input("notes_only", "cll_01") / "patients.parquet").read_bytes() == before
+
+    methods = tmp_path / "methods.json"
+    methods.write_text(json.dumps({
+        "schema_version": sealed.METHODS_SCHEMA, "primary_comparator": "arm_mean",
+        "methods": [{"name": "arm_mean", "kind": "python", "factory": "tests.test_heldout_bench_e2e:make_arm_mean",
+                     "role": "baseline"}],
+    }))
+    code = sealed.main(["run", "--tier", "pilot", "--run-kind", "dry", "--methods", str(methods),
+                        "--input-root", str(tmp_path / "inputs"), "--out", str(tmp_path / "eval"),
+                        "--n-boot", "50"])
+    assert code == 0
+    results = json.loads((tmp_path / "eval" / "results.json").read_text())
+    assert results
+
+    target = paths.corpus_input("longitudinal", "cll_01") / "patients.parquet"
+    target.write_bytes(target.read_bytes() + b"x")
+    with pytest.raises(ExportError):
+        verify_arm(paths)
+
+
+def test_test_arm_keeps_oracle_and_cache_under_the_sealed_root(small_arms, tmp_path, monkeypatch):
+    inputs = tmp_path / "inputs"
+    sealed_root = tmp_path / "sealed"
+    sealed_root.mkdir()
+    with pytest.raises(ExportError):
+        arm_paths("test_iid", inputs, sealed_root)
+    (sealed_root / "SEALED").write_text("x")
+    paths = arm_paths("test_iid", inputs, sealed_root)
+    assert sealed_root.resolve() in paths.oracle_dir.parents and sealed_root.resolve() in paths.cache_dir.parents
+    entropy = registry.entropy_for("test_iid", paths.sealed_root, create=True)
+    summary = _generate("test_iid", "notes_only", paths, entropy, paths.request_cache)
+    assert summary["draws"] == 16
+    finalize_arm(paths)
+    assert (inputs / "test_iid" / "SEALED").is_file()
+    assert not list((inputs / "test_iid").rglob("oracle"))
+    assert list(paths.oracle_dir.rglob("d00.parquet")) and list(paths.request_cache.rglob("*.json"))
+    oracle = pd.read_parquet(next(paths.oracle_dir.rglob("d00.parquet")))
+    assert {"true_ite", "true_ite_identified", "true_in_overlap", "true_prop"} <= set(oracle.columns)
+    with pytest.raises(TierViolation):
+        HeldoutInputReader(inputs, ["test_iid"])
+    assert HeldoutInputReader(inputs, ["test_iid"], allow_sealed=True).cohorts()
+
+    # The CLI refuses the fake writer for test arms and for the default root, and test
+    # generation without a matching freeze record.
+    monkeypatch.setattr(export, "FREEZE_PATH", tmp_path / "FREEZE.json")
+    base = ["generate", "--arm", "test_iid", "--sealed-root", str(sealed_root), "--input-root", str(inputs),
+            "--fake-writer", "--quiet"]
+    assert bench_cli.main(base) == 2
+    assert bench_cli.main(["generate", "--arm", "pilot", "--fake-writer", "--quiet"]) == 2
+    with pytest.raises(ExportError):
+        export.verify_freeze()
+    record = export.write_freeze()
+    assert export.verify_freeze() == record
+    monkeypatch.setattr(export, "code_tree_sha256", lambda: "0" * 64)
+    with pytest.raises(ExportError):
+        export.verify_freeze()

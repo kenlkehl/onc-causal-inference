@@ -1035,3 +1035,29 @@ def test_v5_universal_prior_all_pairs_epistasis_and_invariance():
         )
         m_ld, sv = load_tabular_run(v5_dir, "cpu", prefer_best=False)
         assert sv["step"] == 1 and m_ld.cfg.use_v5_epistasis is True and m_ld.cfg.epi_pair_k == 8
+
+
+def test_saved_prior_config_restores_the_run_prior():
+    from oci.tabular_pfn.prior import PriorConfig
+    from oci.tabular_pfn.training import saved_prior_config
+
+    cfg = saved_prior_config({"prior": {"min_features": 33, "null_hte_prob": 0.4,
+                                        "field_from_a_later_version": 1}})
+    assert cfg.min_features == 33 and cfg.null_hte_prob == 0.4
+    assert cfg.max_features == PriorConfig().max_features
+
+
+def test_evaluate_tabular_refuses_even_training_seeds():
+    import pytest
+    import torch
+
+    from oci.tabular_pfn.model import SparseTabularCausalPFN, TabularModelConfig
+    from oci.tabular_pfn.training import evaluate_tabular
+
+    torch.manual_seed(0)
+    cfg = TabularModelConfig(col_dim=32, study_width=32, study_layers=1, col_attn_layers=1,
+                             heads=4, bins=17, top_k_nuis=8, top_k_cate=8, attn_slots=4,
+                             ridge_grid_size=4)
+    model = SparseTabularCausalPFN(cfg)
+    with pytest.raises(ValueError, match="must be odd"):
+        evaluate_tabular(model, episode_seeds=[11, 12])

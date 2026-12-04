@@ -77,7 +77,7 @@ from oci.tabular_pfn.model import (
     _standardize_context,
 )
 from oci.tabular_pfn.prior import PriorConfig, sample_tabular_study
-from oci.tabular_pfn.training import evaluate_tabular, load_tabular_run
+from oci.tabular_pfn.training import evaluate_tabular, load_tabular_run, selection_episode_seeds
 
 from .events import (
     CODE_BUCKETS,
@@ -2496,6 +2496,30 @@ def _score_option_b_episode(
     )
 
 
+def _v23_selection_seed() -> int:
+    from oci.evaluation.tiers import TierRegistry
+
+    return TierRegistry.load().base_seed("mmai_v23", "selection")
+
+
+def _harness_summary(records: list[dict]) -> dict:
+    """Cohort-level summaries of model, raw arm-mean, and ridge CATEs (cate_metrics)."""
+
+    from oci.evaluation.cate_metrics import CohortPrediction, CohortTruth, score_cohorts, summarize
+
+    preds, truths = [], {}
+    for index, rec in enumerate(records):
+        cohort = f"study_{index:05d}"
+        true_ite = np.asarray(rec["true_ite"], dtype=np.float64)
+        truths[cohort] = CohortTruth(cohort_id=cohort, true_ite=true_ite)
+        preds.append(CohortPrediction(cohort_id=cohort, method="model", cate=rec["pred_ite"]))
+        preds.append(CohortPrediction(cohort_id=cohort, method="arm_mean_raw",
+                                      cate=true_ite + np.asarray(rec["arm_mean_err"])))
+        preds.append(CohortPrediction(cohort_id=cohort, method="ridge_r",
+                                      cate=true_ite + np.asarray(rec["ridge_err"])))
+    return summarize(score_cohorts(preds, truths), n_boot=1000)
+
+
 @torch.inference_mode()
 def evaluate_option_b(
     model: MultimodalTabularPFN,
@@ -2509,11 +2533,28 @@ def evaluate_option_b(
     num_workers: int = 0,
     max_inflight: int | None = None,
     paraphrase_bank_path: str | Path | None = None,
+    purpose: str | None = None,
 ) -> dict:
-    """Evaluate ``MultimodalTabularPFN`` on held-out longitudinal studies (exact Run 1-5 schema)."""
+    """Evaluate ``MultimodalTabularPFN`` on held-out longitudinal studies (exact Run 1-5 schema).
+
+    With ``purpose`` (``"selection"`` or ``"validation_final"``), the seed and the
+    subset of held-out designs come from the tier registry
+    (``benchmarks/pfn_tiers.json``), so checkpoint-selection episodes never
+    coincide with final-evaluation episodes; ``seed`` is then ignored. The
+    result adds ``harness``: cohort-level summaries from
+    ``oci.evaluation.cate_metrics`` (each study is one bootstrap cluster).
+    """
     was_training = model.training
     model.eval()
     designs = split_designs(bank, "held_out")
+    if purpose is not None:
+        from oci.evaluation.tiers import TierRegistry
+
+        registry = TierRegistry.load()
+        seed = registry.base_seed("nemotron_longitudinal", purpose)
+        if designs is not None:
+            keep = set(registry.design_split([str(d["id"]) for d in designs], purpose))
+            designs = [d for d in designs if str(d["id"]) in keep]
     train_cancers = (
         {d["question"]["cancer"] for d in bank["designs"] if d["question"]["split"] == "train"}
         if bank is not None
@@ -2579,6 +2620,9 @@ def evaluate_option_b(
                 )
 
     result = _aggregate_eval(records)
+    result["eval_seed"] = int(seed)
+    result["eval_purpose"] = purpose or "development"
+    result["harness"] = _harness_summary(records)
     if designs:
         result["by_width"] = {k: _aggregate_eval(v) for k, v in sorted(by_width.items())}
         result["by_generalization"] = {k: _aggregate_eval(v) for k, v in sorted(by_gen.items())}
@@ -3024,6 +3068,7 @@ def train_option_b(
         long_ev = evaluate_option_b(
             model,
             seed=seed,
+            purpose="selection",
             studies=eval_studies,
             context_size=eval_context_size,
             query_size=eval_query_size,
@@ -3047,7 +3092,7 @@ def train_option_b(
                     query_size=tabular_query_size,
                     num_features=tabular_eval_features,
                     prior=prior,
-                    seed=900_001,
+                    episode_seeds=selection_episode_seeds(tabular_eval_studies),
                     compute_baselines=False,
                     num_workers=eval_workers,
                 )
@@ -3072,7 +3117,7 @@ def train_option_b(
                 lex_tfidf_dim=v23_lex_tfidf_dim if v23_val_store.has_lex_cache else 0,
                 lex_tfidf_max_corr=v23_lex_tfidf_max_corr,
                 numeric_factor_boost=v23_numeric_factor_boost,
-                seed=777_001,
+                seed=_v23_selection_seed(),
                 notes_only_prob=v23_notes_only_prob,
                 prior=prior,
             )
@@ -3670,7 +3715,13 @@ def _build_parser() -> argparse.ArgumentParser:
     ev.add_argument("--studies", type=int, default=1000)
     ev.add_argument("--context-size", type=int, default=5000)
     ev.add_argument("--query-size", type=int, default=64)
-    ev.add_argument("--seed", type=int, default=42)
+    ev.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Development seed. Omit to use the tier registry's validation_final seed and "
+        "held-out design subset (benchmarks/pfn_tiers.json).",
+    )
     ev.add_argument("--design-bank", default=None)
     ev.add_argument("--paraphrase-bank", default=None)
     ev.add_argument("--precision", choices=("auto", "bf16", "fp32"), default="auto")
@@ -3787,7 +3838,8 @@ def main(argv: list[str] | None = None) -> None:
         )
         res = evaluate_option_b(
             model,
-            seed=args.seed,
+            seed=42 if args.seed is None else args.seed,
+            purpose="validation_final" if args.seed is None else None,
             studies=args.studies,
             context_size=args.context_size,
             query_size=args.query_size,
