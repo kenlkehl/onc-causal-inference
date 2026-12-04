@@ -2140,6 +2140,34 @@ def project_cached_sent_km(
     return s_ctx, s_q
 
 
+UNMEASURED_CONF_SIGNS = ("same", "independent")
+
+
+def _add_unmeasured_confounder(t_signal, y_base, rng, prior, n_tot, *, sign_mode="same", sign_seed=0):
+    """Add Stream A's optional unmeasured confounder (at most 20% of episodes).
+
+    ``sign_mode="same"`` (legacy) adds it with the same sign to the treatment and
+    outcome signals, so the confounding bias always has one sign.
+    ``"independent"`` draws each sign from a dedicated stream seeded by
+    ``[sign_seed, 0x5151]``; the episode's own ``rng`` is consumed exactly as in
+    the legacy mode, so every other part of the episode is unchanged.
+    """
+
+    if sign_mode not in UNMEASURED_CONF_SIGNS:
+        raise ValueError(f"sign_mode must be one of {UNMEASURED_CONF_SIGNS}")
+    if rng.random() < min(prior.unmeasured_conf_prob, 0.20):
+        u_lat = rng.standard_normal(n_tot).astype(np.float32)
+        u_str = float(rng.uniform(0.25, 0.65))
+        if sign_mode == "same":
+            t_signal = t_signal + u_str * u_lat
+            y_base = y_base + u_str * u_lat
+        else:
+            s_t, s_y = np.random.default_rng([int(sign_seed), 0x5151]).choice((-1.0, 1.0), size=2)
+            t_signal = t_signal + (float(s_t) * u_str) * u_lat
+            y_base = y_base + (float(s_y) * u_str) * u_lat
+    return t_signal, y_base
+
+
 class MMAIv23EpisodeStore:
     """Memory-mapped MMAI v23 long-note cache + on-the-fly causal study re-equater."""
 
@@ -2327,8 +2355,15 @@ class MMAIv23EpisodeStore:
         numeric_factor_boost: float = 0.0,
         dgp_mode: str | None = None,
         prior: PriorConfig = PriorConfig(),
+        unmeasured_conf_sign: str = "same",
     ) -> dict[str, Any]:
-        """Sample one long-note MMAI v23 causal study directly onto ``device``."""
+        """Sample one long-note MMAI v23 causal study directly onto ``device``.
+
+        ``unmeasured_conf_sign`` (``"same"`` or ``"independent"``) sets the signs
+        of the optional unmeasured confounder; see :func:`_add_unmeasured_confounder`.
+        """
+        if unmeasured_conf_sign not in UNMEASURED_CONF_SIGNS:
+            raise ValueError(f"unmeasured_conf_sign must be one of {UNMEASURED_CONF_SIGNS}")
         dev = torch.device(device)
         rng = np.random.default_rng(seed)
         n_tot = min(int(n_ctx + n_q), self.num_patients)
@@ -2519,11 +2554,9 @@ class MMAIv23EpisodeStore:
                         ht_part += float(rng.normal(0.0, 0.70)) * _standardize_vec(phi_c[:, ci] * phi_h[:, mi])
 
         # Optional unmeasured confounding (20%)
-        if rng.random() < min(prior.unmeasured_conf_prob, 0.20):
-            u_lat = rng.standard_normal(n_tot).astype(np.float32)
-            u_str = float(rng.uniform(0.25, 0.65))
-            t_signal = t_signal + u_str * u_lat
-            y_base = y_base + u_str * u_lat
+        t_signal, y_base = _add_unmeasured_confounder(
+            t_signal, y_base, rng, prior, n_tot, sign_mode=unmeasured_conf_sign, sign_seed=seed
+        )
 
         t_obs, y_obs, true_prop, true_y0, true_y1, true_ite, scale_mode = _finalize_outcomes(
             t_signal, y_base, ht_part, not is_null_hte, prior, rng
@@ -2658,6 +2691,7 @@ def evaluate_on_v23(
     seed: int = 777_001,
     notes_only_prob: float = 0.55,
     prior: PriorConfig = PriorConfig(),
+    unmeasured_conf_sign: str = "same",
 ) -> dict[str, Any]:
     """Evaluate a ``SparseTabularCausalPFN`` or ``MultimodalTabularPFN`` on ``mmai/v23``."""
     was_training = tabular_head.training
@@ -2702,6 +2736,7 @@ def evaluate_on_v23(
             notes_only_prob=notes_only_prob,
             numeric_factor_boost=numeric_factor_boost,
             prior=prior,
+            unmeasured_conf_sign=unmeasured_conf_sign,
         )
         if use_note_stream and ep.get("note_stream_ctx") is not None:
             ol, pl, sc, _ = tabular_head.forward_notes_only_from_explicit(

@@ -412,3 +412,30 @@ evaluation studies. Each evaluation JSON adds a `harness` block scored by
 cohort's measured-feature list, excluding unmeasured confounders and
 post-treatment columns. See
 [Evaluating the causal foundation models](pfn_evaluation.md).
+
+`option_b train --preset NAME` takes every training setting from
+`oci/longitudinal/option_b_presets.py`. Explicit flags override the preset, and
+the run directory's `train_args.json` records them with the code hashes. A
+run started from a preset resumes only with that preset and the same settings;
+the device and worker counts may change. Two presets are defined:
+
+| Preset | Recipe |
+|---|---|
+| `coadapt_s1200_legacy` | The co-adapt run `artifacts/multimodal_causal_pfn_coadapt`: the default mode of `scripts/train_multimodal_pfn_h200.sh` with the `mmai_v23_option_b_v8_cache` episodes |
+| `coadapt_fixed` | The same recipe and seed with the changes pre-registered in [Part A4](design_notes/pfn_sealed_preregistration.md); run by `scripts/train_coadapt_fixed_h200.sh` |
+
+`coadapt_fixed` changes four settings:
+
+* `--tabular-init-dir artifacts/tabular_causal_pfn_v5_fixed_h200` with
+  `--tabular-init-checkpoint final`: the head starts from `checkpoint.pt`
+  rather than `best_checkpoint.pt`. A format 2 head turns on the exact
+  leave-one-out residuals and the X² mask in the hybrid head too.
+* `--v23-unmeasured-conf-sign independent`: the Stream-A unmeasured confounder
+  enters treatment and outcome with independent signs, drawn from a dedicated
+  random stream, so the rest of each episode is unchanged.
+* `--selection-heldout-root artifacts/heldout_v1` with
+  `--selection-heldout-cohorts 16`: the selection CATE RMSE becomes the
+  equal-weight mean of the Nemotron, Stream-A, and `heldout_bench` validation
+  parts (`oci/longitudinal/heldout_selection.py`). The validation part uses 16
+  cohorts per generator, spread evenly over the context sizes and chosen by a
+  salted hash of the cohort ID.

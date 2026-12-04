@@ -123,6 +123,36 @@ in a methods file (schema `oci_sealed_methods_v1`; `oci/evaluation/sealed_method
               "role": "baseline"}]}
 ```
 
+The foundation models run through two factories in
+`oci/evaluation/sealed_fm_methods.py`. `benchmarks/sealed_methods_run1.json`
+lists the run-1 methods: the baselines, PFN v5 s45k, Option B v8 s1300,
+frozen-head s100, and co-adapt s1200.
+
+| Factory | Method | Features |
+|---|---|---|
+| `oci.evaluation.sealed_fm_methods:tabular_pfn` (`run_dir`, `checkpoint`: `final` = `checkpoint.pt` or `best`, `feature_preset`, `backbone`, `crossfit_folds`, `device`) | `SparseTabularCausalPFN` zero-shot | Option-A text features, preset `sent_256_num_128_tfidf_192` by default: TinyOncBERT sentence-concept MaxSim, note-number concepts, and deduplicated clinical TF-IDF. Longitudinal cohorts add the 220-column structured stream summary; notes-only cohorts add the 16 note-timeline columns instead |
+| `oci.evaluation.sealed_fm_methods:option_b` (`run_dir`, `checkpoint`: `best` by default, `crossfit_folds`, `device`, `backbone`) | A Stage-3 multimodal model | Its checkpoint's own feature preset plus its learned temporal columns, through the hybrid head. Notes-only cohorts use the model's notes-only path, longitudinal cohorts the multimodal path |
+
+Both factories:
+
+* fit every feature (concepts, vocabulary, scaling) on the cohort's context rows
+  only;
+* report the per-arm posterior means and SDs and the propensity for the query
+  rows;
+* add a cross-fitted AIPW ATE interval (5 folds by default, `crossfit_folds: 0`
+  turns it off), which re-conditions the head on context folds and reuses the
+  cohort's label-free features.
+
+TinyOncBERT encodes one patient at a time, and the encodings are cached for the
+current corpus. A patient's encoding therefore depends only on that patient,
+and a cohort's features do not depend on which cohorts were predicted first.
+The identity records the checkpoint SHA-256, the backbone SHA-256, and the
+numerics format (`format_version`), which `run1` requires to be 1. Run these
+methods with `--jobs 1` on a GPU. By default (`deterministic: true`) the
+adapters switch PyTorch to deterministic algorithms with a fixed cuBLAS
+workspace, so repeated runs on the same GPU type and software give identical
+prediction digests.
+
 ```bash
 # Validation (or pilot): predict, freeze, verify, score, and print the report
 python -m oci.evaluation.sealed run --tier validation --run-kind v1 --methods METHODS.json

@@ -75,6 +75,7 @@ from oci.tabular_pfn.model import (
     _robinson_confounder_mod_stats,
     _robinson_epistasis_all_pairs,
     _standardize_context,
+    _x2_valid_columns,
 )
 from oci.tabular_pfn.prior import PriorConfig, sample_tabular_study
 from oci.tabular_pfn.training import evaluate_tabular, load_tabular_run, selection_episode_seeds
@@ -1440,6 +1441,15 @@ class MultimodalTabularPFN(nn.Module):
                 col_mean, col_sd, x2_mean, x2_sd, valid_col = (
                     cl_mu, cl_sd, zl2_mu, zl2_sd, valid_l
                 )
+            # F2 (format 2): no squared channel on columns with at most two distinct context
+            # values, decided on the raw context columns exactly as the tabular head decides it
+            x2_valid = None
+            if cfg.zero_x2_binary:
+                raw_ctx = Z_ctx.detach().float()
+                if p_exp > 0:
+                    raw_ctx = torch.cat([X_exp_ctx.float(), raw_ctx], dim=1)
+                x2_valid = _x2_valid_columns(raw_ctx, valid_col)
+                X2_s = X2_s * x2_valid.float().unsqueeze(0)
 
             X_sat = M_c = xsat_mean = xsat_sd = miss_mean = miss_sd = miss_weight = None
             if v3:
@@ -1632,7 +1642,8 @@ class MultimodalTabularPFN(nn.Module):
             cv_temp = F.softplus(head.log_cv_temp.float()) + 0.1
 
             lam_e = head.log_lam_e.float().exp().clamp(0.05, lam_hi)
-            prop_fit, e_loo = _fit_ard_loo_cv_ridge(A_e, t_f, lam_e, cv_temp)
+            loo_kw = head._loo_kwargs()
+            prop_fit, e_loo = _fit_ard_loo_cv_ridge(A_e, t_f, lam_e, cv_temp, **loo_kw)
             e_loo = e_loo.clamp(0.02, 0.98)
 
             if cfg.decouple_rlearner_propensity:
@@ -1652,7 +1663,7 @@ class MultimodalTabularPFN(nn.Module):
                         [ones, X_nuis * g_er_lin[None, :], X2_nuis * g_er_nl[None, :]], dim=1
                     )
                 lam_er = head.log_lam_er.float().exp().clamp(0.05, lam_hi)
-                r_prop_fit, e_r_loo = _fit_ard_loo_cv_ridge(A_er, t_f, lam_er, cv_temp)
+                r_prop_fit, e_r_loo = _fit_ard_loo_cv_ridge(A_er, t_f, lam_er, cv_temp, **loo_kw)
                 e_r_loo = e_r_loo.clamp(0.02, 0.98)
             else:
                 g_er_lin, g_er_nl = g_e_lin, g_e_nl
@@ -1660,7 +1671,7 @@ class MultimodalTabularPFN(nn.Module):
                 r_prop_fit, e_r_loo = prop_fit, e_loo
 
             lam_m = head.log_lam_m.float().exp().clamp(0.05, lam_hi)
-            out_fit, m_loo = _fit_ard_loo_cv_ridge(A_m, y_f, lam_m, cv_temp)
+            out_fit, m_loo = _fit_ard_loo_cv_ridge(A_m, y_f, lam_m, cv_temp, **loo_kw)
 
             # 5. Round-2 ALL-P Adjusted Robinson Interaction Scan
             t_res = t_f - e_r_loo
@@ -1838,7 +1849,9 @@ class MultimodalTabularPFN(nn.Module):
                 )
             B_ctx = t_res.unsqueeze(-1) * A_tau
             lam_tau = head.log_lam_tau.float().exp().clamp(0.05, lam_hi)
-            cate_fit, _ = _fit_ard_loo_cv_ridge(B_ctx, y_res, lam_tau, cv_temp, intercept_reg=0.05)
+            cate_fit, _ = _fit_ard_loo_cv_ridge(
+                B_ctx, y_res, lam_tau, cv_temp, intercept_reg=0.05, **loo_kw
+            )
 
             # 7. Select top attn_slots columns for residual Two-Way TabPFN
             if v4 and g_ptau is not None and len(g_ptau) > 0:
@@ -1873,6 +1886,7 @@ class MultimodalTabularPFN(nn.Module):
                 x2_mean=x2_mean,
                 x2_sd=x2_sd,
                 valid_col=valid_col,
+                x2_valid=x2_valid,
                 col_embs=h_col2,
                 role_logits=role_logits,
                 nuis_screen_logits=nuis_screen_logits,
@@ -1967,6 +1981,8 @@ class MultimodalTabularPFN(nn.Module):
                 Mq_s = torch.cat([Me_qs, Ml_qs], dim=1)
             else:
                 Xq_s, Xq2_s, Mq_s = Zl_qs, Zl2_qs, Ml_qs
+            if x2_valid is not None:
+                Xq2_s = Xq2_s * x2_valid.float().unsqueeze(0)
 
             Xq_sat = Mq_c = None
             if v3:
@@ -2762,6 +2778,10 @@ def train_option_b(
     v23_notes_only_prob: float = 0.55,
     v23_within_cancer_prob: float = 0.65,
     v23_numeric_factor_boost: float = 0.50,
+    v23_unmeasured_conf_sign: str = "same",
+    tabular_init_checkpoint: str = "best",
+    selection_heldout_root: str | Path | None = None,
+    selection_heldout_cohorts: int = 16,
     option_b_cfg: OptionBConfig = OptionBConfig(),
     feature_cfg: OptionAFeatureConfig = OptionAFeatureConfig(),
     steps: int = 1200,
@@ -2804,7 +2824,22 @@ def train_option_b(
     device: str = "cuda",
     resume: bool = True,
 ) -> dict:
-    """Train Option B (v6/v7) hybrid multimodal CausalPFN with tabular replay, optional v23, & resume."""
+    """Train Option B (v6/v7) hybrid multimodal CausalPFN with tabular replay, optional v23, & resume.
+
+    ``tabular_init_checkpoint`` picks the head's starting weights (``"best"``:
+    ``best_checkpoint.pt`` when present; ``"final"``: ``checkpoint.pt``).
+    ``v23_unmeasured_conf_sign`` sets the Stream-A confounder signs (``"same"`` or
+    ``"independent"``). ``selection_heldout_root`` adds a ``heldout_bench``
+    validation subset (``selection_heldout_cohorts`` per generator,
+    :mod:`oci.longitudinal.heldout_selection`) as a third, equal-weight part of
+    the checkpoint-selection CATE RMSE. A resumed run must keep all three.
+    """
+    from .mmai_v23 import UNMEASURED_CONF_SIGNS
+
+    if tabular_init_checkpoint not in ("best", "final"):
+        raise ValueError("tabular_init_checkpoint must be 'best' or 'final'")
+    if v23_unmeasured_conf_sign not in UNMEASURED_CONF_SIGNS:
+        raise ValueError(f"v23_unmeasured_conf_sign must be one of {UNMEASURED_CONF_SIGNS}")
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     dev = torch.device(device)
@@ -2816,7 +2851,11 @@ def train_option_b(
         option_b_cfg = replace(option_b_cfg, always_screen_learned_cols=False)
 
     # Load Tabular init (always needed for initial weights and/or anchor snapshot!)
-    tab_init_model, tab_init_saved = load_tabular_run(tabular_init_dir, device="cpu", prefer_best=True)
+    if tabular_init_checkpoint == "final" and not (Path(tabular_init_dir) / "checkpoint.pt").is_file():
+        raise FileNotFoundError(Path(tabular_init_dir) / "checkpoint.pt")
+    tab_init_model, tab_init_saved = load_tabular_run(
+        tabular_init_dir, device="cpu", prefer_best=tabular_init_checkpoint == "best"
+    )
     prior_dict = dict(tab_init_saved.get("prior") or asdict(PriorConfig()))
     prior_dict["design_split"] = "train"  # strictly enforce train-only designs during training!
     prior = PriorConfig(**prior_dict)
@@ -2831,6 +2870,7 @@ def train_option_b(
     init_info: dict = {
         "tabular_init_dir": str(tabular_init_dir),
         "tabular_init_step": int(tab_init_saved.get("step", -1)),
+        "tabular_init_checkpoint": tabular_init_checkpoint,
         "structured_init": None,
     }
 
@@ -2841,6 +2881,18 @@ def train_option_b(
         start_step = int(saved["step"])
         prior = PriorConfig(**{**saved["prior"], "design_split": "train"})
         settings = dict(saved.get("settings") or {})
+        resumed = {
+            "v23_unmeasured_conf_sign": settings.get("v23_unmeasured_conf_sign", "same"),
+            "tabular_init_checkpoint": settings.get("init_info", {}).get("tabular_init_checkpoint", "best"),
+            "selection_heldout_cohorts": (settings.get("selection_heldout") or {}).get("cohorts_per_generator"),
+        }
+        given = {
+            "v23_unmeasured_conf_sign": v23_unmeasured_conf_sign,
+            "tabular_init_checkpoint": tabular_init_checkpoint,
+            "selection_heldout_cohorts": int(selection_heldout_cohorts) if selection_heldout_root else None,
+        }
+        if resumed != given:
+            raise ValueError(f"resume settings differ from {ckpt_path} (saved {resumed}, given {given})")
         best_eval_cate = float(settings.get("best_eval_cate_rmse", float("inf")))
         saved_opt_state = saved.get("optimizer")
         saved_sched_state = saved.get("scheduler")
@@ -2913,6 +2965,8 @@ def train_option_b(
             "screen_learned_during_warmup_only": bool(screen_learned_during_warmup_only),
             "tabular_freeze_steps": 0 if option_b_cfg.freeze_tabular_head else int(max(0, tabular_freeze_steps)),
             "detach_head_on_notes_only": bool(detach_head_on_notes_only),
+            "v23_unmeasured_conf_sign": v23_unmeasured_conf_sign,
+            "selection_heldout": None,
             "best_eval_cate_rmse": best_eval_cate,
         }
         if bank is not None:
@@ -2967,6 +3021,24 @@ def train_option_b(
                 file=sys.stderr,
                 flush=True,
             )
+
+    selection_set = None
+    if selection_heldout_root is not None:
+        from .heldout_selection import HeldoutSelectionSet
+
+        selection_set = HeldoutSelectionSet(
+            selection_heldout_root, model, cohorts_per_generator=int(selection_heldout_cohorts)
+        )
+        saved_selection = settings.get("selection_heldout")
+        if saved_selection is not None and saved_selection != selection_set.identity:
+            raise ValueError(f"the heldout_bench selection subset differs from the one recorded in {ckpt_path}")
+        settings["selection_heldout"] = selection_set.identity
+        print(
+            f"[option_b] Checkpoint selection adds {len(selection_set.cohorts)} heldout_bench "
+            f"validation cohorts ({selection_heldout_cohorts} per generator)",
+            file=sys.stderr,
+            flush=True,
+        )
 
     head_frozen = bool(model.option_b_cfg.freeze_tabular_head)
     effective_freeze_steps = 0 if head_frozen else max(0, int(tabular_freeze_steps))
@@ -3120,15 +3192,23 @@ def train_option_b(
                 seed=_v23_selection_seed(),
                 notes_only_prob=v23_notes_only_prob,
                 prior=prior,
+                unmeasured_conf_sign=v23_unmeasured_conf_sign,
             )
             _release_host_memory()
+        heldout_ev = selection_set.evaluate(model) if selection_set is not None else None
         if dev.type == "cuda":
             torch.cuda.empty_cache()
-        sel_cate = (
-            0.5 * (float(long_ev["cate_rmse"]) + float(v23_ev["cate_rmse"]))
-            if v23_ev is not None
-            else float(long_ev["cate_rmse"])
-        )
+        if heldout_ev is not None:
+            parts = [float(long_ev["cate_rmse"]), float(heldout_ev["cate_rmse"])]
+            if v23_ev is not None:
+                parts.append(float(v23_ev["cate_rmse"]))
+            sel_cate = sum(parts) / len(parts)
+        else:
+            sel_cate = (
+                0.5 * (float(long_ev["cate_rmse"]) + float(v23_ev["cate_rmse"]))
+                if v23_ev is not None
+                else float(long_ev["cate_rmse"])
+            )
         ev_rec = {
             "step": cur_step,
             "event": "eval",
@@ -3150,6 +3230,8 @@ def train_option_b(
             "v23_ate_rmse": v23_ev["ate_rmse"] if v23_ev else None,
             "selection_cate_rmse": sel_cate,
         }
+        if heldout_ev is not None:
+            ev_rec.update({f"heldout_{k}": v for k, v in heldout_ev.items()})
         with metrics_path.open("a", encoding="utf-8") as mf:
             mf.write(json.dumps(ev_rec) + "\n")
         v23_str = (
@@ -3159,6 +3241,8 @@ def train_option_b(
             if v23_ev is not None
             else ""
         )
+        if heldout_ev is not None:
+            v23_str += f" | heldout_cate={heldout_ev['cate_rmse']:.4f}"
         print(
             f"[option_b eval step={cur_step}] "
             f"long_cate={ev_rec['eval_cate_rmse']:.4f} "
@@ -3345,6 +3429,7 @@ def train_option_b(
                         notes_only_prob=v23_notes_only_prob,
                         numeric_factor_boost=v23_numeric_factor_boost,
                         prior=prior,
+                        unmeasured_conf_sign=v23_unmeasured_conf_sign,
                     )
                     oracle = torch.stack([ep["true_y0_q"], ep["true_y1_q"]], dim=1)
                     ep_meta = ep["meta"]
@@ -3611,7 +3696,9 @@ def train_option_b(
 # ==============================================================================
 # 9. CLI ENTRYPOINT (python -m oci.longitudinal.option_b train|evaluate)
 # ==============================================================================
-def _build_parser() -> argparse.ArgumentParser:
+def _build_parser(train_defaults: dict | None = None) -> argparse.ArgumentParser:
+    from .option_b_presets import PRESETS
+
     parser = argparse.ArgumentParser(
         description="Option B hybrid warm-started multimodal CausalPFN trainer & evaluator"
     )
@@ -3619,8 +3706,21 @@ def _build_parser() -> argparse.ArgumentParser:
 
     tr = sub.add_parser("train", help="Train or resume Option B hybrid multimodal model")
     tr.add_argument("--run-dir", required=True, type=Path)
-    tr.add_argument("--tabular-init-dir", required=True, type=Path)
-    tr.add_argument("--backbone-path", required=True, type=Path)
+    tr.add_argument(
+        "--preset",
+        choices=sorted(PRESETS),
+        default=None,
+        help="Named recipe (oci/longitudinal/option_b_presets.py) supplying every training "
+        "setting; explicit flags override it and are recorded in RUN_DIR/train_args.json.",
+    )
+    tr.add_argument("--tabular-init-dir", default=None, type=Path, help="Required without --preset.")
+    tr.add_argument(
+        "--tabular-init-checkpoint",
+        choices=("best", "final"),
+        default="best",
+        help="Head start: best_checkpoint.pt when present (best) or checkpoint.pt (final).",
+    )
+    tr.add_argument("--backbone-path", default=None, type=Path, help="Required without --preset.")
     tr.add_argument("--structured-init-dir", default=None, type=Path)
     tr.add_argument("--design-bank", default=str(DEFAULT_BANK))
     tr.add_argument("--paraphrase-bank", default=None)
@@ -3636,6 +3736,19 @@ def _build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--v23-notes-only-prob", type=float, default=0.55)
     tr.add_argument("--v23-within-cancer-prob", type=float, default=0.65)
     tr.add_argument("--v23-numeric-factor-boost", type=float, default=0.50)
+    tr.add_argument(
+        "--v23-unmeasured-conf-sign",
+        choices=("same", "independent"),
+        default="same",
+        help="Signs of the Stream-A unmeasured confounder on treatment and outcome.",
+    )
+    tr.add_argument(
+        "--selection-heldout-root",
+        default=None,
+        type=Path,
+        help="heldout_bench input root whose validation arm supplies a checkpoint-selection subset.",
+    )
+    tr.add_argument("--selection-heldout-cohorts", type=int, default=16, help="Selection cohorts per generator.")
     tr.add_argument("--learned-temporal-dim", type=int, default=24)
     tr.add_argument("--event-width", type=int, default=128)
     tr.add_argument("--event-layers", type=int, default=2)
@@ -3708,6 +3821,8 @@ def _build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--max-inflight", type=int, default=None)
     tr.add_argument("--device", default="cuda")
     tr.add_argument("--no-resume", action="store_true")
+    if train_defaults:
+        tr.set_defaults(**train_defaults)
 
     ev = sub.add_parser("evaluate", help="Evaluate trained Option B model on held-out studies")
     ev.add_argument("--run-dir", required=True, type=Path)
@@ -3733,9 +3848,123 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+TRAIN_ARGS_FILE = "train_args.json"
+
+
+def _requested_preset(argv: list[str]) -> str | None:
+    if not argv or argv[0] != "train":
+        return None
+    name = None
+    for i, arg in enumerate(argv):
+        if arg == "--preset" and i + 1 < len(argv):
+            name = argv[i + 1]
+        elif arg.startswith("--preset="):
+            name = arg.split("=", 1)[1]
+    return name
+
+
+def parse_train_args(argv: list[str]) -> tuple[argparse.Namespace, str | None]:
+    """Parse ``argv``; with ``train --preset NAME`` the preset supplies the defaults.
+
+    Preset paths are taken relative to the repository root. ``train`` without a
+    preset needs ``--tabular-init-dir`` and ``--backbone-path``.
+    """
+
+    from .option_b_presets import PATH_KEYS, PRESETS, get_preset
+
+    name = _requested_preset(argv)
+    defaults = None
+    if name in PRESETS:
+        defaults = dict(get_preset(name)["train"])
+        for key in PATH_KEYS:
+            if defaults.get(key) is not None:
+                defaults[key] = str(REPO_ROOT / defaults[key])
+    parser = _build_parser(defaults)
+    args = parser.parse_args(argv)
+    if args.cmd == "train" and (args.tabular_init_dir is None or args.backbone_path is None):
+        parser.error("train needs --tabular-init-dir and --backbone-path (or --preset)")
+    return args, (name if args.cmd == "train" else None)
+
+
+def _train_settings(args: argparse.Namespace) -> dict:
+    from .option_b_presets import MACHINE_KEYS
+
+    return {
+        k: (str(v) if isinstance(v, Path) else v)
+        for k, v in sorted(vars(args).items())
+        if k not in MACHINE_KEYS and k != "cmd"
+    }
+
+
+def _code_provenance() -> dict:
+    """SHA-256 of the Stage-3 training sources and, when available, the git state."""
+
+    import hashlib
+    import subprocess
+
+    files = sorted(
+        [*(REPO_ROOT / "oci" / "longitudinal").glob("*.py"), *(REPO_ROOT / "oci" / "tabular_pfn").glob("*.py")]
+        + [REPO_ROOT / "oci" / "evaluation" / f"{m}.py" for m in ("sealed_fm_methods", "heldout_data", "cate_metrics", "tiers")]
+    )
+    digest = hashlib.sha256()
+    for path in files:
+        digest.update(str(path.relative_to(REPO_ROOT)).encode() + b"\0" + path.read_bytes() + b"\0")
+    out = {"sources_sha256": digest.hexdigest()}
+    try:
+        def git(*cmd):
+            return subprocess.run(
+                ["git", *cmd], cwd=REPO_ROOT, capture_output=True, text=True, check=True
+            ).stdout.strip()
+
+        out["git_commit"] = git("rev-parse", "HEAD")
+        out["git_sources_dirty"] = bool(git("status", "--porcelain", "--", *(str(f.relative_to(REPO_ROOT)) for f in files)))
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    return out
+
+
+def _record_or_check_train_args(args: argparse.Namespace, preset: str | None) -> None:
+    """Write ``RUN_DIR/train_args.json`` for a new run; on resume, check it.
+
+    A run started from a preset resumes only with that preset and the same
+    training settings (machine settings may change).
+    """
+
+    from .option_b_presets import get_preset, preset_sha256
+
+    path = args.run_dir / TRAIN_ARGS_FILE
+    resuming = (not args.no_resume) and (args.run_dir / "checkpoint.pt").is_file()
+    settings = _train_settings(args)
+    if resuming:
+        saved = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        if saved.get("preset") != preset and (saved or preset is not None):
+            raise SystemExit(f"{path} records preset {saved.get('preset')!r}; resume was given {preset!r}")
+        if preset is not None:
+            changed = {k: (saved["args"].get(k), v) for k, v in settings.items() if saved["args"].get(k) != v}
+            if changed:
+                raise SystemExit(f"resume settings differ from {path} (saved, given): {changed}")
+        return
+    record = {
+        "preset": preset,
+        "args": settings,
+        "machine": {"device": args.device, "num_workers": args.num_workers, "max_inflight": args.max_inflight},
+        "code": _code_provenance(),
+    }
+    if preset is not None:
+        base = _train_settings(parse_train_args(["train", "--run-dir", str(args.run_dir), "--preset", preset])[0])
+        record["preset_sha256"] = preset_sha256(get_preset(preset))
+        record["differences_from_preset"] = {
+            k: {"preset": base[k], "used": v} for k, v in settings.items() if base[k] != v
+        }
+    args.run_dir.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+
+
 def main(argv: list[str] | None = None) -> None:
-    args = _build_parser().parse_args(argv)
+    args, preset = parse_train_args(list(sys.argv[1:] if argv is None else argv))
     if args.cmd == "train":
+        _record_or_check_train_args(args, preset)
         opt_b_cfg = OptionBConfig(
             learned_temporal_dim=args.learned_temporal_dim,
             event_width=args.event_width,
@@ -3776,6 +4005,10 @@ def main(argv: list[str] | None = None) -> None:
             v23_notes_only_prob=args.v23_notes_only_prob,
             v23_within_cancer_prob=args.v23_within_cancer_prob,
             v23_numeric_factor_boost=args.v23_numeric_factor_boost,
+            v23_unmeasured_conf_sign=args.v23_unmeasured_conf_sign,
+            tabular_init_checkpoint=args.tabular_init_checkpoint,
+            selection_heldout_root=args.selection_heldout_root,
+            selection_heldout_cohorts=args.selection_heldout_cohorts,
             option_b_cfg=opt_b_cfg,
             feature_cfg=feat_cfg,
             steps=args.steps,

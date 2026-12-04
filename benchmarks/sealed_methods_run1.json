@@ -1,0 +1,39 @@
+{
+  "schema_version": "oci_sealed_methods_v1",
+  "primary_comparator": "causal_forest",
+  "methods": [
+    {
+      "name": "baselines",
+      "kind": "baselines",
+      "spec": "benchmarks/baseline_hparams.json",
+      "featurizer": {"kind": "python", "factory": "oci.evaluation.sealed_featurizers:text_stream"},
+      "role": "baseline"
+    },
+    {
+      "name": "pfn_v5_s45k",
+      "kind": "python",
+      "factory": "oci.evaluation.sealed_fm_methods:tabular_pfn",
+      "kwargs": {"run_dir": "artifacts/tabular_causal_pfn_v5_h200", "checkpoint": "final"},
+      "lineage": "tabular_pfn"
+    },
+    {
+      "name": "option_b_v8_s1300",
+      "kind": "python",
+      "factory": "oci.evaluation.sealed_fm_methods:option_b",
+      "kwargs": {"run_dir": "artifacts/longitudinal_option_b_v8", "checkpoint": "best"}
+    },
+    {
+      "name": "frozen_head_s100",
+      "kind": "python",
+      "factory": "oci.evaluation.sealed_fm_methods:option_b",
+      "kwargs": {"run_dir": "artifacts/multimodal_causal_pfn", "checkpoint": "best"}
+    },
+    {
+      "name": "coadapt_s1200",
+      "kind": "python",
+      "factory": "oci.evaluation.sealed_fm_methods:option_b",
+      "kwargs": {"run_dir": "artifacts/multimodal_causal_pfn_coadapt", "checkpoint": "best"},
+      "lineage": "coadapt"
+    }
+  ]
+}

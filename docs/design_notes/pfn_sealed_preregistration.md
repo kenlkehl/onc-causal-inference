@@ -28,10 +28,11 @@ the deviation log at the end, with the date and the reason.
 
 Both runs score the same classical baselines with the same frozen settings.
 Re-predicting the `run1` checkpoints in `run2` checks that the legacy code paths
-and the baselines are unchanged. Identical prediction hashes are expected on
-the same hardware. GPU kernels that are not deterministic (atomic `index_add_`
-in the per-cohort k-means, bf16 attention) can produce small differences. Such
-differences are reported, not hidden.
+and the baselines are unchanged. The foundation-model adapters run PyTorch's
+deterministic algorithms with a fixed cuBLAS workspace, so identical prediction
+hashes are expected on the same GPU type and software. A different GPU or
+library version can change low-order bits; any difference is reported, not
+hidden.
 
 ### A2. Fixes to `SparseTabularCausalPFN`
 
@@ -108,36 +109,71 @@ Its weights equal those of `best_checkpoint.pt` (also step 45,000).
 
 ### A4. Retrain `coadapt_fixed` (Stage-3 co-adaptation)
 
-These changes are planned and not yet implemented. Their code, the
-`oci/longitudinal/option_b_presets.py` entry, and the resolved recipe are added
-to this section before `coadapt_fixed` training starts and before the test arms
-are generated. The deviation log records the amendment.
+This section was amended on 2026-12-04, before `coadapt_fixed` training and
+before any validation or test cohort existed (deviation log). The recipe is the
+preset `coadapt_fixed` in `oci/longitudinal/option_b_presets.py`, run by
+`scripts/train_coadapt_fixed_h200.sh`. Training starts after `v5_fixed`
+finishes and after the `heldout_bench` validation arm is generated and
+finalized.
 
-* **Head fixes:** F1 and F2 in Option B's hybrid head, which has its own copy of
-  the tabular solver. The copy calls `_fit_ard_loo_cv_ridge` and builds the X²
-  channel in `oci/longitudinal/option_b.py`. A v5 equivalence test runs the
-  copy with binary columns under the legacy and the fixed settings.
-* **F3, Stream-A unmeasured confounder signs** (`unmeasured_conf_sign`:
-  `"same"` (legacy) | `"independent"`).
+* **Head fixes (F1, F2 in the hybrid head).** Option B's hybrid head has its
+  own copy of the tabular solver (`_condition_and_query_hybrid` in
+  `oci/longitudinal/option_b.py`). It takes both fixes from the head's
+  configuration, so a format 2 head turns them on:
+  * every `_fit_ard_loo_cv_ridge` call passes the head's leave-one-out mode;
+  * the X² mask is computed on the raw context columns, explicit and learned,
+    exactly as the tabular head computes it, and applied on the context and
+    query sides.
 
-  The Stream-A episode generator in `oci/longitudinal/mmai_v23.py` adds an
-  unmeasured confounder with the same sign to treatment and outcome, so the
-  confounding bias always has one sign. The fixed setting draws each sign
-  independently from a dedicated random stream, so legacy episodes stay
-  unchanged.
-* **Recipe:** the co-adapt recipe of `scripts/train_multimodal_pfn_h200.sh`
-  (`--tabular-freeze-steps 250 --detach-head-on-notes-only`, tabular learning
-  rate 2e-5, anchor 2e-4), starting from the `v5_fixed` final checkpoint.
+  `tests/test_option_b_fixes.py` checks that the copy equals
+  `SparseTabularCausalPFN` on the concatenated columns. The check covers the v4
+  and v5 solvers, the legacy and the fixed settings, and inputs with binary and
+  two-valued columns. Legacy checkpoints give unchanged predictions.
+* **F3, Stream-A unmeasured confounder signs** (`--v23-unmeasured-conf-sign`:
+  `same` (legacy) | `independent`).
+
+  `_add_unmeasured_confounder` in `oci/longitudinal/mmai_v23.py` adds the
+  optional confounder, in at most 20% of episodes. The fixed setting draws each
+  sign from a dedicated stream seeded by `[episode seed, 0x5151]`, consumes the
+  episode's own random stream exactly as before, and so leaves every other part
+  of the episode unchanged. The setting applies to training and selection
+  episodes.
+* **Recipe.** The preset `coadapt_s1200_legacy` reproduces the co-adapt run
+  (`artifacts/multimodal_causal_pfn_coadapt`). Tests check it against the
+  launcher's command and the checkpoint's saved settings. The legacy recipe:
+  * two-phase co-adaptation: head frozen for 250 steps, then tabular learning
+    rate 2e-5 with L2-SP anchor 2e-4, and `--detach-head-on-notes-only`;
+  * 1,500 steps at seed 42;
+  * Stream-A episodes from `artifacts/mmai_v23_option_b_v8_cache`.
+
+  `coadapt_fixed` differs from it in exactly four settings:
+
+  | Setting | `coadapt_s1200_legacy` | `coadapt_fixed` |
+  |---|---|---|
+  | `tabular_init_dir` | `artifacts/tabular_causal_pfn_v5_h200` | `artifacts/tabular_causal_pfn_v5_fixed_h200` |
+  | `tabular_init_checkpoint` | `best` (step 45,000) | `final` (`checkpoint.pt`, step 45,000) |
+  | `v23_unmeasured_conf_sign` | `same` | `independent` |
+  | `selection_heldout_root` | none | `artifacts/heldout_v1` (16 cohorts per generator) |
+
   The flags added in commit 704e742 (`--freeze-cate-gates`,
   `--screen-learned-during-warmup-only`) stay off; they were derived from a
   development cohort.
-* **Checkpoint selection:** the dual evaluation uses only the registry's
-  `selection` tier, as an equal-weight composite of three parts:
-  * a `heldout_bench` validation subset of 16 cohorts per generator;
-  * Nemotron `held_out_selection` designs;
-  * Stream-A episodes with registry seeds.
-* **Retired:** Option B v8 and frozen-head are not retrained; they appear in
-  `run1` and as re-predictions in `run2` only.
+* **Checkpoint selection.** Every 100 steps, the selection CATE RMSE is the
+  equal-weight mean of three parts, and `best_checkpoint.pt` (the evaluated
+  model) is the step with the lowest value:
+  * Nemotron `held_out_selection` designs with the registry's `selection` seeds;
+  * Stream-A validation-split episodes with the registry's `selection` seeds;
+  * a `heldout_bench` validation subset (`oci/longitudinal/heldout_selection.py`).
+    It holds 16 cohorts per generator, 4 per context size. Within each
+    (generator, size) cell, cohorts are ranked by the SHA-256 of
+    `oci_stage3_checkpoint_selection_v1:` and the cohort ID. The subset's
+    cohort IDs and input and oracle hashes are recorded in the checkpoint
+    settings.
+
+  Validation-tier results for `coadapt_fixed` are reported both on all
+  validation cohorts and on the cohorts outside the selection subset.
+* **Retired.** Option B v8 and frozen-head are not retrained. They appear in
+  `run1` and, as re-predictions, in `run2` only.
 
 ## Deviation log
 
@@ -145,3 +181,4 @@ are generated. The deviation log records the amendment.
 |---|---|---|
 | 2026-12-03 | Part A and the F1/F2 code changes were fixed before Part B, and the `v5_fixed` retrain starts before sealed run 1. The plan had the fixes after run 1 | At the user's request, to overlap the ~54 h retrain with validation and test generation. When the fix list and recipe were fixed, no validation or test cohort existed, so neither could have informed them. The legacy defaults reproduce the pre-fix outputs bit for bit (golden-fixture test), and `run1` refuses format 2 models |
 | 2026-12-03 | The training monitor's episode seeds come from the tier registry (`selection`), not v5's `seed + 500_001` | This removes the overlap between monitoring and final-evaluation seeds. The monitor neither changes training nor chooses the evaluated checkpoint |
+| 2026-12-04 | Part A4 was amended with the implemented fixes, the `coadapt_fixed` preset, and the selection-subset rule (it had said it would be, before training). A1 now states that the foundation-model adapters run deterministic GPU kernels | No validation or test cohort existed when A4 was fixed. Repeat runs of the adapters on the pilot gave identical prediction digests under deterministic kernels; the pilot predictions were not scored |

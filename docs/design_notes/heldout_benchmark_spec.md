@@ -278,6 +278,9 @@ later outpatient visits, and the last visit, plus the same reports. Facts:
   disease feature;
 * `distractor` and `carried`: unrelated history and normal findings, and
   restated history in copy-forward notes (never checked; never labs or ECOG).
+  Distractors avoid the checked topics (living situation and social support,
+  mobility, falls, memory, continence, weight, help with daily activities), so
+  they cannot be read as a statement about a frailty deficit.
 
 Style cards vary abbreviation density (minimal, moderate, heavy), format
 (headings, narrative, bullets), length (120–420 words), and copy-forward.
@@ -288,10 +291,25 @@ body; notes are in chronological order and joined by `\n\n<new_note>\n\n` into
 
 **Prompts** (`prompts.py`) ask for one note body at a time from the fact list
 and style card. They never mention treatment, plans, arms, outcomes, the
-comparison's drug or brand names, or derived-index names; the fixed system
-prompt states the rules in generic words (including plain EHR text without
-Markdown and a finished note without placeholders), and a test checks every
-prompt against the QC forbidden patterns.
+comparison's drug or brand names, or derived-index names, and a test checks
+every prompt against the QC forbidden patterns. The fixed system prompt states
+the rules in generic words:
+
+* write only the note body, as plain EHR text without Markdown, finished and
+  without placeholders;
+* include every listed fact, keep its numbers and units, and state listed
+  absences as absent;
+* say nothing about weight change, falls, memory or thinking, continence,
+  walking, help with daily activities, or living situation and social support
+  unless the note lists it;
+* write a laboratory value or performance status score only where the note's
+  facts list it;
+* mention no cancer treatment, planned therapy, research study, or expected
+  course;
+* attach no risk or outcome meaning to a finding, and name tests by what they
+  measure (a pathology or imaging report's clinical history gives only the
+  diagnosis);
+* calculate no derived scores, and write no calendar dates.
 
 **Rendering** (`render.py`) is single-stage. A note failing QC gets up to
 three repair prompts listing its problems; a patient with a note that still
@@ -326,7 +344,11 @@ top-p 0.95, the seed, and at most 900 output tokens.)
   it, judged by the negation check above (for example a review of systems
   denying weight loss for a patient whose weight-loss deficit is present).
   Unnegated mentions of absent findings are not checked; they are mostly
-  return precautions and counselling.
+  return precautions and counselling. The repair prompt for a contradiction
+  states that the patient has the finding and asks for every statement that
+  denies or contradicts it to be removed. Living with a named family member,
+  or good, strong, or adequate support, counts as the absence of limited social
+  support.
 * Latest-value ordering: every note carrying a superseded value is dated
   before the note carrying the latest value.
 * Forbidden content: derived-index names (creatinine clearance, CrCl, GFR,
@@ -414,6 +436,20 @@ the projected token use and cost go to the investigator for approval before
 generation. If the budget needs shrinking, the frozen order is:
 validation corpora 8 → 6; patients per corpus 1,100 → 900; test corpora
 12 → 10. Floors: 10 corpora per test arm, 900 patients per corpus.
+
+**Pilot outcome.** Three pilot rounds changed only the prompts, the QC
+patterns, and the distractor list, judged by QC alone. The third round, with
+the prompts and QC described here, gave the following:
+
+* 251 patients rendered and 250 kept (one drop, on an age fact);
+* 1,237 notes from 1,318 requests, with 79 notes repaired and no truncations;
+* first-attempt fact pass rates of 0.991–0.996 per corpus;
+* 810–940 completion tokens per note;
+* 2,900–4,000 patients per hour with 32 concurrent patients.
+
+The most common repair reasons were plan or prognosis wording, missed
+comorbidity facts, missed limited-support facts, and weight-loss denials. The
+first round had dropped 15 of 293 patients.
 
 ## 11. Metrics
 
