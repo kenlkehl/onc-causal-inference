@@ -39,8 +39,9 @@ SECONDARY_CELLS = ("secondary_mnar", "secondary_latent", "secondary_positivity")
 REGIMES = ("benefit", "harm", "crossover", "null")
 
 QUERY_SIZE = 200
-POOL_SIZE = 800
-CONTEXT_SIZES = (100, 200, 400, 800)
+POOL_SIZE = 5000
+CONTEXT_SIZES = (100, 200, 400, 800, 2000, 5000)
+BLOCK_SIZE = 1100
 
 
 @dataclass(frozen=True)
@@ -48,7 +49,7 @@ class ArmConfig:
     arm: str
     contexts: tuple[str, ...]
     corpora_per_context: int
-    patients_per_corpus: int
+    block_size: int
     query_size: int = QUERY_SIZE
     pool_size: int = POOL_SIZE
     context_sizes: tuple[int, ...] = CONTEXT_SIZES
@@ -72,9 +73,9 @@ class ArmConfig:
 ARMS: dict[str, ArmConfig] = {
     "pilot": ArmConfig("pilot", ("cll",), 2, 60, query_size=20, pool_size=40,
                        context_sizes=(20, 40)),
-    "validation": ArmConfig("validation", VALIDATION_CONTEXTS, 2, 1100),
-    "test_iid": ArmConfig("test_iid", VALIDATION_CONTEXTS, 3, 1100),
-    "test_shift": ArmConfig("test_shift", SHIFT_CONTEXTS, 3, 1100),
+    "validation": ArmConfig("validation", VALIDATION_CONTEXTS, 2, BLOCK_SIZE),
+    "test_iid": ArmConfig("test_iid", VALIDATION_CONTEXTS, 3, BLOCK_SIZE),
+    "test_shift": ArmConfig("test_shift", SHIFT_CONTEXTS, 3, BLOCK_SIZE),
 }
 
 

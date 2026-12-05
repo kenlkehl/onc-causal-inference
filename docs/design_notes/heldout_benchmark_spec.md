@@ -102,8 +102,9 @@ gateway.
 
 ## 3. World model (raw units)
 
-Each corpus belongs to one context. Patients are simulated in blocks of about
-1,100 (`registry.ARMS`); at least 1,000 must pass QC. Covariates come from
+Each corpus belongs to one context. Patients are simulated in blocks of 1,100
+(`registry.BLOCK_SIZE`), block after block until 5,200 pass QC (at most 8
+blocks; usually 5, about 5,500 patients). Covariates come from
 three latent factors per patient: frailty `F`, disease burden `B` (correlation
 0.3 with `F`), and renal reserve `R`, each `N(0, 1)`, plus context-specific
 draws (`world.py`). Every value is rounded to its written precision when it is
@@ -359,22 +360,23 @@ top-p 0.95, the seed, and at most 900 output tokens.)
   numbers), and the context's drug and brand names.
 
 Thresholds: every retained patient passes every check of every note (forbidden
-content = 0); patient drops ≤ 10% per corpus (if more patients are dropped
-than the corpus can spare, the next block of the same seed stream tops it up,
-up to three blocks). Corpus summaries record the first-attempt fact pass rate,
+content = 0); patient drops ≤ 10% per corpus (dropped patients are replaced
+by the next block of the same seed stream, within the 8-block limit). Corpus
+summaries record the first-attempt fact pass rate,
 repairs (with their reasons), drops, and truncations; test arms report counts
 only.
 
 ## 7. Cohorts and splits
 
-Per corpus, a seeded subset of 1,000 QC-passing patients is split by a seeded
-permutation into 200 fixed **query** patients and an 800-patient **context
+Per corpus, a seeded subset of 5,200 QC-passing patients is split by a seeded
+permutation into 200 fixed **query** patients and a 5,000-patient **context
 pool**. For each draw, a fresh permutation `π` of the pool gives the contexts
-`N = 100: π[0:100]`, `N = 200: π[100:300]`, `N = 400: π[300:700]`, and
-`N = 800`: the whole pool (redrawn until every context has both treatment
-arms). The three smaller contexts are disjoint. A cohort is (corpus, draw, N);
-each arm and generator therefore has `corpora × draws × 4` cohorts, and the
-corpus is the bootstrap cluster.
+`N = 100: π[0:100]`, `N = 200: π[100:300]`, `N = 400: π[300:700]`,
+`N = 800: π[700:1500]`, `N = 2,000: π[1500:3500]`, and `N = 5,000`: the whole
+pool (redrawn until every context has both treatment arms). The five smaller
+contexts are disjoint. A cohort is (corpus, draw, N); each arm and generator
+therefore has `corpora × draws × 6` cohorts, and the corpus is the bootstrap
+cluster.
 
 ## 8. Export (`export.py`; consumed by `oci/evaluation/heldout_data.py`)
 
@@ -431,11 +433,13 @@ per hour, first-attempt fact pass rate, repairs and their reasons,
 truncations, and drops. A fallback writer (an allowed family) is used only if
 Haiku misses the drop threshold (more than 10% of patients dropped) or its
 throughput or cost cannot fit the approved budget; that decision uses QC,
-throughput, and cost, never a model score. At full size (about 420,000 notes)
-the projected token use and cost go to the investigator for approval before
-generation. If the budget needs shrinking, the frozen order is:
-validation corpora 8 → 6; patients per corpus 1,100 → 900; test corpora
-12 → 10. Floors: 10 corpora per test arm, 900 patients per corpus.
+throughput, and cost, never a model score. At full size (about 350,000
+patients and 1.9 million notes over the three arms) the projected token use
+and cost go to the investigator for approval before generation. If the budget
+needs shrinking, the frozen order is: drop the 5,000-patient context (a
+2,000-patient pool and 2,200 patients per corpus); validation corpora 8 → 6;
+test corpora 12 → 10. Floors: 10 corpora per test arm and the 2,000-patient
+context.
 
 **Pilot outcome.** Three pilot rounds changed only the prompts, the QC
 patterns, and the distractor list, judged by QC alone. The third round, with

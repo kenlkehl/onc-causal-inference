@@ -10,7 +10,9 @@ Primary endpoints, per arm (each Holm-adjusted within its arm's family):
 * **P2**: paired per-cohort CATE RMSE of each model minus the primary comparator
   (``primary_comparator`` in the methods file);
 * **P3** (only when unsealing): paired CATE RMSE and ``het_skill`` of each
-  run-2 model minus the run-1 model of the same ``lineage``.
+  run-2 model minus the run-1 model of the same ``lineage``;
+* **P4**: paired per-cohort CATE RMSE of each model minus the zero reference
+  (a prediction of no effect for every patient).
 
 Methods-file entries carry ``role`` (``model`` or ``baseline``; baseline suites
 default to ``baseline``). A model's predictions are labelled with its entry
@@ -25,6 +27,7 @@ from typing import Any
 from oci.evaluation.cate_metrics import (
     PRIMARY_METRICS,
     REFERENCE_METHODS,
+    ZERO_REFERENCE,
     aggregate,
     holm_adjust,
     paired_difference,
@@ -64,7 +67,7 @@ def primary_endpoints(
     n_boot: int = 2000,
     label_prefix: str = "",
 ) -> dict[str, dict[str, Any]]:
-    """P1 and P2 per arm for every model (unadjusted p-values; Holm is applied by the caller)."""
+    """P1, P2, and P4 per arm for every model (unadjusted p-values; Holm is applied by the caller)."""
 
     comparator = methods_spec.get("primary_comparator")
     models = model_labels(methods_spec)
@@ -82,6 +85,9 @@ def primary_endpoints(
                 tests[f"P2:{label_prefix}{model}"] = paired_difference(
                     rows, model, comparator, "cate_rmse", n_boot=n_boot
                 )
+            tests[f"P4:{label_prefix}{model}"] = paired_difference(
+                rows, model, ZERO_REFERENCE, "cate_rmse", n_boot=n_boot
+            )
         out[arm] = tests
     return out
 
@@ -128,7 +134,8 @@ def _endpoint_table(tests: Mapping[str, Mapping[str, Any]]) -> str:
 def markdown_run(summary: Mapping[str, Any], *, title: str) -> str:
     lines = [f"# {title}", ""]
     if summary.get("comparator"):
-        lines += [f"Primary comparator: `{summary['comparator']}`.", ""]
+        lines += [f"Primary comparator (P2): `{summary['comparator']}`. P4 compares each model with "
+                  f"`{ZERO_REFERENCE}`.", ""]
     for arm, tests in summary.get("primary", {}).items():
         if tests:
             lines += [f"## Primary endpoints: {arm}", "", _endpoint_table(tests), ""]
@@ -151,7 +158,7 @@ def unsealed_report(
     determinism: Mapping[str, bool],
     n_boot: int = 2000,
 ) -> tuple[str, dict[str, Any]]:
-    """Both runs' summaries, P1/P2 per run, P3 by lineage, one Holm family per arm."""
+    """Both runs' summaries, P1/P2/P4 per run, P3 by lineage, one Holm family per arm."""
 
     run1, run2 = payloads["run1"], payloads["run2"]
     endpoints: dict[str, dict[str, Any]] = {}

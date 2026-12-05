@@ -39,7 +39,11 @@ rows) and aggregates cohorts with equal weights:
 Two reference rows accompany every table: a zero prediction and the oracle
 constant ATE. Confidence intervals come from a two-stage cluster bootstrap
 (corpus, then draw); paired method differences are bootstrapped the same way
-and carry bootstrap p-values; primary endpoints are Holm-adjusted.
+and carry bootstrap p-values. The primary endpoints, Holm-adjusted within each
+arm, are P1, the mean `het_skill` of each model on cohorts with heterogeneity;
+P2, its paired CATE RMSE minus the methods file's `primary_comparator`; P4, its
+paired CATE RMSE minus the zero reference; and, at unsealing, P3, run 2 minus
+run 1 per model lineage.
 
 `oci/evaluation/cate_baselines.py` holds the classical baselines, run on the
 same features as the method they are compared with and preprocessed on context
@@ -52,7 +56,8 @@ They were chosen once by `scripts/tune_cate_baselines.py run` from the grid
 declared in advance in `benchmarks/baseline_tuning_v1.json`:
 
 * tuning cohorts: in each validation corpus, the 3 of 12 draws with the
-  smallest salted SHA-256, at every context size (192 of 768 cohorts);
+  smallest salted SHA-256, at every context size (a quarter of the validation
+  cohorts);
 * candidates: per baseline, the product of its listed settings, the first being
   the settings before tuning;
 * selection: the lowest equal-weight mean CATE RMSE on the tuning cohorts, with

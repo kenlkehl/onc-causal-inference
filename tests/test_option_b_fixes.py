@@ -289,6 +289,20 @@ def test_selection_subset_is_spread_over_sizes_and_stable(tmp_path):
         selection_specs(specs, 13)  # more than a cell holds
 
 
+def test_selection_subset_leaves_out_contexts_above_800():
+    from oci.evaluation.heldout_data import CohortSpec
+    from oci.longitudinal.heldout_selection import selection_specs
+
+    specs = [CohortSpec(arm="validation", generator=g, corpus=f"x_{c:02d}", dgp=f"d{d:02d}", n_ctx=n,
+                        context_ids=("a",), query_ids=("b",))
+             for g in ("longitudinal", "notes_only") for c in (1, 2) for d in range(12)
+             for n in (100, 200, 400, 800, 2000, 5000)]
+    chosen = selection_specs(specs, 16)
+    for generator in ("longitudinal", "notes_only"):
+        sizes = sorted(s.n_ctx for s in chosen if s.generator == generator)
+        assert sizes == [100] * 4 + [200] * 4 + [400] * 4 + [800] * 4
+
+
 def test_selection_truths_refuse_other_arms(tmp_path):
     from oci.evaluation.heldout_data import CohortSpec
     from oci.longitudinal.heldout_selection import load_validation_truths

@@ -259,7 +259,9 @@ def test_validation_run_end_to_end_via_cli(tmp_path, capsys):
     assert good and all(r["het_skill"] > 0.9 for r in good)
     assert {r["n_ctx"] for r in good} == {40, 80}
     assert all(r["dgp_mechanism"] in {"V1", "S1"} for r in results["records"])
-    assert "P2:good" in results["summary"]["primary"]["validation"]
+    primary = results["summary"]["primary"]["validation"]
+    assert "P2:good" in primary and "P4:good" in primary
+    assert primary["P4:good"]["method_b"] == "reference:zero" and primary["P4:good"]["cohorts"] > 0
     # A second seal re-verifies the frozen predictions and rescores.
     sealed.main(["seal", "--tier", "validation", "--run-kind", "dev", "--methods", str(methods),
                  "--input-root", str(export), "--out", str(out), "--n-boot", "50"])
@@ -370,6 +372,7 @@ def test_test_tier_prints_hashes_only_logs_and_unseals(sealed_setup, capsys):
     report = sealed.unseal(setup["root"], setup["ledger"], sealed.SealedLog(sealed=False), n_boot=50)
     text = report.read_text()
     assert "P3:fake_model:cate_rmse" in text and "P1:run2:better" in text
+    assert "P4:run1:good" in text and "P4:run2:better" in text
     assert "| good | yes |" in text  # re-predicted run-1 method is deterministic
     assert capsys.readouterr().out.strip()
     assert sealed.read_ledger(setup["ledger"])[-1]["event"] == "unseal"

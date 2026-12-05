@@ -3,8 +3,8 @@
 Part A4 of ``docs/design_notes/pfn_sealed_preregistration.md`` adds a
 validation subset to the Stage-3 checkpoint-selection score: for each
 generator, ``cohorts_per_generator`` cohorts spread evenly over the context
-sizes, chosen within each (generator, size) cell by the SHA-256 of
-``SELECTION_SALT`` and the cohort ID. Only the ``validation`` arm is read; a
+sizes up to ``MAX_SELECTION_N_CTX`` (100, 200, 400, and 800), chosen within each
+(generator, size) cell by the SHA-256 of ``SELECTION_SALT`` and the cohort ID. Only the ``validation`` arm is read; a
 path under a ``SEALED`` marker is refused.
 
 TinyOncBERT is frozen during Stage-3 training, so each cohort's explicit
@@ -29,6 +29,8 @@ import pandas as pd
 
 SELECTION_SALT = "oci_stage3_checkpoint_selection_v1"
 ARM = "validation"
+# Part A4 fixes the subset at four sizes; the 2,000- and 5,000-patient cohorts stay out of it.
+MAX_SELECTION_N_CTX = 800
 
 
 def _rank(cohort_id: str) -> str:
@@ -45,7 +47,8 @@ def selection_specs(specs, cohorts_per_generator: int) -> list:
     if not generators:
         raise ValueError(f"no {ARM}-arm cohorts")
     for generator in generators:
-        pool = [s for s in specs if s.arm == ARM and s.generator == generator]
+        pool = [s for s in specs if s.arm == ARM and s.generator == generator
+                and s.n_ctx <= MAX_SELECTION_N_CTX]
         sizes = sorted({s.n_ctx for s in pool})
         base, extra = divmod(cohorts_per_generator, len(sizes))
         for i, size in enumerate(sizes):

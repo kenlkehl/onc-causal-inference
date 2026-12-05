@@ -54,7 +54,7 @@ SPEC_PATH = REPO_ROOT / "docs" / "design_notes" / "heldout_benchmark_spec.md"
 FREEZE_PATH = PACKAGE_DIR / "FREEZE.json"
 DEFAULT_INPUT_ROOT = REPO_ROOT / "artifacts" / "heldout_v1"
 ORACLE_DIR = "heldout_v1"
-MAX_BLOCKS = 3
+MAX_BLOCKS = 8
 BLOCK_STRIDE = 100_000
 MAX_DROP_FRACTION = 0.10
 
@@ -398,7 +398,7 @@ def generate_corpus(
     needed = cfg.query_size + cfg.pool_size
     inputs = render_kept_patients(arm, generator, corpus_index, context_key, corpus, entropy=entropy,
                                   client=client, settings=settings, needed=needed,
-                                  block_size=cfg.patients_per_corpus, progress=progress)
+                                  block_size=cfg.block_size, progress=progress)
 
     split_rng = registry.rng(entropy, arm, generator, corpus_index, "split")
     chosen = np.sort(split_rng.choice(len(inputs.table), size=needed, replace=False))
