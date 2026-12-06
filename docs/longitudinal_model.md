@@ -417,7 +417,9 @@ post-treatment columns. See
 `oci/longitudinal/option_b_presets.py`. Explicit flags override the preset, and
 the run directory's `train_args.json` records them with the code hashes. A
 run started from a preset resumes only with that preset and the same settings;
-the device and worker counts may change. Two presets are defined:
+the device and worker counts may change. Like the tabular trainer, training first turns off
+PyTorch's cuDNN attention backend, which leaked host memory on every step with PyTorch 2.15
+([tabular PFN training](tabular_pfn.md)). Two presets are defined:
 
 | Preset | Recipe |
 |---|---|

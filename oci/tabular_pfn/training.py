@@ -31,6 +31,17 @@ def _release_host_memory() -> None:
         pass
 
 
+def disable_cudnn_attention() -> None:
+    """Keep training attention off PyTorch's cuDNN scaled-dot-product-attention backend.
+
+    With PyTorch 2.15 and cuDNN 9.26 on an H200, every training step whose attention ran on
+    the cuDNN backend kept about 13 MB of host memory (per episode, independent of its shape),
+    which filled a 100 GiB job in about four hours. The flash and memory-efficient backends
+    compute the same attention without the leak, and were faster for these models.
+    """
+    torch.backends.cuda.enable_cudnn_sdp(False)
+
+
 def _sample_episode_worker(args):
     seed, n_ctx, n_q, num_features, prior_dict, family = args
     prior = PriorConfig(**prior_dict)
@@ -451,6 +462,7 @@ def run_tabular_training(
     init_from: str | Path | None = None,
 ) -> Path:
     """Train or resume SparseTabularCausalPFN on high-P sparse synthetic causal studies."""
+    disable_cudnn_attention()
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     dev = torch.device(device if (device != "cuda" or torch.cuda.is_available()) else "cpu")

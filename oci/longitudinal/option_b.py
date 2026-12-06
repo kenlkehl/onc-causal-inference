@@ -78,7 +78,12 @@ from oci.tabular_pfn.model import (
     _x2_valid_columns,
 )
 from oci.tabular_pfn.prior import PriorConfig, sample_tabular_study
-from oci.tabular_pfn.training import evaluate_tabular, load_tabular_run, selection_episode_seeds
+from oci.tabular_pfn.training import (
+    disable_cudnn_attention,
+    evaluate_tabular,
+    load_tabular_run,
+    selection_episode_seeds,
+)
 
 from .events import (
     CODE_BUCKETS,
@@ -2836,6 +2841,7 @@ def train_option_b(
     """
     from .mmai_v23 import UNMEASURED_CONF_SIGNS
 
+    disable_cudnn_attention()
     if tabular_init_checkpoint not in ("best", "final"):
         raise ValueError("tabular_init_checkpoint must be 'best' or 'final'")
     if v23_unmeasured_conf_sign not in UNMEASURED_CONF_SIGNS:

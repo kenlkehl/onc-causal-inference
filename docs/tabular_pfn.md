@@ -66,6 +66,12 @@ PYTHON=/path/to/python ./scripts/run_tabular_pfn_v5_fixed_h200.sh
 python -m oci.tabular_pfn.cli train --run-dir RUN_DIR --preset v5_fixed --num-workers 12
 ```
 
+Training (`run_tabular_training`, and `train_option_b` for the Stage-3 models) first turns off
+PyTorch's cuDNN scaled-dot-product-attention backend (`disable_cudnn_attention`). With PyTorch 2.15
+and cuDNN 9.26 on an H200, every training episode whose attention ran on it kept about 13 MB of host
+memory, which filled a 100 GiB job in about four hours; the flash and memory-efficient backends
+compute the same attention and were faster here. Prediction and evaluation leave the setting alone.
+
 ### Numerical settings and presets
 
 Two `TabularModelConfig` fields control the leave-one-out ridges and the squared channel. Their
