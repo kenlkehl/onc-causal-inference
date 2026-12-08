@@ -344,33 +344,42 @@ def _prediction(predict, X_ctx, X_q, inputs: CohortInputs, method: str, crossfit
 # Methods
 
 
+def load_tabular_pfn(run_dir: str | Path, checkpoint: str, device: str):
+    """``(model, saved, path)`` for a tabular PFN run's final or best checkpoint, in eval mode."""
+
+    import torch
+
+    from oci.tabular_pfn.model import SparseTabularCausalPFN, TabularModelConfig
+
+    if checkpoint not in ("final", "best"):
+        raise ValueError("checkpoint must be 'final' (checkpoint.pt) or 'best' (best_checkpoint.pt)")
+    path = _resolve(run_dir) / ("checkpoint.pt" if checkpoint == "final" else "best_checkpoint.pt")
+    saved = torch.load(path, map_location="cpu", weights_only=False)
+    model = SparseTabularCausalPFN(TabularModelConfig(**saved["model"])).to(device)
+    model.load_state_dict(saved["weights"], strict=True)
+    model.eval()
+    return model, saved, path
+
+
+def repo_relative(path: Path) -> str:
+    return str(path.relative_to(REPO_ROOT) if path.is_relative_to(REPO_ROOT) else path)
+
+
 class TabularPFNMethod:
     """``SparseTabularCausalPFN`` zero-shot on Option-A text features."""
 
     def __init__(self, name: str, run_dir: str, *, checkpoint: str = "final",
                  backbone: str = DEFAULT_BACKBONE, feature_preset: str = DEFAULT_FEATURE_PRESET,
                  crossfit_folds: int = 5, device: str | None = None, deterministic: bool = True):
-        import torch
-
         from oci.longitudinal.option_b import OPTION_A_PRESETS, _load_frozen_backbone
-        from oci.tabular_pfn.model import (
-            SparseTabularCausalPFN,
-            TabularModelConfig,
-            checkpoint_format_version,
-        )
+        from oci.tabular_pfn.model import checkpoint_format_version
 
-        if checkpoint not in ("final", "best"):
-            raise ValueError("checkpoint must be 'final' (checkpoint.pt) or 'best' (best_checkpoint.pt)")
         self.name = name
         self.determinism = enable_determinism() if deterministic else {"deterministic_algorithms": False}
         self.device = _device(device)
         self.crossfit_folds = int(crossfit_folds)
-        self.path = _resolve(run_dir) / ("checkpoint.pt" if checkpoint == "final" else "best_checkpoint.pt")
-        saved = torch.load(self.path, map_location="cpu", weights_only=False)
-        cfg = TabularModelConfig(**saved["model"])
-        self.model = SparseTabularCausalPFN(cfg).to(self.device)
-        self.model.load_state_dict(saved["weights"], strict=True)
-        self.model.eval()
+        self.model, saved, self.path = load_tabular_pfn(run_dir, checkpoint, self.device)
+        cfg = self.model.cfg
         self.feature_preset = feature_preset
         self.cfg = OPTION_A_PRESETS[feature_preset]
         self.backbone_path = _resolve(backbone)
@@ -379,7 +388,7 @@ class TabularPFNMethod:
         self._identity = {
             "kind": "tabular_pfn",
             "format_version": checkpoint_format_version(cfg),
-            "checkpoint": str(self.path.relative_to(REPO_ROOT) if self.path.is_relative_to(REPO_ROOT) else self.path),
+            "checkpoint": repo_relative(self.path),
             "checkpoint_sha256": sha256_file(self.path),
             "checkpoint_step": int(saved["step"]),
             "model_config": saved["model"],
@@ -510,7 +519,7 @@ class OptionBMethod:
         self._identity = {
             "kind": "option_b",
             "format_version": checkpoint_format_version(self.model.tabular_head.cfg),
-            "checkpoint": str(self.path.relative_to(REPO_ROOT) if self.path.is_relative_to(REPO_ROOT) else self.path),
+            "checkpoint": repo_relative(self.path),
             "checkpoint_sha256": sha256_file(self.path),
             "checkpoint_step": int(saved.get("step", -1)),
             "checkpoint_format_version": saved.get("format_version"),

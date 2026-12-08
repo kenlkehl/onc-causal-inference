@@ -179,7 +179,7 @@ prediction digests.
 
 ```bash
 # Validation (or pilot): predict, freeze, verify, score, and print the report
-python -m oci.evaluation.sealed run --tier validation --run-kind v1 --methods METHODS.json
+python -m oci.evaluation.sealed run --tier validation --run-kind pool5000 --methods METHODS.json
 # Sealed test: run1 on the legacy (format 1) checkpoints, run2 with the pre-registered fixes
 python -m oci.evaluation.sealed run --tier test --run-kind run1 --methods METHODS.json \
   --preregistration docs/design_notes/pfn_sealed_preregistration.md
@@ -200,3 +200,57 @@ before `run2`. `unseal` refuses until both are logged with matching hashes,
 then writes and prints one report covering both runs, the primary endpoints
 (Holm-adjusted), the run-2-minus-run-1 change per model lineage, and whether
 re-predicted methods reproduced their run-1 predictions.
+
+### Oracle-covariate ceiling
+
+`python -m oci.evaluation.sealed ceiling` runs the methods of an
+oracle-covariate methods file on each cohort's true patient characteristics
+instead of its records, scores them like any run, and with `--compare` reports
+per-cohort paired differences from an ordinary run of the same methods. The gap
+between the two is accuracy lost between the records and the features (text
+representation and extraction); what remains in the ceiling is the estimator's
+own error.
+
+The covariates come from the `oracle/world.parquet` table beside each corpus's
+oracle: every column except identifiers (`patient_id`, `patient_index`,
+`is_query`), documentation flags (`doc_*`), and latent variables (`latent_*`,
+which no record states). That is demographics, labs, comorbidities, frailty
+deficits, the context's disease features, derived indices (creatinine
+clearance, frailty index, bands), and for longitudinal corpora the stream
+summaries the mechanisms use. In the latent-frailty cells the ceiling therefore
+reaches only the identified effect. Categorical columns are one-hot encoded over
+the levels in the context rows; a column missing for any row (time since
+discharge) gets a missingness indicator and the context median; columns
+constant over the context rows are dropped.
+
+Reading true covariates before predicting is the one deliberate exception to
+the input/oracle separation, so it has its own command, reader
+(`OracleCovariateReader`), and output directory
+(`artifacts/heldout_eval/<tier>/oracle_covariate_ceiling/` by default). The
+factories in `oci/evaluation/sealed_ceiling.py` refuse ordinary cohort inputs,
+so they fail inside `predict` or `run`. On the test tier the command runs only
+after `unseal` has been logged, and writes under
+`$OCI_HELDOUT_ORACLE_ROOT/unsealed/oracle_covariate_ceiling/`.
+`benchmarks/sealed_ceiling_methods.json` lists the classical baselines on the
+true covariates, PFN v5 s45k, and the tabular heads of Option B v8 s1300 and
+co-adapt s1200 (`compare_to` names a method's counterpart in the ordinary run;
+frozen-head s100's head is PFN v5 s45k unchanged).
+
+| Factory | Method |
+|---|---|
+| `oci.evaluation.sealed_ceiling:oracle_covariates` | Featurizer for a `baselines` entry |
+| `oci.evaluation.sealed_ceiling:tabular_pfn` (`run_dir`, `checkpoint`, `crossfit_folds`, `device`) | `SparseTabularCausalPFN` zero-shot on the true covariates |
+| `oci.evaluation.sealed_ceiling:option_b_head` (`run_dir`, `checkpoint`, `crossfit_folds`, `device`) | A Stage-3 model's tabular head alone (no text, no learned columns) on the true covariates |
+
+```bash
+python -m oci.evaluation.sealed ceiling --tier validation \
+  --methods benchmarks/sealed_ceiling_methods.json \
+  --compare artifacts/heldout_eval/validation/pool5000/results.json
+```
+
+`--only` predicts the named methods without scoring (rerun without it to
+score); predictions resume like `predict`. The results file records the
+SHA-256 of every true-covariate table read, and each comparison is written as
+`comparison_<run_kind>.md` and `.json` beside it: per arm, per context size,
+per generator, and per generator and size, the notes and covariate means and
+their paired difference with a cluster-bootstrap interval.

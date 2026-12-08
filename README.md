@@ -610,12 +610,18 @@ quarter of the validation cohorts from a grid declared in advance
 (`scripts/tune_cate_baselines.py`). `heldout_bench/` generates those cohorts with its
 own mechanisms, contexts, and note writer (Claude Haiku 5.5 through a
 Databricks AI Gateway endpoint): a visible validation arm and two sealed test
-arms whose metrics stay hidden until both pre-registered runs are logged.
+arms whose metrics stay hidden until both pre-registered runs are logged. The
+`ceiling` command runs the same methods on each cohort's true patient
+characteristics, which separates what is lost turning records into features
+from the estimator's own error.
 
 ```bash
 python -m heldout_bench.cli generate --arm validation --writer databricks --model GATEWAY_ENDPOINT_NAME
 python -m heldout_bench.cli finalize --arm validation
-python -m oci.evaluation.sealed run --tier validation --run-kind v1 --methods METHODS.json
+python -m oci.evaluation.sealed run --tier validation --run-kind pool5000 --methods METHODS.json
+# The same methods on the true patient characteristics, compared with the run above
+python -m oci.evaluation.sealed ceiling --tier validation --methods benchmarks/sealed_ceiling_methods.json \
+  --compare artifacts/heldout_eval/validation/pool5000/results.json
 ```
 
 See [Evaluating the causal foundation models](docs/pfn_evaluation.md) and the

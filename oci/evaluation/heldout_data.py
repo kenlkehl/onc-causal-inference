@@ -173,6 +173,14 @@ class HeldoutInputReader:
             self._manifests[arm] = manifest
             self._manifest_sha[arm] = _sha256(data)
 
+    def worker_args(self) -> tuple[str, dict[str, Any]]:
+        """``(factory, kwargs)`` that rebuild this reader in a worker process."""
+
+        return (
+            "oci.evaluation.heldout_data:HeldoutInputReader",
+            {"root": str(self.root), "arms": list(self.arms), "allow_sealed": self.allow_sealed},
+        )
+
     # -- file access -----------------------------------------------------
 
     @property

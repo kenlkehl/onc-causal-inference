@@ -8,11 +8,17 @@ Usage::
         --preregistration docs/design_notes/pfn_sealed_preregistration.md
     python -m oci.evaluation.sealed status
     python -m oci.evaluation.sealed unseal
+    python -m oci.evaluation.sealed ceiling --tier validation --methods C.json \
+        --compare artifacts/heldout_eval/validation/RUN/results.json
 
 ``predict`` runs every method on every cohort's inputs (resumably) and freezes
 each method's predictions with a digest. ``seal`` re-verifies the frozen
 predictions, closes the input reader, loads the oracle, and scores. ``run``
-does both.
+does both. ``ceiling`` runs the methods of an oracle-covariate methods file on
+each cohort's true patient characteristics instead of its records
+(``oci.evaluation.sealed_ceiling``), scores them the same way, and with
+``--compare`` reports the paired differences from an ordinary run's results; on
+the test tier it runs only after ``unseal``.
 
 Validation and pilot tiers print their results. The test tier is blinded by
 procedure:
@@ -414,10 +420,13 @@ def _predict_one(method: Method, reader: HeldoutInputReader, spec: CohortSpec, m
 _WORKER: dict[str, Any] = {}
 
 
-def _worker_init(root: str, arms: Sequence[str], allow_sealed: bool, entry: Mapping[str, Any]) -> None:
+def _worker_init(reader_factory: str, reader_kwargs: Mapping[str, Any], entry: Mapping[str, Any]) -> None:
+    import importlib
+
     from oci.evaluation.sealed_methods import build_method
 
-    _WORKER["reader"] = HeldoutInputReader(root, arms, allow_sealed=allow_sealed)
+    module, _, attr = reader_factory.partition(":")
+    _WORKER["reader"] = getattr(importlib.import_module(module), attr)(**dict(reader_kwargs))
     _WORKER["method"] = build_method(dict(entry), repo_root=REPO_ROOT)
 
 
@@ -471,7 +480,7 @@ def predict_methods(
                 max_workers=jobs,
                 mp_context=ctx,
                 initializer=_worker_init,
-                initargs=(str(reader.root), reader.arms, reader.allow_sealed, dict(entry)),
+                initargs=(*reader.worker_args(), dict(entry)),
             ) as pool:
                 for done, _ in enumerate(pool.map(_worker_task, todo, [str(method_dir)] * len(todo)), start=1):
                     if done % 25 == 0 or done == len(todo):
@@ -524,10 +533,12 @@ class RunPaths:
     store: Path
     results: Path
     sealed_root: Path | None
+    #: Overrides the tier's blinding (the post-unseal test-tier ceiling is not blinded).
+    blinded: bool | None = None
 
     @property
     def sealed(self) -> bool:
-        return self.tier in SEALED_TIERS
+        return self.tier in SEALED_TIERS if self.blinded is None else self.blinded
 
 
 def resolve_paths(
@@ -675,6 +686,7 @@ def seal(
     log: SealedLog,
     *,
     n_boot: int = 2000,
+    extra_payload: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Verify frozen predictions, load the oracle, score, and store (and for the test tier, log)."""
 
@@ -698,7 +710,7 @@ def seal(
                 frozen_digest=frozen.digest,
                 verified_digest=verified,
                 reader=reader,
-                allow_sealed=paths.sealed,
+                allow_sealed=paths.tier in SEALED_TIERS,
             )
             records = score_frozen(frozen, specs, bundle)
             summary = sealed_report.summarize_run(records, ctx.methods_spec, n_boot=n_boot)
@@ -724,6 +736,7 @@ def seal(
         "oracle_hashes": bundle.hashes,
         "records": records,
         "summary": summary,
+        **dict(extra_payload or {}),
     }
     data = json.dumps(payload, indent=1, sort_keys=True, default=_json_default).encode("utf-8")
     paths.results.parent.mkdir(parents=True, exist_ok=True)
@@ -857,6 +870,75 @@ def unseal(sealed_root: str | Path, ledger: Path, log: SealedLog, *, n_boot: int
 
 
 # ---------------------------------------------------------------------------
+# Oracle-covariate ceiling
+
+
+def ceiling_paths(
+    tier: str,
+    *,
+    input_root: str | Path | None = None,
+    sealed_root: str | Path | None = None,
+    out: str | Path | None = None,
+    ledger: Path = LEDGER_PATH,
+) -> RunPaths:
+    """Where the ceiling reads and writes; on the test tier only after ``unseal``, never blinded."""
+
+    from oci.evaluation.sealed_ceiling import CEILING_RUN_KIND
+
+    if tier not in SEALED_TIERS:
+        default = REPO_ROOT / "artifacts" / "heldout_eval" / tier / CEILING_RUN_KIND
+        return resolve_paths(tier, CEILING_RUN_KIND, input_root=input_root, out=out or default)
+    if not any(e.get("event") == "unseal" and e.get("tier") == tier for e in read_ledger(ledger)):
+        raise SealedRunError("the test-tier ceiling runs only after unseal")
+    if out is not None:
+        raise SealedRunError("the test-tier ceiling is stored under the sealed root")
+    base = resolve_paths(tier, RUN_KINDS[0], input_root=input_root, sealed_root=sealed_root)
+    root = base.sealed_root / "unsealed" / CEILING_RUN_KIND
+    return RunPaths(tier=tier, run_kind=CEILING_RUN_KIND, input_root=base.input_root,
+                    oracle_data=base.oracle_data, store=root / "predictions",
+                    results=root / "results.json", sealed_root=base.sealed_root, blinded=False)
+
+
+def run_ceiling(args: argparse.Namespace) -> int:
+    """Predict (resumably) with the oracle-covariate methods, score, and compare."""
+
+    from oci.evaluation import sealed_ceiling
+
+    paths = ceiling_paths(args.tier, input_root=args.input_root, sealed_root=args.sealed_root,
+                          out=args.out, ledger=Path(args.ledger))
+    log = SealedLog(sealed=False)
+    spec, methods_sha = load_methods_file(args.methods)
+    reader = sealed_ceiling.OracleCovariateReader(
+        paths.input_root, TIER_ARMS[args.tier], oracle_root=paths.oracle_data,
+        allow_sealed=args.tier in SEALED_TIERS,
+    )
+    names = [entry["name"] for entry in spec["methods"]]
+    log.emit("ceiling export", tier=args.tier, arms=",".join(reader.arms), cohorts=len(reader.cohorts()),
+             methods_sha256=methods_sha)
+    only = None if not args.only else [n.strip() for n in args.only.split(",") if n.strip()]
+    entries = {entry["name"]: entry for entry in spec["methods"]}
+    predict_methods(reader, build_methods(spec, only), paths.store, log, entries=entries, jobs=args.jobs)
+    if only is not None:
+        log.emit("predicted the selected methods; rerun without --only to score")
+        return 0
+    covariate_hashes = reader.hash_all_covariates()
+    ctx = SealContext(methods_spec=spec, methods_sha256=methods_sha, registry=TierRegistry.load())
+    seal(paths, reader, names, ctx, log, n_boot=args.n_boot,
+         extra_payload={"covariate_hashes": covariate_hashes})
+    ceiling = json.loads(paths.results.read_text(encoding="utf-8"))
+    for compare in args.compare or []:
+        notes = json.loads(Path(compare).read_text(encoding="utf-8"))
+        report_md, report = sealed_ceiling.compare_runs(ceiling, notes, n_boot=args.n_boot)
+        stem = f"comparison_{notes.get('run_kind', 'run')}"
+        (paths.results.parent / f"{stem}.md").write_text(report_md + "\n", encoding="utf-8")
+        (paths.results.parent / f"{stem}.json").write_text(
+            json.dumps(report, indent=1, sort_keys=True, default=_json_default), encoding="utf-8"
+        )
+        log.emit("comparison written", path=str(paths.results.parent / f"{stem}.md"))
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # CLI
 
 
@@ -883,6 +965,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ledger", default=str(LEDGER_PATH))
     p.add_argument("--sealed-root", default=None)
     p.add_argument("--n-boot", type=int, default=2000)
+    p = sub.add_parser("ceiling", help="the methods of an oracle-covariate methods file on true covariates")
+    p.add_argument("--tier", required=True, choices=sorted(TIER_ARMS))
+    p.add_argument("--methods", required=True, help="oracle-covariate methods file (oci_sealed_methods_v1)")
+    p.add_argument("--input-root", default=None, help=f"export root (default {DEFAULT_INPUT_ROOT})")
+    p.add_argument("--sealed-root", default=None, help=f"test tier: defaults to ${ORACLE_ENV}")
+    p.add_argument("--out", default=None, help="pilot/validation output directory")
+    p.add_argument("--only", default=None, help="comma-separated method names to predict (no scoring)")
+    p.add_argument("--jobs", type=int, default=1, help="worker processes per method")
+    p.add_argument("--n-boot", type=int, default=2000)
+    p.add_argument("--ledger", default=str(LEDGER_PATH))
+    p.add_argument("--compare", action="append", default=None,
+                   help="results.json of an ordinary run on the same tier (repeatable)")
     return parser
 
 
@@ -891,6 +985,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "status":
         status(Path(args.ledger), SealedLog(sealed=True))
         return 0
+    if args.command == "ceiling":
+        return run_ceiling(args)
     if args.command == "unseal":
         root = args.sealed_root or os.environ.get(ORACLE_ENV)
         if not root:
