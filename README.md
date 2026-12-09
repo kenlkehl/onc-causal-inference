@@ -605,22 +605,26 @@ an independent confirmation. See
 `python -m oci.evaluation.sealed` scores the in-context causal foundation
 models and classical baselines (arm means, AIPW, T-, R-, and DR-learners, a
 causal forest) on exported cohorts with equal cohort weights and
-cluster-bootstrap intervals. The baselines' settings were selected once on a
-quarter of the validation cohorts from a grid declared in advance
-(`scripts/tune_cate_baselines.py`). `heldout_bench/` generates those cohorts with its
+cluster-bootstrap intervals. The baselines run on a label-free text featurizer
+and, as a second suite, on the tabular PFN's own Option-A features; the primary
+comparator is the causal forest on those features. Their settings were
+selected on a quarter of the validation cohorts from a grid declared in
+advance (`scripts/tune_cate_baselines.py`). `heldout_bench/` generates those cohorts with its
 own mechanisms, contexts, and note writer (Claude Haiku 5.5 through a
 Databricks AI Gateway endpoint): a visible validation arm and two sealed test
 arms whose metrics stay hidden until both pre-registered runs are logged. The
 `ceiling` command runs the same methods on each cohort's true patient
-characteristics, which separates what is lost turning records into features
+characteristics, either as the record documents them or with the mechanisms'
+derived features, which separates what is lost turning records into features
 from the estimator's own error.
 
 ```bash
 python -m heldout_bench.cli generate --arm validation --writer databricks --model GATEWAY_ENDPOINT_NAME
+python -m heldout_bench.cli supplement --arm validation   # supplement draws on corpora generated before them
 python -m heldout_bench.cli finalize --arm validation
 python -m oci.evaluation.sealed run --tier validation --run-kind pool5000 --methods METHODS.json
-# The same methods on the true patient characteristics, compared with the run above
-python -m oci.evaluation.sealed ceiling --tier validation --methods benchmarks/sealed_ceiling_methods.json \
+# The same methods on the documented true characteristics, compared with the run above
+python -m oci.evaluation.sealed ceiling --tier validation --methods benchmarks/sealed_ceiling_documented_methods.json \
   --compare artifacts/heldout_eval/validation/pool5000/results.json
 ```
 

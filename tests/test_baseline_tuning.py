@@ -54,8 +54,65 @@ def test_invalid_propensity_clip_is_refused():
         AIPWConstant(propensity_clip=[0.6, 0.9]).fit(X, t, y)
 
 
+V1_GRID = REPO / "benchmarks" / "baseline_tuning_v1.json"
+
+
+@pytest.mark.parametrize("path", [V1_GRID, tune.DEFAULT_GRID], ids=["v1", "v2"])
+def test_every_grid_candidate_builds(path):
+    grid, digest = tune.load_grid(path)
+    assert len(digest) == 64
+    for rows in tune.expand_candidates(grid).values():
+        for row in rows:
+            built = build_baselines({"learners": grid["blocks"], "baselines": [row["entry"]]})
+            assert built[0].name == row["entry"]["name"]
+
+
+def _without_forest_jobs(resolved: str) -> str:
+    """A resolved entry without the causal forest's n_jobs (operational; the v2 forest is serial)."""
+
+    entry = json.loads(resolved)
+    if isinstance(entry.get("forest_params"), dict):
+        entry["forest_params"] = {k: v for k, v in entry["forest_params"].items() if k != "n_jobs"}
+    return json.dumps(entry, sort_keys=True)
+
+
+def test_v2_grid_starts_every_baseline_from_a_v1_candidate():
+    v1, _ = tune.load_grid(V1_GRID)
+    v2, _ = tune.load_grid(tune.DEFAULT_GRID)
+    v1_options = {name: {_without_forest_jobs(tune.resolved_entry(r["entry"], v1["blocks"])) for r in rows}
+                  for name, rows in tune.expand_candidates(v1).items()}
+    v2_candidates = tune.expand_candidates(v2)
+    assert set(v2_candidates) == set(v1_options)
+    for name, rows in v2_candidates.items():
+        assert tune.resolved_entry(rows[0]["entry"], v2["blocks"]) in v1_options[name]
+        for row in rows:
+            assert "n_jobs" not in (json.loads(tune.resolved_entry(row["entry"], v2["blocks"]))
+                                    .get("forest_params") or {})
+    suites = tune.grid_suites(v2)
+    assert set(suites) == {"text_stream", "option_a"}
+    assert suites["option_a"]["name_suffix"] == "_option_a" and suites["text_stream"]["name_suffix"] == ""
+
+
+def test_tuning_subset_ignores_draws_after_the_schedule():
+    grid, _ = tune.load_grid(tune.DEFAULT_GRID)
+    scheduled = [_spec(c, f"d{d:02d}", n) for c in ("x_01", "x_02") for d in range(12) for n in (100, 800)]
+    extra = [_spec(c, "d12", n) for c in ("x_01", "x_02") for n in (100, 800)]
+    assert tune.tuning_specs(scheduled + extra, grid) == tune.tuning_specs(scheduled, grid)
+    assert all(s.dgp != "d12" for s in tune.tuning_specs(scheduled + extra, grid))
+
+
+def test_feature_comparison_treats_missing_values_as_equal(tmp_path):
+    arrays = {"X_ctx": np.array([[1.0, np.nan]]), "X_q": np.array([[np.nan, 2.0]]),
+              "t_ctx": np.array([1.0]), "y_ctx": np.array([0.0]), "seed": np.int64(3)}
+    np.savez(tmp_path / "a.npz", **arrays)
+    np.savez(tmp_path / "b.npz", **arrays)
+    np.savez(tmp_path / "c.npz", **{**arrays, "seed": np.int64(4)})
+    assert tune._same_features(tmp_path / "a.npz", tmp_path / "b.npz")
+    assert not tune._same_features(tmp_path / "a.npz", tmp_path / "c.npz")
+
+
 def test_grid_candidates_are_declared_in_order():
-    grid, digest = tune.load_grid(tune.DEFAULT_GRID)
+    grid, digest = tune.load_grid(V1_GRID)
     assert len(digest) == 64
     candidates = tune.expand_candidates(grid)
     assert len(candidates["r_learner_hgb"]) == 18
@@ -64,10 +121,6 @@ def test_grid_candidates_are_declared_in_order():
     assert first["final_params"] == "hgb_final"
     assert first["propensity_clip"] == [0.02, 0.98]
     assert candidates["arm_mean"] == [{"label": "default", "entry": {"type": "arm_mean", "name": "arm_mean"}}]
-    for rows in candidates.values():
-        for row in rows:
-            built = build_baselines({"learners": grid["blocks"], "baselines": [row["entry"]]})
-            assert built[0].name == row["entry"]["name"]
 
 
 def test_bundled_settings_are_grid_candidates():
@@ -95,8 +148,9 @@ def _spec(corpus, dgp, n, arm="validation"):
                       context_ids=("a",), query_ids=("b",))
 
 
-def test_tuning_subset_is_stable_and_covers_every_size():
-    grid, _ = tune.load_grid(tune.DEFAULT_GRID)
+@pytest.mark.parametrize("path", [V1_GRID, tune.DEFAULT_GRID], ids=["v1", "v2"])
+def test_tuning_subset_is_stable_and_covers_every_size(path):
+    grid, _ = tune.load_grid(path)
     specs = [_spec(c, f"d{d:02d}", n) for c in ("x_01", "x_02") for d in range(12) for n in (100, 200, 400, 800)]
     subset = tune.tuning_specs(specs, grid)
     assert len(subset) == 2 * 3 * 4

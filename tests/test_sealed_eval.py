@@ -55,6 +55,22 @@ def make_fake_method(name: str, slope: float = 0.1, format_version: int = 1) -> 
     return FakeMethod(name, slope, format_version)
 
 
+class FakeFeaturizer:
+    """Reads ``a`` and ``b`` back from the fake export's text."""
+
+    def identity(self):
+        return {"kind": "fake_featurizer"}
+
+    def featurize(self, inputs):
+        X = np.asarray([[float(part.split("=")[1]) for part in text.split(";")]
+                        for text in inputs.patients["clinical_text"]])
+        return X[: inputs.n_ctx], X[inputs.n_ctx:], None, None
+
+
+def make_fake_featurizer() -> FakeFeaturizer:
+    return FakeFeaturizer()
+
+
 def _write(path: Path, data: bytes, files: dict, rel: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
@@ -69,7 +85,10 @@ def _parquet(frame: pd.DataFrame) -> bytes:
 
 def write_export(root: Path, oracle_root: Path, arm: str, *, corpora: int = 3, draws: int = 2,
                  n_pool: int = 80, n_query: int = 30, sizes=(40, 80), sealed_arm: bool = False,
-                 seed: int = 0) -> None:
+                 seed: int = 0, cells=None) -> None:
+    """A fake export; ``cells`` names each draw's cell (MNAR draws get a different
+    identified ITE, positivity draws rows outside overlap)."""
+
     rng = np.random.default_rng(seed)
     files: dict = {}
     listing = []
@@ -113,9 +132,16 @@ def write_export(root: Path, oracle_root: Path, arm: str, *, corpora: int = 3, d
                    f"{base}/labels/{dgp}.parquet")
             oracle_dir = oracle_root / arm / base / "oracle"
             oracle_dir.mkdir(parents=True, exist_ok=True)
-            pd.DataFrame({"patient_id": ids, "true_ite": y1 - y0, "true_y0": y0, "true_y1": y1,
-                          "true_prop": prop}).to_parquet(oracle_dir / f"{dgp}.parquet", index=False)
-            (oracle_dir / f"{dgp}.json").write_text(json.dumps({"mechanism": "V1" if d == 0 else "S1"}))
+            cell = cells[d] if cells else None
+            oracle = pd.DataFrame({"patient_id": ids, "true_ite": y1 - y0, "true_y0": y0,
+                                   "true_y1": y1, "true_prop": prop})
+            if cells:
+                shift = 0.02 * X[:, 0] if cell == "secondary_mnar" else 0.0
+                oracle["true_ite_identified"] = y1 - y0 + shift
+                oracle["true_in_overlap"] = (X[:, 0] < 0.8) if cell == "secondary_positivity" else True
+            oracle.to_parquet(oracle_dir / f"{dgp}.parquet", index=False)
+            meta = {"mechanism": "V1" if d == 0 else "S1", **({"cell": cell} if cell else {})}
+            (oracle_dir / f"{dgp}.json").write_text(json.dumps(meta))
         _write(arm_dir / base / "episodes.json",
                json.dumps({"generator": gen, "corpus": corpus, "query_ids": query,
                            "draws": draw_list}).encode(), files, f"{base}/episodes.json")
@@ -267,6 +293,43 @@ def test_validation_run_end_to_end_via_cli(tmp_path, capsys):
                  "--input-root", str(export), "--out", str(out), "--n-boot", "50"])
 
 
+def test_secondary_cells_are_scored_and_reported_apart_from_primary(tmp_path, capsys):
+    export = tmp_path / "export"
+    write_export(export, export, "validation", draws=3,
+                 cells=("primary", "secondary_mnar", "secondary_positivity"))
+    methods = _methods_file(tmp_path / "methods.json",
+                            [("good", 0.1, "model", None, None), ("flat", 0.0, "baseline", None, None)])
+    out = tmp_path / "out"
+    assert sealed.main(["run", "--tier", "validation", "--run-kind", "dev", "--methods", str(methods),
+                        "--input-root", str(export), "--out", str(out), "--n-boot", "50"]) == 0
+    capsys.readouterr()
+    results = json.loads((out / "results.json").read_text())
+    good = [r for r in results["records"] if r["method"] == "good"]
+    by_estimand: dict = {}
+    for r in good:
+        by_estimand.setdefault(r["estimand"], []).append(r)
+    assert set(by_estimand) == {"true_ite", "identified", "in_overlap", "outside_overlap"}
+    # The identified ITE is scored only where it differs from the true ITE.
+    assert {r["dgp_cell"] for r in by_estimand["identified"]} == {"secondary_mnar"}
+    for estimand in ("in_overlap", "outside_overlap"):
+        assert {r["dgp_cell"] for r in by_estimand[estimand]} == {"secondary_positivity"}
+        assert all(r.get("ate_covered") is None for r in by_estimand[estimand])
+    rows = {(r["cohort_id"], r["estimand"]): r["n"] for r in by_estimand["in_overlap"] + by_estimand["outside_overlap"]}
+    for r in by_estimand["true_ite"]:
+        if r["dgp_cell"] == "secondary_positivity":
+            assert rows[(r["cohort_id"], "in_overlap")] + rows[(r["cohort_id"], "outside_overlap")] == r["n"]
+    # Primary tables and endpoints hold primary cells only: 3 corpora x 1 draw x 2 sizes.
+    groups = results["summary"]["groups"]
+    assert groups["validation"]["good"]["cohorts"] == 6
+    assert results["summary"]["primary"]["validation"]["P4:good"]["cohorts"] == 6
+    for key in ("validation:secondary_mnar", "validation:secondary_positivity",
+                "identified:validation:secondary_mnar", "in_overlap:validation:secondary_positivity",
+                "outside_overlap:validation:secondary_positivity"):
+        assert groups[key]["good"]["cohorts"] == 6, key
+    keys = list(groups)
+    assert keys.index("validation:secondary_mnar") > keys.index("validation/notes_only")
+
+
 def test_frozen_predictions_detect_tampering(tmp_path):
     write_export(tmp_path, tmp_path, "validation", corpora=1)
     reader = HeldoutInputReader(tmp_path, ["validation"])
@@ -298,6 +361,55 @@ def test_parallel_prediction_matches_serial(tmp_path):
                                       sealed.build_methods(spec), tmp_path / "p", log,
                                       entries=entries, jobs=2)
     assert serial["good"]["digest"] == parallel["good"]["digest"]
+
+
+def test_method_code_hash_covers_every_module_the_methods_load():
+    import subprocess
+    import sys
+
+    repo = Path(sealed.REPO_ROOT)
+    code = ("import json, sys\n"
+            "import oci.evaluation.sealed, oci.evaluation.sealed_methods, oci.evaluation.sealed_fm_methods\n"
+            "import oci.evaluation.sealed_ceiling, oci.evaluation.sealed_featurizers, oci.evaluation.cate_baselines\n"
+            "import oci.longitudinal.option_b, oci.tabular_pfn.model, oci.models.causal_forest_head\n"
+            "print(json.dumps([getattr(m, '__file__', None) for m in list(sys.modules.values())]))\n")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, cwd=repo)
+    loaded = set()
+    for name in json.loads(out.stdout.strip().splitlines()[-1]):
+        if not name or not name.endswith(".py") or name.endswith("__init__.py"):
+            continue
+        path = Path(name).resolve()
+        if path.is_relative_to(repo / "oci"):
+            loaded.add(str(path.relative_to(repo)))
+    hashed = set(sealed.METHOD_CODE_FILES) | {f"oci/evaluation/{name}" for name in sealed.EVAL_CODE_FILES}
+    assert loaded and loaded <= hashed, sorted(loaded - hashed)
+    assert all((repo / name).is_file() for name in sealed.METHOD_CODE_FILES)
+
+
+def test_parallel_baseline_suite_matches_serial(tmp_path):
+    write_export(tmp_path, tmp_path, "validation", corpora=2, draws=1)
+    settings = tmp_path / "baselines.json"
+    settings.write_text(json.dumps({
+        "learners": {"hgb": {"max_iter": 20, "learning_rate": 0.1,
+                             "min_samples_leaf": {"coef": 0.5, "power": 0.5, "min": 3}}},
+        "baselines": [{"type": "arm_mean", "name": "arm_mean"},
+                      {"type": "t_learner", "nuisance": "hgb", "name": "t_hgb", "nuisance_params": "hgb"}],
+    }))
+    methods = tmp_path / "methods.json"
+    methods.write_text(json.dumps({
+        "schema_version": sealed.METHODS_SCHEMA,
+        "methods": [{"name": "baselines", "kind": "baselines", "spec": str(settings),
+                     "featurizer": {"kind": "python", "factory": "tests.test_sealed_eval:make_fake_featurizer"}}],
+    }))
+    spec, _ = sealed.load_methods_file(methods)
+    log = sealed.SealedLog(sealed=False, stream=io.StringIO())
+    serial = sealed.predict_methods(HeldoutInputReader(tmp_path, ["validation"]),
+                                    sealed.build_methods(spec), tmp_path / "s", log)
+    parallel = sealed.predict_methods(HeldoutInputReader(tmp_path, ["validation"]),
+                                      sealed.build_methods(spec), tmp_path / "p", log,
+                                      entries={e["name"]: e for e in spec["methods"]}, jobs=2)
+    assert serial["baselines"]["predictions"] == parallel["baselines"]["predictions"] > 0
+    assert serial["baselines"]["digest"] == parallel["baselines"]["digest"]
 
 
 # ---------------------------------------------------------------------------
@@ -374,6 +486,8 @@ def test_test_tier_prints_hashes_only_logs_and_unseals(sealed_setup, capsys):
     assert "P3:fake_model:cate_rmse" in text and "P1:run2:better" in text
     assert "P4:run1:good" in text and "P4:run2:better" in text
     assert "| good | yes |" in text  # re-predicted run-1 method is deterministic
+    # Run 2's re-prediction of a run-1 model is a determinism check, not a second test.
+    assert "P1:run2:good" not in text and "P4:run2:good" not in text
     assert capsys.readouterr().out.strip()
     assert sealed.read_ledger(setup["ledger"])[-1]["event"] == "unseal"
 

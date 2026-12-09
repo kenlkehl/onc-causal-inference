@@ -1,4 +1,4 @@
-"""``python -m heldout_bench.cli``: freeze, generate, finalize, verify, report.
+"""``python -m heldout_bench.cli``: freeze, generate, supplement, finalize, verify, report.
 
 Test arms (``test_iid``, ``test_shift``) need the sealed root
 (``$OCI_HELDOUT_ORACLE_ROOT`` or ``--sealed-root``) and a matching
@@ -17,6 +17,7 @@ from heldout_bench import registry
 from heldout_bench.export import (
     DEFAULT_INPUT_ROOT,
     ExportError,
+    add_supplement_draws,
     arm_paths,
     finalize_arm,
     generate_corpus,
@@ -101,6 +102,37 @@ def cmd_generate(args) -> int:
     return 0
 
 
+def _supplement_one(task) -> dict:
+    arm, generator, index, context, corpus, input_root, n_simulated = task
+    paths = arm_paths(arm, input_root, None)
+    entropy = registry.entropy_for(arm)
+    return add_supplement_draws(arm, generator, index, context, corpus, entropy=entropy, paths=paths,
+                                n_simulated=n_simulated)
+
+
+def cmd_supplement(args) -> int:
+    """Append the supplement draws to finished corpora of an unsealed arm (no writer; resumable)."""
+
+    if args.arm in registry.SEALED_ARMS:
+        raise ExportError("supplement draws are for unsealed arms; test arms generate theirs with the corpus")
+    generators = registry.GENERATORS if args.generator == "both" else (args.generator,)
+    selected = set(args.corpus or [])
+    tasks = [(args.arm, generator, index, context, corpus, args.input_root, args.n_simulated)
+             for generator in generators if registry.supplement_schedule(args.arm, generator)
+             for index, context, corpus in registry.ARMS[args.arm].corpora()
+             if not selected or corpus in selected]
+    if args.jobs > 1 and len(tasks) > 1:
+        from concurrent.futures import ProcessPoolExecutor
+
+        with ProcessPoolExecutor(max_workers=args.jobs) as pool:
+            summaries = list(pool.map(_supplement_one, tasks))
+    else:
+        summaries = [_supplement_one(task) for task in tasks]
+    for summary in summaries:
+        _print({k: summary.get(k) for k in ("arm", "generator", "corpus", "draws", "supplement_draws")})
+    return 0
+
+
 def cmd_finalize(args) -> int:
     paths = arm_paths(args.arm, args.input_root, _sealed_root(args))
     manifest = finalize_arm(paths)
@@ -173,6 +205,13 @@ def build_parser() -> argparse.ArgumentParser:
     gen.add_argument("--fake-writer", action="store_true", help="echo writer for dry runs (non-default root)")
     gen.add_argument("--n-simulated", type=int, default=200_000, help="simulated patients per projection")
     gen.add_argument("--quiet", action="store_true")
+    sup = sub.add_parser("supplement", help="append the supplement draws to finished corpora (no writer)")
+    sup.add_argument("--arm", required=True, choices=sorted(set(registry.ARMS) - set(registry.SEALED_ARMS)))
+    sup.add_argument("--input-root", default=None, help=f"default {DEFAULT_INPUT_ROOT}")
+    sup.add_argument("--generator", default="both", choices=["both", *registry.GENERATORS])
+    sup.add_argument("--corpus", action="append", help="only these corpus IDs (repeatable)")
+    sup.add_argument("--n-simulated", type=int, default=200_000, help="simulated patients per projection")
+    sup.add_argument("--jobs", type=int, default=1, help="corpora in parallel")
     for name in ("finalize", "verify", "report"):
         common(sub.add_parser(name))
     return parser
@@ -180,8 +219,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    handlers = {"freeze": cmd_freeze, "generate": cmd_generate, "finalize": cmd_finalize,
-                "verify": cmd_verify, "report": cmd_report}
+    handlers = {"freeze": cmd_freeze, "generate": cmd_generate, "supplement": cmd_supplement,
+                "finalize": cmd_finalize, "verify": cmd_verify, "report": cmd_report}
     try:
         return handlers[args.command](args)
     except ExportError as exc:

@@ -1,21 +1,28 @@
 """Classical CATE baselines for in-context foundation-model evaluations.
 
 Every baseline learns from a cohort's context rows ``(X, T, Y)`` and predicts
-its query rows from ``X`` alone, on exactly the feature matrix the foundation
-model receives. Preprocessing (imputation, missingness indicators,
+its query rows from ``X`` alone, on the feature matrix of the methods file's
+featurizer (``oci.evaluation.sealed_featurizers:text_stream``, or
+``oci.evaluation.sealed_fm_methods:option_a``, the matrix the tabular PFN
+receives). Preprocessing (imputation, missingness indicators,
 standardization) is fitted on context rows only. Outcomes and treatments are
 binary; CATEs are risk differences.
 
 Hyperparameters come from a frozen specification
 (``benchmarks/baseline_hparams.json``); they may be changed only on the
 validation tier, and the specification's SHA-256 is recorded with results.
+An integer setting may instead scale with the rows a learner is fitted on:
+``{"coef": c, "power": p, "min": a, "max": b}`` resolves to
+``clip(round(c * n ** p), a, b)`` for a fit on ``n`` rows (``max`` is
+optional), so leaf sizes can follow the context size.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import hashlib
+import inspect
 import json
 from pathlib import Path
 from typing import Any, Protocol
@@ -106,29 +113,58 @@ class _ConstantClassifier:
         return np.column_stack([1.0 - p, p])
 
 
-def _classifier_factory(kind: str, params: Mapping[str, Any], seed: int) -> Callable[[], Any]:
+_SCALED_KEYS = frozenset({"coef", "power", "min", "max"})
+
+
+def is_scaled(value: Any) -> bool:
+    """Whether a setting is a row-scaled integer (``{"coef", "power", "min"[, "max"]}``)."""
+
+    return isinstance(value, Mapping) and {"coef", "power", "min"} <= set(value) <= _SCALED_KEYS
+
+
+def resolve_params(params: Mapping[str, Any], n: int) -> dict[str, Any]:
+    """``params`` with every row-scaled setting resolved for a fit on ``n`` rows."""
+
+    out: dict[str, Any] = {}
+    for key, value in params.items():
+        if is_scaled(value):
+            size = int(round(float(value["coef"]) * float(n) ** float(value["power"])))
+            size = max(int(value["min"]), size)
+            if value.get("max") is not None:
+                size = min(int(value["max"]), size)
+            out[key] = size
+        elif isinstance(value, Mapping):
+            raise ValueError(f"setting {key!r} is a mapping but not a row-scaled integer: {dict(value)!r}")
+        else:
+            out[key] = value
+    return out
+
+
+def _classifier_factory(kind: str, params: Mapping[str, Any], seed: int) -> Callable[[int], Any]:
+    """``factory(n)``: a fresh classifier with row-scaled settings resolved for ``n`` training rows."""
+
     if kind == "enet":
-        return lambda: ElasticNetLogisticClassifier(random_state=seed, **params)
+        return lambda n: ElasticNetLogisticClassifier(random_state=seed, **resolve_params(params, n))
     if kind == "hgb":
-        return lambda: HistGradientBoostingClassifier(random_state=seed, **params)
+        return lambda n: HistGradientBoostingClassifier(random_state=seed, **resolve_params(params, n))
     raise ValueError(f"unknown nuisance learner {kind!r}")
 
 
-def _regressor_factory(kind: str, params: Mapping[str, Any], seed: int) -> Callable[[], Any]:
+def _regressor_factory(kind: str, params: Mapping[str, Any], seed: int) -> Callable[[int], Any]:
     if kind == "enet":
-        return lambda: ElasticNetCV(random_state=seed, **params)
+        return lambda n: ElasticNetCV(random_state=seed, **resolve_params(params, n))
     if kind == "hgb":
-        return lambda: HistGradientBoostingRegressor(random_state=seed, **params)
+        return lambda n: HistGradientBoostingRegressor(random_state=seed, **resolve_params(params, n))
     raise ValueError(f"unknown final learner {kind!r}")
 
 
-def _fit_probability(factory: Callable[[], Any], X: np.ndarray, y: np.ndarray) -> Any:
+def _fit_probability(factory: Callable[[int], Any], X: np.ndarray, y: np.ndarray) -> Any:
     y = np.asarray(y, dtype=int)
     if y.size == 0:
         raise ValueError("cannot fit a nuisance model on zero rows")
     if np.unique(y).size < 2 or min(np.sum(y), np.sum(1 - y)) < 2:
         return _ConstantClassifier(y)
-    model = factory()
+    model = factory(y.size)
     params = model.get_params() if hasattr(model, "get_params") else {}
     if params.get("early_stopping") is True:
         # A stratified validation split needs at least one row of each class.
@@ -154,7 +190,7 @@ def _crossfit_nuisances(
     X: np.ndarray,
     t: np.ndarray,
     y: np.ndarray,
-    factory: Callable[[], Any],
+    factory: Callable[[int], Any],
     *,
     folds: int,
     seed: int,
@@ -335,7 +371,7 @@ class RLearner:
         y_res = y - nuis["m"]
         weight = t_res**2
         pseudo = y_res / t_res
-        self.tau_ = _regressor_factory(self.final, self.final_params, seed)().fit(
+        self.tau_ = _regressor_factory(self.final, self.final_params, seed)(Z.shape[0]).fit(
             Z, pseudo, sample_weight=weight
         )
         self.e_ = _fit_probability(factory, Z, t)
@@ -370,7 +406,7 @@ class DRLearner:
         )
         psi = _aipw_scores(t, y, nuis["e"], nuis["mu0"], nuis["mu1"])
         self.summary_ = summarize_doubly_robust_scores(psi)
-        self.tau_ = _regressor_factory(self.final, self.final_params, seed)().fit(Z, psi)
+        self.tau_ = _regressor_factory(self.final, self.final_params, seed)(Z.shape[0]).fit(Z, psi)
         self.m0_ = _fit_probability(factory, Z[t == 0], y[t == 0])
         self.m1_ = _fit_probability(factory, Z[t == 1], y[t == 1])
         self.e_ = _fit_probability(factory, Z, t)
@@ -392,7 +428,12 @@ class DRLearner:
 
 @dataclass
 class CausalForest:
-    """EconML CausalForestDML with elastic-net nuisances (``CausalForestHead``)."""
+    """EconML CausalForestDML with elastic-net nuisances (``CausalForestHead``).
+
+    The forest is grown serially (``n_jobs=1``): threaded tree fitting adds the
+    trees' contributions in a varying order, so its predictions differ from run
+    to run in the last bits. Evaluations parallelize over cohorts instead.
+    """
 
     forest_params: Mapping[str, Any] = field(default_factory=dict)
     name: str = "causal_forest"
@@ -403,9 +444,10 @@ class CausalForest:
         X, t, y = _validate_context(X, t, y)
         self.pre_ = ContextPreprocessor().fit(X)
         Z = self.pre_.transform(X)
-        self.head_ = CausalForestHead(
-            random_state=seed, outcome_type="binary", **dict(self.forest_params)
-        ).fit(Z, t, y)
+        params = resolve_params(self.forest_params, Z.shape[0])
+        if "n_jobs" in params:
+            raise ValueError("causal_forest: n_jobs is fixed at 1 so that predictions are reproducible")
+        self.head_ = CausalForestHead(random_state=seed, outcome_type="binary", n_jobs=1, **params).fit(Z, t, y)
         self.ate_ = self.head_.training_doubly_robust_ate()
         return self
 
@@ -455,7 +497,8 @@ def build_baselines(spec: Mapping[str, Any]) -> list[CateBaseline]:
     (``propensity_clip``, a ``[low, high]`` pair, for ``aipw_constant``,
     ``r_learner``, and ``dr_learner``). Named parameter blocks under
     ``spec["learners"]`` may be referenced by ``nuisance_params``,
-    ``final_params``, or ``forest_params`` strings.
+    ``final_params``, or ``forest_params`` strings. Integer settings may be
+    row-scaled (``resolve_params``).
     """
 
     learners = spec.get("learners", {})
@@ -468,6 +511,8 @@ def build_baselines(spec: Mapping[str, Any]) -> list[CateBaseline]:
         for key in ("nuisance_params", "final_params", "forest_params"):
             if isinstance(entry.get(key), str):
                 entry[key] = dict(learners[entry[key]])
+            if key in entry:
+                resolve_params(entry[key], 100)  # reject malformed row-scaled settings now
         baselines.append(_BASELINE_TYPES[kind](**entry))
     return baselines
 
@@ -487,9 +532,65 @@ def predict_cohort(
     """Fit ``baseline`` on a cohort's context rows and return its frozen query predictions."""
 
     out = baseline.fit(X_ctx, t_ctx, y_ctx, seed=seed).predict(X_q)
+    return _as_prediction(baseline.name, out, cohort_id=cohort_id, corpus_id=corpus_id, dgp_id=dgp_id)
+
+
+def predict_forest_family(
+    forests: Sequence["CausalForest"],
+    X_ctx: np.ndarray,
+    t_ctx: np.ndarray,
+    y_ctx: np.ndarray,
+    X_q: np.ndarray,
+    *,
+    cohort_id: str,
+    corpus_id: str | None = None,
+    dgp_id: str | None = None,
+    seed: int = 0,
+) -> list[CohortPrediction]:
+    """``predict_cohort`` for causal forests that differ only in final-forest settings.
+
+    The forests' resolved settings may differ only in ``min_samples_leaf`` and
+    ``max_depth``. The nuisance models are fitted once (EconML caches their
+    cross-fitted residuals) and each further forest refits only the final
+    stage, which gives the same predictions as separate fits at about the cost
+    of one.
+    """
+
+    from oci.models.causal_forest_head import CausalForestHead
+
+    if not forests:
+        return []
+    final = CausalForestHead.FINAL_STAGE_PARAMETERS
+    defaults = {name: inspect.signature(CausalForestHead).parameters[name].default for name in final}
+    X, t, y = _validate_context(X_ctx, t_ctx, y_ctx)
+    resolved = [resolve_params(forest.forest_params, X.shape[0]) for forest in forests]
+    for params in resolved:
+        if "n_jobs" in params:
+            raise ValueError("causal_forest: n_jobs is fixed at 1 so that predictions are reproducible")
+    shared = [{k: v for k, v in params.items() if k not in final} for params in resolved]
+    if any(other != shared[0] for other in shared[1:]):
+        raise ValueError("forests in a family may differ only in " + ", ".join(final))
+    pre = ContextPreprocessor().fit(X)
+    Z = pre.transform(X)
+    head = CausalForestHead(random_state=seed, outcome_type="binary", n_jobs=1, **resolved[0])
+    head.fit(Z, t, y, cache_values=True)
+    out = []
+    for index, (forest, params) in enumerate(zip(forests, resolved)):
+        if index:
+            head.refit_final_stage(**{name: params.get(name, defaults[name]) for name in final})
+        forest.pre_, forest.head_ = pre, head
+        forest.ate_ = head.training_doubly_robust_ate()
+        out.append(_as_prediction(forest.name, forest.predict(X_q), cohort_id=cohort_id,
+                                  corpus_id=corpus_id, dgp_id=dgp_id))
+        del forest.head_  # the shared head is refitted for the next forest
+    return out
+
+
+def _as_prediction(name: str, out: Mapping[str, Any], *, cohort_id: str, corpus_id: str | None,
+                   dgp_id: str | None) -> CohortPrediction:
     return CohortPrediction(
         cohort_id=cohort_id,
-        method=baseline.name,
+        method=name,
         corpus_id=corpus_id,
         dgp_id=dgp_id,
         cate=out["cate"],

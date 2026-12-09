@@ -4,9 +4,11 @@
 estimated by a gradient-boosted regression of the draw's risk-difference ITE on
 the documented representation (``world.documented_view``) plus the draw's
 outcome linear predictor (itself a function of documented variables), fitted
-on simulated patients of the same context world and never on the rendered
-patients. Primary and positivity cells use only documented variables, so their
-identified ITE is the true ITE and no projection is fitted.
+on simulated patients of the same context world and generator (static worlds
+for ``notes_only``, worlds with their longitudinal trajectories for
+``longitudinal``) and never on the rendered patients. Primary and positivity
+cells use only documented variables, so their identified ITE is the true ITE
+and no projection is fitted.
 """
 
 from __future__ import annotations
@@ -18,10 +20,13 @@ import pandas as pd
 from sklearn.ensemble import HistGradientBoostingRegressor
 
 from heldout_bench.mechanisms import Draw, modifier_value
+from heldout_bench.streams import sample_longitudinal
 from heldout_bench.world import documented_view, sample_world
 
 PROJECTED_CELLS = ("secondary_mnar", "secondary_latent")
 SIMULATED_PATIENTS = 200_000
+#: Longitudinal patients simulated at a time; only their tables are kept.
+LONGITUDINAL_CHUNK = 5_000
 
 
 #: Deterministic functions of documented values (they add no information; they
@@ -46,10 +51,20 @@ def _features(draw: Draw, table: pd.DataFrame) -> pd.DataFrame:
     return view
 
 
-def default_simulator(draw: Draw) -> Callable[[int, np.random.Generator], pd.DataFrame]:
-    def simulate(n: int, rng: np.random.Generator) -> pd.DataFrame:
-        return sample_world(draw.context_spec, n, rng, with_visits=False).table
+def default_simulator(draw: Draw, generator: str) -> Callable[[int, np.random.Generator], pd.DataFrame]:
+    """Patient tables from the same world as the corpus the draw was fitted to."""
 
+    context = draw.context_spec
+    if generator == "notes_only":
+        def simulate(n: int, rng: np.random.Generator) -> pd.DataFrame:
+            return sample_world(context, n, rng, with_visits=False).table
+    elif generator == "longitudinal":
+        def simulate(n: int, rng: np.random.Generator) -> pd.DataFrame:
+            tables = [sample_longitudinal(context, min(LONGITUDINAL_CHUNK, n - start), rng).table
+                      for start in range(0, n, LONGITUDINAL_CHUNK)]
+            return pd.concat(tables, ignore_index=True)
+    else:
+        raise ValueError(f"unknown generator {generator!r}")
     return simulate
 
 
@@ -58,12 +73,21 @@ def projected_ite(
     table: pd.DataFrame,
     rng: np.random.Generator,
     *,
+    generator: str | None = None,
     n_simulated: int = SIMULATED_PATIENTS,
     simulate: Callable[[int, np.random.Generator], pd.DataFrame] | None = None,
 ) -> np.ndarray:
-    """``E[ITE | documented]`` for the rows of ``table`` (always fits the projection)."""
+    """``E[ITE | documented]`` for the rows of ``table`` (always fits the projection).
 
-    simulate = simulate or default_simulator(draw)
+    The simulated patients come from ``simulate``, or else from the world of
+    ``generator`` (required then), so that the projection is fitted on the
+    joint distribution the corpus was drawn from.
+    """
+
+    if simulate is None:
+        if generator is None:
+            raise ValueError("projected_ite needs the corpus generator or a simulator")
+        simulate = default_simulator(draw, generator)
     simulated = simulate(n_simulated, rng)
     target = draw.evaluate(simulated)["true_ite"]
     model = HistGradientBoostingRegressor(

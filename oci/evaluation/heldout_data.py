@@ -337,12 +337,19 @@ class HeldoutInputReader:
 
 @dataclass(frozen=True)
 class OracleBundle:
-    """Truths per cohort, plus the identified-estimand truths and DGP metadata."""
+    """Truths per cohort, the identified-estimand truths, overlap masks, and DGP metadata.
+
+    ``identified`` holds the cohorts whose identified ITE differs from the true
+    ITE (the MNAR and latent cells). ``overlap`` maps a cohort to its query
+    rows' ``true_in_overlap`` mask when some query row lies outside overlap
+    (the structural-positivity cells).
+    """
 
     truths: dict[str, CohortTruth]
     identified: dict[str, CohortTruth]
     metadata: dict[str, dict[str, Any]]
     hashes: dict[str, str]
+    overlap: dict[str, np.ndarray] = field(default_factory=dict)
 
 
 def load_truths(
@@ -368,6 +375,7 @@ def load_truths(
     root = Path(oracle_root)
     truths: dict[str, CohortTruth] = {}
     identified: dict[str, CohortTruth] = {}
+    overlap: dict[str, np.ndarray] = {}
     metadata: dict[str, dict[str, Any]] = {}
     hashes: dict[str, str] = {}
     cache: dict[str, pd.DataFrame] = {}
@@ -406,7 +414,10 @@ def load_truths(
             true_prop=column("true_prop"),
             ate_target=float(context["true_ite"].mean()),
         )
-        if "true_ite_identified" in frame.columns:
+        if "true_ite_identified" in frame.columns and not np.array_equal(
+            frame["true_ite_identified"].to_numpy(dtype=np.float64),
+            frame["true_ite"].to_numpy(dtype=np.float64),
+        ):
             identified[spec.cohort_id] = CohortTruth(
                 cohort_id=spec.cohort_id,
                 true_ite=query["true_ite_identified"].to_numpy(dtype=np.float64),
@@ -415,4 +426,9 @@ def load_truths(
                 true_prop=column("true_prop"),
                 ate_target=float(context["true_ite_identified"].mean()),
             )
-    return OracleBundle(truths=truths, identified=identified, metadata=metadata, hashes=hashes)
+        if "true_in_overlap" in frame.columns:
+            mask = query["true_in_overlap"].to_numpy(dtype=bool)
+            if not mask.all():
+                overlap[spec.cohort_id] = mask
+    return OracleBundle(truths=truths, identified=identified, metadata=metadata, hashes=hashes,
+                        overlap=overlap)

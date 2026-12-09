@@ -33,49 +33,105 @@ rows) and aggregates cohorts with equal weights:
   heterogeneity (a constant prediction scores 0), Pearson and Spearman
   correlations (a collapsed prediction scores 0, and the collapsed fraction is
   reported), and `false_het_sd` on null cohorts;
+* `pooled_het_skill`, the same ratio pooled over the non-null cohorts (one minus
+  the summed centered squared error over the summed true centered sum of
+  squares), so that a cohort whose true effects barely vary cannot dominate
+  the mean the way its unstable per-cohort ratio can;
 * risk and propensity RMSE and interval coverage and width where a method
   reports them.
 
 Two reference rows accompany every table: a zero prediction and the oracle
 constant ATE. Confidence intervals come from a two-stage cluster bootstrap
-(corpus, then draw); paired method differences are bootstrapped the same way
-and carry bootstrap p-values. The primary endpoints, Holm-adjusted within each
-arm, are P1, the mean `het_skill` of each model on cohorts with heterogeneity;
-P2, its paired CATE RMSE minus the methods file's `primary_comparator`; P4, its
-paired CATE RMSE minus the zero reference; and, at unsealing, P3, run 2 minus
-run 1 per model lineage.
+with 10,000 replicates (`--n-boot`): corpora with replacement, then
+data-generating draws with replacement within each drawn corpus. A draw's
+cohorts (its context sizes, which share the corpus's query patients and the
+draw's true effects) are resampled together, and each replicate is the
+equal-weight mean of the cohorts drawn (for `pooled_het_skill`, the pooled
+ratio over them). Paired method differences are bootstrapped the same way and
+carry two-sided bootstrap p-values, the smallest of which is `2 / (n_boot + 1)`.
+The primary endpoints, Holm-adjusted within each arm, are P1, the
+`pooled_het_skill` of each model, tested against 0; P2, its paired CATE RMSE
+minus the methods file's `primary_comparator`; P4, its paired CATE RMSE minus
+the zero reference; and, at unsealing, P3, run 2 minus run 1 per model lineage
+(paired CATE RMSE and pooled heterogeneity skill). At unsealing, run 2's re-predictions of run-1 models
+check determinism and are not tested again, so an arm's family holds P1, P2,
+and P4 of the run-1 models and of the run-2 models run 1 did not have, and P3.
 
-`oci/evaluation/cate_baselines.py` holds the classical baselines, run on the
-same features as the method they are compared with and preprocessed on context
-rows only: arm means, a constant cross-fitted AIPW ATE, T-, R-, and DR-learners
-with elastic-net or histogram gradient-boosting nuisances, and a causal forest.
-The doubly robust and R-learners clip cross-fitted propensities to
-`propensity_clip` (default 0.02–0.98). Their settings are frozen in
-`benchmarks/baseline_hparams.json` and may change only on the validation tier.
-They were chosen once by `scripts/tune_cate_baselines.py run` from the grid
-declared in advance in `benchmarks/baseline_tuning_v1.json`:
+The primary endpoints and the main tables (per arm, per arm and generator, and
+per arm, generator, and context size) use the true ITE on primary cells only
+(`dgp_cell` `primary`). Secondary cells are never pooled with them: each is
+summarized on its own (groups `ARM:CELL` and `ARM:CELL/GENERATOR`) under the
+true ITE, and under the estimand the cell exists for, which is scored only
+there. That estimand is `identified` (`true_ite_identified`, wherever it
+differs from the true ITE: the MNAR and latent-frailty cells) or `in_overlap`
+and `outside_overlap` (the true ITE on the query rows with `true_in_overlap`
+true or false, without the cohort-level ATE: the structural-positivity cells),
+in groups `ESTIMAND:ARM:CELL`.
 
-* tuning cohorts: in each validation corpus, the 3 of 12 draws with the
-  smallest salted SHA-256, at every context size (a quarter of the validation
-  cohorts);
-* candidates: per baseline, the product of its listed settings, the first being
-  the settings before tuning;
-* selection: the lowest equal-weight mean CATE RMSE on the tuning cohorts, with
-  ties going to the earlier candidate.
+`oci/evaluation/cate_baselines.py` holds the classical baselines, preprocessed
+on context rows only: arm means, a constant cross-fitted AIPW ATE, T-, R-, and
+DR-learners with elastic-net or histogram gradient-boosting nuisances, and a
+causal forest, grown serially because threaded tree fitting changes its
+predictions in the last bits from run to run. The doubly robust and R-learners clip cross-fitted propensities
+to `propensity_clip` (default 0.02–0.98). An integer setting may scale with the
+rows a learner is fitted on, `{"coef": c, "power": p, "min": a, "max": b}`
+resolving to `clip(round(c · n^p), a, b)`, so leaf sizes can follow the context
+size.
 
-The script featurizes each tuning cohort once and fits every candidate on the
-cached matrices, and writes `report.md`, `report.json`, and
-`baseline_hparams_selected.json`. `scripts/tune_cate_baselines.py holdout
---results RESULTS.json` summarizes a validation run on the cohorts outside the
-tuning subset, on the tuning cohorts, and on all cohorts; validation results
-for the baselines are reported both ways.
+The baselines run as two suites, each a `baselines` entry of the methods file
+with its own featurizer and settings file:
 
-`oci/evaluation/sealed_featurizers.py` provides a
-label-free featurizer for text cohorts (TF-IDF SVD, the most recent value of
-every `words number` pair, and the structured stream summary), fitted on each
-cohort's context rows. `oci/evaluation/pfn_inference.py` adds statistical
-inference to the PFNs: cross-fitted nuisances, an AIPW ATE with an
-influence-function interval, and the best linear projection test.
+| Suite | Featurizer | Settings | Baselines |
+|---|---|---|---|
+| `baselines` | `oci.evaluation.sealed_featurizers:text_stream`: TF-IDF SVD of the notes, the most recent value of every `words number` pair, and the structured stream summary | `benchmarks/baseline_hparams.json` | all, under their own names |
+| `baselines_option_a` | `oci.evaluation.sealed_fm_methods:option_a`: the Option-A matrices the tabular PFN conditions on (same backbone, preset, and per-patient encodings) | `benchmarks/baseline_hparams_option_a.json` | arm means, the gradient-boosting learners, and the causal forest, named with `_option_a` |
+
+The elastic-net learners run only on the text-stream features; on the
+Option-A matrices (several hundred columns) their nuisance cross-validation
+would cost more than every other method together. The P2 comparator is the
+causal forest on the Option-A matrices (`causal_forest_option_a`), so P2
+compares each model with a classical estimator given exactly its features.
+Both featurizers fit every piece on the cohort's context rows. With `--jobs`
+above 1 a suite's cohorts are featurized in the main process in cohort order
+(so the Option-A featurizer, which needs a GPU, encodes each corpus once) and
+fitted in worker processes.
+
+Settings may change only on the validation tier. They were chosen by
+`scripts/tune_cate_baselines.py run` from the grid declared in advance in
+`benchmarks/baseline_tuning_v2.json` (an earlier one-suite grid,
+`benchmarks/baseline_tuning_v1.json`, chose the settings the v2 grid starts
+from):
+
+* tuning cohorts: in each validation corpus, the 3 of the 12 scheduled draws
+  with the smallest salted SHA-256, at every context size (a quarter of the
+  scheduled validation cohorts; supplement draws never enter), scored on their
+  primary cells;
+* candidates: per suite and baseline, the product of its listed settings, the
+  first being the setting the v1 grid selected and the others row-scaled leaf
+  sizes for the forest and gradient-boosting learners;
+* selection: per suite, the lowest equal-weight mean CATE RMSE on the scored
+  tuning cohorts, with ties going to the earlier candidate.
+
+The script featurizes each tuning cohort once per suite (one task per corpus;
+`--feature-jobs 1` for the GPU featurizer), fits every candidate on the cached
+matrices, and writes `report.md`, `report.json`, and one
+`baseline_hparams_selected_<suite>.json` per suite. A cohort's causal-forest
+candidates, which differ only in leaf size and depth, share one nuisance fit
+and refit only the final forest; the predictions equal those of separate fits.
+`--reuse-from` copies an earlier tuning run's predictions for every candidate
+whose resolved settings, featurizer entry, and cohort feature matrices are
+identical, except the baselines named in `--refit`. `scripts/tune_cate_baselines.py
+holdout --results RESULTS.json` summarizes a validation run's primary cells on
+the cohorts outside the tuning subset, on the tuning cohorts, and on all
+cohorts; validation results for the baselines are reported both ways.
+
+`oci/evaluation/pfn_inference.py` adds statistical inference to the PFNs:
+cross-fitted nuisances, an AIPW ATE with an influence-function interval, and
+the best linear projection test. Each primary group of a validation or
+unsealed report also tabulates interval coverage and width for the methods
+that give intervals: the ATE intervals of the foundation models, the doubly
+robust baselines, and the causal forest (scored against the context rows' mean
+true ITE), and the forest's per-patient CATE intervals.
 
 The development scripts report the same harness:
 `oci.tabular_pfn.cli evaluate`, `oci.longitudinal.option_b evaluate`,
@@ -110,6 +166,8 @@ python -m heldout_bench.cli finalize --arm pilot
 python -m heldout_bench.cli report --arm pilot
 # Validation arm (resumable; --generator and --corpus restrict the work)
 python -m heldout_bench.cli generate --arm validation $WRITER
+# Supplement draws for corpora generated before them (no writer; resumable)
+python -m heldout_bench.cli supplement --arm validation --jobs 16
 python -m heldout_bench.cli finalize --arm validation
 python -m heldout_bench.cli verify --arm validation
 # After the specification is approved: record its hash and the code hash
@@ -119,6 +177,15 @@ export OCI_HELDOUT_ORACLE_ROOT=/path/outside/the/repository   # holds a SEALED m
 python -m heldout_bench.cli generate --arm test_iid $WRITER
 python -m heldout_bench.cli finalize --arm test_iid
 ```
+
+Each validation corpus also has one supplement draw after its 12 scheduled
+ones (`d12`): structural positivity on notes-only corpora and MNAR
+documentation on longitudinal ones, the cells that otherwise appear first in
+`test_iid`. Supplement draws take the draw indices after the shuffled schedule
+and are fitted to the corpus's saved patient table, so they need no writer and
+leave the scheduled draws unchanged; `generate` adds them to a new corpus, and
+`supplement` (`--generator`, `--corpus`, `--n-simulated`, `--jobs` corpora in
+parallel) to a corpus generated before them. Test arms have none.
 
 `generate` options for the writer: `--writer databricks` (`--model` is the full
 gateway endpoint name; `--databricks-profile`, `--databricks-host`, `--effort`,
@@ -149,10 +216,10 @@ in a methods file (schema `oci_sealed_methods_v1`; `oci/evaluation/sealed_method
 
 The foundation models run through two factories in
 `oci/evaluation/sealed_fm_methods.py`. `benchmarks/sealed_methods_run1.json`
-lists the run-1 methods: the baselines, PFN v5 s45k, Option B v8 s1300,
+lists the run-1 methods: both baseline suites, PFN v5 s45k, Option B v8 s1300,
 frozen-head s100, and co-adapt s1200. `benchmarks/sealed_methods_run2.json`
-lists the run-2 methods: the same baselines, PFN `v5_fixed` s45k and co-adapt
-`coadapt_fixed`, and re-predictions of the four run-1 models. A `lineage` tag
+lists the run-2 methods: the same baseline suites, PFN `v5_fixed` s45k and
+co-adapt `coadapt_fixed`, and re-predictions of the four run-1 models. A `lineage` tag
 (`tabular_pfn`, `coadapt`) pairs each retrained model with its run-1
 predecessor for P3; the re-predictions carry none.
 
@@ -205,57 +272,62 @@ then writes and prints one report covering both runs, the primary endpoints
 (Holm-adjusted), the run-2-minus-run-1 change per model lineage, and whether
 re-predicted methods reproduced their run-1 predictions.
 
-### Oracle-covariate ceiling
+### Oracle-covariate ceilings
 
 `python -m oci.evaluation.sealed ceiling` runs the methods of an
 oracle-covariate methods file on each cohort's true patient characteristics
 instead of its records, scores them like any run, and with `--compare` reports
-per-cohort paired differences from an ordinary run of the same methods. The gap
-between the two is accuracy lost between the records and the features (text
-representation and extraction); what remains in the ceiling is the estimator's
-own error.
+per-cohort paired differences from an ordinary run of the same methods. The
+covariates come from the `oracle/world.parquet` table beside each corpus's
+oracle, in one of two forms, named by the methods file's `covariates`:
 
-The covariates come from the `oracle/world.parquet` table beside each corpus's
-oracle: every column except identifiers (`patient_id`, `patient_index`,
-`is_query`), documentation flags (`doc_*`), and latent variables (`latent_*`,
-which no record states). That is demographics, labs, comorbidities, frailty
-deficits, the context's disease features, derived indices (creatinine
-clearance, frailty index, bands), and for longitudinal corpora the stream
-summaries the mechanisms use. In the latent-frailty cells the ceiling therefore
-reaches only the identified effect. Categorical columns are one-hot encoded over
-the levels in the context rows; a column missing for any row (time since
-discharge) gets a missingness indicator and the context median; columns
-constant over the context rows are dropped.
+| `covariates` | Methods file | Run kind | Covariates |
+|---|---|---|---|
+| `documented` | `benchmarks/sealed_ceiling_documented_methods.json` | `documented_covariate_ceiling` | What a perfect reader of the record would extract: the raw values the notes state (demographics, labs, ECOG, comorbidities, frailty deficits, medication count, neuropathy grade, and the context's disease features), with each value a patient's notes do not document (`doc_<name>` false) set missing. The quantities the mechanisms derive from them (creatinine clearance, the polypharmacy deficit, frailty count and index, the Calvert term, guideline bands, the LDH ratio) and the mechanisms' stream summaries are left out; longitudinal cohorts add the structured-stream summary every featurizer computes from the inputs |
+| `engineered` | `benchmarks/sealed_ceiling_engineered_methods.json` | `engineered_covariate_ceiling` | Every column except identifiers (`patient_id`, `patient_index`, `is_query`), documentation flags, and latent variables (`latent_*`, which no record states): the raw values regardless of documentation, plus the derived indices and, for longitudinal corpora, the stream summaries the mechanisms use |
+
+The gap between the ordinary run and the documented ceiling is accuracy lost
+turning records into features (text representation and extraction); the gap
+between the documented and engineered ceilings is what the mechanism's own
+derived features add for the estimator; what remains in the engineered
+ceiling is the estimator's own error. In the latent-frailty cells both
+ceilings reach only the identified effect. Categorical columns are one-hot
+encoded over the levels in the context rows; a column missing for any row (an
+undocumented value, time since discharge) gets a missingness indicator and the
+context median; columns constant over the context rows are dropped.
 
 Reading true covariates before predicting is the one deliberate exception to
 the input/oracle separation, so it has its own command, reader
 (`OracleCovariateReader`), and output directory
-(`artifacts/heldout_eval/<tier>/oracle_covariate_ceiling/` by default). The
-factories in `oci/evaluation/sealed_ceiling.py` refuse ordinary cohort inputs,
-so they fail inside `predict` or `run`. On the test tier the command runs only
-after `unseal` has been logged, and writes under
-`$OCI_HELDOUT_ORACLE_ROOT/unsealed/oracle_covariate_ceiling/`.
-`benchmarks/sealed_ceiling_methods.json` lists the classical baselines on the
-true covariates, PFN v5 s45k and PFN `v5_fixed` s45k, and the tabular heads of
-Option B v8 s1300, co-adapt s1200, and co-adapt `coadapt_fixed` (`compare_to`
-names a method's counterpart in the ordinary run; frozen-head s100's head is
-PFN v5 s45k unchanged).
+(`artifacts/heldout_eval/<tier>/<run kind>/` by default). The factories in
+`oci/evaluation/sealed_ceiling.py` refuse ordinary cohort inputs, so they fail
+inside `predict` or `run`, and a methods file whose entries do not all use its
+`covariates` is refused. On the test tier the command runs only after `unseal`
+has been logged, and writes under `$OCI_HELDOUT_ORACLE_ROOT/unsealed/<run kind>/`.
+Both methods files list both baseline suites' settings on the true covariates,
+PFN v5 s45k and PFN `v5_fixed` s45k, and the tabular heads of Option B v8
+s1300, co-adapt s1200, and co-adapt `coadapt_fixed` (`compare_to` names a
+method's counterpart in the ordinary run; frozen-head s100's head is PFN v5
+s45k unchanged).
 
 | Factory | Method |
 |---|---|
-| `oci.evaluation.sealed_ceiling:oracle_covariates` | Featurizer for a `baselines` entry |
-| `oci.evaluation.sealed_ceiling:tabular_pfn` (`run_dir`, `checkpoint`, `crossfit_folds`, `device`) | `SparseTabularCausalPFN` zero-shot on the true covariates |
-| `oci.evaluation.sealed_ceiling:option_b_head` (`run_dir`, `checkpoint`, `crossfit_folds`, `device`) | A Stage-3 model's tabular head alone (no text, no learned columns) on the true covariates |
+| `oci.evaluation.sealed_ceiling:oracle_covariates` (`covariates`) | Featurizer for a `baselines` entry |
+| `oci.evaluation.sealed_ceiling:tabular_pfn` (`run_dir`, `checkpoint`, `crossfit_folds`, `device`, `covariates`) | `SparseTabularCausalPFN` zero-shot on the true covariates |
+| `oci.evaluation.sealed_ceiling:option_b_head` (`run_dir`, `checkpoint`, `crossfit_folds`, `device`, `covariates`) | A Stage-3 model's tabular head alone (no text, no learned columns) on the true covariates |
 
 ```bash
-python -m oci.evaluation.sealed ceiling --tier validation \
-  --methods benchmarks/sealed_ceiling_methods.json \
-  --compare artifacts/heldout_eval/validation/pool5000/results.json
+for kind in documented engineered; do
+  python -m oci.evaluation.sealed ceiling --tier validation \
+    --methods benchmarks/sealed_ceiling_${kind}_methods.json \
+    --compare artifacts/heldout_eval/validation/pool5000/results.json
+done
 ```
 
 `--only` predicts the named methods without scoring (rerun without it to
 score); predictions resume like `predict`. The results file records the
 SHA-256 of every true-covariate table read, and each comparison is written as
-`comparison_<run_kind>.md` and `.json` beside it: per arm, per context size,
-per generator, and per generator and size, the notes and covariate means and
-their paired difference with a cluster-bootstrap interval.
+`comparison_<run_kind>.md` and `.json` beside it: on primary cells per arm,
+per context size, per generator, and per generator and size, and for each
+secondary cell per arm, the notes and covariate means and their paired
+difference with a cluster-bootstrap interval.

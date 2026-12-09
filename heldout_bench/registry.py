@@ -115,6 +115,28 @@ def draw_schedule(arm: str, generator: str) -> list[tuple[str, str]]:
     raise ValueError(f"unknown generator {generator!r}")
 
 
+#: Draws appended after a corpus's shuffled schedule, at the next draw indices,
+#: so the scheduled draws are unchanged: the validation arm's only
+#: structural-positivity and longitudinal MNAR draws, which exercise those
+#: cells' scoring and projection before any test arm exists.
+SUPPLEMENT_DRAWS: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {
+    ("validation", "notes_only"): (("V", "secondary_positivity"),),
+    ("validation", "longitudinal"): (("V", "secondary_mnar"),),
+}
+
+
+def supplement_schedule(arm: str, generator: str) -> list[tuple[str, str]]:
+    """``(mechanism, cell)`` of the draws appended after the shuffled schedule."""
+
+    return list(SUPPLEMENT_DRAWS.get((arm, generator), ()))
+
+
+def supplement_regime(corpus_index: int, position: int) -> str:
+    """Supplement regimes cycle benefit, harm, crossover, null over an arm's corpora."""
+
+    return REGIMES[(corpus_index + position) % len(REGIMES)]
+
+
 def seed_sequence(
     entropy: int,
     arm: str,

@@ -3,20 +3,28 @@
 Every foundation-model evaluation path scores predictions with this module so
 that metric definitions, reference rows, and uncertainty are identical across
 suites. A cohort is one synthetic study: a context the method learns from and
-query rows it predicts. The unit of analysis is the cohort; cohorts that share
-a text corpus are clustered for the bootstrap.
+query rows it predicts. The unit of analysis is the cohort. The bootstrap
+resamples text corpora, then data-generating draws within each corpus; the
+cohorts of one draw (its context sizes, which share query patients and true
+effects) are resampled together.
 
 CATE RMSE mixes two errors, ``RMSE^2 = (ATE error)^2 + centered MSE``, so the
 module reports them separately: getting the cohort's average effect right
 (``ate_bias``, ``ate_abs``) and getting individual deviations from it right
 (``centered_rmse``, ``het_skill``, rank correlation). Reference rows (a zero
 predictor and the oracle constant ATE) are yardsticks, not competitors.
+
+``het_skill`` is a per-cohort ratio, unstable on cohorts whose true effects
+barely vary. ``pooled_het_skill`` pools the ratio over non-null cohorts:
+``1 - sum(centered squared error) / sum(true centered sum of squares)``, so a
+cohort counts in proportion to its true heterogeneity; its interval comes from
+the same two-stage bootstrap (``aggregate_pooled_skill``).
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 from typing import Any
 
@@ -29,12 +37,20 @@ COLLAPSE_TOL = 1e-6
 #: True-ITE standard deviation at or below which a cohort has no heterogeneity.
 NULL_TOL = 1e-4
 
+#: Bootstrap replicates for every interval and p-value. The smallest two-sided
+#: p-value is ``2 / (n_boot + 1)``, so this must stay large enough for Holm
+#: adjustment over a whole endpoint family.
+DEFAULT_N_BOOT = 10_000
+#: Upper bound on the elements of one vectorized block of bootstrap replicates.
+_BOOT_BLOCK_ELEMENTS = 4_000_000
+
 ZERO_REFERENCE = "reference:zero"
 ORACLE_CONSTANT_REFERENCE = "reference:oracle_constant_ate"
 REFERENCE_METHODS = frozenset({ZERO_REFERENCE, ORACLE_CONSTANT_REFERENCE})
 
 #: Pre-specified primary metrics, in reporting order.
 PRIMARY_METRICS: tuple[str, ...] = (
+    "pooled_het_skill",
     "het_skill",
     "centered_rmse",
     "ate_abs",
@@ -55,7 +71,11 @@ SECONDARY_METRICS: tuple[str, ...] = (
     "ate_ci_width",
 )
 #: Metrics where larger values are better (all others are errors).
-HIGHER_IS_BETTER = frozenset({"het_skill", "spearman", "pearson", "cate_coverage", "ate_covered"})
+HIGHER_IS_BETTER = frozenset(
+    {"pooled_het_skill", "het_skill", "spearman", "pearson", "cate_coverage", "ate_covered"}
+)
+#: Pooled metrics: a ratio of sums over cohorts, not a mean of per-cohort values.
+POOLED_METRICS = frozenset({"pooled_het_skill"})
 
 
 def _as_vector(values: Any, *, name: str, length: int | None = None) -> np.ndarray:
@@ -218,13 +238,17 @@ def cohort_metrics(
         "pearson": None,
         "spearman": None,
         "het_skill": None,
+        "het_sse": None,
+        "het_sst": None,
         "false_het_sd": None,
     }
     if null_cohort:
         out["false_het_sd"] = pred_sd
     else:
         denominator = float(np.sum((t - t.mean()) ** 2))
-        out["het_skill"] = float(1.0 - np.sum(centered_error**2) / denominator)
+        out["het_sse"] = float(np.sum(centered_error**2))
+        out["het_sst"] = denominator
+        out["het_skill"] = float(1.0 - out["het_sse"] / denominator)
         if collapsed:
             out["pearson"] = 0.0
             out["spearman"] = 0.0
@@ -285,46 +309,89 @@ def reference_predictions(
     ]
 
 
-def _cluster_index(records: Sequence[Mapping[str, Any]]) -> list[np.ndarray]:
-    clusters: dict[str, list[int]] = {}
+def _cluster_index(records: Sequence[Mapping[str, Any]]) -> list[list[np.ndarray]]:
+    """Record indices grouped by corpus, then by data-generating draw within it.
+
+    A record's corpus is ``corpus_id`` (or, without one, its cohort) and its
+    draw is ``dgp_id`` (or its cohort), so a record without either is its own
+    cluster and draw.
+    """
+
+    corpora: dict[str, dict[str, list[int]]] = {}
     for index, record in enumerate(records):
-        key = record.get("corpus_id") or record["cohort_id"]
-        clusters.setdefault(str(key), []).append(index)
-    return [np.asarray(members, dtype=np.int64) for _, members in sorted(clusters.items())]
+        corpus = str(record.get("corpus_id") or record["cohort_id"])
+        draw = str(record.get("dgp_id") or record["cohort_id"])
+        corpora.setdefault(corpus, {}).setdefault(draw, []).append(index)
+    return [
+        [np.asarray(members, dtype=np.int64) for _, members in sorted(draws.items())]
+        for _, draws in sorted(corpora.items())
+    ]
 
 
-def _bootstrap_means(
-    values: np.ndarray,
-    clusters: list[np.ndarray],
+def _bootstrap_ratios(
+    numerators: np.ndarray,
+    denominators: np.ndarray | None,
+    clusters: list[list[np.ndarray]],
     *,
     n_boot: int,
     seed: int,
 ) -> np.ndarray:
-    """Two-stage cluster bootstrap of the equal-weight cohort mean.
+    """Two-stage cluster bootstrap of ratios of sums over the cohorts drawn.
 
-    Resample clusters with replacement, then cohorts within each drawn cluster
-    with replacement. With a single cluster this reduces to resampling cohorts.
+    Stage 1 resamples corpora with replacement; stage 2 resamples draws with
+    replacement within each drawn corpus, keeping every cohort of a draw
+    together. ``numerators`` is ``(k, n)``; a replicate of row ``j`` is the sum
+    of its numerators over the cohorts drawn divided by the sum of
+    ``denominators[j]`` (the cohort count when ``denominators`` is ``None``).
+    Every row uses the same resamples. Returns ``(k, n_boot)``. With one
+    corpus this resamples draws; with one cohort per draw, cohorts.
     """
 
     rng = np.random.default_rng(seed)
-    sizes = np.asarray([c.shape[0] for c in clusters], dtype=np.int64)
+    numerators = np.atleast_2d(np.asarray(numerators, dtype=np.float64))
+    if denominators is None:
+        denominators = np.ones_like(numerators)
+    denominators = np.atleast_2d(np.asarray(denominators, dtype=np.float64))
+    draws = [draw for corpus in clusters for draw in corpus]
+    draw_sum = np.stack([numerators[:, draw].sum(axis=1) for draw in draws], axis=1)
+    draw_count = np.stack([denominators[:, draw].sum(axis=1) for draw in draws], axis=1)
+    sizes = np.asarray([len(corpus) for corpus in clusters], dtype=np.int64)
     starts = np.concatenate([[0], np.cumsum(sizes)[:-1]]).astype(np.int64)
-    flat = np.asarray(values, dtype=np.float64)[np.concatenate(clusters)]
-    n_clusters = len(clusters)
-    means = np.empty(n_boot, dtype=np.float64)
-    for b in range(n_boot):
-        drawn = rng.integers(0, n_clusters, size=n_clusters)
-        reps = np.repeat(drawn, sizes[drawn])
-        picks = starts[reps] + (rng.random(reps.shape[0]) * sizes[reps]).astype(np.int64)
-        means[b] = flat[picks].mean()
-    return means
+    n_clusters, width = len(clusters), int(sizes.max())
+    block = max(1, _BOOT_BLOCK_ELEMENTS // (n_clusters * width))
+    slots = np.arange(width)
+    ratios = np.empty((numerators.shape[0], n_boot), dtype=np.float64)
+    for low in range(0, n_boot, block):
+        m = min(block, n_boot - low)
+        drawn = rng.integers(0, n_clusters, size=(m, n_clusters))
+        size = sizes[drawn][..., None]
+        picks = starts[drawn][..., None] + rng.integers(0, size, size=(m, n_clusters, width))
+        keep = slots < size
+        for row in range(numerators.shape[0]):
+            total = np.where(keep, draw_sum[row][picks], 0.0).sum(axis=(1, 2))
+            count = np.where(keep, draw_count[row][picks], 0.0).sum(axis=(1, 2))
+            ratios[row, low:low + m] = total / count
+    return ratios
+
+
+def _bootstrap_means(
+    values: np.ndarray,
+    clusters: list[list[np.ndarray]],
+    *,
+    n_boot: int,
+    seed: int,
+) -> np.ndarray:
+    """Two-stage cluster bootstrap of the equal-weight cohort mean (``_bootstrap_ratios``)."""
+
+    return _bootstrap_ratios(np.asarray(values, dtype=np.float64)[None, :], None, clusters,
+                             n_boot=n_boot, seed=seed)[0]
 
 
 def aggregate(
     records: Sequence[Mapping[str, Any]],
     metric: str,
     *,
-    n_boot: int = 2000,
+    n_boot: int = DEFAULT_N_BOOT,
     seed: int = 0,
     ci: float = 0.95,
     null_value: float | None = None,
@@ -346,6 +413,7 @@ def aggregate(
         "ci_low": None,
         "ci_high": None,
         "clusters": 0,
+        "draws": 0,
     }
     if not usable:
         return result
@@ -354,6 +422,7 @@ def aggregate(
     result["mean"] = float(values.mean())
     result["median"] = float(np.median(values))
     result["clusters"] = len(clusters)
+    result["draws"] = sum(len(corpus) for corpus in clusters)
     if n_boot > 0 and len(usable) > 1:
         means = _bootstrap_means(values, clusters, n_boot=n_boot, seed=seed)
         tail = (1.0 - ci) / 2.0
@@ -361,6 +430,101 @@ def aggregate(
         result["ci_high"] = float(np.quantile(means, 1.0 - tail))
         if null_value is not None:
             result["p_value"] = bootstrap_p_value(means, null_value)
+    return result
+
+
+def aggregate_pooled_skill(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    n_boot: int = DEFAULT_N_BOOT,
+    seed: int = 0,
+    ci: float = 0.95,
+    null_value: float | None = None,
+) -> dict[str, Any]:
+    """``pooled_het_skill`` over non-null cohorts, with a cluster-bootstrap interval.
+
+    ``1 - sum(het_sse) / sum(het_sst)`` over cohorts where both are defined
+    (null cohorts and records scored before these fields existed are left out
+    and counted). With ``null_value``, a two-sided bootstrap p-value as in
+    :func:`aggregate`.
+    """
+
+    usable = [r for r in records if r.get("het_sse") is not None and r.get("het_sst") is not None]
+    result: dict[str, Any] = {
+        "metric": "pooled_het_skill",
+        "cohorts": len(usable),
+        "undefined_cohorts": len(records) - len(usable),
+        "mean": None,
+        "median": None,
+        "ci_low": None,
+        "ci_high": None,
+        "clusters": 0,
+        "draws": 0,
+    }
+    if not usable:
+        return result
+    sse = np.asarray([float(r["het_sse"]) for r in usable], dtype=np.float64)
+    sst = np.asarray([float(r["het_sst"]) for r in usable], dtype=np.float64)
+    clusters = _cluster_index(usable)
+    result["mean"] = float(1.0 - sse.sum() / sst.sum())
+    result["clusters"] = len(clusters)
+    result["draws"] = sum(len(corpus) for corpus in clusters)
+    if n_boot > 0 and len(usable) > 1:
+        skills = 1.0 - _bootstrap_ratios(sse[None, :], sst[None, :], clusters, n_boot=n_boot, seed=seed)[0]
+        tail = (1.0 - ci) / 2.0
+        result["ci_low"] = float(np.quantile(skills, tail))
+        result["ci_high"] = float(np.quantile(skills, 1.0 - tail))
+        if null_value is not None:
+            result["p_value"] = bootstrap_p_value(skills, null_value)
+    return result
+
+
+def paired_pooled_skill_difference(
+    records: Sequence[Mapping[str, Any]],
+    method_a: str,
+    method_b: str,
+    *,
+    n_boot: int = DEFAULT_N_BOOT,
+    seed: int = 0,
+    ci: float = 0.95,
+) -> dict[str, Any]:
+    """``pooled_het_skill(a) - pooled_het_skill(b)`` on shared non-null cohorts, with a cluster CI.
+
+    Both methods are scored against the same truths, so the difference is
+    ``(sum sse_b - sum sse_a) / sum sst`` and is resampled jointly.
+    """
+
+    by_method: dict[str, dict[str, Mapping[str, Any]]] = {method_a: {}, method_b: {}}
+    for record in records:
+        method = record.get("method")
+        if method in by_method:
+            by_method[method][str(record["cohort_id"])] = record
+    paired = []
+    for cohort in sorted(set(by_method[method_a]) & set(by_method[method_b])):
+        a, b = by_method[method_a][cohort], by_method[method_b][cohort]
+        if a.get("het_sse") is None or b.get("het_sse") is None:
+            continue
+        paired.append({"cohort_id": cohort, "corpus_id": a.get("corpus_id"), "dgp_id": a.get("dgp_id"),
+                       "gain": float(b["het_sse"]) - float(a["het_sse"]), "het_sst": float(a["het_sst"])})
+    result: dict[str, Any] = {
+        "metric": "pooled_het_skill", "method_a": method_a, "method_b": method_b,
+        "cohorts": len(paired), "mean": None, "median": None, "ci_low": None, "ci_high": None,
+        "clusters": 0, "draws": 0,
+    }
+    if not paired:
+        return result
+    gain = np.asarray([r["gain"] for r in paired], dtype=np.float64)
+    sst = np.asarray([r["het_sst"] for r in paired], dtype=np.float64)
+    clusters = _cluster_index(paired)
+    result["mean"] = float(gain.sum() / sst.sum())
+    result["clusters"] = len(clusters)
+    result["draws"] = sum(len(corpus) for corpus in clusters)
+    if n_boot > 0 and len(paired) > 1:
+        diffs = _bootstrap_ratios(gain[None, :], sst[None, :], clusters, n_boot=n_boot, seed=seed)[0]
+        tail = (1.0 - ci) / 2.0
+        result["ci_low"] = float(np.quantile(diffs, tail))
+        result["ci_high"] = float(np.quantile(diffs, 1.0 - tail))
+        result["p_value"] = bootstrap_p_value(diffs, 0.0)
     return result
 
 
@@ -392,7 +556,7 @@ def paired_difference(
     method_b: str,
     metric: str,
     *,
-    n_boot: int = 2000,
+    n_boot: int = DEFAULT_N_BOOT,
     seed: int = 0,
     ci: float = 0.95,
 ) -> dict[str, Any]:
@@ -414,6 +578,7 @@ def paired_difference(
             {
                 "cohort_id": cohort,
                 "corpus_id": a.get("corpus_id"),
+                "dgp_id": a.get("dgp_id"),
                 "difference": float(a[metric]) - float(b[metric]),
             }
         )
@@ -426,7 +591,7 @@ def summarize(
     records: Sequence[Mapping[str, Any]],
     *,
     metrics: Sequence[str] = PRIMARY_METRICS + SECONDARY_METRICS,
-    n_boot: int = 2000,
+    n_boot: int = DEFAULT_N_BOOT,
     seed: int = 0,
 ) -> dict[str, dict[str, Any]]:
     """Per-method aggregates of every metric, plus collapse and null-cohort counts."""
@@ -437,15 +602,20 @@ def summarize(
     summary: dict[str, dict[str, Any]] = {}
     for method in sorted(methods):
         rows = methods[method]
+        clusters = _cluster_index(rows)
         entry: dict[str, Any] = {
             "cohorts": len(rows),
-            "clusters": len(_cluster_index(rows)),
+            "clusters": len(clusters),
+            "draws": sum(len(corpus) for corpus in clusters),
             "null_cohorts": int(sum(bool(r.get("null_cohort")) for r in rows)),
             "collapsed_fraction": float(np.mean([bool(r.get("collapsed")) for r in rows])),
             "reference": method in REFERENCE_METHODS,
         }
         for metric in metrics:
-            if any(metric in r for r in rows):
+            if metric == "pooled_het_skill":
+                if any("het_sse" in r for r in rows):
+                    entry[metric] = aggregate_pooled_skill(rows, n_boot=n_boot, seed=seed)
+            elif any(metric in r for r in rows):
                 entry[metric] = aggregate(rows, metric, n_boot=n_boot, seed=seed)
         summary[method] = entry
     return summary
@@ -475,6 +645,36 @@ def to_markdown(
         cells = [_format_aggregate(entry.get(metric)) for metric in metrics]
         lines.append(f"| {label} | {entry.get('cohorts', 0)} | " + " | ".join(cells) + " |")
     return "\n".join(lines)
+
+
+def restrict_rows(
+    prediction: CohortPrediction, truth: CohortTruth, keep: np.ndarray
+) -> tuple[CohortPrediction, CohortTruth]:
+    """A cohort's prediction and truth on a subset of its query rows.
+
+    The cohort-level ATE estimate and its target are dropped: they refer to the
+    whole cohort, not to the subset.
+    """
+
+    keep = np.asarray(keep, dtype=bool).reshape(-1)
+    if keep.shape != truth.true_ite.shape or prediction.cate.shape != keep.shape:
+        raise ValueError("the row mask must match the cohort's query rows")
+
+    def cut(value: np.ndarray | None) -> np.ndarray | None:
+        return None if value is None else value[keep]
+
+    sub_prediction = replace(
+        prediction,
+        **{name: cut(getattr(prediction, name))
+           for name in ("cate", "mu0", "mu1", "mu0_sd", "mu1_sd", "prop", "cate_lo", "cate_hi")},
+        ate=None, ate_lo=None, ate_hi=None,
+    )
+    sub_truth = replace(
+        truth,
+        **{name: cut(getattr(truth, name)) for name in ("true_ite", "true_y0", "true_y1", "true_prop")},
+        ate_target=None,
+    )
+    return sub_prediction, sub_truth
 
 
 def score_cohorts(
@@ -557,7 +757,7 @@ def legacy_summary(pairs: Sequence[tuple[CohortPrediction, CohortTruth]]) -> dic
 def evaluate_pairs(
     pairs: Sequence[tuple[CohortPrediction, CohortTruth]],
     *,
-    n_boot: int = 2000,
+    n_boot: int = DEFAULT_N_BOOT,
     seed: int = 0,
     include_references: bool = True,
 ) -> dict[str, Any]:

@@ -10,11 +10,16 @@ from oci.evaluation.cate_metrics import (
     ZERO_REFERENCE,
     CohortPrediction,
     CohortTruth,
+    _bootstrap_means,
+    _bootstrap_ratios,
+    _cluster_index,
     aggregate,
+    aggregate_pooled_skill,
     cohort_metrics,
     evaluate_pairs,
     legacy_summary,
     paired_difference,
+    paired_pooled_skill_difference,
     records_to_pairs,
     reference_predictions,
     score_cohorts,
@@ -135,6 +140,51 @@ def test_bootstrap_resamples_whole_clusters():
         [{**r, "corpus_id": r["cohort_id"]} for r in records], "v", n_boot=2000, seed=1
     )
     assert unclustered["ci_high"] - unclustered["ci_low"] < 0.5
+
+
+def test_bootstrap_keeps_the_cohorts_of_a_draw_together():
+    # One corpus, two draws of three context sizes each: a replicate draws two
+    # draws, so its mean is 0, 1/2, or 1, never a mix of single cohorts.
+    records = [
+        {"cohort_id": f"{d}/n{n}", "corpus_id": "A", "dgp_id": d, "v": value}
+        for d, value in (("d0", 0.0), ("d1", 1.0))
+        for n in (100, 200, 400)
+    ]
+    means = _bootstrap_means(
+        np.asarray([r["v"] for r in records]), _cluster_index(records), n_boot=500, seed=0
+    )
+    assert set(np.round(means, 12)) <= {0.0, 0.5, 1.0}
+    out = aggregate(records, "v", n_boot=2000, seed=0)
+    assert out["clusters"] == 1 and out["draws"] == 2
+    assert out["ci_low"] == 0.0 and out["ci_high"] == 1.0
+    # Without draw ids every cohort is its own draw and the interval narrows.
+    loose = aggregate([{k: v for k, v in r.items() if k != "dgp_id"} for r in records], "v",
+                      n_boot=2000, seed=0)
+    assert loose["draws"] == 6 and loose["ci_high"] - loose["ci_low"] < 1.0
+
+
+def test_bootstrap_weights_cohorts_equally_across_draws_of_different_size():
+    records = [{"cohort_id": "a", "corpus_id": "A", "dgp_id": "a", "v": 0.0}]
+    records += [{"cohort_id": f"b{i}", "corpus_id": "A", "dgp_id": "b", "v": 1.0} for i in range(3)]
+    means = _bootstrap_means(
+        np.asarray([r["v"] for r in records]), _cluster_index(records), n_boot=500, seed=0
+    )
+    assert set(np.round(means, 12)) <= {0.0, 0.75, 1.0}
+    assert 0.75 in set(np.round(means, 12))
+
+
+def test_paired_difference_resamples_draws():
+    records = []
+    for corpus in range(4):
+        for draw in range(3):
+            for n in (100, 800):
+                cohort = f"c{corpus}/d{draw}/n{n}"
+                for method, value in (("a", 0.2 + 0.1 * draw), ("b", 0.1)):
+                    records.append({"cohort_id": cohort, "corpus_id": f"c{corpus}",
+                                    "dgp_id": f"c{corpus}/d{draw}", "method": method,
+                                    "cate_rmse": value})
+    out = paired_difference(records, "a", "b", "cate_rmse", n_boot=500, seed=0)
+    assert out["cohorts"] == 24 and out["clusters"] == 4 and out["draws"] == 12
 
 
 def test_aggregate_counts_undefined_cohorts():
@@ -260,3 +310,47 @@ def test_paired_difference_reports_p_value():
     out = paired_difference(records, "a", "b", "cate_rmse", n_boot=500)
     assert out["mean"] > 0.5
     assert out["p_value"] < 0.01
+
+
+def _skill_record(cohort, method, sse, sst, *, corpus="k0", dgp=None):
+    return {"cohort_id": cohort, "method": method, "corpus_id": corpus, "dgp_id": dgp or cohort,
+            "het_sse": sse, "het_sst": sst, "het_skill": None if sst is None else 1.0 - sse / sst}
+
+
+def test_cohort_metrics_report_the_pooled_skill_terms():
+    m = cohort_metrics(*_pair([0.1, 0.3, 0.2, 0.4], [0.0, 0.4, 0.2, 0.2]))
+    assert m["het_skill"] == pytest.approx(1.0 - m["het_sse"] / m["het_sst"])
+    null = cohort_metrics(*_pair([0.1, 0.2], [0.05, 0.05]))
+    assert null["het_sse"] is None and null["het_sst"] is None
+
+
+def test_pooled_skill_is_a_ratio_of_sums_over_non_null_cohorts():
+    records = [_skill_record("a", "m", 1.0, 2.0), _skill_record("b", "m", 0.1, 0.1, corpus="k1"),
+               _skill_record("c", "m", None, None, corpus="k2")]
+    out = aggregate_pooled_skill(records, n_boot=500, null_value=0.0)
+    assert out["mean"] == pytest.approx(1.0 - 1.1 / 2.1)
+    assert out["cohorts"] == 2 and out["undefined_cohorts"] == 1
+    assert out["ci_low"] <= out["mean"] <= out["ci_high"]
+    # The per-cohort mean would weight the low-variance cohort equally (0.5 and 0.0).
+    assert aggregate(records, "het_skill", n_boot=0)["mean"] == pytest.approx(0.25)
+    assert 0.0 <= out["p_value"] <= 1.0
+
+
+def test_bootstrap_ratios_share_resamples_and_reduce_to_means():
+    values = np.arange(8, dtype=float)
+    records = [{"cohort_id": f"c{i}", "corpus_id": f"k{i % 3}", "dgp_id": f"d{i % 4}"} for i in range(8)]
+    clusters = _cluster_index(records)
+    means = _bootstrap_means(values, clusters, n_boot=300, seed=4)
+    ratios = _bootstrap_ratios(np.vstack([values, 2 * values]), None, clusters, n_boot=300, seed=4)
+    assert np.allclose(ratios[0], means) and np.allclose(ratios[1], 2 * means)
+
+
+def test_paired_pooled_skill_difference_matches_the_difference_of_pooled_skills():
+    a = [_skill_record("x", "a", 0.5, 2.0), _skill_record("y", "a", 0.2, 1.0, corpus="k1"),
+         _skill_record("z", "a", 0.3, 0.5, corpus="k2")]
+    b = [_skill_record(r["cohort_id"], "b", r["het_sse"] * 1.5, r["het_sst"], corpus=r["corpus_id"]) for r in a]
+    diff = paired_pooled_skill_difference(a + b, "a", "b", n_boot=500)
+    expected = aggregate_pooled_skill(a, n_boot=0)["mean"] - aggregate_pooled_skill(b, n_boot=0)["mean"]
+    assert diff["mean"] == pytest.approx(expected)
+    assert diff["mean"] > 0 and diff["cohorts"] == 3
+    assert diff["ci_low"] <= diff["mean"] <= diff["ci_high"]

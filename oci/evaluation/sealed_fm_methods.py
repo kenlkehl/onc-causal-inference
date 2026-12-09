@@ -9,6 +9,11 @@ Two method factories for methods files (``{"kind": "python", "factory": ...}``):
     cohorts add the 220-column structured stream summary; notes-only cohorts
     add the 16 note-timeline columns instead, as in Option B's notes-only mode.
 
+``oci.evaluation.sealed_fm_methods:option_a`` (a featurizer)
+    The same Option-A matrices for the classical baselines (a ``baselines``
+    entry's ``featurizer``), so a baseline suite can see exactly what the
+    tabular PFN sees.
+
 ``oci.evaluation.sealed_fm_methods:option_b``
     A Stage-3 multimodal model (``oci/longitudinal/option_b.py``): the same
     explicit features (its checkpoint's own preset) plus the learned temporal
@@ -365,13 +370,65 @@ def repo_relative(path: Path) -> str:
     return str(path.relative_to(REPO_ROOT) if path.is_relative_to(REPO_ROOT) else path)
 
 
+class OptionAFeaturizer:
+    """The tabular PFN's Option-A feature matrices, as a featurizer for the classical baselines.
+
+    Methods-file entry: ``{"kind": "python", "factory":
+    "oci.evaluation.sealed_fm_methods:option_a", "kwargs": {...}}``. The
+    matrices are the ones :class:`TabularPFNMethod` conditions on (same
+    backbone, preset, per-patient encodings, and context-only fitting).
+    """
+
+    def __init__(self, *, backbone: str = DEFAULT_BACKBONE, feature_preset: str = DEFAULT_FEATURE_PRESET,
+                 device: str | None = None, deterministic: bool = True):
+        from oci.longitudinal.option_b import OPTION_A_PRESETS, _load_frozen_backbone
+
+        self.determinism = enable_determinism() if deterministic else {"deterministic_algorithms": False}
+        self.device = _device(device)
+        self.feature_preset = feature_preset
+        self.cfg = OPTION_A_PRESETS[feature_preset]
+        self.backbone_path = _resolve(backbone)
+        bert, tokenizer = _load_frozen_backbone(self.backbone_path, self.device)
+        self.encodings = PatientEncodingCache(bert, tokenizer, self.device, self.cfg, need_note_stream=False)
+        self.backbone_sha256 = backbone_sha256(self.backbone_path)
+
+    def identity(self) -> dict[str, Any]:
+        return {
+            "kind": "option_a_v1",
+            "backbone_sha256": self.backbone_sha256,
+            "feature_preset": self.feature_preset,
+            "device_type": "cuda" if str(self.device).startswith("cuda") else "cpu",
+            **self.determinism,
+        }
+
+    def features(self, inputs: CohortInputs) -> tuple[np.ndarray, np.ndarray]:
+        """``(X_ctx, X_q)`` as float32."""
+
+        from oci.longitudinal.option_b import assemble_option_a_features_from_precomputed
+
+        rows = cohort_rows(inputs)
+        pre = self.encodings.cohort(inputs, rows)
+        n, total = inputs.n_ctx, len(rows)
+        X_ctx, X_q, _ = assemble_option_a_features_from_precomputed(
+            pre, 0, n, n, total, self.cfg, include_struct=not is_notes_only(inputs)
+        )
+        return _numpy(X_ctx), _numpy(X_q)
+
+    def featurize(self, inputs: CohortInputs):
+        X_ctx, X_q = self.features(inputs)
+        return X_ctx.astype(np.float64), X_q.astype(np.float64), None, None
+
+
+def option_a(**kwargs) -> OptionAFeaturizer:
+    return OptionAFeaturizer(**kwargs)
+
+
 class TabularPFNMethod:
     """``SparseTabularCausalPFN`` zero-shot on Option-A text features."""
 
     def __init__(self, name: str, run_dir: str, *, checkpoint: str = "final",
                  backbone: str = DEFAULT_BACKBONE, feature_preset: str = DEFAULT_FEATURE_PRESET,
                  crossfit_folds: int = 5, device: str | None = None, deterministic: bool = True):
-        from oci.longitudinal.option_b import OPTION_A_PRESETS, _load_frozen_backbone
         from oci.tabular_pfn.model import checkpoint_format_version
 
         self.name = name
@@ -381,10 +438,9 @@ class TabularPFNMethod:
         self.model, saved, self.path = load_tabular_pfn(run_dir, checkpoint, self.device)
         cfg = self.model.cfg
         self.feature_preset = feature_preset
-        self.cfg = OPTION_A_PRESETS[feature_preset]
-        self.backbone_path = _resolve(backbone)
-        bert, tokenizer = _load_frozen_backbone(self.backbone_path, self.device)
-        self.encodings = PatientEncodingCache(bert, tokenizer, self.device, self.cfg, need_note_stream=False)
+        self.featurizer = OptionAFeaturizer(backbone=backbone, feature_preset=feature_preset,
+                                            device=self.device, deterministic=False)
+        self.backbone_path = self.featurizer.backbone_path
         self._identity = {
             "kind": "tabular_pfn",
             "format_version": checkpoint_format_version(cfg),
@@ -392,7 +448,7 @@ class TabularPFNMethod:
             "checkpoint_sha256": sha256_file(self.path),
             "checkpoint_step": int(saved["step"]),
             "model_config": saved["model"],
-            "backbone_sha256": backbone_sha256(self.backbone_path),
+            "backbone_sha256": self.featurizer.backbone_sha256,
             "feature_preset": feature_preset,
             "crossfit_folds": self.crossfit_folds,
             "device_type": "cuda" if str(self.device).startswith("cuda") else "cpu",
@@ -404,17 +460,7 @@ class TabularPFNMethod:
         return dict(self._identity)
 
     def features(self, inputs: CohortInputs) -> tuple[np.ndarray, np.ndarray]:
-        from oci.longitudinal.option_b import (
-            assemble_option_a_features_from_precomputed,
-        )
-
-        rows = cohort_rows(inputs)
-        pre = self.encodings.cohort(inputs, rows)
-        n, total = inputs.n_ctx, len(rows)
-        X_ctx, X_q, _ = assemble_option_a_features_from_precomputed(
-            pre, 0, n, n, total, self.cfg, include_struct=not is_notes_only(inputs)
-        )
-        return _numpy(X_ctx), _numpy(X_q)
+        return self.featurizer.features(inputs)
 
     def predict(self, inputs: CohortInputs) -> list[CohortPrediction]:
         X_ctx, X_q = self.features(inputs)

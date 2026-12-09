@@ -16,9 +16,11 @@ each method's predictions with a digest. ``seal`` re-verifies the frozen
 predictions, closes the input reader, loads the oracle, and scores. ``run``
 does both. ``ceiling`` runs the methods of an oracle-covariate methods file on
 each cohort's true patient characteristics instead of its records
-(``oci.evaluation.sealed_ceiling``), scores them the same way, and with
-``--compare`` reports the paired differences from an ordinary run's results; on
-the test tier it runs only after ``unseal``.
+(``oci.evaluation.sealed_ceiling``): the documented covariates or the
+engineered ones, as the file's ``covariates`` says, each ceiling under its own
+run kind. It scores them the same way, and with ``--compare`` reports the
+paired differences from an ordinary run's results; on the test tier it runs
+only after ``unseal``.
 
 Validation and pilot tiers print their results. The test tier is blinded by
 procedure:
@@ -61,7 +63,13 @@ import warnings
 
 import numpy as np
 
-from oci.evaluation.cate_metrics import CohortPrediction, score_cohorts
+from oci.evaluation.cate_metrics import (
+    DEFAULT_N_BOOT,
+    CohortPrediction,
+    CohortTruth,
+    restrict_rows,
+    score_cohorts,
+)
 from oci.evaluation.heldout_data import (
     TIER_ARMS,
     CohortInputs,
@@ -84,7 +92,30 @@ SEALED_TIERS = frozenset({"test"})
 #: Scoring code; its hash must match between run 1 and run 2.
 EVAL_CODE_FILES = ("cate_metrics.py", "heldout_data.py", "sealed.py", "sealed_report.py", "tiers.py")
 #: Prediction adapters; recorded, but allowed to differ between runs.
-METHOD_CODE_FILES = ("cate_baselines.py", "pfn_inference.py", "sealed_methods.py")
+#: Repository files of the methods (recorded, not matched: run 2 changes model code
+#: behind configuration fields): adapters, featurizers, baselines, and the model
+#: modules they load.
+METHOD_CODE_FILES = (
+    "oci/evaluation/cate_baselines.py",
+    "oci/evaluation/pfn_inference.py",
+    "oci/evaluation/sealed_ceiling.py",
+    "oci/evaluation/sealed_featurizers.py",
+    "oci/evaluation/sealed_fm_methods.py",
+    "oci/evaluation/sealed_methods.py",
+    "oci/longitudinal/events.py",
+    "oci/longitudinal/model.py",
+    "oci/longitudinal/note_numbers.py",
+    "oci/longitudinal/option_b.py",
+    "oci/longitudinal/training.py",
+    "oci/models/causal_forest_head.py",
+    "oci/models/elastic_net_nuisance.py",
+    "oci/models/htr_number_summary.py",
+    "oci/models/lossless_tokenization.py",
+    "oci/tabular_pfn/model.py",
+    "oci/tabular_pfn/preprocessing.py",
+    "oci/tabular_pfn/prior.py",
+    "oci/tabular_pfn/training.py",
+)
 #: Ledger fields that must agree between run 1 and run 2 before unsealing.
 UNSEAL_MATCH_FIELDS = (
     "preregistration_sha256",
@@ -435,6 +466,52 @@ def _worker_task(spec: CohortSpec, method_dir: str) -> str:
     return spec.cohort_id
 
 
+def _fit_worker_init(baseline_spec: Mapping[str, Any]) -> None:
+    from oci.evaluation.cate_baselines import build_baselines
+
+    _WORKER["baselines"] = build_baselines(baseline_spec)
+
+
+def _fit_worker_task(spec: CohortSpec, X_ctx, X_q, t_ctx, y_ctx, method_dir: str) -> str:
+    from oci.evaluation.sealed_methods import predict_matrices
+
+    predictions = _conform(predict_matrices(_WORKER["baselines"], X_ctx, t_ctx, y_ctx, X_q, spec), spec)
+    save_predictions(_cohort_file(Path(method_dir), spec), predictions)
+    return spec.cohort_id
+
+
+def _predict_baseline_suite(method: Any, reader: HeldoutInputReader, todo: Sequence[CohortSpec],
+                            method_dir: Path, jobs: int, log: SealedLog) -> None:
+    """Featurize in this process (cohort order) and fit the baselines in ``jobs`` workers."""
+
+    import multiprocessing as mp
+    from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+
+    ctx = mp.get_context("spawn")
+    pending: set = set()
+    done = 0
+    with ProcessPoolExecutor(max_workers=jobs, mp_context=ctx, initializer=_fit_worker_init,
+                             initargs=(dict(method.spec),)) as pool:
+
+        def drain(limit: int) -> None:
+            nonlocal pending, done
+            while len(pending) > limit:
+                finished, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for future in finished:
+                    future.result()
+                    done += 1
+                    if done % 25 == 0 or done == len(todo):
+                        log.emit("progress", method=method.name, done=done, of=len(todo))
+
+        for spec in todo:
+            inputs = reader.inputs(spec)
+            X_ctx, X_q, _, _ = method.featurizer.featurize(inputs)
+            pending.add(pool.submit(_fit_worker_task, spec, X_ctx, X_q, np.asarray(inputs.t_ctx),
+                                    np.asarray(inputs.y_ctx), str(method_dir)))
+            drain(2 * jobs)
+        drain(0)
+
+
 def predict_methods(
     reader: HeldoutInputReader,
     methods: Sequence[Method],
@@ -471,7 +548,9 @@ def predict_methods(
         log.emit("predicting", method=method.name, index=m_index, methods=len(methods),
                  cohorts=len(specs), remaining=len(todo))
         entry = None if entries is None else entries.get(method.name)
-        if jobs > 1 and entry is not None and len(todo) > 1:
+        if jobs > 1 and len(todo) > 1 and hasattr(method, "featurizer") and hasattr(method, "spec"):
+            _predict_baseline_suite(method, reader, todo, method_dir, jobs, log)
+        elif jobs > 1 and entry is not None and len(todo) > 1:
             import multiprocessing as mp
             from concurrent.futures import ProcessPoolExecutor
 
@@ -505,14 +584,35 @@ def score_frozen(
     specs: Sequence[CohortSpec],
     bundle: Any,
 ) -> list[dict[str, Any]]:
-    """Per-cohort metric records for both estimands, with arm, generator, N_ctx, and DGP labels."""
+    """Per-cohort metric records with arm, generator, N_ctx, and DGP labels.
+
+    Estimands: ``true_ite`` on every cohort; ``identified`` (the identified ITE)
+    where it differs from the true ITE; and, on cohorts with query rows outside
+    overlap, ``in_overlap`` and ``outside_overlap`` (the true ITE on those rows
+    only, without the cohort-level ATE).
+    """
 
     by_id = {s.cohort_id: s for s in specs}
     records: list[dict[str, Any]] = []
+    scored: list[tuple[str, list[CohortPrediction], dict[str, CohortTruth]]] = []
     for estimand, truths in (("true_ite", bundle.truths), ("identified", bundle.identified)):
+        scored.append((estimand, [p for p in frozen.predictions if p.cohort_id in truths], truths))
+    masks = getattr(bundle, "overlap", {}) or {}
+    for estimand, inside in (("in_overlap", True), ("outside_overlap", False)):
+        preds, truths = [], {}
+        for prediction in frozen.predictions:
+            mask = masks.get(prediction.cohort_id)
+            if mask is None or not (mask if inside else ~mask).any():
+                continue
+            sub_prediction, sub_truth = restrict_rows(
+                prediction, bundle.truths[prediction.cohort_id], mask if inside else ~mask
+            )
+            preds.append(sub_prediction)
+            truths[prediction.cohort_id] = sub_truth
+        scored.append((estimand, preds, truths))
+    for estimand, preds, truths in scored:
         if not truths:
             continue
-        preds = [p for p in frozen.predictions if p.cohort_id in truths]
         for record in score_cohorts(preds, truths):
             spec = by_id[record["cohort_id"]]
             record.update(spec.labels())
@@ -685,7 +785,7 @@ def seal(
     ctx: SealContext,
     log: SealedLog,
     *,
-    n_boot: int = 2000,
+    n_boot: int = DEFAULT_N_BOOT,
     extra_payload: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Verify frozen predictions, load the oracle, score, and store (and for the test tier, log)."""
@@ -759,7 +859,7 @@ def seal(
             "methods_sha256": ctx.methods_sha256,
             "baseline_spec_sha256": _sha256_json(_referenced_spec_hashes(ctx.methods_spec)),
             "eval_code_sha256": code_sha256(EVAL_CODE_FILES),
-            "method_code_sha256": code_sha256(METHOD_CODE_FILES),
+            "method_code_sha256": code_sha256(METHOD_CODE_FILES, REPO_ROOT),
             "method_identity_sha256": {n: _identity_sha(i) for n, i in frozen.identities.items()},
             "checkpoint_sha256": {
                 n: i.get("checkpoint_sha256") for n, i in frozen.identities.items()
@@ -816,7 +916,9 @@ def status(ledger: Path, log: SealedLog) -> None:
         )
 
 
-def unseal(sealed_root: str | Path, ledger: Path, log: SealedLog, *, n_boot: int = 2000) -> Path:
+def unseal(
+    sealed_root: str | Path, ledger: Path, log: SealedLog, *, n_boot: int = DEFAULT_N_BOOT
+) -> Path:
     """Report run 1 and run 2 together once both are sealed against the same protocol."""
 
     root = Path(sealed_root)
@@ -880,21 +982,23 @@ def ceiling_paths(
     sealed_root: str | Path | None = None,
     out: str | Path | None = None,
     ledger: Path = LEDGER_PATH,
+    covariates: str = "engineered",
 ) -> RunPaths:
-    """Where the ceiling reads and writes; on the test tier only after ``unseal``, never blinded."""
+    """Where a ceiling reads and writes; on the test tier only after ``unseal``, never blinded."""
 
-    from oci.evaluation.sealed_ceiling import CEILING_RUN_KIND
+    from oci.evaluation.sealed_ceiling import ceiling_run_kind
 
+    run_kind = ceiling_run_kind(covariates)
     if tier not in SEALED_TIERS:
-        default = REPO_ROOT / "artifacts" / "heldout_eval" / tier / CEILING_RUN_KIND
-        return resolve_paths(tier, CEILING_RUN_KIND, input_root=input_root, out=out or default)
+        default = REPO_ROOT / "artifacts" / "heldout_eval" / tier / run_kind
+        return resolve_paths(tier, run_kind, input_root=input_root, out=out or default)
     if not any(e.get("event") == "unseal" and e.get("tier") == tier for e in read_ledger(ledger)):
         raise SealedRunError("the test-tier ceiling runs only after unseal")
     if out is not None:
         raise SealedRunError("the test-tier ceiling is stored under the sealed root")
     base = resolve_paths(tier, RUN_KINDS[0], input_root=input_root, sealed_root=sealed_root)
-    root = base.sealed_root / "unsealed" / CEILING_RUN_KIND
-    return RunPaths(tier=tier, run_kind=CEILING_RUN_KIND, input_root=base.input_root,
+    root = base.sealed_root / "unsealed" / run_kind
+    return RunPaths(tier=tier, run_kind=run_kind, input_root=base.input_root,
                     oracle_data=base.oracle_data, store=root / "predictions",
                     results=root / "results.json", sealed_root=base.sealed_root, blinded=False)
 
@@ -904,10 +1008,11 @@ def run_ceiling(args: argparse.Namespace) -> int:
 
     from oci.evaluation import sealed_ceiling
 
-    paths = ceiling_paths(args.tier, input_root=args.input_root, sealed_root=args.sealed_root,
-                          out=args.out, ledger=Path(args.ledger))
-    log = SealedLog(sealed=False)
     spec, methods_sha = load_methods_file(args.methods)
+    paths = ceiling_paths(args.tier, input_root=args.input_root, sealed_root=args.sealed_root,
+                          out=args.out, ledger=Path(args.ledger),
+                          covariates=sealed_ceiling.methods_covariates(spec))
+    log = SealedLog(sealed=False)
     reader = sealed_ceiling.OracleCovariateReader(
         paths.input_root, TIER_ARMS[args.tier], oracle_root=paths.oracle_data,
         allow_sealed=args.tier in SEALED_TIERS,
@@ -958,13 +1063,13 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--jobs", type=int, default=1, help="worker processes per method")
         if name in ("seal", "run"):
             p.add_argument("--preregistration", default=None, help="committed pre-registration (test tier)")
-            p.add_argument("--n-boot", type=int, default=2000)
+            p.add_argument("--n-boot", type=int, default=DEFAULT_N_BOOT)
     p = sub.add_parser("status")
     p.add_argument("--ledger", default=str(LEDGER_PATH))
     p = sub.add_parser("unseal")
     p.add_argument("--ledger", default=str(LEDGER_PATH))
     p.add_argument("--sealed-root", default=None)
-    p.add_argument("--n-boot", type=int, default=2000)
+    p.add_argument("--n-boot", type=int, default=DEFAULT_N_BOOT)
     p = sub.add_parser("ceiling", help="the methods of an oracle-covariate methods file on true covariates")
     p.add_argument("--tier", required=True, choices=sorted(TIER_ARMS))
     p.add_argument("--methods", required=True, help="oracle-covariate methods file (oci_sealed_methods_v1)")
@@ -973,7 +1078,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", default=None, help="pilot/validation output directory")
     p.add_argument("--only", default=None, help="comma-separated method names to predict (no scoring)")
     p.add_argument("--jobs", type=int, default=1, help="worker processes per method")
-    p.add_argument("--n-boot", type=int, default=2000)
+    p.add_argument("--n-boot", type=int, default=DEFAULT_N_BOOT)
     p.add_argument("--ledger", default=str(LEDGER_PATH))
     p.add_argument("--compare", action="append", default=None,
                    help="results.json of an ordinary run on the same tier (repeatable)")

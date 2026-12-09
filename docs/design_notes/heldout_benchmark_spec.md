@@ -243,9 +243,17 @@ the draw's ITE on the documented representation (written values, with
 partially documented ones missing when unwritten, plus their written flags;
 the documented derived quantities; the draw's outcome linear predictor; and,
 for MNAR cells, the modifier where it is computable from written values),
-fitted on 200,000 simulated patients of the same context world and never on
-the rendered patients. On other cells the identified ITE is the true ITE; on
-primary cells the projection reproduces it (tested).
+fitted on 200,000 simulated patients of the same context world and generator
+(static worlds for notes-only corpora; for longitudinal corpora, worlds whose
+latest values come from their simulated trajectories, as in the corpus) and
+never on the rendered patients. On other cells the identified ITE is the true
+ITE; on primary cells the projection reproduces it (tested).
+
+Scoring keeps the cells apart: primary endpoints and the main tables use
+primary cells only, and each secondary cell is reported on its own, under the
+true ITE and under the estimand that cell exists for (the identified ITE for
+the MNAR and latent cells; the true ITE on the query rows inside and outside
+overlap for the positivity cell).
 
 **Draw schedule per corpus** (balanced; the order is shuffled with the corpus
 seed, and the draw IDs `d00`, `d01`, … follow the shuffled order):
@@ -258,6 +266,17 @@ seed, and the draw IDs `d00`, `d01`, … follow the shuffled order):
 
 Regimes cycle benefit, harm, crossover, null over the shuffled draws from a
 random offset, so a quarter of draws are null.
+
+**Validation supplement draws.** After its 12 scheduled draws, each validation
+corpus has one more, `d12`: a V-class structural-positivity draw on notes-only
+corpora and a V-class MNAR draw on longitudinal corpora, so that both cells'
+scoring (and the longitudinal projection) runs on validation before any test
+arm exists. A supplement draw takes the next draw index (its mechanism, label,
+projection, and context-draw seeds use that index) and is fitted to the
+corpus's saved patient table, so it needs no rendering and leaves the
+scheduled draws byte-identical. Supplement regimes cycle benefit, harm,
+crossover, null over each generator's corpora in corpus order. Test arms have
+no supplement draws.
 
 ## 5. Notes
 
@@ -462,5 +481,7 @@ oci.evaluation.sealed`: per cohort, CATE RMSE, centered RMSE, ATE error,
 `het_skill`, Spearman and Pearson (a collapsed prediction scores 0), false
 heterogeneity on null cohorts, risk and propensity RMSE, interval coverage;
 aggregated with equal cohort weights and a two-stage cluster bootstrap
-(corpus, then draw). Primary endpoints, comparators, and Holm adjustment are
+(corpus, then draw). The pooled heterogeneity skill (one minus the summed
+centered squared error over the summed true centered sum of squares, over
+non-null cohorts) is bootstrapped the same way. Primary endpoints, comparators, and Holm adjustment are
 fixed in the pre-registration (`docs/design_notes/pfn_sealed_preregistration.md`).

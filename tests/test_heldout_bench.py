@@ -83,6 +83,31 @@ def test_schema_copies_match_their_sources():
     assert schema.SEALED_MARKER == tiers.SEALED_MARKER
 
 
+def test_ceiling_column_copies_match_the_world_and_documented_view():
+    import pandas as pd
+
+    from heldout_bench.streams import LONGITUDINAL_FEATURES
+    from heldout_bench.world import DEFICIT_COLUMNS, DEFICITS, add_derived, documented_view
+    from oci.evaluation import sealed_ceiling
+
+    assert sealed_ceiling.MECHANISM_STREAM_SUMMARIES == LONGITUDINAL_FEATURES
+    derived_deficits = set(DEFICIT_COLUMNS) - {d.name for d in DEFICITS}
+    for key, context in CONTEXTS.items():
+        world = sample_world(context, 60, np.random.default_rng(3), with_visits=False).table
+        raw = world.drop(columns=[c for c in sealed_ceiling.DERIVED_COLUMNS if c not in derived_deficits])
+        before = set(raw.columns)
+        add_derived(raw)
+        assert (set(raw.columns) - before) | derived_deficits == set(sealed_ceiling.DERIVED_COLUMNS), key
+        documented = sealed_ceiling.documented_frame(world)
+        view = documented_view(world, context)
+        assert set(documented.columns) == {c for c in view.columns if not c.startswith("documented_")}, key
+        for name in ("pack_years", "alcohol_per_week", "weight_loss_pct"):
+            hidden = ~world[f"doc_{name}"].astype(bool).to_numpy()
+            assert documented[name][hidden].isna().all() and documented[name][~hidden].notna().all()
+            assert np.allclose(documented[name][~hidden], view[name][~hidden])
+        assert isinstance(documented, pd.DataFrame)
+
+
 # ---------------------------------------------------------------------------
 # Registry
 
@@ -297,13 +322,35 @@ def test_projection_reproduces_primary_truth_and_shrinks_unidentified(corpus):
     primary = _draw(corpus, "V1", "crossover", seed=1)
     truth = primary.evaluate(corpus.table)["true_ite"]
     assert np.array_equal(identified_ite(primary, corpus.table, np.random.default_rng(0)), truth)
-    projected = projected_ite(primary, corpus.table, np.random.default_rng(0), n_simulated=30_000)
+    projected = projected_ite(primary, corpus.table, np.random.default_rng(0), generator="notes_only",
+                              n_simulated=30_000)
     assert np.corrcoef(projected, truth)[0, 1] > 0.99
     latent = _draw(corpus, "V", "benefit", cell="secondary_latent", seed=2)
     truth = latent.evaluate(corpus.table)["true_ite"]
-    projected = identified_ite(latent, corpus.table, np.random.default_rng(0), n_simulated=30_000)
+    projected = identified_ite(latent, corpus.table, np.random.default_rng(0), generator="notes_only",
+                               n_simulated=30_000)
     assert 0.5 < np.corrcoef(projected, truth)[0, 1] < 0.999
     assert projected.std() < truth.std()
+    with pytest.raises(ValueError, match="generator"):
+        projected_ite(latent, corpus.table, np.random.default_rng(0), n_simulated=1_000)
+
+
+def test_projection_simulates_longitudinal_worlds_for_longitudinal_corpora(corpus, monkeypatch):
+    import heldout_bench.projection as projection
+
+    calls = []
+
+    def spy(context, n, rng):
+        calls.append(n)
+        world = sample_world(context, n, rng)
+        return type("World", (), {"table": world.table})()
+
+    monkeypatch.setattr(projection, "sample_longitudinal", spy)
+    monkeypatch.setattr(projection, "LONGITUDINAL_CHUNK", 4_000)
+    mnar = _draw(corpus, "V", "benefit", cell="secondary_mnar", seed=3)
+    out = identified_ite(mnar, corpus.table, np.random.default_rng(0), generator="longitudinal",
+                         n_simulated=10_000)
+    assert calls == [4_000, 4_000, 2_000] and out.shape == (len(corpus.table),)
 
 
 # ---------------------------------------------------------------------------

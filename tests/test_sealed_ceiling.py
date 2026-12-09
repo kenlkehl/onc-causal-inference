@@ -15,11 +15,13 @@ from oci.evaluation import sealed
 from oci.evaluation.cate_metrics import CohortPrediction
 from oci.evaluation.heldout_data import HeldoutDataError, HeldoutInputReader
 from oci.evaluation.sealed_ceiling import (
-    CEILING_RUN_KIND,
+    CEILING_RUN_KINDS,
     OracleCovariateFeaturizer,
     OracleCovariateReader,
     covariate_matrix,
+    documented_frame,
     method_pairs,
+    methods_covariates,
 )
 from tests.test_sealed_eval import _methods_file, write_export
 
@@ -91,6 +93,36 @@ def test_covariate_matrix_encodes_with_context_rows_only():
     assert X_q.tolist() == [[2.0, 1.0, 0.0, 0.0, 0.0]]
 
 
+def test_documented_covariates_mask_undocumented_values_and_drop_derived_ones():
+    frame = pd.DataFrame({
+        "patient_id": ["a", "b", "c", "d"], "patient_index": [0, 1, 2, 3], "is_query": [0, 0, 0, 1],
+        "latent_frailty": [1.0, 2.0, 3.0, 4.0], "pack_years": [10, 30, 5, 40],
+        "doc_pack_years": [True, False, True, False], "creatinine": [0.8, 1.1, 1.4, 0.9],
+        "crcl": [90.0, 70.0, 50.0, 80.0], "ecog_band": [0, 1, 0, 2], "crcl_slope_180": [0.1, 0.2, 0.3, 0.4],
+        "stage": ["I", "II", "I", "III"],
+    })
+    documented = documented_frame(frame)
+    assert list(documented.columns) == ["pack_years", "creatinine", "stage"]
+    assert documented["pack_years"].tolist()[0] == 10.0 and np.isnan(documented["pack_years"][1])
+    X_ctx, X_q, names = covariate_matrix(documented, 3)
+    assert names == ["pack_years", "pack_years:missing", "creatinine", "stage=I", "stage=II"]
+    assert X_q.tolist() == [[7.5, 1.0, 0.9, 0.0, 0.0]]
+    assert OracleCovariateFeaturizer("documented").identity()["kind"] == "documented_covariates_v1"
+    assert OracleCovariateFeaturizer().identity()["kind"] == "oracle_covariates_v1"
+    with pytest.raises(ValueError, match="covariates"):
+        OracleCovariateFeaturizer("raw")
+
+
+def test_ceiling_methods_file_uses_one_kind_of_covariates():
+    entry = {"name": "pfn", "kind": "python", "factory": "f", "kwargs": {"covariates": "documented"}}
+    suite = {"name": "baselines", "kind": "baselines",
+             "featurizer": {"kind": "python", "factory": "g", "kwargs": {"covariates": "documented"}}}
+    assert methods_covariates({"covariates": "documented", "methods": [entry, suite]}) == "documented"
+    assert methods_covariates({"methods": [{"name": "x", "kind": "python", "factory": "f"}]}) == "engineered"
+    with pytest.raises(ValueError, match="does not use"):
+        methods_covariates({"methods": [entry]})
+
+
 def test_featurizer_refuses_ordinary_inputs_and_reader_closes(tmp_path):
     write_export(tmp_path, tmp_path, "validation", corpora=1, draws=1)
     add_world(tmp_path, tmp_path, "validation")
@@ -126,7 +158,7 @@ def test_ceiling_cli_scores_and_compares_with_the_ordinary_run(tmp_path, capsys)
                         "--jobs", "2", "--compare", str(notes_out / "results.json")])
     assert code == 0
     results = json.loads((out / "results.json").read_text())
-    assert results["run_kind"] == CEILING_RUN_KIND
+    assert results["run_kind"] == CEILING_RUN_KINDS["engineered"]
     assert len(results["covariate_hashes"]) == 3
     assert method_pairs(results, json.loads((notes_out / "results.json").read_text())) == [
         ("flat", "flat"), ("good_head", "good")]
@@ -151,6 +183,22 @@ def test_test_tier_ceiling_waits_for_unseal(tmp_path):
         sealed.ceiling_paths("test", sealed_root=root, ledger=ledger)
     sealed.append_ledger(ledger, {"event": "unseal", "tier": "test"})
     paths = sealed.ceiling_paths("test", sealed_root=root, ledger=ledger)
-    assert not paths.sealed and paths.store == root.resolve() / "unsealed" / CEILING_RUN_KIND / "predictions"
+    assert not paths.sealed
+    assert paths.store == root.resolve() / "unsealed" / CEILING_RUN_KINDS["engineered"] / "predictions"
+    documented = sealed.ceiling_paths("test", sealed_root=root, ledger=ledger, covariates="documented")
+    assert documented.store == root.resolve() / "unsealed" / CEILING_RUN_KINDS["documented"] / "predictions"
     with pytest.raises(sealed.SealedRunError, match="under the sealed root"):
         sealed.ceiling_paths("test", sealed_root=root, ledger=ledger, out=tmp_path / "x")
+
+
+def test_ceiling_comparison_groups_keep_secondary_cells_apart():
+    from oci.evaluation.sealed_ceiling import _group_order, _groups
+
+    records = [{"arm": "validation", "generator": "notes_only", "n_ctx": n, "dgp_cell": cell}
+               for cell in ("primary", "secondary_mnar", None) for n in (100, 800)]
+    groups = _groups(records)
+    assert len(groups["validation"]) == 4  # primary and cell-less records only
+    assert len(groups["validation/n100"]) == 2 and len(groups["validation:secondary_mnar"]) == 2
+    assert not any(key.startswith("validation:") and "/" in key for key in groups)
+    order = sorted(groups, key=_group_order)
+    assert order[0] == "validation" and order[-1] == "validation:secondary_mnar"

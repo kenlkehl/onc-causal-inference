@@ -143,3 +143,54 @@ def test_test_arm_keeps_oracle_and_cache_under_the_sealed_root(small_arms, tmp_p
     monkeypatch.setattr(export, "code_tree_sha256", lambda: "0" * 64)
     with pytest.raises(ExportError):
         export.verify_freeze()
+
+
+def test_supplement_draws_append_without_touching_scheduled_draws(small_arms, tmp_path, monkeypatch):
+    def snapshot(root):
+        out = {}
+        for path in sorted(root.rglob("*")):
+            if path.is_file() and "cache" not in path.parts:
+                out[str(path.relative_to(root))] = path.read_bytes()
+        return out
+
+    paths = arm_paths("pilot", tmp_path / "inputs")
+    entropy = registry.entropy_for("pilot")
+    cache = tmp_path / "cache"
+    for generator in registry.GENERATORS:
+        _generate("pilot", generator, paths, entropy, cache)
+    before = snapshot(tmp_path / "inputs")
+    monkeypatch.setattr(registry, "SUPPLEMENT_DRAWS", {
+        ("pilot", "notes_only"): (("V", "secondary_positivity"),),
+        ("pilot", "longitudinal"): (("V", "secondary_mnar"),),
+    })
+    args = ["supplement", "--arm", "pilot", "--input-root", str(tmp_path / "inputs"), "--n-simulated", "1500"]
+    assert bench_cli.main(args) == 0
+    after = snapshot(tmp_path / "inputs")
+    changed = {name for name in before if after.get(name) != before[name]}
+    assert all(name.endswith(("episodes.json", "corpus.json")) for name in changed), changed
+    added = sorted(set(after) - set(before))
+    assert added and all("/d02." in name or "/d02.parquet" in name for name in added), added
+    for generator, cell in (("notes_only", "secondary_positivity"), ("longitudinal", "secondary_mnar")):
+        episodes = json.loads((paths.corpus_input(generator, "cll_01") / "episodes.json").read_text())
+        assert [d["dgp"] for d in episodes["draws"]] == ["d00", "d01", "d02"]
+        meta = json.loads((paths.corpus_oracle(generator, "cll_01") / "d02.json").read_text())
+        assert meta["cell"] == cell
+    oracle = pd.read_parquet(paths.corpus_oracle("notes_only", "cll_01") / "d02.parquet")
+    assert not oracle["true_in_overlap"].all()
+    oracle = pd.read_parquet(paths.corpus_oracle("longitudinal", "cll_01") / "d02.parquet")
+    assert not np.array_equal(oracle["true_ite_identified"], oracle["true_ite"])
+    # Rerunning is a no-op, and a corpus generated with the supplement from the start agrees.
+    assert bench_cli.main(args) == 0
+    assert snapshot(tmp_path / "inputs") == after
+    fresh = arm_paths("pilot", tmp_path / "fresh")
+    for generator in registry.GENERATORS:
+        index, context, corpus = registry.ARMS["pilot"].corpora()[0]
+        client = FakeChatClient(echo_note, model="fake-echo", cache_dir=cache)
+        generate_corpus("pilot", generator, index, context, corpus, entropy=entropy, client=client,
+                        writer=WRITER, paths=fresh, n_simulated=1500)
+    def data(files):  # corpus.json also counts request-cache hits, which differ by run
+        return {name: value for name, value in files.items() if not name.endswith("corpus.json")}
+
+    assert data(snapshot(tmp_path / "fresh")) == data(after)
+    finalize_arm(paths)
+    assert verify_arm(paths)["cohorts"] == 2 * 3 * 2

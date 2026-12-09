@@ -13,7 +13,12 @@ Each entry of a methods file (schema ``oci_sealed_methods_v1``) becomes one
 
 Featurizers turn a cohort's inputs into ``(X_ctx, X_q, M_ctx, M_q)``; they are
 fitted on the context rows of that cohort only. Featurizer entries use
-``{"kind": "python", "factory": ..., "kwargs": ...}``.
+``{"kind": "python", "factory": ..., "kwargs": ...}``: the label-free text and
+stream featurizer (``oci.evaluation.sealed_featurizers:text_stream``) or the
+tabular PFN's Option-A matrices (``oci.evaluation.sealed_fm_methods:option_a``).
+With ``--jobs`` above 1, a suite's cohorts are featurized in the main process
+(in cohort order, so a GPU featurizer encodes each corpus once) and fitted in
+worker processes.
 """
 
 from __future__ import annotations
@@ -77,21 +82,26 @@ class BaselineSuite:
 
     def predict(self, inputs: CohortInputs) -> list[CohortPrediction]:
         X_ctx, X_q, _, _ = self.featurizer.featurize(inputs)
-        spec = inputs.spec
-        return [
-            predict_cohort(
-                baseline,
-                X_ctx,
-                inputs.t_ctx,
-                inputs.y_ctx,
-                X_q,
-                cohort_id=spec.cohort_id,
-                corpus_id=spec.corpus_key,
-                dgp_id=spec.dgp_key,
-                seed=spec.seed(),
-            )
-            for baseline in self.baselines
-        ]
+        return predict_matrices(self.baselines, X_ctx, inputs.t_ctx, inputs.y_ctx, X_q, inputs.spec)
+
+
+def predict_matrices(baselines, X_ctx, t_ctx, y_ctx, X_q, spec) -> list[CohortPrediction]:
+    """Every baseline fitted on one cohort's featurized context rows and evaluated on its query rows."""
+
+    return [
+        predict_cohort(
+            baseline,
+            X_ctx,
+            t_ctx,
+            y_ctx,
+            X_q,
+            cohort_id=spec.cohort_id,
+            corpus_id=spec.corpus_key,
+            dgp_id=spec.dgp_key,
+            seed=spec.seed(),
+        )
+        for baseline in baselines
+    ]
 
 
 def build_method(entry: Mapping[str, Any], *, repo_root: Path):

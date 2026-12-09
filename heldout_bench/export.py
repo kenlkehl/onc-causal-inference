@@ -420,24 +420,9 @@ def generate_corpus(
 
     draws_meta = []
     for k, ((mechanism, cell), regime) in enumerate(zip(schedule, regimes)):
-        dgp = f"d{k:02d}"
-        draw = build_draw(table, context, dgp=dgp, mechanism=mechanism, cell=cell, regime=regime,
-                          generator=generator, rng=registry.rng(entropy, arm, generator, corpus_index, "mechanism", k))
-        oracle = draw.sample(table, registry.rng(entropy, arm, generator, corpus_index, "labels", k))
-        oracle.insert(0, "patient_id", ids)
-        oracle["true_ite_identified"] = identified_ite(
-            draw, table, registry.rng(entropy, arm, generator, corpus_index, "projection", k), n_simulated=n_simulated)
-        treatment = dict(zip(ids, oracle["treatment"].astype(int)))
-        cohorts = context_cohorts(pool_ids, cfg.context_sizes, treatment,
-                                  registry.rng(entropy, arm, generator, corpus_index, "context_draw", k))
-        draws_meta.append({"dgp": dgp, "cohorts": cohorts})
-        labels = oracle.set_index("patient_id").loc[pool_ids, ["treatment", "outcome"]].reset_index()
-        labels = labels.astype({"treatment": np.int8, "outcome": np.int8})
-        assert tuple(labels.columns) == LABEL_COLUMNS
-        _atomic_write(out_in / "labels" / f"{dgp}.parquet", _parquet_bytes(pa.Table.from_pandas(labels, preserve_index=False)))
-        _atomic_write(out_or / f"{dgp}.parquet", _parquet_bytes(pa.Table.from_pandas(oracle, preserve_index=False)))
-        _atomic_write(out_or / f"{dgp}.json", _json_bytes({**draw.to_json(), "corpus": corpus, "arm": arm,
-                                                           "generator": generator}))
+        draws_meta.append(_write_draw(arm, generator, corpus_index, corpus, k, mechanism, cell, regime,
+                                      table=table, context=context, ids=ids, pool_ids=pool_ids,
+                                      entropy=entropy, paths=paths, n_simulated=n_simulated))
 
     frame = pd.DataFrame(rows).sort_values("patient_id").reset_index(drop=True)
     check_input_frame(list(frame.columns))
@@ -454,6 +439,88 @@ def generate_corpus(
                "draws": len(draws_meta), "query": len(query_ids), "pool": len(pool_ids),
                "writer": writer, "render_settings": asdict(settings), "spec_sha256": spec_sha256(),
                "code_sha256": code_tree_sha256(), **inputs.summary}
+    _atomic_write(done_path, _json_bytes(summary))
+    return add_supplement_draws(arm, generator, corpus_index, context_key, corpus, entropy=entropy,
+                                paths=paths, n_simulated=n_simulated)
+
+
+def _write_draw(arm: str, generator: str, corpus_index: int, corpus: str, k: int, mechanism: str,
+                cell: str, regime: str, *, table: pd.DataFrame, context: Any, ids: list[str],
+                pool_ids: list[str], entropy: int, paths: ArmPaths, n_simulated: int) -> dict[str, Any]:
+    """Fit, sample, and write draw ``d{k:02d}`` of a corpus; returns its ``episodes.json`` entry."""
+
+    cfg = registry.ARMS[arm]
+    out_in, out_or = paths.corpus_input(generator, corpus), paths.corpus_oracle(generator, corpus)
+    dgp = f"d{k:02d}"
+    draw = build_draw(table, context, dgp=dgp, mechanism=mechanism, cell=cell, regime=regime,
+                      generator=generator, rng=registry.rng(entropy, arm, generator, corpus_index, "mechanism", k))
+    oracle = draw.sample(table, registry.rng(entropy, arm, generator, corpus_index, "labels", k))
+    oracle.insert(0, "patient_id", ids)
+    oracle["true_ite_identified"] = identified_ite(
+        draw, table, registry.rng(entropy, arm, generator, corpus_index, "projection", k),
+        generator=generator, n_simulated=n_simulated)
+    treatment = dict(zip(ids, oracle["treatment"].astype(int)))
+    cohorts = context_cohorts(pool_ids, cfg.context_sizes, treatment,
+                              registry.rng(entropy, arm, generator, corpus_index, "context_draw", k))
+    labels = oracle.set_index("patient_id").loc[pool_ids, ["treatment", "outcome"]].reset_index()
+    labels = labels.astype({"treatment": np.int8, "outcome": np.int8})
+    assert tuple(labels.columns) == LABEL_COLUMNS
+    _atomic_write(out_in / "labels" / f"{dgp}.parquet", _parquet_bytes(pa.Table.from_pandas(labels, preserve_index=False)))
+    _atomic_write(out_or / f"{dgp}.parquet", _parquet_bytes(pa.Table.from_pandas(oracle, preserve_index=False)))
+    _atomic_write(out_or / f"{dgp}.json", _json_bytes({**draw.to_json(), "corpus": corpus, "arm": arm,
+                                                       "generator": generator}))
+    return {"dgp": dgp, "cohorts": cohorts}
+
+
+def add_supplement_draws(
+    arm: str,
+    generator: str,
+    corpus_index: int,
+    context_key: str,
+    corpus: str,
+    *,
+    entropy: int,
+    paths: ArmPaths,
+    n_simulated: int = 200_000,
+) -> dict[str, Any]:
+    """Append the arm's supplement draws that a finished corpus lacks; returns its summary.
+
+    Supplement draws (``registry.supplement_schedule``) take the draw indices
+    after the shuffled schedule and are fitted to the corpus's saved patient
+    table, so nothing is rendered and the scheduled draws are untouched.
+    """
+
+    done_path = paths.corpus_input(generator, corpus) / "corpus.json"
+    if not done_path.is_file():
+        raise ExportError(f"{generator}/{corpus} has not been generated")
+    summary = json.loads(done_path.read_text(encoding="utf-8"))
+    supplement = registry.supplement_schedule(arm, generator)
+    if not supplement:
+        return summary
+    out_in, out_or = paths.corpus_input(generator, corpus), paths.corpus_oracle(generator, corpus)
+    episodes = json.loads((out_in / "episodes.json").read_text(encoding="utf-8"))
+    first = len(registry.draw_schedule(arm, generator))
+    present = {entry["dgp"] for entry in episodes["draws"]}
+    missing = [(first + j, mechanism, cell) for j, (mechanism, cell) in enumerate(supplement)
+               if f"d{first + j:02d}" not in present]
+    if not missing:
+        return summary
+    world = pd.read_parquet(out_or / "world.parquet")
+    query_ids = set(episodes["query_ids"])
+    if set(world.loc[world["is_query"], "patient_id"]) != query_ids:
+        raise ExportError(f"{generator}/{corpus}: world.parquet and episodes.json disagree on the query rows")
+    table = world.drop(columns=["is_query"]).reset_index(drop=True)
+    ids = table["patient_id"].tolist()
+    pool_ids = sorted(i for i in ids if i not in query_ids)
+    context = CONTEXTS[context_key]
+    for k, mechanism, cell in missing:
+        episodes["draws"].append(_write_draw(
+            arm, generator, corpus_index, corpus, k, mechanism, cell,
+            registry.supplement_regime(corpus_index, k - first), table=table, context=context, ids=ids,
+            pool_ids=pool_ids, entropy=entropy, paths=paths, n_simulated=n_simulated))
+    _atomic_write(out_in / "episodes.json", _json_bytes(episodes))
+    summary = {**summary, "draws": len(episodes["draws"]),
+               "supplement_draws": [f"d{first + j:02d}" for j in range(len(supplement))]}
     _atomic_write(done_path, _json_bytes(summary))
     return summary
 

@@ -1,30 +1,45 @@
 #!/usr/bin/env python
 """Tune the classical CATE baselines on the heldout_bench validation arm.
 
-The grid, the tuning-cohort rule, and the selection rule are pre-declared in
-``benchmarks/baseline_tuning_v1.json``:
+The grid, the tuning-cohort rule, and the selection rule are pre-declared in a
+grid file (``benchmarks/baseline_tuning_v2.json``; schema
+``oci_baseline_tuning_v2``, or ``oci_baseline_tuning_v1`` for the earlier
+one-suite grid):
 
 * tuning cohorts: in every validation corpus, the ``draws_per_corpus`` DGP draws
-  with the smallest SHA-256 of ``salt:corpus_key:dgp``, at every context size;
+  with the smallest SHA-256 of ``salt:corpus_key:dgp`` (among the first
+  ``scheduled_draws`` draws when set, so draws appended later never enter), at
+  every context size; the criterion is scored on the tuning cohorts of the
+  grid's ``cells`` (all cells when unset);
+* suites: each featurizer of ``suites`` (v2) is tuned separately on its
+  ``baselines`` (all candidates' baselines when unset), and its selected
+  baselines are named with the suite's ``name_suffix``;
 * candidates: for each baseline, the product of its ``axes`` in the listed
   order (the first candidate is the setting before tuning);
-* selection: the lowest equal-weight mean of ``criterion`` over the tuning
-  cohorts (estimand ``true_ite``); an earlier candidate within
+* selection: the lowest equal-weight mean of ``criterion`` over the scored
+  tuning cohorts (estimand ``true_ite``); an earlier candidate within
   ``tie_tolerance`` of the best wins.
 
-``run`` featurizes every tuning cohort once with the methods file's baseline
-featurizer, fits every candidate on the cached matrices (resumable; one file
-per candidate and cohort), scores the frozen predictions against the
-validation oracle, and writes ``report.json``, ``report.md``, and
-``baseline_hparams_selected.json`` (the settings file with the selected
-candidates). ``holdout`` summarizes a sealed validation ``results.json`` on the
-cohorts inside and outside the tuning subset.
+``run`` featurizes every tuning cohort once per suite (one task per corpus, so
+a GPU featurizer encodes each corpus once), fits every candidate on the cached
+matrices (resumable; one file per candidate and cohort; a cohort's causal-forest
+candidates share one nuisance fit through ``predict_forest_family``), scores the frozen
+predictions against the validation oracle, and writes ``report.json``,
+``report.md``, and the selected settings files (``baseline_hparams_selected.json``
+for a v1 grid, ``baseline_hparams_selected_<suite>.json`` for v2).
+``--reuse-from`` copies the predictions of an earlier tuning run for every
+candidate whose resolved settings, featurizer entry, and cohort feature
+matrices are identical; ``--refit`` names baselines fitted afresh regardless.
+``holdout`` summarizes a sealed validation
+``results.json`` (primary cells, true ITE) on the cohorts inside and outside the
+tuning subset.
 
 Only the validation arm is read; paths under a ``SEALED`` marker are refused.
 
 Usage:
-    python scripts/tune_cate_baselines.py run --out artifacts/heldout_eval/validation/baseline_tuning_v1 --jobs 10
-    python scripts/tune_cate_baselines.py holdout --results artifacts/heldout_eval/validation/v2/results.json
+    python scripts/tune_cate_baselines.py run --out artifacts/heldout_eval/validation/baseline_tuning_two_suites \
+        --jobs 14 --feature-jobs 1 --reuse-from artifacts/heldout_eval/validation/baseline_tuning_pool5000
+    python scripts/tune_cate_baselines.py holdout --results artifacts/heldout_eval/validation/pool5000_supplemented/results.json
 """
 
 from __future__ import annotations
@@ -37,6 +52,7 @@ import json
 import multiprocessing as mp
 import sys
 import time
+from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -49,6 +65,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from oci.evaluation.cate_metrics import (
+    DEFAULT_N_BOOT,
     CohortPrediction,
     CohortTruth,
     aggregate,
@@ -57,9 +74,11 @@ from oci.evaluation.cate_metrics import (
     reference_predictions,
 )
 from oci.evaluation.heldout_data import CohortSpec, HeldoutInputReader
+from oci.evaluation.sealed_report import PRIMARY_CELL, is_primary
 from oci.evaluation.tiers import assert_not_test_tier
 
-DEFAULT_GRID = REPO_ROOT / "benchmarks" / "baseline_tuning_v1.json"
+DEFAULT_GRID = REPO_ROOT / "benchmarks" / "baseline_tuning_v2.json"
+GRID_SCHEMAS = ("oci_baseline_tuning_v1", "oci_baseline_tuning_v2")
 DEFAULT_INPUT_ROOT = REPO_ROOT / "artifacts" / "heldout_v1"
 METRICS = ("cate_rmse", "het_skill", "centered_rmse", "ate_abs", "spearman")
 _WORKER: dict[str, Any] = {}
@@ -72,11 +91,51 @@ _WORKER: dict[str, Any] = {}
 def load_grid(path: str | Path) -> tuple[dict[str, Any], str]:
     raw = Path(path).read_bytes()
     grid = json.loads(raw)
-    if grid.get("schema_version") != "oci_baseline_tuning_v1":
+    if grid.get("schema_version") not in GRID_SCHEMAS:
         raise SystemExit(f"{path}: unexpected schema {grid.get('schema_version')!r}")
     if grid.get("arm") != "validation":
         raise SystemExit("baseline tuning reads only the validation arm")
     return grid, hashlib.sha256(raw).hexdigest()
+
+
+def grid_suites(grid: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """``suite -> {"featurizer", "name_suffix", "subdir"}`` (a v1 grid has one suite at the run root)."""
+
+    if grid["schema_version"] == "oci_baseline_tuning_v1":
+        return {"baselines": {"featurizer": _featurizer_entry(grid), "name_suffix": "", "subdir": "",
+                              "baselines": None}}
+    return {name: {"featurizer": dict(block["featurizer"]), "name_suffix": str(block.get("name_suffix", "")),
+                   "subdir": name, "baselines": block.get("baselines")}
+            for name, block in grid["suites"].items()}
+
+
+def suite_candidates(candidates: dict[str, list[dict[str, Any]]], block: dict[str, Any]) -> dict[str, list]:
+    """The candidates of the baselines a suite tunes (all of them unless the suite lists ``baselines``)."""
+
+    wanted = block.get("baselines")
+    if wanted is None:
+        return candidates
+    unknown = sorted(set(wanted) - set(candidates))
+    if unknown:
+        raise SystemExit(f"suite lists unknown baselines {unknown}")
+    return {name: rows for name, rows in candidates.items() if name in wanted}
+
+
+def resolved_entry(entry: dict[str, Any], blocks: dict[str, Any]) -> str:
+    """Canonical JSON of a candidate with its named blocks inlined (the baseline name excluded)."""
+
+    out = {k: v for k, v in entry.items() if k != "name"}
+    for key in ("nuisance_params", "final_params", "forest_params"):
+        if isinstance(out.get(key), str):
+            out[key] = blocks[out[key]]
+    return json.dumps(out, sort_keys=True)
+
+
+def _same_featurizer(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    def norm(entry: dict[str, Any]) -> str:
+        return json.dumps({**entry, "kwargs": dict(entry.get("kwargs") or {})}, sort_keys=True)
+
+    return norm(a) == norm(b)
 
 
 def expand_candidates(grid: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
@@ -103,10 +162,12 @@ def expand_candidates(grid: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
 def tuning_specs(specs: list[CohortSpec], grid: dict[str, Any]) -> list[CohortSpec]:
     salt = grid["salt"]
     per_corpus = int(grid["draws_per_corpus"])
+    scheduled = grid.get("scheduled_draws")
     chosen: set[tuple[str, str]] = set()
     corpora = sorted({s.corpus_key for s in specs})
     for corpus in corpora:
-        dgps = sorted({s.dgp for s in specs if s.corpus_key == corpus})
+        dgps = sorted({s.dgp for s in specs if s.corpus_key == corpus
+                       and (scheduled is None or int(s.dgp.lstrip("d")) < int(scheduled))})
         if len(dgps) < per_corpus:
             raise SystemExit(f"{corpus}: {len(dgps)} draws, {per_corpus} needed")
         ranked = sorted(dgps, key=lambda d: hashlib.sha256(f"{salt}:{corpus}:{d}".encode()).hexdigest())
@@ -145,21 +206,69 @@ def _featurize_init(root: str, featurizer: dict[str, Any]) -> None:
     _WORKER["featurizer"] = build_featurizer(featurizer)
 
 
-def _featurize_task(spec: CohortSpec, out_dir: str) -> str:
-    path = Path(out_dir) / f"{_safe(spec.cohort_id)}.npz"
-    if path.is_file():
-        return spec.cohort_id
-    inputs = _WORKER["reader"].inputs(spec)
-    X_ctx, X_q, _, _ = _WORKER["featurizer"].featurize(inputs)
-    tmp = path.with_suffix(".tmp.npz")
-    np.savez(tmp, X_ctx=X_ctx, X_q=X_q, t_ctx=np.asarray(inputs.t_ctx, dtype=np.float64),
-             y_ctx=np.asarray(inputs.y_ctx, dtype=np.float64), seed=np.int64(spec.seed()))
-    tmp.replace(path)
-    return spec.cohort_id
+def _featurize_task(specs: list[CohortSpec], out_dir: str) -> int:
+    """Featurize one corpus's cohorts (in order, so per-corpus encodings are computed once)."""
+
+    for spec in specs:
+        path = Path(out_dir) / f"{_safe(spec.cohort_id)}.npz"
+        if path.is_file():
+            continue
+        inputs = _WORKER["reader"].inputs(spec)
+        X_ctx, X_q, _, _ = _WORKER["featurizer"].featurize(inputs)
+        tmp = path.with_suffix(".tmp.npz")
+        np.savez(tmp, X_ctx=X_ctx, X_q=X_q, t_ctx=np.asarray(inputs.t_ctx, dtype=np.float64),
+                 y_ctx=np.asarray(inputs.y_ctx, dtype=np.float64), seed=np.int64(spec.seed()))
+        tmp.replace(path)
+    return len(specs)
+
+
+def _same_features(a: Path, b: Path) -> bool:
+    """Whether two cached feature files hold identical arrays (missing values compare equal)."""
+
+    def same(u: np.ndarray, v: np.ndarray) -> bool:
+        floats = u.dtype.kind == "f" and v.dtype.kind == "f"
+        return u.dtype == v.dtype and np.array_equal(u, v, equal_nan=floats)
+
+    with np.load(a) as x, np.load(b) as y:
+        return all(k in y and same(x[k], y[k]) for k in ("X_ctx", "X_q", "t_ctx", "y_ctx", "seed"))
 
 
 # ---------------------------------------------------------------------------
 # Fit candidates on cached features
+
+
+def _run_task(task: tuple) -> str:
+    return _fit_forest_family_task(task) if task[0] == "forest_family" else _fit_task(task)
+
+
+def _save_tuning_prediction(out: Path, pred: Mapping[str, Any]) -> None:
+    arrays = {"cate": np.asarray(pred["cate"], dtype=np.float64)}
+    for key in ("mu0", "mu1", "prop"):
+        if pred.get(key) is not None:
+            arrays[key] = np.asarray(pred[key], dtype=np.float64)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix(".tmp.npz")
+    np.savez(tmp, **arrays)
+    tmp.replace(out)
+
+
+def _fit_forest_family_task(task: tuple) -> str:
+    """All missing forest candidates of one baseline on one cohort (``predict_forest_family``)."""
+
+    from oci.evaluation.cate_baselines import build_baselines, predict_forest_family
+
+    _kind, _baseline, cohort_id, items, blocks, feature_path = task
+    items = [item for item in items if not Path(item[2]).is_file()]
+    if not items:
+        return feature_path
+    data = np.load(feature_path)
+    forests = build_baselines({"learners": blocks, "baselines": [entry for _, entry, _ in items]})
+    preds = predict_forest_family(forests, data["X_ctx"], data["t_ctx"], data["y_ctx"], data["X_q"],
+                                  cohort_id=cohort_id, seed=int(data["seed"]))
+    for (_, _, out_path), pred in zip(items, preds):
+        _save_tuning_prediction(Path(out_path), {"cate": pred.cate, "mu0": pred.mu0, "mu1": pred.mu1,
+                                                 "prop": pred.prop})
+    return feature_path
 
 
 def _fit_task(task: tuple[str, str, str, dict[str, Any], dict[str, Any], str, str]) -> str:
@@ -172,14 +281,7 @@ def _fit_task(task: tuple[str, str, str, dict[str, Any], dict[str, Any], str, st
     data = np.load(feature_path)
     model = build_baselines({"learners": blocks, "baselines": [entry]})[0]
     pred = model.fit(data["X_ctx"], data["t_ctx"], data["y_ctx"], seed=int(data["seed"])).predict(data["X_q"])
-    arrays = {"cate": np.asarray(pred["cate"], dtype=np.float64)}
-    for key in ("mu0", "mu1", "prop"):
-        if pred.get(key) is not None:
-            arrays[key] = np.asarray(pred[key], dtype=np.float64)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_suffix(".tmp.npz")
-    np.savez(tmp, **arrays)
-    tmp.replace(out)
+    _save_tuning_prediction(out, pred)
     return out_path
 
 
@@ -187,10 +289,16 @@ def _fit_task(task: tuple[str, str, str, dict[str, Any], dict[str, Any], str, st
 # Truths (validation only, after predictions exist)
 
 
-def load_validation_truths(root: Path, specs: list[CohortSpec]) -> tuple[dict[str, CohortTruth], dict[str, str]]:
+def load_validation_truths(
+    root: Path, specs: list[CohortSpec]
+) -> tuple[dict[str, CohortTruth], dict[str, str], dict[str, str]]:
+    """Truths, oracle file hashes, and each cohort's DGP cell (``primary`` when unlabelled)."""
+
     truths: dict[str, CohortTruth] = {}
     hashes: dict[str, str] = {}
+    cells: dict[str, str] = {}
     frames: dict[str, pd.DataFrame] = {}
+    dgp_cells: dict[str, str] = {}
     for spec in specs:
         if spec.arm != "validation":
             raise SystemExit(f"baseline tuning reads only the validation arm, not {spec.arm!r}")
@@ -201,7 +309,15 @@ def load_validation_truths(root: Path, specs: list[CohortSpec]) -> tuple[dict[st
             hashes[str(path.relative_to(root))] = hashlib.sha256(data).hexdigest()
             frame = pd.read_parquet(io.BytesIO(data))
             frames[spec.dgp_key] = frame.assign(patient_id=frame["patient_id"].astype(str)).set_index("patient_id")
+            meta_path = path.with_suffix(".json")
+            cell = PRIMARY_CELL
+            if meta_path.is_file():
+                raw = meta_path.read_bytes()
+                hashes[str(meta_path.relative_to(root))] = hashlib.sha256(raw).hexdigest()
+                cell = json.loads(raw).get("cell") or PRIMARY_CELL
+            dgp_cells[spec.dgp_key] = cell
         frame = frames[spec.dgp_key]
+        cells[spec.cohort_id] = dgp_cells[spec.dgp_key]
         query = frame.loc[list(spec.query_ids)]
         context = frame.loc[list(spec.context_ids)]
 
@@ -216,7 +332,7 @@ def load_validation_truths(root: Path, specs: list[CohortSpec]) -> tuple[dict[st
             true_prop=column("true_prop"),
             ate_target=float(context["true_ite"].mean()),
         )
-    return truths, hashes
+    return truths, hashes, cells
 
 
 def _summary(records: list[dict[str, Any]], n_boot: int) -> dict[str, Any]:
@@ -227,15 +343,46 @@ def _summary(records: list[dict[str, Any]], n_boot: int) -> dict[str, Any]:
 # Commands
 
 
+def _reuse_index(reuse_dir: Path) -> dict[str, Any]:
+    """An earlier tuning run's featurizer, feature directory, and ``resolved entry -> prediction dir``."""
+
+    report = json.loads((reuse_dir / "report.json").read_text(encoding="utf-8"))
+    grid_path = Path(report["grid"])
+    grid_path = grid_path if grid_path.is_absolute() else REPO_ROOT / grid_path
+    grid, sha = load_grid(grid_path)
+    if sha != report["grid_sha256"]:
+        raise SystemExit(f"{grid_path} changed since the run in {reuse_dir}")
+    suites = grid_suites(grid)
+    out = {}
+    for suite, block in suites.items():
+        base = reuse_dir / block["subdir"] if block["subdir"] else reuse_dir
+        entries = {}
+        for baseline, rows in expand_candidates(grid).items():
+            for index, row in enumerate(rows):
+                entries.setdefault(resolved_entry(row["entry"], grid["blocks"]),
+                                   base / "predictions" / baseline / f"c{index:02d}")
+        out[suite] = {"featurizer": block["featurizer"], "features": base / "features", "entries": entries}
+    return out
+
+
 def cmd_run(args: argparse.Namespace) -> int:
+    import shutil
+
     grid, grid_sha = load_grid(args.grid)
     candidates = expand_candidates(grid)
+    suites = grid_suites(grid)
     if args.only:
         wanted = [n.strip() for n in args.only.split(",") if n.strip()]
         unknown = sorted(set(wanted) - set(candidates))
         if unknown:
             raise SystemExit(f"unknown baselines {unknown}")
         candidates = {k: v for k, v in candidates.items() if k in wanted}
+    if args.suites:
+        wanted = [n.strip() for n in args.suites.split(",") if n.strip()]
+        unknown = sorted(set(wanted) - set(suites))
+        if unknown:
+            raise SystemExit(f"unknown suites {unknown}")
+        suites = {k: v for k, v in suites.items() if k in wanted}
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     input_root = Path(args.input_root)
@@ -243,113 +390,173 @@ def cmd_run(args: argparse.Namespace) -> int:
     subset = tuning_specs(specs, grid)
     if args.limit_cohorts:
         subset = subset[: args.limit_cohorts]
-    print(f"tuning cohorts: {len(subset)} of {len(specs)} validation cohorts; "
-          f"candidates: {sum(len(v) for v in candidates.values())}", flush=True)
+    print(f"tuning cohorts: {len(subset)} of {len(specs)} validation cohorts; suites: {', '.join(suites)}; "
+          f"candidates per suite: {sum(len(v) for v in candidates.values())}", flush=True)
     (out / "tuning_cohorts.json").write_text(json.dumps([s.cohort_id for s in subset], indent=1), encoding="utf-8")
-
-    features = out / "features"
-    features.mkdir(exist_ok=True)
-    featurizer = _featurizer_entry(grid)
+    reuse = _reuse_index(Path(args.reuse_from)) if args.reuse_from else {}
+    refit = {n.strip() for n in (args.refit or "").split(",") if n.strip()}
+    if refit - set(candidates):
+        raise SystemExit(f"unknown baselines in --refit: {sorted(refit - set(candidates))}")
     ctx = mp.get_context("spawn")
-    todo = [s for s in subset if not (features / f"{_safe(s.cohort_id)}.npz").is_file()]
-    if todo:
-        t0 = time.time()
-        with ProcessPoolExecutor(max_workers=args.jobs, mp_context=ctx, initializer=_featurize_init,
-                                 initargs=(str(input_root), featurizer)) as pool:
-            for done, _ in enumerate(pool.map(_featurize_task, todo, [str(features)] * len(todo)), start=1):
-                if done % 50 == 0 or done == len(todo):
-                    print(f"featurized {done}/{len(todo)} ({time.time() - t0:.0f}s)", flush=True)
-
     blocks = grid["blocks"]
-    tasks = []
-    for baseline, rows in candidates.items():
-        for index, row in enumerate(rows):
-            for spec in subset:
-                path = out / "predictions" / baseline / f"c{index:02d}" / f"{_safe(spec.cohort_id)}.npz"
-                if path.is_file():
-                    continue
-                tasks.append((baseline, row["label"], spec.cohort_id, row["entry"], blocks,
-                              str(features / f"{_safe(spec.cohort_id)}.npz"), str(path)))
-    # Interleave so slow learners (causal forest, gradient boosting) spread over the workers.
-    tasks.sort(key=lambda t: hashlib.sha256(t[6].encode()).hexdigest())
+    tasks: list[tuple] = []
+    forest_groups: dict[tuple[str, str, str], tuple] = {}
+    reused: dict[str, int] = {}
+    for suite, block in suites.items():
+        base = out / block["subdir"] if block["subdir"] else out
+        features = base / "features"
+        features.mkdir(parents=True, exist_ok=True)
+        groups: dict[str, list[CohortSpec]] = {}
+        for spec in subset:
+            if not (features / f"{_safe(spec.cohort_id)}.npz").is_file():
+                groups.setdefault(spec.corpus_key, []).append(spec)
+        if groups:
+            t0 = time.time()
+            jobs = max(1, min(args.feature_jobs or args.jobs, len(groups)))
+            with ProcessPoolExecutor(max_workers=jobs, mp_context=ctx, initializer=_featurize_init,
+                                     initargs=(str(input_root), block["featurizer"])) as pool:
+                done = 0
+                for n in pool.map(_featurize_task, list(groups.values()), [str(features)] * len(groups)):
+                    done += n
+                    print(f"{suite}: featurized {done}/{sum(map(len, groups.values()))} ({time.time() - t0:.0f}s)",
+                          flush=True)
+        donor = next((r for r in reuse.values() if _same_featurizer(r["featurizer"], block["featurizer"])), None)
+        same: dict[str, bool] = {}
+        reused[suite] = 0
+        for baseline, rows in suite_candidates(candidates, block).items():
+            for index, row in enumerate(rows):
+                source = (donor["entries"].get(resolved_entry(row["entry"], blocks))
+                          if donor and baseline not in refit else None)
+                for spec in subset:
+                    name = f"{_safe(spec.cohort_id)}.npz"
+                    path = base / "predictions" / baseline / f"c{index:02d}" / name
+                    if path.is_file():
+                        continue
+                    if source is not None and (source / name).is_file():
+                        if spec.cohort_id not in same:
+                            donor_features = donor["features"] / name
+                            same[spec.cohort_id] = donor_features.is_file() and _same_features(
+                                features / name, donor_features)
+                        if same[spec.cohort_id]:
+                            path.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copyfile(source / name, path)
+                            reused[suite] += 1
+                            continue
+                    if row["entry"].get("type") == "causal_forest":
+                        # One task per cohort fits all of a baseline's forest candidates on shared nuisances.
+                        key = (suite, baseline, spec.cohort_id)
+                        if key not in forest_groups:
+                            forest_groups[key] = ("forest_family", baseline, spec.cohort_id, [], blocks,
+                                                  str(features / name))
+                            tasks.append(forest_groups[key])
+                        forest_groups[key][3].append((row["label"], row["entry"], str(path)))
+                        continue
+                    tasks.append((baseline, row["label"], spec.cohort_id, row["entry"], blocks,
+                                  str(features / name), str(path)))
+        if donor is not None:
+            print(f"{suite}: reused {reused[suite]} predictions from {args.reuse_from} "
+                  f"({sum(same.values())} of {len(same)} cohorts with identical features)", flush=True)
+    # Interleave so slow learners (elastic-net nuisances, causal forest) spread over the workers.
+    tasks.sort(key=lambda t: hashlib.sha256((t[3][0][2] if t[0] == "forest_family" else t[6]).encode()).hexdigest())
     if tasks:
-        print(f"fitting {len(tasks)} candidate-cohort pairs with {args.jobs} workers", flush=True)
+        pairs = sum(len(t[3]) if t[0] == "forest_family" else 1 for t in tasks)
+        print(f"fitting {pairs} candidate-cohort pairs in {len(tasks)} tasks with {args.jobs} workers "
+              f"(forest candidates of a cohort share one nuisance fit)", flush=True)
         t0 = time.time()
         with ProcessPoolExecutor(max_workers=args.jobs, mp_context=ctx) as pool:
-            for done, _ in enumerate(pool.map(_fit_task, tasks, chunksize=1), start=1):
+            for done, _ in enumerate(pool.map(_run_task, tasks, chunksize=1), start=1):
                 if done % 250 == 0 or done == len(tasks):
                     rate = done / max(time.time() - t0, 1e-9)
                     print(f"fitted {done}/{len(tasks)} ({rate * 60:.1f}/min, "
                           f"{(len(tasks) - done) / max(rate, 1e-9) / 60:.0f} min left)", flush=True)
 
     reader.freeze()
-    truths, oracle_hashes = load_validation_truths(input_root, subset)
+    truths, oracle_hashes, cells = load_validation_truths(input_root, subset)
+    keep_cells = grid.get("cells")
+    scored = [s for s in subset if keep_cells is None or cells[s.cohort_id] in keep_cells]
     report: dict[str, Any] = {
-        "schema_version": "oci_baseline_tuning_report_v1",
+        "schema_version": "oci_baseline_tuning_report_v2",
         "grid_sha256": grid_sha,
         "grid": str(Path(args.grid).resolve().relative_to(REPO_ROOT)) if Path(args.grid).resolve().is_relative_to(REPO_ROOT) else str(args.grid),
         "manifest_sha256": reader.manifest_sha256(),
         "oracle_sha256": hashlib.sha256(json.dumps(oracle_hashes, sort_keys=True).encode()).hexdigest(),
         "tuning_cohorts": [s.cohort_id for s in subset],
+        "scored_cohorts": [s.cohort_id for s in scored],
+        "cells": keep_cells,
         "criterion": grid["criterion"],
-        "baselines": {},
+        "reused_from": args.reuse_from,
+        "refit": sorted(refit),
+        "reused_predictions": reused,
+        "suites": {},
     }
     reference_records = []
-    for spec in subset:
+    for spec in scored:
         for ref in reference_predictions(truths[spec.cohort_id], corpus_id=spec.corpus_key, dgp_id=spec.dgp_key):
             reference_records.append(cohort_metrics(ref, truths[spec.cohort_id]))
     report["references"] = {
         name: _summary([r for r in reference_records if r["method"] == name], args.n_boot)
         for name in sorted({r["method"] for r in reference_records})
     }
-    selected_entries = []
-    for baseline, rows in candidates.items():
-        results = []
-        for index, row in enumerate(rows):
-            records = []
-            for spec in subset:
-                data = np.load(out / "predictions" / baseline / f"c{index:02d}" / f"{_safe(spec.cohort_id)}.npz")
-                pred = CohortPrediction(
-                    cohort_id=spec.cohort_id, method=f"{baseline}:{index:02d}", cate=data["cate"],
-                    corpus_id=spec.corpus_key, dgp_id=spec.dgp_key,
-                    mu0=data.get("mu0"),
-                    mu1=data.get("mu1"),
-                    prop=data.get("prop"),
-                )
-                records.append(cohort_metrics(pred, truths[spec.cohort_id]))
-            summary = _summary(records, args.n_boot)
-            results.append({"index": index, "label": row["label"], "entry": row["entry"], "summary": summary,
-                            "records": records})
-        crit = grid["criterion"]
-        best_value = min(r["summary"][crit]["mean"] for r in results)
-        chosen = next(r for r in results if r["summary"][crit]["mean"] <= best_value + float(grid["tie_tolerance"]))
-        base_records = results[0]["records"]
-        diff = None
-        if chosen["index"] != 0:
-            pooled = [dict(r, method="chosen") for r in chosen["records"]] + [dict(r, method="before") for r in base_records]
-            diff = paired_difference(pooled, "chosen", "before", crit, n_boot=args.n_boot)
-        report["baselines"][baseline] = {
-            "selected_index": chosen["index"],
-            "selected_label": chosen["label"],
-            "selected_entry": chosen["entry"],
-            "selected_minus_before": diff,
-            "candidates": [{k: v for k, v in r.items() if k != "records"} for r in results],
-        }
-        selected_entries.append(chosen["entry"])
-        print(f"{baseline:20s} -> c{chosen['index']:02d} {chosen['label']} "
-              f"{crit} {chosen['summary'][crit]['mean']:.4f} (before {results[0]['summary'][crit]['mean']:.4f})",
-              flush=True)
+    crit = grid["criterion"]
+    selected: dict[str, list[dict[str, Any]]] = {}
+    for suite, block in suites.items():
+        base = out / block["subdir"] if block["subdir"] else out
+        suite_report: dict[str, Any] = {"featurizer": block["featurizer"], "name_suffix": block["name_suffix"],
+                                        "baselines": {}}
+        selected[suite] = []
+        for baseline, rows in suite_candidates(candidates, block).items():
+            results = []
+            for index, row in enumerate(rows):
+                records = []
+                for spec in scored:
+                    data = np.load(base / "predictions" / baseline / f"c{index:02d}" / f"{_safe(spec.cohort_id)}.npz")
+                    pred = CohortPrediction(
+                        cohort_id=spec.cohort_id, method=f"{baseline}:{index:02d}", cate=data["cate"],
+                        corpus_id=spec.corpus_key, dgp_id=spec.dgp_key,
+                        mu0=data.get("mu0"),
+                        mu1=data.get("mu1"),
+                        prop=data.get("prop"),
+                    )
+                    records.append(cohort_metrics(pred, truths[spec.cohort_id]))
+                results.append({"index": index, "label": row["label"], "entry": row["entry"],
+                                "summary": _summary(records, args.n_boot), "records": records})
+            best_value = min(r["summary"][crit]["mean"] for r in results)
+            chosen = next(r for r in results
+                          if r["summary"][crit]["mean"] <= best_value + float(grid["tie_tolerance"]))
+            diff = None
+            if chosen["index"] != 0:
+                pooled = ([dict(r, method="chosen") for r in chosen["records"]]
+                          + [dict(r, method="before") for r in results[0]["records"]])
+                diff = paired_difference(pooled, "chosen", "before", crit, n_boot=args.n_boot)
+            name = baseline + block["name_suffix"]
+            suite_report["baselines"][name] = {
+                "selected_index": chosen["index"],
+                "selected_label": chosen["label"],
+                "selected_entry": dict(chosen["entry"], name=name),
+                "selected_minus_before": diff,
+                "candidates": [{k: v for k, v in r.items() if k != "records"} for r in results],
+            }
+            selected[suite].append(dict(chosen["entry"], name=name))
+            print(f"{suite:12s} {name:30s} -> c{chosen['index']:02d} {chosen['label']} "
+                  f"{crit} {chosen['summary'][crit]['mean']:.4f} (before {results[0]['summary'][crit]['mean']:.4f})",
+                  flush=True)
+        report["suites"][suite] = suite_report
 
     (out / "report.json").write_text(json.dumps(report, indent=1, sort_keys=True), encoding="utf-8")
     (out / "report.md").write_text(_report_markdown(report), encoding="utf-8")
     if not args.only and not args.limit_cohorts:
-        (out / "baseline_hparams_selected.json").write_text(
-            json.dumps(_selected_spec(grid, selected_entries, grid_sha), indent=2) + "\n", encoding="utf-8")
+        for suite, entries in selected.items():
+            name = ("baseline_hparams_selected.json" if grid["schema_version"] == "oci_baseline_tuning_v1"
+                    else f"baseline_hparams_selected_{suite}.json")
+            (out / name).write_text(
+                json.dumps(_selected_spec(grid, entries, grid_sha, report["grid"], suite), indent=2) + "\n",
+                encoding="utf-8")
     print(f"wrote {out / 'report.md'}", flush=True)
     return 0
 
 
-def _selected_spec(grid: dict[str, Any], entries: list[dict[str, Any]], grid_sha: str) -> dict[str, Any]:
+def _selected_spec(grid: dict[str, Any], entries: list[dict[str, Any]], grid_sha: str, grid_path: str,
+                   suite: str) -> dict[str, Any]:
     used: dict[str, Any] = {}
     baselines = []
     for entry in entries:
@@ -358,11 +565,13 @@ def _selected_spec(grid: dict[str, Any], entries: list[dict[str, Any]], grid_sha
             if isinstance(entry.get(key), str):
                 used[entry[key]] = grid["blocks"][entry[key]]
         baselines.append(entry)
+    featurizer = grid_suites(grid)[suite]["featurizer"]["factory"]
     return {
         "schema_version": "oci_cate_baselines_v1",
         "rule": "Classical CATE baselines for foundation-model evaluations. Change only on the validation tier; "
                 "the SHA-256 of this file is recorded with every validation and sealed result. Selected by "
-                f"scripts/tune_cate_baselines.py from benchmarks/baseline_tuning_v1.json (SHA-256 {grid_sha}).",
+                f"scripts/tune_cate_baselines.py from {grid_path} (SHA-256 {grid_sha}), suite {suite} "
+                f"(featurizer {featurizer}).",
         "learners": dict(sorted(used.items())),
         "baselines": baselines,
     }
@@ -377,21 +586,28 @@ def _fmt(agg: dict[str, Any] | None) -> str:
 
 
 def _report_markdown(report: dict[str, Any]) -> str:
-    lines = [f"# Baseline tuning on validation ({len(report['tuning_cohorts'])} tuning cohorts)", "",
-             f"Grid SHA-256 `{report['grid_sha256']}`; criterion `{report['criterion']}` (lower is better).", ""]
+    scored = report.get("scored_cohorts", report["tuning_cohorts"])
+    lines = [f"# Baseline tuning on validation ({len(scored)} scored of {len(report['tuning_cohorts'])} "
+             "tuning cohorts)", "",
+             f"Grid `{report['grid']}` (SHA-256 `{report['grid_sha256']}`); criterion `{report['criterion']}` "
+             f"(lower is better); cells {report.get('cells') or 'all'}.", ""]
+    if report.get("reused_from"):
+        lines += [f"Predictions reused from `{report['reused_from']}` (identical settings, featurizer, and "
+                  f"features): {report['reused_predictions']}.", ""]
     lines += ["## References", "", "| Reference | " + " | ".join(METRICS) + " |", "|---|" + "---:|" * len(METRICS)]
     for name, summ in report["references"].items():
         lines.append(f"| {name} | " + " | ".join(_fmt(summ[m]) for m in METRICS) + " |")
-    for baseline, block in report["baselines"].items():
-        lines += ["", f"## {baseline}", "", "| # | Candidate | " + " | ".join(METRICS) + " |",
-                  "|---:|---|" + "---:|" * len(METRICS)]
-        for cand in block["candidates"]:
-            mark = " **(selected)**" if cand["index"] == block["selected_index"] else ""
-            lines.append(f"| {cand['index']} | {cand['label']}{mark} | "
-                         + " | ".join(_fmt(cand["summary"][m]) for m in METRICS) + " |")
-        if block["selected_minus_before"]:
-            d = block["selected_minus_before"]
-            lines += ["", f"Selected minus before ({report['criterion']}): {_fmt(d)}"]
+    suites = report.get("suites") or {"baselines": {"baselines": report["baselines"]}}
+    for suite, block in suites.items():
+        for baseline, entry in block["baselines"].items():
+            lines += ["", f"## {baseline} ({suite})", "", "| # | Candidate | " + " | ".join(METRICS) + " |",
+                      "|---:|---|" + "---:|" * len(METRICS)]
+            for cand in entry["candidates"]:
+                mark = " **(selected)**" if cand["index"] == entry["selected_index"] else ""
+                lines.append(f"| {cand['index']} | {cand['label']}{mark} | "
+                             + " | ".join(_fmt(cand["summary"][m]) for m in METRICS) + " |")
+            if entry["selected_minus_before"]:
+                lines += ["", f"Selected minus before ({report['criterion']}): {_fmt(entry['selected_minus_before'])}"]
     return "\n".join(lines) + "\n"
 
 
@@ -402,12 +618,12 @@ def cmd_holdout(args: argparse.Namespace) -> int:
         raise SystemExit("holdout summaries are for validation results only")
     _, specs = _validation_specs(Path(args.input_root))
     tuning = {s.cohort_id for s in tuning_specs(specs, grid)}
-    records = [r for r in results["records"] if r.get("estimand", "true_ite") == "true_ite"]
+    records = [r for r in results["records"] if is_primary(r)]
     methods = sorted({r["method"] for r in records})
     lines = []
-    for title, keep in (("Validation cohorts outside the tuning subset", lambda c: c not in tuning),
-                        ("Tuning cohorts", lambda c: c in tuning),
-                        ("All validation cohorts", lambda c: True)):
+    for title, keep in (("Primary-cell validation cohorts outside the tuning subset", lambda c: c not in tuning),
+                        ("Primary-cell tuning cohorts", lambda c: c in tuning),
+                        ("All primary-cell validation cohorts", lambda c: True)):
         subset = [r for r in records if keep(r["cohort_id"])]
         lines += [f"## {title} ({len({r['cohort_id'] for r in subset})} cohorts)", "",
                   "| Method | " + " | ".join(METRICS) + " |", "|---|" + "---:|" * len(METRICS)]
@@ -429,16 +645,23 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--out", required=True)
     run.add_argument("--grid", default=str(DEFAULT_GRID))
     run.add_argument("--input-root", default=str(DEFAULT_INPUT_ROOT))
-    run.add_argument("--jobs", type=int, default=4)
+    run.add_argument("--jobs", type=int, default=4, help="fitting workers")
+    run.add_argument("--feature-jobs", type=int, default=0,
+                     help="featurizing workers, one corpus each (default --jobs; 1 for a GPU featurizer)")
+    run.add_argument("--suites", default=None, help="comma-separated suites (default: all of the grid's)")
+    run.add_argument("--reuse-from", default=None,
+                     help="earlier tuning run whose identical candidate predictions are copied")
+    run.add_argument("--refit", default=None,
+                     help="comma-separated baselines fitted afresh even when --reuse-from holds their predictions")
     run.add_argument("--only", default=None, help="comma-separated baselines (no settings file is written)")
     run.add_argument("--limit-cohorts", type=int, default=0, help="timing runs only (no settings file is written)")
-    run.add_argument("--n-boot", type=int, default=1000)
+    run.add_argument("--n-boot", type=int, default=DEFAULT_N_BOOT)
     hold = sub.add_parser("holdout", help="summarize validation results inside and outside the tuning subset")
     hold.add_argument("--results", required=True)
     hold.add_argument("--grid", default=str(DEFAULT_GRID))
     hold.add_argument("--input-root", default=str(DEFAULT_INPUT_ROOT))
     hold.add_argument("--out", default=None)
-    hold.add_argument("--n-boot", type=int, default=2000)
+    hold.add_argument("--n-boot", type=int, default=DEFAULT_N_BOOT)
     return parser
 
 

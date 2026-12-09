@@ -60,6 +60,32 @@ def note_numbers(notes: list[dict[str, Any]]) -> dict[str, float]:
     return out
 
 
+def patient_notes(frame) -> list[list[dict[str, Any]]]:
+    """Each row's notes (the ``notes`` stream, or its ``clinical_text`` as one note)."""
+
+    if "notes" in frame:
+        return [to_python(v) if v is not None else [] for v in frame["notes"]]
+    return [[{"day_from_index": 0, "text": t}] for t in frame["clinical_text"].fillna("").astype(str)]
+
+
+def stream_summary_matrix(frame, notes: list[list[dict[str, Any]]] | None = None) -> np.ndarray | None:
+    """``patient_summary_vector`` of every row, or ``None`` when no row has structured streams."""
+
+    if not all(s in frame for s in _STREAMS):
+        return None
+    from oci.longitudinal.events import patient_summary_vector
+
+    notes = patient_notes(frame) if notes is None else notes
+    rows = []
+    for record, note_list in zip(frame.to_dict("records"), notes):
+        row = {s: to_python(record.get(s)) if record.get(s) is not None else [] for s in _STREAMS}
+        row["notes"] = note_list
+        rows.append(row)
+    if not any(row[s] for row in rows for s in _STREAMS):
+        return None
+    return np.asarray([patient_summary_vector(r) for r in rows], dtype=np.float64)
+
+
 class TextStreamFeaturizer:
     def __init__(self, svd_dim: int = 64, max_features: int = 20000, min_df: int = 2,
                  max_numeric_keys: int = 96, min_key_fraction: float = 0.2, structured: bool = True):
@@ -90,8 +116,7 @@ class TextStreamFeaturizer:
         blocks_ctx.append(svd.fit_transform(tfidf_ctx))
         blocks_q.append(svd.transform(tfidf_q))
 
-        notes = [to_python(v) if v is not None else [] for v in frame["notes"]] if "notes" in frame else \
-            [[{"day_from_index": 0, "text": t}] for t in texts]
+        notes = patient_notes(frame)
         numbers = [note_numbers(n) for n in notes]
         counts = Counter(key for row in numbers[:n_ctx] for key in row)
         keys = [key for key, c in counts.most_common() if c >= self.min_key_fraction * n_ctx][: self.max_numeric_keys]
@@ -100,16 +125,9 @@ class TextStreamFeaturizer:
             blocks_ctx.append(matrix[:n_ctx])
             blocks_q.append(matrix[n_ctx:])
 
-        if self.structured and all(s in frame for s in _STREAMS):
-            from oci.longitudinal.events import patient_summary_vector
-
-            rows = []
-            for record, note_list in zip(frame.to_dict("records"), notes):
-                row = {s: to_python(record.get(s)) if record.get(s) is not None else [] for s in _STREAMS}
-                row["notes"] = note_list
-                rows.append(row)
-            if any(row[s] for row in rows for s in _STREAMS):
-                matrix = np.asarray([patient_summary_vector(r) for r in rows], dtype=np.float64)
+        if self.structured:
+            matrix = stream_summary_matrix(frame, notes)
+            if matrix is not None:
                 blocks_ctx.append(matrix[:n_ctx])
                 blocks_q.append(matrix[n_ctx:])
         return np.hstack(blocks_ctx), np.hstack(blocks_q), None, None

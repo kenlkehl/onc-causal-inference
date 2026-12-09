@@ -13,9 +13,13 @@ from oci.evaluation.cate_baselines import (
     DRLearner,
     RLearner,
     TLearner,
+    _classifier_factory,
     build_baselines,
+    is_scaled,
     load_baseline_spec,
     predict_cohort,
+    predict_forest_family,
+    resolve_params,
 )
 from oci.evaluation.cate_metrics import CohortTruth, cohort_metrics
 
@@ -119,11 +123,45 @@ def test_learners_recover_effect_modification(factory):
 def test_causal_forest_baseline_returns_intervals():
     pytest.importorskip("econml")
     X, t, y, tau, _ = _cohort(n=800, seed=4)
-    baseline = CausalForest(forest_params={"n_estimators": 100, "min_samples_leaf": 10,
-                                           "n_jobs": 1})
+    baseline = CausalForest(forest_params={"n_estimators": 100, "min_samples_leaf": 10})
     pred = predict_cohort(baseline, X[:600], t[:600], y[:600], X[600:], cohort_id="c")
     assert pred.cate_lo is not None and np.all(pred.cate_lo <= pred.cate_hi)
     assert pred.ate_lo <= pred.ate <= pred.ate_hi
+
+
+def test_causal_forest_baseline_is_bit_reproducible():
+    pytest.importorskip("econml")
+    X, t, y, _, _ = _cohort(n=700, seed=5)
+    params = {"n_estimators": 100, "min_samples_leaf": 10}
+    first, second = (predict_cohort(CausalForest(forest_params=params), X[:500], t[:500], y[:500], X[500:],
+                                    cohort_id="c") for _ in range(2))
+    for key in ("cate", "cate_lo", "cate_hi"):
+        assert np.array_equal(getattr(first, key), getattr(second, key))
+    assert (first.ate, first.ate_lo, first.ate_hi) == (second.ate, second.ate_lo, second.ate_hi)
+    with pytest.raises(ValueError, match="n_jobs is fixed"):
+        CausalForest(forest_params={**params, "n_jobs": 4}).fit(X[:500], t[:500], y[:500])
+
+
+def test_forest_family_equals_separate_fits():
+    pytest.importorskip("econml")
+    X, t, y, _, _ = _cohort(n=700, seed=6)
+    leaves = [{"n_estimators": 100, "min_samples_leaf": 25},
+              {"n_estimators": 100, "min_samples_leaf": {"coef": 0.5, "power": 0.5, "min": 3}},
+              {"n_estimators": 100, "min_samples_leaf": 10, "max_depth": 6}]
+    forests = [CausalForest(forest_params=p, name=f"f{i}") for i, p in enumerate(leaves)]
+    family = predict_forest_family(forests, X[:500], t[:500], y[:500], X[500:], cohort_id="c", seed=3)
+    for forest, params, got in zip(forests, leaves, family):
+        alone = predict_cohort(CausalForest(forest_params=params, name=forest.name), X[:500], t[:500], y[:500],
+                               X[500:], cohort_id="c", seed=3)
+        assert got.method == alone.method
+        for key in ("cate", "cate_lo", "cate_hi", "prop"):
+            assert np.array_equal(getattr(got, key), getattr(alone, key)), (forest.name, key)
+        assert (got.ate, got.ate_lo, got.ate_hi) == (alone.ate, alone.ate_lo, alone.ate_hi)
+    assert not np.array_equal(family[0].cate, family[2].cate)
+    with pytest.raises(ValueError, match="may differ only"):
+        predict_forest_family([CausalForest(forest_params={"n_estimators": 100}),
+                               CausalForest(forest_params={"n_estimators": 200})],
+                              X[:500], t[:500], y[:500], X[500:], cohort_id="c")
 
 
 def test_context_validation():
@@ -140,3 +178,27 @@ def test_bundled_spec_builds_every_baseline():
     names = [b.name for b in baselines]
     assert len(names) == len(set(names))
     assert {"arm_mean", "causal_forest", "r_learner_hgb", "dr_learner_enet"} <= set(names)
+
+
+def test_row_scaled_settings_resolve_with_the_rows_of_each_fit():
+    leaf = {"coef": 0.5, "power": 0.5, "min": 4, "max": 30}
+    assert is_scaled(leaf) and not is_scaled({"coef": 1.0}) and not is_scaled(25)
+    assert resolve_params({"min_samples_leaf": leaf, "max_iter": 50}, 100) == {"min_samples_leaf": 5, "max_iter": 50}
+    assert resolve_params({"min_samples_leaf": leaf}, 16)["min_samples_leaf"] == 4
+    assert resolve_params({"min_samples_leaf": leaf}, 10_000)["min_samples_leaf"] == 30
+    assert resolve_params({"min_samples_leaf": {"coef": 0.01, "power": 1.0, "min": 3}}, 5000)["min_samples_leaf"] == 50
+    assert _classifier_factory("hgb", {"min_samples_leaf": leaf}, 0)(400).min_samples_leaf == 10
+    with pytest.raises(ValueError, match="row-scaled"):
+        resolve_params({"min_samples_leaf": {"fraction": 0.1}}, 100)
+    with pytest.raises(ValueError, match="row-scaled"):
+        build_baselines({"learners": {}, "baselines": [
+            {"type": "causal_forest", "name": "cf", "forest_params": {"min_samples_leaf": {"per_row": 0.1}}}]})
+
+
+def test_fixed_settings_are_unchanged_by_resolution():
+    X, t, y, _, _ = _cohort(n=300)
+    _, _, hgb = _small_learner_params()
+    fixed = TLearner(nuisance="hgb", nuisance_params=hgb).fit(X, t, y, seed=1).predict(X[:40])["cate"]
+    same = dict(hgb, min_samples_leaf={"coef": 20.0, "power": 0.0, "min": 1})
+    scaled = TLearner(nuisance="hgb", nuisance_params=same).fit(X, t, y, seed=1).predict(X[:40])["cate"]
+    assert np.array_equal(fixed, scaled)

@@ -514,6 +514,7 @@ class CausalForestHead:
         W: Optional[np.ndarray] = None,
         propensity: Optional[np.ndarray] = None,
         outcome_pred: Optional[np.ndarray] = None,
+        cache_values: bool = False,
     ) -> "CausalForestHead":
         """
         Fit causal forest on extracted features.
@@ -525,6 +526,8 @@ class CausalForestHead:
             Y: Binary or continuous outcome, as declared by ``outcome_type``.
             propensity: Optional propensity scores from neural network P(T=1|X)
             outcome_pred: Optional outcome predictions from neural network E[Y|X]
+            cache_values: Keep the cross-fitted nuisance residuals so that
+                :meth:`refit_final_stage` can refit only the final forest.
 
         Returns:
             self
@@ -567,7 +570,8 @@ class CausalForestHead:
             logger.info("Skipping CausalForestDML tuning; using fixed configuration")
 
         # CausalForestDML expects T and Y as one-dimensional arrays.
-        self.model.fit(Y=Y, T=T, X=X, W=W)
+        self.model.fit(Y=Y, T=T, X=X, W=W, cache_values=bool(cache_values))
+        self.cached_values_ = bool(cache_values)
         self.effective_forest_parameters_ = self._effective_forest_parameters()
         self.n_fit_rows_ = int(len(Y))
         if (
@@ -702,6 +706,42 @@ class CausalForestHead:
                 logger.warning(f"Could not compute confidence intervals: {e}")
 
         return result
+
+    #: Final-forest settings that :meth:`refit_final_stage` may change.
+    FINAL_STAGE_PARAMETERS = ("min_samples_leaf", "max_depth")
+
+    def refit_final_stage(self, **params: Any) -> "CausalForestHead":
+        """Refit only the final forest with new ``min_samples_leaf``/``max_depth``.
+
+        Requires a fit with ``cache_values=True``. The nuisance models and their
+        cross-fitted residuals are kept, so the result equals a fresh fit with
+        the new settings (same ``random_state``) at the cost of the final forest.
+        """
+
+        if not getattr(self, "_fitted", False) or not getattr(self, "cached_values_", False):
+            raise RuntimeError("refit_final_stage needs a fit with cache_values=True")
+        if self.tune_model:
+            raise RuntimeError("refit_final_stage is not available with tune_model")
+        unknown = set(params) - set(self.FINAL_STAGE_PARAMETERS)
+        if unknown:
+            raise ValueError(f"refit_final_stage cannot change {sorted(unknown)}")
+        depth = params.get("max_depth")
+        if depth is not None and (isinstance(depth, bool) or not isinstance(depth, int) or depth < 1):
+            raise ValueError("max_depth must be None or a positive integer")
+        leaf = params.get("min_samples_leaf", self.min_samples_leaf)
+        if isinstance(leaf, bool) or not isinstance(leaf, int) or leaf < 1:
+            raise ValueError("min_samples_leaf must be a positive integer")
+        for name, value in params.items():
+            setattr(self, name, value)
+            setattr(self.model, name, value)
+        self.model.refit_final()
+        self.effective_forest_parameters_ = self._effective_forest_parameters()
+        if self.effective_forest_parameters_ != self._configured_forest_parameters():
+            raise RuntimeError(
+                "effective causal-forest parameters differ from the fixed "
+                "scientific configuration"
+            )
+        return self
 
     def training_doubly_robust_ate(self, alpha: float = 0.05) -> Dict[str, Any]:
         """EconML's doubly robust ATE over the forest's own fitting rows.

@@ -1,29 +1,46 @@
-"""Oracle-covariate ceiling for the sealed evaluator.
+"""Oracle-covariate ceilings for the sealed evaluator.
 
-The ceiling runs the same methods on each cohort's true patient
-characteristics, the ``oracle/world.parquet`` table that ``heldout_bench``
-writes beside each corpus's oracle, instead of the notes and streams. Comparing
-it with the ordinary run of the same methods shows how much accuracy is lost
-between the records and the features (text representation and extraction),
-and how much remains with perfect features (the estimator itself).
+A ceiling runs the same methods on each cohort's true patient characteristics,
+the ``oracle/world.parquet`` table that ``heldout_bench`` writes beside each
+corpus's oracle, instead of the notes and streams. Comparing it with the
+ordinary run of the same methods shows how much accuracy is lost between the
+records and the features (text representation and extraction), and how much
+remains with perfect features (the estimator itself).
+
+Two ceilings, each with its own methods file (``covariates`` at the top level)
+and run kind:
+
+``documented`` (``documented_covariate_ceiling``)
+    What a perfect reader of the record would extract: the raw values the
+    notes state (demographics, labs, ECOG, comorbidities, frailty deficits,
+    medication count, neuropathy grade, and the context's disease features),
+    with the values a patient's notes do not document (``doc_<name>`` false)
+    set missing. Quantities the mechanisms derive from them (creatinine
+    clearance, the polypharmacy deficit, frailty count and index, the Calvert
+    term, guideline bands, the LDH ratio) and the mechanisms' stream summaries
+    are dropped. Longitudinal
+    cohorts add the generic structured-stream summary every method's
+    featurizer computes from the inputs (``patient_summary_vector``).
+
+``engineered`` (``engineered_covariate_ceiling``)
+    Every column of the world table except identifiers (``patient_id``,
+    ``patient_index``, ``is_query``), documentation flags (``doc_*``), and
+    latent variables (``latent_*``, which no record states): the raw values
+    regardless of documentation, plus the derived indices and, for
+    longitudinal corpora, the stream summaries the mechanisms use. It is the
+    estimator's ceiling with the mechanism's own features. In the secondary
+    latent-frailty cells both ceilings target the identified effect.
 
 Reading true covariates before predicting breaks the input/oracle separation on
-purpose, so the ceiling has its own command (``python -m oci.evaluation.sealed
-ceiling``), reader (:class:`OracleCovariateReader`), and output directory. The
-featurizer and method factories here refuse ordinary cohort inputs, so they
-cannot run inside ``predict`` or ``run``. On the test tier the command runs only
-after ``unseal``.
+purpose, so the ceilings have their own command (``python -m
+oci.evaluation.sealed ceiling``), reader (:class:`OracleCovariateReader`), and
+output directories. The featurizers and method factories here refuse ordinary
+cohort inputs, so they cannot run inside ``predict`` or ``run``. On the test
+tier the command runs only after ``unseal``.
 
-Covariates are every column of the world table except identifiers
-(``patient_id``, ``patient_index``, ``is_query``), documentation flags
-(``doc_*``), and latent variables (``latent_*``, which no record states). That
-leaves demographics, labs, comorbidities, frailty deficits, the context's
-disease features, derived indices (creatinine clearance, frailty index, bands),
-and for longitudinal corpora the stream summaries the mechanisms use. In the
-secondary latent-frailty cells the ceiling therefore targets the identified
-effect. Categorical columns are one-hot encoded over the levels seen in the
-context rows; a column missing for any row gets a missingness indicator and
-the context median; columns constant over the context rows are dropped.
+Categorical columns are one-hot encoded over the levels seen in the context
+rows; a column missing for any row gets a missingness indicator and the
+context median; columns constant over the context rows are dropped.
 """
 
 from __future__ import annotations
@@ -38,14 +55,33 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from oci.evaluation.cate_metrics import CohortPrediction, paired_difference
+from oci.evaluation.cate_metrics import DEFAULT_N_BOOT, CohortPrediction, paired_difference
 from oci.evaluation.heldout_data import CohortInputs, CohortSpec, HeldoutDataError, HeldoutInputReader
+from oci.evaluation.sealed_report import PRIMARY_CELL
 from oci.evaluation.tiers import assert_not_test_tier
 
 WORLD_FILE = "world.parquet"
-CEILING_RUN_KIND = "oracle_covariate_ceiling"
+#: Run kind (and output directory name) of each ceiling.
+CEILING_RUN_KINDS = {"engineered": "engineered_covariate_ceiling",
+                     "documented": "documented_covariate_ceiling"}
+DEFAULT_COVARIATES = "engineered"
 ID_COLUMNS = ("patient_id", "patient_index", "is_query")
 EXCLUDED_PREFIXES = ("doc_", "latent_", "true_", "oracle_", "ground_truth")
+#: World columns that the mechanisms derive from documented values and no note
+#: states: ``heldout_bench.world.add_derived``'s columns and the polypharmacy
+#: deficit (``medication_count >= 5``). A test checks the copy.
+DERIVED_COLUMNS = ("crcl", "frailty_count", "frailty_index", "calvert_term", "bilirubin_band",
+                   "platelet_band", "ecog_band", "log_ldh_ratio", "polypharmacy")
+#: The longitudinal mechanisms' stream summaries (copied from
+#: ``heldout_bench.streams.LONGITUDINAL_FEATURES``; a test checks the copy).
+MECHANISM_STREAM_SUMMARIES = ("crcl_slope_180", "ed_visits_90", "pro_fatigue", "weight_change_180",
+                              "ldh_jump_60", "platelet_nadir_180", "anc_cv_180", "days_since_discharge")
+
+
+def ceiling_run_kind(covariates: str) -> str:
+    if covariates not in CEILING_RUN_KINDS:
+        raise ValueError(f"covariates must be one of {sorted(CEILING_RUN_KINDS)}, got {covariates!r}")
+    return CEILING_RUN_KINDS[covariates]
 #: Metrics compared for each arm overall; subgroups compare the first two.
 COMPARISON_METRICS = ("cate_rmse", "het_skill", "ate_abs", "centered_rmse", "spearman")
 PRIMARY_ESTIMAND = "true_ite"
@@ -156,6 +192,19 @@ def covariate_matrix(frame: pd.DataFrame, n_ctx: int) -> tuple[np.ndarray, np.nd
     return X[:n_ctx], X[n_ctx:], [n for n, k in zip(names, keep) if k]
 
 
+def documented_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    """The raw documented covariates of a world table (undocumented values missing)."""
+
+    dropped = set(DERIVED_COLUMNS) | set(MECHANISM_STREAM_SUMMARIES)
+    columns = [c for c in covariate_columns(frame) if c not in dropped]
+    out = frame[columns].copy()
+    for name in columns:
+        flag = f"doc_{name}"
+        if flag in frame.columns:
+            out[name] = out[name].astype("float64").where(frame[flag].astype(bool).to_numpy(), np.nan)
+    return out.reset_index(drop=True)
+
+
 def _covariates_of(inputs: CohortInputs) -> pd.DataFrame:
     frame = getattr(inputs, "covariates", None)
     if frame is None:
@@ -167,19 +216,47 @@ def _covariates_of(inputs: CohortInputs) -> pd.DataFrame:
 
 
 class OracleCovariateFeaturizer:
-    """True covariates as the context and query matrices (ceiling command only)."""
+    """True covariates as the context and query matrices (ceiling command only).
+
+    ``covariates`` is ``engineered`` (every world column but identifiers,
+    documentation flags, and latent variables) or ``documented`` (the raw
+    documented values, plus the structured-stream summary of longitudinal
+    cohorts).
+    """
+
+    def __init__(self, covariates: str = DEFAULT_COVARIATES) -> None:
+        ceiling_run_kind(covariates)
+        self.covariates = covariates
 
     def identity(self) -> dict[str, Any]:
-        return {"kind": "oracle_covariates_v1", "excluded_columns": list(ID_COLUMNS),
-                "excluded_prefixes": list(EXCLUDED_PREFIXES)}
+        if self.covariates == "engineered":
+            return {"kind": "oracle_covariates_v1", "excluded_columns": list(ID_COLUMNS),
+                    "excluded_prefixes": list(EXCLUDED_PREFIXES)}
+        return {"kind": "documented_covariates_v1", "excluded_columns": list(ID_COLUMNS),
+                "excluded_prefixes": list(EXCLUDED_PREFIXES), "derived_columns": list(DERIVED_COLUMNS),
+                "mechanism_stream_summaries": list(MECHANISM_STREAM_SUMMARIES),
+                "undocumented": "missing", "stream_summary": "patient_summary_vector"}
+
+    def frame(self, inputs: CohortInputs) -> pd.DataFrame:
+        world = _covariates_of(inputs)
+        if self.covariates == "engineered":
+            return world
+        from oci.evaluation.sealed_featurizers import stream_summary_matrix
+
+        frame = documented_frame(world)
+        summary = stream_summary_matrix(inputs.patients)
+        if summary is not None:
+            names = [f"stream_summary_{i}" for i in range(summary.shape[1])]
+            frame = pd.concat([frame, pd.DataFrame(summary, columns=names)], axis=1)
+        return frame
 
     def featurize(self, inputs: CohortInputs):
-        X_ctx, X_q, _ = covariate_matrix(_covariates_of(inputs), inputs.n_ctx)
+        X_ctx, X_q, _ = covariate_matrix(self.frame(inputs), inputs.n_ctx)
         return X_ctx, X_q, None, None
 
 
-def oracle_covariates() -> OracleCovariateFeaturizer:
-    return OracleCovariateFeaturizer()
+def oracle_covariates(covariates: str = DEFAULT_COVARIATES) -> OracleCovariateFeaturizer:
+    return OracleCovariateFeaturizer(covariates)
 
 
 # ---------------------------------------------------------------------------
@@ -190,7 +267,7 @@ class OracleTabularPFNMethod:
     """``SparseTabularCausalPFN`` zero-shot on the true covariates."""
 
     def __init__(self, name: str, run_dir: str, *, checkpoint: str = "final", crossfit_folds: int = 5,
-                 device: str | None = None, deterministic: bool = True):
+                 device: str | None = None, deterministic: bool = True, covariates: str = DEFAULT_COVARIATES):
         from oci.evaluation.pfn_inference import tabular_pfn_predictor
         from oci.evaluation.sealed_fm_methods import (
             _device,
@@ -202,14 +279,14 @@ class OracleTabularPFNMethod:
         from oci.tabular_pfn.model import checkpoint_format_version
 
         self.name = name
-        self.featurizer = OracleCovariateFeaturizer()
+        self.featurizer = OracleCovariateFeaturizer(covariates)
         determinism = enable_determinism() if deterministic else {"deterministic_algorithms": False}
         self.device = _device(device)
         self.crossfit_folds = int(crossfit_folds)
         self.model, saved, path = load_tabular_pfn(run_dir, checkpoint, self.device)
         self._identity = {
             "kind": "tabular_pfn",
-            "inputs": "oracle_covariates",
+            "inputs": "oracle_covariates" if covariates == "engineered" else "documented_covariates",
             "featurizer": self.featurizer.identity(),
             "format_version": checkpoint_format_version(self.model.cfg),
             "checkpoint": repo_relative(path),
@@ -237,7 +314,7 @@ class OracleOptionBHeadMethod:
     """A Stage-3 model's tabular head (no text, no learned columns) on the true covariates."""
 
     def __init__(self, name: str, run_dir: str, *, checkpoint: str = "best", crossfit_folds: int = 5,
-                 device: str | None = None, deterministic: bool = True):
+                 device: str | None = None, deterministic: bool = True, covariates: str = DEFAULT_COVARIATES):
         from oci.evaluation.sealed_fm_methods import (
             _device,
             _resolve,
@@ -252,7 +329,7 @@ class OracleOptionBHeadMethod:
         if checkpoint not in ("final", "best"):
             raise ValueError("checkpoint must be 'final' (checkpoint.pt) or 'best' (best_checkpoint.pt)")
         self.name = name
-        self.featurizer = OracleCovariateFeaturizer()
+        self.featurizer = OracleCovariateFeaturizer(covariates)
         determinism = enable_determinism() if deterministic else {"deterministic_algorithms": False}
         self.device = _device(device)
         self.crossfit_folds = int(crossfit_folds)
@@ -263,7 +340,7 @@ class OracleOptionBHeadMethod:
         self.model, saved = load_option_b_run(run, self.device, prefer_best=checkpoint == "best")
         self._identity = {
             "kind": "option_b_tabular_head",
-            "inputs": "oracle_covariates",
+            "inputs": "oracle_covariates" if covariates == "engineered" else "documented_covariates",
             "featurizer": self.featurizer.identity(),
             "format_version": checkpoint_format_version(self.model.tabular_head.cfg),
             "checkpoint": repo_relative(path),
@@ -285,6 +362,19 @@ class OracleOptionBHeadMethod:
         X_ctx, X_q, _, _ = self.featurizer.featurize(inputs)
         return [_prediction(self.predictor, X_ctx.astype(np.float32), X_q.astype(np.float32),
                             inputs, self.name, self.crossfit_folds)]
+
+
+def methods_covariates(spec: Mapping[str, Any]) -> str:
+    """A ceiling methods file's ``covariates``; every entry must use the same ones."""
+
+    covariates = str(spec.get("covariates", DEFAULT_COVARIATES))
+    ceiling_run_kind(covariates)
+    for entry in spec.get("methods", []):
+        kwargs = entry.get("featurizer", {}).get("kwargs", {}) if entry.get("kind") == "baselines" \
+            else entry.get("kwargs", {})
+        if str(kwargs.get("covariates", DEFAULT_COVARIATES)) != covariates:
+            raise ValueError(f"method {entry.get('name')!r} does not use the file's {covariates} covariates")
+    return covariates
 
 
 def tabular_pfn(*, name: str, **kwargs) -> OracleTabularPFNMethod:
@@ -315,17 +405,25 @@ def method_pairs(ceiling: Mapping[str, Any], notes: Mapping[str, Any]) -> list[t
 
 
 def _groups(records: Sequence[Mapping[str, Any]]) -> dict[str, list[Mapping[str, Any]]]:
+    """Primary cells per arm, size, generator, and generator by size; each secondary cell per arm."""
+
     out: dict[str, list[Mapping[str, Any]]] = {}
     for record in records:
         arm, gen, n = record.get("arm"), record.get("generator"), record.get("n_ctx")
-        for key in (f"{arm}", f"{arm}/n{n}", f"{arm}/{gen}", f"{arm}/{gen}/n{n}"):
+        cell = record.get("dgp_cell") or PRIMARY_CELL
+        keys = ((f"{arm}", f"{arm}/n{n}", f"{arm}/{gen}", f"{arm}/{gen}/n{n}")
+                if cell == PRIMARY_CELL else (f"{arm}:{cell}",))
+        for key in keys:
             out.setdefault(key, []).append(record)
     return out
 
 
 def _group_order(key: str) -> tuple[Any, ...]:
-    """Arm overall, then by context size, then by generator, then generator by size."""
+    """Arm overall, then by context size, then by generator, then generator by size; secondary cells last."""
 
+    if ":" in key:
+        arm, cell = key.split(":", 1)
+        return (arm, 3, cell, -1)
     parts = key.split("/")
 
     def size(part: str) -> int | None:
@@ -340,11 +438,12 @@ def _group_order(key: str) -> tuple[Any, ...]:
 
 
 def compare_runs(ceiling: Mapping[str, Any], notes: Mapping[str, Any], *,
-                 n_boot: int = 2000) -> tuple[str, dict[str, Any]]:
+                 n_boot: int = DEFAULT_N_BOOT) -> tuple[str, dict[str, Any]]:
     """Per-cohort paired differences, true covariates minus notes, for every shared method.
 
-    Only the primary estimand (``true_ite``) is compared. Returns the markdown
-    report and its JSON form.
+    Only the primary estimand (``true_ite``) is compared; secondary cells get
+    their own sections and are never pooled with primary cells. Returns the
+    markdown report and its JSON form.
     """
 
     pairs = method_pairs(ceiling, notes)
@@ -355,7 +454,10 @@ def compare_runs(ceiling: Mapping[str, Any], notes: Mapping[str, Any], *,
                 rows.append({**record, "method": f"{prefix}:{record['method']}"})
     groups = _groups(rows)
     result: dict[str, Any] = {"pairs": [list(p) for p in pairs], "groups": {}}
-    lines = ["# Oracle-covariate ceiling versus notes and streams", "",
+    title = {"engineered_covariate_ceiling": "Engineered-covariate ceiling",
+             "documented_covariate_ceiling": "Documented-covariate ceiling"}.get(
+        str(ceiling.get("run_kind")), "Oracle-covariate ceiling")
+    lines = [f"# {title} versus notes and streams", "",
              f"Ceiling run: `{ceiling.get('run_kind')}` ({ceiling.get('tier')}); notes run: "
              f"`{notes.get('run_kind')}` ({notes.get('tier')}). Differences are per cohort, "
              "true covariates minus notes, with two-stage cluster-bootstrap 95% intervals. "
@@ -367,7 +469,7 @@ def compare_runs(ceiling: Mapping[str, Any], notes: Mapping[str, Any], *,
         lines += [f"## {key}", "",
                   "| Method (ceiling / notes) | Metric | Cohorts | Notes | Covariates | Difference [95% CI] |",
                   "|---|---|---:|---:|---:|---|"]
-        metrics = COMPARISON_METRICS if "/" not in key else COMPARISON_METRICS[:2]
+        metrics = COMPARISON_METRICS if "/" not in key and ":" not in key else COMPARISON_METRICS[:2]
         for c_label, n_label in pairs:
             for metric in metrics:
                 diff = paired_difference(records, f"covariates:{c_label}", f"notes:{n_label}", metric,
