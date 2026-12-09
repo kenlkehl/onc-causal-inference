@@ -150,7 +150,11 @@ in a methods file (schema `oci_sealed_methods_v1`; `oci/evaluation/sealed_method
 The foundation models run through two factories in
 `oci/evaluation/sealed_fm_methods.py`. `benchmarks/sealed_methods_run1.json`
 lists the run-1 methods: the baselines, PFN v5 s45k, Option B v8 s1300,
-frozen-head s100, and co-adapt s1200.
+frozen-head s100, and co-adapt s1200. `benchmarks/sealed_methods_run2.json`
+lists the run-2 methods: the same baselines, PFN `v5_fixed` s45k and co-adapt
+`coadapt_fixed`, and re-predictions of the four run-1 models. A `lineage` tag
+(`tabular_pfn`, `coadapt`) pairs each retrained model with its run-1
+predecessor for P3; the re-predictions carry none.
 
 | Factory | Method | Features |
 |---|---|---|
@@ -232,9 +236,10 @@ so they fail inside `predict` or `run`. On the test tier the command runs only
 after `unseal` has been logged, and writes under
 `$OCI_HELDOUT_ORACLE_ROOT/unsealed/oracle_covariate_ceiling/`.
 `benchmarks/sealed_ceiling_methods.json` lists the classical baselines on the
-true covariates, PFN v5 s45k, and the tabular heads of Option B v8 s1300 and
-co-adapt s1200 (`compare_to` names a method's counterpart in the ordinary run;
-frozen-head s100's head is PFN v5 s45k unchanged).
+true covariates, PFN v5 s45k and PFN `v5_fixed` s45k, and the tabular heads of
+Option B v8 s1300, co-adapt s1200, and co-adapt `coadapt_fixed` (`compare_to`
+names a method's counterpart in the ordinary run; frozen-head s100's head is
+PFN v5 s45k unchanged).
 
 | Factory | Method |
 |---|---|
