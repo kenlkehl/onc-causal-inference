@@ -6,6 +6,7 @@ Commands (protocol: ``docs/design_notes/prior_rounds_protocol.md``)::
     library check --round N            library freeze --round N
     heldout submit --round N --kind tabular|table --tag TAG FILE [--plugins DIR]
     heldout remaining --round N        heldout close --round N [--allow-short]
+    heldout reset --round N --confirm-reset
     generate --round N --split val|test [--part all|tabular|heldout]
     register --round N --tabular RUN [--multimodal RUN]
     evaluate --round N [--split val]
@@ -14,6 +15,7 @@ Commands (protocol: ``docs/design_notes/prior_rounds_protocol.md``)::
     unseal --round N                   unseal --reserve --confirm-reserve-unseal
     fold --round N
     reserve submit|remaining|close|generate [--part all|tabular|heldout]
+    reserve reset --confirm-reset
     report [--audience user|designer|challenger] [--round N]
     barrier selftest [--model M]
     barrier run --role heldout-challenger|reserve-author|prior-designer [--round N] [--model M]
@@ -57,9 +59,13 @@ def _rounds_in_ledger(entries: Sequence[dict[str, Any]]) -> list[int]:
 
 
 def status(env: RoundsEnv, log: SealedLog) -> None:
-    entries = state.ledger(env)
+    raw = state.ledger(env)
+    entries = state.effective_ledger(env)
     program_sha = sha256_bytes(env.program_path.read_bytes()) if env.program_path.is_file() else "-"
-    log.emit("program", sha256=program_sha[:16], ledger_entries=len(entries))
+    log.emit("program", sha256=program_sha[:16], ledger_entries=len(raw))
+
+    def resets(event: str, scope: int | str) -> int:
+        return sum(1 for e in raw if e.get("event") == event and e.get("round") == scope)
 
     def has(event: str, scope: int | str, **match: Any) -> bool:
         return any(e.get("event") == event and e.get("round") == scope and all(e.get(k) == v for k, v in match.items())
@@ -80,6 +86,7 @@ def status(env: RoundsEnv, log: SealedLog) -> None:
             library=frozen[-1]["library_sha256"][:16] if frozen else "-",
             tabular_submitted=tab, tabular_accepted=tab_ok, table_submitted=tbl, table_accepted=tbl_ok,
             closed=has("heldout_closed", n), generated=",".join(generated) or "-",
+            resets=resets("heldout_reset", n),
             registered=has("checkpoints_registered", n), val_scored=has("val_scored", n),
             prereg=has("prereg_written", n), test_sealed=has("test_sealed", n),
             reserve_sealed=has("reserve_sealed", n),
@@ -93,6 +100,7 @@ def status(env: RoundsEnv, log: SealedLog) -> None:
         "reserve",
         tabular_submitted=tab, tabular_accepted=tab_ok, table_submitted=tbl, table_accepted=tbl_ok,
         closed=has("reserve_closed", RESERVE), generated=has("reserve_generated", RESERVE),
+        resets=resets("reserve_reset", RESERVE),
         sealed_runs=sum(1 for e in entries if e.get("event") == "reserve_sealed"),
         unsealed=has("reserve_unsealed", RESERVE),
     )
@@ -100,6 +108,17 @@ def status(env: RoundsEnv, log: SealedLog) -> None:
 
 # ---------------------------------------------------------------------------
 # library
+
+
+def training_library(path: Path) -> Any:
+    """The library as the training prior loads it (only the plugins it declares registered)."""
+
+    from oci.tabular_pfn.program_prior import LibraryError, load_library
+
+    try:
+        return load_library(path, use_cache=False)
+    except LibraryError as exc:
+        raise RoundsError(f"the training prior rejects the library: {exc}") from None
 
 
 def library_check(env: RoundsEnv, round_number: int, *, quantile_samples: int | None, small_p_draws: int) -> None:
@@ -124,26 +143,19 @@ def library_check(env: RoundsEnv, round_number: int, *, quantile_samples: int | 
         values = {k: v for k, v in limits[measure].items() if k.startswith("p")}
         log.emit(f"dl_{measure}_bits", samples=limits["samples"],
                  **{k: f"{float(v):.1f}" for k, v in sorted(values.items(), key=lambda kv: float(kv[0][1:]))})
+    library = training_library(path)
+    log.emit("training prior ok", plugin_ops=len(library.plugin_ops))
     if small_p_draws <= 0:
         return
     from oci.tabular_pfn.presets import PRESETS
     from oci.tabular_pfn.prior import PriorConfig
-    from oci.tabular_pfn.program_prior import (
-        LibraryError,
-        library_small_p_fractions,
-        load_library,
-    )
+    from oci.tabular_pfn.program_prior import library_small_p_fractions
 
     preset = f"SparseTabularCausalPFN_programs_round{int(round_number):02d}"
     prior = (PriorConfig(**{**PRESETS[preset]["prior"], "library_path": str(path)}) if preset in PRESETS
              else PriorConfig(library_path=str(path)))
-    with state.plugins_loaded(state.burned_plugin_dirs(env)):
-        try:
-            library = load_library(path, use_cache=False)
-        except LibraryError as exc:
-            raise RoundsError(f"the training prior rejects the library: {exc}") from None
-        fractions = library_small_p_fractions(library, prior, n=int(small_p_draws),
-                                              seed=int(program["novelty"]["quantile_seed"]))
+    fractions = library_small_p_fractions(library, prior, n=int(small_p_draws),
+                                          seed=int(program["novelty"]["quantile_seed"]))
     log.emit("small_p", prior=preset if preset in PRESETS else "PriorConfig_defaults", draws=fractions["n"],
              p_le_5=f"{fractions['p_le_5']:.3f}",
              p_le_10=f"{fractions['p_le_10']:.3f}",
@@ -167,6 +179,7 @@ def library_freeze(env: RoundsEnv, round_number: int, log: SealedLog) -> dict[st
     if git.get("dirty") is not False:
         raise RoundsError("the working tree is not clean; commit before freezing the library")
     env.require_sealed_root()
+    training_library(path)
     with state.library_grammar(env, round_number, frozen=False) as (grammar, _):
         grammar_sha = cp.grammar_sha256(grammar)
         _, novelty_sha = state.thresholds(env, round_number, grammar, sha, program)
@@ -271,8 +284,10 @@ def build_parser() -> argparse.ArgumentParser:
         remaining = gsub.add_parser("remaining")
         close = gsub.add_parser("close")
         close.add_argument("--allow-short", action="store_true", help="close below the targets")
+        reset = gsub.add_parser("reset", help="discard the pool so it can be authored again")
+        reset.add_argument("--confirm-reset", action="store_true", help="required: the pool's specs are discarded")
         if name == "heldout":
-            for p in (submit, remaining, close):
+            for p in (submit, remaining, close, reset):
                 p.add_argument("--round", type=int, required=True)
         else:
             rgen = gsub.add_parser("generate")
@@ -358,6 +373,8 @@ def run(args: argparse.Namespace, env: RoundsEnv) -> int:
             heldout.print_remaining(env, scope, log)
         elif args.action == "close":
             heldout.close(env, scope, log, allow_short=args.allow_short)
+        elif args.action == "reset":
+            heldout.reset(env, scope, log, confirm=args.confirm_reset)
         else:
             heldout.generate(env, None, RESERVE, log, parts=_parts(args.part))
     elif command == "generate":

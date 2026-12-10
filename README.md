@@ -652,9 +652,14 @@ few columns (`small_p_fixes`). Each prior round freezes a library, trains both
 models on it (`scripts/train_programs_round.sh`; later rounds warm-start), and
 scores them on mechanisms that an isolated challenger wrote after the freeze
 without seeing the library: a visible val split, and a sealed test split
-unsealed once per round. A reserve written once by another isolated author is
-scored every round and stays sealed until the user unseals it. The round's
-mechanisms are then folded into the material later libraries may use. The prior
+unsealed once per round. A program counts as novel when its description length
+under the frozen grammar is high or the grammar cannot express it; unusual
+parameter values alone do not count. A reserve written once by another isolated
+author is scored every round and stays sealed until the user unseals it; per-round
+test results are development checkpoints and the reserve is the confirmatory
+measure. A pool authored under a faulty rule can be reset before anything is
+scored. The round's mechanisms are then folded into the material later libraries
+may use (with any operator plugins they carry, which a library declares). The prior
 designer, challenger, and reserve author run as separate clean-room Claude Code
 sessions (`python -m oci.rounds barrier run`): the challenger and reserve author
 in a room holding only copies of what they may read, with one path-checked

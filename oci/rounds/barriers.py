@@ -102,7 +102,7 @@ ROOM_PROMPTS = {
         "You are the reserve author. Your working directory is your clean room: inputs/ holds read-only "
         "copies of everything you may read, and you write programs under drafts/. Follow your instructions "
         "and inputs/docs/prior_rounds_challenger.md (world-table schema and tag vocabulary; ignore its "
-        "round-specific sections). The reserve targets are under \"reserve\" in "
+        "round-specific sections). The reserve targets are under \"reserve_targets\" in "
         "inputs/benchmarks/prior_rounds/program.json. Submit with "
         "`./run submit --kind tabular|table --tag TAG FILE`. Stop when the targets are met or the cap is "
         "reached, and report only counts, hashes, tags, and the description-length summary."),

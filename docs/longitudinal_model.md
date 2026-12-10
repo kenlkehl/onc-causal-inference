@@ -390,13 +390,18 @@ to a prior round's program library ([prior rounds](prior_rounds.md)):
   from `--tabular-init-dir` when it is given (its weights are not used), otherwise from the
   source. Shape mismatches (listed), a different backbone, a temporal encoder on only one side,
   and combination with `--structured-init-dir` are refused; the source SHA-256 is recorded and
-  a resumed run must name the same source.
+  a resumed run must name the same source. `--init-from-head tabular_init_dir` (with both flags)
+  instead takes the tabular head's weights and its L2-SP anchor from `--tabular-init-dir` (a new
+  round's Stage-2 model) and only the temporal encoder from `--init-from` (the previous round's
+  Stage-3 model); the default `source` keeps every weight from `--init-from`.
 
 When the tabular head has `small_p_fixes` ([tabular PFN](tabular_pfn.md)), Stage 3's
 conditioning applies the same small-P computations through the shared tabular helpers, so the
 head sees the features it was trained on; with the setting off it is unchanged.
 `scripts/train_programs_round.sh` runs a round's tabular and Stage-3 training (`ROUND`,
-`STAGE=tabular|multimodal|both`, `TABULAR_INIT_FROM`, `MM_INIT_FROM`, `TABULAR_STEPS`,
-`MM_STEPS`, `LIBRARY`, `DEVICE`, `NUM_WORKERS`): it refuses a dirty tree, resumes when a
+`STAGE=tabular|multimodal|both`, `TABULAR_INIT_FROM`, `MM_INIT_FROM`, `MM_INIT_HEAD`,
+`TABULAR_STEPS`, `MM_STEPS`, `LIBRARY`, `DEVICE`, `NUM_WORKERS`; with `MM_INIT_FROM` it passes
+`--init-from-head ${MM_INIT_HEAD:-tabular_init_dir}`, so a warm-started round's Stage 3 combines
+the round's new tabular head with the previous round's temporal encoder): it refuses a dirty tree, resumes when a
 checkpoint exists, uses the round-01 presets with explicit overrides for later rounds, and
 stops with the rebuild command when Stage 3 needs a format-3 `mmai_v23` cache that is missing.

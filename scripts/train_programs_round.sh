@@ -5,8 +5,9 @@
 #   1. Stage 2 (STAGE=tabular|both): SparseTabularCausalPFN on the round's frozen prior library,
 #      from scratch or warm-started from TABULAR_INIT_FROM (fresh optimizer);
 #   2. Stage 3 (STAGE=multimodal|both): MultimodalTabularPFN initialized from the round's final
-#      tabular checkpoint (the MultimodalTabularPFN_2026-12-09 recipe), or warm-started in full
-#      from an earlier Stage-3 run (MM_INIT_FROM), with tabular replay from the library and part
+#      tabular checkpoint (the MultimodalTabularPFN_2026-12-09 recipe), or warm-started from an
+#      earlier Stage-3 run (MM_INIT_FROM: its temporal encoder, with the tabular head and its L2-SP
+#      anchor from the round's tabular checkpoint), with tabular replay from the library and part
 #      of the Stream-B episodes driven by library programs.
 #
 # Each stage resumes when its RUN_DIR/checkpoint.pt exists (the recorded preset, steps, and
@@ -27,6 +28,9 @@
 #   TABULAR_INIT_FROM      tabular run directory or checkpoint to warm-start Stage 2 (empty: from scratch)
 #   MM_INIT_FROM           Stage-3 run directory or checkpoint to warm-start Stage 3 (empty: from the
 #                          round's tabular checkpoint)
+#   MM_INIT_HEAD           with MM_INIT_FROM: tabular_init_dir (default; the head and its anchor from
+#                          the round's tabular checkpoint, the temporal encoder from MM_INIT_FROM) or
+#                          source (every weight from MM_INIT_FROM)
 #   TABULAR_STEPS          Stage-2 steps (default 45000 from scratch, 10000 warm-started)
 #   MM_STEPS               Stage-3 steps (default 1500)
 #   LIBRARY                prior library (default benchmarks/prior_rounds/library/round_${ROUND}.json)
@@ -168,6 +172,8 @@ if [[ "${STAGE}" != "tabular" ]]; then
     MM_PRESET="$(recorded "${MM_RUN}/train_args.json" preset)"
     MM_PRESET="${MM_PRESET:-${BASE_MM_PRESET}}"
     MM_INIT_FROM="${MM_INIT_FROM:-$(recorded "${MM_RUN}/train_args.json" args init_from)}"
+    MM_INIT_HEAD="${MM_INIT_HEAD:-$(recorded "${MM_RUN}/train_args.json" args init_from_head)}"
+    MM_INIT_HEAD="${MM_INIT_HEAD:-source}"  # runs recorded before init_from_head existed
     MM_STEPS="${MM_STEPS:-$(recorded "${MM_RUN}/train_args.json" args steps)}"
   elif preset_exists multimodal "MultimodalTabularPFN_programs_round${ROUND}"; then
     MM_PRESET="MultimodalTabularPFN_programs_round${ROUND}"
@@ -184,7 +190,7 @@ if [[ "${STAGE}" != "tabular" ]]; then
                --stream-b-library-prob "${STREAM_B_LIBRARY_PROB}")
   fi
   if [[ -n "${MM_INIT_FROM}" ]]; then
-    MM_EXTRA+=(--init-from "${MM_INIT_FROM}")
+    MM_EXTRA+=(--init-from "${MM_INIT_FROM}" --init-from-head "${MM_INIT_HEAD:-tabular_init_dir}")
   fi
 
   # The preset's Stream-A note thinning (v23_note_presence_prob > 0) needs a format-3 mmai_v23 cache.

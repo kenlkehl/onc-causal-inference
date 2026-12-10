@@ -20,6 +20,7 @@ from causal_programs.covariates import generate_columns
 from causal_programs.expr import BUILTIN_OP_NAMES, OPS
 from causal_programs.grammar import COMPONENTS, MECHANISM_COMPONENTS
 from causal_programs.numeric import expit, robust_scale, standardize
+from causal_programs.plugins import check_plugin_source
 
 REPO = Path(__file__).resolve().parents[1]
 PKG = REPO / "causal_programs"
@@ -849,14 +850,40 @@ def test_out_of_support_detection(tmp_path):
     assert not cp.description_length(with_mul, g).out_of_support
     res = cp.description_length(with_mul, no_mul)
     assert res.out_of_support and res.bits is None and any("'mul' not enabled" in r for r in res.reasons)
-    # Off-grid parameter values.
-    off = copy.deepcopy(prog)
-    off["treatment"]["q"] = 0.37
-    res = cp.description_length(off, g)
-    assert res.out_of_support and any("off the grammar grid" in r for r in res.reasons)
+    # Values off a grid but within its range score at the nearest grid value; values outside
+    # the range are out of support.
+    def with_q(q):
+        out = copy.deepcopy(prog)
+        out["treatment"]["q"] = q
+        return out
+
+    near = cp.description_length(with_q(0.35), g)
+    assert not near.out_of_support
+    assert math.isclose(cp.description_length(with_q(0.37), g).bits, near.bits, rel_tol=1e-12)
+    assert math.isclose(cp.description_length(with_q(0.38), g).bits,
+                        cp.description_length(with_q(0.4), g).bits, rel_tol=1e-12)
+    res = cp.description_length(with_q(0.02), g)
+    assert res.out_of_support and any("outside the grammar grids' ranges" in r for r in res.reasons)
+    res = cp.description_length({**prog, "targets": {**prog["targets"], "control_risk": 0.8}}, g)
+    assert res.out_of_support and any("outside the grammar grid's range" in r for r in res.reasons)
+    assert cp.description_length(with_q(0.98), g).out_of_support
     off_target = copy.deepcopy(prog)
     off_target["targets"]["treat_rate"] = 0.42
+    on_target = copy.deepcopy(prog)
+    on_target["targets"]["treat_rate"] = 0.4
+    assert math.isclose(cp.description_length(off_target, g).bits, cp.description_length(on_target, g).bits,
+                        rel_tol=1e-12)
+    off_target["targets"]["treat_rate"] = 0.9
     assert cp.description_length(off_target, g).out_of_support
+    mech = cp.mechanism_description_length(with_q(0.37), g)
+    assert math.isclose(mech.bits, cp.mechanism_description_length(with_q(0.35), g).bits, rel_tol=1e-12)
+    # A joint parameter that snaps to an invalid combination is out of support.
+    banded = copy.deepcopy(prog)
+    banded["treatment"] = {"op": "band", "q_lo": 0.47, "q_hi": 0.48, "arg": col("ecog")}
+    assert not cp.description_length(banded, g).out_of_support
+    banded["treatment"] = {"op": "band", "q_lo": 0.41, "q_hi": 0.42, "arg": col("ecog")}
+    res = cp.description_length(banded, g)
+    assert res.out_of_support and any("invalid combination" in r for r in res.reasons)
     # Kind table, latent cells, and counts above a maximum.
     table = {"schema": "causal_program_v1", "kind": "table", "cell": "primary", "requires": ["a"],
              "treatment": col("a"), "outcome": col("a"), "effect": {"op": "const", "value": 0.0},
@@ -980,6 +1007,26 @@ def test_grammar_roundtrip_and_validation():
 # --------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("source", [
+    'import numpy as np\nX = "{0.__globals__[sys].modules[os].environ}".format(np.pad)\n',
+    'import numpy as np\nX = "{0.x}".format_map({"x": np.pad})\n',
+    'import numpy as np\nF = str.format\n',
+    'X = "a.__class__"\n',
+    'X = b"__globals__"\n',
+    'import os\n',
+    'X = getattr(1, "real")\n',
+    'import numpy as np\nX = np.pad.__globals__\n',
+])
+def test_plugin_allowlist_rejects_escapes(source):
+    with pytest.raises(ValueError, match="not allowed"):
+        check_plugin_source(source, "escape.py")
+
+
+def test_plugin_allowlist_accepts_plain_numpy():
+    check_plugin_source('"""A plugin."""\nfrom __future__ import annotations\nimport numpy as np\n'
+                           'def f(z):\n    return np.tanh(z) * 2.0\n', "plain.py")
+
+
 def test_plugin_loading(tmp_path):
     d = tmp_path / "plugdir"
     d.mkdir()
@@ -1005,8 +1052,15 @@ def test_plugin_loading(tmp_path):
         bad["outcome"]["k"] = 3.0
         with pytest.raises(cp.ProgramError, match="outside"):
             cp.validate(bad)
+        # The same source again is held once more and released separately.
+        assert cp.load_plugins(d) == names
+        cp.unload_plugins(names)
+        assert "plugin.shapes.cube" in OPS
+        other = tmp_path / "other"
+        other.mkdir()
+        (other / "shapes.py").write_text((d / "shapes.py").read_text().replace("z ** 3", "z ** 5"))
         with pytest.raises(ValueError, match="already registered"):
-            cp.load_plugins(d)
+            cp.load_plugins(other)
     finally:
         cp.unload_plugins(names)
     assert "plugin.shapes.cube" not in OPS
@@ -1052,7 +1106,7 @@ def test_cli_smoke(tmp_path):
     assert math.isclose(res["bits"], cp.description_length(example_program(), default_grammar()).bits)
     off = tmp_path / "off.json"
     prog = example_program()
-    prog["treatment"]["q"] = 0.37
+    prog["treatment"]["q"] = 0.02
     off.write_text(json.dumps(prog))
     out = _cli("dl", str(off), "--grammar", str(cp.DEFAULT_GRAMMAR_PATH))
     assert out.returncode == 0 and out.stdout.startswith("out_of_support")
@@ -1122,6 +1176,36 @@ def test_mechanism_dl_is_finite_for_table_programs():
     # Unused requires entries make every leaf cost more (callers prune them).
     padded = _table_program(["a", "b", *[f"pad{i}" for i in range(30)]], col("a"), col("a"), col("b"))
     assert cp.mechanism_description_length(padded, g).bits > res.bits
+
+
+def test_grid_snap_rule():
+    from causal_programs.grammar import _Grid
+    from causal_programs.schema import QUANTILE_PARAM
+
+    grid = _Grid({"grid": [0.2, 0.4, 0.5], "probs": [0.5, 0.25, 0.25]}, QUANTILE_PARAM, "t")
+    assert grid.snap(0.2) == 0.2 and grid.snap(0.5) == 0.5
+    assert grid.snap(0.3) == 0.2  # a tie goes to the lower value
+    assert grid.snap(0.31) == 0.4 and grid.snap(0.45) == 0.4 and grid.snap(0.46) == 0.5
+    assert grid.snap(0.19) is None and grid.snap(0.51) is None
+    assert grid.snap(True) is None and grid.snap(None) is None and grid.snap(float("nan")) is None
+    assert math.isclose(grid.logp(0.29), math.log(0.5)) and grid.logp(0.6) is None
+
+
+def test_table_mechanism_dl_uses_documented_level_counts():
+    g = default_grammar()
+    table = {"schema": "causal_program_v1", "kind": "table", "cell": "primary", "requires": ["site", "age"],
+             "treatment": col("site", level=2), "outcome": col("age"), "effect": {"op": "const", "value": 0.0},
+             "link": "logit", "targets": {"treat_rate": 0.4, "control_risk": 0.3, "regime": "null"}}
+    default = cp.mechanism_description_length(table, g)
+    known = cp.mechanism_description_length(table, g, column_levels={"site": 4})
+    assert not default.out_of_support and not known.out_of_support
+    assert math.isclose(default.bits - known.bits, math.log2(64 / 4), rel_tol=1e-9)
+    beyond = cp.mechanism_description_length(table, g, column_levels={"site": 2})
+    assert beyond.out_of_support and any("not below its 2 levels" in r for r in beyond.reasons)
+    # Tabular programs declare their level counts; the mapping is ignored for them.
+    prog = example_program()
+    assert math.isclose(cp.mechanism_description_length(prog, g, column_levels={"ecog": 2}).bits,
+                        cp.mechanism_description_length(prog, g).bits, rel_tol=1e-12)
 
 
 def test_mechanism_dl_out_of_support(tmp_path):

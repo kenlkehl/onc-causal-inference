@@ -50,7 +50,11 @@ padded with extra noise columns under the library's `padding` policy, so one lib
 small and very large P. `small_p` records the targets for the share of studies with P ≤ 5 and
 P ≤ 10 (`library_small_p_fractions`); `stream_b.library_prob` is the share of Stage-3 Stream-B
 episodes that take their mechanism from the library ([longitudinal model](longitudinal_model.md)).
-The library hash is the SHA-256 of the file bytes. `train_args.json` and every checkpoint record
+`plugins` lists the plugin directories whose operators the grammar or named programs use (each
+`{"dir": PATH, "sha256": {FILE: HEX}}`, `dir` relative to the library file's directory, every
+`.py` file listed); loading the library checks the hashes and registers the operators in every
+process that loads it, training and prior workers alike, and an operator from an undeclared
+plugin is an error. The library hash is the SHA-256 of the file bytes. `train_args.json` and every checkpoint record
 it (`prior_library_sha256`), and `resume` refuses a library whose bytes changed. Passing an
 explicit `family` to `sample_tabular_study` (as `evaluate --family` does) still draws from that
 legacy family. Libraries are written and frozen through the prior rounds

@@ -38,7 +38,10 @@ Each regime's hyperparameters are ``base`` deep-merged with the regime's overrid
   "q": GRID, "extra_children": BG}``.
 
 A GRID is ``{"grid": [values], "probs": [optional probabilities]}`` (uniform without
-``probs``); values must be on the language's quantization.
+``probs``); values must be on the language's quantization. When a program is scored, a
+value off a grid but within the grid's range (its smallest to largest value) is scored as
+the nearest grid value (the lower one on a tie); a value outside the range is out of
+support.
 
 Expression process. For each slot (treatment, outcome, effect) whose eligible columns
 (treatment: confounder/dual/instrument; outcome: confounder/dual/prognostic; effect:
@@ -69,6 +72,7 @@ beta-geometric pmfs), so its sampling distribution matches ``2^-(DL - top bits)`
 
 from __future__ import annotations
 
+import bisect
 import copy
 import hashlib
 import itertools
@@ -252,9 +256,26 @@ class _Grid:
         self.values = values
         self.probs = p
         self._logp = {v: math.log(float(pi)) for v, pi in zip(values, p)}
+        self._sorted = sorted(values)
+
+    def snap(self, value: Any) -> int | float | None:
+        """The grid value that scores ``value``: ``value`` itself when it is on the grid, the
+        nearest grid value (the lower one on a tie) when it lies within the grid's range,
+        else None."""
+        if not is_number(value) or not math.isfinite(float(value)):
+            return None
+        if value in self._logp:
+            return value
+        lo, hi = self._sorted[0], self._sorted[-1]
+        if value < lo or value > hi:
+            return None
+        i = bisect.bisect_left(self._sorted, value)
+        below, above = self._sorted[i - 1], self._sorted[i]
+        return below if float(value) - below <= above - float(value) + 1e-12 else above
 
     def logp(self, value: Any) -> float | None:
-        return self._logp.get(value)
+        v = self.snap(value)
+        return None if v is None else self._logp[v]
 
     def sample(self, rng: np.random.Generator) -> Any:
         return self.values[_categorical(self.probs, rng)]
@@ -331,16 +352,14 @@ class _ParamJoint:
             self._probs = np.exp(np.asarray(lps) - z)
 
     def logp(self, node: Mapping[str, Any]) -> float | None:
-        vals = tuple(node.get(name) for name in self.names)
+        """Each parameter is scored at its grid's snapped value (:meth:`_Grid.snap`); None when a
+        value is outside its grid's range or the snapped combination is not a valid one."""
+        vals = tuple(self.grids[name].snap(node.get(name)) for name in self.names)
+        if any(v is None for v in vals):
+            return None
         if self._combos is not None:
             return self._combos.get(vals)
-        total = 0.0
-        for name, v in zip(self.names, vals):
-            lp = self.grids[name].logp(v)
-            if lp is None:
-                return None
-            total += lp
-        return total
+        return sum(self.grids[name].logp(v) for name, v in zip(self.names, vals))
 
     def sample(self, rng: np.random.Generator) -> dict[str, Any]:
         if self._combos is not None:
@@ -726,7 +745,7 @@ class _Regime:
             for pname, grid in self.type_params.get(c["type"], {}).items():
                 lp = grid.logp(c[pname])
                 if lp is None:
-                    reasons.append(f"column {c['name']}: {pname}={c[pname]!r} is off the grammar grid")
+                    reasons.append(f"column {c['name']}: {pname}={c[pname]!r} is outside the grammar grid's range")
                 else:
                     comp["params"] += lp
             if COLUMN_TYPES[c["type"]].heavy_eligible:
@@ -745,7 +764,7 @@ class _Regime:
             if rank > 0:
                 lp = self.loading.logp(prog["factors"]["loading_scale"])
                 if lp is None:
-                    reasons.append(f"loading_scale={prog['factors']['loading_scale']!r} is off the grammar grid")
+                    reasons.append(f"loading_scale={prog['factors']['loading_scale']!r} is outside the grammar grid's range")
                 else:
                     comp["params"] += lp
         self._logp_missing(cols, comp, reasons)
@@ -787,22 +806,24 @@ class _Regime:
             grid = self.targets.get(gkey)
             lp = None if grid is None else grid.logp(tg[key])
             if lp is None:
-                reasons.append(f"targets: {key}={tg[key]!r} is off the grammar grid")
+                reasons.append(f"targets: {key}={tg[key]!r} is outside the grammar grid's range")
             else:
                 comp["params"] += lp
         if reasons:
             return None, reasons
         return comp, []
 
-    def mechanism_logp(self, prog: Mapping[str, Any]) -> tuple[dict[str, float] | None, list[str]]:
+    def mechanism_logp(self, prog: Mapping[str, Any], column_levels: Mapping[str, int] | None = None
+                       ) -> tuple[dict[str, float] | None, list[str]]:
         """Natural-log probability components of a canonical program's mechanism only.
 
         Link, effect regime, the three expression trees, and the target parameters, as in
         :meth:`logp`, with no role, column-type, factor, or missingness terms. Leaves choose
         among the slot's eligible columns: for tabular programs the declared columns whose
         role the slot reads (as in :meth:`logp`); for table programs every ``requires``
-        entry, in every slot (a categorical level costs ``log(64)``, the range of the level
-        parameter, since a table program does not declare level counts).
+        entry, in every slot. A table program's level read costs ``log`` of the column's
+        level count from ``column_levels`` (a level at or above it is out of support), or
+        ``log(64)``, the range of the level parameter, for a column it does not list.
         """
         reasons: list[str] = []
         if prog["cell"] != "primary":
@@ -824,8 +845,11 @@ class _Regime:
                 return {c["name"]: c for c in cols if c["role"] in SLOT_ELIGIBLE_ROLES[slot]}
         else:
             level_choices = int(LEVEL_PARAM.hi - LEVEL_PARAM.lo + 1)
-            table_cols = {(r if isinstance(r, str) else r["name"]): {"levels": level_choices}
-                          for r in prog["requires"]}
+            known = dict(column_levels or {})
+            table_cols = {}
+            for r in prog["requires"]:
+                name = r if isinstance(r, str) else r["name"]
+                table_cols[name] = {"levels": int(known.get(name, level_choices))}
 
             def eligible_for(slot: str) -> dict[str, Mapping[str, Any]]:
                 return table_cols
@@ -858,7 +882,7 @@ class _Regime:
             grid = self.targets.get(gkey)
             lp = None if grid is None else grid.logp(tg[key])
             if lp is None:
-                reasons.append(f"targets: {key}={tg[key]!r} is off the grammar grid")
+                reasons.append(f"targets: {key}={tg[key]!r} is outside the grammar grid's range")
             else:
                 comp["params"] += lp
         if reasons:
@@ -886,13 +910,13 @@ class _Regime:
                 continue
             lp = self.miss_rate.logp(miss["rate"])
             if lp is None:
-                reasons.append(f"column {c['name']}: missing rate={miss['rate']!r} is off the grammar grid")
+                reasons.append(f"column {c['name']}: missing rate={miss['rate']!r} is outside the grammar grid's range")
             else:
                 comp["params"] += lp
             if mech in ("mar", "mnar"):
                 lp = self.miss_strength.logp(miss["strength"])
                 if lp is None:
-                    reasons.append(f"column {c['name']}: missing strength={miss['strength']!r} is off the grid")
+                    reasons.append(f"column {c['name']}: missing strength={miss['strength']!r} is outside the grammar grid's range")
                 else:
                     comp["params"] += lp
             if mech == "mar":
@@ -920,7 +944,7 @@ class _Regime:
                 if branch:
                     lp = self.const_grid.logp(e["value"]) if self.const_grid is not None else None
                     if lp is None:
-                        reasons.append(f"{slot}: const value {e['value']!r} is off the grammar grid")
+                        reasons.append(f"{slot}: const value {e['value']!r} is outside the grammar grid's range")
                     else:
                         st.params += lp
                 elif e["value"] != 0.0:
@@ -928,7 +952,11 @@ class _Regime:
                 return
             st.struct -= math.log(len(eligible))
             if op == "col" and "level" in e:
-                st.struct -= math.log(eligible[e["name"]]["levels"])
+                levels = eligible[e["name"]]["levels"]
+                if e["level"] >= levels:
+                    reasons.append(f"{slot}: level {e['level']} of {e['name']} is not below its {levels} levels")
+                    return
+                st.struct -= math.log(levels)
             return
         if op not in self.op_alpha:
             if op.startswith("plugin."):
@@ -947,7 +975,7 @@ class _Regime:
             for term in e["terms"]:
                 lp = self.wsum_weight.logp(term["w"])
                 if lp is None:
-                    reasons.append(f"{slot}: wsum weight {term['w']!r} is off the grammar grid")
+                    reasons.append(f"{slot}: wsum weight {term['w']!r} is outside the grammar grid's range")
                 else:
                     st.params += lp
                 self._walk(term["e"], st, eligible, depth + 1, False, reasons, slot)
@@ -960,7 +988,7 @@ class _Regime:
         lp = self.op_params[op].logp(e)
         if lp is None:
             reasons.append(f"{slot}: {op} parameters "
-                           f"{ {p.name: e[p.name] for p in OPS[op].params} } are off the grammar grid")
+                           f"{ {p.name: e[p.name] for p in OPS[op].params} } are outside the grammar grids' ranges or snap to an invalid combination")
         else:
             st.params += lp
         children = [e["arg"]] if OPS[op].arity == 1 else e["args"]
@@ -975,7 +1003,7 @@ class _Regime:
         st.dirs[c["op"]] += 1
         lp = self.cond_q.logp(c["q"])
         if lp is None:
-            reasons.append(f"{slot}: condition quantile {c['q']!r} is off the grammar grid")
+            reasons.append(f"{slot}: condition quantile {c['q']!r} is outside the grammar grid's range")
         else:
             st.params += lp
         self._walk(c["arg"], st, eligible, depth + 1, False, reasons, slot)
@@ -1157,9 +1185,11 @@ def description_length(program: Mapping[str, Any], grammar: Grammar | Mapping[st
     The program is canonicalized first (an invalid program raises
     :class:`~causal_programs.schema.ProgramError`). It is out of support when every regime
     gives it probability 0 (a disabled op, production, column type, link, or regime; a
-    plugin op the grammar does not enable; a value off a grammar grid; a count above a
-    maximum; a kind or cell the grammar does not generate) and no named program matches;
-    ``reasons`` then lists why, per regime.
+    plugin op the grammar does not enable; a value outside a grammar grid's range; a count
+    above a maximum; a kind or cell the grammar does not generate) and no named program
+    matches; ``reasons`` then lists why, per regime. A numeric value off a grid but within
+    the grid's range is scored as the nearest grid value (the lower one on a tie), so its
+    bits are those of the nearest program the grammar generates.
     """
     g = _as_grammar(grammar)
     canon = canonicalize(program)
@@ -1208,8 +1238,8 @@ def description_length(program: Mapping[str, Any], grammar: Grammar | Mapping[st
     return DLResult(bits, False, reasons, breakdown, details)
 
 
-def mechanism_description_length(program: Mapping[str, Any], grammar: Grammar | Mapping[str, Any]
-                                 ) -> DLResult:
+def mechanism_description_length(program: Mapping[str, Any], grammar: Grammar | Mapping[str, Any], *,
+                                 column_levels: Mapping[str, int] | None = None) -> DLResult:
     """Description length in bits of a program's mechanism alone under the grammar.
 
     The mechanism is the link, the effect regime, the treatment/outcome/effect
@@ -1219,7 +1249,11 @@ def mechanism_description_length(program: Mapping[str, Any], grammar: Grammar | 
     types and their parameters, factors, missingness), and named-program matches. A
     leaf costs ``log2`` of the number of eligible columns: for tabular programs the
     declared columns whose role the slot reads, for table programs every ``requires``
-    entry in every slot. ``bits`` is ``-log2 sum_c pi_c P_c(mechanism)`` over the
+    entry in every slot. A table program's categorical level read costs ``log2`` of the
+    column's level count in ``column_levels`` (``{name: count}``, for example from the
+    documented table's schema), or ``log2 64``, the range of the level parameter, for a
+    column the mapping does not list; ``column_levels`` is ignored for tabular programs,
+    which declare their level counts. ``bits`` is ``-log2 sum_c pi_c P_c(mechanism)`` over the
     regimes ``c``; ``breakdown`` maps :data:`MECHANISM_COMPONENTS` to bits under the
     most probable regime (``regime`` as in :class:`DLResult`) and sums to ``bits``.
 
@@ -1228,7 +1262,9 @@ def mechanism_description_length(program: Mapping[str, Any], grammar: Grammar | 
     description length is at least this value when the grammar names no program with
     the same hash. Out of support when every regime gives the mechanism probability 0
     (a disabled op, production, link, or regime; a plugin op the grammar does not
-    enable; a value off a grammar grid; a cell other than primary).
+    enable; a value outside a grammar grid's range; a level at or above its column's
+    count; a cell other than primary). Values off a grid but within its range are scored
+    at the nearest grid value, as in :func:`description_length`.
     """
     g = _as_grammar(grammar)
     canon = canonicalize(program)
@@ -1236,7 +1272,7 @@ def mechanism_description_length(program: Mapping[str, Any], grammar: Grammar | 
     per_regime: list[tuple[float, dict[str, float]] | None] = []
     reasons: list[str] = []
     for reg, logw in zip(g.regimes, g.regime_logw):
-        comp, why = reg.mechanism_logp(canon)
+        comp, why = reg.mechanism_logp(canon, column_levels if canon["kind"] == "table" else None)
         if comp is None:
             per_regime.append(None)
             reasons.extend(f"{reg.name}: {r}" for r in why)

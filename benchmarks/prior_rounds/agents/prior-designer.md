@@ -38,7 +38,12 @@ tabular and multimodal causal foundation models are trained on it.
    simplicity-weighted. Keep replaying the legacy macros and every earlier named program,
    fold the newly burned programs in as named programs, follow the complexity schedule, and
    keep the small-P mass targets. Where aggregate results show a weakness, broaden the
-   grammar in that direction rather than copying any single program.
+   grammar in that direction rather than copying any single program. A burned program that
+   uses a plugin operator keeps its plugin in `benchmarks/prior_rounds/burned/round_NN/plugins/`;
+   list every plugin directory the library uses under its `plugins` key (each `dir` relative to
+   `benchmarks/prior_rounds/library/`, with the SHA-256 of every `.py` file in it), since
+   training registers only the declared ones and `library check` refuses an undeclared
+   operator.
 2. `benchmarks/prior_rounds/library/round_NN.md`: the rationale (it stays with the library
    and is not shown to the challenger).
 3. Any library code changes, with tests. Run

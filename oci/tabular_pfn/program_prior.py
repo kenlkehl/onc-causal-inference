@@ -8,6 +8,7 @@ A *library* (JSON, schema ``prior_library_v1``, normally
      "padding": {"none_prob": 0.45, "max_features": 3500, ...},
      "small_p": {"p_le_5": 0.15, "p_le_10": 0.30},
      "stream_b": {"library_prob": 0.5},
+     "plugins": [{"dir": "../burned/round_01/plugins/<sha>", "sha256": {"ops.py": "<hex>"}}],
      "notes": "..."}
 
 The grammar (:mod:`causal_programs.grammar`) is a simplicity-weighted hierarchy whose
@@ -32,6 +33,13 @@ changed.
 with P <= 5 and P <= 10 (checked by :func:`library_small_p_fractions`), and
 ``stream_b.library_prob`` is the probability that a multimodal Stream-B episode takes
 its mechanism from the library (:func:`sample_library_program`).
+
+``plugins`` (optional) lists the plugin directories whose operators the grammar or the
+named programs use (burned held-out programs can carry plugins): each ``dir`` relative to
+the library file's directory, with the SHA-256 of every ``*.py`` file in it. Loading the
+library checks the hashes and registers the operators (:func:`causal_programs.load_plugins`)
+for the life of the process, before the grammar and named programs are parsed, so every
+training process and prior worker that loads the library has them.
 """
 
 from __future__ import annotations
@@ -68,7 +76,8 @@ NAMED_PREFIX = "named:"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 #: ``family`` value that makes the training monitor draw small-P monitor studies.
 SMALL_P_MONITOR_FAMILY = "small_p_monitor"
-_TOP_KEYS = {"schema", "round", "name", "grammar", "padding", "small_p", "stream_b", "notes", "description"}
+_TOP_KEYS = {"schema", "round", "name", "grammar", "padding", "small_p", "stream_b", "notes", "description",
+             "plugins"}
 _LIBRARY_CACHE: dict[str, Library] = {}
 
 __all__ = [
@@ -183,6 +192,7 @@ class Library:
     legacy_macros: dict[str, str] = field(default_factory=dict)
     macro_weights: dict[str, float] = field(default_factory=dict)
     pad_types: _PadTypes | None = None
+    plugin_ops: tuple[str, ...] = ()
 
     def named_label(self, program: Mapping[str, Any]) -> str | None:
         """The named macro whose inline program is ``program`` (identity of the drawn dict)."""
@@ -269,6 +279,49 @@ def _fraction(spec: Mapping[str, Any], key: str, where: str) -> float:
     return float(value)
 
 
+_HEX64 = frozenset("0123456789abcdef")
+# Plugin directories this process registered for libraries: (resolved dir, file hashes) -> ops.
+_LIBRARY_PLUGINS: dict[tuple[str, tuple[tuple[str, str], ...]], tuple[str, ...]] = {}
+
+
+def _register_library_plugins(raw: Any, path: Path) -> tuple[str, ...]:
+    """Check and register a library's ``plugins`` (kept for the life of the process)."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise LibraryError("library: plugins must be a list of {'dir', 'sha256'} entries")
+    ops: list[str] = []
+    for i, entry in enumerate(raw):
+        where = f"library: plugins[{i}]"
+        if not isinstance(entry, Mapping) or sorted(entry) != ["dir", "sha256"]:
+            raise LibraryError(f"{where} must be {{'dir': PATH, 'sha256': {{FILE: HEX}}}}")
+        rel, hashes = entry["dir"], entry["sha256"]
+        if not isinstance(rel, str) or not rel or Path(rel).is_absolute():
+            raise LibraryError(f"{where}: dir must be a path relative to the library file's directory")
+        if not isinstance(hashes, Mapping) or not hashes or not all(
+                isinstance(k, str) and isinstance(v, str) and len(v) == 64 and set(v) <= _HEX64
+                for k, v in hashes.items()):
+            raise LibraryError(f"{where}: sha256 must map each file name to a lowercase hex SHA-256")
+        directory = (path.parent / rel).resolve()
+        if not directory.is_dir():
+            raise LibraryError(f"{where}: no plugin directory {directory}")
+        present = sorted(f.name for f in directory.glob("*.py"))
+        if present != sorted(hashes):
+            raise LibraryError(f"{where}: the directory's .py files {present} differ from the listed files")
+        for name in present:
+            actual = hashlib.sha256(_read_bytes(directory / name)).hexdigest()
+            if actual != hashes[name]:
+                raise LibraryError(f"{where}: {name} has SHA-256 {actual}, expected {hashes[name]}")
+        key = (str(directory), tuple(sorted(hashes.items())))
+        if key not in _LIBRARY_PLUGINS:
+            try:
+                _LIBRARY_PLUGINS[key] = tuple(cp.load_plugins(directory))
+            except (ValueError, TypeError) as exc:
+                raise LibraryError(f"{where}: {exc}") from exc
+        ops.extend(_LIBRARY_PLUGINS[key])
+    return tuple(ops)
+
+
 def _parse_library(raw: Mapping[str, Any], path: Path, sha: str) -> Library:
     if not isinstance(raw, Mapping):
         raise LibraryError("library: expected a JSON object")
@@ -285,6 +338,7 @@ def _parse_library(raw: Mapping[str, Any], path: Path, sha: str) -> Library:
         raise LibraryError("library: name must be a non-empty string")
     if "grammar" not in raw:
         raise LibraryError("library: missing grammar")
+    plugin_ops = _register_library_plugins(raw.get("plugins"), path)
     try:
         grammar = cp.Grammar.from_json(raw["grammar"])
     except (cp.GrammarError, cp.ProgramError) as exc:
@@ -334,6 +388,7 @@ def _parse_library(raw: Mapping[str, Any], path: Path, sha: str) -> Library:
         path=path, sha256=sha, round=rnd, name=name, grammar=grammar, padding=padding,
         small_p=small_p, stream_b=stream_b, raw=copy.deepcopy(dict(raw)), named_programs=named,
         legacy_macros=legacy, macro_weights=weights, pad_types=_PadTypes.from_grammar(raw["grammar"]),
+        plugin_ops=plugin_ops,
     )
 
 

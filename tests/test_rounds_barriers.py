@@ -376,6 +376,26 @@ def test_room_roles_keep_program_contents_out_of_the_report():
         assert "anything that blocked you" not in text
 
 
+def test_reserve_prompts_name_the_program_json_targets_key():
+    """The reserve author is pointed at program.json's ``reserve_targets``, which exists."""
+
+    import re
+
+    program = json.loads((REPO / "benchmarks" / "prior_rounds" / "program.json").read_text(encoding="utf-8"))
+    prompt = barriers.ROOM_PROMPTS[RESERVE_AUTHOR]
+    named = re.findall(r'targets are under "([a-z_]+)" in', prompt)
+    assert named == ["reserve_targets"] and "reserve_targets" in program
+    text = (REPO / "benchmarks" / "prior_rounds" / "agents" / f"{RESERVE_AUTHOR}.md").read_text(encoding="utf-8")
+    keys = re.findall(r"program\.json` \(`([a-z_]+)`\) gives the targets", text)
+    assert keys == ["reserve_targets"]
+
+
+def test_designer_instructions_declare_library_plugins():
+    text = " ".join((REPO / "benchmarks" / "prior_rounds" / "agents" / f"{DESIGNER}.md")
+                    .read_text(encoding="utf-8").split())
+    assert "under its `plugins` key" in text and "refuses an undeclared operator" in text
+
+
 def test_agent_instructions_exist_and_room_roles_never_describe_the_prior():
     for role in barriers.ROLES:
         text = (REPO / "benchmarks" / "prior_rounds" / "agents" / f"{role}.md").read_text(encoding="utf-8")

@@ -3230,6 +3230,7 @@ def train_multimodal_pfn(
     prior_library: str | Path | None = None,
     stream_b_library_prob: float = 0.0,
     init_from: str | Path | None = None,
+    init_from_head: str = "source",
 ) -> dict:
     """Train ``MultimodalTabularPFN`` with multimodal streams, optional MMAI v23, tabular replay, & resume.
 
@@ -3253,7 +3254,10 @@ def train_multimodal_pfn(
     source checkpoint; the L2-SP anchor is the source head. Weights that do not fit this
     run's shapes, a different backbone, or a temporal encoder present on only one side are
     refused, and the source file's SHA-256 is recorded (``settings["init_info"]``).
-    ``init_from`` excludes ``structured_init_dir``.
+    ``init_from`` excludes ``structured_init_dir``. With ``init_from_head="tabular_init_dir"``
+    (which needs both), the tabular head's weights and its L2-SP anchor come from
+    ``tabular_init_dir`` instead (a new round's Stage-2 model), and only the temporal encoder
+    comes from ``init_from`` (the previous round's Stage-3 model).
     """
     from .mmai_v23 import UNMEASURED_CONF_SIGNS
 
@@ -3274,6 +3278,10 @@ def train_multimodal_pfn(
         raise ValueError("init_from and structured_init_dir are mutually exclusive")
     if tabular_init_dir is None and init_from is None:
         raise ValueError("train_multimodal_pfn needs tabular_init_dir or init_from")
+    if init_from_head not in ("source", "tabular_init_dir"):
+        raise ValueError("init_from_head must be 'source' or 'tabular_init_dir'")
+    if init_from_head == "tabular_init_dir" and (init_from is None or tabular_init_dir is None):
+        raise ValueError("init_from_head='tabular_init_dir' needs both init_from and tabular_init_dir")
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     dev = torch.device(device)
@@ -3308,7 +3316,7 @@ def train_multimodal_pfn(
         tab_init_model = SparseTabularCausalPFN(TabularModelConfig(**init_src["tabular_model"]))
         tab_init_saved = {"step": -1}
         prior_dict = dict(init_src.get("prior") or asdict(PriorConfig()))
-    if init_src is not None:
+    if init_src is not None and init_from_head == "source":
         _load_init_state(tab_init_model, init_src["tabular_weights"], "tabular head", init_src_path)
         tab_init_model.eval()
     prior_dict["design_split"] = "train"  # strictly enforce train-only designs during training!
@@ -3346,6 +3354,7 @@ def train_multimodal_pfn(
         "init_from": str(init_src_path) if init_src_path is not None else None,
         "init_from_sha256": init_src_sha,
         "init_from_step": int(init_src.get("step", -1)) if init_src is not None else None,
+        "init_from_head": init_from_head if init_src is not None else None,
     }
 
     if resume and ckpt_path.is_file():
@@ -3406,8 +3415,9 @@ def train_multimodal_pfn(
         ).to(dev)
         if init_src is not None:
             _load_init_temporal_and_check_backbone(model, init_src, init_src_path)
+            what = "every weight" if init_from_head == "source" else "the temporal encoder"
             print(
-                f"[multimodal_pfn] Warm-started every weight from {init_src_path} "
+                f"[multimodal_pfn] Warm-started {what} from {init_src_path} "
                 f"(step {init_info['init_from_step']}, sha256 {init_src_sha}); fresh optimizer",
                 file=sys.stderr,
                 flush=True,
@@ -4233,6 +4243,14 @@ def _build_parser(train_defaults: dict | None = None) -> argparse.ArgumentParser
         "configuration and the prior come from --tabular-init-dir when given (optional with this flag).",
     )
     tr.add_argument(
+        "--init-from-head",
+        default="source",
+        choices=("source", "tabular_init_dir"),
+        help="With --init-from: 'source' (default) takes the tabular head from the --init-from checkpoint; "
+        "'tabular_init_dir' takes the head and its L2-SP anchor from --tabular-init-dir and only the "
+        "temporal encoder from --init-from.",
+    )
+    tr.add_argument(
         "--prior-library",
         default=None,
         type=Path,
@@ -4462,7 +4480,8 @@ def _code_provenance() -> dict:
 
 
 #: ``train`` arguments added after runs were first recorded, with the values those runs used.
-_ADDED_TRAIN_ARG_DEFAULTS = {"prior_library": None, "stream_b_library_prob": 0.0, "init_from": None}
+_ADDED_TRAIN_ARG_DEFAULTS = {"prior_library": None, "stream_b_library_prob": 0.0, "init_from": None,
+                             "init_from_head": "source"}
 
 
 def _input_hashes(args: argparse.Namespace) -> dict:
@@ -4625,6 +4644,7 @@ def main(argv: list[str] | None = None) -> None:
             prior_library=args.prior_library,
             stream_b_library_prob=float(args.stream_b_library_prob),
             init_from=args.init_from,
+            init_from_head=args.init_from_head,
         )
         print(json.dumps(summary, indent=2))
     elif args.cmd == "evaluate":

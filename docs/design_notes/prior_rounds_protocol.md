@@ -101,10 +101,17 @@ submission:
      grammar;
    * a table spec by its mechanism description length
      (`causal_programs.mechanism_description_length`: link, effect regime, expressions, and
-     parameters, with leaves choosing among the program's `requires` entries), computed after
-     `requires` is cut to the columns the expressions read, so padding cannot raise it;
-     accepted when its bits reach the mechanism percentile; out of support only when
-     `novelty.accept_out_of_support.table` is set.
+     parameters, with leaves choosing among the program's `requires` entries and a level read
+     costing the column's documented level count), computed after `requires` is cut to the
+     columns the expressions read, so padding cannot raise it; accepted when its bits reach the
+     mechanism percentile or it is out of support (`novelty.accept_out_of_support.table`). A
+     level read at or above a documented column's level count is refused as invalid.
+
+   Out of support means structure the grammar does not generate (a disabled operator,
+   production, link, regime, or column type, a plugin operator, a count above a maximum) or a
+   value outside a parameter grid's range. A value off a grid but within its range is scored at
+   the nearest grid value (the lower one on a tie), so a program that differs from a probable one
+   only in its parameter values scores as that program.
 
 The thresholds are percentiles of `novelty.quantile_samples` programs sampled from the
 grammar branch with seed `novelty.quantile_seed`; the mechanism percentiles use the same
@@ -124,6 +131,19 @@ before the first freeze) and `reserve_targets`.
 P) by `SHA-256(entropy, "split", round, spec hash)` with the sealed entropy and gives the
 first `round(splits.val × n)` of each stratum to val, the rest to test. The challenger
 cannot choose a spec's split. The reserve pool is closed as a whole.
+
+## Reset
+
+`heldout reset --round N --confirm-reset` (or `reserve reset --confirm-reset`) discards a
+pool that turned out to be authored under a faulty rule, before anything was scored. It moves
+the scope's sealed specs, plugins, oracles, and staging, and its visible split directories, to
+`discarded/reset_KK/` under the scope's sealed directory, keeps the novelty thresholds and the
+entropy, and logs `heldout_reset` / `reserve_reset`. The scope's earlier submissions, close,
+and generation stay in the ledger but no longer count, so the cap and targets start again
+(a fresh role session then authors the pool). A reset is refused once a split of the round is
+scored, sealed, pre-registered, or folded (for the reserve: once any pre-registration or
+reserve run exists) and once the heldout part is generated. Each reset is recorded in
+"Deviations".
 
 ## Generation
 
@@ -204,9 +224,20 @@ Per round, on its test split, Holm-adjusted together:
 * `G2:{model_N}-{model_N−1}`: the paired per-cohort `cate_rmse` difference.
 
 Secondary, unadjusted: every metric per source, and per source by tag, DL bucket, P bucket,
-and context size; the in-prior versus held-out gap (a model's last training-time
-`eval_cate_rmse` against its held-out `cate_rmse`). The reserve trajectory (per round, each
-model's skill on the reserve) stays sealed.
+and context size, and (where a source has more than one value) by generator, heldout_bench
+arm, and draw source, by the designed draws' mechanism family, and, never pooled with primary
+cells, by secondary cell and SES-barrier equity stratum; the in-prior versus held-out gap (a
+model's last training-time `eval_cate_rmse` against its held-out `cate_rmse` on cohorts of the
+run's `eval_context_size`, omitted when no cohort has that size; P is not matched). The
+designer and challenger feedback carries only the source, tag, DL, P, and context-size groups.
+The reserve trajectory (per round, each model's skill on the reserve, each method listed once)
+stays sealed.
+
+Each round's test results are development checkpoints: the program has no stopping rule tied
+to them, later libraries are designed with knowledge of their aggregate feedback, and the
+endpoints are adjusted within a round, not across rounds. The confirmatory measure of progress
+is the reserve, written once before any round's results, scored by every round's models, and
+unsealed once, on the user's request.
 
 ## Pre-registration
 
@@ -253,16 +284,29 @@ draws. The single run's deviation log records this.
 
 ## Deviations
 
-- Round 1: the held-out pool holds 29 tabular specs (13 with `P <= targets.small_p_max`)
-  against `targets.tabular` = 24. The open-slot count let specs with larger P past the
-  tabular total until the count was corrected after round 1's submissions. Every spec was
-  accepted before any round-1 result existed, and the user chose to keep all 29; the pool was
-  closed with them (11 val and 18 test tabular specs).
+- Round 1, first pool (later discarded by the reset below): it held 29 tabular specs (13 with
+  `P <= targets.small_p_max`) against `targets.tabular` = 24. The open-slot count let specs
+  with larger P past the tabular total until the count was corrected after round 1's
+  submissions. Every spec was accepted before any round-1 result existed, and the user chose
+  to keep all 29; the pool was closed with them (11 val and 18 test tabular specs).
+- Round 1 and the reserve, novelty gate: both pools were first authored under a gate that
+  treated any parameter value off a grammar grid as out of support (so such tabular programs
+  were accepted without a description length), refused out-of-support table programs, and
+  coded a table program's level read as one of 64 levels. Before any spec was scored, the gate
+  was changed: values within a grid's range score at the nearest grid value,
+  `novelty.accept_out_of_support.table` is true, and level reads cost the documented level
+  count. The frozen thresholds were recomputed under the new code and matched the ledger's
+  novelty hashes. Both pools (round 1: 29 tabular and 12 table specs; the reserve: 24 tabular
+  and 12 table specs) were then reset with `heldout reset --round 1` and `reserve reset` and
+  authored again by fresh challenger and reserve-author sessions; only their tabular parts had
+  been generated. The same change fixed the reserve author's prompt, which named the targets
+  key `reserve` instead of `reserve_targets`.
 
 ## Ledger events
 
 `library_frozen`, `heldout_submitted`, `reserve_submitted`, `heldout_closed`,
-`reserve_closed`, `heldout_generated`, `reserve_generated`, `checkpoints_registered`,
+`reserve_closed`, `heldout_generated`, `reserve_generated`, `heldout_reset`, `reserve_reset`,
+`checkpoints_registered`,
 `val_scored`, `prereg_written`, `test_sealed`, `reserve_sealed`, `test_unsealed`,
 `reserve_unsealed`, `folded`. Each carries `round` (an integer, or `"reserve"`); the sealed
 and unseal entries carry the sealed evaluator's fields (run kind, tier, digests, code and

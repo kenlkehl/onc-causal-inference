@@ -141,8 +141,11 @@ Below, `NN` is the two-digit round (`01`), and `N` the integer.
      TABULAR_INIT_FROM=artifacts/prior_rounds/round_{N-1}/SparseTabularCausalPFN_programs_round{N-1}
      MM_INIT_FROM=artifacts/prior_rounds/round_{N-1}/MultimodalTabularPFN_programs_round{N-1}
      ./scripts/train_programs_round.sh` (with the library path and init flags the script's
-     header describes for rounds without a preset). Use a from-scratch rebuild instead when
-     `benchmarks/prior_rounds/program.json` schedules one for this round.
+     header describes for rounds without a preset). Stage 3 then takes the round's new tabular
+     head and the previous round's temporal encoder (`MM_INIT_HEAD=tabular_init_dir`, the
+     default). Set the warm-start Stage-2 learning rate with the user when round 2 is set up.
+     Use a from-scratch rebuild instead when `benchmarks/prior_rounds/program.json` schedules one
+     for this round.
    The user runs it on the GPU host. Do not start GPU work on this machine.
 4. **Challenger** (any time after the freeze; runs in parallel with training).
    `PY -m oci.rounds barrier run --role heldout-challenger --round N` (in the background).
@@ -188,6 +191,13 @@ Only when the user explicitly asks: `PY -m oci.rounds unseal --reserve --confirm
 with a test in `tests/test_rounds_barriers.py`, then rerun the self-test.
 
 ## Troubleshooting
+
+- *A pool was authored under a faulty rule and nothing is scored yet.* Only with the user's
+  approval: `PY -m oci.rounds heldout reset --round N --confirm-reset` (or `PY -m oci.rounds
+  reserve reset --confirm-reset`), a deviation entry in
+  `docs/design_notes/prior_rounds_protocol.md`, then a fresh role session (`barrier clean`
+  first if its room remains). A reset is refused once the heldout part is generated or the
+  round is scored, sealed, pre-registered, or folded.
 
 - *The self-test fails.* Report the failing rows. Check that `claude` and `bwrap` are on
   `PATH`, that the workspace is on local disk (bubblewrap creates mount points in the working

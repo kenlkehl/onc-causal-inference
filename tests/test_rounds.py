@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import re
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,14 +45,15 @@ def col(name):
     return {"op": "col", "name": name}
 
 
-def tabular_spec(p: int, *, treat_rate: float = 0.42) -> dict:
-    """A tabular program with P = p (off the grammar's treat_rate grid, so out of support)."""
+def tabular_spec(p: int, *, treat_rate: float = 0.42, control_risk: float = 0.7) -> dict:
+    """A tabular program with P = p (control_risk outside the grammar grid's range, so out of support)."""
 
     roles = ["confounder", "modifier"] + ["noise"] * (p - 2)
     columns = [{"name": f"x{i}", "type": "continuous_gaussian", "role": role} for i, role in enumerate(roles)]
     return {"schema": "causal_program_v1", "kind": "tabular", "cell": "primary", "columns": columns,
             "treatment": col("x0"), "outcome": col("x0"), "effect": col("x1"), "link": "logit",
-            "targets": {"treat_rate": treat_rate, "control_risk": 0.2, "regime": "benefit", "effect_size": 0.5}}
+            "targets": {"treat_rate": treat_rate, "control_risk": control_risk, "regime": "benefit",
+                        "effect_size": 0.5}}
 
 
 def table_spec(*, simple: bool = False) -> dict:
@@ -89,7 +91,7 @@ def write_program(repo: Path, **over) -> dict:
 def write_library(repo: Path, round_number: int = 1) -> Path:
     grammar = json.loads(cp.DEFAULT_GRAMMAR_PATH.read_text())
     library = {"schema": "prior_library_v1", "round": round_number, "name": f"test_round{round_number:02d}",
-               "grammar": grammar}
+               "grammar": grammar, "small_p": {"p_le_5": 0.1, "p_le_10": 0.2}}
     path = repo / "benchmarks" / "prior_rounds" / "library" / f"round_{round_number:02d}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(library))
@@ -127,11 +129,12 @@ class FakeBench:
     def __init__(self) -> None:
         self.calls: list[list[str]] = []
         self.staged: list[dict] = []
+        self.schema = SCHEMA_JSON
 
     def __call__(self, args, cwd):
         self.calls.append(list(args))
         if args[:2] == ["schema", "--json"]:
-            return SimpleNamespace(returncode=0, stdout=json.dumps(SCHEMA_JSON), stderr="")
+            return SimpleNamespace(returncode=0, stdout=json.dumps(self.schema), stderr="")
         if args[0] == "add-draws":
             specs = Path(args[args.index("--specs") + 1])
             self.staged.extend(json.loads(p.read_text()) for p in sorted(specs.glob("*.json")))
@@ -221,6 +224,95 @@ def test_submission_cap_and_closed_slots(rounds):
     with pytest.raises(RoundsError, match="tag"):
         _submit(env, 1, tabular_spec(2), tag="not-a-tag", tmp=rounds.tmp, name="badtag")
     assert len(heldout.submissions(env, 1, "tabular")) == 1
+
+
+def test_table_novelty_takes_out_of_support_and_documented_level_counts(rounds):
+    env = rounds.env
+    program = write_program(rounds.repo, targets={"tabular": 0, "tabular_small_p_min": 0, "small_p_max": 5,
+                                                  "table": 3})
+    schema = json.loads(json.dumps(SCHEMA_JSON))
+    schema["generators"]["notes_only"]["columns"].append(
+        {"name": "site", "requires_entry": "site", "levels": ["a", "b", "c", "d"]})
+    rounds.bench.schema = schema
+    _freeze(rounds)
+
+    def site_spec(level, treat_rate=0.3):
+        spec = table_spec()
+        spec["requires"] = ["ecog", "albumin", "ldh", "site"]
+        spec["effect"] = {"op": "mul", "args": [{"op": "col", "name": "site", "level": level}, col("ecog")]}
+        spec["targets"] = dict(spec["targets"], treat_rate=treat_rate)
+        return spec
+
+    with pytest.raises(RoundsError, match="documented level count"):
+        _submit(env, 1, site_spec(4), kind="table", tmp=rounds.tmp, name="beyond")
+    assert heldout.submissions(env, 1, "table") == []
+    result, _ = _submit(env, 1, site_spec(1), kind="table", tmp=rounds.tmp, name="site")
+    with state.library_grammar(env, 1) as (grammar, _):
+        expected = cp.mechanism_description_length(heldout.pruned_table_program(site_spec(1)), grammar,
+                                                   column_levels={"site": 4})
+    assert math.isclose(result["bits"], expected.bits, rel_tol=1e-12)
+    assert program["novelty"]["accept_out_of_support"]["table"] is True
+    oos, _ = _submit(env, 1, site_spec(2, treat_rate=0.9), kind="table", tmp=rounds.tmp, name="oos")
+    assert oos["accepted"] and oos["reason"] == "out_of_support" and oos["bits"] is None
+    program["novelty"]["accept_out_of_support"]["table"] = False
+    env.program_path.write_text(json.dumps(program))
+    refused, path = _submit(env, 1, site_spec(3, treat_rate=0.9), kind="table", tmp=rounds.tmp, name="refused")
+    assert not refused["accepted"] and refused["reason"] == "out_of_support_refused" and path.exists()
+
+
+def test_reset_discards_a_pool_and_restarts_its_cap(rounds, capsys):
+    env, tmp = rounds.env, rounds.tmp
+    log = sealed.SealedLog(sealed=True)
+    _freeze(rounds)
+    reserve_specs = [tabular_spec(p, treat_rate=0.43) for p in (2, 7)]
+    for i, spec in enumerate(reserve_specs):
+        assert _submit(env, None, spec, tmp=tmp, name=f"reserve{i}")[0]["accepted"]
+    heldout.close(env, None, log)
+    heldout.generate(env, None, "reserve", log, parts=("tabular",))
+    round_specs = [tabular_spec(p) for p in (2, 3, 7, 8)]
+    for i, spec in enumerate(round_specs):
+        assert _submit(env, 1, spec, tmp=tmp, name=f"tab{i}")[0]["accepted"]
+    heldout.close(env, 1, log, allow_short=True)
+    heldout.generate(env, 1, "val", log, parts=("tabular",))
+    assert env.split_dir(1, "val").is_dir() and env.split_dir(None, "reserve").is_dir()
+    program, _ = heldout.load_program(env.program_path)
+    full = heldout.remaining(env, 1, program)
+
+    with pytest.raises(RoundsError, match="--confirm-reset"):
+        heldout.reset(env, 1, log)
+    entry = heldout.reset(env, 1, log, confirm=True)
+    assert entry["discarded"] == "reset_01" and entry["specs"] == 4 and entry["submissions"] == 4
+    assert not env.split_dir(1, "val").exists() and state.spec_records(env, 1, "val") == []
+    assert (env.sealed_round(1) / "discarded" / "reset_01" / "visible" / "val").is_dir()
+    assert (env.sealed_round(1) / "novelty.json").is_file()
+    assert heldout.submissions(env, 1, "tabular") == [] and not heldout._closed(env, 1)
+    assert heldout.remaining(env, 1, program)["tabular"] > full["tabular"]
+    assert len(state.events(env, "heldout_submitted", 1, )) == 0
+    assert sum(e.get("event") == "heldout_submitted" for e in state.ledger(env)) == 4  # kept as written
+    # The reserve is untouched; the discarded specs no longer count as known.
+    assert heldout._closed(env, None) and len(state.spec_records(env, None, "closed")) == 2
+    again, _ = _submit(env, 1, round_specs[0], tmp=tmp, name="again")
+    assert again["accepted"] and again["entry"]["index"] == 1
+
+    entry = heldout.reset(env, None, log, confirm=True)
+    assert entry["discarded"] == "reset_01" and entry["closed"] and entry["generated"] == 1
+    assert not env.split_dir(None, "reserve").exists() and not heldout._closed(env, None)
+    assert heldout.submissions(env, None, "tabular") == []
+    with pytest.raises(RoundsError, match="nothing to reset"):
+        heldout.reset(env, None, log, confirm=True)
+    capsys.readouterr()
+    cli.status(env, log)
+    out = capsys.readouterr().out
+    assert "resets=1" in out
+
+    # Scored, sealed, or heldout-generated pools are kept.
+    state.log_event(env, "val_scored", 1, results_sha256="0" * 64)
+    with pytest.raises(RoundsError, match="val_scored"):
+        heldout.reset(env, 1, log, confirm=True)
+    state.log_event(env, "reserve_generated", None, split="reserve", parts=["heldout"])
+    assert _submit(env, None, reserve_specs[0], tmp=tmp, name="reserve_again")[0]["accepted"]
+    with pytest.raises(RoundsError, match="heldout part is generated"):
+        heldout.reset(env, None, log, confirm=True)
 
 
 def test_open_slots_never_exceed_the_tabular_total(rounds):
@@ -544,3 +636,81 @@ def test_sealed_rounds_modules_are_hashed_with_the_method_code():
     assert "oci/rounds/prereg.py" in evaluation.RoundRunKind.method_code_files
     assert sealed.DEFAULT_RUN_KIND.sealed_tiers == frozenset({"test"})
     assert evaluation.RoundRunKind.sealed_tiers == frozenset({"round_test", "round_reserve"})
+
+
+# ---------------------------------------------------------------------------
+# Report slices, the in-prior gap, and the reserve trajectory
+
+
+def _report_records():
+    from oci.evaluation.cate_metrics import (
+        CohortPrediction,
+        CohortTruth,
+        cohort_metrics,
+    )
+
+    rng = np.random.default_rng(0)
+    out, i = [], 0
+    designs = (("notes_only", "test_iid", "program", None), ("longitudinal", "test_iid", "designed", "E1"),
+               ("longitudinal", "test_shift", "designed", "P1_burst"))
+    for gen, arm, draw, mech in designs:
+        for n_ctx in (200, 800):
+            for estimand, cell in (("true_ite", "primary"), ("true_ite", "mnar"), ("equity_ses_low", "primary")):
+                i += 1
+                true = rng.normal(size=40)
+                for method, noise in (("fm_r01", 0.5), ("fm_r00", 0.8), ("causal_forest_explicit", 1.0)):
+                    pred = CohortPrediction(f"c{i}", method, true + noise * rng.normal(size=40), corpus_id=f"w{i % 4}")
+                    record = cohort_metrics(pred, CohortTruth(f"c{i}", true))
+                    record.update(generator=gen, arm=arm, n_ctx=n_ctx, estimand=estimand, dgp_cell=cell,
+                                  dgp_mechanism=mech, dgp_tag="interaction",
+                                  dgp_draw_source="program" if draw == "program" else None)
+                    out.append(record)
+    return out
+
+
+def test_round_summary_slices_and_matched_in_prior_gap(tmp_path):
+    from oci.rounds import report
+
+    runs = {}
+    for name, size in (("fm_r01", 800), ("fm_r00", 5000)):
+        run = tmp_path / name
+        run.mkdir()
+        (run / "metrics.jsonl").write_text(json.dumps({"step": 10, "eval_cate_rmse": 0.3}) + "\n")
+        (run / "train_args.json").write_text(json.dumps({"args": {"eval_context_size": size}}))
+        runs[name] = run
+    spec = {"round": 1, "comparators": {"heldout": "causal_forest_explicit"},
+            "methods": [{"name": "fm_r01", "source": "heldout", "fm": "mm", "round": 1,
+                         "kwargs": {"run_dir": str(runs["fm_r01"])}},
+                        {"name": "fm_r00", "source": "heldout", "fm": "mm", "round": 0,
+                         "kwargs": {"run_dir": str(runs["fm_r00"])}}]}
+    summary = report.summarize_round(_report_records(), spec, n_boot=20, repo_root=tmp_path)
+    groups = summary["groups"]
+    for key in ("heldout:gen:notes_only", "heldout:gen:longitudinal", "heldout:arm:test_iid",
+                "heldout:arm:test_shift", "heldout:draw:program", "heldout:draw:designed", "heldout:mech:E1",
+                "heldout:mech:P1_burst", "heldout:cell:mnar", "heldout:equity:equity_ses_low", "heldout:n:800"):
+        assert key in groups, key
+    assert groups["heldout"]["fm_r01"]["cohorts"] == 6  # primary cells only
+    assert groups["heldout:cell:mnar"]["fm_r01"]["cohorts"] == 6
+    gap = summary["in_prior_gap"]
+    assert set(gap) == {"fm_r01"} and gap["fm_r01"]["n_ctx"] == 800
+    assert gap["fm_r01"]["heldout_cate_rmse"] == groups["heldout:n:800"]["fm_r01"]["cate_rmse"]["mean"]
+    text = report.markdown_round(summary, title="t")
+    assert "P differs between the two" in text and "heldout:equity:equity_ses_low" in text
+    feedback = report.feedback_markdown(1, [("val", summary)], spec, audience="challenger")
+    assert "heldout:n:800" in feedback and "heldout:tag:interaction" in feedback
+    for hidden in ("gen:", "arm:", "draw:", "mech:", "cell:", "equity:", "In-prior"):
+        assert hidden not in feedback
+    assert "In-prior" in report.feedback_markdown(1, [("val", summary)], spec, audience="designer")
+
+
+def test_reserve_trajectory_lists_each_method_once():
+    from oci.rounds import report
+
+    def summary(methods):
+        return {"groups": {"heldout": {m: {"cohorts": 3, "pooled_het_skill": {"mean": 0.1}, "cate_rmse": {"mean": 1.0}}
+                                       for m in methods}}}
+
+    text = report.reserve_trajectory([(1, summary(["fm_r01", "causal_forest_explicit"])),
+                                      (2, summary(["fm_r02", "fm_r01", "causal_forest_explicit"]))])
+    rows = [line for line in text.splitlines() if line.startswith(("| 1 ", "| 2 "))]
+    assert [r.split(" | ")[2] for r in rows] == ["fm_r01", "causal_forest_explicit", "fm_r02"]

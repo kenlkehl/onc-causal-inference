@@ -41,7 +41,12 @@ python -m causal_programs dl FILE --grammar GRAMMAR.json
 
 Operator plugins (`--plugins DIR`) add operators for held-out programs. A plugin file may import
 only `numpy`, `math`, `causal_programs.expr`, and `causal_programs.schema`, and is checked before
-import (`causal_programs.plugins.check_plugin_source`).
+import (`causal_programs.plugins.check_plugin_source`: no attributes starting with `_`, no string
+constants containing `__`, and no `format`/`format_map`). The check is a guard against accidents,
+not a sandbox. An operator is registered once per process for the same file bytes; a library that
+uses folded plugin operators lists their directories under `plugins`
+([tabular PFN](tabular_pfn.md)), and `library check` and `library freeze` load the library as
+training does.
 
 ## A round
 
@@ -60,18 +65,27 @@ import (`causal_programs.plugins.check_plugin_source`).
 | 11. Progress table | `report --audience user` | |
 
 The reserve is written once, after round 1's freeze (`reserve submit`, `reserve close`,
-`reserve generate`), and unsealed only with `unseal --reserve --confirm-reserve-unseal`. Round
+`reserve generate`), and unsealed only with `unseal --reserve --confirm-reserve-unseal`. A pool
+authored under a faulty rule can be discarded before anything is scored (`heldout reset --round
+N --confirm-reset`, `reserve reset --confirm-reset`; a deviation in the protocol) and authored
+again by a fresh session; the discarded specs move to the sealed root's `discarded/`. Per-round
+test results are development checkpoints; the reserve is the confirmatory measure. Round
 1 trains from scratch (45,000 tabular steps, then 1,500 Stage-3 steps); later rounds warm-start
 both models from the previous round (`TABULAR_INIT_FROM`, `MM_INIT_FROM`; about 10,000 tabular
-steps), with a from-scratch rebuild every `rebuild_every_rounds` rounds
-(`benchmarks/prior_rounds/program.json`).
+steps; Stage 3 takes the round's new tabular head, which is also its L2-SP anchor, and the
+previous round's temporal encoder), with a from-scratch rebuild every `rebuild_every_rounds`
+rounds (`benchmarks/prior_rounds/program.json`). The warm-start Stage-2 learning rate is set
+when round 2 is set up.
 
 **Novelty.** A submitted program is scored under the frozen library's grammar: its full DL for
 tabular programs, the DL of its mechanism (expressions, link, regime, targets, parameters; leaves
 over its required columns) for table programs. It is accepted when that DL reaches the
-`novelty.dl_quantile` percentile (95) of DLs of programs sampled from the grammar, or, for
-tabular programs, when the grammar cannot express it. Duplicates of named, burned, round, or
-reserve programs are rejected. An accepted program is moved into the sealed root at once; after
+`novelty.dl_quantile` percentile (95) of DLs of programs sampled from the grammar, or when the
+grammar cannot express it (an operator, production, or structure it does not generate, or a value
+outside a parameter grid's range; `novelty.accept_out_of_support`, true for both kinds). A value
+off a grid but within its range is scored at the nearest grid value, so unusual parameter values
+alone do not make a program novel. A table program's level read costs the column's documented
+level count. Duplicates of named, burned, round, or reserve programs are rejected. An accepted program is moved into the sealed root at once; after
 the round closes, a keyed hash splits the accepted programs into val (40%) and test (60%).
 
 **Endpoints.** Per round on its test split (Holm-adjusted): each round-N model's pooled
@@ -79,7 +93,13 @@ heterogeneity skill against zero and against the comparator causal forest (`caus
 on tabular cohorts, `causal_forest_explicit` on rendered records), and the paired difference
 between the round-N and round-(N−1) model of each family (skill and CATE RMSE), which measures
 what round N's prior added on mechanisms new to both. Results are also broken down by tag, DL
-bucket, feature-count bucket, and context size.
+bucket, feature-count bucket, and context size, and in the user and unsealed reports by
+generator, heldout_bench arm, draw source (program or designed), the designed draws' mechanism
+families, secondary cells, and SES-barrier equity strata (secondary cells and equity strata are
+never pooled with primary cells). The in-prior gap compares a model's last training-time
+evaluation with its held-out CATE RMSE on cohorts of the same context size (the run's
+`eval_context_size`); P still differs. The designer and challenger feedback holds the tag, DL,
+P, and context-size aggregates only.
 
 ## Who sees what
 
@@ -188,8 +208,9 @@ On a new setup, round 1 runs in this order:
 - A cohort is scored only when each arm of its context has at least two patients and both outcome
   values (the cross-fitted baselines cannot fit other contexts). The rule reads context labels
   only and applies to every method alike; rare-outcome programs lose more small contexts.
-- Table programs that the grammar cannot express are refused, and table novelty is computed after
-  pruning `requires` to the columns the mechanism reads.
+- Table novelty is computed after pruning `requires` to the columns the mechanism reads. A
+  program the grammar cannot express is accepted without a DL, so out-of-support programs are
+  novel by construction, whatever else they contain.
 - Round N's heldout test draws are generated only after round N−1's sealed runs, because adding
   draws rewrites the arm manifests an earlier pre-registration pinned.
 

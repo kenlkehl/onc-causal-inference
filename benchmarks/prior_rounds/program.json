@@ -10,7 +10,7 @@
     "quantile_samples": 2000,
     "quantile_seed": 20261210,
     "dl_buckets": [50, 95, 99],
-    "accept_out_of_support": {"tabular": true, "table": false}
+    "accept_out_of_support": {"tabular": true, "table": true}
   },
   "draws_per_spec": 3,
   "tabular": {

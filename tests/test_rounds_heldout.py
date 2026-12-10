@@ -116,7 +116,6 @@ def test_round_val_scores_program_draws_on_a_heldout_arm(arms, tmp_path, capsys)
     program = write_program(repo, targets={"tabular": 0, "tabular_small_p_min": 0, "small_p_max": 5, "table": 2})
     program["novelty"]["dl_quantile"] = 5
     program["novelty"]["dl_buckets"] = [5, 50, 95]
-    program["novelty"]["accept_out_of_support"]["table"] = True  # the fixture specs use off-grid targets
     program["corpus_pools"]["val"]["arm"] = "pilot"
     (repo / "benchmarks" / "prior_rounds" / "program.json").write_text(json.dumps(program))
     write_library(repo)

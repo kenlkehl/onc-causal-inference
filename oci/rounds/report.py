@@ -17,10 +17,17 @@ Endpoints of a round, on its test split (Holm-adjusted together within the round
 * ``G2:{model_N}-{model_N-1}``: paired per-cohort ``cate_rmse`` difference.
 
 Secondary breakdowns (``groups``) per source by tag, DL bucket, P bucket, and context
-size; the in-prior versus held-out gap compares a model's last training-time
-``eval_cate_rmse`` (its run's ``metrics.jsonl``) with its held-out ``cate_rmse``.
-Designer and challenger feedback (:func:`feedback_markdown`) holds only these group
-aggregates, never spec contents, hashes, or cohort identifiers.
+size, and, where a source has more than one value, by generator (``gen:``), heldout_bench
+arm (``arm:``), and draw source (``draw:``: ``program`` or ``designed``), plus the designed
+draws' mechanism families (``mech:``, as in :mod:`oci.evaluation.sealed_report`).
+Secondary cells (``cell:``) and the SES-barrier equity strata (``equity:``) are summarized
+on their own, never pooled with primary cells. The in-prior versus held-out gap compares a
+model's last training-time ``eval_cate_rmse`` (its run's ``metrics.jsonl``) with its
+held-out ``cate_rmse`` on cohorts of the run's evaluation context size
+(``eval_context_size`` in its ``train_args.json``), and is omitted when no held-out cohort
+has that size. Designer and challenger feedback (:func:`feedback_markdown`) holds only the
+source, tag, DL-bucket, P-bucket, and context-size aggregates, never spec contents, hashes,
+or cohort identifiers.
 """
 
 from __future__ import annotations
@@ -40,12 +47,19 @@ from oci.evaluation.cate_metrics import (
     summarize,
     to_markdown,
 )
+from oci.evaluation.sealed_report import EQUITY_ESTIMANDS, mechanism_family
 
 SOURCES = ("tabular", "heldout")
 #: Metrics of the breakdown groups (the per-source overall group has every metric).
 GROUP_METRICS = ("pooled_het_skill", "het_skill", "centered_rmse", "cate_rmse", "ate_abs", "spearman")
 FEEDBACK_METRICS = ("pooled_het_skill", "cate_rmse", "ate_abs", "spearman")
 STANDARD = "standard"
+#: Breakdown fields of primary-cell records: (record field, group prefix, only with 2+ values).
+SLICES = (("tag", "tag", False), ("dl_bucket", "dl", False), ("p_bucket", "p", False), ("n_ctx", "n", False),
+          ("generator", "gen", True), ("arm", "arm", True), ("draw", "draw", True),
+          ("mechanism_family", "mech", False))
+#: Group prefixes the designer and challenger feedback shows.
+FEEDBACK_PREFIXES = ("tag", "dl", "p", "n")
 
 
 def is_primary(record: Mapping[str, Any]) -> bool:
@@ -64,8 +78,12 @@ def annotate(records: Sequence[Mapping[str, Any]], spec_index: Mapping[str, Mapp
             row["tag"] = row.get("dgp_tag")
             row["dl_bucket"] = row.get("dgp_dl_bucket")
             row["p_bucket"] = row.get("dgp_p_bucket")
+            row["draw"] = "program"
         else:
             row["source"] = "heldout"
+            row["draw"] = "program" if row.get("dgp_draw_source") == "program" else "designed"
+            if row["draw"] == "designed":
+                row["mechanism_family"] = mechanism_family(row.get("dgp_mechanism"))
             sha = row.get("dgp_program_sha256")
             info = index.get(sha) if sha else None
             if info is not None:
@@ -98,6 +116,24 @@ def round_models(methods_spec: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     return out
 
 
+def _eval_context_size(run_dir: Path) -> int | None:
+    """The training-time evaluation context size from ``train_args.json`` (``run`` for the
+    tabular model, ``args`` for the multimodal one)."""
+
+    path = run_dir / "train_args.json"
+    if not path.is_file():
+        return None
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return None
+    for part in ("run", "args"):
+        value = (record.get(part) or {}).get("eval_context_size") if isinstance(record, Mapping) else None
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return None
+
+
 def _in_prior(methods_spec: Mapping[str, Any], repo_root: Path | None) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for entry in methods_spec.get("methods", []):
@@ -119,6 +155,8 @@ def _in_prior(methods_spec: Mapping[str, Any], repo_root: Path | None) -> dict[s
         if last is not None:
             out[entry["name"]] = {k: v for k, v in last.items()
                                   if k == "step" or (k.startswith("eval_") and isinstance(v, (int, float)))}
+            out[entry["name"]]["eval_context_size"] = _eval_context_size(path)
+            out[entry["name"]]["source"] = entry.get("source", "heldout")
     return out
 
 
@@ -131,7 +169,8 @@ def summarize_round(
     repo_root: Path | None = None,
     label: str = "",
 ) -> dict[str, Any]:
-    rows = annotate([r for r in records if is_primary(r)], spec_index)
+    annotated = annotate(records, spec_index)
+    rows = [r for r in annotated if is_primary(r)]
     comparators = dict(methods_spec.get("comparators") or {})
     models = round_models(methods_spec)
     endpoints: dict[str, dict[str, Any]] = {}
@@ -162,20 +201,36 @@ def summarize_round(
         if not mine:
             continue
         groups[source] = summarize(mine, n_boot=n_boot)
-        for field, prefix in (("tag", "tag"), ("dl_bucket", "dl"), ("p_bucket", "p"), ("n_ctx", "n")):
+        for field, prefix, needs_two in SLICES:
             values = sorted({str(r.get(field)) for r in mine if r.get(field) is not None})
+            if needs_two and len(values) < 2:
+                continue
             for value in values:
                 subset = [r for r in mine if str(r.get(field)) == value]
                 groups[f"{source}:{prefix}:{value}"] = summarize(subset, metrics=GROUP_METRICS, n_boot=n_boot)
+    for source in SOURCES:
+        mine = [r for r in annotated if r["source"] == source and not is_primary(r)]
+        cells = sorted({str(r.get("dgp_cell")) for r in mine
+                        if r.get("estimand", "true_ite") == "true_ite" and r.get("dgp_cell")})
+        for cell in cells:
+            subset = [r for r in mine if r.get("estimand", "true_ite") == "true_ite" and str(r.get("dgp_cell")) == cell]
+            groups[f"{source}:cell:{cell}"] = summarize(subset, metrics=GROUP_METRICS, n_boot=n_boot)
+        for estimand in sorted(EQUITY_ESTIMANDS):
+            subset = [r for r in mine if r.get("estimand") == estimand
+                      and (r.get("dgp_cell") or "primary") == "primary"]
+            if subset:
+                groups[f"{source}:equity:{estimand}"] = summarize(subset, metrics=GROUP_METRICS, n_boot=n_boot)
     in_prior = _in_prior(methods_spec, repo_root)
     gap: dict[str, Any] = {}
     for name, metrics in in_prior.items():
-        for source in SOURCES:
-            entry = groups.get(source, {}).get(name)
-            held = (entry or {}).get("cate_rmse", {}).get("mean") if entry else None
-            if held is not None and "eval_cate_rmse" in metrics:
-                gap[name] = {"in_prior_cate_rmse": metrics["eval_cate_rmse"], "heldout_cate_rmse": held,
-                             "gap": held - float(metrics["eval_cate_rmse"])}
+        size = metrics.get("eval_context_size")
+        if "eval_cate_rmse" not in metrics or size is None:
+            continue
+        entry = groups.get(f"{metrics['source']}:n:{size}", {}).get(name)
+        held = (entry or {}).get("cate_rmse", {}).get("mean") if entry else None
+        if held is not None:
+            gap[name] = {"in_prior_cate_rmse": metrics["eval_cate_rmse"], "heldout_cate_rmse": held,
+                         "gap": held - float(metrics["eval_cate_rmse"]), "n_ctx": int(size)}
     return {"label": label, "round": methods_spec.get("round"), "comparators": comparators,
             "endpoints": endpoints, "groups": groups, "in_prior": in_prior, "in_prior_gap": gap}
 
@@ -193,6 +248,22 @@ def _endpoint_table(tests: Mapping[str, Mapping[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+GAP_NOTE = ("In prior: the run's last training-time evaluation at its evaluation context size. Held out: "
+            "this split's cohorts of that context size only. P differs between the two (the in-prior "
+            "evaluation draws P from the training prior).")
+
+
+def _gap_table(gap: Mapping[str, Mapping[str, Any]], level: str) -> list[str]:
+    if not gap:
+        return []
+    lines = [f"{level} In-prior versus held-out CATE RMSE", "", GAP_NOTE, "",
+             "| Model | Context size | In prior | Held out | Gap |", "|---|---:|---:|---:|---:|"]
+    for name, value in gap.items():
+        lines.append(f"| {name} | {value.get('n_ctx', '—')} | {_fmt(value['in_prior_cate_rmse'])} | "
+                     f"{_fmt(value['heldout_cate_rmse'])} | {_fmt(value['gap'])} |")
+    return lines + [""]
+
+
 def markdown_round(summary: Mapping[str, Any], *, title: str) -> str:
     lines = [f"# {title}", ""]
     comps = summary.get("comparators") or {}
@@ -201,14 +272,7 @@ def markdown_round(summary: Mapping[str, Any], *, title: str) -> str:
     for source, tests in (summary.get("endpoints") or {}).items():
         if tests:
             lines += [f"## Endpoints: {source} cohorts", "", _endpoint_table(tests), ""]
-    gap = summary.get("in_prior_gap") or {}
-    if gap:
-        lines += ["## In-prior versus held-out CATE RMSE", "", "| Model | In prior | Held out | Gap |",
-                  "|---|---:|---:|---:|"]
-        for name, value in gap.items():
-            lines.append(f"| {name} | {_fmt(value['in_prior_cate_rmse'])} | {_fmt(value['heldout_cate_rmse'])} | "
-                         f"{_fmt(value['gap'])} |")
-        lines.append("")
+    lines += _gap_table(summary.get("in_prior_gap") or {}, "##")
     for key, table in (summary.get("groups") or {}).items():
         metrics = PRIMARY_METRICS if ":" not in key else GROUP_METRICS
         lines += [f"## {key}", "", to_markdown(table, metrics=metrics), ""]
@@ -224,7 +288,8 @@ def unsealed_report(payload: Mapping[str, Any], *, n_boot: int = DEFAULT_N_BOOT)
 def _feedback_tables(summary: Mapping[str, Any], models: Sequence[str]) -> list[str]:
     lines: list[str] = []
     for key, table in (summary.get("groups") or {}).items():
-        if ":" not in key and key not in SOURCES:
+        parts = key.split(":")
+        if not (key in SOURCES or (len(parts) == 3 and parts[1] in FEEDBACK_PREFIXES)):
             continue
         rows = {m: e for m, e in table.items() if m in models}
         if not rows:
@@ -250,14 +315,8 @@ def feedback_markdown(round_number: int, sections: Sequence[tuple[str, Mapping[s
     for title, summary in sections:
         lines += [f"## {title}", ""]
         lines += _feedback_tables(summary, keep) or ["No scored cohorts.", ""]
-        gap = summary.get("in_prior_gap") or {}
-        if audience == "designer" and gap:
-            lines += ["### In-prior versus held-out CATE RMSE", "", "| Model | In prior | Held out | Gap |",
-                      "|---|---:|---:|---:|"]
-            lines += [f"| {name} | {_fmt(v['in_prior_cate_rmse'])} | {_fmt(v['heldout_cate_rmse'])} | "
-                      f"{_fmt(v['gap'])} |"
-                      for name, v in gap.items()]
-            lines.append("")
+        if audience == "designer":
+            lines += _gap_table(summary.get("in_prior_gap") or {}, "###")
     if audience == "challenger" and submission_counts:
         lines += ["## Submissions", "", "| Kind | Decision | Count |", "|---|---|---:|"]
         for kind, counts in submission_counts.items():
@@ -285,17 +344,22 @@ def progress_markdown(rounds: Sequence[tuple[int, str, Mapping[str, Any]]]) -> s
 
 
 def reserve_trajectory(rounds: Sequence[tuple[int, Mapping[str, Any]]]) -> str:
-    """The reserve progress curve: per round, each model's pooled heterogeneity skill per source."""
+    """The reserve progress curve: per round, each model's pooled heterogeneity skill per source.
+
+    A method scored in several rounds' runs (a baseline, or round N-1's model in round N's
+    run) is listed once, in the first round that scored it."""
 
     lines = ["# Reserve trajectory (unsealed)", "",
              "| Round | Source | Model | Cohorts | pooled_het_skill [95% CI] | cate_rmse [95% CI] |",
              "|---:|---|---|---:|---|---|"]
+    shown: set[tuple[str, str]] = set()
     for round_number, summary in rounds:
         for source in SOURCES:
             table = (summary.get("groups") or {}).get(source) or {}
             for method, entry in table.items():
-                if entry.get("reference"):
+                if entry.get("reference") or (source, method) in shown:
                     continue
+                shown.add((source, method))
                 skill = entry.get("pooled_het_skill") or {}
                 rmse = entry.get("cate_rmse") or {}
                 lines.append(

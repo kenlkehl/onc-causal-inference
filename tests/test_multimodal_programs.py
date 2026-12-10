@@ -550,6 +550,25 @@ def test_init_from_warm_starts_every_weight_with_a_fresh_optimizer(tmp_path):
     assert saved_b["settings"]["init_info"]["tabular_init_dir"] is None
     assert all(torch.equal(model_b.tabular_head.state_dict()[k], v) for k, v in src_tab.items())
 
+    # New head, old encoder: the head (and its anchor) from tabular_init_dir, the temporal
+    # encoder from the source.
+    from oci.tabular_pfn.training import load_tabular_run
+
+    new_head, _ = load_tabular_run(tab_dir, device="cpu", prefer_best=False)
+    new_tab = {k: v.clone() for k, v in new_head.state_dict().items()}
+    assert any(not torch.equal(new_tab[k], v) for k, v in src_tab.items())
+    run_c = tmp_path / "new_head_old_encoder"
+    train_multimodal_pfn(**_common_kwargs(run_c, tab_dir, b_dir, init_from=src_dir, init_from_head="tabular_init_dir"))
+    model_c, saved_c = load_multimodal_pfn_run(run_c, device="cpu")
+    assert all(torch.equal(model_c.tabular_head.state_dict()[k], v) for k, v in new_tab.items())
+    assert all(torch.equal(model_c.temporal_encoder.state_dict()[k], v) for k, v in src_temp.items())
+    assert saved_c["settings"]["init_info"]["init_from_head"] == "tabular_init_dir"
+    with pytest.raises(ValueError, match="needs both init_from and tabular_init_dir"):
+        train_multimodal_pfn(**_common_kwargs(tmp_path / "w", None, b_dir, init_from=src_dir,
+                                              init_from_head="tabular_init_dir"))
+    with pytest.raises(ValueError, match="init_from_head must be"):
+        train_multimodal_pfn(**_common_kwargs(tmp_path / "v", tab_dir, b_dir, init_from=src_dir, init_from_head="x"))
+
     # Resume needs the same source; another one is refused.
     train_multimodal_pfn(**_common_kwargs(run, tab_dir, b_dir, init_from=src_dir, steps=2, resume=True))
     with pytest.raises(ValueError, match="init_from_sha256"):
@@ -788,7 +807,8 @@ def test_launcher_syntax_and_argument_checks(tmp_path):
     subprocess.run(["bash", "-n", str(LAUNCHER)], check=True)
     text = LAUNCHER.read_text(encoding="utf-8")
     for needle in ("MultimodalTabularPFN_programs_round", "SparseTabularCausalPFN_programs_round",
-                   "--init-from", "--prior-library", "--stream-b-library-prob", "prepare_mmai_v23_cache_h200.sh",
+                   "--init-from", "--init-from-head", "--prior-library", "--stream-b-library-prob",
+                   "prepare_mmai_v23_cache_h200.sh",
                    "artifacts/prior_rounds/round_${ROUND}", "status --porcelain", "thisenv/bin/python"):
         assert needle in text, needle
     assert os.access(LAUNCHER, os.X_OK)

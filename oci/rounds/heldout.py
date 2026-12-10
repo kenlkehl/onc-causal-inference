@@ -60,6 +60,7 @@ from oci.rounds.config import (
 SUBMIT_EVENT = {False: "heldout_submitted", True: "reserve_submitted"}
 CLOSE_EVENT = {False: "heldout_closed", True: "reserve_closed"}
 GENERATE_EVENT = {False: "heldout_generated", True: "reserve_generated"}
+RESET_EVENT = {False: "heldout_reset", True: "reserve_reset"}
 #: heldout_bench arms whose oracles sit beside their inputs (the others need the sealed root).
 VISIBLE_ARMS = ("pilot", "validation")
 #: Parts of a split's generation (tabular cohorts, heldout_bench program draws).
@@ -91,11 +92,11 @@ def _column_names(value: Any) -> set[str]:
     return set()
 
 
-def documented_union(env: RoundsEnv) -> set[str]:
+def documented_union(env: RoundsEnv, schema: Mapping[str, Any] | None = None) -> set[str]:
     """Every documented column name: per-generator ``columns`` and per-context
     ``context_columns`` (or a plain ``{generator: [columns]}`` mapping)."""
 
-    data = documented_schema(env)
+    data = documented_schema(env) if schema is None else schema
     names: set[str] = set()
     generators = data.get("generators")
     if isinstance(generators, Mapping):
@@ -111,6 +112,54 @@ def documented_union(env: RoundsEnv) -> set[str]:
     if not names:
         raise RoundsError("heldout_bench schema --json lists no documented columns")
     return names
+
+
+def documented_levels(schema: Mapping[str, Any]) -> dict[str, int]:
+    """``{name: level count}`` for the documented columns with a ``levels`` list (the largest
+    count when a name is documented more than once)."""
+
+    out: dict[str, int] = {}
+
+    def add(value: Any) -> None:
+        if not isinstance(value, list):
+            return
+        for c in value:
+            if isinstance(c, Mapping) and isinstance(c.get("levels"), list) and c["levels"] and "name" in c:
+                name = str(c["name"])
+                out[name] = max(out.get(name, 0), len(c["levels"]))
+
+    generators = schema.get("generators")
+    if isinstance(generators, Mapping):
+        for entry in generators.values():
+            add(entry.get("columns") if isinstance(entry, Mapping) else entry)
+        contexts = schema.get("context_columns")
+        if isinstance(contexts, Mapping):
+            for entry in contexts.values():
+                add(entry)
+    else:
+        for entry in schema.values():
+            add(entry)
+    return out
+
+
+def level_reads(program: Mapping[str, Any]) -> list[tuple[str, int]]:
+    """``(column, level)`` for every ``col`` leaf with a level in the program's expressions."""
+
+    out: list[tuple[str, int]] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, Mapping):
+            if node.get("op") == "col" and "level" in node:
+                out.append((str(node["name"]), int(node["level"])))
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    for slot in ("treatment", "outcome", "effect"):
+        walk(program.get(slot))
+    return out
 
 
 def referenced_columns(program: Mapping[str, Any]) -> set[str]:
@@ -249,7 +298,9 @@ def submit(env: RoundsEnv, round_number: int | None, *, kind: str, tag: str, fil
     plugin_source = None if plugins is None else Path(plugins)
     if plugin_source is not None and not plugin_source.is_dir():
         raise RoundsError(f"no plugin directory {plugin_source}")
-    observed = documented_union(env) if kind == "table" else None
+    schema = documented_schema(env) if kind == "table" else None
+    observed = documented_union(env, schema) if schema is not None else None
+    column_levels = documented_levels(schema) if schema is not None else None
     left = remaining(env, round_number, program)[kind]
     with state.plugins_loaded([plugin_source] if plugin_source else []) as plugin_ops:
         try:
@@ -262,6 +313,10 @@ def submit(env: RoundsEnv, round_number: int | None, *, kind: str, tag: str, fil
             missing = sorted(names - observed)
             if missing:
                 raise RoundsError(f"requires names undocumented columns {missing}")
+            beyond = sorted({name for name, level in level_reads(canonical)
+                             if name in column_levels and level >= column_levels[name]})
+            if beyond:
+                raise RoundsError(f"invalid spec: level reads at or above the documented level count of {beyond}")
         sha = cp.program_sha256(spec)
         p = feature_count(canonical)
         slots = open_slots(env, round_number, program)
@@ -278,7 +333,8 @@ def submit(env: RoundsEnv, round_number: int | None, *, kind: str, tag: str, fil
                 result = cp.description_length(spec, grammar)
                 threshold = float(limits["full"][f"p{float(program['novelty']['dl_quantile']):g}"])
             else:
-                result = cp.mechanism_description_length(pruned_table_program(spec), grammar)
+                result = cp.mechanism_description_length(pruned_table_program(spec), grammar,
+                                                         column_levels=column_levels)
                 threshold = float(limits["mechanism"][f"p{float(program['novelty']['dl_quantile']):g}"])
             named = {m.sha256 for m in grammar.macros if m.sha256}
         known = state.known_spec_hashes(env)
@@ -525,6 +581,65 @@ def generate(env: RoundsEnv, round_number: int | None, split: str, log: SealedLo
     return summary
 
 
+# ---------------------------------------------------------------------------
+# Reset
+
+
+def reset(env: RoundsEnv, round_number: int | None, log: SealedLog, *, confirm: bool = False) -> dict[str, Any]:
+    """Discard a round's (or the reserve's) held-out pool so it can be authored again.
+
+    Moves the scope's sealed ``specs/``, ``plugins/``, ``oracle/``, and ``staging/`` and its
+    visible split directories to ``discarded/reset_KK/`` under the scope's sealed directory,
+    keeps the novelty thresholds and the entropy, and logs ``heldout_reset`` /
+    ``reserve_reset``; :func:`oci.rounds.state.events` then ignores the scope's earlier
+    submissions, close, and generation, so the cap and targets start again. Refused without
+    ``confirm``, once a split of the scope is scored, sealed, pre-registered, or folded (for
+    the reserve: once any pre-registration or reserve run exists), and once the heldout part
+    is generated (its draws are in the heldout_bench arms)."""
+
+    reserve = _is_reserve(round_number)
+    if not confirm:
+        raise RoundsError("a reset discards every spec of the pool; pass --confirm-reset")
+    if reserve:
+        blockers = [event for event in ("prereg_written", "reserve_sealed", "reserve_unsealed")
+                    if state.events(env, event)]
+    else:
+        blockers = [event for event in ("val_scored", "prereg_written", "test_sealed", "reserve_sealed", "folded")
+                    if state.last_event(env, event, round_number) is not None]
+    if blockers:
+        raise RoundsError(f"the pool can no longer be reset ({', '.join(blockers)})")
+    generated = state.events(env, GENERATE_EVENT[reserve], round_number)
+    if any("heldout" in e.get("parts", PARTS) for e in generated):
+        raise RoundsError("the heldout part is generated; its program draws cannot be discarded")
+    n_submissions = sum(len(submissions(env, round_number, kind)) for kind in KINDS)
+    closed = _closed(env, round_number)
+    if not n_submissions and not closed:
+        raise RoundsError("nothing to reset")
+    label = f"reset_{len(state.events(env, RESET_EVENT[reserve], round_number)) + 1:02d}"
+    scope_dir = env.sealed_round(round_number)
+    target = scope_dir / "discarded" / label
+    if target.exists():
+        raise RoundsError(f"{label} already exists in the sealed scope")
+    target.mkdir(parents=True)
+    n_specs = sum(1 for _ in (scope_dir / "specs").glob("*/*.json")) if (scope_dir / "specs").is_dir() else 0
+    moved = []
+    for name in ("specs", "plugins", "oracle", "staging"):
+        if (scope_dir / name).exists():
+            shutil.move(str(scope_dir / name), str(target / name))
+            moved.append(name)
+    for split in ([RESERVE] if reserve else ["val", "test"]):
+        source = env.split_dir(round_number, split)
+        if source.exists():
+            (target / "visible").mkdir(exist_ok=True)
+            shutil.move(str(source), str(target / "visible" / split))
+            moved.append(f"visible_{split}")
+    entry = state.log_event(env, RESET_EVENT[reserve], round_number, discarded=label, specs=n_specs,
+                            submissions=n_submissions, closed=bool(closed), generated=len(generated), moved=moved)
+    log.emit("reset", scope=str(state.scope_key(round_number)), discarded=label, specs=n_specs,
+             submissions=n_submissions, closed=bool(closed), generated=len(generated))
+    return entry
+
+
 def _merge_plugins(source: Path, target: Path) -> None:
     """Copy a spec's plugin modules into the directory handed to heldout_bench (same-named
     modules must be identical)."""
@@ -570,14 +685,17 @@ __all__ = [
     "assign_splits",
     "close",
     "count_split",
+    "documented_levels",
     "documented_schema",
     "documented_union",
     "feature_count",
     "generate",
+    "level_reads",
     "open_slots",
     "print_remaining",
     "pruned_table_program",
     "remaining",
+    "reset",
     "spec_index",
     "submissions",
     "submit",

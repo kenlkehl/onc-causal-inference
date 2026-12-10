@@ -123,6 +123,63 @@ def test_invalid_libraries_are_refused(tmp_path, mutate, match):
         load_library(_write(tmp_path, raw), use_cache=False)
 
 
+def _plugin_library(tmp_path: Path) -> tuple[dict, Path, Path]:
+    """A library (default grammar) with a named program that uses a plugin operator."""
+    import hashlib
+
+    plugins = tmp_path / "burned" / "round_01" / "plugins" / "abc"
+    plugins.mkdir(parents=True)
+    source = ("from causal_programs.expr import OpSpec\n"
+              "OPS_EXTRA = {'cubed': OpSpec('cubed', 1, (), lambda z: z ** 3, 'cube')}\n")
+    (plugins / "libtest_ops.py").write_text(source)
+    grammar = json.loads(cp.DEFAULT_GRAMMAR_PATH.read_text())
+    program = json.loads((cp.EXAMPLES_DIR / "one_confounder_one_modifier.json").read_text())
+    program["outcome"] = {"op": "plugin.libtest_ops.cubed", "arg": program["outcome"]}
+    program["meta"] = {"tag": "nonlinear"}
+    grammar["macros"].append({"name": "cubed_outcome", "weight": 0.1, "program": program})
+    raw = {"schema": "prior_library_v1", "round": 2, "name": "plugin_test", "grammar": grammar,
+           "small_p": {"p_le_5": 0.1, "p_le_10": 0.2},
+           "plugins": [{"dir": "../burned/round_01/plugins/abc",
+                        "sha256": {"libtest_ops.py": hashlib.sha256(source.encode()).hexdigest()}}]}
+    (tmp_path / "library").mkdir()
+    return raw, tmp_path / "library", plugins
+
+
+def test_library_plugins_are_checked_and_registered(tmp_path, monkeypatch):
+    from oci.tabular_pfn import program_prior
+
+    monkeypatch.setattr(program_prior, "_LIBRARY_PLUGINS", {})
+    raw, libdir, plugins = _plugin_library(tmp_path)
+    assert "plugin.libtest_ops.cubed" not in cp.OPS
+    undeclared = json.loads(json.dumps(raw))
+    del undeclared["plugins"]
+    with pytest.raises(LibraryError, match="unknown op"):
+        load_library(_write(libdir, undeclared, "undeclared.json"), use_cache=False)
+    wrong = json.loads(json.dumps(raw))
+    wrong["plugins"][0]["sha256"]["libtest_ops.py"] = "0" * 64
+    with pytest.raises(LibraryError, match="SHA-256"):
+        load_library(_write(libdir, wrong, "wrong.json"), use_cache=False)
+    absolute = json.loads(json.dumps(raw))
+    absolute["plugins"][0]["dir"] = str(plugins)
+    with pytest.raises(LibraryError, match="relative"):
+        load_library(_write(libdir, absolute, "absolute.json"), use_cache=False)
+    assert "plugin.libtest_ops.cubed" not in cp.OPS
+    try:
+        lib = load_library(_write(libdir, raw), use_cache=False)
+        assert lib.plugin_ops == ("plugin.libtest_ops.cubed",)
+        assert "cubed_outcome" in lib.named_programs
+        again = load_library(_write(libdir, raw, "again.json"), use_cache=False)  # same plugin: no re-registration
+        assert again.plugin_ops == lib.plugin_ops
+        study = cp.simulate(lib.named_programs["cubed_outcome"], 64, 3)
+        assert len(study["t"]) == 64
+        (plugins / "extra.py").write_text("OPS_EXTRA = {}\n")
+        with pytest.raises(LibraryError, match="differ from the listed files"):
+            load_library(_write(libdir, raw, "extra.json"), use_cache=False)
+    finally:
+        cp.unload_plugins([op for op in ("plugin.libtest_ops.cubed",) if op in cp.OPS])
+    assert "plugin.libtest_ops.cubed" not in cp.OPS
+
+
 def test_named_programs_need_a_tag_and_must_be_distinct(tmp_path):
     raw = _raw()
     named = next(m for m in raw["grammar"]["macros"] if m["name"] == "one_dual")

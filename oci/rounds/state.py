@@ -4,9 +4,11 @@ Ledger (``benchmarks/rounds_ledger.jsonl``, append-only, float-free; written wit
 :func:`oci.evaluation.sealed.append_ledger`). Events carry ``round`` (an integer, or
 ``"reserve"``): ``library_frozen``, ``heldout_submitted`` / ``reserve_submitted``
 (spec hash, accepted, reason, DL bucket, P bucket, tag), ``heldout_closed`` /
-``reserve_closed``, ``heldout_generated`` / ``reserve_generated``,
-``checkpoints_registered``, ``val_scored``, ``prereg_written``, ``test_sealed``,
-``reserve_sealed``, ``test_unsealed``, ``reserve_unsealed``, ``folded``.
+``reserve_closed``, ``heldout_generated`` / ``reserve_generated``, ``heldout_reset`` /
+``reserve_reset``, ``checkpoints_registered``, ``val_scored``, ``prereg_written``,
+``test_sealed``, ``reserve_sealed``, ``test_unsealed``, ``reserve_unsealed``, ``folded``.
+A reset discards its scope's pool: :func:`events` ignores the scope's pool events
+(:data:`POOL_EVENTS`) logged before its last reset, and they stay in the ledger.
 
 Sealed layout (``$OCI_HELDOUT_ORACLE_ROOT/prior_rounds``, marked ``SEALED``)::
 
@@ -17,7 +19,9 @@ Sealed layout (``$OCI_HELDOUT_ORACLE_ROOT/prior_rounds``, marked ``SEALED``)::
     round_NN/oracle/tabular/...                # test oracles
     round_NN/staging/{split}/                  # table specs handed to heldout_bench
     round_NN/sealed_runs/, sealed_results/, unsealed/
-    reserve/{novelty_*.json, specs/{pool,closed}, plugins, oracle, staging, sealed_runs, sealed_results, unsealed}
+    round_NN/discarded/reset_KK/{specs,plugins,oracle,staging,visible}/   # pools discarded by a reset
+    reserve/{novelty_*.json, specs/{pool,closed}, plugins, oracle, staging, sealed_runs, sealed_results, unsealed,
+             discarded}
 """
 
 from __future__ import annotations
@@ -65,8 +69,27 @@ def scope_key(round_number: int | None) -> int | str:
     return RESERVE if round_number is None else int(round_number)
 
 
+POOL_EVENTS = frozenset({"heldout_submitted", "reserve_submitted", "heldout_closed", "reserve_closed",
+                         "heldout_generated", "reserve_generated"})
+RESET_EVENTS = frozenset({"heldout_reset", "reserve_reset"})
+
+
 def ledger(env: RoundsEnv) -> list[dict[str, Any]]:
+    """Every ledger entry, as written."""
+
     return read_ledger(env.ledger)
+
+
+def effective_ledger(env: RoundsEnv) -> list[dict[str, Any]]:
+    """The ledger without the pool events a later reset of their scope discarded."""
+
+    entries = ledger(env)
+    last_reset: dict[Any, int] = {}
+    for i, entry in enumerate(entries):
+        if entry.get("event") in RESET_EVENTS:
+            last_reset[entry.get("round")] = i
+    return [e for i, e in enumerate(entries)
+            if not (e.get("event") in POOL_EVENTS and i < last_reset.get(e.get("round"), -1))]
 
 
 def log_event(env: RoundsEnv, event: str, round_number: int | None, **fields: Any) -> dict[str, Any]:
@@ -77,7 +100,7 @@ def log_event(env: RoundsEnv, event: str, round_number: int | None, **fields: An
 
 
 def events(env: RoundsEnv, event: str, round_number: int | None | str = "any") -> list[dict[str, Any]]:
-    out = [e for e in ledger(env) if e.get("event") == event]
+    out = [e for e in effective_ledger(env) if e.get("event") == event]
     if round_number != "any":
         out = [e for e in out if e.get("round") == scope_key(round_number)]
     return out

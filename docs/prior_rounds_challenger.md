@@ -46,10 +46,11 @@ Every program must be a primary cell: treatment, outcome, and effect read only o
   frozen training grammar: the whole program for tabular programs, the mechanism part
   (expressions, link, effect regime, targets, parameters) for table programs. A program is
   accepted when its DL reaches the `novelty.dl_quantile` percentile of DLs of programs sampled
-  from that grammar, or, for tabular programs only, when it uses something the grammar cannot
-  express (`out_of_support`). Exact duplicates of training programs are rejected. A rejection
-  means the program is too probable under the training prior; make it genuinely different (a
-  different mechanism, not added noise or padding).
+  from that grammar, or when it uses something the grammar cannot express (`out_of_support`).
+  A parameter value is scored at the nearest value the training prior uses, so unusual
+  parameter values alone do not make a program novel. Exact duplicates of training programs are
+  rejected. A rejection means the program is too probable under the training prior; make it
+  genuinely different (a different mechanism, not added noise or padding).
 * **Sealing.** An accepted program, and any plugin it uses, is moved out of your workspace into
   sealed storage at once. After the round closes, accepted programs are split between a visible
   validation split and a sealed test split by a keyed hash that no author controls.

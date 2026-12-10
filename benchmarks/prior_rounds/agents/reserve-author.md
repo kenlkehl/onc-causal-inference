@@ -22,7 +22,7 @@ the training prior and of the rounds' held-out programs.
 
 ## What to write
 
-`inputs/benchmarks/prior_rounds/program.json` (`reserve`) gives the targets: tabular programs
+`inputs/benchmarks/prior_rounds/program.json` (`reserve_targets`) gives the targets: tabular programs
 (including the small-P share) and table programs for the benchmark's world tables. Cover a
 broad, realistic range of treatment selection, effect modification, measurement and
 documentation processes, informative presence, and functional forms, at a range of
