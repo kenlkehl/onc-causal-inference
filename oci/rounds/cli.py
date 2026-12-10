@@ -15,8 +15,13 @@ Commands (protocol: ``docs/design_notes/prior_rounds_protocol.md``)::
     fold --round N
     reserve submit|remaining|close|generate [--part all|tabular|heldout]
     report [--audience user|designer|challenger] [--round N]
+    barrier selftest [--model M]
+    barrier run --role heldout-challenger|reserve-author|prior-designer [--round N] [--model M]
+    barrier apply --round N            barrier clean --role ROLE [--round N]
 
-Everything that touches sealed material prints counts and hashes only.
+Everything that touches sealed material prints counts and hashes only. The barrier commands
+run the prior designer, held-out challenger, and reserve author as clean-room Claude Code
+sessions (:mod:`oci.rounds.barriers`); ``barrier exec`` is the clean rooms' ``./run`` wrapper.
 """
 
 from __future__ import annotations
@@ -307,6 +312,24 @@ def build_parser() -> argparse.ArgumentParser:
     rp = sub.add_parser("report", help="progress table (user) or aggregate feedback (designer, challenger)")
     rp.add_argument("--audience", default="user", choices=("user", "designer", "challenger"))
     rp.add_argument("--round", type=int, default=None)
+
+    from oci.rounds import barriers
+
+    br = sub.add_parser("barrier", help="clean-room Claude Code sessions for the barrier roles")
+    bsub = br.add_subparsers(dest="action", required=True)
+    st = bsub.add_parser("selftest", help="probe every role's barrier with test sessions; record the outcome")
+    st.add_argument("--model", default=barriers.SELFTEST_MODEL)
+    brun = bsub.add_parser("run", help="launch one barrier role (needs a passing self-test)")
+    brun.add_argument("--role", required=True, choices=barriers.ROLES)
+    brun.add_argument("--round", type=int, default=None, help="the round (challenger and prior designer)")
+    brun.add_argument("--model", default=barriers.RUN_MODEL)
+    brun.add_argument("--effort", default=None, choices=("low", "medium", "high", "xhigh", "max"))
+    brun.add_argument("--max-budget-usd", type=float, default=None)
+    bapply = bsub.add_parser("apply", help="apply the prior designer's patch to the working tree (no commit)")
+    bapply.add_argument("--round", type=int, required=True)
+    bclean = bsub.add_parser("clean", help="delete a role's room or clone (read-only inputs included) unlisted")
+    bclean.add_argument("--role", required=True, choices=barriers.ROLES)
+    bclean.add_argument("--round", type=int, default=None)
     return parser
 
 
@@ -356,10 +379,29 @@ def run(args: argparse.Namespace, env: RoundsEnv) -> int:
         evaluation.fold(env, args.round, log)
     elif command == "report":
         report(env, args.audience, args.round)
+    elif command == "barrier":
+        from oci.rounds import barriers
+
+        if args.action == "selftest":
+            record = barriers.selftest(env, model=args.model)
+            barriers.print_selftest(record)
+            return 0 if record["passed"] else 1
+        if args.action == "run":
+            return barriers.run_role(env, args.role, args.round, model=args.model,
+                                     max_budget_usd=args.max_budget_usd, effort=args.effort)
+        if args.action == "apply":
+            barriers.apply_designer(env, args.round)
+        else:
+            barriers.clean_role(env, args.role, args.round)
     return 0
 
 
 def main(argv: Sequence[str] | None = None, *, env: RoundsEnv | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:2] == ["barrier", "exec"]:
+        from oci.rounds.barriers import exec_main
+
+        return exec_main(argv[2:])
     args = build_parser().parse_args(argv)
     if env is None:
         env = RoundsEnv.from_environment(sealed_root=args.sealed_root, heldout_input_root=args.heldout_root)

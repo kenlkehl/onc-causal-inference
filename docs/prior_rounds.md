@@ -47,10 +47,10 @@ import (`causal_programs.plugins.check_plugin_source`).
 
 | Step | Command | Gate |
 |---|---|---|
-| 1. Design the library (round 1 ships with the framework; later rounds: the `prior-designer` subagent) | `python -m oci.rounds library check --round N` | |
+| 1. Design the library (round 1 ships with the framework; later rounds: the prior designer) | `barrier run --role prior-designer --round N`, `barrier apply --round N`, `library check --round N` | |
 | 2. Commit and freeze it | `python -m oci.rounds library freeze --round N` | commit |
 | 3. Train the tabular model, then Stage 3 | `ROUND=NN STAGE=both ./scripts/train_programs_round.sh` (on the GPU host) | GPU |
-| 4. The `heldout-challenger` subagent writes and submits programs; close the round | `heldout submit`, `heldout remaining`, `heldout close --round N` | |
+| 4. The held-out challenger writes and submits programs; close the round | `barrier run --role heldout-challenger --round N` (it runs `heldout submit`), `heldout remaining`, `heldout close --round N` | |
 | 5. Generate cohorts | `generate --round N --split val`, `--split test` | LLM (rendering, once) |
 | 6. Register the checkpoints and score val | `register --round N --tabular RUN [--multimodal RUN]`, `evaluate --round N` | |
 | 7. Pre-register, then seal the test split and the reserve | `prereg --round N`, `seal-run --round N --split test`, `--split reserve` | commit |
@@ -83,32 +83,59 @@ bucket, feature-count bucket, and context size.
 
 ## Who sees what
 
-| Role | Agent | Sees | Never sees |
+| Role | Runs as | Sees | Never sees |
 |---|---|---|---|
-| Orchestrator | the main Claude Code session running the skill | command output (counts, hashes, metrics) | library internals, program contents, the sealed root |
-| Prior designer | `.claude/agents/prior-designer.md` | the library, prior code, burned programs, aggregate feedback | unburned held-out programs, challenger and reserve workspaces, test and reserve inputs, the sealed root |
-| Held-out challenger | `.claude/agents/heldout-challenger.md` (fresh each round) | `causal_programs`, [the challenger guide](prior_rounds_challenger.md), `program.json`, burned programs, aggregate feedback | the library, the model and prior code, the reserve, the sealed root |
-| Reserve author | `.claude/agents/reserve-author.md` (once) | `causal_programs`, the challenger guide, `program.json` | everything round-specific, the library, the sealed root |
+| Orchestrator | the main Claude Code session running the skill | command output (counts, hashes, metrics), the roles' final reports | library internals, program contents, the workspace, the sealed root |
+| Prior designer | `barrier run --role prior-designer --round N` | a clone of the committed repository: the library, prior code, burned programs, aggregate feedback | unburned held-out programs, challenger and reserve rooms, test and reserve inputs, the sealed root |
+| Held-out challenger | `barrier run --role heldout-challenger --round N` (fresh each round) | its room's copies of `causal_programs`, [the challenger guide](prior_rounds_challenger.md), `program.json`, burned programs, and challenger feedback | the library, the model and prior code, the reserve, the sealed root |
+| Reserve author | `barrier run --role reserve-author` (once) | its room's copies of `causal_programs`, the challenger guide, and `program.json` | everything round-specific, the library, the sealed root |
 | User | | everything visible; the reserve when they unseal it | |
 
-Each subagent definition registers `.claude/hooks/barrier_guard.py ROLE` as a PreToolUse hook,
-with rules in `.claude/hooks/barrier_policy.json`. The challenger and reserve author run in
-allowlist mode: they read only their listed paths, write only their workspace
-(`$OCI_ROUNDS_WORKSPACE/{challenger,reserve}/`, default `/tmp/oci_rounds`), and run only
-`causal_programs`, their `oci.rounds` submit commands, and `ls`/`mkdir` in their workspace, with
-no pipes, redirections, quoting, globbing, or variable expansion, and every path argument checked.
-The prior designer runs in denylist mode. Every role refuses the sealed roots and any directory
-under a `SEALED` marker. The skill spawns the challenger and reserve author with fixed prompt
-templates, so nothing the orchestrator knows about the library reaches them, and it starts each
-session with a barrier self-test.
+The three roles run as separate headless Claude Code sessions (`claude -p`) that
+`python -m oci.rounds barrier run` starts (`oci/rounds/barriers.py`), never as subagents of the
+orchestrating session, so their barriers are enforced by the Claude Code harness and the
+operating system rather than by hooks or instructions:
+
+- Every session runs with `--restricted` (the file tools reach only the working directory; user,
+  project, and local settings files are ignored), `--safe-mode` (no CLAUDE.md, skills, hooks,
+  plugins, or custom agents), `--strict-mcp-config`, `--permission-mode dontAsk
+  --permission-prompts none` (a tool call that no allow rule covers is refused), and
+  `--no-session-persistence` (no transcript is written). The prompt comes from a fixed template
+  in the CLI and the role instructions from `benchmarks/prior_rounds/agents/ROLE.md`; `barrier
+  run` takes no prompt text, so nothing the orchestrator knows reaches a role.
+- The challenger and the reserve author work in a clean room in the workspace
+  (`$OCI_ROUNDS_WORKSPACE`, default `/tmp/oci_rounds`): `challenger/round_NN/` or
+  `reserve/author/`. Its read-only `inputs/` holds copies of the files the role may read
+  (`causal_programs/` without its example grammar). The room's `./run` wrapper (`barrier exec`)
+  is the only allowed command: `./run causal_programs ...`, `./run submit ...` (the round's or the
+  reserve's `submit`, with the round set by the wrapper), `./run remaining`, and `./run ls`, each
+  refused when a path argument resolves outside the room (symbolic links included). The harness
+  refuses pipes, `&&`, `;`, redirections, and substitutions, and allows writes only in the room
+  outside `inputs/` and `run`.
+- The prior designer works in a shallow clone of the committed `HEAD` on local disk
+  (`designer/round_NN/`, with the aggregate feedback copied in) under Claude Code's OS sandbox
+  (bubblewrap). Its shell commands cannot read the challenger and reserve rooms, the workspace's
+  `.barrier/` state, the sealed root, the main checkout's test and reserve inputs (and every
+  directory under a `SEALED` marker), other sessions' task outputs, or Claude Code's
+  transcripts and history; its file tools reach only the clone and may not edit `.claude/`,
+  `oci/rounds/`, the agent instructions, `program.json`, or the ledgers. After the session the
+  launcher writes the clone's changes as a patch (`.barrier/designer_round_NN.patch`), and
+  `barrier apply --round N` applies it to the main checkout's working tree for the commit gate.
+- `barrier selftest` runs one cheap Haiku session per role against sentinel files: reads,
+  listings, writes, and `./run` calls that must be refused, and ones that must work. It decides
+  each probe from the sessions' recorded tool calls and results, never from an agent's report,
+  fails if any forbidden sentinel's text reached a session, and records the outcome in the
+  workspace. `barrier run` refuses unless a passing self-test from the last 24 hours matches the
+  installed Claude Code version and the barrier code.
 
 ## Setup on a machine
 
 - Set `OCI_HELDOUT_ORACLE_ROOT` (the sealed root) in the git-ignored
   `.claude/settings.local.json` (`{"env": {"OCI_HELDOUT_ORACLE_ROOT": "..."}}`) and start Claude
-  Code from the repository root, so subagents inherit it without naming it.
-- Create the git-ignored `.claude/hooks/barrier_policy.local.json` with
-  `{"sealed_roots": ["<the sealed root>"]}`.
+  Code from the repository root.
+- The barrier sessions need the `claude` CLI and bubblewrap (`bwrap`) on `PATH`, and a workspace
+  on local disk (`OCI_ROUNDS_WORKSPACE`, default `/tmp/oci_rounds`): bubblewrap creates mount
+  points in the working directory, which fails intermittently on network mounts such as sshfs.
 - Render the `heldout_2026-12-09` corpora once with Claude Haiku
   ([held-out cohorts](pfn_evaluation.md#generating-held-out-cohorts)): `validation`, then
   `python -m heldout_bench.cli freeze` (commit `heldout_bench/FREEZE.json`), then `test_iid` and
@@ -119,12 +146,11 @@ session with a barrier self-test.
 
 ## Running rounds with Claude Code
 
-After the setup above, start Claude Code from the repository root (custom agents, skills, and
+After the setup above, start Claude Code from the repository root (skills and
 `settings.local.json` load only at session start) and ask for the step you want, for example
 `/prior-rounds Start round 1` or `/prior-rounds Continue round 1: set up the reserve and run
-the challenger`. Each session begins with the skill's preflight: the two local files and a
-barrier self-test, in which a test challenger and a test reserve author try reads the hook must
-refuse. The orchestrator stops for the user before every commit, GPU job, LLM spend, and reserve
+the challenger`. Each session begins with the skill's preflight: the sealed root, the `claude`
+CLI, and `barrier selftest`. The orchestrator stops for the user before every commit, GPU job, LLM spend, and reserve
 unseal, and prints training commands for the GPU host instead of launching them. Run one
 orchestrating session at a time: it writes the ledger, and the library freeze needs a clean tree.
 
@@ -150,8 +176,13 @@ On a new setup, round 1 runs in this order:
 - Novelty is measured against the library's grammar and named programs, not against the legacy
   family samplers the library mixes in, so a held-out program close to a legacy family can be
   accepted.
-- The hook stops accidental access between cooperating agents. It is not a sandbox: the
-  barriers also rely on the agents' instructions and the orchestrator's rules.
+- The barriers stop access between cooperating agents through the Claude Code harness, the
+  clean rooms, and the designer's OS sandbox. The orchestrator is not sandboxed: its barrier is
+  the skill's rules (it never opens the library, the workspace, or the sealed root). A role's
+  final report can still carry program contents, which the orchestrator checks before relaying.
+- The `./run` wrapper's `causal_programs` and `submit` commands run outside any sandbox (the
+  submit command reads the frozen library and writes the sealed root); only their path arguments
+  are restricted to the room.
 - The raw-X baseline settings (`benchmarks/prior_rounds/baseline_hparams_raw_x.json`) are interim;
   they may change only on a round's val split, and each pre-registration hashes them.
 - A cohort is scored only when each arm of its context has at least two patients and both outcome
@@ -168,6 +199,8 @@ On a new setup, round 1 runs in this order:
 |---|---|
 | `benchmarks/prior_rounds/program.json` | Round settings (splits, targets, caps, novelty quantile, draws, context sizes, corpus pools, tag vocabulary) |
 | `benchmarks/prior_rounds/library/round_NN.{json,md}` | Each round's library and its rationale |
+| `benchmarks/prior_rounds/agents/{prior-designer,heldout-challenger,reserve-author}.md` | The barrier roles' instructions (`barrier run` appends them to Claude Code's system prompt) |
+| `$OCI_ROUNDS_WORKSPACE/` (default `/tmp/oci_rounds`) | Clean rooms, the designer's clone, and `.barrier/` (self-test record, `./run` logs, designer patches) |
 | `benchmarks/prior_rounds/burned/round_NN/` | Folded programs and plugins |
 | `benchmarks/prior_rounds/methods_round_NN.json` | Each round's methods file |
 | `benchmarks/rounds_ledger.jsonl` | Append-only, float-free ledger |

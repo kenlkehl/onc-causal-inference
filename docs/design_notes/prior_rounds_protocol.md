@@ -21,8 +21,14 @@ pre-registration records its SHA-256.
 |---|---|---|
 | Orchestrator (`.claude/skills/prior-rounds/`) | Command output: counts, hashes, and visible reports | Library internals, spec contents |
 | Prior designer | The library, `oci/tabular_pfn/`, `causal_programs/`, burned specs, aggregate feedback | The sealed root, test inputs, challenger work |
-| Challenger and reserve author | `causal_programs` documentation, the documented world-table columns (`python -m heldout_bench.cli schema`), burned specs, aggregate feedback | The library, the training code, the sealed root |
+| Challenger and reserve author | `causal_programs` documentation, the documented world-table columns (`python -m heldout_bench.cli schema`); the challenger also burned specs and aggregate feedback | The library, the training code, the sealed root |
 | User | Everything visible, unsealed round reports; the reserve only on request | Sealed results before unseal |
+
+The prior designer, challenger, and reserve author run as clean-room Claude Code sessions
+(`python -m oci.rounds barrier run`), never as subagents of the orchestrating session. The
+Claude Code harness, read-only input copies, and (for the designer) an operating-system sandbox
+enforce the columns above; `barrier selftest` checks them before any role runs
+([Who sees what](../prior_rounds.md#who-sees-what)).
 
 ## Files
 

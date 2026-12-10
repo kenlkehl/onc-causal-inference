@@ -650,20 +650,26 @@ simplicity-weighted grammar over causal data-generating programs (the numpy-only
 legacy tabular families, so the tabular model also covers tables with one or a
 few columns (`small_p_fixes`). Each prior round freezes a library, trains both
 models on it (`scripts/train_programs_round.sh`; later rounds warm-start), and
-scores them on mechanisms that an isolated challenger subagent wrote after the
-freeze without seeing the library: a visible val split, and a sealed test split
+scores them on mechanisms that an isolated challenger wrote after the freeze
+without seeing the library: a visible val split, and a sealed test split
 unsealed once per round. A reserve written once by another isolated author is
 scored every round and stays sealed until the user unseals it. The round's
-mechanisms are then folded into the material later libraries may use. Claude
-Code hooks (`.claude/hooks/barrier_guard.py`) keep the prior designer,
-challenger, and reserve author from seeing each other's work, and the
-`prior-rounds` skill (`.claude/skills/prior-rounds/SKILL.md`) runs the
-procedure with explicit gates for commits, GPU jobs, and LLM spend.
+mechanisms are then folded into the material later libraries may use. The prior
+designer, challenger, and reserve author run as separate clean-room Claude Code
+sessions (`python -m oci.rounds barrier run`): the challenger and reserve author
+in a room holding only copies of what they may read, with one path-checked
+command, and the designer in a clone of the repository under Claude Code's OS
+sandbox. `barrier selftest` checks these barriers from the sessions' recorded
+tool calls before any role runs, and the `prior-rounds` skill
+(`.claude/skills/prior-rounds/SKILL.md`) runs the procedure with explicit gates
+for commits, GPU jobs, and LLM spend.
 
 ```bash
 python -m causal_programs catalog                       # the program language
 python -m oci.rounds status                             # what is frozen, closed, generated, sealed
 python -m oci.rounds library check --round 1            # library hash, DL quantiles, small-P shares
+python -m oci.rounds barrier selftest                   # probe the barrier sessions (a few cents of Haiku)
+python -m oci.rounds barrier run --role heldout-challenger --round 1   # the round's held-out programs
 ROUND=01 STAGE=both ./scripts/train_programs_round.sh   # round-1 tabular + Stage-3 training (GPU host)
 python -m oci.rounds evaluate --round 1                 # visible val scores
 python -m oci.rounds unseal --round 1                   # the round's test report, after its sealed run
@@ -671,8 +677,8 @@ python -m oci.rounds unseal --round 1                   # the round's test repor
 
 To run rounds, do the one-time setup in
 [Prior rounds](docs/prior_rounds.md#setup-on-a-machine) (the sealed root in the git-ignored
-`.claude/settings.local.json` and `.claude/hooks/barrier_policy.local.json`; the held-out
-corpora rendered once, with the `heldout_bench` freeze committed before the test arms), start
+`.claude/settings.local.json`; `claude` and `bwrap` on `PATH`; the held-out corpora
+rendered once, with the `heldout_bench` freeze committed before the test arms), start
 Claude Code from the repository root, and ask for a step with `/prior-rounds` (for example
 `/prior-rounds Start round 1`). The round-1 order is in
 [Running rounds with Claude Code](docs/prior_rounds.md#running-rounds-with-claude-code).
@@ -699,7 +705,7 @@ Claude Code from the repository root, and ask for a step with `/prior-rounds` (f
 | [Sparse tabular CausalPFN](docs/tabular_pfn.md) | Zero-shot tabular causal foundation model (`oci.tabular_pfn`) for candidate tables from one column up to `P = 3,500+` features, with calibrated confounder/modifier/instrument role reports, the program-library prior (`--prior-library`), small-P settings (`small_p_fixes`), warm starts (`--init-from`), numerical settings, and training presets (`SparseTabularCausalPFN_2026-12-09`, `SparseTabularCausalPFN_programs_round01`) |
 | [Sparse tabular PFN experiments](docs/tabular_pfn_experiments.md) | Architectural design log, bug fixes, 7-/8-family prior iterations, calibration ablations, and synthetic + real Stage-2 benchmarks |
 | [Evaluating the causal foundation models](docs/pfn_evaluation.md) | Tiers, metrics, classical baselines, the held-out cohort generator (`heldout_bench`), and the sealed evaluator |
-| [Prior rounds](docs/prior_rounds.md) | Iterative program-library priors with rolling held-out mechanisms: the program language (`causal_programs`), a round's steps (`python -m oci.rounds`), novelty, endpoints, the reserve, the subagent barriers, setup, and limits |
+| [Prior rounds](docs/prior_rounds.md) | Iterative program-library priors with rolling held-out mechanisms: the program language (`causal_programs`), a round's steps (`python -m oci.rounds`), novelty, endpoints, the reserve, the clean-room barrier sessions, setup, and limits |
 | [Challenger guide](docs/prior_rounds_challenger.md) | What the held-out challenger and reserve author read: round rules, tags, commands, and the documented world-table columns (`python -m heldout_bench.cli schema`) |
 | [Prior rounds protocol](docs/design_notes/prior_rounds_protocol.md) | Roles, files, submission and novelty, split assignment, generation, methods, endpoints (`E1`/`E2`/`G1`/`G2`), pre-registration, unseal, fold, and ledger events |
 | [Held-out benchmark specification (2026-12-09)](docs/design_notes/heldout_benchmark_spec_2026-12-09.md) | Contexts, world model, SES/access latent and burden- and SES-driven cadence, daily bursts, informative PRO dropout, nonlinear/interacting mechanisms, partial-stream generators (`longitudinal_no_pros`, `pros_only`), QC, splits, export, and seeds of `heldout_2026-12-09` |

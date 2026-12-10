@@ -2,8 +2,9 @@
 
 This page is for the agents that write held-out data-generating programs for the prior-rounds
 program: the held-out challenger (once per round) and the reserve author (once). It is the only
-benchmark documentation they read, together with `python -m causal_programs catalog` (the
-program language) and `benchmarks/prior_rounds/program.json` (round settings).
+benchmark documentation they read, together with `./run causal_programs catalog` (the program
+language) and `benchmarks/prior_rounds/program.json` (round settings). In your clean room these
+files are under `inputs/` (`inputs/benchmarks/prior_rounds/program.json`).
 
 ## What the programs are for
 
@@ -31,7 +32,7 @@ and functional forms. They should vary in difficulty.
   `test_shift` corpora.
 
 Every program must be a primary cell: treatment, outcome, and effect read only observed columns.
-`python -m causal_programs validate FILE` checks this; for table programs pass
+`./run causal_programs validate FILE` checks this; for table programs pass
 `--observed-columns` with the documented columns you use.
 
 ## Round rules
@@ -66,17 +67,15 @@ that makes the program hard (for example `threshold-rule`, `informative-missingn
 
 ## Commands
 
-Run from the repository root:
+Run every command from your clean room through its `./run` wrapper, with paths relative to the
+room:
 
 ```bash
-~/thisenv/bin/python -m causal_programs catalog
-~/thisenv/bin/python -m causal_programs validate FILE [--observed-columns a,b,c] [--plugins DIR]
-# challenger
-~/thisenv/bin/python -m oci.rounds heldout submit --round N --kind tabular|table --tag TAG FILE [--plugins DIR]
-~/thisenv/bin/python -m oci.rounds heldout remaining --round N
-# reserve author
-~/thisenv/bin/python -m oci.rounds reserve submit --kind tabular|table --tag TAG FILE [--plugins DIR]
-~/thisenv/bin/python -m oci.rounds reserve remaining
+./run causal_programs catalog
+./run causal_programs validate FILE [--observed-columns a,b,c] [--plugins DIR]
+./run submit --kind tabular|table --tag TAG FILE [--plugins DIR]   # this round's or the reserve's submit
+./run remaining
+./run ls [DIR]
 ```
 
 Submission prints only accepted or rejected, the DL in bits (or `out_of_support`), and the

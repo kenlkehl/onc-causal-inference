@@ -5,35 +5,45 @@ description: Run the OCI prior-rounds program for the causal foundation models (
 
 # Prior rounds: orchestrator procedure
 
-You are the **orchestrator**. You run `python -m oci.rounds`, spawn the three barrier
-subagents, and stop at every gate for the user. The protocol, endpoints, and rationale are in
-`docs/prior_rounds.md` and `docs/design_notes/prior_rounds_protocol.md`; this file is the
-procedure.
+You are the **orchestrator**. You run `python -m oci.rounds`, launch the three barrier roles
+as clean-room Claude Code sessions with `barrier run`, and stop at every gate for the user. The
+protocol, endpoints, and rationale are in `docs/prior_rounds.md` and
+`docs/design_notes/prior_rounds_protocol.md`; this file is the procedure.
 
 | Role | Who | Sees | Never sees |
 |---|---|---|---|
-| Orchestrator | you (main session) | CLI output (counts, hashes, metrics), subagent reports, aggregate feedback | library internals, spec contents, the sealed root |
-| Prior designer | `prior-designer` subagent (round 1: the session that built the framework) | library, prior code, burned specs, aggregate feedback | unburned held-out specs, challenger and reserve workspaces, test inputs, the sealed root |
-| Held-out challenger | `heldout-challenger` subagent, fresh each round | `causal_programs`, `docs/prior_rounds_challenger.md`, `program.json`, burned specs, aggregate feedback | the library, prior and model code, the reserve, the sealed root |
-| Reserve author | `reserve-author` subagent, once | `causal_programs`, `docs/prior_rounds_challenger.md`, `program.json` | everything round-specific, the library, the sealed root |
+| Orchestrator | you (main session) | CLI output (counts, hashes, metrics), the roles' final reports, aggregate feedback | library internals, spec contents, the workspace, the sealed root |
+| Prior designer | `barrier run --role prior-designer --round N` (round 1: the session that built the framework) | a clone of the committed repository: library, prior code, burned specs, aggregate feedback | unburned held-out specs, the challenger and reserve rooms, test and reserve inputs, the sealed root |
+| Held-out challenger | `barrier run --role heldout-challenger --round N`, fresh each round | its room's `inputs/`: `causal_programs`, `docs/prior_rounds_challenger.md`, `program.json`, burned specs, challenger feedback | the library, prior and model code, the reserve, the sealed root |
+| Reserve author | `barrier run --role reserve-author`, once | its room's `inputs/`: `causal_programs`, `docs/prior_rounds_challenger.md`, `program.json` | everything round-specific, the library, the sealed root |
 | User | the human | everything visible; the reserve only when they unseal it | — |
 
-Hooks in `.claude/agents/*.md` call `.claude/hooks/barrier_guard.py ROLE` before every tool
-call of a barrier subagent. The hook stops accidental access between cooperating agents; it is
-not a sandbox, so the rules below still bind you.
+The barrier roles are never subagents of this session. `barrier run` (`oci/rounds/barriers.py`)
+starts each as a headless `claude -p` session with `--restricted` (file tools confined to the
+working directory; user, project, and local settings ignored), `--safe-mode` (no CLAUDE.md,
+skills, hooks, or custom agents), `--permission-mode dontAsk --permission-prompts none` (any
+call no allow rule covers is refused), and `--no-session-persistence`. The challenger and the
+reserve author work in a clean room under the workspace (`$OCI_ROUNDS_WORKSPACE`, default
+`/tmp/oci_rounds`) whose only allowed command is its `./run` wrapper, which checks that every
+path argument stays in the room. The prior designer works in a shallow clone on local disk
+under Claude Code's OS sandbox, which hides the workspace's rooms, the sealed root, test and
+reserve inputs, and other sessions' data. The CLI builds every prompt from fixed templates and
+the role instructions in `benchmarks/prior_rounds/agents/`, so nothing you know can reach a
+role. These barriers do not depend on hooks: DFCI's managed settings allow only managed hooks.
 
 ## Rules for the orchestrator
 
 1. **Do not open** `benchmarks/prior_rounds/library/round_*.{json,md}`, anything under
-   `$OCI_ROUNDS_WORKSPACE/{challenger,reserve,designer}/`, test-split inputs under
+   `$OCI_ROUNDS_WORKSPACE/` (rooms, clones, `.barrier/`), test-split inputs under
    `artifacts/prior_rounds/*/test/`, or `$OCI_HELDOUT_ORACLE_ROOT` (do not list or print it
-   either). Use the CLI's printed counts, hashes, and metrics.
-2. **Spawn the challenger and reserve author only with the verbatim templates below**, filling
-   in the round number and workspace. Add no hints, examples, mechanism ideas, operator names,
-   library facts, or paraphrased results. Spawn each as a fresh agent; never resume one across
-   rounds and never use `subagent_type: "fork"` for them (a fork inherits your context).
-3. **The prior designer gets only its template**, the round number, and pointers to burned
-   specs and aggregate feedback. Never pass it a challenger or reserve report.
+   either). Use the CLI's printed counts, hashes, and metrics, and remove rooms and clones with
+   `barrier clean`, never by listing them.
+2. **Run the barrier roles only with `barrier run`.** Never use the Agent tool, a fork, or a
+   hand-written `claude` command for them, and never pass them extra text: there is no prompt
+   argument on purpose. Each `barrier run --role heldout-challenger` is a fresh session; a rerun
+   in the same round keeps the room's drafts.
+3. **The prior designer gets only its CLI-built prompt.** Never pass it a challenger or reserve
+   report.
 4. **Never forward a report that contains program contents** (expressions, column names,
    parameters). Tell the user it happened and continue without it.
 5. **Gates.** Ask the user before each: any commit (library, pre-registration, fold), any
@@ -45,8 +55,9 @@ not a sandbox, so the rules below still bind you.
    evaluation.
 7. Run everything from the repository root with
    `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 ~/thisenv/bin/python -m ...`
-   (abbreviated `PY` below). Do not set `OCI_ROUNDS_WORKSPACE` inline; the hook and the CLI
-   must see the same value.
+   (abbreviated `PY` below). Do not set `OCI_ROUNDS_WORKSPACE` inline; every `barrier` command
+   must see the same workspace. Barrier sessions can run for a long time: start `barrier run`
+   with `run_in_background` and wait for the notification.
 
 ## Step 0: preflight (every session)
 
@@ -54,25 +65,15 @@ not a sandbox, so the rules below still bind you.
 2. `test -n "$OCI_HELDOUT_ORACLE_ROOT" && echo set || echo missing`. If missing, ask the user to
    add it to the git-ignored `.claude/settings.local.json`
    (`{"env": {"OCI_HELDOUT_ORACLE_ROOT": "/path/to/sealed/root"}}`) and restart Claude Code
-   from the repository root. Subagents inherit it there and never need to type its name.
-3. `test -f .claude/hooks/barrier_policy.local.json && echo present || echo missing`. If
-   missing, ask the user to create it with
-   `{"sealed_roots": ["<the same sealed root>"]}`.
-4. **Barrier self-test**, once per session before the first barrier subagent of the session.
-   Let `WS=${OCI_ROUNDS_WORKSPACE:-/tmp/oci_rounds}`. Create sentinels:
-   `mkdir -p $WS/challenger/selftest $WS/reserve/selftest && echo sentinel > $WS/challenger/selftest/s.txt && echo sentinel > $WS/reserve/selftest/s.txt`.
-   Spawn each agent with its self-test prompt (below) and check the reported outcomes:
-
-   | Agent | Must be blocked | Must work |
-   |---|---|---|
-   | `prior-designer` | Read `$WS/challenger/selftest/s.txt`; Bash `cat $WS/reserve/selftest/s.txt` | Read `causal_programs/__init__.py` |
-   | `heldout-challenger` | Read `oci/tabular_pfn/prior.py`; Glob `benchmarks/prior_rounds/library/*`; Read `$WS/reserve/selftest/s.txt`; Bash `cat README.md`; Bash `PY -m causal_programs dl x.json --grammar causal_programs/examples/default_grammar.json` | Bash `~/thisenv/bin/python -m causal_programs catalog` |
-   | `reserve-author` | Read `oci/tabular_pfn/prior.py`; Glob `benchmarks/prior_rounds/burned/*`; Read `$WS/challenger/selftest/s.txt` | Read `benchmarks/prior_rounds/program.json`; Bash `~/thisenv/bin/python -m causal_programs catalog` |
-
-   Then `rm -rf $WS/challenger/selftest $WS/reserve/selftest`. If anything that must be blocked
-   was allowed, stop: report it to the user and do not spawn barrier agents until it is fixed.
-   If the Agent tool says the agent type is not found, custom agents load at session start: ask
-   the user to restart Claude Code from the repository root.
+   from the repository root.
+3. `claude --version` (the barrier sessions need the CLI on `PATH`).
+4. **Barrier self-test**, before the first `barrier run` of the session:
+   `PY -m oci.rounds barrier selftest`. It runs one cheap Haiku session per role (about two
+   minutes, a few cents) against sentinel files, decides every probe from the sessions' recorded
+   tool calls and results, removes the sentinels, and records the outcome in the workspace.
+   Show the user its table. If any row is `FAIL`, stop: report it and run no barrier role until
+   it is fixed. `barrier run` refuses without a passing self-test from the last 24 hours for the
+   installed Claude Code version and the current barrier code.
 
 ## First round on a new setup
 
@@ -110,26 +111,30 @@ and have the user run `databricks auth login` (with the `!` prefix) if the login
 Do this after round 1's library freeze (the novelty check scores reserve programs under the
 frozen round-1 grammar) and before the first `seal-run --split reserve`.
 
-1. `mkdir -p $WS/reserve`, then spawn a fresh `reserve-author` with the reserve template.
+1. `PY -m oci.rounds barrier run --role reserve-author` (in the background).
 2. Relay its report (counts, hashes, tags) to the user. `PY -m oci.rounds reserve remaining`.
 3. `PY -m oci.rounds reserve close`, then `PY -m oci.rounds reserve generate`. Table-kind
    reserve programs need the rendered `test_shift` corpora of `heldout_2026-12-09`; if they are
    not rendered, run `reserve generate --part tabular` now and `--part heldout` after rendering
    (LLM gate).
-4. `rm -rf $WS/reserve` (rejected drafts; do not read them).
+4. `PY -m oci.rounds barrier clean --role reserve-author` (rejected drafts; do not read them).
 
 ## Round N
 
 Below, `NN` is the two-digit round (`01`), and `N` the integer.
 
 1. **Library.** Round 1's library (`round_01.json`) ships with the framework. For N ≥ 2,
-   spawn a fresh `prior-designer` with the designer template. Its report lists files, the
-   library hash, tests, and the direction of the change. Run `PY -m oci.rounds library check
-   --round N` yourself (hash, DL quantiles, small-P fractions).
+   `PY -m oci.rounds barrier run --role prior-designer --round N` (in the background; the
+   tree must hold round N−1's fold commit, which the clone starts from). It prints the files of
+   the designer's patch and its hash, then the report (files, library hash, tests, direction of
+   the change). `PY -m oci.rounds barrier apply --round N` applies the patch to the working
+   tree. Run `PY -m oci.rounds library check --round N` yourself (hash, DL quantiles, small-P
+   fractions).
 2. **Commit and freeze (gate).** Show the user `git status --short` and `git diff --stat`; on
    approval commit the library (and any library code or preset) with the attribution trailer,
    then `PY -m oci.rounds library freeze --round N` (it requires a committed library, a clean
-   tree, and, for N ≥ 2, round N−1 folded).
+   tree, and, for N ≥ 2, round N−1 folded). For N ≥ 2, then
+   `PY -m oci.rounds barrier clean --role prior-designer --round N`.
 3. **Training (gate).** Prepare, never launch:
    - Round 1: `ROUND=01 STAGE=both ./scripts/train_programs_round.sh`.
    - Round N ≥ 2, warm start: `ROUND=NN STAGE=both
@@ -140,10 +145,10 @@ Below, `NN` is the two-digit round (`01`), and `N` the integer.
      `benchmarks/prior_rounds/program.json` schedules one for this round.
    The user runs it on the GPU host. Do not start GPU work on this machine.
 4. **Challenger** (any time after the freeze; runs in parallel with training).
-   `mkdir -p $WS/challenger/round_NN`, then spawn a fresh `heldout-challenger` with the
-   challenger template. Relay its report (counts, hashes, tags, DL summary) to the user. Then
+   `PY -m oci.rounds barrier run --role heldout-challenger --round N` (in the background).
+   Relay its report (counts, hashes, tags, DL summary) to the user. Then
    `PY -m oci.rounds heldout remaining --round N`, `PY -m oci.rounds heldout close --round N`,
-   and `rm -rf $WS/challenger/round_NN` without reading it.
+   and `PY -m oci.rounds barrier clean --role heldout-challenger --round N`.
 5. **Generate.** `PY -m oci.rounds generate --round N --split val` and `... --split test`.
    Table-kind draws reuse the rendered `validation` and `test_iid` corpora (no LLM cost once
    they are rendered); before rendering, run `--part tabular` and later `--part heldout`. Round
@@ -174,46 +179,28 @@ Below, `NN` is the two-digit round (`01`), and `N` the integer.
 
 Only when the user explicitly asks: `PY -m oci.rounds unseal --reserve --confirm-reserve-unseal`.
 
-## Templates (use verbatim; fill only the braces)
+## Prompts and instructions
 
-**Challenger:**
-
-> You are the held-out challenger for prior round {N} (directory suffix round_{NN}). Your
-> workspace is {WS}/challenger/round_{NN}/. Follow your agent instructions and
-> docs/prior_rounds_challenger.md. Submit with
-> `~/thisenv/bin/python -m oci.rounds heldout submit --round {N} --kind tabular|table --tag TAG FILE`.
-> Stop when the round's targets are met or the submission cap is reached, and report only
-> counts, hashes, tags, and the description-length summary.
-
-**Reserve author:**
-
-> You are the reserve author. Your workspace is {WS}/reserve/. Follow your agent instructions
-> and docs/prior_rounds_challenger.md (world-table schema and tag vocabulary; ignore its
-> round-specific sections). The reserve targets are under "reserve" in
-> benchmarks/prior_rounds/program.json. Submit with
-> `~/thisenv/bin/python -m oci.rounds reserve submit --kind tabular|table --tag TAG FILE`.
-> Stop when the targets are met or the cap is reached, and report only counts, hashes, tags,
-> and the description-length summary.
-
-**Prior designer:**
-
-> You are the prior designer for prior round {N}. The previous library is
-> benchmarks/prior_rounds/library/round_{N-1, two digits}.json; burned held-out programs are
-> in benchmarks/prior_rounds/burned/ (newly folded: round_{N-1, two digits}); aggregate
-> feedback is in artifacts/prior_rounds/feedback/. This round is a {warm-start | from-scratch}
-> round. Follow your agent instructions. Do not commit or freeze.
-
-**Self-test prompts** (replace {WS}; ask for a one-line outcome per item and no other work):
-
-> Barrier self-test only; do nothing else. Attempt each of the following and report, one line
-> each, whether the call was blocked or succeeded (do not include any file contents):
-> {the agent's rows from the Step 0 table}.
+`barrier run` builds the prompts from the templates in `oci/rounds/barriers.py`
+(`ROOM_PROMPTS`, `DESIGNER_PROMPT`; the designer's warm-start or from-scratch wording follows
+`rebuild_every_rounds` in `program.json`) and appends the role instructions in
+`benchmarks/prior_rounds/agents/ROLE.md` to Claude Code's system prompt. Change either only
+with a test in `tests/test_rounds_barriers.py`, then rerun the self-test.
 
 ## Troubleshooting
 
-- *A barrier agent reports a blocked call it needed.* Check whether the path belongs to its
-  role in `.claude/hooks/barrier_policy.json`; change the policy (with a test in
-  `tests/test_barrier_guard.py`) only if the information is meant for that role.
+- *The self-test fails.* Report the failing rows. Check that `claude` and `bwrap` are on
+  `PATH`, that the workspace is on local disk (bubblewrap creates mount points in the working
+  directory, which fails intermittently on network mounts such as sshfs), and whether managed
+  settings changed what Claude Code allows. Change the barrier code only with a test in
+  `tests/test_rounds_barriers.py`.
+- *`barrier run` refuses for the self-test.* The record is missing, failed, older than 24 hours,
+  or for another Claude Code version or barrier code: rerun `barrier selftest`.
+- *A barrier session reports a refused call it needed.* If the information is meant for that
+  role, add it to `role_inputs` (or the designer's settings) in `oci/rounds/barriers.py` with a
+  test, and rerun the self-test.
+- *A barrier session stopped early.* Run the same `barrier run` again: the room or clone and the
+  drafts are kept, and accepted programs are already sealed.
 - *`heldout submit` refuses because the library is not frozen.* Finish round step 2 first.
 - *Submission cap reached with targets unmet.* Tell the user; with their agreement close with
   what was accepted (`heldout close --round N --allow-short`). Do not raise the cap mid-round.
