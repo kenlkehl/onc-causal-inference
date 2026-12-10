@@ -610,13 +610,21 @@ baselines run on a label-free text/stream featurizer (`TextStreamFeaturizer`)
 and, as a second suite, on `ExplicitMultimodalFeaturizer`
 (`multimodal_presence_2026-12-09`); the primary comparator is
 `causal_forest_explicit`. Their settings are tuned on the validation tier from a
-grid declared in advance (`scripts/tune_cate_baselines.py`). `heldout_bench/`
-generates those cohorts across four modality generators (`notes_only`,
-`longitudinal`, `longitudinal_no_pros`, `pros_only`) with its own mechanisms,
-contexts, SES/access collider, daily bursts, informative PRO dropout, and note
-writer (Claude Haiku 5.5 through a Databricks AI Gateway endpoint): a visible
-validation arm and two sealed test arms (`test_iid`, `test_shift`) whose metrics
-stay hidden until `sealed_2026-12-09` is logged and unsealed. The `ceiling`
+grid declared in advance (`scripts/tune_cate_baselines.py`); the bundled
+settings files are marked interim, and a sealed test tier refuses them until
+tuning replaces them. A sealed run refuses to start until its pre-registration's
+machine-readable Part B records SHA-256s matching what it scores, and `unseal`
+refuses if the pre-registration has changed since. Intervals resample patient
+worlds, so the two corpora derived from a `longitudinal` corpus count as one
+cluster with it. `heldout_bench/` generates those cohorts across four modality
+generators (`notes_only`, `longitudinal`, `longitudinal_no_pros`, `pros_only`)
+with its own mechanisms, contexts, burden- and SES-driven cadence, daily bursts,
+informative PRO dropout, and note writer (Claude Haiku 5.5 through a Databricks
+AI Gateway endpoint): a visible validation arm and two sealed test arms
+(`test_iid`, `test_shift`). Their rendered records are reused by the prior
+rounds (below), which add program-mechanism draws to them (`add-draws`); the
+designed draws of the test arms are scored only inside the rounds' sealed
+reserve. The `ceiling`
 command runs the same methods on each cohort's true patient characteristics,
 either as the record documents them or with the mechanisms' derived features,
 which separates what is lost turning records into features from the estimator's
@@ -634,6 +642,35 @@ python -m oci.evaluation.sealed ceiling --tier validation --methods benchmarks/s
 See [Evaluating the causal foundation models](docs/pfn_evaluation.md) and the
 [held-out benchmark specification (`2026-12-09`)](docs/design_notes/heldout_benchmark_spec_2026-12-09.md).
 
+## Develop the foundation-model priors in rounds
+
+The foundation models are trained on a frozen *program library*: a hierarchical,
+simplicity-weighted grammar over causal data-generating programs (the numpy-only
+`causal_programs/` language) mixed with fixed small-feature programs and the
+legacy tabular families, so the tabular model also covers tables with one or a
+few columns (`small_p_fixes`). Each prior round freezes a library, trains both
+models on it (`scripts/train_programs_round.sh`; later rounds warm-start), and
+scores them on mechanisms that an isolated challenger subagent wrote after the
+freeze without seeing the library: a visible val split, and a sealed test split
+unsealed once per round. A reserve written once by another isolated author is
+scored every round and stays sealed until the user unseals it. The round's
+mechanisms are then folded into the material later libraries may use. Claude
+Code hooks (`.claude/hooks/barrier_guard.py`) keep the prior designer,
+challenger, and reserve author from seeing each other's work, and the
+`prior-rounds` skill (`.claude/skills/prior-rounds/SKILL.md`) runs the
+procedure with explicit gates for commits, GPU jobs, and LLM spend.
+
+```bash
+python -m causal_programs catalog                       # the program language
+python -m oci.rounds status                             # what is frozen, closed, generated, sealed
+python -m oci.rounds library check --round 1            # library hash, DL quantiles, small-P shares
+ROUND=01 STAGE=both ./scripts/train_programs_round.sh   # round-1 tabular + Stage-3 training (GPU host)
+python -m oci.rounds evaluate --round 1                 # visible val scores
+python -m oci.rounds unseal --round 1                   # the round's test report, after its sealed run
+```
+
+See [Prior rounds](docs/prior_rounds.md).
+
 ## Documentation
 
 | Guide | Scope |
@@ -649,14 +686,17 @@ See [Evaluating the causal foundation models](docs/pfn_evaluation.md) and the
 | [Serving](docs/serving.md) | LLM endpoints, managed vLLM pools, and hardware presets |
 | [Optional extensions](docs/optional_extensions.md) | Optional Stage 2 steps and the standalone `oci run` workflows |
 | [Synthetic data](docs/synthetic_data.md) | The synthetic cohort generator, causal roles, generation-time factors, re-equation, bundled cohorts, and oracle columns |
-| [Longitudinal causal model](docs/longitudinal_model.md) | End-to-end and 3-stage `MultimodalTabularPFN` training across LLM-designed oncology studies using notes (with unsupervised numeric anchoring and HTR `ChunkNumberSummary`), labs, encounters, vitals, PRO-CTCAE histories, and informative-presence/burstiness modeling; named Stage-3 training presets (`MultimodalTabularPFN_2026-12-09`) |
+| [Longitudinal causal model](docs/longitudinal_model.md) | End-to-end and 3-stage `MultimodalTabularPFN` training across LLM-designed oncology studies using notes (with unsupervised numeric anchoring and HTR `ChunkNumberSummary`), labs, encounters, vitals, PRO-CTCAE histories, and informative-presence/burstiness modeling; named Stage-3 training presets (`MultimodalTabularPFN_2026-12-09`, `MultimodalTabularPFN_programs_round01`), and program-library Stream-B mechanisms and warm starts |
 | [Longitudinal PFN experiments](docs/longitudinal_experiments.md) | Training runs, diagnostic probes, `TinyOncBERT` distillation, `ExplicitMultimodalFeaturizer` / `MultimodalTabularPFN` pre-training history, `S0/n5000` raw-note ablations, Full-LLM benchmarks, and cross-fit adaptation results |
 | [Multimodal PFN design note](docs/design_notes/frozen_head_multimodal_pfn.md) | Architectural design note on the 3-stage pipeline, ATE-vs-CATE error decomposition, freeze-vs-train rationale, frozen-ARD cold-start warmup, and negative raw-note ablations |
 | [Training datasets & evaluation benchmarks](docs/datasets_and_benchmarks.md) | Reference tables detailing construction of Stage 1 (`TinyOncBERT`), Stage 2 (8-family tabular prior with `informative_presence_ehr`), Stage 3 (multimodal `mmai/v23` + `nemotron_5000` across exhaustive modality subsets), evaluation suites, and leakage/isolation guarantees |
-| [Sparse tabular CausalPFN](docs/tabular_pfn.md) | Zero-shot high-dimensional tabular causal foundation model (`oci.tabular_pfn`) for Stage-2 candidate tables up to `P = 3,500+` features, with calibrated confounder/modifier/instrument role reports, numerical settings, and training presets (`train --preset SparseTabularCausalPFN_2026-12-09`) |
+| [Sparse tabular CausalPFN](docs/tabular_pfn.md) | Zero-shot tabular causal foundation model (`oci.tabular_pfn`) for candidate tables from one column up to `P = 3,500+` features, with calibrated confounder/modifier/instrument role reports, the program-library prior (`--prior-library`), small-P settings (`small_p_fixes`), warm starts (`--init-from`), numerical settings, and training presets (`SparseTabularCausalPFN_2026-12-09`, `SparseTabularCausalPFN_programs_round01`) |
 | [Sparse tabular PFN experiments](docs/tabular_pfn_experiments.md) | Architectural design log, bug fixes, 7-/8-family prior iterations, calibration ablations, and synthetic + real Stage-2 benchmarks |
 | [Evaluating the causal foundation models](docs/pfn_evaluation.md) | Tiers, metrics, classical baselines, the held-out cohort generator (`heldout_bench`), and the sealed evaluator |
-| [Held-out benchmark specification (2026-12-09)](docs/design_notes/heldout_benchmark_spec_2026-12-09.md) | Contexts, world model, SES/access latent & collider, daily bursts, informative PRO dropout, nonlinear/interacting mechanisms, partial-stream generators (`longitudinal_no_pros`, `pros_only`), QC, splits, export, and seeds of `heldout_2026-12-09` |
+| [Prior rounds](docs/prior_rounds.md) | Iterative program-library priors with rolling held-out mechanisms: the program language (`causal_programs`), a round's steps (`python -m oci.rounds`), novelty, endpoints, the reserve, the subagent barriers, setup, and limits |
+| [Challenger guide](docs/prior_rounds_challenger.md) | What the held-out challenger and reserve author read: round rules, tags, commands, and the documented world-table columns (`python -m heldout_bench.cli schema`) |
+| [Prior rounds protocol](docs/design_notes/prior_rounds_protocol.md) | Roles, files, submission and novelty, split assignment, generation, methods, endpoints (`E1`/`E2`/`G1`/`G2`), pre-registration, unseal, fold, and ledger events |
+| [Held-out benchmark specification (2026-12-09)](docs/design_notes/heldout_benchmark_spec_2026-12-09.md) | Contexts, world model, SES/access latent and burden- and SES-driven cadence, daily bursts, informative PRO dropout, nonlinear/interacting mechanisms, partial-stream generators (`longitudinal_no_pros`, `pros_only`), QC, splits, export, and seeds of `heldout_2026-12-09` |
 | [Sealed evaluation pre-registration (2026-12-09)](docs/design_notes/pfn_sealed_preregistration_2026-12-09.md) | Single-run `sealed_2026-12-09` protocol, `SparseTabularCausalPFN_2026-12-09` & `MultimodalTabularPFN_2026-12-09` recipes, primary endpoints (`P1`/`P2`/`P4`), mechanism-family & SES equity strata, and deviation log |
 | [Benchmarks](docs/benchmarks.md) | The scenario registry, seeds and the confirmatory rule, the benchmark commands, metrics, and caveats |
 | [Sample-size calculator](docs/sample_size_calculator.md) | Simulation-based sample sizes for discovering effect modifiers with a binary outcome, with Stage 2's orthogonal tests or a lasso: the dashboard, inputs, mechanism, selectors, and outputs |

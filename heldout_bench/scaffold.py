@@ -3,7 +3,8 @@
 ``build_plan`` turns one simulated patient into a :class:`NotePlan`: dated
 notes (a consult on the first clinic visit, progress or nursing notes on later
 visits, and pathology and imaging reports before the first visit when the
-context has report features), each holding typed :class:`Fact` objects:
+context has report features, on the report days sampled with the world), each
+holding typed :class:`Fact` objects:
 
 * ``causal``: the current value of every documented variable, placed so the
   latest value of each lab and of ECOG is in the most recent note reporting it;
@@ -258,18 +259,9 @@ def build_plan(world: World, i: int, patient_id: str, rng: np.random.Generator) 
     notes = [NoteSpec(index=-1, day=int(day), note_type=t, style=_style(rng)) for day, t in zip(visits, types)]
     by_visit = {v: notes[v] for v in range(len(visits))}
 
-    report_types = sorted({spec.note_type for spec in context.features} & {"pathology", "imaging"})
-    reports: dict[str, NoteSpec] = {}
-    first = visits[0]
-    if "pathology" in report_types:
-        day = first - int(rng.integers(5, 22))
-        reports["pathology"] = NoteSpec(index=-1, day=day, note_type="pathology", style=_style(rng))
-    if "imaging" in report_types:
-        if "pathology" in reports:
-            day = int(rng.integers(reports["pathology"].day + 1, first))
-        else:
-            day = first - int(rng.integers(2, 15))
-        reports["imaging"] = NoteSpec(index=-1, day=day, note_type="imaging", style=_style(rng))
+    # Report days were sampled with the world, so the note-cadence features count these notes.
+    reports = {kind: NoteSpec(index=-1, day=int(day), note_type=kind, style=_style(rng))
+               for kind, day in history["report_days"].items()}
 
     consult = notes[0]
     latest_clinical = notes[-1]

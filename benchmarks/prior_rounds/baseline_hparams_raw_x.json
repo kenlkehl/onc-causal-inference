@@ -1,0 +1,29 @@
+{
+  "schema_version": "oci_cate_baselines_v1",
+  "status": "interim_untuned",
+  "rule": "Classical CATE baselines on the raw columns of the prior rounds' tabular cohorts (python -m oci.rounds; featurizer oci.rounds.tabular:raw_featurizer). Each baseline mean-imputes, adds missingness indicators, and standardizes on context rows only. Settings follow the explicit-multimodal suite's interim values; change them only on a round's visible val split, and every round's pre-registration records this file's SHA-256.",
+  "learners": {
+    "forest_leaf25": {"n_estimators": 400, "min_samples_leaf": 25},
+    "hgb_classifier": {
+      "max_iter": 300, "learning_rate": 0.05, "max_leaf_nodes": 15, "min_samples_leaf": 20,
+      "l2_regularization": 1.0, "early_stopping": true, "validation_fraction": 0.15, "n_iter_no_change": 20
+    },
+    "hgb_classifier_depth2": {
+      "max_iter": 300, "learning_rate": 0.03, "max_depth": 2, "max_leaf_nodes": 4, "min_samples_leaf": 40,
+      "l2_regularization": 10.0, "early_stopping": true, "validation_fraction": 0.15, "n_iter_no_change": 20
+    },
+    "hgb_final_stumps": {
+      "max_iter": 100, "learning_rate": 0.02, "max_depth": 1, "max_leaf_nodes": 2, "min_samples_leaf": 100,
+      "l2_regularization": 10.0, "early_stopping": true, "validation_fraction": 0.15, "n_iter_no_change": 20
+    }
+  },
+  "baselines": [
+    {"type": "arm_mean", "name": "arm_mean_raw_x"},
+    {"type": "t_learner", "nuisance": "hgb", "name": "t_learner_hgb_raw_x", "nuisance_params": "hgb_classifier_depth2"},
+    {"type": "r_learner", "nuisance": "hgb", "final": "hgb", "name": "r_learner_hgb_raw_x",
+     "nuisance_params": "hgb_classifier", "final_params": "hgb_final_stumps", "propensity_clip": [0.02, 0.98]},
+    {"type": "dr_learner", "nuisance": "hgb", "final": "hgb", "name": "dr_learner_hgb_raw_x",
+     "nuisance_params": "hgb_classifier_depth2", "final_params": "hgb_final_stumps", "propensity_clip": [0.02, 0.98]},
+    {"type": "causal_forest", "name": "causal_forest_raw_x", "forest_params": "forest_leaf25"}
+  ]
+}

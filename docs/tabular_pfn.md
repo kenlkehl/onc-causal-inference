@@ -26,8 +26,75 @@ Training draws log-uniform $N_{\text{ctx}} \in [80, 8{,}000]$ and $P \in [20, 3{
 5. **`causal_scm` (12%):** General layered nonlinear Structural Causal Model (DAG + 2-layer MLP treatment, outcome, and joint `C×M` HTE surfaces) with explicit observed-parent ($Z \to C \leftarrow W$) and latent-parent ($U_T \to C \leftarrow U_Y$) M-bias colliders, heavy tails, dense confounding, and near-positivity extremes.
 6. **`interacting_clinical` (12%):** Interaction-heavy clinical & multimodal-embedding hybrid prior featuring coupled `C×C` propensity interactions, `P×C` outcome interactions, strong `C×M`/`P×M`/`M×M` HTE (`38%` pure-epistatic crossover HTE, half strictly pure `M₁ × M₂` with zero main effects on $T$ or $Y$), and in 50% of wide cohorts a bounded correlated cosine-MaxSim embedding block mimicking frozen clinical-text representations (`TinyOncBERT SentKM`).
 7. **`universal_nonparametric` (12%):** Firewall-clean universal nonparametric, higher-order epistatic, and ultra-dense prior mixing four general function families distinct from `S10` benchmark equations — localized Gaussian/Laplace RBF kernel mixtures, 1-to-3-way MARS spline hinge products, 3-layer Swish residual neural fields, and orthogonalized 2-/3-way epistasis — across both sparse and ultra-dense (`15–42` confounders + `10–32` modifiers) regimes.
-8. **`informative_presence_ehr` (14%, added `2026-12-09`):** Exhaustive EHR missingness, burstiness, dropout, and SES/access-collider prior spanning `1–5` observed modality blocks (including single-modality PRO-only tables), pairing MCAR spacing with `Burden → Density/Burst ← Access` colliders and informative presence/dropout patterns whose associations with $T$, $Y_0$, and $\tau(x)$ cover diverse nonlinear shapes (`linear`, `quadratic`, `tanh`, `hinge`, `step`, `band`) and pairwise interactions/conjunctions with clinical covariates.
+8. **`informative_presence_ehr` (14%, added `2026-12-09`):** Exhaustive EHR missingness, burstiness, dropout, and SES/access-collider prior spanning `1–5` observed modality blocks (including single-modality PRO-only tables), pairing MCAR spacing with `Burden → Density/Burst ← Access` colliders and informative presence/dropout patterns whose associations with $T$, $Y_0$, and $\tau(x)$ cover diverse nonlinear shapes (`linear`, `quadratic`, `tanh`, `hinge`, `step`, `band`) and pairwise interactions/conjunctions with clinical covariates. With `presence_modality_blocks` (`--presence-modality-blocks`, set by the `SparseTabularCausalPFN_2026-12-09` preset), each study samples `1–5` of the five streams (`notes`, `labs`, `vitals`, `encounters`, `pros`; about 4% of the family's studies are PRO-only) and only those blocks have columns: `1–4` clinical and `1–3` within-stream presence columns per block (no acute-burst column on PROs), `0–2` cross-modal burst columns when two or more blocks are present, and SES/access proxies only when notes or encounters are present. Every causal term comes from a present block (the family adds no block-less padding instruments). Absent blocks appear only as optional all-zero columns, and presence/count and absent-block columns are never masked: a zero count is an observed zero. Clinical, SES/access, and padding columns keep their missingness. `meta` records `modality_blocks`, `presence_kinds`, and per-column `column_groups`. With the setting off (the `PriorConfig` default), every study holds every column group whatever its block count, and the study-wide missingness can mask any column.
 - **De-Aliased High-Missingness & Fragmented Stage-1 Synonym Clusters (applied across all 8 families, `55%`):** Splits both active and noise features into 2–6 synonymous opposite-polarity, coarsened, and partial-coverage (`NaN`-masked) columns alongside heavy-tailed EHR missingness up to `95%` so the model pools across fragmented Stage-1 extractions with zero missingness-rate shortcut.
+
+## Program-library prior and small feature counts (`oci/tabular_pfn/program_prior.py`)
+
+With `PriorConfig.library_path` (`--prior-library PATH`), training studies come from a frozen
+*program library* instead of the family mixture above. A library is a JSON file (schema
+`prior_library_v1`, normally `benchmarks/prior_rounds/library/round_NN.json`, with a rationale
+`round_NN.md` beside it) that holds a hierarchical, simplicity-weighted grammar over causal
+data-generating programs written in the shared language `causal_programs`
+(`python -m causal_programs catalog`). Its top level mixes three kinds of draw by weight:
+
+- **grammar programs**, sampled from complexity regimes whose Dirichlet production weights and
+  beta-geometric counts make short programs likely without excluding deep ones;
+- **named programs**, fixed programs with their own mass (small-P programs, and the held-out
+  programs of earlier rounds once they are folded in);
+- **legacy macros** `legacy:<family>`, one per family above, run with the training run's
+  `PriorConfig` (feature count drawn as in the family prior).
+
+Program and named studies are simulated at their own size, one column included, and then
+padded with extra noise columns under the library's `padding` policy, so one library covers very
+small and very large P. `small_p` records the targets for the share of studies with P ≤ 5 and
+P ≤ 10 (`library_small_p_fractions`); `stream_b.library_prob` is the share of Stage-3 Stream-B
+episodes that take their mechanism from the library ([longitudinal model](longitudinal_model.md)).
+The library hash is the SHA-256 of the file bytes. `train_args.json` and every checkpoint record
+it (`prior_library_sha256`), and `resume` refuses a library whose bytes changed. Passing an
+explicit `family` to `sample_tabular_study` (as `evaluate --family` does) still draws from that
+legacy family. Libraries are written and frozen through the prior rounds
+([prior rounds](prior_rounds.md)).
+
+The round-1 library (`round_01.json`) puts 0.40 of its mass on grammar programs (simple,
+medium, and complex regimes at 0.5, 0.3, and 0.2), 0.50 on the eight legacy families in the
+proportions of `SparseTabularCausalPFN_2026-12-09`, and about 0.10 on seven named small-P
+programs: one confounder; one confounder and one modifier; two of each; three of each; one
+binary confounder; one continuous confounder with informative (MNAR) missingness read through
+its missingness indicator; and one column in both roles. Program studies get no padding with
+probability 0.65 and otherwise a log-uniform number of extra noise columns up to 3,500. About
+17% of its studies have P ≤ 5 and 29% P ≤ 10 (median 57).
+
+**Small-P model settings.** `TabularModelConfig.small_p_fixes` (`--small-p-fixes`, off by
+default; on in `SparseTabularCausalPFN_programs_round01`) changes three column computations and
+the role calibration for tables with few columns:
+
+| Setting off (legacy) | Setting on |
+|---|---|
+| `mean_top3_corr` averages three slots, including the column's own masked zero | averages over min(3, P − 1) other columns (0 when P = 1) |
+| A column constant when observed is inactive, missingness channel `M_c` included | it stays active when its missingness varies (`active_col`): `M_c`, its statistics, and its screening slots are kept, and its value-shape descriptors are zeroed |
+| On two-valued columns the linear and saturating channels duplicate each other | the saturating channel is zeroed on columns with at most two context values (`xsat_valid`) |
+| Normalized Saerens EM role calibration at every P | skipped below `small_p_em_min_features` (8) columns |
+
+With the setting off, outputs match the archived golden fixture bit for bit; a checkpoint
+trained with it on is format 2. `TabularPreprocessor.for_model_config(cfg)` builds the
+preprocessor a model expects: for `small_p_fixes` models it turns on `keep_presence_only_columns`
+(a numeric column constant when observed but sometimes missing becomes a `<col>__present`
+indicator instead of being dropped, so a one-column table with informative missingness still
+fits) and `drop_reference_level` (a two-level categorical keeps one dummy). `predict` and the
+evaluation adapters use it.
+
+**Warm start.** `train --init-from RUN_DIR_OR_CHECKPOINT` loads the weights of another run's
+final `checkpoint.pt` (or the named checkpoint file) into a new run whose model config comes from
+its own preset and flags, with a fresh optimizer. Numerical settings such as `small_p_fixes`,
+`loo_mode`, and `zero_x2_binary` therefore follow the new run. Checkpoints whose weight shapes
+differ are refused with the mismatched tensors listed, and `train_args.json` records the source
+(`init_from`: path, SHA-256, step).
+
+**Monitoring.** With a library, `metrics.jsonl` adds flattened per-family keys
+(`by_family/<family>/<metric>`, families `program`, `named:<label>`, and the legacy names) and
+feature-count buckets (`by_p/<bucket>/<metric>` for P ≤ 5, 6–20, 21–200, and > 200), and an
+`eval_smallp_*` monitor scores 32 studies with P ≤ 5 on the tier registry's `selection` seeds.
 
 ## Usage
 
@@ -60,12 +127,13 @@ exactly as before (`tests/fixtures/tabular_pfn_legacy_golden.pt`):
 | `loo_max_leverage` (`--loo-max-leverage`) | `0.98` (used only by `exact`) | Penalties whose largest leverage exceeds it leave the LOO-CV blend (none do when all exceed it) |
 | `zero_x2_binary` (`--zero-x2-binary`) | off | The squared channel is zeroed on columns with at most two distinct context values (mask computed on context rows at conditioning time) |
 
-A checkpoint trained with either fix on is saved as format 2 (`format_version`); archived ones are
+A checkpoint trained with either fix on (or with `small_p_fixes`, described above) is saved as format 2 (`format_version`); archived ones are
 format 1. Named recipes live in `oci/tabular_pfn/presets.py`:
 
 | Preset | Recipe |
 |---|---|
-| `SparseTabularCausalPFN_2026-12-09` | Production 8-family prior (`informative_presence_ehr` added), exact fp64 LOO ridge (`loo_max_leverage=0.98`), `zero_x2_binary=True`, 45,000 steps, seed 42 ([pre-registration](design_notes/pfn_sealed_preregistration_2026-12-09.md)). Evaluates final `checkpoint.pt` directly |
+| `SparseTabularCausalPFN_programs_round01` | The `SparseTabularCausalPFN_2026-12-09` run and model settings with `small_p_fixes=True`, trained on the round-1 program library (`benchmarks/prior_rounds/library/round_01.json`; legacy macros use the 2026-12-09 prior settings). Run directory `artifacts/prior_rounds/round_01/SparseTabularCausalPFN_programs_round01` (`scripts/train_programs_round.sh`). Evaluates final `checkpoint.pt` directly |
+| `SparseTabularCausalPFN_2026-12-09` | Production 8-family prior (`informative_presence_ehr` added, `presence_modality_blocks=True`), exact fp64 LOO ridge (`loo_max_leverage=0.98`), `zero_x2_binary=True`, 45,000 steps, seed 42 ([pre-registration](design_notes/pfn_sealed_preregistration_2026-12-09.md)). Evaluates final `checkpoint.pt` directly |
 | `SparseTabularCausalPFN_2026-12-08` | Archived 7-family recipe with exact fp64 LOO ridge and `zero_x2_binary=True` |
 | `SparseTabularCausalPFN_2026-11-29` | Archived 7-family recipe, 45,000 steps, seed 42, legacy clamped LOO numerics |
 
@@ -92,10 +160,10 @@ Every column in `--role-report` (`.csv` or `.json`) reports:
 - **Raw uncalibrated score**: `raw_signal_score` ($1 - p_{\text{noise}}^{\text{raw}}$).
 
 Key CLI flags across subcommands (`python -m oci.tabular_pfn.cli {train,resume,evaluate,predict}`):
-- `predict`: `--cv-folds K` (stratified out-of-fold predictions for all $N$ patients + fold-averaged role report), `--context-size K` or `--queries FILE`, `--role-report PATH.{csv,json}`, `--print-roles` (print summary without writing a file), `--role-summary-top-k 15` (`0` disables stdout table), `--uncalibrated-roles` (disable EM sparsity calibration), `--query-batch-size 512`.
-- `evaluate`: `--num-features P`, `--family {all,sparse_oci,reequation_calc,nemotron_design,tree_subgroup,causal_scm,interacting_clinical,universal_nonparametric,informative_presence_ehr}` (always locks `nemotron_design` to the 1,000 `split == "held_out"` designs), `--no-baselines`, `--checkpoint {best,final}`. The prior is the run's saved `PriorConfig`; `--min-features`, `--max-features`, `--null-hte-prob`, and `--design-bank` override it. Without `--seed`, episodes use the tier registry's `validation_final` seeds (`benchmarks/pfn_tiers.json`); `--seed S` uses the development seeds `2*(S+i)+1` (always odd, so never a training episode). The output adds `episode_seeds` and a `harness` block scored by `oci/evaluation/cate_metrics.py` (equal study weights, cluster-bootstrap intervals) for the model, an arm-mean baseline, and the ridge R-learners. The training monitor scores the registry's `selection` seeds. See [Evaluating the causal foundation models](pfn_evaluation.md).
-- `train` flags: `--use-v5-epistasis`, `--epi-pair-k 32`, `--pair-top-k 20`, `--top-k-nuis 160`, `--top-k-cate 128`, `--attn-slots 64`, `--dense-conf-prob 0.30`. Numerical settings: `--loo-mode {clamp_legacy,exact}`, `--loo-max-leverage`, `--zero-x2-binary`. Every boolean model flag also has a `--no-` form. `--preset NAME` supplies the defaults of the training, prior, and model flags (explicit flags override it; `--steps` is then optional). Every `train` writes `RUN_DIR/train_args.json`: the resolved training settings, prior, and model config, the preset and any flag that differs from it, the SHA-256 of the `oci/tabular_pfn` sources, and the git commit.
-- `resume`: `--run-dir DIR --steps TOTAL_STEPS` resumes optimizer state, model config, and saved prior. A run trained with `--preset` resumes only with the same `--preset` (which then supplies `--steps` and the other training settings) and refuses training settings that differ from `train_args.json`.
+- `predict`: `--cv-folds K` (stratified out-of-fold predictions for all $N$ patients + fold-averaged role report), `--context-size K` or `--queries FILE`, `--role-report PATH.{csv,json}`, `--print-roles` (print summary without writing a file), `--role-summary-top-k 15` (`0` disables stdout table), `--uncalibrated-roles` (disable EM sparsity calibration), `--query-batch-size 512`, `--checkpoint {final,best}`.
+- `evaluate`: `--num-features P`, `--family {all,sparse_oci,reequation_calc,nemotron_design,tree_subgroup,causal_scm,interacting_clinical,universal_nonparametric,informative_presence_ehr}` (always locks `nemotron_design` to the 1,000 `split == "held_out"` designs), `--no-baselines`, `--checkpoint {final,best}`. `evaluate` and `predict` load the final `checkpoint.pt` unless `--checkpoint best` asks for `best_checkpoint.pt` (used when present), as does `load_tabular_run` unless `prefer_best=True`. The prior is the run's saved `PriorConfig`; `--min-features`, `--max-features`, `--null-hte-prob`, and `--design-bank` override it. Without `--seed`, episodes use the tier registry's `validation_final` seeds (`benchmarks/pfn_tiers.json`); `--seed S` uses the development seeds `2*(S+i)+1` (always odd, so never a training episode). The output adds `episode_seeds` and a `harness` block scored by `oci/evaluation/cate_metrics.py` (equal study weights, cluster-bootstrap intervals) for the model, an arm-mean baseline, and the ridge R-learners. The training monitor scores the registry's `selection` seeds. See [Evaluating the causal foundation models](pfn_evaluation.md).
+- `train` flags: `--use-v5-epistasis`, `--epi-pair-k 32`, `--pair-top-k 20`, `--top-k-nuis 160`, `--top-k-cate 128`, `--attn-slots 64`, `--dense-conf-prob 0.30`, `--presence-modality-blocks` (prior; `--no-` form too). Numerical settings: `--loo-mode {clamp_legacy,exact}`, `--loo-max-leverage`, `--zero-x2-binary`, `--small-p-fixes`, `--small-p-em-min-features`. Program library and warm start: `--prior-library PATH`, `--init-from RUN_DIR_OR_CHECKPOINT`. Every boolean model flag also has a `--no-` form. `--preset NAME` supplies the defaults of the training, prior, and model flags (explicit flags override it; `--steps` is then optional). Every `train` writes `RUN_DIR/train_args.json`: the resolved training settings, prior, and model config, the preset and any flag that differs from it, the SHA-256 of the `oci/tabular_pfn` sources, and the git commit.
+- `resume`: `--run-dir DIR --steps TOTAL_STEPS` resumes optimizer state, model config, and saved prior. A run trained with `--preset` resumes only with the same `--preset` (which then supplies `--steps` and the other training settings) and refuses training settings that differ from `train_args.json`, and a library whose SHA-256 differs from the recorded one.
 
 ## Proof-of-Concept Stress-Test Benchmark (`P = 50, 500, 2,000`)
 

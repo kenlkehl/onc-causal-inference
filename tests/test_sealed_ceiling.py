@@ -40,6 +40,7 @@ def add_world(root: Path, oracle_root: Path, arm: str) -> None:
             "latent_frailty": values[:, 0], "doc_b": np.ones(n, dtype=bool),
             "a": values[:, 0], "b": values[:, 1], "flag": values[:, 0] > 0,
             "stage": np.where(values[:, 1] > 0, "II", "I"), "is_query": np.zeros(n, dtype=bool),
+            "ses_barrier_score": np.arange(n) % 4,
         })
         out = oracle_root / arm / base / "oracle"
         out.mkdir(parents=True, exist_ok=True)

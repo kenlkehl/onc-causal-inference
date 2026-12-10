@@ -29,8 +29,8 @@ Four generators emit each arm using the exact Suite 2 row schema
 1. **`notes_only`** (rendered with Claude Haiku 5.5): dated clinical notes only
    (`notes`, `clinical_text`); structured streams are empty lists. Notes include
    explicit SES/access documentation and visit-cadence/burstiness variation
-   governed by a `Burden → Density/Burst ← Access` collider plus independent
-   MCAR variation.
+   driven by latent disease burden and the documented `ses_barrier_score`, plus
+   independent MCAR variation.
 2. **`longitudinal`** (rendered with Claude Haiku 5.5): all five streams
    (`notes`, `labs`, `encounters`, `vitals`, `pros`) from a latent physiological
    and healthcare-access simulation; every number written in a note equals the
@@ -83,12 +83,12 @@ $\tau(x)$:
 
 | Class | Generator(s) | Mechanism & equity / presence stress test |
 |---|---|---|
-| `E1` | `notes_only`, `longitudinal`, `longitudinal_no_pros` | **SES-confounded note/access collider (clinical modifier):** Explicit note-documented SES barriers (`insurance_tier`, `transport_barrier`, `financial_distress`, `outside_fragmented_care`, `ses_barrier_score`) confound $T$ and $Y_0$ with nonlinear shapes and interactions with clinical burden/labs, while the true modifier is purely clinical (CrCl / frailty / LDH / albumin) — testing whether models adjust for SES confounding without hallucinating spurious SES-driven CATE disparities or collider bias from visit density. |
-| `E2` | `notes_only`, `longitudinal`, `longitudinal_no_pros` | **SES × clinical heterogeneous treatment effect:** Explicit SES/access barriers interact nonlinearly or via conjunction with clinical disease burden / renal function / frailty to modify $\tau(x)$ (e.g., adherence/toxicity-monitoring sensitivity under high transport or financial barriers), testing true detection of SES-clinical effect modification. |
+| `E1` | `notes_only`, `longitudinal`, `longitudinal_no_pros` | **SES- and cadence-confounded treatment choice (clinical modifier):** Two or three explicit note-documented SES barriers (`insurance_tier`, `transport_barrier`, `financial_distress`, `outside_fragmented_care`, `ses_barrier_score`) confound $T$ and $Y_0$ with nonlinear shapes and interactions with clinical burden/labs. One cadence column (`note_count_180`, `note_burst_14d`, or, on the longitudinal generators, `lab_cadence_ratio`) always enters $T$ and, in 70% of draws, $Y_0$; otherwise it is a treatment-only cause. Cadence is a measured confounder or instrument, not a collider. The true modifier is clinical on the logit scale (CrCl, albumin, hemoglobin, ECOG, frailty count, or LDH ratio, plus CrCl slope or LDH change point on `longitudinal` and `longitudinal_no_pros`); on the scored risk-difference scale, SES and cadence still move the ITE through baseline risk — testing whether models adjust for SES and cadence confounding without inventing SES-driven modification of the link-scale effect. |
+| `E2` | `notes_only`, `longitudinal`, `longitudinal_no_pros` | **SES × clinical heterogeneous treatment effect:** Explicit SES/access barriers interact nonlinearly or via conjunction with clinical disease burden / renal function / frailty to modify $\tau(x)$ (e.g., adherence/toxicity-monitoring sensitivity under high transport or financial barriers), with the same SES and cadence confounding as `E1`, testing true detection of SES-clinical effect modification. |
 | `P1_burst` | `longitudinal`, `longitudinal_no_pros` | **Acute lab/vital burstiness (daily inpatient & ED surges):** Causal nuisance and/or CATE mechanisms driven nonlinearly (hinge, step, band, quadratic, or interaction with clinical state) by `lab_burst_14d`, `lab_cadence_ratio`, and `ed_visits_90` (from daily inpatient `CBC_DIFF`/`BMP`/`vitals` runs and Hawkes ED surges) vs. unconfounded MCAR spacing. |
 | `P2_dropout` | `longitudinal` | **Informative vs. MCAR PRO dropout & sparsity:** Causal nuisance and/or CATE mechanisms involving `pro_dropoff_60d`, `pro_completion_rate`, `has_pro_stream`, `pro_count_180`, `pro_recency_days`, and `pro_burst_14d` interacting with symptom severity (`pro_fatigue`) and SES barriers. |
 | `P2_pro_only` | `pros_only` | **Strictly PRO-stream-identifiable mechanisms:** Uses **only** `PRO_ONLY_FEATURES` (`pro_fatigue`, `pro_pain_mean`, `pro_dyspnea_mean`, `pro_appetite_mean`, `pro_fatigue_slope`, `pro_dropoff_60d`, `pro_burst_14d`, `has_pro_stream`, `pro_count_180`, `pro_recency_days` — never `pro_completion_rate` or unobserved outpatient denominators) with nonlinear/interacting nuisance and modifier equations, including 0-PRO patients. |
-| `P3_cross` | `notes_only`, `longitudinal`, `longitudinal_no_pros` | **Cross-modal cadence / temporal clustering:** On `longitudinal` and `longitudinal_no_pros`, driven by `cross_modal_burst_7d` (computed strictly over `{labs, vitals, encounters, notes}`, excluding PROs so `P3_cross` stays invariant across `longitudinal` and `longitudinal_no_pros`), `note_burst_14d`, and `note_count_180` interacting with clinical state. On `notes_only`, driven by `note_count_180`, `note_burst_14d`, and `ses_barrier_score` under the `Burden → Density/Burst ← Access` collider. |
+| `P3_cross` | `notes_only`, `longitudinal`, `longitudinal_no_pros` | **Cross-modal cadence / temporal clustering:** On `longitudinal` and `longitudinal_no_pros`, driven by `cross_modal_burst_7d` (computed strictly over `{labs, vitals, encounters, notes}`, excluding PROs so `P3_cross` stays invariant across `longitudinal` and `longitudinal_no_pros`), `note_burst_14d`, and `note_count_180` interacting with clinical state. On `notes_only`, driven by `note_count_180`, `note_burst_14d`, and `ses_barrier_score`. |
 
 **Contexts.** Identical disjoint oncology contexts (absent from the Nemotron
 design bank and S0–S12):
@@ -126,7 +126,8 @@ Every patient draws four `N(0, 1)` latent variables:
 * Disease burden `B` (`latent_burden`, `corr(F, B) = 0.30`)
 * Renal reserve `R` (`latent_renal`)
 * Healthcare access / socioeconomic advantage `A` (`latent_access`, mild
-  correlation with `F` and `B`: higher `A` = better access, lower barriers)
+  correlation with `F` and `B`: higher `A` = better access, lower barriers).
+  `A` reaches the data only through the documented SES barriers below.
 
 ### Explicit note-documented SES & access variables (`world.py`)
 
@@ -135,8 +136,12 @@ present or explicitly absent, verified by deterministic QC):
 
 * **`insurance_tier`** (categorical ordered 0–2): `"commercial"` (0, private
   insurance), `"medicare"` (1, standard public coverage), or
-  `"medicaid_uninsured"` (2, Medicaid / uninsured / charity care; driven by
-  `-A` and age).
+  `"medicaid_uninsured"` (2, Medicaid / uninsured / charity care), driven by
+  `-A` and age. With `a = clip((age − 65) / 5, −4, 4)`, a patient is
+  Medicaid/uninsured with probability `expit(−1.45 − 1.10·A − 0.08·a)`, else
+  Medicare with probability `expit(−0.30 + 0.90·a − 0.25·A)`, else commercial.
+  Age is written in every record, so the tier adds no undocumented path to `T`
+  or `Y`.
 * **`transport_barrier`** (binary): documented transportation barriers to clinic
   visits vs. reliable transportation.
 * **`financial_distress`** (binary): documented financial hardship / medication
@@ -149,29 +154,38 @@ present or explicitly absent, verified by deterministic QC):
   equity strata: **`equity_ses_low`** (`ses_barrier_score == 0`) vs.
   **`equity_ses_high`** (`ses_barrier_score >= 2`).
 
-### `Burden → Density/Burst ← Access` collider & MCAR cadence
+### Burden- and SES-driven cadence and MCAR noise
 
-* **Notes-only (`_visit_days_collider`):** Clinic visit count (`1..7` visits over
-  days `−180..−1`, final visit `−10..−1`) and burst clustering in the last 14
-  days (`note_burst_14d`) increase with disease burden `B` **and** with better
-  access `A` (while fragmented care / transport barriers thin earlier visits),
-  plus an independent random MCAR cadence factor so density is neither a pure
-  deterministic proxy for `B` nor purely noise.
+Latent access `A` reaches visit cadence, MNAR documentation, and PRO completion
+only through the documented SES barriers (`ses_barrier_score`, and
+`outside_fragmented_care` for longitudinal outpatient visits). Every primary
+mechanism's $T$ and $Y$ are functions of documented columns only, so cadence
+features are measured confounders, prognostic variables, or treatment-only
+causes, and primary cells carry no collider bias.
+
+* **Notes-only (`_visit_days`):** Clinic visit count (`1..7` visits over
+  days `−180..−1`, final visit `−10..−1`) and burst clustering
+  (`note_burst_14d`) increase with disease burden `B` and decrease with the
+  documented `ses_barrier_score` (patients with two or more barriers also have
+  a shorter visit span), plus an independent random MCAR cadence factor so
+  density is neither a pure deterministic proxy for `B` nor purely noise.
 * **SES-coupled MNAR documentation:** Partially documented history (`pack_years`,
   `drinks_per_week`, `weight_loss_pct`) depends on both the true clinical value
-  and `A` (higher access raises routine history capture).
+  and `ses_barrier_score` (each barrier lowers routine history capture).
 * **Longitudinal streams (`streams.py`):**
   * **Outpatient visits:** Inhomogeneous Poisson process modulated by burden `B`,
-    access `A`, and independent MCAR rate variation.
+    `ses_barrier_score`, `outside_fragmented_care`, and independent MCAR rate
+    variation.
   * **Daily inpatient bursts:** ED visits follow a burden-driven self-exciting
     Hawkes process; admissions lasting `3–7` days emit **daily** `CBC_DIFF`,
     `BMP`, and `vitals` (plus admission/discharge encounters), generating
     authentic high-density bursts (`lab_burst_14d`, `lab_cadence_ratio`,
     `cross_modal_burst_7d`).
   * **Informative & MCAR PRO dropout:** Outpatient PRO-CTCAE capture plus
-    biweekly portal check-ins depend on burden `B`, frailty `F`, access `A`,
-    and independent MCAR dropout — intentionally leaving a subset of patients
-    with **zero PROs** (`has_pro_stream = 0`), others with recent drop-off
+    biweekly portal check-ins depend on burden `B`, frailty `F`, symptom
+    fatigue, `ses_barrier_score`, and independent MCAR dropout — intentionally
+    leaving a subset of patients with **zero PROs** (`has_pro_stream = 0`),
+    others with recent drop-off
     (`pro_dropoff_60d`), and others with dense symptom bursts (`pro_burst_14d`).
   * **Observed presence & PRO-only summaries:**
     * `PRESENCE_FEATURES`: `lab_burst_14d`, `lab_cadence_ratio`,
@@ -181,6 +195,22 @@ present or explicitly absent, verified by deterministic QC):
     * `PRO_ONLY_FEATURES`: `pro_fatigue`, `pro_pain_mean`, `pro_dyspnea_mean`,
       `pro_appetite_mean`, `pro_fatigue_slope`, `pro_dropoff_60d`,
       `pro_burst_14d`, `has_pro_stream`, `pro_count_180`, `pro_recency_days`.
+* **Note cadence (both generators):** `note_count_180` and `note_burst_14d`
+  count every note the corpus delivers: the clinical notes (one per visit for
+  `notes_only`; the consult, a subset of later visits, and the final visit for
+  `longitudinal`) **and** the pathology and imaging reports. Report days are
+  sampled with the world (`report_note_days`: pathology 5–21 days before the
+  first clinical note; imaging between the pathology report and the first
+  clinical note, or 2–14 days before it without a pathology report), before any
+  note is planned, and the plans use those days. `note_count_180` is the number
+  of notes dated on days `−180..−1`. Every `*_burst_14d` and `*_burst_7d`
+  feature is the largest number of events whose days lie within 14 (or 7) days
+  of each other: the maximum over all windows `[d, d + 14]` (`max_window_count`),
+  not a count over the last 14 days. `cross_modal_burst_7d` uses each stream's
+  distinct event days (labs, vitals, encounters, and notes including reports).
+  Rendering keeps or drops whole patients: a patient is exported only when every
+  planned note passed QC, and export refuses a kept patient whose planned note
+  days differ from the days the features count.
 
 ## 4. Nonlinear & interacting mechanisms (`mechanisms.py`)
 
@@ -202,6 +232,24 @@ draw JSON.
   `band`, `interact` (presence/SES × clinical product), and `conjunction`
   (binary gate × clinical/presence threshold) modifier forms so heterogeneous
   treatment effects span non-monotone, saturating, and cross-feature surfaces.
+* **Robust modifier scaling:** Continuous modifier forms read count and day
+  sources (`LOG1P_MODIFIER_SOURCES`) on the `log1p` scale and the log-scaled
+  labs and `lab_cadence_ratio` on the `log` scale, winsorize the transformed
+  source (and an `interact` form its product) at the corpus 5th and 95th
+  percentiles (`MODIFIER_WINSOR_PERCENTILES`), and map the winsorized range onto
+  `[0, 1]`; the constants are stored in the draw JSON. A few patients in a heavy
+  tail therefore cannot dominate the ITE.
+* **Effect-scale cap:** The effect solver searches link-scale effect scales up
+  to `MAX_EFFECT_SCALE = 6`, so with modifiers in `[0, 1]` and effect ratios at
+  most 1, `|τ| ≤ 12` on the logit scale.
+* **Presence and SES roles:** Each presence class forces one class-specific
+  column into the nuisance equations. `P1_burst` and `P2_dropout` make it a
+  confounder, prognostic-only, or treatment-only (instrument) column with
+  probabilities 55/25/20%; `P2_pro_only` and `P3_cross` put it in $T$ always and
+  in $Y_0$ in 75% of draws. `E1` and `E2` force two or three SES columns into
+  both $T$ and $Y_0$, and one cadence column into $T$ always and $Y_0$ in 70% of
+  draws. A forced treatment column that is not also a forced outcome column
+  never enters the outcome equation.
 * **Regimes:** Benefit, harm, crossover, and null (`τ ≡ 0` with aligned
   confounding giving expected naive ATE bias ≥ 0.04) cycle across shuffled draws.
 * **Secondary cells** (reported separately, never pooled with primary):
@@ -209,7 +257,10 @@ draw JSON.
   inside `draw_schedule` (no separate supplement step is required). `projection.py`
   includes `ses_barrier_score` in `DOCUMENTED_DERIVED` and evaluates the full
   nonlinear/interacting `draw.outcome_linear_predictor(table)` when computing
-  `true_ite_identified`.
+  `true_ite_identified`. Its simulated patients come from the corpus's own
+  sampler (`sample_world` with dated visits and reports for `notes_only`,
+  `sample_longitudinal` otherwise, in chunks of 5,000), so documented
+  note-cadence features have the corpus distribution.
 
 ## 5. Notes, prompts, and deterministic QC (`scaffold.py`, `prompts.py`, `qc.py`)
 
@@ -223,7 +274,9 @@ draw JSON.
   scores, or calendar dates).
 * `qc.py` verifies every SES fact (present or negated) and runs contradiction
   checks across all notes so a note without an SES fact cannot deny a present
-  barrier. `present_patterns` strictly exclude negated phrasing (e.g., `"no
+  barrier, and a note without the insurance fact cannot name an insurance tier
+  other than the patient's (any `INSURANCE_PATTERNS` pattern of another tier).
+  `present_patterns` strictly exclude negated phrasing (e.g., `"no
   financial distress"` never triggers an affirmed match).
 
 ## 6. Export, zero-cost partial-stream derivation, and sealing (`export.py`, `cli.py`)
@@ -250,10 +303,53 @@ ORACLE/{arm}/{generator}/{corpus}/oracle/world.parquet
   generator-coded seeds (`GENERATOR_CODES`: `notes_only=1`, `longitudinal=2`,
   `longitudinal_no_pros=3`, `pros_only=4`).
 
+### Program draws (`program_schema.py`, `program_draws.py`)
+
+A second draw source, `program`, reuses finished corpora (no rendering, no LLM
+cost) with mechanisms written as `kind: "table"`, `cell: "primary"` causal
+programs (`causal_programs`, the one first-party package `heldout_bench` may
+import).
+
+* `python -m heldout_bench.cli schema [--generator G] [--json|--markdown]` lists
+  the columns such a program may read: per generator, the values every
+  patient's record documents (clinical facts, labs, comorbidities and deficits,
+  documented SES items and `ses_barrier_score`, deterministic derived values,
+  note cadence, and for the stream generators the longitudinal, presence, and
+  PRO summaries; `pros_only` has only the PRO summaries), plus each context's
+  disease features as `{context}.{feature}` for the generators with notes.
+  Latent factors, partially documented history, and documentation flags are
+  never listed. Strings are encoded (insurance tier 0/1/2, ordered disease
+  categories as level codes, two-level categories as 0/1, other categories as
+  level codes read with `col(name, level)`).
+* `python -m heldout_bench.cli add-draws --arm ARM --specs DIR --prefix PREFIX
+  [--draws-per-spec K] [--generators LIST] [--input-root R] [--oracle-root O]
+  [--plugins DIR]` adds `K` draws (default 2) named
+  `{PREFIX}{program_sha256[:12]}_d{k:02d}` to every finished corpus whose
+  generator and context document a spec's `requires`. Each draw runs
+  `causal_programs.simulate_on_table` over all of the corpus's patients with
+  only the documented columns observed, writes context-row labels, appends
+  context cohorts (the corpus's query rows; disjoint pool blocks per context
+  size, each with both arms) to `episodes.json` with `"draw_source": "program"`,
+  keeping a cohort only when each arm of its context has at least two patients
+  and both outcome values (a draw with no usable cohort is counted as
+  degenerate and not written), and writes the oracle (`true_ite_identified` equals `true_ite`; every row in
+  overlap) and metadata (`mechanism` and `draw_source` `"program"`, `cell`,
+  `program_sha256`, the spec's `meta.tag`; never the spec) under the arm's
+  oracle directory, the sealed root for test arms. Seeds combine the arm's
+  entropy (the sealed test entropy for test arms), the generator, the corpus,
+  the prefix, the program hash, and the draw index (`program_labels`,
+  `program_context` purposes). Existing draws are skipped, so reruns are no-ops,
+  and the arm manifest is rewritten when an input file changed. Specs that fail
+  validation against the documented columns, non-primary table specs, test arms
+  without the sealed root, and arms without rendered corpora are refused; output
+  is counts and hashes only.
+
 ## 7. Metrics & pre-registration
 
 Scoring uses `oci/evaluation/cate_metrics.py` via `python -m oci.evaluation.sealed`
-(equal cohort weights, two-stage cluster bootstrap over corpus then draw).
+(equal cohort weights, two-stage cluster bootstrap over patient world then draw:
+a `longitudinal` corpus and the `longitudinal_no_pros` and `pros_only` corpora
+derived from it, which name it in `corpus.json` `derived_from`, form one cluster).
 Single-run sealed protocol, primary endpoints (`P1`, `P2`, `P4`), mechanism-family
 subgroups, generator slices, SES-barrier equity strata (`equity_ses_low`,
 `equity_ses_high`), and post-unseal ceilings are fixed in

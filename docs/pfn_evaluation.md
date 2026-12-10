@@ -13,7 +13,9 @@ are generated. The generator's design is specified in
 |---|---|---|---|
 | Development | Suites 1–4, Eval 1 and 2, the S0 development seeds | continuity with earlier experiments | everyone; reported as development results |
 | Validation | `heldout_2026-12-09` `validation` arm (all four generators) | baseline tuning, validation diagnostics | everyone |
-| Sealed test | `heldout_2026-12-09` `test_iid` and `test_shift` arms | scored once in `sealed_2026-12-09`; metrics only at `unseal` | nobody until `unseal` |
+| Round val | a prior round's val split: tabular cohorts of its accepted programs and its program draws on the `validation` arm ([prior rounds](prior_rounds.md)) | tuning and diagnostics within the round | everyone |
+| Round test | the round's test split: tabular cohorts and program draws on `test_iid` | scored once per round (`prior_round_NN_test`); metrics only at `unseal --round N` | nobody until that unseal |
+| Reserve | reserve programs (tabular cohorts and program draws on `test_shift`) plus the designed draws of `test_iid` and `test_shift` | scored every round (`prior_reserve_round_NN`) | nobody until the user asks to unseal it |
 
 `benchmarks/pfn_tiers.json` gives every generator and purpose its own seed
 range (`oci/evaluation/tiers.py`): training streams use even episode seeds,
@@ -43,20 +45,26 @@ rows) and aggregates cohorts with equal weights:
 
 Two reference rows accompany every table: a zero prediction and the oracle
 constant ATE. Confidence intervals come from a two-stage cluster bootstrap
-with 10,000 replicates (`--n-boot`): corpora with replacement, then
-data-generating draws with replacement within each drawn corpus. A draw's
-cohorts (its context sizes, which share the corpus's query patients and the
-draw's true effects) are resampled together, and each replicate is the
-equal-weight mean of the cohorts drawn (for `pooled_het_skill`, the pooled
-ratio over them). Paired method differences are bootstrapped the same way and
-carry two-sided bootstrap p-values, the smallest of which is `2 / (n_boot + 1)`.
-The primary endpoints, Holm-adjusted within each arm, are:
+with 10,000 replicates (`--n-boot`): patient worlds with replacement, then
+data-generating draws with replacement within each drawn world. A world is a
+`notes_only` corpus, or a `longitudinal` corpus together with the
+`longitudinal_no_pros` and `pros_only` corpora derived from it, which reuse its
+patients and query rows (the reader takes the parent from each corpus's
+`corpus.json` `derived_from`; `CohortSpec.cluster_key`, recorded as each
+record's `corpus_id`). A draw's cohorts (its context sizes, which share the
+corpus's query patients and the draw's true effects) are resampled together,
+and each replicate is the equal-weight mean of the cohorts drawn (for
+`pooled_het_skill`, the pooled ratio over them). Paired method differences are
+bootstrapped the same way and carry two-sided bootstrap p-values, the smallest
+of which is `2 / (n_boot + 1)`. Every pooled interval and p-value, the
+generator slices included, uses these clusters. The primary endpoints,
+Holm-adjusted within each arm, are:
 
 * **P1**: the `pooled_het_skill` of each foundation model (`SparseTabularCausalPFN_2026-12-09`, `MultimodalTabularPFN_2026-12-09`), tested against 0;
 * **P2**: each foundation model's paired CATE RMSE minus the methods file's `primary_comparator` (`causal_forest_explicit`);
 * **P4**: each foundation model's paired CATE RMSE minus `reference:zero`.
 
-In addition to overall arm, generator (`notes_only`, `longitudinal`, `longitudinal_no_pros`, `pros_only`), and context-size (`100..5000`) breakdowns, reports tabulate mechanism-family subgroups (`V`, `S`, `L`, `E1`, `E2`, `P1_burst`, `P2_dropout`, `P3_cross`) and query-row SES-barrier equity strata (`equity_ses_low`: `ses_barrier_score == 0`, `equity_ses_high`: `ses_barrier_score >= 2`, reporting `cate_rmse`, `ate_bias`, `ate_abs`, `pred_mean`, and null `false_het_sd`).
+In addition to overall arm, generator (`notes_only`, `longitudinal`, `longitudinal_no_pros`, `pros_only`), and context-size (`100..5000`) breakdowns, reports tabulate mechanism-family subgroups (`V`, `S`, `L`, `E1`, `E2`, `P1_burst`, `P2_dropout`, `P3_cross`) and query-row SES-barrier equity strata (`equity_ses_low`: `ses_barrier_score == 0`, `equity_ses_high`: `ses_barrier_score >= 2`, reporting `cate_rmse`, `ate_bias`, `ate_abs`, `pred_mean`, and `false_het_sd`). A stratum record's `null_draw` says whether the whole cohort's true ITE is null, and its `false_het_sd` is reported only on null draws (a draw whose effect is merely constant within the stratum reports none). The strata come from `ses_barrier_score` in each corpus's `oracle/world.parquet`, which every corpus of the four generators must have: a missing table, column, or value is an error rather than a dropped stratum, and the table's SHA-256 enters the recorded oracle hashes.
 
 The primary endpoints and the main tables (per arm, per arm and generator, and
 per arm, generator, and context size) use the true ITE on primary cells only
@@ -84,8 +92,8 @@ with its own featurizer and settings file:
 
 | Suite | Featurizer | Settings | Baselines |
 |---|---|---|---|
-| `baselines` | `oci.evaluation.sealed_featurizers:text_stream` (`text_stream_v2`): TF-IDF SVD of the notes (safe on empty text in `pros_only`), the most recent value of every `words number` pair, the 220-d structured stream summary, and the 64-d presence/burstiness vector | `benchmarks/baseline_hparams.json` | all, under their own names |
-| `baselines_explicit` | `oci.evaluation.sealed_fm_methods:explicit_multimodal`: the explicit multimodal matrices (`multimodal_presence_2026-12-09`) that `SparseTabularCausalPFN` conditions on (same backbone, preset, presence/burstiness block, note cadence, and per-patient encodings) | `benchmarks/baseline_hparams_explicit.json` | arm means, the gradient-boosting learners, and the causal forest, named with `_explicit` |
+| `baselines_text_stream` | `oci.evaluation.sealed_featurizers:text_stream` (`text_stream_v2`): TF-IDF SVD of the notes (left out only when no context note has a token, as on the empty text of `pros_only`; any other vectorizer failure is an error), the most recent value of every `words number` pair, the 220-d structured stream summary, and the 64-d presence/burstiness vector | `benchmarks/baseline_hparams.json` | all nine, under their own names |
+| `baselines_explicit_multimodal` | `oci.evaluation.sealed_fm_methods:explicit_multimodal`: the explicit multimodal matrices (`multimodal_presence_2026-12-09`) that `SparseTabularCausalPFN` conditions on (same backbone, preset, presence/burstiness block, note cadence, and per-patient encodings) | `benchmarks/baseline_hparams_explicit.json` | arm means, the gradient-boosting T-, R-, and DR-learners, and the causal forest (the `explicit_multimodal` suite of `benchmarks/baseline_tuning_v2.json`), named with `_explicit` |
 
 The elastic-net learners run only on the text-stream features; on the explicit
 multimodal matrices (hundreds of columns) their nuisance cross-validation would
@@ -97,11 +105,16 @@ rows. With `--jobs` above 1 a suite's cohorts are featurized in the main process
 in cohort order (so `ExplicitMultimodalFeaturizer`, which needs a GPU, encodes
 each corpus once) and fitted in worker processes.
 
-Settings may change only on the validation tier. They were chosen by
-`scripts/tune_cate_baselines.py run` from the grid declared in advance in
-`benchmarks/baseline_tuning_v2.json` (an earlier one-suite grid,
-`benchmarks/baseline_tuning_v1.json`, chose the settings the v2 grid starts
-from):
+Settings may change only on the validation tier. Each settings file has a
+`status`: `scripts/tune_cate_baselines.py run` writes `"status":
+"validation_tuned"` into the files it selects from the grid declared in advance
+in `benchmarks/baseline_tuning_v2.json`, and the sealed test tier refuses any
+other status. The bundled files are `"status": "interim_untuned"`: the
+text-stream settings were selected on the earlier `heldout_v1` validation arm
+by the one-suite grid `benchmarks/baseline_tuning_v1.json` (archived; its
+methods file is gone, so `run` refuses it), and the explicit file uses the same
+settings for its five baselines. Tuning on the `heldout_2026-12-09` validation
+arm replaces both. The v2 grid:
 
 * tuning cohorts: in each validation corpus, the 3 of the 12 scheduled draws
   with the smallest salted SHA-256, at every context size (a quarter of the
@@ -211,8 +224,8 @@ in a methods file (schema `oci_sealed_methods_v1`; `oci/evaluation/sealed_method
 
 The foundation models run through two factories in
 `oci/evaluation/sealed_fm_methods.py`. `benchmarks/sealed_methods_2026-12-09.json`
-lists the single-run sealed methods: both baseline suites (`baselines` and
-`baselines_explicit`), `SparseTabularCausalPFN_2026-12-09` (final checkpoint),
+lists the single-run sealed methods: both baseline suites (`baselines_text_stream`
+and `baselines_explicit_multimodal`), `SparseTabularCausalPFN_2026-12-09` (final checkpoint),
 and `MultimodalTabularPFN_2026-12-09` (final checkpoint).
 
 | Factory | Method | Features |
@@ -258,11 +271,49 @@ the oracle. On the test tier the console and logs show counts and hashes only
 (a float in any message is an error); metrics are written to
 `$OCI_HELDOUT_ORACLE_ROOT/sealed_results/sealed_2026-12-09.json`, and the ledger
 `benchmarks/sealed_ledger.jsonl` records the checkpoint, manifest, tier
-registry, pre-registration, baseline-settings, and evaluation-code hashes with
-the git state and prediction digest. `sealed_2026-12-09` is sealed once;
-`unseal` verifies its ledger hashes and writes the full report covering primary
-endpoints (Holm-adjusted `P1`/`P2`/`P4`), generator slices, mechanism-family
-subgroups, secondary cells, and SES-barrier equity strata.
+registry, pre-registration (path and SHA-256), Part B, freeze-record,
+baseline-settings, and evaluation-code hashes and `n_boot` with the git state
+and prediction digest; the results file records `n_boot` and the SHA-256 of
+every oracle file read (draw tables, metadata, and `world.parquet`).
+`sealed_2026-12-09` is sealed once. The prior rounds supersede its test tier for model
+development: the designed `test_iid` and `test_shift` draws are scored only inside the rounds'
+reserve ([pre-registration deviation log](design_notes/pfn_sealed_preregistration_2026-12-09.md)).
+
+Before a test-tier seal scores anything it checks the protocol: a clean,
+committed working tree, a committed `--preregistration`, `--n-boot` equal to
+the pre-registered 10,000, and the pre-registration's Part B. Part B holds one
+fenced `json` block (schema `oci_preregistration_part_b_v1`,
+`oci.evaluation.sealed.parse_part_b`) with three maps from a name to a SHA-256:
+
+| Map | Keys | Checked against |
+|---|---|---|
+| `checkpoint_sha256` | each scored foundation model's methods-file name | the `checkpoint_sha256` of the method identity (the same set of methods) |
+| `file_sha256` | repository-relative paths: both baseline-settings files and `heldout_bench/FREEZE.json` (others may be added) | the files' SHA-256s; every settings file the methods file references must be listed and carry `"status": "validation_tuned"`, and every scored test arm's manifest must carry `heldout_bench/FREEZE.json` as its `freeze` record |
+| `arm_manifest_sha256` | export arms (`validation`) | `ARM/manifest.json` under the export root |
+
+The seal refuses while any value is `pending` or disagrees. `unseal` (options
+`--preregistration`, default the path the ledger entry records, and `--n-boot`,
+default the recorded value) refuses when the pre-registration no longer hashes
+to the ledger's `preregistration_sha256`, when the results file no longer
+matches its ledger hash, or when `--n-boot` differs from the recorded value;
+otherwise it writes the full report covering primary endpoints (Holm-adjusted
+`P1`/`P2`/`P4`), generator slices, mechanism-family subgroups, secondary cells,
+and SES-barrier equity strata.
+
+### Program draws and round runs
+
+The prior rounds add program-mechanism draws to the `heldout_2026-12-09` arms
+(`python -m heldout_bench.cli add-draws`, `"draw_source": "program"`, named
+`{prefix}{program_sha256[:12]}_d{k:02d}`). `HeldoutInputReader` leaves them out unless a caller
+names their prefix (`include_prefixes`), so the single-run evaluation and baseline tuning read
+the designed draws only. A program cohort is kept only when each arm of its context has at least
+two patients and both outcome values. The sealed evaluator takes its run kinds from a registry:
+`oci.rounds` registers `prior_round_NN_test` (tier `round_test`) and `prior_reserve_round_NN`
+(tier `round_reserve`), each with its own reader (the heldout reader with a prefix filter, or
+`TabularCohortReader` for tabular program cohorts), truth loader, and pre-registration check
+(Part B schema `oci_prior_round_part_b_v1`). Both foundation-model factories pass the
+missingness masks of the context and query rows to the model. The protocol is
+[docs/design_notes/prior_rounds_protocol.md](design_notes/prior_rounds_protocol.md).
 
 ### Oracle-covariate ceilings
 

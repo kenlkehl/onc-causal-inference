@@ -49,6 +49,11 @@ from oci.tabular_pfn.preprocessing import TabularPreprocessor
 from oci.tabular_pfn.training import load_tabular_run
 
 
+
+def _small_p_fixes(model) -> bool:
+    """Whether a tabular model (or Stage-3 tabular head) expects small-P preprocessing."""
+    return bool(getattr(getattr(model, "cfg", None), "small_p_fixes", False))
+
 def _resolve_path(raw: str | Path) -> Path:
     p = Path(raw)
     if p.exists():
@@ -68,12 +73,13 @@ def _feature_sig(cfg: ExplicitFeatureConfig) -> tuple[Any, ...]:
         int(cfg.lex_tfidf_dim),
         round(float(cfg.lex_tfidf_max_corr), 4),
         int(cfg.lex_tfidf_cand_vocab),
-        bool(getattr(cfg, "include_note_cadence", False)),
+        bool(cfg.include_presence_features),
+        bool(cfg.note_timeline_day_from_index),
     )
 
 
 def _sig_tag(sig: tuple[Any, ...]) -> str:
-    sk, nk, tau, ld, td, tcorr, _, inc_cad = sig
+    sk, nk, tau, ld, td, tcorr, _, inc_cad, rel_days = sig
     parts: list[str] = []
     if sk > 0:
         parts.append(f"s{sk}")
@@ -83,7 +89,7 @@ def _sig_tag(sig: tuple[Any, ...]) -> str:
         parts.append(f"lex{ld}")
     if td > 0:
         parts.append(f"tfidf{td}(r{tcorr:.2f})")
-    parts.append("meta26" if inc_cad else "meta16")
+    parts.append(("meta26" if inc_cad else "meta16") + ("(rel)" if rel_days else ""))
     return "+".join(parts)
 
 
@@ -459,8 +465,12 @@ def main() -> None:
     # =========================================================================
     texts = ds["clinical_text"].astype(str).tolist()
     rows: list[dict[str, Any]] = []
-    tl_meta_16 = np.zeros((n_patients, 16), dtype=np.float32)
-    tl_meta_26 = np.zeros((n_patients, 26), dtype=np.float32)
+    # Note-meta blocks keyed by (26-d with cadence, timeline reads day_from_index)
+    tl_meta = {
+        (inc_cad, rel): np.zeros((n_patients, 26 if inc_cad else 16), dtype=np.float32)
+        for inc_cad in (False, True)
+        for rel in (False, True)
+    }
     lex_list: list[list[float]] = []
     note_ngrams: list[Any] = []
     for i, txt in enumerate(texts):
@@ -471,8 +481,11 @@ def main() -> None:
             for idx, p in enumerate(parts)
         ]
         rows.append({"notes": notes})
-        tl_meta_16[i] = extract_note_timeline_features(notes)
-        tl_meta_26[i] = extract_note_timeline_and_cadence_features(notes)
+        for rel in (False, True):
+            tl_meta[(False, rel)][i] = extract_note_timeline_features(notes, use_day_from_index=rel)
+            tl_meta[(True, rel)][i] = extract_note_timeline_and_cadence_features(
+                notes, use_day_from_index=rel
+            )
         if need_lex_svd:
             lex_list.append(note_lexical_vector(notes))
         if need_tfidf:
@@ -603,10 +616,6 @@ def main() -> None:
         ctx_idx = np.flatnonzero(tr_m)
         q_idx = np.flatnonzero(val_m)
 
-        tl_c_16 = torch.from_numpy(tl_meta_16[ctx_idx]).to(device)
-        tl_q_16 = torch.from_numpy(tl_meta_16[q_idx]).to(device)
-        tl_c_26 = torch.from_numpy(tl_meta_26[ctx_idx]).to(device)
-        tl_q_26 = torch.from_numpy(tl_meta_26[q_idx]).to(device)
 
         sent_fold_cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         num_fold_cache: dict[tuple[int, float], tuple[torch.Tensor, torch.Tensor, list[str]]] = {}
@@ -616,7 +625,7 @@ def main() -> None:
         ] = {}
 
         for sig in unique_sigs:
-            sk, nk, tau, ld, td, tcorr, tvocab, inc_cad = sig
+            sk, nk, tau, ld, td, tcorr, tvocab, inc_cad, rel_days = sig
             c_parts: list[torch.Tensor] = []
             q_parts: list[torch.Tensor] = []
             names: list[str] = []
@@ -690,8 +699,9 @@ def main() -> None:
                 if f == fold_ids[0]:
                     names.extend(tf_names)
 
-            tl_c_use = tl_c_26 if inc_cad else tl_c_16
-            tl_q_use = tl_q_26 if inc_cad else tl_q_16
+            tl_block = tl_meta[(inc_cad, rel_days)]
+            tl_c_use = torch.from_numpy(tl_block[ctx_idx]).to(device)
+            tl_q_use = torch.from_numpy(tl_block[q_idx]).to(device)
             c_parts.append(tl_c_use)
             q_parts.append(tl_q_use)
             if f == fold_ids[0]:
@@ -811,7 +821,15 @@ def main() -> None:
             ("stage2_wide", "extraction/extracted_features.csv"),
             ("stage2_filtered", "feature_selection/filtered_features.csv"),
         ):
-            fold_s2 = []
+            heads_to_eval = [
+                (f"{entry['tag']} [tab-head]", entry["model"].tabular_head)
+                for entry in loaded_models
+            ]
+            if tab_base is not None:
+                heads_to_eval.append((tab_label, tab_base))
+            # One preprocessing per small-P setting (TabularPreprocessor.for_model_config).
+            small_p_flags = sorted({_small_p_fixes(head) for _, head in heads_to_eval}) or [False]
+            fold_s2: dict[bool, list] = {flag: [] for flag in small_p_flags}
             p_counts = []
             for f in fold_ids:
                 csv_path = stage2_dir / f"outer_{f:03d}" / csv_rel
@@ -837,12 +855,14 @@ def main() -> None:
                 va_tbl = pa.Table.from_pandas(
                     feat_df.loc[val_m, feat_cols], preserve_index=False
                 )
-                pre = TabularPreprocessor()
-                X_tr, M_tr = pre.fit_transform(tr_tbl, feat_cols)
-                X_va, M_va = pre.transform(va_tbl)
-                p_counts.append(X_tr.shape[1])
-                fold_s2.append((val_m, tr_m, X_tr, M_tr, X_va, M_va))
-            if not fold_s2:
+                for flag in small_p_flags:
+                    pre = TabularPreprocessor(keep_presence_only_columns=flag, drop_reference_level=flag)
+                    X_tr, M_tr = pre.fit_transform(tr_tbl, feat_cols)
+                    X_va, M_va = pre.transform(va_tbl)
+                    if flag == small_p_flags[0]:
+                        p_counts.append(X_tr.shape[1])
+                    fold_s2[flag].append((val_m, tr_m, X_tr, M_tr, X_va, M_va))
+            if not p_counts:
                 continue
             print(
                 f"\n=== PART B: STAGE-2 EXTRACTED CATALOG: {variant} "
@@ -850,12 +870,6 @@ def main() -> None:
                 flush=True,
             )
             var_res: dict[str, Any] = {"mean_p": float(np.mean(p_counts)), "methods": {}}
-            heads_to_eval = [
-                (f"{entry['tag']} [tab-head]", entry["model"].tabular_head)
-                for entry in loaded_models
-            ]
-            if tab_base is not None:
-                heads_to_eval.append((tab_label, tab_base))
             with torch.inference_mode():
                 for label, head in heads_to_eval:
                     pc = np.empty(n_patients, dtype=np.float64)
@@ -863,7 +877,7 @@ def main() -> None:
                     p0_a = np.empty(n_patients, dtype=np.float64)
                     p1_a = np.empty(n_patients, dtype=np.float64)
                     ts = time.perf_counter()
-                    for val_m, tr_m, X_tr, M_tr, X_va, M_va in fold_s2:
+                    for val_m, tr_m, X_tr, M_tr, X_va, M_va in fold_s2[_small_p_fixes(head)]:
                         ol, pl, sc, _ = head(
                             torch.from_numpy(X_tr).to(device),
                             torch.from_numpy(t_all[tr_m]).to(device),

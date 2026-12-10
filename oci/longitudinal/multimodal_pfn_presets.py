@@ -19,6 +19,17 @@
   logged as diagnostics only and the final ``checkpoint.pt`` (step 1,500) is evaluated
   directly, matching ``SparseTabularCausalPFN_2026-12-09``.
 
+``MultimodalTabularPFN_programs_round01`` is the round-1 recipe of the rolling prior
+rounds: the ``MultimodalTabularPFN_2026-12-09`` settings, initialized from the final
+checkpoint of ``SparseTabularCausalPFN_programs_round01``
+(``artifacts/prior_rounds/round_01/``), with tabular replay drawn from the frozen round-1
+prior library (``benchmarks/prior_rounds/library/round_01.json``) and half of the Stream-B
+episodes taking their treatment and outcome from library programs bound to the episode's
+stream-identifiable features (``stream_b_library_prob=0.5``). Each later round adds a
+``MultimodalTabularPFN_programs_roundNN`` preset the same way (its tabular run directory,
+its library, and, for a warm-started round, nothing else: ``--init-from`` is a launch
+flag, not a preset setting); ``scripts/train_programs_round.sh`` uses it when present.
+
 A preset holds ``train`` argument values keyed by their ``argparse`` names.
 Paths are relative to the repository root. Machine settings (``device``,
 ``num_workers``, ``max_inflight``) and ``run_dir`` are not part of a preset.
@@ -39,6 +50,7 @@ PATH_KEYS = (
     "structured_init_dir",
     "paraphrase_bank",
     "v23_cache_dir",
+    "prior_library",
 )
 
 _BASE_MULTIMODAL = {
@@ -147,6 +159,23 @@ PRESETS: dict[str, dict] = {
             "eval_every": 100,
             "select_best_checkpoint": True,
         },
+    },
+}
+
+
+PRESETS["MultimodalTabularPFN_programs_round01"] = {
+    "description": (
+        "Round-1 program-prior MultimodalTabularPFN: the MultimodalTabularPFN_2026-12-09 recipe "
+        "initialized from SparseTabularCausalPFN_programs_round01 (final checkpoint), with tabular "
+        "replay from the frozen round-1 prior library and half of the Stream-B episodes driven by "
+        "library programs."
+    ),
+    "train": {
+        **_BASE_MULTIMODAL,
+        "tabular_init_dir": "artifacts/prior_rounds/round_01/SparseTabularCausalPFN_programs_round01",
+        "tabular_init_checkpoint": "final",
+        "prior_library": "benchmarks/prior_rounds/library/round_01.json",
+        "stream_b_library_prob": 0.5,
     },
 }
 

@@ -73,6 +73,11 @@ _LABEL_COLUMNS = ("treatment_indicator", "outcome_indicator")
 DEFAULT_SUITE_BASELINES = ("arm_mean", "aipw_constant_enet", "r_learner_hgb", "causal_forest")
 
 
+
+def _small_p_fixes(model) -> bool:
+    """Whether a tabular model (or Stage-3 tabular head) expects small-P preprocessing."""
+    return bool(getattr(getattr(model, "cfg", None), "small_p_fixes", False))
+
 def strip_model_rows(rows: list[dict], *, labels: bool) -> list[dict]:
     """Rows without oracle columns (and, for query rows, without treatment/outcome)."""
 
@@ -305,7 +310,9 @@ def run_stage2_suite(
         tp = ds["true_treatment_prob"].to_numpy(dtype=np.float64)[row_ids]
 
         # Precompute fold-wise preprocessed matrices once for all models
-        fold_data = []
+        # One preprocessing per small-P setting (TabularPreprocessor.for_model_config).
+        small_p_flags = sorted({_small_p_fixes(m) for _, m in tabular_models}) or [False]
+        fold_data: dict[bool, list] = {flag: [] for flag in small_p_flags}
         for f in sorted(np.unique(folds)):
             csv_path = stage2_dir / f"outer_{f:03d}" / "extraction" / "extracted_features.csv"
             feat_df = pd.read_csv(csv_path, low_memory=False)
@@ -317,10 +324,11 @@ def run_stage2_suite(
             tr_m = ~val_m
             tr_tbl = pa.Table.from_pandas(feat_df.loc[tr_m, feat_cols], preserve_index=False)
             va_tbl = pa.Table.from_pandas(feat_df.loc[val_m, feat_cols], preserve_index=False)
-            pre = TabularPreprocessor()
-            X_tr, M_tr = pre.fit_transform(tr_tbl, feat_cols)
-            X_va, M_va = pre.transform(va_tbl)
-            fold_data.append((val_m, tr_m, X_tr, M_tr, X_va, M_va, list(pre.feature_names)))
+            for flag in small_p_flags:
+                pre = TabularPreprocessor(keep_presence_only_columns=flag, drop_reference_level=flag)
+                X_tr, M_tr = pre.fit_transform(tr_tbl, feat_cols)
+                X_va, M_va = pre.transform(va_tbl)
+                fold_data[flag].append((val_m, tr_m, X_tr, M_tr, X_va, M_va, list(pre.feature_names)))
 
         m_s2 = _stage2_metrics(pred_df["estimated_cate"].to_numpy(dtype=np.float64), truth_ite)
         m_s2["prop_rmse"] = float(
@@ -351,7 +359,7 @@ def run_stage2_suite(
             fold_role_cnt: dict[str, int] = {}
             t0 = time.perf_counter()
 
-            for val_m, tr_m, X_tr, M_tr, X_va, M_va, fnames in fold_data:
+            for val_m, tr_m, X_tr, M_tr, X_va, M_va, fnames in fold_data[_small_p_fixes(tab_model)]:
                 mem, scale = tab_model.condition(
                     torch.from_numpy(X_tr).to(device),
                     torch.from_numpy(t_all[tr_m]).to(device),
@@ -740,16 +748,19 @@ def run_complex_tabular_suite(
         processed += 1
         ctx_tbl = tbl.slice(0, n_ctx)
         q_tbl = tbl.slice(n_ctx, n - n_ctx)
+        prepped = {}
+        for flag in sorted({_small_p_fixes(m) for _, m in tabular_models}) or [False]:
+            pre = TabularPreprocessor(keep_presence_only_columns=flag, drop_reference_level=flag)
+            X_ctx, M_ctx = pre.fit_transform(ctx_tbl, feat_cols)
+            X_q, M_q = pre.transform(q_tbl)
+            prepped[flag] = tuple(torch.from_numpy(a).to(device) for a in (X_ctx, M_ctx, X_q, M_q))
+        # Baselines and the progress line use the default (legacy) preprocessing.
         pre = TabularPreprocessor()
-        X_ctx, M_ctx = pre.fit_transform(ctx_tbl, feat_cols)
-        X_q, M_q = pre.transform(q_tbl)
+        X_ctx, _ = pre.fit_transform(ctx_tbl, feat_cols)
+        X_q, _ = pre.transform(q_tbl)
 
         t_ctx = torch.from_numpy(ctx_tbl["treatment_indicator"].to_numpy(zero_copy_only=False).astype(np.float32)).to(device)
         y_ctx = torch.from_numpy(ctx_tbl["outcome_indicator"].to_numpy(zero_copy_only=False).astype(np.float32)).to(device)
-        X_ctx_t = torch.from_numpy(X_ctx).to(device)
-        M_ctx_t = torch.from_numpy(M_ctx).to(device)
-        X_q_t = torch.from_numpy(X_q).to(device)
-        M_q_t = torch.from_numpy(M_q).to(device)
 
         t0_q = q_tbl["true_y0"].to_numpy(zero_copy_only=False).astype(np.float32)
         t1_q = q_tbl["true_y1"].to_numpy(zero_copy_only=False).astype(np.float32)
@@ -757,6 +768,7 @@ def run_complex_tabular_suite(
 
         grp_rec = by_group.setdefault(group, {lbl: [] for lbl, _ in tabular_models})
         for lbl, model in tabular_models:
+            X_ctx_t, M_ctx_t, X_q_t, M_q_t = prepped[_small_p_fixes(model)]
             p0, p1, ep = _score_tabular_model(
                 model, X_ctx_t, t_ctx, y_ctx, X_q_t, M_ctx_t=M_ctx_t, M_q_t=M_q_t
             )
@@ -961,6 +973,13 @@ def parse_args() -> argparse.Namespace:
         default=REPO / "artifacts/SparseTabularCausalPFN_2026-12-09",
     )
     p.add_argument(
+        "--tabular-checkpoint",
+        choices=("final", "best"),
+        default="final",
+        help="Tabular PFN checkpoint for --tabular-dir and --extra-tabular-dir: checkpoint.pt "
+        "(the default) or best_checkpoint.pt when present (explicit opt-in).",
+    )
+    p.add_argument(
         "--extra-tabular-dir",
         action="append",
         type=Path,
@@ -1062,7 +1081,8 @@ def main() -> None:
     t0 = time.monotonic()
     seen_labels: set[str] = set()
 
-    tab_model, tab_meta = load_tabular_run(args.tabular_dir, dev, prefer_best=True)
+    tab_prefer_best = args.tabular_checkpoint == "best"
+    tab_model, tab_meta = load_tabular_run(args.tabular_dir, dev, prefer_best=tab_prefer_best)
     tab_step = int(tab_meta.get("step", -1))
     tab_title, tab_prefix = infer_tabular_names(args.tabular_dir)
     tab_label = _unique_label(f"{tab_prefix} (s{tab_step})", seen_labels, args.tabular_dir.name)
@@ -1074,7 +1094,7 @@ def main() -> None:
         if not et_dir.is_dir():
             print(f"[warn] Skipping missing extra tabular dir: {et_dir}", flush=True)
             continue
-        et_m, et_meta = load_tabular_run(et_dir, dev, prefer_best=True)
+        et_m, et_meta = load_tabular_run(et_dir, dev, prefer_best=tab_prefer_best)
         et_step = int(et_meta.get("step", -1))
         et_title, et_prefix = infer_tabular_names(et_dir)
         et_label = _unique_label(f"{et_prefix} (s{et_step})", seen_labels, et_dir.name)
@@ -1134,6 +1154,7 @@ def main() -> None:
         "meta": {
             "device": dev,
             "tabular_dir": str(args.tabular_dir),
+            "tabular_checkpoint": args.tabular_checkpoint,
             "tabular_step": tab_step,
             "tabular_name": tab_title,
             "tabular_label": tab_label,

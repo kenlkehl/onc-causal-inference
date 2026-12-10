@@ -8,17 +8,31 @@ writes each arm of the independent benchmark to files with this layout::
     INPUT_ROOT/{arm}/{generator}/{corpus}/context.json        # the clinical question
     INPUT_ROOT/{arm}/{generator}/{corpus}/episodes.json       # query rows and context draws
     INPUT_ROOT/{arm}/{generator}/{corpus}/labels/{dgp}.parquet  # context T/Y only
+    INPUT_ROOT/{arm}/{generator}/{corpus}/corpus.json         # corpus summary (``derived_from``)
 
     ORACLE_ROOT/{arm}/{generator}/{corpus}/oracle/{dgp}.parquet  # true ITE, risks, propensity
     ORACLE_ROOT/{arm}/{generator}/{corpus}/oracle/{dgp}.json     # mechanism metadata
+    ORACLE_ROOT/{arm}/{generator}/{corpus}/oracle/world.parquet  # true patient characteristics
 
 For the validation arm the oracle sits beside the inputs (``ORACLE_ROOT`` is
 ``INPUT_ROOT``). For the sealed test arms it lives under
 ``$OCI_HELDOUT_ORACLE_ROOT``, outside the repository.
 
+The bootstrap cluster of a cohort is its patient world
+(:attr:`CohortSpec.cluster_key`): the corpus itself, or for a corpus derived
+from another one (``longitudinal_no_pros`` and ``pros_only`` reuse the
+``longitudinal`` corpus's world, patients, and query rows; ``corpus.json``
+names it in ``derived_from``) the parent corpus, so that the three generators
+over one world resample together.
+
 :class:`HeldoutInputReader` reads only allow-listed input columns, checks every
 file against the arm manifest, refuses oracle-like columns and query-row
-labels, and records the hash of every file it parses. :func:`load_truths`
+labels, and records the hash of every file it parses. It scores the arms'
+designed (standard) draws by default; program-mechanism draws that
+``heldout_bench add-draws`` adds for the prior rounds
+(:data:`PROGRAM_DRAW_PATTERN`, ``{prefix}{spec[:12]}_dNN``) are read only when
+their name prefix is requested (``include_prefixes``), so a round run scores
+only its own draws and the single-run evaluation never sees them. :func:`load_truths`
 reads oracle files only after the predictions are frozen (it requires the
 frozen run's verified digest) and only after the input reader is closed.
 """
@@ -54,6 +68,20 @@ TIER_ARMS: Mapping[str, tuple[str, ...]] = {
     "validation": ("validation",),
     "test": ("test_iid", "test_shift"),
 }
+#: Generators whose corpora are derived from another corpus's world (copied from
+#: ``heldout_bench.registry.DERIVED_GENERATORS``; ``tests/test_heldout_bench.py``
+#: checks the copy). Their ``corpus.json`` must name the parent in ``derived_from``.
+DERIVED_GENERATORS = ("longitudinal_no_pros", "pros_only")
+#: Generators whose worlds carry the documented SES items, so every corpus of
+#: theirs needs ``oracle/world.parquet`` with ``ses_barrier_score`` (equity strata).
+SES_GENERATORS = ("notes_only", "longitudinal", "longitudinal_no_pros", "pros_only")
+#: Oracle table of true patient characteristics beside each corpus's draws.
+WORLD_FILE = "world.parquet"
+#: Names of program-mechanism draws added by ``heldout_bench add-draws``:
+#: ``{prefix}{program_sha256[:12]}_d{k:02d}`` (prefix ``^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$``,
+#: ``r01_`` for round 1, ``reserve_`` for the reserve). Their ``episodes.json`` entries
+#: also carry ``"draw_source": "program"``.
+PROGRAM_DRAW_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}[0-9a-f]{12}_d\d{2,}$")
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 
@@ -70,6 +98,13 @@ def _check_id(value: str, what: str) -> str:
     if not _SAFE_ID.match(value) or ".." in value:
         raise HeldoutDataError(f"unsafe {what} {value!r}")
     return value
+
+
+def is_program_draw(dgp: str, draw_source: str | None = None) -> bool:
+    """Whether a draw is a program-mechanism draw: ``draw_source == "program"`` in
+    ``episodes.json``, or a name of the form :data:`PROGRAM_DRAW_PATTERN`."""
+
+    return draw_source == "program" or bool(PROGRAM_DRAW_PATTERN.match(str(dgp)))
 
 
 def _check_columns(columns: Iterable[str], where: str) -> None:
@@ -89,12 +124,20 @@ class CohortSpec:
     n_ctx: int
     context_ids: tuple[str, ...]
     query_ids: tuple[str, ...]
+    #: ``generator/corpus`` of the corpus whose world this one reuses (``derived_from``).
+    derived_from: str | None = None
 
     @property
     def corpus_key(self) -> str:
-        """The bootstrap cluster (one rendered text corpus)."""
+        """One exported corpus (its inputs and oracle files)."""
 
         return f"{self.arm}/{self.generator}/{self.corpus}"
+
+    @property
+    def cluster_key(self) -> str:
+        """The bootstrap cluster: the patient world, shared by a corpus and those derived from it."""
+
+        return f"{self.arm}/{self.derived_from}" if self.derived_from else self.corpus_key
 
     @property
     def dgp_key(self) -> str:
@@ -152,16 +195,25 @@ class HeldoutInputReader:
         arms: Sequence[str],
         *,
         allow_sealed: bool = False,
+        include_prefixes: Sequence[str] = (),
+        include_standard: bool = True,
     ) -> None:
+        """``include_standard`` keeps the designed draws (every name that is not a
+        program draw); ``include_prefixes`` adds the program draws whose names start
+        with one of the prefixes (``("r01_",)`` for a round, ``("reserve_",)``)."""
+
         self.root = Path(root)
         self.arms = tuple(_check_id(a, "arm") for a in arms)
         self.allow_sealed = bool(allow_sealed)
+        self.include_prefixes = tuple(str(p) for p in include_prefixes)
+        self.include_standard = bool(include_standard)
         self.hashes: dict[str, str] = {}
         self._frozen = False
         self._manifests: dict[str, dict[str, Any]] = {}
         self._manifest_sha: dict[str, str] = {}
         self._patients: dict[str, pd.DataFrame] = {}
         self._episodes: dict[str, dict[str, Any]] = {}
+        self._derived: dict[str, str | None] = {}
         for arm in self.arms:
             path = self.root / arm / "manifest.json"
             data = self._read_raw(path)
@@ -176,10 +228,17 @@ class HeldoutInputReader:
     def worker_args(self) -> tuple[str, dict[str, Any]]:
         """``(factory, kwargs)`` that rebuild this reader in a worker process."""
 
-        return (
-            "oci.evaluation.heldout_data:HeldoutInputReader",
-            {"root": str(self.root), "arms": list(self.arms), "allow_sealed": self.allow_sealed},
-        )
+        kwargs: dict[str, Any] = {"root": str(self.root), "arms": list(self.arms), "allow_sealed": self.allow_sealed}
+        if self.include_prefixes or not self.include_standard:
+            kwargs.update(include_prefixes=list(self.include_prefixes), include_standard=self.include_standard)
+        return ("oci.evaluation.heldout_data:HeldoutInputReader", kwargs)
+
+    def keeps_draw(self, dgp: str, draw_source: str | None = None) -> bool:
+        """Whether this reader scores a draw (see ``__init__``)."""
+
+        if is_program_draw(dgp, draw_source):
+            return any(str(dgp).startswith(prefix) for prefix in self.include_prefixes)
+        return self.include_standard
 
     # -- file access -----------------------------------------------------
 
@@ -243,15 +302,55 @@ class HeldoutInputReader:
             self._episodes[key] = episodes
         return self._episodes[key]
 
+    def derived_from(self, arm: str, generator: str, corpus: str) -> str | None:
+        """``generator/corpus`` of the parent whose world a derived corpus reuses, else ``None``.
+
+        Read from the corpus's ``corpus.json`` (checked against the manifest).
+        A corpus of a :data:`DERIVED_GENERATORS` generator must name a parent
+        corpus of the same arm that is not itself derived and has the same
+        query rows.
+        """
+
+        key = f"{arm}/{generator}/{corpus}"
+        if key in self._derived:
+            return self._derived[key]
+        relative = f"{generator}/{corpus}/corpus.json"
+        parent = None
+        if relative in self._manifests[arm].get("files", {}):
+            summary = json.loads(self._read_checked(arm, relative).decode("utf-8"))
+            parent = summary.get("derived_from") or None
+        if parent is None:
+            if generator in DERIVED_GENERATORS:
+                raise HeldoutDataError(f"{key} is a derived corpus but its corpus.json has no derived_from")
+            self._derived[key] = None
+            return None
+        parts = str(parent).split("/")
+        if len(parts) != 2:
+            raise HeldoutDataError(f"{key}: derived_from {parent!r} is not 'generator/corpus'")
+        p_gen, p_corpus = (_check_id(parts[0], "generator"), _check_id(parts[1], "corpus"))
+        if (arm, p_gen, p_corpus) not in set(self.corpora()) or (p_gen, p_corpus) == (generator, corpus):
+            raise HeldoutDataError(f"{key}: derived_from {parent!r} is not another corpus of the arm")
+        if self.derived_from(arm, p_gen, p_corpus) is not None:
+            raise HeldoutDataError(f"{key}: its parent {parent!r} is itself derived")
+        mine = self._episodes_for(arm, generator, corpus)["query_ids"]
+        theirs = self._episodes_for(arm, p_gen, p_corpus)["query_ids"]
+        if sorted(map(str, mine)) != sorted(map(str, theirs)):
+            raise HeldoutDataError(f"{key}: query rows differ from its parent {parent!r}")
+        self._derived[key] = f"{p_gen}/{p_corpus}"
+        return self._derived[key]
+
     def cohorts(self) -> list[CohortSpec]:
         specs: list[CohortSpec] = []
         for arm, generator, corpus in self.corpora():
             episodes = self._episodes_for(arm, generator, corpus)
+            parent = self.derived_from(arm, generator, corpus)
             query = tuple(str(p) for p in episodes["query_ids"])
             if len(set(query)) != len(query):
                 raise HeldoutDataError(f"{arm}/{generator}/{corpus}: duplicate query rows")
             for draw in episodes["draws"]:
                 dgp = _check_id(draw["dgp"], "dgp")
+                if not self.keeps_draw(dgp, draw.get("draw_source")):
+                    continue
                 for cohort in draw["cohorts"]:
                     context = tuple(str(p) for p in cohort["context_ids"])
                     if set(context) & set(query):
@@ -269,6 +368,7 @@ class HeldoutInputReader:
                             n_ctx=int(cohort["n_ctx"]),
                             context_ids=context,
                             query_ids=query,
+                            derived_from=parent,
                         )
                     )
                     if len(context) != specs[-1].n_ctx:
@@ -342,7 +442,8 @@ class OracleBundle:
     ``identified`` holds the cohorts whose identified ITE differs from the true
     ITE (the MNAR and latent cells). ``overlap`` maps a cohort to its query
     rows' ``true_in_overlap`` mask when some query row lies outside overlap
-    (the structural-positivity cells).
+    (the structural-positivity cells). ``equity_strata`` maps each SES-barrier
+    stratum to the query-row masks of the cohorts with rows in it.
     """
 
     truths: dict[str, CohortTruth]
@@ -361,12 +462,17 @@ def load_truths(
     verified_digest: str,
     reader: HeldoutInputReader,
     allow_sealed: bool = False,
+    ses_generators: Iterable[str] = SES_GENERATORS,
 ) -> OracleBundle:
     """Oracle truth for every cohort, after the predictions are frozen.
 
     ``frozen_digest`` is the digest recorded at freeze time and
     ``verified_digest`` the digest recomputed from the files on disk; they must
-    match, and ``reader`` must already be closed.
+    match, and ``reader`` must already be closed. Every oracle file read,
+    ``world.parquet`` included, is hashed into ``hashes``. A corpus of a
+    generator in ``ses_generators`` must have a ``world.parquet`` with a finite
+    ``ses_barrier_score`` for every query row (the equity strata are never
+    silently dropped).
     """
 
     if not reader.frozen:
@@ -382,6 +488,7 @@ def load_truths(
     hashes: dict[str, str] = {}
     cache: dict[str, pd.DataFrame] = {}
     world_cache: dict[str, pd.DataFrame | None] = {}
+    ses_generators = frozenset(ses_generators)
     for spec in specs:
         base = root / spec.arm / spec.generator / spec.corpus / "oracle"
         if spec.dgp_key not in cache:
@@ -403,18 +510,21 @@ def load_truths(
             else:
                 metadata[spec.dgp_key] = {}
         if spec.corpus_key not in world_cache:
-            wpath = base / "world.parquet"
+            wpath = base / WORLD_FILE
+            needs_ses = spec.generator in ses_generators
+            world_cache[spec.corpus_key] = None
+            assert_not_test_tier(wpath, allow_sealed=allow_sealed)
             if wpath.is_file():
-                assert_not_test_tier(wpath, allow_sealed=allow_sealed)
                 wdata = wpath.read_bytes()
+                hashes[str(wpath.relative_to(root))] = _sha256(wdata)
                 wdf = pd.read_parquet(io.BytesIO(wdata))
                 if "patient_id" in wdf.columns and "ses_barrier_score" in wdf.columns:
                     wdf = wdf.assign(patient_id=wdf["patient_id"].astype(str)).set_index("patient_id")
                     world_cache[spec.corpus_key] = wdf
-                else:
-                    world_cache[spec.corpus_key] = None
-            else:
-                world_cache[spec.corpus_key] = None
+                elif needs_ses:
+                    raise HeldoutDataError(f"{wpath} lacks patient_id or ses_barrier_score")
+            elif needs_ses:
+                raise HeldoutDataError(f"{spec.corpus_key} has no oracle {WORLD_FILE} for its equity strata")
 
         frame = cache[spec.dgp_key]
         query = frame.loc[list(spec.query_ids)]
@@ -449,7 +559,12 @@ def load_truths(
                 overlap[spec.cohort_id] = mask
         wdf = world_cache[spec.corpus_key]
         if wdf is not None:
+            absent = [p for p in spec.query_ids if p not in wdf.index]
+            if absent:
+                raise HeldoutDataError(f"{spec.corpus_key}: {len(absent)} query rows are not in {WORLD_FILE}")
             ses = wdf.loc[list(spec.query_ids), "ses_barrier_score"].to_numpy(dtype=float)
+            if spec.generator in ses_generators and not np.all(np.isfinite(ses)):
+                raise HeldoutDataError(f"{spec.corpus_key}: ses_barrier_score is missing for some query rows")
             low_m = np.isfinite(ses) & (ses == 0.0)
             high_m = np.isfinite(ses) & (ses >= 2.0)
             if low_m.any():

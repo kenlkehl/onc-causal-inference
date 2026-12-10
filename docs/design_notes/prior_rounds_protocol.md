@@ -1,0 +1,255 @@
+# Prior rounds protocol
+
+The prior rounds measure whether each new training prior of the foundation models
+(`SparseTabularCausalPFN` on a program library, and `MultimodalTabularPFN` built on it)
+generalizes to causal mechanisms written after that prior was frozen. Each round freezes a
+library, takes held-out mechanisms from a challenger who cannot see the library, scores the
+round's models on them (a visible val split and a sealed test split), and then folds the
+round's mechanisms into the burned set that later libraries may use. A reserve of
+mechanisms, written once, is scored by every round's models and stays sealed until the user
+asks to unseal it.
+
+Everything runs through `python -m oci.rounds` (`oci/rounds/`). The program file
+`benchmarks/prior_rounds/program.json` (schema `oci_prior_rounds_program_v1`) holds every
+setting this document names in code font (`targets.tabular`, `novelty.dl_quantile`, ...).
+It changes only between rounds, with the user's approval, and each round's
+pre-registration records its SHA-256.
+
+## Roles
+
+| Role | Sees | Never sees |
+|---|---|---|
+| Orchestrator (`.claude/skills/prior-rounds/`) | Command output: counts, hashes, and visible reports | Library internals, spec contents |
+| Prior designer | The library, `oci/tabular_pfn/`, `causal_programs/`, burned specs, aggregate feedback | The sealed root, test inputs, challenger work |
+| Challenger and reserve author | `causal_programs` documentation, the documented world-table columns (`python -m heldout_bench.cli schema`), burned specs, aggregate feedback | The library, the training code, the sealed root |
+| User | Everything visible, unsealed round reports; the reserve only on request | Sealed results before unseal |
+
+## Files
+
+| Location | Contents |
+|---|---|
+| `benchmarks/prior_rounds/program.json` | Round settings |
+| `benchmarks/prior_rounds/library/round_NN.json` | Round N's library (`prior_library_v1`); its hash is the SHA-256 of the file bytes |
+| `benchmarks/prior_rounds/methods_round_NN.json` | Round N's methods file (`oci_sealed_methods_v1`), written by `register` |
+| `benchmarks/prior_rounds/baseline_hparams_raw_x.json` | Raw-X baseline settings for tabular cohorts |
+| `benchmarks/prior_rounds/burned/round_NN/` | Folded specs, plugins, and `index.json` (tag, DL bucket, P bucket, split) |
+| `benchmarks/rounds_ledger.jsonl` | Append-only, float-free ledger of every rounds event and sealed run |
+| `docs/design_notes/prior_rounds/round_NN_preregistration.md` | Round N's pre-registration |
+| `artifacts/prior_rounds/round_NN/{val,test}/` | Tabular inputs (val also its oracles and scores; test carries a `SEALED` marker) |
+| `artifacts/prior_rounds/reserve/` | Reserve tabular inputs (`SEALED`) |
+| `artifacts/prior_rounds/feedback/round_NN_{designer,challenger}.md` | Aggregate feedback |
+| `$OCI_HELDOUT_ORACLE_ROOT/prior_rounds/` (marked `SEALED`) | `entropy.json`; per round `novelty.json`, `specs/{pool,val,test}/`, `plugins/`, `oracle/`, `staging/`, `sealed_runs/`, `sealed_results/`, `unsealed/`; the same for `reserve/` (`specs/{pool,closed}`) |
+
+heldout_bench program draws live in the `heldout_2026-12-09` export arms themselves
+(inputs under `artifacts/heldout_2026-12-09/`, test-arm oracles under the sealed root).
+
+## A round
+
+| Step | Command | Preconditions and effect |
+|---|---|---|
+| Library | `library check --round N` | Validates the library and prints its hash, the full and mechanism description-length (DL) percentiles of its grammar, and the small-P fractions under the round's training preset |
+| Freeze | `library freeze --round N` | Library committed, working tree clean, round N−1 folded. Computes the novelty thresholds (stored sealed) and logs `library_frozen` (library, grammar, novelty, and program hashes, commit) |
+| Training | (outside the tool) | The round's models train on the frozen library |
+| Submit | `heldout submit --round N --kind tabular\|table --tag TAG FILE [--plugins DIR]` | After the freeze only; see [Submission](#submission) |
+| Close | `heldout close --round N [--allow-short]` | Assigns the pool to val and test; refuses a pool below its targets unless `--allow-short` |
+| Generate | `generate --round N --split val\|test [--part all\|tabular\|heldout]` | See [Generation](#generation) |
+| Register | `register --round N --tabular RUN [--multimodal RUN]` | Logs each run's final `checkpoint.pt` SHA-256 and writes the methods file; fixed once val is scored |
+| Validate | `evaluate --round N` | Visible scoring of the val split |
+| Pre-register | `prereg --round N` | Writes the pre-registration; commit it |
+| Seal | `seal-run --round N --split test` and `--split reserve` | Sealed scoring; counts and hashes only |
+| Unseal | `unseal --round N` | The test results of round N |
+| Feedback | `report --audience designer\|challenger` | Aggregates after the unseal |
+| Fold | `fold --round N` | Copies the round's specs to the burned set |
+| Report | `report --audience user` | Progress table |
+
+The reserve: `reserve submit`, `reserve remaining`, `reserve close`, and
+`reserve generate [--part ...]`, once, before the first reserve run. `unseal --reserve
+--confirm-reserve-unseal` unseals every round's reserve results and prints the reserve
+trajectory; it runs only on the user's explicit request and warns that the reserve then
+stops being an unbiased progress measure. `status` prints, per round and for the
+reserve, what is frozen, submitted, closed, generated, registered, scored, sealed,
+unsealed, and folded (counts and short hashes).
+
+## Submission
+
+A spec is a `causal_program_v1` program (`python -m causal_programs`) of kind `tabular` (a
+whole study at its own P) or `table` (a mechanism over the documented columns of a
+heldout_bench world table; `multimodal` is accepted as an alias on the command line). Each
+submission:
+
+1. must validate, carry a tag from `tag_vocabulary`, and, for a table program, require only
+   documented columns: the union of every generator's `columns` and every context's
+   `context_columns` in `python -m heldout_bench.cli schema --json`;
+2. needs an open slot: at most `targets.tabular` tabular specs, of which at least
+   `targets.tabular_small_p_min` have `P <= targets.small_p_max`, and `targets.table` table
+   specs (P counts output columns: a categorical column with k levels gives k − 1, latent
+   columns none; for a table program, the columns its expressions read). A submission with no
+   open slot is refused and not counted;
+3. counts against the cap of `submission_cap_multiplier` times the kind's target;
+4. is rejected as a `duplicate` when its canonical hash equals a named program of the frozen
+   library, a burned spec, or any spec of any round or of the reserve;
+5. otherwise is scored under the frozen grammar (with the burned plugins registered):
+   * a tabular spec by its full description length (`causal_programs.description_length`),
+     accepted when it is out of the grammar's support (`novelty.accept_out_of_support.tabular`)
+     or its bits reach the `novelty.dl_quantile` percentile of programs sampled from the
+     grammar;
+   * a table spec by its mechanism description length
+     (`causal_programs.mechanism_description_length`: link, effect regime, expressions, and
+     parameters, with leaves choosing among the program's `requires` entries), computed after
+     `requires` is cut to the columns the expressions read, so padding cannot raise it;
+     accepted when its bits reach the mechanism percentile; out of support only when
+     `novelty.accept_out_of_support.table` is set.
+
+The thresholds are percentiles of `novelty.quantile_samples` programs sampled from the
+grammar branch with seed `novelty.quantile_seed`; the mechanism percentiles use the same
+samples. Each accepted spec is labeled with its DL bucket (`lt_p50`, `p50_p95`, `p95_p99`,
+`ge_p99` for `novelty.dl_buckets` 50, 95, 99, or `out_of_support`) and P bucket
+(`p_buckets`). An accepted spec and its plugin modules move into the sealed pool and the
+source files are deleted. The ledger records every counted submission (hash, decision,
+reason, DL bucket, P bucket, tag, grammar and novelty hashes). The console prints only
+`submission accepted|rejected spec_sha256=… bits=… remaining=…` (or `out_of_support` in
+place of the bits): the bits are the challenger's only view of the prior, limited by the
+cap. The reserve uses the latest frozen library (the `causal_programs` default grammar
+before the first freeze) and `reserve_targets`.
+
+## Split assignment
+
+`heldout close` sorts the pool within strata (kind; for tabular specs, small versus larger
+P) by `SHA-256(entropy, "split", round, spec hash)` with the sealed entropy and gives the
+first `round(splits.val × n)` of each stratum to val, the rest to test. The challenger
+cannot choose a spec's split. The reserve pool is closed as a whole.
+
+## Generation
+
+`generate` runs two parts, in either order and once each (`--part`); the heldout part can
+follow once its corpora are rendered, until the split is scored (val), sealed (test), or any
+reserve run is sealed.
+
+**Tabular cohorts.** Each tabular spec gets `draws_per_spec` draws. A draw simulates
+`tabular.context_pool + tabular.query_rows` rows in one `causal_programs.simulate` call with
+seed `prior_round_seed(entropy, round, split, spec hash, draw)`
+(`oci.evaluation.tiers`; `int.from_bytes(SHA-256(...)[:8]) >> 1 | 1`, odd, so it never
+equals an even training-episode seed; the reserve uses round 0). The first
+`context_pool` rows are the context pool and the rest the query rows. Context cohorts take
+disjoint consecutive blocks of the pool for the sizes of `tabular.n_ctx_grid` (a size that
+no longer fits, such as 2,000, takes the whole pool). A context with fewer than
+`tabular.min_arm_rows` rows in either arm, or one outcome value in either arm, is left out
+and counted. Inputs (`X` with NaN for missing cells, `t`, `y`, query `X`) are visible;
+oracles (`true_ite`, `true_y0`, `true_y1`, `true_propensity`) are visible for val (with the
+tag, DL bucket, P, P bucket, spec hash, and draw; never the spec) and sealed for test and
+the reserve. The bootstrap cluster of a tabular cohort is its spec.
+
+**heldout_bench program draws.** Table specs (with `meta.tag` set to the submitted tag,
+which is outside the canonical form) are staged under the sealed root and passed to
+`python -m heldout_bench.cli add-draws --arm ARM --prefix PREFIX --draws-per-spec K` (by
+subprocess; `oci` never imports heldout_bench) on the split's arm: `validation` for val,
+`test_iid` for test, `test_shift` for the reserve (`corpus_pools`), with prefix `rNN_` (or
+`reserve_`), `--sealed-root` for test arms, and the specs' plugins (`--plugins`). heldout_bench
+evaluates each spec on every compatible finished corpus at no LLM cost, names the draws
+`{prefix}{program_sha256[:12]}_d{k:02d}`, marks them `"draw_source": "program"`, writes their
+oracles beside the arm's other oracles, and re-finalizes the arm manifest. Its seeds come
+from the arm's entropy under its own purposes (`program_labels`, `program_context`). The
+generate event records the arm manifests' SHA-256s and the draws added. The bootstrap
+cluster of a heldout cohort is its patient world.
+
+**Which draws a reader scores.** `HeldoutInputReader` leaves program draws out by default,
+so `sealed_2026-12-09` and the baseline tuning script score designed draws only. A round's
+val and test runs read only their prefix's draws; reserve runs read the `reserve_` draws and
+the designed draws of `test_iid` and `test_shift`.
+
+## Methods
+
+`register` writes, per cohort source:
+
+* **tabular cohorts:** the round-N `SparseTabularCausalPFN` on raw columns with their
+  missingness masks (`oci.rounds.tabular:tabular_pfn_raw`, the run's final `checkpoint.pt`
+  with cross-fitted AIPW intervals) and the raw-X baseline suite (arm mean, T-, R-, and
+  DR-learners with gradient boosting, and the causal forest `causal_forest_raw_x`, which is
+  the comparator; each baseline imputes, adds missingness indicators, and standardizes on
+  context rows only);
+* **heldout cohorts:** the round-N `SparseTabularCausalPFN` on the explicit multimodal
+  features, the round-N `MultimodalTabularPFN` when registered, and both baseline suites of
+  the single-run evaluation (`causal_forest_explicit` is the comparator);
+* the round-(N−1) models of round N−1's methods file, for the progress endpoints.
+
+Model entries carry `fm`, `round`, and the registered `checkpoint_sha256`. The ledger
+entry records each checkpoint's SHA-256, the prior library and warm-start (`init_from`)
+hashes its settings record, and whether the tabular checkpoint was trained on the frozen
+round library (`library_matches`). The raw-X settings are interim; they change only on a
+round's val split, and the pre-registration hashes them.
+
+## Scoring and endpoints
+
+The val split is scored visibly (`results.json` and `report.md` in its artifacts
+directory). The test split and the reserve are scored through the sealed evaluator
+(`oci.evaluation.sealed.seal` with a round run kind: `prior_round_NN_test`, tier
+`round_test`; `prior_reserve_round_NN`, tier `round_reserve`): predictions are frozen and
+hashed, the input readers are closed, the oracle is loaded, and the results stay under the
+sealed root with one ledger entry; the console shows counts and hashes only. Every metric
+uses the true ITE on primary cells with two-stage cluster-bootstrap intervals: `n_boot`
+replicates for the test split and the reserve, `feedback_n_boot` for the val split.
+
+Per round, on its test split, Holm-adjusted together:
+
+* `E1:{model}`: each round-N model's `pooled_het_skill` on its source, against 0;
+* `E2:{model}`: the paired `pooled_het_skill` of the model minus the source's comparator;
+* `G1:{model_N}-{model_N−1}`: the paired `pooled_het_skill` difference of the same model
+  family across rounds (the gain from round N's prior on mechanisms new to both);
+* `G2:{model_N}-{model_N−1}`: the paired per-cohort `cate_rmse` difference.
+
+Secondary, unadjusted: every metric per source, and per source by tag, DL bucket, P bucket,
+and context size; the in-prior versus held-out gap (a model's last training-time
+`eval_cate_rmse` against its held-out `cate_rmse`). The reserve trajectory (per round, each
+model's skill on the reserve) stays sealed.
+
+## Pre-registration
+
+`prereg --round N` (after the test split is generated and the checkpoints are registered,
+and before any sealed run of the round) writes Part A (the endpoints in words) and Part B,
+one JSON block (schema `oci_prior_round_part_b_v1`): the round, `n_boot`, the library,
+program, and methods SHA-256s; the SHA-256 of each split's sorted spec hashes and the counts
+per kind; the scored models' checkpoints; the input manifests of the test split's sources;
+the SHA-256s of `program.json`, the library, the methods file, every baseline-settings file,
+and `heldout_bench/FREEZE.json`; and the same split fields for the reserve if it is
+generated (else `null`, and that round scores no reserve run). A sealed run refuses unless
+the working tree is clean, the pre-registration is committed, and every recorded hash
+matches the run; it also refuses without `heldout_bench/FREEZE.json` (run `python -m
+heldout_bench.cli freeze`, commit it, and write the pre-registration again), and every
+scored heldout_bench arm's manifest must carry that freeze record. `unseal` re-hashes the
+pre-registration against the ledger entry.
+
+Program draws re-finalize an arm's manifest, which a round's Part B pins. The heldout part
+of round N+1's test generation therefore waits until round N's test run (and its reserve
+run, when its Part B pins the reserve) is sealed.
+
+## Unseal, feedback, and fold
+
+`unseal --round N` verifies the sealed run and its pre-registration and publishes the
+round's report under the sealed root and in `artifacts/prior_rounds/round_NN/test/unsealed/`.
+Feedback for the prior designer and the challenger (`report --audience designer|challenger`)
+waits for the unseal and holds group aggregates only (by source, tag, DL bucket, P bucket,
+and context size, for the models and comparators): no spec contents, hashes, or cohort
+identifiers. The designer's version adds the in-prior gap; the challenger's adds its
+submission counts by kind and decision. `fold --round N` (after the unseal) copies the
+round's val and test specs and plugins to `benchmarks/prior_rounds/burned/round_NN/`, which
+the next library may use and the duplicate check covers. The next library's freeze waits
+for the fold.
+
+## Relation to `sealed_2026-12-09`
+
+The rounds supersede the single-run evaluation for model development and reuse its rendered
+`heldout_2026-12-09` corpora. The single run's test tier is not run: the designed draws of
+`test_iid` and `test_shift` are scored only inside the rounds' reserve, so they stay sealed
+until the user unseals the reserve. Its validation-tier tooling reads designed draws only, so
+its cohort list is unchanged by program draws (`tests/test_rounds_heldout.py`). Its Part B
+stays pending; the `validation` manifest it would pin changes whenever a round adds val
+draws. The single run's deviation log records this.
+
+## Ledger events
+
+`library_frozen`, `heldout_submitted`, `reserve_submitted`, `heldout_closed`,
+`reserve_closed`, `heldout_generated`, `reserve_generated`, `checkpoints_registered`,
+`val_scored`, `prereg_written`, `test_sealed`, `reserve_sealed`, `test_unsealed`,
+`reserve_unsealed`, `folded`. Each carries `round` (an integer, or `"reserve"`); the sealed
+and unseal entries carry the sealed evaluator's fields (run kind, tier, digests, code and
+pre-registration hashes). No entry holds a floating-point value.

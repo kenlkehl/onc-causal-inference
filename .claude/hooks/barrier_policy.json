@@ -1,0 +1,95 @@
+{
+  "schema": "barrier_policy_v1",
+  "description": "Information barriers for the prior-rounds subagents (see barrier_guard.py and .claude/skills/prior-rounds/SKILL.md). Paths are repository-relative unless absolute; {WORKSPACE} is $OCI_ROUNDS_WORKSPACE (default /tmp/oci_rounds). Machine-specific sealed roots go in the untracked barrier_policy.local.json.",
+  "sealed_roots": [],
+  "roles": {
+    "heldout-challenger": {
+      "mode": "allowlist",
+      "read_allow": [
+        "causal_programs/",
+        "docs/prior_rounds_challenger.md",
+        "benchmarks/prior_rounds/program.json",
+        "benchmarks/prior_rounds/burned/",
+        "artifacts/prior_rounds/feedback/"
+      ],
+      "write_allow": [
+        "{WORKSPACE}/challenger/"
+      ],
+      "deny": [
+        "causal_programs/examples/default_grammar.json",
+        "oci/tabular_pfn/",
+        "oci/longitudinal/",
+        "synthetic_data/",
+        "benchmarks/prior_rounds/library/",
+        "heldout_bench/mechanisms.py",
+        "artifacts/SparseTabularCausalPFN*",
+        "artifacts/MultimodalTabularPFN*",
+        "{WORKSPACE}/designer/",
+        "{WORKSPACE}/reserve/"
+      ],
+      "bash_allow": [
+        "cd {REPO}",
+        "(?:[A-Z_][A-Z0-9_]*=\\S*\\s+)*{PY}\\s+-m\\s+causal_programs(?:\\s+\\S+)*",
+        "(?:[A-Z_][A-Z0-9_]*=\\S*\\s+)*{PY}\\s+-m\\s+oci\\.rounds\\s+heldout\\s+(?:submit|remaining)(?:\\s+\\S+)*",
+        "(?:ls|mkdir\\s+-p)\\s+{WORKSPACE}/challenger(?:/\\S*)?"
+      ],
+      "deny_tools": [
+        "Agent",
+        "Skill",
+        "WebFetch",
+        "WebSearch"
+      ]
+    },
+    "reserve-author": {
+      "mode": "allowlist",
+      "read_allow": [
+        "causal_programs/",
+        "docs/prior_rounds_challenger.md",
+        "benchmarks/prior_rounds/program.json"
+      ],
+      "write_allow": [
+        "{WORKSPACE}/reserve/"
+      ],
+      "deny": [
+        "causal_programs/examples/default_grammar.json",
+        "oci/tabular_pfn/",
+        "oci/longitudinal/",
+        "synthetic_data/",
+        "benchmarks/prior_rounds/library/",
+        "benchmarks/prior_rounds/burned/",
+        "artifacts/prior_rounds/feedback/",
+        "heldout_bench/mechanisms.py",
+        "artifacts/SparseTabularCausalPFN*",
+        "artifacts/MultimodalTabularPFN*",
+        "{WORKSPACE}/designer/",
+        "{WORKSPACE}/challenger/"
+      ],
+      "bash_allow": [
+        "cd {REPO}",
+        "(?:[A-Z_][A-Z0-9_]*=\\S*\\s+)*{PY}\\s+-m\\s+causal_programs(?:\\s+\\S+)*",
+        "(?:[A-Z_][A-Z0-9_]*=\\S*\\s+)*{PY}\\s+-m\\s+oci\\.rounds\\s+reserve\\s+(?:submit|remaining)(?:\\s+\\S+)*",
+        "(?:ls|mkdir\\s+-p)\\s+{WORKSPACE}/reserve(?:/\\S*)?"
+      ],
+      "deny_tools": [
+        "Agent",
+        "Skill",
+        "WebFetch",
+        "WebSearch"
+      ]
+    },
+    "prior-designer": {
+      "mode": "denylist",
+      "deny": [
+        "{WORKSPACE}/challenger/",
+        "{WORKSPACE}/reserve/",
+        "artifacts/prior_rounds/*/test/",
+        "artifacts/prior_rounds/reserve/",
+        "artifacts/heldout_2026-12-09/test_iid/",
+        "artifacts/heldout_2026-12-09/test_shift/"
+      ],
+      "deny_tools": [
+        "Agent"
+      ]
+    }
+  }
+}

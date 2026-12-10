@@ -44,16 +44,23 @@ def _imports(path: Path) -> set[str]:
 
 
 def test_heldout_bench_never_imports_oci_or_synthetic_data():
-    allowed = {"heldout_bench", "numpy", "scipy", "pandas", "pyarrow", "sklearn", "__future__"}
+    # causal_programs (the shared numpy-only program language) is the one first-party import allowed.
+    allowed = {"heldout_bench", "causal_programs", "numpy", "scipy", "pandas", "pyarrow", "sklearn", "__future__"}
     stdlib = set(sys.stdlib_module_names)
     for path in sorted(PACKAGE.glob("*.py")):
         extra = _imports(path) - allowed - stdlib
         assert not extra, f"{path.name} imports {extra}"
-    code = ("import sys, heldout_bench.cli, heldout_bench.export, heldout_bench.streams; "
+    code = ("import sys, heldout_bench.cli, heldout_bench.export, heldout_bench.streams, "
+            "heldout_bench.program_draws, heldout_bench.program_schema; "
             "bad = [m for m in sys.modules if m.split('.')[0] in ('oci', 'synthetic_data')]; "
             "print(','.join(bad))")
     out = subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True, check=True)
     assert out.stdout.strip() == ""
+
+
+def test_causal_programs_imports_neither_heldout_bench_nor_oci():
+    for path in sorted((REPO / "causal_programs").rglob("*.py")):
+        assert not _imports(path) & {"heldout_bench", "oci", "synthetic_data"}, path
 
 
 def test_nothing_in_oci_or_synthetic_data_imports_heldout_bench():
@@ -81,6 +88,9 @@ def test_schema_copies_match_their_sources():
     assert schema.LABEL_COLUMNS == heldout_data.LABEL_COLUMNS
     assert set(heldout_data.FORBIDDEN_PREFIXES) <= set(schema.FORBIDDEN_INPUT_PREFIXES)
     assert schema.SEALED_MARKER == tiers.SEALED_MARKER
+    # Bootstrap clusters (derived corpora) and the equity strata's world tables.
+    assert heldout_data.DERIVED_GENERATORS == registry.DERIVED_GENERATORS
+    assert set(heldout_data.SES_GENERATORS) == set(registry.GENERATORS)
 
 
 def test_ceiling_column_copies_match_the_world_and_documented_view():

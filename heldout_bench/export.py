@@ -44,7 +44,7 @@ from heldout_bench.schema import (
     NOTE_SEPARATOR,
     SEALED_MARKER,
 )
-from heldout_bench.streams import build_longitudinal_plan, sample_longitudinal, stream_columns
+from heldout_bench.streams import LongitudinalWorld, build_longitudinal_plan, sample_longitudinal, stream_columns
 from heldout_bench.transport import ChatClient
 from heldout_bench.world import World, sample_world
 
@@ -220,6 +220,10 @@ assert tuple(PATIENT_SCHEMA.names) == INPUT_COLUMNS
 
 
 def note_events(plan: NotePlan, texts: list[str]) -> list[dict[str, Any]]:
+    # Rendering keeps a patient only when every planned note passed QC; a partial set of notes
+    # would make the stored note-cadence features disagree with the delivered notes.
+    if len(texts) != len(plan.notes):
+        raise ExportError(f"{plan.patient_id}: {len(texts)} rendered notes for {len(plan.notes)} planned notes")
     events = []
     previous = None
     for note, text in zip(plan.notes, texts):
@@ -265,6 +269,14 @@ def patient_id(entropy: int, arm: str, generator: str, corpus: str, block: int, 
 def _render_seed(entropy: int, arm: str, generator: str, corpus_index: int, draw: int) -> int:
     seq = registry.seed_sequence(entropy, arm, generator, corpus_index, "render", draw)
     return int(seq.generate_state(1)[0])
+
+
+def delivered_note_days(world: World, i: int) -> list[int]:
+    """Days of every note patient ``i`` of a sampled world is planned to deliver."""
+
+    if isinstance(world, LongitudinalWorld):
+        return world.patients[i].delivered_note_days()
+    return list(world.histories[i]["note_days"])
 
 
 def _sample_block(generator: str, context_key: str, n: int, rng: np.random.Generator) -> World:
@@ -322,6 +334,9 @@ def render_kept_patients(
                 if key != "notes":
                     stats[key] += getattr(result, key)
             if result.kept:
+                if sorted(note.day for note in plans[i].notes) != delivered_note_days(world, i):
+                    raise ExportError(f"{plans[i].patient_id}: planned note days differ from the days the "
+                                      "note-cadence features count")
                 keep_index.append(i)
                 stats["notes"] += len(result.texts)
                 cols = stream_columns(world, i) if generator == "longitudinal" else None

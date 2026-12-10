@@ -40,5 +40,15 @@
       "test_shift": {"seed_offset": 30000000}
     },
     "sealed_tiers": ["test_iid", "test_shift"]
+  },
+  "prior_rounds": {
+    "rule": "Held-out rounds of the program prior (`python -m oci.rounds`, docs/design_notes/prior_rounds_protocol.md). Each round's accepted specs are split into a visible val split and a sealed test split; the reserve is sealed until the user unseals it. Tabular cohort seeds come from the sealed entropy in $OCI_HELDOUT_ORACLE_ROOT/prior_rounds/entropy.json and are always odd, so they never coincide with an even training-episode seed.",
+    "seed_formula": "int.from_bytes(sha256(entropy, round, split, spec_sha256, draw)[:8], 'big') >> 1 | 1",
+    "splits": {
+      "val": {"sealed": false, "heldout_arm": "validation"},
+      "test": {"sealed": true, "heldout_arm": "test_iid"},
+      "reserve": {"sealed": true, "heldout_arm": "test_shift"}
+    },
+    "run_kinds": {"test": "prior_round_{round:02d}_test", "reserve": "prior_reserve_round_{round:02d}"}
   }
 }

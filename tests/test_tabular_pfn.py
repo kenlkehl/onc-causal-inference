@@ -664,37 +664,34 @@ def test_v3_five_family_prior_basis_decoupling_and_invariance():
         hi_noise_fracs.append(float((mr[noise] > 0.55).mean()))
     assert np.mean(hi_noise_fracs) > 0.10
 
-    # 6. Verify --init-from warm-start loads weights with a fresh step=0 schedule
+    # 6. Verify --init-from warm-starts the weights with a fresh step=0 schedule, keeping the new
+    # run's own (shape-compatible) model config and numerics flags
     import tempfile
     from pathlib import Path
+    arch = [
+        "--col-dim", "32", "--study-width", "32", "--study-layers", "1",
+        "--col-attn-layers", "1", "--heads", "4", "--top-k-nuis", "16",
+        "--top-k-cate", "12", "--attn-slots", "8", "--bins", "17",
+        "--decouple-rlearner-propensity", "--use-v3-solver-basis",
+    ]
+    common = [
+        "--min-context-size", "40", "--context-size", "50", "--query-size", "12",
+        "--min-features", "20", "--max-features", "30",
+        "--grad-accum-steps", "1", "--eval-every", "0", "--save-every", "1", "--device", "cpu",
+    ]
     with tempfile.TemporaryDirectory() as td:
         src_dir = Path(td) / "src"
         dst_dir = Path(td) / "dst"
-        main(
-            [
-                "train", "--run-dir", str(src_dir), "--steps", "1",
-                "--min-context-size", "40", "--context-size", "50", "--query-size", "12",
-                "--min-features", "20", "--max-features", "30",
-                "--col-dim", "32", "--study-width", "32", "--study-layers", "1",
-                "--col-attn-layers", "1", "--heads", "4", "--top-k-nuis", "16",
-                "--top-k-cate", "12", "--attn-slots", "8", "--bins", "17",
-                "--decouple-rlearner-propensity", "--use-v3-solver-basis",
-                "--grad-accum-steps", "1", "--eval-every", "0", "--save-every", "1",
-                "--device", "cpu",
-            ]
-        )
-        main(
-            [
-                "train", "--run-dir", str(dst_dir), "--init-from", str(src_dir), "--steps", "1",
-                "--min-context-size", "40", "--context-size", "50", "--query-size", "12",
-                "--min-features", "20", "--max-features", "30",
-                "--grad-accum-steps", "1", "--eval-every", "0", "--save-every", "1",
-                "--device", "cpu",
-            ]
-        )
+        main(["train", "--run-dir", str(src_dir), "--steps", "1", *arch, *common])
+        main(["train", "--run-dir", str(dst_dir), "--init-from", str(src_dir), "--steps", "1", *arch,
+              "--loo-mode", "exact", "--small-p-fixes", *common])
         m_loaded, sv = load_tabular_run(dst_dir, "cpu", prefer_best=False)
         assert sv["step"] == 1 and m_loaded.cfg.use_v3_solver_basis is True
-        assert sv["settings"]["init_from_step"] == 1
+        assert m_loaded.cfg.loo_mode == "exact" and m_loaded.cfg.small_p_fixes is True
+        assert sv["settings"]["init_from_step"] == 1 and len(sv["settings"]["init_from_sha256"]) == 64
+        with pytest.raises(ValueError, match="shape-compatible"):
+            main(["train", "--run-dir", str(Path(td) / "bad"), "--init-from", str(src_dir), "--steps", "1",
+                  *common])
 
 
 def test_v4_six_family_interacting_prior_pairwise_ard_and_invariance():

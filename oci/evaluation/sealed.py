@@ -27,13 +27,22 @@ procedure:
   the console shows counts and hashes through :class:`SealedLog`, which
   refuses any floating-point value; scoring runs with stdout, stderr,
   warnings, and logging silenced;
+* before the sealed run scores anything, ``preflight`` refuses it unless the
+  pre-registration's machine-readable Part B (:func:`parse_part_b`) is
+  complete and matches the files actually used: the scored checkpoints, the
+  baseline-settings files (which must be tuned, not interim), the arm
+  manifests it lists, and ``heldout_bench/FREEZE.json`` (which every scored
+  test arm's manifest must carry); the bootstrap must use the pre-registered
+  ``n_boot`` (:data:`DEFAULT_N_BOOT`);
 * the sealed run (``sealed_2026-12-09``) appends a float-free entry to
   ``benchmarks/sealed_ledger.jsonl`` recording the checkpoint, manifest,
-  registry, pre-registration, baseline-settings, and evaluation-code hashes
-  with the prediction digest and the results-file hash;
-* ``sealed_2026-12-09`` is sealed once, and ``unseal`` verifies its ledger
-  hashes and publishes the full report (primary endpoints, mechanism-family
-  subgroups, generator slices, secondary cells, and SES-barrier equity strata).
+  registry, pre-registration, Part B, baseline-settings, and evaluation-code
+  hashes and ``n_boot`` with the prediction digest and the results-file hash;
+* ``sealed_2026-12-09`` is sealed once, and ``unseal`` re-hashes the
+  pre-registration and the results file against the ledger, reuses the
+  recorded ``n_boot``, and publishes the full report (primary endpoints,
+  mechanism-family subgroups, generator slices, secondary cells, and
+  SES-barrier equity strata).
 """
 
 from __future__ import annotations
@@ -60,6 +69,7 @@ import numpy as np
 
 from oci.evaluation.cate_metrics import (
     DEFAULT_N_BOOT,
+    NULL_TOL,
     CohortPrediction,
     CohortTruth,
     restrict_rows,
@@ -84,9 +94,22 @@ METHODS_SCHEMA = "oci_sealed_methods_v1"
 RESULTS_SCHEMA = "oci_sealed_results_v1"
 RUN_KINDS = ("sealed_2026-12-09",)
 SEALED_TIERS = frozenset({"test"})
+#: The committed pre-registration of ``sealed_2026-12-09`` (``unseal``'s default).
+DEFAULT_PREREGISTRATION = REPO_ROOT / "docs" / "design_notes" / "pfn_sealed_preregistration_2026-12-09.md"
+#: Repository-relative path of the heldout_bench freeze record (oci never imports heldout_bench).
+FREEZE_FILE = "heldout_bench/FREEZE.json"
+#: Schema of the machine-readable JSON block in the pre-registration's Part B.
+PART_B_SCHEMA = "oci_preregistration_part_b_v1"
+#: Sections of the Part B block; each maps a name to a SHA-256.
+PART_B_SECTIONS = ("checkpoint_sha256", "file_sha256", "arm_manifest_sha256")
+#: ``status`` a baseline-settings file needs on the test tier (written by
+#: ``scripts/tune_cate_baselines.py``); interim settings carry ``interim_untuned``.
+TUNED_SETTINGS_STATUS = "validation_tuned"
 #: Scoring code whose SHA-256 is recorded in the sealed ledger.
 EVAL_CODE_FILES = ("cate_metrics.py", "heldout_data.py", "sealed.py", "sealed_report.py", "tiers.py")
-#: Repository files of the methods (recorded in the sealed ledger).
+#: Repository files of the methods (recorded in the sealed ledger): every oci
+#: module the methods and the scoring code import, at module level or inside a
+#: function (``tests/test_sealed_eval.py`` checks both).
 METHOD_CODE_FILES = (
     "oci/evaluation/cate_baselines.py",
     "oci/evaluation/pfn_inference.py",
@@ -94,9 +117,14 @@ METHOD_CODE_FILES = (
     "oci/evaluation/sealed_featurizers.py",
     "oci/evaluation/sealed_fm_methods.py",
     "oci/evaluation/sealed_methods.py",
+    "oci/inference/stage2_diagnostics.py",
+    "oci/inference/stage2_documented_unknown.py",
+    "oci/inference/stage2_sensitivity.py",
     "oci/longitudinal/events.py",
+    "oci/longitudinal/mmai_v23.py",
     "oci/longitudinal/model.py",
     "oci/longitudinal/multimodal_pfn.py",
+    "oci/longitudinal/multimodal_pfn_presets.py",
     "oci/longitudinal/note_numbers.py",
     "oci/longitudinal/training.py",
     "oci/models/causal_forest_head.py",
@@ -106,10 +134,12 @@ METHOD_CODE_FILES = (
     "oci/tabular_pfn/model.py",
     "oci/tabular_pfn/preprocessing.py",
     "oci/tabular_pfn/prior.py",
+    "oci/tabular_pfn/program_prior.py",
     "oci/tabular_pfn/training.py",
 )
 _FLOAT_TEXT = re.compile(r"\d\.\d|\d[eE][-+]\d|\b(?:nan|inf|infinity)\b", re.IGNORECASE)
 _RUN_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
 class SealedOutputError(RuntimeError):
@@ -240,16 +270,21 @@ def build_methods(spec: Mapping[str, Any], only: Iterable[str] | None = None) ->
     return [build_method(entry, repo_root=REPO_ROOT) for entry in entries]
 
 
-def _referenced_spec_hashes(spec: Mapping[str, Any]) -> dict[str, str]:
-    """SHA-256 of every baseline-settings file the methods file references."""
+def _referenced_spec_files(spec: Mapping[str, Any], root: Path = REPO_ROOT) -> dict[str, Path]:
+    """Every baseline-settings file the methods file references, by method name."""
 
-    out: dict[str, str] = {}
+    out: dict[str, Path] = {}
     for entry in spec.get("methods", []):
         ref = entry.get("spec")
         if ref:
-            path = Path(ref) if Path(ref).is_absolute() else REPO_ROOT / ref
-            out[entry["name"]] = _sha256_bytes(path.read_bytes())
+            out[entry["name"]] = Path(ref) if Path(ref).is_absolute() else Path(root) / ref
     return out
+
+
+def _referenced_spec_hashes(spec: Mapping[str, Any], root: Path = REPO_ROOT) -> dict[str, str]:
+    """SHA-256 of every baseline-settings file the methods file references."""
+
+    return {name: _sha256_bytes(path.read_bytes()) for name, path in _referenced_spec_files(spec, root).items()}
 
 
 def code_sha256(files: Sequence[str], directory: Path = EVALUATION_DIR) -> str:
@@ -347,7 +382,7 @@ def _conform(predictions: Sequence[CohortPrediction], spec: CohortSpec) -> list[
             raise SealedRunError(f"{pred.method} predicted {pred.cate.shape[0]} rows for {spec.cohort_id}")
         if not np.all(np.isfinite(pred.cate)):
             raise SealedRunError(f"{pred.method} predicted non-finite CATEs for {spec.cohort_id}")
-        out.append(replace(pred, corpus_id=spec.corpus_key, dgp_id=spec.dgp_key))
+        out.append(replace(pred, corpus_id=spec.cluster_key, dgp_id=spec.dgp_key))
     return out
 
 
@@ -388,14 +423,27 @@ class FrozenRun:
     digest: str
 
     @classmethod
-    def load(cls, store: Path, method_names: Sequence[str], specs: Sequence[CohortSpec]) -> "FrozenRun":
-        expected = {s.cohort_id for s in specs}
+    def load(
+        cls,
+        store: Path,
+        method_names: Sequence[str],
+        specs: Sequence[CohortSpec],
+        *,
+        specs_for: Callable[[str], Sequence[CohortSpec]] | None = None,
+    ) -> "FrozenRun":
+        """Load and re-verify every method's frozen predictions.
+
+        Each method must have frozen exactly ``specs`` (or ``specs_for(name)`` when a
+        run kind scores different methods on different cohort sources).
+        """
+
         by_id = {s.cohort_id: s for s in specs}
         predictions: list[CohortPrediction] = []
         digests: dict[str, str] = {}
         identities: dict[str, dict[str, Any]] = {}
         labels_seen: dict[str, str] = {}
         for name in method_names:
+            expected = {s.cohort_id for s in (specs if specs_for is None else specs_for(name))}
             method_dir = store / name
             frozen_path = method_dir / "frozen.json"
             if not frozen_path.is_file():
@@ -571,20 +619,32 @@ def score_frozen(
     """Per-cohort metric records with arm, generator, N_ctx, and DGP labels.
 
     Estimands: ``true_ite`` on every cohort; ``identified`` (the identified ITE)
-    where it differs from the true ITE; and, on cohorts with query rows outside
+    where it differs from the true ITE; on cohorts with query rows outside
     overlap, ``in_overlap`` and ``outside_overlap`` (the true ITE on those rows
-    only, without the cohort-level ATE).
+    only, without the cohort-level ATE); and the SES-barrier equity strata on
+    primary cells. A stratum record's ``null_draw`` says whether the whole
+    cohort's true ITE is null; ``false_het_sd`` is kept only there (a
+    non-null draw whose effect happens to be constant within the stratum
+    reports none).
+
+    Every record's ``corpus_id`` (the bootstrap cluster) is the cohort's
+    patient world (``CohortSpec.cluster_key``), so corpora derived from one
+    world resample together whatever the frozen predictions recorded.
     """
 
     by_id = {s.cohort_id: s for s in specs}
+    frozen_predictions = [
+        replace(p, corpus_id=by_id[p.cohort_id].cluster_key) if p.cohort_id in by_id else p
+        for p in frozen.predictions
+    ]
     records: list[dict[str, Any]] = []
     scored: list[tuple[str, list[CohortPrediction], dict[str, CohortTruth]]] = []
     for estimand, truths in (("true_ite", bundle.truths), ("identified", bundle.identified)):
-        scored.append((estimand, [p for p in frozen.predictions if p.cohort_id in truths], truths))
+        scored.append((estimand, [p for p in frozen_predictions if p.cohort_id in truths], truths))
     masks = getattr(bundle, "overlap", {}) or {}
     for estimand, inside in (("in_overlap", True), ("outside_overlap", False)):
         preds, truths = [], {}
-        for prediction in frozen.predictions:
+        for prediction in frozen_predictions:
             mask = masks.get(prediction.cohort_id)
             if mask is None or not (mask if inside else ~mask).any():
                 continue
@@ -597,7 +657,7 @@ def score_frozen(
     equity_strata = getattr(bundle, "equity_strata", {}) or {}
     for stratum_name, stratum_masks in equity_strata.items():
         preds, truths = [], {}
-        for prediction in frozen.predictions:
+        for prediction in frozen_predictions:
             spec = by_id.get(prediction.cohort_id)
             if spec is None:
                 continue
@@ -613,6 +673,7 @@ def score_frozen(
             preds.append(sub_prediction)
             truths[prediction.cohort_id] = sub_truth
         scored.append((stratum_name, preds, truths))
+    stratum_names = set(equity_strata)
     for estimand, preds, truths in scored:
         if not truths:
             continue
@@ -620,6 +681,11 @@ def score_frozen(
             spec = by_id[record["cohort_id"]]
             record.update(spec.labels())
             record["estimand"] = estimand
+            if estimand in stratum_names:
+                null_draw = float(np.std(bundle.truths[record["cohort_id"]].true_ite)) <= NULL_TOL
+                record["null_draw"] = bool(null_draw)
+                if not null_draw:
+                    record["false_het_sd"] = None
             for key, value in bundle.metadata.get(spec.dgp_key, {}).items():
                 if isinstance(value, (str, int, bool)) or value is None:
                     record[f"dgp_{key}"] = value
@@ -744,7 +810,8 @@ def _tracked(path: Path, root: Path = REPO_ROOT) -> bool:
 
 @dataclass
 class SealContext:
-    """Provenance inputs for a seal; ``git`` and ``tracked`` are injectable for tests."""
+    """Provenance inputs for a seal; ``git``, ``tracked``, ``repo_root``, and
+    ``required_n_boot`` are injectable for tests."""
 
     methods_spec: Mapping[str, Any]
     methods_sha256: str
@@ -753,11 +820,289 @@ class SealContext:
     ledger: Path = LEDGER_PATH
     git: Callable[[], dict[str, Any]] = git_state
     tracked: Callable[[Path], bool] = _tracked
+    #: Root that Part B's ``file_sha256`` paths and ``FREEZE_FILE`` are relative to.
+    repo_root: Path = REPO_ROOT
+    #: Bootstrap replicates the test tier must use (pre-registration A5).
+    required_n_boot: int | None = DEFAULT_N_BOOT
 
 
-def preflight(paths: RunPaths, ctx: SealContext, identities: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
-    """Refuse a test-tier seal that would break the protocol; return the git state."""
+# ---------------------------------------------------------------------------
+# Pre-registration Part B
 
+_PART_B_HEADING = re.compile(r"^## Part B\b.*$", re.MULTILINE)
+_NEXT_HEADING = re.compile(r"^## ", re.MULTILINE)
+_JSON_FENCE = re.compile(r"^```json[^\n]*\n(.*?)^```[ \t]*$", re.MULTILINE | re.DOTALL)
+
+
+def parse_part_b(
+    text: str,
+    *,
+    schema: str = PART_B_SCHEMA,
+    sections: Sequence[str] = PART_B_SECTIONS,
+) -> dict[str, Any]:
+    """The machine-readable block of the pre-registration's Part B.
+
+    Part B (the section headed ``## Part B``) holds exactly one fenced
+    ``json`` block with ``"schema_version": "oci_preregistration_part_b_v1"``
+    and three maps from a name to a SHA-256 (or ``"pending"``):
+    ``checkpoint_sha256`` (methods-file method name -> checkpoint),
+    ``file_sha256`` (repository-relative path -> file), and
+    ``arm_manifest_sha256`` (export arm -> ``manifest.json``). Other
+    pre-registrations (the prior rounds) pass their own ``schema`` and the
+    ``sections`` that must be non-empty name-to-hash maps.
+    """
+
+    heading = _PART_B_HEADING.search(text)
+    if heading is None:
+        raise SealedRunError("the pre-registration has no '## Part B' section")
+    rest = text[heading.end():]
+    following = _NEXT_HEADING.search(rest)
+    section = rest[: following.start()] if following else rest
+    blocks = []
+    for body in _JSON_FENCE.findall(section):
+        try:
+            value = json.loads(body)
+        except json.JSONDecodeError as exc:
+            raise SealedRunError(f"a Part B JSON block does not parse: {exc}") from None
+        if isinstance(value, dict) and value.get("schema_version") == schema:
+            blocks.append(value)
+    if len(blocks) != 1:
+        raise SealedRunError(f"Part B must hold exactly one {schema} JSON block; found {len(blocks)}")
+    block = blocks[0]
+    for key in sections:
+        section_map = block.get(key)
+        if not isinstance(section_map, dict) or not section_map:
+            raise SealedRunError(f"Part B has no {key} entries")
+        if not all(isinstance(k, str) and isinstance(v, str) for k, v in section_map.items()):
+            raise SealedRunError(f"Part B {key} must map names to SHA-256 strings")
+    return block
+
+
+def _repo_relative(path: Path, root: Path) -> str | None:
+    try:
+        return Path(path).resolve().relative_to(Path(root).resolve()).as_posix()
+    except ValueError:
+        return None
+
+
+def verify_part_b(
+    block: Mapping[str, Any],
+    *,
+    identities: Mapping[str, Mapping[str, Any]],
+    methods_spec: Mapping[str, Any],
+    input_root: Path,
+    arm_manifests: Mapping[str, Mapping[str, Any]],
+    repo_root: Path = REPO_ROOT,
+) -> dict[str, Any]:
+    """Refuse unless Part B is complete and matches the files the sealed run uses.
+
+    Checks every recorded SHA-256 (none may be pending); the scored methods'
+    checkpoint SHA-256s against ``checkpoint_sha256`` (the same set of
+    methods); every referenced baseline-settings file, and ``FREEZE_FILE``,
+    against ``file_sha256`` (with every other listed file); each listed arm's
+    ``manifest.json`` under ``input_root``; that every baseline-settings file
+    is tuned (``status`` ``validation_tuned``); and that every scored arm's
+    manifest carries the freeze record. Returns the verified hashes.
+    """
+
+    root = Path(repo_root)
+    pending = sorted(
+        f"{key}:{name}" for key in PART_B_SECTIONS for name, value in block[key].items()
+        if not _SHA256.match(value)
+    )
+    if pending:
+        raise SealedRunError(f"Part B of the pre-registration is incomplete (pending: {pending})")
+
+    scored = {name: str(identity["checkpoint_sha256"]) for name, identity in identities.items()
+              if identity.get("checkpoint_sha256")}
+    recorded = dict(block["checkpoint_sha256"])
+    if set(scored) != set(recorded):
+        raise SealedRunError(
+            f"Part B records checkpoints for {sorted(recorded)} but the run scores checkpoints of {sorted(scored)}"
+        )
+    wrong = sorted(name for name, sha in scored.items() if recorded[name] != sha)
+    if wrong:
+        raise SealedRunError(f"checkpoint SHA-256 differs from Part B for {wrong}")
+
+    files = dict(block["file_sha256"])
+    required: dict[str, str] = {}
+    for name, path in _referenced_spec_files(methods_spec, root).items():
+        rel = _repo_relative(path, root)
+        if rel is None:
+            raise SealedRunError(f"{name}: baseline settings {path} are outside the repository")
+        required[rel] = f"baseline settings of {name}"
+    required[FREEZE_FILE] = "the heldout_bench freeze record"
+    missing = sorted(rel for rel in required if rel not in files)
+    if missing:
+        raise SealedRunError(f"Part B does not record {missing}")
+    for rel, sha in sorted(files.items()):
+        path = root / rel
+        if not path.is_file():
+            raise SealedRunError(f"Part B records {rel}, which does not exist")
+        if _sha256_bytes(path.read_bytes()) != sha:
+            raise SealedRunError(f"{rel} differs from its Part B SHA-256")
+    for name, path in _referenced_spec_files(methods_spec, root).items():
+        status = json.loads(path.read_text(encoding="utf-8")).get("status")
+        if status != TUNED_SETTINGS_STATUS:
+            raise SealedRunError(
+                f"{name}: baseline settings {path.name} have status {status!r}, not {TUNED_SETTINGS_STATUS!r}"
+            )
+
+    manifests = dict(block["arm_manifest_sha256"])
+    for arm, sha in sorted(manifests.items()):
+        path = Path(input_root) / arm / "manifest.json"
+        if not path.is_file():
+            raise SealedRunError(f"Part B records the {arm} manifest, which is not under {input_root}")
+        if _sha256_bytes(path.read_bytes()) != sha:
+            raise SealedRunError(f"the {arm} manifest differs from its Part B SHA-256")
+
+    freeze = json.loads((root / FREEZE_FILE).read_text(encoding="utf-8"))
+    unfrozen = sorted(arm for arm, manifest in arm_manifests.items() if manifest.get("freeze") != freeze)
+    if unfrozen:
+        raise SealedRunError(f"arms {unfrozen} were not generated under {FREEZE_FILE}")
+    return {"part_b_sha256": _sha256_json(dict(block)), "freeze_sha256": files[FREEZE_FILE]}
+
+
+# ---------------------------------------------------------------------------
+# Run kinds
+
+
+class RunKind:
+    """How one kind of sealed run reads, guards, scores, stores, and reports.
+
+    The base class is the single-run evaluation of the heldout_bench arms
+    (``sealed_2026-12-09``): it reads the arms of a tier with
+    :class:`~oci.evaluation.heldout_data.HeldoutInputReader` (designed draws only),
+    loads truth with :func:`~oci.evaluation.heldout_data.load_truths`, verifies the
+    pre-registration's Part B with :func:`verify_part_b`, and reports with
+    :mod:`oci.evaluation.sealed_report`. Other kinds (the prior rounds of
+    ``oci.rounds``) subclass it and are added with :func:`register_run_kind`; the
+    test-tier guards, freezing, the ledger entry, and the bootstrap are shared.
+    """
+
+    #: Ledger event of a sealed run of this kind (one per kind and tier).
+    seal_event = "sealed_run"
+    #: Ledger event and tier of its unseal.
+    unseal_event = "unseal"
+    unseal_tier = "test"
+    #: Tiers whose runs are blinded (results only under the sealed root, hashes on the console).
+    sealed_tiers: frozenset[str] = SEALED_TIERS
+    #: Scoring code (relative to ``eval_code_dir``) and method code (relative to the
+    #: repository root) whose SHA-256s enter the ledger entry.
+    eval_code_files: tuple[str, ...] = EVAL_CODE_FILES
+    eval_code_dir: Path = EVALUATION_DIR
+    method_code_files: tuple[str, ...] = METHOD_CODE_FILES
+    #: Pre-registration ``unseal`` verifies when the ledger entry records no path.
+    default_preregistration: Path = DEFAULT_PREREGISTRATION
+
+    def __init__(self, name: str) -> None:
+        if not _RUN_LABEL.match(name):
+            raise SealedRunError(f"unsafe run kind {name!r}")
+        self.name = name
+
+    # -- where things live
+
+    def oracle_data(self, sealed_root: Path) -> Path:
+        return Path(sealed_root) / ORACLE_DATA_DIR
+
+    def store_dir(self, sealed_root: Path) -> Path:
+        return Path(sealed_root) / "sealed_runs" / self.name / "predictions"
+
+    def results_path(self, sealed_root: Path) -> Path:
+        return Path(sealed_root) / "sealed_results" / f"{self.name}.json"
+
+    def unsealed_dir(self, sealed_root: Path) -> Path:
+        return Path(sealed_root) / "unsealed"
+
+    # -- inputs and truth
+
+    def reader(self, paths: "RunPaths") -> Any:
+        """The input reader of a run (designed draws of the tier's arms)."""
+
+        return HeldoutInputReader(paths.input_root, TIER_ARMS[paths.tier], allow_sealed=paths.sealed)
+
+    def method_specs(self, name: str, specs: Sequence[Any], methods_spec: Mapping[str, Any]) -> Sequence[Any]:
+        """The cohorts a method predicts (every cohort)."""
+
+        return specs
+
+    def load_truths(self, paths: "RunPaths", specs: Sequence[Any], *, frozen_digest: str,
+                    verified_digest: str, reader: Any) -> Any:
+        return load_truths(paths.oracle_data, specs, frozen_digest=frozen_digest,
+                           verified_digest=verified_digest, reader=reader,
+                           allow_sealed=paths.tier in SEALED_TIERS)
+
+    # -- protocol
+
+    def verify_protocol(self, paths: "RunPaths", ctx: "SealContext", identities: Mapping[str, Mapping[str, Any]],
+                        *, n_boot: int, arm_manifests: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+        """Check the committed pre-registration against the run; returns the verified hashes."""
+
+        block = parse_part_b(Path(ctx.preregistration).read_text(encoding="utf-8"))
+        return verify_part_b(block, identities=identities, methods_spec=ctx.methods_spec,
+                             input_root=paths.input_root, arm_manifests=arm_manifests,
+                             repo_root=ctx.repo_root)
+
+    def ledger_fields(self, verified: Mapping[str, Any]) -> dict[str, Any]:
+        """Protocol fields of the ledger entry (float-free)."""
+
+        return {"part_b_sha256": verified["part_b_sha256"], "freeze_sha256": verified["freeze_sha256"]}
+
+    # -- reports
+
+    def summarize(self, records: Sequence[Mapping[str, Any]], methods_spec: Mapping[str, Any], *,
+                  n_boot: int) -> dict[str, Any]:
+        from oci.evaluation import sealed_report
+
+        return sealed_report.summarize_run(records, methods_spec, n_boot=n_boot)
+
+    def markdown(self, summary: Mapping[str, Any], *, title: str) -> str:
+        from oci.evaluation import sealed_report
+
+        return sealed_report.markdown_run(summary, title=title)
+
+    def unsealed_report(self, payload: Mapping[str, Any], *, n_boot: int) -> tuple[str, dict[str, Any]]:
+        from oci.evaluation import sealed_report
+
+        return sealed_report.unsealed_report(payload, n_boot=n_boot)
+
+
+#: The single-run kind; also the behaviour of unregistered validation and pilot labels.
+DEFAULT_RUN_KIND = RunKind(RUN_KINDS[0])
+RUN_KIND_REGISTRY: dict[str, RunKind] = {DEFAULT_RUN_KIND.name: DEFAULT_RUN_KIND}
+
+
+def register_run_kind(kind: RunKind, *, replace_existing: bool = False) -> RunKind:
+    """Add a run kind (``oci.rounds`` registers its round and reserve kinds)."""
+
+    current = RUN_KIND_REGISTRY.get(kind.name)
+    if current is not None and current is not kind and not replace_existing:
+        if type(current) is type(kind) and vars(current) == vars(kind):
+            return current
+        raise SealedRunError(f"run kind {kind.name!r} is already registered")
+    RUN_KIND_REGISTRY[kind.name] = kind
+    return kind
+
+
+def run_kind(name: str) -> RunKind:
+    """The registered kind of a run label (unregistered labels behave like the single run)."""
+
+    return RUN_KIND_REGISTRY.get(name, DEFAULT_RUN_KIND)
+
+
+def preflight(
+    paths: RunPaths,
+    ctx: SealContext,
+    identities: Mapping[str, Mapping[str, Any]],
+    *,
+    n_boot: int = DEFAULT_N_BOOT,
+    arm_manifests: Mapping[str, Mapping[str, Any]] | None = None,
+    kind: RunKind | None = None,
+) -> dict[str, Any]:
+    """Refuse a test-tier seal that would break the protocol; return the git state
+    (with ``part_b`` holding the verified protocol hashes on the test tier)."""
+
+    kind = kind or run_kind(paths.run_kind)
     state = ctx.git()
     if not paths.sealed:
         return state
@@ -767,12 +1112,15 @@ def preflight(paths: RunPaths, ctx: SealContext, identities: Mapping[str, Mappin
         raise SealedRunError("a sealed run needs --preregistration")
     if not ctx.tracked(Path(ctx.preregistration)):
         raise SealedRunError("the pre-registration must be committed")
-    entries = [e for e in read_ledger(ctx.ledger) if e.get("event") == "sealed_run" and e.get("tier") == paths.tier]
+    entries = [e for e in read_ledger(ctx.ledger) if e.get("event") == kind.seal_event and e.get("tier") == paths.tier]
     if any(e.get("run_kind") == paths.run_kind for e in entries):
         raise SealedRunError(f"{paths.run_kind} is already sealed for the {paths.tier} tier")
     if paths.results.exists():
         raise SealedRunError(f"{paths.results} already exists")
-    return state
+    if ctx.required_n_boot is not None and int(n_boot) != int(ctx.required_n_boot):
+        raise SealedRunError(f"the sealed run uses the pre-registered n_boot={ctx.required_n_boot}; got {n_boot}")
+    verified = kind.verify_protocol(paths, ctx, identities, n_boot=int(n_boot), arm_manifests=arm_manifests or {})
+    return {**state, "part_b": verified}
 
 
 def seal(
@@ -784,33 +1132,42 @@ def seal(
     *,
     n_boot: int = DEFAULT_N_BOOT,
     extra_payload: Mapping[str, Any] | None = None,
+    kind: RunKind | None = None,
 ) -> dict[str, Any]:
-    """Verify frozen predictions, load the oracle, score, and store (and for the test tier, log)."""
+    """Verify frozen predictions, load the oracle, score, and store (and for the test tier, log).
 
+    ``kind`` defaults to the registered kind of ``paths.run_kind``; it supplies the
+    cohorts each method predicted, the truth loader, the protocol check, the ledger
+    fields, and the summary.
+    """
+
+    kind = kind or run_kind(paths.run_kind)
     specs = reader.cohorts()
-    frozen = FrozenRun.load(paths.store, method_names, specs)
-    state = preflight(paths, ctx, frozen.identities)
+
+    def specs_for(name: str) -> Sequence[Any]:
+        return kind.method_specs(name, specs, ctx.methods_spec)
+
+    frozen = FrozenRun.load(paths.store, method_names, specs, specs_for=specs_for)
+    state = preflight(paths, ctx, frozen.identities, n_boot=n_boot,
+                      arm_manifests={arm: reader.manifest(arm) for arm in reader.arms}, kind=kind)
     manifest_sha = reader.manifest_sha256()
     input_hashes = reader.freeze()
-    verified = FrozenRun.load(paths.store, method_names, specs).digest
+    verified = FrozenRun.load(paths.store, method_names, specs, specs_for=specs_for).digest
     log.emit("predictions verified", methods=len(method_names), cohorts=len(specs),
              predictions=len(frozen.predictions), digest=frozen.digest)
-
-    from oci.evaluation import sealed_report
 
     error_path = paths.results.with_suffix(".error.txt")
     try:
         with _silenced(paths.sealed):
-            bundle = load_truths(
-                paths.oracle_data,
+            bundle = kind.load_truths(
+                paths,
                 specs,
                 frozen_digest=frozen.digest,
                 verified_digest=verified,
                 reader=reader,
-                allow_sealed=paths.tier in SEALED_TIERS,
             )
             records = score_frozen(frozen, specs, bundle)
-            summary = sealed_report.summarize_run(records, ctx.methods_spec, n_boot=n_boot)
+            summary = kind.summarize(records, ctx.methods_spec, n_boot=n_boot)
     except Exception:
         if not paths.sealed:
             raise
@@ -831,6 +1188,7 @@ def seal(
         "method_digests": frozen.method_digests,
         "manifest_sha256": manifest_sha,
         "oracle_hashes": bundle.hashes,
+        "n_boot": int(n_boot),
         "records": records,
         "summary": summary,
         **dict(extra_payload or {}),
@@ -842,9 +1200,10 @@ def seal(
     paths.results.write_bytes(data)
     results_sha = _sha256_bytes(data)
     if paths.sealed:
-        prereg_sha = _sha256_bytes(Path(ctx.preregistration).read_bytes())
+        prereg_path = Path(ctx.preregistration)
+        prereg_sha = _sha256_bytes(prereg_path.read_bytes())
         entry = {
-            "event": "sealed_run",
+            "event": kind.seal_event,
             "tier": paths.tier,
             "run_kind": paths.run_kind,
             "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -853,10 +1212,13 @@ def seal(
             "manifest_sha256": manifest_sha,
             "tier_registry_sha256": ctx.registry.sha256,
             "preregistration_sha256": prereg_sha,
+            "preregistration_path": _repo_relative(prereg_path, REPO_ROOT) or str(prereg_path.resolve()),
+            **kind.ledger_fields(state["part_b"]),
+            "n_boot": int(n_boot),
             "methods_sha256": ctx.methods_sha256,
-            "baseline_spec_sha256": _sha256_json(_referenced_spec_hashes(ctx.methods_spec)),
-            "eval_code_sha256": code_sha256(EVAL_CODE_FILES),
-            "method_code_sha256": code_sha256(METHOD_CODE_FILES, REPO_ROOT),
+            "baseline_spec_sha256": _sha256_json(_referenced_spec_hashes(ctx.methods_spec, ctx.repo_root)),
+            "eval_code_sha256": code_sha256(kind.eval_code_files, kind.eval_code_dir),
+            "method_code_sha256": code_sha256(kind.method_code_files, REPO_ROOT),
             "method_identity_sha256": {n: _identity_sha(i) for n, i in frozen.identities.items()},
             "checkpoint_sha256": {
                 n: i.get("checkpoint_sha256") for n, i in frozen.identities.items()
@@ -873,7 +1235,7 @@ def seal(
         append_ledger(ctx.ledger, entry)
         log.emit("sealed", tier=paths.tier, run_kind=paths.run_kind, results_sha256=results_sha)
     else:
-        report = sealed_report.markdown_run(summary, title=f"{paths.tier} / {paths.run_kind}")
+        report = kind.markdown(summary, title=f"{paths.tier} / {paths.run_kind}")
         (paths.results.parent / "report.md").write_text(report + "\n", encoding="utf-8")
         log.block(report)
     return {"results_sha256": results_sha, "prediction_digest": frozen.digest}
@@ -913,29 +1275,84 @@ def status(ledger: Path, log: SealedLog) -> None:
         )
 
 
-def unseal(
-    sealed_root: str | Path, ledger: Path, log: SealedLog, *, n_boot: int = DEFAULT_N_BOOT
-) -> Path:
-    """Verify the sealed test run against the ledger and publish the unsealed report."""
+def verify_sealed_results(
+    sealed_root: str | Path,
+    ledger: Path,
+    *,
+    kind: RunKind | None = None,
+    n_boot: int | None = None,
+    preregistration: str | Path | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], int]:
+    """``(ledger entry, results payload, n_boot)`` of a kind's one sealed run, verified.
 
+    The pre-registration (``preregistration``, else the path the ledger entry
+    records, else the kind's default) must still hash to the entry's
+    ``preregistration_sha256``, the results file to its ``sealed_results_sha256``,
+    and ``n_boot`` (when given) must equal the recorded value.
+    """
+
+    kind = kind or DEFAULT_RUN_KIND
     root = Path(sealed_root)
-    kind = RUN_KINDS[0]
     entries = [
         e for e in read_ledger(ledger)
-        if e.get("event") == "sealed_run" and e.get("tier") == "test" and e.get("run_kind") == kind
+        if e.get("event") == kind.seal_event and e.get("tier") == kind.unseal_tier and e.get("run_kind") == kind.name
     ]
     if len(entries) != 1:
-        raise SealedRunError(f"unseal needs exactly one sealed {kind}; the ledger has {len(entries)}")
+        raise SealedRunError(f"unseal needs exactly one sealed {kind.name}; the ledger has {len(entries)}")
     entry = entries[0]
-    path = root / "sealed_results" / f"{kind}.json"
+    if preregistration is not None:
+        prereg_path = Path(preregistration)
+    elif entry.get("preregistration_path"):
+        recorded_path = Path(entry["preregistration_path"])
+        prereg_path = recorded_path if recorded_path.is_absolute() else REPO_ROOT / recorded_path
+    else:
+        prereg_path = kind.default_preregistration
+    if not prereg_path.is_file():
+        raise SealedRunError(f"the pre-registration {prereg_path} is missing; refusing to unseal")
+    if _sha256_bytes(prereg_path.read_bytes()) != entry.get("preregistration_sha256"):
+        raise SealedRunError(
+            "the pre-registration differs from the one sealed (preregistration_sha256); refusing to unseal"
+        )
+    recorded_n_boot = entry.get("n_boot")
+    if not isinstance(recorded_n_boot, int) or isinstance(recorded_n_boot, bool):
+        raise SealedRunError("the sealed run did not record n_boot; refusing to unseal")
+    if n_boot is not None and int(n_boot) != recorded_n_boot:
+        raise SealedRunError(f"the sealed run used n_boot={recorded_n_boot}; refusing n_boot={n_boot}")
+    path = kind.results_path(root)
     data = path.read_bytes()
     if _sha256_bytes(data) != entry["sealed_results_sha256"]:
         raise SealedRunError(f"{path.name} does not match its ledger hash")
     payload = json.loads(data.decode("utf-8"))
-    from oci.evaluation import sealed_report
+    if payload.get("n_boot") != recorded_n_boot:
+        raise SealedRunError("the sealed results and the ledger disagree on n_boot")
+    return entry, payload, recorded_n_boot
 
-    report_md, report = sealed_report.unsealed_report(payload, n_boot=n_boot)
-    out_dir = root / "unsealed"
+
+def unseal(
+    sealed_root: str | Path,
+    ledger: Path,
+    log: SealedLog,
+    *,
+    n_boot: int | None = None,
+    preregistration: str | Path | None = None,
+    kind: RunKind | None = None,
+) -> Path:
+    """Verify the sealed test run against the ledger and publish the unsealed report.
+
+    The pre-registration (``preregistration``, else the path the ledger entry
+    records) must still hash to the entry's ``preregistration_sha256``, the
+    results file to its ``sealed_results_sha256``, and the report uses the
+    recorded ``n_boot`` (a different ``n_boot`` is refused). ``kind`` defaults
+    to ``sealed_2026-12-09``.
+    """
+
+    kind = kind or DEFAULT_RUN_KIND
+    root = Path(sealed_root)
+    entry, payload, recorded_n_boot = verify_sealed_results(
+        root, ledger, kind=kind, n_boot=n_boot, preregistration=preregistration
+    )
+    report_md, report = kind.unsealed_report(payload, n_boot=recorded_n_boot)
+    out_dir = kind.unsealed_dir(root)
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "report.md").write_text(report_md + "\n", encoding="utf-8")
     (out_dir / "report.json").write_text(
@@ -944,11 +1361,13 @@ def unseal(
     append_ledger(
         ledger,
         {
-            "event": "unseal",
-            "tier": "test",
-            "run_kind": kind,
+            "event": kind.unseal_event,
+            "tier": kind.unseal_tier,
+            "run_kind": kind.name,
             "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "sealed_results_sha256": entry["sealed_results_sha256"],
+            "preregistration_sha256": entry["preregistration_sha256"],
+            "n_boot": recorded_n_boot,
             "report_sha256": _sha256_bytes((out_dir / "report.md").read_bytes()),
         },
     )
@@ -1054,7 +1473,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("unseal")
     p.add_argument("--ledger", default=str(LEDGER_PATH))
     p.add_argument("--sealed-root", default=None)
-    p.add_argument("--n-boot", type=int, default=DEFAULT_N_BOOT)
+    p.add_argument("--preregistration", default=None,
+                   help="pre-registration to verify (default: the path the ledger entry records)")
+    p.add_argument("--n-boot", type=int, default=None,
+                   help="must equal the sealed run's recorded n_boot (default: the recorded value)")
     p = sub.add_parser("ceiling", help="the methods of an oracle-covariate methods file on true covariates")
     p.add_argument("--tier", required=True, choices=sorted(TIER_ARMS))
     p.add_argument("--methods", required=True, help="oracle-covariate methods file (oci_sealed_methods_v1)")
@@ -1081,13 +1503,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         root = args.sealed_root or os.environ.get(ORACLE_ENV)
         if not root:
             raise SealedRunError(f"set {ORACLE_ENV} (or --sealed-root)")
-        unseal(root, Path(args.ledger), SealedLog(sealed=False), n_boot=args.n_boot)
+        unseal(root, Path(args.ledger), SealedLog(sealed=False), n_boot=args.n_boot,
+               preregistration=args.preregistration)
         return 0
     paths = resolve_paths(args.tier, args.run_kind, input_root=args.input_root,
                           sealed_root=args.sealed_root, out=args.out)
     log = SealedLog(sealed=paths.sealed)
     spec, methods_sha = load_methods_file(args.methods)
-    reader = HeldoutInputReader(paths.input_root, TIER_ARMS[args.tier], allow_sealed=paths.sealed)
+    reader = run_kind(args.run_kind).reader(paths)
     names = [entry["name"] for entry in spec["methods"]]
     log.emit("export", tier=args.tier, arms=",".join(reader.arms), cohorts=len(reader.cohorts()),
              methods_sha256=methods_sha)

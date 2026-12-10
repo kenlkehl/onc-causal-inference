@@ -1,0 +1,48 @@
+{
+  "schema_version": "oci_prior_rounds_program_v1",
+  "rule": "Settings of the rolling held-out rounds of the program prior (python -m oci.rounds; docs/design_notes/prior_rounds_protocol.md). Change only between rounds, with the user's approval; every round's pre-registration records this file's SHA-256.",
+  "splits": {"val": 0.4, "test": 0.6},
+  "targets": {"tabular": 24, "tabular_small_p_min": 8, "small_p_max": 5, "table": 12},
+  "reserve_targets": {"tabular": 24, "tabular_small_p_min": 8, "table": 12},
+  "submission_cap_multiplier": 3,
+  "novelty": {
+    "dl_quantile": 95,
+    "quantile_samples": 2000,
+    "quantile_seed": 20261210,
+    "dl_buckets": [50, 95, 99],
+    "accept_out_of_support": {"tabular": true, "table": false}
+  },
+  "draws_per_spec": 3,
+  "tabular": {
+    "query_rows": 200,
+    "context_pool": 2000,
+    "n_ctx_grid": [50, 100, 200, 400, 800, 2000],
+    "min_arm_rows": 2
+  },
+  "corpus_pools": {
+    "val": {"arm": "validation"},
+    "test": {"arm": "test_iid"},
+    "reserve": {"arm": "test_shift", "standard_arms": ["test_iid", "test_shift"]}
+  },
+  "rebuild_every_rounds": 3,
+  "n_boot": 10000,
+  "feedback_n_boot": 2000,
+  "p_buckets": [[1, 1], [2, 2], [3, 5], [6, 10], [11, 30], [31, 100], [101, null]],
+  "tag_vocabulary": [
+    "nonmonotone-modifier",
+    "interaction",
+    "threshold-rule",
+    "heavy-tail-covariates",
+    "informative-missingness",
+    "presence-cadence",
+    "few-variables",
+    "many-weak-confounders",
+    "near-positivity",
+    "measurement-error",
+    "crossover",
+    "rare-subgroup",
+    "link-misspecification",
+    "correlated-confounders",
+    "null-effect"
+  ]
+}

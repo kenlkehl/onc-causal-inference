@@ -48,10 +48,11 @@ FIXED_FORMAT_VERSION = 2
 
 
 def checkpoint_format_version(cfg: "TabularModelConfig") -> int:
-    """1 for legacy numerics (format 1 behaviour); 2 when ``loo_mode`` or ``zero_x2_binary`` differ."""
+    """1 for legacy numerics (format 1 behaviour); 2 when ``loo_mode``, ``zero_x2_binary``, or
+    ``small_p_fixes`` differ from the legacy defaults."""
 
-    return CHECKPOINT_FORMAT_VERSION if (cfg.loo_mode == "clamp_legacy" and not cfg.zero_x2_binary) \
-        else FIXED_FORMAT_VERSION
+    legacy = cfg.loo_mode == "clamp_legacy" and not cfg.zero_x2_binary and not cfg.small_p_fixes
+    return CHECKPOINT_FORMAT_VERSION if legacy else FIXED_FORMAT_VERSION
 
 
 @dataclass(frozen=True)
@@ -79,6 +80,14 @@ class TabularModelConfig:
     loo_mode: str = "clamp_legacy"  # "clamp_legacy" | "exact"
     loo_max_leverage: float = 0.98  # used by loo_mode="exact"
     zero_x2_binary: bool = False
+    # Small-P fixes (format 2; off reproduces the legacy model bit for bit):
+    #   * ``mean_top3_corr`` averages over min(3, P - 1) other columns (not the masked self-zero);
+    #   * role calibration (Saerens EM) is skipped when P < ``small_p_em_min_features``;
+    #   * a column constant when observed but sometimes missing keeps its missingness channel
+    #     ``M_c`` and its presence statistics (it is screened, gated, and attended like any column);
+    #   * the saturating channel ``X_sat`` is zeroed on two-valued columns (a duplicate of X there).
+    small_p_fixes: bool = False
+    small_p_em_min_features: int = 8
 
     def __post_init__(self):
         if (
@@ -112,6 +121,8 @@ class TabularModelConfig:
             raise ValueError(f"loo_mode must be one of {LOO_MODES}")
         if not 0.0 < self.loo_max_leverage <= 1.0:
             raise ValueError("loo_max_leverage must be in (0, 1]")
+        if self.small_p_em_min_features < 0:
+            raise ValueError("small_p_em_min_features must be >= 0")
 
 
 @dataclass
@@ -178,6 +189,10 @@ class TabularMemory:
     cate_pair_valid: torch.Tensor | None = None
     g_ptau: torch.Tensor | None = None
     x2_valid: torch.Tensor | None = None  # (P,) bool; set when cfg.zero_x2_binary
+    # Set when cfg.small_p_fixes: columns that take part in screening and whose M_c is kept
+    # (value-valid or presence-only), and columns whose X_sat channel is kept (> 2 values).
+    active_col: torch.Tensor | None = None  # (P,) bool
+    xsat_valid: torch.Tensor | None = None  # (P,) bool
 
     def max_gate(self, kind: str) -> torch.Tensor:
         if kind == "er":
@@ -360,8 +375,12 @@ def _compute_v3_basis_context(
     M_s: torch.Tensor,
     obs: torch.Tensor,
     valid_col: torch.Tensor,
+    *,
+    miss_valid: torch.Tensor | None = None,
 ):
-    """Smooth C^inf saturating threshold/outlier basis (X_sat) + variance-gated missingness (M_c)."""
+    """Smooth C^inf saturating threshold/outlier basis (X_sat) + variance-gated missingness (M_c).
+
+    ``M_c`` is masked by ``miss_valid`` when given (else by ``valid_col``)."""
     xsat_raw = torch.tanh(1.5 * X_s) * obs
     xsat_mean = xsat_raw.mean(dim=0, keepdim=True)
     xsat_c = xsat_raw - xsat_mean
@@ -373,7 +392,8 @@ def _compute_v3_basis_context(
     miss_var = miss_c.square().mean(dim=0, keepdim=True)
     miss_sd = miss_var.sqrt().clamp_min(1e-3)
     miss_weight = (miss_var / (miss_var + 2e-3)).sqrt()
-    M_c = ((miss_c / miss_sd) * miss_weight).clamp(-6.0, 6.0) * valid_col.float().unsqueeze(0)
+    m_mask = valid_col if miss_valid is None else miss_valid
+    M_c = ((miss_c / miss_sd) * miss_weight).clamp(-6.0, 6.0) * m_mask.float().unsqueeze(0)
     return X_sat, M_c, xsat_mean, xsat_sd, miss_mean, miss_sd, miss_weight
 
 
@@ -388,10 +408,13 @@ def _apply_v3_basis(
     miss_mean: torch.Tensor,
     miss_sd: torch.Tensor,
     miss_weight: torch.Tensor,
+    *,
+    miss_valid: torch.Tensor | None = None,
 ):
     xsat_raw = torch.tanh(1.5 * X_s) * obs
     X_sat = ((xsat_raw - xsat_mean) / xsat_sd).clamp(-6.0, 6.0) * valid_col.float().unsqueeze(0)
-    M_c = (((M_s - miss_mean) / miss_sd) * miss_weight).clamp(-6.0, 6.0) * valid_col.float().unsqueeze(0)
+    m_mask = valid_col if miss_valid is None else miss_valid
+    M_c = (((M_s - miss_mean) / miss_sd) * miss_weight).clamp(-6.0, 6.0) * m_mask.float().unsqueeze(0)
     return X_sat, M_c
 
 
@@ -461,8 +484,15 @@ def _column_sufficient_stats(
     *,
     X_sat: torch.Tensor | None = None,
     M_c: torch.Tensor | None = None,
+    small_p_fixes: bool = False,
+    value_valid: torch.Tensor | None = None,
 ):
-    """Compute 24-d (v1/v2) or 32-d (v3) strictly observational per-column descriptors in O(N * P)."""
+    """Compute 24-d (v1/v2) or 32-d (v3) strictly observational per-column descriptors in O(N * P).
+
+    ``valid_col`` masks the descriptors and priorities. With ``small_p_fixes``,
+    ``mean_top3_corr`` averages over ``min(3, P - 1)`` other columns (0 when P = 1), and the
+    value-shape descriptors (endpoint mass, tail fraction) are zeroed where ``value_valid``
+    is False (presence-only columns, whose standardized values are all zero)."""
     n, p = X_s.shape
     t_f = t.float()
     y_f = y.float()
@@ -517,8 +547,17 @@ def _column_sufficient_stats(
     self_mask = torch.arange(p, device=X_s.device)[:, None] == ref_idx[None, :]
     corr_ref = corr_ref.masked_fill(self_mask, 0.0)
     max_corr = corr_ref.max(dim=1).values
-    k3 = min(3, k_ref)
-    mean_top3_corr = torch.topk(corr_ref, k3, dim=1).values.mean(dim=1)
+    if small_p_fixes:
+        k3 = min(3, p - 1)
+        mean_top3_corr = (
+            torch.topk(corr_ref, k3, dim=1).values.mean(dim=1) if k3 >= 1 else torch.zeros_like(max_corr)
+        )
+        if value_valid is not None:
+            near_end = near_end * value_valid.float()
+            tail_frac = tail_frac * value_valid.float()
+    else:
+        k3 = min(3, k_ref)
+        mean_top3_corr = torch.topk(corr_ref, k3, dim=1).values.mean(dim=1)
 
     stat_list = [
         r_t,
@@ -1195,19 +1234,40 @@ class SparseTabularCausalPFN(nn.Module):
             X_s, X2_s, M_s, col_mean, col_sd, x2_mean, x2_sd, valid_col = _standardize_context(
                 X_ctx, M_ctx
             )
+            small_p = bool(self.cfg.small_p_fixes)
             x2_valid = None
+            multi_valued = None
+            if self.cfg.zero_x2_binary or small_p:
+                multi_valued = _x2_valid_columns(X_ctx, valid_col)
             if self.cfg.zero_x2_binary:
-                x2_valid = _x2_valid_columns(X_ctx, valid_col)
+                x2_valid = multi_valued
                 X2_s = X2_s * x2_valid.float().unsqueeze(0)
+            # ``active_col``: columns that are screened, gated, and attended. Legacy: the
+            # value-valid columns. Small-P fixes: also presence-only columns (constant when
+            # observed, missingness varying), which keep their M_c channel.
+            active_col = valid_col
+            if small_p:
+                miss_var = M_s.var(dim=0, unbiased=False)
+                active_col = valid_col | (miss_var > 1e-10)
             X_sat = M_c = xsat_mean = xsat_sd = miss_mean = miss_sd = miss_weight = None
             if v3:
                 obs_ctx = torch.isfinite(X_ctx.float()).float()
                 X_sat, M_c, xsat_mean, xsat_sd, miss_mean, miss_sd, miss_weight = (
-                    _compute_v3_basis_context(X_s, M_s, obs_ctx, valid_col)
+                    _compute_v3_basis_context(
+                        X_s, M_s, obs_ctx, valid_col, miss_valid=active_col if small_p else None
+                    )
                 )
-            col_stats, raw_nuis_prio = _column_sufficient_stats(
-                X_s, X2_s, M_s, t_f, y_f, valid_col, X_sat=X_sat, M_c=M_c
-            )
+                if small_p:
+                    X_sat = X_sat * multi_valued.float().unsqueeze(0)
+            if small_p:
+                col_stats, raw_nuis_prio = _column_sufficient_stats(
+                    X_s, X2_s, M_s, t_f, y_f, active_col, X_sat=X_sat, M_c=M_c,
+                    small_p_fixes=True, value_valid=valid_col,
+                )
+            else:
+                col_stats, raw_nuis_prio = _column_sufficient_stats(
+                    X_s, X2_s, M_s, t_f, y_f, valid_col, X_sat=X_sat, M_c=M_c
+                )
 
             # 2. O(P) Round-1 Column Role Encoder & Nuisance Screening
             h_col = self.col_in(col_stats)
@@ -1215,7 +1275,7 @@ class SparseTabularCausalPFN(nn.Module):
                 h_col = blk(h_col)
             nuis_screen_logits = self.nuis_screen_head(h_col).squeeze(-1)
             nuis_score = raw_nuis_prio + 1.5 * nuis_screen_logits
-            nuis_score = torch.where(valid_col, nuis_score, nuis_score.new_full((), -1e5))
+            nuis_score = torch.where(active_col, nuis_score, nuis_score.new_full((), -1e5))
 
             k1 = min(p, self.cfg.top_k_nuis)
             nuis_idx = torch.topk(nuis_score, k1, largest=True).indices  # canonical score order
@@ -1232,7 +1292,7 @@ class SparseTabularCausalPFN(nn.Module):
             for layer in self.nuis_col_layers:
                 h_nuis = layer(h_nuis, corr_nuis)
             nuis_gates = torch.sigmoid(self.nuis_gate_head(h_nuis)).clamp(1e-3, 1.0)
-            v_nuis = valid_col[nuis_idx].float()
+            v_nuis = active_col[nuis_idx].float()
 
             g_e_sat = g_e_miss = g_er_sat = g_er_miss = g_m_sat = g_m_miss = None
             if v3:
@@ -1381,7 +1441,7 @@ class SparseTabularCausalPFN(nn.Module):
             t_res = t_f - e_r_loo
             y_res = y_f - m_loo
             rob_feats, raw_mod_prio = _robinson_all_p_stats(
-                X_s, X2_s, t_res, y_res, valid_col, X_sat=X_sat, M_c=M_c
+                X_s, X2_s, t_res, y_res, active_col, X_sat=X_sat, M_c=M_c
             )
             epi_cand_a = epi_cand_b = None
             if v4:
@@ -1398,7 +1458,7 @@ class SparseTabularCausalPFN(nn.Module):
                 )
                 rob_feats = torch.cat([rob_feats, cm_feats], dim=-1)
                 raw_mod_prio = torch.where(
-                    valid_col, raw_mod_prio + cm_prio, raw_mod_prio.new_full((), -1e4)
+                    active_col, raw_mod_prio + cm_prio, raw_mod_prio.new_full((), -1e4)
                 )
                 if v5:
                     k_cand = (
@@ -1411,7 +1471,7 @@ class SparseTabularCausalPFN(nn.Module):
                     )
                     rob_feats = torch.cat([rob_feats, epi_feats], dim=-1)
                     raw_mod_prio = torch.where(
-                        valid_col, raw_mod_prio + epi_prio, raw_mod_prio.new_full((), -1e4)
+                        active_col, raw_mod_prio + epi_prio, raw_mod_prio.new_full((), -1e4)
                     )
             h_col2 = h_col + self.rob_update(torch.cat([h_col, rob_feats], dim=-1))
             h_col2 = self.rob_global_block(h_col2)
@@ -1421,7 +1481,7 @@ class SparseTabularCausalPFN(nn.Module):
 
             mod_screen_logits = self.mod_screen_head(h_col2).squeeze(-1)
             mod_score = raw_mod_prio + 1.5 * mod_screen_logits
-            mod_score = torch.where(valid_col, mod_score, mod_score.new_full((), -1e5))
+            mod_score = torch.where(active_col, mod_score, mod_score.new_full((), -1e5))
             k2 = min(p, self.cfg.top_k_cate)
             cate_idx = torch.topk(mod_score, k2, largest=True).indices
 
@@ -1437,7 +1497,7 @@ class SparseTabularCausalPFN(nn.Module):
             for layer in self.cate_col_layers:
                 h_cate = layer(h_cate, corr_cate)
             cate_gates = torch.sigmoid(self.cate_gate_head(h_cate)).clamp(1e-3, 1.0)
-            v_cate = valid_col[cate_idx].float()
+            v_cate = active_col[cate_idx].float()
             g_tau_sat = g_tau_miss = None
             cate_pair_a = cate_pair_b = cate_pair_mean = cate_pair_sd = cate_pair_weight = cate_pair_valid = None
             g_ptau = P_cate = None
@@ -1542,7 +1602,7 @@ class SparseTabularCausalPFN(nn.Module):
                     torch.stack([g_e_lin, g_e_nl, g_e_sat, g_e_miss], dim=-1).max(dim=-1).values.detach()
                 )
                 attn_prio = attn_prio + 0.35 * full_ge_prop
-            attn_prio = torch.where(valid_col, attn_prio, attn_prio.new_full((), -1e5))
+            attn_prio = torch.where(active_col, attn_prio, attn_prio.new_full((), -1e5))
             k_attn = min(p, self.cfg.attn_slots)
             attn_idx = torch.topk(attn_prio, k_attn, largest=True).indices
             attn_gate_feats = torch.stack(
@@ -1559,6 +1619,8 @@ class SparseTabularCausalPFN(nn.Module):
                 x2_sd=x2_sd,
                 valid_col=valid_col,
                 x2_valid=x2_valid,
+                active_col=active_col if small_p else None,
+                xsat_valid=multi_valued if small_p else None,
                 col_embs=h_col2,
                 role_logits=role_logits,
                 nuis_screen_logits=nuis_screen_logits,
@@ -1658,7 +1720,10 @@ class SparseTabularCausalPFN(nn.Module):
                 mem.miss_mean,
                 mem.miss_sd,
                 mem.miss_weight,
+                miss_valid=mem.active_col,
             )
+            if mem.xsat_valid is not None:
+                X_sat = X_sat * mem.xsat_valid.float().unsqueeze(0)
         n_q = len(X_s)
         ones_q = torch.ones((n_q, 1), device=X_s.device, dtype=torch.float32)
 
@@ -1916,7 +1981,8 @@ class SparseTabularCausalPFN(nn.Module):
         names = feature_names if feature_names is not None else [f"x_{i}" for i in range(p)]
         raw_probs = F.softmax(mem.role_logits.float(), dim=-1).cpu().numpy()
         if calibrated:
-            probs, _, _ = calibrate_role_probabilities(mem.role_logits)
+            min_p = int(self.cfg.small_p_em_min_features) if self.cfg.small_p_fixes else 0
+            probs, _, _ = calibrate_role_probabilities(mem.role_logits, min_features=min_p)
         else:
             probs = raw_probs.astype(np.float64)
         ge = torch.zeros(p, device=mem.col_mean.device)
@@ -1965,7 +2031,7 @@ class SparseTabularCausalPFN(nn.Module):
 
 
 def calibrate_role_probabilities(
-    role_logits: torch.Tensor | np.ndarray, *, max_iter: int = 50
+    role_logits: torch.Tensor | np.ndarray, *, max_iter: int = 50, min_features: int = 0
 ) -> tuple[np.ndarray, float, float]:
     """Calibrate balanced-loss 6-class ``role_logits`` to empirical cohort sparsity.
 
@@ -1974,6 +2040,11 @@ def calibrate_role_probabilities(
     This uses Normalized Saerens EM (enforcing the exact likelihood-ratio identity
     ``E[LR | noise] == 1`` with zero Gaussian assumption on the null tail) to recover
     cohort-calibrated posterior probabilities while preserving exact column ranking.
+
+    With fewer than ``min_features`` columns the cohort carries too little information about
+    its sparsity, so the raw softmax probabilities are returned uncalibrated (with their mean
+    signal probability as the prior and ``c_null = 1``); ``SparseTabularCausalPFN`` passes
+    ``small_p_em_min_features`` under ``small_p_fixes``.
 
     Returns ``(probs (P, 6), estimated_signal_prior, c_null)``.
     """
@@ -1985,6 +2056,11 @@ def calibrate_role_probabilities(
     p = len(logits_np)
     if p == 0:
         return np.empty((0, NUM_ROLES), dtype=np.float64), 0.0, 1.0
+    if p < int(min_features):
+        z = logits_np.astype(np.float64)
+        z = np.exp(z - z.max(axis=1, keepdims=True))
+        raw = z / z.sum(axis=1, keepdims=True)
+        return raw, float((1.0 - raw[:, 0]).mean()), 1.0
 
     l0 = logits_np[:, 0].astype(np.float64)
     ls_max = logits_np[:, 1:].max(axis=1).astype(np.float64)

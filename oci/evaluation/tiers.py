@@ -6,7 +6,11 @@ range (and, for the Nemotron design bank, its own subset of held-out designs):
 * ``selection``: mid-training monitors that choose checkpoints;
 * ``validation_final``: post-training in-repo evaluations;
 * the heldout_bench ``test_iid`` and ``test_shift`` arms, which are scored only
-  by ``python -m oci.evaluation.sealed``.
+  by ``python -m oci.evaluation.sealed``;
+* the prior rounds (``prior_rounds``): each round's visible ``val`` split and
+  sealed ``test`` split, and the sealed ``reserve``, scored by
+  ``python -m oci.rounds``; their tabular cohort seeds
+  (:func:`prior_round_seed`) derive from sealed entropy and are always odd.
 
 :meth:`TierRegistry.assert_disjoint` checks that no two purposes share a seed
 and that none collides with a training stream, so the episodes that pick a
@@ -26,6 +30,8 @@ DEFAULT_REGISTRY_PATH = Path(__file__).resolve().parents[2] / "benchmarks" / "pf
 #: File placed at the root of every sealed (test-tier) directory.
 SEALED_MARKER = "SEALED"
 PURPOSES = ("selection", "validation_final")
+#: Splits of a prior round's held-out specs (``reserve`` is shared by all rounds).
+PRIOR_ROUND_SPLITS = ("val", "test", "reserve")
 
 
 class TierViolation(RuntimeError):
@@ -169,6 +175,29 @@ class TierRegistry:
     @property
     def sealed_tiers(self) -> frozenset[str]:
         return frozenset(self.data.get("heldout_bench", {}).get("sealed_tiers", ()))
+
+    @property
+    def prior_round_sealed_splits(self) -> frozenset[str]:
+        """Prior-round splits that are scored only by sealed runs (``test``, ``reserve``)."""
+
+        splits = self.data.get("prior_rounds", {}).get("splits", {})
+        return frozenset(name for name, entry in splits.items() if entry.get("sealed"))
+
+
+def prior_round_seed(entropy: str, round_number: int, split: str, spec_sha256: str, draw: int) -> int:
+    """The odd 63-bit seed of one tabular draw of a prior round (``prior_rounds.seed_formula``).
+
+    ``entropy`` is the sealed entropy (hex) of ``$OCI_HELDOUT_ORACLE_ROOT/prior_rounds``;
+    the seed is a keyed hash of the round, split, spec, and draw, so the challenger who
+    wrote the spec cannot choose it, and it is odd, so it never equals an (even)
+    training-episode seed.
+    """
+
+    if split not in PRIOR_ROUND_SPLITS:
+        raise ValueError(f"unknown prior-round split {split!r}")
+    message = f"{entropy}\x00{int(round_number)}\x00{split}\x00{spec_sha256}\x00{int(draw)}".encode()
+    value = int.from_bytes(hashlib.sha256(message).digest()[:8], "big") >> 1
+    return value | 1
 
 
 def is_sealed_path(path: str | Path) -> bool:

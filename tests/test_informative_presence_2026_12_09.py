@@ -559,6 +559,10 @@ def test_end_to_end_pilot_all_4_generators_equity_strata_and_ceilings(tmp_path, 
     groups = results["summary"]["groups"]
     for gen in ("notes_only", "longitudinal", "longitudinal_no_pros", "pros_only"):
         assert f"pilot/{gen}" in groups
+    # The derived corpora share their parent longitudinal world's bootstrap cluster.
+    clusters = {r["generator"]: r["corpus_id"] for r in results["records"]}
+    assert clusters["longitudinal_no_pros"] == clusters["pros_only"] == clusters["longitudinal"] \
+        == f"pilot/longitudinal/{cid}" != clusters["notes_only"]
     # Mechanism-family subgroups and SES-barrier equity strata are populated
     assert any(":mech:E1" in k for k in groups)
     assert any(":mech:P1_burst" in k for k in groups)

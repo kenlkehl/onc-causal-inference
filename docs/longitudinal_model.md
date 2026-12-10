@@ -249,7 +249,15 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
      (`extract_note_timeline_and_cadence_features`) + `256`-d balanced `SentKM` + `128`-d `[MASK]`-anchored
      `NumKM` (`tau = 0.70`) + `192`-d context-only correlation-deduplicated clinical TF-IDF (`max_corr = 0.60`).
      Handles every partial modality subset cleanly (`notes_only`, `longitudinal`, `longitudinal_no_pros`,
-     `pros_only`, `labs_only`).
+     `pros_only`, `labs_only`). Its note-timeline columns (span, notes in the last 90 and 180 days) read
+     each note's `day_from_index`, falling back to ISO `date`
+     (`ExplicitFeatureConfig.note_timeline_day_from_index=True`); every other preset, including
+     `sent_256_num_128_tfidf_192` of the archived `MultimodalTabularPFN_2026-12-03` recipe, reads ISO
+     dates only, as its checkpoints were trained.
+   - **Presence features use pretreatment events only:** `patient_presence_vector`,
+     `stream_presence_stats`, `day_presence_stats`, `acute_encounter_presence_stats`,
+     `cross_modal_presence_vector`, and `note_cadence_stats` raise `ValueError` on any event with
+     `day_from_index > 0`, as `event_times` does.
    - **Additional presets (`EXPLICIT_FEATURE_PRESETS`):** `sent_256` (`476`), `struct_only` (`220`),
      `sent_256_lex_128` (`604`), `explicit_temp128` (`693`), `explicit_full` (`1,077`), and
      `sent_256_num_128_tfidf_192`.
@@ -283,20 +291,35 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
        longitudinal simulator across all **31 non-empty modality subsets** of `{notes, labs, vitals,
        encounters, pros}` including PROs-only, labs-only, no-PROs, and notes-only, with nonlinear
        and interacting burst/dropout/collider equations), detaching `tabular_head` on noisy
-       `notes_only` micro-steps (`--detach-head-on-notes-only`).
+       `notes_only` micro-steps (`--detach-head-on-notes-only`). Stream-B training episodes seed
+       their patients with even seeds; monitoring episodes (`sample_informative_presence_episode(...,
+       held_out=True)`) draw odd patient seeds from `np.random.SeedSequence`, following the
+       even-training/odd-evaluation rule of `oci/evaluation/tiers.py`.
    - **Stream-A `mmai/v23` cache (`artifacts/mmai_v23_multimodal_cache`, `oci/longitudinal/mmai_v23.py`):**
      Strictly patient-disjoint from `TinyOncBERT`'s `notes_read = 564,224` cutoff (`37,421`
      `train_unseen` / `8,422` `validation` / `8,296` reserved `test` patients), using
      `--v23-unmeasured-conf-sign independent`, MCAR + access-collider note thinning
      (`--v23-note-presence-prob 0.35`), and 26-d note timeline + cadence features
-     (`--v23-include-note-cadence`).
+     (`--v23-include-note-cadence`). Any `--v23-note-presence-prob > 0` thins notes in 40% of
+     Stream-A episodes, requires `--v23-include-note-cadence`, and requires a cache in format 3
+     (`CACHE_FORMAT_VERSION = 3`), whose per-note provenance sidecars
+     (`sent_note_local.int16.npy`: each cached sentence's note; `note_timeline_parts.int32.npy`:
+     each note's event type, word count, and ISO date) let a thinned episode rebuild every
+     note-derived channel from the retained notes: the note stream, cadence, `SentKM` over the
+     retained notes' sentences, `NumKM` over their numeric mentions (note positions recomputed),
+     and all 16 timeline columns. These match a record holding only the retained notes, up to the
+     per-patient 320-clause cap applied when the cache was built. The cache keeps lexical counts per
+     patient, not per note, so thinned episodes omit the lexical SVD and TF-IDF columns. Training
+     and `sample_episode` refuse thinning on an older cache; rebuild it with
+     `./scripts/prepare_mmai_v23_cache_h200.sh`. The Stage-3 resume check covers
+     `v23_include_note_cadence` and `v23_note_presence_prob`.
    - **No checkpoint selection (`--no-select-best-checkpoint`):** Periodic in-domain evaluations
      log diagnostics only; the final `checkpoint.pt` at step `1,500` is evaluated directly,
      matching `SparseTabularCausalPFN_2026-12-09`.
 
 ```bash
 # --- Production 3-Stage MultimodalTabularPFN (2026-12-09) ---
-# One-time note cache (skipped if artifacts/mmai_v23_multimodal_cache already exists):
+# Note cache (format 3; rebuilds in place, needed once for Stream-A note thinning):
 ./scripts/prepare_mmai_v23_cache_h200.sh
 
 # Stage 3 training (from-scratch 5-stream presence-aware 4-d clock encoder + Phase-3b co-adaptation):
@@ -331,9 +354,49 @@ preset, and the run directory's `train_args.json` records them with the code
 hashes. A run started from a preset resumes only with that preset and the same
 settings; the device and worker counts may change. Like the tabular trainer,
 training first turns off PyTorch's cuDNN attention backend
-([tabular PFN training](tabular_pfn.md)). Two presets are defined:
+([tabular PFN training](tabular_pfn.md)). Three presets are defined:
 
 | Preset | Recipe |
 |---|---|
+| `MultimodalTabularPFN_programs_round01` | The `MultimodalTabularPFN_2026-12-09` recipe initialized from `artifacts/prior_rounds/round_01/SparseTabularCausalPFN_programs_round01` (`final`), with `prior_library=benchmarks/prior_rounds/library/round_01.json` and `stream_b_library_prob=0.5` (run by `scripts/train_programs_round.sh`) |
 | `MultimodalTabularPFN_2026-12-09` | Production recipe ([pre-registration Part A4](design_notes/pfn_sealed_preregistration_2026-12-09.md); `scripts/train_multimodal_tabular_pfn_2026-12-09.sh`): initialized from `SparseTabularCausalPFN_2026-12-09` (`final`), `multimodal_presence_2026-12-09`, `enable_presence_features=True`, `cross_modal_clock_dim=4`, exhaustive 31-subset informative-presence Stream B, Stream-A independent-sign confounding + note thinning/cadence, `select_best_checkpoint=False` |
 | `MultimodalTabularPFN_2026-12-03` | Archived 2026-12-03 recipe (3-d clock, no explicit presence block, initialized from archived `SparseTabularCausalPFN_2026-11-29`) |
+
+**Program-library training (prior rounds).** Three `multimodal_pfn train` options connect Stage 3
+to a prior round's program library ([prior rounds](prior_rounds.md)):
+
+- `--prior-library PATH` gives tabular replay and the in-loop tabular monitor a `PriorConfig`
+  with that `library_path` (without the flag, the prior saved in the tabular checkpoint is used,
+  library included). Workers load the library once per process and check its SHA-256, which
+  the checkpoint settings and `train_args.json` record; resume refuses a library whose bytes
+  changed.
+- `--stream-b-library-prob P` (default 0) is the share of Stream-B episodes whose mechanism
+  comes from the library. Such an episode draws a grammar or named program
+  (`sample_library_program`) and binds it to the episode's stream-identifiable feature table
+  (`causal_programs.binding.bind_to_table`: each column the mechanism reads maps to a distinct
+  table column of a compatible type, binary to binary and continuous, count, or ordinal among
+  themselves; columns seen in under 10% of patients are left out, and missing values stay
+  missing for the program's missingness reads). Treatment, outcome, and the true effects then
+  come from `causal_programs.simulate_on_table`. A program that cannot be bound is redrawn up
+  to 8 times before the episode falls back to the built-in equations. Episode provenance
+  records `mechanism_source` (`builtin` or `library`), `program_sha256`,
+  `bound_program_sha256`, `program_columns`, `library_attempts`, and `library_fallback`. The
+  library-or-built-in choice uses its own random stream, so built-in episodes are identical
+  with or without a library, and the Stream-B monitor keeps the built-in equations so it stays
+  comparable across rounds.
+- `--init-from RUN_DIR_OR_CHECKPOINT` warm-starts every weight (temporal encoder, presence
+  block, and tabular head) from an earlier Stage-3 checkpoint with a fresh optimizer and the new
+  run's settings; the L2-SP anchor is the source head. The head's configuration and prior come
+  from `--tabular-init-dir` when it is given (its weights are not used), otherwise from the
+  source. Shape mismatches (listed), a different backbone, a temporal encoder on only one side,
+  and combination with `--structured-init-dir` are refused; the source SHA-256 is recorded and
+  a resumed run must name the same source.
+
+When the tabular head has `small_p_fixes` ([tabular PFN](tabular_pfn.md)), Stage 3's
+conditioning applies the same small-P computations through the shared tabular helpers, so the
+head sees the features it was trained on; with the setting off it is unchanged.
+`scripts/train_programs_round.sh` runs a round's tabular and Stage-3 training (`ROUND`,
+`STAGE=tabular|multimodal|both`, `TABULAR_INIT_FROM`, `MM_INIT_FROM`, `TABULAR_STEPS`,
+`MM_STEPS`, `LIBRARY`, `DEVICE`, `NUM_WORKERS`): it refuses a dirty tree, resumes when a
+checkpoint exists, uses the round-01 presets with explicit overrides for later rounds, and
+stops with the rebuild command when Stage 3 needs a format-3 `mmai_v23` cache that is missing.

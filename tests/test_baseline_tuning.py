@@ -166,3 +166,16 @@ def test_tuning_subset_is_stable_and_covers_every_size(path):
 def test_truths_refuse_other_arms(tmp_path):
     with pytest.raises(SystemExit, match="validation"):
         tune.load_validation_truths(tmp_path, [_spec("x_01", "d00", 100, arm="test_iid")])
+
+
+def test_archived_v1_grid_is_refused_cleanly_and_selected_settings_are_tuned():
+    v1, _ = tune.load_grid(V1_GRID)
+    with pytest.raises(SystemExit, match="archived"):
+        tune._featurizer_entry(v1)
+    v2, sha = tune.load_grid(tune.DEFAULT_GRID)
+    entries = [dict(tune.expand_candidates(v2)["causal_forest"][0]["entry"], name="causal_forest_explicit")]
+    selected = tune._selected_spec(v2, entries, sha, "benchmarks/baseline_tuning_v2.json", "explicit_multimodal")
+    from oci.evaluation import sealed
+
+    assert selected["status"] == tune.TUNED_STATUS == sealed.TUNED_SETTINGS_STATUS
+    assert [b.name for b in build_baselines(selected)] == ["causal_forest_explicit"]

@@ -3,11 +3,15 @@
 Every patient gets four latent factors (frailty ``F``, disease burden ``B``,
 renal reserve ``R``, healthcare access ``A``), demographics, dated labs and
 ECOG assessments at pre-index visits (whose frequency and recent clustering
-reflect a ``Burden -> Density/Burst <- Access`` collider plus independent MCAR
-variation), comorbidities, eight frailty deficits, four note-documented
-SES/access indicators, three partially documented (MNAR) variables, and the
-context's disease features. Values are rounded to their written precision when
-sampled, so every mechanism is a function of exactly what the notes can state.
+rise with disease burden ``B`` and fall with the documented SES barrier score,
+plus independent MCAR variation), the days of the pathology and imaging reports, comorbidities,
+eight frailty deficits, four note-documented SES/access indicators, three
+partially documented (MNAR) variables, and the context's disease features.
+Latent access ``A`` reaches the data only through the documented SES indicators.
+Values are rounded to their written precision when sampled, so every mechanism
+is a function of exactly what the notes can state. The note-cadence features
+(``note_count_180``, ``note_burst_14d``) count every dated note the corpus
+delivers: one clinical note per visit plus the pathology and imaging reports.
 Derived quantities (creatinine clearance, frailty index, SES barrier count,
 Calvert term, bands) exist only in the table, never in text.
 """
@@ -102,6 +106,11 @@ DEFICITS: tuple[BinaryItem, ...] = (
 )
 
 INSURANCE_LEVELS: tuple[str, ...] = ("commercial", "medicare", "medicaid_uninsured")
+#: Insurance tier from latent access ``A`` and age, with ``a = clip((age - 65) / 5, -4, 4)``:
+#: Medicaid/uninsured with probability ``expit(-1.45 - 1.10 A - 0.08 a)``, otherwise Medicare with
+#: probability ``expit(-0.30 + 0.90 a - 0.25 A)``, otherwise commercial.
+INSURANCE_MEDICAID = (-1.45, -1.10, -0.08)  # intercept, A, age term
+INSURANCE_MEDICARE = (-0.30, -0.25, 0.90)  # intercept, A, age term
 INSURANCE_TEXT: dict[str, str] = {
     "commercial": "commercial health insurance",
     "medicare": "Medicare insurance",
@@ -223,8 +232,54 @@ def max_window_count(days: list[int] | list[float], window: float) -> int:
     return best
 
 
-def _visit_days_collider(burden: float, ses_score: int, rng: np.random.Generator) -> list[int]:
-    """Sample pre-index clinical visit days with Burden -> Density/Burst <- Access collider + MCAR."""
+def report_note_days(context: ContextSpec, first_day: int, rng: np.random.Generator) -> dict[str, int]:
+    """Days of the context's pathology and imaging reports, before the first clinic note.
+
+    The pathology report falls 5–21 days before ``first_day``; the imaging
+    report falls after the pathology report and before ``first_day``, or 2–14
+    days before ``first_day`` when the context has no pathology report. Only
+    report types that carry a context feature are written.
+    """
+
+    kinds = {spec.note_type for spec in context.features}
+    out: dict[str, int] = {}
+    if "pathology" in kinds:
+        out["pathology"] = int(first_day - int(rng.integers(5, 22)))
+    if "imaging" in kinds:
+        if "pathology" in out:
+            out["imaging"] = int(rng.integers(out["pathology"] + 1, first_day))
+        else:
+            out["imaging"] = int(first_day - int(rng.integers(2, 15)))
+    return out
+
+
+def note_cadence(note_days: list[int] | list[float]) -> tuple[float, float]:
+    """``(note_count_180, note_burst_14d)`` over the days of every delivered note.
+
+    ``note_count_180`` is the number of notes dated on days ``-180..-1``;
+    ``note_burst_14d`` is the largest number of notes whose days lie within 14
+    days of each other (any window ``[d, d + 14]``, ``max_window_count``).
+    """
+
+    days = [float(d) for d in note_days]
+    return float(sum(d >= -180 for d in days)), float(max_window_count(days, 14.0))
+
+
+def _insurance_tier(access: np.ndarray, age: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """Insurance tiers from latent access and age (``INSURANCE_MEDICAID``, ``INSURANCE_MEDICARE``)."""
+
+    age_term = np.clip((np.asarray(age, dtype=float) - 65.0) / 5.0, -4.0, 4.0)
+    p_medicaid = 1.0 / (1.0 + np.exp(-(INSURANCE_MEDICAID[0] + INSURANCE_MEDICAID[1] * access
+                                       + INSURANCE_MEDICAID[2] * age_term)))
+    p_medicare = 1.0 / (1.0 + np.exp(-(INSURANCE_MEDICARE[0] + INSURANCE_MEDICARE[1] * access
+                                       + INSURANCE_MEDICARE[2] * age_term)))
+    u = rng.random(len(age_term))
+    index = np.where(u < p_medicaid, 2, np.where(u < p_medicaid + (1.0 - p_medicaid) * p_medicare, 1, 0))
+    return np.asarray(INSURANCE_LEVELS, dtype=object)[index]
+
+
+def _visit_days(burden: float, ses_score: int, rng: np.random.Generator) -> list[int]:
+    """Sample pre-index clinical visit days: denser with burden, sparser with SES barriers, plus MCAR."""
     lam = 4.0 * np.exp(0.30 * burden - 0.30 * ses_score + rng.normal(0.0, 0.32))
     n = int(np.clip(rng.poisson(lam), 1, 7))
     last = -int(rng.integers(1, 11))
@@ -262,7 +317,12 @@ def _measurement_visits(n_visits: int, rng: np.random.Generator) -> list[int]:
 
 
 def sample_world(context: ContextSpec, n: int, rng: np.random.Generator, *, with_visits: bool = True) -> World:
-    """Sample ``n`` patients of a context (visits and histories when ``with_visits``)."""
+    """Sample ``n`` patients of a context (visits, report days, and histories when ``with_visits``).
+
+    Without visits (the static traits of a longitudinal world), the latest lab
+    and ECOG values are sampled directly and the note-cadence columns are left
+    missing: the caller dates the notes and computes them (``streams.py``).
+    """
 
     cov = np.array([
         [1.0,  0.3, 0.0, -0.2],
@@ -282,9 +342,10 @@ def sample_world(context: ContextSpec, n: int, rng: np.random.Generator, *, with
         return rng.random(n) < 1.0 / (1.0 + np.exp(-logit))
 
     # Explicit note-documented SES & healthcare access barriers (driven by latent access A).
-    ins_cuts = norm.ppf([0.45, 0.78])
-    ins_lat = -0.65 * A + np.sqrt(1.0 - 0.65**2) * rng.normal(size=n)
-    insurance_tier = np.asarray(INSURANCE_LEVELS, dtype=object)[np.searchsorted(ins_cuts, ins_lat)]
+    # Insurance tier depends on -A and age (Medicare mostly from 65; Medicaid/uninsured with low
+    # access, slightly more often when younger). Age is written in every record, so no
+    # undocumented path is added.
+    insurance_tier = _insurance_tier(A, age, rng)
     transport_barrier = bern(-1.35 - 1.10 * A + 0.25 * F)
     financial_distress = bern(-1.25 - 1.20 * A + 0.20 * B)
     outside_fragmented_care = bern(-1.20 - 1.00 * A)
@@ -344,29 +405,25 @@ def sample_world(context: ContextSpec, n: int, rng: np.random.Generator, *, with
     note_burst_14d = np.empty(n, dtype=float)
 
     if not with_visits:
-        # Same distribution of latest values and note cadence as the dated path, without histories.
+        # Same distribution of latest values as the dated path, without histories. Note cadence
+        # depends on the note days, which the caller samples.
         for lab, spec in LABS.items():
             kind, scale = noise[lab]
             base = baselines[lab]
             value = base * np.exp(rng.normal(0, scale, n)) if kind == "mult" else base + rng.normal(0, scale, n)
             latest[lab] = np.round(np.clip(value, *clips[lab]), spec.decimals)
         ecog_latest = np.clip(np.round(ecog_latent), 0, 4).astype(int)
-        lam = 4.0 * np.exp(0.30 * B - 0.30 * ses_score + rng.normal(0.0, 0.32, n))
-        n_vis = np.clip(rng.poisson(lam), 1, 7)
-        note_count_180 = n_vis.astype(float)
-        burst_p = np.clip(0.18 + 0.16 * np.maximum(B, 0.0) - 0.04 * ses_score, 0.05, 0.65)
-        has_burst = (rng.random(n) < burst_p) & (n_vis >= 2)
-        extra_b = np.where(has_burst, np.minimum(n_vis - 1, rng.integers(1, 3, size=n)), 0)
-        # Occasional random overlap of non-burst visits within 14d
-        rand_b = np.where((~has_burst) & (n_vis >= 3) & (rng.random(n) < 0.18), 1, 0)
-        note_burst_14d = np.minimum(n_vis, 1 + extra_b + rand_b).astype(float)
+        note_count_180[:] = np.nan
+        note_burst_14d[:] = np.nan
 
     for i in range(n if with_visits else 0):
         record: dict[str, Any] = {"labs": {}, "ecog": []}
-        visits = _visit_days_collider(float(B[i]), int(ses_score[i]), rng)
+        visits = _visit_days(float(B[i]), int(ses_score[i]), rng)
         record["visits"] = visits
-        note_count_180[i] = float(sum(d >= -180 for d in visits))
-        note_burst_14d[i] = float(max_window_count(visits, 14.0))
+        # Every visit gets a clinical note; the reports precede the first one.
+        record["report_days"] = report_note_days(context, visits[0], rng)
+        record["note_days"] = sorted([*visits, *record["report_days"].values()])
+        note_count_180[i], note_burst_14d[i] = note_cadence(record["note_days"])
         for lab, spec in LABS.items():
             idx = _measurement_visits(len(visits), rng)
             series = []

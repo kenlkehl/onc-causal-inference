@@ -29,7 +29,9 @@ from .presets import PRESETS, RUN_KEYS, cli_defaults, get_preset, preset_sha256
 from .prior import DGP_FAMILIES, ROLE_NAMES, PriorConfig
 from .training import (
     evaluate_tabular,
+    file_sha256,
     load_tabular_run,
+    resolve_init_checkpoint,
     run_tabular_training,
     saved_prior_config,
 )
@@ -104,6 +106,10 @@ def predict_tabular(
       1. Explicit ``--context`` + ``--queries`` tables.
       2. Single cohort with ``--context-size K`` (random K context, N-K query split).
       3. Single cohort with ``--cv-folds K`` (K-fold out-of-fold zero-shot predictions for all N rows).
+
+    Tables are preprocessed with ``TabularPreprocessor.for_model_config(model.cfg)``: a model
+    trained with ``small_p_fixes`` keeps presence-only columns and one indicator per two-level
+    categorical.
     """
     model.eval()
     device = model.centers.device
@@ -145,7 +151,7 @@ def predict_tabular(
             val_mask = fold_id == f
             tr_tbl = ctx_tbl.filter(pa.array(~val_mask))
             va_tbl = ctx_tbl.filter(pa.array(val_mask))
-            pre = TabularPreprocessor()
+            pre = TabularPreprocessor.for_model_config(model.cfg)
             X_tr, M_tr = pre.fit_transform(tr_tbl, feature_cols)
             X_va, M_va = pre.transform(va_tbl)
             t_tr = np.asarray(tr_tbl[treatment_col].to_pylist(), dtype=np.float32)
@@ -218,7 +224,7 @@ def predict_tabular(
             if context_size is not None:
                 raise ValueError("Explicit --context and --queries already define the split")
 
-        pre = TabularPreprocessor()
+        pre = TabularPreprocessor.for_model_config(model.cfg)
         X_ctx, M_ctx = pre.fit_transform(ctx_tbl, feature_cols)
         X_q, M_q = pre.transform(q_tbl)
         t_ctx = np.asarray(ctx_tbl[treatment_col].to_pylist(), dtype=np.float32)
@@ -338,16 +344,42 @@ def _run_args(args) -> dict:
     return {key: getattr(args, key) for key in RUN_KEYS}
 
 
+def _library_record(library_path: str | None) -> dict:
+    """``prior_library`` provenance: the given path, the resolved file, and its SHA-256."""
+
+    if library_path is None:
+        return {}
+    from .program_prior import library_sha256, load_library, resolve_library_path
+
+    lib = load_library(library_path)
+    return {
+        "prior_library_sha256": library_sha256(library_path),
+        "prior_library": {"path": library_path, "resolved": str(resolve_library_path(library_path)),
+                          "round": lib.round, "name": lib.name},
+    }
+
+
 def _write_train_args(args, cfg: TabularModelConfig, prior: PriorConfig, preset: dict | None) -> None:
-    """Record the resolved recipe in ``RUN_DIR/train_args.json`` (and how it differs from the preset)."""
+    """Record the resolved recipe in ``RUN_DIR/train_args.json`` (and how it differs from the preset).
+
+    With a program library the record holds ``prior_library_sha256`` (file bytes); with
+    ``--init-from`` it holds ``init_from`` (resolved checkpoint path, SHA-256, and step).
+    """
 
     record = {
         "preset": None if preset is None else preset["name"],
         "run": _run_args(args),
         "prior": json.loads(json.dumps(asdict(prior))),
         "model": asdict(cfg),
+        **_library_record(prior.library_path),
         **_code_provenance(),
     }
+    init_from = getattr(args, "init_from", None)
+    if init_from is not None:
+        init_path = resolve_init_checkpoint(init_from)
+        src = torch.load(init_path, map_location="cpu", weights_only=False)
+        record["init_from"] = {"path": str(init_path), "sha256": file_sha256(init_path),
+                               "step": int(src.get("step", 0))}
     if preset is not None:
         record["preset_sha256"] = preset_sha256(preset)
         record["differences_from_preset"] = {
@@ -365,6 +397,17 @@ def _check_resume_args(args, preset: dict | None) -> None:
 
     path = args.run_dir / TRAIN_ARGS_FILE
     saved = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    recorded_library = saved.get("prior_library_sha256")
+    if recorded_library is not None:
+        from .program_prior import library_sha256
+
+        lib_path = (saved.get("prior") or {}).get("library_path")
+        current = library_sha256(lib_path)
+        if current != recorded_library:
+            raise SystemExit(
+                f"{path} records prior library sha256 {recorded_library}; {lib_path!r} now hashes to "
+                f"{current}; refusing to resume"
+            )
     requested = None if preset is None else preset["name"]
     if saved.get("preset") != requested and (saved or requested is not None):
         raise SystemExit(f"{path} records preset {saved.get('preset')!r}; resume was given {requested!r}")
@@ -442,10 +485,28 @@ def main(argv=None):
     )
     p_train.add_argument("--design-bank", type=str, default=None)
     p_train.add_argument(
+        "--presence-modality-blocks",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="informative_presence_ehr: the sampled modality blocks decide which columns exist, and "
+        "presence/count and absent-block columns are never masked (PriorConfig.presence_modality_blocks).",
+    )
+    p_train.add_argument(
+        "--prior-library",
+        dest="library_path",
+        type=str,
+        default=None,
+        help="Program library (prior_library_v1 JSON, e.g. benchmarks/prior_rounds/library/round_01.json; "
+        "relative paths resolve against the current directory, then the repository root). Studies come "
+        "from the library's hierarchy (PriorConfig.library_path); its SHA-256 is recorded and pinned on resume.",
+    )
+    p_train.add_argument(
         "--init-from",
         type=Path,
         default=None,
-        help="Optional checkpoint file or run dir to warm-start model weights with a fresh optimizer/schedule.",
+        help="Checkpoint file or run directory (its final checkpoint.pt) whose weights warm-start this run "
+        "with a fresh optimizer and schedule. The run keeps its own model config, including numerics flags; "
+        "the architecture must be shape-compatible.",
     )
     defaults = TabularModelConfig()
     for key, value in vars(defaults).items():
@@ -465,12 +526,13 @@ def main(argv=None):
     p_eval.add_argument("--min-features", type=int, default=None, help="Override the run's saved prior.")
     p_eval.add_argument("--max-features", type=int, default=None, help="Override the run's saved prior.")
     p_eval.add_argument("--null-hte-prob", type=float, default=None, help="Override the run's saved prior.")
-    p_eval.add_argument(
-        "--checkpoint",
-        choices=("best", "final"),
-        default="best",
-        help="best_checkpoint.pt when present (the default), or checkpoint.pt.",
-    )
+    for p_load in (p_eval, p_pred):
+        p_load.add_argument(
+            "--checkpoint",
+            choices=("final", "best"),
+            default="final",
+            help="checkpoint.pt (the default), or best_checkpoint.pt when present (explicit opt-in).",
+        )
     p_eval.add_argument("--family", choices=("all", *DGP_FAMILIES), default="all")
     p_eval.add_argument("--design-bank", type=str, default=None)
     p_eval.add_argument("--num-workers", type=int, default=0)
@@ -528,6 +590,8 @@ def main(argv=None):
                 family_weights=fw,
                 design_bank_path=args.design_bank,
                 design_split="train",
+                presence_modality_blocks=args.presence_modality_blocks,
+                library_path=args.library_path,
             )
             _write_train_args(args, cfg, prior, preset)
         else:
@@ -593,7 +657,7 @@ def main(argv=None):
         )
         print(json.dumps(metrics, indent=2))
     else:
-        model, _ = load_tabular_run(args.run_dir, args.device)
+        model, _ = load_tabular_run(args.run_dir, args.device, prefer_best=args.checkpoint == "best")
         n = predict_tabular(
             model,
             args.context,

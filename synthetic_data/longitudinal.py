@@ -999,10 +999,45 @@ def sample_informative_presence_episode(
     active_streams: tuple[str, ...] | None = None,
     presence_regime: str | None = None,
     micro_step: int = 0,
+    held_out: bool = False,
+    library=None,
+    library_prob: float = 0.0,
 ) -> tuple[list[dict], dict]:
     """Generate one fast multimodal episode with exhaustive modality subsets, bursts, dropout,
     and nonlinear/interacting presence/SES/clinical causal equations.
+
+    Training episodes (``held_out=False``) seed their patients with the even
+    ``2 * (seed * 100003 + step * 97 + micro_step + 1)``. Monitoring and evaluation episodes
+    (``held_out=True``) use an odd patient seed from ``np.random.SeedSequence([seed, step,
+    micro_step, 91813])``, following the parity rule of ``oci/evaluation/tiers.py`` (odd
+    evaluation seeds, even training seeds).
+
+    Library mechanisms: ``library`` is a program source (a callable ``rng -> program``
+    returning a tabular-kind ``causal_program_v1``, such as
+    ``functools.partial(oci.tabular_pfn.program_prior.sample_library_program, lib)``, or a
+    ``causal_programs.Grammar``). With probability ``library_prob`` per episode, drawn
+    from a seed stream of its own, the episode's treatment, outcome, and ``true_*`` columns
+    come from a drawn program instead of the built-in equations: the program is bound
+    (``causal_programs.binding.bind_to_table``) to the episode's stream-identifiable
+    features (:func:`library_feature_table`, restricted to the active modalities) and
+    simulated with ``causal_programs.simulate_on_table``; unbindable programs are redrawn
+    up to 8 times before the episode falls back to the built-in equations. The patients,
+    streams, and built-in equations draw exactly as without a library, so a built-in
+    episode is identical whether or not a library is given. ``prov`` records
+    ``mechanism_source`` (``"builtin"`` or ``"library"``) and ``program_sha256`` (the drawn
+    program's canonical hash, ``None`` for built-in episodes).
     """
+    if not 0.0 <= float(library_prob) <= 1.0:
+        raise ValueError("library_prob must be in [0, 1]")
+    if library is None and float(library_prob) > 0.0:
+        raise ValueError("library_prob > 0 needs a library")
+    use_library = False
+    sampler = lib_rng = None
+    library_fallback = False
+    if library is not None and float(library_prob) > 0.0:
+        sampler = _library_program_sampler(library)
+        lib_rng = np.random.default_rng([int(seed), int(step), int(micro_step), 91813, _LIBRARY_RNG_TAG])
+        use_library = bool(lib_rng.random() < float(library_prob))
     ep_rng = np.random.default_rng([int(seed), int(step), int(micro_step), 91813])
     streams_tuple = active_streams if active_streams is not None else sample_modality_subset(ep_rng)
     active_set = set(streams_tuple)
@@ -1014,7 +1049,13 @@ def sample_informative_presence_episode(
         _, note_findings = sanitized_design_candidates(design)
         prepared_findings = prepare_note_findings(note_findings, paraphrase_bank=paraphrase_bank)
 
-    patient_seed = 2 * (int(seed) * 100_003 + int(step) * 97 + int(micro_step) + 1)
+    if held_out:
+        state = np.random.SeedSequence([int(seed), int(step), int(micro_step), 91813]).generate_state(
+            1, dtype=np.uint64
+        )
+        patient_seed = 2 * int(state[0]) + 1
+    else:
+        patient_seed = 2 * (int(seed) * 100_003 + int(step) * 97 + int(micro_step) + 1)
     q_info = design["question"] if design is not None else None
 
     raw_streams_list: list[dict] = []
@@ -1071,6 +1112,70 @@ def sample_informative_presence_episode(
         for j in (*keep_clin, *keep_pres):
             Z_mat[:, j] = _std_vec(M_raw[:, j])
 
+    mechanism = None
+    if use_library:
+        mechanism = _library_presence_mechanism(sampler, clin_dicts, pres_dicts, lib_rng)
+        if mechanism is None:
+            library_fallback = True
+    if mechanism is None:
+        mechanism = _builtin_presence_mechanism(ep_rng, Z_mat, keep_clin, keep_pres, latents_list, n_patients)
+    true_prop, p0, p1 = mechanism["true_prop"], mechanism["p0"], mechanism["p1"]
+    t_obs, y_obs = mechanism["t_obs"], mechanism["y_obs"]
+    obs_p = np.where(t_obs == 1, p1, p0)
+
+    rows: list[dict] = []
+    for pid in range(n_patients):
+        st = raw_streams_list[pid]
+        rows.append(
+            dict(
+                patient_id=pid,
+                **st,
+                clinical_text=NOTE_SEPARATOR.join(n["text"] for n in st["notes"]) if st["notes"] else "",
+                treatment_indicator=int(t_obs[pid]),
+                outcome_indicator=int(y_obs[pid]),
+                true_treatment_prob=float(true_prop[pid]),
+                true_outcome_prob=float(obs_p[pid]),
+                true_y0_prob=float(p0[pid]),
+                true_y1_prob=float(p1[pid]),
+                true_ite_prob=float(p1[pid] - p0[pid]),
+                true_y0=float(p0[pid]),
+                true_y1=float(p1[pid]),
+                true_ite=float(p1[pid] - p0[pid]),
+            )
+        )
+
+    prov = {
+        "design_id": design["id"] if design is not None else "presence_sim",
+        "cancer": design["question"]["cancer"] if design is not None else "lung",
+        "width": len(all_keys),
+        "active_streams": list(streams_tuple),
+        "presence_regime": regime,
+        "presence_role_mode": mechanism["presence_role_mode"],
+        "is_null_hte": bool(mechanism["is_null_hte"]),
+        "notes_only": streams_tuple == ("notes",),
+        "patient_seed": int(patient_seed),
+        "held_out": bool(held_out),
+        "mechanism_source": "library" if "program_sha256" in mechanism else "builtin",
+        "program_sha256": mechanism.get("program_sha256"),
+    }
+    if "program_sha256" in mechanism:
+        for key in ("bound_program_sha256", "program_tag", "program_columns", "program_reads_presence",
+                    "library_attempts"):
+            prov[key] = mechanism[key]
+    if library_fallback:
+        prov["library_fallback"] = True
+    return rows, prov
+
+
+def _builtin_presence_mechanism(
+    ep_rng: np.random.Generator,
+    Z_mat: np.ndarray,
+    keep_clin: list[int],
+    keep_pres: list[int],
+    latents_list: list[dict[str, float]],
+    n_patients: int,
+) -> dict:
+    """Stream-B's built-in nonlinear/interacting presence, SES, and clinical equations."""
     # Choose episode presence-role mode & null-HTE flag
     is_null_hte = bool(ep_rng.random() < 0.25)
     is_rct = bool(ep_rng.random() < 0.08)
@@ -1212,36 +1317,113 @@ def sample_informative_presence_episode(
     t_obs = (ep_rng.random(n_patients) < true_prop).astype(np.int64)
     obs_p = np.where(t_obs == 1, p1, p0)
     y_obs = (ep_rng.random(n_patients) < obs_p).astype(np.int64)
-
-    rows: list[dict] = []
-    for pid in range(n_patients):
-        st = raw_streams_list[pid]
-        rows.append(
-            dict(
-                patient_id=pid,
-                **st,
-                clinical_text=NOTE_SEPARATOR.join(n["text"] for n in st["notes"]) if st["notes"] else "",
-                treatment_indicator=int(t_obs[pid]),
-                outcome_indicator=int(y_obs[pid]),
-                true_treatment_prob=float(true_prop[pid]),
-                true_outcome_prob=float(obs_p[pid]),
-                true_y0_prob=float(p0[pid]),
-                true_y1_prob=float(p1[pid]),
-                true_ite_prob=float(p1[pid] - p0[pid]),
-                true_y0=float(p0[pid]),
-                true_y1=float(p1[pid]),
-                true_ite=float(p1[pid] - p0[pid]),
-            )
-        )
-
-    prov = {
-        "design_id": design["id"] if design is not None else "presence_sim",
-        "cancer": design["question"]["cancer"] if design is not None else "lung",
-        "width": len(all_keys),
-        "active_streams": list(streams_tuple),
-        "presence_regime": regime,
-        "presence_role_mode": pres_role_mode,
+    return {
+        "true_prop": true_prop,
+        "p0": p0,
+        "p1": p1,
+        "t_obs": t_obs,
+        "y_obs": y_obs,
         "is_null_hte": is_null_hte,
-        "notes_only": streams_tuple == ("notes",),
+        "presence_role_mode": pres_role_mode,
     }
-    return rows, prov
+
+
+_LIBRARY_RNG_TAG = 4507  # separate seed stream, so the built-in path's ep_rng draws never change
+_LIBRARY_BIND_ATTEMPTS = 8
+_LIBRARY_MIN_OBSERVED_FRAC = 0.10
+_LIBRARY_MAX_ORDINAL_LEVELS = 7
+
+
+def _library_program_sampler(library):
+    """``rng -> program`` from a callable or a ``causal_programs.Grammar``."""
+    if callable(library):
+        return library
+    from causal_programs.grammar import Grammar, sample_program
+
+    if isinstance(library, Grammar):
+        return partial(sample_program, library)
+    raise TypeError("library must be a callable rng -> causal program, or a causal_programs.Grammar")
+
+
+def _describe_table_column(vals: np.ndarray, uniq: np.ndarray) -> dict:
+    """Binding description (``causal_programs.binding``) of one observed feature column."""
+    if uniq.size == 2 and set(uniq.tolist()) <= {0.0, 1.0}:
+        return {"type": "binary", "heavy_tailed": False}
+    if float(vals.min()) >= 0.0 and bool(np.all(vals == np.round(vals))):
+        if uniq.size <= _LIBRARY_MAX_ORDINAL_LEVELS and float(vals.max()) <= 10.0:
+            return {"type": "ordinal", "heavy_tailed": False}
+        return {"type": "count", "heavy_tailed": True}
+    sd = float(vals.std())
+    skew = float(np.mean(((vals - float(vals.mean())) / sd) ** 3)) if sd > 0.0 else 0.0
+    return {"type": "continuous", "heavy_tailed": bool(abs(skew) > 2.0)}
+
+
+def library_feature_table(
+    clin_dicts: list[dict[str, float]], pres_dicts: list[dict[str, float]]
+) -> tuple[dict[str, np.ndarray], dict[str, dict]]:
+    """Stream-identifiable features as a table for library mechanisms.
+
+    Returns ``(table, columns)``: ``table`` maps each feature name to a float64 array with
+    NaN where a patient's record lacks the value (for example a lab never drawn), and
+    ``columns`` its ``{"type", "heavy_tailed"}`` description: two-valued 0/1 columns are
+    binary; nonnegative integer columns with at most 7 distinct values, none above 10, are
+    ordinal; other nonnegative integer columns are counts (heavy-tailed); the rest are
+    continuous (heavy-tailed when ``|skewness| > 2``). Columns observed in fewer than 10% of patients, or with a single
+    observed value, are left out.
+    """
+    merged = [{**c, **p} for c, p in zip(clin_dicts, pres_dicts)]
+    keys = sorted({k for d in clin_dicts for k in d}) + sorted({k for d in pres_dicts for k in d})
+    min_obs = max(2, int(np.ceil(_LIBRARY_MIN_OBSERVED_FRAC * len(merged))))
+    table: dict[str, np.ndarray] = {}
+    columns: dict[str, dict] = {}
+    for key in keys:
+        v = np.asarray([d.get(key, np.nan) for d in merged], dtype=np.float64)
+        obs = np.isfinite(v)
+        if int(obs.sum()) < min_obs:
+            continue
+        vals = v[obs]
+        uniq = np.unique(vals)
+        if uniq.size < 2:
+            continue
+        table[key] = v
+        columns[key] = _describe_table_column(vals, uniq)
+    return table, columns
+
+
+def _library_presence_mechanism(sampler, clin_dicts, pres_dicts, lib_rng: np.random.Generator) -> dict | None:
+    """Draw a library program, bind it to the episode's feature table, and simulate T and Y.
+
+    Programs that cannot be bound (``BindingError``: too few compatible columns, latent
+    reads) are redrawn up to ``_LIBRARY_BIND_ATTEMPTS`` times; ``None`` means every draw
+    failed (or no column qualifies) and the caller falls back to the built-in equations.
+    """
+    from causal_programs.binding import BindingError, bind_to_table, table_requires
+    from causal_programs.program import simulate_on_table
+
+    table, columns = library_feature_table(clin_dicts, pres_dicts)
+    if not columns:
+        return None
+    for attempt in range(1, _LIBRARY_BIND_ATTEMPTS + 1):
+        program = sampler(lib_rng)
+        try:
+            bound = bind_to_table(program, columns, lib_rng)
+        except BindingError:
+            continue
+        sim = simulate_on_table(bound, table, lib_rng, observed_columns=list(columns))
+        reads = table_requires(bound)
+        return {
+            "true_prop": np.asarray(sim["true_propensity"], dtype=np.float64),
+            "p0": np.asarray(sim["true_y0"], dtype=np.float64),
+            "p1": np.asarray(sim["true_y1"], dtype=np.float64),
+            "t_obs": np.asarray(sim["t"], dtype=np.int64),
+            "y_obs": np.asarray(sim["y"], dtype=np.int64),
+            "is_null_hte": bool(sim["meta"]["is_null_hte"]),
+            "presence_role_mode": "library",
+            "program_sha256": str(bound["meta"]["source_program_sha256"]),
+            "bound_program_sha256": str(sim["meta"]["program_sha256"]),
+            "program_tag": str(sim["meta"].get("tag", "")),
+            "program_columns": reads,
+            "program_reads_presence": any(k.startswith("pres.") for k in reads),
+            "library_attempts": attempt,
+        }
+    return None

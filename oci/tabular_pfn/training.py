@@ -21,6 +21,15 @@ from oci.evaluation.cate_metrics import CohortPrediction, CohortTruth, score_coh
 from .model import SparseTabularCausalPFN, TabularModelConfig, checkpoint_format_version
 from .prior import DGP_FAMILIES, ROLE_TO_ID, PriorConfig, sample_tabular_study
 
+#: Small-P monitor (runs when the prior has a program library): studies per evaluation and the
+#: offset of its seeds inside the tier registry's ``selection`` purpose (the main monitor uses
+#: the first ``eval_studies`` selection seeds, so the two sets are disjoint).
+SMALL_P_MONITOR_STUDIES = 32
+SMALL_P_MONITOR_SEED_OFFSET = 256
+SMALL_P_MONITOR_MAX_P = 5
+#: P buckets of ``evaluate_tabular``'s ``by_p_bucket`` (inclusive upper bounds).
+P_BUCKETS = (("p_le_5", 5), ("p_6_20", 20), ("p_21_200", 200), ("p_gt_200", None))
+
 
 def _release_host_memory() -> None:
     """Reclaim Python cycles and ask glibc to return unused arena pages to the OS."""
@@ -45,9 +54,106 @@ def disable_cudnn_attention() -> None:
 def _sample_episode_worker(args):
     seed, n_ctx, n_q, num_features, prior_dict, family = args
     prior = PriorConfig(**prior_dict)
+    if family is not None and family not in DGP_FAMILIES:
+        from .program_prior import (
+            SMALL_P_MONITOR_FAMILY,
+            load_library,
+            sample_small_p_monitor_study,
+        )
+
+        if family != SMALL_P_MONITOR_FAMILY or prior.library_path is None:
+            raise ValueError(f"unknown episode family {family!r}")
+        return sample_small_p_monitor_study(
+            seed, n_ctx + n_q, library=load_library(prior.library_path), max_p=SMALL_P_MONITOR_MAX_P
+        )
     return sample_tabular_study(
         seed, n_ctx + n_q, num_features=num_features, prior=prior, family=family
     )
+
+
+def p_bucket(p: int) -> str:
+    """Name of the :data:`P_BUCKETS` bucket holding ``p`` columns."""
+    for name, upper in P_BUCKETS:
+        if upper is None or p <= upper:
+            return name
+    raise AssertionError("unreachable")
+
+
+def flatten_eval_metrics(ev: dict, prefix: str = "eval_") -> dict:
+    """Numeric metrics of :func:`evaluate_tabular` as flat ``metrics.jsonl`` keys.
+
+    Top-level numbers become ``<prefix><key>``; ``by_family`` and ``by_p_bucket`` entries become
+    ``<prefix>by_family/<family>/<metric>`` and ``<prefix>by_p/<bucket>/<metric>``.
+    """
+    row: dict = {}
+    for k, v in ev.items():
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            row[f"{prefix}{k}"] = v
+    for group, label in (("by_family", "by_family"), ("by_p_bucket", "by_p")):
+        for name, metrics in (ev.get(group) or {}).items():
+            for k, v in metrics.items():
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    row[f"{prefix}{label}/{name}/{k}"] = v
+    return row
+
+
+def resolve_init_checkpoint(path: str | Path) -> Path:
+    """Checkpoint file of an ``init_from`` argument: a file as given, or a run directory's final
+    ``checkpoint.pt``."""
+    path = Path(path)
+    if path.is_dir():
+        path = path / "checkpoint.pt"
+    if not path.is_file():
+        raise FileNotFoundError(f"init_from checkpoint {path} not found")
+    return path
+
+
+def file_sha256(path: str | Path) -> str:
+    """SHA-256 of a file's bytes."""
+    import hashlib
+
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def load_warm_start_weights(model: SparseTabularCausalPFN, state_dict: dict) -> None:
+    """Load ``state_dict`` into ``model`` when every parameter and buffer has the same name and
+    shape; otherwise raise ``ValueError`` listing the differences (the run's own config,
+    including numerics flags such as ``small_p_fixes``, ``loo_mode``, or ``zero_x2_binary``,
+    is kept)."""
+    target = model.state_dict()
+    missing = sorted(set(target) - set(state_dict))
+    unexpected = sorted(set(state_dict) - set(target))
+    shapes = sorted(
+        f"{k}: source {tuple(state_dict[k].shape)} vs run {tuple(v.shape)}"
+        for k, v in target.items()
+        if k in state_dict and tuple(state_dict[k].shape) != tuple(v.shape)
+    )
+    if missing or unexpected or shapes:
+        parts = []
+        if missing:
+            parts.append(f"missing in source: {missing[:8]}{' ...' if len(missing) > 8 else ''}")
+        if unexpected:
+            parts.append(f"not in this model: {unexpected[:8]}{' ...' if len(unexpected) > 8 else ''}")
+        if shapes:
+            parts.append(f"shape mismatches: {shapes[:8]}{' ...' if len(shapes) > 8 else ''}")
+        raise ValueError(
+            "init_from checkpoint is not shape-compatible with this run's model config ("
+            + "; ".join(parts) + "); warm starts need the same architecture fields"
+        )
+    model.load_state_dict(state_dict, strict=True)
+
+
+def _prior_library_sha256(prior: PriorConfig) -> str | None:
+    if prior.library_path is None:
+        return None
+    from .program_prior import library_sha256, load_library
+
+    load_library(prior.library_path)  # validate before training starts
+    return library_sha256(prior.library_path)
 
 
 def _spearman(x: np.ndarray, y: np.ndarray) -> float:
@@ -181,6 +287,7 @@ def save_tabular_checkpoint(
             "model": asdict(model.cfg),
             "prior": asdict(prior),
             "settings": settings,
+            "prior_library_sha256": settings.get("prior_library_sha256"),
             "weights": model.state_dict(),
             "optimizer": optimizer.state_dict() if optimizer is not None else None,
         },
@@ -202,8 +309,13 @@ def load_tabular_run(
     run_dir: str | Path,
     device: str = "cpu",
     *,
-    prefer_best: bool = True,
+    prefer_best: bool = False,
 ) -> tuple[SparseTabularCausalPFN, dict]:
+    """Load a run's final ``checkpoint.pt`` (default) in eval mode.
+
+    ``prefer_best=True`` is the explicit opt-in to ``best_checkpoint.pt`` (falling back to
+    ``checkpoint.pt`` when the run has none).
+    """
     run_dir = Path(run_dir)
     ckpt_path = run_dir / "best_checkpoint.pt"
     if not prefer_best or not ckpt_path.is_file():
@@ -276,6 +388,10 @@ def evaluate_tabular(
     fam_sq: dict[str, list[np.ndarray]] = {}
     fam_wr: dict[str, list[float]] = {}
     fam_arm_sq: dict[str, list[np.ndarray]] = {}
+    pb_sq: dict[str, list[np.ndarray]] = {}
+    pb_wr: dict[str, list[float]] = {}
+    pb_arm_sq: dict[str, list[np.ndarray]] = {}
+    pb_auc: dict[str, list[float]] = {}
 
     for idx_ep, ep in enumerate(episodes, 1):
         X = ep["X"]
@@ -325,13 +441,16 @@ def evaluate_tabular(
         )
 
         fam = str(ep["meta"].get("family", "sparse_oci"))
+        pb = p_bucket(int(X.shape[1]))
         if not ep["meta"]["is_null_hte"] and cate_np.std() > 1e-8 and tcate_q.std() > 1e-8:
             r_ep = float(np.corrcoef(cate_np, tcate_q)[0, 1])
             within_rs.append(r_ep)
             fam_wr.setdefault(fam, []).append(r_ep)
+            pb_wr.setdefault(pb, []).append(r_ep)
         ate_errs.append(float(cate_np.mean() - tcate_q.mean()))
         err_sq = (cate_np - tcate_q) ** 2
         fam_sq.setdefault(fam, []).append(err_sq)
+        pb_sq.setdefault(pb, []).append(err_sq)
         if ep["meta"]["is_null_hte"]:
             null_cates.append(err_sq)
         else:
@@ -343,6 +462,7 @@ def evaluate_tabular(
         auc_s = _auroc_binary((roles != 0).astype(np.float64), p_signal)
         if math.isfinite(auc_s):
             role_aucs.append(auc_s)
+            pb_auc.setdefault(pb, []).append(auc_s)
 
         p_total = mem.n_features
         full_ge = np.zeros(p_total, dtype=np.float32)
@@ -360,6 +480,7 @@ def evaluate_tabular(
         arm_ep = np.full_like(tcate_q, y1_bar - y0_bar)
         all_arm_cate.append(arm_ep)
         fam_arm_sq.setdefault(fam, []).append((arm_ep - tcate_q) ** 2)
+        pb_arm_sq.setdefault(pb, []).append((arm_ep - tcate_q) ** 2)
         harness_preds.append(CohortPrediction(cohort_id=cohort, method="arm_mean_raw", cate=arm_ep))
 
         if compute_baselines:
@@ -424,9 +545,26 @@ def evaluate_tabular(
         }
         for fam_name, sq_list in sorted(fam_sq.items())
     }
+    out["by_p_bucket"] = {
+        name: {
+            "studies": len(pb_sq[name]),
+            "cate_rmse": float(np.sqrt(np.mean(np.concatenate(pb_sq[name])))),
+            "arm_mean_cate_rmse": float(np.sqrt(np.mean(np.concatenate(pb_arm_sq[name])))),
+            "within_study_cate_pearson": float(np.mean(pb_wr[name])) if pb_wr.get(name) else 0.0,
+            "role_signal_auroc": float(np.mean(pb_auc[name])) if pb_auc.get(name) else float("nan"),
+        }
+        for name, _ in P_BUCKETS
+        if name in pb_sq
+    }
     out["episode_seeds"] = [int(episode_seeds[0]), int(episode_seeds[-1])]
     out["harness"] = summarize(score_cohorts(harness_preds, harness_truths), n_boot=1000)
     return out
+
+
+def _small_p_family() -> str:
+    from .program_prior import SMALL_P_MONITOR_FAMILY
+
+    return SMALL_P_MONITOR_FAMILY
 
 
 def selection_episode_seeds(studies: int) -> list[int]:
@@ -435,6 +573,17 @@ def selection_episode_seeds(studies: int) -> list[int]:
     from oci.evaluation.tiers import TierRegistry
 
     return TierRegistry.load().episode_seeds("tabular_prior", "selection", studies)
+
+
+def small_p_monitor_seeds(studies: int = SMALL_P_MONITOR_STUDIES) -> list[int]:
+    """Small-P monitor seeds: ``selection`` seeds ``SMALL_P_MONITOR_SEED_OFFSET ..`` (odd)."""
+
+    from oci.evaluation.tiers import TierRegistry
+
+    seeds = TierRegistry.load().episode_seeds(
+        "tabular_prior", "selection", SMALL_P_MONITOR_SEED_OFFSET + int(studies)
+    )
+    return seeds[SMALL_P_MONITOR_SEED_OFFSET:]
 
 
 def run_tabular_training(
@@ -461,7 +610,19 @@ def run_tabular_training(
     resume: bool = False,
     init_from: str | Path | None = None,
 ) -> Path:
-    """Train or resume SparseTabularCausalPFN on high-P sparse synthetic causal studies."""
+    """Train or resume SparseTabularCausalPFN on high-P sparse synthetic causal studies.
+
+    ``init_from`` (a checkpoint file, or a run directory's final ``checkpoint.pt``) warm-starts
+    the weights of a fresh run: the model is built from ``cfg`` (this run's architecture and
+    numerics flags) and the source weights are loaded only when every tensor's name and shape
+    match (:func:`load_warm_start_weights`); the optimizer and schedule start fresh, and the
+    checkpoint settings record the source path, step, and SHA-256. With
+    ``prior.library_path`` set, the library file's SHA-256 is recorded in every checkpoint and
+    a resume refuses a library whose bytes changed; evaluations then also run the small-P
+    monitor (:data:`SMALL_P_MONITOR_STUDIES` named and grammar programs with P <= 5 on
+    ``selection`` seeds), logged as ``eval_smallp_*`` keys. Every evaluation logs its
+    ``by_family`` and ``by_p_bucket`` metrics (:func:`flatten_eval_metrics`).
+    """
     disable_cudnn_attention()
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -483,7 +644,20 @@ def run_tabular_training(
     if resume and (run_dir / "checkpoint.pt").is_file():
         saved = torch.load(run_dir / "checkpoint.pt", map_location="cpu", weights_only=False)
         cfg = TabularModelConfig(**saved["model"])
-        prior = PriorConfig(**saved["prior"])
+        prior = saved_prior_config(saved)
+        saved_settings = saved.get("settings", {}) or {}
+        recorded = saved.get("prior_library_sha256", saved_settings.get("prior_library_sha256"))
+        if prior.library_path is not None:
+            current = _prior_library_sha256(prior)
+            if recorded != current:
+                raise ValueError(
+                    f"prior library {prior.library_path!r} changed since the run started (recorded "
+                    f"sha256 {recorded}, now {current}); refusing to resume"
+                )
+            settings["prior_library_sha256"] = current
+        for key in ("init_from", "init_from_step", "init_from_sha256"):
+            if key in saved_settings:
+                settings[key] = saved_settings[key]
         start_step = int(saved["step"])
         best_cate = float(saved.get("settings", {}).get("best_eval_cate_rmse", float("inf")))
         if not math.isfinite(best_cate) and (run_dir / "metrics.jsonl").is_file():
@@ -504,20 +678,18 @@ def run_tabular_training(
             optimizer.load_state_dict(saved["optimizer"])
     else:
         torch.manual_seed(seed)
+        model = SparseTabularCausalPFN(cfg).to(dev)
         if init_from is not None:
-            init_path = Path(init_from)
-            if init_path.is_dir():
-                cand = init_path / "best_checkpoint.pt"
-                init_path = cand if cand.is_file() else (init_path / "checkpoint.pt")
+            init_path = resolve_init_checkpoint(init_from)
             src = torch.load(init_path, map_location="cpu", weights_only=False)
-            cfg = TabularModelConfig(**src["model"])
-            model = SparseTabularCausalPFN(cfg).to(dev)
-            model.load_state_dict(src["weights"], strict=True)
+            load_warm_start_weights(model, src["weights"])
             settings["init_from"] = str(init_path)
             settings["init_from_step"] = int(src.get("step", 0))
-        else:
-            model = SparseTabularCausalPFN(cfg).to(dev)
+            settings["init_from_sha256"] = file_sha256(init_path)
         optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+        library_sha = _prior_library_sha256(prior)
+        if library_sha is not None:
+            settings["prior_library_sha256"] = library_sha
 
     # Strictly enforce train split for Nemotron oncology designs during training
     prior = replace(prior, design_split="train")
@@ -632,9 +804,21 @@ def run_tabular_training(
                     num_workers=min(num_workers, 4),
                     episode_seeds=selection_episode_seeds(eval_studies),
                 )
-                for k, v in ev.items():
-                    if isinstance(v, (int, float)):
-                        row[f"eval_{k}"] = v
+                row.update(flatten_eval_metrics(ev, "eval_"))
+                if prior.library_path is not None:
+                    ev_small = evaluate_tabular(
+                        model,
+                        studies=SMALL_P_MONITOR_STUDIES,
+                        context_size=eval_context_size,
+                        query_size=query_size,
+                        num_features=None,
+                        prior=prior,
+                        family=_small_p_family(),
+                        compute_baselines=True,
+                        num_workers=min(num_workers, 4),
+                        episode_seeds=small_p_monitor_seeds(SMALL_P_MONITOR_STUDIES),
+                    )
+                    row.update(flatten_eval_metrics(ev_small, "eval_smallp_"))
                 if ev["cate_rmse"] < best_cate:
                     best_cate = ev["cate_rmse"]
                     settings["best_eval_cate_rmse"] = float(best_cate)
@@ -655,6 +839,12 @@ def run_tabular_training(
                     f"prop={row['propensity_loss']:.3f} role={row['role_loss']:.3f}) "
                     f"N={row['mean_n_ctx']:.0f} P={row['mean_p']:.0f}"
                 )
+                if "eval_smallp_cate_rmse" in row:
+                    msg += (
+                        f" | SMALL-P cate={row['eval_smallp_cate_rmse']:.4f} "
+                        f"(arm={row['eval_smallp_arm_mean_cate_rmse']:.4f}) "
+                        f"roleAUC={row['eval_smallp_role_signal_auroc']:.3f}"
+                    )
                 if "eval_cate_rmse" in row:
                     msg += (
                         f" | EVAL cate={row['eval_cate_rmse']:.4f} "

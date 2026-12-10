@@ -1,0 +1,57 @@
+{
+  "schema": "causal_program_v1",
+  "kind": "tabular",
+  "cell": "primary",
+  "columns": [
+    {
+      "name": "ecog",
+      "type": "ordinal",
+      "role": "confounder",
+      "levels": 4,
+      "missing": {
+        "mechanism": "mcar",
+        "rate": 0.1
+      }
+    },
+    {
+      "name": "egfr_mutation",
+      "type": "binary",
+      "role": "modifier",
+      "prevalence": 0.2
+    }
+  ],
+  "factors": {
+    "factors": 0
+  },
+  "treatment": {
+    "op": "hinge_neg",
+    "q": 0.5,
+    "arg": {
+      "op": "col",
+      "name": "ecog"
+    }
+  },
+  "outcome": {
+    "op": "col",
+    "name": "ecog"
+  },
+  "effect": {
+    "op": "col",
+    "name": "egfr_mutation"
+  },
+  "link": "logit",
+  "targets": {
+    "treat_rate": 0.4,
+    "control_risk": 0.3,
+    "regime": "benefit",
+    "effect_size": 0.5,
+    "hte_ratio": 0.5,
+    "treat_strength": 1.0,
+    "outcome_strength": 1.0
+  },
+  "meta": {
+    "tag": "example_one_confounder_one_modifier",
+    "author": "causal_programs",
+    "notes": "Patients with better ECOG (lower) are treated more often and have lower risk; treatment lowers risk, more so with an EGFR mutation."
+  }
+}

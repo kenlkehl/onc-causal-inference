@@ -1,11 +1,18 @@
 """Named training recipes for SparseTabularCausalPFN (``train --preset NAME``).
 
-Recipes are named by model class and date (``SparseTabularCausalPFN_YYYY-MM-DD``):
+Recipes are named by model class and date (``SparseTabularCausalPFN_YYYY-MM-DD``) or by
+model class and prior round (``SparseTabularCausalPFN_programs_roundNN``):
 
-* ``SparseTabularCausalPFN_2026-12-09``: current production recipe using the
+* ``SparseTabularCausalPFN_programs_round01``: the ``SparseTabularCausalPFN_2026-12-09``
+  run and model settings trained on the round-1 program library
+  (``benchmarks/prior_rounds/library/round_01.json``: simplicity-weighted grammar
+  programs, named small-P programs, and the eight legacy families as macros run with the
+  2026-12-09 prior settings), with the small-P model fixes (``small_p_fixes``).
+* ``SparseTabularCausalPFN_2026-12-09``: production recipe using the
   8-family prior (adding ``informative_presence_ehr`` for exhaustive
   informative/non-informative missingness, burstiness, dropout, and SES/access
-  colliders with nonlinear and interacting mechanisms), exact fp64 leave-one-out
+  colliders with nonlinear and interacting mechanisms, over 1-5 modality blocks
+  whose sampled set decides which columns exist: ``presence_modality_blocks``), exact fp64 leave-one-out
   ridge residuals with 0.98 leverage masking, and zeroed squared channel on
   two-valued columns.
 * ``SparseTabularCausalPFN_2026-12-08``: archived 7-family recipe with exact
@@ -15,7 +22,9 @@ Recipes are named by model class and date (``SparseTabularCausalPFN_YYYY-MM-DD``
 
 Each preset has three parts: ``run`` (arguments of ``run_tabular_training``),
 ``prior`` (``PriorConfig``), and ``model`` (``TabularModelConfig``). Fields a
-preset leaves out take their dataclass defaults.
+preset leaves out take their dataclass defaults. :func:`preset_sha256` leaves out config
+fields added after a preset was written while they hold their defaults
+(:data:`HASH_OMIT_AT_DEFAULT`), so the archived presets keep their hashes.
 """
 
 from __future__ import annotations
@@ -52,6 +61,7 @@ _PRIOR_7_FAMILY = {
 _PRIOR_8_FAMILY = {
     **_PRIOR_7_FAMILY,
     "family_weights": (0.14, 0.08, 0.14, 0.14, 0.12, 0.12, 0.12, 0.14),
+    "presence_modality_blocks": True,
 }
 _BASE_MODEL = {
     "col_dim": 320, "study_width": 320, "study_layers": 8, "col_attn_layers": 4, "heads": 8,
@@ -59,8 +69,21 @@ _BASE_MODEL = {
     "ridge_grid_size": 9, "decouple_rlearner_propensity": True, "use_v3_solver_basis": True,
     "use_v4_interactions": True, "use_v5_epistasis": True,
 }
+#: Round-1 program library (relative to the repository root; its file hash is recorded in
+#: ``train_args.json`` and every checkpoint).
+ROUND01_LIBRARY = "benchmarks/prior_rounds/library/round_01.json"
 
 PRESETS: dict[str, dict] = {
+    "SparseTabularCausalPFN_programs_round01": {
+        "description": "SparseTabularCausalPFN on the round-1 program library (grammar programs, named "
+        "small-P programs, and the eight legacy families with the 2026-12-09 prior settings), with the "
+        "2026-12-09 model and run settings plus the small-P model fixes.",
+        "checkpoint": "final",
+        "run": _BASE_RUN,
+        "prior": {**_PRIOR_8_FAMILY, "library_path": ROUND01_LIBRARY},
+        "model": {**_BASE_MODEL, "loo_mode": "exact", "loo_max_leverage": 0.98, "zero_x2_binary": True,
+                  "small_p_fixes": True},
+    },
     "SparseTabularCausalPFN_2026-12-09": {
         "description": "SparseTabularCausalPFN (2026-12-09): 8-family prior with informative_presence_ehr "
         "(bursts, dropout, SES/access colliders, nonlinear/interacting presence), exact fp64 LOO ridge "
@@ -100,17 +123,34 @@ def get_preset(name: str) -> dict:
     return preset
 
 
+#: Config fields added after presets were first recorded, with their defaults. A resolved
+#: preset that holds a field's default leaves it out of :func:`preset_sha256`.
+HASH_OMIT_AT_DEFAULT = {
+    "prior": {"presence_modality_blocks": False, "library_path": None},
+    "model": {"small_p_fixes": False, "small_p_em_min_features": 8},
+}
+
+
 def preset_sha256(preset: dict) -> str:
-    """SHA-256 of a resolved preset's canonical JSON."""
+    """SHA-256 of a resolved preset's canonical JSON (fields of :data:`HASH_OMIT_AT_DEFAULT`
+    that hold their defaults are left out)."""
 
-    return hashlib.sha256(json.dumps(_jsonable(preset), sort_keys=True).encode()).hexdigest()
+    body = copy.deepcopy(_jsonable(preset))
+    for part, omit in HASH_OMIT_AT_DEFAULT.items():
+        section = body.get(part)
+        if isinstance(section, dict):
+            for key, default in omit.items():
+                if key in section and section[key] == default:
+                    del section[key]
+    return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
 
 
-#: ``PriorConfig`` fields with a ``train`` flag of the same name.
+#: ``PriorConfig`` fields with a ``train`` flag (``--prior-library`` for ``library_path``; the
+#: other flags are named after their fields).
 PRIOR_FLAGS = (
     "min_features", "max_features", "null_hte_prob", "instrument_prob", "unmeasured_conf_prob",
     "extraction_noise_prob", "fragmented_dup_prob", "collider_prob", "dense_conf_prob", "mnar_prob",
-    "rd_scale_prob", "rct_prob", "max_treatment_logit_std",
+    "rd_scale_prob", "rct_prob", "max_treatment_logit_std", "presence_modality_blocks", "library_path",
 )
 
 

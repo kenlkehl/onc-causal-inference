@@ -96,7 +96,7 @@ def predict_matrices(baselines, X_ctx, t_ctx, y_ctx, X_q, spec) -> list[CohortPr
             y_ctx,
             X_q,
             cohort_id=spec.cohort_id,
-            corpus_id=spec.corpus_key,
+            corpus_id=spec.cluster_key,
             dgp_id=spec.dgp_key,
             seed=spec.seed(),
         )

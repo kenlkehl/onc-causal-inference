@@ -291,6 +291,7 @@ class PatientEncodingCache:
             need_note_meta=True,
             need_note_cadence=cfg.include_presence_features,
             need_presence=cfg.include_presence_features,
+            note_day_from_index=cfg.note_timeline_day_from_index,
             balanced_sentences=cfg.use_balanced_sentences,
             max_sentences=cfg.max_sentences,
             sent_batch_size=cfg.sent_batch_size,
@@ -313,7 +314,11 @@ def _numpy(tensor) -> np.ndarray:
     return tensor.detach().float().cpu().numpy().astype(np.float32)
 
 
-def _prediction(predict, X_ctx, X_q, inputs: CohortInputs, method: str, crossfit_folds: int) -> CohortPrediction:
+def _prediction(predict, X_ctx, X_q, inputs: CohortInputs, method: str, crossfit_folds: int, *,
+                M_ctx: np.ndarray | None = None, M_q: np.ndarray | None = None) -> CohortPrediction:
+    """One cohort's PFN prediction with cross-fitted inference; ``M_ctx``/``M_q`` are the
+    missingness masks of ``X_ctx``/``X_q`` (passed to the model and its cross-fitting)."""
+
     spec = inputs.spec
     prediction, _ = pfn_cohort_prediction(
         predict,
@@ -323,6 +328,8 @@ def _prediction(predict, X_ctx, X_q, inputs: CohortInputs, method: str, crossfit
         X_q,
         cohort_id=spec.cohort_id,
         method=method,
+        M_ctx=M_ctx,
+        M_q=M_q,
         corpus_id=spec.corpus_key,
         dgp_id=spec.dgp_key,
         crossfit_folds=crossfit_folds,

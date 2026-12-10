@@ -28,6 +28,12 @@ Architecture overview
     3. Pure-tabular replay episodes (``oci.tabular_pfn.prior.sample_tabular_study`` matching
        the initial tabular checkpoint's exact ``PriorConfig`` on ``design_split == "train"``),
        plus an L2-SP anchor toward the pretrained tabular weights.
+
+  With a prior library (``prior_library``, a ``prior_library_v1`` file), tabular replay draws
+  from it (``PriorConfig.library_path``) and a ``stream_b_library_prob`` fraction of the
+  longitudinal episodes take their treatment and outcome from library programs bound to the
+  episode's stream-identifiable features. ``init_from`` warm-starts every weight (tabular
+  head and temporal encoder) from an earlier Stage-3 checkpoint with a fresh optimizer.
 """
 
 from __future__ import annotations
@@ -36,7 +42,9 @@ import argparse
 from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, fields, replace
+from functools import partial
+import hashlib
 import inspect
 import json
 import math
@@ -199,6 +207,10 @@ class ExplicitFeatureConfig:
     ``[MASK]``-anchored continuous numeric columns (``num_km_k``), correlation-deduplicated
     unhashed 1-2gram clinical TF-IDF columns (``lex_tfidf_dim``, ``lex_tfidf_max_corr``),
     and note timeline + cadence features (``always_include_note_meta``).
+
+    ``note_timeline_day_from_index`` makes the 16 note-timeline columns read each note's
+    ``day_from_index`` (falling back to ISO ``date``); the default reads ISO dates only, as
+    the archived feature presets and checkpoints were built.
     """
 
     include_nadir_peak: bool = False
@@ -217,6 +229,7 @@ class ExplicitFeatureConfig:
     sent_max_length: int = 96
     include_presence_features: bool = False
     always_include_note_meta: bool = False
+    note_timeline_day_from_index: bool = False
 
 
 EXPLICIT_FEATURE_PRESETS: dict[str, ExplicitFeatureConfig] = {
@@ -311,6 +324,7 @@ EXPLICIT_FEATURE_PRESETS: dict[str, ExplicitFeatureConfig] = {
         use_balanced_sentences=True,
         include_presence_features=True,
         always_include_note_meta=True,
+        note_timeline_day_from_index=True,
     ),
     "explicit_temp128": ExplicitFeatureConfig(
         include_nadir_peak=True,
@@ -537,6 +551,7 @@ def precompute_cohort_raw_features(
     need_note_meta: bool = False,
     need_note_cadence: bool = False,
     need_presence: bool = False,
+    note_day_from_index: bool = False,
     balanced_sentences: bool = False,
     max_sentences: int = 320,
     sent_batch_size: int = 256,
@@ -635,7 +650,9 @@ def precompute_cohort_raw_features(
                 np.asarray(
                     [
                         extract_note_timeline_and_cadence_features(
-                            r.get("notes") or (), numeric_mention_count=m_counts[i]
+                            r.get("notes") or (),
+                            numeric_mention_count=m_counts[i],
+                            use_day_from_index=note_day_from_index,
                         )
                         for i, r in enumerate(rows)
                     ],
@@ -645,7 +662,12 @@ def precompute_cohort_raw_features(
         else:
             x_note_meta = torch.from_numpy(
                 np.asarray(
-                    [extract_note_timeline_features(r.get("notes") or ()) for r in rows],
+                    [
+                        extract_note_timeline_features(
+                            r.get("notes") or (), use_day_from_index=note_day_from_index
+                        )
+                        for r in rows
+                    ],
                     dtype=np.float32,
                 )
             ).to(dev)
@@ -821,6 +843,7 @@ def extract_explicit_features_and_stream(
         need_note_meta=(not include_struct) or cfg.always_include_note_meta,
         need_note_cadence=cfg.include_presence_features,
         need_presence=include_struct and cfg.include_presence_features,
+        note_day_from_index=cfg.note_timeline_day_from_index,
         balanced_sentences=cfg.use_balanced_sentences,
         max_sentences=cfg.max_sentences,
         sent_batch_size=cfg.sent_batch_size,
@@ -1621,13 +1644,26 @@ class MultimodalTabularPFN(nn.Module):
                 )
             # F2 (format 2): no squared channel on columns with at most two distinct context
             # values, decided on the raw context columns exactly as the tabular head decides it
+            # Small-P fixes mirror ``SparseTabularCausalPFN.condition`` exactly (off: legacy path)
+            small_p = bool(cfg.small_p_fixes)
             x2_valid = None
-            if cfg.zero_x2_binary:
+            multi_valued = None
+            if cfg.zero_x2_binary or small_p:
                 raw_ctx = Z_ctx.detach().float()
                 if p_exp > 0:
                     raw_ctx = torch.cat([X_exp_ctx.float(), raw_ctx], dim=1)
-                x2_valid = _x2_valid_columns(raw_ctx, valid_col)
+                multi_valued = _x2_valid_columns(raw_ctx, valid_col)
+            if cfg.zero_x2_binary:
+                x2_valid = multi_valued
                 X2_s = X2_s * x2_valid.float().unsqueeze(0)
+            # ``active_col``: columns that are screened, gated, and attended. Legacy: the
+            # value-valid columns. Small-P fixes: also presence-only explicit columns (constant
+            # when observed, missingness varying), which keep their M_c channel. Learned columns
+            # are never missing, so they are active exactly when value-valid.
+            active_col = valid_col
+            if small_p:
+                miss_var = M_s.var(dim=0, unbiased=False)
+                active_col = valid_col | (miss_var > 1e-10)
 
             X_sat = M_c = xsat_mean = xsat_sd = miss_mean = miss_sd = miss_weight = None
             if v3:
@@ -1637,7 +1673,8 @@ class MultimodalTabularPFN(nn.Module):
                 if p_exp > 0:
                     obs_exp_ctx = torch.isfinite(X_exp_ctx.float()).float()
                     Xsat_e, Mc_e, xs_mu_e, xs_sd_e, mm_e, ms_e, mw_e = _compute_v3_basis_context(
-                        Xe_s, Me_s, obs_exp_ctx, valid_e
+                        Xe_s, Me_s, obs_exp_ctx, valid_e,
+                        miss_valid=active_col[:p_exp] if small_p else None,
                     )
                     X_sat = torch.cat([Xsat_e, Xsat_l], dim=1)
                     M_c = torch.cat([Mc_e, Mc_l], dim=1)
@@ -1650,10 +1687,18 @@ class MultimodalTabularPFN(nn.Module):
                     X_sat, M_c = Xsat_l, Mc_l
                     xsat_mean, xsat_sd = xs_mu_l, xs_sd_l
                     miss_mean, miss_sd, miss_weight = mm_l, ms_l, mw_l
+                if small_p:
+                    X_sat = X_sat * multi_valued.float().unsqueeze(0)
 
-            col_stats, raw_nuis_prio = _column_sufficient_stats(
-                X_s, X2_s, M_s, t_f, y_f, valid_col, X_sat=X_sat, M_c=M_c
-            )
+            if small_p:
+                col_stats, raw_nuis_prio = _column_sufficient_stats(
+                    X_s, X2_s, M_s, t_f, y_f, active_col, X_sat=X_sat, M_c=M_c,
+                    small_p_fixes=True, value_valid=valid_col,
+                )
+            else:
+                col_stats, raw_nuis_prio = _column_sufficient_stats(
+                    X_s, X2_s, M_s, t_f, y_f, valid_col, X_sat=X_sat, M_c=M_c
+                )
 
             # 2. O(P) Round-1 Column Role Encoder & Nuisance Screening
             h_col = head.col_in(col_stats)
@@ -1661,7 +1706,7 @@ class MultimodalTabularPFN(nn.Module):
                 h_col = blk(h_col)
             nuis_screen_logits = head.nuis_screen_head(h_col).squeeze(-1)
             nuis_score = raw_nuis_prio + 1.5 * nuis_screen_logits
-            nuis_score = torch.where(valid_col, nuis_score, nuis_score.new_full((), -1e5))
+            nuis_score = torch.where(active_col, nuis_score, nuis_score.new_full((), -1e5))
 
             if p_exp == 0:
                 nuis_idx = torch.arange(0, d_l, device=X_s.device, dtype=torch.long)
@@ -1687,7 +1732,7 @@ class MultimodalTabularPFN(nn.Module):
             for layer in head.nuis_col_layers:
                 h_nuis = layer(h_nuis, corr_nuis)
             nuis_gates = torch.sigmoid(head.nuis_gate_head(h_nuis)).clamp(1e-3, 1.0)
-            v_nuis = valid_col[nuis_idx].float()
+            v_nuis = active_col[nuis_idx].float()
 
             g_e_sat = g_e_miss = g_er_sat = g_er_miss = g_m_sat = g_m_miss = None
             if v3:
@@ -1855,7 +1900,7 @@ class MultimodalTabularPFN(nn.Module):
             t_res = t_f - e_r_loo
             y_res = y_f - m_loo
             rob_feats, raw_mod_prio = _robinson_all_p_stats(
-                X_s, X2_s, t_res, y_res, valid_col, X_sat=X_sat, M_c=M_c
+                X_s, X2_s, t_res, y_res, active_col, X_sat=X_sat, M_c=M_c
             )
             epi_cand_a = epi_cand_b = None
             if v4:
@@ -1874,7 +1919,7 @@ class MultimodalTabularPFN(nn.Module):
                 )
                 rob_feats = torch.cat([rob_feats, cm_feats], dim=-1)
                 raw_mod_prio = torch.where(
-                    valid_col, raw_mod_prio + cm_prio, raw_mod_prio.new_full((), -1e4)
+                    active_col, raw_mod_prio + cm_prio, raw_mod_prio.new_full((), -1e4)
                 )
                 if v5:
                     k_cand = (
@@ -1887,7 +1932,7 @@ class MultimodalTabularPFN(nn.Module):
                     )
                     rob_feats = torch.cat([rob_feats, epi_feats], dim=-1)
                     raw_mod_prio = torch.where(
-                        valid_col, raw_mod_prio + epi_prio, raw_mod_prio.new_full((), -1e4)
+                        active_col, raw_mod_prio + epi_prio, raw_mod_prio.new_full((), -1e4)
                     )
             h_col2 = h_col + head.rob_update(torch.cat([h_col, rob_feats], dim=-1))
             h_col2 = head.rob_global_block(h_col2)
@@ -1897,7 +1942,7 @@ class MultimodalTabularPFN(nn.Module):
 
             mod_screen_logits = head.mod_screen_head(h_col2).squeeze(-1)
             mod_score = raw_mod_prio + 1.5 * mod_screen_logits
-            mod_score = torch.where(valid_col, mod_score, mod_score.new_full((), -1e5))
+            mod_score = torch.where(active_col, mod_score, mod_score.new_full((), -1e5))
 
             if p_exp == 0:
                 cate_idx = torch.arange(0, d_l, device=X_s.device, dtype=torch.long)
@@ -1922,7 +1967,7 @@ class MultimodalTabularPFN(nn.Module):
             for layer in head.cate_col_layers:
                 h_cate = layer(h_cate, corr_cate)
             cate_gates = torch.sigmoid(head.cate_gate_head(h_cate)).clamp(1e-3, 1.0)
-            v_cate = valid_col[cate_idx].float()
+            v_cate = active_col[cate_idx].float()
             g_tau_sat = g_tau_miss = None
             cate_pair_a = cate_pair_b = cate_pair_mean = cate_pair_sd = cate_pair_weight = cate_pair_valid = None
             g_ptau = P_cate = None
@@ -2049,7 +2094,7 @@ class MultimodalTabularPFN(nn.Module):
                     torch.stack([g_e_lin, g_e_nl, g_e_sat, g_e_miss], dim=-1).max(dim=-1).values.detach()
                 )
                 attn_prio = attn_prio + 0.35 * full_ge_prop
-            attn_prio = torch.where(valid_col, attn_prio, attn_prio.new_full((), -1e5))
+            attn_prio = torch.where(active_col, attn_prio, attn_prio.new_full((), -1e5))
             k_attn = min(p, cfg.attn_slots)
             attn_idx = torch.topk(attn_prio, k_attn, largest=True).indices
             attn_gate_feats = torch.stack(
@@ -2065,6 +2110,8 @@ class MultimodalTabularPFN(nn.Module):
                 x2_sd=x2_sd,
                 valid_col=valid_col,
                 x2_valid=x2_valid,
+                active_col=active_col if small_p else None,
+                xsat_valid=multi_valued if small_p else None,
                 col_embs=h_col2,
                 role_logits=role_logits,
                 nuis_screen_logits=nuis_screen_logits,
@@ -2168,12 +2215,15 @@ class MultimodalTabularPFN(nn.Module):
                 if p_exp > 0:
                     obs_exp_q = torch.isfinite(X_exp_q.float()).float()
                     Xsat_eq, Mc_eq = _apply_v3_basis(
-                        Xe_qs, Me_qs, obs_exp_q, valid_e, xs_mu_e, xs_sd_e, mm_e, ms_e, mw_e
+                        Xe_qs, Me_qs, obs_exp_q, valid_e, xs_mu_e, xs_sd_e, mm_e, ms_e, mw_e,
+                        miss_valid=active_col[:p_exp] if small_p else None,
                     )
                     Xq_sat = torch.cat([Xsat_eq, Xsat_lq], dim=1)
                     Mq_c = torch.cat([Mc_eq, Mc_lq], dim=1)
                 else:
                     Xq_sat, Mq_c = Xsat_lq, Mc_lq
+                if small_p:
+                    Xq_sat = Xq_sat * multi_valued.float().unsqueeze(0)
 
             n_q = len(Xq_s)
             ones_q = torch.ones((n_q, 1), device=Xq_s.device, dtype=torch.float32)
@@ -2536,6 +2586,73 @@ def save_multimodal_pfn_checkpoint(
     os.replace(tmp, path)
 
 
+def _resolve_stage3_checkpoint(path: str | Path) -> Path:
+    """``RUN_DIR/checkpoint.pt`` for a run directory, else the file itself."""
+
+    p = Path(path)
+    if p.is_dir():
+        p = p / "checkpoint.pt"
+    if not p.is_file():
+        raise FileNotFoundError(f"init_from: no Stage-3 checkpoint at {p}")
+    return p
+
+
+def _load_init_state(module: nn.Module, state: dict, what: str, source: str | Path | None) -> None:
+    """Load ``state`` into ``module`` strictly, refusing shape-incompatible checkpoints clearly."""
+
+    own = module.state_dict()
+    missing = sorted(set(own) - set(state))
+    unexpected = sorted(set(state) - set(own))
+    mismatched = [
+        f"{k}: checkpoint {tuple(state[k].shape)} vs run {tuple(own[k].shape)}"
+        for k in own
+        if k in state and tuple(state[k].shape) != tuple(own[k].shape)
+    ]
+    if missing or unexpected or mismatched:
+        parts = []
+        if mismatched:
+            parts.append(f"{len(mismatched)} shape mismatch(es), e.g. {mismatched[:3]}")
+        if missing:
+            parts.append(f"{len(missing)} missing key(s), e.g. {missing[:3]}")
+        if unexpected:
+            parts.append(f"{len(unexpected)} unexpected key(s), e.g. {unexpected[:3]}")
+        raise ValueError(
+            f"init_from {source}: the {what} weights do not fit this run's configuration "
+            f"(shape-incompatible checkpoint): " + "; ".join(parts)
+        )
+    module.load_state_dict(state, strict=True)
+
+
+_BACKBONE_IDENTITY_KEYS = ("model_type", "hidden_size", "num_hidden_layers", "vocab_size")
+
+
+def _load_init_temporal_and_check_backbone(
+    model: MultimodalTabularPFN, src: dict, source: str | Path | None
+) -> None:
+    """Warm-start the temporal encoder from a Stage-3 checkpoint; refuse another backbone."""
+
+    src_bc = src.get("backbone_config") or {}
+    cur_bc = model.backbone.config.to_dict()
+    diff = {
+        k: (src_bc.get(k), cur_bc.get(k))
+        for k in _BACKBONE_IDENTITY_KEYS
+        if k in src_bc and src_bc.get(k) != cur_bc.get(k)
+    }
+    if diff:
+        raise ValueError(f"init_from {source}: the checkpoint used another backbone (checkpoint, run): {diff}")
+    src_t = src.get("temporal_weights")
+    if model.temporal_encoder is None:
+        if src_t is not None:
+            raise ValueError(
+                f"init_from {source}: the checkpoint has a temporal encoder but this run has none "
+                f"(learned_temporal_dim=0)"
+            )
+        return
+    if src_t is None:
+        raise ValueError(f"init_from {source}: the checkpoint has no temporal encoder weights")
+    _load_init_state(model.temporal_encoder, src_t, "temporal encoder", source)
+
+
 def _load_frozen_backbone(backbone_path: str | Path, device: str | torch.device):
     tokenizer = AutoTokenizer.from_pretrained(backbone_path)
     backbone = AutoModel.from_pretrained(backbone_path).to(device).eval()
@@ -2590,6 +2707,64 @@ def load_multimodal_pfn_run(
 # ==============================================================================
 # 6. UNIFIED MIXED EPISODE PREFETCHER (MULTIMODAL + TABULAR REPLAY)
 # ==============================================================================
+def _file_sha256(path: str | Path) -> str:
+    """SHA-256 of a file's bytes (streamed)."""
+
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 22), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _resolve_prior_library(path: str | Path) -> Path:
+    """Absolute path of a prior library file (relative paths: the working directory, then the
+    repository root; ``oci.tabular_pfn.program_prior.resolve_library_path``)."""
+
+    from oci.tabular_pfn.program_prior import resolve_library_path
+
+    return resolve_library_path(path)
+
+
+def _prior_with_library(prior: PriorConfig, library_path: str | Path | None) -> PriorConfig:
+    """``prior`` drawing its tabular studies from ``library_path`` (unchanged when ``None``)."""
+
+    if library_path is None:
+        return prior
+    if "library_path" not in {f.name for f in fields(PriorConfig)}:
+        raise RuntimeError("this oci.tabular_pfn.prior.PriorConfig has no library_path field")
+    return replace(prior, library_path=str(library_path))
+
+
+def _load_checked_library(path: str | Path, sha256: str):
+    """Load a prior library and check its file hash."""
+
+    from oci.tabular_pfn.program_prior import load_library
+
+    lib = load_library(str(path))
+    if str(lib.sha256) != str(sha256):
+        raise RuntimeError(f"prior library {path} has SHA-256 {lib.sha256}, expected {sha256}")
+    return lib
+
+
+_WORKER_LIBRARY_SAMPLERS: dict[tuple[str, str], object] = {}
+
+
+def _get_worker_library_sampler(ref):
+    """``rng -> program`` sampler for a ``(library_path, sha256)`` reference (cached per process)."""
+
+    if ref is None:
+        return None
+    key = (str(ref[0]), str(ref[1]))
+    sampler = _WORKER_LIBRARY_SAMPLERS.get(key)
+    if sampler is None:
+        from oci.tabular_pfn.program_prior import sample_library_program
+
+        sampler = partial(sample_library_program, _load_checked_library(*key))
+        _WORKER_LIBRARY_SAMPLERS[key] = sampler
+    return sampler
+
+
 def _mixed_episode_worker(job):
     kind = job[0]
     if kind == "multimodal":
@@ -2599,8 +2774,13 @@ def _mixed_episode_worker(job):
     if kind == "multimodal_presence":
         from synthetic_data.longitudinal import sample_informative_presence_episode
 
-        _, design, seed, step, size, micro_step, pbank_ref = job
+        # (kind, design, seed, step, size, micro_step, paraphrase_ref[, held_out[, library_ref, library_prob]])
+        _, design, seed, step, size, micro_step, pbank_ref, *rest = job
+        held_out = bool(rest[0]) if rest else False
+        library_ref = rest[1] if len(rest) > 1 else None
+        library_prob = float(rest[2]) if len(rest) > 2 else 0.0
         p_bank = _get_worker_paraphrase_bank(pbank_ref)
+        library = _get_worker_library_sampler(library_ref) if library_prob > 0.0 else None
         rows, prov = sample_informative_presence_episode(
             design,
             seed,
@@ -2608,6 +2788,9 @@ def _mixed_episode_worker(job):
             size,
             paraphrase_bank=p_bank,
             micro_step=micro_step,
+            held_out=held_out,
+            library=library,
+            library_prob=library_prob if library is not None else 0.0,
         )
         return "multimodal_presence", rows, prov
     if kind == "tabular":
@@ -2795,6 +2978,7 @@ def evaluate_multimodal_pfn(
                         context_size + query_size,
                         0,
                         pbank_str,
+                        True,
                     ),
                 )
             else:
@@ -2979,7 +3163,7 @@ def _build_multimodal_pfn_scheduler(
 def train_multimodal_pfn(
     *,
     run_dir: str | Path,
-    tabular_init_dir: str | Path,
+    tabular_init_dir: str | Path | None,
     backbone_path: str | Path,
     structured_init_dir: str | Path | None = None,
     design_bank_path: str | Path | None = DEFAULT_BANK,
@@ -3043,12 +3227,33 @@ def train_multimodal_pfn(
     max_inflight: int | None = None,
     device: str = "cuda",
     resume: bool = True,
+    prior_library: str | Path | None = None,
+    stream_b_library_prob: float = 0.0,
+    init_from: str | Path | None = None,
 ) -> dict:
     """Train ``MultimodalTabularPFN`` with multimodal streams, optional MMAI v23, tabular replay, & resume.
 
     By default ``select_best_checkpoint=False``: periodic in-domain evaluations are logged as
     diagnostics only, no ``best_checkpoint.pt`` is selected or written, and the final checkpoint
     (``checkpoint.pt`` at ``steps``) is evaluated directly.
+
+    ``prior_library`` (a ``prior_library_v1`` file) makes tabular replay and the in-loop
+    tabular monitor draw from that library (``PriorConfig.library_path``); without it, a
+    library already recorded in the tabular init checkpoint's prior is kept. With
+    ``stream_b_library_prob > 0`` (which needs ``use_informative_presence_stream`` and a
+    library), that fraction of Stream-B training episodes take their treatment and outcome
+    from library programs (``sample_informative_presence_episode(library=...)``); the
+    held-out Stream-B monitor keeps the built-in equations. The library's file SHA-256 is
+    recorded, and a resume with a different library file is refused.
+
+    ``init_from`` (a Stage-3 run directory or checkpoint file) warm-starts every weight, the
+    tabular head and the temporal encoder, from that checkpoint, with a fresh optimizer and
+    schedule and this run's configuration. The head's ``TabularModelConfig`` and the prior
+    come from ``tabular_init_dir`` when it is given (its weights are not used), else from the
+    source checkpoint; the L2-SP anchor is the source head. Weights that do not fit this
+    run's shapes, a different backbone, or a temporal encoder present on only one side are
+    refused, and the source file's SHA-256 is recorded (``settings["init_info"]``).
+    ``init_from`` excludes ``structured_init_dir``.
     """
     from .mmai_v23 import UNMEASURED_CONF_SIGNS
 
@@ -3057,6 +3262,18 @@ def train_multimodal_pfn(
         raise ValueError("tabular_init_checkpoint must be 'best' or 'final'")
     if v23_unmeasured_conf_sign not in UNMEASURED_CONF_SIGNS:
         raise ValueError(f"v23_unmeasured_conf_sign must be one of {UNMEASURED_CONF_SIGNS}")
+    if not 0.0 <= float(v23_note_presence_prob) <= 1.0:
+        raise ValueError("v23_note_presence_prob must be in [0, 1]")
+    if v23_note_presence_prob > 0.0 and not v23_include_note_cadence:
+        raise ValueError("v23_note_presence_prob > 0 requires v23_include_note_cadence=True")
+    if not 0.0 <= float(stream_b_library_prob) <= 1.0:
+        raise ValueError("stream_b_library_prob must be in [0, 1]")
+    if stream_b_library_prob > 0.0 and not use_informative_presence_stream:
+        raise ValueError("stream_b_library_prob > 0 requires use_informative_presence_stream=True")
+    if init_from is not None and structured_init_dir:
+        raise ValueError("init_from and structured_init_dir are mutually exclusive")
+    if tabular_init_dir is None and init_from is None:
+        raise ValueError("train_multimodal_pfn needs tabular_init_dir or init_from")
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     dev = torch.device(device)
@@ -3067,15 +3284,52 @@ def train_multimodal_pfn(
     if screen_learned_during_warmup_only and model_cfg.always_screen_learned_cols:
         model_cfg = replace(model_cfg, always_screen_learned_cols=False)
 
+    # Optional full Stage-3 warm start (every weight from an earlier Stage-3 checkpoint)
+    init_src_path: Path | None = None
+    init_src: dict | None = None
+    init_src_sha: str | None = None
+    if init_from is not None:
+        init_src_path = _resolve_stage3_checkpoint(init_from)
+        init_src = torch.load(init_src_path, map_location="cpu", weights_only=False)
+        if not isinstance(init_src, dict) or "tabular_weights" not in init_src or "tabular_model" not in init_src:
+            raise ValueError(f"init_from {init_src_path} is not a MultimodalTabularPFN checkpoint")
+        init_src_sha = _file_sha256(init_src_path)
+
     # Load Tabular init (always needed for initial weights and/or anchor snapshot!)
-    if tabular_init_checkpoint == "final" and not (Path(tabular_init_dir) / "checkpoint.pt").is_file():
-        raise FileNotFoundError(Path(tabular_init_dir) / "checkpoint.pt")
-    tab_init_model, tab_init_saved = load_tabular_run(
-        tabular_init_dir, device="cpu", prefer_best=tabular_init_checkpoint == "best"
-    )
-    prior_dict = dict(tab_init_saved.get("prior") or asdict(PriorConfig()))
+    if tabular_init_dir is not None:
+        if tabular_init_checkpoint == "final" and not (Path(tabular_init_dir) / "checkpoint.pt").is_file():
+            raise FileNotFoundError(Path(tabular_init_dir) / "checkpoint.pt")
+        tab_init_model, tab_init_saved = load_tabular_run(
+            tabular_init_dir, device="cpu", prefer_best=tabular_init_checkpoint == "best"
+        )
+        prior_dict = dict(tab_init_saved.get("prior") or asdict(PriorConfig()))
+    else:
+        assert init_src is not None
+        tab_init_model = SparseTabularCausalPFN(TabularModelConfig(**init_src["tabular_model"]))
+        tab_init_saved = {"step": -1}
+        prior_dict = dict(init_src.get("prior") or asdict(PriorConfig()))
+    if init_src is not None:
+        _load_init_state(tab_init_model, init_src["tabular_weights"], "tabular head", init_src_path)
+        tab_init_model.eval()
     prior_dict["design_split"] = "train"  # strictly enforce train-only designs during training!
     prior = PriorConfig(**prior_dict)
+
+    # Optional prior library: tabular replay, the tabular monitor, and Stream-B programs
+    inherited_library = getattr(prior, "library_path", None)
+    library_path: Path | None = None
+    if prior_library is not None:
+        library_path = _resolve_prior_library(prior_library)
+    elif inherited_library:
+        library_path = _resolve_prior_library(inherited_library)
+    library_sha = _file_sha256(library_path) if library_path is not None else None
+    if stream_b_library_prob > 0.0 and library_path is None:
+        raise ValueError("stream_b_library_prob > 0 requires prior_library")
+    if stream_b_library_prob > 0.0:
+        _load_checked_library(library_path, library_sha)  # fail before training starts
+    prior = _prior_with_library(prior, library_path)
+    stream_b_library_ref = (
+        (str(library_path), library_sha) if (library_path is not None and stream_b_library_prob > 0.0) else None
+    )
     anchor_snapshot_cpu = (
         _snapshot_tabular_weights(tab_init_model)
         if (anchor_weight > 0.0 and not model_cfg.freeze_tabular_head)
@@ -3085,10 +3339,13 @@ def train_multimodal_pfn(
     start_step = 0
     best_eval_cate = float("inf")
     init_info: dict = {
-        "tabular_init_dir": str(tabular_init_dir),
+        "tabular_init_dir": str(tabular_init_dir) if tabular_init_dir is not None else None,
         "tabular_init_step": int(tab_init_saved.get("step", -1)),
         "tabular_init_checkpoint": tabular_init_checkpoint,
         "structured_init": None,
+        "init_from": str(init_src_path) if init_src_path is not None else None,
+        "init_from_sha256": init_src_sha,
+        "init_from_step": int(init_src.get("step", -1)) if init_src is not None else None,
     }
 
     if resume and ckpt_path.is_file():
@@ -3096,19 +3353,29 @@ def train_multimodal_pfn(
             run_dir, device=str(dev), prefer_best=False, backbone_override=backbone_path
         )
         start_step = int(saved["step"])
-        prior = PriorConfig(**{**saved["prior"], "design_split": "train"})
+        prior = _prior_with_library(PriorConfig(**{**saved["prior"], "design_split": "train"}), library_path)
         settings = dict(saved.get("settings") or {})
         resumed = {
             "v23_unmeasured_conf_sign": settings.get("v23_unmeasured_conf_sign", "independent"),
             "tabular_init_checkpoint": settings.get("init_info", {}).get("tabular_init_checkpoint", "final"),
             "use_informative_presence_stream": bool(settings.get("use_informative_presence_stream", False)),
             "select_best_checkpoint": bool(settings.get("select_best_checkpoint", False)),
+            "v23_include_note_cadence": bool(settings.get("v23_include_note_cadence", False)),
+            "v23_note_presence_prob": float(settings.get("v23_note_presence_prob", 0.0)),
+            "prior_library_sha256": settings.get("prior_library_sha256"),
+            "stream_b_library_prob": float(settings.get("stream_b_library_prob", 0.0)),
+            "init_from_sha256": settings.get("init_info", {}).get("init_from_sha256"),
         }
         given = {
             "v23_unmeasured_conf_sign": v23_unmeasured_conf_sign,
             "tabular_init_checkpoint": tabular_init_checkpoint,
             "use_informative_presence_stream": bool(use_informative_presence_stream),
             "select_best_checkpoint": bool(select_best_checkpoint),
+            "v23_include_note_cadence": bool(v23_include_note_cadence) if v23_cache_dir is not None else False,
+            "v23_note_presence_prob": float(v23_note_presence_prob) if v23_cache_dir is not None else 0.0,
+            "prior_library_sha256": library_sha,
+            "stream_b_library_prob": float(stream_b_library_prob),
+            "init_from_sha256": init_src_sha,
         }
         if resumed != given:
             raise ValueError(f"resume settings differ from {ckpt_path} (saved {resumed}, given {given})")
@@ -3137,6 +3404,14 @@ def train_multimodal_pfn(
             feature_cfg,
             backbone_path=str(backbone_path),
         ).to(dev)
+        if init_src is not None:
+            _load_init_temporal_and_check_backbone(model, init_src, init_src_path)
+            print(
+                f"[multimodal_pfn] Warm-started every weight from {init_src_path} "
+                f"(step {init_info['init_from_step']}, sha256 {init_src_sha}); fresh optimizer",
+                file=sys.stderr,
+                flush=True,
+            )
         if model.temporal_encoder is not None and structured_init_dir:
             init_info["structured_init"] = model.temporal_encoder.load_from_longitudinal_checkpoint(
                 structured_init_dir
@@ -3188,6 +3463,9 @@ def train_multimodal_pfn(
             "tabular_freeze_steps": 0 if model_cfg.freeze_tabular_head else int(max(0, tabular_freeze_steps)),
             "detach_head_on_notes_only": bool(detach_head_on_notes_only),
             "v23_unmeasured_conf_sign": v23_unmeasured_conf_sign,
+            "prior_library": str(library_path) if library_path is not None else None,
+            "prior_library_sha256": library_sha,
+            "stream_b_library_prob": float(stream_b_library_prob),
             "best_eval_cate_rmse": best_eval_cate,
         }
         if bank is not None:
@@ -3222,6 +3500,12 @@ def train_multimodal_pfn(
         v23_cache_path = Path(v23_cache_dir)
         if v23_prob > 0.0:
             v23_train_store = MMAIv23EpisodeStore(v23_cache_path, split=v23_train_split)
+            if v23_note_presence_prob > 0.0 and not v23_train_store.has_note_provenance_cache:
+                raise ValueError(
+                    f"v23_note_presence_prob > 0 requires a v23 cache with per-note provenance "
+                    f"sidecars (format 3); rebuild {v23_cache_path} with `python -m "
+                    f"oci.longitudinal.mmai_v23 prepare`"
+                )
             print(
                 f"[multimodal_pfn] Loaded MMAI v23 train store ({v23_train_split}: "
                 f"{v23_train_store.num_patients:,} patients, "
@@ -3237,6 +3521,11 @@ def train_multimodal_pfn(
             )
         if v23_eval_studies > 0 and (v23_cache_path / v23_eval_split).is_dir():
             v23_val_store = MMAIv23EpisodeStore(v23_cache_path, split=v23_eval_split)
+            if v23_note_presence_prob > 0.0 and not v23_val_store.has_note_provenance_cache:
+                raise ValueError(
+                    f"v23_note_presence_prob > 0 requires per-note provenance sidecars in "
+                    f"{v23_cache_path / v23_eval_split}; rebuild the cache with `prepare`"
+                )
             print(
                 f"[multimodal_pfn] Loaded MMAI v23 eval store ({v23_eval_split}: "
                 f"{v23_val_store.num_patients:,} patients, studies={v23_eval_studies})",
@@ -3248,7 +3537,7 @@ def train_multimodal_pfn(
     effective_freeze_steps = 0 if head_frozen else max(0, int(tabular_freeze_steps))
     if effective_freeze_steps > 0 and model.temporal_encoder is None:
         raise ValueError("tabular_freeze_steps > 0 requires learned_temporal_dim > 0")
-    del tab_init_model
+    del tab_init_model, init_src
     anchor_snapshot = (
         {k: v.to(dev) for k, v in anchor_snapshot_cpu.items()}
         if (anchor_snapshot_cpu is not None and not head_frozen)
@@ -3536,6 +3825,9 @@ def train_multimodal_pfn(
                                 n_ctx_ep + query_size,
                                 micro_idx + 1,
                                 pbank_str,
+                                False,
+                                stream_b_library_ref,
+                                float(stream_b_library_prob),
                             ),
                         )
                     else:
@@ -3932,6 +4224,28 @@ def _build_parser(train_defaults: dict | None = None) -> argparse.ArgumentParser
         help="Head start: checkpoint.pt (final, default) or best_checkpoint.pt when present (best).",
     )
     tr.add_argument("--backbone-path", default=None, type=Path, help="Required without --preset.")
+    tr.add_argument(
+        "--init-from",
+        default=None,
+        type=Path,
+        help="Warm-start every weight (tabular head and temporal encoder) from an earlier Stage-3 "
+        "run directory or checkpoint file, with a fresh optimizer and this run's settings. The head "
+        "configuration and the prior come from --tabular-init-dir when given (optional with this flag).",
+    )
+    tr.add_argument(
+        "--prior-library",
+        default=None,
+        type=Path,
+        help="Prior library file (prior_library_v1) for tabular replay and Stream-B library programs; "
+        "its SHA-256 is recorded and a resume with a changed file is refused.",
+    )
+    tr.add_argument(
+        "--stream-b-library-prob",
+        type=float,
+        default=0.0,
+        help="Fraction of Stream-B training episodes whose treatment and outcome come from library "
+        "programs (needs --prior-library and --use-informative-presence-stream).",
+    )
     tr.add_argument("--structured-init-dir", default=None, type=Path)
     tr.add_argument("--design-bank", default=str(DEFAULT_BANK))
     tr.add_argument("--paraphrase-bank", default=None)
@@ -4087,7 +4401,7 @@ def parse_train_args(argv: list[str]) -> tuple[argparse.Namespace, str | None]:
     """Parse ``argv``; with ``train --preset NAME`` the preset supplies the defaults.
 
     Preset paths are taken relative to the repository root. ``train`` without a
-    preset needs ``--tabular-init-dir`` and ``--backbone-path``.
+    preset needs ``--backbone-path`` and ``--tabular-init-dir`` (or ``--init-from``).
     """
 
     from .multimodal_pfn_presets import PATH_KEYS, PRESETS, get_preset
@@ -4101,8 +4415,10 @@ def parse_train_args(argv: list[str]) -> tuple[argparse.Namespace, str | None]:
                 defaults[key] = str(REPO_ROOT / defaults[key])
     parser = _build_parser(defaults)
     args = parser.parse_args(argv)
-    if args.cmd == "train" and (args.tabular_init_dir is None or args.backbone_path is None):
-        parser.error("train needs --tabular-init-dir and --backbone-path (or --preset)")
+    if args.cmd == "train" and (
+        (args.tabular_init_dir is None and args.init_from is None) or args.backbone_path is None
+    ):
+        parser.error("train needs --backbone-path and --tabular-init-dir or --init-from (or --preset)")
     return args, (name if args.cmd == "train" else None)
 
 
@@ -4125,6 +4441,8 @@ def _code_provenance() -> dict:
     files = sorted(
         [*(REPO_ROOT / "oci" / "longitudinal").glob("*.py"), *(REPO_ROOT / "oci" / "tabular_pfn").glob("*.py")]
         + [REPO_ROOT / "oci" / "evaluation" / f"{m}.py" for m in ("sealed_fm_methods", "heldout_data", "cate_metrics", "tiers")]
+        + [*(REPO_ROOT / "causal_programs").glob("*.py")]
+        + [REPO_ROOT / "synthetic_data" / f"{m}.py" for m in ("longitudinal", "longitudinal_history")]
     )
     digest = hashlib.sha256()
     for path in files:
@@ -4143,11 +4461,27 @@ def _code_provenance() -> dict:
     return out
 
 
+#: ``train`` arguments added after runs were first recorded, with the values those runs used.
+_ADDED_TRAIN_ARG_DEFAULTS = {"prior_library": None, "stream_b_library_prob": 0.0, "init_from": None}
+
+
+def _input_hashes(args: argparse.Namespace) -> dict:
+    """SHA-256 of the prior library and of the ``--init-from`` checkpoint (when given)."""
+
+    out = {}
+    if args.prior_library is not None:
+        out["prior_library_sha256"] = _file_sha256(_resolve_prior_library(args.prior_library))
+    if args.init_from is not None:
+        out["init_from_sha256"] = _file_sha256(_resolve_stage3_checkpoint(args.init_from))
+    return out
+
+
 def _record_or_check_train_args(args: argparse.Namespace, preset: str | None) -> None:
     """Write ``RUN_DIR/train_args.json`` for a new run; on resume, check it.
 
     A run started from a preset resumes only with that preset and the same
-    training settings (machine settings may change).
+    training settings (machine settings may change). Any run resumes only with
+    the prior library file it recorded (same SHA-256).
     """
 
     from .multimodal_pfn_presets import get_preset, preset_sha256
@@ -4159,14 +4493,29 @@ def _record_or_check_train_args(args: argparse.Namespace, preset: str | None) ->
         saved = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
         if saved.get("preset") != preset and (saved or preset is not None):
             raise SystemExit(f"{path} records preset {saved.get('preset')!r}; resume was given {preset!r}")
+        saved_args = saved.get("args", {})
+
+        def _saved(key):
+            return saved_args.get(key, _ADDED_TRAIN_ARG_DEFAULTS.get(key))
+
         if preset is not None:
-            changed = {k: (saved["args"].get(k), v) for k, v in settings.items() if saved["args"].get(k) != v}
+            changed = {k: (_saved(k), v) for k, v in settings.items() if _saved(k) != v}
             if changed:
                 raise SystemExit(f"resume settings differ from {path} (saved, given): {changed}")
+        saved_sha = saved.get("prior_library_sha256")
+        given_sha = (
+            _file_sha256(_resolve_prior_library(args.prior_library)) if args.prior_library is not None else None
+        )
+        if saved and saved_sha != given_sha:
+            raise SystemExit(
+                f"{path} records prior library SHA-256 {saved_sha}; resume was given {given_sha} "
+                f"({args.prior_library})"
+            )
         return
     record = {
         "preset": preset,
         "args": settings,
+        **_input_hashes(args),
         "machine": {"device": args.device, "num_workers": args.num_workers, "max_inflight": args.max_inflight},
         "code": _code_provenance(),
     }
@@ -4273,6 +4622,9 @@ def main(argv: list[str] | None = None) -> None:
             max_inflight=args.max_inflight,
             device=args.device,
             resume=not args.no_resume,
+            prior_library=args.prior_library,
+            stream_b_library_prob=float(args.stream_b_library_prob),
+            init_from=args.init_from,
         )
         print(json.dumps(summary, indent=2))
     elif args.cmd == "evaluate":

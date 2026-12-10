@@ -48,6 +48,12 @@ candidate features by mixing seven fast vectorized DGP families:
      spline hinge products, 3-layer Swish residual neural fields, and orthogonalized
      2-/3-way epistasis across both sparse and ultra-dense (15–42 confounders,
      10–32 modifiers) regimes.
+
+``PriorConfig.library_path`` replaces the family mixture with a program library
+(``oci.tabular_pfn.program_prior``): simplicity-weighted grammar programs, named programs,
+and ``legacy:<family>`` macros that call these family samplers through
+:func:`sample_legacy_family` (P from :func:`legacy_feature_count`, floored at 6), with
+small-P programs allowed.
 """
 
 from dataclasses import dataclass
@@ -167,6 +173,17 @@ class PriorConfig:
     rct_prob: float = 0.08
     max_treatment_logit_std: float = 3.2
     categorical_block_prob: float = 0.70
+    # ``informative_presence_ehr`` only. True: the sampled modality-block set decides which
+    # clinical, presence, and SES/access columns exist (causal terms come only from present
+    # blocks, with no block-less padding instruments), and presence/count columns and
+    # absent-block zero columns are never NaN-masked. False: every study holds every column
+    # group and the study-wide missingness can mask any column.
+    presence_modality_blocks: bool = False
+    # Program library (``oci.tabular_pfn.program_prior``; a ``prior_library_v1`` JSON file).
+    # None: the legacy family mixture above. A path: ``sample_tabular_study`` draws each study
+    # from the library's hierarchy (grammar programs, named programs, and ``legacy:<family>``
+    # macros that run the family samplers with this config), unless a family is requested.
+    library_path: str | None = None
 
     def __post_init__(self):
         fw = tuple(float(w) for w in self.family_weights)
@@ -537,15 +554,25 @@ def _inject_missingness_and_3state(
     rng: np.random.Generator,
     *,
     allow_3state_cols: bool = True,
+    protected: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, str]:
     """Inject realistic MCAR, MAR, or MNAR missingness (and optional 3-state EHR unknown flags).
 
     Preserves any pre-existing fragmented NaNs in ``X_in`` cleanly and guarantees that
     noise columns span the full EHR missingness distribution (including heavy Stage-1
     extraction missingness up to ~95%) so missingness rate can never act as a role shortcut.
+    ``protected`` (boolean, one entry per column) marks always-observed columns, such as
+    event counts whose zero is an observed zero: they are never masked and never replaced
+    by a 3-state indicator.
     Returns ``(X_obs, M, roles_out, miss_mode)`` keeping total feature count exact.
     """
     n_total, p = X_in.shape
+    if protected is not None:
+        protected = np.asarray(protected, dtype=bool)
+        if protected.shape != (p,):
+            raise ValueError(f"protected must have one entry per column ({p}), got {protected.shape}")
+        if bool((~np.isfinite(X_in[:, protected])).any()):
+            raise ValueError("protected columns must be fully observed")
     X_obs = X_in.copy()
     pre_nan = ~np.isfinite(X_obs)
     has_pre_nan = bool(pre_nan.any())
@@ -575,6 +602,8 @@ def _inject_missingness_and_3state(
     else:
         miss_rates = rng.uniform(0.0, prior.max_missing_rate, size=p).astype(np.float32)
         miss_rates *= (rng.random(p) < 0.65).astype(np.float32)
+    if protected is not None:
+        miss_rates[protected] = 0.0
 
     active_miss = np.where(miss_rates > 0.015)[0]
     if len(active_miss) == 0:
@@ -611,6 +640,8 @@ def _inject_missingness_and_3state(
     # Optional 3-state EHR unknown/missingness indicator columns replacing spare noise slots
     if allow_3state_cols and rng.random() < 0.45:
         noise_slots = np.where(roles_out == ROLE_TO_ID["noise"])[0]
+        if protected is not None:
+            noise_slots = noise_slots[~protected[noise_slots]]
         high_miss_sig = [c for c in active_miss if roles_out[c] != 0 and M[:, c].mean() > 0.08]
         n_add = min(len(high_miss_sig), len(noise_slots), 4)
         if n_add > 0:
@@ -2596,6 +2627,234 @@ def _sample_universal_nonparametric(
 # ==============================================================================
 # FAMILY 8: INFORMATIVE & NON-INFORMATIVE PRESENCE, BURSTINESS, & EHR COLLIDERS
 # ==============================================================================
+#: Modality blocks of ``informative_presence_ehr`` (the five longitudinal streams).
+_PRESENCE_BLOCKS = ("notes", "labs", "vitals", "encounters", "pros")
+_PRESENCE_KINDS = (
+    "acute_burst",         # daily inpatient/ED lab burst (+u_acute, optional +u_access collider)
+    "collider_density",    # Severity -> Density <- Access collider (+u_sev + u_access)
+    "informative_dropout", # PRO-like negative informative presence (-u_sev + u_access)
+    "cross_modal_burst",   # co-occurring multi-stream burst (+u_acute + u_sev)
+    "stream_present_bin",  # patient-level stream presence (MCAR or MNAR/access-coupled)
+    "mcar_workflow",       # purely non-informative workflow/scheduling intensity
+)
+#: Within-stream presence kinds and mixture weights under ``PriorConfig.presence_modality_blocks``
+#: (``cross_modal_burst`` columns span two or more present blocks instead).
+_WITHIN_STREAM_KIND_WEIGHTS = {
+    "acute_burst": 0.22,
+    "collider_density": 0.20,
+    "informative_dropout": 0.20,
+    "stream_present_bin": 0.12,
+    "mcar_workflow": 0.12,
+}
+#: Streams with acute inpatient/ED bursts (daily notes, labs, vitals, admissions); PROs have none.
+_ACUTE_BURST_BLOCKS = ("notes", "labs", "vitals", "encounters")
+#: Streams that document SES/access (note-documented barriers, encounter registration).
+_ACCESS_BLOCKS = ("notes", "encounters")
+
+
+def _presence_clinical_columns(
+    n_total: int,
+    n_clin: int,
+    prior: PriorConfig,
+    rng: np.random.Generator,
+    u_sev: np.ndarray,
+    u_acute: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Clinical/biological covariates coupled to latent severity and acute state."""
+    Z_clin = _generate_factor_latents(n_total, n_clin, min(prior.factor_noise_rank, 4), rng)
+    for j in range(n_clin):
+        w_s = float(rng.uniform(-0.65, 0.65))
+        w_a = float(rng.uniform(-0.45, 0.45)) if rng.random() < 0.5 else 0.0
+        Z_clin[:, j] = _standardize_vec(Z_clin[:, j] + w_s * u_sev + w_a * u_acute)
+    return _realize_column_types(Z_clin, rng)
+
+
+def _presence_column(
+    kind: str,
+    n_total: int,
+    rng: np.random.Generator,
+    u_sev: np.ndarray,
+    u_acute: np.ndarray,
+    u_access: np.ndarray,
+    u_workflow: np.ndarray,
+) -> tuple[np.ndarray, bool]:
+    """One always-observed presence/burstiness/dropout/cadence column of ``kind``."""
+    eps = rng.standard_normal(n_total).astype(np.float32)
+    if kind == "acute_burst":
+        # Zero-inflated log-burst count (e.g., max labs in 14d window)
+        collider_w = float(rng.uniform(0.0, 0.55)) if rng.random() < 0.55 else 0.0
+        rate = np.exp(
+            np.clip(
+                float(rng.uniform(-0.6, 0.6))
+                + float(rng.uniform(0.55, 1.15)) * u_acute
+                + collider_w * u_access
+                + 0.45 * eps,
+                -3.5,
+                3.5,
+            )
+        )
+        return np.log1p(rng.poisson(rate)).astype(np.float32), False
+    if kind == "collider_density":
+        # Classic EHR collider: both sicker patients and higher-access patients have denser charts
+        rate = np.exp(
+            np.clip(
+                float(rng.uniform(0.3, 1.4))
+                + float(rng.uniform(0.45, 0.95)) * u_sev
+                + float(rng.uniform(0.45, 0.95)) * u_access
+                + 0.40 * eps,
+                -2.5,
+                3.5,
+            )
+        )
+        return np.log1p(rng.poisson(rate)).astype(np.float32), False
+    if kind == "informative_dropout":
+        # Drop-off ratio log((recent+0.5)/(earlier+0.5)): drops when sick or low-access
+        base_drop = (
+            -float(rng.uniform(0.45, 1.05)) * u_sev
+            + float(rng.uniform(0.25, 0.85)) * u_access
+            + float(rng.uniform(0.40, 0.75)) * eps
+        )
+        return np.clip(base_drop, -3.5, 3.5).astype(np.float32), False
+    if kind == "cross_modal_burst":
+        rate = np.exp(
+            np.clip(
+                float(rng.uniform(-0.3, 0.8))
+                + float(rng.uniform(0.45, 0.95)) * u_acute
+                + float(rng.uniform(0.20, 0.60)) * u_sev
+                + 0.35 * u_access
+                + 0.40 * eps,
+                -3.0,
+                3.5,
+            )
+        )
+        return np.log1p(rng.poisson(rate)).astype(np.float32), False
+    if kind == "stream_present_bin":
+        # Patient-level presence of a stream: either MCAR or informative (severity/access)
+        if rng.random() < 0.40:
+            logit_p = float(rng.uniform(-0.6, 1.4)) + 0.0 * eps
+        else:
+            logit_p = (
+                float(rng.uniform(-0.2, 1.2))
+                + float(rng.uniform(-0.9, 0.9)) * u_sev
+                + float(rng.uniform(0.3, 1.0)) * u_access
+            )
+        col = (rng.random(n_total) < _expit(logit_p)).astype(np.float32)
+        if float(col.std()) < 1e-4:
+            col = (rng.random(n_total) < 0.5).astype(np.float32)
+        return col, True
+    # Purely non-informative MCAR/workflow cadence
+    rate = np.exp(np.clip(float(rng.uniform(0.0, 1.2)) + 0.65 * u_workflow + 0.45 * eps, -2.5, 3.0))
+    return np.log1p(rng.poisson(rate)).astype(np.float32), False
+
+
+def _access_column(n_total: int, rng: np.random.Generator, u_access: np.ndarray) -> tuple[np.ndarray, bool]:
+    """One observed SES/access proxy (binary barrier flag or continuous index)."""
+    z_a = _standardize_vec(
+        -float(rng.uniform(0.65, 1.15)) * u_access
+        + float(rng.uniform(0.35, 0.85)) * rng.standard_normal(n_total).astype(np.float32)
+    )
+    if rng.random() < 0.70:
+        cut = float(rng.uniform(-0.5, 0.9))
+        return (z_a > cut).astype(np.float32), True
+    return z_a.astype(np.float32), False
+
+
+def _fit_counts(counts: np.ndarray, cap: int) -> np.ndarray:
+    """Lower the largest per-block counts until they sum to at most ``cap`` (keeping 1 per block if possible)."""
+    counts = counts.astype(np.int64).copy()
+    cap = max(0, int(cap))
+    for floor in (1, 0):
+        while counts.sum() > cap and (counts > floor).any():
+            counts[int(np.argmax(counts))] -= 1
+    return counts
+
+
+def _presence_block_columns(
+    n_total: int,
+    n_blocks: int,
+    budget: int,
+    prior: PriorConfig,
+    rng: np.random.Generator,
+    u_sev: np.ndarray,
+    u_acute: np.ndarray,
+    u_access: np.ndarray,
+    u_workflow: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, int, int, list[str], tuple[str, ...], list[str]]:
+    """Clinical, presence, and SES/access columns of ``n_blocks`` sampled modality blocks only.
+
+    Each present block holds 1-4 clinical columns and 1-3 within-stream presence columns
+    (``acute_burst`` only on streams with acute bursts); two or more present blocks add 0-2
+    cross-modal burst columns; SES/access proxies exist only when notes or encounters are
+    present. Absent blocks contribute no columns. Columns are ordered clinical, presence,
+    access. Returns ``(X_core, bin_core, n_clin, n_pres, pres_kinds, present, column_groups)``.
+    """
+    order = np.sort(rng.choice(len(_PRESENCE_BLOCKS), size=n_blocks, replace=False))
+    blocks = tuple(_PRESENCE_BLOCKS[int(i)] for i in order)
+    clin_counts = rng.integers(1, 5, size=n_blocks)
+    pres_counts = rng.integers(1, 4, size=n_blocks)
+    n_cross = int(rng.integers(0, 3)) if n_blocks >= 2 else 0
+
+    # Same column budget as the family's legacy layout: clinical <= budget // 2, presence fills the rest
+    clin_counts = _fit_counts(clin_counts, max(3, budget // 2))
+    while int(clin_counts.sum()) < 3:
+        clin_counts[int(rng.integers(n_blocks))] += 1
+    n_clin = int(clin_counts.sum())
+    pres_cap = max(2, budget - n_clin - 1)
+    n_cross = min(n_cross, max(0, pres_cap - n_blocks))
+    pres_counts = _fit_counts(pres_counts, pres_cap - n_cross)
+    if int(pres_counts.sum()) + n_cross == 0:
+        pres_counts[0] = 1
+
+    groups: list[str] = []
+    X_clin, bin_clin = _presence_clinical_columns(n_total, n_clin, prior, rng, u_sev, u_acute)
+    for block, count in zip(blocks, clin_counts):
+        groups.extend([f"clinical:{block}"] * int(count))
+
+    pres_cols: list[np.ndarray] = []
+    pres_bins: list[bool] = []
+    pres_kinds: list[str] = []
+    for block, count in zip(blocks, pres_counts):
+        kinds = [k for k in _WITHIN_STREAM_KIND_WEIGHTS if k != "acute_burst" or block in _ACUTE_BURST_BLOCKS]
+        w = np.asarray([_WITHIN_STREAM_KIND_WEIGHTS[k] for k in kinds], dtype=np.float64)
+        for _ in range(int(count)):
+            kind = str(rng.choice(kinds, p=w / w.sum()))
+            col, is_bin = _presence_column(kind, n_total, rng, u_sev, u_acute, u_access, u_workflow)
+            pres_cols.append(col)
+            pres_bins.append(is_bin)
+            pres_kinds.append(kind)
+            groups.append(f"presence:{block}")
+    for _ in range(n_cross):
+        col, is_bin = _presence_column("cross_modal_burst", n_total, rng, u_sev, u_acute, u_access, u_workflow)
+        pres_cols.append(col)
+        pres_bins.append(is_bin)
+        pres_kinds.append("cross_modal_burst")
+        groups.append("presence:cross_modal")
+    n_pres = len(pres_cols)
+
+    access_blocks = [b for b in blocks if b in _ACCESS_BLOCKS]
+    acc_cols: list[np.ndarray] = []
+    acc_bins: list[bool] = []
+    if access_blocks:
+        n_access_obs = max(0, min(int(rng.integers(0, 5)), budget - n_clin - n_pres))
+        for _ in range(n_access_obs):
+            col, is_bin = _access_column(n_total, rng, u_access)
+            acc_cols.append(col)
+            acc_bins.append(is_bin)
+            groups.append(f"access:{access_blocks[int(rng.integers(len(access_blocks)))]}")
+
+    parts = [X_clin, np.stack(pres_cols, axis=1)]
+    bin_parts = [bin_clin, np.asarray(pres_bins, dtype=bool)]
+    if acc_cols:
+        parts.append(np.stack(acc_cols, axis=1))
+        bin_parts.append(np.asarray(acc_bins, dtype=bool))
+    X_core = np.concatenate(parts, axis=1).astype(np.float32)
+    bin_core = np.concatenate(bin_parts)
+    present = tuple(
+        b for b, c, q in zip(blocks, clin_counts, pres_counts) if int(c) + int(q) > 0
+    )
+    return X_core, bin_core, n_clin, n_pres, pres_kinds, present, groups
+
+
 def _sample_informative_presence_ehr(
     n_total: int, p: int, prior: PriorConfig, rng: np.random.Generator
 ) -> dict:
@@ -2614,6 +2873,14 @@ def _sample_informative_presence_ehr(
     interactions with clinical confounders and modifiers, pure-epistatic
     crossovers, and depth 2-3 conjunction rules—or act as pure instruments,
     unused colliders, or pure non-informative MCAR noise.
+
+    With ``prior.presence_modality_blocks`` the sampled block set (from ``notes``,
+    ``labs``, ``vitals``, ``encounters``, ``pros``) decides which clinical, presence,
+    and SES/access columns exist (:func:`_presence_block_columns`), so every causal term
+    comes from a present block; absent blocks appear only as optional all-zero columns;
+    presence/count and absent-block columns are never NaN-masked; and ``meta`` records
+    ``modality_blocks``, ``presence_kinds``, and per-column ``column_groups``. Without it,
+    every study holds every column group regardless of ``n_blocks``.
     """
     is_null_hte = bool(rng.random() < prior.null_hte_prob)
 
@@ -2632,134 +2899,49 @@ def _sample_informative_presence_ehr(
     # 2. Sample modality-block regime (explicitly covering 1-modality-only like PRO-only up to 5)
     n_blocks = int(rng.choice([1, 2, 3, 4, 5], p=[0.20, 0.18, 0.20, 0.22, 0.20]))
     budget = max(6, min(p - 2, 44))
-    n_clin = max(3, min(int(rng.integers(3, 14)), budget // 2))
-    rem = max(3, budget - n_clin)
-    n_pres = max(2, min(int(rng.integers(3, 14)), max(3, rem - 1)))
-    n_access_obs = max(0, min(int(rng.integers(0, 5)), budget - n_clin - n_pres))
+    present_blocks: tuple[str, ...] = _PRESENCE_BLOCKS
+    column_groups: list[str] = []
+    if prior.presence_modality_blocks:
+        built = _presence_block_columns(n_total, n_blocks, budget, prior, rng, u_sev, u_acute, u_access, u_workflow)
+        X_core, bin_core, n_clin, n_pres, pres_kinds, present_blocks, column_groups = built
+    else:
+        n_clin = max(3, min(int(rng.integers(3, 14)), budget // 2))
+        rem = max(3, budget - n_clin)
+        n_pres = max(2, min(int(rng.integers(3, 14)), max(3, rem - 1)))
+        n_access_obs = max(0, min(int(rng.integers(0, 5)), budget - n_clin - n_pres))
 
-    # Build clinical/biological covariates coupled to severity & acute state
-    Z_clin = _generate_factor_latents(n_total, n_clin, min(prior.factor_noise_rank, 4), rng)
-    for j in range(n_clin):
-        w_s = float(rng.uniform(-0.65, 0.65))
-        w_a = float(rng.uniform(-0.45, 0.45)) if rng.random() < 0.5 else 0.0
-        Z_clin[:, j] = _standardize_vec(Z_clin[:, j] + w_s * u_sev + w_a * u_acute)
-    X_clin, bin_clin = _realize_column_types(Z_clin, rng)
+        # Build clinical/biological covariates coupled to severity & acute state
+        X_clin, bin_clin = _presence_clinical_columns(n_total, n_clin, prior, rng, u_sev, u_acute)
 
-    # Build diverse within-stream & cross-modal presence/burstiness/dropout/cadence columns
-    pres_cols: list[np.ndarray] = []
-    pres_bins: list[bool] = []
-    pres_kinds: list[str] = []
-    pres_types = (
-        "acute_burst",         # daily inpatient/ED lab burst (+u_acute, optional +u_access collider)
-        "collider_density",    # Severity -> Density <- Access collider (+u_sev + u_access)
-        "informative_dropout", # PRO-like negative informative presence (-u_sev + u_access)
-        "cross_modal_burst",   # co-occurring multi-stream burst (+u_acute + u_sev)
-        "stream_present_bin",  # patient-level stream presence (MCAR or MNAR/access-coupled)
-        "mcar_workflow",       # purely non-informative workflow/scheduling intensity
-    )
-    for k in range(n_pres):
-        if k < len(pres_types) and n_pres >= len(pres_types):
-            kind = pres_types[k]
-        else:
-            kind = str(rng.choice(pres_types, p=[0.22, 0.20, 0.20, 0.14, 0.12, 0.12]))
-        pres_kinds.append(kind)
-        eps = rng.standard_normal(n_total).astype(np.float32)
-        if kind == "acute_burst":
-            # Zero-inflated log-burst count (e.g., max labs in 14d window)
-            collider_w = float(rng.uniform(0.0, 0.55)) if rng.random() < 0.55 else 0.0
-            rate = np.exp(
-                np.clip(
-                    float(rng.uniform(-0.6, 0.6))
-                    + float(rng.uniform(0.55, 1.15)) * u_acute
-                    + collider_w * u_access
-                    + 0.45 * eps,
-                    -3.5,
-                    3.5,
-                )
-            )
-            col = np.log1p(rng.poisson(rate)).astype(np.float32)
-            pres_bins.append(False)
-        elif kind == "collider_density":
-            # Classic EHR collider: both sicker patients and higher-access patients have denser charts
-            rate = np.exp(
-                np.clip(
-                    float(rng.uniform(0.3, 1.4))
-                    + float(rng.uniform(0.45, 0.95)) * u_sev
-                    + float(rng.uniform(0.45, 0.95)) * u_access
-                    + 0.40 * eps,
-                    -2.5,
-                    3.5,
-                )
-            )
-            col = np.log1p(rng.poisson(rate)).astype(np.float32)
-            pres_bins.append(False)
-        elif kind == "informative_dropout":
-            # Drop-off ratio log((recent+0.5)/(earlier+0.5)): drops when sick or low-access
-            base_drop = (
-                -float(rng.uniform(0.45, 1.05)) * u_sev
-                + float(rng.uniform(0.25, 0.85)) * u_access
-                + float(rng.uniform(0.40, 0.75)) * eps
-            )
-            col = np.clip(base_drop, -3.5, 3.5).astype(np.float32)
-            pres_bins.append(False)
-        elif kind == "cross_modal_burst":
-            rate = np.exp(
-                np.clip(
-                    float(rng.uniform(-0.3, 0.8))
-                    + float(rng.uniform(0.45, 0.95)) * u_acute
-                    + float(rng.uniform(0.20, 0.60)) * u_sev
-                    + 0.35 * u_access
-                    + 0.40 * eps,
-                    -3.0,
-                    3.5,
-                )
-            )
-            col = np.log1p(rng.poisson(rate)).astype(np.float32)
-            pres_bins.append(False)
-        elif kind == "stream_present_bin":
-            # Patient-level presence of a stream: either MCAR or informative (severity/access)
-            if rng.random() < 0.40:
-                logit_p = float(rng.uniform(-0.6, 1.4)) + 0.0 * eps
+        # Build diverse within-stream & cross-modal presence/burstiness/dropout/cadence columns
+        pres_cols: list[np.ndarray] = []
+        pres_bins: list[bool] = []
+        pres_kinds: list[str] = []
+        for k in range(n_pres):
+            if k < len(_PRESENCE_KINDS) and n_pres >= len(_PRESENCE_KINDS):
+                kind = _PRESENCE_KINDS[k]
             else:
-                logit_p = (
-                    float(rng.uniform(-0.2, 1.2))
-                    + float(rng.uniform(-0.9, 0.9)) * u_sev
-                    + float(rng.uniform(0.3, 1.0)) * u_access
-                )
-            col = (rng.random(n_total) < _expit(logit_p)).astype(np.float32)
-            if float(col.std()) < 1e-4:
-                col = (rng.random(n_total) < 0.5).astype(np.float32)
-            pres_bins.append(True)
-        else:
-            # Purely non-informative MCAR/workflow cadence
-            rate = np.exp(np.clip(float(rng.uniform(0.0, 1.2)) + 0.65 * u_workflow + 0.45 * eps, -2.5, 3.0))
-            col = np.log1p(rng.poisson(rate)).astype(np.float32)
-            pres_bins.append(False)
-        pres_cols.append(col)
+                kind = str(rng.choice(_PRESENCE_KINDS, p=[0.22, 0.20, 0.20, 0.14, 0.12, 0.12]))
+            pres_kinds.append(kind)
+            col, is_bin = _presence_column(kind, n_total, rng, u_sev, u_acute, u_access, u_workflow)
+            pres_cols.append(col)
+            pres_bins.append(is_bin)
 
-    # Optional explicit observed SES/access proxy columns
-    acc_cols: list[np.ndarray] = []
-    acc_bins: list[bool] = []
-    for _ in range(n_access_obs):
-        z_a = _standardize_vec(
-            -float(rng.uniform(0.65, 1.15)) * u_access
-            + float(rng.uniform(0.35, 0.85)) * rng.standard_normal(n_total).astype(np.float32)
-        )
-        if rng.random() < 0.70:
-            cut = float(rng.uniform(-0.5, 0.9))
-            acc_cols.append((z_a > cut).astype(np.float32))
-            acc_bins.append(True)
-        else:
-            acc_cols.append(z_a.astype(np.float32))
-            acc_bins.append(False)
+        # Optional explicit observed SES/access proxy columns
+        acc_cols: list[np.ndarray] = []
+        acc_bins: list[bool] = []
+        for _ in range(n_access_obs):
+            col, is_bin = _access_column(n_total, rng, u_access)
+            acc_cols.append(col)
+            acc_bins.append(is_bin)
 
-    parts = [X_clin, np.stack(pres_cols, axis=1)]
-    bin_parts = [bin_clin, np.asarray(pres_bins, dtype=bool)]
-    if acc_cols:
-        parts.append(np.stack(acc_cols, axis=1))
-        bin_parts.append(np.asarray(acc_bins, dtype=bool))
-    X_core = np.concatenate(parts, axis=1).astype(np.float32)
-    bin_core = np.concatenate(bin_parts)
+        parts = [X_clin, np.stack(pres_cols, axis=1)]
+        bin_parts = [bin_clin, np.asarray(pres_bins, dtype=bool)]
+        if acc_cols:
+            parts.append(np.stack(acc_cols, axis=1))
+            bin_parts.append(np.asarray(acc_bins, dtype=bool))
+        X_core = np.concatenate(parts, axis=1).astype(np.float32)
+        bin_core = np.concatenate(bin_parts)
     n_core = X_core.shape[1]
 
     clin_idx = np.arange(0, n_clin, dtype=np.int64)
@@ -2974,17 +3156,35 @@ def _sample_informative_presence_ehr(
         bin_core = np.concatenate([bin_core, np.zeros(n_zero_cols, dtype=bool)])
         roles_core = np.concatenate([roles_core, np.zeros(n_zero_cols, dtype=np.int64)])
 
+    blocks_mode = prior.presence_modality_blocks
     X_full, _, roles_full, t_signal = _pad_with_noise_proxies_and_instruments(
-        X_core_obs, bin_core, roles_core, t_signal, p, prior, rng
+        X_core_obs, bin_core, roles_core, t_signal, p, prior, rng,
+        allow_extra_instruments=not blocks_mode,
     )
+    protected = None
+    if blocks_mode:
+        # Presence/count columns and absent-block zero columns are always observed
+        protected = np.zeros(X_full.shape[1], dtype=bool)
+        protected[pres_idx] = True
+        protected[n_core : n_core + n_zero_cols] = True
+        absent = [b for b in _PRESENCE_BLOCKS if b not in present_blocks]
+        column_groups = column_groups + [f"absent:{absent[i % len(absent)]}" for i in range(n_zero_cols)]
+        column_groups += ["padding"] * (X_full.shape[1] - len(column_groups))
     t_obs, y_obs, true_prop, true_y0, true_y1, true_ite, scale_mode = _finalize_outcomes(
         t_signal, y_base, ht_part, not is_null_hte, prior, rng
     )
     X_obs, M, roles_full, miss_mode = _inject_missingness_and_3state(
-        X_full, y_base, roles_full, prior, rng
+        X_full, y_base, roles_full, prior, rng, protected=protected
     )
 
     perm = rng.permutation(X_obs.shape[1])
+    block_meta: dict[str, Any] = {}
+    if blocks_mode:
+        block_meta = {
+            "modality_blocks": list(present_blocks),
+            "presence_kinds": list(pres_kinds),
+            "column_groups": [column_groups[int(i)] for i in perm],
+        }
     return {
         "X": X_obs[:, perm],
         "M": M[:, perm],
@@ -3002,7 +3202,7 @@ def _sample_informative_presence_ehr(
             "n_mod": int((roles_full == ROLE_TO_ID["modifier"]).sum()),
             "n_dual": int((roles_full == ROLE_TO_ID["dual_role"]).sum()),
             "n_inst": int((roles_full == ROLE_TO_ID["instrument"]).sum()),
-            "n_blocks": n_blocks,
+            "n_blocks": len(present_blocks) if blocks_mode else n_blocks,
             "n_zero_cols": n_zero_cols,
             "n_unmeasured": n_unmeasured,
             "scenario_mode": scenario_mode,
@@ -3011,8 +3211,59 @@ def _sample_informative_presence_ehr(
             "mechanism": scenario_mode,
             "scale": scale_mode,
             "missingness": miss_mode,
+            **block_meta,
         },
     }
+
+
+def legacy_feature_count(rng: np.random.Generator, num_features: int | None, prior: PriorConfig) -> int:
+    """Feature count of a legacy family study: ``num_features`` or a log-uniform draw over
+    ``[min_features, max_features]``, floored at 6 (the families need six columns)."""
+    if num_features is None:
+        log_p = rng.uniform(math.log(prior.min_features), math.log(prior.max_features))
+        p = round(math.exp(log_p))
+    else:
+        p = int(num_features)
+    return max(p, 6)
+
+
+def sample_legacy_family(
+    family: str, n_total: int, p: int, prior: PriorConfig, rng: np.random.Generator
+) -> dict:
+    """One study from legacy family ``family`` with ``p`` columns, drawing from ``rng``.
+
+    ``nemotron_design`` falls back to ``sparse_oci`` when no design bank is available.
+    """
+    if family not in DGP_FAMILIES:
+        raise ValueError(f"Unknown DGP family {family!r}; expected one of {DGP_FAMILIES}")
+    designs = _load_design_split(prior.design_bank_path, prior.design_split)
+    chosen = family if (family != "nemotron_design" or designs) else "sparse_oci"
+    return _dispatch_family(chosen, n_total, p, prior, rng, designs)
+
+
+def _dispatch_family(
+    chosen: str,
+    n_total: int,
+    p: int,
+    prior: PriorConfig,
+    rng: np.random.Generator,
+    designs: list[dict[str, Any]],
+) -> dict:
+    if chosen == "reequation_calc":
+        return _sample_reequation_calc(n_total, p, prior, rng)
+    if chosen == "nemotron_design":
+        return _sample_nemotron_design(n_total, p, prior, rng, designs)
+    if chosen == "tree_subgroup":
+        return _sample_tree_subgroup(n_total, p, prior, rng)
+    if chosen == "causal_scm":
+        return _sample_causal_scm(n_total, p, prior, rng)
+    if chosen == "interacting_clinical":
+        return _sample_interacting_clinical(n_total, p, prior, rng)
+    if chosen == "universal_nonparametric":
+        return _sample_universal_nonparametric(n_total, p, prior, rng)
+    if chosen == "informative_presence_ehr":
+        return _sample_informative_presence_ehr(n_total, p, prior, rng)
+    return _sample_sparse_oci(n_total, p, prior, rng)
 
 
 def sample_tabular_study(
@@ -3036,15 +3287,21 @@ def sample_tabular_study(
       - ``true_ite``: ``(N,)`` float32 true ``y1 - y0``
       - ``roles``: ``(P,)`` int64 ground-truth role IDs (``ROLE_NAMES``)
       - ``meta``: dict of study-level metadata (``family, p, n_active, is_null_hte, ...``)
-    """
-    rng = np.random.default_rng(seed)
 
-    if num_features is None:
-        log_p = rng.uniform(math.log(prior.min_features), math.log(prior.max_features))
-        p = int(round(math.exp(log_p)))
-    else:
-        p = int(num_features)
-    p = max(p, 6)
+    With ``prior.library_path`` set and no ``family``, the study comes from the program
+    library instead (:func:`oci.tabular_pfn.program_prior.sample_library_study`; small P
+    allowed). An explicit ``family`` always runs that legacy family sampler.
+    """
+    if prior.library_path is not None and family is None:
+        from .program_prior import load_library, sample_library_study
+
+        return sample_library_study(
+            seed, n_total, library=load_library(prior.library_path), prior=prior,
+            num_features=num_features,
+        )
+
+    rng = np.random.default_rng(seed)
+    p = legacy_feature_count(rng, num_features, prior)
 
     designs = _load_design_split(prior.design_bank_path, prior.design_split)
     if family is not None:
@@ -3060,19 +3317,4 @@ def sample_tabular_study(
             w[0] = 1.0
         w /= w.sum()
         chosen = str(rng.choice(DGP_FAMILIES, p=w))
-
-    if chosen == "reequation_calc":
-        return _sample_reequation_calc(n_total, p, prior, rng)
-    if chosen == "nemotron_design":
-        return _sample_nemotron_design(n_total, p, prior, rng, designs)
-    if chosen == "tree_subgroup":
-        return _sample_tree_subgroup(n_total, p, prior, rng)
-    if chosen == "causal_scm":
-        return _sample_causal_scm(n_total, p, prior, rng)
-    if chosen == "interacting_clinical":
-        return _sample_interacting_clinical(n_total, p, prior, rng)
-    if chosen == "universal_nonparametric":
-        return _sample_universal_nonparametric(n_total, p, prior, rng)
-    if chosen == "informative_presence_ehr":
-        return _sample_informative_presence_ehr(n_total, p, prior, rng)
-    return _sample_sparse_oci(n_total, p, prior, rng)
+    return _dispatch_family(chosen, n_total, p, prior, rng, designs)

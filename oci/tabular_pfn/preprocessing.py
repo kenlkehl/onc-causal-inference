@@ -50,19 +50,46 @@ def read_tabular_file(path: str | Path):
 @dataclass
 class _ColumnSpec:
     source_name: str
-    kind: str  # "numeric" | "categorical"
+    kind: str  # "numeric" | "categorical" | "presence"
     categories: tuple[str, ...] = ()
     add_unknown_flag: bool = False
 
 
 @dataclass
 class TabularPreprocessor:
-    """Fit on context rows only; expand mixed/3-state columns into numeric ``(X, M)``."""
+    """Fit on context rows only; expand mixed/3-state columns into numeric ``(X, M)``.
+
+    Numeric columns stay as they are (NaN and ``M = 1`` where missing), with a
+    ``<col>__documented_unknown`` indicator when some (not all) values are documented as
+    unknown; categorical columns become one indicator per kept category (at most
+    ``max_categories_per_col`` categories seen at least ``min_category_count`` times).
+    Constant and all-missing columns are dropped, and so, by default, is a numeric column
+    that is constant whenever observed.
+
+    ``keep_presence_only_columns``: a numeric column that is constant when observed but
+    missing in some (not all) rows becomes the always-observed indicator
+    ``<col>__present`` (1 where observed, 0 where missing) instead of being dropped.
+    ``drop_reference_level``: a categorical column with exactly two observed categories
+    keeps one indicator (for the less frequent category) instead of two complementary ones.
+    Both default to False; :meth:`for_model_config` turns them on for checkpoints trained
+    with ``small_p_fixes``.
+    """
 
     max_categories_per_col: int = 12
     min_category_count: int = 3
+    keep_presence_only_columns: bool = False
+    drop_reference_level: bool = False
     specs: list[_ColumnSpec] = field(default_factory=list)
     feature_names: list[str] = field(default_factory=list)
+
+    @classmethod
+    def for_model_config(cls, cfg, **kwargs) -> "TabularPreprocessor":
+        """A preprocessor matching a ``TabularModelConfig``: both small-P options are on when
+        ``cfg.small_p_fixes`` is set."""
+        fixes = bool(getattr(cfg, "small_p_fixes", False))
+        kwargs.setdefault("keep_presence_only_columns", fixes)
+        kwargs.setdefault("drop_reference_level", fixes)
+        return cls(**kwargs)
 
     @staticmethod
     def _parse_numeric_value(v):
@@ -108,6 +135,21 @@ class TabularPreprocessor:
             if all_numeric:
                 arr = np.asarray(parsed_num, dtype=np.float32)
                 finite = arr[np.isfinite(arr)]
+                if (
+                    self.keep_presence_only_columns
+                    and 0 < len(finite) < n_rows
+                    and float(np.std(finite)) < 1e-8
+                ):
+                    # Constant when observed, sometimes missing: keep the presence pattern.
+                    n_missing = n_rows - len(finite)
+                    add_unk = 0 < unknown_count < n_missing
+                    self.specs.append(
+                        _ColumnSpec(source_name=col, kind="presence", add_unknown_flag=add_unk)
+                    )
+                    self.feature_names.append(f"{col}__present")
+                    if add_unk:
+                        self.feature_names.append(f"{col}__documented_unknown")
+                    continue
                 if len(finite) == 0 or float(np.std(finite)) < 1e-8:
                     # Drop strictly constant or 100%-missing columns
                     if unknown_count == 0 or unknown_count == n_rows:
@@ -140,6 +182,9 @@ class TabularPreprocessor:
                 ][: self.max_categories_per_col]
                 if not kept and not (0 < unknown_count < n_rows):
                     continue
+                if self.drop_reference_level and len(kept) == 2 and len(counts) == 2:
+                    # Two complementary indicators: keep the less frequent category only.
+                    kept = kept[1:]
                 add_unk = 0 < unknown_count < n_rows
                 self.specs.append(
                     _ColumnSpec(
@@ -167,7 +212,18 @@ class TabularPreprocessor:
         col_pos = 0
         for spec in self.specs:
             raw = table[spec.source_name].to_pylist()
-            if spec.kind == "numeric":
+            if spec.kind == "presence":
+                unk = np.zeros(n_rows, dtype=np.float32)
+                for i, v in enumerate(raw):
+                    val, is_unk = self._parse_numeric_value(v)
+                    X[i, col_pos] = 0.0 if val is None or not np.isfinite(val) else 1.0
+                    if is_unk:
+                        unk[i] = 1.0
+                col_pos += 1
+                if spec.add_unknown_flag:
+                    X[:, col_pos] = unk
+                    col_pos += 1
+            elif spec.kind == "numeric":
                 unk = np.zeros(n_rows, dtype=np.float32)
                 for i, v in enumerate(raw):
                     val, is_unk = self._parse_numeric_value(v)

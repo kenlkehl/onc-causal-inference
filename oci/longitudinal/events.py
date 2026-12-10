@@ -546,8 +546,21 @@ def patient_summary_vector(row):
     ]
 
 
+def _check_pretreatment_day(day: float) -> float:
+    """Return ``day``; raise for a post-index event (``day_from_index > 0``), like :func:`event_times`."""
+    if day > 0:
+        raise ValueError(
+            f"Presence features accept only pretreatment and index-day events "
+            f"(day_from_index <= 0); got {day:g}"
+        )
+    return day
+
+
 def _extract_days(stream) -> list[float]:
-    """Return sorted finite ``day_from_index`` values from an event list (or list of days)."""
+    """Return sorted finite ``day_from_index`` values from an event list (or list of days).
+
+    Raises ``ValueError`` for a post-index event (``day_from_index > 0``).
+    """
     days: list[float] = []
     for item in stream or ():
         if isinstance(item, dict):
@@ -558,7 +571,7 @@ def _extract_days(stream) -> list[float]:
         else:
             d = float(item)
         if math.isfinite(d):
-            days.append(d)
+            days.append(_check_pretreatment_day(d))
     days.sort()
     return days
 
@@ -609,10 +622,14 @@ def day_presence_stats(days: list[float]) -> list[float]:
       8. log1p(max_gap_days)
       9. log1p(span_days)      (last - first; 0 if <2 events)
      10. dropoff_ratio         (log((count_0_60d + 0.5) / (count_61_180d + 0.5)); 0 if empty)
+
+    Raises ``ValueError`` for a post-index day (``> 0``).
     """
     if not days:
         return [0.0] * STREAM_PRESENCE_SIZE
     sdays = sorted(days)
+    for d in sdays:
+        _check_pretreatment_day(float(d))
     c14 = sum(1 for d in sdays if d >= -14.0)
     c30 = sum(1 for d in sdays if d >= -30.0)
     c90 = sum(1 for d in sdays if d >= -90.0)
@@ -661,6 +678,7 @@ def acute_encounter_presence_stats(stream) -> list[float]:
         day = float(raw)
         if not math.isfinite(day):
             continue
+        _check_pretreatment_day(day)
         setting = enc.get("setting")
         if setting == "inpatient":
             inpt_days.append(day)

@@ -1,6 +1,7 @@
 {
   "schema_version": "oci_cate_baselines_v1",
-  "rule": "Classical CATE baselines for foundation-model evaluations. Change only on the validation tier; the SHA-256 of this file is recorded with every validation and sealed result. Selected by scripts/tune_cate_baselines.py from benchmarks/baseline_tuning_v1.json (SHA-256 0e75dd66a1cd799628d3cfcc6297d926b82755cd445bf4ec6f5195a8df677edb).",
+  "status": "interim_untuned",
+  "rule": "Interim classical CATE baselines (text_stream suite) for foundation-model evaluations: selected by scripts/tune_cate_baselines.py from benchmarks/baseline_tuning_v1.json (SHA-256 0e75dd66a1cd799628d3cfcc6297d926b82755cd445bf4ec6f5195a8df677edb) on the validation arm of the earlier heldout_v1 benchmark, not on heldout_2026-12-09. Status interim_untuned: the sealed test tier refuses these settings until scripts/tune_cate_baselines.py selects settings (status validation_tuned) from benchmarks/baseline_tuning_v2.json on the heldout_2026-12-09 validation arm. Change only on the validation tier; the SHA-256 of this file is recorded with every validation and sealed result.",
   "learners": {
     "enet_classifier": {
       "l1_ratio": 0.8,

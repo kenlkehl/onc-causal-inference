@@ -19,6 +19,10 @@ independent MCAR variation:
 * PRO-CTCAE completion reflects frailty (-), burden (-), fatigue (-), SES
   barriers (-), and independent MCAR dropout, including 0-PRO patients and
   informative recent drop-off.
+* Notes fall on the first oncology visit, a burden/access/MCAR subset of later
+  visits, and the final visit, plus pathology and imaging reports before the
+  first note; note cadence (``note_count_180``, ``note_burst_14d``) and
+  ``cross_modal_burst_7d`` count every one of these delivered notes.
 
 Every mechanism input is a function of the observed streams and notes only, so
 primary cells (including partial-stream ``longitudinal_no_pros`` and
@@ -65,6 +69,8 @@ from heldout_bench.world import (
     add_derived,
     creatinine_clearance,
     max_window_count,
+    note_cadence,
+    report_note_days,
     sample_world,
 )
 
@@ -121,8 +127,16 @@ class PatientStreams:
     pros: list[dict[str, Any]] = field(default_factory=list)
     encounters: list[dict[str, Any]] = field(default_factory=list)
     outpatient_days: list[int] = field(default_factory=list)
+    #: Days of the clinical (consult, progress, nursing) notes.
     note_days: list[int] = field(default_factory=list)
+    #: Days of the pathology and imaging reports (before the first clinical note).
+    report_days: dict[str, int] = field(default_factory=dict)
     ecog_by_day: dict[int, int] = field(default_factory=dict)
+
+    def delivered_note_days(self) -> list[int]:
+        """Days of every note the corpus delivers (clinical notes and reports)."""
+
+        return sorted([*self.note_days, *self.report_days.values()])
 
     def lab_series(self, component: str) -> list[tuple[int, float]]:
         out = []
@@ -467,6 +481,7 @@ def _patient_streams(paths: dict[str, np.ndarray], table: pd.DataFrame, context:
     out.note_days = sorted({first_oncology, *picks, final})
     for day in out.note_days:
         out.ecog_by_day[day] = int(np.clip(np.round(_value(paths, "ecog", i, day)), 0, 4))
+    out.report_days = report_note_days(context, out.note_days[0], rng)
     return out
 
 
@@ -563,14 +578,14 @@ def observed_features(table: pd.DataFrame, patients: list[PatientStreams]) -> pd
         lab_prev_150 = sum(1 for d in lab_days if -180 <= d < -30)
         row["lab_cadence_ratio"] = float((lab_30 + 0.5) / (lab_prev_150 / 5.0 + 0.5))
 
-        # Note cadence & cross-modal co-bursting (computed over {labs, vitals, encounters, notes}
-        # so P3_cross stays 100% identical across longitudinal and longitudinal_no_pros!).
+        # Note cadence & cross-modal co-bursting over every delivered note (clinical notes and
+        # reports) and {labs, vitals, encounters}, excluding PROs so P3_cross is the same on
+        # longitudinal and longitudinal_no_pros.
         vit_days = sorted({int(e["day_from_index"]) for e in streams.vitals})
         enc_days = sorted({int(e["day_from_index"]) for e in streams.encounters})
-        note_days = sorted({int(d) for d in streams.note_days})
-        row["note_burst_14d"] = float(max_window_count(note_days, 14.0))
-        row["note_count_180"] = float(sum(1 for d in note_days if d >= -180))
-        xm_days = [*lab_days, *vit_days, *enc_days, *note_days]
+        note_days = streams.delivered_note_days()
+        row["note_count_180"], row["note_burst_14d"] = note_cadence(note_days)
+        xm_days = [*lab_days, *vit_days, *enc_days, *sorted(set(note_days))]
         row["cross_modal_burst_7d"] = float(max_window_count(xm_days, 7.0))
         rows.append(row)
     return pd.DataFrame(rows, index=table.index)
@@ -684,15 +699,9 @@ def build_longitudinal_plan(world: LongitudinalWorld, i: int, patient_id: str,
             target = consult if name != "weight_loss_pct" else final
             target.facts.append(mnar_fact(name, float(row[name])))
 
-    reports: dict[str, NoteSpec] = {}
-    note_types = {spec.note_type for spec in context.features}
-    if "pathology" in note_types:
-        reports["pathology"] = NoteSpec(index=-1, day=consult.day - int(rng.integers(5, 22)),
-                                        note_type="pathology", style=_style(rng))
-    if "imaging" in note_types:
-        lo = reports["pathology"].day + 1 if "pathology" in reports else consult.day - 15
-        reports["imaging"] = NoteSpec(index=-1, day=int(rng.integers(lo, consult.day)), note_type="imaging",
-                                      style=_style(rng))
+    # Report days were sampled with the streams, so the note-cadence features count these notes.
+    reports = {kind: NoteSpec(index=-1, day=int(day), note_type=kind, style=_style(rng))
+               for kind, day in streams.report_days.items()}
     for spec in context.features:
         reports.get(spec.note_type, consult).facts.append(feature_fact(spec, row[spec.name]))
 

@@ -1,8 +1,11 @@
-"""``python -m heldout_bench.cli``: freeze, generate, supplement, finalize, verify, report.
+"""``python -m heldout_bench.cli``: freeze, generate, supplement, finalize, verify, report, schema, add-draws.
 
 Test arms (``test_iid``, ``test_shift``) need the sealed root
-(``$OCI_HELDOUT_ORACLE_ROOT`` or ``--sealed-root``) and a matching
-``heldout_bench/FREEZE.json``; their output is counts and hashes only.
+(``$OCI_HELDOUT_ORACLE_ROOT`` or ``--sealed-root``) and, to generate, a
+matching ``heldout_bench/FREEZE.json``; their output is counts and hashes only.
+``schema`` prints the documented columns that table causal programs may read;
+``add-draws`` adds ``program`` draws from such programs to finished corpora
+(no rendering) and prints counts and hashes only.
 """
 
 from __future__ import annotations
@@ -193,6 +196,29 @@ def cmd_report(args) -> int:
     return 0
 
 
+def cmd_schema(args) -> int:
+    from heldout_bench.program_schema import schema_json, schema_markdown
+
+    if args.json:
+        print(json.dumps(schema_json(args.generator), indent=1, sort_keys=True))
+    else:
+        sys.stdout.write(schema_markdown(args.generator))
+    return 0
+
+
+def cmd_add_draws(args) -> int:
+    from heldout_bench.program_draws import add_program_draws
+
+    generators = tuple(g.strip() for g in args.generators.split(",") if g.strip())
+    summary, per_corpus = add_program_draws(
+        args.arm, specs_dir=args.specs, prefix=args.prefix, draws_per_spec=args.draws_per_spec,
+        generators=generators, input_root=args.input_root, oracle_root=_sealed_root(args), plugins=args.plugins)
+    for counts in per_corpus:
+        _print(counts)
+    _print(summary)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m heldout_bench.cli", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -233,13 +259,31 @@ def build_parser() -> argparse.ArgumentParser:
     sup.add_argument("--jobs", type=int, default=1, help="corpora in parallel")
     for name in ("finalize", "verify", "report"):
         common(sub.add_parser(name))
+    sch = sub.add_parser("schema", help="documented columns that table causal programs may read")
+    sch.add_argument("--generator", default=None, choices=list(registry.GENERATORS),
+                     help="one generator (default: all four)")
+    fmt = sch.add_mutually_exclusive_group()
+    fmt.add_argument("--json", action="store_true", help="machine-readable JSON")
+    fmt.add_argument("--markdown", action="store_true", help="markdown for a mechanism author (default)")
+    add = sub.add_parser("add-draws", help="add program draws from table causal programs to finished corpora")
+    add.add_argument("--arm", required=True, choices=sorted(registry.ARMS))
+    add.add_argument("--specs", required=True, help="directory of causal program JSON files (*.json)")
+    add.add_argument("--prefix", required=True, help="draw-name prefix, e.g. r01v_")
+    add.add_argument("--draws-per-spec", type=int, default=2, help="draws per program and corpus (default 2)")
+    add.add_argument("--generators", default=",".join(registry.GENERATORS),
+                     help="comma-separated generators (default: all four)")
+    add.add_argument("--input-root", default=None, help=f"default {DEFAULT_INPUT_ROOT}")
+    add.add_argument("--oracle-root", "--sealed-root", dest="sealed_root", default=None,
+                     help=f"sealed root for test arms (default ${ORACLE_ENV})")
+    add.add_argument("--plugins", default=None, help="directory of causal_programs operator plugins")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     handlers = {"freeze": cmd_freeze, "generate": cmd_generate, "supplement": cmd_supplement,
-                "finalize": cmd_finalize, "verify": cmd_verify, "report": cmd_report}
+                "finalize": cmd_finalize, "verify": cmd_verify, "report": cmd_report, "schema": cmd_schema,
+                "add-draws": cmd_add_draws}
     try:
         return handlers[args.command](args)
     except ExportError as exc:

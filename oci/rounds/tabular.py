@@ -1,0 +1,513 @@
+"""Tabular held-out cohorts of the prior rounds: generation, reader, oracle, and methods.
+
+Generation (:func:`generate_tabular`). Each accepted tabular spec gets ``draws_per_spec``
+draws ``d00, d01, ...``. A draw simulates ``context_pool + query_rows`` rows in one call
+of :func:`causal_programs.simulate` (so the in-sample calibration and the quantile knots
+see every row), seeded by :func:`oci.evaluation.tiers.prior_round_seed` from the sealed
+entropy, the round, the split, the spec hash, and the draw. The first ``context_pool``
+rows are the context pool, the rest the query rows. Context cohorts take disjoint
+consecutive blocks of the pool in increasing size (50, 100, 200, 400, 800 rows by
+default); a size that no longer fits takes the first rows of the pool (2,000: the whole
+pool). A cohort whose context has fewer than ``min_arm_rows`` rows in either arm, or
+only one outcome value in either arm, is left out (counted in the manifest; the raw-X
+causal forest cannot cross-fit such a context).
+
+Visible layout (``artifacts/prior_rounds/round_NN/{val,test}/tabular/``; the test and
+reserve directories carry a ``SEALED`` marker)::
+
+    manifest.json                        # schema oci_prior_round_tabular_v1, file SHA-256s, cohorts
+    {spec[:16]}/{draw}.npz               # X_pool (NaN = missing), t_pool, y_pool, X_query
+
+Oracles (``true_ite``, ``true_y0``, ``true_y1``, ``true_propensity`` for pool then query
+rows, and a JSON with the spec's tag, DL bucket, P, P bucket, spec hash, and draw; never
+the spec) go to ``artifacts/prior_rounds/round_NN/val/tabular_oracle/`` for val and to
+``$OCI_HELDOUT_ORACLE_ROOT/prior_rounds/round_NN/oracle/tabular/`` for test (the reserve:
+``.../prior_rounds/reserve/oracle/tabular/``).
+
+:class:`TabularCohortReader` and :func:`load_tabular_truths` implement the duck-typed
+reader, cohort-spec, and oracle-bundle interfaces of :mod:`oci.evaluation.sealed`.
+Methods: :class:`TabularPFNRawMethod` (``SparseTabularCausalPFN`` on the raw columns with
+their missingness masks) and the raw-X baseline suite (``kind: "baselines"`` with the
+:func:`raw_featurizer`; the baselines impute, add missingness indicators, and
+standardize on context rows only).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from oci.evaluation.cate_metrics import CohortPrediction, CohortTruth
+from oci.evaluation.tiers import SEALED_MARKER, assert_not_test_tier, prior_round_seed
+
+TABULAR_SCHEMA = "oci_prior_round_tabular_v1"
+ORACLE_ARRAYS = ("true_ite", "true_y0", "true_y1", "true_propensity")
+#: Oracle metadata keys (the spec itself is never written beside its cohorts).
+ORACLE_META_KEYS = ("kind", "spec_sha256", "draw", "tag", "dl_bucket", "p", "p_bucket")
+
+
+class TabularDataError(ValueError):
+    """A tabular cohort file is missing, altered, or crosses the input/oracle boundary."""
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _npz_bytes(**arrays: np.ndarray) -> bytes:
+    buffer = io.BytesIO()
+    np.savez(buffer, **arrays)
+    return buffer.getvalue()
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+def context_blocks(pool: int, sizes: Sequence[int]) -> list[tuple[int, int, int]]:
+    """``(n_ctx, start, stop)`` per size: disjoint consecutive blocks while they fit, else
+    the first ``n_ctx`` rows of the pool."""
+
+    out = []
+    cursor = 0
+    for n in sorted(int(s) for s in sizes):
+        if n > pool:
+            raise ValueError(f"context size {n} exceeds the pool of {pool} rows")
+        if cursor + n <= pool:
+            out.append((n, cursor, cursor + n))
+            cursor += n
+        else:
+            out.append((n, 0, n))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Generation
+
+
+def usable_context(t: np.ndarray, y: np.ndarray, min_arm: int) -> bool:
+    """At least ``min_arm`` rows in each arm, and both outcome values in each arm."""
+
+    for arm in (0, 1):
+        ya = y[t == arm]
+        if len(ya) < min_arm or len(np.unique(ya)) < 2:
+            return False
+    return True
+
+
+def generate_tabular(
+    specs: Sequence[Mapping[str, Any]],
+    *,
+    input_dir: Path,
+    oracle_dir: Path,
+    entropy: str,
+    round_number: int,
+    split: str,
+    draws: int,
+    settings: Mapping[str, Any],
+    sealed: bool,
+    load_plugins=None,
+) -> dict[str, Any]:
+    """Write the cohorts of accepted tabular specs; returns counts and the manifest hash.
+
+    ``specs`` are sealed spec records (``{"spec_sha256", "spec", "tag", "dl_bucket", "p",
+    "p_bucket", "plugins"}``). ``load_plugins(record)`` is a context manager that registers
+    a record's plugin operators while it is simulated.
+    """
+
+    import contextlib
+
+    import causal_programs as cp
+
+    if (input_dir / "manifest.json").exists():
+        raise TabularDataError(f"{input_dir} already holds generated cohorts")
+    input_dir.mkdir(parents=True, exist_ok=True)
+    if sealed:
+        marker = input_dir.parent / SEALED_MARKER
+        if not marker.is_file():
+            marker.write_text("sealed\n", encoding="utf-8")
+    pool = int(settings["context_pool"])
+    n_query = int(settings["query_rows"])
+    min_arm = int(settings["min_arm_rows"])
+    blocks = context_blocks(pool, settings["n_ctx_grid"])
+    files: dict[str, dict[str, Any]] = {}
+    listing: list[dict[str, Any]] = []
+    skipped = 0
+    for record in sorted(specs, key=lambda r: r["spec_sha256"]):
+        sha = record["spec_sha256"]
+        short = sha[:16]
+        context = load_plugins(record) if load_plugins is not None else contextlib.nullcontext()
+        with context:
+            for k in range(int(draws)):
+                draw = f"d{k:02d}"
+                seed = prior_round_seed(entropy, round_number, split, sha, k)
+                study = cp.simulate(record["spec"], pool + n_query, np.random.default_rng(seed))
+                X = np.asarray(study["X"], dtype=np.float32)
+                M = np.asarray(study["M"], dtype=np.float32)
+                X = np.where(M > 0, np.nan, X).astype(np.float32)
+                t = np.asarray(study["t"], dtype=np.float32)
+                y = np.asarray(study["y"], dtype=np.float32)
+                rel = f"{short}/{draw}.npz"
+                data = _npz_bytes(X_pool=X[:pool], t_pool=t[:pool], y_pool=y[:pool], X_query=X[pool:])
+                _atomic_write(input_dir / rel, data)
+                files[rel] = {"sha256": _sha256(data), "bytes": len(data)}
+                cohorts = []
+                for n_ctx, start, stop in blocks:
+                    if not usable_context(t[start:stop], y[start:stop], min_arm):
+                        skipped += 1
+                        continue
+                    cohorts.append({"n_ctx": n_ctx, "start": start, "stop": stop})
+                listing.append({"spec_sha256": sha, "draw": draw, "p": int(X.shape[1]), "file": rel,
+                                "cohorts": cohorts})
+                oracle = _npz_bytes(**{name: np.asarray(study[name], dtype=np.float64) for name in ORACLE_ARRAYS})
+                meta = {"kind": "tabular", "spec_sha256": sha, "draw": draw, "tag": record.get("tag"),
+                        "dl_bucket": record.get("dl_bucket"), "p": int(X.shape[1]),
+                        "p_bucket": record.get("p_bucket")}
+                _atomic_write(oracle_dir / short / f"{draw}.npz", oracle)
+                _atomic_write(oracle_dir / short / f"{draw}.json",
+                              json.dumps(meta, sort_keys=True).encode("utf-8"))
+    manifest = {
+        "schema_version": TABULAR_SCHEMA,
+        "round": int(round_number),
+        "split": split,
+        "query_rows": n_query,
+        "context_pool": pool,
+        "files": files,
+        "draws": listing,
+        "skipped_cohorts": skipped,
+    }
+    data = json.dumps(manifest, indent=1, sort_keys=True).encode("utf-8")
+    _atomic_write(input_dir / "manifest.json", data)
+    return {
+        "specs": len(specs),
+        "draws": len(listing),
+        "cohorts": sum(len(d["cohorts"]) for d in listing),
+        "skipped_cohorts": skipped,
+        "manifest_sha256": _sha256(data),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Reader
+
+
+@dataclass(frozen=True)
+class TabularCohortSpec:
+    """One scored tabular cohort: a context block of one draw of one spec."""
+
+    split: str
+    spec_sha256: str
+    draw: str
+    n_ctx: int
+    start: int
+    stop: int
+    p: int
+    file: str
+    query_ids: tuple[str, ...]
+    round_number: int = 0
+
+    @property
+    def arm(self) -> str:
+        return f"tabular_{self.split}"
+
+    @property
+    def generator(self) -> str:
+        return "tabular"
+
+    @property
+    def corpus_key(self) -> str:
+        """The spec hash: the bootstrap cluster (draws of one spec resample together)."""
+
+        return self.spec_sha256
+
+    @property
+    def cluster_key(self) -> str:
+        return self.spec_sha256
+
+    @property
+    def dgp_key(self) -> str:
+        return f"{self.spec_sha256}/{self.draw}"
+
+    @property
+    def cohort_id(self) -> str:
+        return f"tabular/{self.split}/r{self.round_number:02d}/{self.spec_sha256[:16]}/{self.draw}/n{self.n_ctx}"
+
+    @property
+    def context_ids(self) -> tuple[str, ...]:
+        return tuple(f"c{i:05d}" for i in range(self.start, self.stop))
+
+    def labels(self) -> dict[str, Any]:
+        return {"arm": self.arm, "generator": "tabular", "n_ctx": self.n_ctx, "p": self.p}
+
+    def seed(self) -> int:
+        return int.from_bytes(hashlib.sha256(self.cohort_id.encode()).digest()[:4], "big")
+
+
+@dataclass(frozen=True)
+class TabularInputs:
+    """Everything a method may use for one tabular cohort (``M`` marks missing cells)."""
+
+    spec: TabularCohortSpec
+    X_ctx: np.ndarray
+    t_ctx: np.ndarray
+    y_ctx: np.ndarray
+    X_q: np.ndarray
+
+    @property
+    def n_ctx(self) -> int:
+        return int(self.X_ctx.shape[0])
+
+    @property
+    def M_ctx(self) -> np.ndarray:
+        return (~np.isfinite(self.X_ctx)).astype(np.float32)
+
+    @property
+    def M_q(self) -> np.ndarray:
+        return (~np.isfinite(self.X_q)).astype(np.float32)
+
+
+class TabularCohortReader:
+    """Reads one split's tabular inputs, checking every file against its manifest."""
+
+    def __init__(self, root: str | Path, *, allow_sealed: bool = False, label: str | None = None) -> None:
+        self.root = Path(root)
+        self.allow_sealed = bool(allow_sealed)
+        self.hashes: dict[str, str] = {}
+        self._frozen = False
+        self._cache: dict[str, dict[str, np.ndarray]] = {}
+        data = self._read_raw(self.root / "manifest.json")
+        manifest = json.loads(data.decode("utf-8"))
+        if manifest.get("schema_version") != TABULAR_SCHEMA:
+            raise TabularDataError(f"{self.root}/manifest.json: schema {manifest.get('schema_version')!r}")
+        self._manifest = manifest
+        self._manifest_sha = _sha256(data)
+        self.split = str(manifest["split"])
+        self.round_number = int(manifest.get("round", 0))
+        self.label = label or f"tabular_{self.split}"
+        self.arms = (self.label,)
+
+    def worker_args(self) -> tuple[str, dict[str, Any]]:
+        return ("oci.rounds.tabular:TabularCohortReader",
+                {"root": str(self.root), "allow_sealed": self.allow_sealed, "label": self.label})
+
+    @property
+    def frozen(self) -> bool:
+        return self._frozen
+
+    def freeze(self) -> dict[str, str]:
+        self._frozen = True
+        return dict(self.hashes)
+
+    def manifest_sha256(self) -> dict[str, str]:
+        return {self.label: self._manifest_sha}
+
+    def manifest(self, arm: str) -> Mapping[str, Any]:
+        return self._manifest
+
+    def _read_raw(self, path: Path) -> bytes:
+        if self._frozen:
+            raise RuntimeError("input reads are closed: oracle data may already be loaded")
+        assert_not_test_tier(path, allow_sealed=self.allow_sealed)
+        if not path.is_file():
+            raise TabularDataError(f"missing tabular input file {path}")
+        data = path.read_bytes()
+        self.hashes[str(path.relative_to(self.root))] = _sha256(data)
+        return data
+
+    def cohorts(self) -> list[TabularCohortSpec]:
+        n_query = int(self._manifest["query_rows"])
+        query = tuple(f"q{i:05d}" for i in range(n_query))
+        specs = []
+        for entry in self._manifest["draws"]:
+            for cohort in entry["cohorts"]:
+                specs.append(TabularCohortSpec(
+                    split=self.split, spec_sha256=str(entry["spec_sha256"]), draw=str(entry["draw"]),
+                    n_ctx=int(cohort["n_ctx"]), start=int(cohort["start"]), stop=int(cohort["stop"]),
+                    p=int(entry["p"]), file=str(entry["file"]), query_ids=query, round_number=self.round_number,
+                ))
+        ids = [s.cohort_id for s in specs]
+        if len(set(ids)) != len(ids):
+            raise TabularDataError("duplicate tabular cohort identifiers")
+        return specs
+
+    def _arrays(self, rel: str) -> dict[str, np.ndarray]:
+        if rel not in self._cache:
+            data = self._read_raw(self.root / rel)
+            entry = self._manifest["files"].get(rel)
+            if entry is None or entry.get("sha256") != _sha256(data):
+                raise TabularDataError(f"{rel} does not match its manifest hash")
+            with np.load(io.BytesIO(data), allow_pickle=False) as npz:
+                if set(npz.files) != {"X_pool", "t_pool", "y_pool", "X_query"}:
+                    raise TabularDataError(f"{rel} holds unexpected arrays {sorted(npz.files)}")
+                self._cache = {rel: {k: npz[k] for k in npz.files}}
+        return self._cache[rel]
+
+    def inputs(self, spec: TabularCohortSpec) -> TabularInputs:
+        arrays = self._arrays(spec.file)
+        rows = slice(spec.start, spec.stop)
+        t = arrays["t_pool"][rows].astype(np.float64)
+        if t.min() == t.max():
+            raise TabularDataError(f"{spec.cohort_id}: the context has a single treatment arm")
+        return TabularInputs(
+            spec=spec,
+            X_ctx=arrays["X_pool"][rows].astype(np.float64),
+            t_ctx=t,
+            y_ctx=arrays["y_pool"][rows].astype(np.float64),
+            X_q=arrays["X_query"].astype(np.float64),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Oracle
+
+
+@dataclass(frozen=True)
+class TabularOracleBundle:
+    """Truths per cohort with the oracle metadata (``identified``, ``overlap``, and
+    ``equity_strata`` are empty: tabular programs have no secondary estimands here)."""
+
+    truths: dict[str, CohortTruth]
+    identified: dict[str, CohortTruth]
+    metadata: dict[str, dict[str, Any]]
+    hashes: dict[str, str]
+    overlap: dict[str, np.ndarray]
+    equity_strata: dict[str, dict[str, np.ndarray]]
+
+
+def load_tabular_truths(
+    oracle_root: str | Path,
+    specs: Sequence[TabularCohortSpec],
+    *,
+    frozen_digest: str,
+    verified_digest: str,
+    reader: Any,
+    allow_sealed: bool = False,
+) -> TabularOracleBundle:
+    """Oracle truth for every tabular cohort, only after the predictions are frozen and the
+    input reader is closed (as :func:`oci.evaluation.heldout_data.load_truths`)."""
+
+    if not reader.frozen:
+        raise RuntimeError("freeze the input reader before loading oracle data")
+    if not frozen_digest or frozen_digest != verified_digest:
+        raise RuntimeError("predictions are not frozen or no longer match their digest")
+    root = Path(oracle_root)
+    truths: dict[str, CohortTruth] = {}
+    metadata: dict[str, dict[str, Any]] = {}
+    hashes: dict[str, str] = {}
+    cache: dict[str, dict[str, np.ndarray]] = {}
+    for spec in specs:
+        if spec.dgp_key not in cache:
+            base = root / spec.spec_sha256[:16]
+            path = base / f"{spec.draw}.npz"
+            assert_not_test_tier(path, allow_sealed=allow_sealed)
+            data = path.read_bytes()
+            hashes[str(path.relative_to(root))] = _sha256(data)
+            with np.load(io.BytesIO(data), allow_pickle=False) as npz:
+                cache[spec.dgp_key] = {k: npz[k] for k in ORACLE_ARRAYS}
+            meta_path = base / f"{spec.draw}.json"
+            raw = meta_path.read_bytes()
+            hashes[str(meta_path.relative_to(root))] = _sha256(raw)
+            meta = json.loads(raw.decode("utf-8"))
+            if meta.get("spec_sha256") != spec.spec_sha256:
+                raise TabularDataError(f"{meta_path} belongs to another spec")
+            metadata[spec.dgp_key] = {k: meta.get(k) for k in ORACLE_META_KEYS}
+        arrays = cache[spec.dgp_key]
+        n_total = arrays["true_ite"].shape[0]
+        n_query = len(spec.query_ids)
+        q = slice(n_total - n_query, n_total)
+        if spec.stop > n_total - n_query:
+            raise TabularDataError(f"{spec.cohort_id}: context rows overlap the query rows")
+        ctx = slice(spec.start, spec.stop)
+        truths[spec.cohort_id] = CohortTruth(
+            cohort_id=spec.cohort_id,
+            true_ite=arrays["true_ite"][q],
+            true_y0=arrays["true_y0"][q],
+            true_y1=arrays["true_y1"][q],
+            true_prop=arrays["true_propensity"][q],
+            ate_target=float(np.mean(arrays["true_ite"][ctx])),
+        )
+    return TabularOracleBundle(truths=truths, identified={}, metadata=metadata, hashes=hashes,
+                               overlap={}, equity_strata={})
+
+
+# ---------------------------------------------------------------------------
+# Methods
+
+
+class RawTabularFeaturizer:
+    """The raw columns (NaN where missing) and their masks; the baselines' own
+    context-only preprocessing imputes, adds indicators, and standardizes."""
+
+    def identity(self) -> dict[str, Any]:
+        return {"kind": "raw_tabular_v1"}
+
+    def featurize(self, inputs: TabularInputs):
+        return (np.asarray(inputs.X_ctx, dtype=np.float64), np.asarray(inputs.X_q, dtype=np.float64),
+                inputs.M_ctx, inputs.M_q)
+
+
+def raw_featurizer(**kwargs: Any) -> RawTabularFeaturizer:
+    if kwargs:
+        raise TypeError(f"raw_featurizer takes no settings, got {sorted(kwargs)}")
+    return RawTabularFeaturizer()
+
+
+class TabularPFNRawMethod:
+    """``SparseTabularCausalPFN`` (a run's final ``checkpoint.pt``) on the raw columns with
+    their missingness masks, with the cross-fitted AIPW interval of ``pfn_inference``."""
+
+    def __init__(self, name: str, run_dir: str, *, checkpoint: str = "final", crossfit_folds: int = 5,
+                 device: str | None = None, deterministic: bool = True) -> None:
+        from oci.evaluation.pfn_inference import tabular_pfn_predictor
+        from oci.evaluation.sealed_fm_methods import (
+            _device,
+            enable_determinism,
+            load_tabular_pfn,
+            repo_relative,
+            sha256_file,
+        )
+        from oci.tabular_pfn.model import checkpoint_format_version
+
+        self.name = name
+        self.determinism = enable_determinism() if deterministic else {"deterministic_algorithms": False}
+        self.device = _device(device)
+        self.crossfit_folds = int(crossfit_folds)
+        self.model, saved, self.path = load_tabular_pfn(run_dir, checkpoint, self.device)
+        self._identity = {
+            "kind": "tabular_pfn_raw_x",
+            "format_version": checkpoint_format_version(self.model.cfg),
+            "checkpoint": repo_relative(self.path),
+            "checkpoint_sha256": sha256_file(self.path),
+            "checkpoint_step": int(saved["step"]),
+            "model_config": saved["model"],
+            "crossfit_folds": self.crossfit_folds,
+            "device_type": "cuda" if str(self.device).startswith("cuda") else "cpu",
+            **self.determinism,
+        }
+        self.predictor = tabular_pfn_predictor(self.model, self.device)
+
+    def identity(self) -> dict[str, Any]:
+        return dict(self._identity)
+
+    def predict(self, inputs: TabularInputs) -> list[CohortPrediction]:
+        from oci.evaluation.sealed_fm_methods import _prediction
+
+        X_ctx = np.asarray(inputs.X_ctx, dtype=np.float32)
+        X_q = np.asarray(inputs.X_q, dtype=np.float32)
+        return [_prediction(self.predictor, X_ctx, X_q, inputs, self.name, self.crossfit_folds,
+                            M_ctx=inputs.M_ctx, M_q=inputs.M_q)]
+
+
+def tabular_pfn_raw(*, name: str, **kwargs: Any) -> TabularPFNRawMethod:
+    return TabularPFNRawMethod(name, **kwargs)

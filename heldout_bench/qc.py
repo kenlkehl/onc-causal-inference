@@ -19,7 +19,9 @@ ordering check across notes. Fact checks:
 
 Strict lab checks also flag a lab or ECOG value written in a note that has
 no fact for it, and any value of the other laboratory tests (no plan lists
-them).
+them). Contradiction checks flag a note without a finding's fact that denies a
+present comorbidity, deficit, or SES barrier, or that names an insurance tier
+other than the patient's.
 """
 
 from __future__ import annotations
@@ -30,7 +32,7 @@ from typing import Any, Iterable
 
 from heldout_bench.contexts import CONTEXTS
 from heldout_bench.scaffold import ECOG_TERMS, NoteSpec, NotePlan
-from heldout_bench.world import COMORBIDITIES, DEFICITS, LABS, SES_BINARY
+from heldout_bench.world import COMORBIDITIES, DEFICITS, INSURANCE_PATTERNS, LABS, SES_BINARY
 
 WINDOW = 60
 NUMBER = re.compile(r"(?<![\d.])(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?|\.\d+)(?![\d])")
@@ -200,14 +202,23 @@ def find_forbidden(text: str, patterns: Iterable[str]) -> list[str]:
     return hits
 
 
+def insurance_contradiction(tier: str) -> dict[str, Any]:
+    """The check a statement of any insurance tier other than ``tier`` would pass."""
+
+    patterns = [p for other, pats in INSURANCE_PATTERNS.items() if other != tier for p in pats]
+    return {"type": "pattern", "patterns": patterns}
+
+
 def contradiction_checks(plan: NotePlan) -> dict[str, dict[str, Any]]:
-    """For every finding the plan states as present, the check a denial of it would pass.
+    """For every finding the plan states, the check a contradicting statement would pass.
 
     A note that does not carry the finding's fact must not deny it (for
     example a review of systems denying weight loss for a patient whose
-    weight-loss deficit is present). Only denials are checked: unnegated
-    mentions of absent findings are mostly return precautions and counselling
-    ("report any weight loss"), not statements about the patient.
+    weight-loss deficit is present). For present binary findings only denials
+    are checked: unnegated mentions of absent findings are mostly return
+    precautions and counselling ("report any weight loss"), not statements
+    about the patient. The documented insurance tier is contradicted by a note
+    that names another tier (``INSURANCE_PATTERNS``).
     """
 
     items = {item.name: item for item in (*COMORBIDITIES, *DEFICITS, *SES_BINARY)}
@@ -215,12 +226,26 @@ def contradiction_checks(plan: NotePlan) -> dict[str, dict[str, Any]]:
     for note in plan.notes:
         for fact in note.facts:
             check = fact.check
-            if check is None or fact.kind != "causal" or check["type"] != "affirmed":
+            if check is None or fact.kind != "causal":
+                continue
+            if fact.variable == "insurance_tier" and check["type"] == "pattern":
+                out[fact.variable] = insurance_contradiction(_insurance_tier(check))
+                continue
+            if check["type"] != "affirmed":
                 continue
             item = items.get(fact.variable)
             out[fact.variable] = {"type": "negated", "terms": list(check["terms"]),
                                   "patterns": list(item.absent_patterns) if item else []}
     return out
+
+
+def _insurance_tier(check: dict[str, Any]) -> str:
+    """The tier whose patterns an insurance fact's check uses (``scaffold.insurance_fact``)."""
+
+    for tier, patterns in INSURANCE_PATTERNS.items():
+        if list(patterns) == list(check["patterns"]):
+            return tier
+    raise ValueError(f"insurance fact patterns match no tier: {check['patterns']}")
 
 
 def check_note(note: NoteSpec, text: str, patterns: Iterable[str],

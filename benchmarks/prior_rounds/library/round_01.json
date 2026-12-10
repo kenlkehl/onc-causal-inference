@@ -1,0 +1,1297 @@
+{
+ "schema": "prior_library_v1",
+ "round": 1,
+ "name": "programs_round01",
+ "grammar": {
+  "schema": "causal_grammar_v1",
+  "name": "programs_round01",
+  "description": "Round-1 training prior: simplicity-weighted grammar programs (simple / medium / complex regimes), the eight legacy families as external macros, and named small-P programs.",
+  "grammar_weight": 0.4,
+  "macros": [
+   {
+    "name": "legacy:sparse_oci",
+    "weight": 0.07,
+    "description": "Legacy family sampler sparse_oci with the run's PriorConfig."
+   },
+   {
+    "name": "legacy:reequation_calc",
+    "weight": 0.04,
+    "description": "Legacy family sampler reequation_calc with the run's PriorConfig."
+   },
+   {
+    "name": "legacy:nemotron_design",
+    "weight": 0.07,
+    "description": "Legacy family sampler nemotron_design with the run's PriorConfig."
+   },
+   {
+    "name": "legacy:tree_subgroup",
+    "weight": 0.07,
+    "description": "Legacy family sampler tree_subgroup with the run's PriorConfig."
+   },
+   {
+    "name": "legacy:causal_scm",
+    "weight": 0.06,
+    "description": "Legacy family sampler causal_scm with the run's PriorConfig."
+   },
+   {
+    "name": "legacy:interacting_clinical",
+    "weight": 0.06,
+    "description": "Legacy family sampler interacting_clinical with the run's PriorConfig."
+   },
+   {
+    "name": "legacy:universal_nonparametric",
+    "weight": 0.06,
+    "description": "Legacy family sampler universal_nonparametric with the run's PriorConfig."
+   },
+   {
+    "name": "legacy:informative_presence_ehr",
+    "weight": 0.07,
+    "description": "Legacy family sampler informative_presence_ehr with the run's PriorConfig."
+   },
+   {
+    "name": "one_confounder",
+    "weight": 0.02,
+    "description": "A single continuous confounder; homogeneous benefit.",
+    "program": {
+     "schema": "causal_program_v1",
+     "kind": "tabular",
+     "cell": "primary",
+     "columns": [
+      {
+       "name": "c1",
+       "type": "continuous_gaussian",
+       "role": "confounder"
+      }
+     ],
+     "factors": {
+      "factors": 0
+     },
+     "treatment": {
+      "op": "col",
+      "name": "c1"
+     },
+     "outcome": {
+      "op": "col",
+      "name": "c1"
+     },
+     "effect": {
+      "op": "const",
+      "value": 0.0
+     },
+     "link": "logit",
+     "targets": {
+      "treat_rate": 0.4,
+      "control_risk": 0.3,
+      "regime": "benefit",
+      "effect_size": 0.5,
+      "treat_strength": 1.0,
+      "outcome_strength": 1.0
+     },
+     "meta": {
+      "tag": "named_one_confounder",
+      "author": "prior_designer_round01",
+      "notes": "A single continuous confounder; homogeneous benefit."
+     }
+    }
+   },
+   {
+    "name": "one_confounder_one_modifier",
+    "weight": 0.02,
+    "description": "An ordinal confounder (ECOG-like) and a binary modifier; benefit larger where the modifier is present.",
+    "program": {
+     "schema": "causal_program_v1",
+     "kind": "tabular",
+     "cell": "primary",
+     "columns": [
+      {
+       "name": "c1",
+       "type": "ordinal",
+       "role": "confounder",
+       "levels": 4
+      },
+      {
+       "name": "m1",
+       "type": "binary",
+       "role": "modifier",
+       "prevalence": 0.3
+      }
+     ],
+     "factors": {
+      "factors": 0
+     },
+     "treatment": {
+      "op": "hinge_neg",
+      "q": 0.5,
+      "arg": {
+       "op": "col",
+       "name": "c1"
+      }
+     },
+     "outcome": {
+      "op": "col",
+      "name": "c1"
+     },
+     "effect": {
+      "op": "col",
+      "name": "m1"
+     },
+     "link": "logit",
+     "targets": {
+      "treat_rate": 0.45,
+      "control_risk": 0.3,
+      "regime": "benefit",
+      "effect_size": 0.5,
+      "hte_ratio": 1.0,
+      "treat_strength": 1.0,
+      "outcome_strength": 1.0
+     },
+     "meta": {
+      "tag": "named_one_confounder_one_modifier",
+      "author": "prior_designer_round01",
+      "notes": "An ordinal confounder (ECOG-like) and a binary modifier; benefit larger where the modifier is present."
+     }
+    }
+   },
+   {
+    "name": "two_confounders_two_modifiers",
+    "weight": 0.015,
+    "description": "Two confounders (continuous, binary) and two modifiers (skewed lab, binary) with a crossover effect.",
+    "program": {
+     "schema": "causal_program_v1",
+     "kind": "tabular",
+     "cell": "primary",
+     "columns": [
+      {
+       "name": "c1",
+       "type": "continuous_gaussian",
+       "role": "confounder"
+      },
+      {
+       "name": "c2",
+       "type": "binary",
+       "role": "confounder",
+       "prevalence": 0.35
+      },
+      {
+       "name": "m1",
+       "type": "continuous_lognormal",
+       "role": "modifier",
+       "sigma": 0.5
+      },
+      {
+       "name": "m2",
+       "type": "binary",
+       "role": "modifier",
+       "prevalence": 0.25
+      }
+     ],
+     "factors": {
+      "factors": 0
+     },
+     "treatment": {
+      "op": "wsum",
+      "terms": [
+       {
+        "w": 1.0,
+        "e": {
+         "op": "col",
+         "name": "c1"
+        }
+       },
+       {
+        "w": 0.5,
+        "e": {
+         "op": "col",
+         "name": "c2"
+        }
+       }
+      ]
+     },
+     "outcome": {
+      "op": "wsum",
+      "terms": [
+       {
+        "w": 0.75,
+        "e": {
+         "op": "col",
+         "name": "c1"
+        }
+       },
+       {
+        "w": 1.0,
+        "e": {
+         "op": "col",
+         "name": "c2"
+        }
+       }
+      ]
+     },
+     "effect": {
+      "op": "wsum",
+      "terms": [
+       {
+        "w": 1.0,
+        "e": {
+         "op": "col",
+         "name": "m1"
+        }
+       },
+       {
+        "w": -0.5,
+        "e": {
+         "op": "col",
+         "name": "m2"
+        }
+       }
+      ]
+     },
+     "link": "logit",
+     "targets": {
+      "treat_rate": 0.5,
+      "control_risk": 0.25,
+      "regime": "crossover",
+      "effect_size": 0.5,
+      "treat_strength": 1.0,
+      "outcome_strength": 1.0
+     },
+     "meta": {
+      "tag": "named_two_confounders_two_modifiers",
+      "author": "prior_designer_round01",
+      "notes": "Two confounders (continuous, binary) and two modifiers (skewed lab, binary) with a crossover effect."
+     }
+    }
+   },
+   {
+    "name": "three_confounders_three_modifiers",
+    "weight": 0.01,
+    "description": "Three confounders and three modifiers on the risk-difference scale with a threshold modifier.",
+    "program": {
+     "schema": "causal_program_v1",
+     "kind": "tabular",
+     "cell": "primary",
+     "columns": [
+      {
+       "name": "c1",
+       "type": "continuous_gaussian",
+       "role": "confounder"
+      },
+      {
+       "name": "c2",
+       "type": "count",
+       "role": "confounder",
+       "rate": 1.0
+      },
+      {
+       "name": "c3",
+       "type": "binary",
+       "role": "confounder",
+       "prevalence": 0.3
+      },
+      {
+       "name": "m1",
+       "type": "continuous_gaussian",
+       "role": "modifier"
+      },
+      {
+       "name": "m2",
+       "type": "binary",
+       "role": "modifier",
+       "prevalence": 0.4
+      },
+      {
+       "name": "m3",
+       "type": "ordinal",
+       "role": "modifier",
+       "levels": 3
+      }
+     ],
+     "factors": {
+      "factors": 0
+     },
+     "treatment": {
+      "op": "wsum",
+      "terms": [
+       {
+        "w": 1.0,
+        "e": {
+         "op": "col",
+         "name": "c1"
+        }
+       },
+       {
+        "w": 0.5,
+        "e": {
+         "op": "col",
+         "name": "c2"
+        }
+       },
+       {
+        "w": -0.5,
+        "e": {
+         "op": "col",
+         "name": "c3"
+        }
+       }
+      ]
+     },
+     "outcome": {
+      "op": "wsum",
+      "terms": [
+       {
+        "w": 0.5,
+        "e": {
+         "op": "col",
+         "name": "c1"
+        }
+       },
+       {
+        "w": 1.0,
+        "e": {
+         "op": "col",
+         "name": "c2"
+        }
+       },
+       {
+        "w": 0.75,
+        "e": {
+         "op": "col",
+         "name": "c3"
+        }
+       }
+      ]
+     },
+     "effect": {
+      "op": "wsum",
+      "terms": [
+       {
+        "w": 1.0,
+        "e": {
+         "op": "step",
+         "q": 0.6,
+         "arg": {
+          "op": "col",
+          "name": "m1"
+         }
+        }
+       },
+       {
+        "w": 0.5,
+        "e": {
+         "op": "col",
+         "name": "m2"
+        }
+       },
+       {
+        "w": 0.5,
+        "e": {
+         "op": "col",
+         "name": "m3"
+        }
+       }
+      ]
+     },
+     "link": "rd",
+     "targets": {
+      "treat_rate": 0.4,
+      "control_risk": 0.35,
+      "regime": "benefit",
+      "effect_size": 0.08,
+      "hte_ratio": 1.0,
+      "treat_strength": 1.0,
+      "outcome_strength": 1.0
+     },
+     "meta": {
+      "tag": "named_three_confounders_three_modifiers",
+      "author": "prior_designer_round01",
+      "notes": "Three confounders and three modifiers on the risk-difference scale with a threshold modifier."
+     }
+    }
+   },
+   {
+    "name": "single_binary_confounder",
+    "weight": 0.015,
+    "description": "A single binary confounder; homogeneous benefit.",
+    "program": {
+     "schema": "causal_program_v1",
+     "kind": "tabular",
+     "cell": "primary",
+     "columns": [
+      {
+       "name": "c1",
+       "type": "binary",
+       "role": "confounder",
+       "prevalence": 0.3
+      }
+     ],
+     "factors": {
+      "factors": 0
+     },
+     "treatment": {
+      "op": "col",
+      "name": "c1"
+     },
+     "outcome": {
+      "op": "col",
+      "name": "c1"
+     },
+     "effect": {
+      "op": "const",
+      "value": 0.0
+     },
+     "link": "logit",
+     "targets": {
+      "treat_rate": 0.35,
+      "control_risk": 0.25,
+      "regime": "benefit",
+      "effect_size": 0.3,
+      "treat_strength": 1.0,
+      "outcome_strength": 1.0
+     },
+     "meta": {
+      "tag": "named_single_binary_confounder",
+      "author": "prior_designer_round01",
+      "notes": "A single binary confounder; homogeneous benefit."
+     }
+    }
+   },
+   {
+    "name": "single_mnar_confounder",
+    "weight": 0.01,
+    "description": "A single skewed continuous confounder whose missingness depends on its own value (MNAR); treatment and outcome read both the value and the missingness indicator.",
+    "program": {
+     "schema": "causal_program_v1",
+     "kind": "tabular",
+     "cell": "primary",
+     "columns": [
+      {
+       "name": "c1",
+       "type": "continuous_lognormal",
+       "role": "confounder",
+       "sigma": 0.75,
+       "missing": {
+        "mechanism": "mnar",
+        "rate": 0.3,
+        "strength": 1.5
+       }
+      }
+     ],
+     "factors": {
+      "factors": 0
+     },
+     "treatment": {
+      "op": "wsum",
+      "terms": [
+       {
+        "w": 1.0,
+        "e": {
+         "op": "col",
+         "name": "c1"
+        }
+       },
+       {
+        "w": 1.0,
+        "e": {
+         "op": "missing",
+         "name": "c1"
+        }
+       }
+      ]
+     },
+     "outcome": {
+      "op": "wsum",
+      "terms": [
+       {
+        "w": 1.0,
+        "e": {
+         "op": "col",
+         "name": "c1"
+        }
+       },
+       {
+        "w": 0.75,
+        "e": {
+         "op": "missing",
+         "name": "c1"
+        }
+       }
+      ]
+     },
+     "effect": {
+      "op": "const",
+      "value": 0.0
+     },
+     "link": "logit",
+     "targets": {
+      "treat_rate": 0.4,
+      "control_risk": 0.3,
+      "regime": "benefit",
+      "effect_size": 0.5,
+      "treat_strength": 1.0,
+      "outcome_strength": 1.0
+     },
+     "meta": {
+      "tag": "named_single_mnar_confounder",
+      "author": "prior_designer_round01",
+      "notes": "A single skewed continuous confounder whose missingness depends on its own value (MNAR); treatment and outcome read both the value and the missingness indicator."
+     }
+    }
+   },
+   {
+    "name": "one_dual",
+    "weight": 0.01,
+    "description": "One column that confounds and modifies the effect.",
+    "program": {
+     "schema": "causal_program_v1",
+     "kind": "tabular",
+     "cell": "primary",
+     "columns": [
+      {
+       "name": "d1",
+       "type": "continuous_gaussian",
+       "role": "dual"
+      }
+     ],
+     "factors": {
+      "factors": 0
+     },
+     "treatment": {
+      "op": "col",
+      "name": "d1"
+     },
+     "outcome": {
+      "op": "col",
+      "name": "d1"
+     },
+     "effect": {
+      "op": "col",
+      "name": "d1"
+     },
+     "link": "logit",
+     "targets": {
+      "treat_rate": 0.4,
+      "control_risk": 0.3,
+      "regime": "benefit",
+      "effect_size": 0.5,
+      "hte_ratio": 0.5,
+      "treat_strength": 1.0,
+      "outcome_strength": 1.0
+     },
+     "meta": {
+      "tag": "named_one_dual",
+      "author": "prior_designer_round01",
+      "notes": "One column that confounds and modifies the effect."
+     }
+    }
+   }
+  ],
+  "base": {
+   "roles": {
+    "confounder": {
+     "a": 3.0,
+     "b": 2.5,
+     "max": 4
+    },
+    "dual": {
+     "a": 5.0,
+     "b": 1.0,
+     "max": 2
+    },
+    "modifier": {
+     "a": 3.0,
+     "b": 1.5,
+     "max": 3
+    },
+    "prognostic": {
+     "a": 3.0,
+     "b": 1.5,
+     "max": 3
+    },
+    "instrument": {
+     "a": 6.0,
+     "b": 1.0,
+     "max": 2
+    },
+    "noise": {
+     "a": 2.5,
+     "b": 2.0,
+     "max": 6
+    }
+   },
+   "types": {
+    "alpha": {
+     "continuous_gaussian": 2.0,
+     "continuous_lognormal": 1.0,
+     "continuous_t": 0.5,
+     "bimodal": 0.5,
+     "binary": 3.0,
+     "ordinal": 1.0,
+     "categorical": 0.5,
+     "count": 0.7,
+     "zero_inflated_count": 0.5
+    },
+    "params": {
+     "continuous_lognormal": {
+      "sigma": {
+       "grid": [
+        0.25,
+        0.5,
+        0.75,
+        1.0
+       ]
+      }
+     },
+     "continuous_t": {
+      "df": {
+       "grid": [
+        3,
+        5,
+        10
+       ]
+      }
+     },
+     "bimodal": {
+      "sep": {
+       "grid": [
+        1.5,
+        2.0,
+        3.0
+       ]
+      },
+      "weight": {
+       "grid": [
+        0.2,
+        0.35,
+        0.5
+       ]
+      }
+     },
+     "binary": {
+      "prevalence": {
+       "grid": [
+        0.05,
+        0.1,
+        0.15,
+        0.2,
+        0.3,
+        0.4,
+        0.5
+       ]
+      }
+     },
+     "ordinal": {
+      "levels": {
+       "grid": [
+        3,
+        4,
+        5
+       ]
+      }
+     },
+     "categorical": {
+      "levels": {
+       "grid": [
+        3,
+        4,
+        5,
+        6
+       ]
+      }
+     },
+     "count": {
+      "rate": {
+       "grid": [
+        0.5,
+        1.0,
+        2.0,
+        4.0
+       ]
+      }
+     },
+     "zero_inflated_count": {
+      "rate": {
+       "grid": [
+        0.5,
+        1.0,
+        2.0,
+        4.0
+       ]
+      },
+      "zero_frac": {
+       "grid": [
+        0.3,
+        0.5,
+        0.7
+       ]
+      }
+     }
+    },
+    "heavy_tailed_prob": 0.15
+   },
+   "factors": {
+    "rank": {
+     "a": 2.0,
+     "b": 1.0,
+     "max": 4
+    },
+    "loading_scale": {
+     "grid": [
+      0.5,
+      1.0,
+      1.5
+     ]
+    }
+   },
+   "missingness": {
+    "alpha": {
+     "none": 6.0,
+     "mcar": 1.0,
+     "mar": 1.0,
+     "mnar": 0.5
+    },
+    "rate": {
+     "grid": [
+      0.05,
+      0.1,
+      0.2,
+      0.3,
+      0.5
+     ]
+    },
+    "strength": {
+     "grid": [
+      -1.5,
+      -0.75,
+      0.75,
+      1.5
+     ]
+    }
+   },
+   "link": {
+    "logit": 0.55,
+    "cloglog": 0.15,
+    "probit": 0.1,
+    "rd": 0.2
+   },
+   "effect_regime": {
+    "benefit": 0.35,
+    "harm": 0.2,
+    "crossover": 0.2,
+    "null": 0.25
+   },
+   "targets": {
+    "treat_rate": {
+     "grid": [
+      0.15,
+      0.2,
+      0.25,
+      0.3,
+      0.35,
+      0.4,
+      0.45,
+      0.5,
+      0.55,
+      0.6,
+      0.65,
+      0.7,
+      0.75,
+      0.8,
+      0.85
+     ]
+    },
+    "control_risk": {
+     "grid": [
+      0.05,
+      0.1,
+      0.15,
+      0.2,
+      0.25,
+      0.3,
+      0.35,
+      0.4,
+      0.45,
+      0.5,
+      0.55,
+      0.6
+     ]
+    },
+    "treat_strength": {
+     "grid": [
+      0.5,
+      0.75,
+      1.0,
+      1.25,
+      1.5,
+      2.0
+     ]
+    },
+    "outcome_strength": {
+     "grid": [
+      0.5,
+      0.75,
+      1.0,
+      1.5,
+      2.0
+     ]
+    },
+    "effect_size": {
+     "grid": [
+      0.1,
+      0.2,
+      0.3,
+      0.5,
+      0.75,
+      1.0,
+      1.5
+     ]
+    },
+    "effect_size_rd": {
+     "grid": [
+      0.02,
+      0.04,
+      0.06,
+      0.08,
+      0.1,
+      0.15
+     ]
+    },
+    "hte_ratio": {
+     "grid": [
+      0.25,
+      0.5,
+      0.75,
+      1.0,
+      1.5
+     ]
+    }
+   },
+   "expressions": {
+    "max_depth": 1,
+    "leaf_alpha": {
+     "col": 8.0,
+     "missing": 0.4,
+     "const": 1.0
+    },
+    "op_alpha": {
+     "linear": 0.3,
+     "quad": 0.5,
+     "tanh": 0.4,
+     "hinge_pos": 0.6,
+     "hinge_neg": 0.6,
+     "step": 0.6,
+     "band": 0.4,
+     "saturating": 0.3,
+     "log1p": 0.2,
+     "abs": 0.3,
+     "rbf": 0.2,
+     "add": 0.5,
+     "mul": 0.5,
+     "min": 0.2,
+     "max": 0.2,
+     "ratio": 0.2,
+     "wsum": 0.8,
+     "if": 0.3
+    },
+    "leaf_prior": {
+     "a": 9.0,
+     "b": 1.0
+    },
+    "params": {
+     "hinge_pos": {
+      "q": {
+       "grid": [
+        0.05,
+        0.1,
+        0.15,
+        0.2,
+        0.25,
+        0.3,
+        0.35,
+        0.4,
+        0.45,
+        0.5,
+        0.55,
+        0.6,
+        0.65,
+        0.7,
+        0.75,
+        0.8,
+        0.85,
+        0.9,
+        0.95
+       ]
+      }
+     },
+     "hinge_neg": {
+      "q": {
+       "grid": [
+        0.05,
+        0.1,
+        0.15,
+        0.2,
+        0.25,
+        0.3,
+        0.35,
+        0.4,
+        0.45,
+        0.5,
+        0.55,
+        0.6,
+        0.65,
+        0.7,
+        0.75,
+        0.8,
+        0.85,
+        0.9,
+        0.95
+       ]
+      }
+     },
+     "step": {
+      "q": {
+       "grid": [
+        0.05,
+        0.1,
+        0.15,
+        0.2,
+        0.25,
+        0.3,
+        0.35,
+        0.4,
+        0.45,
+        0.5,
+        0.55,
+        0.6,
+        0.65,
+        0.7,
+        0.75,
+        0.8,
+        0.85,
+        0.9,
+        0.95
+       ]
+      }
+     },
+     "band": {
+      "q_lo": {
+       "grid": [
+        0.05,
+        0.1,
+        0.15,
+        0.2,
+        0.25,
+        0.3,
+        0.35,
+        0.4,
+        0.45,
+        0.5,
+        0.55,
+        0.6,
+        0.65,
+        0.7,
+        0.75,
+        0.8,
+        0.85,
+        0.9,
+        0.95
+       ]
+      },
+      "q_hi": {
+       "grid": [
+        0.05,
+        0.1,
+        0.15,
+        0.2,
+        0.25,
+        0.3,
+        0.35,
+        0.4,
+        0.45,
+        0.5,
+        0.55,
+        0.6,
+        0.65,
+        0.7,
+        0.75,
+        0.8,
+        0.85,
+        0.9,
+        0.95
+       ]
+      }
+     },
+     "saturating": {
+      "rate": {
+       "grid": [
+        0.5,
+        1.0,
+        2.0
+       ]
+      }
+     },
+     "rbf": {
+      "q": {
+       "grid": [
+        0.05,
+        0.1,
+        0.15,
+        0.2,
+        0.25,
+        0.3,
+        0.35,
+        0.4,
+        0.45,
+        0.5,
+        0.55,
+        0.6,
+        0.65,
+        0.7,
+        0.75,
+        0.8,
+        0.85,
+        0.9,
+        0.95
+       ]
+      },
+      "width": {
+       "grid": [
+        0.5,
+        1.0,
+        2.0
+       ]
+      }
+     }
+    },
+    "wsum": {
+     "min_terms": 2,
+     "extra_terms": {
+      "a": 2.0,
+      "b": 1.0,
+      "max": 3
+     },
+     "weight": {
+      "grid": [
+       -2.0,
+       -1.0,
+       -0.5,
+       -0.25,
+       0.25,
+       0.5,
+       1.0,
+       2.0
+      ]
+     }
+    },
+    "const": {
+     "grid": [
+      -2.0,
+      -1.0,
+      -0.5,
+      0.0,
+      0.5,
+      1.0,
+      2.0
+     ]
+    },
+    "cond": {
+     "alpha": {
+      "threshold": 4.0,
+      "and": 0.5,
+      "or": 0.5
+     },
+     "direction_alpha": {
+      "gt": 1.0,
+      "lt": 1.0
+     },
+     "q": {
+      "grid": [
+       0.05,
+       0.1,
+       0.15,
+       0.2,
+       0.25,
+       0.3,
+       0.35,
+       0.4,
+       0.45,
+       0.5,
+       0.55,
+       0.6,
+       0.65,
+       0.7,
+       0.75,
+       0.8,
+       0.85,
+       0.9,
+       0.95
+      ]
+     },
+     "extra_children": {
+      "a": 3.0,
+      "b": 1.0,
+      "max": 2
+     }
+    }
+   }
+  },
+  "regimes": [
+   {
+    "name": "simple",
+    "weight": 0.5,
+    "roles": {
+     "confounder": {
+      "a": 2.0,
+      "b": 3.0,
+      "max": 4
+     },
+     "dual": {
+      "a": 5.0,
+      "b": 1.0,
+      "max": 2
+     },
+     "modifier": {
+      "a": 2.0,
+      "b": 1.5,
+      "max": 3
+     },
+     "prognostic": {
+      "a": 2.0,
+      "b": 1.5,
+      "max": 3
+     },
+     "instrument": {
+      "a": 6.0,
+      "b": 1.0,
+      "max": 2
+     },
+     "noise": {
+      "a": 0.5,
+      "b": 8.0,
+      "max": 6
+     }
+    },
+    "expressions": {
+     "max_depth": 1,
+     "leaf_prior": {
+      "a": 9.0,
+      "b": 1.0
+     }
+    }
+   },
+   {
+    "name": "medium",
+    "weight": 0.3,
+    "roles": {
+     "confounder": {
+      "a": 2.0,
+      "b": 3.0,
+      "max": 10
+     },
+     "dual": {
+      "a": 3.0,
+      "b": 1.0,
+      "max": 4
+     },
+     "modifier": {
+      "a": 2.0,
+      "b": 2.0,
+      "max": 6
+     },
+     "prognostic": {
+      "a": 2.0,
+      "b": 2.0,
+      "max": 8
+     },
+     "instrument": {
+      "a": 4.0,
+      "b": 1.0,
+      "max": 3
+     },
+     "noise": {
+      "a": 1.5,
+      "b": 3.0,
+      "max": 12
+     }
+    },
+    "expressions": {
+     "max_depth": 2,
+     "leaf_prior": {
+      "a": 4.0,
+      "b": 1.5
+     }
+    }
+   },
+   {
+    "name": "complex",
+    "weight": 0.2,
+    "roles": {
+     "confounder": {
+      "a": 1.5,
+      "b": 4.0,
+      "max": 30
+     },
+     "dual": {
+      "a": 2.0,
+      "b": 2.0,
+      "max": 8
+     },
+     "modifier": {
+      "a": 1.5,
+      "b": 3.0,
+      "max": 15
+     },
+     "prognostic": {
+      "a": 1.5,
+      "b": 3.0,
+      "max": 20
+     },
+     "instrument": {
+      "a": 2.0,
+      "b": 2.0,
+      "max": 6
+     },
+     "noise": {
+      "a": 1.2,
+      "b": 6.0,
+      "max": 120
+     }
+    },
+    "missingness": {
+     "alpha": {
+      "none": 3.0,
+      "mcar": 1.5,
+      "mar": 1.5,
+      "mnar": 1.0
+     }
+    },
+    "expressions": {
+     "max_depth": 3,
+     "leaf_prior": {
+      "a": 2.5,
+      "b": 2.0
+     }
+    }
+   }
+  ]
+ },
+ "padding": {
+  "none_prob": 0.65,
+  "min_extra": 1,
+  "max_features": 3500,
+  "factor_rank": 12,
+  "grammar_type_prob": 0.5,
+  "proxy_prob": 0.25,
+  "max_proxies": 24,
+  "missing_study_prob": 0.5,
+  "missing_col_prob": 0.5,
+  "max_missing_rate": 0.6,
+  "mnar_prob": 0.3
+ },
+ "small_p": {
+  "p_le_5": 0.15,
+  "p_le_10": 0.3
+ },
+ "stream_b": {
+  "library_prob": 0.5
+ },
+ "notes": "Round-1 library. Rationale: benchmarks/prior_rounds/library/round_01.md."
+}

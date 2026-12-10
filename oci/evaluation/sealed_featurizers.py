@@ -3,7 +3,9 @@
 ``TextStreamFeaturizer`` turns a cohort's inputs into a numeric matrix without
 knowing which variables any generator uses:
 
-* TF-IDF word 1-2 grams of ``clinical_text`` reduced by truncated SVD;
+* TF-IDF word 1-2 grams of ``clinical_text`` reduced by truncated SVD (left
+  out only when no context row's text has a token, as in ``pros_only``; any
+  other vectorizer failure, such as every term pruned, is raised);
 * generic numeric tokens: for every ``<words> <number>`` pair in the notes,
   the value in the most recent note, keyed by the preceding one or two words;
   keys written for at least ``min_key_fraction`` of the context rows are kept
@@ -126,26 +128,26 @@ class TextStreamFeaturizer:
         n_q = len(texts) - n_ctx
         blocks_ctx, blocks_q = [], []
 
-        if any(t.strip() for t in texts[:n_ctx]):
-            try:
-                vectorizer = TfidfVectorizer(
-                    ngram_range=(1, 2),
-                    min_df=min(self.min_df, max(1, n_ctx // 10)),
-                    max_features=self.max_features,
-                    sublinear_tf=True,
-                )
-                tfidf_ctx = vectorizer.fit_transform(texts[:n_ctx])
-                tfidf_q = vectorizer.transform(texts[n_ctx:])
-                if tfidf_ctx.shape[1] >= 2 and n_ctx >= 2:
-                    k = max(1, min(self.svd_dim, tfidf_ctx.shape[1] - 1, n_ctx - 1))
-                    svd = TruncatedSVD(n_components=k, random_state=0)
-                    blocks_ctx.append(svd.fit_transform(tfidf_ctx))
-                    blocks_q.append(svd.transform(tfidf_q))
-                elif tfidf_ctx.shape[1] == 1:
-                    blocks_ctx.append(tfidf_ctx.toarray())
-                    blocks_q.append(tfidf_q.toarray())
-            except ValueError:
-                pass
+        vectorizer = TfidfVectorizer(
+            ngram_range=(1, 2),
+            min_df=min(self.min_df, max(1, n_ctx // 10)),
+            max_features=self.max_features,
+            sublinear_tf=True,
+        )
+        analyzer = vectorizer.build_analyzer()
+        # The TF-IDF block is left out only when no context note has a token
+        # (empty text, as in ``pros_only``); any other vectorizer failure is raised.
+        if any(analyzer(t) for t in texts[:n_ctx]):
+            tfidf_ctx = vectorizer.fit_transform(texts[:n_ctx])
+            tfidf_q = vectorizer.transform(texts[n_ctx:])
+            if tfidf_ctx.shape[1] >= 2 and n_ctx >= 2:
+                k = max(1, min(self.svd_dim, tfidf_ctx.shape[1] - 1, n_ctx - 1))
+                svd = TruncatedSVD(n_components=k, random_state=0)
+                blocks_ctx.append(svd.fit_transform(tfidf_ctx))
+                blocks_q.append(svd.transform(tfidf_q))
+            elif tfidf_ctx.shape[1] == 1:
+                blocks_ctx.append(tfidf_ctx.toarray())
+                blocks_q.append(tfidf_q.toarray())
 
         notes = patient_notes(frame)
         numbers = [note_numbers(n) for n in notes]

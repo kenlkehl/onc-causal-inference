@@ -4,9 +4,10 @@ Every foundation-model evaluation path scores predictions with this module so
 that metric definitions, reference rows, and uncertainty are identical across
 suites. A cohort is one synthetic study: a context the method learns from and
 query rows it predicts. The unit of analysis is the cohort. The bootstrap
-resamples text corpora, then data-generating draws within each corpus; the
-cohorts of one draw (its context sizes, which share query patients and true
-effects) are resampled together.
+resamples clusters (a record's ``corpus_id``: the sealed evaluator uses the
+patient world, so corpora derived from one world form one cluster), then
+data-generating draws within each cluster; the cohorts of one draw (its context
+sizes, which share query patients and true effects) are resampled together.
 
 CATE RMSE mixes two errors, ``RMSE^2 = (ATE error)^2 + centered MSE``, so the
 module reports them separately: getting the cohort's average effect right
@@ -340,8 +341,8 @@ def _bootstrap_ratios(
 ) -> np.ndarray:
     """Two-stage cluster bootstrap of ratios of sums over the cohorts drawn.
 
-    Stage 1 resamples corpora with replacement; stage 2 resamples draws with
-    replacement within each drawn corpus, keeping every cohort of a draw
+    Stage 1 resamples clusters (``corpus_id``) with replacement; stage 2
+    resamples draws with replacement within each drawn cluster, keeping every cohort of a draw
     together. ``numerators`` is ``(k, n)``; a replicate of row ``j`` is the sum
     of its numerators over the cohorts drawn divided by the sum of
     ``denominators[j]`` (the cohort count when ``denominators`` is ``None``).

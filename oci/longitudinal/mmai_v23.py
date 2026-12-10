@@ -105,7 +105,12 @@ DEFAULT_TINYONCBERT_MANIFEST = (
 )
 DEFAULT_BACKBONE_PATH = Path(__file__).resolve().parents[2] / "artifacts" / "tinyoncbert_6l_384d"
 
-CACHE_FORMAT_VERSION = 2
+#: 3 adds the per-note provenance sidecars (``sent_note_local.int16.npy``,
+#: ``note_timeline_parts.int32.npy``) that Stream-A note thinning needs.
+CACHE_FORMAT_VERSION = 3
+#: Columns of ``note_timeline_parts.int32.npy``: event-type index (-1 for other types),
+#: word count, and the ISO-date proleptic ordinal (0 when the note is undated).
+NOTE_TIMELINE_PARTS_DIM = 3
 TIMELINE_META_DIM = 16
 TIMELINE_CADENCE_META_DIM = TIMELINE_META_DIM + NOTE_CADENCE_SIZE  # 26
 V23_DGP_MODES = ("sparse_clinical", "null_hte", "epistatic_subgroup", "dense_nonlinear")
@@ -665,22 +670,42 @@ def _note_relative_days(notes: list[dict[str, Any]]) -> list[float]:
     return []
 
 
-def extract_note_timeline_features(notes: list[dict[str, Any]]) -> np.ndarray:
-    """Compute 16 safe operational chart-timeline features (zero clinical/oracle leakage)."""
-    n_notes = len(notes)
+def _note_event_type_index(note: dict[str, Any]) -> int:
+    """Index of ``note['event_type']`` in ``_EVENT_TYPES_ORDER`` (``-1`` for any other type)."""
+    et = str(note.get("event_type") or "").lower()
+    for i, ref in enumerate(_EVENT_TYPES_ORDER):
+        if et == ref:
+            return i
+    return -1
+
+
+def _note_iso_days(notes: list[dict[str, Any]]) -> list[float]:
+    """Proleptic ordinal days of the notes with an ISO ``date`` (undated notes are skipped)."""
+    days: list[float] = []
+    for n in notes:
+        d = _parse_iso_day(n.get("date"))
+        if d is not None:
+            days.append(d)
+    return days
+
+
+def _timeline_features_from_parts(
+    type_index: list[int], words: list[int], days: list[float]
+) -> np.ndarray:
+    """16 timeline features from per-note event-type indices, word counts, and dated days.
+
+    ``days`` holds one value per dated note on any common origin (the features use only
+    differences from the latest day), so ISO ordinals and days relative to the index give
+    the same result.
+    """
+    n_notes = len(type_index)
     if n_notes == 0:
         return np.zeros(TIMELINE_META_DIM, dtype=np.float32)
 
     type_counts = [0, 0, 0, 0]
-    words: list[int] = []
-    for n in notes:
-        et = str(n.get("event_type") or "").lower()
-        for i, ref in enumerate(_EVENT_TYPES_ORDER):
-            if et == ref:
-                type_counts[i] += 1
-                break
-        words.append(len(str(n.get("text") or "").split()))
-    days = _note_relative_days(notes)
+    for t in type_index:
+        if 0 <= int(t) < len(type_counts):
+            type_counts[int(t)] += 1
 
     w_arr = np.asarray(words, dtype=np.float64)
     if days:
@@ -716,11 +741,37 @@ def extract_note_timeline_features(notes: list[dict[str, Any]]) -> np.ndarray:
     return np.asarray(feats, dtype=np.float32)
 
 
-def extract_note_timeline_and_cadence_features(
-    notes: list[dict[str, Any]], numeric_mention_count: int = 0
+def extract_note_timeline_features(
+    notes: list[dict[str, Any]], *, use_day_from_index: bool = False
 ) -> np.ndarray:
-    """Compute 26-d note timeline + burstiness/cadence/dropoff features."""
-    base16 = extract_note_timeline_features(notes)
+    """Compute 16 safe operational chart-timeline features (zero clinical/oracle leakage).
+
+    Columns 9-11 (span, notes in the last 90 and 180 days) read note days. By default
+    (``use_day_from_index=False``) only ISO ``date`` fields count, so notes that carry only
+    ``day_from_index`` give zeros there. ``use_day_from_index=True`` (the
+    ``multimodal_presence_2026-12-09`` feature preset) reads ``day_from_index`` first and
+    falls back to ISO dates (see :func:`_note_relative_days`).
+    """
+    if len(notes) == 0:
+        return np.zeros(TIMELINE_META_DIM, dtype=np.float32)
+    type_index = [_note_event_type_index(n) for n in notes]
+    words = [len(str(n.get("text") or "").split()) for n in notes]
+    days = _note_relative_days(notes) if use_day_from_index else _note_iso_days(notes)
+    return _timeline_features_from_parts(type_index, words, days)
+
+
+def extract_note_timeline_and_cadence_features(
+    notes: list[dict[str, Any]],
+    numeric_mention_count: int = 0,
+    *,
+    use_day_from_index: bool = True,
+) -> np.ndarray:
+    """Compute 26-d note timeline + burstiness/cadence/dropoff features.
+
+    The 10 cadence columns always use :func:`_note_relative_days`; ``use_day_from_index``
+    applies to the 16 timeline columns (see :func:`extract_note_timeline_features`).
+    """
+    base16 = extract_note_timeline_features(notes, use_day_from_index=use_day_from_index)
     days = _note_relative_days(notes)
     cad10 = np.asarray(
         note_cadence_stats(days, numeric_mention_count=numeric_mention_count), dtype=np.float32
@@ -1316,6 +1367,8 @@ class _SplitWriter:
             self._note_bin_fh = self.note_bin_path.open("wb")
             self.note_offsets: list[int] = [0]
             self.note_days_chunks: list[np.ndarray] = []
+            self.sent_note_local_chunks: list[np.ndarray] = []
+            self.note_parts_chunks: list[np.ndarray] = []
 
             self.lex_indptr: list[int] = [0]
             self.lex_indices_chunks: list[np.ndarray] = []
@@ -1338,6 +1391,8 @@ class _SplitWriter:
         note_days: np.ndarray | None = None,
         lex_vec: np.ndarray | None = None,
         note_numeric_factors: np.ndarray | None = None,
+        sent_note_local: np.ndarray | None = None,
+        note_timeline_parts: np.ndarray | None = None,
     ) -> None:
         if embs_fp16.ndim != 2 or embs_fp16.shape[1] != self.hidden_size:
             raise ValueError(f"Expected (M, {self.hidden_size}) fp16 array, got {embs_fp16.shape}")
@@ -1375,6 +1430,27 @@ class _SplitWriter:
                 self._note_bin_fh.write(np.ascontiguousarray(nte, dtype=np.float16).tobytes())
                 self.note_days_chunks.append(np.asarray(ntd, dtype=np.float32))
             self.note_offsets.append(self.note_offsets[-1] + int(len(nte)))
+
+            # Per-note provenance: each cached sentence's local note index (-1 if unknown) and
+            # each note's timeline parts, so thinned episodes can rebuild every note channel.
+            snl = (
+                np.asarray(sent_note_local, dtype=np.int16)
+                if sent_note_local is not None
+                else np.full(len(embs_fp16), -1, dtype=np.int16)
+            )
+            if len(snl) != len(embs_fp16):
+                raise ValueError("sent_note_local must have one entry per cached sentence")
+            if len(snl) > 0:
+                self.sent_note_local_chunks.append(snl)
+            parts = (
+                np.asarray(note_timeline_parts, dtype=np.int32).reshape(-1, NOTE_TIMELINE_PARTS_DIM)
+                if note_timeline_parts is not None
+                else np.full((len(nte), NOTE_TIMELINE_PARTS_DIM), -1, dtype=np.int32)
+            )
+            if len(parts) != len(nte):
+                raise ValueError("note_timeline_parts must have one row per cached note")
+            if len(parts) > 0:
+                self.note_parts_chunks.append(parts)
 
             if lex_vec is not None:
                 lv = np.asarray(lex_vec, dtype=np.float32)
@@ -1477,6 +1553,18 @@ class _SplitWriter:
             np.save(
                 self.split_dir / "note_offsets.int64.npy",
                 np.asarray(self.note_offsets, dtype=np.int64),
+            )
+            np.save(
+                self.split_dir / "sent_note_local.int16.npy",
+                np.concatenate(self.sent_note_local_chunks, axis=0)
+                if self.sent_note_local_chunks
+                else np.empty((0,), dtype=np.int16),
+            )
+            np.save(
+                self.split_dir / "note_timeline_parts.int32.npy",
+                np.concatenate(self.note_parts_chunks, axis=0)
+                if self.note_parts_chunks
+                else np.empty((0, NOTE_TIMELINE_PARTS_DIM), dtype=np.int32),
             )
 
             np.save(
@@ -1639,6 +1727,7 @@ def prepare_v23_cache(
         per_pat_spans: list[tuple[int, int]] = []
         per_pat_sent_nidx: list[list[int]] = []
         per_pat_note_days: list[list[float]] = []
+        per_pat_note_parts: list[np.ndarray] = []
         per_pat_meta: list[tuple[str, str, np.ndarray, np.ndarray, int, np.ndarray | None, np.ndarray | None]] = []
 
         # Deduplicated numeric [MASK] templates within this flush batch
@@ -1678,6 +1767,22 @@ def prepare_v23_cache(
             per_pat_note_days.append(note_days)
 
             tl_meta = extract_note_timeline_features(pat_notes)
+            if include_v8_numeric:
+                # Same non-empty-note list (and order) as note_clauses_with_notes / note_days
+                valid_pat_notes = [n for n in pat_notes if n.get("text")]
+                per_pat_note_parts.append(
+                    np.asarray(
+                        [
+                            (
+                                _note_event_type_index(n),
+                                len(str(n.get("text") or "").split()),
+                                int(_parse_iso_day(n.get("date")) or 0),
+                            )
+                            for n in valid_pat_notes
+                        ],
+                        dtype=np.int32,
+                    ).reshape(-1, NOTE_TIMELINE_PARTS_DIM)
+                )
             age_y, sex_f = parse_demographics_from_notes(pat_notes)
             note_num_fac = parse_clinical_numeric_factors_from_notes(pat_notes)
             factors, cg_id = featurize_v23_patient(
@@ -1826,6 +1931,12 @@ def prepare_v23_cache(
                 note_days=note_days_p,
                 lex_vec=lex_v,
                 note_numeric_factors=note_num_fac,
+                sent_note_local=np.asarray(per_pat_sent_nidx[p_local], dtype=np.int16),
+                note_timeline_parts=(
+                    per_pat_note_parts[p_local]
+                    if n_notes_p > 0
+                    else np.empty((0, NOTE_TIMELINE_PARTS_DIM), dtype=np.int32)
+                ),
             )
 
         encoded_patients += len(ready_batch)
@@ -1880,6 +1991,7 @@ def prepare_v23_cache(
     manifest = {
         "format_version": CACHE_FORMAT_VERSION if include_v8_numeric else 1,
         "has_v8_numeric": bool(include_v8_numeric),
+        "has_note_provenance": bool(include_v8_numeric),
         "lexical_buckets": LEXICAL_BUCKETS if include_v8_numeric else 0,
         "notes_parquet": str(notes_parquet),
         "meta_parquet": str(meta_parquet) if meta_parquet is not None else None,
@@ -2267,6 +2379,24 @@ class MMAIv23EpisodeStore:
         else:
             self.note_embs = self.note_days = self.note_offsets = None
 
+        # Per-note provenance (cache format >= 3): needed to thin every note-derived channel
+        self.has_note_provenance_cache = bool(
+            self.has_note_stream_cache
+            and (sp_dir / "sent_note_local.int16.npy").is_file()
+            and (sp_dir / "note_timeline_parts.int32.npy").is_file()
+        )
+        if self.has_note_provenance_cache:
+            self.sent_note_local = np.load(sp_dir / "sent_note_local.int16.npy", mmap_mode="r")
+            self.note_timeline_parts = np.load(sp_dir / "note_timeline_parts.int32.npy", mmap_mode="r")
+            self.has_note_provenance_cache = bool(
+                len(self.sent_note_local) == int(self.sent_offsets[-1])
+                and self.note_timeline_parts.shape == (int(self.note_offsets[-1]), NOTE_TIMELINE_PARTS_DIM)
+                and bool((np.asarray(self.sent_note_local) >= 0).all())
+                and bool((np.asarray(self.note_timeline_parts[:, 1]) >= 0).all())
+            )
+        if not self.has_note_provenance_cache:
+            self.sent_note_local = self.note_timeline_parts = None
+
         self.has_lex_cache = (
             (sp_dir / "lex_csr_indptr.int64.npy").is_file()
             and (sp_dir / "lex_csr_indices.int16.npy").is_file()
@@ -2384,12 +2514,21 @@ class MMAIv23EpisodeStore:
         keep_probs: np.ndarray | None,
         rng: np.random.Generator,
         device: torch.device,
-    ) -> tuple[NoteNumericStreamData, np.ndarray]:
-        """Optionally thin per-patient notes in ``ns`` and compute 10-d cadence stats."""
+        *,
+        return_kept: bool = False,
+    ):
+        """Optionally thin per-patient notes in ``ns`` and compute 10-d cadence stats.
+
+        Returns ``(ns, cadence)``, or ``(ns, cadence, kept)`` with ``return_kept=True``, where
+        ``kept`` lists each patient's retained local note indices (``None`` without thinning).
+        """
         n_pats = ns.num_patients
         total_notes = int(len(ns.note_embs))
         if total_notes == 0:
-            return ns, np.zeros((n_pats, NOTE_CADENCE_SIZE), dtype=np.float32)
+            empty_cad = np.zeros((n_pats, NOTE_CADENCE_SIZE), dtype=np.float32)
+            if return_kept:
+                return ns, empty_cad, (None if keep_probs is None else [[] for _ in range(n_pats)])
+            return ns, empty_cad
 
         m_note_cpu = ns.mention_note_idx.detach().cpu().numpy() if len(ns.mention_note_idx) > 0 else np.empty(0, dtype=np.int64)
         m_counts_orig = np.bincount(m_note_cpu, minlength=total_notes) if len(m_note_cpu) > 0 else np.zeros(total_notes, dtype=np.int64)
@@ -2401,7 +2540,7 @@ class MMAIv23EpisodeStore:
                 n_m = int(m_counts_orig[cursor : cursor + n_len].sum()) if n_len > 0 else 0
                 cursor += n_len
                 cad[p_i] = note_cadence_stats([float(d) for d in d_list], numeric_mention_count=n_m)
-            return ns, cad
+            return (ns, cad, None) if return_kept else (ns, cad)
 
         # Thin notes per patient while preserving chronological order & updating mention indices
         keep_global: list[int] = []
@@ -2410,6 +2549,7 @@ class MMAIv23EpisodeStore:
         new_days: list[list[float]] = []
         new_times_flat: list[list[float]] = []
         cad = np.zeros((n_pats, NOTE_CADENCE_SIZE), dtype=np.float32)
+        kept_all: list[list[int]] = []
         cursor = 0
         for p_i, (n_len, d_list) in enumerate(zip(ns.note_lengths, ns.note_days)):
             kp = float(np.clip(keep_probs[p_i], 0.15, 1.0))
@@ -2419,6 +2559,7 @@ class MMAIv23EpisodeStore:
                 if not mask.any() and (kp > 0.25 or rng.random() < 0.85):
                     mask[-1] = True  # retain at least latest note for most patients
                 kept_local = np.flatnonzero(mask).tolist()
+            kept_all.append(kept_local)
             p_days: list[float] = []
             p_mentions = 0
             for loc in kept_local:
@@ -2435,7 +2576,8 @@ class MMAIv23EpisodeStore:
             cad[p_i] = note_cadence_stats(p_days, numeric_mention_count=p_mentions)
 
         if not keep_global:
-            return NoteNumericStreamData.empty(n_pats, int(ns.note_embs.shape[1]), device), cad
+            empty_ns = NoteNumericStreamData.empty(n_pats, int(ns.note_embs.shape[1]), device)
+            return (empty_ns, cad, kept_all) if return_kept else (empty_ns, cad)
 
         kg_t = torch.tensor(keep_global, device=ns.note_embs.device, dtype=torch.long)
         new_embs = ns.note_embs[kg_t]
@@ -2466,7 +2608,84 @@ class MMAIv23EpisodeStore:
             mention_vals=new_m_vals,
             mention_note_idx=new_m_idx,
         )
-        return thinned, cad
+        return (thinned, cad, kept_all) if return_kept else (thinned, cad)
+
+    def _thinned_timeline_rows(self, sel: np.ndarray, kept: list[list[int]]) -> np.ndarray:
+        """16 timeline features per selected patient, recomputed over the retained notes only."""
+        assert self.has_note_provenance_cache
+        rows = np.zeros((len(sel), TIMELINE_META_DIM), dtype=np.float32)
+        for i, (p_idx, kept_local) in enumerate(zip(sel, kept)):
+            if not kept_local:
+                continue
+            n0 = int(self.note_offsets[p_idx])
+            parts = np.asarray(self.note_timeline_parts[n0 : n0 + max(kept_local) + 1], dtype=np.int64)
+            parts = parts[np.asarray(kept_local, dtype=np.int64)]
+            rows[i] = _timeline_features_from_parts(
+                parts[:, 0].tolist(),
+                parts[:, 1].tolist(),
+                [float(o) for o in parts[:, 2] if o > 0],
+            )
+        return rows
+
+    def _thinned_sentence_arrays(
+        self, sel: np.ndarray, kept: list[list[int]]
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Compact ``(sent_embs, sent_offsets)`` for the selected patients' retained notes."""
+        assert self.has_note_provenance_cache
+        dim = int(self.sent_embs.shape[1])
+        chunks: list[np.ndarray] = []
+        offsets = [0]
+        for p_idx, kept_local in zip(sel, kept):
+            s0, s1 = int(self.sent_offsets[p_idx]), int(self.sent_offsets[p_idx + 1])
+            n_keep = 0
+            if s1 > s0 and kept_local:
+                loc = np.asarray(self.sent_note_local[s0:s1], dtype=np.int64)
+                mask = np.isin(loc, np.asarray(kept_local, dtype=np.int64))
+                n_keep = int(mask.sum())
+                if n_keep:
+                    chunks.append(np.asarray(self.sent_embs[s0:s1])[mask])
+            offsets.append(offsets[-1] + n_keep)
+        embs = np.concatenate(chunks, axis=0) if chunks else np.empty((0, dim), dtype=np.float16)
+        return embs, np.asarray(offsets, dtype=np.int64)
+
+    def _thinned_mention_arrays(
+        self, sel: np.ndarray, kept: list[list[int]]
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Compact ``(num_embs, num_vals, num_pos, num_offsets)`` for the retained notes.
+
+        A mention's note position is recomputed over the retained notes exactly as the cache
+        builder computes it (``rank / (n_kept - 1)``, ``1.0`` for a single note, stored fp16).
+        """
+        assert self.has_note_provenance_cache and self.has_num_cache
+        dim = int(self.num_embs.shape[1])
+        e_chunks: list[np.ndarray] = []
+        v_chunks: list[np.ndarray] = []
+        p_chunks: list[np.ndarray] = []
+        offsets = [0]
+        for p_idx, kept_local in zip(sel, kept):
+            m0, m1 = int(self.num_offsets[p_idx]), int(self.num_offsets[p_idx + 1])
+            n_len = int(self.note_offsets[p_idx + 1]) - int(self.note_offsets[p_idx])
+            n_keep = 0
+            if m1 > m0 and kept_local and n_len > 0:
+                loc = np.clip(np.asarray(self.num_note_local[m0:m1], dtype=np.int64), 0, n_len - 1)
+                rank = np.full(n_len, -1, dtype=np.int64)
+                rank[np.asarray(kept_local, dtype=np.int64)] = np.arange(len(kept_local))
+                new_rank = rank[loc]
+                mask = new_rank >= 0
+                n_keep = int(mask.sum())
+                if n_keep:
+                    n_kept = len(kept_local)
+                    pos = [float(r) / float(n_kept - 1) if n_kept > 1 else 1.0 for r in new_rank[mask]]
+                    e_chunks.append(np.asarray(self.num_embs[m0:m1])[mask])
+                    v_chunks.append(np.asarray(self.num_vals[m0:m1], dtype=np.float32)[mask])
+                    p_chunks.append(np.asarray(pos, dtype=np.float16))
+            offsets.append(offsets[-1] + n_keep)
+        return (
+            np.concatenate(e_chunks, axis=0) if e_chunks else np.empty((0, dim), dtype=np.float16),
+            np.concatenate(v_chunks, axis=0) if v_chunks else np.empty((0,), dtype=np.float32),
+            np.concatenate(p_chunks, axis=0) if p_chunks else np.empty((0,), dtype=np.float16),
+            np.asarray(offsets, dtype=np.int64),
+        )
 
     def sample_episode(
         self,
@@ -2495,9 +2714,29 @@ class MMAIv23EpisodeStore:
 
         ``unmeasured_conf_sign`` (``"same"`` or ``"independent"``) sets the signs
         of the optional unmeasured confounder; see :func:`_add_unmeasured_confounder`.
+
+        ``note_presence_prob > 0`` thins notes (MCAR or informative) in 40% of episodes and
+        requires ``include_note_cadence`` and a cache with per-note provenance (format 3).
+        A thinned episode rebuilds every note-derived channel from the retained notes: the
+        note stream, cadence, SentKM (sentences of retained notes), NumKM (mentions of
+        retained notes, positions recomputed), and the 16 timeline columns. The cache
+        stores lexical counts per patient only, so thinned episodes omit the lexical SVD and
+        TF-IDF columns rather than expose text from notes the episode treats as unrecorded.
+        With ``note_presence_prob = 0`` episodes are unchanged.
         """
         if unmeasured_conf_sign not in UNMEASURED_CONF_SIGNS:
             raise ValueError(f"unmeasured_conf_sign must be one of {UNMEASURED_CONF_SIGNS}")
+        if not 0.0 <= float(note_presence_prob) <= 1.0:
+            raise ValueError("note_presence_prob must be in [0, 1]")
+        if note_presence_prob > 0.0:
+            if not include_note_cadence:
+                raise ValueError("note_presence_prob > 0 requires include_note_cadence=True")
+            if not self.has_note_provenance_cache:
+                raise ValueError(
+                    f"note_presence_prob > 0 requires per-note provenance sidecars "
+                    f"(sent_note_local.int16.npy, note_timeline_parts.int32.npy) in "
+                    f"{self.cache_dir / self.split}; rebuild the cache with `prepare`"
+                )
         dev = torch.device(device)
         rng = np.random.default_rng(seed)
         n_tot = min(int(n_ctx + n_q), self.num_patients)
@@ -2550,6 +2789,7 @@ class MMAIv23EpisodeStore:
         # can participate cleanly as confounders, instruments, prognostic, or modifiers!).
         thin_mode = "none"
         cad_all_np: np.ndarray | None = None
+        kept_notes: list[list[int]] | None = None
         note_stream_ctx = note_stream_q = None
         if (include_note_stream or include_note_cadence) and self.has_note_stream_cache:
             ns_all = self._gather_note_stream(sel, dev)
@@ -2568,7 +2808,9 @@ class MMAIv23EpisodeStore:
                     keep_probs = (
                         1.0 / (1.0 + np.exp(-np.clip(0.6 + 0.55 * sev_proxy + 0.85 * acc_lat, -6.0, 6.0)))
                     ).astype(np.float32)
-            ns_all, cad_all_np = self._thin_note_stream_and_cadence(ns_all, keep_probs, rng, dev)
+            ns_all, cad_all_np, kept_notes = self._thin_note_stream_and_cadence(
+                ns_all, keep_probs, rng, dev, return_kept=True
+            )
             if include_note_stream:
                 note_stream_ctx = ns_all.slice_patients(0, eff_ctx)
                 note_stream_q = ns_all.slice_patients(eff_ctx, n_tot)
@@ -2576,9 +2818,9 @@ class MMAIv23EpisodeStore:
         # Optionally append observed note-cadence/burst/dropout features into F_std so
         # Stream-A's nonlinear & interacting equations exercise note-level informative presence.
         tl_all = self.timeline_meta[sel].copy()
-        if cad_all_np is not None and thin_mode != "none":
-            # Keep tl_all[0] (log1p n_notes) synced with thinned note count
-            tl_all[:, 0] = np.log1p(np.asarray(ns_all.note_lengths, dtype=np.float32))
+        if kept_notes is not None:
+            # Thinned episode: all 16 timeline columns over the retained notes only
+            tl_all = self._thinned_timeline_rows(sel, kept_notes)
         n_orig_valid = len(valid_arr)
         pres_loc_start = n_orig_valid
         if note_presence_prob > 0.0 and cad_all_np is not None and rng.random() < note_presence_prob:
@@ -2756,20 +2998,27 @@ class MMAIv23EpisodeStore:
         )
 
         # 4. Compute strictly context-only GPU SentKM + optional NumKM + optional LexSVD
-        s_ctx, s_q = project_cached_sent_km(
-            self.sent_embs, self.sent_offsets, ctx_idx, q_idx, sent_km_k, dev
-        )
+        # (thinned episodes project compact arrays holding only the retained notes' entries)
+        thin_omitted: list[str] = []
+        if kept_notes is not None:
+            sent_src, sent_off = self._thinned_sentence_arrays(sel, kept_notes)
+            sent_ctx_idx = np.arange(eff_ctx, dtype=np.int64)
+            sent_q_idx = np.arange(eff_ctx, n_tot, dtype=np.int64)
+        else:
+            sent_src, sent_off, sent_ctx_idx, sent_q_idx = self.sent_embs, self.sent_offsets, ctx_idx, q_idx
+        s_ctx, s_q = project_cached_sent_km(sent_src, sent_off, sent_ctx_idx, sent_q_idx, sent_km_k, dev)
         text_ctx_parts = [s_ctx]
         text_q_parts = [s_q]
 
         if num_km_k > 0 and self.has_num_cache:
+            if kept_notes is not None:
+                num_src = self._thinned_mention_arrays(sel, kept_notes)
+            else:
+                num_src = (self.num_embs, self.num_vals, self.num_pos, self.num_offsets)
             n_c, n_q_t = project_cached_num_km(
-                self.num_embs,
-                self.num_vals,
-                self.num_pos,
-                self.num_offsets,
-                ctx_idx,
-                q_idx,
+                *num_src,
+                sent_ctx_idx,
+                sent_q_idx,
                 num_km_k,
                 dev,
                 tau=num_km_tau,
@@ -2777,7 +3026,9 @@ class MMAIv23EpisodeStore:
             text_ctx_parts.append(n_c)
             text_q_parts.append(n_q_t)
 
-        if (lex_svd_dim > 0 or lex_tfidf_dim > 0) and self.has_lex_cache:
+        if (lex_svd_dim > 0 or lex_tfidf_dim > 0) and self.has_lex_cache and kept_notes is not None:
+            thin_omitted.append("lexical")
+        elif (lex_svd_dim > 0 or lex_tfidf_dim > 0) and self.has_lex_cache:
             c_lex = self._materialize_lex_rows(ctx_idx, dev)
             q_lex = self._materialize_lex_rows(q_idx, dev)
             if lex_svd_dim > 0:
@@ -2855,6 +3106,7 @@ class MMAIv23EpisodeStore:
                 "dgp_mode": mode,
                 "obs_mode": obs_mode,
                 "thin_mode": thin_mode,
+                "thin_omitted": thin_omitted,
                 "scale": scale_mode,
                 "n_ctx": eff_ctx,
                 "n_q": eff_q,

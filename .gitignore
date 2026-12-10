@@ -1,4 +1,8 @@
-.claude/
+.claude/*
+!.claude/skills/
+!.claude/agents/
+!.claude/hooks/
+.claude/hooks/*.local.json
 .venv/
 .mypy_cache/
 .pytest_cache/

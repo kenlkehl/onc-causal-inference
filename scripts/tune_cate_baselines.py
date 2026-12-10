@@ -26,7 +26,9 @@ matrices (resumable; one file per candidate and cohort; a cohort's causal-forest
 candidates share one nuisance fit through ``predict_forest_family``), scores the frozen
 predictions against the validation oracle, and writes ``report.json``,
 ``report.md``, and the selected settings files (``baseline_hparams_selected.json``
-for a v1 grid, ``baseline_hparams_selected_<suite>.json`` for v2).
+for a v1 grid, ``baseline_hparams_selected_<suite>.json`` for v2) with ``"status":
+"validation_tuned"``. The one-suite ``benchmarks/baseline_tuning_v1.json`` is
+archived: its methods file is gone, so ``run`` refuses it.
 ``--reuse-from`` copies the predictions of an earlier tuning run for every
 candidate whose resolved settings, featurizer entry, and cohort feature
 matrices are identical; ``--refit`` names baselines fitted afresh regardless.
@@ -81,6 +83,9 @@ DEFAULT_GRID = REPO_ROOT / "benchmarks" / "baseline_tuning_v2.json"
 GRID_SCHEMAS = ("oci_baseline_tuning_v1", "oci_baseline_tuning_v2")
 DEFAULT_INPUT_ROOT = REPO_ROOT / "artifacts" / "heldout_2026-12-09"
 METRICS = ("cate_rmse", "het_skill", "centered_rmse", "ate_abs", "spearman")
+#: ``status`` of the settings files this script selects; the sealed test tier
+#: refuses any other (``oci.evaluation.sealed.TUNED_SETTINGS_STATUS``).
+TUNED_STATUS = "validation_tuned"
 _WORKER: dict[str, Any] = {}
 
 
@@ -192,7 +197,13 @@ def _validation_specs(input_root: Path) -> tuple[HeldoutInputReader, list[Cohort
 
 
 def _featurizer_entry(grid: dict[str, Any]) -> dict[str, Any]:
-    methods = json.loads((REPO_ROOT / grid["methods_file"]).read_text(encoding="utf-8"))
+    path = REPO_ROOT / grid["methods_file"]
+    if not path.is_file():
+        raise SystemExit(
+            f"{grid['methods_file']} (the methods file of this archived one-suite oci_baseline_tuning_v1 grid) "
+            f"is no longer in the repository; tune with {DEFAULT_GRID.relative_to(REPO_ROOT)}"
+        )
+    methods = json.loads(path.read_text(encoding="utf-8"))
     for entry in methods["methods"]:
         if entry["name"] == grid["methods_entry"]:
             return dict(entry["featurizer"])
@@ -491,7 +502,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     }
     reference_records = []
     for spec in scored:
-        for ref in reference_predictions(truths[spec.cohort_id], corpus_id=spec.corpus_key, dgp_id=spec.dgp_key):
+        for ref in reference_predictions(truths[spec.cohort_id], corpus_id=spec.cluster_key, dgp_id=spec.dgp_key):
             reference_records.append(cohort_metrics(ref, truths[spec.cohort_id]))
     report["references"] = {
         name: _summary([r for r in reference_records if r["method"] == name], args.n_boot)
@@ -512,7 +523,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     data = np.load(base / "predictions" / baseline / f"c{index:02d}" / f"{_safe(spec.cohort_id)}.npz")
                     pred = CohortPrediction(
                         cohort_id=spec.cohort_id, method=f"{baseline}:{index:02d}", cate=data["cate"],
-                        corpus_id=spec.corpus_key, dgp_id=spec.dgp_key,
+                        corpus_id=spec.cluster_key, dgp_id=spec.dgp_key,
                         mu0=data.get("mu0"),
                         mu1=data.get("mu1"),
                         prop=data.get("prop"),
@@ -568,6 +579,7 @@ def _selected_spec(grid: dict[str, Any], entries: list[dict[str, Any]], grid_sha
     featurizer = grid_suites(grid)[suite]["featurizer"]["factory"]
     return {
         "schema_version": "oci_cate_baselines_v1",
+        "status": TUNED_STATUS,
         "rule": "Classical CATE baselines for foundation-model evaluations. Change only on the validation tier; "
                 "the SHA-256 of this file is recorded with every validation and sealed result. Selected by "
                 f"scripts/tune_cate_baselines.py from {grid_path} (SHA-256 {grid_sha}), suite {suite} "

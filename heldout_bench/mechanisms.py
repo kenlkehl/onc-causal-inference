@@ -33,9 +33,21 @@ COMMON = (0.25, 0.50)
 TREATMENT_COEF = (0.4, 0.9)
 OUTCOME_COEF = (0.3, 0.8)
 INTERACTION_COEF = (0.25, 0.55)
+#: Largest link-scale effect scale the effect solver may use (``|delta1|``); with modifiers in
+#: ``[0, 1]`` and effect ratios at most 1, ``|tau| <= 2 * MAX_EFFECT_SCALE``.
+MAX_EFFECT_SCALE = 6.0
 
 LOG_COLUMNS = frozenset({"creatinine", "platelets", "anc", "ldh", "bilirubin", "alt",
                          "marrow_blasts", "ki67", "tumor_size_cm", "lab_cadence_ratio"})
+#: Nonnegative count and day sources that continuous modifier forms read on the ``log1p`` scale
+#: (sources in ``LOG_COLUMNS`` use ``log``, as their terms do).
+LOG1P_MODIFIER_SOURCES = frozenset({"lab_burst_14d", "cross_modal_burst_7d", "note_burst_14d",
+                                    "note_count_180", "pro_burst_14d", "pro_count_180",
+                                    "pro_recency_days", "ed_visits_90"})
+#: Continuous modifier forms winsorize their (transformed) source, and interaction forms their
+#: product, at these corpus percentiles and map the winsorized range onto ``[0, 1]``, so a
+#: handful of patients in a heavy tail cannot dominate the ITE.
+MODIFIER_WINSOR_PERCENTILES = (5.0, 95.0)
 CORE_NUMERIC = ("age", "weight_kg", "ecog", "medication_count", "neuropathy_grade", *LABS)
 CORE_BINARY = ("male", *(c.name for c in COMORBIDITIES), *(d.name for d in DEFICITS), "polypharmacy")
 SES_CANDIDATES = ("insurance_tier", *(s.name for s in SES_BINARY))
@@ -329,6 +341,58 @@ def modifier_source(table: pd.DataFrame, context: ContextSpec, spec: dict[str, A
     return _column(table, source)
 
 
+def _modifier_transform(source: str) -> str:
+    if source in LOG_COLUMNS:
+        return "log"
+    if source in LOG1P_MODIFIER_SOURCES:
+        return "log1p"
+    return "identity"
+
+
+def _transform_source(x: np.ndarray, transform: str) -> np.ndarray:
+    with np.errstate(invalid="ignore", divide="ignore"):
+        if transform == "log":
+            return np.where(np.isfinite(x), np.log(np.maximum(x, 1e-3)), np.nan)
+        if transform == "log1p":
+            return np.where(np.isfinite(x), np.log1p(np.maximum(x, 0.0)), np.nan)
+    if transform == "identity":
+        return x
+    raise ValueError(f"unknown modifier transform {transform!r}")
+
+
+def apply_robust(x: np.ndarray, robust: dict[str, Any] | None) -> np.ndarray:
+    """Transform and winsorize a modifier source as stored on the spec (unchanged without one)."""
+
+    if not robust:
+        return x
+    tx = _transform_source(np.asarray(x, dtype=float), str(robust["transform"]))
+    lo, hi = (float(v) for v in robust["clip"])
+    return np.where(np.isfinite(tx), np.clip(tx, lo, hi), np.nan)
+
+
+def _robustify(
+    x: np.ndarray,
+    source_spec: dict[str, Any],
+    *,
+    percentiles: tuple[float, float] | None = None,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """The robust source (log/log1p for counts and ratios, winsorized) and its stored constants."""
+
+    transform = _modifier_transform(str(source_spec.get("source", "")))
+    tx = _transform_source(np.asarray(x, dtype=float), transform)
+    finite = tx[np.isfinite(tx)]
+    if finite.size == 0:
+        return tx, source_spec
+    pct = MODIFIER_WINSOR_PERCENTILES if percentiles is None else percentiles
+    lo, hi = (float(v) for v in np.percentile(finite, pct))
+    robust = {"transform": transform, "clip": [lo, hi]}
+    return apply_robust(x, robust), {**source_spec, "robust": robust}
+
+
+def _winsor_limits(raw: np.ndarray) -> list[float]:
+    return [float(v) for v in np.percentile(raw, MODIFIER_WINSOR_PERCENTILES)]
+
+
 def modifier_value(table: pd.DataFrame, context: ContextSpec, spec: dict[str, Any]) -> np.ndarray:
     form = spec["form"]
     if form == "interact":
@@ -338,10 +402,14 @@ def modifier_value(table: pd.DataFrame, context: ContextSpec, spec: dict[str, An
             raw = (g_l - float(spec["left_mean"])) * (g_r - float(spec["right_mean"]))
         else:
             raw = g_l * g_r
+        if "clip" in spec:
+            raw = np.clip(raw, *(float(v) for v in spec["clip"]))
         lo, hi = float(spec["lo"]), float(spec["hi"])
         g = (raw - lo) / (hi - lo)
         return np.where(np.isfinite(g), g, 0.0)
     x = modifier_source(table, context, spec)
+    if form in ("scaled", "quadratic", "saturating"):
+        x = apply_robust(x, spec.get("robust"))
     if form == "identity":
         return np.where(np.isfinite(x), x, 0.0)
     if form == "threshold":
@@ -358,6 +426,8 @@ def modifier_value(table: pd.DataFrame, context: ContextSpec, spec: dict[str, An
         raw = ((filled - center) / scale - knot) ** 2
         lo, hi = float(spec["lo"]), float(spec["hi"])
         g = (raw - lo) / (hi - lo)
+        if "robust" in spec:
+            g = np.clip(g, 0.0, 1.0)
         return np.where(np.isfinite(g), g, 0.0)
     if form == "saturating":
         center, scale = float(spec["center"]), float(spec["scale"])
@@ -405,19 +475,26 @@ def _threshold(x: np.ndarray, source_spec: dict[str, Any], direction: str,
 
 
 def _scaled(x: np.ndarray, source_spec: dict[str, Any], direction: str) -> dict[str, Any]:
-    finite = x[np.isfinite(x)]
+    """Linear map of the winsorized (and log-transformed) source onto ``[0, 1]``."""
+
+    rx, spec = _robustify(x, source_spec)
+    finite = rx[np.isfinite(rx)]
     if finite.size == 0:
         raise MechanismError("no finite values to scale")
-    lo, hi = (float(v) for v in np.percentile(finite, [5, 95]))
+    lo, hi = float(finite.min()), float(finite.max())
     if hi - lo < 1e-9:
+        # Nearly constant after winsorizing: keep the transformed source's full range.
+        rx, spec = _robustify(x, source_spec, percentiles=(0.0, 100.0))
+        finite = rx[np.isfinite(rx)]
         lo, hi = float(finite.min()), float(finite.max())
     if hi - lo < 1e-9:
         raise MechanismError(f"modifier source {source_spec['source']!r} is constant")
-    return {**source_spec, "form": "scaled", "direction": direction, "lo": lo, "hi": hi}
+    return {**spec, "form": "scaled", "direction": direction, "lo": lo, "hi": hi}
 
 
 def _quadratic(x: np.ndarray, source_spec: dict[str, Any], rng: np.random.Generator) -> dict[str, Any]:
-    finite = x[np.isfinite(x)]
+    rx, spec = _robustify(x, source_spec)
+    finite = rx[np.isfinite(rx)]
     if finite.size < 2 or np.unique(finite).size < 3:
         return _scaled(x, source_spec, "ascending")
     center = float(np.mean(finite))
@@ -425,30 +502,27 @@ def _quadratic(x: np.ndarray, source_spec: dict[str, Any], rng: np.random.Genera
     if scale < 1e-9:
         return _scaled(x, source_spec, "ascending")
     knot = float(rng.uniform(-0.35, 0.35))
-    raw = ((np.where(np.isfinite(x), x, center) - center) / scale - knot) ** 2
-    lo, hi = (float(v) for v in np.percentile(raw, [5, 95]))
-    if hi - lo < 1e-9:
-        lo, hi = float(raw.min()), float(raw.max())
+    raw = ((np.where(np.isfinite(rx), rx, center) - center) / scale - knot) ** 2
+    lo, hi = float(raw.min()), float(raw.max())
     if hi - lo < 1e-9:
         return _scaled(x, source_spec, "ascending")
-    return {**source_spec, "form": "quadratic", "center": center, "scale": scale, "knot": knot, "lo": lo, "hi": hi}
+    return {**spec, "form": "quadratic", "center": center, "scale": scale, "knot": knot, "lo": lo, "hi": hi}
 
 
 def _saturating(x: np.ndarray, source_spec: dict[str, Any], direction: str) -> dict[str, Any]:
-    finite = x[np.isfinite(x)]
+    rx, spec = _robustify(x, source_spec)
+    finite = rx[np.isfinite(rx)]
     if finite.size < 2:
         return _scaled(x, source_spec, direction)
     center = float(np.mean(finite))
     scale = float(np.std(finite))
     if scale < 1e-9:
         return _scaled(x, source_spec, direction)
-    raw = np.tanh(1.5 * (np.where(np.isfinite(x), x, center) - center) / scale)
-    lo, hi = (float(v) for v in np.percentile(raw, [5, 95]))
-    if hi - lo < 1e-9:
-        lo, hi = float(raw.min()), float(raw.max())
+    raw = np.tanh(1.5 * (np.where(np.isfinite(rx), rx, center) - center) / scale)
+    lo, hi = float(raw.min()), float(raw.max())
     if hi - lo < 1e-9:
         return _scaled(x, source_spec, direction)
-    return {**source_spec, "form": "saturating", "direction": direction,
+    return {**spec, "form": "saturating", "direction": direction,
             "center": center, "scale": scale, "lo": lo, "hi": hi}
 
 
@@ -475,12 +549,16 @@ def _interact_modifiers(
     g_r = modifier_value(table, context, right)
     m_l, m_r = float(np.mean(g_l)), float(np.mean(g_r))
     raw = (g_l - m_l) * (g_r - m_r) if centered else g_l * g_r
-    lo, hi = (float(v) for v in np.percentile(raw, [5, 95]))
-    if hi - lo < 1e-9:
+    # Winsorize the product and map the winsorized range onto [0, 1].
+    clip: list[float] | None = _winsor_limits(raw)
+    if clip[1] - clip[0] < 1e-9:
+        clip = None
         lo, hi = float(raw.min()), float(raw.max())
+    else:
+        lo, hi = clip
     if hi - lo < 1e-9:
         return left
-    return {
+    spec = {
         "source": f"{left.get('source', 'a')}_x_{right.get('source', 'b')}",
         "form": "interact",
         "left": left,
@@ -491,6 +569,9 @@ def _interact_modifiers(
         "lo": lo,
         "hi": hi,
     }
+    if clip is not None:
+        spec["clip"] = clip
+    return spec
 
 
 def _diverse_single_modifier(
@@ -599,7 +680,8 @@ def build_modifier(cls: str, table: pd.DataFrame, context: ContextSpec, rng: np.
         x, spec = src("stratum", feature=feature, level=level)
         return {**spec, "form": "identity", "prevalence": float(np.mean(x))}
     if cls == "E1":
-        # SES is strictly a confounder + sparsity collider; true CATE is purely clinical (or null).
+        # SES confounds T and Y0 only; tau is a purely clinical function on the link scale (SES still
+        # moves the risk-difference ITE through baseline risk).
         clin_pool = ["V1", "V3", "V4", "V5"]
         if generator in ("longitudinal", "longitudinal_no_pros") and "crcl_slope_180" in table.columns:
             clin_pool.extend(["L1", "L4"])
@@ -930,7 +1012,7 @@ def _ite_sd_at(draw: Draw, table: pd.DataFrame, regime: str, ratio: float, scale
 def _solve_effect(draw: Draw, table: pd.DataFrame, regime: str, ratio: float, target_sd: float) -> float:
     """Set ``delta0``/``delta1`` so the RD ITE has standard deviation ``target_sd``; returns it."""
 
-    grid = np.geomspace(0.01, 12.0, 60)
+    grid = np.geomspace(0.01, MAX_EFFECT_SCALE, 60)
     sds = np.array([_ite_sd_at(draw, table, regime, ratio, s) for s in grid])
     above = np.nonzero(sds >= target_sd)[0]
     if above.size == 0:
@@ -976,7 +1058,9 @@ def _forced_nuisance_columns(cls: str, generator: str, table: pd.DataFrame,
     t_force: list[str] = []
     y_force: list[str] = []
     if cls in ("E1", "E2"):
-        # Strong SES confounding + sparsity collider in both T and Y0.
+        # SES barriers confound T and Y0. A note/lab cadence column (a descendant of latent burden
+        # and the documented SES barrier score) always enters T and, in 70% of draws, Y0; otherwise
+        # it is a treatment-only cause.
         ses_opts = [c for c in ("ses_barrier_score", "insurance_tier", "transport_barrier",
                                 "financial_distress", "outside_fragmented_care") if c in table.columns]
         if ses_opts:
@@ -984,10 +1068,10 @@ def _forced_nuisance_columns(cls: str, generator: str, table: pd.DataFrame,
             picks = [ses_opts[i] for i in rng.choice(len(ses_opts), size=k_ses, replace=False)]
             t_force.extend(picks)
             y_force.extend(picks)
-        collider_opts = [c for c in ("note_count_180", "note_burst_14d", "lab_cadence_ratio")
+        cadence_opts = [c for c in ("note_count_180", "note_burst_14d", "lab_cadence_ratio")
                          if c in table.columns]
-        if collider_opts:
-            c_col = str(rng.choice(collider_opts))
+        if cadence_opts:
+            c_col = str(rng.choice(cadence_opts))
             t_force.append(c_col)
             if rng.random() < 0.7:
                 y_force.append(c_col)
@@ -1064,7 +1148,10 @@ def build_draw(
     base_conf = order[:k_t_extra]
     base_prog = order[k_t_extra : k_t_extra + k_p_extra]
     confounders = list(dict.fromkeys([*t_force, *base_conf]))
-    outcome_names = list(dict.fromkeys([*t_force, *y_force, *base_conf, *base_prog]))
+    # Forced treatment columns that are not also forced outcome columns are treatment-only
+    # causes (instrument roles) and stay out of the outcome equation.
+    y_set = set(y_force)
+    outcome_names = list(dict.fromkeys([*(c for c in t_force if c in y_set), *y_force, *base_conf, *base_prog]))
 
     beta = _signed(rng, TREATMENT_COEF, len(confounders))
     gamma = _signed(rng, OUTCOME_COEF, len(outcome_names))
