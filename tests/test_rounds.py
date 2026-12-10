@@ -223,6 +223,22 @@ def test_submission_cap_and_closed_slots(rounds):
     assert len(heldout.submissions(env, 1, "tabular")) == 1
 
 
+def test_open_slots_never_exceed_the_tabular_total(rounds):
+    """Larger-P slots close once the tabular total is reached, even below the larger-P cap."""
+
+    env = rounds.env
+    _freeze(rounds)
+    for p in (2, 3, 4):  # three small-P specs fill one slot beyond the small-P minimum of 2
+        assert _submit(env, 1, tabular_spec(p), tmp=rounds.tmp, name=f"small{p}")[0]["accepted"]
+    program, _ = heldout.load_program(env.program_path)
+    assert heldout.open_slots(env, 1, program) == {"table": 1, "tabular_large": 1, "tabular_small": 1}
+    assert _submit(env, 1, tabular_spec(7), tmp=rounds.tmp, name="large7")[0]["accepted"]
+    assert heldout.open_slots(env, 1, program) == {"table": 1, "tabular_large": 0, "tabular_small": 0}
+    with pytest.raises(RoundsError, match="no open tabular_large slots"):
+        _submit(env, 1, tabular_spec(8), tmp=rounds.tmp, name="large8")
+    assert sum(r["kind"] == "tabular" for r in state.spec_records(env, 1, "pool")) == 4
+
+
 def test_library_freeze_needs_a_clean_committed_tree_and_logs_hashes(rounds, capsys):
     rounds.git["dirty"] = True
     with pytest.raises(RoundsError, match="not clean"):

@@ -251,6 +251,14 @@ its cohort list is unchanged by program draws (`tests/test_rounds_heldout.py`). 
 stays pending; the `validation` manifest it would pin changes whenever a round adds val
 draws. The single run's deviation log records this.
 
+## Deviations
+
+- Round 1: the held-out pool holds 29 tabular specs (13 with `P <= targets.small_p_max`)
+  against `targets.tabular` = 24. The open-slot count let specs with larger P past the
+  tabular total until the count was corrected after round 1's submissions. Every spec was
+  accepted before any round-1 result existed, and the user chose to keep all 29; the pool was
+  closed with them (11 val and 18 test tabular specs).
+
 ## Ledger events
 
 `library_frozen`, `heldout_submitted`, `reserve_submitted`, `heldout_closed`,

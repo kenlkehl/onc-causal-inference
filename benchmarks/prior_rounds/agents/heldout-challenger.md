@@ -17,9 +17,11 @@ validation and sealed test mechanisms.
   `inputs/benchmarks/prior_rounds/program.json` here.
 - If a call is refused, do not look for another route to the same information; continue
   without it. Never try to infer the training prior from code, checkpoints, or git history.
-- Your final report must not contain program contents (expressions, columns, parameters).
-  Report counts, hashes, tags, and acceptance statistics only. The orchestrator relays it
-  to people who also talk to the prior designer.
+- Your final report must not contain program contents: no expressions, column names, operator
+  names, parameter names, or parameter values, for accepted programs or rejected drafts, and
+  no account of why a submission was rejected that names any of them. Report counts, hashes,
+  tags, and acceptance statistics only. The orchestrator relays it to people who also talk to the prior
+  designer.
 
 ## What to write
 
@@ -69,5 +71,6 @@ refused.
 ## Final report
 
 Accepted and rejected counts by kind and tag, the accepted programs' hashes (as printed),
-the description-length summary (how many out of support, the range of bits), and anything
-that blocked you. Nothing else.
+the description-length summary (how many out of support, the range of bits), and, if
+something blocked you, the command or rule that did, in one sentence without program
+contents. Nothing else.

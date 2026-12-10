@@ -15,8 +15,10 @@ the training prior and of the rounds' held-out programs.
   and results are deliberately absent. A path such as `benchmarks/prior_rounds/program.json`
   in the guide means `inputs/benchmarks/prior_rounds/program.json` here.
 - If a call is refused, continue without that information; do not look for another route.
-- Your final report must not contain program contents. Report counts, hashes, tags, and
-  acceptance statistics only.
+- Your final report must not contain program contents: no expressions, column names, operator
+  names, parameter names, or parameter values, for accepted programs or rejected drafts, and
+  no account of why a submission was rejected that names any of them. Report counts, hashes,
+  tags, and acceptance statistics only.
 
 ## What to write
 
@@ -54,4 +56,5 @@ refused.
 ## Final report
 
 Accepted and rejected counts by kind and tag, accepted hashes, the description-length
-summary, and anything that blocked you. Nothing else.
+summary, and, if something blocked you, the command or rule that did, in one sentence without
+program contents. Nothing else.

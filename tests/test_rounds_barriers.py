@@ -364,6 +364,18 @@ def test_designer_schedule_follows_rebuild_every_rounds():
         "warm-start", "warm-start", "from-scratch", "from-scratch"]
 
 
+def test_room_roles_keep_program_contents_out_of_the_report():
+    """The report rule covers parameter names and values, rejected drafts, and blockers."""
+
+    for role in barriers.ROOM_ROLES:
+        text = " ".join((REPO / "benchmarks" / "prior_rounds" / "agents" / f"{role}.md")
+                        .read_text(encoding="utf-8").split())
+        for phrase in ("parameter names, or parameter values", "rejected drafts",
+                       "why a submission was rejected", "in one sentence without program contents"):
+            assert phrase in text, f"{role} instructions lack {phrase!r}"
+        assert "anything that blocked you" not in text
+
+
 def test_agent_instructions_exist_and_room_roles_never_describe_the_prior():
     for role in barriers.ROLES:
         text = (REPO / "benchmarks" / "prior_rounds" / "agents" / f"{role}.md").read_text(encoding="utf-8")

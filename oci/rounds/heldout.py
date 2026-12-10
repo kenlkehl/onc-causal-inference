@@ -179,10 +179,11 @@ def open_slots(env: RoundsEnv, round_number: int | None, program: Mapping[str, A
     n_small = sum(1 for r in pool if r["kind"] == "tabular" and int(r["p"]) <= small_max)
     n_large = sum(1 for r in pool if r["kind"] == "tabular" and int(r["p"]) > small_max)
     large_cap = int(targets["tabular"]) - int(targets["tabular_small_p_min"])
+    open_tabular = max(0, int(targets["tabular"]) - n_small - n_large)
     return {
         "table": max(0, int(targets["table"]) - n_table),
-        "tabular_large": max(0, large_cap - n_large),
-        "tabular_small": max(0, int(targets["tabular"]) - n_small - n_large),
+        "tabular_large": min(max(0, large_cap - n_large), open_tabular),
+        "tabular_small": open_tabular,
     }
 
 

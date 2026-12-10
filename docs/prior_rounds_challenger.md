@@ -25,6 +25,8 @@ and functional forms. They should vary in difficulty.
   sizes in `tabular.n_ctx_grid`. Feature counts may be very small: a program with one
   confounder, or one confounder and one modifier, is valid and wanted. Each round needs at least
   `targets.tabular_small_p_min` tabular programs with at most `targets.small_p_max` columns.
+  For this count, a categorical column with k levels counts as k − 1 columns (3 levels when
+  `levels` is omitted), and latent columns do not count.
 * `kind: "table"` programs read documented columns of the benchmark's synthetic patients (the
   schema below) and test both models on rendered clinical records. They name the columns they
   read in `requires`. A round's table programs are drawn on the `validation` corpora (validation
