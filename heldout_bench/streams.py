@@ -1,20 +1,28 @@
-"""Longitudinal five-stream generator (spec section 3, longitudinal generator).
+"""Longitudinal five-stream generator (spec section 3, 2026-12-09).
 
-Static traits (demographics, comorbidities, deficits, partially documented
-history, disease features, latent factors) come from ``world.sample_world``.
-Over days -365 to 0 a daily latent state evolves: Gompertz tumor burden with
-an optional change point (and an LDH step at it), creatinine drift with acute
-kidney injury episodes, marrow (hemoglobin, platelets, neutrophils), cachexia
-(weight, albumin), and Ornstein-Uhlenbeck inflammation. Outpatient visits
-follow an inhomogeneous Poisson process that intensifies toward index; ED
-visits follow a self-exciting process; some ED visits lead to admissions.
-Labs, vitals, and PRO-CTCAE forms are observed at visits from the latent state
-plus noise, rounded to their written precision.
+Static traits (demographics, comorbidities, deficits, SES/access barriers,
+partially documented history, disease features, latent factors) come from
+``world.sample_world``. Over days -365 to 0 a daily latent state evolves:
+Gompertz tumor burden with an optional change point (and an LDH step at it),
+creatinine drift with acute kidney injury episodes, marrow (hemoglobin,
+platelets, neutrophils), cachexia (weight, albumin), and Ornstein-Uhlenbeck
+inflammation.
 
-Every mechanism input is a function of the observed streams and notes (latest
-observed values, slopes and windows over observed measurements), so primary
-cells stay identified. Notes fall on a subset of outpatient visits; every
-number in a note equals the stream value of that day.
+Observation cadence reflects both clinical severity and access barriers plus
+independent MCAR variation:
+* Outpatient visits follow an inhomogeneous Poisson process coupled to tumor
+  burden (+), SES/access barriers (-), fragmented outside care (-), and MCAR
+  scheduling variation, with occasional short monitoring bursts.
+* ED visits follow a self-exciting process; admissions emit daily inpatient
+  ``CBC_DIFF``, ``BMP``, and ``vitals`` across the hospital stay (3–7 days),
+  generating true ``delta_days = 1`` bursts and cross-modal co-bursting.
+* PRO-CTCAE completion reflects frailty (-), burden (-), fatigue (-), SES
+  barriers (-), and independent MCAR dropout, including 0-PRO patients and
+  informative recent drop-off.
+
+Every mechanism input is a function of the observed streams and notes only, so
+primary cells (including partial-stream ``longitudinal_no_pros`` and
+``pros_only`` views) stay causally identified.
 """
 
 from __future__ import annotations
@@ -42,6 +50,7 @@ from heldout_bench.scaffold import (
     binary_facts,
     feature_fact,
     fmt,
+    insurance_fact,
     medication_text,
     mnar_fact,
     numeric_check,
@@ -51,9 +60,11 @@ from heldout_bench.world import (
     COMORBIDITIES,
     DEFICITS,
     LABS,
+    SES_BINARY,
     World,
     add_derived,
     creatinine_clearance,
+    max_window_count,
     sample_world,
 )
 
@@ -77,6 +88,28 @@ ED_REASONS = (("R50.9", "fever"), ("R06.02", "shortness of breath"), ("R10.9", "
               ("D70.9", "neutropenia"), ("R11.2", "nausea and vomiting"))
 LONGITUDINAL_FEATURES = ("crcl_slope_180", "ed_visits_90", "pro_fatigue", "weight_change_180",
                          "ldh_jump_60", "platelet_nadir_180", "anc_cv_180", "days_since_discharge")
+PRESENCE_FEATURES = (
+    "lab_burst_14d",
+    "lab_cadence_ratio",
+    "pro_dropoff_60d",
+    "pro_completion_rate",
+    "has_pro_stream",
+    "cross_modal_burst_7d",
+    "note_burst_14d",
+    "note_count_180",
+)
+PRO_ONLY_FEATURES = (
+    "pro_fatigue",
+    "pro_pain_mean",
+    "pro_dyspnea_mean",
+    "pro_appetite_mean",
+    "pro_fatigue_slope",
+    "pro_dropoff_60d",
+    "pro_burst_14d",
+    "has_pro_stream",
+    "pro_count_180",
+    "pro_recency_days",
+)
 
 
 @dataclass
@@ -97,7 +130,7 @@ class PatientStreams:
             for item in event["results"]:
                 if item["component"] == component:
                     out.append((event["day_from_index"], item["value"]))
-        return out
+        return sorted(out, key=lambda pair: pair[0])
 
     def labs_on(self, day: int) -> dict[str, float]:
         values: dict[str, float] = {}
@@ -129,10 +162,6 @@ def _ou(rng: np.random.Generator, n: int, theta: float, sigma: float) -> np.ndar
     for t in range(1, DAYS.size):
         x[:, t] = x[:, t - 1] * (1 - theta) + step * noise[:, t]
     return x
-
-
-def _clip_round(values: np.ndarray, lo: float, hi: float, decimals: int) -> np.ndarray:
-    return np.round(np.clip(values, lo, hi), decimals)
 
 
 def _latent_paths(table: pd.DataFrame, context: ContextSpec, rng: np.random.Generator) -> dict[str, np.ndarray]:
@@ -192,9 +221,30 @@ def _latent_paths(table: pd.DataFrame, context: ContextSpec, rng: np.random.Gene
     }
 
 
-def _visit_days(rng: np.random.Generator) -> list[int]:
-    intensity = 6 / 365 * (1 + 4 * np.exp(DAYS / 45.0))
+def _visit_days(
+    burden: float,
+    ses_score: int,
+    outside_care: bool,
+    rng: np.random.Generator,
+) -> list[int]:
+    """Outpatient visit days coupled to burden (+), access barriers (-), and MCAR noise."""
+    mult = float(
+        np.clip(
+            np.exp(0.30 * burden - 0.24 * ses_score - 0.20 * float(outside_care) + rng.normal(0.0, 0.35)),
+            0.25,
+            3.2,
+        )
+    )
+    intensity = np.minimum(0.45, mult * (6 / 365) * (1 + 4 * np.exp(DAYS / 45.0)))
     days = [int(d) for d, u in zip(DAYS, rng.random(DAYS.size)) if u < intensity[d + 365] and d <= -1]
+    # Occasional outpatient close-monitoring burst (burden-driven or MCAR)
+    burst_p = float(np.clip(0.15 + 0.14 * max(burden, 0.0) - 0.03 * ses_score, 0.04, 0.55))
+    if rng.random() < burst_p:
+        anchor = int(rng.integers(-45, -4))
+        n_b = int(rng.integers(2, 4))
+        for off in rng.choice(np.arange(0, 12), size=n_b, replace=False):
+            d = min(-1, anchor + int(off))
+            days.append(d)
     if not any(-10 <= d <= -1 for d in days):
         days.append(-int(rng.integers(1, 11)))
     if not any(-180 <= d <= -61 for d in days):
@@ -266,7 +316,7 @@ def _lab_event(day: int, panel: str, components: tuple[str, ...], values: dict[s
 def _vitals(paths: dict[str, np.ndarray], i: int, day: int, rng: np.random.Generator,
             setting: str) -> dict[str, Any]:
     infl = _value(paths, "inflammation", i, day)
-    acute = setting == "emergency"
+    acute = setting in ("emergency", "inpatient")
     return {
         "day_from_index": int(day),
         "weight_kg": float(np.round(_value(paths, "weight", i, day) + rng.normal(0, 0.3), 1)),
@@ -311,22 +361,35 @@ def _patient_streams(paths: dict[str, np.ndarray], table: pd.DataFrame, context:
     out = PatientStreams()
     F = float(table["latent_frailty"].iat[i])
     B = float(table["latent_burden"].iat[i])
-    visits = _visit_days(rng)
+    ses_score = int(table["ses_barrier_score"].iat[i]) if "ses_barrier_score" in table.columns else 0
+    outside_care = bool(table["outside_fragmented_care"].iat[i]) if "outside_fragmented_care" in table.columns else False
+
+    visits = _visit_days(B, ses_score, outside_care, rng)
+    visit_set = set(visits)
     final = visits[-1]
-    mu = 0.5 / 365 * np.exp(0.5 * F + 0.4 * B + 0.8 * paths["burden"][i])
-    ed = [d for d in _ed_days(mu, rng) if d not in visits]
+    # Acute ED rate increases with frailty, burden, and access barriers (poor outpatient control).
+    mu = 0.55 / 365 * np.exp(0.45 * F + 0.45 * B + 0.20 * ses_score + 0.8 * paths["burden"][i])
+    ed = [d for d in _ed_days(mu, rng) if d not in visit_set]
     comorbidity_codes = [code for name, code in COMORBIDITY_ICD.items() if bool(table[name].iat[i])]
 
     events: list[tuple[int, int, str]] = [(d, 0, "outpatient") for d in visits]
     events += [(d, 1, "emergency") for d in ed]
-    admissions = []
+    inpatient_stay_days: set[int] = set()
+    discharge_days_seen: set[int] = set()
     for d in ed:
-        if d <= -12 and rng.random() < min(0.7, 0.35 + 0.1 * F):
-            discharge = d + 1 + int(rng.poisson(3))
-            if discharge <= -2 and discharge not in visits:
-                admissions.append(discharge)
+        if d <= -10 and rng.random() < min(0.75, 0.38 + 0.12 * F + 0.08 * B):
+            los = int(rng.integers(3, 8))
+            discharge = min(-2, d + los)
+            if discharge > d and discharge not in visit_set and discharge not in discharge_days_seen:
+                discharge_days_seen.add(discharge)
                 events.append((discharge, 2, "inpatient"))
+                for h_day in range(d + 1, discharge + 1):
+                    if h_day not in visit_set:
+                        inpatient_stay_days.add(h_day)
+
     first_oncology = next((d for d in visits if d >= -150), visits[0])
+    lab_vital_days_seen: set[int] = set()
+
     for day, _, setting in sorted(events):
         values = _panel_values(paths, table, i, day, rng)
         if setting == "outpatient":
@@ -340,8 +403,7 @@ def _patient_streams(paths: dict[str, np.ndarray], table: pd.DataFrame, context:
             if is_final or rng.random() < 0.6:
                 out.labs.append(_lab_event(day, LDH_PANEL, ("ldh",), values))
             out.vitals.append(_vitals(paths, i, day, rng, setting))
-            if is_final or rng.random() < 0.65:
-                out.pros.append(_pro_form(paths, table, i, day, rng))
+            lab_vital_days_seen.add(day)
             cpt = "99205" if day == first_oncology else str(rng.choice(["99214", "99215"]))
             out.encounters.append({"day_from_index": int(day), "setting": "outpatient",
                                    "icd10cm": [context.icd10, *comorbidity_codes], "cpt": [cpt]})
@@ -350,6 +412,7 @@ def _patient_streams(paths: dict[str, np.ndarray], table: pd.DataFrame, context:
             out.labs.append(_lab_event(day, "CBC_DIFF", CBC_DIFF, values))
             out.labs.append(_lab_event(day, "BMP", BMP, values))
             out.vitals.append(_vitals(paths, i, day, rng, setting))
+            lab_vital_days_seen.add(day)
             code, _ = ED_REASONS[int(rng.integers(len(ED_REASONS)))]
             out.encounters.append({"day_from_index": int(day), "setting": "emergency",
                                    "icd10cm": [code, context.icd10], "cpt": [str(rng.choice(["99284", "99285"]))]})
@@ -358,11 +421,50 @@ def _patient_streams(paths: dict[str, np.ndarray], table: pd.DataFrame, context:
             out.encounters.append({"day_from_index": int(day), "setting": "inpatient",
                                    "icd10cm": [code, context.icd10], "cpt": ["99238"]})
 
-    # Notes: the first oncology visit (consult), up to three later visits, and the final visit.
+    # Emit daily inpatient CBC_DIFF + BMP + vitals across hospital stays (true delta=1 bursts).
+    for h_day in sorted(inpatient_stay_days):
+        if h_day in lab_vital_days_seen:
+            continue
+        values = _panel_values(paths, table, i, h_day, rng)
+        out.labs.append(_lab_event(h_day, "CBC_DIFF", CBC_DIFF, values))
+        out.labs.append(_lab_event(h_day, "BMP", BMP, values))
+        out.vitals.append(_vitals(paths, i, h_day, rng, "inpatient"))
+        lab_vital_days_seen.add(h_day)
+
+    out.labs.sort(key=lambda e: e["day_from_index"])
+    out.vitals.sort(key=lambda e: e["day_from_index"])
+    out.encounters.sort(key=lambda e: e["day_from_index"])
+
+    # Informative + MCAR PRO-CTCAE completion & drop-off (including 0-PRO patients).
+    p_no_pro_info = float(expit(-2.45 + 0.55 * ses_score + 0.25 * F))
+    mcar_no_pro = rng.random() < 0.08
+    if (not mcar_no_pro) and (rng.random() >= p_no_pro_info):
+        pat_mcar = float(rng.normal(0.0, 0.70))
+        # Candidate PRO days: outpatient visits plus biweekly home portal check-ins in [-175, -1].
+        portal_days = [int(d) for d in range(-175, 0, 14) if d not in visit_set]
+        cand_days = sorted(set(visits) | set(portal_days))
+        for day in cand_days:
+            fat_d = _value(paths, "fatigue", i, day)
+            if day < -60:
+                p_comp = float(expit(0.65 - 0.22 * ses_score + pat_mcar))
+            else:
+                p_comp = float(
+                    expit(0.45 - 0.55 * F - 0.45 * B - 0.28 * ses_score - 0.60 * float(fat_d > 2.2) + pat_mcar)
+                )
+            if rng.random() < p_comp:
+                out.pros.append(_pro_form(paths, table, i, day, rng))
+        out.pros.sort(key=lambda e: e["day_from_index"])
+
+    # Notes: first oncology visit (consult), a burden/access/MCAR subset of intermediate visits, and final visit.
     later = [d for d in visits if first_oncology < d < final]
-    picks = sorted(rng.choice(later, size=min(len(later), int(rng.integers(0, 4))), replace=False).tolist()) \
-        if later else []
-    out.note_days = sorted({first_oncology, *[int(d) for d in picks], final})
+    if later:
+        keep_prob = float(np.clip(0.50 + 0.14 * B - 0.10 * ses_score + rng.normal(0.0, 0.15), 0.10, 0.92))
+        picks = [int(d) for d in later if rng.random() < keep_prob]
+        if len(picks) > 5:
+            picks = sorted(int(d) for d in rng.choice(picks, size=5, replace=False))
+    else:
+        picks = []
+    out.note_days = sorted({first_oncology, *picks, final})
     for day in out.note_days:
         out.ecog_by_day[day] = int(np.clip(np.round(_value(paths, "ecog", i, day)), 0, 4))
     return out
@@ -372,8 +474,18 @@ def _window(series: list[tuple[int, float]], lo: int, hi: int) -> list[tuple[int
     return [(d, v) for d, v in series if lo <= d <= hi]
 
 
+def _pro_item_series(pros: list[dict[str, Any]], symptom: str, attribute: str) -> list[tuple[int, float]]:
+    out = []
+    for form in pros:
+        for resp in form["responses"]:
+            if (resp["symptom"], resp["attribute"]) == (symptom, attribute):
+                out.append((int(form["day_from_index"]), float(resp["score"])))
+                break
+    return out
+
+
 def observed_features(table: pd.DataFrame, patients: list[PatientStreams]) -> pd.DataFrame:
-    """Latest observed values and the L-class features, from the observed streams only."""
+    """Latest observed clinical values, L-class features, presence/burst features, and PRO-only features."""
 
     rows = []
     for i, streams in enumerate(patients):
@@ -396,9 +508,41 @@ def observed_features(table: pd.DataFrame, patients: list[PatientStreams]) -> pd
             row["crcl_slope_180"] = 0.0
         row["ed_visits_90"] = float(sum(e["setting"] == "emergency" and e["day_from_index"] >= -90
                                         for e in streams.encounters))
-        fatigue = [r["score"] for r in streams.pros[-1]["responses"]
-                   if (r["symptom"], r["attribute"]) == ("fatigue", "severity")]
-        row["pro_fatigue"] = float(fatigue[0])
+
+        # PRO-CTCAE clinical & informative-dropout features (gracefully handling 0-PRO patients).
+        fat_s = _pro_item_series(streams.pros, "fatigue", "severity")
+        pain_s = _pro_item_series(streams.pros, "general_pain", "severity")
+        dysp_s = _pro_item_series(streams.pros, "shortness_of_breath", "severity")
+        app_s = _pro_item_series(streams.pros, "decreased_appetite", "severity")
+        if fat_s:
+            row["pro_fatigue"] = float(fat_s[-1][1])
+            row["pro_pain_mean"] = float(np.mean([v for _, v in pain_s])) if pain_s else np.nan
+            row["pro_dyspnea_mean"] = float(np.mean([v for _, v in dysp_s])) if dysp_s else np.nan
+            row["pro_appetite_mean"] = float(np.mean([v for _, v in app_s])) if app_s else np.nan
+            if len(fat_s) >= 2 and fat_s[-1][0] > fat_s[0][0]:
+                fd, fv = np.array(fat_s).T
+                row["pro_fatigue_slope"] = float(np.polyfit(fd / 30.0, fv, 1)[0])
+            else:
+                row["pro_fatigue_slope"] = 0.0
+        else:
+            row["pro_fatigue"] = np.nan
+            row["pro_pain_mean"] = np.nan
+            row["pro_dyspnea_mean"] = np.nan
+            row["pro_appetite_mean"] = np.nan
+            row["pro_fatigue_slope"] = 0.0
+
+        pro_days = sorted({int(e["day_from_index"]) for e in streams.pros})
+        pro_last_60 = sum(1 for d in pro_days if -60 <= d <= -1)
+        pro_prev_120 = sum(1 for d in pro_days if -180 <= d < -60)
+        row["pro_dropoff_60d"] = float(pro_last_60 - pro_prev_120 / 2.0)
+        row["pro_burst_14d"] = float(max_window_count(pro_days, 14.0))
+        row["pro_completion_rate"] = float(
+            min(2.0, len(pro_days) / float(max(len(streams.outpatient_days) + 4, 1)))
+        )
+        row["has_pro_stream"] = 1.0 if pro_days else 0.0
+        row["pro_count_180"] = float(sum(1 for d in pro_days if d >= -180))
+        row["pro_recency_days"] = float(-pro_days[-1]) if pro_days else 180.0
+
         recent = _window(weights, -180, -1)
         row["weight_change_180"] = 100.0 * (recent[-1][1] - recent[0][1]) / recent[0][1] if len(recent) >= 2 else 0.0
         ldh = streams.lab_series("ldh")
@@ -411,6 +555,23 @@ def observed_features(table: pd.DataFrame, patients: list[PatientStreams]) -> pd
         row["anc_cv_180"] = float(np.std(anc) / np.mean(anc)) if len(anc) >= 2 else 0.0
         inpatient = [e["day_from_index"] for e in streams.encounters if e["setting"] == "inpatient"]
         row["days_since_discharge"] = float(-max(inpatient)) if inpatient else np.nan
+
+        # Within-stream lab burstiness & cadence acceleration
+        lab_days = sorted({int(e["day_from_index"]) for e in streams.labs})
+        row["lab_burst_14d"] = float(max_window_count(lab_days, 14.0))
+        lab_30 = sum(1 for d in lab_days if -30 <= d <= -1)
+        lab_prev_150 = sum(1 for d in lab_days if -180 <= d < -30)
+        row["lab_cadence_ratio"] = float((lab_30 + 0.5) / (lab_prev_150 / 5.0 + 0.5))
+
+        # Note cadence & cross-modal co-bursting (computed over {labs, vitals, encounters, notes}
+        # so P3_cross stays 100% identical across longitudinal and longitudinal_no_pros!).
+        vit_days = sorted({int(e["day_from_index"]) for e in streams.vitals})
+        enc_days = sorted({int(e["day_from_index"]) for e in streams.encounters})
+        note_days = sorted({int(d) for d in streams.note_days})
+        row["note_burst_14d"] = float(max_window_count(note_days, 14.0))
+        row["note_count_180"] = float(sum(1 for d in note_days if d >= -180))
+        xm_days = [*lab_days, *vit_days, *enc_days, *note_days]
+        row["cross_modal_burst_7d"] = float(max_window_count(xm_days, 7.0))
         rows.append(row)
     return pd.DataFrame(rows, index=table.index)
 
@@ -458,8 +619,11 @@ def build_longitudinal_plan(world: LongitudinalWorld, i: int, patient_id: str,
     row = world.table.iloc[i]
     streams = world.patients[i]
     days = streams.note_days
-    notes = [NoteSpec(index=-1, day=int(d), note_type="consult" if k == 0 else "progress", style=_style(rng))
-             for k, d in enumerate(days)]
+    types = ["consult"] + ["progress"] * (len(days) - 1)
+    if len(days) >= 3 and rng.random() < 0.4:
+        types[int(rng.integers(1, len(days) - 1))] = "nursing"
+    notes = [NoteSpec(index=-1, day=int(d), note_type=t, style=_style(rng))
+             for d, t in zip(days, types)]
     consult, final = notes[0], notes[-1]
 
     consult.facts.append(Fact("demographics:age", "causal", "age", f"{int(row['age'])}-year-old",
@@ -505,8 +669,16 @@ def build_longitudinal_plan(world: LongitudinalWorld, i: int, patient_id: str,
                               medication_text(int(row['medication_count'])),
                               numeric_check(row["medication_count"], 0, ("medication", "medications", "meds",
                                                                           "prescription", "prescriptions"))))
+    nursing = [n for n in notes if n.note_type == "nursing"]
     for item in DEFICITS:
-        notes[int(rng.integers(len(notes)))].facts.append(binary_facts(item, bool(row[item.name]), "deficit"))
+        target = nursing[0] if nursing else notes[int(rng.integers(len(notes)))]
+        target.facts.append(binary_facts(item, bool(row[item.name]), "deficit"))
+
+    ses_target = nursing[0] if nursing else consult
+    ses_target.facts.append(insurance_fact(str(row["insurance_tier"])))
+    for item in SES_BINARY:
+        ses_target.facts.append(binary_facts(item, bool(row[item.name]), "ses"))
+
     for name in ("pack_years", "alcohol_per_week", "weight_loss_pct"):
         if bool(row[f"doc_{name}"]):
             target = consult if name != "weight_loss_pct" else final

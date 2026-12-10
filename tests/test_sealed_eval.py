@@ -171,7 +171,7 @@ def _methods_file(path: Path, methods) -> Path:
 def test_sealed_log_rejects_floats_but_allows_counts_and_hashes():
     stream = io.StringIO()
     log = sealed.SealedLog(sealed=True, stream=stream)
-    log.emit("frozen", predictions=12, digest="1e5" + "a" * 61, run_kind="run1")
+    log.emit("frozen", predictions=12, digest="1e5" + "a" * 61, run_kind="sealed_2026-12-09")
     for bad in ({"value": 0.5}, {"value": np.float32(1)}, {"text": "rmse 0.31"},
                 {"text": "1e-05"}, {"text": "nan"}):
         with pytest.raises(sealed.SealedOutputError):
@@ -371,7 +371,7 @@ def test_method_code_hash_covers_every_module_the_methods_load():
     code = ("import json, sys\n"
             "import oci.evaluation.sealed, oci.evaluation.sealed_methods, oci.evaluation.sealed_fm_methods\n"
             "import oci.evaluation.sealed_ceiling, oci.evaluation.sealed_featurizers, oci.evaluation.cate_baselines\n"
-            "import oci.longitudinal.option_b, oci.tabular_pfn.model, oci.models.causal_forest_head\n"
+            "import oci.longitudinal.multimodal_pfn, oci.tabular_pfn.model, oci.models.causal_forest_head\n"
             "print(json.dumps([getattr(m, '__file__', None) for m in list(sys.modules.values())]))\n")
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, cwd=repo)
     loaded = set()
@@ -459,52 +459,37 @@ def _sealed_run(setup, run_kind, methods, capsys):
     return paths, stream.getvalue()
 
 
-RUN1 = [("good", 0.1, "model", "fake_model", 1), ("flat", 0.0, "baseline", None, None)]
-RUN2 = [("good", 0.1, "model", None, 1), ("better", 0.1, "model", "fake_model", 2),
-        ("flat", 0.0, "baseline", None, None)]
+SEALED_METHODS = [
+    ("good", 0.1, "model", None, 2),
+    ("flat", 0.0, "baseline", None, None),
+]
 
 
 def test_test_tier_prints_hashes_only_logs_and_unseals(sealed_setup, capsys):
     setup = sealed_setup
-    with pytest.raises(sealed.SealedRunError, match="run1 must be sealed before run2"):
-        _sealed_run(setup, "run2", RUN2, capsys)
-    paths, out = _sealed_run(setup, "run1", RUN1, capsys)
-    assert "sealed tier=test run_kind=run1" in out
+    with pytest.raises(sealed.SealedRunError, match="exactly one sealed"):
+        sealed.unseal(setup["root"], setup["ledger"], sealed.SealedLog(sealed=False))
+
+    paths, out = _sealed_run(setup, "sealed_2026-12-09", SEALED_METHODS, capsys)
+    assert "sealed tier=test run_kind=sealed_2026-12-09" in out
     assert paths.results.is_file() and setup["root"] in paths.results.parents
     entries = sealed.read_ledger(setup["ledger"])
-    assert len(entries) == 1 and entries[0]["run_kind"] == "run1"
+    assert len(entries) == 1 and entries[0]["run_kind"] == "sealed_2026-12-09"
     sealed.assert_float_free(entries[0])
     assert entries[0]["sealed_results_sha256"] == hashlib.sha256(paths.results.read_bytes()).hexdigest()
     with pytest.raises(sealed.SealedRunError, match="already sealed"):
-        _sealed_run(setup, "run1", RUN1, capsys)
-    with pytest.raises(sealed.SealedRunError, match="exactly one sealed run2"):
-        sealed.unseal(setup["root"], setup["ledger"], sealed.SealedLog(sealed=False))
+        _sealed_run(setup, "sealed_2026-12-09", SEALED_METHODS, capsys)
 
-    _sealed_run(setup, "run2", RUN2, capsys)
     report = sealed.unseal(setup["root"], setup["ledger"], sealed.SealedLog(sealed=False), n_boot=50)
     text = report.read_text()
-    assert "P3:fake_model:cate_rmse" in text and "P1:run2:better" in text
-    assert "P4:run1:good" in text and "P4:run2:better" in text
-    assert "| good | yes |" in text  # re-predicted run-1 method is deterministic
-    # Run 2's re-prediction of a run-1 model is a determinism check, not a second test.
-    assert "P1:run2:good" not in text and "P4:run2:good" not in text
+    assert "P1:good" in text and "P2:good" in text and "P4:good" in text
     assert capsys.readouterr().out.strip()
     assert sealed.read_ledger(setup["ledger"])[-1]["event"] == "unseal"
 
 
-def test_unseal_refuses_mismatched_protocol_hashes(sealed_setup, capsys):
-    setup = sealed_setup
-    _sealed_run(setup, "run1", RUN1, capsys)
-    setup["prereg"].write_text("edited pre-registration\n")
-    _sealed_run(setup, "run2", RUN2, capsys)
-    with pytest.raises(sealed.SealedRunError, match="preregistration_sha256"):
-        sealed.unseal(setup["root"], setup["ledger"], sealed.SealedLog(sealed=False))
-
-
 def test_unseal_refuses_altered_results(sealed_setup, capsys):
     setup = sealed_setup
-    paths, _ = _sealed_run(setup, "run1", RUN1, capsys)
-    _sealed_run(setup, "run2", RUN2, capsys)
+    paths, _ = _sealed_run(setup, "sealed_2026-12-09", SEALED_METHODS, capsys)
     paths.results.write_bytes(paths.results.read_bytes() + b" ")
     with pytest.raises(sealed.SealedRunError, match="does not match its ledger hash"):
         sealed.unseal(setup["root"], setup["ledger"], sealed.SealedLog(sealed=False))
@@ -514,17 +499,15 @@ def test_test_tier_preflight_guards(sealed_setup, capsys, tmp_path):
     setup = sealed_setup
     setup["state"]["dirty"] = True
     with pytest.raises(sealed.SealedRunError, match="not clean"):
-        _sealed_run(setup, "run1", RUN1, capsys)
+        _sealed_run(setup, "sealed_2026-12-09", SEALED_METHODS, capsys)
     setup["state"]["dirty"] = False
-    with pytest.raises(sealed.SealedRunError, match="legacy"):
-        _sealed_run(setup, "run1", [("new", 0.1, "model", None, 2)], capsys)
     assert not sealed.read_ledger(setup["ledger"])
 
     with pytest.raises(sealed.SealedRunError, match="outside the repository"):
-        sealed.resolve_paths("test", "run1", sealed_root=sealed.REPO_ROOT / "artifacts")
+        sealed.resolve_paths("test", "sealed_2026-12-09", sealed_root=sealed.REPO_ROOT / "artifacts")
     bare = tmp_path / "bare"
     bare.mkdir()
     with pytest.raises(sealed.SealedRunError, match="SEALED"):
-        sealed.resolve_paths("test", "run1", sealed_root=bare)
+        sealed.resolve_paths("test", "sealed_2026-12-09", sealed_root=bare)
     with pytest.raises(sealed.SealedRunError, match="run kinds"):
         sealed.resolve_paths("test", "dev", sealed_root=setup["root"])

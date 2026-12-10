@@ -603,33 +603,36 @@ an independent confirmation. See
 ## Evaluate the causal foundation models
 
 `python -m oci.evaluation.sealed` scores the in-context causal foundation
-models and classical baselines (arm means, AIPW, T-, R-, and DR-learners, a
-causal forest) on exported cohorts with equal cohort weights and
-cluster-bootstrap intervals. The baselines run on a label-free text featurizer
-and, as a second suite, on the tabular PFN's own Option-A features; the primary
-comparator is the causal forest on those features. Their settings were
-selected on a quarter of the validation cohorts from a grid declared in
-advance (`scripts/tune_cate_baselines.py`). `heldout_bench/` generates those cohorts with its
-own mechanisms, contexts, and note writer (Claude Haiku 5.5 through a
-Databricks AI Gateway endpoint): a visible validation arm and two sealed test
-arms whose metrics stay hidden until both pre-registered runs are logged. The
-`ceiling` command runs the same methods on each cohort's true patient
-characteristics, either as the record documents them or with the mechanisms'
-derived features, which separates what is lost turning records into features
-from the estimator's own error.
+models (`SparseTabularCausalPFN` and `MultimodalTabularPFN`) and classical
+baselines (arm means, AIPW, T-, R-, and DR-learners, a causal forest) on
+exported cohorts with equal cohort weights and cluster-bootstrap intervals. The
+baselines run on a label-free text/stream featurizer (`TextStreamFeaturizer`)
+and, as a second suite, on `ExplicitMultimodalFeaturizer`
+(`multimodal_presence_2026-12-09`); the primary comparator is
+`causal_forest_explicit`. Their settings are tuned on the validation tier from a
+grid declared in advance (`scripts/tune_cate_baselines.py`). `heldout_bench/`
+generates those cohorts across four modality generators (`notes_only`,
+`longitudinal`, `longitudinal_no_pros`, `pros_only`) with its own mechanisms,
+contexts, SES/access collider, daily bursts, informative PRO dropout, and note
+writer (Claude Haiku 5.5 through a Databricks AI Gateway endpoint): a visible
+validation arm and two sealed test arms (`test_iid`, `test_shift`) whose metrics
+stay hidden until `sealed_2026-12-09` is logged and unsealed. The `ceiling`
+command runs the same methods on each cohort's true patient characteristics,
+either as the record documents them or with the mechanisms' derived features,
+which separates what is lost turning records into features from the estimator's
+own error.
 
 ```bash
-python -m heldout_bench.cli generate --arm validation --writer databricks --model GATEWAY_ENDPOINT_NAME
-python -m heldout_bench.cli supplement --arm validation   # supplement draws on corpora generated before them
+python -m heldout_bench.cli generate --arm validation --generator all --writer databricks --model GATEWAY_ENDPOINT_NAME
 python -m heldout_bench.cli finalize --arm validation
-python -m oci.evaluation.sealed run --tier validation --run-kind pool5000 --methods METHODS.json
+python -m oci.evaluation.sealed run --tier validation --run-kind val_2026-12-09 --methods benchmarks/sealed_methods_2026-12-09.json
 # The same methods on the documented true characteristics, compared with the run above
-python -m oci.evaluation.sealed ceiling --tier validation --methods benchmarks/sealed_ceiling_documented_methods.json \
-  --compare artifacts/heldout_eval/validation/pool5000/results.json
+python -m oci.evaluation.sealed ceiling --tier validation --methods benchmarks/sealed_ceiling_documented_2026-12-09.json \
+  --compare artifacts/heldout_eval/validation/val_2026-12-09/results.json
 ```
 
 See [Evaluating the causal foundation models](docs/pfn_evaluation.md) and the
-[held-out benchmark specification](docs/design_notes/heldout_benchmark_spec.md).
+[held-out benchmark specification (`2026-12-09`)](docs/design_notes/heldout_benchmark_spec_2026-12-09.md).
 
 ## Documentation
 
@@ -646,15 +649,15 @@ See [Evaluating the causal foundation models](docs/pfn_evaluation.md) and the
 | [Serving](docs/serving.md) | LLM endpoints, managed vLLM pools, and hardware presets |
 | [Optional extensions](docs/optional_extensions.md) | Optional Stage 2 steps and the standalone `oci run` workflows |
 | [Synthetic data](docs/synthetic_data.md) | The synthetic cohort generator, causal roles, generation-time factors, re-equation, bundled cohorts, and oracle columns |
-| [Longitudinal causal model](docs/longitudinal_model.md) | End-to-end and 3-stage frozen-head multimodal CausalPFN training across LLM-designed oncology studies using notes (with unsupervised numeric anchoring and HTR `ChunkNumberSummary`), labs, encounters, vitals, and PRO-CTCAE histories; named Stage-3 training presets (`coadapt_s1200_legacy`, `coadapt_fixed`) |
-| [Longitudinal PFN experiments](docs/longitudinal_experiments.md) | Training runs, diagnostic probes, `TinyOncBERT` distillation, Option A/B multimodal pre-training (`v6`–`v8`), 3-stage frozen-head multimodal PFN, `S0/n5000` raw-note ablations, Full-LLM benchmarks, and cross-fit adaptation results |
-| [Frozen-head multimodal PFN design note](docs/design_notes/frozen_head_multimodal_pfn.md) | Architectural design note on the 3-stage pipeline, ATE-vs-CATE error decomposition, freeze-vs-train rationale, frozen-ARD cold-start warmup, and negative raw-note ablations |
-| [Training datasets & evaluation benchmarks](docs/datasets_and_benchmarks.md) | Reference tables detailing construction of Stage 1 (`TinyOncBERT`), Stage 2 (7-family tabular prior), Stage 3 (multimodal `mmai/v23` + `nemotron_5000`), all 6 evaluation suites, and leakage/isolation guarantees |
-| [Sparse tabular CausalPFN](docs/tabular_pfn.md) | Zero-shot high-dimensional tabular causal foundation model (`oci.tabular_pfn`) for Stage-2 candidate tables up to `P = 3,500+` features, with calibrated confounder/modifier/instrument role reports, numerical settings, and training presets (`train --preset v5_fixed`) |
-| [Sparse tabular PFN experiments](docs/tabular_pfn_experiments.md) | Architectural design log, bug fixes, 7-family universal prior iterations (v1–v5), calibration ablations, and synthetic + real Stage-2 benchmarks |
+| [Longitudinal causal model](docs/longitudinal_model.md) | End-to-end and 3-stage `MultimodalTabularPFN` training across LLM-designed oncology studies using notes (with unsupervised numeric anchoring and HTR `ChunkNumberSummary`), labs, encounters, vitals, PRO-CTCAE histories, and informative-presence/burstiness modeling; named Stage-3 training presets (`MultimodalTabularPFN_2026-12-09`) |
+| [Longitudinal PFN experiments](docs/longitudinal_experiments.md) | Training runs, diagnostic probes, `TinyOncBERT` distillation, `ExplicitMultimodalFeaturizer` / `MultimodalTabularPFN` pre-training history, `S0/n5000` raw-note ablations, Full-LLM benchmarks, and cross-fit adaptation results |
+| [Multimodal PFN design note](docs/design_notes/frozen_head_multimodal_pfn.md) | Architectural design note on the 3-stage pipeline, ATE-vs-CATE error decomposition, freeze-vs-train rationale, frozen-ARD cold-start warmup, and negative raw-note ablations |
+| [Training datasets & evaluation benchmarks](docs/datasets_and_benchmarks.md) | Reference tables detailing construction of Stage 1 (`TinyOncBERT`), Stage 2 (8-family tabular prior with `informative_presence_ehr`), Stage 3 (multimodal `mmai/v23` + `nemotron_5000` across exhaustive modality subsets), evaluation suites, and leakage/isolation guarantees |
+| [Sparse tabular CausalPFN](docs/tabular_pfn.md) | Zero-shot high-dimensional tabular causal foundation model (`oci.tabular_pfn`) for Stage-2 candidate tables up to `P = 3,500+` features, with calibrated confounder/modifier/instrument role reports, numerical settings, and training presets (`train --preset SparseTabularCausalPFN_2026-12-09`) |
+| [Sparse tabular PFN experiments](docs/tabular_pfn_experiments.md) | Architectural design log, bug fixes, 7-/8-family prior iterations, calibration ablations, and synthetic + real Stage-2 benchmarks |
 | [Evaluating the causal foundation models](docs/pfn_evaluation.md) | Tiers, metrics, classical baselines, the held-out cohort generator (`heldout_bench`), and the sealed evaluator |
-| [Held-out benchmark specification](docs/design_notes/heldout_benchmark_spec.md) | Contexts, world model, mechanisms, notes, QC, splits, export, and seeds of `heldout_bench` |
-| [Sealed evaluation pre-registration](docs/design_notes/pfn_sealed_preregistration.md) | Run kinds, the pre-registered model fixes (exact leave-one-out ridges, no squared channel on binary columns, Stream-A confounder signs), retraining recipes, and the deviation log |
+| [Held-out benchmark specification (2026-12-09)](docs/design_notes/heldout_benchmark_spec_2026-12-09.md) | Contexts, world model, SES/access latent & collider, daily bursts, informative PRO dropout, nonlinear/interacting mechanisms, partial-stream generators (`longitudinal_no_pros`, `pros_only`), QC, splits, export, and seeds of `heldout_2026-12-09` |
+| [Sealed evaluation pre-registration (2026-12-09)](docs/design_notes/pfn_sealed_preregistration_2026-12-09.md) | Single-run `sealed_2026-12-09` protocol, `SparseTabularCausalPFN_2026-12-09` & `MultimodalTabularPFN_2026-12-09` recipes, primary endpoints (`P1`/`P2`/`P4`), mechanism-family & SES equity strata, and deviation log |
 | [Benchmarks](docs/benchmarks.md) | The scenario registry, seeds and the confirmatory rule, the benchmark commands, metrics, and caveats |
 | [Sample-size calculator](docs/sample_size_calculator.md) | Simulation-based sample sizes for discovering effect modifiers with a binary outcome, with Stage 2's orthogonal tests or a lasso: the dashboard, inputs, mechanism, selectors, and outputs |
 | [R-learner weighting](docs/design_notes/r_learner_weighting.md) | Design note on weighted and unweighted effect objectives |

@@ -26,7 +26,16 @@ import numpy as np
 import pandas as pd
 
 from heldout_bench.contexts import ContextSpec, FeatureSpec
-from heldout_bench.world import COMORBIDITIES, DEFICITS, LABS, BinaryItem, World
+from heldout_bench.world import (
+    COMORBIDITIES,
+    DEFICITS,
+    INSURANCE_PATTERNS,
+    INSURANCE_TEXT,
+    LABS,
+    SES_BINARY,
+    BinaryItem,
+    World,
+)
 
 NOTE_TYPES = {
     "consult": "oncology consultation (history and physical)",
@@ -171,6 +180,17 @@ def binary_facts(item: BinaryItem, present: bool, prefix: str) -> Fact:
                 {"type": "negated", "terms": list(item.terms), "patterns": list(item.absent_patterns)})
 
 
+def insurance_fact(tier: str) -> Fact:
+    """Explicitly documented insurance tier fact."""
+    return Fact(
+        "ses:insurance_tier",
+        "causal",
+        "insurance_tier",
+        f"covered by {INSURANCE_TEXT[tier]}",
+        {"type": "pattern", "patterns": list(INSURANCE_PATTERNS[tier])},
+    )
+
+
 def feature_fact(spec: FeatureSpec, value: Any) -> Fact:
     fid = f"feature:{spec.name}"
     if spec.kind == "categorical":
@@ -301,6 +321,11 @@ def build_plan(world: World, i: int, patient_id: str, rng: np.random.Generator) 
     for item in DEFICITS:
         target = nursing[0] if nursing else clinical[int(rng.integers(len(clinical)))]
         target.facts.append(binary_facts(item, bool(row[item.name]), "deficit"))
+
+    ses_target = nursing[0] if nursing else consult
+    ses_target.facts.append(insurance_fact(str(row["insurance_tier"])))
+    for item in SES_BINARY:
+        ses_target.facts.append(binary_facts(item, bool(row[item.name]), "ses"))
 
     for name in ("pack_years", "alcohol_per_week", "weight_loss_pct"):
         if bool(row[f"doc_{name}"]):

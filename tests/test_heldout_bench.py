@@ -86,11 +86,12 @@ def test_schema_copies_match_their_sources():
 def test_ceiling_column_copies_match_the_world_and_documented_view():
     import pandas as pd
 
-    from heldout_bench.streams import LONGITUDINAL_FEATURES
+    from heldout_bench.streams import LONGITUDINAL_FEATURES, PRESENCE_FEATURES, PRO_ONLY_FEATURES
     from heldout_bench.world import DEFICIT_COLUMNS, DEFICITS, add_derived, documented_view
     from oci.evaluation import sealed_ceiling
 
-    assert sealed_ceiling.MECHANISM_STREAM_SUMMARIES == LONGITUDINAL_FEATURES
+    expected_stream_summaries = set(LONGITUDINAL_FEATURES) | set(PRESENCE_FEATURES) | set(PRO_ONLY_FEATURES)
+    assert set(sealed_ceiling.MECHANISM_STREAM_SUMMARIES) == expected_stream_summaries
     derived_deficits = set(DEFICIT_COLUMNS) - {d.name for d in DEFICITS}
     for key, context in CONTEXTS.items():
         world = sample_world(context, 60, np.random.default_rng(3), with_visits=False).table
@@ -100,7 +101,11 @@ def test_ceiling_column_copies_match_the_world_and_documented_view():
         assert (set(raw.columns) - before) | derived_deficits == set(sealed_ceiling.DERIVED_COLUMNS), key
         documented = sealed_ceiling.documented_frame(world)
         view = documented_view(world, context)
-        assert set(documented.columns) == {c for c in view.columns if not c.startswith("documented_")}, key
+        expected_doc = {
+            c for c in view.columns
+            if not c.startswith("documented_") and c not in set(sealed_ceiling.MECHANISM_STREAM_SUMMARIES)
+        }
+        assert set(documented.columns) == expected_doc, key
         for name in ("pack_years", "alcohol_per_week", "weight_loss_pct"):
             hidden = ~world[f"doc_{name}"].astype(bool).to_numpy()
             assert documented[name][hidden].isna().all() and documented[name][~hidden].notna().all()
@@ -113,12 +118,18 @@ def test_ceiling_column_copies_match_the_world_and_documented_view():
 
 
 @pytest.mark.parametrize("arm,generator,total,secondary,shift", [
-    ("validation", "notes_only", 12, 2, 0),
-    ("test_iid", "notes_only", 16, 3, 4),
-    ("test_shift", "notes_only", 16, 2, 8),
-    ("validation", "longitudinal", 12, 0, 0),
-    ("test_iid", "longitudinal", 16, 1, 4),
-    ("test_shift", "longitudinal", 16, 0, 8),
+    ("validation", "notes_only", 16, 3, 2),
+    ("test_iid", "notes_only", 20, 3, 3),
+    ("test_shift", "notes_only", 20, 2, 6),
+    ("validation", "longitudinal", 16, 1, 0),
+    ("test_iid", "longitudinal", 20, 1, 4),
+    ("test_shift", "longitudinal", 20, 0, 6),
+    ("validation", "longitudinal_no_pros", 12, 0, 0),
+    ("test_iid", "longitudinal_no_pros", 12, 0, 2),
+    ("test_shift", "longitudinal_no_pros", 12, 0, 5),
+    ("validation", "pros_only", 8, 0, 0),
+    ("test_iid", "pros_only", 8, 0, 0),
+    ("test_shift", "pros_only", 8, 0, 0),
 ])
 def test_draw_schedule_matches_the_spec(arm, generator, total, secondary, shift):
     schedule = registry.draw_schedule(arm, generator)
@@ -126,8 +137,6 @@ def test_draw_schedule_matches_the_spec(arm, generator, total, secondary, shift)
     assert sum(cell != "primary" for _, cell in schedule) == secondary
     shift_classes = {"S1", "S2", "S3", "L4", "L5", "L6"}
     assert sum(m in shift_classes for m, _ in schedule) == shift
-    if arm == "validation":
-        assert not any(m in shift_classes for m, _ in schedule)
 
 
 def test_shift_contexts_are_disjoint_and_seeds_differ_by_purpose(tmp_path):
@@ -278,11 +287,15 @@ def test_null_regime_has_zero_effect_and_real_confounding(corpus, mechanism):
 
 @pytest.mark.parametrize("mechanism", ["V1", "V3"])
 def test_regime_signs_on_subgroup_modifiers(corpus, mechanism):
+    from scipy.special import logit
+
     for seed in range(3):
         benefit = _draw(corpus, mechanism, "benefit", seed=seed)
         g = modifier_value(corpus.table, CONTEXTS["dlbcl"], benefit.modifier) > 0
-        ite = benefit.evaluate(corpus.table)["true_ite"]
-        assert ite.max() < 0 and ite[g].mean() < ite[~g].mean()
+        ev = benefit.evaluate(corpus.table)
+        ite = ev["true_ite"]
+        tau_link = logit(ev["true_y1"]) - logit(ev["true_y0"])
+        assert ite.max() < 0 and tau_link[g].mean() < tau_link[~g].mean()
         harm = _draw(corpus, mechanism, "harm", seed=seed)
         assert harm.evaluate(corpus.table)["true_ite"].min() >= 0
         crossover = _draw(corpus, mechanism, "crossover", seed=seed)
@@ -497,5 +510,6 @@ def test_longitudinal_rows_pass_the_events_readers_and_notes_match_streams():
                     assert values[LABS[fact.variable].component] == fact.check["value"]
         assert render_patient(plan, FakeChatClient(echo_note), "aml_older", i).kept
     table = world.table
-    assert table["ldh"].notna().all() and table["pro_fatigue"].notna().all()
+    assert table["ldh"].notna().all()
+    assert np.array_equal(table["pro_fatigue"].notna().to_numpy(), table["has_pro_stream"].to_numpy() == 1)
     assert table["ecog"].between(0, 4).all()

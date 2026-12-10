@@ -1,7 +1,7 @@
 """End-to-end clinical note numeric extraction, [MASK]-anchored NumKM, and HTR ChunkNumberSummary bridge.
 
 Reuses the HTR numeric measurement detector and periodic magnitude encoder from
-``oci.models.htr_number_summary`` to give Option B (v8) two complementary numeric channels
+``oci.models.htr_number_summary`` to give ``MultimodalTabularPFN`` two complementary numeric channels
 over raw longitudinal clinical notes:
 
 1. **Channel A — Study-Adaptive ``[MASK]``-Anchored ``NumKM`` (Explicit Continuous Columns):**
@@ -14,8 +14,8 @@ over raw longitudinal clinical notes:
 
 2. **Channel B — ``NoteNumericStreamData`` for Trainable ``ChunkNumberSummary`` + ``EventTransformer``:**
    Packages per-note pooled ``TinyOncBERT`` embeddings, chronological timestamps, and every
-   numeric mention's ``(anchor_hidden_state, exact_value, note_index)`` so Option B's
-   ``MultimodalTemporalEncoder`` can run HTR's zero-initialized ``ChunkNumberSummary`` over
+   numeric mention's ``(anchor_hidden_state, exact_value, note_index)`` so ``MultimodalTabularPFN``'s
+   ``StructuredTemporalEncoder`` can run HTR's zero-initialized ``ChunkNumberSummary`` over
    sequential notes end-to-end on both raw cohorts and cached ``mmai/v23`` episodes.
 """
 

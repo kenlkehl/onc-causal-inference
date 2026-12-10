@@ -1,4 +1,4 @@
-"""MMAI v23 long-note pan-cancer oncology corpus integration for Option B continued pre-training.
+"""MMAI v23 long-note pan-cancer oncology corpus integration for MultimodalTabularPFN training.
 
 Provides:
   1. Exact patient-disjoint split resolution against TinyOncBERT's curated note cutoff
@@ -20,12 +20,13 @@ Provides:
      samples within-cancer (65%) or pan-cancer (35%) cohorts, computes strictly context-only
      chunked spherical k-means MaxSim (``< 50 MB`` VRAM), and re-equates diverse causal DGPs
      (sparse clinical, strictly null-HTE, pure-epistatic ``M1 x M2`` / biomarker conjunctions,
-     and dense nonlinear surfaces) in both notes-only and hybrid structured+long-note modes.
+     and dense nonlinear surfaces) with optional MCAR & informative/access-collider note
+     thinning and note-cadence/burstiness features in both notes-only and hybrid modes.
 
 CLI:
-  python -m oci.longitudinal.mmai_v23 prepare --output-dir artifacts/mmai_v23_option_b_cache
-  python -m oci.longitudinal.mmai_v23 rebuild-factors --cache-dir artifacts/mmai_v23_option_b_cache
-  python -m oci.longitudinal.mmai_v23 evaluate --cache-dir artifacts/mmai_v23_option_b_cache --split validation ...
+  python -m oci.longitudinal.mmai_v23 prepare --output-dir artifacts/mmai_v23_multimodal_cache
+  python -m oci.longitudinal.mmai_v23 rebuild-factors --cache-dir artifacts/mmai_v23_multimodal_cache
+  python -m oci.longitudinal.mmai_v23 evaluate --cache-dir artifacts/mmai_v23_multimodal_cache --split validation ...
 """
 
 from __future__ import annotations
@@ -60,7 +61,13 @@ from oci.tabular_pfn.prior import (
     _standardize_vec,
 )
 
-from .events import LEXICAL_BUCKETS, note_lexical_vector, note_sentences_balanced
+from .events import (
+    LEXICAL_BUCKETS,
+    NOTE_CADENCE_SIZE,
+    note_cadence_stats,
+    note_lexical_vector,
+    note_sentences_balanced,
+)
 from .model import _BIDIRECTIONAL_MODELS, _fit_lexical_basis
 from .note_numbers import (
     CLINICAL_NUMERIC_FACTOR_NAMES,
@@ -100,6 +107,7 @@ DEFAULT_BACKBONE_PATH = Path(__file__).resolve().parents[2] / "artifacts" / "tin
 
 CACHE_FORMAT_VERSION = 2
 TIMELINE_META_DIM = 16
+TIMELINE_CADENCE_META_DIM = TIMELINE_META_DIM + NOTE_CADENCE_SIZE  # 26
 V23_DGP_MODES = ("sparse_clinical", "null_hte", "epistatic_subgroup", "dense_nonlinear")
 
 # Canonical cancer organ-system buckets for realistic within-cancer cohort sampling
@@ -632,6 +640,31 @@ def _parse_iso_day(date_val: Any) -> float | None:
         return None
 
 
+def _note_relative_days(notes: list[dict[str, Any]]) -> list[float]:
+    """Extract note timestamps as days relative to index (<=0), supporting ``day_from_index`` or ISO ``date``."""
+    rel_days: list[float] = []
+    iso_days: list[float] = []
+    for n in notes:
+        raw_rel = n.get("day_from_index")
+        if raw_rel is not None:
+            try:
+                d = float(raw_rel)
+                if math.isfinite(d):
+                    rel_days.append(d)
+                    continue
+            except (TypeError, ValueError):
+                pass
+        d_iso = _parse_iso_day(n.get("date"))
+        if d_iso is not None:
+            iso_days.append(d_iso)
+    if rel_days:
+        return sorted(rel_days)
+    if iso_days:
+        max_d = max(iso_days)
+        return sorted(d - max_d for d in iso_days)
+    return []
+
+
 def extract_note_timeline_features(notes: list[dict[str, Any]]) -> np.ndarray:
     """Compute 16 safe operational chart-timeline features (zero clinical/oracle leakage)."""
     n_notes = len(notes)
@@ -640,7 +673,6 @@ def extract_note_timeline_features(notes: list[dict[str, Any]]) -> np.ndarray:
 
     type_counts = [0, 0, 0, 0]
     words: list[int] = []
-    days: list[float] = []
     for n in notes:
         et = str(n.get("event_type") or "").lower()
         for i, ref in enumerate(_EVENT_TYPES_ORDER):
@@ -648,9 +680,7 @@ def extract_note_timeline_features(notes: list[dict[str, Any]]) -> np.ndarray:
                 type_counts[i] += 1
                 break
         words.append(len(str(n.get("text") or "").split()))
-        d = _parse_iso_day(n.get("date"))
-        if d is not None:
-            days.append(d)
+    days = _note_relative_days(notes)
 
     w_arr = np.asarray(words, dtype=np.float64)
     if days:
@@ -684,6 +714,18 @@ def extract_note_timeline_features(notes: list[dict[str, Any]]) -> np.ndarray:
         math.log1p(float(w_arr.sum())),
     ]
     return np.asarray(feats, dtype=np.float32)
+
+
+def extract_note_timeline_and_cadence_features(
+    notes: list[dict[str, Any]], numeric_mention_count: int = 0
+) -> np.ndarray:
+    """Compute 26-d note timeline + burstiness/cadence/dropoff features."""
+    base16 = extract_note_timeline_features(notes)
+    days = _note_relative_days(notes)
+    cad10 = np.asarray(
+        note_cadence_stats(days, numeric_mention_count=numeric_mention_count), dtype=np.float32
+    )
+    return np.concatenate([base16, cad10], axis=0)
 
 
 def fit_v23_factor_vocab(
@@ -2336,6 +2378,96 @@ class MMAIv23EpisodeStore:
             mention_note_idx=m_gn_t,
         )
 
+    def _thin_note_stream_and_cadence(
+        self,
+        ns: NoteNumericStreamData,
+        keep_probs: np.ndarray | None,
+        rng: np.random.Generator,
+        device: torch.device,
+    ) -> tuple[NoteNumericStreamData, np.ndarray]:
+        """Optionally thin per-patient notes in ``ns`` and compute 10-d cadence stats."""
+        n_pats = ns.num_patients
+        total_notes = int(len(ns.note_embs))
+        if total_notes == 0:
+            return ns, np.zeros((n_pats, NOTE_CADENCE_SIZE), dtype=np.float32)
+
+        m_note_cpu = ns.mention_note_idx.detach().cpu().numpy() if len(ns.mention_note_idx) > 0 else np.empty(0, dtype=np.int64)
+        m_counts_orig = np.bincount(m_note_cpu, minlength=total_notes) if len(m_note_cpu) > 0 else np.zeros(total_notes, dtype=np.int64)
+
+        if keep_probs is None:
+            cad = np.zeros((n_pats, NOTE_CADENCE_SIZE), dtype=np.float32)
+            cursor = 0
+            for p_i, (n_len, d_list) in enumerate(zip(ns.note_lengths, ns.note_days)):
+                n_m = int(m_counts_orig[cursor : cursor + n_len].sum()) if n_len > 0 else 0
+                cursor += n_len
+                cad[p_i] = note_cadence_stats([float(d) for d in d_list], numeric_mention_count=n_m)
+            return ns, cad
+
+        # Thin notes per patient while preserving chronological order & updating mention indices
+        keep_global: list[int] = []
+        old_to_new = np.full(total_notes, -1, dtype=np.int64)
+        new_lengths: list[int] = []
+        new_days: list[list[float]] = []
+        new_times_flat: list[list[float]] = []
+        cad = np.zeros((n_pats, NOTE_CADENCE_SIZE), dtype=np.float32)
+        cursor = 0
+        for p_i, (n_len, d_list) in enumerate(zip(ns.note_lengths, ns.note_days)):
+            kp = float(np.clip(keep_probs[p_i], 0.15, 1.0))
+            kept_local: list[int] = []
+            if n_len > 0:
+                mask = rng.random(n_len) < kp
+                if not mask.any() and (kp > 0.25 or rng.random() < 0.85):
+                    mask[-1] = True  # retain at least latest note for most patients
+                kept_local = np.flatnonzero(mask).tolist()
+            p_days: list[float] = []
+            p_mentions = 0
+            for loc in kept_local:
+                g_old = cursor + loc
+                old_to_new[g_old] = len(keep_global)
+                keep_global.append(g_old)
+                p_days.append(float(d_list[loc]))
+                p_mentions += int(m_counts_orig[g_old])
+            cursor += n_len
+            new_lengths.append(len(p_days))
+            new_days.append(p_days)
+            if p_days:
+                new_times_flat.extend(days_to_event_times(p_days))
+            cad[p_i] = note_cadence_stats(p_days, numeric_mention_count=p_mentions)
+
+        if not keep_global:
+            return NoteNumericStreamData.empty(n_pats, int(ns.note_embs.shape[1]), device), cad
+
+        kg_t = torch.tensor(keep_global, device=ns.note_embs.device, dtype=torch.long)
+        new_embs = ns.note_embs[kg_t]
+        new_times = torch.tensor(new_times_flat, device=device, dtype=torch.float32)
+        if len(m_note_cpu) > 0:
+            mapped = old_to_new[m_note_cpu]
+            valid_m = mapped >= 0
+            if valid_m.any():
+                vm_t = torch.from_numpy(np.flatnonzero(valid_m)).to(device=ns.mention_ctx.device, dtype=torch.long)
+                new_m_ctx = ns.mention_ctx[vm_t]
+                new_m_vals = ns.mention_vals[vm_t]
+                new_m_idx = torch.from_numpy(mapped[valid_m]).to(device=device, dtype=torch.long)
+            else:
+                new_m_ctx = ns.mention_ctx.new_empty((0, ns.mention_ctx.shape[1]))
+                new_m_vals = ns.mention_vals.new_empty((0,))
+                new_m_idx = torch.empty((0,), device=device, dtype=torch.long)
+        else:
+            new_m_ctx = ns.mention_ctx
+            new_m_vals = ns.mention_vals
+            new_m_idx = ns.mention_note_idx
+
+        thinned = NoteNumericStreamData(
+            note_embs=new_embs,
+            note_times=new_times,
+            note_days=new_days,
+            note_lengths=new_lengths,
+            mention_ctx=new_m_ctx,
+            mention_vals=new_m_vals,
+            mention_note_idx=new_m_idx,
+        )
+        return thinned, cad
+
     def sample_episode(
         self,
         seed: int,
@@ -2350,6 +2482,8 @@ class MMAIv23EpisodeStore:
         lex_tfidf_dim: int = 0,
         lex_tfidf_max_corr: float = 0.60,
         include_note_stream: bool = False,
+        include_note_cadence: bool = False,
+        note_presence_prob: float = 0.0,
         within_cancer_prob: float = 0.65,
         notes_only_prob: float = 0.55,
         numeric_factor_boost: float = 0.0,
@@ -2410,9 +2544,60 @@ class MMAIv23EpisodeStore:
             col_std[None, valid_arr], 1e-5
         )
         valid_bin = self.factor_is_binary[valid_arr]
-        n_avail = len(valid_arr)
 
-        # 3. Choose causal DGP regime & draw active real clinical factors
+        # Optional note-stream gathering + MCAR or informative/access-collider note thinning
+        # + 10-d cadence features (computed strictly before DGP equation draws so thinned cadence
+        # can participate cleanly as confounders, instruments, prognostic, or modifiers!).
+        thin_mode = "none"
+        cad_all_np: np.ndarray | None = None
+        note_stream_ctx = note_stream_q = None
+        if (include_note_stream or include_note_cadence) and self.has_note_stream_cache:
+            ns_all = self._gather_note_stream(sel, dev)
+            keep_probs = None
+            if note_presence_prob > 0.0:
+                thin_u = float(rng.random())
+                if thin_u < 0.15:
+                    thin_mode = "mcar"
+                    keep_probs = rng.uniform(0.30, 0.90, size=n_tot).astype(np.float32)
+                elif thin_u < 0.40:
+                    thin_mode = "access_collider"
+                    sev_proxy = _standardize_vec(F_std[:, : min(6, F_std.shape[1])].mean(axis=1))
+                    acc_lat = _standardize_vec(
+                        -0.25 * sev_proxy + rng.standard_normal(n_tot).astype(np.float32)
+                    )
+                    keep_probs = (
+                        1.0 / (1.0 + np.exp(-np.clip(0.6 + 0.55 * sev_proxy + 0.85 * acc_lat, -6.0, 6.0)))
+                    ).astype(np.float32)
+            ns_all, cad_all_np = self._thin_note_stream_and_cadence(ns_all, keep_probs, rng, dev)
+            if include_note_stream:
+                note_stream_ctx = ns_all.slice_patients(0, eff_ctx)
+                note_stream_q = ns_all.slice_patients(eff_ctx, n_tot)
+
+        # Optionally append observed note-cadence/burst/dropout features into F_std so
+        # Stream-A's nonlinear & interacting equations exercise note-level informative presence.
+        tl_all = self.timeline_meta[sel].copy()
+        if cad_all_np is not None and thin_mode != "none":
+            # Keep tl_all[0] (log1p n_notes) synced with thinned note count
+            tl_all[:, 0] = np.log1p(np.asarray(ns_all.note_lengths, dtype=np.float32))
+        n_orig_valid = len(valid_arr)
+        pres_loc_start = n_orig_valid
+        if note_presence_prob > 0.0 and cad_all_np is not None and rng.random() < note_presence_prob:
+            # Select [log1p(n_notes), count_14d, burst_14d, median_gap, dropoff_60d]
+            cand_pres = np.column_stack(
+                [tl_all[:, 0], cad_all_np[:, 0], cad_all_np[:, 3], cad_all_np[:, 5], cad_all_np[:, 8]]
+            ).astype(np.float32)
+            p_sds = cand_pres.std(axis=0)
+            p_keep = np.flatnonzero(p_sds > 1e-4)
+            if len(p_keep) > 0:
+                pres_std = (cand_pres[:, p_keep] - cand_pres[:, p_keep].mean(axis=0, keepdims=True)) / np.maximum(
+                    p_sds[None, p_keep], 1e-5
+                )
+                F_std = np.concatenate([F_std, pres_std], axis=1)
+                valid_bin = np.concatenate([valid_bin, np.zeros(len(p_keep), dtype=bool)])
+
+        n_avail = F_std.shape[1]
+
+        # 3. Choose causal DGP regime & draw active real clinical + optional presence factors
         if dgp_mode is None:
             mode = str(rng.choice(V23_DGP_MODES, p=[0.35, 0.22, 0.18, 0.25]))
         else:
@@ -2420,9 +2605,17 @@ class MMAIv23EpisodeStore:
         is_null_hte = mode == "null_hte"
 
         perm = rng.permutation(n_avail)
+        # Promote note-cadence features on presence episodes so they participate across roles
+        if n_avail > pres_loc_start:
+            pres_locs = np.arange(pres_loc_start, n_avail, dtype=np.int64)
+            n_promote = min(len(pres_locs), int(rng.integers(1, min(3, len(pres_locs)) + 1)))
+            picked_p = rng.choice(pres_locs, size=n_promote, replace=False)
+            picked_p_set = set(picked_p.tolist())
+            rest_p = np.asarray([int(i) for i in perm if int(i) not in picked_p_set], dtype=np.int64)
+            perm = np.concatenate([picked_p, rest_p], axis=0)
         # Optional boost so continuous note-grounded clinical measurements (age, Hgb, Cr, tumor cm,
         # ECOG, longitudinal deltas) regularly serve as confounders & modifiers!
-        if numeric_factor_boost > 0.0 and rng.random() < numeric_factor_boost:
+        elif numeric_factor_boost > 0.0 and rng.random() < numeric_factor_boost:
             cont_locs = np.flatnonzero(~valid_bin)
             if len(cont_locs) > 0:
                 n_front = min(len(cont_locs), int(rng.integers(1, min(4, len(cont_locs)) + 1)))
@@ -2598,9 +2791,12 @@ class MMAIv23EpisodeStore:
                 text_ctx_parts.append(tf_c)
                 text_q_parts.append(tf_q)
 
-        tl_all = self.timeline_meta[sel]
-        tl_ctx = torch.from_numpy(tl_all[:eff_ctx]).to(dev)
-        tl_q = torch.from_numpy(tl_all[eff_ctx:]).to(dev)
+        if include_note_cadence and cad_all_np is not None:
+            tl_full = np.concatenate([tl_all, cad_all_np], axis=1).astype(np.float32)
+        else:
+            tl_full = tl_all
+        tl_ctx = torch.from_numpy(tl_full[:eff_ctx]).to(dev)
+        tl_q = torch.from_numpy(tl_full[eff_ctx:]).to(dev)
         text_ctx_parts.append(tl_ctx)
         text_q_parts.append(tl_q)
 
@@ -2611,16 +2807,20 @@ class MMAIv23EpisodeStore:
             X_q = torch.cat(text_q_parts, dim=1)
             obs_mode = "notes_only"
         else:
-            # Reveal a random 30-70% subset of active factors as structured columns while keeping
-            # the remaining 30-70% strictly note-only, plus 20-80 inactive/distractor columns
+            # Reveal a random 30-70% subset of active clinical factors as structured columns
+            # (note-cadence columns >= n_orig_valid are already exposed via tl_full)
             active_loc = np.unique(np.concatenate([c_loc, p_loc, ht_locs]))
-            inactive_loc = np.setdiff1d(np.arange(n_avail), active_loc)
+            active_clin = active_loc[active_loc < n_orig_valid]
+            inactive_clin = np.setdiff1d(np.arange(n_orig_valid), active_clin)
             reveal_frac = float(rng.uniform(0.30, 0.70))
-            n_rev = max(1, int(round(len(active_loc) * reveal_frac)))
-            rev_act = rng.choice(active_loc, size=min(n_rev, len(active_loc)), replace=False)
-            n_inact_keep = min(len(inactive_loc), int(rng.integers(15, 65)))
+            if len(active_clin) > 0:
+                n_rev = max(1, int(round(len(active_clin) * reveal_frac)))
+                rev_act = rng.choice(active_clin, size=min(n_rev, len(active_clin)), replace=False)
+            else:
+                rev_act = np.empty(0, dtype=np.int64)
+            n_inact_keep = min(len(inactive_clin), int(rng.integers(15, 65)))
             rev_inact = (
-                rng.choice(inactive_loc, size=n_inact_keep, replace=False)
+                rng.choice(inactive_clin, size=n_inact_keep, replace=False)
                 if n_inact_keep > 0
                 else np.empty(0, dtype=np.int64)
             )
@@ -2636,11 +2836,6 @@ class MMAIv23EpisodeStore:
             X_ctx = torch.cat([X_s_ctx, *text_ctx_parts], dim=1)
             X_q = torch.cat([X_s_q, *text_q_parts], dim=1)
             obs_mode = "hybrid"
-
-        note_stream_ctx = note_stream_q = None
-        if include_note_stream and self.has_note_stream_cache:
-            note_stream_ctx = self._gather_note_stream(ctx_idx, dev)
-            note_stream_q = self._gather_note_stream(q_idx, dev)
 
         n_active_cont = int(np.sum(~valid_bin[np.unique(np.concatenate([c_loc, ht_locs]))]))
         return {
@@ -2659,6 +2854,7 @@ class MMAIv23EpisodeStore:
                 "cohort_scope": cohort_scope,
                 "dgp_mode": mode,
                 "obs_mode": obs_mode,
+                "thin_mode": thin_mode,
                 "scale": scale_mode,
                 "n_ctx": eff_ctx,
                 "n_q": eff_q,
@@ -2688,6 +2884,8 @@ def evaluate_on_v23(
     lex_tfidf_dim: int = 0,
     lex_tfidf_max_corr: float = 0.60,
     numeric_factor_boost: float = 0.0,
+    include_note_cadence: bool = False,
+    note_presence_prob: float = 0.0,
     seed: int = 777_001,
     notes_only_prob: float = 0.55,
     prior: PriorConfig = PriorConfig(),
@@ -2733,6 +2931,8 @@ def evaluate_on_v23(
             lex_tfidf_dim=eff_lex_tfidf_dim,
             lex_tfidf_max_corr=lex_tfidf_max_corr,
             include_note_stream=use_note_stream,
+            include_note_cadence=include_note_cadence,
+            note_presence_prob=note_presence_prob,
             notes_only_prob=notes_only_prob,
             numeric_factor_boost=numeric_factor_boost,
             prior=prior,
@@ -2852,7 +3052,7 @@ def evaluate_on_v23(
 # ==============================================================================
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="MMAI v23 long-note pan-cancer cache builder & Option B evaluator"
+        description="MMAI v23 long-note pan-cancer cache builder & MultimodalTabularPFN evaluator"
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -2889,11 +3089,11 @@ def _build_parser() -> argparse.ArgumentParser:
     rb.add_argument("--min-count", default=10, type=int)
     rb.add_argument("--num-io-threads", default=16, type=int)
 
-    ev = sub.add_parser("evaluate", help="Evaluate a Tabular PFN or Option B model on v23 val/test")
+    ev = sub.add_parser("evaluate", help="Evaluate a SparseTabularCausalPFN or MultimodalTabularPFN on v23 val/test")
     ev.add_argument("--cache-dir", required=True, type=Path)
     ev.add_argument("--split", default="validation")
     ev.add_argument("--tabular-run-dir", default=None, type=Path)
-    ev.add_argument("--option-b-run-dir", default=None, type=Path)
+    ev.add_argument("--multimodal-run-dir", default=None, type=Path)
     ev.add_argument("--backbone-path", default=DEFAULT_BACKBONE_PATH, type=Path)
     ev.add_argument("--studies", default=64, type=int)
     ev.add_argument("--context-size", default=800, type=int)
@@ -2976,24 +3176,24 @@ def main(argv: list[str] | None = None) -> None:
         )
     elif args.cmd == "evaluate":
         from oci.tabular_pfn.training import load_tabular_run
-        from .option_b import load_option_b_run
+        from .multimodal_pfn import load_multimodal_pfn_run
 
         store = MMAIv23EpisodeStore(args.cache_dir, split=args.split)
         results: dict[str, Any] = {}
-        ob_m = ob_s = None
-        if args.option_b_run_dir is not None:
-            ob_m, ob_s = load_option_b_run(
-                args.option_b_run_dir,
+        mm_m = mm_s = None
+        if args.multimodal_run_dir is not None:
+            mm_m, mm_s = load_multimodal_pfn_run(
+                args.multimodal_run_dir,
                 device=args.device,
-                prefer_best=True,
+                prefer_best=False,
                 backbone_override=args.backbone_path,
             )
         eff_num_k = (
             args.num_km_k
             if args.num_km_k is not None
             else (
-                int(ob_m.feature_cfg.num_km_k)
-                if ob_m is not None
+                int(mm_m.feature_cfg.num_km_k)
+                if mm_m is not None
                 else (128 if store.has_num_cache else 0)
             )
         )
@@ -3001,23 +3201,23 @@ def main(argv: list[str] | None = None) -> None:
             args.lex_svd_dim
             if args.lex_svd_dim is not None
             else (
-                int(ob_m.feature_cfg.lex_svd_dim)
-                if ob_m is not None
+                int(mm_m.feature_cfg.lex_svd_dim)
+                if mm_m is not None
                 else (64 if store.has_lex_cache else 0)
             )
         )
         eff_lex_tfidf_d = (
             args.lex_tfidf_dim
             if args.lex_tfidf_dim is not None
-            else (int(ob_m.feature_cfg.lex_tfidf_dim) if ob_m is not None else 0)
+            else (int(mm_m.feature_cfg.lex_tfidf_dim) if mm_m is not None else 0)
         )
         eff_lex_tfidf_mc = (
             args.lex_tfidf_max_corr
             if args.lex_tfidf_max_corr is not None
-            else (float(ob_m.feature_cfg.lex_tfidf_max_corr) if ob_m is not None else 0.60)
+            else (float(mm_m.feature_cfg.lex_tfidf_max_corr) if mm_m is not None else 0.60)
         )
         if args.tabular_run_dir is not None:
-            tab_m, tab_s = load_tabular_run(args.tabular_run_dir, device=args.device, prefer_best=True)
+            tab_m, tab_s = load_tabular_run(args.tabular_run_dir, device=args.device, prefer_best=False)
             res_t = evaluate_on_v23(
                 tab_m,
                 store,
@@ -3035,19 +3235,19 @@ def main(argv: list[str] | None = None) -> None:
                 notes_only_prob=args.notes_only_prob,
             )
             res_t["checkpoint_step"] = int(tab_s.get("step", -1))
-            results["tabular_pfn"] = res_t
-        if ob_m is not None:
-            ob_target = (
-                ob_m
+            results["SparseTabularCausalPFN"] = res_t
+        if mm_m is not None:
+            mm_target = (
+                mm_m
                 if (
-                    ob_m.temporal_encoder is not None
-                    and ob_m.temporal_encoder.has_note_numeric
+                    mm_m.temporal_encoder is not None
+                    and mm_m.temporal_encoder.has_note_numeric
                     and store.has_note_stream_cache
                 )
-                else ob_m.tabular_head
+                else mm_m.tabular_head
             )
             res_b = evaluate_on_v23(
-                ob_target,
+                mm_target,
                 store,
                 studies=args.studies,
                 context_size=args.context_size,
@@ -3059,13 +3259,14 @@ def main(argv: list[str] | None = None) -> None:
                 lex_tfidf_dim=eff_lex_tfidf_d,
                 lex_tfidf_max_corr=eff_lex_tfidf_mc,
                 numeric_factor_boost=args.numeric_factor_boost,
+                include_note_cadence=bool(mm_m.feature_cfg.include_presence_features),
                 seed=_v23_eval_seed(args.seed),
                 notes_only_prob=args.notes_only_prob,
             )
-            res_b["checkpoint_step"] = int(ob_s.get("step", -1))
-            results["option_b"] = res_b
+            res_b["checkpoint_step"] = int(mm_s.get("step", -1))
+            results["MultimodalTabularPFN"] = res_b
         if not results:
-            raise ValueError("Provide at least one of --tabular-run-dir or --option-b-run-dir")
+            raise ValueError("Provide at least one of --tabular-run-dir or --multimodal-run-dir")
         text = json.dumps(results, indent=2)
         if args.output is not None:
             args.output.parent.mkdir(parents=True, exist_ok=True)

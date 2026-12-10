@@ -61,6 +61,7 @@ PRIMARY_METRICS: tuple[str, ...] = (
 SECONDARY_METRICS: tuple[str, ...] = (
     "pearson",
     "ate_bias",
+    "pred_mean",
     "false_het_sd",
     "risk_rmse",
     "prop_rmse",
@@ -230,6 +231,7 @@ def cohort_metrics(
         "centered_rmse": float(np.sqrt(np.mean(centered_error**2))),
         "ate_bias": float(p.mean() - t.mean()),
         "ate_abs": float(abs(p.mean() - t.mean())),
+        "pred_mean": float(p.mean()),
         "pred_sd": pred_sd,
         "true_sd": true_sd,
         "true_ate": float(t.mean()),

@@ -15,7 +15,7 @@ Featurizers turn a cohort's inputs into ``(X_ctx, X_q, M_ctx, M_q)``; they are
 fitted on the context rows of that cohort only. Featurizer entries use
 ``{"kind": "python", "factory": ..., "kwargs": ...}``: the label-free text and
 stream featurizer (``oci.evaluation.sealed_featurizers:text_stream``) or the
-tabular PFN's Option-A matrices (``oci.evaluation.sealed_fm_methods:option_a``).
+explicit multimodal featurizer (``oci.evaluation.sealed_fm_methods:explicit_multimodal``).
 With ``--jobs`` above 1, a suite's cohorts are featurized in the main process
 (in cohort order, so a GPU featurizer encodes each corpus once) and fitted in
 worker processes.

@@ -1,0 +1,43 @@
+{
+  "schema_version": "oci_sealed_methods_v1",
+  "primary_comparator": "causal_forest_explicit",
+  "methods": [
+    {
+      "name": "baselines_text_stream",
+      "kind": "baselines",
+      "spec": "benchmarks/baseline_hparams.json",
+      "featurizer": {"kind": "python", "factory": "oci.evaluation.sealed_featurizers:text_stream"},
+      "role": "baseline"
+    },
+    {
+      "name": "baselines_explicit_multimodal",
+      "kind": "baselines",
+      "spec": "benchmarks/baseline_hparams_explicit.json",
+      "featurizer": {
+        "kind": "python",
+        "factory": "oci.evaluation.sealed_fm_methods:explicit_multimodal",
+        "kwargs": {"feature_preset": "multimodal_presence_2026-12-09"}
+      },
+      "role": "baseline"
+    },
+    {
+      "name": "SparseTabularCausalPFN_2026-12-09",
+      "kind": "python",
+      "factory": "oci.evaluation.sealed_fm_methods:sparse_tabular_causal_pfn",
+      "kwargs": {
+        "run_dir": "artifacts/SparseTabularCausalPFN_2026-12-09",
+        "checkpoint": "final",
+        "feature_preset": "multimodal_presence_2026-12-09"
+      }
+    },
+    {
+      "name": "MultimodalTabularPFN_2026-12-09",
+      "kind": "python",
+      "factory": "oci.evaluation.sealed_fm_methods:multimodal_tabular_pfn",
+      "kwargs": {
+        "run_dir": "artifacts/MultimodalTabularPFN_2026-12-09",
+        "checkpoint": "final"
+      }
+    }
+  ]
+}

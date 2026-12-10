@@ -30,7 +30,7 @@ from typing import Any, Iterable
 
 from heldout_bench.contexts import CONTEXTS
 from heldout_bench.scaffold import ECOG_TERMS, NoteSpec, NotePlan
-from heldout_bench.world import COMORBIDITIES, DEFICITS, LABS
+from heldout_bench.world import COMORBIDITIES, DEFICITS, LABS, SES_BINARY
 
 WINDOW = 60
 NUMBER = re.compile(r"(?<![\d.])(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?|\.\d+)(?![\d])")
@@ -51,7 +51,7 @@ POST_NEGATION = re.compile(r"^\s*(?:[:=-]\s*)?(?:is\s+|was\s+)?(?:negative|none|
                            re.IGNORECASE)
 DERIVED_PATTERNS = (
     r"creatinine clearance", r"\bcr\s?cl\b", r"\be?gfr\b", r"glomerular", r"cockcroft", r"\bmdrd\b",
-    r"\bckd-epi\b", r"frailty (?:index|score)", r"\bcalvert\b", r"\bauc\b", r"eligib",
+    r"\bckd-epi\b", r"frailty (?:index|score)", r"ses (?:score|index|barrier score)", r"\bcalvert\b", r"\bauc\b", r"eligib",
 )
 OUTCOME_PATTERNS = (
     r"\bdied\b", r"\bdeath\b", r"\bmortality\b", r"\bsurvival\b", r"\bresponse\b", r"\bremission\b",
@@ -210,7 +210,7 @@ def contradiction_checks(plan: NotePlan) -> dict[str, dict[str, Any]]:
     ("report any weight loss"), not statements about the patient.
     """
 
-    items = {item.name: item for item in (*COMORBIDITIES, *DEFICITS)}
+    items = {item.name: item for item in (*COMORBIDITIES, *DEFICITS, *SES_BINARY)}
     out: dict[str, dict[str, Any]] = {}
     for note in plan.notes:
         for fact in note.facts:

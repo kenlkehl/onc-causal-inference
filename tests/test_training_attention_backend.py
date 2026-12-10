@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-import oci.longitudinal.option_b as option_b
+import oci.longitudinal.multimodal_pfn as multimodal_pfn
 import oci.tabular_pfn.training as tabular_training
 
 _BACKENDS = ("cudnn", "flash", "mem_efficient", "math")
@@ -47,10 +47,10 @@ def test_tabular_training_turns_off_cudnn_attention_first(monkeypatch, tmp_path)
     assert not (tmp_path / "run").exists()
 
 
-def test_option_b_training_turns_off_cudnn_attention_first(monkeypatch, tmp_path):
-    monkeypatch.setattr(option_b, "disable_cudnn_attention", _raise_called)
+def test_multimodal_pfn_training_turns_off_cudnn_attention_first(monkeypatch, tmp_path):
+    monkeypatch.setattr(multimodal_pfn, "disable_cudnn_attention", _raise_called)
     with pytest.raises(_Called):
-        option_b.train_option_b(
+        multimodal_pfn.train_multimodal_pfn(
             run_dir=tmp_path / "run",
             tabular_init_dir=tmp_path / "head",
             backbone_path=tmp_path / "backbone",

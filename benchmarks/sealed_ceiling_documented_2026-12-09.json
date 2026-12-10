@@ -1,0 +1,50 @@
+{
+  "schema_version": "oci_sealed_methods_v1",
+  "covariates": "documented",
+  "primary_comparator": "causal_forest_explicit",
+  "methods": [
+    {
+      "name": "baselines_text_stream",
+      "kind": "baselines",
+      "spec": "benchmarks/baseline_hparams.json",
+      "featurizer": {
+        "kind": "python",
+        "factory": "oci.evaluation.sealed_ceiling:oracle_covariates",
+        "kwargs": {"covariates": "documented"}
+      },
+      "role": "baseline"
+    },
+    {
+      "name": "baselines_explicit_multimodal",
+      "kind": "baselines",
+      "spec": "benchmarks/baseline_hparams_explicit.json",
+      "featurizer": {
+        "kind": "python",
+        "factory": "oci.evaluation.sealed_ceiling:oracle_covariates",
+        "kwargs": {"covariates": "documented"}
+      },
+      "role": "baseline"
+    },
+    {
+      "name": "SparseTabularCausalPFN_2026-12-09",
+      "kind": "python",
+      "factory": "oci.evaluation.sealed_ceiling:sparse_tabular_causal_pfn",
+      "kwargs": {
+        "run_dir": "artifacts/SparseTabularCausalPFN_2026-12-09",
+        "checkpoint": "final",
+        "covariates": "documented"
+      }
+    },
+    {
+      "name": "MultimodalTabularPFN_2026-12-09_head",
+      "kind": "python",
+      "factory": "oci.evaluation.sealed_ceiling:multimodal_pfn_head",
+      "kwargs": {
+        "run_dir": "artifacts/MultimodalTabularPFN_2026-12-09",
+        "checkpoint": "final",
+        "covariates": "documented"
+      },
+      "compare_to": "MultimodalTabularPFN_2026-12-09"
+    }
+  ]
+}

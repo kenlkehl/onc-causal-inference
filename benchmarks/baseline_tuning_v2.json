@@ -1,6 +1,6 @@
 {
   "schema_version": "oci_baseline_tuning_v2",
-  "rule": "Pre-declared tuning grid for the classical baselines on two featurizers (suites), run once on the validation arm by scripts/tune_cate_baselines.py. Tuning cohorts: the cohorts of benchmarks/baseline_tuning_v1.json (in every validation corpus, the draws_per_corpus DGP draws with the smallest SHA-256 of salt:corpus_key:dgp among the first scheduled_draws draws, at every context size); the criterion is scored on those of the listed cells. The option_a suite (the tabular PFN's Option-A matrices, several hundred columns) holds the forest and gradient-boosting baselines only; the elastic-net baselines run on the text_stream suite, where their nuisance cross-validation is affordable. Each baseline of each suite takes the candidate with the lowest equal-weight mean of criterion over the scored tuning cohorts (estimand true_ite); a candidate within tie_tolerance of the best that is listed earlier wins. The first candidate of every baseline is the setting benchmarks/baseline_tuning_v1.json selected; the others make leaf sizes scale with the rows a learner is fitted on ({coef, power, min}: max(min, round(coef * n^power))). The causal forest is grown serially for reproducible predictions, so its blocks drop the v1 grid's n_jobs. Validation results are reported on all validation cohorts and on the cohorts outside the tuning subset.",
+  "rule": "Pre-declared tuning grid for the classical baselines on two featurizers (suites), run once on the validation arm by scripts/tune_cate_baselines.py. Tuning cohorts: in every validation corpus, the draws_per_corpus DGP draws with the smallest SHA-256 of salt:corpus_key:dgp among the first scheduled_draws draws, at every context size; the criterion is scored on those of the listed cells. The explicit_multimodal suite (ExplicitMultimodalFeaturizer matrices, several hundred columns) holds the forest and gradient-boosting baselines only; the elastic-net baselines run on the text_stream suite, where their nuisance cross-validation is affordable. Each baseline of each suite takes the candidate with the lowest equal-weight mean of criterion over the scored tuning cohorts (estimand true_ite); a candidate within tie_tolerance of the best that is listed earlier wins. The first candidate of every baseline is the setting benchmarks/baseline_tuning_v1.json selected; the others make leaf sizes scale with the rows a learner is fitted on ({coef, power, min}: max(min, round(coef * n^power))). The causal forest is grown serially for reproducible predictions, so its blocks drop the v1 grid's n_jobs. Validation results are reported on all validation cohorts and on the cohorts outside the tuning subset.",
   "arm": "validation",
   "salt": "oci_baseline_tuning_v1",
   "draws_per_corpus": 3,
@@ -13,9 +13,9 @@
       "featurizer": {"kind": "python", "factory": "oci.evaluation.sealed_featurizers:text_stream"},
       "name_suffix": ""
     },
-    "option_a": {
-      "featurizer": {"kind": "python", "factory": "oci.evaluation.sealed_fm_methods:option_a"},
-      "name_suffix": "_option_a",
+    "explicit_multimodal": {
+      "featurizer": {"kind": "python", "factory": "oci.evaluation.sealed_fm_methods:explicit_multimodal"},
+      "name_suffix": "_explicit",
       "baselines": ["arm_mean", "t_learner_hgb", "r_learner_hgb", "dr_learner_hgb", "causal_forest"]
     }
   },

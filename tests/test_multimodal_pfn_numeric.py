@@ -1,4 +1,4 @@
-"""Unit and end-to-end integration tests for Option B v8 (text + [MASK]-NumKM + HTR ChunkNumberSummary)."""
+"""Unit and end-to-end integration tests for MultimodalTabularPFN numeric channels ([MASK]-NumKM + HTR ChunkNumberSummary)."""
 
 from __future__ import annotations
 
@@ -29,16 +29,16 @@ from oci.longitudinal.note_numbers import (
     parse_clinical_numeric_factors_from_notes,
     slice_number_mention_batch,
 )
-from oci.longitudinal.option_b import (
-    OPTION_A_PRESETS,
+from oci.longitudinal.multimodal_pfn import (
+    EXPLICIT_FEATURE_PRESETS,
+    ExplicitFeatureConfig,
+    MultimodalPFNConfig,
     MultimodalTabularPFN,
-    OptionAFeatureConfig,
-    OptionBConfig,
     StructuredTemporalEncoder,
-    extract_option_a_features,
-    load_option_b_run,
-    save_option_b_checkpoint,
-    train_option_b,
+    extract_explicit_features,
+    load_multimodal_pfn_run,
+    save_multimodal_pfn_checkpoint,
+    train_multimodal_pfn,
 )
 from oci.tabular_pfn.model import SparseTabularCausalPFN, TabularModelConfig
 from oci.tabular_pfn.prior import PriorConfig
@@ -215,7 +215,7 @@ def test_num_km_strict_context_only_and_nan_preservation(tmp_path):
     for r in q_rows_b:
         r["notes"] = [{"day_from_index": -1, "text": "Age: 999999 years. Hgb: 55555 g/dL. NLR: 99999."}]
 
-    cfg = OptionAFeatureConfig(
+    cfg = ExplicitFeatureConfig(
         sent_km_k=8,
         num_km_k=8,
         num_km_tau=0.65,
@@ -224,8 +224,8 @@ def test_num_km_strict_context_only_and_nan_preservation(tmp_path):
         sent_batch_size=16,
         sent_max_length=32,
     )
-    Xc_a, Xq_a, names_a = extract_option_a_features(ctx_rows, q_rows_a, backbone, tok, "cpu", cfg)
-    Xc_b, Xq_b, names_b = extract_option_a_features(ctx_rows, q_rows_b, backbone, tok, "cpu", cfg)
+    Xc_a, Xq_a, names_a = extract_explicit_features(ctx_rows, q_rows_a, backbone, tok, "cpu", cfg)
+    Xc_b, Xq_b, names_b = extract_explicit_features(ctx_rows, q_rows_b, backbone, tok, "cpu", cfg)
 
     assert names_a == names_b
     assert any(n.startswith("num_km_") for n in names_a)
@@ -241,12 +241,12 @@ def test_num_km_strict_context_only_and_nan_preservation(tmp_path):
         assert float(fin_qb.abs().max().item()) < 500.0
 
 
-def test_v8_chunk_number_summary_zero_init_and_gradient_flow(tmp_path):
+def test_chunk_number_summary_zero_init_and_gradient_flow(tmp_path):
     backbone, tok, _ = _make_tiny_bert(tmp_path)
     rows = _simulate_rows_with_numeric_notes(24, seed=606)
 
     # 1. Verify zero-init invariance of ChunkNumberSummary inside StructuredTemporalEncoder
-    opt_b_cfg = OptionBConfig(
+    mm_cfg = MultimodalPFNConfig(
         learned_temporal_dim=8,
         event_width=32,
         event_layers=1,
@@ -264,7 +264,7 @@ def test_v8_chunk_number_summary_zero_init_and_gradient_flow(tmp_path):
     ns_b.mention_vals = ns_a.mention_vals * 100.0 + 50.0
 
     torch.manual_seed(41)
-    enc = StructuredTemporalEncoder(opt_b_cfg).eval()
+    enc = StructuredTemporalEncoder(mm_cfg).eval()
     with torch.no_grad():
         z_a = enc(rows, note_stream=ns_a)
         z_b = enc(rows, note_stream=ns_b)
@@ -273,7 +273,7 @@ def test_v8_chunk_number_summary_zero_init_and_gradient_flow(tmp_path):
 
     # 2. Verify end-to-end gradients flow into ChunkNumberSummary in BOTH multimodal and notes-only modes
     tab_head = SparseTabularCausalPFN(_tiny_v5_config())
-    feat_cfg = OptionAFeatureConfig(
+    feat_cfg = ExplicitFeatureConfig(
         sent_km_k=6,
         num_km_k=6,
         lex_svd_dim=4,
@@ -281,7 +281,7 @@ def test_v8_chunk_number_summary_zero_init_and_gradient_flow(tmp_path):
         sent_batch_size=16,
         sent_max_length=32,
     )
-    model = MultimodalTabularPFN(backbone, tok, tab_head, opt_b_cfg, feat_cfg)
+    model = MultimodalTabularPFN(backbone, tok, tab_head, mm_cfg, feat_cfg)
     model.train()
     assert not model.backbone.training
 
@@ -304,25 +304,30 @@ def test_v8_chunk_number_summary_zero_init_and_gradient_flow(tmp_path):
         assert model.temporal_encoder.note_proj.weight.grad is not None
 
 
-def test_v8_warm_start_from_v7_and_run5_and_roundtrip(tmp_path):
+def test_numeric_warm_start_from_4stream_and_run5_and_roundtrip(tmp_path):
     backbone, tok, b_dir = _make_tiny_bert(tmp_path)
 
-    # Build and save a legacy v7 Option B checkpoint (4 structured streams, dim=6)
-    v7_cfg = OptionBConfig(
+    # Build and save a 4-stream MultimodalTabularPFN checkpoint (dim=6)
+    s4_cfg = MultimodalPFNConfig(
         learned_temporal_dim=6,
         event_width=32,
         event_layers=1,
         event_heads=4,
         enable_note_numeric_stream=False,
     )
-    v7_model = MultimodalTabularPFN(
-        backbone, tok, SparseTabularCausalPFN(_tiny_v5_config()), v7_cfg, OPTION_A_PRESETS["sent_256"], backbone_path=str(b_dir)
+    s4_model = MultimodalTabularPFN(
+        backbone,
+        tok,
+        SparseTabularCausalPFN(_tiny_v5_config()),
+        s4_cfg,
+        EXPLICIT_FEATURE_PRESETS["sent_256"],
+        backbone_path=str(b_dir),
     )
-    v7_dir = tmp_path / "v7_run"
-    save_option_b_checkpoint(v7_dir / "best_checkpoint.pt", v7_model, None, None, 100, {}, PriorConfig())
+    s4_dir = tmp_path / "s4_run"
+    save_multimodal_pfn_checkpoint(s4_dir / "best_checkpoint.pt", s4_model, None, None, 100, {}, PriorConfig())
 
-    # Warm-start v8 (5 streams, dim=8) directly from v7 checkpoint!
-    v8_cfg = OptionBConfig(
+    # Warm-start 5-stream (dim=8) directly from 4-stream checkpoint!
+    s5_cfg = MultimodalPFNConfig(
         learned_temporal_dim=8,
         event_width=32,
         event_layers=1,
@@ -331,16 +336,16 @@ def test_v8_warm_start_from_v7_and_run5_and_roundtrip(tmp_path):
         note_hidden_dim=32,
         note_numeric_queries=4,
     )
-    v8_enc = StructuredTemporalEncoder(v8_cfg)
-    info = v8_enc.load_from_longitudinal_checkpoint(v7_dir)
-    assert info["source_kind"] == "option_b"
+    s5_enc = StructuredTemporalEncoder(s5_cfg)
+    info = s5_enc.load_from_longitudinal_checkpoint(s4_dir)
+    assert info["source_kind"] == "multimodal_pfn"
     assert info["loaded_tensors"] > 10
     assert torch.allclose(
-        v8_enc.cross_modal.modality.weight[:4],
-        v7_model.temporal_encoder.cross_modal.modality.weight,
+        s5_enc.cross_modal.modality.weight[:4],
+        s4_model.temporal_encoder.cross_modal.modality.weight,
     )
 
-    # Also warm-start v8 directly from a Run 5 CausalStudyModel checkpoint!
+    # Also warm-start 5-stream directly from a CausalStudyModel checkpoint!
     run5 = CausalStudyModel(
         backbone,
         tok,
@@ -357,32 +362,32 @@ def test_v8_warm_start_from_v7_and_run5_and_roundtrip(tmp_path):
     r5_dir = tmp_path / "run5"
     r5_dir.mkdir(parents=True, exist_ok=True)
     torch.save({"step": 50, "weights": run5.state_dict()}, r5_dir / "best_checkpoint.pt")
-    info_r5 = v8_enc.load_from_longitudinal_checkpoint(r5_dir)
+    info_r5 = s5_enc.load_from_longitudinal_checkpoint(r5_dir)
     assert info_r5["source_kind"] == "longitudinal"
     assert torch.allclose(
-        v8_enc.cross_modal.modality.weight[:4],
+        s5_enc.cross_modal.modality.weight[:4],
         run5.patient.cross_modal.modality.weight[1:],
     )
 
-    # Save & reload v8 checkpoint and verify exact output match
-    v8_model = MultimodalTabularPFN(
+    # Save & reload 5-stream checkpoint and verify exact output match
+    s5_model = MultimodalTabularPFN(
         backbone,
         tok,
         SparseTabularCausalPFN(_tiny_v5_config()),
-        v8_cfg,
-        OptionAFeatureConfig(sent_km_k=4, num_km_k=4, lex_svd_dim=4, use_balanced_sentences=True, sent_max_length=32),
+        s5_cfg,
+        ExplicitFeatureConfig(sent_km_k=4, num_km_k=4, lex_svd_dim=4, use_balanced_sentences=True, sent_max_length=32),
         backbone_path=str(b_dir),
     ).eval()
-    v8_dir = tmp_path / "v8_run"
-    save_option_b_checkpoint(v8_dir / "best_checkpoint.pt", v8_model, None, None, 200, {}, PriorConfig())
-    loaded, saved = load_option_b_run(v8_dir, device="cpu", prefer_best=True)
+    s5_dir = tmp_path / "s5_run"
+    save_multimodal_pfn_checkpoint(s5_dir / "best_checkpoint.pt", s5_model, None, None, 200, {}, PriorConfig())
+    loaded, saved = load_multimodal_pfn_run(s5_dir, device="cpu", prefer_best=True)
     assert saved["step"] == 200
-    assert loaded.option_b_cfg.enable_note_numeric_stream is True
+    assert loaded.model_cfg.enable_note_numeric_stream is True
     assert loaded.feature_cfg.num_km_k == 4
 
     rows = _simulate_rows_with_numeric_notes(20, seed=707)
     with torch.inference_mode():
-        ol1, pl1, _, _ = v8_model(rows[:14], rows[14:], notes_only=True, precision="fp32")
+        ol1, pl1, _, _ = s5_model(rows[:14], rows[14:], notes_only=True, precision="fp32")
         ol2, pl2, _, _ = loaded(rows[:14], rows[14:], notes_only=True, precision="fp32")
     assert torch.allclose(ol1, ol2, atol=1e-5)
     assert torch.allclose(pl1, pl2, atol=1e-5)
@@ -504,15 +509,15 @@ def test_mmai_v23_v8_cache_end_to_end_training_and_eval(tmp_path):
     assert ep["note_stream_q"] is not None and ep["note_stream_q"].num_patients == 4
     assert ep["meta"]["n_active_continuous"] >= 1
 
-    # End-to-end 2-step Option B v8 training smoke test (tabular + nemotron notes_only + v23 v8!)
+    # End-to-end 2-step MultimodalTabularPFN training smoke test (tabular + nemotron notes_only + v23!)
     tab_init_dir = tmp_path / "tab_init"
     tab_cfg = _tiny_v5_config()
     tab_m = SparseTabularCausalPFN(tab_cfg)
     save_tabular_checkpoint(
-        tab_init_dir / "best_checkpoint.pt", tab_m, None, 10, {"mock": True}, PriorConfig(design_split="train")
+        tab_init_dir / "checkpoint.pt", tab_m, None, 10, {"mock": True}, PriorConfig(design_split="train")
     )
-    run_dir = tmp_path / "option_b_v8_smoke"
-    summary = train_option_b(
+    run_dir = tmp_path / "multimodal_numeric_smoke"
+    summary = train_multimodal_pfn(
         run_dir=run_dir,
         tabular_init_dir=tab_init_dir,
         backbone_path=b_dir,
@@ -527,7 +532,7 @@ def test_mmai_v23_v8_cache_end_to_end_training_and_eval(tmp_path):
         v23_query_size=6,
         v23_notes_only_prob=0.5,
         v23_numeric_factor_boost=0.8,
-        option_b_cfg=OptionBConfig(
+        model_cfg=MultimodalPFNConfig(
             learned_temporal_dim=6,
             event_width=32,
             event_layers=1,
@@ -536,7 +541,7 @@ def test_mmai_v23_v8_cache_end_to_end_training_and_eval(tmp_path):
             note_hidden_dim=32,
             note_numeric_queries=4,
         ),
-        feature_cfg=OptionAFeatureConfig(
+        feature_cfg=ExplicitFeatureConfig(
             sent_km_k=6,
             num_km_k=6,
             lex_svd_dim=4,
@@ -548,6 +553,7 @@ def test_mmai_v23_v8_cache_end_to_end_training_and_eval(tmp_path):
         grad_accum_steps=3,
         multimodal_prob=0.33,
         multimodal_notes_only_prob=0.5,
+        select_best_checkpoint=True,
         min_context_size=16,
         context_size=20,
         query_size=6,
@@ -573,10 +579,10 @@ def test_mmai_v23_v8_cache_end_to_end_training_and_eval(tmp_path):
     assert summary["step"] == 2
     assert (run_dir / "best_checkpoint.pt").is_file()
 
-    # Load trained v8 checkpoint and run full evaluate_on_v23 with NoteNumberTemporalEncoder!
-    v8_loaded, _ = load_option_b_run(run_dir, device="cpu", prefer_best=True)
+    # Load trained checkpoint and run full evaluate_on_v23 with NoteNumberTemporalEncoder!
+    loaded_mm, _ = load_multimodal_pfn_run(run_dir, device="cpu", prefer_best=True)
     ev_res = evaluate_on_v23(
-        v8_loaded,
+        loaded_mm,
         val_store,
         studies=2,
         context_size=18,

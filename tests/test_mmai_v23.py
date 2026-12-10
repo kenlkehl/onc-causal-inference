@@ -1,4 +1,4 @@
-"""Unit and integration tests for MMAI v23 disjoint long-note corpus & Option B (v7) 3-way mixing."""
+"""Unit and integration tests for MMAI v23 disjoint long-note corpus & MultimodalTabularPFN 3-way mixing."""
 
 from __future__ import annotations
 
@@ -29,11 +29,11 @@ from oci.longitudinal.mmai_v23 import (
     rebuild_v23_cache_factors,
     resolve_v23_splits,
 )
-from oci.longitudinal.option_b import (
-    OptionAFeatureConfig,
-    OptionBConfig,
-    load_option_b_run,
-    train_option_b,
+from oci.longitudinal.multimodal_pfn import (
+    ExplicitFeatureConfig,
+    MultimodalPFNConfig,
+    load_multimodal_pfn_run,
+    train_multimodal_pfn,
 )
 from oci.tabular_pfn.model import SparseTabularCausalPFN, TabularModelConfig
 from oci.tabular_pfn.prior import PriorConfig
@@ -444,7 +444,7 @@ def test_prepare_cache_sample_episode_and_query_blind_sent_km(tmp_path):
     assert np.allclose(store_after.causal_factors[:, :2], old_demo, equal_nan=True)
 
 
-def test_option_b_three_way_v23_training_resume_and_eval(tmp_path):
+def test_multimodal_pfn_three_way_v23_training_resume_and_eval(tmp_path):
     bert_dir = _make_tiny_bert(tmp_path)
     notes_pq, meta_pq, ext_root, manifest_path, _ = _build_mock_v23_corpus(
         tmp_path, n_train_seen=8, n_train_unseen=32, n_val=24, n_test=24
@@ -465,23 +465,23 @@ def test_option_b_three_way_v23_training_resume_and_eval(tmp_path):
         num_io_threads=2,
     )
 
-    tab_dir = tmp_path / "tab_v5_mock"
+    tab_dir = tmp_path / "tab_mock"
     tab_dir.mkdir()
     tab_head = SparseTabularCausalPFN(_tiny_v5_config())
     prior = PriorConfig(design_split="train", min_features=12, max_features=20)
     save_tabular_checkpoint(
-        tab_dir / "best_checkpoint.pt", tab_head, None, 100, {"mock": True}, prior
+        tab_dir / "checkpoint.pt", tab_head, None, 100, {"mock": True}, prior
     )
 
-    run_dir = tmp_path / "option_b_v7_run"
-    opt_b_cfg = OptionBConfig(
+    run_dir = tmp_path / "multimodal_pfn_run"
+    mm_cfg = MultimodalPFNConfig(
         learned_temporal_dim=4,
         event_width=32,
         event_layers=1,
         event_heads=4,
         temporal_chunk_size=16,
     )
-    feat_cfg = OptionAFeatureConfig(
+    feat_cfg = ExplicitFeatureConfig(
         include_nadir_peak=False,
         icd_svd_dim=0,
         sent_km_k=8,
@@ -492,7 +492,7 @@ def test_option_b_three_way_v23_training_resume_and_eval(tmp_path):
     )
 
     # 3-way mixing with grad_accum_steps=3 -> 1 v23 + 1 multimodal + 1 tabular per step!
-    res1 = train_option_b(
+    res1 = train_multimodal_pfn(
         run_dir=run_dir,
         tabular_init_dir=tab_dir,
         backbone_path=bert_dir,
@@ -507,11 +507,12 @@ def test_option_b_three_way_v23_training_resume_and_eval(tmp_path):
         v23_min_context=18,
         v23_max_context=22,
         v23_query_size=6,
-        option_b_cfg=opt_b_cfg,
+        model_cfg=mm_cfg,
         feature_cfg=feat_cfg,
         steps=2,
         grad_accum_steps=3,
         multimodal_prob=0.34,
+        select_best_checkpoint=True,
         min_context_size=20,
         context_size=20,
         query_size=6,
@@ -540,7 +541,7 @@ def test_option_b_three_way_v23_training_resume_and_eval(tmp_path):
     assert (run_dir / "best_checkpoint.pt").is_file()
 
     # Resume cleanly to step 3
-    res2 = train_option_b(
+    res2 = train_multimodal_pfn(
         run_dir=run_dir,
         tabular_init_dir=tab_dir,
         backbone_path=bert_dir,
@@ -555,11 +556,12 @@ def test_option_b_three_way_v23_training_resume_and_eval(tmp_path):
         v23_min_context=18,
         v23_max_context=22,
         v23_query_size=6,
-        option_b_cfg=opt_b_cfg,
+        model_cfg=mm_cfg,
         feature_cfg=feat_cfg,
         steps=3,
         grad_accum_steps=3,
         multimodal_prob=0.34,
+        select_best_checkpoint=True,
         min_context_size=20,
         context_size=20,
         query_size=6,
@@ -593,7 +595,7 @@ def test_option_b_three_way_v23_training_resume_and_eval(tmp_path):
     assert all(r["v23_cate_rmse"] is not None and r["selection_cate_rmse"] is not None for r in eval_recs)
 
     # Verify backward-compatible checkpoint loading and zero-shot v23 test evaluation
-    loaded_model, loaded_saved = load_option_b_run(run_dir, device="cpu", prefer_best=True)
+    loaded_model, loaded_saved = load_multimodal_pfn_run(run_dir, device="cpu", prefer_best=True)
     assert loaded_saved["settings"]["v23_train_split"] == "train_unseen"
     test_store = MMAIv23EpisodeStore(cache_dir, split="test")
     ev_test = evaluate_on_v23(

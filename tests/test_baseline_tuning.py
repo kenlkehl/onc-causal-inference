@@ -89,8 +89,8 @@ def test_v2_grid_starts_every_baseline_from_a_v1_candidate():
             assert "n_jobs" not in (json.loads(tune.resolved_entry(row["entry"], v2["blocks"]))
                                     .get("forest_params") or {})
     suites = tune.grid_suites(v2)
-    assert set(suites) == {"text_stream", "option_a"}
-    assert suites["option_a"]["name_suffix"] == "_option_a" and suites["text_stream"]["name_suffix"] == ""
+    assert set(suites) == {"text_stream", "explicit_multimodal"}
+    assert suites["explicit_multimodal"]["name_suffix"] == "_explicit" and suites["text_stream"]["name_suffix"] == ""
 
 
 def test_tuning_subset_ignores_draws_after_the_schedule():

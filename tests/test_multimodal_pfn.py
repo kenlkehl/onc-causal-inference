@@ -1,4 +1,4 @@
-"""Unit and integration tests for Option A shared features and Option B hybrid fine-tuning."""
+"""Unit and integration tests for ExplicitMultimodalFeaturizer and MultimodalTabularPFN."""
 
 from __future__ import annotations
 
@@ -13,18 +13,18 @@ import torch
 from transformers import BertConfig, BertModel, BertTokenizer
 
 from oci.longitudinal.model import CausalStudyModel, ModelConfig
-from oci.longitudinal.option_b import (
-    OPTION_A_PRESETS,
+from oci.longitudinal.multimodal_pfn import (
+    EXPLICIT_FEATURE_PRESETS,
+    ExplicitFeatureConfig,
+    MultimodalPFNConfig,
     MultimodalTabularPFN,
-    OptionAFeatureConfig,
-    OptionBConfig,
     StructuredTemporalEncoder,
     _anchor_penalty,
     _snapshot_tabular_weights,
-    evaluate_option_b,
-    extract_option_a_features,
-    load_option_b_run,
-    train_option_b,
+    evaluate_multimodal_pfn,
+    extract_explicit_features,
+    load_multimodal_pfn_run,
+    train_multimodal_pfn,
 )
 from oci.tabular_pfn.model import SparseTabularCausalPFN, TabularModelConfig
 from oci.tabular_pfn.prior import PriorConfig, sample_tabular_study
@@ -112,7 +112,7 @@ def _tiny_v4_config() -> TabularModelConfig:
     )
 
 
-def test_extract_option_a_features_strict_context_only(tmp_path):
+def test_extract_explicit_features_strict_context_only(tmp_path):
     backbone, tok, _ = _make_tiny_bert(tmp_path)
     rows = _simulate_rows(32, seed=202)
     ctx_rows = rows[:24]
@@ -129,7 +129,7 @@ def test_extract_option_a_features_strict_context_only(tmp_path):
         r["labs"] = []
         r["encounters"] = []
 
-    cfg = OptionAFeatureConfig(
+    cfg = ExplicitFeatureConfig(
         include_nadir_peak=True,
         icd_svd_dim=8,
         sent_km_k=8,
@@ -138,8 +138,8 @@ def test_extract_option_a_features_strict_context_only(tmp_path):
         sent_batch_size=16,
         sent_max_length=32,
     )
-    Xc_a, Xq_a, names_a = extract_option_a_features(ctx_rows, q_rows_a, backbone, tok, "cpu", cfg)
-    Xc_b, Xq_b, names_b = extract_option_a_features(ctx_rows, q_rows_b, backbone, tok, "cpu", cfg)
+    Xc_a, Xq_a, names_a = extract_explicit_features(ctx_rows, q_rows_a, backbone, tok, "cpu", cfg)
+    Xc_b, Xq_b, names_b = extract_explicit_features(ctx_rows, q_rows_b, backbone, tok, "cpu", cfg)
 
     assert names_a == names_b
     assert Xc_a.shape[0] == 24 and Xq_a.shape[0] == 8
@@ -154,14 +154,14 @@ def test_hybrid_forward_matches_sparse_tabular_pfn_bit_for_bit(tmp_path):
     backbone, tok, _ = _make_tiny_bert(tmp_path)
     torch.manual_seed(11)
     tab_head = SparseTabularCausalPFN(_tiny_v4_config()).eval()
-    opt_b_cfg = OptionBConfig(
+    mm_cfg = MultimodalPFNConfig(
         learned_temporal_dim=4,
         event_width=32,
         event_layers=1,
         event_heads=4,
         always_screen_learned_cols=False,
     )
-    model = MultimodalTabularPFN(backbone, tok, tab_head, opt_b_cfg, OPTION_A_PRESETS["struct_only"]).eval()
+    model = MultimodalTabularPFN(backbone, tok, tab_head, mm_cfg, EXPLICIT_FEATURE_PRESETS["struct_only"]).eval()
 
     rng = np.random.default_rng(19)
     n_ctx, n_q, p_exp, d_l = 40, 12, 20, 4
@@ -204,11 +204,11 @@ def test_hybrid_forward_matches_sparse_tabular_pfn_bit_for_bit(tmp_path):
     assert len(mem_keep.cate_idx) == tab_head.cfg.top_k_cate + d_l
 
 
-def test_option_b_gradient_flow_and_frozen_backbone(tmp_path):
+def test_multimodal_pfn_gradient_flow_and_frozen_backbone(tmp_path):
     backbone, tok, _ = _make_tiny_bert(tmp_path)
     torch.manual_seed(23)
     tab_head = SparseTabularCausalPFN(_tiny_v4_config())
-    opt_b_cfg = OptionBConfig(
+    mm_cfg = MultimodalPFNConfig(
         learned_temporal_dim=6,
         event_width=32,
         event_layers=1,
@@ -216,7 +216,7 @@ def test_option_b_gradient_flow_and_frozen_backbone(tmp_path):
         temporal_chunk_size=12,
         always_screen_learned_cols=True,
     )
-    feat_cfg = OptionAFeatureConfig(
+    feat_cfg = ExplicitFeatureConfig(
         include_nadir_peak=True,
         icd_svd_dim=4,
         sent_km_k=4,
@@ -225,7 +225,7 @@ def test_option_b_gradient_flow_and_frozen_backbone(tmp_path):
         sent_batch_size=16,
         sent_max_length=32,
     )
-    model = MultimodalTabularPFN(backbone, tok, tab_head, opt_b_cfg, feat_cfg)
+    model = MultimodalTabularPFN(backbone, tok, tab_head, mm_cfg, feat_cfg)
     model.train()
 
     # Clinical backbone MUST stay frozen and in eval mode even after model.train()
@@ -316,7 +316,7 @@ def test_warm_start_structured_encoder_from_run5_schema(tmp_path):
     torch.save({"step": 1200, "weights": long_model.state_dict()}, ckpt_dir / "best_checkpoint.pt")
 
     enc = StructuredTemporalEncoder(
-        OptionBConfig(learned_temporal_dim=8, event_width=32, event_layers=1, event_heads=4)
+        MultimodalPFNConfig(learned_temporal_dim=8, event_width=32, event_layers=1, event_heads=4)
     )
     info = enc.load_from_longitudinal_checkpoint(ckpt_dir)
     assert info["source_step"] == 1200
@@ -330,31 +330,31 @@ def test_warm_start_structured_encoder_from_run5_schema(tmp_path):
 
     # Mismatched event_width must raise ValueError rather than silently skipping encoder tensors
     bad_enc = StructuredTemporalEncoder(
-        OptionBConfig(learned_temporal_dim=8, event_width=64, event_layers=1, event_heads=4)
+        MultimodalPFNConfig(learned_temporal_dim=8, event_width=64, event_layers=1, event_heads=4)
     )
     with pytest.raises(ValueError, match="Shape/key mismatch"):
         bad_enc.load_from_longitudinal_checkpoint(ckpt_dir)
 
 
-def test_train_resume_and_evaluate_option_b_end_to_end(tmp_path):
+def test_train_resume_and_evaluate_multimodal_pfn_end_to_end(tmp_path):
     _, _, bert_dir = _make_tiny_bert(tmp_path)
-    tab_dir = tmp_path / "tab_v4_mock"
+    tab_dir = tmp_path / "tab_mock"
     tab_dir.mkdir()
     tab_head = SparseTabularCausalPFN(_tiny_v4_config())
     prior = PriorConfig(design_split="train", min_features=12, max_features=20)
     save_tabular_checkpoint(
-        tab_dir / "best_checkpoint.pt", tab_head, None, 100, {"mock": True}, prior
+        tab_dir / "checkpoint.pt", tab_head, None, 100, {"mock": True}, prior
     )
 
-    run_dir = tmp_path / "option_b_run"
-    opt_b_cfg = OptionBConfig(
+    run_dir = tmp_path / "multimodal_run"
+    mm_cfg = MultimodalPFNConfig(
         learned_temporal_dim=6,
         event_width=32,
         event_layers=1,
         event_heads=4,
         temporal_chunk_size=16,
     )
-    feat_cfg = OptionAFeatureConfig(
+    feat_cfg = ExplicitFeatureConfig(
         include_nadir_peak=True,
         icd_svd_dim=4,
         sent_km_k=4,
@@ -364,17 +364,18 @@ def test_train_resume_and_evaluate_option_b_end_to_end(tmp_path):
         sent_max_length=32,
     )
 
-    res1 = train_option_b(
+    res1 = train_multimodal_pfn(
         run_dir=run_dir,
         tabular_init_dir=tab_dir,
         backbone_path=bert_dir,
         design_bank_path=None,
         paraphrase_bank_path=None,
-        option_b_cfg=opt_b_cfg,
+        model_cfg=mm_cfg,
         feature_cfg=feat_cfg,
         steps=2,
         grad_accum_steps=2,
         multimodal_prob=0.5,
+        select_best_checkpoint=True,
         min_context_size=24,
         context_size=24,
         query_size=8,
@@ -407,17 +408,18 @@ def test_train_resume_and_evaluate_option_b_end_to_end(tmp_path):
     assert any(r["event"] == "eval" and r["step"] == 2 for r in lines)
 
     # Resume to step 3 cleanly
-    res2 = train_option_b(
+    res2 = train_multimodal_pfn(
         run_dir=run_dir,
         tabular_init_dir=tab_dir,
         backbone_path=bert_dir,
         design_bank_path=None,
         paraphrase_bank_path=None,
-        option_b_cfg=opt_b_cfg,
+        model_cfg=mm_cfg,
         feature_cfg=feat_cfg,
         steps=3,
         grad_accum_steps=2,
         multimodal_prob=0.5,
+        select_best_checkpoint=True,
         min_context_size=24,
         context_size=24,
         query_size=8,
@@ -441,10 +443,10 @@ def test_train_resume_and_evaluate_option_b_end_to_end(tmp_path):
         resume=True,
     )
     assert res2["step"] == 3
-    loaded_model, loaded_meta = load_option_b_run(run_dir, device="cpu", prefer_best=False)
+    loaded_model, loaded_meta = load_multimodal_pfn_run(run_dir, device="cpu", prefer_best=False)
     assert loaded_meta["step"] == 3
 
-    ev = evaluate_option_b(
+    ev = evaluate_multimodal_pfn(
         loaded_model,
         seed=42,
         studies=2,
@@ -482,73 +484,49 @@ def test_eval_multimodal_suite_helpers():
     assert s["cate_rmse"] < 0.06
     assert s["within_r"] > 0.9
 
-    assert mod.infer_tabular_names("artifacts/tabular_causal_pfn_v4_h200") == ("Tabular v4", "PFN-v4")
-    assert mod.infer_tabular_names("artifacts/tabular_causal_pfn_v5_h200") == ("Tabular v5", "PFN-v5")
-    assert mod.infer_option_b_names("artifacts/longitudinal_option_b_v6") == ("Option B (v6)", "Option-B v6")
-    assert mod.infer_option_b_names("artifacts/longitudinal_option_b_v7") == ("Option B (v7)", "Option-B v7")
+    assert mod.infer_tabular_names("artifacts/SparseTabularCausalPFN_2026-12-09") == (
+        "Tabular (SparseTabularCausalPFN_2026-12-09)",
+        "PFN (SparseTabularCausalPFN_2026-12-09)",
+    )
+    assert mod.infer_multimodal_names("artifacts/MultimodalTabularPFN_2026-12-09") == (
+        "MultimodalTabularPFN (MultimodalTabularPFN_2026-12-09)",
+        "MultimodalPFN (MultimodalTabularPFN_2026-12-09)",
+    )
 
-    # Legacy JSON keys (tabular_v4_dir / suite2_llm16) still render cleanly
+    s22 = dict(s, cohorts=22)
     md = mod.build_markdown_summary(
         {
             "meta": {
-                "tabular_v4_dir": "artifacts/tabular_causal_pfn_v4_h200",
-                "tabular_v4_step": 40000,
-                "run5_dir": "artifacts/longitudinal_tinyoncbert_v5",
-                "run5_step": 1200,
-                "option_b_dir": None,
-                "option_b_step": None,
-            },
-            "suite2_llm16": {
-                "overall": {"800": {"PFN-v4 (s40000) [option_a_full]": s}},
-                "by_group": {},
-            },
-        }
-    )
-    assert "Option A / Tabular v4 Evaluation Summary" in md
-    assert "PFN-v4 (s40000) [option_a_full]" in md
-    assert "Suite 2: 1 Full-LLM Realistic Cohorts" in md
-
-    # Canonical version-agnostic JSON keys (tabular_dir / suite2_llm_realistic)
-    s22 = dict(s, cohorts=22)
-    md_v7 = mod.build_markdown_summary(
-        {
-            "meta": {
-                "tabular_dir": "artifacts/tabular_causal_pfn_v5_h200",
+                "tabular_dir": "artifacts/SparseTabularCausalPFN_2026-12-09",
                 "tabular_step": 45000,
+                "tabular_name": "SparseTabularCausalPFN (2026-12-09)",
                 "extra_tabular_runs": [
                     {
-                        "dir": "artifacts/tabular_causal_pfn_v4_h200",
-                        "step": 40000,
-                        "name": "Tabular v4",
-                        "label": "PFN-v4 (s40000)",
+                        "dir": "artifacts/archive/SparseTabularCausalPFN_2026-12-08",
+                        "step": 45000,
+                        "name": "SparseTabularCausalPFN (2026-12-08)",
+                        "label": "SparseTabularCausalPFN_2026-12-08 (s45000)",
                     }
                 ],
-                "run5_dir": "artifacts/longitudinal_tinyoncbert_v5",
+                "run5_dir": "artifacts/archive/CausalStudyModel_2026-11-18",
                 "run5_step": 1200,
-                "option_b_runs": [
+                "multimodal_runs": [
                     {
-                        "dir": "artifacts/longitudinal_option_b_v6",
-                        "step": 800,
-                        "name": "Option B (v6)",
-                        "label": "Option-B v6 (s800)",
-                    },
-                    {
-                        "dir": "artifacts/longitudinal_option_b_v7",
-                        "step": 1100,
-                        "name": "Option B (v7)",
-                        "label": "Option-B v7 (s1100)",
+                        "dir": "artifacts/MultimodalTabularPFN_2026-12-09",
+                        "step": 1500,
+                        "name": "MultimodalTabularPFN (2026-12-09)",
+                        "label": "MultimodalTabularPFN_2026-12-09 (s1500)",
                     },
                 ],
             },
             "suite2_llm_realistic": {
-                "overall": {"800": {"Option-B v7 (s1100)": s22}},
+                "overall": {"800": {"MultimodalTabularPFN_2026-12-09 (s1500)": s22}},
                 "by_group": {},
             },
         }
     )
-    assert "# Option A / Tabular v5 Evaluation Summary" in md_v7
-    assert "**Tabular v5 checkpoint:**" in md_v7
-    assert "**Tabular v4 checkpoint:**" in md_v7
-    assert "**Option B (v6) checkpoint:**" in md_v7
-    assert "**Option B (v7) checkpoint:**" in md_v7
-    assert "Suite 2: 22 Full-LLM Realistic Cohorts" in md_v7
+    assert "# Explicit Multimodal / SparseTabularCausalPFN (2026-12-09) Evaluation Summary" in md
+    assert "**SparseTabularCausalPFN (2026-12-09) checkpoint:**" in md
+    assert "**SparseTabularCausalPFN (2026-12-08) checkpoint:**" in md
+    assert "**MultimodalTabularPFN (2026-12-09) checkpoint:**" in md
+    assert "Suite 2: 22 Full-LLM Realistic Cohorts" in md

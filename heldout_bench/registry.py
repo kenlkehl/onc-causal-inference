@@ -1,4 +1,4 @@
-"""Arms, corpora, draw schedules, and seeds (spec sections 1, 4, 7, 9)."""
+"""Arms, corpora, draw schedules, and seeds (spec sections 1, 4, 7, 9, 2026-12-09)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,12 @@ import secrets
 import numpy as np
 
 ARM_CODES = {"pilot": 9, "validation": 1, "test_iid": 2, "test_shift": 3}
-GENERATOR_CODES = {"notes_only": 1, "longitudinal": 2}
+GENERATOR_CODES = {
+    "notes_only": 1,
+    "longitudinal": 2,
+    "longitudinal_no_pros": 3,
+    "pros_only": 4,
+}
 PURPOSE_CODES = {
     "world": 1,
     "mechanism": 2,
@@ -26,7 +31,9 @@ PUBLISHED_ENTROPY = {
     "pilot": 141421356237309504880168872420969807856,
 }
 SEALED_ARMS = ("test_iid", "test_shift")
-GENERATORS = ("notes_only", "longitudinal")
+RENDERED_GENERATORS = ("notes_only", "longitudinal")
+DERIVED_GENERATORS = ("longitudinal_no_pros", "pros_only")
+GENERATORS = (*RENDERED_GENERATORS, *DERIVED_GENERATORS)
 
 VALIDATION_CONTEXTS = ("hnscc", "dlbcl", "mesothelioma", "aml_older")
 SHIFT_CONTEXTS = ("anal_scc", "sarcoma", "net", "hodgkin")
@@ -35,6 +42,8 @@ PRIMARY_V = ("V1", "V2", "V3", "V4", "V5")
 LONGITUDINAL_IID = ("L1", "L2", "L3")
 SHIFT_NOTES = ("S1", "S2", "S3")
 SHIFT_LONGITUDINAL = ("S1", "S2", "S3", "L4", "L5", "L6")
+EQUITY_CLASSES = ("E1", "E2")
+PRESENCE_CLASSES = ("P1_burst", "P2_dropout", "P2_pro_only", "P3_cross")
 SECONDARY_CELLS = ("secondary_mnar", "secondary_latent", "secondary_positivity")
 REGIMES = ("benefit", "harm", "crossover", "null")
 
@@ -42,6 +51,7 @@ QUERY_SIZE = 200
 POOL_SIZE = 5000
 CONTEXT_SIZES = (100, 200, 400, 800, 2000, 5000)
 BLOCK_SIZE = 1100
+ORACLE_SUBDIR = "heldout_2026-12-09"
 
 
 @dataclass(frozen=True)
@@ -79,54 +89,124 @@ ARMS: dict[str, ArmConfig] = {
 }
 
 
-def _cycle(items: tuple[str, ...], n: int) -> list[str]:
-    return [items[i % len(items)] for i in range(n)]
-
-
 def draw_schedule(arm: str, generator: str) -> list[tuple[str, str]]:
-    """Unshuffled ``(mechanism, cell)`` list for one corpus (spec section 4)."""
+    """Unshuffled ``(mechanism, cell)`` list for one corpus (spec section 4, 2026-12-09)."""
 
-    primary = "primary"
+    p = "primary"
     if arm == "pilot":
-        return [("V1", primary), ("V4", primary)]
+        return {
+            "notes_only": [("V1", p), ("E1", p), ("E2", p), ("P3_cross", p)],
+            "longitudinal": [("V1", p), ("L1", p), ("P1_burst", p), ("P2_dropout", p)],
+            "longitudinal_no_pros": [("V1", p), ("E1", p), ("P1_burst", p), ("P3_cross", p)],
+            "pros_only": [("P2_pro_only", p)] * 4,
+        }[generator]
+
     if generator == "notes_only":
-        plan = {
-            "validation": (10, 2, ()),
-            "test_iid": (9, 3, SHIFT_NOTES + SHIFT_NOTES[:1]),
-            "test_shift": (6, 2, _cycle(SHIFT_NOTES, 8)),
-        }[arm]
-        n_primary, n_secondary, shift = plan
-        out = [(m, primary) for m in _cycle(PRIMARY_V, n_primary)]
-        out += [("V", cell) for cell in _cycle(SECONDARY_CELLS, n_secondary)]
-        out += [(m, primary) for m in shift]
-        return out
+        if arm == "validation":
+            # 16 draws/corpus: 5 V + 2 S + 3 E1 + 1 E2 + 2 P3_cross + 3 secondary
+            return [
+                *((m, p) for m in PRIMARY_V),
+                ("S1", p), ("S2", p),
+                ("E1", p), ("E1", p), ("E1", p), ("E2", p),
+                ("P3_cross", p), ("P3_cross", p),
+                ("V", "secondary_mnar"), ("V", "secondary_latent"), ("V", "secondary_positivity"),
+            ]
+        if arm == "test_iid":
+            # 20 draws/corpus: 5 V + 3 S + 4 E1 + 2 E2 + 3 P3_cross + 3 secondary
+            return [
+                *((m, p) for m in PRIMARY_V),
+                ("S1", p), ("S2", p), ("S3", p),
+                ("E1", p), ("E1", p), ("E1", p), ("E1", p),
+                ("E2", p), ("E2", p),
+                ("P3_cross", p), ("P3_cross", p), ("P3_cross", p),
+                ("V", "secondary_mnar"), ("V", "secondary_latent"), ("V", "secondary_positivity"),
+            ]
+        if arm == "test_shift":
+            # 20 draws/corpus: 4 V + 6 S + 3 E1 + 2 E2 + 3 P3_cross + 2 secondary
+            return [
+                ("V1", p), ("V2", p), ("V4", p), ("V5", p),
+                ("S1", p), ("S1", p), ("S2", p), ("S2", p), ("S3", p), ("S3", p),
+                ("E1", p), ("E1", p), ("E1", p),
+                ("E2", p), ("E2", p),
+                ("P3_cross", p), ("P3_cross", p), ("P3_cross", p),
+                ("V", "secondary_mnar"), ("V", "secondary_latent"),
+            ]
+
     if generator == "longitudinal":
-        plan = {
-            "validation": (6, 0, 6, ()),
-            "test_iid": (5, 1, 6, ("S1", "L4", "L5", "L6")),
-            "test_shift": (4, 0, 4, _cycle(SHIFT_LONGITUDINAL, 8)),
-        }[arm]
-        n_v, n_secondary, n_l, shift = plan
-        out = [(m, primary) for m in _cycle(PRIMARY_V, n_v)]
-        out += [("V", "secondary_mnar") for _ in range(n_secondary)]
-        out += [(m, primary) for m in _cycle(LONGITUDINAL_IID, n_l)]
-        out += [(m, primary) for m in shift]
-        return out
-    raise ValueError(f"unknown generator {generator!r}")
+        if arm == "validation":
+            # 16 draws/corpus: 5 V + 3 L + 2 E1 + 1 E2 + 2 P1_burst + 1 P2_dropout + 1 P3_cross + 1 secondary_mnar
+            return [
+                *((m, p) for m in PRIMARY_V),
+                ("L1", p), ("L2", p), ("L3", p),
+                ("E1", p), ("E1", p), ("E2", p),
+                ("P1_burst", p), ("P1_burst", p),
+                ("P2_dropout", p), ("P3_cross", p),
+                ("V", "secondary_mnar"),
+            ]
+        if arm == "test_iid":
+            # 20 draws/corpus: 4 V + 6 L + 1 S1 + 2 E1 + 1 E2 + 2 P1_burst + 2 P2_dropout + 1 P3_cross + 1 secondary_mnar
+            return [
+                ("V1", p), ("V2", p), ("V3", p), ("V4", p),
+                ("L1", p), ("L2", p), ("L3", p), ("L4", p), ("L5", p), ("L6", p),
+                ("S1", p),
+                ("E1", p), ("E1", p), ("E2", p),
+                ("P1_burst", p), ("P1_burst", p),
+                ("P2_dropout", p), ("P2_dropout", p),
+                ("P3_cross", p),
+                ("V", "secondary_mnar"),
+            ]
+        if arm == "test_shift":
+            # 20 draws/corpus: 2 V + 3 S + 6 L + 2 E1 + 1 E2 + 2 P1_burst + 2 P2_dropout + 2 P3_cross
+            return [
+                ("V1", p), ("V4", p),
+                ("S1", p), ("S2", p), ("S3", p),
+                ("L1", p), ("L2", p), ("L3", p), ("L4", p), ("L5", p), ("L6", p),
+                ("E1", p), ("E1", p), ("E2", p),
+                ("P1_burst", p), ("P1_burst", p),
+                ("P2_dropout", p), ("P2_dropout", p),
+                ("P3_cross", p), ("P3_cross", p),
+            ]
+
+    if generator == "longitudinal_no_pros":
+        if arm == "validation":
+            # 12 draws/corpus: zero PRO-dependent mechanisms!
+            return [
+                ("V1", p), ("V3", p), ("V4", p),
+                ("L1", p), ("L2", p),
+                ("E1", p), ("E1", p), ("E2", p),
+                ("P1_burst", p), ("P1_burst", p),
+                ("P3_cross", p), ("P3_cross", p),
+            ]
+        if arm == "test_iid":
+            return [
+                ("V1", p), ("V4", p), ("S1", p),
+                ("L1", p), ("L2", p), ("L5", p),
+                ("E1", p), ("E1", p), ("E2", p),
+                ("P1_burst", p), ("P1_burst", p),
+                ("P3_cross", p),
+            ]
+        if arm == "test_shift":
+            return [
+                ("V1", p), ("S1", p), ("S2", p),
+                ("L1", p), ("L4", p), ("L5", p), ("L6", p),
+                ("E1", p), ("E1", p), ("E2", p),
+                ("P1_burst", p), ("P3_cross", p),
+            ]
+
+    if generator == "pros_only":
+        if arm in ("validation", "test_iid", "test_shift"):
+            # 8 draws/corpus: 100% identifiable strictly from the PRO stream alone.
+            return [("P2_pro_only", p)] * 8
+
+    raise ValueError(f"unknown arm/generator combination ({arm!r}, {generator!r})")
 
 
-#: Draws appended after a corpus's shuffled schedule, at the next draw indices,
-#: so the scheduled draws are unchanged: the validation arm's only
-#: structural-positivity and longitudinal MNAR draws, which exercise those
-#: cells' scoring and projection before any test arm exists.
-SUPPLEMENT_DRAWS: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {
-    ("validation", "notes_only"): (("V", "secondary_positivity"),),
-    ("validation", "longitudinal"): (("V", "secondary_mnar"),),
-}
+#: No legacy supplement draws are needed; all secondary cells live in ``draw_schedule``.
+SUPPLEMENT_DRAWS: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {}
 
 
 def supplement_schedule(arm: str, generator: str) -> list[tuple[str, str]]:
-    """``(mechanism, cell)`` of the draws appended after the shuffled schedule."""
+    """``(mechanism, cell)`` of any draws appended after the shuffled schedule."""
 
     return list(SUPPLEMENT_DRAWS.get((arm, generator), ()))
 
@@ -163,7 +243,7 @@ def entropy_for(arm: str, sealed_root: str | Path | None = None, *, create: bool
         return PUBLISHED_ENTROPY[arm]
     if sealed_root is None:
         raise ValueError(f"the {arm} arm needs the sealed root for its entropy")
-    path = Path(sealed_root) / "heldout_v1" / "test_entropy.json"
+    path = Path(sealed_root) / ORACLE_SUBDIR / "test_entropy.json"
     if path.is_file():
         return int(json.loads(path.read_text(encoding="utf-8"))["entropy"])
     if not create:

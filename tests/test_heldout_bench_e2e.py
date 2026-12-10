@@ -10,7 +10,14 @@ import pytest
 
 from heldout_bench import cli as bench_cli
 from heldout_bench import export, registry
-from heldout_bench.export import ExportError, arm_paths, finalize_arm, generate_corpus, verify_arm
+from heldout_bench.export import (
+    ExportError,
+    arm_paths,
+    derive_partial_stream_corpora,
+    finalize_arm,
+    generate_corpus,
+    verify_arm,
+)
 from heldout_bench.transport import FakeChatClient, echo_note
 from oci.evaluation import sealed
 from oci.evaluation.cate_metrics import CohortPrediction
@@ -62,27 +69,37 @@ def _generate(arm, generator, paths, entropy, cache):
 def test_pilot_export_reader_and_sealed_evaluator(small_arms, tmp_path):
     paths = arm_paths("pilot", tmp_path / "inputs")
     entropy = registry.entropy_for("pilot")
-    for generator in registry.GENERATORS:
+    for generator in registry.RENDERED_GENERATORS:
         summary = _generate("pilot", generator, paths, entropy, paths.request_cache)
-        assert summary["patients_kept"] >= 34 and summary["draws"] == 2
+        assert summary["patients_kept"] >= 34 and summary["draws"] == 4
+    index, context, corpus = registry.ARMS["pilot"].corpora()[0]
+    derived = derive_partial_stream_corpora("pilot", index, context, corpus, entropy=entropy, paths=paths, n_simulated=4000)
+    assert len(derived) == 2
     manifest = finalize_arm(paths)
     assert not any("oracle" in name for name in manifest["files"])
-    assert verify_arm(paths)["cohorts"] == 2 * 2 * 2
+    assert verify_arm(paths)["cohorts"] == 4 * 4 * 2
 
     reader = HeldoutInputReader(tmp_path / "inputs", ["pilot"])
     specs = reader.cohorts()
-    assert len(specs) == 8
+    assert len(specs) == 32
     for spec in specs:
         inputs = reader.inputs(spec)
         assert set(inputs.patients.columns) <= set(INPUT_COLUMNS)
         assert len(inputs.query) == 10 and inputs.n_ctx == spec.n_ctx
         assert set(np.unique(inputs.t_ctx)) == {0.0, 1.0}
         frame = inputs.patients
-        assert frame["clinical_text"].str.contains(r"\[Day -\d+\]").all()
-        if spec.generator == "longitudinal":
+        if spec.generator == "pros_only":
+            assert (frame["clinical_text"] == "").all()
+            assert all(len(v) == 0 for v in frame["labs"])
+            assert all(len(v) == 0 for v in frame["notes"])
+        else:
+            assert frame["clinical_text"].str.contains(r"\[Day -\d+\]").all()
+        if spec.generator in ("longitudinal", "longitudinal_no_pros"):
             assert all(len(v) > 0 for v in frame["labs"])
         else:
             assert all(len(v) == 0 for v in frame["labs"])
+        if spec.generator == "longitudinal_no_pros":
+            assert all(len(v) == 0 for v in frame["pros"])
     # Rerunning a finished corpus is a no-op; the same request cache gives identical files.
     before = (paths.corpus_input("notes_only", "cll_01") / "patients.parquet").read_bytes()
     _generate("pilot", "notes_only", paths, entropy, paths.request_cache)
@@ -118,7 +135,7 @@ def test_test_arm_keeps_oracle_and_cache_under_the_sealed_root(small_arms, tmp_p
     assert sealed_root.resolve() in paths.oracle_dir.parents and sealed_root.resolve() in paths.cache_dir.parents
     entropy = registry.entropy_for("test_iid", paths.sealed_root, create=True)
     summary = _generate("test_iid", "notes_only", paths, entropy, paths.request_cache)
-    assert summary["draws"] == 16
+    assert summary["draws"] == 20
     finalize_arm(paths)
     assert (inputs / "test_iid" / "SEALED").is_file()
     assert not list((inputs / "test_iid").rglob("oracle"))
@@ -156,7 +173,7 @@ def test_supplement_draws_append_without_touching_scheduled_draws(small_arms, tm
     paths = arm_paths("pilot", tmp_path / "inputs")
     entropy = registry.entropy_for("pilot")
     cache = tmp_path / "cache"
-    for generator in registry.GENERATORS:
+    for generator in registry.RENDERED_GENERATORS:
         _generate("pilot", generator, paths, entropy, cache)
     before = snapshot(tmp_path / "inputs")
     monkeypatch.setattr(registry, "SUPPLEMENT_DRAWS", {
@@ -169,21 +186,21 @@ def test_supplement_draws_append_without_touching_scheduled_draws(small_arms, tm
     changed = {name for name in before if after.get(name) != before[name]}
     assert all(name.endswith(("episodes.json", "corpus.json")) for name in changed), changed
     added = sorted(set(after) - set(before))
-    assert added and all("/d02." in name or "/d02.parquet" in name for name in added), added
+    assert added and all("/d04." in name or "/d04.parquet" in name for name in added), added
     for generator, cell in (("notes_only", "secondary_positivity"), ("longitudinal", "secondary_mnar")):
         episodes = json.loads((paths.corpus_input(generator, "cll_01") / "episodes.json").read_text())
-        assert [d["dgp"] for d in episodes["draws"]] == ["d00", "d01", "d02"]
-        meta = json.loads((paths.corpus_oracle(generator, "cll_01") / "d02.json").read_text())
+        assert [d["dgp"] for d in episodes["draws"]] == ["d00", "d01", "d02", "d03", "d04"]
+        meta = json.loads((paths.corpus_oracle(generator, "cll_01") / "d04.json").read_text())
         assert meta["cell"] == cell
-    oracle = pd.read_parquet(paths.corpus_oracle("notes_only", "cll_01") / "d02.parquet")
+    oracle = pd.read_parquet(paths.corpus_oracle("notes_only", "cll_01") / "d04.parquet")
     assert not oracle["true_in_overlap"].all()
-    oracle = pd.read_parquet(paths.corpus_oracle("longitudinal", "cll_01") / "d02.parquet")
+    oracle = pd.read_parquet(paths.corpus_oracle("longitudinal", "cll_01") / "d04.parquet")
     assert not np.array_equal(oracle["true_ite_identified"], oracle["true_ite"])
     # Rerunning is a no-op, and a corpus generated with the supplement from the start agrees.
     assert bench_cli.main(args) == 0
     assert snapshot(tmp_path / "inputs") == after
     fresh = arm_paths("pilot", tmp_path / "fresh")
-    for generator in registry.GENERATORS:
+    for generator in registry.RENDERED_GENERATORS:
         index, context, corpus = registry.ARMS["pilot"].corpora()[0]
         client = FakeChatClient(echo_note, model="fake-echo", cache_dir=cache)
         generate_corpus("pilot", generator, index, context, corpus, entropy=entropy, client=client,
@@ -193,4 +210,4 @@ def test_supplement_draws_append_without_touching_scheduled_draws(small_arms, tm
 
     assert data(snapshot(tmp_path / "fresh")) == data(after)
     finalize_arm(paths)
-    assert verify_arm(paths)["cohorts"] == 2 * 3 * 2
+    assert verify_arm(paths)["cohorts"] == 2 * 5 * 2

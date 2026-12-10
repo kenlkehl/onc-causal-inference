@@ -231,159 +231,78 @@ types. Output columns are `patient_id`, `risk_control`, `risk_treated`,
 `outside_overlap`. If either arm has fewer than five context patients, `predict` warns
 on `stderr`.
 
-## Multimodal Tabular Composition (Option A) and Continued Multimodal Pre-Training (Option B / v6–v7)
+## Explicit Multimodal Composition (`ExplicitMultimodalFeaturizer`) and Stage-3 Pre-Training (`MultimodalTabularPFN`)
 
-In addition to end-to-end `CausalStudyModel` training, `oci/longitudinal/option_b.py`
+In addition to end-to-end `CausalStudyModel` training, `oci/longitudinal/multimodal_pfn.py`
 provides two **zero-shot** multimodal causal foundation-model architectures built on top of
 frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalPFN`
 (`oci.tabular_pfn`):
 
-1. **Option A — Zero-Shot Composition (`extract_option_a_features`):**
+1. **Zero-Shot Explicit Multimodal Composition (`extract_explicit_features` / `ExplicitMultimodalFeaturizer`):**
    Converts each study's longitudinal records strictly on context rows into an unmixed
-   tabular matrix and runs a single zero-shot forward pass of a frozen tabular PFN
-   (v4 or v5) with zero multimodal training.
-   - **Default lean preset (`sent_256`, `476` cols):** `220`-d `patient_summary_vector` +
-     `256`-d context-fitted frozen `TinyOncBERT` spherical k-means sentence MaxSim.
-     Empirically outperformed wider collinear tables zero-shot on Full-LLM cohorts at
-     `N_ctx = 800`.
-   - **Optional ablations (`OPTION_A_PRESETS`):** `struct_only` (`220`), `sent_256_lex_128`
-     (`604`), `option_a_temp128` (`693`), and `option_a_full` (`1,077` = `220` summary +
-     `153` NaN-preserving nadir/peak/delta + `64` ICD/CPT SVD + `256` all-note SentKM +
-     `256` latest-note SentKM + `128` LexSVD).
+   tabular matrix and runs a single zero-shot forward pass of a frozen `SparseTabularCausalPFN`
+   with zero multimodal training.
+   - **Production preset (`multimodal_presence_2026-12-09`):** `220`-d `patient_summary_vector` +
+     **`64`-d `patient_presence_vector`** (48-d within-stream counts/burstiness/gaps/recency/dropout
+     across `labs`, `vitals`, `encounters`, `pros` plus acute inpatient/ED streaks, and 16-d
+     cross-modal multi-stream burst/asymmetry stats) + **always-on `26`-d note timeline & cadence**
+     (`extract_note_timeline_and_cadence_features`) + `256`-d balanced `SentKM` + `128`-d `[MASK]`-anchored
+     `NumKM` (`tau = 0.70`) + `192`-d context-only correlation-deduplicated clinical TF-IDF (`max_corr = 0.60`).
+     Handles every partial modality subset cleanly (`notes_only`, `longitudinal`, `longitudinal_no_pros`,
+     `pros_only`, `labs_only`).
+   - **Additional presets (`EXPLICIT_FEATURE_PRESETS`):** `sent_256` (`476`), `struct_only` (`220`),
+     `sent_256_lex_128` (`604`), `explicit_temp128` (`693`), `explicit_full` (`1,077`), and
+     `sent_256_num_128_tfidf_192`.
    - **Production benchmark suite:** `scripts/eval_multimodal_suite.py` /
      `scripts/run_multimodal_eval_h200.sh` evaluates real OCI Stage-2 catalogs, Full-LLM
      realistic cohorts, complex out-of-family Full-LLM cohorts, and complex tabular
-     `S7`–`S12b` stress cohorts head-to-head against Run 5 and one or more Option B
-     checkpoints via `--option-b-run-dir` (repeatable).
+     `S7`–`S12b` stress cohorts head-to-head against one or more `MultimodalTabularPFN`
+     checkpoints via `--multimodal-run-dir` (repeatable).
 
-2. **Option B (`v6 / v7`) — Continued Multimodal Pre-Training for Zero-Shot Use (`MultimodalTabularPFN`):**
-   Option B is **not** per-dataset applied fitting (compare `oci/longitudinal/adapt.py`
-   for single-dataset factual adaptation); it is a second phase of **synthetic foundation-model
-   pre-training** that produces a general zero-shot multimodal checkpoint:
-   - Keeps `TinyOncBERT` permanently frozen in `eval()` mode (preserving Full-LLM prose
-     generalization and avoiding 10× BERT backprop overhead).
-   - Keeps all explicit Option-A columns unmixed and appends `24` trainable temporal columns
-     produced by a lightweight `StructuredTemporalEncoder` (4 structured stream
-     `EventTransformer`s + `CrossModalTimeline` over `labs`, `vitals`, `encounters`, `pros`,
-     warm-started from all 203 structured tensors of Run 5 `best_checkpoint.pt`).
-   - Warm-starts a `SparseTabularCausalPFN` head (`v4` or `v5`) and trains jointly via an
-     exact differentiable hybrid forward pass (preserving `NaN` handling on explicit columns
-     with zero `NaN` grads while backpropagating cleanly through the ARD LOO-CV ridge solvers
-     and residual Two-Way TabPFN into `StructuredTemporalEncoder`).
-   - Supports **2-way (`v6`)** or **3-way (`v7`) mixed synthetic episode streams** with
-     differential LRs (`temporal_lr=2e-4`, `tabular_lr=3e-5`) and proximal L2-SP anchor
-     regularization (`1e-4`) toward the initial tabular checkpoint:
-     - **Long-note pan-cancer MMAI v23 (`oci/longitudinal/mmai_v23.py`, optional 35% in `v7`):**
-       Enforces exact patient-disjointness from `TinyOncBERT`'s curated note cutoff
-       (`notes_read = 564,224` in `artifacts/tinyoncbert_6l_384d/work/curated/manifest.json`),
-       isolating the `37,631` `v23` `train` patients never read by `TinyOncBERT`
-       (`37,421` with ≥1 non-empty sentence in `train_unseen`, ~53% of `v23` `train`) while
-       keeping `validation` (`8,422` cached / `8,470` total) and `test` (`8,296` cached /
-       `8,340` total) strictly reserved for zero-shot evaluation. Uses balanced round-robin
-       head/tail multi-note sentence extraction (`note_sentences_balanced`, cap `320` clauses
-       across all ~14 notes/patient) pre-embedded once into a memory-mapped fp16 cache
-       (`artifacts/mmai_v23_option_b_cache`), paired with `579` train-only clinical covariates
-       extracted from `mmai-clinical-extraction-v4` (`250` positive biomarkers, `100`
-       tested-negative biomarkers, `100` drug agents, plus `129` TNM/staging, sites,
-       histologies, alteration classes, settings, responses, discontinuation reasons,
-       toxicities, metastatic sites, clinical events, procedures, and note-parsed demographics;
-       refreshable in-place on CPU in ~7.5 min via
-       `python -m oci.longitudinal.mmai_v23 rebuild-factors`) and GPU chunked context-only
-       SentKM MaxSim (`< 50 MB` VRAM) re-equated on the fly across single-cancer (65%) and
-       pan-cancer (35%) cohorts in notes-only (55%) and hybrid structured+long-note (45%) modes
-       across 4 causal DGP regimes (`sparse_clinical`, `null_hte`, `epistatic_subgroup`,
-       `dense_nonlinear`).
-     - **5-stream longitudinal simulator (`nemotron_5000.json.gz` `split == "train"` +
-       `nemotron_5000_paraphrases.json.gz`; 50% in `v6`, 25% in `v7`):** outcome, CATE, and
-       propensity losses across labs, vitals, encounters, PROs, and notes.
-     - **Pure-tabular replay (`oci.tabular_pfn.prior.sample_tabular_study`; 50% in `v6`, 40%
-       in `v7`):** matches the initial tabular checkpoint's exact `PriorConfig` with full
-       6-class role and screener supervision to prevent tabular forgetting.
-   - **Validation selection & host-RAM hardening (`v7`):** Executes `v23` episode generation
-     directly in the main process (reading only fp16 memmaps, zero worker duplication), caps
-     worker arena fragmentation (`MALLOC_ARENA_MAX=2 TOKENIZERS_PARALLELISM=false
-     NUM_WORKERS=3`), evaluates both `nemotron_5000` held-out and `mmai/v23` `validation`
-     every 100 steps, and selects `best_checkpoint.pt` by the 50/50 composite
-     `selection_cate_rmse = 0.5 * (long_cate_rmse + v23_cate_rmse)`.
-   - **End-to-End Text + Numeric Pipeline (`v8`, `oci/longitudinal/note_numbers.py` +
-     `oci/models/htr_number_summary.py`):** Solves `SentKM`'s blindness to continuous numerical
-     magnitudes in raw clinical prose (`age`, `NLR`, `creatinine clearance`, labs, vitals, tumor
-     dimensions) by combining **two complementary numeric channels** with context-only lexical SVD:
-     1. **Channel A — Study-Adaptive `[MASK]`-Anchored `NumKM` (`num_km_k = 128`, `tau = 0.70`,
-        explicit continuous columns):** Reuses HTR's `HTR_NUMBER_PATTERN` to detect numeric
-        measurements while skipping clinical identifiers (`R05.9`, `T2N0`, `BRCA1`), dates,
-        hyphenated specimen IDs, and list bullets; replaces each number span with whitespace-padded
-        `[MASK]` so frozen `TinyOncBERT` emits value-invariant contextual anchor states (grouping
-        `age 52` and `age 81` into one concept and deduplicating masked templates across patients).
-        Strictly context-only GPU spherical k-means routes mentions to their best centroid (`>= tau`)
-        and populates exact latest-in-timeline `float32` scalar values with genuine `NaN`
-        missingness plus context-only outlier winsorization and heavy-tail `log1p` — giving
-        `SparseTabularCausalPFN` true continuous numeric columns for its `[X, X^2, tanh(1.5 X),
-        M_c]` ARD and pairwise interaction solver.
-     2. **Channel B — Trainable 5-Stream `NoteNumberTemporalEncoder` reusing HTR
-        `ChunkNumberSummary` (`enable_note_numeric_stream = True`, `learned_temporal_dim = 32`):**
-        Directly embeds HTR's Gorishniy periodic `log1p(v)` + gated `[ctx, val, ctx * val]`
-        zero-initialized multi-query `ChunkNumberSummary` per chronological note onto per-note
-        pooled `TinyOncBERT` embeddings (zero extra BERT pass), feeding a 5th `EventTransformer`
-        (`note_num`) alongside `labs`, `vitals`, `encounters`, and `pros` into a 5-modality
-        `CrossModalTimeline`. Works seamlessly on both hybrid EHR+notes cohorts and strictly
-        notes-only charts (including cached `mmai/v23` v2 episodes and `nemotron_5000` 35%
-        notes-only dropout episodes).
-     3. **`mmai/v23` v2 Cache (`CACHE_FORMAT_VERSION = 2`) & Rebalanced 3-Way Replay:**
-        `prepare_mmai_v23_cache_v8_h200.sh` adds compact memory-mapped sidecars (`num_embs`,
-        `num_vals`, `num_pos`, `num_note_local`, `note_embs`, `note_days`, sparse CSR `lex_csr_*`,
-        and `29` note-verified continuous clinical measurements & longitudinal deltas across ECOG,
-        tumor cm, CBC/CMP labs, BP, BMI, PD-L1/Ki-67/TMB, tumor markers) strictly preserving
-        `TinyOncBERT`-disjoint splits (`train_unseen` / `validation` / `test`, keeping `test`
-        reserved). `run_longitudinal_option_b_v8_h200.sh` trains `1,500` steps on `sent_256_num_128_lex_64`
-        with rebalanced `50%` pure-tabular replay / `25%` `mmai/v23` v2 / `25%` `nemotron_5000`
-        (`35%` notes-only dropout) and tighter L2-SP anchor (`2e-4`) to combine raw-note numeric
-        causality with `v6`-grade sparse tabular ATE calibration.
-   - **Production 3-Stage Multimodal Pipeline (`scripts/train_multimodal_pfn_h200.sh`;
-     see [design note](design_notes/frozen_head_multimodal_pfn.md)):**
-     Consolidates the final architecture into a clean, self-contained 3-stage training recipe with
-     **zero legacy warm-start chain**:
-     1. **Stage 1 (frozen):** Distilled clinical text encoder (`TinyOncBERT`, `artifacts/tinyoncbert_6l_384d`).
-     2. **Stage 2 (base head):** Pure-tabular causal foundation model (`SparseTabularCausalPFN`,
-        `artifacts/tabular_causal_pfn_v5_h200`).
-     3. **Stage 3 (from scratch, two-phase selective co-adaptation):** Trains the 5-stream
-        `StructuredTemporalEncoder` (`labs`, `vitals`, `encounters`, `pros`, and chronological
-        notes with HTR's `ChunkNumberSummary` + zero-init residual embedding adapters
-        `--enable-text-adapter` for per-note and numeric-anchor states) cleanly from random
-        initialization alongside **context-only correlation-deduplicated unhashed clinical TF-IDF**
-        (`sent_256_num_128_tfidf_192`, `max_corr = 0.60`, `cand_vocab = 1500`):
-        - **Phase 3a (steps `1..250`, frozen-head annealed warmup):** Holds `tabular_head`
-          strictly frozen (`--tabular-freeze-steps 250`, `tabular_lr = 0.0`, `head_drift_rms = 0.0`,
-          `0%` tabular replay → `50%` `mmai/v23` + `50%` `nemotron_5000`) while combining a
-          `Z`-only auxiliary in-context loss (`--aux-z-loss-weight 0.35 → 0.0`) with a smooth
-          affine linear ARD gate floor (`--learned-gate-floor 0.20 → 0.0`) so all 5 streams wake
-          up cleanly without legacy warm-starts.
-        - **Phase 3b (steps `251..1500`, selective gentle head co-adaptation):** Gently unfreezes
-          `tabular_head` (`--tabular-lr 2e-5`, L2-SP `--anchor-weight 2e-4`) on a rebalanced 3-way
-          mixture (`25%` `mmai/v23` + `25%` `nemotron_5000` + `50%` pure-tabular replay) with
-          `--detach-head-on-notes-only` enabled — temporarily freezing `tabular_head` on noisy
-          `notes_only` micro-steps so causal gradients train `ChunkNumberSummary` + residual
-          adapters without inducing unmeasured-confounding CATE shrinkage on `tabular_head`.
-          *(Pass `FREEZE_TABULAR_HEAD=1` / `--freeze-tabular-head` to run the permanent
-          zero-drift frozen-head ablation evaluated in `artifacts/multimodal_causal_pfn`; see
-          [design note §§6–7](design_notes/frozen_head_multimodal_pfn.md#6-empirical-outcome-of-the-completed-frozen-head-stage-3-run--next-step-design)
-          for the verified empirical comparison showing `artifacts/multimodal_causal_pfn_coadapt`
-          sweeping all 6 metrics on Suite 2 `N=800` [`0.1064 / +0.297 / risk 0.1596 / prop 0.1496`],
-          setting new records on `mmai/v23` [`wr +0.1775`, `notes_only +0.092`], Stage-2 `seed101`
-          [`0.1127 / r +0.490`], and Suite 3 `risk/prop` [`0.2211 / 0.2489`] with zero Suite-4
-          tabular forgetting [`0.1799 / ate 0.0504`] and zero legacy warm-start.)*
+2. **Stage-3 Multimodal Foundation Pre-Training (`MultimodalTabularPFN`):**
+   `MultimodalTabularPFN` is a self-contained Stage-3 synthetic foundation-model pre-training
+   pipeline (distinct from single-dataset adaptation in `oci/longitudinal/adapt.py`) producing
+   a general zero-shot multimodal checkpoint:
+   - Keeps Stage-1 `TinyOncBERT` permanently frozen in `eval()` mode.
+   - Keeps all explicit multimodal columns unmixed and appends `32` trainable temporal/numeric
+     columns `Z` produced by `StructuredTemporalEncoder`: five `EventTransformer`s (`labs`,
+     `vitals`, `encounters`, `pros`, and chronological notes enriched with HTR's zero-initialized
+     `ChunkNumberSummary` + residual embedding adapters `--enable-text-adapter`), with per-stream
+     presence/burstiness/cadence stats fed into each `_SummaryProjector`, 16-d cross-modal presence
+     concatenated before `out_proj` (`--enable-presence-features`), and a true 4-d cross-modal
+     inter-event clock (`--cross-modal-clock-dim 4` in `CrossModalTimeline`).
+   - Initializes from Stage-2 `SparseTabularCausalPFN_2026-12-09` (`checkpoint.pt` final) and
+     trains in two self-contained phases over `1,500` steps (`grad_accum_steps = 8`):
+     - **Phase 3a (steps `1..250`, frozen-head annealed warmup):** Holds `tabular_head` frozen
+       (`--tabular-freeze-steps 250`, `tabular_lr = 0.0`, `0%` tabular replay) while waking up
+       the from-scratch 5-stream encoder via annealed `aux_z_loss` (`0.35 → 0.0`) and smooth
+       affine ARD gate floor (`0.20 → 0.0`).
+     - **Phase 3b (steps `251..1500`, selective gentle head co-adaptation):** Gently unfreezes
+       `tabular_head` (`--tabular-lr 2e-5`, L2-SP `--anchor-weight 2e-4`) on a 3-way mixture
+       (`50%` 8-family tabular replay / `25%` Stream-A `mmai/v23` / `25%` Stream-B informative-presence
+       longitudinal simulator across all **31 non-empty modality subsets** of `{notes, labs, vitals,
+       encounters, pros}` including PROs-only, labs-only, no-PROs, and notes-only, with nonlinear
+       and interacting burst/dropout/collider equations), detaching `tabular_head` on noisy
+       `notes_only` micro-steps (`--detach-head-on-notes-only`).
+   - **Stream-A `mmai/v23` cache (`artifacts/mmai_v23_multimodal_cache`, `oci/longitudinal/mmai_v23.py`):**
+     Strictly patient-disjoint from `TinyOncBERT`'s `notes_read = 564,224` cutoff (`37,421`
+     `train_unseen` / `8,422` `validation` / `8,296` reserved `test` patients), using
+     `--v23-unmeasured-conf-sign independent`, MCAR + access-collider note thinning
+     (`--v23-note-presence-prob 0.35`), and 26-d note timeline + cadence features
+     (`--v23-include-note-cadence`).
+   - **No checkpoint selection (`--no-select-best-checkpoint`):** Periodic in-domain evaluations
+     log diagnostics only; the final `checkpoint.pt` at step `1,500` is evaluated directly,
+     matching `SparseTabularCausalPFN_2026-12-09`.
 
 ```bash
-# --- Production 3-Stage Multimodal CausalPFN (Self-Contained, Zero Legacy Warm-Start) ---
-# Stage 3a (one-time note cache, ~10 min on H200; skipped if cache already exists):
-python -m oci.longitudinal.mmai_v23 prepare \
-  --output-dir artifacts/mmai_v23_multimodal_cache \
-  --backbone-path artifacts/tinyoncbert_6l_384d
+# --- Production 3-Stage MultimodalTabularPFN (2026-12-09) ---
+# One-time note cache (skipped if artifacts/mmai_v23_multimodal_cache already exists):
+./scripts/prepare_mmai_v23_cache_h200.sh
 
-# Stage 3b (from-scratch 5-stream temporal+adapter training under frozen text + frozen tabular PFN):
-./scripts/train_multimodal_pfn_h200.sh
+# Stage 3 training (from-scratch 5-stream presence-aware 4-d clock encoder + Phase-3b co-adaptation):
+./scripts/train_multimodal_tabular_pfn_2026-12-09.sh
 
-# Full multimodal & tabular benchmark suite
+# Full development multimodal & tabular benchmark suite
 ./scripts/run_multimodal_eval_h200.sh
 
 # Optional: refresh mmai/v23 factor vocabulary/matrices in-place on CPU without re-embedding notes
@@ -394,50 +313,27 @@ python -m oci.longitudinal.mmai_v23 rebuild-factors \
 # Zero-shot evaluation on held-out MMAI v23 validation split (keeping --split test strictly reserved)
 python -m oci.longitudinal.mmai_v23 evaluate \
   --cache-dir artifacts/mmai_v23_multimodal_cache --split validation \
-  --tabular-run-dir artifacts/tabular_causal_pfn_v5_h200 \
-  --option-b-run-dir artifacts/multimodal_causal_pfn --device cuda
+  --tabular-run-dir artifacts/SparseTabularCausalPFN_2026-12-09 \
+  --multimodal-run-dir artifacts/MultimodalTabularPFN_2026-12-09 --device cuda
 ```
 
 Evaluation seeds come from the tier registry (`benchmarks/pfn_tiers.json`):
 without `--seed`, `mmai_v23 evaluate` uses the `validation_final` seed and
-`option_b evaluate` the `validation_final` seed and the validation part of the
-Nemotron held-out designs (a salted hash of each design ID assigns a quarter
-to `selection`). Option B's training-time dual evaluation uses the
-`selection` seeds and designs, so checkpoint choice never sees the final
-evaluation studies. Each evaluation JSON adds a `harness` block scored by
-`oci/evaluation/cate_metrics.py` with an arm-mean baseline.
-`scripts/eval_multimodal_suite.py` gives models rows without oracle columns
-(and query rows without labels), runs classical baselines on Suites 2–4
-(`--baselines NAMES`, `--no-baselines`), and builds Suite 4 features from the
-cohort's measured-feature list, excluding unmeasured confounders and
-post-treatment columns. See
+`multimodal_pfn evaluate` the `validation_final` seed and the validation part of
+the Nemotron held-out designs. Training-time monitoring uses the `selection`
+seeds and designs. Each evaluation JSON adds a `harness` block scored by
+`oci/evaluation/cate_metrics.py` with an arm-mean baseline. See
 [Evaluating the causal foundation models](pfn_evaluation.md).
 
-`option_b train --preset NAME` takes every training setting from
-`oci/longitudinal/option_b_presets.py`. Explicit flags override the preset, and
-the run directory's `train_args.json` records them with the code hashes. A
-run started from a preset resumes only with that preset and the same settings;
-the device and worker counts may change. Like the tabular trainer, training first turns off
-PyTorch's cuDNN attention backend, which leaked host memory on every step with PyTorch 2.15
+`multimodal_pfn train --preset NAME` takes every training setting from
+`oci/longitudinal/multimodal_pfn_presets.py`. Explicit flags override the
+preset, and the run directory's `train_args.json` records them with the code
+hashes. A run started from a preset resumes only with that preset and the same
+settings; the device and worker counts may change. Like the tabular trainer,
+training first turns off PyTorch's cuDNN attention backend
 ([tabular PFN training](tabular_pfn.md)). Two presets are defined:
 
 | Preset | Recipe |
 |---|---|
-| `coadapt_s1200_legacy` | The co-adapt run `artifacts/multimodal_causal_pfn_coadapt`: the default mode of `scripts/train_multimodal_pfn_h200.sh` with the `mmai_v23_option_b_v8_cache` episodes |
-| `coadapt_fixed` | The same recipe and seed with the changes pre-registered in [Part A4](design_notes/pfn_sealed_preregistration.md); run by `scripts/train_coadapt_fixed_h200.sh` |
-
-`coadapt_fixed` changes four settings:
-
-* `--tabular-init-dir artifacts/tabular_causal_pfn_v5_fixed_h200` with
-  `--tabular-init-checkpoint final`: the head starts from `checkpoint.pt`
-  rather than `best_checkpoint.pt`. A format 2 head turns on the exact
-  leave-one-out residuals and the X² mask in the hybrid head too.
-* `--v23-unmeasured-conf-sign independent`: the Stream-A unmeasured confounder
-  enters treatment and outcome with independent signs, drawn from a dedicated
-  random stream, so the rest of each episode is unchanged.
-* `--selection-heldout-root artifacts/heldout_v1` with
-  `--selection-heldout-cohorts 16`: the selection CATE RMSE becomes the
-  equal-weight mean of the Nemotron, Stream-A, and `heldout_bench` validation
-  parts (`oci/longitudinal/heldout_selection.py`). The validation part uses 16
-  cohorts per generator, spread evenly over the context sizes and chosen by a
-  salted hash of the cohort ID.
+| `MultimodalTabularPFN_2026-12-09` | Production recipe ([pre-registration Part A4](design_notes/pfn_sealed_preregistration_2026-12-09.md); `scripts/train_multimodal_tabular_pfn_2026-12-09.sh`): initialized from `SparseTabularCausalPFN_2026-12-09` (`final`), `multimodal_presence_2026-12-09`, `enable_presence_features=True`, `cross_modal_clock_dim=4`, exhaustive 31-subset informative-presence Stream B, Stream-A independent-sign confounding + note thinning/cadence, `select_best_checkpoint=False` |
+| `MultimodalTabularPFN_2026-12-03` | Archived 2026-12-03 recipe (3-d clock, no explicit presence block, initialized from archived `SparseTabularCausalPFN_2026-11-29`) |

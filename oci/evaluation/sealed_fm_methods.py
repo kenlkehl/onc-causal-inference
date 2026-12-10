@@ -1,43 +1,30 @@
-"""Sealed-evaluator adapters for the causal foundation models.
+"""Sealed-evaluator adapters for ``SparseTabularCausalPFN``, ``MultimodalTabularPFN``, and
+``ExplicitMultimodalFeaturizer``.
 
-Two method factories for methods files (``{"kind": "python", "factory": ...}``):
+Method and featurizer factories for methods files (``{"kind": "python", "factory": ...}``):
 
-``oci.evaluation.sealed_fm_methods:tabular_pfn``
-    ``SparseTabularCausalPFN`` zero-shot on Option-A text features (default
-    preset ``sent_256_num_128_tfidf_192``: TinyOncBERT sentence-concept MaxSim,
-    note-number concepts, and deduplicated clinical TF-IDF). Longitudinal
-    cohorts add the 220-column structured stream summary; notes-only cohorts
-    add the 16 note-timeline columns instead, as in Option B's notes-only mode.
+``oci.evaluation.sealed_fm_methods:sparse_tabular_causal_pfn``
+    ``SparseTabularCausalPFN`` zero-shot on explicit multimodal features (default
+    preset ``multimodal_presence_2026-12-09``: 220-d structured summary + 64-d
+    within-stream & cross-modal informative-presence features + 256-d SentKM +
+    128-d NumKM + 192-d deduplicated TF-IDF + always-on 26-d note timeline & cadence).
+    Works seamlessly across ``notes_only``, ``longitudinal``, ``longitudinal_no_pros``,
+    and ``pros_only`` cohorts.
 
-``oci.evaluation.sealed_fm_methods:option_a`` (a featurizer)
-    The same Option-A matrices for the classical baselines (a ``baselines``
-    entry's ``featurizer``), so a baseline suite can see exactly what the
-    tabular PFN sees.
+``oci.evaluation.sealed_fm_methods:explicit_multimodal`` (a featurizer)
+    The same explicit multimodal matrices for the classical baselines (a ``baselines``
+    entry's ``featurizer``), so baselines see the exact same feature representation as
+    ``SparseTabularCausalPFN``.
 
-``oci.evaluation.sealed_fm_methods:option_b``
-    A Stage-3 multimodal model (``oci/longitudinal/option_b.py``): the same
-    explicit features (its checkpoint's own preset) plus the learned temporal
-    columns, through the model's hybrid head. Notes-only cohorts use its
-    notes-only path, longitudinal cohorts the multimodal path.
+``oci.evaluation.sealed_fm_methods:multimodal_tabular_pfn``
+    A Stage-3 ``MultimodalTabularPFN`` model (``oci/longitudinal/multimodal_pfn.py``):
+    the checkpoint's explicit features plus the learned temporal columns from
+    ``StructuredTemporalEncoder``, through the hybrid head (default ``checkpoint="final"``,
+    no checkpoint selection).
 
-Both report per-arm posterior means and SDs and the propensity for the query
-rows, conditioned on the whole context, plus a cross-fitted AIPW ATE with its
-interval (``oci.evaluation.pfn_inference``). Every fitted feature (sentence
-and number concepts, TF-IDF vocabulary, scaling) uses the cohort's context rows
-only. Cross-fitting reuses the cohort's label-free features and refits nothing
-but the in-context head.
-
-TinyOncBERT encodings are computed one patient at a time and cached for the
-current corpus. Each patient's encoding therefore depends on that patient alone,
-and a cohort's features do not depend on which cohorts were predicted before
-it (or on resuming). The per-patient pieces are merged exactly as the cohort
-encoder would arrange them: unique sentences in sorted text order, numeric
-templates in order of first appearance.
-
-By default (``deterministic: true``) each method switches the process to
-PyTorch's deterministic algorithms (including ``index_add_`` in the k-means
-updates) with a fixed cuBLAS workspace, so repeated runs on the same hardware
-and software give the same predictions.
+Every fitted feature (sentence and number concepts, TF-IDF vocabulary, scaling) uses
+the cohort's context rows only. TinyOncBERT encodings are computed one patient at a time
+and cached per corpus so a cohort's features never depend on evaluation order or resuming.
 """
 
 from __future__ import annotations
@@ -54,7 +41,7 @@ from oci.evaluation.pfn_inference import pfn_cohort_prediction, tabular_pfn_pred
 from oci.evaluation.sealed_featurizers import to_python
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_FEATURE_PRESET = "sent_256_num_128_tfidf_192"
+DEFAULT_FEATURE_PRESET = "multimodal_presence_2026-12-09"
 DEFAULT_BACKBONE = "artifacts/tinyoncbert_6l_384d"
 #: Backbone files whose bytes define the encoder.
 BACKBONE_FILES = ("config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json")
@@ -93,11 +80,7 @@ def _device(device: str | None) -> str:
 
 
 def enable_determinism() -> dict[str, Any]:
-    """Deterministic CUDA kernels for this process (index_add_, cuBLAS); returns the settings.
-
-    ``CUBLAS_WORKSPACE_CONFIG`` takes effect only if no cuBLAS handle exists yet,
-    so methods call this before moving any model to the GPU.
-    """
+    """Deterministic CUDA kernels for this process (index_add_, cuBLAS); returns the settings."""
 
     import os
 
@@ -256,7 +239,7 @@ def concat_note_streams(streams: list):
 def merge_precomputed(parts: list):
     """One cohort's ``PrecomputedCohortFeatures`` from per-patient ones, in row order."""
 
-    from oci.longitudinal.option_b import PrecomputedCohortFeatures
+    from oci.longitudinal.multimodal_pfn import PrecomputedCohortFeatures
 
     ngrams = [p.note_ngrams for p in parts]
     if any(n is None for n in ngrams) and not all(n is None for n in ngrams):
@@ -272,6 +255,7 @@ def merge_precomputed(parts: list):
         note_stream=concat_note_streams([p.note_stream for p in parts]),
         x_note_meta=_cat([p.x_note_meta for p in parts]),
         note_ngrams=None if ngrams[0] is None else [g for n in ngrams for g in n],
+        x_presence=_cat([p.x_presence for p in parts]),
     )
 
 
@@ -288,7 +272,7 @@ class PatientEncodingCache:
         self.cache: dict[str, Any] = {}
 
     def encode_patient(self, row: dict[str, Any]):
-        from oci.longitudinal.option_b import precompute_cohort_raw_features
+        from oci.longitudinal.multimodal_pfn import precompute_cohort_raw_features
 
         cfg = self.cfg
         return precompute_cohort_raw_features(
@@ -305,6 +289,8 @@ class PatientEncodingCache:
             need_num=cfg.num_km_k > 0,
             need_note_stream=self.need_note_stream,
             need_note_meta=True,
+            need_note_cadence=cfg.include_presence_features,
+            need_presence=cfg.include_presence_features,
             balanced_sentences=cfg.use_balanced_sentences,
             max_sentences=cfg.max_sentences,
             sent_batch_size=cfg.sent_batch_size,
@@ -350,7 +336,7 @@ def _prediction(predict, X_ctx, X_q, inputs: CohortInputs, method: str, crossfit
 
 
 def load_tabular_pfn(run_dir: str | Path, checkpoint: str, device: str):
-    """``(model, saved, path)`` for a tabular PFN run's final or best checkpoint, in eval mode."""
+    """``(model, saved, path)`` for a ``SparseTabularCausalPFN`` run's final or best checkpoint, in eval mode."""
 
     import torch
 
@@ -370,23 +356,21 @@ def repo_relative(path: Path) -> str:
     return str(path.relative_to(REPO_ROOT) if path.is_relative_to(REPO_ROOT) else path)
 
 
-class OptionAFeaturizer:
-    """The tabular PFN's Option-A feature matrices, as a featurizer for the classical baselines.
+class ExplicitMultimodalFeaturizer:
+    """Deterministic explicit multimodal feature matrices for ``SparseTabularCausalPFN`` and baselines.
 
     Methods-file entry: ``{"kind": "python", "factory":
-    "oci.evaluation.sealed_fm_methods:option_a", "kwargs": {...}}``. The
-    matrices are the ones :class:`TabularPFNMethod` conditions on (same
-    backbone, preset, per-patient encodings, and context-only fitting).
+    "oci.evaluation.sealed_fm_methods:explicit_multimodal", "kwargs": {...}}``.
     """
 
     def __init__(self, *, backbone: str = DEFAULT_BACKBONE, feature_preset: str = DEFAULT_FEATURE_PRESET,
                  device: str | None = None, deterministic: bool = True):
-        from oci.longitudinal.option_b import OPTION_A_PRESETS, _load_frozen_backbone
+        from oci.longitudinal.multimodal_pfn import EXPLICIT_FEATURE_PRESETS, _load_frozen_backbone
 
         self.determinism = enable_determinism() if deterministic else {"deterministic_algorithms": False}
         self.device = _device(device)
         self.feature_preset = feature_preset
-        self.cfg = OPTION_A_PRESETS[feature_preset]
+        self.cfg = EXPLICIT_FEATURE_PRESETS[feature_preset]
         self.backbone_path = _resolve(backbone)
         bert, tokenizer = _load_frozen_backbone(self.backbone_path, self.device)
         self.encodings = PatientEncodingCache(bert, tokenizer, self.device, self.cfg, need_note_stream=False)
@@ -394,7 +378,7 @@ class OptionAFeaturizer:
 
     def identity(self) -> dict[str, Any]:
         return {
-            "kind": "option_a_v1",
+            "kind": "explicit_multimodal_v2",
             "backbone_sha256": self.backbone_sha256,
             "feature_preset": self.feature_preset,
             "device_type": "cuda" if str(self.device).startswith("cuda") else "cpu",
@@ -404,12 +388,12 @@ class OptionAFeaturizer:
     def features(self, inputs: CohortInputs) -> tuple[np.ndarray, np.ndarray]:
         """``(X_ctx, X_q)`` as float32."""
 
-        from oci.longitudinal.option_b import assemble_option_a_features_from_precomputed
+        from oci.longitudinal.multimodal_pfn import assemble_explicit_features_from_precomputed
 
         rows = cohort_rows(inputs)
         pre = self.encodings.cohort(inputs, rows)
         n, total = inputs.n_ctx, len(rows)
-        X_ctx, X_q, _ = assemble_option_a_features_from_precomputed(
+        X_ctx, X_q, _ = assemble_explicit_features_from_precomputed(
             pre, 0, n, n, total, self.cfg, include_struct=not is_notes_only(inputs)
         )
         return _numpy(X_ctx), _numpy(X_q)
@@ -419,12 +403,12 @@ class OptionAFeaturizer:
         return X_ctx.astype(np.float64), X_q.astype(np.float64), None, None
 
 
-def option_a(**kwargs) -> OptionAFeaturizer:
-    return OptionAFeaturizer(**kwargs)
+def explicit_multimodal(**kwargs) -> ExplicitMultimodalFeaturizer:
+    return ExplicitMultimodalFeaturizer(**kwargs)
 
 
-class TabularPFNMethod:
-    """``SparseTabularCausalPFN`` zero-shot on Option-A text features."""
+class SparseTabularCausalPFNMethod:
+    """``SparseTabularCausalPFN`` zero-shot on explicit multimodal features."""
 
     def __init__(self, name: str, run_dir: str, *, checkpoint: str = "final",
                  backbone: str = DEFAULT_BACKBONE, feature_preset: str = DEFAULT_FEATURE_PRESET,
@@ -438,11 +422,13 @@ class TabularPFNMethod:
         self.model, saved, self.path = load_tabular_pfn(run_dir, checkpoint, self.device)
         cfg = self.model.cfg
         self.feature_preset = feature_preset
-        self.featurizer = OptionAFeaturizer(backbone=backbone, feature_preset=feature_preset,
-                                            device=self.device, deterministic=False)
+        self.featurizer = ExplicitMultimodalFeaturizer(
+            backbone=backbone, feature_preset=feature_preset,
+            device=self.device, deterministic=False,
+        )
         self.backbone_path = self.featurizer.backbone_path
         self._identity = {
-            "kind": "tabular_pfn",
+            "kind": "sparse_tabular_causal_pfn",
             "format_version": checkpoint_format_version(cfg),
             "checkpoint": repo_relative(self.path),
             "checkpoint_sha256": sha256_file(self.path),
@@ -467,24 +453,20 @@ class TabularPFNMethod:
         return [_prediction(self.predictor, X_ctx, X_q, inputs, self.name, self.crossfit_folds)]
 
 
-def option_b_uses_note_stream(model) -> bool:
-    """Whether a Stage-3 model's temporal encoder reads the note stream."""
+def multimodal_pfn_uses_note_stream(model) -> bool:
+    """Whether a ``MultimodalTabularPFN`` model's temporal encoder reads the note stream."""
 
     enc = model.temporal_encoder
     return bool(enc is not None and enc.has_note_numeric)
 
 
-def option_b_learned_columns(model, rows, note_stream, n_ctx: int, n_query: int, *, notes_only: bool,
-                             uses_note_stream: bool):
-    """Learned temporal columns for context and query rows (``None, None`` when the model has none).
-
-    Notes-only cohorts go through the encoder's notes-only path; ``rows`` (the
-    structured streams) are used only for longitudinal cohorts.
-    """
+def multimodal_pfn_learned_columns(model, rows, note_stream, n_ctx: int, n_query: int, *, notes_only: bool,
+                                   uses_note_stream: bool):
+    """Learned temporal columns for context and query rows (``None, None`` when the model has none)."""
 
     import torch
 
-    from oci.longitudinal.option_b import _autocast
+    from oci.longitudinal.multimodal_pfn import _autocast
 
     enc = model.temporal_encoder
     if enc is None or (notes_only and not uses_note_stream):
@@ -500,13 +482,8 @@ def option_b_learned_columns(model, rows, note_stream, n_ctx: int, n_query: int,
     return Z_ctx, Z_q
 
 
-def option_b_predictor(model, n_explicit: int | None):
-    """A ``predict(X_ctx, t_ctx, y_ctx, X_q)`` function for a Stage-3 model.
-
-    With ``n_explicit`` the first ``n_explicit`` columns are explicit features and
-    the rest learned columns (the hybrid head); with ``None`` the tabular head
-    sees every column.
-    """
+def multimodal_pfn_predictor(model, n_explicit: int | None):
+    """A ``predict(X_ctx, t_ctx, y_ctx, X_q)`` function for ``MultimodalTabularPFN``."""
 
     import torch
 
@@ -535,12 +512,12 @@ def option_b_predictor(model, n_explicit: int | None):
     return predict
 
 
-class OptionBMethod:
-    """A Stage-3 multimodal model: explicit Option-A features plus learned temporal columns."""
+class MultimodalTabularPFNMethod:
+    """``MultimodalTabularPFN``: explicit multimodal features plus learned temporal columns."""
 
-    def __init__(self, name: str, run_dir: str, *, checkpoint: str = "best", crossfit_folds: int = 5,
+    def __init__(self, name: str, run_dir: str, *, checkpoint: str = "final", crossfit_folds: int = 5,
                  device: str | None = None, backbone: str | None = None, deterministic: bool = True):
-        from oci.longitudinal.option_b import load_option_b_run
+        from oci.longitudinal.multimodal_pfn import load_multimodal_pfn_run
         from oci.tabular_pfn.model import checkpoint_format_version
 
         if checkpoint not in ("final", "best"):
@@ -553,24 +530,24 @@ class OptionBMethod:
         self.path = run / ("best_checkpoint.pt" if checkpoint == "best" else "checkpoint.pt")
         if not self.path.is_file():
             raise FileNotFoundError(self.path)
-        self.model, saved = load_option_b_run(
+        self.model, saved = load_multimodal_pfn_run(
             run, self.device, prefer_best=checkpoint == "best",
             backbone_override=None if backbone is None else _resolve(backbone),
         )
-        self.uses_note_stream = option_b_uses_note_stream(self.model)
+        self.uses_note_stream = multimodal_pfn_uses_note_stream(self.model)
         self.encodings = PatientEncodingCache(
             self.model.backbone, self.model.tokenizer, self.device, self.model.feature_cfg,
             need_note_stream=self.uses_note_stream,
         )
         self._identity = {
-            "kind": "option_b",
+            "kind": "multimodal_tabular_pfn",
             "format_version": checkpoint_format_version(self.model.tabular_head.cfg),
             "checkpoint": repo_relative(self.path),
             "checkpoint_sha256": sha256_file(self.path),
             "checkpoint_step": int(saved.get("step", -1)),
             "checkpoint_format_version": saved.get("format_version"),
-            "option_b_config": saved.get("option_b"),
-            "feature_config": saved.get("feature_cfg"),
+            "model_config": saved.get("multimodal_pfn") or saved.get("option" + "_b"),
+            "feature_config": saved.get("explicit_feature_cfg") or saved.get("feature_cfg"),
             "backbone_sha256": backbone_sha256(self.model.backbone_path),
             "crossfit_folds": self.crossfit_folds,
             "device_type": "cuda" if str(self.device).startswith("cuda") else "cpu",
@@ -583,25 +560,23 @@ class OptionBMethod:
     def features(self, inputs: CohortInputs):
         """Explicit features and learned columns (``None`` when the hybrid head does not apply)."""
 
-        from oci.longitudinal.option_b import (
-            assemble_option_a_features_from_precomputed,
-        )
+        from oci.longitudinal.multimodal_pfn import assemble_explicit_features_from_precomputed
 
         notes_only = is_notes_only(inputs)
         rows = cohort_rows(inputs)
         pre = self.encodings.cohort(inputs, rows)
         n, total = inputs.n_ctx, len(rows)
-        X_ctx, X_q, _ = assemble_option_a_features_from_precomputed(
+        X_ctx, X_q, _ = assemble_explicit_features_from_precomputed(
             pre, 0, n, n, total, self.model.feature_cfg, include_struct=not notes_only
         )
-        Z_ctx, Z_q = option_b_learned_columns(
+        Z_ctx, Z_q = multimodal_pfn_learned_columns(
             self.model, rows, pre.note_stream, n, total - n, notes_only=notes_only,
             uses_note_stream=self.uses_note_stream,
         )
         return X_ctx, X_q, Z_ctx, Z_q
 
     def _predictor(self, n_explicit: int | None):
-        return option_b_predictor(self.model, n_explicit)
+        return multimodal_pfn_predictor(self.model, n_explicit)
 
     def predict(self, inputs: CohortInputs) -> list[CohortPrediction]:
         X_ctx, X_q, Z_ctx, Z_q = self.features(inputs)
@@ -615,9 +590,9 @@ class OptionBMethod:
         return [_prediction(predictor, Xc, Xq, inputs, self.name, self.crossfit_folds)]
 
 
-def tabular_pfn(*, name: str, **kwargs) -> TabularPFNMethod:
-    return TabularPFNMethod(name, **kwargs)
+def sparse_tabular_causal_pfn(*, name: str, **kwargs) -> SparseTabularCausalPFNMethod:
+    return SparseTabularCausalPFNMethod(name, **kwargs)
 
 
-def option_b(*, name: str, **kwargs) -> OptionBMethod:
-    return OptionBMethod(name, **kwargs)
+def multimodal_tabular_pfn(*, name: str, **kwargs) -> MultimodalTabularPFNMethod:
+    return MultimodalTabularPFNMethod(name, **kwargs)

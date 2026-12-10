@@ -98,6 +98,14 @@ VITAL_SUMMARY_SIZE = 4 * len(VITAL_SCALES) + 2
 PRO_SUMMARY_SIZE = 4 * len(PRO_ITEMS) + 2
 ENCOUNTER_SUMMARY_SIZE = 9
 
+# Within-stream & cross-modal informative-presence / burstiness / cadence sizes.
+STREAM_PRESENCE_SIZE = 11
+ACUTE_ENCOUNTER_PRESENCE_SIZE = 4
+STRUCTURED_PRESENCE_SIZE = 4 * STREAM_PRESENCE_SIZE + ACUTE_ENCOUNTER_PRESENCE_SIZE  # 48
+CROSS_MODAL_PRESENCE_SIZE = 16
+PATIENT_PRESENCE_SIZE = STRUCTURED_PRESENCE_SIZE + CROSS_MODAL_PRESENCE_SIZE  # 64
+NOTE_CADENCE_SIZE = 10
+
 
 def read_patient_table(path, streams=STREAMS, labels=()):
     """Project input fields explicitly, allowing pre-PRO cohorts to omit the new column."""
@@ -536,3 +544,263 @@ def patient_summary_vector(row):
         *encounter_stream_summary(row.get("encounters")),
         math.log1p(len(notes)),
     ]
+
+
+def _extract_days(stream) -> list[float]:
+    """Return sorted finite ``day_from_index`` values from an event list (or list of days)."""
+    days: list[float] = []
+    for item in stream or ():
+        if isinstance(item, dict):
+            raw = item.get("day_from_index")
+            if raw is None:
+                continue
+            d = float(raw)
+        else:
+            d = float(item)
+        if math.isfinite(d):
+            days.append(d)
+    days.sort()
+    return days
+
+
+def _max_window_count(sorted_days: list[float], width_days: float) -> int:
+    """Maximum number of events falling within any closed interval ``[d, d + width_days]``."""
+    n = len(sorted_days)
+    if n == 0:
+        return 0
+    best = 1
+    left = 0
+    for right in range(n):
+        while sorted_days[right] - sorted_days[left] > width_days:
+            left += 1
+        span = right - left + 1
+        if span > best:
+            best = span
+    return best
+
+
+def _count_near_days(source_days: list[float], target_days: list[float], radius_days: float = 3.0) -> int:
+    """Count events in ``source_days`` occurring within ``+-radius_days`` of any day in ``target_days``."""
+    if not source_days or not target_days:
+        return 0
+    count = 0
+    j = 0
+    m = len(target_days)
+    for d in source_days:
+        while j < m and target_days[j] < d - radius_days:
+            j += 1
+        if j < m and abs(target_days[j] - d) <= radius_days:
+            count += 1
+    return count
+
+
+def day_presence_stats(days: list[float]) -> list[float]:
+    """Return 11 generic within-stream informative-presence, burstiness, and dropout features.
+
+    Layout (``STREAM_PRESENCE_SIZE = 11``):
+      0. has_stream (0/1)
+      1. log1p(count_14d)      (day >= -14)
+      2. log1p(count_30d)      (day >= -30)
+      3. log1p(count_90d)      (day >= -90)
+      4. log1p(max_events_7d)  (peak sliding 7-day burst count)
+      5. log1p(max_events_14d) (peak sliding 14-day burst count)
+      6. log1p(min_gap_days)   (minimum inter-event gap; 0 if <2 events)
+      7. log1p(median_gap_days)
+      8. log1p(max_gap_days)
+      9. log1p(span_days)      (last - first; 0 if <2 events)
+     10. dropoff_ratio         (log((count_0_60d + 0.5) / (count_61_180d + 0.5)); 0 if empty)
+    """
+    if not days:
+        return [0.0] * STREAM_PRESENCE_SIZE
+    sdays = sorted(days)
+    c14 = sum(1 for d in sdays if d >= -14.0)
+    c30 = sum(1 for d in sdays if d >= -30.0)
+    c90 = sum(1 for d in sdays if d >= -90.0)
+    c0_60 = sum(1 for d in sdays if d >= -60.0)
+    c61_180 = sum(1 for d in sdays if -180.0 <= d < -60.0)
+    max7 = _max_window_count(sdays, 7.0)
+    max14 = _max_window_count(sdays, 14.0)
+    if len(sdays) >= 2:
+        gaps = sorted(max(0.0, sdays[i] - sdays[i - 1]) for i in range(1, len(sdays)))
+        min_gap = gaps[0]
+        max_gap = gaps[-1]
+        mid = len(gaps) // 2
+        med_gap = gaps[mid] if (len(gaps) % 2 == 1) else 0.5 * (gaps[mid - 1] + gaps[mid])
+        span = max(0.0, sdays[-1] - sdays[0])
+    else:
+        min_gap = med_gap = max_gap = span = 0.0
+    dropoff = math.log((c0_60 + 0.5) / (c61_180 + 0.5))
+    return [
+        1.0,
+        math.log1p(c14),
+        math.log1p(c30),
+        math.log1p(c90),
+        math.log1p(max7),
+        math.log1p(max14),
+        math.log1p(min_gap),
+        math.log1p(med_gap),
+        math.log1p(max_gap),
+        math.log1p(span),
+        dropoff,
+    ]
+
+
+def stream_presence_stats(stream) -> list[float]:
+    """Within-stream presence/burstiness vector (``STREAM_PRESENCE_SIZE = 11``) from event dicts."""
+    return day_presence_stats(_extract_days(stream))
+
+
+def acute_encounter_presence_stats(stream) -> list[float]:
+    """Return 4 generic acute-encounter presence/recency stats (inpatient & ED)."""
+    inpt_days: list[float] = []
+    ed_days: list[float] = []
+    for enc in stream or ():
+        raw = enc.get("day_from_index")
+        if raw is None:
+            continue
+        day = float(raw)
+        if not math.isfinite(day):
+            continue
+        setting = enc.get("setting")
+        if setting == "inpatient":
+            inpt_days.append(day)
+        elif setting == "emergency":
+            ed_days.append(day)
+    has_inpt = 1.0 if inpt_days else 0.0
+    inpt_rec = math.log1p(max(0.0, -max(inpt_days))) if inpt_days else 0.0
+    has_ed = 1.0 if ed_days else 0.0
+    ed_rec = math.log1p(max(0.0, -max(ed_days))) if ed_days else 0.0
+    return [has_inpt, inpt_rec, has_ed, ed_rec]
+
+
+def note_cadence_stats(days: list[float], numeric_mention_count: int = 0) -> list[float]:
+    """Return 10 note-specific cadence, burstiness, drop-off, and numeric-richness features."""
+    if not days:
+        return [0.0] * NOTE_CADENCE_SIZE
+    sdays = sorted(days)
+    base = day_presence_stats(sdays)
+    recency = math.log1p(max(0.0, -sdays[-1]))
+    num_per_note = math.log1p(max(0.0, float(numeric_mention_count)) / max(len(sdays), 1))
+    # [c14, c30, max7, max14, min_gap, med_gap, max_gap, recency, dropoff, num_per_note]
+    return [
+        base[1],
+        base[2],
+        base[4],
+        base[5],
+        base[6],
+        base[7],
+        base[8],
+        recency,
+        base[10],
+        num_per_note,
+    ]
+
+
+def structured_presence_vector(row) -> list[float]:
+    """Return 48-d per-stream within-modality presence/burstiness vector for structured streams."""
+    return [
+        *stream_presence_stats(row.get("labs")),
+        *stream_presence_stats(row.get("vitals")),
+        *stream_presence_stats(row.get("pros")),
+        *stream_presence_stats(row.get("encounters")),
+        *acute_encounter_presence_stats(row.get("encounters")),
+    ]
+
+
+def cross_modal_presence_vector(row) -> list[float]:
+    """Return 16-d cross-modal co-bursting, active-day, and stream-completeness vector."""
+    lab_days = _extract_days(row.get("labs"))
+    vit_days = _extract_days(row.get("vitals"))
+    pro_days = _extract_days(row.get("pros"))
+    enc_stream = row.get("encounters") or ()
+    enc_days = _extract_days(enc_stream)
+    note_days = _extract_days(row.get("notes"))
+
+    n_struct_present = float(sum(1 for d in (lab_days, vit_days, pro_days, enc_days) if d))
+    n_total_present = n_struct_present + (1.0 if note_days else 0.0)
+
+    day_modalities: dict[int, int] = {}
+    for mod_idx, dlist in enumerate((lab_days, vit_days, pro_days, enc_days, note_days)):
+        bit = 1 << mod_idx
+        for d in dlist:
+            k = int(round(d))
+            day_modalities[k] = day_modalities.get(k, 0) | bit
+
+    uniq_days = sorted(day_modalities.keys())
+    n_active_total = len(uniq_days)
+    n_active_14 = sum(1 for d in uniq_days if d >= -14)
+    n_active_30 = sum(1 for d in uniq_days if d >= -30)
+    n_active_90 = sum(1 for d in uniq_days if d >= -90)
+    n_multi_modal = sum(1 for mask in day_modalities.values() if mask & (mask - 1))
+    multi_modal_frac = float(n_multi_modal) / float(max(n_active_total, 1))
+
+    all_events_days = sorted([*lab_days, *vit_days, *pro_days, *enc_days, *note_days])
+    max_xm_7 = _max_window_count(all_events_days, 7.0)
+    max_xm_14 = _max_window_count(all_events_days, 14.0)
+
+    acute_enc_days = sorted(
+        float(e["day_from_index"])
+        for e in enc_stream
+        if e.get("setting") in ("emergency", "inpatient")
+        and e.get("day_from_index") is not None
+        and math.isfinite(float(e["day_from_index"]))
+    )
+    n_outpt = sum(1 for e in enc_stream if e.get("setting") == "outpatient")
+    lab_near_acute = _count_near_days(lab_days, acute_enc_days, 3.0)
+    lab_near_note = _count_near_days(lab_days, note_days, 3.0)
+    acute_near_note = _count_near_days(acute_enc_days, note_days, 3.0)
+    note_near_pro = _count_near_days(note_days, pro_days, 3.0)
+
+    pro_per_outpt = (
+        min(5.0, float(len(pro_days)) / float(max(n_outpt, 1)))
+        if (pro_days or n_outpt > 0)
+        else 0.0
+    )
+    labs_per_active_day = (
+        min(10.0, float(len(lab_days)) / float(max(n_active_total, 1)))
+        if lab_days
+        else 0.0
+    )
+    return [
+        n_struct_present,
+        n_total_present,
+        math.log1p(n_active_total),
+        math.log1p(n_active_14),
+        math.log1p(n_active_30),
+        math.log1p(n_active_90),
+        math.log1p(n_multi_modal),
+        multi_modal_frac,
+        math.log1p(max_xm_7),
+        math.log1p(max_xm_14),
+        math.log1p(lab_near_acute),
+        math.log1p(lab_near_note),
+        math.log1p(acute_near_note),
+        math.log1p(note_near_pro),
+        pro_per_outpt,
+        labs_per_active_day,
+    ]
+
+
+def patient_presence_vector(row) -> list[float]:
+    """Fixed-length 64-d within-stream & cross-modal informative-presence feature vector."""
+    return [*structured_presence_vector(row), *cross_modal_presence_vector(row)]
+
+
+def patient_presence_feature_names() -> list[str]:
+    """Stable column names for :func:`patient_presence_vector` (length 64)."""
+    suffixes = (
+        "has", "c14", "c30", "c90", "burst7", "burst14",
+        "gap_min", "gap_med", "gap_max", "span", "dropoff",
+    )
+    names: list[str] = []
+    for stream in ("labs", "vitals", "pros", "encounters"):
+        for suf in suffixes:
+            names.append(f"pres_{stream}_{suf}")
+    names.extend(["pres_inpt_has", "pres_inpt_rec", "pres_ed_has", "pres_ed_rec"])
+    names.extend([
+        "xm_n_struct", "xm_n_total", "xm_days_tot", "xm_days_14", "xm_days_30", "xm_days_90",
+        "xm_multi_days", "xm_multi_frac", "xm_burst7", "xm_burst14",
+        "xm_lab_near_acute", "xm_lab_near_note", "xm_acute_near_note", "xm_note_near_pro",
+        "xm_pro_per_outpt", "xm_labs_per_day",
+    ])
+    return names

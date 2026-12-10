@@ -107,8 +107,8 @@ def test_documented_covariates_mask_undocumented_values_and_drop_derived_ones():
     X_ctx, X_q, names = covariate_matrix(documented, 3)
     assert names == ["pack_years", "pack_years:missing", "creatinine", "stage=I", "stage=II"]
     assert X_q.tolist() == [[7.5, 1.0, 0.9, 0.0, 0.0]]
-    assert OracleCovariateFeaturizer("documented").identity()["kind"] == "documented_covariates_v1"
-    assert OracleCovariateFeaturizer().identity()["kind"] == "oracle_covariates_v1"
+    assert OracleCovariateFeaturizer("documented").identity()["kind"] == "documented_covariates_v2"
+    assert OracleCovariateFeaturizer().identity()["kind"] == "oracle_covariates_v2"
     with pytest.raises(ValueError, match="covariates"):
         OracleCovariateFeaturizer("raw")
 

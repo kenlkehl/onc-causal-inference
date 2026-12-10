@@ -4,11 +4,11 @@ Usage::
 
     python -m oci.evaluation.sealed predict --tier validation --run-kind dev --methods M.json
     python -m oci.evaluation.sealed seal    --tier validation --run-kind dev --methods M.json
-    python -m oci.evaluation.sealed run     --tier test --run-kind run1 --methods M.json \\
-        --preregistration docs/design_notes/pfn_sealed_preregistration.md
+    python -m oci.evaluation.sealed run     --tier test --run-kind sealed_2026-12-09 --methods M.json \\
+        --preregistration docs/design_notes/pfn_sealed_preregistration_2026-12-09.md
     python -m oci.evaluation.sealed status
     python -m oci.evaluation.sealed unseal
-    python -m oci.evaluation.sealed ceiling --tier validation --methods C.json \
+    python -m oci.evaluation.sealed ceiling --tier validation --methods C.json \\
         --compare artifacts/heldout_eval/validation/RUN/results.json
 
 ``predict`` runs every method on every cohort's inputs (resumably) and freezes
@@ -16,11 +16,7 @@ each method's predictions with a digest. ``seal`` re-verifies the frozen
 predictions, closes the input reader, loads the oracle, and scores. ``run``
 does both. ``ceiling`` runs the methods of an oracle-covariate methods file on
 each cohort's true patient characteristics instead of its records
-(``oci.evaluation.sealed_ceiling``): the documented covariates or the
-engineered ones, as the file's ``covariates`` says, each ceiling under its own
-run kind. It scores them the same way, and with ``--compare`` reports the
-paired differences from an ordinary run's results; on the test tier it runs
-only after ``unseal``.
+(``oci.evaluation.sealed_ceiling``).
 
 Validation and pilot tiers print their results. The test tier is blinded by
 procedure:
@@ -31,14 +27,13 @@ procedure:
   the console shows counts and hashes through :class:`SealedLog`, which
   refuses any floating-point value; scoring runs with stdout, stderr,
   warnings, and logging silenced;
-* each sealed run appends a float-free entry to ``benchmarks/sealed_ledger.jsonl``
-  recording the checkpoint, manifest, registry, pre-registration,
-  baseline-settings, and evaluation-code hashes with the prediction digest and
-  the results-file hash;
-* each run kind (``run1``, ``run2``) is sealed once, ``run2`` only after
-  ``run1``, and ``unseal`` reports both only when the ledger holds both with
-  matching pre-registration, manifest, registry, baseline-settings, and
-  evaluation-code hashes.
+* the sealed run (``sealed_2026-12-09``) appends a float-free entry to
+  ``benchmarks/sealed_ledger.jsonl`` recording the checkpoint, manifest,
+  registry, pre-registration, baseline-settings, and evaluation-code hashes
+  with the prediction digest and the results-file hash;
+* ``sealed_2026-12-09`` is sealed once, and ``unseal`` verifies its ledger
+  hashes and publishes the full report (primary endpoints, mechanism-family
+  subgroups, generator slices, secondary cells, and SES-barrier equity strata).
 """
 
 from __future__ import annotations
@@ -82,19 +77,16 @@ from oci.evaluation.tiers import SEALED_MARKER, TierRegistry
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EVALUATION_DIR = Path(__file__).resolve().parent
 LEDGER_PATH = REPO_ROOT / "benchmarks" / "sealed_ledger.jsonl"
-DEFAULT_INPUT_ROOT = REPO_ROOT / "artifacts" / "heldout_v1"
+DEFAULT_INPUT_ROOT = REPO_ROOT / "artifacts" / "heldout_2026-12-09"
 ORACLE_ENV = "OCI_HELDOUT_ORACLE_ROOT"
-ORACLE_DATA_DIR = "heldout_v1"
+ORACLE_DATA_DIR = "heldout_2026-12-09"
 METHODS_SCHEMA = "oci_sealed_methods_v1"
 RESULTS_SCHEMA = "oci_sealed_results_v1"
-RUN_KINDS = ("run1", "run2")
+RUN_KINDS = ("sealed_2026-12-09",)
 SEALED_TIERS = frozenset({"test"})
-#: Scoring code; its hash must match between run 1 and run 2.
+#: Scoring code whose SHA-256 is recorded in the sealed ledger.
 EVAL_CODE_FILES = ("cate_metrics.py", "heldout_data.py", "sealed.py", "sealed_report.py", "tiers.py")
-#: Prediction adapters; recorded, but allowed to differ between runs.
-#: Repository files of the methods (recorded, not matched: run 2 changes model code
-#: behind configuration fields): adapters, featurizers, baselines, and the model
-#: modules they load.
+#: Repository files of the methods (recorded in the sealed ledger).
 METHOD_CODE_FILES = (
     "oci/evaluation/cate_baselines.py",
     "oci/evaluation/pfn_inference.py",
@@ -104,8 +96,8 @@ METHOD_CODE_FILES = (
     "oci/evaluation/sealed_methods.py",
     "oci/longitudinal/events.py",
     "oci/longitudinal/model.py",
+    "oci/longitudinal/multimodal_pfn.py",
     "oci/longitudinal/note_numbers.py",
-    "oci/longitudinal/option_b.py",
     "oci/longitudinal/training.py",
     "oci/models/causal_forest_head.py",
     "oci/models/elastic_net_nuisance.py",
@@ -115,14 +107,6 @@ METHOD_CODE_FILES = (
     "oci/tabular_pfn/preprocessing.py",
     "oci/tabular_pfn/prior.py",
     "oci/tabular_pfn/training.py",
-)
-#: Ledger fields that must agree between run 1 and run 2 before unsealing.
-UNSEAL_MATCH_FIELDS = (
-    "preregistration_sha256",
-    "manifest_sha256",
-    "tier_registry_sha256",
-    "baseline_spec_sha256",
-    "eval_code_sha256",
 )
 _FLOAT_TEXT = re.compile(r"\d\.\d|\d[eE][-+]\d|\b(?:nan|inf|infinity)\b", re.IGNORECASE)
 _RUN_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
@@ -610,6 +594,25 @@ def score_frozen(
             preds.append(sub_prediction)
             truths[prediction.cohort_id] = sub_truth
         scored.append((estimand, preds, truths))
+    equity_strata = getattr(bundle, "equity_strata", {}) or {}
+    for stratum_name, stratum_masks in equity_strata.items():
+        preds, truths = [], {}
+        for prediction in frozen.predictions:
+            spec = by_id.get(prediction.cohort_id)
+            if spec is None:
+                continue
+            cell = bundle.metadata.get(spec.dgp_key, {}).get("cell") or "primary"
+            if cell != "primary":
+                continue
+            mask = stratum_masks.get(prediction.cohort_id)
+            if mask is None or int(np.sum(mask)) < 2:
+                continue
+            sub_prediction, sub_truth = restrict_rows(
+                prediction, bundle.truths[prediction.cohort_id], mask
+            )
+            preds.append(sub_prediction)
+            truths[prediction.cohort_id] = sub_truth
+        scored.append((stratum_name, preds, truths))
     for estimand, preds, truths in scored:
         if not truths:
             continue
@@ -767,14 +770,8 @@ def preflight(paths: RunPaths, ctx: SealContext, identities: Mapping[str, Mappin
     entries = [e for e in read_ledger(ctx.ledger) if e.get("event") == "sealed_run" and e.get("tier") == paths.tier]
     if any(e.get("run_kind") == paths.run_kind for e in entries):
         raise SealedRunError(f"{paths.run_kind} is already sealed for the {paths.tier} tier")
-    if paths.run_kind == "run2" and not any(e.get("run_kind") == "run1" for e in entries):
-        raise SealedRunError("run1 must be sealed before run2")
     if paths.results.exists():
         raise SealedRunError(f"{paths.results} already exists")
-    if paths.run_kind == "run1":
-        newer = [n for n, i in identities.items() if int(i.get("format_version", 1)) > 1]
-        if newer:
-            raise SealedRunError(f"run1 uses legacy (format 1) models only; got {newer}")
     return state
 
 
@@ -919,37 +916,25 @@ def status(ledger: Path, log: SealedLog) -> None:
 def unseal(
     sealed_root: str | Path, ledger: Path, log: SealedLog, *, n_boot: int = DEFAULT_N_BOOT
 ) -> Path:
-    """Report run 1 and run 2 together once both are sealed against the same protocol."""
+    """Verify the sealed test run against the ledger and publish the unsealed report."""
 
     root = Path(sealed_root)
-    entries = [e for e in read_ledger(ledger) if e.get("event") == "sealed_run" and e.get("tier") == "test"]
-    chosen: dict[str, dict[str, Any]] = {}
-    for kind in RUN_KINDS:
-        matches = [e for e in entries if e.get("run_kind") == kind]
-        if len(matches) != 1:
-            raise SealedRunError(f"unseal needs exactly one sealed {kind}; the ledger has {len(matches)}")
-        chosen[kind] = matches[0]
-    mismatched = [f for f in UNSEAL_MATCH_FIELDS if chosen["run1"].get(f) != chosen["run2"].get(f)]
-    if mismatched:
-        raise SealedRunError(f"run1 and run2 differ in {mismatched}; refusing to unseal")
-    payloads = {}
-    for kind, entry in chosen.items():
-        path = root / "sealed_results" / f"{kind}.json"
-        data = path.read_bytes()
-        if _sha256_bytes(data) != entry["sealed_results_sha256"]:
-            raise SealedRunError(f"{path.name} does not match its ledger hash")
-        payloads[kind] = json.loads(data.decode("utf-8"))
+    kind = RUN_KINDS[0]
+    entries = [
+        e for e in read_ledger(ledger)
+        if e.get("event") == "sealed_run" and e.get("tier") == "test" and e.get("run_kind") == kind
+    ]
+    if len(entries) != 1:
+        raise SealedRunError(f"unseal needs exactly one sealed {kind}; the ledger has {len(entries)}")
+    entry = entries[0]
+    path = root / "sealed_results" / f"{kind}.json"
+    data = path.read_bytes()
+    if _sha256_bytes(data) != entry["sealed_results_sha256"]:
+        raise SealedRunError(f"{path.name} does not match its ledger hash")
+    payload = json.loads(data.decode("utf-8"))
     from oci.evaluation import sealed_report
 
-    same_identity = sorted(
-        set(chosen["run1"]["method_identity_sha256"].items())
-        & set(chosen["run2"]["method_identity_sha256"].items())
-    )
-    determinism = {
-        name: chosen["run1"]["method_digests"].get(name) == chosen["run2"]["method_digests"].get(name)
-        for name, _ in same_identity
-    }
-    report_md, report = sealed_report.unsealed_report(payloads, determinism=determinism, n_boot=n_boot)
+    report_md, report = sealed_report.unsealed_report(payload, n_boot=n_boot)
     out_dir = root / "unsealed"
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "report.md").write_text(report_md + "\n", encoding="utf-8")
@@ -961,9 +946,9 @@ def unseal(
         {
             "event": "unseal",
             "tier": "test",
+            "run_kind": kind,
             "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "run1_results_sha256": chosen["run1"]["sealed_results_sha256"],
-            "run2_results_sha256": chosen["run2"]["sealed_results_sha256"],
+            "sealed_results_sha256": entry["sealed_results_sha256"],
             "report_sha256": _sha256_bytes((out_dir / "report.md").read_bytes()),
         },
     )
@@ -1053,7 +1038,7 @@ def build_parser() -> argparse.ArgumentParser:
     for name in ("predict", "seal", "run"):
         p = sub.add_parser(name)
         p.add_argument("--tier", required=True, choices=sorted(TIER_ARMS))
-        p.add_argument("--run-kind", required=True, help="run1/run2 for the test tier; a label otherwise")
+        p.add_argument("--run-kind", required=True, help="sealed_2026-12-09 for the test tier; a label otherwise")
         p.add_argument("--methods", required=True, help="methods file (schema oci_sealed_methods_v1)")
         p.add_argument("--input-root", default=None, help=f"export root (default {DEFAULT_INPUT_ROOT})")
         p.add_argument("--sealed-root", default=None, help=f"test tier: defaults to ${ORACLE_ENV}")

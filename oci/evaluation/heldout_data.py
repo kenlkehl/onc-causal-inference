@@ -350,6 +350,7 @@ class OracleBundle:
     metadata: dict[str, dict[str, Any]]
     hashes: dict[str, str]
     overlap: dict[str, np.ndarray] = field(default_factory=dict)
+    equity_strata: dict[str, dict[str, np.ndarray]] = field(default_factory=dict)
 
 
 def load_truths(
@@ -376,9 +377,11 @@ def load_truths(
     truths: dict[str, CohortTruth] = {}
     identified: dict[str, CohortTruth] = {}
     overlap: dict[str, np.ndarray] = {}
+    equity_strata: dict[str, dict[str, np.ndarray]] = {}
     metadata: dict[str, dict[str, Any]] = {}
     hashes: dict[str, str] = {}
     cache: dict[str, pd.DataFrame] = {}
+    world_cache: dict[str, pd.DataFrame | None] = {}
     for spec in specs:
         base = root / spec.arm / spec.generator / spec.corpus / "oracle"
         if spec.dgp_key not in cache:
@@ -399,6 +402,20 @@ def load_truths(
                 metadata[spec.dgp_key] = json.loads(raw.decode("utf-8"))
             else:
                 metadata[spec.dgp_key] = {}
+        if spec.corpus_key not in world_cache:
+            wpath = base / "world.parquet"
+            if wpath.is_file():
+                assert_not_test_tier(wpath, allow_sealed=allow_sealed)
+                wdata = wpath.read_bytes()
+                wdf = pd.read_parquet(io.BytesIO(wdata))
+                if "patient_id" in wdf.columns and "ses_barrier_score" in wdf.columns:
+                    wdf = wdf.assign(patient_id=wdf["patient_id"].astype(str)).set_index("patient_id")
+                    world_cache[spec.corpus_key] = wdf
+                else:
+                    world_cache[spec.corpus_key] = None
+            else:
+                world_cache[spec.corpus_key] = None
+
         frame = cache[spec.dgp_key]
         query = frame.loc[list(spec.query_ids)]
         context = frame.loc[list(spec.context_ids)]
@@ -430,5 +447,14 @@ def load_truths(
             mask = query["true_in_overlap"].to_numpy(dtype=bool)
             if not mask.all():
                 overlap[spec.cohort_id] = mask
+        wdf = world_cache[spec.corpus_key]
+        if wdf is not None:
+            ses = wdf.loc[list(spec.query_ids), "ses_barrier_score"].to_numpy(dtype=float)
+            low_m = np.isfinite(ses) & (ses == 0.0)
+            high_m = np.isfinite(ses) & (ses >= 2.0)
+            if low_m.any():
+                equity_strata.setdefault("equity_ses_low", {})[spec.cohort_id] = low_m
+            if high_m.any():
+                equity_strata.setdefault("equity_ses_high", {})[spec.cohort_id] = high_m
     return OracleBundle(truths=truths, identified=identified, metadata=metadata, hashes=hashes,
-                        overlap=overlap)
+                        overlap=overlap, equity_strata=equity_strata)

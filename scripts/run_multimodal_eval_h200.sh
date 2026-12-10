@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 #
-# Full multimodal & tabular PFN evaluation suite (Option A, Option B, and Run 5):
-#   - Evaluates a Tabular PFN checkpoint (default: Tabular v5) zero-shot across Option A
-#     feature presets (lean sent_256, struct_only, sent_256_lex_128, option_a_temp128,
-#     option_a_full), head-to-head against Longitudinal Run 5 and optionally one or more
-#     Option B checkpoints (OPTION_B_RUN_DIR) across all four suites:
+# Full multimodal & tabular PFN evaluation suite:
+#   - Evaluates a SparseTabularCausalPFN checkpoint zero-shot across explicit multimodal
+#     feature presets (sent_256, struct_only, sent_256_lex_128, explicit_temp128,
+#     explicit_full, multimodal_presence_2026-12-09), head-to-head against optional
+#     Longitudinal Run 5 and one or more MultimodalTabularPFN checkpoints
+#     (MULTIMODAL_RUN_DIR) across all four suites:
 #       Suite 1: Real OCI Stage-2 extracted catalogs (S0/n1000/seed101 & seed102, raw unmasked)
 #       Suite 2: Full-LLM realistic cohorts (artifacts/llm_eval_cohorts/, N_ctx = 800 & 200)
 #       Suite 3: Complex out-of-family Full-LLM cohorts (epistatic_s8, nonparametric_s10,
@@ -13,8 +14,8 @@
 #
 # Usage:
 #   ./scripts/run_multimodal_eval_h200.sh
-#   TABULAR_DIR=artifacts/tabular_causal_pfn_v5_h200 OPTION_B_RUN_DIR=artifacts/longitudinal_option_b_v7 ./scripts/run_multimodal_eval_h200.sh
-#   CUDA_VISIBLE_DEVICES=0 ./scripts/run_multimodal_eval_h200.sh --option-b-run-dir artifacts/longitudinal_option_b_v6 --option-b-run-dir artifacts/longitudinal_option_b_v7
+#   TABULAR_DIR=artifacts/SparseTabularCausalPFN_2026-12-09 MULTIMODAL_RUN_DIR=artifacts/MultimodalTabularPFN_2026-12-09 ./scripts/run_multimodal_eval_h200.sh
+#   CUDA_VISIBLE_DEVICES=0 ./scripts/run_multimodal_eval_h200.sh --multimodal-run-dir artifacts/MultimodalTabularPFN_2026-12-09
 #
 set -euo pipefail
 
@@ -36,9 +37,9 @@ if [[ -z "${PYTHON:-}" ]]; then
   fi
 fi
 
-TABULAR_DIR="${TABULAR_DIR:-${TABULAR_V4_DIR:-${REPO_ROOT}/artifacts/tabular_causal_pfn_v5_h200}}"
+TABULAR_DIR="${TABULAR_DIR:-${REPO_ROOT}/artifacts/SparseTabularCausalPFN_2026-12-09}"
 BACKBONE_PATH="${BACKBONE_PATH:-${REPO_ROOT}/artifacts/tinyoncbert_6l_384d}"
-RUN5_DIR="${RUN5_DIR:-${REPO_ROOT}/artifacts/longitudinal_tinyoncbert_v5}"
+RUN5_DIR="${RUN5_DIR:-${REPO_ROOT}/artifacts/archive/CausalStudyModel_2026-11-18}"
 OUTPUT_DIR="${OUTPUT_DIR:-${REPO_ROOT}/artifacts/eval_multimodal_suite}"
 DEVICE="${DEVICE:-cuda}"
 
@@ -59,9 +60,9 @@ CMD=(
   --device "${DEVICE}"
 )
 
-if [[ -n "${OPTION_B_RUN_DIR:-}" ]]; then
-  echo "Including Option B checkpoint: ${OPTION_B_RUN_DIR}"
-  CMD+=(--option-b-run-dir "${OPTION_B_RUN_DIR}")
+if [[ -n "${MULTIMODAL_RUN_DIR:-}" ]]; then
+  echo "Including MultimodalTabularPFN checkpoint: ${MULTIMODAL_RUN_DIR}"
+  CMD+=(--multimodal-run-dir "${MULTIMODAL_RUN_DIR}")
 fi
 
 "${CMD[@]}" "$@"

@@ -31,21 +31,21 @@ from oci.longitudinal.note_numbers import (
     patient_clinical_ngrams,
     project_dedup_tfidf_from_dense,
 )
-from oci.longitudinal.option_b import (
-    OPTION_A_PRESETS,
+from oci.longitudinal.multimodal_pfn import (
+    EXPLICIT_FEATURE_PRESETS,
+    ExplicitFeatureConfig,
+    MultimodalPFNConfig,
     MultimodalTabularPFN,
-    OptionAFeatureConfig,
-    OptionBConfig,
     StructuredTemporalEncoder,
     _ResidualEmbeddingAdapter,
-    _build_option_b_scheduler,
+    _build_multimodal_pfn_scheduler,
     _is_cate_gate_param,
     _set_tabular_head_trainable,
     _temporary_freeze_tabular_head,
-    extract_option_a_features,
-    load_option_b_run,
-    save_option_b_checkpoint,
-    train_option_b,
+    extract_explicit_features,
+    load_multimodal_pfn_run,
+    save_multimodal_pfn_checkpoint,
+    train_multimodal_pfn,
 )
 from oci.tabular_pfn.model import SparseTabularCausalPFN, TabularModelConfig
 from oci.tabular_pfn.prior import PriorConfig
@@ -289,13 +289,13 @@ def test_residual_embedding_adapter_zero_init_and_warmstart_compat(tmp_path):
 
     # 2. Invalid config (text adapter without note numeric stream) raises ValueError
     with pytest.raises(ValueError, match="enable_note_numeric_stream"):
-        OptionBConfig(enable_note_numeric_stream=False, enable_text_adapter=True)
+        MultimodalPFNConfig(enable_note_numeric_stream=False, enable_text_adapter=True)
 
     # 3. Verify deduplicated TF-IDF presets exist with expected defaults
-    p192 = OPTION_A_PRESETS["sent_256_num_128_tfidf_192"]
+    p192 = EXPLICIT_FEATURE_PRESETS["sent_256_num_128_tfidf_192"]
     assert p192.sent_km_k == 256 and p192.num_km_k == 128 and p192.lex_svd_dim == 0
     assert p192.lex_tfidf_dim == 192 and p192.lex_tfidf_max_corr == pytest.approx(0.60)
-    assert OPTION_A_PRESETS["sent_256_num_128_tfidf_256"].lex_tfidf_dim == 256
+    assert EXPLICIT_FEATURE_PRESETS["sent_256_num_128_tfidf_256"].lex_tfidf_dim == 256
 
     # 4. Warm-starting an adapter-enabled encoder from a non-adapter 5-stream checkpoint preserves step-0 output
     backbone, tok, b_dir = _make_tiny_bert(tmp_path)
@@ -304,7 +304,7 @@ def test_residual_embedding_adapter_zero_init_and_warmstart_compat(tmp_path):
         rows, backbone, tok, "cpu", need_sent=False, need_num=False, need_note_stream=True, max_length=32
     )
 
-    base_cfg = OptionBConfig(
+    base_cfg = MultimodalPFNConfig(
         learned_temporal_dim=8,
         event_width=32,
         event_layers=1,
@@ -319,13 +319,13 @@ def test_residual_embedding_adapter_zero_init_and_warmstart_compat(tmp_path):
         tok,
         SparseTabularCausalPFN(_tiny_tabular_pfn_config()),
         base_cfg,
-        OPTION_A_PRESETS["sent_256_num_128_lex_64"],
+        EXPLICIT_FEATURE_PRESETS["sent_256_num_128_lex_64"],
         backbone_path=str(b_dir),
     ).eval()
     base_dir = tmp_path / "base_5stream_ckpt"
-    save_option_b_checkpoint(base_dir / "best_checkpoint.pt", base_model, None, None, 100, {}, PriorConfig())
+    save_multimodal_pfn_checkpoint(base_dir / "best_checkpoint.pt", base_model, None, None, 100, {}, PriorConfig())
 
-    ad_cfg = OptionBConfig(
+    ad_cfg = MultimodalPFNConfig(
         learned_temporal_dim=8,
         event_width=32,
         event_layers=1,
@@ -339,7 +339,7 @@ def test_residual_embedding_adapter_zero_init_and_warmstart_compat(tmp_path):
     )
     ad_enc = StructuredTemporalEncoder(ad_cfg).eval()
     info = ad_enc.load_from_longitudinal_checkpoint(base_dir)
-    assert info["source_kind"] == "option_b"
+    assert info["source_kind"] == "multimodal_pfn"
     assert info["loaded_tensors"] > 30
     assert info["skipped_tensors"] == 12  # 2 residual adapters * 6 tensors each
 
@@ -352,7 +352,7 @@ def test_residual_embedding_adapter_zero_init_and_warmstart_compat(tmp_path):
 def test_learned_gate_floor_and_z_only_aux_pass_with_chunked_checkpointing(tmp_path):
     backbone, tok, b_dir = _make_tiny_bert(tmp_path)
     rows = _simulate_rows_with_clinical_notes(24, seed=949)
-    fcfg = OptionAFeatureConfig(
+    fcfg = ExplicitFeatureConfig(
         sent_km_k=6,
         num_km_k=6,
         lex_svd_dim=0,
@@ -363,7 +363,7 @@ def test_learned_gate_floor_and_z_only_aux_pass_with_chunked_checkpointing(tmp_p
         sent_max_length=32,
     )
     # Deliberately set temporal_chunk_size < n_patients to verify gradient checkpointing with aux_z!
-    cfg = OptionBConfig(
+    cfg = MultimodalPFNConfig(
         learned_temporal_dim=8,
         event_width=32,
         event_layers=1,
@@ -517,12 +517,12 @@ def test_from_scratch_frozen_head_training_with_annealed_warmup_and_v23_eval(tmp
     tab_m = SparseTabularCausalPFN(_tiny_tabular_pfn_config())
     init_tab_state = {k: v.detach().clone() for k, v in tab_m.state_dict().items()}
     save_tabular_checkpoint(
-        tab_init_dir / "best_checkpoint.pt", tab_m, None, 10, {"mock": True}, PriorConfig(design_split="train")
+        tab_init_dir / "checkpoint.pt", tab_m, None, 10, {"mock": True}, PriorConfig(design_split="train")
     )
 
     # Clean from-scratch Stage-3 training (structured_init_dir=None!) with 2-step annealed warmup over 4 steps
     run_dir = tmp_path / "multimodal_frozen_head_smoke"
-    summary = train_option_b(
+    summary = train_multimodal_pfn(
         run_dir=run_dir,
         tabular_init_dir=tab_init_dir,
         backbone_path=b_dir,
@@ -538,7 +538,7 @@ def test_from_scratch_frozen_head_training_with_annealed_warmup_and_v23_eval(tmp
         v23_query_size=6,
         v23_notes_only_prob=0.55,
         v23_numeric_factor_boost=0.6,
-        option_b_cfg=OptionBConfig(
+        model_cfg=MultimodalPFNConfig(
             learned_temporal_dim=6,
             event_width=32,
             event_layers=1,
@@ -550,7 +550,7 @@ def test_from_scratch_frozen_head_training_with_annealed_warmup_and_v23_eval(tmp
             text_adapter_bottleneck=16,
             freeze_tabular_head=True,
         ),
-        feature_cfg=OptionAFeatureConfig(
+        feature_cfg=ExplicitFeatureConfig(
             sent_km_k=6,
             num_km_k=6,
             lex_svd_dim=0,
@@ -564,6 +564,7 @@ def test_from_scratch_frozen_head_training_with_annealed_warmup_and_v23_eval(tmp
         grad_accum_steps=2,
         multimodal_prob=0.50,
         multimodal_notes_only_prob=0.50,
+        select_best_checkpoint=True,
         min_context_size=16,
         context_size=20,
         query_size=6,
@@ -593,9 +594,9 @@ def test_from_scratch_frozen_head_training_with_annealed_warmup_and_v23_eval(tmp
     assert (run_dir / "best_checkpoint.pt").is_file()
 
     # Load final checkpoint and verify strict invariants
-    loaded, _ = load_option_b_run(run_dir, device="cpu", prefer_best=False)
-    assert loaded.option_b_cfg.freeze_tabular_head is True
-    assert loaded.option_b_cfg.enable_text_adapter is True
+    loaded, _ = load_multimodal_pfn_run(run_dir, device="cpu", prefer_best=False)
+    assert loaded.model_cfg.freeze_tabular_head is True
+    assert loaded.model_cfg.enable_text_adapter is True
     assert loaded.feature_cfg.lex_tfidf_dim == 12
     assert all(not p.requires_grad for p in loaded.tabular_head.parameters())
     assert all(not p.requires_grad for p in loaded.backbone.parameters())
@@ -664,7 +665,7 @@ def test_from_scratch_frozen_head_training_with_annealed_warmup_and_v23_eval(tmp
 def test_explicit_dedup_tfidf_extraction_and_notes_only_forward(tmp_path):
     backbone, tok, b_dir = _make_tiny_bert(tmp_path)
     rows = _simulate_rows_with_clinical_notes(24, seed=939)
-    fcfg = OptionAFeatureConfig(
+    fcfg = ExplicitFeatureConfig(
         sent_km_k=6,
         num_km_k=6,
         lex_svd_dim=0,
@@ -674,12 +675,12 @@ def test_explicit_dedup_tfidf_extraction_and_notes_only_forward(tmp_path):
         sent_batch_size=16,
         sent_max_length=32,
     )
-    Xc, Xq, names = extract_option_a_features(rows[:18], rows[18:], backbone, tok, "cpu", fcfg)
+    Xc, Xq, names = extract_explicit_features(rows[:18], rows[18:], backbone, tok, "cpu", fcfg)
     tfidf_cols = [n for n in names if n.startswith("tfidf")]
     assert len(tfidf_cols) == 12
     assert Xc.shape[0] == 18 and Xq.shape[0] == 6
 
-    cfg = OptionBConfig(
+    cfg = MultimodalPFNConfig(
         learned_temporal_dim=6,
         event_width=32,
         event_layers=1,
@@ -709,7 +710,7 @@ def test_two_phase_scheduler_delay_warmup_and_resume():
     opt = torch.optim.AdamW(
         [{"params": [p_temp], "lr": 2e-4}, {"params": [p_tab], "lr": 2e-5}]
     )
-    sched = _build_option_b_scheduler(
+    sched = _build_multimodal_pfn_scheduler(
         opt, steps=10, warmup_steps=2, tab_group_idx=1, tabular_freeze_steps=3
     )
     temp_lrs, tab_lrs = [], []
@@ -735,7 +736,7 @@ def test_two_phase_scheduler_delay_warmup_and_resume():
     opt_r = torch.optim.AdamW(
         [{"params": [p_temp], "lr": 2e-4}, {"params": [p_tab], "lr": 2e-5}]
     )
-    sched_r = _build_option_b_scheduler(
+    sched_r = _build_multimodal_pfn_scheduler(
         opt_r, steps=10, warmup_steps=2, tab_group_idx=1, tabular_freeze_steps=3
     )
     for _ in range(3):
@@ -746,7 +747,7 @@ def test_two_phase_scheduler_delay_warmup_and_resume():
     opt_r2 = torch.optim.AdamW(
         [{"params": [p_temp], "lr": 2e-4}, {"params": [p_tab], "lr": 2e-5}]
     )
-    sched_r2 = _build_option_b_scheduler(
+    sched_r2 = _build_multimodal_pfn_scheduler(
         opt_r2, steps=10, warmup_steps=2, tab_group_idx=1, tabular_freeze_steps=3
     )
     sched_r2.load_state_dict(saved_sd)
@@ -763,7 +764,7 @@ def test_two_phase_scheduler_delay_warmup_and_resume():
 def test_temporary_freeze_tabular_head_preserves_existing_grads_and_routes_to_temporal(tmp_path):
     backbone, tok, b_dir = _make_tiny_bert(tmp_path)
     rows = _simulate_rows_with_clinical_notes(24, seed=959)
-    fcfg = OptionAFeatureConfig(
+    fcfg = ExplicitFeatureConfig(
         sent_km_k=6,
         num_km_k=6,
         lex_svd_dim=0,
@@ -773,7 +774,7 @@ def test_temporary_freeze_tabular_head_preserves_existing_grads_and_routes_to_te
         sent_batch_size=16,
         sent_max_length=32,
     )
-    cfg = OptionBConfig(
+    cfg = MultimodalPFNConfig(
         learned_temporal_dim=8,
         event_width=32,
         event_layers=1,
@@ -830,17 +831,17 @@ def test_temporary_freeze_tabular_head_preserves_existing_grads_and_routes_to_te
     assert float(model.temporal_encoder.note_number_summary.output.weight.grad.abs().sum().item()) > 0.0
 
 
-def test_two_phase_selective_coadaptation_training_and_notes_only_detach_end_to_end(tmp_path):
+def test_two_phase_selective_head_training_and_notes_only_detach_end_to_end(tmp_path):
     _, _, b_dir = _make_tiny_bert(tmp_path)
     tab_init_dir = tmp_path / "tab_pfn_init"
     torch.manual_seed(83)
     tab_m = SparseTabularCausalPFN(_tiny_tabular_pfn_config())
     init_tab_state = {k: v.detach().clone() for k, v in tab_m.state_dict().items()}
     save_tabular_checkpoint(
-        tab_init_dir / "best_checkpoint.pt", tab_m, None, 10, {"mock": True}, PriorConfig(design_split="train")
+        tab_init_dir / "checkpoint.pt", tab_m, None, 10, {"mock": True}, PriorConfig(design_split="train")
     )
 
-    opt_b_cfg = OptionBConfig(
+    mm_cfg = MultimodalPFNConfig(
         learned_temporal_dim=6,
         event_width=32,
         event_layers=1,
@@ -852,7 +853,7 @@ def test_two_phase_selective_coadaptation_training_and_notes_only_detach_end_to_
         text_adapter_bottleneck=16,
         freeze_tabular_head=False,
     )
-    feat_cfg = OptionAFeatureConfig(
+    feat_cfg = ExplicitFeatureConfig(
         sent_km_k=6,
         num_km_k=6,
         lex_svd_dim=0,
@@ -864,14 +865,14 @@ def test_two_phase_selective_coadaptation_training_and_notes_only_detach_end_to_
     )
 
     # Part A: Phase 3a (steps 1..2, frozen head) -> save -> resume into Phase 3b (steps 3..5, gentle unfreeze)
-    run_dir = tmp_path / "two_phase_coadapt"
+    run_dir = tmp_path / "two_phase_multimodal"
     common_kwargs = dict(
         run_dir=run_dir,
         tabular_init_dir=tab_init_dir,
         backbone_path=b_dir,
         structured_init_dir=None,
         design_bank_path=None,
-        option_b_cfg=opt_b_cfg,
+        model_cfg=mm_cfg,
         feature_cfg=feat_cfg,
         grad_accum_steps=2,
         multimodal_prob=0.50,
@@ -908,18 +909,18 @@ def test_two_phase_selective_coadaptation_training_and_notes_only_detach_end_to_
         device="cpu",
     )
 
-    s1 = train_option_b(**common_kwargs, steps=2, resume=False)
+    s1 = train_multimodal_pfn(**common_kwargs, steps=2, resume=False)
     assert s1["step"] == 2
-    loaded_p1, _ = load_option_b_run(run_dir, device="cpu", prefer_best=False)
+    loaded_p1, _ = load_multimodal_pfn_run(run_dir, device="cpu", prefer_best=False)
     # After Phase 3a, tabular_head MUST be bit-for-bit identical to Stage 2 while temporal_encoder learned
     for k, orig_v in init_tab_state.items():
         assert torch.equal(orig_v, loaded_p1.tabular_head.state_dict()[k]), f"Phase 3a drifted {k}!"
     assert float(loaded_p1.temporal_encoder.note_number_summary.output.weight.abs().sum().item()) > 0.0
 
     # Resume across exact Phase 3a -> Phase 3b boundary (steps 3..5)
-    s2 = train_option_b(**common_kwargs, steps=5, resume=True)
+    s2 = train_multimodal_pfn(**common_kwargs, steps=5, resume=True)
     assert s2["step"] == 5
-    loaded_p2, _ = load_option_b_run(run_dir, device="cpu", prefer_best=False)
+    loaded_p2, _ = load_multimodal_pfn_run(run_dir, device="cpu", prefer_best=False)
     tab_changed = any(
         not torch.equal(orig_v, loaded_p2.tabular_head.state_dict()[k])
         for k, orig_v in init_tab_state.items()
@@ -954,7 +955,7 @@ def test_two_phase_selective_coadaptation_training_and_notes_only_detach_end_to_
     # Part B: Pure notes_only Phase 3b (n_tab=0, notes_only=1.0) with detach_head_on_notes_only=True
     # proves tabular_head stays bit-for-bit untouched while temporal_encoder still updates!
     run_no = tmp_path / "phase3b_pure_notes_only_detach"
-    train_option_b(
+    train_multimodal_pfn(
         **{
             **common_kwargs,
             "run_dir": run_no,
@@ -971,7 +972,7 @@ def test_two_phase_selective_coadaptation_training_and_notes_only_detach_end_to_
             "resume": False,
         }
     )
-    loaded_no, _ = load_option_b_run(run_no, device="cpu", prefer_best=False)
+    loaded_no, _ = load_multimodal_pfn_run(run_no, device="cpu", prefer_best=False)
     for k, orig_v in init_tab_state.items():
         assert torch.equal(
             orig_v, loaded_no.tabular_head.state_dict()[k]
@@ -989,7 +990,7 @@ def test_freeze_cate_gates_and_screen_learned_warmup_only_unit(tmp_path):
     backbone, tok, b_dir = _make_tiny_bert(tmp_path)
     rows = _simulate_rows_with_clinical_notes(24, seed=1019)
     tab_cfg = _tiny_tabular_pfn_config()
-    fcfg = OptionAFeatureConfig(
+    fcfg = ExplicitFeatureConfig(
         sent_km_k=6,
         num_km_k=6,
         lex_svd_dim=0,
@@ -999,7 +1000,7 @@ def test_freeze_cate_gates_and_screen_learned_warmup_only_unit(tmp_path):
         sent_batch_size=16,
         sent_max_length=32,
     )
-    opt_cfg = OptionBConfig(
+    mm_cfg = MultimodalPFNConfig(
         learned_temporal_dim=6,
         event_width=32,
         event_layers=1,
@@ -1017,7 +1018,7 @@ def test_freeze_cate_gates_and_screen_learned_warmup_only_unit(tmp_path):
         backbone,
         tok,
         SparseTabularCausalPFN(tab_cfg),
-        opt_cfg,
+        mm_cfg,
         fcfg,
         backbone_path=str(b_dir),
     )
@@ -1064,7 +1065,7 @@ def test_freeze_cate_gates_and_screen_learned_warmup_only_unit(tmp_path):
     assert len(mem_force.nuis_idx) == tab_cfg.top_k_nuis + 6
     assert len(mem_force.cate_idx) == tab_cfg.top_k_cate + 6
 
-    # 4. Backward-compatibility: legacy OptionBConfig dict lacking freeze_cate_gates defaults False
+    # 4. Backward-compatibility: legacy MultimodalPFNConfig dict lacking freeze_cate_gates defaults False
     legacy_dict = {
         "learned_temporal_dim": 32,
         "event_width": 128,
@@ -1075,7 +1076,7 @@ def test_freeze_cate_gates_and_screen_learned_warmup_only_unit(tmp_path):
         "enable_text_adapter": True,
         "freeze_tabular_head": False,
     }
-    restored = OptionBConfig(**legacy_dict)
+    restored = MultimodalPFNConfig(**legacy_dict)
     assert restored.freeze_cate_gates is False
 
 
@@ -1086,15 +1087,15 @@ def test_freeze_cate_gates_and_warmup_only_screening_end_to_end(tmp_path):
     tab_m = SparseTabularCausalPFN(_tiny_tabular_pfn_config())
     init_tab_state = {k: v.detach().clone() for k, v in tab_m.state_dict().items()}
     save_tabular_checkpoint(
-        tab_init_dir / "best_checkpoint.pt", tab_m, None, 10, {"mock": True}, PriorConfig(design_split="train")
+        tab_init_dir / "checkpoint.pt", tab_m, None, 10, {"mock": True}, PriorConfig(design_split="train")
     )
 
-    opt_b_cfg = OptionBConfig(
+    mm_cfg = MultimodalPFNConfig(
         learned_temporal_dim=6,
         event_width=32,
         event_layers=1,
         event_heads=4,
-        always_screen_learned_cols=True,  # train_option_b must flip to False when warmup-only is set
+        always_screen_learned_cols=True,  # train_multimodal_pfn must flip to False when warmup-only is set
         enable_note_numeric_stream=True,
         note_hidden_dim=32,
         note_numeric_queries=4,
@@ -1103,7 +1104,7 @@ def test_freeze_cate_gates_and_warmup_only_screening_end_to_end(tmp_path):
         freeze_tabular_head=False,
         freeze_cate_gates=True,
     )
-    feat_cfg = OptionAFeatureConfig(
+    feat_cfg = ExplicitFeatureConfig(
         sent_km_k=6,
         num_km_k=6,
         lex_svd_dim=0,
@@ -1114,14 +1115,14 @@ def test_freeze_cate_gates_and_warmup_only_screening_end_to_end(tmp_path):
         sent_max_length=48,
     )
 
-    run_dir = tmp_path / "coadapt_cate_locked"
+    run_dir = tmp_path / "multimodal_cate_locked"
     common_kwargs = dict(
         run_dir=run_dir,
         tabular_init_dir=tab_init_dir,
         backbone_path=b_dir,
         structured_init_dir=None,
         design_bank_path=None,
-        option_b_cfg=opt_b_cfg,
+        model_cfg=mm_cfg,
         feature_cfg=feat_cfg,
         grad_accum_steps=2,
         multimodal_prob=0.50,
@@ -1160,14 +1161,14 @@ def test_freeze_cate_gates_and_warmup_only_screening_end_to_end(tmp_path):
     )
 
     # Phase 3a (steps 1..2) -> save -> resume into Phase 3b (steps 3..5)
-    s1 = train_option_b(**common_kwargs, steps=2, resume=False)
+    s1 = train_multimodal_pfn(**common_kwargs, steps=2, resume=False)
     assert s1["step"] == 2
-    s2 = train_option_b(**common_kwargs, steps=5, resume=True)
+    s2 = train_multimodal_pfn(**common_kwargs, steps=5, resume=True)
     assert s2["step"] == 5
 
-    loaded, saved = load_option_b_run(run_dir, device="cpu", prefer_best=False)
-    assert loaded.option_b_cfg.freeze_cate_gates is True
-    assert loaded.option_b_cfg.always_screen_learned_cols is False
+    loaded, saved = load_multimodal_pfn_run(run_dir, device="cpu", prefer_best=False)
+    assert loaded.model_cfg.freeze_cate_gates is True
+    assert loaded.model_cfg.always_screen_learned_cols is False
     assert saved["settings"]["freeze_cate_gates"] is True
     assert saved["settings"]["screen_learned_during_warmup_only"] is True
 

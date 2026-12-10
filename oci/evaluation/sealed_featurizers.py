@@ -68,13 +68,9 @@ def patient_notes(frame) -> list[list[dict[str, Any]]]:
     return [[{"day_from_index": 0, "text": t}] for t in frame["clinical_text"].fillna("").astype(str)]
 
 
-def stream_summary_matrix(frame, notes: list[list[dict[str, Any]]] | None = None) -> np.ndarray | None:
-    """``patient_summary_vector`` of every row, or ``None`` when no row has structured streams."""
-
+def _stream_rows(frame, notes: list[list[dict[str, Any]]] | None = None) -> list[dict[str, Any]] | None:
     if not all(s in frame for s in _STREAMS):
         return None
-    from oci.longitudinal.events import patient_summary_vector
-
     notes = patient_notes(frame) if notes is None else notes
     rows = []
     for record, note_list in zip(frame.to_dict("records"), notes):
@@ -83,7 +79,29 @@ def stream_summary_matrix(frame, notes: list[list[dict[str, Any]]] | None = None
         rows.append(row)
     if not any(row[s] for row in rows for s in _STREAMS):
         return None
+    return rows
+
+
+def stream_summary_matrix(frame, notes: list[list[dict[str, Any]]] | None = None) -> np.ndarray | None:
+    """``patient_summary_vector`` of every row, or ``None`` when no row has structured streams."""
+
+    rows = _stream_rows(frame, notes)
+    if rows is None:
+        return None
+    from oci.longitudinal.events import patient_summary_vector
+
     return np.asarray([patient_summary_vector(r) for r in rows], dtype=np.float64)
+
+
+def stream_presence_matrix(frame, notes: list[list[dict[str, Any]]] | None = None) -> np.ndarray | None:
+    """``patient_presence_vector`` of every row, or ``None`` when no row has structured streams."""
+
+    rows = _stream_rows(frame, notes)
+    if rows is None:
+        return None
+    from oci.longitudinal.events import patient_presence_vector
+
+    return np.asarray([patient_presence_vector(r) for r in rows], dtype=np.float64)
 
 
 class TextStreamFeaturizer:
@@ -97,7 +115,7 @@ class TextStreamFeaturizer:
         self.structured = bool(structured)
 
     def identity(self) -> dict[str, Any]:
-        return {"kind": "text_stream_v1", "svd_dim": self.svd_dim, "max_features": self.max_features,
+        return {"kind": "text_stream_v2", "svd_dim": self.svd_dim, "max_features": self.max_features,
                 "min_df": self.min_df, "max_numeric_keys": self.max_numeric_keys,
                 "min_key_fraction": self.min_key_fraction, "structured": self.structured}
 
@@ -105,16 +123,29 @@ class TextStreamFeaturizer:
         n_ctx = inputs.n_ctx
         frame = inputs.patients
         texts = frame["clinical_text"].fillna("").astype(str).tolist()
+        n_q = len(texts) - n_ctx
         blocks_ctx, blocks_q = [], []
 
-        vectorizer = TfidfVectorizer(ngram_range=(1, 2), min_df=min(self.min_df, max(1, n_ctx // 10)),
-                                     max_features=self.max_features, sublinear_tf=True)
-        tfidf_ctx = vectorizer.fit_transform(texts[:n_ctx])
-        tfidf_q = vectorizer.transform(texts[n_ctx:])
-        k = max(1, min(self.svd_dim, tfidf_ctx.shape[1] - 1, n_ctx - 1))
-        svd = TruncatedSVD(n_components=k, random_state=0)
-        blocks_ctx.append(svd.fit_transform(tfidf_ctx))
-        blocks_q.append(svd.transform(tfidf_q))
+        if any(t.strip() for t in texts[:n_ctx]):
+            try:
+                vectorizer = TfidfVectorizer(
+                    ngram_range=(1, 2),
+                    min_df=min(self.min_df, max(1, n_ctx // 10)),
+                    max_features=self.max_features,
+                    sublinear_tf=True,
+                )
+                tfidf_ctx = vectorizer.fit_transform(texts[:n_ctx])
+                tfidf_q = vectorizer.transform(texts[n_ctx:])
+                if tfidf_ctx.shape[1] >= 2 and n_ctx >= 2:
+                    k = max(1, min(self.svd_dim, tfidf_ctx.shape[1] - 1, n_ctx - 1))
+                    svd = TruncatedSVD(n_components=k, random_state=0)
+                    blocks_ctx.append(svd.fit_transform(tfidf_ctx))
+                    blocks_q.append(svd.transform(tfidf_q))
+                elif tfidf_ctx.shape[1] == 1:
+                    blocks_ctx.append(tfidf_ctx.toarray())
+                    blocks_q.append(tfidf_q.toarray())
+            except ValueError:
+                pass
 
         notes = patient_notes(frame)
         numbers = [note_numbers(n) for n in notes]
@@ -130,6 +161,12 @@ class TextStreamFeaturizer:
             if matrix is not None:
                 blocks_ctx.append(matrix[:n_ctx])
                 blocks_q.append(matrix[n_ctx:])
+            pres = stream_presence_matrix(frame, notes)
+            if pres is not None:
+                blocks_ctx.append(pres[:n_ctx])
+                blocks_q.append(pres[n_ctx:])
+        if not blocks_ctx:
+            return np.zeros((n_ctx, 1), dtype=np.float64), np.zeros((n_q, 1), dtype=np.float64), None, None
         return np.hstack(blocks_ctx), np.hstack(blocks_q), None, None
 
 

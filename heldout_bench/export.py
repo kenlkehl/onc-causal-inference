@@ -50,10 +50,10 @@ from heldout_bench.world import World, sample_world
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = PACKAGE_DIR.parent
-SPEC_PATH = REPO_ROOT / "docs" / "design_notes" / "heldout_benchmark_spec.md"
+SPEC_PATH = REPO_ROOT / "docs" / "design_notes" / "heldout_benchmark_spec_2026-12-09.md"
 FREEZE_PATH = PACKAGE_DIR / "FREEZE.json"
-DEFAULT_INPUT_ROOT = REPO_ROOT / "artifacts" / "heldout_v1"
-ORACLE_DIR = "heldout_v1"
+DEFAULT_INPUT_ROOT = REPO_ROOT / "artifacts" / "heldout_2026-12-09"
+ORACLE_DIR = "heldout_2026-12-09"
 MAX_BLOCKS = 8
 BLOCK_STRIDE = 100_000
 MAX_DROP_FRACTION = 0.10
@@ -470,6 +470,120 @@ def _write_draw(arm: str, generator: str, corpus_index: int, corpus: str, k: int
     _atomic_write(out_or / f"{dgp}.json", _json_bytes({**draw.to_json(), "corpus": corpus, "arm": arm,
                                                        "generator": generator}))
     return {"dgp": dgp, "cohorts": cohorts}
+
+
+def derive_partial_stream_corpora(
+    arm: str,
+    corpus_index: int,
+    context_key: str,
+    corpus: str,
+    *,
+    entropy: int,
+    paths: ArmPaths,
+    n_simulated: int = 200_000,
+    derived_generators: tuple[str, ...] = registry.DERIVED_GENERATORS,
+) -> list[dict[str, Any]]:
+    """Derive zero-extra-LLM-cost partial-stream corpora (``longitudinal_no_pros``, ``pros_only``)
+    from a finished ``longitudinal`` corpus.
+    """
+    parent_in = paths.corpus_input("longitudinal", corpus)
+    parent_or = paths.corpus_oracle("longitudinal", corpus)
+    parent_done = parent_in / "corpus.json"
+    if not parent_done.is_file():
+        raise ExportError(f"longitudinal/{corpus} must be generated before deriving partial-stream corpora")
+
+    parent_summary = json.loads(parent_done.read_text(encoding="utf-8"))
+    parent_episodes = json.loads((parent_in / "episodes.json").read_text(encoding="utf-8"))
+    world_df = pd.read_parquet(parent_or / "world.parquet")
+    query_ids = list(parent_episodes["query_ids"])
+    query_set = set(query_ids)
+    table = world_df.drop(columns=["is_query"]).reset_index(drop=True)
+    ids = table["patient_id"].tolist()
+    pool_ids = sorted(i for i in ids if i not in query_set)
+    context = CONTEXTS[context_key]
+    parent_rows = pq.read_table(parent_in / "patients.parquet").to_pylist()
+
+    summaries: list[dict[str, Any]] = []
+    for der_gen in derived_generators:
+        if der_gen not in registry.DERIVED_GENERATORS:
+            raise ExportError(f"unknown derived generator {der_gen!r}")
+        done_path = paths.corpus_input(der_gen, corpus) / "corpus.json"
+        if done_path.is_file():
+            summaries.append(json.loads(done_path.read_text(encoding="utf-8")))
+            continue
+
+        out_in = paths.corpus_input(der_gen, corpus)
+        out_or = paths.corpus_oracle(der_gen, corpus)
+        if der_gen == "longitudinal_no_pros":
+            der_rows = [{**r, "pros": []} for r in parent_rows]
+        elif der_gen == "pros_only":
+            der_rows = [
+                {
+                    "patient_id": r["patient_id"],
+                    "clinical_text": "",
+                    "notes": [],
+                    "labs": [],
+                    "encounters": [],
+                    "vitals": [],
+                    "pros": r["pros"],
+                }
+                for r in parent_rows
+            ]
+        else:
+            raise ExportError(f"unsupported derived generator {der_gen!r}")
+
+        schedule = registry.draw_schedule(arm, der_gen)
+        mech_rng = registry.rng(entropy, arm, der_gen, corpus_index, "mechanism", 10_000)
+        schedule = [schedule[i] for i in mech_rng.permutation(len(schedule))]
+        regimes = corpus_regimes(len(schedule), mech_rng)
+        draws_meta = [
+            _write_draw(
+                arm, der_gen, corpus_index, corpus, k, mechanism, cell, regime,
+                table=table, context=context, ids=ids, pool_ids=pool_ids,
+                entropy=entropy, paths=paths, n_simulated=n_simulated,
+            )
+            for k, ((mechanism, cell), regime) in enumerate(zip(schedule, regimes))
+        ]
+
+        check_input_frame(list(der_rows[0].keys()) if der_rows else list(INPUT_COLUMNS))
+        patients = pa.Table.from_pylist(der_rows, schema=PATIENT_SCHEMA)
+        _atomic_write(out_in / "patients.parquet", _parquet_bytes(patients))
+        _atomic_write(out_in / "context.json", _json_bytes(context.question()))
+        _atomic_write(
+            out_in / "episodes.json",
+            _json_bytes({"generator": der_gen, "corpus": corpus, "query_ids": query_ids, "draws": draws_meta}),
+        )
+        _atomic_write(out_or / "world.parquet", _parquet_bytes(pa.Table.from_pandas(world_df, preserve_index=False)))
+        summary = {
+            "arm": arm,
+            "generator": der_gen,
+            "corpus": corpus,
+            "context": context_key,
+            "derived_from": f"longitudinal/{corpus}",
+            "draws": len(draws_meta),
+            "query": len(query_ids),
+            "pool": len(pool_ids),
+            "writer": parent_summary["writer"],
+            "render_settings": parent_summary.get("render_settings", {}),
+            "spec_sha256": spec_sha256(),
+            "code_sha256": code_tree_sha256(),
+            "patients_rendered": parent_summary["patients_rendered"],
+            "patients_kept": parent_summary["patients_kept"],
+            "patients_dropped": parent_summary["patients_dropped"],
+            "drop_rule_met": parent_summary["drop_rule_met"],
+            "requests": 0,
+            "repairs": 0,
+            "cached": 0,
+            "truncated": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "checked_facts": 0,
+            "first_attempt_failed": 0,
+            "notes": 0 if der_gen == "pros_only" else parent_summary.get("notes", 0),
+        }
+        _atomic_write(done_path, _json_bytes(summary))
+        summaries.append(summary)
+    return summaries
 
 
 def add_supplement_draws(

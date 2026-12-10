@@ -152,13 +152,25 @@ class EventTransformer(nn.Module):
 
 
 class CrossModalTimeline(nn.Module):
-    """Attend jointly across chronologically aligned events from every modality."""
+    """Attend jointly across chronologically aligned events from every modality.
 
-    def __init__(self, cfg, num_modalities):
+    With ``clock_dim=3`` (legacy 2-tuple ``(tokens, days)`` inputs), callers
+    pre-add ``self.clock`` per stream. With ``clock_dim=4`` (3-tuple
+    ``(tokens, days, within_deltas)`` inputs), this module sorts every
+    patient's events chronologically across all modalities and computes the
+    true 4-d cross-modal clock
+    ``[log1p(-day), log1p(within_stream_delta), log1p(cross_modal_delta), is_first_global]``
+    before joint bidirectional self-attention.
+    """
+
+    def __init__(self, cfg, num_modalities, *, clock_dim: int = 3):
         super().__init__()
         width = cfg.event_width
+        self.clock_dim = int(clock_dim)
         self.modality = nn.Embedding(num_modalities, width)
-        self.clock = nn.Sequential(nn.Linear(3, width), nn.GELU(), nn.Linear(width, width))
+        self.clock = nn.Sequential(
+            nn.Linear(self.clock_dim, width), nn.GELU(), nn.Linear(width, width)
+        )
         self.summary = nn.Parameter(torch.randn(1, width) * 0.02)
         self.layers = nn.ModuleList(
             nn.TransformerEncoderLayer(
@@ -177,15 +189,55 @@ class CrossModalTimeline(nn.Module):
     def forward(self, per_patient_events):
         sequences = []
         lengths = []
-        for tokens, days in per_patient_events:
-            if len(days):
-                order = sorted(range(len(days)), key=days.__getitem__)
-                ordered = tokens[order]
-                sequences.append(torch.cat([self.summary, ordered], dim=0))
-                lengths.append(len(days))
+        if self.clock_dim == 4:
+            flat_clock: list[list[float]] = []
+            ordered_chunks: list[torch.Tensor | None] = []
+            for item in per_patient_events:
+                tokens, days, within_deltas = item
+                if len(days):
+                    order = sorted(range(len(days)), key=days.__getitem__)
+                    ordered_chunks.append(tokens[order])
+                    prev_day = None
+                    for idx_pos, o_idx in enumerate(order):
+                        d = float(days[o_idx])
+                        w_d = max(0.0, float(within_deltas[o_idx]))
+                        xm_d = 0.0 if prev_day is None else max(0.0, d - prev_day)
+                        flat_clock.append(
+                            [
+                                math.log1p(max(0.0, -d)),
+                                math.log1p(w_d),
+                                math.log1p(xm_d),
+                                1.0 if idx_pos == 0 else 0.0,
+                            ]
+                        )
+                        prev_day = d
+                    lengths.append(len(days))
+                else:
+                    ordered_chunks.append(None)
+                    lengths.append(0)
+            if flat_clock:
+                clock_t = self.summary.new_tensor(flat_clock)
+                clock_vecs = self.clock(clock_t)
+                cursor = 0
+                for chunk, n_ev in zip(ordered_chunks, lengths, strict=True):
+                    if chunk is not None and n_ev > 0:
+                        seq = chunk + clock_vecs[cursor : cursor + n_ev]
+                        sequences.append(torch.cat([self.summary, seq], dim=0))
+                        cursor += n_ev
+                    else:
+                        sequences.append(self.summary)
             else:
-                sequences.append(self.summary)
-                lengths.append(0)
+                sequences = [self.summary for _ in lengths]
+        else:
+            for tokens, days in per_patient_events:
+                if len(days):
+                    order = sorted(range(len(days)), key=days.__getitem__)
+                    ordered = tokens[order]
+                    sequences.append(torch.cat([self.summary, ordered], dim=0))
+                    lengths.append(len(days))
+                else:
+                    sequences.append(self.summary)
+                    lengths.append(0)
         padded = pad_sequence(sequences, batch_first=True)
         total_lengths = torch.tensor(lengths, device=padded.device) + 1
         mask = torch.arange(padded.shape[1], device=padded.device)[None, :] >= total_lengths[:, None]

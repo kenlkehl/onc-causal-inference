@@ -3,8 +3,8 @@
 Every baseline learns from a cohort's context rows ``(X, T, Y)`` and predicts
 its query rows from ``X`` alone, on the feature matrix of the methods file's
 featurizer (``oci.evaluation.sealed_featurizers:text_stream``, or
-``oci.evaluation.sealed_fm_methods:option_a``, the matrix the tabular PFN
-receives). Preprocessing (imputation, missingness indicators,
+``oci.evaluation.sealed_fm_methods:explicit_multimodal``, the matrix
+``SparseTabularCausalPFN`` receives). Preprocessing (imputation, missingness indicators,
 standardization) is fitted on context rows only. Outcomes and treatments are
 binary; CATEs are risk differences.
 

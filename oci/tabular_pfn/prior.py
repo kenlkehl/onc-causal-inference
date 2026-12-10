@@ -77,6 +77,7 @@ DGP_FAMILIES = (
     "causal_scm",
     "interacting_clinical",
     "universal_nonparametric",
+    "informative_presence_ehr",
 )
 
 _DEFAULT_DESIGN_BANK = (
@@ -152,8 +153,8 @@ class PriorConfig:
     missing_study_prob: float = 0.75
     max_missing_rate: float = 0.45
     factor_noise_rank: int = 12
-    # OCI-aligned 7-family universal multi-DGP mixture settings
-    family_weights: tuple[float, ...] = (0.16, 0.10, 0.16, 0.16, 0.14, 0.14, 0.14)
+    # OCI-aligned 8-family universal multi-DGP mixture settings
+    family_weights: tuple[float, ...] = (0.14, 0.08, 0.14, 0.14, 0.12, 0.12, 0.12, 0.14)
     design_bank_path: str | None = None
     design_split: str = "train"
     unmeasured_conf_prob: float = 0.25
@@ -169,8 +170,8 @@ class PriorConfig:
 
     def __post_init__(self):
         fw = tuple(float(w) for w in self.family_weights)
-        # Gracefully pad legacy 3-, 5-, or 6-family checkpoints with zeros for newer families
-        if len(fw) < len(DGP_FAMILIES) and len(fw) in (3, 5, 6):
+        # Gracefully pad archived 3-, 5-, 6-, or 7-family checkpoints with zeros for newer families
+        if len(fw) < len(DGP_FAMILIES) and len(fw) in (3, 5, 6, 7):
             fw = fw + (0.0,) * (len(DGP_FAMILIES) - len(fw))
         object.__setattr__(self, "family_weights", fw)
         if len(self.family_weights) != len(DGP_FAMILIES) or any(w < 0 for w in self.family_weights):
@@ -2592,6 +2593,428 @@ def _sample_universal_nonparametric(
     }
 
 
+# ==============================================================================
+# FAMILY 8: INFORMATIVE & NON-INFORMATIVE PRESENCE, BURSTINESS, & EHR COLLIDERS
+# ==============================================================================
+def _sample_informative_presence_ehr(
+    n_total: int, p: int, prior: PriorConfig, rng: np.random.Generator
+) -> dict:
+    """EHR informative/non-informative presence, burstiness, dropout, and SES-collider prior.
+
+    Generates coupled latent clinical severity (U_sev), acute instability/burstiness
+    (U_acute), healthcare access/SES (U_access), and non-informative site/workflow
+    variation (U_workflow), across 1-to-5 simulated modality blocks (explicitly
+    including single-modality-only tables such as PRO-only or lab-only, partial
+    modality subsets with all-zero absent blocks, and full 5-stream tables).
+
+    Within-stream burst counts, inter-event gaps, drop-off ratios, cross-modal
+    co-bursting, stream-presence flags, and SES/access proxies enter treatment,
+    baseline outcome, and CATE through diverse nonlinearities (threshold,
+    quadratic/U-shaped, hinge, saturating, band, asymmetric sigmoid), pairwise
+    interactions with clinical confounders and modifiers, pure-epistatic
+    crossovers, and depth 2-3 conjunction rules—or act as pure instruments,
+    unused colliders, or pure non-informative MCAR noise.
+    """
+    is_null_hte = bool(rng.random() < prior.null_hte_prob)
+
+    # 1. Coupled latent EHR drivers: severity, acute bursts, access/SES, non-informative workflow
+    rho_sa = float(rng.uniform(-0.40, 0.20))
+    u_sev = rng.standard_normal(n_total).astype(np.float32)
+    u_acute = _standardize_vec(
+        float(rng.uniform(0.25, 0.65)) * u_sev + rng.standard_normal(n_total).astype(np.float32)
+    )
+    u_access = _standardize_vec(
+        rho_sa * u_sev
+        + math.sqrt(max(1.0 - rho_sa * rho_sa, 0.1)) * rng.standard_normal(n_total).astype(np.float32)
+    )
+    u_workflow = rng.standard_normal(n_total).astype(np.float32)
+
+    # 2. Sample modality-block regime (explicitly covering 1-modality-only like PRO-only up to 5)
+    n_blocks = int(rng.choice([1, 2, 3, 4, 5], p=[0.20, 0.18, 0.20, 0.22, 0.20]))
+    budget = max(6, min(p - 2, 44))
+    n_clin = max(3, min(int(rng.integers(3, 14)), budget // 2))
+    rem = max(3, budget - n_clin)
+    n_pres = max(2, min(int(rng.integers(3, 14)), max(3, rem - 1)))
+    n_access_obs = max(0, min(int(rng.integers(0, 5)), budget - n_clin - n_pres))
+
+    # Build clinical/biological covariates coupled to severity & acute state
+    Z_clin = _generate_factor_latents(n_total, n_clin, min(prior.factor_noise_rank, 4), rng)
+    for j in range(n_clin):
+        w_s = float(rng.uniform(-0.65, 0.65))
+        w_a = float(rng.uniform(-0.45, 0.45)) if rng.random() < 0.5 else 0.0
+        Z_clin[:, j] = _standardize_vec(Z_clin[:, j] + w_s * u_sev + w_a * u_acute)
+    X_clin, bin_clin = _realize_column_types(Z_clin, rng)
+
+    # Build diverse within-stream & cross-modal presence/burstiness/dropout/cadence columns
+    pres_cols: list[np.ndarray] = []
+    pres_bins: list[bool] = []
+    pres_kinds: list[str] = []
+    pres_types = (
+        "acute_burst",         # daily inpatient/ED lab burst (+u_acute, optional +u_access collider)
+        "collider_density",    # Severity -> Density <- Access collider (+u_sev + u_access)
+        "informative_dropout", # PRO-like negative informative presence (-u_sev + u_access)
+        "cross_modal_burst",   # co-occurring multi-stream burst (+u_acute + u_sev)
+        "stream_present_bin",  # patient-level stream presence (MCAR or MNAR/access-coupled)
+        "mcar_workflow",       # purely non-informative workflow/scheduling intensity
+    )
+    for k in range(n_pres):
+        if k < len(pres_types) and n_pres >= len(pres_types):
+            kind = pres_types[k]
+        else:
+            kind = str(rng.choice(pres_types, p=[0.22, 0.20, 0.20, 0.14, 0.12, 0.12]))
+        pres_kinds.append(kind)
+        eps = rng.standard_normal(n_total).astype(np.float32)
+        if kind == "acute_burst":
+            # Zero-inflated log-burst count (e.g., max labs in 14d window)
+            collider_w = float(rng.uniform(0.0, 0.55)) if rng.random() < 0.55 else 0.0
+            rate = np.exp(
+                np.clip(
+                    float(rng.uniform(-0.6, 0.6))
+                    + float(rng.uniform(0.55, 1.15)) * u_acute
+                    + collider_w * u_access
+                    + 0.45 * eps,
+                    -3.5,
+                    3.5,
+                )
+            )
+            col = np.log1p(rng.poisson(rate)).astype(np.float32)
+            pres_bins.append(False)
+        elif kind == "collider_density":
+            # Classic EHR collider: both sicker patients and higher-access patients have denser charts
+            rate = np.exp(
+                np.clip(
+                    float(rng.uniform(0.3, 1.4))
+                    + float(rng.uniform(0.45, 0.95)) * u_sev
+                    + float(rng.uniform(0.45, 0.95)) * u_access
+                    + 0.40 * eps,
+                    -2.5,
+                    3.5,
+                )
+            )
+            col = np.log1p(rng.poisson(rate)).astype(np.float32)
+            pres_bins.append(False)
+        elif kind == "informative_dropout":
+            # Drop-off ratio log((recent+0.5)/(earlier+0.5)): drops when sick or low-access
+            base_drop = (
+                -float(rng.uniform(0.45, 1.05)) * u_sev
+                + float(rng.uniform(0.25, 0.85)) * u_access
+                + float(rng.uniform(0.40, 0.75)) * eps
+            )
+            col = np.clip(base_drop, -3.5, 3.5).astype(np.float32)
+            pres_bins.append(False)
+        elif kind == "cross_modal_burst":
+            rate = np.exp(
+                np.clip(
+                    float(rng.uniform(-0.3, 0.8))
+                    + float(rng.uniform(0.45, 0.95)) * u_acute
+                    + float(rng.uniform(0.20, 0.60)) * u_sev
+                    + 0.35 * u_access
+                    + 0.40 * eps,
+                    -3.0,
+                    3.5,
+                )
+            )
+            col = np.log1p(rng.poisson(rate)).astype(np.float32)
+            pres_bins.append(False)
+        elif kind == "stream_present_bin":
+            # Patient-level presence of a stream: either MCAR or informative (severity/access)
+            if rng.random() < 0.40:
+                logit_p = float(rng.uniform(-0.6, 1.4)) + 0.0 * eps
+            else:
+                logit_p = (
+                    float(rng.uniform(-0.2, 1.2))
+                    + float(rng.uniform(-0.9, 0.9)) * u_sev
+                    + float(rng.uniform(0.3, 1.0)) * u_access
+                )
+            col = (rng.random(n_total) < _expit(logit_p)).astype(np.float32)
+            if float(col.std()) < 1e-4:
+                col = (rng.random(n_total) < 0.5).astype(np.float32)
+            pres_bins.append(True)
+        else:
+            # Purely non-informative MCAR/workflow cadence
+            rate = np.exp(np.clip(float(rng.uniform(0.0, 1.2)) + 0.65 * u_workflow + 0.45 * eps, -2.5, 3.0))
+            col = np.log1p(rng.poisson(rate)).astype(np.float32)
+            pres_bins.append(False)
+        pres_cols.append(col)
+
+    # Optional explicit observed SES/access proxy columns
+    acc_cols: list[np.ndarray] = []
+    acc_bins: list[bool] = []
+    for _ in range(n_access_obs):
+        z_a = _standardize_vec(
+            -float(rng.uniform(0.65, 1.15)) * u_access
+            + float(rng.uniform(0.35, 0.85)) * rng.standard_normal(n_total).astype(np.float32)
+        )
+        if rng.random() < 0.70:
+            cut = float(rng.uniform(-0.5, 0.9))
+            acc_cols.append((z_a > cut).astype(np.float32))
+            acc_bins.append(True)
+        else:
+            acc_cols.append(z_a.astype(np.float32))
+            acc_bins.append(False)
+
+    parts = [X_clin, np.stack(pres_cols, axis=1)]
+    bin_parts = [bin_clin, np.asarray(pres_bins, dtype=bool)]
+    if acc_cols:
+        parts.append(np.stack(acc_cols, axis=1))
+        bin_parts.append(np.asarray(acc_bins, dtype=bool))
+    X_core = np.concatenate(parts, axis=1).astype(np.float32)
+    bin_core = np.concatenate(bin_parts)
+    n_core = X_core.shape[1]
+
+    clin_idx = np.arange(0, n_clin, dtype=np.int64)
+    pres_idx = np.arange(n_clin, n_clin + n_pres, dtype=np.int64)
+    acc_idx = np.arange(n_clin + n_pres, n_core, dtype=np.int64)
+    info_pres_idx = np.array(
+        [n_clin + i for i, knd in enumerate(pres_kinds) if knd != "mcar_workflow"],
+        dtype=np.int64,
+    )
+    if len(info_pres_idx) == 0:
+        info_pres_idx = pres_idx[:1]
+
+    X_std = (X_core - X_core.mean(axis=0, keepdims=True)) / np.maximum(
+        X_core.std(axis=0, keepdims=True), 1e-5
+    )
+
+    # 3. Assign presence/access causal scenario cleanly across episodes
+    #    - presence_nuisance_only: presence/SES confound T & Y0 (or instrument/prognostic), HTE clinical or null
+    #    - presence_modifier: presence/burst/dropout/SES directly modify CATE (nonlinear + interacting!)
+    #    - presence_both: presence/SES act in T, Y0, AND CATE (including interactions & conjunctions)
+    #    - presence_collider_or_noise: presence columns are unused colliders/non-informative noise; causal is clinical
+    scenario_mode = str(
+        rng.choice(
+            ["presence_nuisance_only", "presence_modifier", "presence_both", "presence_collider_or_noise"],
+            p=[0.30, 0.25, 0.25, 0.20],
+        )
+    )
+    if is_null_hte and scenario_mode == "presence_modifier":
+        scenario_mode = "presence_nuisance_only"
+
+    nl_modes = ("linear", "threshold", "quadratic", "hinge", "saturating", "band", "asym_sig")
+
+    def _nl(col_i: int) -> np.ndarray:
+        if bin_core[col_i]:
+            return X_std[:, col_i]
+        m = str(rng.choice(nl_modes, p=[0.20, 0.20, 0.18, 0.14, 0.10, 0.10, 0.08]))
+        return _apply_nonlinear(X_std[:, col_i], m, rng)
+
+    used_t: set[int] = set()
+    used_y: set[int] = set()
+    used_tau: set[int] = set()
+
+    # Select clinical + presence/access pools for T and Y0
+    cand_pa = np.concatenate([info_pres_idx, acc_idx]) if len(acc_idx) else info_pres_idx
+    n_c_t = max(1, min(len(clin_idx), int(rng.integers(1, min(5, len(clin_idx)) + 1))))
+    t_clin = rng.choice(clin_idx, size=n_c_t, replace=False)
+    y_clin = np.unique(
+        np.concatenate(
+            [t_clin, rng.choice(clin_idx, size=max(1, min(len(clin_idx), int(rng.integers(1, 4)))), replace=False)]
+        )
+    )
+
+    t_pa = np.empty(0, dtype=np.int64)
+    y_pa = np.empty(0, dtype=np.int64)
+    if scenario_mode != "presence_collider_or_noise" and len(cand_pa) > 0:
+        pa_perm = rng.permutation(cand_pa)
+        # Allow separate associations with T only (instrument), Y0 only (prognostic), or both (confounder)
+        k_pa = int(rng.integers(1, min(5, len(pa_perm)) + 1))
+        chosen_pa = pa_perm[:k_pa]
+        for c in chosen_pa:
+            role_draw = float(rng.random())
+            if role_draw < 0.50:  # confounder (T & Y0)
+                t_pa = np.append(t_pa, c)
+                y_pa = np.append(y_pa, c)
+            elif role_draw < 0.75:  # treatment-only (instrument)
+                t_pa = np.append(t_pa, c)
+            else:  # outcome-only (prognostic)
+                y_pa = np.append(y_pa, c)
+
+    # Treatment linear predictor (nonlinear main terms + clinical x presence & presence x presence interactions)
+    t_all = np.unique(np.concatenate([t_clin, t_pa]))
+    t_signal = np.zeros(n_total, dtype=np.float32)
+    phi_t = {int(c): _nl(int(c)) for c in t_all}
+    for c in t_all:
+        t_signal += float(rng.normal(0.0, 1.0)) * phi_t[int(c)]
+        used_t.add(int(c))
+    if len(t_all) >= 2 and rng.random() < 0.65:
+        n_int_t = int(rng.integers(1, min(4, len(t_all)) + 1))
+        for _ in range(n_int_t):
+            a, b = rng.choice(t_all, size=2, replace=False)
+            t_signal += float(rng.normal(0.0, 0.65)) * _standardize_vec(phi_t[int(a)] * phi_t[int(b)])
+    if len(t_all) >= 2 and rng.random() < 0.30:
+        tr_rules, tr_used = _eval_rule_ensemble(X_std, t_all, int(rng.integers(2, 5)), rng, min_depth=2, max_depth=3)
+        t_signal += float(rng.uniform(0.4, 0.8)) * _standardize_vec(tr_rules)
+        used_t.update(int(c) for c in tr_used)
+
+    # Outcome baseline linear predictor (nonlinear main terms + interactions + optional rules)
+    y_all = np.unique(np.concatenate([y_clin, y_pa]))
+    y_base = np.zeros(n_total, dtype=np.float32)
+    phi_y = {int(c): _nl(int(c)) for c in y_all}
+    for c in y_all:
+        y_base += float(rng.normal(0.0, 1.0)) * phi_y[int(c)]
+        used_y.add(int(c))
+    if len(y_all) >= 2 and rng.random() < 0.70:
+        n_int_y = int(rng.integers(1, min(5, len(y_all)) + 1))
+        for _ in range(n_int_y):
+            a, b = rng.choice(y_all, size=2, replace=False)
+            y_base += float(rng.normal(0.0, 0.60)) * _standardize_vec(phi_y[int(a)] * phi_y[int(b)])
+    if len(y_all) >= 2 and rng.random() < 0.30:
+        yr_rules, yr_used = _eval_rule_ensemble(X_std, y_all, int(rng.integers(2, 5)), rng, min_depth=2, max_depth=3)
+        y_base += float(rng.uniform(0.4, 0.8)) * _standardize_vec(yr_rules)
+        used_y.update(int(c) for c in yr_used)
+
+    # Treatment effect heterogeneity (nonlinear main terms + clinical x presence + pure-epistatic + conjunction rules!)
+    ht_part = np.zeros(n_total, dtype=np.float32)
+    if not is_null_hte:
+        if scenario_mode in ("presence_modifier", "presence_both") and len(cand_pa) > 0:
+            k_pm = int(rng.integers(1, min(3, len(cand_pa)) + 1))
+            mod_pa = rng.choice(cand_pa, size=k_pm, replace=False)
+            k_cm = int(rng.integers(1, min(3, len(clin_idx)) + 1))
+            mod_clin = rng.choice(clin_idx, size=k_cm, replace=False)
+            tau_pool = np.unique(np.concatenate([mod_pa, mod_clin]))
+        else:
+            k_cm = int(rng.integers(1, min(4, len(clin_idx)) + 1))
+            tau_pool = rng.choice(clin_idx, size=k_cm, replace=False)
+
+        hte_style = str(rng.choice(["nonlinear_interact", "pure_epistatic", "conjunction_rules"], p=[0.50, 0.25, 0.25]))
+        if hte_style == "pure_epistatic" and len(tau_pool) >= 2:
+            n_epi = int(rng.integers(1, min(3, len(tau_pool)) + 1))
+            for _ in range(n_epi):
+                a, b = rng.choice(tau_pool, size=2, replace=False)
+                ht_part += float(rng.normal(0.0, 1.0)) * _orthogonalize_interaction(X_std[:, int(a)], X_std[:, int(b)])
+                used_tau.add(int(a))
+                used_tau.add(int(b))
+        elif hte_style == "conjunction_rules" and len(tau_pool) >= 2:
+            ht_rules, ht_used = _eval_rule_ensemble(
+                X_std, tau_pool, int(rng.integers(2, 5)), rng, min_depth=2, max_depth=3
+            )
+            ht_part += _standardize_vec(ht_rules)
+            used_tau.update(int(c) for c in ht_used)
+        else:
+            phi_tau = {int(c): _nl(int(c)) for c in tau_pool}
+            for c in tau_pool:
+                ht_part += float(rng.normal(0.0, 1.0)) * phi_tau[int(c)]
+                used_tau.add(int(c))
+            # Pairwise interaction with another modifier or confounder (e.g., burst x clinical_confounder!)
+            partner_pool = np.unique(np.concatenate([tau_pool, t_all, y_all]))
+            if len(partner_pool) >= 2 and rng.random() < 0.70:
+                n_int_h = int(rng.integers(1, min(4, len(tau_pool) + 1) + 1))
+                for _ in range(n_int_h):
+                    a = int(rng.choice(tau_pool))
+                    b = int(rng.choice(partner_pool))
+                    if a == b:
+                        continue
+                    pa_vec = phi_tau.get(a, _nl(a))
+                    pb_vec = phi_tau.get(b, _nl(b))
+                    ht_part += float(rng.normal(0.0, 0.75)) * _standardize_vec(pa_vec * pb_vec)
+                    used_tau.add(a)
+                    used_tau.add(b)
+
+    # Exact 6-class ground-truth roles from actual equation participation
+    roles_core = np.zeros(n_core, dtype=np.int64)
+    for c in range(n_core):
+        in_t = c in used_t
+        in_y = c in used_y
+        in_tau = c in used_tau
+        if in_tau and (in_t or in_y):
+            roles_core[c] = ROLE_TO_ID["dual_role"]
+        elif in_tau:
+            roles_core[c] = ROLE_TO_ID["modifier"]
+        elif in_t and in_y:
+            roles_core[c] = ROLE_TO_ID["confounder"]
+        elif in_y:
+            roles_core[c] = ROLE_TO_ID["prognostic"]
+        elif in_t:
+            roles_core[c] = ROLE_TO_ID["instrument"]
+        else:
+            roles_core[c] = ROLE_TO_ID["noise"]
+
+    # Optional latent access/severity unmeasured confounding (real collider & Z-bias!)
+    n_unmeasured = 0
+    if rng.random() < max(prior.unmeasured_conf_prob, 0.35):
+        n_unmeasured = 1
+        u_lat = u_access if rng.random() < 0.55 else u_sev
+        u_str = float(rng.uniform(0.25, 0.65))
+        s_t = 1.0 if rng.random() < 0.5 else -1.0
+        s_y = 1.0 if rng.random() < 0.5 else -1.0
+        t_signal += s_t * u_str * u_lat
+        y_base += s_y * u_str * u_lat
+
+    # Inject realistic access/severity-coupled AND pure MCAR missingness onto clinical columns
+    X_core_obs = X_core.copy()
+    miss_pattern = str(rng.choice(["mcar", "mar_access", "mnar_severity", "mixed_collider"]))
+    for c in clin_idx:
+        if rng.random() < 0.65:
+            base_rate = float(rng.uniform(0.05, 0.55))
+            b0 = math.log(base_rate / max(1.0 - base_rate, 1e-4))
+            if miss_pattern == "mcar":
+                prob_m = np.full(n_total, base_rate, dtype=np.float32)
+            elif miss_pattern == "mar_access":
+                prob_m = _expit(b0 - float(rng.uniform(0.5, 1.3)) * u_access)
+            elif miss_pattern == "mnar_severity":
+                z_self = X_std[:, c]
+                prob_m = _expit(b0 + float(rng.choice([-1.0, 1.0])) * float(rng.uniform(0.5, 1.2)) * z_self)
+            else:
+                prob_m = _expit(
+                    b0
+                    - float(rng.uniform(0.4, 1.0)) * u_access
+                    + float(rng.uniform(-0.8, 0.8)) * u_sev
+                )
+            mk = rng.random(n_total) < prob_m
+            if (~mk).sum() >= max(6, n_total // 20):
+                X_core_obs[mk, c] = np.nan
+
+    # Optional absent-modality all-zero columns (mirroring absent EHR streams like pros=[])
+    n_zero_cols = 0
+    if n_blocks < 5 and (p - X_core_obs.shape[1]) >= 8 and rng.random() < 0.45:
+        n_zero_cols = int(rng.integers(2, min(16, (p - X_core_obs.shape[1]) // 2) + 1))
+        X_core_obs = np.concatenate(
+            [X_core_obs, np.zeros((n_total, n_zero_cols), dtype=np.float32)], axis=1
+        )
+        bin_core = np.concatenate([bin_core, np.zeros(n_zero_cols, dtype=bool)])
+        roles_core = np.concatenate([roles_core, np.zeros(n_zero_cols, dtype=np.int64)])
+
+    X_full, _, roles_full, t_signal = _pad_with_noise_proxies_and_instruments(
+        X_core_obs, bin_core, roles_core, t_signal, p, prior, rng
+    )
+    t_obs, y_obs, true_prop, true_y0, true_y1, true_ite, scale_mode = _finalize_outcomes(
+        t_signal, y_base, ht_part, not is_null_hte, prior, rng
+    )
+    X_obs, M, roles_full, miss_mode = _inject_missingness_and_3state(
+        X_full, y_base, roles_full, prior, rng
+    )
+
+    perm = rng.permutation(X_obs.shape[1])
+    return {
+        "X": X_obs[:, perm],
+        "M": M[:, perm],
+        "t": t_obs,
+        "y": y_obs,
+        "true_propensity": true_prop,
+        "true_y0": true_y0,
+        "true_y1": true_y1,
+        "true_ite": true_ite,
+        "roles": roles_full[perm],
+        "meta": {
+            "family": "informative_presence_ehr",
+            "p": int(X_obs.shape[1]),
+            "n_active": int((roles_full >= 2).sum()),
+            "n_mod": int((roles_full == ROLE_TO_ID["modifier"]).sum()),
+            "n_dual": int((roles_full == ROLE_TO_ID["dual_role"]).sum()),
+            "n_inst": int((roles_full == ROLE_TO_ID["instrument"]).sum()),
+            "n_blocks": n_blocks,
+            "n_zero_cols": n_zero_cols,
+            "n_unmeasured": n_unmeasured,
+            "scenario_mode": scenario_mode,
+            "miss_pattern": miss_pattern,
+            "is_null_hte": is_null_hte,
+            "mechanism": scenario_mode,
+            "scale": scale_mode,
+            "missingness": miss_mode,
+        },
+    }
+
+
 def sample_tabular_study(
     seed: int,
     n_total: int,
@@ -2600,7 +3023,7 @@ def sample_tabular_study(
     prior: PriorConfig = PriorConfig(),
     family: str | None = None,
 ) -> dict:
-    """Sample one synthetic high-dimensional sparse tabular causal study from the 7-family prior.
+    """Sample one synthetic high-dimensional sparse tabular causal study from the 8-family prior.
 
     Returns a dictionary containing:
       - ``X``: ``(N, P)`` float32 array with ``np.nan`` for missing values
@@ -2650,4 +3073,6 @@ def sample_tabular_study(
         return _sample_interacting_clinical(n_total, p, prior, rng)
     if chosen == "universal_nonparametric":
         return _sample_universal_nonparametric(n_total, p, prior, rng)
+    if chosen == "informative_presence_ehr":
+        return _sample_informative_presence_ehr(n_total, p, prior, rng)
     return _sample_sparse_oci(n_total, p, prior, rng)

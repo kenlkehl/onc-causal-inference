@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Evaluate multimodal CausalPFN checkpoints on S0/n5000/seed101 strictly raw patient notes
+"""Evaluate MultimodalTabularPFN checkpoints on S0/n5000/seed101 strictly raw patient notes
 (and optionally Stage-2 extracted catalogs) head-to-head against OCI Stage-2 Ensemble and
 the frozen tabular PFN baseline on the exact same 5 outer cross-fitting folds.
 
-Supports any Option-B / 3-stage multimodal checkpoint feature preset (e.g.
-``sent_256_num_128_tfidf_192`` or ``sent_256_num_128_lex_64``), reusing a single frozen
+Supports any MultimodalTabularPFN explicit feature preset (e.g.
+``multimodal_presence_2026-12-09`` or ``sent_256_num_128_tfidf_192``), reusing a single frozen
 TinyOncBERT encoding pass and caching per-fold SentKM / NumKM projections across models.
 """
 
@@ -30,8 +30,13 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from oci.longitudinal.events import note_lexical_vector
-from oci.longitudinal.mmai_v23 import extract_note_timeline_features, project_cached_sent_km
+from oci.longitudinal.mmai_v23 import (
+    extract_note_timeline_and_cadence_features,
+    extract_note_timeline_features,
+    project_cached_sent_km,
+)
 from oci.longitudinal.model import _fit_lexical_basis
+from oci.longitudinal.multimodal_pfn import ExplicitFeatureConfig, load_multimodal_pfn_run
 from oci.longitudinal.note_numbers import (
     NoteNumericStreamData,
     NumberMentionBatch,
@@ -40,7 +45,6 @@ from oci.longitudinal.note_numbers import (
     fit_and_project_num_km,
     patient_clinical_ngrams,
 )
-from oci.longitudinal.option_b import OptionAFeatureConfig, load_option_b_run
 from oci.tabular_pfn.preprocessing import TabularPreprocessor
 from oci.tabular_pfn.training import load_tabular_run
 
@@ -55,7 +59,7 @@ def _resolve_path(raw: str | Path) -> Path:
     return p
 
 
-def _feature_sig(cfg: OptionAFeatureConfig) -> tuple[Any, ...]:
+def _feature_sig(cfg: ExplicitFeatureConfig) -> tuple[Any, ...]:
     return (
         int(cfg.sent_km_k),
         int(cfg.num_km_k),
@@ -64,11 +68,12 @@ def _feature_sig(cfg: OptionAFeatureConfig) -> tuple[Any, ...]:
         int(cfg.lex_tfidf_dim),
         round(float(cfg.lex_tfidf_max_corr), 4),
         int(cfg.lex_tfidf_cand_vocab),
+        bool(getattr(cfg, "include_note_cadence", False)),
     )
 
 
 def _sig_tag(sig: tuple[Any, ...]) -> str:
-    sk, nk, tau, ld, td, tcorr, _ = sig
+    sk, nk, tau, ld, td, tcorr, _, inc_cad = sig
     parts: list[str] = []
     if sk > 0:
         parts.append(f"s{sk}")
@@ -78,7 +83,7 @@ def _sig_tag(sig: tuple[Any, ...]) -> str:
         parts.append(f"lex{ld}")
     if td > 0:
         parts.append(f"tfidf{td}(r{tcorr:.2f})")
-    parts.append("meta16")
+    parts.append("meta26" if inc_cad else "meta16")
     return "+".join(parts)
 
 
@@ -240,8 +245,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument(
         "--run-dir",
         type=Path,
-        default=Path("artifacts/multimodal_causal_pfn_coadapt"),
-        help="Primary multimodal CausalPFN run directory.",
+        default=Path("artifacts/MultimodalTabularPFN_2026-12-09"),
+        help="Primary MultimodalTabularPFN run directory.",
     )
     ap.add_argument(
         "--extra-run-dir",
@@ -253,8 +258,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument(
         "--tabular-dir",
         type=Path,
-        default=Path("artifacts/tabular_causal_pfn_v5_h200"),
-        help="Frozen tabular CausalPFN baseline run directory.",
+        default=Path("artifacts/SparseTabularCausalPFN_2026-12-09"),
+        help="Frozen SparseTabularCausalPFN baseline run directory.",
     )
     ap.add_argument(
         "--no-tabular-baseline",
@@ -377,8 +382,8 @@ def main() -> None:
 
     loaded_models: list[dict[str, Any]] = []
     for idx, rd in enumerate(all_run_dirs):
-        ob, state = load_option_b_run(
-            rd, device=str(device), prefer_best=True, backbone_override=backbone_path
+        mm, state = load_multimodal_pfn_run(
+            rd, device=str(device), prefer_best=False, backbone_override=backbone_path
         )
         step = int(state.get("step", -1))
         entry = {
@@ -386,13 +391,13 @@ def main() -> None:
             "run_dir": str(rd),
             "tag": f"{rd.name} (s{step})",
             "is_primary": idx == 0,
-            "checkpoint": "best",
+            "checkpoint": "final",
             "step": step,
-            "model": ob,
+            "model": mm,
             "state": state,
-            "sig": _feature_sig(ob.feature_cfg),
+            "sig": _feature_sig(mm.feature_cfg),
             "has_note_stream": bool(
-                ob.temporal_encoder is not None and ob.temporal_encoder.has_note_numeric
+                mm.temporal_encoder is not None and mm.temporal_encoder.has_note_numeric
             ),
         }
         loaded_models.append(entry)
@@ -402,30 +407,30 @@ def main() -> None:
             f"head_drift={state.get('head_drift_rms')}",
             flush=True,
         )
-        if args.include_latest and (rd / "checkpoint.pt").is_file():
-            ob_lat, st_lat = load_option_b_run(
-                rd, device=str(device), prefer_best=False, backbone_override=backbone_path
+        if args.include_latest and (rd / "best_checkpoint.pt").is_file():
+            mm_best, st_best = load_multimodal_pfn_run(
+                rd, device=str(device), prefer_best=True, backbone_override=backbone_path
             )
-            lat_step = int(st_lat.get("step", -1))
-            if lat_step != step:
-                lat_entry = {
+            best_step = int(st_best.get("step", -1))
+            if best_step != step:
+                best_entry = {
                     "name": rd.name,
                     "run_dir": str(rd),
-                    "tag": f"{rd.name} (s{lat_step}, latest)",
+                    "tag": f"{rd.name} (s{best_step}, best)",
                     "is_primary": False,
-                    "checkpoint": "latest",
-                    "step": lat_step,
-                    "model": ob_lat,
-                    "state": st_lat,
-                    "sig": _feature_sig(ob_lat.feature_cfg),
+                    "checkpoint": "best",
+                    "step": best_step,
+                    "model": mm_best,
+                    "state": st_best,
+                    "sig": _feature_sig(mm_best.feature_cfg),
                     "has_note_stream": bool(
-                        ob_lat.temporal_encoder is not None
-                        and ob_lat.temporal_encoder.has_note_numeric
+                        mm_best.temporal_encoder is not None
+                        and mm_best.temporal_encoder.has_note_numeric
                     ),
                 }
-                loaded_models.append(lat_entry)
+                loaded_models.append(best_entry)
                 print(
-                    f"Loaded {lat_entry['tag']} | sig={_sig_tag(lat_entry['sig'])}",
+                    f"Loaded {best_entry['tag']} | sig={_sig_tag(best_entry['sig'])}",
                     flush=True,
                 )
 
@@ -434,7 +439,7 @@ def main() -> None:
     tab_label = ""
     if not args.no_tabular_baseline and args.tabular_dir is not None:
         tab_dir = _resolve_path(args.tabular_dir)
-        tab_base, tab_state = load_tabular_run(tab_dir, device=str(device), prefer_best=True)
+        tab_base, tab_state = load_tabular_run(tab_dir, device=str(device), prefer_best=False)
         tab_label = f"{tab_dir.name} (s{int(tab_state.get('step', -1))})"
         print(f"Loaded frozen tabular baseline: {tab_label}", flush=True)
 
@@ -454,7 +459,8 @@ def main() -> None:
     # =========================================================================
     texts = ds["clinical_text"].astype(str).tolist()
     rows: list[dict[str, Any]] = []
-    tl_meta = np.zeros((n_patients, 16), dtype=np.float32)
+    tl_meta_16 = np.zeros((n_patients, 16), dtype=np.float32)
+    tl_meta_26 = np.zeros((n_patients, 26), dtype=np.float32)
     lex_list: list[list[float]] = []
     note_ngrams: list[Any] = []
     for i, txt in enumerate(texts):
@@ -465,7 +471,8 @@ def main() -> None:
             for idx, p in enumerate(parts)
         ]
         rows.append({"notes": notes})
-        tl_meta[i] = extract_note_timeline_features(notes)
+        tl_meta_16[i] = extract_note_timeline_features(notes)
+        tl_meta_26[i] = extract_note_timeline_and_cadence_features(notes)
         if need_lex_svd:
             lex_list.append(note_lexical_vector(notes))
         if need_tfidf:
@@ -596,8 +603,10 @@ def main() -> None:
         ctx_idx = np.flatnonzero(tr_m)
         q_idx = np.flatnonzero(val_m)
 
-        tl_c = torch.from_numpy(tl_meta[ctx_idx]).to(device)
-        tl_q = torch.from_numpy(tl_meta[q_idx]).to(device)
+        tl_c_16 = torch.from_numpy(tl_meta_16[ctx_idx]).to(device)
+        tl_q_16 = torch.from_numpy(tl_meta_16[q_idx]).to(device)
+        tl_c_26 = torch.from_numpy(tl_meta_26[ctx_idx]).to(device)
+        tl_q_26 = torch.from_numpy(tl_meta_26[q_idx]).to(device)
 
         sent_fold_cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         num_fold_cache: dict[tuple[int, float], tuple[torch.Tensor, torch.Tensor, list[str]]] = {}
@@ -607,7 +616,7 @@ def main() -> None:
         ] = {}
 
         for sig in unique_sigs:
-            sk, nk, tau, ld, td, tcorr, tvocab = sig
+            sk, nk, tau, ld, td, tcorr, tvocab, inc_cad = sig
             c_parts: list[torch.Tensor] = []
             q_parts: list[torch.Tensor] = []
             names: list[str] = []
@@ -681,10 +690,12 @@ def main() -> None:
                 if f == fold_ids[0]:
                     names.extend(tf_names)
 
-            c_parts.append(tl_c)
-            q_parts.append(tl_q)
+            tl_c_use = tl_c_26 if inc_cad else tl_c_16
+            tl_q_use = tl_q_26 if inc_cad else tl_q_16
+            c_parts.append(tl_c_use)
+            q_parts.append(tl_q_use)
             if f == fold_ids[0]:
-                names.extend(f"note_meta_{i}" for i in range(tl_c.shape[1]))
+                names.extend(f"note_meta_{i}" for i in range(tl_c_use.shape[1]))
                 fold0_names_by_sig[sig] = names
 
             X_c = torch.cat(c_parts, dim=1).cpu()
@@ -757,22 +768,22 @@ def main() -> None:
     print("\n=== PART A: STRICTLY RAW PATIENT NOTES ONLY (ZERO LLM EXTRACTION) ===", flush=True)
     with torch.inference_mode():
         for entry in loaded_models:
-            ob = entry["model"]
+            mm = entry["model"]
             sig = entry["sig"]
             if entry["has_note_stream"] and ns_indexer is not None:
                 e2e_label = f"{entry['tag']} [E2E]"
-                mem_e2e = _eval_raw_runner(e2e_label, sig, _run_e2e(ob))
+                mem_e2e = _eval_raw_runner(e2e_label, sig, _run_e2e(mm))
                 if mem_e2e is not None:
-                    d_l = int(ob.option_b_cfg.learned_temporal_dim)
+                    d_l = int(mm.model_cfg.learned_temporal_dim)
                     all_names = fold0_names_by_sig[sig] + [
                         f"learned_note_num_z_{i}" for i in range(d_l)
                     ]
                     if len(all_names) == mem_e2e.n_features:
-                        rep = ob.tabular_head.column_role_report(
+                        rep = mm.tabular_head.column_role_report(
                             mem_e2e, all_names, calibrated=True
                         )
                         fold0_roles[e2e_label] = rep[:15]
-            _eval_raw_runner(f"{entry['tag']} [tab-head]", sig, _run_head(ob.tabular_head))
+            _eval_raw_runner(f"{entry['tag']} [tab-head]", sig, _run_head(mm.tabular_head))
 
         if tab_base is not None:
             for sig in unique_sigs:
@@ -963,7 +974,7 @@ def main() -> None:
                 "checkpoint": e["checkpoint"],
                 "step": e["step"],
                 "feature_cfg": asdict(e["model"].feature_cfg),
-                "option_b_cfg": asdict(e["model"].option_b_cfg),
+                "model_cfg": asdict(e["model"].model_cfg),
                 "has_note_stream": e["has_note_stream"],
                 "head_drift_rms": e["state"].get("head_drift_rms"),
             }

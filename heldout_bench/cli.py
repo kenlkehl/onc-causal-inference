@@ -19,6 +19,7 @@ from heldout_bench.export import (
     ExportError,
     add_supplement_draws,
     arm_paths,
+    derive_partial_stream_corpora,
     finalize_arm,
     generate_corpus,
     verify_arm,
@@ -82,23 +83,41 @@ def cmd_generate(args) -> int:
         verify_freeze()
     paths = arm_paths(arm, args.input_root, _sealed_root(args))
     entropy = registry.entropy_for(arm, paths.sealed_root, create=sealed)
-    client, writer = _client(args, paths)
-    writer_kind = "fake" if args.fake_writer else args.writer
-    max_tokens = args.max_tokens or DEFAULT_MAX_TOKENS.get(writer_kind, RenderSettings.max_tokens)
-    settings = RenderSettings(workers=args.workers, max_tokens=max_tokens)
-    generators = registry.GENERATORS if args.generator == "both" else (args.generator,)
+    requested = (
+        registry.GENERATORS
+        if args.generator in ("all", "both")
+        else (args.generator,)
+    )
+    rendered_gens = [g for g in requested if g in registry.RENDERED_GENERATORS]
+    derived_gens = tuple(g for g in requested if g in registry.DERIVED_GENERATORS)
     selected = set(args.corpus or [])
     progress = (lambda msg: print(msg, file=sys.stderr, flush=True)) if not args.quiet else None
-    for generator in generators:
+    keys = ("arm", "generator", "corpus", "draws", "patients_rendered", "patients_kept",
+            "patients_dropped", "drop_rule_met", "requests", "repairs")
+
+    if rendered_gens:
+        client, writer = _client(args, paths)
+        writer_kind = "fake" if args.fake_writer else args.writer
+        max_tokens = args.max_tokens or DEFAULT_MAX_TOKENS.get(writer_kind, RenderSettings.max_tokens)
+        settings = RenderSettings(workers=args.workers, max_tokens=max_tokens)
+        for generator in rendered_gens:
+            for index, context, corpus in registry.ARMS[arm].corpora():
+                if selected and corpus not in selected:
+                    continue
+                summary = generate_corpus(arm, generator, index, context, corpus, entropy=entropy, client=client,
+                                          writer=writer, paths=paths, settings=settings,
+                                          n_simulated=args.n_simulated, progress=progress)
+                _print({k: summary[k] for k in keys})
+
+    if derived_gens:
         for index, context, corpus in registry.ARMS[arm].corpora():
             if selected and corpus not in selected:
                 continue
-            summary = generate_corpus(arm, generator, index, context, corpus, entropy=entropy, client=client,
-                                      writer=writer, paths=paths, settings=settings,
-                                      n_simulated=args.n_simulated, progress=progress)
-            keys = ("arm", "generator", "corpus", "draws", "patients_rendered", "patients_kept",
-                    "patients_dropped", "drop_rule_met", "requests", "repairs")
-            _print({k: summary[k] for k in keys})
+            for summary in derive_partial_stream_corpora(
+                arm, index, context, corpus, entropy=entropy, paths=paths,
+                n_simulated=args.n_simulated, derived_generators=derived_gens,
+            ):
+                _print({k: summary[k] for k in keys})
     return 0
 
 
@@ -186,7 +205,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     gen = sub.add_parser("generate", help="generate corpora (resumable)")
     common(gen)
-    gen.add_argument("--generator", default="both", choices=["both", *registry.GENERATORS])
+    gen.add_argument("--generator", default="all", choices=["all", "both", *registry.GENERATORS])
     gen.add_argument("--corpus", action="append", help="only these corpus IDs (repeatable)")
     gen.add_argument("--writer", default="openai", choices=["openai", "databricks"],
                      help="openai: an OpenAI-compatible server (--base-url); databricks: a Claude endpoint of "

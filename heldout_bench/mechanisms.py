@@ -1,12 +1,12 @@
-"""Treatment and outcome mechanisms (spec section 4).
+"""Treatment and outcome mechanisms (spec section 4, 2026-12-09).
 
-A :class:`Draw` fixes one mechanism over a corpus: standardized treatment and
-outcome terms (their centers and scales come from the corpus and are stored,
-so the same draw can be applied to any table of the same context, such as the
-simulated tables of ``projection.py``), a modifier function ``g``, the effect
-``tau = delta0 + delta1 * g`` on the link scale, and the intercepts found by
-root-finding. ``Draw.evaluate`` gives ``e``, ``mu0``, ``mu1`` for a table, and
-``Draw.sample`` draws every patient's factual treatment and outcome.
+A :class:`Draw` fixes one mechanism over a corpus: standardized (optionally
+nonlinearly shaped) treatment and outcome terms, pairwise interaction terms,
+a modifier function ``g`` (linear, threshold, U-shaped quadratic, saturating,
+band, conjunction, or nonlinear interaction), the effect ``tau = delta0 + delta1 * g``
+on the link scale, and the intercepts found by root-finding. Every center,
+scale, and knot is stored on the draw so it applies identically to the corpus
+table and to simulated tables in ``projection.py``.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from scipy.optimize import brentq
 from scipy.special import expit
 
 from heldout_bench.contexts import CONTEXTS, ContextSpec
-from heldout_bench.world import COMORBIDITIES, DEFICITS, LABS
+from heldout_bench.world import COMORBIDITIES, DEFICITS, INSURANCE_LEVELS, LABS, SES_BINARY
 
 PROPENSITY_CLIP = (0.03, 0.97)
 TREAT_RATE = (0.35, 0.65)
@@ -32,15 +32,34 @@ RARE = (0.05, 0.12)
 COMMON = (0.25, 0.50)
 TREATMENT_COEF = (0.4, 0.9)
 OUTCOME_COEF = (0.3, 0.8)
+INTERACTION_COEF = (0.25, 0.55)
 
 LOG_COLUMNS = frozenset({"creatinine", "platelets", "anc", "ldh", "bilirubin", "alt",
-                         "marrow_blasts", "ki67", "tumor_size_cm"})
+                         "marrow_blasts", "ki67", "tumor_size_cm", "lab_cadence_ratio"})
 CORE_NUMERIC = ("age", "weight_kg", "ecog", "medication_count", "neuropathy_grade", *LABS)
 CORE_BINARY = ("male", *(c.name for c in COMORBIDITIES), *(d.name for d in DEFICITS), "polypharmacy")
+SES_CANDIDATES = ("insurance_tier", *(s.name for s in SES_BINARY))
+PRO_ONLY_CANDIDATES = (
+    "pro_fatigue",
+    "pro_pain_mean",
+    "pro_dyspnea_mean",
+    "pro_appetite_mean",
+    "pro_fatigue_slope",
+    "pro_dropoff_60d",
+    "pro_burst_14d",
+    "has_pro_stream",
+    "pro_count_180",
+    "pro_recency_days",
+)
+NONLINEAR_SHAPES = ("linear", "quadratic", "tanh", "hinge_pos", "hinge_neg", "step", "band")
+
 MNAR_BY_GENERATOR = {
     "notes_only": ("pack_years", "alcohol_per_week", "weight_loss_pct"),
     "longitudinal": ("pack_years", "alcohol_per_week"),
+    "longitudinal_no_pros": ("pack_years", "alcohol_per_week"),
+    "pros_only": (),
 }
+
 #: Columns each class reads (beyond confounders); the table must provide them.
 CLASS_SOURCES = {
     "V1": ("crcl",),
@@ -57,9 +76,18 @@ CLASS_SOURCES = {
     "S1": ("crcl", "ecog", "hearing_loss", "neuropathy_grade", "anc"),
     "S2": ("crcl",),
     "S3": (),
+    "E1": ("ses_barrier_score", "insurance_tier", "transport_barrier",
+           "financial_distress", "outside_fragmented_care"),
+    "E2": ("ses_barrier_score", "insurance_tier", "transport_barrier",
+           "financial_distress", "outside_fragmented_care"),
+    "P1_burst": ("lab_burst_14d", "lab_cadence_ratio"),
+    "P2_dropout": ("pro_dropoff_60d", "pro_completion_rate", "has_pro_stream"),
+    "P2_pro_only": ("pro_dropoff_60d", "pro_burst_14d", "has_pro_stream", "pro_count_180"),
+    "P3_cross": ("note_burst_14d", "note_count_180"),
     "mnar": (),
     "latent": ("latent_frailty",),
 }
+
 S1_CRITERIA = (
     ("crcl", ">=", 60.0),
     ("ecog", "<=", 1.0),
@@ -82,55 +110,165 @@ class MechanismError(ValueError):
 
 
 # --------------------------------------------------------------------------
-# Terms and modifiers
+# Terms, interactions, and nonlinear modifiers
 # --------------------------------------------------------------------------
+
+
+def _apply_shape(z: np.ndarray, shape: str, knot: float) -> np.ndarray:
+    if shape == "linear":
+        return z
+    if shape == "quadratic":
+        return (z - knot) ** 2
+    if shape == "tanh":
+        return np.tanh(1.25 * (z - knot))
+    if shape == "hinge_pos":
+        return np.maximum(0.0, z - knot)
+    if shape == "hinge_neg":
+        return np.maximum(0.0, knot - z)
+    if shape == "step":
+        return (z >= knot).astype(float)
+    if shape == "band":
+        return (np.abs(z - knot) <= 0.85).astype(float)
+    raise ValueError(f"unknown term shape {shape!r}")
 
 
 @dataclass
 class Term:
-    """``coef * (transform(column) - center) / scale``."""
+    """``coef * (shape((transform(column) - center) / scale) - out_center) / out_scale``."""
 
     name: str
     transform: str  # identity | log | level
     center: float
     scale: float
     coef: float
+    shape: str = "linear"
+    knot: float = 0.0
+    out_center: float = 0.0
+    out_scale: float = 1.0
 
     def raw(self, table: pd.DataFrame, context: ContextSpec) -> np.ndarray:
         if self.transform == "level":
-            spec = context.feature(self.name)
-            lookup = {level: i for i, level in enumerate(spec.levels)}
+            if self.name == "insurance_tier":
+                lookup = {level: i for i, level in enumerate(INSURANCE_LEVELS)}
+            else:
+                spec = context.feature(self.name)
+                lookup = {level: i for i, level in enumerate(spec.levels)}
             return table[self.name].map(lookup).to_numpy(dtype=float)
         values = table[self.name].to_numpy(dtype=float)
         if self.transform == "log":
-            return np.log(np.maximum(values, 1e-3))
+            with np.errstate(invalid="ignore"):
+                return np.where(np.isfinite(values), np.log(np.maximum(values, 1e-3)), np.nan)
         return values
 
+    def unit_value(self, table: pd.DataFrame, context: ContextSpec) -> np.ndarray:
+        raw = self.raw(table, context)
+        filled = np.where(np.isfinite(raw), raw, self.center)
+        z = (filled - self.center) / self.scale
+        if self.shape == "linear":
+            return z
+        shaped = _apply_shape(z, self.shape, self.knot)
+        return (shaped - self.out_center) / self.out_scale
+
     def value(self, table: pd.DataFrame, context: ContextSpec) -> np.ndarray:
-        return self.coef * (self.raw(table, context) - self.center) / self.scale
+        return self.coef * self.unit_value(table, context)
+
+
+@dataclass
+class InteractionTerm:
+    """``coef * (a.unit_value * b.unit_value - out_center) / out_scale``."""
+
+    a: Term
+    b: Term
+    out_center: float
+    out_scale: float
+    coef: float
+
+    def value(self, table: pd.DataFrame, context: ContextSpec) -> np.ndarray:
+        prod = self.a.unit_value(table, context) * self.b.unit_value(table, context)
+        return self.coef * (prod - self.out_center) / self.out_scale
+
+    @classmethod
+    def from_json(cls, record: dict[str, Any]) -> "InteractionTerm":
+        return cls(
+            a=Term(**record["a"]),
+            b=Term(**record["b"]),
+            out_center=float(record["out_center"]),
+            out_scale=float(record["out_scale"]),
+            coef=float(record["coef"]),
+        )
 
 
 def _transform_for(name: str, context: ContextSpec) -> str:
+    if name == "insurance_tier":
+        return "level"
     if any(spec.name == name and spec.kind == "categorical" for spec in context.features):
         return "level"
     return "log" if name in LOG_COLUMNS else "identity"
 
 
-def make_term(table: pd.DataFrame, context: ContextSpec, name: str, coef: float) -> Term | None:
+def make_term(
+    table: pd.DataFrame,
+    context: ContextSpec,
+    name: str,
+    coef: float,
+    *,
+    shape: str = "linear",
+    knot: float = 0.0,
+) -> Term | None:
     term = Term(name, _transform_for(name, context), 0.0, 1.0, coef)
     raw = term.raw(table, context)
-    scale = float(np.nanstd(raw))
+    finite = raw[np.isfinite(raw)]
+    if finite.size < 2:
+        return None
+    scale = float(np.std(finite))
     if not np.isfinite(scale) or scale < 1e-9:
         return None
-    term.center = float(np.nanmean(raw))
+    center = float(np.mean(finite))
+    term.center = center
     term.scale = scale
+    # Only apply nonlinear transforms when the variable has >= 4 distinct observed levels.
+    if shape != "linear" and np.unique(finite).size >= 4:
+        z = (np.where(np.isfinite(raw), raw, center) - center) / scale
+        shaped = _apply_shape(z, shape, knot)
+        out_scale = float(np.std(shaped))
+        if np.isfinite(out_scale) and out_scale >= 1e-4:
+            term.shape = shape
+            term.knot = float(knot)
+            term.out_center = float(np.mean(shaped))
+            term.out_scale = out_scale
     return term
 
 
-def candidate_columns(context: ContextSpec) -> list[str]:
+def make_interaction(
+    table: pd.DataFrame,
+    context: ContextSpec,
+    a: Term,
+    b: Term,
+    coef: float,
+) -> InteractionTerm | None:
+    ua = Term(a.name, a.transform, a.center, a.scale, 1.0, a.shape, a.knot, a.out_center, a.out_scale)
+    ub = Term(b.name, b.transform, b.center, b.scale, 1.0, b.shape, b.knot, b.out_center, b.out_scale)
+    prod = ua.unit_value(table, context) * ub.unit_value(table, context)
+    out_scale = float(np.std(prod))
+    if not np.isfinite(out_scale) or out_scale < 1e-5:
+        return None
+    return InteractionTerm(a=ua, b=ub, out_center=float(np.mean(prod)), out_scale=out_scale, coef=float(coef))
+
+
+def _sample_shape(rng: np.random.Generator, *, nl_prob: float = 0.55) -> tuple[str, float]:
+    if rng.random() >= nl_prob:
+        return "linear", 0.0
+    shape = str(rng.choice(["quadratic", "tanh", "hinge_pos", "hinge_neg", "step", "band"]))
+    knot = float(rng.uniform(-0.5, 0.5)) if shape in ("quadratic", "hinge_pos", "hinge_neg", "step", "band") else 0.0
+    return shape, knot
+
+
+def candidate_columns(context: ContextSpec, generator: str = "notes_only") -> list[str]:
     """Variables written for every patient (confounder and prognostic candidates)."""
 
-    return [*CORE_NUMERIC, *CORE_BINARY, *(spec.name for spec in context.features)]
+    if generator == "pros_only":
+        return list(PRO_ONLY_CANDIDATES)
+    return [*CORE_NUMERIC, *CORE_BINARY, *SES_CANDIDATES, *(spec.name for spec in context.features)]
 
 
 def _compare(values: np.ndarray, op: str, threshold: float) -> np.ndarray:
@@ -151,6 +289,9 @@ def _compare(values: np.ndarray, op: str, threshold: float) -> np.ndarray:
 def _column(table: pd.DataFrame, name: str) -> np.ndarray:
     if name not in table.columns:
         raise MechanismError(f"the table has no column {name!r}")
+    if name == "insurance_tier":
+        lookup = {level: i for i, level in enumerate(INSURANCE_LEVELS)}
+        return table[name].map(lookup).to_numpy(dtype=float)
     return table[name].to_numpy(dtype=float)
 
 
@@ -166,7 +307,9 @@ def modifier_source(table: pd.DataFrame, context: ContextSpec, spec: dict[str, A
     if source == "index":
         total = np.zeros(len(table))
         for name, center, scale, sign in spec["components"]:
-            total += sign * (_column(table, name) - center) / scale
+            vals = _column(table, name)
+            filled = np.where(np.isfinite(vals), vals, center)
+            total += sign * (filled - center) / scale
         return total
     if source == "conjunction":
         ok = np.ones(len(table), dtype=bool)
@@ -187,10 +330,20 @@ def modifier_source(table: pd.DataFrame, context: ContextSpec, spec: dict[str, A
 
 
 def modifier_value(table: pd.DataFrame, context: ContextSpec, spec: dict[str, Any]) -> np.ndarray:
-    x = modifier_source(table, context, spec)
     form = spec["form"]
+    if form == "interact":
+        g_l = modifier_value(table, context, spec["left"])
+        g_r = modifier_value(table, context, spec["right"])
+        if spec.get("centered", False):
+            raw = (g_l - float(spec["left_mean"])) * (g_r - float(spec["right_mean"]))
+        else:
+            raw = g_l * g_r
+        lo, hi = float(spec["lo"]), float(spec["hi"])
+        g = (raw - lo) / (hi - lo)
+        return np.where(np.isfinite(g), g, 0.0)
+    x = modifier_source(table, context, spec)
     if form == "identity":
-        return x
+        return np.where(np.isfinite(x), x, 0.0)
     if form == "threshold":
         op = "<=" if spec["direction"] == "below" else ">="
         return _compare(x, op, spec["cut"]).astype(float)
@@ -199,6 +352,25 @@ def modifier_value(table: pd.DataFrame, context: ContextSpec, spec: dict[str, An
         g = (x - lo) / (hi - lo)
         g = 1.0 - g if spec["direction"] == "descending" else g
         return np.where(np.isfinite(g), g, 0.0)
+    if form == "quadratic":
+        center, scale, knot = float(spec["center"]), float(spec["scale"]), float(spec["knot"])
+        filled = np.where(np.isfinite(x), x, center)
+        raw = ((filled - center) / scale - knot) ** 2
+        lo, hi = float(spec["lo"]), float(spec["hi"])
+        g = (raw - lo) / (hi - lo)
+        return np.where(np.isfinite(g), g, 0.0)
+    if form == "saturating":
+        center, scale = float(spec["center"]), float(spec["scale"])
+        filled = np.where(np.isfinite(x), x, center)
+        raw = np.tanh(1.5 * (filled - center) / scale)
+        lo, hi = float(spec["lo"]), float(spec["hi"])
+        g = (raw - lo) / (hi - lo)
+        g = 1.0 - g if spec.get("direction") == "descending" else g
+        return np.where(np.isfinite(g), g, 0.0)
+    if form == "band":
+        with np.errstate(invalid="ignore"):
+            in_band = (x >= float(spec["cut_lo"])) & (x <= float(spec["cut_hi"]))
+        return in_band.astype(float)
     raise ValueError(f"unknown modifier form {form!r}")
 
 
@@ -242,6 +414,103 @@ def _scaled(x: np.ndarray, source_spec: dict[str, Any], direction: str) -> dict[
     if hi - lo < 1e-9:
         raise MechanismError(f"modifier source {source_spec['source']!r} is constant")
     return {**source_spec, "form": "scaled", "direction": direction, "lo": lo, "hi": hi}
+
+
+def _quadratic(x: np.ndarray, source_spec: dict[str, Any], rng: np.random.Generator) -> dict[str, Any]:
+    finite = x[np.isfinite(x)]
+    if finite.size < 2 or np.unique(finite).size < 3:
+        return _scaled(x, source_spec, "ascending")
+    center = float(np.mean(finite))
+    scale = float(np.std(finite))
+    if scale < 1e-9:
+        return _scaled(x, source_spec, "ascending")
+    knot = float(rng.uniform(-0.35, 0.35))
+    raw = ((np.where(np.isfinite(x), x, center) - center) / scale - knot) ** 2
+    lo, hi = (float(v) for v in np.percentile(raw, [5, 95]))
+    if hi - lo < 1e-9:
+        lo, hi = float(raw.min()), float(raw.max())
+    if hi - lo < 1e-9:
+        return _scaled(x, source_spec, "ascending")
+    return {**source_spec, "form": "quadratic", "center": center, "scale": scale, "knot": knot, "lo": lo, "hi": hi}
+
+
+def _saturating(x: np.ndarray, source_spec: dict[str, Any], direction: str) -> dict[str, Any]:
+    finite = x[np.isfinite(x)]
+    if finite.size < 2:
+        return _scaled(x, source_spec, direction)
+    center = float(np.mean(finite))
+    scale = float(np.std(finite))
+    if scale < 1e-9:
+        return _scaled(x, source_spec, direction)
+    raw = np.tanh(1.5 * (np.where(np.isfinite(x), x, center) - center) / scale)
+    lo, hi = (float(v) for v in np.percentile(raw, [5, 95]))
+    if hi - lo < 1e-9:
+        lo, hi = float(raw.min()), float(raw.max())
+    if hi - lo < 1e-9:
+        return _scaled(x, source_spec, direction)
+    return {**source_spec, "form": "saturating", "direction": direction,
+            "center": center, "scale": scale, "lo": lo, "hi": hi}
+
+
+def _band(x: np.ndarray, source_spec: dict[str, Any]) -> dict[str, Any]:
+    finite = x[np.isfinite(x)]
+    if finite.size < 4 or np.unique(finite).size < 3:
+        return _scaled(x, source_spec, "ascending")
+    q_lo, q_hi = (float(v) for v in np.percentile(finite, [25, 75]))
+    prev = float(np.mean((x >= q_lo) & (x <= q_hi)))
+    if prev < 0.05 or prev > 0.92:
+        return _scaled(x, source_spec, "ascending")
+    return {**source_spec, "form": "band", "cut_lo": q_lo, "cut_hi": q_hi, "prevalence": prev}
+
+
+def _interact_modifiers(
+    table: pd.DataFrame,
+    context: ContextSpec,
+    left: dict[str, Any],
+    right: dict[str, Any],
+    *,
+    centered: bool = True,
+) -> dict[str, Any]:
+    g_l = modifier_value(table, context, left)
+    g_r = modifier_value(table, context, right)
+    m_l, m_r = float(np.mean(g_l)), float(np.mean(g_r))
+    raw = (g_l - m_l) * (g_r - m_r) if centered else g_l * g_r
+    lo, hi = (float(v) for v in np.percentile(raw, [5, 95]))
+    if hi - lo < 1e-9:
+        lo, hi = float(raw.min()), float(raw.max())
+    if hi - lo < 1e-9:
+        return left
+    return {
+        "source": f"{left.get('source', 'a')}_x_{right.get('source', 'b')}",
+        "form": "interact",
+        "left": left,
+        "right": right,
+        "centered": centered,
+        "left_mean": m_l,
+        "right_mean": m_r,
+        "lo": lo,
+        "hi": hi,
+    }
+
+
+def _diverse_single_modifier(
+    x: np.ndarray,
+    spec: dict[str, Any],
+    direction: str,
+    rng: np.random.Generator,
+) -> dict[str, Any]:
+    """Randomly pick among threshold, quadratic (U-shaped), saturating, band, or scaled forms."""
+    choice = str(rng.choice(["threshold", "quadratic", "saturating", "band", "scaled"],
+                            p=[0.28, 0.22, 0.22, 0.14, 0.14]))
+    if choice == "threshold":
+        return _threshold(x, spec, direction, rng)
+    if choice == "quadratic":
+        return _quadratic(x, spec, rng)
+    if choice == "saturating":
+        return _saturating(x, spec, direction)
+    if choice == "band":
+        return _band(x, spec)
+    return _scaled(x, spec, direction)
 
 
 def build_modifier(cls: str, table: pd.DataFrame, context: ContextSpec, rng: np.random.Generator,
@@ -290,8 +559,11 @@ def build_modifier(cls: str, table: pd.DataFrame, context: ContextSpec, rng: np.
         components = []
         for name, sign in (("hemoglobin", 1.0), ("pro_fatigue", -1.0), ("weight_change_180", 1.0)):
             values = _column(table, name)
-            scale = float(np.nanstd(values)) or 1.0
-            components.append([name, float(np.nanmean(values)), scale, sign])
+            finite = values[np.isfinite(values)]
+            scale = float(np.std(finite)) if finite.size >= 2 else 1.0
+            scale = scale if scale > 1e-6 else 1.0
+            mean = float(np.mean(finite)) if finite.size >= 1 else 0.0
+            components.append([name, mean, scale, sign])
         x, spec = src("index", components=components)
         return _scaled(x, spec, "ascending")
     if cls == "L4":
@@ -307,7 +579,6 @@ def build_modifier(cls: str, table: pd.DataFrame, context: ContextSpec, rng: np.
         x, spec = src("exp_discharge")
         return _scaled(x, spec, "ascending")
     if cls == "S1":
-        # Among random 2-4 criterion subsets, the one whose eligible share is nearest the target.
         target = float(rng.uniform(*S1_PREVALENCE))
         best = None
         for _ in range(40):
@@ -327,6 +598,155 @@ def build_modifier(cls: str, table: pd.DataFrame, context: ContextSpec, rng: np.
         feature, level = context.rare_stratum
         x, spec = src("stratum", feature=feature, level=level)
         return {**spec, "form": "identity", "prevalence": float(np.mean(x))}
+    if cls == "E1":
+        # SES is strictly a confounder + sparsity collider; true CATE is purely clinical (or null).
+        clin_pool = ["V1", "V3", "V4", "V5"]
+        if generator in ("longitudinal", "longitudinal_no_pros") and "crcl_slope_180" in table.columns:
+            clin_pool.extend(["L1", "L4"])
+        clin_cls = str(rng.choice(clin_pool))
+        return build_modifier(clin_cls, table, context, rng, generator)
+    if cls == "E2":
+        # SES/access barriers act as both confounder AND legitimate nonlinear/interacting modifier.
+        mode = str(rng.choice(["threshold", "interact", "conjunction", "nonlinear"], p=[0.25, 0.35, 0.20, 0.20]))
+        if mode == "threshold":
+            x, spec = src("ses_barrier_score")
+            cut = 2.0 if float(np.mean(x >= 2.0)) >= 0.08 else 1.0
+            return {**spec, "form": "threshold", "direction": "above", "cut": cut,
+                    "prevalence": float(np.mean(x >= cut))}
+        if mode == "interact":
+            x_s, s_spec = src("ses_barrier_score")
+            partner = str(rng.choice(["ecog", "frailty_count", "albumin", "age"]))
+            x_p, p_spec = src(partner)
+            left = _saturating(x_s, s_spec, "ascending")
+            right = _scaled(x_p, p_spec, "descending" if partner == "albumin" else "ascending")
+            return _interact_modifiers(table, context, left, right, centered=bool(rng.random() < 0.5))
+        if mode == "conjunction":
+            cands = [
+                [["transport_barrier", ">=", 1.0], ["ecog", ">=", 1.0]],
+                [["financial_distress", ">=", 1.0], ["insurance_tier", ">=", 1.0]],
+                [["outside_fragmented_care", ">=", 1.0], ["frailty_count", ">=", 2.0]],
+            ]
+            for criteria in [cands[i] for i in rng.permutation(len(cands))]:
+                x, spec = src("conjunction", criteria=criteria)
+                prev = float(np.mean(x))
+                if 0.05 <= prev <= 0.70:
+                    return {**spec, "form": "identity", "prevalence": prev}
+            x, spec = src("ses_barrier_score")
+            return _threshold(x, spec, "above", rng)
+        x, spec = src("ses_barrier_score")
+        return _quadratic(x, spec, rng) if rng.random() < 0.5 else _saturating(x, spec, "ascending")
+    if cls == "P1_burst":
+        # Within-stream lab burstiness / cadence with nonlinear & interacting forms.
+        mode = str(rng.choice(["pure_nl", "interact", "conjunction"], p=[0.45, 0.40, 0.15]))
+        col = str(rng.choice(["lab_burst_14d", "lab_cadence_ratio"]))
+        x, spec = src(col)
+        if mode == "pure_nl":
+            return _diverse_single_modifier(x, spec, "above", rng)
+        if mode == "interact":
+            partner = str(rng.choice(["albumin", "log_ldh_ratio", "ecog", "hemoglobin"]))
+            x_p, p_spec = src(partner)
+            left = _diverse_single_modifier(x, spec, "above", rng)
+            right = _scaled(x_p, p_spec, "descending" if partner in ("albumin", "hemoglobin") else "ascending")
+            return _interact_modifiers(table, context, left, right, centered=bool(rng.random() < 0.5))
+        cut, _ = choose_cut(x, "above", 0.30)
+        x_c, c_spec = src("conjunction", criteria=[[col, ">=", cut], ["ecog", ">=", 1.0]])
+        prev = float(np.mean(x_c))
+        if 0.04 <= prev <= 0.85:
+            return {**c_spec, "form": "identity", "prevalence": prev}
+        return _diverse_single_modifier(x, spec, "above", rng)
+    if cls == "P2_dropout":
+        # Informative PRO drop-off / completion rate with nonlinear & clinical interactions.
+        mode = str(rng.choice(["pure_nl", "interact", "conjunction"], p=[0.40, 0.45, 0.15]))
+        col = str(rng.choice(["pro_dropoff_60d", "pro_completion_rate"]))
+        x, spec = src(col)
+        if mode == "pure_nl":
+            return _diverse_single_modifier(x, spec, "below", rng)
+        if mode == "interact":
+            partner = str(rng.choice(["pro_fatigue", "albumin", "ecog", "weight_change_180"]))
+            x_p, p_spec = src(partner)
+            left = _diverse_single_modifier(x, spec, "below", rng)
+            right = _scaled(x_p, p_spec, "descending" if partner in ("albumin", "weight_change_180") else "ascending")
+            return _interact_modifiers(table, context, left, right, centered=bool(rng.random() < 0.5))
+        cut, _ = choose_cut(x, "below", 0.35)
+        x_c, c_spec = src("conjunction", criteria=[[col, "<=", cut], ["ecog", ">=", 1.0]])
+        prev = float(np.mean(x_c))
+        if 0.04 <= prev <= 0.85:
+            return {**c_spec, "form": "identity", "prevalence": prev}
+        return _diverse_single_modifier(x, spec, "below", rng)
+    if cls == "P2_pro_only":
+        # 100% identifiable strictly from the PRO stream alone (clinical PRO + PRO presence/dropout).
+        mode = str(rng.choice(["dropout_nl", "presence_nl", "interact_pres_clin", "interact_clin", "conjunction"],
+                              p=[0.25, 0.20, 0.25, 0.15, 0.15]))
+        if mode == "dropout_nl":
+            x, spec = src("pro_dropoff_60d")
+            return _diverse_single_modifier(x, spec, "below", rng)
+        if mode == "presence_nl":
+            col = str(rng.choice(["pro_count_180", "pro_burst_14d", "pro_recency_days"]))
+            x, spec = src(col)
+            return _diverse_single_modifier(x, spec, "above", rng)
+        if mode == "interact_pres_clin":
+            p_col = str(rng.choice(["pro_dropoff_60d", "pro_count_180", "pro_burst_14d"]))
+            c_col = str(rng.choice(["pro_fatigue", "pro_pain_mean", "pro_dyspnea_mean"]))
+            x_p, p_spec = src(p_col)
+            x_c, c_spec = src(c_col)
+            left = _diverse_single_modifier(x_p, p_spec, "below" if p_col == "pro_dropoff_60d" else "above", rng)
+            right = _saturating(x_c, c_spec, "ascending")
+            return _interact_modifiers(table, context, left, right, centered=bool(rng.random() < 0.5))
+        if mode == "interact_clin":
+            x_a, a_spec = src("pro_fatigue_slope")
+            x_b, b_spec = src("pro_pain_mean")
+            return _interact_modifiers(
+                table, context, _saturating(x_a, a_spec, "ascending"),
+                _scaled(x_b, b_spec, "ascending"), centered=bool(rng.random() < 0.5)
+            )
+        x_d, _ = src("pro_dropoff_60d")
+        x_f, _ = src("pro_fatigue")
+        c_d, _ = choose_cut(x_d, "below", 0.45)
+        c_f, _ = choose_cut(x_f, "above", 0.45)
+        x_c, c_spec = src("conjunction", criteria=[["pro_dropoff_60d", "<=", c_d], ["pro_fatigue", ">=", c_f]])
+        prev = float(np.mean(x_c))
+        if 0.05 <= prev <= 0.85:
+            return {**c_spec, "form": "identity", "prevalence": prev}
+        x, spec = src("pro_dropoff_60d")
+        return _diverse_single_modifier(x, spec, "below", rng)
+    if cls == "P3_cross":
+        if generator in ("longitudinal", "longitudinal_no_pros") and "cross_modal_burst_7d" in table.columns:
+            mode = str(rng.choice(["xm_nl", "lab_x_note", "xm_x_clin"], p=[0.35, 0.35, 0.30]))
+            if mode == "xm_nl":
+                x, spec = src("cross_modal_burst_7d")
+                return _diverse_single_modifier(x, spec, "above", rng)
+            if mode == "lab_x_note":
+                x_l, l_spec = src("lab_burst_14d")
+                x_n, n_spec = src("note_burst_14d")
+                return _interact_modifiers(
+                    table, context,
+                    _saturating(x_l, l_spec, "ascending"),
+                    _scaled(x_n, n_spec, "ascending"),
+                    centered=bool(rng.random() < 0.5),
+                )
+            x_xm, xm_spec = src("cross_modal_burst_7d")
+            partner = str(rng.choice(["ecog", "log_ldh_ratio", "ses_barrier_score"]))
+            x_p, p_spec = src(partner)
+            return _interact_modifiers(
+                table, context,
+                _diverse_single_modifier(x_xm, xm_spec, "above", rng),
+                _scaled(x_p, p_spec, "ascending"),
+                centered=bool(rng.random() < 0.5),
+            )
+        # Notes-only note cadence & burstiness (nonlinear + interactions with clinical/SES).
+        mode = str(rng.choice(["note_nl", "note_x_clin", "note_x_ses"], p=[0.40, 0.35, 0.25]))
+        col = str(rng.choice(["note_burst_14d", "note_count_180"]))
+        x, spec = src(col)
+        if mode == "note_nl":
+            return _diverse_single_modifier(x, spec, "above", rng)
+        partner = str(rng.choice(["ecog", "albumin", "frailty_count"])) if mode == "note_x_clin" else "ses_barrier_score"
+        x_p, p_spec = src(partner)
+        return _interact_modifiers(
+            table, context,
+            _diverse_single_modifier(x, spec, "above", rng),
+            _scaled(x_p, p_spec, "descending" if partner == "albumin" else "ascending"),
+            centered=bool(rng.random() < 0.5),
+        )
     if cls == "mnar":
         source = str(rng.choice(MNAR_BY_GENERATOR[generator]))
         x, spec = src(source)
@@ -367,6 +787,8 @@ class Draw:
     modifier: dict[str, Any]
     delta0: float
     delta1: float
+    treatment_interactions: list[InteractionTerm] = field(default_factory=list)
+    outcome_interactions: list[InteractionTerm] = field(default_factory=list)
     positivity: dict[str, Any] | None = None
     targets: dict[str, float] = field(default_factory=dict)
     achieved: dict[str, float] = field(default_factory=dict)
@@ -384,6 +806,8 @@ class Draw:
     def propensity(self, table: pd.DataFrame) -> np.ndarray:
         context = self.context_spec
         lin = self.alpha + sum((t.value(table, context) for t in self.treatment_terms), np.zeros(len(table)))
+        if self.treatment_interactions:
+            lin = lin + sum((it.value(table, context) for it in self.treatment_interactions), np.zeros(len(table)))
         e = np.clip(expit(lin), *PROPENSITY_CLIP)
         if self.positivity is not None:
             e = np.where(self.positivity_mask(table), float(self.positivity["treatment"]), e)
@@ -393,9 +817,15 @@ class Draw:
         g = modifier_value(table, self.context_spec, self.modifier)
         return self.delta0 + self.delta1 * g
 
-    def risks(self, table: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    def outcome_linear_predictor(self, table: pd.DataFrame) -> np.ndarray:
         context = self.context_spec
         eta = self.intercept + sum((t.value(table, context) for t in self.outcome_terms), np.zeros(len(table)))
+        if self.outcome_interactions:
+            eta = eta + sum((it.value(table, context) for it in self.outcome_interactions), np.zeros(len(table)))
+        return eta
+
+    def risks(self, table: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+        eta = self.outcome_linear_predictor(table)
         tau = self.tau(table)
         return inverse_link(self.link, eta), inverse_link(self.link, eta + tau)
 
@@ -429,6 +859,12 @@ class Draw:
                 if k not in {"prevalence_class", "modifier_form", "modifier_source"}}
         data["treatment_terms"] = [Term(**t) for t in data["treatment_terms"]]
         data["outcome_terms"] = [Term(**t) for t in data["outcome_terms"]]
+        data["treatment_interactions"] = [
+            InteractionTerm.from_json(it) for it in data.get("treatment_interactions") or ()
+        ]
+        data["outcome_interactions"] = [
+            InteractionTerm.from_json(it) for it in data.get("outcome_interactions") or ()
+        ]
         return cls(**data)
 
 
@@ -534,6 +970,65 @@ def _positivity(table: pd.DataFrame, rng: np.random.Generator) -> dict[str, Any]
     return {"stratum": stratum, "treatment": int(rng.integers(2)), "prevalence": prevalence}
 
 
+def _forced_nuisance_columns(cls: str, generator: str, table: pd.DataFrame,
+                             rng: np.random.Generator) -> tuple[list[str], list[str]]:
+    """Extra class-specific confounders/prognostic columns (SES & informative presence)."""
+    t_force: list[str] = []
+    y_force: list[str] = []
+    if cls in ("E1", "E2"):
+        # Strong SES confounding + sparsity collider in both T and Y0.
+        ses_opts = [c for c in ("ses_barrier_score", "insurance_tier", "transport_barrier",
+                                "financial_distress", "outside_fragmented_care") if c in table.columns]
+        if ses_opts:
+            k_ses = min(len(ses_opts), int(rng.integers(2, 4)))
+            picks = [ses_opts[i] for i in rng.choice(len(ses_opts), size=k_ses, replace=False)]
+            t_force.extend(picks)
+            y_force.extend(picks)
+        collider_opts = [c for c in ("note_count_180", "note_burst_14d", "lab_cadence_ratio")
+                         if c in table.columns]
+        if collider_opts:
+            c_col = str(rng.choice(collider_opts))
+            t_force.append(c_col)
+            if rng.random() < 0.7:
+                y_force.append(c_col)
+    elif cls == "P1_burst":
+        opts = [c for c in ("lab_burst_14d", "lab_cadence_ratio") if c in table.columns]
+        if opts:
+            col = str(rng.choice(opts))
+            role = str(rng.choice(["confounder", "prognostic", "instrument"], p=[0.55, 0.25, 0.20]))
+            if role in ("confounder", "instrument"):
+                t_force.append(col)
+            if role in ("confounder", "prognostic"):
+                y_force.append(col)
+    elif cls == "P2_dropout":
+        opts = [c for c in ("pro_dropoff_60d", "pro_completion_rate", "has_pro_stream") if c in table.columns]
+        if opts:
+            col = str(rng.choice(opts))
+            role = str(rng.choice(["confounder", "prognostic", "instrument"], p=[0.55, 0.25, 0.20]))
+            if role in ("confounder", "instrument"):
+                t_force.append(col)
+            if role in ("confounder", "prognostic"):
+                y_force.append(col)
+    elif cls == "P2_pro_only":
+        opts = [c for c in ("pro_dropoff_60d", "pro_burst_14d", "pro_count_180", "has_pro_stream")
+                if c in table.columns]
+        if opts:
+            col = str(rng.choice(opts))
+            t_force.append(col)
+            if rng.random() < 0.75:
+                y_force.append(col)
+    elif cls == "P3_cross":
+        opts = ([c for c in ("cross_modal_burst_7d", "lab_burst_14d", "note_burst_14d") if c in table.columns]
+                if generator in ("longitudinal", "longitudinal_no_pros")
+                else [c for c in ("note_burst_14d", "note_count_180") if c in table.columns])
+        if opts:
+            col = str(rng.choice(opts))
+            t_force.append(col)
+            if rng.random() < 0.75:
+                y_force.append(col)
+    return t_force, y_force
+
+
 def build_draw(
     table: pd.DataFrame,
     context: ContextSpec,
@@ -545,7 +1040,7 @@ def build_draw(
     generator: str,
     rng: np.random.Generator,
 ) -> Draw:
-    """Fit one draw to a corpus table (spec section 4)."""
+    """Fit one draw to a corpus table (spec section 4, 2026-12-09)."""
 
     cls = resolve_class(mechanism, cell, rng)
     modifier = build_modifier(cls, table, context, rng, generator)
@@ -555,15 +1050,24 @@ def build_draw(
     link = "cloglog" if cls == "V5" else "logit"
 
     candidates = []
-    for name in candidate_columns(context):
+    for name in candidate_columns(context, generator=generator):
         if name in table.columns and make_term(table, context, name, 1.0) is not None:
             candidates.append(name)
-    order = [candidates[i] for i in rng.permutation(len(candidates))]
-    k_t = int(rng.integers(3, 6))
-    k_p = int(rng.integers(2, 5))
-    confounders, prognostic = order[:k_t], order[k_t:k_t + k_p]
-    beta = _signed(rng, TREATMENT_COEF, k_t)
-    gamma = _signed(rng, OUTCOME_COEF, k_t + k_p)
+    t_force, y_force = _forced_nuisance_columns(cls, generator, table, rng)
+    t_force = [c for c in dict.fromkeys(t_force) if make_term(table, context, c, 1.0) is not None]
+    y_force = [c for c in dict.fromkeys(y_force) if make_term(table, context, c, 1.0) is not None]
+
+    rem = [c for c in candidates if c not in set(t_force) | set(y_force)]
+    order = [rem[i] for i in rng.permutation(len(rem))]
+    k_t_extra = max(1, int(rng.integers(3, 6)) - len(t_force))
+    k_p_extra = max(1, int(rng.integers(2, 5)) - len(set(y_force) - set(t_force)))
+    base_conf = order[:k_t_extra]
+    base_prog = order[k_t_extra : k_t_extra + k_p_extra]
+    confounders = list(dict.fromkeys([*t_force, *base_conf]))
+    outcome_names = list(dict.fromkeys([*t_force, *y_force, *base_conf, *base_prog]))
+
+    beta = _signed(rng, TREATMENT_COEF, len(confounders))
+    gamma = _signed(rng, OUTCOME_COEF, len(outcome_names))
     targets = {
         "treat_rate": float(rng.uniform(*TREAT_RATE)),
         "control_risk": float(rng.uniform(*CONTROL_RISK)),
@@ -574,28 +1078,68 @@ def build_draw(
              "null": 0.0}[regime]
     positivity = _positivity(table, rng) if cell == "secondary_positivity" else None
 
-    def terms(names: list[str], coefs: np.ndarray) -> list[Term]:
-        return [make_term(table, context, n, float(c)) for n, c in zip(names, coefs)]
+    is_presence_or_ses = cls in ("E1", "E2", "P1_burst", "P2_dropout", "P2_pro_only", "P3_cross")
+    nl_prob = 0.65 if is_presence_or_ses else 0.35
+
+    def build_terms(names: list[str], coefs: np.ndarray) -> list[Term]:
+        out_t = []
+        for n, c in zip(names, coefs):
+            shape, knot = _sample_shape(rng, nl_prob=nl_prob)
+            t = make_term(table, context, n, float(c), shape=shape, knot=knot)
+            if t is not None:
+                out_t.append(t)
+        return out_t
+
+    t_terms = build_terms(confounders, beta)
+    y_terms = build_terms(outcome_names, gamma)
+
+    # Add pairwise nonlinear/clinical interactions in T and Y0 (always >= 1 on SES/presence classes).
+    t_inter: list[InteractionTerm] = []
+    y_inter: list[InteractionTerm] = []
+    if len(t_terms) >= 2 and (is_presence_or_ses or rng.random() < 0.65):
+        n_it = int(rng.integers(1, min(3, len(t_terms)) + 1))
+        for _ in range(n_it):
+            idx_a, idx_b = rng.choice(len(t_terms), size=2, replace=False)
+            it = make_interaction(table, context, t_terms[int(idx_a)], t_terms[int(idx_b)],
+                                  float(_signed(rng, INTERACTION_COEF, 1)[0]))
+            if it is not None:
+                t_inter.append(it)
+    if len(y_terms) >= 2 and (is_presence_or_ses or rng.random() < 0.70):
+        n_iy = int(rng.integers(1, min(4, len(y_terms)) + 1))
+        for _ in range(n_iy):
+            idx_a, idx_b = rng.choice(len(y_terms), size=2, replace=False)
+            it = make_interaction(table, context, y_terms[int(idx_a)], y_terms[int(idx_b)],
+                                  float(_signed(rng, INTERACTION_COEF, 1)[0]))
+            if it is not None:
+                y_inter.append(it)
 
     draw = Draw(dgp=dgp, context=context.key, mechanism=cls, cell=cell, regime=regime, link=link,
-                treatment_terms=terms(confounders, beta), alpha=0.0,
-                outcome_terms=terms(confounders + prognostic, gamma), intercept=0.0,
-                modifier=modifier, delta0=0.0, delta1=0.0, positivity=positivity, targets=targets)
+                treatment_terms=t_terms, alpha=0.0,
+                outcome_terms=y_terms, intercept=0.0,
+                modifier=modifier, delta0=0.0, delta1=0.0,
+                treatment_interactions=t_inter, outcome_interactions=y_inter,
+                positivity=positivity, targets=targets)
     _solve_alpha(draw, table, targets["treat_rate"])
     _solve_intercept(draw, table, targets["control_risk"])
 
     if regime == "null":
         bias = naive_bias(draw, table)
         if abs(bias) < NULL_MIN_BIAS:
-            # Align outcome signs with treatment signs, then strengthen confounding.
-            for t_term, y_term in zip(draw.treatment_terms, draw.outcome_terms[:k_t]):
+            # Align shared confounder signs between treatment and outcome, then strengthen confounding.
+            y_by_name = {t.name: t for t in draw.outcome_terms}
+            shared = [(t_term, y_by_name[t_term.name]) for t_term in draw.treatment_terms if t_term.name in y_by_name]
+            for t_term, y_term in shared:
+                y_term.shape = t_term.shape
+                y_term.knot = t_term.knot
+                y_term.out_center = t_term.out_center
+                y_term.out_scale = t_term.out_scale
                 y_term.coef = abs(y_term.coef) * np.sign(t_term.coef)
             for _ in range(20):
                 _solve_intercept(draw, table, targets["control_risk"])
                 bias = naive_bias(draw, table)
                 if abs(bias) >= NULL_MIN_BIAS:
                     break
-                for t_term, y_term in zip(draw.treatment_terms, draw.outcome_terms[:k_t]):
+                for t_term, y_term in shared:
                     t_term.coef *= 1.2
                     y_term.coef *= 1.2
                 _solve_alpha(draw, table, targets["treat_rate"])
@@ -610,7 +1154,6 @@ def build_draw(
             if regime in {"benefit", "harm"} and ratio > 0.02:
                 ratio *= 0.7
             elif regime in {"crossover", "reverse_crossover"}:
-                # Move the crossing point toward balance between the two signs.
                 too_negative = ate < 0
                 lower = regime == "crossover"
                 ratio = ratio * 0.8 if too_negative == lower else 1.0 - (1.0 - ratio) * 0.8

@@ -79,7 +79,7 @@ from oci.evaluation.tiers import assert_not_test_tier
 
 DEFAULT_GRID = REPO_ROOT / "benchmarks" / "baseline_tuning_v2.json"
 GRID_SCHEMAS = ("oci_baseline_tuning_v1", "oci_baseline_tuning_v2")
-DEFAULT_INPUT_ROOT = REPO_ROOT / "artifacts" / "heldout_v1"
+DEFAULT_INPUT_ROOT = REPO_ROOT / "artifacts" / "heldout_2026-12-09"
 METRICS = ("cate_rmse", "het_skill", "centered_rmse", "ate_abs", "spearman")
 _WORKER: dict[str, Any] = {}
 

@@ -6,7 +6,7 @@
 # Enforces EXACT patient-disjointness from TinyOncBERT's training curation cutoff
 # (artifacts/tinyoncbert_6l_384d/work/curated/manifest.json, notes_read=564,224):
 #   - train_unseen : 37,631 v23 train patients (0 notes ever read by TinyOncBERT)
-#   - validation   :  8,470 v23 validation patients (held-out Option B monitoring)
+#   - validation   :  8,470 v23 validation patients (held-out MultimodalTabularPFN monitoring)
 #   - test         :  8,340 v23 test patients (strictly held-out final zero-shot eval)
 #   - train_seen   : 33,449 TinyOncBERT-seen train patients (EXCLUDED by default)
 #
@@ -16,7 +16,7 @@
 #
 # Usage:
 #   ./scripts/prepare_mmai_v23_cache_h200.sh
-#   OUTPUT_DIR=artifacts/mmai_v23_option_b_cache DEVICE=cuda ./scripts/prepare_mmai_v23_cache_h200.sh
+#   OUTPUT_DIR=artifacts/mmai_v23_multimodal_cache DEVICE=cuda ./scripts/prepare_mmai_v23_cache_h200.sh
 #
 set -euo pipefail
 
@@ -46,14 +46,14 @@ META_PARQUET="${META_PARQUET:-${V23_ROOT}/synthetic_dataset_n5000_screened_20261
 EXTRACTION_SOURCE="${EXTRACTION_SOURCE:-${V23_ROOT}/dashboard_synthetic/extraction_records}"
 BACKBONE_PATH="${BACKBONE_PATH:-${REPO_ROOT}/artifacts/tinyoncbert_6l_384d}"
 TINYONCBERT_MANIFEST="${TINYONCBERT_MANIFEST:-${BACKBONE_PATH}/work/curated/manifest.json}"
-OUTPUT_DIR="${OUTPUT_DIR:-${REPO_ROOT}/artifacts/mmai_v23_option_b_cache}"
+OUTPUT_DIR="${OUTPUT_DIR:-${REPO_ROOT}/artifacts/mmai_v23_multimodal_cache}"
 MAX_SENTENCES="${MAX_SENTENCES:-320}"
 SENT_BATCH_SIZE="${SENT_BATCH_SIZE:-1024}"
 FLUSH_PATIENTS="${FLUSH_PATIENTS:-256}"
 NUM_IO_THREADS="${NUM_IO_THREADS:-16}"
 DEVICE="${DEVICE:-cuda}"
 
-echo "=== Preparing TinyOncBERT-disjoint MMAI v23 Option B cache ==="
+echo "=== Preparing TinyOncBERT-disjoint MMAI v23 multimodal cache ==="
 echo "Using PYTHON=${PYTHON}"
 echo "Using OUTPUT_DIR=${OUTPUT_DIR}"
 echo "Using NOTES_PARQUET=${NOTES_PARQUET}"

@@ -1,11 +1,17 @@
 """Named training recipes for SparseTabularCausalPFN (``train --preset NAME``).
 
-``v5_s45k_legacy`` is the recipe of ``artifacts/tabular_causal_pfn_v5_h200``
-(``scripts/run_tabular_pfn_v5_h200.sh``): its saved model, prior, and training
-settings equal this preset's. ``v5_fixed`` is the same recipe and seed with the
-pre-registered numerical fixes switched on (exact leave-one-out ridge residuals
-with leverage masking, and no squared channel on columns with at most two
-distinct context values); see ``docs/design_notes/pfn_sealed_preregistration.md``.
+Recipes are named by model class and date (``SparseTabularCausalPFN_YYYY-MM-DD``):
+
+* ``SparseTabularCausalPFN_2026-12-09``: current production recipe using the
+  8-family prior (adding ``informative_presence_ehr`` for exhaustive
+  informative/non-informative missingness, burstiness, dropout, and SES/access
+  colliders with nonlinear and interacting mechanisms), exact fp64 leave-one-out
+  ridge residuals with 0.98 leverage masking, and zeroed squared channel on
+  two-valued columns.
+* ``SparseTabularCausalPFN_2026-12-08``: archived 7-family recipe with exact
+  LOO ridge residuals and binary squared-channel zeroing.
+* ``SparseTabularCausalPFN_2026-11-29``: archived 7-family baseline recipe
+  with legacy clamped fp32 LOO residuals.
 
 Each preset has three parts: ``run`` (arguments of ``run_tabular_training``),
 ``prior`` (``PriorConfig``), and ``model`` (``TabularModelConfig``). Fields a
@@ -29,21 +35,25 @@ RUN_KEYS = (
     "eval_context_size", "eval_num_features", "seed",
 )
 
-_V5_RUN = {
+_BASE_RUN = {
     "steps": 45_000, "min_context_size": 80, "context_size": 8000, "query_size": 128,
     "grad_accum_steps": 12, "lr": 2.5e-4, "weight_decay": 1e-2, "warmup_steps": 800,
     "save_every": 1000, "eval_every": 1000, "eval_studies": 64, "eval_context_size": 800,
     "eval_num_features": 500, "seed": 42,
 }
-_V5_PRIOR = {
+_PRIOR_7_FAMILY = {
     "min_features": 20, "max_features": 3500,
-    "family_weights": (0.16, 0.10, 0.16, 0.16, 0.14, 0.14, 0.14),
+    "family_weights": (0.16, 0.10, 0.16, 0.16, 0.14, 0.14, 0.14, 0.0),
     "null_hte_prob": 0.25, "instrument_prob": 0.70, "unmeasured_conf_prob": 0.25,
     "extraction_noise_prob": 0.40, "fragmented_dup_prob": 0.55, "collider_prob": 0.45,
     "dense_conf_prob": 0.30, "mnar_prob": 0.50, "rd_scale_prob": 0.25, "rct_prob": 0.08,
     "max_treatment_logit_std": 3.2, "design_bank_path": None,
 }
-_V5_MODEL = {
+_PRIOR_8_FAMILY = {
+    **_PRIOR_7_FAMILY,
+    "family_weights": (0.14, 0.08, 0.14, 0.14, 0.12, 0.12, 0.12, 0.14),
+}
+_BASE_MODEL = {
     "col_dim": 320, "study_width": 320, "study_layers": 8, "col_attn_layers": 4, "heads": 8,
     "top_k_nuis": 160, "top_k_cate": 128, "attn_slots": 64, "pair_top_k": 20, "epi_pair_k": 32,
     "ridge_grid_size": 9, "decouple_rlearner_propensity": True, "use_v3_solver_basis": True,
@@ -51,20 +61,29 @@ _V5_MODEL = {
 }
 
 PRESETS: dict[str, dict] = {
-    "v5_s45k_legacy": {
-        "description": "SparseTabularCausalPFN v5, 45,000 steps, legacy numerics (format 1 behaviour).",
+    "SparseTabularCausalPFN_2026-12-09": {
+        "description": "SparseTabularCausalPFN (2026-12-09): 8-family prior with informative_presence_ehr "
+        "(bursts, dropout, SES/access colliders, nonlinear/interacting presence), exact fp64 LOO ridge "
+        "(leverage mask 0.98), and zeroed squared channel on two-valued columns.",
         "checkpoint": "final",
-        "run": _V5_RUN,
-        "prior": _V5_PRIOR,
-        "model": {**_V5_MODEL, "loo_mode": "clamp_legacy", "zero_x2_binary": False},
+        "run": _BASE_RUN,
+        "prior": _PRIOR_8_FAMILY,
+        "model": {**_BASE_MODEL, "loo_mode": "exact", "loo_max_leverage": 0.98, "zero_x2_binary": True},
     },
-    "v5_fixed": {
-        "description": "v5 recipe and seed with exact leave-one-out ridge residuals (leverage "
-        "mask 0.98) and the squared channel zeroed on columns with at most two distinct context values.",
+    "SparseTabularCausalPFN_2026-12-08": {
+        "description": "Archived 7-family SparseTabularCausalPFN with exact fp64 LOO ridge (leverage "
+        "mask 0.98) and zeroed squared channel on two-valued columns.",
         "checkpoint": "final",
-        "run": _V5_RUN,
-        "prior": _V5_PRIOR,
-        "model": {**_V5_MODEL, "loo_mode": "exact", "loo_max_leverage": 0.98, "zero_x2_binary": True},
+        "run": _BASE_RUN,
+        "prior": _PRIOR_7_FAMILY,
+        "model": {**_BASE_MODEL, "loo_mode": "exact", "loo_max_leverage": 0.98, "zero_x2_binary": True},
+    },
+    "SparseTabularCausalPFN_2026-11-29": {
+        "description": "Archived 7-family SparseTabularCausalPFN, 45,000 steps, legacy clamped LOO numerics.",
+        "checkpoint": "final",
+        "run": _BASE_RUN,
+        "prior": _PRIOR_7_FAMILY,
+        "model": {**_BASE_MODEL, "loo_mode": "clamp_legacy", "zero_x2_binary": False},
     },
 }
 

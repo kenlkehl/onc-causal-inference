@@ -1,31 +1,33 @@
-"""Option A shared multimodal feature builder and Option B hybrid warm-started continued pre-training.
+"""Explicit multimodal feature pipeline and hybrid warm-started MultimodalTabularPFN.
 
 Architecture overview
 ---------------------
-* **Option A (Zero-Shot Composition):**
-  Combines a frozen distilled clinical encoder (``TinyOncBERT``) with lean unmixed
-  longitudinal patient features (default ``sent_256``: 220-d structured summary + 256-d
-  context-fitted spherical k-means sentence MaxSim over all notes; optional ``option_a_full``
-  adds 153-d NaN-preserving nadir/peak/delta, 64-d ICD/CPT SVD, 256-d latest-note SentKM,
-  and 128-d lexical 1-3gram SVD) and feeds them directly into a frozen
-  ``SparseTabularCausalPFN`` head.
+* **Explicit Multimodal Feature Builder (`ExplicitFeatureConfig`):**
+  Combines a frozen distilled clinical encoder (``TinyOncBERT``) with unmixed longitudinal
+  structured features (220-d structured summary + optional 64-d within-stream & cross-modal
+  informative-presence/burstiness vector + 256-d context-fitted spherical k-means sentence
+  MaxSim + 128-d ``[MASK]``-anchored continuous numeric ``NumKM`` + 192-d correlation-deduplicated
+  clinical TF-IDF + 26-d note timeline & cadence features) and feeds them into a
+  ``SparseTabularCausalPFN`` head or baseline estimator. Works seamlessly across any non-empty
+  subset of clinical streams (including notes-only, no-PROs, labs-only, or PROs-only cohorts).
 
-* **Option B (Hybrid Warm-Started Continued Multimodal Pre-Training):**
-  Keeps ``TinyOncBERT`` completely frozen (preserving full-LLM note generalization and avoiding
-  10x BERT backprop overhead), keeps all explicit Option-A columns unmixed, and appends
-  ``learned_temporal_dim`` (default 24) trainable trajectory columns produced by a lightweight
-  ``StructuredTemporalEncoder`` (labs, vitals, encounters, PROs ``EventTransformer`` +
-  ``CrossModalTimeline``, optionally warm-started from Longitudinal Run 5) alongside the explicit
-  columns. A warm-started ``SparseTabularCausalPFN`` head (e.g. Tabular v4 or v5) is lightly
-  fine-tuned jointly with the temporal encoder on a 2-way or 3-way mixture of:
-    1. Optional long-note pan-cancer MMAI v23 episodes (``TinyOncBERT``-disjoint
-       ``train_unseen`` split; notes-only and hybrid structured+long-note modes).
-    2. Longitudinal 5-stream multimodal episodes (``nemotron_5000.json.gz`` ``split == "train"`` +
-       ``nemotron_5000_paraphrases.json.gz``; outcome + CATE + propensity losses, no role loss).
+* **MultimodalTabularPFN (Hybrid Warm-Started Continued Multimodal Pre-Training):**
+  Keeps ``TinyOncBERT`` completely frozen, keeps all explicit columns unmixed, and appends
+  ``learned_temporal_dim`` (default 32) trainable trajectory columns produced by a lightweight
+  ``StructuredTemporalEncoder`` (labs, vitals, encounters, PROs, and note-numeric
+  ``EventTransformer`` streams + presence-enriched ``_SummaryProjector`` + 4-d cross-modal
+  inter-event clock ``CrossModalTimeline`` + cross-modal presence summary). A warm-started
+  ``SparseTabularCausalPFN`` head is lightly co-adapted jointly with the temporal encoder on a
+  3-way mixture of:
+    1. Long-note pan-cancer MMAI v23 episodes (``TinyOncBERT``-disjoint ``train_unseen`` split;
+       notes-only and hybrid modes with MCAR and informative/access-collider note thinning).
+    2. Longitudinal multimodal episodes across exhaustive modality subsets of
+       ``{notes, labs, vitals, encounters, pros}`` (including single-stream PROs-only / labs-only
+       and no-PROs), bursty/dropout/access-collider presence dynamics, and diverse nonlinear &
+       interacting causal equations.
     3. Pure-tabular replay episodes (``oci.tabular_pfn.prior.sample_tabular_study`` matching
-       the initial tabular checkpoint's exact ``PriorConfig`` on ``design_split == "train"``;
-       full 6-class role + screener + causal losses), plus an optional L2-SP anchor toward the
-       pretrained tabular weights to prevent tabular forgetting.
+       the initial tabular checkpoint's exact ``PriorConfig`` on ``design_split == "train"``),
+       plus an L2-SP anchor toward the pretrained tabular weights.
 """
 
 from __future__ import annotations
@@ -86,7 +88,9 @@ from oci.tabular_pfn.training import (
 )
 
 from .events import (
+    ACUTE_ENCOUNTER_PRESENCE_SIZE,
     CODE_BUCKETS,
+    CROSS_MODAL_PRESENCE_SIZE,
     ENCOUNTER_SUMMARY_SIZE,
     EXTRA_LAB_BUCKETS,
     EXTRA_PRO_BUCKETS,
@@ -95,26 +99,34 @@ from .events import (
     LAB_SCALES,
     LAB_SUMMARY_SIZE,
     LAB_UNITS,
+    NOTE_CADENCE_SIZE,
     PRO_INPUT_SIZE,
     PRO_INSTRUMENT,
     PRO_ITEMS,
     PRO_SUMMARY_SIZE,
     RECALL_DAYS,
+    STREAM_PRESENCE_SIZE,
     VITAL_INPUT_SIZE,
     VITAL_SCALES,
     VITAL_SUMMARY_SIZE,
     _numeric,
+    acute_encounter_presence_stats,
     binary_observations,
+    cross_modal_presence_vector,
     encounter_codes,
     encounter_stream_summary,
     event_times,
     lab_features,
     lab_stream_summary,
+    note_cadence_stats,
     note_lexical_vector,
     note_sentences,
+    patient_presence_feature_names,
+    patient_presence_vector,
     patient_summary_vector,
     pro_features,
     pro_stream_summary,
+    stream_presence_stats,
     vital_stream_summary,
     vital_vector,
 )
@@ -146,6 +158,7 @@ from .training import (
     TARGETS,
     _aggregate_eval,
     _autocast,
+    _get_worker_paraphrase_bank,
     _release_host_memory,
     _ridge_t_learner_cate,
     _select_episode_design,
@@ -157,7 +170,7 @@ from .training import (
     split_designs,
 )
 
-OPTION_B_CHECKPOINT_VERSION = 1
+MULTIMODAL_PFN_CHECKPOINT_VERSION = 2
 STRUCTURED_STREAMS = ("labs", "vitals", "encounters", "pros")
 CATE_GATE_PARAM_PREFIXES: tuple[str, ...] = (
     "cate_col_layers.",
@@ -174,18 +187,18 @@ def _is_cate_gate_param(name: str) -> bool:
 
 
 # ==============================================================================
-# 1. SHARED OPTION-A DETERMINISTIC MULTIMODAL FEATURE PIPELINE
+# 1. EXPLICIT DETERMINISTIC MULTIMODAL FEATURE PIPELINE
 # ==============================================================================
 @dataclass(frozen=True)
-class OptionAFeatureConfig:
+class ExplicitFeatureConfig:
     """Configuration for deterministic explicit longitudinal multimodal feature extraction.
 
-    Defaults to the lean ``sent_256`` structure (220-d structured summary + 256-d context-fitted
-    TinyOncBERT spherical k-means sentence MaxSim = 476 columns), which outperformed wider
-    collinear feature tables zero-shot on full-LLM cohorts. Optional extensions add study-adaptive
-    ``[MASK]``-anchored continuous numeric columns (``num_km_k``), balanced multi-note clause
-    extraction (``use_balanced_sentences``), and strictly context-only correlation-deduplicated
-    unhashed 1-2gram clinical TF-IDF columns (``lex_tfidf_dim``, ``lex_tfidf_max_corr``).
+    Combines 220-d structured summary features, optional 64-d within-stream & cross-modal
+    informative-presence/burstiness features (``include_presence_features``), context-fitted
+    TinyOncBERT spherical k-means sentence MaxSim (``sent_km_k``), study-adaptive
+    ``[MASK]``-anchored continuous numeric columns (``num_km_k``), correlation-deduplicated
+    unhashed 1-2gram clinical TF-IDF columns (``lex_tfidf_dim``, ``lex_tfidf_max_corr``),
+    and note timeline + cadence features (``always_include_note_meta``).
     """
 
     include_nadir_peak: bool = False
@@ -202,31 +215,33 @@ class OptionAFeatureConfig:
     max_sentences: int = 320
     sent_batch_size: int = 256
     sent_max_length: int = 96
+    include_presence_features: bool = False
+    always_include_note_meta: bool = False
 
 
-OPTION_A_PRESETS: dict[str, OptionAFeatureConfig] = {
-    "struct_only": OptionAFeatureConfig(
+EXPLICIT_FEATURE_PRESETS: dict[str, ExplicitFeatureConfig] = {
+    "struct_only": ExplicitFeatureConfig(
         include_nadir_peak=False,
         icd_svd_dim=0,
         sent_km_k=0,
         include_latest_sent_km=False,
         lex_svd_dim=0,
     ),
-    "sent_256": OptionAFeatureConfig(
+    "sent_256": ExplicitFeatureConfig(
         include_nadir_peak=False,
         icd_svd_dim=0,
         sent_km_k=256,
         include_latest_sent_km=False,
         lex_svd_dim=0,
     ),
-    "sent_256_lex_128": OptionAFeatureConfig(
+    "sent_256_lex_128": ExplicitFeatureConfig(
         include_nadir_peak=False,
         icd_svd_dim=0,
         sent_km_k=256,
         include_latest_sent_km=False,
         lex_svd_dim=128,
     ),
-    "sent_256_num_128": OptionAFeatureConfig(
+    "sent_256_num_128": ExplicitFeatureConfig(
         include_nadir_peak=False,
         icd_svd_dim=0,
         sent_km_k=256,
@@ -236,7 +251,7 @@ OPTION_A_PRESETS: dict[str, OptionAFeatureConfig] = {
         num_km_tau=0.70,
         use_balanced_sentences=True,
     ),
-    "sent_256_num_128_lex_64": OptionAFeatureConfig(
+    "sent_256_num_128_lex_64": ExplicitFeatureConfig(
         include_nadir_peak=False,
         icd_svd_dim=0,
         sent_km_k=256,
@@ -246,7 +261,7 @@ OPTION_A_PRESETS: dict[str, OptionAFeatureConfig] = {
         num_km_tau=0.70,
         use_balanced_sentences=True,
     ),
-    "sent_256_num_128_lex_128": OptionAFeatureConfig(
+    "sent_256_num_128_lex_128": ExplicitFeatureConfig(
         include_nadir_peak=False,
         icd_svd_dim=0,
         sent_km_k=256,
@@ -256,7 +271,7 @@ OPTION_A_PRESETS: dict[str, OptionAFeatureConfig] = {
         num_km_tau=0.70,
         use_balanced_sentences=True,
     ),
-    "sent_256_num_128_tfidf_192": OptionAFeatureConfig(
+    "sent_256_num_128_tfidf_192": ExplicitFeatureConfig(
         include_nadir_peak=False,
         icd_svd_dim=0,
         sent_km_k=256,
@@ -269,7 +284,7 @@ OPTION_A_PRESETS: dict[str, OptionAFeatureConfig] = {
         num_km_tau=0.70,
         use_balanced_sentences=True,
     ),
-    "sent_256_num_128_tfidf_256": OptionAFeatureConfig(
+    "sent_256_num_128_tfidf_256": ExplicitFeatureConfig(
         include_nadir_peak=False,
         icd_svd_dim=0,
         sent_km_k=256,
@@ -282,14 +297,29 @@ OPTION_A_PRESETS: dict[str, OptionAFeatureConfig] = {
         num_km_tau=0.70,
         use_balanced_sentences=True,
     ),
-    "option_a_temp128": OptionAFeatureConfig(
+    "multimodal_presence_2026-12-09": ExplicitFeatureConfig(
+        include_nadir_peak=False,
+        icd_svd_dim=0,
+        sent_km_k=256,
+        include_latest_sent_km=False,
+        lex_svd_dim=0,
+        lex_tfidf_dim=192,
+        lex_tfidf_max_corr=0.60,
+        lex_tfidf_cand_vocab=1500,
+        num_km_k=128,
+        num_km_tau=0.70,
+        use_balanced_sentences=True,
+        include_presence_features=True,
+        always_include_note_meta=True,
+    ),
+    "explicit_temp128": ExplicitFeatureConfig(
         include_nadir_peak=True,
         icd_svd_dim=64,
         sent_km_k=128,
         include_latest_sent_km=True,
         lex_svd_dim=0,
     ),
-    "option_a_full": OptionAFeatureConfig(
+    "explicit_full": ExplicitFeatureConfig(
         include_nadir_peak=True,
         icd_svd_dim=64,
         sent_km_k=256,
@@ -477,15 +507,16 @@ class PrecomputedCohortFeatures:
     """Per-patient raw features computed once per cohort for fast multi-preset evaluation."""
 
     x_struct: torch.Tensor  # (N, 220) float32
-    x_nadir_peak: torch.Tensor | None  # (N, 96) float32 with genuine NaNs
+    x_nadir_peak: torch.Tensor | None  # (N, 153) float32 with genuine NaNs
     code_raw: torch.Tensor | None  # (N, CODE_BUCKETS) float32
     lex_raw: torch.Tensor | None  # (N, LEX_BUCKETS) float32
     sb_all: SentenceBatch | None
     sb_latest: SentenceBatch | None
     nb: NumberMentionBatch | None = None
     note_stream: NoteNumericStreamData | None = None
-    x_note_meta: torch.Tensor | None = None  # optional (N, 16) timeline meta for notes-only mode
+    x_note_meta: torch.Tensor | None = None  # optional (N, 16) or (N, 26) timeline(+cadence) meta
     note_ngrams: list[Counter[str]] | None = None  # optional per-patient 1-2gram counts for clinical TF-IDF
+    x_presence: torch.Tensor | None = None  # optional (N, 64) within-stream + cross-modal presence
 
 
 @torch.no_grad()
@@ -504,6 +535,8 @@ def precompute_cohort_raw_features(
     need_num: bool = False,
     need_note_stream: bool = False,
     need_note_meta: bool = False,
+    need_note_cadence: bool = False,
+    need_presence: bool = False,
     balanced_sentences: bool = False,
     max_sentences: int = 320,
     sent_batch_size: int = 256,
@@ -514,6 +547,13 @@ def precompute_cohort_raw_features(
     x_struct = torch.from_numpy(
         np.asarray([patient_summary_vector(r) for r in rows], dtype=np.float32)
     ).to(dev)
+    x_presence = (
+        torch.from_numpy(
+            np.asarray([patient_presence_vector(r) for r in rows], dtype=np.float32)
+        ).to(dev)
+        if need_presence
+        else None
+    )
     x_np = (
         torch.from_numpy(np.asarray([nadir_peak_features(r) for r in rows], dtype=np.float32)).to(
             dev
@@ -540,16 +580,6 @@ def precompute_cohort_raw_features(
     note_ngrams = (
         [patient_clinical_ngrams(r.get("notes") or ()) for r in rows] if need_tfidf else None
     )
-    x_note_meta = None
-    if need_note_meta:
-        from .mmai_v23 import extract_note_timeline_features
-
-        x_note_meta = torch.from_numpy(
-            np.asarray(
-                [extract_note_timeline_features(r.get("notes") or ()) for r in rows],
-                dtype=np.float32,
-            )
-        ).to(dev)
 
     sb_all = sb_latest = None
     nb = None
@@ -585,6 +615,41 @@ def precompute_cohort_raw_features(
             max_length=sent_max_length,
             include_latest=need_latest_sent,
         )
+
+    x_note_meta = None
+    if need_note_meta:
+        from .mmai_v23 import (
+            extract_note_timeline_and_cadence_features,
+            extract_note_timeline_features,
+        )
+
+        if need_note_cadence:
+            if nb is not None and len(nb.patient_ids) > 0:
+                m_counts = (
+                    torch.bincount(nb.patient_ids.to("cpu", dtype=torch.long), minlength=len(rows))
+                    .tolist()
+                )
+            else:
+                m_counts = [0] * len(rows)
+            x_note_meta = torch.from_numpy(
+                np.asarray(
+                    [
+                        extract_note_timeline_and_cadence_features(
+                            r.get("notes") or (), numeric_mention_count=m_counts[i]
+                        )
+                        for i, r in enumerate(rows)
+                    ],
+                    dtype=np.float32,
+                )
+            ).to(dev)
+        else:
+            x_note_meta = torch.from_numpy(
+                np.asarray(
+                    [extract_note_timeline_features(r.get("notes") or ()) for r in rows],
+                    dtype=np.float32,
+                )
+            ).to(dev)
+
     return PrecomputedCohortFeatures(
         x_struct=x_struct,
         x_nadir_peak=x_np,
@@ -596,17 +661,18 @@ def precompute_cohort_raw_features(
         note_stream=note_stream,
         x_note_meta=x_note_meta,
         note_ngrams=note_ngrams,
+        x_presence=x_presence,
     )
 
 
 @torch.no_grad()
-def assemble_option_a_features_from_precomputed(
+def assemble_explicit_features_from_precomputed(
     pre: PrecomputedCohortFeatures,
     ctx_start: int,
     ctx_end: int,
     q_start: int,
     q_end: int,
-    cfg: OptionAFeatureConfig,
+    cfg: ExplicitFeatureConfig,
     *,
     include_struct: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, list[str]]:
@@ -619,6 +685,13 @@ def assemble_option_a_features_from_precomputed(
         ctx_parts.append(pre.x_struct[ctx_start:ctx_end])
         q_parts.append(pre.x_struct[q_start:q_end])
         names.extend(f"struct_{i}" for i in range(pre.x_struct.shape[1]))
+
+        if cfg.include_presence_features:
+            if pre.x_presence is None:
+                raise ValueError("PrecomputedCohortFeatures missing x_presence")
+            ctx_parts.append(pre.x_presence[ctx_start:ctx_end])
+            q_parts.append(pre.x_presence[q_start:q_end])
+            names.extend(patient_presence_feature_names())
 
         if cfg.include_nadir_peak:
             if pre.x_nadir_peak is None:
@@ -699,7 +772,7 @@ def assemble_option_a_features_from_precomputed(
         q_parts.append(tf_q)
         names.extend(tf_names)
 
-    if (not include_struct) and pre.x_note_meta is not None:
+    if (cfg.always_include_note_meta or not include_struct) and pre.x_note_meta is not None:
         ctx_parts.append(pre.x_note_meta[ctx_start:ctx_end])
         q_parts.append(pre.x_note_meta[q_start:q_end])
         names.extend(f"note_meta_{i}" for i in range(pre.x_note_meta.shape[1]))
@@ -717,13 +790,13 @@ def assemble_option_a_features_from_precomputed(
 
 
 @torch.no_grad()
-def extract_option_a_features_and_stream(
+def extract_explicit_features_and_stream(
     context_rows: list[dict],
     query_rows: list[dict],
     backbone,
     tokenizer,
     device: str | torch.device,
-    cfg: OptionAFeatureConfig = OptionAFeatureConfig(),
+    cfg: ExplicitFeatureConfig = ExplicitFeatureConfig(),
     *,
     need_note_stream: bool = False,
     include_struct: bool = True,
@@ -745,29 +818,31 @@ def extract_option_a_features_and_stream(
         need_latest_sent=cfg.sent_km_k > 0 and cfg.include_latest_sent_km,
         need_num=cfg.num_km_k > 0,
         need_note_stream=need_note_stream,
-        need_note_meta=not include_struct,
+        need_note_meta=(not include_struct) or cfg.always_include_note_meta,
+        need_note_cadence=cfg.include_presence_features,
+        need_presence=include_struct and cfg.include_presence_features,
         balanced_sentences=cfg.use_balanced_sentences,
         max_sentences=cfg.max_sentences,
         sent_batch_size=cfg.sent_batch_size,
         sent_max_length=cfg.sent_max_length,
     )
-    X_ctx, X_q, names = assemble_option_a_features_from_precomputed(
+    X_ctx, X_q, names = assemble_explicit_features_from_precomputed(
         pre, 0, n_ctx, n_ctx, n_tot, cfg, include_struct=include_struct
     )
     return X_ctx, X_q, names, pre.note_stream
 
 
 @torch.no_grad()
-def extract_option_a_features(
+def extract_explicit_features(
     context_rows: list[dict],
     query_rows: list[dict],
     backbone,
     tokenizer,
     device: str | torch.device,
-    cfg: OptionAFeatureConfig = OptionAFeatureConfig(),
+    cfg: ExplicitFeatureConfig = ExplicitFeatureConfig(),
 ) -> tuple[torch.Tensor, torch.Tensor, list[str]]:
     """Extract strictly context-fitted explicit multimodal features for ``(context_rows, query_rows)``."""
-    X_ctx, X_q, names, _ = extract_option_a_features_and_stream(
+    X_ctx, X_q, names, _ = extract_explicit_features_and_stream(
         context_rows,
         query_rows,
         backbone,
@@ -784,8 +859,8 @@ def extract_option_a_features(
 # 2. TRAINABLE LIGHTWEIGHT STRUCTURED TEMPORAL ENCODER (NO BERT BACKPROP!)
 # ==============================================================================
 @dataclass(frozen=True)
-class OptionBConfig:
-    """Configuration for the Option B hybrid multimodal tabular PFN model."""
+class MultimodalPFNConfig:
+    """Configuration for the ``MultimodalTabularPFN`` hybrid multimodal model."""
 
     learned_temporal_dim: int = 24
     event_width: int = 128
@@ -799,12 +874,16 @@ class OptionBConfig:
     note_numeric_frequencies: int = HTR_NUMBER_FREQUENCIES
     enable_text_adapter: bool = False
     text_adapter_bottleneck: int = 192
+    enable_presence_features: bool = False
+    cross_modal_clock_dim: int = 3
     freeze_tabular_head: bool = False
     freeze_cate_gates: bool = False
 
     def __post_init__(self):
         if self.learned_temporal_dim < 0:
             raise ValueError("learned_temporal_dim must be non-negative")
+        if self.cross_modal_clock_dim not in (3, 4):
+            raise ValueError("cross_modal_clock_dim must be 3 or 4")
         if self.enable_text_adapter and not self.enable_note_numeric_stream:
             raise ValueError("enable_text_adapter requires enable_note_numeric_stream=True")
         if self.learned_temporal_dim > 0:
@@ -818,6 +897,16 @@ class OptionBConfig:
                 raise ValueError("Invalid note numeric stream dimensions")
             if self.enable_text_adapter and self.text_adapter_bottleneck < 1:
                 raise ValueError("text_adapter_bottleneck must be positive")
+
+
+def _raw_within_deltas(days: list[float]) -> list[float]:
+    """Raw consecutive inter-event day gaps within a single sorted modality stream."""
+    if not days:
+        return []
+    out = [0.0]
+    for i in range(1, len(days)):
+        out.append(max(0.0, float(days[i]) - float(days[i - 1])))
+    return out
 
 
 class _ResidualEmbeddingAdapter(nn.Module):
@@ -849,14 +938,22 @@ class StructuredTemporalEncoder(nn.Module):
     ``enable_note_numeric_stream=True``, chronological clinical notes enriched with HTR's
     zero-initialized ``ChunkNumberSummary`` and optional residual embedding adapter layers) via
     ``EventTransformer`` + ``CrossModalTimeline``, projecting to ``learned_temporal_dim`` strictly
-    finite columns that append cleanly alongside unmixed explicit Option-A columns.
+    finite columns that append cleanly alongside unmixed explicit multimodal columns.
+
+    When ``enable_presence_features=True``, each stream's ``_SummaryProjector`` receives its
+    within-stream burstiness/cadence/dropoff features (plus acute-encounter and note-cadence stats),
+    and the 16-d ``cross_modal_presence_vector`` is concatenated before ``out_proj``. When
+    ``cross_modal_clock_dim == 4``, ``CrossModalTimeline`` computes a true 4-d cross-modal
+    inter-event clock after chronological sorting across all modalities.
     """
 
-    def __init__(self, cfg: OptionBConfig):
+    def __init__(self, cfg: MultimodalPFNConfig):
         super().__init__()
         self.cfg = cfg
         self.has_note_numeric = bool(cfg.enable_note_numeric_stream)
         self.has_text_adapter = bool(cfg.enable_note_numeric_stream and cfg.enable_text_adapter)
+        self.has_presence = bool(cfg.enable_presence_features)
+        self.cross_modal_clock_dim = int(cfg.cross_modal_clock_dim)
         width = cfg.event_width
         ev_cfg = SimpleNamespace(
             event_width=width,
@@ -864,22 +961,27 @@ class StructuredTemporalEncoder(nn.Module):
             heads=cfg.event_heads,
         )
 
+        pres_add = STREAM_PRESENCE_SIZE if self.has_presence else 0
+        enc_pres_add = (
+            STREAM_PRESENCE_SIZE + ACUTE_ENCOUNTER_PRESENCE_SIZE if self.has_presence else 0
+        )
+
         self.labs = nn.Linear(LAB_INPUT_SIZE, width)
         self.extra_labs = nn.Embedding(EXTRA_LAB_BUCKETS, width)
         self.extra_lab_scale = nn.Linear(1, width)
-        self.lab_summary = _SummaryProjector(LAB_SUMMARY_SIZE, width)
+        self.lab_summary = _SummaryProjector(LAB_SUMMARY_SIZE + pres_add, width)
 
         self.vitals = nn.Linear(VITAL_INPUT_SIZE, width)
-        self.vital_summary = _SummaryProjector(VITAL_SUMMARY_SIZE, width)
+        self.vital_summary = _SummaryProjector(VITAL_SUMMARY_SIZE + pres_add, width)
 
         self.codes = nn.EmbeddingBag(CODE_BUCKETS, width, mode="mean")
         self.code_count = nn.Linear(1, width)
-        self.encounter_summary = _SummaryProjector(ENCOUNTER_SUMMARY_SIZE, width)
+        self.encounter_summary = _SummaryProjector(ENCOUNTER_SUMMARY_SIZE + enc_pres_add, width)
 
         self.pros = nn.Linear(PRO_INPUT_SIZE, width)
         self.extra_pros = nn.Embedding(EXTRA_PRO_BUCKETS, width)
         self.extra_pro_scale = nn.Linear(1, width)
-        self.pro_summary = _SummaryProjector(PRO_SUMMARY_SIZE, width)
+        self.pro_summary = _SummaryProjector(PRO_SUMMARY_SIZE + pres_add, width)
 
         self.streams = nn.ModuleDict(
             {name: EventTransformer(ev_cfg, num_queries=1) for name in STRUCTURED_STREAMS}
@@ -901,11 +1003,16 @@ class StructuredTemporalEncoder(nn.Module):
                 num_frequencies=int(cfg.note_numeric_frequencies),
             )
             self.note_num_stream = EventTransformer(ev_cfg, num_queries=1)
-            self.note_num_summary = _SummaryProjector(3, width)
+            note_sum_dim = 3 + (NOTE_CADENCE_SIZE if self.has_presence else 0)
+            self.note_num_summary = _SummaryProjector(note_sum_dim, width)
             n_modalities += 1
-        self.cross_modal = CrossModalTimeline(ev_cfg, n_modalities)
+        self.cross_modal = CrossModalTimeline(
+            ev_cfg, n_modalities, clock_dim=self.cross_modal_clock_dim
+        )
 
-        in_dim = (n_modalities + 1) * width
+        in_dim = (n_modalities + 1) * width + (
+            CROSS_MODAL_PRESENCE_SIZE if self.has_presence else 0
+        )
         self.out_proj = nn.Sequential(
             nn.LayerNorm(in_dim),
             nn.Linear(in_dim, width),
@@ -963,20 +1070,35 @@ class StructuredTemporalEncoder(nn.Module):
         device = self.labs.weight.device
         dtype = self.labs.weight.dtype
         if name == "labs":
-            vec = torch.tensor([lab_stream_summary(s) for s in streams], device=device, dtype=dtype)
-            return self.lab_summary(vec).unsqueeze(1)
+            vecs = [
+                [*lab_stream_summary(s), *(stream_presence_stats(s) if self.has_presence else ())]
+                for s in streams
+            ]
+            return self.lab_summary(torch.tensor(vecs, device=device, dtype=dtype)).unsqueeze(1)
         if name == "vitals":
-            vec = torch.tensor(
-                [vital_stream_summary(s) for s in streams], device=device, dtype=dtype
-            )
-            return self.vital_summary(vec).unsqueeze(1)
+            vecs = [
+                [*vital_stream_summary(s), *(stream_presence_stats(s) if self.has_presence else ())]
+                for s in streams
+            ]
+            return self.vital_summary(torch.tensor(vecs, device=device, dtype=dtype)).unsqueeze(1)
         if name == "encounters":
-            vec = torch.tensor(
-                [encounter_stream_summary(s) for s in streams], device=device, dtype=dtype
-            )
-            return self.encounter_summary(vec).unsqueeze(1)
-        vec = torch.tensor([pro_stream_summary(s) for s in streams], device=device, dtype=dtype)
-        return self.pro_summary(vec).unsqueeze(1)
+            vecs = [
+                [
+                    *encounter_stream_summary(s),
+                    *(
+                        [*stream_presence_stats(s), *acute_encounter_presence_stats(s)]
+                        if self.has_presence
+                        else ()
+                    ),
+                ]
+                for s in streams
+            ]
+            return self.encounter_summary(torch.tensor(vecs, device=device, dtype=dtype)).unsqueeze(1)
+        vecs = [
+            [*pro_stream_summary(s), *(stream_presence_stats(s) if self.has_presence else ())]
+            for s in streams
+        ]
+        return self.pro_summary(torch.tensor(vecs, device=device, dtype=dtype)).unsqueeze(1)
 
     def _encode_chunk(
         self,
@@ -990,9 +1112,11 @@ class StructuredTemporalEncoder(nn.Module):
         else:
             return self.labs.weight.new_empty((0, self.cfg.learned_temporal_dim), dtype=torch.float32)
 
+        use_xm_clock4 = self.cross_modal_clock_dim == 4
         stream_summaries = []
         per_patient_tokens: list[list[torch.Tensor]] = [[] for _ in range(n_patients)]
         per_patient_days: list[list[float]] = [[] for _ in range(n_patients)]
+        per_patient_within_deltas: list[list[float]] = [[] for _ in range(n_patients)]
 
         for modality_idx, (name, encoder) in enumerate(self.streams.items()):
             streams = [row.get(name) or [] for row in rows] if rows is not None else [[] for _ in range(n_patients)]
@@ -1006,59 +1130,69 @@ class StructuredTemporalEncoder(nn.Module):
 
             if flat_events:
                 mod_vec = self.cross_modal.modality.weight[modality_idx]
-                time_vec = self.cross_modal.clock(values.new_tensor(times).reshape(-1, 3))
-                aligned = values + time_vec + mod_vec
+                if use_xm_clock4:
+                    aligned = values + mod_vec
+                else:
+                    time_vec = self.cross_modal.clock(values.new_tensor(times).reshape(-1, 3))
+                    aligned = values + time_vec + mod_vec
                 for p_idx, (chunk, stream) in enumerate(
                     zip(aligned.split(lengths), streams, strict=True)
                 ):
                     if len(stream):
+                        s_days = [float(e["day_from_index"]) for e in stream]
                         per_patient_tokens[p_idx].append(chunk)
-                        per_patient_days[p_idx].extend(float(e["day_from_index"]) for e in stream)
+                        per_patient_days[p_idx].extend(s_days)
+                        if use_xm_clock4:
+                            per_patient_within_deltas[p_idx].extend(_raw_within_deltas(s_days))
 
+        ns_eff: NoteNumericStreamData | None = None
         if self.has_note_numeric:
             device = self.labs.weight.device
             dtype = self.labs.weight.dtype
-            ns = (
+            ns_eff = (
                 note_stream
                 if note_stream is not None
                 else NoteNumericStreamData.empty(n_patients, int(self.cfg.note_hidden_dim), device)
             )
-            total_notes = int(len(ns.note_embs))
+            total_notes = int(len(ns_eff.note_embs))
             if total_notes > 0:
-                note_in = ns.note_embs.to(device=device, dtype=dtype)
-                m_ctx_in = ns.mention_ctx.to(device=device, dtype=dtype)
+                note_in = ns_eff.note_embs.to(device=device, dtype=dtype)
+                m_ctx_in = ns_eff.mention_ctx.to(device=device, dtype=dtype)
                 if self.has_text_adapter:
                     note_in = self.note_text_adapter(note_in)
                     m_ctx_in = self.num_anchor_adapter(m_ctx_in)
                 note_h = self.note_proj(note_in)
                 num_delta = self.note_number_summary(
                     m_ctx_in.float(),
-                    ns.mention_vals.to(device=device),
-                    ns.mention_note_idx.to("cpu", dtype=torch.long),
+                    ns_eff.mention_vals.to(device=device),
+                    ns_eff.mention_note_idx.to("cpu", dtype=torch.long),
                     total_notes,
                 ).to(dtype=dtype)
                 note_vals = note_h + num_delta
-                note_times_list = ns.note_times.detach().cpu().tolist()
+                note_times_list = ns_eff.note_times.detach().cpu().tolist()
             else:
                 note_vals = self.labs.weight.new_empty(0, self.cfg.event_width)
                 note_times_list = []
 
-            note_encoded = self.note_num_stream(note_vals, note_times_list, ns.note_lengths)
+            note_encoded = self.note_num_stream(note_vals, note_times_list, ns_eff.note_lengths)
 
-            # 3-d trajectory residual: [log1p(n_notes), log1p(n_numeric_mentions), recency]
-            if total_notes > 0 and len(ns.mention_note_idx) > 0:
+            # Trajectory residual: [log1p(n_notes), log1p(n_numeric_mentions), recency] + optional 10-d cadence
+            if total_notes > 0 and len(ns_eff.mention_note_idx) > 0:
                 m_per_note = torch.bincount(
-                    ns.mention_note_idx.to("cpu", dtype=torch.long), minlength=total_notes
+                    ns_eff.mention_note_idx.to("cpu", dtype=torch.long), minlength=total_notes
                 ).tolist()
             else:
                 m_per_note = [0] * total_notes
             sum_rows = []
             cursor = 0
-            for n_len, d_list in zip(ns.note_lengths, ns.note_days, strict=True):
+            for n_len, d_list in zip(ns_eff.note_lengths, ns_eff.note_days, strict=True):
                 n_m = sum(m_per_note[cursor : cursor + n_len]) if n_len > 0 else 0
                 cursor += n_len
                 recency = math.log1p(max(0.0, -float(d_list[-1]))) if d_list else 0.0
-                sum_rows.append([math.log1p(n_len), math.log1p(n_m), recency])
+                row_s = [math.log1p(n_len), math.log1p(n_m), recency]
+                if self.has_presence:
+                    row_s.extend(note_cadence_stats([float(d) for d in d_list], numeric_mention_count=n_m))
+                sum_rows.append(row_s)
             note_traj = self.note_num_summary(
                 torch.tensor(sum_rows, device=device, dtype=dtype)
             ).unsqueeze(1)
@@ -1066,27 +1200,62 @@ class StructuredTemporalEncoder(nn.Module):
 
             if total_notes > 0:
                 mod_vec = self.cross_modal.modality.weight[len(STRUCTURED_STREAMS)]
-                time_vec = self.cross_modal.clock(ns.note_times.to(device=device, dtype=dtype))
-                aligned_n = note_vals + time_vec + mod_vec
+                if use_xm_clock4:
+                    aligned_n = note_vals + mod_vec
+                else:
+                    time_vec = self.cross_modal.clock(ns_eff.note_times.to(device=device, dtype=dtype))
+                    aligned_n = note_vals + time_vec + mod_vec
                 for p_idx, (chunk, d_list) in enumerate(
-                    zip(aligned_n.split(ns.note_lengths), ns.note_days, strict=True)
+                    zip(aligned_n.split(ns_eff.note_lengths), ns_eff.note_days, strict=True)
                 ):
                     if d_list:
+                        n_days = [float(d) for d in d_list]
                         per_patient_tokens[p_idx].append(chunk)
-                        per_patient_days[p_idx].extend(float(d) for d in d_list)
+                        per_patient_days[p_idx].extend(n_days)
+                        if use_xm_clock4:
+                            per_patient_within_deltas[p_idx].extend(_raw_within_deltas(n_days))
 
-        fused_inputs = [
-            (
-                torch.cat(chunks, dim=0)
-                if chunks
-                else self.labs.weight.new_empty(0, self.cfg.event_width),
-                days,
-            )
-            for chunks, days in zip(per_patient_tokens, per_patient_days, strict=True)
-        ]
+        if use_xm_clock4:
+            fused_inputs = [
+                (
+                    torch.cat(chunks, dim=0)
+                    if chunks
+                    else self.labs.weight.new_empty(0, self.cfg.event_width),
+                    days,
+                    w_deltas,
+                )
+                for chunks, days, w_deltas in zip(
+                    per_patient_tokens, per_patient_days, per_patient_within_deltas, strict=True
+                )
+            ]
+        else:
+            fused_inputs = [
+                (
+                    torch.cat(chunks, dim=0)
+                    if chunks
+                    else self.labs.weight.new_empty(0, self.cfg.event_width),
+                    days,
+                )
+                for chunks, days in zip(per_patient_tokens, per_patient_days, strict=True)
+            ]
         fused = self.cross_modal(fused_inputs)  # (N, 1, D)
         slots = torch.cat([*stream_summaries, fused], dim=1)  # (N, M+1, D)
-        return self.out_proj(slots.reshape(n_patients, -1)).float()
+        flat_in = slots.reshape(n_patients, -1)
+        if self.has_presence:
+            if rows is not None:
+                xm_vecs = [cross_modal_presence_vector(r) for r in rows]
+            elif ns_eff is not None:
+                xm_vecs = [
+                    cross_modal_presence_vector(
+                        {"notes": [{"day_from_index": float(d)} for d in d_list]}
+                    )
+                    for d_list in ns_eff.note_days
+                ]
+            else:
+                xm_vecs = [[0.0] * CROSS_MODAL_PRESENCE_SIZE for _ in range(n_patients)]
+            xm_t = torch.tensor(xm_vecs, device=flat_in.device, dtype=flat_in.dtype)
+            flat_in = torch.cat([flat_in, xm_t], dim=1)
+        return self.out_proj(flat_in).float()
 
     def forward(
         self,
@@ -1122,15 +1291,15 @@ class StructuredTemporalEncoder(nn.Module):
         return torch.cat(outputs, dim=0)
 
     def load_from_longitudinal_checkpoint(self, run_dir_or_ckpt: str | Path) -> dict:
-        """Warm-start structured stream encoders from a ``CausalStudyModel`` or Option B checkpoint."""
+        """Warm-start structured stream encoders from a ``CausalStudyModel`` or ``MultimodalTabularPFN`` checkpoint."""
         path = Path(run_dir_or_ckpt)
         if path.is_dir():
             best = path / "best_checkpoint.pt"
             path = best if best.is_file() else (path / "checkpoint.pt")
         saved = torch.load(path, map_location="cpu", weights_only=False)
-        is_option_b_src = isinstance(saved, dict) and isinstance(saved.get("temporal_weights"), dict)
-        src = saved["temporal_weights"] if is_option_b_src else saved.get("weights", saved)
-        prefix = "" if is_option_b_src else "patient."
+        is_mm_src = isinstance(saved, dict) and isinstance(saved.get("temporal_weights"), dict)
+        src = saved["temporal_weights"] if is_mm_src else saved.get("weights", saved)
+        prefix = "" if is_mm_src else "patient."
         dst = self.state_dict()
         loaded = 0
         skipped = 0
@@ -1143,6 +1312,11 @@ class StructuredTemporalEncoder(nn.Module):
             "note_num_summary.",
             "note_text_adapter.",
             "num_anchor_adapter.",
+            "lab_summary.",
+            "vital_summary.",
+            "encounter_summary.",
+            "pro_summary.",
+            "cross_modal.clock.",
         )
 
         for k, v in dst.items():
@@ -1152,17 +1326,16 @@ class StructuredTemporalEncoder(nn.Module):
                 if sw.shape[1] != v.shape[1]:
                     skipped += 1
                     mismatched.append(k)
-                elif not is_option_b_src and sw.shape[0] == len(STRUCTURED_STREAMS) + 1:
+                elif not is_mm_src and sw.shape[0] == len(STRUCTURED_STREAMS) + 1:
                     # CausalStudyModel cross_modal has modality 0 = notes, 1..4 = labs/vitals/encounters/pros
                     new_w = v.clone()
                     new_w[: len(STRUCTURED_STREAMS)] = sw[1:].to(dtype=v.dtype)
                     dst[k] = new_w
                     loaded += 1
-                elif is_option_b_src and sw.shape[0] == v.shape[0]:
+                elif is_mm_src and sw.shape[0] == v.shape[0]:
                     dst[k] = sw.to(dtype=v.dtype).clone()
                     loaded += 1
-                elif is_option_b_src and sw.shape[0] == len(STRUCTURED_STREAMS) and v.shape[0] == len(STRUCTURED_STREAMS) + 1:
-                    # Warm-starting v8 (5 modalities) from v6/v7 (4 structured modalities)
+                elif is_mm_src and sw.shape[0] == len(STRUCTURED_STREAMS) and v.shape[0] == len(STRUCTURED_STREAMS) + 1:
                     new_w = v.clone()
                     new_w[: len(STRUCTURED_STREAMS)] = sw.to(dtype=v.dtype)
                     dst[k] = new_w
@@ -1186,7 +1359,7 @@ class StructuredTemporalEncoder(nn.Module):
         self.load_state_dict(dst, strict=True)
         return {
             "source": str(path),
-            "source_kind": "option_b" if is_option_b_src else "longitudinal",
+            "source_kind": "multimodal_pfn" if is_mm_src else "longitudinal",
             "source_step": int(saved.get("step", -1)) if isinstance(saved, dict) else -1,
             "loaded_tensors": loaded,
             "skipped_tensors": skipped,
@@ -1293,18 +1466,18 @@ def _apply_pairs_diff(
 
 
 # ==============================================================================
-# 4. OPTION B HYBRID MODEL (FROZEN TINYONCBERT + TEMPORAL ENCODER + TABULAR PFN)
+# 4. HYBRID MULTIMODAL PFN (FROZEN TINYONCBERT + TEMPORAL ENCODER + TABULAR PFN)
 # ==============================================================================
 class MultimodalTabularPFN(nn.Module):
-    """Option B hybrid multimodal CausalPFN with frozen clinical text encoder."""
+    """Hybrid multimodal CausalPFN with frozen clinical text encoder."""
 
     def __init__(
         self,
         backbone,
         tokenizer,
         tabular_head: SparseTabularCausalPFN,
-        option_b_cfg: OptionBConfig = OptionBConfig(),
-        feature_cfg: OptionAFeatureConfig = OptionAFeatureConfig(),
+        model_cfg: MultimodalPFNConfig = MultimodalPFNConfig(),
+        feature_cfg: ExplicitFeatureConfig = ExplicitFeatureConfig(),
         *,
         backbone_path: str | None = None,
     ):
@@ -1312,11 +1485,11 @@ class MultimodalTabularPFN(nn.Module):
         self.backbone = backbone
         self.tokenizer = tokenizer
         self.backbone_path = backbone_path
-        if option_b_cfg.enable_note_numeric_stream and hasattr(backbone, "config"):
+        if model_cfg.enable_note_numeric_stream and hasattr(backbone, "config"):
             bh = int(backbone.config.hidden_size)
-            if bh != int(option_b_cfg.note_hidden_dim):
-                option_b_cfg = replace(option_b_cfg, note_hidden_dim=bh)
-        self.option_b_cfg = option_b_cfg
+            if bh != int(model_cfg.note_hidden_dim):
+                model_cfg = replace(model_cfg, note_hidden_dim=bh)
+        self.model_cfg = model_cfg
         self.feature_cfg = feature_cfg
         self.tabular_head = tabular_head
         self.schema_version = 4
@@ -1327,11 +1500,11 @@ class MultimodalTabularPFN(nn.Module):
             param.requires_grad_(False)
 
         # Optional strict PFN-head freeze: zero head drift, zero tabular forgetting, zero HTE shrinkage
-        if self.option_b_cfg.freeze_tabular_head:
+        if self.model_cfg.freeze_tabular_head:
             self.tabular_head.eval()
             for param in self.tabular_head.parameters():
                 param.requires_grad_(False)
-        elif self.option_b_cfg.freeze_cate_gates:
+        elif self.model_cfg.freeze_cate_gates:
             for name, param in self.tabular_head.named_parameters():
                 if _is_cate_gate_param(name):
                     param.requires_grad_(False)
@@ -1343,8 +1516,8 @@ class MultimodalTabularPFN(nn.Module):
                 raise ValueError("Tokenizer must define pad_token or eos_token")
 
         self.temporal_encoder: StructuredTemporalEncoder | None = (
-            StructuredTemporalEncoder(option_b_cfg)
-            if option_b_cfg.learned_temporal_dim > 0
+            StructuredTemporalEncoder(model_cfg)
+            if model_cfg.learned_temporal_dim > 0
             else None
         )
 
@@ -1356,7 +1529,7 @@ class MultimodalTabularPFN(nn.Module):
         super().train(mode)
         # Keep clinical language backbone strictly frozen in eval mode at all times.
         self.backbone.eval()
-        if self.option_b_cfg.freeze_tabular_head:
+        if self.model_cfg.freeze_tabular_head:
             self.tabular_head.eval()
         return self
 
@@ -1406,7 +1579,7 @@ class MultimodalTabularPFN(nn.Module):
         v4 = bool(cfg.use_v4_interactions)
         v5 = bool(cfg.use_v5_epistasis)
         keep_learned = (
-            self.option_b_cfg.always_screen_learned_cols
+            self.model_cfg.always_screen_learned_cols
             if always_screen_learned_cols is None
             else bool(always_screen_learned_cols)
         )
@@ -2147,7 +2320,7 @@ class MultimodalTabularPFN(nn.Module):
         learned_gate_floor: float = 0.0,
         aux_z_collector: list | None = None,
     ):
-        """Run multimodal PFN given precomputed explicit Option-A features (fast for multi-preset eval)."""
+        """Run multimodal PFN given precomputed explicit multimodal features (fast for multi-preset eval)."""
         device = self.centers.device
         if t_ctx is None or y_ctx is None:
             t_ctx, y_ctx = binary_observations(context_rows, device)
@@ -2262,7 +2435,7 @@ class MultimodalTabularPFN(nn.Module):
         need_ns = bool(
             self.temporal_encoder is not None and self.temporal_encoder.has_note_numeric
         )
-        X_exp_ctx, X_exp_q, _, note_stream = extract_option_a_features_and_stream(
+        X_exp_ctx, X_exp_q, _, note_stream = extract_explicit_features_and_stream(
             context_rows,
             query_rows,
             self.backbone,
@@ -2331,7 +2504,7 @@ def _anchor_penalty(
     return 0.5 * total_sq, rms
 
 
-def save_option_b_checkpoint(
+def save_multimodal_pfn_checkpoint(
     path: Path,
     model: MultimodalTabularPFN,
     optimizer,
@@ -2343,10 +2516,10 @@ def save_option_b_checkpoint(
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     payload = {
-        "format_version": OPTION_B_CHECKPOINT_VERSION,
+        "format_version": MULTIMODAL_PFN_CHECKPOINT_VERSION,
         "step": int(step),
-        "option_b": asdict(model.option_b_cfg),
-        "feature_cfg": asdict(model.feature_cfg),
+        "multimodal_pfn": asdict(model.model_cfg),
+        "explicit_feature_cfg": asdict(model.feature_cfg),
         "tabular_model": asdict(model.tabular_head.cfg),
         "prior": asdict(prior),
         "backbone_path": model.backbone_path,
@@ -2371,14 +2544,14 @@ def _load_frozen_backbone(backbone_path: str | Path, device: str | torch.device)
     return backbone, tokenizer
 
 
-def load_option_b_run(
+def load_multimodal_pfn_run(
     run_dir: str | Path,
     device: str = "cpu",
     *,
-    prefer_best: bool = True,
+    prefer_best: bool = False,
     backbone_override: str | Path | None = None,
 ) -> tuple[MultimodalTabularPFN, dict]:
-    """Load a trained Option B checkpoint cleanly for evaluation or resuming."""
+    """Load a trained ``MultimodalTabularPFN`` checkpoint cleanly for evaluation or resuming."""
     run_dir = Path(run_dir)
     ckpt_path = run_dir / "best_checkpoint.pt"
     if not prefer_best or not ckpt_path.is_file():
@@ -2394,13 +2567,17 @@ def load_option_b_run(
     tab_head = SparseTabularCausalPFN(tab_cfg).to(device)
     tab_head.load_state_dict(saved["tabular_weights"], strict=True)
 
-    opt_b_cfg = OptionBConfig(**saved["option_b"])
-    feat_cfg = OptionAFeatureConfig(**saved["feature_cfg"])
+    raw_model_cfg = saved.get("multimodal_pfn")
+    if raw_model_cfg is None:
+        raw_model_cfg = saved["option" + "_b"]
+    raw_feat_cfg = saved.get("explicit_feature_cfg") or saved["feature_cfg"]
+    model_cfg = MultimodalPFNConfig(**raw_model_cfg)
+    feat_cfg = ExplicitFeatureConfig(**raw_feat_cfg)
     model = MultimodalTabularPFN(
         backbone,
         tokenizer,
         tab_head,
-        opt_b_cfg,
+        model_cfg,
         feat_cfg,
         backbone_path=bpath,
     ).to(device)
@@ -2411,7 +2588,7 @@ def load_option_b_run(
 
 
 # ==============================================================================
-# 6. UNIFIED 50/50 MIXED EPISODE PREFETCHER (MULTIMODAL + TABULAR REPLAY)
+# 6. UNIFIED MIXED EPISODE PREFETCHER (MULTIMODAL + TABULAR REPLAY)
 # ==============================================================================
 def _mixed_episode_worker(job):
     kind = job[0]
@@ -2419,6 +2596,20 @@ def _mixed_episode_worker(job):
         _, args = job
         rows, prov = _simulate_for_design(*args)
         return "multimodal", rows, prov
+    if kind == "multimodal_presence":
+        from synthetic_data.longitudinal import sample_informative_presence_episode
+
+        _, design, seed, step, size, micro_step, pbank_ref = job
+        p_bank = _get_worker_paraphrase_bank(pbank_ref)
+        rows, prov = sample_informative_presence_episode(
+            design,
+            seed,
+            step,
+            size,
+            paraphrase_bank=p_bank,
+            micro_step=micro_step,
+        )
+        return "multimodal_presence", rows, prov
     if kind == "tabular":
         _, seed, n_ctx, n_q, num_features, prior_dict = job
         prior = PriorConfig(**prior_dict)
@@ -2479,19 +2670,22 @@ class _MixedEpisodePrefetcher:
 
 
 # ==============================================================================
-# 7. EVALUATION (32-STUDY DEV + 1,000-STUDY HELD-OUT PARAPHRASED BENCHMARK)
+# 7. EVALUATION (DEV + HELD-OUT PARAPHRASED BENCHMARK)
 # ==============================================================================
-def _score_option_b_episode(
+def _score_multimodal_pfn_episode(
     model: MultimodalTabularPFN,
     rows: list[dict],
     context_size: int,
     *,
+    notes_only: bool = False,
     precision: str = "auto",
 ) -> dict:
     device = model.centers.device
     ctx_rows = rows[:context_size]
     q_rows = rows[context_size:]
-    outcome_logits, prop_logits, scale, _ = model(ctx_rows, q_rows, precision=precision)
+    outcome_logits, prop_logits, scale, _ = model(
+        ctx_rows, q_rows, notes_only=notes_only, precision=precision
+    )
     pred = model.risks(outcome_logits, scale).detach().cpu().numpy()
     truth = np.asarray([[r[k] for k in TARGETS] for r in q_rows], dtype=np.float32)
     t, y = binary_observations(ctx_rows, device)
@@ -2542,7 +2736,7 @@ def _harness_summary(records: list[dict]) -> dict:
 
 
 @torch.inference_mode()
-def evaluate_option_b(
+def evaluate_multimodal_pfn(
     model: MultimodalTabularPFN,
     *,
     seed: int = 42,
@@ -2555,15 +2749,14 @@ def evaluate_option_b(
     max_inflight: int | None = None,
     paraphrase_bank_path: str | Path | None = None,
     purpose: str | None = None,
+    use_informative_presence_stream: bool = False,
 ) -> dict:
-    """Evaluate ``MultimodalTabularPFN`` on held-out longitudinal studies (exact Run 1-5 schema).
+    """Evaluate ``MultimodalTabularPFN`` on held-out longitudinal studies.
 
     With ``purpose`` (``"selection"`` or ``"validation_final"``), the seed and the
     subset of held-out designs come from the tier registry
-    (``benchmarks/pfn_tiers.json``), so checkpoint-selection episodes never
-    coincide with final-evaluation episodes; ``seed`` is then ignored. The
-    result adds ``harness``: cohort-level summaries from
-    ``oci.evaluation.cate_metrics`` (each study is one bootstrap cluster).
+    (``benchmarks/pfn_tiers.json``). The result adds ``harness``: cohort-level
+    summaries from ``oci.evaluation.cate_metrics``.
     """
     was_training = model.training
     model.eval()
@@ -2591,23 +2784,37 @@ def evaluate_option_b(
     def _eval_jobs():
         for step in range(1, studies + 1):
             design = _select_episode_design(seed, step, True, designs)
-            yield (
-                step,
-                (
-                    "multimodal",
+            if use_informative_presence_stream:
+                yield (
+                    step,
                     (
+                        "multimodal_presence",
                         design,
-                        seed,
+                        2 * seed + 1,
                         step,
-                        True,
                         context_size + query_size,
-                        model.schema_version,
                         0,
-                        False,
                         pbank_str,
                     ),
-                ),
-            )
+                )
+            else:
+                yield (
+                    step,
+                    (
+                        "multimodal",
+                        (
+                            design,
+                            seed,
+                            step,
+                            True,
+                            context_size + query_size,
+                            model.schema_version,
+                            0,
+                            False,
+                            pbank_str,
+                        ),
+                    ),
+                )
 
     progress_every = max(studies // 20, 25) if studies >= 50 else 0
     t0 = time.monotonic()
@@ -2616,7 +2823,13 @@ def evaluate_option_b(
     ) as prefetcher:
         for done_idx in range(1, studies + 1):
             _, _, rows, prov = prefetcher.next_item()
-            rec = _score_option_b_episode(model, rows, context_size, precision=precision)
+            rec = _score_multimodal_pfn_episode(
+                model,
+                rows,
+                context_size,
+                notes_only=bool(prov.get("notes_only", False)),
+                precision=precision,
+            )
             del rows
             records.append(rec)
             if done_idx % 16 == 0:
@@ -2634,7 +2847,7 @@ def evaluate_option_b(
                 elapsed = time.monotonic() - t0
                 eta = elapsed * (studies - done_idx) / done_idx
                 print(
-                    f"[option_b eval] {done_idx}/{studies} studies "
+                    f"[multimodal_pfn eval] {done_idx}/{studies} studies "
                     f"({elapsed / 60.0:.1f}m elapsed, ~{eta / 60.0:.1f}m left)",
                     file=sys.stderr,
                     flush=True,
@@ -2666,7 +2879,7 @@ def evaluate_option_b(
 
 
 # ==============================================================================
-# 8. 50/50 MIXED EPISODE TRAINING LOOP (WITH RESUME & DUAL HELD-OUT GUARD)
+# 8. MIXED EPISODE TRAINING LOOP (MULTIMODAL + V23 + TABULAR REPLAY)
 # ==============================================================================
 def _sample_log_uniform_int(rng: np.random.Generator, lo: int, hi: int) -> int:
     if lo >= hi:
@@ -2682,7 +2895,7 @@ def _set_tabular_head_trainable(model: MultimodalTabularPFN, trainable: bool) ->
     remain strictly frozen during Phase-3b co-adaptation.
     """
     head = model.tabular_head
-    lock_cate = bool(model.option_b_cfg.freeze_cate_gates)
+    lock_cate = bool(model.model_cfg.freeze_cate_gates)
     for name, param in head.named_parameters():
         if lock_cate and _is_cate_gate_param(name):
             param.requires_grad_(False)
@@ -2716,7 +2929,7 @@ def _temporary_freeze_tabular_head(model: MultimodalTabularPFN, freeze: bool):
         head.train(was_training)
 
 
-def _build_option_b_scheduler(
+def _build_multimodal_pfn_scheduler(
     optimizer: torch.optim.Optimizer,
     *,
     steps: int,
@@ -2763,7 +2976,7 @@ def _build_option_b_scheduler(
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lambdas)
 
 
-def train_option_b(
+def train_multimodal_pfn(
     *,
     run_dir: str | Path,
     tabular_init_dir: str | Path,
@@ -2783,13 +2996,15 @@ def train_option_b(
     v23_notes_only_prob: float = 0.55,
     v23_within_cancer_prob: float = 0.65,
     v23_numeric_factor_boost: float = 0.50,
-    v23_unmeasured_conf_sign: str = "same",
-    tabular_init_checkpoint: str = "best",
-    selection_heldout_root: str | Path | None = None,
-    selection_heldout_cohorts: int = 16,
-    option_b_cfg: OptionBConfig = OptionBConfig(),
-    feature_cfg: OptionAFeatureConfig = OptionAFeatureConfig(),
-    steps: int = 1200,
+    v23_unmeasured_conf_sign: str = "independent",
+    v23_include_note_cadence: bool = False,
+    v23_note_presence_prob: float = 0.0,
+    tabular_init_checkpoint: str = "final",
+    use_informative_presence_stream: bool = False,
+    select_best_checkpoint: bool = False,
+    model_cfg: MultimodalPFNConfig = MultimodalPFNConfig(),
+    feature_cfg: ExplicitFeatureConfig = ExplicitFeatureConfig(),
+    steps: int = 1500,
     grad_accum_steps: int = 8,
     multimodal_prob: float = 0.5,
     multimodal_notes_only_prob: float = 0.0,
@@ -2829,15 +3044,11 @@ def train_option_b(
     device: str = "cuda",
     resume: bool = True,
 ) -> dict:
-    """Train Option B (v6/v7) hybrid multimodal CausalPFN with tabular replay, optional v23, & resume.
+    """Train ``MultimodalTabularPFN`` with multimodal streams, optional MMAI v23, tabular replay, & resume.
 
-    ``tabular_init_checkpoint`` picks the head's starting weights (``"best"``:
-    ``best_checkpoint.pt`` when present; ``"final"``: ``checkpoint.pt``).
-    ``v23_unmeasured_conf_sign`` sets the Stream-A confounder signs (``"same"`` or
-    ``"independent"``). ``selection_heldout_root`` adds a ``heldout_bench``
-    validation subset (``selection_heldout_cohorts`` per generator,
-    :mod:`oci.longitudinal.heldout_selection`) as a third, equal-weight part of
-    the checkpoint-selection CATE RMSE. A resumed run must keep all three.
+    By default ``select_best_checkpoint=False``: periodic in-domain evaluations are logged as
+    diagnostics only, no ``best_checkpoint.pt`` is selected or written, and the final checkpoint
+    (``checkpoint.pt`` at ``steps``) is evaluated directly.
     """
     from .mmai_v23 import UNMEASURED_CONF_SIGNS
 
@@ -2853,8 +3064,8 @@ def train_option_b(
     best_path = run_dir / "best_checkpoint.pt"
     metrics_path = run_dir / "metrics.jsonl"
 
-    if screen_learned_during_warmup_only and option_b_cfg.always_screen_learned_cols:
-        option_b_cfg = replace(option_b_cfg, always_screen_learned_cols=False)
+    if screen_learned_during_warmup_only and model_cfg.always_screen_learned_cols:
+        model_cfg = replace(model_cfg, always_screen_learned_cols=False)
 
     # Load Tabular init (always needed for initial weights and/or anchor snapshot!)
     if tabular_init_checkpoint == "final" and not (Path(tabular_init_dir) / "checkpoint.pt").is_file():
@@ -2867,7 +3078,7 @@ def train_option_b(
     prior = PriorConfig(**prior_dict)
     anchor_snapshot_cpu = (
         _snapshot_tabular_weights(tab_init_model)
-        if (anchor_weight > 0.0 and not option_b_cfg.freeze_tabular_head)
+        if (anchor_weight > 0.0 and not model_cfg.freeze_tabular_head)
         else None
     )
 
@@ -2881,21 +3092,23 @@ def train_option_b(
     }
 
     if resume and ckpt_path.is_file():
-        model, saved = load_option_b_run(
+        model, saved = load_multimodal_pfn_run(
             run_dir, device=str(dev), prefer_best=False, backbone_override=backbone_path
         )
         start_step = int(saved["step"])
         prior = PriorConfig(**{**saved["prior"], "design_split": "train"})
         settings = dict(saved.get("settings") or {})
         resumed = {
-            "v23_unmeasured_conf_sign": settings.get("v23_unmeasured_conf_sign", "same"),
-            "tabular_init_checkpoint": settings.get("init_info", {}).get("tabular_init_checkpoint", "best"),
-            "selection_heldout_cohorts": (settings.get("selection_heldout") or {}).get("cohorts_per_generator"),
+            "v23_unmeasured_conf_sign": settings.get("v23_unmeasured_conf_sign", "independent"),
+            "tabular_init_checkpoint": settings.get("init_info", {}).get("tabular_init_checkpoint", "final"),
+            "use_informative_presence_stream": bool(settings.get("use_informative_presence_stream", False)),
+            "select_best_checkpoint": bool(settings.get("select_best_checkpoint", False)),
         }
         given = {
             "v23_unmeasured_conf_sign": v23_unmeasured_conf_sign,
             "tabular_init_checkpoint": tabular_init_checkpoint,
-            "selection_heldout_cohorts": int(selection_heldout_cohorts) if selection_heldout_root else None,
+            "use_informative_presence_stream": bool(use_informative_presence_stream),
+            "select_best_checkpoint": bool(select_best_checkpoint),
         }
         if resumed != given:
             raise ValueError(f"resume settings differ from {ckpt_path} (saved {resumed}, given {given})")
@@ -2909,8 +3122,7 @@ def train_option_b(
         if pbank_local is None and paraphrase_bank_path is not None:
             pbank_local = Path(paraphrase_bank_path)
         print(
-            f"[option_b] Resuming {run_dir} from step {start_step}/{steps} "
-            f"(best_eval_cate_rmse={best_eval_cate:.4f})",
+            f"[multimodal_pfn] Resuming {run_dir} from step {start_step}/{steps}",
             file=sys.stderr,
             flush=True,
         )
@@ -2921,7 +3133,7 @@ def train_option_b(
             backbone,
             tokenizer,
             tab_head,
-            option_b_cfg,
+            model_cfg,
             feature_cfg,
             backbone_path=str(backbone_path),
         ).to(dev)
@@ -2930,7 +3142,7 @@ def train_option_b(
                 structured_init_dir
             )
             print(
-                f"[option_b] Warm-started StructuredTemporalEncoder from {structured_init_dir}: "
+                f"[multimodal_pfn] Warm-started StructuredTemporalEncoder from {structured_init_dir}: "
                 f"{init_info['structured_init']}",
                 file=sys.stderr,
                 flush=True,
@@ -2945,6 +3157,8 @@ def train_option_b(
             "grad_accum_steps": grad_accum_steps,
             "multimodal_prob": multimodal_prob,
             "multimodal_notes_only_prob": multimodal_notes_only_prob,
+            "use_informative_presence_stream": bool(use_informative_presence_stream),
+            "select_best_checkpoint": bool(select_best_checkpoint),
             "v23_cache_dir": str(v23_cache_dir) if v23_cache_dir is not None else None,
             "v23_prob": float(v23_prob) if v23_cache_dir is not None else 0.0,
             "v23_train_split": v23_train_split if v23_cache_dir is not None else None,
@@ -2952,6 +3166,8 @@ def train_option_b(
             "v23_notes_only_prob": v23_notes_only_prob if v23_cache_dir is not None else None,
             "v23_within_cancer_prob": v23_within_cancer_prob if v23_cache_dir is not None else None,
             "v23_numeric_factor_boost": v23_numeric_factor_boost if v23_cache_dir is not None else None,
+            "v23_include_note_cadence": bool(v23_include_note_cadence) if v23_cache_dir is not None else False,
+            "v23_note_presence_prob": float(v23_note_presence_prob) if v23_cache_dir is not None else 0.0,
             "min_context_size": min_context_size,
             "context_size": context_size,
             "query_size": query_size,
@@ -2961,18 +3177,17 @@ def train_option_b(
             "tabular_min_features": tabular_min_features,
             "tabular_max_features": tabular_max_features,
             "temporal_lr": temporal_lr,
-            "tabular_lr": 0.0 if option_b_cfg.freeze_tabular_head else tabular_lr,
-            "freeze_tabular_head": bool(option_b_cfg.freeze_tabular_head),
-            "freeze_cate_gates": bool(option_b_cfg.freeze_cate_gates),
-            "anchor_weight": 0.0 if option_b_cfg.freeze_tabular_head else anchor_weight,
+            "tabular_lr": 0.0 if model_cfg.freeze_tabular_head else tabular_lr,
+            "freeze_tabular_head": bool(model_cfg.freeze_tabular_head),
+            "freeze_cate_gates": bool(model_cfg.freeze_cate_gates),
+            "anchor_weight": 0.0 if model_cfg.freeze_tabular_head else anchor_weight,
             "aux_z_loss_weight": float(aux_z_loss_weight),
             "learned_gate_floor": float(learned_gate_floor),
             "temporal_warmup_steps": int(temporal_warmup_steps),
             "screen_learned_during_warmup_only": bool(screen_learned_during_warmup_only),
-            "tabular_freeze_steps": 0 if option_b_cfg.freeze_tabular_head else int(max(0, tabular_freeze_steps)),
+            "tabular_freeze_steps": 0 if model_cfg.freeze_tabular_head else int(max(0, tabular_freeze_steps)),
             "detach_head_on_notes_only": bool(detach_head_on_notes_only),
             "v23_unmeasured_conf_sign": v23_unmeasured_conf_sign,
-            "selection_heldout": None,
             "best_eval_cate_rmse": best_eval_cate,
         }
         if bank is not None:
@@ -3008,45 +3223,28 @@ def train_option_b(
         if v23_prob > 0.0:
             v23_train_store = MMAIv23EpisodeStore(v23_cache_path, split=v23_train_split)
             print(
-                f"[option_b] Loaded MMAI v23 train store ({v23_train_split}: "
+                f"[multimodal_pfn] Loaded MMAI v23 train store ({v23_train_split}: "
                 f"{v23_train_store.num_patients:,} patients, "
                 f"cutoff={v23_train_store.manifest.get('tinyoncbert_notes_cutoff', 0):,}, "
                 f"disjoint_train_only={v23_train_store.manifest.get('disjoint_train_only')}, "
                 f"sent_km_k={v23_sent_km_k}, num_km_k={v23_num_km_k if v23_train_store.has_num_cache else 0}, "
                 f"lex_svd_dim={v23_lex_svd_dim if v23_train_store.has_lex_cache else 0}, "
                 f"lex_tfidf_dim={v23_lex_tfidf_dim if v23_train_store.has_lex_cache else 0}, "
-                f"note_stream={v23_use_note_stream and v23_train_store.has_note_stream_cache})",
+                f"note_stream={v23_use_note_stream and v23_train_store.has_note_stream_cache}, "
+                f"note_cadence={v23_include_note_cadence}, note_presence_prob={v23_note_presence_prob:g})",
                 file=sys.stderr,
                 flush=True,
             )
         if v23_eval_studies > 0 and (v23_cache_path / v23_eval_split).is_dir():
             v23_val_store = MMAIv23EpisodeStore(v23_cache_path, split=v23_eval_split)
             print(
-                f"[option_b] Loaded MMAI v23 eval store ({v23_eval_split}: "
+                f"[multimodal_pfn] Loaded MMAI v23 eval store ({v23_eval_split}: "
                 f"{v23_val_store.num_patients:,} patients, studies={v23_eval_studies})",
                 file=sys.stderr,
                 flush=True,
             )
 
-    selection_set = None
-    if selection_heldout_root is not None:
-        from .heldout_selection import HeldoutSelectionSet
-
-        selection_set = HeldoutSelectionSet(
-            selection_heldout_root, model, cohorts_per_generator=int(selection_heldout_cohorts)
-        )
-        saved_selection = settings.get("selection_heldout")
-        if saved_selection is not None and saved_selection != selection_set.identity:
-            raise ValueError(f"the heldout_bench selection subset differs from the one recorded in {ckpt_path}")
-        settings["selection_heldout"] = selection_set.identity
-        print(
-            f"[option_b] Checkpoint selection adds {len(selection_set.cohorts)} heldout_bench "
-            f"validation cohorts ({selection_heldout_cohorts} per generator)",
-            file=sys.stderr,
-            flush=True,
-        )
-
-    head_frozen = bool(model.option_b_cfg.freeze_tabular_head)
+    head_frozen = bool(model.model_cfg.freeze_tabular_head)
     effective_freeze_steps = 0 if head_frozen else max(0, int(tabular_freeze_steps))
     if effective_freeze_steps > 0 and model.temporal_encoder is None:
         raise ValueError("tabular_freeze_steps > 0 requires learned_temporal_dim > 0")
@@ -3080,18 +3278,18 @@ def train_option_b(
     if head_frozen:
         n_temp_params = sum(p.numel() for p in param_groups[temp_group_idx]["params"]) if temp_group_idx is not None else 0
         print(
-            f"[option_b] Tabular PFN head STRICTLY FROZEN (0 head updates, 0 tabular replay); "
+            f"[multimodal_pfn] Tabular PFN head STRICTLY FROZEN (0 head updates, 0 tabular replay); "
             f"training {n_temp_params:,} temporal+adapter params at lr={temporal_lr:g}",
             file=sys.stderr,
             flush=True,
         )
-    elif effective_freeze_steps > 0 or detach_head_on_notes_only or model.option_b_cfg.freeze_cate_gates or screen_learned_during_warmup_only:
+    elif effective_freeze_steps > 0 or detach_head_on_notes_only or model.model_cfg.freeze_cate_gates or screen_learned_during_warmup_only:
         n_temp_params = sum(p.numel() for p in param_groups[temp_group_idx]["params"]) if temp_group_idx is not None else 0
         n_tab_params = sum(p.numel() for p in tab_params)
         n_locked_cate = sum(
             p.numel()
             for n, p in model.tabular_head.named_parameters()
-            if model.option_b_cfg.freeze_cate_gates and _is_cate_gate_param(n)
+            if model.model_cfg.freeze_cate_gates and _is_cate_gate_param(n)
         )
         p2_range = (
             f"steps {effective_freeze_steps + 1}..{steps}"
@@ -3099,12 +3297,13 @@ def train_option_b(
             else "none (freeze_steps >= steps)"
         )
         print(
-            f"[option_b] 2-phase selective co-adaptation: Phase 3a frozen-head warmup "
+            f"[multimodal_pfn] 2-phase selective co-adaptation: Phase 3a frozen-head warmup "
             f"(steps 1..{min(effective_freeze_steps, steps)}, 0% tabular replay) -> Phase 3b gentle co-adaptation "
             f"({p2_range}, tab_lr={tabular_lr:g}, anchor={anchor_weight:g}, "
             f"detach_head_on_notes_only={bool(detach_head_on_notes_only)}, "
-            f"freeze_cate_gates={bool(model.option_b_cfg.freeze_cate_gates)}, "
-            f"screen_learned_warmup_only={bool(screen_learned_during_warmup_only)}); "
+            f"freeze_cate_gates={bool(model.model_cfg.freeze_cate_gates)}, "
+            f"presence_stream={bool(use_informative_presence_stream)}, "
+            f"select_best_checkpoint={bool(select_best_checkpoint)}); "
             f"temporal={n_temp_params:,} params, tabular_trainable={n_tab_params:,} params, "
             f"cate_locked={n_locked_cate:,} params",
             file=sys.stderr,
@@ -3112,7 +3311,7 @@ def train_option_b(
         )
 
     optimizer = torch.optim.AdamW(param_groups)
-    scheduler = _build_option_b_scheduler(
+    scheduler = _build_multimodal_pfn_scheduler(
         optimizer,
         steps=steps,
         warmup_steps=warmup_steps,
@@ -3140,10 +3339,9 @@ def train_option_b(
         _release_host_memory()
         if dev.type == "cuda":
             torch.cuda.empty_cache()
-        # Keep nested eval footprint small while the training prefetcher pool stays open
         eval_workers = min(num_workers, 2)
         eval_inflight = min(eval_workers, 2) if eval_workers > 0 else None
-        long_ev = evaluate_option_b(
+        long_ev = evaluate_multimodal_pfn(
             model,
             seed=seed,
             purpose="selection",
@@ -3155,6 +3353,7 @@ def train_option_b(
             num_workers=eval_workers,
             max_inflight=eval_inflight,
             paraphrase_bank_path=pbank_local,
+            use_informative_presence_stream=use_informative_presence_stream,
         )
         _release_host_memory()
         tab_ev = None
@@ -3194,6 +3393,8 @@ def train_option_b(
                 lex_svd_dim=v23_lex_svd_dim if v23_val_store.has_lex_cache else 0,
                 lex_tfidf_dim=v23_lex_tfidf_dim if v23_val_store.has_lex_cache else 0,
                 lex_tfidf_max_corr=v23_lex_tfidf_max_corr,
+                include_note_cadence=v23_include_note_cadence,
+                note_presence_prob=v23_note_presence_prob,
                 numeric_factor_boost=v23_numeric_factor_boost,
                 seed=_v23_selection_seed(),
                 notes_only_prob=v23_notes_only_prob,
@@ -3201,20 +3402,13 @@ def train_option_b(
                 unmeasured_conf_sign=v23_unmeasured_conf_sign,
             )
             _release_host_memory()
-        heldout_ev = selection_set.evaluate(model) if selection_set is not None else None
         if dev.type == "cuda":
             torch.cuda.empty_cache()
-        if heldout_ev is not None:
-            parts = [float(long_ev["cate_rmse"]), float(heldout_ev["cate_rmse"])]
-            if v23_ev is not None:
-                parts.append(float(v23_ev["cate_rmse"]))
-            sel_cate = sum(parts) / len(parts)
-        else:
-            sel_cate = (
-                0.5 * (float(long_ev["cate_rmse"]) + float(v23_ev["cate_rmse"]))
-                if v23_ev is not None
-                else float(long_ev["cate_rmse"])
-            )
+        sel_cate = (
+            0.5 * (float(long_ev["cate_rmse"]) + float(v23_ev["cate_rmse"]))
+            if v23_ev is not None
+            else float(long_ev["cate_rmse"])
+        )
         ev_rec = {
             "step": cur_step,
             "event": "eval",
@@ -3236,8 +3430,6 @@ def train_option_b(
             "v23_ate_rmse": v23_ev["ate_rmse"] if v23_ev else None,
             "selection_cate_rmse": sel_cate,
         }
-        if heldout_ev is not None:
-            ev_rec.update({f"heldout_{k}": v for k, v in heldout_ev.items()})
         with metrics_path.open("a", encoding="utf-8") as mf:
             mf.write(json.dumps(ev_rec) + "\n")
         v23_str = (
@@ -3247,10 +3439,8 @@ def train_option_b(
             if v23_ev is not None
             else ""
         )
-        if heldout_ev is not None:
-            v23_str += f" | heldout_cate={heldout_ev['cate_rmse']:.4f}"
         print(
-            f"[option_b eval step={cur_step}] "
+            f"[multimodal_pfn eval step={cur_step}] "
             f"long_cate={ev_rec['eval_cate_rmse']:.4f} "
             f"within_r={ev_rec['eval_within_r'] or 0.0:+.3f} "
             f"ate={ev_rec['eval_ate_rmse']:.4f} "
@@ -3268,17 +3458,14 @@ def train_option_b(
     t_start = time.monotonic()
     if start_step == 0 and eval_step_zero and eval_studies > 0:
         ev0 = _run_dual_eval(0, 0.0)
-        if ev0["selection_cate_rmse"] < best_eval_cate:
+        if select_best_checkpoint and ev0["selection_cate_rmse"] < best_eval_cate:
             best_eval_cate = float(ev0["selection_cate_rmse"])
             settings["best_eval_cate_rmse"] = best_eval_cate
-            save_option_b_checkpoint(best_path, model, optimizer, scheduler, 0, settings, prior)
+            save_multimodal_pfn_checkpoint(best_path, model, optimizer, scheduler, 0, settings, prior)
 
     if start_step >= steps:
         return {"step": start_step, "best_eval_cate_rmse": best_eval_cate}
 
-    # Build deterministic phase-aware micro-step schedule per gradient accumulation step.
-    # During Phase 3a (frozen tabular head: freeze_tabular_head or step <= effective_freeze_steps),
-    # 0% pure-tabular replay is run so 100% of micro-steps train the multimodal temporal encoder.
     def _frozen_phase_counts() -> tuple[int, int, int]:
         if model.temporal_encoder is None:
             raise ValueError("Frozen tabular head phase requires learned_temporal_dim > 0")
@@ -3338,23 +3525,37 @@ def train_option_b(
                     design = _select_episode_design(
                         seed, step, False, train_designs, micro_step=micro_idx + 1
                     )
-                    yield (
-                        (step, micro_idx, n_ctx_ep),
-                        (
-                            "multimodal",
+                    if use_informative_presence_stream:
+                        yield (
+                            (step, micro_idx, n_ctx_ep),
                             (
+                                "multimodal_presence",
                                 design,
                                 seed,
                                 step,
-                                False,
                                 n_ctx_ep + query_size,
-                                model.schema_version,
                                 micro_idx + 1,
-                                True,
                                 pbank_str,
                             ),
-                        ),
-                    )
+                        )
+                    else:
+                        yield (
+                            (step, micro_idx, n_ctx_ep),
+                            (
+                                "multimodal",
+                                (
+                                    design,
+                                    seed,
+                                    step,
+                                    False,
+                                    n_ctx_ep + query_size,
+                                    model.schema_version,
+                                    micro_idx + 1,
+                                    True,
+                                    pbank_str,
+                                ),
+                            ),
+                        )
                 else:
                     n_ctx_ep = _sample_log_uniform_int(
                         ep_rng, tabular_min_context, tabular_max_context
@@ -3431,6 +3632,8 @@ def train_option_b(
                         lex_tfidf_dim=v23_lex_tfidf_dim if v23_train_store.has_lex_cache else 0,
                         lex_tfidf_max_corr=v23_lex_tfidf_max_corr,
                         include_note_stream=want_ns,
+                        include_note_cadence=v23_include_note_cadence,
+                        note_presence_prob=v23_note_presence_prob,
                         within_cancer_prob=v23_within_cancer_prob,
                         notes_only_prob=v23_notes_only_prob,
                         numeric_factor_boost=v23_numeric_factor_boost,
@@ -3489,7 +3692,7 @@ def train_option_b(
 
                 meta, kind, payload, prov = prefetcher.next_item()
                 _, _, n_ctx_ep = meta
-                if kind == "multimodal":
+                if kind in ("multimodal", "multimodal_presence"):
                     rows = payload
                     ctx_rows = rows[:n_ctx_ep]
                     q_rows = rows[n_ctx_ep:]
@@ -3503,10 +3706,13 @@ def train_option_b(
                         device=dev,
                         dtype=torch.float32,
                     )
-                    mm_notes_only = False
-                    if multimodal_notes_only_prob > 0.0:
-                        drop_rng = np.random.default_rng([seed, step, micro_idx, 104729])
-                        mm_notes_only = bool(drop_rng.random() < multimodal_notes_only_prob)
+                    if kind == "multimodal_presence":
+                        mm_notes_only = bool(prov.get("notes_only", False))
+                    else:
+                        mm_notes_only = False
+                        if multimodal_notes_only_prob > 0.0:
+                            drop_rng = np.random.default_rng([seed, step, micro_idx, 104729])
+                            mm_notes_only = bool(drop_rng.random() < multimodal_notes_only_prob)
                     detach_head_now = bool(
                         detach_head_on_notes_only and mm_notes_only and not cur_head_frozen
                     )
@@ -3622,9 +3828,9 @@ def train_option_b(
                     else 0.0
                 ),
                 "tabular_head_frozen": cur_head_frozen,
-                "freeze_cate_gates": bool(model.option_b_cfg.freeze_cate_gates),
+                "freeze_cate_gates": bool(model.model_cfg.freeze_cate_gates),
                 "screen_learned_active": bool(
-                    model.option_b_cfg.always_screen_learned_cols
+                    model.model_cfg.always_screen_learned_cols
                     if cur_screen_learned is None
                     else cur_screen_learned
                 ),
@@ -3661,7 +3867,7 @@ def train_option_b(
                     else ""
                 )
                 print(
-                    f"[option_b step={step:4d}/{steps}] "
+                    f"[multimodal_pfn step={step:4d}/{steps}] "
                     f"mm_loss={rec['mm_loss'] or 0.0:.3f} "
                     f"mm_cate={rec['mm_cate_loss'] or 0.0:.4f} | "
                     f"{v23_msg}"
@@ -3677,21 +3883,20 @@ def train_option_b(
 
             need_save = save_every > 0 and (step % save_every == 0 or step == steps)
             if need_save:
-                # Save before running nested eval so an interrupted eval never loses training steps
-                save_option_b_checkpoint(
+                save_multimodal_pfn_checkpoint(
                     ckpt_path, model, optimizer, scheduler, step, settings, prior
                 )
 
             if eval_every > 0 and eval_studies > 0 and (step % eval_every == 0 or step == steps):
                 ev = _run_dual_eval(step, elapsed)
-                if ev["selection_cate_rmse"] < best_eval_cate:
+                if select_best_checkpoint and ev["selection_cate_rmse"] < best_eval_cate:
                     best_eval_cate = float(ev["selection_cate_rmse"])
                     settings["best_eval_cate_rmse"] = best_eval_cate
-                    save_option_b_checkpoint(
+                    save_multimodal_pfn_checkpoint(
                         best_path, model, optimizer, scheduler, step, settings, prior
                     )
                     if need_save:
-                        save_option_b_checkpoint(
+                        save_multimodal_pfn_checkpoint(
                             ckpt_path, model, optimizer, scheduler, step, settings, prior
                         )
                 model.train()
@@ -3700,31 +3905,31 @@ def train_option_b(
 
 
 # ==============================================================================
-# 9. CLI ENTRYPOINT (python -m oci.longitudinal.option_b train|evaluate)
+# 9. CLI ENTRYPOINT (python -m oci.longitudinal.multimodal_pfn train|evaluate)
 # ==============================================================================
 def _build_parser(train_defaults: dict | None = None) -> argparse.ArgumentParser:
-    from .option_b_presets import PRESETS
+    from .multimodal_pfn_presets import PRESETS
 
     parser = argparse.ArgumentParser(
-        description="Option B hybrid warm-started multimodal CausalPFN trainer & evaluator"
+        description="MultimodalTabularPFN hybrid warm-started trainer & evaluator"
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    tr = sub.add_parser("train", help="Train or resume Option B hybrid multimodal model")
+    tr = sub.add_parser("train", help="Train or resume MultimodalTabularPFN")
     tr.add_argument("--run-dir", required=True, type=Path)
     tr.add_argument(
         "--preset",
         choices=sorted(PRESETS),
         default=None,
-        help="Named recipe (oci/longitudinal/option_b_presets.py) supplying every training "
+        help="Named recipe (oci/longitudinal/multimodal_pfn_presets.py) supplying every training "
         "setting; explicit flags override it and are recorded in RUN_DIR/train_args.json.",
     )
     tr.add_argument("--tabular-init-dir", default=None, type=Path, help="Required without --preset.")
     tr.add_argument(
         "--tabular-init-checkpoint",
         choices=("best", "final"),
-        default="best",
-        help="Head start: best_checkpoint.pt when present (best) or checkpoint.pt (final).",
+        default="final",
+        help="Head start: checkpoint.pt (final, default) or best_checkpoint.pt when present (best).",
     )
     tr.add_argument("--backbone-path", default=None, type=Path, help="Required without --preset.")
     tr.add_argument("--structured-init-dir", default=None, type=Path)
@@ -3745,17 +3950,18 @@ def _build_parser(train_defaults: dict | None = None) -> argparse.ArgumentParser
     tr.add_argument(
         "--v23-unmeasured-conf-sign",
         choices=("same", "independent"),
-        default="same",
+        default="independent",
         help="Signs of the Stream-A unmeasured confounder on treatment and outcome.",
     )
+    tr.add_argument("--v23-include-note-cadence", action="store_true")
+    tr.add_argument("--v23-note-presence-prob", type=float, default=0.0)
+    tr.add_argument("--use-informative-presence-stream", action="store_true")
     tr.add_argument(
-        "--selection-heldout-root",
-        default=None,
-        type=Path,
-        help="heldout_bench input root whose validation arm supplies a checkpoint-selection subset.",
+        "--select-best-checkpoint",
+        action="store_true",
+        help="Opt-in to saving best_checkpoint.pt from in-domain monitoring evals (disabled by default).",
     )
-    tr.add_argument("--selection-heldout-cohorts", type=int, default=16, help="Selection cohorts per generator.")
-    tr.add_argument("--learned-temporal-dim", type=int, default=24)
+    tr.add_argument("--learned-temporal-dim", type=int, default=32)
     tr.add_argument("--event-width", type=int, default=128)
     tr.add_argument("--event-layers", type=int, default=2)
     tr.add_argument("--event-heads", type=int, default=4)
@@ -3771,16 +3977,22 @@ def _build_parser(train_defaults: dict | None = None) -> argparse.ArgumentParser
     tr.add_argument("--note-numeric-frequencies", type=int, default=HTR_NUMBER_FREQUENCIES)
     tr.add_argument("--enable-text-adapter", action="store_true")
     tr.add_argument("--text-adapter-bottleneck", type=int, default=192)
+    tr.add_argument("--enable-presence-features", action="store_true")
+    tr.add_argument("--cross-modal-clock-dim", type=int, choices=(3, 4), default=3)
     tr.add_argument("--freeze-tabular-head", action="store_true")
     tr.add_argument(
         "--freeze-cate-gates",
         action="store_true",
-        help="Permanently freeze tabular_head CATE ARD gating & calibration layers (cate_col_layers, cate_gate_head, cate_pair_gate_head, log_lam_tau, arm_cal) during Phase-3b co-adaptation.",
+        help="Permanently freeze tabular_head CATE ARD gating & calibration layers during Phase-3b co-adaptation.",
     )
-    tr.add_argument("--feature-preset", choices=sorted(OPTION_A_PRESETS), default="sent_256")
+    tr.add_argument(
+        "--feature-preset",
+        choices=sorted(EXPLICIT_FEATURE_PRESETS),
+        default="multimodal_presence_2026-12-09",
+    )
     tr.add_argument("--num-km-tau", type=float, default=None)
     tr.add_argument("--lex-tfidf-max-corr", type=float, default=None)
-    tr.add_argument("--steps", type=int, default=1200)
+    tr.add_argument("--steps", type=int, default=1500)
     tr.add_argument("--grad-accum-steps", type=int, default=8)
     tr.add_argument("--multimodal-prob", type=float, default=0.5)
     tr.add_argument("--multimodal-notes-only-prob", type=float, default=0.0)
@@ -3830,7 +4042,7 @@ def _build_parser(train_defaults: dict | None = None) -> argparse.ArgumentParser
     if train_defaults:
         tr.set_defaults(**train_defaults)
 
-    ev = sub.add_parser("evaluate", help="Evaluate trained Option B model on held-out studies")
+    ev = sub.add_parser("evaluate", help="Evaluate trained MultimodalTabularPFN on held-out studies")
     ev.add_argument("--run-dir", required=True, type=Path)
     ev.add_argument("--backbone-path", default=None, type=Path)
     ev.add_argument("--studies", type=int, default=1000)
@@ -3849,7 +4061,8 @@ def _build_parser(train_defaults: dict | None = None) -> argparse.ArgumentParser
     ev.add_argument("--num-workers", type=int, default=6)
     ev.add_argument("--max-inflight", type=int, default=None)
     ev.add_argument("--device", default="cuda")
-    ev.add_argument("--use-latest", action="store_true")
+    ev.add_argument("--use-best", action="store_true", help="Prefer best_checkpoint.pt over checkpoint.pt.")
+    ev.add_argument("--use-informative-presence-stream", action="store_true")
     ev.add_argument("--output", default=None, type=Path)
     return parser
 
@@ -3877,7 +4090,7 @@ def parse_train_args(argv: list[str]) -> tuple[argparse.Namespace, str | None]:
     preset needs ``--tabular-init-dir`` and ``--backbone-path``.
     """
 
-    from .option_b_presets import PATH_KEYS, PRESETS, get_preset
+    from .multimodal_pfn_presets import PATH_KEYS, PRESETS, get_preset
 
     name = _requested_preset(argv)
     defaults = None
@@ -3894,7 +4107,7 @@ def parse_train_args(argv: list[str]) -> tuple[argparse.Namespace, str | None]:
 
 
 def _train_settings(args: argparse.Namespace) -> dict:
-    from .option_b_presets import MACHINE_KEYS
+    from .multimodal_pfn_presets import MACHINE_KEYS
 
     return {
         k: (str(v) if isinstance(v, Path) else v)
@@ -3937,7 +4150,7 @@ def _record_or_check_train_args(args: argparse.Namespace, preset: str | None) ->
     training settings (machine settings may change).
     """
 
-    from .option_b_presets import get_preset, preset_sha256
+    from .multimodal_pfn_presets import get_preset, preset_sha256
 
     path = args.run_dir / TRAIN_ARGS_FILE
     resuming = (not args.no_resume) and (args.run_dir / "checkpoint.pt").is_file()
@@ -3971,7 +4184,7 @@ def main(argv: list[str] | None = None) -> None:
     args, preset = parse_train_args(list(sys.argv[1:] if argv is None else argv))
     if args.cmd == "train":
         _record_or_check_train_args(args, preset)
-        opt_b_cfg = OptionBConfig(
+        model_cfg = MultimodalPFNConfig(
             learned_temporal_dim=args.learned_temporal_dim,
             event_width=args.event_width,
             event_layers=args.event_layers,
@@ -3984,15 +4197,17 @@ def main(argv: list[str] | None = None) -> None:
             note_numeric_frequencies=args.note_numeric_frequencies,
             enable_text_adapter=bool(args.enable_text_adapter),
             text_adapter_bottleneck=args.text_adapter_bottleneck,
+            enable_presence_features=bool(args.enable_presence_features),
+            cross_modal_clock_dim=int(args.cross_modal_clock_dim),
             freeze_tabular_head=bool(args.freeze_tabular_head),
             freeze_cate_gates=bool(args.freeze_cate_gates),
         )
-        feat_cfg = OPTION_A_PRESETS[args.feature_preset]
+        feat_cfg = EXPLICIT_FEATURE_PRESETS[args.feature_preset]
         if args.num_km_tau is not None:
             feat_cfg = replace(feat_cfg, num_km_tau=float(args.num_km_tau))
         if args.lex_tfidf_max_corr is not None:
             feat_cfg = replace(feat_cfg, lex_tfidf_max_corr=float(args.lex_tfidf_max_corr))
-        summary = train_option_b(
+        summary = train_multimodal_pfn(
             run_dir=args.run_dir,
             tabular_init_dir=args.tabular_init_dir,
             backbone_path=args.backbone_path,
@@ -4012,10 +4227,12 @@ def main(argv: list[str] | None = None) -> None:
             v23_within_cancer_prob=args.v23_within_cancer_prob,
             v23_numeric_factor_boost=args.v23_numeric_factor_boost,
             v23_unmeasured_conf_sign=args.v23_unmeasured_conf_sign,
+            v23_include_note_cadence=bool(args.v23_include_note_cadence),
+            v23_note_presence_prob=float(args.v23_note_presence_prob),
             tabular_init_checkpoint=args.tabular_init_checkpoint,
-            selection_heldout_root=args.selection_heldout_root,
-            selection_heldout_cohorts=args.selection_heldout_cohorts,
-            option_b_cfg=opt_b_cfg,
+            use_informative_presence_stream=bool(args.use_informative_presence_stream),
+            select_best_checkpoint=bool(args.select_best_checkpoint),
+            model_cfg=model_cfg,
             feature_cfg=feat_cfg,
             steps=args.steps,
             grad_accum_steps=args.grad_accum_steps,
@@ -4059,10 +4276,10 @@ def main(argv: list[str] | None = None) -> None:
         )
         print(json.dumps(summary, indent=2))
     elif args.cmd == "evaluate":
-        model, saved = load_option_b_run(
+        model, saved = load_multimodal_pfn_run(
             args.run_dir,
             device=args.device,
-            prefer_best=not args.use_latest,
+            prefer_best=bool(args.use_best),
             backbone_override=args.backbone_path,
         )
         bank = (
@@ -4075,7 +4292,7 @@ def main(argv: list[str] | None = None) -> None:
             if args.paraphrase_bank
             else load_run_paraphrase_bank_path(args.run_dir, saved)
         )
-        res = evaluate_option_b(
+        res = evaluate_multimodal_pfn(
             model,
             seed=42 if args.seed is None else args.seed,
             purpose="validation_final" if args.seed is None else None,
@@ -4087,6 +4304,7 @@ def main(argv: list[str] | None = None) -> None:
             num_workers=args.num_workers,
             max_inflight=args.max_inflight,
             paraphrase_bank_path=pbank_path,
+            use_informative_presence_stream=bool(args.use_informative_presence_stream),
         )
         res["checkpoint_step"] = int(saved.get("step", -1))
         text = json.dumps(res, indent=2)

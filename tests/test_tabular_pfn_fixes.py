@@ -195,36 +195,29 @@ def _capture_training(monkeypatch) -> list[dict]:
     return calls
 
 
-def _v5_script_train_argv(run_dir: Path) -> list[str]:
-    import shlex
-
-    script = (Path(__file__).resolve().parents[1] / "scripts" / "run_tabular_pfn_v5_h200.sh").read_text()
-    block = script.split('"${PYTHON}" -m oci.tabular_pfn.cli train \\', 1)[1].split("\nfi", 1)[0]
-    words = shlex.split(block.replace("\\\n", " "))
-    subst = {"${RUN_DIR}": str(run_dir), "${STEPS}": "45000", "${NUM_WORKERS}": "0", "${DEVICE}": "cpu"}
-    return ["train", *(subst.get(w, w) for w in words)]
-
-
-def test_legacy_preset_reproduces_the_v5_launcher_flags(monkeypatch, tmp_path):
+def test_production_preset_and_launcher_settings(monkeypatch, tmp_path):
     from oci.tabular_pfn.cli import main
 
     calls = _capture_training(monkeypatch)
-    main(_v5_script_train_argv(tmp_path / "script"))
-    main(["train", "--run-dir", str(tmp_path / "preset"), "--preset", "v5_s45k_legacy", "--device", "cpu"])
-    script, preset = calls
-    for key in script:
-        if key not in ("run_dir", "num_workers"):
-            assert script[key] == preset[key], key
+    main(["train", "--run-dir", str(tmp_path / "preset"), "--preset", "SparseTabularCausalPFN_2026-12-09",
+          "--device", "cpu"])
+    (preset,) = calls
+    assert preset["cfg"].loo_mode == "exact" and preset["cfg"].zero_x2_binary is True
+    assert len(preset["prior"].family_weights) == 8 and preset["prior"].family_weights[-1] == pytest.approx(0.14)
+    assert preset["steps"] == 45_000 and preset["seed"] == 42
     record = json.loads((tmp_path / "preset" / "train_args.json").read_text())
-    assert record["preset"] == "v5_s45k_legacy" and record["differences_from_preset"] == {}
+    assert record["preset"] == "SparseTabularCausalPFN_2026-12-09" and record["differences_from_preset"] == {}
     assert len(record["tabular_pfn_sources_sha256"]) == 64
+
+    launcher = (Path(__file__).resolve().parents[1] / "scripts" / "train_sparse_tabular_causal_pfn_2026-12-09.sh").read_text()
+    assert "SparseTabularCausalPFN_2026-12-09" in launcher and "--preset" in launcher
 
 
 def test_fixed_preset_differs_only_in_the_preregistered_fields(monkeypatch, tmp_path):
     from oci.tabular_pfn.cli import main
 
     calls = _capture_training(monkeypatch)
-    for name in ("v5_s45k_legacy", "v5_fixed"):
+    for name in ("SparseTabularCausalPFN_2026-11-29", "SparseTabularCausalPFN_2026-12-08"):
         main(["train", "--run-dir", str(tmp_path / name), "--preset", name, "--device", "cpu"])
     legacy, fixed = (asdict(c["cfg"]) for c in calls)
     assert {k for k in legacy if legacy[k] != fixed[k]} == {"loo_mode", "zero_x2_binary"}
@@ -236,7 +229,7 @@ def test_preset_flags_can_be_overridden_and_the_override_is_recorded(monkeypatch
     from oci.tabular_pfn.cli import main
 
     calls = _capture_training(monkeypatch)
-    main(["train", "--run-dir", str(tmp_path), "--preset", "v5_fixed", "--device", "cpu",
+    main(["train", "--run-dir", str(tmp_path), "--preset", "SparseTabularCausalPFN_2026-12-09", "--device", "cpu",
           "--loo-mode", "clamp_legacy", "--no-zero-x2-binary", "--steps", "10"])
     assert (calls[0]["cfg"].loo_mode, calls[0]["cfg"].zero_x2_binary, calls[0]["steps"]) == ("clamp_legacy", False, 10)
     diffs = json.loads((tmp_path / "train_args.json").read_text())["differences_from_preset"]
@@ -247,11 +240,12 @@ def test_resume_must_keep_the_recorded_preset_and_settings(monkeypatch, tmp_path
     from oci.tabular_pfn.cli import main
 
     calls = _capture_training(monkeypatch)
-    main(["train", "--run-dir", str(tmp_path), "--preset", "v5_fixed", "--device", "cpu"])
-    main(["resume", "--run-dir", str(tmp_path), "--preset", "v5_fixed", "--device", "cpu"])
+    main(["train", "--run-dir", str(tmp_path), "--preset", "SparseTabularCausalPFN_2026-12-09", "--device", "cpu"])
+    main(["resume", "--run-dir", str(tmp_path), "--preset", "SparseTabularCausalPFN_2026-12-09", "--device", "cpu"])
     assert calls[-1]["lr"] == 2.5e-4 and calls[-1]["steps"] == 45_000 and calls[-1]["resume"]
     with pytest.raises(SystemExit, match="lr"):
-        main(["resume", "--run-dir", str(tmp_path), "--preset", "v5_fixed", "--device", "cpu", "--lr", "1e-3"])
+        main(["resume", "--run-dir", str(tmp_path), "--preset", "SparseTabularCausalPFN_2026-12-09", "--device", "cpu",
+              "--lr", "1e-3"])
     with pytest.raises(SystemExit, match="preset"):
         main(["resume", "--run-dir", str(tmp_path), "--steps", "45000", "--device", "cpu"])
     with pytest.raises(SystemExit):

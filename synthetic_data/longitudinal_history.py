@@ -356,5 +356,339 @@ def history_features(streams):
             and item["attribute"] == "interference"
             and item["score"] is not None
         ]
-        features["mean_fatigue_interference"] = float(np.mean(scores))
+        features["mean_fatigue_interference"] = float(np.mean(scores)) if scores else 0.0
     return features
+
+
+PRESENCE_REGIMES = ("mcar", "severity_burst", "pro_dropout", "access_collider", "mixed")
+
+_ACCESS_BARRIER_NOTES = (
+    "Social work notes unreliable transportation and >90-minute travel to clinic with intermittent outside lab follow-up.",
+    "Reports financial distress with copays and fragmented primary care at outside community clinics.",
+    "Medicaid coverage; reports transportation barriers causing missed routine clinic and laboratory visits.",
+)
+_ACCESS_STABLE_NOTES = (
+    "Reliable transportation to clinic; all oncology and primary care consolidated within this health system.",
+    "Commercial insurance with strong caregiver support and no reported financial or travel barriers.",
+)
+
+
+def _max_window(sorted_days: list[float], width: float) -> int:
+    if not sorted_days:
+        return 0
+    best = 1
+    left = 0
+    for right in range(len(sorted_days)):
+        while sorted_days[right] - sorted_days[left] > width:
+            left += 1
+        span = right - left + 1
+        if span > best:
+            best = span
+    return best
+
+
+def _presence_stats_for_days(days: list[float]) -> tuple[int, float, float, float]:
+    """Return ``(burst_14d, median_gap, dropoff_60d, count_180)`` from sorted event days."""
+    if not days:
+        return 0, 0.0, 0.0, 0.0
+    sdays = sorted(days)
+    burst14 = _max_window(sdays, 14.0)
+    if len(sdays) >= 2:
+        gaps = sorted(max(0.0, sdays[i] - sdays[i - 1]) for i in range(1, len(sdays)))
+        mid = len(gaps) // 2
+        med_gap = gaps[mid] if len(gaps) % 2 == 1 else 0.5 * (gaps[mid - 1] + gaps[mid])
+    else:
+        med_gap = 0.0
+    c0_60 = sum(1 for d in sdays if d >= -60.0)
+    c61_180 = sum(1 for d in sdays if -180.0 <= d < -60.0)
+    dropoff = math.log((c0_60 + 0.5) / (c61_180 + 0.5))
+    c180 = float(sum(1 for d in sdays if d >= -180.0))
+    return burst14, med_gap, dropoff, c180
+
+
+def simulate_informative_presence_history(
+    seed,
+    patient_id,
+    *,
+    include_pros=True,
+    question=None,
+    presence_regime: str = "mixed",
+    active_streams: tuple[str, ...] | None = None,
+):
+    """Simulate a 5-stream pretreatment history with realistic bursts, dropout, and access colliders.
+
+    Supports both non-informative (``presence_regime="mcar"``) and informative
+    (``"severity_burst"``, ``"pro_dropout"``, ``"access_collider"``, ``"mixed"``)
+    within-stream and patient-level missingness patterns:
+      * Sub-weekly and daily inpatient CBC/BMP/vital bursts (no 7-day gap floor or 12-visit cap)
+      * Hawkes self-exciting ED clusters coupled to frailty and acute burden
+      * Informative within-stream PRO-CTCAE drop-off and patient-level 0-PRO absence
+      * Healthcare access / SES factor creating ``Severity -> Density <- Access`` colliders
+        plus natural plain-text access/SES documentation inside notes
+      * Pure MCAR random scheduling/panel/PRO omissions so not all sparsity is informative
+    """
+    rng = np.random.default_rng([seed, patient_id, 11])
+    population = question["population"] if question else "lung cancer"
+    diagnosis = question["icd10cm"] if question else "C34.90"
+    clinic = "Medical oncology" if question else "Thoracic oncology"
+
+    age_at_index = float(rng.uniform(40, 86))
+    frailty, renal, drift = rng.normal(size=3)
+    rho_fa = -0.25 if presence_regime in ("access_collider", "mixed") else 0.0
+    access = float(rho_fa * frailty + math.sqrt(1.0 - rho_fa * rho_fa) * rng.normal())
+    acute_factor = float(0.45 * frailty + rng.normal())
+    workflow_noise = float(rng.normal())
+
+    is_mcar = presence_regime == "mcar"
+    # Outpatient visits over days [-360, -1] (no >=7d gap clamp or 12-visit cap)
+    if is_mcar:
+        n_outpt = int(_clip(round(float(rng.normal(7.0 + 2.0 * workflow_noise, 3.0))), 2, 18))
+    elif presence_regime == "access_collider":
+        n_outpt = int(_clip(round(float(rng.normal(7.5 + 1.4 * frailty + 2.2 * access, 2.5))), 1, 20))
+    else:
+        n_outpt = int(_clip(round(float(rng.normal(7.5 + 1.5 * frailty + 1.6 * access + 0.8 * workflow_noise, 2.6))), 1, 20))
+
+    raw_days = sorted({int(d) for d in rng.integers(-350, -1, size=max(n_outpt, 1))})
+    if not raw_days or raw_days[-1] < -21:
+        raw_days.append(-int(rng.integers(1, 18)))
+    raw_days = sorted(set(raw_days))
+
+    # Hawkes-like self-exciting ED clusters + inpatient admissions with daily lab/vital bursts
+    ed_days: list[int] = []
+    inpt_burst_days: set[int] = set()
+    inpt_discharge_days: list[int] = []
+    if is_mcar:
+        ed_base = 0.004 * math.exp(0.35 * workflow_noise)
+    else:
+        ed_base = 0.003 * math.exp(_clip(0.55 * frailty + 0.65 * acute_factor, -2.5, 2.5))
+    exc = 0.0
+    decay = math.exp(-1.0 / 12.0)
+    for d in range(-240, -1):
+        exc *= decay
+        if rng.random() < min(0.45, ed_base + exc):
+            ed_days.append(d)
+            exc += 0.035
+            admit_p = 0.30 if is_mcar else _clip(0.32 + 0.14 * frailty + 0.10 * acute_factor, 0.08, 0.78)
+            if d <= -8 and rng.random() < admit_p:
+                los = int(rng.integers(2, 8))  # 2..7 daily inpatient lab/vital days
+                discharge = min(-2, d + los)
+                for bd in range(d + 1, discharge + 1):
+                    inpt_burst_days.add(bd)
+                inpt_discharge_days.append(discharge)
+
+    # Combine chronological day events cleanly
+    day_setting: dict[int, str] = {}
+    for d in raw_days:
+        day_setting[d] = "outpatient"
+    for d in sorted(inpt_burst_days):
+        day_setting[d] = "inpatient"
+    for d in ed_days:
+        day_setting[d] = "emergency"
+    all_days = sorted(day_setting.keys())
+
+    streams = {name: [] for name in (STREAMS if include_pros else LEGACY_STREAMS)}
+    base_weight = float(rng.uniform(52, 112))
+    weight_slope = float(rng.normal(-2.5 - 1.7 * drift, 3.0))
+    baseline_bp = float(rng.normal(77.0, 7.0))
+    comorbidities = [
+        code
+        for code, base_logit, slope in _COMORBIDITY_CODES
+        if rng.random() < _expit(base_logit + slope * frailty + 0.015 * (age_at_index - 63.0))
+    ]
+
+    fluctuation = 0.0
+    previous_performance = None
+    first_day = all_days[0]
+    visit_burden: list[float] = []
+    outpt_days_list: list[int] = []
+    access_text_written = False
+
+    # Patient-level occasional stream omission (both MCAR and informative access/severity)
+    # Kept modest so cohort-level active streams retain rich variation across patients.
+    p_drop_pro_pat = (
+        0.18 if is_mcar else _expit(-1.5 + 0.65 * frailty - 0.85 * access)
+    )
+    drop_pro_patient = bool(
+        include_pros
+        and presence_regime in ("pro_dropout", "access_collider", "mixed", "mcar")
+        and (rng.random() < p_drop_pro_pat)
+    )
+    # Never drop the ONLY active stream for every patient, but patient-level 0-PROs in PRO-only
+    # cohorts (up to ~20%) legitimately tests informative absence within PRO-only cohorts too!
+
+    for i, day in enumerate(all_days):
+        setting = day_setting[day]
+        years = (day - first_day) / DAYS_PER_YEAR
+        fluctuation = 0.65 * fluctuation + float(rng.normal(0.0, 0.30))
+        acute_bump = 0.45 if setting in ("emergency", "inpatient") else 0.0
+        burden = _clip(frailty + drift * years + fluctuation + acute_bump, -3.0, 3.0)
+        if setting == "outpatient":
+            outpt_days_list.append(day)
+            visit_burden.append(burden)
+
+        creatinine = _clip(
+            1.02 + 0.22 * renal + (0.03 + 0.13 * drift) * years + 0.12 * acute_bump + float(rng.normal(0.0, 0.045)),
+            0.35,
+            4.8,
+        )
+        weight = _clip(base_weight + weight_slope * years + float(rng.normal(0.0, 0.7)), 38.0, 155.0)
+        performance = int(_clip(round(1.1 + 0.75 * burden), 0, 3))
+        is_last = i == len(all_days) - 1
+
+        if setting == "inpatient":
+            cbc_prob, chem_prob, vital_prob = 0.95, 0.85, 0.95
+            note_prob = 0.70 if (day in inpt_discharge_days or i == 0) else 0.35
+        elif setting == "emergency":
+            cbc_prob, chem_prob, vital_prob, note_prob = 0.95, 0.90, 0.98, 0.60
+        elif is_mcar:
+            cbc_prob = 0.78
+            chem_prob = 0.65
+            vital_prob = 0.85
+            note_prob = 0.75
+        else:
+            cbc_prob = _expit(0.85 + 0.35 * burden + 0.45 * access)
+            chem_prob = _expit(0.55 + 0.35 * burden + 0.40 * access)
+            vital_prob = _expit(1.40 + 0.25 * burden + 0.35 * access)
+            note_prob = _expit(0.95 + 0.25 * burden + 0.55 * access)
+
+        cbc = chem = None
+        hemoglobin = None
+        comprehensive = False
+        if is_last or rng.random() < cbc_prob:
+            cbc = _cbc(rng, burden)
+            _panel(streams["labs"], day, "CBC_DIFF", cbc)
+            hemoglobin = cbc["hemoglobin"]
+        if is_last or rng.random() < chem_prob:
+            comprehensive = rng.random() < 0.55
+            chem = _chemistry(rng, burden, creatinine, comprehensive)
+            _panel(streams["labs"], day, "CMP" if comprehensive else "BMP", chem)
+        if is_last or rng.random() < vital_prob:
+            _append(streams["vitals"], day, **_vitals(rng, weight, burden, baseline_bp))
+        if is_last or rng.random() < note_prob:
+            text = _note(
+                rng,
+                int(age_at_index + day / DAYS_PER_YEAR),
+                performance,
+                previous_performance,
+                setting == "emergency",
+                hemoglobin,
+                population,
+                clinic,
+            )
+            if not access_text_written and (is_last or i == 0):
+                if access < -0.75:
+                    text += " " + str(rng.choice(_ACCESS_BARRIER_NOTES))
+                elif access > 0.45:
+                    text += " " + str(rng.choice(_ACCESS_STABLE_NOTES))
+                access_text_written = True
+            _append(streams["notes"], day, text=f"{text} ECOG performance status: {performance}.")
+            previous_performance = performance
+
+        diagnoses = [diagnosis]
+        if setting in ("emergency", "inpatient"):
+            diagnoses.append("R06.02" if burden > 0 else "R53.83")
+        if cbc is not None and cbc["hemoglobin"] < 11.2:
+            diagnoses.append("D64.9")
+        if chem is not None and chem["creatinine"] > 1.5:
+            diagnoses.append("N17.9" if burden > 0.8 else "N18.3")
+        for code in comorbidities:
+            if rng.random() < (0.65 if is_last or setting == "inpatient" else 0.30):
+                diagnoses.append(code)
+        diagnoses = list(dict.fromkeys(diagnoses))
+        if setting == "emergency":
+            cpts = ["99284", "99285"] if burden > 0.8 else ["99284"]
+        elif setting == "inpatient":
+            cpts = ["99238" if day in inpt_discharge_days else "99232"]
+        else:
+            cpts = ["99215" if burden > 0.9 else ("99214" if burden > -0.6 else "99213")]
+        _append(streams["encounters"], day, setting=setting, icd10cm=diagnoses, cpt=cpts)
+
+    # PRO-CTCAE surveys with informative within-stream dropout (and MCAR omissions)
+    if include_pros and not drop_pro_patient:
+        survey_rng = np.random.default_rng([seed, patient_id, 13])
+        if not outpt_days_list:
+            outpt_days_list = [all_days[0], all_days[-1]] if len(all_days) >= 2 else [all_days[-1]]
+            visit_burden = [float(frailty)] * len(outpt_days_list)
+        raw_pros = weekly_assessments(
+            survey_rng,
+            np.asarray(outpt_days_list, dtype=int),
+            np.asarray(visit_burden, dtype=float),
+        )
+        for day, form in raw_pros:
+            if is_mcar:
+                keep_p = 0.72
+            elif presence_regime in ("pro_dropout", "mixed"):
+                # Informative dropout: sicker & lower-access patients stop answering in last 60 days!
+                late_penalty = 1.15 if day >= -60 else 0.0
+                keep_p = _expit(1.25 - 0.70 * frailty - 0.45 * max(drift, 0.0) + 0.65 * access - late_penalty * max(0.0, frailty + 0.3 - 0.5 * access))
+            else:
+                keep_p = _expit(1.0 + 0.65 * access - 0.35 * frailty)
+            if survey_rng.random() < keep_p:
+                _append(streams["pros"], day, **form)
+
+    if active_streams is not None:
+        keep_set = set(active_streams)
+        for name in list(streams.keys()):
+            if name not in keep_set:
+                streams[name] = []
+
+    return streams, {
+        "latent_frailty": float(frailty),
+        "latent_access": float(access),
+        "latent_acute": float(acute_factor),
+        "ses_barrier": float(1.0 if access < -0.75 else 0.0),
+    }
+
+
+def presence_feature_dict(streams: dict) -> dict[str, float]:
+    """Observed within-stream and cross-modal presence/burstiness/dropout features for causal DGPs."""
+    lab_days = [float(e["day_from_index"]) for e in streams.get("labs") or ()]
+    vit_days = [float(e["day_from_index"]) for e in streams.get("vitals") or ()]
+    pro_days = [float(e["day_from_index"]) for e in streams.get("pros") or ()]
+    enc_stream = streams.get("encounters") or ()
+    enc_days = [float(e["day_from_index"]) for e in enc_stream]
+    note_days = [float(e["day_from_index"]) for e in streams.get("notes") or ()]
+
+    lab_b14, lab_mgap, lab_drop, lab_c180 = _presence_stats_for_days(lab_days)
+    vit_b14, vit_mgap, vit_drop, vit_c180 = _presence_stats_for_days(vit_days)
+    pro_b14, pro_mgap, pro_drop, pro_c180 = _presence_stats_for_days(pro_days)
+    enc_b14, enc_mgap, enc_drop, enc_c180 = _presence_stats_for_days(enc_days)
+    note_b14, note_mgap, note_drop, note_c180 = _presence_stats_for_days(note_days)
+
+    ed_90 = float(sum(1 for e in enc_stream if e.get("setting") == "emergency" and float(e["day_from_index"]) >= -90))
+    inpt_days = [float(e["day_from_index"]) for e in enc_stream if e.get("setting") == "inpatient"]
+    inpt_rec = math.exp(-max(0.0, -max(inpt_days)) / 60.0) if inpt_days else 0.0
+    n_outpt = sum(1 for e in enc_stream if e.get("setting") == "outpatient")
+    pro_per_outpt = min(5.0, float(len(pro_days)) / float(max(n_outpt, 1))) if (pro_days or n_outpt > 0) else 0.0
+
+    all_days = sorted([*lab_days, *vit_days, *pro_days, *enc_days, *note_days])
+    xm_b7 = float(_max_window(all_days, 7.0))
+    xm_b14 = float(_max_window(all_days, 14.0))
+    n_streams_present = float(sum(1 for d in (lab_days, vit_days, pro_days, enc_days, note_days) if d))
+
+    return {
+        "pres.lab_burst_14d": float(lab_b14),
+        "pres.lab_median_gap": float(math.log1p(lab_mgap)),
+        "pres.lab_dropoff_60d": float(lab_drop),
+        "pres.lab_count_180": float(math.log1p(lab_c180)),
+        "pres.vital_burst_14d": float(vit_b14),
+        "pres.vital_dropoff_60d": float(vit_drop),
+        "pres.vital_count_180": float(math.log1p(vit_c180)),
+        "pres.pro_burst_14d": float(pro_b14),
+        "pres.pro_median_gap": float(math.log1p(pro_mgap)),
+        "pres.pro_dropoff_60d": float(pro_drop),
+        "pres.pro_count_180": float(math.log1p(pro_c180)),
+        "pres.has_pro_stream": 1.0 if pro_days else 0.0,
+        "pres.enc_burst_14d": float(enc_b14),
+        "pres.enc_dropoff_60d": float(enc_drop),
+        "pres.ed_count_90d": ed_90,
+        "pres.inpatient_recency": inpt_rec,
+        "pres.note_burst_14d": float(note_b14),
+        "pres.note_median_gap": float(math.log1p(note_mgap)),
+        "pres.note_dropoff_60d": float(note_drop),
+        "pres.note_count_180": float(math.log1p(note_c180)),
+        "pres.cross_modal_burst_7d": xm_b7,
+        "pres.cross_modal_burst_14d": xm_b14,
+        "pres.pro_per_outpt_ratio": pro_per_outpt,
+        "pres.n_streams_present": n_streams_present,
+    }

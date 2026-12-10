@@ -1,13 +1,15 @@
-"""Raw-unit patient simulator (spec section 3).
+"""Raw-unit patient simulator (spec section 3, 2026-12-09).
 
-Every patient gets three latent factors (frailty ``F``, disease burden ``B``,
-renal reserve ``R``), demographics, dated labs and ECOG assessments at 3–6
-pre-index visits, comorbidities, eight frailty deficits, three partially
-documented (MNAR) variables, and the context's disease features. Values are
-rounded to their written precision when sampled, so every mechanism is a
-function of exactly what the notes can state. Derived quantities (creatinine
-clearance, frailty index, Calvert term, bands) exist only in the table, never
-in text.
+Every patient gets four latent factors (frailty ``F``, disease burden ``B``,
+renal reserve ``R``, healthcare access ``A``), demographics, dated labs and
+ECOG assessments at pre-index visits (whose frequency and recent clustering
+reflect a ``Burden -> Density/Burst <- Access`` collider plus independent MCAR
+variation), comorbidities, eight frailty deficits, four note-documented
+SES/access indicators, three partially documented (MNAR) variables, and the
+context's disease features. Values are rounded to their written precision when
+sampled, so every mechanism is a function of exactly what the notes can state.
+Derived quantities (creatinine clearance, frailty index, SES barrier count,
+Calvert term, bands) exist only in the table, never in text.
 """
 
 from __future__ import annotations
@@ -98,8 +100,67 @@ DEFICITS: tuple[BinaryItem, ...] = (
                                 r"(?:good|strong|adequate) (?:social |family |home )?support",
                                 r"support (?:is )?(?:good|strong|adequate)")),
 )
+
+INSURANCE_LEVELS: tuple[str, ...] = ("commercial", "medicare", "medicaid_uninsured")
+INSURANCE_TEXT: dict[str, str] = {
+    "commercial": "commercial health insurance",
+    "medicare": "Medicare insurance",
+    "medicaid_uninsured": "Medicaid or uninsured coverage",
+}
+INSURANCE_PATTERNS: dict[str, tuple[str, ...]] = {
+    "commercial": (r"\bcommercial (?:health )?(?:insurance|plan|coverage)\b", r"\bprivately insured\b"),
+    "medicare": (r"\bmedicare\b",),
+    "medicaid_uninsured": (r"\bmedicaid\b", r"\buninsured\b", r"\bself[- ]pay\b"),
+}
+
+SES_BINARY: tuple[BinaryItem, ...] = (
+    BinaryItem(
+        "transport_barrier",
+        ("transportation barrier", "transportation barriers", "transport barrier",
+         "transport barriers", "transportation difficulty", "transportation difficulties",
+         "transportation issues", "transportation challenges", "lack of transportation",
+         "limited transportation", "unreliable transportation", "difficulty getting rides",
+         "difficulty with transportation"),
+        "has transportation barriers to clinic appointments",
+        "no transportation barriers to clinic appointments",
+        absent_patterns=(
+            r"(?:reliable|adequate|stable|own|independent) transport(?:ation)?",
+            r"(?:no|denies|without|free of)\s+(?:any\s+|known\s+|reported\s+)?transport(?:ation)? (?:barrier|issue|problem|difficult|challeng)",
+        ),
+    ),
+    BinaryItem(
+        "financial_distress",
+        ("financial distress", "financial hardship", "financial strain",
+         "financial burden", "financial barrier", "financial barriers",
+         "financial concerns", "financial difficulty", "financial difficulties",
+         "difficulty affording", "trouble affording", "unable to afford",
+         "cost barrier", "cost barriers"),
+        "reports financial distress and difficulty affording copays",
+        "no financial distress or difficulty affording care",
+        absent_patterns=(
+            r"(?:denies|no|without|free of)\s+(?:any\s+|known\s+|reported\s+)?financial (?:distress|hardship|strain|burden|barrier|concern|difficult)",
+            r"financially stable",
+            r"(?:no|denies|without)\s+(?:any\s+)?(?:difficulty|trouble) affording",
+        ),
+    ),
+    BinaryItem(
+        "outside_fragmented_care",
+        ("outside hospital", "outside facility", "outside facilities",
+         "outside clinic", "outside clinics", "outside provider",
+         "outside records", "fragmented care", "split care",
+         "incomplete records", "incomplete outside records"),
+        "receives fragmented care at an outside hospital with incomplete records",
+        "receives all oncology care within this health system without outside hospital records",
+        absent_patterns=(
+            r"(?:all|entire|continuity of)\s+(?:oncology\s+|cancer\s+|medical\s+)?care\s+(?:is\s+)?(?:within|at|inside) this (?:health )?(?:system|center|institution)",
+            r"(?:no|without|denies)\s+(?:any\s+)?outside (?:community )?(?:hospital|facility|facilities|clinic|records|care)",
+        ),
+    ),
+)
+
 #: Deficits beyond the binaries: polypharmacy is ``medication_count >= 5``.
 DEFICIT_COLUMNS = tuple(d.name for d in DEFICITS) + ("polypharmacy",)
+SES_COLUMNS = ("insurance_tier", *(s.name for s in SES_BINARY))
 MNAR_VARIABLES = ("pack_years", "alcohol_per_week", "weight_loss_pct")
 
 
@@ -146,16 +207,56 @@ def creatinine_clearance(age, weight, scr, male) -> np.ndarray:
     return np.where(np.asarray(male, dtype=bool), crcl, 0.85 * crcl)
 
 
-def _visit_days(rng: np.random.Generator) -> list[int]:
-    n = int(rng.choice([3, 4, 5, 6], p=[0.25, 0.35, 0.25, 0.15]))
+def max_window_count(days: list[int] | list[float], window: float) -> int:
+    """Maximum number of events falling within any inclusive ``window``-day span."""
+    if not days:
+        return 0
+    sdays = sorted(float(d) for d in days)
+    best = 0
+    left = 0
+    for right, d_r in enumerate(sdays):
+        while d_r - sdays[left] > window:
+            left += 1
+        span = right - left + 1
+        if span > best:
+            best = span
+    return best
+
+
+def _visit_days_collider(burden: float, ses_score: int, rng: np.random.Generator) -> list[int]:
+    """Sample pre-index clinical visit days with Burden -> Density/Burst <- Access collider + MCAR."""
+    lam = 4.0 * np.exp(0.30 * burden - 0.30 * ses_score + rng.normal(0.0, 0.32))
+    n = int(np.clip(rng.poisson(lam), 1, 7))
     last = -int(rng.integers(1, 11))
-    earlier = rng.choice(np.arange(-120, last - 2), size=n - 1, replace=False)
-    return sorted(int(d) for d in earlier) + [last]
+    if n == 1:
+        return [last]
+    # High-burden or MCAR patients can experience a tight acute pre-index visit burst.
+    burst_prob = float(np.clip(0.18 + 0.16 * max(burden, 0.0) - 0.04 * ses_score, 0.05, 0.65))
+    days_set = {last}
+    n_rem = n - 1
+    if rng.random() < burst_prob and n_rem >= 1:
+        n_burst = min(n_rem, int(rng.integers(1, 3)))
+        burst_pool = [d for d in range(max(-20, last - 13), last) if d not in days_set]
+        if burst_pool:
+            picks = rng.choice(burst_pool, size=min(n_burst, len(burst_pool)), replace=False)
+            for d in picks:
+                days_set.add(int(d))
+    n_rem = n - len(days_set)
+    if n_rem > 0:
+        span_lo = -140 if ses_score <= 1 else -110
+        pool = [d for d in range(span_lo, last - 1) if d not in days_set]
+        if pool:
+            picks = rng.choice(pool, size=min(n_rem, len(pool)), replace=False)
+            for d in picks:
+                days_set.add(int(d))
+    return sorted(days_set)
 
 
 def _measurement_visits(n_visits: int, rng: np.random.Generator) -> list[int]:
+    if n_visits <= 1:
+        return [0]
     m = int(min(n_visits, rng.choice([1, 2, 3], p=[0.35, 0.40, 0.25])))
-    last = n_visits - 1 if rng.random() < 0.7 else n_visits - 2
+    last = n_visits - 1 if rng.random() < 0.7 else max(0, n_visits - 2)
     others = rng.choice(np.arange(last), size=min(m - 1, last), replace=False) if last > 0 else []
     return sorted(int(v) for v in others) + [int(last)]
 
@@ -163,8 +264,13 @@ def _measurement_visits(n_visits: int, rng: np.random.Generator) -> list[int]:
 def sample_world(context: ContextSpec, n: int, rng: np.random.Generator, *, with_visits: bool = True) -> World:
     """Sample ``n`` patients of a context (visits and histories when ``with_visits``)."""
 
-    cov = np.array([[1.0, 0.3, 0.0], [0.3, 1.0, 0.0], [0.0, 0.0, 1.0]])
-    F, B, R = rng.multivariate_normal(np.zeros(3), cov, size=n).T
+    cov = np.array([
+        [1.0,  0.3, 0.0, -0.2],
+        [0.3,  1.0, 0.0, -0.2],
+        [0.0,  0.0, 1.0,  0.0],
+        [-0.2, -0.2, 0.0,  1.0],
+    ])
+    F, B, R, A = rng.multivariate_normal(np.zeros(4), cov, size=n).T
     male = rng.random(n) < context.male_fraction
     age = np.clip(np.round(rng.normal(context.age_mean + 1.5 * F, context.age_sd)), context.age_lo,
                   context.age_hi)
@@ -172,15 +278,37 @@ def sample_world(context: ContextSpec, n: int, rng: np.random.Generator, *, with
     bmi = np.clip(rng.normal(26.5 - 1.1 * B - 0.8 * F, 4.0), 16, 45)
     weight = _rounded(bmi * (height / 100.0) ** 2, 1)
 
+    def bern(logit):
+        return rng.random(n) < 1.0 / (1.0 + np.exp(-logit))
+
+    # Explicit note-documented SES & healthcare access barriers (driven by latent access A).
+    ins_cuts = norm.ppf([0.45, 0.78])
+    ins_lat = -0.65 * A + np.sqrt(1.0 - 0.65**2) * rng.normal(size=n)
+    insurance_tier = np.asarray(INSURANCE_LEVELS, dtype=object)[np.searchsorted(ins_cuts, ins_lat)]
+    transport_barrier = bern(-1.35 - 1.10 * A + 0.25 * F)
+    financial_distress = bern(-1.25 - 1.20 * A + 0.20 * B)
+    outside_fragmented_care = bern(-1.20 - 1.00 * A)
+    ses_score = (
+        (insurance_tier == "medicaid_uninsured").astype(int)
+        + transport_barrier.astype(int)
+        + financial_distress.astype(int)
+        + outside_fragmented_care.astype(int)
+    )
+
     table: dict[str, Any] = {
         "patient_index": np.arange(n),
         "latent_frailty": F,
         "latent_burden": B,
         "latent_renal": R,
+        "latent_access": A,
         "age": age.astype(int),
         "male": male,
         "height_cm": height.astype(int),
         "weight_kg": weight,
+        "insurance_tier": insurance_tier,
+        "transport_barrier": transport_barrier,
+        "financial_distress": financial_distress,
+        "outside_fragmented_care": outside_fragmented_care,
     }
 
     # Lab baselines (the value at the latest measurement before rounding noise).
@@ -212,18 +340,33 @@ def sample_world(context: ContextSpec, n: int, rng: np.random.Generator, *, with
     histories: list[dict[str, Any]] = []
     latest = {lab: np.empty(n) for lab in LABS}
     ecog_latest = np.empty(n, dtype=int)
+    note_count_180 = np.empty(n, dtype=float)
+    note_burst_14d = np.empty(n, dtype=float)
+
     if not with_visits:
-        # Same distribution of latest values as the dated path, without histories.
+        # Same distribution of latest values and note cadence as the dated path, without histories.
         for lab, spec in LABS.items():
             kind, scale = noise[lab]
             base = baselines[lab]
             value = base * np.exp(rng.normal(0, scale, n)) if kind == "mult" else base + rng.normal(0, scale, n)
             latest[lab] = np.round(np.clip(value, *clips[lab]), spec.decimals)
         ecog_latest = np.clip(np.round(ecog_latent), 0, 4).astype(int)
+        lam = 4.0 * np.exp(0.30 * B - 0.30 * ses_score + rng.normal(0.0, 0.32, n))
+        n_vis = np.clip(rng.poisson(lam), 1, 7)
+        note_count_180 = n_vis.astype(float)
+        burst_p = np.clip(0.18 + 0.16 * np.maximum(B, 0.0) - 0.04 * ses_score, 0.05, 0.65)
+        has_burst = (rng.random(n) < burst_p) & (n_vis >= 2)
+        extra_b = np.where(has_burst, np.minimum(n_vis - 1, rng.integers(1, 3, size=n)), 0)
+        # Occasional random overlap of non-burst visits within 14d
+        rand_b = np.where((~has_burst) & (n_vis >= 3) & (rng.random(n) < 0.18), 1, 0)
+        note_burst_14d = np.minimum(n_vis, 1 + extra_b + rand_b).astype(float)
+
     for i in range(n if with_visits else 0):
         record: dict[str, Any] = {"labs": {}, "ecog": []}
-        visits = _visit_days(rng)
+        visits = _visit_days_collider(float(B[i]), int(ses_score[i]), rng)
         record["visits"] = visits
+        note_count_180[i] = float(sum(d >= -180 for d in visits))
+        note_burst_14d[i] = float(max_window_count(visits, 14.0))
         for lab, spec in LABS.items():
             idx = _measurement_visits(len(visits), rng)
             series = []
@@ -250,8 +393,10 @@ def sample_world(context: ContextSpec, n: int, rng: np.random.Generator, *, with
     for lab in LABS:
         table[lab] = latest[lab]
     table["ecog"] = ecog_latest
+    table["note_count_180"] = note_count_180
+    table["note_burst_14d"] = note_burst_14d
 
-    # Partially documented (MNAR) variables.
+    # Partially documented (MNAR) variables, gently coupled to SES access barriers.
     smoker = rng.random(n) < 0.65
     pack_years = np.where(smoker, np.round(rng.gamma(2.0, 15.0, n)), 0).astype(int)
     pack_years = np.where(smoker & (pack_years == 0), 1, pack_years)
@@ -260,14 +405,12 @@ def sample_world(context: ContextSpec, n: int, rng: np.random.Generator, *, with
     table["pack_years"] = pack_years
     table["alcohol_per_week"] = alcohol
     table["weight_loss_pct"] = weight_loss_pct
-    table["doc_pack_years"] = rng.random(n) < np.where(pack_years >= 20, 0.95, 0.45)
-    table["doc_alcohol_per_week"] = rng.random(n) < np.where(alcohol >= 14, 0.90, 0.40)
-    table["doc_weight_loss_pct"] = rng.random(n) < np.where(weight_loss_pct >= 10, 0.90, 0.35)
+    ses_pen = 0.07 * ses_score
+    table["doc_pack_years"] = rng.random(n) < np.clip(np.where(pack_years >= 20, 0.95, 0.45) - ses_pen, 0.15, 0.97)
+    table["doc_alcohol_per_week"] = rng.random(n) < np.clip(np.where(alcohol >= 14, 0.90, 0.40) - ses_pen, 0.12, 0.95)
+    table["doc_weight_loss_pct"] = rng.random(n) < np.clip(np.where(weight_loss_pct >= 10, 0.90, 0.35) - ses_pen, 0.12, 0.95)
 
     # Comorbidities (always documented as present or absent).
-    def bern(logit):
-        return rng.random(n) < 1.0 / (1.0 + np.exp(-logit))
-
     crcl_now = creatinine_clearance(age, weight, table["creatinine"], male)
     table["diabetes"] = bern(-1.6 + 0.02 * (age - 60) + 0.25 * F)
     table["heart_failure"] = bern(-2.7 + 0.03 * (age - 60) + 0.4 * F)
@@ -308,11 +451,21 @@ def add_derived(frame: pd.DataFrame) -> None:
     frame["platelet_band"] = np.select([frame["platelets"] < 50, frame["platelets"] < 100], [2, 1], 0)
     frame["ecog_band"] = np.select([frame["ecog"] >= 3, frame["ecog"] == 2], [2, 1], 0)
     frame["log_ldh_ratio"] = np.log(frame["ldh"] / LDH_ULN)
+    if "insurance_tier" in frame.columns:
+        frame["ses_barrier_score"] = (
+            (frame["insurance_tier"] == "medicaid_uninsured").astype(int)
+            + frame["transport_barrier"].astype(int)
+            + frame["financial_distress"].astype(int)
+            + frame["outside_fragmented_care"].astype(int)
+        )
 
 
 def ordinal_code(frame: pd.DataFrame, context: ContextSpec, name: str) -> np.ndarray:
     """Numeric coding of a context feature (level index, 0/1, or the value)."""
 
+    if name == "insurance_tier":
+        lookup = {level: i for i, level in enumerate(INSURANCE_LEVELS)}
+        return frame[name].map(lookup).to_numpy(dtype=float)
     spec = context.feature(name)
     if spec.kind == "categorical":
         lookup = {level: i for i, level in enumerate(spec.levels)}
@@ -321,13 +474,43 @@ def ordinal_code(frame: pd.DataFrame, context: ContextSpec, name: str) -> np.nda
 
 
 def documented_view(frame: pd.DataFrame, context: ContextSpec) -> pd.DataFrame:
-    """What the notes can state about each patient (for the identified-ITE projection)."""
+    """What the notes (and structured streams when present) document for each patient."""
 
     cols: dict[str, Any] = {}
     for name in ("age", "male", "weight_kg", "height_cm", "ecog", "medication_count",
                  "neuropathy_grade", *LABS, *(c.name for c in COMORBIDITIES),
-                 *(d.name for d in DEFICITS)):
-        cols[name] = frame[name].to_numpy(dtype=float)
+                 *(d.name for d in DEFICITS), *(s.name for s in SES_BINARY)):
+        if name in frame.columns:
+            cols[name] = frame[name].to_numpy(dtype=float)
+    if "insurance_tier" in frame.columns:
+        cols["insurance_tier"] = ordinal_code(frame, context, "insurance_tier")
+    for name in (
+        "note_count_180",
+        "note_burst_14d",
+        "crcl_slope_180",
+        "ed_visits_90",
+        "pro_fatigue",
+        "weight_change_180",
+        "ldh_jump_60",
+        "platelet_nadir_180",
+        "anc_cv_180",
+        "days_since_discharge",
+        "lab_burst_14d",
+        "lab_cadence_ratio",
+        "pro_dropoff_60d",
+        "pro_burst_14d",
+        "pro_completion_rate",
+        "has_pro_stream",
+        "cross_modal_burst_7d",
+        "pro_pain_mean",
+        "pro_dyspnea_mean",
+        "pro_appetite_mean",
+        "pro_fatigue_slope",
+        "pro_count_180",
+        "pro_recency_days",
+    ):
+        if name in frame.columns:
+            cols[name] = frame[name].to_numpy(dtype=float)
     for name in MNAR_VARIABLES:
         documented = frame[f"doc_{name}"].to_numpy(dtype=bool)
         cols[name] = np.where(documented, frame[name].to_numpy(dtype=float), np.nan)

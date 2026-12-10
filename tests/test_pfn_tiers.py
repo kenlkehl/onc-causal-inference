@@ -31,9 +31,9 @@ def bundled():
 
 def test_bundled_registry_is_disjoint_from_the_production_training_streams(bundled):
     streams = [
-        # scripts/run_tabular_pfn_v5_h200.sh (seed 42, 45k steps, accumulation 12)
+        # scripts/train_sparse_tabular_causal_pfn_2026-12-09.sh (seed 42, 45k steps, accumulation 12)
         TrainingStream("tabular_prior", seed=42, steps=45_000, grad_accum=12),
-        # the Option B / mmai_v23 stage-3 recipes (seed 42)
+        # MultimodalTabularPFN / mmai_v23 stage-3 recipes (seed 42)
         TrainingStream("mmai_v23", seed=42, steps=5_000, micro_steps=100),
     ]
     bundled.assert_disjoint(streams)
@@ -50,7 +50,7 @@ def test_episode_seeds_are_odd_distinct_and_bounded(bundled):
 
 
 def test_registry_flags_the_legacy_shared_selection_and_final_seeds(bundled):
-    # Before the registry, option_b's mid-training monitor and its final
+    # Before the registry, multimodal_pfn's mid-training monitor and its final
     # evaluation both used seed 42, and mmai_v23 used 777_001 for both.
     data = copy.deepcopy(dict(bundled.data))
     data["generators"]["mmai_v23"]["purposes"]["validation_final"]["base"] = (

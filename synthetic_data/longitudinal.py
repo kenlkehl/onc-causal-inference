@@ -37,9 +37,12 @@ from .llm_client import LLMClient, unwrap_plain_text_document
 from .longitudinal_history import (
     DAYS_PER_YEAR,
     LEGACY_STREAMS,
+    PRESENCE_REGIMES,
     STREAMS,
     history_features,
+    presence_feature_dict,
     simulate_history,
+    simulate_informative_presence_history,
 )
 from .paraphrase_bank import load_paraphrase_bank
 from .pro_ctcae import PRO_ATTRIBUTES, PRO_INSTRUMENT, PRO_SOURCE, RECALL_DAYS
@@ -781,3 +784,464 @@ def longitudinal_main(argv):
     )
     print(f"Wrote {args.dataset_size} longitudinal histories to {path / 'dataset.parquet'}")
     return 0
+
+
+# ==============================================================================
+# INFORMATIVE-PRESENCE, BURSTINESS, & EXHAUSTIVE MODALITY-SUBSET EPISODE ENGINE
+# ==============================================================================
+_ALL_STREAM_SUBSETS_2_3: tuple[tuple[str, ...], ...] = tuple(
+    subset
+    for r in (2, 3)
+    for subset in (
+        tuple(STREAMS[i] for i in range(len(STREAMS)) if (mask >> i) & 1)
+        for mask in range(1, 1 << len(STREAMS))
+        if bin(mask).count("1") == r
+    )
+)
+_SINGLE_STRUCTURED_STREAMS: tuple[tuple[str, ...], ...] = (
+    ("pros",),
+    ("labs",),
+    ("vitals",),
+    ("encounters",),
+)
+
+
+def sample_modality_subset(rng: np.random.Generator) -> tuple[str, ...]:
+    """Sample across all 31 non-empty modality subsets of ``STREAMS``.
+
+    Mixture:
+      * 25%: full 5-stream (``notes, labs, vitals, encounters, pros``)
+      * 20%: 4-stream subsets (50% no-PROs ``notes+labs+vitals+encounters``, 50% other 4-stream)
+      * 20%: random 2- or 3-stream subsets (all 20 combinations covered)
+      * 20%: notes-only (``("notes",)``)
+      * 15%: single-structured-stream-only (evenly across ``pros``, ``labs``, ``vitals``, ``encounters``)
+    """
+    u = float(rng.random())
+    if u < 0.25:
+        return STREAMS
+    if u < 0.45:
+        if rng.random() < 0.50:
+            return ("notes", "labs", "encounters", "vitals")
+        drop = str(rng.choice(("notes", "labs", "encounters", "vitals")))
+        return tuple(s for s in STREAMS if s != drop)
+    if u < 0.65:
+        return _ALL_STREAM_SUBSETS_2_3[int(rng.integers(len(_ALL_STREAM_SUBSETS_2_3)))]
+    if u < 0.85:
+        return ("notes",)
+    return _SINGLE_STRUCTURED_STREAMS[int(rng.integers(len(_SINGLE_STRUCTURED_STREAMS)))]
+
+
+def _std_vec(v: np.ndarray) -> np.ndarray:
+    arr = np.asarray(v, dtype=np.float32)
+    sd = float(arr.std())
+    return ((arr - float(arr.mean())) / sd).astype(np.float32) if sd > 1e-6 else np.zeros_like(arr)
+
+
+def _nl_transform(z: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    mode = str(
+        rng.choice(
+            ["linear", "threshold", "quadratic", "hinge", "saturating", "band", "asym_sig"],
+            p=[0.18, 0.20, 0.18, 0.14, 0.12, 0.10, 0.08],
+        )
+    )
+    if mode == "linear":
+        out = z
+    elif mode == "threshold":
+        out = (z > float(rng.uniform(-0.7, 0.9))).astype(np.float32)
+    elif mode == "quadratic":
+        out = z * z - 1.0
+    elif mode == "hinge":
+        out = np.maximum(z - float(rng.uniform(-0.4, 0.8)), 0.0)
+    elif mode == "saturating":
+        out = np.tanh(float(rng.uniform(0.7, 1.8)) * z)
+    elif mode == "band":
+        lo = float(rng.uniform(-1.2, -0.3))
+        hi = float(rng.uniform(0.3, 1.3))
+        out = ((z < lo) | (z > hi)).astype(np.float32)
+    else:
+        out = expit(float(rng.uniform(1.8, 4.0)) * (z - float(rng.uniform(-0.7, 0.8)))).astype(np.float32)
+    return _std_vec(out)
+
+
+def _orth_interact(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    ac = _std_vec(a)
+    bc = _std_vec(b)
+    prod = ac * bc
+    D = np.stack([np.ones_like(ac), ac, bc], axis=1)
+    coef = np.linalg.solve(D.T @ D + 1e-4 * np.eye(3, dtype=np.float32), D.T @ prod)
+    return _std_vec(prod - D @ coef)
+
+
+def _conjunction_rules(Z: np.ndarray, pool: np.ndarray, n_rules: int, rng: np.random.Generator) -> np.ndarray:
+    n = Z.shape[0]
+    acc = np.zeros(n, dtype=np.float32)
+    for _ in range(n_rules):
+        depth = int(rng.integers(2, min(4, len(pool) + 1)))
+        cols = rng.choice(pool, size=depth, replace=False)
+        rule = np.ones(n, dtype=np.float32)
+        for c in cols:
+            cut = float(rng.uniform(-0.7, 0.9))
+            sign = 1.0 if rng.random() < 0.5 else -1.0
+            if rng.random() < 0.65:
+                cond = (sign * (Z[:, int(c)] - cut) > 0.0).astype(np.float32)
+            else:
+                cond = expit(3.0 * sign * (Z[:, int(c)] - cut)).astype(np.float32)
+            rule *= cond
+        acc += float(rng.normal(0.0, 1.0)) * _std_vec(rule)
+    return _std_vec(acc)
+
+
+def _extract_stream_identifiable_features(
+    streams: dict,
+    active_streams: set[str],
+    design: dict | None,
+    prepared_findings,
+    paraphrase_bank,
+    omit_absent_prob: float,
+    find_rng: np.random.Generator,
+    aux_meta: dict[str, float],
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Extract clinical & presence feature dicts strictly identifiable from ``active_streams``."""
+    clin: dict[str, float] = {}
+    if "labs" in active_streams and streams.get("labs"):
+        for comp in ("hemoglobin", "creatinine", "platelets", "neutrophils_abs", "albumin", "wbc", "sodium"):
+            vals = [
+                (float(p["day_from_index"]), float(it["value"]))
+                for p in streams["labs"]
+                for it in p.get("results") or ()
+                if it.get("component") == comp and it.get("value") is not None
+            ]
+            if vals:
+                clin[f"lab.{comp}.last"] = vals[-1][1]
+                clin[f"lab.{comp}.mean"] = float(np.mean([v for _, v in vals]))
+                clin[f"lab.{comp}.min"] = float(min(v for _, v in vals))
+                clin[f"lab.{comp}.change"] = vals[-1][1] - vals[0][1]
+    if "vitals" in active_streams and streams.get("vitals"):
+        for fld in ("weight_kg", "systolic_mmhg", "pulse_bpm", "spo2_pct", "temperature_c"):
+            vals = [
+                float(v[fld]) for v in streams["vitals"] if v.get(fld) is not None
+            ]
+            if vals:
+                clin[f"vital.{fld}.last"] = vals[-1]
+                clin[f"vital.{fld}.change"] = vals[-1] - vals[0]
+    if "pros" in active_streams and streams.get("pros"):
+        by_key: dict[tuple[str, str], list[float]] = {}
+        for form in streams["pros"]:
+            for r in form.get("responses") or ():
+                if r.get("score") is not None:
+                    by_key.setdefault((r["symptom"], r["attribute"]), []).append(float(r["score"]))
+        for (sym, attr), vals in by_key.items():
+            clin[f"pro.{sym}_{attr}.last"] = vals[-1]
+            clin[f"pro.{sym}_{attr}.mean"] = float(np.mean(vals))
+            clin[f"pro.{sym}_{attr}.change"] = vals[-1] - vals[0]
+    if "encounters" in active_streams and streams.get("encounters"):
+        encs = streams["encounters"]
+        clin["enc.total"] = float(np.log1p(len(encs)))
+        clin["enc.ed_180"] = float(sum(e.get("setting") == "emergency" and float(e["day_from_index"]) >= -180 for e in encs))
+        clin["enc.inpt_180"] = float(sum(e.get("setting") == "inpatient" and float(e["day_from_index"]) >= -180 for e in encs))
+        clin["enc.n_codes"] = float(np.log1p(sum(len(e.get("icd10cm") or ()) for e in encs)))
+        clin["enc.has_anemia"] = float(any("D64.9" in (e.get("icd10cm") or ()) for e in encs))
+        clin["enc.has_aki_ckd"] = float(
+            any(c in ("N17.9", "N18.3") for e in encs for c in (e.get("icd10cm") or ()))
+        )
+    if "notes" in active_streams and streams.get("notes"):
+        last_txt = streams["notes"][-1]["text"]
+        if " ECOG performance status: " in last_txt:
+            try:
+                clin["note.latest_ecog"] = float(last_txt.rsplit(" ECOG performance status: ", 1)[1].rstrip("."))
+            except ValueError:
+                pass
+        clin["note.ses_barrier"] = float(aux_meta.get("ses_barrier", 0.0))
+        if design is not None:
+            note_f = document_findings(
+                streams["notes"],
+                design["candidates"]["note_findings"],
+                find_rng,
+                streams=streams,
+                omit_absent_prob=omit_absent_prob,
+                style_variation=True,
+                prepared=prepared_findings,
+                paraphrase_bank=paraphrase_bank,
+            )
+            for k, v in note_f.items():
+                clin[f"finding.{k}"] = 1.0 if v == "present" else 0.0
+
+    # Presence features strictly visible from active_streams
+    all_pres = presence_feature_dict(streams)
+    pres: dict[str, float] = {}
+    stream_prefix = {
+        "labs": ("pres.lab_",),
+        "vitals": ("pres.vital_",),
+        "pros": ("pres.pro_", "pres.has_pro_stream"),
+        "encounters": ("pres.enc_", "pres.ed_", "pres.inpatient_"),
+        "notes": ("pres.note_",),
+    }
+    for s in active_streams:
+        for k, v in all_pres.items():
+            if any(k.startswith(pref) for pref in stream_prefix[s]):
+                pres[k] = float(v)
+    if len(active_streams) >= 2:
+        pres["pres.cross_modal_burst_7d"] = float(all_pres["pres.cross_modal_burst_7d"])
+        pres["pres.cross_modal_burst_14d"] = float(all_pres["pres.cross_modal_burst_14d"])
+        pres["pres.n_streams_present"] = float(all_pres["pres.n_streams_present"])
+        if "pros" in active_streams and "encounters" in active_streams:
+            pres["pres.pro_per_outpt_ratio"] = float(all_pres["pres.pro_per_outpt_ratio"])
+    return clin, pres
+
+
+def sample_informative_presence_episode(
+    design: dict | None,
+    seed: int,
+    step: int,
+    n_patients: int,
+    *,
+    paraphrase_bank=None,
+    active_streams: tuple[str, ...] | None = None,
+    presence_regime: str | None = None,
+    micro_step: int = 0,
+) -> tuple[list[dict], dict]:
+    """Generate one fast multimodal episode with exhaustive modality subsets, bursts, dropout,
+    and nonlinear/interacting presence/SES/clinical causal equations.
+    """
+    ep_rng = np.random.default_rng([int(seed), int(step), int(micro_step), 91813])
+    streams_tuple = active_streams if active_streams is not None else sample_modality_subset(ep_rng)
+    active_set = set(streams_tuple)
+    regime = presence_regime if presence_regime is not None else str(ep_rng.choice(PRESENCE_REGIMES))
+    omit_absent = float(ep_rng.uniform(0.0, 0.65)) if ep_rng.random() < 0.70 else 0.0
+
+    prepared_findings = None
+    if design is not None and "notes" in active_set:
+        _, note_findings = sanitized_design_candidates(design)
+        prepared_findings = prepare_note_findings(note_findings, paraphrase_bank=paraphrase_bank)
+
+    patient_seed = 2 * (int(seed) * 100_003 + int(step) * 97 + int(micro_step) + 1)
+    q_info = design["question"] if design is not None else None
+
+    raw_streams_list: list[dict] = []
+    clin_dicts: list[dict[str, float]] = []
+    pres_dicts: list[dict[str, float]] = []
+    latents_list: list[dict[str, float]] = []
+    for pid in range(int(n_patients)):
+        st, aux = simulate_informative_presence_history(
+            patient_seed,
+            pid,
+            include_pros=True,
+            question=q_info,
+            presence_regime=regime,
+            active_streams=streams_tuple,
+        )
+        c_d, p_d = _extract_stream_identifiable_features(
+            st,
+            active_set,
+            design,
+            prepared_findings,
+            paraphrase_bank,
+            omit_absent,
+            np.random.default_rng([patient_seed, pid, 41]),
+            aux,
+        )
+        raw_streams_list.append(st)
+        clin_dicts.append(c_d)
+        pres_dicts.append(p_d)
+        latents_list.append(aux)
+
+    # Assemble cohort matrices for clinical and presence features (dropping near-constant cols)
+    clin_keys = sorted({k for d in clin_dicts for k in d})
+    pres_keys = sorted({k for d in pres_dicts for k in d})
+    all_keys = clin_keys + pres_keys
+    n_c_raw = len(clin_keys)
+
+    M_raw = np.zeros((n_patients, len(all_keys)), dtype=np.float32)
+    for i, (cd, pd) in enumerate(zip(clin_dicts, pres_dicts)):
+        for j, k in enumerate(clin_keys):
+            M_raw[i, j] = float(cd.get(k, 0.0))
+        for j, k in enumerate(pres_keys):
+            M_raw[i, n_c_raw + j] = float(pd.get(k, 0.0))
+
+    col_sd = M_raw.std(axis=0)
+    keep_clin = [j for j in range(n_c_raw) if col_sd[j] > 1e-5]
+    keep_pres = [j for j in range(n_c_raw, len(all_keys)) if col_sd[j] > 1e-5]
+    if not keep_clin and not keep_pres:
+        # Degenerate safeguard (e.g., tiny N with constant features)
+        Z_mat = ep_rng.standard_normal((n_patients, 4)).astype(np.float32)
+        keep_clin = [0, 1]
+        keep_pres = [2, 3]
+    else:
+        Z_mat = np.zeros_like(M_raw)
+        for j in (*keep_clin, *keep_pres):
+            Z_mat[:, j] = _std_vec(M_raw[:, j])
+
+    # Choose episode presence-role mode & null-HTE flag
+    is_null_hte = bool(ep_rng.random() < 0.25)
+    is_rct = bool(ep_rng.random() < 0.08)
+    pres_role_mode = str(
+        ep_rng.choice(
+            ["presence_nuisance", "presence_modifier", "presence_both", "presence_unused"],
+            p=[0.30, 0.25, 0.25, 0.20],
+        )
+    )
+    if not keep_pres:
+        pres_role_mode = "presence_unused"
+    if not keep_clin and keep_pres:
+        pres_role_mode = "presence_both" if not is_null_hte else "presence_nuisance"
+
+    clin_arr = np.asarray(keep_clin, dtype=np.int64)
+    pres_arr = np.asarray(keep_pres, dtype=np.int64)
+
+    def _pick(arr: np.ndarray, lo: int, hi: int) -> np.ndarray:
+        if len(arr) == 0:
+            return np.empty(0, dtype=np.int64)
+        k = int(ep_rng.integers(min(lo, len(arr)), min(hi, len(arr)) + 1))
+        return ep_rng.choice(arr, size=max(k, 1), replace=False)
+
+    t_pool = _pick(clin_arr, 2, 5)
+    y_pool = np.unique(np.concatenate([t_pool, _pick(clin_arr, 1, 4)])) if len(clin_arr) else np.empty(0, dtype=np.int64)
+    if pres_role_mode != "presence_unused" and len(pres_arr) > 0:
+        pa_sel = _pick(pres_arr, 1, 4)
+        t_pa, y_pa = [], []
+        for c in pa_sel:
+            u = float(ep_rng.random())
+            if u < 0.50:
+                t_pa.append(int(c))
+                y_pa.append(int(c))
+            elif u < 0.75:
+                t_pa.append(int(c))
+            else:
+                y_pa.append(int(c))
+        if t_pa:
+            t_pool = np.unique(np.concatenate([t_pool, np.asarray(t_pa, dtype=np.int64)]))
+        if y_pa:
+            y_pool = np.unique(np.concatenate([y_pool, np.asarray(y_pa, dtype=np.int64)]))
+
+    # Nonlinear + interacting treatment and baseline outcome equations
+    t_signal = np.zeros(n_patients, dtype=np.float32)
+    if not is_rct and len(t_pool) > 0:
+        phi_t = {int(c): _nl_transform(Z_mat[:, int(c)], ep_rng) for c in t_pool}
+        for c in t_pool:
+            t_signal += float(ep_rng.normal(0.0, 1.0)) * phi_t[int(c)]
+        if len(t_pool) >= 2 and ep_rng.random() < 0.65:
+            for _ in range(int(ep_rng.integers(1, min(4, len(t_pool)) + 1))):
+                a, b = ep_rng.choice(t_pool, size=2, replace=False)
+                t_signal += float(ep_rng.normal(0.0, 0.65)) * _std_vec(phi_t[int(a)] * phi_t[int(b)])
+        if len(t_pool) >= 2 and ep_rng.random() < 0.25:
+            t_signal += 0.55 * _conjunction_rules(Z_mat, t_pool, int(ep_rng.integers(2, 4)), ep_rng)
+
+    y_base = np.zeros(n_patients, dtype=np.float32)
+    if len(y_pool) > 0:
+        phi_y = {int(c): _nl_transform(Z_mat[:, int(c)], ep_rng) for c in y_pool}
+        for c in y_pool:
+            y_base += float(ep_rng.normal(0.0, 1.0)) * phi_y[int(c)]
+        if len(y_pool) >= 2 and ep_rng.random() < 0.70:
+            for _ in range(int(ep_rng.integers(1, min(5, len(y_pool)) + 1))):
+                a, b = ep_rng.choice(y_pool, size=2, replace=False)
+                y_base += float(ep_rng.normal(0.0, 0.60)) * _std_vec(phi_y[int(a)] * phi_y[int(b)])
+        if len(y_pool) >= 2 and ep_rng.random() < 0.25:
+            y_base += 0.55 * _conjunction_rules(Z_mat, y_pool, int(ep_rng.integers(2, 4)), ep_rng)
+
+    # Nonlinear + interacting CATE surface (1D nonlinearities, pairwise interactions, epistasis, conjunctions)
+    ht_part = np.zeros(n_patients, dtype=np.float32)
+    if not is_null_hte:
+        if pres_role_mode in ("presence_modifier", "presence_both") and len(pres_arr) > 0:
+            tau_pool = np.unique(np.concatenate([_pick(pres_arr, 1, 3), _pick(clin_arr, 1, 3)]))
+        else:
+            tau_pool = _pick(clin_arr, 1, 4) if len(clin_arr) else _pick(pres_arr, 1, 3)
+
+        if len(tau_pool) > 0:
+            style = str(ep_rng.choice(["nonlinear_interact", "pure_epistatic", "conjunction"], p=[0.50, 0.25, 0.25]))
+            if style == "pure_epistatic" and len(tau_pool) >= 2:
+                for _ in range(int(ep_rng.integers(1, min(3, len(tau_pool)) + 1))):
+                    a, b = ep_rng.choice(tau_pool, size=2, replace=False)
+                    ht_part += float(ep_rng.normal(0.0, 1.0)) * _orth_interact(Z_mat[:, int(a)], Z_mat[:, int(b)])
+            elif style == "conjunction" and len(tau_pool) >= 2:
+                ht_part += _conjunction_rules(Z_mat, tau_pool, int(ep_rng.integers(2, 5)), ep_rng)
+            else:
+                phi_h = {int(c): _nl_transform(Z_mat[:, int(c)], ep_rng) for c in tau_pool}
+                for c in tau_pool:
+                    ht_part += float(ep_rng.normal(0.0, 1.0)) * phi_h[int(c)]
+                partners = np.unique(np.concatenate([tau_pool, t_pool, y_pool]))
+                if len(partners) >= 2 and ep_rng.random() < 0.70:
+                    for _ in range(int(ep_rng.integers(1, min(4, len(tau_pool) + 1) + 1))):
+                        a = int(ep_rng.choice(tau_pool))
+                        b = int(ep_rng.choice(partners))
+                        if a != b:
+                            ht_part += float(ep_rng.normal(0.0, 0.75)) * _std_vec(
+                                phi_h.get(a, _nl_transform(Z_mat[:, a], ep_rng))
+                                * _nl_transform(Z_mat[:, b], ep_rng)
+                            )
+
+    # Optional independent-sign unmeasured confounder (20%, latent access or frailty)
+    if ep_rng.random() < 0.20:
+        lat_key = "latent_access" if ep_rng.random() < 0.55 else "latent_frailty"
+        u_lat = _std_vec(np.array([d[lat_key] for d in latents_list], dtype=np.float32))
+        u_str = float(ep_rng.uniform(0.25, 0.65))
+        t_signal += (1.0 if ep_rng.random() < 0.5 else -1.0) * u_str * u_lat
+        y_base += (1.0 if ep_rng.random() < 0.5 else -1.0) * u_str * u_lat
+
+    # Calibrate treatment propensities and potential outcomes (75% logOR / 25% additive RD)
+    if is_rct or float(t_signal.std()) < 1e-6:
+        t_lp = np.zeros(n_patients, dtype=np.float64)
+    else:
+        t_lp = _std_vec(t_signal).astype(np.float64) * float(ep_rng.uniform(0.6, 2.0))
+    tx_rate = float(ep_rng.uniform(0.25, 0.75))
+    t_lp = t_lp + _calibrate_intercept(t_lp, tx_rate)
+    true_prop = np.clip(expit(t_lp), 0.02, 0.98)
+
+    y_lp0 = (_std_vec(y_base).astype(np.float64) * float(ep_rng.uniform(0.8, 1.9))) if float(y_base.std()) > 1e-6 else np.zeros(n_patients, dtype=np.float64)
+    ctrl_rate = float(ep_rng.uniform(0.15, 0.78))
+    y_lp0 = y_lp0 + _calibrate_intercept(y_lp0, ctrl_rate)
+
+    if ep_rng.random() < 0.25:
+        # Bounded additive risk-difference scale
+        p0 = np.clip(expit(y_lp0), 0.015, 0.985)
+        ate_rd = float(ep_rng.uniform(-0.20, 0.20))
+        if is_null_hte or float(ht_part.std()) < 1e-6:
+            rd = np.full(n_patients, ate_rd, dtype=np.float64)
+        else:
+            rd = ate_rd + _std_vec(ht_part).astype(np.float64) * float(ep_rng.uniform(0.06, 0.16))
+        p1 = np.clip(p0 + rd, 0.015, 0.985)
+    else:
+        # Logistic log-odds scale
+        ate_lo = float(ep_rng.uniform(-1.1, 1.1))
+        if is_null_hte or float(ht_part.std()) < 1e-6:
+            tau_lo = np.full(n_patients, ate_lo, dtype=np.float64)
+        else:
+            tau_lo = ate_lo + _std_vec(ht_part).astype(np.float64) * float(ep_rng.uniform(0.35, 1.4))
+        p0 = expit(y_lp0)
+        p1 = expit(y_lp0 + tau_lo)
+
+    t_obs = (ep_rng.random(n_patients) < true_prop).astype(np.int64)
+    obs_p = np.where(t_obs == 1, p1, p0)
+    y_obs = (ep_rng.random(n_patients) < obs_p).astype(np.int64)
+
+    rows: list[dict] = []
+    for pid in range(n_patients):
+        st = raw_streams_list[pid]
+        rows.append(
+            dict(
+                patient_id=pid,
+                **st,
+                clinical_text=NOTE_SEPARATOR.join(n["text"] for n in st["notes"]) if st["notes"] else "",
+                treatment_indicator=int(t_obs[pid]),
+                outcome_indicator=int(y_obs[pid]),
+                true_treatment_prob=float(true_prop[pid]),
+                true_outcome_prob=float(obs_p[pid]),
+                true_y0_prob=float(p0[pid]),
+                true_y1_prob=float(p1[pid]),
+                true_ite_prob=float(p1[pid] - p0[pid]),
+                true_y0=float(p0[pid]),
+                true_y1=float(p1[pid]),
+                true_ite=float(p1[pid] - p0[pid]),
+            )
+        )
+
+    prov = {
+        "design_id": design["id"] if design is not None else "presence_sim",
+        "cancer": design["question"]["cancer"] if design is not None else "lung",
+        "width": len(all_keys),
+        "active_streams": list(streams_tuple),
+        "presence_regime": regime,
+        "presence_role_mode": pres_role_mode,
+        "is_null_hte": is_null_hte,
+        "notes_only": streams_tuple == ("notes",),
+    }
+    return rows, prov

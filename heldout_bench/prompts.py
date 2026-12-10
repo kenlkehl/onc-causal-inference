@@ -18,7 +18,7 @@ Rules:
 - Write a finished note. Do not leave placeholders, bracketed reminders, or notes to confirm or document something later.
 - Include every listed fact. Keep every number and unit exactly as written; you may rephrase the words around it and use common clinical abbreviations.
 - A fact that says a finding is absent must be stated as explicitly absent.
-- Do not write anything about weight change, falls, memory or thinking, continence, walking, help with daily activities, or living situation and social support unless it is listed for this note.
+- Do not write anything about weight change, falls, memory or thinking, continence, walking, help with daily activities, living situation and social support, insurance status, transportation, financial distress, or outside-hospital care unless it is listed for this note.
 - Write a laboratory value or a performance status score only where this note's facts list it, exactly as listed. Do not add any other laboratory value or performance status score.
 - Do not mention any cancer treatment, planned therapy, medication for the cancer, research study, or expected course of the illness.
 - Do not say what any finding or test result implies for risk or outcome (do not call a marker favorable, adverse, high-risk, or low-risk), and name tests by what they measure, not by what they are used for. In a pathology or imaging report, the clinical history gives only the diagnosis, not the reason for testing.

@@ -64,17 +64,17 @@ def _inputs(rows: list[dict], n_ctx: int, *, corpus: str = "c01", generator: str
 
 
 def _cfg(**overrides):
-    from oci.longitudinal.option_b import OPTION_A_PRESETS
+    from oci.longitudinal.multimodal_pfn import EXPLICIT_FEATURE_PRESETS
 
-    return replace(OPTION_A_PRESETS[fm.DEFAULT_FEATURE_PRESET], sent_km_k=8, num_km_k=4, lex_tfidf_dim=12,
+    return replace(EXPLICIT_FEATURE_PRESETS[fm.DEFAULT_FEATURE_PRESET], sent_km_k=8, num_km_k=4, lex_tfidf_dim=12,
                    sent_batch_size=7, **overrides)
 
 
 @pytest.mark.parametrize("include_struct", [False, True])
 def test_merged_patient_encodings_match_cohort_encoding(encoder, include_struct):
-    from oci.longitudinal.option_b import (
-        assemble_option_a_features_from_precomputed,
-        extract_option_a_features_and_stream,
+    from oci.longitudinal.multimodal_pfn import (
+        assemble_explicit_features_from_precomputed,
+        extract_explicit_features_and_stream,
     )
 
     bert, tok = encoder
@@ -84,8 +84,8 @@ def test_merged_patient_encodings_match_cohort_encoding(encoder, include_struct)
     cache = fm.PatientEncodingCache(bert, tok, "cpu", cfg, need_note_stream=True)
     plain = fm.cohort_rows(inputs)
     pre = cache.cohort(inputs, plain)
-    Xc, Xq, names = assemble_option_a_features_from_precomputed(pre, 0, 20, 20, 30, cfg, include_struct=include_struct)
-    Xc2, Xq2, names2, ns2 = extract_option_a_features_and_stream(
+    Xc, Xq, names = assemble_explicit_features_from_precomputed(pre, 0, 20, 20, 30, cfg, include_struct=include_struct)
+    Xc2, Xq2, names2, ns2 = extract_explicit_features_and_stream(
         plain[:20], plain[20:], bert, tok, "cpu", cfg, need_note_stream=True, include_struct=include_struct)
     assert names == names2
     for a, b in ((Xc, Xc2), (Xq, Xq2)):
@@ -99,7 +99,7 @@ def test_merged_patient_encodings_match_cohort_encoding(encoder, include_struct)
 
 
 def test_cache_encodes_each_patient_once_per_corpus_and_is_order_free(encoder, monkeypatch):
-    from oci.longitudinal.option_b import assemble_option_a_features_from_precomputed
+    from oci.longitudinal.multimodal_pfn import assemble_explicit_features_from_precomputed
 
     bert, tok = encoder
     cfg = _cfg()
@@ -111,12 +111,12 @@ def test_cache_encodes_each_patient_once_per_corpus_and_is_order_free(encoder, m
 
     small = _inputs(rows[:10] + rows[20:], 10)
     full = _inputs(rows, 20)
-    X_after = assemble_option_a_features_from_precomputed(
+    X_after = assemble_explicit_features_from_precomputed(
         (cache.cohort(small, fm.cohort_rows(small)), cache.cohort(full, fm.cohort_rows(full)))[1],
         0, 20, 20, 30, cfg, include_struct=False)[0]
     assert len(calls) == 30 and len(set(calls)) == 30
     fresh = fm.PatientEncodingCache(bert, tok, "cpu", cfg, need_note_stream=False)
-    X_fresh = assemble_option_a_features_from_precomputed(
+    X_fresh = assemble_explicit_features_from_precomputed(
         fresh.cohort(full, fm.cohort_rows(full)), 0, 20, 20, 30, cfg, include_struct=False)[0]
     assert torch.equal(torch.isnan(X_after), torch.isnan(X_fresh))
     assert torch.equal(torch.nan_to_num(X_after), torch.nan_to_num(X_fresh))
@@ -167,7 +167,7 @@ def _stub_outputs(Xq):
     return logits, torch.zeros(n), None, None
 
 
-class _StubOptionB:
+class _StubMultimodalPFN:
     def __init__(self):
         self.log = []
         self.centers = torch.zeros(1)
@@ -181,9 +181,9 @@ class _StubOptionB:
         return logits, torch.ones_like(logits)
 
 
-def test_option_b_predictor_splits_explicit_and_learned_columns():
-    method = object.__new__(fm.OptionBMethod)
-    method.model = _StubOptionB()
+def test_multimodal_pfn_predictor_splits_explicit_and_learned_columns():
+    method = object.__new__(fm.MultimodalTabularPFNMethod)
+    method.model = _StubMultimodalPFN()
     rng = np.random.default_rng(0)
     Xc, Xq = rng.normal(size=(30, 7)), rng.normal(size=(5, 7))
     out = method._predictor(4)(Xc, np.r_[np.zeros(15), np.ones(15)], np.zeros(30), Xq)

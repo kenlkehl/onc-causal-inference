@@ -2,8 +2,8 @@
 
 This note documents the architectural decisions, empirical diagnostics, and negative results
 behind the production three-stage multimodal CausalPFN pipeline
-([`scripts/train_multimodal_pfn_h200.sh`](../../scripts/train_multimodal_pfn_h200.sh),
-[`oci/longitudinal/option_b.py`](../../oci/longitudinal/option_b.py),
+([`scripts/train_multimodal_tabular_pfn_2026-12-09.sh`](../../scripts/train_multimodal_tabular_pfn_2026-12-09.sh),
+[`oci/longitudinal/multimodal_pfn.py`](../../oci/longitudinal/multimodal_pfn.py),
 [`oci/longitudinal/note_numbers.py`](../../oci/longitudinal/note_numbers.py)).
 
 ## 1. The three-stage production architecture
@@ -25,7 +25,7 @@ with no legacy warm-start chain:
    confounding, nonlinear thresholds, missingness indicators, null-HTE shrinkage, and
    higher-order interactions/epistasis. Frozen permanently thereafter (`--freeze-tabular-head`).
 3. **Stage 3 (from scratch) — Multimodal temporal & note-numeric encoder:** Trains a
-   lightweight 5-stream [`StructuredTemporalEncoder`](../../oci/longitudinal/option_b.py)
+   lightweight 5-stream [`StructuredTemporalEncoder`](../../oci/longitudinal/multimodal_pfn.py)
    (`labs`, `vitals`, `encounters`, `pros`, and chronological notes enriched with HTR's
    [`ChunkNumberSummary`](../../oci/models/htr_number_summary.py) + zero-initialized
    residual embedding adapters) from random initialization directly underneath the frozen
@@ -65,9 +65,9 @@ replacing blurry hashed `LexSVD` with correlation-deduplicated unhashed clinical
 beating OCI's hours-long `Qwen3.6-35B` Stage-2 Ensemble on `RMSE`, `MAE`, `ATE bias`, and
 `Risk RMSE` while approaching its `r = +0.678`).
 
-### Empirical take-home from the completed 6-suite `Option-B v8` evaluation
+### Empirical take-home from the completed 6-suite `MultimodalTabularPFN (2026-12-01)` evaluation
 
-The full 6-suite post-training evaluation of `Option-B v8 (s1300)` (documented in
+The full 6-suite post-training evaluation of `MultimodalTabularPFN (2026-12-01) (s1300)` (documented in
 [`docs/longitudinal_experiments.md`](../longitudinal_experiments.md)) independently confirmed
 both halves of this diagnosis:
 
@@ -80,11 +80,11 @@ both halves of this diagnosis:
   `prop_rmse = 0.1988`, alongside new records on OCI Stage-2 `seed102` (`0.1843 / r +0.674`),
   Suite-2 `risk_rmse` (`0.1622` @ `N=800`, `0.1893` @ `N=200`), and `epistatic_s8` (`0.0826`).
   Enabling balanced multi-note sentence extraction (`cap = 320`) also lifted even zero-shot
-  `PFN-v5 [sent_256]` on Suite 2 (`0.1112 / +0.218 → 0.1102 / +0.242`) and Suite 3
+  `SparseTabularCausalPFN (2026-11-29) [sent_256]` on Suite 2 (`0.1112 / +0.218 → 0.1102 / +0.242`) and Suite 3
   (`0.1762 → 0.1751`).
 - **What `v8`'s remaining gaps confirmed:** Even with 50% tabular replay and a tighter L2-SP
   anchor (`2e-4`), jointly updating `tabular_head` under noisy `notes_only` episodes still
-  left residual head-shrinkage drag on `dense_50_50` (`wr +0.234` vs. frozen `PFN-v5 +0.278`),
+  left residual head-shrinkage drag on `dense_50_50` (`wr +0.234` vs. frozen `SparseTabularCausalPFN (2026-11-29) +0.278`),
   `composite_var_width` (`0.1951` vs. `0.1904`), and `S0/n5000` raw notes (`r +0.444` vs.
   `+0.525` on identical explicit features) — confirming that freezing `tabular_head` outright
   is strictly cleaner than balancing replay ratios against noisy-note drift.
@@ -151,7 +151,7 @@ zero overhead once `step > 250`:
 ### Negative results (explicitly tested and rejected on `S0/n5000/seed101`)
 
 To prevent wasted future iterations, four plausible alternatives were tested under identical
-5-fold frozen `PFN-v5` raw-note evaluation (baseline `+Lex64`: `RMSE = 0.1312`, `r = +0.525`)
+5-fold frozen `SparseTabularCausalPFN (2026-11-29)` raw-note evaluation (baseline `+Lex64`: `RMSE = 0.1312`, `r = +0.525`)
 and **rejected**:
 
 - **Finer unsupervised `SentKM-1024` (`RMSE = 0.1377`, `r = +0.442`):** Fragmented recurring
@@ -176,10 +176,10 @@ The full `1,500`-step frozen-head run (`artifacts/multimodal_causal_pfn`, `best_
 at `step 100`, `head_drift_rms = 0.0` at every step) and all three post-training evaluations
 (`eval_n5000_1000studies.json`, `eval_v23_validation.json`, `eval_full_suite/`) produced a
 clean, decisive controlled comparison across three regimes: (1) zero-shot frozen
-`PFN-v5 [sent_256_num_128_tfidf_192]`, (2) 3-stage **frozen-head** multimodal (`s100`), and
-(3) 3-stage **unfrozen-head** `Option-B v8 (s1300)`:
+`SparseTabularCausalPFN (2026-11-29) [sent_256_num_128_tfidf_192]`, (2) 3-stage **frozen-head** multimodal (`s100`), and
+(3) 3-stage **unfrozen-head** `MultimodalTabularPFN (2026-12-01) (s1300)`:
 
-| Benchmark | `PFN-v5 [DedupTFIDF-192]` *(zero-shot)* | **Frozen-Head Stage 3 (`s100`)** | **Unfrozen `Option-B v8 (s1300)`** |
+| Benchmark | `SparseTabularCausalPFN (2026-11-29) [DedupTFIDF-192]` *(zero-shot)* | **Frozen-Head Stage 3 (`s100`)** | **Unfrozen `MultimodalTabularPFN (2026-12-01) (s1300)`** |
 |---|---:|---:|---:|
 | `mmai/v23` `validation` (`64` studies) | `0.1284 / wr +0.122` *(notes-only `+0.049`)* | `0.1284 / wr +0.122` *(notes-only `+0.058`)* | **`0.1234 / wr +0.160`** *(notes-only **`+0.081`**)* |
 | Suite 2: `22` Realistic Full-LLM (`N=800`) | `0.1120 / wr +0.259 / prop 0.1562` | `0.1120 / wr +0.252 / prop 0.1569` | **`0.1075 / wr +0.272 / pr +0.793`** |
@@ -205,7 +205,7 @@ clean, decisive controlled comparison across three regimes: (1) zero-shot frozen
 2. **Confirmed limitation of 100% freezing `tabular_head` (`tabular_lr = 0.0`):**
    - Even with healthy gradients into `StructuredTemporalEncoder` and `ChunkNumberSummary`,
      keeping `tabular_head` **completely frozen** left `Frozen-Head (s100)` virtually tied with
-     zero-shot `PFN-v5 [same features]` across `mmai/v23` (`0.1284 vs 0.1284`, modest `notes_only`
+     zero-shot `SparseTabularCausalPFN (2026-11-29) [same features]` across `mmai/v23` (`0.1284 vs 0.1284`, modest `notes_only`
      `within_r` lift `+0.049 → +0.058`), Suite 2 (`0.1120 vs 0.1120`), and Suite 3
      (`0.1762 vs 0.1758`), while trailing unfrozen `v8` substantially on `mmai/v23` (`-0.0050`),
      Suite 2 `N=800` (`-0.0045`), and the `1,000`-study held-out (`-0.0041`).
@@ -215,8 +215,8 @@ clean, decisive controlled comparison across three regimes: (1) zero-shot frozen
      study layers), the frozen head down-weights dense composite `32`-d learned temporal columns
      `Z` whenever explicit columns are present, and cannot adapt to the joint correlation geometry
      of `[structured + SentKM + NumKM + DedupTFIDF + Z]`.
-3. **Implemented unified recipe (`scripts/train_multimodal_pfn_h200.sh`, `artifacts/multimodal_causal_pfn_coadapt`):**
-   - Implemented directly in `oci/longitudinal/option_b.py` via `--tabular-freeze-steps 250`
+3. **Implemented unified recipe (`scripts/train_multimodal_tabular_pfn_2026-12-09.sh`, `artifacts/archive/MultimodalTabularPFN_2026-12-03`):**
+   - Implemented directly in `oci/longitudinal/multimodal_pfn.py` via `--tabular-freeze-steps 250`
      and `--detach-head-on-notes-only` as a **two-phase self-contained Stage 3** (preserving
      zero legacy warm-starts; `FREEZE_TABULAR_HEAD=1` retains the permanent frozen-head option):
      - **Phase 3a (steps `1..250`, frozen head + annealed warmup):** Holds `tabular_head`
@@ -233,9 +233,9 @@ clean, decisive controlled comparison across three regimes: (1) zero-shot frozen
        head learns to route `Z` and multimodal structure without incurring `v8`'s `-18%`
        `notes_only` CATE shrinkage.
 
-## 7. Empirical validation of the 2-phase selective co-adaptation pipeline (`artifacts/multimodal_causal_pfn_coadapt`)
+## 7. Empirical validation of the 2-phase selective co-adaptation pipeline (`artifacts/archive/MultimodalTabularPFN_2026-12-03`)
 
-Running [`scripts/train_multimodal_pfn_h200.sh`](../../scripts/train_multimodal_pfn_h200.sh)
+Running [`scripts/train_multimodal_tabular_pfn_2026-12-09.sh`](../../scripts/train_multimodal_tabular_pfn_2026-12-09.sh)
 cleanly from scratch (`1,500` steps in `12.82h` on 1× H200, `best_checkpoint.pt` at `step 1,200`,
 zero legacy warm-start) confirmed every hypothesis from Section 6:
 
@@ -245,9 +245,9 @@ zero legacy warm-start) confirmed every hypothesis from Section 6:
   (`sel = 0.0979`, beating the entire 1,500-step frozen-head run `0.0987` in 50 steps) and
   converged smoothly to `sel = 0.0955` (`s1,200`) with `1.71 / 8` detached `notes_only`
   micro-steps/step, `-20%` smaller head drift than `v8` (`0.000321` vs. `0.000401`), and
-  **higher** pure-tabular `role_auroc` (`0.8332`) than step-0 frozen `PFN-v5` (`0.8326`).
+  **higher** pure-tabular `role_auroc` (`0.8332`) than step-0 frozen `SparseTabularCausalPFN (2026-11-29)` (`0.8326`).
 
-| Benchmark | `PFN-v5 [DedupTFIDF-192]` | `Frozen-Head (s100)` | `Option-B v8 (s1300)` | **`2-Phase Selective Co-Adapt (s1200)`** |
+| Benchmark | `SparseTabularCausalPFN (2026-11-29) [DedupTFIDF-192]` | `Frozen-Head (s100)` | `MultimodalTabularPFN (2026-12-01) (s1300)` | **`2-Phase Selective Co-Adapt (s1200)`** |
 |---|---:|---:|---:|---:|
 | **Suite 1: Stage-2 `seed101`** *(RMSE / `r` / `rho`)* | `0.1221 / +0.447 / +0.410` | `0.1221 / +0.447 / +0.410` | `0.1185 / +0.416 / +0.404` | **`0.1127 / +0.490 / +0.477`** *(new best!)* |
 | **Suite 2: `22` Full-LLM (`N=800`)** *(cate / `wr` / risk / prop)* | `0.1120 / +0.259 / 0.1642 / 0.1563` | `0.1120 / +0.252 / 0.1643 / 0.1569` | `0.1075 / +0.272 / 0.1622 / 0.1573` | **`0.1064 / +0.297 / 0.1596 / 0.1496`** *(sweeps all 6!)* |
@@ -258,7 +258,7 @@ zero legacy warm-start) confirmed every hypothesis from Section 6:
 | **`nemotron_5000` `1,000`-study** *(cate / `wr` / ate)* | — | `0.0869 / +0.405 / 0.0295` | `0.0828` / **`+0.454`** / `0.0280` | **`0.0827`** / `+0.451` / **`0.0278`** *(0 unseen-cancer drop)* |
 | **`S0/n5000/seed101` Raw Notes (`N_ctx=4k`, 5 folds, zero LLM)** *(RMSE / `r` / `rho` / prop)* | **`0.1348 / +0.665 / +0.669`** / `0.2102` | `0.1366 / +0.634 / +0.645` / `0.2102` | `0.1364 / +0.444 / +0.463` / `0.2135` | `0.1378 / +0.613 / +0.621` / **`0.2086`** *(+0.169 `r` over `v8`!)* |
 
-*(Note on `S0/n5000/seed101` raw notes, `artifacts/multimodal_causal_pfn_coadapt/eval_n5000_s0_seed101.json`, `124.8s` total on H200: on this single-baseline `N_ctx = 4,000` cohort, all three `sent_256_num_128_tfidf_192` pipelines beat OCI's hours-long `Qwen3.6-35B` Stage-2 Ensemble [`0.1452 / MAE 0.1228 / bias +0.1150 / Risk 0.1685`] on RMSE/MAE/bias and leap `+0.169` to `+0.221` Pearson `r` over `Option-B v8 [+Lex64]`; untouched `PFN-v5 [DedupTFIDF-192]` beats both `Co-Adapt` and `Frozen-Head [E2E]` on every metric except Propensity [`RMSE 0.1348 / r +0.665 / rho +0.669 / sd 0.0971`, within `0.013 r` of OCI's LLM pipeline in `~84s`], because Phase-3b co-adaptation on noisy hybrid multimodal episodes still added CATE conservatism that attenuated `Cr` modifier gating at `N_ctx = 4,000` [`sd 0.0971 → 0.0769`], and `always_screen_learned_cols=True` injects 32 unused dense temporal `Z` columns even on static-baseline cohorts.)*
+*(Note on `S0/n5000/seed101` raw notes, `artifacts/archive/MultimodalTabularPFN_2026-12-03/eval_n5000_s0_seed101.json`, `124.8s` total on H200: on this single-baseline `N_ctx = 4,000` cohort, all three `sent_256_num_128_tfidf_192` pipelines beat OCI's hours-long `Qwen3.6-35B` Stage-2 Ensemble [`0.1452 / MAE 0.1228 / bias +0.1150 / Risk 0.1685`] on RMSE/MAE/bias and leap `+0.169` to `+0.221` Pearson `r` over `MultimodalTabularPFN (2026-12-01) [+Lex64]`; untouched `SparseTabularCausalPFN (2026-11-29) [DedupTFIDF-192]` beats both `Co-Adapt` and `Frozen-Head [E2E]` on every metric except Propensity [`RMSE 0.1348 / r +0.665 / rho +0.669 / sd 0.0971`, within `0.013 r` of OCI's LLM pipeline in `~84s`], because Phase-3b co-adaptation on noisy hybrid multimodal episodes still added CATE conservatism that attenuated `Cr` modifier gating at `N_ctx = 4,000` [`sd 0.0971 → 0.0769`], and `always_screen_learned_cols=True` injects 32 unused dense temporal `Z` columns even on static-baseline cohorts.)*
 
 This closes the design loop cleanly: **Phase-3a frozen-head warmup** removes the need for any
 legacy warm-start chain, **Phase-3b gentle co-adaptation** unlocks full utilization of the 32

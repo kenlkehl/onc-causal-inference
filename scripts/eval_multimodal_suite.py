@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Production Option A (and Option B head-to-head) evaluation suite for Tabular / Option B PFNs.
+"""Production explicit-feature and MultimodalTabularPFN evaluation suite.
 
 Evaluates:
   Suite 1: Real OCI Stage-2 extracted all-evidence catalogs (S0/n1000/seed101 & seed102, raw unmasked)
@@ -9,9 +9,10 @@ Evaluates:
   Suite 4: Complex tabular oracle stress cohorts (/data1/ken/pcori_dev/oci_bench_complex/:
            S7..S12b + 5 non-NSCLC oncology contexts under multi_context/)
 
-Compares SparseTabularCausalPFN (zero-shot Option A feature presets) head-to-head
-against Longitudinal Run 5 and one or more Option B checkpoints (--option-b-run-dir,
-repeatable) and optional extra Tabular checkpoints (--extra-tabular-dir, repeatable).
+Compares SparseTabularCausalPFN (zero-shot explicit multimodal feature presets) head-to-head
+against Longitudinal Run 5 and one or more MultimodalTabularPFN checkpoints
+(--multimodal-run-dir, repeatable) and optional extra Tabular checkpoints
+(--extra-tabular-dir, repeatable).
 Derives model version labels and cohort counts dynamically from checkpoint directories
 and discovered datasets. Saves structured JSON and a Markdown report.
 """
@@ -38,10 +39,10 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from oci.longitudinal.option_b import (
-    OPTION_A_PRESETS,
-    assemble_option_a_features_from_precomputed,
-    load_option_b_run,
+from oci.longitudinal.multimodal_pfn import (
+    EXPLICIT_FEATURE_PRESETS,
+    assemble_explicit_features_from_precomputed,
+    load_multimodal_pfn_run,
     precompute_cohort_raw_features,
 )
 from oci.longitudinal.training import load_run as load_longitudinal_run
@@ -182,16 +183,16 @@ def infer_tabular_names(run_dir: Path | str | None) -> tuple[str, str]:
     return f"Tabular ({name})", f"PFN ({name})"
 
 
-def infer_option_b_names(run_dir: Path | str | None) -> tuple[str, str]:
-    """Infer human title and short table prefix from an Option B checkpoint directory name."""
+def infer_multimodal_names(run_dir: Path | str | None) -> tuple[str, str]:
+    """Infer human title and short table prefix from a MultimodalTabularPFN checkpoint directory name."""
     if not run_dir:
-        return "Option B", "Option-B"
+        return "MultimodalTabularPFN", "MultimodalPFN"
     name = Path(run_dir).name
     m = _VERSION_TAG_RE.search(name)
     if m:
         ver = m.group(1).lower()
-        return f"Option B ({ver})", f"Option-B {ver}"
-    return f"Option B ({name})", f"Option-B ({name})"
+        return f"MultimodalTabularPFN ({ver})", f"MultimodalPFN {ver}"
+    return f"MultimodalTabularPFN ({name})", f"MultimodalPFN ({name})"
 
 
 def _suite_cohort_count(suite: dict | None) -> int | None:
@@ -435,7 +436,7 @@ def run_multimodal_cohort_suite(
     tokenizer,
     run5_model,
     run5_label: str,
-    option_b_models: list[tuple[str, object]],
+    multimodal_models: list[tuple[str, object]],
     presets: list[str],
     n_ctx_list: tuple[int, ...],
     device: str,
@@ -461,8 +462,8 @@ def run_multimodal_cohort_suite(
             method_names.append(f"{et_label} [{p}]")
     if run5_model is not None:
         method_names.append(run5_label)
-    for ob_label, _ in option_b_models:
-        method_names.append(ob_label)
+    for mm_label, _ in multimodal_models:
+        method_names.append(mm_label)
 
     # Track overall and per-group records
     overall: dict[int, dict[str, list[dict]]] = {
@@ -490,21 +491,27 @@ def run_multimodal_cohort_suite(
         cohort_id = f"cohort_{processed:04d}"
         processed += 1
 
-        need_num_any = any(OPTION_A_PRESETS[p].num_km_k > 0 for p in all_presets) or any(
-            getattr(ob_m.feature_cfg, "num_km_k", 0) > 0 for _, ob_m in option_b_models
+        need_num_any = any(EXPLICIT_FEATURE_PRESETS[p].num_km_k > 0 for p in all_presets) or any(
+            getattr(mm_m.feature_cfg, "num_km_k", 0) > 0 for _, mm_m in multimodal_models
         )
         need_tfidf_any = any(
-            getattr(OPTION_A_PRESETS[p], "lex_tfidf_dim", 0) > 0 for p in all_presets
+            getattr(EXPLICIT_FEATURE_PRESETS[p], "lex_tfidf_dim", 0) > 0 for p in all_presets
         ) or any(
-            getattr(ob_m.feature_cfg, "lex_tfidf_dim", 0) > 0 for _, ob_m in option_b_models
+            getattr(mm_m.feature_cfg, "lex_tfidf_dim", 0) > 0 for _, mm_m in multimodal_models
         )
         need_ns_any = any(
-            getattr(getattr(ob_m, "temporal_encoder", None), "has_note_numeric", False)
-            for _, ob_m in option_b_models
+            getattr(getattr(mm_m, "temporal_encoder", None), "has_note_numeric", False)
+            for _, mm_m in multimodal_models
         )
-        need_bal_any = any(OPTION_A_PRESETS[p].use_balanced_sentences for p in all_presets) or any(
-            getattr(ob_m.feature_cfg, "use_balanced_sentences", False)
-            for _, ob_m in option_b_models
+        need_bal_any = any(EXPLICIT_FEATURE_PRESETS[p].use_balanced_sentences for p in all_presets) or any(
+            getattr(mm_m.feature_cfg, "use_balanced_sentences", False)
+            for _, mm_m in multimodal_models
+        )
+        need_presence_any = any(
+            getattr(EXPLICIT_FEATURE_PRESETS[p], "include_presence_features", False) for p in all_presets
+        ) or any(
+            getattr(mm_m.feature_cfg, "include_presence_features", False)
+            for _, mm_m in multimodal_models
         )
         pre = precompute_cohort_raw_features(
             rows,
@@ -512,6 +519,7 @@ def run_multimodal_cohort_suite(
             backbone=backbone,
             tokenizer=tokenizer,
             need_nadir_peak=True,
+            need_presence=need_presence_any,
             need_icd=True,
             need_lex=True,
             need_tfidf=need_tfidf_any,
@@ -533,8 +541,8 @@ def run_multimodal_cohort_suite(
 
             cached_explicit: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
             for preset in all_presets:
-                fcfg = OPTION_A_PRESETS[preset]
-                Xc, Xq, _ = assemble_option_a_features_from_precomputed(
+                fcfg = EXPLICIT_FEATURE_PRESETS[preset]
+                Xc, Xq, _ = assemble_explicit_features_from_precomputed(
                     pre, 0, eff_ctx, q_start, q_end, fcfg
                 )
                 cached_explicit[preset] = (Xc, Xq)
@@ -581,25 +589,25 @@ def run_multimodal_cohort_suite(
                 overall[n_ctx][run5_label].append(rec5)
                 grp_bucket[n_ctx][run5_label].append(rec5)
 
-            for ob_label, ob_model in option_b_models:
-                # Reuse precomputed explicit Option-A features & note stream matching Option B's config!
-                ob_Xc, ob_Xq, _ = assemble_option_a_features_from_precomputed(
-                    pre, 0, eff_ctx, q_start, q_end, ob_model.feature_cfg
+            for mm_label, mm_model in multimodal_models:
+                # Reuse precomputed explicit multimodal features & note stream matching the model's config!
+                mm_Xc, mm_Xq, _ = assemble_explicit_features_from_precomputed(
+                    pre, 0, eff_ctx, q_start, q_end, mm_model.feature_cfg
                 )
-                ob_ns = None
+                mm_ns = None
                 if pre.note_stream is not None and getattr(
-                    getattr(ob_model, "temporal_encoder", None), "has_note_numeric", False
+                    getattr(mm_model, "temporal_encoder", None), "has_note_numeric", False
                 ):
                     ns_ctx = pre.note_stream.slice_patients(0, eff_ctx)
                     ns_q = pre.note_stream.slice_patients(q_start, q_end)
                     # Concatenate context + query note streams cleanly when eff_ctx < q_start
                     if eff_ctx == q_start:
-                        ob_ns = pre.note_stream.slice_patients(0, q_end)
+                        mm_ns = pre.note_stream.slice_patients(0, q_end)
                     else:
                         from oci.longitudinal.note_numbers import NoteNumericStreamData
 
                         n_c_notes = len(ns_ctx.note_embs)
-                        ob_ns = NoteNumericStreamData(
+                        mm_ns = NoteNumericStreamData(
                             note_embs=torch.cat([ns_ctx.note_embs, ns_q.note_embs], dim=0),
                             note_times=torch.cat([ns_ctx.note_times, ns_q.note_times], dim=0),
                             note_days=ns_ctx.note_days + ns_q.note_days,
@@ -610,16 +618,16 @@ def run_multimodal_cohort_suite(
                                 [ns_ctx.mention_note_idx, ns_q.mention_note_idx + n_c_notes], dim=0
                             ),
                         )
-                ol_b, pl_b, sc_b, _ = ob_model.forward_multimodal_from_explicit(
-                    ob_Xc,
-                    ob_Xq,
+                ol_b, pl_b, sc_b, _ = mm_model.forward_multimodal_from_explicit(
+                    mm_Xc,
+                    mm_Xq,
                     rows[:eff_ctx],
                     rows[q_start:q_end],
                     t_ctx=t_c,
                     y_ctx=y_c,
-                    note_stream=ob_ns,
+                    note_stream=mm_ns,
                 )
-                mb, _ = ob_model.risk_stats(ol_b, sc_b)
+                mb, _ = mm_model.risk_stats(ol_b, sc_b)
                 p0_b, p1_b = mb.float().cpu().unbind(dim=1)
                 recb = {
                     "p0": p0_b.numpy(),
@@ -629,8 +637,8 @@ def run_multimodal_cohort_suite(
                     "t1": t1_q,
                     "te": te_q,
                 }
-                overall[n_ctx][ob_label].append(recb)
-                grp_bucket[n_ctx][ob_label].append(recb)
+                overall[n_ctx][mm_label].append(recb)
+                grp_bucket[n_ctx][mm_label].append(recb)
 
         if idx % 4 == 0 or idx == len(cohort_items):
             print(
@@ -807,7 +815,7 @@ def build_markdown_summary(payload: dict) -> str:
         tab_title = str(meta["tabular_name"])
 
     lines = [
-        f"# Option A / {tab_title} Evaluation Summary",
+        f"# Explicit Multimodal / {tab_title} Evaluation Summary",
         "",
         f"- **{tab_title} checkpoint:** `{tab_dir}` (step `{tab_step}`)",
     ]
@@ -818,15 +826,15 @@ def build_markdown_summary(payload: dict) -> str:
         lines.append(
             f"- **Longitudinal Run 5 checkpoint:** `{meta['run5_dir']}` (step `{meta['run5_step']}`)"
         )
-    ob_runs = meta.get("option_b_runs")
-    if ob_runs:
-        for ob in ob_runs:
-            ob_title = ob.get("name") or infer_option_b_names(ob.get("dir"))[0]
-            lines.append(f"- **{ob_title} checkpoint:** `{ob['dir']}` (step `{ob['step']}`)")
-    elif meta.get("option_b_step") is not None:
-        ob_title = meta.get("option_b_name") or infer_option_b_names(meta.get("option_b_dir"))[0]
+    mm_runs = meta.get("multimodal_runs")
+    if mm_runs:
+        for mm in mm_runs:
+            mm_title = mm.get("name") or infer_multimodal_names(mm.get("dir"))[0]
+            lines.append(f"- **{mm_title} checkpoint:** `{mm['dir']}` (step `{mm['step']}`)")
+    elif meta.get("multimodal_step") is not None:
+        mm_title = meta.get("multimodal_name") or infer_multimodal_names(meta.get("multimodal_dir"))[0]
         lines.append(
-            f"- **{ob_title} checkpoint:** `{meta['option_b_dir']}` (step `{meta['option_b_step']}`)"
+            f"- **{mm_title} checkpoint:** `{meta['multimodal_dir']}` (step `{meta['multimodal_step']}`)"
         )
     lines.append("")
 
@@ -948,10 +956,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-baselines", action="store_true", help="Skip the classical baselines.")
     p.add_argument(
         "--tabular-dir",
-        "--tabular-v4-dir",
         dest="tabular_dir",
         type=Path,
-        default=REPO / "artifacts/tabular_causal_pfn_v5_h200",
+        default=REPO / "artifacts/SparseTabularCausalPFN_2026-12-09",
     )
     p.add_argument(
         "--extra-tabular-dir",
@@ -963,9 +970,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--extra-tabular-presets",
         nargs="+",
-        choices=sorted(OPTION_A_PRESETS),
+        choices=sorted(EXPLICIT_FEATURE_PRESETS),
         default=None,
-        help="Option A presets to evaluate on --extra-tabular-dir models (defaults to --presets / --complex-presets).",
+        help="Explicit feature presets to evaluate on --extra-tabular-dir models (defaults to --presets / --complex-presets).",
     )
     p.add_argument(
         "--backbone-path",
@@ -975,14 +982,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--run5-dir",
         type=Path,
-        default=REPO / "artifacts/longitudinal_tinyoncbert_v5",
+        default=REPO / "artifacts/archive/CausalStudyModel_2026-11-18",
     )
     p.add_argument(
-        "--option-b-run-dir",
+        "--multimodal-run-dir",
         action="append",
         type=Path,
         default=[],
-        help="Trained Option B checkpoint directory (repeatable for head-to-head comparisons).",
+        help="Trained MultimodalTabularPFN checkpoint directory (repeatable for head-to-head comparisons).",
     )
     p.add_argument(
         "--output-dir",
@@ -1018,14 +1025,21 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--presets",
         nargs="+",
-        choices=sorted(OPTION_A_PRESETS),
-        default=["sent_256", "struct_only", "sent_256_lex_128", "option_a_temp128", "option_a_full"],
+        choices=sorted(EXPLICIT_FEATURE_PRESETS),
+        default=[
+            "sent_256",
+            "struct_only",
+            "sent_256_lex_128",
+            "explicit_temp128",
+            "explicit_full",
+            "multimodal_presence_2026-12-09",
+        ],
     )
     p.add_argument(
         "--complex-presets",
         nargs="+",
-        choices=sorted(OPTION_A_PRESETS),
-        default=["sent_256", "option_a_full"],
+        choices=sorted(EXPLICIT_FEATURE_PRESETS),
+        default=["sent_256", "multimodal_presence_2026-12-09"],
     )
     p.add_argument("--skip-stage2", action="store_true")
     p.add_argument(
@@ -1089,33 +1103,33 @@ def main() -> None:
             run5_label = _unique_label(f"Longitudinal Run 5 (s{run5_step})", seen_labels, args.run5_dir.name)
             print(f"Loaded {run5_label}", flush=True)
 
-    option_b_models: list[tuple[str, object]] = []
-    option_b_meta: list[dict] = []
-    for ob_dir in args.option_b_run_dir:
-        if not ob_dir.is_dir():
-            print(f"[warn] Skipping missing Option B dir: {ob_dir}", flush=True)
+    multimodal_models: list[tuple[str, object]] = []
+    multimodal_meta: list[dict] = []
+    for mm_dir in args.multimodal_run_dir:
+        if not mm_dir.is_dir():
+            print(f"[warn] Skipping missing MultimodalTabularPFN dir: {mm_dir}", flush=True)
             continue
-        ob_m, ob_s = load_option_b_run(
-            ob_dir,
+        mm_m, mm_s = load_multimodal_pfn_run(
+            mm_dir,
             device=dev,
-            prefer_best=True,
+            prefer_best=False,
             backbone_override=args.backbone_path,
         )
-        ob_step = int(ob_s.get("step", -1))
-        ob_title, ob_prefix = infer_option_b_names(ob_dir)
-        ob_label = _unique_label(f"{ob_prefix} (s{ob_step})", seen_labels, ob_dir.name)
-        option_b_models.append((ob_label, ob_m))
-        option_b_meta.append(
-            {"dir": str(ob_dir), "step": ob_step, "name": ob_title, "label": ob_label}
+        mm_step = int(mm_s.get("step", -1))
+        mm_title, mm_prefix = infer_multimodal_names(mm_dir)
+        mm_label = _unique_label(f"{mm_prefix} (s{mm_step})", seen_labels, mm_dir.name)
+        multimodal_models.append((mm_label, mm_m))
+        multimodal_meta.append(
+            {"dir": str(mm_dir), "step": mm_step, "name": mm_title, "label": mm_label}
         )
-        print(f"Loaded {ob_title} ({ob_label})", flush=True)
+        print(f"Loaded {mm_title} ({mm_label})", flush=True)
 
     tabular_models: list[tuple[str, object]] = [(tab_label, tab_model)]
     tabular_models.extend(extra_tabular_models)
-    for ob_label, ob_m in option_b_models:
-        tabular_models.append((f"{ob_label} [tab-head]", ob_m.tabular_head))
+    for mm_label, mm_m in multimodal_models:
+        tabular_models.append((f"{mm_label} [tab-head]", mm_m.tabular_head))
 
-    first_ob = option_b_meta[0] if option_b_meta else None
+    first_mm = multimodal_meta[0] if multimodal_meta else None
     payload: dict = {
         "meta": {
             "device": dev,
@@ -1127,11 +1141,11 @@ def main() -> None:
             "backbone_path": str(args.backbone_path),
             "run5_dir": str(args.run5_dir),
             "run5_step": run5_step,
-            "option_b_dir": first_ob["dir"] if first_ob else None,
-            "option_b_step": first_ob["step"] if first_ob else None,
-            "option_b_name": first_ob["name"] if first_ob else None,
-            "option_b_label": first_ob["label"] if first_ob else None,
-            "option_b_runs": option_b_meta,
+            "multimodal_dir": first_mm["dir"] if first_mm else None,
+            "multimodal_step": first_mm["step"] if first_mm else None,
+            "multimodal_name": first_mm["name"] if first_mm else None,
+            "multimodal_label": first_mm["label"] if first_mm else None,
+            "multimodal_runs": multimodal_meta,
         }
     }
 
@@ -1154,7 +1168,7 @@ def main() -> None:
             tokenizer,
             run5_model,
             run5_label,
-            option_b_models,
+            multimodal_models,
             args.presets,
             (800, 200),
             dev,
@@ -1177,7 +1191,7 @@ def main() -> None:
             tokenizer,
             run5_model,
             run5_label,
-            option_b_models,
+            multimodal_models,
             args.complex_presets,
             (800,),
             dev,
