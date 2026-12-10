@@ -74,6 +74,37 @@ not a sandbox, so the rules below still bind you.
    If the Agent tool says the agent type is not found, custom agents load at session start: ask
    the user to restart Claude Code from the repository root.
 
+## First round on a new setup
+
+1. Step 0.
+2. Round step 1 (library check) and round step 2 (commit and freeze).
+3. In parallel: round step 3 (the user launches training on the GPU host); the reserve below
+   (`--part tabular` until rendering is done); round steps 4–5 (`--part tabular` until
+   rendering is done); the held-out corpora below.
+4. After rendering: the deferred `--part heldout` generation.
+5. After training: round steps 6–11.
+
+## One-time: the held-out corpora
+
+Table programs are drawn on the rendered `heldout_2026-12-09` corpora: round val on
+`validation`, round test on `test_iid`, the reserve on `test_shift`. Rendering is LLM spend
+(rule 5) and can run while round 1 trains. The commands are in `docs/pfn_evaluation.md`,
+"Generating held-out cohorts"; ask the user for the gateway endpoint name if you do not have it,
+and have the user run `databricks auth login` (with the `!` prefix) if the login has expired.
+
+1. Pilot (`--arm pilot`), `finalize`, `report`: give the user tokens per patient and the
+   projected cost of the three arms, and wait for approval.
+2. `validation`: `generate`, `finalize`, `verify`. If the arm already exists, render it again
+   only when its `manifest.json` `code_sha256` differs from the current heldout_bench code.
+3. Freeze (gate): `PY -m heldout_bench.cli freeze`, then commit `heldout_bench/FREEZE.json`.
+   Test arms are generated only against a matching freeze, and every sealed run checks that each
+   scored arm's manifest carries it: freeze once, before the first test arm, and never again. A
+   later change to `heldout_bench/` code blocks further test-arm generation.
+4. `test_iid` and `test_shift`: `generate`, `finalize` (counts and hashes only).
+5. The deferred generation: `PY -m oci.rounds reserve generate --part heldout` and, for the
+   open round, `PY -m oci.rounds generate --round N --split val --part heldout` and
+   `--split test --part heldout`.
+
 ## One-time: the reserve
 
 Do this after round 1's library freeze (the novelty check scores reserve programs under the
@@ -186,6 +217,7 @@ Only when the user explicitly asks: `PY -m oci.rounds unseal --reserve --confirm
 - *`heldout submit` refuses because the library is not frozen.* Finish round step 2 first.
 - *Submission cap reached with targets unmet.* Tell the user; with their agreement close with
   what was accepted (`heldout close --round N --allow-short`). Do not raise the cap mid-round.
-- *`seal-run` refuses because `heldout_bench/FREEZE.json` is missing.* Ask the user to run
-  `PY -m heldout_bench.cli freeze` and commit the result (a gate), then rerun.
+- *`seal-run` refuses because `heldout_bench/FREEZE.json` is missing or an arm's manifest
+  lacks it.* The test arms were not generated against the freeze; follow "One-time: the
+  held-out corpora". Never rerun the freeze once a test arm exists.
 - *A report contains program contents.* Rule 4; tell the user.

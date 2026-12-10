@@ -669,7 +669,13 @@ python -m oci.rounds evaluate --round 1                 # visible val scores
 python -m oci.rounds unseal --round 1                   # the round's test report, after its sealed run
 ```
 
-See [Prior rounds](docs/prior_rounds.md).
+To run rounds, do the one-time setup in
+[Prior rounds](docs/prior_rounds.md#setup-on-a-machine) (the sealed root in the git-ignored
+`.claude/settings.local.json` and `.claude/hooks/barrier_policy.local.json`; the held-out
+corpora rendered once, with the `heldout_bench` freeze committed before the test arms), start
+Claude Code from the repository root, and ask for a step with `/prior-rounds` (for example
+`/prior-rounds Start round 1`). The round-1 order is in
+[Running rounds with Claude Code](docs/prior_rounds.md#running-rounds-with-claude-code).
 
 ## Documentation
 

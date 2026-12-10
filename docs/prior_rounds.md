@@ -109,11 +109,41 @@ session with a barrier self-test.
   Code from the repository root, so subagents inherit it without naming it.
 - Create the git-ignored `.claude/hooks/barrier_policy.local.json` with
   `{"sealed_roots": ["<the sealed root>"]}`.
-- Render the `heldout_2026-12-09` `validation`, `test_iid`, and `test_shift` corpora once
-  ([held-out cohorts](pfn_evaluation.md#generating-held-out-cohorts)); table programs reuse
-  them at no further LLM cost. Run and commit `python -m heldout_bench.cli freeze` before the first
-  sealed run.
+- Render the `heldout_2026-12-09` corpora once with Claude Haiku
+  ([held-out cohorts](pfn_evaluation.md#generating-held-out-cohorts)): `validation`, then
+  `python -m heldout_bench.cli freeze` (commit `heldout_bench/FREEZE.json`), then `test_iid` and
+  `test_shift`. Test arms are generated only against a matching freeze record, and every sealed
+  run checks that each scored arm's manifest carries it, so the freeze is not rerun once a test
+  arm exists. Table programs reuse the rendered corpora at no further LLM cost.
 - Stage 3 needs the format-3 `mmai_v23` cache (`./scripts/prepare_mmai_v23_cache_h200.sh`).
+
+## Running rounds with Claude Code
+
+After the setup above, start Claude Code from the repository root (custom agents, skills, and
+`settings.local.json` load only at session start) and ask for the step you want, for example
+`/prior-rounds Start round 1` or `/prior-rounds Continue round 1: set up the reserve and run
+the challenger`. Each session begins with the skill's preflight: the two local files and a
+barrier self-test, in which a test challenger and a test reserve author try reads the hook must
+refuse. The orchestrator stops for the user before every commit, GPU job, LLM spend, and reserve
+unseal, and prints training commands for the GPU host instead of launching them. Run one
+orchestrating session at a time: it writes the ledger, and the library freeze needs a clean tree.
+
+On a new setup, round 1 runs in this order:
+
+1. Preflight and barrier self-test.
+2. `library check --round 1`, then `library freeze --round 1`.
+3. In parallel:
+   - round-1 training on the GPU host (45,000 tabular steps, about 66 hours on an H200, then
+     Stage 3);
+   - the reserve author, `reserve close`, and `reserve generate --part tabular`;
+   - the challenger, `heldout close --round 1`, and `generate --round 1 --split val` and
+     `--split test`, each with `--part tabular`;
+   - rendering: a pilot and cost projection, then `validation`, the `heldout_bench` freeze, and
+     the test arms.
+4. After rendering: `reserve generate --part heldout`, and `generate --part heldout` for both
+   splits.
+5. After training: `register`, `evaluate`, `prereg`, `seal-run --split test` and
+   `--split reserve`, `unseal --round 1`, the feedback reports, `fold`, and `report`.
 
 ## Limits
 

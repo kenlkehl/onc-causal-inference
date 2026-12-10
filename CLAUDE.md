@@ -186,7 +186,14 @@ grammar, never `oci` code), and `heldout_bench` may import it
 
 `.claude/agents/`, `.claude/hooks/`, and `.claude/skills/` are tracked (the rest
 of `.claude/` is git-ignored). `.claude/hooks/barrier_policy.local.json` (the
-machine's sealed roots) is git-ignored and created per machine.
+machine's sealed roots) and `.claude/settings.local.json` (which sets
+`OCI_HELDOUT_ORACLE_ROOT` for the session and its subagents) are git-ignored and
+created per checkout. Prior rounds run from a Claude Code session started at the
+repository root through the `prior-rounds` skill (`/prior-rounds`); its
+preflight checks both files and runs a barrier self-test, and its "First round
+on a new setup" section gives the order (`docs/prior_rounds.md`, "Running
+rounds with Claude Code"). `python -m heldout_bench.cli freeze` runs once,
+committed, after `validation` and before the first test arm is generated.
 
 `sample_size_calculator/` sits beside `oci/` and `synthetic_data/` but is not
 in the wheel (`[tool.setuptools.packages.find]`). `app.py` and `population.py`
