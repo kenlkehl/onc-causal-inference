@@ -38,6 +38,7 @@ from typing import Any
 from oci.evaluation.sealed import SealedLog, SealedOutputError, SealedRunError
 from oci.rounds import heldout, state
 from oci.rounds.config import (
+    KINDS,
     RESERVE,
     RoundsEnv,
     RoundsError,
@@ -46,10 +47,6 @@ from oci.rounds.config import (
     round_label,
     sha256_bytes,
 )
-
-#: ``--kind`` values: ``record`` (stored as ``table``; also ``table`` and ``multimodal``).
-KIND_ALIASES = {"tabular": "tabular", "record": "table", "table": "table", "multimodal": "table"}
-
 
 # ---------------------------------------------------------------------------
 # status
@@ -79,13 +76,13 @@ def status(env: RoundsEnv, log: SealedLog) -> None:
     for n in _rounds_in_ledger(entries):
         frozen = [e for e in entries if e.get("event") == "library_frozen" and e.get("round") == n]
         tab, tab_ok = submitted("heldout_submitted", n, "tabular")
-        tbl, tbl_ok = submitted("heldout_submitted", n, "table")
+        rec, rec_ok = submitted("heldout_submitted", n, "record")
         generated = sorted({e.get("split") for e in entries if e.get("event") == "heldout_generated"
                             and e.get("round") == n})
         log.emit(
             round_label(n),
             library=frozen[-1]["library_sha256"][:16] if frozen else "-",
-            tabular_submitted=tab, tabular_accepted=tab_ok, record_submitted=tbl, record_accepted=tbl_ok,
+            tabular_submitted=tab, tabular_accepted=tab_ok, record_submitted=rec, record_accepted=rec_ok,
             closed=has("heldout_closed", n), generated=",".join(generated) or "-",
             resets=resets("heldout_reset", n),
             registered=has("checkpoints_registered", n), val_scored=has("val_scored", n),
@@ -96,10 +93,10 @@ def status(env: RoundsEnv, log: SealedLog) -> None:
             folded=has("folded", n),
         )
     tab, tab_ok = submitted("reserve_submitted", RESERVE, "tabular")
-    tbl, tbl_ok = submitted("reserve_submitted", RESERVE, "table")
+    rec, rec_ok = submitted("reserve_submitted", RESERVE, "record")
     log.emit(
         "reserve",
-        tabular_submitted=tab, tabular_accepted=tab_ok, record_submitted=tbl, record_accepted=tbl_ok,
+        tabular_submitted=tab, tabular_accepted=tab_ok, record_submitted=rec, record_accepted=rec_ok,
         closed=has("reserve_closed", RESERVE), generated=has("reserve_generated", RESERVE),
         resets=resets("reserve_reset", RESERVE),
         sealed_runs=sum(1 for e in entries if e.get("event") == "reserve_sealed"),
@@ -293,9 +290,9 @@ def build_parser() -> argparse.ArgumentParser:
         else:
             rgen = gsub.add_parser("generate")
             rgen.add_argument("--part", default="all", choices=("all", *heldout.PARTS))
-        submit.add_argument("--kind", required=True, choices=sorted(KIND_ALIASES),
-                            help=("tabular (simulates its own patients), or record (stored as table; also table, "
-                                  "multimodal): assigns treatment and outcome to rendered heldout_bench records"))
+        submit.add_argument("--kind", required=True, choices=KINDS,
+                            help=("tabular (simulates its own patients) or record (assigns treatment and outcome "
+                                  "to rendered heldout_bench patient records)"))
         submit.add_argument("--tag", required=True)
         submit.add_argument("--plugins", default=None, help="directory of causal_programs operator plugins")
         submit.add_argument("file", help="causal_program_v1 spec (deleted when accepted)")
@@ -369,7 +366,7 @@ def run(args: argparse.Namespace, env: RoundsEnv) -> int:
     elif command in ("heldout", "reserve"):
         scope = args.round if command == "heldout" else None
         if args.action == "submit":
-            heldout.submit(env, scope, kind=KIND_ALIASES[args.kind], tag=args.tag, file=args.file,
+            heldout.submit(env, scope, kind=args.kind, tag=args.tag, file=args.file,
                            plugins=args.plugins, log=log)
         elif args.action == "remaining":
             heldout.print_remaining(env, scope, log)

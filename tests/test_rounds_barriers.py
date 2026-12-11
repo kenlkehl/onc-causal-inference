@@ -390,6 +390,26 @@ def test_reserve_prompts_name_the_program_json_targets_key():
     assert keys == ["reserve_targets"]
 
 
+def test_room_roles_submit_with_the_kinds_the_cli_accepts():
+    """Room prompts and instructions name exactly the CLI's program kinds, and no table kind."""
+
+    import re
+
+    from oci.rounds.config import KINDS
+
+    expected = "|".join(KINDS)
+    assert expected == "tabular|record"
+    for role in barriers.ROOM_ROLES:
+        texts = (barriers.ROOM_PROMPTS[role],
+                 (REPO / "benchmarks" / "prior_rounds" / "agents" / f"{role}.md").read_text(encoding="utf-8"))
+        for text in texts:
+            kinds = re.findall(r"--kind ([a-z|]+)", text)
+            assert kinds and set(kinds) == {expected}, (role, kinds)
+            flat = " ".join(text.split()).lower()
+            for phrase in ("table program", "`table` program", "world-table", "world table", "kind table"):
+                assert phrase not in flat, (role, phrase)
+
+
 def test_designer_instructions_declare_library_plugins():
     text = " ".join((REPO / "benchmarks" / "prior_rounds" / "agents" / f"{DESIGNER}.md")
                     .read_text(encoding="utf-8").split())

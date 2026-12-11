@@ -25,16 +25,15 @@ protocol, endpoints, and pre-registration format are in
 
 `causal_programs/` (a numpy-only package beside `oci/`, imported by `oci` and `heldout_bench`
 and importing neither) describes a causal data-generating program as JSON (`causal_program_v1`):
-covariates (or the columns of an external table), roles, typed expression trees for treatment,
+covariates (or the documented columns of existing patient records), roles, typed expression trees for treatment,
 outcome, and effect, a link, and calibrated targets (treatment rate, control risk, effect regime).
 The rounds use two kinds of program. **Tabular programs** (`kind: "tabular"`) simulate their
 own patients: covariates, treatment, and outcome, down to one column; their **tabular cohorts**
 are numeric tables without text, scored with the tabular model on raw columns. **Record
-programs** (stored as `kind: "table"`, the language's kind for a program over an external
-table) simulate no patients: they assign a treatment and an outcome to the held-out benchmark's
+programs** (`kind: "record"`) simulate no patients: they assign a treatment and an outcome to the held-out benchmark's
 rendered patient records from the records' documented columns; their **record cohorts** carry
 the full records (notes and streams) and are scored with both models and the explicit-feature
-baselines. On the command line, `--kind record` (or `table`) submits one, and record cohorts
+baselines. On the command line, `--kind record` submits one, and record cohorts
 are the `heldout` part of `generate` and the `heldout` source of a methods file. The grammar
 (`causal_grammar_v1`) gives every program an exact description length (DL) in bits, which the
 rounds use as their novelty measure.
@@ -219,7 +218,7 @@ On a new setup, round 1 runs in this order:
 - A cohort is scored only when each arm of its context has at least two patients and both outcome
   values (the cross-fitted baselines cannot fit other contexts). The rule reads context labels
   only and applies to every method alike; rare-outcome programs lose more small contexts.
-- Table novelty is computed after pruning `requires` to the columns the mechanism reads. A
+- Record-program novelty is computed after pruning `requires` to the columns the mechanism reads. A
   program the grammar cannot express is accepted without a DL, so out-of-support programs are
   novel by construction, whatever else they contain.
 - Round N's heldout test draws are generated only after round N−1's sealed runs, because adding

@@ -9,8 +9,9 @@ datasets with a binary treatment, a binary adverse-event outcome, and covariates
   factors, missingness) and :func:`simulate` returns a study in the tabular causal
   PFN prior's format (``X``, ``M``, ``t``, ``y``, ``true_propensity``, ``true_y0``,
   ``true_y1``, ``true_ite``, ``roles``, ``meta``).
-* ``kind: "table"`` programs name the external columns they read (``requires``) and
-  :func:`simulate_on_table` evaluates their mechanism over a given table.
+* ``kind: "record"`` programs name the documented record columns they read
+  (``requires``) and :func:`simulate_on_records` evaluates their mechanism over
+  existing patient records.
 
 Three expression trees (:mod:`causal_programs.expr`) define the mechanism: treatment
 (propensity), outcome (control risk), and effect (heterogeneity), with a link
@@ -35,7 +36,7 @@ Modules
 * :mod:`~causal_programs.covariates`: tabular column generation and missingness.
 * :mod:`~causal_programs.program`: :func:`validate`, :func:`canonicalize`,
   :func:`canonical_json`, :func:`program_sha256`, :func:`simulate`,
-  :func:`simulate_on_table`.
+  :func:`simulate_on_records`.
 * :mod:`~causal_programs.grammar`: :class:`Grammar`, :func:`sample_program`,
   :func:`sample`, :func:`description_length`, :func:`mechanism_description_length`,
   :func:`dl_quantiles`.
@@ -80,7 +81,7 @@ from .program import (
     program_sha256,
     regime_deltas,
     simulate,
-    simulate_on_table,
+    simulate_on_records,
     validate,
 )
 from .schema import GRAMMAR_SCHEMA, PROGRAM_SCHEMA, ROLE_CODES, ParamSpec, ProgramError
@@ -115,7 +116,7 @@ __all__ = [
     "sample",
     "sample_program",
     "simulate",
-    "simulate_on_table",
+    "simulate_on_records",
     "unload_plugins",
     "validate",
 ]

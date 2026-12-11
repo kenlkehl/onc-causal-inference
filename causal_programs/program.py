@@ -3,11 +3,11 @@
 A program is a JSON dict::
 
     {"schema": "causal_program_v1",
-     "kind": "tabular" | "table",
+     "kind": "tabular" | "record",
      "cell": "primary" | "secondary_latent" | "secondary_positivity",
      "columns": [...],            # tabular only (causal_programs.covariates)
      "factors": {...},            # tabular only: {"factors": r, "loading_scale": s}
-     "requires": [...],           # table only: external column names the mechanism reads
+     "requires": [...],           # record only: documented record columns the mechanism reads
      "treatment": E, "outcome": E, "effect": E,      # expressions (causal_programs.expr)
      "link": "logit" | "cloglog" | "probit" | "rd",
      "targets": {"treat_rate": x, "control_risk": x,
@@ -89,7 +89,7 @@ __all__ = [
     "program_sha256",
     "regime_deltas",
     "simulate",
-    "simulate_on_table",
+    "simulate_on_records",
     "validate",
 ]
 
@@ -120,7 +120,7 @@ class _Context:
     def resolve(self, name: Any, slot: str, where: str) -> dict[str, Any] | None:
         if not isinstance(name, str):
             raise ProgramError(f"{where}: column name must be a string, got {name!r}")
-        if self.kind == "table":
+        if self.kind == "record":
             if name not in self.requires:
                 raise ProgramError(f"{where}: column {name!r} is not listed in requires")
             return None
@@ -421,7 +421,7 @@ def _normalize(program: Any, *, observed_columns: Collection[str] | None = None)
     out: dict[str, Any] = {"schema": PROGRAM_SCHEMA, "kind": kind, "cell": cell}
     if kind == "tabular":
         if "requires" in program:
-            raise ProgramError("requires is only for kind 'table'")
+            raise ProgramError("requires is only for kind 'record'")
         out["columns"] = _norm_columns(program.get("columns"), cell)
         out["factors"] = _norm_factors(program.get("factors"))
         ctx.columns = {c["name"]: c for c in out["columns"]}
@@ -455,8 +455,8 @@ def validate(program: Mapping[str, Any], *, observed_columns: Collection[str] | 
 
     Checks the schema and keys; op names, arities, and parameters (range and
     quantization); that every ``col``/``missing`` leaf names an existing column (tabular)
-    or a ``requires`` entry (table) whose declared role the slot may read; that primary
-    cells declare and read no latent column; and, for a primary-cell table program when
+    or a ``requires`` entry (record) whose declared role the slot may read; that primary
+    cells declare and read no latent column; and, for a primary-cell record program when
     ``observed_columns`` is given, that ``requires`` is a subset of it.
     """
     _normalize(program, observed_columns=observed_columns)
@@ -634,7 +634,7 @@ def simulate(program: Mapping[str, Any], n: int, rng: np.random.Generator | int 
     """
     prog = _normalize(program)
     if prog["kind"] != "tabular":
-        raise ProgramError("simulate needs a tabular program; use simulate_on_table for kind 'table'")
+        raise ProgramError("simulate needs a tabular program; use simulate_on_records for kind 'record'")
     n = int(n)
     if n < 2:
         raise ProgramError("simulate needs n >= 2")
@@ -717,45 +717,45 @@ def simulate(program: Mapping[str, Any], n: int, rng: np.random.Generator | int 
     }
 
 
-def simulate_on_table(program: Mapping[str, Any], table: Mapping[str, Any],
-                      rng: np.random.Generator | int | None = None, *,
-                      observed_columns: Collection[str] | None = None) -> dict[str, Any]:
-    """Evaluate a ``kind: "table"`` program's mechanism over an external table.
+def simulate_on_records(program: Mapping[str, Any], records: Mapping[str, Any],
+                        rng: np.random.Generator | int | None = None, *,
+                        observed_columns: Collection[str] | None = None) -> dict[str, Any]:
+    """Evaluate a ``kind: "record"`` program's mechanism over patient records.
 
-    ``table`` maps column names to equal-length numeric arrays (NaN where missing;
+    ``records`` maps documented column names to equal-length numeric arrays (NaN where missing;
     a pandas DataFrame works). Every ``requires`` column must be present; heavy-tailed
     ``requires`` entries are read on the ``log1p`` scale. Returns float64
     ``true_propensity``, ``true_y0``, ``true_y1``, ``true_ite = true_y1 - true_y0``,
     int8 ``t`` and ``y``, and ``meta`` (``program_sha256``, intercepts, achieved means).
-    Intercepts are calibrated on this table.
+    Intercepts are calibrated on these records.
     """
     prog = _normalize(program, observed_columns=observed_columns)
-    if prog["kind"] != "table":
-        raise ProgramError("simulate_on_table needs a program of kind 'table'")
+    if prog["kind"] != "record":
+        raise ProgramError("simulate_on_records needs a program of kind 'record'")
     rng = _as_rng(rng)
     names = [r if isinstance(r, str) else r["name"] for r in prog["requires"]]
     log1p_cols = {r["name"] for r in prog["requires"] if not isinstance(r, str)}
-    missing = [name for name in names if name not in table]
+    missing = [name for name in names if name not in records]
     if missing:
-        raise ProgramError(f"table lacks required column(s) {missing}")
+        raise ProgramError(f"records lack required column(s) {missing}")
     columns: dict[str, np.ndarray] = {}
     for name in names:
         try:
-            columns[name] = np.asarray(table[name], dtype=np.float64).reshape(-1)
+            columns[name] = np.asarray(records[name], dtype=np.float64).reshape(-1)
         except (TypeError, ValueError) as exc:
-            raise ProgramError(f"table column {name!r} must be numeric") from exc
+            raise ProgramError(f"record column {name!r} must be numeric") from exc
     if columns:
         n = next(iter(columns.values())).shape[0]
         if any(v.shape[0] != n for v in columns.values()):
-            raise ProgramError("table columns must have equal length")
-    elif hasattr(table, "shape"):
-        n = int(table.shape[0])
-    elif table:
-        n = len(np.asarray(next(iter(table.values()))).reshape(-1))
+            raise ProgramError("record columns must have equal length")
+    elif hasattr(records, "shape"):
+        n = int(records.shape[0])
+    elif records:
+        n = len(np.asarray(next(iter(records.values()))).reshape(-1))
     else:
-        raise ProgramError("cannot infer the number of rows from an empty table")
+        raise ProgramError("cannot infer the number of rows from empty records")
     if n < 2:
-        raise ProgramError("simulate_on_table needs at least 2 rows")
+        raise ProgramError("simulate_on_records needs at least 2 rows")
     mech = _mechanism(prog, columns, n, rng, log1p_cols)
     return {
         "t": mech["t"].astype(np.int8),

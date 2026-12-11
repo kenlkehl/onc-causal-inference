@@ -95,16 +95,16 @@ ROOM_PROMPTS = {
         "You are the held-out challenger for prior round {n} (directory suffix {label}). Your working "
         "directory is your clean room: inputs/ holds read-only copies of everything you may read, and you "
         "write programs under drafts/. Follow your instructions and inputs/docs/prior_rounds_challenger.md. "
-        "Submit with `./run submit --kind tabular|table --tag TAG FILE`. Stop when the round's targets are "
+        "Submit with `./run submit --kind tabular|record --tag TAG FILE`. Stop when the round's targets are "
         "met or the submission cap is reached, and report only counts, hashes, tags, and the "
         "description-length summary."),
     RESERVE_AUTHOR: (
         "You are the reserve author. Your working directory is your clean room: inputs/ holds read-only "
         "copies of everything you may read, and you write programs under drafts/. Follow your instructions "
-        "and inputs/docs/prior_rounds_challenger.md (world-table schema and tag vocabulary; ignore its "
+        "and inputs/docs/prior_rounds_challenger.md (record schema and tag vocabulary; ignore its "
         "round-specific sections). The reserve targets are under \"reserve_targets\" in "
         "inputs/benchmarks/prior_rounds/program.json. Submit with "
-        "`./run submit --kind tabular|table --tag TAG FILE`. Stop when the targets are met or the cap is "
+        "`./run submit --kind tabular|record --tag TAG FILE`. Stop when the targets are met or the cap is "
         "reached, and report only counts, hashes, tags, and the description-length summary."),
 }
 DESIGNER_PROMPT = (

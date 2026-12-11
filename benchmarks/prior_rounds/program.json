@@ -2,15 +2,15 @@
   "schema_version": "oci_prior_rounds_program_v1",
   "rule": "Settings of the rolling held-out rounds of the program prior (python -m oci.rounds; docs/design_notes/prior_rounds_protocol.md). Change only between rounds, with the user's approval; every round's pre-registration records this file's SHA-256.",
   "splits": {"val": 0.4, "test": 0.6},
-  "targets": {"tabular": 24, "tabular_small_p_min": 8, "small_p_max": 5, "table": 12},
-  "reserve_targets": {"tabular": 24, "tabular_small_p_min": 8, "table": 12},
+  "targets": {"tabular": 24, "tabular_small_p_min": 8, "small_p_max": 5, "record": 12},
+  "reserve_targets": {"tabular": 24, "tabular_small_p_min": 8, "record": 12},
   "submission_cap_multiplier": 3,
   "novelty": {
     "dl_quantile": 95,
     "quantile_samples": 2000,
     "quantile_seed": 20261210,
     "dl_buckets": [50, 95, 99],
-    "accept_out_of_support": {"tabular": true, "table": true}
+    "accept_out_of_support": {"tabular": true, "record": true}
   },
   "draws_per_spec": 3,
   "tabular": {

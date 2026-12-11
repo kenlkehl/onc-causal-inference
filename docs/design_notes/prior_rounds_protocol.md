@@ -21,7 +21,7 @@ pre-registration records its SHA-256.
 |---|---|---|
 | Orchestrator (`.claude/skills/prior-rounds/`) | Command output: counts, hashes, and visible reports | Library internals, spec contents |
 | Prior designer | The library, `oci/tabular_pfn/`, `causal_programs/`, burned specs, aggregate feedback | The sealed root, test inputs, challenger work |
-| Challenger and reserve author | `causal_programs` documentation, the documented world-table columns (`python -m heldout_bench.cli schema`); the challenger also burned specs and aggregate feedback | The library, the training code, the sealed root |
+| Challenger and reserve author | `causal_programs` documentation, the documented record columns (`python -m heldout_bench.cli schema`); the challenger also burned specs and aggregate feedback | The library, the training code, the sealed root |
 | User | Everything visible, unsealed round reports; the reserve only on request | Sealed results before unseal |
 
 The prior designer, challenger, and reserve author run as clean-room Claude Code sessions
@@ -79,10 +79,9 @@ unsealed, and folded (counts and short hashes).
 ## Submission
 
 A spec is a `causal_program_v1` program (`python -m causal_programs`): a tabular program
-(`kind: "tabular"`, a whole study at its own P) or a record program (stored as
-`kind: "table"`: a treatment and outcome mechanism over the documented columns of the
-rendered heldout_bench patient records; `--kind record`, with `table` and `multimodal` as
-aliases, on the command line). Each
+(`kind: "tabular"`, a whole study at its own P) or a record program
+(`kind: "record"`: a treatment and outcome mechanism over the documented columns of the
+rendered heldout_bench patient records; `--kind record` on the command line). Each
 submission:
 
 1. must validate, carry a tag from `tag_vocabulary`, and, for a record program, require only
@@ -106,7 +105,7 @@ submission:
      parameters, with leaves choosing among the program's `requires` entries and a level read
      costing the column's documented level count), computed after `requires` is cut to the
      columns the expressions read, so padding cannot raise it; accepted when its bits reach the
-     mechanism percentile or it is out of support (`novelty.accept_out_of_support.table`). A
+     mechanism percentile or it is out of support (`novelty.accept_out_of_support.record`). A
      level read at or above a documented column's level count is refused as invalid.
 
    Out of support means structure the grammar does not generate (a disabled operator,
@@ -299,7 +298,7 @@ draws. The single run's deviation log records this.
   were accepted without a description length), refused out-of-support record programs, and
   coded a record program's level read as one of 64 levels. Before any spec was scored, the gate
   was changed: values within a grid's range score at the nearest grid value,
-  `novelty.accept_out_of_support.table` is true, and level reads cost the documented level
+  `novelty.accept_out_of_support.record` is true, and level reads cost the documented level
   count. The frozen thresholds were recomputed under the new code and matched the ledger's
   novelty hashes. Both pools (round 1: 29 tabular and 12 record specs; the reserve: 24 tabular
   and 12 record specs) were then reset with `heldout reset --round 1` and `reserve reset` and
@@ -316,6 +315,27 @@ draws. The single run's deviation log records this.
   the explicit features of the heldout-cohort methods (the tabular model and the explicit
   baseline suite). The tabular stage reads no note text and is unchanged. The single run's
   `sealed_2026-12-09` methods keep the clause preset.
+- Round 1 and the reserve, second reset (2026-12-11): the re-authored pools (round 1: 24
+  tabular and 12 record specs; the reserve: 24 tabular and 12 record specs), closed with only
+  their tabular parts generated, were reset again with `heldout reset --round 1` and `reserve
+  reset` before any spec was scored or any heldout corpus was rendered. The held-out records
+  they were written for are being replaced by longer records with every note type (telephone
+  and portal, nursing, and social work included), whose documented columns change
+  (`docs/design_notes/record_realism_targets_2026-12-11.md`). Fresh challenger and
+  reserve-author sessions write both pools again against the new record schema.
+- Round 1, Stage 3: after the library freeze, while round 1's tabular stage trained and
+  before Stage 3 started or any round-1 result existed, round 1's Stage 3 was deferred so it
+  can train on synthetic training records with the same realism targets and a feature preset
+  that keeps every note chunk. The tabular stage and its final checkpoint are unchanged; the
+  launcher is stopped after the tabular stage writes its step-45,000 `checkpoint.pt`.
+- Program kind name (2026-12-11): the kind of a program over existing patient records is
+  stored as `kind: "record"`, and `--kind record` is the only command-line name for it (the
+  `table` and `multimodal` aliases are gone). The kind is part of the canonical form, so
+  record programs hash differently than under the old name. The change came with the second
+  reset, when no pool held a record program; the frozen round-1 library holds no program of
+  that kind, so its hash is unchanged. `program.json` names the kind `record` under
+  `targets`, `reserve_targets`, and `novelty.accept_out_of_support`. Ledger entries of the
+  discarded pools keep the old name; the reset-aware ledger never counts them.
 
 ## Ledger events
 

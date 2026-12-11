@@ -4,20 +4,20 @@ Submission (:func:`submit`), for a round whose library is frozen (the reserve us
 latest frozen library, or ``causal_programs``' default grammar before any freeze):
 
 1. the spec must be a valid ``causal_program_v1`` of the requested kind with a tag from
-   the program's vocabulary; a table program may require only documented world-table
+   the program's vocabulary; a record program may require only documented record
    columns (``python -m heldout_bench.cli schema --json``, the union over generators);
 2. open slots: at most ``targets.tabular`` tabular specs, of which at least
    ``targets.tabular_small_p_min`` have ``P <= targets.small_p_max``, and
-   ``targets.table`` table specs (a submission with no open slot is refused without
+   ``targets.record`` record specs (a submission with no open slot is refused without
    being counted);
 3. the cap: at most ``submission_cap_multiplier`` times the target submissions per kind;
 4. novelty: a spec whose canonical hash equals a named library program, a burned spec,
    or any other round's or the reserve's spec is rejected; a tabular spec is accepted
    when it is out of support under the frozen grammar or its description length is at
-   least the grammar's ``novelty.dl_quantile`` percentile; a table spec when its
+   least the grammar's ``novelty.dl_quantile`` percentile; a record spec when its
    mechanism description length (``requires`` pruned to the columns its expressions
    read) is at least the mechanism percentile (out of support only when
-   ``novelty.accept_out_of_support.table`` is set);
+   ``novelty.accept_out_of_support.record`` is set);
 5. an accepted spec (and its plugins) moves into the sealed pool and the source file is
    deleted; every counted submission is logged (hash, accepted, reason, DL bucket, P
    bucket, tag). The console shows only the decision, the bits (or ``out_of_support``),
@@ -26,7 +26,7 @@ latest frozen library, or ``causal_programs``' default grammar before any freeze
 Closing assigns the pool to val and test by keyed SHA-256 with the sealed entropy
 (stratified by kind and, for tabular specs, small versus larger P); the reserve pool is
 simply closed. Generation writes the tabular cohorts (:mod:`oci.rounds.tabular`) and
-hands the table specs (``meta.tag`` set to the submitted tag) to ``python -m
+hands the record specs (``meta.tag`` set to the submitted tag) to ``python -m
 heldout_bench.cli add-draws`` on the split's arm, with the round's draw prefix (``r01_``,
 ``reserve_``); either part can run first (``parts``).
 """
@@ -44,7 +44,6 @@ from typing import Any
 from oci.evaluation.sealed import SealedLog
 from oci.rounds import state
 from oci.rounds.config import (
-    KIND_LABELS,
     KINDS,
     RESERVE,
     RESERVE_PREFIX,
@@ -77,7 +76,7 @@ def documented_schema(env: RoundsEnv) -> Mapping[str, Any]:
 
     result = env.heldout_bench(["schema", "--json"], env.repo_root)
     if getattr(result, "returncode", 1) != 0:
-        raise RoundsError("heldout_bench schema --json failed; table programs need the documented columns")
+        raise RoundsError("heldout_bench schema --json failed; record programs need the documented columns")
     try:
         data = json.loads(result.stdout)
     except (TypeError, json.JSONDecodeError):
@@ -172,8 +171,8 @@ def referenced_columns(program: Mapping[str, Any]) -> set[str]:
     return names
 
 
-def pruned_table_program(program: Mapping[str, Any]) -> dict[str, Any]:
-    """A table program with ``requires`` cut to the columns its expressions read (padding
+def pruned_record_program(program: Mapping[str, Any]) -> dict[str, Any]:
+    """A record program with ``requires`` cut to the columns its expressions read (padding
     ``requires`` cannot raise the mechanism description length)."""
 
     used = referenced_columns(program)
@@ -184,9 +183,9 @@ def pruned_table_program(program: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def feature_count(program: Mapping[str, Any]) -> int:
-    """P: output columns of a tabular program, or the columns a table program reads."""
+    """P: output columns of a tabular program, or the columns a record program reads."""
 
-    if program.get("kind") == "table":
+    if program.get("kind") == "record":
         return len(referenced_columns(program))
     total = 0
     for col in program.get("columns") or []:
@@ -220,18 +219,18 @@ def _targets(program: Mapping[str, Any], reserve: bool) -> Mapping[str, Any]:
 
 
 def open_slots(env: RoundsEnv, round_number: int | None, program: Mapping[str, Any]) -> dict[str, int]:
-    """Open accepted-spec slots: ``table``, ``tabular_small`` (P <= small_p_max), ``tabular_large``."""
+    """Open accepted-spec slots: ``record``, ``tabular_small`` (P <= small_p_max), ``tabular_large``."""
 
     targets = _targets(program, _is_reserve(round_number))
     pool = state.spec_records(env, round_number, "pool")
     small_max = int(targets["small_p_max"])
-    n_table = sum(1 for r in pool if r["kind"] == "table")
+    n_record = sum(1 for r in pool if r["kind"] == "record")
     n_small = sum(1 for r in pool if r["kind"] == "tabular" and int(r["p"]) <= small_max)
     n_large = sum(1 for r in pool if r["kind"] == "tabular" and int(r["p"]) > small_max)
     large_cap = int(targets["tabular"]) - int(targets["tabular_small_p_min"])
     open_tabular = max(0, int(targets["tabular"]) - n_small - n_large)
     return {
-        "table": max(0, int(targets["table"]) - n_table),
+        "record": max(0, int(targets["record"]) - n_record),
         "tabular_large": min(max(0, large_cap - n_large), open_tabular),
         "tabular_small": open_tabular,
     }
@@ -299,7 +298,7 @@ def submit(env: RoundsEnv, round_number: int | None, *, kind: str, tag: str, fil
     plugin_source = None if plugins is None else Path(plugins)
     if plugin_source is not None and not plugin_source.is_dir():
         raise RoundsError(f"no plugin directory {plugin_source}")
-    schema = documented_schema(env) if kind == "table" else None
+    schema = documented_schema(env) if kind == "record" else None
     observed = documented_union(env, schema) if schema is not None else None
     column_levels = documented_levels(schema) if schema is not None else None
     left = remaining(env, round_number, program)[kind]
@@ -309,7 +308,7 @@ def submit(env: RoundsEnv, round_number: int | None, *, kind: str, tag: str, fil
             canonical = cp.canonicalize(spec)
         except cp.ProgramError as exc:
             raise RoundsError(f"invalid spec: {exc}") from None
-        if kind == "table":
+        if kind == "record":
             names = {(r if isinstance(r, str) else r["name"]) for r in canonical["requires"]}
             missing = sorted(names - observed)
             if missing:
@@ -322,7 +321,7 @@ def submit(env: RoundsEnv, round_number: int | None, *, kind: str, tag: str, fil
         p = feature_count(canonical)
         slots = open_slots(env, round_number, program)
         targets = _targets(program, reserve)
-        slot = kind if kind == "table" else ("tabular_small" if p <= int(targets["small_p_max"]) else "tabular_large")
+        slot = kind if kind == "record" else ("tabular_small" if p <= int(targets["small_p_max"]) else "tabular_large")
         if slots[slot] <= 0:
             raise RoundsError(f"no open {slot} slots (this submission is not counted)")
         if left <= 0:
@@ -334,7 +333,7 @@ def submit(env: RoundsEnv, round_number: int | None, *, kind: str, tag: str, fil
                 result = cp.description_length(spec, grammar)
                 threshold = float(limits["full"][f"p{float(program['novelty']['dl_quantile']):g}"])
             else:
-                result = cp.mechanism_description_length(pruned_table_program(spec), grammar,
+                result = cp.mechanism_description_length(pruned_record_program(spec), grammar,
                                                          column_levels=column_levels)
                 threshold = float(limits["mechanism"][f"p{float(program['novelty']['dl_quantile']):g}"])
             named = {m.sha256 for m in grammar.macros if m.sha256}
@@ -390,8 +389,8 @@ def print_remaining(env: RoundsEnv, round_number: int | None, log: SealedLog) ->
     left = remaining(env, round_number, program)
     slots = open_slots(env, round_number, program)
     log.emit("remaining", scope=str(state.scope_key(round_number)),
-             **{f"{KIND_LABELS.get(k, k)}_submissions": v for k, v in left.items()},
-             **{f"{KIND_LABELS.get(k, k)}_slots": v for k, v in slots.items()})
+             **{f"{k}_submissions": v for k, v in left.items()},
+             **{f"{k}_slots": v for k, v in slots.items()})
     return left
 
 
@@ -426,13 +425,13 @@ def close(env: RoundsEnv, round_number: int | None, log: SealedLog, *, allow_sho
     pool = state.spec_records(env, round_number, "pool")
     targets = _targets(program, reserve)
     small_max = int(targets["small_p_max"])
-    counts = {"tabular": sum(r["kind"] == "tabular" for r in pool), "table": sum(r["kind"] == "table" for r in pool)}
+    counts = {"tabular": sum(r["kind"] == "tabular" for r in pool), "record": sum(r["kind"] == "record" for r in pool)}
     small = sum(1 for r in pool if r["kind"] == "tabular" and int(r["p"]) <= small_max)
-    short = (counts["tabular"] < int(targets["tabular"]) or counts["table"] < int(targets["table"])
+    short = (counts["tabular"] < int(targets["tabular"]) or counts["record"] < int(targets["record"])
              or small < int(targets["tabular_small_p_min"]))
     if short and not allow_short:
         raise RoundsError(f"the pool is below its targets (tabular={counts['tabular']} small_p={small} "
-                          f"record={counts['table']}); close with --allow-short to proceed")
+                          f"record={counts['record']}); close with --allow-short to proceed")
     if not pool:
         raise RoundsError("the pool is empty")
     secret = state.entropy(env)
@@ -518,7 +517,7 @@ def generate(env: RoundsEnv, round_number: int | None, split: str, log: SealedLo
     records = state.spec_records(env, round_number, split_stage(round_number, split))
     secret = state.entropy(env)
     tabular_records = [r for r in records if r["kind"] == "tabular"]
-    table_records = [r for r in records if r["kind"] == "table"]
+    record_kind_records = [r for r in records if r["kind"] == "record"]
     sealed = split != "val"
     visible = env.split_dir(round_number, split)
     if sealed:
@@ -526,7 +525,7 @@ def generate(env: RoundsEnv, round_number: int | None, split: str, log: SealedLo
     else:
         oracle_dir = visible / "tabular_oracle"
     summary: dict[str, Any] = {"split": split, "parts": list(todo), "tabular_specs": len(tabular_records),
-                               "table_specs": len(table_records)}
+                               "record_specs": len(record_kind_records)}
 
     def plugins_for(record):
         return state.plugins_loaded(state.plugin_dirs_for(env, round_number, record))
@@ -542,7 +541,7 @@ def generate(env: RoundsEnv, round_number: int | None, split: str, log: SealedLo
                        tabular_skipped=result["skipped_cohorts"], tabular_manifest_sha256=result["manifest_sha256"])
     pools = program["corpus_pools"]
     arm = pools[RESERVE if reserve else split]["arm"]
-    if table_records and "heldout" in todo:
+    if record_kind_records and "heldout" in todo:
         prefix = RESERVE_PREFIX if reserve else draw_prefix(round_number)
         scope_dir = env.sealed_round(None if reserve else round_number)
         staging = scope_dir / "staging" / split
@@ -551,7 +550,7 @@ def generate(env: RoundsEnv, round_number: int | None, split: str, log: SealedLo
             if directory.exists():
                 shutil.rmtree(directory)
         staging.mkdir(parents=True)
-        for record in table_records:
+        for record in record_kind_records:
             spec = copy.deepcopy(record["spec"])
             # ``meta`` is outside the canonical form; heldout_bench copies its tag into the draw metadata.
             spec["meta"] = {**(spec.get("meta") if isinstance(spec.get("meta"), Mapping) else {}), "tag": record["tag"]}
@@ -695,7 +694,7 @@ __all__ = [
     "level_reads",
     "open_slots",
     "print_remaining",
-    "pruned_table_program",
+    "pruned_record_program",
     "remaining",
     "reset",
     "spec_index",

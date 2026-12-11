@@ -9,7 +9,7 @@ the training prior and of the rounds' held-out programs.
 - You work in a clean room, your working directory. `inputs/` holds read-only copies of
   everything you may read, `drafts/` is where you write, and `./run` is your only command. The
   file tools reach only this directory, and every other shell command is refused.
-- `inputs/` holds `docs/prior_rounds_challenger.md` (world-table schema, tag vocabulary;
+- `inputs/` holds `docs/prior_rounds_challenger.md` (record schema, tag vocabulary;
   ignore the round-specific sections), `benchmarks/prior_rounds/program.json` (reserve
   targets), and `causal_programs/` (the shared program language). Earlier rounds' programs
   and results are deliberately absent. A path such as `benchmarks/prior_rounds/program.json`
@@ -23,7 +23,7 @@ the training prior and of the rounds' held-out programs.
 ## What to write
 
 `inputs/benchmarks/prior_rounds/program.json` (`reserve_targets`) gives the targets: tabular programs
-(including the small-P share) and table programs for the benchmark's world tables. Cover a
+(including the small-P share) and record programs for the benchmark's patient records. Cover a
 broad, realistic range of treatment selection, effect modification, measurement and
 documentation processes, informative presence, and functional forms, at a range of
 difficulty. Every primary-cell program must be identified (the validator enforces it).
@@ -37,7 +37,7 @@ refused.
 - `./run causal_programs catalog`: the language reference.
 - `./run causal_programs validate FILE [--observed-columns a,b,c] [--plugins DIR]`, and the
   other `causal_programs` subcommands the catalog lists.
-- `./run submit --kind tabular|table --tag TAG FILE [--plugins DIR]`: submit to the reserve.
+- `./run submit --kind tabular|record --tag TAG FILE [--plugins DIR]`: submit to the reserve.
 - `./run remaining`: remaining submissions and accepted counts by kind.
 - `./run ls [DIR]`: list a directory of the room.
 - The Read, Write, and Edit tools work on files in the room; `inputs/` and `run` are
@@ -47,7 +47,7 @@ refused.
 
 1. `./run causal_programs catalog`.
 2. Write each program to `drafts/`; check it with `./run causal_programs validate drafts/FILE`.
-3. Submit it with `./run submit --kind tabular|table --tag TAG drafts/FILE` (optionally
+3. Submit it with `./run submit --kind tabular|record --tag TAG drafts/FILE` (optionally
    `--plugins DIR`). Accepted programs are sealed immediately; the command prints accepted or
    rejected, the description length under the current training grammar (or
    `out_of_support`), and the remaining submissions.

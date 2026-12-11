@@ -9,7 +9,7 @@ validation and sealed test mechanisms.
 - You work in a clean room, your working directory. `inputs/` holds read-only copies of
   everything you may read, `drafts/` is where you write, and `./run` is your only command. The
   file tools reach only this directory, and every other shell command is refused.
-- `inputs/` holds `docs/prior_rounds_challenger.md` (round rules, world-table schema, tag
+- `inputs/` holds `docs/prior_rounds_challenger.md` (round rules, record schema, tag
   vocabulary), `benchmarks/prior_rounds/program.json` (round mechanics), `causal_programs/`
   (the shared program language), `benchmarks/prior_rounds/burned/` (earlier rounds' held-out
   programs, now part of training), and `artifacts/prior_rounds/feedback/` (per-tag results of
@@ -27,8 +27,8 @@ validation and sealed test mechanisms.
 
 Read `inputs/docs/prior_rounds_challenger.md` for this round's targets: how many `tabular`
 programs (the program generates its own covariates; tests the tabular model, including very
-small feature counts) and how many `table` programs (the mechanism reads documented columns
-of the held-out benchmark's patient world tables; tests both models on rendered clinical
+small feature counts) and how many `record` programs (the mechanism reads documented columns
+of the held-out benchmark's patient records; tests both models on rendered clinical
 records), the required share of small-P tabular programs, and the tag vocabulary.
 
 Aim for mechanisms a clinician or epidemiologist would find plausible but that a generic
@@ -46,7 +46,7 @@ refused.
 - `./run causal_programs catalog`: the language reference.
 - `./run causal_programs validate FILE [--observed-columns a,b,c] [--plugins DIR]`, and the
   other `causal_programs` subcommands the catalog lists.
-- `./run submit --kind tabular|table --tag TAG FILE [--plugins DIR]`: submit to this round
+- `./run submit --kind tabular|record --tag TAG FILE [--plugins DIR]`: submit to this round
   (`./run` sets the round).
 - `./run remaining`: remaining submissions and accepted counts by kind.
 - `./run ls [DIR]`: list a directory of the room.
@@ -58,7 +58,7 @@ refused.
 1. `./run causal_programs catalog` to learn the language.
 2. Write each program to `drafts/` as JSON. Check it with
    `./run causal_programs validate drafts/FILE`.
-3. Submit it with `./run submit --kind tabular|table --tag TAG drafts/FILE` (add
+3. Submit it with `./run submit --kind tabular|record --tag TAG drafts/FILE` (add
    `--plugins DIR` for a new operator module under `drafts/`). The command seals an accepted
    program and its plugin immediately and prints only: accepted or rejected, the description
    length in bits under the frozen training grammar (or `out_of_support`), and how many

@@ -127,6 +127,12 @@ baseline tuning on validation text transfers to the test text.
 
 ## 3. World model, SES/access latent, and records (`world.py`, `streams.py`)
 
+The record realism targets in
+[`record_realism_targets_2026-12-11.md`](record_realism_targets_2026-12-11.md) (note types
+including telephone, portal, nursing, and social work; per-type rates and lengths; narrative,
+copied-forward, and imported sections) supersede this section's note counts and lengths.
+This section describes the generator's code, which is being rebuilt to those targets.
+
 Each corpus simulates patients in blocks of `1,100` (`registry.BLOCK_SIZE`) until
 `5,200` pass QC (200 fixed query + 5,000 context pool; context sizes
 `100, 200, 400, 800, 2000, 5000`).
@@ -330,6 +336,12 @@ draw JSON.
 
 ## 5. Notes, prompts, deterministic QC, and rendering (`scaffold.py`, `prompts.py`, `qc.py`, `render.py`)
 
+The record realism targets in
+[`record_realism_targets_2026-12-11.md`](record_realism_targets_2026-12-11.md) (note types
+including telephone, portal, nursing, and social work; per-type rates and lengths; narrative,
+copied-forward, and imported sections) supersede this section's note counts and lengths.
+This section describes the generator's code, which is being rebuilt to those targets.
+
 * `scaffold.build_plan` turns a record into a note plan for both generators,
   one note per note event: primary care notes, the oncology consultation and
   progress notes, nursing intake and social-work notes, emergency notes,
@@ -403,7 +415,7 @@ ORACLE/{arm}/{generator}/{corpus}/oracle/world.parquet
 ### Program draws (`program_schema.py`, `program_draws.py`)
 
 A second draw source, `program`, reuses finished corpora (no rendering, no LLM
-cost) with mechanisms written as `kind: "table"`, `cell: "primary"` causal
+cost) with mechanisms written as `kind: "record"`, `cell: "primary"` causal
 programs (`causal_programs`, the one first-party package `heldout_bench` may
 import).
 
@@ -423,7 +435,7 @@ import).
   [--plugins DIR]` adds `K` draws (default 2) named
   `{PREFIX}{program_sha256[:12]}_d{k:02d}` to every finished corpus whose
   generator and context document a spec's `requires`. Each draw runs
-  `causal_programs.simulate_on_table` over all of the corpus's patients with
+  `causal_programs.simulate_on_records` over all of the corpus's patients with
   only the documented columns observed, writes context-row labels, appends
   context cohorts (the corpus's query rows; disjoint pool blocks per context
   size, each with both arms) to `episodes.json` with `"draw_source": "program"`,
@@ -437,7 +449,7 @@ import).
   the prefix, the program hash, and the draw index (`program_labels`,
   `program_context` purposes). Existing draws are skipped, so reruns are no-ops,
   and the arm manifest is rewritten when an input file changed. Specs that fail
-  validation against the documented columns, non-primary table specs, test arms
+  validation against the documented columns, non-primary record specs, test arms
   without the sealed root, and arms without rendered corpora are refused; output
   is counts and hashes only.
 

@@ -87,7 +87,7 @@ role. These barriers do not depend on hooks: DFCI's managed settings allow only 
 
 ## One-time: the held-out corpora
 
-Record programs (stored as `kind: "table"`) assign treatment and outcome to the rendered
+Record programs (`kind: "record"`) assign treatment and outcome to the rendered
 `heldout_2026-12-09` patient records: round val on
 `validation`, round test on `test_iid`, the reserve on `test_shift`. Rendering is LLM spend
 (rule 5) and can run while round 1 trains. The commands are in `docs/pfn_evaluation.md`,

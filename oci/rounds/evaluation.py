@@ -211,9 +211,9 @@ class RoundRunKind(sealed.RunKind):
         if self.split != RESERVE:
             prefixes = (draw_prefix(self.round_number),)
             counts = heldout.count_split(self.env, self.round_number, self.split)
-            wanted = counts["table"] > 0
+            wanted = counts["record"] > 0
         else:
-            wanted = standard or heldout.count_split(self.env, None, RESERVE)["table"] > 0
+            wanted = standard or heldout.count_split(self.env, None, RESERVE)["record"] > 0
         present = tuple(arm for arm in arms if (self.env.heldout_root / arm / "manifest.json").is_file())
         if wanted and present:
             reader = HeldoutInputReader(self.env.heldout_root, present, allow_sealed=sealed_split,

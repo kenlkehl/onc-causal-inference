@@ -17,7 +17,7 @@ Sealed layout (``$OCI_HELDOUT_ORACLE_ROOT/prior_rounds``, marked ``SEALED``)::
     round_NN/specs/{pool,val,test}/{sha}.json  # spec records (spec, tag, DL bucket, P)
     round_NN/plugins/{sha}/*.py
     round_NN/oracle/tabular/...                # test oracles
-    round_NN/staging/{split}/                  # table specs handed to heldout_bench
+    round_NN/staging/{split}/                  # record specs handed to heldout_bench
     round_NN/sealed_runs/, sealed_results/, unsealed/
     round_NN/discarded/reset_KK/{specs,plugins,oracle,staging,visible}/   # pools discarded by a reset
     reserve/{novelty_*.json, specs/{pool,closed}, plugins, oracle, staging, sealed_runs, sealed_results, unsealed,

@@ -1,7 +1,7 @@
 """Program-prior integration in Stage 3 (MultimodalTabularPFN) and Stream-B.
 
-* ``causal_programs.binding.bind_to_table``: compatible, distinct, validated bindings, and a
-  clear error when the table cannot host the program;
+* ``causal_programs.binding.bind_to_records``: compatible, distinct, validated bindings, and a
+  clear error when the records cannot host the program;
 * Stream-B library mechanisms (``sample_informative_presence_episode(library=...)``): valid
   episodes with ``true_ite = p1 - p0``, recorded ``mechanism_source``/``program_sha256``, and a
   built-in path that is bit-identical with and without a library;
@@ -29,7 +29,7 @@ import pytest
 import torch
 
 import causal_programs as cp
-from causal_programs.binding import BindingError, bind_to_table, table_requires
+from causal_programs.binding import BindingError, bind_to_records, record_requires
 from oci.longitudinal import multimodal_pfn
 from oci.longitudinal.multimodal_pfn import (
     ExplicitFeatureConfig,
@@ -46,7 +46,7 @@ from oci.tabular_pfn.presets import get_preset as get_tabular_preset
 from oci.tabular_pfn.prior import PriorConfig
 from oci.tabular_pfn.training import save_tabular_checkpoint
 from synthetic_data.longitudinal import (
-    library_feature_table,
+    library_record_columns,
     sample_informative_presence_episode,
 )
 from tests.test_multimodal_pfn import _make_tiny_bert, _tiny_v4_config
@@ -103,7 +103,7 @@ MIXED_PROGRAM = _program(
     {"op": "add", "args": [_col("egfr"), {"op": "step", "q": 0.5, "arg": _col("site", 1)}]},
 )
 
-TABLE_COLUMNS = {
+RECORD_COLUMNS = {
     **{f"c{i}": {"type": "continuous", "heavy_tailed": i == 0} for i in range(3)},
     "n0": {"type": "count", "heavy_tailed": True},
     "o0": {"type": "ordinal", "heavy_tailed": False},
@@ -111,10 +111,10 @@ TABLE_COLUMNS = {
 }
 
 
-def _table(n=200, seed=0):
+def _records(n=200, seed=0):
     rng = np.random.default_rng(seed)
     out = {}
-    for name, spec in TABLE_COLUMNS.items():
+    for name, spec in RECORD_COLUMNS.items():
         if spec["type"] == "binary":
             out[name] = (rng.random(n) < 0.35).astype(float)
         elif spec["type"] == "count":
@@ -128,9 +128,9 @@ def _table(n=200, seed=0):
 
 
 def test_binding_maps_compatible_distinct_columns_and_validates():
-    bound = bind_to_table(MIXED_PROGRAM, TABLE_COLUMNS, np.random.default_rng(3))
-    cp.validate(bound, observed_columns=list(TABLE_COLUMNS))
-    assert bound["kind"] == "table" and bound["cell"] == "primary"
+    bound = bind_to_records(MIXED_PROGRAM, RECORD_COLUMNS, np.random.default_rng(3))
+    cp.validate(bound, observed_columns=list(RECORD_COLUMNS))
+    assert bound["kind"] == "record" and bound["cell"] == "primary"
     assert bound["link"] == "logit" and bound["targets"]["regime"] == "benefit"
     records = bound["meta"]["binding"]
     # Read units: age, visits, ecog, egfr, site=1, site=2; the unread noise column is not bound.
@@ -140,7 +140,7 @@ def test_binding_maps_compatible_distinct_columns_and_validates():
     targets = [r["column"] for r in records]
     assert len(set(targets)) == len(targets)
     for rec in records:
-        ttype = TABLE_COLUMNS[rec["column"]]["type"]
+        ttype = RECORD_COLUMNS[rec["column"]]["type"]
         if rec["declared_type"] in ("binary", "categorical"):
             assert ttype == "binary"
         else:
@@ -152,45 +152,45 @@ def test_binding_maps_compatible_distinct_columns_and_validates():
              for _, name in cp.expr.iter_refs(bound[slot])}
     assert reads == set(targets)
     assert "level" not in json.dumps(bound["treatment"])
-    # requires carries the table's heavy-tailed flags.
+    # requires carries the records' heavy-tailed flags.
     for entry in bound["requires"]:
         name = entry if isinstance(entry, str) else entry["name"]
-        assert (not isinstance(entry, str)) == TABLE_COLUMNS[name]["heavy_tailed"]
-    assert sorted(table_requires(bound)) == sorted(targets)
+        assert (not isinstance(entry, str)) == RECORD_COLUMNS[name]["heavy_tailed"]
+    assert sorted(record_requires(bound)) == sorted(targets)
     # The ecog missingness read follows ecog's binding.
     ecog_col = next(r["column"] for r in records if r["source"] == "ecog")
     assert {"op": "missing", "name": ecog_col} in [t["e"] for t in bound["outcome"]["terms"]]
 
 
-def test_binding_is_deterministic_and_simulates_on_the_table():
-    a = bind_to_table(MIXED_PROGRAM, TABLE_COLUMNS, np.random.default_rng(11))
-    b = bind_to_table(MIXED_PROGRAM, TABLE_COLUMNS, np.random.default_rng(11))
+def test_binding_is_deterministic_and_simulates_on_the_records():
+    a = bind_to_records(MIXED_PROGRAM, RECORD_COLUMNS, np.random.default_rng(11))
+    b = bind_to_records(MIXED_PROGRAM, RECORD_COLUMNS, np.random.default_rng(11))
     assert a == b
-    sim = cp.simulate_on_table(a, _table(), np.random.default_rng(5), observed_columns=list(TABLE_COLUMNS))
+    sim = cp.simulate_on_records(a, _records(), np.random.default_rng(5), observed_columns=list(RECORD_COLUMNS))
     assert np.allclose(sim["true_ite"], sim["true_y1"] - sim["true_y0"])
     assert sim["t"].shape == sim["y"].shape == (200,)
     assert ((sim["true_propensity"] >= 0.03 - 1e-12) & (sim["true_propensity"] <= 0.97 + 1e-12)).all()
-    seen = {tuple(r["column"] for r in bind_to_table(MIXED_PROGRAM, TABLE_COLUMNS,
+    seen = {tuple(r["column"] for r in bind_to_records(MIXED_PROGRAM, RECORD_COLUMNS,
                                                        np.random.default_rng(s))["meta"]["binding"])
             for s in range(12)}
     assert len(seen) > 1  # the generator chooses among compatible columns
 
 
 def test_binding_unreferenced_columns_and_null_regime():
-    full = bind_to_table(MIXED_PROGRAM, TABLE_COLUMNS, np.random.default_rng(0), bind_unreferenced=True)
+    full = bind_to_records(MIXED_PROGRAM, RECORD_COLUMNS, np.random.default_rng(0), bind_unreferenced=True)
     assert "junk" in [r["source"] for r in full["meta"]["binding"]]
     assert len(full["requires"]) == 7
     null = copy.deepcopy(MIXED_PROGRAM)
     null["targets"] = {"treat_rate": 0.4, "control_risk": 0.3, "regime": "null"}
-    bound = bind_to_table(null, TABLE_COLUMNS, np.random.default_rng(0))
+    bound = bind_to_records(null, RECORD_COLUMNS, np.random.default_rng(0))
     assert bound["effect"] == {"op": "const", "value": 0.0}
     assert "egfr" not in [r["source"] for r in bound["meta"]["binding"]]
 
 
-def test_binding_refuses_infeasible_latent_and_table_programs():
+def test_binding_refuses_infeasible_latent_and_record_programs():
     few = {"c0": {"type": "continuous", "heavy_tailed": False}, "b0": {"type": "binary", "heavy_tailed": False}}
-    with pytest.raises(BindingError, match="not enough compatible table columns"):
-        bind_to_table(MIXED_PROGRAM, few, np.random.default_rng(0))
+    with pytest.raises(BindingError, match="not enough compatible record columns"):
+        bind_to_records(MIXED_PROGRAM, few, np.random.default_rng(0))
     assert issubclass(BindingError, cp.ProgramError)
     latent = _program(
         [{"name": "u", "type": "continuous_gaussian", "role": "latent"},
@@ -199,12 +199,12 @@ def test_binding_refuses_infeasible_latent_and_table_programs():
         cell="secondary_latent",
     )
     with pytest.raises(BindingError, match="latent"):
-        bind_to_table(latent, TABLE_COLUMNS, np.random.default_rng(0))
-    table_kind = bind_to_table(MIXED_PROGRAM, TABLE_COLUMNS, np.random.default_rng(0))
+        bind_to_records(latent, RECORD_COLUMNS, np.random.default_rng(0))
+    table_kind = bind_to_records(MIXED_PROGRAM, RECORD_COLUMNS, np.random.default_rng(0))
     with pytest.raises(cp.ProgramError, match="kind 'tabular'"):
-        bind_to_table(table_kind, TABLE_COLUMNS, np.random.default_rng(0))
+        bind_to_records(table_kind, RECORD_COLUMNS, np.random.default_rng(0))
     with pytest.raises(cp.ProgramError, match="type must be one of"):
-        bind_to_table(MIXED_PROGRAM, {"c0": {"type": "float"}}, np.random.default_rng(0))
+        bind_to_records(MIXED_PROGRAM, {"c0": {"type": "float"}}, np.random.default_rng(0))
 
 
 def test_binding_module_stays_numpy_only():
@@ -292,19 +292,19 @@ def test_library_stream_b_episode_is_valid_and_recorded(streams):
     assert all(c.startswith(allowed) for c in prov["program_columns"]), prov["program_columns"]
 
 
-def test_library_feature_table_types_and_missingness():
+def test_library_record_columns_types_and_missingness():
     clin = [{"lab.hgb.last": 10.5 + 0.37 * i, "finding.x": float(i % 2), "note.latest_ecog": float(i % 3)}
             for i in range(20)]
     for d in clin[:5]:
         del d["lab.hgb.last"]
     pres = [{"pres.lab_count_180": float(i * 3), "pres.const": 1.0} for i in range(20)]
-    table, cols = library_feature_table(clin, pres)
+    records, cols = library_record_columns(clin, pres)
     assert "pres.const" not in cols
     assert cols["finding.x"]["type"] == "binary"
     assert cols["note.latest_ecog"]["type"] == "ordinal"
     assert cols["pres.lab_count_180"] == {"type": "count", "heavy_tailed": True}
     assert cols["lab.hgb.last"]["type"] == "continuous"
-    assert np.isnan(table["lab.hgb.last"][:5]).all() and np.isfinite(table["lab.hgb.last"][5:]).all()
+    assert np.isnan(records["lab.hgb.last"][:5]).all() and np.isfinite(records["lab.hgb.last"][5:]).all()
 
 
 def test_unbindable_library_programs_fall_back_to_builtin():

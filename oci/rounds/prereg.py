@@ -7,7 +7,7 @@ protocol in words; Part B holds one fenced ``json`` block (schema
 
     round, n_boot, library_sha256, program_json_sha256, methods_sha256
     spec_set_sha256   {val, test}: SHA-256 of the sorted spec hashes of each split
-    spec_counts       {val_tabular, val_table, test_tabular, test_table}
+    spec_counts       {val_tabular, val_record, test_tabular, test_record}
     checkpoint_sha256 {method: checkpoint} of the methods scored on the test split
     manifest_sha256   {source:arm: manifest.json} of the test split's inputs
     file_sha256       {path: file}: program.json, the library, the methods file, every
@@ -176,7 +176,7 @@ def _part_a(round_number: int, program: Mapping[str, Any], methods_spec: Mapping
          "and the in-prior versus held-out CATE RMSE gap, are reported without adjustment."),
         "",
         f"The test split holds {block['spec_counts']['test_tabular']} tabular and "
-        f"{block['spec_counts']['test_table']} table specs; the reserve is "
+        f"{block['spec_counts']['test_record']} record specs; the reserve is "
         + ("pinned below." if block.get("reserve") else "not generated, so this round scores no reserve run."),
         "",
     ]

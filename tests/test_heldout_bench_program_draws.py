@@ -34,7 +34,7 @@ from heldout_bench.program_schema import (
     COLUMN_TYPES,
     all_documented_names,
     documented_columns,
-    documented_table,
+    documented_records,
     generator_columns,
     schema_json,
     schema_markdown,
@@ -71,7 +71,7 @@ def _program(requires, treatment, outcome, effect, *, tag, regime="benefit", cel
     targets = {"treat_rate": 0.45, "control_risk": 0.3, "regime": regime}
     if regime != "null":
         targets.update({"effect_size": 0.8, "hte_ratio": 0.5})
-    return {"schema": "causal_program_v1", "kind": "table", "cell": cell, "requires": requires,
+    return {"schema": "causal_program_v1", "kind": "record", "cell": cell, "requires": requires,
             "treatment": treatment, "outcome": outcome, "effect": effect, "link": "logit", "targets": targets,
             "meta": {"tag": tag, "author": "test"}}
 
@@ -231,19 +231,19 @@ def test_schema_covers_documented_columns_and_excludes_latents(capsys):
     assert capsys.readouterr().out.startswith("# Documented columns")
 
 
-def test_documented_tables_encode_sampled_worlds():
+def test_documented_records_encode_sampled_worlds():
     for key, context in CONTEXTS.items():
         notes = sample_notes_only(context, 40, np.random.default_rng(5)).table
-        table = documented_table(notes, "notes_only", key)
-        assert list(table.columns) == [c.name for c in documented_columns("notes_only", key)]
-        assert table.notna().all().all() and all(table[c].dtype == np.float64 for c in table.columns)
-        assert set(np.unique(table["insurance_tier"])) <= {0.0, 1.0, 2.0}
+        records = documented_records(notes, "notes_only", key)
+        assert list(records.columns) == [c.name for c in documented_columns("notes_only", key)]
+        assert records.notna().all().all() and all(records[c].dtype == np.float64 for c in records.columns)
+        assert set(np.unique(records["insurance_tier"])) <= {0.0, 1.0, 2.0}
     world = sample_longitudinal(CONTEXTS["cll"], 40, np.random.default_rng(6)).table
     allowed_nan = {"days_since_discharge", "pro_fatigue", "pro_pain_mean", "pro_dyspnea_mean", "pro_appetite_mean"}
     for generator in ("longitudinal", "longitudinal_no_pros", "pros_only"):
-        table = documented_table(world, generator, "cll")
-        assert {c for c in table.columns if table[c].isna().any()} <= allowed_nan
-        assert set(np.unique(table.get("cll.ighv", pd.Series([0.0])))) <= {0.0, 1.0}
+        records = documented_records(world, generator, "cll")
+        assert {c for c in records.columns if records[c].isna().any()} <= allowed_nan
+        assert set(np.unique(records.get("cll.ighv", pd.Series([0.0])))) <= {0.0, 1.0}
 
 
 # ---------------------------------------------------------------------------
@@ -256,7 +256,7 @@ def test_add_draws_writes_labels_oracles_and_episodes(arms, tmp_path, capsys):
     code, lines, out = _add(capsys, arms, specs)
     assert code == 0
     summary = lines[-1]
-    assert summary["spec_files"] == 4 and summary["specs_not_table"] == 1 and summary["programs"] == 3
+    assert summary["spec_files"] == 4 and summary["specs_not_record"] == 1 and summary["programs"] == 3
     assert summary["corpora"] == 4 and summary["compatible_pairs"] == 8 and summary["programs_unused"] == 0
     # 16 draws x 2 context sizes; pilot contexts (20 and 40 patients) without both outcome values in
     # each arm are dropped, and a draw left with no usable cohort is degenerate.
@@ -426,16 +426,30 @@ def test_seeds_are_deterministic_and_keyed(built, tmp_path, capsys):
         shutil.copytree(built, tmp_path / name)
         assert _add(capsys, tmp_path / name, specs)[0] == 0
     sha = causal_programs.program_sha256(SPEC_CORE)
-    base = Path("inputs/pilot/notes_only/cll_01/labels")
-    a = (tmp_path / "a" / base / f"{draw_name('r01v_', sha, 0)}.parquet").read_bytes()
-    assert a == (tmp_path / "b" / base / f"{draw_name('r01v_', sha, 0)}.parquet").read_bytes()
+    labels_dir = Path("inputs/pilot")
+
+    def written(root: Path, prefix: str) -> list[Path]:
+        # Degenerate draws (no usable cohort in a small pilot corpus) write no labels.
+        return sorted((root / labels_dir).glob(f"*/*/labels/{prefix}{sha[:12]}_d*.parquet"))
+
+    first = written(tmp_path / "a", "r01v_")
+    assert first and [p.relative_to(tmp_path / "a") for p in first] == [
+        p.relative_to(tmp_path / "b") for p in written(tmp_path / "b", "r01v_")]
     assert _snapshot(tmp_path / "a") == _snapshot(tmp_path / "b")
-    # Another prefix gives other names and other labels.
+    # Another prefix gives other names and other labels; so does another draw index.
     assert _add(capsys, tmp_path / "a", specs, prefix="r02v_")[0] == 0
-    other = pd.read_parquet(tmp_path / "a" / base / f"{draw_name('r02v_', sha, 0)}.parquet")
-    first = pd.read_parquet(tmp_path / "a" / base / f"{draw_name('r01v_', sha, 0)}.parquet")
-    second = pd.read_parquet(tmp_path / "a" / base / f"{draw_name('r01v_', sha, 1)}.parquet")
-    assert not other["treatment"].equals(first["treatment"]) and not second["treatment"].equals(first["treatment"])
+    other = written(tmp_path / "a", "r02v_")
+    assert other
+    for path in other:
+        twin = path.with_name(path.name.replace("r02v_", "r01v_"))
+        if twin.is_file():
+            assert not pd.read_parquet(path)["treatment"].equals(pd.read_parquet(twin)["treatment"])
+    assert any(path.with_name(path.name.replace("r02v_", "r01v_")).is_file() for path in other)
+    pairs = [(p, p.with_name(p.name.replace("_d00", "_d01"))) for p in first if p.name.endswith("_d00.parquet")]
+    pairs = [(a, b) for a, b in pairs if b.is_file()]
+    assert pairs
+    for d0, d1 in pairs:
+        assert not pd.read_parquet(d0)["treatment"].equals(pd.read_parquet(d1)["treatment"])
     # Every seed component changes the stream.
     args = {"entropy": 7, "arm": "pilot", "generator": "notes_only", "corpus_index": 0, "purpose": "program_labels",
             "prefix": "r01v_", "sha256": sha, "draw": 0}

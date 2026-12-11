@@ -1,14 +1,14 @@
-"""``program`` draws: table causal programs evaluated on rendered corpora (``add-draws``).
+"""``program`` draws: record causal programs evaluated on rendered corpora (``add-draws``).
 
 A ``program`` draw reuses a finished corpus (no rendering, no LLM cost) with a
-mechanism defined by a ``kind: "table"``, ``cell: "primary"`` causal program
+mechanism defined by a ``kind: "record"``, ``cell: "primary"`` causal program
 (``causal_programs``) over the corpus's documented columns
 (:mod:`heldout_bench.program_schema`). For every finished corpus of an arm and
 every compatible spec (its ``requires`` documented for the corpus's generator
 and context), :func:`add_program_draws` adds ``draws_per_spec`` draws named
 ``{prefix}{program_sha256[:12]}_d{k:02d}``:
 
-* ``causal_programs.simulate_on_table`` over all the corpus's patients (query
+* ``causal_programs.simulate_on_records`` over all the corpus's patients (query
   and pool), with only the documented columns declared observed;
 * context-row labels (``labels/{dgp}.parquet``), the draw's context cohorts
   (disjoint blocks of a fresh permutation of the pool, one per context size,
@@ -60,7 +60,7 @@ from heldout_bench.export import (
     finalize_arm,
     sha256_bytes,
 )
-from heldout_bench.program_schema import all_documented_names, documented_table
+from heldout_bench.program_schema import all_documented_names, documented_records
 from heldout_bench.schema import LABEL_COLUMNS
 
 DRAW_SOURCE = "program"
@@ -109,11 +109,11 @@ def load_plugins_quietly(directory: str | Path) -> list[str]:
 
 
 def load_specs(specs_dir: str | Path) -> tuple[list[ProgramSpec], dict[str, int]]:
-    """Primary-cell table programs of a directory, one per canonical hash, sorted by hash.
+    """Primary-cell record programs of a directory, one per canonical hash, sorted by hash.
 
     Tabular-kind files are skipped (they are for the tabular model). A file that
     is not JSON, fails ``causal_programs.validate`` against the union of
-    documented columns, or is a table program outside the primary cell is refused.
+    documented columns, or is a record program outside the primary cell is refused.
     Messages name the file's position and content hash, never its contents.
     """
 
@@ -123,7 +123,7 @@ def load_specs(specs_dir: str | Path) -> tuple[list[ProgramSpec], dict[str, int]
     files = sorted(directory.glob("*.json"))
     observed = sorted(all_documented_names())
     specs: dict[str, ProgramSpec] = {}
-    counts = {"spec_files": len(files), "specs_not_table": 0, "specs_duplicate": 0}
+    counts = {"spec_files": len(files), "specs_not_record": 0, "specs_duplicate": 0}
     for i, path in enumerate(files):
         raw = path.read_bytes()
         label = f"spec file {i + 1} of {len(files)} (sha256 {sha256_bytes(raw)[:12]})"
@@ -134,7 +134,7 @@ def load_specs(specs_dir: str | Path) -> tuple[list[ProgramSpec], dict[str, int]
         if not isinstance(program, dict):
             raise ExportError(f"{label} is not a JSON object")
         if program.get("kind") == "tabular":
-            counts["specs_not_table"] += 1
+            counts["specs_not_record"] += 1
             continue
         try:
             causal_programs.validate(program, observed_columns=observed)
@@ -142,8 +142,8 @@ def load_specs(specs_dir: str | Path) -> tuple[list[ProgramSpec], dict[str, int]
             sha = causal_programs.program_sha256(program)
         except ProgramError:
             raise ExportError(f"{label} fails causal_programs validation against the documented columns") from None
-        if canonical["kind"] != "table":
-            raise ExportError(f"{label} is not a table program")
+        if canonical["kind"] != "record":
+            raise ExportError(f"{label} is not a record program")
         if canonical["cell"] != "primary":
             raise ExportError(f"{label} is not a primary-cell program; program draws are primary cells only")
         if sha in specs:
@@ -205,21 +205,21 @@ def _corpus_draws(arm: str, generator: str, corpus_index: int, context_key: str,
     episodes = json.loads((out_in / "episodes.json").read_text(encoding="utf-8"))
     present = {entry["dgp"] for entry in episodes["draws"]}
     world: pd.DataFrame | None = None
-    table: pd.DataFrame | None = None
+    records: pd.DataFrame | None = None
     observed: list[str] = []
     ids: list[str] = []
     pool_ids: list[str] = []
     added = []
     compatible: set[str] = set()
     for spec in specs:
-        if table is None:
+        if records is None:
             world = pd.read_parquet(out_or / "world.parquet")
             query = set(map(str, episodes["query_ids"]))
             if set(world.loc[world["is_query"], "patient_id"].astype(str)) != query:
                 raise ExportError(f"{generator}/{corpus}: world.parquet and episodes.json disagree on the query rows")
             world = world.drop(columns=["is_query"]).reset_index(drop=True)
-            table = documented_table(world, generator, context_key)
-            observed = list(table.columns)
+            records = documented_records(world, generator, context_key)
+            observed = list(records.columns)
             ids = world["patient_id"].astype(str).tolist()
             pool_ids = sorted(i for i in ids if i not in query)
         if not spec.requires <= set(observed):
@@ -231,8 +231,8 @@ def _corpus_draws(arm: str, generator: str, corpus_index: int, context_key: str,
             if dgp in present:
                 counts["draws_present"] += 1
                 continue
-            sim = causal_programs.simulate_on_table(
-                spec.program, table,
+            sim = causal_programs.simulate_on_records(
+                spec.program, records,
                 program_rng(entropy, arm, generator, corpus_index, "program_labels", prefix, spec.sha256, k),
                 observed_columns=observed)
             oracle = _oracle_frame(ids, sim)

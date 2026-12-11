@@ -24,11 +24,9 @@ ORACLE_ENV = "OCI_HELDOUT_ORACLE_ROOT"
 PROGRAM_SCHEMA = "oci_prior_rounds_program_v1"
 LIBRARY_SCHEMA = "prior_library_v1"
 SPEC_SCHEMA = "causal_program_v1"
-KINDS = ("tabular", "table")
-#: Names the CLI prints for the stored kinds: a ``table`` program assigns treatment and
-#: outcome to rendered heldout_bench patient records, so it is a *record* program (the
-#: stored value stays ``table``, which every program's SHA-256 covers).
-KIND_LABELS = {"tabular": "tabular", "table": "record"}
+#: Program kinds: a ``tabular`` program simulates its own patients; a ``record`` program
+#: assigns treatment and outcome to rendered heldout_bench patient records.
+KINDS = ("tabular", "record")
 SPLITS = ("val", "test")
 #: The reserve is a split of its own, shared by every round.
 RESERVE = "reserve"
@@ -116,12 +114,12 @@ def validate_program(program: Mapping[str, Any]) -> dict[str, Any]:
     _require(all(0.0 < float(v) < 1.0 for v in splits.values()) and abs(sum(map(float, splits.values())) - 1.0) < 1e-9,
              "split fractions must be in (0, 1) and sum to 1")
     targets = program.get("targets", {})
-    for key in ("tabular", "table", "tabular_small_p_min", "small_p_max"):
+    for key in ("tabular", "record", "tabular_small_p_min", "small_p_max"):
         _require(isinstance(targets.get(key), int) and targets[key] >= 0,
                  f"targets.{key} must be a nonnegative integer")
     _require(targets["tabular_small_p_min"] <= targets["tabular"],
              "targets.tabular_small_p_min exceeds targets.tabular")
-    for key in ("tabular", "table", "tabular_small_p_min"):
+    for key in ("tabular", "record", "tabular_small_p_min"):
         _require(isinstance(program.get("reserve_targets", {}).get(key), int),
                  f"reserve_targets.{key} must be an integer")
     _require(isinstance(program.get("submission_cap_multiplier"), int) and program["submission_cap_multiplier"] >= 1,

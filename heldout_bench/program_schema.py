@@ -1,6 +1,6 @@
-"""Documented world-table columns that ``program`` draws may read (``python -m heldout_bench.cli schema``).
+"""Documented record columns that ``program`` draws may read (``python -m heldout_bench.cli schema``).
 
-A ``program`` draw evaluates a ``kind: "table"`` causal program
+A ``program`` draw evaluates a ``kind: "record"`` causal program
 (``causal_programs``) over a rendered corpus's patients. Its primary-cell
 mechanism may read only columns that the corpus's records document for every
 patient: the clinical facts every note set states, the documented social and
@@ -11,8 +11,8 @@ never exposed.
 
 :func:`documented_columns` lists the columns of one generator (and, for every
 generator but ``pros_only``, one context's disease features, named
-``{context}.{feature}``); :func:`documented_table` encodes a world table into
-those numeric columns (booleans 0/1, insurance tier 0/1/2, ordered disease
+``{context}.{feature}``); :func:`documented_records` encodes a corpus's patient
+world (``world.parquet``) into those numeric columns (booleans 0/1, insurance tier 0/1/2, ordered disease
 categories as level codes, other categories as level codes read with
 ``{"op": "col", "name": ..., "level": j}``); :func:`schema_json` and
 :func:`schema_markdown` describe them for a mechanism author who sees nothing
@@ -73,7 +73,7 @@ class ColumnDoc:
     description: str
     group: str
     generators: tuple[str, ...]
-    #: World-table column it is encoded from.
+    #: ``world.parquet`` column it is encoded from.
     source: str = ""
     #: ``float`` (numeric or boolean), ``insurance``, ``level`` (level index), or ``equals`` (``== levels[0]``).
     encode: str = "float"
@@ -81,7 +81,7 @@ class ColumnDoc:
     context: str | None = None
 
     def requires_entry(self) -> str | dict[str, Any]:
-        """The suggested ``requires`` entry of a table program."""
+        """The suggested ``requires`` entry of a record program."""
 
         return {"name": self.name, "heavy_tailed": True} if self.heavy_tailed else self.name
 
@@ -330,7 +330,7 @@ def all_documented_names() -> frozenset[str]:
 
 def _encode(column: ColumnDoc, world: pd.DataFrame) -> np.ndarray:
     if column.source not in world.columns:
-        raise KeyError(f"the world table has no column {column.source!r} (documented as {column.name!r})")
+        raise KeyError(f"world.parquet has no column {column.source!r} (documented as {column.name!r})")
     values = world[column.source]
     if column.encode == "insurance":
         lookup = {level: float(i) for i, level in enumerate(INSURANCE_LEVELS)}
@@ -343,12 +343,12 @@ def _encode(column: ColumnDoc, world: pd.DataFrame) -> np.ndarray:
     else:
         out = values.to_numpy(dtype=float)
     if column.encode in ("insurance", "level") and np.isnan(out).any():
-        raise ValueError(f"{column.name}: unknown category in the world table")
+        raise ValueError(f"{column.name}: unknown category in world.parquet")
     return out
 
 
-def documented_table(world: pd.DataFrame, generator: str, context_key: str) -> pd.DataFrame:
-    """Numeric documented columns of a corpus's world table (row order kept)."""
+def documented_records(world: pd.DataFrame, generator: str, context_key: str) -> pd.DataFrame:
+    """Numeric documented record columns of a corpus's patients (``world.parquet`` row order kept)."""
 
     columns = documented_columns(generator, context_key)
     return pd.DataFrame({c.name: _encode(c, world) for c in columns}, index=world.index)
@@ -422,11 +422,11 @@ def schema_markdown(generator: str | None = None) -> str:
     generators = registry.GENERATORS if generator is None else (generator,)
     arms = registry.ARMS
     lines = [
-        "# Documented columns for table programs",
+        "# Documented columns for record programs",
         "",
         "Each benchmark corpus is a set of synthetic oncology patients whose records (clinical notes and, for",
         "some record types, structured streams) were generated once. A *draw* adds a treatment `T` and a",
-        "binary adverse outcome `Y` to a corpus. A `kind: \"table\"` causal program (see",
+        "binary adverse outcome `Y` to a corpus. A `kind: \"record\"` causal program (see",
         "`python -m causal_programs catalog`) defines a draw: its treatment, outcome, and effect",
         "expressions read the named columns below, which every patient's record documents. Models see the",
         "records, the clinical question, and `T` and `Y` of context patients, and predict each query",

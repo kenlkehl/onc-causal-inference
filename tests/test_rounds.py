@@ -56,7 +56,7 @@ def tabular_spec(p: int, *, treat_rate: float = 0.42, control_risk: float = 0.7)
                         "effect_size": 0.5}}
 
 
-def table_spec(*, simple: bool = False) -> dict:
+def record_spec(*, simple: bool = False) -> dict:
     if simple:
         t = o = e = col("ecog")
         requires = ["ecog"]
@@ -67,7 +67,7 @@ def table_spec(*, simple: bool = False) -> dict:
         o = {"op": "add", "args": [{"op": "tanh", "arg": col("ldh")},
                                    {"op": "mul", "args": [col("ecog"), col("albumin")]}]}
         e = {"op": "mul", "args": [{"op": "hinge_pos", "q": 0.5, "arg": col("ldh")}, col("ecog")]}
-    return {"schema": "causal_program_v1", "kind": "table", "cell": "primary", "requires": requires,
+    return {"schema": "causal_program_v1", "kind": "record", "cell": "primary", "requires": requires,
             "treatment": t, "outcome": o, "effect": e, "link": "logit",
             "targets": {"treat_rate": 0.3, "control_risk": 0.2, "regime": "benefit", "effect_size": 0.5}}
 
@@ -75,8 +75,8 @@ def table_spec(*, simple: bool = False) -> dict:
 def write_program(repo: Path, **over) -> dict:
     program = json.loads((REPO / "benchmarks" / "prior_rounds" / "program.json").read_text())
     program.update(
-        targets={"tabular": 4, "tabular_small_p_min": 2, "small_p_max": 5, "table": 1},
-        reserve_targets={"tabular": 2, "tabular_small_p_min": 1, "table": 0},
+        targets={"tabular": 4, "tabular_small_p_min": 2, "small_p_max": 5, "record": 1},
+        reserve_targets={"tabular": 2, "tabular_small_p_min": 1, "record": 0},
         submission_cap_multiplier=2, draws_per_spec=1, n_boot=40, feedback_n_boot=40,
         tabular={"query_rows": 24, "context_pool": 120, "n_ctx_grid": [40, 120], "min_arm_rows": 3},
     )
@@ -198,7 +198,7 @@ def test_documented_columns_come_from_generators_and_contexts(rounds):
 def test_split_assignment_is_keyed_stratified_and_deterministic():
     pool = ([{"spec_sha256": f"{i:064x}", "kind": "tabular", "p": 2} for i in range(5)]
             + [{"spec_sha256": f"{i + 50:064x}", "kind": "tabular", "p": 9} for i in range(5)]
-            + [{"spec_sha256": f"{i + 90:064x}", "kind": "table", "p": 3} for i in range(5)])
+            + [{"spec_sha256": f"{i + 90:064x}", "kind": "record", "p": 3} for i in range(5)])
     a = heldout.assign_splits(pool, "secret", 1, 0.4, 5)
     assert a == heldout.assign_splits(list(reversed(pool)), "secret", 1, 0.4, 5)
     assert len(a["val"]) == 6 and len(a["test"]) == 9  # 2 of 5 per stratum
@@ -210,7 +210,7 @@ def test_split_assignment_is_keyed_stratified_and_deterministic():
 
 def test_submission_cap_and_closed_slots(rounds):
     env = rounds.env
-    write_program(rounds.repo, targets={"tabular": 1, "tabular_small_p_min": 1, "small_p_max": 5, "table": 0},
+    write_program(rounds.repo, targets={"tabular": 1, "tabular_small_p_min": 1, "small_p_max": 5, "record": 0},
                   submission_cap_multiplier=1)
     with pytest.raises(RoundsError, match="not frozen"):
         _submit(env, 1, tabular_spec(2), tmp=rounds.tmp, name="early")
@@ -226,10 +226,10 @@ def test_submission_cap_and_closed_slots(rounds):
     assert len(heldout.submissions(env, 1, "tabular")) == 1
 
 
-def test_table_novelty_takes_out_of_support_and_documented_level_counts(rounds):
+def test_record_novelty_takes_out_of_support_and_documented_level_counts(rounds):
     env = rounds.env
     program = write_program(rounds.repo, targets={"tabular": 0, "tabular_small_p_min": 0, "small_p_max": 5,
-                                                  "table": 3})
+                                                  "record": 3})
     schema = json.loads(json.dumps(SCHEMA_JSON))
     schema["generators"]["notes_only"]["columns"].append(
         {"name": "site", "requires_entry": "site", "levels": ["a", "b", "c", "d"]})
@@ -237,26 +237,26 @@ def test_table_novelty_takes_out_of_support_and_documented_level_counts(rounds):
     _freeze(rounds)
 
     def site_spec(level, treat_rate=0.3):
-        spec = table_spec()
+        spec = record_spec()
         spec["requires"] = ["ecog", "albumin", "ldh", "site"]
         spec["effect"] = {"op": "mul", "args": [{"op": "col", "name": "site", "level": level}, col("ecog")]}
         spec["targets"] = dict(spec["targets"], treat_rate=treat_rate)
         return spec
 
     with pytest.raises(RoundsError, match="documented level count"):
-        _submit(env, 1, site_spec(4), kind="table", tmp=rounds.tmp, name="beyond")
-    assert heldout.submissions(env, 1, "table") == []
-    result, _ = _submit(env, 1, site_spec(1), kind="table", tmp=rounds.tmp, name="site")
+        _submit(env, 1, site_spec(4), kind="record", tmp=rounds.tmp, name="beyond")
+    assert heldout.submissions(env, 1, "record") == []
+    result, _ = _submit(env, 1, site_spec(1), kind="record", tmp=rounds.tmp, name="site")
     with state.library_grammar(env, 1) as (grammar, _):
-        expected = cp.mechanism_description_length(heldout.pruned_table_program(site_spec(1)), grammar,
+        expected = cp.mechanism_description_length(heldout.pruned_record_program(site_spec(1)), grammar,
                                                    column_levels={"site": 4})
     assert math.isclose(result["bits"], expected.bits, rel_tol=1e-12)
-    assert program["novelty"]["accept_out_of_support"]["table"] is True
-    oos, _ = _submit(env, 1, site_spec(2, treat_rate=0.9), kind="table", tmp=rounds.tmp, name="oos")
+    assert program["novelty"]["accept_out_of_support"]["record"] is True
+    oos, _ = _submit(env, 1, site_spec(2, treat_rate=0.9), kind="record", tmp=rounds.tmp, name="oos")
     assert oos["accepted"] and oos["reason"] == "out_of_support" and oos["bits"] is None
-    program["novelty"]["accept_out_of_support"]["table"] = False
+    program["novelty"]["accept_out_of_support"]["record"] = False
     env.program_path.write_text(json.dumps(program))
-    refused, path = _submit(env, 1, site_spec(3, treat_rate=0.9), kind="table", tmp=rounds.tmp, name="refused")
+    refused, path = _submit(env, 1, site_spec(3, treat_rate=0.9), kind="record", tmp=rounds.tmp, name="refused")
     assert not refused["accepted"] and refused["reason"] == "out_of_support_refused" and path.exists()
 
 
@@ -323,9 +323,9 @@ def test_open_slots_never_exceed_the_tabular_total(rounds):
     for p in (2, 3, 4):  # three small-P specs fill one slot beyond the small-P minimum of 2
         assert _submit(env, 1, tabular_spec(p), tmp=rounds.tmp, name=f"small{p}")[0]["accepted"]
     program, _ = heldout.load_program(env.program_path)
-    assert heldout.open_slots(env, 1, program) == {"table": 1, "tabular_large": 1, "tabular_small": 1}
+    assert heldout.open_slots(env, 1, program) == {"record": 1, "tabular_large": 1, "tabular_small": 1}
     assert _submit(env, 1, tabular_spec(7), tmp=rounds.tmp, name="large7")[0]["accepted"]
-    assert heldout.open_slots(env, 1, program) == {"table": 1, "tabular_large": 0, "tabular_small": 0}
+    assert heldout.open_slots(env, 1, program) == {"record": 1, "tabular_large": 0, "tabular_small": 0}
     with pytest.raises(RoundsError, match="no open tabular_large slots"):
         _submit(env, 1, tabular_spec(8), tmp=rounds.tmp, name="large8")
     assert sum(r["kind"] == "tabular" for r in state.spec_records(env, 1, "pool")) == 4
@@ -358,9 +358,15 @@ def test_library_freeze_needs_a_clean_committed_tree_and_logs_hashes(rounds, cap
         _submit(rounds.env, 1, tabular_spec(2), tmp=rounds.tmp, name="changed")
 
 
-def test_kind_record_is_the_cli_name_of_table_programs():
-    assert cli.KIND_ALIASES["record"] == "table" == cli.KIND_ALIASES["table"]
-    assert set(cli.KIND_ALIASES.values()) == set(KINDS)
+def test_cli_submit_kinds_are_the_program_kinds():
+    assert KINDS == ("tabular", "record")
+    parser = cli.build_parser()
+    for kind in KINDS:
+        args = parser.parse_args(["heldout", "submit", "--round", "1", "--kind", kind, "--tag", "t", "f.json"])
+        assert args.kind == kind
+    for retired in ("table", "multimodal"):
+        with pytest.raises(SystemExit):
+            parser.parse_args(["heldout", "submit", "--round", "1", "--kind", retired, "--tag", "t", "f.json"])
 
 
 def cp_sha(path: Path) -> str:
@@ -395,7 +401,7 @@ def test_round_end_to_end(rounds, capsys):
     heldout.close(env, None, sealed.SealedLog(sealed=True))
     heldout.generate(env, None, "reserve", sealed.SealedLog(sealed=True))
 
-    # Submissions: four out-of-support tabular specs (two small P), one table spec; a copy of
+    # Submissions: four out-of-support tabular specs (two small P), one record spec; a copy of
     # a reserve spec is a duplicate.
     dup, dup_path = _submit(env, 1, tabular_spec(2, treat_rate=0.43), tmp=tmp, name="dup")
     assert not dup["accepted"] and dup["reason"] == "duplicate" and dup_path.exists()
@@ -408,15 +414,15 @@ def test_round_end_to_end(rounds, capsys):
     assert out.count("submission accepted") == 6 and "out_of_support" in out
     with pytest.raises(RoundsError, match="no open tabular_small slots"):
         _submit(env, 1, tabular_spec(4), tmp=tmp, name="full")
-    low, _ = _submit(env, 1, table_spec(simple=True), tmp=tmp, name="table_simple")
+    low, _ = _submit(env, 1, record_spec(simple=True), tmp=tmp, name="record_simple")
     assert not low["accepted"] and low["reason"] == "low_description_length"
-    table, _ = _submit(env, 1, table_spec(), kind="table", tag="threshold-rule", tmp=tmp, name="table")
-    assert table["accepted"] and table["reason"] == "description_length"
-    bad = table_spec()
+    rec, _ = _submit(env, 1, record_spec(), kind="record", tag="threshold-rule", tmp=tmp, name="record")
+    assert rec["accepted"] and rec["reason"] == "description_length"
+    bad = record_spec()
     bad["requires"] = ["ecog", "true_ite_secret"]
     bad["treatment"] = col("true_ite_secret")
     with pytest.raises(RoundsError):
-        _submit(env, 1, bad, kind="table", tmp=tmp, name="undocumented")
+        _submit(env, 1, bad, kind="record", tmp=tmp, name="undocumented")
     entries = state.events(env, "heldout_submitted", 1)
     assert [e["accepted"] for e in entries] == [False, True, True, True, True, False, True]
     assert all(set(e) >= {"spec_sha256", "accepted", "reason", "dl_bucket", "p_bucket", "tag"} for e in entries)
@@ -425,11 +431,11 @@ def test_round_end_to_end(rounds, capsys):
     with pytest.raises(RoundsError, match="close the submissions"):
         heldout.generate(env, 1, "val", sealed.SealedLog(sealed=True))
     closed = heldout.close(env, 1, sealed.SealedLog(sealed=True))
-    assert closed["counts"] == {"val": {"tabular": 2, "table": 0}, "test": {"tabular": 2, "table": 1}}
+    assert closed["counts"] == {"val": {"tabular": 2, "record": 0}, "test": {"tabular": 2, "record": 1}}
     with pytest.raises(RoundsError, match="closed"):
         _submit(env, 1, tabular_spec(4), tmp=tmp, name="late")
 
-    # Generate: tabular cohorts (visible val oracles, sealed test oracles) and table draws.
+    # Generate: tabular cohorts (visible val oracles, sealed test oracles) and record draws.
     heldout.generate(env, 1, "val", sealed.SealedLog(sealed=True))
     heldout.generate(env, 1, "test", sealed.SealedLog(sealed=True), parts=("tabular",))
     assert not [c for c in rounds.bench.calls if c[0] == "add-draws"]
@@ -441,7 +447,7 @@ def test_round_end_to_end(rounds, capsys):
     assert add[0][add[0].index("--prefix") + 1] == "r01_"
     assert add[0][add[0].index("--sealed-root") + 1] == str(rounds.sealed_root.resolve())
     assert rounds.bench.staged[0]["meta"]["tag"] == "threshold-rule"
-    assert cp.program_sha256(rounds.bench.staged[0]) == table["spec_sha256"]
+    assert cp.program_sha256(rounds.bench.staged[0]) == rec["spec_sha256"]
     val_dir = env.split_dir(1, "val")
     metas = [json.loads(p.read_text()) for p in (val_dir / "tabular_oracle").rglob("*.json")
              if p.name != "manifest.json"]

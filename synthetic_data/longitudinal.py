@@ -1018,9 +1018,9 @@ def sample_informative_presence_episode(
     ``causal_programs.Grammar``). With probability ``library_prob`` per episode, drawn
     from a seed stream of its own, the episode's treatment, outcome, and ``true_*`` columns
     come from a drawn program instead of the built-in equations: the program is bound
-    (``causal_programs.binding.bind_to_table``) to the episode's stream-identifiable
-    features (:func:`library_feature_table`, restricted to the active modalities) and
-    simulated with ``causal_programs.simulate_on_table``; unbindable programs are redrawn
+    (``causal_programs.binding.bind_to_records``) to the episode's stream-identifiable
+    features (:func:`library_record_columns`, restricted to the active modalities) and
+    simulated with ``causal_programs.simulate_on_records``; unbindable programs are redrawn
     up to 8 times before the episode falls back to the built-in equations. The patients,
     streams, and built-in equations draw exactly as without a library, so a built-in
     episode is identical whether or not a library is given. ``prov`` records
@@ -1345,7 +1345,7 @@ def _library_program_sampler(library):
     raise TypeError("library must be a callable rng -> causal program, or a causal_programs.Grammar")
 
 
-def _describe_table_column(vals: np.ndarray, uniq: np.ndarray) -> dict:
+def _describe_record_column(vals: np.ndarray, uniq: np.ndarray) -> dict:
     """Binding description (``causal_programs.binding``) of one observed feature column."""
     if uniq.size == 2 and set(uniq.tolist()) <= {0.0, 1.0}:
         return {"type": "binary", "heavy_tailed": False}
@@ -1358,12 +1358,12 @@ def _describe_table_column(vals: np.ndarray, uniq: np.ndarray) -> dict:
     return {"type": "continuous", "heavy_tailed": bool(abs(skew) > 2.0)}
 
 
-def library_feature_table(
+def library_record_columns(
     clin_dicts: list[dict[str, float]], pres_dicts: list[dict[str, float]]
 ) -> tuple[dict[str, np.ndarray], dict[str, dict]]:
-    """Stream-identifiable features as a table for library mechanisms.
+    """Stream-identifiable record columns for library mechanisms.
 
-    Returns ``(table, columns)``: ``table`` maps each feature name to a float64 array with
+    Returns ``(records, columns)``: ``records`` maps each feature name to a float64 array with
     NaN where a patient's record lacks the value (for example a lab never drawn), and
     ``columns`` its ``{"type", "heavy_tailed"}`` description: two-valued 0/1 columns are
     binary; nonnegative integer columns with at most 7 distinct values, none above 10, are
@@ -1374,7 +1374,7 @@ def library_feature_table(
     merged = [{**c, **p} for c, p in zip(clin_dicts, pres_dicts)]
     keys = sorted({k for d in clin_dicts for k in d}) + sorted({k for d in pres_dicts for k in d})
     min_obs = max(2, int(np.ceil(_LIBRARY_MIN_OBSERVED_FRAC * len(merged))))
-    table: dict[str, np.ndarray] = {}
+    records: dict[str, np.ndarray] = {}
     columns: dict[str, dict] = {}
     for key in keys:
         v = np.asarray([d.get(key, np.nan) for d in merged], dtype=np.float64)
@@ -1385,32 +1385,32 @@ def library_feature_table(
         uniq = np.unique(vals)
         if uniq.size < 2:
             continue
-        table[key] = v
-        columns[key] = _describe_table_column(vals, uniq)
-    return table, columns
+        records[key] = v
+        columns[key] = _describe_record_column(vals, uniq)
+    return records, columns
 
 
 def _library_presence_mechanism(sampler, clin_dicts, pres_dicts, lib_rng: np.random.Generator) -> dict | None:
-    """Draw a library program, bind it to the episode's feature table, and simulate T and Y.
+    """Draw a library program, bind it to the episode's record columns, and simulate T and Y.
 
     Programs that cannot be bound (``BindingError``: too few compatible columns, latent
     reads) are redrawn up to ``_LIBRARY_BIND_ATTEMPTS`` times; ``None`` means every draw
     failed (or no column qualifies) and the caller falls back to the built-in equations.
     """
-    from causal_programs.binding import BindingError, bind_to_table, table_requires
-    from causal_programs.program import simulate_on_table
+    from causal_programs.binding import BindingError, bind_to_records, record_requires
+    from causal_programs.program import simulate_on_records
 
-    table, columns = library_feature_table(clin_dicts, pres_dicts)
+    records, columns = library_record_columns(clin_dicts, pres_dicts)
     if not columns:
         return None
     for attempt in range(1, _LIBRARY_BIND_ATTEMPTS + 1):
         program = sampler(lib_rng)
         try:
-            bound = bind_to_table(program, columns, lib_rng)
+            bound = bind_to_records(program, columns, lib_rng)
         except BindingError:
             continue
-        sim = simulate_on_table(bound, table, lib_rng, observed_columns=list(columns))
-        reads = table_requires(bound)
+        sim = simulate_on_records(bound, records, lib_rng, observed_columns=list(columns))
+        reads = record_requires(bound)
         return {
             "true_prop": np.asarray(sim["true_propensity"], dtype=np.float64),
             "p0": np.asarray(sim["true_y0"], dtype=np.float64),

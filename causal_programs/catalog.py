@@ -73,7 +73,7 @@ OVERVIEW = [
     ("A causal program is a JSON object describing a distribution over datasets with a binary "
      "treatment T, a binary adverse-event outcome Y, and covariates."),
     ("kind 'tabular' programs declare their own columns (types, roles, correlation, missingness); "
-     "kind 'table' programs read named columns of an external table."),
+     "kind 'record' programs read documented columns of existing patient records."),
     ("Three expressions define the mechanism: treatment (propensity), outcome (control-arm risk), and "
      "effect (treatment-effect heterogeneity). A link, an effect regime, and targets fix the scale."),
     "Each simulation draws new latent values, loadings, and noise, so one program yields many datasets.",
@@ -81,13 +81,13 @@ OVERVIEW = [
 
 PROGRAM_KEYS = {
     "schema": f'"{PROGRAM_SCHEMA}" (required)',
-    "kind": '"tabular" or "table" (required)',
+    "kind": '"tabular" or "record" (required)',
     "cell": (f"one of {list(CELLS)} (required). primary: identified (no latent columns, propensity "
              f"clipped to {list(PROPENSITY_CLIP)}); secondary_latent: latent (unmeasured) columns allowed; "
              "secondary_positivity: latent columns allowed and propensity not clipped"),
     "columns": "tabular only: list of column specs (see column_types)",
     "factors": 'tabular only, optional: {"factors": r, "loading_scale": s}; default {"factors": 0}',
-    "requires": ('table only: list of external column names, or {"name": NAME, "heavy_tailed": true} '
+    "requires": ('record only: list of documented record column names, or {"name": NAME, "heavy_tailed": true} '
                  "for columns read on the log1p scale"),
     "treatment": "expression (required)",
     "outcome": "expression (required)",
@@ -181,8 +181,8 @@ OUTPUT = [
     (f"roles are structural, with codes {ROLE_CODES}: read by effect and treatment -> dual; by effect "
      "(and maybe outcome) -> modifier; by treatment and outcome -> confounder; by outcome only -> "
      "prognostic; by treatment only -> instrument; unread -> noise. A slot whose value is constant reads nothing."),
-    ("table simulate_on_table(program, table, seed) returns t, y (int8), true_propensity, true_y0, true_y1, "
-     "true_ite (float64), and meta, with intercepts calibrated on that table."),
+    ("record simulate_on_records(program, records, seed) returns t, y (int8), true_propensity, true_y0, "
+     "true_y1, true_ite (float64), and meta, with intercepts calibrated on those records."),
 ]
 
 CANONICAL = [
@@ -201,10 +201,10 @@ VALIDATION_RULES = [
      "targets, expression nodes)."),
     (f"kind tabular: columns is a non-empty list (at most {MAX_COLUMNS}) with unique names matching "
      f"{NAME_PATTERN.pattern} and at least one non-latent column; no requires."),
-    "kind table: requires lists unique names (or {name, heavy_tailed}); no columns or factors.",
+    "kind record: requires lists unique names (or {name, heavy_tailed}); no columns or factors.",
     "latent columns appear only in secondary cells and have no missingness.",
     "Every parameter is a number within its range and on its quantization step (ints integral).",
-    "Every col and missing leaf names a declared column (tabular) or a requires entry (table).",
+    "Every col and missing leaf names a declared column (tabular) or a requires entry (record).",
     ("Tabular slots read only eligible declared roles: "
      + ", ".join(f"{slot} {'/'.join(roles)}" for slot, roles in SLOT_ELIGIBLE_ROLES.items())
      + "; latent (secondary cells) any slot; noise never."),
@@ -217,7 +217,7 @@ VALIDATION_RULES = [
      "nodes per program."),
     (f"targets: treat_rate, control_risk, regime required; effect_size as described; rd effect_size at most "
      f"{RD_MAX_EFFECT_SIZE:g}."),
-    ("Primary-cell table programs read only observed columns: requires must be a subset of the columns "
+    ("Primary-cell record programs read only observed columns: requires must be a subset of the columns "
      "the caller declares observed."),
     "meta must be JSON-serializable.",
 ]

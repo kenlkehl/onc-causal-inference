@@ -286,8 +286,8 @@ def test_validator_rejections():
     cp.validate(secondary)
 
 
-def test_table_requires_must_be_observed_in_primary():
-    prog = {"schema": "causal_program_v1", "kind": "table", "cell": "primary", "requires": ["a", "b"],
+def test_record_requires_must_be_observed_in_primary():
+    prog = {"schema": "causal_program_v1", "kind": "record", "cell": "primary", "requires": ["a", "b"],
             "treatment": col("a"), "outcome": col("b"), "effect": col("a"), "link": "logit",
             "targets": {"treat_rate": 0.5, "control_risk": 0.3, "regime": "harm", "effect_size": 0.4}}
     cp.validate(prog, observed_columns=["a", "b", "c"])
@@ -544,20 +544,20 @@ def test_positivity_cell_is_not_clipped():
     assert study["true_propensity"].min() < 0.03 and study["true_propensity"].max() > 0.97
 
 
-def test_simulate_on_table():
+def test_simulate_on_records():
     rng = np.random.default_rng(4)
     n = 5000
-    table = {"age": rng.normal(65, 9, n), "ldh": rng.lognormal(5, 1, n), "ecog": rng.integers(0, 4, n).astype(float),
+    records = {"age": rng.normal(65, 9, n), "ldh": rng.lognormal(5, 1, n), "ecog": rng.integers(0, 4, n).astype(float),
              "unused": rng.normal(size=n)}
-    table["ldh"][rng.random(n) < 0.1] = np.nan
-    prog = {"schema": "causal_program_v1", "kind": "table", "cell": "primary",
+    records["ldh"][rng.random(n) < 0.1] = np.nan
+    prog = {"schema": "causal_program_v1", "kind": "record", "cell": "primary",
             "requires": ["age", {"name": "ldh", "heavy_tailed": True}, "ecog"],
             "treatment": {"op": "add", "args": [col("age"), {"op": "missing", "name": "ldh"}]},
             "outcome": {"op": "hinge_pos", "q": 0.6, "arg": col("ldh")},
             "effect": col("ecog", level=0), "link": "cloglog",
             "targets": {"treat_rate": 0.45, "control_risk": 0.25, "regime": "benefit", "effect_size": 0.6}}
-    out = cp.simulate_on_table(prog, table, 9, observed_columns=list(table))
-    again = cp.simulate_on_table(prog, table, 9)
+    out = cp.simulate_on_records(prog, records, 9, observed_columns=list(records))
+    again = cp.simulate_on_records(prog, records, 9)
     assert set(out) == {"t", "y", "true_propensity", "true_y0", "true_y1", "true_ite", "meta"}
     for key in ("t", "y", "true_propensity", "true_ite"):
         np.testing.assert_array_equal(out[key], again[key])
@@ -567,10 +567,10 @@ def test_simulate_on_table():
     np.testing.assert_array_equal(out["true_ite"], out["true_y1"] - out["true_y0"])
     assert out["true_ite"].mean() < 0
     assert out["meta"]["program_sha256"] == cp.program_sha256(prog)
-    with pytest.raises(cp.ProgramError, match="lacks required"):
-        cp.simulate_on_table(prog, {"age": table["age"]})
+    with pytest.raises(cp.ProgramError, match="lack required"):
+        cp.simulate_on_records(prog, {"age": records["age"]})
     with pytest.raises(cp.ProgramError, match="not observed"):
-        cp.simulate_on_table(prog, table, observed_columns=["age", "ecog"])
+        cp.simulate_on_records(prog, records, observed_columns=["age", "ecog"])
     with pytest.raises(cp.ProgramError, match="tabular program"):
         cp.simulate(prog, 10)
 
@@ -884,11 +884,11 @@ def test_out_of_support_detection(tmp_path):
     banded["treatment"] = {"op": "band", "q_lo": 0.41, "q_hi": 0.42, "arg": col("ecog")}
     res = cp.description_length(banded, g)
     assert res.out_of_support and any("invalid combination" in r for r in res.reasons)
-    # Kind table, latent cells, and counts above a maximum.
-    table = {"schema": "causal_program_v1", "kind": "table", "cell": "primary", "requires": ["a"],
+    # Kind record, latent cells, and counts above a maximum.
+    record_prog = {"schema": "causal_program_v1", "kind": "record", "cell": "primary", "requires": ["a"],
              "treatment": col("a"), "outcome": col("a"), "effect": {"op": "const", "value": 0.0},
              "link": "logit", "targets": {"treat_rate": 0.4, "control_risk": 0.3, "regime": "null"}}
-    assert cp.description_length(table, g).out_of_support
+    assert cp.description_length(record_prog, g).out_of_support
     many = copy.deepcopy(prog)
     many["columns"] += [{"name": f"n{i}", "type": "binary", "role": "instrument", "prevalence": 0.2}
                         for i in range(7)]
@@ -932,12 +932,12 @@ def test_named_program_mass():
     renamed = json.loads(json.dumps(prog).replace('"ecog"', '"perf"'))
     assert math.isclose(cp.description_length(renamed, g).bits, expected, rel_tol=1e-12)
     # A named program outside the grammar's support still has finite length.
-    table = {"schema": "causal_program_v1", "kind": "table", "cell": "primary", "requires": ["a"],
+    record_prog = {"schema": "causal_program_v1", "kind": "record", "cell": "primary", "requires": ["a"],
              "treatment": col("a"), "outcome": col("a"), "effect": {"op": "const", "value": 0.0},
              "link": "logit", "targets": {"treat_rate": 0.4, "control_risk": 0.3, "regime": "null"}}
-    manifest["macros"].append({"name": "table_spec", "weight": 0.5, "program": table})
+    manifest["macros"].append({"name": "record_spec", "weight": 0.5, "program": record_prog})
     g2 = cp.Grammar(manifest)
-    res = cp.description_length(table, g2)
+    res = cp.description_length(record_prog, g2)
     assert not res.out_of_support and math.isclose(res.bits, -math.log2(0.5 / 2.0))
     assert res.breakdown["named"] == res.bits
     # Top-level sampling returns grammar programs, named programs, and external macros.
@@ -1118,12 +1118,12 @@ def test_expit_matches_reference():
 
 
 # --------------------------------------------------------------------------
-# Mechanism description length (novelty of table programs)
+# Mechanism description length (novelty of record programs)
 # --------------------------------------------------------------------------
 
 
-def _table_program(requires, treatment, outcome, effect, *, regime="benefit", cell="primary"):
-    return {"schema": "causal_program_v1", "kind": "table", "cell": cell, "requires": list(requires),
+def _record_program(requires, treatment, outcome, effect, *, regime="benefit", cell="primary"):
+    return {"schema": "causal_program_v1", "kind": "record", "cell": cell, "requires": list(requires),
             "treatment": treatment, "outcome": outcome, "effect": effect, "link": "logit",
             "targets": {"treat_rate": 0.3, "control_risk": 0.2, "regime": regime, "effect_size": 0.5}}
 
@@ -1161,20 +1161,20 @@ def test_mechanism_dl_is_consistent_with_the_full_dl_on_tabular_programs():
             assert math.isclose(comp_full["params"], comp_mech["params"], rel_tol=1e-12, abs_tol=1e-12)
 
 
-def test_mechanism_dl_is_finite_for_table_programs():
+def test_mechanism_dl_is_finite_for_record_programs():
     g = default_grammar()
-    simple = _table_program(["a", "b"], col("a"), col("a"), col("b"))
-    complex_ = _table_program(["a", "b"], col("a"), {"op": "tanh", "arg": col("a")},
+    simple = _record_program(["a", "b"], col("a"), col("a"), col("b"))
+    complex_ = _record_program(["a", "b"], col("a"), {"op": "tanh", "arg": col("a")},
                               {"op": "mul", "args": [col("a"), col("b")]})
     res = cp.mechanism_description_length(simple, g)
     assert not res.out_of_support and math.isfinite(res.bits) and res.bits > 0
-    assert res.details["kind"] == "table"
+    assert res.details["kind"] == "record"
     assert math.isclose(sum(res.breakdown.values()), res.bits, rel_tol=1e-12)
     assert cp.mechanism_description_length(complex_, g).bits > res.bits
-    # The full description length has no support for table programs.
+    # The full description length has no support for record programs.
     assert cp.description_length(simple, g).out_of_support
     # Unused requires entries make every leaf cost more (callers prune them).
-    padded = _table_program(["a", "b", *[f"pad{i}" for i in range(30)]], col("a"), col("a"), col("b"))
+    padded = _record_program(["a", "b", *[f"pad{i}" for i in range(30)]], col("a"), col("a"), col("b"))
     assert cp.mechanism_description_length(padded, g).bits > res.bits
 
 
@@ -1191,16 +1191,16 @@ def test_grid_snap_rule():
     assert math.isclose(grid.logp(0.29), math.log(0.5)) and grid.logp(0.6) is None
 
 
-def test_table_mechanism_dl_uses_documented_level_counts():
+def test_record_mechanism_dl_uses_documented_level_counts():
     g = default_grammar()
-    table = {"schema": "causal_program_v1", "kind": "table", "cell": "primary", "requires": ["site", "age"],
+    record_prog = {"schema": "causal_program_v1", "kind": "record", "cell": "primary", "requires": ["site", "age"],
              "treatment": col("site", level=2), "outcome": col("age"), "effect": {"op": "const", "value": 0.0},
              "link": "logit", "targets": {"treat_rate": 0.4, "control_risk": 0.3, "regime": "null"}}
-    default = cp.mechanism_description_length(table, g)
-    known = cp.mechanism_description_length(table, g, column_levels={"site": 4})
+    default = cp.mechanism_description_length(record_prog, g)
+    known = cp.mechanism_description_length(record_prog, g, column_levels={"site": 4})
     assert not default.out_of_support and not known.out_of_support
     assert math.isclose(default.bits - known.bits, math.log2(64 / 4), rel_tol=1e-9)
-    beyond = cp.mechanism_description_length(table, g, column_levels={"site": 2})
+    beyond = cp.mechanism_description_length(record_prog, g, column_levels={"site": 2})
     assert beyond.out_of_support and any("not below its 2 levels" in r for r in beyond.reasons)
     # Tabular programs declare their level counts; the mapping is ignored for them.
     prog = example_program()
@@ -1210,13 +1210,13 @@ def test_table_mechanism_dl_uses_documented_level_counts():
 
 def test_mechanism_dl_out_of_support(tmp_path):
     g = default_grammar()
-    with_mul = _table_program(["a", "b"], col("a"), col("a"), {"op": "mul", "args": [col("a"), col("b")]})
+    with_mul = _record_program(["a", "b"], col("a"), col("a"), {"op": "mul", "args": [col("a"), col("b")]})
     assert not cp.mechanism_description_length(with_mul, g).out_of_support
     no_mul = _grammar_with(op_alpha={k: v for k, v in g.to_json()["base"]["expressions"]["op_alpha"].items()
                                      if k != "mul"})
     res = cp.mechanism_description_length(with_mul, no_mul)
     assert res.out_of_support and res.bits is None and any("'mul' not enabled" in r for r in res.reasons)
-    latent = _table_program(["a"], col("a"), col("a"), col("a"), cell="secondary_latent")
+    latent = _record_program(["a"], col("a"), col("a"), col("a"), cell="secondary_latent")
     assert cp.mechanism_description_length(latent, g).out_of_support
     plugin_dir = tmp_path / "plugins_mech"
     plugin_dir.mkdir()
@@ -1225,7 +1225,7 @@ def test_mechanism_dl_out_of_support(tmp_path):
         "OPS_EXTRA = {'cube': OpSpec('cube', 1, (), lambda z: z ** 3, 'cube')}\n")
     names = cp.load_plugins(plugin_dir)
     try:
-        cubed = _table_program(["a"], col("a"), {"op": "plugin.mechplug.cube", "arg": col("a")}, col("a"))
+        cubed = _record_program(["a"], col("a"), {"op": "plugin.mechplug.cube", "arg": col("a")}, col("a"))
         res = cp.mechanism_description_length(cubed, g)
         assert res.out_of_support and any("plugin op" in r for r in res.reasons)
         alphas = dict(g.to_json()["base"]["expressions"]["op_alpha"], **{"plugin.mechplug.cube": 0.1})

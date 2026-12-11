@@ -3,7 +3,7 @@
 Test arms (``test_iid``, ``test_shift``) need the sealed root
 (``$OCI_HELDOUT_ORACLE_ROOT`` or ``--sealed-root``) and, to generate, a
 matching ``heldout_bench/FREEZE.json``; their output is counts and hashes only.
-``schema`` prints the documented columns that table causal programs may read;
+``schema`` prints the documented columns that record causal programs may read;
 ``add-draws`` adds ``program`` draws from such programs to finished corpora
 (no rendering) and prints counts and hashes only.
 """
@@ -292,13 +292,13 @@ def build_parser() -> argparse.ArgumentParser:
     sup.add_argument("--jobs", type=int, default=1, help="corpora in parallel")
     for name in ("finalize", "verify", "report"):
         common(sub.add_parser(name))
-    sch = sub.add_parser("schema", help="documented columns that table causal programs may read")
+    sch = sub.add_parser("schema", help="documented columns that record causal programs may read")
     sch.add_argument("--generator", default=None, choices=list(registry.GENERATORS),
                      help="one generator (default: all four)")
     fmt = sch.add_mutually_exclusive_group()
     fmt.add_argument("--json", action="store_true", help="machine-readable JSON")
     fmt.add_argument("--markdown", action="store_true", help="markdown for a mechanism author (default)")
-    add = sub.add_parser("add-draws", help="add program draws from table causal programs to finished corpora")
+    add = sub.add_parser("add-draws", help="add program draws from record causal programs to finished corpora")
     add.add_argument("--arm", required=True, choices=sorted(registry.ARMS))
     add.add_argument("--specs", required=True, help="directory of causal program JSON files (*.json)")
     add.add_argument("--prefix", required=True, help="draw-name prefix, e.g. r01v_")

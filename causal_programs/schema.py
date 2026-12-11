@@ -17,7 +17,7 @@ from typing import Any
 PROGRAM_SCHEMA = "causal_program_v1"
 GRAMMAR_SCHEMA = "causal_grammar_v1"
 
-KINDS = ("tabular", "table")
+KINDS = ("tabular", "record")
 CELLS = ("primary", "secondary_latent", "secondary_positivity")
 LINKS = ("logit", "cloglog", "probit", "rd")
 REGIMES = ("benefit", "harm", "crossover", "null")

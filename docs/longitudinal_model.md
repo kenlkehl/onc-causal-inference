@@ -403,12 +403,12 @@ to a prior round's program library ([prior rounds](prior_rounds.md)):
   changed.
 - `--stream-b-library-prob P` (default 0) is the share of Stream-B episodes whose mechanism
   comes from the library. Such an episode draws a grammar or named program
-  (`sample_library_program`) and binds it to the episode's stream-identifiable feature table
-  (`causal_programs.binding.bind_to_table`: each column the mechanism reads maps to a distinct
-  table column of a compatible type, binary to binary and continuous, count, or ordinal among
+  (`sample_library_program`) and binds it to the columns of the episode's records that the streams identify
+  (`causal_programs.binding.bind_to_records`: each column the mechanism reads maps to a distinct
+  record column of a compatible type, binary to binary and continuous, count, or ordinal among
   themselves; columns seen in under 10% of patients are left out, and missing values stay
   missing for the program's missingness reads). Treatment, outcome, and the true effects then
-  come from `causal_programs.simulate_on_table`. A program that cannot be bound is redrawn up
+  come from `causal_programs.simulate_on_records`. A program that cannot be bound is redrawn up
   to 8 times before the episode falls back to the built-in equations. Episode provenance
   records `mechanism_source` (`builtin` or `library`), `program_sha256`,
   `bound_program_sha256`, `program_columns`, `library_attempts`, and `library_fallback`. The

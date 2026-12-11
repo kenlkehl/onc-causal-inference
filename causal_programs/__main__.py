@@ -34,7 +34,7 @@ def build_parser() -> argparse.ArgumentParser:
     val = sub.add_parser("validate", help="validate a program file")
     val.add_argument("file")
     val.add_argument("--observed-columns", default=None,
-                     help="comma-separated observed columns (checks requires of primary table programs)")
+                     help="comma-separated observed columns (checks requires of primary record programs)")
     val.add_argument("--plugins", default=None, help="directory of operator plugins to load first")
     dl = sub.add_parser("dl", help="exact description length of a program under a grammar")
     dl.add_argument("file")

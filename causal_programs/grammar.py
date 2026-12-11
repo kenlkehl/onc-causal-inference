@@ -720,7 +720,7 @@ class _Regime:
         """Natural-log probability components of a canonical program (None if outside support)."""
         reasons: list[str] = []
         if prog["kind"] != "tabular":
-            return None, ["kind 'table' programs are outside the grammar"]
+            return None, ["kind 'record' programs are outside the grammar"]
         if prog["cell"] != "primary":
             return None, [f"cell {prog['cell']!r} is outside the grammar (primary only)"]
         comp = dict.fromkeys(_REGIME_COMPONENTS, 0.0)
@@ -820,8 +820,8 @@ class _Regime:
         Link, effect regime, the three expression trees, and the target parameters, as in
         :meth:`logp`, with no role, column-type, factor, or missingness terms. Leaves choose
         among the slot's eligible columns: for tabular programs the declared columns whose
-        role the slot reads (as in :meth:`logp`); for table programs every ``requires``
-        entry, in every slot. A table program's level read costs ``log`` of the column's
+        role the slot reads (as in :meth:`logp`); for record programs every ``requires``
+        entry, in every slot. A record program's level read costs ``log`` of the column's
         level count from ``column_levels`` (a level at or above it is out of support), or
         ``log(64)``, the range of the level parameter, for a column it does not list.
         """
@@ -846,13 +846,13 @@ class _Regime:
         else:
             level_choices = int(LEVEL_PARAM.hi - LEVEL_PARAM.lo + 1)
             known = dict(column_levels or {})
-            table_cols = {}
+            record_cols = {}
             for r in prog["requires"]:
                 name = r if isinstance(r, str) else r["name"]
-                table_cols[name] = {"levels": int(known.get(name, level_choices))}
+                record_cols[name] = {"levels": int(known.get(name, level_choices))}
 
             def eligible_for(slot: str) -> dict[str, Mapping[str, Any]]:
-                return table_cols
+                return record_cols
         st = _Counts()
         for slot in SLOTS:
             eligible = eligible_for(slot)
@@ -1248,16 +1248,16 @@ def mechanism_description_length(program: Mapping[str, Any], grammar: Grammar | 
     without the top-level grammar weight, the covariate parts (role counts, column
     types and their parameters, factors, missingness), and named-program matches. A
     leaf costs ``log2`` of the number of eligible columns: for tabular programs the
-    declared columns whose role the slot reads, for table programs every ``requires``
-    entry in every slot. A table program's categorical level read costs ``log2`` of the
+    declared columns whose role the slot reads, for record programs every ``requires``
+    entry in every slot. A record program's categorical level read costs ``log2`` of the
     column's level count in ``column_levels`` (``{name: count}``, for example from the
-    documented table's schema), or ``log2 64``, the range of the level parameter, for a
+    documented record schema), or ``log2 64``, the range of the level parameter, for a
     column the mapping does not list; ``column_levels`` is ignored for tabular programs,
     which declare their level counts. ``bits`` is ``-log2 sum_c pi_c P_c(mechanism)`` over the
     regimes ``c``; ``breakdown`` maps :data:`MECHANISM_COMPONENTS` to bits under the
     most probable regime (``regime`` as in :class:`DLResult`) and sums to ``bits``.
 
-    This is the novelty measure for table programs (always out of support under
+    This is the novelty measure for record programs (always out of support under
     :func:`description_length`) and a secondary measure for tabular ones, whose full
     description length is at least this value when the grammar names no program with
     the same hash. Out of support when every regime gives the mechanism probability 0
@@ -1272,7 +1272,7 @@ def mechanism_description_length(program: Mapping[str, Any], grammar: Grammar | 
     per_regime: list[tuple[float, dict[str, float]] | None] = []
     reasons: list[str] = []
     for reg, logw in zip(g.regimes, g.regime_logw):
-        comp, why = reg.mechanism_logp(canon, column_levels if canon["kind"] == "table" else None)
+        comp, why = reg.mechanism_logp(canon, column_levels if canon["kind"] == "record" else None)
         if comp is None:
             per_regime.append(None)
             reasons.extend(f"{reg.name}: {r}" for r in why)

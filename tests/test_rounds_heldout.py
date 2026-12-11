@@ -113,7 +113,7 @@ def test_round_val_scores_program_draws_on_a_heldout_arm(arms, tmp_path, capsys)
     sealed_root = tmp_path / "sealed"
     sealed_root.mkdir()
     (sealed_root / "SEALED").write_text("sealed\n")
-    program = write_program(repo, targets={"tabular": 0, "tabular_small_p_min": 0, "small_p_max": 5, "table": 2})
+    program = write_program(repo, targets={"tabular": 0, "tabular_small_p_min": 0, "small_p_max": 5, "record": 2})
     program["novelty"]["dl_quantile"] = 5
     program["novelty"]["dl_buckets"] = [5, 50, 95]
     program["corpus_pools"]["val"]["arm"] = "pilot"
@@ -131,7 +131,7 @@ def test_round_val_scores_program_draws_on_a_heldout_arm(arms, tmp_path, capsys)
         path.parent.mkdir(parents=True, exist_ok=True)
         clean = {k: v for k, v in spec.items() if k != "meta"}
         path.write_text(json.dumps(clean))
-        assert heldout.submit(env, 1, kind="table", tag=tag, file=path)["accepted"]
+        assert heldout.submit(env, 1, kind="record", tag=tag, file=path)["accepted"]
     heldout.close(env, 1, sealed.SealedLog(sealed=True))
     heldout.generate(env, 1, "val", sealed.SealedLog(sealed=True))
     generated = state.last_event(env, "heldout_generated", 1)
