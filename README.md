@@ -241,6 +241,23 @@ text are generator options: correlated covariates, MCAR or MNAR documentation,
 post-treatment dated notes, and near-duplicate proxies. See
 [Synthetic data](docs/synthetic_data.md#re-equation).
 
+`python -m synthetic_data.cli rich-records` generates long multi-note training
+records for the causal foundation models under the record realism contract
+([`record_realism_targets_2026-12-11.md`](docs/design_notes/record_realism_targets_2026-12-11.md)):
+one cohort per training-split question of the bundled design bank, about 38
+notes and 12,700 words per patient at the median (primary care, oncology,
+nursing, social work, telephone and portal, emergency, inpatient, and reports),
+notes composed of writer-written narrative, copied-forward history, and
+imported tables and templates, the four structured record modalities, a
+documented-column table under the contract's column names, and latent truth
+in a separate oracle directory. It is an independent implementation of the
+contract the held-out benchmark also implements, with its own writer family
+(gpt-oss, Nemotron, or Qwen on an OpenAI-compatible server; Claude and Inkling
+are refused). `plan` profiles simulated records without a writer, `generate`
+renders a resumable corpus (`--fake-writer` for dry runs), and `report`
+summarizes its manifest. See
+[Synthetic data](docs/synthetic_data.md#rich-multi-note-training-records).
+
 ## Choose where to enter the workflow
 
 | Mode | What you supply | What OCI runs |

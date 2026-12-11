@@ -134,6 +134,321 @@ reuse them when the same command is repeated. For reasoning models,
 `--max-tokens` controls the total completion budget per note, including
 reasoning tokens.
 
+## Rich multi-note training records
+
+`python -m synthetic_data.cli rich-records` generates long, multi-note patient
+records for training the causal foundation models. It implements the record
+realism contract (`docs/design_notes/record_realism_targets_2026-12-11.md`,
+`record_realism_v1`) and writes the versioned layout `rich_records_v1`. The
+code is in `synthetic_data/rich_records/`. It imports only the standard
+library, numpy, pandas, pyarrow, and other `synthetic_data` modules, never `oci`
+or `heldout_bench`.
+
+```bash
+# Profile simulated records against the contract targets (no writer requests)
+python -m synthetic_data.cli rich-records plan --limit 5 --patients-per-cohort 400
+
+# Offline end-to-end run with the echo writer (tests and dry runs)
+python -m synthetic_data.cli rich-records generate --output ./rich_fake --limit 2 \
+    --patients-per-cohort 20 --fake-writer
+
+# Pilot with a served writer model: 200 kept patients per context on three servers
+python -m synthetic_data.cli rich-records generate --output ./rich_pilot \
+    --cohorts lung_q01,testis_q01,myeloma_q01 --patients-per-cohort 240 \
+    --base-url http://host1:8000/v1 --base-url http://host2:8000/v1 --base-url http://host3:8000/v1 \
+    --workers 48 --temperature 0.7 --top-p 0.95
+
+# Summarize a finished corpus
+python -m synthetic_data.cli rich-records report ./rich_pilot
+```
+
+### Commands
+
+- `plan` simulates and composes patients without rendering any note. It prints
+  each note type's planned words (median, p10, p90), its LLM share, and its
+  notes per patient against the contract targets, then the notes and words per
+  patient and the telephone rates before and after the diagnosis. `--json`
+  prints the full profile.
+- `generate` renders a corpus. Options: `--output`, `--cohorts` (comma-separated
+  training question IDs; default: all 80), `--limit`, `--patients-per-cohort`
+  (default 500), `--seed` (default 20261211), `--shard-size` (default 50),
+  `--workers` (patients rendered at once, default 8), `--imported-lab-share`
+  (default 0.75), `--features-per-cohort` (default 8), `--max-repairs`
+  (default 3), `--max-restarts` (default 2), `--cache-dir` (default
+  `OUTPUT/cache`), and `--bank`. Writer options: `--base-url` (repeat it for
+  several servers), `--model`, `--api-key-env` (default `OPENAI_API_KEY`),
+  `--temperature` (default 0.7), `--top-p` (default 0.95), `--max-tokens`
+  (default 2048), `--request-extra` (a JSON object merged last into every
+  request body), `--enable-thinking`, `--timeout`, and `--fake-writer`.
+- `report PATH` summarizes `manifest.json`: counts, the rendered profile
+  against the targets, the composition shares, the QC pass rates, and the kept
+  fraction by planned note count. `--json` prints the measurement block.
+
+A rerun of `generate` with the same arguments resumes. Finished shards are
+verified by their file hashes and skipped, and unfinished shards are
+recomputed, with completed writer responses served from the request cache. The
+run identity in `run.json` must match. It covers the seed, cohorts, sizes, lab
+share, repair limits, the package's code SHA-256, the design bank's SHA-256,
+the prompt version, and the writer identity and settings. If any of them
+differs, the command stops; start a new `--output` instead. The output is
+deterministic: the same arguments and writer responses give the same bytes,
+whatever `--workers` is.
+
+### Output layout
+
+```text
+OUT/run.json                                       run identity
+OUT/manifest.json                                  versions, writer, cohorts, counts, measurement, file hashes
+OUT/cohorts/{question_id}/cohort.json              cancer, ICD-10-CM code, disease features and their sentences
+OUT/cohorts/{question_id}/records/part-NNNNN.parquet      kept patients, canonical row schema
+OUT/cohorts/{question_id}/documented/part-NNNNN.parquet   patient_id, the 70 documented columns, disease features
+OUT/cohorts/{question_id}/notes_index/part-NNNNN.parquet  every planned note: day, type, subtype, words, QC result
+OUT/cohorts/{question_id}/qc/part-NNNNN.jsonl             every attempt of every note: failed checks and problems
+OUT/cohorts/{question_id}/done/part-NNNNN.json            shard marker with file hashes and QC counts
+OUT/oracle/{question_id}/cohort_oracle.json        disease-feature loadings on the latent burden
+OUT/oracle/{question_id}/part-NNNNN.parquet        latent truth per patient (true_* columns)
+OUT/cache/                                         writer response cache
+```
+
+Records use the canonical row schema `patient_id, clinical_text, notes, labs,
+encounters, vitals, pros`, read by `oci.longitudinal.events`. Each stream event
+has an integer `day_from_index` of at most -1 and `delta_years`, which is the
+gap to the stream's previous event in years (None for the first event). Each
+stream is sorted by day. `clinical_text` joins the notes with `<new_note>`
+separators.
+
+Lab panels are `CBC_DIFF`, `BMP`, and `CMP` with the featurizer's canonical
+components and units. A `CMP` replaces the `BMP` on the same day. LDH is its
+own panel, `LDH`, with the component `ldh` in U/L; the featurizer hashes it as
+an open-vocabulary lab.
+
+The documented table holds the values the record documents, computed from
+the kept record. Continuous columns are float64. Binary, ordinal, and count
+columns are int64. The columns whose definitions allow a missing value
+(`days_since_discharge` and the four PRO-CTCAE severity columns) are float64
+with NaN. Disease-feature columns are named `{question_id}.{finding_name}`.
+The oracle directory is for post-hoc evaluation only and never informs
+generation.
+
+The manifest's `measurement` block gives the contract's statistics for the
+rendered notes of kept patients and for the plan:
+
+- notes per patient, and words per note per type and over all notes (median,
+  p10, p90, p99);
+- words per patient;
+- the LLM share of words;
+- the composition shares (narrative, copied, imported);
+- the QC pass rate per check, for first responses and for final responses;
+- the kept fraction by planned note count (1–20, 21–40, 41–80, 81–150, 151+);
+- acceptance flags for each target.
+
+The manifest has no timestamps and no absolute paths. It lists the SHA-256 of
+every output file, with the oracle files listed separately.
+
+### Design
+
+**Cohorts.** There is one cohort per train-split question of
+`synthetic_data/designs/nemotron_5000.json.gz`: 80 questions across 17
+cancers. Held-out questions are refused. Each cohort uses its question's
+`cancer` and `icd10cm` and a fixed clinical profile per cancer: sex and age
+mix, diagnostic imaging and biopsy, presenting symptoms, and the chance of
+hepatic and marrow involvement.
+
+Eight disease features are drawn from the note findings pooled over the
+question's 50 designs: three pathology, three imaging, and two consultation
+findings. They are ranked by the SHA-256 of the question ID and the finding
+name. Findings are skipped when they name a treatment, outcome, drug,
+procedure, generic comorbidity, symptom, or social item, or when their
+prevalence is outside 0.05–0.90. A pathology or imaging report, or the
+oncology consultation, states each feature's present or absent sentence
+verbatim. A feature's state depends on the patient's latent burden through a
+fixed loading derived from a hash. Notes never name the question's treatments
+or outcome.
+
+**Patients.** Each patient has latent burden, frailty, access, renal and
+marrow reserve, hepatic and marrow involvement, portal and PRO engagement,
+daily symptom paths, and MCAR noise multipliers. Latent access reaches the
+record only through the documented barriers (transport, financial distress,
+outside care) and the insurance tier.
+
+Some history is only partly documented. Smoking status is stated for 78% of
+patients, and pack-years for half of ever-smokers. Alcohol use is stated for
+62%. The six-month weight-loss percentage appears in the consultation for half
+of patients (when it is at least 2%). None of these are documented columns.
+The home medication list is chosen by comorbidity from non-oncologic drugs, and
+its length is `medication_count`.
+
+**Timeline.** The diagnosis day is the day of the earliest diagnostic report.
+Questions about established disease (second-line, relapsed, residual, and
+similar wording) place 70% of their patients' diagnoses 150–335 days before
+the index; other questions place 35% there. The remaining patients are newly
+diagnosed, with a lognormal lag (median 92 days, 45–190). The consultation
+falls 4–22 days after the last diagnostic report, and no later than day -22.
+
+| Note type | Cadence |
+|---|---|
+| Primary care | 2–6 visits before the consultation, more around symptom onset; one orders the diagnostic study |
+| Oncology progress | Planned first, about every 27 days from the consultation to the index (3–10), one in the last 10 days; hospital stays end before them |
+| Telephone and portal, before the diagnosis | 0.22 per 30 days, scaled by MCAR noise and frailty |
+| Telephone and portal, after the diagnosis | A patient rate of 2.65 per 30 days, scaled by burden, frailty, the SES barrier score, and MCAR noise and clipped to 2–8.5; times 0.55 at the diagnosis, rising to 1.15 at the index. With result notifications, the median patient has about 2.9 contacts per 30 days after the diagnosis and 0.3 before it |
+| Result notifications | Follow 24% of outpatient lab days and 55% of imaging reports by 1–3 days |
+| Emergency | Daily hazard driven by frailty, disease activity, symptoms, transport barrier, insurance tier 2, and MCAR noise; higher on fever days, the day after a triage call, and within 30 days of a discharge |
+| Admission | Probability rises with frailty, activity, severity, and age. The stay lasts 1 day plus a negative binomial count whose mean grows from 2.8 days with frailty and disease activity, up to 24 days, and it ends before the next diagnostic, consultation, primary care, or progress visit |
+| Inpatient progress | One per hospital day |
+| Nursing | An intake, then up to four distress screens and symptom visits |
+| Social work | Poisson count rising with the SES barrier score, limited support, and help with daily activities (at most 4) |
+| Interval imaging | 0–3 reports, at least 30 days apart |
+
+Telephone reasons are drawn from the symptom paths and the documented
+barriers:
+
+- Symptom triage raises next-day emergency odds.
+- Refill requests name a home medication.
+- Scheduling calls are more frequent with a transport barrier.
+- Financial calls are more frequent with financial distress or insurance
+  tier 2.
+- Portal messages are more frequent with portal engagement.
+
+Notes before the diagnosis day never mention the cancer. The cancer's ICD-10-CM
+code appears on encounters only from that day.
+
+**Streams.** Lab values come from patient baselines, the disease course, acute
+illness, and AR(1) noise. They are rounded to their reporting decimals.
+
+There is one vital-sign event per clinical visit day. The values follow fever,
+pain, dyspnea, anemia, and COPD, and the weight follows the weight-loss
+trajectory.
+
+About two thirds of patients answer PRO-CTCAE forms. Enrollment depends on
+engagement and the SES barrier score. Enrolled patients answer at oncology
+visits, and some also answer weekly at home. Home forms have 80% MCAR
+completion and an informative dropout hazard that rises with symptoms and
+frailty. Patients who are not enrolled have no forms.
+
+**Composition.** Each note is a list of sections with one source each:
+
+- Narrative sections are written by the LLM.
+- Copied sections are value-free history sections (past medical, surgical,
+  family, and social history; allergies; functional screen; social needs
+  screen). They repeat the family's latest earlier section verbatim when its
+  text is unchanged.
+- Imported sections are built by code: lab tables with reference ranges and
+  H/L flags, vital-sign blocks, the problem list, allergies, the medication
+  list, review-of-systems and examination templates consistent with the
+  documented findings, and boilerplate.
+
+The note families are primary care, oncology, nursing, social work,
+telephone, emergency, inpatient, and diagnostic.
+
+Each note draws a lognormal whole-note target around its type's median. The
+narrative gets the type's LLM share of that target. Optional code-built
+sections and variants are added until the remaining budget is filled.
+
+Each of 13 key lab results on a note's day goes to the narrative with
+probability `1 - imported_lab_share`; the rest go to the imported table. A
+narrative states numbers only as listed facts: lab values, ECOG, weight, the
+weight-loss percentage, and a home temperature in a fever triage call. Every
+number a note states equals the stream value on that day. The one exception is
+a result notification, which restates the values of the draw it reports (1–3
+days earlier).
+
+**Prompts.** Each note is one request. The system message is constant: it
+gives the rules and the output format. Each section starts with a `<<<key>>>`
+line, and the response ends with `<<<end>>>`.
+
+The user message starts with a stable per-patient prefix: a summary of the
+documented facts (never the cancer) and the append-only record timeline, one
+line per earlier note giving the gap, the note type, and a summary. Then come
+the previous narrative of the same family, and this note's sections with word
+targets, "Must state" facts, background facts, and value-free and voice flags.
+Code-built sections are never sent.
+
+A repair appends the failed response and the list of problems. A fresh attempt
+resends the original request with a new seed.
+
+**QC.** The checks are deterministic:
+
+- `structure`: every requested section exactly once, then `<<<end>>>`, and
+  nothing outside the markers.
+- `facts_present`: every listed fact appears in its section.
+- `unlisted_values`, `vital_values`, `value_free_sections`: no unlisted lab,
+  ECOG, weight, or weight-loss value, no vital-sign value, and no measurement
+  in a value-free section.
+- `pre_diagnosis_cancer`: before the diagnosis, no mention of cancer, stage,
+  histology, or biomarkers in any section.
+- `cancer_treatment`, `outcome_terms`, `oncologic_refill`, `calendar_dates`,
+  `derived_scores`: no cancer treatment, study arm, study outcome, oncologic
+  drug in a refill request, calendar date, or derived score.
+- `contradiction_findings`, `contradiction_conditions`,
+  `contradiction_insurance`: no denied present finding, no affirmed absent
+  condition, and no other insurance.
+- `phone_reason`: a telephone call addresses its typed reason, and no call
+  other than a triage call gives emergency advice.
+- `portal_voice`: portal messages are in the first person, without clinical
+  abbreviations.
+- `copied_verbatim`, `imported_exact`: copied sections are value-free and
+  match their source, and imported tables and vital-sign blocks equal the
+  streams.
+
+Each attempt allows up to `--max-repairs` repairs, and up to `--max-restarts`
+fresh attempts follow. A patient is kept only when every note passes. A
+failure in the code-built sections is not sent for repair.
+
+**Writer.** The writer speaks the OpenAI-compatible chat-completions protocol
+over one or more base URLs. Patients are routed by ID, and a failed request
+falls back to the next URL. The served model is read from each server's
+`/models` list and recorded in the manifest.
+
+The family guard accepts only gpt-oss, Nemotron, and Qwen. It always refuses
+Claude and Inkling, on the requested name and on every served ID and root.
+
+Thinking is off by default:
+
+- Nemotron 3.5 uses NVIDIA's sampling profile (`nemotron_3_5_extra_body`,
+  temperature 1.0).
+- Other Nemotron and Qwen models get `chat_template_kwargs.enable_thinking =
+  false`.
+- gpt-oss gets `reasoning_effort: low`.
+
+`--request-extra` is merged last. Each request carries a seed derived from the
+corpus seed, patient, note, attempt, and repair. Responses are cached under the
+SHA-256 of the writer identity (family, model, served root) and the request
+body, so server URLs are not part of the key.
+
+**Documented columns.** The values follow the contract's definitions:
+
+- `ecog` is the value stated in the latest oncology consultation or progress
+  note.
+- An inpatient discharge is the encounter with CPT 99239.
+- `anc_cv_180` uses the population standard deviation.
+- "Outpatient visits" in `pro_completion_rate` are outpatient encounters.
+- Every record has labs, vital signs, encounters, and a (possibly empty)
+  PRO-CTCAE stream, so every generic column is computed for every patient.
+
+### Running a pilot
+
+1. Run `plan` on the pilot cohorts and confirm that every note type meets its
+   targets.
+2. Serve one accepted writer model. Run `generate` with
+   `--patients-per-cohort` about 20% above 200, so that at least 200 patients
+   per context are kept after QC drops.
+3. Read `report`. The contract's acceptance needs, on the rendered notes of
+   kept patients:
+   - each type's median words within 15% of its target, and its p10 and p90
+     inside its range;
+   - each type's LLM share within 0.10 of its target;
+   - the medians of notes and words per patient inside their ranges.
+
+   The manifest's `acceptance` flags evaluate these on the pooled cohorts, and
+   `min_patients_per_context` gives the smallest kept count.
+4. If QC drops many long records, read `qc/*.jsonl` for the failing checks. A
+   rerun with higher `--max-repairs` or `--max-restarts` needs a new
+   `--output`, because the identity changes. Pass the first run's cache with
+   `--cache-dir` to reuse its responses.
+
+Simulation and composition take about 10 ms per patient. The fake writer takes
+about 0.4 s per patient, most of it QC.
+
 ## Generating a bank of study designs
 
 The longitudinal model uses the 5,000-design Nemotron bank by default. The generation record documents the cancer seeds, generated questions, feature counts, sampling settings, split assignment and exact offline replay. [Nemotron bank generation record](nemotron_design_bank.md) · [Frozen bank](../synthetic_data/designs/nemotron_5000.json.gz)

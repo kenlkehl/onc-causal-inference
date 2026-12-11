@@ -131,19 +131,144 @@ never mention the cancer, in any section.
 
 ## Documented columns
 
-These cadence columns join each generator's documented columns. The held-out benchmark
+Both generators publish one table of documented columns per patient under these names and
+types: the values the patient's record documents, never latent state. The held-out benchmark
 publishes them in `python -m heldout_bench.cli schema`, and the training corpus writes them to
-its documented-column table under the same names. Each generator holds its own copy of the
-names, and a test checks each copy against this list.
+its documented-column table. Each generator holds its own copy of the names and types, and
+tests check each copy against this table. A record without a structured stream has no columns
+computed from that stream (no `longitudinal summaries` or `observation presence` without labs,
+vital signs, and encounters; no PRO-CTCAE columns without the PRO stream). Each cancer context
+adds its own disease-feature columns, named `{context}.{feature}`.
 
-| Column | Type | Definition |
-|---|---|---|
-| `phone_contact_count_180` | count | Telephone and portal encounters on days −180 to −1 |
-| `triage_call_count_90` | count | Symptom-triage calls on days −90 to −1 |
-| `portal_message_count_180` | count | Patient-written portal messages on days −180 to −1 |
-| `nursing_contact_count_180` | count | Nursing notes on days −180 to −1 |
-| `social_work_note_count_180` | count | Social-work notes on days −180 to −1 |
-| `days_since_triage_call` | count | Days from the most recent symptom-triage call on days −180 to −1 to the index; 180 when there is none |
+Values are never missing except where a definition says so. Lab values are the latest result
+in the record; counts and windows use days relative to the index (day 0), and every record ends
+by day −1. A `*_burst_14d` (or `*_burst_7d`) column is the largest number of events whose days
+fall within one window `[d, d + 14]` (or `[d, d + 7]`), not a count over the last 14 days.
+
+### Demographics
+
+| Column | Type | Heavy-tailed | Definition |
+|---|---|---|---|
+| `age` | continuous | no | Age at index in whole years. |
+| `male` | binary | no | 1 = man, 0 = woman. |
+| `height_cm` | continuous | no | Height in whole centimeters. |
+| `weight_kg` | continuous | no | Most recent body weight in kg, one decimal (the latest vital-signs weight; a record without vital signs: the latest weight a note states). |
+
+### Performance and history
+
+| Column | Type | Heavy-tailed | Definition |
+|---|---|---|---|
+| `ecog` | ordinal | no | ECOG performance status 0-4 stated in the latest oncology clinic note. |
+| `neuropathy_grade` | ordinal | no | Peripheral neuropathy grade 0-3; 0 = documented as absent. |
+| `medication_count` | count | yes | Number of current prescription medications. |
+| `polypharmacy` | binary | no | 1 when medication_count >= 5. |
+
+### Labs
+
+| Column | Type | Heavy-tailed | Definition |
+|---|---|---|---|
+| `creatinine` | continuous | yes | Most recent serum creatinine, mg/dL (2 decimals). |
+| `albumin` | continuous | no | Most recent serum albumin, g/dL (1 decimal). |
+| `hemoglobin` | continuous | no | Most recent hemoglobin, g/dL (1 decimal). |
+| `platelets` | continuous | yes | Most recent platelet count, k/uL (whole numbers). |
+| `anc` | continuous | yes | Most recent absolute neutrophil count, k/uL (1 decimal). |
+| `ldh` | continuous | yes | Most recent lactate dehydrogenase, U/L (whole numbers; upper limit of normal 250). |
+| `bilirubin` | continuous | yes | Most recent total bilirubin, mg/dL (1 decimal; upper limit of normal 1.2). |
+| `alt` | continuous | yes | Most recent alanine aminotransferase, U/L (whole numbers). |
+
+### Comorbidities
+
+| Column | Type | Heavy-tailed | Definition |
+|---|---|---|---|
+| `diabetes` | binary | no | 1 = type 2 diabetes mellitus; 0 = documented as absent (no diabetes). |
+| `heart_failure` | binary | no | 1 = heart failure; 0 = documented as absent (no heart failure). |
+| `copd` | binary | no | 1 = COPD; 0 = documented as absent (no COPD). |
+| `ckd` | binary | no | 1 = chronic kidney disease; 0 = documented as absent (no chronic kidney disease). |
+| `prior_mi` | binary | no | 1 = prior myocardial infarction; 0 = documented as absent (no prior myocardial infarction). |
+| `hearing_loss` | binary | no | 1 = bilateral hearing loss, uses hearing aids; 0 = documented as absent (no hearing loss). |
+
+### Frailty deficits
+
+| Column | Type | Heavy-tailed | Definition |
+|---|---|---|---|
+| `falls` | binary | no | 1 = two falls in the past six months; 0 = documented as absent (no falls in the past six months). |
+| `weight_loss` | binary | no | 1 = unintentional weight loss of more than 5% over six months; 0 = documented as absent (no unintentional weight loss of more than 5% over six months). |
+| `adl_help` | binary | no | 1 = needs help with bathing and dressing; 0 = documented as absent (does not need help with activities of daily living). |
+| `cognitive` | binary | no | 1 = mild cognitive impairment reported by family; 0 = documented as absent (no cognitive impairment). |
+| `incontinence` | binary | no | 1 = urinary incontinence; 0 = documented as absent (no urinary incontinence). |
+| `slow_gait` | binary | no | 1 = slow gait, walks with a cane; 0 = documented as absent (normal gait without an assistive device). |
+| `limited_support` | binary | no | 1 = lives alone with limited social support; 0 = documented as absent (lives with family who provide daily support). |
+| `frailty_count` | count | no | Number of frailty deficits present, 0-8: falls, weight_loss, adl_help, cognitive, incontinence, slow_gait, limited_support, and polypharmacy. |
+
+### Derived clinical
+
+| Column | Type | Heavy-tailed | Definition |
+|---|---|---|---|
+| `crcl` | continuous | no | Cockcroft-Gault creatinine clearance in mL/min, (140 - age) x weight_kg / (72 x creatinine), x 0.85 for women (computed from documented values; never written in notes). |
+| `calvert_term` | continuous | no | min(crcl, 125) + 25 in mL/min (the Calvert-formula renal term). |
+| `log_ldh_ratio` | continuous | no | Natural log of ldh / 250 (LDH relative to its upper limit of normal). |
+| `ecog_band` | ordinal | no | 0 = ECOG 0-1, 1 = ECOG 2, 2 = ECOG 3-4. |
+| `platelet_band` | ordinal | no | 0 = platelets >= 100, 1 = 50-99, 2 = < 50 k/uL. |
+| `bilirubin_band` | ordinal | no | 0 = bilirubin <= 1.8 mg/dL (1.5 x ULN), 1 = above 1.8 up to 3.6, 2 = above 3.6 (3 x ULN). |
+
+### Social and access
+
+| Column | Type | Heavy-tailed | Definition |
+|---|---|---|---|
+| `insurance_tier` | ordinal | no | Insurance: 0 = commercial, 1 = Medicare, 2 = Medicaid or uninsured. |
+| `transport_barrier` | binary | no | 1 = has transportation barriers to clinic appointments; 0 = documented as absent (no transportation barriers to clinic appointments). |
+| `financial_distress` | binary | no | 1 = reports financial distress and difficulty affording copays; 0 = documented as absent (no financial distress or difficulty affording care). |
+| `outside_fragmented_care` | binary | no | 1 = receives fragmented care at an outside hospital with incomplete records; 0 = documented as absent (receives all oncology care within this health system without outside hospital records). |
+| `ses_barrier_score` | count | no | Number of documented access barriers, 0-4: insurance_tier == 2, transport_barrier, financial_distress, and outside_fragmented_care. |
+
+### Note cadence
+
+| Column | Type | Heavy-tailed | Definition |
+|---|---|---|---|
+| `note_count_180` | count | yes | Number of dated notes of every type (clinic, emergency, inpatient, nursing, social work, telephone, portal, pathology, and imaging) on days -180 to -1. |
+| `note_burst_14d` | count | yes | Largest number of dated notes falling within any 15-day window [d, d + 14] before index. |
+| `phone_contact_count_180` | count | yes | Telephone encounters and patient portal messages on days -180 to -1. |
+| `triage_call_count_90` | count | yes | Symptom-triage telephone calls (the patient calling about a symptom) on days -90 to -1. |
+| `portal_message_count_180` | count | yes | Patient portal messages on days -180 to -1. |
+| `nursing_contact_count_180` | count | yes | Oncology nursing notes (intake, distress screening, nurse visits) on days -180 to -1. |
+| `social_work_note_count_180` | count | yes | Social work notes (psychosocial assessment, barrier follow-up, resource referral) on days -180 to -1. |
+| `days_since_triage_call` | count | yes | Days from the most recent symptom-triage telephone call on days -180 to -1 to index; 180 when there is none. |
+
+### Longitudinal summaries
+
+| Column | Type | Heavy-tailed | Definition |
+|---|---|---|---|
+| `crcl_slope_180` | continuous | no | Least-squares slope of Cockcroft-Gault creatinine clearance (each creatinine result on days -180 to -1 with that day's vital-signs weight) in mL/min per 30 days; 0 with fewer than two such days. |
+| `ed_visits_90` | count | yes | Emergency-department encounters on days -90 to -1 (encounter stream). |
+| `weight_change_180` | continuous | no | Percent change from the first to the last vital-signs weight on days -180 to -1; 0 with fewer than two weights. |
+| `ldh_jump_60` | continuous | no | log(mean LDH on days -60 to -1) - log(mean LDH on days -180 to -61); 0 when either window has no LDH result. |
+| `platelet_nadir_180` | continuous | yes | Lowest platelet count (k/uL) on days -180 to -1 (the latest value when there is none). |
+| `anc_cv_180` | continuous | yes | Coefficient of variation (SD / mean) of absolute neutrophil counts on days -180 to -1; 0 with fewer than two results. |
+| `days_since_discharge` | count | yes | Days from the most recent inpatient discharge to index (encounter stream); missing (NaN) when the record has no inpatient stay. |
+
+### Observation presence
+
+| Column | Type | Heavy-tailed | Definition |
+|---|---|---|---|
+| `lab_burst_14d` | count | yes | Largest number of distinct lab-draw days within any 15-day window (daily inpatient panels form bursts). |
+| `lab_cadence_ratio` | continuous | yes | (lab days on days -30 to -1 + 0.5) / (lab days on days -180 to -31 / 5 + 0.5): recent lab cadence relative to the five months before. |
+| `cross_modal_burst_7d` | count | yes | Largest number of events within any 8-day window [d, d + 7], counting each stream's distinct days of labs, vital signs, encounters, and notes (PRO forms excluded). |
+
+### PRO-CTCAE
+
+| Column | Type | Heavy-tailed | Definition |
+|---|---|---|---|
+| `pro_fatigue` | ordinal | no | Fatigue severity 0-4 on the most recent PRO-CTCAE form; missing (NaN) when the patient completed no form. |
+| `pro_pain_mean` | continuous | no | Mean general-pain severity (0-4) over all PRO-CTCAE forms; missing (NaN) without forms. |
+| `pro_dyspnea_mean` | continuous | no | Mean shortness-of-breath severity (0-4) over all forms; missing (NaN) without forms. |
+| `pro_appetite_mean` | continuous | no | Mean decreased-appetite severity (0-4) over all forms; missing (NaN) without forms. |
+| `pro_fatigue_slope` | continuous | no | Least-squares slope of fatigue severity over form days, in points per 30 days; 0 with fewer than two forms on different days. |
+| `pro_dropoff_60d` | continuous | no | PRO forms on days -60 to -1 minus half the forms on days -180 to -61 (negative = recent drop-off). |
+| `pro_burst_14d` | count | yes | Largest number of PRO form days within any 15-day window. |
+| `pro_completion_rate` | continuous | no | Distinct PRO form days / (outpatient visits + 4), capped at 2 (needs the encounter stream). |
+| `has_pro_stream` | binary | no | 1 when the patient completed any PRO-CTCAE form. |
+| `pro_count_180` | count | yes | Distinct PRO form days on days -180 to -1. |
+| `pro_recency_days` | count | yes | Days from the most recent PRO form to index; 180 when the patient completed no form. |
 
 `note_count_180` and `note_burst_14d` count every note type, telephone and portal included.
 

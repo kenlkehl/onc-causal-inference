@@ -1,0 +1,531 @@
+"""Corpus generation: simulate, compose, render with QC and repairs, and write versioned shards.
+
+Output layout (``rich_records_v1``)::
+
+    OUT/run.json                                   run identity (resume refuses a mismatch)
+    OUT/manifest.json                              versions, writer, cohorts, counts, measurement, hashes
+    OUT/cohorts/{question_id}/cohort.json          cohort definition (disease features, cancer, ICD-10-CM)
+    OUT/cohorts/{question_id}/records/part-NNNNN.parquet     kept patients' rows (canonical row schema)
+    OUT/cohorts/{question_id}/documented/part-NNNNN.parquet  documented columns of the kept patients
+    OUT/cohorts/{question_id}/notes_index/part-NNNNN.parquet every planned note: type, day, words, QC
+    OUT/cohorts/{question_id}/qc/part-NNNNN.jsonl            per-note QC attempts of every patient
+    OUT/cohorts/{question_id}/done/part-NNNNN.json           shard completion marker with file hashes
+    OUT/oracle/{question_id}/cohort_oracle.json    feature loadings (latent truth, evaluation only)
+    OUT/oracle/{question_id}/part-NNNNN.parquet    per-patient latent truth (``true_*`` columns)
+    OUT/cache/                                     writer response cache (default location)
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from .cohorts import CohortSpec, build_cohorts
+from .compose import COPIED, IMPORTED, Composer, words
+from .contract import CONTRACT_VERSION, SCHEMA_VERSION
+from .documented import documented_frame, documented_row, notes_meta
+from .prompts import PROMPT_VERSION, PromptState, build_messages, patient_header, repair_messages, timeline_entry
+from .qc import CHECKS, check_note, truth_for
+from .record import build_record, records_table
+from .simulate import SYMPTOMS, feature_loading, simulate_patient
+from .stats import KEPT_BUCKETS, bucket_label, profile
+from .writer import WriterRequest, request_seed
+
+CODE_CHECKS = ("copied_verbatim", "imported_exact")
+PACKAGE_DIR = Path(__file__).resolve().parent
+
+
+@dataclass
+class GenerateConfig:
+    output: Path
+    question_ids: list | None = None
+    limit: int | None = None
+    patients_per_cohort: int = 500
+    seed: int = 20261211
+    shard_size: int = 50
+    workers: int = 8
+    imported_lab_share: float = 0.75
+    feature_count: int = 8
+    max_repairs: int = 3
+    max_restarts: int = 2
+    bank_path: Path | None = None
+
+
+def code_sha256() -> str:
+    """SHA-256 over this package's source files (sorted by name) and the PRO-CTCAE item copy."""
+    files = sorted(PACKAGE_DIR.glob("*.py")) + [PACKAGE_DIR.parent / "pro_ctcae.py"]
+    return _sources_sha256(tuple((str(p), p.stat().st_mtime_ns, p.stat().st_size) for p in files))
+
+
+@lru_cache(maxsize=8)
+def _sources_sha256(files: tuple) -> str:
+    h = hashlib.sha256()
+    for path, _mtime, _size in files:
+        h.update(Path(path).name.encode() + b"\0" + Path(path).read_bytes() + b"\0")
+    return h.hexdigest()
+
+
+def file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+def _write_json(path: Path, obj) -> None:
+    _write_bytes(path, (json.dumps(obj, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode())
+
+
+def _write_parquet(path: Path, table: pa.Table) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    pq.write_table(table, tmp, compression="zstd")
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------- one patient
+
+
+@dataclass
+class PatientResult:
+    patient_id: int
+    index: int
+    kept: bool
+    planned_notes: int
+    record: dict | None
+    documented: dict | None
+    notes_index: list
+    qc: list
+    oracle: dict
+    first_checks: Counter
+    final_checks: Counter
+    checked_notes: int
+    requests: int
+    drop_reason: str = ""
+
+
+def render_patient(cohort: CohortSpec, index: int, cfg: GenerateConfig, writer) -> PatientResult:
+    """Simulate, compose, and render one patient; keep it only when every note passes QC."""
+    sim = simulate_patient(cohort, index, cfg.seed)
+    plans = Composer(sim, cfg.seed, imported_lab_share=cfg.imported_lab_share).build()
+    truth = truth_for(sim, cohort)
+    state = PromptState(patient_header(sim), [])
+    previous: dict = {}
+    previous_day = None
+    rendered: list = []
+    qc_rows: list = []
+    first_fail: Counter = Counter()
+    final_fail: Counter = Counter()
+    checked = 0
+    requests = 0
+    drop_reason = ""
+    for plan in plans:
+        narr = plan.narrative_sections
+        attempts = []
+        passed = False
+        sections: dict = {}
+        if not narr:
+            result = check_note(plan, "", truth)
+            passed = result.passed
+            sections = result.sections or {}
+            attempts.append({"attempt": 0, "repair": 0, "failed": [c for c, ok in result.checks.items() if not ok],
+                             "problems": [m for _c, m in result.problems]})
+            first = final = result
+        else:
+            first = final = None
+            base = build_messages(state, plan, previous.get(plan.family), previous_day)
+            for attempt in range(1 + cfg.max_restarts):
+                messages = base
+                for repair in range(1 + cfg.max_repairs):
+                    seed = request_seed(cfg.seed, sim.patient_id, plan.index, attempt, repair)
+                    raw = writer.complete(WriterRequest(messages, seed, route=sim.patient_id, plan=plan))
+                    requests += 1
+                    result = check_note(plan, raw, truth)
+                    first = first or result
+                    final = result
+                    failed = [c for c, ok in result.checks.items() if not ok]
+                    attempts.append({"attempt": attempt, "repair": repair, "failed": failed,
+                                     "problems": [m for _c, m in result.problems]})
+                    if result.passed:
+                        passed = True
+                        sections = result.sections
+                        break
+                    if set(failed) <= set(CODE_CHECKS):
+                        break  # code-built sections: the writer cannot repair them
+                    messages = repair_messages(messages, raw, [m for _c, m in result.problems])
+                if passed or (final is not None and set(c for c, ok in final.checks.items() if not ok)
+                              <= set(CODE_CHECKS)):
+                    break
+        checked += 1
+        for c, ok in first.checks.items():
+            if not ok:
+                first_fail[c] += 1
+        for c, ok in final.checks.items():
+            if not ok:
+                final_fail[c] += 1
+        qc_rows.append({"patient_id": sim.patient_id, "note_index": plan.index, "day_from_index": plan.day,
+                        "note_type": plan.note_type, "subtype": plan.subtype, "passed": passed,
+                        "attempts": attempts})
+        if not passed:
+            drop_reason = f"note {plan.index + 1} ({plan.note_type}) failed QC after repairs"
+            break
+        text = plan.render(sections)
+        rendered.append((plan, text, sections))
+        if narr:
+            previous[plan.family] = [(s.title, sections[s.key]) for s in narr]
+        state.timeline.append(timeline_entry(plan, previous_day))
+        previous_day = plan.day
+
+    kept = len(rendered) == len(plans)
+    notes_index = []
+    by_index = {p.index: (text, secs) for p, text, secs in rendered}
+    attempts_by_index = {r["note_index"]: r for r in qc_rows}
+    for plan in plans:
+        text, secs = by_index.get(plan.index, (None, None))
+        narrative_words = sum(words(secs[s.key]) for s in plan.narrative_sections) if secs is not None else None
+        copied = sum(words(s.block()) for s in plan.sections if s.source == COPIED)
+        imported = sum(words(s.block()) for s in plan.sections if s.source == IMPORTED)
+        qc_row = attempts_by_index.get(plan.index)
+        notes_index.append({
+            "patient_id": sim.patient_id, "note_index": plan.index, "day_from_index": plan.day,
+            "note_type": plan.note_type, "subtype": plan.subtype, "family": plan.family,
+            "planned_words": plan.target_words, "planned_narrative_words": plan.planned_narrative_words(),
+            "code_words": plan.code_words(), "copied_words": copied, "imported_words": imported,
+            "rendered_words": words(text) if text is not None else None,
+            "narrative_words": narrative_words,
+            "narrative_sections": len(plan.narrative_sections),
+            "copied_sections": sum(1 for s in plan.sections if s.source == COPIED),
+            "imported_sections": sum(1 for s in plan.sections if s.source == IMPORTED),
+            "requests": sum(1 for a in qc_row["attempts"]) if qc_row and plan.narrative_sections else 0,
+            "passed": bool(qc_row and qc_row["passed"]), "patient_kept": kept,
+        })
+    record = documented = None
+    if kept:
+        record = build_record(sim, [(p.day, text) for p, text, _ in rendered])
+        documented = documented_row(record, sim.static, notes_meta(plans), sim.features)
+    return PatientResult(
+        patient_id=sim.patient_id, index=index, kept=kept, planned_notes=len(plans), record=record,
+        documented=documented, notes_index=notes_index, qc=qc_rows, oracle=oracle_row(sim),
+        first_checks=first_fail, final_checks=final_fail, checked_notes=checked, requests=requests,
+        drop_reason=drop_reason,
+    )
+
+
+def oracle_row(sim) -> dict:
+    """Latent truth and partially documented history of one patient (``true_*`` columns)."""
+    lt = sim.latent
+    st = sim.static
+    row = {"patient_id": sim.patient_id}
+    for name in ("burden", "frailty", "access", "renal_reserve", "marrow_reserve", "portal_engagement",
+                 "pro_engagement", "course_slope", "course_dip", "weight_loss_rate", "bmi", "weight_loss_pct_6mo"):
+        row[f"true_{name}"] = float(getattr(lt, name))
+    for name in ("hepatic_involvement", "marrow_involvement", "early_diagnosis", "onset_day", "pro_enrolled",
+                 "pro_home"):
+        row[f"true_{name}"] = int(getattr(lt, name))
+    row["true_pro_dropout_day"] = None if lt.pro_dropout_day is None else int(lt.pro_dropout_day)
+    for s in SYMPTOMS:
+        row[f"true_symptom_base_{s}"] = float(lt.symptom_base[s])
+        row[f"true_symptom_load_{s}"] = float(lt.symptom_load[s])
+    for k in sorted(lt.mcar):
+        row[f"true_mcar_{k}"] = float(lt.mcar[k])
+    row["true_diagnosis_day"] = int(sim.diagnosis_day)
+    row["true_consult_day"] = int(sim.consult_day)
+    row["true_smoking"] = st.smoking
+    row["true_pack_years"] = int(st.pack_years)
+    row["true_alcohol"] = st.alcohol
+    for k in sorted(st.documentation):
+        row[f"true_documented_{k}"] = int(bool(st.documentation[k]))
+    row["true_background_conditions"] = ";".join(st.background)
+    return row
+
+
+# ---------------------------------------------------------------- shards and the run
+
+
+def _shards(cfg: GenerateConfig) -> list[tuple[int, int]]:
+    out = []
+    for start in range(0, cfg.patients_per_cohort, cfg.shard_size):
+        out.append((start, min(cfg.patients_per_cohort, start + cfg.shard_size)))
+    return out
+
+
+def _shard_files(cohort_dir: Path, oracle_dir: Path, k: int) -> dict:
+    name = f"part-{k:05d}"
+    return {
+        "records": cohort_dir / "records" / f"{name}.parquet",
+        "documented": cohort_dir / "documented" / f"{name}.parquet",
+        "notes_index": cohort_dir / "notes_index" / f"{name}.parquet",
+        "qc": cohort_dir / "qc" / f"{name}.jsonl",
+        "oracle": oracle_dir / f"{name}.parquet",
+        "done": cohort_dir / "done" / f"{name}.json",
+    }
+
+
+def _shard_done(files: dict, root: Path) -> bool:
+    if not files["done"].exists():
+        return False
+    try:
+        marker = json.loads(files["done"].read_text())
+        return all((root / rel).exists() and file_sha256(root / rel) == digest
+                   for rel, digest in marker["files"].items())
+    except (OSError, ValueError, KeyError):
+        return False
+
+
+def _write_shard(cohort: CohortSpec, k: int, results: list[PatientResult], files: dict, root: Path) -> None:
+    kept = [r for r in results if r.kept]
+    feature_columns = [f.column for f in cohort.features]
+    _write_parquet(files["records"], records_table([r.record for r in kept]))
+    frame = documented_frame([r.documented for r in kept], feature_columns)
+    _write_parquet(files["documented"], pa.Table.from_pandas(frame, preserve_index=False))
+    _write_parquet(files["notes_index"], pa.Table.from_pylist([n for r in results for n in r.notes_index],
+                                                              schema=_NOTES_INDEX_SCHEMA))
+    _write_bytes(files["qc"], "".join(json.dumps(q, sort_keys=True) + "\n" for r in results for q in r.qc).encode())
+    _write_parquet(files["oracle"], pa.Table.from_pylist([r.oracle for r in results]))
+    summary = {
+        "patients": len(results), "kept": len(kept),
+        "planned_notes": {str(r.patient_id): r.planned_notes for r in results},
+        "kept_ids": [r.patient_id for r in kept],
+        "drop_reasons": {str(r.patient_id): r.drop_reason for r in results if not r.kept},
+        "checked_notes": sum(r.checked_notes for r in results),
+        "requests": sum(r.requests for r in results),
+        "first_response_failures": dict(sorted(sum((r.first_checks for r in results), Counter()).items())),
+        "final_failures": dict(sorted(sum((r.final_checks for r in results), Counter()).items())),
+    }
+    marker = {"cohort": cohort.id, "shard": k, "summary": summary, "files": {
+        str(files[key].relative_to(root)): file_sha256(files[key])
+        for key in ("records", "documented", "notes_index", "qc", "oracle")}}
+    _write_json(files["done"], marker)
+
+
+_NOTES_INDEX_SCHEMA = pa.schema([
+    ("patient_id", pa.int64()), ("note_index", pa.int32()), ("day_from_index", pa.int32()),
+    ("note_type", pa.string()), ("subtype", pa.string()), ("family", pa.string()),
+    ("planned_words", pa.int32()), ("planned_narrative_words", pa.int32()), ("code_words", pa.int32()),
+    ("copied_words", pa.int32()), ("imported_words", pa.int32()), ("rendered_words", pa.int32()),
+    ("narrative_words", pa.int32()), ("narrative_sections", pa.int16()), ("copied_sections", pa.int16()),
+    ("imported_sections", pa.int16()), ("requests", pa.int16()), ("passed", pa.bool_()),
+    ("patient_kept", pa.bool_()),
+])
+
+
+@lru_cache(maxsize=8)
+def _bank_sha256(path: str, mtime_ns: int, size: int) -> str:
+    return file_sha256(Path(path))
+
+
+def bank_sha256(path: Path | None) -> str:
+    from ..study_designs import DEFAULT_BANK
+
+    p = Path(path or DEFAULT_BANK).resolve()
+    st = p.stat()
+    return _bank_sha256(str(p), st.st_mtime_ns, st.st_size)
+
+
+def run_identity(cfg: GenerateConfig, cohorts: list[CohortSpec], writer) -> dict:
+    return {
+        "schema_version": SCHEMA_VERSION, "contract_version": CONTRACT_VERSION, "prompt_version": PROMPT_VERSION,
+        "code_sha256": code_sha256(), "seed": cfg.seed, "cohorts": [c.id for c in cohorts],
+        "patients_per_cohort": cfg.patients_per_cohort, "shard_size": cfg.shard_size,
+        "imported_lab_share": cfg.imported_lab_share, "feature_count": cfg.feature_count,
+        "max_repairs": cfg.max_repairs, "max_restarts": cfg.max_restarts,
+        "writer": writer.identity(), "writer_settings": writer.effective_settings(),
+        "design_bank_sha256": bank_sha256(cfg.bank_path),
+    }
+
+
+def cohort_oracle(cohort: CohortSpec) -> dict:
+    return {"cohort": cohort.id, "feature_loadings": {
+        f.column: feature_loading(cohort.id, f.name) for f in cohort.features}}
+
+
+def generate(cfg: GenerateConfig, writer, log=print) -> dict:
+    """Generate (or resume) a corpus; returns the manifest."""
+    out = Path(cfg.output)
+    cohorts = build_cohorts(question_ids=cfg.question_ids, limit=cfg.limit, feature_count=cfg.feature_count,
+                            bank_path=cfg.bank_path)
+    if cfg.shard_size < 1 or cfg.patients_per_cohort < 1:
+        raise ValueError("--shard-size and --patients-per-cohort must be positive")
+    identity = run_identity(cfg, cohorts, writer)
+    run_path = out / "run.json"
+    if run_path.exists():
+        existing = json.loads(run_path.read_text())
+        if existing != identity:
+            diff = sorted(k for k in set(existing) | set(identity) if existing.get(k) != identity.get(k))
+            raise SystemExit(f"{out} holds a run with a different identity ({', '.join(diff)}); "
+                             "resume needs the same settings, code, and writer, or use a new --output")
+    else:
+        _write_json(run_path, identity)
+    for cohort in cohorts:
+        _write_json(out / "cohorts" / cohort.id / "cohort.json", cohort.describe())
+        _write_json(out / "oracle" / cohort.id / "cohort_oracle.json", cohort_oracle(cohort))
+    pending = []
+    for cohort in cohorts:
+        for k, (lo, hi) in enumerate(_shards(cfg)):
+            files = _shard_files(out / "cohorts" / cohort.id, out / "oracle" / cohort.id, k)
+            if _shard_done(files, out):
+                continue
+            pending.append((cohort, k, lo, hi, files))
+    log(f"{len(cohorts)} cohorts, {len(_shards(cfg))} shards each; {len(pending)} shards to render")
+    with ThreadPoolExecutor(max_workers=max(1, cfg.workers)) as pool:
+        futures = [(c, k, files, [pool.submit(render_patient, c, i, cfg, writer) for i in range(lo, hi)])
+                   for c, k, lo, hi, files in pending]
+        for cohort, k, files, futs in futures:
+            results = [f.result() for f in futs]
+            _write_shard(cohort, k, results, files, out)
+            kept = sum(r.kept for r in results)
+            log(f"{cohort.id} shard {k}: kept {kept}/{len(results)}")
+    manifest = build_manifest(out, cfg, cohorts, identity)
+    _write_json(out / "manifest.json", manifest)
+    return manifest
+
+
+# ---------------------------------------------------------------- manifest
+
+
+def build_manifest(out: Path, cfg: GenerateConfig, cohorts: list[CohortSpec], identity: dict) -> dict:
+    notes_rendered, notes_planned, patients_kept, patients_planned = [], [], [], []
+    first_fail: Counter = Counter()
+    final_fail: Counter = Counter()
+    checked = requests = 0
+    buckets: dict = defaultdict(lambda: [0, 0])
+    cohort_rows = []
+    files: dict = {}
+    oracle_files: dict = {}
+    drop_reasons: Counter = Counter()
+    for cohort in cohorts:
+        cdir = out / "cohorts" / cohort.id
+        kept_c = planned_c = 0
+        for k, _ in enumerate(_shards(cfg)):
+            sf = _shard_files(cdir, out / "oracle" / cohort.id, k)
+            marker = json.loads(sf["done"].read_text())
+            s = marker["summary"]
+            kept_ids = set(s["kept_ids"])
+            for pid, n in s["planned_notes"].items():
+                b = buckets[bucket_label(n)]
+                b[0] += 1
+                b[1] += int(int(pid) in kept_ids)
+            for reason in s["drop_reasons"].values():
+                drop_reasons[reason.split(" failed")[0].split(" (")[-1].rstrip(")")] += 1
+            first_fail.update(s["first_response_failures"])
+            final_fail.update(s["final_failures"])
+            checked += s["checked_notes"]
+            requests += s["requests"]
+            kept_c += s["kept"]
+            planned_c += s["patients"]
+            index = pq.read_table(sf["notes_index"]).to_pylist()
+            for n in index:
+                notes_planned.append({"patient_id": n["patient_id"], "note_type": n["note_type"],
+                                      "words": n["planned_words"], "narrative_words": n["planned_narrative_words"]})
+                if n["patient_kept"]:
+                    notes_rendered.append({"patient_id": n["patient_id"], "note_type": n["note_type"],
+                                           "words": n["rendered_words"], "narrative_words": n["narrative_words"],
+                                           "copied_words": n["copied_words"], "imported_words": n["imported_words"]})
+            for pid in s["planned_notes"]:
+                patients_planned.append({"patient_id": int(pid), "cohort": cohort.id})
+                if int(pid) in kept_ids:
+                    patients_kept.append({"patient_id": int(pid), "cohort": cohort.id})
+            for rel, digest in marker["files"].items():
+                (oracle_files if rel.startswith("oracle/") else files)[rel] = digest
+        cohort_json = cdir / "cohort.json"
+        files[str(cohort_json.relative_to(out))] = file_sha256(cohort_json)
+        oracle_json = out / "oracle" / cohort.id / "cohort_oracle.json"
+        oracle_files[str(oracle_json.relative_to(out))] = file_sha256(oracle_json)
+        cohort_rows.append({"cohort": cohort.id, "cancer": cohort.question["cancer"],
+                            "icd10cm": cohort.question["icd10cm"], "patients": planned_c, "kept": kept_c,
+                            "disease_features": [f.column for f in cohort.features]})
+    rendered_prof = profile(notes_rendered, patients_kept)
+    planned_prof = profile(notes_planned, patients_planned)
+    total = sum(n["words"] for n in notes_rendered) or 1
+    composition = {
+        "narrative": round(sum(n["narrative_words"] for n in notes_rendered) / total, 4),
+        "copied": round(sum(n["copied_words"] for n in notes_rendered) / total, 4),
+        "imported_and_headers": round(1 - sum(n["narrative_words"] + n["copied_words"]
+                                              for n in notes_rendered) / total, 4),
+    }
+
+    def rates(fails: Counter) -> dict:
+        return {c: (round(1 - fails.get(c, 0) / checked, 4) if checked else None) for c in CHECKS}
+
+    kept_by_bucket = {}
+    for lo, hi in KEPT_BUCKETS:
+        label = f"{lo}-{hi}" if hi is not None else f"{lo}+"
+        n, k = buckets.get(label, [0, 0])
+        kept_by_bucket[label] = {"patients": n, "kept": k, "kept_fraction": round(k / n, 4) if n else None}
+    n_planned = len(patients_planned)
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "contract_version": CONTRACT_VERSION,
+        "prompt_version": identity["prompt_version"],
+        "code_sha256": identity["code_sha256"],
+        "design_bank_sha256": identity["design_bank_sha256"],
+        "seed": cfg.seed,
+        "writer": identity["writer"],
+        "writer_settings": identity["writer_settings"],
+        "settings": {k: identity[k] for k in ("patients_per_cohort", "shard_size", "imported_lab_share",
+                                              "feature_count", "max_repairs", "max_restarts")},
+        "cohorts": cohort_rows,
+        "counts": {"cohorts": len(cohorts), "patients_planned": n_planned, "patients_kept": len(patients_kept),
+                   "kept_fraction": round(len(patients_kept) / n_planned, 4) if n_planned else None,
+                   "notes_checked": checked, "notes_kept": len(notes_rendered), "writer_requests": requests,
+                   "drops_by_note_type": dict(sorted(drop_reasons.items()))},
+        "measurement": {
+            "rendered": rendered_prof,
+            "planned": planned_prof,
+            "composition_share_of_words": composition,
+            "qc_pass_rate_first_response": rates(first_fail),
+            "qc_pass_rate_final": rates(final_fail),
+            "kept_fraction_by_planned_notes": kept_by_bucket,
+        },
+        "files": dict(sorted(files.items())),
+        "oracle_files": dict(sorted(oracle_files.items())),
+    }
+
+
+def plan_profile(question_ids=None, limit=None, patients_per_cohort: int = 200, seed: int = 20261211,
+                 imported_lab_share: float = 0.75, feature_count: int = 8, bank_path=None) -> tuple[dict, dict]:
+    """Simulate and compose without rendering: the planned profile and the event rates."""
+    cohorts = build_cohorts(question_ids=question_ids, limit=limit, feature_count=feature_count, bank_path=bank_path)
+    notes, patients = [], []
+    phone_pre, phone_post = [], []
+    for cohort in cohorts:
+        for i in range(patients_per_cohort):
+            sim = simulate_patient(cohort, i, seed)
+            plans = Composer(sim, seed, imported_lab_share=imported_lab_share).build()
+            patients.append({"patient_id": sim.patient_id, "cohort": cohort.id})
+            for p in plans:
+                notes.append({"patient_id": sim.patient_id, "note_type": p.note_type, "words": p.target_words,
+                              "narrative_words": p.planned_narrative_words()})
+            d = sim.diagnosis_day
+            pre_days = d - (-365)
+            post_days = -1 - d + 1
+            calls = [p.day for p in plans if p.note_type == "phone_portal"]
+            if pre_days > 0:
+                phone_pre.append(30 * sum(1 for c in calls if c < d) / pre_days)
+            phone_post.append(30 * sum(1 for c in calls if c >= d) / post_days)
+    from .stats import quantiles
+
+    rates = {"phone_per_30d_before_diagnosis": quantiles(phone_pre),
+             "phone_per_30d_after_diagnosis": quantiles(phone_post),
+             "cohorts": [c.id for c in cohorts]}
+    return profile(notes, patients), rates
+
+
+__all__ = ["GenerateConfig", "build_manifest", "code_sha256", "generate", "plan_profile", "render_patient"]

@@ -1,0 +1,313 @@
+"""Note writers: an OpenAI-compatible HTTP writer with a family guard, a request cache, and a fake writer.
+
+The HTTP writer speaks the chat-completions protocol to one or more base URLs, checks the served
+model on each server's ``/models`` list, and accepts only the gpt-oss, Nemotron, and Qwen families
+(Claude and Inkling are always refused). Every request carries its own seed, and responses are
+cached on disk under the SHA-256 of the writer identity and the request body, so interrupted
+runs resume and reruns reproduce the same bytes. The fake writer echoes each section's facts and
+neutral filler; it exists for tests and offline pilots of the pipeline.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import threading
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .compose import NotePlan, words
+from .qc import END_KEY
+
+ACCEPTED_FAMILIES = {
+    "gpt-oss": re.compile(r"gpt[-_ ]?oss", re.IGNORECASE),
+    "nemotron": re.compile(r"nemotron", re.IGNORECASE),
+    "qwen": re.compile(r"qwen", re.IGNORECASE),
+}
+REFUSED_FAMILIES = re.compile(r"claude|anthropic|opus|sonnet|haiku|inkling", re.IGNORECASE)
+FAKE_WRITER_VERSION = "rich_records_fake_writer_v1"
+
+
+class WriterRefused(ValueError):
+    """The requested or served model is outside the accepted writer families."""
+
+
+class WriterError(RuntimeError):
+    """A writer request failed after its retries."""
+
+
+def writer_family(*names: str) -> str:
+    """The accepted family shared by every non-empty name; refuses Claude, Inkling, and unknown families."""
+    names = [str(n) for n in names if n]
+    if not names:
+        raise WriterRefused("no writer model name was given")
+    for name in names:
+        if REFUSED_FAMILIES.search(name):
+            raise WriterRefused(f"writer model {name!r} belongs to a refused family (Claude or Inkling)")
+    families = set()
+    for name in names:
+        hits = {fam for fam, pat in ACCEPTED_FAMILIES.items() if pat.search(name)}
+        if len(hits) > 1:
+            raise WriterRefused(f"writer model {name!r} matches more than one family: {sorted(hits)}")
+        families |= hits
+    if not families:
+        raise WriterRefused(f"writer model {names[0]!r} is not gpt-oss, Nemotron, or Qwen")
+    if len(families) > 1:
+        raise WriterRefused(f"writer model names disagree on the family: {sorted(families)}")
+    return families.pop()
+
+
+@dataclass
+class WriterSettings:
+    temperature: float = 0.7
+    top_p: float = 0.95
+    max_tokens: int = 2048
+    request_extra: dict = field(default_factory=dict)
+    enable_thinking: bool = False
+
+    def as_dict(self) -> dict:
+        return {"temperature": self.temperature, "top_p": self.top_p, "max_tokens": self.max_tokens,
+                "request_extra": dict(self.request_extra), "enable_thinking": self.enable_thinking}
+
+
+@dataclass
+class WriterRequest:
+    messages: list
+    seed: int
+    route: int = 0
+    plan: NotePlan | None = None
+
+
+def request_seed(*parts) -> int:
+    digest = hashlib.sha256(":".join(str(p) for p in ("rich_records_request", *parts)).encode()).digest()
+    return int.from_bytes(digest[:4], "little") & 0x7FFFFFFF
+
+
+def _canonical(obj) -> bytes:
+    return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+class HTTPWriter:
+    """OpenAI-compatible chat completions over one or more base URLs."""
+
+    def __init__(self, base_urls: list[str], model: str | None, settings: WriterSettings,
+                 api_key: str | None = None, timeout: float = 600.0, retries: int = 5):
+        if not base_urls:
+            raise ValueError("the HTTP writer needs at least one base URL")
+        self.base_urls = [u.rstrip("/") for u in base_urls]
+        self.requested_model = model
+        self.settings = settings
+        self.api_key = api_key or "EMPTY"
+        self.timeout = timeout
+        self.retries = retries
+        self.model: str | None = None
+        self.family: str | None = None
+        self.served: list = []
+        if model:
+            writer_family(model)
+
+    def _get(self, url: str) -> dict:
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {self.api_key}"})
+        with urllib.request.urlopen(req, timeout=60) as resp:  # noqa: S310 - configured server URL
+            return json.loads(resp.read().decode())
+
+    def connect(self) -> dict:
+        """Check every server's served models and the family guard; return the writer identity."""
+        served = []
+        for url in self.base_urls:
+            listing = self._get(url + "/models")
+            entries = listing.get("data") or []
+            ids = [str(e.get("id")) for e in entries if e.get("id")]
+            if self.requested_model:
+                if self.requested_model not in ids:
+                    raise WriterError(f"server {len(served) + 1} does not serve {self.requested_model!r}")
+                entry = next(e for e in entries if str(e.get("id")) == self.requested_model)
+            else:
+                if len(ids) != 1:
+                    raise WriterError("the server lists several models; name one with --model")
+                entry = entries[0]
+            served.append({"id": str(entry.get("id")), "root": str(entry.get("root") or entry.get("id"))})
+        names = sorted({s["id"] for s in served})
+        if len(names) != 1:
+            raise WriterError(f"the servers serve different model IDs: {names}")
+        roots = sorted({s["root"] for s in served})
+        if len(roots) != 1:
+            raise WriterError(f"the servers serve different model roots: {roots}")
+        self.family = writer_family(names[0], roots[0])
+        self.model = names[0]
+        self.served = [{"id": names[0], "root": roots[0]}]
+        return self.identity()
+
+    def identity(self) -> dict:
+        return {"kind": "openai_chat", "family": self.family, "model": self.model,
+                "served": self.served, "servers": len(self.base_urls)}
+
+    def cache_identity(self) -> dict:
+        return {"kind": "openai_chat", "family": self.family, "model": self.model, "served": self.served}
+
+    def effective_settings(self) -> dict:
+        body = self.request_body([], 0)
+        body.pop("messages")
+        body.pop("seed")
+        body.pop("model")
+        return body
+
+    def request_body(self, messages: list, seed: int) -> dict:
+        s = self.settings
+        body: dict[str, Any] = {"model": self.model, "messages": messages, "temperature": s.temperature,
+                                "top_p": s.top_p, "max_tokens": s.max_tokens, "seed": seed}
+        name = f"{self.model} {self.served[0]['root'] if self.served else ''}"
+        from ..llm_client import is_nemotron_3_5, nemotron_3_5_extra_body
+
+        if is_nemotron_3_5(name):
+            body["temperature"] = 1.0
+            body.update(nemotron_3_5_extra_body(enable_thinking=s.enable_thinking))
+        elif self.family in ("nemotron", "qwen"):
+            body["chat_template_kwargs"] = {"enable_thinking": s.enable_thinking}
+        elif self.family == "gpt-oss":
+            body["reasoning_effort"] = "medium" if s.enable_thinking else "low"
+        body.update(s.request_extra)
+        return body
+
+    def complete(self, request: WriterRequest) -> str:
+        if self.model is None:
+            raise WriterError("connect() must run before the first request")
+        payload = _canonical(self.request_body(request.messages, request.seed))
+        last_error = None
+        for attempt in range(self.retries):
+            url = self.base_urls[(request.route + attempt) % len(self.base_urls)]
+            req = urllib.request.Request(url + "/chat/completions", data=payload, method="POST", headers={
+                "Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}"})
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # noqa: S310
+                    data = json.loads(resp.read().decode())
+                message = (data.get("choices") or [{}])[0].get("message") or {}
+                return str(message.get("content") or "")
+            except urllib.error.HTTPError as exc:
+                last_error = f"HTTP {exc.code}"
+                if exc.code < 500 and exc.code != 429:
+                    raise WriterError(f"the writer server refused the request ({last_error})") from exc
+            except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+                last_error = type(exc).__name__
+            time.sleep(min(60.0, 2.0 ** attempt))
+        raise WriterError(f"the writer request failed after {self.retries} attempts ({last_error})")
+
+
+_CLINICIAN_FILLER = (
+    "The history was reviewed with the patient today.",
+    "Questions were answered, and the patient voiced understanding.",
+    "The patient was encouraged to call with any new concerns.",
+    "Current symptoms and daily activities were discussed in detail.",
+    "The patient appeared comfortable during the conversation.",
+    "Home routines and the people who help at home were reviewed.",
+    "Interval events were reviewed together with the patient.",
+    "Follow-up with the care team was confirmed.",
+    "The patient described sleep, eating, and activity over the past weeks.",
+    "Contact information for the clinic was reviewed again.",
+)
+_PATIENT_FILLER = (
+    "I wanted to let you know how I have been doing this week.",
+    "I am trying to keep up with my usual routine at home.",
+    "Thank you for getting back to me so quickly.",
+    "Please let me know if I should do anything differently.",
+    "My family has been helping me keep track of things.",
+    "I just want to make sure I am doing the right thing.",
+)
+
+
+class FakeWriter:
+    """Deterministic offline writer: each section states its facts verbatim, then neutral filler."""
+
+    family = "fake"
+    model = "fake-echo-writer"
+
+    def connect(self) -> dict:
+        return self.identity()
+
+    def identity(self) -> dict:
+        return {"kind": "fake", "family": self.family, "model": self.model, "version": FAKE_WRITER_VERSION}
+
+    def cache_identity(self) -> dict:
+        return self.identity()
+
+    def effective_settings(self) -> dict:
+        return {}
+
+    def request_body(self, messages: list, seed: int) -> dict:
+        return {"messages": messages, "seed": seed}
+
+    def complete(self, request: WriterRequest) -> str:
+        plan = request.plan
+        if plan is None:
+            raise WriterError("the fake writer needs the note plan")
+        out = []
+        for k, s in enumerate(plan.narrative_sections):
+            patient = s.voice == "patient"
+            parts = ["I am writing about how I have been feeling."] if patient else []
+            for f in s.facts:
+                if not f.checked or f.kind == "context":
+                    continue
+                if f.kind == "sentence":
+                    parts.append(f.text if f.text.endswith(".") else f.text + ".")
+                elif f.kind == "term":
+                    parts.append(f"Documented: {f.terms[0]}.")
+                else:
+                    parts.append(f"Noted: {f.text}.")
+            filler = _PATIENT_FILLER if patient else _CLINICIAN_FILLER
+            i = (request.seed + 7 * k) % len(filler)
+            while words(" ".join(parts)) < s.target_words:
+                parts.append(filler[i % len(filler)])
+                i += 1
+            out.append(f"<<<{s.key}>>>\n" + " ".join(parts))
+        out.append(f"<<<{END_KEY}>>>")
+        return "\n".join(out)
+
+
+class CachedWriter:
+    """Wraps a writer with an on-disk response cache keyed by the SHA-256 of identity and request."""
+
+    def __init__(self, writer, cache_dir: Path | str | None):
+        self.writer = writer
+        self.cache_dir = Path(cache_dir) if cache_dir else None
+        self.hits = 0
+        self.misses = 0
+        self._lock = threading.Lock()
+
+    def __getattr__(self, name):
+        return getattr(self.writer, name)
+
+    def key(self, request: WriterRequest) -> str:
+        body = self.writer.request_body(request.messages, request.seed)
+        return hashlib.sha256(_canonical({"identity": self.writer.cache_identity(), "body": body})).hexdigest()
+
+    def complete(self, request: WriterRequest) -> str:
+        if self.cache_dir is None:
+            return self.writer.complete(request)
+        key = self.key(request)
+        path = self.cache_dir / key[:2] / f"{key}.json"
+        if path.exists():
+            try:
+                cached = json.loads(path.read_text())
+                with self._lock:
+                    self.hits += 1
+                return cached["response"]
+            except (OSError, ValueError, KeyError):
+                pass
+        response = self.writer.complete(request)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(f".tmp{os.getpid()}.{threading.get_ident()}")
+        tmp.write_text(json.dumps({"key": key, "response": response}, ensure_ascii=False))
+        os.replace(tmp, path)
+        with self._lock:
+            self.misses += 1
+        return response
+
+
+__all__ = ["CachedWriter", "FakeWriter", "HTTPWriter", "WriterError", "WriterRefused", "WriterRequest",
+           "WriterSettings", "request_seed", "writer_family"]

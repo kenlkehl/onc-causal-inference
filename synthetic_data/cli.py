@@ -758,6 +758,9 @@ def main(argv: Optional[List[str]] = None):
     if argv and argv[0] == "wide-corpus":
         from .wide_corpus import wide_corpus_main
         return wide_corpus_main(argv[1:])
+    if argv and argv[0] == "rich-records":
+        from .rich_records.cli import rich_records_main
+        return rich_records_main(argv[1:])
 
     parser = argparse.ArgumentParser(
         description="Generate synthetic clinical datasets with known causal structure using LLM.",

@@ -1,0 +1,289 @@
+"""Fake-writer end-to-end corpus: layout, resume, determinism, row schema, documented columns, repairs."""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from pathlib import Path
+
+import numpy as np
+import pyarrow.parquet as pq
+import pytest
+
+from synthetic_data.rich_records.cohorts import build_cohorts
+from synthetic_data.rich_records.contract import DOCUMENTED_COLUMNS, NOTE_SEPARATOR, NULLABLE_COLUMNS
+from synthetic_data.rich_records.corpus import GenerateConfig, file_sha256, generate
+from synthetic_data.rich_records.qc import CHECKS, value_mentions
+from synthetic_data.rich_records.record import RECORD_SCHEMA
+from synthetic_data.rich_records.simulate import simulate_patient
+from synthetic_data.rich_records.writer import CachedWriter, FakeWriter
+
+COHORTS = ["lung_q01", "testis_q01"]
+
+
+def _config(out: Path, **kw) -> GenerateConfig:
+    base = dict(output=out, question_ids=COHORTS, patients_per_cohort=20, shard_size=10, workers=2)
+    base.update(kw)
+    return GenerateConfig(**base)
+
+
+def _files(root: Path) -> dict:
+    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*"))
+            if p.is_file() and "cache" not in p.relative_to(root).parts}
+
+
+@pytest.fixture(scope="module")
+def corpus(tmp_path_factory):
+    out = tmp_path_factory.mktemp("rich_records") / "corpus"
+    cfg = _config(out)
+    manifest = generate(cfg, CachedWriter(FakeWriter(), out / "cache"), log=lambda _m: None)
+    return out, cfg, manifest
+
+
+def _rows(directory: Path) -> list[dict]:
+    return [r for p in sorted(directory.glob("*.parquet")) for r in pq.read_table(p).to_pylist()]
+
+
+def _read(out: Path, cohort: str, kind: str) -> list[dict]:
+    return _rows(out / "cohorts" / cohort / kind)
+
+
+def test_layout_counts_and_manifest(corpus):
+    out, cfg, m = corpus
+    assert m["schema_version"] == "rich_records_v1" and m["contract_version"] == "record_realism_v1"
+    assert m["writer"]["family"] == "fake"
+    assert m["counts"]["patients_planned"] == 40 and m["counts"]["patients_kept"] == 40
+    assert m["counts"]["notes_kept"] == m["counts"]["notes_checked"] > 600
+    assert set(m["measurement"]["qc_pass_rate_final"]) == set(CHECKS)
+    assert all(v == 1.0 for v in m["measurement"]["qc_pass_rate_first_response"].values())
+    rendered = m["measurement"]["rendered"]
+    for key in ("median", "p10", "p90", "p99"):
+        assert rendered["per_patient"]["words"][key] > 0
+        assert rendered["per_patient"]["notes"][key] > 0
+        assert rendered["per_type"]["phone_portal"]["words_per_note"][key] > 0
+    assert 0.4 < rendered["per_patient"]["llm_share"] < 0.6
+    assert sum(b["patients"] for b in m["measurement"]["kept_fraction_by_planned_notes"].values()) == 40
+    text = (out / "manifest.json").read_text()
+    assert str(out) not in text and "/tmp" not in text
+    for rel, digest in {**m["files"], **m["oracle_files"]}.items():
+        assert file_sha256(out / rel) == digest, rel
+    for cohort in COHORTS:
+        info = json.loads((out / "cohorts" / cohort / "cohort.json").read_text())
+        assert info["cancer"] and info["icd10cm"]
+        assert len(info["disease_features"]) == 8
+        oracle = _rows(out / "oracle" / cohort)
+        assert len(oracle) == 20
+        assert all(k == "patient_id" or k.startswith("true_") for k in oracle[0])
+        docs = _read(out, cohort, "documented")
+        assert not any(k.startswith("true_") for k in docs[0])
+
+
+def test_resume_is_a_noop(corpus):
+    out, cfg, m = corpus
+    before = {p: p.stat().st_mtime_ns for p in out.rglob("*.parquet")}
+    manifest_bytes = (out / "manifest.json").read_bytes()
+
+    class Refuse(FakeWriter):
+        def complete(self, request):
+            raise AssertionError("a finished corpus must not send requests")
+
+    messages = []
+    generate(cfg, Refuse(), log=messages.append)
+    assert "0 shards to render" in messages[0]
+    assert (out / "manifest.json").read_bytes() == manifest_bytes
+    assert {p: p.stat().st_mtime_ns for p in out.rglob("*.parquet")} == before
+
+
+def test_rerun_is_byte_identical(corpus, tmp_path):
+    out, cfg, m = corpus
+    other = tmp_path / "again"
+    generate(_config(other, workers=3), CachedWriter(FakeWriter(), tmp_path / "cache2"), log=lambda _m: None)
+    assert _files(other) == _files(out)
+
+
+def test_resume_refuses_a_different_identity(corpus):
+    out, cfg, m = corpus
+    with pytest.raises(SystemExit, match="different identity"):
+        generate(_config(out, seed=cfg.seed + 1), FakeWriter(), log=lambda _m: None)
+
+
+def test_records_follow_the_row_schema(corpus):
+    from oci.longitudinal import events
+
+    out, cfg, m = corpus
+    for cohort in COHORTS:
+        for path in sorted((out / "cohorts" / cohort / "records").glob("*.parquet")):
+            assert pq.read_schema(path).remove_metadata() == RECORD_SCHEMA
+        table = events.read_patient_table(out / "cohorts" / cohort / "records")
+        rows = table.to_pylist()
+        assert len(rows) == 20
+        for row in rows:
+            for stream in ("notes", "labs", "encounters", "vitals", "pros"):
+                events.event_times(row[stream])
+                assert all(e["day_from_index"] <= -1 for e in row[stream])
+            for lab in row["labs"]:
+                if lab["panel"] in events.PANELS:
+                    events.lab_vector(lab)  # strict: canonical components and units only
+                else:
+                    values, extra = events.lab_features(lab)
+                    assert lab["panel"] == "LDH" and len(extra) == 2  # panel and component, hashed
+            for vital in row["vitals"]:
+                events.vital_vector(vital)
+            for form in row["pros"]:
+                events.pro_vector(form)
+            for enc in row["encounters"]:
+                assert events.encounter_codes(enc)
+            assert len(events.patient_presence_vector(row)) == events.PATIENT_PRESENCE_SIZE
+            events.patient_summary_vector(row)
+        full = pq.read_table(sorted((out / "cohorts" / cohort / "records").glob("*.parquet"))[0]).to_pylist()
+        for row in full:
+            assert row["clinical_text"] == NOTE_SEPARATOR.join(n["text"] for n in row["notes"])
+
+
+def _missing(value) -> bool:
+    return value is None or (isinstance(value, float) and math.isnan(value))
+
+
+def _latest(labs, component):
+    vals = [(e["day_from_index"], r["value"]) for e in labs for r in e["results"] if r["component"] == component]
+    return vals
+
+
+def _burst(days, width):
+    days = sorted(days)
+    return max((sum(1 for e in days if d <= e <= d + width) for d in days), default=0)
+
+
+def test_documented_values_recompute_from_the_record(corpus):
+    out, cfg, m = corpus
+    for cohort in COHORTS:
+        records = {r["patient_id"]: r for r in _read(out, cohort, "records")}
+        docs = _read(out, cohort, "documented")
+        index = _read(out, cohort, "notes_index")
+        info = json.loads((out / "cohorts" / cohort / "cohort.json").read_text())
+        assert len(docs) == len(records) == 20
+        for d in docs:
+            r = records[d["patient_id"]]
+            for c in DOCUMENTED_COLUMNS:
+                if c.name not in NULLABLE_COLUMNS:
+                    assert not _missing(d[c.name]), c.name
+            assert d["weight_kg"] == r["vitals"][-1]["weight_kg"]
+            for col, comp in (("creatinine", "creatinine"), ("albumin", "albumin"), ("hemoglobin", "hemoglobin"),
+                              ("platelets", "platelets"), ("anc", "neutrophils_abs"), ("ldh", "ldh"),
+                              ("bilirubin", "bilirubin"), ("alt", "alt")):
+                assert d[col] == _latest(r["labs"], comp)[-1][1], col
+            crcl = (140 - d["age"]) * d["weight_kg"] / (72 * d["creatinine"]) * (1 if d["male"] else 0.85)
+            assert abs(d["crcl"] - crcl) < 1e-4
+            assert abs(d["log_ldh_ratio"] - math.log(d["ldh"] / 250)) < 1e-5
+            assert d["ed_visits_90"] == sum(1 for e in r["encounters"]
+                                            if e["setting"] == "emergency" and e["day_from_index"] >= -90)
+            dis = [e["day_from_index"] for e in r["encounters"] if "99239" in e["cpt"]]
+            if dis:
+                assert d["days_since_discharge"] == -max(dis)
+            else:
+                assert _missing(d["days_since_discharge"])
+            assert d["lab_burst_14d"] == _burst({e["day_from_index"] for e in r["labs"]}, 14)
+            texts = [(n["day_from_index"], n["text"]) for n in r["notes"]]
+            phone = [day for day, t in texts if t.startswith(("TELEPHONE ENCOUNTER", "PATIENT PORTAL MESSAGE"))]
+            assert d["phone_contact_count_180"] == sum(1 for day in phone if day >= -180)
+            portal = [day for day, t in texts if t.startswith("PATIENT PORTAL MESSAGE")]
+            assert d["portal_message_count_180"] == sum(1 for day in portal if day >= -180)
+            triage = [day for day, t in texts if t.startswith("TELEPHONE ENCOUNTER\nReason: symptom call")]
+            assert d["triage_call_count_90"] == sum(1 for day in triage if day >= -90)
+            assert d["note_count_180"] == sum(1 for day, _ in texts if day >= -180)
+            assert d["note_burst_14d"] == _burst([day for day, _ in texts], 14)
+            onc = [t for _, t in texts if t.startswith(("MEDICAL ONCOLOGY CONSULTATION", "ONCOLOGY CLINIC PROGRESS"))]
+            stated = re.findall(r"ECOG performance status (\d)", onc[-1])
+            assert stated and int(stated[-1]) == d["ecog"]
+            if r["pros"]:
+                fatigue = [{(x["symptom"], x["attribute"]): x["score"] for x in f["responses"]}
+                           for f in r["pros"]]
+                assert d["pro_fatigue"] == fatigue[-1][("fatigue", "severity")]
+                assert abs(d["pro_pain_mean"] - np.mean([f[("general_pain", "severity")] for f in fatigue])) < 1e-6
+                assert d["has_pro_stream"] == 1 and d["pro_recency_days"] == -r["pros"][-1]["day_from_index"]
+            else:
+                assert _missing(d["pro_fatigue"]) and d["has_pro_stream"] == 0 and d["pro_recency_days"] == 180
+            outpatient = sum(1 for e in r["encounters"] if e["setting"] == "outpatient")
+            assert abs(d["pro_completion_rate"] - min(2.0, len(r["pros"]) / (outpatient + 4))) < 1e-6
+            assert d["polypharmacy"] == int(d["medication_count"] >= 5)
+            assert d["frailty_count"] == sum(d[k] for k in ("falls", "weight_loss", "adl_help", "cognitive",
+                                                             "incontinence", "slow_gait", "limited_support",
+                                                             "polypharmacy"))
+            notes_text = "\n".join(t for _, t in texts)
+            spec = build_cohorts([cohort])[0]
+            for f in spec.features:
+                assert f.column in [x["column"] for x in info["disease_features"]]
+                sentence = (f.present if d[f.column] else f.absent).rstrip(".")
+                assert sentence in notes_text, f.column
+        assert {n["patient_id"] for n in index} == set(records)
+
+
+def test_note_numbers_equal_stream_values(corpus):
+    out, cfg, m = corpus
+    lab_names = {"wbc", "hemoglobin", "platelets", "neutrophils_abs", "creatinine", "albumin", "bilirubin", "alt",
+                 "ast", "ldh", "sodium", "potassium", "calcium"}
+    checked = 0
+    for cohort in COHORTS:
+        index = {(n["patient_id"], n["note_index"]): n for n in _read(out, cohort, "notes_index")}
+        for r in _read(out, cohort, "records"):
+            labs = {}
+            for e in r["labs"]:
+                for x in e["results"]:
+                    labs.setdefault(e["day_from_index"], {})[x["component"]] = x["value"]
+            vitals = {v["day_from_index"]: v for v in r["vitals"]}
+            for k, note in enumerate(r["notes"]):
+                meta = index[(r["patient_id"], k)]
+                day = note["day_from_index"]
+                assert meta["day_from_index"] == day
+                ranges = [(x.start(), x.end()) for x in re.finditer(r"\(ref [^)]*\)", note["text"])]
+                for mention in value_mentions(note["text"], ranges):
+                    if mention.kind == "lab" and mention.component in lab_names:
+                        days = [day] if meta["subtype"] != "result_notification" else range(day - 3, day)
+                        assert any(labs.get(x, {}).get(mention.component) == mention.value for x in days), \
+                            (meta["note_type"], mention)
+                        checked += 1
+                    elif mention.kind == "weight":
+                        assert vitals[day]["weight_kg"] == mention.value
+                        checked += 1
+    assert checked > 200
+
+
+class _FlakyWriter(FakeWriter):
+    """Truncates the first response of every note; never repairs one chosen note."""
+
+    def __init__(self, stuck=None):
+        self.stuck = stuck
+
+    def complete(self, request):
+        raw = super().complete(request)
+        plan = request.plan
+        if self.stuck and (plan.index == self.stuck[1]) and request.route == self.stuck[0]:
+            return raw.replace("<<<end>>>", "")
+        if len(request.messages) <= 2:
+            return raw.replace("<<<end>>>", "")
+        return raw
+
+
+def test_repairs_restarts_and_drops(tmp_path):
+    out = tmp_path / "flaky"
+    cfg = GenerateConfig(output=out, question_ids=["lung_q02"], patients_per_cohort=4, shard_size=4, workers=1,
+                         max_repairs=1, max_restarts=1)
+    stuck_id = simulate_patient(build_cohorts(["lung_q02"])[0], 2, cfg.seed).patient_id
+    m = generate(cfg, _FlakyWriter(stuck=(stuck_id, 1)), log=lambda _m: None)
+    assert m["counts"]["patients_kept"] == 3
+    assert m["measurement"]["qc_pass_rate_first_response"]["structure"] < 0.01
+    assert m["measurement"]["qc_pass_rate_final"]["structure"] > 0.95
+    qc = [json.loads(line) for line in (out / "cohorts" / "lung_q02" / "qc" / "part-00000.jsonl").read_text()
+          .splitlines()]
+    stuck = [q for q in qc if q["patient_id"] == stuck_id]
+    assert stuck[-1]["note_index"] == 1 and not stuck[-1]["passed"]
+    assert len(stuck[-1]["attempts"]) == (1 + cfg.max_repairs) * (1 + cfg.max_restarts)
+    assert all(len(q["attempts"]) == 2 for q in qc if q["passed"] and q["patient_id"] != stuck_id)
+    ids = {r["patient_id"] for r in pq.read_table(out / "cohorts" / "lung_q02" / "records" /
+                                                 "part-00000.parquet").to_pylist()}
+    assert stuck_id not in ids and len(ids) == 3
+    index = pq.read_table(out / "cohorts" / "lung_q02" / "notes_index" / "part-00000.parquet").to_pylist()
+    assert not any(n["patient_kept"] for n in index if n["patient_id"] == stuck_id)
+    fractions = m["measurement"]["kept_fraction_by_planned_notes"]
+    assert sum(b["kept"] for b in fractions.values()) == 3

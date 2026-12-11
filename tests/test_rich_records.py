@@ -1,0 +1,475 @@
+"""Rich training records: contract copies, schema constants, composition, QC, and the writer guard."""
+
+from __future__ import annotations
+
+import ast
+import json
+import re
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+import pytest
+
+from synthetic_data.rich_records import contract
+from synthetic_data.rich_records.cohorts import build_cohorts, study_terms
+from synthetic_data.rich_records.compose import COPIED, IMPORTED, NARRATIVE, Composer
+from synthetic_data.rich_records.prompts import PromptState, build_messages, patient_header, timeline_entry
+from synthetic_data.rich_records.qc import CHECKS, check_note, parse_sections, truth_for, value_mentions
+from synthetic_data.rich_records.simulate import simulate_patient
+from synthetic_data.rich_records.writer import (
+    FakeWriter,
+    HTTPWriter,
+    WriterRefused,
+    WriterRequest,
+    WriterSettings,
+    writer_family,
+)
+
+REPO = Path(__file__).resolve().parents[1]
+PACKAGE = REPO / "synthetic_data" / "rich_records"
+CONTRACT_DOC = REPO / "docs" / "design_notes" / "record_realism_targets_2026-12-11.md"
+SEED = 20261211
+
+
+@pytest.fixture(scope="module")
+def cohort():
+    return build_cohorts(["lung_q01"])[0]
+
+
+@pytest.fixture(scope="module")
+def patients(cohort):
+    out = []
+    for i in range(12):
+        sim = simulate_patient(cohort, i, SEED)
+        out.append((sim, Composer(sim, SEED).build(), truth_for(sim, cohort)))
+    return out
+
+
+def fake(plan, seed=1):
+    return FakeWriter().complete(WriterRequest([], seed, plan=plan))
+
+
+def inject(raw: str, key: str, text: str) -> str:
+    """Append ``text`` to section ``key`` of a delimited response."""
+    marker = f"<<<{key}>>>\n"
+    start = raw.index(marker) + len(marker)
+    end = raw.index("\n<<<", start)
+    return raw[:end] + " " + text + raw[end:]
+
+
+def find(patients, pred):
+    for sim, plans, truth in patients:
+        for plan in plans:
+            if pred(sim, plan):
+                return sim, plan, truth
+    pytest.skip("no matching note in the sample")
+
+
+# ---------------------------------------------------------------- copies of the contract and the row schema
+
+
+def _contract_note_rows():
+    text = CONTRACT_DOC.read_text()
+    section = text[text.index("## Note types"):text.index("### Telephone and portal encounters")]
+    rows = {}
+    for line in section.splitlines():
+        m = re.match(r"^\| ([^|]+?) \| [^|]+ \| ([\d,]+) \[([\d,]+)–([\d,]+)\] \| (0\.\d+) \|$", line)
+        if m:
+            label, med, lo, hi, share = m.groups()
+            rows[label] = (int(med.replace(",", "")), int(lo.replace(",", "")), int(hi.replace(",", "")),
+                           float(share))
+    return rows
+
+
+def test_note_type_targets_match_the_contract():
+    rows = _contract_note_rows()
+    assert len(rows) == len(contract.NOTE_TYPES) == 11
+    for t in contract.NOTE_TYPES.values():
+        (label,) = [k for k in rows if k == t.label or k.startswith(t.label + ":") or k.startswith(t.label + " (")
+                    or k.startswith(t.label + ",")]
+        assert rows[label] == (t.median_words, t.min_words, t.max_words, t.llm_share), t.name
+
+
+def test_documented_columns_match_the_contract():
+    from tests.test_record_realism_contract import contract_columns
+
+    assert {c.name: (c.type, c.heavy_tailed) for c in contract.DOCUMENTED_COLUMNS} == contract_columns()
+    assert len(contract.DOCUMENTED_NAMES) == 70
+    assert contract.NULLABLE_COLUMNS <= set(contract.DOCUMENTED_NAMES)
+
+
+def test_row_schema_constants_match_the_longitudinal_featurizer():
+    from oci.longitudinal import events
+    from synthetic_data import longitudinal
+    from synthetic_data.rich_records.record import RECORD_SCHEMA
+
+    assert contract.STREAMS == events.STREAMS
+    assert contract.CANONICAL_PANELS == events.PANELS
+    assert contract.DAYS_PER_YEAR == events.DAYS_PER_YEAR
+    assert contract.PRO_INSTRUMENT == events.PRO_INSTRUMENT
+    assert contract.RECALL_DAYS == events.RECALL_DAYS
+    assert dict(contract.PRO_ATTRIBUTES) == dict(events.PRO_ATTRIBUTES)
+    assert tuple(contract.PRO_ITEMS) == tuple(events.PRO_ITEMS)
+    assert contract.VITAL_FIELDS == tuple(events.VITAL_SCALES)
+    assert contract.NOTE_SEPARATOR == longitudinal.NOTE_SEPARATOR
+    for name, (unit, lo, hi) in contract.LAB_RANGES.items():
+        if name == "ldh":
+            assert name not in events.LAB_UNITS
+            continue
+        assert events.LAB_UNITS[name] == unit, name
+        if name in events._CANONICAL_LAB_RANGES:
+            assert events._CANONICAL_LAB_RANGES[name] == (unit, lo, hi), name
+    for panel in contract.CANONICAL_PANELS:
+        assert all(c in events.LAB_INDEX for c in contract.PANEL_COMPONENTS[panel]), panel
+    reference = longitudinal._schema([], include_pros=True)
+    for name in contract.STREAMS:
+        assert RECORD_SCHEMA.field(name).type == reference.field(name).type, name
+    assert RECORD_SCHEMA.field("patient_id").type == reference.field("patient_id").type
+    assert tuple(RECORD_SCHEMA.names) == contract.ROW_COLUMNS
+
+
+def test_package_imports_neither_oci_nor_heldout_bench():
+    allowed_roots = {"numpy", "pandas", "pyarrow", "scipy", "causal_programs", "synthetic_data"}
+    for path in sorted(PACKAGE.glob("*.py")):
+        tree = ast.parse(path.read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                roots = [a.name.split(".")[0] for a in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                if node.level:
+                    continue
+                roots = [(node.module or "").split(".")[0]]
+            else:
+                continue
+            for root in roots:
+                assert root not in ("oci", "heldout_bench"), (path.name, root)
+                import sys
+
+                assert root in allowed_roots or root in sys.stdlib_module_names, (path.name, root)
+
+
+def test_held_out_questions_are_refused():
+    with pytest.raises(ValueError, match="Held-out"):
+        build_cohorts(["breast_q02"])
+    with pytest.raises(ValueError, match="Unknown"):
+        build_cohorts(["no_such_question"])
+    cohorts = build_cohorts()
+    assert len(cohorts) == 80
+    assert len({c.question["cancer"] for c in cohorts}) == 17
+
+
+def test_cohort_features_and_terms(cohort):
+    assert len(cohort.features) == 8
+    assert {f.category for f in cohort.features} <= {"pathology", "imaging", "consultation"}
+    assert all(f.column == f"{cohort.id}.{f.name}" for f in cohort.features)
+    treatment, outcome = study_terms(cohort.question)
+    assert tuple(treatment) == tuple(cohort.treatment_terms)
+    text = " ".join(f.present + f.absent for f in cohort.features).lower()
+    assert not any(t.lower() in text for t in (*cohort.treatment_terms, *cohort.outcome_terms))
+    again = build_cohorts(["lung_q01"])[0]
+    assert [f.column for f in again.features] == [f.column for f in cohort.features]
+
+
+# ---------------------------------------------------------------- composition
+
+
+def test_imported_sections_equal_the_planned_values(patients):
+    from synthetic_data.rich_records.qc import verify_imported
+
+    seen = 0
+    for sim, plans, truth in patients:
+        for plan in plans:
+            for s in plan.sections:
+                if s.source == IMPORTED and s.kind in ("labs", "vitals"):
+                    assert verify_imported(plan, s, truth) == []
+                    seen += 1
+                if s.source == IMPORTED and s.kind == "labs":
+                    rows = re.findall(r"^\s+(.+?) (\d+(?:\.\d+)?) (\S+) \(ref ", s.text, re.MULTILINE)
+                    day = {c: v for panel in sim.labs[plan.day].values() for c, v in panel.items()}
+                    assert len(rows) <= len(day)
+                if s.source == IMPORTED and s.key == "meds":
+                    lines = [x for x in s.text.splitlines() if x.strip()]
+                    expected = sim.static.medication_count
+                    assert (len(lines) == expected) or (expected == 0 and "No current" in s.text)
+    assert seen > 100
+
+
+def test_tampered_imported_values_fail(patients):
+    sim, plan, truth = find(patients, lambda sim, p: any(s.source == IMPORTED and s.kind == "vitals"
+                                                        for s in p.sections))
+    s = next(s for s in plan.sections if s.source == IMPORTED and s.kind == "vitals")
+    original = s.text
+    try:
+        s.text = re.sub(r"Pulse (\d+) bpm", lambda m: f"Pulse {int(m.group(1)) + 7} bpm", s.text)
+        result = check_note(plan, fake(plan), truth)
+        assert not result.checks["imported_exact"]
+    finally:
+        s.text = original
+
+
+def test_copied_sections_are_verbatim_and_value_free(patients):
+    copies = 0
+    for _sim, plans, _truth in patients:
+        for plan in plans:
+            for s in plan.sections:
+                if s.source != COPIED:
+                    continue
+                copies += 1
+                source = plans[s.copied_from]
+                assert source.family == plan.family and source.index < plan.index
+                match = [x for x in source.sections if x.key == s.key and x.source != NARRATIVE]
+                assert match and match[0].text == s.text
+                assert not any(m.kind in ("lab", "vital", "ecog", "weight") for m in value_mentions(s.text))
+                assert not re.search(r"\d+\.\d+", s.text)
+    assert copies > 50
+
+
+def test_pre_diagnosis_notes_never_mention_the_cancer(patients, cohort):
+    for sim, plans, truth in patients:
+        for plan in plans:
+            if plan.pre_diagnosis:
+                result = check_note(plan, fake(plan), truth)
+                assert result.checks["pre_diagnosis_cancer"], plan.title
+                assert cohort.question["cancer"].lower() not in plan.render().lower()
+        for e in sim.encounters:
+            assert (cohort.question["icd10cm"] in e["icd10cm"]) == (e["day_from_index"] >= sim.diagnosis_day)
+
+
+def test_imported_lab_share_routes_lab_facts(cohort):
+    sim = simulate_patient(cohort, 3, SEED)
+
+    def narrative_labs(share):
+        plans = Composer(sim, SEED, imported_lab_share=share).build()
+        return sum(1 for p in plans if p.subtype != "result_notification"
+                   for s in p.narrative_sections for f in s.facts if f.kind == "lab")
+
+    assert narrative_labs(1.0) == 0
+    assert narrative_labs(0.0) > narrative_labs(0.75) > 0
+
+
+def test_prompts_have_a_stable_prefix_and_never_include_code_sections(patients):
+    sim, plans, truth = patients[0]
+    state = PromptState(patient_header(sim), [])
+    previous_day = None
+    prompts = []
+    for plan in plans[:12]:
+        prompts.append(build_messages(state, plan, None, previous_day)[1]["content"])
+        user = prompts[-1]
+        for s in plan.sections:
+            if s.source != NARRATIVE and len(s.text) > 40:
+                assert s.text not in user, s.key
+        for s in plan.narrative_sections:
+            assert f"<<<{s.key}>>>" in user
+            for f in s.facts:
+                assert f.text in user
+        state.timeline.append(timeline_entry(plan, previous_day))
+        previous_day = plan.day
+    for a, b in zip(prompts, prompts[1:], strict=False):
+        prefix = a[:a.index("\n\nPREVIOUS ")]
+        assert b.startswith(prefix)
+    assert sim.cohort.question["cancer"].lower() not in patient_header(sim).lower()
+
+
+# ---------------------------------------------------------------- QC
+
+
+def test_fake_writer_output_passes_every_check(patients):
+    for _sim, plans, truth in patients[:4]:
+        for plan in plans:
+            result = check_note(plan, fake(plan), truth)
+            assert result.passed, (plan.note_type, result.problems)
+    assert set(result.checks) == set(CHECKS)
+
+
+def test_qc_flags_an_unlisted_lab_value(patients):
+    sim, plan, truth = find(patients, lambda sim, p: p.note_type == "oncology_progress")
+    key = plan.narrative_sections[0].key
+    raw = inject(fake(plan), key, "Her hemoglobin was 7.3 g/dL last week.")
+    result = check_note(plan, raw, truth)
+    assert not result.checks["unlisted_values"]
+    raw = inject(fake(plan), key, "Platelets 41 this morning.")
+    assert not check_note(plan, raw, truth).checks["unlisted_values"]
+
+
+def test_qc_flags_vital_values_except_listed_home_readings(patients):
+    sim, plan, truth = find(patients, lambda sim, p: p.note_type == "primary_care")
+    raw = inject(fake(plan), plan.narrative_sections[0].key, "Blood pressure 152/94 in clinic.")
+    assert not check_note(plan, raw, truth).checks["vital_values"]
+    raw = inject(fake(plan), plan.narrative_sections[0].key, "Heart rate 104 bpm.")
+    assert not check_note(plan, raw, truth).checks["vital_values"]
+    found = [(t, p) for s, ps, t in patients for p in ps if p.home_reading_allowed]
+    if found:
+        truth, plan = found[0]
+        assert check_note(plan, fake(plan), truth).passed
+
+
+def test_qc_flags_cancer_mentions_before_the_diagnosis(patients, cohort):
+    sim, plan, truth = find(patients, lambda sim, p: p.pre_diagnosis and p.narrative_sections)
+    key = plan.narrative_sections[0].key
+    for phrase in ("There is concern for malignancy.", f"Workup for {cohort.question['cancer']} is planned.",
+                   "PD-L1 testing was discussed."):
+        result = check_note(plan, inject(fake(plan), key, phrase), truth)
+        assert not result.checks["pre_diagnosis_cancer"], phrase
+
+
+def test_qc_flags_contradictions(patients):
+    sim, plan, truth = find(patients, lambda sim, p: not p.pre_diagnosis and p.note_type == "oncology_progress")
+    key = plan.narrative_sections[0].key
+    present, absent, state = truth.features[0]
+    opposite = absent if state else present
+    result = check_note(plan, inject(fake(plan), key, opposite), truth)
+    assert not result.checks["contradiction_findings"]
+    if truth.conditions["diabetes"]:
+        text = "She has no history of diabetes."
+    else:
+        text = "Her type 2 diabetes is well controlled on diet."
+    assert not check_note(plan, inject(fake(plan), key, text), truth).checks["contradiction_conditions"]
+    wrong = "Medicaid" if truth.insurance != "Medicaid" else "Medicare"
+    text = f"Coverage is through {wrong}."
+    assert not check_note(plan, inject(fake(plan), key, text), truth).checks["contradiction_insurance"]
+    text = "Family history notable for a mother with type 2 diabetes mellitus." if not truth.conditions[
+        "diabetes"] else "No new symptoms today."
+    assert check_note(plan, inject(fake(plan), key, text), truth).checks["contradiction_conditions"]
+
+
+def test_qc_flags_an_oncologic_refill(patients):
+    sim, plan, truth = find(patients, lambda sim, p: p.subtype == "refill")
+    raw = inject(fake(plan), plan.narrative_sections[0].key, "She also asked about her capecitabine.")
+    result = check_note(plan, raw, truth)
+    assert not result.checks["oncologic_refill"]
+    assert not result.checks["cancer_treatment"]
+
+
+def test_qc_flags_dates_scores_voice_and_reason(patients):
+    sim, plan, truth = find(patients, lambda sim, p: p.note_type == "oncology_progress")
+    key = plan.narrative_sections[0].key
+    assert not check_note(plan, inject(fake(plan), key, "Seen on March 3."), truth).checks["calendar_dates"]
+    assert not check_note(plan, inject(fake(plan), key, "Her creatinine clearance is adequate."),
+                          truth).checks["derived_scores"]
+    sim, plan, truth = find(patients, lambda sim, p: p.subtype == "portal_message")
+    raw = inject(fake(plan), "message", "Pt has SOB since yesterday.")
+    assert not check_note(plan, raw, truth).checks["portal_voice"]
+    sim, plan, truth = find(patients, lambda sim, p: p.subtype == "scheduling")
+    raw = inject(fake(plan), "call", "Advised to go to the emergency department.")
+    assert not check_note(plan, raw, truth).checks["phone_reason"]
+
+
+def test_qc_flags_structure_failures(patients):
+    sim, plan, truth = find(patients, lambda sim, p: len(p.narrative_sections) >= 2)
+    raw = fake(plan)
+    keys = [s.key for s in plan.narrative_sections]
+    assert parse_sections(raw, keys)[0] is not None
+    broken = [
+        raw.replace("<<<end>>>", ""),                         # truncated
+        raw.replace(f"<<<{keys[1]}>>>", "<<<other>>>"),      # unexpected and missing section
+        "Here is the note:\n" + raw,                         # preamble
+        raw.replace(f"<<<{keys[0]}>>>\n", f"<<<{keys[0]}>>>\n<<<{keys[0]}>>>\n"),
+        "",
+    ]
+    for text in broken:
+        result = check_note(plan, text, truth)
+        assert not result.checks["structure"] and not result.passed
+    fenced = "```\n" + raw + "\n```"
+    assert check_note(plan, fenced, truth).checks["structure"]
+    missing = raw.replace(plan.narrative_sections[0].facts[0].text, "") if plan.narrative_sections[0].facts else raw
+    if missing != raw:
+        assert not check_note(plan, missing, truth).passed
+
+
+# ---------------------------------------------------------------- writer
+
+
+def test_writer_family_guard():
+    assert writer_family("openai/gpt-oss-120b") == "gpt-oss"
+    assert writer_family("nvidia/NVIDIA-Nemotron-3.5-Super-120B") == "nemotron"
+    assert writer_family("Qwen/Qwen3-235B-A22B-Instruct", "qwen3") == "qwen"
+    for name in ("claude-opus-4", "anthropic/claude-3-haiku", "Inkling-7B", "databricks-claude-sonnet",
+                 "meta-llama/Llama-3.1-70B", "gpt-4o"):
+        with pytest.raises(WriterRefused):
+            writer_family(name)
+    with pytest.raises(WriterRefused):
+        writer_family("writer", "Qwen/Qwen3-32B-claude-distill")
+    with pytest.raises(WriterRefused):
+        writer_family("Qwen/Qwen3-32B", "nvidia/nemotron-nano")
+    with pytest.raises(WriterRefused):
+        HTTPWriter(["http://127.0.0.1:9"], "claude-sonnet", WriterSettings())
+
+
+class _Server:
+    def __init__(self, models):
+        self.models = models
+        self.bodies = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _send(self, obj):
+                data = json.dumps(obj).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                self._send({"data": outer.models})
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                outer.bodies.append(body)
+                self._send({"choices": [{"message": {"content": "<<<a>>>\nhello\n<<<end>>>"}}]})
+
+        self.httpd = HTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}/v1"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+def test_http_writer_checks_the_served_model_and_sends_settings():
+    with _Server([{"id": "served-writer", "root": "anthropic/claude-x"}]) as server:
+        with pytest.raises(WriterRefused):
+            HTTPWriter([server.url], None, WriterSettings()).connect()
+    with _Server([{"id": "Qwen/Qwen3-32B", "root": "Qwen/Qwen3-32B"}]) as server:
+        writer = HTTPWriter([server.url, server.url], None, WriterSettings(
+            temperature=0.6, top_p=0.9, max_tokens=900, request_extra={"top_k": 20}))
+        identity = writer.connect()
+        assert identity["family"] == "qwen" and identity["model"] == "Qwen/Qwen3-32B"
+        assert writer.complete(WriterRequest([{"role": "user", "content": "x"}], 123, route=7)).startswith("<<<a>>>")
+        body = server.bodies[-1]
+        assert body["seed"] == 123 and body["temperature"] == 0.6 and body["top_p"] == 0.9
+        assert body["max_tokens"] == 900 and body["top_k"] == 20
+        assert body["chat_template_kwargs"] == {"enable_thinking": False}
+    with _Server([{"id": "openai/gpt-oss-120b"}]) as server:
+        writer = HTTPWriter([server.url], "openai/gpt-oss-120b", WriterSettings())
+        writer.connect()
+        writer.complete(WriterRequest([], 1))
+        assert server.bodies[-1]["reasoning_effort"] == "low"
+    with _Server([{"id": "nvidia/NVIDIA-Nemotron-3.5-Super"}]) as server:
+        writer = HTTPWriter([server.url], None, WriterSettings())
+        writer.connect()
+        writer.complete(WriterRequest([], 1))
+        body = server.bodies[-1]
+        assert body["chat_template_kwargs"] == {"enable_thinking": False} and body["temperature"] == 1.0
+
+
+def test_request_cache_is_keyed_by_identity_and_request(tmp_path, patients):
+    from synthetic_data.rich_records.writer import CachedWriter
+
+    sim, plan, truth = find(patients, lambda sim, p: p.note_type == "nursing")
+    writer = CachedWriter(FakeWriter(), tmp_path)
+    req = WriterRequest([{"role": "user", "content": "a"}], 5, plan=plan)
+    first = writer.complete(req)
+    assert writer.complete(req) == first and writer.hits == 1 and writer.misses == 1
+    writer.complete(WriterRequest([{"role": "user", "content": "a"}], 6, plan=plan))
+    assert writer.misses == 2
+    assert len(list(tmp_path.rglob("*.json"))) == 2
