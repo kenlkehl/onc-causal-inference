@@ -63,6 +63,7 @@ SHORT_SCHEDULES = {
     ("pilot", "longitudinal_no_pros"): [("V1", P), ("P3_cross", P)],
     ("pilot", "pros_only"): [("P2_pro_only", P)] * 2,
     ("test_iid", "notes_only"): [("V1", P), ("E2", P)],
+    ("test_iid", "longitudinal"): [("V1", P), ("L1", P)],
 }
 FLOAT = re.compile(r"\d\.\d|NaN|Infinity")  # JSON floats (hex hashes contain no dots)
 
@@ -133,7 +134,8 @@ def small_registry():
 
 @pytest.fixture(scope="module")
 def built(small_registry, tmp_path_factory):
-    """A pilot arm (all four generators) and a test_iid arm (notes_only) rendered with the fake writer."""
+    """A pilot arm (all four generators) and a test_iid arm (longitudinal and its derived notes_only) rendered
+    with the fake writer."""
 
     root = tmp_path_factory.mktemp("program_draws")
     pilot = arm_paths("pilot", root / "inputs")
@@ -147,7 +149,11 @@ def built(small_registry, tmp_path_factory):
     sealed_root.mkdir()
     (sealed_root / "SEALED").write_text("sealed\n")
     test = arm_paths("test_iid", root / "inputs", sealed_root)
-    _generate("test_iid", "notes_only", test, registry.entropy_for("test_iid", sealed_root, create=True))
+    test_entropy = registry.entropy_for("test_iid", sealed_root, create=True)
+    _generate("test_iid", "longitudinal", test, test_entropy)
+    index, context, corpus = registry.ARMS["test_iid"].corpora()[0]
+    derive_partial_stream_corpora("test_iid", index, context, corpus, entropy=test_entropy, paths=test,
+                                  n_simulated=1500, derived_generators=("notes_only",))
     finalize_arm(test)
     return root
 
@@ -208,7 +214,7 @@ def test_schema_covers_documented_columns_and_excludes_latents(capsys):
     assert "cll.ighv" in all_documented_names() and "latent_frailty" not in all_documented_names()
 
     data = schema_json()
-    assert data["schema"] == "heldout_bench_program_columns_v1"
+    assert data["schema"] == "heldout_bench_program_columns_v2"
     assert set(data["generators"]) == set(registry.GENERATORS)
     assert {c["name"] for c in data["generators"]["pros_only"]["columns"]} == pros
     assert set(data["context_columns"]) == set(CONTEXTS)
@@ -370,17 +376,19 @@ def test_test_arm_oracles_stay_under_the_sealed_root(arms, tmp_path, capsys):
                             arm="test_iid", prefix="r01t_")
     assert code == 0 and not FLOAT.search(out)
     summary = lines[-1]
-    # Only the core program fits an hnscc notes_only corpus.
-    assert summary["corpora"] == 1 and summary["compatible_pairs"] == 1 and summary["programs_unused"] == 2
-    assert summary["draws_added"] + summary["draws_degenerate"] == 8 and summary["draws_added"] >= 1
+    # The core program fits the hnscc longitudinal corpus and its derived notes_only corpus; the PRO program
+    # fits only the longitudinal one; the cll program fits neither.
+    assert summary["corpora"] == 2 and summary["compatible_pairs"] == 3 and summary["programs_unused"] == 1
+    assert summary["draws_added"] + summary["draws_degenerate"] == 3 * 8 and summary["draws_added"] >= 1
     n_draws, n_cohorts = summary["draws_added"], summary["cohorts_added"]
     inputs = arms / "inputs" / "test_iid"
     assert (inputs / "SEALED").is_file()
     assert not list(inputs.rglob("oracle")) and not list(inputs.rglob("r01t_*.json"))
     assert len(list(inputs.rglob("labels/r01t_*.parquet"))) == n_draws
-    oracle_dir = sealed_root / "heldout_2026-12-09" / "test_iid" / "notes_only" / "hnscc_01" / "oracle"
-    assert len(list(oracle_dir.glob("r01t_*.parquet"))) == n_draws
-    assert len(list(oracle_dir.glob("r01t_*.json"))) == n_draws
+    oracle_dirs = [sealed_root / "heldout_2026-12-09" / "test_iid" / generator / "hnscc_01" / "oracle"
+                   for generator in ("notes_only", "longitudinal")]
+    assert sum(len(list(d.glob("r01t_*.parquet"))) for d in oracle_dirs) == n_draws
+    assert sum(len(list(d.glob("r01t_*.json"))) for d in oracle_dirs) == n_draws
     with pytest.raises(TierViolation):
         HeldoutInputReader(arms / "inputs", ["test_iid"])
     reader = HeldoutInputReader(arms / "inputs", ["test_iid"], allow_sealed=True, include_prefixes=("r01t_",))

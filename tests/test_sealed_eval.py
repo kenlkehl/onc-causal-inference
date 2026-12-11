@@ -90,8 +90,9 @@ def write_export(root: Path, oracle_root: Path, arm: str, *, corpora: int = 3, d
     identified ITE, positivity draws rows outside overlap).
 
     Every corpus has an oracle ``world.parquet`` with ``ses_barrier_score``.
-    With ``derive``, each ``longitudinal`` corpus also gets ``longitudinal_no_pros``
-    and ``pros_only`` corpora over the same patients and query rows (their own
+    Every parent corpus is ``longitudinal``. With ``derive``, even corpora also
+    get a ``notes_only`` corpus and odd ones ``longitudinal_no_pros`` and
+    ``pros_only`` corpora over the same patients and query rows (their own
     draws), and every corpus a ``corpus.json`` (``derived_from`` for the derived
     ones). ``freeze`` is stored in the manifest as the heldout_bench freeze record.
     """
@@ -104,7 +105,7 @@ def write_export(root: Path, oracle_root: Path, arm: str, *, corpora: int = 3, d
         arm_dir.mkdir(parents=True, exist_ok=True)
         (arm_dir / SEALED_MARKER).write_text("sealed\n")
     for c in range(corpora):
-        parent_gen = "notes_only" if c % 2 == 0 else "longitudinal"
+        parent_gen = "longitudinal"
         corpus = f"c{c:02d}"
         n = n_pool + n_query
         ids = [f"p{c}_{i:04d}" for i in range(n)]
@@ -114,8 +115,8 @@ def write_export(root: Path, oracle_root: Path, arm: str, *, corpora: int = 3, d
         query = ids[n_pool:]
         pool = ids[:n_pool]
         generators = [parent_gen]
-        if derive and parent_gen == "longitudinal":
-            generators += ["longitudinal_no_pros", "pros_only"]
+        if derive:
+            generators += ["notes_only"] if c % 2 == 0 else ["longitudinal_no_pros", "pros_only"]
         for gen in generators:
             listing.append({"generator": gen, "corpus": corpus})
             base = f"{gen}/{corpus}"
@@ -350,7 +351,7 @@ def test_secondary_cells_are_scored_and_reported_apart_from_primary(tmp_path, ca
                 "outside_overlap:validation:secondary_positivity"):
         assert groups[key]["good"]["cohorts"] == 6, key
     keys = list(groups)
-    assert keys.index("validation:secondary_mnar") > keys.index("validation/notes_only")
+    assert keys.index("validation:secondary_mnar") > keys.index("validation/longitudinal")
 
 
 def test_frozen_predictions_detect_tampering(tmp_path):
@@ -710,7 +711,7 @@ def test_bundled_baseline_settings_are_interim_and_match_the_tuning_grid():
 # Bootstrap clusters and equity strata
 
 
-def test_three_generators_over_one_world_form_one_cluster(tmp_path, capsys):
+def test_generators_over_one_world_form_one_cluster(tmp_path, capsys):
     export = tmp_path / "export"
     write_export(export, export, "validation", corpora=2, draws=2, derive=True)
     reader = HeldoutInputReader(export, ["validation"])
@@ -718,7 +719,8 @@ def test_three_generators_over_one_world_form_one_cluster(tmp_path, capsys):
     world = {s.generator: s.cluster_key for s in specs if s.corpus == "c01"}
     assert set(world) == {"longitudinal", "longitudinal_no_pros", "pros_only"}
     assert set(world.values()) == {"validation/longitudinal/c01"}
-    assert {s.cluster_key for s in specs if s.corpus == "c00"} == {"validation/notes_only/c00"}
+    notes = {s.generator: s.cluster_key for s in specs if s.corpus == "c00"}
+    assert notes == {"longitudinal": "validation/longitudinal/c00", "notes_only": "validation/longitudinal/c00"}
 
     methods = _methods_file(tmp_path / "methods.json",
                             [("good", 0.1, "model", None, None), ("flat", 0.0, "baseline", None, None)])
@@ -727,12 +729,13 @@ def test_three_generators_over_one_world_form_one_cluster(tmp_path, capsys):
                         "--input-root", str(export), "--out", str(out), "--n-boot", "50"]) == 0
     capsys.readouterr()
     results = json.loads((out / "results.json").read_text())
-    clusters = {r["corpus_id"] for r in results["records"] if r["generator"] != "notes_only"}
-    assert clusters == {"validation/longitudinal/c01"}
+    clusters = {r["corpus_id"] for r in results["records"]}
+    assert clusters == {"validation/longitudinal/c00", "validation/longitudinal/c01"}
     groups = results["summary"]["groups"]
-    # 2 worlds; 1 notes_only draw pair + 3 generators x 2 draws over the longitudinal world.
-    assert groups["validation"]["good"]["clusters"] == 2 and groups["validation"]["good"]["draws"] == 8
-    for generator in ("longitudinal", "longitudinal_no_pros", "pros_only"):
+    # 2 worlds; 2 generators x 2 draws over the first, 3 generators x 2 draws over the second.
+    assert groups["validation"]["good"]["clusters"] == 2 and groups["validation"]["good"]["draws"] == 10
+    assert groups["validation/longitudinal"]["good"]["clusters"] == 2
+    for generator in ("notes_only", "longitudinal_no_pros", "pros_only"):
         assert groups[f"validation/{generator}"]["good"]["clusters"] == 1
     p2 = results["summary"]["primary"]["validation"]["P2:good"]
     assert p2["clusters"] == 2

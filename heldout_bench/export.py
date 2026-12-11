@@ -1,12 +1,15 @@
 """Corpus generation and export (spec sections 7 and 8).
 
-``generate_corpus`` samples a corpus's patients in blocks, renders their notes
-(topping up from the next block when QC drops too many), splits the kept
-patients into query rows and a context pool, fits and samples every draw, and
-writes the input files (patients, question, episodes, context-pool labels, a
-counts-only corpus summary) and the oracle files (truths per draw, mechanism
-metadata, the covariate table). ``finalize_arm`` writes the arm manifest with
-every input file's SHA-256 and size.
+``generate_corpus`` samples a ``longitudinal`` corpus's patients in blocks,
+renders their notes (topping up from the next block when QC drops too many),
+splits the kept patients into query rows and a context pool, fits and samples
+every draw, and writes the input files (patients, question, episodes,
+context-pool labels, a counts-only corpus summary) and the oracle files (truths
+per draw, mechanism metadata, the covariate table, and the ``notes_only`` table
+of the same patients). ``derive_partial_stream_corpora`` then derives the
+``notes_only``, ``longitudinal_no_pros``, and ``pros_only`` corpora from it at
+no LLM cost. ``finalize_arm`` writes the arm manifest with every input file's
+SHA-256 and size.
 
 Test arms keep their oracle, render cache, QC details, and seed entropy under
 the sealed root, and their input directory carries a ``SEALED`` marker.
@@ -44,7 +47,7 @@ from heldout_bench.schema import (
     NOTE_SEPARATOR,
     SEALED_MARKER,
 )
-from heldout_bench.streams import RecordWorld, sample_records, stream_columns
+from heldout_bench.streams import RecordWorld, notes_only_table, sample_records, stream_columns
 from heldout_bench.transport import ChatClient
 
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -58,6 +61,8 @@ BLOCK_STRIDE = 100_000
 MAX_DROP_FRACTION = 0.10
 #: Planned-note buckets for the drop diagnostics (``qc_detail.json`` ``by_planned_notes``).
 NOTE_COUNT_BUCKETS = ((1, 10), (11, 20), (21, 30), (31, 50), (51, 100), (101, None))
+#: The ``notes_only`` table of a ``longitudinal`` corpus's patients (oracle side, read when deriving).
+NOTES_ONLY_WORLD = "notes_only_world.parquet"
 
 
 class ExportError(RuntimeError):
@@ -260,6 +265,35 @@ class CorpusInputs:
     rows: list[dict[str, Any]]
     summary: dict[str, Any]
     qc_detail: dict[str, Any]
+    #: The same patients' ``notes_only`` table (``longitudinal`` corpora).
+    notes_table: pd.DataFrame | None = None
+
+
+def _quantiles(values: list[float]) -> dict[str, float]:
+    if not values:
+        return {}
+    arr = np.asarray(values, dtype=float)
+    return {"median": float(np.median(arr)), "p10": float(np.percentile(arr, 10)),
+            "p90": float(np.percentile(arr, 90)), "p99": float(np.percentile(arr, 99))}
+
+
+def word_summary(per_patient: list[list[tuple[str, int, int]]]) -> dict[str, Any]:
+    """Words per note and per patient, and the writer's share, from kept patients' note words."""
+
+    by_type: dict[str, list[tuple[int, int]]] = {}
+    for notes in per_patient:
+        for note_type, words, narrative in notes:
+            by_type.setdefault(note_type, []).append((words, narrative))
+    types = {}
+    for note_type, rows in sorted(by_type.items()):
+        total = sum(w for w, _ in rows)
+        types[note_type] = {"notes": len(rows), **_quantiles([w for w, _ in rows]),
+                            "llm_share": (sum(n for _, n in rows) / total) if total else 0.0}
+    words = sum(w for notes in per_patient for _, w, _ in notes)
+    narrative = sum(n for notes in per_patient for _, _, n in notes)
+    return {"notes_per_patient": _quantiles([len(notes) for notes in per_patient]),
+            "words_per_patient": _quantiles([sum(w for _, w, _ in notes) for notes in per_patient]),
+            "llm_share": narrative / words if words else 0.0, "by_note_type": types}
 
 
 def patient_id(entropy: int, arm: str, generator: str, corpus: str, block: int, index: int) -> str:
@@ -311,6 +345,8 @@ def render_kept_patients(
     failures: dict[str, int] = {}
     repair_reasons: dict[str, int] = {}
     by_notes: dict[str, dict[str, int]] = {}
+    kept_words: list[list[tuple[str, int, int]]] = []
+    notes_tables = []
     started = time.time()
     for block in range(MAX_BLOCKS):
         if kept_total >= needed:
@@ -346,6 +382,7 @@ def render_kept_patients(
                     raise ExportError(f"{plans[i].patient_id}: planned note days differ from the days the "
                                       "note-cadence features count")
                 keep_index.append(i)
+                kept_words.append(result.words)
                 stats["notes"] += len(result.texts)
                 cols = stream_columns(world, i) if generator == "longitudinal" else None
                 rows.append(patient_row(plans[i], result.texts, cols))
@@ -353,18 +390,25 @@ def render_kept_patients(
                 for fid in result.failure.get("failed", []):
                     key = fid.split(":")[0] + ":" + fid.split(":")[1]
                     failures[key] = failures.get(key, 0) + 1
-                if result.failure.get("forbidden"):
-                    failures["forbidden"] = failures.get("forbidden", 0) + 1
+                for reason in ("forbidden", "structure", "pre_diagnosis"):
+                    if result.failure.get(reason):
+                        failures[reason] = failures.get(reason, 0) + 1
                 if result.failure.get("unlisted"):
                     failures["unlisted_value"] = failures.get("unlisted_value", 0) + 1
-                for variable in result.failure.get("contradicted", []):
-                    failures[f"contradicted:{variable}"] = failures.get(f"contradicted:{variable}", 0) + 1
+                for reason in ("contradicted", "value_free", "undocumented"):
+                    for item in result.failure.get(reason, []):
+                        failures[f"{reason}:{item}"] = failures.get(f"{reason}:{item}", 0) + 1
             for reason, count in result.repair_reasons.items():
                 repair_reasons[reason] = repair_reasons.get(reason, 0) + count
         kept_total += len(keep_index)
         table = world.table.iloc[keep_index].copy()
         table.insert(0, "patient_id", [plans[i].patient_id for i in keep_index])
         tables.append(table)
+        if generator == "longitudinal":
+            notes = notes_only_table(world.table.iloc[keep_index].reset_index(drop=True),
+                                     [world.patients[i] for i in keep_index])
+            notes.insert(0, "patient_id", [plans[i].patient_id for i in keep_index])
+            notes_tables.append(notes)
     if kept_total < needed:
         raise ExportError(f"{arm}/{generator}/{corpus}: only {kept_total} of {needed} patients passed QC")
     summary = {
@@ -373,11 +417,13 @@ def render_kept_patients(
         "patients_dropped": rendered_total - kept_total,
         "drop_rule_met": (rendered_total - kept_total) <= MAX_DROP_FRACTION * rendered_total,
         **stats,
+        "words": word_summary(kept_words),
     }
     detail = {"failures_by_fact": failures, "repairs_by_reason": repair_reasons,
               "by_planned_notes": dict(sorted(by_notes.items(), key=lambda kv: int(kv[0].split("-")[0].rstrip("+")))),
               "wall_seconds": time.time() - started}
-    return CorpusInputs(pd.concat(tables, ignore_index=True), rows, summary, detail)
+    return CorpusInputs(pd.concat(tables, ignore_index=True), rows, summary, detail,
+                        pd.concat(notes_tables, ignore_index=True) if notes_tables else None)
 
 
 def context_cohorts(pool: list[str], sizes: tuple[int, ...], treatment: dict[str, int],
@@ -416,6 +462,9 @@ def generate_corpus(
     n_simulated: int = 200_000,
     progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
+    if generator not in registry.RENDERED_GENERATORS:
+        raise ExportError(f"{generator} corpora are derived from the longitudinal corpus "
+                          "(derive_partial_stream_corpora), not rendered")
     cfg = registry.ARMS[arm]
     done_path = paths.corpus_input(generator, corpus) / "corpus.json"
     if done_path.is_file():
@@ -458,6 +507,12 @@ def generate_corpus(
                                                          "query_ids": query_ids, "draws": draws_meta}))
     world = table.assign(is_query=table["patient_id"].isin(set(query_ids)))
     _atomic_write(out_or / "world.parquet", _parquet_bytes(pa.Table.from_pandas(world, preserve_index=False)))
+    if inputs.notes_table is not None:
+        notes = inputs.notes_table.iloc[chosen].reset_index(drop=True)
+        if notes["patient_id"].tolist() != ids:
+            raise ExportError(f"{generator}/{corpus}: the notes_only table's rows differ from the corpus's")
+        notes = notes.assign(is_query=notes["patient_id"].isin(set(query_ids)))
+        _atomic_write(out_or / NOTES_ONLY_WORLD, _parquet_bytes(pa.Table.from_pandas(notes, preserve_index=False)))
     _atomic_write(paths.corpus_cache(generator, corpus) / "qc_detail.json",
                   _json_bytes({**inputs.qc_detail, **inputs.summary}))
     summary = {"arm": arm, "generator": generator, "corpus": corpus, "context": context_key,
@@ -508,8 +563,13 @@ def derive_partial_stream_corpora(
     n_simulated: int = 200_000,
     derived_generators: tuple[str, ...] = registry.DERIVED_GENERATORS,
 ) -> list[dict[str, Any]]:
-    """Derive zero-extra-LLM-cost partial-stream corpora (``longitudinal_no_pros``, ``pros_only``)
-    from a finished ``longitudinal`` corpus.
+    """Derive zero-extra-LLM-cost corpora (``notes_only``, ``longitudinal_no_pros``, ``pros_only``) from a
+    finished ``longitudinal`` corpus.
+
+    ``notes_only`` keeps the same patients' notes and drops every structured
+    stream; its covariate table is the ``notes_only`` table the longitudinal
+    corpus wrote (what the notes state), and it gets its own draws and
+    supplement draws.
     """
     parent_in = paths.corpus_input("longitudinal", corpus)
     parent_or = paths.corpus_oracle("longitudinal", corpus)
@@ -539,7 +599,15 @@ def derive_partial_stream_corpora(
 
         out_in = paths.corpus_input(der_gen, corpus)
         out_or = paths.corpus_oracle(der_gen, corpus)
-        if der_gen == "longitudinal_no_pros":
+        der_world, der_table = world_df, table
+        if der_gen == "notes_only":
+            der_world = pd.read_parquet(parent_or / NOTES_ONLY_WORLD)
+            der_query = set(der_world.loc[der_world["is_query"], "patient_id"])
+            if der_world["patient_id"].tolist() != ids or der_query != query_set:
+                raise ExportError(f"longitudinal/{corpus}: {NOTES_ONLY_WORLD} does not match world.parquet")
+            der_table = der_world.drop(columns=["is_query"]).reset_index(drop=True)
+            der_rows = [{**r, "labs": [], "encounters": [], "vitals": [], "pros": []} for r in parent_rows]
+        elif der_gen == "longitudinal_no_pros":
             der_rows = [{**r, "pros": []} for r in parent_rows]
         elif der_gen == "pros_only":
             der_rows = [
@@ -564,7 +632,7 @@ def derive_partial_stream_corpora(
         draws_meta = [
             _write_draw(
                 arm, der_gen, corpus_index, corpus, k, mechanism, cell, regime,
-                table=table, context=context, ids=ids, pool_ids=pool_ids,
+                table=der_table, context=context, ids=ids, pool_ids=pool_ids,
                 entropy=entropy, paths=paths, n_simulated=n_simulated,
             )
             for k, ((mechanism, cell), regime) in enumerate(zip(schedule, regimes))
@@ -578,7 +646,7 @@ def derive_partial_stream_corpora(
             out_in / "episodes.json",
             _json_bytes({"generator": der_gen, "corpus": corpus, "query_ids": query_ids, "draws": draws_meta}),
         )
-        _atomic_write(out_or / "world.parquet", _parquet_bytes(pa.Table.from_pandas(world_df, preserve_index=False)))
+        _atomic_write(out_or / "world.parquet", _parquet_bytes(pa.Table.from_pandas(der_world, preserve_index=False)))
         summary = {
             "arm": arm,
             "generator": der_gen,
@@ -605,9 +673,11 @@ def derive_partial_stream_corpora(
             "checked_facts": 0,
             "first_attempt_failed": 0,
             "notes": 0 if der_gen == "pros_only" else parent_summary.get("notes", 0),
+            **({} if der_gen == "pros_only" else {"words": parent_summary.get("words", {})}),
         }
         _atomic_write(done_path, _json_bytes(summary))
-        summaries.append(summary)
+        summaries.append(add_supplement_draws(arm, der_gen, corpus_index, context_key, corpus, entropy=entropy,
+                                              paths=paths, n_simulated=n_simulated))
     return summaries
 
 

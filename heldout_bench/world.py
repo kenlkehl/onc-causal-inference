@@ -10,7 +10,7 @@ rounded to their written precision when sampled. The dated record (encounters,
 labs, vitals, PROs, and one note per note-bearing encounter) is simulated in
 ``streams.py``, which replaces the lab, ECOG, and weight columns with what the
 record documents and computes the note-cadence features
-(``note_count_180``, ``note_burst_14d``) from the delivered notes. Derived
+(``NOTE_CADENCE_COLUMNS``) from the delivered notes. Derived
 quantities (creatinine clearance, frailty index, SES barrier count, Calvert
 term, bands) exist only in the table, never in text.
 """
@@ -172,6 +172,18 @@ SES_BINARY: tuple[BinaryItem, ...] = (
 DEFICIT_COLUMNS = tuple(d.name for d in DEFICITS) + ("polypharmacy",)
 SES_COLUMNS = ("insurance_tier", *(s.name for s in SES_BINARY))
 MNAR_VARIABLES = ("pack_years", "alcohol_per_week", "weight_loss_pct")
+#: Note-cadence columns every record with notes documents (``streams.note_cadence`` and
+#: ``streams.contact_features``); missing in a trait table until the record is simulated.
+NOTE_CADENCE_COLUMNS = (
+    "note_count_180",
+    "note_burst_14d",
+    "phone_contact_count_180",
+    "triage_call_count_90",
+    "portal_message_count_180",
+    "nursing_contact_count_180",
+    "social_work_note_count_180",
+    "days_since_triage_call",
+)
 
 
 @dataclass
@@ -284,7 +296,7 @@ def sample_traits(context: ContextSpec, n: int, rng: np.random.Generator) -> Wor
     Latest lab and ECOG values are sampled directly here and anchor the daily
     latent paths at index; the record simulation (``streams.py``) replaces them
     with what each record documents and fills in the note-cadence columns,
-    which stay missing here.
+    which stay missing here (``NOTE_CADENCE_COLUMNS``).
     """
 
     cov = np.array([
@@ -375,8 +387,8 @@ def sample_traits(context: ContextSpec, n: int, rng: np.random.Generator) -> Wor
     for lab in LABS:
         table[lab] = latest[lab]
     table["ecog"] = ecog_latest
-    table["note_count_180"] = np.full(n, np.nan)
-    table["note_burst_14d"] = np.full(n, np.nan)
+    for name in NOTE_CADENCE_COLUMNS:
+        table[name] = np.full(n, np.nan)
 
     # Partially documented (MNAR) variables, gently coupled to SES access barriers.
     smoker = rng.random(n) < 0.65
@@ -467,8 +479,7 @@ def documented_view(frame: pd.DataFrame, context: ContextSpec) -> pd.DataFrame:
     if "insurance_tier" in frame.columns:
         cols["insurance_tier"] = ordinal_code(frame, context, "insurance_tier")
     for name in (
-        "note_count_180",
-        "note_burst_14d",
+        *NOTE_CADENCE_COLUMNS,
         "crcl_slope_180",
         "ed_visits_90",
         "pro_fatigue",

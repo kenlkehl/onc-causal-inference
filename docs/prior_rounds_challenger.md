@@ -109,14 +109,14 @@ Rules:
 
 ## Record types (generators)
 
-* `notes_only`: Dated clinical notes only, one per note-bearing encounter over the year before index: primary care notes before the oncology consultation, the consultation and oncology progress notes, nursing intake and social work notes, emergency notes, admission histories and physicals, daily inpatient progress notes, discharge summaries, and the pathology and imaging reports that precede the consultation. No structured streams.
+* `notes_only`: Dated clinical notes only, one per note-bearing encounter over the year before index (about 35 per patient at the median): primary care notes before the oncology consultation, the consultation and oncology progress notes, nursing and social work notes, telephone encounters and patient portal messages, emergency notes, admission histories and physicals, daily inpatient progress notes, discharge summaries, and pathology and imaging reports. Notes are composed like electronic health record notes: written narrative, sections copied forward from earlier notes, and imported laboratory tables, vital signs, and medication lists. The same patients and notes as the matching longitudinal corpus, without the structured streams.
 * `longitudinal`: Dated clinical notes plus four structured streams over the year before index: labs (CBC with differential, BMP, CMP, LDH panels), encounters (outpatient, emergency, inpatient with ICD-10-CM and CPT codes), vital signs, and PRO-CTCAE patient-reported symptom forms. Every number a note states equals the stream value that day.
 * `longitudinal_no_pros`: The same patients and records as the matching longitudinal corpus with the PRO-CTCAE stream removed.
 * `pros_only`: The same patients as the matching longitudinal corpus with only the PRO-CTCAE stream kept (no notes, labs, encounters, or vitals). Patients who completed no forms have an empty record.
 
 Days are relative to the index date (day 0, the treatment decision); every record ends by day -1.
-The `longitudinal_no_pros` and `pros_only` corpora reuse the patients of the `longitudinal` corpus
-of the same name.
+The `notes_only`, `longitudinal_no_pros`, and `pros_only` corpora reuse the patients of the
+`longitudinal` corpus of the same name.
 
 ## Contexts
 
@@ -232,8 +232,14 @@ query patients. Each program adds a few independent draws per corpus.
 
 | column | type | heavy_tailed | generators | description |
 |---|---|---|---|---|
-| `note_count_180` | count | yes | notes_only, longitudinal, longitudinal_no_pros | Number of dated notes of every type (clinic, emergency, inpatient, nursing, social work, pathology, and imaging) on days -180 to -1. |
+| `note_count_180` | count | yes | notes_only, longitudinal, longitudinal_no_pros | Number of dated notes of every type (clinic, emergency, inpatient, nursing, social work, telephone, portal, pathology, and imaging) on days -180 to -1. |
 | `note_burst_14d` | count | yes | notes_only, longitudinal, longitudinal_no_pros | Largest number of dated notes falling within any 15-day window [d, d + 14] before index. |
+| `phone_contact_count_180` | count | yes | notes_only, longitudinal, longitudinal_no_pros | Telephone encounters and patient portal messages on days -180 to -1. |
+| `triage_call_count_90` | count | yes | notes_only, longitudinal, longitudinal_no_pros | Symptom-triage telephone calls (the patient calling about a symptom) on days -90 to -1. |
+| `portal_message_count_180` | count | yes | notes_only, longitudinal, longitudinal_no_pros | Patient portal messages on days -180 to -1. |
+| `nursing_contact_count_180` | count | yes | notes_only, longitudinal, longitudinal_no_pros | Oncology nursing notes (intake, distress screening, nurse visits) on days -180 to -1. |
+| `social_work_note_count_180` | count | yes | notes_only, longitudinal, longitudinal_no_pros | Social work notes (psychosocial assessment, barrier follow-up, resource referral) on days -180 to -1. |
+| `days_since_triage_call` | count | yes | notes_only, longitudinal, longitudinal_no_pros | Days from the most recent symptom-triage telephone call on days -180 to -1 to index; 180 when there is none. |
 
 ### Longitudinal summaries
 

@@ -1,13 +1,17 @@
-"""Single-stage note rendering with QC-driven repair (spec section 5).
+"""Single-stage note rendering with QC-driven repair (spec section 5; ``record_realism_v1``).
 
-Each note is requested once; a note failing QC gets up to ``max_repairs``
-repair requests that list its problems. When the repairs are exhausted, the
-note is requested afresh (with a new seed) up to ``max_restarts`` more times,
-each with its own repairs. A patient with a note that still fails is dropped
-(before any treatment or outcome exists), and rendering of that patient stops.
-Request seeds derive from the patient's render seed, the note index, and the
-attempt, so cached reruns are byte-identical. Nothing here depends on which
-model writes the notes.
+Each note's narrative sections are requested once; output failing QC gets up
+to ``max_repairs`` repair requests that list its problems. When the repairs are
+exhausted, the note is requested afresh (with a new seed) up to
+``max_restarts`` more times, each with its own repairs. A patient with a note
+that still fails is dropped (before any treatment or outcome exists), and
+rendering of that patient stops. Request seeds derive from the patient's render
+seed, the note index, and the attempt, so cached reruns are byte-identical.
+
+A note that passes is assembled in its planned section order: the writer's
+narrative sections, the imported sections' planned text, and copied sections
+verbatim from the earlier note they copy, each under a header line in the
+patient's header style. Nothing here depends on which model writes the notes.
 """
 
 from __future__ import annotations
@@ -18,8 +22,17 @@ import hashlib
 from typing import Callable
 
 from heldout_bench.prompts import note_messages, repair_messages
-from heldout_bench.qc import NoteQC, PatientQC, check_note, contradiction_checks, forbidden_patterns, ordering_ok
-from heldout_bench.scaffold import LAB_LABELS, NotePlan
+from heldout_bench.qc import (
+    NoteQC,
+    PatientQC,
+    cancer_patterns,
+    check_note,
+    contradiction_checks,
+    forbidden_patterns,
+    ordering_ok,
+    parse_sections,
+)
+from heldout_bench.scaffold import LAB_LABELS, NoteSpec, NotePlan
 from heldout_bench.transport import ChatClient
 
 
@@ -27,7 +40,7 @@ from heldout_bench.transport import ChatClient
 class RenderSettings:
     temperature: float = 0.8
     top_p: float = 0.95
-    max_tokens: int = 2048
+    max_tokens: int = 3072
     max_repairs: int = 3
     max_restarts: int = 2
     workers: int = 32
@@ -50,6 +63,8 @@ class RenderedPatient:
     failed_note: int | None = None
     failure: dict[str, list[str]] = field(default_factory=dict)
     repair_reasons: dict[str, int] = field(default_factory=dict)
+    #: Per assembled note: note type, words of its sections, and words of its narrative sections.
+    words: list[tuple[str, int, int]] = field(default_factory=list)
 
     @property
     def kept(self) -> bool:
@@ -61,14 +76,24 @@ def request_seed(render_seed: int, note_index: int, attempt: int) -> int:
     return int.from_bytes(digest[:4], "little") & 0x7FFFFFFF
 
 
+UNDOCUMENTED_PROBLEMS = {
+    "pack_years": "The record does not document smoking history: remove every mention of smoking or tobacco",
+    "alcohol_per_week": "The record does not document alcohol use: remove every mention of alcohol or drinking",
+}
+
+
 def problems_for(plan: NotePlan, note_index: int, qc: NoteQC) -> list[str]:
     note = plan.notes[note_index]
     texts = {f.fact_id: f.text for f in note.facts}
-    out = [f"Missing or not exact: {texts[fid]}" for fid in qc.failed]
+    out = list(qc.structure)
+    out += [f"Missing or not exact: {texts[fid]}" for fid in qc.failed]
     labels = {"ecog": "ECOG performance status", "weight_kg": "body weight"}
     for variable in qc.unlisted:
+        if variable == "vital_signs":
+            out.append("Remove every vital-sign value; vital signs are recorded separately")
+            continue
         label = LAB_LABELS.get(variable) or labels.get(variable) or variable.replace("_", " ")
-        out.append(f"Remove every {label} value; this note must not report it")
+        out.append(f"Remove every {label} value; the sections you write must not report it")
     findings = {f.variable: (f.kind, f.text) for n in plan.notes for f in n.facts if f.kind in ("causal", "negation")}
     for variable in qc.contradicted:
         kind, text = findings.get(variable, ("causal", variable.replace("_", " ")))
@@ -79,8 +104,36 @@ def problems_for(plan: NotePlan, note_index: int, qc: NoteQC) -> list[str]:
             out.append(f"The patient has this finding: {text}. Remove every statement that denies or "
                        "contradicts it")
     if qc.forbidden:
-        out.append("Remove every mention of: " + ", ".join(sorted(set(h.lower() for h in qc.forbidden))))
+        out.append("Remove every mention of: " + ", ".join(sorted({h.lower() for h in qc.forbidden})))
+    for name in qc.value_free:
+        out.append(f"[[{name}]] is a history section: remove every laboratory value, performance status, body "
+                   "weight, and vital sign from it")
+    if qc.pre_diagnosis:
+        out.append("This note was written before the cancer diagnosis: remove every mention of: "
+                   + ", ".join(sorted({h.lower() for h in qc.pre_diagnosis})))
+    out += [UNDOCUMENTED_PROBLEMS[v] for v in qc.undocumented]
     return out
+
+
+def format_header(name: str, style: str) -> str:
+    return f"{name.upper()}:" if style == "upper" else f"{name}:"
+
+
+def assemble_note(plan: NotePlan, note: NoteSpec, narrative: dict[str, str],
+                  rendered: dict[int, dict[str, str]]) -> tuple[str, dict[str, str]]:
+    """The note's full text and each section's text (``rendered``: earlier notes' section texts)."""
+
+    parts: dict[str, str] = {}
+    for section in note.sections:
+        if section.source == "narrative":
+            text = narrative[section.name]
+        elif section.source == "imported":
+            text = section.text
+        else:
+            text = rendered[section.copy_from][section.copy_section or section.name]
+        parts[section.name] = text.strip()
+    body = "\n\n".join(f"{format_header(name, plan.header_style)}\n{text}" for name, text in parts.items())
+    return f"{note.header}\n{body}", parts
 
 
 def note_text(header: str, body: str) -> str:
@@ -91,53 +144,70 @@ def render_patient(plan: NotePlan, client: ChatClient, context_key: str, render_
                    settings: RenderSettings = RenderSettings()) -> RenderedPatient:
     patterns = forbidden_patterns(context_key)
     opposite = contradiction_checks(plan)
+    cancer = cancer_patterns(context_key)
     texts: list[str] = []
     note_qcs: list[NoteQC] = []
+    narratives: dict[int, dict[str, str]] = {}
+    rendered: dict[int, dict[str, str]] = {}
     result = RenderedPatient(plan.patient_id, None, PatientQC([], ordering_ok(plan)))
     sampling = dict(temperature=settings.temperature, top_p=settings.top_p, max_tokens=settings.max_tokens)
     per_restart = settings.max_repairs + 1
     for note in plan.notes:
+        expected = [s.name for s in note.narrative_sections()]
+
+        def run(body: str) -> tuple[dict[str, str], NoteQC]:
+            sections, structure = parse_sections(body, expected)
+            return sections, check_note(note, sections, patterns, opposite, structure=structure, cancer=cancer,
+                                        undocumented=plan.undocumented)
+
         first = True
         for restart in range(settings.max_restarts + 1):
             if restart:
                 result.restarts += 1
             base = restart * per_restart
-            completion = client.complete(note_messages(plan, note),
+            completion = client.complete(note_messages(plan, note, narratives),
                                          seed=request_seed(render_seed, note.index, base), **sampling)
             body = completion.text
             _account(result, completion)
-            qc = check_note(note, body, patterns, opposite)
+            sections, qc = run(body)
             if first:
-                result.checked_facts += sum(f.check is not None for f in note.facts)
+                result.checked_facts += sum(f.check is not None and f.placement == "narrative" for f in note.facts)
                 result.first_attempt_failed += len(qc.failed)
                 first = False
             attempt = 0
             while not qc.passed and attempt < settings.max_repairs:
                 attempt += 1
                 result.repairs += 1
-                for reason in ("failed", "forbidden", "unlisted", "contradicted"):
+                for reason in NoteQC.REASONS:
                     for item in getattr(qc, reason):
-                        key = f"{reason}:{item.lower() if reason == 'forbidden' else item}"
+                        key = ("structure" if reason == "structure" else
+                               f"{reason}:{item.lower() if reason in ('forbidden', 'pre_diagnosis') else item}")
                         result.repair_reasons[key] = result.repair_reasons.get(key, 0) + 1
-                messages = repair_messages(plan, note, body, problems_for(plan, note.index, qc))
+                messages = repair_messages(plan, note, narratives, body, problems_for(plan, note.index, qc))
                 completion = client.complete(messages, seed=request_seed(render_seed, note.index, base + attempt),
                                              **sampling)
                 body = completion.text
                 _account(result, completion)
-                qc = check_note(note, body, patterns, opposite)
+                sections, qc = run(body)
             if qc.passed:
                 break
         note_qcs.append(qc)
         if not qc.passed:
             result.qc = PatientQC(note_qcs, result.qc.ordering)
             result.failed_note = note.index
-            result.failure = {"failed": qc.failed, "forbidden": qc.forbidden, "unlisted": qc.unlisted,
-                              "contradicted": qc.contradicted}
+            result.failure = {reason: list(getattr(qc, reason)) for reason in NoteQC.REASONS}
             return result
-        texts.append(note_text(note.header, body))
+        narratives[note.index] = {name: sections[name] for name in expected}
+        text, parts = assemble_note(plan, note, narratives[note.index], rendered)
+        rendered[note.index] = parts
+        texts.append(text)
+        result.words.append((note.note_type, sum(len(t.split()) for t in parts.values()),
+                             sum(len(narratives[note.index][n].split()) for n in expected)))
     result.qc = PatientQC(note_qcs, result.qc.ordering)
     if result.qc.passed:
         result.texts = texts
+    else:
+        result.words = []
     return result
 
 

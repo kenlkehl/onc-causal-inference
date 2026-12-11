@@ -1,12 +1,15 @@
-"""Event-driven patient records (spec section 3, 2026-12-10).
+"""Event-driven patient records (spec section 3; realism targets ``record_realism_v1``).
 
-Both rendered generators share one simulation. Static traits come from
-``world.sample_traits``. Over days -365 to 0 a daily latent state evolves:
-Gompertz tumor burden with an optional change point, LDH as a healthy baseline
-plus a tumor-driven excess that grows with burden and steps up at the change
-point (so earlier values never fall below the baseline), creatinine drift with acute kidney injury episodes, marrow (hemoglobin,
-platelets, neutrophils), cachexia (weight, albumin), performance status, and
-Ornstein-Uhlenbeck inflammation.
+One simulation gives every corpus its records: the ``longitudinal`` corpora
+deliver the notes and the four structured streams, and the ``notes_only``
+corpora deliver the same patients' notes alone (``notes_only_table``). Static
+traits come from ``world.sample_traits``. Over days -365 to 0 a daily latent
+state evolves: Gompertz tumor burden with an optional change point, LDH as a
+healthy baseline plus a tumor-driven excess that grows with burden and steps up
+at the change point (so earlier values never fall below the baseline),
+creatinine drift with acute kidney injury episodes, marrow (hemoglobin,
+platelets, neutrophils), cachexia (weight, albumin), performance status, a
+fatigue path, and Ornstein-Uhlenbeck inflammation.
 
 Each record is a timeline of encounters, and every note-bearing encounter gets
 one note (``NoteEvent``):
@@ -18,7 +21,20 @@ one note (``NoteEvent``):
   visits are oncology clinic visits. Primary care orders a blood count or a
   metabolic panel now and then and never an LDH. About one in six visits other
   than the consultation and the final visit is a lab-and-nurse visit with labs
-  and vital signs but no provider note.
+  and vital signs but no provider note; after the consultation, some of them
+  carry a nursing symptom-visit note.
+* Telephone and portal encounters (``telephone`` and ``portal`` notes) follow
+  a daily rate of 0.3 per 30 days before the diagnosis and 3.5 per 30 days
+  after it, scaled by burden, frailty, the SES barrier count, and MCAR noise,
+  never on an outpatient visit day or inside a hospital stay. Each has a typed
+  reason: symptom triage (the symptom drawn from that day's fatigue, burden,
+  inflammation, and cardiopulmonary state), a refill request, scheduling (more
+  often with a transport barrier), financial or insurance questions (more often
+  with financial distress or Medicaid/uninsured coverage), or a patient-written
+  portal message (less often with more SES barriers and at older ages). Result
+  notification calls follow outpatient lab days and interval imaging. A triage
+  call raises the odds of an emergency visit on the next day, and that visit's
+  complaint more often matches the call's symptom.
 * Emergency visits follow a self-exciting process. Each presenting complaint is
   drawn from that day's latent state and labs (acute kidney injury only with a
   creatinine at least 1.5 times the patient's baseline, neutropenia only with an
@@ -31,13 +47,14 @@ one note (``NoteEvent``):
   day, an inpatient progress note on each later hospital day, and a discharge
   summary on the discharge day. Admissions never span the consultation or the
   final visit, and outpatient and emergency visits never fall inside a stay.
-* A nursing intake note accompanies the consultation in 60% of records, and a
-  social-work assessment (more likely with more SES barriers) one later
-  oncology visit.
+* Nursing: an intake note with the consultation, a distress screen at the first
+  oncology follow-up (half of records), and symptom-visit notes at later
+  lab-and-nurse visits (at most five nursing notes). Social work: a
+  psychosocial assessment (more likely with more SES barriers or limited
+  support) and up to three barrier follow-ups or resource referrals after it.
 * The pathology and imaging reports that establish the diagnosis precede the
-  consultation; notes dated before the diagnosis do not mention the cancer.
-* There are no telephone or portal notes: a real record's would be filtered out
-  before a model reads it.
+  consultation, and up to three interval imaging reports follow it; notes dated
+  before the diagnosis do not mention the cancer.
 
 Notes on lab days state that day's core lab results, oncology clinic notes
 state that day's ECOG performance status, and the final oncology note states
@@ -46,9 +63,10 @@ streams (labs, encounters, vitals, PRO-CTCAE forms with informative and MCAR
 completion and dropout, including 0-PRO patients); the ``notes_only`` corpora
 deliver the notes alone, and their documented lab, ECOG, and weight columns are
 the values the notes state. Note cadence (``note_count_180``,
-``note_burst_14d``) and ``cross_modal_burst_7d`` count every delivered note.
-Every mechanism input is a function of what the record documents, so primary
-cells stay causally identified.
+``note_burst_14d``), the contact columns (``CONTACT_FEATURES``), and
+``cross_modal_burst_7d`` count delivered notes. Every mechanism input is a
+function of what the record documents, so primary cells stay causally
+identified.
 """
 
 from __future__ import annotations
@@ -101,7 +119,38 @@ PRIMARY_CARE_REASONS = ("routine follow-up visit", "annual wellness examination"
                         "visit for a skin rash", "visit for knee pain")
 #: Probability that a visit other than the consultation and the final visit is a lab-and-nurse visit.
 LAB_ONLY_PROB = 0.17
-NURSING_INTAKE_PROB = 0.6
+#: Nursing: a distress screen at the first oncology follow-up, a symptom-visit note at a later lab-and-nurse
+#: visit, and the most nursing notes a record has.
+NURSING_DISTRESS_PROB = 0.5
+NURSING_SYMPTOM_VISIT_PROB = 0.6
+MAX_NURSING_NOTES = 5
+#: Social work: assessment ``expit(a + b ses_barrier_score + c limited_support)``; follow-ups
+#: ``min(MAX_SW_FOLLOWUPS, Poisson(d + e ses_barrier_score))`` after it.
+SW_ASSESSMENT = (-0.6, 0.7, 0.4)
+SW_FOLLOWUPS = (0.25, 0.45)
+MAX_SW_FOLLOWUPS = 3
+#: Telephone and portal encounters per day before and after the diagnosis day (times the patient multiplier,
+#: ``exp(0.25 B + 0.20 F + 0.10 ses + N(0, 0.35))`` clipped to ``PHONE_MULT_CLIP``).
+PHONE_RATE_PRE = 0.3 / 30
+PHONE_RATE_POST = 3.5 / 30
+PHONE_MULT_CLIP = (0.55, 1.75)
+#: Telephone reasons (``NoteEvent.reason`` of a ``telephone`` note); a ``portal`` note is a patient message.
+PHONE_REASONS = ("triage", "refill", "result", "scheduling", "financial")
+TRIAGE_SYMPTOMS = ("fatigue", "pain", "nausea", "fever", "shortness of breath")
+#: Topics of portal messages that are not about a symptom.
+PORTAL_TOPICS = ("appointment question", "test results question", "medication question", "general update")
+#: Emergency complaint favored on the day after a triage call about each symptom, and the added weight.
+TRIAGE_ED_COMPLAINT = {"fatigue": "fatigue", "pain": "abdominal pain", "nausea": "nausea and vomiting",
+                       "fever": "fever", "shortness of breath": "shortness of breath"}
+TRIAGE_COMPLAINT_WEIGHT = 4.0
+#: Added daily emergency-visit probability on the day after a triage call.
+TRIAGE_ED_BUMP = 0.06
+#: Result notification calls: probability after an outpatient lab day (before and after the consultation) and
+#: after an interval imaging report; the call follows 1-3 days later.
+RESULT_CALL_PROBS = (0.10, 0.22, 0.70)
+#: Interval imaging reports after the consultation: ``min(3, Poisson(0.8 exp(0.3 B)))``.
+INTERVAL_IMAGING_MEAN = 0.8
+MAX_INTERVAL_IMAGING = 3
 #: Primary care visits: probability of a blood count, of a metabolic panel, and (without one) of a basic panel.
 PRIMARY_CARE_LAB_PROBS = (0.45, 0.35, 0.30)
 #: Healthy LDH baseline (U/L): log-normal median and log standard deviation.
@@ -123,9 +172,11 @@ VITALS_RESOLUTION_DAYS = 1.5
 #: Note types that state the day's core labs when labs were drawn, and the oncology clinic note types.
 LAB_NOTE_TYPES = ("primary_care", "consult", "progress", "ed", "admission", "inpatient_progress", "discharge")
 ONCOLOGY_NOTE_TYPES = ("consult", "progress")
+PHONE_NOTE_TYPES = ("telephone", "portal")
 #: Order of notes written on the same day.
-SAME_DAY_ORDER = {"pathology": 0, "imaging": 1, "ed": 2, "admission": 3, "primary_care": 4, "consult": 4,
-                  "progress": 4, "inpatient_progress": 4, "nursing": 5, "social_work": 6, "discharge": 7}
+SAME_DAY_ORDER = {"pathology": 0, "imaging": 1, "interval_imaging": 1, "ed": 2, "admission": 3,
+                  "primary_care": 4, "consult": 4, "progress": 4, "inpatient_progress": 4, "nursing": 5,
+                  "social_work": 6, "discharge": 7, "telephone": 8, "portal": 9}
 LONGITUDINAL_FEATURES = ("crcl_slope_180", "ed_visits_90", "pro_fatigue", "weight_change_180",
                          "ldh_jump_60", "platelet_nadir_180", "anc_cv_180", "days_since_discharge")
 PRESENCE_FEATURES = (
@@ -137,6 +188,15 @@ PRESENCE_FEATURES = (
     "cross_modal_burst_7d",
     "note_burst_14d",
     "note_count_180",
+)
+#: Telephone, portal, nursing, and social-work cadence (documented in every generator with notes).
+CONTACT_FEATURES = (
+    "phone_contact_count_180",
+    "triage_call_count_90",
+    "portal_message_count_180",
+    "nursing_contact_count_180",
+    "social_work_note_count_180",
+    "days_since_triage_call",
 )
 PRO_ONLY_FEATURES = (
     "pro_fatigue",
@@ -158,7 +218,15 @@ class NoteEvent:
 
     day: int
     note_type: str
+    #: ED and hospital notes: the presenting complaint; telephone: a ``PHONE_REASONS`` entry; portal:
+    #: ``"portal message"``; nursing: intake, distress screen, or symptom visit; social work: psychosocial
+    #: assessment, barrier follow-up, or resource referral.
     reason: str = ""
+    #: Triage or nursing symptom-visit symptom, portal topic, result type (``labs`` or ``imaging``), or
+    #: scheduling or financial topic.
+    detail: str = ""
+    #: Day of the encounter a result notification reports.
+    ref_day: int | None = None
     #: States that day's core lab results.
     labs: bool = False
     #: States that day's ECOG performance status (oncology clinic notes).
@@ -364,6 +432,12 @@ class _Patient:
         self.copd = float(bool(row["copd"]))
         self.heart_failure = float(bool(row["heart_failure"]))
         self.weight_loss_pct = float(row["weight_loss_pct"])
+        self.age = float(row["age"])
+        self.medication_count = int(row["medication_count"])
+        self.transport = float(bool(row["transport_barrier"]))
+        self.financial = float(bool(row["financial_distress"]))
+        self.medicaid = float(row["insurance_tier"] == "medicaid_uninsured")
+        self.limited_support = float(bool(row["limited_support"]))
         self.comorbidity_codes = [code for name, code in COMORBIDITY_ICD.items() if bool(row[name])]
         self.creatinine_baseline = float(np.median(self.paths["creatinine"]))
 
@@ -462,11 +536,13 @@ def _pro_form(p: _Patient, day: int, rng: np.random.Generator) -> dict[str, Any]
             "responses": responses}
 
 
-def _ed_reason(p: _Patient, day: int, values: dict[str, float], rng: np.random.Generator) -> tuple[str, str]:
+def _ed_reason(p: _Patient, day: int, values: dict[str, float], rng: np.random.Generator,
+               triage: str | None = None) -> tuple[str, str]:
     """A presenting complaint drawn from that day's latent state and labs (``ED_REASONS`` order).
 
     Acute kidney injury needs a creatinine at least 1.5 times the patient's baseline and neutropenia an
-    absolute neutrophil count below 1.0; the vital signs then follow the complaint.
+    absolute neutrophil count below 1.0; the vital signs then follow the complaint. After a triage call the
+    day before, the complaint matching its symptom gets ``TRIAGE_COMPLAINT_WEIGHT`` more weight.
     """
 
     inflamed = p.value("inflammation", day) > 1.0
@@ -482,7 +558,73 @@ def _ed_reason(p: _Patient, day: int, values: dict[str, float], rng: np.random.G
         3.0 * neutropenic,
         1.0,
     ])
+    if triage is not None:
+        complaint = TRIAGE_ED_COMPLAINT[triage]
+        weights[[text for _, text in ED_REASONS].index(complaint)] += TRIAGE_COMPLAINT_WEIGHT
     return ED_REASONS[int(rng.choice(len(ED_REASONS), p=weights / weights.sum()))]
+
+
+def _symptom_weights(p: _Patient, day: int) -> np.ndarray:
+    """Triage symptom weights (``TRIAGE_SYMPTOMS`` order) from that day's latent state."""
+
+    burden = p.value("burden", day)
+    return np.array([
+        0.6 * max(p.value("fatigue", day) - 1.0, 0.0),
+        1.2 * burden,
+        0.5 * burden + 0.1,
+        1.5 * float(p.value("inflammation", day) > 1.0) + 0.05,
+        0.5 * p.copd + 0.4 * p.heart_failure + 0.6 * burden,
+    ])
+
+
+def _phone_events(p: _Patient, diagnosis_day: int, excluded: set[int],
+                  rng: np.random.Generator) -> list[NoteEvent]:
+    """Telephone and portal encounters other than result calls (never on an ``excluded`` day)."""
+
+    lo, hi = PHONE_MULT_CLIP
+    mult = float(np.clip(np.exp(0.25 * p.B + 0.20 * p.F + 0.10 * p.ses + rng.normal(0.0, 0.35)), lo, hi))
+    rate = np.where(DAYS < diagnosis_day, PHONE_RATE_PRE, PHONE_RATE_POST) * mult
+    hits = rng.random(DAYS.size) < rate
+    portal = 1.3 * math.exp(-0.35 * p.ses - 0.03 * (p.age - 65.0))
+    out = []
+    for day in (int(d) for d in DAYS[hits]):
+        if day > -1 or day in excluded:
+            continue
+        symptoms = _symptom_weights(p, day)
+        after = day >= diagnosis_day
+        weights = np.array([
+            0.5 + 0.8 * float(symptoms.sum()),                                      # triage
+            0.9 * float(p.medication_count > 0),                                     # refill
+            0.7 + 1.5 * p.transport,                                                 # scheduling
+            (0.15 + 1.2 * p.financial + 0.6 * p.medicaid) * (1.0 if after else 0.4),  # financial
+            portal,                                                                  # portal message
+        ])
+        kind = ("triage", "refill", "scheduling", "financial", "portal")[
+            int(rng.choice(5, p=weights / weights.sum()))]
+        if kind == "portal":
+            # A symptom from that day's latent state, or an everyday question.
+            share = float(symptoms.sum())
+            if rng.random() < share / (share + 1.5):
+                topic = TRIAGE_SYMPTOMS[int(rng.choice(len(TRIAGE_SYMPTOMS), p=symptoms / share))]
+            else:
+                topic = str(rng.choice(PORTAL_TOPICS))
+            out.append(NoteEvent(day, "portal", reason="portal message", detail=topic))
+            continue
+        detail = ""
+        if kind == "triage":
+            detail = TRIAGE_SYMPTOMS[int(rng.choice(len(TRIAGE_SYMPTOMS), p=symptoms / symptoms.sum()))]
+        elif kind == "scheduling":
+            detail = ("transportation" if p.transport and rng.random() < 0.6
+                      else str(rng.choice(["reschedule", "confirmation", "missed visit"])))
+        elif kind == "financial":
+            detail = ("copay" if p.financial and rng.random() < 0.6
+                      else str(rng.choice(["prior authorization", "coverage question"])))
+        out.append(NoteEvent(day, "telephone", reason=kind, detail=detail))
+    return out
+
+
+def _free_days(lo: int, hi: int, taken: set[int]) -> list[int]:
+    return [d for d in range(lo, hi + 1) if d not in taken]
 
 
 def _patient_record(p: _Patient, context: ContextSpec, rng: np.random.Generator, *,
@@ -492,10 +634,20 @@ def _patient_record(p: _Patient, context: ContextSpec, rng: np.random.Generator,
     final = visits[-1]
     first_oncology = next((d for d in visits if d >= -150), visits[0])
     out.first_oncology, out.final_visit = first_oncology, final
+    report_days = report_note_days(context, first_oncology, rng)
+    diagnosis_day = min(report_days.values()) if report_days else first_oncology
+    out.diagnosis_day = diagnosis_day
+
+    # Telephone and portal encounters; a triage call raises the next day's emergency-visit odds.
+    visit_set = set(visits)
+    phone = _phone_events(p, diagnosis_day, visit_set, rng)
+    triage_on = {e.day: e.detail for e in phone if e.reason == "triage"}
 
     # Acute ED rate increases with frailty, burden, and access barriers (poor outpatient control).
     mu = 0.55 / 365 * np.exp(0.45 * p.F + 0.45 * p.B + 0.20 * p.ses + 0.8 * p.paths["burden"])
-    visit_set = set(visits)
+    for day in triage_on:
+        if day + 1 <= -1:
+            mu[day + 1 + 365] += TRIAGE_ED_BUMP
     ed_candidates = [d for d in _ed_days(mu, rng) if d not in visit_set]
 
     # Admissions from the ED; later ED and outpatient visits inside a stay do not happen.
@@ -514,16 +666,14 @@ def _patient_record(p: _Patient, context: ContextSpec, rng: np.random.Generator,
                 inpatient_days.update(range(d + 1, discharge + 1))
     visits = [d for d in visits if d not in inpatient_days]
     lab_only = {d for d in visits if d not in (first_oncology, final) and rng.random() < LAB_ONLY_PROB}
-
-    report_days = report_note_days(context, first_oncology, rng)
-    diagnosis_day = min(report_days.values()) if report_days else first_oncology
-    out.diagnosis_day = diagnosis_day
+    phone = [e for e in phone if e.day not in inpatient_days]
 
     def cancer_codes(day: int) -> list[str]:
         return [context.icd10] if day >= diagnosis_day else []
 
     notes: list[NoteEvent] = []
     lab_days: set[int] = set()
+    outpatient_lab_days: list[int] = []
 
     # Outpatient visits: labs, vitals, an encounter, and (unless lab-and-nurse only) a note.
     for day in visits:
@@ -551,6 +701,7 @@ def _patient_record(p: _Patient, context: ContextSpec, rng: np.random.Generator,
             drew = True
         if drew:
             lab_days.add(day)
+            outpatient_lab_days.append(day)
         out.vitals.append(_vitals(p, day, rng, "outpatient"))
         if day in lab_only:
             cpt = "99211"
@@ -579,7 +730,7 @@ def _patient_record(p: _Patient, context: ContextSpec, rng: np.random.Generator,
         out.labs.append(_lab_event(day, "CBC_DIFF", CBC_DIFF, values))
         out.labs.append(_lab_event(day, "BMP", BMP, values))
         lab_days.add(day)
-        code, reason = _ed_reason(p, day, values, rng)
+        code, reason = _ed_reason(p, day, values, rng, triage_on.get(day - 1))
         out.vitals.append(_vitals(p, day, rng, "emergency", reason))
         out.encounters.append({"day_from_index": int(day), "setting": "emergency",
                                "icd10cm": [code, *cancer_codes(day)], "cpt": [str(rng.choice(["99284", "99285"]))]})
@@ -601,13 +752,53 @@ def _patient_record(p: _Patient, context: ContextSpec, rng: np.random.Generator,
         out.encounters.append({"day_from_index": int(discharge), "setting": "inpatient",
                                "icd10cm": [code, *cancer_codes(discharge)], "cpt": ["99238"]})
 
-    # Nursing intake with the consultation; a social-work assessment at one later oncology visit.
-    if rng.random() < NURSING_INTAKE_PROB:
-        notes.append(NoteEvent(first_oncology, "nursing"))
-    if rng.random() < float(expit(-1.0 + 0.6 * p.ses)):
-        later = [n.day for n in notes if n.note_type == "progress"]
-        day = int(rng.choice(later)) if later else first_oncology
-        notes.append(NoteEvent(day, "social_work"))
+    # Nursing: intake with the consultation, a distress screen at the first follow-up, symptom visits at
+    # later lab-and-nurse visits.
+    notes.append(NoteEvent(first_oncology, "nursing", reason="intake"))
+    follow_ups = sorted(n.day for n in notes if n.note_type == "progress")
+    if follow_ups and rng.random() < NURSING_DISTRESS_PROB:
+        notes.append(NoteEvent(follow_ups[0], "nursing", reason="distress screen"))
+    for day in sorted(d for d in lab_only if d > first_oncology):
+        nursing = sum(n.note_type == "nursing" for n in notes)
+        if nursing < MAX_NURSING_NOTES and rng.random() < NURSING_SYMPTOM_VISIT_PROB:
+            weights = _symptom_weights(p, day)
+            symptom = TRIAGE_SYMPTOMS[int(rng.choice(len(TRIAGE_SYMPTOMS), p=weights / weights.sum()))]
+            notes.append(NoteEvent(day, "nursing", reason="symptom visit", detail=symptom, vitals=True))
+
+    # Social work: an assessment at an oncology visit, then follow-ups on later days.
+    a, b, c = SW_ASSESSMENT
+    if rng.random() < float(expit(a + b * p.ses + c * p.limited_support)):
+        oncology_days = [first_oncology, *follow_ups]
+        assessed = int(rng.choice(oncology_days))
+        notes.append(NoteEvent(assessed, "social_work", reason="psychosocial assessment"))
+        d0, d1 = SW_FOLLOWUPS
+        k = min(MAX_SW_FOLLOWUPS, int(rng.poisson(d0 + d1 * p.ses)))
+        free = _free_days(assessed + 1, -1, inpatient_days)
+        for day in sorted(int(d) for d in rng.choice(free, size=min(k, len(free)), replace=False)) if free else []:
+            topic = "barrier follow-up" if p.ses > 0 and rng.random() < 0.6 else "resource referral"
+            notes.append(NoteEvent(day, "social_work", reason=topic))
+
+    # Interval imaging after the consultation.
+    k = min(MAX_INTERVAL_IMAGING, int(rng.poisson(INTERVAL_IMAGING_MEAN * math.exp(0.3 * p.B))))
+    free = _free_days(first_oncology + 10, -2, inpatient_days)
+    imaging_days = sorted(int(d) for d in rng.choice(free, size=min(k, len(free)), replace=False)) if free else []
+    for day in imaging_days:
+        notes.append(NoteEvent(day, "interval_imaging"))
+
+    # Result notification calls after outpatient lab days and interval imaging.
+    phone_days = {e.day for e in phone}
+    p_pre, p_post, p_img = RESULT_CALL_PROBS
+    sources = [(d, "labs", p_pre if d < first_oncology else p_post) for d in outpatient_lab_days]
+    sources += [(d, "imaging", p_img) for d in imaging_days]
+    for source_day, kind, prob in sorted(sources):
+        if rng.random() >= prob:
+            continue
+        day = source_day + int(rng.integers(1, 4))
+        if day > -1 or day in inpatient_days or day in phone_days or day in visit_set:
+            continue
+        phone.append(NoteEvent(day, "telephone", reason="result", detail=kind, ref_day=int(source_day)))
+        phone_days.add(day)
+    notes.extend(phone)
 
     for kind, day in report_days.items():
         notes.append(NoteEvent(int(day), kind))
@@ -676,6 +867,28 @@ def latest_lab_days(record: PatientRecord) -> dict[str, int]:
     return out
 
 
+def contact_features(record: PatientRecord) -> dict[str, float]:
+    """``CONTACT_FEATURES`` of a record: telephone, portal, nursing, and social-work cadence."""
+
+    def days(match) -> list[int]:
+        return [n.day for n in record.notes if match(n)]
+
+    phone = days(lambda n: n.note_type in PHONE_NOTE_TYPES)
+    triage = days(lambda n: n.note_type == "telephone" and n.reason == "triage")
+    portal = days(lambda n: n.note_type == "portal")
+    nursing = days(lambda n: n.note_type == "nursing")
+    social = days(lambda n: n.note_type == "social_work")
+    recent_triage = [d for d in triage if d >= -180]
+    return {
+        "phone_contact_count_180": float(sum(d >= -180 for d in phone)),
+        "triage_call_count_90": float(sum(d >= -90 for d in triage)),
+        "portal_message_count_180": float(sum(d >= -180 for d in portal)),
+        "nursing_contact_count_180": float(sum(d >= -180 for d in nursing)),
+        "social_work_note_count_180": float(sum(d >= -180 for d in social)),
+        "days_since_triage_call": float(-max(recent_triage)) if recent_triage else 180.0,
+    }
+
+
 def documented_note_values(record: PatientRecord) -> dict[str, float]:
     """What a notes-only record documents: latest note-stated labs, ECOG, weight, and note cadence."""
 
@@ -685,6 +898,7 @@ def documented_note_values(record: PatientRecord) -> dict[str, float]:
     row["ecog"] = float(record.ecog_by_day[record.final_visit])
     row["weight_kg"] = float(record.vital_on(record.final_visit)["weight_kg"])
     row["note_count_180"], row["note_burst_14d"] = note_cadence(record.delivered_note_days())
+    row.update(contact_features(record))
     return row
 
 
@@ -773,6 +987,7 @@ def observed_features(table: pd.DataFrame, patients: list[PatientRecord]) -> pd.
         enc_days = sorted({int(e["day_from_index"]) for e in streams.encounters})
         note_days = streams.delivered_note_days()
         row["note_count_180"], row["note_burst_14d"] = note_cadence(note_days)
+        row.update(contact_features(streams))
         xm_days = [*lab_days, *vit_days, *enc_days, *sorted(set(note_days))]
         row["cross_modal_burst_7d"] = float(max_window_count(xm_days, 7.0))
         rows.append(row)
@@ -798,29 +1013,54 @@ def sample_longitudinal(context: ContextSpec, n: int, rng: np.random.Generator) 
     return RecordWorld(context=context, table=table, generator="longitudinal", patients=patients)
 
 
+#: Columns only the structured streams document (a ``notes_only`` table has none of them).
+STREAM_ONLY_COLUMNS = tuple(dict.fromkeys(
+    c for c in (*LONGITUDINAL_FEATURES, *PRESENCE_FEATURES, *PRO_ONLY_FEATURES)
+    if c not in ("note_count_180", "note_burst_14d")))
+
+
+def notes_only_table(table: pd.DataFrame, patients: list[PatientRecord]) -> pd.DataFrame:
+    """The ``notes_only`` table of simulated patients: what their notes state.
+
+    ``table`` is a ``longitudinal`` table (or a trait table) of the same
+    patients in order. Labs, ECOG, and weight become the values the notes
+    state, the note-cadence and contact columns count the notes, stream-only
+    summaries are dropped, and the derived columns are recomputed.
+    """
+
+    if len(table) != len(patients):
+        raise ValueError(f"{len(table)} rows for {len(patients)} records")
+    out = table.drop(columns=[c for c in STREAM_ONLY_COLUMNS if c in table.columns]).copy()
+    documented = pd.DataFrame([documented_note_values(record) for record in patients], index=out.index)
+    for column in documented.columns:
+        out[column] = documented[column].to_numpy()
+    add_derived(out)
+    return out
+
+
 def sample_notes_only(context: ContextSpec, n: int, rng: np.random.Generator) -> RecordWorld:
-    """Records of a ``notes_only`` corpus: the same encounters, documented by the notes alone.
+    """Records of a ``notes_only`` corpus: the same record simulation, documented by the notes alone.
 
     The table's labs, ECOG, and weight are the values the notes state, and its
-    note-cadence columns count the delivered notes; no stream summary exists.
+    note-cadence and contact columns count the delivered notes; no stream
+    summary exists. A ``notes_only`` corpus is derived from a ``longitudinal``
+    one (``notes_only_table``); this sampler simulates without PRO forms, which
+    no notes-only column reads.
     """
 
     table, patients = _simulate(context, n, rng, with_pros=False)
-    documented = pd.DataFrame([documented_note_values(record) for record in patients], index=table.index)
-    for column in documented.columns:
-        table[column] = documented[column].to_numpy()
-    add_derived(table)
-    return RecordWorld(context=context, table=table, generator="notes_only", patients=patients)
+    return RecordWorld(context=context, table=notes_only_table(table, patients), generator="notes_only",
+                       patients=patients)
 
 
 def sample_records(generator: str, context: ContextSpec, n: int, rng: np.random.Generator) -> RecordWorld:
-    """Records of a rendered generator's corpus (``notes_only`` or ``longitudinal``)."""
+    """Simulated records of a generator with notes (``longitudinal`` corpora are rendered from them)."""
 
     if generator == "notes_only":
         return sample_notes_only(context, n, rng)
     if generator == "longitudinal":
         return sample_longitudinal(context, n, rng)
-    raise ValueError(f"{generator!r} is not a rendered generator")
+    raise ValueError(f"{generator!r} has no simulated note records")
 
 
 def _with_deltas(events: list[dict[str, Any]]) -> list[dict[str, Any]]:

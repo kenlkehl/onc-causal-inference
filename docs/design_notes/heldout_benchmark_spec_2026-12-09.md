@@ -1,6 +1,6 @@
 # Held-out benchmark specification (`heldout_2026-12-09`)
 
-Status: **draft for review (2026-12-10)**. Nothing in the test arms is generated
+Status: **draft for review (2026-12-11)**. Nothing in the test arms is generated
 until this document is approved and frozen (`python -m heldout_bench.cli freeze`
 records its SHA-256, the code-tree hash, and the commit in
 `heldout_bench/FREEZE.json`; test-arm generation refuses to run when those hashes
@@ -26,20 +26,26 @@ measures writer throughput and QC pass rates; it is never scored.
 Four generators emit each arm using the exact Suite 2 row schema
 (`oci/longitudinal/events.py`):
 
-1. **`notes_only`** (rendered by the note writer): dated clinical notes only
-   (`notes`, `clinical_text`); structured streams are empty lists. One note per
-   note-bearing encounter of the record simulation (section 3): about 13 notes
-   per patient at the median (mean about 17), from primary care, oncology
-   clinic, emergency, inpatient, nursing, and social-work encounters plus the
-   diagnostic pathology and imaging reports. Notes include explicit SES/access
-   documentation and cadence/burstiness variation driven by latent disease burden
-   and the documented `ses_barrier_score`, plus independent MCAR variation.
-2. **`longitudinal`** (rendered by the note writer): the same kind of record with
-   all five streams (`notes`, `labs`, `encounters`, `vitals`, `pros`); every
-   number written in a note equals the stream value on that day. Includes daily
-   inpatient `CBC_DIFF`/`BMP`/`vitals` bursts (with a note for every hospital
-   day) and informative/MCAR PRO completion and dropout (including 0-PRO
-   patients).
+1. **`notes_only`** (derived deterministically from `longitudinal` at **zero
+   extra LLM cost**): the same patients and the same notes (`notes`,
+   `clinical_text`), with every structured stream an empty list. Its documented
+   table is what the notes state (section 3), and it has its own draw schedule
+   and seeds. Because it holds the same patients as its `longitudinal` corpus,
+   the two (with the other derived corpora) form one bootstrap cluster in the
+   sealed evaluation (`corpus.json` `derived_from`).
+2. **`longitudinal`** (rendered by the note writer; the only rendered
+   generator): dated clinical notes plus all five streams (`notes`, `labs`,
+   `encounters`, `vitals`, `pros`). One note per note-bearing encounter of the
+   record simulation (section 3): about 35 notes and 12,000 words per patient
+   at the median, from primary care, oncology clinic, nursing, social work,
+   telephone and portal, emergency, and inpatient encounters plus pathology and
+   imaging reports. Every number written in a note equals the stream value on
+   that day. Notes include explicit SES/access documentation and
+   cadence/burstiness variation driven by latent disease burden and the
+   documented `ses_barrier_score`, plus independent MCAR variation; the streams
+   include daily inpatient `CBC_DIFF`/`BMP`/`vitals` bursts (with a note for
+   every hospital day) and informative/MCAR PRO completion and dropout
+   (including 0-PRO patients).
 3. **`longitudinal_no_pros`** (derived deterministically from `longitudinal` at
    **zero extra LLM cost**): identical `notes`, `labs`, `encounters`, and
    `vitals`, with `pros = []` for every patient and a dedicated PRO-free draw
@@ -127,11 +133,9 @@ baseline tuning on validation text transfers to the test text.
 
 ## 3. World model, SES/access latent, and records (`world.py`, `streams.py`)
 
-The record realism targets in
-[`record_realism_targets_2026-12-11.md`](record_realism_targets_2026-12-11.md) (note types
-including telephone, portal, nursing, and social work; per-type rates and lengths; narrative,
-copied-forward, and imported sections) supersede this section's note counts and lengths.
-This section describes the generator's code, which is being rebuilt to those targets.
+The records implement the record realism contract
+[`record_realism_targets_2026-12-11.md`](record_realism_targets_2026-12-11.md) (`record_realism_v1`:
+note types, per-type rates and lengths, and narrative, copied-forward, and imported sections).
 
 Each corpus simulates patients in blocks of `1,100` (`registry.BLOCK_SIZE`) until
 `5,200` pass QC (200 fixed query + 5,000 context pool; context sizes
@@ -182,7 +186,7 @@ mechanism's $T$ and $Y$ are functions of documented columns only, so cadence
 features are measured confounders, prognostic variables, or treatment-only
 causes, and primary cells carry no collider bias.
 
-* **Event-driven records (`streams.py`, both rendered generators):** one
+* **Event-driven records (`streams.py`, every generator with notes):** one
   simulation over days `−365..−1` gives every patient a timeline of encounters
   on top of daily latent paths (Gompertz burden with an optional change point;
   LDH as a healthy baseline, log-normal with median 165 U/L and log SD 0.12 and
@@ -219,31 +223,59 @@ causes, and primary cells carry no collider bias.
     admission writes the emergency note and an admission history and physical on
     its first day, an inpatient progress note on each later hospital day, and a
     discharge summary on the discharge day.
-  * **No telephone or portal notes:** real pipelines filter them out before a
-    model reads a record, so the simulation writes none.
-  * **Nursing and social work:** a nursing intake note on the consultation day
-    (60%); a social-work assessment at one later oncology visit with probability
-    `expit(−1 + 0.6 ses_barrier_score)`.
+  * **Telephone and portal encounters:** a daily Bernoulli process at 0.3 per 30
+    days before the diagnosis day and 3.5 per 30 days from it, times a patient
+    multiplier `exp(0.25 B + 0.20 F + 0.10 ses_barrier_score + N(0, 0.35))`
+    clipped to `[0.55, 1.75]`, never on an outpatient visit day or inside a
+    stay. Each encounter is a symptom triage call (weight rising with that day's
+    latent fatigue, burden, inflammation, and cardiopulmonary symptoms; the
+    symptom is drawn from the same weights), a refill request (one of the
+    patient's non-oncologic home medications), a scheduling call
+    (transportation with a documented transport barrier, else rescheduling,
+    confirmation, or a missed visit), a financial or insurance call (copay with
+    documented financial distress, else prior authorization or a coverage
+    question; more frequent with distress or Medicaid/uninsured, and after the
+    diagnosis), or a patient-written portal message (more frequent for younger
+    patients and fewer barriers; about a latent symptom or an everyday
+    question). A triage call adds 0.06 to the next day's emergency-visit rate
+    and favors the matching complaint. Result notification calls follow
+    outpatient lab days (10% before the consultation, 22% after) and interval
+    imaging reports (70%) by 1–3 days.
+  * **Nursing:** an intake note on the consultation day (every patient), a
+    distress screen at the first oncology follow-up (50%), and symptom-visit
+    notes at later lab-and-nurse visits (60% each, at most 5 nursing notes).
+  * **Social work:** a psychosocial assessment at one oncology visit with
+    probability `expit(−0.6 + 0.7 ses_barrier_score + 0.4 limited_support)`,
+    then `min(3, Poisson(0.25 + 0.45 ses_barrier_score))` follow-ups (barrier
+    follow-up or resource referral) on later days outside stays.
+  * **Interval imaging:** `min(3, Poisson(0.8 exp(0.3 B)))` reports from 10 days
+    after the consultation to day `−2`.
   * **Diagnosis:** the pathology report falls 5–21 days before the
     consultation and the imaging report between it and the consultation (2–14
     days before the consultation without a pathology report); only report types
     that carry a context feature are written. The earliest report day is the
     diagnosis day: notes before it never mention the cancer, and the cancer's
     ICD-10-CM code appears on encounters only from it on.
-  * **Calibration:** about 13 notes per patient at the median (mean about 17,
-    90th percentile about 33, 99th about 67, and a tail past 100 for patients
-    with repeated admissions); about 40% of notes come from emergency visits and
-    admissions, 23% are oncology progress notes, and 15% primary care notes.
-* **What the notes state:** a note on a lab day states that day's drawn core
-  labs (creatinine, albumin, hemoglobin, platelets, ANC, LDH, bilirubin, ALT);
-  oncology clinic notes state that day's ECOG; the final oncology note states
-  the body weight, the only weight a `notes_only` record writes (so no weight
-  trend is written and `weight_loss_pct` stays partially documented). The latest
+  * **Calibration:** about 35 notes per patient at the median (mean about 40,
+    10th percentile about 20, 90th about 65, 99th about 105, and a tail past 130
+    for patients with repeated admissions); about 47% of notes are telephone and
+    portal notes, 21% come from emergency visits and admissions, 10% are
+    oncology progress notes, 7% nursing, 6% primary care, and 3% social work.
+    Planned words per patient have a median of about 12,000 (10th percentile
+    about 6,400, 90th about 34,000) and a mean of about 17,000, of which the
+    writer produces about 48%.
+* **What the notes state:** a provider note on a lab day states that day's
+  drawn core labs (creatinine, albumin, hemoglobin, platelets, ANC, LDH,
+  bilirubin, ALT); oncology clinic notes state that day's ECOG; the final
+  oncology note states the body weight, the only weight the notes write (so no
+  weight trend is written and `weight_loss_pct` stays partially documented). The latest
   result of every core lab falls on a lab-reporting note's day (the final visit
   draws every panel, and later results come only from emergency visits), so a
   `notes_only` record's latest stated value is the simulation's latest value.
   The `notes_only` table's labs, ECOG, and weight are the values its notes
-  state; its note-cadence columns count its notes; it has no stream summaries.
+  state (`streams.notes_only_table`, written to the oracle side as
+  `notes_only_world.parquet` when the `longitudinal` corpus is rendered); its
+  note-cadence and contact columns count its notes; it has no stream summaries.
 * **SES-coupled MNAR documentation:** Partially documented history (`pack_years`,
   `drinks_per_week`, `weight_loss_pct`) depends on both the true clinical value
   and `ses_barrier_score` (each barrier lowers routine history capture).
@@ -271,9 +303,14 @@ causes, and primary cells carry no collider bias.
     * `PRO_ONLY_FEATURES`: `pro_fatigue`, `pro_pain_mean`, `pro_dyspnea_mean`,
       `pro_appetite_mean`, `pro_fatigue_slope`, `pro_dropoff_60d`,
       `pro_burst_14d`, `has_pro_stream`, `pro_count_180`, `pro_recency_days`.
-* **Note cadence (both generators):** `note_count_180` and `note_burst_14d`
-  count every note the corpus delivers, one per note event of the record,
-  reports included (two notes on the same day count twice). Every note day is
+* **Note cadence (every generator with notes):** `note_count_180` and
+  `note_burst_14d` count every note the corpus delivers, one per note event of
+  the record, reports and telephone and portal notes included (two notes on the
+  same day count twice). The contact columns (`CONTACT_FEATURES`) are
+  `phone_contact_count_180` (telephone and portal notes on days `−180..−1`),
+  `triage_call_count_90`, `portal_message_count_180`,
+  `nursing_contact_count_180`, `social_work_note_count_180`, and
+  `days_since_triage_call` (180 without a triage call on days `−180..−1`). Every note day is
   fixed by the record simulation before any note is planned, and the plans use
   those days. `note_count_180` is the number of notes dated on days `−180..−1`. Every `*_burst_14d` and `*_burst_7d`
   feature is the largest number of events whose days lie within 14 (or 7) days
@@ -336,57 +373,96 @@ draw JSON.
 
 ## 5. Notes, prompts, deterministic QC, and rendering (`scaffold.py`, `prompts.py`, `qc.py`, `render.py`)
 
-The record realism targets in
-[`record_realism_targets_2026-12-11.md`](record_realism_targets_2026-12-11.md) (note types
-including telephone, portal, nursing, and social work; per-type rates and lengths; narrative,
-copied-forward, and imported sections) supersede this section's note counts and lengths.
-This section describes the generator's code, which is being rebuilt to those targets.
-
-* `scaffold.build_plan` turns a record into a note plan for both generators,
-  one note per note event: primary care notes, the oncology consultation and
-  progress notes, nursing intake and social-work notes, emergency notes,
-  admission histories and physicals, inpatient progress
-  notes, discharge summaries, and the pathology and imaging reports. Lab, ECOG,
-  and weight facts follow section 3 (the latest value is `causal`, earlier ones
-  `superseded`). Static facts are placed once: age, sex, height, comorbidities,
-  neuropathy, medication count, and smoking and alcohol history on the
-  consultation; the eight frailty deficits on the nursing intake, else on
-  random oncology clinic notes; `insurance_fact` and all three `SES_BINARY` facts
-  (`transport_barrier`, `financial_distress`, `outside_fragmented_care`), as
-  affirmed or explicitly negated facts, on the social-work note, else the
-  nursing intake, else the consultation; a documented weight-loss percentage on
-  a random oncology clinic note; each context feature on its report, else the
-  consultation. Admission histories and physicals (50%), primary care notes
-  (60%), and copy-forward progress notes (30%) restate comorbidity history as
-  unchecked carried facts. The plan's random generator picks only styles,
-  distractors, carried history, and static-fact placement; every encounter, day,
-  and value comes from the record.
-* `prompts.py` requests one note at a time with: the note type; the diagnosis
-  (or, for notes before the diagnosis day, an instruction not to mention cancer);
-  the patient's age and sex; the note's day; unchecked encounter details
-  (reason for the visit, presenting complaint and disposition,
-  hospital day, and vital signs other than weight); a timeline of the 40 most
-  recent earlier notes (day and type or reason, never a value); a style card
-  with a per-type length (90–230 words for inpatient progress notes up to
-  250–480 for consultations); and the facts. Its rules forbid inventing conditions,
-  medication names, stages, grades, subtypes, or biomarker results; writing any
-  lab value, performance status, weight, or vital sign that is not listed;
-  writing about any deficit or SES topic that is not listed (including
-  insurance, financial, transportation, or outside-care details); and
-  treatment names, plans, outcomes, derived scores, or calendar dates.
-* `qc.py` verifies every checked fact, flags any unlisted lab, ECOG, or weight
-  value and any value of the other laboratory tests, scans for forbidden
-  content, and runs contradiction checks across all notes: a note without a
-  finding's fact must not deny a present comorbidity, deficit, or SES barrier,
-  must not affirm an absent comorbidity, and must not name an insurance tier
-  other than the patient's (any `INSURANCE_PATTERNS` pattern of another tier).
+* **Notes are section lists** (`scaffold.build_plan`, one note per note event
+  of the record). Each section has one source:
+  * **Narrative** (the writer): history of present illness or interval
+    history, assessment, emergency course, hospital course, nursing and
+    social-work narratives, the telephone encounter, the portal message and
+    nurse reply, and the reports' descriptive sections.
+  * **Copied** (verbatim from an earlier note's rendered section): past
+    medical, surgical, family, and social history (each note type with history
+    sections rewrites a section with probability `REWRITE_PROB`, else copies
+    the latest written version; the consultation always writes its past
+    medical and social history, which carry the static history facts, and a
+    written history section is value-free); the pathology diagnosis and imaging
+    impression in the consultation, and the pathology diagnosis in progress
+    notes (50% of patients); the emergency history of present illness in the
+    admission note; the admission history of present illness in inpatient
+    progress notes (60% of patients) and discharge summaries (90%); and the
+    social-work screening block in later social-work notes.
+  * **Imported** (built by code from the record): lab tables with units,
+    reference ranges, flags, and the two most recent earlier results (70% of
+    lab-day notes, `IMPORTED_LAB_SHARE`; the others state the labs in the
+    narrative); vital-sign blocks; the problem list, allergies, and a home
+    medication list of non-oncologic drugs with sigs whose length is
+    `medication_count`; review-of-systems and examination templates (lines
+    naming a binary disease finding are left out); the dated oncologic history;
+    recent encounters; inpatient medications and lines; and boilerplate
+    (attestations, orders, protocols, discharge instructions).
+* **Lengths:** each note draws a whole-note length around its type's median
+  (`NOTE_TARGETS`, from the realism contract), and the writer's words are that
+  length minus the code-built words plus any freshly written history, kept
+  within `[0.6, 1.4] ×` the type's LLM share of the length and split among the
+  main narrative sections by fixed weights. A copied section's words are its
+  source's.
+* **Facts:** lab, ECOG, and weight facts follow section 3 (the latest value is
+  `causal`, earlier ones `superseded`); imported facts sit in the imported
+  table and narrative facts in a named section. Static facts are placed once:
+  age and sex in the consultation's history of present illness; height and
+  medication count imported; the eight frailty deficits in the nursing intake;
+  `insurance_fact` and all three `SES_BINARY` facts (affirmed or explicitly
+  negated) in the social-work assessment's screening block, else the nursing
+  intake; a documented weight-loss percentage in a random oncology clinic
+  note; each context feature in its report, else the consultation.
+  Comorbidities and neuropathy are facts of every written past medical
+  history (the consultation also states every absence), and documented
+  smoking and alcohol history of every written social history. Telephone
+  notes carry the refill drug, and scheduling and financial calls the barrier
+  and insurance facts their reason implies. The plan's random generator picks
+  only styles, distractors, background (allergies, surgeries, family and
+  social details, home medications), copy-forward choices, and static-fact
+  placement; every encounter, day, and value comes from the record.
+* **Prompts** (`prompts.py`): one request per note, asking for its narrative
+  sections only, each under a `[[Section name]]` header line, with a word
+  target, the section's facts, and unchecked details; the request also names
+  the sections the record system adds. A patient's requests share a prefix:
+  the patient line (age and sex), then the record so far (day and summary of
+  every earlier note, oldest first, append-only, with the oldest dropped in
+  blocks of 20 past 60 notes). After the prefix come the previous note of the
+  same family (its narrative sections, for continuity), the note type, the
+  diagnosis (or, for notes before the diagnosis day, an instruction not to
+  mention cancer), encounter details, and abbreviation style. Report requests
+  carry the patient line only. The rules forbid inventing conditions,
+  medication names, stages, grades, subtypes, or biomarker results; writing a
+  lab value, performance status, or weight that is not listed, or any vital
+  sign (except a home reading in a telephone or portal note); writing values in
+  a history section; writing about any deficit or SES topic that is not listed;
+  copying sentences or values from the background; and treatment names, plans,
+  outcomes, derived scores, or calendar dates. Portal messages are in the
+  patient's voice; telephone notes are written by the nurse.
+* **QC** (`qc.py`) runs on the narrative only (the code-built sections hold
+  planned values by construction). It parses the returned sections (every
+  requested section exactly once, at least 3 words, nothing else), verifies
+  every checked fact in its section, flags any unlisted lab, ECOG, or weight
+  value, any value of the other laboratory tests, and any vital-sign value
+  outside telephone and portal notes, flags values in history sections,
+  mentions of the cancer in notes before the diagnosis day, and mentions of
+  undocumented smoking or alcohol history, scans for forbidden content, and
+  runs contradiction checks across all notes: a note without a finding's fact
+  must not deny a present comorbidity, deficit, or SES barrier, must not affirm
+  an absent comorbidity, and must not name an insurance tier other than the
+  patient's (any `INSURANCE_PATTERNS` pattern of another tier).
   `present_patterns` strictly exclude negated phrasing (e.g., `"no financial
   distress"` never triggers an affirmed match).
-* `render.py` gives a failing note up to 3 repair requests that list its
-  problems, then up to 2 fresh attempts with new seeds, each with its own
-  repairs. A patient is kept only when every note passes; `qc_detail.json` and
+* **Rendering** (`render.py`): a failing note gets up to 3 repair requests
+  that list its problems, then up to 2 fresh attempts with new seeds, each with
+  its own repairs. A passing note is assembled in plan order: its title, then
+  every section under a header in the patient's header style (upper or title
+  case), with copied sections taken verbatim from their source note's rendered
+  text. A patient is kept only when every note passes; `qc_detail.json` and
   `report` give the kept fraction by planned-note count, since longer records
-  have more chances to fail.
+  have more chances to fail, and the corpus summary gives notes and words per
+  patient, the writer's share of the words, and words by note type.
 
 ## 6. Export, zero-cost partial-stream derivation, and sealing (`export.py`, `cli.py`)
 
@@ -406,11 +482,12 @@ ORACLE/{arm}/{generator}/{corpus}/oracle/world.parquet
 * Sealed test-arm oracle, cache, entropy, and sealed results root:
   `$OCI_HELDOUT_ORACLE_ROOT/heldout_2026-12-09` (marked `SEALED`).
 * `python -m heldout_bench.cli generate --arm <arm> --generator all` renders
-  `notes_only` and `longitudinal`, then automatically calls
-  `derive_partial_stream_corpora()` to export `longitudinal_no_pros` and
-  `pros_only` from the rendered `longitudinal` corpora with independent
-  generator-coded seeds (`GENERATOR_CODES`: `notes_only=1`, `longitudinal=2`,
-  `longitudinal_no_pros=3`, `pros_only=4`).
+  `longitudinal`, then automatically calls `derive_partial_stream_corpora()` to
+  export `notes_only`, `longitudinal_no_pros`, and `pros_only` from the
+  rendered `longitudinal` corpora with independent generator-coded seeds
+  (`GENERATOR_CODES`: `notes_only=1`, `longitudinal=2`,
+  `longitudinal_no_pros=3`, `pros_only=4`). Each derived corpus's
+  `corpus.json` names its source in `derived_from`.
 
 ### Program draws (`program_schema.py`, `program_draws.py`)
 
@@ -457,8 +534,9 @@ import).
 
 Scoring uses `oci/evaluation/cate_metrics.py` via `python -m oci.evaluation.sealed`
 (equal cohort weights, two-stage cluster bootstrap over patient world then draw:
-a `longitudinal` corpus and the `longitudinal_no_pros` and `pros_only` corpora
-derived from it, which name it in `corpus.json` `derived_from`, form one cluster).
+a `longitudinal` corpus and the `notes_only`, `longitudinal_no_pros`, and
+`pros_only` corpora derived from it, which name it in `corpus.json`
+`derived_from`, form one cluster).
 Single-run sealed protocol, primary endpoints (`P1`, `P2`, `P4`), mechanism-family
 subgroups, generator slices, SES-barrier equity strata (`equity_ses_low`,
 `equity_ses_high`), and post-unseal ceilings are fixed in

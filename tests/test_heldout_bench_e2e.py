@@ -6,6 +6,7 @@ import json
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 import pytest
 
 from heldout_bench import cli as bench_cli
@@ -66,7 +67,7 @@ def _generate(arm, generator, paths, entropy, cache):
                            paths=paths, n_simulated=4000)
 
 
-def test_pilot_export_reader_and_sealed_evaluator(small_arms, tmp_path):
+def test_pilot_export_reader_and_sealed_evaluator(small_arms, tmp_path, capsys):
     paths = arm_paths("pilot", tmp_path / "inputs")
     entropy = registry.entropy_for("pilot")
     for generator in registry.RENDERED_GENERATORS:
@@ -74,10 +75,20 @@ def test_pilot_export_reader_and_sealed_evaluator(small_arms, tmp_path):
         assert summary["patients_kept"] >= 34 and summary["draws"] == 4
     index, context, corpus = registry.ARMS["pilot"].corpora()[0]
     derived = derive_partial_stream_corpora("pilot", index, context, corpus, entropy=entropy, paths=paths, n_simulated=4000)
-    assert len(derived) == 2
+    assert [d["generator"] for d in derived] == ["notes_only", "longitudinal_no_pros", "pros_only"]
+    assert all(d["derived_from"] == "longitudinal/cll_01" for d in derived)
+    with pytest.raises(ExportError, match="derived"):
+        _generate("pilot", "notes_only", paths, entropy, paths.request_cache)
     manifest = finalize_arm(paths)
     assert not any("oracle" in name for name in manifest["files"])
     assert verify_arm(paths)["cohorts"] == 4 * 4 * 2
+    # The report covers the rendered corpus only, with its word summary.
+    capsys.readouterr()
+    assert bench_cli.main(["report", "--arm", "pilot", "--input-root", str(tmp_path / "inputs")]) == 0
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert [line["corpus"] for line in lines] == ["longitudinal/cll_01"]
+    assert lines[0]["words_per_kept_patient"]["median"] > 0 and 0 < lines[0]["llm_word_share"] < 1
+    assert "telephone" in lines[0]["words_by_note_type"] or "portal" in lines[0]["words_by_note_type"]
 
     reader = HeldoutInputReader(tmp_path / "inputs", ["pilot"])
     specs = reader.cohorts()
@@ -100,9 +111,18 @@ def test_pilot_export_reader_and_sealed_evaluator(small_arms, tmp_path):
             assert all(len(v) == 0 for v in frame["labs"])
         if spec.generator == "longitudinal_no_pros":
             assert all(len(v) == 0 for v in frame["pros"])
+    # notes_only carries the longitudinal corpus's notes and no stream.
+    notes = pq.read_table(paths.corpus_input("notes_only", "cll_01") / "patients.parquet").to_pylist()
+    full = {r["patient_id"]: r for r in
+            pq.read_table(paths.corpus_input("longitudinal", "cll_01") / "patients.parquet").to_pylist()}
+    for row in notes:
+        assert row["clinical_text"] == full[row["patient_id"]]["clinical_text"]
+        assert row["notes"] == full[row["patient_id"]]["notes"]
+        assert not any(row[k] for k in ("labs", "encounters", "vitals", "pros"))
     # Rerunning a finished corpus is a no-op; the same request cache gives identical files.
     before = (paths.corpus_input("notes_only", "cll_01") / "patients.parquet").read_bytes()
-    _generate("pilot", "notes_only", paths, entropy, paths.request_cache)
+    _generate("pilot", "longitudinal", paths, entropy, paths.request_cache)
+    derive_partial_stream_corpora("pilot", index, context, corpus, entropy=entropy, paths=paths, n_simulated=4000)
     assert (paths.corpus_input("notes_only", "cll_01") / "patients.parquet").read_bytes() == before
 
     methods = tmp_path / "methods.json"
@@ -134,8 +154,8 @@ def test_test_arm_keeps_oracle_and_cache_under_the_sealed_root(small_arms, tmp_p
     paths = arm_paths("test_iid", inputs, sealed_root)
     assert sealed_root.resolve() in paths.oracle_dir.parents and sealed_root.resolve() in paths.cache_dir.parents
     entropy = registry.entropy_for("test_iid", paths.sealed_root, create=True)
-    summary = _generate("test_iid", "notes_only", paths, entropy, paths.request_cache)
-    assert summary["draws"] == 20
+    summary = _generate("test_iid", "longitudinal", paths, entropy, paths.request_cache)
+    assert summary["draws"] == len(registry.draw_schedule("test_iid", "longitudinal"))
     finalize_arm(paths)
     assert (inputs / "test_iid" / "SEALED").is_file()
     assert not list((inputs / "test_iid").rglob("oracle"))
@@ -173,8 +193,11 @@ def test_supplement_draws_append_without_touching_scheduled_draws(small_arms, tm
     paths = arm_paths("pilot", tmp_path / "inputs")
     entropy = registry.entropy_for("pilot")
     cache = tmp_path / "cache"
+    index, context, corpus = registry.ARMS["pilot"].corpora()[0]
     for generator in registry.RENDERED_GENERATORS:
         _generate("pilot", generator, paths, entropy, cache)
+    derive_partial_stream_corpora("pilot", index, context, corpus, entropy=entropy, paths=paths, n_simulated=1500,
+                                  derived_generators=("notes_only",))
     before = snapshot(tmp_path / "inputs")
     monkeypatch.setattr(registry, "SUPPLEMENT_DRAWS", {
         ("pilot", "notes_only"): (("V", "secondary_positivity"),),
@@ -201,10 +224,11 @@ def test_supplement_draws_append_without_touching_scheduled_draws(small_arms, tm
     assert snapshot(tmp_path / "inputs") == after
     fresh = arm_paths("pilot", tmp_path / "fresh")
     for generator in registry.RENDERED_GENERATORS:
-        index, context, corpus = registry.ARMS["pilot"].corpora()[0]
         client = FakeChatClient(echo_note, model="fake-echo", cache_dir=cache)
         generate_corpus("pilot", generator, index, context, corpus, entropy=entropy, client=client,
                         writer=WRITER, paths=fresh, n_simulated=1500)
+    derive_partial_stream_corpora("pilot", index, context, corpus, entropy=entropy, paths=fresh, n_simulated=1500,
+                                  derived_generators=("notes_only",))
     def data(files):  # corpus.json also counts request-cache hits, which differ by run
         return {name: value for name, value in files.items() if not name.endswith("corpus.json")}
 

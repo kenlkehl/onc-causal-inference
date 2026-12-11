@@ -35,7 +35,8 @@ information about symptoms, access, and support.
 - Window: days −365 to −1 relative to the index (the treatment decision). Notes on day 0 or
   later never exist.
 - Per patient: median 30–40 notes; p90 about 80; a tail above 150 for patients with repeated
-  admissions. Median 15,000–25,000 words, ranging from about 3,000 to more than 100,000.
+  admissions. Median 11,000–18,000 words (the note-type medians below at this cadence; about half
+  the notes are short telephone and portal notes), ranging from about 3,000 to more than 100,000.
 - Cadence rises toward the diagnosis and again toward the index. Burden, frailty, SES
   barriers, and access shape it as in the held-out spec's section 3 (burden- and SES-driven
   cadence, daily inpatient bursts, informative and MCAR dropout), with MCAR noise on top.
@@ -142,7 +143,7 @@ names, and a test checks each copy against this list.
 | `portal_message_count_180` | count | Patient-written portal messages on days −180 to −1 |
 | `nursing_contact_count_180` | count | Nursing notes on days −180 to −1 |
 | `social_work_note_count_180` | count | Social-work notes on days −180 to −1 |
-| `days_since_triage_call` | count | Days from the most recent symptom-triage call to the index; 180 when there is none |
+| `days_since_triage_call` | count | Days from the most recent symptom-triage call on days −180 to −1 to the index; 180 when there is none |
 
 `note_count_180` and `note_burst_14d` count every note type, telephone and portal included.
 

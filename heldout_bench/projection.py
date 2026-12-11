@@ -5,8 +5,9 @@ estimated by a gradient-boosted regression of the draw's risk-difference ITE on
 the documented representation (``world.documented_view``) plus the draw's
 outcome linear predictor (itself a function of documented variables), fitted
 on simulated patients of the same context world and generator and never on the
-rendered patients. Simulated patients come from the same record simulation as
-the corpus (``sample_notes_only`` for ``notes_only``, ``sample_longitudinal``
+rendered patients. Simulated patients come from the record simulation the
+corpus is derived from (``sample_notes_only`` for ``notes_only``, whose table is
+what the notes state, as in the derived corpus; ``sample_longitudinal``
 otherwise), so documented note-cadence features have the corpus's
 distribution. Primary and positivity cells use only documented variables,
 so their identified ITE is the true ITE and no projection is fitted.

@@ -20,10 +20,10 @@ For the validation arm the oracle sits beside the inputs (``ORACLE_ROOT`` is
 
 The bootstrap cluster of a cohort is its patient world
 (:attr:`CohortSpec.cluster_key`): the corpus itself, or for a corpus derived
-from another one (``longitudinal_no_pros`` and ``pros_only`` reuse the
-``longitudinal`` corpus's world, patients, and query rows; ``corpus.json``
-names it in ``derived_from``) the parent corpus, so that the three generators
-over one world resample together.
+from another one (``notes_only``, ``longitudinal_no_pros``, and ``pros_only``
+reuse the ``longitudinal`` corpus's patients and query rows; ``corpus.json``
+names it in ``derived_from``) the parent corpus, so that the four generators
+over one set of patients resample together.
 
 :class:`HeldoutInputReader` reads only allow-listed input columns, checks every
 file against the arm manifest, refuses oracle-like columns and query-row
@@ -71,7 +71,7 @@ TIER_ARMS: Mapping[str, tuple[str, ...]] = {
 #: Generators whose corpora are derived from another corpus's world (copied from
 #: ``heldout_bench.registry.DERIVED_GENERATORS``; ``tests/test_heldout_bench.py``
 #: checks the copy). Their ``corpus.json`` must name the parent in ``derived_from``.
-DERIVED_GENERATORS = ("longitudinal_no_pros", "pros_only")
+DERIVED_GENERATORS = ("notes_only", "longitudinal_no_pros", "pros_only")
 #: Generators whose worlds carry the documented SES items, so every corpus of
 #: theirs needs ``oracle/world.parquet`` with ``ses_barrier_score`` (equity strata).
 SES_GENERATORS = ("notes_only", "longitudinal", "longitudinal_no_pros", "pros_only")

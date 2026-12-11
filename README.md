@@ -615,14 +615,18 @@ settings files are marked interim, and a sealed test tier refuses them until
 tuning replaces them. A sealed run refuses to start until its pre-registration's
 machine-readable Part B records SHA-256s matching what it scores, and `unseal`
 refuses if the pre-registration has changed since. Intervals resample patient
-worlds, so the two corpora derived from a `longitudinal` corpus count as one
+worlds, so the three corpora derived from a `longitudinal` corpus count as one
 cluster with it. `heldout_bench/` generates those cohorts across four modality
-generators (`notes_only`, `longitudinal`, `longitudinal_no_pros`, `pros_only`)
-with its own mechanisms, contexts, burden- and SES-driven cadence, daily bursts,
-informative PRO dropout, and event-driven records (one note per note-bearing
-encounter, about 13 per patient at the median) written by a configurable note
-writer (an OpenAI-compatible server such as vLLM with an open-weights model, or
-a Claude endpoint of a Databricks AI Gateway): a visible validation arm and two sealed test arms
+generators (`longitudinal` rendered; `notes_only`, `longitudinal_no_pros`, and
+`pros_only` derived from it) with its own mechanisms, contexts, burden- and
+SES-driven cadence, daily bursts, informative PRO dropout, and event-driven
+records: one note per note-bearing encounter, telephone, portal, nursing, and
+social-work notes included (about 35 notes and 12,000 words per patient at the
+median), composed like EHR notes from written narrative, sections copied forward
+from earlier notes, and imported lab tables, vital signs, and medication lists.
+A configurable note writer writes the narrative (an OpenAI-compatible server
+such as vLLM with an open-weights model, or a Claude endpoint of a Databricks AI
+Gateway). There is a visible validation arm and two sealed test arms
 (`test_iid`, `test_shift`). Their rendered records are reused by the prior
 rounds (below), which add program-mechanism draws to them (`add-draws`); the
 designed draws of the test arms are scored only inside the rounds' sealed

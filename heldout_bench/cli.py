@@ -35,7 +35,7 @@ from heldout_bench.writer_guard import WriterRefused, check_writer
 
 ORACLE_ENV = "OCI_HELDOUT_ORACLE_ROOT"
 # max_tokens covers a reasoning model's thinking as well as the note; billing follows the tokens produced.
-DEFAULT_MAX_TOKENS = {"openai": 2048, "databricks": 4000}
+DEFAULT_MAX_TOKENS = {"openai": 3072, "databricks": 4000}
 
 
 def _sealed_root(args) -> str | None:
@@ -190,6 +190,9 @@ def cmd_report(args) -> int:
     paths = arm_paths(args.arm, args.input_root, None)
     for done in sorted(paths.input_dir.glob("*/*/corpus.json")):
         summary = json.loads(done.read_text())
+        if summary.get("derived_from"):
+            continue  # derived corpora reuse their parent's rendering
+        words = summary.get("words", {})
         detail_path = paths.corpus_cache(summary["generator"], summary["corpus"]) / "qc_detail.json"
         detail = json.loads(detail_path.read_text()) if detail_path.is_file() else {}
         hours = detail.get("wall_seconds", 0.0) / 3600.0
@@ -207,6 +210,10 @@ def cmd_report(args) -> int:
             "completion_tokens_per_note": round(summary["completion_tokens"] / max(1, summary["notes"]), 1),
             "prompt_tokens_per_request": round(summary["prompt_tokens"] / max(1, summary["requests"]), 1),
             "patients_per_hour": round(summary["patients_rendered"] / hours, 1) if hours > 0 else None,
+            "notes_per_kept_patient_quantiles": words.get("notes_per_patient", {}),
+            "words_per_kept_patient": words.get("words_per_patient", {}),
+            "llm_word_share": round(words["llm_share"], 3) if "llm_share" in words else None,
+            "words_by_note_type": words.get("by_note_type", {}),
             "kept_by_planned_notes": detail.get("by_planned_notes", {}),
             "failures_by_fact": detail.get("failures_by_fact", {}),
             "repairs_by_reason": dict(sorted(detail.get("repairs_by_reason", {}).items(), key=lambda kv: -kv[1])),

@@ -394,16 +394,36 @@ class FakeChatClient:
 
 _FACT_LINE = re.compile(r"^\d+\. (.*)$", re.MULTILINE)
 _OTHER_LINE = re.compile(r"^- (.*)$", re.MULTILINE)
+_SECTION_LINE = re.compile(r"^\[\[([^\]]+)\]\] About (\d+) words\.", re.MULTILINE)
+#: Neutral sentences the fake writer pads a section with (no fact terms, values, or forbidden words).
+_FILLER = ("The history was reviewed with the patient today.", "Questions were answered in detail.",
+           "The patient agrees with the plan of care discussed.", "Records from earlier visits were reviewed.")
 
 
 def echo_note(messages: list[dict[str, str]], seed: int) -> str:
-    """A fake writer that restates the encounter details and the requested facts (dry runs and tests)."""
+    """A fake writer for dry runs and tests: each requested section restates its facts and details (and the
+    encounter details, in the first section), padded with neutral sentences to about its word target."""
 
     user = next(m["content"] for m in messages if m["role"] == "user")
+    request = user.split("NOTE TO WRITE:", 1)[1] if "NOTE TO WRITE:" in user else user
     encounter = []
-    if "This encounter:" in user:
-        block = user.split("This encounter:", 1)[1].split("\n\n", 1)[0]
-        encounter = _OTHER_LINE.findall(block)
-    facts = _FACT_LINE.findall(user)
-    other = _OTHER_LINE.findall(user.split("Other details", 1)[1]) if "Other details" in user else []
-    return "\n".join(f"{line}." for line in encounter + facts + other)
+    if "This encounter:" in request:
+        block = request.split("This encounter:", 1)[1].split("\n\n", 1)[0]
+        encounter = [line for line in _OTHER_LINE.findall(block)]
+    heads = list(_SECTION_LINE.finditer(request))
+    out = []
+    for k, head in enumerate(heads):
+        name, words = head.group(1), int(head.group(2))
+        block = request[head.end():heads[k + 1].start() if k + 1 < len(heads) else len(request)]
+        block = block.split("\nAdded by the record system", 1)[0]
+        lines = (encounter if k == 0 else []) + _FACT_LINE.findall(block) + _OTHER_LINE.findall(block)
+        sentences = [f"{line}." for line in lines]
+        count = sum(len(x.split()) for x in sentences)
+        i = seed
+        while count < words:
+            filler = _FILLER[i % len(_FILLER)]
+            sentences.append(filler)
+            count += len(filler.split())
+            i += 1
+        out.append(f"[[{name}]]\n" + " ".join(sentences))
+    return "\n\n".join(out)

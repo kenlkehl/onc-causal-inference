@@ -37,7 +37,7 @@ from heldout_bench.world import (
     SES_BINARY,
 )
 
-SCHEMA_VERSION = "heldout_bench_program_columns_v1"
+SCHEMA_VERSION = "heldout_bench_program_columns_v2"
 COLUMN_TYPES = ("continuous", "binary", "ordinal", "count", "categorical")
 
 N, L, LN, P = "notes_only", "longitudinal", "longitudinal_no_pros", "pros_only"
@@ -46,11 +46,14 @@ STREAM_GENERATORS = (L, LN)
 PRO_GENERATORS = (L, P)
 
 GENERATOR_DESCRIPTIONS = {
-    N: "Dated clinical notes only, one per note-bearing encounter over the year before index: primary care "
-       "notes before the oncology consultation, the consultation and oncology progress notes, nursing intake and "
-       "social work notes, emergency notes, admission histories and physicals, "
-       "daily inpatient progress notes, discharge summaries, and the pathology and imaging reports that precede "
-       "the consultation. No structured streams.",
+    N: "Dated clinical notes only, one per note-bearing encounter over the year before index (about 35 per "
+       "patient at the median): primary care notes before the oncology consultation, the consultation and "
+       "oncology progress notes, nursing and social work notes, telephone encounters and patient portal "
+       "messages, emergency notes, admission histories and physicals, daily inpatient progress notes, discharge "
+       "summaries, and pathology and imaging reports. Notes are composed like electronic health record notes: "
+       "written narrative, sections copied forward from earlier notes, and imported laboratory tables, vital "
+       "signs, and medication lists. The same patients and notes as the matching longitudinal corpus, without "
+       "the structured streams.",
     L: "Dated clinical notes plus four structured streams over the year before index: labs (CBC with "
        "differential, BMP, CMP, LDH panels), encounters (outpatient, emergency, inpatient with ICD-10-CM and "
        "CPT codes), vital signs, and PRO-CTCAE patient-reported symptom forms. Every number a note states "
@@ -182,11 +185,28 @@ COMMON_COLUMNS: tuple[ColumnDoc, ...] = (
        "and outside_fragmented_care.", "social and access", NOTES_GENERATORS),
     # Note cadence
     _c("note_count_180", "count", True,
-       "Number of dated notes of every type (clinic, emergency, inpatient, nursing, social work, "
-       "pathology, and imaging) on days -180 to -1.", "note cadence", NOTES_GENERATORS),
+       "Number of dated notes of every type (clinic, emergency, inpatient, nursing, social work, telephone, "
+       "portal, pathology, and imaging) on days -180 to -1.", "note cadence", NOTES_GENERATORS),
     _c("note_burst_14d", "count", True,
        "Largest number of dated notes falling within any 15-day window [d, d + 14] before index.",
        "note cadence", NOTES_GENERATORS),
+    _c("phone_contact_count_180", "count", True,
+       "Telephone encounters and patient portal messages on days -180 to -1.", "note cadence",
+       NOTES_GENERATORS),
+    _c("triage_call_count_90", "count", True,
+       "Symptom-triage telephone calls (the patient calling about a symptom) on days -90 to -1.",
+       "note cadence", NOTES_GENERATORS),
+    _c("portal_message_count_180", "count", True, "Patient portal messages on days -180 to -1.",
+       "note cadence", NOTES_GENERATORS),
+    _c("nursing_contact_count_180", "count", True,
+       "Oncology nursing notes (intake, distress screening, nurse visits) on days -180 to -1.", "note cadence",
+       NOTES_GENERATORS),
+    _c("social_work_note_count_180", "count", True,
+       "Social work notes (psychosocial assessment, barrier follow-up, resource referral) on days -180 to -1.",
+       "note cadence", NOTES_GENERATORS),
+    _c("days_since_triage_call", "count", True,
+       "Days from the most recent symptom-triage telephone call on days -180 to -1 to index; 180 when there is "
+       "none.", "note cadence", NOTES_GENERATORS),
     # Longitudinal stream summaries
     _c("crcl_slope_180", "continuous", False,
        "Least-squares slope of Cockcroft-Gault creatinine clearance (each creatinine result on days -180 to -1 "
@@ -452,8 +472,8 @@ def schema_markdown(generator: str | None = None) -> str:
     lines += [
         "",
         "Days are relative to the index date (day 0, the treatment decision); every record ends by day -1.",
-        "The `longitudinal_no_pros` and `pros_only` corpora reuse the patients of the `longitudinal` corpus",
-        "of the same name.",
+        "The `notes_only`, `longitudinal_no_pros`, and `pros_only` corpora reuse the patients of the",
+        "`longitudinal` corpus of the same name.",
         "",
         "## Contexts",
         "",

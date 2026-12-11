@@ -47,9 +47,9 @@ Two reference rows accompany every table: a zero prediction and the oracle
 constant ATE. Confidence intervals come from a two-stage cluster bootstrap
 with 10,000 replicates (`--n-boot`): patient worlds with replacement, then
 data-generating draws with replacement within each drawn world. A world is a
-`notes_only` corpus, or a `longitudinal` corpus together with the
-`longitudinal_no_pros` and `pros_only` corpora derived from it, which reuse its
-patients and query rows (the reader takes the parent from each corpus's
+`longitudinal` corpus together with the `notes_only`, `longitudinal_no_pros`,
+and `pros_only` corpora derived from it, which reuse its patients and query
+rows (the reader takes the parent from each corpus's
 `corpus.json` `derived_from`; `CohortSpec.cluster_key`, recorded as each
 record's `corpus_id`). A draw's cohorts (its context sizes, which share the
 corpus's query patients and the draw's true effects) are resampled together,
@@ -160,16 +160,25 @@ oracle columns are read) each add a `harness` block.
 validation and sealed-test cohorts. It never imports `oci` or `synthetic_data`
 and uses its own contexts, mechanisms, records, and HTTP clients. Each patient
 gets an event-driven record: a simulated timeline of primary-care, oncology,
-nursing, social-work, emergency, and inpatient encounters, lab draws, and
-pathology and imaging reports, whose cadence follows the patient's latent
-burden, frailty, and access, with daily notes through every admission and
+nursing, social-work, telephone and portal, emergency, and inpatient
+encounters, lab draws, and pathology and imaging reports, whose cadence follows
+the patient's latent burden, frailty, and access, with daily notes through every
+admission, triage calls that raise the next day's emergency-visit odds, and
 emergency vital signs that follow the presenting complaint. Every note-bearing
-encounter becomes one note (about 13 per patient at the median and 17 on
-average, with a long tail; there are no telephone or portal notes, which real
-pipelines filter out), written from a plan that fixes which facts each note states
-and shows the writer only earlier notes' encounter summaries, never their
-values. `notes_only` and `longitudinal` share this engine; `notes_only` keeps
-only the notes and takes its table values from what the notes state.
+encounter becomes one note (about 35 per patient at the median and 40 on
+average, with a long tail), and the records follow the realism contract in
+[`record_realism_targets_2026-12-11.md`](design_notes/record_realism_targets_2026-12-11.md)
+(about 12,000 words per patient at the median). A note is a list of sections:
+narrative sections the writer writes, sections copied verbatim from earlier
+notes (history, report diagnoses, the admission history), and sections code
+imports from the record (lab tables with reference ranges and earlier results,
+vital signs, medication and problem lists, review-of-systems and examination
+templates, boilerplate). The plan fixes which facts each narrative section
+states; the writer sees earlier notes' encounter summaries and the previous
+same-family note's narrative, never their values, and returns
+`[[Section name]]`-delimited text that QC checks before the note is assembled.
+Only `longitudinal` is rendered; `notes_only` keeps its notes, drops the
+structured streams, and takes its table values from what the notes state.
 
 The note writer is any chat model reached through an OpenAI-compatible server
 (`--writer openai`, the default; for example vLLM serving an open-weights model)
@@ -182,7 +191,7 @@ request: it always refuses Nemotron, Gemma, gpt-oss, and Qwen-family models,
 accepts Claude and Inkling models, and accepts any other family only when it is
 declared with `--allow-other-writer`; the identity it records goes into each
 corpus manifest. Four generators produce each arm in the Suite 2 row schema:
-`notes_only` and `longitudinal` (rendered), plus `longitudinal_no_pros` and
+`longitudinal` (rendered), plus `notes_only`, `longitudinal_no_pros`, and
 `pros_only` (derived deterministically from `longitudinal` at no extra LLM
 cost).
 
@@ -222,7 +231,7 @@ replace a field the generator sets) or `--writer databricks` (`--model` as the
 full gateway endpoint name, `--databricks-profile`, `--databricks-host`,
 `--effort` default `low`; Claude 5.5 models take no temperature, top-p, or
 seed, so a rerun is byte-identical only from the request cache);
-`--max-tokens` (default 2,048 for `openai` and 4,000 for the gateway, which
+`--max-tokens` (default 3,072 for `openai` and 4,000 for the gateway, which
 counts thinking), `--max-repairs` (repair requests per attempt at a failing
 note, default 3), `--max-restarts` (fresh attempts at a note whose repairs are
 exhausted, default 2), `--workers` (concurrent patients, default 32),
@@ -230,10 +239,11 @@ exhausted, default 2), `--workers` (concurrent patients, default 32),
 patient whose note still fails QC after its restarts is dropped; a corpus
 renders further blocks of patients until it has its kept patients, and its
 `drop_rule_met` flag records whether at most 10% of the rendered patients were
-dropped. The `report` subcommand prints, per corpus, the
+dropped. The `report` subcommand prints, per rendered corpus, the
 first-attempt fact pass rate, repairs by reason, restarts, drops, truncations,
 tokens, notes per kept patient, planned notes per patient, the kept fraction by
-planned-note-count bucket, and patients per hour.
+planned-note-count bucket, patients per hour, and the kept patients' notes and
+words per patient, the writer's share of the words, and words by note type.
 
 Inputs go to `artifacts/heldout_2026-12-09/{arm}/` (`--input-root`). Validation
 and pilot oracles sit beside their inputs; test-arm oracles, render caches, QC

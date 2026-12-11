@@ -65,7 +65,8 @@ DERIVED_COLUMNS = (
     "log_ldh_ratio",
     "polypharmacy",
 )
-#: Mechanism-specific stream & presence summaries dropped from the documented ceiling.
+#: Mechanism-specific stream, presence, and note-contact summaries dropped from the documented ceiling
+#: (the generic note-cadence and stream summaries replace them).
 MECHANISM_STREAM_SUMMARIES = (
     "crcl_slope_180",
     "ed_visits_90",
@@ -90,6 +91,12 @@ MECHANISM_STREAM_SUMMARIES = (
     "pro_burst_14d",
     "pro_count_180",
     "pro_recency_days",
+    "phone_contact_count_180",
+    "triage_call_count_90",
+    "portal_message_count_180",
+    "nursing_contact_count_180",
+    "social_work_note_count_180",
+    "days_since_triage_call",
 )
 #: World columns observable strictly from the PRO stream (used by ``pros_only`` engineered ceiling).
 PRO_ONLY_WORLD_COLUMNS = (

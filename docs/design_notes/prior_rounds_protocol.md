@@ -328,6 +328,14 @@ draws. The single run's deviation log records this.
   can train on synthetic training records with the same realism targets and a feature preset
   that keeps every note chunk. The tabular stage and its final checkpoint are unchanged; the
   launcher is stopped after the tabular stage writes its step-45,000 `checkpoint.pt`.
+- Held-out records (2026-12-11): the `heldout_2026-12-09` records now follow
+  `docs/design_notes/record_realism_targets_2026-12-11.md` (about 35 notes and 12,000 words per
+  patient at the median, telephone, portal, nursing, and social-work notes included, and notes
+  composed of narrative, copied-forward, and imported sections). Only `longitudinal` corpora
+  are rendered; `notes_only` corpora are derived from them (the same patients and notes, no
+  structured streams) and share their bootstrap cluster. The documented columns
+  (`heldout_bench_program_columns_v2`) add six contact-cadence columns. No heldout corpus had
+  been rendered at this design and both pools were empty after the second reset.
 - Program kind name (2026-12-11): the kind of a program over existing patient records is
   stored as `kind: "record"`, and `--kind record` is the only command-line name for it (the
   `table` and `multimodal` aliases are gone). The kind is part of the canonical form, so

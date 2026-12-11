@@ -27,7 +27,8 @@ from heldout_bench.export import (
     note_events,
 )
 from heldout_bench.mechanisms import build_draw
-from heldout_bench.qc import check_note, contradiction_checks
+from heldout_bench.qc import check_note as qc_check_note
+from heldout_bench.qc import contradiction_checks
 from heldout_bench.render import problems_for, render_patient
 from heldout_bench.scaffold import (
     NotePlan,
@@ -36,11 +37,17 @@ from heldout_bench.scaffold import (
     build_plan,
     insurance_fact,
 )
-from heldout_bench.transport import FakeChatClient, echo_note
 from heldout_bench.streams import sample_notes_only
+from heldout_bench.transport import FakeChatClient, echo_note
 from heldout_bench.world import INSURANCE_LEVELS, SES_BINARY, sample_traits
 
 WRITER = {"model": "fake-echo", "served": ["fake-echo"], "family": "fake"}
+
+def check_note(note, text, *args, **kwargs):
+    """QC of one narrative section holding ``text``."""
+
+    return qc_check_note(note, {"Note": text}, *args, **kwargs)
+
 
 
 def _max_window(days: list[int], window: int) -> int:
@@ -84,14 +91,19 @@ def test_note_cadence_features_match_the_exported_notes(report_arm, tmp_path):
             notes = row["notes"]
             note_days = _days(notes)
             headers = [n["text"].splitlines()[0] for n in notes]
-            # The pathology and imaging reports are delivered and counted.
+            # The pathology and imaging reports (and any interval imaging) are delivered and counted.
             assert sum("Pathology report" in h for h in headers) == 1, pid
-            assert sum("Imaging report" in h for h in headers) == 1, pid
-            clinical = [d for d, h in zip(note_days, headers) if "report" not in h.lower()]
+            assert sum("Imaging report" in h for h in headers) >= 1, pid
             stored = world.loc[pid]
             assert stored["note_count_180"] == sum(d >= -180 for d in note_days), (generator, pid)
-            assert stored["note_count_180"] == sum(d >= -180 for d in clinical) + 2
             assert stored["note_burst_14d"] == _max_window(note_days, 14), (generator, pid)
+            # The contact columns count the delivered telephone, portal, nursing, and social work notes.
+            def count(*titles, since=-180):
+                return sum(d >= since and any(t in h for t in titles) for d, h in zip(note_days, headers))
+            assert stored["phone_contact_count_180"] == count("Telephone encounter", "Patient portal message")
+            assert stored["portal_message_count_180"] == count("Patient portal message")
+            assert stored["nursing_contact_count_180"] == count("Oncology nursing")
+            assert stored["social_work_note_count_180"] == count("Oncology social work")
             if generator != "notes_only":
                 xm = [*set(_days(row["labs"])), *set(_days(row["vitals"])), *set(_days(row["encounters"])),
                       *set(note_days)]

@@ -1,7 +1,13 @@
-"""Deterministic note checks (spec section 5).
+"""Deterministic note checks (spec section 5; ``record_realism_v1``).
 
-``check_note`` evaluates every checked fact of a note on its rendered text and
-scans it for forbidden content; ``check_patient`` adds the latest-value
+The writer returns a note's narrative sections under ``[[Section name]]``
+header lines; ``parse_sections`` splits them and reports missing, unexpected,
+duplicated, or empty sections and text before the first header. Every check
+runs on the narrative text only: imported sections are built from the record
+and copied sections are verbatim text of earlier notes that passed these
+checks (``tests/test_heldout_bench_records.py`` checks the templates).
+``check_note`` evaluates every narrative fact of a note and scans its
+narrative for forbidden content; ``check_patient`` adds the latest-value
 ordering check across notes. Fact checks:
 
 * ``numeric``: a number within 60 characters of a synonym of the variable that
@@ -18,10 +24,16 @@ ordering check across notes. Fact checks:
   ``denied``.
 
 Strict lab checks also flag a lab, ECOG, or body-weight value written in a
-note that has no fact for it, and any value of the other laboratory tests (no
-plan lists them). Contradiction checks flag a note without a finding's fact
-that denies a present comorbidity, deficit, or SES barrier, that affirms an
-absent comorbidity, or that names an insurance tier other than the patient's.
+narrative that has no narrative fact for it (an imported laboratory table or
+weight is never restated), any value of the other laboratory tests (no plan
+lists them), and vital-sign values outside telephone and portal notes.
+Contradiction checks flag a narrative without a finding's fact that denies a
+present comorbidity, deficit, or SES barrier, that affirms an absent
+comorbidity, that names an insurance tier other than the patient's, or that
+states a different pack-year or drinks-per-week number than the record.
+History sections (``value_free``) may state no laboratory, ECOG, weight, or
+vital-sign value; notes written before the diagnosis may not mention cancer;
+and a record that does not document smoking or alcohol use may not mention it.
 """
 
 from __future__ import annotations
@@ -31,7 +43,8 @@ import re
 from typing import Any, Iterable
 
 from heldout_bench.contexts import CONTEXTS
-from heldout_bench.scaffold import ECOG_TERMS, NoteSpec, NotePlan
+from heldout_bench.scaffold import ECOG_TERMS, UNDOCUMENTED_PATTERNS, NoteSpec, NotePlan
+from heldout_bench.streams import PHONE_NOTE_TYPES
 from heldout_bench.world import COMORBIDITIES, DEFICITS, INSURANCE_PATTERNS, LABS, SES_BINARY
 
 WINDOW = 60
@@ -81,6 +94,23 @@ OTHER_LAB_TERMS = {
 }
 #: Words a body-weight value follows (``Wt 71.2 kg``); a note may state one only with a weight fact.
 WEIGHT_TERMS = ("weight", "wt", "body weight")
+#: Words a vital-sign value follows; only telephone and portal notes may write one (a home reading).
+VITAL_TERMS = ("temperature", "temp", "tmax", "t max", "blood pressure", "bp", "heart rate", "hr", "pulse",
+               "respiratory rate", "rr", "respirations", "spo2", "sp02", "o2 sat", "o2 sats", "oxygen saturation",
+               "saturation", "saturating", "sats")
+VITAL_PATTERNS = (
+    r"\b(?:[6-9]\d|1\d\d|2[0-4]\d)\s?/\s?(?:[3-9]\d|1[0-3]\d)\b(?!\s*(?:days?|weeks?))",  # 128/76
+    r"\bmm\s?hg\b", r"°", r"\b\d{2,3}(?:\.\d)?\s?degrees\b", r"\bfevers? (?:of|to|up to)\s*\d",
+    r"\b\d{2,3}\s?(?:bpm|beats per minute|breaths per minute)\b",
+)
+#: Words a note written before the diagnosis may not use (with the context's cancer name).
+CANCER_TERMS = (r"\bcancers?\b", r"\btumou?rs?\b", r"malignan", r"carcinoma", r"lymphoma", r"sarcoma",
+                r"leuka?emia", r"myeloma", r"mesothelioma", r"neoplas", r"metasta", r"oncolog", r"hodgkin",
+                r"neuroendocrine", r"\bblasts?\b")
+#: Header line of a narrative section in the writer's output.
+SECTION_HEADER = re.compile(r"^[ \t]*\[\[\s*([^\]\n]+?)\s*\]\][ \t]*:?[ \t]*$", re.MULTILINE)
+#: Fewest words a returned narrative section may have.
+MIN_RETURNED_WORDS = 3
 
 
 def forbidden_patterns(context_key: str) -> list[str]:
@@ -111,6 +141,62 @@ def _matches_value(x: float, value: float, decimals: int, factors: Iterable[floa
         if abs(round(x / factor, decimals) - value) < 10 ** (-decimals - 3):
             return True
     return False
+
+
+def parse_sections(text: str, expected: list[str]) -> tuple[dict[str, str], list[str]]:
+    """Split the writer's output on ``[[Section name]]`` lines (names compared case-insensitively).
+
+    Returns the sections found (by their expected names) and the structural
+    problems, phrased for a repair request.
+    """
+
+    by_key = {name.lower().rstrip(":").strip(): name for name in expected}
+    matches = list(SECTION_HEADER.finditer(text))
+    problems: list[str] = []
+    sections: dict[str, str] = {}
+    if not matches:
+        return {}, ["Start each section with its header line in double square brackets, for example "
+                    f"[[{expected[0]}]]" if expected else "Return the requested sections"]
+    if text[:matches[0].start()].strip():
+        problems.append(f"Write nothing before the first header line [[{expected[0]}]]")
+    for k, match in enumerate(matches):
+        key = match.group(1).lower().rstrip(":").strip()
+        body = text[match.end():matches[k + 1].start() if k + 1 < len(matches) else len(text)].strip()
+        name = by_key.get(key)
+        if name is None:
+            problems.append(f"Do not write a section named [[{match.group(1)}]]; write only the requested sections")
+            continue
+        if name in sections:
+            problems.append(f"Write the section [[{name}]] once")
+            continue
+        if len(body.split()) < MIN_RETURNED_WORDS:
+            problems.append(f"The section [[{name}]] is empty; write it")
+        sections[name] = body
+    for name in expected:
+        if name not in sections:
+            problems.append(f"Write the section [[{name}]]")
+    return sections, problems
+
+
+def _vital_values(text: str) -> list[str]:
+    """Vital-sign values written in ``text`` (numbers after a vital-sign word, or vital-sign notation)."""
+
+    hits = []
+    for term in VITAL_TERMS:
+        pattern = re.compile(
+            rf"(?<![A-Za-z]){re.escape(term)}(?![A-Za-z])\s*(?:[:=]|of|was|is|at|to)?\s*(\d+(?:\.\d+)?)",
+            re.IGNORECASE)
+        hits += [m.group(0) for m in pattern.finditer(text)]
+    for pattern in VITAL_PATTERNS:
+        hits += [m.group(0) for m in re.finditer(pattern, text, re.IGNORECASE)]
+    return hits
+
+
+def cancer_patterns(context_key: str) -> list[str]:
+    """What a note written before the diagnosis may not say."""
+
+    cancer = CONTEXTS[context_key].cancer
+    return [*CANCER_TERMS, rf"(?<![a-z]){re.escape(cancer.lower())}(?![a-z])"]
 
 
 def _adjacent_numbers(text: str, terms: Iterable[str]) -> list[float]:
@@ -188,12 +274,19 @@ class NoteQC:
     note_index: int
     failed: list[str] = field(default_factory=list)  # fact ids
     forbidden: list[str] = field(default_factory=list)  # matched text
-    unlisted: list[str] = field(default_factory=list)  # labs written without a fact
-    contradicted: list[str] = field(default_factory=list)  # findings stated with the wrong polarity
+    unlisted: list[str] = field(default_factory=list)  # values written without a narrative fact
+    contradicted: list[str] = field(default_factory=list)  # findings stated with the wrong polarity or value
+    structure: list[str] = field(default_factory=list)  # section problems (repair wording)
+    value_free: list[str] = field(default_factory=list)  # history sections that state a value
+    pre_diagnosis: list[str] = field(default_factory=list)  # cancer words in a note before the diagnosis
+    undocumented: list[str] = field(default_factory=list)  # undocumented history items mentioned
+
+    REASONS = ("failed", "forbidden", "unlisted", "contradicted", "structure", "value_free", "pre_diagnosis",
+               "undocumented")
 
     @property
     def passed(self) -> bool:
-        return not (self.failed or self.forbidden or self.unlisted or self.contradicted)
+        return not any(getattr(self, reason) for reason in self.REASONS)
 
 
 def find_forbidden(text: str, patterns: Iterable[str]) -> list[str]:
@@ -241,12 +334,26 @@ def contradiction_checks(plan: NotePlan) -> dict[str, dict[str, Any]]:
             if fact.variable == "insurance_tier" and check["type"] == "pattern":
                 out[fact.variable] = insurance_contradiction(_insurance_tier(check))
                 continue
+            if fact.variable in MNAR_NUMERIC and check["type"] == "numeric":
+                out[fact.variable] = {**check, "type": "inconsistent"}
+                continue
             if check["type"] != "affirmed":
                 continue
             item = items.get(fact.variable)
             out[fact.variable] = {"type": "negated", "terms": list(check["terms"]),
                                   "patterns": list(item.absent_patterns) if item else []}
     return out
+
+
+#: Partially documented history items whose number every note must agree with.
+MNAR_NUMERIC = ("pack_years", "alcohol_per_week")
+
+
+def _contradicts(check: dict[str, Any], text: str) -> bool:
+    if check["type"] == "inconsistent":
+        adjacent = _adjacent_numbers(text, check["terms"])
+        return any(not _matches_value(x, check["value"], check["decimals"], check["factors"]) for x in adjacent)
+    return check_fact(check, text)
 
 
 def _insurance_tier(check: dict[str, Any]) -> str:
@@ -258,14 +365,25 @@ def _insurance_tier(check: dict[str, Any]) -> str:
     raise ValueError(f"insurance fact patterns match no tier: {check['patterns']}")
 
 
-def check_note(note: NoteSpec, text: str, patterns: Iterable[str],
-               contradictions: dict[str, dict[str, Any]] | None = None) -> NoteQC:
-    result = NoteQC(note.index)
+def check_note(note: NoteSpec, sections: dict[str, str], patterns: Iterable[str],
+               contradictions: dict[str, dict[str, Any]] | None = None, *,
+               structure: list[str] | None = None, cancer: list[str] | None = None,
+               undocumented: Iterable[str] = ()) -> NoteQC:
+    """Check a note's narrative sections (``sections``: name -> text).
+
+    ``structure`` carries ``parse_sections``'s problems; ``cancer`` the
+    patterns a note written before the diagnosis may not match
+    (``cancer_patterns``); ``undocumented`` the history items the record does
+    not document (``NotePlan.undocumented``).
+    """
+
+    result = NoteQC(note.index, structure=list(structure or []))
+    text = "\n\n".join(sections.values())
     for fact in note.facts:
-        if fact.check is not None and not check_fact(fact.check, text):
+        if fact.check is not None and fact.placement == "narrative" and not check_fact(fact.check, text):
             result.failed.append(fact.fact_id)
     result.forbidden = find_forbidden(text, patterns)
-    stated = {f.variable for f in note.facts if f.check is not None}
+    stated = {f.variable for f in note.facts if f.check is not None and f.placement == "narrative"}
     for lab, spec in LABS.items():
         if lab not in stated and _adjacent_numbers(text, spec.terms):
             result.unlisted.append(lab)
@@ -276,10 +394,23 @@ def check_note(note: NoteSpec, text: str, patterns: Iterable[str],
     for name, terms in OTHER_LAB_TERMS.items():
         if _adjacent_numbers(text, terms):
             result.unlisted.append(name)
+    if note.note_type not in PHONE_NOTE_TYPES and _vital_values(text):
+        result.unlisted.append("vital_signs")
     carried = {f.variable for f in note.facts}
     for variable, check in (contradictions or {}).items():
-        if variable not in carried and check_fact(check, text):
+        if variable not in carried and _contradicts(check, text):
             result.contradicted.append(variable)
+    value_terms = (*(t for spec in LABS.values() for t in spec.terms), *ECOG_TERMS, *WEIGHT_TERMS,
+                   *(t for terms in OTHER_LAB_TERMS.values() for t in terms))
+    for section in note.narrative_sections():
+        body = sections.get(section.name, "")
+        if section.value_free and (_adjacent_numbers(body, value_terms) or _vital_values(body)):
+            result.value_free.append(section.name)
+    if note.encounter.get("pre_diagnosis") and cancer:
+        result.pre_diagnosis = find_forbidden(text, cancer)
+    for variable in undocumented:
+        if find_forbidden(text, UNDOCUMENTED_PATTERNS[variable]):
+            result.undocumented.append(variable)
     return result
 
 
@@ -315,11 +446,22 @@ class PatientQC:
             "forbidden_hits": sum(len(n.forbidden) for n in self.notes),
             "unlisted_values": sum(len(n.unlisted) for n in self.notes),
             "contradictions": sum(len(n.contradicted) for n in self.notes),
+            "structure_problems": sum(len(n.structure) for n in self.notes),
+            "value_free_problems": sum(len(n.value_free) for n in self.notes),
+            "pre_diagnosis_hits": sum(len(n.pre_diagnosis) for n in self.notes),
+            "undocumented_mentions": sum(len(n.undocumented) for n in self.notes),
         }
 
 
-def check_patient(plan: NotePlan, texts: list[str], context_key: str) -> PatientQC:
+def check_patient(plan: NotePlan, outputs: list[str], context_key: str) -> PatientQC:
+    """Check every note's raw writer output (``[[Section]]``-delimited)."""
+
     patterns = forbidden_patterns(context_key)
     opposite = contradiction_checks(plan)
-    notes = [check_note(note, text, patterns, opposite) for note, text in zip(plan.notes, texts)]
+    cancer = cancer_patterns(context_key)
+    notes = []
+    for note, output in zip(plan.notes, outputs):
+        sections, structure = parse_sections(output, [s.name for s in note.narrative_sections()])
+        notes.append(check_note(note, sections, patterns, opposite, structure=structure, cancer=cancer,
+                                undocumented=plan.undocumented))
     return PatientQC(notes=notes, ordering=ordering_ok(plan))

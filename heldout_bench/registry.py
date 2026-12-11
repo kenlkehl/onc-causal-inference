@@ -34,9 +34,11 @@ PUBLISHED_ENTROPY = {
     "pilot": 141421356237309504880168872420969807856,
 }
 SEALED_ARMS = ("test_iid", "test_shift")
-RENDERED_GENERATORS = ("notes_only", "longitudinal")
-DERIVED_GENERATORS = ("longitudinal_no_pros", "pros_only")
-GENERATORS = (*RENDERED_GENERATORS, *DERIVED_GENERATORS)
+#: The one rendered generator; the others are derived from its corpora at no LLM cost (``notes_only`` keeps
+#: the notes and drops the structured streams, and shares the longitudinal corpus's bootstrap cluster).
+RENDERED_GENERATORS = ("longitudinal",)
+DERIVED_GENERATORS = ("notes_only", "longitudinal_no_pros", "pros_only")
+GENERATORS = ("notes_only", "longitudinal", "longitudinal_no_pros", "pros_only")
 
 VALIDATION_CONTEXTS = ("hnscc", "dlbcl", "mesothelioma", "aml_older")
 SHIFT_CONTEXTS = ("anal_scc", "sarcoma", "net", "hodgkin")

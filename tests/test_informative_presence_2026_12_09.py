@@ -33,7 +33,8 @@ from heldout_bench import export as hb_export
 from heldout_bench import registry as hb_registry
 from heldout_bench.contexts import CONTEXTS
 from heldout_bench.mechanisms import Draw, build_draw
-from heldout_bench.qc import check_fact, check_note, contradiction_checks
+from heldout_bench.qc import check_fact, contradiction_checks
+from heldout_bench.qc import check_note as qc_check_note
 from heldout_bench.render import render_patient
 from heldout_bench.scaffold import NotePlan, NoteSpec, binary_facts, build_plan
 from heldout_bench.streams import (
@@ -82,6 +83,12 @@ ALL_MODALITIES = ("notes", "labs", "vitals", "encounters", "pros")
 
 # ---------------------------------------------------------------------------
 # 1. Explicit presence/burstiness/cadence features & partial-modality subsets
+
+def check_note(note, text, *args, **kwargs):
+    """QC of one narrative section holding ``text``."""
+
+    return qc_check_note(note, {"Note": text}, *args, **kwargs)
+
 
 
 def test_patient_presence_vector_and_note_cadence_detect_bursts_and_empty_streams():
@@ -559,10 +566,10 @@ def test_end_to_end_pilot_all_4_generators_equity_strata_and_ceilings(tmp_path, 
     groups = results["summary"]["groups"]
     for gen in ("notes_only", "longitudinal", "longitudinal_no_pros", "pros_only"):
         assert f"pilot/{gen}" in groups
-    # The derived corpora share their parent longitudinal world's bootstrap cluster.
+    # The derived corpora (notes_only included) share their parent longitudinal corpus's bootstrap cluster.
     clusters = {r["generator"]: r["corpus_id"] for r in results["records"]}
     assert clusters["longitudinal_no_pros"] == clusters["pros_only"] == clusters["longitudinal"] \
-        == f"pilot/longitudinal/{cid}" != clusters["notes_only"]
+        == clusters["notes_only"] == f"pilot/longitudinal/{cid}"
     # Mechanism-family subgroups and SES-barrier equity strata are populated
     assert any(":mech:E1" in k for k in groups)
     assert any(":mech:P1_burst" in k for k in groups)

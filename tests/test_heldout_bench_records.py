@@ -9,15 +9,33 @@ import numpy as np
 import pytest
 
 from heldout_bench.contexts import CONTEXTS
-from heldout_bench.prompts import note_messages, timeline_lines
-from heldout_bench.qc import check_note, contradiction_checks, find_forbidden, forbidden_patterns
-from heldout_bench.render import RenderSettings, problems_for, render_patient, request_seed
-from heldout_bench.scaffold import NOTE_TYPES, NotePlan, NoteSpec, binary_facts, build_plan
+from heldout_bench.prompts import TIMELINE_LIMIT, note_messages, prefix_lines, timeline_lines
+from heldout_bench.qc import (
+    cancer_patterns,
+    check_fact,
+    check_note,
+    contradiction_checks,
+    find_forbidden,
+    forbidden_patterns,
+    parse_sections,
+)
+from heldout_bench.render import RenderSettings, format_header, problems_for, render_patient, request_seed
+from heldout_bench.scaffold import (
+    NOTE_TARGETS,
+    NOTE_TYPES,
+    NotePlan,
+    NoteSpec,
+    Section,
+    binary_facts,
+    build_plan,
+    planned_words,
+)
 from heldout_bench.streams import (
     LONGITUDINAL_FEATURES,
     PRESENCE_FEATURES,
     PRO_ONLY_FEATURES,
     latest_lab_days,
+    notes_only_table,
     sample_longitudinal,
     sample_notes_only,
 )
@@ -39,8 +57,8 @@ def worlds():
 def test_records_write_many_notes_from_one_encounter_timeline(worlds, generator):
     world = worlds[generator]
     counts = np.array([len(r.notes) for r in world.patients])
-    # Calibrated for a median of about 13 notes with a heavy tail (admissions write a note a day).
-    assert 10 <= np.median(counts) <= 18 and np.percentile(counts, 90) >= 25
+    # record_realism_v1: a median of 30-45 notes with a heavy tail (admissions write a note a day).
+    assert 30 <= np.median(counts) <= 45 and np.percentile(counts, 90) >= 55
     types = {n.note_type for r in world.patients for n in r.notes}
     assert types == set(NOTE_TYPES)
     for record in world.patients:
@@ -182,7 +200,7 @@ def test_plans_place_static_facts_and_timelines_carry_no_values(worlds):
                 assert "ecog" not in checked
             content = note_messages(plan, note)[1]["content"]
             timeline = timeline_lines(plan, note)
-            assert len(timeline) <= 41
+            assert len(timeline) <= TIMELINE_LIMIT + 1
             assert all(int(re.match(r"- Day (-?\d+):", line).group(1)) <= note.day
                        for line in timeline if line.startswith("- Day"))
             # Timelines name earlier encounters; they never restate a value.
@@ -199,13 +217,17 @@ def test_qc_flags_unlisted_weights_and_affirmed_absent_comorbidities():
     ed = NoteSpec(index=1, day=-20, note_type="ed")
     plan = NotePlan("p", "x", "y", [consult, ed])
     opposite = contradiction_checks(plan)
-    assert check_note(ed, "Presents with cough in the setting of COPD exacerbation.", [], opposite).contradicted == ["copd"]
-    assert check_note(ed, "Presents with cough. No history of COPD.", [], opposite).passed
-    assert check_note(consult, "No COPD.", [], opposite).passed
-    problems = problems_for(plan, 1, check_note(ed, "COPD flare.", [], opposite))
+
+    def qc(note, text):
+        return check_note(note, {"History of present illness": text}, [], opposite)
+
+    assert qc(ed, "Presents with cough in the setting of COPD exacerbation.").contradicted == ["copd"]
+    assert qc(ed, "Presents with cough. No history of COPD.").passed
+    assert qc(consult, "No COPD.").passed
+    problems = problems_for(plan, 1, qc(ed, "COPD flare."))
     assert problems and "does not have this condition" in problems[0]
-    assert check_note(ed, "Wt 71.4 kg today.", [], opposite).unlisted == ["weight_kg"]
-    assert check_note(ed, "Lost 4.1% of body weight; weight loss of 3%.", [], opposite).passed
+    assert qc(ed, "Wt 71.4 kg today.").unlisted == ["weight_kg"]
+    assert qc(ed, "Lost 4.1% of body weight; weight loss of 3%.").passed
     patterns = forbidden_patterns("dlbcl")
     assert not find_forbidden("The patient will receive a call back from the nurse.", patterns)
     assert find_forbidden("The patient will receive treatment next week.", patterns)
@@ -256,3 +278,181 @@ def test_cli_writer_flags(tmp_path):
     args = parser.parse_args([*base, "--allow-fallback-writer", "--max-restarts", "4", "--temperature", "0.6"])
     assert args.allow_other_writer and args.max_restarts == 4 and args.temperature == 0.6
     assert parser.parse_args(base).max_restarts == RenderSettings.max_restarts
+
+
+# --------------------------------------------------------------------------
+# record_realism_v1: composition, sections, and the checks that keep them consistent
+# --------------------------------------------------------------------------
+
+
+def test_planned_note_lengths_and_writer_shares_meet_the_realism_targets(worlds):
+    world = worlds["longitudinal"]
+    words: dict[str, list[int]] = {}
+    narrative: dict[str, list[int]] = {}
+    for i in range(len(world.patients)):
+        for row in planned_words(build_plan(world, i, f"p{i}", np.random.default_rng(i))):
+            words.setdefault(row["note_type"], []).append(row["words"])
+            narrative.setdefault(row["note_type"], []).append(row["narrative"])
+    assert set(words) == set(NOTE_TYPES)
+    for note_type, values in words.items():
+        median, lo, hi, share = NOTE_TARGETS[note_type]
+        assert lo <= np.median(values) <= hi and abs(np.median(values) / median - 1) < 0.2, note_type
+        assert abs(sum(narrative[note_type]) / sum(values) - share) <= 0.12, note_type
+
+
+def test_every_narrative_fact_names_a_narrative_section_and_copies_point_back(worlds):
+    world = worlds["longitudinal"]
+    for i in range(80):
+        plan = build_plan(world, i, f"p{i}", np.random.default_rng(i))
+        for note in plan.notes:
+            names = {s.name for s in note.narrative_sections()}
+            assert names and len(names) == len(note.narrative_sections())
+            assert all(f.section in names for f in note.facts if f.placement == "narrative"), note.note_type
+            for section in note.sections:
+                if section.source == "copied":
+                    source = plan.notes[section.copy_from]
+                    assert section.copy_from < note.index
+                    origin = next(s for s in source.sections if s.name == (section.copy_section or section.name))
+                    # Copy-forward never carries a dated value: the origin is a value-free history section,
+                    # an imported block, or a diagnostic report's static findings.
+                    assert (origin.source == "imported" or origin.value_free
+                            or source.note_type in ("pathology", "imaging")), (note.note_type, section.name)
+                    assert section.words == origin.words
+
+
+def test_imported_sections_state_their_facts_and_never_contradict_the_record():
+    patients_per_context = 25
+    for key, context in CONTEXTS.items():
+        world = sample_longitudinal(context, patients_per_context, np.random.default_rng(7))
+        patterns = forbidden_patterns(key)
+        cancer = cancer_patterns(key)
+        # Binary disease findings and stage or grade statements (generic category words such as a primary
+        # site's organ name are not checked: "Lungs: clear to auscultation" states no primary site).
+        feature_patterns = []
+        for spec in context.features:
+            if spec.kind == "binary":
+                feature_patterns += [rf"(?<![a-z]){re.escape(t.lower())}(?![a-z])" for t in spec.terms]
+            elif spec.kind == "categorical" and ("stage" in spec.name or "grade" in spec.name):
+                feature_patterns += [p for pats in spec.level_patterns.values() for p in pats]
+        for i in range(patients_per_context):
+            plan = build_plan(world, i, f"p{i}", np.random.default_rng(i))
+            opposite = contradiction_checks(plan)
+            for note in plan.notes:
+                imported = "\n".join(s.text for s in note.sections if s.source == "imported")
+                for fact in note.facts:
+                    if fact.placement == "imported" and fact.check is not None:
+                        # Presence only: a discharge summary's admission table states earlier values too.
+                        check = {**fact.check, "strict": False}
+                        assert check_fact(check, imported), (key, note.note_type, fact.fact_id)
+                assert not find_forbidden(imported, patterns), (key, note.note_type)
+                assert not find_forbidden(imported, feature_patterns), (key, note.note_type,
+                                                                         find_forbidden(imported, feature_patterns))
+                carried = {f.variable for f in note.facts}
+                for variable, check in opposite.items():
+                    if check["type"] != "inconsistent" and variable not in carried:
+                        assert not check_fact(check, imported), (key, note.note_type, variable)
+                if note.encounter["pre_diagnosis"]:
+                    assert not find_forbidden(imported, cancer), (key, note.note_type)
+
+
+def test_parse_sections_reports_structure_problems():
+    expected = ["History of present illness", "Assessment"]
+    ok = "[[History of present illness]]\nSeen today for a cough.\n\n[[assessment]]:\nStable overall today."
+    sections, problems = parse_sections(ok, expected)
+    assert not problems and sections == {"History of present illness": "Seen today for a cough.",
+                                         "Assessment": "Stable overall today."}
+    _, problems = parse_sections("Preamble.\n[[History of present illness]]\nSeen for a cough today.", expected)
+    assert any("nothing before" in p for p in problems) and any("[[Assessment]]" in p for p in problems)
+    _, problems = parse_sections(ok + "\n[[Plan]]\nFollow up in clinic soon.", expected)
+    assert any("[[Plan]]" in p for p in problems)
+    _, problems = parse_sections("[[History of present illness]]\n\n[[Assessment]]\nStable overall today.", expected)
+    assert any("is empty" in p for p in problems)
+    assert parse_sections("No headers at all.", expected)[1]
+
+
+def test_section_checks_value_free_vitals_pre_diagnosis_and_undocumented():
+    pmh = Section("Past medical history", "narrative", words=40, value_free=True)
+    hpi = Section("History of present illness", "narrative", words=100)
+    note = NoteSpec(index=0, day=-200, note_type="primary_care", sections=[hpi, pmh],
+                    encounter={"pre_diagnosis": True})
+    cancer = cancer_patterns("dlbcl")
+
+    def qc(sections, **kwargs):
+        return check_note(note, sections, [], {}, cancer=cancer, **kwargs)
+
+    clean = {"History of present illness": "Cough for two weeks.", "Past medical history": "Hypertension."}
+    assert qc(clean).passed
+    assert qc({**clean, "Past medical history": "Hypertension. Hgb 11.2 last year."}).value_free == [
+        "Past medical history"]
+    assert qc({**clean, "History of present illness": "Cough. BP 142/88 today."}).unlisted == ["vital_signs"]
+    assert qc({**clean, "History of present illness": "Cough; concern for lymphoma."}).pre_diagnosis
+    assert qc({**clean, "History of present illness": "Cough. Former smoker."},
+              undocumented=["pack_years"]).undocumented == ["pack_years"]
+    phone = NoteSpec(index=1, day=-20, note_type="telephone",
+                     sections=[Section("Telephone encounter", "narrative", words=60)])
+    assert check_note(phone, {"Telephone encounter": "Reports temp 38.4 at home."}, [], {}).passed
+
+
+def test_rendered_notes_assemble_sections_and_copy_text_verbatim(worlds):
+    world = worlds["longitudinal"]
+    index = next(i for i, r in enumerate(world.patients) if any(n.note_type == "admission" for n in r.notes))
+    plan = build_plan(world, index, "p", np.random.default_rng(index))
+    rendered = render_patient(plan, FakeChatClient(echo_note), "dlbcl", 5)
+    assert rendered.kept and len(rendered.words) == len(plan.notes)
+
+    def split(note, text):
+        headers = [(s.name, format_header(s.name, plan.header_style)) for s in note.sections]
+        rest = text.split("\n", 1)[1]
+        out = {}
+        for k, (name, header) in enumerate(headers):
+            assert rest.startswith(header + "\n"), (note.note_type, name)
+            rest = rest[len(header) + 1:]
+            if k + 1 < len(headers):
+                body, rest = rest.split("\n\n" + headers[k + 1][1] + "\n", 1)
+                rest = headers[k + 1][1] + "\n" + rest
+            else:
+                body, rest = rest, ""
+            out[name] = body
+        return out
+
+    parts = [split(note, text) for note, text in zip(plan.notes, rendered.texts)]
+    copies = 0
+    for note, sections in zip(plan.notes, parts):
+        assert rendered.texts[note.index].startswith(note.header + "\n")
+        for section in note.sections:
+            if section.source == "imported":
+                assert sections[section.name] == section.text.strip()
+            elif section.source == "copied":
+                copies += 1
+                assert sections[section.name] == parts[section.copy_from][section.copy_section or section.name]
+    assert copies > 0
+
+
+def test_requests_share_a_prefix_across_a_patients_notes(worlds):
+    world = worlds["longitudinal"]
+    plan = build_plan(world, 0, "p0", np.random.default_rng(0))
+    clinical = [n for n in plan.notes if n.note_type not in ("pathology", "imaging", "interval_imaging")]
+    checked = 0
+    for a, b in zip(clinical, clinical[1:]):
+        if a.index == 0:  # the first note's timeline is the "- none" placeholder
+            continue
+        if b.index > TIMELINE_LIMIT:
+            break
+        prefix = "\n".join(prefix_lines(plan, a))
+        assert note_messages(plan, b)[1]["content"].startswith(prefix)
+        checked += 1
+    assert checked > 5
+
+
+def test_social_work_follows_ses_barriers_and_contact_columns_count_notes(worlds):
+    world = worlds["longitudinal"]
+    table = world.table
+    social = np.array([sum(n.note_type == "social_work" for n in r.notes) for r in world.patients])
+    ses = table["ses_barrier_score"].to_numpy()
+    assert social[ses >= 2].mean() > social[ses == 0].mean()
+    for i, record in enumerate(world.patients[:50]):
+        phone = sum(n.note_type in ("telephone", "portal") and n.day >= -180 for n in record.notes)
+        assert table["phone_contact_count_180"].iat[i] == phone
+        derived = notes_only_table(table.iloc[[i]], [record])
+        assert derived["phone_contact_count_180"].iat[0] == phone
+        assert not set(STREAM_SUMMARIES) - {"note_count_180", "note_burst_14d"} & set(derived.columns)

@@ -17,6 +17,7 @@ from heldout_bench.mechanisms import Draw, build_draw, choose_cut, modifier_valu
 from heldout_bench.projection import identified_ite, projected_ite
 from heldout_bench.prompts import note_messages
 from heldout_bench.qc import check_fact, find_forbidden, forbidden_patterns, ordering_ok
+from heldout_bench.qc import check_note as qc_check_note
 from heldout_bench.render import RenderSettings, render_patient
 from heldout_bench.scaffold import NotePlan, build_plan
 from heldout_bench.streams import sample_longitudinal, sample_notes_only, stream_columns
@@ -30,6 +31,12 @@ PACKAGE = REPO / "heldout_bench"
 
 # ---------------------------------------------------------------------------
 # Independence
+
+def check_note(note, text, *args, **kwargs):
+    """QC of one narrative section holding ``text``."""
+
+    return qc_check_note(note, {"Note": text}, *args, **kwargs)
+
 
 
 def _imports(path: Path) -> set[str]:
@@ -96,11 +103,17 @@ def test_schema_copies_match_their_sources():
 def test_ceiling_column_copies_match_the_world_and_documented_view():
     import pandas as pd
 
-    from heldout_bench.streams import LONGITUDINAL_FEATURES, PRESENCE_FEATURES, PRO_ONLY_FEATURES
+    from heldout_bench.streams import (
+        CONTACT_FEATURES,
+        LONGITUDINAL_FEATURES,
+        PRESENCE_FEATURES,
+        PRO_ONLY_FEATURES,
+    )
     from heldout_bench.world import DEFICIT_COLUMNS, DEFICITS, add_derived, documented_view
     from oci.evaluation import sealed_ceiling
 
-    expected_stream_summaries = set(LONGITUDINAL_FEATURES) | set(PRESENCE_FEATURES) | set(PRO_ONLY_FEATURES)
+    expected_stream_summaries = (set(LONGITUDINAL_FEATURES) | set(PRESENCE_FEATURES) | set(PRO_ONLY_FEATURES)
+                                 | set(CONTACT_FEATURES))
     assert set(sealed_ceiling.MECHANISM_STREAM_SUMMARIES) == expected_stream_summaries
     derived_deficits = set(DEFICIT_COLUMNS) - {d.name for d in DEFICITS}
     for key, context in CONTEXTS.items():
@@ -406,7 +419,6 @@ def test_fact_checks(check, text, expected):
 
 
 def test_unlisted_lab_values_are_flagged():
-    from heldout_bench.qc import check_note
     from heldout_bench.scaffold import Fact, NoteSpec, numeric_check
 
     note = NoteSpec(index=0, day=-5, note_type="progress",
@@ -418,7 +430,7 @@ def test_unlisted_lab_values_are_flagged():
 
 
 def test_denials_of_present_findings_are_flagged():
-    from heldout_bench.qc import check_note, contradiction_checks
+    from heldout_bench.qc import contradiction_checks
     from heldout_bench.scaffold import NotePlan, NoteSpec, binary_facts, medication_text
     from heldout_bench.world import COMORBIDITIES, DEFICITS
 
