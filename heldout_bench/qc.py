@@ -44,7 +44,7 @@ from typing import Any, Iterable
 
 from heldout_bench.contexts import CONTEXTS
 from heldout_bench.scaffold import ECOG_TERMS, UNDOCUMENTED_PATTERNS, NoteSpec, NotePlan
-from heldout_bench.streams import PHONE_NOTE_TYPES
+from heldout_bench.modalities import PHONE_NOTE_TYPES
 from heldout_bench.world import COMORBIDITIES, DEFICITS, INSURANCE_PATTERNS, LABS, SES_BINARY
 
 WINDOW = 60
@@ -425,7 +425,7 @@ def ordering_ok(plan: NotePlan) -> bool:
                 latest_day[fact.variable] = note.day
             elif fact.kind == "superseded":
                 superseded_days.setdefault(fact.variable, []).append(note.day)
-    # Variables whose latest value is only in a structured stream have no causal note fact.
+    # Variables whose latest value is only in a structured modality have no causal note fact.
     return all(all(d < latest_day[v] for d in days) for v, days in superseded_days.items() if v in latest_day)
 
 

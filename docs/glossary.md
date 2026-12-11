@@ -330,6 +330,19 @@ relative to the index date and never calendar dates, writes the result to
 `OUTPUT_DIR/input/analysis_cohort.parquet`, and counts every dropped note by
 reason. See [Configuration](configuration.md#notes).
 
+### Modality
+
+One kind of data in a patient record: `notes`, `labs`, `encounters`, `vitals`,
+or `pros` (PRO-CTCAE forms), each a dated event list in the canonical row
+schema. The four modalities other than `notes` are the structured modalities.
+"Stream" is reserved for the sources of the multimodal model's training
+episodes (Stream A: MMAI v23 charts; Stream B: the `synthetic_data` longitudinal
+simulator). A few saved names still contain "stream" because checkpoints,
+presets, or pre-registered files record them: the encoder attribute `streams`
+(state-dict keys), the note input channel (`enable_note_numeric_stream`,
+`NoteNumericStreamData`), and the `text_stream` baseline suite
+(`TextStreamFeaturizer`).
+
 ### Stage 1 and Stage 2
 
 **Stage 1** fits text models that point to parts of the clinical record related

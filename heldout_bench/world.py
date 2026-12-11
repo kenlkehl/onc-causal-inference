@@ -8,7 +8,7 @@ documented (MNAR) variables, and the context's disease features. Latent access
 ``A`` reaches the data only through the documented SES indicators. Values are
 rounded to their written precision when sampled. The dated record (encounters,
 labs, vitals, PROs, and one note per note-bearing encounter) is simulated in
-``streams.py``, which replaces the lab, ECOG, and weight columns with what the
+``modalities.py``, which replaces the lab, ECOG, and weight columns with what the
 record documents and computes the note-cadence features
 (``NOTE_CADENCE_COLUMNS``) from the delivered notes. Derived
 quantities (creatinine clearance, frailty index, SES barrier count, Calvert
@@ -172,8 +172,8 @@ SES_BINARY: tuple[BinaryItem, ...] = (
 DEFICIT_COLUMNS = tuple(d.name for d in DEFICITS) + ("polypharmacy",)
 SES_COLUMNS = ("insurance_tier", *(s.name for s in SES_BINARY))
 MNAR_VARIABLES = ("pack_years", "alcohol_per_week", "weight_loss_pct")
-#: Note-cadence columns every record with notes documents (``streams.note_cadence`` and
-#: ``streams.contact_features``); missing in a trait table until the record is simulated.
+#: Note-cadence columns every record with notes documents (``modalities.note_cadence`` and
+#: ``modalities.contact_features``); missing in a trait table until the record is simulated.
 NOTE_CADENCE_COLUMNS = (
     "note_count_180",
     "note_burst_14d",
@@ -188,7 +188,7 @@ NOTE_CADENCE_COLUMNS = (
 
 @dataclass
 class World:
-    """One corpus's patients: the covariate table (records are added by ``streams.py``)."""
+    """One corpus's patients: the covariate table (records are added by ``modalities.py``)."""
 
     context: ContextSpec
     table: pd.DataFrame
@@ -294,7 +294,7 @@ def sample_traits(context: ContextSpec, n: int, rng: np.random.Generator) -> Wor
     """Sample the static traits of ``n`` patients of a context.
 
     Latest lab and ECOG values are sampled directly here and anchor the daily
-    latent paths at index; the record simulation (``streams.py``) replaces them
+    latent paths at index; the record simulation (``modalities.py``) replaces them
     with what each record documents and fills in the note-cadence columns,
     which stay missing here (``NOTE_CADENCE_COLUMNS``).
     """
@@ -468,7 +468,7 @@ def ordinal_code(frame: pd.DataFrame, context: ContextSpec, name: str) -> np.nda
 
 
 def documented_view(frame: pd.DataFrame, context: ContextSpec) -> pd.DataFrame:
-    """What the notes (and structured streams when present) document for each patient."""
+    """What the notes (and structured modalities when present) document for each patient."""
 
     cols: dict[str, Any] = {}
     for name in ("age", "male", "weight_kg", "height_cm", "ecog", "medication_count",
@@ -493,7 +493,7 @@ def documented_view(frame: pd.DataFrame, context: ContextSpec) -> pd.DataFrame:
         "pro_dropoff_60d",
         "pro_burst_14d",
         "pro_completion_rate",
-        "has_pro_stream",
+        "has_pro_modality",
         "cross_modal_burst_7d",
         "pro_pain_mean",
         "pro_dyspnea_mean",

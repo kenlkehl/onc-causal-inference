@@ -59,7 +59,7 @@ PRO_ONLY_CANDIDATES = (
     "pro_fatigue_slope",
     "pro_dropoff_60d",
     "pro_burst_14d",
-    "has_pro_stream",
+    "has_pro_modality",
     "pro_count_180",
     "pro_recency_days",
 )
@@ -93,8 +93,8 @@ CLASS_SOURCES = {
     "E2": ("ses_barrier_score", "insurance_tier", "transport_barrier",
            "financial_distress", "outside_fragmented_care"),
     "P1_burst": ("lab_burst_14d", "lab_cadence_ratio"),
-    "P2_dropout": ("pro_dropoff_60d", "pro_completion_rate", "has_pro_stream"),
-    "P2_pro_only": ("pro_dropoff_60d", "pro_burst_14d", "has_pro_stream", "pro_count_180"),
+    "P2_dropout": ("pro_dropoff_60d", "pro_completion_rate", "has_pro_modality"),
+    "P2_pro_only": ("pro_dropoff_60d", "pro_burst_14d", "has_pro_modality", "pro_count_180"),
     "P3_cross": ("note_burst_14d", "note_count_180"),
     "mnar": (),
     "latent": ("latent_frailty",),
@@ -718,7 +718,7 @@ def build_modifier(cls: str, table: pd.DataFrame, context: ContextSpec, rng: np.
         x, spec = src("ses_barrier_score")
         return _quadratic(x, spec, rng) if rng.random() < 0.5 else _saturating(x, spec, "ascending")
     if cls == "P1_burst":
-        # Within-stream lab burstiness / cadence with nonlinear & interacting forms.
+        # Within-modality lab burstiness / cadence with nonlinear & interacting forms.
         mode = str(rng.choice(["pure_nl", "interact", "conjunction"], p=[0.45, 0.40, 0.15]))
         col = str(rng.choice(["lab_burst_14d", "lab_cadence_ratio"]))
         x, spec = src(col)
@@ -756,7 +756,7 @@ def build_modifier(cls: str, table: pd.DataFrame, context: ContextSpec, rng: np.
             return {**c_spec, "form": "identity", "prevalence": prev}
         return _diverse_single_modifier(x, spec, "below", rng)
     if cls == "P2_pro_only":
-        # 100% identifiable strictly from the PRO stream alone (clinical PRO + PRO presence/dropout).
+        # 100% identifiable strictly from the PRO modality alone (clinical PRO + PRO presence/dropout).
         mode = str(rng.choice(["dropout_nl", "presence_nl", "interact_pres_clin", "interact_clin", "conjunction"],
                               p=[0.25, 0.20, 0.25, 0.15, 0.15]))
         if mode == "dropout_nl":
@@ -1085,7 +1085,7 @@ def _forced_nuisance_columns(cls: str, generator: str, table: pd.DataFrame,
             if role in ("confounder", "prognostic"):
                 y_force.append(col)
     elif cls == "P2_dropout":
-        opts = [c for c in ("pro_dropoff_60d", "pro_completion_rate", "has_pro_stream") if c in table.columns]
+        opts = [c for c in ("pro_dropoff_60d", "pro_completion_rate", "has_pro_modality") if c in table.columns]
         if opts:
             col = str(rng.choice(opts))
             role = str(rng.choice(["confounder", "prognostic", "instrument"], p=[0.55, 0.25, 0.20]))
@@ -1094,7 +1094,7 @@ def _forced_nuisance_columns(cls: str, generator: str, table: pd.DataFrame,
             if role in ("confounder", "prognostic"):
                 y_force.append(col)
     elif cls == "P2_pro_only":
-        opts = [c for c in ("pro_dropoff_60d", "pro_burst_14d", "pro_count_180", "has_pro_stream")
+        opts = [c for c in ("pro_dropoff_60d", "pro_burst_14d", "pro_count_180", "has_pro_modality")
                 if c in table.columns]
         if opts:
             col = str(rng.choice(opts))

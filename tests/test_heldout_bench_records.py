@@ -9,6 +9,15 @@ import numpy as np
 import pytest
 
 from heldout_bench.contexts import CONTEXTS
+from heldout_bench.modalities import (
+    LONGITUDINAL_FEATURES,
+    PRESENCE_FEATURES,
+    PRO_ONLY_FEATURES,
+    latest_lab_days,
+    notes_only_table,
+    sample_longitudinal,
+    sample_notes_only,
+)
 from heldout_bench.prompts import TIMELINE_LIMIT, note_messages, prefix_lines, timeline_lines
 from heldout_bench.qc import (
     cancer_patterns,
@@ -30,19 +39,10 @@ from heldout_bench.scaffold import (
     build_plan,
     planned_words,
 )
-from heldout_bench.streams import (
-    LONGITUDINAL_FEATURES,
-    PRESENCE_FEATURES,
-    PRO_ONLY_FEATURES,
-    latest_lab_days,
-    notes_only_table,
-    sample_longitudinal,
-    sample_notes_only,
-)
 from heldout_bench.transport import FakeChatClient, OpenAIChatClient, _payload, echo_note, request_key
 from heldout_bench.world import COMORBIDITIES, LABS, note_cadence, sample_traits
 
-STREAM_SUMMARIES = set(LONGITUDINAL_FEATURES) | set(PRESENCE_FEATURES) | set(PRO_ONLY_FEATURES)
+MODALITY_SUMMARIES = set(LONGITUDINAL_FEATURES) | set(PRESENCE_FEATURES) | set(PRO_ONLY_FEATURES)
 
 
 @pytest.fixture(scope="module")
@@ -141,7 +141,7 @@ def test_primary_care_never_draws_ldh_and_ldh_has_a_physiological_floor(worlds):
     assert traits.min() >= 100 and abs(float(traits.median()) - 205) < 15
 
 
-def test_lab_and_nurse_visits_have_streams_but_no_note(worlds):
+def test_lab_and_nurse_visits_have_modalities_but_no_note(worlds):
     world = worlds["longitudinal"]
     found = 0
     for record in world.patients:
@@ -161,7 +161,7 @@ def test_notes_only_table_is_what_the_notes_state(worlds):
     world = worlds["notes_only"]
     table = world.table
     assert sorted(table.columns) == sorted(sample_traits(CONTEXTS["dlbcl"], 5, np.random.default_rng(0)).table.columns)
-    assert not STREAM_SUMMARIES & (set(table.columns) - {"note_count_180", "note_burst_14d"})
+    assert not MODALITY_SUMMARIES & (set(table.columns) - {"note_count_180", "note_burst_14d"})
     for i, record in enumerate(world.patients[:80]):
         plan = build_plan(world, i, f"p{i}", np.random.default_rng(i))
         stated: dict[str, list[tuple[int, float, str]]] = {}
@@ -455,4 +455,4 @@ def test_social_work_follows_ses_barriers_and_contact_columns_count_notes(worlds
         assert table["phone_contact_count_180"].iat[i] == phone
         derived = notes_only_table(table.iloc[[i]], [record])
         assert derived["phone_contact_count_180"].iat[0] == phone
-        assert not set(STREAM_SUMMARIES) - {"note_count_180", "note_burst_14d"} & set(derived.columns)
+        assert not set(MODALITY_SUMMARIES) - {"note_count_180", "note_burst_14d"} & set(derived.columns)

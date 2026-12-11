@@ -397,7 +397,7 @@ def check_note(plan: NotePlan, raw: str | None, truth: PatientTruth) -> QCResult
             result.fail("contradiction_insurance", f"the narrative mentions {hit.group(0)!r}, but the patient's "
                                                    "insurance is documented differently")
 
-    # Code-built sections: copies verbatim and value-free; imported values equal the streams.
+    # Code-built sections: copies verbatim and value-free; imported values equal the structured modalities.
     for s in plan.sections:
         if s.source == COPIED and not s.text:
             result.fail("copied_verbatim", f"copied section {s.key} is empty")
@@ -424,7 +424,7 @@ _LABEL_TO_COMPONENT = {v: k for k, v in LAB_LABELS.items()}
 
 
 def verify_imported(plan: NotePlan, section, truth: PatientTruth) -> list[str]:
-    """Imported lab tables and vital-sign blocks restate the stream values of the note's day."""
+    """Imported lab tables and vital-sign blocks restate the structured values of the note's day."""
     problems = []
     if section.kind == "labs":
         day_values = {}
@@ -438,7 +438,7 @@ def verify_imported(plan: NotePlan, section, truth: PatientTruth) -> list[str]:
             if comp is None or comp not in day_values:
                 problems.append(f"imported lab {row.group('name')} has no result on the note's day")
             elif abs(float(row.group("value")) - day_values[comp]) > 1e-9 or row.group("unit") != LAB_UNITS[comp]:
-                problems.append(f"imported lab {row.group('name')} differs from the lab stream")
+                problems.append(f"imported lab {row.group('name')} differs from the lab modality")
     elif section.kind == "vitals":
         v = truth.vitals.get(plan.day)
         if v is None:
@@ -451,7 +451,7 @@ def verify_imported(plan: NotePlan, section, truth: PatientTruth) -> list[str]:
         for name, pat in _VITAL_ITEMS.items():
             m = pat.search(section.text)
             if m is None or tuple(float(g) for g in m.groups()) != tuple(float(x) for x in expect[name]):
-                problems.append(f"imported vital {name} differs from the vital-sign stream")
+                problems.append(f"imported vital {name} differs from the vital-sign modality")
     return problems
 
 

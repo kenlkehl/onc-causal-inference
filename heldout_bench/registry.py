@@ -35,7 +35,7 @@ PUBLISHED_ENTROPY = {
 }
 SEALED_ARMS = ("test_iid", "test_shift")
 #: The one rendered generator; the others are derived from its corpora at no LLM cost (``notes_only`` keeps
-#: the notes and drops the structured streams, and shares the longitudinal corpus's bootstrap cluster).
+#: the notes and drops the structured modalities, and shares the longitudinal corpus's bootstrap cluster).
 RENDERED_GENERATORS = ("longitudinal",)
 DERIVED_GENERATORS = ("notes_only", "longitudinal_no_pros", "pros_only")
 GENERATORS = ("notes_only", "longitudinal", "longitudinal_no_pros", "pros_only")
@@ -200,7 +200,7 @@ def draw_schedule(arm: str, generator: str) -> list[tuple[str, str]]:
 
     if generator == "pros_only":
         if arm in ("validation", "test_iid", "test_shift"):
-            # 8 draws/corpus: 100% identifiable strictly from the PRO stream alone.
+            # 8 draws/corpus: 100% identifiable strictly from the PRO modality alone.
             return [("P2_pro_only", p)] * 8
 
     raise ValueError(f"unknown arm/generator combination ({arm!r}, {generator!r})")

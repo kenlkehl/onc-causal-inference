@@ -24,7 +24,7 @@ from oci.models.lossless_tokenization import SemanticTruncationError
 from oci.longitudinal.cli import main, predict
 from oci.longitudinal.events import (
     PRO_INDEX,
-    STREAMS,
+    MODALITIES,
     binary_observations,
     event_times,
     lab_features,
@@ -174,7 +174,7 @@ def test_gradients_time_and_note_attention_pooling(model):
             if event["delta_years"] is not None:
                 event["delta_years"] *= 2
         assert not torch.allclose(model.patient([rows[0]]), model.patient([changed]))
-        empty = {key: [] for key in STREAMS}
+        empty = {key: [] for key in MODALITIES}
         assert torch.isfinite(model.patient([empty, rows[0]])).all()
     # Index-day events (day_from_index == 0) and omitted delta_years are allowed for real EHRs.
     times = event_times([{"day_from_index": -10}, {"day_from_index": 0}])
@@ -256,7 +256,7 @@ def test_pro_scores_timing_and_empty_history(model):
     with pytest.raises(ValueError, match="seven-day"):
         pro_vector({**form(1), "recall_days": 30})
 
-    row = {s: [] for s in STREAMS if s != "pros"}
+    row = {s: [] for s in MODALITIES if s != "pros"}
     rows = [
         row,
         {**row, "pros": []},
@@ -378,14 +378,14 @@ def test_train_resume_and_unlabeled_inference(note_model, tmp_path):
     table = pq.read_table(data)
     qpath, cpath = tmp_path / "queries.parquet", tmp_path / "context.parquet"
     # Deliberately give queries a different patient_id type (string) than context (int64).
-    q_table = table.slice(5).select(["patient_id", *STREAMS])
+    q_table = table.slice(5).select(["patient_id", *MODALITIES])
     q_table = q_table.set_column(
         0, "patient_id", pa.array([f"q_{i}" for i in q_table["patient_id"].to_pylist()])
     )
     pq.write_table(q_table, qpath)
     pq.write_table(
         table.slice(0, 5).select(
-            ["patient_id", *STREAMS, "treatment_indicator", "outcome_indicator"]
+            ["patient_id", *MODALITIES, "treatment_indicator", "outcome_indicator"]
         ),
         cpath,
     )
@@ -420,7 +420,7 @@ def test_train_resume_and_unlabeled_inference(note_model, tmp_path):
 
     # Verify disjointness check on same-type IDs.
     overlap_q = tmp_path / "overlap_queries.parquet"
-    pq.write_table(table.slice(5).select(["patient_id", *STREAMS]), overlap_q)
+    pq.write_table(table.slice(5).select(["patient_id", *MODALITIES]), overlap_q)
     with pytest.raises(ValueError, match="disjoint"):
         predict(model, data, overlap_q, tmp_path / "bad.parquet")
 
@@ -448,7 +448,7 @@ def test_train_resume_and_unlabeled_inference(note_model, tmp_path):
     )
 
 
-def test_four_stream_checkpoint_keeps_its_four_stream_architecture(note_model, tmp_path):
+def test_four_modality_checkpoint_keeps_its_four_modality_architecture(note_model, tmp_path):
     legacy = CausalStudyModel(
         AutoModel.from_pretrained(note_model),
         AutoTokenizer.from_pretrained(note_model),
@@ -863,7 +863,7 @@ def test_tinybert_encoder_attention_pooling_and_lossless_long_note_windowing(tmp
 
 
 def test_longitudinal_trajectory_slopes_and_observational_loocv_ridge_baseline():
-    from oci.longitudinal.events import LAB_INDEX, lab_stream_summary, vital_stream_summary
+    from oci.longitudinal.events import LAB_INDEX, lab_modality_summary, vital_modality_summary
     from oci.longitudinal.training import _ridge_t_learner_cate
 
     # Rising vs falling creatinine over 180 days must produce opposite-signed slopes.
@@ -876,8 +876,8 @@ def test_longitudinal_trajectory_slopes_and_observational_loocv_ridge_baseline()
         {"day_from_index": 0, "panel": "BMP", "results": [{"component": "creatinine", "value": 0.8, "unit": "mg/dL"}]},
     ]
     cr_slope_idx = 4 * LAB_INDEX["creatinine"] + 2
-    assert lab_stream_summary(rising)[cr_slope_idx] > 0.5
-    assert lab_stream_summary(falling)[cr_slope_idx] < -0.5
+    assert lab_modality_summary(rising)[cr_slope_idx] > 0.5
+    assert lab_modality_summary(falling)[cr_slope_idx] < -0.5
 
     # Weight loss over a year must yield a clearly negative slope.
     w_loss = [
@@ -885,7 +885,7 @@ def test_longitudinal_trajectory_slopes_and_observational_loocv_ridge_baseline()
         {"day_from_index": -180, "weight_kg": 77.0},
         {"day_from_index": 0, "weight_kg": 70.0},
     ]
-    assert vital_stream_summary(w_loss)[2] < -0.3
+    assert vital_modality_summary(w_loss)[2] < -0.3
 
     # Observational LOO-CV Ridge baseline stays well-regularized when N_ctx < d_summary.
     rows, _ = simulate_episode(19, 1, True, 96)
@@ -1058,7 +1058,7 @@ def test_per_slot_note_temporal_log_uniform_sampling_and_eval_context_size(
 
     # Reversing progression order of two distinct notes or shifting timestamps changes note slots.
     m.eval()
-    base_row = {s: [] for s in STREAMS}
+    base_row = {s: [] for s in MODALITIES}
     p_a = {
         **base_row,
         "notes": [
@@ -1507,7 +1507,7 @@ def test_block_ridge_and_cross_fit_adaptation(note_model, tmp_path):
     tbl = pq.read_table(data)
     cpath, qpath = tmp_path / "ctx.parquet", tmp_path / "qry.parquet"
     pq.write_table(tbl.slice(0, 12), cpath)
-    pq.write_table(tbl.slice(12).select(["patient_id", *STREAMS]), qpath)
+    pq.write_table(tbl.slice(12).select(["patient_id", *MODALITIES]), qpath)
     sep_out = tmp_path / "sep_preds.parquet"
     main(
         [

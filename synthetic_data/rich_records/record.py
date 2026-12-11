@@ -1,7 +1,7 @@
 """The canonical patient row: ``patient_id, clinical_text, notes, labs, encounters, vitals, pros``.
 
-Every stream event carries an integer ``day_from_index`` (at most -1) and ``delta_years``, the gap
-to the stream's previous event in years (None for the first event), and each stream is sorted by
+Every modality event carries an integer ``day_from_index`` (at most -1) and ``delta_years``, the gap
+to the modality's previous event in years (None for the first event), and each modality is sorted by
 day. The Arrow schema matches the longitudinal featurizer's reader.
 """
 
@@ -23,7 +23,7 @@ from .contract import (
 _CLOCK = [("day_from_index", pa.int32()), ("delta_years", pa.float64())]
 
 
-def _stream(*fields) -> pa.DataType:
+def _events(*fields) -> pa.DataType:
     return pa.list_(pa.struct([*_CLOCK, *fields]))
 
 
@@ -32,13 +32,13 @@ _RESPONSE = pa.struct([("symptom", pa.string()), ("attribute", pa.string()), ("s
 RECORD_SCHEMA = pa.schema([
     ("patient_id", pa.int64()),
     ("clinical_text", pa.string()),
-    ("notes", _stream(("text", pa.string()))),
-    ("labs", _stream(("panel", pa.string()), ("results", pa.list_(_RESULT)))),
-    ("encounters", _stream(("setting", pa.string()), ("icd10cm", pa.list_(pa.string())),
+    ("notes", _events(("text", pa.string()))),
+    ("labs", _events(("panel", pa.string()), ("results", pa.list_(_RESULT)))),
+    ("encounters", _events(("setting", pa.string()), ("icd10cm", pa.list_(pa.string())),
                            ("cpt", pa.list_(pa.string())))),
-    ("vitals", _stream(("weight_kg", pa.float64()), ("temperature_c", pa.float64()),
+    ("vitals", _events(("weight_kg", pa.float64()), ("temperature_c", pa.float64()),
                        *((name, pa.int16()) for name in VITAL_FIELDS[2:]))),
-    ("pros", _stream(("instrument", pa.string()), ("recall_days", pa.int8()), ("responses", pa.list_(_RESPONSE)))),
+    ("pros", _events(("instrument", pa.string()), ("recall_days", pa.int8()), ("responses", pa.list_(_RESPONSE)))),
 ])
 
 
@@ -49,7 +49,7 @@ def with_clock(events: list[dict]) -> list[dict]:
     for event in events:
         day = int(event["day_from_index"])
         if day > -1 or (previous is not None and day < previous):
-            raise ValueError("stream events must be sorted by day and end by day -1")
+            raise ValueError("modality events must be sorted by day and end by day -1")
         gap = None if previous is None else (day - previous) / DAYS_PER_YEAR
         out.append({"day_from_index": day, "delta_years": gap, **{k: v for k, v in event.items()
                                                                   if k != "day_from_index"}})
@@ -58,7 +58,7 @@ def with_clock(events: list[dict]) -> list[dict]:
 
 
 def build_record(sim, notes: list[tuple[int, str]]) -> dict:
-    """One patient's row from the simulated streams and the rendered notes (day, text) in note order."""
+    """One patient's row from the simulated modalities and the rendered notes (day, text) in note order."""
     note_events = [{"day_from_index": day, "text": text} for day, text in notes]
     labs = []
     for day in sorted(sim.labs):

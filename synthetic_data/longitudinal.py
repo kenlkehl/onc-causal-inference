@@ -36,9 +36,9 @@ from .generator import (
 from .llm_client import LLMClient, unwrap_plain_text_document
 from .longitudinal_history import (
     DAYS_PER_YEAR,
-    LEGACY_STREAMS,
+    LEGACY_MODALITIES,
     PRESENCE_REGIMES,
-    STREAMS,
+    MODALITIES,
     history_features,
     presence_feature_dict,
     simulate_history,
@@ -120,14 +120,14 @@ NOTE_SEPARATOR = "\n\n<new_note>\n\n"
 def _schema(features, include_pros):
     clock = [("day_from_index", pa.int32()), ("delta_years", pa.float64())]
 
-    def stream(*fields):
+    def event_list(*fields):
         return pa.list_(pa.struct([*clock, *fields]))
 
     result = pa.struct([("component", pa.string()), ("value", pa.float64()), ("unit", pa.string())])
     response = pa.struct(
         [("symptom", pa.string()), ("attribute", pa.string()), ("score", pa.int8())]
     )
-    survey = stream(
+    survey = event_list(
         ("instrument", pa.string()), ("recall_days", pa.int8()), ("responses", pa.list_(response))
     )
     vital_fields = [
@@ -143,11 +143,11 @@ def _schema(features, include_pros):
     return pa.schema(
         [
             ("patient_id", pa.int64()),
-            ("notes", stream(("text", pa.string()))),
-            ("labs", stream(("panel", pa.string()), ("results", pa.list_(result)))),
+            ("notes", event_list(("text", pa.string()))),
+            ("labs", event_list(("panel", pa.string()), ("results", pa.list_(result)))),
             (
                 "encounters",
-                stream(
+                event_list(
                     ("setting", pa.string()),
                     ("icd10cm", pa.list_(pa.string())),
                     ("cpt", pa.list_(pa.string())),
@@ -155,7 +155,7 @@ def _schema(features, include_pros):
             ),
             (
                 "vitals",
-                stream(("weight_kg", pa.float64()), ("temperature_c", pa.float64()), *vital_fields),
+                event_list(("weight_kg", pa.float64()), ("temperature_c", pa.float64()), *vital_fields),
             ),
             *([("pros", survey)] if include_pros else []),
             ("clinical_text", pa.string()),
@@ -430,7 +430,7 @@ def draw_longitudinal_dgp(
     reference = REFERENCE
     if design is not None:
         if prior != "design" or schema_version != 2:
-            raise ValueError("A study design requires the design prior and five-stream schema")
+            raise ValueError("A study design requires the design prior and five-modality schema")
         roles_rng = np.random.default_rng([dgp_seed, 981])
         if max_active is None:
             available, reference = candidate_features(design, roles_rng)
@@ -487,7 +487,7 @@ def sample_longitudinal_patient(
     realistic_notes=False,
 ):
     design = dgp.design
-    streams = simulate_history(
+    record = simulate_history(
         seed,
         patient_id,
         include_pros=dgp.schema_version == 2,
@@ -499,15 +499,15 @@ def sample_longitudinal_patient(
             if dgp.design_measurements is not None
             else design["candidates"]["measurements"]
         )
-        features = measured_values(streams, measurements)
+        features = measured_values(record, measurements)
         # Document design-specific findings before any LLM note rendering so
         # the LLM weaves the actual causal chart facts into realistic prose.
         features.update(
             document_findings(
-                streams["notes"],
+                record["notes"],
                 design["candidates"]["note_findings"],
                 np.random.default_rng([seed, patient_id, 4]),
-                streams=streams,
+                record=record,
                 omit_absent_prob=omit_absent_prob,
                 style_variation=style_variation,
                 prepared=dgp.prepared_findings,
@@ -515,12 +515,12 @@ def sample_longitudinal_patient(
             )
         )
     else:
-        features = history_features(streams)
+        features = history_features(record)
     if note_client is not None:
         allow_sex = bool(
             design and _SEX_SPECIFIC_CANCERS.search(design["question"].get("cancer", ""))
         )
-        for note in streams["notes"]:
+        for note in record["notes"]:
             _render_llm_note(
                 note_client,
                 cache_dir,
@@ -541,8 +541,8 @@ def sample_longitudinal_patient(
     observed_p = p1 if treatment else p0
     return dict(
         patient_id=patient_id,
-        **streams,
-        clinical_text=NOTE_SEPARATOR.join(note["text"] for note in streams["notes"]),
+        **record,
+        clinical_text=NOTE_SEPARATOR.join(note["text"] for note in record["notes"]),
         treatment_indicator=treatment,
         outcome_indicator=int(rng.random() < observed_p),
         **{f"true_{name}": value for name, value in features.items()},
@@ -588,7 +588,7 @@ def generate_longitudinal_cohort(
         design=design,
         paraphrase_bank=paraphrase_bank,
     )
-    streams = STREAMS if schema_version == 2 else LEGACY_STREAMS
+    modalities = MODALITIES if schema_version == 2 else LEGACY_MODALITIES
     config = dict(
         generation_mode="longitudinal",
         version=schema_version,
@@ -609,8 +609,8 @@ def generate_longitudinal_cohort(
         config["note_max_tokens"] = llm_config.max_tokens
     if design:
         config["design_id"] = design["id"]
-    counts = dict.fromkeys(streams, 0)
-    schema = _schema(dgp.features, "pros" in streams)
+    counts = dict.fromkeys(modalities, 0)
+    schema = _schema(dgp.features, "pros" in modalities)
     with TemporaryDirectory(dir=output_dir.parent, prefix=".longitudinal-") as temporary:
         staging = Path(temporary) / "cohort"
         staging.mkdir()
@@ -639,7 +639,7 @@ def generate_longitudinal_cohort(
             for start in range(0, dataset_size, 64):
                 rows = list(generate_rows(make_row, range(start, min(start + 64, dataset_size))))
                 parquet.write_table(pa.Table.from_pylist(rows, schema=schema))
-                for name in streams:
+                for name in modalities:
                     counts[name] += sum(len(row[name]) for row in rows)
         scores = pq.read_table(
             staging / "dataset.parquet",
@@ -657,7 +657,7 @@ def generate_longitudinal_cohort(
             outcome_equation=dgp.outcome,
             dataset_statistics=stats,
             longitudinal=dict(
-                streams=list(streams),
+                modalities=list(modalities),
                 event_counts=counts,
                 days_per_year=DAYS_PER_YEAR,
                 index_day=0,
@@ -666,7 +666,7 @@ def generate_longitudinal_cohort(
         )
         if design:
             metadata["design"] = design
-        if "pros" in streams:
+        if "pros" in modalities:
             metadata["longitudinal"]["pros"] = dict(
                 instrument=PRO_INSTRUMENT,
                 library="adult English v1.0",
@@ -789,16 +789,16 @@ def longitudinal_main(argv):
 # ==============================================================================
 # INFORMATIVE-PRESENCE, BURSTINESS, & EXHAUSTIVE MODALITY-SUBSET EPISODE ENGINE
 # ==============================================================================
-_ALL_STREAM_SUBSETS_2_3: tuple[tuple[str, ...], ...] = tuple(
+_ALL_MODALITY_SUBSETS_2_3: tuple[tuple[str, ...], ...] = tuple(
     subset
     for r in (2, 3)
     for subset in (
-        tuple(STREAMS[i] for i in range(len(STREAMS)) if (mask >> i) & 1)
-        for mask in range(1, 1 << len(STREAMS))
+        tuple(MODALITIES[i] for i in range(len(MODALITIES)) if (mask >> i) & 1)
+        for mask in range(1, 1 << len(MODALITIES))
         if bin(mask).count("1") == r
     )
 )
-_SINGLE_STRUCTURED_STREAMS: tuple[tuple[str, ...], ...] = (
+_SINGLE_STRUCTURED_MODALITIES: tuple[tuple[str, ...], ...] = (
     ("pros",),
     ("labs",),
     ("vitals",),
@@ -807,28 +807,28 @@ _SINGLE_STRUCTURED_STREAMS: tuple[tuple[str, ...], ...] = (
 
 
 def sample_modality_subset(rng: np.random.Generator) -> tuple[str, ...]:
-    """Sample across all 31 non-empty modality subsets of ``STREAMS``.
+    """Sample across all 31 non-empty modality subsets of ``MODALITIES``.
 
     Mixture:
-      * 25%: full 5-stream (``notes, labs, vitals, encounters, pros``)
-      * 20%: 4-stream subsets (50% no-PROs ``notes+labs+vitals+encounters``, 50% other 4-stream)
-      * 20%: random 2- or 3-stream subsets (all 20 combinations covered)
+      * 25%: full 5-modality (``notes, labs, vitals, encounters, pros``)
+      * 20%: 4-modality subsets (50% no-PROs ``notes+labs+vitals+encounters``, 50% other 4-modality)
+      * 20%: random 2- or 3-modality subsets (all 20 combinations covered)
       * 20%: notes-only (``("notes",)``)
-      * 15%: single-structured-stream-only (evenly across ``pros``, ``labs``, ``vitals``, ``encounters``)
+      * 15%: single-structured-modality-only (evenly across ``pros``, ``labs``, ``vitals``, ``encounters``)
     """
     u = float(rng.random())
     if u < 0.25:
-        return STREAMS
+        return MODALITIES
     if u < 0.45:
         if rng.random() < 0.50:
             return ("notes", "labs", "encounters", "vitals")
         drop = str(rng.choice(("notes", "labs", "encounters", "vitals")))
-        return tuple(s for s in STREAMS if s != drop)
+        return tuple(s for s in MODALITIES if s != drop)
     if u < 0.65:
-        return _ALL_STREAM_SUBSETS_2_3[int(rng.integers(len(_ALL_STREAM_SUBSETS_2_3)))]
+        return _ALL_MODALITY_SUBSETS_2_3[int(rng.integers(len(_ALL_MODALITY_SUBSETS_2_3)))]
     if u < 0.85:
         return ("notes",)
-    return _SINGLE_STRUCTURED_STREAMS[int(rng.integers(len(_SINGLE_STRUCTURED_STREAMS)))]
+    return _SINGLE_STRUCTURED_MODALITIES[int(rng.integers(len(_SINGLE_STRUCTURED_MODALITIES)))]
 
 
 def _std_vec(v: np.ndarray) -> np.ndarray:
@@ -891,9 +891,9 @@ def _conjunction_rules(Z: np.ndarray, pool: np.ndarray, n_rules: int, rng: np.ra
     return _std_vec(acc)
 
 
-def _extract_stream_identifiable_features(
-    streams: dict,
-    active_streams: set[str],
+def _extract_modality_identifiable_features(
+    record: dict,
+    active_modalities: set[str],
     design: dict | None,
     prepared_findings,
     paraphrase_bank,
@@ -901,13 +901,13 @@ def _extract_stream_identifiable_features(
     find_rng: np.random.Generator,
     aux_meta: dict[str, float],
 ) -> tuple[dict[str, float], dict[str, float]]:
-    """Extract clinical & presence feature dicts strictly identifiable from ``active_streams``."""
+    """Extract clinical & presence feature dicts strictly identifiable from ``active_modalities``."""
     clin: dict[str, float] = {}
-    if "labs" in active_streams and streams.get("labs"):
+    if "labs" in active_modalities and record.get("labs"):
         for comp in ("hemoglobin", "creatinine", "platelets", "neutrophils_abs", "albumin", "wbc", "sodium"):
             vals = [
                 (float(p["day_from_index"]), float(it["value"]))
-                for p in streams["labs"]
+                for p in record["labs"]
                 for it in p.get("results") or ()
                 if it.get("component") == comp and it.get("value") is not None
             ]
@@ -916,17 +916,17 @@ def _extract_stream_identifiable_features(
                 clin[f"lab.{comp}.mean"] = float(np.mean([v for _, v in vals]))
                 clin[f"lab.{comp}.min"] = float(min(v for _, v in vals))
                 clin[f"lab.{comp}.change"] = vals[-1][1] - vals[0][1]
-    if "vitals" in active_streams and streams.get("vitals"):
+    if "vitals" in active_modalities and record.get("vitals"):
         for fld in ("weight_kg", "systolic_mmhg", "pulse_bpm", "spo2_pct", "temperature_c"):
             vals = [
-                float(v[fld]) for v in streams["vitals"] if v.get(fld) is not None
+                float(v[fld]) for v in record["vitals"] if v.get(fld) is not None
             ]
             if vals:
                 clin[f"vital.{fld}.last"] = vals[-1]
                 clin[f"vital.{fld}.change"] = vals[-1] - vals[0]
-    if "pros" in active_streams and streams.get("pros"):
+    if "pros" in active_modalities and record.get("pros"):
         by_key: dict[tuple[str, str], list[float]] = {}
-        for form in streams["pros"]:
+        for form in record["pros"]:
             for r in form.get("responses") or ():
                 if r.get("score") is not None:
                     by_key.setdefault((r["symptom"], r["attribute"]), []).append(float(r["score"]))
@@ -934,8 +934,8 @@ def _extract_stream_identifiable_features(
             clin[f"pro.{sym}_{attr}.last"] = vals[-1]
             clin[f"pro.{sym}_{attr}.mean"] = float(np.mean(vals))
             clin[f"pro.{sym}_{attr}.change"] = vals[-1] - vals[0]
-    if "encounters" in active_streams and streams.get("encounters"):
-        encs = streams["encounters"]
+    if "encounters" in active_modalities and record.get("encounters"):
+        encs = record["encounters"]
         clin["enc.total"] = float(np.log1p(len(encs)))
         clin["enc.ed_180"] = float(sum(e.get("setting") == "emergency" and float(e["day_from_index"]) >= -180 for e in encs))
         clin["enc.inpt_180"] = float(sum(e.get("setting") == "inpatient" and float(e["day_from_index"]) >= -180 for e in encs))
@@ -944,8 +944,8 @@ def _extract_stream_identifiable_features(
         clin["enc.has_aki_ckd"] = float(
             any(c in ("N17.9", "N18.3") for e in encs for c in (e.get("icd10cm") or ()))
         )
-    if "notes" in active_streams and streams.get("notes"):
-        last_txt = streams["notes"][-1]["text"]
+    if "notes" in active_modalities and record.get("notes"):
+        last_txt = record["notes"][-1]["text"]
         if " ECOG performance status: " in last_txt:
             try:
                 clin["note.latest_ecog"] = float(last_txt.rsplit(" ECOG performance status: ", 1)[1].rstrip("."))
@@ -954,10 +954,10 @@ def _extract_stream_identifiable_features(
         clin["note.ses_barrier"] = float(aux_meta.get("ses_barrier", 0.0))
         if design is not None:
             note_f = document_findings(
-                streams["notes"],
+                record["notes"],
                 design["candidates"]["note_findings"],
                 find_rng,
-                streams=streams,
+                record=record,
                 omit_absent_prob=omit_absent_prob,
                 style_variation=True,
                 prepared=prepared_findings,
@@ -966,25 +966,25 @@ def _extract_stream_identifiable_features(
             for k, v in note_f.items():
                 clin[f"finding.{k}"] = 1.0 if v == "present" else 0.0
 
-    # Presence features strictly visible from active_streams
-    all_pres = presence_feature_dict(streams)
+    # Presence features strictly visible from active_modalities
+    all_pres = presence_feature_dict(record)
     pres: dict[str, float] = {}
-    stream_prefix = {
+    modality_prefix = {
         "labs": ("pres.lab_",),
         "vitals": ("pres.vital_",),
-        "pros": ("pres.pro_", "pres.has_pro_stream"),
+        "pros": ("pres.pro_", "pres.has_pro_modality"),
         "encounters": ("pres.enc_", "pres.ed_", "pres.inpatient_"),
         "notes": ("pres.note_",),
     }
-    for s in active_streams:
+    for s in active_modalities:
         for k, v in all_pres.items():
-            if any(k.startswith(pref) for pref in stream_prefix[s]):
+            if any(k.startswith(pref) for pref in modality_prefix[s]):
                 pres[k] = float(v)
-    if len(active_streams) >= 2:
+    if len(active_modalities) >= 2:
         pres["pres.cross_modal_burst_7d"] = float(all_pres["pres.cross_modal_burst_7d"])
         pres["pres.cross_modal_burst_14d"] = float(all_pres["pres.cross_modal_burst_14d"])
-        pres["pres.n_streams_present"] = float(all_pres["pres.n_streams_present"])
-        if "pros" in active_streams and "encounters" in active_streams:
+        pres["pres.n_modalities_present"] = float(all_pres["pres.n_modalities_present"])
+        if "pros" in active_modalities and "encounters" in active_modalities:
             pres["pres.pro_per_outpt_ratio"] = float(all_pres["pres.pro_per_outpt_ratio"])
     return clin, pres
 
@@ -996,7 +996,7 @@ def sample_informative_presence_episode(
     n_patients: int,
     *,
     paraphrase_bank=None,
-    active_streams: tuple[str, ...] | None = None,
+    active_modalities: tuple[str, ...] | None = None,
     presence_regime: str | None = None,
     micro_step: int = 0,
     held_out: bool = False,
@@ -1018,11 +1018,11 @@ def sample_informative_presence_episode(
     ``causal_programs.Grammar``). With probability ``library_prob`` per episode, drawn
     from a seed stream of its own, the episode's treatment, outcome, and ``true_*`` columns
     come from a drawn program instead of the built-in equations: the program is bound
-    (``causal_programs.binding.bind_to_records``) to the episode's stream-identifiable
+    (``causal_programs.binding.bind_to_records``) to the episode's modality-identifiable
     features (:func:`library_record_columns`, restricted to the active modalities) and
     simulated with ``causal_programs.simulate_on_records``; unbindable programs are redrawn
     up to 8 times before the episode falls back to the built-in equations. The patients,
-    streams, and built-in equations draw exactly as without a library, so a built-in
+    records, and built-in equations draw exactly as without a library, so a built-in
     episode is identical whether or not a library is given. ``prov`` records
     ``mechanism_source`` (``"builtin"`` or ``"library"``) and ``program_sha256`` (the drawn
     program's canonical hash, ``None`` for built-in episodes).
@@ -1039,8 +1039,8 @@ def sample_informative_presence_episode(
         lib_rng = np.random.default_rng([int(seed), int(step), int(micro_step), 91813, _LIBRARY_RNG_TAG])
         use_library = bool(lib_rng.random() < float(library_prob))
     ep_rng = np.random.default_rng([int(seed), int(step), int(micro_step), 91813])
-    streams_tuple = active_streams if active_streams is not None else sample_modality_subset(ep_rng)
-    active_set = set(streams_tuple)
+    modalities_tuple = active_modalities if active_modalities is not None else sample_modality_subset(ep_rng)
+    active_set = set(modalities_tuple)
     regime = presence_regime if presence_regime is not None else str(ep_rng.choice(PRESENCE_REGIMES))
     omit_absent = float(ep_rng.uniform(0.0, 0.65)) if ep_rng.random() < 0.70 else 0.0
 
@@ -1058,7 +1058,7 @@ def sample_informative_presence_episode(
         patient_seed = 2 * (int(seed) * 100_003 + int(step) * 97 + int(micro_step) + 1)
     q_info = design["question"] if design is not None else None
 
-    raw_streams_list: list[dict] = []
+    raw_records_list: list[dict] = []
     clin_dicts: list[dict[str, float]] = []
     pres_dicts: list[dict[str, float]] = []
     latents_list: list[dict[str, float]] = []
@@ -1069,9 +1069,9 @@ def sample_informative_presence_episode(
             include_pros=True,
             question=q_info,
             presence_regime=regime,
-            active_streams=streams_tuple,
+            active_modalities=modalities_tuple,
         )
-        c_d, p_d = _extract_stream_identifiable_features(
+        c_d, p_d = _extract_modality_identifiable_features(
             st,
             active_set,
             design,
@@ -1081,7 +1081,7 @@ def sample_informative_presence_episode(
             np.random.default_rng([patient_seed, pid, 41]),
             aux,
         )
-        raw_streams_list.append(st)
+        raw_records_list.append(st)
         clin_dicts.append(c_d)
         pres_dicts.append(p_d)
         latents_list.append(aux)
@@ -1125,7 +1125,7 @@ def sample_informative_presence_episode(
 
     rows: list[dict] = []
     for pid in range(n_patients):
-        st = raw_streams_list[pid]
+        st = raw_records_list[pid]
         rows.append(
             dict(
                 patient_id=pid,
@@ -1148,11 +1148,11 @@ def sample_informative_presence_episode(
         "design_id": design["id"] if design is not None else "presence_sim",
         "cancer": design["question"]["cancer"] if design is not None else "lung",
         "width": len(all_keys),
-        "active_streams": list(streams_tuple),
+        "active_modalities": list(modalities_tuple),
         "presence_regime": regime,
         "presence_role_mode": mechanism["presence_role_mode"],
         "is_null_hte": bool(mechanism["is_null_hte"]),
-        "notes_only": streams_tuple == ("notes",),
+        "notes_only": modalities_tuple == ("notes",),
         "patient_seed": int(patient_seed),
         "held_out": bool(held_out),
         "mechanism_source": "library" if "program_sha256" in mechanism else "builtin",
@@ -1361,7 +1361,7 @@ def _describe_record_column(vals: np.ndarray, uniq: np.ndarray) -> dict:
 def library_record_columns(
     clin_dicts: list[dict[str, float]], pres_dicts: list[dict[str, float]]
 ) -> tuple[dict[str, np.ndarray], dict[str, dict]]:
-    """Stream-identifiable record columns for library mechanisms.
+    """Modality-identifiable record columns for library mechanisms.
 
     Returns ``(records, columns)``: ``records`` maps each feature name to a float64 array with
     NaN where a patient's record lacks the value (for example a lab never drawn), and

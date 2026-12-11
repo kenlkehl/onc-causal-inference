@@ -22,11 +22,12 @@ from heldout_bench.contexts import CONTEXTS
 from heldout_bench.export import (
     ExportError,
     arm_paths,
-    derive_partial_stream_corpora,
+    derive_partial_modality_corpora,
     generate_corpus,
     note_events,
 )
 from heldout_bench.mechanisms import build_draw
+from heldout_bench.modalities import sample_notes_only
 from heldout_bench.qc import check_note as qc_check_note
 from heldout_bench.qc import contradiction_checks
 from heldout_bench.render import problems_for, render_patient
@@ -37,7 +38,6 @@ from heldout_bench.scaffold import (
     build_plan,
     insurance_fact,
 )
-from heldout_bench.streams import sample_notes_only
 from heldout_bench.transport import FakeChatClient, echo_note
 from heldout_bench.world import INSURANCE_LEVELS, SES_BINARY, sample_traits
 
@@ -79,7 +79,7 @@ def test_note_cadence_features_match_the_exported_notes(report_arm, tmp_path):
     for generator in registry.RENDERED_GENERATORS:
         generate_corpus("pilot", generator, index, context, corpus, entropy=entropy, client=client,
                         writer=WRITER, paths=paths, n_simulated=2000)
-    derive_partial_stream_corpora("pilot", index, context, corpus, entropy=entropy, paths=paths,
+    derive_partial_modality_corpora("pilot", index, context, corpus, entropy=entropy, paths=paths,
                                   n_simulated=2000)
 
     for generator in ("notes_only", "longitudinal", "longitudinal_no_pros"):

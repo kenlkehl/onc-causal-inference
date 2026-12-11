@@ -92,10 +92,10 @@ with its own featurizer and settings file:
 
 | Suite | Featurizer | Settings | Baselines |
 |---|---|---|---|
-| `baselines_text_stream` | `oci.evaluation.sealed_featurizers:text_stream` (`text_stream_v2`): TF-IDF SVD of the notes (left out only when no context note has a token, as on the empty text of `pros_only`; any other vectorizer failure is an error), the most recent value of every `words number` pair, the 220-d structured stream summary, and the 64-d presence/burstiness vector | `benchmarks/baseline_hparams.json` | all nine, under their own names |
+| `baselines_text_stream` | `oci.evaluation.sealed_featurizers:text_stream` (`text_stream_v2`): TF-IDF SVD of the notes (left out only when no context note has a token, as on the empty text of `pros_only`; any other vectorizer failure is an error), the most recent value of every `words number` pair, the 220-d structured modality summary, and the 64-d presence/burstiness vector | `benchmarks/baseline_hparams.json` | all nine, under their own names |
 | `baselines_explicit_multimodal` | `oci.evaluation.sealed_fm_methods:explicit_multimodal`: the explicit multimodal matrices (`multimodal_presence_2026-12-09`) that `SparseTabularCausalPFN` conditions on (same backbone, preset, presence/burstiness block, note cadence, and per-patient encodings) | `benchmarks/baseline_hparams_explicit.json` | arm means, the gradient-boosting T-, R-, and DR-learners, and the causal forest (the `explicit_multimodal` suite of `benchmarks/baseline_tuning_v2.json`), named with `_explicit` |
 
-The elastic-net learners run only on the text-stream features; on the explicit
+The elastic-net learners run only on the `text_stream` suite's features; on the explicit
 multimodal matrices (hundreds of columns) their nuisance cross-validation would
 cost more than every other method together. The P2 comparator is the causal
 forest on the explicit multimodal matrices (`causal_forest_explicit`), so P2
@@ -110,7 +110,7 @@ Settings may change only on the validation tier. Each settings file has a
 "validation_tuned"` into the files it selects from the grid declared in advance
 in `benchmarks/baseline_tuning_v2.json`, and the sealed test tier refuses any
 other status. The bundled files are `"status": "interim_untuned"`: the
-text-stream settings were selected on the earlier `heldout_v1` validation arm
+`text_stream` settings were selected on the earlier `heldout_v1` validation arm
 by the one-suite grid `benchmarks/baseline_tuning_v1.json` (archived; its
 methods file is gone, so `run` refuses it), and the explicit file uses the same
 settings for its five baselines. Tuning on the `heldout_2026-12-09` validation
@@ -178,7 +178,7 @@ states; the writer sees earlier notes' encounter summaries and the previous
 same-family note's narrative, never their values, and returns
 `[[Section name]]`-delimited text that QC checks before the note is assembled.
 Only `longitudinal` is rendered; `notes_only` keeps its notes, drops the
-structured streams, and takes its table values from what the notes state.
+structured modalities, and takes its table values from what the notes state.
 
 The note writer is any chat model reached through an OpenAI-compatible server
 (`--writer openai`, the default; for example vLLM serving an open-weights model)
@@ -271,7 +271,7 @@ and `MultimodalTabularPFN_2026-12-09` (final checkpoint).
 
 | Factory | Method | Features |
 |---|---|---|
-| `oci.evaluation.sealed_fm_methods:sparse_tabular_causal_pfn` (`run_dir`, `checkpoint`: `final` = `checkpoint.pt`, `feature_preset`, `backbone`, `crossfit_folds`, `device`) | `SparseTabularCausalPFN` zero-shot | `ExplicitMultimodalFeaturizer` (`multimodal_presence_2026-12-09` by default): 220-d structured summary, 64-d within-stream & cross-modal presence/burstiness block, 26-d note timeline & cadence block, TinyOncBERT `SentKM-256`, `[MASK]`-anchored `NumKM-128`, and deduplicated clinical `TFIDF-192` |
+| `oci.evaluation.sealed_fm_methods:sparse_tabular_causal_pfn` (`run_dir`, `checkpoint`: `final` = `checkpoint.pt`, `feature_preset`, `backbone`, `crossfit_folds`, `device`) | `SparseTabularCausalPFN` zero-shot | `ExplicitMultimodalFeaturizer` (`multimodal_presence_2026-12-09` by default): 220-d structured summary, 64-d within-modality & cross-modal presence/burstiness block, 26-d note timeline & cadence block, TinyOncBERT `SentKM-256`, `[MASK]`-anchored `NumKM-128`, and deduplicated clinical `TFIDF-192` |
 | `oci.evaluation.sealed_fm_methods:multimodal_tabular_pfn` (`run_dir`, `checkpoint`: `final` by default, `crossfit_folds`, `device`, `backbone`) | `MultimodalTabularPFN` | Its checkpoint's own explicit feature preset plus its 32 learned presence-aware 4-d cross-modal temporal columns through the hybrid head, routing cleanly across `notes_only`, `longitudinal`, `longitudinal_no_pros`, and `pros_only` |
 
 Both factories:
@@ -367,8 +367,8 @@ oracle, in one of two forms, named by the methods file's `covariates`:
 
 | `covariates` | Methods file | Run kind | Covariates |
 |---|---|---|---|
-| `documented` | `benchmarks/sealed_ceiling_documented_2026-12-09.json` | `documented_covariate_ceiling` | What a perfect reader of the record would extract: raw documented note characteristics (including explicit SES variables, with undocumented values masked), plus generic input-derived `patient_summary_vector` (220-d), `patient_presence_vector` (64-d), and 26-d note timeline/cadence (with `pros_only` restricted strictly to PRO-stream features and `longitudinal_no_pros` excluding PROs) |
-| `engineered` | `benchmarks/sealed_ceiling_engineered_2026-12-09.json` | `engineered_covariate_ceiling` | Every column except identifiers (`patient_id`, `patient_index`, `is_query`), documentation flags, and latent variables (`latent_*`, which no record states): raw values plus derived clinical/SES indices (`ses_barrier_score`, CrCl, frailty, bands) and observed stream/presence summaries (strictly generator-matched on `longitudinal_no_pros` and `pros_only`) |
+| `documented` | `benchmarks/sealed_ceiling_documented_2026-12-09.json` | `documented_covariate_ceiling` | What a perfect reader of the record would extract: raw documented note characteristics (including explicit SES variables, with undocumented values masked), plus generic input-derived `patient_summary_vector` (220-d), `patient_presence_vector` (64-d), and 26-d note timeline/cadence (with `pros_only` restricted strictly to PRO-modality features and `longitudinal_no_pros` excluding PROs) |
+| `engineered` | `benchmarks/sealed_ceiling_engineered_2026-12-09.json` | `engineered_covariate_ceiling` | Every column except identifiers (`patient_id`, `patient_index`, `is_query`), documentation flags, and latent variables (`latent_*`, which no record states): raw values plus derived clinical/SES indices (`ses_barrier_score`, CrCl, frailty, bands) and observed modality/presence summaries (strictly generator-matched on `longitudinal_no_pros` and `pros_only`) |
 
 The gap between the ordinary run and the documented ceiling is accuracy lost
 turning records into features (text representation and extraction); the gap

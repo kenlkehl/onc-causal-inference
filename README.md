@@ -623,7 +623,7 @@ an independent confirmation. See
 models (`SparseTabularCausalPFN` and `MultimodalTabularPFN`) and classical
 baselines (arm means, AIPW, T-, R-, and DR-learners, a causal forest) on
 exported cohorts with equal cohort weights and cluster-bootstrap intervals. The
-baselines run on a label-free text/stream featurizer (`TextStreamFeaturizer`)
+baselines run on a label-free featurizer of the notes and structured modalities (`TextStreamFeaturizer`)
 and, as a second suite, on `ExplicitMultimodalFeaturizer`
 (`multimodal_presence_2026-12-09`); the primary comparator is
 `causal_forest_explicit`. Their settings are tuned on the validation tier from a
@@ -742,7 +742,7 @@ Claude Code from the repository root, and ask for a step with `/prior-rounds` (f
 | [Challenger guide](docs/prior_rounds_challenger.md) | What the held-out challenger and reserve author read: round rules, tags, commands, and the documented record columns (`python -m heldout_bench.cli schema`) |
 | [Prior rounds protocol](docs/design_notes/prior_rounds_protocol.md) | Roles, files, submission and novelty, split assignment, generation, methods, endpoints (`E1`/`E2`/`G1`/`G2`), pre-registration, unseal, fold, and ledger events |
 | [Record realism targets (2026-12-11)](docs/design_notes/record_realism_targets_2026-12-11.md) | The shared contract for the held-out and training records: note types (telephone, portal, nursing, and social work included), per-type rates and lengths, narrative, copied-forward, and imported sections, writer rules, QC invariants, new documented cadence columns, and pilot acceptance |
-| [Held-out benchmark specification (2026-12-09)](docs/design_notes/heldout_benchmark_spec_2026-12-09.md) | Contexts, world model, SES/access latent and burden- and SES-driven cadence, daily bursts, informative PRO dropout, nonlinear/interacting mechanisms, partial-stream generators (`longitudinal_no_pros`, `pros_only`), QC, splits, export, and seeds of `heldout_2026-12-09` |
+| [Held-out benchmark specification (2026-12-09)](docs/design_notes/heldout_benchmark_spec_2026-12-09.md) | Contexts, world model, SES/access latent and burden- and SES-driven cadence, daily bursts, informative PRO dropout, nonlinear/interacting mechanisms, partial-modality generators (`longitudinal_no_pros`, `pros_only`), QC, splits, export, and seeds of `heldout_2026-12-09` |
 | [Sealed evaluation pre-registration (2026-12-09)](docs/design_notes/pfn_sealed_preregistration_2026-12-09.md) | Single-run `sealed_2026-12-09` protocol, `SparseTabularCausalPFN_2026-12-09` & `MultimodalTabularPFN_2026-12-09` recipes, primary endpoints (`P1`/`P2`/`P4`), mechanism-family & SES equity strata, and deviation log |
 | [Benchmarks](docs/benchmarks.md) | The scenario registry, seeds and the confirmatory rule, the benchmark commands, metrics, and caveats |
 | [Sample-size calculator](docs/sample_size_calculator.md) | Simulation-based sample sizes for discovering effect modifiers with a binary outcome, with Stage 2's orthogonal tests or a lasso: the dashboard, inputs, mechanism, selectors, and outputs |

@@ -32,7 +32,7 @@ own patients: covariates, treatment, and outcome, down to one column; their **ta
 are numeric tables without text, scored with the tabular model on raw columns. **Record
 programs** (`kind: "record"`) simulate no patients: they assign a treatment and an outcome to the held-out benchmark's
 rendered patient records from the records' documented columns; their **record cohorts** carry
-the full records (notes and streams) and are scored with both models and the explicit-feature
+the full records (notes and structured modalities) and are scored with both models and the explicit-feature
 baselines. On the command line, `--kind record` submits one, and record cohorts
 are the `heldout` part of `generate` and the `heldout` source of a methods file. The grammar
 (`causal_grammar_v1`) gives every program an exact description length (DL) in bits, which the

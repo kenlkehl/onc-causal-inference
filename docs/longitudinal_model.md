@@ -42,7 +42,7 @@ Parquet-promoted integer-valued floats `0.0..4.0` while rejecting fractional or 
 values), while additional PRO-CTCAE items or other instruments (such as EORTC QLQ-C30) map
 into open-vocabulary hashed embeddings.
 
-Five modality-specific transformers summarize the five event streams using a learned
+Five modality-specific transformers summarize the five modalities using a learned
 clock embedding of `log1p(-day_from_index)`, `log1p(elapsed_days)`, and a first-event
 indicator (accepting events on or before the index day, `day_from_index <= 0`, with
 `delta_years` optional for real EHR tables). Clinical notes combine their temporal
@@ -51,7 +51,7 @@ findings documented at an earlier visit are never diluted across a long chart; p
 `--per-slot-note-temporal` upgrades this residual to preserve per-slot longitudinal
 progression (`max`, `latest`, `latest - first` delta, and learned timestamp-conditioned
 attention across visits) independently for every note concept slot. Labs, vitals, PROs,
-and encounters each pair their `EventTransformer` summary with an explicit per-stream
+and encounters each pair their `EventTransformer` summary with an explicit per-modality
 longitudinal trajectory summary (`latest`, `mean`, `asinh` OLS slope per year, observation
 flags, recency, and utilization counts) so clinical trends such as creatinine slope and
 annualized weight loss are preserved directly. A cross-modal timeline transformer also
@@ -243,9 +243,9 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
    tabular matrix and runs a single zero-shot forward pass of a frozen `SparseTabularCausalPFN`
    with zero multimodal training.
    - **Production preset (`multimodal_presence_2026-12-09`):** `220`-d `patient_summary_vector` +
-     **`64`-d `patient_presence_vector`** (48-d within-stream counts/burstiness/gaps/recency/dropout
+     **`64`-d `patient_presence_vector`** (48-d within-modality counts/burstiness/gaps/recency/dropout
      across `labs`, `vitals`, `encounters`, `pros` plus acute inpatient/ED streaks, and 16-d
-     cross-modal multi-stream burst/asymmetry stats) + **always-on `26`-d note timeline & cadence**
+     cross-modal multi-modality burst/asymmetry stats) + **always-on `26`-d note timeline & cadence**
      (`extract_note_timeline_and_cadence_features`) + `256`-d balanced `SentKM` + `128`-d `[MASK]`-anchored
      `NumKM` (`tau = 0.70`) + `192`-d context-only correlation-deduplicated clinical TF-IDF (`max_corr = 0.60`).
      Handles every partial modality subset cleanly (`notes_only`, `longitudinal`, `longitudinal_no_pros`,
@@ -255,7 +255,7 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
      `sent_256_num_128_tfidf_192` of the archived `MultimodalTabularPFN_2026-12-03` recipe, reads ISO
      dates only, as its checkpoints were trained.
    - **Presence features use pretreatment events only:** `patient_presence_vector`,
-     `stream_presence_stats`, `day_presence_stats`, `acute_encounter_presence_stats`,
+     `modality_presence_stats`, `day_presence_stats`, `acute_encounter_presence_stats`,
      `cross_modal_presence_vector`, and `note_cadence_stats` raise `ValueError` on any event with
      `day_from_index > 0`, as `event_times` does.
    - **Note units: clauses or 64-token chunks (`ExplicitFeatureConfig.note_chunk_tokens`).**
@@ -295,7 +295,7 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
    - Keeps all explicit multimodal columns unmixed and appends `32` trainable temporal/numeric
      columns `Z` produced by `StructuredTemporalEncoder`: five `EventTransformer`s (`labs`,
      `vitals`, `encounters`, `pros`, and chronological notes enriched with HTR's zero-initialized
-     `ChunkNumberSummary` + residual embedding adapters `--enable-text-adapter`), with per-stream
+     `ChunkNumberSummary` + residual embedding adapters `--enable-text-adapter`), with per-modality
      presence/burstiness/cadence stats fed into each `_SummaryProjector`, 16-d cross-modal presence
      concatenated before `out_proj` (`--enable-presence-features`), and a true 4-d cross-modal
      inter-event clock (`--cross-modal-clock-dim 4` in `CrossModalTimeline`).
@@ -303,7 +303,7 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
      trains in two self-contained phases over `1,500` steps (`grad_accum_steps = 8`):
      - **Phase 3a (steps `1..250`, frozen-head annealed warmup):** Holds `tabular_head` frozen
        (`--tabular-freeze-steps 250`, `tabular_lr = 0.0`, `0%` tabular replay) while waking up
-       the from-scratch 5-stream encoder via annealed `aux_z_loss` (`0.35 → 0.0`) and smooth
+       the from-scratch 5-modality encoder via annealed `aux_z_loss` (`0.35 → 0.0`) and smooth
        affine ARD gate floor (`0.20 → 0.0`).
      - **Phase 3b (steps `251..1500`, selective gentle head co-adaptation):** Gently unfreezes
        `tabular_head` (`--tabular-lr 2e-5`, L2-SP `--anchor-weight 2e-4`) on a 3-way mixture
@@ -353,7 +353,7 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
 NOTE_CHUNK_TOKENS=64 OUTPUT_DIR=artifacts/mmai_v23_multimodal_cache_chunks64 \
   ./scripts/prepare_mmai_v23_cache_h200.sh
 
-# Stage 3 training (from-scratch 5-stream presence-aware 4-d clock encoder + Phase-3b co-adaptation):
+# Stage 3 training (from-scratch 5-modality presence-aware 4-d clock encoder + Phase-3b co-adaptation):
 ./scripts/train_multimodal_tabular_pfn_2026-12-09.sh
 
 # Full development multimodal & tabular benchmark suite
@@ -403,7 +403,7 @@ to a prior round's program library ([prior rounds](prior_rounds.md)):
   changed.
 - `--stream-b-library-prob P` (default 0) is the share of Stream-B episodes whose mechanism
   comes from the library. Such an episode draws a grammar or named program
-  (`sample_library_program`) and binds it to the columns of the episode's records that the streams identify
+  (`sample_library_program`) and binds it to the columns of the episode's records that its modalities identify
   (`causal_programs.binding.bind_to_records`: each column the mechanism reads maps to a distinct
   record column of a compatible type, binary to binary and continuous, count, or ordinal among
   themselves; columns seen in under 10% of patients are left out, and missing values stay

@@ -4,25 +4,25 @@ Architecture overview
 ---------------------
 * **Explicit Multimodal Feature Builder (`ExplicitFeatureConfig`):**
   Combines a frozen distilled clinical encoder (``TinyOncBERT``) with unmixed longitudinal
-  structured features (220-d structured summary + optional 64-d within-stream & cross-modal
+  structured features (220-d structured summary + optional 64-d within-modality & cross-modal
   informative-presence/burstiness vector + 256-d context-fitted spherical k-means sentence
   MaxSim + 128-d ``[MASK]``-anchored continuous numeric ``NumKM`` + 192-d correlation-deduplicated
   clinical TF-IDF + 26-d note timeline & cadence features) and feeds them into a
   ``SparseTabularCausalPFN`` head or baseline estimator. Works seamlessly across any non-empty
-  subset of clinical streams (including notes-only, no-PROs, labs-only, or PROs-only cohorts).
+  subset of clinical modalities (including notes-only, no-PROs, labs-only, or PROs-only cohorts).
 
 * **MultimodalTabularPFN (Hybrid Warm-Started Continued Multimodal Pre-Training):**
   Keeps ``TinyOncBERT`` completely frozen, keeps all explicit columns unmixed, and appends
   ``learned_temporal_dim`` (default 32) trainable trajectory columns produced by a lightweight
   ``StructuredTemporalEncoder`` (labs, vitals, encounters, PROs, and note-numeric
-  ``EventTransformer`` streams + presence-enriched ``_SummaryProjector`` + 4-d cross-modal
+  ``EventTransformer`` modality encoders + presence-enriched ``_SummaryProjector`` + 4-d cross-modal
   inter-event clock ``CrossModalTimeline`` + cross-modal presence summary). A warm-started
   ``SparseTabularCausalPFN`` head is lightly co-adapted jointly with the temporal encoder on a
   3-way mixture of:
     1. Long-note pan-cancer MMAI v23 episodes (``TinyOncBERT``-disjoint ``train_unseen`` split;
        notes-only and hybrid modes with MCAR and informative/access-collider note thinning).
     2. Longitudinal multimodal episodes across exhaustive modality subsets of
-       ``{notes, labs, vitals, encounters, pros}`` (including single-stream PROs-only / labs-only
+       ``{notes, labs, vitals, encounters, pros}`` (including single-modality PROs-only / labs-only
        and no-PROs), bursty/dropout/access-collider presence dynamics, and diverse nonlinear &
        interacting causal equations.
     3. Pure-tabular replay episodes (``oci.tabular_pfn.prior.sample_tabular_study`` matching
@@ -32,7 +32,7 @@ Architecture overview
   With a prior library (``prior_library``, a ``prior_library_v1`` file), tabular replay draws
   from it (``PriorConfig.library_path``) and a ``stream_b_library_prob`` fraction of the
   longitudinal episodes take their treatment and outcome from library programs bound to the
-  episode's stream-identifiable features. ``init_from`` warm-starts every weight (tabular
+  episode's modality-identifiable features. ``init_from`` warm-starts every weight (tabular
   head and temporal encoder) from an earlier Stage-3 checkpoint with a fresh optimizer.
 """
 
@@ -113,7 +113,7 @@ from .events import (
     PRO_ITEMS,
     PRO_SUMMARY_SIZE,
     RECALL_DAYS,
-    STREAM_PRESENCE_SIZE,
+    MODALITY_PRESENCE_SIZE,
     VITAL_INPUT_SIZE,
     VITAL_SCALES,
     VITAL_SUMMARY_SIZE,
@@ -122,10 +122,10 @@ from .events import (
     binary_observations,
     cross_modal_presence_vector,
     encounter_codes,
-    encounter_stream_summary,
+    encounter_modality_summary,
     event_times,
     lab_features,
-    lab_stream_summary,
+    lab_modality_summary,
     note_cadence_stats,
     note_lexical_vector,
     note_sentences,
@@ -133,9 +133,9 @@ from .events import (
     patient_presence_vector,
     patient_summary_vector,
     pro_features,
-    pro_stream_summary,
-    stream_presence_stats,
-    vital_stream_summary,
+    pro_modality_summary,
+    modality_presence_stats,
+    vital_modality_summary,
     vital_vector,
 )
 from .model import (
@@ -179,7 +179,7 @@ from .training import (
 )
 
 MULTIMODAL_PFN_CHECKPOINT_VERSION = 2
-STRUCTURED_STREAMS = ("labs", "vitals", "encounters", "pros")
+STRUCTURED_MODALITIES = ("labs", "vitals", "encounters", "pros")
 CATE_GATE_PARAM_PREFIXES: tuple[str, ...] = (
     "cate_col_layers.",
     "cate_gate_head.",
@@ -201,7 +201,7 @@ def _is_cate_gate_param(name: str) -> bool:
 class ExplicitFeatureConfig:
     """Configuration for deterministic explicit longitudinal multimodal feature extraction.
 
-    Combines 220-d structured summary features, optional 64-d within-stream & cross-modal
+    Combines 220-d structured summary features, optional 64-d within-modality & cross-modal
     informative-presence/burstiness features (``include_presence_features``), context-fitted
     TinyOncBERT spherical k-means sentence MaxSim (``sent_km_k``), study-adaptive
     ``[MASK]``-anchored continuous numeric columns (``num_km_k``), correlation-deduplicated
@@ -562,7 +562,7 @@ class PrecomputedCohortFeatures:
     note_stream: NoteNumericStreamData | None = None
     x_note_meta: torch.Tensor | None = None  # optional (N, 16) or (N, 26) timeline(+cadence) meta
     note_ngrams: list[Counter[str]] | None = None  # optional per-patient 1-2gram counts for clinical TF-IDF
-    x_presence: torch.Tensor | None = None  # optional (N, 64) within-stream + cross-modal presence
+    x_presence: torch.Tensor | None = None  # optional (N, 64) within-modality + cross-modal presence
 
 
 @torch.no_grad()
@@ -958,7 +958,7 @@ class MultimodalPFNConfig:
 
 
 def _raw_within_deltas(days: list[float]) -> list[float]:
-    """Raw consecutive inter-event day gaps within a single sorted modality stream."""
+    """Raw consecutive inter-event day gaps within a single sorted modality."""
     if not days:
         return []
     out = [0.0]
@@ -990,7 +990,7 @@ class _ResidualEmbeddingAdapter(nn.Module):
 
 
 class StructuredTemporalEncoder(nn.Module):
-    """Lightweight trainable cross-modal encoder over longitudinal structured & note-numeric streams.
+    """Lightweight trainable cross-modal encoder over structured modalities & the note-numeric stream.
 
     Encodes timestamped ``labs``, ``vitals``, ``encounters``, and ``pros`` (and, when
     ``enable_note_numeric_stream=True``, chronological clinical notes enriched with HTR's
@@ -998,8 +998,8 @@ class StructuredTemporalEncoder(nn.Module):
     ``EventTransformer`` + ``CrossModalTimeline``, projecting to ``learned_temporal_dim`` strictly
     finite columns that append cleanly alongside unmixed explicit multimodal columns.
 
-    When ``enable_presence_features=True``, each stream's ``_SummaryProjector`` receives its
-    within-stream burstiness/cadence/dropoff features (plus acute-encounter and note-cadence stats),
+    When ``enable_presence_features=True``, each modality's ``_SummaryProjector`` receives its
+    within-modality burstiness/cadence/dropoff features (plus acute-encounter and note-cadence stats),
     and the 16-d ``cross_modal_presence_vector`` is concatenated before ``out_proj``. When
     ``cross_modal_clock_dim == 4``, ``CrossModalTimeline`` computes a true 4-d cross-modal
     inter-event clock after chronological sorting across all modalities.
@@ -1019,9 +1019,9 @@ class StructuredTemporalEncoder(nn.Module):
             heads=cfg.event_heads,
         )
 
-        pres_add = STREAM_PRESENCE_SIZE if self.has_presence else 0
+        pres_add = MODALITY_PRESENCE_SIZE if self.has_presence else 0
         enc_pres_add = (
-            STREAM_PRESENCE_SIZE + ACUTE_ENCOUNTER_PRESENCE_SIZE if self.has_presence else 0
+            MODALITY_PRESENCE_SIZE + ACUTE_ENCOUNTER_PRESENCE_SIZE if self.has_presence else 0
         )
 
         self.labs = nn.Linear(LAB_INPUT_SIZE, width)
@@ -1041,10 +1041,12 @@ class StructuredTemporalEncoder(nn.Module):
         self.extra_pro_scale = nn.Linear(1, width)
         self.pro_summary = _SummaryProjector(PRO_SUMMARY_SIZE + pres_add, width)
 
+        # One encoder per structured modality; the attribute name ``streams`` is part of every
+        # checkpoint's state-dict keys.
         self.streams = nn.ModuleDict(
-            {name: EventTransformer(ev_cfg, num_queries=1) for name in STRUCTURED_STREAMS}
+            {name: EventTransformer(ev_cfg, num_queries=1) for name in STRUCTURED_MODALITIES}
         )
-        n_modalities = len(STRUCTURED_STREAMS)
+        n_modalities = len(STRUCTURED_MODALITIES)
         if self.has_note_numeric:
             if self.has_text_adapter:
                 self.note_text_adapter = _ResidualEmbeddingAdapter(
@@ -1124,37 +1126,37 @@ class StructuredTemporalEncoder(nn.Module):
             return dense + extra
         return self.vitals(self.vitals.weight.new_tensor([vital_vector(e) for e in events]))
 
-    def _stream_trajectory_residual(self, name: str, streams: list[list[dict]]) -> torch.Tensor:
+    def _modality_trajectory_residual(self, name: str, patient_events: list[list[dict]]) -> torch.Tensor:
         device = self.labs.weight.device
         dtype = self.labs.weight.dtype
         if name == "labs":
             vecs = [
-                [*lab_stream_summary(s), *(stream_presence_stats(s) if self.has_presence else ())]
-                for s in streams
+                [*lab_modality_summary(s), *(modality_presence_stats(s) if self.has_presence else ())]
+                for s in patient_events
             ]
             return self.lab_summary(torch.tensor(vecs, device=device, dtype=dtype)).unsqueeze(1)
         if name == "vitals":
             vecs = [
-                [*vital_stream_summary(s), *(stream_presence_stats(s) if self.has_presence else ())]
-                for s in streams
+                [*vital_modality_summary(s), *(modality_presence_stats(s) if self.has_presence else ())]
+                for s in patient_events
             ]
             return self.vital_summary(torch.tensor(vecs, device=device, dtype=dtype)).unsqueeze(1)
         if name == "encounters":
             vecs = [
                 [
-                    *encounter_stream_summary(s),
+                    *encounter_modality_summary(s),
                     *(
-                        [*stream_presence_stats(s), *acute_encounter_presence_stats(s)]
+                        [*modality_presence_stats(s), *acute_encounter_presence_stats(s)]
                         if self.has_presence
                         else ()
                     ),
                 ]
-                for s in streams
+                for s in patient_events
             ]
             return self.encounter_summary(torch.tensor(vecs, device=device, dtype=dtype)).unsqueeze(1)
         vecs = [
-            [*pro_stream_summary(s), *(stream_presence_stats(s) if self.has_presence else ())]
-            for s in streams
+            [*pro_modality_summary(s), *(modality_presence_stats(s) if self.has_presence else ())]
+            for s in patient_events
         ]
         return self.pro_summary(torch.tensor(vecs, device=device, dtype=dtype)).unsqueeze(1)
 
@@ -1171,20 +1173,22 @@ class StructuredTemporalEncoder(nn.Module):
             return self.labs.weight.new_empty((0, self.cfg.learned_temporal_dim), dtype=torch.float32)
 
         use_xm_clock4 = self.cross_modal_clock_dim == 4
-        stream_summaries = []
+        modality_summaries = []
         per_patient_tokens: list[list[torch.Tensor]] = [[] for _ in range(n_patients)]
         per_patient_days: list[list[float]] = [[] for _ in range(n_patients)]
         per_patient_within_deltas: list[list[float]] = [[] for _ in range(n_patients)]
 
         for modality_idx, (name, encoder) in enumerate(self.streams.items()):
-            streams = [row.get(name) or [] for row in rows] if rows is not None else [[] for _ in range(n_patients)]
-            lengths = [len(s) for s in streams]
-            times = [t for stream in streams for t in event_times(stream)]
-            flat_events = [event for stream in streams for event in stream]
+            patient_events = (
+                [row.get(name) or [] for row in rows] if rows is not None else [[] for _ in range(n_patients)]
+            )
+            lengths = [len(s) for s in patient_events]
+            times = [t for events in patient_events for t in event_times(events)]
+            flat_events = [event for events in patient_events for event in events]
             values = self._values(name, flat_events)
             encoded = encoder(values, times, lengths)
-            traj = self._stream_trajectory_residual(name, streams)
-            stream_summaries.append(encoded + traj)
+            traj = self._modality_trajectory_residual(name, patient_events)
+            modality_summaries.append(encoded + traj)
 
             if flat_events:
                 mod_vec = self.cross_modal.modality.weight[modality_idx]
@@ -1193,11 +1197,11 @@ class StructuredTemporalEncoder(nn.Module):
                 else:
                     time_vec = self.cross_modal.clock(values.new_tensor(times).reshape(-1, 3))
                     aligned = values + time_vec + mod_vec
-                for p_idx, (chunk, stream) in enumerate(
-                    zip(aligned.split(lengths), streams, strict=True)
+                for p_idx, (chunk, events) in enumerate(
+                    zip(aligned.split(lengths), patient_events, strict=True)
                 ):
-                    if len(stream):
-                        s_days = [float(e["day_from_index"]) for e in stream]
+                    if len(events):
+                        s_days = [float(e["day_from_index"]) for e in events]
                         per_patient_tokens[p_idx].append(chunk)
                         per_patient_days[p_idx].extend(s_days)
                         if use_xm_clock4:
@@ -1254,10 +1258,10 @@ class StructuredTemporalEncoder(nn.Module):
             note_traj = self.note_num_summary(
                 torch.tensor(sum_rows, device=device, dtype=dtype)
             ).unsqueeze(1)
-            stream_summaries.append(note_encoded + note_traj)
+            modality_summaries.append(note_encoded + note_traj)
 
             if total_notes > 0:
-                mod_vec = self.cross_modal.modality.weight[len(STRUCTURED_STREAMS)]
+                mod_vec = self.cross_modal.modality.weight[len(STRUCTURED_MODALITIES)]
                 if use_xm_clock4:
                     aligned_n = note_vals + mod_vec
                 else:
@@ -1297,7 +1301,7 @@ class StructuredTemporalEncoder(nn.Module):
                 for chunks, days in zip(per_patient_tokens, per_patient_days, strict=True)
             ]
         fused = self.cross_modal(fused_inputs)  # (N, 1, D)
-        slots = torch.cat([*stream_summaries, fused], dim=1)  # (N, M+1, D)
+        slots = torch.cat([*modality_summaries, fused], dim=1)  # (N, M+1, D)
         flat_in = slots.reshape(n_patients, -1)
         if self.has_presence:
             if rows is not None:
@@ -1349,7 +1353,7 @@ class StructuredTemporalEncoder(nn.Module):
         return torch.cat(outputs, dim=0)
 
     def load_from_longitudinal_checkpoint(self, run_dir_or_ckpt: str | Path) -> dict:
-        """Warm-start structured stream encoders from a ``CausalStudyModel`` or ``MultimodalTabularPFN`` checkpoint."""
+        """Warm-start the modality encoders from a ``CausalStudyModel`` or ``MultimodalTabularPFN`` checkpoint."""
         path = Path(run_dir_or_ckpt)
         if path.is_dir():
             best = path / "best_checkpoint.pt"
@@ -1384,18 +1388,19 @@ class StructuredTemporalEncoder(nn.Module):
                 if sw.shape[1] != v.shape[1]:
                     skipped += 1
                     mismatched.append(k)
-                elif not is_mm_src and sw.shape[0] == len(STRUCTURED_STREAMS) + 1:
+                elif not is_mm_src and sw.shape[0] == len(STRUCTURED_MODALITIES) + 1:
                     # CausalStudyModel cross_modal has modality 0 = notes, 1..4 = labs/vitals/encounters/pros
                     new_w = v.clone()
-                    new_w[: len(STRUCTURED_STREAMS)] = sw[1:].to(dtype=v.dtype)
+                    new_w[: len(STRUCTURED_MODALITIES)] = sw[1:].to(dtype=v.dtype)
                     dst[k] = new_w
                     loaded += 1
                 elif is_mm_src and sw.shape[0] == v.shape[0]:
                     dst[k] = sw.to(dtype=v.dtype).clone()
                     loaded += 1
-                elif is_mm_src and sw.shape[0] == len(STRUCTURED_STREAMS) and v.shape[0] == len(STRUCTURED_STREAMS) + 1:
+                elif (is_mm_src and sw.shape[0] == len(STRUCTURED_MODALITIES)
+                      and v.shape[0] == len(STRUCTURED_MODALITIES) + 1):
                     new_w = v.clone()
-                    new_w[: len(STRUCTURED_STREAMS)] = sw.to(dtype=v.dtype)
+                    new_w[: len(STRUCTURED_MODALITIES)] = sw.to(dtype=v.dtype)
                     dst[k] = new_w
                     loaded += 1
                 else:
@@ -2471,7 +2476,7 @@ class MultimodalTabularPFN(nn.Module):
     ):
         """Run end-to-end notes-only multimodal PFN with ``StructuredTemporalEncoder`` + Tabular head.
 
-        Used by both cached ``mmai/v23`` episodes and raw-notes-only cohorts (zero structured streams).
+        Used by both cached ``mmai/v23`` episodes and raw-notes-only cohorts (zero structured modalities).
         Falls back cleanly to ``self.tabular_head`` for checkpoints without a note-numeric stream.
         """
         device = self.centers.device
@@ -3268,7 +3273,9 @@ def train_multimodal_pfn(
     init_from: str | Path | None = None,
     init_from_head: str = "source",
 ) -> dict:
-    """Train ``MultimodalTabularPFN`` with multimodal streams, optional MMAI v23, tabular replay, & resume.
+    """Train ``MultimodalTabularPFN`` on Stream-B multimodal episodes, optional MMAI v23 (Stream A), tabular replay.
+
+    Resumable.
 
     By default ``select_best_checkpoint=False``: periodic in-domain evaluations are logged as
     diagnostics only, no ``best_checkpoint.pt`` is selected or written, and the final checkpoint

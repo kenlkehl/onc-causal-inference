@@ -1,7 +1,7 @@
 """Event-driven patient records (spec section 3; realism targets ``record_realism_v1``).
 
 One simulation gives every corpus its records: the ``longitudinal`` corpora
-deliver the notes and the four structured streams, and the ``notes_only``
+deliver the notes and the four structured modalities, and the ``notes_only``
 corpora deliver the same patients' notes alone (``notes_only_table``). Static
 traits come from ``world.sample_traits``. Over days -365 to 0 a daily latent
 state evolves: Gompertz tumor burden with an optional change point, LDH as a
@@ -59,7 +59,7 @@ one note (``NoteEvent``):
 Notes on lab days state that day's core lab results, oncology clinic notes
 state that day's ECOG performance status, and the final oncology note states
 the body weight. The ``longitudinal`` corpora also deliver the structured
-streams (labs, encounters, vitals, PRO-CTCAE forms with informative and MCAR
+modalities (labs, encounters, vitals, PRO-CTCAE forms with informative and MCAR
 completion and dropout, including 0-PRO patients); the ``notes_only`` corpora
 deliver the notes alone, and their documented lab, ECOG, and weight columns are
 the values the notes state. Note cadence (``note_count_180``,
@@ -106,7 +106,7 @@ COMPONENT_DECIMALS = {
 COMPONENT_CLIPS = {"albumin": (1.8, 5.2), "hemoglobin": (6.5, 17.5), "creatinine": (0.4, 6.0),
                    "platelets": (5, 900), "neutrophils_abs": (0.1, 25), "bilirubin": (0.1, 15), "alt": (5, 400),
                    "ldh": (90, 3000)}
-#: The eight core labs by stream component.
+#: The eight core labs by structured-record component.
 CORE_COMPONENTS = {spec.component: lab for lab, spec in LABS.items()}
 COMORBIDITY_ICD = {"diabetes": "E11.9", "heart_failure": "I50.9", "copd": "J44.9", "ckd": "N18.30",
                    "prior_mi": "I25.2", "hearing_loss": "H91.93"}
@@ -184,7 +184,7 @@ PRESENCE_FEATURES = (
     "lab_cadence_ratio",
     "pro_dropoff_60d",
     "pro_completion_rate",
-    "has_pro_stream",
+    "has_pro_modality",
     "cross_modal_burst_7d",
     "note_burst_14d",
     "note_count_180",
@@ -206,7 +206,7 @@ PRO_ONLY_FEATURES = (
     "pro_fatigue_slope",
     "pro_dropoff_60d",
     "pro_burst_14d",
-    "has_pro_stream",
+    "has_pro_modality",
     "pro_count_180",
     "pro_recency_days",
 )
@@ -906,17 +906,17 @@ def observed_features(table: pd.DataFrame, patients: list[PatientRecord]) -> pd.
     """Latest observed clinical values, L-class features, presence/burst features, and PRO-only features."""
 
     rows = []
-    for i, streams in enumerate(patients):
+    for i, rec in enumerate(patients):
         row: dict[str, float] = {}
-        for lab, day in latest_lab_days(streams).items():
-            row[lab] = streams.labs_on(day)[LABS[lab].component]
-        weights = [(e["day_from_index"], e["weight_kg"]) for e in streams.vitals]
+        for lab, day in latest_lab_days(rec).items():
+            row[lab] = rec.labs_on(day)[LABS[lab].component]
+        weights = [(e["day_from_index"], e["weight_kg"]) for e in rec.vitals]
         row["weight_kg"] = weights[-1][1]
-        row["ecog"] = float(streams.ecog_by_day[streams.final_visit])
+        row["ecog"] = float(rec.ecog_by_day[rec.final_visit])
 
         age, male = float(table["age"].iat[i]), bool(table["male"].iat[i])
         weight_by_day = dict(weights)
-        creat = _window(streams.lab_series("creatinine"), -180, -1)
+        creat = _window(rec.lab_series("creatinine"), -180, -1)
         points = [(d, float(creatinine_clearance(age, weight_by_day[d], v, male))) for d, v in creat
                   if d in weight_by_day]
         if len(points) >= 2 and points[-1][0] > points[0][0]:
@@ -925,13 +925,13 @@ def observed_features(table: pd.DataFrame, patients: list[PatientRecord]) -> pd.
         else:
             row["crcl_slope_180"] = 0.0
         row["ed_visits_90"] = float(sum(e["setting"] == "emergency" and e["day_from_index"] >= -90
-                                        for e in streams.encounters))
+                                        for e in rec.encounters))
 
         # PRO-CTCAE clinical & informative-dropout features (gracefully handling 0-PRO patients).
-        fat_s = _pro_item_series(streams.pros, "fatigue", "severity")
-        pain_s = _pro_item_series(streams.pros, "general_pain", "severity")
-        dysp_s = _pro_item_series(streams.pros, "shortness_of_breath", "severity")
-        app_s = _pro_item_series(streams.pros, "decreased_appetite", "severity")
+        fat_s = _pro_item_series(rec.pros, "fatigue", "severity")
+        pain_s = _pro_item_series(rec.pros, "general_pain", "severity")
+        dysp_s = _pro_item_series(rec.pros, "shortness_of_breath", "severity")
+        app_s = _pro_item_series(rec.pros, "decreased_appetite", "severity")
         if fat_s:
             row["pro_fatigue"] = float(fat_s[-1][1])
             row["pro_pain_mean"] = float(np.mean([v for _, v in pain_s])) if pain_s else np.nan
@@ -949,33 +949,33 @@ def observed_features(table: pd.DataFrame, patients: list[PatientRecord]) -> pd.
             row["pro_appetite_mean"] = np.nan
             row["pro_fatigue_slope"] = 0.0
 
-        pro_days = sorted({int(e["day_from_index"]) for e in streams.pros})
+        pro_days = sorted({int(e["day_from_index"]) for e in rec.pros})
         pro_last_60 = sum(1 for d in pro_days if -60 <= d <= -1)
         pro_prev_120 = sum(1 for d in pro_days if -180 <= d < -60)
         row["pro_dropoff_60d"] = float(pro_last_60 - pro_prev_120 / 2.0)
         row["pro_burst_14d"] = float(max_window_count(pro_days, 14.0))
         row["pro_completion_rate"] = float(
-            min(2.0, len(pro_days) / float(max(len(streams.outpatient_days) + 4, 1)))
+            min(2.0, len(pro_days) / float(max(len(rec.outpatient_days) + 4, 1)))
         )
-        row["has_pro_stream"] = 1.0 if pro_days else 0.0
+        row["has_pro_modality"] = 1.0 if pro_days else 0.0
         row["pro_count_180"] = float(sum(1 for d in pro_days if d >= -180))
         row["pro_recency_days"] = float(-pro_days[-1]) if pro_days else 180.0
 
         recent = _window(weights, -180, -1)
         row["weight_change_180"] = 100.0 * (recent[-1][1] - recent[0][1]) / recent[0][1] if len(recent) >= 2 else 0.0
-        ldh = streams.lab_series("ldh")
+        ldh = rec.lab_series("ldh")
         late, early = _window(ldh, -60, -1), _window(ldh, -180, -61)
         row["ldh_jump_60"] = (float(np.log(np.mean([v for _, v in late])) - np.log(np.mean([v for _, v in early])))
                               if late and early else 0.0)
-        plt = _window(streams.lab_series("platelets"), -180, -1)
+        plt = _window(rec.lab_series("platelets"), -180, -1)
         row["platelet_nadir_180"] = float(min(v for _, v in plt)) if plt else row["platelets"]
-        anc = [v for _, v in _window(streams.lab_series("neutrophils_abs"), -180, -1)]
+        anc = [v for _, v in _window(rec.lab_series("neutrophils_abs"), -180, -1)]
         row["anc_cv_180"] = float(np.std(anc) / np.mean(anc)) if len(anc) >= 2 else 0.0
-        inpatient = [e["day_from_index"] for e in streams.encounters if e["setting"] == "inpatient"]
+        inpatient = [e["day_from_index"] for e in rec.encounters if e["setting"] == "inpatient"]
         row["days_since_discharge"] = float(-max(inpatient)) if inpatient else np.nan
 
-        # Within-stream lab burstiness & cadence acceleration
-        lab_days = sorted({int(e["day_from_index"]) for e in streams.labs})
+        # Within-modality lab burstiness & cadence acceleration
+        lab_days = sorted({int(e["day_from_index"]) for e in rec.labs})
         row["lab_burst_14d"] = float(max_window_count(lab_days, 14.0))
         lab_30 = sum(1 for d in lab_days if -30 <= d <= -1)
         lab_prev_150 = sum(1 for d in lab_days if -180 <= d < -30)
@@ -983,11 +983,11 @@ def observed_features(table: pd.DataFrame, patients: list[PatientRecord]) -> pd.
 
         # Note cadence & cross-modal co-bursting over every delivered note and {labs, vitals,
         # encounters}, excluding PROs so P3_cross is the same on longitudinal and longitudinal_no_pros.
-        vit_days = sorted({int(e["day_from_index"]) for e in streams.vitals})
-        enc_days = sorted({int(e["day_from_index"]) for e in streams.encounters})
-        note_days = streams.delivered_note_days()
+        vit_days = sorted({int(e["day_from_index"]) for e in rec.vitals})
+        enc_days = sorted({int(e["day_from_index"]) for e in rec.encounters})
+        note_days = rec.delivered_note_days()
         row["note_count_180"], row["note_burst_14d"] = note_cadence(note_days)
-        row.update(contact_features(streams))
+        row.update(contact_features(rec))
         xm_days = [*lab_days, *vit_days, *enc_days, *sorted(set(note_days))]
         row["cross_modal_burst_7d"] = float(max_window_count(xm_days, 7.0))
         rows.append(row)
@@ -1003,7 +1003,7 @@ def _simulate(context: ContextSpec, n: int, rng: np.random.Generator, *,
 
 
 def sample_longitudinal(context: ContextSpec, n: int, rng: np.random.Generator) -> RecordWorld:
-    """Records of a ``longitudinal`` corpus: notes plus the four structured streams."""
+    """Records of a ``longitudinal`` corpus: notes plus the four structured modalities."""
 
     table, patients = _simulate(context, n, rng, with_pros=True)
     observed = observed_features(table, patients)
@@ -1013,8 +1013,8 @@ def sample_longitudinal(context: ContextSpec, n: int, rng: np.random.Generator) 
     return RecordWorld(context=context, table=table, generator="longitudinal", patients=patients)
 
 
-#: Columns only the structured streams document (a ``notes_only`` table has none of them).
-STREAM_ONLY_COLUMNS = tuple(dict.fromkeys(
+#: Columns only the structured modalities document (a ``notes_only`` table has none of them).
+STRUCTURED_ONLY_COLUMNS = tuple(dict.fromkeys(
     c for c in (*LONGITUDINAL_FEATURES, *PRESENCE_FEATURES, *PRO_ONLY_FEATURES)
     if c not in ("note_count_180", "note_burst_14d")))
 
@@ -1024,13 +1024,13 @@ def notes_only_table(table: pd.DataFrame, patients: list[PatientRecord]) -> pd.D
 
     ``table`` is a ``longitudinal`` table (or a trait table) of the same
     patients in order. Labs, ECOG, and weight become the values the notes
-    state, the note-cadence and contact columns count the notes, stream-only
+    state, the note-cadence and contact columns count the notes, structured-only
     summaries are dropped, and the derived columns are recomputed.
     """
 
     if len(table) != len(patients):
         raise ValueError(f"{len(table)} rows for {len(patients)} records")
-    out = table.drop(columns=[c for c in STREAM_ONLY_COLUMNS if c in table.columns]).copy()
+    out = table.drop(columns=[c for c in STRUCTURED_ONLY_COLUMNS if c in table.columns]).copy()
     documented = pd.DataFrame([documented_note_values(record) for record in patients], index=out.index)
     for column in documented.columns:
         out[column] = documented[column].to_numpy()
@@ -1042,7 +1042,7 @@ def sample_notes_only(context: ContextSpec, n: int, rng: np.random.Generator) ->
     """Records of a ``notes_only`` corpus: the same record simulation, documented by the notes alone.
 
     The table's labs, ECOG, and weight are the values the notes state, and its
-    note-cadence and contact columns count the delivered notes; no stream
+    note-cadence and contact columns count the delivered notes; no structured-modality
     summary exists. A ``notes_only`` corpus is derived from a ``longitudinal``
     one (``notes_only_table``); this sampler simulates without PRO forms, which
     no notes-only column reads.
@@ -1074,13 +1074,13 @@ def _with_deltas(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def stream_columns(world: RecordWorld, i: int) -> dict[str, list[dict[str, Any]]]:
-    """The structured stream columns of patient ``i`` (``notes`` is added after rendering)."""
+def modality_columns(world: RecordWorld, i: int) -> dict[str, list[dict[str, Any]]]:
+    """The structured modality columns of patient ``i`` (``notes`` is added after rendering)."""
 
-    streams = world.patients[i]
+    rec = world.patients[i]
     return {
-        "labs": _with_deltas(streams.labs),
-        "encounters": _with_deltas(streams.encounters),
-        "vitals": _with_deltas(streams.vitals),
-        "pros": _with_deltas(streams.pros),
+        "labs": _with_deltas(rec.labs),
+        "encounters": _with_deltas(rec.encounters),
+        "vitals": _with_deltas(rec.vitals),
+        "pros": _with_deltas(rec.pros),
     }

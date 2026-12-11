@@ -119,8 +119,8 @@ def test_studies_share_one_equation_and_replay_from_the_cli(tmp_path):
     for i, row in enumerate(pq.read_table(output / "dataset.parquet").to_pylist()):
         assert row == sample_longitudinal_patient(i, seed=31, dgp=dgps[0])
         sibling = sample_longitudinal_patient(i, seed=31, dgp=dgps[1])
-        for stream in ("notes", "labs", "encounters", "vitals", "pros"):
-            assert row[stream] == sibling[stream]
+        for modality in ("notes", "labs", "encounters", "vitals", "pros"):
+            assert row[modality] == sibling[modality]
         assert row["true_y1"] != sibling["true_y1"]
         assert (
             question["population"] in row["clinical_text"]

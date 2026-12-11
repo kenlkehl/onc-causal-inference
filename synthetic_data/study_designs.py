@@ -99,7 +99,7 @@ for symptom, attribute in PRO_ITEMS:
 SPLITS = ("train", "held_out")
 ROLES = (*ROLE_GROUPS, "unused")
 ID = re.compile(r"[a-z][a-z0-9_]{0,79}\Z")
-# Findings are sampled independently of the existing streams. Measured physiology
+# Findings are sampled independently of the existing modalities. Measured physiology
 # must use an executable measurement, never a second independently sampled value.
 MEASURED_IN_NOTE = re.compile(
     r"\b(ecog|performance status|blood pressure|pulse oximetry|oxygen saturation|"

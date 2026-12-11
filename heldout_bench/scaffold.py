@@ -1,6 +1,6 @@
 """Note plans (spec section 5; realism targets ``record_realism_v1``).
 
-``build_plan`` turns one simulated record (``streams.RecordWorld``) into a
+``build_plan`` turns one simulated record (``modalities.RecordWorld``) into a
 :class:`NotePlan`: one dated note per note event of the record. A note is a
 list of :class:`Section` objects, each with one source:
 
@@ -49,7 +49,7 @@ import pandas as pd
 
 from heldout_bench.contexts import ContextSpec, FeatureSpec
 from heldout_bench.schema import LAB_UNITS
-from heldout_bench.streams import (
+from heldout_bench.modalities import (
     BMP,
     CBC_DIFF,
     CMP,

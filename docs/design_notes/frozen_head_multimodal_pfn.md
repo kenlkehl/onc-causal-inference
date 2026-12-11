@@ -25,7 +25,7 @@ with no legacy warm-start chain:
    confounding, nonlinear thresholds, missingness indicators, null-HTE shrinkage, and
    higher-order interactions/epistasis. Frozen permanently thereafter (`--freeze-tabular-head`).
 3. **Stage 3 (from scratch) — Multimodal temporal & note-numeric encoder:** Trains a
-   lightweight 5-stream [`StructuredTemporalEncoder`](../../oci/longitudinal/multimodal_pfn.py)
+   lightweight 5-modality [`StructuredTemporalEncoder`](../../oci/longitudinal/multimodal_pfn.py)
    (`labs`, `vitals`, `encounters`, `pros`, and chronological notes enriched with HTR's
    [`ChunkNumberSummary`](../../oci/models/htr_number_summary.py) + zero-initialized
    residual embedding adapters) from random initialization directly underneath the frozen
@@ -71,7 +71,7 @@ The full 6-suite post-training evaluation of `MultimodalTabularPFN (2026-12-01) 
 [`docs/longitudinal_experiments.md`](../longitudinal_experiments.md)) independently confirmed
 both halves of this diagnosis:
 
-- **What `v8`'s 5-stream numeric encoder proved:** On 14-note pan-cancer `mmai/v23`
+- **What `v8`'s 5-modality numeric encoder proved:** On 14-note pan-cancer `mmai/v23`
   `validation` (`64` studies, identical explicit features), adding HTR's trainable
   `ChunkNumberSummary` stream cut CATE RMSE by `-0.0071` (`0.1305 → 0.1234`), raised overall
   `within_r` by **+52%** (`+0.105 → +0.160`), and achieved **2.3× higher `notes_only`
@@ -98,7 +98,7 @@ Each subsystem's trainability in Stage 3 reflects its statistical role and failu
 | **Clinical text backbone (`TinyOncBERT`)** | **Frozen (`eval()`)** | Backpropagating through BERT over `N = 5,000`-patient episodes incurs ~10× compute/VRAM overhead, breaks pre-embedded `mmai/v23` caching, and risks overfitting `22.7M` LM parameters to synthetic clinical phrasing. |
 | **Residual embedding adapters (`_ResidualEmbeddingAdapter`)** | **Trainable** | Zero-initialized residual MLPs (`LayerNorm → Linear(384, 192) → GELU → zero-init Linear(192, 384)`) applied to per-note embeddings (`note_text_adapter`) and `[MASK]` numeric-anchor contexts (`num_anchor_adapter`). Adapt text representations end-to-end at full cache speed without BERT backprop. |
 | **Tabular causal PFN head (`SparseTabularCausalPFN`)** | **Frozen (`--freeze-tabular-head`, `eval()`)** | Preserves exact Stage-2 ARD role calibration, eliminates `-18%` `notes_only` CATE shrinkage, guarantees zero tabular forgetting (`head_drift_rms = 0.0`), and eliminates pure-tabular replay so **100%** of Stage-3 micro-steps train multimodal/notes-only episodes. Gradient checkpointing on `study_layers` stays active whenever `context.requires_grad` flows back into `Z`. |
-| **5-stream temporal & numeric encoder (`StructuredTemporalEncoder`)** | **Trainable (from scratch)** | Learns cross-modal temporal dynamics (`labs`, `vitals`, `encounters`, `pros`) plus HTR's periodic `log1p(v)` [`ChunkNumberSummary`](../../oci/models/htr_number_summary.py) over chronological notes (`32` learned columns `Z` always included in ARD nuisance/CATE screening). On raw `S0/n5000/seed101` notes, ablating `ChunkNumberSummary` alone cost `-0.076` `r` and `+0.0040` RMSE. |
+| **5-modality temporal & numeric encoder (`StructuredTemporalEncoder`)** | **Trainable (from scratch)** | Learns cross-modal temporal dynamics (`labs`, `vitals`, `encounters`, `pros`) plus HTR's periodic `log1p(v)` [`ChunkNumberSummary`](../../oci/models/htr_number_summary.py) over chronological notes (`32` learned columns `Z` always included in ARD nuisance/CATE screening). On raw `S0/n5000/seed101` notes, ablating `ChunkNumberSummary` alone cost `-0.076` `r` and `+0.0040` RMSE. |
 
 ## 4. Solving the frozen-PFN ARD cold-start without legacy warm-starts
 
@@ -120,7 +120,7 @@ zero overhead once `step > 250`:
    Reuses the already-computed 32-d `(Z_ctx, Z_q)` in a second lightweight forward pass
    through the frozen tabular head with empty explicit features (`p_exp = 0`). Because
    `p = 32` (versus `624`), compute overhead is `< 5%` during warmup and `0%` afterward.
-   This forces all 5 streams to recover real patient-level causal state natively aligned to
+   This forces all 5 temporal encoders (4 structured modalities and the note-numeric stream) to recover real patient-level causal state natively aligned to
    the frozen tabular head; once the weight anneals to `0.0`, steps `251..1500` specialize
    `Z` purely on residual longitudinal and numeric signal missed by explicit features.
 2. **Smooth affine linear ARD gate floor (`--learned-gate-floor 0.20 → 0.0`):**
@@ -221,7 +221,7 @@ clean, decisive controlled comparison across three regimes: (1) zero-shot frozen
      zero legacy warm-starts; `FREEZE_TABULAR_HEAD=1` retains the permanent frozen-head option):
      - **Phase 3a (steps `1..250`, frozen head + annealed warmup):** Holds `tabular_head`
        strictly frozen (`lr = 0`, `head_drift_rms = 0`, `0%` tabular replay) while waking up
-       the from-scratch 5-stream encoder (`ChunkNumberSummary` + residual adapters) via
+       the from-scratch 5-modality encoder (`ChunkNumberSummary` + residual adapters) via
        `aux_z_loss` (`0.35 → 0.0`) and `learned_gate_floor` (`0.20 → 0.0`) without exposing
        `tabular_head` to step-0 random `Z` noise.
      - **Phase 3b (steps `251..1500`, selective gentle head co-adaptation):** Gently unfreezes
@@ -229,7 +229,7 @@ clean, decisive controlled comparison across three regimes: (1) zero-shot frozen
        replay / `25%` `mmai/v23` / `25%` `nemotron_5000`) on `sent_256_num_128_tfidf_192`, while
        **temporarily freezing `tabular_head` on noisy `notes_only` micro-steps**
        (`--detach-head-on-notes-only`: backpropagating `notes_only` loss through the head into
-       the 5-stream encoder and adapters only, with exact zero head parameter gradients) so the
+       the 5-modality encoder and adapters only, with exact zero head parameter gradients) so the
        head learns to route `Z` and multimodal structure without incurring `v8`'s `-18%`
        `notes_only` CATE shrinkage.
 
@@ -240,7 +240,7 @@ cleanly from scratch (`1,500` steps in `12.82h` on 1× H200, `best_checkpoint.pt
 zero legacy warm-start) confirmed every hypothesis from Section 6:
 
 - **Phase 3a (`s1..250`):** `max_head_drift_rms = 0.0`, `tabular_lr = 0.0`, `0%` tabular replay;
-  woke up the 5-stream encoder, `ChunkNumberSummary`, and both residual adapters cleanly.
+  woke up the 5-modality encoder, `ChunkNumberSummary`, and both residual adapters cleanly.
 - **Phase 3b (`s251..1500`):** Immediately broke the frozen-head ceiling by step `300`
   (`sel = 0.0979`, beating the entire 1,500-step frozen-head run `0.0987` in 50 steps) and
   converged smoothly to `sel = 0.0955` (`s1,200`) with `1.71 / 8` detached `notes_only`

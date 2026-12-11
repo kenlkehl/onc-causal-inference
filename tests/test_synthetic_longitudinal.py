@@ -9,7 +9,7 @@ from scipy.special import expit
 
 from synthetic_data import cli, longitudinal as sim, reequation
 from synthetic_data.generator import _compute_logit
-from synthetic_data.longitudinal_history import DIFFERENTIAL, LEGACY_STREAMS, STREAMS
+from synthetic_data.longitudinal_history import DIFFERENTIAL, LEGACY_MODALITIES, MODALITIES
 from synthetic_data.pro_ctcae import PRO_ATTRIBUTES
 
 
@@ -24,7 +24,7 @@ def read(path):
     return pq.read_table(path / "dataset.parquet").to_pylist()
 
 
-def test_observed_streams_and_oracle(cohort):
+def test_observed_modalities_and_oracle(cohort):
     rows = read(cohort)
     meta = json.loads((cohort / "metadata.json").read_text())
     seen_panels = set()
@@ -35,11 +35,11 @@ def test_observed_streams_and_oracle(cohort):
     for row in rows:
         encounters = row["encounters"]
         visit_days = [event["day_from_index"] for event in encounters]
-        for stream in STREAMS:
-            events = row[stream]
+        for modality in MODALITIES:
+            events = row[modality]
             days = [e["day_from_index"] for e in events]
             assert days and days == sorted(days) and max(days) < 0
-            if stream != "pros":
+            if modality != "pros":
                 assert len(events) >= 2 and set(days) <= set(visit_days)
             assert events[0]["delta_years"] is None
             np.testing.assert_allclose(
@@ -141,11 +141,11 @@ def test_observed_streams_and_oracle(cohort):
 def test_previous_schema_is_replayable(cohort, tmp_path):
     path = sim.generate_longitudinal_cohort(tmp_path / "legacy", schema_version=1, dataset_size=2)
     meta = json.loads((path / "metadata.json").read_text())
-    assert meta["longitudinal"]["streams"] == list(LEGACY_STREAMS)
+    assert meta["longitudinal"]["modalities"] == list(LEGACY_MODALITIES)
     assert "mean_fatigue_interference" not in meta["summary_statistics"]
     for old, new in zip(read(path), read(cohort)):
         assert "pros" not in old
-        assert all(old[key] == new[key] for key in LEGACY_STREAMS)
+        assert all(old[key] == new[key] for key in LEGACY_MODALITIES)
 
 
 def test_patient_and_equation_seeds_are_independent(cohort, tmp_path):
@@ -156,7 +156,7 @@ def test_patient_and_equation_seeds_are_independent(cohort, tmp_path):
         sim.generate_longitudinal_cohort(tmp_path / "other", dataset_size=4, dgp_seed=77)
     )
     for a, b in zip(replay, alternative):
-        assert all(a[key] == b[key] for key in STREAMS)
+        assert all(a[key] == b[key] for key in MODALITIES)
         assert a["true_ite"] != b["true_ite"]
     others = read(sim.generate_longitudinal_cohort(tmp_path / "new", dataset_size=1, seed=11))
     assert others[0]["labs"] != original[0]["labs"]
@@ -202,7 +202,7 @@ def test_llm_renderer_uses_pretreatment_facts_and_resumes(tmp_path, monkeypatch)
         assert new == {**old, "text": "Clinical note. " + old["text"]}
 
 
-def test_reequation_preserves_streams_and_updates_counts(cohort, tmp_path, monkeypatch):
+def test_reequation_preserves_modalities_and_updates_counts(cohort, tmp_path, monkeypatch):
     monkeypatch.setattr(reequation, "MONTE_CARLO_DRAWS", 200)
     path = reequation.reequation_cohort(
         cohort, {"name": "alternative"}, size=12, seed=8, output_dir=tmp_path / "reassigned"
@@ -210,6 +210,6 @@ def test_reequation_preserves_streams_and_updates_counts(cohort, tmp_path, monke
     original = {r["patient_id"]: r for r in read(cohort)}
     rows = read(path)
     counts = json.loads((path / "metadata.json").read_text())["longitudinal"]["event_counts"]
-    for name in STREAMS:
+    for name in MODALITIES:
         assert counts[name] == sum(len(row[name]) for row in rows)
         assert all(row[name] == original[row["patient_id"]][name] for row in rows)

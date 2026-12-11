@@ -29,7 +29,7 @@ from heldout_bench.mechanisms import (
     build_draw,
     modifier_value,
 )
-from heldout_bench.streams import sample_longitudinal, sample_notes_only
+from heldout_bench.modalities import sample_longitudinal, sample_notes_only
 
 CONTEXT = CONTEXTS["hnscc"]
 PRESENCE_CLASSES = (
@@ -147,7 +147,7 @@ def test_count_and_ratio_sources_are_log_transformed_and_winsorized(tables):
     ("notes_only", "E1", {"note_count_180", "note_burst_14d"}),
     ("notes_only", "E2", {"note_count_180", "note_burst_14d"}),
     ("longitudinal", "P1_burst", {"lab_burst_14d", "lab_cadence_ratio"}),
-    ("longitudinal", "P2_dropout", {"pro_dropoff_60d", "pro_completion_rate", "has_pro_stream"}),
+    ("longitudinal", "P2_dropout", {"pro_dropoff_60d", "pro_completion_rate", "has_pro_modality"}),
 ])
 def test_treatment_only_roles_stay_out_of_the_outcome(tables, generator, mechanism, columns):
     # These columns are never ordinary candidates, so they enter a draw only as forced columns.

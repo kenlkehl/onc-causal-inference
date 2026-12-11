@@ -1758,7 +1758,9 @@ def reequation_cohort(
         out_metadata["longitudinal"] = {
             **longitudinal,
             "event_counts": {
-                name: int(output[name].map(len).sum()) for name in longitudinal["streams"]
+                name: int(output[name].map(len).sum())
+                # Cohorts written before the modality naming list them under "streams".
+                for name in longitudinal.get("modalities", longitudinal.get("streams", ()))
             },
         }
 

@@ -2,7 +2,7 @@
 
 :func:`bind_to_records` turns a tabular program, whose columns it would otherwise
 generate itself, into a ``kind: "record"`` program over columns that already exist
-(the documented columns of patient records, for example the stream-identifiable features of a
+(the documented columns of patient records, for example the modality-identifiable features of a
 simulated longitudinal cohort), so
 that :func:`causal_programs.simulate_on_records` evaluates the program's mechanism on
 them.

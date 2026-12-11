@@ -6,7 +6,7 @@ splits the kept patients into query rows and a context pool, fits and samples
 every draw, and writes the input files (patients, question, episodes,
 context-pool labels, a counts-only corpus summary) and the oracle files (truths
 per draw, mechanism metadata, the covariate table, and the ``notes_only`` table
-of the same patients). ``derive_partial_stream_corpora`` then derives the
+of the same patients). ``derive_partial_modality_corpora`` then derives the
 ``notes_only``, ``longitudinal_no_pros``, and ``pros_only`` corpora from it at
 no LLM cost. ``finalize_arm`` writes the arm manifest with every input file's
 SHA-256 and size.
@@ -47,7 +47,7 @@ from heldout_bench.schema import (
     NOTE_SEPARATOR,
     SEALED_MARKER,
 )
-from heldout_bench.streams import RecordWorld, notes_only_table, sample_records, stream_columns
+from heldout_bench.modalities import RecordWorld, notes_only_table, sample_records, modality_columns
 from heldout_bench.transport import ChatClient
 
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -204,22 +204,22 @@ def _parquet_bytes(table: pa.Table) -> bytes:
 _CLOCK = [("day_from_index", pa.int32()), ("delta_years", pa.float64())]
 
 
-def _stream(*fields: tuple[str, pa.DataType]) -> pa.DataType:
+def _events(*fields: tuple[str, pa.DataType]) -> pa.DataType:
     return pa.list_(pa.struct([*_CLOCK, *fields]))
 
 
 PATIENT_SCHEMA = pa.schema([
     ("patient_id", pa.string()),
     ("clinical_text", pa.string()),
-    ("notes", _stream(("text", pa.string()))),
-    ("labs", _stream(("panel", pa.string()), ("results", pa.list_(pa.struct(
+    ("notes", _events(("text", pa.string()))),
+    ("labs", _events(("panel", pa.string()), ("results", pa.list_(pa.struct(
         [("component", pa.string()), ("value", pa.float64()), ("unit", pa.string())]))))),
-    ("encounters", _stream(("setting", pa.string()), ("icd10cm", pa.list_(pa.string())),
+    ("encounters", _events(("setting", pa.string()), ("icd10cm", pa.list_(pa.string())),
                            ("cpt", pa.list_(pa.string())))),
-    ("vitals", _stream(("weight_kg", pa.float64()), ("temperature_c", pa.float64()),
+    ("vitals", _events(("weight_kg", pa.float64()), ("temperature_c", pa.float64()),
                        *((name, pa.int16()) for name in ("systolic_mmhg", "diastolic_mmhg", "pulse_bpm",
                                                          "respirations_per_min", "spo2_pct")))),
-    ("pros", _stream(("instrument", pa.string()), ("recall_days", pa.int8()), ("responses", pa.list_(pa.struct(
+    ("pros", _events(("instrument", pa.string()), ("recall_days", pa.int8()), ("responses", pa.list_(pa.struct(
         [("symptom", pa.string()), ("attribute", pa.string()), ("score", pa.int8())]))))),
 ])
 assert tuple(PATIENT_SCHEMA.names) == INPUT_COLUMNS
@@ -240,10 +240,10 @@ def note_events(plan: NotePlan, texts: list[str]) -> list[dict[str, Any]]:
     return events
 
 
-def patient_row(plan: NotePlan, texts: list[str], streams: dict[str, list[dict[str, Any]]] | None) -> dict[str, Any]:
-    streams = streams or {"labs": [], "encounters": [], "vitals": [], "pros": []}
+def patient_row(plan: NotePlan, texts: list[str], structured: dict[str, list[dict[str, Any]]] | None) -> dict[str, Any]:
+    structured = structured or {"labs": [], "encounters": [], "vitals": [], "pros": []}
     return {"patient_id": plan.patient_id, "clinical_text": NOTE_SEPARATOR.join(texts),
-            "notes": note_events(plan, texts), **streams}
+            "notes": note_events(plan, texts), **structured}
 
 
 def check_input_frame(columns: list[str]) -> None:
@@ -259,7 +259,7 @@ def check_input_frame(columns: list[str]) -> None:
 
 @dataclass
 class CorpusInputs:
-    """Kept patients of a corpus (table rows, plans, rendered texts, stream columns)."""
+    """Kept patients of a corpus (table rows, plans, rendered texts, modality columns)."""
 
     table: pd.DataFrame
     rows: list[dict[str, Any]]
@@ -384,7 +384,7 @@ def render_kept_patients(
                 keep_index.append(i)
                 kept_words.append(result.words)
                 stats["notes"] += len(result.texts)
-                cols = stream_columns(world, i) if generator == "longitudinal" else None
+                cols = modality_columns(world, i) if generator == "longitudinal" else None
                 rows.append(patient_row(plans[i], result.texts, cols))
             else:
                 for fid in result.failure.get("failed", []):
@@ -464,7 +464,7 @@ def generate_corpus(
 ) -> dict[str, Any]:
     if generator not in registry.RENDERED_GENERATORS:
         raise ExportError(f"{generator} corpora are derived from the longitudinal corpus "
-                          "(derive_partial_stream_corpora), not rendered")
+                          "(derive_partial_modality_corpora), not rendered")
     cfg = registry.ARMS[arm]
     done_path = paths.corpus_input(generator, corpus) / "corpus.json"
     if done_path.is_file():
@@ -552,7 +552,7 @@ def _write_draw(arm: str, generator: str, corpus_index: int, corpus: str, k: int
     return {"dgp": dgp, "cohorts": cohorts}
 
 
-def derive_partial_stream_corpora(
+def derive_partial_modality_corpora(
     arm: str,
     corpus_index: int,
     context_key: str,
@@ -567,7 +567,7 @@ def derive_partial_stream_corpora(
     finished ``longitudinal`` corpus.
 
     ``notes_only`` keeps the same patients' notes and drops every structured
-    stream; its covariate table is the ``notes_only`` table the longitudinal
+    modality; its covariate table is the ``notes_only`` table the longitudinal
     corpus wrote (what the notes state), and it gets its own draws and
     supplement draws.
     """
@@ -575,7 +575,7 @@ def derive_partial_stream_corpora(
     parent_or = paths.corpus_oracle("longitudinal", corpus)
     parent_done = parent_in / "corpus.json"
     if not parent_done.is_file():
-        raise ExportError(f"longitudinal/{corpus} must be generated before deriving partial-stream corpora")
+        raise ExportError(f"longitudinal/{corpus} must be generated before deriving partial-modality corpora")
 
     parent_summary = json.loads(parent_done.read_text(encoding="utf-8"))
     parent_episodes = json.loads((parent_in / "episodes.json").read_text(encoding="utf-8"))

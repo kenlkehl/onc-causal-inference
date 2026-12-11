@@ -1,8 +1,8 @@
-"""Comprehensive tests for the 2026-12-09 informative-presence, partial-stream,
+"""Comprehensive tests for the 2026-12-09 informative-presence, partial-modality,
 SES-equity, and single-run sealed-evaluation upgrades.
 
 Covers:
-1. 64-d within-stream & cross-modal presence/burstiness features + 26-d note timeline/cadence
+1. 64-d within-modality & cross-modal presence/burstiness features + 26-d note timeline/cadence
    features, plus safe handling of all partial-modality subsets (pros_only, labs_only,
    longitudinal_no_pros, notes_only, longitudinal).
 2. Stage-2 pure-tabular 8th prior family ``informative_presence_ehr`` (1-5 blocks including
@@ -15,7 +15,7 @@ Covers:
 4. ``heldout_2026-12-09`` SES/access world model, QC contradiction checks, daily inpatient
    bursts, informative PRO dropout (incl. 0-PRO patients), new nonlinear/interacting mechanism
    classes (``E1``, ``E2``, ``P1_burst``, ``P2_dropout``, ``P2_pro_only``, ``P3_cross``),
-   zero-extra-LLM-cost partial-stream derivation, and end-to-end sealed evaluation +
+   zero-extra-LLM-cost partial-modality derivation, and end-to-end sealed evaluation +
    SES-barrier equity strata + documented/engineered ceilings across all 4 generators.
 """
 
@@ -33,15 +33,15 @@ from heldout_bench import export as hb_export
 from heldout_bench import registry as hb_registry
 from heldout_bench.contexts import CONTEXTS
 from heldout_bench.mechanisms import Draw, build_draw
-from heldout_bench.qc import check_fact, contradiction_checks
-from heldout_bench.qc import check_note as qc_check_note
-from heldout_bench.render import render_patient
-from heldout_bench.scaffold import NotePlan, NoteSpec, binary_facts, build_plan
-from heldout_bench.streams import (
+from heldout_bench.modalities import (
     PRO_ONLY_FEATURES,
     sample_longitudinal,
     sample_notes_only,
 )
+from heldout_bench.qc import check_fact, contradiction_checks
+from heldout_bench.qc import check_note as qc_check_note
+from heldout_bench.render import render_patient
+from heldout_bench.scaffold import NotePlan, NoteSpec, binary_facts, build_plan
 from heldout_bench.transport import FakeChatClient, echo_note
 from heldout_bench.world import SES_BINARY
 from oci.evaluation import sealed
@@ -91,7 +91,7 @@ def check_note(note, text, *args, **kwargs):
 
 
 
-def test_patient_presence_vector_and_note_cadence_detect_bursts_and_empty_streams():
+def test_patient_presence_vector_and_note_cadence_detect_bursts_and_empty_modalities():
     names = patient_presence_feature_names()
     assert len(names) == PATIENT_PRESENCE_SIZE == 64
 
@@ -169,7 +169,7 @@ def test_explicit_and_text_stream_featurizers_handle_all_partial_modality_subset
         seed=500 + len(mode),
         step=1,
         n_patients=24,
-        active_streams=subset_map[mode],
+        active_modalities=subset_map[mode],
     )
     fcfg = ExplicitFeatureConfig(
         include_presence_features=True,
@@ -281,7 +281,7 @@ def test_cross_modal_timeline_4d_clock_distinguishes_interleaving():
     cm4 = CrossModalTimeline(ev_cfg, num_modalities=2, clock_dim=4).eval()
     tokens = torch.randn(4, 16)
     within_deltas = [0.0, 8.0, 0.0, 8.0]
-    # Identical tokens and within-stream gaps, different cross-modal interleaving!
+    # Identical tokens and within-modality gaps, different cross-modal interleaving!
     days_interleaved = [-10.0, -2.0, -9.0, -1.0]   # cross-modal gaps: 0, 1, 7, 1
     days_coincident = [-10.0, -2.0, -10.0, -2.0]   # cross-modal gaps: 0, 0, 8, 0
     with torch.no_grad():
@@ -337,7 +337,7 @@ def test_stream_b_exhaustive_31_subsets_and_presence_encoder_gradients(tmp_path)
 
     for subset in (("pros",), ("notes", "labs", "vitals", "encounters"), ALL_MODALITIES):
         ep_rows, _meta = sample_informative_presence_episode(
-            design=None, seed=313 + len(subset), step=1, n_patients=24, active_streams=subset
+            design=None, seed=313 + len(subset), step=1, n_patients=24, active_modalities=subset
         )
         ctx_rows, q_rows = ep_rows[:18], ep_rows[18:]
         model.zero_grad(set_to_none=True)
@@ -476,7 +476,7 @@ def test_heldout_ses_world_qc_daily_bursts_and_new_mechanisms():
     # Longitudinal daily inpatient bursts + informative PRO dropout (0-PRO patients present!)
     lworld = sample_longitudinal(CONTEXTS["hnscc"], 120, np.random.default_rng(13))
     ltbl = lworld.table
-    assert (ltbl["has_pro_stream"] == 0).any() and (ltbl["has_pro_stream"] == 1).any()
+    assert (ltbl["has_pro_modality"] == 0).any() and (ltbl["has_pro_modality"] == 1).any()
     assert (ltbl["lab_burst_14d"] >= 4).any()  # inpatient daily bursts
     has_daily_gap = False
     for p in lworld.patients:
@@ -535,7 +535,7 @@ def test_end_to_end_pilot_all_4_generators_equity_strata_and_ceilings(tmp_path, 
             "pilot", gen, idx, ctx, cid, entropy=entropy, client=client, writer=writer_info,
             paths=paths, n_simulated=1000,
         )
-    hb_export.derive_partial_stream_corpora("pilot", idx, ctx, cid, entropy=entropy, paths=paths, n_simulated=1000)
+    hb_export.derive_partial_modality_corpora("pilot", idx, ctx, cid, entropy=entropy, paths=paths, n_simulated=1000)
     hb_export.finalize_arm(paths)
     assert hb_export.verify_arm(paths)["cohorts"] == 4 * 4 * 2
 

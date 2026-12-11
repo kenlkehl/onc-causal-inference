@@ -770,7 +770,7 @@ Examples:
   # Author reusable study designs using an OpenAI-compatible endpoint
   python -m synthetic_data.cli design-bank --output ./design_bank.json --variants-per-question 2
 
-  # Generate pretreatment streams and oracle potential outcomes offline
+  # Generate pretreatment records and oracle potential outcomes offline
   python -m synthetic_data.cli longitudinal --dataset-size 500 --output-dir ./synthetic_output_longitudinal
 
   # Generate with local vLLM server

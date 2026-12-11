@@ -20,7 +20,7 @@ from heldout_bench.qc import check_fact, find_forbidden, forbidden_patterns, ord
 from heldout_bench.qc import check_note as qc_check_note
 from heldout_bench.render import RenderSettings, render_patient
 from heldout_bench.scaffold import NotePlan, build_plan
-from heldout_bench.streams import sample_longitudinal, sample_notes_only, stream_columns
+from heldout_bench.modalities import sample_longitudinal, sample_notes_only, modality_columns
 from heldout_bench.transport import FakeChatClient, echo_note
 from heldout_bench.world import sample_traits
 from heldout_bench.writer_guard import WriterRefused, check_writer, classify
@@ -57,7 +57,7 @@ def test_heldout_bench_never_imports_oci_or_synthetic_data():
     for path in sorted(PACKAGE.glob("*.py")):
         extra = _imports(path) - allowed - stdlib
         assert not extra, f"{path.name} imports {extra}"
-    code = ("import sys, heldout_bench.cli, heldout_bench.export, heldout_bench.streams, "
+    code = ("import sys, heldout_bench.cli, heldout_bench.export, heldout_bench.modalities, "
             "heldout_bench.program_draws, heldout_bench.program_schema; "
             "bad = [m for m in sys.modules if m.split('.')[0] in ('oci', 'synthetic_data')]; "
             "print(','.join(bad))")
@@ -81,7 +81,7 @@ def test_schema_copies_match_their_sources():
     from oci.longitudinal import events
     from synthetic_data.longitudinal import NOTE_SEPARATOR
 
-    assert schema.STREAMS == events.STREAMS
+    assert schema.MODALITIES == events.MODALITIES
     assert schema.NOTE_SEPARATOR == NOTE_SEPARATOR
     assert schema.PANELS == events.PANELS
     for name, unit in schema.LAB_UNITS.items():
@@ -103,7 +103,7 @@ def test_schema_copies_match_their_sources():
 def test_ceiling_column_copies_match_the_world_and_documented_view():
     import pandas as pd
 
-    from heldout_bench.streams import (
+    from heldout_bench.modalities import (
         CONTACT_FEATURES,
         LONGITUDINAL_FEATURES,
         PRESENCE_FEATURES,
@@ -112,9 +112,9 @@ def test_ceiling_column_copies_match_the_world_and_documented_view():
     from heldout_bench.world import DEFICIT_COLUMNS, DEFICITS, add_derived, documented_view
     from oci.evaluation import sealed_ceiling
 
-    expected_stream_summaries = (set(LONGITUDINAL_FEATURES) | set(PRESENCE_FEATURES) | set(PRO_ONLY_FEATURES)
+    expected_modality_summaries = (set(LONGITUDINAL_FEATURES) | set(PRESENCE_FEATURES) | set(PRO_ONLY_FEATURES)
                                  | set(CONTACT_FEATURES))
-    assert set(sealed_ceiling.MECHANISM_STREAM_SUMMARIES) == expected_stream_summaries
+    assert set(sealed_ceiling.MECHANISM_MODALITY_SUMMARIES) == expected_modality_summaries
     derived_deficits = set(DEFICIT_COLUMNS) - {d.name for d in DEFICITS}
     for key, context in CONTEXTS.items():
         world = sample_traits(context, 60, np.random.default_rng(3)).table
@@ -126,7 +126,7 @@ def test_ceiling_column_copies_match_the_world_and_documented_view():
         view = documented_view(world, context)
         expected_doc = {
             c for c in view.columns
-            if not c.startswith("documented_") and c not in set(sealed_ceiling.MECHANISM_STREAM_SUMMARIES)
+            if not c.startswith("documented_") and c not in set(sealed_ceiling.MECHANISM_MODALITY_SUMMARIES)
         }
         assert set(documented.columns) == expected_doc, key
         for name in ("pack_years", "alcohol_per_week", "weight_loss_pct"):
@@ -510,15 +510,15 @@ def test_render_repairs_drops_and_resumes_from_cache(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Longitudinal streams
+# Longitudinal modalities
 
 
-def test_longitudinal_rows_pass_the_events_readers_and_notes_match_streams():
+def test_longitudinal_rows_pass_the_events_readers_and_notes_match_modalities():
     from oci.longitudinal import events
 
     world = sample_longitudinal(CONTEXTS["aml_older"], 40, np.random.default_rng(4))
     for i in range(40):
-        columns = stream_columns(world, i)
+        columns = modality_columns(world, i)
         for name in ("labs", "encounters", "vitals", "pros"):
             events.event_times(columns[name])
         for event in columns["labs"]:
@@ -530,9 +530,9 @@ def test_longitudinal_rows_pass_the_events_readers_and_notes_match_streams():
         events.patient_summary_vector({**columns, "notes": []})
         plan = build_plan(world, i, f"p{i}", np.random.default_rng(i))
         assert ordering_ok(plan)
-        streams = world.patients[i]
+        rec = world.patients[i]
         for note in plan.notes:
-            values = streams.labs_on(note.day)
+            values = rec.labs_on(note.day)
             for fact in note.facts:
                 if fact.fact_id.startswith("lab:"):
                     from heldout_bench.world import LABS
@@ -541,5 +541,5 @@ def test_longitudinal_rows_pass_the_events_readers_and_notes_match_streams():
         assert render_patient(plan, FakeChatClient(echo_note), "aml_older", i).kept
     table = world.table
     assert table["ldh"].notna().all()
-    assert np.array_equal(table["pro_fatigue"].notna().to_numpy(), table["has_pro_stream"].to_numpy() == 1)
+    assert np.array_equal(table["pro_fatigue"].notna().to_numpy(), table["has_pro_modality"].to_numpy() == 1)
     assert table["ecog"].between(0, 4).all()

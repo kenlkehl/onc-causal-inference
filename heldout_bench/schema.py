@@ -1,13 +1,13 @@
 """Row and export schema constants.
 
-The stream constants are copied from ``oci/longitudinal/events.py`` (this
+The modality constants are copied from ``oci/longitudinal/events.py`` (this
 package never imports ``oci``); ``tests/test_heldout_bench_boundaries.py``
 checks that the copies still match.
 """
 
 from __future__ import annotations
 
-STREAMS = ("notes", "labs", "encounters", "vitals", "pros")
+MODALITIES = ("notes", "labs", "encounters", "vitals", "pros")
 NOTE_SEPARATOR = "\n\n<new_note>\n\n"
 PANELS = ("CBC_DIFF", "BMP", "CMP")
 #: Canonical lab components and units emitted by the longitudinal generator.

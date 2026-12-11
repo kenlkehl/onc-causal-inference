@@ -22,7 +22,7 @@ from heldout_bench.export import (
     ExportError,
     add_supplement_draws,
     arm_paths,
-    derive_partial_stream_corpora,
+    derive_partial_modality_corpora,
     finalize_arm,
     generate_corpus,
     verify_arm,
@@ -130,7 +130,7 @@ def cmd_generate(args) -> int:
         for index, context, corpus in registry.ARMS[arm].corpora():
             if selected and corpus not in selected:
                 continue
-            for summary in derive_partial_stream_corpora(
+            for summary in derive_partial_modality_corpora(
                 arm, index, context, corpus, entropy=entropy, paths=paths,
                 n_simulated=args.n_simulated, derived_generators=derived_gens,
             ):

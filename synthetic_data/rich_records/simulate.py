@@ -1,8 +1,8 @@
-"""Patient simulation: latent state, documented facts, the event timeline, and structured streams.
+"""Patient simulation: latent state, documented facts, the event timeline, and structured modalities.
 
 Everything here is deterministic given the corpus seed, the cohort, and the patient index. Latent
 quantities (burden, frailty, access, reserves, symptom paths, noise multipliers) stay in
-:class:`Latent` and reach the record only through documented facts, stream values, and cadence.
+:class:`Latent` and reach the record only through documented facts, structured values, and cadence.
 Latent access acts only through the four documented access barriers.
 """
 
@@ -117,7 +117,7 @@ class Stay:
 
 @dataclass
 class PatientSim:
-    """A simulated patient before composition: facts, timeline, streams, and latent truth."""
+    """A simulated patient before composition: facts, timeline, modalities, and latent truth."""
 
     cohort: CohortSpec
     index: int

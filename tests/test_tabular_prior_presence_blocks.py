@@ -57,7 +57,7 @@ def test_the_sampled_block_set_decides_which_columns_exist():
             elif kind == "absent":
                 assert block not in present, (label, present)
             elif kind == "presence":
-                assert len(present) >= 2  # cross-modal bursts need two streams
+                assert len(present) >= 2  # cross-modal bursts need two modalities
             else:
                 assert label == "padding"
             if kind == "access":

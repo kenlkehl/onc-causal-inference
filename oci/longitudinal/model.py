@@ -18,23 +18,23 @@ from .events import (
     EXTRA_PRO_BUCKETS,
     LAB_INPUT_SIZE,
     LAB_SUMMARY_SIZE,
-    LEGACY_STREAMS,
+    LEGACY_MODALITIES,
     PRO_INPUT_SIZE,
     PRO_SUMMARY_SIZE,
-    STREAMS,
+    MODALITIES,
     VITAL_INPUT_SIZE,
     VITAL_SUMMARY_SIZE,
     binary_observations,
     encounter_codes,
-    encounter_stream_summary,
+    encounter_modality_summary,
     event_times,
     lab_features,
-    lab_stream_summary,
+    lab_modality_summary,
     note_lexical_vector,
     note_sentences,
     pro_features,
-    pro_stream_summary,
-    vital_stream_summary,
+    pro_modality_summary,
+    vital_modality_summary,
     vital_vector,
 )
 
@@ -114,7 +114,7 @@ def _sinh_grid(bins, max_offset=6.0, warp=2.0):
 
 
 class EventTransformer(nn.Module):
-    """Summarize a variable-length timestamped stream into one or more concept tokens."""
+    """Summarize a variable-length timestamped event list into one or more concept tokens."""
 
     def __init__(self, cfg, *, num_queries=1):
         super().__init__()
@@ -155,11 +155,11 @@ class CrossModalTimeline(nn.Module):
     """Attend jointly across chronologically aligned events from every modality.
 
     With ``clock_dim=3`` (legacy 2-tuple ``(tokens, days)`` inputs), callers
-    pre-add ``self.clock`` per stream. With ``clock_dim=4`` (3-tuple
+    pre-add ``self.clock`` per modality. With ``clock_dim=4`` (3-tuple
     ``(tokens, days, within_deltas)`` inputs), this module sorts every
     patient's events chronologically across all modalities and computes the
     true 4-d cross-modal clock
-    ``[log1p(-day), log1p(within_stream_delta), log1p(cross_modal_delta), is_first_global]``
+    ``[log1p(-day), log1p(within_modality_delta), log1p(cross_modal_delta), is_first_global]``
     before joint bidirectional self-attention.
     """
 
@@ -328,7 +328,8 @@ class PatientEncoder(nn.Module):
             self.extra_pro_scale = nn.Linear(1, width)
             self.pro_summary = _summary_mlp(PRO_SUMMARY_SIZE, width)
 
-        names = STREAMS if include_pros else LEGACY_STREAMS
+        names = MODALITIES if include_pros else LEGACY_MODALITIES
+        # One encoder per modality; the attribute name ``streams`` is part of every checkpoint's state-dict keys.
         self.streams = nn.ModuleDict(
             {
                 name: EventTransformer(cfg, num_queries=cfg.note_slots if name == "notes" else 1)
@@ -659,24 +660,24 @@ class PatientEncoder(nn.Module):
             return dense + extra
         return self.vitals(self.vitals.weight.new_tensor([vital_vector(e) for e in events]))
 
-    def _stream_trajectory_residual(self, name, streams):
+    def _modality_trajectory_residual(self, name, patient_events):
         device = self.notes.weight.device
         dtype = self.notes.weight.dtype
         if name == "labs":
-            vec = torch.tensor([lab_stream_summary(s) for s in streams], device=device, dtype=dtype)
+            vec = torch.tensor([lab_modality_summary(s) for s in patient_events], device=device, dtype=dtype)
             return self.lab_summary(vec).unsqueeze(1)
         if name == "vitals":
             vec = torch.tensor(
-                [vital_stream_summary(s) for s in streams], device=device, dtype=dtype
+                [vital_modality_summary(s) for s in patient_events], device=device, dtype=dtype
             )
             return self.vital_summary(vec).unsqueeze(1)
         if name == "encounters":
             vec = torch.tensor(
-                [encounter_stream_summary(s) for s in streams], device=device, dtype=dtype
+                [encounter_modality_summary(s) for s in patient_events], device=device, dtype=dtype
             )
             return self.encounter_summary(vec).unsqueeze(1)
         if name == "pros":
-            vec = torch.tensor([pro_stream_summary(s) for s in streams], device=device, dtype=dtype)
+            vec = torch.tensor([pro_modality_summary(s) for s in patient_events], device=device, dtype=dtype)
             return self.pro_summary(vec).unsqueeze(1)
         return None
 
@@ -686,17 +687,17 @@ class PatientEncoder(nn.Module):
         if backbone_grad_mask is not None and len(backbone_grad_mask) != len(rows):
             raise ValueError("backbone_grad_mask length must match number of patients")
         n_patients = len(rows)
-        stream_summaries = []
+        modality_summaries = []
         per_patient_tokens = [[] for _ in range(n_patients)]
         per_patient_days = [[] for _ in range(n_patients)]
 
         for modality_idx, (name, encoder) in enumerate(self.streams.items()):
-            streams = [
+            patient_events = [
                 [] if name == "pros" and row.get(name) is None else row[name] for row in rows
             ]
-            lengths = [len(s) for s in streams]
-            times = [time for stream in streams for time in event_times(stream)]
-            flat_events = [event for stream in streams for event in stream]
+            lengths = [len(s) for s in patient_events]
+            times = [time for events in patient_events for time in event_times(events)]
+            flat_events = [event for events in patient_events for event in events]
             if name == "notes":
                 note_grad_flags = None
                 if backbone_grad_mask is not None:
@@ -759,23 +760,23 @@ class PatientEncoder(nn.Module):
                             cross_note[p_idx] = a_chunk.max(dim=0).values + mx_chunk.max(
                                 dim=0
                             ).values.unsqueeze(0)
-                stream_summaries.append(temporal + self.note_cross_norm(cross_note))
+                modality_summaries.append(temporal + self.note_cross_norm(cross_note))
             else:
                 values = self._values(name, flat_events)
                 encoded = encoder(values, times, lengths)
-                traj = self._stream_trajectory_residual(name, streams)
-                stream_summaries.append(encoded + traj if traj is not None else encoded)
+                traj = self._modality_trajectory_residual(name, patient_events)
+                modality_summaries.append(encoded + traj if traj is not None else encoded)
 
             if flat_events:
                 mod_vec = self.cross_modal.modality.weight[modality_idx]
                 time_vec = self.cross_modal.clock(values.new_tensor(times).reshape(-1, 3))
                 aligned = values + time_vec + mod_vec
-                for p_idx, (chunk, stream) in enumerate(
-                    zip(aligned.split(lengths), streams, strict=True)
+                for p_idx, (chunk, events) in enumerate(
+                    zip(aligned.split(lengths), patient_events, strict=True)
                 ):
-                    if len(stream):
+                    if len(events):
                         per_patient_tokens[p_idx].append(chunk)
-                        per_patient_days[p_idx].extend(float(e["day_from_index"]) for e in stream)
+                        per_patient_days[p_idx].extend(float(e["day_from_index"]) for e in events)
 
         fused_inputs = [
             (
@@ -788,7 +789,7 @@ class PatientEncoder(nn.Module):
         ]
         fused = self.cross_modal(fused_inputs)
         # Shape: (N_patients, num_slots, event_width)
-        return torch.cat([*stream_summaries, fused], dim=1)
+        return torch.cat([*modality_summaries, fused], dim=1)
 
 
 class TwoWayStudyLayer(nn.Module):

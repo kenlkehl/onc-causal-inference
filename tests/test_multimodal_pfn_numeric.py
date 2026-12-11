@@ -304,10 +304,10 @@ def test_chunk_number_summary_zero_init_and_gradient_flow(tmp_path):
         assert model.temporal_encoder.note_proj.weight.grad is not None
 
 
-def test_numeric_warm_start_from_4stream_and_run5_and_roundtrip(tmp_path):
+def test_numeric_warm_start_from_4modality_and_run5_and_roundtrip(tmp_path):
     backbone, tok, b_dir = _make_tiny_bert(tmp_path)
 
-    # Build and save a 4-stream MultimodalTabularPFN checkpoint (dim=6)
+    # Build and save a 4-modality MultimodalTabularPFN checkpoint (dim=6)
     s4_cfg = MultimodalPFNConfig(
         learned_temporal_dim=6,
         event_width=32,
@@ -326,7 +326,7 @@ def test_numeric_warm_start_from_4stream_and_run5_and_roundtrip(tmp_path):
     s4_dir = tmp_path / "s4_run"
     save_multimodal_pfn_checkpoint(s4_dir / "best_checkpoint.pt", s4_model, None, None, 100, {}, PriorConfig())
 
-    # Warm-start 5-stream (dim=8) directly from 4-stream checkpoint!
+    # Warm-start 5-modality (dim=8) directly from 4-modality checkpoint!
     s5_cfg = MultimodalPFNConfig(
         learned_temporal_dim=8,
         event_width=32,
@@ -345,7 +345,7 @@ def test_numeric_warm_start_from_4stream_and_run5_and_roundtrip(tmp_path):
         s4_model.temporal_encoder.cross_modal.modality.weight,
     )
 
-    # Also warm-start 5-stream directly from a CausalStudyModel checkpoint!
+    # Also warm-start 5-modality directly from a CausalStudyModel checkpoint!
     run5 = CausalStudyModel(
         backbone,
         tok,
@@ -369,7 +369,7 @@ def test_numeric_warm_start_from_4stream_and_run5_and_roundtrip(tmp_path):
         run5.patient.cross_modal.modality.weight[1:],
     )
 
-    # Save & reload 5-stream checkpoint and verify exact output match
+    # Save & reload 5-modality checkpoint and verify exact output match
     s5_model = MultimodalTabularPFN(
         backbone,
         tok,

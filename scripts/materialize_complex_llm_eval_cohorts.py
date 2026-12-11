@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Re-equate existing full-LLM multimodal eval cohorts with complex & 5-50-width DGPs.
 
-Keeps every patient's Nemotron-120B clinical notes and longitudinal streams
+Keeps every patient's Nemotron-120B clinical notes and longitudinal modalities
 (notes, labs, encounters, vitals, PROs) byte-identical while recomputing
 treatment, outcome, and oracle potential outcomes under out-of-family complex
 DGPs:

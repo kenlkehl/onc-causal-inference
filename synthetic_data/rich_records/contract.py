@@ -1,7 +1,7 @@
 """Targets and schema constants of the record realism contract (``record_realism_v1``).
 
 The note-type targets and the documented-column names, types, and heavy-tailed flags are this
-package's own copy of `docs/design_notes/record_realism_targets_2026-12-11.md`; the stream
+package's own copy of `docs/design_notes/record_realism_targets_2026-12-11.md`; the modality
 constants are copies of the canonical row schema read by the longitudinal featurizer. Tests check
 both copies against their sources.
 """
@@ -18,7 +18,7 @@ SCHEMA_VERSION = "rich_records_v1"
 WINDOW_START = -365
 WINDOW_END = -1
 DAYS_PER_YEAR = 365.25
-STREAMS = ("notes", "labs", "encounters", "vitals", "pros")
+MODALITIES = ("notes", "labs", "encounters", "vitals", "pros")
 ROW_COLUMNS = ("patient_id", "clinical_text", "notes", "labs", "encounters", "vitals", "pros")
 NOTE_SEPARATOR = "\n\n<new_note>\n\n"
 CANONICAL_PANELS = ("CBC_DIFF", "BMP", "CMP")
@@ -199,7 +199,7 @@ DOCUMENTED_COLUMNS = (
         ("pro_dyspnea_mean", "continuous", False), ("pro_appetite_mean", "continuous", False),
         ("pro_fatigue_slope", "continuous", False), ("pro_dropoff_60d", "continuous", False),
         ("pro_burst_14d", "count", True), ("pro_completion_rate", "continuous", False),
-        ("has_pro_stream", "binary", False), ("pro_count_180", "count", True),
+        ("has_pro_modality", "binary", False), ("pro_count_180", "count", True),
         ("pro_recency_days", "count", True),
     ),
 )

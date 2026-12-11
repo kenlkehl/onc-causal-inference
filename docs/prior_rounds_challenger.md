@@ -10,7 +10,7 @@ files are under `inputs/` (`inputs/benchmarks/prior_rounds/program.json`).
 
 Two causal foundation models estimate per-patient treatment effects: a tabular model that reads
 a feature table, and a multimodal model that reads clinical records (notes and structured
-streams). Both are trained on a frozen prior that the program authors do not see. Each round, the
+modalities). Both are trained on a frozen prior that the program authors do not see. Each round, the
 challenger writes programs after that round's prior is frozen; the models are then scored on data
 the programs generate. Programs should describe mechanisms that are plausible for observational
 oncology data. A clinician or epidemiologist should recognize them: real treatment-selection
@@ -88,7 +88,7 @@ remaining submissions.
 # Documented columns for record programs
 
 Each benchmark corpus is a set of synthetic oncology patients whose records (clinical notes and, for
-some record types, structured streams) were generated once. A *draw* adds a treatment `T` and a
+some record types, structured modalities) were generated once. A *draw* adds a treatment `T` and a
 binary adverse outcome `Y` to a corpus. A `kind: "record"` causal program (see
 `python -m causal_programs catalog`) defines a draw: its treatment, outcome, and effect
 expressions read the named columns below, which every patient's record documents. Models see the
@@ -109,10 +109,10 @@ Rules:
 
 ## Record types (generators)
 
-* `notes_only`: Dated clinical notes only, one per note-bearing encounter over the year before index (about 35 per patient at the median): primary care notes before the oncology consultation, the consultation and oncology progress notes, nursing and social work notes, telephone encounters and patient portal messages, emergency notes, admission histories and physicals, daily inpatient progress notes, discharge summaries, and pathology and imaging reports. Notes are composed like electronic health record notes: written narrative, sections copied forward from earlier notes, and imported laboratory tables, vital signs, and medication lists. The same patients and notes as the matching longitudinal corpus, without the structured streams.
-* `longitudinal`: Dated clinical notes plus four structured streams over the year before index: labs (CBC with differential, BMP, CMP, LDH panels), encounters (outpatient, emergency, inpatient with ICD-10-CM and CPT codes), vital signs, and PRO-CTCAE patient-reported symptom forms. Every number a note states equals the stream value that day.
-* `longitudinal_no_pros`: The same patients and records as the matching longitudinal corpus with the PRO-CTCAE stream removed.
-* `pros_only`: The same patients as the matching longitudinal corpus with only the PRO-CTCAE stream kept (no notes, labs, encounters, or vitals). Patients who completed no forms have an empty record.
+* `notes_only`: Dated clinical notes only, one per note-bearing encounter over the year before index (about 35 per patient at the median): primary care notes before the oncology consultation, the consultation and oncology progress notes, nursing and social work notes, telephone encounters and patient portal messages, emergency notes, admission histories and physicals, daily inpatient progress notes, discharge summaries, and pathology and imaging reports. Notes are composed like electronic health record notes: written narrative, sections copied forward from earlier notes, and imported laboratory tables, vital signs, and medication lists. The same patients and notes as the matching longitudinal corpus, without the structured modalities.
+* `longitudinal`: Dated clinical notes plus four structured modalities over the year before index: labs (CBC with differential, BMP, CMP, LDH panels), encounters (outpatient, emergency, inpatient with ICD-10-CM and CPT codes), vital signs, and PRO-CTCAE patient-reported symptom forms. Every number a note states equals the structured value recorded that day.
+* `longitudinal_no_pros`: The same patients and records as the matching longitudinal corpus with the PRO-CTCAE modality removed.
+* `pros_only`: The same patients as the matching longitudinal corpus with only the PRO-CTCAE modality kept (no notes, labs, encounters, or vitals). Patients who completed no forms have an empty record.
 
 Days are relative to the index date (day 0, the treatment decision); every record ends by day -1.
 The `notes_only`, `longitudinal_no_pros`, and `pros_only` corpora reuse the patients of the
@@ -246,12 +246,12 @@ query patients. Each program adds a few independent draws per corpus.
 | column | type | heavy_tailed | generators | description |
 |---|---|---|---|---|
 | `crcl_slope_180` | continuous | no | longitudinal, longitudinal_no_pros | Least-squares slope of Cockcroft-Gault creatinine clearance (each creatinine result on days -180 to -1 with that day's vital-signs weight) in mL/min per 30 days; 0 with fewer than two such days. |
-| `ed_visits_90` | count | yes | longitudinal, longitudinal_no_pros | Emergency-department encounters on days -90 to -1 (encounter stream). |
+| `ed_visits_90` | count | yes | longitudinal, longitudinal_no_pros | Emergency-department encounters on days -90 to -1 (encounter modality). |
 | `weight_change_180` | continuous | no | longitudinal, longitudinal_no_pros | Percent change from the first to the last vital-signs weight on days -180 to -1; 0 with fewer than two weights. |
 | `ldh_jump_60` | continuous | no | longitudinal, longitudinal_no_pros | log(mean LDH on days -60 to -1) - log(mean LDH on days -180 to -61); 0 when either window has no LDH result. |
 | `platelet_nadir_180` | continuous | yes | longitudinal, longitudinal_no_pros | Lowest platelet count (k/uL) on days -180 to -1 (the latest value when there is none). |
 | `anc_cv_180` | continuous | yes | longitudinal, longitudinal_no_pros | Coefficient of variation (SD / mean) of absolute neutrophil counts on days -180 to -1; 0 with fewer than two results. |
-| `days_since_discharge` | count | yes | longitudinal, longitudinal_no_pros | Days from the most recent inpatient discharge to index (encounter stream); missing (NaN) when the record has no inpatient stay. |
+| `days_since_discharge` | count | yes | longitudinal, longitudinal_no_pros | Days from the most recent inpatient discharge to index (encounter modality); missing (NaN) when the record has no inpatient stay. |
 
 ### Observation presence
 
@@ -259,7 +259,7 @@ query patients. Each program adds a few independent draws per corpus.
 |---|---|---|---|---|
 | `lab_burst_14d` | count | yes | longitudinal, longitudinal_no_pros | Largest number of distinct lab-draw days within any 15-day window (daily inpatient panels form bursts). |
 | `lab_cadence_ratio` | continuous | yes | longitudinal, longitudinal_no_pros | (lab days on days -30 to -1 + 0.5) / (lab days on days -180 to -31 / 5 + 0.5): recent lab cadence relative to the five months before. |
-| `cross_modal_burst_7d` | count | yes | longitudinal, longitudinal_no_pros | Largest number of events within any 8-day window [d, d + 7], counting each stream's distinct days of labs, vital signs, encounters, and notes (PRO forms excluded). |
+| `cross_modal_burst_7d` | count | yes | longitudinal, longitudinal_no_pros | Largest number of events within any 8-day window [d, d + 7], counting each modality's distinct days of labs, vital signs, encounters, and notes (PRO forms excluded). |
 
 ### PRO-CTCAE
 
@@ -272,8 +272,8 @@ query patients. Each program adds a few independent draws per corpus.
 | `pro_fatigue_slope` | continuous | no | longitudinal, pros_only | Least-squares slope of fatigue severity over form days, in points per 30 days; 0 with fewer than two forms on different days. |
 | `pro_dropoff_60d` | continuous | no | longitudinal, pros_only | PRO forms on days -60 to -1 minus half the forms on days -180 to -61 (negative = recent drop-off). |
 | `pro_burst_14d` | count | yes | longitudinal, pros_only | Largest number of PRO form days within any 15-day window. |
-| `pro_completion_rate` | continuous | no | longitudinal | Distinct PRO form days / (outpatient visits + 4), capped at 2 (needs the encounter stream). |
-| `has_pro_stream` | binary | no | longitudinal, pros_only | 1 when the patient completed any PRO-CTCAE form. |
+| `pro_completion_rate` | continuous | no | longitudinal | Distinct PRO form days / (outpatient visits + 4), capped at 2 (needs the encounter modality). |
+| `has_pro_modality` | binary | no | longitudinal, pros_only | 1 when the patient completed any PRO-CTCAE form. |
 | `pro_count_180` | count | yes | longitudinal, pros_only | Distinct PRO form days on days -180 to -1. |
 | `pro_recency_days` | count | yes | longitudinal, pros_only | Days from the most recent PRO form to index; 180 when the patient completed no form. |
 

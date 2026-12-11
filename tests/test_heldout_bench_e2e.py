@@ -14,7 +14,7 @@ from heldout_bench import export, registry
 from heldout_bench.export import (
     ExportError,
     arm_paths,
-    derive_partial_stream_corpora,
+    derive_partial_modality_corpora,
     finalize_arm,
     generate_corpus,
     verify_arm,
@@ -74,7 +74,8 @@ def test_pilot_export_reader_and_sealed_evaluator(small_arms, tmp_path, capsys):
         summary = _generate("pilot", generator, paths, entropy, paths.request_cache)
         assert summary["patients_kept"] >= 34 and summary["draws"] == 4
     index, context, corpus = registry.ARMS["pilot"].corpora()[0]
-    derived = derive_partial_stream_corpora("pilot", index, context, corpus, entropy=entropy, paths=paths, n_simulated=4000)
+    derived = derive_partial_modality_corpora("pilot", index, context, corpus, entropy=entropy, paths=paths,
+                                              n_simulated=4000)
     assert [d["generator"] for d in derived] == ["notes_only", "longitudinal_no_pros", "pros_only"]
     assert all(d["derived_from"] == "longitudinal/cll_01" for d in derived)
     with pytest.raises(ExportError, match="derived"):
@@ -111,7 +112,7 @@ def test_pilot_export_reader_and_sealed_evaluator(small_arms, tmp_path, capsys):
             assert all(len(v) == 0 for v in frame["labs"])
         if spec.generator == "longitudinal_no_pros":
             assert all(len(v) == 0 for v in frame["pros"])
-    # notes_only carries the longitudinal corpus's notes and no stream.
+    # notes_only carries the longitudinal corpus's notes and no structured modality.
     notes = pq.read_table(paths.corpus_input("notes_only", "cll_01") / "patients.parquet").to_pylist()
     full = {r["patient_id"]: r for r in
             pq.read_table(paths.corpus_input("longitudinal", "cll_01") / "patients.parquet").to_pylist()}
@@ -122,7 +123,7 @@ def test_pilot_export_reader_and_sealed_evaluator(small_arms, tmp_path, capsys):
     # Rerunning a finished corpus is a no-op; the same request cache gives identical files.
     before = (paths.corpus_input("notes_only", "cll_01") / "patients.parquet").read_bytes()
     _generate("pilot", "longitudinal", paths, entropy, paths.request_cache)
-    derive_partial_stream_corpora("pilot", index, context, corpus, entropy=entropy, paths=paths, n_simulated=4000)
+    derive_partial_modality_corpora("pilot", index, context, corpus, entropy=entropy, paths=paths, n_simulated=4000)
     assert (paths.corpus_input("notes_only", "cll_01") / "patients.parquet").read_bytes() == before
 
     methods = tmp_path / "methods.json"
@@ -196,7 +197,7 @@ def test_supplement_draws_append_without_touching_scheduled_draws(small_arms, tm
     index, context, corpus = registry.ARMS["pilot"].corpora()[0]
     for generator in registry.RENDERED_GENERATORS:
         _generate("pilot", generator, paths, entropy, cache)
-    derive_partial_stream_corpora("pilot", index, context, corpus, entropy=entropy, paths=paths, n_simulated=1500,
+    derive_partial_modality_corpora("pilot", index, context, corpus, entropy=entropy, paths=paths, n_simulated=1500,
                                   derived_generators=("notes_only",))
     before = snapshot(tmp_path / "inputs")
     monkeypatch.setattr(registry, "SUPPLEMENT_DRAWS", {
@@ -227,7 +228,7 @@ def test_supplement_draws_append_without_touching_scheduled_draws(small_arms, tm
         client = FakeChatClient(echo_note, model="fake-echo", cache_dir=cache)
         generate_corpus("pilot", generator, index, context, corpus, entropy=entropy, client=client,
                         writer=WRITER, paths=fresh, n_simulated=1500)
-    derive_partial_stream_corpora("pilot", index, context, corpus, entropy=entropy, paths=fresh, n_simulated=1500,
+    derive_partial_modality_corpora("pilot", index, context, corpus, entropy=entropy, paths=fresh, n_simulated=1500,
                                   derived_generators=("notes_only",))
     def data(files):  # corpus.json also counts request-cache hits, which differ by run
         return {name: value for name, value in files.items() if not name.endswith("corpus.json")}

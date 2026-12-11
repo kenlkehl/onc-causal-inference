@@ -17,9 +17,9 @@ from oci.longitudinal.events import (
     acute_encounter_presence_stats,
     cross_modal_presence_vector,
     day_presence_stats,
+    modality_presence_stats,
     note_cadence_stats,
     patient_presence_vector,
-    stream_presence_stats,
 )
 from oci.longitudinal.mmai_v23 import (
     NOTE_TIMELINE_PARTS_DIM,
@@ -420,7 +420,7 @@ def test_presence_features_refuse_post_index_events():
     with pytest.raises(ValueError, match="day_from_index <= 0"):
         day_presence_stats([-10.0, 2.0])
     with pytest.raises(ValueError, match="day_from_index <= 0"):
-        stream_presence_stats([{"day_from_index": -3}, {"day_from_index": 1}])
+        modality_presence_stats([{"day_from_index": -3}, {"day_from_index": 1}])
     with pytest.raises(ValueError, match="day_from_index <= 0"):
         acute_encounter_presence_stats([{"day_from_index": 4, "setting": "inpatient"}])
     with pytest.raises(ValueError, match="day_from_index <= 0"):

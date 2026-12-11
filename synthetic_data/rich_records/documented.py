@@ -1,8 +1,8 @@
-"""Documented columns computed from a patient's record (streams, note metadata, documented facts).
+"""Documented columns computed from a patient's record (modalities, note metadata, documented facts).
 
 Each value follows its definition in the record realism contract. Lab values are the latest
-result in the lab stream; cadence columns count dated notes by type; longitudinal, presence,
-and PRO-CTCAE columns read the corresponding streams. Latent state never enters.
+result in the lab modality; cadence columns count dated notes by type; longitudinal, presence,
+and PRO-CTCAE columns read the corresponding modalities. Latent state never enters.
 """
 
 from __future__ import annotations
@@ -136,8 +136,8 @@ def documented_row(record: dict, static, notes_meta: list[dict], features: dict)
     earlier_labs = sum(1 for d in lab_days if -180 <= d <= -31)
     row["lab_cadence_ratio"] = (recent_labs + 0.5) / (earlier_labs / 5 + 0.5)
     events = []
-    for stream in (labs, vitals, encounters, record["notes"]):
-        events += sorted({int(e["day_from_index"]) for e in stream})
+    for modality_events in (labs, vitals, encounters, record["notes"]):
+        events += sorted({int(e["day_from_index"]) for e in modality_events})
     row["cross_modal_burst_7d"] = _burst(events, 7)
 
     # PRO-CTCAE.
@@ -160,7 +160,7 @@ def documented_row(record: dict, static, notes_meta: list[dict], features: dict)
     row["pro_burst_14d"] = _burst(form_days, 14)
     outpatient = sum(1 for e in encounters if e["setting"] == "outpatient")
     row["pro_completion_rate"] = min(2.0, len(form_days) / (outpatient + 4))
-    row["has_pro_stream"] = int(bool(forms))
+    row["has_pro_modality"] = int(bool(forms))
     row["pro_count_180"] = sum(1 for d in form_days if d >= -180)
     row["pro_recency_days"] = -form_days[-1] if form_days else 180
     for column, value in features.items():

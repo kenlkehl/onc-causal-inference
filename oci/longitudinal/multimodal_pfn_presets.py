@@ -5,12 +5,12 @@
 ``SparseTabularCausalPFN_2026-12-09``:
 
 * explicit feature preset ``multimodal_presence_2026-12-09`` (220-d structured summary +
-  64-d within-stream & cross-modal informative-presence features + 256-d SentKM +
+  64-d within-modality & cross-modal informative-presence features + 256-d SentKM +
   128-d NumKM + 192-d deduplicated TF-IDF + always-on 26-d note timeline & cadence);
 * ``StructuredTemporalEncoder`` with ``enable_presence_features=True`` and true 4-d
   cross-modal inter-event clock (``cross_modal_clock_dim=4``);
 * Stream-B informative-presence longitudinal episodes across exhaustive non-empty subsets
-  of ``{notes, labs, vitals, encounters, pros}`` (including single-stream PROs-only,
+  of ``{notes, labs, vitals, encounters, pros}`` (including single-modality PROs-only,
   labs-only, vitals-only, encounters-only, notes-only, and no-PROs) with burstiness,
   dropout, access colliders, and nonlinear/interacting causal equations;
 * Stream-A MMAI v23 episodes with independent-sign unmeasured confounding, MCAR and
@@ -25,7 +25,7 @@ checkpoint of ``SparseTabularCausalPFN_programs_round01``
 (``artifacts/prior_rounds/round_01/``), with tabular replay drawn from the frozen round-1
 prior library (``benchmarks/prior_rounds/library/round_01.json``) and half of the Stream-B
 episodes taking their treatment and outcome from library programs bound to the episode's
-stream-identifiable features (``stream_b_library_prob=0.5``). Its notes are read as
+modality-identifiable features (``stream_b_library_prob=0.5``). Its notes are read as
 lossless 64-token clause-aware chunks (feature preset
 ``multimodal_presence_chunks64_2026-12-10``, ``note_chunks``), so its Stream-A episodes
 come from a cache built with ``--note-chunk-tokens 64``

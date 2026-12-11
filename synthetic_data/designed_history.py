@@ -103,15 +103,15 @@ def candidate_features(design, rng, *, max_active=_MAX_ACTIVE_CAP):
     return features, reference
 
 
-def measured_values(streams, candidates):
+def measured_values(record, candidates):
     """Read each numeric oracle input from its recorded measurement series."""
-    derived = history_features(streams) if any("." not in s["name"] for s in candidates) else {}
+    derived = history_features(record) if any("." not in s["name"] for s in candidates) else {}
     labs = {}
-    for panel in streams["labs"]:
+    for panel in record["labs"]:
         for item in panel["results"]:
             labs.setdefault(item["component"], []).append(item["value"])
     pros = {}
-    for survey in streams["pros"]:
+    for survey in record["pros"]:
         for item in survey["responses"]:
             if item["score"] is not None:
                 pros.setdefault((item["symptom"], item["attribute"]), []).append(item["score"])
@@ -126,7 +126,7 @@ def measured_values(streams, candidates):
             if source == "lab":
                 series = labs[field]
             elif source == "vital":
-                series = [e[field] for e in streams["vitals"]]
+                series = [e[field] for e in record["vitals"]]
             else:
                 # An entirely unanswered PRO item gets its fixed reference mean.
                 series = pros.get((field, rest[0]), [MEASUREMENTS[key][0]])
@@ -140,17 +140,17 @@ def measured_values(streams, candidates):
     return values
 
 
-def _physiology_signals(streams):
-    """Summarize standardized physiological signals from simulated streams."""
-    if not streams:
+def _physiology_signals(record):
+    """Summarize standardized physiological signals from a simulated record."""
+    if not record:
         return {}
     labs = {}
-    for panel in streams.get("labs", ()):
+    for panel in record.get("labs", ()):
         for item in panel["results"]:
             labs.setdefault(item["component"], []).append(float(item["value"]))
-    vitals = streams.get("vitals", ())
+    vitals = record.get("vitals", ())
     pros = {}
-    for survey in streams.get("pros", ()):
+    for survey in record.get("pros", ()):
         for item in survey["responses"]:
             if item["score"] is not None:
                 pros.setdefault((item["symptom"], item["attribute"]), []).append(float(item["score"]))
@@ -325,7 +325,7 @@ def document_findings(
     candidates,
     rng,
     *,
-    streams=None,
+    record=None,
     omit_absent_prob=0.0,
     style_variation=False,
     prepared=None,
@@ -333,8 +333,8 @@ def document_findings(
 ):
     """Sample design-specific findings and record each one in a dated pretreatment note.
 
-    When ``streams`` is supplied, findings that overlap measured physiology couple
-    strongly to the matching simulated stream, and other findings carry a
+    When ``record`` is supplied, findings that overlap measured physiology couple
+    strongly to the matching simulated modality, and other findings carry a
     finding-specific correlation with overall clinical burden. ``omit_absent_prob``
     mimics real-EHR positive-only charting where absent findings may go unstated
     rather than explicitly negated. When ``paraphrase_bank`` is supplied, findings
@@ -347,7 +347,7 @@ def document_findings(
         else prepare_note_findings(candidates, paraphrase_bank=paraphrase_bank)
     )
     use_paraphrases = paraphrase_bank is not None or (items and len(items[0]) == 8)
-    signals = _physiology_signals(streams)
+    signals = _physiology_signals(record)
     burden = signals.get("_burden", 0.0)
     has_signals = bool(signals)
     n_notes = len(notes)

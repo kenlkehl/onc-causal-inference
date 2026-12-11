@@ -19,10 +19,17 @@ from heldout_bench.contexts import CONTEXTS
 from heldout_bench.export import (
     ExportError,
     arm_paths,
-    derive_partial_stream_corpora,
+    derive_partial_modality_corpora,
     finalize_arm,
     generate_corpus,
     verify_arm,
+)
+from heldout_bench.modalities import (
+    LONGITUDINAL_FEATURES,
+    PRESENCE_FEATURES,
+    PRO_ONLY_FEATURES,
+    sample_longitudinal,
+    sample_notes_only,
 )
 from heldout_bench.program_draws import (
     ORACLE_COLUMNS,
@@ -40,13 +47,6 @@ from heldout_bench.program_schema import (
     schema_markdown,
 )
 from heldout_bench.schema import LABEL_COLUMNS
-from heldout_bench.streams import (
-    LONGITUDINAL_FEATURES,
-    PRESENCE_FEATURES,
-    PRO_ONLY_FEATURES,
-    sample_longitudinal,
-    sample_notes_only,
-)
 from heldout_bench.transport import FakeChatClient, echo_note
 from heldout_bench.world import MNAR_VARIABLES
 
@@ -88,9 +88,9 @@ SPEC_CORE = _program(
     {"op": "hinge_pos", "q": 0.5, "arg": col("ldh")},
     tag="core_labs")
 SPEC_PRO = _program(
-    ["pro_dropoff_60d", "has_pro_stream", {"name": "pro_count_180", "heavy_tailed": True}],
+    ["pro_dropoff_60d", "has_pro_modality", {"name": "pro_count_180", "heavy_tailed": True}],
     col("pro_dropoff_60d"), col("pro_count_180"),
-    {"op": "mul", "args": [col("has_pro_stream"), col("pro_dropoff_60d")]},
+    {"op": "mul", "args": [col("has_pro_modality"), col("pro_dropoff_60d")]},
     tag="pro_presence", regime="crossover")
 SPEC_CLL = _program(
     ["age", "cll.ighv", "cll.rai_stage"],
@@ -143,7 +143,7 @@ def built(small_registry, tmp_path_factory):
     for generator in registry.RENDERED_GENERATORS:
         _generate("pilot", generator, pilot, entropy)
     index, context, corpus = registry.ARMS["pilot"].corpora()[0]
-    derive_partial_stream_corpora("pilot", index, context, corpus, entropy=entropy, paths=pilot, n_simulated=1500)
+    derive_partial_modality_corpora("pilot", index, context, corpus, entropy=entropy, paths=pilot, n_simulated=1500)
     finalize_arm(pilot)
     sealed_root = root / "sealed"
     sealed_root.mkdir()
@@ -152,7 +152,7 @@ def built(small_registry, tmp_path_factory):
     test_entropy = registry.entropy_for("test_iid", sealed_root, create=True)
     _generate("test_iid", "longitudinal", test, test_entropy)
     index, context, corpus = registry.ARMS["test_iid"].corpora()[0]
-    derive_partial_stream_corpora("test_iid", index, context, corpus, entropy=test_entropy, paths=test,
+    derive_partial_modality_corpora("test_iid", index, context, corpus, entropy=test_entropy, paths=test,
                                   n_simulated=1500, derived_generators=("notes_only",))
     finalize_arm(test)
     return root
@@ -201,7 +201,7 @@ def test_schema_covers_documented_columns_and_excludes_latents(capsys):
         "note_count_180", "note_burst_14d"}
     assert pros == set(PRO_ONLY_FEATURES)
     assert notes | set(LONGITUDINAL_FEATURES) | set(PRESENCE_FEATURES) | set(PRO_ONLY_FEATURES) == longitudinal
-    assert no_pros == {n for n in longitudinal if not n.startswith("pro_") and n != "has_pro_stream"}
+    assert no_pros == {n for n in longitudinal if not n.startswith("pro_") and n != "has_pro_modality"}
     by_name = {c.name: c for c in generator_columns("longitudinal")}
     assert by_name["ed_visits_90"].heavy_tailed and by_name["days_since_discharge"].heavy_tailed
     assert by_name["ldh"].heavy_tailed and not by_name["age"].heavy_tailed
@@ -214,7 +214,7 @@ def test_schema_covers_documented_columns_and_excludes_latents(capsys):
     assert "cll.ighv" in all_documented_names() and "latent_frailty" not in all_documented_names()
 
     data = schema_json()
-    assert data["schema"] == "heldout_bench_program_columns_v2"
+    assert data["schema"] == "heldout_bench_program_columns_v3"
     assert set(data["generators"]) == set(registry.GENERATORS)
     assert {c["name"] for c in data["generators"]["pros_only"]["columns"]} == pros
     assert set(data["context_columns"]) == set(CONTEXTS)

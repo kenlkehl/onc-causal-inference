@@ -4,7 +4,7 @@ A ``program`` draw evaluates a ``kind: "record"`` causal program
 (``causal_programs``) over a rendered corpus's patients. Its primary-cell
 mechanism may read only columns that the corpus's records document for every
 patient: the clinical facts every note set states, the documented social and
-access items, deterministic functions of them, and the stream, presence, and
+access items, deterministic functions of them, and the modality, presence, and
 PRO summaries a generator's records carry. Latent factors, partially documented
 history (pack-years, alcohol, percent weight loss), and documentation flags are
 never exposed.
@@ -37,12 +37,12 @@ from heldout_bench.world import (
     SES_BINARY,
 )
 
-SCHEMA_VERSION = "heldout_bench_program_columns_v2"
+SCHEMA_VERSION = "heldout_bench_program_columns_v3"
 COLUMN_TYPES = ("continuous", "binary", "ordinal", "count", "categorical")
 
 N, L, LN, P = "notes_only", "longitudinal", "longitudinal_no_pros", "pros_only"
 NOTES_GENERATORS = (N, L, LN)
-STREAM_GENERATORS = (L, LN)
+MODALITY_GENERATORS = (L, LN)
 PRO_GENERATORS = (L, P)
 
 GENERATOR_DESCRIPTIONS = {
@@ -53,13 +53,13 @@ GENERATOR_DESCRIPTIONS = {
        "summaries, and pathology and imaging reports. Notes are composed like electronic health record notes: "
        "written narrative, sections copied forward from earlier notes, and imported laboratory tables, vital "
        "signs, and medication lists. The same patients and notes as the matching longitudinal corpus, without "
-       "the structured streams.",
-    L: "Dated clinical notes plus four structured streams over the year before index: labs (CBC with "
+       "the structured modalities.",
+    L: "Dated clinical notes plus four structured modalities over the year before index: labs (CBC with "
        "differential, BMP, CMP, LDH panels), encounters (outpatient, emergency, inpatient with ICD-10-CM and "
        "CPT codes), vital signs, and PRO-CTCAE patient-reported symptom forms. Every number a note states "
-       "equals the stream value that day.",
-    LN: "The same patients and records as the matching longitudinal corpus with the PRO-CTCAE stream removed.",
-    P: "The same patients as the matching longitudinal corpus with only the PRO-CTCAE stream kept (no notes, "
+       "equals the structured value recorded that day.",
+    LN: "The same patients and records as the matching longitudinal corpus with the PRO-CTCAE modality removed.",
+    P: "The same patients as the matching longitudinal corpus with only the PRO-CTCAE modality kept (no notes, "
        "labs, encounters, or vitals). Patients who completed no forms have an empty record.",
 }
 
@@ -207,39 +207,39 @@ COMMON_COLUMNS: tuple[ColumnDoc, ...] = (
     _c("days_since_triage_call", "count", True,
        "Days from the most recent symptom-triage telephone call on days -180 to -1 to index; 180 when there is "
        "none.", "note cadence", NOTES_GENERATORS),
-    # Longitudinal stream summaries
+    # Longitudinal modality summaries
     _c("crcl_slope_180", "continuous", False,
        "Least-squares slope of Cockcroft-Gault creatinine clearance (each creatinine result on days -180 to -1 "
        "with that day's vital-signs weight) in mL/min per 30 days; 0 with fewer than two such days.",
-       "longitudinal summaries", STREAM_GENERATORS),
-    _c("ed_visits_90", "count", True, "Emergency-department encounters on days -90 to -1 (encounter stream).",
-       "longitudinal summaries", STREAM_GENERATORS),
+       "longitudinal summaries", MODALITY_GENERATORS),
+    _c("ed_visits_90", "count", True, "Emergency-department encounters on days -90 to -1 (encounter modality).",
+       "longitudinal summaries", MODALITY_GENERATORS),
     _c("weight_change_180", "continuous", False,
        "Percent change from the first to the last vital-signs weight on days -180 to -1; 0 with fewer than "
-       "two weights.", "longitudinal summaries", STREAM_GENERATORS),
+       "two weights.", "longitudinal summaries", MODALITY_GENERATORS),
     _c("ldh_jump_60", "continuous", False,
        "log(mean LDH on days -60 to -1) - log(mean LDH on days -180 to -61); 0 when either window has no LDH "
-       "result.", "longitudinal summaries", STREAM_GENERATORS),
+       "result.", "longitudinal summaries", MODALITY_GENERATORS),
     _c("platelet_nadir_180", "continuous", True,
        "Lowest platelet count (k/uL) on days -180 to -1 (the latest value when there is none).",
-       "longitudinal summaries", STREAM_GENERATORS),
+       "longitudinal summaries", MODALITY_GENERATORS),
     _c("anc_cv_180", "continuous", True,
        "Coefficient of variation (SD / mean) of absolute neutrophil counts on days -180 to -1; 0 with fewer "
-       "than two results.", "longitudinal summaries", STREAM_GENERATORS),
+       "than two results.", "longitudinal summaries", MODALITY_GENERATORS),
     _c("days_since_discharge", "count", True,
-       "Days from the most recent inpatient discharge to index (encounter stream); missing (NaN) when the "
-       "record has no inpatient stay.", "longitudinal summaries", STREAM_GENERATORS),
+       "Days from the most recent inpatient discharge to index (encounter modality); missing (NaN) when the "
+       "record has no inpatient stay.", "longitudinal summaries", MODALITY_GENERATORS),
     # Observation presence and cadence
     _c("lab_burst_14d", "count", True,
        "Largest number of distinct lab-draw days within any 15-day window (daily inpatient panels form "
-       "bursts).", "observation presence", STREAM_GENERATORS),
+       "bursts).", "observation presence", MODALITY_GENERATORS),
     _c("lab_cadence_ratio", "continuous", True,
        "(lab days on days -30 to -1 + 0.5) / (lab days on days -180 to -31 / 5 + 0.5): recent lab cadence "
-       "relative to the five months before.", "observation presence", STREAM_GENERATORS),
+       "relative to the five months before.", "observation presence", MODALITY_GENERATORS),
     _c("cross_modal_burst_7d", "count", True,
-       "Largest number of events within any 8-day window [d, d + 7], counting each stream's distinct days of "
+       "Largest number of events within any 8-day window [d, d + 7], counting each modality's distinct days of "
        "labs, vital signs, encounters, and notes (PRO forms excluded).", "observation presence",
-       STREAM_GENERATORS),
+       MODALITY_GENERATORS),
     # PRO-CTCAE
     _c("pro_fatigue", "ordinal", False,
        "Fatigue severity 0-4 on the most recent PRO-CTCAE form; missing (NaN) when the patient completed no "
@@ -262,9 +262,9 @@ COMMON_COLUMNS: tuple[ColumnDoc, ...] = (
     _c("pro_burst_14d", "count", True, "Largest number of PRO form days within any 15-day window.", "PRO-CTCAE",
        PRO_GENERATORS),
     _c("pro_completion_rate", "continuous", False,
-       "Distinct PRO form days / (outpatient visits + 4), capped at 2 (needs the encounter stream).",
+       "Distinct PRO form days / (outpatient visits + 4), capped at 2 (needs the encounter modality).",
        "PRO-CTCAE", (L,)),
-    _c("has_pro_stream", "binary", False, "1 when the patient completed any PRO-CTCAE form.", "PRO-CTCAE",
+    _c("has_pro_modality", "binary", False, "1 when the patient completed any PRO-CTCAE form.", "PRO-CTCAE",
        PRO_GENERATORS),
     _c("pro_count_180", "count", True, "Distinct PRO form days on days -180 to -1.", "PRO-CTCAE", PRO_GENERATORS),
     _c("pro_recency_days", "count", True,
@@ -445,7 +445,7 @@ def schema_markdown(generator: str | None = None) -> str:
         "# Documented columns for record programs",
         "",
         "Each benchmark corpus is a set of synthetic oncology patients whose records (clinical notes and, for",
-        "some record types, structured streams) were generated once. A *draw* adds a treatment `T` and a",
+        "some record types, structured modalities) were generated once. A *draw* adds a treatment `T` and a",
         "binary adverse outcome `Y` to a corpus. A `kind: \"record\"` causal program (see",
         "`python -m causal_programs catalog`) defines a draw: its treatment, outcome, and effect",
         "expressions read the named columns below, which every patient's record documents. Models see the",

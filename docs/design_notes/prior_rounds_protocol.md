@@ -344,6 +344,11 @@ draws. The single run's deviation log records this.
   that kind, so its hash is unchanged. `program.json` names the kind `record` under
   `targets`, `reserve_targets`, and `novelty.accept_out_of_support`. Ledger entries of the
   discarded pools keep the old name; the reset-aware ledger never counts them.
+- Modality naming (2026-12-11): the data kinds of a patient record (notes, labs, encounters,
+  vital signs, PRO-CTCAE forms) are called modalities. The documented column
+  `has_pro_stream` is now `has_pro_modality` (`heldout_bench_program_columns_v3`; values
+  unchanged). No heldout corpus had been rendered and both pools were empty, so no submitted
+  program read the old name.
 
 ## Ledger events
 

@@ -2627,28 +2627,28 @@ def _sample_universal_nonparametric(
 # ==============================================================================
 # FAMILY 8: INFORMATIVE & NON-INFORMATIVE PRESENCE, BURSTINESS, & EHR COLLIDERS
 # ==============================================================================
-#: Modality blocks of ``informative_presence_ehr`` (the five longitudinal streams).
+#: Modality blocks of ``informative_presence_ehr`` (the five longitudinal modalities).
 _PRESENCE_BLOCKS = ("notes", "labs", "vitals", "encounters", "pros")
 _PRESENCE_KINDS = (
     "acute_burst",         # daily inpatient/ED lab burst (+u_acute, optional +u_access collider)
     "collider_density",    # Severity -> Density <- Access collider (+u_sev + u_access)
     "informative_dropout", # PRO-like negative informative presence (-u_sev + u_access)
-    "cross_modal_burst",   # co-occurring multi-stream burst (+u_acute + u_sev)
-    "stream_present_bin",  # patient-level stream presence (MCAR or MNAR/access-coupled)
+    "cross_modal_burst",   # co-occurring multi-modality burst (+u_acute + u_sev)
+    "modality_present_bin",  # patient-level modality presence (MCAR or MNAR/access-coupled)
     "mcar_workflow",       # purely non-informative workflow/scheduling intensity
 )
-#: Within-stream presence kinds and mixture weights under ``PriorConfig.presence_modality_blocks``
+#: Within-modality presence kinds and mixture weights under ``PriorConfig.presence_modality_blocks``
 #: (``cross_modal_burst`` columns span two or more present blocks instead).
-_WITHIN_STREAM_KIND_WEIGHTS = {
+_WITHIN_MODALITY_KIND_WEIGHTS = {
     "acute_burst": 0.22,
     "collider_density": 0.20,
     "informative_dropout": 0.20,
-    "stream_present_bin": 0.12,
+    "modality_present_bin": 0.12,
     "mcar_workflow": 0.12,
 }
-#: Streams with acute inpatient/ED bursts (daily notes, labs, vitals, admissions); PROs have none.
+#: Modalities with acute inpatient/ED bursts (daily notes, labs, vitals, admissions); PROs have none.
 _ACUTE_BURST_BLOCKS = ("notes", "labs", "vitals", "encounters")
-#: Streams that document SES/access (note-documented barriers, encounter registration).
+#: Modalities that document SES/access (note-documented barriers, encounter registration).
 _ACCESS_BLOCKS = ("notes", "encounters")
 
 
@@ -2728,8 +2728,8 @@ def _presence_column(
             )
         )
         return np.log1p(rng.poisson(rate)).astype(np.float32), False
-    if kind == "stream_present_bin":
-        # Patient-level presence of a stream: either MCAR or informative (severity/access)
+    if kind == "modality_present_bin":
+        # Patient-level presence of a modality: either MCAR or informative (severity/access)
         if rng.random() < 0.40:
             logit_p = float(rng.uniform(-0.6, 1.4)) + 0.0 * eps
         else:
@@ -2782,8 +2782,8 @@ def _presence_block_columns(
 ) -> tuple[np.ndarray, np.ndarray, int, int, list[str], tuple[str, ...], list[str]]:
     """Clinical, presence, and SES/access columns of ``n_blocks`` sampled modality blocks only.
 
-    Each present block holds 1-4 clinical columns and 1-3 within-stream presence columns
-    (``acute_burst`` only on streams with acute bursts); two or more present blocks add 0-2
+    Each present block holds 1-4 clinical columns and 1-3 within-modality presence columns
+    (``acute_burst`` only on modalities with acute bursts); two or more present blocks add 0-2
     cross-modal burst columns; SES/access proxies exist only when notes or encounters are
     present. Absent blocks contribute no columns. Columns are ordered clinical, presence,
     access. Returns ``(X_core, bin_core, n_clin, n_pres, pres_kinds, present, column_groups)``.
@@ -2814,8 +2814,8 @@ def _presence_block_columns(
     pres_bins: list[bool] = []
     pres_kinds: list[str] = []
     for block, count in zip(blocks, pres_counts):
-        kinds = [k for k in _WITHIN_STREAM_KIND_WEIGHTS if k != "acute_burst" or block in _ACUTE_BURST_BLOCKS]
-        w = np.asarray([_WITHIN_STREAM_KIND_WEIGHTS[k] for k in kinds], dtype=np.float64)
+        kinds = [k for k in _WITHIN_MODALITY_KIND_WEIGHTS if k != "acute_burst" or block in _ACUTE_BURST_BLOCKS]
+        w = np.asarray([_WITHIN_MODALITY_KIND_WEIGHTS[k] for k in kinds], dtype=np.float64)
         for _ in range(int(count)):
             kind = str(rng.choice(kinds, p=w / w.sum()))
             col, is_bin = _presence_column(kind, n_total, rng, u_sev, u_acute, u_access, u_workflow)
@@ -2864,10 +2864,10 @@ def _sample_informative_presence_ehr(
     (U_acute), healthcare access/SES (U_access), and non-informative site/workflow
     variation (U_workflow), across 1-to-5 simulated modality blocks (explicitly
     including single-modality-only tables such as PRO-only or lab-only, partial
-    modality subsets with all-zero absent blocks, and full 5-stream tables).
+    modality subsets with all-zero absent blocks, and full 5-modality tables).
 
-    Within-stream burst counts, inter-event gaps, drop-off ratios, cross-modal
-    co-bursting, stream-presence flags, and SES/access proxies enter treatment,
+    Within-modality burst counts, inter-event gaps, drop-off ratios, cross-modal
+    co-bursting, modality-presence flags, and SES/access proxies enter treatment,
     baseline outcome, and CATE through diverse nonlinearities (threshold,
     quadratic/U-shaped, hinge, saturating, band, asymmetric sigmoid), pairwise
     interactions with clinical confounders and modifiers, pure-epistatic
@@ -2913,7 +2913,7 @@ def _sample_informative_presence_ehr(
         # Build clinical/biological covariates coupled to severity & acute state
         X_clin, bin_clin = _presence_clinical_columns(n_total, n_clin, prior, rng, u_sev, u_acute)
 
-        # Build diverse within-stream & cross-modal presence/burstiness/dropout/cadence columns
+        # Build diverse within-modality & cross-modal presence/burstiness/dropout/cadence columns
         pres_cols: list[np.ndarray] = []
         pres_bins: list[bool] = []
         pres_kinds: list[str] = []
@@ -3146,7 +3146,7 @@ def _sample_informative_presence_ehr(
             if (~mk).sum() >= max(6, n_total // 20):
                 X_core_obs[mk, c] = np.nan
 
-    # Optional absent-modality all-zero columns (mirroring absent EHR streams like pros=[])
+    # Optional absent-modality all-zero columns (mirroring absent EHR modalities like pros=[])
     n_zero_cols = 0
     if n_blocks < 5 and (p - X_core_obs.shape[1]) >= 8 and rng.random() < 0.45:
         n_zero_cols = int(rng.integers(2, min(16, (p - X_core_obs.shape[1]) // 2) + 1))

@@ -6,7 +6,7 @@ Method and featurizer factories for methods files (``{"kind": "python", "factory
 ``oci.evaluation.sealed_fm_methods:sparse_tabular_causal_pfn``
     ``SparseTabularCausalPFN`` zero-shot on explicit multimodal features (default
     preset ``multimodal_presence_2026-12-09``: 220-d structured summary + 64-d
-    within-stream & cross-modal informative-presence features + 256-d SentKM +
+    within-modality & cross-modal informative-presence features + 256-d SentKM +
     128-d NumKM + 192-d deduplicated TF-IDF + always-on 26-d note timeline & cadence).
     Works seamlessly across ``notes_only``, ``longitudinal``, ``longitudinal_no_pros``,
     and ``pros_only`` cohorts.
@@ -45,7 +45,7 @@ DEFAULT_FEATURE_PRESET = "multimodal_presence_2026-12-09"
 DEFAULT_BACKBONE = "artifacts/tinyoncbert_6l_384d"
 #: Backbone files whose bytes define the encoder.
 BACKBONE_FILES = ("config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json")
-STREAMS = ("notes", "labs", "encounters", "vitals", "pros")
+MODALITIES = ("notes", "labs", "encounters", "vitals", "pros")
 
 
 def _resolve(path: str | Path) -> Path:
@@ -93,14 +93,14 @@ def enable_determinism() -> dict[str, Any]:
 
 
 def cohort_rows(inputs: CohortInputs) -> list[dict[str, Any]]:
-    """Context then query rows as plain dicts with every stream as a list."""
+    """Context then query rows as plain dicts with every modality as a list."""
 
     rows = []
     for record in inputs.patients.to_dict("records"):
         row = {"patient_id": str(record["patient_id"])}
-        for stream in STREAMS:
-            value = record.get(stream)
-            row[stream] = [] if value is None else to_python(value)
+        for modality in MODALITIES:
+            value = record.get(modality)
+            row[modality] = [] if value is None else to_python(value)
         rows.append(row)
     return rows
 

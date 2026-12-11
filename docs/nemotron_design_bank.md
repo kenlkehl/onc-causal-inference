@@ -70,7 +70,7 @@ python -m synthetic_data.nemotron_bank \
 
 All 5,268 accepted responses reported the requested model and the server fingerprint `vllm-0.31.0-ep-8831b8f7`. Each had a distinct request ID. The generator accepted 5,243 responses on their first attempt and 25 on their second. Accepted responses account for 24,075,066 prompt tokens and 386,317 completion tokens.
 
-Offline replay reproduced the compressed bank byte for byte. A simulator check drew one study and one patient for every design, using `20261119 + i` for both the DGP seed and patient seed, where `i` is the zero-based position in the bank and the patient ID is 0. All 5,000 patients had five history streams, every requested oracle feature, a binary observed treatment and outcome, and finite probabilities in [0, 1] for treatment assignment and both potential outcomes.
+Offline replay reproduced the compressed bank byte for byte. A simulator check drew one study and one patient for every design, using `20261119 + i` for both the DGP seed and patient seed, where `i` is the zero-based position in the bank and the patient ID is 0. All 5,000 patients had five history modalities, every requested oracle feature, a binary observed treatment and outcome, and finite probabilities in [0, 1] for treatment assignment and both potential outcomes.
 
 | File or content | SHA-256 |
 |---|---|

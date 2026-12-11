@@ -254,13 +254,13 @@ def test_builtin_stream_b_is_bit_identical_with_and_without_a_library(key):
     assert prov["patient_seed"] % 2 == (1 if held_out else 0)
 
 
-@pytest.mark.parametrize("streams", [None, ("labs",), ("notes", "pros")])
-def test_library_stream_b_episode_is_valid_and_recorded(streams):
+@pytest.mark.parametrize("modalities", [None, ("labs",), ("notes", "pros")])
+def test_library_stream_b_episode_is_valid_and_recorded(modalities):
     drawn: list[dict] = []
     n = 80
-    rows, prov = sample_informative_presence_episode(None, 5, 2, n, micro_step=1, active_streams=streams,
+    rows, prov = sample_informative_presence_episode(None, 5, 2, n, micro_step=1, active_modalities=modalities,
                                                      library=_grammar_sampler(drawn), library_prob=1.0)
-    builtin_rows, _ = sample_informative_presence_episode(None, 5, 2, n, micro_step=1, active_streams=streams)
+    builtin_rows, _ = sample_informative_presence_episode(None, 5, 2, n, micro_step=1, active_modalities=modalities)
     assert prov["mechanism_source"] == "library"
     assert prov["presence_role_mode"] == "library"
     assert prov["program_sha256"] == cp.program_sha256(drawn[prov["library_attempts"] - 1])
@@ -277,17 +277,17 @@ def test_library_stream_b_episode_is_valid_and_recorded(streams):
     assert np.allclose([r["true_outcome_prob"] for r in rows], np.where(t == 1, y1, y0))
     assert ((e >= 0.03 - 1e-9) & (e <= 0.97 + 1e-9)).all()
     assert ((y0 >= 0) & (y0 <= 1) & (y1 >= 0) & (y1 <= 1)).all()
-    # Patients and streams are the built-in episode's; only T, Y, and true_* differ.
+    # Patients and modalities are the built-in episode's; only T, Y, and true_* differ.
     for a, b in zip(rows, builtin_rows):
         for k in ("notes", "labs", "vitals", "encounters", "pros", "clinical_text", "patient_id"):
             assert a.get(k) == b.get(k)
     # Bound columns come from the active modalities only.
-    active = set(streams) if streams else set(prov["active_streams"])
+    active = set(modalities) if modalities else set(prov["active_modalities"])
     prefixes = {"labs": ("lab.", "pres.lab_"), "vitals": ("vital.", "pres.vital_"),
-                "pros": ("pro.", "pres.pro_", "pres.has_pro_stream"),
+                "pros": ("pro.", "pres.pro_", "pres.has_pro_modality"),
                 "encounters": ("enc.", "pres.enc_", "pres.ed_", "pres.inpatient_"),
                 "notes": ("note.", "finding.", "pres.note_")}
-    allowed = tuple(p for s in active for p in prefixes[s]) + (("pres.cross_modal", "pres.n_streams")
+    allowed = tuple(p for s in active for p in prefixes[s]) + (("pres.cross_modal", "pres.n_modalities")
                                                               if len(active) >= 2 else ())
     assert all(c.startswith(allowed) for c in prov["program_columns"]), prov["program_columns"]
 

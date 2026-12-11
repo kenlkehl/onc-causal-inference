@@ -449,7 +449,7 @@ def run_training(
         os.close(directory_fd)
 
 
-def _load_cohort_tables(paths, streams, min_rows):
+def _load_cohort_tables(paths, modalities, min_rows):
     tables = []
     fingerprints = {}
     for path in paths:
@@ -457,9 +457,9 @@ def _load_cohort_tables(paths, streams, min_rows):
             fingerprints[path] = hashlib.file_digest(source, "sha256").hexdigest()
         # Include propensity column when available; fall back cleanly if absent.
         try:
-            table = read_patient_table(path, streams, [*OBSERVED, *TARGETS, PROPENSITY_COL])
+            table = read_patient_table(path, modalities, [*OBSERVED, *TARGETS, PROPENSITY_COL])
         except Exception:
-            table = read_patient_table(path, streams, [*OBSERVED, *TARGETS])
+            table = read_patient_table(path, modalities, [*OBSERVED, *TARGETS])
         ids = table["patient_id"]
         if table.num_rows < min_rows or ids.null_count or len(set(ids.to_pylist())) != table.num_rows:
             raise ValueError(

@@ -28,33 +28,33 @@ Four generators emit each arm using the exact Suite 2 row schema
 
 1. **`notes_only`** (derived deterministically from `longitudinal` at **zero
    extra LLM cost**): the same patients and the same notes (`notes`,
-   `clinical_text`), with every structured stream an empty list. Its documented
+   `clinical_text`), with every structured modality an empty list. Its documented
    table is what the notes state (section 3), and it has its own draw schedule
    and seeds. Because it holds the same patients as its `longitudinal` corpus,
    the two (with the other derived corpora) form one bootstrap cluster in the
    sealed evaluation (`corpus.json` `derived_from`).
 2. **`longitudinal`** (rendered by the note writer; the only rendered
-   generator): dated clinical notes plus all five streams (`notes`, `labs`,
+   generator): dated clinical notes plus all five modalities (`notes`, `labs`,
    `encounters`, `vitals`, `pros`). One note per note-bearing encounter of the
    record simulation (section 3): about 35 notes and 12,000 words per patient
    at the median, from primary care, oncology clinic, nursing, social work,
    telephone and portal, emergency, and inpatient encounters plus pathology and
-   imaging reports. Every number written in a note equals the stream value on
+   imaging reports. Every number written in a note equals the lab or vital-sign value recorded on
    that day. Notes include explicit SES/access documentation and
    cadence/burstiness variation driven by latent disease burden and the
-   documented `ses_barrier_score`, plus independent MCAR variation; the streams
+   documented `ses_barrier_score`, plus independent MCAR variation; the modalities
    include daily inpatient `CBC_DIFF`/`BMP`/`vitals` bursts (with a note for
    every hospital day) and informative/MCAR PRO completion and dropout
    (including 0-PRO patients).
 3. **`longitudinal_no_pros`** (derived deterministically from `longitudinal` at
    **zero extra LLM cost**): identical `notes`, `labs`, `encounters`, and
    `vitals`, with `pros = []` for every patient and a dedicated PRO-free draw
-   schedule (12 draws/corpus). Tests partial structured stream handling without
+   schedule (12 draws/corpus). Tests partial structured modality handling without
    PROs.
 4. **`pros_only`** (derived deterministically from `longitudinal` at **zero
    extra LLM cost**): `pros` only, with `notes = []`, `clinical_text = ""`,
    `labs = []`, `encounters = []`, `vitals = []`, and a dedicated 8-draw
-   schedule (`P2_pro_only`) 100% identifiable strictly from the PRO stream
+   schedule (`P2_pro_only`) 100% identifiable strictly from the PRO modality
    (severity, trajectory, completion counts, burstiness, and dropout).
 
 ## 2. Independence from the training priors
@@ -73,7 +73,7 @@ from everything the models were trained or tuned on.
 | `V5` | Hazard-horizon risk: `r_a(x) = 1 − exp(−Λ0 · exp(η_a(x)))` with log-LDH-ratio modifier | Complementary log-log link on hazard-ratio scale |
 | `L1` | 30-day slope of derived CrCl over last 180 days (same-day creatinine & weight) | Slope of a derived index |
 | `L2` | Latest albumin × ED visits in last 90 days (self-exciting Hawkes ED process) | Lab recency × Hawkes encounter count |
-| `L3` | Cross-modal reserve index: `z(latest Hb) − z(latest PRO fatigue, NaN-safe) + z(% weight change)` | Combines lab, PRO, and vital streams |
+| `L3` | Cross-modal reserve index: `z(latest Hb) − z(latest PRO fatigue, NaN-safe) + z(% weight change)` | Combines lab, PRO, and vital-sign modalities |
 | `S1` (shift) | Eligibility conjunction: benefit only when 2–4 criteria all hold | Criteria over derived and negated text findings |
 | `S2` (shift) | Calvert dose cap: `min(CrCl, 125) + 25` | Saturating piecewise dose function of derived index |
 | `S3` (shift) | Rare-stratum crossover (4–8% context biomarker stratum) | Effect reversal confined to a rare written biomarker stratum |
@@ -95,8 +95,8 @@ $\tau(x)$:
 | `E1` | `notes_only`, `longitudinal`, `longitudinal_no_pros` | **SES- and cadence-confounded treatment choice (clinical modifier):** Two or three explicit note-documented SES barriers (`insurance_tier`, `transport_barrier`, `financial_distress`, `outside_fragmented_care`, `ses_barrier_score`) confound $T$ and $Y_0$ with nonlinear shapes and interactions with clinical burden/labs. One cadence column (`note_count_180`, `note_burst_14d`, or, on the longitudinal generators, `lab_cadence_ratio`) always enters $T$ and, in 70% of draws, $Y_0$; otherwise it is a treatment-only cause. Cadence is a measured confounder or instrument, not a collider. The true modifier is clinical on the logit scale (CrCl, albumin, hemoglobin, ECOG, frailty count, or LDH ratio, plus CrCl slope or LDH change point on `longitudinal` and `longitudinal_no_pros`); on the scored risk-difference scale, SES and cadence still move the ITE through baseline risk — testing whether models adjust for SES and cadence confounding without inventing SES-driven modification of the link-scale effect. |
 | `E2` | `notes_only`, `longitudinal`, `longitudinal_no_pros` | **SES × clinical heterogeneous treatment effect:** Explicit SES/access barriers interact nonlinearly or via conjunction with clinical disease burden / renal function / frailty to modify $\tau(x)$ (e.g., adherence/toxicity-monitoring sensitivity under high transport or financial barriers), with the same SES and cadence confounding as `E1`, testing true detection of SES-clinical effect modification. |
 | `P1_burst` | `longitudinal`, `longitudinal_no_pros` | **Acute lab/vital burstiness (daily inpatient & ED surges):** Causal nuisance and/or CATE mechanisms driven nonlinearly (hinge, step, band, quadratic, or interaction with clinical state) by `lab_burst_14d`, `lab_cadence_ratio`, and `ed_visits_90` (from daily inpatient `CBC_DIFF`/`BMP`/`vitals` runs and Hawkes ED surges) vs. unconfounded MCAR spacing. |
-| `P2_dropout` | `longitudinal` | **Informative vs. MCAR PRO dropout & sparsity:** Causal nuisance and/or CATE mechanisms involving `pro_dropoff_60d`, `pro_completion_rate`, `has_pro_stream`, `pro_count_180`, `pro_recency_days`, and `pro_burst_14d` interacting with symptom severity (`pro_fatigue`) and SES barriers. |
-| `P2_pro_only` | `pros_only` | **Strictly PRO-stream-identifiable mechanisms:** Uses **only** `PRO_ONLY_FEATURES` (`pro_fatigue`, `pro_pain_mean`, `pro_dyspnea_mean`, `pro_appetite_mean`, `pro_fatigue_slope`, `pro_dropoff_60d`, `pro_burst_14d`, `has_pro_stream`, `pro_count_180`, `pro_recency_days` — never `pro_completion_rate` or unobserved outpatient denominators) with nonlinear/interacting nuisance and modifier equations, including 0-PRO patients. |
+| `P2_dropout` | `longitudinal` | **Informative vs. MCAR PRO dropout & sparsity:** Causal nuisance and/or CATE mechanisms involving `pro_dropoff_60d`, `pro_completion_rate`, `has_pro_modality`, `pro_count_180`, `pro_recency_days`, and `pro_burst_14d` interacting with symptom severity (`pro_fatigue`) and SES barriers. |
+| `P2_pro_only` | `pros_only` | **Strictly PRO-modality-identifiable mechanisms:** Uses **only** `PRO_ONLY_FEATURES` (`pro_fatigue`, `pro_pain_mean`, `pro_dyspnea_mean`, `pro_appetite_mean`, `pro_fatigue_slope`, `pro_dropoff_60d`, `pro_burst_14d`, `has_pro_modality`, `pro_count_180`, `pro_recency_days` — never `pro_completion_rate` or unobserved outpatient denominators) with nonlinear/interacting nuisance and modifier equations, including 0-PRO patients. |
 | `P3_cross` | `notes_only`, `longitudinal`, `longitudinal_no_pros` | **Cross-modal cadence / temporal clustering:** On `longitudinal` and `longitudinal_no_pros`, driven by `cross_modal_burst_7d` (computed strictly over `{labs, vitals, encounters, notes}`, excluding PROs so `P3_cross` stays invariant across `longitudinal` and `longitudinal_no_pros`), `note_burst_14d`, and `note_count_180` interacting with clinical state. On `notes_only`, driven by `note_count_180`, `note_burst_14d`, and `ses_barrier_score`. |
 
 **Contexts.** Identical disjoint oncology contexts (absent from the Nemotron
@@ -131,7 +131,7 @@ requests are cached by canonical SHA-256. One writer, with one set of sampling
 settings, renders the validation and both test arms of a benchmark version, so
 baseline tuning on validation text transfers to the test text.
 
-## 3. World model, SES/access latent, and records (`world.py`, `streams.py`)
+## 3. World model, SES/access latent, and records (`world.py`, `modalities.py`)
 
 The records implement the record realism contract
 [`record_realism_targets_2026-12-11.md`](record_realism_targets_2026-12-11.md) (`record_realism_v1`:
@@ -186,7 +186,7 @@ mechanism's $T$ and $Y$ are functions of documented columns only, so cadence
 features are measured confounders, prognostic variables, or treatment-only
 causes, and primary cells carry no collider bias.
 
-* **Event-driven records (`streams.py`, every generator with notes):** one
+* **Event-driven records (`modalities.py`, every generator with notes):** one
   simulation over days `−365..−1` gives every patient a timeline of encounters
   on top of daily latent paths (Gompertz burden with an optional change point;
   LDH as a healthy baseline, log-normal with median 165 U/L and log SD 0.12 and
@@ -273,13 +273,13 @@ causes, and primary cells carry no collider bias.
   draws every panel, and later results come only from emergency visits), so a
   `notes_only` record's latest stated value is the simulation's latest value.
   The `notes_only` table's labs, ECOG, and weight are the values its notes
-  state (`streams.notes_only_table`, written to the oracle side as
+  state (`modalities.notes_only_table`, written to the oracle side as
   `notes_only_world.parquet` when the `longitudinal` corpus is rendered); its
-  note-cadence and contact columns count its notes; it has no stream summaries.
+  note-cadence and contact columns count its notes; it has no structured-modality summaries.
 * **SES-coupled MNAR documentation:** Partially documented history (`pack_years`,
   `drinks_per_week`, `weight_loss_pct`) depends on both the true clinical value
   and `ses_barrier_score` (each barrier lowers routine history capture).
-* **Longitudinal streams (`streams.py`):**
+* **Longitudinal modalities (`modalities.py`):**
   * **Outpatient visits:** labs at oncology visits (CBC_DIFF 90%, CMP 70% or
     else BMP 25%, LDH 60%, every panel at the final visit) and at primary care
     visits (CBC_DIFF 45%, CMP 35% or else BMP 30%, never LDH), vital signs, and
@@ -292,17 +292,17 @@ causes, and primary cells carry no collider bias.
   * **Informative & MCAR PRO dropout:** Outpatient PRO-CTCAE capture plus
     biweekly portal check-ins depend on burden `B`, frailty `F`, symptom
     fatigue, `ses_barrier_score`, and independent MCAR dropout — intentionally
-    leaving a subset of patients with **zero PROs** (`has_pro_stream = 0`),
+    leaving a subset of patients with **zero PROs** (`has_pro_modality = 0`),
     others with recent drop-off
     (`pro_dropoff_60d`), and others with dense symptom bursts (`pro_burst_14d`).
   * **Observed presence & PRO-only summaries:**
     * `PRESENCE_FEATURES`: `lab_burst_14d`, `lab_cadence_ratio`,
-      `pro_dropoff_60d`, `pro_completion_rate`, `has_pro_stream`,
+      `pro_dropoff_60d`, `pro_completion_rate`, `has_pro_modality`,
       `cross_modal_burst_7d` (over `{labs, vitals, encounters, notes}` only),
       `note_burst_14d`, `note_count_180`.
     * `PRO_ONLY_FEATURES`: `pro_fatigue`, `pro_pain_mean`, `pro_dyspnea_mean`,
       `pro_appetite_mean`, `pro_fatigue_slope`, `pro_dropoff_60d`,
-      `pro_burst_14d`, `has_pro_stream`, `pro_count_180`, `pro_recency_days`.
+      `pro_burst_14d`, `has_pro_modality`, `pro_count_180`, `pro_recency_days`.
 * **Note cadence (every generator with notes):** `note_count_180` and
   `note_burst_14d` count every note the corpus delivers, one per note event of
   the record, reports and telephone and portal notes included (two notes on the
@@ -315,7 +315,7 @@ causes, and primary cells carry no collider bias.
   those days. `note_count_180` is the number of notes dated on days `−180..−1`. Every `*_burst_14d` and `*_burst_7d`
   feature is the largest number of events whose days lie within 14 (or 7) days
   of each other: the maximum over all windows `[d, d + 14]` (`max_window_count`),
-  not a count over the last 14 days. `cross_modal_burst_7d` uses each stream's
+  not a count over the last 14 days. `cross_modal_burst_7d` uses each modality's
   distinct event days (labs, vitals, encounters, and notes including reports).
   Rendering keeps or drops whole patients: a patient is exported only when every
   planned note passed QC, and export refuses a kept patient whose planned note
@@ -464,7 +464,7 @@ draw JSON.
   have more chances to fail, and the corpus summary gives notes and words per
   patient, the writer's share of the words, and words by note type.
 
-## 6. Export, zero-cost partial-stream derivation, and sealing (`export.py`, `cli.py`)
+## 6. Export, zero-cost partial-modality derivation, and sealing (`export.py`, `cli.py`)
 
 ```text
 INPUT_ROOT/{arm}/manifest.json
@@ -482,7 +482,7 @@ ORACLE/{arm}/{generator}/{corpus}/oracle/world.parquet
 * Sealed test-arm oracle, cache, entropy, and sealed results root:
   `$OCI_HELDOUT_ORACLE_ROOT/heldout_2026-12-09` (marked `SEALED`).
 * `python -m heldout_bench.cli generate --arm <arm> --generator all` renders
-  `longitudinal`, then automatically calls `derive_partial_stream_corpora()` to
+  `longitudinal`, then automatically calls `derive_partial_modality_corpora()` to
   export `notes_only`, `longitudinal_no_pros`, and `pros_only` from the
   rendered `longitudinal` corpora with independent generator-coded seeds
   (`GENERATOR_CODES`: `notes_only=1`, `longitudinal=2`,
@@ -500,7 +500,7 @@ import).
   the columns such a program may read: per generator, the values every
   patient's record documents (clinical facts, labs, comorbidities and deficits,
   documented SES items and `ses_barrier_score`, deterministic derived values,
-  note cadence, and for the stream generators the longitudinal, presence, and
+  note cadence, and for the generators with structured modalities the longitudinal, presence, and
   PRO summaries; `pros_only` has only the PRO summaries), plus each context's
   disease features as `{context}.{feature}` for the generators with notes.
   Latent factors, partially documented history, and documentation flags are

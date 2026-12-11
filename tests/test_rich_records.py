@@ -104,7 +104,7 @@ def test_row_schema_constants_match_the_longitudinal_featurizer():
     from synthetic_data import longitudinal
     from synthetic_data.rich_records.record import RECORD_SCHEMA
 
-    assert contract.STREAMS == events.STREAMS
+    assert contract.MODALITIES == events.MODALITIES
     assert contract.CANONICAL_PANELS == events.PANELS
     assert contract.DAYS_PER_YEAR == events.DAYS_PER_YEAR
     assert contract.PRO_INSTRUMENT == events.PRO_INSTRUMENT
@@ -123,7 +123,7 @@ def test_row_schema_constants_match_the_longitudinal_featurizer():
     for panel in contract.CANONICAL_PANELS:
         assert all(c in events.LAB_INDEX for c in contract.PANEL_COMPONENTS[panel]), panel
     reference = longitudinal._schema([], include_pros=True)
-    for name in contract.STREAMS:
+    for name in contract.MODALITIES:
         assert RECORD_SCHEMA.field(name).type == reference.field(name).type, name
     assert RECORD_SCHEMA.field("patient_id").type == reference.field("patient_id").type
     assert tuple(RECORD_SCHEMA.names) == contract.ROW_COLUMNS

@@ -297,7 +297,7 @@ def test_residual_embedding_adapter_zero_init_and_warmstart_compat(tmp_path):
     assert p192.lex_tfidf_dim == 192 and p192.lex_tfidf_max_corr == pytest.approx(0.60)
     assert EXPLICIT_FEATURE_PRESETS["sent_256_num_128_tfidf_256"].lex_tfidf_dim == 256
 
-    # 4. Warm-starting an adapter-enabled encoder from a non-adapter 5-stream checkpoint preserves step-0 output
+    # 4. Warm-starting an adapter-enabled encoder from a non-adapter 5-modality checkpoint preserves step-0 output
     backbone, tok, b_dir = _make_tiny_bert(tmp_path)
     rows = _simulate_rows_with_clinical_notes(18, seed=919)
     _, _, _, ns = encode_cohort_notes_and_numbers(
@@ -322,7 +322,7 @@ def test_residual_embedding_adapter_zero_init_and_warmstart_compat(tmp_path):
         EXPLICIT_FEATURE_PRESETS["sent_256_num_128_lex_64"],
         backbone_path=str(b_dir),
     ).eval()
-    base_dir = tmp_path / "base_5stream_ckpt"
+    base_dir = tmp_path / "base_5modality_ckpt"
     save_multimodal_pfn_checkpoint(base_dir / "best_checkpoint.pt", base_model, None, None, 100, {}, PriorConfig())
 
     ad_cfg = MultimodalPFNConfig(

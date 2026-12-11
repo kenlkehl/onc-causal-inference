@@ -119,9 +119,9 @@ def test_records_follow_the_row_schema(corpus):
         rows = table.to_pylist()
         assert len(rows) == 20
         for row in rows:
-            for stream in ("notes", "labs", "encounters", "vitals", "pros"):
-                events.event_times(row[stream])
-                assert all(e["day_from_index"] <= -1 for e in row[stream])
+            for modality in ("notes", "labs", "encounters", "vitals", "pros"):
+                events.event_times(row[modality])
+                assert all(e["day_from_index"] <= -1 for e in row[modality])
             for lab in row["labs"]:
                 if lab["panel"] in events.PANELS:
                     events.lab_vector(lab)  # strict: canonical components and units only
@@ -201,9 +201,9 @@ def test_documented_values_recompute_from_the_record(corpus):
                            for f in r["pros"]]
                 assert d["pro_fatigue"] == fatigue[-1][("fatigue", "severity")]
                 assert abs(d["pro_pain_mean"] - np.mean([f[("general_pain", "severity")] for f in fatigue])) < 1e-6
-                assert d["has_pro_stream"] == 1 and d["pro_recency_days"] == -r["pros"][-1]["day_from_index"]
+                assert d["has_pro_modality"] == 1 and d["pro_recency_days"] == -r["pros"][-1]["day_from_index"]
             else:
-                assert _missing(d["pro_fatigue"]) and d["has_pro_stream"] == 0 and d["pro_recency_days"] == 180
+                assert _missing(d["pro_fatigue"]) and d["has_pro_modality"] == 0 and d["pro_recency_days"] == 180
             outpatient = sum(1 for e in r["encounters"] if e["setting"] == "outpatient")
             assert abs(d["pro_completion_rate"] - min(2.0, len(r["pros"]) / (outpatient + 4))) < 1e-6
             assert d["polypharmacy"] == int(d["medication_count"] >= 5)
@@ -219,7 +219,7 @@ def test_documented_values_recompute_from_the_record(corpus):
         assert {n["patient_id"] for n in index} == set(records)
 
 
-def test_note_numbers_equal_stream_values(corpus):
+def test_note_numbers_equal_structured_values(corpus):
     out, cfg, m = corpus
     lab_names = {"wbc", "hemoglobin", "platelets", "neutrophils_abs", "creatinine", "albumin", "bilirubin", "alt",
                  "ast", "ldh", "sodium", "potassium", "calcium"}

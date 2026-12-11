@@ -22,7 +22,7 @@ import pandas as pd
 from sklearn.ensemble import HistGradientBoostingRegressor
 
 from heldout_bench.mechanisms import Draw, modifier_value
-from heldout_bench.streams import sample_longitudinal, sample_notes_only
+from heldout_bench.modalities import sample_longitudinal, sample_notes_only
 from heldout_bench.world import documented_view
 
 PROJECTED_CELLS = ("secondary_mnar", "secondary_latent")

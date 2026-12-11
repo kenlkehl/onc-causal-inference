@@ -19,8 +19,8 @@ def _clip(x, lo, hi):
     return lo if x < lo else (hi if x > hi else x)
 
 DAYS_PER_YEAR = 365.25
-LEGACY_STREAMS = ("notes", "labs", "encounters", "vitals")
-STREAMS = (*LEGACY_STREAMS, "pros")
+LEGACY_MODALITIES = ("notes", "labs", "encounters", "vitals")
+MODALITIES = (*LEGACY_MODALITIES, "pros")
 DIFFERENTIAL = ("neutrophils", "lymphocytes", "monocytes", "eosinophils", "basophils")
 LAB_UNITS = {name: info[0] for name, info in LAB_REFERENCE_RANGES.items()}
 LAB_UNITS.update(mcv="fL", mch="pg", mchc="g/dL", rdw="%", total_protein="g/dL")
@@ -45,9 +45,9 @@ FUNCTION = (
 )
 
 
-def _append(stream, day, **observation):
-    previous = stream[-1]["day_from_index"] if stream else None
-    stream.append(
+def _append(events, day, **observation):
+    previous = events[-1]["day_from_index"] if events else None
+    events.append(
         dict(
             day_from_index=day,
             delta_years=None if previous is None else (day - previous) / DAYS_PER_YEAR,
@@ -107,12 +107,12 @@ def _chemistry(rng, burden, creatinine, comprehensive):
     return {name: round(value, 2) for name, value in values.items()}
 
 
-def _panel(stream, day, panel, values):
+def _panel(events, day, panel, values):
     results = [
         {"component": key, "value": float(value), "unit": LAB_UNITS[key]}
         for key, value in values.items()
     ]
-    _append(stream, day, panel=panel, results=results)
+    _append(events, day, panel=panel, results=results)
 
 
 def _vitals(rng, weight, burden, baseline_bp):
@@ -186,7 +186,7 @@ def simulate_history(seed, patient_id, *, include_pros=True, question=None):
     gap_scale = _clip(1.0 - 0.12 * frailty, 0.65, 1.35)
     gaps = np.clip(np.rint(rng.integers(10, 85, n_visits - 1) * gap_scale), 7, 110).astype(int)
     days = -int(rng.integers(1, 22)) - np.r_[np.cumsum(gaps)[::-1], 0]
-    streams = {name: [] for name in (STREAMS if include_pros else LEGACY_STREAMS)}
+    record = {name: [] for name in (MODALITIES if include_pros else LEGACY_MODALITIES)}
     visit_burden = []
     base_weight = float(rng.uniform(52, 112))
     weight_slope = float(rng.normal(-2.5 - 1.7 * drift, 3.0))
@@ -238,14 +238,14 @@ def simulate_history(seed, patient_id, *, include_pros=True, question=None):
         comprehensive = False
         if anchor or rng.random() < cbc_prob:
             cbc = _cbc(rng, burden)
-            _panel(streams["labs"], day, "CBC_DIFF", cbc)
+            _panel(record["labs"], day, "CBC_DIFF", cbc)
             hemoglobin = cbc["hemoglobin"]
         if anchor or rng.random() < chem_prob:
             comprehensive = rng.random() < 0.55
             chem = _chemistry(rng, burden, creatinine, comprehensive)
-            _panel(streams["labs"], day, "CMP" if comprehensive else "BMP", chem)
+            _panel(record["labs"], day, "CMP" if comprehensive else "BMP", chem)
         if anchor or rng.random() < vital_prob:
-            _append(streams["vitals"], day, **_vitals(rng, weight, burden, baseline_bp))
+            _append(record["vitals"], day, **_vitals(rng, weight, burden, baseline_bp))
         if anchor or rng.random() < note_prob:
             text = _note(
                 rng,
@@ -257,7 +257,7 @@ def simulate_history(seed, patient_id, *, include_pros=True, question=None):
                 population,
                 clinic,
             )
-            _append(streams["notes"], day, text=f"{text} ECOG performance status: {performance}.")
+            _append(record["notes"], day, text=f"{text} ECOG performance status: {performance}.")
             previous_performance = performance
 
         diagnoses = [diagnosis]
@@ -303,7 +303,7 @@ def simulate_history(seed, patient_id, *, include_pros=True, question=None):
         cpts = list(dict.fromkeys(cpts))
 
         _append(
-            streams["encounters"],
+            record["encounters"],
             day,
             setting=setting,
             icd10cm=diagnoses,
@@ -312,13 +312,13 @@ def simulate_history(seed, patient_id, *, include_pros=True, question=None):
     if include_pros:
         survey_rng = np.random.default_rng([seed, patient_id, 3])
         for day, form in weekly_assessments(survey_rng, days, visit_burden):
-            _append(streams["pros"], day, **form)
-    return streams
+            _append(record["pros"], day, **form)
+    return record
 
 
-def history_features(streams):
+def history_features(record):
     """Summaries read by the treatment and potential-outcome equations."""
-    labs = streams["labs"]
+    labs = record["labs"]
     creatinine = [
         (panel["day_from_index"], item["value"])
         for panel in labs
@@ -327,10 +327,10 @@ def history_features(streams):
     ]
     last_cbc = next(panel for panel in reversed(labs) if panel["panel"] == "CBC_DIFF")
     diff = {r["component"]: r["value"] for r in last_cbc["results"]}
-    first, last = streams["vitals"][0], streams["vitals"][-1]
+    first, last = record["vitals"][0], record["vitals"][-1]
     span = (last["day_from_index"] - first["day_from_index"]) / DAYS_PER_YEAR
     (d0, cr0), (d1, cr1) = creatinine[0], creatinine[-1]
-    recorded_ecog = streams["notes"][-1]["text"].rsplit(" ECOG performance status: ", 1)[1]
+    recorded_ecog = record["notes"][-1]["text"].rsplit(" ECOG performance status: ", 1)[1]
     features = dict(
         latest_ecog=float(recorded_ecog.rstrip(".")),
         log_nlr=float(np.log(diff["neutrophils_abs"] / diff["lymphocytes_abs"])),
@@ -342,15 +342,15 @@ def history_features(streams):
         recent_ed_visits=float(
             sum(
                 e["setting"] == "emergency" and e["day_from_index"] >= -180
-                for e in streams["encounters"]
+                for e in record["encounters"]
             )
         ),
     )
-    if "pros" in streams:
+    if "pros" in record:
         # The simulator collects fatigue at the final assessment for every enrollee.
         scores = [
             item["score"]
-            for form in streams["pros"]
+            for form in record["pros"]
             for item in form["responses"]
             if item["symptom"] == "fatigue"
             and item["attribute"] == "interference"
@@ -413,16 +413,16 @@ def simulate_informative_presence_history(
     include_pros=True,
     question=None,
     presence_regime: str = "mixed",
-    active_streams: tuple[str, ...] | None = None,
+    active_modalities: tuple[str, ...] | None = None,
 ):
-    """Simulate a 5-stream pretreatment history with realistic bursts, dropout, and access colliders.
+    """Simulate a 5-modality pretreatment history with realistic bursts, dropout, and access colliders.
 
     Supports both non-informative (``presence_regime="mcar"``) and informative
     (``"severity_burst"``, ``"pro_dropout"``, ``"access_collider"``, ``"mixed"``)
-    within-stream and patient-level missingness patterns:
+    within-modality and patient-level missingness patterns:
       * Sub-weekly and daily inpatient CBC/BMP/vital bursts (no 7-day gap floor or 12-visit cap)
       * Hawkes self-exciting ED clusters coupled to frailty and acute burden
-      * Informative within-stream PRO-CTCAE drop-off and patient-level 0-PRO absence
+      * Informative within-modality PRO-CTCAE drop-off and patient-level 0-PRO absence
       * Healthcare access / SES factor creating ``Severity -> Density <- Access`` colliders
         plus natural plain-text access/SES documentation inside notes
       * Pure MCAR random scheduling/panel/PRO omissions so not all sparsity is informative
@@ -486,7 +486,7 @@ def simulate_informative_presence_history(
         day_setting[d] = "emergency"
     all_days = sorted(day_setting.keys())
 
-    streams = {name: [] for name in (STREAMS if include_pros else LEGACY_STREAMS)}
+    record = {name: [] for name in (MODALITIES if include_pros else LEGACY_MODALITIES)}
     base_weight = float(rng.uniform(52, 112))
     weight_slope = float(rng.normal(-2.5 - 1.7 * drift, 3.0))
     baseline_bp = float(rng.normal(77.0, 7.0))
@@ -503,8 +503,8 @@ def simulate_informative_presence_history(
     outpt_days_list: list[int] = []
     access_text_written = False
 
-    # Patient-level occasional stream omission (both MCAR and informative access/severity)
-    # Kept modest so cohort-level active streams retain rich variation across patients.
+    # Patient-level occasional modality omission (both MCAR and informative access/severity)
+    # Kept modest so cohort-level active modalities retain rich variation across patients.
     p_drop_pro_pat = (
         0.18 if is_mcar else _expit(-1.5 + 0.65 * frailty - 0.85 * access)
     )
@@ -513,7 +513,7 @@ def simulate_informative_presence_history(
         and presence_regime in ("pro_dropout", "access_collider", "mixed", "mcar")
         and (rng.random() < p_drop_pro_pat)
     )
-    # Never drop the ONLY active stream for every patient, but patient-level 0-PROs in PRO-only
+    # Never drop the ONLY active modality for every patient, but patient-level 0-PROs in PRO-only
     # cohorts (up to ~20%) legitimately tests informative absence within PRO-only cohorts too!
 
     for i, day in enumerate(all_days):
@@ -556,14 +556,14 @@ def simulate_informative_presence_history(
         comprehensive = False
         if is_last or rng.random() < cbc_prob:
             cbc = _cbc(rng, burden)
-            _panel(streams["labs"], day, "CBC_DIFF", cbc)
+            _panel(record["labs"], day, "CBC_DIFF", cbc)
             hemoglobin = cbc["hemoglobin"]
         if is_last or rng.random() < chem_prob:
             comprehensive = rng.random() < 0.55
             chem = _chemistry(rng, burden, creatinine, comprehensive)
-            _panel(streams["labs"], day, "CMP" if comprehensive else "BMP", chem)
+            _panel(record["labs"], day, "CMP" if comprehensive else "BMP", chem)
         if is_last or rng.random() < vital_prob:
-            _append(streams["vitals"], day, **_vitals(rng, weight, burden, baseline_bp))
+            _append(record["vitals"], day, **_vitals(rng, weight, burden, baseline_bp))
         if is_last or rng.random() < note_prob:
             text = _note(
                 rng,
@@ -581,7 +581,7 @@ def simulate_informative_presence_history(
                 elif access > 0.45:
                     text += " " + str(rng.choice(_ACCESS_STABLE_NOTES))
                 access_text_written = True
-            _append(streams["notes"], day, text=f"{text} ECOG performance status: {performance}.")
+            _append(record["notes"], day, text=f"{text} ECOG performance status: {performance}.")
             previous_performance = performance
 
         diagnoses = [diagnosis]
@@ -601,9 +601,9 @@ def simulate_informative_presence_history(
             cpts = ["99238" if day in inpt_discharge_days else "99232"]
         else:
             cpts = ["99215" if burden > 0.9 else ("99214" if burden > -0.6 else "99213")]
-        _append(streams["encounters"], day, setting=setting, icd10cm=diagnoses, cpt=cpts)
+        _append(record["encounters"], day, setting=setting, icd10cm=diagnoses, cpt=cpts)
 
-    # PRO-CTCAE surveys with informative within-stream dropout (and MCAR omissions)
+    # PRO-CTCAE surveys with informative within-modality dropout (and MCAR omissions)
     if include_pros and not drop_pro_patient:
         survey_rng = np.random.default_rng([seed, patient_id, 13])
         if not outpt_days_list:
@@ -624,15 +624,15 @@ def simulate_informative_presence_history(
             else:
                 keep_p = _expit(1.0 + 0.65 * access - 0.35 * frailty)
             if survey_rng.random() < keep_p:
-                _append(streams["pros"], day, **form)
+                _append(record["pros"], day, **form)
 
-    if active_streams is not None:
-        keep_set = set(active_streams)
-        for name in list(streams.keys()):
+    if active_modalities is not None:
+        keep_set = set(active_modalities)
+        for name in list(record.keys()):
             if name not in keep_set:
-                streams[name] = []
+                record[name] = []
 
-    return streams, {
+    return record, {
         "latent_frailty": float(frailty),
         "latent_access": float(access),
         "latent_acute": float(acute_factor),
@@ -640,14 +640,14 @@ def simulate_informative_presence_history(
     }
 
 
-def presence_feature_dict(streams: dict) -> dict[str, float]:
-    """Observed within-stream and cross-modal presence/burstiness/dropout features for causal DGPs."""
-    lab_days = [float(e["day_from_index"]) for e in streams.get("labs") or ()]
-    vit_days = [float(e["day_from_index"]) for e in streams.get("vitals") or ()]
-    pro_days = [float(e["day_from_index"]) for e in streams.get("pros") or ()]
-    enc_stream = streams.get("encounters") or ()
-    enc_days = [float(e["day_from_index"]) for e in enc_stream]
-    note_days = [float(e["day_from_index"]) for e in streams.get("notes") or ()]
+def presence_feature_dict(record: dict) -> dict[str, float]:
+    """Observed within-modality and cross-modal presence/burstiness/dropout features for causal DGPs."""
+    lab_days = [float(e["day_from_index"]) for e in record.get("labs") or ()]
+    vit_days = [float(e["day_from_index"]) for e in record.get("vitals") or ()]
+    pro_days = [float(e["day_from_index"]) for e in record.get("pros") or ()]
+    enc_events = record.get("encounters") or ()
+    enc_days = [float(e["day_from_index"]) for e in enc_events]
+    note_days = [float(e["day_from_index"]) for e in record.get("notes") or ()]
 
     lab_b14, lab_mgap, lab_drop, lab_c180 = _presence_stats_for_days(lab_days)
     vit_b14, vit_mgap, vit_drop, vit_c180 = _presence_stats_for_days(vit_days)
@@ -655,16 +655,16 @@ def presence_feature_dict(streams: dict) -> dict[str, float]:
     enc_b14, enc_mgap, enc_drop, enc_c180 = _presence_stats_for_days(enc_days)
     note_b14, note_mgap, note_drop, note_c180 = _presence_stats_for_days(note_days)
 
-    ed_90 = float(sum(1 for e in enc_stream if e.get("setting") == "emergency" and float(e["day_from_index"]) >= -90))
-    inpt_days = [float(e["day_from_index"]) for e in enc_stream if e.get("setting") == "inpatient"]
+    ed_90 = float(sum(1 for e in enc_events if e.get("setting") == "emergency" and float(e["day_from_index"]) >= -90))
+    inpt_days = [float(e["day_from_index"]) for e in enc_events if e.get("setting") == "inpatient"]
     inpt_rec = math.exp(-max(0.0, -max(inpt_days)) / 60.0) if inpt_days else 0.0
-    n_outpt = sum(1 for e in enc_stream if e.get("setting") == "outpatient")
+    n_outpt = sum(1 for e in enc_events if e.get("setting") == "outpatient")
     pro_per_outpt = min(5.0, float(len(pro_days)) / float(max(n_outpt, 1))) if (pro_days or n_outpt > 0) else 0.0
 
     all_days = sorted([*lab_days, *vit_days, *pro_days, *enc_days, *note_days])
     xm_b7 = float(_max_window(all_days, 7.0))
     xm_b14 = float(_max_window(all_days, 14.0))
-    n_streams_present = float(sum(1 for d in (lab_days, vit_days, pro_days, enc_days, note_days) if d))
+    n_modalities_present = float(sum(1 for d in (lab_days, vit_days, pro_days, enc_days, note_days) if d))
 
     return {
         "pres.lab_burst_14d": float(lab_b14),
@@ -678,7 +678,7 @@ def presence_feature_dict(streams: dict) -> dict[str, float]:
         "pres.pro_median_gap": float(math.log1p(pro_mgap)),
         "pres.pro_dropoff_60d": float(pro_drop),
         "pres.pro_count_180": float(math.log1p(pro_c180)),
-        "pres.has_pro_stream": 1.0 if pro_days else 0.0,
+        "pres.has_pro_modality": 1.0 if pro_days else 0.0,
         "pres.enc_burst_14d": float(enc_b14),
         "pres.enc_dropoff_60d": float(enc_drop),
         "pres.ed_count_90d": ed_90,
@@ -690,5 +690,5 @@ def presence_feature_dict(streams: dict) -> dict[str, float]:
         "pres.cross_modal_burst_7d": xm_b7,
         "pres.cross_modal_burst_14d": xm_b14,
         "pres.pro_per_outpt_ratio": pro_per_outpt,
-        "pres.n_streams_present": n_streams_present,
+        "pres.n_modalities_present": n_modalities_present,
     }

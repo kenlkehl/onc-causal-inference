@@ -2,7 +2,7 @@
 
 A ceiling runs the same methods on each cohort's true patient characteristics,
 the ``oracle/world.parquet`` table that ``heldout_bench`` writes beside each
-corpus's oracle, instead of the notes and streams. Comparing it with the
+corpus's oracle, instead of the notes and structured modalities. Comparing it with the
 ordinary run of the same methods shows how much accuracy is lost between the
 records and the features (text representation and extraction), and how much
 remains with perfect features (the estimator itself).
@@ -15,10 +15,10 @@ and run kind:
     notes state (demographics, labs, ECOG, comorbidities, frailty deficits,
     SES/access barriers, medication count, neuropathy grade, and disease
     features), with undocumented MNAR values set missing. Derived indices and
-    mechanism-specific stream summaries are dropped; structured-stream cohorts
+    mechanism-specific modality summaries are dropped; cohorts with structured modalities
     add the generic ``patient_summary_vector`` + ``patient_presence_vector``
-    computed directly from the cohort's observed streams (so ``pros_only``
-    sees strictly the PRO stream and ``longitudinal_no_pros`` sees no PROs).
+    computed directly from the cohort's observed modalities (so ``pros_only``
+    sees strictly the PRO modality and ``longitudinal_no_pros`` sees no PROs).
 
 ``engineered`` (``engineered_covariate_ceiling``)
     Every column of the world table except identifiers, documentation flags,
@@ -65,9 +65,9 @@ DERIVED_COLUMNS = (
     "log_ldh_ratio",
     "polypharmacy",
 )
-#: Mechanism-specific stream, presence, and note-contact summaries dropped from the documented ceiling
-#: (the generic note-cadence and stream summaries replace them).
-MECHANISM_STREAM_SUMMARIES = (
+#: Mechanism-specific modality, presence, and note-contact summaries dropped from the documented ceiling
+#: (the generic note-cadence and modality summaries replace them).
+MECHANISM_MODALITY_SUMMARIES = (
     "crcl_slope_180",
     "ed_visits_90",
     "pro_fatigue",
@@ -80,7 +80,7 @@ MECHANISM_STREAM_SUMMARIES = (
     "lab_cadence_ratio",
     "pro_dropoff_60d",
     "pro_completion_rate",
-    "has_pro_stream",
+    "has_pro_modality",
     "cross_modal_burst_7d",
     "note_burst_14d",
     "note_count_180",
@@ -98,7 +98,7 @@ MECHANISM_STREAM_SUMMARIES = (
     "social_work_note_count_180",
     "days_since_triage_call",
 )
-#: World columns observable strictly from the PRO stream (used by ``pros_only`` engineered ceiling).
+#: World columns observable strictly from the PRO modality (used by ``pros_only`` engineered ceiling).
 PRO_ONLY_WORLD_COLUMNS = (
     "pro_fatigue",
     "pro_pain_mean",
@@ -107,7 +107,7 @@ PRO_ONLY_WORLD_COLUMNS = (
     "pro_fatigue_slope",
     "pro_dropoff_60d",
     "pro_burst_14d",
-    "has_pro_stream",
+    "has_pro_modality",
     "pro_count_180",
     "pro_recency_days",
 )
@@ -234,7 +234,7 @@ def covariate_matrix(frame: pd.DataFrame, n_ctx: int) -> tuple[np.ndarray, np.nd
 def documented_frame(frame: pd.DataFrame) -> pd.DataFrame:
     """The raw documented covariates of a world table (undocumented values missing)."""
 
-    dropped = set(DERIVED_COLUMNS) | set(MECHANISM_STREAM_SUMMARIES)
+    dropped = set(DERIVED_COLUMNS) | set(MECHANISM_MODALITY_SUMMARIES)
     columns = [c for c in covariate_columns(frame) if c not in dropped]
     out = frame[columns].copy()
     for name in columns:
@@ -267,9 +267,9 @@ class OracleCovariateFeaturizer:
                     "excluded_prefixes": list(EXCLUDED_PREFIXES)}
         return {"kind": "documented_covariates_v2", "excluded_columns": list(ID_COLUMNS),
                 "excluded_prefixes": list(EXCLUDED_PREFIXES), "derived_columns": list(DERIVED_COLUMNS),
-                "mechanism_stream_summaries": list(MECHANISM_STREAM_SUMMARIES),
+                "mechanism_modality_summaries": list(MECHANISM_MODALITY_SUMMARIES),
                 "undocumented": "missing",
-                "stream_summary": "patient_summary_vector+patient_presence_vector+note_cadence"}
+                "modality_summary": "patient_summary_vector+patient_presence_vector+note_cadence"}
 
     def frame(self, inputs: CohortInputs) -> pd.DataFrame:
         world = _covariates_of(inputs)
@@ -284,9 +284,9 @@ class OracleCovariateFeaturizer:
             return world
 
         from oci.evaluation.sealed_featurizers import (
+            modality_presence_matrix,
+            modality_summary_matrix,
             patient_notes,
-            stream_presence_matrix,
-            stream_summary_matrix,
         )
         from oci.longitudinal.mmai_v23 import extract_note_timeline_and_cadence_features
 
@@ -298,12 +298,12 @@ class OracleCovariateFeaturizer:
                 [extract_note_timeline_and_cadence_features(n) for n in notes], dtype=np.float64
             )
             parts.append(pd.DataFrame(note_meta, columns=[f"note_meta_{i}" for i in range(note_meta.shape[1])]))
-        summary = stream_summary_matrix(inputs.patients, notes)
+        summary = modality_summary_matrix(inputs.patients, notes)
         if summary is not None:
-            parts.append(pd.DataFrame(summary, columns=[f"stream_summary_{i}" for i in range(summary.shape[1])]))
-        presence = stream_presence_matrix(inputs.patients, notes)
+            parts.append(pd.DataFrame(summary, columns=[f"modality_summary_{i}" for i in range(summary.shape[1])]))
+        presence = modality_presence_matrix(inputs.patients, notes)
         if presence is not None:
-            parts.append(pd.DataFrame(presence, columns=[f"stream_presence_{i}" for i in range(presence.shape[1])]))
+            parts.append(pd.DataFrame(presence, columns=[f"modality_presence_{i}" for i in range(presence.shape[1])]))
         if not parts:
             return documented_frame(world)
         return pd.concat(parts, axis=1)
@@ -444,7 +444,7 @@ def multimodal_pfn_head(*, name: str, **kwargs) -> OracleMultimodalPFNHeadMethod
 
 
 # ---------------------------------------------------------------------------
-# Comparison with the ordinary (notes and streams) run
+# Comparison with the ordinary (notes and structured modalities) run
 
 
 def method_pairs(ceiling: Mapping[str, Any], notes: Mapping[str, Any]) -> list[tuple[str, str]]:
@@ -506,7 +506,7 @@ def compare_runs(ceiling: Mapping[str, Any], notes: Mapping[str, Any], *,
     title = {"engineered_covariate_ceiling": "Engineered-covariate ceiling",
              "documented_covariate_ceiling": "Documented-covariate ceiling"}.get(
         str(ceiling.get("run_kind")), "Oracle-covariate ceiling")
-    lines = [f"# {title} versus notes and streams", "",
+    lines = [f"# {title} versus notes and structured modalities", "",
              f"Ceiling run: `{ceiling.get('run_kind')}` ({ceiling.get('tier')}); notes run: "
              f"`{notes.get('run_kind')}` ({notes.get('tier')}). Differences are per cohort, "
              "true covariates minus notes, with two-stage cluster-bootstrap 95% intervals. "

@@ -1,7 +1,7 @@
-"""Convert longitudinal EHR / simulator event streams into model-ready inputs.
+"""Convert longitudinal EHR / simulator records (one event list per modality) into model-ready inputs.
 
 This module is self-contained (no runtime dependency on ``synthetic_data``) and
-handles both the simulator's five-stream schema and open-vocabulary real EHR
+handles both the simulator's five-modality schema and open-vocabulary real EHR
 panels, lab components, diagnosis/procedure codes, and PRO instruments.
 """
 
@@ -15,8 +15,8 @@ import pyarrow.dataset as ds
 import torch
 
 DAYS_PER_YEAR = 365.25
-LEGACY_STREAMS = ("notes", "labs", "encounters", "vitals")
-STREAMS = (*LEGACY_STREAMS, "pros")
+LEGACY_MODALITIES = ("notes", "labs", "encounters", "vitals")
+MODALITIES = (*LEGACY_MODALITIES, "pros")
 DIFFERENTIAL = ("neutrophils", "lymphocytes", "monocytes", "eosinophils", "basophils")
 
 # Canonical lab reference ranges (unit, low, high) matching standard adult EHR panels.
@@ -98,19 +98,19 @@ VITAL_SUMMARY_SIZE = 4 * len(VITAL_SCALES) + 2
 PRO_SUMMARY_SIZE = 4 * len(PRO_ITEMS) + 2
 ENCOUNTER_SUMMARY_SIZE = 9
 
-# Within-stream & cross-modal informative-presence / burstiness / cadence sizes.
-STREAM_PRESENCE_SIZE = 11
+# Within-modality & cross-modal informative-presence / burstiness / cadence sizes.
+MODALITY_PRESENCE_SIZE = 11
 ACUTE_ENCOUNTER_PRESENCE_SIZE = 4
-STRUCTURED_PRESENCE_SIZE = 4 * STREAM_PRESENCE_SIZE + ACUTE_ENCOUNTER_PRESENCE_SIZE  # 48
+STRUCTURED_PRESENCE_SIZE = 4 * MODALITY_PRESENCE_SIZE + ACUTE_ENCOUNTER_PRESENCE_SIZE  # 48
 CROSS_MODAL_PRESENCE_SIZE = 16
 PATIENT_PRESENCE_SIZE = STRUCTURED_PRESENCE_SIZE + CROSS_MODAL_PRESENCE_SIZE  # 64
 NOTE_CADENCE_SIZE = 10
 
 
-def read_patient_table(path, streams=STREAMS, labels=()):
+def read_patient_table(path, modalities=MODALITIES, labels=()):
     """Project input fields explicitly, allowing pre-PRO cohorts to omit the new column."""
     dataset = ds.dataset(path, format="parquet", partitioning="hive")
-    fields = [s for s in streams if s != "pros" or s in dataset.schema.names]
+    fields = [s for s in modalities if s != "pros" or s in dataset.schema.names]
     return dataset.to_table(columns=["patient_id", *fields, *labels])
 
 
@@ -377,7 +377,7 @@ def encounter_codes(event):
     return [_code_id(s) for s in sorted(set(codes))]
 
 
-def event_times(stream):
+def event_times(events):
     """Log elapsed days and time to index on a common scale; distinguish the first event.
 
     Accepts pretreatment and index-day events (``day_from_index <= 0``). The
@@ -386,7 +386,7 @@ def event_times(stream):
     """
     times = []
     previous = None
-    for event in stream:
+    for event in events:
         day = float(event["day_from_index"])
         gap = event.get("delta_years")
         if not math.isfinite(day) or day > 0 or (previous is not None and day < previous):
@@ -436,11 +436,11 @@ def _series_stats(points):
     return [latest, v_mean, slope, 1.0]
 
 
-def lab_stream_summary(stream):
+def lab_modality_summary(events):
     """Fixed-length longitudinal summary (latest, mean, slope/yr, obs) for canonical labs."""
-    stream = stream or ()
+    events = events or ()
     series = {name: [] for name in LAB_NAMES}
-    for panel in stream:
+    for panel in events:
         day = float(panel["day_from_index"])
         for item in panel.get("results") or ():
             name = item.get("component")
@@ -450,16 +450,16 @@ def lab_stream_summary(stream):
     feats = []
     for name in LAB_NAMES:
         feats.extend(_series_stats(series[name]))
-    recency = math.log1p(max(0.0, -float(stream[-1]["day_from_index"]))) if stream else 0.0
-    feats.extend([math.log1p(len(stream)), recency])
+    recency = math.log1p(max(0.0, -float(events[-1]["day_from_index"]))) if events else 0.0
+    feats.extend([math.log1p(len(events)), recency])
     return feats
 
 
-def vital_stream_summary(stream):
+def vital_modality_summary(events):
     """Fixed-length longitudinal summary (latest, mean, slope/yr, obs) for canonical vitals."""
-    stream = stream or ()
+    events = events or ()
     series = {name: [] for name in VITAL_SCALES}
-    for vital in stream:
+    for vital in events:
         day = float(vital["day_from_index"])
         for name, scale in VITAL_SCALES.items():
             if vital.get(name) is not None:
@@ -467,16 +467,16 @@ def vital_stream_summary(stream):
     feats = []
     for name in VITAL_SCALES:
         feats.extend(_series_stats(series[name]))
-    recency = math.log1p(max(0.0, -float(stream[-1]["day_from_index"]))) if stream else 0.0
-    feats.extend([math.log1p(len(stream)), recency])
+    recency = math.log1p(max(0.0, -float(events[-1]["day_from_index"]))) if events else 0.0
+    feats.extend([math.log1p(len(events)), recency])
     return feats
 
 
-def pro_stream_summary(stream):
+def pro_modality_summary(events):
     """Fixed-length longitudinal summary (latest, mean, slope/yr, obs) for canonical PROs."""
-    stream = stream or ()
+    events = events or ()
     series = {item: [] for item in PRO_ITEMS}
-    for form in stream:
+    for form in events:
         instrument = str(form.get("instrument", PRO_INSTRUMENT))
         recall = form.get("recall_days", RECALL_DAYS)
         if instrument != PRO_INSTRUMENT or recall != RECALL_DAYS:
@@ -490,18 +490,18 @@ def pro_stream_summary(stream):
     feats = []
     for item in PRO_ITEMS:
         feats.extend(_series_stats(series[item]))
-    recency = math.log1p(max(0.0, -float(stream[-1]["day_from_index"]))) if stream else 0.0
-    feats.extend([math.log1p(len(stream)), recency])
+    recency = math.log1p(max(0.0, -float(events[-1]["day_from_index"]))) if events else 0.0
+    feats.extend([math.log1p(len(events)), recency])
     return feats
 
 
-def encounter_stream_summary(stream):
+def encounter_modality_summary(events):
     """Fixed-length utilization and recency summary for longitudinal encounters."""
-    stream = stream or ()
+    events = events or ()
     ed_total = ed_180 = ed_90 = 0.0
     inpt_total = inpt_180 = outpt_total = 0.0
     code_total = 0.0
-    for enc in stream:
+    for enc in events:
         day = float(enc.get("day_from_index", -9999.0))
         setting = enc.get("setting")
         if setting == "emergency":
@@ -517,9 +517,9 @@ def encounter_stream_summary(stream):
         elif setting == "outpatient":
             outpt_total += 1.0
         code_total += len(enc.get("icd10cm") or ()) + len(enc.get("cpt") or ())
-    recency = math.log1p(max(0.0, -float(stream[-1]["day_from_index"]))) if stream else 0.0
+    recency = math.log1p(max(0.0, -float(events[-1]["day_from_index"]))) if events else 0.0
     return [
-        math.log1p(len(stream)),
+        math.log1p(len(events)),
         math.log1p(ed_total),
         math.log1p(ed_180),
         math.log1p(ed_90),
@@ -538,10 +538,10 @@ def patient_summary_vector(row):
     """
     notes = row.get("notes") or ()
     return [
-        *lab_stream_summary(row.get("labs")),
-        *vital_stream_summary(row.get("vitals")),
-        *pro_stream_summary(row.get("pros")),
-        *encounter_stream_summary(row.get("encounters")),
+        *lab_modality_summary(row.get("labs")),
+        *vital_modality_summary(row.get("vitals")),
+        *pro_modality_summary(row.get("pros")),
+        *encounter_modality_summary(row.get("encounters")),
         math.log1p(len(notes)),
     ]
 
@@ -556,13 +556,13 @@ def _check_pretreatment_day(day: float) -> float:
     return day
 
 
-def _extract_days(stream) -> list[float]:
+def _extract_days(events) -> list[float]:
     """Return sorted finite ``day_from_index`` values from an event list (or list of days).
 
     Raises ``ValueError`` for a post-index event (``day_from_index > 0``).
     """
     days: list[float] = []
-    for item in stream or ():
+    for item in events or ():
         if isinstance(item, dict):
             raw = item.get("day_from_index")
             if raw is None:
@@ -608,10 +608,10 @@ def _count_near_days(source_days: list[float], target_days: list[float], radius_
 
 
 def day_presence_stats(days: list[float]) -> list[float]:
-    """Return 11 generic within-stream informative-presence, burstiness, and dropout features.
+    """Return 11 generic within-modality informative-presence, burstiness, and dropout features.
 
-    Layout (``STREAM_PRESENCE_SIZE = 11``):
-      0. has_stream (0/1)
+    Layout (``MODALITY_PRESENCE_SIZE = 11``):
+      0. has_modality (0/1)
       1. log1p(count_14d)      (day >= -14)
       2. log1p(count_30d)      (day >= -30)
       3. log1p(count_90d)      (day >= -90)
@@ -626,7 +626,7 @@ def day_presence_stats(days: list[float]) -> list[float]:
     Raises ``ValueError`` for a post-index day (``> 0``).
     """
     if not days:
-        return [0.0] * STREAM_PRESENCE_SIZE
+        return [0.0] * MODALITY_PRESENCE_SIZE
     sdays = sorted(days)
     for d in sdays:
         _check_pretreatment_day(float(d))
@@ -662,16 +662,16 @@ def day_presence_stats(days: list[float]) -> list[float]:
     ]
 
 
-def stream_presence_stats(stream) -> list[float]:
-    """Within-stream presence/burstiness vector (``STREAM_PRESENCE_SIZE = 11``) from event dicts."""
-    return day_presence_stats(_extract_days(stream))
+def modality_presence_stats(events) -> list[float]:
+    """Within-modality presence/burstiness vector (``MODALITY_PRESENCE_SIZE = 11``) from event dicts."""
+    return day_presence_stats(_extract_days(events))
 
 
-def acute_encounter_presence_stats(stream) -> list[float]:
+def acute_encounter_presence_stats(events) -> list[float]:
     """Return 4 generic acute-encounter presence/recency stats (inpatient & ED)."""
     inpt_days: list[float] = []
     ed_days: list[float] = []
-    for enc in stream or ():
+    for enc in events or ():
         raw = enc.get("day_from_index")
         if raw is None:
             continue
@@ -715,23 +715,23 @@ def note_cadence_stats(days: list[float], numeric_mention_count: int = 0) -> lis
 
 
 def structured_presence_vector(row) -> list[float]:
-    """Return 48-d per-stream within-modality presence/burstiness vector for structured streams."""
+    """Return 48-d per-modality within-modality presence/burstiness vector for structured modalities."""
     return [
-        *stream_presence_stats(row.get("labs")),
-        *stream_presence_stats(row.get("vitals")),
-        *stream_presence_stats(row.get("pros")),
-        *stream_presence_stats(row.get("encounters")),
+        *modality_presence_stats(row.get("labs")),
+        *modality_presence_stats(row.get("vitals")),
+        *modality_presence_stats(row.get("pros")),
+        *modality_presence_stats(row.get("encounters")),
         *acute_encounter_presence_stats(row.get("encounters")),
     ]
 
 
 def cross_modal_presence_vector(row) -> list[float]:
-    """Return 16-d cross-modal co-bursting, active-day, and stream-completeness vector."""
+    """Return 16-d cross-modal co-bursting, active-day, and modality-completeness vector."""
     lab_days = _extract_days(row.get("labs"))
     vit_days = _extract_days(row.get("vitals"))
     pro_days = _extract_days(row.get("pros"))
-    enc_stream = row.get("encounters") or ()
-    enc_days = _extract_days(enc_stream)
+    enc_events = row.get("encounters") or ()
+    enc_days = _extract_days(enc_events)
     note_days = _extract_days(row.get("notes"))
 
     n_struct_present = float(sum(1 for d in (lab_days, vit_days, pro_days, enc_days) if d))
@@ -758,12 +758,12 @@ def cross_modal_presence_vector(row) -> list[float]:
 
     acute_enc_days = sorted(
         float(e["day_from_index"])
-        for e in enc_stream
+        for e in enc_events
         if e.get("setting") in ("emergency", "inpatient")
         and e.get("day_from_index") is not None
         and math.isfinite(float(e["day_from_index"]))
     )
-    n_outpt = sum(1 for e in enc_stream if e.get("setting") == "outpatient")
+    n_outpt = sum(1 for e in enc_events if e.get("setting") == "outpatient")
     lab_near_acute = _count_near_days(lab_days, acute_enc_days, 3.0)
     lab_near_note = _count_near_days(lab_days, note_days, 3.0)
     acute_near_note = _count_near_days(acute_enc_days, note_days, 3.0)
@@ -800,7 +800,7 @@ def cross_modal_presence_vector(row) -> list[float]:
 
 
 def patient_presence_vector(row) -> list[float]:
-    """Fixed-length 64-d within-stream & cross-modal informative-presence feature vector."""
+    """Fixed-length 64-d within-modality & cross-modal informative-presence feature vector."""
     return [*structured_presence_vector(row), *cross_modal_presence_vector(row)]
 
 
@@ -811,9 +811,9 @@ def patient_presence_feature_names() -> list[str]:
         "gap_min", "gap_med", "gap_max", "span", "dropoff",
     )
     names: list[str] = []
-    for stream in ("labs", "vitals", "pros", "encounters"):
+    for modality in ("labs", "vitals", "pros", "encounters"):
         for suf in suffixes:
-            names.append(f"pres_{stream}_{suf}")
+            names.append(f"pres_{modality}_{suf}")
     names.extend(["pres_inpt_has", "pres_inpt_rec", "pres_ed_has", "pres_ed_rec"])
     names.extend([
         "xm_n_struct", "xm_n_total", "xm_days_tot", "xm_days_14", "xm_days_30", "xm_days_90",

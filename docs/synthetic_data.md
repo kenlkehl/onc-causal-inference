@@ -30,10 +30,10 @@ python -m synthetic_data.cli longitudinal --dataset-size 5000 --seed 42 \
   --dgp-seed 101 --output-dir ./synthetic_output_longitudinal
 ```
 
-`dataset.parquet` has one row per patient. Each stream is a Parquet list of
+`dataset.parquet` has one row per patient. Each modality is a Parquet list of
 records in chronological order. Every event carries an integer
 `day_from_index`, with negative days before the treatment decision at day zero.
-`delta_years` measures time since the previous event **in the same stream**,
+`delta_years` measures time since the previous event **in the same modality**,
 using 365.25 days per year. The first event has a null interval. Panels
 collected on the same day have a zero interval between them. The shared day
 coordinate lets a reader align a note, blood draw, and vital signs from one visit.
@@ -81,10 +81,10 @@ mean of the patient's recorded fatigue-interference responses. This last
 quantity is a simulation covariate. The default DGP uses it as both a
 confounder and an effect modifier.
 `metadata.json` records their roles, standardization constants, equation
-coefficients, and stream counts. `treatment_indicator` and `outcome_indicator`
+coefficients, and event counts per modality. `treatment_indicator` and `outcome_indicator`
 are the observed assignment and outcome. For evaluation or supervised
 simulation tasks, `true_y0` and `true_y1` are the exact arm-specific risks
-and `true_ite` is their difference. Read the five stream columns explicitly
+and `true_ite` is their difference. Read the five modality columns explicitly
 when constructing patient inputs to keep the `true_*` fields out of them.
 
 Keep `--seed` fixed and change `--dgp-seed` to expose identical offline
@@ -93,7 +93,7 @@ histories to different treatment policies and response functions. Change only
 `reequation` command can also vary roles and equations on the saved dataset,
 carrying the nested observations and the exact note wording forward.
 The default schema version is 2. Use `--schema-version 1` with the original
-seeds and prior to replay a four-stream cohort and its original equations.
+seeds and prior to replay a four-modality cohort and its original equations.
 
 Use `--prior mixed` to draw new role assignments, intercepts, treatment
 effects and outcome equation shapes for each DGP seed. This is the original six-variable training prior. New model runs use the study-design bank described below.
@@ -211,10 +211,10 @@ OUT/cache/                                         writer response cache
 ```
 
 Records use the canonical row schema `patient_id, clinical_text, notes, labs,
-encounters, vitals, pros`, read by `oci.longitudinal.events`. Each stream event
+encounters, vitals, pros`, read by `oci.longitudinal.events`. Each modality event
 has an integer `day_from_index` of at most -1 and `delta_years`, which is the
-gap to the stream's previous event in years (None for the first event). Each
-stream is sorted by day. `clinical_text` joins the notes with `<new_note>`
+gap to the modality's previous event in years (None for the first event). Each
+modality is sorted by day. `clinical_text` joins the notes with `<new_note>`
 separators.
 
 Lab panels are `CBC_DIFF`, `BMP`, and `CMP` with the featurizer's canonical
@@ -312,7 +312,7 @@ barriers:
 Notes before the diagnosis day never mention the cancer. The cancer's ICD-10-CM
 code appears on encounters only from that day.
 
-**Streams.** Lab values come from patient baselines, the disease course, acute
+**Modalities.** Lab values come from patient baselines, the disease course, acute
 illness, and AR(1) noise. They are rounded to their reporting decimals.
 
 There is one vital-sign event per clinical visit day. The values follow fever,
@@ -348,7 +348,7 @@ Each of 13 key lab results on a note's day goes to the narrative with
 probability `1 - imported_lab_share`; the rest go to the imported table. A
 narrative states numbers only as listed facts: lab values, ECOG, weight, the
 weight-loss percentage, and a home temperature in a fever triage call. Every
-number a note states equals the stream value on that day. The one exception is
+number a note states equals the lab or vital-sign value recorded that day. The one exception is
 a result notification, which restates the values of the draw it reports (1–3
 days earlier).
 
@@ -388,7 +388,7 @@ resends the original request with a new seed.
   abbreviations.
 - `copied_verbatim`, `imported_exact`: copied sections are value-free and
   match their source, and imported tables and vital-sign blocks equal the
-  streams.
+  structured modalities.
 
 Each attempt allows up to `--max-repairs` repairs, and up to `--max-restarts`
 fresh attempts follow. A patient is kept only when every note passes. A
@@ -423,7 +423,7 @@ body, so server URLs are not part of the key.
 - `anc_cv_180` uses the population standard deviation.
 - "Outpatient visits" in `pro_completion_rate` are outpatient encounters.
 - Every record has labs, vital signs, encounters, and a (possibly empty)
-  PRO-CTCAE stream, so every generic column is computed for every patient.
+  PRO-CTCAE modality, so every generic column is computed for every patient.
 
 ### Running a pilot
 

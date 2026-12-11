@@ -135,9 +135,9 @@ Both generators publish one table of documented columns per patient under these 
 types: the values the patient's record documents, never latent state. The held-out benchmark
 publishes them in `python -m heldout_bench.cli schema`, and the training corpus writes them to
 its documented-column table. Each generator holds its own copy of the names and types, and
-tests check each copy against this table. A record without a structured stream has no columns
-computed from that stream (no `longitudinal summaries` or `observation presence` without labs,
-vital signs, and encounters; no PRO-CTCAE columns without the PRO stream). Each cancer context
+tests check each copy against this table. A record without a structured modality has no columns
+computed from that modality (no `longitudinal summaries` or `observation presence` without labs,
+vital signs, and encounters; no PRO-CTCAE columns without the PRO modality). Each cancer context
 adds its own disease-feature columns, named `{context}.{feature}`.
 
 Values are never missing except where a definition says so. Lab values are the latest result
@@ -239,12 +239,12 @@ fall within one window `[d, d + 14]` (or `[d, d + 7]`), not a count over the las
 | Column | Type | Heavy-tailed | Definition |
 |---|---|---|---|
 | `crcl_slope_180` | continuous | no | Least-squares slope of Cockcroft-Gault creatinine clearance (each creatinine result on days -180 to -1 with that day's vital-signs weight) in mL/min per 30 days; 0 with fewer than two such days. |
-| `ed_visits_90` | count | yes | Emergency-department encounters on days -90 to -1 (encounter stream). |
+| `ed_visits_90` | count | yes | Emergency-department encounters on days -90 to -1 (encounter modality). |
 | `weight_change_180` | continuous | no | Percent change from the first to the last vital-signs weight on days -180 to -1; 0 with fewer than two weights. |
 | `ldh_jump_60` | continuous | no | log(mean LDH on days -60 to -1) - log(mean LDH on days -180 to -61); 0 when either window has no LDH result. |
 | `platelet_nadir_180` | continuous | yes | Lowest platelet count (k/uL) on days -180 to -1 (the latest value when there is none). |
 | `anc_cv_180` | continuous | yes | Coefficient of variation (SD / mean) of absolute neutrophil counts on days -180 to -1; 0 with fewer than two results. |
-| `days_since_discharge` | count | yes | Days from the most recent inpatient discharge to index (encounter stream); missing (NaN) when the record has no inpatient stay. |
+| `days_since_discharge` | count | yes | Days from the most recent inpatient discharge to index (encounter modality); missing (NaN) when the record has no inpatient stay. |
 
 ### Observation presence
 
@@ -252,7 +252,7 @@ fall within one window `[d, d + 14]` (or `[d, d + 7]`), not a count over the las
 |---|---|---|---|
 | `lab_burst_14d` | count | yes | Largest number of distinct lab-draw days within any 15-day window (daily inpatient panels form bursts). |
 | `lab_cadence_ratio` | continuous | yes | (lab days on days -30 to -1 + 0.5) / (lab days on days -180 to -31 / 5 + 0.5): recent lab cadence relative to the five months before. |
-| `cross_modal_burst_7d` | count | yes | Largest number of events within any 8-day window [d, d + 7], counting each stream's distinct days of labs, vital signs, encounters, and notes (PRO forms excluded). |
+| `cross_modal_burst_7d` | count | yes | Largest number of events within any 8-day window [d, d + 7], counting each modality's distinct days of labs, vital signs, encounters, and notes (PRO forms excluded). |
 
 ### PRO-CTCAE
 
@@ -265,8 +265,8 @@ fall within one window `[d, d + 14]` (or `[d, d + 7]`), not a count over the las
 | `pro_fatigue_slope` | continuous | no | Least-squares slope of fatigue severity over form days, in points per 30 days; 0 with fewer than two forms on different days. |
 | `pro_dropoff_60d` | continuous | no | PRO forms on days -60 to -1 minus half the forms on days -180 to -61 (negative = recent drop-off). |
 | `pro_burst_14d` | count | yes | Largest number of PRO form days within any 15-day window. |
-| `pro_completion_rate` | continuous | no | Distinct PRO form days / (outpatient visits + 4), capped at 2 (needs the encounter stream). |
-| `has_pro_stream` | binary | no | 1 when the patient completed any PRO-CTCAE form. |
+| `pro_completion_rate` | continuous | no | Distinct PRO form days / (outpatient visits + 4), capped at 2 (needs the encounter modality). |
+| `has_pro_modality` | binary | no | 1 when the patient completed any PRO-CTCAE form. |
 | `pro_count_180` | count | yes | Distinct PRO form days on days -180 to -1. |
 | `pro_recency_days` | count | yes | Days from the most recent PRO form to index; 180 when the patient completed no form. |
 

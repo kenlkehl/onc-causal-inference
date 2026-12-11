@@ -1,7 +1,10 @@
 """Label-free featurizers for the sealed evaluator's classical baselines.
 
-``TextStreamFeaturizer`` turns a cohort's inputs into a numeric matrix without
-knowing which variables any generator uses:
+``TextStreamFeaturizer`` turns a cohort's inputs (notes and structured
+modalities) into a numeric matrix without knowing which variables any generator
+uses. Its names (``TextStreamFeaturizer``, the ``text_stream`` factory, and the
+``text_stream_v2`` identity) are kept because pre-registered methods files and
+recorded identities use them:
 
 * TF-IDF word 1-2 grams of ``clinical_text`` reduced by truncated SVD (left
   out only when no context row's text has a token, as in ``pros_only``; any
@@ -11,8 +14,8 @@ knowing which variables any generator uses:
   keys written for at least ``min_key_fraction`` of the context rows are kept
   (missing values stay NaN, so the baselines' context-only preprocessing adds
   missingness indicators);
-* the structured stream summary of ``oci.longitudinal.events``
-  (``patient_summary_vector``) when the rows carry streams.
+* the structured modality summary of ``oci.longitudinal.events``
+  (``patient_summary_vector``) when the rows carry structured modalities.
 
 Every fitted piece (vocabulary, SVD, key selection) uses the cohort's context
 rows only.
@@ -31,7 +34,7 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from oci.evaluation.heldout_data import CohortInputs
 
 _PAIR = re.compile(r"([A-Za-z][A-Za-z/()'-]*(?:\s+[A-Za-z][A-Za-z/()'-]*)?)\s*[:=]?\s*(-?\d+(?:\.\d+)?)(?![\d.])")
-_STREAMS = ("labs", "encounters", "vitals", "pros")
+_STRUCTURED_MODALITIES = ("labs", "encounters", "vitals", "pros")
 
 
 def to_python(value: Any) -> Any:
@@ -63,31 +66,31 @@ def note_numbers(notes: list[dict[str, Any]]) -> dict[str, float]:
 
 
 def patient_notes(frame) -> list[list[dict[str, Any]]]:
-    """Each row's notes (the ``notes`` stream, or its ``clinical_text`` as one note)."""
+    """Each row's notes (the ``notes`` modality, or its ``clinical_text`` as one note)."""
 
     if "notes" in frame:
         return [to_python(v) if v is not None else [] for v in frame["notes"]]
     return [[{"day_from_index": 0, "text": t}] for t in frame["clinical_text"].fillna("").astype(str)]
 
 
-def _stream_rows(frame, notes: list[list[dict[str, Any]]] | None = None) -> list[dict[str, Any]] | None:
-    if not all(s in frame for s in _STREAMS):
+def _structured_rows(frame, notes: list[list[dict[str, Any]]] | None = None) -> list[dict[str, Any]] | None:
+    if not all(s in frame for s in _STRUCTURED_MODALITIES):
         return None
     notes = patient_notes(frame) if notes is None else notes
     rows = []
     for record, note_list in zip(frame.to_dict("records"), notes):
-        row = {s: to_python(record.get(s)) if record.get(s) is not None else [] for s in _STREAMS}
+        row = {s: to_python(record.get(s)) if record.get(s) is not None else [] for s in _STRUCTURED_MODALITIES}
         row["notes"] = note_list
         rows.append(row)
-    if not any(row[s] for row in rows for s in _STREAMS):
+    if not any(row[s] for row in rows for s in _STRUCTURED_MODALITIES):
         return None
     return rows
 
 
-def stream_summary_matrix(frame, notes: list[list[dict[str, Any]]] | None = None) -> np.ndarray | None:
-    """``patient_summary_vector`` of every row, or ``None`` when no row has structured streams."""
+def modality_summary_matrix(frame, notes: list[list[dict[str, Any]]] | None = None) -> np.ndarray | None:
+    """``patient_summary_vector`` of every row, or ``None`` when no row has structured modalities."""
 
-    rows = _stream_rows(frame, notes)
+    rows = _structured_rows(frame, notes)
     if rows is None:
         return None
     from oci.longitudinal.events import patient_summary_vector
@@ -95,10 +98,10 @@ def stream_summary_matrix(frame, notes: list[list[dict[str, Any]]] | None = None
     return np.asarray([patient_summary_vector(r) for r in rows], dtype=np.float64)
 
 
-def stream_presence_matrix(frame, notes: list[list[dict[str, Any]]] | None = None) -> np.ndarray | None:
-    """``patient_presence_vector`` of every row, or ``None`` when no row has structured streams."""
+def modality_presence_matrix(frame, notes: list[list[dict[str, Any]]] | None = None) -> np.ndarray | None:
+    """``patient_presence_vector`` of every row, or ``None`` when no row has structured modalities."""
 
-    rows = _stream_rows(frame, notes)
+    rows = _structured_rows(frame, notes)
     if rows is None:
         return None
     from oci.longitudinal.events import patient_presence_vector
@@ -159,11 +162,11 @@ class TextStreamFeaturizer:
             blocks_q.append(matrix[n_ctx:])
 
         if self.structured:
-            matrix = stream_summary_matrix(frame, notes)
+            matrix = modality_summary_matrix(frame, notes)
             if matrix is not None:
                 blocks_ctx.append(matrix[:n_ctx])
                 blocks_q.append(matrix[n_ctx:])
-            pres = stream_presence_matrix(frame, notes)
+            pres = modality_presence_matrix(frame, notes)
             if pres is not None:
                 blocks_ctx.append(pres[:n_ctx])
                 blocks_q.append(pres[n_ctx:])
