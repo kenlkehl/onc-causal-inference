@@ -146,6 +146,10 @@ Below, `NN` is the two-digit round (`01`), and `N` the integer.
      default). Set the warm-start Stage-2 learning rate with the user when round 2 is set up.
      Use a from-scratch rebuild instead when `benchmarks/prior_rounds/program.json` schedules one
      for this round.
+   Stage 3 reads 64-token note chunks (`multimodal_presence_chunks64_2026-12-10`) and stops at
+   once without the matching Stream-A cache, so include its build, before Stage 3 starts, in
+   the commands: `NOTE_CHUNK_TOKENS=64 OUTPUT_DIR=artifacts/mmai_v23_multimodal_cache_chunks64
+   ./scripts/prepare_mmai_v23_cache_h200.sh` (once per GPU host).
    The user runs it on the GPU host. Do not start GPU work on this machine.
 4. **Challenger** (any time after the freeze; runs in parallel with training).
    `PY -m oci.rounds barrier run --role heldout-challenger --round N` (in the background).

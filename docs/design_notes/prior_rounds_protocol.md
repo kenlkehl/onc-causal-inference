@@ -194,8 +194,11 @@ the designed draws of `test_iid` and `test_shift`.
   the comparator; each baseline imputes, adds missingness indicators, and standardizes on
   context rows only);
 * **heldout cohorts:** the round-N `SparseTabularCausalPFN` on the explicit multimodal
-  features, the round-N `MultimodalTabularPFN` when registered, and both baseline suites of
-  the single-run evaluation (`causal_forest_explicit` is the comparator);
+  features (`multimodal_presence_chunks64_2026-12-10`: the columns of the single run's
+  `multimodal_presence_2026-12-09`, built from lossless 64-token note chunks), the round-N
+  `MultimodalTabularPFN` when registered (on its checkpoint's own feature preset), and both
+  baseline suites of the single-run evaluation, the explicit suite on the same features as
+  the tabular model (`causal_forest_explicit` is the comparator);
 * the round-(N−1) models of round N−1's methods file, for the progress endpoints.
 
 Model entries carry `fm`, `round`, and the registered `checkpoint_sha256`. The ledger
@@ -301,6 +304,16 @@ draws. The single run's deviation log records this.
   authored again by fresh challenger and reserve-author sessions; only their tabular parts had
   been generated. The same change fixed the reserve author's prompt, which named the targets
   key `reserve` instead of `reserve_targets`.
+- Round 1, note units: after the library freeze, while round 1's tabular stage trained and
+  before Stage 3 started or any round-1 result existed, the round's note-derived features
+  changed from clauses cut at 96 tokens under a 320-clause cap (`multimodal_presence_2026-12-09`)
+  to clause-aware 64-token chunks encoded without truncation
+  (`multimodal_presence_chunks64_2026-12-10`), because the clause units dropped about half of
+  a long chart's text. The change covers `MultimodalTabularPFN_programs_round01` (its
+  feature preset and its Stream-A cache, `artifacts/mmai_v23_multimodal_cache_chunks64`) and
+  the explicit features of the heldout-cohort methods (the tabular model and the explicit
+  baseline suite). The tabular stage reads no note text and is unchanged. The single run's
+  `sealed_2026-12-09` methods keep the clause preset.
 
 ## Ledger events
 

@@ -162,7 +162,12 @@ operating system rather than by hooks or instructions:
   `test_shift`. Test arms are generated only against a matching freeze record, and every sealed
   run checks that each scored arm's manifest carries it, so the freeze is not rerun once a test
   arm exists. Table programs reuse the rendered corpora at no further LLM cost.
-- Stage 3 needs the format-3 `mmai_v23` cache (`./scripts/prepare_mmai_v23_cache_h200.sh`).
+- Stage 3 needs the format-3 `mmai_v23` cache built from 64-token note chunks, since the
+  rounds' Stage 3 and explicit-feature methods use the `multimodal_presence_chunks64_2026-12-10`
+  preset ([note units](longitudinal_model.md)): `NOTE_CHUNK_TOKENS=64
+  OUTPUT_DIR=artifacts/mmai_v23_multimodal_cache_chunks64 ./scripts/prepare_mmai_v23_cache_h200.sh`
+  on the GPU host, before Stage 3 starts. Stage 3 stops at once on a cache built with other
+  units.
 
 ## Running rounds with Claude Code
 

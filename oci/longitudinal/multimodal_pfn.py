@@ -211,6 +211,11 @@ class ExplicitFeatureConfig:
     ``note_timeline_day_from_index`` makes the 16 note-timeline columns read each note's
     ``day_from_index`` (falling back to ISO ``date``); the default reads ISO dates only, as
     the archived feature presets and checkpoints were built.
+
+    ``note_chunk_tokens > 0`` makes the sentence units clause-aware chunks of at most that
+    many tokens (special tokens included), encoded without truncation, with numbers parsed
+    per chunk (``note_chunks``; it needs ``use_balanced_sentences``). The default ``0`` keeps
+    the clause units and the ``sent_max_length`` cut of the archived presets and checkpoints.
     """
 
     include_nadir_peak: bool = False
@@ -230,6 +235,14 @@ class ExplicitFeatureConfig:
     include_presence_features: bool = False
     always_include_note_meta: bool = False
     note_timeline_day_from_index: bool = False
+    note_chunk_tokens: int = 0
+
+    def __post_init__(self):
+        n = int(self.note_chunk_tokens)
+        if n < 0 or n > int(self.sent_max_length):
+            raise ValueError(f"note_chunk_tokens must be in [0, sent_max_length={self.sent_max_length}]")
+        if n and not self.use_balanced_sentences:
+            raise ValueError("note_chunk_tokens needs use_balanced_sentences=True")
 
 
 EXPLICIT_FEATURE_PRESETS: dict[str, ExplicitFeatureConfig] = {
@@ -325,6 +338,25 @@ EXPLICIT_FEATURE_PRESETS: dict[str, ExplicitFeatureConfig] = {
         include_presence_features=True,
         always_include_note_meta=True,
         note_timeline_day_from_index=True,
+    ),
+    # multimodal_presence_2026-12-09 with lossless 64-token clause-aware note chunks
+    # (the prior rounds from round 1).
+    "multimodal_presence_chunks64_2026-12-10": ExplicitFeatureConfig(
+        include_nadir_peak=False,
+        icd_svd_dim=0,
+        sent_km_k=256,
+        include_latest_sent_km=False,
+        lex_svd_dim=0,
+        lex_tfidf_dim=192,
+        lex_tfidf_max_corr=0.60,
+        lex_tfidf_cand_vocab=1500,
+        num_km_k=128,
+        num_km_tau=0.70,
+        use_balanced_sentences=True,
+        include_presence_features=True,
+        always_include_note_meta=True,
+        note_timeline_day_from_index=True,
+        note_chunk_tokens=64,
     ),
     "explicit_temp128": ExplicitFeatureConfig(
         include_nadir_peak=True,
@@ -556,6 +588,7 @@ def precompute_cohort_raw_features(
     max_sentences: int = 320,
     sent_batch_size: int = 256,
     sent_max_length: int = 96,
+    note_chunk_tokens: int = 0,
 ) -> PrecomputedCohortFeatures:
     """Precompute row-independent raw patient representations on ``device``."""
     dev = torch.device(device)
@@ -599,7 +632,7 @@ def precompute_cohort_raw_features(
     sb_all = sb_latest = None
     nb = None
     note_stream = None
-    if need_num or need_note_stream or balanced_sentences:
+    if need_num or need_note_stream or balanced_sentences or note_chunk_tokens > 0:
         if backbone is None or tokenizer is None:
             raise ValueError(
                 "backbone and tokenizer are required when need_num/need_note_stream/balanced_sentences=True"
@@ -617,6 +650,7 @@ def precompute_cohort_raw_features(
             max_sentences=max_sentences,
             batch_size=sent_batch_size,
             max_length=sent_max_length,
+            note_chunk_tokens=note_chunk_tokens,
         )
     elif need_sent:
         if backbone is None or tokenizer is None:
@@ -848,6 +882,7 @@ def extract_explicit_features_and_stream(
         max_sentences=cfg.max_sentences,
         sent_batch_size=cfg.sent_batch_size,
         sent_max_length=cfg.sent_max_length,
+        note_chunk_tokens=cfg.note_chunk_tokens,
     )
     X_ctx, X_q, names = assemble_explicit_features_from_precomputed(
         pre, 0, n_ctx, n_ctx, n_tot, cfg, include_struct=include_struct
@@ -2394,6 +2429,7 @@ class MultimodalTabularPFN(nn.Module):
                 max_sentences=self.feature_cfg.max_sentences,
                 batch_size=self.feature_cfg.sent_batch_size,
                 max_length=self.feature_cfg.sent_max_length,
+                note_chunk_tokens=self.feature_cfg.note_chunk_tokens,
             )
         with _autocast(device, precision):
             Z_all = self.temporal_encoder(all_rows, note_stream=ns)
@@ -3504,12 +3540,13 @@ def train_multimodal_pfn(
         model.temporal_encoder is not None and model.temporal_encoder.has_note_numeric
     )
     if v23_cache_dir is not None:
-        from .mmai_v23 import MMAIv23EpisodeStore, evaluate_on_v23 as _eval_v23
+        from .mmai_v23 import MMAIv23EpisodeStore, check_v23_cache_note_units, evaluate_on_v23 as _eval_v23
 
         evaluate_on_v23_fn = _eval_v23
         v23_cache_path = Path(v23_cache_dir)
         if v23_prob > 0.0:
             v23_train_store = MMAIv23EpisodeStore(v23_cache_path, split=v23_train_split)
+            check_v23_cache_note_units(v23_train_store, model.feature_cfg.note_chunk_tokens)
             if v23_note_presence_prob > 0.0 and not v23_train_store.has_note_provenance_cache:
                 raise ValueError(
                     f"v23_note_presence_prob > 0 requires a v23 cache with per-note provenance "
@@ -3531,6 +3568,7 @@ def train_multimodal_pfn(
             )
         if v23_eval_studies > 0 and (v23_cache_path / v23_eval_split).is_dir():
             v23_val_store = MMAIv23EpisodeStore(v23_cache_path, split=v23_eval_split)
+            check_v23_cache_note_units(v23_val_store, model.feature_cfg.note_chunk_tokens)
             if v23_note_presence_prob > 0.0 and not v23_val_store.has_note_provenance_cache:
                 raise ValueError(
                     f"v23_note_presence_prob > 0 requires per-note provenance sidecars in "

@@ -604,3 +604,41 @@ def test_multimodal_pfn_three_way_v23_training_resume_and_eval(tmp_path):
     assert ev_test["split"] == "test"
     assert np.isfinite(ev_test["cate_rmse"])
     assert np.isfinite(ev_test["prop_rmse"])
+
+
+def test_chunked_cache_records_its_note_units_and_training_refuses_a_mismatch(tmp_path):
+    bert_dir = _make_tiny_bert(tmp_path)
+    notes_pq, meta_pq, ext_root, manifest_path, _ = _build_mock_v23_corpus(
+        tmp_path, n_train_seen=4, n_train_unseen=24, n_val=12, n_test=4
+    )
+    common = {"notes_parquet": notes_pq, "meta_parquet": meta_pq, "extraction_source": ext_root,
+              "backbone_path": bert_dir, "tinyoncbert_manifest": manifest_path, "max_sentences_per_patient": 320,
+              "sent_batch_size": 32, "sent_max_length": 32, "flush_patients": 8, "device": "cpu",
+              "num_io_threads": 2}
+    clause_dir, chunk_dir = tmp_path / "v23_clauses", tmp_path / "v23_chunks"
+    assert prepare_v23_cache(output_dir=clause_dir, **common)["note_chunk_tokens"] == 0
+    manifest = prepare_v23_cache(output_dir=chunk_dir, note_chunk_tokens=24, **common)
+    assert manifest["note_chunk_tokens"] == 24 and manifest["sent_max_length"] == 32
+    clauses = MMAIv23EpisodeStore(clause_dir, split="train_unseen")
+    chunks = MMAIv23EpisodeStore(chunk_dir, split="train_unseen")
+    assert (clauses.note_chunk_tokens, chunks.note_chunk_tokens) == (0, 24)
+    assert chunks.num_patients == clauses.num_patients
+    assert 0 < len(chunks.sent_embs) < len(clauses.sent_embs)  # several clauses per chunk
+    assert chunks.has_num_cache and chunks.has_note_provenance_cache
+    with pytest.raises(ValueError, match="needs the v8 numeric cache"):
+        prepare_v23_cache(output_dir=tmp_path / "bad", note_chunk_tokens=24, include_v8_numeric=False, **common)
+
+    tab_dir = tmp_path / "tab_mock"
+    tab_dir.mkdir()
+    save_tabular_checkpoint(tab_dir / "checkpoint.pt", SparseTabularCausalPFN(_tiny_v5_config()), None, 100,
+                            {"mock": True}, PriorConfig(design_split="train", min_features=12, max_features=20))
+    feat_cfg = ExplicitFeatureConfig(sent_km_k=8, sent_batch_size=16, sent_max_length=32)  # clause units
+    with pytest.raises(ValueError, match="built with note_chunk_tokens=24"):
+        train_multimodal_pfn(
+            run_dir=tmp_path / "run", tabular_init_dir=tab_dir, backbone_path=bert_dir, design_bank_path=None,
+            paraphrase_bank_path=None, v23_cache_dir=chunk_dir, v23_prob=0.5, v23_train_split="train_unseen",
+            v23_eval_split="validation", v23_eval_studies=0,
+            model_cfg=MultimodalPFNConfig(learned_temporal_dim=4, event_width=32, event_layers=1, event_heads=4,
+                                          temporal_chunk_size=16),
+            feature_cfg=feat_cfg, steps=1, device="cpu", precision="fp32", resume=False, num_workers=0,
+        )

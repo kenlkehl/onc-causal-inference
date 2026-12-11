@@ -521,6 +521,11 @@ def run_multimodal_cohort_suite(
             getattr(mm_m.feature_cfg, "include_presence_features", False)
             for _, mm_m in multimodal_models
         )
+        note_units = {EXPLICIT_FEATURE_PRESETS[p].note_chunk_tokens for p in all_presets} | {
+            getattr(mm_m.feature_cfg, "note_chunk_tokens", 0) for _, mm_m in multimodal_models
+        }
+        if len(note_units) > 1:
+            raise SystemExit(f"the presets and models use different note units (note_chunk_tokens {sorted(note_units)})")
         pre = precompute_cohort_raw_features(
             rows,
             device,
@@ -536,6 +541,7 @@ def run_multimodal_cohort_suite(
             need_num=need_num_any,
             need_note_stream=need_ns_any,
             balanced_sentences=need_bal_any,
+            note_chunk_tokens=next(iter(note_units)),
         )
 
         grp_bucket = by_group.setdefault(

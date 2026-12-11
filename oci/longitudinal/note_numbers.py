@@ -40,6 +40,13 @@ from oci.models.htr_number_summary import (
 
 from .events import _SENTENCE_SPLIT_RE
 from .model import _BIDIRECTIONAL_MODELS, SentenceBatch
+from .note_chunks import (
+    CLAUSE_STRIP_CHARS,
+    NoteChunker,
+    encode_mask_anchors_lossless,
+    encode_pooled_lossless,
+    make_note_chunker,
+)
 
 # Exclude non-measurement numeric spans: calendar dates, hyphenated specimen/MRN IDs,
 # and numbered list bullets at the beginning of a clause ("2. Performance Status:").
@@ -156,6 +163,38 @@ def extract_sentence_number_mentions(
     return masked, tuple(v for _, _, v in kept)
 
 
+_SENTENCE_SPLIT_KEEP_RE = re.compile(f"({_SENTENCE_SPLIT_RE.pattern})")
+
+
+def chunk_number_mentions(chunk: str, *, mask_token: str = "[MASK]") -> tuple[str, tuple[float, ...]]:
+    """``extract_sentence_number_mentions`` for a note chunk (``note_chunks``).
+
+    Each clause of the chunk is parsed on its own, trimmed as the clause extractors trim it,
+    so the clause-start list-bullet rule still applies inside a chunk; the masked clauses are
+    rejoined with the chunk's own separators. Values come in text order.
+    """
+    raw = str(chunk or "")
+    parts = _SENTENCE_SPLIT_KEEP_RE.split(raw)
+    values: list[float] = []
+    out: list[str] = []
+    for k, part in enumerate(parts):
+        if k % 2 == 1 or not part:
+            out.append(part)
+            continue
+        lead = len(part) - len(part.lstrip(CLAUSE_STRIP_CHARS))
+        keep = len(part.rstrip(CLAUSE_STRIP_CHARS))
+        core = part[lead:keep]
+        if not core:
+            out.append(part)
+            continue
+        masked_core, vals = extract_sentence_number_mentions(core, mask_token=mask_token)
+        values.extend(vals)
+        out.append(part[:lead] + masked_core + part[keep:])
+    if not values:
+        return raw.replace(mask_token, " ") if mask_token and mask_token in raw else raw, ()
+    return _WS_RE.sub(" ", "".join(out)).strip(), tuple(values)
+
+
 def _parse_note_day_ordinal(date_val: Any) -> float | None:
     if not date_val:
         return None
@@ -229,6 +268,19 @@ def days_to_event_times(days: Sequence[float]) -> list[list[float]]:
     return times
 
 
+def note_text(note: Any) -> str | None:
+    """A note's text (dict notes carry it under ``"text"``), or ``None`` when it is empty."""
+    text = note.get("text") if isinstance(note, dict) else note
+    return str(text) if text else None
+
+
+def chunk_cohort_notes(rows: Sequence[dict], chunker: NoteChunker) -> list[list[list[str]]]:
+    """Each patient's per-note chunks (non-empty notes, in order), from one chunker call."""
+    texts = [[t for t in (note_text(n) for n in (row.get("notes") or ())) if t] for row in rows]
+    flat = iter(chunker([t for patient in texts for t in patient]))
+    return [[next(flat) for _ in patient] for patient in texts]
+
+
 def note_clauses_with_notes(
     notes: Sequence[Any],
     *,
@@ -236,26 +288,36 @@ def note_clauses_with_notes(
     min_chars: int = 12,
     numeric_min_chars: int = 5,
     balanced: bool = True,
+    chunker: NoteChunker | None = None,
+    note_units: Sequence[Sequence[str]] | None = None,
 ) -> tuple[list[tuple[str, int, float]], list[float]]:
     """Extract note clauses preserving chronological ``(clause, note_idx, note_pos)`` metadata.
 
     Allows compact numeric lines (e.g., ``"Age: 81"``, ``"ECOG: 2"``, ``"NLR: 3.0"``) down to
     ``numeric_min_chars`` whenever the clause contains both a letter and a digit, while keeping
     ``min_chars`` for purely lexical prose.
+
+    With ``chunker`` (``note_chunks.make_note_chunker``) the units are each note's
+    token-budget chunks instead of its clauses, no length filter applies, and the ordering,
+    deduplication, and ``max_sentences`` cap are the same. ``note_units`` passes chunks
+    computed beforehand (one list per non-empty note, as ``chunk_cohort_notes`` returns).
     """
-    valid_notes = [
-        n for n in (notes or ()) if (n.get("text") if isinstance(n, dict) else n)
-    ]
+    valid_notes = [n for n in (notes or ()) if note_text(n)]
     note_days = compute_note_days(valid_notes)
     n_notes = len(valid_notes)
     if n_notes == 0:
         return [], []
 
+    note_chunks = note_units
+    if note_chunks is None and chunker is not None:
+        note_chunks = chunker([note_text(n) for n in valid_notes])
+    if note_chunks is not None and len(note_chunks) != n_notes:
+        raise ValueError(f"note_units has {len(note_chunks)} entries for {n_notes} non-empty notes")
     per_note_clauses: list[tuple[int, list[str]]] = []
     for n_idx, note in enumerate(valid_notes):
         text = note.get("text") if isinstance(note, dict) else note
         raw: list[str] = []
-        for chunk in _SENTENCE_SPLIT_RE.split(str(text)):
+        for chunk in (() if note_chunks is not None else _SENTENCE_SPLIT_RE.split(str(text))):
             clause = chunk.strip(" \t\r\n*-•:|#`")
             if not any(ch.isalpha() for ch in clause):
                 continue
@@ -264,6 +326,8 @@ def note_clauses_with_notes(
             if len(clause) < req:
                 continue
             raw.append(clause)
+        if note_chunks is not None:
+            raw = list(note_chunks[n_idx])
         if not raw:
             continue
         if balanced:
@@ -551,6 +615,7 @@ def encode_cohort_notes_and_numbers(
     min_chars: int = 12,
     batch_size: int = 256,
     max_length: int = 96,
+    note_chunk_tokens: int = 0,
 ) -> tuple[
     SentenceBatch | None,
     SentenceBatch | None,
@@ -561,35 +626,50 @@ def encode_cohort_notes_and_numbers(
 
     Sentence embeddings are pooled per note at zero extra BERT cost to populate
     ``NoteNumericStreamData`` alongside the ``[MASK]``-anchored numeric mentions.
+
+    ``note_chunk_tokens > 0`` makes the text units clause-aware chunks of at most that many
+    tokens (``note_chunks``), parses numbers per chunk with ``chunk_number_mentions``, and
+    encodes both without truncation; ``0`` keeps the legacy clause units, whose encoder
+    passes cut text at ``max_length`` tokens.
     """
     dev = torch.device(device)
     n_pats = len(rows)
     hidden_size = int(backbone.config.hidden_size)
     mask_token = str(getattr(tokenizer, "mask_token", None) or "[MASK]")
+    lossless = int(note_chunk_tokens) > 0
+    chunker = make_note_chunker(tokenizer, int(note_chunk_tokens)) if lossless else None
+    parse_mentions = chunk_number_mentions if lossless else extract_sentence_number_mentions
 
     per_pat_clauses: list[list[tuple[str, int, float]]] = []
     per_pat_days: list[list[float]] = []
     per_pat_latest: list[list[str]] | None = [] if (need_sent and need_latest_sent) else None
 
-    for row in rows:
+    cohort_units = chunk_cohort_notes(rows, chunker) if chunker is not None else None
+    for p_i, row in enumerate(rows):
         notes = row.get("notes") or ()
+        units = cohort_units[p_i] if cohort_units is not None else None
         clauses_meta, note_days = note_clauses_with_notes(
             notes,
             max_sentences=max_sentences if balanced_sentences else 128,
             min_chars=min_chars if balanced_sentences else 8,
             numeric_min_chars=5,
             balanced=balanced_sentences,
+            note_units=units,
         )
         per_pat_clauses.append(clauses_meta)
         per_pat_days.append(note_days)
         if per_pat_latest is not None:
             if notes:
+                last_units = None
+                if units is not None:
+                    last_units = [units[-1]] if note_text(notes[-1]) else []
                 lat_meta, _ = note_clauses_with_notes(
                     [notes[-1]],
                     max_sentences=128,
                     min_chars=min_chars if balanced_sentences else 8,
                     numeric_min_chars=5,
                     balanced=balanced_sentences,
+                    note_units=last_units,
                 )
                 per_pat_latest.append([c for c, _, _ in lat_meta])
             else:
@@ -628,6 +708,11 @@ def encode_cohort_notes_and_numbers(
             sent_text_to_id = {text: idx for idx, text in enumerate(uniq_texts)}
             order = sorted(range(len(uniq_texts)), key=lambda i: (len(uniq_texts[i]), uniq_texts[i]))
             sent_unique_embs = torch.empty((len(uniq_texts), hidden_size), device=dev, dtype=torch.float32)
+            if lossless:
+                sent_unique_embs = encode_pooled_lossless(
+                    uniq_texts, backbone, tokenizer, dev, max_length=max_length, batch_size=batch_size
+                )
+                order = []  # the legacy truncating pass below is skipped
 
             for start in range(0, len(order), batch_size):
                 b_ord = order[start : start + batch_size]
@@ -697,7 +782,7 @@ def encode_cohort_notes_and_numbers(
             for cl, n_idx, n_pos in clauses:
                 parsed = clause_parse_cache.get(cl)
                 if parsed is None:
-                    parsed = extract_sentence_number_mentions(cl, mask_token=mask_token)
+                    parsed = parse_mentions(cl, mask_token=mask_token)
                     clause_parse_cache[cl] = parsed
                 masked, vals = parsed
                 if not vals:
@@ -726,7 +811,8 @@ def encode_cohort_notes_and_numbers(
                 unique_templates=(),
             )
         else:
-            anchor_embs, slot_indices = encode_masked_number_templates(
+            encode_templates = encode_mask_anchors_lossless if lossless else encode_masked_number_templates
+            anchor_embs, slot_indices = encode_templates(
                 uniq_tpls,
                 tpl_counts,
                 backbone,

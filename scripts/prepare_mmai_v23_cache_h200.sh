@@ -14,9 +14,13 @@
 # and streams all_synthetic_notes.parquet in a single pass (<2 GB peak RAM, ~5-7 min on 1x H200,
 # ~11-12 GB fp16 memmap cache on disk).
 #
+# NOTE_CHUNK_TOKENS=N (default 0: clause units) builds the text units as lossless clause-aware
+# chunks of at most N tokens; the prior rounds' Stage-3 preset reads a NOTE_CHUNK_TOKENS=64 cache.
+#
 # Usage:
 #   ./scripts/prepare_mmai_v23_cache_h200.sh
 #   OUTPUT_DIR=artifacts/mmai_v23_multimodal_cache DEVICE=cuda ./scripts/prepare_mmai_v23_cache_h200.sh
+#   NOTE_CHUNK_TOKENS=64 OUTPUT_DIR=artifacts/mmai_v23_multimodal_cache_chunks64 ./scripts/prepare_mmai_v23_cache_h200.sh
 #
 set -euo pipefail
 
@@ -52,6 +56,7 @@ SENT_BATCH_SIZE="${SENT_BATCH_SIZE:-1024}"
 FLUSH_PATIENTS="${FLUSH_PATIENTS:-256}"
 NUM_IO_THREADS="${NUM_IO_THREADS:-16}"
 DEVICE="${DEVICE:-cuda}"
+NOTE_CHUNK_TOKENS="${NOTE_CHUNK_TOKENS:-0}"
 
 echo "=== Preparing TinyOncBERT-disjoint MMAI v23 multimodal cache ==="
 echo "Using PYTHON=${PYTHON}"
@@ -60,7 +65,7 @@ echo "Using NOTES_PARQUET=${NOTES_PARQUET}"
 echo "Using EXTRACTION_SOURCE=${EXTRACTION_SOURCE}"
 echo "Using BACKBONE_PATH=${BACKBONE_PATH}"
 echo "Using TINYONCBERT_MANIFEST=${TINYONCBERT_MANIFEST}"
-echo "Using MAX_SENTENCES=${MAX_SENTENCES} SENT_BATCH_SIZE=${SENT_BATCH_SIZE} DEVICE=${DEVICE}"
+echo "Using MAX_SENTENCES=${MAX_SENTENCES} SENT_BATCH_SIZE=${SENT_BATCH_SIZE} DEVICE=${DEVICE} NOTE_CHUNK_TOKENS=${NOTE_CHUNK_TOKENS}"
 
 "${PYTHON}" -m oci.longitudinal.mmai_v23 prepare \
   --output-dir "${OUTPUT_DIR}" \
@@ -73,4 +78,5 @@ echo "Using MAX_SENTENCES=${MAX_SENTENCES} SENT_BATCH_SIZE=${SENT_BATCH_SIZE} DE
   --sent-batch-size "${SENT_BATCH_SIZE}" \
   --flush-patients "${FLUSH_PATIENTS}" \
   --num-io-threads "${NUM_IO_THREADS}" \
+  --note-chunk-tokens "${NOTE_CHUNK_TOKENS}" \
   --device "${DEVICE}"

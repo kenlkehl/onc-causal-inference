@@ -742,6 +742,8 @@ def test_programs_round01_preset_is_the_2026_12_09_recipe_with_the_library():
         "tabular_init_dir": "artifacts/prior_rounds/round_01/SparseTabularCausalPFN_programs_round01",
         "prior_library": "benchmarks/prior_rounds/library/round_01.json",
         "stream_b_library_prob": 0.5,
+        "feature_preset": "multimodal_presence_chunks64_2026-12-10",
+        "v23_cache_dir": "artifacts/mmai_v23_multimodal_cache_chunks64",
     }
     assert set(base) <= set(r1) and r1["tabular_init_checkpoint"] == "final"
     assert r1["use_informative_presence_stream"] is True and r1["select_best_checkpoint"] is False

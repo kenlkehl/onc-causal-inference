@@ -296,6 +296,7 @@ class PatientEncodingCache:
             max_sentences=cfg.max_sentences,
             sent_batch_size=cfg.sent_batch_size,
             sent_max_length=cfg.sent_max_length,
+            note_chunk_tokens=cfg.note_chunk_tokens,
         )
 
     def cohort(self, inputs: CohortInputs, rows: list[dict[str, Any]]):

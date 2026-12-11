@@ -258,9 +258,29 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
      `stream_presence_stats`, `day_presence_stats`, `acute_encounter_presence_stats`,
      `cross_modal_presence_vector`, and `note_cadence_stats` raise `ValueError` on any event with
      `day_from_index > 0`, as `event_times` does.
+   - **Note units: clauses or 64-token chunks (`ExplicitFeatureConfig.note_chunk_tokens`).**
+     With the default `0`, the `SentKM` and `NumKM` units are clauses: the pieces between line
+     breaks, `"; "`, a period before whitespace that does not follow a digit, and `" - "`, each
+     encoded at `sent_max_length = 96` tokens. Text past the 96th token of a long clause is cut,
+     and the per-patient `max_sentences = 320` cap (balanced across notes, most recent first,
+     alternating each note's tail and head, deduplicated within each note) keeps about half of a
+     long chart's text. The `multimodal_presence_chunks64_2026-12-10` preset (the
+     `multimodal_presence_2026-12-09` columns with `note_chunk_tokens = 64`) packs consecutive
+     clauses of a note into chunks of at most 64 TinyOncBERT tokens, special tokens included
+     (`oci/longitudinal/note_chunks.py`). A chunk is the note's own text from its first clause to
+     its last, separators included, so every letter and digit of a note lands in exactly one
+     chunk; a clause longer than the budget is split between words, and a single word longer
+     than the budget stays whole. Chunks go through the same balanced 320-unit selection, the
+     sentence and `[MASK]`-template encoders never truncate (a text longer than
+     `sent_max_length` is encoded in consecutive windows: the token-weighted mean of the windows'
+     pooled embeddings, and the `[MASK]` anchors of every window), and numbers are parsed clause
+     by clause within each chunk (`chunk_number_mentions`). On the Stream-A `mmai/v23` charts the
+     selected chunks hold 96% of the note text (clauses: 46%); on the `heldout_2026-12-09` pilot,
+     all of it. The prior rounds' Stage 3 and explicit-feature methods use this preset.
    - **Additional presets (`EXPLICIT_FEATURE_PRESETS`):** `sent_256` (`476`), `struct_only` (`220`),
-     `sent_256_lex_128` (`604`), `explicit_temp128` (`693`), `explicit_full` (`1,077`), and
-     `sent_256_num_128_tfidf_192`.
+     `sent_256_lex_128` (`604`), `explicit_temp128` (`693`), `explicit_full` (`1,077`),
+     `sent_256_num_128_tfidf_192`, and `multimodal_presence_chunks64_2026-12-10` (the columns of
+     `multimodal_presence_2026-12-09`, from 64-token note chunks).
    - **Production benchmark suite:** `scripts/eval_multimodal_suite.py` /
      `scripts/run_multimodal_eval_h200.sh` evaluates real OCI Stage-2 catalogs, Full-LLM
      realistic cohorts, complex out-of-family Full-LLM cohorts, and complex tabular
@@ -308,11 +328,18 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
      note-derived channel from the retained notes: the note stream, cadence, `SentKM` over the
      retained notes' sentences, `NumKM` over their numeric mentions (note positions recomputed),
      and all 16 timeline columns. These match a record holding only the retained notes, up to the
-     per-patient 320-clause cap applied when the cache was built. The cache keeps lexical counts per
+     per-patient 320-unit cap applied when the cache was built. The cache keeps lexical counts per
      patient, not per note, so thinned episodes omit the lexical SVD and TF-IDF columns. Training
      and `sample_episode` refuse thinning on an older cache; rebuild it with
      `./scripts/prepare_mmai_v23_cache_h200.sh`. The Stage-3 resume check covers
      `v23_include_note_cadence` and `v23_note_presence_prob`.
+   - **Chunked cache (`artifacts/mmai_v23_multimodal_cache_chunks64`):** `python -m oci.longitudinal.mmai_v23 prepare
+     --note-chunk-tokens 64` (`NOTE_CHUNK_TOKENS=64` for the H200 script) builds the cache from
+     64-token note chunks, encoded without truncation; its `manifest.json` records
+     `note_chunk_tokens` and `sent_max_length`. Stage 3 checks that the training and validation
+     caches were built with its feature preset's `note_chunk_tokens` and stops otherwise
+     (`check_v23_cache_note_units`); a cache without the field counts as clause units.
+     `MultimodalTabularPFN_programs_round01` reads this cache.
    - **No checkpoint selection (`--no-select-best-checkpoint`):** Periodic in-domain evaluations
      log diagnostics only; the final `checkpoint.pt` at step `1,500` is evaluated directly,
      matching `SparseTabularCausalPFN_2026-12-09`.
@@ -321,6 +348,10 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
 # --- Production 3-Stage MultimodalTabularPFN (2026-12-09) ---
 # Note cache (format 3; rebuilds in place, needed once for Stream-A note thinning):
 ./scripts/prepare_mmai_v23_cache_h200.sh
+
+# Chunked note cache for the prior rounds' Stage 3 (64-token clause-aware chunks):
+NOTE_CHUNK_TOKENS=64 OUTPUT_DIR=artifacts/mmai_v23_multimodal_cache_chunks64 \
+  ./scripts/prepare_mmai_v23_cache_h200.sh
 
 # Stage 3 training (from-scratch 5-stream presence-aware 4-d clock encoder + Phase-3b co-adaptation):
 ./scripts/train_multimodal_tabular_pfn_2026-12-09.sh
@@ -358,7 +389,7 @@ training first turns off PyTorch's cuDNN attention backend
 
 | Preset | Recipe |
 |---|---|
-| `MultimodalTabularPFN_programs_round01` | The `MultimodalTabularPFN_2026-12-09` recipe initialized from `artifacts/prior_rounds/round_01/SparseTabularCausalPFN_programs_round01` (`final`), with `prior_library=benchmarks/prior_rounds/library/round_01.json` and `stream_b_library_prob=0.5` (run by `scripts/train_programs_round.sh`) |
+| `MultimodalTabularPFN_programs_round01` | The `MultimodalTabularPFN_2026-12-09` recipe initialized from `artifacts/prior_rounds/round_01/SparseTabularCausalPFN_programs_round01` (`final`), with `prior_library=benchmarks/prior_rounds/library/round_01.json`, `stream_b_library_prob=0.5`, the `multimodal_presence_chunks64_2026-12-10` feature preset, and the chunked cache `artifacts/mmai_v23_multimodal_cache_chunks64` (run by `scripts/train_programs_round.sh`) |
 | `MultimodalTabularPFN_2026-12-09` | Production recipe ([pre-registration Part A4](design_notes/pfn_sealed_preregistration_2026-12-09.md); `scripts/train_multimodal_tabular_pfn_2026-12-09.sh`): initialized from `SparseTabularCausalPFN_2026-12-09` (`final`), `multimodal_presence_2026-12-09`, `enable_presence_features=True`, `cross_modal_clock_dim=4`, exhaustive 31-subset informative-presence Stream B, Stream-A independent-sign confounding + note thinning/cadence, `select_best_checkpoint=False` |
 | `MultimodalTabularPFN_2026-12-03` | Archived 2026-12-03 recipe (3-d clock, no explicit presence block, initialized from archived `SparseTabularCausalPFN_2026-11-29`) |
 

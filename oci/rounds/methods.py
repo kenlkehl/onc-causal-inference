@@ -11,7 +11,8 @@ registration is fixed. Every entry names its cohort ``source``:
 * ``heldout`` cohorts (heldout_bench program draws): the sealed evaluation's methods
   structure with the round-N and round-(N-1) checkpoints of both foundation models
   (``SparseTabularCausalPFN`` on explicit multimodal features and, when registered,
-  ``MultimodalTabularPFN``) and both baseline suites.
+  ``MultimodalTabularPFN``) and both baseline suites; the explicit features are
+  ``ROUND_FEATURE_PRESET`` (``multimodal_presence_chunks64_2026-12-10``).
 
 Model entries carry ``fm`` (``tabular_pfn``, ``sparse_tabular_causal_pfn``,
 ``multimodal_tabular_pfn``), ``round``, and the ``checkpoint_sha256`` recorded at
@@ -37,6 +38,8 @@ from oci.rounds.config import (
 )
 
 COMPARATORS = {"tabular": "causal_forest_raw_x", "heldout": "causal_forest_explicit"}
+#: Explicit multimodal features of the heldout-cohort methods (lossless 64-token note chunks).
+ROUND_FEATURE_PRESET = "multimodal_presence_chunks64_2026-12-10"
 HELDOUT_BASELINES = (
     {
         "name": "baselines_text_stream",
@@ -54,7 +57,7 @@ HELDOUT_BASELINES = (
         "featurizer": {
             "kind": "python",
             "factory": "oci.evaluation.sealed_fm_methods:explicit_multimodal",
-            "kwargs": {"feature_preset": "multimodal_presence_2026-12-09"},
+            "kwargs": {"feature_preset": ROUND_FEATURE_PRESET},
         },
         "role": "baseline",
     },
@@ -74,7 +77,7 @@ def _model_entries(round_number: int, tabular: Mapping[str, Any], multimodal: Ma
          "checkpoint_sha256": tabular["checkpoint_sha256"],
          "factory": "oci.evaluation.sealed_fm_methods:sparse_tabular_causal_pfn",
          "kwargs": {"run_dir": tabular["run_dir"], "checkpoint": "final",
-                    "feature_preset": "multimodal_presence_2026-12-09"}},
+                    "feature_preset": ROUND_FEATURE_PRESET}},
     ]
     if multimodal is not None:
         out.append(

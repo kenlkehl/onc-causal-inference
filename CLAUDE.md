@@ -100,9 +100,13 @@ oci/
 │   ├── adapt.py                      # K-fold cross-fitted episodic factual adaptation with zero-shot safety gate
 │   ├── tinyoncbert.py                # Compact 22.7M oncology sentence encoder distilled from Qwen3-Embedding-0.6B
 │   ├── multimodal_pfn.py             # Stage-3 MultimodalTabularPFN & ExplicitMultimodalFeaturizer (`python -m oci.longitudinal.multimodal_pfn`)
-│   ├── multimodal_pfn_presets.py     # Named Stage-3 recipes (MultimodalTabularPFN_2026-12-09, _programs_round01, archived 2026-12-03)
+│   ├── note_chunks.py                # Clause-aware token-budget note chunks (`note_chunk_tokens`, 64 in the
+│   │                                 #   rounds' `multimodal_presence_chunks64_2026-12-10`); lossless windowed encoders
+│   ├── multimodal_pfn_presets.py     # Named Stage-3 recipes (MultimodalTabularPFN_2026-12-09, _programs_round01
+│   │                                 #   on 64-token note chunks, archived 2026-12-03)
 │   ├── mmai_v23.py                   # Stream-A long-note episodes (independent unmeasured conf sign, 26-d cadence; note
 │   │                                 #   thinning needs a format-3 cache and rebuilds every note channel but the lexical ones)
+│   │                                 #   `prepare --note-chunk-tokens 64` builds the rounds' chunked cache
 │   └── cli.py                        # `python -m oci.longitudinal.cli` (train, resume, evaluate, predict, adapt-predict)
 ├── tabular_pfn/
 │   ├── prior.py                      # De-aliased 8-family causal prior (sparse_oci..universal_nonparametric + informative_presence_ehr)

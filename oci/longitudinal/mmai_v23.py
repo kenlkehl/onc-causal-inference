@@ -16,6 +16,10 @@ Provides:
      balanced multi-note sentence extraction (``note_sentences_balanced``, cap ``320`` clauses
      across all ~14 notes/patient so late/impression/NGS clauses are never truncated) written
      as memory-mapped fp16 arrays (``< 2 GB`` peak host RAM during build, ``< 20 MB`` at load).
+     ``--note-chunk-tokens N`` builds the units as clause-aware chunks of at most ``N``
+     tokens (``note_chunks``) encoded without truncation; the manifest records ``N``
+     (``0``: clauses), and Stage-3 training refuses a cache whose ``N`` differs from its
+     feature preset's ``note_chunk_tokens``.
   4. Fast GPU-accelerated on-the-fly causal study re-equater (``MMAIv23EpisodeStore``) that
      samples within-cancer (65%) or pan-cancer (35%) cohorts, computes strictly context-only
      chunked spherical k-means MaxSim (``< 50 MB`` VRAM), and re-equates diverse causal DGPs
@@ -69,9 +73,12 @@ from .events import (
     note_sentences_balanced,
 )
 from .model import _BIDIRECTIONAL_MODELS, _fit_lexical_basis
+from .note_chunks import encode_mask_anchors_lossless, encode_pooled_lossless, make_note_chunker
 from .note_numbers import (
     CLINICAL_NUMERIC_FACTOR_NAMES,
     NoteNumericStreamData,
+    chunk_cohort_notes,
+    chunk_number_mentions,
     days_to_event_times,
     encode_masked_number_templates,
     extract_sentence_number_mentions,
@@ -1617,6 +1624,7 @@ def prepare_v23_cache(
     max_patients_per_split: int | None = None,
     device: str = "cuda",
     num_io_threads: int = 16,
+    note_chunk_tokens: int = 0,
 ) -> dict[str, Any]:
     """Build memory-mapped frozen TinyOncBERT + numeric/note/lexical + factor cache for MMAI v23.
 
@@ -1626,6 +1634,11 @@ def prepare_v23_cache(
     preserving ``validation`` and ``test`` splits cleanly for zero-shot evaluation.
     """
     t0 = time.monotonic()
+    note_chunk_tokens = int(note_chunk_tokens)
+    if note_chunk_tokens < 0 or note_chunk_tokens > int(sent_max_length):
+        raise ValueError(f"note_chunk_tokens must be in [0, sent_max_length={sent_max_length}]")
+    if note_chunk_tokens and not include_v8_numeric:
+        raise ValueError("note_chunk_tokens needs the v8 numeric cache (drop --no-v8-numeric)")
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     dev = torch.device(device)
@@ -1697,6 +1710,8 @@ def prepare_v23_cache(
         p.requires_grad_(False)
     hidden_size = int(backbone.config.hidden_size)
     mask_token = str(getattr(tokenizer, "mask_token", None) or "[MASK]")
+    chunker = make_note_chunker(tokenizer, note_chunk_tokens) if note_chunk_tokens else None
+    parse_mentions = chunk_number_mentions if chunker is not None else extract_sentence_number_mentions
 
     writers = {
         sp: _SplitWriter(out_dir / sp, hidden_size, include_v8_numeric=include_v8_numeric)
@@ -1737,9 +1752,16 @@ def prepare_v23_cache(
         per_pat_raw_nums: list[list[tuple[int, int, float, float, int]]] = []
         clause_parse_cache: dict[str, tuple[str, tuple[float, ...]]] = {}
 
-        for sp, pid, pat_notes in ready_batch:
+        for _, _, pat_notes in ready_batch:
             # Sort chronologically by (date, event_number)
             pat_notes.sort(key=lambda x: (x.get("date") or "", int(x.get("event_number") or 0)))
+        batch_units = (
+            chunk_cohort_notes([{"notes": pat_notes} for _, _, pat_notes in ready_batch], chunker)
+            if chunker is not None
+            else [None] * len(ready_batch)
+        )
+
+        for (sp, pid, pat_notes), units in zip(ready_batch, batch_units):
             if include_v8_numeric:
                 clauses_meta, note_days = note_clauses_with_notes(
                     pat_notes,
@@ -1747,6 +1769,7 @@ def prepare_v23_cache(
                     min_chars=min_sentence_chars,
                     numeric_min_chars=5,
                     balanced=True,
+                    note_units=units,
                 )
                 sents = [c for c, _, _ in clauses_meta]
                 s_nidxs = [ni for _, ni, _ in clauses_meta]
@@ -1804,7 +1827,7 @@ def prepare_v23_cache(
                 for cl, n_idx, n_pos in clauses_meta:
                     parsed = clause_parse_cache.get(cl)
                     if parsed is None:
-                        parsed = extract_sentence_number_mentions(cl, mask_token=mask_token)
+                        parsed = parse_mentions(cl, mask_token=mask_token)
                         clause_parse_cache[cl] = parsed
                     masked, vals = parsed
                     if not vals:
@@ -1836,19 +1859,30 @@ def prepare_v23_cache(
                 uniq_list.append(s)
             remap[idx] = uid
 
-        uniq_embs = _encode_sentence_list(
-            uniq_list,
-            backbone,
-            tokenizer,
-            dev,
-            batch_size=sent_batch_size,
-            max_length=sent_max_length,
-        )
+        if chunker is not None:
+            uniq_embs = (
+                encode_pooled_lossless(
+                    uniq_list, backbone, tokenizer, dev, max_length=sent_max_length, batch_size=sent_batch_size
+                )
+                .to(torch.float16)
+                .cpu()
+                .numpy()
+            )
+        else:
+            uniq_embs = _encode_sentence_list(
+                uniq_list,
+                backbone,
+                tokenizer,
+                dev,
+                batch_size=sent_batch_size,
+                max_length=sent_max_length,
+            )
 
         anchor_embs_fp16 = None
         slot_indices: list[list[int]] = []
         if include_v8_numeric and uniq_tpls:
-            anchor_embs_t, slot_indices = encode_masked_number_templates(
+            encode_templates = encode_mask_anchors_lossless if chunker is not None else encode_masked_number_templates
+            anchor_embs_t, slot_indices = encode_templates(
                 uniq_tpls,
                 tpl_counts,
                 backbone,
@@ -2003,6 +2037,8 @@ def prepare_v23_cache(
         "disjoint_train_only": not include_seen_train,
         "max_sentences_per_patient": max_sentences_per_patient,
         "min_sentence_chars": min_sentence_chars,
+        "note_chunk_tokens": note_chunk_tokens,
+        "sent_max_length": int(sent_max_length),
         "timeline_meta_dim": TIMELINE_META_DIM,
         "cancer_groups": list(CANCER_GROUPS),
         "vocab": vocab,
@@ -2297,6 +2333,18 @@ def project_cached_sent_km(
 UNMEASURED_CONF_SIGNS = ("same", "independent")
 
 
+def check_v23_cache_note_units(store: MMAIv23EpisodeStore, note_chunk_tokens: int) -> None:
+    """Refuse a cache whose text units differ from the model's feature preset."""
+    if store.note_chunk_tokens != int(note_chunk_tokens):
+        built = f"note_chunk_tokens={store.note_chunk_tokens}" if store.note_chunk_tokens else "clause units"
+        raise ValueError(
+            f"the mmai_v23 cache {store.cache_dir} was built with {built}, but the feature preset "
+            f"uses note_chunk_tokens={int(note_chunk_tokens)}; build a cache for it with `python -m "
+            f"oci.longitudinal.mmai_v23 prepare --note-chunk-tokens {int(note_chunk_tokens)} "
+            f"--output-dir NEW_DIR` (scripts/prepare_mmai_v23_cache_h200.sh: NOTE_CHUNK_TOKENS)"
+        )
+
+
 def _add_unmeasured_confounder(t_signal, y_base, rng, prior, n_tot, *, sign_mode="same", sign_seed=0):
     """Add Stream A's optional unmeasured confounder (at most 20% of episodes).
 
@@ -2344,6 +2392,8 @@ class MMAIv23EpisodeStore:
         self.factor_names: list[str] = list(self.manifest["vocab"]["factor_names"])
         self.factor_is_binary = np.asarray(self.manifest["vocab"]["factor_is_binary"], dtype=bool)
         self.num_patients = len(self.patient_ids)
+        #: Token budget of the cached text units (0: legacy clauses; see ``note_chunks``).
+        self.note_chunk_tokens = int(self.manifest.get("note_chunk_tokens") or 0)
 
         # Optional v8 (CACHE_FORMAT_VERSION >= 2) numeric, note-stream, and lexical sidecars
         self.has_num_cache = (
@@ -3323,6 +3373,13 @@ def _build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--min-sentence-chars", default=12, type=int)
     pr.add_argument("--sent-batch-size", default=1024, type=int)
     pr.add_argument("--sent-max-length", default=96, type=int)
+    pr.add_argument(
+        "--note-chunk-tokens",
+        default=0,
+        type=int,
+        help="Text units as clause-aware chunks of at most this many tokens, encoded without "
+        "truncation (0: legacy clauses)",
+    )
     pr.add_argument("--flush-patients", default=256, type=int)
     pr.add_argument("--max-patients-per-split", default=None, type=int)
     pr.add_argument("--num-io-threads", default=16, type=int)
@@ -3400,6 +3457,7 @@ def main(argv: list[str] | None = None) -> None:
             max_patients_per_split=args.max_patients_per_split,
             device=args.device,
             num_io_threads=args.num_io_threads,
+            note_chunk_tokens=args.note_chunk_tokens,
         )
         print(json.dumps({"splits": manifest["splits"], "elapsed_s": manifest["elapsed_s"]}, indent=2))
     elif args.cmd == "rebuild-factors":

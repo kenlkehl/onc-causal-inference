@@ -25,7 +25,11 @@ checkpoint of ``SparseTabularCausalPFN_programs_round01``
 (``artifacts/prior_rounds/round_01/``), with tabular replay drawn from the frozen round-1
 prior library (``benchmarks/prior_rounds/library/round_01.json``) and half of the Stream-B
 episodes taking their treatment and outcome from library programs bound to the episode's
-stream-identifiable features (``stream_b_library_prob=0.5``). Each later round adds a
+stream-identifiable features (``stream_b_library_prob=0.5``). Its notes are read as
+lossless 64-token clause-aware chunks (feature preset
+``multimodal_presence_chunks64_2026-12-10``, ``note_chunks``), so its Stream-A episodes
+come from a cache built with ``--note-chunk-tokens 64``
+(``artifacts/mmai_v23_multimodal_cache_chunks64``). Each later round adds a
 ``MultimodalTabularPFN_programs_roundNN`` preset the same way (its tabular run directory,
 its library, and, for a warm-started round, nothing else: ``--init-from`` is a launch
 flag, not a preset setting); ``scripts/train_programs_round.sh`` uses it when present.
@@ -176,6 +180,8 @@ PRESETS["MultimodalTabularPFN_programs_round01"] = {
         "tabular_init_checkpoint": "final",
         "prior_library": "benchmarks/prior_rounds/library/round_01.json",
         "stream_b_library_prob": 0.5,
+        "feature_preset": "multimodal_presence_chunks64_2026-12-10",
+        "v23_cache_dir": "artifacts/mmai_v23_multimodal_cache_chunks64",
     },
 }
 

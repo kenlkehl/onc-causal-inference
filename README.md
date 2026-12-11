@@ -652,7 +652,10 @@ few columns (`small_p_fixes`). Each prior round freezes a library, trains both
 models on it (`scripts/train_programs_round.sh`; later rounds warm-start), and
 scores them on mechanisms that an isolated challenger wrote after the freeze
 without seeing the library: a visible val split, and a sealed test split
-unsealed once per round. A program counts as novel when its description length
+unsealed once per round. The rounds read clinical notes as clause-aware 64-token
+chunks encoded without truncation (`multimodal_presence_chunks64_2026-12-10`), so
+no part of a note's text is cut, and Stage 3 needs an `mmai_v23` cache built
+with `NOTE_CHUNK_TOKENS=64`. A program counts as novel when its description length
 under the frozen grammar is high or the grammar cannot express it; unusual
 parameter values alone do not count. A reserve written once by another isolated
 author is scored every round and stays sealed until the user unseals it; per-round
