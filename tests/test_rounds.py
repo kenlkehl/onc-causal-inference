@@ -21,7 +21,7 @@ import causal_programs as cp
 from oci.evaluation import sealed
 from oci.evaluation.heldout_data import PROGRAM_DRAW_PATTERN, is_program_draw
 from oci.rounds import cli, evaluation, heldout, methods, prereg, state
-from oci.rounds.config import RoundsEnv, RoundsError, load_program
+from oci.rounds.config import KINDS, RoundsEnv, RoundsError, load_program
 
 REPO = Path(__file__).resolve().parents[1]
 _FLOATS = sealed._FLOAT_TEXT
@@ -358,6 +358,11 @@ def test_library_freeze_needs_a_clean_committed_tree_and_logs_hashes(rounds, cap
         _submit(rounds.env, 1, tabular_spec(2), tmp=rounds.tmp, name="changed")
 
 
+def test_kind_record_is_the_cli_name_of_table_programs():
+    assert cli.KIND_ALIASES["record"] == "table" == cli.KIND_ALIASES["table"]
+    assert set(cli.KIND_ALIASES.values()) == set(KINDS)
+
+
 def cp_sha(path: Path) -> str:
     import hashlib
 
@@ -370,6 +375,7 @@ def test_cli_status_and_remaining_print_counts_and_hashes_only(rounds, capsys):
     assert cli.main(["heldout", "remaining", "--round", "1"], env=rounds.env) == 0
     out = capsys.readouterr().out
     assert "round_01" in out and "reserve" in out and "tabular_submissions=8" in out
+    assert "record_submissions=" in out and "record_submitted=" in out and "table_" not in out
     assert not _FLOATS.search(out)
     assert cli.main(["unseal", "--reserve"], env=rounds.env) == 2
     assert "confirm-reserve-unseal" in capsys.readouterr().err

@@ -4,7 +4,7 @@ Commands (protocol: ``docs/design_notes/prior_rounds_protocol.md``)::
 
     status
     library check --round N            library freeze --round N
-    heldout submit --round N --kind tabular|table --tag TAG FILE [--plugins DIR]
+    heldout submit --round N --kind tabular|record --tag TAG FILE [--plugins DIR]
     heldout remaining --round N        heldout close --round N [--allow-short]
     heldout reset --round N --confirm-reset
     generate --round N --split val|test [--part all|tabular|heldout]
@@ -47,7 +47,8 @@ from oci.rounds.config import (
     sha256_bytes,
 )
 
-KIND_ALIASES = {"tabular": "tabular", "table": "table", "multimodal": "table"}
+#: ``--kind`` values: ``record`` (stored as ``table``; also ``table`` and ``multimodal``).
+KIND_ALIASES = {"tabular": "tabular", "record": "table", "table": "table", "multimodal": "table"}
 
 
 # ---------------------------------------------------------------------------
@@ -84,7 +85,7 @@ def status(env: RoundsEnv, log: SealedLog) -> None:
         log.emit(
             round_label(n),
             library=frozen[-1]["library_sha256"][:16] if frozen else "-",
-            tabular_submitted=tab, tabular_accepted=tab_ok, table_submitted=tbl, table_accepted=tbl_ok,
+            tabular_submitted=tab, tabular_accepted=tab_ok, record_submitted=tbl, record_accepted=tbl_ok,
             closed=has("heldout_closed", n), generated=",".join(generated) or "-",
             resets=resets("heldout_reset", n),
             registered=has("checkpoints_registered", n), val_scored=has("val_scored", n),
@@ -98,7 +99,7 @@ def status(env: RoundsEnv, log: SealedLog) -> None:
     tbl, tbl_ok = submitted("reserve_submitted", RESERVE, "table")
     log.emit(
         "reserve",
-        tabular_submitted=tab, tabular_accepted=tab_ok, table_submitted=tbl, table_accepted=tbl_ok,
+        tabular_submitted=tab, tabular_accepted=tab_ok, record_submitted=tbl, record_accepted=tbl_ok,
         closed=has("reserve_closed", RESERVE), generated=has("reserve_generated", RESERVE),
         resets=resets("reserve_reset", RESERVE),
         sealed_runs=sum(1 for e in entries if e.get("event") == "reserve_sealed"),
@@ -293,7 +294,8 @@ def build_parser() -> argparse.ArgumentParser:
             rgen = gsub.add_parser("generate")
             rgen.add_argument("--part", default="all", choices=("all", *heldout.PARTS))
         submit.add_argument("--kind", required=True, choices=sorted(KIND_ALIASES),
-                            help="tabular, or table (alias multimodal): a heldout_bench world-table program")
+                            help=("tabular (simulates its own patients), or record (stored as table; also table, "
+                                  "multimodal): assigns treatment and outcome to rendered heldout_bench records"))
         submit.add_argument("--tag", required=True)
         submit.add_argument("--plugins", default=None, help="directory of causal_programs operator plugins")
         submit.add_argument("file", help="causal_program_v1 spec (deleted when accepted)")

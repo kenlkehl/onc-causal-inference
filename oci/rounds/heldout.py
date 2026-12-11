@@ -44,6 +44,7 @@ from typing import Any
 from oci.evaluation.sealed import SealedLog
 from oci.rounds import state
 from oci.rounds.config import (
+    KIND_LABELS,
     KINDS,
     RESERVE,
     RESERVE_PREFIX,
@@ -388,8 +389,9 @@ def print_remaining(env: RoundsEnv, round_number: int | None, log: SealedLog) ->
     program, _ = load_program(env.program_path)
     left = remaining(env, round_number, program)
     slots = open_slots(env, round_number, program)
-    log.emit("remaining", scope=str(state.scope_key(round_number)), **{f"{k}_submissions": v for k, v in left.items()},
-             **{f"{k}_slots": v for k, v in slots.items()})
+    log.emit("remaining", scope=str(state.scope_key(round_number)),
+             **{f"{KIND_LABELS.get(k, k)}_submissions": v for k, v in left.items()},
+             **{f"{KIND_LABELS.get(k, k)}_slots": v for k, v in slots.items()})
     return left
 
 
@@ -430,7 +432,7 @@ def close(env: RoundsEnv, round_number: int | None, log: SealedLog, *, allow_sho
              or small < int(targets["tabular_small_p_min"]))
     if short and not allow_short:
         raise RoundsError(f"the pool is below its targets (tabular={counts['tabular']} small_p={small} "
-                          f"table={counts['table']}); close with --allow-short to proceed")
+                          f"record={counts['table']}); close with --allow-short to proceed")
     if not pool:
         raise RoundsError("the pool is empty")
     secret = state.entropy(env)

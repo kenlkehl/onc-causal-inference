@@ -652,7 +652,9 @@ few columns (`small_p_fixes`). Each prior round freezes a library, trains both
 models on it (`scripts/train_programs_round.sh`; later rounds warm-start), and
 scores them on mechanisms that an isolated challenger wrote after the freeze
 without seeing the library: a visible val split, and a sealed test split
-unsealed once per round. The rounds read clinical notes as clause-aware 64-token
+unsealed once per round. The mechanisms are tabular programs, which simulate
+their own patients as numeric tables, and record programs, which assign a
+treatment and an outcome to rendered held-out patient records. The rounds read clinical notes as clause-aware 64-token
 chunks encoded without truncation (`multimodal_presence_chunks64_2026-12-10`), so
 no part of a note's text is cut, and Stage 3 needs an `mmai_v23` cache built
 with `NOTE_CHUNK_TOKENS=64`. A program counts as novel when its description length

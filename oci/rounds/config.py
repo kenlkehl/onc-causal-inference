@@ -25,6 +25,10 @@ PROGRAM_SCHEMA = "oci_prior_rounds_program_v1"
 LIBRARY_SCHEMA = "prior_library_v1"
 SPEC_SCHEMA = "causal_program_v1"
 KINDS = ("tabular", "table")
+#: Names the CLI prints for the stored kinds: a ``table`` program assigns treatment and
+#: outcome to rendered heldout_bench patient records, so it is a *record* program (the
+#: stored value stays ``table``, which every program's SHA-256 covers).
+KIND_LABELS = {"tabular": "tabular", "table": "record"}
 SPLITS = ("val", "test")
 #: The reserve is a split of its own, shared by every round.
 RESERVE = "reserve"

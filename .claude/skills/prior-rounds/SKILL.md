@@ -87,7 +87,8 @@ role. These barriers do not depend on hooks: DFCI's managed settings allow only 
 
 ## One-time: the held-out corpora
 
-Table programs are drawn on the rendered `heldout_2026-12-09` corpora: round val on
+Record programs (stored as `kind: "table"`) assign treatment and outcome to the rendered
+`heldout_2026-12-09` patient records: round val on
 `validation`, round test on `test_iid`, the reserve on `test_shift`. Rendering is LLM spend
 (rule 5) and can run while round 1 trains. The commands are in `docs/pfn_evaluation.md`,
 "Generating held-out cohorts"; ask the user for the gateway endpoint name if you do not have it,
@@ -113,7 +114,7 @@ frozen round-1 grammar) and before the first `seal-run --split reserve`.
 
 1. `PY -m oci.rounds barrier run --role reserve-author` (in the background).
 2. Relay its report (counts, hashes, tags) to the user. `PY -m oci.rounds reserve remaining`.
-3. `PY -m oci.rounds reserve close`, then `PY -m oci.rounds reserve generate`. Table-kind
+3. `PY -m oci.rounds reserve close`, then `PY -m oci.rounds reserve generate`. Record
    reserve programs need the rendered `test_shift` corpora of `heldout_2026-12-09`; if they are
    not rendered, run `reserve generate --part tabular` now and `--part heldout` after rendering
    (LLM gate).
@@ -157,7 +158,7 @@ Below, `NN` is the two-digit round (`01`), and `N` the integer.
    `PY -m oci.rounds heldout remaining --round N`, `PY -m oci.rounds heldout close --round N`,
    and `PY -m oci.rounds barrier clean --role heldout-challenger --round N`.
 5. **Generate.** `PY -m oci.rounds generate --round N --split val` and `... --split test`.
-   Table-kind draws reuse the rendered `validation` and `test_iid` corpora (no LLM cost once
+   Record-program draws reuse the rendered `validation` and `test_iid` corpora (no LLM cost once
    they are rendered); before rendering, run `--part tabular` and later `--part heldout`. Round
    N's heldout test draws are generated only after round N−1's sealed runs exist (adding draws
    rewrites the arm manifests an earlier pre-registration pinned).

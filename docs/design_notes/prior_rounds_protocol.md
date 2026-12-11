@@ -78,18 +78,20 @@ unsealed, and folded (counts and short hashes).
 
 ## Submission
 
-A spec is a `causal_program_v1` program (`python -m causal_programs`) of kind `tabular` (a
-whole study at its own P) or `table` (a mechanism over the documented columns of a
-heldout_bench world table; `multimodal` is accepted as an alias on the command line). Each
+A spec is a `causal_program_v1` program (`python -m causal_programs`): a tabular program
+(`kind: "tabular"`, a whole study at its own P) or a record program (stored as
+`kind: "table"`: a treatment and outcome mechanism over the documented columns of the
+rendered heldout_bench patient records; `--kind record`, with `table` and `multimodal` as
+aliases, on the command line). Each
 submission:
 
-1. must validate, carry a tag from `tag_vocabulary`, and, for a table program, require only
+1. must validate, carry a tag from `tag_vocabulary`, and, for a record program, require only
    documented columns: the union of every generator's `columns` and every context's
    `context_columns` in `python -m heldout_bench.cli schema --json`;
 2. needs an open slot: at most `targets.tabular` tabular specs, of which at least
-   `targets.tabular_small_p_min` have `P <= targets.small_p_max`, and `targets.table` table
+   `targets.tabular_small_p_min` have `P <= targets.small_p_max`, and `targets.table` record
    specs (P counts output columns: a categorical column with k levels gives k − 1, latent
-   columns none; for a table program, the columns its expressions read). A submission with no
+   columns none; for a record program, the columns its expressions read). A submission with no
    open slot is refused and not counted;
 3. counts against the cap of `submission_cap_multiplier` times the kind's target;
 4. is rejected as a `duplicate` when its canonical hash equals a named program of the frozen
@@ -99,7 +101,7 @@ submission:
      accepted when it is out of the grammar's support (`novelty.accept_out_of_support.tabular`)
      or its bits reach the `novelty.dl_quantile` percentile of programs sampled from the
      grammar;
-   * a table spec by its mechanism description length
+   * a record spec by its mechanism description length
      (`causal_programs.mechanism_description_length`: link, effect regime, expressions, and
      parameters, with leaves choosing among the program's `requires` entries and a level read
      costing the column's documented level count), computed after `requires` is cut to the
@@ -165,7 +167,7 @@ oracles (`true_ite`, `true_y0`, `true_y1`, `true_propensity`) are visible for va
 tag, DL bucket, P, P bucket, spec hash, and draw; never the spec) and sealed for test and
 the reserve. The bootstrap cluster of a tabular cohort is its spec.
 
-**heldout_bench program draws.** Table specs (with `meta.tag` set to the submitted tag,
+**heldout_bench program draws.** Record specs (with `meta.tag` set to the submitted tag,
 which is outside the canonical form) are staged under the sealed root and passed to
 `python -m heldout_bench.cli add-draws --arm ARM --prefix PREFIX --draws-per-spec K` (by
 subprocess; `oci` never imports heldout_bench) on the split's arm: `validation` for val,
@@ -294,13 +296,13 @@ draws. The single run's deviation log records this.
   to keep all 29; the pool was closed with them (11 val and 18 test tabular specs).
 - Round 1 and the reserve, novelty gate: both pools were first authored under a gate that
   treated any parameter value off a grammar grid as out of support (so such tabular programs
-  were accepted without a description length), refused out-of-support table programs, and
-  coded a table program's level read as one of 64 levels. Before any spec was scored, the gate
+  were accepted without a description length), refused out-of-support record programs, and
+  coded a record program's level read as one of 64 levels. Before any spec was scored, the gate
   was changed: values within a grid's range score at the nearest grid value,
   `novelty.accept_out_of_support.table` is true, and level reads cost the documented level
   count. The frozen thresholds were recomputed under the new code and matched the ledger's
-  novelty hashes. Both pools (round 1: 29 tabular and 12 table specs; the reserve: 24 tabular
-  and 12 table specs) were then reset with `heldout reset --round 1` and `reserve reset` and
+  novelty hashes. Both pools (round 1: 29 tabular and 12 record specs; the reserve: 24 tabular
+  and 12 record specs) were then reset with `heldout reset --round 1` and `reserve reset` and
   authored again by fresh challenger and reserve-author sessions; only their tabular parts had
   been generated. The same change fixed the reserve author's prompt, which named the targets
   key `reserve` instead of `reserve_targets`.

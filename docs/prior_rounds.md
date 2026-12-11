@@ -27,9 +27,15 @@ protocol, endpoints, and pre-registration format are in
 and importing neither) describes a causal data-generating program as JSON (`causal_program_v1`):
 covariates (or the columns of an external table), roles, typed expression trees for treatment,
 outcome, and effect, a link, and calibrated targets (treatment rate, control risk, effect regime).
-Programs are either `tabular` (they generate their own covariates; used for the tabular model,
-down to one column) or `table` (they read documented columns of the held-out benchmark's
-synthetic patients; used for both models on rendered clinical records). The grammar
+The rounds use two kinds of program. **Tabular programs** (`kind: "tabular"`) simulate their
+own patients: covariates, treatment, and outcome, down to one column; their **tabular cohorts**
+are numeric tables without text, scored with the tabular model on raw columns. **Record
+programs** (stored as `kind: "table"`, the language's kind for a program over an external
+table) simulate no patients: they assign a treatment and an outcome to the held-out benchmark's
+rendered patient records from the records' documented columns; their **record cohorts** carry
+the full records (notes and streams) and are scored with both models and the explicit-feature
+baselines. On the command line, `--kind record` (or `table`) submits one, and record cohorts
+are the `heldout` part of `generate` and the `heldout` source of a methods file. The grammar
 (`causal_grammar_v1`) gives every program an exact description length (DL) in bits, which the
 rounds use as their novelty measure.
 
@@ -79,12 +85,12 @@ when round 2 is set up.
 
 **Novelty.** A submitted program is scored under the frozen library's grammar: its full DL for
 tabular programs, the DL of its mechanism (expressions, link, regime, targets, parameters; leaves
-over its required columns) for table programs. It is accepted when that DL reaches the
+over its required columns) for record programs. It is accepted when that DL reaches the
 `novelty.dl_quantile` percentile (95) of DLs of programs sampled from the grammar, or when the
 grammar cannot express it (an operator, production, or structure it does not generate, or a value
 outside a parameter grid's range; `novelty.accept_out_of_support`, true for both kinds). A value
 off a grid but within its range is scored at the nearest grid value, so unusual parameter values
-alone do not make a program novel. A table program's level read costs the column's documented
+alone do not make a program novel. A record program's level read costs the column's documented
 level count. Duplicates of named, burned, round, or reserve programs are rejected. An accepted program is moved into the sealed root at once; after
 the round closes, a keyed hash splits the accepted programs into val (40%) and test (60%).
 
@@ -161,7 +167,7 @@ operating system rather than by hooks or instructions:
   `python -m heldout_bench.cli freeze` (commit `heldout_bench/FREEZE.json`), then `test_iid` and
   `test_shift`. Test arms are generated only against a matching freeze record, and every sealed
   run checks that each scored arm's manifest carries it, so the freeze is not rerun once a test
-  arm exists. Table programs reuse the rendered corpora at no further LLM cost.
+  arm exists. Record programs reuse the rendered corpora at no further LLM cost.
 - Stage 3 needs the format-3 `mmai_v23` cache built from 64-token note chunks, since the
   rounds' Stage 3 and explicit-feature methods use the `multimodal_presence_chunks64_2026-12-10`
   preset ([note units](longitudinal_model.md)): `NOTE_CHUNK_TOKENS=64
