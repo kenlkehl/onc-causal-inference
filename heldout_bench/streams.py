@@ -2,8 +2,9 @@
 
 Both rendered generators share one simulation. Static traits come from
 ``world.sample_traits``. Over days -365 to 0 a daily latent state evolves:
-Gompertz tumor burden with an optional change point (and an LDH step at it),
-creatinine drift with acute kidney injury episodes, marrow (hemoglobin,
+Gompertz tumor burden with an optional change point, LDH as a healthy baseline
+plus a tumor-driven excess that grows with burden and steps up at the change
+point (so earlier values never fall below the baseline), creatinine drift with acute kidney injury episodes, marrow (hemoglobin,
 platelets, neutrophils), cachexia (weight, albumin), performance status, and
 Ornstein-Uhlenbeck inflammation.
 
@@ -14,24 +15,29 @@ one note (``NoteEvent``):
   burden (+), SES/access barriers (-), fragmented outside care (-), and MCAR
   scheduling variation, with occasional short monitoring bursts. Visits before
   the first oncology visit (the consultation) are primary care visits; later
-  visits are oncology clinic visits. About one in six visits other than the
-  consultation and the final visit is a lab-and-nurse visit with labs and vital
-  signs but no provider note.
-* Emergency visits follow a self-exciting process, each with a presenting
-  complaint chosen from that day's values. Some lead to an admission (3-7 days)
-  with daily inpatient ``CBC_DIFF``, ``BMP``, and vital signs; an admission
+  visits are oncology clinic visits. Primary care orders a blood count or a
+  metabolic panel now and then and never an LDH. About one in six visits other
+  than the consultation and the final visit is a lab-and-nurse visit with labs
+  and vital signs but no provider note.
+* Emergency visits follow a self-exciting process. Each presenting complaint is
+  drawn from that day's latent state and labs (acute kidney injury only with a
+  creatinine at least 1.5 times the patient's baseline, neutropenia only with an
+  absolute neutrophil count below 1.0), and that day's vital signs follow the
+  complaint (fever: a temperature of at least 38.1 C; shortness of breath: a
+  faster respiratory rate and a lower oxygen saturation; and so on). Some lead
+  to an admission (3-7 days) with daily inpatient ``CBC_DIFF``, ``BMP``, and
+  vital signs whose complaint-driven changes resolve over the stay; an admission
   writes the emergency note and an admission history and physical on its first
   day, an inpatient progress note on each later hospital day, and a discharge
   summary on the discharge day. Admissions never span the consultation or the
   final visit, and outpatient and emergency visits never fall inside a stay.
-* Telephone and portal contacts follow a Poisson process that is sparse before
-  the cancer diagnosis and denser after it (and near index), coupled to frailty
-  and burden (+), SES barriers (-), and MCAR variation.
 * A nursing intake note accompanies the consultation in 60% of records, and a
   social-work assessment (more likely with more SES barriers) one later
   oncology visit.
 * The pathology and imaging reports that establish the diagnosis precede the
   consultation; notes dated before the diagnosis do not mention the cancer.
+* There are no telephone or portal notes: a real record's would be filtered out
+  before a model reads it.
 
 Notes on lab days state that day's core lab results, oncology clinic notes
 state that day's ECOG performance status, and the final oncology note states
@@ -86,37 +92,40 @@ COMPONENT_CLIPS = {"albumin": (1.8, 5.2), "hemoglobin": (6.5, 17.5), "creatinine
 CORE_COMPONENTS = {spec.component: lab for lab, spec in LABS.items()}
 COMORBIDITY_ICD = {"diabetes": "E11.9", "heart_failure": "I50.9", "copd": "J44.9", "ckd": "N18.30",
                    "prior_mi": "I25.2", "hearing_loss": "H91.93"}
-#: Emergency presenting complaints (ICD-10-CM code, text), chosen from that day's values.
+#: Emergency presenting complaints (ICD-10-CM code, text), drawn from that day's latent state and labs.
 ED_REASONS = (("R50.9", "fever"), ("R06.02", "shortness of breath"), ("R10.9", "abdominal pain"),
               ("R05.9", "cough"), ("N17.9", "acute kidney injury"), ("R53.83", "fatigue"),
               ("D70.9", "neutropenia"), ("R11.2", "nausea and vomiting"))
 PRIMARY_CARE_REASONS = ("routine follow-up visit", "annual wellness examination", "visit for a sinus infection",
                         "visit for low back pain", "visit for a cough", "visit for fatigue",
                         "visit for a skin rash", "visit for knee pain")
-#: Telephone and portal contacts (never symptoms, results, or anything a note may not mention).
-TELEPHONE_REASONS = ("question about the time of an upcoming appointment", "request to reschedule a clinic visit",
-                     "question about where to go for a blood draw", "question about parking and directions to "
-                     "the clinic", "request for a copy of recent visit notes", "question about a seasonal "
-                     "influenza vaccine", "question about a mild cold with a runny nose", "follow-up call after a "
-                     "recent visit; the patient says they are doing about the same", "question about how to use "
-                     "the patient portal", "request to update a phone number and mailing address")
-TELEPHONE_PRE_REASONS = ("request to schedule a routine visit", "question about a seasonal influenza vaccine",
-                         "question about a mild cold with a runny nose", "request to reschedule an appointment",
-                         "question about a referral for a routine eye examination",
-                         "question about how to use the patient portal")
 #: Probability that a visit other than the consultation and the final visit is a lab-and-nurse visit.
 LAB_ONLY_PROB = 0.17
 NURSING_INTAKE_PROB = 0.6
-#: Telephone and portal contacts per 30 days before and after the diagnosis (before the patient multiplier).
-TELEPHONE_RATE_PRE = 0.25
-TELEPHONE_RATE_POST = 2.0
+#: Primary care visits: probability of a blood count, of a metabolic panel, and (without one) of a basic panel.
+PRIMARY_CARE_LAB_PROBS = (0.45, 0.35, 0.30)
+#: Healthy LDH baseline (U/L): log-normal median and log standard deviation.
+LDH_HEALTHY_MEDIAN, LDH_HEALTHY_SD = 165.0, 0.12
+#: Vital-sign changes on the day of an emergency presentation, by complaint: temperature floor range (C, or
+#: None), then additions to temperature (C), pulse, respiratory rate, oxygen saturation (%), and systolic
+#: pressure. Over an admission they decay by exp(-(hospital day - 1) / VITALS_RESOLUTION_DAYS).
+COMPLAINT_VITALS = {
+    "fever": ((38.1, 39.4), 0.0, 14, 2, -1, -6),
+    "shortness of breath": (None, 0.0, 12, 7, -6, 0),
+    "cough": (None, 0.3, 6, 3, -2, 0),
+    "abdominal pain": (None, 0.0, 10, 1, 0, 4),
+    "acute kidney injury": (None, 0.0, 8, 0, 0, -12),
+    "fatigue": (None, 0.0, 6, 0, 0, -4),
+    "neutropenia": (None, 0.3, 8, 0, 0, 0),
+    "nausea and vomiting": (None, 0.0, 12, 1, 0, -10),
+}
+VITALS_RESOLUTION_DAYS = 1.5
 #: Note types that state the day's core labs when labs were drawn, and the oncology clinic note types.
 LAB_NOTE_TYPES = ("primary_care", "consult", "progress", "ed", "admission", "inpatient_progress", "discharge")
 ONCOLOGY_NOTE_TYPES = ("consult", "progress")
 #: Order of notes written on the same day.
 SAME_DAY_ORDER = {"pathology": 0, "imaging": 1, "ed": 2, "admission": 3, "primary_care": 4, "consult": 4,
-                  "progress": 4, "inpatient_progress": 4, "nursing": 5, "social_work": 6, "telephone": 7,
-                  "discharge": 8}
+                  "progress": 4, "inpatient_progress": 4, "nursing": 5, "social_work": 6, "discharge": 7}
 LONGITUDINAL_FEATURES = ("crcl_slope_180", "ed_visits_90", "pro_fatigue", "weight_change_180",
                          "ldh_jump_60", "platelet_nadir_180", "anc_cv_180", "days_since_discharge")
 PRESENCE_FEATURES = (
@@ -269,9 +278,14 @@ def _latent_paths(table: pd.DataFrame, context: ContextSpec, rng: np.random.Gene
     platelets = table["platelets"].to_numpy()[:, None] * np.exp(-0.5 * rel_burden + _ou(rng, n, 1 / 15, 0.15))
     anc = table["anc"].to_numpy()[:, None] * np.exp(0.25 * (inflammation - inflammation[:, -1:])
                                                     + _ou(rng, n, 1 / 7, 0.2))
-    jump = np.where(change, rng.uniform(0.4, 0.9, n), 0.0)
-    ldh = table["ldh"].to_numpy()[:, None] * np.exp(1.0 * rel_burden + jump[:, None] * (after - 1.0)
-                                                    + _ou(rng, n, 1 / 10, 0.10))
+    # LDH: a healthy baseline plus a tumor-driven excess that ends at the documented value, grows with
+    # burden, and steps up at a growth change, so earlier values never fall below the baseline.
+    ldh_index = table["ldh"].to_numpy()
+    healthy = np.minimum(ldh_index, np.exp(rng.normal(np.log(LDH_HEALTHY_MEDIAN), LDH_HEALTHY_SD, n)))
+    jump = np.where(change, rng.uniform(0.8, 1.8, n), 0.0)
+    share = np.exp(2.5 * rel_burden + jump[:, None] * (after - 1.0))
+    ldh = ((healthy[:, None] + (ldh_index - healthy)[:, None] * share)
+           * np.exp(_ou(rng, n, 1 / 10, 0.06)))
     bilirubin = table["bilirubin"].to_numpy()[:, None] * np.exp(_ou(rng, n, 1 / 20, 0.15))
     alt = table["alt"].to_numpy()[:, None] * np.exp(_ou(rng, n, 1 / 20, 0.2))
     ecog = (0.7 + 0.75 * F + 0.35 * B)[:, None] + 1.2 * rel_burden + _ou(rng, n, 1 / 30, 0.3)
@@ -391,19 +405,34 @@ def _lab_event(day: int, panel: str, components: tuple[str, ...], values: dict[s
     return {"day_from_index": int(day), "panel": panel, "results": results}
 
 
-def _vitals(p: _Patient, day: int, rng: np.random.Generator, setting: str) -> dict[str, Any]:
+def _vitals(p: _Patient, day: int, rng: np.random.Generator, setting: str, complaint: str | None = None,
+            hospital_day: int = 1) -> dict[str, Any]:
+    """One day's vital signs; acute visits carry their complaint's changes (``COMPLAINT_VITALS``)."""
+
     z = rng.normal(0.0, 1.0, 7)
     infl = p.value("inflammation", day)
     acute = setting in ("emergency", "inpatient")
+    temp = 36.8 + 0.15 * infl + 0.2 * float(z[1])
+    pulse = 78 + 4 * infl + (6 if acute else 0) + 9 * z[4]
+    resp, spo2 = 16 + 2 * z[5], 97 - (1 if acute else 0) + 1.5 * z[6]
+    systolic = 124 + 14 * z[2]
+    if complaint is not None:
+        floor, d_temp, d_pulse, d_resp, d_spo2, d_sys = COMPLAINT_VITALS[complaint]
+        weight = math.exp(-(hospital_day - 1) / VITALS_RESOLUTION_DAYS)
+        temp += weight * d_temp
+        if floor is not None:
+            temp = max(temp, 37.0 + weight * (float(rng.uniform(*floor)) - 37.0))
+        pulse, resp = pulse + weight * d_pulse, resp + weight * d_resp
+        spo2, systolic = spo2 + weight * d_spo2, systolic + weight * d_sys
     return {
         "day_from_index": int(day),
         "weight_kg": float(round(p.value("weight", day) + 0.3 * float(z[0]), 1)),
-        "temperature_c": float(round(36.8 + 0.15 * infl + (0.8 if acute else 0) * rng.random() + 0.2 * float(z[1]), 1)),
-        "systolic_mmhg": int(round(124 + 14 * z[2])),
+        "temperature_c": float(round(temp, 1)),
+        "systolic_mmhg": int(round(systolic)),
         "diastolic_mmhg": int(round(76 + 9 * z[3])),
-        "pulse_bpm": int(round(78 + 4 * infl + (10 if acute else 0) + 9 * z[4])),
-        "respirations_per_min": int(round(16 + 2 * z[5])),
-        "spo2_pct": int(min(max(round(97 - (2 if acute else 0) + 1.5 * z[6]), 85), 100)),
+        "pulse_bpm": int(round(pulse)),
+        "respirations_per_min": int(round(resp)),
+        "spo2_pct": int(min(max(round(spo2), 85), 100)),
     }
 
 
@@ -433,32 +462,27 @@ def _pro_form(p: _Patient, day: int, rng: np.random.Generator) -> dict[str, Any]
             "responses": responses}
 
 
-def _ed_reason(p: _Patient, values: dict[str, float], vitals: dict[str, Any],
-               rng: np.random.Generator) -> tuple[str, str]:
-    """A presenting complaint weighted by that day's values (``ED_REASONS`` order)."""
+def _ed_reason(p: _Patient, day: int, values: dict[str, float], rng: np.random.Generator) -> tuple[str, str]:
+    """A presenting complaint drawn from that day's latent state and labs (``ED_REASONS`` order).
 
+    Acute kidney injury needs a creatinine at least 1.5 times the patient's baseline and neutropenia an
+    absolute neutrophil count below 1.0; the vital signs then follow the complaint.
+    """
+
+    inflamed = p.value("inflammation", day) > 1.0
+    anemic = values["hemoglobin"] < 9.0
+    neutropenic = values["neutrophils_abs"] < 1.0
     weights = np.array([
-        1.0 + 4.0 * (vitals["temperature_c"] >= 38.0),
-        1.0 + 1.5 * p.copd + 1.5 * p.heart_failure,
+        1.0 + 3.0 * inflamed + 4.0 * neutropenic,
+        0.6 + 1.5 * p.copd + 1.5 * p.heart_failure + 1.0 * anemic,
         1.0,
-        0.8 + 1.0 * p.copd,
-        0.2 + 5.0 * (values["creatinine"] >= 1.5 * p.creatinine_baseline),
-        0.8 + 2.0 * (values["hemoglobin"] < 9.0),
-        0.05 + 6.0 * (values["neutrophils_abs"] < 1.0),
+        0.6 + 1.0 * p.copd + 0.5 * inflamed,
+        5.0 * (values["creatinine"] >= 1.5 * p.creatinine_baseline),
+        0.6 + 2.0 * anemic,
+        3.0 * neutropenic,
         1.0,
     ])
     return ED_REASONS[int(rng.choice(len(ED_REASONS), p=weights / weights.sum()))]
-
-
-def _telephone_days(p: _Patient, diagnosis_day: int, blocked: set[int], rng: np.random.Generator) -> list[int]:
-    """Telephone and portal contact days: sparse before the diagnosis, denser after it and near index."""
-
-    mult = float(np.clip(math.exp(0.30 * p.F + 0.30 * p.B - 0.15 * p.ses + rng.normal(0.0, 0.45)), 0.2, 4.0))
-    days = DAYS[:-1]
-    post = days >= diagnosis_day
-    rate = np.where(post, TELEPHONE_RATE_POST * (1.0 + np.exp(days / 30.0)), TELEPHONE_RATE_PRE) / 30.0
-    hits = rng.random(days.size) < np.minimum(0.5, mult * rate)
-    return [int(d) for d in days[hits] if int(d) not in blocked]
 
 
 def _patient_record(p: _Patient, context: ContextSpec, rng: np.random.Generator, *,
@@ -506,17 +530,24 @@ def _patient_record(p: _Patient, context: ContextSpec, rng: np.random.Generator,
         values = _panel_values(p, day, rng)
         is_final = day == final
         drew = False
-        if is_final or rng.random() < 0.9:
-            out.labs.append(_lab_event(day, "CBC_DIFF", CBC_DIFF, values))
-            drew = True
-        if is_final or rng.random() < 0.7:
-            out.labs.append(_lab_event(day, "CMP", CMP, values))
-            drew = True
-        elif rng.random() < 0.25:
-            out.labs.append(_lab_event(day, "BMP", BMP, values))
-            drew = True
-        if is_final or rng.random() < 0.6:
-            out.labs.append(_lab_event(day, LDH_PANEL, ("ldh",), values))
+        if day < first_oncology:
+            # Primary care: a blood count or a metabolic panel now and then, never an LDH.
+            p_cbc, p_cmp, p_bmp = PRIMARY_CARE_LAB_PROBS
+            panels = [("CBC_DIFF", CBC_DIFF)] if rng.random() < p_cbc else []
+            if rng.random() < p_cmp:
+                panels.append(("CMP", CMP))
+            elif rng.random() < p_bmp:
+                panels.append(("BMP", BMP))
+        else:
+            panels = [("CBC_DIFF", CBC_DIFF)] if is_final or rng.random() < 0.9 else []
+            if is_final or rng.random() < 0.7:
+                panels.append(("CMP", CMP))
+            elif rng.random() < 0.25:
+                panels.append(("BMP", BMP))
+            if is_final or rng.random() < 0.6:
+                panels.append((LDH_PANEL, ("ldh",)))
+        for panel, components in panels:
+            out.labs.append(_lab_event(day, panel, components, values))
             drew = True
         if drew:
             lab_days.add(day)
@@ -548,9 +579,8 @@ def _patient_record(p: _Patient, context: ContextSpec, rng: np.random.Generator,
         out.labs.append(_lab_event(day, "CBC_DIFF", CBC_DIFF, values))
         out.labs.append(_lab_event(day, "BMP", BMP, values))
         lab_days.add(day)
-        vitals = _vitals(p, day, rng, "emergency")
-        out.vitals.append(vitals)
-        code, reason = _ed_reason(p, values, vitals, rng)
+        code, reason = _ed_reason(p, day, values, rng)
+        out.vitals.append(_vitals(p, day, rng, "emergency", reason))
         out.encounters.append({"day_from_index": int(day), "setting": "emergency",
                                "icd10cm": [code, *cancer_codes(day)], "cpt": [str(rng.choice(["99284", "99285"]))]})
         admitted = day in stays
@@ -564,7 +594,7 @@ def _patient_record(p: _Patient, context: ContextSpec, rng: np.random.Generator,
             out.labs.append(_lab_event(h_day, "CBC_DIFF", CBC_DIFF, values))
             out.labs.append(_lab_event(h_day, "BMP", BMP, values))
             lab_days.add(h_day)
-            out.vitals.append(_vitals(p, h_day, rng, "inpatient"))
+            out.vitals.append(_vitals(p, h_day, rng, "inpatient", reason, hospital_day=h_day - day + 1))
             kind = "discharge" if h_day == discharge else "inpatient_progress"
             notes.append(NoteEvent(h_day, kind, reason=reason, labs=True, vitals=kind == "inpatient_progress",
                                    hospital_day=h_day - day + 1))
@@ -578,12 +608,6 @@ def _patient_record(p: _Patient, context: ContextSpec, rng: np.random.Generator,
         later = [n.day for n in notes if n.note_type == "progress"]
         day = int(rng.choice(later)) if later else first_oncology
         notes.append(NoteEvent(day, "social_work"))
-
-    # Telephone and portal contacts on days with no other note and no hospital stay.
-    blocked = {n.day for n in notes} | inpatient_days | set(ed_days) | set(visits)
-    for day in _telephone_days(p, diagnosis_day, blocked, rng):
-        pool = TELEPHONE_REASONS if day >= diagnosis_day else TELEPHONE_PRE_REASONS
-        notes.append(NoteEvent(day, "telephone", reason=str(rng.choice(pool))))
 
     for kind, day in report_days.items():
         notes.append(NoteEvent(int(day), kind))

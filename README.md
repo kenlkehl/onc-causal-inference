@@ -620,7 +620,7 @@ cluster with it. `heldout_bench/` generates those cohorts across four modality
 generators (`notes_only`, `longitudinal`, `longitudinal_no_pros`, `pros_only`)
 with its own mechanisms, contexts, burden- and SES-driven cadence, daily bursts,
 informative PRO dropout, and event-driven records (one note per note-bearing
-encounter, about 25 per patient at the median) written by a configurable note
+encounter, about 13 per patient at the median) written by a configurable note
 writer (an OpenAI-compatible server such as vLLM with an open-weights model, or
 a Claude endpoint of a Databricks AI Gateway): a visible validation arm and two sealed test arms
 (`test_iid`, `test_shift`). Their rendered records are reused by the prior

@@ -47,6 +47,8 @@ LABS: dict[str, LabSpec] = {
 }
 BILIRUBIN_ULN = 1.2
 LDH_ULN = 250.0
+#: Physiological LDH floor (U/L): documented values approach it smoothly instead of piling up at a clip.
+LDH_FLOOR = 100.0
 
 
 @dataclass(frozen=True)
@@ -364,6 +366,9 @@ def sample_traits(context: ContextSpec, n: int, rng: np.random.Generator) -> Wor
         kind, scale = noise[lab]
         base = baselines[lab]
         value = base * np.exp(rng.normal(0, scale, n)) if kind == "mult" else base + rng.normal(0, scale, n)
+        if lab == "ldh":
+            # Smooth maximum with the floor: unchanged (within 0.5%) above 150 U/L, never below 100 U/L.
+            value = (value ** 6 + LDH_FLOOR ** 6) ** (1.0 / 6.0)
         latest[lab] = np.round(np.clip(value, *clips[lab]), spec.decimals)
     ecog_latest = np.clip(np.round(ecog_latent), 0, 4).astype(int)
 

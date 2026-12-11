@@ -160,11 +160,13 @@ oracle columns are read) each add a `harness` block.
 validation and sealed-test cohorts. It never imports `oci` or `synthetic_data`
 and uses its own contexts, mechanisms, records, and HTTP clients. Each patient
 gets an event-driven record: a simulated timeline of primary-care, oncology,
-nursing, social-work, telephone, emergency, and inpatient encounters, lab draws,
-and pathology and imaging reports, whose cadence follows the patient's latent
-burden, frailty, and access, with daily notes through every admission. Every
-note-bearing encounter becomes one note (about 25 per patient at the median,
-with a long tail), written from a plan that fixes which facts each note states
+nursing, social-work, emergency, and inpatient encounters, lab draws, and
+pathology and imaging reports, whose cadence follows the patient's latent
+burden, frailty, and access, with daily notes through every admission and
+emergency vital signs that follow the presenting complaint. Every note-bearing
+encounter becomes one note (about 13 per patient at the median and 17 on
+average, with a long tail; there are no telephone or portal notes, which real
+pipelines filter out), written from a plan that fixes which facts each note states
 and shows the writer only earlier notes' encounter summaries, never their
 values. `notes_only` and `longitudinal` share this engine; `notes_only` keeps
 only the notes and takes its table values from what the notes state.

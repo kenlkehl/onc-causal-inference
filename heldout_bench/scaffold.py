@@ -3,10 +3,10 @@
 ``build_plan`` turns one simulated record (``streams.RecordWorld``) into a
 :class:`NotePlan`: one dated note per note-bearing encounter of the record
 (primary care, oncology consultation and progress notes, nursing intake and
-social work, telephone and portal contacts, emergency notes, admission
-histories and physicals, daily inpatient progress notes, discharge summaries,
-and the pathology and imaging reports), each holding typed :class:`Fact`
-objects and unchecked encounter details:
+social work, emergency notes, admission histories and physicals, daily
+inpatient progress notes, discharge summaries, and the pathology and imaging
+reports), each holding typed :class:`Fact` objects and unchecked encounter
+details:
 
 * ``causal``: the current value of every documented variable, placed so the
   latest value of each lab and of ECOG is in the most recent note reporting it;
@@ -50,7 +50,6 @@ NOTE_TYPES = {
     "progress": "oncology clinic progress note",
     "nursing": "oncology nursing intake assessment",
     "social_work": "oncology social work assessment",
-    "telephone": "telephone or patient portal encounter note",
     "ed": "emergency department provider note",
     "admission": "hospital admission history and physical",
     "inpatient_progress": "inpatient progress note",
@@ -68,7 +67,6 @@ NOTE_LENGTHS = {
     "progress": ((150, 220), (220, 320)),
     "nursing": ((100, 160), (160, 240)),
     "social_work": ((100, 160), (160, 240)),
-    "telephone": ((40, 80), (80, 130)),
     "ed": ((150, 230), (230, 320)),
     "admission": ((250, 350), (350, 450)),
     "inpatient_progress": ((90, 150), (150, 230)),
@@ -143,7 +141,6 @@ DISTRACTORS = {
 STYLE_ABBREVIATION = ("minimal", "moderate", "heavy")
 STYLE_FORMAT = ("SOAP-style headings", "narrative paragraphs", "terse bullet points")
 STYLE_FORMATS = {
-    "telephone": ("brief narrative", "terse bullet points"),
     "nursing": ("narrative paragraphs", "terse bullet points", "structured assessment headings"),
     "social_work": ("narrative paragraphs", "structured assessment headings"),
     "ed": ("standard emergency note headings", "narrative paragraphs", "terse bullet points"),
@@ -291,7 +288,7 @@ def _style(note_type: str, rng: np.random.Generator) -> dict[str, Any]:
 DISTRACTOR_COUNTS = {
     "primary_care": (("history", "exam"), 2, 4), "consult": (("history", "exam"), 2, 4),
     "progress": (("history", "exam"), 2, 4), "nursing": (("history",), 1, 3), "social_work": (("history",), 1, 3),
-    "telephone": (("history",), 0, 1), "ed": (("history",), 1, 3), "admission": (("history",), 1, 3),
+    "ed": (("history",), 1, 3), "admission": (("history",), 1, 3),
     "inpatient_progress": (("history",), 0, 1), "discharge": (("history",), 1, 2),
     "pathology": (("pathology",), 2, 4), "imaging": (("imaging",), 2, 4),
 }
@@ -333,9 +330,6 @@ def _encounter(event: NoteEvent, record: PatientRecord) -> dict[str, Any]:
     elif kind == "social_work":
         details.append("Social work assessment during an oncology clinic visit")
         summary = "oncology social work assessment"
-    elif kind == "telephone":
-        details.append(f"Reason for contact: {reason}")
-        summary = f"telephone or portal contact ({reason})"
     elif kind == "ed":
         details.append(f"Presenting complaint: {reason}")
         details.append("Disposition: admitted to the hospital" if event.admitted

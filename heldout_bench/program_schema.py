@@ -48,7 +48,7 @@ PRO_GENERATORS = (L, P)
 GENERATOR_DESCRIPTIONS = {
     N: "Dated clinical notes only, one per note-bearing encounter over the year before index: primary care "
        "notes before the oncology consultation, the consultation and oncology progress notes, nursing intake and "
-       "social work notes, telephone and portal notes, emergency notes, admission histories and physicals, "
+       "social work notes, emergency notes, admission histories and physicals, "
        "daily inpatient progress notes, discharge summaries, and the pathology and imaging reports that precede "
        "the consultation. No structured streams.",
     L: "Dated clinical notes plus four structured streams over the year before index: labs (CBC with "
@@ -182,7 +182,7 @@ COMMON_COLUMNS: tuple[ColumnDoc, ...] = (
        "and outside_fragmented_care.", "social and access", NOTES_GENERATORS),
     # Note cadence
     _c("note_count_180", "count", True,
-       "Number of dated notes of every type (clinic, telephone, emergency, inpatient, nursing, social work, "
+       "Number of dated notes of every type (clinic, emergency, inpatient, nursing, social work, "
        "pathology, and imaging) on days -180 to -1.", "note cadence", NOTES_GENERATORS),
     _c("note_burst_14d", "count", True,
        "Largest number of dated notes falling within any 15-day window [d, d + 14] before index.",

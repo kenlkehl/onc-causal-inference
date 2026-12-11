@@ -28,9 +28,9 @@ Four generators emit each arm using the exact Suite 2 row schema
 
 1. **`notes_only`** (rendered by the note writer): dated clinical notes only
    (`notes`, `clinical_text`); structured streams are empty lists. One note per
-   note-bearing encounter of the record simulation (section 3): about 25 notes
-   per patient at the median, from primary care, oncology clinic, telephone and
-   portal, emergency, inpatient, nursing, and social-work encounters plus the
+   note-bearing encounter of the record simulation (section 3): about 13 notes
+   per patient at the median (mean about 17), from primary care, oncology
+   clinic, emergency, inpatient, nursing, and social-work encounters plus the
    diagnostic pathology and imaging reports. Notes include explicit SES/access
    documentation and cadence/burstiness variation driven by latent disease burden
    and the documented `ses_barrier_score`, plus independent MCAR variation.
@@ -178,8 +178,13 @@ causes, and primary cells carry no collider bias.
 
 * **Event-driven records (`streams.py`, both rendered generators):** one
   simulation over days `−365..−1` gives every patient a timeline of encounters
-  on top of daily latent paths (Gompertz burden with an optional change point and
-  LDH step, creatinine drift with acute kidney injury episodes, marrow, cachexia,
+  on top of daily latent paths (Gompertz burden with an optional change point;
+  LDH as a healthy baseline, log-normal with median 165 U/L and log SD 0.12 and
+  capped at the documented value, plus a tumor-driven excess that ends at the
+  documented value, scales with `exp(2.5 (b(t) − b(0)))`, and steps up by a
+  factor `exp(U(0.8, 1.8))` at the change point, so earlier values never fall
+  below the baseline, while the documented LDH itself, log-normal around 205 U/L,
+  meets a smooth floor `(x⁶ + 100⁶)^(1/6)` instead of a clip; creatinine drift with acute kidney injury episodes, marrow, cachexia,
   performance status, and Ornstein–Uhlenbeck inflammation). Every note-bearing
   encounter gets exactly one note:
   * **Outpatient visits:** an inhomogeneous Poisson process modulated by burden
@@ -192,22 +197,24 @@ causes, and primary cells carry no collider bias.
     visits (labs, vital signs, CPT `99211`) without a provider note.
   * **Emergency visits and admissions:** a burden-driven self-exciting Hawkes
     process; the presenting complaint is drawn with weights from that day's
-    values (fever with temperature ≥ 38.0 °C, neutropenia with ANC < 1.0 k/uL,
-    acute kidney injury with creatinine ≥ 1.5 × the patient's median, fatigue
-    with hemoglobin < 9.0 g/dL, shortness of breath and cough with COPD or heart
-    failure). An emergency visit on or before day `−10` leads to an admission
+    latent state and labs (fever more likely with inflammation above 1 or ANC <
+    1.0 k/uL; neutropenia only with ANC < 1.0 k/uL; acute kidney injury only with
+    creatinine ≥ 1.5 × the patient's median; fatigue and shortness of breath more
+    likely with hemoglobin < 9.0 g/dL; shortness of breath and cough with COPD or
+    heart failure). That day's vital signs follow the complaint: fever sets a
+    temperature of 38.1–39.4 °C, shortness of breath adds 7 breaths per minute
+    and removes 6 points of oxygen saturation, cough, abdominal pain, nausea and
+    vomiting, and acute kidney injury shift pulse, respiratory rate, saturation,
+    or systolic pressure (`COMPLAINT_VITALS`), and during an admission these
+    changes decay by `exp(−(hospital day − 1) / 1.5)`. An emergency visit on or before day `−10` leads to an admission
     with probability `min(0.75, 0.38 + 0.12 F + 0.08 B)`, lasting 3–7 days
     (discharge by day `−2`). Admissions never span the consultation or the final
     visit, and no outpatient or emergency visit falls inside a stay. An
     admission writes the emergency note and an admission history and physical on
     its first day, an inpatient progress note on each later hospital day, and a
     discharge summary on the discharge day.
-  * **Telephone and portal contacts:** a Poisson process with 0.25 contacts per
-    30 days before the diagnosis and `2.0 × (1 + exp(d / 30))` per 30 days after
-    it, times a patient multiplier `exp(0.30 F + 0.30 B − 0.15 ses_barrier_score
-    + N(0, 0.45²))` clipped to `[0.2, 4]`, on days with no other note and no
-    hospital stay; reasons come from a fixed administrative list (scheduling,
-    directions, portal use, vaccines, a mild cold).
+  * **No telephone or portal notes:** real pipelines filter them out before a
+    model reads a record, so the simulation writes none.
   * **Nursing and social work:** a nursing intake note on the consultation day
     (60%); a social-work assessment at one later oncology visit with probability
     `expit(−1 + 0.6 ses_barrier_score)`.
@@ -217,9 +224,10 @@ causes, and primary cells carry no collider bias.
     that carry a context feature are written. The earliest report day is the
     diagnosis day: notes before it never mention the cancer, and the cancer's
     ICD-10-CM code appears on encounters only from it on.
-  * **Calibration:** about 25 notes per patient at the median (mean about 29,
-    90th percentile about 50, and a tail past 100 for patients with repeated
-    admissions); about 40% are short telephone or portal notes.
+  * **Calibration:** about 13 notes per patient at the median (mean about 17,
+    90th percentile about 33, 99th about 67, and a tail past 100 for patients
+    with repeated admissions); about 40% of notes come from emergency visits and
+    admissions, 23% are oncology progress notes, and 15% primary care notes.
 * **What the notes state:** a note on a lab day states that day's drawn core
   labs (creatinine, albumin, hemoglobin, platelets, ANC, LDH, bilirubin, ALT);
   oncology clinic notes state that day's ECOG; the final oncology note states
@@ -234,9 +242,10 @@ causes, and primary cells carry no collider bias.
   `drinks_per_week`, `weight_loss_pct`) depends on both the true clinical value
   and `ses_barrier_score` (each barrier lowers routine history capture).
 * **Longitudinal streams (`streams.py`):**
-  * **Outpatient visits:** labs (CBC_DIFF 90%, CMP 70% or else BMP 25%, LDH
-    60%, every panel at the final visit), vital signs, and an outpatient
-    encounter at every visit, lab-and-nurse visits included.
+  * **Outpatient visits:** labs at oncology visits (CBC_DIFF 90%, CMP 70% or
+    else BMP 25%, LDH 60%, every panel at the final visit) and at primary care
+    visits (CBC_DIFF 45%, CMP 35% or else BMP 30%, never LDH), vital signs, and
+    an outpatient encounter at every visit, lab-and-nurse visits included.
   * **Daily inpatient bursts:** emergency visits emit CBC_DIFF, BMP, and vitals;
     admissions emit **daily** `CBC_DIFF`, `BMP`, and `vitals` (and an inpatient
     encounter at discharge), generating authentic high-density bursts
@@ -323,8 +332,8 @@ draw JSON.
 
 * `scaffold.build_plan` turns a record into a note plan for both generators,
   one note per note event: primary care notes, the oncology consultation and
-  progress notes, nursing intake and social-work notes, telephone and portal
-  notes, emergency notes, admission histories and physicals, inpatient progress
+  progress notes, nursing intake and social-work notes, emergency notes,
+  admission histories and physicals, inpatient progress
   notes, discharge summaries, and the pathology and imaging reports. Lab, ECOG,
   and weight facts follow section 3 (the latest value is `causal`, earlier ones
   `superseded`). Static facts are placed once: age, sex, height, comorbidities,
@@ -343,11 +352,11 @@ draw JSON.
 * `prompts.py` requests one note at a time with: the note type; the diagnosis
   (or, for notes before the diagnosis day, an instruction not to mention cancer);
   the patient's age and sex; the note's day; unchecked encounter details
-  (reason for the visit or contact, presenting complaint and disposition,
+  (reason for the visit, presenting complaint and disposition,
   hospital day, and vital signs other than weight); a timeline of the 40 most
   recent earlier notes (day and type or reason, never a value); a style card
-  with a per-type length (40–130 words for telephone notes up to 250–480 for
-  consultations); and the facts. Its rules forbid inventing conditions,
+  with a per-type length (90–230 words for inpatient progress notes up to
+  250–480 for consultations); and the facts. Its rules forbid inventing conditions,
   medication names, stages, grades, subtypes, or biomarker results; writing any
   lab value, performance status, weight, or vital sign that is not listed;
   writing about any deficit or SES topic that is not listed (including

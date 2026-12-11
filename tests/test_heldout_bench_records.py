@@ -39,8 +39,8 @@ def worlds():
 def test_records_write_many_notes_from_one_encounter_timeline(worlds, generator):
     world = worlds[generator]
     counts = np.array([len(r.notes) for r in world.patients])
-    # Calibrated for a median of about 25 notes with a heavy tail (sick patients write many more).
-    assert 18 <= np.median(counts) <= 32 and np.percentile(counts, 90) >= 40
+    # Calibrated for a median of about 13 notes with a heavy tail (admissions write a note a day).
+    assert 10 <= np.median(counts) <= 18 and np.percentile(counts, 90) >= 25
     types = {n.note_type for r in world.patients for n in r.notes}
     assert types == set(NOTE_TYPES)
     for record in world.patients:
@@ -69,8 +69,6 @@ def test_records_write_many_notes_from_one_encounter_timeline(worlds, generator)
             stay_days.update(range(adm.day + 1, discharge.day + 1))
         outpatient = {e["day_from_index"] for e in record.encounters if e["setting"] in ("outpatient", "emergency")}
         assert not outpatient & stay_days
-        busy = stay_days | outpatient
-        assert all(n.day not in busy for n in record.notes if n.note_type == "telephone")
         # Notes state labs exactly on lab days; the latest result of every core lab is on a note's day.
         lab_days = {e["day_from_index"] for e in record.labs}
         assert all(n.labs == (n.day in lab_days and n.note_type in (
@@ -80,6 +78,49 @@ def test_records_write_many_notes_from_one_encounter_timeline(worlds, generator)
         # The cancer's ICD-10 code appears on encounters only from the diagnosis on.
         for e in record.encounters:
             assert (CONTEXTS["dlbcl"].icd10 in e["icd10cm"]) == (e["day_from_index"] >= record.diagnosis_day)
+
+
+def test_emergency_complaints_agree_with_that_days_vitals_and_labs(worlds):
+    by_reason: dict[str, list[dict]] = {}
+    fever_course: dict[int, list[float]] = {}
+    for world in worlds.values():
+        for record in world.patients:
+            for note in record.notes:
+                if note.note_type == "ed":
+                    vital, labs = record.vital_on(note.day), record.labs_on(note.day)
+                    by_reason.setdefault(note.reason, []).append({**vital, **labs})
+                    if note.reason == "fever":
+                        assert vital["temperature_c"] >= 38.1
+                    if note.reason == "neutropenia":
+                        assert labs["neutrophils_abs"] < 1.0
+                if note.note_type == "inpatient_progress" and note.reason == "fever":
+                    fever_course.setdefault(min(note.hospital_day, 4), []).append(
+                        record.vital_on(note.day)["temperature_c"])
+    assert len(by_reason) >= 6
+
+    def mean(reason: str, key: str) -> float:
+        return float(np.mean([row[key] for row in by_reason[reason]]))
+
+    others = [r for r in by_reason if r not in ("shortness of breath", "cough") and len(by_reason[r]) >= 30]
+    assert len(others) >= 4
+    assert mean("shortness of breath", "spo2_pct") <= 92 and mean("shortness of breath", "respirations_per_min") >= 21
+    assert all(mean(r, "spo2_pct") >= 94.5 for r in others)
+    # Complaint-driven changes resolve over the stay.
+    assert np.mean(fever_course[2]) > np.mean(fever_course[4])
+
+
+def test_primary_care_never_draws_ldh_and_ldh_has_a_physiological_floor(worlds):
+    values = []
+    for world in worlds.values():
+        for record in world.patients:
+            for event in record.labs:
+                if event["day_from_index"] < record.first_oncology:
+                    assert event["panel"] != "LDH"
+            values += [value for _, value in record.lab_series("ldh")]
+    values = np.array(values)
+    assert values.min() >= 90 and np.mean(values <= 90) < 0.005 and np.mean(values < 110) < 0.05
+    traits = sample_traits(CONTEXTS["dlbcl"], 4000, np.random.default_rng(5)).table["ldh"]
+    assert traits.min() >= 100 and abs(float(traits.median()) - 205) < 15
 
 
 def test_lab_and_nurse_visits_have_streams_but_no_note(worlds):
@@ -137,8 +178,6 @@ def test_plans_place_static_facts_and_timelines_carry_no_values(worlds):
         assert "insurance_tier" in {f.variable for f in ses_home.facts}
         for note in plan.notes:
             checked = {f.variable for f in note.facts if f.check is not None}
-            if note.note_type == "telephone":
-                assert not checked
             if note.note_type not in ("consult", "progress"):
                 assert "ecog" not in checked
             content = note_messages(plan, note)[1]["content"]
