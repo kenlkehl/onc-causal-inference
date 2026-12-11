@@ -5,10 +5,10 @@ estimated by a gradient-boosted regression of the draw's risk-difference ITE on
 the documented representation (``world.documented_view``) plus the draw's
 outcome linear predictor (itself a function of documented variables), fitted
 on simulated patients of the same context world and generator and never on the
-rendered patients. Simulated patients come from the same sampler as the corpus
-(``sample_world`` with dated visits and reports for ``notes_only``,
-``sample_longitudinal`` otherwise), so documented note-cadence features have the
-corpus's distribution. Primary and positivity cells use only documented variables,
+rendered patients. Simulated patients come from the same record simulation as
+the corpus (``sample_notes_only`` for ``notes_only``, ``sample_longitudinal``
+otherwise), so documented note-cadence features have the corpus's
+distribution. Primary and positivity cells use only documented variables,
 so their identified ITE is the true ITE and no projection is fitted.
 """
 
@@ -21,14 +21,14 @@ import pandas as pd
 from sklearn.ensemble import HistGradientBoostingRegressor
 
 from heldout_bench.mechanisms import Draw, modifier_value
-from heldout_bench.streams import sample_longitudinal
-from heldout_bench.world import documented_view, sample_world
+from heldout_bench.streams import sample_longitudinal, sample_notes_only
+from heldout_bench.world import documented_view
 
 PROJECTED_CELLS = ("secondary_mnar", "secondary_latent")
 SIMULATED_PATIENTS = 200_000
 #: Longitudinal patients simulated at a time; only their tables are kept.
 LONGITUDINAL_CHUNK = 5_000
-#: Notes-only patients simulated at a time (their dated histories are discarded).
+#: Notes-only patients simulated at a time (only their tables are kept).
 NOTES_ONLY_CHUNK = 5_000
 
 #: Deterministic functions of documented values (they add no information; they
@@ -59,8 +59,8 @@ def default_simulator(draw: Draw, generator: str) -> Callable[[int, np.random.Ge
     context = draw.context_spec
     if generator == "notes_only":
         def simulate(n: int, rng: np.random.Generator) -> pd.DataFrame:
-            # Dated visits and reports, exactly as the corpus samples them (export._sample_block).
-            tables = [sample_world(context, min(NOTES_ONLY_CHUNK, n - start), rng).table
+            # The same record simulation as the corpus (export._sample_block).
+            tables = [sample_notes_only(context, min(NOTES_ONLY_CHUNK, n - start), rng).table
                       for start in range(0, n, NOTES_ONLY_CHUNK)]
             return pd.concat(tables, ignore_index=True)
     elif generator in ("longitudinal", "longitudinal_no_pros", "pros_only"):

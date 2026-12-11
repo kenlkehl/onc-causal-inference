@@ -109,7 +109,7 @@ Rules:
 
 ## Record types (generators)
 
-* `notes_only`: Dated clinical notes only (a consultation note, progress or nursing notes at later visits, and the pathology and imaging reports that precede the first clinic note). No structured streams.
+* `notes_only`: Dated clinical notes only, one per note-bearing encounter over the year before index: primary care notes before the oncology consultation, the consultation and oncology progress notes, nursing intake and social work notes, telephone and portal notes, emergency notes, admission histories and physicals, daily inpatient progress notes, discharge summaries, and the pathology and imaging reports that precede the consultation. No structured streams.
 * `longitudinal`: Dated clinical notes plus four structured streams over the year before index: labs (CBC with differential, BMP, CMP, LDH panels), encounters (outpatient, emergency, inpatient with ICD-10-CM and CPT codes), vital signs, and PRO-CTCAE patient-reported symptom forms. Every number a note states equals the stream value that day.
 * `longitudinal_no_pros`: The same patients and records as the matching longitudinal corpus with the PRO-CTCAE stream removed.
 * `pros_only`: The same patients as the matching longitudinal corpus with only the PRO-CTCAE stream kept (no notes, labs, encounters, or vitals). Patients who completed no forms have an empty record.
@@ -159,13 +159,13 @@ query patients. Each program adds a few independent draws per corpus.
 | `age` | continuous | no | notes_only, longitudinal, longitudinal_no_pros | Age at index in whole years (consultation note). |
 | `male` | binary | no | notes_only, longitudinal, longitudinal_no_pros | 1 = man, 0 = woman (consultation note). |
 | `height_cm` | continuous | no | notes_only, longitudinal, longitudinal_no_pros | Height in whole centimeters (consultation note). |
-| `weight_kg` | continuous | no | notes_only, longitudinal, longitudinal_no_pros | Most recent body weight in kg, one decimal (latest clinic note; longitudinal records: the latest vital-signs weight, also stated in the final note). |
+| `weight_kg` | continuous | no | notes_only, longitudinal, longitudinal_no_pros | Most recent body weight in kg, one decimal (the final oncology clinic note, the only note that states a weight; longitudinal records: the latest vital-signs weight). |
 
 ### Performance and history
 
 | column | type | heavy_tailed | generators | description |
 |---|---|---|---|---|
-| `ecog` | ordinal | no | notes_only, longitudinal, longitudinal_no_pros | ECOG performance status 0-4 stated in the most recent clinic note (earlier notes may state superseded values). |
+| `ecog` | ordinal | no | notes_only, longitudinal, longitudinal_no_pros | ECOG performance status 0-4 stated in the final oncology clinic note (earlier oncology notes state superseded values). |
 | `neuropathy_grade` | ordinal | no | notes_only, longitudinal, longitudinal_no_pros | Peripheral neuropathy grade 0-3; 0 = documented as absent (consultation note). |
 | `medication_count` | count | yes | notes_only, longitudinal, longitudinal_no_pros | Number of current prescription medications (consultation note). |
 | `polypharmacy` | binary | no | notes_only, longitudinal, longitudinal_no_pros | 1 when medication_count >= 5. |
@@ -232,7 +232,7 @@ query patients. Each program adds a few independent draws per corpus.
 
 | column | type | heavy_tailed | generators | description |
 |---|---|---|---|---|
-| `note_count_180` | count | yes | notes_only, longitudinal, longitudinal_no_pros | Number of dated notes (clinic notes plus pathology and imaging reports) on days -180 to -1. |
+| `note_count_180` | count | yes | notes_only, longitudinal, longitudinal_no_pros | Number of dated notes of every type (clinic, telephone, emergency, inpatient, nursing, social work, pathology, and imaging) on days -180 to -1. |
 | `note_burst_14d` | count | yes | notes_only, longitudinal, longitudinal_no_pros | Largest number of dated notes falling within any 15-day window [d, d + 14] before index. |
 
 ### Longitudinal summaries

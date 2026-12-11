@@ -19,9 +19,9 @@ from heldout_bench.prompts import note_messages
 from heldout_bench.qc import check_fact, find_forbidden, forbidden_patterns, ordering_ok
 from heldout_bench.render import RenderSettings, render_patient
 from heldout_bench.scaffold import NotePlan, build_plan
-from heldout_bench.streams import build_longitudinal_plan, sample_longitudinal, stream_columns
+from heldout_bench.streams import sample_longitudinal, sample_notes_only, stream_columns
 from heldout_bench.transport import FakeChatClient, echo_note
-from heldout_bench.world import sample_world
+from heldout_bench.world import sample_traits
 from heldout_bench.writer_guard import WriterRefused, check_writer, classify
 
 REPO = Path(__file__).resolve().parents[1]
@@ -104,7 +104,7 @@ def test_ceiling_column_copies_match_the_world_and_documented_view():
     assert set(sealed_ceiling.MECHANISM_STREAM_SUMMARIES) == expected_stream_summaries
     derived_deficits = set(DEFICIT_COLUMNS) - {d.name for d in DEFICITS}
     for key, context in CONTEXTS.items():
-        world = sample_world(context, 60, np.random.default_rng(3), with_visits=False).table
+        world = sample_traits(context, 60, np.random.default_rng(3)).table
         raw = world.drop(columns=[c for c in sealed_ceiling.DERIVED_COLUMNS if c not in derived_deficits])
         before = set(raw.columns)
         add_derived(raw)
@@ -189,6 +189,12 @@ def test_writer_guard():
         with pytest.raises(WriterRefused):
             check_writer(_Served(model, served), **kwargs)
     assert check_writer(_Served("llama-4", ["llama-4"]), allow_fallback=True)["family"] == "fallback"
+    # Any family that is not denied may write once the caller declares it (--allow-other-writer).
+    assert check_writer(_Served("llama-4", ["llama-4"]), allow_other=True)["family"] == "fallback"
+    assert check_writer(_Served("mystery", ["mystery"]), allow_other=True)["family"] == "unknown"
+    for model in ("gemma-4", "qwen3-32b", "nemotron-super"):
+        with pytest.raises(WriterRefused):
+            check_writer(_Served(model, [model]), allow_other=True)
     assert classify("claude-haiku-5-5") == "allowed"
 
 
@@ -278,7 +284,7 @@ def test_databricks_gateway_client(tmp_path, monkeypatch):
 
 @pytest.fixture(scope="module")
 def corpus():
-    return sample_world(CONTEXTS["dlbcl"], 1000, np.random.default_rng(1))
+    return sample_notes_only(CONTEXTS["dlbcl"], 1000, np.random.default_rng(1))
 
 
 def _draw(corpus, mechanism, regime, cell="primary", seed=0):
@@ -365,7 +371,7 @@ def test_projection_simulates_longitudinal_worlds_for_longitudinal_corpora(corpu
 
     def spy(context, n, rng):
         calls.append(n)
-        world = sample_world(context, n, rng)
+        world = sample_notes_only(context, n, rng)
         return type("World", (), {"table": world.table})()
 
     monkeypatch.setattr(projection, "sample_longitudinal", spy)
@@ -425,7 +431,9 @@ def test_denials_of_present_findings_are_flagged():
     second = NoteSpec(index=1, day=-5, note_type="progress")
     plan = NotePlan("p", "cll", "first line", [first, second])
     opposite = contradiction_checks(plan)
-    assert set(opposite) == {"weight_loss", "limited_support", "heart_failure"}
+    # Present findings must not be denied; an absent comorbidity must not be affirmed.
+    assert set(opposite) == {"weight_loss", "limited_support", "heart_failure", "prior_mi"}
+    assert check_note(second, "PMH notable for a prior MI.", [], opposite).contradicted == ["prior_mi"]
     assert check_note(second, "Lives with his wife.", [], opposite).contradicted == ["limited_support"]
     assert check_note(second, "Social: adequate family support.", [], opposite).contradicted == ["limited_support"]
     assert check_note(second, "Denies fevers, night sweats, or weight loss.", [], opposite).contradicted == ["weight_loss"]
@@ -445,7 +453,7 @@ def test_forbidden_content_and_prompts():
     assert find_forbidden("eGFR 55; plan to start cisplatin", patterns)
     assert not find_forbidden("left arm swelling; creatinine 0.9", patterns)
     for key, context in CONTEXTS.items():
-        world = sample_world(context, 12, np.random.default_rng(2))
+        world = sample_notes_only(context, 12, np.random.default_rng(2))
         for i in range(12):
             plan = build_plan(world, i, f"p{i}", np.random.default_rng(i))
             assert ordering_ok(plan)
@@ -473,7 +481,7 @@ def _flaky(drop: str, fix_after: int | None):
 
 
 def test_render_repairs_drops_and_resumes_from_cache(tmp_path):
-    world = sample_world(CONTEXTS["mesothelioma"], 4, np.random.default_rng(3))
+    world = sample_notes_only(CONTEXTS["mesothelioma"], 4, np.random.default_rng(3))
     plan = build_plan(world, 0, "p0", np.random.default_rng(0))
     fixed = render_patient(plan, FakeChatClient(_flaky("ECOG", 1)), "mesothelioma", 7)
     assert fixed.kept and fixed.repairs >= 1
@@ -508,7 +516,7 @@ def test_longitudinal_rows_pass_the_events_readers_and_notes_match_streams():
         for event in columns["pros"]:
             events.pro_features(event, strict=True)
         events.patient_summary_vector({**columns, "notes": []})
-        plan = build_longitudinal_plan(world, i, f"p{i}", np.random.default_rng(i))
+        plan = build_plan(world, i, f"p{i}", np.random.default_rng(i))
         assert ordering_ok(plan)
         streams = world.patients[i]
         for note in plan.notes:

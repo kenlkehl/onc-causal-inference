@@ -1,37 +1,54 @@
-"""Longitudinal five-stream generator (spec section 3, 2026-12-09).
+"""Event-driven patient records (spec section 3, 2026-12-10).
 
-Static traits (demographics, comorbidities, deficits, SES/access barriers,
-partially documented history, disease features, latent factors) come from
-``world.sample_world``. Over days -365 to 0 a daily latent state evolves:
+Both rendered generators share one simulation. Static traits come from
+``world.sample_traits``. Over days -365 to 0 a daily latent state evolves:
 Gompertz tumor burden with an optional change point (and an LDH step at it),
 creatinine drift with acute kidney injury episodes, marrow (hemoglobin,
-platelets, neutrophils), cachexia (weight, albumin), and Ornstein-Uhlenbeck
-inflammation.
+platelets, neutrophils), cachexia (weight, albumin), performance status, and
+Ornstein-Uhlenbeck inflammation.
 
-Observation cadence reflects both clinical severity and access barriers plus
-independent MCAR variation:
+Each record is a timeline of encounters, and every note-bearing encounter gets
+one note (``NoteEvent``):
+
 * Outpatient visits follow an inhomogeneous Poisson process coupled to tumor
   burden (+), SES/access barriers (-), fragmented outside care (-), and MCAR
-  scheduling variation, with occasional short monitoring bursts.
-* ED visits follow a self-exciting process; admissions emit daily inpatient
-  ``CBC_DIFF``, ``BMP``, and ``vitals`` across the hospital stay (3–7 days),
-  generating true ``delta_days = 1`` bursts and cross-modal co-bursting.
-* PRO-CTCAE completion reflects frailty (-), burden (-), fatigue (-), SES
-  barriers (-), and independent MCAR dropout, including 0-PRO patients and
-  informative recent drop-off.
-* Notes fall on the first oncology visit, a burden/access/MCAR subset of later
-  visits, and the final visit, plus pathology and imaging reports before the
-  first note; note cadence (``note_count_180``, ``note_burst_14d``) and
-  ``cross_modal_burst_7d`` count every one of these delivered notes.
+  scheduling variation, with occasional short monitoring bursts. Visits before
+  the first oncology visit (the consultation) are primary care visits; later
+  visits are oncology clinic visits. About one in six visits other than the
+  consultation and the final visit is a lab-and-nurse visit with labs and vital
+  signs but no provider note.
+* Emergency visits follow a self-exciting process, each with a presenting
+  complaint chosen from that day's values. Some lead to an admission (3-7 days)
+  with daily inpatient ``CBC_DIFF``, ``BMP``, and vital signs; an admission
+  writes the emergency note and an admission history and physical on its first
+  day, an inpatient progress note on each later hospital day, and a discharge
+  summary on the discharge day. Admissions never span the consultation or the
+  final visit, and outpatient and emergency visits never fall inside a stay.
+* Telephone and portal contacts follow a Poisson process that is sparse before
+  the cancer diagnosis and denser after it (and near index), coupled to frailty
+  and burden (+), SES barriers (-), and MCAR variation.
+* A nursing intake note accompanies the consultation in 60% of records, and a
+  social-work assessment (more likely with more SES barriers) one later
+  oncology visit.
+* The pathology and imaging reports that establish the diagnosis precede the
+  consultation; notes dated before the diagnosis do not mention the cancer.
 
-Every mechanism input is a function of the observed streams and notes only, so
-primary cells (including partial-stream ``longitudinal_no_pros`` and
-``pros_only`` views) stay causally identified.
+Notes on lab days state that day's core lab results, oncology clinic notes
+state that day's ECOG performance status, and the final oncology note states
+the body weight. The ``longitudinal`` corpora also deliver the structured
+streams (labs, encounters, vitals, PRO-CTCAE forms with informative and MCAR
+completion and dropout, including 0-PRO patients); the ``notes_only`` corpora
+deliver the notes alone, and their documented lab, ECOG, and weight columns are
+the values the notes state. Note cadence (``note_count_180``,
+``note_burst_14d``) and ``cross_modal_burst_7d`` count every delivered note.
+Every mechanism input is a function of what the record documents, so primary
+cells stay causally identified.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from typing import Any
 
 import numpy as np
@@ -39,39 +56,16 @@ import pandas as pd
 from scipy.special import expit
 
 from heldout_bench.contexts import ContextSpec
-from heldout_bench.scaffold import (
-    AGE_TERMS,
-    ECOG_TERMS,
-    FEMALE_PATTERNS,
-    LAB_LABELS,
-    MALE_PATTERNS,
-    NEUROPATHY_TERMS,
-    Fact,
-    NotePlan,
-    NoteSpec,
-    _distractors,
-    _style,
-    binary_facts,
-    feature_fact,
-    fmt,
-    insurance_fact,
-    medication_text,
-    mnar_fact,
-    numeric_check,
-)
 from heldout_bench.schema import LAB_UNITS, PRO_INSTRUMENT, PRO_ITEMS, RECALL_DAYS
 from heldout_bench.world import (
-    COMORBIDITIES,
-    DEFICITS,
     LABS,
-    SES_BINARY,
     World,
     add_derived,
     creatinine_clearance,
     max_window_count,
     note_cadence,
     report_note_days,
-    sample_world,
+    sample_traits,
 )
 
 DAYS = np.arange(-365, 1)
@@ -85,13 +79,44 @@ COMPONENT_DECIMALS = {
     "sodium": 0, "potassium": 1, "chloride": 0, "co2": 0, "bun": 0, "creatinine": 2, "glucose": 0,
     "calcium": 1, "albumin": 1, "bilirubin": 1, "ast": 0, "alt": 0, "alp": 0, "ldh": 0,
 }
+COMPONENT_CLIPS = {"albumin": (1.8, 5.2), "hemoglobin": (6.5, 17.5), "creatinine": (0.4, 6.0),
+                   "platelets": (5, 900), "neutrophils_abs": (0.1, 25), "bilirubin": (0.1, 15), "alt": (5, 400),
+                   "ldh": (90, 3000)}
 #: The eight core labs by stream component.
 CORE_COMPONENTS = {spec.component: lab for lab, spec in LABS.items()}
 COMORBIDITY_ICD = {"diabetes": "E11.9", "heart_failure": "I50.9", "copd": "J44.9", "ckd": "N18.30",
                    "prior_mi": "I25.2", "hearing_loss": "H91.93"}
+#: Emergency presenting complaints (ICD-10-CM code, text), chosen from that day's values.
 ED_REASONS = (("R50.9", "fever"), ("R06.02", "shortness of breath"), ("R10.9", "abdominal pain"),
-              ("R55", "syncope"), ("N17.9", "acute kidney injury"), ("R53.83", "fatigue"),
+              ("R05.9", "cough"), ("N17.9", "acute kidney injury"), ("R53.83", "fatigue"),
               ("D70.9", "neutropenia"), ("R11.2", "nausea and vomiting"))
+PRIMARY_CARE_REASONS = ("routine follow-up visit", "annual wellness examination", "visit for a sinus infection",
+                        "visit for low back pain", "visit for a cough", "visit for fatigue",
+                        "visit for a skin rash", "visit for knee pain")
+#: Telephone and portal contacts (never symptoms, results, or anything a note may not mention).
+TELEPHONE_REASONS = ("question about the time of an upcoming appointment", "request to reschedule a clinic visit",
+                     "question about where to go for a blood draw", "question about parking and directions to "
+                     "the clinic", "request for a copy of recent visit notes", "question about a seasonal "
+                     "influenza vaccine", "question about a mild cold with a runny nose", "follow-up call after a "
+                     "recent visit; the patient says they are doing about the same", "question about how to use "
+                     "the patient portal", "request to update a phone number and mailing address")
+TELEPHONE_PRE_REASONS = ("request to schedule a routine visit", "question about a seasonal influenza vaccine",
+                         "question about a mild cold with a runny nose", "request to reschedule an appointment",
+                         "question about a referral for a routine eye examination",
+                         "question about how to use the patient portal")
+#: Probability that a visit other than the consultation and the final visit is a lab-and-nurse visit.
+LAB_ONLY_PROB = 0.17
+NURSING_INTAKE_PROB = 0.6
+#: Telephone and portal contacts per 30 days before and after the diagnosis (before the patient multiplier).
+TELEPHONE_RATE_PRE = 0.25
+TELEPHONE_RATE_POST = 2.0
+#: Note types that state the day's core labs when labs were drawn, and the oncology clinic note types.
+LAB_NOTE_TYPES = ("primary_care", "consult", "progress", "ed", "admission", "inpatient_progress", "discharge")
+ONCOLOGY_NOTE_TYPES = ("consult", "progress")
+#: Order of notes written on the same day.
+SAME_DAY_ORDER = {"pathology": 0, "imaging": 1, "ed": 2, "admission": 3, "primary_care": 4, "consult": 4,
+                  "progress": 4, "inpatient_progress": 4, "nursing": 5, "social_work": 6, "telephone": 7,
+                  "discharge": 8}
 LONGITUDINAL_FEATURES = ("crcl_slope_180", "ed_visits_90", "pro_fatigue", "weight_change_180",
                          "ldh_jump_60", "platelet_nadir_180", "anc_cv_180", "days_since_discharge")
 PRESENCE_FEATURES = (
@@ -119,24 +144,44 @@ PRO_ONLY_FEATURES = (
 
 
 @dataclass
-class PatientStreams:
-    """One patient's observed events (days relative to index, all <= -1)."""
+class NoteEvent:
+    """One note-bearing encounter: what its note states (values come from the record that day)."""
+
+    day: int
+    note_type: str
+    reason: str = ""
+    #: States that day's core lab results.
+    labs: bool = False
+    #: States that day's ECOG performance status (oncology clinic notes).
+    ecog: bool = False
+    #: States the body weight (the final oncology note).
+    weight: bool = False
+    #: Lists that day's vital signs other than weight as encounter details.
+    vitals: bool = False
+    hospital_day: int = 0
+    admitted: bool = False
+    pre_diagnosis: bool = False
+
+
+@dataclass
+class PatientRecord:
+    """One patient's observed record (days relative to index, all <= -1)."""
 
     labs: list[dict[str, Any]] = field(default_factory=list)
     vitals: list[dict[str, Any]] = field(default_factory=list)
     pros: list[dict[str, Any]] = field(default_factory=list)
     encounters: list[dict[str, Any]] = field(default_factory=list)
     outpatient_days: list[int] = field(default_factory=list)
-    #: Days of the clinical (consult, progress, nursing) notes.
-    note_days: list[int] = field(default_factory=list)
-    #: Days of the pathology and imaging reports (before the first clinical note).
-    report_days: dict[str, int] = field(default_factory=dict)
+    notes: list[NoteEvent] = field(default_factory=list)
     ecog_by_day: dict[int, int] = field(default_factory=dict)
+    first_oncology: int = 0
+    final_visit: int = 0
+    diagnosis_day: int = 0
 
     def delivered_note_days(self) -> list[int]:
-        """Days of every note the corpus delivers (clinical notes and reports)."""
+        """Days of every note the corpus delivers (one per note event)."""
 
-        return sorted([*self.note_days, *self.report_days.values()])
+        return sorted(note.day for note in self.notes)
 
     def lab_series(self, component: str) -> list[tuple[int, float]]:
         out = []
@@ -162,8 +207,11 @@ class PatientStreams:
 
 
 @dataclass
-class LongitudinalWorld(World):
-    patients: list[PatientStreams] = field(default_factory=list)
+class RecordWorld(World):
+    """A corpus's patients with their simulated records."""
+
+    generator: str = "longitudinal"
+    patients: list[PatientRecord] = field(default_factory=list)
 
 
 def _ou(rng: np.random.Generator, n: int, theta: float, sigma: float) -> np.ndarray:
@@ -206,7 +254,7 @@ def _latent_paths(table: pd.DataFrame, context: ContextSpec, rng: np.random.Gene
     log_cr = (np.log(table["creatinine"].to_numpy())[:, None] + drift[:, None] * (t_years - 1.0)[None, :]
               + aki - aki[:, -1:] + _ou(rng, n, 1 / 20, 0.05))
 
-    # Cachexia: linear loss of the documented six-month percentage over days -180..0.
+    # Cachexia: linear loss of the six-month percentage over days -180..0.
     w_index = table["weight_kg"].to_numpy()
     loss = table["weight_loss_pct"].to_numpy() / 100.0
     w_start = w_index / (1.0 - loss)
@@ -250,7 +298,8 @@ def _visit_days(
         )
     )
     intensity = np.minimum(0.45, mult * (6 / 365) * (1 + 4 * np.exp(DAYS / 45.0)))
-    days = [int(d) for d, u in zip(DAYS, rng.random(DAYS.size)) if u < intensity[d + 365] and d <= -1]
+    hits = rng.random(DAYS.size) < intensity
+    days = [int(d) for d in DAYS[hits] if d <= -1]
     # Occasional outpatient close-monitoring burst (burden-driven or MCAR)
     burst_p = float(np.clip(0.15 + 0.14 * max(burden, 0.0) - 0.03 * ses_score, 0.04, 0.55))
     if rng.random() < burst_p:
@@ -273,52 +322,67 @@ def _ed_days(mu: np.ndarray, rng: np.random.Generator) -> list[int]:
 
     events = []
     excitation = 0.0
-    decay = np.exp(-1 / 20.0)
-    for t, day in enumerate(DAYS[:-1]):
+    decay = math.exp(-1 / 20.0)
+    u = rng.random(DAYS.size - 1)
+    for t in range(DAYS.size - 1):
         excitation *= decay
-        if rng.random() < min(0.5, mu[t] + excitation):
-            events.append(int(day))
+        if u[t] < min(0.5, mu[t] + excitation):
+            events.append(int(DAYS[t]))
             excitation += 0.4 / 20.0
     return events
 
 
-def _value(paths: dict[str, np.ndarray], name: str, i: int, day: int) -> float:
-    return float(paths[name][i, day + 365])
+def _round(value: float, decimals: int, lo: float = 0.0, hi: float = 1e6) -> float:
+    return float(round(min(max(value, lo), hi), decimals))
 
 
-def _panel_values(paths: dict[str, np.ndarray], table: pd.DataFrame, i: int, day: int,
-                  rng: np.random.Generator) -> dict[str, float]:
+class _Patient:
+    """Per-patient path and trait lookups (plain floats, for speed)."""
+
+    def __init__(self, paths: dict[str, np.ndarray], table: pd.DataFrame, i: int):
+        self.paths = {name: values[i] for name, values in paths.items()}
+        row = table.iloc[i]
+        self.F = float(row["latent_frailty"])
+        self.B = float(row["latent_burden"])
+        self.ses = int(row["ses_barrier_score"])
+        self.outside_care = bool(row["outside_fragmented_care"])
+        self.diabetes = float(bool(row["diabetes"]))
+        self.copd = float(bool(row["copd"]))
+        self.heart_failure = float(bool(row["heart_failure"]))
+        self.weight_loss_pct = float(row["weight_loss_pct"])
+        self.comorbidity_codes = [code for name, code in COMORBIDITY_ICD.items() if bool(row[name])]
+        self.creatinine_baseline = float(np.median(self.paths["creatinine"]))
+
+    def value(self, name: str, day: int) -> float:
+        return float(self.paths[name][day + 365])
+
+
+def _panel_values(p: _Patient, day: int, rng: np.random.Generator) -> dict[str, float]:
     """Observed values of every component on one day."""
 
-    def noisy(name: str, scale: float, mult: bool = True) -> float:
-        base = _value(paths, name, i, day)
-        return base * np.exp(rng.normal(0, scale)) if mult else base + rng.normal(0, scale)
-
-    infl = _value(paths, "inflammation", i, day)
-    anc = noisy("anc", 0.08)
-    lymph = 1.6 * np.exp(-0.3 * infl + rng.normal(0, 0.2))
-    hgb = noisy("hemoglobin", 0.25, mult=False)
-    creat = noisy("creatinine", 0.05)
+    z = rng.normal(0.0, 1.0, 20)
+    infl = p.value("inflammation", day)
+    anc = p.value("anc", day) * math.exp(0.08 * z[0])
+    lymph = 1.6 * math.exp(-0.3 * infl + 0.2 * z[1])
+    hgb = p.value("hemoglobin", day) + 0.25 * z[2]
+    creat = p.value("creatinine", day) * math.exp(0.05 * z[3])
+    alt = p.value("alt", day) * math.exp(0.10 * z[4])
     values = {
-        "neutrophils_abs": anc, "lymphocytes_abs": lymph, "wbc": anc + lymph + 0.8 + rng.normal(0, 0.2),
-        "hemoglobin": hgb, "hematocrit": 3.0 * hgb + rng.normal(0, 1.0), "platelets": noisy("platelets", 0.06),
-        "sodium": 139 + rng.normal(0, 2.5), "potassium": 4.2 + rng.normal(0, 0.35),
-        "chloride": 103 + rng.normal(0, 2.5), "co2": 25 + rng.normal(0, 2.0),
-        "bun": 15.0 * creat / 0.9 * np.exp(rng.normal(0, 0.15)), "creatinine": creat,
-        "glucose": 100 + 30 * float(table["diabetes"].iat[i]) + rng.normal(0, 18),
-        "calcium": 9.3 + rng.normal(0, 0.35), "albumin": noisy("albumin", 0.12, mult=False),
-        "bilirubin": noisy("bilirubin", 0.08), "alt": noisy("alt", 0.10),
-        "ldh": noisy("ldh", 0.05), "alp": 90 * np.exp(0.3 * _value(paths, "burden", i, day) + rng.normal(0, 0.2)),
+        "neutrophils_abs": anc, "lymphocytes_abs": lymph, "wbc": anc + lymph + 0.8 + 0.2 * z[5],
+        "hemoglobin": hgb, "hematocrit": 3.0 * hgb + 1.0 * z[6],
+        "platelets": p.value("platelets", day) * math.exp(0.06 * z[7]),
+        "sodium": 139 + 2.5 * z[8], "potassium": 4.2 + 0.35 * z[9],
+        "chloride": 103 + 2.5 * z[10], "co2": 25 + 2.0 * z[11],
+        "bun": 15.0 * creat / 0.9 * math.exp(0.15 * z[12]), "creatinine": creat,
+        "glucose": 100 + 30 * p.diabetes + 18 * z[13],
+        "calcium": 9.3 + 0.35 * z[14], "albumin": p.value("albumin", day) + 0.12 * z[15],
+        "bilirubin": p.value("bilirubin", day) * math.exp(0.08 * z[16]), "alt": alt,
+        "ldh": p.value("ldh", day) * math.exp(0.05 * z[17]),
+        "alp": 90 * math.exp(0.3 * p.value("burden", day) + 0.2 * z[18]),
+        "ast": alt * math.exp(0.05 + 0.15 * z[19]),
     }
-    values["ast"] = values["alt"] * np.exp(rng.normal(0.05, 0.15))
-    clips = {"albumin": (1.8, 5.2), "hemoglobin": (6.5, 17.5), "creatinine": (0.4, 6.0),
-             "platelets": (5, 900), "neutrophils_abs": (0.1, 25), "bilirubin": (0.1, 15), "alt": (5, 400),
-             "ldh": (90, 3000)}
-    out = {}
-    for name, value in values.items():
-        lo, hi = clips.get(name, (0.0, 1e6))
-        out[name] = float(np.round(np.clip(value, lo, hi), COMPONENT_DECIMALS[name]))
-    return out
+    return {name: _round(value, COMPONENT_DECIMALS[name], *COMPONENT_CLIPS.get(name, (0.0, 1e6)))
+            for name, value in values.items()}
 
 
 def _lab_event(day: int, panel: str, components: tuple[str, ...], values: dict[str, float]) -> dict[str, Any]:
@@ -327,28 +391,26 @@ def _lab_event(day: int, panel: str, components: tuple[str, ...], values: dict[s
     return {"day_from_index": int(day), "panel": panel, "results": results}
 
 
-def _vitals(paths: dict[str, np.ndarray], i: int, day: int, rng: np.random.Generator,
-            setting: str) -> dict[str, Any]:
-    infl = _value(paths, "inflammation", i, day)
+def _vitals(p: _Patient, day: int, rng: np.random.Generator, setting: str) -> dict[str, Any]:
+    z = rng.normal(0.0, 1.0, 7)
+    infl = p.value("inflammation", day)
     acute = setting in ("emergency", "inpatient")
     return {
         "day_from_index": int(day),
-        "weight_kg": float(np.round(_value(paths, "weight", i, day) + rng.normal(0, 0.3), 1)),
-        "temperature_c": float(np.round(36.8 + 0.15 * infl + (0.8 if acute else 0) * rng.random()
-                                        + rng.normal(0, 0.2), 1)),
-        "systolic_mmhg": int(np.round(124 + rng.normal(0, 14))),
-        "diastolic_mmhg": int(np.round(76 + rng.normal(0, 9))),
-        "pulse_bpm": int(np.round(78 + 4 * infl + (10 if acute else 0) + rng.normal(0, 9))),
-        "respirations_per_min": int(np.round(16 + rng.normal(0, 2))),
-        "spo2_pct": int(np.clip(np.round(97 - (2 if acute else 0) + rng.normal(0, 1.5)), 85, 100)),
+        "weight_kg": float(round(p.value("weight", day) + 0.3 * float(z[0]), 1)),
+        "temperature_c": float(round(36.8 + 0.15 * infl + (0.8 if acute else 0) * rng.random() + 0.2 * float(z[1]), 1)),
+        "systolic_mmhg": int(round(124 + 14 * z[2])),
+        "diastolic_mmhg": int(round(76 + 9 * z[3])),
+        "pulse_bpm": int(round(78 + 4 * infl + (10 if acute else 0) + 9 * z[4])),
+        "respirations_per_min": int(round(16 + 2 * z[5])),
+        "spo2_pct": int(min(max(round(97 - (2 if acute else 0) + 1.5 * z[6]), 85), 100)),
     }
 
 
-def _pro_form(paths: dict[str, np.ndarray], table: pd.DataFrame, i: int, day: int,
-              rng: np.random.Generator) -> dict[str, Any]:
-    burden = _value(paths, "burden", i, day)
-    fatigue = _value(paths, "fatigue", i, day)
-    copd = float(table["copd"].iat[i])
+def _pro_form(p: _Patient, day: int, rng: np.random.Generator) -> dict[str, Any]:
+    burden = p.value("burden", day)
+    fatigue = p.value("fatigue", day)
+    copd = p.copd
     latents = {
         ("fatigue", "severity"): fatigue,
         ("fatigue", "interference"): fatigue - 0.3,
@@ -359,130 +421,208 @@ def _pro_form(paths: dict[str, np.ndarray], table: pd.DataFrame, i: int, day: in
         ("general_pain", "frequency"): 1.5 * burden - 0.2,
         ("general_pain", "severity"): 1.4 * burden - 0.3,
         ("general_pain", "interference"): 1.3 * burden - 0.5,
-        ("decreased_appetite", "severity"): 1.2 * burden + 0.02 * float(table["weight_loss_pct"].iat[i]) - 0.4,
+        ("decreased_appetite", "severity"): 1.2 * burden + 0.02 * p.weight_loss_pct - 0.4,
         ("decreased_appetite", "interference"): 1.0 * burden - 0.6,
     }
+    z = rng.normal(0.0, 0.5, len(PRO_ITEMS))
     responses = []
-    for symptom, attribute in PRO_ITEMS:
-        score = int(np.clip(np.round(latents[(symptom, attribute)] + 1.0 + rng.normal(0, 0.5)), 0, 4))
+    for k, (symptom, attribute) in enumerate(PRO_ITEMS):
+        score = int(min(max(round(latents[(symptom, attribute)] + 1.0 + z[k]), 0), 4))
         responses.append({"symptom": symptom, "attribute": attribute, "score": score})
     return {"day_from_index": int(day), "instrument": PRO_INSTRUMENT, "recall_days": RECALL_DAYS,
             "responses": responses}
 
 
-def _patient_streams(paths: dict[str, np.ndarray], table: pd.DataFrame, context: ContextSpec, i: int,
-                     rng: np.random.Generator) -> PatientStreams:
-    out = PatientStreams()
-    F = float(table["latent_frailty"].iat[i])
-    B = float(table["latent_burden"].iat[i])
-    ses_score = int(table["ses_barrier_score"].iat[i]) if "ses_barrier_score" in table.columns else 0
-    outside_care = bool(table["outside_fragmented_care"].iat[i]) if "outside_fragmented_care" in table.columns else False
+def _ed_reason(p: _Patient, values: dict[str, float], vitals: dict[str, Any],
+               rng: np.random.Generator) -> tuple[str, str]:
+    """A presenting complaint weighted by that day's values (``ED_REASONS`` order)."""
 
-    visits = _visit_days(B, ses_score, outside_care, rng)
-    visit_set = set(visits)
+    weights = np.array([
+        1.0 + 4.0 * (vitals["temperature_c"] >= 38.0),
+        1.0 + 1.5 * p.copd + 1.5 * p.heart_failure,
+        1.0,
+        0.8 + 1.0 * p.copd,
+        0.2 + 5.0 * (values["creatinine"] >= 1.5 * p.creatinine_baseline),
+        0.8 + 2.0 * (values["hemoglobin"] < 9.0),
+        0.05 + 6.0 * (values["neutrophils_abs"] < 1.0),
+        1.0,
+    ])
+    return ED_REASONS[int(rng.choice(len(ED_REASONS), p=weights / weights.sum()))]
+
+
+def _telephone_days(p: _Patient, diagnosis_day: int, blocked: set[int], rng: np.random.Generator) -> list[int]:
+    """Telephone and portal contact days: sparse before the diagnosis, denser after it and near index."""
+
+    mult = float(np.clip(math.exp(0.30 * p.F + 0.30 * p.B - 0.15 * p.ses + rng.normal(0.0, 0.45)), 0.2, 4.0))
+    days = DAYS[:-1]
+    post = days >= diagnosis_day
+    rate = np.where(post, TELEPHONE_RATE_POST * (1.0 + np.exp(days / 30.0)), TELEPHONE_RATE_PRE) / 30.0
+    hits = rng.random(days.size) < np.minimum(0.5, mult * rate)
+    return [int(d) for d in days[hits] if int(d) not in blocked]
+
+
+def _patient_record(p: _Patient, context: ContextSpec, rng: np.random.Generator, *,
+                    with_pros: bool) -> PatientRecord:
+    out = PatientRecord()
+    visits = _visit_days(p.B, p.ses, p.outside_care, rng)
     final = visits[-1]
-    # Acute ED rate increases with frailty, burden, and access barriers (poor outpatient control).
-    mu = 0.55 / 365 * np.exp(0.45 * F + 0.45 * B + 0.20 * ses_score + 0.8 * paths["burden"][i])
-    ed = [d for d in _ed_days(mu, rng) if d not in visit_set]
-    comorbidity_codes = [code for name, code in COMORBIDITY_ICD.items() if bool(table[name].iat[i])]
+    first_oncology = next((d for d in visits if d >= -150), visits[0])
+    out.first_oncology, out.final_visit = first_oncology, final
 
-    events: list[tuple[int, int, str]] = [(d, 0, "outpatient") for d in visits]
-    events += [(d, 1, "emergency") for d in ed]
-    inpatient_stay_days: set[int] = set()
-    discharge_days_seen: set[int] = set()
-    for d in ed:
-        if d <= -10 and rng.random() < min(0.75, 0.38 + 0.12 * F + 0.08 * B):
+    # Acute ED rate increases with frailty, burden, and access barriers (poor outpatient control).
+    mu = 0.55 / 365 * np.exp(0.45 * p.F + 0.45 * p.B + 0.20 * p.ses + 0.8 * p.paths["burden"])
+    visit_set = set(visits)
+    ed_candidates = [d for d in _ed_days(mu, rng) if d not in visit_set]
+
+    # Admissions from the ED; later ED and outpatient visits inside a stay do not happen.
+    ed_days: list[int] = []
+    stays: dict[int, int] = {}  # admission day -> discharge day
+    inpatient_days: set[int] = set()
+    for d in ed_candidates:
+        if d in inpatient_days or any(a <= d <= b for a, b in stays.items()):
+            continue
+        ed_days.append(d)
+        if d <= -10 and rng.random() < min(0.75, 0.38 + 0.12 * p.F + 0.08 * p.B):
             los = int(rng.integers(3, 8))
             discharge = min(-2, d + los)
-            if discharge > d and discharge not in visit_set and discharge not in discharge_days_seen:
-                discharge_days_seen.add(discharge)
-                events.append((discharge, 2, "inpatient"))
-                for h_day in range(d + 1, discharge + 1):
-                    if h_day not in visit_set:
-                        inpatient_stay_days.add(h_day)
+            if discharge > d and not (d <= first_oncology <= discharge) and not (d <= final <= discharge):
+                stays[d] = discharge
+                inpatient_days.update(range(d + 1, discharge + 1))
+    visits = [d for d in visits if d not in inpatient_days]
+    lab_only = {d for d in visits if d not in (first_oncology, final) and rng.random() < LAB_ONLY_PROB}
 
-    first_oncology = next((d for d in visits if d >= -150), visits[0])
-    lab_vital_days_seen: set[int] = set()
+    report_days = report_note_days(context, first_oncology, rng)
+    diagnosis_day = min(report_days.values()) if report_days else first_oncology
+    out.diagnosis_day = diagnosis_day
 
-    for day, _, setting in sorted(events):
-        values = _panel_values(paths, table, i, day, rng)
-        if setting == "outpatient":
-            is_final = day == final
-            if is_final or rng.random() < 0.9:
-                out.labs.append(_lab_event(day, "CBC_DIFF", CBC_DIFF, values))
-            if is_final or rng.random() < 0.7:
-                out.labs.append(_lab_event(day, "CMP", CMP, values))
-            elif rng.random() < 0.25:
-                out.labs.append(_lab_event(day, "BMP", BMP, values))
-            if is_final or rng.random() < 0.6:
-                out.labs.append(_lab_event(day, LDH_PANEL, ("ldh",), values))
-            out.vitals.append(_vitals(paths, i, day, rng, setting))
-            lab_vital_days_seen.add(day)
-            cpt = "99205" if day == first_oncology else str(rng.choice(["99214", "99215"]))
-            out.encounters.append({"day_from_index": int(day), "setting": "outpatient",
-                                   "icd10cm": [context.icd10, *comorbidity_codes], "cpt": [cpt]})
-            out.outpatient_days.append(day)
-        elif setting == "emergency":
+    def cancer_codes(day: int) -> list[str]:
+        return [context.icd10] if day >= diagnosis_day else []
+
+    notes: list[NoteEvent] = []
+    lab_days: set[int] = set()
+
+    # Outpatient visits: labs, vitals, an encounter, and (unless lab-and-nurse only) a note.
+    for day in visits:
+        values = _panel_values(p, day, rng)
+        is_final = day == final
+        drew = False
+        if is_final or rng.random() < 0.9:
             out.labs.append(_lab_event(day, "CBC_DIFF", CBC_DIFF, values))
+            drew = True
+        if is_final or rng.random() < 0.7:
+            out.labs.append(_lab_event(day, "CMP", CMP, values))
+            drew = True
+        elif rng.random() < 0.25:
             out.labs.append(_lab_event(day, "BMP", BMP, values))
-            out.vitals.append(_vitals(paths, i, day, rng, setting))
-            lab_vital_days_seen.add(day)
-            code, _ = ED_REASONS[int(rng.integers(len(ED_REASONS)))]
-            out.encounters.append({"day_from_index": int(day), "setting": "emergency",
-                                   "icd10cm": [code, context.icd10], "cpt": [str(rng.choice(["99284", "99285"]))]})
+            drew = True
+        if is_final or rng.random() < 0.6:
+            out.labs.append(_lab_event(day, LDH_PANEL, ("ldh",), values))
+            drew = True
+        if drew:
+            lab_days.add(day)
+        out.vitals.append(_vitals(p, day, rng, "outpatient"))
+        if day in lab_only:
+            cpt = "99211"
+        elif day == first_oncology:
+            cpt = "99205"
+        elif day < first_oncology:
+            cpt = str(rng.choice(["99213", "99214"]))
         else:
-            code, _ = ED_REASONS[int(rng.integers(len(ED_REASONS)))]
-            out.encounters.append({"day_from_index": int(day), "setting": "inpatient",
-                                   "icd10cm": [code, context.icd10], "cpt": ["99238"]})
-
-    # Emit daily inpatient CBC_DIFF + BMP + vitals across hospital stays (true delta=1 bursts).
-    for h_day in sorted(inpatient_stay_days):
-        if h_day in lab_vital_days_seen:
+            cpt = str(rng.choice(["99214", "99215"]))
+        out.encounters.append({"day_from_index": int(day), "setting": "outpatient",
+                               "icd10cm": [*cancer_codes(day), *p.comorbidity_codes], "cpt": [cpt]})
+        out.outpatient_days.append(day)
+        if day in lab_only:
             continue
-        values = _panel_values(paths, table, i, h_day, rng)
-        out.labs.append(_lab_event(h_day, "CBC_DIFF", CBC_DIFF, values))
-        out.labs.append(_lab_event(h_day, "BMP", BMP, values))
-        out.vitals.append(_vitals(paths, i, h_day, rng, "inpatient"))
-        lab_vital_days_seen.add(h_day)
+        if day < first_oncology:
+            notes.append(NoteEvent(day, "primary_care", reason=str(rng.choice(PRIMARY_CARE_REASONS)),
+                                   labs=drew, vitals=True))
+        else:
+            notes.append(NoteEvent(day, "consult" if day == first_oncology else "progress", labs=drew,
+                                   ecog=True, weight=is_final, vitals=True))
+            out.ecog_by_day[day] = int(min(max(round(p.value("ecog", day)), 0), 4))
+
+    # Emergency visits, and admissions with daily inpatient labs and vitals.
+    for day in ed_days:
+        values = _panel_values(p, day, rng)
+        out.labs.append(_lab_event(day, "CBC_DIFF", CBC_DIFF, values))
+        out.labs.append(_lab_event(day, "BMP", BMP, values))
+        lab_days.add(day)
+        vitals = _vitals(p, day, rng, "emergency")
+        out.vitals.append(vitals)
+        code, reason = _ed_reason(p, values, vitals, rng)
+        out.encounters.append({"day_from_index": int(day), "setting": "emergency",
+                               "icd10cm": [code, *cancer_codes(day)], "cpt": [str(rng.choice(["99284", "99285"]))]})
+        admitted = day in stays
+        notes.append(NoteEvent(day, "ed", reason=reason, labs=True, vitals=True, admitted=admitted))
+        if not admitted:
+            continue
+        discharge = stays[day]
+        notes.append(NoteEvent(day, "admission", reason=reason, labs=True, vitals=True, hospital_day=1))
+        for h_day in range(day + 1, discharge + 1):
+            values = _panel_values(p, h_day, rng)
+            out.labs.append(_lab_event(h_day, "CBC_DIFF", CBC_DIFF, values))
+            out.labs.append(_lab_event(h_day, "BMP", BMP, values))
+            lab_days.add(h_day)
+            out.vitals.append(_vitals(p, h_day, rng, "inpatient"))
+            kind = "discharge" if h_day == discharge else "inpatient_progress"
+            notes.append(NoteEvent(h_day, kind, reason=reason, labs=True, vitals=kind == "inpatient_progress",
+                                   hospital_day=h_day - day + 1))
+        out.encounters.append({"day_from_index": int(discharge), "setting": "inpatient",
+                               "icd10cm": [code, *cancer_codes(discharge)], "cpt": ["99238"]})
+
+    # Nursing intake with the consultation; a social-work assessment at one later oncology visit.
+    if rng.random() < NURSING_INTAKE_PROB:
+        notes.append(NoteEvent(first_oncology, "nursing"))
+    if rng.random() < float(expit(-1.0 + 0.6 * p.ses)):
+        later = [n.day for n in notes if n.note_type == "progress"]
+        day = int(rng.choice(later)) if later else first_oncology
+        notes.append(NoteEvent(day, "social_work"))
+
+    # Telephone and portal contacts on days with no other note and no hospital stay.
+    blocked = {n.day for n in notes} | inpatient_days | set(ed_days) | set(visits)
+    for day in _telephone_days(p, diagnosis_day, blocked, rng):
+        pool = TELEPHONE_REASONS if day >= diagnosis_day else TELEPHONE_PRE_REASONS
+        notes.append(NoteEvent(day, "telephone", reason=str(rng.choice(pool))))
+
+    for kind, day in report_days.items():
+        notes.append(NoteEvent(int(day), kind))
+    for note in notes:
+        note.pre_diagnosis = note.day < diagnosis_day
+        note.labs = note.labs and note.day in lab_days
+    out.notes = sorted(notes, key=lambda n: (n.day, SAME_DAY_ORDER[n.note_type]))
 
     out.labs.sort(key=lambda e: e["day_from_index"])
     out.vitals.sort(key=lambda e: e["day_from_index"])
     out.encounters.sort(key=lambda e: e["day_from_index"])
+    out.outpatient_days.sort()
 
-    # Informative + MCAR PRO-CTCAE completion & drop-off (including 0-PRO patients).
-    p_no_pro_info = float(expit(-2.45 + 0.55 * ses_score + 0.25 * F))
-    mcar_no_pro = rng.random() < 0.08
-    if (not mcar_no_pro) and (rng.random() >= p_no_pro_info):
-        pat_mcar = float(rng.normal(0.0, 0.70))
-        # Candidate PRO days: outpatient visits plus biweekly home portal check-ins in [-175, -1].
-        portal_days = [int(d) for d in range(-175, 0, 14) if d not in visit_set]
-        cand_days = sorted(set(visits) | set(portal_days))
-        for day in cand_days:
-            fat_d = _value(paths, "fatigue", i, day)
-            if day < -60:
-                p_comp = float(expit(0.65 - 0.22 * ses_score + pat_mcar))
-            else:
-                p_comp = float(
-                    expit(0.45 - 0.55 * F - 0.45 * B - 0.28 * ses_score - 0.60 * float(fat_d > 2.2) + pat_mcar)
-                )
-            if rng.random() < p_comp:
-                out.pros.append(_pro_form(paths, table, i, day, rng))
-        out.pros.sort(key=lambda e: e["day_from_index"])
-
-    # Notes: first oncology visit (consult), a burden/access/MCAR subset of intermediate visits, and final visit.
-    later = [d for d in visits if first_oncology < d < final]
-    if later:
-        keep_prob = float(np.clip(0.50 + 0.14 * B - 0.10 * ses_score + rng.normal(0.0, 0.15), 0.10, 0.92))
-        picks = [int(d) for d in later if rng.random() < keep_prob]
-        if len(picks) > 5:
-            picks = sorted(int(d) for d in rng.choice(picks, size=5, replace=False))
-    else:
-        picks = []
-    out.note_days = sorted({first_oncology, *picks, final})
-    for day in out.note_days:
-        out.ecog_by_day[day] = int(np.clip(np.round(_value(paths, "ecog", i, day)), 0, 4))
-    out.report_days = report_note_days(context, out.note_days[0], rng)
+    if with_pros:
+        _add_pros(out, p, visits, rng)
     return out
+
+
+def _add_pros(out: PatientRecord, p: _Patient, visits: list[int], rng: np.random.Generator) -> None:
+    """Informative + MCAR PRO-CTCAE completion and drop-off (including 0-PRO patients)."""
+
+    p_no_pro_info = float(expit(-2.45 + 0.55 * p.ses + 0.25 * p.F))
+    mcar_no_pro = rng.random() < 0.08
+    if mcar_no_pro or rng.random() < p_no_pro_info:
+        return
+    pat_mcar = float(rng.normal(0.0, 0.70))
+    visit_set = set(visits)
+    # Candidate PRO days: outpatient visits plus biweekly home portal check-ins in [-175, -1].
+    portal_days = [int(d) for d in range(-175, 0, 14) if d not in visit_set]
+    for day in sorted(visit_set | set(portal_days)):
+        fat_d = p.value("fatigue", day)
+        if day < -60:
+            p_comp = float(expit(0.65 - 0.22 * p.ses + pat_mcar))
+        else:
+            p_comp = float(expit(0.45 - 0.55 * p.F - 0.45 * p.B - 0.28 * p.ses - 0.60 * float(fat_d > 2.2)
+                                 + pat_mcar))
+        if rng.random() < p_comp:
+            out.pros.append(_pro_form(p, day, rng))
+    out.pros.sort(key=lambda e: e["day_from_index"])
 
 
 def _window(series: list[tuple[int, float]], lo: int, hi: int) -> list[tuple[int, float]]:
@@ -499,17 +639,42 @@ def _pro_item_series(pros: list[dict[str, Any]], symptom: str, attribute: str) -
     return out
 
 
-def observed_features(table: pd.DataFrame, patients: list[PatientStreams]) -> pd.DataFrame:
+def latest_lab_days(record: PatientRecord) -> dict[str, int]:
+    """Day of each core lab's latest result; every one falls on a lab-reporting note's day."""
+
+    out = {}
+    noted = {n.day for n in record.notes if n.labs}
+    for component, lab in CORE_COMPONENTS.items():
+        day = record.lab_series(component)[-1][0]
+        if day not in noted:
+            raise AssertionError(f"the latest {lab} result (day {day}) is not on a lab-reporting note's day")
+        out[lab] = day
+    return out
+
+
+def documented_note_values(record: PatientRecord) -> dict[str, float]:
+    """What a notes-only record documents: latest note-stated labs, ECOG, weight, and note cadence."""
+
+    row: dict[str, float] = {}
+    for lab, day in latest_lab_days(record).items():
+        row[lab] = record.labs_on(day)[LABS[lab].component]
+    row["ecog"] = float(record.ecog_by_day[record.final_visit])
+    row["weight_kg"] = float(record.vital_on(record.final_visit)["weight_kg"])
+    row["note_count_180"], row["note_burst_14d"] = note_cadence(record.delivered_note_days())
+    return row
+
+
+def observed_features(table: pd.DataFrame, patients: list[PatientRecord]) -> pd.DataFrame:
     """Latest observed clinical values, L-class features, presence/burst features, and PRO-only features."""
 
     rows = []
     for i, streams in enumerate(patients):
         row: dict[str, float] = {}
-        for component, lab in CORE_COMPONENTS.items():
-            row[lab] = streams.lab_series(component)[-1][1]
+        for lab, day in latest_lab_days(streams).items():
+            row[lab] = streams.labs_on(day)[LABS[lab].component]
         weights = [(e["day_from_index"], e["weight_kg"]) for e in streams.vitals]
         row["weight_kg"] = weights[-1][1]
-        row["ecog"] = streams.ecog_by_day[streams.note_days[-1]]
+        row["ecog"] = float(streams.ecog_by_day[streams.final_visit])
 
         age, male = float(table["age"].iat[i]), bool(table["male"].iat[i])
         weight_by_day = dict(weights)
@@ -578,9 +743,8 @@ def observed_features(table: pd.DataFrame, patients: list[PatientStreams]) -> pd
         lab_prev_150 = sum(1 for d in lab_days if -180 <= d < -30)
         row["lab_cadence_ratio"] = float((lab_30 + 0.5) / (lab_prev_150 / 5.0 + 0.5))
 
-        # Note cadence & cross-modal co-bursting over every delivered note (clinical notes and
-        # reports) and {labs, vitals, encounters}, excluding PROs so P3_cross is the same on
-        # longitudinal and longitudinal_no_pros.
+        # Note cadence & cross-modal co-bursting over every delivered note and {labs, vitals,
+        # encounters}, excluding PROs so P3_cross is the same on longitudinal and longitudinal_no_pros.
         vit_days = sorted({int(e["day_from_index"]) for e in streams.vitals})
         enc_days = sorted({int(e["day_from_index"]) for e in streams.encounters})
         note_days = streams.delivered_note_days()
@@ -591,16 +755,48 @@ def observed_features(table: pd.DataFrame, patients: list[PatientStreams]) -> pd
     return pd.DataFrame(rows, index=table.index)
 
 
-def sample_longitudinal(context: ContextSpec, n: int, rng: np.random.Generator) -> LongitudinalWorld:
-    static = sample_world(context, n, rng, with_visits=False)
-    table = static.table
+def _simulate(context: ContextSpec, n: int, rng: np.random.Generator, *,
+              with_pros: bool) -> tuple[pd.DataFrame, list[PatientRecord]]:
+    table = sample_traits(context, n, rng).table
     paths = _latent_paths(table, context, rng)
-    patients = [_patient_streams(paths, table, context, i, rng) for i in range(n)]
+    patients = [_patient_record(_Patient(paths, table, i), context, rng, with_pros=with_pros) for i in range(n)]
+    return table, patients
+
+
+def sample_longitudinal(context: ContextSpec, n: int, rng: np.random.Generator) -> RecordWorld:
+    """Records of a ``longitudinal`` corpus: notes plus the four structured streams."""
+
+    table, patients = _simulate(context, n, rng, with_pros=True)
     observed = observed_features(table, patients)
     for column in observed.columns:
         table[column] = observed[column].to_numpy()
     add_derived(table)
-    return LongitudinalWorld(context=context, table=table, histories=[{} for _ in range(n)], patients=patients)
+    return RecordWorld(context=context, table=table, generator="longitudinal", patients=patients)
+
+
+def sample_notes_only(context: ContextSpec, n: int, rng: np.random.Generator) -> RecordWorld:
+    """Records of a ``notes_only`` corpus: the same encounters, documented by the notes alone.
+
+    The table's labs, ECOG, and weight are the values the notes state, and its
+    note-cadence columns count the delivered notes; no stream summary exists.
+    """
+
+    table, patients = _simulate(context, n, rng, with_pros=False)
+    documented = pd.DataFrame([documented_note_values(record) for record in patients], index=table.index)
+    for column in documented.columns:
+        table[column] = documented[column].to_numpy()
+    add_derived(table)
+    return RecordWorld(context=context, table=table, generator="notes_only", patients=patients)
+
+
+def sample_records(generator: str, context: ContextSpec, n: int, rng: np.random.Generator) -> RecordWorld:
+    """Records of a rendered generator's corpus (``notes_only`` or ``longitudinal``)."""
+
+    if generator == "notes_only":
+        return sample_notes_only(context, n, rng)
+    if generator == "longitudinal":
+        return sample_longitudinal(context, n, rng)
+    raise ValueError(f"{generator!r} is not a rendered generator")
 
 
 def _with_deltas(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -614,7 +810,7 @@ def _with_deltas(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def stream_columns(world: LongitudinalWorld, i: int) -> dict[str, list[dict[str, Any]]]:
+def stream_columns(world: RecordWorld, i: int) -> dict[str, list[dict[str, Any]]]:
     """The structured stream columns of patient ``i`` (``notes`` is added after rendering)."""
 
     streams = world.patients[i]
@@ -624,89 +820,3 @@ def stream_columns(world: LongitudinalWorld, i: int) -> dict[str, list[dict[str,
         "vitals": _with_deltas(streams.vitals),
         "pros": _with_deltas(streams.pros),
     }
-
-
-def build_longitudinal_plan(world: LongitudinalWorld, i: int, patient_id: str,
-                            rng: np.random.Generator) -> NotePlan:
-    """Notes on a subset of outpatient visits; every number equals the stream value that day."""
-
-    context = world.context
-    row = world.table.iloc[i]
-    streams = world.patients[i]
-    days = streams.note_days
-    types = ["consult"] + ["progress"] * (len(days) - 1)
-    if len(days) >= 3 and rng.random() < 0.4:
-        types[int(rng.integers(1, len(days) - 1))] = "nursing"
-    notes = [NoteSpec(index=-1, day=int(d), note_type=t, style=_style(rng))
-             for d, t in zip(days, types)]
-    consult, final = notes[0], notes[-1]
-
-    consult.facts.append(Fact("demographics:age", "causal", "age", f"{int(row['age'])}-year-old",
-                              numeric_check(row["age"], 0, AGE_TERMS)))
-    consult.facts.append(Fact("demographics:sex", "causal", "male", "man" if row["male"] else "woman",
-                              {"type": "pattern", "patterns": list(MALE_PATTERNS if row["male"] else FEMALE_PATTERNS)}))
-    consult.facts.append(Fact("vitals:height", "causal", "height_cm", f"Height {int(row['height_cm'])} cm",
-                              numeric_check(row["height_cm"], 0, ("height", "ht", "cm"))))
-
-    latest_day = {lab: streams.lab_series(spec.component)[-1][0] for lab, spec in LABS.items()}
-    last_weight_day = streams.vitals[-1]["day_from_index"]
-    for note in notes:
-        values = streams.labs_on(note.day)
-        for lab, spec in LABS.items():
-            if spec.component in values:
-                value = values[spec.component]
-                kind = "causal" if note.day == latest_day[lab] else "superseded"
-                note.facts.append(Fact(f"lab:{lab}:{note.day}", kind, lab,
-                                       f"{LAB_LABELS[lab]} {fmt(value, spec.decimals)} {spec.unit}",
-                                       numeric_check(value, spec.decimals, spec.terms, unit=spec.unit, strict=True)))
-        ecog = streams.ecog_by_day[note.day]
-        note.facts.append(Fact(f"ecog:{note.day}", "causal" if note is final else "superseded", "ecog",
-                               f"ECOG performance status {ecog}", numeric_check(ecog, 0, ECOG_TERMS, strict=True)))
-    vital = streams.vital_on(final.day)
-    final.facts.append(Fact("vitals:weight", "causal" if final.day == last_weight_day else "superseded",
-                            "weight_kg", f"Weight {fmt(vital['weight_kg'], 1)} kg",
-                            numeric_check(vital["weight_kg"], 1, ("weight", "wt", "kg"))))
-
-    for item in COMORBIDITIES:
-        consult.facts.append(binary_facts(item, bool(row[item.name]), "comorbidity"))
-    grade = int(row["neuropathy_grade"])
-    if grade == 0:
-        consult.facts.append(Fact("comorbidity:neuropathy", "negation", "neuropathy_grade", "no peripheral neuropathy",
-                                  {"type": "negated", "terms": list(NEUROPATHY_TERMS), "patterns": []}))
-    else:
-        roman = {1: "I", 2: "II", 3: "III"}[grade]
-        consult.facts.append(Fact("comorbidity:neuropathy", "causal", "neuropathy_grade",
-                                  f"grade {grade} peripheral neuropathy",
-                                  {"type": "pattern",
-                                   "patterns": [rf"grade\s*(?:{grade}|{roman})\b[^.\n]{{0,40}}neuropath",
-                                                rf"neuropath[^.\n]{{0,40}}grade\s*(?:{grade}|{roman})\b"]}))
-    consult.facts.append(Fact("history:medication_count", "causal", "medication_count",
-                              medication_text(int(row['medication_count'])),
-                              numeric_check(row["medication_count"], 0, ("medication", "medications", "meds",
-                                                                          "prescription", "prescriptions"))))
-    nursing = [n for n in notes if n.note_type == "nursing"]
-    for item in DEFICITS:
-        target = nursing[0] if nursing else notes[int(rng.integers(len(notes)))]
-        target.facts.append(binary_facts(item, bool(row[item.name]), "deficit"))
-
-    ses_target = nursing[0] if nursing else consult
-    ses_target.facts.append(insurance_fact(str(row["insurance_tier"])))
-    for item in SES_BINARY:
-        ses_target.facts.append(binary_facts(item, bool(row[item.name]), "ses"))
-
-    for name in ("pack_years", "alcohol_per_week", "weight_loss_pct"):
-        if bool(row[f"doc_{name}"]):
-            target = consult if name != "weight_loss_pct" else final
-            target.facts.append(mnar_fact(name, float(row[name])))
-
-    # Report days were sampled with the streams, so the note-cadence features count these notes.
-    reports = {kind: NoteSpec(index=-1, day=int(day), note_type=kind, style=_style(rng))
-               for kind, day in streams.report_days.items()}
-    for spec in context.features:
-        reports.get(spec.note_type, consult).facts.append(feature_fact(spec, row[spec.name]))
-
-    all_notes = sorted([*notes, *reports.values()], key=lambda n: n.day)
-    for index, note in enumerate(all_notes):
-        note.index = index
-        note.facts.extend(_distractors(note.note_type, rng))
-    return NotePlan(patient_id=patient_id, cancer=context.cancer, setting=context.setting, notes=all_notes)

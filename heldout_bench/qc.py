@@ -1,4 +1,4 @@
-"""Deterministic note checks (spec section 6).
+"""Deterministic note checks (spec section 5).
 
 ``check_note`` evaluates every checked fact of a note on its rendered text and
 scans it for forbidden content; ``check_patient`` adds the latest-value
@@ -17,11 +17,11 @@ ordering check across notes. Fact checks:
   between them) or followed by ``: negative``, ``none``, ``absent``, or
   ``denied``.
 
-Strict lab checks also flag a lab or ECOG value written in a note that has
-no fact for it, and any value of the other laboratory tests (no plan lists
-them). Contradiction checks flag a note without a finding's fact that denies a
-present comorbidity, deficit, or SES barrier, or that names an insurance tier
-other than the patient's.
+Strict lab checks also flag a lab, ECOG, or body-weight value written in a
+note that has no fact for it, and any value of the other laboratory tests (no
+plan lists them). Contradiction checks flag a note without a finding's fact
+that denies a present comorbidity, deficit, or SES barrier, that affirms an
+absent comorbidity, or that names an insurance tier other than the patient's.
 """
 
 from __future__ import annotations
@@ -60,7 +60,7 @@ OUTCOME_PATTERNS = (
     r"\bprognos", r"\brelapse",
 )
 PLAN_PATTERNS = (
-    r"will receive", r"plan(?:s|ned)? to (?:start|begin|initiate|treat|give)", r"randomi[sz]",
+    r"will receive(?! (?:a |an )?(?:call|message|reply|letter|copy|reminder|text))", r"plan(?:s|ned)? to (?:start|begin|initiate|treat|give)", r"randomi[sz]",
     r"treatment arm", r"study arm", r"clinical trial", r"regimen", r"cycle \d", r"\bc\d d\d\b",
 )
 FATAL_FORBIDDEN = DERIVED_PATTERNS + OUTCOME_PATTERNS + PLAN_PATTERNS
@@ -79,6 +79,8 @@ OTHER_LAB_TERMS = {
     "alkaline_phosphatase": ("alkaline phosphatase", "alk phos", "alp"),
     "lymphocytes": ("alc", "absolute lymphocyte count", "lymphocytes"),
 }
+#: Words a body-weight value follows (``Wt 71.2 kg``); a note may state one only with a weight fact.
+WEIGHT_TERMS = ("weight", "wt", "body weight")
 
 
 def forbidden_patterns(context_key: str) -> list[str]:
@@ -214,18 +216,26 @@ def contradiction_checks(plan: NotePlan) -> dict[str, dict[str, Any]]:
 
     A note that does not carry the finding's fact must not deny it (for
     example a review of systems denying weight loss for a patient whose
-    weight-loss deficit is present). For present binary findings only denials
-    are checked: unnegated mentions of absent findings are mostly return
-    precautions and counselling ("report any weight loss"), not statements
+    weight-loss deficit is present). Absent comorbidities must not be affirmed
+    ("history of COPD" for a patient without COPD). For other absent binary
+    findings only denials of present ones are checked: unnegated mentions of
+    absent deficits and SES barriers are mostly return precautions and
+    counselling ("report any weight loss", "fall precautions"), not statements
     about the patient. The documented insurance tier is contradicted by a note
     that names another tier (``INSURANCE_PATTERNS``).
     """
 
     items = {item.name: item for item in (*COMORBIDITIES, *DEFICITS, *SES_BINARY)}
+    comorbidities = {item.name: item for item in COMORBIDITIES}
     out: dict[str, dict[str, Any]] = {}
     for note in plan.notes:
         for fact in note.facts:
             check = fact.check
+            if check is not None and fact.kind == "negation" and fact.variable in comorbidities:
+                item = comorbidities[fact.variable]
+                out[fact.variable] = {"type": "affirmed", "terms": list(item.terms),
+                                      "patterns": list(item.present_patterns)}
+                continue
             if check is None or fact.kind != "causal":
                 continue
             if fact.variable == "insurance_tier" and check["type"] == "pattern":
@@ -261,6 +271,8 @@ def check_note(note: NoteSpec, text: str, patterns: Iterable[str],
             result.unlisted.append(lab)
     if "ecog" not in stated and _adjacent_numbers(text, ECOG_TERMS):
         result.unlisted.append("ecog")
+    if "weight_kg" not in stated and _adjacent_numbers(text, WEIGHT_TERMS):
+        result.unlisted.append("weight_kg")
     for name, terms in OTHER_LAB_TERMS.items():
         if _adjacent_numbers(text, terms):
             result.unlisted.append(name)

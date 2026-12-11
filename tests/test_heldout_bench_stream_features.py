@@ -37,7 +37,8 @@ from heldout_bench.scaffold import (
     insurance_fact,
 )
 from heldout_bench.transport import FakeChatClient, echo_note
-from heldout_bench.world import INSURANCE_LEVELS, SES_BINARY, sample_world
+from heldout_bench.streams import sample_notes_only
+from heldout_bench.world import INSURANCE_LEVELS, SES_BINARY, sample_traits
 
 WRITER = {"model": "fake-echo", "served": ["fake-echo"], "family": "fake"}
 
@@ -89,7 +90,7 @@ def test_note_cadence_features_match_the_exported_notes(report_arm, tmp_path):
             clinical = [d for d, h in zip(note_days, headers) if "report" not in h.lower()]
             stored = world.loc[pid]
             assert stored["note_count_180"] == sum(d >= -180 for d in note_days), (generator, pid)
-            assert stored["note_count_180"] == len(clinical) + 2
+            assert stored["note_count_180"] == sum(d >= -180 for d in clinical) + 2
             assert stored["note_burst_14d"] == _max_window(note_days, 14), (generator, pid)
             if generator != "notes_only":
                 xm = [*set(_days(row["labs"])), *set(_days(row["vitals"])), *set(_days(row["encounters"])),
@@ -98,9 +99,9 @@ def test_note_cadence_features_match_the_exported_notes(report_arm, tmp_path):
 
 
 def test_qc_keeps_or_drops_whole_patients():
-    world = sample_world(CONTEXTS["hnscc"], 3, np.random.default_rng(5))
+    world = sample_notes_only(CONTEXTS["hnscc"], 3, np.random.default_rng(5))
     plan = build_plan(world, 0, "p0", np.random.default_rng(0))
-    assert sorted(n.day for n in plan.notes) == world.histories[0]["note_days"]
+    assert sorted(n.day for n in plan.notes) == world.patients[0].delivered_note_days()
     kept = render_patient(plan, FakeChatClient(echo_note), "hnscc", 1)
     assert kept.kept and len(kept.texts) == len(plan.notes)
     assert _days(note_events(plan, kept.texts)) == [n.day for n in plan.notes]
@@ -114,7 +115,8 @@ def test_qc_keeps_or_drops_whole_patients():
         return echo_note(messages, seed) if len(calls) == 1 else "Unremarkable."
 
     dropped = render_patient(plan, FakeChatClient(fail_after_first_note), "hnscc", 1)
-    assert not dropped.kept and dropped.texts is None and dropped.failed_note == 1
+    first_checked = next(n.index for n in plan.notes[1:] if any(f.check is not None for f in n.facts))
+    assert not dropped.kept and dropped.texts is None and dropped.failed_note == first_checked
     with pytest.raises(ExportError, match="rendered notes"):
         note_events(plan, kept.texts[:-1])
 
@@ -123,25 +125,25 @@ def test_projection_simulates_notes_only_patients_like_the_corpus(monkeypatch):
     from heldout_bench import projection
 
     context = CONTEXTS["dlbcl"]
-    corpus = sample_world(context, 400, np.random.default_rng(1))
+    corpus = sample_notes_only(context, 400, np.random.default_rng(1))
     draw = build_draw(corpus.table, context, dgp="d00", mechanism="V", regime="benefit", cell="secondary_latent",
                       generator="notes_only", rng=np.random.default_rng(2))
     simulate = projection.default_simulator(draw, "notes_only")
     simulated = simulate(300, np.random.default_rng(7))
-    expected = sample_world(context, 300, np.random.default_rng(7)).table
+    expected = sample_notes_only(context, 300, np.random.default_rng(7)).table
     pd.testing.assert_frame_equal(simulated, expected)
     assert simulated["note_count_180"].notna().all() and simulated["note_burst_14d"].notna().all()
     # Every dlbcl patient has a pathology and an imaging report beyond the (at most 7) clinic notes.
     assert simulated["note_count_180"].min() >= 3
 
     calls = []
-    real = projection.sample_world
+    real = projection.sample_notes_only
 
     def spy(ctx, n, rng, **kwargs):
         calls.append((n, kwargs))
         return real(ctx, n, rng, **kwargs)
 
-    monkeypatch.setattr(projection, "sample_world", spy)
+    monkeypatch.setattr(projection, "sample_notes_only", spy)
     monkeypatch.setattr(projection, "NOTES_ONLY_CHUNK", 400)
     out = projection.identified_ite(draw, corpus.table, np.random.default_rng(0), generator="notes_only",
                                     n_simulated=1000)
@@ -149,7 +151,7 @@ def test_projection_simulates_notes_only_patients_like_the_corpus(monkeypatch):
 
 
 def test_insurance_tier_depends_on_access_and_age():
-    table = sample_world(CONTEXTS["sarcoma"], 40_000, np.random.default_rng(3), with_visits=False).table
+    table = sample_traits(CONTEXTS["sarcoma"], 40_000, np.random.default_rng(3)).table
     tier, age, access = table["insurance_tier"], table["age"], table["latent_access"]
     assert set(tier) == set(INSURANCE_LEVELS)
     old, young = age >= 70, age <= 50
@@ -161,7 +163,7 @@ def test_insurance_tier_depends_on_access_and_age():
     # Medicaid/uninsured prevalence (part of the SES barrier count) stays near a quarter in young and
     # old contexts alike.
     for key in ("hodgkin", "aml_older"):
-        other = sample_world(CONTEXTS[key], 20_000, np.random.default_rng(4), with_visits=False).table
+        other = sample_traits(CONTEXTS[key], 20_000, np.random.default_rng(4)).table
         assert 0.17 < (other["insurance_tier"] == "medicaid_uninsured").mean() < 0.32, key
     assert (table["ses_barrier_score"] >= (tier == "medicaid_uninsured")).all()
 
@@ -192,7 +194,7 @@ def test_qc_flags_notes_that_name_another_insurance_tier():
 
     # The echo writer still passes QC with the insurance contradiction check on every context.
     for key, context in CONTEXTS.items():
-        world = sample_world(context, 4, np.random.default_rng(9))
+        world = sample_notes_only(context, 4, np.random.default_rng(9))
         for i in range(4):
             assert render_patient(build_plan(world, i, f"p{i}", np.random.default_rng(i)),
                                   FakeChatClient(echo_note), key, i).kept, key

@@ -46,8 +46,11 @@ STREAM_GENERATORS = (L, LN)
 PRO_GENERATORS = (L, P)
 
 GENERATOR_DESCRIPTIONS = {
-    N: "Dated clinical notes only (a consultation note, progress or nursing notes at later visits, and the "
-       "pathology and imaging reports that precede the first clinic note). No structured streams.",
+    N: "Dated clinical notes only, one per note-bearing encounter over the year before index: primary care "
+       "notes before the oncology consultation, the consultation and oncology progress notes, nursing intake and "
+       "social work notes, telephone and portal notes, emergency notes, admission histories and physicals, "
+       "daily inpatient progress notes, discharge summaries, and the pathology and imaging reports that precede "
+       "the consultation. No structured streams.",
     L: "Dated clinical notes plus four structured streams over the year before index: labs (CBC with "
        "differential, BMP, CMP, LDH panels), encounters (outpatient, emergency, inpatient with ICD-10-CM and "
        "CPT codes), vital signs, and PRO-CTCAE patient-reported symptom forms. Every number a note states "
@@ -133,10 +136,10 @@ COMMON_COLUMNS: tuple[ColumnDoc, ...] = (
     _c("height_cm", "continuous", False, "Height in whole centimeters (consultation note).", "demographics",
        NOTES_GENERATORS),
     _c("weight_kg", "continuous", False,
-       "Most recent body weight in kg, one decimal (latest clinic note; longitudinal records: the latest "
-       "vital-signs weight, also stated in the final note).", "demographics", NOTES_GENERATORS),
+       "Most recent body weight in kg, one decimal (the final oncology clinic note, the only note that states a "
+       "weight; longitudinal records: the latest vital-signs weight).", "demographics", NOTES_GENERATORS),
     _c("ecog", "ordinal", False,
-       "ECOG performance status 0-4 stated in the most recent clinic note (earlier notes may state "
+       "ECOG performance status 0-4 stated in the final oncology clinic note (earlier oncology notes state "
        "superseded values).", "performance and history", NOTES_GENERATORS),
     _c("neuropathy_grade", "ordinal", False,
        "Peripheral neuropathy grade 0-3; 0 = documented as absent (consultation note).",
@@ -179,8 +182,8 @@ COMMON_COLUMNS: tuple[ColumnDoc, ...] = (
        "and outside_fragmented_care.", "social and access", NOTES_GENERATORS),
     # Note cadence
     _c("note_count_180", "count", True,
-       "Number of dated notes (clinic notes plus pathology and imaging reports) on days -180 to -1.",
-       "note cadence", NOTES_GENERATORS),
+       "Number of dated notes of every type (clinic, telephone, emergency, inpatient, nursing, social work, "
+       "pathology, and imaging) on days -180 to -1.", "note cadence", NOTES_GENERATORS),
     _c("note_burst_14d", "count", True,
        "Largest number of dated notes falling within any 15-day window [d, d + 14] before index.",
        "note cadence", NOTES_GENERATORS),

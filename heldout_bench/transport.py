@@ -1,11 +1,17 @@
 """Chat clients with a request cache (independent of ``oci``).
 
 Every request is keyed by the SHA-256 of its canonical JSON (model, messages,
-sampling settings, seed). A cached response is returned without contacting
-the server, so a rerun over the same plans is byte-identical and an
-interrupted render resumes where it stopped.
+sampling settings, seed, and any extra request fields). A cached response is
+returned without contacting the server, so a rerun over the same plans is
+byte-identical and an interrupted render resumes where it stopped. The
+generator is not tied to one writer model; ``writer_guard.py`` decides which
+model families may write.
 
-* ``OpenAIChatClient``: any OpenAI-compatible server (``/chat/completions``).
+* ``OpenAIChatClient``: any OpenAI-compatible server (``/chat/completions``),
+  for example vLLM or SGLang serving an open-weights model. ``extra_body``
+  adds server-specific request fields (for example
+  ``{"chat_template_kwargs": {"enable_thinking": false}}`` or ``top_k``); they
+  are part of the cache key and recorded in the corpus manifest.
 * ``DatabricksGatewayClient``: a Claude endpoint of the Databricks Unity AI
   Gateway (Anthropic Messages API at ``{host}/ai-gateway/anthropic``), with
   bearer tokens from the Databricks CLI login (``databricks auth token``).
@@ -94,9 +100,14 @@ class RequestCache:
 
 
 def _payload(model: str, messages: list[dict[str, str]], seed: int, temperature: float, top_p: float,
-             max_tokens: int) -> dict[str, Any]:
-    return {"model": model, "messages": messages, "seed": int(seed), "temperature": float(temperature),
-            "top_p": float(top_p), "max_tokens": int(max_tokens)}
+             max_tokens: int, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    payload = {"model": model, "messages": messages, "seed": int(seed), "temperature": float(temperature),
+               "top_p": float(top_p), "max_tokens": int(max_tokens)}
+    for key, value in (extra or {}).items():
+        if key in payload:
+            raise ValueError(f"extra request field {key!r} would replace a field the generator sets")
+        payload[key] = value
+    return payload
 
 
 @dataclass
@@ -107,11 +118,18 @@ class OpenAIChatClient:
     cache_dir: str | Path | None = None
     timeout: float = 600.0
     retries: int = 6
+    #: Server-specific request fields merged into every request body (and its cache key).
+    extra_body: dict[str, Any] | None = None
     _cache: RequestCache = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.base_url = self.base_url.rstrip("/")
         self._cache = RequestCache(self.cache_dir)
+        _payload(self.model, [], 0, 0.0, 1.0, 1, self.extra_body)  # reject conflicting extra fields early
+
+    def describe(self) -> dict[str, Any]:
+        return {"transport": "openai_chat_completions", "extra_body": dict(self.extra_body or {}),
+                "sampling": "temperature, top_p, seed, and max_tokens sent with every request"}
 
     def _request(self, method: str, path: str, body: bytes | None = None) -> dict[str, Any]:
         headers = {"Content-Type": "application/json"}
@@ -141,7 +159,7 @@ class OpenAIChatClient:
 
     def complete(self, messages: list[dict[str, str]], *, seed: int, temperature: float, top_p: float,
                  max_tokens: int) -> Completion:
-        payload = _payload(self.model, messages, seed, temperature, top_p, max_tokens)
+        payload = _payload(self.model, messages, seed, temperature, top_p, max_tokens, self.extra_body)
         key = request_key(payload)
         cached = self._cache.get(key)
         if cached is not None:
@@ -379,9 +397,13 @@ _OTHER_LINE = re.compile(r"^- (.*)$", re.MULTILINE)
 
 
 def echo_note(messages: list[dict[str, str]], seed: int) -> str:
-    """A fake writer that restates the requested facts (dry runs and tests)."""
+    """A fake writer that restates the encounter details and the requested facts (dry runs and tests)."""
 
     user = next(m["content"] for m in messages if m["role"] == "user")
+    encounter = []
+    if "This encounter:" in user:
+        block = user.split("This encounter:", 1)[1].split("\n\n", 1)[0]
+        encounter = _OTHER_LINE.findall(block)
     facts = _FACT_LINE.findall(user)
     other = _OTHER_LINE.findall(user.split("Other details", 1)[1]) if "Other details" in user else []
-    return "\n".join(f"{line}." for line in facts + other)
+    return "\n".join(f"{line}." for line in encounter + facts + other)

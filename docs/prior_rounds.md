@@ -162,7 +162,7 @@ operating system rather than by hooks or instructions:
 - The barrier sessions need the `claude` CLI and bubblewrap (`bwrap`) on `PATH`, and a workspace
   on local disk (`OCI_ROUNDS_WORKSPACE`, default `/tmp/oci_rounds`): bubblewrap creates mount
   points in the working directory, which fails intermittently on network mounts such as sshfs.
-- Render the `heldout_2026-12-09` corpora once with Claude Haiku
+- Render the `heldout_2026-12-09` corpora once with one note writer
   ([held-out cohorts](pfn_evaluation.md#generating-held-out-cohorts)): `validation`, then
   `python -m heldout_bench.cli freeze` (commit `heldout_bench/FREEZE.json`), then `test_iid` and
   `test_shift`. Test arms are generated only against a matching freeze record, and every sealed

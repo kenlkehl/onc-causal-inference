@@ -44,9 +44,8 @@ from heldout_bench.schema import (
     NOTE_SEPARATOR,
     SEALED_MARKER,
 )
-from heldout_bench.streams import LongitudinalWorld, build_longitudinal_plan, sample_longitudinal, stream_columns
+from heldout_bench.streams import RecordWorld, sample_records, stream_columns
 from heldout_bench.transport import ChatClient
-from heldout_bench.world import World, sample_world
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = PACKAGE_DIR.parent
@@ -57,6 +56,8 @@ ORACLE_DIR = "heldout_2026-12-09"
 MAX_BLOCKS = 8
 BLOCK_STRIDE = 100_000
 MAX_DROP_FRACTION = 0.10
+#: Planned-note buckets for the drop diagnostics (``qc_detail.json`` ``by_planned_notes``).
+NOTE_COUNT_BUCKETS = ((1, 10), (11, 20), (21, 30), (31, 50), (51, 100), (101, None))
 
 
 class ExportError(RuntimeError):
@@ -271,19 +272,21 @@ def _render_seed(entropy: int, arm: str, generator: str, corpus_index: int, draw
     return int(seq.generate_state(1)[0])
 
 
-def delivered_note_days(world: World, i: int) -> list[int]:
+def delivered_note_days(world: RecordWorld, i: int) -> list[int]:
     """Days of every note patient ``i`` of a sampled world is planned to deliver."""
 
-    if isinstance(world, LongitudinalWorld):
-        return world.patients[i].delivered_note_days()
-    return list(world.histories[i]["note_days"])
+    return world.patients[i].delivered_note_days()
 
 
-def _sample_block(generator: str, context_key: str, n: int, rng: np.random.Generator) -> World:
-    context = CONTEXTS[context_key]
-    if generator == "notes_only":
-        return sample_world(context, n, rng)
-    return sample_longitudinal(context, n, rng)
+def note_count_bucket(count: int) -> str:
+    for lo, hi in NOTE_COUNT_BUCKETS:
+        if count >= lo and (hi is None or count <= hi):
+            return f"{lo}+" if hi is None else f"{lo}-{hi}"
+    return "0"
+
+
+def _sample_block(generator: str, context_key: str, n: int, rng: np.random.Generator) -> RecordWorld:
+    return sample_records(generator, CONTEXTS[context_key], n, rng)
 
 
 def render_kept_patients(
@@ -302,10 +305,12 @@ def render_kept_patients(
 ) -> CorpusInputs:
     tables, rows = [], []
     rendered_total = kept_total = 0
-    stats = {"requests": 0, "repairs": 0, "cached": 0, "truncated": 0, "prompt_tokens": 0,
-             "completion_tokens": 0, "checked_facts": 0, "first_attempt_failed": 0, "notes": 0}
+    stats = {"requests": 0, "repairs": 0, "restarts": 0, "cached": 0, "truncated": 0, "prompt_tokens": 0,
+             "completion_tokens": 0, "checked_facts": 0, "first_attempt_failed": 0, "notes": 0,
+             "planned_notes": 0}
     failures: dict[str, int] = {}
     repair_reasons: dict[str, int] = {}
+    by_notes: dict[str, dict[str, int]] = {}
     started = time.time()
     for block in range(MAX_BLOCKS):
         if kept_total >= needed:
@@ -316,8 +321,7 @@ def render_kept_patients(
         for i in range(block_size):
             pid = patient_id(entropy, arm, generator, corpus, block, i)
             prng = registry.rng(entropy, arm, generator, corpus_index, "scaffold", block * BLOCK_STRIDE + i)
-            plans.append(build_plan(world, i, pid, prng) if generator == "notes_only"
-                         else build_longitudinal_plan(world, i, pid, prng))
+            plans.append(build_plan(world, i, pid, prng))
         # Top-up blocks render only as many patients as still needed (with a margin).
         count = block_size if block == 0 else min(block_size, int(1.3 * (needed - kept_total)) + 10)
         seeds = [_render_seed(entropy, arm, generator, corpus_index, block * BLOCK_STRIDE + i) for i in range(count)]
@@ -331,8 +335,12 @@ def render_kept_patients(
         for i, result in enumerate(results):
             rendered_total += 1
             for key in stats:
-                if key != "notes":
+                if key not in ("notes", "planned_notes"):
                     stats[key] += getattr(result, key)
+            stats["planned_notes"] += len(plans[i].notes)
+            bucket = by_notes.setdefault(note_count_bucket(len(plans[i].notes)), {"rendered": 0, "kept": 0})
+            bucket["rendered"] += 1
+            bucket["kept"] += int(result.kept)
             if result.kept:
                 if sorted(note.day for note in plans[i].notes) != delivered_note_days(world, i):
                     raise ExportError(f"{plans[i].patient_id}: planned note days differ from the days the "
@@ -366,7 +374,9 @@ def render_kept_patients(
         "drop_rule_met": (rendered_total - kept_total) <= MAX_DROP_FRACTION * rendered_total,
         **stats,
     }
-    detail = {"failures_by_fact": failures, "repairs_by_reason": repair_reasons, "wall_seconds": time.time() - started}
+    detail = {"failures_by_fact": failures, "repairs_by_reason": repair_reasons,
+              "by_planned_notes": dict(sorted(by_notes.items(), key=lambda kv: int(kv[0].split("-")[0].rstrip("+")))),
+              "wall_seconds": time.time() - started}
     return CorpusInputs(pd.concat(tables, ignore_index=True), rows, summary, detail)
 
 

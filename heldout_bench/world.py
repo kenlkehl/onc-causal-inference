@@ -1,19 +1,18 @@
-"""Raw-unit patient simulator (spec section 3, 2026-12-09).
+"""Static patient traits (spec section 3, 2026-12-10).
 
 Every patient gets four latent factors (frailty ``F``, disease burden ``B``,
-renal reserve ``R``, healthcare access ``A``), demographics, dated labs and
-ECOG assessments at pre-index visits (whose frequency and recent clustering
-rise with disease burden ``B`` and fall with the documented SES barrier score,
-plus independent MCAR variation), the days of the pathology and imaging reports, comorbidities,
-eight frailty deficits, four note-documented SES/access indicators, three
-partially documented (MNAR) variables, and the context's disease features.
-Latent access ``A`` reaches the data only through the documented SES indicators.
-Values are rounded to their written precision when sampled, so every mechanism
-is a function of exactly what the notes can state. The note-cadence features
-(``note_count_180``, ``note_burst_14d``) count every dated note the corpus
-delivers: one clinical note per visit plus the pathology and imaging reports.
-Derived quantities (creatinine clearance, frailty index, SES barrier count,
-Calvert term, bands) exist only in the table, never in text.
+renal reserve ``R``, healthcare access ``A``), demographics, the latest lab and
+ECOG values that anchor the daily latent paths at index, comorbidities, eight
+frailty deficits, four note-documented SES/access indicators, three partially
+documented (MNAR) variables, and the context's disease features. Latent access
+``A`` reaches the data only through the documented SES indicators. Values are
+rounded to their written precision when sampled. The dated record (encounters,
+labs, vitals, PROs, and one note per note-bearing encounter) is simulated in
+``streams.py``, which replaces the lab, ECOG, and weight columns with what the
+record documents and computes the note-cadence features
+(``note_count_180``, ``note_burst_14d``) from the delivered notes. Derived
+quantities (creatinine clearance, frailty index, SES barrier count, Calvert
+term, bands) exist only in the table, never in text.
 """
 
 from __future__ import annotations
@@ -175,11 +174,10 @@ MNAR_VARIABLES = ("pack_years", "alcohol_per_week", "weight_loss_pct")
 
 @dataclass
 class World:
-    """One corpus's patients: a covariate table plus dated histories."""
+    """One corpus's patients: the covariate table (records are added by ``streams.py``)."""
 
     context: ContextSpec
     table: pd.DataFrame
-    histories: list[dict[str, Any]]
 
 
 def _rounded(values: np.ndarray, decimals: int) -> np.ndarray:
@@ -278,50 +276,13 @@ def _insurance_tier(access: np.ndarray, age: np.ndarray, rng: np.random.Generato
     return np.asarray(INSURANCE_LEVELS, dtype=object)[index]
 
 
-def _visit_days(burden: float, ses_score: int, rng: np.random.Generator) -> list[int]:
-    """Sample pre-index clinical visit days: denser with burden, sparser with SES barriers, plus MCAR."""
-    lam = 4.0 * np.exp(0.30 * burden - 0.30 * ses_score + rng.normal(0.0, 0.32))
-    n = int(np.clip(rng.poisson(lam), 1, 7))
-    last = -int(rng.integers(1, 11))
-    if n == 1:
-        return [last]
-    # High-burden or MCAR patients can experience a tight acute pre-index visit burst.
-    burst_prob = float(np.clip(0.18 + 0.16 * max(burden, 0.0) - 0.04 * ses_score, 0.05, 0.65))
-    days_set = {last}
-    n_rem = n - 1
-    if rng.random() < burst_prob and n_rem >= 1:
-        n_burst = min(n_rem, int(rng.integers(1, 3)))
-        burst_pool = [d for d in range(max(-20, last - 13), last) if d not in days_set]
-        if burst_pool:
-            picks = rng.choice(burst_pool, size=min(n_burst, len(burst_pool)), replace=False)
-            for d in picks:
-                days_set.add(int(d))
-    n_rem = n - len(days_set)
-    if n_rem > 0:
-        span_lo = -140 if ses_score <= 1 else -110
-        pool = [d for d in range(span_lo, last - 1) if d not in days_set]
-        if pool:
-            picks = rng.choice(pool, size=min(n_rem, len(pool)), replace=False)
-            for d in picks:
-                days_set.add(int(d))
-    return sorted(days_set)
+def sample_traits(context: ContextSpec, n: int, rng: np.random.Generator) -> World:
+    """Sample the static traits of ``n`` patients of a context.
 
-
-def _measurement_visits(n_visits: int, rng: np.random.Generator) -> list[int]:
-    if n_visits <= 1:
-        return [0]
-    m = int(min(n_visits, rng.choice([1, 2, 3], p=[0.35, 0.40, 0.25])))
-    last = n_visits - 1 if rng.random() < 0.7 else max(0, n_visits - 2)
-    others = rng.choice(np.arange(last), size=min(m - 1, last), replace=False) if last > 0 else []
-    return sorted(int(v) for v in others) + [int(last)]
-
-
-def sample_world(context: ContextSpec, n: int, rng: np.random.Generator, *, with_visits: bool = True) -> World:
-    """Sample ``n`` patients of a context (visits, report days, and histories when ``with_visits``).
-
-    Without visits (the static traits of a longitudinal world), the latest lab
-    and ECOG values are sampled directly and the note-cadence columns are left
-    missing: the caller dates the notes and computes them (``streams.py``).
+    Latest lab and ECOG values are sampled directly here and anchor the daily
+    latent paths at index; the record simulation (``streams.py``) replaces them
+    with what each record documents and fills in the note-cadence columns,
+    which stay missing here.
     """
 
     cov = np.array([
@@ -398,60 +359,19 @@ def sample_world(context: ContextSpec, n: int, rng: np.random.Generator, *, with
              "alt": (5, 400)}
 
     ecog_latent = 0.7 + 0.75 * F + 0.35 * B + rng.normal(0, 0.45, n)
-    histories: list[dict[str, Any]] = []
-    latest = {lab: np.empty(n) for lab in LABS}
-    ecog_latest = np.empty(n, dtype=int)
-    note_count_180 = np.empty(n, dtype=float)
-    note_burst_14d = np.empty(n, dtype=float)
-
-    if not with_visits:
-        # Same distribution of latest values as the dated path, without histories. Note cadence
-        # depends on the note days, which the caller samples.
-        for lab, spec in LABS.items():
-            kind, scale = noise[lab]
-            base = baselines[lab]
-            value = base * np.exp(rng.normal(0, scale, n)) if kind == "mult" else base + rng.normal(0, scale, n)
-            latest[lab] = np.round(np.clip(value, *clips[lab]), spec.decimals)
-        ecog_latest = np.clip(np.round(ecog_latent), 0, 4).astype(int)
-        note_count_180[:] = np.nan
-        note_burst_14d[:] = np.nan
-
-    for i in range(n if with_visits else 0):
-        record: dict[str, Any] = {"labs": {}, "ecog": []}
-        visits = _visit_days(float(B[i]), int(ses_score[i]), rng)
-        record["visits"] = visits
-        # Every visit gets a clinical note; the reports precede the first one.
-        record["report_days"] = report_note_days(context, visits[0], rng)
-        record["note_days"] = sorted([*visits, *record["report_days"].values()])
-        note_count_180[i], note_burst_14d[i] = note_cadence(record["note_days"])
-        for lab, spec in LABS.items():
-            idx = _measurement_visits(len(visits), rng)
-            series = []
-            for k, v in enumerate(idx):
-                kind, scale = noise[lab]
-                base = baselines[lab][i]
-                value = base * np.exp(rng.normal(0, scale)) if kind == "mult" else base + rng.normal(0, scale)
-                if k < len(idx) - 1 and lab == "albumin":
-                    value += 0.15 * max(B[i], 0.0)
-                value = float(np.round(np.clip(value, *clips[lab]), spec.decimals))
-                series.append((int(v), int(visits[v]), value))
-            record["labs"][lab] = series
-            latest[lab][i] = series[-1][2]
-        idx = _measurement_visits(len(visits), rng)
-        series = []
-        for k, v in enumerate(idx):
-            drift = 0.35 * (len(idx) - 1 - k)
-            value = int(np.clip(np.round(ecog_latent[i] - drift + rng.normal(0, 0.4 if k < len(idx) - 1 else 0)), 0, 4))
-            series.append((int(v), int(visits[v]), value))
-        record["ecog"] = series
-        ecog_latest[i] = series[-1][2]
-        histories.append(record)
+    latest = {}
+    for lab, spec in LABS.items():
+        kind, scale = noise[lab]
+        base = baselines[lab]
+        value = base * np.exp(rng.normal(0, scale, n)) if kind == "mult" else base + rng.normal(0, scale, n)
+        latest[lab] = np.round(np.clip(value, *clips[lab]), spec.decimals)
+    ecog_latest = np.clip(np.round(ecog_latent), 0, 4).astype(int)
 
     for lab in LABS:
         table[lab] = latest[lab]
     table["ecog"] = ecog_latest
-    table["note_count_180"] = note_count_180
-    table["note_burst_14d"] = note_burst_14d
+    table["note_count_180"] = np.full(n, np.nan)
+    table["note_burst_14d"] = np.full(n, np.nan)
 
     # Partially documented (MNAR) variables, gently coupled to SES access barriers.
     smoker = rng.random(n) < 0.65
@@ -492,7 +412,7 @@ def sample_world(context: ContextSpec, n: int, rng: np.random.Generator, *, with
 
     frame = pd.DataFrame(table)
     add_derived(frame)
-    return World(context=context, table=frame, histories=histories)
+    return World(context=context, table=frame)
 
 
 def add_derived(frame: pd.DataFrame) -> None:

@@ -48,8 +48,8 @@ role. These barriers do not depend on hooks: DFCI's managed settings allow only 
    parameters). Tell the user it happened and continue without it.
 5. **Gates.** Ask the user before each: any commit (library, pre-registration, fold), any
    push (only when they ask), any GPU job (you prepare commands; the user launches them), any
-   LLM spend (rendering heldout corpora with Haiku 5.5 through the Databricks gateway: pilot
-   first, then a cost projection), and `unseal --reserve` (only when the user asks for it in
+   LLM spend (rendering heldout corpora with the note writer the user chose: pilot first, then
+   a cost projection; a self-hosted open-weights writer is a GPU job the user launches), and `unseal --reserve` (only when the user asks for it in
    their own words in the current conversation; never suggest it as a routine step).
 6. Never read or reveal the archived run-1 sealed metrics of the `sealed_2026-12-09`
    evaluation.
@@ -91,11 +91,15 @@ Record programs (stored as `kind: "table"`) assign treatment and outcome to the 
 `heldout_2026-12-09` patient records: round val on
 `validation`, round test on `test_iid`, the reserve on `test_shift`. Rendering is LLM spend
 (rule 5) and can run while round 1 trains. The commands are in `docs/pfn_evaluation.md`,
-"Generating held-out cohorts"; ask the user for the gateway endpoint name if you do not have it,
-and have the user run `databricks auth login` (with the `!` prefix) if the login has expired.
+"Generating held-out cohorts". Ask the user which note writer to use and for its address (an
+OpenAI-compatible server's base URL and served model ID, or a Databricks gateway endpoint name)
+if you do not have them. A self-hosted writer is started by the user; for the gateway, have the
+user run `databricks auth login` (with the `!` prefix) if the login has expired. One writer with
+one set of sampling settings renders `validation`, `test_iid`, and `test_shift`.
 
-1. Pilot (`--arm pilot`), `finalize`, `report`: give the user tokens per patient and the
-   projected cost of the three arms, and wait for approval.
+1. Pilot (`--arm pilot`), `finalize`, `report`: give the user tokens per patient, notes per
+   kept patient, the kept fraction by planned-note-count bucket, and the projected cost of the
+   three arms, and wait for approval.
 2. `validation`: `generate`, `finalize`, `verify`. If the arm already exists, render it again
    only when its `manifest.json` `code_sha256` differs from the current heldout_bench code.
 3. Freeze (gate): `PY -m heldout_bench.cli freeze`, then commit `heldout_bench/FREEZE.json`.

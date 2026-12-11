@@ -38,11 +38,11 @@ from heldout_bench.render import render_patient
 from heldout_bench.scaffold import NotePlan, NoteSpec, binary_facts, build_plan
 from heldout_bench.streams import (
     PRO_ONLY_FEATURES,
-    build_longitudinal_plan,
     sample_longitudinal,
+    sample_notes_only,
 )
 from heldout_bench.transport import FakeChatClient, echo_note
-from heldout_bench.world import SES_BINARY, sample_world
+from heldout_bench.world import SES_BINARY
 from oci.evaluation import sealed
 from oci.evaluation.heldout_data import CohortInputs, CohortSpec
 from oci.evaluation.sealed_featurizers import TextStreamFeaturizer
@@ -446,7 +446,7 @@ def test_stream_a_note_thinning_and_train_without_checkpoint_selection(tmp_path)
 
 
 def test_heldout_ses_world_qc_daily_bursts_and_new_mechanisms():
-    world = sample_world(CONTEXTS["hnscc"], 200, np.random.default_rng(11))
+    world = sample_notes_only(CONTEXTS["hnscc"], 200, np.random.default_rng(11))
     tbl = world.table
     for col in ("latent_access", "insurance_tier", "transport_barrier", "financial_distress",
                 "outside_fragmented_care", "ses_barrier_score", "note_count_180", "note_burst_14d"):
@@ -508,7 +508,7 @@ def test_heldout_ses_world_qc_daily_bursts_and_new_mechanisms():
     for i in range(10):
         p_no = build_plan(world, i, f"no_{i}", np.random.default_rng(i))
         assert render_patient(p_no, FakeChatClient(echo_note), "hnscc", i).kept
-        p_lg = build_longitudinal_plan(lworld, i, f"lg_{i}", np.random.default_rng(i))
+        p_lg = build_plan(lworld, i, f"lg_{i}", np.random.default_rng(i))
         assert render_patient(p_lg, FakeChatClient(echo_note), "hnscc", i).kept
 
 

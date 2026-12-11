@@ -619,8 +619,10 @@ worlds, so the two corpora derived from a `longitudinal` corpus count as one
 cluster with it. `heldout_bench/` generates those cohorts across four modality
 generators (`notes_only`, `longitudinal`, `longitudinal_no_pros`, `pros_only`)
 with its own mechanisms, contexts, burden- and SES-driven cadence, daily bursts,
-informative PRO dropout, and note writer (Claude Haiku 5.5 through a Databricks
-AI Gateway endpoint): a visible validation arm and two sealed test arms
+informative PRO dropout, and event-driven records (one note per note-bearing
+encounter, about 25 per patient at the median) written by a configurable note
+writer (an OpenAI-compatible server such as vLLM with an open-weights model, or
+a Claude endpoint of a Databricks AI Gateway): a visible validation arm and two sealed test arms
 (`test_iid`, `test_shift`). Their rendered records are reused by the prior
 rounds (below), which add program-mechanism draws to them (`add-draws`); the
 designed draws of the test arms are scored only inside the rounds' sealed
@@ -631,7 +633,7 @@ which separates what is lost turning records into features from the estimator's
 own error.
 
 ```bash
-python -m heldout_bench.cli generate --arm validation --generator all --writer databricks --model GATEWAY_ENDPOINT_NAME
+python -m heldout_bench.cli generate --arm validation --generator all --writer openai --base-url http://HOST:8000/v1 --model SERVED_MODEL_ID
 python -m heldout_bench.cli finalize --arm validation
 python -m oci.evaluation.sealed run --tier validation --run-kind val_2026-12-09 --methods benchmarks/sealed_methods_2026-12-09.json
 # The same methods on the documented true characteristics, compared with the run above

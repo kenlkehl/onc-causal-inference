@@ -1,10 +1,16 @@
 """Writer-family guard (spec section 2).
 
-The writer must belong to a family used nowhere in the training corpora,
-priors, or tuning cohorts. IDs matching a denied family are refused even when
-they also match an allowed one; ``claude`` (the Claude Haiku 5.5 writer on the
-Databricks AI Gateway) and ``inkling`` are allowed; ``llama``, ``mistral``,
-and ``glm`` are allowed only as declared fallbacks; anything else is refused.
+The note writer is not fixed: any model whose family was used nowhere in the
+training corpora, priors, or tuning cohorts may write, through an
+OpenAI-compatible server (for example an open-weights model under vLLM) or a
+Claude endpoint of the Databricks AI Gateway. IDs matching a denied family
+(``nemotron``, ``gemma``, ``gpt-oss``, ``qwen``, ``qwq``: the families that
+wrote or embedded training and tuning text) are always refused, even when they
+also match an allowed one. ``claude`` and ``inkling`` are allowed. ``llama``,
+``mistral``, and ``glm`` (``fallback``) and any other family (``unknown``) are
+allowed only when the caller declares them (``allow_other=True``,
+``--allow-other-writer``); the family class is recorded in every corpus
+manifest.
 
 An OpenAI-compatible server must list the requested model in ``/models``, and
 no model it serves may be denied. A gateway endpoint (``client.gateway``) has
@@ -36,9 +42,13 @@ def classify(model_id: str) -> str:
     return "unknown"
 
 
-def check_writer(client: Any, *, allow_fallback: bool = False) -> dict[str, Any]:
-    """Verify the served model before any request; returns the identity for the manifest."""
+def check_writer(client: Any, *, allow_other: bool = False, allow_fallback: bool = False) -> dict[str, Any]:
+    """Verify the served model before any request; returns the identity for the manifest.
 
+    ``allow_fallback`` (the older name) is the same declaration as ``allow_other``.
+    """
+
+    allow_other = allow_other or allow_fallback
     served = client.served_models()
     if getattr(client, "gateway", False):
         if len(served) != 1:
@@ -52,9 +62,9 @@ def check_writer(client: Any, *, allow_fallback: bool = False) -> dict[str, Any]
         if classify(model_id) == "denied":
             raise WriterRefused(f"the endpoint serves a denied family: {model_id!r}")
     family = classify(family_id)
-    if family == "allowed" or (family == "fallback" and allow_fallback):
+    if family == "allowed" or (family in ("fallback", "unknown") and allow_other):
         describe = getattr(client, "describe", None)
         return {"model": client.model, "served": sorted(served), "family": family,
                 **(describe() if callable(describe) else {})}
-    raise WriterRefused(f"writer {family_id!r} is {family}; allowed: claude, inkling"
-                        + (" (fallback families need --allow-fallback-writer)" if family == "fallback" else ""))
+    raise WriterRefused(f"writer {family_id!r} is {family}; allowed without a declaration: claude, inkling "
+                        "(declare any other family that is not denied with --allow-other-writer)")

@@ -157,23 +157,40 @@ oracle columns are read) each add a `harness` block.
 ## Generating held-out cohorts
 
 `heldout_bench/` (a top-level package outside the wheel) generates the
-validation and sealed-test cohorts. It never imports `oci` or `synthetic_data`,
-uses its own contexts, mechanisms, and HTTP clients, and writes every note with
-a model family used nowhere in training or tuning: Claude Haiku 5.5 through a
-Databricks Unity AI Gateway endpoint (`--writer databricks`, authenticated by
-the Databricks CLI login of the `--databricks-profile`, default
-`unity-gateway`). The writer guard refuses Nemotron, Gemma, gpt-oss, and
-Qwen-family models. Claude 5.5 models take no temperature, top-p, or seed, so a
-rerun is byte-identical only from the request cache. Four generators produce
-each arm in the Suite 2 row schema: `notes_only` and `longitudinal` (rendered
-with Claude Haiku), plus `longitudinal_no_pros` and `pros_only` (derived
-deterministically from `longitudinal` at zero extra LLM cost).
+validation and sealed-test cohorts. It never imports `oci` or `synthetic_data`
+and uses its own contexts, mechanisms, records, and HTTP clients. Each patient
+gets an event-driven record: a simulated timeline of primary-care, oncology,
+nursing, social-work, telephone, emergency, and inpatient encounters, lab draws,
+and pathology and imaging reports, whose cadence follows the patient's latent
+burden, frailty, and access, with daily notes through every admission. Every
+note-bearing encounter becomes one note (about 25 per patient at the median,
+with a long tail), written from a plan that fixes which facts each note states
+and shows the writer only earlier notes' encounter summaries, never their
+values. `notes_only` and `longitudinal` share this engine; `notes_only` keeps
+only the notes and takes its table values from what the notes state.
+
+The note writer is any chat model reached through an OpenAI-compatible server
+(`--writer openai`, the default; for example vLLM serving an open-weights model)
+or a Claude endpoint of a Databricks Unity AI Gateway (`--writer databricks`,
+authenticated by the Databricks CLI login of `--databricks-profile`, default
+`unity-gateway`). It should be a model family used nowhere in training or
+tuning, and one writer with one set of sampling settings writes the validation
+arm and both test arms. The writer guard checks the served model before any
+request: it always refuses Nemotron, Gemma, gpt-oss, and Qwen-family models,
+accepts Claude and Inkling models, and accepts any other family only when it is
+declared with `--allow-other-writer`; the identity it records goes into each
+corpus manifest. Four generators produce each arm in the Suite 2 row schema:
+`notes_only` and `longitudinal` (rendered), plus `longitudinal_no_pros` and
+`pros_only` (derived deterministically from `longitudinal` at no extra LLM
+cost).
 
 ```bash
 # Dry run with the echo writer (any non-default input root)
 python -m heldout_bench.cli generate --arm pilot --generator all --input-root /tmp/hb_dry --fake-writer
 # Pilot with the real writer, then its throughput and QC report
-WRITER="--writer databricks --model ai_gateway_model_services_prod.<schema>.<schema>-claude-haiku-5-5"
+WRITER="--writer openai --base-url http://HOST:8000/v1 --model SERVED_MODEL_ID"
+# or, for a Claude endpoint of the Databricks gateway:
+# WRITER="--writer databricks --model FULL_GATEWAY_ENDPOINT_NAME"
 python -m heldout_bench.cli generate --arm pilot --generator all $WRITER
 python -m heldout_bench.cli finalize --arm pilot
 python -m heldout_bench.cli report --arm pilot
@@ -195,14 +212,26 @@ All secondary cells (`secondary_mnar`, `secondary_latent`, `secondary_positivity
 live directly in each arm's balanced `draw_schedule` (no separate supplement pass
 is needed).
 
-`generate` options for the writer: `--writer databricks` (`--model` is the full
-gateway endpoint name; `--databricks-profile`, `--databricks-host`, `--effort`,
-default `low`) or `--writer openai` (`--base-url`, `--model`, `--api-key-env`);
-`--max-tokens` (default 4,000 for the gateway, which counts thinking, and 900
-otherwise), `--workers` (concurrent patients, default 32),
-`--allow-fallback-writer`, and `--fake-writer` (echo writer for dry runs). The
-`report` subcommand prints, per corpus, the first-attempt fact pass rate,
-repairs by reason, drops, truncations, tokens, and patients per hour.
+`generate` options for the writer: `--writer openai` (`--base-url`, `--model`
+as the served model ID, `--api-key-env`, `--temperature` default 0.8, `--top-p`
+default 0.95, and `--request-extra` for a JSON object of extra request fields
+such as `'{"chat_template_kwargs": {"enable_thinking": false}}'`, which may not
+replace a field the generator sets) or `--writer databricks` (`--model` as the
+full gateway endpoint name, `--databricks-profile`, `--databricks-host`,
+`--effort` default `low`; Claude 5.5 models take no temperature, top-p, or
+seed, so a rerun is byte-identical only from the request cache);
+`--max-tokens` (default 2,048 for `openai` and 4,000 for the gateway, which
+counts thinking), `--max-repairs` (repair requests per attempt at a failing
+note, default 3), `--max-restarts` (fresh attempts at a note whose repairs are
+exhausted, default 2), `--workers` (concurrent patients, default 32),
+`--allow-other-writer`, and `--fake-writer` (echo writer for dry runs). A
+patient whose note still fails QC after its restarts is dropped; a corpus
+renders further blocks of patients until it has its kept patients, and its
+`drop_rule_met` flag records whether at most 10% of the rendered patients were
+dropped. The `report` subcommand prints, per corpus, the
+first-attempt fact pass rate, repairs by reason, restarts, drops, truncations,
+tokens, notes per kept patient, planned notes per patient, the kept fraction by
+planned-note-count bucket, and patients per hour.
 
 Inputs go to `artifacts/heldout_2026-12-09/{arm}/` (`--input-root`). Validation
 and pilot oracles sit beside their inputs; test-arm oracles, render caches, QC

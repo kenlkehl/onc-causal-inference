@@ -1,6 +1,6 @@
 # Held-out benchmark specification (`heldout_2026-12-09`)
 
-Status: **draft for review (2026-12-09)**. Nothing in the test arms is generated
+Status: **draft for review (2026-12-10)**. Nothing in the test arms is generated
 until this document is approved and frozen (`python -m heldout_bench.cli freeze`
 records its SHA-256, the code-tree hash, and the commit in
 `heldout_bench/FREEZE.json`; test-arm generation refuses to run when those hashes
@@ -26,16 +26,19 @@ measures writer throughput and QC pass rates; it is never scored.
 Four generators emit each arm using the exact Suite 2 row schema
 (`oci/longitudinal/events.py`):
 
-1. **`notes_only`** (rendered with Claude Haiku 5.5): dated clinical notes only
-   (`notes`, `clinical_text`); structured streams are empty lists. Notes include
-   explicit SES/access documentation and visit-cadence/burstiness variation
-   driven by latent disease burden and the documented `ses_barrier_score`, plus
-   independent MCAR variation.
-2. **`longitudinal`** (rendered with Claude Haiku 5.5): all five streams
-   (`notes`, `labs`, `encounters`, `vitals`, `pros`) from a latent physiological
-   and healthcare-access simulation; every number written in a note equals the
-   stream value on that day. Includes daily inpatient `CBC_DIFF`/`BMP`/`vitals`
-   bursts and informative/MCAR PRO completion and dropout (including 0-PRO
+1. **`notes_only`** (rendered by the note writer): dated clinical notes only
+   (`notes`, `clinical_text`); structured streams are empty lists. One note per
+   note-bearing encounter of the record simulation (section 3): about 25 notes
+   per patient at the median, from primary care, oncology clinic, telephone and
+   portal, emergency, inpatient, nursing, and social-work encounters plus the
+   diagnostic pathology and imaging reports. Notes include explicit SES/access
+   documentation and cadence/burstiness variation driven by latent disease burden
+   and the documented `ses_barrier_score`, plus independent MCAR variation.
+2. **`longitudinal`** (rendered by the note writer): the same kind of record with
+   all five streams (`notes`, `labs`, `encounters`, `vitals`, `pros`); every
+   number written in a note equals the stream value on that day. Includes daily
+   inpatient `CBC_DIFF`/`BMP`/`vitals` bursts (with a note for every hospital
+   day) and informative/MCAR PRO completion and dropout (including 0-PRO
    patients).
 3. **`longitudinal_no_pros`** (derived deterministically from `longitudinal` at
    **zero extra LLM cost**): identical `notes`, `labs`, `encounters`, and
@@ -106,19 +109,29 @@ design bank and S0–S12):
 | `pilot` only | CLL (`cll`) | (never scored) |
 
 **Code & Writer Isolation.** `heldout_bench/` sits outside the `oci` wheel and
-imports only the standard library, `numpy`, `scipy`, `pandas`, `pyarrow`, and
-`scikit-learn` (never `oci` or `synthetic_data`; verified by bidirectional
-import-boundary tests). All notes are rendered by **Claude Haiku 5.5**
-(`claude-haiku-5-5`) via Databricks Unity AI Gateway (`--writer databricks`),
-guarded by `writer_guard.py` and cached by canonical request SHA-256.
+imports only the standard library, `numpy`, `scipy`, `pandas`, `pyarrow`,
+`scikit-learn`, and `causal_programs` (never `oci` or `synthetic_data`; verified
+by bidirectional import-boundary tests). The note writer is not fixed by the
+code: any model whose family was used nowhere in the training corpora, priors,
+or tuning cohorts may write, through an OpenAI-compatible server
+(`--writer openai`, for example an open-weights model served by vLLM, with
+optional server-specific request fields in `--request-extra`) or a Claude
+endpoint of the Databricks Unity AI Gateway (`--writer databricks`).
+`writer_guard.py` always refuses the denied families (Nemotron, Gemma, gpt-oss,
+Qwen), allows `claude` and `inkling`, and allows any other family only when it
+is declared (`--allow-other-writer`). The served model, its family class, the
+transport, and the sampling settings are recorded in every corpus summary, and
+requests are cached by canonical SHA-256. One writer, with one set of sampling
+settings, renders the validation and both test arms of a benchmark version, so
+baseline tuning on validation text transfers to the test text.
 
-## 3. World model, SES/access latent, and streams (`world.py`, `streams.py`)
+## 3. World model, SES/access latent, and records (`world.py`, `streams.py`)
 
 Each corpus simulates patients in blocks of `1,100` (`registry.BLOCK_SIZE`) until
 `5,200` pass QC (200 fixed query + 5,000 context pool; context sizes
 `100, 200, 400, 800, 2000, 5000`).
 
-### Four latent factors (`world.py`)
+### Four latent factors (`world.py`, `sample_traits`)
 
 Every patient draws four `N(0, 1)` latent variables:
 
@@ -163,24 +176,72 @@ mechanism's $T$ and $Y$ are functions of documented columns only, so cadence
 features are measured confounders, prognostic variables, or treatment-only
 causes, and primary cells carry no collider bias.
 
-* **Notes-only (`_visit_days`):** Clinic visit count (`1..7` visits over
-  days `−180..−1`, final visit `−10..−1`) and burst clustering
-  (`note_burst_14d`) increase with disease burden `B` and decrease with the
-  documented `ses_barrier_score` (patients with two or more barriers also have
-  a shorter visit span), plus an independent random MCAR cadence factor so
-  density is neither a pure deterministic proxy for `B` nor purely noise.
+* **Event-driven records (`streams.py`, both rendered generators):** one
+  simulation over days `−365..−1` gives every patient a timeline of encounters
+  on top of daily latent paths (Gompertz burden with an optional change point and
+  LDH step, creatinine drift with acute kidney injury episodes, marrow, cachexia,
+  performance status, and Ornstein–Uhlenbeck inflammation). Every note-bearing
+  encounter gets exactly one note:
+  * **Outpatient visits:** an inhomogeneous Poisson process modulated by burden
+    `B`, `ses_barrier_score`, `outside_fragmented_care`, and independent MCAR
+    rate variation, with occasional short monitoring bursts, at least one visit
+    on days `−10..−1` (the final visit) and one on days `−180..−61`. Visits
+    before the first visit on or after day `−150` (the oncology consultation)
+    are primary care visits; later visits are oncology clinic visits. 17% of the
+    visits other than the consultation and the final visit are lab-and-nurse
+    visits (labs, vital signs, CPT `99211`) without a provider note.
+  * **Emergency visits and admissions:** a burden-driven self-exciting Hawkes
+    process; the presenting complaint is drawn with weights from that day's
+    values (fever with temperature ≥ 38.0 °C, neutropenia with ANC < 1.0 k/uL,
+    acute kidney injury with creatinine ≥ 1.5 × the patient's median, fatigue
+    with hemoglobin < 9.0 g/dL, shortness of breath and cough with COPD or heart
+    failure). An emergency visit on or before day `−10` leads to an admission
+    with probability `min(0.75, 0.38 + 0.12 F + 0.08 B)`, lasting 3–7 days
+    (discharge by day `−2`). Admissions never span the consultation or the final
+    visit, and no outpatient or emergency visit falls inside a stay. An
+    admission writes the emergency note and an admission history and physical on
+    its first day, an inpatient progress note on each later hospital day, and a
+    discharge summary on the discharge day.
+  * **Telephone and portal contacts:** a Poisson process with 0.25 contacts per
+    30 days before the diagnosis and `2.0 × (1 + exp(d / 30))` per 30 days after
+    it, times a patient multiplier `exp(0.30 F + 0.30 B − 0.15 ses_barrier_score
+    + N(0, 0.45²))` clipped to `[0.2, 4]`, on days with no other note and no
+    hospital stay; reasons come from a fixed administrative list (scheduling,
+    directions, portal use, vaccines, a mild cold).
+  * **Nursing and social work:** a nursing intake note on the consultation day
+    (60%); a social-work assessment at one later oncology visit with probability
+    `expit(−1 + 0.6 ses_barrier_score)`.
+  * **Diagnosis:** the pathology report falls 5–21 days before the
+    consultation and the imaging report between it and the consultation (2–14
+    days before the consultation without a pathology report); only report types
+    that carry a context feature are written. The earliest report day is the
+    diagnosis day: notes before it never mention the cancer, and the cancer's
+    ICD-10-CM code appears on encounters only from it on.
+  * **Calibration:** about 25 notes per patient at the median (mean about 29,
+    90th percentile about 50, and a tail past 100 for patients with repeated
+    admissions); about 40% are short telephone or portal notes.
+* **What the notes state:** a note on a lab day states that day's drawn core
+  labs (creatinine, albumin, hemoglobin, platelets, ANC, LDH, bilirubin, ALT);
+  oncology clinic notes state that day's ECOG; the final oncology note states
+  the body weight, the only weight a `notes_only` record writes (so no weight
+  trend is written and `weight_loss_pct` stays partially documented). The latest
+  result of every core lab falls on a lab-reporting note's day (the final visit
+  draws every panel, and later results come only from emergency visits), so a
+  `notes_only` record's latest stated value is the simulation's latest value.
+  The `notes_only` table's labs, ECOG, and weight are the values its notes
+  state; its note-cadence columns count its notes; it has no stream summaries.
 * **SES-coupled MNAR documentation:** Partially documented history (`pack_years`,
   `drinks_per_week`, `weight_loss_pct`) depends on both the true clinical value
   and `ses_barrier_score` (each barrier lowers routine history capture).
 * **Longitudinal streams (`streams.py`):**
-  * **Outpatient visits:** Inhomogeneous Poisson process modulated by burden `B`,
-    `ses_barrier_score`, `outside_fragmented_care`, and independent MCAR rate
-    variation.
-  * **Daily inpatient bursts:** ED visits follow a burden-driven self-exciting
-    Hawkes process; admissions lasting `3–7` days emit **daily** `CBC_DIFF`,
-    `BMP`, and `vitals` (plus admission/discharge encounters), generating
-    authentic high-density bursts (`lab_burst_14d`, `lab_cadence_ratio`,
-    `cross_modal_burst_7d`).
+  * **Outpatient visits:** labs (CBC_DIFF 90%, CMP 70% or else BMP 25%, LDH
+    60%, every panel at the final visit), vital signs, and an outpatient
+    encounter at every visit, lab-and-nurse visits included.
+  * **Daily inpatient bursts:** emergency visits emit CBC_DIFF, BMP, and vitals;
+    admissions emit **daily** `CBC_DIFF`, `BMP`, and `vitals` (and an inpatient
+    encounter at discharge), generating authentic high-density bursts
+    (`lab_burst_14d`, `lab_cadence_ratio`, `cross_modal_burst_7d`) with a note
+    on every hospital day.
   * **Informative & MCAR PRO dropout:** Outpatient PRO-CTCAE capture plus
     biweekly portal check-ins depend on burden `B`, frailty `F`, symptom
     fatigue, `ses_barrier_score`, and independent MCAR dropout — intentionally
@@ -196,14 +257,10 @@ causes, and primary cells carry no collider bias.
       `pro_appetite_mean`, `pro_fatigue_slope`, `pro_dropoff_60d`,
       `pro_burst_14d`, `has_pro_stream`, `pro_count_180`, `pro_recency_days`.
 * **Note cadence (both generators):** `note_count_180` and `note_burst_14d`
-  count every note the corpus delivers: the clinical notes (one per visit for
-  `notes_only`; the consult, a subset of later visits, and the final visit for
-  `longitudinal`) **and** the pathology and imaging reports. Report days are
-  sampled with the world (`report_note_days`: pathology 5–21 days before the
-  first clinical note; imaging between the pathology report and the first
-  clinical note, or 2–14 days before it without a pathology report), before any
-  note is planned, and the plans use those days. `note_count_180` is the number
-  of notes dated on days `−180..−1`. Every `*_burst_14d` and `*_burst_7d`
+  count every note the corpus delivers, one per note event of the record,
+  reports included (two notes on the same day count twice). Every note day is
+  fixed by the record simulation before any note is planned, and the plans use
+  those days. `note_count_180` is the number of notes dated on days `−180..−1`. Every `*_burst_14d` and `*_burst_7d`
   feature is the largest number of events whose days lie within 14 (or 7) days
   of each other: the maximum over all windows `[d, d + 14]` (`max_window_count`),
   not a count over the last 14 days. `cross_modal_burst_7d` uses each stream's
@@ -258,26 +315,57 @@ draw JSON.
   includes `ses_barrier_score` in `DOCUMENTED_DERIVED` and evaluates the full
   nonlinear/interacting `draw.outcome_linear_predictor(table)` when computing
   `true_ite_identified`. Its simulated patients come from the corpus's own
-  sampler (`sample_world` with dated visits and reports for `notes_only`,
+  record simulation (`sample_notes_only` for `notes_only`,
   `sample_longitudinal` otherwise, in chunks of 5,000), so documented
   note-cadence features have the corpus distribution.
 
-## 5. Notes, prompts, and deterministic QC (`scaffold.py`, `prompts.py`, `qc.py`)
+## 5. Notes, prompts, deterministic QC, and rendering (`scaffold.py`, `prompts.py`, `qc.py`, `render.py`)
 
-* `scaffold.py` places `insurance_fact` and all three `SES_BINARY` facts
-  (`transport_barrier`, `financial_distress`, `outside_fragmented_care`) as
-  affirmed or explicitly negated facts on consultation or nursing/social-work
-  notes.
-* `prompts.py` forbids hallucinating insurance, financial, transportation, or
-  outside-care details on notes that do not list them, alongside all clinical
-  and forbidden-content guardrails (no treatment names, plans, outcomes, derived
-  scores, or calendar dates).
-* `qc.py` verifies every SES fact (present or negated) and runs contradiction
-  checks across all notes so a note without an SES fact cannot deny a present
-  barrier, and a note without the insurance fact cannot name an insurance tier
+* `scaffold.build_plan` turns a record into a note plan for both generators,
+  one note per note event: primary care notes, the oncology consultation and
+  progress notes, nursing intake and social-work notes, telephone and portal
+  notes, emergency notes, admission histories and physicals, inpatient progress
+  notes, discharge summaries, and the pathology and imaging reports. Lab, ECOG,
+  and weight facts follow section 3 (the latest value is `causal`, earlier ones
+  `superseded`). Static facts are placed once: age, sex, height, comorbidities,
+  neuropathy, medication count, and smoking and alcohol history on the
+  consultation; the eight frailty deficits on the nursing intake, else on
+  random oncology clinic notes; `insurance_fact` and all three `SES_BINARY` facts
+  (`transport_barrier`, `financial_distress`, `outside_fragmented_care`), as
+  affirmed or explicitly negated facts, on the social-work note, else the
+  nursing intake, else the consultation; a documented weight-loss percentage on
+  a random oncology clinic note; each context feature on its report, else the
+  consultation. Admission histories and physicals (50%), primary care notes
+  (60%), and copy-forward progress notes (30%) restate comorbidity history as
+  unchecked carried facts. The plan's random generator picks only styles,
+  distractors, carried history, and static-fact placement; every encounter, day,
+  and value comes from the record.
+* `prompts.py` requests one note at a time with: the note type; the diagnosis
+  (or, for notes before the diagnosis day, an instruction not to mention cancer);
+  the patient's age and sex; the note's day; unchecked encounter details
+  (reason for the visit or contact, presenting complaint and disposition,
+  hospital day, and vital signs other than weight); a timeline of the 40 most
+  recent earlier notes (day and type or reason, never a value); a style card
+  with a per-type length (40–130 words for telephone notes up to 250–480 for
+  consultations); and the facts. Its rules forbid inventing conditions,
+  medication names, stages, grades, subtypes, or biomarker results; writing any
+  lab value, performance status, weight, or vital sign that is not listed;
+  writing about any deficit or SES topic that is not listed (including
+  insurance, financial, transportation, or outside-care details); and
+  treatment names, plans, outcomes, derived scores, or calendar dates.
+* `qc.py` verifies every checked fact, flags any unlisted lab, ECOG, or weight
+  value and any value of the other laboratory tests, scans for forbidden
+  content, and runs contradiction checks across all notes: a note without a
+  finding's fact must not deny a present comorbidity, deficit, or SES barrier,
+  must not affirm an absent comorbidity, and must not name an insurance tier
   other than the patient's (any `INSURANCE_PATTERNS` pattern of another tier).
-  `present_patterns` strictly exclude negated phrasing (e.g., `"no
-  financial distress"` never triggers an affirmed match).
+  `present_patterns` strictly exclude negated phrasing (e.g., `"no financial
+  distress"` never triggers an affirmed match).
+* `render.py` gives a failing note up to 3 repair requests that list its
+  problems, then up to 2 fresh attempts with new seeds, each with its own
+  repairs. A patient is kept only when every note passes; `qc_detail.json` and
+  `report` give the kept fraction by planned-note count, since longer records
+  have more chances to fail.
 
 ## 6. Export, zero-cost partial-stream derivation, and sealing (`export.py`, `cli.py`)
 

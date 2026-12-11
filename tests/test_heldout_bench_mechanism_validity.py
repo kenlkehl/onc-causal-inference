@@ -29,8 +29,7 @@ from heldout_bench.mechanisms import (
     build_draw,
     modifier_value,
 )
-from heldout_bench.streams import sample_longitudinal
-from heldout_bench.world import sample_world
+from heldout_bench.streams import sample_longitudinal, sample_notes_only
 
 CONTEXT = CONTEXTS["hnscc"]
 PRESENCE_CLASSES = (
@@ -59,7 +58,7 @@ MAX_ABS_TAU_LOGIT = 2 * MAX_EFFECT_SCALE + 1e-6
 
 @pytest.fixture(scope="module")
 def tables():
-    notes = sample_world(CONTEXT, 900, np.random.default_rng(501)).table
+    notes = sample_notes_only(CONTEXT, 900, np.random.default_rng(501)).table
     longitudinal = sample_longitudinal(CONTEXT, 900, np.random.default_rng(502)).table
     return {"notes_only": notes, "longitudinal": longitudinal,
             "longitudinal_no_pros": longitudinal, "pros_only": longitudinal}
