@@ -216,9 +216,20 @@ class QCResult:
         self.problems.append((check, message))
 
 
-def parse_sections(raw: str, keys: list[str]) -> tuple[dict | None, list[str]]:
+def _drop_title_heading(body: str, title: str | None) -> str:
+    """``body`` without a leading heading that repeats the section's own title (``Impression:``,
+    ``**Impression:**``, or the title alone on its first line); the note already prints the title."""
+    if not title:
+        return body
+    m = re.match(rf"[ \t]*(?:\*\*|#+[ \t]*)?{re.escape(title.strip())}(?:\*\*)?[ \t]*(?::(?:\*\*)?|(?=\n)|$)",
+                 body, flags=re.IGNORECASE)
+    return body[m.end():].strip() if m else body
+
+
+def parse_sections(raw: str, keys: list[str], titles: dict | None = None) -> tuple[dict | None, list[str]]:
     """Split a writer response at ``<<<key>>>`` markers (:data:`MARKER`: ``<<<key>>`` and text after
-    the marker on its line are accepted); every key once, then ``<<<end>>>``."""
+    the marker on its line are accepted); every key once, then ``<<<end>>>``. With ``titles``
+    (key to section title), a leading heading that repeats a section's title is dropped."""
     text = _REASONING.sub("", raw or "").strip()
     fence = _FENCE.match(text)
     if fence:
@@ -234,7 +245,7 @@ def parse_sections(raw: str, keys: list[str]) -> tuple[dict | None, list[str]]:
     for i, m in enumerate(marks):
         key = m.group(1)
         body_end = marks[i + 1].start() if i + 1 < len(marks) else len(text)
-        body = text[m.end():body_end].strip()
+        body = _drop_title_heading(text[m.end():body_end].strip(), (titles or {}).get(key))
         if key == END_KEY:
             if text[m.end():].strip():
                 problems.append("text after the end marker")
@@ -286,7 +297,7 @@ def check_note(plan: NotePlan, raw: str | None, truth: PatientTruth) -> QCResult
     result = QCResult(checks={c: True for c in CHECKS})
     narr = plan.narrative_sections
     keys = [s.key for s in narr]
-    sections, problems = parse_sections(raw or "", keys) if narr else ({}, [])
+    sections, problems = parse_sections(raw or "", keys, {s.key: s.title for s in narr}) if narr else ({}, [])
     if sections is None:
         for p in problems:
             result.fail("structure", p)
@@ -393,10 +404,7 @@ def check_note(plan: NotePlan, raw: str | None, truth: PatientTruth) -> QCResult
                     continue
                 for pat in aff:
                     for hit in pat.finditer(sentence):
-                        prefix = sentence[max(0, hit.start() - 60):hit.start()]
-                        clause = re.split(r"[,:]|\bbut\b|\bhowever\b", prefix)[-1]
-                        if not re.search(vocab.NEGATION_CUES, clause, re.I) and not any(
-                                d.search(sentence) for d in den):
+                        if not negated(sentence, hit.start()) and not any(d.search(sentence) for d in den):
                             result.fail("contradiction_conditions",
                                         f"the narrative affirms {concept.replace('_', ' ')}, documented as absent")
     for label, regex in truth._insurance.items():
@@ -410,6 +418,43 @@ def check_note(plan: NotePlan, raw: str | None, truth: PatientTruth) -> QCResult
     seen = set()
     result.problems = [p for p in result.problems if not (p in seen or seen.add(p))]
     return result
+
+
+_CLAUSE_BREAK = re.compile(r"[,:]|\bbut\b|\bhowever\b", re.I)
+_LIST_LEAD = frozenset(("and", "or", "nor", "a", "an", "the", "any", "prior", "previous", "past", "known",
+                        "history", "of", "chronic", "other"))
+_NOT_A_LIST_ITEM = re.compile(r"\b(?:he|she|they|i|we|patient|has|have|had|is|was|are|were|reports?|endorses?|"
+                              r"describes?|notes?|with|but|however)\b|:", re.I)
+
+
+def negated(sentence: str, start: int) -> bool:
+    """Whether a negation cue governs the mention starting at ``start`` in ``sentence``.
+
+    A cue governs it within its own clause (the 60 characters before it, up to a comma, colon, "but", or
+    "however"), or from the head of a comma-separated list the mention closes or continues: "does not have
+    diabetes, heart failure, or a prior myocardial infarction". A list item is at most four words with no
+    cue, subject, or verb; the head is the sentence's first segment holding a cue, or an item that starts
+    with one ("no falls, no cognitive impairment, ..."). Anything else ends the list, and the mention counts
+    as affirmed.
+    """
+    cue = vocab.NEGATION_CUES
+    prefix = sentence[max(0, start - 60):start]
+    if re.search(cue, _CLAUSE_BREAK.split(prefix)[-1], re.I):
+        return True
+    segments = sentence[:start].split(",")
+    if len(segments) < 2:
+        return False
+    own = segments[-1].split()
+    if len(own) > 3 or any(w.lower() not in _LIST_LEAD for w in own):
+        return False
+    for i in range(len(segments) - 2, -1, -1):
+        item = segments[i].strip()
+        item = re.sub(r"^(?:and|or|nor)\s+", "", item, flags=re.I)
+        if re.match(cue, item, re.I) or (i == 0 and re.search(cue, item, re.I)):
+            return True
+        if not item or len(item.split()) > 4 or re.search(cue, item, re.I) or _NOT_A_LIST_ITEM.search(item):
+            return False
+    return False
 
 
 def code_problems(plan: NotePlan, truth: PatientTruth) -> list[tuple[str, str]]:

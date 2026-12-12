@@ -42,6 +42,9 @@ def build_parser() -> argparse.ArgumentParser:
     gen.add_argument("--patients-per-cohort", type=int, default=500)
     gen.add_argument("--shard-size", type=int, default=50, help="Patients per shard")
     gen.add_argument("--workers", type=int, default=8, help="Patients rendered concurrently")
+    gen.add_argument("--narrative-length-scale", type=float, default=1.0,
+                     help="Multiply each narrative section's requested words (a writer calibration from a pilot; "
+                          "the contract's targets and measurements are unchanged)")
     gen.add_argument("--max-repairs", type=int, default=3, help="Repair requests per attempt")
     gen.add_argument("--max-restarts", type=int, default=2, help="Fresh attempts after the first")
     gen.add_argument("--cache-dir", default=None, help="Writer response cache (default: OUTPUT/cache)")
@@ -143,12 +146,15 @@ def _run(args) -> int:
                 print(f"{key.replace('_', ' ')}: median {q['median']}, p10 {q['p10']}, p90 {q['p90']}")
         return 0
     if args.command == "generate":
+        if not args.narrative_length_scale > 0:
+            raise ValueError("--narrative-length-scale must be positive")
         writer = make_writer(args)
         cfg = GenerateConfig(
             output=Path(args.output), question_ids=_ids(args.cohorts), limit=args.limit,
             patients_per_cohort=args.patients_per_cohort, seed=args.seed, shard_size=args.shard_size,
             workers=args.workers, imported_lab_share=args.imported_lab_share,
-            feature_count=args.features_per_cohort, max_repairs=args.max_repairs, max_restarts=args.max_restarts,
+            feature_count=args.features_per_cohort, narrative_length_scale=args.narrative_length_scale,
+            max_repairs=args.max_repairs, max_restarts=args.max_restarts,
             bank_path=Path(args.bank) if args.bank else None,
         )
         manifest = generate(cfg, writer, log=lambda msg: print(msg, file=sys.stderr))

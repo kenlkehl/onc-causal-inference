@@ -65,6 +65,7 @@ def test_layout_counts_and_manifest(corpus):
         assert rendered["per_patient"]["notes"][key] > 0
         assert rendered["per_type"]["phone_portal"]["words_per_note"][key] > 0
     assert 0.4 < rendered["per_patient"]["llm_share"] < 0.6
+    assert m["settings"]["narrative_length_scale"] == 1.0
     assert sum(b["patients"] for b in m["measurement"]["kept_fraction_by_planned_notes"].values()) == 40
     text = (out / "manifest.json").read_text()
     assert str(out) not in text and "/tmp" not in text
@@ -108,6 +109,8 @@ def test_resume_refuses_a_different_identity(corpus):
     out, cfg, m = corpus
     with pytest.raises(SystemExit, match="different identity"):
         generate(_config(out, seed=cfg.seed + 1), FakeWriter(), log=lambda _m: None)
+    with pytest.raises(SystemExit, match="different identity"):
+        generate(_config(out, narrative_length_scale=1.5), FakeWriter(), log=lambda _m: None)
 
 
 def test_records_follow_the_row_schema(corpus):

@@ -14,7 +14,7 @@ from . import vocab
 from .compose import NotePlan, Section, _number_words
 from .qc import END_KEY
 
-PROMPT_VERSION = "rich_records_prompt_v1"
+PROMPT_VERSION = "rich_records_prompt_v2"
 
 SYSTEM_PROMPT = """You write the free-text sections of notes in a synthetic electronic health record. \
 Other parts of each note (lab tables, vital signs, medication lists, histories, templates) are produced \
@@ -127,8 +127,17 @@ def _gap(days: int) -> str:
     return f"{_number_words(days) if days < 100 else days} day{'s' if days != 1 else ''} after the previous note"
 
 
-def _section_block(s: Section) -> list[str]:
-    lines = [f"<<<{s.key}>>> {s.title}: about {s.target_words} words."]
+def requested_words(target_words: int, length_scale: float = 1.0) -> int:
+    """The word count a request asks for: the section's target, times ``length_scale`` (a writer
+    calibration, since some writers produce a steady fraction of what they are asked for) rounded to
+    ten words; exactly the target at scale 1."""
+    if length_scale == 1.0:
+        return int(target_words)
+    return max(10, round(target_words * length_scale / 10.0) * 10)
+
+
+def _section_block(s: Section, length_scale: float = 1.0) -> list[str]:
+    lines = [f"<<<{s.key}>>> {s.title}: about {requested_words(s.target_words, length_scale)} words."]
     if s.guidance:
         lines.append(f"  Purpose: {s.guidance}")
     must = [f for f in s.facts if f.checked and f.kind != "context"]
@@ -152,7 +161,7 @@ def _section_block(s: Section) -> list[str]:
     return lines
 
 
-def note_block(plan: NotePlan, previous_day: int | None) -> str:
+def note_block(plan: NotePlan, previous_day: int | None, length_scale: float = 1.0) -> str:
     when = "first note in this record" if previous_day is None else _gap(plan.day - previous_day)
     lines = ["THIS NOTE", f"Note {plan.index + 1}: {plan.summary.rstrip('.')}, written by the {plan.author} "
                           f"({plan.setting}); {when}."]
@@ -164,7 +173,7 @@ def note_block(plan: NotePlan, previous_day: int | None) -> str:
     lines.append("")
     lines.append("Write these sections, in this order:")
     for s in plan.narrative_sections:
-        lines += _section_block(s)
+        lines += _section_block(s, length_scale)
         lines.append("")
     keys = " ".join(f"<<<{s.key}>>>" for s in plan.narrative_sections)
     lines.append(f"Answer with the markers {keys} and their text, then <<<{END_KEY}>>>.")
@@ -187,12 +196,12 @@ _FAMILY_LABEL = {
 
 
 def build_messages(state: PromptState, plan: NotePlan, previous: list[tuple[str, str]] | None,
-                   previous_day: int | None) -> list[dict]:
-    """The chat messages for one note's first attempt."""
+                   previous_day: int | None, *, length_scale: float = 1.0) -> list[dict]:
+    """The chat messages for one note's first attempt (``length_scale``: :func:`requested_words`)."""
     user = "\n\n".join([
         state.prefix(),
         previous_narrative(_FAMILY_LABEL[plan.family], previous),
-        note_block(plan, previous_day),
+        note_block(plan, previous_day, length_scale),
     ])
     return [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}]
 
@@ -208,4 +217,4 @@ def repair_messages(messages: list[dict], response: str, problems: list[str]) ->
 
 
 __all__ = ["PROMPT_VERSION", "SYSTEM_PROMPT", "PromptState", "build_messages", "patient_header", "repair_messages",
-           "timeline_entry"]
+           "requested_words", "timeline_entry"]

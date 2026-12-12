@@ -13,9 +13,9 @@ import pytest
 
 from synthetic_data.rich_records import contract
 from synthetic_data.rich_records.cohorts import build_cohorts, study_terms
-from synthetic_data.rich_records.compose import COPIED, IMPORTED, NARRATIVE, Composer
+from synthetic_data.rich_records.compose import COPIED, IMPORTED, NARRATIVE, Composer, imaging_regions
 from synthetic_data.rich_records.prompts import PromptState, build_messages, patient_header, timeline_entry
-from synthetic_data.rich_records.qc import CHECKS, check_note, parse_sections, truth_for, value_mentions
+from synthetic_data.rich_records.qc import CHECKS, check_note, negated, parse_sections, truth_for, value_mentions
 from synthetic_data.rich_records.simulate import simulate_patient
 from synthetic_data.rich_records.writer import (
     FakeWriter,
@@ -271,6 +271,45 @@ def test_prompts_have_a_stable_prefix_and_never_include_code_sections(patients):
     assert sim.cohort.question["cancer"].lower() not in patient_header(sim).lower()
 
 
+def test_narrative_length_scale_changes_only_the_requested_words(patients):
+    from synthetic_data.rich_records.prompts import requested_words
+
+    sim, plans, truth = patients[0]
+    plan = next(p for p in plans if len(p.narrative_sections) >= 2)
+    state = PromptState(patient_header(sim), [])
+    default = build_messages(state, plan, None, None)
+    assert build_messages(state, plan, None, None, length_scale=1.0) == default  # scale 1: prompts unchanged
+    scaled = build_messages(state, plan, None, None, length_scale=1.5)
+    assert requested_words(81, 1.5) == 120 and requested_words(5, 1.5) == 10 and requested_words(81) == 81
+    for s in plan.narrative_sections:
+        assert f"<<<{s.key}>>> {s.title}: about {s.target_words} words." in default[1]["content"]
+        assert (f"<<<{s.key}>>> {s.title}: about {requested_words(s.target_words, 1.5)} words."
+                in scaled[1]["content"])
+    targets = [s.target_words for s in plan.narrative_sections]
+    build_messages(state, plan, None, None, length_scale=1.5)
+    assert [s.target_words for s in plan.narrative_sections] == targets  # the contract's targets stay
+    head = lambda text: text[:text.index("THIS NOTE")]
+    assert head(scaled[1]["content"]) == head(default[1]["content"])  # the shared prefix is unchanged
+
+
+def test_a_heading_that_repeats_the_section_title_is_dropped(patients):
+    sim, plan, truth = find(patients, lambda sim, p: len(p.narrative_sections) >= 2)
+    raw = fake(plan)
+    keys = [s.key for s in plan.narrative_sections]
+    titles = {s.key: s.title for s in plan.narrative_sections}
+    clean = parse_sections(raw, keys, titles)[0]
+    first = plan.narrative_sections[0]
+    for heading in (f"{first.title}: ", f"**{first.title.upper()}:** ", f"{first.title}\n"):
+        dup = raw.replace(f"<<<{first.key}>>>\n", f"<<<{first.key}>>>\n{heading}", 1)
+        assert parse_sections(dup, keys, titles)[0] == clean, heading
+        result = check_note(plan, dup, truth)
+        assert result.sections[first.key] == clean[first.key]
+    # A sentence that merely starts with the title's words is kept.
+    kept = raw.replace(f"<<<{first.key}>>>\n", f"<<<{first.key}>>>\n{first.title} was reviewed. ", 1)
+    assert parse_sections(kept, keys, titles)[0][first.key].startswith(f"{first.title} was reviewed.")
+    assert parse_sections(raw, keys)[0] == clean  # nothing is dropped from a clean response
+
+
 # ---------------------------------------------------------------- QC
 
 
@@ -331,6 +370,51 @@ def test_qc_flags_contradictions(patients):
     text = "Family history notable for a mother with type 2 diabetes mellitus." if not truth.conditions[
         "diabetes"] else "No new symptoms today."
     assert check_note(plan, inject(fake(plan), key, text), truth).checks["contradiction_conditions"]
+
+
+def test_a_negation_governs_the_whole_list_it_heads(patients):
+    cases = [
+        (("He does not have diabetes, heart failure, COPD, chronic kidney disease, or a prior myocardial "
+          "infarction."), ("heart failure", "COPD", "kidney disease", "myocardial infarction"), True),
+        ("Denies chest pain, dyspnea, or heart failure symptoms.", ("heart failure",), True),
+        ("He has no cognitive impairment, no urinary incontinence.", ("urinary incontinence",), True),
+        (("He has no falls, no cognitive impairment, normal gait without an assistive device, and urinary "
+          "incontinence."), ("urinary incontinence",), False),
+        ("He has no diabetes, but heart failure is present.", ("heart failure",), False),
+        ("He has no diabetes, he has hypertension, COPD.", ("COPD",), False),
+        ("History is notable for hypertension, heart failure, and COPD.", ("heart failure", "COPD"), False),
+        ("Past history: hypertension, heart failure.", ("heart failure",), False),
+    ]
+    for sentence, mentions, expected in cases:
+        for m in mentions:
+            assert negated(sentence, sentence.index(m)) is expected, (sentence, m)
+    # In a note, a negated list of conditions documented as absent passes the contradiction check.
+    plan, truth = next((p, truth) for _sim, plans, truth in patients for p in plans
+                       if not p.pre_diagnosis and p.note_type == "oncology_progress"
+                       and not truth.conditions["heart_failure"] and not truth.conditions["copd"])
+    key = plan.narrative_sections[0].key
+    text = "He does not have diabetes, heart failure, COPD, or chronic kidney disease."
+    if not any(truth.conditions[c] for c in ("diabetes", "ckd")):
+        assert check_note(plan, inject(fake(plan), key, text), truth).checks["contradiction_conditions"]
+    text = "He has hypertension, heart failure, and COPD."
+    assert not check_note(plan, inject(fake(plan), key, text), truth).checks["contradiction_conditions"]
+
+
+def test_reports_and_social_work_notes_list_what_their_sections_cover(patients):
+    assert imaging_regions("MRI brain with and without contrast")[0] == "brain parenchyma"
+    assert imaging_regions("PET/CT skull base to mid-thigh")[0] == "head and neck"
+    cap = imaging_regions("CT chest, abdomen, and pelvis with contrast")
+    assert cap[0] == "lungs and airways" and "liver" in cap and "bladder" in cap
+    assert cap[-1] == "bones and soft tissues"
+    for _sim, plans, _truth in patients:
+        for plan in plans:
+            for s in plan.narrative_sections:
+                if plan.subtype.startswith("imaging") and s.key == "findings":
+                    assert "region by region" in s.guidance and "no measurements" in s.guidance
+                if plan.note_type == "social_work" and s.key != "sw_plan":
+                    assert "Add no medical diagnosis" in s.guidance
+                if plan.subtype == "pathology" and s.key == "microscopic":
+                    assert "no stain or biomarker result beyond the listed findings" in s.guidance
 
 
 def test_qc_flags_an_oncologic_refill(patients):

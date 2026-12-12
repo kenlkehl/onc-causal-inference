@@ -56,6 +56,7 @@ class GenerateConfig:
     workers: int = 8
     imported_lab_share: float = 0.75
     feature_count: int = 8
+    narrative_length_scale: float = 1.0
     max_repairs: int = 3
     max_restarts: int = 2
     bank_path: Path | None = None
@@ -159,7 +160,8 @@ def render_patient(cohort: CohortSpec, index: int, cfg: GenerateConfig, writer) 
             first = final = result
         else:
             first = final = None
-            base = build_messages(state, plan, previous.get(plan.family), previous_day)
+            base = build_messages(state, plan, previous.get(plan.family), previous_day,
+                                  length_scale=cfg.narrative_length_scale)
             for attempt in range(1 + cfg.max_restarts):
                 messages = base
                 for repair in range(1 + cfg.max_repairs):
@@ -351,7 +353,7 @@ def run_identity(cfg: GenerateConfig, cohorts: list[CohortSpec], writer) -> dict
         "code_sha256": code_sha256(), "seed": cfg.seed, "cohorts": [c.id for c in cohorts],
         "patients_per_cohort": cfg.patients_per_cohort, "shard_size": cfg.shard_size,
         "imported_lab_share": cfg.imported_lab_share, "feature_count": cfg.feature_count,
-        "max_repairs": cfg.max_repairs, "max_restarts": cfg.max_restarts,
+        "narrative_length_scale": cfg.narrative_length_scale, "max_repairs": cfg.max_repairs, "max_restarts": cfg.max_restarts,
         "writer": writer.identity(), "writer_settings": writer.effective_settings(),
         "design_bank_sha256": bank_sha256(cfg.bank_path),
     }
@@ -499,7 +501,8 @@ def build_manifest(out: Path, cfg: GenerateConfig, cohorts: list[CohortSpec], id
         "writer": identity["writer"],
         "writer_settings": identity["writer_settings"],
         "settings": {k: identity[k] for k in ("patients_per_cohort", "shard_size", "imported_lab_share",
-                                              "feature_count", "max_repairs", "max_restarts")},
+                                              "feature_count", "narrative_length_scale", "max_repairs",
+                                              "max_restarts")},
         "cohorts": cohort_rows,
         "counts": {"cohorts": len(cohorts), "patients_planned": n_planned, "patients_kept": len(patients_kept),
                    "kept_fraction": round(len(patients_kept) / n_planned, 4) if n_planned else None,

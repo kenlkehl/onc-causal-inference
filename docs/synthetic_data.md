@@ -173,7 +173,11 @@ python -m synthetic_data.cli rich-records report ./rich_pilot
   training question IDs; default: all 80), `--limit`, `--patients-per-cohort`
   (default 500), `--seed` (default 20261211), `--shard-size` (default 50),
   `--workers` (patients rendered at once, default 8), `--imported-lab-share`
-  (default 0.75), `--features-per-cohort` (default 8), `--max-repairs`
+  (default 0.75), `--features-per-cohort` (default 8), `--narrative-length-scale`
+  (default 1.0: each narrative section's requested words times this factor, rounded
+  to ten words, a writer calibration from a pilot; the contract's targets and the
+  measurements are unchanged, and the factor is part of the run identity and the
+  manifest's `settings`), `--max-repairs`
   (default 3), `--max-restarts` (default 2), `--cache-dir` (default
   `OUTPUT/cache`), and `--bank`. Writer options: `--base-url` (repeat it for
   several servers), `--model`, `--api-key-env` (default `OPENAI_API_KEY`),
@@ -393,8 +397,14 @@ The user message starts with a stable per-patient prefix: a summary of the
 documented facts (never the cancer) and the append-only record timeline, one
 line per earlier note giving the gap, the note type, and a summary. Then come
 the previous narrative of the same family, and this note's sections with word
-targets, "Must state" facts, background facts, and value-free and voice flags.
-Code-built sections are never sent.
+targets, a purpose line, "Must state" facts, background facts, and value-free
+and voice flags. Code-built sections are never sent. The purpose line lists
+what a section covers where the writer would otherwise run short: a radiology
+report's findings go region by region in the modality's reading order (each
+region without a listed finding described as normal, no measurements), a
+pathology report's gross and microscopic descriptions list their usual
+elements, and social-work sections list the psychosocial domains, without
+adding a medical diagnosis.
 
 A repair appends the failed response and the list of problems. A fresh attempt
 resends the original request with a new seed.
@@ -403,7 +413,9 @@ resends the original request with a new seed.
 
 - `structure`: every requested section exactly once, then `<<<end>>>`, and
   nothing outside the markers. A marker starts a line; one closed by two
-  brackets (`<<<hpi>>`) and section text on the marker's line are accepted.
+  brackets (`<<<hpi>>`) and section text on the marker's line are accepted, and
+  a leading heading that repeats the section's title (`Impression:`) is dropped,
+  since the note already prints the title.
 - `facts_present`: every listed fact appears in its section.
 - `unlisted_values`, `vital_values`, `value_free_sections`: no unlisted lab,
   ECOG, weight, or weight-loss value, no vital-sign value, and no measurement
@@ -417,8 +429,11 @@ resends the original request with a new seed.
   `contradiction_insurance`: no denied present finding, no affirmed absent
   condition (comorbidities, the frailty deficits including help with daily
   activities, the access barriers including outside care, and weight loss as
-  of the note's day), and no other insurance. Numbers with thousands
-  separators ("1,250") are read as one value.
+  of the note's day), and no other insurance. A negation covers its own
+  clause and the comma-separated list it heads ("does not have diabetes,
+  heart failure, or COPD"); a list item is at most four words with no
+  negation, subject, or verb. Numbers with thousands separators ("1,250") are
+  read as one value.
 - `phone_reason`: a telephone call addresses its typed reason, and no call
   other than a triage call gives emergency advice.
 - `portal_voice`: portal messages are in the first person, without clinical

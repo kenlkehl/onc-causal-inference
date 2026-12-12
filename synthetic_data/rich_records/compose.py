@@ -707,8 +707,13 @@ class Composer:
             [self._imp("technique", "Technique", BOILERPLATE["technique"][1]),
              self._imp("technique", "Technique", BOILERPLATE["technique"][2])],
             self._imp("comparison", "Comparison", comparison),
-            self._narr("findings", "Findings", 0.7, "Radiology findings, organized by region.", findings),
-            self._narr("impression", "Impression", 0.3, "Numbered impression summarizing the key findings.",
+            self._narr("findings", "Findings", 0.7,
+                       "Radiology findings, region by region in this order, a sentence or two each: "
+                       + "; ".join(imaging_regions(modality))
+                       + ". Describe every region; a region without a listed finding is described in words as "
+                         "normal or unremarkable. Add no other abnormality and no measurements.", findings),
+            self._narr("impression", "Impression", 0.3, "Numbered impression summarizing the key findings, "
+                       "then a line on comparison with prior imaging.",
                        [Fact("context", impression, checked=False)]),
         ]
         slots += self._fillers(fam, ("radiology_dose", "radiology_communication", "radiology_attestation"))
@@ -726,11 +731,17 @@ class Composer:
             self._imp("specimen", "Specimen", f"{specimen[0].upper() + specimen[1:]} ({procedure})."),
             self._imp("clinical", "Clinical information", "Abnormality identified on recent evaluation; "
                                                           "tissue diagnosis requested."),
-            self._narr("gross", "Gross description", 0.25, "Gross description of the received specimen, "
-                       "without measurements.", [Fact("context", f"specimen: {specimen}", checked=False)]),
-            self._narr("microscopic", "Microscopic description", 0.45, "Microscopic description.", micro),
-            self._narr("final_diagnosis", "Final diagnosis", 0.30, "Final diagnosis line and a brief comment.",
-                       [Fact("term", f"state the diagnosis as: {diag}", terms=(diag,))]),
+            self._narr("gross", "Gross description", 0.25, "Gross description: how the specimen was received "
+                       "(container labelled with the patient's name and the site, fixative), the number of tissue "
+                       "fragments or cores in words, their color and consistency, and how they were submitted for "
+                       "processing; no measurements.", [Fact("context", f"specimen: {specimen}", checked=False)]),
+            self._narr("microscopic", "Microscopic description", 0.45, "Microscopic description: architecture, "
+                       "cytologic features, mitotic activity and necrosis in words, the background non-neoplastic "
+                       "tissue, and adequacy for diagnosis; report no stain or biomarker result beyond the listed "
+                       "findings.", micro),
+            self._narr("final_diagnosis", "Final diagnosis", 0.30, "Final diagnosis line, then a comment on the "
+                       "morphologic basis of the diagnosis and its correlation with the clinical and imaging "
+                       "findings.", [Fact("term", f"state the diagnosis as: {diag}", terms=(diag,))]),
         ]
         slots += self._fillers("diagnostic", ("pathology_processing", "pathology_adequacy", "pathology_disclaimer"))
         return self.assemble(v, "diagnostic_report", "pathology", "SURGICAL PATHOLOGY REPORT",
@@ -936,31 +947,41 @@ class Composer:
         if v.subtype == "psychosocial_assessment":
             slots = [
                 self._narr("psychosocial", "Psychosocial assessment", 0.62,
-                           "Psychosocial history: household, supports, coping, practical needs.",
+                           "Psychosocial history: household members and caregivers, daily routine, coping and emotional "
+                           "response to the illness, communication and decision-making preferences, practical needs "
+                           "(transportation, finances, work, insurance), and the patient's goals for support. "
+                           "Add no medical diagnosis.",
                            self.barrier_facts() + [insurance,
                                                    Fact("context", f"occupation: {st.occupation}", checked=False)],
                            value_free=True),
                 self._imp("coverage", "Coverage", f"Insurance: {self.insurance_phrase()}."),
                 self._history(fam, "screen", "Social needs screen", screen, kind="list"),
-                self._narr("sw_plan", "Interventions and plan", 0.38, "Social work interventions and follow-up.",
+                self._narr("sw_plan", "Interventions and plan", 0.38, "Social work interventions today, the resources "
+                           "offered and the patient's response, and the follow-up plan.",
                            [Fact("context", "resources matched to the needs identified", checked=False)],
                            value_free=True),
             ]
             title = "SOCIAL WORK PSYCHOSOCIAL ASSESSMENT"
         elif v.subtype == "barrier_followup":
             slots = [
-                self._narr("followup", "Follow-up", 0.65, "Follow-up on previously identified barriers.",
+                self._narr("followup", "Follow-up", 0.65, "Follow-up on previously identified barriers: what was "
+                           "tried since the last contact, the patient's current situation for each barrier, and the "
+                           "needs that remain. Add no medical diagnosis.",
                            self.barrier_facts(), value_free=True),
                 self._history(fam, "screen", "Social needs screen", screen, kind="list"),
-                self._narr("sw_plan", "Plan", 0.35, "Next steps.", value_free=True),
+                self._narr("sw_plan", "Plan", 0.35, "Next steps: who will act on each remaining need, and when the "
+                           "next contact is.", value_free=True),
             ]
             title = "SOCIAL WORK FOLLOW-UP"
         else:
             slots = [
-                self._narr("referral_note", "Referral", 0.62, "Resource referral made today and the reason.",
+                self._narr("referral_note", "Referral", 0.62, "Resource referral made today: the need, the program or "
+                           "resource, how the patient will access it, and eligibility considerations. Add no medical "
+                           "diagnosis.",
                            self.barrier_facts()[:2] + [insurance], value_free=True),
                 self._imp("resources", "Resources provided", BOILERPLATE["resources"][1]),
-                self._narr("sw_plan", "Plan", 0.38, "Follow-up plan.", value_free=True),
+                self._narr("sw_plan", "Plan", 0.38, "Follow-up plan: confirming the referral was received, the "
+                           "patient's next steps, and when the next contact is.", value_free=True),
             ]
             title = "SOCIAL WORK RESOURCE REFERRAL"
         slots += self._fillers(fam, ("sw_distress_review", "sw_advance_directive", "sw_benefits", "sw_attestation"))
@@ -1193,6 +1214,33 @@ class Composer:
         return self.assemble(v, "discharge_summary", "", "DISCHARGE SUMMARY",
                              ["Inpatient medicine service", "Author: hospitalist"], slots, "hospitalist",
                              "inpatient ward", f"discharge summary after a {los}-day stay for {text}")
+
+
+_REGIONS = {
+    "brain": ("brain parenchyma", "ventricles and extra-axial spaces", "posterior fossa", "vascular flow voids",
+              "skull base, calvarium, and scalp"),
+    "prostate": ("prostate gland by zone", "seminal vesicles", "neurovascular bundles and capsule",
+                 "pelvic lymph nodes", "bladder and rectum", "visualized bones"),
+    "pet": ("head and neck", "chest", "abdomen and pelvis", "bones and soft tissues",
+            "physiologic tracer distribution, described in words"),
+    "chest": ("lungs and airways", "pleura", "mediastinum and hila", "heart and pericardium",
+              "chest wall and axillae"),
+    "abdomen": ("liver", "gallbladder and bile ducts", "pancreas", "spleen", "adrenal glands", "kidneys",
+                "bowel and mesentery", "abdominal lymph nodes and vessels"),
+    "pelvis": ("bladder", "pelvic organs", "pelvic lymph nodes", "pelvic bowel", "free fluid"),
+}
+
+
+def imaging_regions(modality: str) -> tuple[str, ...]:
+    """The anatomic regions a report on ``modality`` describes, in reading order."""
+    m = modality.lower()
+    for key in ("brain", "prostate"):
+        if key in m:
+            return _REGIONS[key]
+    if "pet" in m:
+        return _REGIONS["pet"]
+    regions = tuple(r for key in ("chest", "abdomen", "pelvis") if key in m for r in _REGIONS[key])
+    return (regions or _REGIONS["chest"]) + ("bones and soft tissues",)
 
 
 def lab_fact(component: str, value: float, note: str = "") -> Fact:
