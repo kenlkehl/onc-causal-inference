@@ -24,7 +24,7 @@ import json
 import os
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
@@ -33,7 +33,7 @@ import pyarrow.parquet as pq
 
 from .cohorts import CohortSpec, build_cohorts
 from .compose import COPIED, IMPORTED, Composer, words
-from .contract import CONTRACT_VERSION, MAX_DROP_FRACTION, SCHEMA_VERSION
+from .contract import CONTRACT_VERSION, MAX_DROP_FRACTION, NOTE_TYPES, SCHEMA_VERSION
 from .documented import documented_frame, documented_row, notes_meta
 from .prompts import PROMPT_VERSION, PromptState, build_messages, patient_header, repair_messages, timeline_entry
 from .qc import CHECKS, check_note, code_problems, truth_for
@@ -57,9 +57,26 @@ class GenerateConfig:
     imported_lab_share: float = 0.75
     feature_count: int = 8
     narrative_length_scale: float = 1.0
+    #: Note type -> length scale replacing ``narrative_length_scale`` for that type's notes.
+    narrative_length_scale_by_type: dict = field(default_factory=dict)
     max_repairs: int = 3
     max_restarts: int = 2
     bank_path: Path | None = None
+
+    def __post_init__(self):
+        scales = {"narrative_length_scale": self.narrative_length_scale,
+                  **{f"narrative_length_scale_by_type[{k}]": v for k, v in self.narrative_length_scale_by_type.items()}}
+        for name, value in scales.items():
+            if not float(value) > 0:
+                raise ValueError(f"{name} must be positive")
+        unknown = sorted(set(self.narrative_length_scale_by_type) - set(NOTE_TYPES))
+        if unknown:
+            raise ValueError(f"narrative_length_scale_by_type: unknown note type(s) {unknown}; "
+                             f"use {sorted(NOTE_TYPES)}")
+
+    def length_scale(self, note_type: str) -> float:
+        """The requested-words scale of a note type's narrative sections."""
+        return float(self.narrative_length_scale_by_type.get(note_type, self.narrative_length_scale))
 
 
 def code_sha256() -> str:
@@ -161,7 +178,7 @@ def render_patient(cohort: CohortSpec, index: int, cfg: GenerateConfig, writer) 
         else:
             first = final = None
             base = build_messages(state, plan, previous.get(plan.family), previous_day,
-                                  length_scale=cfg.narrative_length_scale)
+                                  length_scale=cfg.length_scale(plan.note_type))
             for attempt in range(1 + cfg.max_restarts):
                 messages = base
                 for repair in range(1 + cfg.max_repairs):
@@ -353,7 +370,9 @@ def run_identity(cfg: GenerateConfig, cohorts: list[CohortSpec], writer) -> dict
         "code_sha256": code_sha256(), "seed": cfg.seed, "cohorts": [c.id for c in cohorts],
         "patients_per_cohort": cfg.patients_per_cohort, "shard_size": cfg.shard_size,
         "imported_lab_share": cfg.imported_lab_share, "feature_count": cfg.feature_count,
-        "narrative_length_scale": cfg.narrative_length_scale, "max_repairs": cfg.max_repairs, "max_restarts": cfg.max_restarts,
+        "narrative_length_scale": cfg.narrative_length_scale,
+        "narrative_length_scale_by_type": {k: float(v) for k, v in sorted(cfg.narrative_length_scale_by_type.items())},
+        "max_repairs": cfg.max_repairs, "max_restarts": cfg.max_restarts,
         "writer": writer.identity(), "writer_settings": writer.effective_settings(),
         "design_bank_sha256": bank_sha256(cfg.bank_path),
     }
@@ -501,8 +520,8 @@ def build_manifest(out: Path, cfg: GenerateConfig, cohorts: list[CohortSpec], id
         "writer": identity["writer"],
         "writer_settings": identity["writer_settings"],
         "settings": {k: identity[k] for k in ("patients_per_cohort", "shard_size", "imported_lab_share",
-                                              "feature_count", "narrative_length_scale", "max_repairs",
-                                              "max_restarts")},
+                                              "feature_count", "narrative_length_scale",
+                                              "narrative_length_scale_by_type", "max_repairs", "max_restarts")},
         "cohorts": cohort_rows,
         "counts": {"cohorts": len(cohorts), "patients_planned": n_planned, "patients_kept": len(patients_kept),
                    "kept_fraction": round(len(patients_kept) / n_planned, 4) if n_planned else None,

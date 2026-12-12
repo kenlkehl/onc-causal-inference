@@ -66,6 +66,7 @@ def test_layout_counts_and_manifest(corpus):
         assert rendered["per_type"]["phone_portal"]["words_per_note"][key] > 0
     assert 0.4 < rendered["per_patient"]["llm_share"] < 0.6
     assert m["settings"]["narrative_length_scale"] == 1.0
+    assert m["settings"]["narrative_length_scale_by_type"] == {}
     assert sum(b["patients"] for b in m["measurement"]["kept_fraction_by_planned_notes"].values()) == 40
     text = (out / "manifest.json").read_text()
     assert str(out) not in text and "/tmp" not in text
@@ -111,6 +112,40 @@ def test_resume_refuses_a_different_identity(corpus):
         generate(_config(out, seed=cfg.seed + 1), FakeWriter(), log=lambda _m: None)
     with pytest.raises(SystemExit, match="different identity"):
         generate(_config(out, narrative_length_scale=1.5), FakeWriter(), log=lambda _m: None)
+    with pytest.raises(SystemExit, match="different identity"):
+        generate(_config(out, narrative_length_scale_by_type={"social_work": 2.0}), FakeWriter(),
+                 log=lambda _m: None)
+
+
+def test_a_note_type_scale_changes_only_that_types_requests(tmp_path):
+    asked = {}
+
+    class Recording(FakeWriter):
+        def complete(self, request):
+            words = [int(w) for w in re.findall(r": about (\d+) words\.", request.messages[1]["content"])]
+            asked.setdefault((request.plan.note_type, request.plan.index, request.route), words)
+            return super().complete(request)
+
+    def run(name, **kw):
+        asked.clear()
+        cfg = _config(tmp_path / name, question_ids=COHORTS[:1], patients_per_cohort=3, shard_size=3, **kw)
+        manifest = generate(cfg, Recording(), log=lambda _m: None)
+        return dict(asked), manifest
+
+    base, _ = run("base")
+    scaled, m = run("scaled", narrative_length_scale_by_type={"diagnostic_report": 2.5})
+    assert m["settings"]["narrative_length_scale_by_type"] == {"diagnostic_report": 2.5}
+    assert set(base) == set(scaled)
+    for key, words in base.items():
+        if key[0] == "diagnostic_report":
+            assert scaled[key] == [max(10, round(w * 2.5 / 10.0) * 10) for w in words], key
+        else:
+            assert scaled[key] == words, key
+    assert any(k[0] == "diagnostic_report" for k in base)
+    with pytest.raises(ValueError, match="unknown note type"):
+        _config(tmp_path / "bad", narrative_length_scale_by_type={"radiology": 2.0})
+    with pytest.raises(ValueError, match="must be positive"):
+        _config(tmp_path / "bad", narrative_length_scale_by_type={"social_work": 0.0})
 
 
 def test_records_follow_the_row_schema(corpus):
@@ -301,3 +336,15 @@ def test_repairs_restarts_and_drops(tmp_path):
     assert not any(n["patient_kept"] for n in index if n["patient_id"] == stuck_id)
     fractions = m["measurement"]["kept_fraction_by_planned_notes"]
     assert sum(b["kept"] for b in fractions.values()) == 3
+
+
+def test_the_cli_reads_note_type_scales():
+    from synthetic_data.rich_records.cli import _type_scales
+
+    assert _type_scales(["diagnostic_report=2.5", "social_work=2.25"]) == {"diagnostic_report": 2.5,
+                                                                          "social_work": 2.25}
+    assert _type_scales([]) == {}
+    for bad, message in ((["social_work"], "TYPE=SCALE"), (["social_work=x"], "TYPE=SCALE"),
+                         (["social_work=1.5", "social_work=2"], "given twice"), (["social_work=-1"], "positive")):
+        with pytest.raises(ValueError, match=message):
+            _type_scales(bad)

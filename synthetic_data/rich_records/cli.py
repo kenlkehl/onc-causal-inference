@@ -45,6 +45,9 @@ def build_parser() -> argparse.ArgumentParser:
     gen.add_argument("--narrative-length-scale", type=float, default=1.0,
                      help="Multiply each narrative section's requested words (a writer calibration from a pilot; "
                           "the contract's targets and measurements are unchanged)")
+    gen.add_argument("--narrative-length-scale-type", action="append", default=[], metavar="TYPE=SCALE",
+                     help="Length scale for one note type's narrative sections, replacing "
+                          "--narrative-length-scale for that type (repeat for several types)")
     gen.add_argument("--max-repairs", type=int, default=3, help="Repair requests per attempt")
     gen.add_argument("--max-restarts", type=int, default=2, help="Fresh attempts after the first")
     gen.add_argument("--cache-dir", default=None, help="Writer response cache (default: OUTPUT/cache)")
@@ -122,6 +125,26 @@ def _report(path: Path, as_json: bool) -> int:
     return 0
 
 
+def _type_scales(items) -> dict:
+    """``TYPE=SCALE`` arguments as a note-type -> scale mapping (each type once, positive scales)."""
+    out = {}
+    for item in items or ():
+        name, sep, value = item.partition("=")
+        name = name.strip()
+        try:
+            scale = float(value)
+        except ValueError:
+            scale = None
+        if not sep or not name or scale is None:
+            raise ValueError(f"--narrative-length-scale-type {item!r}: use TYPE=SCALE")
+        if name in out:
+            raise ValueError(f"--narrative-length-scale-type: {name} given twice")
+        if not scale > 0:
+            raise ValueError(f"--narrative-length-scale-type {item!r}: the scale must be positive")
+        out[name] = scale
+    return out
+
+
 def rich_records_main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     try:
@@ -148,12 +171,14 @@ def _run(args) -> int:
     if args.command == "generate":
         if not args.narrative_length_scale > 0:
             raise ValueError("--narrative-length-scale must be positive")
+        by_type = _type_scales(args.narrative_length_scale_type)
         writer = make_writer(args)
         cfg = GenerateConfig(
             output=Path(args.output), question_ids=_ids(args.cohorts), limit=args.limit,
             patients_per_cohort=args.patients_per_cohort, seed=args.seed, shard_size=args.shard_size,
             workers=args.workers, imported_lab_share=args.imported_lab_share,
             feature_count=args.features_per_cohort, narrative_length_scale=args.narrative_length_scale,
+            narrative_length_scale_by_type=by_type,
             max_repairs=args.max_repairs, max_restarts=args.max_restarts,
             bank_path=Path(args.bank) if args.bank else None,
         )

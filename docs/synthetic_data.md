@@ -177,7 +177,9 @@ python -m synthetic_data.cli rich-records report ./rich_pilot
   (default 1.0: each narrative section's requested words times this factor, rounded
   to ten words, a writer calibration from a pilot; the contract's targets and the
   measurements are unchanged, and the factor is part of the run identity and the
-  manifest's `settings`), `--max-repairs`
+  manifest's `settings`), `--narrative-length-scale-type TYPE=SCALE` (repeatable:
+  the factor for one contract note type, such as `diagnostic_report=2.5`, in place
+  of `--narrative-length-scale`; also in the run identity and `settings`), `--max-repairs`
   (default 3), `--max-restarts` (default 2), `--cache-dir` (default
   `OUTPUT/cache`), and `--bank`. Writer options: `--base-url` (repeat it for
   several servers), `--model`, `--api-key-env` (default `OPENAI_API_KEY`),
