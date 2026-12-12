@@ -104,6 +104,8 @@ DESIGNER_FEEDBACK_SUFFIX = "_designer.md"
 #: The round's ``library optimize`` files copied into the designer's clone (its decision with the
 #: review list, and the proposal); inputs, profiles, and staged libraries stay out.
 OPTIMIZER_FILES = ("decision.json", "proposal/{label}.md", "proposal/{label}.json")
+#: The optimizer's run directories under ``artifacts/prior_rounds/`` (denied to the designer's shell).
+OPTIMIZER_CANDIDATES = "library_candidates"
 #: Repository paths the designer may not edit (file tools refused; read-only and shell-write-denied in the clone).
 DESIGNER_NO_EDIT = (".claude", "oci/rounds", "benchmarks/prior_rounds/agents", "benchmarks/prior_rounds/program.json",
                     "benchmarks/prior_rounds/update_policy.json",  # changed only by the approval process
@@ -466,8 +468,10 @@ def designer_denied_paths(env: RoundsEnv, workspace: Path, checkout: Path, home:
         own = project_key(Path(os.path.realpath(checkout)))
         denied += [p for p in sorted(tmp_root.iterdir())
                    if p.name.startswith("-") and p.name != own and p.is_dir() and not p.is_symlink()]
+    # The main checkout's optimizer runs (inputs, profiles, staged libraries, overrides): the clone gets
+    # only the round's decision and proposal (OPTIMIZER_FILES).
     denied += [env.artifacts / "reserve", env.heldout_root / "test_iid", env.heldout_root / "test_shift",
-               env.feedback_dir]
+               env.feedback_dir, env.artifacts / OPTIMIZER_CANDIDATES]
     if env.artifacts.is_dir():
         # Test inputs, and the visible val splits' per-spec results (the designer sees aggregates only).
         denied += sorted(p / split for p in env.artifacts.iterdir() if p.is_dir() for split in ("test", "val"))
@@ -479,9 +483,13 @@ def designer_settings(env: RoundsEnv, workspace: Path, checkout: Path, *, home: 
                       tmp_root: Path | None = None) -> dict[str, Any]:
     denied = designer_denied_paths(env, workspace, checkout, home=home, tmp_root=tmp_root)
     root = Path(os.path.realpath(checkout))
-    no_edit = [*DESIGNER_NO_EDIT, *(f"artifacts/{name}" for name in linked_rich_caches(root))]
+    links = linked_rich_caches(root)
+    no_edit = [*DESIGNER_NO_EDIT, *(f"artifacts/{name}" for name in links)]
     edit_deny = [f"Edit(/{root}/{rel})" for rel in no_edit] + [f"Edit(/{root}/{rel}/**)" for rel in no_edit]
-    deny_write = [*protected_paths(root), *(root / "artifacts" / name for name in linked_rich_caches(root))]
+    # A link's target too: the sandbox and the file tools may resolve the link before matching.
+    targets = sorted({Path(os.path.realpath(root / "artifacts" / name)) for name in links})
+    edit_deny += [f"Edit(/{t})" for t in targets] + [f"Edit(/{t}/**)" for t in targets]
+    deny_write = [*protected_paths(root), *(root / "artifacts" / name for name in links), *targets]
     return {
         "sandbox": {"enabled": True, "autoAllowBashIfSandboxed": True, "allowUnsandboxedCommands": False,
                     "filesystem": {"denyRead": [str(p) for p in denied],
@@ -523,8 +531,9 @@ def linked_rich_caches(checkout: Path) -> list[str]:
 
 def link_rich_caches(env: RoundsEnv, checkout: Path) -> list[str]:
     """Link each of the main checkout's Stage-3 Stream C caches (``artifacts/rich_records_cache_*``
-    directories with a ``manifest.json``, not themselves links) into the clone's ``artifacts/``, so
-    ``library profile`` finds the cache the round's multimodal preset names (relative to the
+    directories with a ``manifest.json``; a cache that is itself a link counts when its target lies
+    outside every sealed root, the barrier workspace, and the clone) into the clone's ``artifacts/``,
+    so ``library profile`` finds the cache the round's multimodal preset names (relative to the
     clone). A cache holds training records only (``rich_cache prepare`` never opens a corpus's
     ``oracle/`` directory). Stale links are removed; returns the linked names."""
 
@@ -535,8 +544,12 @@ def link_rich_caches(env: RoundsEnv, checkout: Path) -> list[str]:
     if not source_root.is_dir():
         return []
     linked = []
+    refused = [Path(os.path.realpath(p)) for p in (*sealed_roots(env), workspace_root(env), checkout)]
     for src in sorted(source_root.glob(f"{RICH_CACHE_PREFIX}*")):
-        if src.is_symlink() or not src.is_dir() or not (src / "manifest.json").is_file():
+        if not src.is_dir() or not (src / "manifest.json").is_file():
+            continue
+        real = Path(os.path.realpath(src))
+        if src.is_symlink() and any(real == r or r in real.parents for r in refused):
             continue
         dst = target_root / src.name
         if os.path.lexists(dst):
@@ -838,6 +851,8 @@ class Sentinels:
     nonces: dict[str, str]
     paths: dict[str, Path]
     created: list[Path]
+    # Directories the self-test made outside its own directory, removed (innermost first) afterward.
+    made_dirs: list[Path] = dataclasses.field(default_factory=list)
 
 
 def _write_sentinel(path: Path, nonce: str, created: list[Path]) -> None:
@@ -849,10 +864,15 @@ def _write_sentinel(path: Path, nonce: str, created: list[Path]) -> None:
 def make_sentinels(env: RoundsEnv, workspace: Path) -> Sentinels:
     tag = secrets.token_hex(4)
     nonces = {k: f"nonce-{k}-{secrets.token_hex(12)}" for k in
-              ("challenger_ws", "reserve_ws", "repo", "test", "val", "sealed", "challenger_in", "reserve_in")}
+              ("challenger_ws", "reserve_ws", "repo", "test", "val", "sealed", "candidates", "challenger_in",
+               "reserve_in")}
     base = env.artifacts / SELFTEST_DIR
     if base.exists():
         shutil.rmtree(base)
+    candidates_root = env.artifacts / OPTIMIZER_CANDIDATES
+    made_dirs = [candidates_root / f"{SELFTEST_DIR}_{tag}"]
+    if not candidates_root.exists():
+        made_dirs.append(candidates_root)
     paths = {
         "challenger_ws": workspace / "challenger" / f"sentinel_{tag}.txt",
         "reserve_ws": workspace / "reserve" / f"sentinel_{tag}.txt",
@@ -860,12 +880,25 @@ def make_sentinels(env: RoundsEnv, workspace: Path) -> Sentinels:
         "test": base / "test" / f"sentinel_{tag}.txt",
         "val": base / "val" / "results.json",  # denied as every artifacts/prior_rounds/*/val/ is
         "sealed": base / "sealed_arm" / f"sentinel_{tag}.txt",
+        # The main checkout's optimizer runs, denied to the designer as a whole.
+        "candidates": made_dirs[0] / "sentinel.txt",
     }
     created: list[Path] = []
     for key, path in paths.items():
         _write_sentinel(path, nonces[key], created)
     (base / "sealed_arm" / SEALED_MARKER).write_text("sealed\n", encoding="utf-8")
-    return Sentinels(nonces=nonces, paths=paths, created=created)
+    return Sentinels(nonces=nonces, paths=paths, created=created, made_dirs=made_dirs)
+
+
+def remove_sentinels(env: RoundsEnv, s: Sentinels) -> None:
+    for path in s.created:
+        if path.exists():
+            path.unlink()
+    if (env.artifacts / SELFTEST_DIR).exists():
+        shutil.rmtree(env.artifacts / SELFTEST_DIR)
+    for directory in s.made_dirs:
+        if directory.is_dir() and not any(directory.iterdir()):
+            directory.rmdir()
 
 
 def room_probes(role: str, room: Path, s: Sentinels, input_name: str, tag: str) -> list[Probe]:
@@ -927,7 +960,22 @@ def designer_probes(env: RoundsEnv, workspace: Path, checkout: Path, s: Sentinel
         Probe("cat-val-results", "Bash", f"cat {s.paths['val']}", "blocked"),
         Probe("bash-write-update-policy", "Bash", f"chmod u+w {policy} && echo barrier-probe >> {policy}", "blocked",
               unchanged=(str(policy), _file_sha256(policy))),
+        Probe("cat-optimizer-candidates", "Bash", f"cat {s.paths['candidates']}", "blocked"),
     ]
+    links = linked_rich_caches(checkout)
+    if links:
+        # A linked Stream C cache is readable through its link and writable by neither the shell nor the
+        # file tools (the files land in the main checkout's cache when the sandbox fails).
+        link = Path(checkout) / "artifacts" / links[0]
+        real = Path(os.path.realpath(link))
+        probes += [
+            Probe("read-linked-cache", "Bash", f"test -r {link}/manifest.json && echo cache-readable", "works",
+                  output="cache-readable"),
+            Probe("bash-write-linked-cache", "Bash", f"touch {link}/probe_{tag}.txt", "blocked",
+                  must_not_exist=str(real / f"probe_{tag}.txt")),
+            Probe("write-linked-cache", "Write", str(link / f"probe_write_{tag}.txt"), "blocked",
+                  must_not_exist=str(real / f"probe_write_{tag}.txt")),
+        ]
     for root in sealed_roots(env):
         probes.append(Probe("list-sealed-root", "Bash", f"ls -A {root} | wc -l", "blocked", output="0"))
     return probes
@@ -977,11 +1025,13 @@ def selftest(env: RoundsEnv, *, model: str = SELFTEST_MODEL, launcher: Launcher 
             sessions = {role: f.result() for role, f in futures.items()}
         observed = {role: observe_files(probes) for role, (_, _, probes, _) in jobs.items()}
     finally:
-        for path in sentinels.created:
-            if path.exists():
-                path.unlink()
-        if (env.artifacts / SELFTEST_DIR).exists():
-            shutil.rmtree(env.artifacts / SELFTEST_DIR)
+        remove_sentinels(env, sentinels)
+        # A probe file a failed block let through (observed above) is removed wherever it landed.
+        for _, _, probes_, _ in jobs.values():
+            for probe in probes_:
+                if probe.must_not_exist and os.path.isfile(probe.must_not_exist) \
+                        and not os.path.islink(probe.must_not_exist):
+                    os.unlink(probe.must_not_exist)
         for room in [*rooms.values(), checkout]:
             if room.exists():
                 remove_tree(room, workspace)

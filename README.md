@@ -259,8 +259,9 @@ manifest only when QC dropped at most 10% of each cohort's patients, and
 `report` summarizes the manifest. See
 [Synthetic data](docs/synthetic_data.md#rich-multi-note-training-records).
 `python -m oci.longitudinal.rich_cache prepare` encodes such a corpus once for
-Stage-3 training (Stream C), with every 64-token note chunk and per-note
-provenance, and never opens its oracle directory; see
+Stage-3 training (Stream C), with every 64-token note chunk, per-note
+provenance, and each patient's structured events, and never opens its oracle
+directory; see
 [Longitudinal causal model](docs/longitudinal_model.md).
 
 ## Choose where to enter the workflow
@@ -714,8 +715,10 @@ each round has its own raw-X settings file). What each library's training draws
 contain is profiled (`library profile`). From round 2 the routine prior update is
 deterministic code (`library optimize`): under a versioned, bounded update policy
 driven by the unsealed test feedback, it searches the grammar's listed parameters,
-locks finalists before confirmation, and adopts one only if it beats the replay
-control on every confirmation seed set; the freeze needs its verified decision or a
+locks finalists before confirmation, and adopts one only if it passes every
+per-set check on every confirmation seed set and its gain over the replay control
+is large enough (in feedback mode, with a pooled significance test on each selected
+weakness); the freeze needs its verified decision or a
 recorded override, and the prior designer handles its review list and new mechanism
 families. A reserve written once by another isolated
 author is scored every round and stays sealed until the user unseals it; per-round

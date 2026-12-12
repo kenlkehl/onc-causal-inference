@@ -127,11 +127,15 @@ def write_rich_cache(root: Path, cohorts=RICH_COHORTS, seed: int = 5) -> Path:
     hidden, one = 4, np.arange(n + 1, dtype=np.int64)
     arrays = {
         "sent_embs.fp16.npy": np.zeros((n, hidden), np.float16), "sent_note_local.int16.npy": np.zeros(n, np.int16),
-        "sent_offsets.int64.npy": one, "note_embs.fp16.npy": np.zeros((n, hidden), np.float16),
+        "sent_offsets.int64.npy": one, "sent_text_key.uint64.npy": np.arange(n, dtype=np.uint64),
+        "note_embs.fp16.npy": np.zeros((n, hidden), np.float16),
         "note_days.fp32.npy": -np.ones(n, np.float32), "note_timeline_parts.int32.npy": np.zeros((n, 3), np.int32),
         "note_offsets.int64.npy": one, "num_embs.fp16.npy": np.zeros((0, hidden), np.float16),
         "num_vals.fp32.npy": np.zeros(0, np.float32), "num_pos.fp16.npy": np.zeros(0, np.float16),
         "num_note_local.int16.npy": np.zeros(0, np.int16), "num_offsets.int64.npy": np.zeros(n + 1, np.int64),
+        "num_anchor_key.uint64.npy": np.zeros(0, np.uint64),
+        "struct_rows.uint8.npy": np.frombuffer(b"{}" * n, dtype=np.uint8),
+        "struct_row_offsets.int64.npy": 2 * np.arange(n + 1, dtype=np.int64),
         "lex_note_indptr.int64.npy": np.zeros(n + 1, np.int64), "lex_note_indices.int32.npy": np.zeros(0, np.int32),
         "lex_note_counts.uint16.npy": np.zeros(0, np.uint16), "xm_offsets.int64.npy": np.zeros(n + 1, np.int64),
         "xm_kind.int8.npy": np.zeros(0, np.int8), "xm_day.fp32.npy": np.zeros(0, np.float32),
@@ -480,22 +484,23 @@ def test_stream_c_context_sizes_are_drawn_as_training_draws_them():
         assert len({seed for seed, _ in sizes}) == len(sizes)
 
 
-def test_stream_c_counts_binding_and_skipped_episodes(rich_cache, tmp_path):
+def test_stream_c_counts_binding_and_record_fallbacks(rich_cache, tmp_path):
     from oci.longitudinal.rich_cache import RichRecordsEpisodeStore
 
-    # A record program reading a disease slot binds only when every patient is from one cohort.
+    # A record program reading a disease slot can read an episode only when every patient is from one
+    # cohort; elsewhere the record path falls back to a bound tabular program.
     lib = _stream_c_library(tmp_path / "lib.json", 1.0, record_program(effect="disease_0"))
     mm = small_mm(rich_prob=0.25)
     sc = _stream_c(lib, rich_cache, mm, replace(TINY, stream_c_episodes=12, stream_c_effective_episodes=0))
-    n, bound = sc["episodes"], sc["bound"]["k"]
-    assert sc["status"] == "measured" and n == 12 and 0 < bound < n
-    assert bound == sc["one_cohort"]["k"] and sc["skipped"]["k"] == n - bound
-    assert sc["attempts"] == {"1": bound, "8": n - bound} and sc["failures"] == {"record_unreadable": 8 * (n - bound)}
-    assert sc["record_path"]["k"] == n and sc["kind"]["record"]["k"] == bound
-    assert sc["training_share"] == pytest.approx(0.25 * bound / n)
-    assert sc["distinct_programs"] == 1 and sc["program_collision"] == pytest.approx(1.0)
+    n, bound, one = sc["episodes"], sc["bound"]["k"], sc["one_cohort"]["k"]
+    assert sc["status"] == "measured" and n == 12 and bound == n and 0 < one < n
+    assert sc["record_path"]["k"] == n and sc["record_fallback"]["k"] == n - one
+    assert sc["kind"]["record"]["k"] == one and sc["kind"]["tabular_bound"]["k"] == n - one
+    assert sc["failures"] == {"record_unreadable": n - one} and sc["skipped"]["k"] == 0
+    assert sc["training_share"] == pytest.approx(0.25)
     assert sc["effective"]["n"] == 0 and sc["split_patients"] == 1300 and sc["split_cohorts"] == 3
     assert sum(sc["scope"][k]["k"] for k in pr.STREAM_C_SCOPES) == n
+    assert "a tabular program bound" in "\n".join(pr._stream_c_markdown(sc))
     # Each episode as stream_c_episode records it, against the store's own selection.
     store = RichRecordsEpisodeStore(rich_cache)
     library = load_library(lib, use_cache=False)
@@ -504,9 +509,20 @@ def test_stream_c_counts_binding_and_skipped_episodes(rich_cache, tmp_path):
             library.stream_c["record_programs"]), record_program_prob=1.0, within_cohort_prob=0.65)
         sel, scope = store.select_patients(store.episode_rngs(seed)[0], n_ctx, 16, 0.65)
         assert rec["n_patients"] == len(sel) and rec["scope"] == scope.split(":")[0]
-        assert rec["one_cohort"] == (len(np.unique(store.cohort_index[sel])) == 1) == rec["bound"]
-        if not rec["bound"]:
-            assert rec["reason"] == "attempts_exhausted" and rec["attempts"] == 8
+        one_cohort = len(np.unique(store.cohort_index[sel])) == 1
+        assert rec["one_cohort"] == one_cohort and rec["use_record"]
+        assert rec["record_fallback"] == (not one_cohort)
+        if one_cohort:
+            assert rec["bound"] and rec["kind"] == "record"
+
+
+def test_stream_c_thins_notes_at_the_presets_note_presence_probability(rich_cache, tmp_path):
+    lib = _stream_c_library(tmp_path / "lib.json", 0.0, record_program())
+    assert pr.MULTIMODAL_DEFAULTS["rich_note_presence_prob"] == 0.35
+    for prob, expect in ((0.0, "none"), (1.0, "all")):
+        sc = _stream_c(lib, rich_cache, small_mm(rich_note_presence_prob=prob))
+        assert sc["context"]["note_presence_prob"] == prob
+        assert sc["thinned"]["k"] == (0 if expect == "none" else sc["episodes"])
 
 
 def test_stream_c_record_share_follows_the_library_probability(rich_cache, tmp_path):

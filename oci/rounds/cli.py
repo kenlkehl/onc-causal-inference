@@ -592,13 +592,17 @@ def _dir_hashes(directory: Path) -> dict[str, str]:
     return {f.name: sha256_bytes(f.read_bytes()) for f in sorted(directory.glob("*.py"))}
 
 
-def export_optimizer_inputs(env: RoundsEnv, round_number: int, out: Path) -> dict[str, Any]:
+def export_optimizer_inputs(env: RoundsEnv, round_number: int, out: Path, *,
+                            allow_frozen: bool = False) -> dict[str, Any]:
     """Check the round's state and write ``library optimize``'s input bundle to the new directory
     ``out`` (:func:`oci.rounds.optimizer.write_bundle`): round N-1 frozen (its file unchanged),
-    unsealed, and folded (the folded index matching the ledger), round N not frozen, the policy's
-    optimizer applying to round N, the designer feedback export present and current, optional
-    probe results valid, and, when the round's multimodal preset trains on rich records, the rich
-    cache's manifest present. Raises :class:`RoundsError` on any missing, stale, or malformed input."""
+    unsealed, and folded (the folded index matching the ledger), round N not frozen (unless
+    ``allow_frozen``: verifying a run after its freeze), the policy's optimizer applying to round
+    N, the designer feedback export present and current, optional probe results valid, and, when
+    the round's multimodal preset trains on rich records, the rich cache's manifest present (the
+    preset's relative ``rich_cache_dir`` resolved under the code root, as training, ``library
+    profile``, and the worker resolve it). Raises :class:`RoundsError` on any missing, stale, or
+    malformed input."""
 
     from oci.rounds import evaluation, optimizer
     from oci.rounds import profile as prof
@@ -608,7 +612,7 @@ def export_optimizer_inputs(env: RoundsEnv, round_number: int, out: Path) -> dic
     if n < 2:
         raise RoundsError("library optimize starts at round 2 (round 1's library has no earlier round)")
     policy, _, policy_bytes = _load_policy_for_optimizer(env, n)
-    if state.last_event(env, "library_frozen", n) is not None:
+    if not allow_frozen and state.last_event(env, "library_frozen", n) is not None:
         raise RoundsError(f"the {round_label(n)} library is already frozen")
     previous = state.last_event(env, "library_frozen", n - 1)
     if previous is None:
@@ -686,7 +690,7 @@ def export_optimizer_inputs(env: RoundsEnv, round_number: int, out: Path) -> dic
         raise RoundsError(str(exc)) from None
     rich_cache = None
     if float(mm_preset.get("rich_prob") or 0.0) > 0.0:
-        cache_dir, _ = prof.stream_c_cache_dir(mm_preset, None, root=env.repo_root)
+        cache_dir, _ = prof.stream_c_cache_dir(mm_preset, None)
         manifest = None if cache_dir is None else cache_dir / "manifest.json"
         if manifest is None or not manifest.is_file():
             raise RoundsError(f"the {mm_preset['name']} preset trains on rich records but its rich cache has no "
@@ -709,7 +713,7 @@ def export_optimizer_inputs(env: RoundsEnv, round_number: int, out: Path) -> dic
         raise RoundsError(str(exc)) from None
 
 
-def _stale_inputs(env: RoundsEnv, round_number: int, inputs: Path) -> list[str]:
+def _stale_inputs(env: RoundsEnv, round_number: int, inputs: Path, *, allow_frozen: bool = False) -> list[str]:
     """Why the saved input bundle is not what an export would write now (empty when current).
     Raises :class:`RoundsError` when an export is refused."""
 
@@ -718,7 +722,7 @@ def _stale_inputs(env: RoundsEnv, round_number: int, inputs: Path) -> list[str]:
     if not (inputs / "inputs.json").is_file():
         return ["the input bundle is missing"]
     with tempfile.TemporaryDirectory(prefix="oci_optimize_inputs_") as tmp:
-        export_optimizer_inputs(env, round_number, Path(tmp) / "inputs")
+        export_optimizer_inputs(env, round_number, Path(tmp) / "inputs", allow_frozen=allow_frozen)
         fresh = json.loads((Path(tmp) / "inputs" / "inputs.json").read_text(encoding="utf-8"))
     try:
         saved = json.loads((inputs / "inputs.json").read_text(encoding="utf-8"))
@@ -769,7 +773,8 @@ def optimizer_verification(env: RoundsEnv, round_number: int, library_path: Path
     folder = candidates_dir(env, round_number)
     inputs = folder / "inputs"
     try:
-        problems = _stale_inputs(env, round_number, inputs)
+        # A frozen round's run stays verifiable (the freeze itself verified it).
+        problems = _stale_inputs(env, round_number, inputs, allow_frozen=True)
     except RoundsError as exc:
         return [f"optimizer: an export is refused now ({exc})"]
     if problems:

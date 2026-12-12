@@ -1174,6 +1174,7 @@ MULTIMODAL_DEFAULTS: dict[str, Any] = {
     "min_context_size": 100, "context_size": 5000, "query_size": 64, "stream_b_library_prob": 0.0,
     "paraphrase_bank": None, "rich_cache_dir": None, "rich_prob": 0.0, "rich_train_split": "train",
     "rich_min_context": 120, "rich_max_context": 4000, "rich_query_size": 128, "rich_within_cohort_prob": 0.65,
+    "rich_note_presence_prob": 0.35,
 }
 
 
@@ -1615,7 +1616,8 @@ def stream_c_episode(store: Any, seed: int, n_ctx: int, n_q: int, s: ProfileSett
                      sampler: Callable[[np.random.Generator], dict[str, Any]] | None,
                      record_programs: Sequence[Mapping[str, Any]], record_program_prob: float,
                      within_cohort_prob: float, named_label: Callable[[Mapping[str, Any]], str | None] | None = None,
-                     effective_rng: np.random.Generator | None = None) -> dict[str, Any]:
+                     effective_rng: np.random.Generator | None = None,
+                     note_presence_prob: float = 0.0) -> dict[str, Any]:
     """One Stream-C training episode's patients and mechanism
     (:meth:`~oci.longitudinal.rich_cache.RichRecordsEpisodeStore.episode_mechanism`, the
     sampler wrapped in a recorder), and what happened; with ``effective_rng``, a bound
@@ -1625,12 +1627,17 @@ def stream_c_episode(store: Any, seed: int, n_ctx: int, n_q: int, s: ProfileSett
     trace: dict[str, Any] = {}
     mech = store.episode_mechanism(int(seed), int(n_ctx), int(n_q), tabular_sampler=recorder,
                                    record_programs=record_programs, record_program_prob=float(record_program_prob),
-                                   within_cohort_prob=float(within_cohort_prob), trace=trace)
+                                   within_cohort_prob=float(within_cohort_prob),
+                                   note_presence_prob=float(note_presence_prob), trace=trace)
     sel, dgp = mech["sel"], mech["dgp"]
     rec: dict[str, Any] = {
         "n_requested": int(n_ctx) + int(n_q), "n_patients": len(sel), "scope": str(mech["scope"]).split(":", 1)[0],
-        "one_cohort": len(mech["col_idx"]) == len(store.documented_columns), "columns": len(mech["col_idx"]),
-        "bindable_columns": int(trace.get("bindable_columns", 0)), "use_record": bool(trace.get("use_record")),
+        # Thinned episodes read fewer columns, so the store says whether the patients share one cohort.
+        "one_cohort": bool(mech["one_cohort"]), "thin_mode": str(mech.get("thin_mode") or "none"),
+        "columns": len(mech["col_idx"]), "bindable_columns": int(trace.get("bindable_columns", 0)),
+        # The record path as drawn: an episode no record program can read falls back to a tabular one.
+        "use_record": bool(trace.get("use_record") or trace.get("record_fallback")),
+        "record_fallback": bool(trace.get("record_fallback")),
         "attempts": int(trace.get("attempts", 0)), "reason": trace.get("reason"),
         "failures": {k: int(v) for k, v in sorted((trace.get("failures") or {}).items())},
         "tabular_draws": len(recorder.drawn) if recorder is not None else 0, "bound": dgp is not None,
@@ -1672,7 +1679,13 @@ def _stream_c_store(cache_dir: str, split: str, manifest_sha256: str | None) -> 
     return _WORKER_STREAM_C[key]
 
 
-def stream_c_task(task: tuple[str, str, str, str | None, int, int, int, float, dict[str, Any], bool, int]
+def _note_presence_prob(mm: Mapping[str, Any]) -> float:
+    """The probability that a Stream C episode thins its notes (``rich_note_presence_prob``)."""
+
+    return float(mm.get("rich_note_presence_prob", MULTIMODAL_DEFAULTS["rich_note_presence_prob"]))
+
+
+def stream_c_task(task: tuple[str, str, str, str | None, int, int, int, float, float, dict[str, Any], bool, int]
                   ) -> dict[str, Any]:
     """Worker-safe :func:`stream_c_episode` with the library's sampler and ``stream_c`` record
     programs, as Stage-3 training passes them (``multimodal_pfn.train``)."""
@@ -1684,7 +1697,7 @@ def stream_c_task(task: tuple[str, str, str, str | None, int, int, int, float, d
         sample_library_program,
     )
 
-    path, cache_dir, split, manifest_sha, seed, n_ctx, n_q, within, settings, effective, k = task
+    path, cache_dir, split, manifest_sha, seed, n_ctx, n_q, within, presence, settings, effective, k = task
     library = _worker_library(path)
     store = _stream_c_store(cache_dir, split, manifest_sha)
     s = ProfileSettings.from_dict(settings)
@@ -1692,7 +1705,8 @@ def stream_c_task(task: tuple[str, str, str, str | None, int, int, int, float, d
     return stream_c_episode(store, seed, n_ctx, n_q, s, sampler=partial(sample_library_program, library),
                             record_programs=library_record_programs(library),
                             record_program_prob=float(library.stream_c["record_program_prob"]),
-                            within_cohort_prob=within, named_label=library.named_label, effective_rng=eff_rng)
+                            within_cohort_prob=within, named_label=library.named_label, effective_rng=eff_rng,
+                            note_presence_prob=presence)
 
 
 def stream_c_effective_summary(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -1732,6 +1746,7 @@ def stream_c_summary(episodes: Sequence[Mapping[str, Any]], *, rich_prob: float,
                            "record_path": share(len(record_path), n), "record_program_prob": float(record_program_prob)}
     out["bound_by_path"] = {"record": share(sum(1 for e in record_path if e["bound"]), len(record_path)),
                             "tabular": share(sum(1 for e in tabular_path if e["bound"]), len(tabular_path))}
+    out["record_fallback"] = share(sum(1 for e in record_path if e.get("record_fallback")), len(record_path))
     out["kind"] = {k: share(sum(1 for e in bound if e["kind"] == k), len(bound)) for k in STREAM_C_KINDS}
     out["source"] = {k: share(sum(1 for e in bound if e["source"] == k), len(bound))
                      for k in ("record", "grammar", "named")}
@@ -1743,6 +1758,7 @@ def stream_c_summary(episodes: Sequence[Mapping[str, Any]], *, rich_prob: float,
     out["bound_by_scope"] = {k: share(sum(1 for e in episodes if e["scope"] == k and e["bound"]),
                                       sum(1 for e in episodes if e["scope"] == k)) for k in STREAM_C_SCOPES}
     out["one_cohort"] = share(sum(1 for e in episodes if e["one_cohort"]), n)
+    out["thinned"] = share(sum(1 for e in episodes if e.get("thin_mode", "none") != "none"), n)
     out["patients"] = _quantiles(e["n_patients"] for e in episodes)
     out["bindable_columns"] = _quantiles(e["bindable_columns"] for e in episodes)
     out["reads"] = _quantiles(e["reads"] for e in bound)
@@ -1775,7 +1791,8 @@ def profile_stream_c(library_path: str, library: Any, mm: Mapping[str, Any], s: 
                   "manifest_sha256": sha},
         "rich_prob": float(mm.get("rich_prob") or 0.0),
         "context": {"min": int(mm["rich_min_context"]), "max": int(mm["rich_max_context"]),
-                    "query": int(mm["rich_query_size"]), "within_cohort_prob": float(mm["rich_within_cohort_prob"])},
+                    "query": int(mm["rich_query_size"]), "within_cohort_prob": float(mm["rich_within_cohort_prob"]),
+                    "note_presence_prob": _note_presence_prob(mm)},
         "record_programs": len(library_record_programs(library)),
         "record_program_prob": float(library.stream_c["record_program_prob"]),
     }
@@ -1800,7 +1817,8 @@ def profile_stream_c(library_path: str, library: Any, mm: Mapping[str, Any], s: 
     settings = _jsonable(asdict(s))
     n_q = int(mm["rich_query_size"])
     within = float(mm["rich_within_cohort_prob"])
-    tasks = [(library_path, str(cache_dir), split, sha, seed, n_ctx, n_q, within, settings,
+    presence = _note_presence_prob(mm)
+    tasks = [(library_path, str(cache_dir), split, sha, seed, n_ctx, n_q, within, presence, settings,
               k < int(s.stream_c_effective_episodes), k) for k, (seed, n_ctx) in enumerate(stream_c_sizes(mm, s))]
     episodes = _map(stream_c_task, tasks, jobs)
     out.update(stream_c_summary(episodes, rich_prob=out["rich_prob"], record_program_prob=out["record_program_prob"]))
@@ -2389,7 +2407,10 @@ _OPTIMIZER_KEYS = {"version", "status", "note", "applies_from_round", "objective
                    "target_parameter_groups", "parameter_groups", "bounds", "search", "confirmation", "probes"}
 _OBJECTIVE_KEYS = {"version", "standing_weight", "event_weight", "min_gain", "practical_tie", "max_standing_increase",
                    "note"}
-_EVENT_SPEC_KEYS = {"sources", "direction", "saturation", "tolerance", "functional", "parameter_groups", "note"}
+_EVENT_SPEC_KEYS = {"sources", "direction", "saturation", "tolerance", "functional", "functional_direction",
+                    "parameter_groups", "note"}
+#: The confirmation event rule: a Newcombe interval on the confirmation sets' pooled draws.
+CONFIRMATION_EVENT_RULE = "pooled_newcombe_lower_bound_positive"
 _SEARCH_KEYS = {"factors", "max_proposals_per_step", "shortlist", "joint_top", "screen", "note"}
 _SCREEN_KEYS = {"grammar_draws", "effective_draws"}
 _CONFIRMATION_KEYS = {"seed_sets", "event_rule", "note"}
@@ -2514,13 +2535,25 @@ def validate_optimizer(policy: Mapping[str, Any]) -> None:
     if not isinstance(groups, Mapping) or not groups:
         _fail(".parameter_groups", "must map group names to parameter lists")
     kinds: dict[str, str] = {}
+    holds: dict[str, list[str]] = {}
     for name, entries in groups.items():
         where = f".parameter_groups.{name}"
         if not isinstance(entries, list) or not entries:
             _fail(where, "must be a non-empty list")
         for i, entry in enumerate(entries):
-            entry = _known_keys(entry, {"path", "kind"}, f"{where}[{i}]")
+            entry = _known_keys(entry, {"path", "kind", "hold_fixed"}, f"{where}[{i}]")
             path, kind = entry.get("path"), entry.get("kind")
+            hold = entry.get("hold_fixed")
+            if hold is not None:
+                if kind != "probability":
+                    _fail(f"{where}[{i}].hold_fixed", "applies only to a probability-vector entry")
+                if not isinstance(hold, list) or not hold or not all(isinstance(h, str) and h for h in hold) \
+                        or len(set(hold)) != len(hold):
+                    _fail(f"{where}[{i}].hold_fixed", "must list distinct sibling keys of the vector")
+                if isinstance(path, str) and path.rsplit(".", 1)[-1] in hold:
+                    _fail(f"{where}[{i}].hold_fixed", "cannot hold the parameter's own entry")
+            if holds.setdefault(str(path), sorted(hold or [])) != sorted(hold or []):
+                _fail(f"{where}[{i}]", f"{path} is listed with different hold_fixed entries")
             if kind not in PARAMETER_KINDS:
                 _fail(f"{where}[{i}].kind", f"must be one of {PARAMETER_KINDS}")
             try:
@@ -2555,8 +2588,13 @@ def validate_optimizer(policy: Mapping[str, Any]) -> None:
             _fail(f"{where}.direction", "must be 'increase' or 'decrease'")
         _number(spec.get("saturation"), f"{where}.saturation", lo=0.0, hi=1.0)
         _number(spec.get("tolerance"), f"{where}.tolerance", lo=0.0, lo_open=True)
-        if "functional" in spec and not known_metric(spec["functional"]):
-            _fail(f"{where}.functional", f"unknown metric {spec['functional']!r}")
+        if "functional" in spec:
+            if not known_metric(spec["functional"]):
+                _fail(f"{where}.functional", f"unknown metric {spec['functional']!r}")
+            if spec.get("functional_direction") not in FUNCTIONAL_DIRECTIONS:
+                _fail(f"{where}.functional_direction", "a functional counterpart needs 'same' or 'opposite'")
+        elif "functional_direction" in spec:
+            _fail(f"{where}.functional_direction", "given without a functional counterpart")
         if not isinstance(spec.get("parameter_groups"), list):
             _fail(f"{where}.parameter_groups", "must be a list (empty when no parameter applies)")
         for group in spec["parameter_groups"]:
@@ -2592,10 +2630,19 @@ def validate_optimizer(policy: Mapping[str, Any]) -> None:
     conf = _known_keys(opt.get("confirmation"), _CONFIRMATION_KEYS, ".confirmation")
     if conf.get("seed_sets") != "all":
         _fail(".confirmation.seed_sets", "must be 'all' (every confirmation set of the policy's seeds)")
-    if conf.get("event_rule") != "newcombe_lower_bound_positive":
-        _fail(".confirmation.event_rule", "must be 'newcombe_lower_bound_positive'")
+    if conf.get("event_rule") != CONFIRMATION_EVENT_RULE:
+        _fail(".confirmation.event_rule", f"must be {CONFIRMATION_EVENT_RULE!r}")
     if not (policy.get("seeds") or {}).get("confirmation"):
         _fail(".confirmation", "the policy lists no confirmation seed sets")
+    names = ["exploration"] + [f"confirmation:{k}" for k in range(1, len(policy["seeds"]["confirmation"]) + 1)]
+    try:
+        seed_sets = [policy_seeds(policy, name) for name in names]
+    except (ProfileError, TypeError, ValueError, KeyError) as exc:
+        _fail(" seeds", f"malformed seed set ({exc})")
+    for key in ("seed", "mixture_seed", "realized_seed"):
+        values = [st[key] for st in seed_sets if key in st]
+        if len(set(values)) != len(values):
+            _fail(f" seeds.*.{key}", "the exploration and confirmation seed sets must be pairwise distinct")
     probes = _known_keys(opt.get("probes"), _PROBES_KEYS, ".probes")
     if probes.get("schema") != PROBE_SCHEMA:
         _fail(".probes.schema", f"must be {PROBE_SCHEMA!r}")
@@ -2611,6 +2658,8 @@ def validate_optimizer(policy: Mapping[str, Any]) -> None:
                 _fail(f".probes.tolerances.{metric}", "needs min or max")
             for key, value in rule.items():
                 _number(value, f".probes.tolerances.{metric}.{key}")
+            if "min" in rule and "max" in rule and float(rule["min"]) > float(rule["max"]):
+                _fail(f".probes.tolerances.{metric}", "min exceeds max")
     replay = policy.get("replay")
     if not isinstance(replay, Mapping):
         _fail("", "the policy needs a replay block")
@@ -2783,7 +2832,8 @@ def profile_library(library_path: str | Path, *, round_number: int, label: str, 
     runtime["total"] = time.perf_counter() - t0
     profile["runtime_s"] = runtime
     profile["metrics"] = flat_metrics(profile)
-    profile["targets"] = evaluate_targets(profile["metrics"], policy, None)
+    profile["targets"] = evaluate_targets(profile["metrics"], policy, None,
+                                          inapplicable_layers=inapplicable_layers(profile))
     return _jsonable(profile)
 
 
@@ -2930,7 +2980,10 @@ def _stream_c_markdown(sc: Mapping[str, Any] | None) -> list[str]:
               f"failures {sc['failures'] or '-'}"),
              (f"- Record-program path {_fmt(sc['record_path'])} of episodes (record_program_prob "
               f"{sc['record_program_prob']}, {sc['record_programs']} record programs), bound there "
-              f"{_fmt(sc['bound_by_path']['record'])}; tabular path bound {_fmt(sc['bound_by_path']['tabular'])}"),
+              f"{_fmt(sc['bound_by_path']['record'])}"
+              + (f" (no record program could read the episode, so a tabular program bound, in "
+                 f"{_fmt(sc['record_fallback'])})" if sc.get("record_fallback") else "")
+              + f"; tabular path bound {_fmt(sc['bound_by_path']['tabular'])}"),
              ("- Bound by kind: " + ", ".join(f"{k} {_fmt(v)}" for k, v in sc["kind"].items())
               + "; by source: " + ", ".join(f"{k} {_fmt(v)}" for k, v in sc["source"].items())),
              ("- Scope: " + ", ".join(f"{k} {_fmt(v)} (bound {_fmt(sc['bound_by_scope'][k])})"
@@ -3167,6 +3220,7 @@ def save_profile(profile: Mapping[str, Any], out_dir: Path) -> tuple[Path, Path]
 
 __all__ = [
     "COMPARISON_SCHEMA",
+    "CONFIRMATION_EVENT_RULE",
     "FROZEN_OPS",
     "LAYERS",
     "POLICY_PATH",

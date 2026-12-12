@@ -24,9 +24,16 @@ commits, freezes, or trains. Every choice is code and policy data (the update po
    ``effect_sign``), each share divided equally among tag families; folded record specs go only
    to ``stream_c.record_programs`` (``deferred_stream_c`` with the undocumented columns named
    when the rich cache lacks a column, or when Stream C is inactive). Every folded spec gets a
-   disposition; duplicates by canonical hash and specs with undeclared, mismatched, or
-   disallowed plugins are ``excluded_with_reason``. The control alone failing a guardrail
-   against round N-1's library stops the run with ``review_required``.
+   disposition; duplicates by canonical hash, non-primary-cell specs, and specs with
+   undeclared, mismatched, colliding, or disallowed plugins are ``excluded_with_reason``. Round
+   N-1's plugins load first; a folded spec's plugin loads only when its spec is checked, and
+   its operators are released again when the spec is not accepted, so a spec may use only its
+   own plugin's operators and those of round N-1's library; every operator the run registered
+   is released when it ends (:func:`register_plugins`, :func:`release_plugins`). Round N-1's
+   carried record programs are checked against the rich cache's documented columns as the
+   folded ones are, and round N-1's ``stream_c`` section is carried unchanged when Stream C is
+   inactive. The control alone failing a guardrail against round N-1's library stops the run
+   with ``review_required``.
 2. **Weaknesses** (:func:`select_signals`): tag groups only, sources and models kept apart; a
    ``forest_rmse`` difference needs ``weaknesses.min_independent_programs`` and a positive
    program-level lower bound, ranked by that bound; probe failures beyond the policy's
@@ -38,15 +45,25 @@ commits, freezes, or trains. Every choice is code and policy data (the update po
    (capped at saturation, or at the band boundary in coverage mode); the common goal is round
    N-1's value plus the largest step.
 4. **Search**: single-parameter proposals at each factor, joint proposals of the best singles,
-   and one refinement, within ``search.max_proposals_per_step`` per step and the factor bounds,
-   screened on reduced profiles (grammar and effective layers), the shortlist profiled fully,
-   one finalist per step by closeness to its step goals. The finalists are written to
-   ``finalists.json`` and each ``confirmation_K/lock.json`` before any confirmation profile.
-5. **Decision** (:func:`judge`): one objective (:func:`oci.rounds.profile.objective_score`) for
-   every candidate; on every confirmation set a winner passes every guardrail and functional
-   check and beats the control by ``objective.min_gain`` (feedback mode also needs a
-   Newcombe-supported improvement of every selected event and a bounded standing increase);
-   else the control is kept. Seeds are never rerolled.
+   and one refinement, within ``search.max_proposals_per_step`` per step and the factor bounds.
+   A parameter path every grammar regime overrides is never searched (:func:`shadowed`), and a
+   proposal whose sampling law (:func:`sampling_sha256`: every regime resolved) equals the
+   control's or an earlier proposal's is skipped. Factors apply to the round N-1 value of each
+   parameter (never compounded); the entries of one probability vector are renormalized once
+   over the keys outside the spec's ``hold_fixed``. Proposals are screened on reduced profiles
+   (grammar and effective layers; a layer a searched goal needs is never skipped,
+   :func:`screen_skip`), the shortlist profiled fully, one finalist per step by closeness to its
+   step goals, ties broken by the quantized change size (:func:`change_size`), then the score,
+   then the hash. The finalists are written to ``finalists.json`` and each
+   ``confirmation_K/lock.json`` before any confirmation profile.
+5. **Decision** (:func:`judge` per set, :func:`confirm` over the sets): one objective
+   (:func:`oci.rounds.profile.objective_score`) for every candidate; on every confirmation set a
+   winner passes every guardrail and functional check, gains on the control, moves every
+   selected event in the right direction, and keeps the standing increase bounded; its mean
+   gain over the sets reaches the required gain (:func:`required_gain`: ``objective.min_gain``,
+   or less when the smallest step can achieve less); and in feedback mode each selected event's
+   improvement has a positive Newcombe lower bound on the confirmation draws pooled over the sets
+   (``confirmation.event_rule``). Otherwise the control is kept. Seeds are never rerolled.
 
 Outputs under ``--out``: ``screening/``, ``exploration/``, ``confirmation_K/`` (profiles),
 ``libraries/`` (staged candidate files whose plugin directories point into the bundle),
@@ -246,6 +263,8 @@ class Bundle:
     p_buckets: list[Any]
     settings: list[dict[str, Any]]
     plugin_ops: dict[str, list[str]] = field(default_factory=dict)
+    #: Plugin operator holds this bundle took (released by :func:`release_plugins`).
+    held_ops: list[str] = field(default_factory=list)
 
     @property
     def stream_c_active(self) -> bool:
@@ -437,8 +456,11 @@ def load_bundle(root: Path) -> Bundle:
         if not isinstance(rich_cache, Mapping) or not isinstance(rich_cache.get("documented_columns"), list):
             raise OptimizerInputError("the round's multimodal preset trains on rich records but the bundle has no "
                                       "rich cache record")
+        manifest_sha = rich_cache.get("manifest_sha256")
+        if not isinstance(manifest_sha, str) or len(manifest_sha) != 64 or set(manifest_sha) - _HEX:
+            raise OptimizerInputError("the bundle's rich cache record has no manifest SHA-256")
         cache_dir, _ = pr.stream_c_cache_dir(presets["multimodal"])
-        if pr.rich_manifest_sha256(cache_dir) != rich_cache.get("manifest_sha256"):
+        if pr.rich_manifest_sha256(cache_dir) != manifest_sha:
             raise OptimizerInputError("stale inputs: the rich cache's manifest changed after the export")
     code = inputs.get("code") or {}
     if code.get("optimizer_sha256") != module_sha256():
@@ -452,27 +474,78 @@ def load_bundle(root: Path) -> Bundle:
                   p_buckets=list(inputs.get("p_buckets") or []), settings=[dict(s) for s in settings])
 
 
+def _load_held(b: Bundle, directory: Path) -> list[str]:
+    """Register a plugin directory's operators, recording the holds on the bundle; a directory that
+    fails part-way releases what it registered (operators already held stay as they were)."""
+
+    from causal_programs.expr import OPS
+
+    before = set(OPS)
+    try:
+        ops = sorted(cp.load_plugins(directory))
+    except Exception:
+        new = sorted(set(OPS) - before)
+        if new:
+            cp.unload_plugins(new)
+        raise
+    b.held_ops.extend(ops)
+    return ops
+
+
+def _release(b: Bundle, ops: Sequence[str]) -> None:
+    for op in ops:
+        b.held_ops.remove(op)
+    if ops:
+        cp.unload_plugins(list(ops))
+
+
+def release_plugins(b: Bundle) -> None:
+    """Release every plugin operator hold the bundle took (the process's registry as before)."""
+
+    held, b.held_ops = list(b.held_ops), []
+    if held:
+        cp.unload_plugins(held)
+
+
 def register_plugins(b: Bundle) -> None:
-    """Check every plugin directory's source against the allowlist and register its operators (for
-    the life of the process); a folded spec's directory that fails, or whose operators differ from
-    the folded index, keeps a ``problem``."""
+    """Register the previous library's plugin operators first (they must load) and check every folded
+    spec's plugin directory against the source allowlist; a folded directory that fails keeps a
+    ``problem``. Folded directories are registered one spec at a time by :func:`build_replay`, only
+    for specs that pass its other checks, so an excluded spec's operators never collide with or leak
+    into another's. :func:`release_plugins` drops the holds."""
 
     from causal_programs.plugins import check_plugin_source
 
-    for entry in b.plugins:
+    ordered = sorted(b.plugins, key=lambda e: (e["source"] != "previous_library", e["canonical_dir"]))
+    for entry in ordered:
         if entry["problem"]:
             continue
         try:
             for name in sorted(entry["sha256"]):
                 check_plugin_source((entry["bundle_dir"] / name).read_text(encoding="utf-8"), name)
-            ops = sorted(cp.load_plugins(entry["bundle_dir"]))
+            if entry["source"] == "previous_library":
+                b.plugin_ops[entry["canonical_dir"]] = _load_held(b, entry["bundle_dir"])
         except (ValueError, TypeError, OSError, UnicodeDecodeError):
             if entry["source"] == "previous_library":
                 raise OptimizerInputError(f"the previous library's plugin directory {entry['canonical_dir']} "
                                           "does not load") from None
             entry["problem"] = "plugin fails the source allowlist or does not load"
-            continue
-        b.plugin_ops[entry["canonical_dir"]] = ops
+
+
+def _plugin_ops_used(obj: Any) -> set[str]:
+    """The plugin operators (``plugin.*``) an expression tree or program uses."""
+
+    out: set[str] = set()
+    if isinstance(obj, Mapping):
+        op = obj.get("op")
+        if isinstance(op, str) and op.startswith("plugin."):
+            out.add(op)
+        for value in obj.values():
+            out |= _plugin_ops_used(value)
+    elif isinstance(obj, list):
+        for value in obj:
+            out |= _plugin_ops_used(value)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -551,10 +624,42 @@ def _number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
 
 
+def _overridden(regime: Mapping[str, Any], keys: Sequence[str]) -> bool:
+    """Whether a regime's own overrides replace the base value at ``keys`` (deep merging: a
+    non-object override, or null, replaces the whole base subtree below it)."""
+
+    node: Any = regime
+    for key in keys:
+        if not isinstance(node, Mapping) or key not in node:
+            return False
+        node = node[key]
+        if not isinstance(node, Mapping):
+            return True
+    return True
+
+
+def shadowed(grammar: Mapping[str, Any], path: str) -> bool:
+    """Whether a ``base.*`` parameter is overridden in every regime, so that no draw reads it (a
+    grammar samples only through its regimes); for a probability-vector entry, every entry of the
+    vector must be overridden (renormalization moves them all)."""
+
+    regime, keys = pr.parse_parameter_path(path)
+    regimes = list(grammar.get("regimes") or [])
+    if regime is not None or not regimes:
+        return False
+    return all(_overridden(r, keys) for r in regimes)
+
+
+def _shadowed_vector(grammar: Mapping[str, Any], path: str) -> bool:
+    parent = path.rsplit(".", 1)[0]
+    vec = effective_value(grammar, parent)
+    return all(shadowed(grammar, f"{parent}.{k}") for k in vec)
+
+
 def parameter_space(grammar: Mapping[str, Any], policy: Mapping[str, Any], groups: Sequence[str]) -> dict[str, Any]:
     """The searchable parameters of the named groups (in group order, each path once) with their
     round N-1 values, and the paths skipped with a reason (absent from the grammar, a fixed zero,
-    or not a number)."""
+    not a number, or a ``base.*`` value every regime overrides)."""
 
     defs = policy["optimizer"]["parameter_groups"]
     params: dict[str, dict[str, Any]] = {}
@@ -584,45 +689,66 @@ def parameter_space(grammar: Mapping[str, Any], policy: Mapping[str, Any], group
                 if not isinstance(parent, Mapping) or not all(_number(v) for v in parent.values()):
                     absent[path] = {"path": path, "kind": kind, "groups": [group], "reason": "not a probability vector"}
                     continue
+            if (_shadowed_vector(grammar, path) if kind == "probability" else shadowed(grammar, path)):
+                absent[path] = {"path": path, "kind": kind, "groups": [group], "reason": "shadowed in every regime"}
+                continue
             params[path] = {"path": path, "kind": kind, "groups": [group], "value": float(value)}
+            if item.get("hold_fixed"):
+                params[path]["hold_fixed"] = sorted(item["hold_fixed"])
     return {"parameters": list(params.values()), "absent": list(absent.values())}
 
 
 def apply_changes(grammar: Mapping[str, Any], space: Mapping[str, Mapping[str, Any]],
                   changes: Sequence[tuple[str, float]], bounds: Mapping[str, Any]) -> tuple[dict[str, Any], list]:
-    """The grammar with each ``(path, factor)`` applied (probability vectors renormalized to their
-    previous total, fixed zeros kept) and the change records; raises ``_ProposalInvalid`` when a
-    value leaves the factor bounds relative to round N-1's grammar, a probability exceeds 1, or the
-    grammar is invalid."""
+    """The grammar with each ``(path, factor)`` applied and the change records, in the order of
+    ``changes``. Every factor applies to round N-1's value of its own path (a base change and an
+    inheriting regime's change never compound). Changes to entries of one probability vector are
+    applied together and the vector renormalized once to its previous total, over the entries
+    the parameter spec does not hold fixed (``hold_fixed``: held entries keep their values); fixed
+    zeros stay zero. A record's ``value`` is the final value and ``effective_factor`` its ratio to
+    round N-1's. Raises ``_ProposalInvalid`` when a value leaves the factor bounds relative to
+    round N-1's grammar, a probability exceeds 1, or the grammar is invalid."""
 
     lo, hi = float(bounds["min_factor"]), float(bounds["max_factor"])
     g = copy.deepcopy(dict(grammar))
-    records = []
+    records: dict[str, dict[str, Any]] = {}
     touched: dict[str, float] = {}
+    vectors: dict[str, dict[str, float]] = {}
+    held: dict[str, set[str]] = {}
     for path, factor in changes:
         kind = space[path]["kind"]
         if kind == "probability":
             parent, key = path.rsplit(".", 1)
-            vec = {k: float(v) for k, v in dict(effective_value(g, parent)).items()}
-            total = sum(vec.values())
-            vec[key] *= float(factor)
-            new_total = sum(vec.values())
-            vec = {k: _round(v * total / new_total) for k, v in vec.items()}
-            set_value(g, parent, vec)
-            for k in vec:
-                touched[f"{parent}.{k}"] = vec[k]
-            records.append({"path": path, "kind": kind, "factor": float(factor),
-                            "previous": float(effective_value(grammar, path)), "value": vec[key],
-                            "renormalized": sorted(f"{parent}.{k}" for k in vec if k != key)})
-        else:
-            old = float(effective_value(g, path))
-            new = _round(old * float(factor))
-            if kind == "scalar_probability" and new > 1.0:
-                raise _ProposalInvalid(f"{path} would exceed 1")
-            set_value(g, path, new)
-            touched[path] = new
-            records.append({"path": path, "kind": kind, "factor": float(factor),
-                            "previous": float(effective_value(grammar, path)), "value": new})
+            vectors.setdefault(parent, {})[key] = float(factor)
+            held.setdefault(parent, set()).update(space[path].get("hold_fixed") or ())
+            continue
+        old = float(effective_value(grammar, path))
+        new = _round(old * float(factor))
+        if kind == "scalar_probability" and new > 1.0:
+            raise _ProposalInvalid(f"{path} would exceed 1")
+        set_value(g, path, new)
+        touched[path] = new
+        records[path] = {"path": path, "kind": kind, "factor": float(factor), "previous": old, "value": new,
+                         "effective_factor": new / old}
+    for parent in sorted(vectors):
+        factors = vectors[parent]
+        vec = {k: float(v) for k, v in dict(effective_value(grammar, parent)).items()}
+        fixed = {k for k in held[parent] if k in vec and k not in factors}
+        free = [k for k in vec if k not in fixed]
+        scaled = {k: vec[k] * factors.get(k, 1.0) for k in free}
+        target = sum(vec.values()) - sum(vec[k] for k in fixed)
+        if sum(scaled.values()) <= 0.0 or target <= 0.0:
+            raise _ProposalInvalid(f"{parent} has no free mass to renormalize")
+        new_vec = {k: (_round(scaled[k] * target / sum(scaled.values())) if k in scaled else vec[k]) for k in vec}
+        set_value(g, parent, new_vec)
+        for k in free:
+            touched[f"{parent}.{k}"] = new_vec[k]
+        for key, factor in factors.items():
+            path = f"{parent}.{key}"
+            records[path] = {"path": path, "kind": "probability", "factor": factor, "previous": vec[key],
+                             "value": new_vec[key], "effective_factor": new_vec[key] / vec[key] if vec[key] else None,
+                             "renormalized": sorted(f"{parent}.{k}" for k in free if k not in factors),
+                             "held_fixed": sorted(f"{parent}.{k}" for k in fixed)}
     for path, value in touched.items():
         prev = float(effective_value(grammar, path))
         if prev <= 0.0:
@@ -636,13 +762,29 @@ def apply_changes(grammar: Mapping[str, Any], space: Mapping[str, Mapping[str, A
         cp.Grammar.from_json(g)
     except (cp.GrammarError, cp.ProgramError) as exc:
         raise _ProposalInvalid(f"invalid grammar ({type(exc).__name__})") from None
-    return g, records
+    return g, [records[path] for path, _ in changes]
 
 
 def change_size(changes: Sequence[tuple[str, float]]) -> float:
-    """``sum |ln factor|`` over the changed parameters (the practical-tie preference)."""
+    """``sum |ln factor|`` over the changed parameters (the practical-tie preference), rounded to 9
+    decimals so that reciprocal factors (0.8 and 1.25) are the same size."""
 
-    return float(sum(abs(math.log(f)) for _, f in changes))
+    return round(float(sum(abs(math.log(float(f))) for _, f in changes)), 9)
+
+
+def sampling_sha256(raw: Mapping[str, Any]) -> str:
+    """SHA-256 of what a library samples: its normalized content with the grammar's base block
+    replaced by each regime's resolved hyperparameters (a grammar samples only through its
+    regimes), so a change that every regime overrides hashes like the control."""
+
+    lib = normalized_library(raw)
+    g = dict(lib.get("grammar") or {})
+    base = g.pop("base", None) or {}
+    g["regimes"] = [{"name": r.get("name"), "weight": r.get("weight"),
+                     "resolved": _merge(base, {k: v for k, v in r.items() if k not in ("name", "weight")})}
+                    for r in g.get("regimes") or []]
+    lib["grammar"] = g
+    return sha256_obj(lib)
 
 
 # ---------------------------------------------------------------------------
@@ -735,11 +877,24 @@ def build_replay(b: Bundle) -> dict[str, Any]:
             pools["tabular"][_part_of(m["program"])].append(
                 {"name": m["name"], "program": m["program"], "tag": (m["program"].get("meta") or {}).get("tag")})
     prev_sc = prev.get("stream_c") or {"record_program_prob": 0.0, "record_programs": []}
+    documented = b.documented
+    carried = []
     for e in prev_sc.get("record_programs") or []:
         known[cp.program_sha256(e["program"])] = e["name"]
+        row = {"name": e["name"], "disposition": "carried"}
+        if b.stream_c_active and documented is not None:
+            missing = sorted(set(record_requires(e["program"])) - documented)
+            if missing:
+                # Stage-3 training refuses a library whose record programs read undocumented columns.
+                row.update(disposition="deferred_stream_c", columns=missing,
+                           reason="reads columns the rich cache does not document")
+                carried.append(row)
+                continue
+        carried.append(row)
         pools["record"][_part_of(e["program"])].append(
             {"name": e["name"], "program": e["program"], "tag": (e["program"].get("meta") or {}).get("tag")})
-    documented = b.documented
+    prev_ops = sorted({op for entry in b.plugins if entry["source"] == "previous_library"
+                       for op in b.plugin_ops.get(entry["canonical_dir"], [])})
     k_variants = int(replay["variants_per_program"])
     transforms = list(replay["variant_transforms"])
     dispositions = []
@@ -776,57 +931,78 @@ def build_replay(b: Bundle) -> dict[str, Any]:
             exclude(f"duplicate canonical hash (already in the library as {known[sha]})")
             continue
         plugin = None
-        if entry["plugin_ops"]:
-            matches = [p for p in b.plugins if p.get("spec_sha256") == sha]
-            if not matches:
-                exclude("undeclared plugin (the spec uses plugin operators without a declared directory)")
-                continue
-            plugin = matches[0]
-            if plugin["problem"]:
-                exclude(plugin["problem"])
-                continue
-            if sorted(b.plugin_ops.get(plugin["canonical_dir"], [])) != entry["plugin_ops"]:
-                exclude("plugin operators differ from the folded index")
-                continue
-        elif any(p.get("spec_sha256") == sha for p in b.plugins):
-            exclude("undeclared plugin (a plugin directory for a spec the index lists without plugin operators)")
-            continue
+        own_ops: list[str] = []
+        accepted = False
         try:
-            cp.validate(spec)
-            program_ok = cp.program_sha256(spec) == sha
-        except (cp.ProgramError, ValueError, TypeError, KeyError):
-            program_ok = False
-        if not program_ok:
-            exclude("invalid program (causal_programs rejects it)")
-            continue
-        if spec.get("kind") != kind:
-            exclude("the program's kind differs from the folded index")
-            continue
-        program = copy.deepcopy(dict(spec))
-        program["meta"] = {"tag": tag, "provenance": {"source_sha256": sha, "transform": "exact",
-                                                      "folded_round": folded_round}}
-        name = f"replay_r{folded_round:02d}_{sha[:12]}"
-        if kind == "tabular":
-            if (program.get("cell") or "primary") != "primary":
+            if entry["plugin_ops"]:
+                matches = [p for p in b.plugins if p.get("spec_sha256") == sha]
+                if not matches:
+                    exclude("undeclared plugin (the spec uses plugin operators without a declared directory)")
+                    continue
+                plugin = matches[0]
+                if plugin["problem"]:
+                    exclude(plugin["problem"])
+                    continue
+                try:
+                    own_ops = _load_held(b, plugin["bundle_dir"])
+                except (ValueError, TypeError, OSError, UnicodeDecodeError):
+                    plugin["problem"] = ("plugin does not load (an operator name collides with a registered "
+                                         "operator, or a file fails)")
+                    exclude(plugin["problem"])
+                    continue
+                b.plugin_ops[plugin["canonical_dir"]] = own_ops
+                if own_ops != entry["plugin_ops"]:
+                    exclude("plugin operators differ from the folded index")
+                    continue
+            elif any(p.get("spec_sha256") == sha for p in b.plugins):
+                exclude("undeclared plugin (a plugin directory for a spec the index lists without plugin operators)")
+                continue
+            stray = sorted(_plugin_ops_used(spec) - set(prev_ops) - set(own_ops))
+            if stray:
+                exclude("undeclared plugin (uses plugin operators outside its own plugin directory and the previous "
+                        "library's)")
+                continue
+            try:
+                cp.validate(spec)
+                program_ok = cp.program_sha256(spec) == sha
+            except (cp.ProgramError, ValueError, TypeError, KeyError):
+                program_ok = False
+            if not program_ok:
+                exclude("invalid program (causal_programs rejects it)")
+                continue
+            if spec.get("kind") != kind:
+                exclude("the program's kind differs from the folded index")
+                continue
+            if (spec.get("cell") or "primary") != "primary":
                 exclude("not a primary-cell program")
                 continue
-            pool = pools["tabular"]
-            row.update(disposition="replayed_named", name=name)
-        else:
-            if not b.stream_c_active:
-                row.update(disposition="deferred_stream_c",
-                           reason="Stream C is inactive in the round's multimodal preset (rich_prob 0)")
-                continue
-            if documented is None:
-                row.update(disposition="deferred_stream_c", reason="the rich cache's documented columns are unknown")
-                continue
-            missing = sorted(set(record_requires(program)) - documented)
-            if missing:
-                row.update(disposition="deferred_stream_c", columns=missing,
-                           reason="reads columns the rich cache does not document")
-                continue
-            pool = pools["record"]
-            row.update(disposition="stream_c_record_program", name=name)
+            program = copy.deepcopy(dict(spec))
+            program["meta"] = {"tag": tag, "provenance": {"source_sha256": sha, "transform": "exact",
+                                                          "folded_round": folded_round}}
+            name = f"replay_r{folded_round:02d}_{sha[:12]}"
+            if kind == "tabular":
+                pool = pools["tabular"]
+                row.update(disposition="replayed_named", name=name)
+            else:
+                if not b.stream_c_active:
+                    row.update(disposition="deferred_stream_c",
+                               reason="Stream C is inactive in the round's multimodal preset (rich_prob 0)")
+                    continue
+                if documented is None:
+                    row.update(disposition="deferred_stream_c",
+                               reason="the rich cache's documented columns are unknown")
+                    continue
+                missing = sorted(set(record_requires(program)) - documented)
+                if missing:
+                    row.update(disposition="deferred_stream_c", columns=missing,
+                               reason="reads columns the rich cache does not document")
+                    continue
+                pool = pools["record"]
+                row.update(disposition="stream_c_record_program", name=name)
+            accepted = True
+        finally:
+            if own_ops and not accepted:
+                _release(b, own_ops)
         known[sha] = name
         pool["exact_replay"].append({"name": name, "program": program, "tag": tag})
         if plugin is not None:
@@ -883,7 +1059,12 @@ def build_replay(b: Bundle) -> dict[str, Any]:
     lib["notes"] = NOTES.format(n=int(b.round))
     grammar["macros"] = [copy.deepcopy(m) for m in legacy] + named
     lib["grammar"] = grammar
-    if record_programs or "stream_c" in prev:
+    if not b.stream_c_active and "stream_c" in prev:
+        # Stream C does not train this round: its section is round N-1's, unchanged.
+        lib["stream_c"] = copy.deepcopy(prev["stream_c"])
+        record_programs = list(lib["stream_c"].get("record_programs") or [])
+        rec_parts = {p: {"programs": 0, "families": 0, "share": 0.0, "dropped": False} for p in pr.REPLAY_SPLIT_KEYS}
+    elif record_programs or "stream_c" in prev:
         lib["stream_c"] = {"record_program_prob": float(replay["record_program_prob"]) if record_programs else 0.0,
                            "record_programs": record_programs}
     plugins = [copy.deepcopy(e) for e in prev.get("plugins") or []]
@@ -903,7 +1084,8 @@ def build_replay(b: Bundle) -> dict[str, Any]:
         "named": {"top_level": (sum(m["weight"] for m in named) / total) if named else 0.0,
                   "programs": len(named), "parts": tab_parts},
         "record": {"programs": len(record_programs), "parts": rec_parts,
-                   "record_program_prob": (lib.get("stream_c") or {}).get("record_program_prob", 0.0)},
+                   "record_program_prob": (lib.get("stream_c") or {}).get("record_program_prob", 0.0),
+                   "carried": carried},
     }
 
 
@@ -962,10 +1144,10 @@ def select_signals(b: Bundle, baseline_metrics: Mapping[str, float | None],
     if b.probes is not None:
         groups: dict[tuple, list[dict[str, Any]]] = {}
         for row in b.probes["results"]:
-            groups.setdefault((row["source"], row["model"], row["tag"], row["metric"]), []).append(row)
-        for (source, model, tag, metric), rows in sorted(groups.items()):
+            groups.setdefault((row["source"], row["model"], row["tag"], row["metric"], row["simulator"]), []).append(row)
+        for (source, model, tag, metric, simulator), rows in sorted(groups.items()):
             sig = {"kind": "probe", "source": source, "model": model, "tag": tag, "metric": metric,
-                   "seeds": len({r["seed"] for r in rows}), "included": False}
+                   "simulator": simulator, "seeds": len({r["seed"] for r in rows}), "included": False}
             signals.append(sig)
             rule = (tolerances or {}).get(metric)
             if rule is None:
@@ -995,7 +1177,7 @@ def select_signals(b: Bundle, baseline_metrics: Mapping[str, float | None],
         if entry["kind"] in ("G1", "G2"):
             regressed = (entry["kind"] == "G1" and hi is not None and hi < 0.0) or (
                 entry["kind"] == "G2" and lo is not None and lo > 0.0)
-            if regressed and not entry["too_small"]:
+            if regressed and entry["independent_programs"] >= min_programs:
                 sig["reason"] = "progress comparison: a checkpoint regression, flagged separately"
                 regressions.append({k: sig[k] for k in ("kind", "source", "model", "comparison", "group", "mean", "ci",
                                                         "independent_programs")})
@@ -1059,6 +1241,7 @@ def select_signals(b: Bundle, baseline_metrics: Mapping[str, float | None],
         selected.append({"event": event, "tag": sig["tag"], "source": sig["source"], "model": sig["model"],
                          "kind": sig["kind"], "direction": spec["direction"], "tolerance": float(spec["tolerance"]),
                          "saturation": float(spec["saturation"]), "functional": spec.get("functional"),
+                         "functional_direction": spec.get("functional_direction", "same"),
                          "parameter_groups": list(spec["parameter_groups"]), "baseline": value})
     for sig in signals:
         sig.pop("rank_key", None)
@@ -1173,28 +1356,60 @@ def evaluate(profile: Mapping[str, Any], baseline: Mapping[str, Any], policy: Ma
 
 
 def tie_order(items: Sequence[Mapping[str, Any]], key: str, tie: float) -> list[Mapping[str, Any]]:
-    """Order by ``key`` (lower first); scores within ``tie`` of the best prefer the smaller change,
-    then the content hash."""
+    """Order by ``key`` (lower first); among the items within ``tie`` of the best remaining one, the
+    smaller change (``size``, compared at 9 decimals) comes first, then the lower ``key``, then the
+    content hash."""
 
-    remaining = sorted(items, key=lambda it: (float(it[key]), float(it["size"]), it["content_sha256"]))
+    def size(it: Mapping[str, Any]) -> float:
+        return round(float(it["size"]), 9)
+
+    remaining = sorted(items, key=lambda it: (float(it[key]), size(it), it["content_sha256"]))
     out = []
     while remaining:
         best = float(remaining[0][key])
         tied = [it for it in remaining if float(it[key]) <= best + tie + _EPS]
-        chosen = min(tied, key=lambda it: (float(it["size"]), it["content_sha256"]))
+        chosen = min(tied, key=lambda it: (size(it), float(it[key]), it["content_sha256"]))
         out.append(chosen)
         remaining.remove(chosen)
     return out
 
 
+def searched_metrics(mode: str, selected: Sequence[Mapping[str, Any]], outside: Sequence[Mapping[str, Any]],
+                     policy: Mapping[str, Any]) -> list[str]:
+    """The goal measures the search can move: the selected events (feedback mode) or the missed
+    standing targets with a parameter group (coverage mode)."""
+
+    if mode == "feedback":
+        return [e["event"] for e in selected]
+    tpg = policy["optimizer"]["target_parameter_groups"]
+    return [t["metric"] for t in outside if tpg.get(t["metric"])]
+
+
+def required_gain(goals: Mapping[str, Any], policy: Mapping[str, Any], mode: str, searched: Sequence[str]) -> float:
+    """The objective gain a winner needs (``min_gain``, or less when the smallest step cannot reach
+    it): the smaller of ``objective.min_gain`` and the gain of reaching the smallest step's goal on
+    any one searched goal measure (its move over its tolerance, times the event or standing
+    weight). A step goal capped at a band boundary or saturation counts only its capped move, so a
+    candidate that brings a target fully into its band, or fully reaches a step goal, can qualify."""
+
+    w = policy["optimizer"]["objective"]
+    weight = float(w["event_weight"] if mode == "feedback" else w["standing_weight"])
+    smallest = min(step_labels(policy), key=lambda item: item[1])[0]
+    reach = [weight * abs(float(g["goal"]) - float(g["baseline"])) / float(g["tolerance"])
+             for metric, g in (goals.get("steps") or {}).get(smallest, {}).items()
+             if metric in searched and abs(float(g["goal"]) - float(g["baseline"])) >= _EPS]
+    return float(min([float(w["min_gain"]), *reach]))
+
+
 def judge(candidate: Mapping[str, Any], control: Mapping[str, Any], baseline: Mapping[str, Any],
           policy: Mapping[str, Any], mode: str, selected: Sequence[Mapping[str, Any]],
           event_goals: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
-    """Whether a finalist beats the control on one confirmation set: every guardrail, functional
-    check, and the top-level cap pass against round N-1's library; the objective gains at least
-    ``min_gain``; in feedback mode every selected event improves with a Newcombe interval excluding
-    zero, each event's functional counterpart moves with it, and the standing score rises by at
-    most ``max_standing_increase``."""
+    """The per-set checks of a finalist against the control on one confirmation set: every
+    guardrail, functional check, and the top-level cap pass against round N-1's library; the
+    objective improves (gain above zero); in feedback mode every selected event moves in its
+    direction, each event's functional counterpart moves with it (``functional_direction``), and
+    the standing score rises by at most ``max_standing_increase``. The gain threshold and the
+    events' significance are tested on all sets together (:func:`confirm`)."""
 
     w = policy["optimizer"]["objective"]
     ev = evaluate(candidate, baseline, policy, event_goals)
@@ -1204,24 +1419,31 @@ def judge(candidate: Mapping[str, Any], control: Mapping[str, Any], baseline: Ma
     gain = None if total is None or ctotal is None else ctotal - total
     if gain is None:
         reasons.append("incomplete:objective")
-    elif gain < float(w["min_gain"]) - _EPS:
-        reasons.append("gain_below_min_gain")
+    elif gain <= _EPS:
+        reasons.append("no_gain")
     events = {}
     if mode == "feedback":
         c_entries, k_entries = pr.flat_entries(candidate), pr.flat_entries(control)
         c_metrics, k_metrics = pr.flat_metrics(candidate), pr.flat_metrics(control)
         for e in selected:
-            sup = pr.supported_change(c_entries.get(e["event"]), k_entries.get(e["event"]), e["direction"])
-            events[e["event"]] = sup
-            if not sup["supported"]:
-                reasons.append(f"event_not_supported:{e['event']}")
+            c, k = c_entries.get(e["event"]), k_entries.get(e["event"])
+            sign = 1.0 if e["direction"] == "increase" else -1.0
+            if c is None or k is None or c.get("share") is None or k.get("share") is None:
+                reasons.append(f"incomplete:event:{e['event']}")
+                events[e["event"]] = {"candidate": None, "control": None, "diff": None}
+                continue
+            diff = float(c["share"]) - float(k["share"])
+            events[e["event"]] = {"candidate": {"k": int(c["k"]), "n": int(c["n"])},
+                                  "control": {"k": int(k["k"]), "n": int(k["n"])}, "diff": diff}
+            if sign * diff <= 0.0:
+                reasons.append(f"event_not_improved:{e['event']}")
             counterpart = e.get("functional")
             if counterpart:
                 cv, kv = c_metrics.get(counterpart), k_metrics.get(counterpart)
-                sign = 1.0 if e["direction"] == "increase" else -1.0
+                expected = sign * pr.FUNCTIONAL_DIRECTIONS[e.get("functional_direction") or "same"]
                 if cv is None or kv is None:
                     reasons.append(f"incomplete:event_functional:{counterpart}")
-                elif sign * (cv - kv) <= 0.0:
+                elif expected * (cv - kv) <= 0.0:
                     reasons.append(f"event_functional:{counterpart}")
         if ev["objective"]["total"] is not None and ctotal is not None:
             rise = ev["objective"]["standing"] - ctrl["standing"]
@@ -1230,6 +1452,39 @@ def judge(candidate: Mapping[str, Any], control: Mapping[str, Any], baseline: Ma
     return {"qualifies": not reasons, "reasons": reasons, "gain": gain, "objective": total,
             "control_objective": ctotal, "standing": ev["objective"]["standing"], "control_standing": ctrl["standing"],
             "events": events, "guardrails": ev["guardrails"]}
+
+
+def confirm(rows: Sequence[Mapping[str, Any]], mode: str, selected: Sequence[Mapping[str, Any]],
+            gain_needed: float) -> dict[str, Any]:
+    """Whether a finalist beats the control over all confirmation sets: it passes every per-set check
+    (:func:`judge`), its mean objective gain over the sets is at least ``gain_needed``
+    (:func:`required_gain`), and, in feedback mode, every selected event's change is supported by a
+    Newcombe interval on the sets' pooled draws (counts summed over sets) that excludes zero in the
+    event's direction."""
+
+    reasons = sorted({f"set_{i}:{r}" for i, row in enumerate(rows, start=1) for r in row["reasons"]})
+    gains = [row["gain"] for row in rows]
+    mean_gain = None if not gains or any(g is None for g in gains) else float(np.mean(gains))
+    if mean_gain is None:
+        reasons.append("incomplete:gain")
+    elif mean_gain < float(gain_needed) - _EPS:
+        reasons.append("gain_below_required")
+    events = {}
+    if mode == "feedback":
+        for e in selected:
+            cells = [row["events"].get(e["event"]) or {} for row in rows]
+            if not cells or any(c.get("candidate") is None or c.get("control") is None for c in cells):
+                events[e["event"]] = {"diff": None, "ci": None, "supported": False}
+                reasons.append(f"event_not_supported:{e['event']}")
+                continue
+            pooled_c = pr.share(sum(c["candidate"]["k"] for c in cells), sum(c["candidate"]["n"] for c in cells))
+            pooled_k = pr.share(sum(c["control"]["k"] for c in cells), sum(c["control"]["n"] for c in cells))
+            sup = pr.supported_change(pooled_c, pooled_k, e["direction"])
+            events[e["event"]] = {**sup, "candidate": pooled_c, "control": pooled_k}
+            if not sup["supported"]:
+                reasons.append(f"event_not_supported:{e['event']}")
+    return {"qualifies": not reasons, "reasons": reasons, "mean_gain": mean_gain, "required_gain": float(gain_needed),
+            "events": events}
 
 
 # ---------------------------------------------------------------------------
@@ -1284,6 +1539,8 @@ def _identity_problems(data: Mapping[str, Any], staged: Path, label: str, settin
         problems.append("schema")
     if data.get("label") != label:
         problems.append("label")
+    if data.get("round") != b.round:
+        problems.append("round")
     if data.get("settings") != dict(settings):
         problems.append("settings")
     if data.get("skipped") != sorted(skip):
@@ -1294,6 +1551,11 @@ def _identity_problems(data: Mapping[str, Any], staged: Path, label: str, settin
             problems.append(key)
     if (data.get("policy") or {}).get("sha256") != b.policy_sha256:
         problems.append("policy_sha256")
+    if b.stream_c_active and "stream_c" not in skip:
+        cache = (data.get("stream_c") or {}).get("cache") or {}
+        if (cache.get("manifest_sha256") != (b.rich_cache or {}).get("manifest_sha256")
+                or cache.get("source") != "multimodal_preset"):
+            problems.append("stream_c_cache")
     try:
         problems += pr.profile_status(data, staged)
     except (OSError, KeyError, TypeError):
@@ -1365,6 +1627,13 @@ class RunProfiler:
         _write_json(path, finalists)
 
 
+def _read_json_or_none(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+    except (OSError, ValueError):
+        return None
+
+
 class SavedProfiler:
     """Loads the saved profiles of a run for :func:`verify` (read-only): each staged library must
     regenerate byte for byte and each profile must match its identity; lock files must precede the
@@ -1397,15 +1666,15 @@ class SavedProfiler:
 
     def lock(self, finalists: Mapping[str, Any]) -> None:
         path = self.out / "finalists.json"
-        if not path.is_file() or json.loads(path.read_text(encoding="utf-8")) != finalists:
-            self.problems.append("finalists.json is missing or differs from the recomputed finalists")
+        if _read_json_or_none(path) != finalists:
+            self.problems.append("finalists.json is missing, unreadable, or differs from the recomputed finalists")
             raise _VerifyStop
 
     def lock_set(self, k: int, finalists: Mapping[str, Any]) -> None:
         folder = self.out / f"confirmation_{k}"
         path = folder / "lock.json"
-        if not path.is_file() or json.loads(path.read_text(encoding="utf-8")) != finalists:
-            self.problems.append(f"confirmation_{k}/lock.json is missing or differs from the finalists")
+        if _read_json_or_none(path) != finalists:
+            self.problems.append(f"confirmation_{k}/lock.json is missing, unreadable, or differs from the finalists")
             raise _VerifyStop
         lock_time = path.stat().st_mtime_ns
         finalists_time = (self.out / "finalists.json").stat().st_mtime_ns
@@ -1433,13 +1702,38 @@ def _proposal_library(control: Mapping[str, Any], grammar: Mapping[str, Any]) ->
 
 def run_pipeline(b: Bundle, prof: Any) -> dict[str, Any]:
     """The whole decision from a bundle and a profiler (:class:`RunProfiler` or
-    :class:`SavedProfiler`); returns ``{"decision", "finalists", "library"}``."""
+    :class:`SavedProfiler`); returns ``{"decision", "finalists", "library"}``. The plugin operators
+    it registers are released when it returns (training loads of the profiled libraries keep their
+    own holds)."""
 
+    try:
+        register_plugins(b)
+        return _run_pipeline(b, prof)
+    finally:
+        release_plugins(b)
+
+
+def screen_skip(metrics: Iterable[str]) -> tuple[str, ...]:
+    """The layers a screening profile skips: :data:`SCREEN_SKIP` less those a searched goal measure
+    needs (``mixture.*``; ``realized.nN.*`` also needs ``mixture``; ``stream_b.*``, ``stream_c.*``)."""
+
+    need: set[str] = set()
+    for metric in metrics:
+        layer, _, rest = str(metric).partition(".")
+        if layer == "mixture":
+            need.add("mixture")
+        elif layer == "realized" and rest != "overlap_rows_mean":
+            need |= {"mixture", "realized"}
+        elif layer in ("stream_b", "stream_c"):
+            need.add(layer)
+    return tuple(layer for layer in SCREEN_SKIP if layer not in need)
+
+
+def _run_pipeline(b: Bundle, prof: Any) -> dict[str, Any]:
     policy = b.policy
     opt = policy["optimizer"]
     w = opt["objective"]
     tie = float(w["practical_tie"])
-    register_plugins(b)
     replay = build_replay(b)
     control_raw = replay["library"]
     control_sha = library_content_sha256(control_raw)
@@ -1522,8 +1816,10 @@ def run_pipeline(b: Bundle, prof: Any) -> dict[str, Any]:
     space = space_for(groups)
     if space["absent"]:
         _review(review, "absent_parameters", count=len(space["absent"]))
+    searched = searched_metrics(mode, sel["selected"], outside, policy)
+    gain_needed = required_gain(goals, policy, mode, searched)
     decision.update(mode=mode, signals=sel["signals"], selected=sel["selected"], regressions=sel["regressions"],
-                    goals=goals, parameter_space=space)
+                    goals=goals, parameter_space=space, required_gain=gain_needed)
     for item in goals["infeasible"]:
         _review(review, "unreachable_goal", metric=item["metric"], step=item["step"], reason=item["reason"])
     ctrl_obj = pr.objective_score(pr.flat_metrics(ctrl_p), policy, event_goals)
@@ -1541,14 +1837,21 @@ def run_pipeline(b: Bundle, prof: Any) -> dict[str, Any]:
     steps = step_labels(policy)
     s_screen = replace(s_expl, grammar_draws=min(int(search["screen"]["grammar_draws"]), s_expl.grammar_draws),
                        effective_draws=min(int(search["screen"]["effective_draws"]), s_expl.effective_draws))
-    base_s = prof.profile("screening", BASELINE, b.previous, s_screen, SCREEN_SKIP)
-    ctrl_s = prof.profile("screening", CONTROL, control_raw, s_screen, SCREEN_SKIP)
+    skip_s = screen_skip(searched)
+    base_s = prof.profile("screening", BASELINE, b.previous, s_screen, skip_s)
+    ctrl_s = prof.profile("screening", CONTROL, control_raw, s_screen, skip_s)
     profiles["screening"] = {BASELINE: profile_sha256(base_s), CONTROL: profile_sha256(ctrl_s)}
     available = {k for k, v in pr.flat_metrics(ctrl_s).items() if v is not None} & {
         k for k, v in pr.flat_metrics(base_s).items() if v is not None}
     screen_policy = restricted_policy(policy, available)
+    # Goals on measures a screening profile lacks (an unsearched target in a skipped layer) are left
+    # out of the screening scores; exploration and confirmation score every goal.
+    screen_goals = {lab: {m: g for m, g in goals["steps"][lab].items() if m in available} for lab, _ in steps}
+    unscreened = sorted({m for lab, _ in steps for m in goals["steps"][lab] if m not in available})
+    control_sampling = sampling_sha256(control_raw)
     registry: dict[str, dict[str, Any]] = {}
     by_changes: dict[tuple, str] = {}
+    by_sampling: dict[str, str] = {}
     skipped: list[dict[str, Any]] = []
 
     def propose(changes: Sequence[tuple[str, float]], reason: str, step: str | None) -> str | None:
@@ -1566,21 +1869,25 @@ def run_pipeline(b: Bundle, prof: Any) -> dict[str, Any]:
             return None
         lib = _proposal_library(control_raw, grammar)
         sha = library_content_sha256(lib)
-        if sha == control_sha:
-            skipped.append({"changes": [list(c) for c in key], "reason": "same content as the control"})
+        sampling = sampling_sha256(lib)
+        if sha == control_sha or sampling == control_sampling:
+            skipped.append({"changes": [list(c) for c in key],
+                            "reason": "same content as the control" if sha == control_sha else
+                            "same sampling law as the control (every regime overrides the changed values)"})
             by_changes[key] = None
             return None
-        for label, item in registry.items():
-            if item["content_sha256"] == sha:
-                by_changes[key] = label
-                if step and step not in item["steps"]:
-                    item["steps"].append(step)
-                return label
+        if sampling in by_sampling:
+            label = by_sampling[sampling]
+            by_changes[key] = label
+            if step and step not in registry[label]["steps"]:
+                registry[label]["steps"].append(step)
+            return label
         label = f"p{len(registry):03d}"
         registry[label] = {"label": label, "changes": [list(c) for c in key], "records": records, "reason": reason,
                            "content_sha256": sha, "size": change_size(key), "steps": [step] if step else [],
                            "library": lib}
         by_changes[key] = label
+        by_sampling[sampling] = label
         return label
 
     def screen(labels: Iterable[str]) -> None:
@@ -1588,12 +1895,12 @@ def run_pipeline(b: Bundle, prof: Any) -> dict[str, Any]:
             item = registry[label]
             if "screening" in item:
                 continue
-            p = prof.profile("screening", label, item["library"], s_screen, SCREEN_SKIP)
+            p = prof.profile("screening", label, item["library"], s_screen, skip_s)
             profiles["screening"][label] = profile_sha256(p)
             ev = evaluate(p, base_s, screen_policy, {})
             metrics = pr.flat_metrics(p)
             item["screening"] = {"rejected": ev["rejected"],
-                                 "scores": {lab: step_score(metrics, screen_policy, mode, goals["steps"][lab])
+                                 "scores": {lab: step_score(metrics, screen_policy, mode, screen_goals[lab])
                                             for lab, _ in steps}}
 
     def ranked(labels: Iterable[str], step: str, stage: str) -> list[dict[str, Any]]:
@@ -1691,6 +1998,7 @@ def run_pipeline(b: Bundle, prof: Any) -> dict[str, Any]:
     finalists = sorted({lab for lab in finalists_by_step.values() if lab})
     decision["search"] = {
         "performed": True, "budget_per_step": budget, "factors": factors,
+        "screen_skip": list(skip_s), "unscreened_goals": unscreened,
         "proposals": [{k: v for k, v in item.items() if k != "library"} for item in registry.values()],
         "skipped": skipped, "pools": pools, "shortlist": shortlist, "finalists_by_step": finalists_by_step,
     }
@@ -1727,15 +2035,18 @@ def run_pipeline(b: Bundle, prof: Any) -> dict[str, Any]:
         return finish("review_required", control_raw, reason="the replay control alone fails a check on a "
                                                              "confirmation set")
     qualifiers = []
+    pooled = {}
     for lab in finalists:
         rows = [c["finalists"][lab] for c in confirmation]
-        if all(r["qualifies"] for r in rows):
+        pooled[lab] = confirm(rows, mode, sel["selected"], gain_needed)
+        if pooled[lab]["qualifies"]:
             qualifiers.append({"label": lab, "score": float(np.mean([r["objective"] for r in rows])),
                                "size": registry[lab]["size"], "content_sha256": registry[lab]["content_sha256"]})
+    decision["confirmation_pooled"] = pooled
     if not qualifiers:
         if mode == "feedback":
-            missing = sorted({r.split(":", 1)[1] for c in confirmation for row in c["finalists"].values()
-                              for r in row["reasons"] if r.startswith("event_not_supported:")})
+            missing = sorted({r.split(":", 1)[1] for row in pooled.values() for r in row["reasons"]
+                              if r.startswith("event_not_supported:")})
             for event in missing:
                 _review(review, "inconclusive_event", event=event)
         return finish("keep_control", control_raw,
@@ -1743,7 +2054,8 @@ def run_pipeline(b: Bundle, prof: Any) -> dict[str, Any]:
     winner = tie_order(qualifiers, "score", tie)[0]
     item = registry[winner["label"]]
     decision["winner"] = {"label": winner["label"], "library_sha256": item["content_sha256"],
-                          "changes": item["records"], "mean_confirmation_objective": winner["score"]}
+                          "changes": item["records"], "mean_confirmation_objective": winner["score"],
+                          "mean_confirmation_gain": pooled[winner["label"]]["mean_gain"]}
     return finish("adopt_candidate", item["library"], reason="the winner beat the control on every confirmation set")
 
 
@@ -1806,9 +2118,9 @@ def decision_markdown(decision: Mapping[str, Any]) -> str:
     changes = decision["winner"].get("changes") or []
     lines += ["## Parameter diff (winner against round N-1's grammar)", ""]
     if changes:
-        lines += ["| Path | Kind | Round N-1 | Proposed | Factor |", "|---|---|---:|---:|---:|"]
-        lines += [f"| {c['path']} | {c['kind']} | {c['previous']:.6g} | {c['value']:.6g} | {c['factor']:.4g} |"
-                  for c in changes]
+        lines += ["| Path | Kind | Round N-1 | Proposed | Factor (requested) |", "|---|---|---:|---:|---:|"]
+        lines += [f"| {c['path']} | {c['kind']} | {c['previous']:.6g} | {c['value']:.6g} | "
+                  f"{_fmt(c.get('effective_factor'), 4)} ({c['factor']:.4g}) |" for c in changes]
     else:
         lines.append("None: the grammar is round N-1's (replay accounting only).")
     lines.append("")
@@ -1823,11 +2135,19 @@ def decision_markdown(decision: Mapping[str, Any]) -> str:
                              f"{c['value']:.6g} | {c['factor']:.4g} |")
         lines.append("")
     for c in decision.get("confirmation") or []:
-        lines += [f"## Confirmation set {c['set']}", "", "| Finalist | Qualifies | Gain | Objective | Control | Reasons |",
-                  "|---|---|---:|---:|---:|---|"]
+        lines += [f"## Confirmation set {c['set']}", "",
+                  "| Finalist | Per-set checks | Gain | Objective | Control | Reasons |", "|---|---|---:|---:|---:|---|"]
         for lab, row in c["finalists"].items():
-            lines.append(f"| {lab} | {'yes' if row['qualifies'] else 'no'} | {_fmt(row['gain'])} | "
+            lines.append(f"| {lab} | {'pass' if row['qualifies'] else 'fail'} | {_fmt(row['gain'])} | "
                          f"{_fmt(row['objective'])} | {_fmt(row['control_objective'])} | "
+                         f"{', '.join(row['reasons']) or '-'} |")
+        lines.append("")
+    if decision.get("confirmation_pooled"):
+        lines += ["## Confirmation over all sets", "",
+                  f"Required mean gain: {_fmt(decision.get('required_gain'))}.", "",
+                  "| Finalist | Qualifies | Mean gain | Reasons |", "|---|---|---:|---|"]
+        for lab, row in decision["confirmation_pooled"].items():
+            lines.append(f"| {lab} | {'yes' if row['qualifies'] else 'no'} | {_fmt(row['mean_gain'])} | "
                          f"{', '.join(row['reasons']) or '-'} |")
         lines.append("")
     replay = decision["replay"]
@@ -1929,14 +2249,23 @@ def verify(bundle: Path, out: Path, *, library: Path | None = None) -> list[str]
         return prof.problems + [str(exc)]
     problems = list(prof.problems)
     decision = result["decision"]
-    if decision_bytes(decision) != saved_decision.read_bytes():
+    try:
+        saved_bytes = saved_decision.read_bytes()
+    except OSError:
+        saved_bytes = None
+    if decision_bytes(decision) != saved_bytes:
         problems.append("decision.json differs from the recomputed decision (tampered scores or a substituted winner)")
     proposal = out / "proposal" / f"round_{b.round:02d}.json"
     if decision["outcome"] == "review_required":
         if proposal.exists():
             problems.append("a proposal library exists although the decision requires review")
-    elif not proposal.is_file() or proposal.read_text(encoding="utf-8") != proposal_text(result["library"]):
-        problems.append("proposal library differs from the recomputed winner")
+    else:
+        try:
+            proposal_ok = proposal.is_file() and proposal.read_text(encoding="utf-8") == proposal_text(result["library"])
+        except (OSError, UnicodeDecodeError):
+            proposal_ok = False
+        if not proposal_ok:
+            problems.append("proposal library differs from the recomputed winner")
     if library is not None:
         path = Path(library)
         try:
@@ -1944,7 +2273,13 @@ def verify(bundle: Path, out: Path, *, library: Path | None = None) -> list[str]
         except (OSError, ValueError):
             problems.append("the committed library is unreadable")
         else:
-            if library_content_sha256(committed) != decision["winner"]["library_sha256"]:
+            try:
+                committed_sha = library_content_sha256(committed)
+            except (KeyError, TypeError, ValueError, AttributeError):
+                committed_sha = None
+            if committed_sha is None:
+                problems.append("the committed library is malformed")
+            elif committed_sha != decision["winner"]["library_sha256"]:
                 problems.append("the committed library differs from the decision's winner")
     return problems
 
@@ -2036,7 +2371,9 @@ __all__ = [
     "apply_transform",
     "build_goals",
     "build_replay",
+    "change_size",
     "check_override",
+    "confirm",
     "creation_patch",
     "decision_markdown",
     "effective_value",
@@ -2047,10 +2384,17 @@ __all__ = [
     "normalized_library",
     "parameter_space",
     "profile_sha256",
+    "register_plugins",
+    "release_plugins",
+    "required_gain",
     "run",
     "run_pipeline",
+    "sampling_sha256",
+    "screen_skip",
+    "searched_metrics",
     "select_signals",
     "set_value",
+    "shadowed",
     "targets_outside",
     "tie_order",
     "validate_probes",

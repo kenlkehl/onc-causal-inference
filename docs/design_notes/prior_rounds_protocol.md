@@ -60,7 +60,7 @@ heldout_bench program draws live in the `heldout_2026-12-09` export arms themsel
 | Step | Command | Preconditions and effect |
 |---|---|---|
 | Library | `library check --round N` | Validates the library and prints its hash, the full and mechanism description-length (DL) percentiles of its grammar, and the small-P fractions under the round's training preset |
-| Freeze | `library freeze --round N` | Library committed, working tree clean, round N−1 folded, and for N ≥ 2 audited (a current, complete `library profile` of it under the round's own tabular preset, the update policy's standard settings, and the current update policy, and a comparison against round N−1's frozen library under the same settings that does not reject it). Computes the novelty thresholds (stored sealed) and logs `library_frozen` (library, grammar, novelty, program, and update-policy hashes, commit) |
+| Freeze | `library freeze --round N` | Library committed, working tree clean, round N−1 folded, and for N ≥ 2 audited (a current, complete `library profile` of it under the round's own tabular preset, the update policy's standard settings, and the current update policy, and a comparison against round N−1's frozen library under the same settings that does not reject it); from the update policy's `optimizer.applies_from_round`, also a `library optimize` decision that verifies against the committed library and is freeze-ready, or an `override.json` naming the library's SHA-256. Computes the novelty thresholds (stored sealed) and logs `library_frozen` (library, grammar, novelty, program, and update-policy hashes, commit) |
 | Training | (outside the tool) | The round's models train on the frozen library |
 | Submit | `heldout submit --round N --kind tabular\|record --tag TAG FILE [--plugins DIR]` | After the freeze only; see [Submission](#submission) |
 | Close | `heldout close --round N [--allow-short]` | Assigns the pool to val and test; refuses a pool below its targets unless `--allow-short` |
@@ -656,6 +656,38 @@ draws. The single run's deviation log records this.
   decision` or `override` with the file's SHA-256. Round 1's library, its freeze, and its pools
   are unaffected; the policy's SHA-256 changes, so round-1 profiles report stale until
   recomputed.
+- Optimizer rules revised before any optimizer run (2026-12-12, after a methods review; no round
+  has been optimized, so no decision changes):
+  - Confirmation: a winner passes every per-set check on every confirmation seed set (guardrails,
+    functional checks, a positive objective gain on the control, each selected event moving in
+    its direction with its functional counterpart moving as the policy's `functional_direction`
+    says, and a bounded standing increase); its mean gain over the sets must reach the required
+    gain, the smaller of `objective.min_gain` and the gain of fully reaching the smallest step's
+    goal on one searched measure (a step goal capped at a band boundary or saturation counts its
+    capped move), so a candidate that fully reaches a step goal can qualify; and each selected
+    event's improvement must have a positive Newcombe lower bound on the confirmation draws
+    pooled over the sets (`confirmation.event_rule: pooled_newcombe_lower_bound_positive`). The
+    first rules required `min_gain` and a Newcombe-supported event on each set separately, which
+    a 2-point step at a 0.05 tolerance could never pass and which had little power per set.
+  - Search space: base-block paths every grammar regime overrides are never searched (a grammar
+    samples only through its regimes); the policy's role parameters name regime paths, and a
+    proposal whose sampling law equals the control's or an earlier proposal's is skipped.
+    Factors apply to round N−1's value of each path (base and regime changes never compound), and
+    the entries of one probability vector are renormalized once, over the keys the parameter
+    spec does not list in `hold_fixed` (the crossover share moves against benefit and harm, the
+    null share held). Practical ties compare the change size at 9 decimals (reciprocal factors
+    are the same size), then the score, then the hash. Screening keeps any layer a searched goal
+    needs and ranks on the goals a screening profile has (the others are reported as
+    unscreened); screening effective draws rise from 150 to 500.
+  - Inputs: a folded spec may use only its own plugin's operators and those of round N−1's
+    library (each folded plugin is registered when its spec is checked and released when the spec
+    is not accepted; a name collision excludes the spec), and the run releases every operator it
+    registered. Non-primary-cell specs of both kinds are excluded; round N−1's carried record
+    programs are checked against the rich cache's documented columns; round N−1's `stream_c`
+    section is carried unchanged while Stream C is inactive. Probe signals are kept apart by
+    simulator. Profiles must match the bundle's round and, when Stream C trains, its rich-cache
+    manifest. The feedback export refuses a summary labelled as validation, reserve, or another
+    round. `library optimize --verify` also runs after the round's freeze.
 
 ## Ledger events
 

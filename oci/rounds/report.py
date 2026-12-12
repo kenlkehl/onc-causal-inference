@@ -70,6 +70,7 @@ JSON (``oci_prior_feedback_v1``, checked by :func:`validate_feedback`), the inpu
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -551,8 +552,24 @@ def feedback_json(round_number: int, summary: Mapping[str, Any], methods_spec: M
     one entry per paired difference of the source group and its tag, DL-bucket, P-bucket, and
     context-size groups, holding only the allowlisted fields (source, model, group prefix and value,
     kind, comparison, mean, program-level interval, independent programs, too small). Never
-    validation or reserve results, cohorts, program identities, or free text."""
+    validation or reserve results, cohorts, program identities, or free text. Raises
+    :class:`FeedbackError` for a summary labelled as another split (``val``, ``reserve``) or
+    another round."""
 
+    label = str(summary.get("label") or "")
+    if label and _section_role("", summary) != "test":
+        raise FeedbackError("the feedback export takes an unsealed test summary only")
+    labelled = re.fullmatch(r"prior_round_(\d+)_test", label)
+    rounds = [summary.get("round")] + ([labelled.group(1)] if labelled else [])
+    for value in rounds:
+        if value is None:
+            continue
+        try:
+            other = int(value) != int(round_number)
+        except (TypeError, ValueError):
+            other = True
+        if other:
+            raise FeedbackError(f"the summary is not round {int(round_number)}'s")
     models = round_models(methods_spec)
     comparators = dict(methods_spec.get("comparators") or {})
     entries = []

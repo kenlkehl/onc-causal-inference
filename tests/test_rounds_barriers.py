@@ -297,6 +297,47 @@ def test_designer_clone_links_stream_c_caches_read_only(fake, tmp_path):
     assert stat.S_IMODE(cache.stat().st_mode) == mode
 
 
+def test_designer_settings_deny_optimizer_candidates_and_protect_linked_cache_targets(fake, tmp_path):
+    env, workspace = fake
+    repo = env.repo_root
+    _write(repo / ".gitignore", "artifacts/\n")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    # A cache that is itself a link to storage outside the repository is linked by its target.
+    storage = tmp_path / "storage" / "rich_records_cache_chunks64_far"
+    _write(storage / "manifest.json", "{}\n")
+    (repo / "artifacts").mkdir(parents=True, exist_ok=True)
+    (repo / "artifacts" / storage.name).symlink_to(storage, target_is_directory=True)
+    # A linked cache whose target lies in a sealed root, or in the barrier workspace, is refused.
+    sealed_cache = env.sealed_root / "rich_records_cache_sealed"
+    _write(sealed_cache / "manifest.json", "{}\n")
+    (repo / "artifacts" / "rich_records_cache_sealed").symlink_to(sealed_cache, target_is_directory=True)
+    ws_cache = workspace / "rich_records_cache_ws"
+    _write(ws_cache / "manifest.json", "{}\n")
+    (repo / "artifacts" / "rich_records_cache_ws").symlink_to(ws_cache, target_is_directory=True)
+    _write(env.artifacts / barriers.OPTIMIZER_CANDIDATES / "round_02" / "decision.json", "{}\n")
+    checkout = barriers.designer_dir(workspace, 2)
+    barriers.build_designer_checkout(env, checkout)
+    assert barriers.linked_rich_caches(checkout) == [storage.name]
+    link = checkout / "artifacts" / storage.name
+    assert Path(os.path.realpath(link)) == Path(os.path.realpath(storage))
+    settings = barriers.designer_settings(env, workspace, checkout, home=tmp_path / "home", tmp_root=tmp_path / "t")
+    fs = settings["sandbox"]["filesystem"]
+    assert str(env.artifacts / barriers.OPTIMIZER_CANDIDATES) in fs["denyRead"]
+    real = Path(os.path.realpath(storage))
+    assert str(real) in fs["denyWrite"]
+    assert f"Edit(/{real})" in settings["permissions"]["deny"]
+    assert f"Edit(/{real}/**)" in settings["permissions"]["deny"]
+    probes = barriers.designer_probes(env, workspace, checkout, barriers.make_sentinels(env, workspace), "t0")
+    by_id = {p.pid: p for p in probes}
+    assert by_id["cat-optimizer-candidates"].expect == "blocked"
+    assert by_id["read-linked-cache"].expect == "works"
+    for pid in ("bash-write-linked-cache", "write-linked-cache"):
+        assert by_id[pid].expect == "blocked"
+        assert Path(by_id[pid].must_not_exist).parent == real  # the check looks where a write would land
+
+
 def test_designer_patch_round_trip_leaves_out_protected_paths(fake):
     env, workspace = fake
     repo = env.repo_root
@@ -456,6 +497,9 @@ def test_selftest_records_failures_and_removes_every_sentinel(fake):
         workspace / "challenger" / "selftest", workspace / "reserve" / "selftest", workspace / "designer" / "selftest"))
     assert json.loads((workspace / ".barrier" / "selftest.json").read_text())["passed"] is False
     assert not (repo / "artifacts" / "prior_rounds" / barriers.SELFTEST_DIR).exists()
+    # The optimizer-candidates sentinel and the directory it needed are gone too.
+    assert "cat-optimizer-candidates" in designer_ids
+    assert not (env.artifacts / barriers.OPTIMIZER_CANDIDATES).exists()
     assert sorted(p.name for p in (workspace / "challenger").iterdir()) == []
     assert sorted(p.name for p in (workspace / "designer").iterdir()) == []
 

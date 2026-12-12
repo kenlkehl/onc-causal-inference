@@ -259,6 +259,21 @@ def test_bundled_policy_optimizer_block_validates():
     (lambda o, p: p["replay"].update(variants_per_program=3), "variants_per_program"),
     (lambda o, p: p["replay"].update(record_program_prob=0.5), "record_program_prob"),
     (lambda o, p: p["replay"].update(total_mass=1.0), "below 1"),
+    (lambda o, p: o["parameter_groups"]["link"].append({"path": "base.roles.modifier.a", "kind": "beta",
+                                                        "hold_fixed": ["b"]}), "probability-vector"),
+    (lambda o, p: o["parameter_groups"]["effect_regime"][0].update(hold_fixed=["crossover"]), "own entry"),
+    (lambda o, p: o["parameter_groups"]["effect_regime"][0].update(hold_fixed=["null", "null"]), "distinct"),
+    (lambda o, p: o["parameter_groups"]["link"].append({"path": "base.effect_regime.crossover",
+                                                        "kind": "probability"}), "different hold_fixed"),
+    (lambda o, p: o["event_specs"]["events.threshold"].update(functional_direction="same"),
+     "without a functional"),
+    (lambda o, p: o["event_specs"]["events.threshold"].update(functional="effective.any_ge4"), "'same' or 'opposite'"),
+    (lambda o, p: o["confirmation"].update(event_rule="per_set_newcombe"), "pooled_newcombe"),
+    (lambda o, p: p["seeds"]["confirmation"][1].update(seed=p["seeds"]["confirmation"][0]["seed"]),
+     "pairwise distinct"),
+    (lambda o, p: p["seeds"]["confirmation"][2].update(mixture_seed=p["seeds"]["exploration"]["mixture_seed"]),
+     "pairwise distinct"),
+    (lambda o, p: o["probes"].update(tolerances={"cate_rmse": {"min": 0.5, "max": 0.1}}), "min exceeds max"),
 ])
 def test_optimizer_block_rejects_bad_fields(mutate, match):
     policy = copy.deepcopy(POLICY)
@@ -286,8 +301,145 @@ def test_parameter_changes_renormalize_probabilities_and_respect_bounds():
                                policy["optimizer"]["bounds"])
     assert opt.effective_value(new, "regimes.medium.roles.modifier.b") == pytest.approx(1.6)
     assert opt.effective_value(new, "base.roles.modifier.b") == 1.5
+    # A regime without its own value gets an override; the others keep inheriting the base.
+    new, _ = opt.apply_changes(grammar, by_path, [("regimes.simple.roles.modifier.b", 0.8)],
+                               policy["optimizer"]["bounds"])
+    assert new["regimes"][0]["roles"] == {"modifier": {"b": pytest.approx(1.2)}}
+    assert opt.effective_value(new, "regimes.simple.roles.modifier.a") == 3.0
+    assert opt.effective_value(new, "base.roles.modifier.b") == 1.5
     with pytest.raises(Exception, match="bound"):
-        opt.apply_changes(grammar, by_path, [("base.roles.modifier.b", 2.5)], policy["optimizer"]["bounds"])
+        opt.apply_changes(grammar, by_path, [("regimes.simple.roles.modifier.b", 2.5)], policy["optimizer"]["bounds"])
+
+
+def test_factors_apply_to_round_one_values_and_never_compound():
+    grammar = default_grammar()
+    policy = unit_policy()
+    groups = policy["optimizer"]["parameter_groups"]
+    groups["effect_roles"].append({"path": "base.roles.modifier.b", "kind": "beta"})
+    groups["link"].append({"path": "regimes.medium.link.cloglog", "kind": "probability"})
+    space = opt.parameter_space(grammar, policy, ["interaction_ops", "effect_roles", "link"])
+    by_path = {p["path"]: p for p in space["parameters"]}
+    bounds = policy["optimizer"]["bounds"]
+    # A base scalar and an inheriting regime's value both scale round N-1's value.
+    new, records = opt.apply_changes(grammar, by_path, [("base.roles.modifier.b", 1.25),
+                                                        ("regimes.simple.roles.modifier.b", 1.25)], bounds)
+    assert opt.effective_value(new, "regimes.simple.roles.modifier.b") == pytest.approx(1.875)
+    assert [r["value"] for r in records] == [pytest.approx(1.875), pytest.approx(1.875)]
+    mul_base, mul_medium = "base.expressions.op_alpha.mul", "regimes.medium.expressions.op_alpha.mul"
+    new, _ = opt.apply_changes(grammar, by_path, [(mul_base, 1.25), (mul_medium, 1.25)], bounds)
+    assert opt.effective_value(new, mul_medium) == pytest.approx(opt.effective_value(new, mul_base)) == 0.625
+    # The same for a probability vector the medium regime inherits from the base.
+    new, _ = opt.apply_changes(grammar, by_path, [("base.link.cloglog", 1.25), ("regimes.medium.link.cloglog", 1.25)],
+                               bounds)
+    assert opt.effective_value(new, "regimes.medium.link") == pytest.approx(new["base"]["link"])
+    # Entries of one vector are applied together and renormalized once: the order does not matter and
+    # each record holds the final value.
+    pair = [("base.link.cloglog", 1.25), ("base.link.probit", 0.8)]
+    one, rec_one = opt.apply_changes(grammar, by_path, pair, bounds)
+    two, rec_two = opt.apply_changes(grammar, by_path, pair[::-1], bounds)
+    assert one == two
+    final, before = one["base"]["link"], grammar["base"]["link"]
+    assert {r["path"]: r["value"] for r in rec_one} == {r["path"]: r["value"] for r in rec_two} == {
+        "base.link.cloglog": final["cloglog"], "base.link.probit": final["probit"]}
+    assert rec_one[0]["effective_factor"] == pytest.approx(final["cloglog"] / before["cloglog"])
+    assert rec_one[0]["renormalized"] == ["base.link.logit", "base.link.rd"]
+    assert abs(sum(final.values()) - 1.0) < 1e-5
+
+
+def test_crossover_proposals_hold_the_null_share_fixed():
+    grammar = default_grammar()
+    space = opt.parameter_space(grammar, POLICY, ["effect_regime"])
+    by_path = {p["path"]: p for p in space["parameters"]}
+    assert by_path["base.effect_regime.crossover"]["hold_fixed"] == ["null"]
+    before = grammar["base"]["effect_regime"]
+    for factor in (1.25, 1.5625, 0.8):
+        new, (record,) = opt.apply_changes(grammar, by_path, [("base.effect_regime.crossover", factor)],
+                                           POLICY["optimizer"]["bounds"])
+        vec = new["base"]["effect_regime"]
+        assert vec["null"] == before["null"] and abs(sum(vec.values()) - 1.0) < 1e-5
+        assert (vec["crossover"] > before["crossover"]) == (factor > 1)
+        assert record["held_fixed"] == ["base.effect_regime.null"]
+        assert record["renormalized"] == ["base.effect_regime.benefit", "base.effect_regime.harm"]
+
+
+def test_change_size_treats_reciprocal_factors_alike_and_ties_rank_by_score():
+    assert opt.change_size([("a", 0.8)]) == opt.change_size([("a", 1.25)])
+    assert opt.change_size([("a", 0.8), ("b", 1.25)]) == opt.change_size([("a", 1.25), ("b", 1.25)])
+    items = [{"label": "down", "score": 1.2, "size": opt.change_size([("a", 0.8)]), "content_sha256": "0"},
+             {"label": "up", "score": 1.0, "size": opt.change_size([("a", 1.25)]), "content_sha256": "f"}]
+    assert [i["label"] for i in opt.tie_order(items, "score", 0.25)] == ["up", "down"]
+
+
+def test_policy_paths_are_live_in_the_round_one_library_and_shadowed_changes_are_no_proposals():
+    lib = json.loads((REPO / "benchmarks" / "prior_rounds" / "library" / "round_01.json").read_text())
+    g = lib["grammar"]
+    space = opt.parameter_space(g, POLICY, list(POLICY["optimizer"]["parameter_groups"]))
+    assert space["parameters"] and not [a for a in space["absent"] if a["reason"] == "shadowed in every regime"]
+    # Every regime of round 1 overrides the roles, so the base roles are never read.
+    assert opt.shadowed(g, "base.roles.modifier.b") and opt.shadowed(g, "base.roles.confounder.b")
+    assert not opt.shadowed(default_grammar(), "base.roles.modifier.b")  # its simple regime inherits them
+    assert not opt.shadowed(g, "regimes.medium.roles.modifier.b")
+    changed = copy.deepcopy(lib)
+    changed["grammar"]["base"]["roles"]["modifier"]["b"] *= 1.25
+    assert opt.library_content_sha256(changed) != opt.library_content_sha256(lib)
+    assert opt.sampling_sha256(changed) == opt.sampling_sha256(lib)
+    live = copy.deepcopy(lib)
+    opt.set_value(live["grammar"], "regimes.simple.roles.modifier.b",
+                  1.25 * opt.effective_value(g, "regimes.simple.roles.modifier.b"))
+    assert opt.sampling_sha256(live) != opt.sampling_sha256(lib)
+    # A policy group naming a shadowed base path reports it instead of searching it.
+    policy = copy.deepcopy(POLICY)
+    policy["optimizer"]["parameter_groups"]["effect_roles"].append({"path": "base.roles.modifier.b", "kind": "beta"})
+    space = opt.parameter_space(g, policy, ["effect_roles"])
+    assert {"path": "base.roles.modifier.b", "kind": "beta", "groups": ["effect_roles"],
+            "reason": "shadowed in every regime"} in space["absent"]
+
+
+def test_screening_keeps_the_layers_a_searched_goal_needs():
+    assert opt.screen_skip(["grammar.ge4_inputs", "events.interaction_op"]) == opt.SCREEN_SKIP
+    assert opt.screen_skip(["mixture.p_le_5"]) == ("realized", "stream_b", "stream_c")
+    assert opt.screen_skip(["realized.n300.overlap_any"]) == ("stream_b", "stream_c")
+    assert opt.screen_skip(["stream_c.bound_rate"]) == ("mixture", "realized", "stream_b")
+
+
+def test_required_gain_lets_a_step_that_fully_reaches_its_goal_qualify():
+    policy = unit_policy()
+    steps = opt.step_labels(policy)
+    smallest = min(steps, key=lambda item: item[1])
+    goals = {"steps": {label: {"grammar.ge4_inputs": {"goal": 0.2 + step, "baseline": 0.2, "tolerance": 0.05,
+                                                      "direction": "increase"}} for label, step in steps}}
+    # Reaching the smallest step's goal is worth step / tolerance (0.02 / 0.05 = 0.4 < min_gain 0.5).
+    assert opt.required_gain(goals, policy, "coverage", ["grammar.ge4_inputs"]) == pytest.approx(
+        min(policy["optimizer"]["objective"]["min_gain"], smallest[1] / 0.05))
+    # A goal capped at the band boundary counts only its capped move.
+    capped = copy.deepcopy(goals)
+    capped["steps"][smallest[0]]["grammar.ge4_inputs"]["goal"] = 0.205
+    assert opt.required_gain(capped, policy, "coverage", ["grammar.ge4_inputs"]) == pytest.approx(0.1)
+    # Measures the search cannot move do not lower it.
+    assert opt.required_gain(capped, policy, "coverage", []) == policy["optimizer"]["objective"]["min_gain"]
+
+
+def test_confirmation_pools_event_draws_and_averages_the_gain():
+    event = {"event": "events.interaction_op", "direction": "increase"}
+
+    def row(kc, kk, n, gain, reasons=()):
+        return {"reasons": list(reasons), "gain": gain,
+                "events": {event["event"]: {"candidate": {"k": kc, "n": n}, "control": {"k": kk, "n": n}}}}
+
+    # Each set alone is too small for a Newcombe interval to exclude zero; pooled, it does.
+    small = [row(60, 45, 200, 0.6) for _ in range(3)]
+    alone = pr.supported_change(pr.share(60, 200), pr.share(45, 200), "increase")
+    assert not alone["supported"]
+    result = opt.confirm(small, "feedback", [event], 0.4)
+    assert result["qualifies"] and result["events"][event["event"]]["supported"]
+    assert result["events"][event["event"]]["candidate"]["n"] == 600
+    # The mean gain must reach the required gain; every set's own checks still apply.
+    assert "gain_below_required" in opt.confirm([row(60, 45, 200, 0.2)] * 3, "feedback", [event], 0.4)["reasons"]
+    failing = [*small[:2], row(60, 45, 200, 0.6, reasons=["event_not_improved:events.interaction_op"])]
+    assert opt.confirm(failing, "feedback", [event], 0.4)["reasons"] == [
+        "set_3:event_not_improved:events.interaction_op"]
+    assert opt.confirm([row(46, 45, 200, 0.6)] * 3, "feedback", [event], 0.4)["reasons"] == [
+        "event_not_supported:events.interaction_op"]
 
 
 # ---------------------------------------------------------------------------
@@ -415,6 +567,96 @@ def test_inactive_stream_c_defers_record_specs(tmp_path):
     assert replay["record"]["programs"] == 0
 
 
+def _plugin_dir(directory: Path, stem: str, body: str) -> tuple[Path, str]:
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / f"{stem}.py").write_text("from causal_programs.expr import OpSpec\n"
+                                          f"OPS_EXTRA = {{'cubed': OpSpec('cubed', 1, (), lambda z: {body}, 'cube')}}\n")
+    return directory, f"plugin.{stem}.cubed"
+
+
+def _sha_with(directory: Path, program: dict) -> str:
+    """A plugin program's canonical hash (its operators registered only while hashing)."""
+
+    ops = cp.load_plugins(directory)
+    try:
+        return cp.program_sha256(program)
+    finally:
+        cp.unload_plugins(ops)
+
+
+def test_folded_plugins_load_one_spec_at_a_time_and_are_released(tmp_path):
+    from causal_programs.expr import OPS
+
+    dir_a, op = _plugin_dir(tmp_path / "burned" / "plugins" / "a", "opt_scope_ops", "z ** 3")
+    dir_b, op_b = _plugin_dir(tmp_path / "burned" / "plugins" / "b", "opt_scope_ops", "z * z * z")  # same name
+    assert op == op_b and op not in OPS
+    first = plugin_program(op)
+    second = plugin_program(op, tag="interaction")
+    second["targets"]["treat_rate"] = 0.6
+    sha_a, sha_b = _sha_with(dir_a, first), _sha_with(dir_b, second)
+    assert sha_a != sha_b
+    # A spec that uses another folded spec's operator without declaring a plugin, hashed after spec A
+    # (folded specs are checked in hash order) so that the operator is registered when it is checked.
+    stray, sha_stray = None, ""
+    for rate in (0.31, 0.32, 0.33, 0.34, 0.35, 0.36, 0.37, 0.38):
+        stray = plugin_program(op, tag="nonmonotone-modifier")
+        stray["targets"]["treat_rate"] = rate
+        sha_stray = _sha_with(dir_a, stray)
+        if sha_stray > sha_a:
+            break
+    assert sha_stray > sha_a
+    folded = [folded_entry(first, plugin_ops=[op], sha=sha_a), folded_entry(second, plugin_ops=[op], sha=sha_b),
+              folded_entry(stray, sha=sha_stray)]
+    specs = {sha_a: first, sha_b: second, sha_stray: stray}
+    plugins = [{"canonical_dir": "../burned/round_01/plugins/" + sha, "source_dir": d, "source": "folded",
+                "spec_sha256": sha} for sha, d in ((sha_a, dir_a), (sha_b, dir_b))]
+    b = make_bundle(tmp_path, folded=folded, specs=specs, plugins=plugins)
+    opt.register_plugins(b)
+    assert op not in OPS  # folded plugins are not registered up front
+    try:
+        replay = opt.build_replay(b)
+    finally:
+        opt.release_plugins(b)
+    assert op not in OPS and b.held_ops == []
+    by_sha = {r["spec_sha256"]: r for r in replay["dispositions"]}
+    loaded, collided = (sha_a, sha_b) if sha_a < sha_b else (sha_b, sha_a)
+    assert by_sha[loaded]["disposition"] == "replayed_named"
+    assert by_sha[collided]["disposition"] == "excluded_with_reason"
+    assert "collides" in by_sha[collided]["reason"]
+    assert by_sha[sha_stray]["disposition"] == "excluded_with_reason"
+    assert "outside its own plugin directory" in by_sha[sha_stray]["reason"]  # checked after `loaded`
+    assert [e["dir"] for e in replay["library"]["plugins"]] == ["../burned/round_01/plugins/" + loaded]
+    # The whole pipeline leaves the registry as it found it.
+    run_fake(opt.load_bundle(b.root))
+    assert op not in OPS
+
+
+def test_carried_record_programs_are_checked_and_an_inactive_stream_c_is_kept(tmp_path):
+    kept = record_program()
+    dropped = record_program(columns=("ecog", "ldh", "column_dropped_from_cache"))
+    secondary = record_program(tag="threshold-rule", regime="benefit")
+    secondary["cell"] = "secondary_positivity"
+    stream_c = {"record_program_prob": 0.4,
+                "record_programs": [{"name": "kept_rec", "weight": 0.5, "program": kept},
+                                    {"name": "dropped_rec", "weight": 0.5, "program": dropped}]}
+    folded = [folded_entry(secondary)]
+    specs = {folded[0]["spec_sha256"]: secondary}
+    b = make_bundle(tmp_path, previous=previous_library(stream_c=stream_c), folded=folded, specs=specs)
+    replay = opt.build_replay(b)
+    carried = {r["name"]: r for r in replay["record"]["carried"]}
+    assert carried["kept_rec"]["disposition"] == "carried"
+    assert carried["dropped_rec"]["disposition"] == "deferred_stream_c"
+    assert carried["dropped_rec"]["columns"] == ["column_dropped_from_cache"]
+    assert [e["name"] for e in replay["library"]["stream_c"]["record_programs"]] == ["kept_rec"]
+    row = replay["dispositions"][0]
+    assert row["disposition"] == "excluded_with_reason" and row["reason"] == "not a primary-cell program"
+    # With Stream C inactive the previous section is carried unchanged.
+    b = make_bundle(tmp_path, previous=previous_library(stream_c=stream_c), rich_prob=0.0, name="inactive")
+    replay = opt.build_replay(b)
+    assert replay["library"]["stream_c"] == stream_c
+    assert replay["record"]["record_program_prob"] == 0.4
+
+
 # ---------------------------------------------------------------------------
 # Weaknesses
 
@@ -473,6 +715,15 @@ def test_probe_failures_rank_first_and_missing_tolerances_are_flagged(tmp_path):
     assert [s["event"] for s in sel["selected"]] == ["grammar.substantial_crossover", "events.interaction_op"]
     with pytest.raises(opt.OptimizerInputError, match="exactly the keys"):
         opt.validate_probes({**probes, "cohorts": []})
+    # Results from different simulators are separate signals, never one pooled mean.
+    mixed = copy.deepcopy(probes)
+    mixed["results"][1]["simulator"] = "other_fixture"
+    b = make_bundle(tmp_path, entries=[feedback_entry("interaction", lo=0.05)], probes=mixed, policy=policy,
+                    name="two_simulators")
+    sel = opt.select_signals(b, {"events.interaction_op": 0.2, "grammar.substantial_crossover": 0.1}, lambda g: True)
+    probe_signals = [s for s in sel["signals"] if s["kind"] == "probe"]
+    assert sorted(s["simulator"] for s in probe_signals) == ["fixture", "other_fixture"]
+    assert all(s["seeds"] == 1 for s in probe_signals)
 
 
 # ---------------------------------------------------------------------------
@@ -501,6 +752,31 @@ def test_coverage_round_moves_a_missed_target_toward_its_band(tmp_path):
     assert opt.decision_bytes(again["decision"]) == opt.decision_bytes(d)
 
 
+class MixtureProfiler(FakeProfiler):
+    """A fake profiler whose profiles carry the mixture layer unless it is skipped."""
+
+    def profile(self, stage, label, raw, settings, skip):
+        out = super().profile(stage, label, raw, settings, skip)
+        if "mixture" not in skip:
+            out["mixture"] = {"p": {"p_le_5": pr.share(100, 1000), "p_le_10": pr.share(200, 1000)}}
+        self.skips = getattr(self, "skips", []) + [(stage, tuple(skip))]
+        return out
+
+
+def test_coverage_screening_ranks_on_the_goals_a_screening_profile_has(tmp_path):
+    policy = unit_policy()
+    policy["targets"]["mixture.p_le_5"] = {"band": [0.3, 0.5], "tolerance": 0.05}  # missed, no parameter group
+    b = make_bundle(tmp_path, policy=policy)
+    prof = MixtureProfiler()
+    d = opt.run_pipeline(b, prof)["decision"]
+    assert d["mode"] == "coverage" and d["outcome"] == "adopt_candidate"
+    assert d["search"]["screen_skip"] == list(opt.SCREEN_SKIP)
+    assert d["search"]["unscreened_goals"] == ["mixture.p_le_5"]
+    assert all(skip == opt.SCREEN_SKIP for stage, skip in prof.skips if stage == "screening")
+    assert fake_measures(opt.run_pipeline(opt.load_bundle(b.root), MixtureProfiler())["library"]["grammar"])[
+        "ge4_inputs"] > fake_measures(b.previous["grammar"])["ge4_inputs"]
+
+
 def test_supported_weakness_is_adopted_with_newcombe_support(tmp_path):
     b = make_bundle(tmp_path, entries=[feedback_entry("interaction", lo=0.02)])
     result, _ = run_fake(b)
@@ -511,7 +787,11 @@ def test_supported_weakness_is_adopted_with_newcombe_support(tmp_path):
     assert goal["goal"] == pytest.approx(goal["baseline"] + 0.05)
     for c in d["confirmation"]:
         row = c["finalists"][d["winner"]["label"]]
-        assert row["events"]["events.interaction_op"]["supported"] and row["gain"] >= 0.5
+        assert row["qualifies"] and row["gain"] > 0 and row["events"]["events.interaction_op"]["diff"] > 0
+    pooled = d["confirmation_pooled"][d["winner"]["label"]]
+    assert pooled["qualifies"] and pooled["events"]["events.interaction_op"]["supported"]
+    assert pooled["mean_gain"] >= d["required_gain"] == pooled["required_gain"]
+    assert d["required_gain"] <= POLICY["optimizer"]["objective"]["min_gain"]
     assert {c["path"] for c in d["winner"]["changes"]} <= {p["path"] for p in d["parameter_space"]["parameters"]}
 
 
@@ -590,6 +870,15 @@ def test_feedback_export_holds_only_allowlisted_test_fields():
         assert entry["too_small"] is True and entry["independent_programs"] == 3
     text = json.dumps(data)
     assert "r01/t/abc" not in text and "program_clusters" not in text and "tier" not in text
+    # Only round N's test summary: never a validation or reserve summary, or another round's.
+    labelled = reports.feedback_json(1, {**summary, "label": "prior_round_01_test"}, methods)
+    assert labelled["entries"] == data["entries"]
+    for label, extra, match in (("prior_round_01_val", {}, "test summary only"),
+                                ("prior_reserve_round_01", {}, "test summary only"),
+                                ("prior_round_02_test", {}, "not round 1"),
+                                ("prior_round_01_test", {"round": 2}, "not round 1")):
+        with pytest.raises(reports.FeedbackError, match=match):
+            reports.feedback_json(1, {**summary, "label": label, **extra}, methods)
 
 
 @pytest.mark.parametrize("mutate,match", [
@@ -889,6 +1178,59 @@ def test_verify_catches_tampering_substitution_missing_profiles_and_stale_inputs
     capsys.readouterr()
 
 
+def test_verify_checks_each_profile_round_and_rich_cache(e2e, capsys):
+    env, _info, _ = e2e
+    folder = cli.candidates_dir(env, 2)
+    victim = folder / "confirmation_1" / "control.json"
+    saved = victim.read_bytes()
+    assert (json.loads(saved).get("stream_c") or {}).get("cache", {}).get("source") == "multimodal_preset"
+    mutations = [(lambda d: d.update(round=3), "round"),
+                 (lambda d: d["stream_c"]["cache"].update(manifest_sha256="0" * 64), "stream_c_cache")]
+    for mutate, problem in mutations:
+        try:
+            data = json.loads(saved)
+            mutate(data)
+            victim.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n")
+            assert _run(env, "--verify") == 2
+            out = capsys.readouterr().out
+            line = next(x for x in out.splitlines() if "confirmation_1/control does not match its inputs" in x)
+            assert problem in line.split("(", 1)[1].rstrip(")").split(","), line
+        finally:
+            victim.write_bytes(saved)
+    assert _run(env, "--verify") == 0
+    capsys.readouterr()
+
+
+def test_verify_reports_a_malformed_saved_decision_or_library(e2e, capsys, tmp_path):
+    env, _info, _ = e2e
+    folder = cli.candidates_dir(env, 2)
+    inputs = folder / "inputs"
+    decision = folder / "decision.json"
+    saved = decision.read_bytes()
+    try:
+        decision.write_text("{not json")
+        problems = opt.verify(inputs, folder)
+        assert problems and all(isinstance(p, str) for p in problems)
+    finally:
+        decision.write_bytes(saved)
+    for rel, phrase in (("finalists.json", "finalists.json is missing, unreadable"),
+                        ("confirmation_1/lock.json", "confirmation_1/lock.json is missing, unreadable")):
+        target = folder / rel
+        if not target.is_file():
+            continue  # a run that locked no finalists
+        raw, stat_before = target.read_bytes(), target.stat()
+        try:
+            target.write_text("{not json")
+            assert any(phrase in p for p in opt.verify(inputs, folder))
+        finally:
+            target.write_bytes(raw)
+            os.utime(target, ns=(stat_before.st_atime_ns, stat_before.st_mtime_ns))
+    bad = tmp_path / "round_02.json"
+    bad.write_text("[1, 2]")
+    assert "the committed library is malformed" in opt.verify(inputs, folder, library=bad)
+    assert opt.verify(inputs, folder) == []
+
+
 def test_export_refuses_missing_or_stale_state(e2e, tmp_path):
     env, _info, _ = e2e
     fb = cli.feedback_json_path(env, 1)
@@ -949,8 +1291,11 @@ def test_freeze_needs_the_verified_decision_or_an_override(e2e, capsys):
             assert entry["optimizer_sha256"] == hashlib.sha256((folder / "decision.json").read_bytes()).hexdigest()
             frozen = state.last_event(env, "library_frozen", 1)
             assert "optimizer" not in frozen  # earlier rounds unchanged
-            # Round 2 is frozen: optimize refuses to run again.
+            # Round 2 is frozen: optimize refuses to run again, and the frozen run still verifies.
             assert _run(env) == 2
             assert "already frozen" in capsys.readouterr().err
+            assert _run(env, "--verify") == 0
+            assert "optimize verify ok problems=0" in capsys.readouterr().out
+            assert cli.optimizer_verification(env, 2, lib2) == []
         finally:
             capsys.readouterr()

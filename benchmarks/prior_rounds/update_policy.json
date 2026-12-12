@@ -284,7 +284,7 @@
       "min_gain": 0.5,
       "practical_tie": 0.25,
       "max_standing_increase": 0.5,
-      "note": "standing: the summed distance outside the target bands scaled by tolerance (sum_scaled_distance); events: each selected event's shortfall from its common goal (round N-1's value plus the largest step, capped at saturation) over its tolerance, floored at zero; a target that is also a selected event counts once; the winner must beat the replay control by min_gain on every confirmation set (feedback mode also needs a Newcombe-supported improvement of every selected event and a standing increase of at most max_standing_increase); within practical_tie the smaller change, then the content hash, wins"
+      "note": "standing: the summed distance outside the target bands scaled by tolerance (sum_scaled_distance); events: each selected event's shortfall from its common goal (round N-1's value plus the largest step, capped at saturation) over its tolerance, floored at zero; a target that is also a selected event counts once; the winner's mean gain over the confirmation sets must reach the required gain, the smaller of min_gain and the gain of reaching the smallest step's goal on one searched goal measure (so a step that fully reaches its goal, or brings a target fully into its band, can qualify), with a positive gain on every set (feedback mode also needs a pooled Newcombe-supported improvement of every selected event and a standing increase of at most max_standing_increase on every set); within practical_tie the smaller change, then the better score, then the content hash, wins"
     },
     "event_specs": {
       "grammar.substantial_crossover": {
@@ -446,16 +446,15 @@
       "effect_regime": [
         {
           "path": "base.effect_regime.crossover",
-          "kind": "probability"
+          "kind": "probability",
+          "hold_fixed": [
+            "null"
+          ]
         }
       ],
       "effect_roles": [
         {
-          "path": "base.roles.modifier.b",
-          "kind": "beta"
-        },
-        {
-          "path": "base.roles.dual.b",
+          "path": "regimes.simple.roles.modifier.b",
           "kind": "beta"
         },
         {
@@ -465,11 +464,31 @@
         {
           "path": "regimes.complex.roles.modifier.b",
           "kind": "beta"
+        },
+        {
+          "path": "regimes.simple.roles.dual.b",
+          "kind": "beta"
+        },
+        {
+          "path": "regimes.medium.roles.dual.b",
+          "kind": "beta"
+        },
+        {
+          "path": "regimes.complex.roles.dual.b",
+          "kind": "beta"
         }
       ],
       "interaction_ops": [
         {
           "path": "base.expressions.op_alpha.mul",
+          "kind": "weight"
+        },
+        {
+          "path": "regimes.medium.expressions.op_alpha.mul",
+          "kind": "weight"
+        },
+        {
+          "path": "regimes.complex.expressions.op_alpha.mul",
           "kind": "weight"
         },
         {
@@ -523,7 +542,7 @@
       ],
       "confounder_roles": [
         {
-          "path": "base.roles.confounder.b",
+          "path": "regimes.simple.roles.confounder.b",
           "kind": "beta"
         },
         {
@@ -653,7 +672,7 @@
     "bounds": {
       "min_factor": 0.5,
       "max_factor": 2.0,
-      "note": "every parameter's value relative to round N-1's grammar; probability vectors are renormalized, fixed zeros stay zero, and paths absent from the grammar are skipped and listed"
+      "note": "every parameter's value relative to round N-1's grammar (each factor applies to its own path's round N-1 value); probability vectors are renormalized once over the entries a parameter does not hold fixed (hold_fixed), fixed zeros stay zero, and paths absent from the grammar or overridden in every regime are skipped and listed"
     },
     "search": {
       "factors": [
@@ -665,14 +684,14 @@
       "joint_top": 3,
       "screen": {
         "grammar_draws": 1500,
-        "effective_draws": 150
+        "effective_draws": 500
       },
-      "note": "single-parameter proposals at each factor, then pairwise and all-of joint proposals of the joint_top best singles, then one refinement of the best proposal (factors squared and square-rooted, within bounds); deduplicated by content; screened on reduced profiles (grammar and effective layers at the screen draws, exploration seeds); the shortlist gets full exploration profiles"
+      "note": "single-parameter proposals at each factor, then pairwise and all-of joint proposals of the joint_top best singles, then one refinement of the best proposal (factors squared and square-rooted, within bounds); deduplicated by what the library samples (a change every regime overrides is no proposal); screened on reduced profiles (grammar and effective layers at the screen draws, exploration seeds, plus any layer a searched goal needs); the shortlist gets full exploration profiles; reciprocal factors are the same change size"
     },
     "confirmation": {
       "seed_sets": "all",
-      "event_rule": "newcombe_lower_bound_positive",
-      "note": "the locked finalists, the control, and round N-1's library are profiled on every confirmation seed set in separate immutable directories; seeds are never rerolled"
+      "event_rule": "pooled_newcombe_lower_bound_positive",
+      "note": "the locked finalists, the control, and round N-1's library are profiled on every confirmation seed set in separate immutable directories; seeds are never rerolled; a winner passes every guardrail, functional check, and a positive objective gain (and, in feedback mode, each selected event moving in its direction) on every set, a mean gain over the sets of at least the required gain, and, in feedback mode, a Newcombe interval on the sets' pooled draws excluding zero for every selected event"
     },
     "probes": {
       "schema": "oci_prior_probe_results_v1",

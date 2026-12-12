@@ -322,10 +322,13 @@ Each library is loaded as training loads it (its declared plugins only) and meas
   `--rich-cache-dir` measures another cache), with context sizes log-uniform over the preset's
   `rich_min_context` to `rich_max_context` (capped by `--stream-c-max-patients`) plus
   `rich_query_size`, patients from one cohort, one cancer, or the whole split at the preset's
-  `rich_within_cohort_prob`, and the library's sampler and `stream_c` record programs at its
+  `rich_within_cohort_prob`, notes thinned at its `rich_note_presence_prob` (a thinned episode
+  reads fewer columns), and the library's sampler and `stream_c` record programs at its
   `record_program_prob`. It reports bound and skipped episodes, binding attempts and failures by
-  kind, the share of episodes on the record-program path beside `record_program_prob`, bound
-  programs by kind (record or bound tabular) and source (record, grammar, or named), scope,
+  kind, the share of episodes on the record-program path beside `record_program_prob` and the
+  share of those that fell back to a bound tabular program because no record program could read
+  the episode's columns, thinned episodes, bound programs by kind (record or bound tabular) and
+  source (record, grammar, or named), scope,
   columns read, distinct programs and collisions, and realized behavior; the training share is the
   preset's `rich_prob` times the bound share (skipped episodes train nothing). Effective inputs
   (as above, the inputs being the bound program's `requires` columns, heavy-tailed ones on the
@@ -438,7 +441,12 @@ never imports the ledger, sealed-root, held-out, or sealed-evaluation modules (i
 error if one was loaded), never calls an LLM, and never writes the canonical library, commits,
 freezes, or trains. Every choice comes from the policy's `optimizer` block (schema
 `oci_prior_optimizer_v1`, provisional), which the profiler and `library optimize` validate when they load it: unknown
-keys, metrics, groups, or parameter kinds and invalid bounds are errors.
+keys, metrics, groups, or parameter kinds, invalid bounds, `hold_fixed` on anything but a
+probability-vector entry (or naming the entry itself, or differing between listings of one path),
+a `functional` counterpart without a `functional_direction` (or the reverse), a
+`confirmation.event_rule` other than `pooled_newcombe_lower_bound_positive`, seed sets that share
+a seed, mixture seed, or realized seed, and probe tolerances whose minimum exceeds their maximum
+are errors.
 
 1. **Replay.** The control library is round N−1's library with its grammar and legacy weights
    unchanged and the named group's top-level probability at `replay.total_mass` (below 1). Within
@@ -451,10 +459,16 @@ keys, metrics, groups, or parameter kinds and invalid bounds are errors.
    `stream_c.record_programs` under the same split, with `stream_c.record_program_prob` set to
    `replay.record_program_prob` (at most `record_specs.record_program_prob_max`); one that reads a
    column the rich cache does not document, or any record spec when Stream C is inactive, is
-   `deferred_stream_c` with the columns named. Duplicates by canonical hash and specs whose
-   plugins are undeclared, mismatched, or disallowed are `excluded_with_reason`. Every folded spec
-   gets a disposition. If the control alone fails a guardrail or the top-level mass cap against
-   round N−1's library, the run stops with `review_required`.
+   `deferred_stream_c` with the columns named. Round N−1's carried record programs are checked
+   against the documented columns the same way (`record.carried` in the decision), and while
+   Stream C is inactive round N−1's `stream_c` section is carried unchanged. Duplicates by
+   canonical hash, non-primary-cell specs, and specs whose plugins are undeclared, mismatched,
+   colliding, or disallowed are `excluded_with_reason`. Round N−1's plugins load first; a folded
+   spec's plugin is registered only while that spec is checked and released unless the spec is
+   accepted, so a spec may use only its own plugin's operators and round N−1's, and the run releases
+   every operator it registered. Every folded spec gets a disposition. If the control alone fails
+   a guardrail or the top-level mass cap against round N−1's library, the run stops with
+   `review_required`.
 2. **Weaknesses.** From the feedback's tag groups only, sources and models kept apart (a tag group
    and a context-size group describe the same studies). Probe failures beyond
    `optimizer.probes.tolerances` come first; then `forest_rmse` differences (current model minus
@@ -462,7 +476,8 @@ keys, metrics, groups, or parameter kinds and invalid bounds are errors.
    a positive program-level lower bound, ranked by that bound. The `tag_events` map and
    `optimizer.event_specs` turn a tag into an event with a source, direction, saturation,
    tolerance, and parameter groups; signals are deduplicated by event and at most
-   `weaknesses.max_distinct` are selected. `G1`/`G2` regressions, unmapped tags, events the
+   `weaknesses.max_distinct` are selected; probe results from different simulators are separate
+   signals. `G1`/`G2` regressions, unmapped tags, events the
    profiler does not measure, events already at saturation, weaknesses confined to rendered
    records, and missing probes or tolerances are flagged. Every signal gets a written reason. With
    no selected weakness the round is a coverage round: each standing target round N−1 misses moves
@@ -472,14 +487,21 @@ keys, metrics, groups, or parameter kinds and invalid bounds are errors.
    round N−1's value plus the largest step (capped the same way).
 4. **Search.** Only the parameters listed in the selected events' or targets' `parameter_groups`
    change (weights, Beta parameters, probabilities, and regime weights), by the factors in
-   `optimizer.search.factors` within `optimizer.bounds` relative to round N−1's grammar; probability
-   vectors are renormalized, fixed zeros stay zero, and paths absent from the grammar are listed.
-   Depth, the operator vocabulary, padding, legacy weights, the top-level mixture, and the small-P
-   settings stay fixed. Proposals come in a fixed order (every single-parameter change, pairwise and
-   all-of joint changes of the `joint_top` best singles, one refinement), deduplicated by content,
-   at most `max_proposals_per_step` per step; each is screened on reduced profiles (grammar and
-   effective-input layers at the screen draws on the exploration seeds), the `shortlist` best get
-   full exploration profiles, and one finalist per step is chosen by closeness to its step goals.
+   `optimizer.search.factors` within `optimizer.bounds`, each applied to round N−1's value of its
+   own path (a base change and an inheriting regime's change never compound). The changed entries
+   of one probability vector are renormalized together once, over the entries outside the
+   parameter spec's `hold_fixed` (the effect-regime crossover share holds the null share), fixed
+   zeros stay zero, and paths absent from the grammar, or `base.*` paths every regime overrides
+   ("shadowed in every regime": a grammar samples only through its regimes), are listed and never
+   searched. Depth, the operator vocabulary, padding, legacy weights, the top-level mixture, and
+   the small-P settings stay fixed. Proposals come in a fixed order (every single-parameter change,
+   pairwise and all-of joint changes of the `joint_top` best singles, one refinement),
+   deduplicated by what the library samples (every regime resolved; a proposal that samples like
+   the control or an earlier proposal is skipped), at most `max_proposals_per_step` per step; each
+   is screened on reduced profiles (grammar and effective-input layers at the screen draws on the
+   exploration seeds, plus any layer a searched goal needs; goals a screening profile lacks are
+   listed as `unscreened_goals`), the `shortlist` best get full exploration profiles, and one
+   finalist per step is chosen by closeness to its step goals.
    Reduced profiles never qualify a candidate. The finalists are written to `finalists.json` and
    each `confirmation_K/lock.json` before any confirmation profile is computed.
 5. **Decision.** One objective (`common_goal_v1`, `profile.objective_score`, also reported under
@@ -490,12 +512,17 @@ keys, metrics, groups, or parameter kinds and invalid bounds are errors.
    finalists, and round N−1's library are profiled with the full layers on every confirmation seed
    set, in separate immutable directories. A finalist qualifies when, on every set, it passes every
    guardrail (the top-level mass cap among them) and functional check against round N−1's library
-   and beats the control by `objective.min_gain`; in feedback mode it also needs a Newcombe
-   interval excluding zero in the event's direction for every selected event (measured against the
-   control, on the event's own denominator), each event's functional counterpart moving with it,
-   and a standing increase of at most `max_standing_increase`. Among qualifying finalists the
-   lowest mean confirmation score wins; within `practical_tie` of it, the smaller change, then the
-   content hash. With none, the control is kept (`keep_control`; an event no finalist supported is
+   and has a positive objective gain over the control (in feedback mode also every selected event
+   moving in its direction, each event's functional counterpart moving as its spec's
+   `functional_direction` says, and a standing increase of at most `max_standing_increase`); its
+   mean gain over the sets reaches the required gain (`required_gain` in the decision: the smaller
+   of `objective.min_gain` and the gain of fully reaching the smallest step's goal on one searched
+   goal measure, so a candidate that fully reaches a step goal can qualify); and, in feedback mode,
+   each selected event's improvement over the control has a Newcombe interval excluding zero on the
+   confirmation draws pooled over the sets (`confirmation.event_rule`; on the event's own
+   denominator; `confirmation_pooled` in the decision). Among qualifying finalists the lowest mean
+   confirmation score wins; within `practical_tie` of it, the smaller change (sizes compared at 9
+   decimals, so reciprocal factors tie), then the better score, then the content hash. With none, the control is kept (`keep_control`; an event no finalist supported is
    listed as inconclusive). A control that fails a check on a confirmation set stops the run with
    `review_required`. Seeds are never rerolled and the search space never changes after
    confirmation.
@@ -577,20 +604,23 @@ operating system rather than by hooks or instructions:
   round's `library optimize` `decision.json` and proposal copied in) under Claude Code's OS sandbox (bubblewrap). Its shell commands cannot read the challenger
   and reserve rooms, the workspace's `.barrier/` state, the sealed root, the main checkout's
   test and reserve inputs (and every directory under a `SEALED` marker), its visible val splits'
-  per-spec results (`artifacts/prior_rounds/*/val/`), its feedback directory, other sessions'
+  per-spec results (`artifacts/prior_rounds/*/val/`), its feedback directory, the main checkout's
+  `library optimize` runs (`artifacts/prior_rounds/library_candidates/`), other sessions'
   task outputs, or Claude Code's transcripts and history; its file tools reach only the clone
   and may not edit `.claude/`, `oci/rounds/`, the agent instructions, `program.json`,
   `update_policy.json`, or the ledgers, which are also read-only in the clone and denied to the
   shell's writes by exact path (sandbox `denyWrite`). The main checkout's Stage-3 Stream C
-  caches (`artifacts/rich_records_cache_*` with a `manifest.json`) are linked into the clone's
-  `artifacts/` so `library profile` can measure Stream C; the links are denied to its writes and
-  file tools and never enter the patch. After the session the
+  caches (`artifacts/rich_records_cache_*` with a `manifest.json`; a cache that is itself a link
+  counts when its target lies outside every sealed root, the barrier workspace, and the clone)
+  are linked into the clone's `artifacts/` so `library profile` can measure Stream C; the links
+  and their resolved targets are denied to its writes and file tools, and never enter the patch. After the session the
   launcher writes the clone's changes as a patch (`.barrier/designer_round_NN.patch`), and
   `barrier apply --round N` applies it to the main checkout's working tree for the commit gate.
 - `barrier selftest` runs one cheap Haiku session per role against sentinel files: reads,
   listings, writes, and `./run` calls that must be refused, and ones that must work (for the
-  designer, among others, reading a sentinel `val/results.json` and a shell `chmod` and write of
-  the clone's `update_policy.json`). It decides each probe from the sessions' recorded tool calls
+  designer, among others, reading a sentinel `val/results.json` and one under
+  `library_candidates/`, a shell `chmod` and write of the clone's `update_policy.json`, and, when a
+  Stream C cache is linked, reading it and writing into it by shell and by file tool). It decides each probe from the sessions' recorded tool calls
   and results and from the probed files as they are after the sessions (before the rooms are
   removed), never from an agent's report, fails if any forbidden sentinel's text reached a
   session, and records the outcome in the workspace. `barrier run` refuses unless a passing self-test from the last 24 hours matches the
