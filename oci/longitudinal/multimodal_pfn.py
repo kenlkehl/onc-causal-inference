@@ -153,6 +153,7 @@ from .model import (
 from .note_numbers import (
     NoteNumericStreamData,
     NumberMentionBatch,
+    check_chunk_retention,
     encode_cohort_notes_and_numbers,
     extract_dedup_tfidf_features,
     fit_and_project_num_km,
@@ -216,6 +217,17 @@ class ExplicitFeatureConfig:
     many tokens (special tokens included), encoded without truncation, with numbers parsed
     per chunk (``note_chunks``; it needs ``use_balanced_sentences``). The default ``0`` keeps
     the clause units and the ``sent_max_length`` cut of the archived presets and checkpoints.
+
+    ``note_type_vocab = "contract_2026-12-11"`` (``note_types``) replaces the 16 note-timeline
+    columns by the rich timeline (8 generic columns plus a log-count and a share for each of
+    the 15 canonical note types, read from each note's ``event_type`` or title) and puts each
+    note's type in the note stream; it needs ``note_timeline_day_from_index``.
+    ``note_chunk_stream`` puts every selected unit's embedding in the note stream for learned
+    pooling within each note (``MultimodalPFNConfig.note_chunk_pooling``); it needs
+    ``note_chunk_tokens > 0``. ``min_chunk_retention > 0`` makes feature assembly fail closed
+    unless at least 90% of the cohort's patients keep that share of their units under the
+    ``max_sentences`` cap (``note_numbers.check_chunk_retention``). The defaults keep every
+    earlier preset and checkpoint unchanged.
     """
 
     include_nadir_peak: bool = False
@@ -236,13 +248,28 @@ class ExplicitFeatureConfig:
     always_include_note_meta: bool = False
     note_timeline_day_from_index: bool = False
     note_chunk_tokens: int = 0
+    note_type_vocab: str = ""
+    note_chunk_stream: bool = False
+    min_chunk_retention: float = 0.0
 
     def __post_init__(self):
+        from .note_types import NOTE_TYPE_VOCABS
+
         n = int(self.note_chunk_tokens)
         if n < 0 or n > int(self.sent_max_length):
             raise ValueError(f"note_chunk_tokens must be in [0, sent_max_length={self.sent_max_length}]")
         if n and not self.use_balanced_sentences:
             raise ValueError("note_chunk_tokens needs use_balanced_sentences=True")
+        if self.note_type_vocab not in NOTE_TYPE_VOCABS:
+            raise ValueError(f"note_type_vocab must be one of {NOTE_TYPE_VOCABS}")
+        if self.note_type_vocab and not self.note_timeline_day_from_index:
+            raise ValueError("note_type_vocab needs note_timeline_day_from_index=True")
+        if self.note_chunk_stream and n <= 0:
+            raise ValueError("note_chunk_stream needs note_chunk_tokens > 0")
+        if not 0.0 <= float(self.min_chunk_retention) <= 1.0:
+            raise ValueError("min_chunk_retention must be in [0, 1]")
+        if self.min_chunk_retention > 0.0 and n <= 0:
+            raise ValueError("min_chunk_retention needs note_chunk_tokens > 0")
 
 
 EXPLICIT_FEATURE_PRESETS: dict[str, ExplicitFeatureConfig] = {
@@ -357,6 +384,31 @@ EXPLICIT_FEATURE_PRESETS: dict[str, ExplicitFeatureConfig] = {
         always_include_note_meta=True,
         note_timeline_day_from_index=True,
         note_chunk_tokens=64,
+    ),
+    # multimodal_presence_chunks64_2026-12-10 on long rich records: every 64-token chunk of
+    # every note (cap 2,048 units per patient, fail closed below 95% retention for 90% of a
+    # cohort's patients), the chunks in the note stream for learned pooling within each note,
+    # and the 15-type note vocabulary of the record realism contract.
+    "multimodal_presence_chunks64_rich_2026-12-11": ExplicitFeatureConfig(
+        include_nadir_peak=False,
+        icd_svd_dim=0,
+        sent_km_k=256,
+        include_latest_sent_km=False,
+        lex_svd_dim=0,
+        lex_tfidf_dim=192,
+        lex_tfidf_max_corr=0.60,
+        lex_tfidf_cand_vocab=1500,
+        num_km_k=128,
+        num_km_tau=0.70,
+        use_balanced_sentences=True,
+        max_sentences=2048,
+        include_presence_features=True,
+        always_include_note_meta=True,
+        note_timeline_day_from_index=True,
+        note_chunk_tokens=64,
+        note_type_vocab="contract_2026-12-11",
+        note_chunk_stream=True,
+        min_chunk_retention=0.95,
     ),
     "explicit_temp128": ExplicitFeatureConfig(
         include_nadir_peak=True,
@@ -563,6 +615,7 @@ class PrecomputedCohortFeatures:
     x_note_meta: torch.Tensor | None = None  # optional (N, 16) or (N, 26) timeline(+cadence) meta
     note_ngrams: list[Counter[str]] | None = None  # optional per-patient 1-2gram counts for clinical TF-IDF
     x_presence: torch.Tensor | None = None  # optional (N, 64) within-modality + cross-modal presence
+    unit_counts: torch.Tensor | None = None  # optional (N, 2) int64 (kept, total) note units per patient
 
 
 @torch.no_grad()
@@ -589,8 +642,16 @@ def precompute_cohort_raw_features(
     sent_batch_size: int = 256,
     sent_max_length: int = 96,
     note_chunk_tokens: int = 0,
+    note_type_vocab: str = "",
+    note_chunk_stream: bool = False,
+    need_unit_counts: bool = False,
 ) -> PrecomputedCohortFeatures:
-    """Precompute row-independent raw patient representations on ``device``."""
+    """Precompute row-independent raw patient representations on ``device``.
+
+    ``note_type_vocab`` selects the rich note timeline and puts note types in the note
+    stream, ``note_chunk_stream`` the unit embeddings, and ``need_unit_counts`` records each
+    patient's ``(kept, total)`` units (see :class:`ExplicitFeatureConfig`).
+    """
     dev = torch.device(device)
     x_struct = torch.from_numpy(
         np.asarray([patient_summary_vector(r) for r in rows], dtype=np.float32)
@@ -632,6 +693,14 @@ def precompute_cohort_raw_features(
     sb_all = sb_latest = None
     nb = None
     note_stream = None
+    unit_counts_list: list[tuple[int, int]] | None = [] if need_unit_counts else None
+    extra_encode = {}
+    if note_chunk_stream or note_type_vocab or need_unit_counts:
+        extra_encode = {
+            "need_chunk_stream": bool(note_chunk_stream),
+            "need_note_types": bool(note_type_vocab),
+            "unit_counts_out": unit_counts_list,
+        }
     if need_num or need_note_stream or balanced_sentences or note_chunk_tokens > 0:
         if backbone is None or tokenizer is None:
             raise ValueError(
@@ -651,6 +720,7 @@ def precompute_cohort_raw_features(
             batch_size=sent_batch_size,
             max_length=sent_max_length,
             note_chunk_tokens=note_chunk_tokens,
+            **extra_encode,
         )
     elif need_sent:
         if backbone is None or tokenizer is None:
@@ -666,7 +736,27 @@ def precompute_cohort_raw_features(
         )
 
     x_note_meta = None
-    if need_note_meta:
+    if need_note_meta and note_type_vocab:
+        from .note_types import (
+            extract_rich_note_timeline,
+            extract_rich_note_timeline_and_cadence,
+        )
+
+        if need_note_cadence:
+            if nb is not None and len(nb.patient_ids) > 0:
+                m_counts = (
+                    torch.bincount(nb.patient_ids.to("cpu", dtype=torch.long), minlength=len(rows)).tolist()
+                )
+            else:
+                m_counts = [0] * len(rows)
+            meta_rows = [
+                extract_rich_note_timeline_and_cadence(r.get("notes") or (), numeric_mention_count=m_counts[i])
+                for i, r in enumerate(rows)
+            ]
+        else:
+            meta_rows = [extract_rich_note_timeline(r.get("notes") or ()) for r in rows]
+        x_note_meta = torch.from_numpy(np.asarray(meta_rows, dtype=np.float32)).to(dev)
+    elif need_note_meta:
         from .mmai_v23 import (
             extract_note_timeline_and_cadence_features,
             extract_note_timeline_features,
@@ -718,6 +808,11 @@ def precompute_cohort_raw_features(
         x_note_meta=x_note_meta,
         note_ngrams=note_ngrams,
         x_presence=x_presence,
+        unit_counts=(
+            torch.tensor(unit_counts_list, dtype=torch.long).reshape(-1, 2)
+            if unit_counts_list is not None and len(unit_counts_list) == len(rows)
+            else None
+        ),
     )
 
 
@@ -732,7 +827,18 @@ def assemble_explicit_features_from_precomputed(
     *,
     include_struct: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, list[str]]:
-    """Assemble strictly context-fitted explicit multimodal features ``(X_ctx, X_q, names)``."""
+    """Assemble strictly context-fitted explicit multimodal features ``(X_ctx, X_q, names)``.
+
+    With ``cfg.min_chunk_retention > 0`` it fails closed (``ValueError``) unless the context
+    and query patients' unit retention passes :func:`note_numbers.check_chunk_retention`.
+    """
+    if cfg.min_chunk_retention > 0.0:
+        if pre.unit_counts is None:
+            raise ValueError(
+                "min_chunk_retention > 0 needs per-patient unit counts (precompute with need_unit_counts=True)"
+            )
+        counts = torch.cat([pre.unit_counts[ctx_start:ctx_end], pre.unit_counts[q_start:q_end]], dim=0)
+        check_chunk_retention(counts, cfg.min_chunk_retention)
     ctx_parts: list[torch.Tensor] = []
     q_parts: list[torch.Tensor] = []
     names: list[str] = []
@@ -773,10 +879,12 @@ def assemble_explicit_features_from_precomputed(
             raise ValueError("PrecomputedCohortFeatures missing sb_all")
         ctx_sb = slice_sentence_batch(pre.sb_all, ctx_start, ctx_end)
         q_sb = slice_sentence_batch(pre.sb_all, q_start, q_end)
-        centroids, _, _ = _fit_sentence_concepts(ctx_sb, cfg.sent_km_k)
+        # The rich preset's long records score sentences in blocks (same values, bounded memory).
+        block = MAXSIM_BLOCK if cfg.note_chunk_stream else 0
+        centroids, _, _ = _fit_sentence_concepts(ctx_sb, cfg.sent_km_k, maxsim_block=block)
         if centroids is not None and len(centroids) > 0:
-            s_c = _project_sentence_maxsim(ctx_sb, centroids)
-            s_q = _project_sentence_maxsim(q_sb, centroids)
+            s_c = _project_sentence_maxsim(ctx_sb, centroids, block=block)
+            s_q = _project_sentence_maxsim(q_sb, centroids, block=block)
             ctx_parts.append(s_c)
             q_parts.append(s_q)
             names.extend(f"sent_all_km_{i}" for i in range(s_c.shape[1]))
@@ -796,7 +904,10 @@ def assemble_explicit_features_from_precomputed(
             raise ValueError("PrecomputedCohortFeatures missing nb (NumberMentionBatch)")
         ctx_nb = slice_number_mention_batch(pre.nb, ctx_start, ctx_end)
         q_nb = slice_number_mention_batch(pre.nb, q_start, q_end)
-        n_c, n_q = fit_and_project_num_km(ctx_nb, q_nb, cfg.num_km_k, tau=cfg.num_km_tau)
+        n_c, n_q = fit_and_project_num_km(
+            ctx_nb, q_nb, cfg.num_km_k, tau=cfg.num_km_tau,
+            **({"gather_chunks": True} if cfg.note_chunk_stream else {}),
+        )
         ctx_parts.append(n_c)
         q_parts.append(n_q)
         names.extend(f"num_km_{i}" for i in range(n_c.shape[1]))
@@ -845,6 +956,23 @@ def assemble_explicit_features_from_precomputed(
     return X_ctx, X_q, names
 
 
+#: Sentence occurrences scored at a time by the rich preset's SentKM MaxSim (about 128 MB at K=256).
+MAXSIM_BLOCK = 131072
+
+
+def feature_cfg_encode_kwargs(cfg: ExplicitFeatureConfig) -> dict:
+    """The :func:`precompute_cohort_raw_features` arguments a config's rich fields add (empty for
+    every config without them, so earlier presets call it exactly as before)."""
+    out: dict = {}
+    if cfg.note_type_vocab:
+        out["note_type_vocab"] = cfg.note_type_vocab
+    if cfg.note_chunk_stream:
+        out["note_chunk_stream"] = True
+    if cfg.min_chunk_retention > 0.0:
+        out["need_unit_counts"] = True
+    return out
+
+
 @torch.no_grad()
 def extract_explicit_features_and_stream(
     context_rows: list[dict],
@@ -883,6 +1011,7 @@ def extract_explicit_features_and_stream(
         sent_batch_size=cfg.sent_batch_size,
         sent_max_length=cfg.sent_max_length,
         note_chunk_tokens=cfg.note_chunk_tokens,
+        **feature_cfg_encode_kwargs(cfg),
     )
     X_ctx, X_q, names = assemble_explicit_features_from_precomputed(
         pre, 0, n_ctx, n_ctx, n_tot, cfg, include_struct=include_struct
@@ -918,7 +1047,15 @@ def extract_explicit_features(
 # ==============================================================================
 @dataclass(frozen=True)
 class MultimodalPFNConfig:
-    """Configuration for the ``MultimodalTabularPFN`` hybrid multimodal model."""
+    """Configuration for the ``MultimodalTabularPFN`` hybrid multimodal model.
+
+    ``note_chunk_pooling`` pools each note's unit embeddings (the note stream's chunk stream)
+    with a learned attention score, zero-initialized so the first step equals the mean
+    pooling of the cached note embeddings; notes without units keep their cached embedding.
+    ``note_type_embedding`` adds a zero-initialized embedding of each note's canonical type
+    (``note_types``) to its token. Both need ``enable_note_numeric_stream``; their defaults
+    keep every earlier checkpoint unchanged.
+    """
 
     learned_temporal_dim: int = 24
     event_width: int = 128
@@ -936,10 +1073,14 @@ class MultimodalPFNConfig:
     cross_modal_clock_dim: int = 3
     freeze_tabular_head: bool = False
     freeze_cate_gates: bool = False
+    note_chunk_pooling: bool = False
+    note_type_embedding: bool = False
 
     def __post_init__(self):
         if self.learned_temporal_dim < 0:
             raise ValueError("learned_temporal_dim must be non-negative")
+        if (self.note_chunk_pooling or self.note_type_embedding) and not self.enable_note_numeric_stream:
+            raise ValueError("note_chunk_pooling and note_type_embedding require enable_note_numeric_stream=True")
         if self.cross_modal_clock_dim not in (3, 4):
             raise ValueError("cross_modal_clock_dim must be 3 or 4")
         if self.enable_text_adapter and not self.enable_note_numeric_stream:
@@ -1011,6 +1152,8 @@ class StructuredTemporalEncoder(nn.Module):
         self.has_note_numeric = bool(cfg.enable_note_numeric_stream)
         self.has_text_adapter = bool(cfg.enable_note_numeric_stream and cfg.enable_text_adapter)
         self.has_presence = bool(cfg.enable_presence_features)
+        self.has_chunk_pooling = bool(cfg.enable_note_numeric_stream and cfg.note_chunk_pooling)
+        self.has_note_type_embedding = bool(cfg.enable_note_numeric_stream and cfg.note_type_embedding)
         self.cross_modal_clock_dim = int(cfg.cross_modal_clock_dim)
         width = cfg.event_width
         ev_cfg = SimpleNamespace(
@@ -1080,6 +1223,35 @@ class StructuredTemporalEncoder(nn.Module):
             nn.Linear(width, cfg.learned_temporal_dim),
             nn.LayerNorm(cfg.learned_temporal_dim),
         )
+        # Created last, so the modules above draw their initial weights exactly as before.
+        if self.has_chunk_pooling:
+            self.note_chunk_pool = nn.Linear(int(cfg.note_hidden_dim), 1)
+            nn.init.zeros_(self.note_chunk_pool.weight)
+            nn.init.zeros_(self.note_chunk_pool.bias)
+        if self.has_note_type_embedding:
+            from .note_types import NOTE_TYPES
+
+            self.note_type_embed = nn.Embedding(len(NOTE_TYPES) + 1, width)  # index 0: unknown
+            nn.init.zeros_(self.note_type_embed.weight)
+
+    def _pool_note_chunks(self, ns: NoteNumericStreamData, total_notes: int, fallback: torch.Tensor) -> torch.Tensor:
+        """Attention-pool each note's unit embeddings (zero-initialized score: the mean pooling)."""
+        device = fallback.device
+        x = ns.chunk_embs.to(device=device, dtype=torch.float32)
+        if x.numel() == 0:
+            return fallback
+        g = ns.chunk_note_idx.to(device=device, dtype=torch.long)
+        score = self.note_chunk_pool(x).squeeze(-1).float()
+        peak = torch.full((total_notes,), float("-inf"), device=device, dtype=torch.float32)
+        peak = peak.scatter_reduce(0, g, score.detach(), reduce="amax", include_self=True)
+        e = torch.exp(score - peak[g])
+        denom = torch.zeros((total_notes,), device=device, dtype=torch.float32).index_add(0, g, e)
+        w = e / denom[g]
+        pooled = torch.zeros((total_notes, x.shape[1]), device=device, dtype=torch.float32)
+        pooled = pooled.index_add(0, g, w.unsqueeze(-1) * x)
+        pooled = F.normalize(pooled, p=2, dim=-1)
+        has = (denom > 0).unsqueeze(-1)
+        return torch.where(has, pooled, fallback.float()).to(dtype=fallback.dtype)
 
     def _extra_bag(self, extra_lists, embedding, value_proj):
         device = embedding.weight.device
@@ -1219,6 +1391,8 @@ class StructuredTemporalEncoder(nn.Module):
             total_notes = int(len(ns_eff.note_embs))
             if total_notes > 0:
                 note_in = ns_eff.note_embs.to(device=device, dtype=dtype)
+                if self.has_chunk_pooling and ns_eff.chunk_embs is not None and ns_eff.chunk_note_idx is not None:
+                    note_in = self._pool_note_chunks(ns_eff, total_notes, note_in)
                 m_ctx_in = ns_eff.mention_ctx.to(device=device, dtype=dtype)
                 if self.has_text_adapter:
                     note_in = self.note_text_adapter(note_in)
@@ -1231,6 +1405,12 @@ class StructuredTemporalEncoder(nn.Module):
                     total_notes,
                 ).to(dtype=dtype)
                 note_vals = note_h + num_delta
+                if self.has_note_type_embedding:
+                    if ns_eff.note_type_ids is not None and len(ns_eff.note_type_ids) == total_notes:
+                        type_ids = ns_eff.note_type_ids.to(device=device, dtype=torch.long).clamp(min=-1) + 1
+                    else:
+                        type_ids = torch.zeros((total_notes,), device=device, dtype=torch.long)
+                    note_vals = note_vals + self.note_type_embed(type_ids).to(dtype=note_vals.dtype)
                 note_times_list = ns_eff.note_times.detach().cpu().tolist()
             else:
                 note_vals = self.labs.weight.new_empty(0, self.cfg.event_width)
@@ -1374,6 +1554,8 @@ class StructuredTemporalEncoder(nn.Module):
             "note_num_summary.",
             "note_text_adapter.",
             "num_anchor_adapter.",
+            "note_chunk_pool.",
+            "note_type_embed.",
             "lab_summary.",
             "vital_summary.",
             "encounter_summary.",
@@ -2435,6 +2617,14 @@ class MultimodalTabularPFN(nn.Module):
                 batch_size=self.feature_cfg.sent_batch_size,
                 max_length=self.feature_cfg.sent_max_length,
                 note_chunk_tokens=self.feature_cfg.note_chunk_tokens,
+                **(
+                    {
+                        "need_chunk_stream": bool(self.feature_cfg.note_chunk_stream),
+                        "need_note_types": bool(self.feature_cfg.note_type_vocab),
+                    }
+                    if (self.feature_cfg.note_chunk_stream or self.feature_cfg.note_type_vocab)
+                    else {}
+                ),
             )
         with _autocast(device, precision):
             Z_all = self.temporal_encoder(all_rows, note_stream=ns)
@@ -2595,6 +2785,24 @@ def _anchor_penalty(
     return 0.5 * total_sq, rms
 
 
+#: Config fields added after checkpoints were first written, with the values those used;
+#: :func:`config_record` leaves them out while they hold these values.
+_ADDED_CONFIG_DEFAULTS = {
+    "ExplicitFeatureConfig": {"note_type_vocab": "", "note_chunk_stream": False, "min_chunk_retention": 0.0},
+    "MultimodalPFNConfig": {"note_chunk_pooling": False, "note_type_embedding": False},
+}
+
+
+def config_record(cfg) -> dict:
+    """``asdict(cfg)`` without later-added fields that hold their defaults, so a checkpoint of an
+    earlier recipe records its configuration exactly as before."""
+    out = asdict(cfg)
+    for key, default in _ADDED_CONFIG_DEFAULTS.get(type(cfg).__name__, {}).items():
+        if key in out and out[key] == default:
+            del out[key]
+    return out
+
+
 def save_multimodal_pfn_checkpoint(
     path: Path,
     model: MultimodalTabularPFN,
@@ -2609,8 +2817,8 @@ def save_multimodal_pfn_checkpoint(
     payload = {
         "format_version": MULTIMODAL_PFN_CHECKPOINT_VERSION,
         "step": int(step),
-        "multimodal_pfn": asdict(model.model_cfg),
-        "explicit_feature_cfg": asdict(model.feature_cfg),
+        "multimodal_pfn": config_record(model.model_cfg),
+        "explicit_feature_cfg": config_record(model.feature_cfg),
         "tabular_model": asdict(model.tabular_head.cfg),
         "prior": asdict(prior),
         "backbone_path": model.backbone_path,
@@ -2638,10 +2846,25 @@ def _resolve_stage3_checkpoint(path: str | Path) -> Path:
     return p
 
 
-def _load_init_state(module: nn.Module, state: dict, what: str, source: str | Path | None) -> None:
-    """Load ``state`` into ``module`` strictly, refusing shape-incompatible checkpoints clearly."""
+#: Zero-initialized temporal-encoder modules a source checkpoint may lack (they then keep
+#: their zero initialization, which reproduces the source's behavior).
+_ZERO_INIT_TEMPORAL_PREFIXES = ("note_chunk_pool.", "note_type_embed.")
+
+
+def _load_init_state(
+    module: nn.Module, state: dict, what: str, source: str | Path | None,
+    *, allow_missing_prefixes: tuple[str, ...] = (),
+) -> None:
+    """Load ``state`` into ``module`` strictly, refusing shape-incompatible checkpoints clearly.
+
+    Keys starting with ``allow_missing_prefixes`` may be absent from ``state`` (they keep
+    their current values).
+    """
 
     own = module.state_dict()
+    absent_ok = {k for k in set(own) - set(state) if allow_missing_prefixes and k.startswith(allow_missing_prefixes)}
+    if absent_ok:
+        state = {**state, **{k: own[k] for k in absent_ok}}
     missing = sorted(set(own) - set(state))
     unexpected = sorted(set(state) - set(own))
     mismatched = [
@@ -2691,7 +2914,10 @@ def _load_init_temporal_and_check_backbone(
         return
     if src_t is None:
         raise ValueError(f"init_from {source}: the checkpoint has no temporal encoder weights")
-    _load_init_state(model.temporal_encoder, src_t, "temporal encoder", source)
+    _load_init_state(
+        model.temporal_encoder, src_t, "temporal encoder", source,
+        allow_missing_prefixes=_ZERO_INIT_TEMPORAL_PREFIXES,
+    )
 
 
 def _load_frozen_backbone(backbone_path: str | Path, device: str | torch.device):
@@ -2939,6 +3165,24 @@ def _v23_selection_seed() -> int:
     from oci.evaluation.tiers import TierRegistry
 
     return TierRegistry.load().base_seed("mmai_v23", "selection")
+
+
+def _v23_rich_kwargs(feature_cfg: ExplicitFeatureConfig, shift_gaps) -> dict:
+    """Stream-A episode options of the rich recipe (none for the other feature presets)."""
+    out: dict = {}
+    if feature_cfg.note_chunk_stream:
+        out["include_chunk_stream"] = True
+    if feature_cfg.note_type_vocab:
+        out["note_type_vocab"] = feature_cfg.note_type_vocab
+    if shift_gaps is not None:
+        out["note_day_shift_gaps"] = shift_gaps
+    return out
+
+
+def _rich_selection_seed() -> int:
+    from oci.evaluation.tiers import TierRegistry
+
+    return TierRegistry.load().base_seed("rich_records", "selection")
 
 
 def _harness_summary(records: list[dict]) -> dict:
@@ -3272,8 +3516,23 @@ def train_multimodal_pfn(
     stream_b_library_prob: float = 0.0,
     init_from: str | Path | None = None,
     init_from_head: str = "source",
+    rich_cache_dir: str | Path | None = None,
+    rich_prob: float = 0.0,
+    rich_train_split: str = "train",
+    rich_eval_split: str = "monitor",
+    rich_eval_studies: int = 32,
+    rich_eval_context: int = 800,
+    rich_min_context: int = 120,
+    rich_max_context: int = 4000,
+    rich_query_size: int = 128,
+    rich_notes_only_prob: float = 0.40,
+    rich_longitudinal_prob: float = 0.40,
+    rich_within_cohort_prob: float = 0.65,
+    rich_note_presence_prob: float = 0.35,
+    v23_note_day_shift: bool = False,
 ) -> dict:
-    """Train ``MultimodalTabularPFN`` on Stream-B multimodal episodes, optional MMAI v23 (Stream A), tabular replay.
+    """Train ``MultimodalTabularPFN`` on Stream-B multimodal episodes, optional MMAI v23 (Stream A),
+    optional rich-records (Stream C) episodes, and tabular replay.
 
     Resumable.
 
@@ -3301,6 +3560,22 @@ def train_multimodal_pfn(
     (which needs both), the tabular head's weights and its L2-SP anchor come from
     ``tabular_init_dir`` instead (a new round's Stage-2 model), and only the temporal encoder
     comes from ``init_from`` (the previous round's Stage-3 model).
+
+    ``rich_cache_dir`` (a cache of ``python -m oci.longitudinal.rich_cache prepare``) with
+    ``rich_prob > 0`` adds Stream C: that fraction of micro-steps are episodes from the
+    cache's ``rich_train_split`` (:class:`~oci.longitudinal.rich_cache.RichRecordsEpisodeStore`),
+    with treatment and outcome from the prior library (grammar or named programs bound to the
+    episode's documented columns, or with the library's ``stream_c.record_program_prob`` one
+    of its ``stream_c.record_programs``), note thinning with probability
+    ``rich_note_presence_prob``, and ``notes_only``, ``longitudinal``, or ``documented``
+    observation modes (``rich_notes_only_prob``, ``rich_longitudinal_prob``, the rest). It
+    needs ``prior_library`` and a cache built with the run's note units, cap, and backbone, and
+    the library's record programs must read only the cache's documented columns. The
+    ``rich_eval_split`` monitor uses the ``rich_records`` selection seeds of
+    ``benchmarks/pfn_tiers.json``. ``v23_note_day_shift`` moves each Stream-A patient's notes
+    back by a last-note-to-index gap drawn from the rich cache's training split (the v23
+    cache dates every last note at day 0). With ``rich_prob = 0`` and the shift off the
+    micro-step schedule and every episode are unchanged.
     """
     from .mmai_v23 import UNMEASURED_CONF_SIGNS
 
@@ -3325,6 +3600,17 @@ def train_multimodal_pfn(
         raise ValueError("init_from_head must be 'source' or 'tabular_init_dir'")
     if init_from_head == "tabular_init_dir" and (init_from is None or tabular_init_dir is None):
         raise ValueError("init_from_head='tabular_init_dir' needs both init_from and tabular_init_dir")
+    if not 0.0 <= float(rich_prob) <= 1.0:
+        raise ValueError("rich_prob must be in [0, 1]")
+    if rich_prob > 0.0 and rich_cache_dir is None:
+        raise ValueError("rich_prob > 0 requires rich_cache_dir")
+    if v23_note_day_shift and (rich_cache_dir is None or v23_cache_dir is None):
+        raise ValueError("v23_note_day_shift requires v23_cache_dir and rich_cache_dir (the gaps come from it)")
+    if not 0.0 <= float(rich_note_presence_prob) <= 1.0:
+        raise ValueError("rich_note_presence_prob must be in [0, 1]")
+    if not (0.0 <= float(rich_notes_only_prob) <= 1.0 and 0.0 <= float(rich_longitudinal_prob)
+            and float(rich_notes_only_prob) + float(rich_longitudinal_prob) <= 1.0 + 1e-12):
+        raise ValueError("rich_notes_only_prob and rich_longitudinal_prob must be probabilities summing to at most 1")
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     dev = torch.device(device)
@@ -3375,6 +3661,14 @@ def train_multimodal_pfn(
     library_sha = _file_sha256(library_path) if library_path is not None else None
     if stream_b_library_prob > 0.0 and library_path is None:
         raise ValueError("stream_b_library_prob > 0 requires prior_library")
+    if rich_prob > 0.0 and library_path is None:
+        raise ValueError("rich_prob > 0 requires prior_library (Stream C draws its mechanisms from it)")
+    rich_manifest_sha = None
+    if rich_cache_dir is not None:
+        from .rich_cache import load_rich_manifest
+
+        load_rich_manifest(rich_cache_dir)
+        rich_manifest_sha = _file_sha256(Path(rich_cache_dir) / "manifest.json")
     if stream_b_library_prob > 0.0:
         _load_checked_library(library_path, library_sha)  # fail before training starts
     prior = _prior_with_library(prior, library_path)
@@ -3417,6 +3711,9 @@ def train_multimodal_pfn(
             "prior_library_sha256": settings.get("prior_library_sha256"),
             "stream_b_library_prob": float(settings.get("stream_b_library_prob", 0.0)),
             "init_from_sha256": settings.get("init_info", {}).get("init_from_sha256"),
+            "rich_prob": float(settings.get("rich_prob", 0.0)),
+            "rich_cache_manifest_sha256": settings.get("rich_cache_manifest_sha256"),
+            "v23_note_day_shift": bool(settings.get("v23_note_day_shift", False)),
         }
         given = {
             "v23_unmeasured_conf_sign": v23_unmeasured_conf_sign,
@@ -3428,6 +3725,9 @@ def train_multimodal_pfn(
             "prior_library_sha256": library_sha,
             "stream_b_library_prob": float(stream_b_library_prob),
             "init_from_sha256": init_src_sha,
+            "rich_prob": float(rich_prob) if rich_cache_dir is not None else 0.0,
+            "rich_cache_manifest_sha256": rich_manifest_sha,
+            "v23_note_day_shift": bool(v23_note_day_shift),
         }
         if resumed != given:
             raise ValueError(f"resume settings differ from {ckpt_path} (saved {resumed}, given {given})")
@@ -3521,6 +3821,23 @@ def train_multimodal_pfn(
             "stream_b_library_prob": float(stream_b_library_prob),
             "best_eval_cate_rmse": best_eval_cate,
         }
+        if rich_cache_dir is not None:
+            settings.update({
+                "rich_cache_dir": str(rich_cache_dir),
+                "rich_cache_manifest_sha256": rich_manifest_sha,
+                "rich_prob": float(rich_prob),
+                "rich_train_split": rich_train_split,
+                "rich_eval_split": rich_eval_split,
+                "rich_min_context": int(rich_min_context),
+                "rich_max_context": int(rich_max_context),
+                "rich_query_size": int(rich_query_size),
+                "rich_notes_only_prob": float(rich_notes_only_prob),
+                "rich_longitudinal_prob": float(rich_longitudinal_prob),
+                "rich_within_cohort_prob": float(rich_within_cohort_prob),
+                "rich_note_presence_prob": float(rich_note_presence_prob),
+            })
+        if v23_note_day_shift:
+            settings["v23_note_day_shift"] = True
         if bank is not None:
             sha = _write_gzip_json(run_dir / DESIGN_BANK_FILENAME, bank)
             settings["design_bank_file"] = DESIGN_BANK_FILENAME
@@ -3587,6 +3904,80 @@ def train_multimodal_pfn(
                 file=sys.stderr,
                 flush=True,
             )
+
+    # Optional Stream C: rich-records episodes with library mechanisms, and the Stream-A day shift
+    rich_train_store = None
+    rich_val_store = None
+    rich_episode_kwargs: dict = {}
+    v23_shift_gaps = None
+    if rich_cache_dir is not None:
+        from .rich_cache import (
+            RichRecordsEpisodeStore,
+            check_rich_cache_compatible,
+            load_rich_manifest,
+            rich_cache_last_note_gaps,
+        )
+
+        rich_manifest = load_rich_manifest(rich_cache_dir)
+        check_rich_cache_compatible(rich_manifest, model.feature_cfg, backbone_path)
+        if v23_note_day_shift:
+            v23_shift_gaps = rich_cache_last_note_gaps(rich_cache_dir, rich_train_split)
+        rich_use_note_stream = bool(model.temporal_encoder is not None and model.temporal_encoder.has_note_numeric)
+        fc = model.feature_cfg
+        rich_episode_kwargs = {
+            "sent_km_k": fc.sent_km_k if fc.sent_km_k > 0 else 256,
+            "num_km_k": int(fc.num_km_k),
+            "num_km_tau": float(fc.num_km_tau),
+            "lex_tfidf_dim": int(fc.lex_tfidf_dim),
+            "lex_tfidf_max_corr": float(fc.lex_tfidf_max_corr),
+            "lex_tfidf_cand_vocab": int(fc.lex_tfidf_cand_vocab),
+            "note_type_vocab": fc.note_type_vocab,
+            "include_note_stream": rich_use_note_stream,
+            "include_chunk_stream": bool(fc.note_chunk_stream and rich_use_note_stream),
+            "include_presence": bool(fc.include_presence_features),
+            "note_presence_prob": float(rich_note_presence_prob),
+            "within_cohort_prob": float(rich_within_cohort_prob),
+            "notes_only_prob": float(rich_notes_only_prob),
+            "longitudinal_prob": float(rich_longitudinal_prob),
+        }
+        if library_path is not None:
+            from functools import partial
+
+            from oci.tabular_pfn.program_prior import (
+                library_record_programs,
+                sample_library_program,
+            )
+
+            rich_lib = _load_checked_library(library_path, library_sha)
+            rich_records = library_record_programs(rich_lib)
+            doc_cols = set(rich_manifest["documented_columns"])
+            from causal_programs.binding import record_requires
+
+            unreadable = {r["name"]: sorted(set(record_requires(r["program"])) - doc_cols) for r in rich_records}
+            unreadable = {k: v for k, v in unreadable.items() if v}
+            if unreadable:
+                raise ValueError(
+                    f"library record programs read columns the rich cache does not document: {unreadable}"
+                )
+            rich_episode_kwargs.update(
+                tabular_sampler=partial(sample_library_program, rich_lib),
+                record_programs=rich_records,
+                record_program_prob=float(rich_lib.stream_c["record_program_prob"]),
+            )
+        if rich_prob > 0.0:
+            rich_train_store = RichRecordsEpisodeStore(rich_cache_dir, split=rich_train_split)
+            print(
+                f"[multimodal_pfn] Loaded Stream-C rich store ({rich_train_split}: "
+                f"{rich_train_store.num_patients:,} patients, {len(rich_train_store.cohorts)} cohorts, "
+                f"record programs={len(rich_episode_kwargs.get('record_programs', ()))}, "
+                f"record_program_prob={rich_episode_kwargs.get('record_program_prob', 0.0):g}, "
+                f"note_stream={rich_use_note_stream}, chunk_stream={rich_episode_kwargs['include_chunk_stream']})",
+                file=sys.stderr,
+                flush=True,
+            )
+        if rich_eval_studies > 0 and rich_eval_split in (rich_manifest.get("splits") or {}) \
+                and "tabular_sampler" in rich_episode_kwargs:
+            rich_val_store = RichRecordsEpisodeStore(rich_cache_dir, split=rich_eval_split)
 
     head_frozen = bool(model.model_cfg.freeze_tabular_head)
     effective_freeze_steps = 0 if head_frozen else max(0, int(tabular_freeze_steps))
@@ -3744,6 +4135,22 @@ def train_multimodal_pfn(
                 notes_only_prob=v23_notes_only_prob,
                 prior=prior,
                 unmeasured_conf_sign=v23_unmeasured_conf_sign,
+                **_v23_rich_kwargs(model.feature_cfg, v23_shift_gaps),
+            )
+            _release_host_memory()
+        rich_ev = None
+        if rich_val_store is not None and rich_eval_studies > 0:
+            from .rich_cache import evaluate_on_rich
+
+            rich_ev = evaluate_on_rich(
+                model,
+                rich_val_store,
+                studies=rich_eval_studies,
+                context_size=rich_eval_context,
+                query_size=rich_query_size,
+                seed=_rich_selection_seed(),
+                episode_kwargs=rich_episode_kwargs,
+                precision=precision,
             )
             _release_host_memory()
         if dev.type == "cuda":
@@ -3774,6 +4181,16 @@ def train_multimodal_pfn(
             "v23_ate_rmse": v23_ev["ate_rmse"] if v23_ev else None,
             "selection_cate_rmse": sel_cate,
         }
+        if rich_ev is not None:
+            ev_rec.update({
+                "rich_cate_rmse": rich_ev["cate_rmse"],
+                "rich_zero_cate_rmse": rich_ev.get("zero_cate_rmse"),
+                "rich_within_r": rich_ev.get("within_r"),
+                "rich_pool_r": rich_ev.get("pool_r"),
+                "rich_prop_rmse": rich_ev.get("prop_rmse"),
+                "rich_ate_rmse": rich_ev.get("ate_rmse"),
+                "rich_studies": rich_ev.get("studies"),
+            })
         with metrics_path.open("a", encoding="utf-8") as mf:
             mf.write(json.dumps(ev_rec) + "\n")
         v23_str = (
@@ -3783,6 +4200,11 @@ def train_multimodal_pfn(
             if v23_ev is not None
             else ""
         )
+        if rich_ev is not None and rich_ev.get("cate_rmse") is not None:
+            v23_str += (
+                f" | rich_cate={rich_ev['cate_rmse']:.4f} "
+                f"rich_wr={rich_ev.get('within_r') or 0.0:+.3f}"
+            )
         print(
             f"[multimodal_pfn eval step={cur_step}] "
             f"long_cate={ev_rec['eval_cate_rmse']:.4f} "
@@ -3810,48 +4232,59 @@ def train_multimodal_pfn(
     if start_step >= steps:
         return {"step": start_step, "best_eval_cate_rmse": best_eval_cate}
 
-    def _frozen_phase_counts() -> tuple[int, int, int]:
+    use_rich = rich_train_store is not None and rich_prob > 0.0
+
+    def _frozen_phase_counts() -> tuple[int, int, int, int]:
         if model.temporal_encoder is None:
             raise ValueError("Frozen tabular head phase requires learned_temporal_dim > 0")
-        if v23_train_store is not None and v23_prob > 0.0:
-            if not (v23_use_note_stream and v23_train_store.has_note_stream_cache):
-                raise ValueError(
-                    "Frozen tabular head phase with v23_prob > 0 requires "
-                    "enable_note_numeric_stream=True and a v2 MMAI v23 cache with note streams"
-                )
+        use_v23 = v23_train_store is not None and v23_prob > 0.0
+        if use_v23 and not (v23_use_note_stream and v23_train_store.has_note_stream_cache):
+            raise ValueError(
+                "Frozen tabular head phase with v23_prob > 0 requires "
+                "enable_note_numeric_stream=True and a v2 MMAI v23 cache with note streams"
+            )
+        if use_rich:
+            # Streams A, C, and B share the frozen phase by their weights
+            w_v = float(v23_prob) if use_v23 else 0.0
+            tot_w = w_v + float(rich_prob) + float(multimodal_prob)
+            nv = max(0, min(grad_accum_steps, int(round(grad_accum_steps * w_v / tot_w))))
+            nr = max(0, min(grad_accum_steps - nv, round(grad_accum_steps * float(rich_prob) / tot_w)))
+            return nv, nr, grad_accum_steps - nv - nr, 0
+        if use_v23:
             tot_w = float(v23_prob) + float(multimodal_prob)
             v23_frac = (float(v23_prob) / tot_w) if tot_w > 0.0 else 0.5
             nv = max(0, min(grad_accum_steps, int(round(grad_accum_steps * v23_frac))))
-            return nv, grad_accum_steps - nv, 0
-        return 0, grad_accum_steps, 0
+            return nv, 0, grad_accum_steps - nv, 0
+        return 0, 0, grad_accum_steps, 0
 
     if head_frozen:
-        n_v23_p1, n_mm_p1, n_tab_p1 = _frozen_phase_counts()
-        n_v23_p2, n_mm_p2, n_tab_p2 = n_v23_p1, n_mm_p1, n_tab_p1
+        n_v23_p1, n_rich_p1, n_mm_p1, n_tab_p1 = _frozen_phase_counts()
+        n_v23_p2, n_rich_p2, n_mm_p2, n_tab_p2 = n_v23_p1, n_rich_p1, n_mm_p1, n_tab_p1
     else:
         if v23_train_store is not None and v23_prob > 0.0:
             n_v23_p2 = max(0, min(grad_accum_steps, int(round(grad_accum_steps * v23_prob))))
-            n_mm_p2 = max(
-                0,
-                min(grad_accum_steps - n_v23_p2, int(round(grad_accum_steps * multimodal_prob))),
-            )
-            n_tab_p2 = grad_accum_steps - n_v23_p2 - n_mm_p2
         else:
             n_v23_p2 = 0
-            n_mm_p2 = max(0, min(grad_accum_steps, int(round(grad_accum_steps * multimodal_prob))))
-            n_tab_p2 = grad_accum_steps - n_mm_p2
+        n_rich_p2 = (
+            max(0, min(grad_accum_steps - n_v23_p2, round(grad_accum_steps * rich_prob))) if use_rich else 0
+        )
+        n_mm_p2 = max(
+            0,
+            min(grad_accum_steps - n_v23_p2 - n_rich_p2, int(round(grad_accum_steps * multimodal_prob))),
+        )
+        n_tab_p2 = grad_accum_steps - n_v23_p2 - n_rich_p2 - n_mm_p2
         if effective_freeze_steps > 0:
-            n_v23_p1, n_mm_p1, n_tab_p1 = _frozen_phase_counts()
+            n_v23_p1, n_rich_p1, n_mm_p1, n_tab_p1 = _frozen_phase_counts()
         else:
-            n_v23_p1, n_mm_p1, n_tab_p1 = n_v23_p2, n_mm_p2, n_tab_p2
+            n_v23_p1, n_rich_p1, n_mm_p1, n_tab_p1 = n_v23_p2, n_rich_p2, n_mm_p2, n_tab_p2
 
     def _step_kinds(cur_step: int) -> list[str]:
         step_rng = np.random.default_rng([seed, cur_step, 4099])
         if head_frozen or cur_step <= effective_freeze_steps:
-            nv, nm, nt = n_v23_p1, n_mm_p1, n_tab_p1
+            nv, nr, nm, nt = n_v23_p1, n_rich_p1, n_mm_p1, n_tab_p1
         else:
-            nv, nm, nt = n_v23_p2, n_mm_p2, n_tab_p2
-        kinds = ["v23"] * nv + ["multimodal"] * nm + ["tabular"] * nt
+            nv, nr, nm, nt = n_v23_p2, n_rich_p2, n_mm_p2, n_tab_p2
+        kinds = ["v23"] * nv + ["rich"] * nr + ["multimodal"] * nm + ["tabular"] * nt
         step_rng.shuffle(kinds)
         return kinds
 
@@ -3861,7 +4294,7 @@ def train_multimodal_pfn(
         for step in range(start_step + 1, steps + 1):
             kinds = _step_kinds(step)
             for micro_idx, kind in enumerate(kinds):
-                if kind == "v23":
+                if kind in ("v23", "rich"):
                     continue
                 ep_rng = np.random.default_rng([seed, step, micro_idx, 7919])
                 if kind == "multimodal":
@@ -3939,6 +4372,8 @@ def train_multimodal_pfn(
             mm_props, tab_roles, v23_props = [], [], []
             mm_n_list, tab_n_list, tab_p_list = [], [], []
             v23_n_list, v23_p_list = [], []
+            rich_losses, rich_cates, rich_props, rich_n_list, rich_p_list = [], [], [], [], []
+            rich_skipped = 0
             valid_micros = 0
             n_head_detached_micros = 0
 
@@ -3986,6 +4421,7 @@ def train_multimodal_pfn(
                         numeric_factor_boost=v23_numeric_factor_boost,
                         prior=prior,
                         unmeasured_conf_sign=v23_unmeasured_conf_sign,
+                        **_v23_rich_kwargs(model.feature_cfg, v23_shift_gaps),
                     )
                     oracle = torch.stack([ep["true_y0_q"], ep["true_y1_q"]], dim=1)
                     ep_meta = ep["meta"]
@@ -4035,6 +4471,64 @@ def train_multimodal_pfn(
                             v23_props.append(float(parts["propensity_loss"]))
                             v23_n_list.append(int(ep_meta["n_ctx"]))
                             v23_p_list.append(int(ep_meta["p"]))
+                    continue
+                if kind_sched == "rich":
+                    assert rich_train_store is not None
+                    ep_rng = np.random.default_rng([seed, step, micro_idx, 7919])
+                    n_ctx_ep = _sample_log_uniform_int(ep_rng, rich_min_context, rich_max_context)
+                    # Even seeds strictly reserved for training (benchmarks/pfn_tiers.json rich_records)
+                    rich_seed = 2 * (seed * 100_000 + step * 100 + micro_idx + 1)
+                    ep = rich_train_store.sample_episode(
+                        rich_seed, n_ctx_ep, rich_query_size, dev, **rich_episode_kwargs
+                    )
+                    if ep is None:
+                        rich_skipped += 1
+                        continue
+                    oracle = torch.stack([ep["true_y0_q"], ep["true_y1_q"]], dim=1)
+                    ep_meta = ep["meta"]
+                    detach_head_now = bool(
+                        detach_head_on_notes_only and ep_meta["obs_mode"] == "notes_only" and not cur_head_frozen
+                    )
+                    aux_out = []
+                    with _temporary_freeze_tabular_head(model, detach_head_now):
+                        if ep.get("note_stream_ctx") is not None:
+                            ol, pl, sc, _ = model.forward_notes_only_from_explicit(
+                                ep["X_ctx"],
+                                ep["X_q"],
+                                ep["note_stream_ctx"],
+                                ep["note_stream_q"],
+                                ep["t_ctx"],
+                                ep["y_ctx"],
+                                precision=precision,
+                                always_screen_learned_cols=cur_screen_learned,
+                                learned_gate_floor=cur_gate_floor,
+                                aux_z_collector=aux_out if cur_aux_z_weight > 0.0 else None,
+                            )
+                        else:
+                            ol, pl, sc, _ = model.forward_tabular(ep["X_ctx"], ep["t_ctx"], ep["y_ctx"], ep["X_q"])
+                        ep_loss, parts = model.tabular_head.loss_components(
+                            ol, pl, sc, oracle, ep["true_prop_q"], true_roles=None
+                        )
+                        total_ep_loss = ep_loss
+                        if aux_out and cur_aux_z_weight > 0.0:
+                            ol_z, pl_z, sc_z, _ = aux_out[0]
+                            z_loss, _ = model.tabular_head.loss_components(
+                                ol_z, pl_z, sc_z, oracle, ep["true_prop_q"], true_roles=None
+                            )
+                            if torch.isfinite(z_loss):
+                                total_ep_loss = total_ep_loss + cur_aux_z_weight * z_loss
+                                aux_z_losses.append(float(z_loss.detach().item()))
+                        del ep, aux_out
+                        if torch.isfinite(total_ep_loss) and total_ep_loss.requires_grad:
+                            (total_ep_loss / grad_accum_steps).backward()
+                            valid_micros += 1
+                            if detach_head_now:
+                                n_head_detached_micros += 1
+                            rich_losses.append(float(ep_loss.detach().item()))
+                            rich_cates.append(float(parts["cate_loss"]))
+                            rich_props.append(float(parts["propensity_loss"]))
+                            rich_n_list.append(int(ep_meta["n_ctx"]))
+                            rich_p_list.append(int(ep_meta["p"]))
                     continue
 
                 meta, kind, payload, prov = prefetcher.next_item()
@@ -4203,6 +4697,15 @@ def train_multimodal_pfn(
                 "mean_tab_p": float(np.mean(tab_p_list)) if tab_p_list else None,
                 "elapsed_s": round(elapsed, 2),
             }
+            if use_rich:
+                rec.update({
+                    "rich_loss": float(np.mean(rich_losses)) if rich_losses else None,
+                    "rich_cate_loss": float(np.mean(rich_cates)) if rich_cates else None,
+                    "rich_prop_loss": float(np.mean(rich_props)) if rich_props else None,
+                    "mean_rich_n": float(np.mean(rich_n_list)) if rich_n_list else None,
+                    "mean_rich_p": float(np.mean(rich_p_list)) if rich_p_list else None,
+                    "rich_skipped": rich_skipped,
+                })
             with metrics_path.open("a", encoding="utf-8") as mf:
                 mf.write(json.dumps(rec) + "\n")
 
@@ -4213,6 +4716,8 @@ def train_multimodal_pfn(
                     if v23_losses
                     else ""
                 )
+                if rich_losses:
+                    v23_msg += f"rich_loss={rec['rich_loss'] or 0.0:.3f} rich_cate={rec['rich_cate_loss'] or 0.0:.4f} | "
                 print(
                     f"[multimodal_pfn step={step:4d}/{steps}] "
                     f"mm_loss={rec['mm_loss'] or 0.0:.3f} "
@@ -4332,6 +4837,36 @@ def _build_parser(train_defaults: dict | None = None) -> argparse.ArgumentParser
     )
     tr.add_argument("--v23-include-note-cadence", action="store_true")
     tr.add_argument("--v23-note-presence-prob", type=float, default=0.0)
+    tr.add_argument(
+        "--v23-note-day-shift",
+        action="store_true",
+        help="Move each Stream-A patient's notes back by a last-note-to-index gap drawn from the "
+        "--rich-cache-dir training split (the v23 cache dates every last note at day 0).",
+    )
+    tr.add_argument(
+        "--rich-cache-dir",
+        default=None,
+        type=Path,
+        help="Stream-C cache (python -m oci.longitudinal.rich_cache prepare) of a rich_records_v1 corpus.",
+    )
+    tr.add_argument(
+        "--rich-prob",
+        type=float,
+        default=0.0,
+        help="Fraction of micro-steps that are Stream-C rich-records episodes with library mechanisms "
+        "(needs --rich-cache-dir and --prior-library).",
+    )
+    tr.add_argument("--rich-train-split", default="train")
+    tr.add_argument("--rich-eval-split", default="monitor")
+    tr.add_argument("--rich-eval-studies", type=int, default=32)
+    tr.add_argument("--rich-eval-context", type=int, default=800)
+    tr.add_argument("--rich-min-context", type=int, default=120)
+    tr.add_argument("--rich-max-context", type=int, default=4000)
+    tr.add_argument("--rich-query-size", type=int, default=128)
+    tr.add_argument("--rich-notes-only-prob", type=float, default=0.40)
+    tr.add_argument("--rich-longitudinal-prob", type=float, default=0.40)
+    tr.add_argument("--rich-within-cohort-prob", type=float, default=0.65)
+    tr.add_argument("--rich-note-presence-prob", type=float, default=0.35)
     tr.add_argument("--use-informative-presence-stream", action="store_true")
     tr.add_argument(
         "--select-best-checkpoint",
@@ -4350,6 +4885,18 @@ def _build_parser(train_defaults: dict | None = None) -> argparse.ArgumentParser
         help="Force all learned Z columns into ARD solvers only during temporal_warmup_steps (Phase 3a); revert to merit-based top-K screening in Phase 3b and inference.",
     )
     tr.add_argument("--enable-note-numeric-stream", action="store_true")
+    tr.add_argument(
+        "--note-chunk-pooling",
+        action="store_true",
+        help="Pool each note's text chunks with a learned attention score (needs a feature preset with "
+        "note_chunk_stream and --enable-note-numeric-stream).",
+    )
+    tr.add_argument(
+        "--note-type-embedding",
+        action="store_true",
+        help="Add a learned embedding of each note's canonical type (needs a feature preset with "
+        "note_type_vocab and --enable-note-numeric-stream).",
+    )
     tr.add_argument("--note-numeric-queries", type=int, default=8)
     tr.add_argument("--note-numeric-frequencies", type=int, default=HTR_NUMBER_FREQUENCIES)
     tr.add_argument("--enable-text-adapter", action="store_true")
@@ -4506,6 +5053,7 @@ def _code_provenance() -> dict:
         + [REPO_ROOT / "oci" / "evaluation" / f"{m}.py" for m in ("sealed_fm_methods", "heldout_data", "cate_metrics", "tiers")]
         + [*(REPO_ROOT / "causal_programs").glob("*.py")]
         + [REPO_ROOT / "synthetic_data" / f"{m}.py" for m in ("longitudinal", "longitudinal_history")]
+        + [REPO_ROOT / "synthetic_data" / "rich_records" / "contract.py"]
     )
     digest = hashlib.sha256()
     for path in files:
@@ -4526,7 +5074,13 @@ def _code_provenance() -> dict:
 
 #: ``train`` arguments added after runs were first recorded, with the values those runs used.
 _ADDED_TRAIN_ARG_DEFAULTS = {"prior_library": None, "stream_b_library_prob": 0.0, "init_from": None,
-                             "init_from_head": "source"}
+                             "init_from_head": "source", "note_chunk_pooling": False,
+                             "note_type_embedding": False, "v23_note_day_shift": False, "rich_cache_dir": None,
+                             "rich_prob": 0.0, "rich_train_split": "train", "rich_eval_split": "monitor",
+                             "rich_eval_studies": 32, "rich_eval_context": 800, "rich_min_context": 120,
+                             "rich_max_context": 4000, "rich_query_size": 128, "rich_notes_only_prob": 0.40,
+                             "rich_longitudinal_prob": 0.40, "rich_within_cohort_prob": 0.65,
+                             "rich_note_presence_prob": 0.35}
 
 
 def _input_hashes(args: argparse.Namespace) -> dict:
@@ -4614,6 +5168,8 @@ def main(argv: list[str] | None = None) -> None:
             cross_modal_clock_dim=int(args.cross_modal_clock_dim),
             freeze_tabular_head=bool(args.freeze_tabular_head),
             freeze_cate_gates=bool(args.freeze_cate_gates),
+            note_chunk_pooling=bool(args.note_chunk_pooling),
+            note_type_embedding=bool(args.note_type_embedding),
         )
         feat_cfg = EXPLICIT_FEATURE_PRESETS[args.feature_preset]
         if args.num_km_tau is not None:
@@ -4690,6 +5246,20 @@ def main(argv: list[str] | None = None) -> None:
             stream_b_library_prob=float(args.stream_b_library_prob),
             init_from=args.init_from,
             init_from_head=args.init_from_head,
+            rich_cache_dir=args.rich_cache_dir,
+            rich_prob=float(args.rich_prob),
+            rich_train_split=args.rich_train_split,
+            rich_eval_split=args.rich_eval_split,
+            rich_eval_studies=args.rich_eval_studies,
+            rich_eval_context=args.rich_eval_context,
+            rich_min_context=args.rich_min_context,
+            rich_max_context=args.rich_max_context,
+            rich_query_size=args.rich_query_size,
+            rich_notes_only_prob=float(args.rich_notes_only_prob),
+            rich_longitudinal_prob=float(args.rich_longitudinal_prob),
+            rich_within_cohort_prob=float(args.rich_within_cohort_prob),
+            rich_note_presence_prob=float(args.rich_note_presence_prob),
+            v23_note_day_shift=bool(args.v23_note_day_shift),
         )
         print(json.dumps(summary, indent=2))
     elif args.cmd == "evaluate":

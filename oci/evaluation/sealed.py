@@ -127,6 +127,8 @@ METHOD_CODE_FILES = (
     "oci/longitudinal/multimodal_pfn_presets.py",
     "oci/longitudinal/note_chunks.py",
     "oci/longitudinal/note_numbers.py",
+    "oci/longitudinal/note_types.py",
+    "oci/longitudinal/rich_cache.py",
     "oci/longitudinal/training.py",
     "oci/models/causal_forest_head.py",
     "oci/models/elastic_net_nuisance.py",

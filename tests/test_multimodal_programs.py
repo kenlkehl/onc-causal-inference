@@ -734,10 +734,10 @@ def test_archived_preset_hashes_are_unchanged():
     )
 
 
-def test_programs_round01_preset_is_the_2026_12_09_recipe_with_the_library():
+def test_programs_round01_presets_are_the_2026_12_09_recipe_with_the_library():
     base = get_preset("MultimodalTabularPFN_2026-12-09")["train"]
-    r1 = get_preset("MultimodalTabularPFN_programs_round01")["train"]
-    diff = {k: r1[k] for k in r1 if base.get(k) != r1[k]}
+    v23 = get_preset("MultimodalTabularPFN_programs_round01_v23chunks64_2026-12-10")["train"]
+    diff = {k: v23[k] for k in v23 if base.get(k) != v23[k]}
     assert diff == {
         "tabular_init_dir": "artifacts/prior_rounds/round_01/SparseTabularCausalPFN_programs_round01",
         "prior_library": "benchmarks/prior_rounds/library/round_01.json",
@@ -745,11 +745,36 @@ def test_programs_round01_preset_is_the_2026_12_09_recipe_with_the_library():
         "feature_preset": "multimodal_presence_chunks64_2026-12-10",
         "v23_cache_dir": "artifacts/mmai_v23_multimodal_cache_chunks64",
     }
-    assert set(base) <= set(r1) and r1["tabular_init_checkpoint"] == "final"
-    assert r1["use_informative_presence_stream"] is True and r1["select_best_checkpoint"] is False
-    assert "init_from" not in r1
+    # The round-1 recipe: the earlier one on long records (Stream C and the rich feature preset)
+    r1 = get_preset("MultimodalTabularPFN_programs_round01")["train"]
+    rich = {k: r1[k] for k in r1 if v23.get(k) != r1[k]}
+    assert rich == {
+        "feature_preset": "multimodal_presence_chunks64_rich_2026-12-11",
+        "note_chunk_pooling": True,
+        "note_type_embedding": True,
+        "v23_prob": 0.125,
+        "v23_note_day_shift": True,
+        "rich_cache_dir": "artifacts/rich_records_cache_chunks64_2026-12-11",
+        "rich_prob": 0.25,
+        "rich_train_split": "train",
+        "rich_eval_split": "monitor",
+        "rich_eval_studies": 32,
+        "rich_eval_context": 800,
+        "rich_min_context": 120,
+        "rich_max_context": 4000,
+        "rich_query_size": 128,
+        "rich_notes_only_prob": 0.40,
+        "rich_longitudinal_prob": 0.40,
+        "rich_within_cohort_prob": 0.65,
+        "rich_note_presence_prob": 0.35,
+    }
+    for preset in (v23, r1):
+        assert set(base) <= set(preset) and preset["tabular_init_checkpoint"] == "final"
+        assert preset["use_informative_presence_stream"] is True and preset["select_best_checkpoint"] is False
+        assert "init_from" not in preset
     assert set(PRESETS) >= {"MultimodalTabularPFN_2026-12-09", "MultimodalTabularPFN_2026-12-03",
-                            "MultimodalTabularPFN_programs_round01"}
+                            "MultimodalTabularPFN_programs_round01",
+                            "MultimodalTabularPFN_programs_round01_v23chunks64_2026-12-10"}
 
 
 def test_cli_records_library_and_init_hashes_and_refuses_a_changed_library(tmp_path, monkeypatch):

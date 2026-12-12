@@ -25,11 +25,26 @@ checkpoint of ``SparseTabularCausalPFN_programs_round01``
 (``artifacts/prior_rounds/round_01/``), with tabular replay drawn from the frozen round-1
 prior library (``benchmarks/prior_rounds/library/round_01.json``) and half of the Stream-B
 episodes taking their treatment and outcome from library programs bound to the episode's
-modality-identifiable features (``stream_b_library_prob=0.5``). Its notes are read as
-lossless 64-token clause-aware chunks (feature preset
-``multimodal_presence_chunks64_2026-12-10``, ``note_chunks``), so its Stream-A episodes
-come from a cache built with ``--note-chunk-tokens 64``
-(``artifacts/mmai_v23_multimodal_cache_chunks64``). Each later round adds a
+modality-identifiable features (``stream_b_library_prob=0.5``). It reads long records:
+
+* feature preset ``multimodal_presence_chunks64_rich_2026-12-11``: every lossless 64-token
+  chunk of every note (up to 2,048 per patient, failing closed below 95% retention for 90%
+  of a cohort's patients), the 15-type note vocabulary of the record realism contract, and
+  the chunks in the note stream, pooled within each note by a learned attention score
+  (``note_chunk_pooling``) with a learned note-type embedding (``note_type_embedding``);
+* Stream C (``rich_prob=0.25``): episodes from a cache of the training-side
+  ``rich_records_v1`` corpus (``artifacts/rich_records_cache_chunks64_2026-12-11``, built by
+  ``python -m oci.longitudinal.rich_cache prepare``), treatment and outcome from the
+  round-1 library over the episode's documented columns;
+* Stream A (``v23_prob=0.125``) from the 64-token v23 cache
+  (``artifacts/mmai_v23_multimodal_cache_chunks64``) with its notes moved back by
+  last-note-to-index gaps drawn from the rich cache's training split
+  (``v23_note_day_shift``), Stream B (``multimodal_prob=0.25``), and tabular replay (the
+  remaining 3 of 8 micro-steps).
+
+``MultimodalTabularPFN_programs_round01_v23chunks64_2026-12-10`` keeps the earlier
+round-1 recipe (feature preset ``multimodal_presence_chunks64_2026-12-10``, Streams A and
+B and tabular replay, no rich corpus). Each later round adds a
 ``MultimodalTabularPFN_programs_roundNN`` preset the same way (its tabular run directory,
 its library, and, for a warm-started round, nothing else: ``--init-from`` is a launch
 flag, not a preset setting); ``scripts/train_programs_round.sh`` uses it when present.
@@ -55,6 +70,7 @@ PATH_KEYS = (
     "paraphrase_bank",
     "v23_cache_dir",
     "prior_library",
+    "rich_cache_dir",
 )
 
 _BASE_MULTIMODAL = {
@@ -167,21 +183,53 @@ PRESETS: dict[str, dict] = {
 }
 
 
+_PROGRAMS_ROUND01_V23 = {
+    **_BASE_MULTIMODAL,
+    "tabular_init_dir": "artifacts/prior_rounds/round_01/SparseTabularCausalPFN_programs_round01",
+    "tabular_init_checkpoint": "final",
+    "prior_library": "benchmarks/prior_rounds/library/round_01.json",
+    "stream_b_library_prob": 0.5,
+    "feature_preset": "multimodal_presence_chunks64_2026-12-10",
+    "v23_cache_dir": "artifacts/mmai_v23_multimodal_cache_chunks64",
+}
+
+PRESETS["MultimodalTabularPFN_programs_round01_v23chunks64_2026-12-10"] = {
+    "description": (
+        "Earlier round-1 program-prior MultimodalTabularPFN: the MultimodalTabularPFN_2026-12-09 recipe "
+        "initialized from SparseTabularCausalPFN_programs_round01 (final checkpoint), with tabular "
+        "replay from the frozen round-1 prior library, half of the Stream-B episodes driven by "
+        "library programs, and 64-token note chunks under the 320-unit cap (no rich corpus)."
+    ),
+    "train": _PROGRAMS_ROUND01_V23,
+}
+
 PRESETS["MultimodalTabularPFN_programs_round01"] = {
     "description": (
-        "Round-1 program-prior MultimodalTabularPFN: the MultimodalTabularPFN_2026-12-09 recipe "
-        "initialized from SparseTabularCausalPFN_programs_round01 (final checkpoint), with tabular "
-        "replay from the frozen round-1 prior library and half of the Stream-B episodes driven by "
-        "library programs."
+        "Round-1 program-prior MultimodalTabularPFN on long records: the round-1 settings with every "
+        "64-token note chunk (cap 2,048 per patient), learned within-note chunk pooling and note-type "
+        "embeddings, Stream-C rich-records episodes with round-1 library mechanisms, Stream-A notes "
+        "moved back by rich-corpus last-note gaps, Stream B, and tabular replay."
     ),
     "train": {
-        **_BASE_MULTIMODAL,
-        "tabular_init_dir": "artifacts/prior_rounds/round_01/SparseTabularCausalPFN_programs_round01",
-        "tabular_init_checkpoint": "final",
-        "prior_library": "benchmarks/prior_rounds/library/round_01.json",
-        "stream_b_library_prob": 0.5,
-        "feature_preset": "multimodal_presence_chunks64_2026-12-10",
-        "v23_cache_dir": "artifacts/mmai_v23_multimodal_cache_chunks64",
+        **_PROGRAMS_ROUND01_V23,
+        "feature_preset": "multimodal_presence_chunks64_rich_2026-12-11",
+        "note_chunk_pooling": True,
+        "note_type_embedding": True,
+        "v23_prob": 0.125,
+        "v23_note_day_shift": True,
+        "rich_cache_dir": "artifacts/rich_records_cache_chunks64_2026-12-11",
+        "rich_prob": 0.25,
+        "rich_train_split": "train",
+        "rich_eval_split": "monitor",
+        "rich_eval_studies": 32,
+        "rich_eval_context": 800,
+        "rich_min_context": 120,
+        "rich_max_context": 4000,
+        "rich_query_size": 128,
+        "rich_notes_only_prob": 0.40,
+        "rich_longitudinal_prob": 0.40,
+        "rich_within_cohort_prob": 0.65,
+        "rich_note_presence_prob": 0.35,
     },
 }
 

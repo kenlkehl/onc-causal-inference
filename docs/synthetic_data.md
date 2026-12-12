@@ -228,7 +228,9 @@ columns are int64. The columns whose definitions allow a missing value
 (`days_since_discharge` and the four PRO-CTCAE severity columns) are float64
 with NaN. Disease-feature columns are named `{question_id}.{finding_name}`.
 The oracle directory is for post-hoc evaluation only and never informs
-generation.
+generation. Stage 3 reads a corpus through a cache built by `python -m
+oci.longitudinal.rich_cache prepare` (Stream C,
+[longitudinal model](longitudinal_model.md)), which never opens `oracle/`.
 
 The manifest's `measurement` block gives the contract's statistics for the
 rendered notes of kept patients and for the plan:

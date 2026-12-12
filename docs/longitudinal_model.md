@@ -280,11 +280,41 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
      pooled embeddings, and the `[MASK]` anchors of every window), and numbers are parsed clause
      by clause within each chunk (`chunk_number_mentions`). On the Stream-A `mmai/v23` charts the
      selected chunks hold 96% of the note text (clauses: 46%); on the `heldout_2026-12-09` pilot,
-     all of it. The prior rounds' Stage 3 and explicit-feature methods use this preset.
+     all of it. The prior rounds' explicit-feature methods and the archived
+     `MultimodalTabularPFN_programs_round01_v23chunks64_2026-12-10` recipe use this preset.
+   - **Long records (`multimodal_presence_chunks64_rich_2026-12-11`).** The
+     `multimodal_presence_chunks64_2026-12-10` columns, set up for records of about 35 notes and
+     12,000 words per patient (`docs/design_notes/record_realism_targets_2026-12-11.md`):
+     - *Every chunk.* The per-patient cap is `max_sentences = 2,048` units. The featurizer and the
+       rich-records cache count each patient's kept and total units (`chunk_retention_summary`)
+       and fail closed (`ValueError`) unless 90% of the patients of a cohort, or of a cache split,
+       keep at least `min_chunk_retention = 0.95` of their units, that is, unless the patient at
+       the 90th percentile of record length loses at most 5% of its chunks. SentKM's MaxSim runs
+       in blocks of 131,072 unit occurrences and NumKM gathers its anchors in blocks, so memory
+       grows linearly with the units kept.
+     - *Note types.* `note_type_vocab = "contract_2026-12-11"` types every note with the 15-type
+       vocabulary of `oci/longitudinal/note_types.py`: the contract's note types, with telephone
+       and portal contacts and pathology, imaging, and molecular reports kept apart, plus
+       unclassified clinic notes. The type comes from the note's title line (`rich_records`: an
+       upper-case title such as `TELEPHONE ENCOUNTER`; `heldout_bench`: `[Day N] Title`) or, in
+       MMAI v23, from its `event_type`. The 16 note-timeline columns become 38 (8 generic, then a
+       log count and a share per type), all from day differences, so the timeline-and-cadence
+       block has 48 columns. The `heldout_bench` titles are copies (`oci` never imports
+       `heldout_bench`), checked against `heldout_bench.scaffold` by `tests/test_heldout_bench.py`;
+       the `rich_records` titles are checked against `synthetic_data.rich_records.compose` by
+       `tests/test_rich_stream_c.py`.
+     - *Chunk stream.* `note_chunk_stream = True` adds every kept chunk's embedding, with its note,
+       to the note stream, which the learned within-note pooling of Stage 3 reads.
+
+     On a fake-writer `rich_records_v1` corpus (120 patients; 343 units per patient at the
+     median, 644 at the 90th percentile, 1,459 at most), a cap of 320 keeps 50% of the units of
+     the patient at the 10th percentile of retention (68 of 120 patients truncated), 512 keeps
+     80%, 1,024 keeps all of them (2 patients truncated), and 2,048 keeps every unit.
    - **Additional presets (`EXPLICIT_FEATURE_PRESETS`):** `sent_256` (`476`), `struct_only` (`220`),
      `sent_256_lex_128` (`604`), `explicit_temp128` (`693`), `explicit_full` (`1,077`),
-     `sent_256_num_128_tfidf_192`, and `multimodal_presence_chunks64_2026-12-10` (the columns of
-     `multimodal_presence_2026-12-09`, from 64-token note chunks).
+     `sent_256_num_128_tfidf_192`, `multimodal_presence_chunks64_2026-12-10` (the columns of
+     `multimodal_presence_2026-12-09`, from 64-token note chunks), and
+     `multimodal_presence_chunks64_rich_2026-12-11` (long records, above).
    - **Production benchmark suite:** `scripts/eval_multimodal_suite.py` /
      `scripts/run_multimodal_eval_h200.sh` evaluates real OCI Stage-2 catalogs, Full-LLM
      realistic cohorts, complex out-of-family Full-LLM cohorts, and complex tabular
@@ -349,7 +379,82 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
      `note_chunk_tokens` and `sent_max_length`. Stage 3 checks that the training and validation
      caches were built with its feature preset's `note_chunk_tokens` and stops otherwise
      (`check_v23_cache_note_units`); a cache without the field counts as clause units.
-     `MultimodalTabularPFN_programs_round01` reads this cache.
+     `MultimodalTabularPFN_programs_round01` and the archived
+     `MultimodalTabularPFN_programs_round01_v23chunks64_2026-12-10` read this cache. With the
+     long-record preset, Stream-A episodes carry the chunk stream and the 15-type note timeline
+     (MMAI v23 event types mapped to the canonical types), from the cache's per-note provenance;
+     the cache keeps its 320-unit cap.
+   - **Learned within-note pooling and note types (`--note-chunk-pooling`,
+     `--note-type-embedding`; both need the note stream and default off).** With the chunk
+     stream, each note's input to the note `EventTransformer` is an attention pool of its chunk
+     embeddings (a linear score per chunk, softmax within the note, then L2 normalization)
+     instead of the cached mean; `--note-type-embedding` adds a learned embedding of the note's
+     canonical type (one extra row for unknown types). Both modules are zero-initialized and
+     created after every legacy module, so the pool starts as the mean, the type embedding as
+     zero, and every other initial weight is unchanged; a warm start from an encoder without them
+     (`--structured-init-dir`, `--init-from`) keeps them at zero. Checkpoints record both settings
+     only when they are on.
+   - **Stream-A note-day shift (`--v23-note-day-shift`, default off).** The MMAI v23 cache dates
+     every patient's last note at day 0, while evaluation records end before their index date.
+     With the shift, each Stream-A patient's notes move back by a last-note-to-index gap drawn
+     from the rich cache's training split (its own random stream, `[seed, 6007]`), and every
+     day-derived note channel (note stream times, timeline, and cadence) is rebuilt from the
+     shifted days. It needs both caches.
+   - **Stream C: rich-records episodes (`--rich-cache-dir`, `--rich-prob P`, default 0).** A
+     fraction `P` of micro-steps are episodes from a cache of a `rich_records_v1` corpus
+     (`oci/longitudinal/rich_cache.py`, built by `python -m oci.longitudinal.rich_cache prepare`,
+     below), run in the main process like Stream A:
+     - *Cache:* `prepare` encodes the corpus once under a feature preset (default
+       `multimodal_presence_chunks64_rich_2026-12-11`) into memory-mapped arrays with per-note
+       provenance: each kept chunk's embedding and note, mean-pooled note embeddings with their
+       days and timeline parts, `[MASK]`-anchored numeric mentions with their note, each note's
+       clinical 1-2gram counts over the split's vocabulary (1-2grams of at least two patients,
+       at most 50,000), the structured summary and presence vectors with each patient's
+       structured event days and encounter settings, the documented table, each patient's kept
+       and total units, the last-note-to-index gaps, and the backbone's SHA-256. A tenth of the
+       cohorts, chosen by a hash of the question ID (`--monitor-fraction`), or the cohorts named
+       by `--monitor-cohorts` form the `monitor` split and the rest `train`. It refuses a
+       non-empty output directory, writes no `manifest.json` when a split's retention fails the
+       preset's floor (`retention_failed.json` instead), and never opens the corpus's `oracle/`
+       directory or reads a column named like latent truth (`true_*`, `oracle_*`,
+       `ground_truth*`, `latent*`).
+     - *Patients:* one cohort, one cancer, or the whole split (`--rich-within-cohort-prob`,
+       default 0.65), at a log-uniform context size in `--rich-min-context`..`--rich-max-context`
+       (defaults 120 and 4,000) with `--rich-query-size` (128) query patients.
+     - *Treatment and outcome* come from the prior library, which Stream C requires
+       (`--prior-library`): a grammar or named program bound to the episode's documented
+       columns (the contract's 70 columns, plus the cohort's 8 disease-feature columns when the
+       episode holds one cohort; `causal_programs.binding.bind_to_records` with each column's
+       contract type, columns seen in under 10% of patients left out, up to 8 draws), or, in a
+       fraction `stream_c.record_program_prob` of episodes, one of the library's
+       `stream_c.record_programs`, which read the documented columns by name
+       (`causal_programs.simulate_on_records`). Training refuses a library whose record programs
+       read a column the cache does not document. Legacy macros are never drawn
+       (`sample_library_program`, as in Stream B), and an episode in which no program binds
+       within the 8 draws is skipped (`rich_skipped` in `metrics.jsonl`). The library choice
+       uses its own random stream (`[seed, 4513]`).
+     - *Note thinning* (`--rich-note-presence-prob`, default 0.35 in the preset): 40% of
+       episodes thin notes, 15% MCAR and 25% by an access collider of severity and SES
+       barriers; every note channel (note stream, chunk stream, SentKM, NumKM with recomputed
+       note positions, TF-IDF over the retained notes' per-note 1-2gram counts, the timeline and
+       cadence, and the note-dependent parts of the structured summary and presence vectors) is
+       rebuilt from the retained notes, and the documented columns computed from note metadata
+       are not revealed.
+     - *Observation mode:* `notes_only` (`--rich-notes-only-prob`, 0.40), `longitudinal`
+       (`--rich-longitudinal-prob`, 0.40: the structured summary and presence columns as
+       well), or `documented` (the rest: 30–70% of the program's columns and 5 to 39 others,
+       revealed as extracted variables, half the time with up to 30% MCAR missingness). The
+       learned temporal columns come from the note stream, as in Stream A, and `notes_only`
+       micro-steps detach the tabular head under `--detach-head-on-notes-only`.
+     - *Monitoring* (`--rich-eval-split`, default `monitor`; `--rich-eval-studies`,
+       `--rich-eval-context`) uses the `rich_records` selection seeds of
+       `benchmarks/pfn_tiers.json` and logs CATE RMSE, the zero and arm-mean baselines, within-
+       and pooled correlation, propensity and ATE error, and the same by observation mode.
+     - Stage 3 checks that the cache was built with the run's feature preset (note units, cap,
+       note-type vocabulary) and backbone. Settings record the cache's `manifest.json` SHA-256,
+       and resume refuses a changed `rich_prob`, cache, or day-shift setting. With `P = 0` and
+       the shift off, the micro-step schedule and every episode are the same as without the
+       options.
    - **No checkpoint selection (`--no-select-best-checkpoint`):** Periodic in-domain evaluations
      log diagnostics only; the final `checkpoint.pt` at step `1,500` is evaluated directly,
      matching `SparseTabularCausalPFN_2026-12-09`.
@@ -362,6 +467,11 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
 # Chunked note cache for the prior rounds' Stage 3 (64-token clause-aware chunks):
 NOTE_CHUNK_TOKENS=64 OUTPUT_DIR=artifacts/mmai_v23_multimodal_cache_chunks64 \
   ./scripts/prepare_mmai_v23_cache_h200.sh
+
+# Stream-C cache of a rich_records_v1 corpus (new, empty output directory; one GPU):
+python -m oci.longitudinal.rich_cache prepare --corpus RICH_CORPUS \
+  --output-dir artifacts/rich_records_cache_chunks64_2026-12-11 --device cuda
+python -m oci.longitudinal.rich_cache report --cache-dir artifacts/rich_records_cache_chunks64_2026-12-11
 
 # Stage 3 training (from-scratch 5-modality presence-aware 4-d clock encoder + Phase-3b co-adaptation):
 ./scripts/train_multimodal_tabular_pfn_2026-12-09.sh
@@ -395,15 +505,16 @@ preset, and the run directory's `train_args.json` records them with the code
 hashes. A run started from a preset resumes only with that preset and the same
 settings; the device and worker counts may change. Like the tabular trainer,
 training first turns off PyTorch's cuDNN attention backend
-([tabular PFN training](tabular_pfn.md)). Three presets are defined:
+([tabular PFN training](tabular_pfn.md)). Four presets are defined:
 
 | Preset | Recipe |
 |---|---|
-| `MultimodalTabularPFN_programs_round01` | The `MultimodalTabularPFN_2026-12-09` recipe initialized from `artifacts/prior_rounds/round_01/SparseTabularCausalPFN_programs_round01` (`final`), with `prior_library=benchmarks/prior_rounds/library/round_01.json`, `stream_b_library_prob=0.5`, the `multimodal_presence_chunks64_2026-12-10` feature preset, and the chunked cache `artifacts/mmai_v23_multimodal_cache_chunks64` (run by `scripts/train_programs_round.sh`) |
+| `MultimodalTabularPFN_programs_round01` | Round 1 of the prior rounds on long records (run by `scripts/train_programs_round.sh`): the `MultimodalTabularPFN_2026-12-09` recipe initialized from `artifacts/prior_rounds/round_01/SparseTabularCausalPFN_programs_round01` (`final`), with `prior_library=benchmarks/prior_rounds/library/round_01.json` and `stream_b_library_prob=0.5`; the `multimodal_presence_chunks64_rich_2026-12-11` feature preset with `note_chunk_pooling` and `note_type_embedding`; Stream C from `artifacts/rich_records_cache_chunks64_2026-12-11` (`rich_prob=0.25`, splits `train` and `monitor`, contexts 120–4,000 with 128 queries, note thinning 0.35, observation modes 0.40/0.40/0.20, within-cohort 0.65, monitor 32 studies at 800); Stream A from `artifacts/mmai_v23_multimodal_cache_chunks64` (`v23_prob=0.125`) with `v23_note_day_shift`; Stream B at `multimodal_prob=0.25`. Of the 8 micro-steps of a step, 1 is Stream A, 2 Stream C, 2 Stream B, and 3 tabular replay (during the frozen-head phase: 2, 3, 3, and none) |
+| `MultimodalTabularPFN_programs_round01_v23chunks64_2026-12-10` | The earlier round-1 recipe: the same initialization, library, and `stream_b_library_prob`, the `multimodal_presence_chunks64_2026-12-10` feature preset (64-token chunks under the 320-unit cap), and the chunked cache `artifacts/mmai_v23_multimodal_cache_chunks64`, without the rich corpus |
 | `MultimodalTabularPFN_2026-12-09` | Production recipe ([pre-registration Part A4](design_notes/pfn_sealed_preregistration_2026-12-09.md); `scripts/train_multimodal_tabular_pfn_2026-12-09.sh`): initialized from `SparseTabularCausalPFN_2026-12-09` (`final`), `multimodal_presence_2026-12-09`, `enable_presence_features=True`, `cross_modal_clock_dim=4`, exhaustive 31-subset informative-presence Stream B, Stream-A independent-sign confounding + note thinning/cadence, `select_best_checkpoint=False` |
 | `MultimodalTabularPFN_2026-12-03` | Archived 2026-12-03 recipe (3-d clock, no explicit presence block, initialized from archived `SparseTabularCausalPFN_2026-11-29`) |
 
-**Program-library training (prior rounds).** Three `multimodal_pfn train` options connect Stage 3
+**Program-library training (prior rounds).** These `multimodal_pfn train` options connect Stage 3
 to a prior round's program library ([prior rounds](prior_rounds.md)):
 
 - `--prior-library PATH` gives tabular replay and the in-loop tabular monitor a `PriorConfig`
@@ -425,6 +536,9 @@ to a prior round's program library ([prior rounds](prior_rounds.md)):
   library-or-built-in choice uses its own random stream, so built-in episodes are identical
   with or without a library, and the Stream-B monitor keeps the built-in equations so it stays
   comparable across rounds.
+- Stream C (above) draws every mechanism from the same library: its grammar and named programs,
+  bound to the documented columns, and its `stream_c.record_programs`
+  ([tabular PFN](tabular_pfn.md)).
 - `--init-from RUN_DIR_OR_CHECKPOINT` warm-starts every weight (temporal encoder, presence
   block, and tabular head) from an earlier Stage-3 checkpoint with a fresh optimizer and the new
   run's settings; the L2-SP anchor is the source head. The head's configuration and prior come
@@ -446,3 +560,6 @@ head sees the features it was trained on; with the setting off it is unchanged.
 the round's new tabular head with the previous round's temporal encoder): it refuses a dirty tree, resumes when a
 checkpoint exists, uses the round-01 presets with explicit overrides for later rounds, and
 stops with the rebuild command when Stage 3 needs a format-3 `mmai_v23` cache that is missing.
+Stage 3 of `MultimodalTabularPFN_programs_round01` also reads the Stream-C cache
+`artifacts/rich_records_cache_chunks64_2026-12-11` and stops at startup when it is missing or was
+built with other note units, cap, or backbone.

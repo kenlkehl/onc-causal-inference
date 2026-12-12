@@ -100,6 +100,36 @@ def test_schema_copies_match_their_sources():
     assert set(heldout_data.SES_GENERATORS) == set(registry.GENERATORS)
 
 
+def test_note_type_copies_match_the_scaffold():
+    """``oci.longitudinal.note_types`` copies the note types and titles of ``scaffold._encounter``."""
+    import inspect
+    import textwrap
+
+    from heldout_bench import scaffold
+    from oci.longitudinal import note_types
+
+    assert note_types.HELDOUT_NOTE_TYPES == scaffold.NOTE_TYPES
+    assert set(note_types.HELDOUT_TO_CANONICAL) == set(scaffold.NOTE_TYPES)
+    assert set(note_types.HELDOUT_TO_CANONICAL.values()) <= set(note_types.NOTE_TYPES)
+    # Titles: the capitalized description unless the encounter sets one (string or dict of strings)
+    tree = ast.parse(textwrap.dedent(inspect.getsource(scaffold._encounter)))
+    literal = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "title" for t in node.targets):
+            value = node.value
+            if isinstance(value, ast.Subscript):
+                value = value.value
+            if isinstance(value, ast.Constant):
+                literal.add(value.value)
+            elif isinstance(value, ast.Dict):
+                literal.update(v.value for v in value.values)
+    expected = {desc.capitalize() for desc in scaffold.NOTE_TYPES.values()} | literal
+    assert set(note_types.HELDOUT_NOTE_TITLES) == expected
+    for title, kind in note_types.HELDOUT_NOTE_TITLES.items():
+        canon = note_types.NOTE_TYPE_TO_ID[note_types.HELDOUT_TO_CANONICAL[kind]]
+        assert note_types.note_type_index(f"[Day -3] {title}\nBody") == canon
+
+
 def test_ceiling_column_copies_match_the_world_and_documented_view():
     import pandas as pd
 

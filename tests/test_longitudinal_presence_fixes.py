@@ -92,7 +92,8 @@ def test_note_timeline_reads_day_from_index_only_when_enabled():
 
 def test_only_the_2026_12_09_feature_presets_read_day_from_index():
     flagged = {name for name, cfg in EXPLICIT_FEATURE_PRESETS.items() if cfg.note_timeline_day_from_index}
-    assert flagged == {"multimodal_presence_2026-12-09", "multimodal_presence_chunks64_2026-12-10"}
+    assert flagged == {"multimodal_presence_2026-12-09", "multimodal_presence_chunks64_2026-12-10",
+                       "multimodal_presence_chunks64_rich_2026-12-11"}
     assert ExplicitFeatureConfig().note_timeline_day_from_index is False
     assert get_preset("MultimodalTabularPFN_2026-12-09")["train"]["feature_preset"] in flagged
     archived = get_preset("MultimodalTabularPFN_2026-12-03")["train"]["feature_preset"]

@@ -223,6 +223,11 @@ def concat_note_streams(streams: list):
     for s in streams:
         offsets.append(total)
         total += sum(s.note_lengths)
+    for name in ("chunk_embs", "chunk_note_idx", "note_type_ids"):
+        held = [getattr(s, name) is not None for s in streams]
+        if any(held) and not all(held):
+            raise ValueError(f"per-patient encodings disagree on the note stream's {name}")
+    chunks = streams[0].chunk_embs is not None and streams[0].chunk_note_idx is not None
     return NoteNumericStreamData(
         note_embs=torch.cat([s.note_embs for s in streams]),
         note_times=torch.cat([s.note_times for s in streams]),
@@ -232,6 +237,17 @@ def concat_note_streams(streams: list):
         mention_vals=torch.cat([s.mention_vals for s in streams]),
         mention_note_idx=torch.cat(
             [s.mention_note_idx.to("cpu", dtype=torch.long) + off for s, off in zip(streams, offsets)]
+        ),
+        chunk_embs=torch.cat([s.chunk_embs for s in streams]) if chunks else None,
+        chunk_note_idx=(
+            torch.cat([s.chunk_note_idx.to("cpu", dtype=torch.long) + off for s, off in zip(streams, offsets)])
+            if chunks
+            else None
+        ),
+        note_type_ids=(
+            torch.cat([s.note_type_ids.to("cpu", dtype=torch.long) for s in streams])
+            if streams[0].note_type_ids is not None
+            else None
         ),
     )
 
@@ -256,6 +272,7 @@ def merge_precomputed(parts: list):
         x_note_meta=_cat([p.x_note_meta for p in parts]),
         note_ngrams=None if ngrams[0] is None else [g for n in ngrams for g in n],
         x_presence=_cat([p.x_presence for p in parts]),
+        unit_counts=_cat([p.unit_counts for p in parts]),
     )
 
 
@@ -272,7 +289,10 @@ class PatientEncodingCache:
         self.cache: dict[str, Any] = {}
 
     def encode_patient(self, row: dict[str, Any]):
-        from oci.longitudinal.multimodal_pfn import precompute_cohort_raw_features
+        from oci.longitudinal.multimodal_pfn import (
+            feature_cfg_encode_kwargs,
+            precompute_cohort_raw_features,
+        )
 
         cfg = self.cfg
         return precompute_cohort_raw_features(
@@ -297,6 +317,7 @@ class PatientEncodingCache:
             sent_batch_size=cfg.sent_batch_size,
             sent_max_length=cfg.sent_max_length,
             note_chunk_tokens=cfg.note_chunk_tokens,
+            **feature_cfg_encode_kwargs(cfg),
         )
 
     def cohort(self, inputs: CohortInputs, rows: list[dict[str, Any]]):

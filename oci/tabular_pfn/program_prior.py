@@ -8,6 +8,8 @@ A *library* (JSON, schema ``prior_library_v1``, normally
      "padding": {"none_prob": 0.45, "max_features": 3500, ...},
      "small_p": {"p_le_5": 0.15, "p_le_10": 0.30},
      "stream_b": {"library_prob": 0.5},
+     "stream_c": {"record_program_prob": 0.25, "record_programs": [{"name": ..., "weight": 1.0,
+                                                                   "program": {<record program>}}]},
      "plugins": [{"dir": "../burned/round_01/plugins/<sha>", "sha256": {"ops.py": "<hex>"}}],
      "notes": "..."}
 
@@ -33,6 +35,16 @@ changed.
 with P <= 5 and P <= 10 (checked by :func:`library_small_p_fractions`), and
 ``stream_b.library_prob`` is the probability that a multimodal Stream-B episode takes
 its mechanism from the library (:func:`sample_library_program`).
+
+``stream_c`` (optional; default ``{"record_program_prob": 0.0, "record_programs": []}``)
+holds the record programs (``kind: "record"``) that train only through Stage 3's Stream C
+(:mod:`oci.longitudinal.rich_cache`): each entry ``{"name", "weight", "program"}`` with a
+``meta.tag`` and a distinct canonical program, and ``record_program_prob``, the probability
+that a Stream-C episode takes its mechanism from one of them (by weight) rather than from a
+grammar or named program bound to the episode's documented columns. Record programs never
+enter the grammar, so tabular draws (:func:`sample_library_study`,
+:func:`sample_library_program`) are the same with or without them, and a named macro may
+not hold a record program.
 
 ``plugins`` (optional) lists the plugin directories whose operators the grammar or the
 named programs use (burned held-out programs can carry plugins): each ``dir`` relative to
@@ -76,8 +88,8 @@ NAMED_PREFIX = "named:"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 #: ``family`` value that makes the training monitor draw small-P monitor studies.
 SMALL_P_MONITOR_FAMILY = "small_p_monitor"
-_TOP_KEYS = {"schema", "round", "name", "grammar", "padding", "small_p", "stream_b", "notes", "description",
-             "plugins"}
+_TOP_KEYS = {"schema", "round", "name", "grammar", "padding", "small_p", "stream_b", "stream_c", "notes",
+             "description", "plugins"}
 _LIBRARY_CACHE: dict[str, Library] = {}
 
 __all__ = [
@@ -88,6 +100,7 @@ __all__ = [
     "Library",
     "LibraryError",
     "PaddingPolicy",
+    "library_record_programs",
     "library_small_p_fractions",
     "load_library",
     "program_feature_count",
@@ -193,6 +206,7 @@ class Library:
     macro_weights: dict[str, float] = field(default_factory=dict)
     pad_types: _PadTypes | None = None
     plugin_ops: tuple[str, ...] = ()
+    stream_c: dict[str, Any] = field(default_factory=lambda: {"record_program_prob": 0.0, "record_programs": []})
 
     def named_label(self, program: Mapping[str, Any]) -> str | None:
         """The named macro whose inline program is ``program`` (identity of the drawn dict)."""
@@ -357,8 +371,8 @@ def _parse_library(raw: Mapping[str, Any], path: Path, sha: str) -> Library:
             if prog.get("kind") == "record":
                 raise LibraryError(
                     f"macro {mname!r}: a record program cannot be a named program; record mechanisms "
-                    "train only through the planned Stream C route (rich-records corpora), so burned "
-                    "record specs wait for it and are never relabeled as tabular programs"
+                    "train only through Stage 3's Stream C (rich-records corpora): list it under "
+                    "stream_c.record_programs, never relabeled as a tabular program"
                 )
             if prog.get("kind") != "tabular":
                 raise LibraryError(f"macro {mname!r}: named programs must be kind 'tabular'")
@@ -390,12 +404,61 @@ def _parse_library(raw: Mapping[str, Any], path: Path, sha: str) -> Library:
     stream_b = {"library_prob": _fraction(stream_b_raw, "library_prob", "stream_b")}
     if "notes" in raw and not isinstance(raw["notes"], str):
         raise LibraryError("library: notes must be a string")
+    stream_c = _parse_stream_c(raw.get("stream_c"))
     return Library(
         path=path, sha256=sha, round=rnd, name=name, grammar=grammar, padding=padding,
         small_p=small_p, stream_b=stream_b, raw=copy.deepcopy(dict(raw)), named_programs=named,
         legacy_macros=legacy, macro_weights=weights, pad_types=_PadTypes.from_grammar(raw["grammar"]),
-        plugin_ops=plugin_ops,
+        plugin_ops=plugin_ops, stream_c=stream_c,
     )
+
+
+def _parse_stream_c(raw: Any) -> dict[str, Any]:
+    """Validate a library's ``stream_c`` section (record programs for Stage 3's Stream C)."""
+    if raw is None:
+        return {"record_program_prob": 0.0, "record_programs": []}
+    if not isinstance(raw, Mapping) or sorted(raw) != ["record_program_prob", "record_programs"]:
+        raise LibraryError("library: stream_c must be {'record_program_prob': x, 'record_programs': [...]}")
+    prob = _fraction(raw, "record_program_prob", "stream_c")
+    entries = raw["record_programs"]
+    if not isinstance(entries, list):
+        raise LibraryError("library: stream_c.record_programs must be a list")
+    if prob > 0.0 and not entries:
+        raise LibraryError("library: stream_c.record_program_prob > 0 needs at least one record program")
+    names: set[str] = set()
+    hashes: dict[str, str] = {}
+    out = []
+    for i, entry in enumerate(entries):
+        where = f"stream_c.record_programs[{i}]"
+        if not isinstance(entry, Mapping) or sorted(entry) != ["name", "program", "weight"]:
+            raise LibraryError(f"{where} must be {{'name', 'weight', 'program'}}")
+        name, weight, prog = entry["name"], entry["weight"], entry["program"]
+        if not isinstance(name, str) or not name or name in names:
+            raise LibraryError(f"{where}: name must be a non-empty string not used by another entry")
+        names.add(name)
+        if not isinstance(weight, (int, float)) or isinstance(weight, bool) or not float(weight) > 0.0 \
+                or not math.isfinite(float(weight)):
+            raise LibraryError(f"{where}: weight must be a positive number")
+        if not isinstance(prog, Mapping) or prog.get("kind") != "record":
+            raise LibraryError(f"{where}: program must be a causal program of kind 'record'")
+        if not isinstance(prog.get("meta"), Mapping) or not prog["meta"].get("tag"):
+            raise LibraryError(f"{where}: record programs need a meta.tag")
+        try:
+            cp.validate(prog)
+        except cp.ProgramError as exc:
+            raise LibraryError(f"{where}: {exc}") from exc
+        sha_p = cp.program_sha256(prog)
+        if sha_p in hashes:
+            raise LibraryError(f"{where}: same canonical program as {hashes[sha_p]!r}")
+        hashes[sha_p] = name
+        out.append({"name": name, "weight": float(weight), "program": copy.deepcopy(dict(prog)),
+                    "program_sha256": sha_p})
+    return {"record_program_prob": prob, "record_programs": out}
+
+
+def library_record_programs(library: Library) -> list[dict[str, Any]]:
+    """The library's Stream-C record programs (``name``, ``weight``, ``program``, ``program_sha256``)."""
+    return [dict(e) for e in library.stream_c.get("record_programs") or []]
 
 
 def load_library(path: str | Path, *, use_cache: bool = True) -> Library:

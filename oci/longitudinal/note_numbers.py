@@ -47,6 +47,7 @@ from .note_chunks import (
     encode_pooled_lossless,
     make_note_chunker,
 )
+from .note_types import note_type_index
 
 # Exclude non-measurement numeric spans: calendar dates, hyphenated specimen/MRN IDs,
 # and numbered list bullets at the beginning of a clause ("2. Performance Status:").
@@ -321,6 +322,7 @@ def note_clauses_with_notes(
     chunker: NoteChunker | None = None,
     note_units: Sequence[Sequence[str]] | None = None,
     undated_note_days: str = "error",
+    unit_total_out: list[int] | None = None,
 ) -> tuple[list[tuple[str, int, float]], list[float]]:
     """Extract note clauses preserving chronological ``(clause, note_idx, note_pos)`` metadata.
 
@@ -333,11 +335,17 @@ def note_clauses_with_notes(
     deduplication, and ``max_sentences`` cap are the same. ``note_units`` passes chunks
     computed beforehand (one list per non-empty note, as ``chunk_cohort_notes`` returns).
     ``undated_note_days`` is :func:`compute_note_days`'s ``undated`` policy.
+
+    ``unit_total_out`` (a list) receives the number of units the patient has before the
+    ``max_sentences`` cap (after the same deduplication: within each note when ``balanced``,
+    across notes otherwise), so ``len(result) / total`` is the patient's unit retention.
     """
     valid_notes = [n for n in (notes or ()) if note_text(n)]
     note_days = compute_note_days(valid_notes, undated=undated_note_days)
     n_notes = len(valid_notes)
     if n_notes == 0:
+        if unit_total_out is not None:
+            unit_total_out.append(0)
         return [], []
 
     note_chunks = note_units
@@ -378,6 +386,11 @@ def note_clauses_with_notes(
         else:
             per_note_clauses.append((n_idx, raw))
 
+    if unit_total_out is not None:
+        if balanced:
+            unit_total_out.append(sum(len(set(clauses)) for _, clauses in per_note_clauses))
+        else:
+            unit_total_out.append(len({cl for _, clauses in per_note_clauses for cl in clauses}))
     if not per_note_clauses:
         return [], note_days
 
@@ -443,7 +456,15 @@ class NumberMentionBatch:
 
 @dataclass
 class NoteNumericStreamData:
-    """Chronological per-note embeddings + numeric mentions for ``NoteNumberTemporalEncoder``."""
+    """Chronological per-note embeddings + numeric mentions for ``NoteNumberTemporalEncoder``.
+
+    The optional chunk stream (``ExplicitFeatureConfig.note_chunk_stream``) adds every text
+    unit's embedding (``chunk_embs``, float16) with its note (``chunk_note_idx``, sorted like
+    ``mention_note_idx``) for learned pooling within each note
+    (``MultimodalPFNConfig.note_chunk_pooling``); ``note_type_ids`` holds each note's
+    canonical type (``note_types``, ``-1`` unknown) for ``note_type_embedding``. All three
+    are ``None`` in streams built without them.
+    """
 
     note_embs: torch.Tensor  # (TotalNotes, D) float32
     note_times: torch.Tensor  # (TotalNotes, 3) float32
@@ -452,6 +473,9 @@ class NoteNumericStreamData:
     mention_ctx: torch.Tensor  # (TotalMentions, D) float32
     mention_vals: torch.Tensor  # (TotalMentions,) float32
     mention_note_idx: torch.Tensor  # (TotalMentions,) long sorted in [0, TotalNotes)
+    chunk_embs: torch.Tensor | None = None  # (TotalChunks, D) float16
+    chunk_note_idx: torch.Tensor | None = None  # (TotalChunks,) long (CPU) sorted in [0, TotalNotes)
+    note_type_ids: torch.Tensor | None = None  # (TotalNotes,) long (CPU), -1 unknown
 
     @property
     def num_patients(self) -> int:
@@ -467,6 +491,9 @@ class NoteNumericStreamData:
             mention_ctx=self.mention_ctx.to(dev),
             mention_vals=self.mention_vals.to(dev),
             mention_note_idx=self.mention_note_idx.to("cpu", dtype=torch.long),
+            chunk_embs=None if self.chunk_embs is None else self.chunk_embs.to(dev),
+            chunk_note_idx=None if self.chunk_note_idx is None else self.chunk_note_idx.to("cpu", dtype=torch.long),
+            note_type_ids=None if self.note_type_ids is None else self.note_type_ids.to("cpu", dtype=torch.long),
         )
 
     def slice_patients(self, start: int, end: int) -> "NoteNumericStreamData":
@@ -480,6 +507,13 @@ class NoteNumericStreamData:
         m_idx = self.mention_note_idx.to("cpu", dtype=torch.long)
         lo = int(torch.searchsorted(m_idx, n_start, right=False).item())
         hi = int(torch.searchsorted(m_idx, n_end, right=False).item())
+        chunk_embs = chunk_idx = None
+        if self.chunk_embs is not None and self.chunk_note_idx is not None:
+            c_idx = self.chunk_note_idx.to("cpu", dtype=torch.long)
+            c_lo = int(torch.searchsorted(c_idx, n_start, right=False).item())
+            c_hi = int(torch.searchsorted(c_idx, n_end, right=False).item())
+            chunk_embs = self.chunk_embs[c_lo:c_hi]
+            chunk_idx = c_idx[c_lo:c_hi] - n_start
         return NoteNumericStreamData(
             note_embs=self.note_embs[n_start:n_end],
             note_times=self.note_times[n_start:n_end],
@@ -488,6 +522,59 @@ class NoteNumericStreamData:
             mention_ctx=self.mention_ctx[lo:hi],
             mention_vals=self.mention_vals[lo:hi],
             mention_note_idx=(m_idx[lo:hi] - n_start),
+            chunk_embs=chunk_embs,
+            chunk_note_idx=chunk_idx,
+            note_type_ids=None if self.note_type_ids is None else self.note_type_ids[n_start:n_end],
+        )
+
+    def select_notes(self, keep_global: Sequence[int], new_lengths: list[int], new_days: list[list[float]],
+                     device: str | torch.device) -> NoteNumericStreamData:
+        """The stream restricted to the notes ``keep_global`` (global indices, in order).
+
+        ``new_lengths`` and ``new_days`` describe the retained notes per patient; note times
+        are recomputed from ``new_days``, and mentions and chunks are kept with their notes.
+        """
+        dev = torch.device(device)
+        total = len(self.note_embs)
+        old_to_new = np.full(total, -1, dtype=np.int64)
+        old_to_new[np.asarray(list(keep_global), dtype=np.int64)] = np.arange(len(keep_global))
+        if not len(keep_global):
+            out = NoteNumericStreamData.empty(len(new_lengths), int(self.note_embs.shape[1]), dev)
+            out.note_days = [list(d) for d in new_days]
+            if self.chunk_embs is not None and self.chunk_note_idx is not None:
+                out.chunk_embs = self.chunk_embs[:0]
+                out.chunk_note_idx = torch.empty((0,), dtype=torch.long)
+            if self.note_type_ids is not None:
+                out.note_type_ids = torch.empty((0,), dtype=torch.long)
+            return out
+        kg = torch.as_tensor(np.asarray(list(keep_global), dtype=np.int64), device=self.note_embs.device)
+        flat_times = [t for d in new_days for t in days_to_event_times(d)]
+
+        def _remap(idx: torch.Tensor | None, *rows: torch.Tensor):
+            if idx is None:
+                return None, rows
+            cpu = idx.detach().cpu().numpy().astype(np.int64)
+            mapped = old_to_new[cpu] if len(cpu) else cpu
+            keep = mapped >= 0
+            sel = torch.from_numpy(np.flatnonzero(keep))
+            new_rows = tuple(r[sel.to(r.device)] for r in rows)
+            return torch.from_numpy(mapped[keep]).to(dtype=torch.long), new_rows
+
+        m_idx, (m_ctx, m_vals) = _remap(self.mention_note_idx, self.mention_ctx, self.mention_vals)
+        c_idx, c_rows = (None, (None,))
+        if self.chunk_embs is not None and self.chunk_note_idx is not None:
+            c_idx, c_rows = _remap(self.chunk_note_idx, self.chunk_embs)
+        return NoteNumericStreamData(
+            note_embs=self.note_embs[kg],
+            note_times=torch.tensor(flat_times, device=dev, dtype=torch.float32).reshape(-1, 3),
+            note_days=[list(d) for d in new_days],
+            note_lengths=list(new_lengths),
+            mention_ctx=m_ctx,
+            mention_vals=m_vals,
+            mention_note_idx=m_idx,
+            chunk_embs=c_rows[0],
+            chunk_note_idx=c_idx,
+            note_type_ids=None if self.note_type_ids is None else self.note_type_ids[kg.cpu()],
         )
 
     @staticmethod
@@ -502,6 +589,56 @@ class NoteNumericStreamData:
             mention_vals=torch.empty((0,), device=dev, dtype=torch.float32),
             mention_note_idx=torch.empty((0,), device="cpu", dtype=torch.long),
         )
+
+
+#: Share of a cohort's patients that must meet ``min_chunk_retention`` (the patient at the 90th
+#: percentile of unit count, since retention under a cap falls with record length).
+RETENTION_PATIENT_SHARE = 0.90
+
+
+def chunk_retention_summary(unit_counts) -> dict[str, Any]:
+    """Unit retention of a cohort from per-patient ``(kept, total)`` counts.
+
+    Returns patients, kept and total units, the retention of the patient at the 10th
+    percentile of retention (``p10``, the long-record end), the median, the minimum, the
+    mean, the number of patients below full retention, and the 50th and 90th percentiles of
+    the total unit count.
+    """
+    arr = np.asarray(unit_counts.cpu() if hasattr(unit_counts, "cpu") else unit_counts, dtype=np.float64)
+    arr = arr.reshape(-1, 2)
+    if len(arr) == 0:
+        return {"patients": 0, "kept_units": 0, "total_units": 0, "p10": 1.0, "median": 1.0, "min": 1.0,
+                "mean": 1.0, "patients_truncated": 0, "units_p50": 0.0, "units_p90": 0.0}
+    kept, total = arr[:, 0], arr[:, 1]
+    ret = np.where(total > 0, kept / np.maximum(total, 1.0), 1.0)
+    return {
+        "patients": len(arr),
+        "kept_units": int(kept.sum()),
+        "total_units": int(total.sum()),
+        "p10": float(np.quantile(ret, 1.0 - RETENTION_PATIENT_SHARE)),
+        "median": float(np.median(ret)),
+        "min": float(ret.min()),
+        "mean": float(ret.mean()),
+        "patients_truncated": int((kept < total).sum()),
+        "units_p50": float(np.quantile(total, 0.5)),
+        "units_p90": float(np.quantile(total, 0.9)),
+    }
+
+
+def check_chunk_retention(unit_counts, min_retention: float, *, where: str = "cohort") -> dict[str, Any]:
+    """Fail closed (``ValueError``) unless 90% of the patients keep ``min_retention`` of their units.
+
+    ``unit_counts`` holds ``(kept, total)`` per patient. Returns :func:`chunk_retention_summary`.
+    """
+    summary = chunk_retention_summary(unit_counts)
+    if min_retention > 0.0 and summary["p10"] < float(min_retention):
+        raise ValueError(
+            f"{where}: note-unit retention {summary['p10']:.4f} at the 10th percentile of patients is below "
+            f"min_chunk_retention={min_retention:g} (median {summary['median']:.4f}, min {summary['min']:.4f}, "
+            f"{summary['patients_truncated']} of {summary['patients']} patients truncated; 90th percentile "
+            f"of units per patient {summary['units_p90']:.0f}); raise max_sentences"
+        )
+    return summary
 
 
 def slice_number_mention_batch(nb: NumberMentionBatch, start: int, end: int) -> NumberMentionBatch:
@@ -649,6 +786,9 @@ def encode_cohort_notes_and_numbers(
     max_length: int = 96,
     note_chunk_tokens: int = 0,
     undated_note_days: str = "error",
+    need_chunk_stream: bool = False,
+    need_note_types: bool = False,
+    unit_counts_out: list[tuple[int, int]] | None = None,
 ) -> tuple[
     SentenceBatch | None,
     SentenceBatch | None,
@@ -665,6 +805,12 @@ def encode_cohort_notes_and_numbers(
     encodes both without truncation; ``0`` keeps the legacy clause units, whose encoder
     passes cut text at ``max_length`` tokens. ``undated_note_days`` is
     :func:`compute_note_days`'s ``undated`` policy (``"error"``: every note needs a day).
+
+    With ``need_note_stream``, ``need_chunk_stream`` adds every selected unit's embedding and
+    note to the stream (``chunk_embs``, ``chunk_note_idx``) and ``need_note_types`` each
+    note's canonical type (``note_type_ids``, :func:`note_types.note_type_index`).
+    ``unit_counts_out`` (a list) receives ``(kept, total)`` units per patient, ``total``
+    counted before the ``max_sentences`` cap (:func:`note_clauses_with_notes`).
     """
     dev = torch.device(device)
     n_pats = len(rows)
@@ -679,6 +825,7 @@ def encode_cohort_notes_and_numbers(
     per_pat_latest: list[list[str]] | None = [] if (need_sent and need_latest_sent) else None
 
     cohort_units = chunk_cohort_notes(rows, chunker) if chunker is not None else None
+    unit_totals: list[int] | None = [] if unit_counts_out is not None else None
     for p_i, row in enumerate(rows):
         notes = row.get("notes") or ()
         units = cohort_units[p_i] if cohort_units is not None else None
@@ -690,7 +837,10 @@ def encode_cohort_notes_and_numbers(
             balanced=balanced_sentences,
             note_units=units,
             undated_note_days=undated_note_days,
+            unit_total_out=unit_totals,
         )
+        if unit_counts_out is not None:
+            unit_counts_out.append((len(clauses_meta), int(unit_totals[-1])))
         per_pat_clauses.append(clauses_meta)
         per_pat_days.append(note_days)
         if per_pat_latest is not None:
@@ -890,6 +1040,11 @@ def encode_cohort_notes_and_numbers(
         total_notes = sum(note_lengths)
         if total_notes == 0:
             note_stream = NoteNumericStreamData.empty(n_pats, hidden_size, dev)
+            if need_chunk_stream:
+                note_stream.chunk_embs = torch.empty((0, hidden_size), device=dev, dtype=torch.float16)
+                note_stream.chunk_note_idx = torch.empty((0,), dtype=torch.long)
+            if need_note_types:
+                note_stream.note_type_ids = torch.empty((0,), dtype=torch.long)
         else:
             pat_note_base = np.zeros(n_pats, dtype=np.int64)
             if n_pats > 1:
@@ -936,6 +1091,28 @@ def encode_cohort_notes_and_numbers(
                 m_vals = torch.empty((0,), device=dev, dtype=torch.float32)
                 m_gnote = torch.empty((0,), device="cpu", dtype=torch.long)
 
+            chunk_embs = chunk_note_idx = None
+            if need_chunk_stream:
+                c_sid, c_gn = [], []
+                for p_i, clauses in enumerate(per_pat_clauses):
+                    base = int(pat_note_base[p_i])
+                    n_len = note_lengths[p_i]
+                    for cl, n_idx, _ in clauses:
+                        sid = sent_text_to_id.get(cl)
+                        if sid is not None and 0 <= n_idx < n_len:
+                            c_sid.append(sid)
+                            c_gn.append(base + n_idx)
+                order_c = np.argsort(np.asarray(c_gn, dtype=np.int64), kind="stable")
+                c_sid_t = torch.tensor(np.asarray(c_sid, dtype=np.int64)[order_c], device=dev, dtype=torch.long)
+                chunk_note_idx = torch.from_numpy(np.asarray(c_gn, dtype=np.int64)[order_c])
+                src = sent_unique_embs if sent_unique_embs is not None else note_embs.new_empty((0, hidden_size))
+                chunk_embs = src[c_sid_t].to(torch.float16)
+            note_type_ids = None
+            if need_note_types:
+                note_type_ids = torch.tensor(
+                    [note_type_index(n) for row in rows for n in (row.get("notes") or ()) if note_text(n)],
+                    dtype=torch.long,
+                )
             note_stream = NoteNumericStreamData(
                 note_embs=note_embs,
                 note_times=note_times,
@@ -944,6 +1121,9 @@ def encode_cohort_notes_and_numbers(
                 mention_ctx=m_ctx,
                 mention_vals=m_vals,
                 mention_note_idx=m_gnote,
+                chunk_embs=chunk_embs,
+                chunk_note_idx=chunk_note_idx,
+                note_type_ids=note_type_ids,
             )
 
     return (
@@ -1025,9 +1205,20 @@ def _project_mentions_to_matrix(
     *,
     tau: float = 0.65,
     chunk_mentions: int = 65536,
+    emb_index: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Deterministically route each mention to its best centroid (>= tau), emitting latest scalar or NaN."""
+    """Deterministically route each mention to its best centroid (>= tau), emitting latest scalar or NaN.
+
+    With ``emb_index``, ``embs`` holds unique embeddings and mention ``i`` uses row
+    ``emb_index[i]``, gathered one chunk at a time (same chunk shapes, bounded memory).
+    """
     dev = centroids.device
+
+    def _chunk(start: int, end: int) -> torch.Tensor:
+        if emb_index is None:
+            return embs[start:end]
+        return embs[emb_index[start:end]]
+
     k = len(centroids)
     if num_patients == 0 or k == 0:
         return torch.full((num_patients, k), float("nan"), device=dev, dtype=torch.float32)
@@ -1041,7 +1232,7 @@ def _project_mentions_to_matrix(
     # Pass 1: find exact winning priority score (sim + 0.15 * note_pos) per (patient, cluster)
     for start in range(0, m_tot, chunk_mentions):
         end = min(m_tot, start + chunk_mentions)
-        sims = embs[start:end] @ centroids.T
+        sims = _chunk(start, end) @ centroids.T
         best_sim, best_c = sims.max(dim=1)
         keep = best_sim >= float(tau)
         if not keep.any():
@@ -1055,7 +1246,7 @@ def _project_mentions_to_matrix(
     val_cnt = torch.zeros((n_cells,), device=dev, dtype=torch.float32)
     for start in range(0, m_tot, chunk_mentions):
         end = min(m_tot, start + chunk_mentions)
-        sims = embs[start:end] @ centroids.T
+        sims = _chunk(start, end) @ centroids.T
         best_sim, best_c = sims.max(dim=1)
         keep = best_sim >= float(tau)
         if not keep.any():
@@ -1135,8 +1326,13 @@ def fit_and_project_num_km(
     max_pool: int = 8192,
     n_iter: int = 12,
     return_labels: bool = False,
+    gather_chunks: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, list[str]]:
-    """Fit context-only ``NumKM`` centroids and project context & query to explicit float32 + NaN."""
+    """Fit context-only ``NumKM`` centroids and project context & query to explicit float32 + NaN.
+
+    ``gather_chunks`` gathers mention embeddings one projection chunk at a time instead of
+    materializing every mention's embedding (the rich preset's long records).
+    """
     dev = ctx_nb.unique_embs.device
     n_ctx = ctx_nb.num_patients
     n_q = q_nb.num_patients
@@ -1178,19 +1374,28 @@ def fit_and_project_num_km(
     centroids = _fit_spherical_kmeans(pool_embs, num_km_k, weights=pool_w, n_iter=n_iter)
     k_eff = len(centroids)
 
-    ctx_embs_flat = ctx_nb.unique_embs[ctx_nb.flat_emb_idx]
-    q_embs_flat = (
-        q_nb.unique_embs[q_nb.flat_emb_idx]
-        if len(q_nb.flat_emb_idx) > 0
-        else ctx_nb.unique_embs.new_empty((0, ctx_nb.unique_embs.shape[1]))
-    )
-
-    X_ctx = _project_mentions_to_matrix(
-        ctx_embs_flat, ctx_nb.values, ctx_nb.patient_ids, ctx_nb.note_pos, n_ctx, centroids, tau=tau
-    )
-    X_q = _project_mentions_to_matrix(
-        q_embs_flat, q_nb.values, q_nb.patient_ids, q_nb.note_pos, n_q, centroids, tau=tau
-    )
+    if gather_chunks:
+        X_ctx = _project_mentions_to_matrix(
+            ctx_nb.unique_embs, ctx_nb.values, ctx_nb.patient_ids, ctx_nb.note_pos, n_ctx, centroids,
+            tau=tau, emb_index=ctx_nb.flat_emb_idx,
+        )
+        X_q = _project_mentions_to_matrix(
+            q_nb.unique_embs, q_nb.values, q_nb.patient_ids, q_nb.note_pos, n_q, centroids,
+            tau=tau, emb_index=q_nb.flat_emb_idx,
+        )
+    else:
+        ctx_embs_flat = ctx_nb.unique_embs[ctx_nb.flat_emb_idx]
+        q_embs_flat = (
+            q_nb.unique_embs[q_nb.flat_emb_idx]
+            if len(q_nb.flat_emb_idx) > 0
+            else ctx_nb.unique_embs.new_empty((0, ctx_nb.unique_embs.shape[1]))
+        )
+        X_ctx = _project_mentions_to_matrix(
+            ctx_embs_flat, ctx_nb.values, ctx_nb.patient_ids, ctx_nb.note_pos, n_ctx, centroids, tau=tau
+        )
+        X_q = _project_mentions_to_matrix(
+            q_embs_flat, q_nb.values, q_nb.patient_ids, q_nb.note_pos, n_q, centroids, tau=tau
+        )
 
     # Order centroids by context coverage (most observed clinical variables first)
     ctx_obs = torch.isfinite(X_ctx).sum(dim=0)

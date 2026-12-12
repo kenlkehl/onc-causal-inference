@@ -50,6 +50,14 @@ padded with extra noise columns under the library's `padding` policy, so one lib
 small and very large P. `small_p` records the targets for the share of studies with P ≤ 5 and
 P ≤ 10 (`library_small_p_fractions`); `stream_b.library_prob` is the share of Stage-3 Stream-B
 episodes that take their mechanism from the library ([longitudinal model](longitudinal_model.md)).
+The optional `stream_c` section holds `record_program_prob`, the share of Stage-3 Stream-C
+episodes (rich-records corpora) that use a record program, and `record_programs`, a list of
+`{"name", "weight", "program"}` entries: distinct non-empty names, positive weights, and valid
+`causal_programs` programs of kind `record` with a `meta.tag`, no two with the same canonical
+SHA-256 (`library_record_programs`); a positive share needs at least one entry, and a library
+without the section has none. Tabular training and `sample_library_program` never draw them,
+and a record-kind named program is refused: record programs enter a library only through
+`stream_c`.
 `plugins` lists the plugin directories whose operators the grammar or named programs use (each
 `{"dir": PATH, "sha256": {FILE: HEX}}`, `dir` relative to the library file's directory, every
 `.py` file listed); loading the library checks the hashes and registers the operators in every

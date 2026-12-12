@@ -309,9 +309,11 @@ of 2 or 5 percentage points in each selected weakness's event), target bands wit
 confirmation seeds, a replay budget, and a map from feedback tags to profiled events. The profiler
 reads its event definitions, tolerances, and seeds, scores each candidate's distance outside the
 target bands and its guardrails against the baseline, and orders the candidates by the rule in
-`comparison.md`. The policy and profiles never enter `program.json` or a clean room. Burned record
-programs are deferred to Stage-3's planned rich-records route (Stream C): a library refuses a
-record-kind named program.
+`comparison.md`. The policy and profiles never enter `program.json` or a clean room. A library
+refuses a record-kind named program; record programs enter a library only through its `stream_c`
+section, which Stage-3 Stream C (rich-records corpora) reads ([tabular PFN](tabular_pfn.md),
+[longitudinal model](longitudinal_model.md)). The designer's instructions and the update policy
+still list burned record programs as deferred to Stream C.
 
 ## Who sees what
 

@@ -87,6 +87,7 @@ from .note_numbers import (
     project_cached_num_km,
     project_dedup_tfidf_from_dense,
 )
+from .note_types import NOTE_TYPE_VOCABS, RICH_TIMELINE_DIM, rich_timeline_features_from_parts, v23_type_to_canonical
 
 DEFAULT_V23_ROOT = Path("/ksg/kehl_mm_data/mmai/v23/data/no_phi")
 DEFAULT_V23_NOTES_PARQUET = (
@@ -119,6 +120,8 @@ CACHE_FORMAT_VERSION = 3
 #: word count, and the ISO-date proleptic ordinal (0 when the note is undated).
 NOTE_TIMELINE_PARTS_DIM = 3
 TIMELINE_META_DIM = 16
+#: Random-stream tag of the Stream-A note-day shift (``sample_episode(note_day_shift_gaps=...)``).
+NOTE_DAY_SHIFT_RNG_TAG = 6007
 TIMELINE_CADENCE_META_DIM = TIMELINE_META_DIM + NOTE_CADENCE_SIZE  # 26
 V23_DGP_MODES = ("sparse_clinical", "null_hte", "epistatic_subgroup", "dense_nonlinear")
 
@@ -2487,10 +2490,28 @@ class MMAIv23EpisodeStore:
         return torch.from_numpy(dense).to(device)
 
     def _gather_note_stream(
-        self, indices: np.ndarray, device: torch.device
+        self,
+        indices: np.ndarray,
+        device: torch.device,
+        *,
+        include_chunks: bool = False,
+        include_types: bool = False,
+        day_shift: np.ndarray | None = None,
     ) -> NoteNumericStreamData:
+        """Note stream of ``indices``. ``include_chunks`` adds every cached text unit with its
+        note (the chunk stream), ``include_types`` each note's canonical type
+        (:func:`~oci.longitudinal.note_types.v23_type_to_canonical`; both need per-note
+        provenance), and ``day_shift`` subtracts a per-patient gap from the note days."""
         assert self.has_note_stream_cache
+        if (include_chunks or include_types) and not self.has_note_provenance_cache:
+            raise ValueError(
+                f"the chunk stream and note types need per-note provenance (cache format 3) in "
+                f"{self.cache_dir / self.split}; rebuild the cache with `prepare`"
+            )
         dim = int(self.note_embs.shape[1])
+        c_e_chunks: list[np.ndarray] = []
+        c_gn_chunks: list[np.ndarray] = []
+        t_chunks: list[np.ndarray] = []
         note_e_chunks: list[np.ndarray] = []
         note_days_lists: list[list[float]] = []
         note_lengths: list[int] = []
@@ -2501,16 +2522,31 @@ class MMAIv23EpisodeStore:
         m_gn_chunks: list[np.ndarray] = []
         note_base = 0
 
-        for p_idx in indices:
+        for p_i, p_idx in enumerate(indices):
             n0 = int(self.note_offsets[p_idx])
             n1 = int(self.note_offsets[p_idx + 1])
             n_len = n1 - n0
             note_lengths.append(n_len)
             if n_len > 0:
                 note_e_chunks.append(np.asarray(self.note_embs[n0:n1], dtype=np.float32))
-                d_arr = np.asarray(self.note_days[n0:n1], dtype=np.float32).tolist()
+                if day_shift is None:
+                    d_arr = np.asarray(self.note_days[n0:n1], dtype=np.float32).tolist()
+                else:
+                    d_arr = (np.asarray(self.note_days[n0:n1], dtype=np.float32)
+                             - np.float32(day_shift[p_i])).tolist()
                 note_days_lists.append(d_arr)
                 flat_times.extend(days_to_event_times(d_arr))
+                if include_types:
+                    t_chunks.append(np.asarray(
+                        [v23_type_to_canonical(int(t)) for t in self.note_timeline_parts[n0:n1, 0]], dtype=np.int64
+                    ))
+                if include_chunks:
+                    s0, s1 = int(self.sent_offsets[p_idx]), int(self.sent_offsets[p_idx + 1])
+                    if s1 > s0:
+                        loc = np.clip(np.asarray(self.sent_note_local[s0:s1], dtype=np.int64), 0, n_len - 1)
+                        order = np.argsort(loc, kind="stable")
+                        c_e_chunks.append(np.asarray(self.sent_embs[s0:s1])[order])
+                        c_gn_chunks.append(loc[order] + note_base)
 
                 m0 = int(self.num_offsets[p_idx])
                 m1 = int(self.num_offsets[p_idx + 1])
@@ -2548,7 +2584,7 @@ class MMAIv23EpisodeStore:
             m_val_t = torch.empty((0,), device=device, dtype=torch.float32)
             m_gn_t = torch.empty((0,), device="cpu", dtype=torch.long)
 
-        return NoteNumericStreamData(
+        out = NoteNumericStreamData(
             note_embs=note_embs_t,
             note_times=note_times_t,
             note_days=note_days_lists,
@@ -2557,6 +2593,16 @@ class MMAIv23EpisodeStore:
             mention_vals=m_val_t,
             mention_note_idx=m_gn_t,
         )
+        if include_chunks:
+            out.chunk_embs = (torch.from_numpy(np.concatenate(c_e_chunks, axis=0)).to(device)
+                              if c_e_chunks else torch.empty((0, int(self.sent_embs.shape[1])), device=device,
+                                                             dtype=torch.float16))
+            out.chunk_note_idx = (torch.from_numpy(np.concatenate(c_gn_chunks).astype(np.int64))
+                                  if c_gn_chunks else torch.empty((0,), dtype=torch.long))
+        if include_types:
+            out.note_type_ids = (torch.from_numpy(np.concatenate(t_chunks).astype(np.int64))
+                                 if t_chunks else torch.empty((0,), dtype=torch.long))
+        return out
 
     def _thin_note_stream_and_cadence(
         self,
@@ -2625,6 +2671,10 @@ class MMAIv23EpisodeStore:
                 new_times_flat.extend(days_to_event_times(p_days))
             cad[p_i] = note_cadence_stats(p_days, numeric_mention_count=p_mentions)
 
+        if ns.chunk_embs is not None or ns.note_type_ids is not None:
+            # Chunk stream or note types: keep them with their notes
+            thinned = ns.select_notes(keep_global, new_lengths, new_days, device)
+            return (thinned, cad, kept_all) if return_kept else (thinned, cad)
         if not keep_global:
             empty_ns = NoteNumericStreamData.empty(n_pats, int(ns.note_embs.shape[1]), device)
             return (empty_ns, cad, kept_all) if return_kept else (empty_ns, cad)
@@ -2659,6 +2709,25 @@ class MMAIv23EpisodeStore:
             mention_note_idx=new_m_idx,
         )
         return (thinned, cad, kept_all) if return_kept else (thinned, cad)
+
+    def _rich_timeline_rows(self, sel: np.ndarray, kept: list[list[int]] | None) -> np.ndarray:
+        """Rich note timeline (``note_types.RICH_TIMELINE_DIM`` columns, canonical note types)
+        per selected patient over all notes (``kept`` None) or the retained notes."""
+        assert self.has_note_provenance_cache
+        rows = np.zeros((len(sel), RICH_TIMELINE_DIM), dtype=np.float32)
+        for i, p_idx in enumerate(sel):
+            n0, n1 = int(self.note_offsets[p_idx]), int(self.note_offsets[p_idx + 1])
+            parts = np.asarray(self.note_timeline_parts[n0:n1], dtype=np.int64).reshape(-1, NOTE_TIMELINE_PARTS_DIM)
+            if kept is not None:
+                parts = parts[np.asarray(kept[i], dtype=np.int64)]
+            if not len(parts):
+                continue
+            rows[i] = rich_timeline_features_from_parts(
+                [v23_type_to_canonical(int(t)) for t in parts[:, 0]],
+                parts[:, 1].tolist(),
+                [float(o) for o in parts[:, 2] if o > 0],
+            )
+        return rows
 
     def _thinned_timeline_rows(self, sel: np.ndarray, kept: list[list[int]]) -> np.ndarray:
         """16 timeline features per selected patient, recomputed over the retained notes only."""
@@ -2759,8 +2828,22 @@ class MMAIv23EpisodeStore:
         dgp_mode: str | None = None,
         prior: PriorConfig = PriorConfig(),
         unmeasured_conf_sign: str = "same",
+        include_chunk_stream: bool = False,
+        note_type_vocab: str = "",
+        note_day_shift_gaps: np.ndarray | None = None,
     ) -> dict[str, Any]:
         """Sample one long-note MMAI v23 causal study directly onto ``device``.
+
+        ``include_chunk_stream`` adds every cached text unit to the note stream (for learned
+        pooling within each note) and ``note_type_vocab`` (``note_types.NOTE_TYPE_VOCAB``)
+        gives the note stream each note's canonical type and replaces the 16 timeline columns
+        with the rich timeline over canonical types; both need per-note provenance (format
+        3). ``note_day_shift_gaps`` (for example the training rich corpus's last-note-to-index
+        gaps, ``rich_cache.rich_cache_last_note_gaps``) moves each patient's notes back by a
+        gap drawn from it (a separate random stream, so every other draw is unchanged), since
+        the cache dates every patient's last note at day 0: the note times and cadence are
+        computed from the shifted days, and the timeline columns depend only on differences
+        between note days. With the defaults episodes are unchanged.
 
         ``unmeasured_conf_sign`` (``"same"`` or ``"independent"``) sets the signs
         of the optional unmeasured confounder; see :func:`_add_unmeasured_confounder`.
@@ -2787,11 +2870,25 @@ class MMAIv23EpisodeStore:
                     f"(sent_note_local.int16.npy, note_timeline_parts.int32.npy) in "
                     f"{self.cache_dir / self.split}; rebuild the cache with `prepare`"
                 )
+        if note_type_vocab and note_type_vocab not in NOTE_TYPE_VOCABS:
+            raise ValueError(f"note_type_vocab must be one of {NOTE_TYPE_VOCABS}")
+        if (include_chunk_stream or note_type_vocab) and not self.has_note_provenance_cache:
+            raise ValueError(
+                f"include_chunk_stream and note_type_vocab need per-note provenance sidecars in "
+                f"{self.cache_dir / self.split}; rebuild the cache with `prepare`"
+            )
         dev = torch.device(device)
         rng = np.random.default_rng(seed)
         n_tot = min(int(n_ctx + n_q), self.num_patients)
         eff_q = min(int(n_q), max(1, n_tot // 5))
         eff_ctx = n_tot - eff_q
+        day_shift = None
+        if note_day_shift_gaps is not None:
+            gaps = np.asarray(note_day_shift_gaps, dtype=np.float64)
+            if not len(gaps) or not np.isfinite(gaps).all() or (gaps < 0).any():
+                raise ValueError("note_day_shift_gaps must be a non-empty array of finite gaps >= 0")
+            shift_rng = np.random.default_rng([int(seed), NOTE_DAY_SHIFT_RNG_TAG])
+            day_shift = gaps[shift_rng.integers(0, len(gaps), size=n_tot)].astype(np.float32)
 
         # 1. Sample cohort: 65% realistic single-cancer study (when group is large enough) vs 35% pan-cancer
         eligible_groups = [
@@ -2842,7 +2939,10 @@ class MMAIv23EpisodeStore:
         kept_notes: list[list[int]] | None = None
         note_stream_ctx = note_stream_q = None
         if (include_note_stream or include_note_cadence) and self.has_note_stream_cache:
-            ns_all = self._gather_note_stream(sel, dev)
+            ns_all = self._gather_note_stream(
+                sel, dev, include_chunks=bool(include_chunk_stream and include_note_stream),
+                include_types=bool(note_type_vocab and include_note_stream), day_shift=day_shift,
+            )
             keep_probs = None
             if note_presence_prob > 0.0:
                 thin_u = float(rng.random())
@@ -2867,10 +2967,14 @@ class MMAIv23EpisodeStore:
 
         # Optionally append observed note-cadence/burst/dropout features into F_std so
         # Stream-A's nonlinear & interacting equations exercise note-level informative presence.
-        tl_all = self.timeline_meta[sel].copy()
-        if kept_notes is not None:
-            # Thinned episode: all 16 timeline columns over the retained notes only
-            tl_all = self._thinned_timeline_rows(sel, kept_notes)
+        if note_type_vocab:
+            # Rich timeline over canonical note types (all notes, or the retained ones)
+            tl_all = self._rich_timeline_rows(sel, kept_notes)
+        else:
+            tl_all = self.timeline_meta[sel].copy()
+            if kept_notes is not None:
+                # Thinned episode: all 16 timeline columns over the retained notes only
+                tl_all = self._thinned_timeline_rows(sel, kept_notes)
         n_orig_valid = len(valid_arr)
         pres_loc_start = n_orig_valid
         if note_presence_prob > 0.0 and cad_all_np is not None and rng.random() < note_presence_prob:
@@ -3192,8 +3296,15 @@ def evaluate_on_v23(
     notes_only_prob: float = 0.55,
     prior: PriorConfig = PriorConfig(),
     unmeasured_conf_sign: str = "same",
+    include_chunk_stream: bool = False,
+    note_type_vocab: str = "",
+    note_day_shift_gaps: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Evaluate a ``SparseTabularCausalPFN`` or ``MultimodalTabularPFN`` on ``mmai/v23``."""
+    """Evaluate a ``SparseTabularCausalPFN`` or ``MultimodalTabularPFN`` on ``mmai/v23``.
+
+    ``include_chunk_stream``, ``note_type_vocab``, and ``note_day_shift_gaps`` are passed to
+    :meth:`MMAIv23EpisodeStore.sample_episode` (the chunk stream only with the note stream).
+    """
     was_training = tabular_head.training
     tabular_head.eval()
     device = tabular_head.centers.device
@@ -3239,6 +3350,9 @@ def evaluate_on_v23(
             numeric_factor_boost=numeric_factor_boost,
             prior=prior,
             unmeasured_conf_sign=unmeasured_conf_sign,
+            include_chunk_stream=bool(include_chunk_stream and use_note_stream),
+            note_type_vocab=note_type_vocab,
+            note_day_shift_gaps=note_day_shift_gaps,
         )
         if use_note_stream and ep.get("note_stream_ctx") is not None:
             ol, pl, sc, _ = tabular_head.forward_notes_only_from_explicit(

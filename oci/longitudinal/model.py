@@ -984,8 +984,12 @@ def _fit_lexical_basis(lex_ctx, max_dim):
 
 
 @torch.no_grad()
-def _project_sentence_maxsim(sent_batch, centroids):
-    """Per-patient maximum cosine similarity to each study-specific sentence prototype."""
+def _project_sentence_maxsim(sent_batch, centroids, *, block: int = 0):
+    """Per-patient maximum cosine similarity to each study-specific sentence prototype.
+
+    ``block > 0`` scores the sentence occurrences ``block`` at a time, so memory stays
+    ``O(block * K)`` instead of ``O((U + M) * K)``; ``block = 0`` is the one-pass computation.
+    """
     n_pat = sent_batch.num_patients
     k = centroids.shape[0]
     device = centroids.device
@@ -993,6 +997,15 @@ def _project_sentence_maxsim(sent_batch, centroids):
         return torch.zeros((n_pat, k), device=device, dtype=torch.float32)
     if len(sent_batch.flat_idx) == 0 or len(sent_batch.unique_embs) == 0:
         return torch.zeros((n_pat, k), device=device, dtype=torch.float32)
+    if block > 0:
+        out = torch.full((n_pat, k), float("-inf"), device=device, dtype=torch.float32)
+        cent_t = centroids.float().T
+        for start in range(0, len(sent_batch.flat_idx), int(block)):
+            f_idx = sent_batch.flat_idx[start : start + int(block)]
+            vals = sent_batch.unique_embs[f_idx].float() @ cent_t
+            idx = sent_batch.patient_ids[start : start + int(block)].unsqueeze(-1).expand(-1, k)
+            out.scatter_reduce_(0, idx, vals, reduce="amax", include_self=True)
+        return torch.where(torch.isfinite(out), out, torch.zeros_like(out))
 
     sim_uniq = sent_batch.unique_embs.float() @ centroids.T  # (U, K)
     vals = sim_uniq[sent_batch.flat_idx]  # (M, K)
@@ -1005,8 +1018,11 @@ def _project_sentence_maxsim(sent_batch, centroids):
 
 
 @torch.no_grad()
-def _fit_sentence_concepts(ctx_sent, max_dim, *, max_pool=4096, n_iter=10):
-    """Unsupervised, permutation-invariant spherical k-means prototypes on context sentences."""
+def _fit_sentence_concepts(ctx_sent, max_dim, *, max_pool=4096, n_iter=10, maxsim_block=0):
+    """Unsupervised, permutation-invariant spherical k-means prototypes on context sentences.
+
+    ``maxsim_block`` is :func:`_project_sentence_maxsim`'s ``block``.
+    """
     if ctx_sent is None or len(ctx_sent.unique_embs) == 0 or max_dim <= 0:
         return None, None, None
     pool = ctx_sent.unique_embs.float()
@@ -1041,7 +1057,7 @@ def _fit_sentence_concepts(ctx_sent, max_dim, *, max_pool=4096, n_iter=10):
             norms = new_c.norm(dim=1, keepdim=True)
         centroids = new_c / norms.clamp_min(1e-8)
 
-    raw_ctx = _project_sentence_maxsim(ctx_sent, centroids)
+    raw_ctx = _project_sentence_maxsim(ctx_sent, centroids, block=maxsim_block)
     mu = raw_ctx.mean(dim=0, keepdim=True)
     rms = (raw_ctx - mu).square().mean().sqrt().clamp_min(1e-4)
     return centroids, mu, rms

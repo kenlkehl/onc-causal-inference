@@ -257,6 +257,10 @@ are refused). `plan` profiles simulated records without a writer, `generate`
 renders a resumable corpus (`--fake-writer` for dry runs), and `report`
 summarizes its manifest. See
 [Synthetic data](docs/synthetic_data.md#rich-multi-note-training-records).
+`python -m oci.longitudinal.rich_cache prepare` encodes such a corpus once for
+Stage-3 training (Stream C), with every 64-token note chunk and per-note
+provenance, and never opens its oracle directory; see
+[Longitudinal causal model](docs/longitudinal_model.md).
 
 ## Choose where to enter the workflow
 
@@ -682,7 +686,13 @@ their own patients as numeric tables, and record programs, which assign a
 treatment and an outcome to rendered held-out patient records. The rounds read clinical notes as clause-aware 64-token
 chunks encoded without truncation (`multimodal_presence_chunks64_2026-12-10`), so
 no part of a note's text is cut, and Stage 3 needs an `mmai_v23` cache built
-with `NOTE_CHUNK_TOKENS=64`. A program counts as novel when its description length
+with `NOTE_CHUNK_TOKENS=64`. Round 1's Stage 3 (`MultimodalTabularPFN_programs_round01`)
+reads long records: every chunk of every note (up to 2,048 per patient, failing
+closed below 95% retention for 90% of the patients), a 15-type note vocabulary,
+learned pooling of each note's chunks, and Stream-C episodes from a cache of the
+training-side rich-records corpus with treatment and outcome from the round's
+library, beside Stream A (notes moved back by the rich corpus's last-note gaps),
+Stream B, and tabular replay. A program counts as novel when its description length
 under the frozen grammar is high or the grammar cannot express it; unusual
 parameter values alone do not count. Only primary-cell programs are taken, and a
 record program only when some record type of each arm it is drawn on documents all
@@ -751,7 +761,7 @@ Claude Code from the repository root, and ask for a step with `/prior-rounds` (f
 | [Serving](docs/serving.md) | LLM endpoints, managed vLLM pools, and hardware presets |
 | [Optional extensions](docs/optional_extensions.md) | Optional Stage 2 steps and the standalone `oci run` workflows |
 | [Synthetic data](docs/synthetic_data.md) | The synthetic cohort generator, causal roles, generation-time factors, re-equation, bundled cohorts, and oracle columns |
-| [Longitudinal causal model](docs/longitudinal_model.md) | End-to-end and 3-stage `MultimodalTabularPFN` training across LLM-designed oncology studies using notes (with unsupervised numeric anchoring and HTR `ChunkNumberSummary`), labs, encounters, vitals, PRO-CTCAE histories, and informative-presence/burstiness modeling; named Stage-3 training presets (`MultimodalTabularPFN_2026-12-09`, `MultimodalTabularPFN_programs_round01`), and program-library Stream-B mechanisms and warm starts |
+| [Longitudinal causal model](docs/longitudinal_model.md) | End-to-end and 3-stage `MultimodalTabularPFN` training across LLM-designed oncology studies using notes (with unsupervised numeric anchoring and HTR `ChunkNumberSummary`), labs, encounters, vitals, PRO-CTCAE histories, and informative-presence/burstiness modeling; named Stage-3 training presets (`MultimodalTabularPFN_2026-12-09`, `MultimodalTabularPFN_programs_round01`, archived `MultimodalTabularPFN_programs_round01_v23chunks64_2026-12-10`), the long-record feature preset with learned within-note chunk pooling, Stream-C rich-records episodes (`oci.longitudinal.rich_cache`), the Stream-A note-day shift, and program-library Stream-B mechanisms and warm starts |
 | [Longitudinal PFN experiments](docs/longitudinal_experiments.md) | Training runs, diagnostic probes, `TinyOncBERT` distillation, `ExplicitMultimodalFeaturizer` / `MultimodalTabularPFN` pre-training history, `S0/n5000` raw-note ablations, Full-LLM benchmarks, and cross-fit adaptation results |
 | [Multimodal PFN design note](docs/design_notes/frozen_head_multimodal_pfn.md) | Architectural design note on the 3-stage pipeline, ATE-vs-CATE error decomposition, freeze-vs-train rationale, frozen-ARD cold-start warmup, and negative raw-note ablations |
 | [Training datasets & evaluation benchmarks](docs/datasets_and_benchmarks.md) | Reference tables detailing construction of Stage 1 (`TinyOncBERT`), Stage 2 (8-family tabular prior with `informative_presence_ehr`), Stage 3 (multimodal `mmai/v23` + `nemotron_5000` across exhaustive modality subsets), evaluation suites, and leakage/isolation guarantees |

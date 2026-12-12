@@ -19,6 +19,14 @@
         "validation_final": {"base": 881001, "max_studies": 20000}
       }
     },
+    "rich_records": {
+      "seed_formula": "2 * (base + i) + 1",
+      "training_formula": "2 * (seed * 100000 + step * 100 + micro + 1)",
+      "purposes": {
+        "selection": {"base": 991001, "max_studies": 256},
+        "validation_final": {"base": 1101001, "max_studies": 20000}
+      }
+    },
     "nemotron_longitudinal": {
       "seed_formula": "SeedSequence([base, step]) with held-out parity",
       "design_splits": {

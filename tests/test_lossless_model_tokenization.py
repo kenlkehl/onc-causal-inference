@@ -246,13 +246,19 @@ def test_feature_config_and_round_presets_use_lossless_chunks():
     from oci.rounds.methods import ROUND_FEATURE_PRESET
 
     chunked = {name for name, cfg in EXPLICIT_FEATURE_PRESETS.items() if cfg.note_chunk_tokens}
-    assert chunked == {"multimodal_presence_chunks64_2026-12-10"} == {ROUND_FEATURE_PRESET}
+    rich = "multimodal_presence_chunks64_rich_2026-12-11"
+    assert chunked == {ROUND_FEATURE_PRESET, rich}
+    assert ROUND_FEATURE_PRESET == "multimodal_presence_chunks64_2026-12-10"
     base = EXPLICIT_FEATURE_PRESETS["multimodal_presence_2026-12-09"]
     assert base.note_chunk_tokens == 0
     assert replace(base, note_chunk_tokens=64) == EXPLICIT_FEATURE_PRESETS[ROUND_FEATURE_PRESET]
+    assert EXPLICIT_FEATURE_PRESETS[rich].note_chunk_tokens == 64
+    archived = get_preset("MultimodalTabularPFN_programs_round01_v23chunks64_2026-12-10")["train"]
+    assert archived["feature_preset"] == ROUND_FEATURE_PRESET
     r1 = get_preset("MultimodalTabularPFN_programs_round01")["train"]
-    assert r1["feature_preset"] == ROUND_FEATURE_PRESET
-    assert r1["v23_cache_dir"] == "artifacts/mmai_v23_multimodal_cache_chunks64"
+    assert r1["feature_preset"] == rich
+    for train in (archived, r1):
+        assert train["v23_cache_dir"] == "artifacts/mmai_v23_multimodal_cache_chunks64"
     with pytest.raises(ValueError, match="use_balanced_sentences"):
         ExplicitFeatureConfig(note_chunk_tokens=64)
     with pytest.raises(ValueError, match="sent_max_length"):

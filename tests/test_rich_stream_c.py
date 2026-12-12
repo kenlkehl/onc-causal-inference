@@ -1,0 +1,746 @@
+"""Long-record Stage 3: the contract note-type vocabulary, the rich feature preset (every
+64-token chunk, learned within-note pooling, unit retention), the Stream-C rich-records cache
+and episodes, the library's ``stream_c`` record programs, and the Stream-A note-day shift."""
+
+from __future__ import annotations
+
+import ast
+import json
+import shutil
+from dataclasses import replace
+from functools import partial
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+import torch
+
+import causal_programs as cp
+from oci.longitudinal import multimodal_pfn as mm
+from oci.longitudinal import note_types as nt
+from oci.longitudinal import rich_cache as rc
+from oci.longitudinal.events import patient_presence_vector, patient_summary_vector
+from oci.longitudinal.model import SentenceBatch, _project_sentence_maxsim
+from oci.longitudinal.note_numbers import (
+    NoteNumericStreamData,
+    _project_mentions_to_matrix,
+    check_chunk_retention,
+    chunk_retention_summary,
+)
+from oci.tabular_pfn.prior import PriorConfig
+from oci.tabular_pfn.program_prior import (
+    LibraryError,
+    library_record_programs,
+    load_library,
+    sample_library_program,
+    sample_library_study,
+)
+
+REPO = Path(__file__).resolve().parents[1]
+COHORTS = ["bile_duct_q01", "bile_duct_q02"]
+RICH = "multimodal_presence_chunks64_rich_2026-12-11"
+
+
+def _make_tiny_bert(root: Path) -> Path:
+    from transformers import BertConfig, BertModel, BertTokenizer
+
+    out = root / "tiny_rich_bert"
+    out.mkdir(parents=True, exist_ok=True)
+    tokens = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]"] + list("abcdefghijklmnopqrstuvwxyz0123456789.,:;/-()%") + [
+        "patient", "the", "and", "of", "with", "for", "pain", "ct", "mass", "liver", "telephone", "note", "plan",
+        "##s", "##ed", "##ing", "##a", "##e", "##i", "##o", "##n", "##t", "##r", "##l", "##y",
+    ]
+    (out / "vocab.txt").write_text("\n".join(tokens) + "\n", encoding="utf-8")
+    tok = BertTokenizer(vocab_file=str(out / "vocab.txt"), do_lower_case=True)
+    cfg = BertConfig(vocab_size=len(tokens), hidden_size=32, num_hidden_layers=1, num_attention_heads=2,
+                     intermediate_size=64, max_position_embeddings=160, hidden_dropout_prob=0.0,
+                     attention_probs_dropout_prob=0.0)
+    torch.manual_seed(17)
+    BertModel(cfg).eval().save_pretrained(out)
+    tok.save_pretrained(out)
+    return out
+
+
+@pytest.fixture(scope="module")
+def corpus(tmp_path_factory):
+    from synthetic_data.rich_records.corpus import GenerateConfig, generate
+    from synthetic_data.rich_records.writer import FakeWriter
+
+    root = tmp_path_factory.mktemp("rich_stream_c")
+    out = root / "corpus"
+    generate(GenerateConfig(output=out, question_ids=COHORTS, patients_per_cohort=6, shard_size=6, workers=1,
+                            seed=7), FakeWriter(), log=lambda _m: None)
+    return root, out
+
+
+@pytest.fixture(scope="module")
+def tiny_bert(corpus):
+    return _make_tiny_bert(corpus[0])
+
+
+@pytest.fixture(scope="module")
+def cache(corpus, tiny_bert):
+    root, out = corpus
+    cache_dir = root / "cache"
+    rc.prepare_rich_cache(out, cache_dir, backbone_path=tiny_bert, device="cpu", monitor_cohorts=[COHORTS[1]],
+                          batch_patients=4, log=lambda _m: None)
+    return cache_dir
+
+
+def _records(corpus_dir: Path, qid: str) -> list[dict]:
+    return [r for p in sorted((corpus_dir / "cohorts" / qid / "records").glob("part-*.parquet"))
+            for r in pq.read_table(p).to_pylist()]
+
+
+# ---------------------------------------------------------------------------
+# Note-type vocabulary
+
+
+def test_rich_titles_match_the_composer_and_the_notes_index(corpus):
+    source = (REPO / "synthetic_data" / "rich_records" / "compose.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    literal, prefixes = set(), set()
+    for node in ast.walk(tree):
+        # self.assemble(v, note_type, subtype, TITLE, ...) and title = "..." assignments
+        if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "assemble" and len(node.args) >= 4:
+            arg = node.args[3]
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                literal.add(arg.value)
+            elif isinstance(arg, ast.JoinedStr):
+                prefixes.add(arg.values[0].value)
+        if isinstance(node, ast.Assign):
+            target = node.targets[0]
+            names = [target] if isinstance(target, ast.Name) else list(getattr(target, "elts", []))
+            values = [node.value] if isinstance(target, ast.Name) else list(getattr(node.value, "elts", []))
+            for name, value in zip(names, values):
+                if isinstance(name, ast.Name) and name.id == "title" and isinstance(value, ast.Constant):
+                    literal.add(value.value)
+    assert literal == set(nt.RICH_NOTE_TITLES)
+    assert {p.strip() for p in prefixes} == {p for p, _ in nt.RICH_NOTE_TITLE_PREFIXES}
+    # Every generated note's title maps to a canonical type its contract note type allows
+    _, out = corpus
+    checked = 0
+    for qid in COHORTS:
+        index = [r for p in sorted((out / "cohorts" / qid / "notes_index").glob("*.parquet"))
+                 for r in pq.read_table(p).to_pylist() if r["patient_kept"]]
+        by_note = {(r["patient_id"], r["note_index"]): r["note_type"] for r in index}
+        for rec in _records(out, qid):
+            for j, note in enumerate(rec["notes"]):
+                canon = nt.NOTE_TYPES[nt.note_type_index(note)]
+                assert canon in nt.CONTRACT_TO_CANONICAL[by_note[(rec["patient_id"], j)]]
+                checked += 1
+    assert checked > 100
+
+
+def test_note_type_index_reads_heldout_titles_v23_event_types_and_keywords():
+    assert nt.note_type_index({"text": "[Day -12] Telephone encounter\nCaller: patient"}) == nt.NOTE_TYPE_TO_ID["telephone"]
+    assert nt.note_type_index("[Day -3] Hospital discharge summary\n...") == nt.NOTE_TYPE_TO_ID["discharge_summary"]
+    assert nt.note_type_index({"text": "RADIOLOGY REPORT: CT CHEST\nFindings"}) == nt.NOTE_TYPE_TO_ID["imaging"]
+    assert nt.note_type_index({"event_type": "ngs_report", "text": "x"}) == nt.NOTE_TYPE_TO_ID["molecular"]
+    assert nt.note_type_index({"event_type": "other", "text": "x"}) == nt.UNKNOWN_NOTE_TYPE
+    assert [nt.v23_type_to_canonical(i) for i in (0, 1, 2, 3, -1)] == [
+        nt.NOTE_TYPE_TO_ID[k] for k in ("clinical_other", "imaging", "pathology", "molecular")] + [-1]
+
+
+def test_rich_timeline_uses_only_day_differences():
+    types, words, days = [5, 6, 12, 5], [40, 12, 300, 55], [-200.0, -90.0, -30.0, -3.0]
+    a = nt.rich_timeline_features_from_parts(types, words, days)
+    b = nt.rich_timeline_features_from_parts(types, words, [d - 41.0 for d in days])
+    assert a.shape == (nt.RICH_TIMELINE_DIM,) and np.array_equal(a, b)
+    assert a[0] == pytest.approx(np.log1p(4)) and a[2] == pytest.approx(np.log1p(3))
+    assert a[nt.RICH_TIMELINE_GENERIC_DIM + 5] == pytest.approx(np.log1p(2))
+    assert len(nt.rich_timeline_feature_names()) == nt.RICH_TIMELINE_DIM
+    assert not nt.rich_timeline_features_from_parts([], [], []).any()
+
+
+# ---------------------------------------------------------------------------
+# Feature preset, model configuration, and legacy invariance
+
+
+def test_rich_preset_settings_and_legacy_defaults():
+    cfg = mm.EXPLICIT_FEATURE_PRESETS[RICH]
+    base = mm.EXPLICIT_FEATURE_PRESETS["multimodal_presence_chunks64_2026-12-10"]
+    diff = {k: v for k, v in vars(cfg).items() if getattr(base, k) != v}
+    assert diff == {"max_sentences": 2048, "note_type_vocab": nt.NOTE_TYPE_VOCAB, "note_chunk_stream": True,
+                    "min_chunk_retention": 0.95}
+    legacy = mm.ExplicitFeatureConfig()
+    assert (legacy.note_type_vocab, legacy.note_chunk_stream, legacy.min_chunk_retention) == ("", False, 0.0)
+    for name, preset in mm.EXPLICIT_FEATURE_PRESETS.items():
+        if name != RICH:
+            assert mm.feature_cfg_encode_kwargs(preset) == {}
+    assert mm.feature_cfg_encode_kwargs(cfg) == {"note_type_vocab": nt.NOTE_TYPE_VOCAB, "note_chunk_stream": True,
+                                                 "need_unit_counts": True}
+    with pytest.raises(ValueError):
+        replace(base, note_type_vocab="bogus")
+    with pytest.raises(ValueError):
+        replace(base, note_type_vocab=nt.NOTE_TYPE_VOCAB, note_timeline_day_from_index=False)
+    with pytest.raises(ValueError):
+        replace(base, note_chunk_tokens=0, note_chunk_stream=True)
+    with pytest.raises(ValueError):
+        replace(base, min_chunk_retention=1.5)
+    with pytest.raises(ValueError):
+        mm.MultimodalPFNConfig(note_chunk_pooling=True)  # needs the note stream
+
+
+def test_config_records_omit_new_fields_at_their_defaults():
+    rec = mm.config_record(mm.MultimodalPFNConfig())
+    assert "note_chunk_pooling" not in rec and "note_type_embedding" not in rec
+    on = mm.config_record(mm.MultimodalPFNConfig(enable_note_numeric_stream=True, note_chunk_pooling=True))
+    assert on["note_chunk_pooling"] is True and "note_type_embedding" not in on
+    legacy = mm.config_record(mm.EXPLICIT_FEATURE_PRESETS["multimodal_presence_chunks64_2026-12-10"])
+    assert not {"note_type_vocab", "note_chunk_stream", "min_chunk_retention"} & set(legacy)
+    rich = mm.config_record(mm.EXPLICIT_FEATURE_PRESETS[RICH])
+    assert rich["note_chunk_stream"] is True and rich["min_chunk_retention"] == 0.95
+
+
+def _encoder(**kw):
+    cfg = mm.MultimodalPFNConfig(learned_temporal_dim=8, event_width=32, event_layers=1, event_heads=2,
+                                 enable_note_numeric_stream=True, note_hidden_dim=16, **kw)
+    torch.manual_seed(3)
+    return mm.StructuredTemporalEncoder(cfg)
+
+
+def test_new_encoder_modules_leave_legacy_initialization_unchanged_and_pool_as_the_mean():
+    legacy = _encoder()
+    rich = _encoder(note_chunk_pooling=True, note_type_embedding=True)
+    rich_state = rich.state_dict()
+    for k, v in legacy.state_dict().items():
+        assert torch.equal(v, rich_state[k]), k
+    extra = sorted(set(rich_state) - set(legacy.state_dict()))
+    assert extra == ["note_chunk_pool.bias", "note_chunk_pool.weight", "note_type_embed.weight"]
+    assert all(not rich_state[k].any() for k in extra)
+    # Zero-initialized pooling is the normalized mean of each note's chunks; chunkless notes keep theirs
+    g = torch.Generator().manual_seed(5)
+    chunks = torch.randn(9, 16, generator=g).to(torch.float16)
+    idx = torch.tensor([0, 0, 0, 2, 2, 3, 3, 3, 3])
+    fallback = torch.randn(4, 16, generator=g)
+    ns = NoteNumericStreamData(
+        note_embs=fallback, note_times=torch.zeros(4, 3), note_days=[[0.0] * 4], note_lengths=[4],
+        mention_ctx=torch.empty(0, 16), mention_vals=torch.empty(0), mention_note_idx=torch.empty(0, dtype=torch.long),
+        chunk_embs=chunks, chunk_note_idx=idx,
+    )
+    pooled = rich._pool_note_chunks(ns, 4, fallback)
+    for note in (0, 2, 3):
+        mean = chunks[idx == note].float().mean(0)
+        torch.testing.assert_close(pooled[note], mean / mean.norm(), rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(pooled[1], fallback[1])
+
+
+def test_warm_starts_from_encoders_without_the_new_modules_keep_them_zero():
+    legacy, rich = _encoder(), _encoder(note_chunk_pooling=True, note_type_embedding=True)
+    with torch.no_grad():
+        for p in legacy.parameters():
+            p.add_(0.5)
+    mm._load_init_state(rich, legacy.state_dict(), "temporal encoder", "src",
+                        allow_missing_prefixes=mm._ZERO_INIT_TEMPORAL_PREFIXES)
+    state = rich.state_dict()
+    assert all(torch.equal(v, state[k]) for k, v in legacy.state_dict().items())
+    assert not state["note_chunk_pool.weight"].any() and not state["note_type_embed.weight"].any()
+    with pytest.raises(ValueError, match="missing key"):
+        mm._load_init_state(_encoder(note_chunk_pooling=True), legacy.state_dict(), "temporal encoder", "src")
+
+
+def test_note_stream_fields_follow_slicing_selection_and_concatenation():
+    from oci.evaluation.sealed_fm_methods import concat_note_streams
+
+    def stream(n_notes, n_chunks, seed):
+        g = torch.Generator().manual_seed(seed)
+        days = [[float(-10 * (n_notes - j)) for j in range(n_notes)]]
+        return NoteNumericStreamData(
+            note_embs=torch.randn(n_notes, 4, generator=g), note_times=torch.zeros(n_notes, 3), note_days=days,
+            note_lengths=[n_notes], mention_ctx=torch.randn(2, 4, generator=g), mention_vals=torch.ones(2),
+            mention_note_idx=torch.tensor([0, n_notes - 1]),
+            chunk_embs=torch.randn(n_chunks, 4, generator=g).half(),
+            chunk_note_idx=torch.sort(torch.randint(0, n_notes, (n_chunks,), generator=g)).values,
+            note_type_ids=torch.arange(n_notes) % 3,
+        )
+
+    a, b = stream(3, 5, 1), stream(2, 4, 2)
+    both = concat_note_streams([a, b])
+    assert torch.equal(both.chunk_note_idx, torch.cat([a.chunk_note_idx, b.chunk_note_idx + 3]))
+    assert torch.equal(both.note_type_ids, torch.cat([a.note_type_ids, b.note_type_ids]))
+    back = both.slice_patients(1, 2)
+    assert torch.equal(back.chunk_embs, b.chunk_embs) and torch.equal(back.chunk_note_idx, b.chunk_note_idx)
+    assert torch.equal(back.note_type_ids, b.note_type_ids)
+    kept = both.select_notes([1, 4], [1, 1], [[both.note_days[0][1]], [both.note_days[1][1]]], "cpu")
+    assert torch.equal(kept.note_type_ids, both.note_type_ids[[1, 4]])
+    want = torch.cat([both.chunk_embs[both.chunk_note_idx == 1], both.chunk_embs[both.chunk_note_idx == 4]])
+    assert torch.equal(kept.chunk_embs, want)
+    none = both.select_notes([], [0, 0], [[], []], "cpu")
+    assert none.chunk_embs.shape == (0, 4) and none.note_type_ids.numel() == 0
+    with pytest.raises(ValueError):
+        concat_note_streams([a, replace(b, chunk_embs=None, chunk_note_idx=None)])
+
+
+def test_blocked_maxsim_and_gathered_numkm_match_the_one_pass_computation():
+    g = torch.Generator().manual_seed(11)
+    uniq = torch.nn.functional.normalize(torch.randn(40, 8, generator=g), dim=-1)
+    flat = torch.randint(0, 40, (300,), generator=g)
+    pids = torch.sort(torch.randint(0, 7, (300,), generator=g)).values
+    sb = SentenceBatch(unique_embs=uniq, flat_idx=flat, patient_ids=pids, num_patients=8)
+    cents = torch.nn.functional.normalize(torch.randn(5, 8, generator=g), dim=-1)
+    one = _project_sentence_maxsim(sb, cents)
+    for block in (1, 7, 64, 1000):
+        # The same maxima up to the rounding of differently shaped products
+        torch.testing.assert_close(_project_sentence_maxsim(sb, cents, block=block), one, rtol=0, atol=1e-6)
+    vals, pos = torch.rand(300, generator=g), torch.rand(300, generator=g)
+    dense = _project_mentions_to_matrix(uniq[flat], vals, pids, pos, 8, cents, tau=0.3)
+    gathered = _project_mentions_to_matrix(uniq, vals, pids, pos, 8, cents, tau=0.3, chunk_mentions=17,
+                                           emb_index=flat)
+    torch.testing.assert_close(gathered, dense, equal_nan=True)
+
+
+def test_chunk_retention_is_the_long_record_end_and_fails_closed():
+    counts = np.array([[100, 100]] * 9 + [[200, 400]])
+    s = chunk_retention_summary(counts)
+    assert s["patients_truncated"] == 1 and s["min"] == 0.5 and s["median"] == 1.0
+    assert s["p10"] == pytest.approx(np.quantile([1.0] * 9 + [0.5], 0.10))
+    check_chunk_retention(np.array([[10, 10]] * 10), 0.95)
+    with pytest.raises(ValueError, match="retention"):
+        check_chunk_retention(np.array([[50, 100]] * 3 + [[10, 10]] * 7), 0.95)
+
+
+def test_cache_build_fails_closed_below_the_retention_floor(corpus, tiny_bert, tmp_path, monkeypatch):
+    _, out = corpus
+    tight = replace(mm.EXPLICIT_FEATURE_PRESETS[RICH], max_sentences=8)
+    monkeypatch.setitem(mm.EXPLICIT_FEATURE_PRESETS, "tight_test_preset", tight)
+    with pytest.raises(ValueError, match="retention"):
+        rc.prepare_rich_cache(out, tmp_path / "c", backbone_path=tiny_bert, device="cpu", feature_preset="tight_test_preset",
+                              monitor_cohorts=[COHORTS[1]], limit_cohorts=1, log=lambda _m: None)
+    assert not (tmp_path / "c" / "manifest.json").exists()
+    assert (tmp_path / "c" / "retention_failed.json").is_file()
+    with pytest.raises(FileNotFoundError):
+        rc.load_rich_manifest(tmp_path / "c")
+
+
+def test_live_featurizer_fails_closed_when_retention_is_unknown_or_low():
+    cfg = mm.EXPLICIT_FEATURE_PRESETS[RICH]
+    pre = mm.PrecomputedCohortFeatures(**{f: None for f in mm.PrecomputedCohortFeatures.__dataclass_fields__})
+    with pytest.raises(ValueError, match="unit counts"):
+        mm.assemble_explicit_features_from_precomputed(pre, 0, 3, 3, 4, cfg)
+    pre.unit_counts = torch.tensor([[2048, 4096]] * 4)
+    with pytest.raises(ValueError, match="retention"):
+        mm.assemble_explicit_features_from_precomputed(pre, 0, 3, 3, 4, cfg)
+
+
+# ---------------------------------------------------------------------------
+# Stream-C cache
+
+
+def test_vectorized_event_times_and_ranges_match_the_per_patient_helpers():
+    from oci.longitudinal.note_numbers import days_to_event_times
+
+    rng = np.random.default_rng(0)
+    lengths = np.array([0, 3, 1, 0, 5])
+    days = [sorted(rng.integers(-400, 3, size=n).astype(float).tolist()) for n in lengths]
+    want = np.asarray([t for d in days for t in days_to_event_times(d)], dtype=np.float32).reshape(-1, 3)
+    got = rc._event_times(np.asarray([x for d in days for x in d]), lengths)
+    assert np.array_equal(got, want)
+    idx, lens = rc._ragged(np.array([5, 0, 9]), np.array([7, 0, 12]))
+    assert idx.tolist() == [5, 6, 9, 10, 11] and lens.tolist() == [2, 0, 3]
+
+
+def test_cache_layout_documented_columns_and_retention(cache, corpus):
+    manifest = rc.load_rich_manifest(cache)
+    assert manifest["format"] == rc.RICH_CACHE_FORMAT and manifest["feature_preset"] == RICH
+    assert manifest["documented_columns"] == rc.documented_column_names()
+    assert len(manifest["documented_columns"]) == 70 + rc.DISEASE_SLOTS
+    assert set(manifest["splits"]) == {"train", "monitor"}
+    assert manifest["backbone_sha256"] == rc.backbone_sha256(manifest["backbone_path"])
+    store = rc.RichRecordsEpisodeStore(cache, "train")
+    assert store.num_patients == 6 and store.patient_ids[0].startswith(COHORTS[0] + ":")
+    assert (store.unit_counts[:, 0] == store.unit_counts[:, 1]).all()
+    assert manifest["splits"]["train"]["retention"]["p10"] == 1.0
+    # The documented table is the corpus's, disease features in their slots
+    _, out = corpus
+    doc = pq.read_table(next((out / "cohorts" / COHORTS[0] / "documented").glob("*.parquet"))).to_pandas()
+    doc = doc.set_index("patient_id")
+    pid = int(store.patient_ids[2].split(":")[1])
+    names = manifest["documented_columns"]
+    for j, name in enumerate(names[:70]):
+        np.testing.assert_equal(store.documented[2, j], np.float64(doc.loc[pid, name]))
+    feature = manifest["cohorts"][0]["disease_features"][0]
+    np.testing.assert_equal(store.documented[2, 70], np.float64(doc.loc[pid, feature]))
+    # A run with other note units or a stricter cap is refused
+    with pytest.raises(ValueError, match="note_chunk_tokens"):
+        rc.check_rich_cache_compatible(manifest, mm.EXPLICIT_FEATURE_PRESETS["multimodal_presence_2026-12-09"])
+    with pytest.raises(ValueError, match="max_sentences"):
+        rc.check_rich_cache_compatible(manifest, replace(mm.EXPLICIT_FEATURE_PRESETS[RICH], max_sentences=4096))
+    rc.check_rich_cache_compatible(manifest, mm.EXPLICIT_FEATURE_PRESETS[RICH], manifest["backbone_path"])
+    gaps = rc.rich_cache_last_note_gaps(cache)
+    assert len(gaps) == 6 and (gaps >= 0).all()
+
+
+def test_cache_cli_names_the_monitor_cohorts_and_reports(corpus, tiny_bert, tmp_path, capsys):
+    _, out = corpus
+    cache_dir = tmp_path / "cli_cache"
+    rc.main(["prepare", "--corpus", str(out), "--output-dir", str(cache_dir), "--backbone-path", str(tiny_bert),
+             "--device", "cpu", "--monitor-cohorts", COHORTS[0], "--batch-patients", "4"])
+    manifest = rc.load_rich_manifest(cache_dir)
+    monitor = rc.RichRecordsEpisodeStore(cache_dir, "monitor")
+    assert {pid.split(":")[0] for pid in monitor.patient_ids} == {COHORTS[0]}
+    assert manifest["splits"]["train"]["patients"] == 6
+    capsys.readouterr()
+    rc.main(["report", "--cache-dir", str(cache_dir)])
+    report = json.loads(capsys.readouterr().out)
+    assert report["feature_preset"] == RICH and set(report["splits"]) == {"train", "monitor"}
+    with pytest.raises(FileExistsError, match="not empty"):
+        rc.main(["prepare", "--corpus", str(out), "--output-dir", str(cache_dir), "--backbone-path",
+                 str(tiny_bert), "--device", "cpu"])
+
+
+def _write_thinned_corpus(src: Path, dst: Path, kept: dict[tuple[str, int], list[int]]) -> None:
+    """A copy of the corpus whose patients hold only the retained notes (oracle not copied)."""
+    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("oracle", "cache"))
+    for qid in COHORTS:
+        rec_dir = dst / "cohorts" / qid / "records"
+        for part in sorted(rec_dir.glob("part-*.parquet")):
+            table = pq.read_table(part)
+            rows = table.to_pylist()
+            for row in rows:
+                keep = kept.get((qid, row["patient_id"]))
+                if keep is not None:
+                    row["notes"] = [row["notes"][j] for j in keep]
+            pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), part)
+
+
+def test_thinned_episode_channels_equal_a_record_holding_only_the_retained_notes(cache, corpus, tiny_bert, tmp_path):
+    _, out = corpus
+    store_a = rc.RichRecordsEpisodeStore(cache, "train")
+    rng = np.random.default_rng(3)
+    sel = np.arange(store_a.num_patients)
+    kept_lists = []
+    kept_map = {}
+    for p_idx in sel:
+        n = int(store_a.note_lengths[p_idx])
+        keep = sorted(rng.choice(n, size=max(1, n // 2), replace=False).tolist())
+        kept_lists.append(keep)
+        qid, pid = store_a.patient_ids[p_idx].split(":")
+        kept_map[(qid, int(pid))] = keep
+    thin = tmp_path / "thinned"
+    _write_thinned_corpus(out, thin, kept_map)
+    cache_b = tmp_path / "cache_b"
+    rc.prepare_rich_cache(thin, cache_b, backbone_path=tiny_bert, device="cpu", monitor_cohorts=[COHORTS[1]],
+                          batch_patients=4, log=lambda _m: None)
+    store_b = rc.RichRecordsEpisodeStore(cache_b, "train")
+    assert store_b.patient_ids == store_a.patient_ids
+
+    # Note stream: embeddings, days, times, chunks, types, and mentions of the retained notes
+    ns_a = store_a.note_stream(sel, kept_lists, "cpu")
+    ns_b = store_b.note_stream(sel, None, "cpu")
+    assert ns_a.note_lengths == ns_b.note_lengths and ns_a.note_days == ns_b.note_days
+    torch.testing.assert_close(ns_a.note_embs, ns_b.note_embs, rtol=0, atol=2e-3)
+    assert torch.equal(ns_a.note_times, ns_b.note_times)
+    assert torch.equal(ns_a.chunk_note_idx, ns_b.chunk_note_idx)
+    torch.testing.assert_close(ns_a.chunk_embs.float(), ns_b.chunk_embs.float(), rtol=0, atol=2e-3)
+    assert torch.equal(ns_a.note_type_ids, ns_b.note_type_ids)
+    assert torch.equal(ns_a.mention_note_idx, ns_b.mention_note_idx)
+    assert torch.equal(ns_a.mention_vals, ns_b.mention_vals)
+    torch.testing.assert_close(ns_a.mention_ctx, ns_b.mention_ctx, rtol=0, atol=2e-3)
+    # One shared read gives the same channels, and refuses other patients or other retained notes
+    shared = store_a.channel_arrays(sel, kept_lists)
+    ns_s = store_a.note_stream(sel, kept_lists, "cpu", arrays=shared)
+    for f in ("note_embs", "note_times", "mention_ctx", "mention_vals", "mention_note_idx", "chunk_embs",
+              "chunk_note_idx", "note_type_ids"):
+        assert torch.equal(getattr(ns_s, f), getattr(ns_a, f))
+    with pytest.raises(ValueError, match="other patients"):
+        store_a.sentence_arrays(sel, None, arrays=shared)
+    # SentKM and NumKM inputs
+    ea, oa = store_a.sentence_arrays(sel, kept_lists)
+    eb, ob = store_b.sentence_arrays(sel, None)
+    assert np.array_equal(oa, ob)
+    np.testing.assert_allclose(ea.astype(np.float32), eb.astype(np.float32), rtol=0, atol=2e-3)
+    ma, mb = store_a.mention_arrays(sel, kept_lists), store_b.mention_arrays(sel, None)
+    for k in (1, 2, 3):
+        assert np.array_equal(ma[k], mb[k])
+    np.testing.assert_allclose(ma[0].astype(np.float32), mb[0].astype(np.float32), rtol=0, atol=2e-3)
+    # TF-IDF inputs: the retained notes' 1-2gram counts (over the thinned split's vocabulary)
+    pa_, ta_, ca_ = store_a.term_counts(sel, kept_lists)
+    pb_, tb_, cb_ = store_b.term_counts(sel, None)
+    got_a = {(int(p), store_a.lexical_vocab[t]): int(c) for p, t, c in zip(pa_, ta_, ca_)}
+    got_b = {(int(p), store_b.lexical_vocab[t]): int(c) for p, t, c in zip(pb_, tb_, cb_)}
+    vocab_b = set(store_b.lexical_vocab)
+    assert {k: v for k, v in got_a.items() if k[1] in vocab_b} == got_b
+    # Timeline and cadence, structured summary, and presence
+    meta_b = store_b.note_meta_rows(sel, None)
+    assert np.array_equal(store_a.note_meta_rows(sel, kept_lists), meta_b)
+    assert np.array_equal(store_b.note_meta_rows(sel, None), meta_b)  # memoized rows
+    legacy_meta = store_b.note_meta_rows(sel, None, note_type_vocab="")
+    assert legacy_meta.shape == (len(sel), 16 + 10)
+    xs_a, xp_a = store_a.structured_rows(sel, kept_lists)
+    xs_b, xp_b = store_b.structured_rows(sel, None)
+    np.testing.assert_allclose(xs_a, xs_b, rtol=0, atol=1e-6)
+    np.testing.assert_allclose(xp_a, xp_b, rtol=0, atol=1e-6)
+    # ...which are the live featurizer's vectors of the thinned records
+    rows_b = _records(thin, COHORTS[0])
+    np.testing.assert_allclose(xs_b[0], np.asarray(patient_summary_vector(rows_b[0]), dtype=np.float32), atol=1e-6)
+    np.testing.assert_allclose(xp_b[0], np.asarray(patient_presence_vector(rows_b[0]), dtype=np.float32), atol=1e-6)
+
+
+def test_the_oracle_directory_is_never_read(cache, corpus, tiny_bert, tmp_path):
+    _, out = corpus
+    blind = tmp_path / "no_oracle"
+    shutil.copytree(out, blind, ignore=shutil.ignore_patterns("oracle", "cache"))
+    assert not (blind / "oracle").exists() and (out / "oracle").is_dir()
+    cache_b = tmp_path / "cache_blind"
+    rc.prepare_rich_cache(blind, cache_b, backbone_path=tiny_bert, device="cpu", monitor_cohorts=[COHORTS[1]],
+                          batch_patients=4, log=lambda _m: None)
+    for split in ("train", "monitor"):
+        for f in sorted((cache / split).iterdir()):
+            assert f.read_bytes() == (cache_b / split / f.name).read_bytes(), f.name
+    # No latent-truth column may enter
+    with pytest.raises(ValueError, match="latent-truth"):
+        rc._check_columns(["age", "true_ite"], "x")
+
+
+# ---------------------------------------------------------------------------
+# Library record programs and Stream-C episodes
+
+
+def _record_program(tag="fixture_record", effect="ses_barrier_score"):
+    return {"schema": "causal_program_v1", "kind": "record", "cell": "primary",
+            "requires": ["ecog", {"name": "ldh", "heavy_tailed": True}, effect],
+            "treatment": {"op": "col", "name": "ecog"}, "outcome": {"op": "col", "name": "ldh"},
+            "effect": {"op": "col", "name": effect}, "link": "logit",
+            "targets": {"treat_rate": 0.4, "control_risk": 0.3, "regime": "harm", "effect_size": 0.3},
+            "meta": {"tag": tag}}
+
+
+def _library(path: Path, stream_c=None) -> Path:
+    raw = {"schema": "prior_library_v1", "round": 1, "name": "fixture",
+           "grammar": json.loads(cp.DEFAULT_GRAMMAR_PATH.read_text()), "small_p": {"p_le_5": 0.1, "p_le_10": 0.2}}
+    if stream_c is not None:
+        raw["stream_c"] = stream_c
+    path.write_text(json.dumps(raw))
+    return path
+
+
+def test_library_stream_c_section_is_checked_and_leaves_tabular_draws_unchanged(tmp_path):
+    entry = {"name": "rec1", "weight": 2.0, "program": _record_program()}
+    lib = load_library(_library(tmp_path / "a.json", {"record_program_prob": 0.3, "record_programs": [entry]}),
+                       use_cache=False)
+    plain = load_library(_library(tmp_path / "b.json"), use_cache=False)
+    assert plain.stream_c == {"record_program_prob": 0.0, "record_programs": []}
+    recs = library_record_programs(lib)
+    assert lib.stream_c["record_program_prob"] == 0.3 and [r["name"] for r in recs] == ["rec1"]
+    assert recs[0]["program_sha256"] == cp.program_sha256(_record_program())
+    prior = PriorConfig()
+    for seed in (0, 1, 2):
+        a = sample_library_study(seed, 60, library=lib, prior=prior)
+        b = sample_library_study(seed, 60, library=plain, prior=prior)
+        assert np.array_equal(np.nan_to_num(a["X"], nan=-9.0), np.nan_to_num(b["X"], nan=-9.0))
+        assert a["meta"]["program_sha256"] == b["meta"]["program_sha256"] if "program_sha256" in a["meta"] else True
+        assert sample_library_program(lib, np.random.default_rng(seed)) == \
+            sample_library_program(plain, np.random.default_rng(seed))
+    bad = [
+        {"record_program_prob": 0.2, "record_programs": []},
+        {"record_program_prob": 0.2},
+        {"record_program_prob": 0.2, "record_programs": [{**entry, "program": {**_record_program(), "kind": "tabular"}}]},
+        {"record_program_prob": 0.2, "record_programs": [{**entry, "program": {**_record_program(), "meta": {}}}]},
+        {"record_program_prob": 0.2, "record_programs": [entry, {**entry, "name": "rec2"}]},
+        {"record_program_prob": 0.2, "record_programs": [entry, {**entry}]},
+        {"record_program_prob": 0.2, "record_programs": [{**entry, "weight": 0}]},
+        {"record_program_prob": 1.5, "record_programs": [entry]},
+    ]
+    for i, section in enumerate(bad):
+        with pytest.raises(LibraryError):
+            load_library(_library(tmp_path / f"bad{i}.json", section), use_cache=False)
+    # A record program is never a named (tabular) macro
+    raw = json.loads((tmp_path / "b.json").read_text())
+    raw["grammar"]["macros"].append({"name": "burned", "weight": 0.1, "program": _record_program()})
+    (tmp_path / "named.json").write_text(json.dumps(raw))
+    with pytest.raises(LibraryError, match="stream_c.record_programs"):
+        load_library(tmp_path / "named.json", use_cache=False)
+
+
+def _stream_c_kwargs(lib, **kw):
+    out = {"tabular_sampler": partial(sample_library_program, lib), "record_programs": library_record_programs(lib),
+           "record_program_prob": lib.stream_c["record_program_prob"], "sent_km_k": 4, "num_km_k": 4,
+           "lex_tfidf_dim": 6, "lex_tfidf_cand_vocab": 50}
+    out.update(kw)
+    return out
+
+
+def test_stream_c_episodes_take_library_mechanisms_over_documented_columns(cache, tmp_path):
+    entry = {"name": "rec1", "weight": 1.0, "program": _record_program()}
+    lib = load_library(_library(tmp_path / "lib.json", {"record_program_prob": 1.0, "record_programs": [entry]}),
+                       use_cache=False)
+    store = rc.RichRecordsEpisodeStore(cache, "train")
+    rec_ep = store.sample_episode(10, 5, 1, "cpu", **_stream_c_kwargs(lib), obs_mode_override="longitudinal")
+    assert rec_ep["meta"]["program_kind"] == "record" and rec_ep["meta"]["program_label"] == "rec1"
+    assert rec_ep["meta"]["program_sha256"] == cp.program_sha256(_record_program())
+    assert rec_ep["meta"]["program_columns"] == ["ecog", "ldh", "ses_barrier_score"]
+    n_ctx, n_q = rec_ep["meta"]["n_ctx"], rec_ep["meta"]["n_q"]
+    assert rec_ep["X_ctx"].shape[0] == n_ctx and rec_ep["X_q"].shape[0] == n_q
+    # longitudinal: 220 structured + 64 presence + SentKM 4 + NumKM 4 + TF-IDF 6 + 48 rich timeline/cadence
+    assert rec_ep["X_ctx"].shape[1] == 220 + 64 + 4 + 4 + 6 + nt.RICH_TIMELINE_DIM + 10
+    assert torch.isfinite(rec_ep["true_y0_q"]).all() and set(rec_ep["t_ctx"].unique().tolist()) <= {0.0, 1.0}
+    ns = rec_ep["note_stream_ctx"]
+    assert ns.num_patients == n_ctx and ns.chunk_embs is not None and ns.note_type_ids is not None
+    # The same seed and settings give the same episode; no record programs -> bound tabular programs
+    again = store.sample_episode(10, 5, 1, "cpu", **_stream_c_kwargs(lib), obs_mode_override="longitudinal")
+    assert torch.equal(torch.nan_to_num(again["X_ctx"], nan=-7.0), torch.nan_to_num(rec_ep["X_ctx"], nan=-7.0))
+    tab_ep = store.sample_episode(10, 5, 1, "cpu", **_stream_c_kwargs(lib, record_program_prob=0.0),
+                                  obs_mode_override="documented")
+    assert tab_ep["meta"]["program_kind"] == "tabular_bound"
+    assert set(tab_ep["meta"]["program_columns"]) <= set(store.documented_columns)
+    assert tab_ep["meta"]["revealed_columns"] and set(tab_ep["meta"]["revealed_columns"]) <= set(store.documented_columns)
+    # Thinned episodes rebuild the note stream from the retained notes and hide note-derived columns
+    kept = [[0] for _ in range(6)]
+    thin = store.sample_episode(12, 5, 1, "cpu", **_stream_c_kwargs(lib, record_program_prob=0.0),
+                                kept_override=kept, sel_override=np.arange(6), obs_mode_override="documented")
+    assert thin["note_stream_ctx"].note_lengths == [1] * thin["meta"]["n_ctx"]
+    assert not set(thin["meta"]["revealed_columns"]) & rc.note_derived_documented_columns()
+    nonote = store.sample_episode(12, 5, 1, "cpu", **_stream_c_kwargs(lib), obs_mode_override="notes_only",
+                                  include_note_stream=False)
+    assert nonote["note_stream_ctx"] is None and nonote["X_ctx"].shape[1] == 4 + 4 + 6 + nt.RICH_TIMELINE_DIM + 10
+    # Without a library nothing assigns treatment
+    assert store.sample_episode(10, 5, 1, "cpu", sent_km_k=4) is None
+
+
+def test_record_programs_reading_undocumented_columns_never_bind(cache, tmp_path):
+    prog = _record_program(effect="hnscc_p16")
+    store = rc.RichRecordsEpisodeStore(cache, "train")
+    ep = store.sample_episode(10, 5, 1, "cpu", record_programs=[{"name": "x", "weight": 1.0, "program": prog}],
+                              record_program_prob=1.0, sent_km_k=4)
+    assert ep is None
+
+
+# ---------------------------------------------------------------------------
+# Stream A: chunk stream, rich timeline, and the note-day shift
+
+
+@pytest.fixture(scope="module")
+def v23_cache(tmp_path_factory):
+    from oci.longitudinal.mmai_v23 import prepare_v23_cache
+    from tests.test_mmai_v23 import _build_mock_v23_corpus
+    from tests.test_mmai_v23 import _make_tiny_bert as _make_tiny_v23_bert
+
+    root = tmp_path_factory.mktemp("v23_rich")
+    bert_dir = _make_tiny_v23_bert(root)
+    notes_pq, meta_pq, ext_root, manifest_path, _ = _build_mock_v23_corpus(root)
+    cache_dir = root / "cache"
+    prepare_v23_cache(output_dir=cache_dir, notes_parquet=notes_pq, meta_parquet=meta_pq, extraction_source=ext_root,
+                      backbone_path=bert_dir, tinyoncbert_manifest=manifest_path, include_seen_train=False,
+                      max_sentences_per_patient=320, sent_batch_size=32, sent_max_length=64, flush_patients=16,
+                      device="cpu", num_io_threads=2)
+    return cache_dir
+
+
+def test_stream_a_rich_options_and_note_day_shift(v23_cache):
+    from oci.longitudinal.mmai_v23 import MMAIv23EpisodeStore
+
+    store = MMAIv23EpisodeStore(v23_cache, split="train_unseen")
+    kw = {"n_ctx": 20, "n_q": 5, "device": "cpu", "sent_km_k": 4, "num_km_k": 4, "include_note_stream": True,
+          "include_note_cadence": True, "notes_only_prob": 1.0}
+    legacy = store.sample_episode(seed=40, **kw)
+    rich = store.sample_episode(seed=40, include_chunk_stream=True, note_type_vocab=nt.NOTE_TYPE_VOCAB, **kw)
+    assert legacy["note_stream_ctx"].chunk_embs is None and legacy["note_stream_ctx"].note_type_ids is None
+    ns = rich["note_stream_ctx"]
+    assert ns.chunk_embs is not None and len(ns.chunk_embs) == len(ns.chunk_note_idx)
+    assert bool((ns.chunk_note_idx[1:] >= ns.chunk_note_idx[:-1]).all())
+    assert len(ns.note_type_ids) == len(ns.note_embs) and set(ns.note_type_ids.tolist()) <= set(range(-1, 15))
+    # Rich timeline replaces the 16 legacy columns; the other draws are the same
+    assert rich["X_ctx"].shape[1] == legacy["X_ctx"].shape[1] - 16 + nt.RICH_TIMELINE_DIM
+    assert torch.equal(rich["t_ctx"], legacy["t_ctx"]) and torch.equal(rich["true_y1_q"], legacy["true_y1_q"])
+    # The day shift moves every patient's notes back by one gap and leaves the other draws unchanged
+    gaps = np.array([3.0, 30.0, 90.0])
+    shifted = store.sample_episode(seed=40, note_day_shift_gaps=gaps, **kw)
+    assert torch.equal(shifted["t_ctx"], legacy["t_ctx"]) and torch.equal(shifted["y_ctx"], legacy["y_ctx"])
+    for d_new, d_old in zip(shifted["note_stream_ctx"].note_days, legacy["note_stream_ctx"].note_days):
+        if d_old:
+            delta = {round(a - b, 4) for a, b in zip(d_old, d_new)}
+            assert len(delta) == 1 and delta.pop() in set(gaps)
+            assert max(d_new) < 0
+    # SentKM, NumKM, and the timeline are unchanged; note times and cadence follow the shift
+    n_sk = 4 + 4
+    assert torch.equal(torch.nan_to_num(shifted["X_ctx"][:, :n_sk + 16], nan=-7.0),
+                       torch.nan_to_num(legacy["X_ctx"][:, :n_sk + 16], nan=-7.0))
+    assert not torch.equal(shifted["note_stream_ctx"].note_times, legacy["note_stream_ctx"].note_times)
+    with pytest.raises(ValueError):
+        store.sample_episode(seed=40, note_day_shift_gaps=np.array([-1.0]), **kw)
+    with pytest.raises(ValueError):
+        store.sample_episode(seed=40, note_type_vocab="bogus", **kw)
+
+
+# ---------------------------------------------------------------------------
+# Training integration
+
+
+def test_trainer_refuses_stream_c_without_a_library_or_cache(tmp_path):
+    with pytest.raises(ValueError, match="rich_cache_dir"):
+        mm.train_multimodal_pfn(run_dir=tmp_path / "r", tabular_init_dir=tmp_path, backbone_path=tmp_path,
+                                rich_prob=0.25)
+    with pytest.raises(ValueError, match="v23_note_day_shift"):
+        mm.train_multimodal_pfn(run_dir=tmp_path / "r", tabular_init_dir=tmp_path, backbone_path=tmp_path,
+                                v23_note_day_shift=True)
+
+
+def test_resume_defaults_cover_every_added_train_argument():
+    args, _ = mm.parse_train_args(["train", "--run-dir", "/tmp/x", "--preset", "MultimodalTabularPFN_2026-12-09"])
+    added = {k for k in vars(args) if k.startswith("rich_")} | {"note_chunk_pooling", "note_type_embedding",
+                                                                 "v23_note_day_shift"}
+    for key in added:
+        assert key in mm._ADDED_TRAIN_ARG_DEFAULTS, key
+        assert mm._ADDED_TRAIN_ARG_DEFAULTS[key] == getattr(args, key), key
+    # The round-1 recipe reads the rich cache; its path is resolved like the other preset paths
+    r1, _ = mm.parse_train_args(["train", "--run-dir", "/tmp/x", "--preset", "MultimodalTabularPFN_programs_round01"])
+    assert Path(r1.rich_cache_dir).is_absolute() and r1.feature_preset == RICH
+    assert r1.note_chunk_pooling and r1.note_type_embedding and r1.v23_note_day_shift
+
+
+def test_tier_registry_has_disjoint_rich_records_seeds():
+    from oci.evaluation.tiers import TierRegistry
+
+    reg = TierRegistry.load()
+    reg.assert_disjoint()
+    assert mm._rich_selection_seed() == reg.base_seed("rich_records", "selection")
+    sel = reg.seed_range("rich_records", "selection")
+    final = reg.seed_range("rich_records", "validation_final")
+    assert sel[1] < final[0]
+    # Training seeds are even, monitor seeds odd
+    assert all(s % 2 == 1 for s in reg.episode_seeds("rich_records", "selection", 4))
+
+
+def test_stage3_trains_on_stream_c_and_checks_it_on_resume(cache, tmp_path):
+    from oci.tabular_pfn.model import SparseTabularCausalPFN
+    from oci.tabular_pfn.training import save_tabular_checkpoint
+    from tests.test_multimodal_pfn import _tiny_v4_config
+
+    manifest = rc.load_rich_manifest(cache)
+    tab_dir = tmp_path / "tab"
+    save_tabular_checkpoint(tab_dir / "checkpoint.pt", SparseTabularCausalPFN(_tiny_v4_config()), None, 5,
+                            {"mock": True}, PriorConfig(design_split="train", min_features=12, max_features=18))
+    entry = {"name": "rec1", "weight": 1.0, "program": _record_program()}
+    lib = _library(tmp_path / "lib.json", {"record_program_prob": 0.5, "record_programs": [entry]})
+    feat = replace(mm.EXPLICIT_FEATURE_PRESETS[RICH], sent_km_k=4, num_km_k=4, lex_tfidf_dim=6, sent_batch_size=16)
+    kwargs = {
+        "run_dir": tmp_path / "run", "tabular_init_dir": tab_dir, "backbone_path": manifest["backbone_path"],
+        "design_bank_path": None, "prior_library": lib,
+        "model_cfg": mm.MultimodalPFNConfig(learned_temporal_dim=4, event_width=32, event_layers=1, event_heads=4,
+                                            enable_note_numeric_stream=True, note_chunk_pooling=True,
+                                            note_type_embedding=True),
+        "feature_cfg": feat, "steps": 2, "grad_accum_steps": 2, "multimodal_prob": 0.0, "rich_cache_dir": cache,
+        "rich_prob": 1.0, "rich_min_context": 4, "rich_max_context": 4, "rich_query_size": 1, "rich_eval_studies": 0,
+        "save_every": 1, "eval_every": 100, "eval_studies": 0, "tabular_eval_studies": 0, "num_workers": 0,
+        "device": "cpu", "precision": "fp32",
+    }
+    assert mm.train_multimodal_pfn(**kwargs)["step"] == 2
+    records = [json.loads(line) for line in (tmp_path / "run" / "metrics.jsonl").read_text().splitlines()]
+    train = [r for r in records if r["event"] == "train"]
+    assert len(train) == 2 and all(r["rich_loss"] is not None or r["rich_skipped"] == 2 for r in train)
+    assert any(r["rich_loss"] is not None for r in train) and all(r["mm_loss"] is None for r in train)
+    model, saved = mm.load_multimodal_pfn_run(tmp_path / "run", device="cpu", backbone_override=manifest["backbone_path"])
+    assert saved["settings"]["rich_prob"] == 1.0
+    assert saved["settings"]["rich_cache_manifest_sha256"] == rc._sha256_bytes((cache / "manifest.json").read_bytes())
+    assert model.model_cfg.note_chunk_pooling and model.feature_cfg.note_chunk_stream
+    # The monitor runs on the held-out cache split
+    store = rc.RichRecordsEpisodeStore(cache, "monitor")
+    ev = rc.evaluate_on_rich(model, store, studies=2, context_size=4, query_size=1, seed=991001,
+                             episode_kwargs=_stream_c_kwargs(load_library(lib, use_cache=False)))
+    assert ev["studies"] + ev["skipped"] == 2
+    # A resume with another Stream-C mixture is refused
+    with pytest.raises(ValueError, match="resume settings differ"):
+        mm.train_multimodal_pfn(**{**kwargs, "steps": 3, "rich_prob": 0.5})
