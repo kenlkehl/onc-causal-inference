@@ -9,6 +9,8 @@ evaluator, unseal, and fold the round's specs into the burned set. Modules:
 sealed layout), :mod:`~oci.rounds.heldout` (submit, close, generate),
 :mod:`~oci.rounds.tabular` (tabular cohorts, reader, raw-X methods),
 :mod:`~oci.rounds.methods` (registration), :mod:`~oci.rounds.evaluation` (run kinds,
-sealing), :mod:`~oci.rounds.prereg` (pre-registration), and :mod:`~oci.rounds.report`
-(endpoints and feedback). The protocol is ``docs/design_notes/prior_rounds_protocol.md``.
+sealing), :mod:`~oci.rounds.prereg` (pre-registration), :mod:`~oci.rounds.provenance`
+(tuning provenance of the baseline settings), :mod:`~oci.rounds.profile` (library
+profiles for the prior designer), and :mod:`~oci.rounds.report` (endpoints and feedback).
+The protocol is ``docs/design_notes/prior_rounds_protocol.md``.
 """

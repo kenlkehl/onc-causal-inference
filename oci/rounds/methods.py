@@ -19,7 +19,8 @@ registration is fixed. Every entry names its cohort ``source``:
 
 Every settings file is tuned by ``scripts/tune_cate_baselines.py`` with
 ``benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json`` on visible validation
-data; ``prereg`` and ``seal-run`` refuse files that are not ``validation_tuned``.
+data; ``prereg`` and ``seal-run`` refuse files that are not ``validation_tuned`` or whose
+installed provenance record (:mod:`oci.rounds.provenance`) does not verify.
 
 Model entries carry ``fm`` (``tabular_pfn``, ``sparse_tabular_causal_pfn``,
 ``multimodal_tabular_pfn``), ``round``, and the ``checkpoint_sha256`` recorded at

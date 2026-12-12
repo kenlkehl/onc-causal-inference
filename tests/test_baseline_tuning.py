@@ -374,3 +374,31 @@ def test_tabular_tuning_run_selects_only_candidates_that_can_split(tmp_path):
     assert "Replaces benchmarks/prior_rounds/baseline_hparams_raw_x.json" in selected["rule"]
     assert [b.name for b in build_baselines(selected)] == ["arm_mean_raw_x", "causal_forest_raw_x"]
     assert "cannot split: forest:n40, forest:n120" in (out / "report.md").read_text()
+    # The provenance record ties the selected file to the suite, the grid, the report, and the val split
+    # (from the reader), without cohort identifiers; the run prints where to install both files.
+    import hashlib
+
+    from oci.rounds import provenance
+
+    def sha(path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    record = json.loads((out / "baseline_provenance_raw_x.json").read_text())
+    assert record["schema_version"] == provenance.PROVENANCE_SCHEMA
+    assert (record["suite"], record["source"], record["settings_file"]) == (
+        "raw_x", "tabular", "benchmarks/prior_rounds/baseline_hparams_raw_x.json")
+    assert record["settings_sha256"] == sha(out / "baseline_hparams_selected_raw_x.json")
+    assert record["report_sha256"] == sha(out / "report.json")
+    assert (record["grid"], record["grid_sha256"]) == (report["grid"], report["grid_sha256"]) == (
+        str(grid_path), sha(grid_path))
+    assert (record["round"], record["split"]) == (1, "val")
+    assert record["manifest_sha256"] == report["manifest_sha256"] == {"tabular_val": sha(split_dir / "tabular" /
+                                                                                         "manifest.json")}
+    assert report["tuning_inputs"]["manifest_sha256"] == record["manifest_sha256"]
+    text = json.dumps(record)
+    assert not any(cohort in text for cohort in report["tuning_cohorts"])
+    assert not any(cohort.split("/")[3] in text for cohort in report["tuning_cohorts"])  # nor spec-hash prefixes
+    assert (f"cp {out / 'baseline_hparams_selected_raw_x.json'} benchmarks/prior_rounds/baseline_hparams_raw_x.json"
+            in result.stdout)
+    assert (f"cp {out / 'baseline_provenance_raw_x.json'} "
+            "benchmarks/prior_rounds/baseline_provenance/raw_x_round_01.json") in result.stdout

@@ -46,7 +46,8 @@ from oci.rounds.tabular import (
 
 #: Rounds modules whose SHA-256 enters a round's sealed ledger entry with the methods' code.
 ROUNDS_CODE_FILES = tuple(f"oci/rounds/{name}" for name in (
-    "config.py", "evaluation.py", "heldout.py", "methods.py", "prereg.py", "report.py", "state.py", "tabular.py",
+    "config.py", "evaluation.py", "heldout.py", "methods.py", "prereg.py", "provenance.py", "report.py", "state.py",
+    "tabular.py",
 ))
 TIER = {"val": "round_val", "test": "round_test", RESERVE: "round_reserve"}
 
@@ -267,8 +268,10 @@ class RoundRunKind(sealed.RunKind):
                 "freeze_sha256": verified["freeze_sha256"]}
 
     def summarize(self, records, methods_spec, *, n_boot):
+        # The designer's paired differences come from the val and test splits only, never the reserve.
         return report.summarize_round(records, methods_spec, n_boot=n_boot, spec_index=heldout.spec_index(self.env),
-                                      repo_root=self.env.repo_root, label=self.name)
+                                      repo_root=self.env.repo_root, label=self.name,
+                                      paired_differences=self.split != RESERVE)
 
     def markdown(self, summary, *, title):
         return report.markdown_round(summary, title=title)
@@ -372,9 +375,11 @@ def seal_run(env: RoundsEnv, round_number: int, split: str, *, jobs: int = 1,
         raise RoundsError(f"{sealed.FREEZE_FILE} is missing: run `python -m heldout_bench.cli freeze`, commit it, "
                           "and write the pre-registration again before a sealed round run")
     methods_spec, methods_sha = load_round_methods(env, round_number)
+    from oci.rounds import provenance
     from oci.rounds.prereg import baseline_settings_note, require_tuned_baseline_settings
 
     require_tuned_baseline_settings(env, methods_spec, f"a sealed {split} run")
+    provenance.evidence(env, round_number, methods_spec)  # before any prediction; Part B is checked when sealing
     heldout.require_complete(env, None if split == RESERVE else round_number, split, log)
     note = baseline_settings_note(env, round_number)
     if note:

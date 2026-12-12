@@ -216,6 +216,7 @@ def test_designer_sandbox_denies_workspaces_sealed_inputs_and_session_data(fake,
     assert settings["sandbox"]["allowUnsandboxedCommands"] is False
     root = Path(os.path.realpath(checkout))
     assert f"Edit(/{root}/oci/rounds/**)" in settings["permissions"]["deny"]
+    assert f"Edit(/{root}/benchmarks/prior_rounds/update_policy.json)" in settings["permissions"]["deny"]
     assert settings["permissions"]["allow"] == [f"Edit(/{root}/**)"]
 
 
@@ -235,6 +236,7 @@ def test_designer_patch_round_trip_leaves_out_protected_paths(fake):
     _write(checkout / "causal_programs" / "__init__.py", '"""language, revised"""\n')
     _write(checkout / ".gitconfig", "")  # a sandbox placeholder
     _write(checkout / "oci" / "rounds" / "x.py", "")
+    _write(checkout / "benchmarks" / "prior_rounds" / "update_policy.json", '{"steps_pp": [50]}\n')
     patch = barriers.designer_patch_path(workspace, 2)
     rows = barriers.designer_patch(checkout, patch)
     assert sorted(r.split("\t")[1] for r in rows) == ["benchmarks/prior_rounds/library/round_02.json",
@@ -242,6 +244,9 @@ def test_designer_patch_round_trip_leaves_out_protected_paths(fake):
     barriers.apply_designer(env, 2)
     assert (repo / "benchmarks" / "prior_rounds" / "library" / "round_02.json").read_text() == '{"round": 2}\n'
     assert not (repo / ".gitconfig").exists() and not (repo / "oci" / "rounds" / "x.py").exists()
+    # The update policy changes only through the approval process, never through a designer patch.
+    assert not (repo / "benchmarks" / "prior_rounds" / "update_policy.json").exists()
+    assert barriers._excluded_from_patch("benchmarks/prior_rounds/update_policy.json")
 
 
 # ---------------------------------------------------------------------------
@@ -414,6 +419,49 @@ def test_designer_instructions_declare_library_plugins():
     text = " ".join((REPO / "benchmarks" / "prior_rounds" / "agents" / f"{DESIGNER}.md")
                     .read_text(encoding="utf-8").split())
     assert "under its `plugins` key" in text and "refuses an undeclared operator" in text
+
+
+def test_update_policy_and_plan_stay_out_of_the_clean_rooms(fake):
+    env, _ = fake
+    private = ("benchmarks/prior_rounds/update_policy.json", "docs/pfn_prior_rounds_plan.md",
+               "artifacts/prior_rounds/library_profiles/round_01/round_01.json")
+    for rel in private:
+        _write(env.repo_root / rel, "{}\n")
+    for role in barriers.ROOM_ROLES:
+        rels = {rel for _, rel in barriers.role_inputs(env, role)}
+        assert not rels & set(private), role
+        assert not any("update_policy" in rel or "library_profiles" in rel or "plan" in Path(rel).name
+                       for rel in rels), role
+    assert not any("update_policy" in rel or "plan" in rel for rel in barriers.COMMON_INPUTS)
+    program = (REPO / "benchmarks" / "prior_rounds" / "program.json").read_text(encoding="utf-8")
+    assert "update_policy" not in program and "oci_prior_update_policy" not in program
+    for role in barriers.ROOM_ROLES:
+        prose = (REPO / "benchmarks" / "prior_rounds" / "agents" / f"{role}.md").read_text(encoding="utf-8")
+        assert "update_policy" not in prose and "library profile" not in prose, role
+    for template in barriers.ROOM_PROMPTS.values():
+        assert "update_policy" not in template and "library profile" not in template
+
+
+def test_designer_instructions_follow_the_update_policy():
+    text = " ".join((REPO / "benchmarks" / "prior_rounds" / "agents" / f"{DESIGNER}.md")
+                    .read_text(encoding="utf-8").split())
+    assert "benchmarks/prior_rounds/update_policy.json" in text
+    assert "oci.rounds library profile --round N" in text and "--against N-1" in text
+    assert "--seed-set confirmation:K" in text
+    assert "unsealed test aggregates" in text and "Reserve results never inform a library" in text
+    assert ("unchanged, A, B (the settings of `docs/pfn_prior_rounds_plan.md`, section 2), an intermediate "
+            "setting between the previous library and B, and a role-only ablation") in text
+    assert "not limited to 2 or 5 percentage points" in text  # the steps apply to later, feedback-driven updates
+    assert "previous value, target, achieved value, intervention" in text
+    assert "Stream C" in text and "Never relabel one as a tabular program, drop it silently" in text
+    policy = json.loads((REPO / "benchmarks" / "prior_rounds" / "update_policy.json").read_text(encoding="utf-8"))
+    assert policy["schema_version"] == "oci_prior_update_policy_v1"
+    assert policy["signals"]["reserve"] == "never"
+    assert policy["record_specs"]["disposition"] == "deferred_stream_c"
+    first, later = policy["candidates"]["first_comparison"], policy["candidates"]["subsequent_rounds"]
+    assert first["set"] == ["unchanged", "A", "B", "intermediate", "role_only_ablation"]
+    assert "not limited by steps_pp" in first["bounds"] and "pfn_prior_rounds_plan.md" in first["definitions"]
+    assert later["set"] == ["unchanged", "step_2pp", "step_5pp"] and policy["steps_pp"] == [2, 5]
 
 
 def test_agent_instructions_exist_and_room_roles_never_describe_the_prior():

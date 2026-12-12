@@ -57,7 +57,7 @@ training does.
 
 | Step | Command | Gate |
 |---|---|---|
-| 1. Design the library (round 1 ships with the framework; later rounds: the prior designer) | `barrier run --role prior-designer --round N`, `barrier apply --round N`, `library check --round N` | |
+| 1. Design the library (round 1 ships with the framework; later rounds: the prior designer) | `barrier run --role prior-designer --round N`, `barrier apply --round N`, `library check --round N`, `library profile --round N --against N-1` (see Library profile) | |
 | 2. Commit and freeze it | `python -m oci.rounds library freeze --round N` | commit |
 | 3. Train the tabular model, then Stage 3 | `ROUND=NN STAGE=both ./scripts/train_programs_round.sh` (on the GPU host) | GPU |
 | 4. The held-out challenger writes and submits programs; close the round | `barrier run --role heldout-challenger --round N` (it runs `heldout submit`), `heldout remaining`, `heldout close --round N` | |
@@ -141,6 +141,29 @@ evaluation with its held-out CATE RMSE on cohorts of the same context size (the 
 `eval_context_size`); P still differs. The designer and challenger feedback holds the tag, DL,
 P, and context-size aggregates only.
 
+**Designer feedback.** `report --audience designer` labels its two sections. The unsealed test
+section is the input to the library update rule; the val section is visible validation and is
+excluded from the update rule, because val may be scored with interim baseline settings and the
+raw-X settings were selected on its cohorts. The reserve never appears. Each section adds
+exploratory paired differences on the shared cohorts of the source group and of each tag, DL,
+P, and context-size group (`paired_differences` in the summary JSON; no multiplicity adjustment,
+and the endpoints and their Holm families are unchanged):
+
+- `forest_rmse:{model}-{comparator}`: the current model's per-cohort CATE RMSE minus the comparator
+  forest's (`causal_forest_raw_x` on tabular cohorts, `causal_forest_explicit` on records); positive
+  favors the forest. The raw-X comparator is tuned again each round, so this gap measures a weakness
+  within the round, not progress.
+- `G1:` and `G2:` (from round 2): the current model minus the previous round's on the same cohorts,
+  in pooled heterogeneity skill (positive favors the current model) and CATE RMSE (negative favors it).
+  Round 1 has no previous checkpoint, and the feedback says so.
+
+Each difference reports its cohorts, `programs`, and the program-level interval
+(`program_ci_low`, `program_ci_high`) from the endpoints' nested bootstrap, so a record program on
+several patient worlds counts once; the interval is never built from two methods' separate intervals.
+`independent_programs` counts tabular specs and record programs once each (repeated draws and context
+sizes do not add to it), and a difference with fewer than five is marked too small to weigh. The
+challenger's feedback has no section labels or paired differences.
+
 **Baseline settings.** The rounds' baselines read three settings files:
 `benchmarks/prior_rounds/baseline_hparams_raw_x.json` (raw-X suite, tabular cohorts),
 `benchmarks/prior_rounds/baseline_hparams_text_stream.json`, and
@@ -153,6 +176,8 @@ every file is `validation_tuned`; `evaluate` scores val with interim settings an
 `oci_baseline_tuning_v3`), one run per source, on visible data only. The raw-X suite is tuned
 again on every round's val split before that round's `prereg`; the heldout suites are tuned once,
 because their tuning cohorts (the validation arm's designed draws) do not change between rounds.
+`prereg` also verifies where each file came from (below), so a previous round's raw-X settings
+cannot pass as this round's.
 
 ```bash
 # Raw-X suite: round N's visible val split of tabular cohorts (after generate --split val);
@@ -166,14 +191,124 @@ python scripts/tune_cate_baselines.py run --grid benchmarks/prior_rounds/baselin
     --jobs 14 --feature-jobs 1
 ```
 
-Each run writes `report.md` and `baseline_hparams_selected_<suite>.json` (status
-`validation_tuned`), whose rule names the settings file it replaces; copy it over that file and
-commit it before `prereg`. The grid's candidates include leaf sizes that scale with the rows a
-stage is fitted on (the boosting final stage's included). Only candidates whose every tree stage
-can split at every context size of the suite (`feasible_context_sizes`: 50 to 2,000 for raw-X,
-100 to 5,000 for the heldout suites) and of its scored cohorts are eligible
+Each run writes `report.md`, `report.json`, and per suite `baseline_hparams_selected_<suite>.json`
+(status `validation_tuned`; its rule names the settings file it replaces) and
+`baseline_provenance_<suite>.json` (schema `oci_baseline_provenance_v1`, `oci/rounds/provenance.py`).
+The provenance record ties the selected file's SHA-256 to the suite and its source, the grid's
+path and SHA-256, the SHA-256 of `report.json`, and the inputs, read from the tuning reader rather
+than from arguments: for raw-X, the round, the split, and the SHA-256 of the val split's tabular
+manifest; for a heldout suite, the SHA-256 of the validation arm's designed-draw inputs among the
+grid's `scheduled_draws`, the draws its tuning cohorts come from (the arm's corpora, the files those
+draws read, and every such cohort's rows). Every round's val record programs add draws to the
+validation arm and rewrite its manifest, as would supplement draws appended after the schedule,
+but neither changes the scheduled designed draws, so a heldout record stays valid. The record
+holds no cohort identifiers. The run ends by printing the install commands. Install both files
+before `prereg` and commit them:
+
+```bash
+# Raw-X, every round (NN is the val split's round):
+cp OUT/baseline_hparams_selected_raw_x.json benchmarks/prior_rounds/baseline_hparams_raw_x.json
+cp OUT/baseline_provenance_raw_x.json benchmarks/prior_rounds/baseline_provenance/raw_x_round_NN.json
+# Heldout suites, once:
+cp OUT/baseline_hparams_selected_text_stream.json benchmarks/prior_rounds/baseline_hparams_text_stream.json
+cp OUT/baseline_provenance_text_stream.json benchmarks/prior_rounds/baseline_provenance/text_stream.json
+cp OUT/baseline_hparams_selected_explicit_multimodal.json benchmarks/prior_rounds/baseline_hparams_explicit.json
+cp OUT/baseline_provenance_explicit_multimodal.json benchmarks/prior_rounds/baseline_provenance/explicit_multimodal.json
+```
+
+The settings file carries no round. When a round's fresh raw-X tuning selects the same settings
+as an earlier round, the file is unchanged and only the round's new provenance record is added.
+For every settings file the round's methods file references, `prereg` refuses unless the
+installed record names that file's grid suite, source, and settings file and the approved grid
+(`benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json`) at its current SHA-256. The
+record must match the installed file's SHA-256 and the current inputs: round N's visible val
+tabular manifest for raw-X, and the validation arm's designed inputs for the heldout suites. A
+stale raw-X record from another round, another val manifest, changed designed draws, a changed
+grid, or a substituted settings file is refused. Part B pins the verified evidence
+(`baseline_provenance`). `seal-run` checks it before predicting, and the sealed run's protocol
+check recomputes it and refuses when it differs from Part B.
+
+The grid's candidates include leaf sizes that scale with the rows a stage is fitted on (the
+boosting final stage's included). Only candidates whose every tree stage can split at every
+context size of the suite (`feasible_context_sizes`: 50 to 2,000 for raw-X, 100 to 5,000 for the
+heldout suites) and of its scored cohorts are eligible
 (`oci.evaluation.cate_baselines.split_feasibility`); among them the lowest mean CATE RMSE wins,
 and the report lists every candidate's infeasible stages.
+
+## Library profile
+
+`library profile` measures what a library's training draws contain (`oci/rounds/profile.py`):
+
+```bash
+# The round's library under its training preset
+python -m oci.rounds library profile --round N --jobs 8
+# Drafts or candidates against the previous round's library (same settings and preset)
+python -m oci.rounds library profile --round N --against N-1 --library A=PATH --library B=PATH --jobs 8
+# The same comparison on one of the update policy's confirmation seed sets
+python -m oci.rounds library profile --round N --against N-1 --library A=PATH --seed-set confirmation:1
+```
+
+Each library is loaded as training loads it (its declared plugins only) and measured in layers:
+
+- **Structure** of grammar draws (5,000 at 928 rows on seed 81256 by default, one generator
+  alternating `sample_program` and `simulate`): declared roles, eligible columns and empty pools per
+  equation, distinct inputs per equation and overall, treatment-outcome overlap, unused and repeated
+  columns, depth, operator kinds, branch use, and P before padding, by complexity regime, effect
+  regime, link, and P stratum (`program.json`'s `p_buckets`).
+- **Effective inputs** (the first 500 draws): each base column is permuted with its missingness mask
+  and level indicators and the mechanism recomputed with every sample statistic of the original
+  evaluation fixed (standardizations, quantile thresholds and knots, the final standardization, and
+  the treatment and outcome intercepts). A column is effective for treatment, control risk, or the
+  effect when the RMS change exceeds 0.01, 0.01, or 0.005, and a confounder by function when it is
+  effective for both of the first two. Correlated inputs make some permutations unrealistic, so
+  this is functional sensitivity, not a causal role.
+- **Realized behavior**: the intended effect regime against zero, constant, one-sign, and
+  sign-changing risk differences `D = true_y1 - true_y0`; the spread and tails of `D`, propensity
+  spread, clipping, overlap, substantial crossover (at least 5% of rows below −0.01 and 5% above
+  +0.01), and whether a flat effect comes from an empty modifier pool, a constant expression, or a
+  flat nonconstant one (a constant logit shift still varies `D` through baseline risk).
+- **Repetition**: the most common expression structures after consistent renaming across the
+  three equations, their top-ten share and collision rate, and exact canonical hashes separately.
+- **Confounding bias** `B = sum(e*p1)/sum(e) - sum((1-e)*p0)/sum(1-e) - mean(p1-p0)`: the shares
+  above +0.01 and below −0.01, and the share whose treatment and outcome are the same bare column.
+- **Training mixture**: whole-library draws through `sample_library_study` (P after padding on seeds
+  0 to 1,999 at 48 rows, as `library check`; realized behavior at the preset's minimum, geometric
+  middle, and maximum context sizes on seeds 817165200 + 2i) by source, family (legacy families
+  with their own denominators), and P stratum.
+- **Stream B**: library mechanisms bound to simulated longitudinal records as Stage-3 training binds
+  them (`synthetic_data.longitudinal._library_presence_mechanism`, every episode drawing from the
+  library): attempted, bound, and fallback episodes, binding success by distinct inputs and source,
+  presence reads, and realized diversity; the training share is the multimodal preset's library
+  probability times the bound rate.
+
+Sampling uses generators of its own and wraps the library sampler without changing what it
+draws, so no training stream changes. Shares carry Wilson 95% intervals and differences Newcombe
+intervals. The round's `SparseTabularCausalPFN_programs_roundNN` preset is definitive; without one,
+the latest earlier round preset (or `PriorConfig` defaults) is used and labelled a fallback that
+is not definitive. The console prints aggregates, hashes, and paths only. The JSON and Markdown
+files (`artifacts/prior_rounds/library_profiles/round_NN/LABEL.{json,md}`, with `comparison.json`
+and `comparison.md` for `--against`) hold expression structures and named-program results: they
+are prior-designer material. A saved profile records the library and plugin hashes, the presets,
+the git commit, and a hash of the profiler and sampler sources; it is reused while all of them and
+the settings match (`--fresh` recomputes), and `library check` reports it as `current`, `stale`
+(with the reasons), or `missing`. Comparisons refuse profiles drawn at different counts or seeds.
+From round 2, `library freeze --round N` refuses a library without a current profile
+(`round_NN.json`) and a saved comparison (`comparison.json`) that sets it against round N−1's
+frozen library: run `library profile --round N --against N-1` on the committed library first.
+
+The update policy (`benchmarks/prior_rounds/update_policy.json`, schema
+`oci_prior_update_policy_v1`, provisional) is the prior designer's rule for turning feedback into a
+bounded change: unsealed test aggregates only (validation labelled and excluded, the reserve
+never), at most two weaknesses, at most five points of top-level mass moved per round, fixed
+candidate sets (in the first update after round 1: unchanged, the plan's settings A and B, an
+intermediate setting, and a role-only ablation, judged by the target bands; in later updates, steps
+of 2 or 5 percentage points in each selected weakness's event), target bands with tolerances, guardrails, event definitions, exploration and
+confirmation seeds, a replay budget, and a map from feedback tags to profiled events. The profiler
+reads its event definitions, tolerances, and seeds, scores each candidate's distance outside the
+target bands and its guardrails against the baseline, and orders the candidates by the rule in
+`comparison.md`. The policy and profiles never enter `program.json` or a clean room. Burned record
+programs are deferred to Stage-3's planned rich-records route (Stream C): a library refuses a
+record-kind named program.
 
 ## Who sees what
 
@@ -287,9 +422,12 @@ On a new setup, round 1 runs in this order:
   that cannot split at the context sizes scored (`baseline:stage:nN`, from
   `oci.evaluation.cate_baselines.split_feasibility`: a stage of `n` rows needs `2 ×
   min_samples_leaf`; the causal forest's honest trees split half of a 45% subsample). A settings
-  file that is not `validation_tuned` blocks `prereg` and `seal-run`; stages that cannot split
-  are only noted (by `prereg`, `seal-run`, and Part A). The raw-X suite is tuned again on each
-  round's val split, so that round's visible val scores of the raw-X baselines are in-sample.
+  file that is not `validation_tuned`, or whose provenance record does not verify, blocks
+  `prereg` and `seal-run`; stages that cannot split are only noted (by `prereg`, `seal-run`, and
+  Part A). The raw-X suite is tuned again on each round's val split, so that round's visible val
+  scores of the raw-X baselines are in-sample (one reason the designer feedback excludes val from
+  the update rule). The provenance record is evidence written by the tuning script, not a
+  signature: it catches stale or substituted files, not deliberate edits of both files.
 - A cohort is scored only when each arm of its context has at least two patients and both outcome
   values (the cross-fitted baselines cannot fit other contexts). The rule reads context labels
   only and applies to every method alike; rare-outcome programs lose more small contexts.
@@ -305,12 +443,15 @@ On a new setup, round 1 runs in this order:
 |---|---|
 | `benchmarks/prior_rounds/program.json` | Round settings (splits, targets, caps, novelty quantile, draws, context sizes, corpus pools, tag vocabulary) |
 | `benchmarks/prior_rounds/library/round_NN.{json,md}` | Each round's library and its rationale |
+| `benchmarks/prior_rounds/update_policy.json` | The prior designer's update policy (provisional) |
+| `artifacts/prior_rounds/library_profiles/round_NN/` | Library profiles and comparisons (designer material) |
 | `benchmarks/prior_rounds/agents/{prior-designer,heldout-challenger,reserve-author}.md` | The barrier roles' instructions (`barrier run` appends them to Claude Code's system prompt) |
 | `$OCI_ROUNDS_WORKSPACE/` (default `/tmp/oci_rounds`) | Clean rooms, the designer's clone, and `.barrier/` (self-test record, `./run` logs, designer patches) |
 | `benchmarks/prior_rounds/burned/round_NN/` | Folded programs and plugins |
 | `benchmarks/prior_rounds/methods_round_NN.json` | Each round's methods file |
 | `benchmarks/prior_rounds/baseline_hparams_{raw_x,text_stream,explicit}.json` | The rounds' baseline settings |
 | `benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json` | Their tuning grid |
+| `benchmarks/prior_rounds/baseline_provenance/{raw_x_round_NN,text_stream,explicit_multimodal}.json` | The installed tuning provenance of the settings files |
 | `benchmarks/rounds_ledger.jsonl` | Append-only, float-free ledger |
 | `docs/design_notes/prior_rounds/round_NN_preregistration.md` | Each round's pre-registration |
 | `artifacts/prior_rounds/round_NN/`, `artifacts/prior_rounds/reserve/`, `artifacts/prior_rounds/feedback/` | Visible inputs and val results, sealed-split inputs (`SEALED`), aggregate feedback |

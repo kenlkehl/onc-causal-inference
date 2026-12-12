@@ -4,6 +4,7 @@ Commands (protocol: ``docs/design_notes/prior_rounds_protocol.md``)::
 
     status
     library check --round N            library freeze --round N
+    library profile --round N [--library [LABEL=]PATH ...] [--against M] [--jobs J]
     heldout submit --round N --kind tabular|record --tag TAG FILE [--plugins DIR]
     heldout remaining --round N        heldout close --round N [--allow-short]
     heldout reset --round N --confirm-reset
@@ -21,7 +22,9 @@ Commands (protocol: ``docs/design_notes/prior_rounds_protocol.md``)::
     barrier run --role heldout-challenger|reserve-author|prior-designer [--round N] [--model M]
     barrier apply --round N            barrier clean --role ROLE [--round N]
 
-Everything that touches sealed material prints counts and hashes only. The barrier commands
+Everything that touches sealed material prints counts and hashes only. ``library profile``
+(:mod:`oci.rounds.profile`) prints aggregates, hashes, and paths; its JSON and Markdown files hold
+expression structures and are designer material. The barrier commands
 run the prior designer, held-out challenger, and reserve author as clean-room Claude Code
 sessions (:mod:`oci.rounds.barriers`); ``barrier exec`` is the clean rooms' ``./run`` wrapper.
 """
@@ -143,6 +146,7 @@ def library_check(env: RoundsEnv, round_number: int, *, quantile_samples: int | 
                  **{k: f"{float(v):.1f}" for k, v in sorted(values.items(), key=lambda kv: float(kv[0][1:]))})
     library = training_library(path)
     log.emit("training prior ok", plugin_ops=len(library.plugin_ops))
+    _emit_profile_status(env, round_number, path, log)
     if small_p_draws <= 0:
         return
     from oci.tabular_pfn.presets import PRESETS
@@ -160,8 +164,224 @@ def library_check(env: RoundsEnv, round_number: int, *, quantile_samples: int | 
              targets=",".join(f"{k}={v}" for k, v in sorted(fractions["targets"].items())))
 
 
+def profile_dir(env: RoundsEnv, round_number: int) -> Path:
+    from oci.rounds.profile import PROFILE_DIR
+
+    return env.repo_root / PROFILE_DIR / round_label(round_number)
+
+
+def _emit_profile_status(env: RoundsEnv, round_number: int, path: Path, log: SealedLog) -> None:
+    """Whether the saved profile of the round's library still describes it (hashes only)."""
+
+    from oci.rounds import profile as prof
+
+    saved = profile_dir(env, round_number) / f"{round_label(round_number)}.json"
+    if not saved.is_file():
+        log.emit("profile", status="missing", path=repo_relative(saved, env.repo_root))
+        return
+    try:
+        reasons = prof.profile_status(json.loads(saved.read_text(encoding="utf-8")), path,
+                                      round_number=round_number)
+    except (OSError, ValueError, KeyError, TypeError):
+        reasons = ["unreadable"]
+    log.emit("profile", status="stale" if reasons else "current", reasons=",".join(reasons) or "-",
+             path=repo_relative(saved, env.repo_root))
+
+
+_PROFILE_OVERRIDES = (
+    ("seed", "seed"), ("grammar_draws", "grammar_draws"), ("rows", "rows"), ("effective_draws", "effective_draws"),
+    ("permutations", "permutations"), ("mixture_seed", "mixture_seed"), ("mixture_draws", "mixture_draws"),
+    ("realized_seed", "realized_seed"), ("realized_draws", "realized_draws"),
+    ("stream_b_episodes", "stream_b_episodes"),
+    ("stream_b_max_patients", "stream_b_max_patients"),
+)
+
+
+def _profile_settings(args: argparse.Namespace, policy: dict[str, Any] | None) -> Any:
+    """Profile settings: the defaults, then the update policy's definitions and seed set, then the
+    flags given."""
+
+    from dataclasses import replace
+
+    from oci.rounds.profile import ProfileSettings
+
+    settings = ProfileSettings().with_policy(policy, seed_set=args.seed_set)
+    over: dict[str, Any] = {field: int(getattr(args, attr)) for attr, field in _PROFILE_OVERRIDES
+                            if getattr(args, attr, None) is not None}
+    if args.context_sizes:
+        over["context_sizes"] = tuple(int(x) for x in args.context_sizes.split(",") if x.strip())
+    return replace(settings, **over)
+
+
+def _profile_inputs(env: RoundsEnv, round_number: int, libraries: Sequence[str]) -> list[tuple[str, Path]]:
+    """``(label, path)`` of each library to profile: the ``--library`` files, else the round's."""
+
+    import re
+
+    if not libraries:
+        _, _, path = state.read_library(env, round_number)
+        return [(round_label(round_number), path)]
+    out: list[tuple[str, Path]] = []
+    for item in libraries:
+        label, sep, value = item.partition("=")
+        if not sep:
+            label, value = Path(item).stem, item
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", label):
+            raise RoundsError(f"profile label {label!r}: use letters, digits, '.', '_', '-'")
+        path = Path(value).expanduser()
+        if not path.is_absolute() and not path.is_file():
+            path = env.repo_root / path
+        if not path.is_file():
+            raise RoundsError(f"no library file {value}")
+        if label in {lab for lab, _ in out}:
+            raise RoundsError(f"profile label {label!r} given twice")
+        out.append((label, path.resolve()))
+    return out
+
+
+def _reusable_profile(saved: Path, library: Path, settings: dict[str, Any], preset: dict[str, Any],
+                      mm_preset: dict[str, Any], skip: Sequence[str]) -> dict[str, Any] | None:
+    """A saved profile computed for these bytes, settings, presets, and code, or None."""
+
+    from oci.rounds import profile as prof
+
+    if not saved.is_file():
+        return None
+    try:
+        data = json.loads(saved.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (data.get("schema") != prof.PROFILE_SCHEMA or data.get("settings") != settings
+            or data.get("skipped") != sorted(skip)):
+        return None
+    for key, want in (("preset", preset), ("multimodal_preset", mm_preset)):
+        have = data.get(key) or {}
+        if (have.get("name"), have.get("sha256")) != (want["name"], want["sha256"]):
+            return None
+    try:
+        return None if prof.profile_status(data, library) else data
+    except (OSError, KeyError, TypeError):
+        return None
+
+
+def library_profile(env: RoundsEnv, args: argparse.Namespace) -> dict[str, Any]:
+    """Profile libraries as training samples them (``oci.rounds.profile``); write the private JSON
+    and Markdown results and print aggregates, hashes, and paths only."""
+
+    from dataclasses import asdict
+
+    from oci.rounds import profile as prof
+
+    round_number = int(args.round)
+    program, _ = load_program(env.program_path)
+    policy_path = None if args.policy == "none" else (Path(args.policy) if args.policy else
+                                                     env.repo_root / prof.POLICY_PATH)
+    if args.policy not in (None, "none") and not Path(args.policy).is_file():
+        raise RoundsError(f"no update policy file {args.policy}")
+    try:
+        policy, policy_sha = prof.load_policy(policy_path)
+        settings = _profile_settings(args, policy)
+        preset = prof.tabular_preset(round_number, explicit=args.preset)
+        mm_preset = prof.multimodal_preset(round_number)
+    except prof.ProfileError as exc:
+        raise RoundsError(str(exc)) from None
+    skip = sorted(set(args.skip or ()))
+    out_dir = Path(args.out) if args.out else profile_dir(env, round_number)
+    settings_json = prof._jsonable(asdict(settings))
+    targets = _profile_inputs(env, round_number, args.library or ())
+    if args.against is not None:
+        _, _, base_path = state.read_library(env, int(args.against))
+        targets = [(f"baseline_{round_label(int(args.against))}", base_path)] + [
+            t for t in targets if t[1] != base_path.resolve()]
+    results: list[dict[str, Any]] = []
+    for label, path in targets:
+        saved = out_dir / f"{label}.json"
+        data = None if args.fresh else _reusable_profile(saved, path, settings_json, preset, mm_preset, skip)
+        reused = data is not None
+        if data is None:
+            try:
+                data = prof.profile_library(path, round_number=round_number, label=label, settings=settings,
+                                            p_buckets=program["p_buckets"], preset=preset, mm_preset=mm_preset,
+                                            policy=policy, policy_sha256=policy_sha, skip=skip, jobs=args.jobs)
+            except prof.ProfileError as exc:
+                raise RoundsError(str(exc)) from None
+        else:
+            data["targets"] = prof.evaluate_targets(data["metrics"], policy, None)
+            data["policy"] = {"sha256": policy_sha} if policy_sha else None
+        json_path, md_path = prof.save_profile(data, out_dir)
+        frozen = _frozen_status(env, path, data["library"]["sha256"])
+        for line in prof.console_lines(data):
+            print(line, flush=True)
+        print(f"profile written label={label} reused={'yes' if reused else 'no'} frozen={frozen} "
+              f"json={repo_relative(json_path, env.repo_root)} md={repo_relative(md_path, env.repo_root)}", flush=True)
+        results.append(data)
+    comparison = None
+    if args.against is not None and len(results) > 1:
+        try:
+            comparison = prof.compare(results[0], results[1:], policy)
+        except prof.ProfileError as exc:
+            raise RoundsError(str(exc)) from None
+        comparison["policy_sha256"] = policy_sha
+        prof.write_json(out_dir / "comparison.json", prof._clean(comparison))
+        prof.write_text(out_dir / "comparison.md", prof.comparison_markdown(comparison))
+        for line in prof.comparison_console(comparison):
+            print(line, flush=True)
+        print(f"comparison written json={repo_relative(out_dir / 'comparison.json', env.repo_root)} "
+              f"md={repo_relative(out_dir / 'comparison.md', env.repo_root)}", flush=True)
+    return {"profiles": results, "comparison": comparison}
+
+
+def _frozen_status(env: RoundsEnv, path: Path, sha: str) -> str:
+    """``matches`` or ``CHANGED`` when ``path`` is a round's library file that is frozen, else ``-``."""
+
+    status = "-"
+    for entry in state.events(env, "library_frozen"):
+        if entry.get("library_path") and (env.repo_root / str(entry["library_path"])).resolve() == path.resolve():
+            status = "matches" if entry.get("library_sha256") == sha else "CHANGED"
+    return status
+
+
+def profile_readiness(env: RoundsEnv, round_number: int, path: Path, sha: str) -> list[str]:
+    """Why round N's library (N >= 2) is not audited for its freeze (empty when it is): its saved
+    profile (``library profile --round N``) must still describe it, and the saved comparison must
+    set it against round N-1's frozen library."""
+
+    from oci.rounds import profile as prof
+
+    folder = profile_dir(env, round_number)
+    problems: list[str] = []
+    saved = folder / f"{round_label(round_number)}.json"
+    if not saved.is_file():
+        problems.append("profile missing")
+    else:
+        try:
+            reasons = prof.profile_status(json.loads(saved.read_text(encoding="utf-8")), path,
+                                          round_number=round_number)
+        except (OSError, ValueError, KeyError, TypeError):
+            reasons = ["unreadable"]
+        if reasons:
+            problems.append(f"profile stale ({','.join(reasons)})")
+    previous = state.last_event(env, "library_frozen", round_number - 1)
+    comparison = folder / "comparison.json"
+    if not comparison.is_file():
+        problems.append("comparison missing")
+    else:
+        try:
+            result = json.loads(comparison.read_text(encoding="utf-8"))
+            base = (result.get("baseline") or {}).get("sha256")
+            shas = {c.get("sha256") for c in result.get("candidates") or []}
+        except (OSError, ValueError, AttributeError):
+            base, shas = None, set()
+        if previous is None or base != previous.get("library_sha256"):
+            problems.append(f"comparison baseline is not the frozen {round_label(round_number - 1)} library")
+        if sha not in shas:
+            problems.append("comparison does not include this library")
+    return problems
+
+
 def library_freeze(env: RoundsEnv, round_number: int, log: SealedLog) -> dict[str, Any]:
-    """Freeze round N's library: committed and clean, round N-1 folded; logs the hashes."""
+    """Freeze round N's library: committed and clean, round N-1 folded, and for N >= 2 audited
+    (:func:`profile_readiness`); logs the hashes."""
 
     import causal_programs as cp
 
@@ -176,6 +396,13 @@ def library_freeze(env: RoundsEnv, round_number: int, log: SealedLog) -> dict[st
     git = env.git_state()
     if git.get("dirty") is not False:
         raise RoundsError("the working tree is not clean; commit before freezing the library")
+    if round_number > 1:
+        problems = profile_readiness(env, round_number, path, sha)
+        if problems:
+            raise RoundsError(
+                f"the {round_label(round_number)} library is not audited: {'; '.join(problems)}; run "
+                f"`python -m oci.rounds library profile --round {int(round_number)} --against "
+                f"{int(round_number) - 1}` on the committed library first")
     env.require_sealed_root()
     training_library(path)
     with state.library_grammar(env, round_number, frozen=False) as (grammar, _):
@@ -274,6 +501,40 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument("--small-p-draws", type=int, default=500, help="0 skips the small-P fractions")
     freeze = lsub.add_parser("freeze")
     freeze.add_argument("--round", type=int, required=True)
+    prof = lsub.add_parser("profile", help="what a library's training draws contain (private JSON and Markdown; "
+                                           "the console prints aggregates and hashes only)")
+    prof.add_argument("--round", type=int, required=True,
+                      help="the round whose training preset is used (and whose library is profiled by default)")
+    prof.add_argument("--library", action="append", default=[], metavar="[LABEL=]PATH",
+                      help="profile this draft or candidate file instead of the round's library (repeatable)")
+    prof.add_argument("--against", type=int, default=None, metavar="M",
+                      help="also profile round M's library under the same settings and preset and compare")
+    prof.add_argument("--preset", default=None, help="tabular training preset (default: the round's, else a "
+                                                     "labelled fallback that is not definitive)")
+    prof.add_argument("--policy", default=None,
+                      help="update policy file (default benchmarks/prior_rounds/update_policy.json; 'none' skips)")
+    for flag, kind, text in (("--seed", int, "grammar-draw seed (default 81256, or the policy's exploration seed)"),
+                             ("--grammar-draws", int, "grammar draws (default 5000)"),
+                             ("--rows", int, "rows per grammar draw (default 928)"),
+                             ("--effective-draws", int, "grammar draws with permutation sensitivity (default 500)"),
+                             ("--permutations", int, "permutations per column (default 1)"),
+                             ("--mixture-seed", int, "first whole-library P seed (default 0)"),
+                             ("--mixture-draws", int, "whole-library P draws (default 2000)"),
+                             ("--realized-seed", int, "first realized-behavior seed (default 817165200, step 2)"),
+                             ("--realized-draws", int, "whole-library draws per context size (default 500)"),
+                             ("--stream-b-episodes", int, "Stream B episodes (default 100)"),
+                             ("--stream-b-max-patients", int, "cap on Stream B patients per episode (0: preset)")):
+        prof.add_argument(flag, type=kind, default=None, help=text)
+    prof.add_argument("--seed-set", default="exploration",
+                      help="the policy's seed set: exploration (default) or confirmation:K")
+    prof.add_argument("--context-sizes", default=None,
+                      help="comma-separated training context sizes (default: preset minimum, geometric middle, maximum)")
+    prof.add_argument("--skip", action="append", choices=("effective", "mixture", "realized", "stream_b"),
+                      help="skip a layer (repeatable)")
+    prof.add_argument("--out", default=None, help="output directory (default artifacts/prior_rounds/"
+                                                  "library_profiles/round_NN)")
+    prof.add_argument("--fresh", action="store_true", help="recompute saved profiles that are still current")
+    prof.add_argument("--jobs", type=int, default=1, help="worker processes for the mixture and Stream B layers")
 
     for name in ("heldout", "reserve"):
         group = sub.add_parser(name, help=f"{'round' if name == 'heldout' else 'reserve'} held-out specs")
@@ -361,6 +622,8 @@ def run(args: argparse.Namespace, env: RoundsEnv) -> int:
     elif command == "library":
         if args.action == "check":
             library_check(env, args.round, quantile_samples=args.quantile_samples, small_p_draws=args.small_p_draws)
+        elif args.action == "profile":
+            library_profile(env, args)
         else:
             library_freeze(env, args.round, log)
     elif command in ("heldout", "reserve"):
@@ -428,4 +691,4 @@ def main(argv: Sequence[str] | None = None, *, env: RoundsEnv | None = None) -> 
         return 2
 
 
-__all__ = ["build_parser", "library_check", "library_freeze", "main", "report", "run", "status"]
+__all__ = ["build_parser", "library_check", "library_freeze", "library_profile", "main", "report", "run", "status"]

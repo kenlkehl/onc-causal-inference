@@ -1,0 +1,250 @@
+{
+  "schema_version": "oci_prior_update_policy_v1",
+  "status": "provisional",
+  "description": "How the prior designer turns a round's aggregate feedback into a bounded change of the next training library. Provisional development defaults (docs/pfn_prior_rounds_plan.md, sections 4.2 and 5); changes are agreed between rounds by the framework maintainer and the user. Designer-only: never copied into program.json, the challenger's clean room, or the reserve author's.",
+  "profile_command": "PYTHONPATH=$PWD ~/thisenv/bin/python -m oci.rounds library profile --round N --against N-1 --library unchanged=PATH --library A=PATH --library B=PATH --library intermediate=PATH --library role_only=PATH --jobs 8",
+  "signals": {
+    "update_rule_uses": "unsealed_test_aggregates",
+    "validation": "reported separately and labelled; never an input to the update rule (it can reflect interim baseline settings or reuse the cohorts that selected the raw-X settings)",
+    "reserve": "never",
+    "questions": [
+      {
+        "name": "consequential_error",
+        "measures": [
+          "cate_rmse",
+          "ate_error",
+          "pooled_het_skill",
+          "rank_correlation",
+          "effect_calibration_slope",
+          "predicted_vs_true_spread"
+        ],
+        "decision": "investigate large errors or poor calibration even where the forest does worse; confirm calibration on fresh development simulations"
+      },
+      {
+        "name": "forest_gap",
+        "measures": [
+          "paired_rmse_difference_pfn_minus_causal_forest_raw_x (tabular)",
+          "paired_rmse_difference_pfn_minus_causal_forest_explicit (records)"
+        ],
+        "decision": "within-round weaknesses only; positive favors the forest; the raw-X comparator can change every round"
+      },
+      {
+        "name": "progress",
+        "measures": [
+          "G1_skill_difference",
+          "G2_rmse_difference"
+        ],
+        "decision": "from round 2, current versus previous checkpoint on identical fresh cohorts; positive G1 and negative G2 favor the current model; flag regressions for investigation"
+      }
+    ]
+  },
+  "weaknesses": {
+    "max_distinct": 2,
+    "min_independent_programs": 5,
+    "priority": [
+      "absolute error or calibration failures beyond tolerance that recur on fresh development families",
+      "supported within-round forest gaps, ranked by the positive program-level lower bound of excess RMSE"
+    ],
+    "small_group_rule": "fewer than min_independent_programs, a missing interval, or a program-level interval spanning zero: probe on fresh development simulations before giving the hypothesis weight; repeated draws and context sizes do not add independent programs",
+    "already_common_rule": "if the event is already common in training draws, investigate estimation or calibration before adding mass",
+    "no_weakness_rule": "with no supported weakness, address measured coverage gaps only",
+    "grammar_cannot_produce_rule": "if no setting of the current grammar produces the event, escalate to an opt-in grammar version (plan section 5)"
+  },
+  "steps_pp": [
+    2,
+    5
+  ],
+  "steps_pp_applies_to": "feedback-driven weaknesses (candidates.subsequent_rounds), not the first comparison's coverage targets",
+  "max_top_level_mass_moved": 0.05,
+  "candidates": {
+    "first_comparison": {
+      "applies_to": "the first update after round 1 (round 2's library)",
+      "set": [
+        "unchanged",
+        "A",
+        "B",
+        "intermediate",
+        "role_only_ablation"
+      ],
+      "definitions": "A and B are the settings of docs/pfn_prior_rounds_plan.md section 2 (reproduction recipe): A overrides the medium and complex expression leaf priors and the operator weights; B adds stratum weights and role-count parameters to A. intermediate lies between the previous library and B; role_only_ablation applies B's role-count changes without A's expression changes. Keep the top-level mixture fixed.",
+      "bounds": "grammar parameters are not limited by steps_pp here: candidates are judged by the target bands, guardrails, and functional counterparts (B moves several targets by much more than 5 percentage points); max_top_level_mass_moved still applies"
+    },
+    "subsequent_rounds": {
+      "applies_to": "every later update, and any feedback-driven weakness",
+      "set": [
+        "unchanged",
+        "step_2pp",
+        "step_5pp"
+      ],
+      "definitions": "for each selected weakness event, raise its frequency in fresh grammar draws by each of steps_pp relative to the last frozen prior; profile the joint change, since tags overlap"
+    }
+  },
+  "selection": {
+    "rule": "reject candidates that fail a guardrail or whose moved target has no matching functional gain; among the rest minimize the summed distance outside the target bands scaled by each tolerance; break ties by the smallest scaled change from the previous prior; confirm on every confirmation seed set before choosing; report infeasible targets and inconclusive differences and keep the baseline when nothing is supported",
+    "no_depth_ratchet": true,
+    "reassess_each_round": true
+  },
+  "targets": {
+    "grammar.ge4_inputs": {
+      "band": [
+        0.2,
+        0.35
+      ],
+      "tolerance": 0.05,
+      "functional": "effective.any_ge4"
+    },
+    "grammar.effect_ge2": {
+      "min": 0.1,
+      "tolerance": 0.03,
+      "functional": "effective.d_ge2"
+    },
+    "grammar.zero_among_crossover": {
+      "max": 0.35,
+      "tolerance": 0.05,
+      "functional": "grammar.substantial_among_crossover"
+    },
+    "grammar.one_input": {
+      "min": 0.15,
+      "tolerance": 0.03
+    },
+    "mixture.p_le_5": {
+      "band": [
+        0.1,
+        0.2
+      ],
+      "tolerance": 0.02
+    },
+    "mixture.p_le_10": {
+      "band": [
+        0.23,
+        0.37
+      ],
+      "tolerance": 0.02
+    }
+  },
+  "guardrails": {
+    "grammar.intended_null": {
+      "max_abs_change": 0.02,
+      "note": "preserve intentional null mass"
+    },
+    "grammar.simple.one_input": {
+      "max_decrease": 0.05,
+      "note": "the simple stratum stays simple"
+    },
+    "realized.overlap_rows_mean": {
+      "max_increase": 0.02,
+      "note": "rows with propensity outside [0.05, 0.95]"
+    },
+    "effective.t_ge1": {
+      "max_decrease": 0.05,
+      "note": "functional treatment inputs"
+    },
+    "effective.d_ge1": {
+      "max_decrease": 0.05,
+      "note": "functional effect inputs"
+    },
+    "stream_b.bound_rate": {
+      "max_decrease": 0.05,
+      "note": "Stream B binding success"
+    },
+    "cost.mean_nodes": {
+      "max_ratio": 2.0,
+      "note": "compute cost of evaluation"
+    }
+  },
+  "events": {
+    "substantial_crossover": {
+      "threshold": 0.01,
+      "min_row_share_each_side": 0.05,
+      "definition": "at least 5% of rows with risk difference below -threshold and at least 5% above +threshold"
+    },
+    "confounding_bias": {
+      "threshold": 0.01,
+      "definition": "B = sum(e*p1)/sum(e) - sum((1-e)*p0)/sum(1-e) - mean(p1-p0); shares above +threshold and below -threshold"
+    }
+  },
+  "effective_inputs": {
+    "tolerances": {
+      "propensity": 0.01,
+      "control_risk": 0.01,
+      "effect": 0.005,
+      "score": 0.05
+    },
+    "definition": "a column is effective for an equation when permuting it (with its missingness mask and level indicators, every sample statistic and both intercepts frozen) changes the RMS of propensity, control risk, or risk difference by more than the tolerance"
+  },
+  "seeds": {
+    "exploration": {
+      "seed": 81256,
+      "mixture_seed": 0,
+      "realized_seed": 817165200
+    },
+    "confirmation": [
+      {
+        "seed": 381256,
+        "mixture_seed": 10000,
+        "realized_seed": 827165200
+      },
+      {
+        "seed": 581256,
+        "mixture_seed": 20000,
+        "realized_seed": 837165200
+      },
+      {
+        "seed": 781256,
+        "mixture_seed": 30000,
+        "realized_seed": 847165200
+      }
+    ],
+    "rule": "fixed before any candidate is profiled; compare only profiles drawn at equal counts and seeds"
+  },
+  "replay": {
+    "total_mass": 0.1,
+    "status": "provisional",
+    "rule": "a fixed total top-level probability for replayed named programs, normalized within families (by feedback tag); earlier named and legacy coverage is retained; pair each replayed family with fresh parameter, sign, covariate, and interaction variants; report the exact replay mass separately from the probability of sampling those families afresh",
+    "tracking": [
+      "program_sha256",
+      "plugin_provenance",
+      "disposition"
+    ],
+    "dispositions": [
+      "replayed_named",
+      "tabular_analogue",
+      "deferred_stream_c",
+      "excluded_with_reason"
+    ]
+  },
+  "record_specs": {
+    "disposition": "deferred_stream_c",
+    "rule": "burned record programs train only through the planned Stream C route (rich-records corpora); the training library refuses a record-kind named program; never relabel a record spec as tabular, drop it silently, or bind it to evaluation patients; a tabular analogue needs its own hash and provenance and is listed as such"
+  },
+  "tag_events": {
+    "crossover": "grammar.substantial_crossover",
+    "interaction": "events.interaction_op",
+    "nonmonotone-modifier": "events.nonmonotone_effect",
+    "threshold-rule": "events.threshold",
+    "few-variables": "grammar.one_input",
+    "many-weak-confounders": "effective.conf_ge4",
+    "null-effect": "grammar.intended_null",
+    "near-positivity": "grammar.overlap_any",
+    "informative-missingness": "events.missing_read",
+    "heavy-tail-covariates": "events.heavy_tail_read",
+    "correlated-confounders": "events.correlated_confounders",
+    "link-misspecification": "events.nonlogit_link",
+    "rare-subgroup": null,
+    "measurement-error": null,
+    "presence-cadence": null,
+    "notes": "null: no event is measured on grammar draws yet; such tags address coverage only through probes on fresh development simulations"
+  },
+  "rationale_fields": [
+    "weakness",
+    "evidence",
+    "hypothesized_cause",
+    "sampling_parameter",
+    "previous_value",
+    "target",
+    "achieved_value",
+    "intervention",
+    "falsification_test",
+    "next_round_result"
+  ]
+}

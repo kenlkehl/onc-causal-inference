@@ -40,12 +40,15 @@ enforce the columns above; `barrier selftest` checks them before any role runs
 | `benchmarks/prior_rounds/baseline_hparams_raw_x.json` | Raw-X baseline settings for tabular cohorts |
 | `benchmarks/prior_rounds/baseline_hparams_{text_stream,explicit}.json` | The rounds' baseline settings for heldout cohorts (text-stream and explicit suites) |
 | `benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json` | The grid that tunes the three settings files (`scripts/tune_cate_baselines.py`, schema `oci_baseline_tuning_v3`) |
+| `benchmarks/prior_rounds/baseline_provenance/` | Tuning provenance of the installed settings (`oci_baseline_provenance_v1`): `raw_x_round_NN.json` per round, `text_stream.json`, `explicit_multimodal.json` |
+| `benchmarks/prior_rounds/update_policy.json` | The prior designer's update rule (`oci_prior_update_policy_v1`, provisional; designer-only, never in a clean room) |
 | `benchmarks/prior_rounds/burned/round_NN/` | Folded specs, plugins, and `index.json` (tag, DL bucket, P bucket, split) |
 | `benchmarks/rounds_ledger.jsonl` | Append-only, float-free ledger of every rounds event and sealed run |
 | `docs/design_notes/prior_rounds/round_NN_preregistration.md` | Round N's pre-registration |
 | `artifacts/prior_rounds/round_NN/{val,test}/` | Tabular inputs (val also its oracles and scores; test carries a `SEALED` marker) |
 | `artifacts/prior_rounds/reserve/` | Reserve tabular inputs (`SEALED`) |
 | `artifacts/prior_rounds/feedback/round_NN_{designer,challenger}.md` | Aggregate feedback |
+| `artifacts/prior_rounds/library_profiles/round_NN/` | `library profile` results (designer material) |
 | `$OCI_HELDOUT_ORACLE_ROOT/prior_rounds/` (marked `SEALED`) | `entropy.json`; per round `novelty.json`, `specs/{pool,val,test}/`, `plugins/`, `oracle/`, `staging/`, `sealed_runs/`, `sealed_results/`, `unsealed/`; the same for `reserve/` (`specs/{pool,closed}`) |
 
 heldout_bench program draws live in the `heldout_2026-12-09` export arms themselves
@@ -56,7 +59,7 @@ heldout_bench program draws live in the `heldout_2026-12-09` export arms themsel
 | Step | Command | Preconditions and effect |
 |---|---|---|
 | Library | `library check --round N` | Validates the library and prints its hash, the full and mechanism description-length (DL) percentiles of its grammar, and the small-P fractions under the round's training preset |
-| Freeze | `library freeze --round N` | Library committed, working tree clean, round N−1 folded. Computes the novelty thresholds (stored sealed) and logs `library_frozen` (library, grammar, novelty, and program hashes, commit) |
+| Freeze | `library freeze --round N` | Library committed, working tree clean, round N−1 folded, and for N ≥ 2 audited (a current `library profile` of it and a comparison against round N−1's frozen library). Computes the novelty thresholds (stored sealed) and logs `library_frozen` (library, grammar, novelty, and program hashes, commit) |
 | Training | (outside the tool) | The round's models train on the frozen library |
 | Submit | `heldout submit --round N --kind tabular\|table --tag TAG FILE [--plugins DIR]` | After the freeze only; see [Submission](#submission) |
 | Close | `heldout close --round N [--allow-short]` | Assigns the pool to val and test; refuses a pool below its targets unless `--allow-short` |
@@ -275,12 +278,16 @@ program, and methods SHA-256s; `primary_interval` (`program_level`); the SHA-256
 split's sorted spec hashes and the counts
 per kind; the scored models' checkpoints; the input manifests of the test split's sources;
 the SHA-256s of `program.json`, the library, the methods file, every baseline-settings file,
-and `heldout_bench/FREEZE.json`; and the same split fields for the reserve if it is
+and `heldout_bench/FREEZE.json`; `baseline_provenance`, each settings file's tuning
+evidence; and the same split fields for the reserve if it is
 generated (else `null`, and that round scores no reserve run). `prereg` refuses unless every
-referenced baseline-settings file is `validation_tuned`. A sealed run refuses unless the
+referenced baseline-settings file is `validation_tuned` and its installed provenance record
+verifies: the approved grid at its SHA-256, the installed file's SHA-256, and the tuning inputs
+(for raw-X, round N's visible val tabular manifest; for the heldout suites, the validation arm's
+scheduled designed draws). A sealed run refuses unless the
 working tree is clean, the pre-registration is committed, every recorded hash matches the
-run, Part B names the program-level interval as primary, and every baseline-settings file is
-`validation_tuned`; it also refuses without `heldout_bench/FREEZE.json` (run `python -m
+run, Part B names the program-level interval as primary, every baseline-settings file is
+`validation_tuned`, and the recomputed provenance evidence equals Part B's; it also refuses without `heldout_bench/FREEZE.json` (run `python -m
 heldout_bench.cli freeze`, commit it, and write the pre-registration again), and every
 scored heldout_bench arm's manifest must carry that freeze record. `unseal` re-hashes the
 pre-registration against the ledger entry.
@@ -296,8 +303,12 @@ round's report under the sealed root and in `artifacts/prior_rounds/round_NN/tes
 Feedback for the prior designer and the challenger (`report --audience designer|challenger`)
 waits for the unseal and holds group aggregates only (by source, tag, DL bucket, P bucket,
 and context size, for the models and comparators): no spec contents, hashes, or cohort
-identifiers. The designer's version adds the in-prior gap; the challenger's adds its
-submission counts by kind and decision. `fold --round N` (after the unseal) copies the
+identifiers. The designer's version adds the in-prior gap and exploratory paired differences
+on shared cohorts per group (current model minus the round's comparator forest, and from round
+2 current minus previous checkpoint), each with a program-level interval and its count of
+independent programs; only its test section is an input to the update rule
+(`benchmarks/prior_rounds/update_policy.json`), the val section is labelled and excluded, and
+the reserve never appears. The challenger's adds its submission counts by kind and decision. `fold --round N` (after the unseal) copies the
 round's val and test specs and plugins to `benchmarks/prior_rounds/burned/round_NN/`, which
 the next library may use and the duplicate check covers. The next library's freeze waits
 for the fold.
@@ -456,6 +467,36 @@ draws. The single run's deviation log records this.
   interim settings (`evaluate` prints a note). Tree stages that cannot split at the scored
   context sizes remain a printed note and a Part A list, not a refusal. This replaces the
   note-only handling of settings status in the raw-X baselines bullet above. No split had been scored.
+- Designer feedback and baseline provenance (2026-12-11, from an external review of the update
+  process, docs/pfn_prior_rounds_plan.md): designer feedback adds exploratory paired differences
+  on shared cohorts within each feedback group (current PFN minus the round's comparator forest
+  on CATE RMSE, and from round 2 current minus previous checkpoint as G1 skill and G2 RMSE), each
+  with a program-level 95% interval and its count of independent programs (fewer than five
+  flagged), unadjusted for multiplicity, for val and test and never the reserve; the unsealed
+  test section is the only input to the update rule and the val section is labelled and excluded.
+  The pre-registered endpoints and Holm families are unchanged. Baseline settings carry tuning
+  provenance (`oci_baseline_provenance_v1`, `benchmarks/prior_rounds/baseline_provenance/`);
+  `prereg` and `seal-run` verify it (raw-X against round N's val tabular manifest, the heldout
+  suites against the validation arm's scheduled designed draws, which program draws do not
+  change, and both against the grid and settings SHA-256s), and Part B pins it under
+  `baseline_provenance`. No split had been scored, no pre-registration written, and no settings
+  value changed.
+- Prior designer's update rule (2026-12-11, from the same review): after round 1's library freeze
+  and before any round-1 result existed, the designer's procedure gained a library profiler
+  (`library profile`) and a versioned, designer-only update policy
+  (`benchmarks/prior_rounds/update_policy.json`, provisional, protected from designer patches).
+  The policy uses unsealed test aggregates only (validation excluded, the reserve never), allows
+  at most two weaknesses and at most five points of top-level mass moved per round, fixes the
+  first update's candidate set (unchanged, the review's settings A and B, an intermediate
+  setting, and a role-only ablation, judged by target bands, guardrails, and functional
+  counterparts) and later updates' steps of 2 or 5 percentage points per selected weakness, and
+  fixes the target bands, guardrails, and exploration and confirmation seeds. The training
+  library refuses record-kind named programs with an explicit message; burned record specs are
+  deferred to the planned Stream C route and never relabeled as tabular. From round 2,
+  `library freeze` refuses a library whose saved profile is missing or stale or whose saved
+  comparison does not set it against round N−1's frozen library (the user's decision), so an
+  outdated audit cannot authorize a changed library. Round 1's frozen library and its training
+  are unchanged; its profile reproduces the review's measurements.
 
 ## Ledger events
 

@@ -22,16 +22,25 @@ protocol in words; Part B holds one fenced ``json`` block (schema
                       each referenced baseline-settings file's tuning status and the
                       ``baseline:stage:nN`` cells whose tree stages cannot split at the sizes scored
                       (:func:`oci.evaluation.cate_baselines.split_feasibility`)
+    baseline_provenance {schema_version, grid, grid_sha256, files: {path: {suite, source,
+                      provenance, provenance_sha256, settings_sha256, report_sha256, and the
+                      inputs: round, split, manifest_sha256 (tabular suites) or
+                      designed_inputs_sha256 (heldout suites)}}}: the verified tuning provenance of
+                      every referenced baseline-settings file (:func:`oci.rounds.provenance.evidence`)
 
 ``prereg`` refuses an incomplete test split, a generated but incomplete reserve, and
 baseline settings that are not tuned: every baseline-settings file the methods file
 references must have ``"status": "validation_tuned"`` (:func:`require_tuned_baseline_settings`,
 as the single sealed run requires; ``scripts/tune_cate_baselines.py`` with
-:data:`TUNING_GRID` on visible validation data writes such files).
-:func:`verify_round_preregistration` is the sealed evaluator's protocol check for the
-round kinds: it refuses unless every hash matches the run, the split's completeness
-counts match Part B, Part B names the program-level interval as primary, and every
-baseline-settings file is ``validation_tuned`` (a sealed run also needs
+:data:`TUNING_GRID` on visible validation data writes such files), and an installed
+provenance record that ties the file to this round's visible val tabular manifest (the
+raw-X suite) or to the validation arm's designed draws (the heldout suites), the approved
+grid at its current SHA-256, and the installed file's SHA-256
+(:mod:`oci.rounds.provenance`). :func:`verify_round_preregistration` is the sealed
+evaluator's protocol check for the round kinds: it refuses unless every hash matches the
+run, the split's completeness counts match Part B, Part B names the program-level interval
+as primary, every baseline-settings file is ``validation_tuned``, and the provenance
+evidence recomputed now equals Part B's ``baseline_provenance`` (a sealed run also needs
 ``heldout_bench/FREEZE.json``, and every scored heldout_bench arm's manifest must carry
 it). Tree stages that cannot split at the scored context sizes are not refused:
 ``prereg`` and ``seal-run`` print a note, and Part A lists them.
@@ -45,7 +54,7 @@ from pathlib import Path
 from typing import Any
 
 from oci.evaluation import sealed
-from oci.rounds import heldout, state
+from oci.rounds import heldout, provenance, state
 from oci.rounds.config import (
     KINDS,
     RESERVE,
@@ -57,13 +66,12 @@ from oci.rounds.config import (
     sha256_bytes,
     sha256_file,
 )
+from oci.rounds.provenance import TUNING_GRID
 from oci.rounds.report import PRIMARY_INTERVAL
 
 PART_B_SCHEMA = "oci_prior_round_part_b_v1"
 PART_B_SECTIONS = ("checkpoint_sha256", "file_sha256", "manifest_sha256")
 SPLIT_KEYS = ("spec_set_sha256", "spec_counts", "checkpoint_sha256", "manifest_sha256")
-#: The grid that tunes the rounds' baseline settings (raw_x, text_stream, explicit_multimodal suites).
-TUNING_GRID = "benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json"
 
 
 def _spec_hashes(env: RoundsEnv, round_number: int | None, split: str) -> list[dict[str, Any]]:
@@ -143,7 +151,8 @@ def untuned_baseline_settings(env: RoundsEnv, methods_spec: Mapping[str, Any]) -
 
 def tuning_hint() -> str:
     return (f"tune them on visible validation data with `python scripts/tune_cate_baselines.py run --grid "
-            f"{TUNING_GRID}` (docs/prior_rounds.md, \"Baseline settings\") and install the selected files")
+            f"{TUNING_GRID}` (docs/prior_rounds.md, \"Baseline settings\") and install the selected files "
+            "with their provenance records")
 
 
 def require_tuned_baseline_settings(env: RoundsEnv, methods_spec: Mapping[str, Any], what: str) -> None:
@@ -226,6 +235,7 @@ def part_b(env: RoundsEnv, round_number: int) -> dict[str, Any]:
         raise RoundsError(f"the {round_label(round_number)} library changed after it was frozen")
     methods_spec, methods_sha = _registered_methods(env, round_number)
     require_tuned_baseline_settings(env, methods_spec, "a pre-registration")
+    tuning_provenance = provenance.evidence(env, round_number, methods_spec)
     generated = {e.get("split") for e in state.events(env, "heldout_generated", round_number)}
     if "test" not in generated:
         raise RoundsError("generate the test split first")
@@ -258,6 +268,7 @@ def part_b(env: RoundsEnv, round_number: int) -> dict[str, Any]:
         "completeness": {"test": test_complete["counts"],
                          "reserve": None if reserve_complete is None else reserve_complete["counts"]},
         "baseline_settings": baseline_settings_report(env, methods_spec, sizes),
+        "baseline_provenance": tuning_provenance,
     }
 
 
@@ -312,7 +323,14 @@ def _part_a(round_number: int, program: Mapping[str, Any], methods_spec: Mapping
         "",
         (f"Every baseline-settings file is tuned on visible validation data (status "
          f"`{sealed.TUNED_SETTINGS_STATUS}`; `prereg` and `seal-run` refuse other settings); Part B "
-         "pins each file's SHA-256."),
+         "pins each file's SHA-256. Part B `baseline_provenance` pins each file's tuning provenance: the raw-X "
+         "settings were selected on this round's visible val tabular cohorts and the heldout suites' settings on "
+         f"the validation arm's designed draws, with `{TUNING_GRID}` at the recorded SHA-256; the sealed runs "
+         "refuse when the recomputed evidence differs."),
+        "",
+        ("The paired differences by group in the prior designer's feedback (each current model minus the "
+         "source's comparator forest, and minus the previous round's model) are exploratory and are not "
+         "endpoints."),
         "",
     ]
     unresolved = unresolved_baseline_settings(block.get("baseline_settings"))
@@ -426,6 +444,19 @@ def verify_round_preregistration(
     untuned = untuned_baseline_settings(env, ctx.methods_spec)
     if untuned:
         _refuse(f"baseline settings must have status {sealed.TUNED_SETTINGS_STATUS!r}: " + "; ".join(untuned))
+    pinned_provenance = block.get("baseline_provenance")
+    if not isinstance(pinned_provenance, Mapping):
+        _refuse("Part B records no baseline_provenance; write the pre-registration again")
+    try:
+        current_provenance = provenance.evidence(env, round_number, ctx.methods_spec)
+    except RoundsError as exc:
+        _refuse(str(exc))
+    if current_provenance != dict(pinned_provenance):
+        pinned_files = dict(pinned_provenance.get("files") or {})
+        changed = sorted(k for k in set(pinned_files) | set(current_provenance["files"])
+                         if pinned_files.get(k) != current_provenance["files"].get(k))
+        _refuse(f"the baseline settings' tuning provenance differs from Part B ({changed or 'grid'}); "
+                "write the pre-registration again")
 
     if split == RESERVE:
         pinned = block.get("reserve")

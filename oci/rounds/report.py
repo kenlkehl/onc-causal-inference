@@ -38,6 +38,24 @@ held-out ``cate_rmse`` on cohorts of the run's evaluation context size
 has that size. Designer and challenger feedback (:func:`feedback_markdown`) holds only the
 source, tag, DL-bucket, P-bucket, and context-size aggregates, never spec contents, hashes,
 or cohort identifiers.
+
+Paired differences (``paired_differences``, val and test splits only, never the reserve;
+exploratory, outside the endpoints and their Holm families): in the source group and each
+of its tag, DL-bucket, P-bucket, and context-size groups, on the group's shared cohorts,
+
+* ``forest_rmse:{model}-{comparator}``: each round-N model's per-cohort ``cate_rmse`` minus
+  the source's comparator forest's (positive favors the forest);
+* ``G1:{model_N}-{model_N-1}`` and ``G2:{model_N}-{model_N-1}``: the endpoints' paired
+  ``pooled_het_skill`` and ``cate_rmse`` differences (positive G1 and negative G2 favor the
+  current model; none in round 1, which has no previous checkpoint).
+
+Each carries the program-level fields (``programs``, ``program_clusters``,
+``program_ci_low``, ``program_ci_high``) from the same nested bootstrap as the endpoints,
+``independent_programs`` (``program_clusters``: a tabular spec or a record program counts
+once, whatever its draws, worlds, and context sizes), and ``too_small`` (fewer than
+:data:`MIN_FEEDBACK_PROGRAMS`). The designer's feedback labels the unsealed test section as
+the input to the library update rule and the val section as visible validation, excluded
+from it.
 """
 
 from __future__ import annotations
@@ -75,6 +93,8 @@ SLICES = (("tag", "tag", False), ("dl_bucket", "dl", False), ("p_bucket", "p", F
           ("mechanism_family", "mech", False))
 #: Group prefixes the designer and challenger feedback shows.
 FEEDBACK_PREFIXES = ("tag", "dl", "p", "n")
+#: Fewer independent programs than this: a paired difference is too small to weigh.
+MIN_FEEDBACK_PROGRAMS = 5
 
 
 def is_primary(record: Mapping[str, Any]) -> bool:
@@ -175,6 +195,33 @@ def _in_prior(methods_spec: Mapping[str, Any], repo_root: Path | None) -> dict[s
     return out
 
 
+def _difference(value: dict[str, Any], comparison: str) -> dict[str, Any]:
+    independent = int(value.get("program_clusters") or 0)
+    return {**value, "comparison": comparison, "independent_programs": independent,
+            "too_small": independent < MIN_FEEDBACK_PROGRAMS}
+
+
+def paired_group_differences(rows: Sequence[Mapping[str, Any]], models: Mapping[str, Any], comparator: str | None,
+                             *, n_boot: int) -> dict[str, dict[str, Any]]:
+    """One group's exploratory paired differences on shared cohorts (module docstring); ``models`` is one
+    source's entry of :func:`round_models`. Differences without a shared cohort are left out."""
+
+    out: dict[str, dict[str, Any]] = {}
+    if comparator:
+        for model in models["current"]:
+            out[f"forest_rmse:{model}-{comparator}"] = _difference(
+                paired_difference(rows, model, comparator, "cate_rmse", n_boot=n_boot, program_key=PROGRAM_KEY),
+                "forest")
+    for current, previous in models["pairs"]:
+        out[f"G1:{current}-{previous}"] = _difference(
+            paired_pooled_skill_difference(rows, current, previous, n_boot=n_boot, program_key=PROGRAM_KEY),
+            "progress")
+        out[f"G2:{current}-{previous}"] = _difference(
+            paired_difference(rows, current, previous, "cate_rmse", n_boot=n_boot, program_key=PROGRAM_KEY),
+            "progress")
+    return {key: value for key, value in out.items() if value.get("cohorts")}
+
+
 def summarize_round(
     records: Sequence[Mapping[str, Any]],
     methods_spec: Mapping[str, Any],
@@ -183,6 +230,7 @@ def summarize_round(
     spec_index: Mapping[str, Mapping[str, Any]] | None = None,
     repo_root: Path | None = None,
     label: str = "",
+    paired_differences: bool = True,
 ) -> dict[str, Any]:
     annotated = annotate(records, spec_index)
     rows = [r for r in annotated if is_primary(r)]
@@ -245,6 +293,21 @@ def summarize_round(
                       and (r.get("dgp_cell") or "primary") == "primary"]
             if subset:
                 groups[f"{source}:equity:{estimand}"] = summarize(subset, metrics=GROUP_METRICS, n_boot=n_boot)
+    paired: dict[str, Any] = {}
+    for source in SOURCES if paired_differences else ():
+        mine = [r for r in rows if r["source"] == source]
+        if not mine:
+            continue
+        subsets = [(source, mine)]
+        for field, prefix, _ in SLICES:
+            if prefix not in FEEDBACK_PREFIXES:
+                continue
+            for value in sorted({str(r.get(field)) for r in mine if r.get(field) is not None}):
+                subsets.append((f"{source}:{prefix}:{value}", [r for r in mine if str(r.get(field)) == value]))
+        for key, subset in subsets:
+            diffs = paired_group_differences(subset, models[source], comparators.get(source), n_boot=n_boot)
+            if diffs:
+                paired[key] = diffs
     in_prior = _in_prior(methods_spec, repo_root)
     gap: dict[str, Any] = {}
     for name, metrics in in_prior.items():
@@ -256,9 +319,12 @@ def summarize_round(
         if held is not None:
             gap[name] = {"in_prior_cate_rmse": metrics["eval_cate_rmse"], "heldout_cate_rmse": held,
                          "gap": held - float(metrics["eval_cate_rmse"]), "n_ctx": int(size)}
-    return {"label": label, "round": methods_spec.get("round"), "primary_interval": PRIMARY_INTERVAL,
-            "comparators": comparators, "endpoints": endpoints, "groups": groups, "in_prior": in_prior,
-            "in_prior_gap": gap}
+    out = {"label": label, "round": methods_spec.get("round"), "primary_interval": PRIMARY_INTERVAL,
+           "comparators": comparators, "endpoints": endpoints, "groups": groups, "in_prior": in_prior,
+           "in_prior_gap": gap}
+    if paired_differences:
+        out["paired_differences"] = paired
+    return out
 
 
 def _fmt(value: Any, digits: int = 4) -> str:
@@ -343,25 +409,91 @@ def _feedback_tables(summary: Mapping[str, Any], models: Sequence[str]) -> list[
     return lines
 
 
+UPDATE_INPUT_NOTE = ("**Input to the update rule.** Of this round's held-out results, only this section (the "
+                     "unsealed test split) may prioritize performance gaps for the next library.")
+VALIDATION_NOTE = ("**Visible validation, excluded from the update rule.** This split may be scored with interim "
+                   "baseline settings, and the raw-X baselines' settings were selected on its cohorts, so its "
+                   "forest comparisons can be in-sample. Do not use it to rank weaknesses.")
+PAIRED_NOTE = ("Exploratory paired differences on each group's shared cohorts, without multiplicity adjustment. "
+               "`forest_rmse:` is the current model's CATE RMSE minus the source's comparator forest's (positive "
+               "favors the forest). `G1:` is the current model's pooled heterogeneity skill minus the previous "
+               "round's model's (positive favors the current model), and `G2:` their CATE RMSE difference "
+               "(negative favors the current model); in the test section's source groups these two are the "
+               "round's G1 and G2 endpoints, whose Holm-adjusted inference is in the unsealed round report. The "
+               "interval is the program-level 95% interval, which resamples programs and then patient worlds, so "
+               "a record program on several worlds counts once; it is never built from two methods' separate "
+               "intervals. Independent programs count tabular specs and record programs once each (repeated "
+               "draws and context sizes do not add to them); a difference with fewer than "
+               f"{MIN_FEEDBACK_PROGRAMS} is too small to weigh.")
+DESIGNER_HEADER = (" Each split section also gives exploratory paired differences on shared cohorts; only the "
+                   "unsealed test section feeds the update rule.")
+
+
+def _section_role(title: str, summary: Mapping[str, Any]) -> str | None:
+    """``val``, ``test``, or ``reserve`` from the summary's run-kind label, else from the section title."""
+
+    label = str(summary.get("label") or "")
+    if label.startswith("prior_reserve_") or title.strip().lower().startswith("reserve"):
+        return "reserve"
+    if label.endswith("_val") or title.strip().lower().startswith("val"):
+        return "val"
+    if label.endswith("_test") or title.strip().lower().startswith("test"):
+        return "test"
+    return None
+
+
+def _paired_lines(summary: Mapping[str, Any], round_number: int, methods_spec: Mapping[str, Any]) -> list[str]:
+    lines = ["### Paired differences (exploratory)", "", PAIRED_NOTE, ""]
+    if not any(entry["pairs"] for entry in round_models(methods_spec).values()):
+        lines += [("Round 1 has no previous checkpoint" if int(round_number) <= 1
+                   else "No previous-round checkpoint is registered")
+                  + ", so there is no progress comparison (`G1:`, `G2:`).", ""]
+    paired = summary.get("paired_differences")
+    if paired is None:
+        return lines + ["Not computed for this split (scored before paired differences were reported).", ""]
+    rows = []
+    for group, diffs in paired.items():
+        for key, value in diffs.items():
+            ci = f"[{_fmt(value.get('program_ci_low'))}, {_fmt(value.get('program_ci_high'))}]"
+            weight = f"too small to weigh (<{MIN_FEEDBACK_PROGRAMS} programs)" if value.get("too_small") else ""
+            rows.append(f"| {group} | {key} | {value.get('cohorts', 0)} | {value.get('independent_programs', 0)} | "
+                        f"{_fmt(value.get('mean'))} | {ci} | {weight} |")
+    if not rows:
+        return lines + ["No shared cohorts.", ""]
+    return lines + ["| Group | Difference | Cohorts | Independent programs | Mean | Program-level 95% CI | Weight |",
+                    "|---|---|---:|---:|---:|---|---|", *rows, ""]
+
+
 def feedback_markdown(round_number: int, sections: Sequence[tuple[str, Mapping[str, Any]]],
                       methods_spec: Mapping[str, Any], *, audience: str = "designer",
                       submission_counts: Mapping[str, Mapping[str, int]] | None = None) -> str:
     """Aggregates by source, tag, DL bucket, P bucket, and context size for the prior designer
     and the challenger: model and comparator rows only, no spec contents, hashes, or cohorts.
 
-    The designer's version adds the in-prior versus held-out gap; the challenger's adds the
-    counts of its submissions by kind and decision (``submission_counts``)."""
+    The designer's version labels each section's role (the unsealed test split is the input to
+    the update rule; the val split is visible validation, excluded from it) and adds the
+    in-prior versus held-out gap and the exploratory paired differences; the challenger's adds
+    the counts of its submissions by kind and decision (``submission_counts``). A reserve
+    summary is never shown."""
 
+    designer = audience == "designer"
     keep = [e["name"] for e in methods_spec.get("methods", []) if e.get("kind") != "baselines"]
     keep += [str(c) for c in (methods_spec.get("comparators") or {}).values()]
     lines = [f"# Prior rounds feedback for the {audience}: round {int(round_number):02d}", "",
              ("Aggregates only (mean and 95% cluster-bootstrap interval per group). Groups: source, "
-              "`tag:`, `dl:` (description-length bucket), `p:` (P bucket), `n:` (context size)."), ""]
+              "`tag:`, `dl:` (description-length bucket), `p:` (P bucket), `n:` (context size)."
+              + (DESIGNER_HEADER if designer else "")), ""]
     for title, summary in sections:
+        role = _section_role(title, summary)
+        if role == "reserve":
+            continue
         lines += [f"## {title}", ""]
+        if designer and role in ("val", "test"):
+            lines += [UPDATE_INPUT_NOTE if role == "test" else VALIDATION_NOTE, ""]
         lines += _feedback_tables(summary, keep) or ["No scored cohorts.", ""]
-        if audience == "designer":
+        if designer:
             lines += _gap_table(summary.get("in_prior_gap") or {}, "###")
+            lines += _paired_lines(summary, round_number, methods_spec)
     if audience == "challenger" and submission_counts:
         lines += ["## Submissions", "", "| Kind | Decision | Count |", "|---|---|---:|"]
         for kind, counts in submission_counts.items():

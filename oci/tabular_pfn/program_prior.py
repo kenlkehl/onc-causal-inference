@@ -354,6 +354,12 @@ def _parse_library(raw: Mapping[str, Any], path: Path, sha: str) -> Library:
             if mname.startswith(LEGACY_PREFIX):
                 raise LibraryError(f"macro {mname!r}: a named program cannot use the {LEGACY_PREFIX!r} prefix")
             prog = macro["program"]
+            if prog.get("kind") == "record":
+                raise LibraryError(
+                    f"macro {mname!r}: a record program cannot be a named program; record mechanisms "
+                    "train only through the planned Stream C route (rich-records corpora), so burned "
+                    "record specs wait for it and are never relabeled as tabular programs"
+                )
             if prog.get("kind") != "tabular":
                 raise LibraryError(f"macro {mname!r}: named programs must be kind 'tabular'")
             if not isinstance(prog.get("meta"), Mapping) or not prog["meta"].get("tag"):

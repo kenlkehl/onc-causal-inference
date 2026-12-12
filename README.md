@@ -694,7 +694,11 @@ programs, is reported as secondary. The classical baselines use the rounds' own
 settings files, tuned on visible data with a grid whose leaf sizes scale with
 the rows and whose selection admits only settings that can split at every
 scored context size (`benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json`);
-pre-registration and sealed runs refuse settings that are not tuned. A reserve written once by another isolated
+pre-registration and sealed runs refuse settings that are not tuned on the current
+round's validation data (each settings file carries a tuning provenance record). The
+prior designer profiles what each library's training draws contain (`library profile`)
+and changes the prior under a versioned, bounded update policy driven by the unsealed
+test feedback. A reserve written once by another isolated
 author is scored every round and stays sealed until the user unseals it; per-round
 test results are development checkpoints and the reserve is the confirmatory
 measure. A pool authored under a faulty rule can be reset before anything is
@@ -713,6 +717,7 @@ for commits, GPU jobs, and LLM spend.
 python -m causal_programs catalog                       # the program language
 python -m oci.rounds status                             # what is frozen, closed, generated, sealed
 python -m oci.rounds library check --round 1            # library hash, DL quantiles, small-P shares
+python -m oci.rounds library profile --round 2 --against 1 --library draft=PATH   # designer: what training draws contain
 python -m oci.rounds barrier selftest                   # probe the barrier sessions (a few cents of Haiku)
 python -m oci.rounds barrier run --role heldout-challenger --round 1   # the round's held-out programs
 ROUND=01 STAGE=both ./scripts/train_programs_round.sh   # round-1 tabular + Stage-3 training (GPU host)

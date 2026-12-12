@@ -8,9 +8,11 @@ reads the real sealed root.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import math
 import re
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,7 +22,7 @@ import pytest
 import causal_programs as cp
 from oci.evaluation import sealed
 from oci.evaluation.heldout_data import PROGRAM_DRAW_PATTERN, is_program_draw
-from oci.rounds import cli, evaluation, heldout, methods, prereg, state
+from oci.rounds import cli, evaluation, heldout, methods, prereg, provenance, state
 from oci.rounds.config import KINDS, RoundsEnv, RoundsError, load_program
 
 REPO = Path(__file__).resolve().parents[1]
@@ -111,6 +113,40 @@ def write_raw_x_settings(repo: Path) -> Path:
     return path
 
 
+def install_tuning_grid(repo: Path) -> Path:
+    """A copy of the approved rounds tuning grid in a test repository."""
+
+    path = repo / provenance.TUNING_GRID
+    path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(REPO / provenance.TUNING_GRID, path)
+    return path
+
+
+def install_provenance(env: RoundsEnv, suite: str, source: str, settings_rel: str, *, round_number: int | None = None,
+                       inputs: dict | None = None, **over) -> Path:
+    """Install a provenance record as ``scripts/tune_cate_baselines.py`` writes it, from the readers of now
+    (``round_number``: the val split a tabular suite tuned on); ``over`` replaces record fields."""
+
+    from oci.evaluation.heldout_data import HeldoutInputReader
+    from oci.rounds.tabular import TabularCohortReader
+
+    if inputs is None:
+        reader = (TabularCohortReader(env.split_dir(round_number, "val") / "tabular") if source == "tabular"
+                  else HeldoutInputReader(env.heldout_root, ["validation"]))
+        grid = json.loads((env.repo_root / provenance.TUNING_GRID).read_text())
+        inputs = provenance.reader_inputs(source, reader, grid.get("scheduled_draws"))
+    grid = (env.repo_root / provenance.TUNING_GRID).read_bytes()
+    record = provenance.build_record(suite=suite, source=source, settings_file=settings_rel,
+                                     settings_bytes=(env.repo_root / settings_rel).read_bytes(),
+                                     grid=provenance.TUNING_GRID, grid_sha256=hashlib.sha256(grid).hexdigest(),
+                                     report_sha256="0" * 64, preprocessing="context_preprocessor_v2", inputs=inputs)
+    record.update(over)
+    path = env.repo_root / provenance.installed_relpath(suite, source, record.get("round") or round_number)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record, indent=1, sort_keys=True))
+    return path
+
+
 def tiny_tabular_run(path: Path, seed: int = 0, *, small_p_fixes: bool = False) -> Path:
     import torch
 
@@ -177,6 +213,7 @@ def rounds(tmp_path):
     write_program(repo)
     write_library(repo)
     write_raw_x_settings(repo)
+    install_tuning_grid(repo)
     git = {"commit": "c0ffee", "dirty": False}
     bench = FakeBench()
     env = RoundsEnv(repo_root=repo, sealed_root=sealed_root, heldout_input_root=tmp_path / "heldout",
@@ -514,6 +551,12 @@ def test_round_end_to_end(rounds, capsys, monkeypatch):
     assert not env.preregistration_path(1).exists()
     tuned = json.dumps(dict(json.loads(interim), status="validation_tuned"))
     raw_x_path.write_text(tuned)
+    # ... and an installed provenance record tying them to this round's val split.
+    raw_x_rel = "benchmarks/prior_rounds/baseline_hparams_raw_x.json"
+    with pytest.raises(RoundsError, match="no provenance record benchmarks/prior_rounds/baseline_provenance/"
+                                          "raw_x_round_01.json"):
+        prereg.write_prereg(env, 1, sealed.SealedLog(sealed=True))
+    provenance_path = install_provenance(env, "raw_x", "tabular", raw_x_rel, round_number=1)
     prereg.write_prereg(env, 1, sealed.SealedLog(sealed=True))
     capsys.readouterr()
     assert cli.main(["seal-run", "--round", "1", "--split", "test"], env=env) == 2
@@ -534,6 +577,13 @@ def test_round_end_to_end(rounds, capsys, monkeypatch):
     assert raw_x["status"] == "validation_tuned" and "causal_forest_raw_x:forest:n40" in raw_x["infeasible_splits"]
     assert block["baseline_settings"]["context_sizes"] == {"tabular": [40, 120]}
     assert block["primary_interval"] == "program_level"
+    pinned = block["baseline_provenance"]
+    assert pinned["grid"] == provenance.TUNING_GRID and set(pinned["files"]) == {raw_x_rel}
+    raw_x_provenance = pinned["files"][raw_x_rel]
+    assert raw_x_provenance["suite"] == "raw_x" and raw_x_provenance["round"] == 1
+    assert raw_x_provenance["provenance"] == "benchmarks/prior_rounds/baseline_provenance/raw_x_round_01.json"
+    assert raw_x_provenance["settings_sha256"] == block["file_sha256"][raw_x_rel]
+    assert "Part B `baseline_provenance`" in path.read_text() and "are exploratory" in path.read_text()
     assert "Baseline settings with tree stages that cannot split" in path.read_text()
     assert "Primary inference for every endpoint" in path.read_text()
     assert not any(sha in path.read_text() for sha in accepted)  # spec sets are digests
@@ -556,6 +606,7 @@ def test_round_end_to_end(rounds, capsys, monkeypatch):
         assert "status 'interim_untuned'" in err and "predicting" not in err
     with monkeypatch.context() as patch:  # the sealed evaluator's protocol check refuses them too
         patch.setattr(prereg, "require_tuned_baseline_settings", lambda *a, **k: None)
+        patch.setattr(provenance, "evidence", lambda *a, **k: {"files": {}})
         untuned_path = prereg.write_prereg(env, 1, sealed.SealedLog(sealed=True))
         methods_spec, methods_sha = evaluation.load_round_methods(env, 1)
         n_boot = heldout.load_program(env.program_path)[0]["n_boot"]
@@ -569,6 +620,13 @@ def test_round_end_to_end(rounds, capsys, monkeypatch):
     assert cli.main(["seal-run", "--round", "1", "--split", "test"], env=env) == 2
     assert "primary interval 'cluster'" in capsys.readouterr().err
     path.write_text(text)
+    # A provenance record replaced after the pre-registration (still valid on its own) differs from Part B.
+    original_provenance = provenance_path.read_text()
+    install_provenance(env, "raw_x", "tabular", raw_x_rel, round_number=1, report_sha256="1" * 64)
+    assert cli.main(["seal-run", "--round", "1", "--split", "test"], env=env) == 2
+    err = capsys.readouterr().err
+    assert "tuning provenance differs from Part B" in err and raw_x_rel in err
+    provenance_path.write_text(original_provenance)
     capsys.readouterr()
     assert cli.main(["seal-run", "--round", "1", "--split", "test"], env=env) == 0
     assert cli.main(["seal-run", "--round", "1", "--split", "reserve"], env=env) == 0
@@ -628,6 +686,10 @@ def test_round_end_to_end(rounds, capsys, monkeypatch):
     with pytest.raises(RoundsError, match="already exists"):
         evaluation.fold(env, 1, sealed.SealedLog(sealed=True))
     write_library(rounds.repo, 2)
+    # Round 2's freeze needs its audit (a current profile and a comparison against round 1).
+    with pytest.raises(RoundsError, match="not audited: profile missing; comparison missing"):
+        _freeze(rounds, 2)
+    monkeypatch.setattr(cli, "profile_readiness", lambda *a, **k: [])  # the audit itself: test_rounds_profile
     _freeze(rounds, 2)
     # A burned spec is a duplicate in round 2.
     again, _ = _submit(env, 2, tabular_spec(3), tmp=tmp, name="burned")
@@ -870,6 +932,308 @@ def test_round_summary_records_the_primary_interval_and_both_holm_families():
     assert summary["primary_interval"] == "program_level"
     tests = summary["endpoints"]["heldout"]
     assert tests and all({"program_p_holm", "p_holm", "program_ci_low", "ci_low"} <= set(v) for v in tests.values())
+
+
+# ---------------------------------------------------------------------------
+# Designer feedback: exploratory paired differences on shared cohorts
+
+
+def _hex(i: int) -> str:
+    return hashlib.sha256(f"program{i}".encode()).hexdigest()
+
+
+def _paired_records(*, forest_noise: float = 1.0, pfn_noise: float = 0.2, seed: int = 7) -> list[dict]:
+    """Tabular cohorts of 6 specs (2 draws, 2 context sizes each) and heldout cohorts of 3 record programs
+    on 3 patient worlds each. Every method's error is its noise times one shared draw per cohort, so the
+    sign of each paired difference is the same on every cohort."""
+
+    from oci.evaluation.cate_metrics import (
+        CohortPrediction,
+        CohortTruth,
+        cohort_metrics,
+    )
+
+    rng = np.random.default_rng(seed)
+    out = []
+
+    def add(cohort, corpus, dgp, methods, labels):
+        true, error = rng.normal(size=30), rng.normal(size=30)
+        for method, noise in methods:
+            pred = CohortPrediction(cohort, method, true + noise * error, corpus_id=corpus, dgp_id=dgp)
+            record = cohort_metrics(pred, CohortTruth(cohort, true))
+            record.update(estimand="true_ite", dgp_cell="primary", **labels)
+            out.append(record)
+
+    tabular = (("pfn_r02", pfn_noise), ("pfn_r01", 0.6), ("causal_forest_raw_x", forest_noise))
+    for spec in range(6):
+        for draw in range(2):
+            for n_ctx in (40, 120):
+                add(f"tabular/val/s{spec}/d{draw}/n{n_ctx}", f"s{spec}", f"s{spec}/d{draw}", tabular,
+                    {"generator": "tabular", "n_ctx": n_ctx, "dgp_tag": "interaction" if spec < 3 else "threshold-rule",
+                     "dgp_dl_bucket": "dl_mid", "dgp_p_bucket": "p_le_5"})
+    records = (("mm_r02", pfn_noise), ("mm_r01", 0.6), ("causal_forest_explicit", forest_noise))
+    for program in range(3):
+        for world in range(3):
+            for n_ctx in (200, 800):
+                corpus = f"validation/longitudinal/w{world}"
+                dgp = f"{corpus}/r02_{_hex(program)[:12]}_d00"
+                add(f"{dgp}/n{n_ctx}", corpus, dgp, records,
+                    {"generator": "longitudinal", "n_ctx": n_ctx, "dgp_draw_source": "program",
+                     "dgp_program_sha256": _hex(program), "dgp_tag": "interaction"})
+    return out
+
+
+def _paired_spec(round_number: int = 2) -> dict:
+    entries = [{"name": "baselines_raw_x", "kind": "baselines", "source": "tabular", "role": "baseline"}]
+    for fm, source, prefix in (("tabular_pfn", "tabular", "pfn"), ("mm", "heldout", "mm")):
+        for r in ([2, 1] if round_number == 2 else [1]):
+            entries.append({"name": f"{prefix}_r{r:02d}", "kind": "python", "source": source, "role": "model",
+                            "fm": fm, "round": r})
+    return {"round": round_number, "comparators": dict(methods.COMPARATORS), "methods": entries}
+
+
+def test_paired_differences_signs_programs_and_progress():
+    from oci.rounds import report
+
+    spec = _paired_spec()
+    weak = report.summarize_round(_paired_records(forest_noise=1.0), spec, n_boot=200, label="prior_round_02_test")
+    strong = report.summarize_round(_paired_records(forest_noise=0.05), spec, n_boot=200, label="prior_round_02_test")
+    paired = weak["paired_differences"]
+    assert {"tabular", "tabular:tag:interaction", "tabular:dl:dl_mid", "tabular:p:p_le_5", "tabular:n:40",
+            "heldout", "heldout:tag:interaction", "heldout:n:200"} <= set(paired)
+    assert not any(k.split(":")[1] in ("gen", "arm", "draw", "mech", "cell", "equity")
+                   for k in paired if k.count(":") == 2)
+    # Paired interval signs: a forest worse on every cohort gives a negative difference, a better one a positive.
+    forest = "forest_rmse:pfn_r02-causal_forest_raw_x"
+    assert paired["tabular"][forest]["mean"] < 0 and paired["tabular"][forest]["program_ci_high"] < 0
+    stronger = strong["paired_differences"]["tabular"][forest]
+    assert stronger["mean"] > 0 and stronger["program_ci_low"] > 0
+    g1, g2 = paired["tabular"]["G1:pfn_r02-pfn_r01"], paired["tabular"]["G2:pfn_r02-pfn_r01"]
+    assert g1["mean"] > 0 and g1["program_ci_low"] > 0 and g2["mean"] < 0 and g2["program_ci_high"] < 0
+    # The source group's G1 and G2 are the pre-registered endpoints' estimates and intervals.
+    endpoint = weak["endpoints"]["tabular"]["G2:pfn_r02-pfn_r01"]
+    assert (g2["mean"], g2["program_ci_low"]) == (endpoint["mean"], endpoint["program_ci_low"])
+    # A stronger forest with identical PFN predictions leaves G1 and G2 unchanged.
+    for group, diffs in paired.items():
+        for key in diffs:
+            if key.startswith(("G1:", "G2:")):
+                assert strong["paired_differences"][group][key] == diffs[key], (group, key)
+    # Independent programs: specs and record programs once each, whatever their draws, worlds, and sizes.
+    assert paired["tabular"][forest]["independent_programs"] == 6 and not paired["tabular"][forest]["too_small"]
+    assert paired["tabular:n:40"][forest]["independent_programs"] == 6
+    small = paired["tabular:tag:interaction"][forest]
+    assert small["independent_programs"] == 3 and small["too_small"] and small["cohorts"] == 12
+    held = paired["heldout"]["forest_rmse:mm_r02-causal_forest_explicit"]
+    assert held["cohorts"] == 18 and held["programs"] == 3 and held["independent_programs"] == 3
+    assert held["too_small"] and held["program_ci_low"] is not None
+    # The reserve's summary carries none.
+    assert "paired_differences" not in report.summarize_round(_paired_records(), spec, n_boot=50,
+                                                              paired_differences=False)
+
+
+def _feedback_sections(text: str) -> dict[str, str]:
+    return {part.split("\n", 1)[0]: part for part in text.split("\n## ")[1:]}
+
+
+def test_designer_feedback_separates_the_update_input_from_validation():
+    from oci.rounds import report
+
+    spec = _paired_spec()
+    test = report.summarize_round(_paired_records(seed=11), spec, n_boot=100, label="prior_round_02_test")
+    texts = []
+    for pfn_noise in (0.2, 0.9):  # validation scores change, the test split does not
+        val = report.summarize_round(_paired_records(pfn_noise=pfn_noise), spec, n_boot=100,
+                                     label="prior_round_02_val")
+        reserve = dict(test, label="prior_reserve_round_02")
+        texts.append(report.feedback_markdown(2, [("val", val), ("test (unsealed)", test), ("reserve", reserve)],
+                                              spec, audience="designer"))
+    first, second = (_feedback_sections(t) for t in texts)
+    assert set(first) == {"val", "test (unsealed)"}  # the reserve is never shown
+    assert first["val"] != second["val"] and first["test (unsealed)"] == second["test (unsealed)"]
+    assert report.UPDATE_INPUT_NOTE in first["test (unsealed)"] and report.VALIDATION_NOTE in first["val"]
+    assert report.UPDATE_INPUT_NOTE not in first["val"]
+    table = first["test (unsealed)"]
+    assert "### Paired differences (exploratory)" in table and "| heldout | forest_rmse:mm_r02-causal_forest_explicit" in table
+    row = next(line for line in table.splitlines() if line.startswith("| tabular:tag:interaction | forest_rmse:"))
+    assert "too small to weigh" in row
+    row = next(line for line in table.splitlines() if line.startswith("| tabular | forest_rmse:"))
+    assert "too small" not in row and "| 24 | 6 |" in row
+    assert "no previous checkpoint" not in table.lower() and "| tabular | G1:pfn_r02-pfn_r01 |" in table
+    assert not re.search(r"\b[0-9a-f]{12,}\b", texts[0])  # no program hashes or cohort identifiers
+    # The challenger's feedback is unchanged: no labels, paired differences, or reserve.
+    challenger = report.feedback_markdown(2, [("val", val), ("test (unsealed)", test)], spec, audience="challenger")
+    for absent in ("Paired differences", "update rule", "forest_rmse", "G1:", "exploratory"):
+        assert absent not in challenger
+
+
+def test_round_one_feedback_has_no_progress_comparison():
+    from oci.rounds import report
+
+    spec = _paired_spec(round_number=1)
+    rows = [r for r in _paired_records() if not r["method"].endswith("_r02")]
+    summary = report.summarize_round(rows, spec, n_boot=50, label="prior_round_01_test")
+    assert all(not k.startswith(("G1:", "G2:")) for diffs in summary["paired_differences"].values() for k in diffs)
+    assert "forest_rmse:pfn_r01-causal_forest_raw_x" in summary["paired_differences"]["tabular"]
+    text = report.feedback_markdown(1, [("test (unsealed)", summary)], spec, audience="designer")
+    assert "Round 1 has no previous checkpoint, so there is no progress comparison" in text
+    legacy = {k: v for k, v in summary.items() if k != "paired_differences"}
+    assert "Not computed for this split" in report.feedback_markdown(1, [("test (unsealed)", legacy)], spec)
+
+
+# ---------------------------------------------------------------------------
+# Provenance of the tuned baseline settings
+
+
+HELDOUT_SETTINGS = {"text_stream": "benchmarks/prior_rounds/baseline_hparams_text_stream.json",
+                    "explicit_multimodal": "benchmarks/prior_rounds/baseline_hparams_explicit.json"}
+RAW_X_SETTINGS = "benchmarks/prior_rounds/baseline_hparams_raw_x.json"
+
+
+def write_validation_arm(root: Path, *, program_draw: bool = False, supplement_draw: bool = False,
+                         designed_label: bytes = b"labels-d00") -> str:
+    """A minimal heldout_bench validation export (one corpus, one scheduled designed draw; optionally one
+    program draw as add-draws appends it, and one designed supplement draw after the grid's 12 scheduled
+    draws); returns the manifest's SHA-256."""
+
+    arm = root / "validation"
+    base = arm / "longitudinal" / "v01"
+    (base / "labels").mkdir(parents=True, exist_ok=True)
+    draws = [{"dgp": "d00", "cohorts": [{"n_ctx": 2, "context_ids": ["p1", "p2"]}]}]
+    (base / "labels" / "d00.parquet").write_bytes(designed_label)
+    program = "r02_0123456789ab_d00"
+    if program_draw:
+        draws.append({"dgp": program, "draw_source": "program", "cohorts": [{"n_ctx": 2, "context_ids": ["p3", "p4"]}]})
+        (base / "labels" / f"{program}.parquet").write_bytes(b"labels-program")
+    elif (base / "labels" / f"{program}.parquet").exists():
+        (base / "labels" / f"{program}.parquet").unlink()
+    if supplement_draw:
+        draws.append({"dgp": "d12", "cohorts": [{"n_ctx": 2, "context_ids": ["p5", "p6"]}]})
+        (base / "labels" / "d12.parquet").write_bytes(b"labels-d12")
+    elif (base / "labels" / "d12.parquet").exists():
+        (base / "labels" / "d12.parquet").unlink()
+    (base / "episodes.json").write_text(json.dumps({"generator": "longitudinal", "corpus": "v01",
+                                                    "query_ids": ["q1", "q2"], "draws": draws}))
+    (base / "corpus.json").write_text(json.dumps({"generator": "longitudinal", "corpus": "v01", "draws": len(draws)}))
+    (base / "patients.parquet").write_bytes(b"patients")
+    (base / "context.json").write_text("{}")
+    files = {str(path.relative_to(arm)): {"sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                                          "bytes": path.stat().st_size}
+             for path in sorted(arm.rglob("*")) if path.is_file() and path.name != "manifest.json"}
+    manifest = {"schema_version": "heldout_bench_export_v1", "arm": "validation",
+                "corpora": [{"generator": "longitudinal", "corpus": "v01"}], "files": files}
+    (arm / "manifest.json").write_text(json.dumps(manifest, sort_keys=True))
+    return hashlib.sha256((arm / "manifest.json").read_bytes()).hexdigest()
+
+
+def write_val_tabular(env: RoundsEnv, round_number: int, treat_rate: float) -> None:
+    from oci.rounds.tabular import generate_tabular
+
+    spec = tabular_spec(3, treat_rate=treat_rate)
+    record = {"spec_sha256": cp.program_sha256(spec), "kind": "tabular", "tag": "interaction", "dl_bucket": "x",
+              "p": heldout.feature_count(cp.canonicalize(spec)), "p_bucket": "p", "spec": spec, "plugins": False}
+    split = env.split_dir(round_number, "val")
+    generate_tabular([record], input_dir=split / "tabular", oracle_dir=split / "tabular_oracle", entropy="e" * 64,
+                     round_number=round_number, split="val", draws=1,
+                     settings={"query_rows": 16, "context_pool": 40, "n_ctx_grid": [20, 40], "min_arm_rows": 2},
+                     sealed=False, load_plugins=lambda record: state.plugins_loaded([]))
+
+
+@pytest.fixture
+def tuned(tmp_path):
+    """A repository whose methods file references the three rounds settings files (tuned), with round 1's and
+    round 2's val tabular splits and the validation arm."""
+
+    repo = tmp_path / "repo"
+    install_tuning_grid(repo)
+    for rel in (RAW_X_SETTINGS, *HELDOUT_SETTINGS.values()):
+        settings = json.loads((REPO / rel).read_text())
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(dict(settings, status="validation_tuned"), indent=2))
+    env = RoundsEnv(repo_root=repo, heldout_input_root=tmp_path / "heldout")
+    write_validation_arm(env.heldout_root)
+    write_val_tabular(env, 1, 0.42)
+    write_val_tabular(env, 2, 0.37)
+    spec = {"methods": [{"name": "baselines_raw_x", "kind": "baselines", "source": "tabular", "spec": RAW_X_SETTINGS},
+                        *[dict(e) for e in methods.HELDOUT_BASELINES]]}
+    return SimpleNamespace(env=env, repo=repo, spec=spec)
+
+
+def test_provenance_ties_raw_x_settings_to_this_rounds_val_split(tuned):
+    env, spec = tuned.env, tuned.spec
+    for suite, rel in HELDOUT_SETTINGS.items():
+        install_provenance(env, suite, "heldout", rel)
+    round_one = install_provenance(env, "raw_x", "tabular", RAW_X_SETTINGS, round_number=1)
+    block = provenance.evidence(env, 1, spec)
+    assert set(block["files"]) == {RAW_X_SETTINGS, *HELDOUT_SETTINGS.values()}
+    assert block["grid"] == provenance.TUNING_GRID and block["files"][RAW_X_SETTINGS]["round"] == 1
+    assert not re.search(r"tabular/val/r0|/n\d+\b", json.dumps(block) + round_one.read_text())  # no cohort ids
+    # Round 2 refuses round 1's raw-X evidence: missing, or copied to round 2's path.
+    with pytest.raises(RoundsError, match="no provenance record .*raw_x_round_02.json"):
+        provenance.evidence(env, 2, spec)
+    stale = env.repo_root / provenance.installed_relpath("raw_x", "tabular", 2)
+    shutil.copyfile(round_one, stale)
+    with pytest.raises(RoundsError, match="records round 1.*another val tabular manifest"):
+        provenance.evidence(env, 2, spec)
+    # A fresh round-2 tuning with identical winners (the same settings file) is accepted.
+    install_provenance(env, "raw_x", "tabular", RAW_X_SETTINGS, round_number=2)
+    block2 = provenance.evidence(env, 2, spec)
+    assert block2["files"][RAW_X_SETTINGS]["settings_sha256"] == block["files"][RAW_X_SETTINGS]["settings_sha256"]
+    assert block2["files"][RAW_X_SETTINGS]["manifest_sha256"] != block["files"][RAW_X_SETTINGS]["manifest_sha256"]
+    # A record of round 2 whose manifest is not round 2's val manifest is refused.
+    install_provenance(env, "raw_x", "tabular", RAW_X_SETTINGS, round_number=2,
+                       manifest_sha256={"tabular_val": "0" * 64})
+    with pytest.raises(RoundsError, match="another val tabular manifest than round_02's"):
+        provenance.evidence(env, 2, spec)
+
+
+def test_provenance_refuses_a_changed_grid_and_substituted_settings(tuned):
+    env, spec, repo = tuned.env, tuned.spec, tuned.repo
+    for suite, rel in HELDOUT_SETTINGS.items():
+        install_provenance(env, suite, "heldout", rel)
+    install_provenance(env, "raw_x", "tabular", RAW_X_SETTINGS, round_number=1)
+    provenance.evidence(env, 1, spec)
+    grid = repo / provenance.TUNING_GRID
+    original = grid.read_bytes()
+    grid.write_bytes(original + b"\n")
+    with pytest.raises(RoundsError, match="changed after the tuning"):
+        provenance.evidence(env, 1, spec)
+    grid.write_bytes(original)
+    install_provenance(env, "raw_x", "tabular", RAW_X_SETTINGS, round_number=1, grid="benchmarks/other_grid.json")
+    with pytest.raises(RoundsError, match="tuned with grid 'benchmarks/other_grid.json'"):
+        provenance.evidence(env, 1, spec)
+    install_provenance(env, "raw_x", "tabular", RAW_X_SETTINGS, round_number=1)
+    settings = repo / RAW_X_SETTINGS
+    substituted = json.loads(settings.read_text())
+    substituted["baselines"] = substituted["baselines"][:1]
+    settings.write_text(json.dumps(substituted))
+    with pytest.raises(RoundsError, match="baseline_hparams_raw_x.json is not the file the tuning selected"):
+        provenance.evidence(env, 1, spec)
+    record_path = install_provenance(env, "raw_x", "tabular", RAW_X_SETTINGS, round_number=1)
+    record_path.write_text(json.dumps(dict(json.loads(record_path.read_text()), suite="text_stream")))
+    with pytest.raises(RoundsError, match="names suite 'text_stream', not 'raw_x'"):
+        provenance.evidence(env, 1, spec)
+
+
+def test_heldout_suite_provenance_survives_program_draws_but_not_changed_designed_draws(tuned):
+    env, spec = tuned.env, tuned.spec
+    install_provenance(env, "raw_x", "tabular", RAW_X_SETTINGS, round_number=2)
+    for suite, rel in HELDOUT_SETTINGS.items():
+        install_provenance(env, suite, "heldout", rel)
+    before = write_validation_arm(env.heldout_root)
+    block = provenance.evidence(env, 2, spec)
+    # Round 2's val record-program draws (and a supplement draw after the schedule) re-finalize the arm
+    # manifest; the scheduled designed draws are unchanged.
+    after = write_validation_arm(env.heldout_root, program_draw=True, supplement_draw=True)
+    assert after != before
+    assert provenance.evidence(env, 2, spec) == block  # one-time tuning stays valid
+    write_validation_arm(env.heldout_root, program_draw=True, designed_label=b"relabelled")
+    with pytest.raises(RoundsError, match="baseline_provenance/text_stream.json was tuned on other designed draws"):
+        provenance.evidence(env, 2, spec)
+    write_validation_arm(env.heldout_root)
+    (env.repo_root / provenance.installed_relpath("explicit_multimodal", "heldout", None)).unlink()
+    with pytest.raises(RoundsError, match="baseline_hparams_explicit.json has no provenance record"):
+        provenance.evidence(env, 2, spec)
 
 
 # ---------------------------------------------------------------------------

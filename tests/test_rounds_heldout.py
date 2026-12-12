@@ -109,6 +109,38 @@ def test_single_run_cohort_list_is_unchanged_by_program_draws(arms, tmp_path):
     assert _ids(HeldoutInputReader(inputs, ["pilot"], include_prefixes=("r02_",))) == before
 
 
+def test_designed_inputs_digest_ignores_program_draws_but_not_designed_inputs(arms, tmp_path):
+    """The heldout suites' tuning provenance stays valid when a round adds program draws to the arm."""
+
+    from oci.rounds import provenance
+
+    inputs = arms / "inputs"
+    manifest = inputs / "pilot" / "manifest.json"
+    before = provenance.designed_inputs_sha256(HeldoutInputReader(inputs, ["pilot"]))
+    manifest_before = _sha(manifest)
+    specs = _write_specs(tmp_path / "specs", {"core": SPEC_CORE, "pro": SPEC_PRO})
+    for prefix in ("r01_", "r02_"):
+        args = ["add-draws", "--arm", "pilot", "--specs", str(specs), "--prefix", prefix, "--input-root", str(inputs)]
+        assert in_process_bench(args).returncode == 0
+    assert _sha(manifest) != manifest_before
+    with_draws = HeldoutInputReader(inputs, ["pilot"], include_prefixes=("r01_", "r02_"))
+    assert any(spec.dgp.startswith("r02_") for spec in with_draws.cohorts())
+    assert provenance.designed_inputs_sha256(HeldoutInputReader(inputs, ["pilot"])) == before
+    assert provenance.designed_inputs_sha256(with_draws) == before  # program draws are left out either way
+    # A designed draw's labels (re-finalized into the manifest) change it.
+    reader = HeldoutInputReader(inputs, ["pilot"])
+    spec = reader.cohorts()[0]
+    labels = inputs / "pilot" / spec.generator / spec.corpus / "labels" / f"{spec.dgp}.parquet"
+    frame = reader.labels(spec).reset_index()
+    frame["outcome"] = 1.0 - frame["outcome"]
+    frame.to_parquet(labels, index=False)
+    data = json.loads(manifest.read_text())
+    rel = str(labels.relative_to(inputs / "pilot"))
+    data["files"][rel] = {"sha256": _sha(labels), "bytes": labels.stat().st_size}
+    manifest.write_text(json.dumps(data))
+    assert provenance.designed_inputs_sha256(HeldoutInputReader(inputs, ["pilot"])) != before
+
+
 def test_round_val_scores_program_draws_on_a_heldout_arm(arms, tmp_path, capsys):
     repo = tmp_path / "repo"
     sealed_root = tmp_path / "sealed"

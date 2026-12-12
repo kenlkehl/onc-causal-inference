@@ -134,11 +134,17 @@ Below, `NN` is the two-digit round (`01`), and `N` the integer.
    the designer's patch and its hash, then the report (files, library hash, tests, direction of
    the change). `PY -m oci.rounds barrier apply --round N` applies the patch to the working
    tree. Run `PY -m oci.rounds library check --round N` yourself (hash, DL quantiles, small-P
-   fractions).
+   fractions, and whether the library's profile is current). For N ≥ 2, also run
+   `PY -m oci.rounds library profile --round N --against N-1` and show the user its console
+   aggregates (shares, counts, hashes). Never open the profile files under
+   `artifacts/prior_rounds/library_profiles/`: they hold program structures, which are designer
+   material. The designer's rationale (`round_NN.md`) carries the before/after table and the
+   decisions under `benchmarks/prior_rounds/update_policy.json`; the user reads it there.
 2. **Commit and freeze (gate).** Show the user `git status --short` and `git diff --stat`; on
    approval commit the library (and any library code or preset) with the attribution trailer,
    then `PY -m oci.rounds library freeze --round N` (it requires a committed library, a clean
-   tree, and, for N ≥ 2, round N−1 folded). For N ≥ 2, then
+   tree, and, for N ≥ 2, round N−1 folded and the step-1 `library profile --round N --against
+   N-1` still current for the committed library). For N ≥ 2, then
    `PY -m oci.rounds barrier clean --role prior-designer --round N`.
 3. **Training (gate).** Prepare, never launch:
    - Round 1: `ROUND=01 STAGE=both ./scripts/train_programs_round.sh`.
@@ -178,8 +184,14 @@ Below, `NN` is the two-digit round (`01`), and `N` the integer.
    machine; and, when `evaluate` notes them as not tuned (normally only round 1), the heldout
    suites (`--suites text_stream,explicit_multimodal`; GPU for the explicit features) as commands
    the user runs on the GPU host. Show the user each `report.md`;
-   on approval, copy each `baseline_hparams_selected_<suite>.json` over the settings file its
-   rule names and commit them (gate).
+   on approval, install each suite's two files as the run's closing `cp` lines print them:
+   `baseline_hparams_selected_<suite>.json` over the settings file its rule names, and
+   `baseline_provenance_<suite>.json` as
+   `benchmarks/prior_rounds/baseline_provenance/raw_x_round_NN.json` (raw-X, every round) or
+   `benchmarks/prior_rounds/baseline_provenance/<suite>.json` (heldout suites, once); commit them
+   (gate). Step 7 refuses a settings file without a matching provenance record (a stale raw-X
+   record from another round, another val manifest, changed designed draws, a changed grid, or a
+   substituted file); identical winners of a fresh tuning are fine.
 7. **Pre-register (gate).** `PY -m oci.rounds prereg --round N`; commit the generated
    `docs/design_notes/prior_rounds/round_NN_preregistration.md` on approval. Then
    `PY -m oci.rounds seal-run --round N --split test` and
@@ -190,7 +202,13 @@ Below, `NN` is the two-digit round (`01`), and `N` the integer.
    The reserve stays sealed.
 9. **Feedback.** `PY -m oci.rounds report --audience designer` and `... --audience challenger`
    write aggregate feedback (by tag, DL bucket, feature-count bucket, context size) to
-   `artifacts/prior_rounds/feedback/`.
+   `artifacts/prior_rounds/feedback/`. The designer's version labels the unsealed test section
+   as the input to the update rule and the val section as visible validation, excluded from it,
+   and adds exploratory paired differences per group (current model minus the comparator forest
+   in CATE RMSE; from round 2, the G1 and G2 differences against the previous checkpoint) with
+   program-level intervals, flagging groups with fewer than five independent programs. They are
+   not endpoints. The challenger's version has neither the labels nor the paired differences,
+   and neither version shows the reserve.
 10. **Fold (gate).** `PY -m oci.rounds fold --round N` copies the round's specs to
     `benchmarks/prior_rounds/burned/round_NN/`; commit the burned specs, feedback, and ledger
     on approval.

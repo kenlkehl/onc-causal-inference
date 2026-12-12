@@ -41,8 +41,17 @@ predictions against the validation oracle, and writes ``report.json``,
 ``report.md``, and the selected settings files (``baseline_hparams_selected.json``
 for a v1 grid, ``baseline_hparams_selected_<suite>.json`` for v2 and v3, a v3
 suite naming the ``settings_file`` it replaces) with ``"status":
-"validation_tuned"``. The one-suite ``benchmarks/baseline_tuning_v1.json`` is
-archived: its methods file is gone, so ``run`` refuses it.
+"validation_tuned"``. For a suite that names its ``settings_file`` it also writes
+``baseline_provenance_<suite>.json`` (:mod:`oci.rounds.provenance`, schema
+``oci_baseline_provenance_v1``): the selected file's SHA-256, the suite and its
+source, the grid's path and SHA-256, the SHA-256 of ``report.json``, and the
+inputs read from the reader before any oracle (a tabular suite: the val split's
+round, split, and manifest SHA-256; a heldout suite: the SHA-256 of the
+validation arm's designed-draw inputs among the grid's ``scheduled_draws``),
+without cohort identifiers, and prints
+where to install both files (``python -m oci.rounds prereg`` verifies them). The
+one-suite ``benchmarks/baseline_tuning_v1.json`` is archived: its methods file is
+gone, so ``run`` refuses it.
 ``--reuse-from`` copies the predictions of an earlier tuning run for every
 candidate whose resolved settings, featurizer entry, and cohort feature
 matrices are identical, when the earlier run used the same baseline preprocessing
@@ -544,6 +553,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         reader, specs = _validation_specs(input_root)
         subset = tuning_specs(specs, grid)
         worker_root = str(input_root)
+    from oci.rounds import provenance
+    from oci.rounds.config import RoundsError
+
+    tuning_inputs = provenance.reader_inputs(source, reader, grid.get("scheduled_draws"))  # before it closes
     if args.limit_cohorts:
         subset = subset[: args.limit_cohorts]
     print(f"tuning cohorts: {len(subset)} of {len(specs)} {source} validation cohorts; suites: "
@@ -654,6 +667,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         "predictions_sha256": predictions_sha256,
         "selection_requires_splits": require_splits,
         "manifest_sha256": reader.manifest_sha256(),
+        "tuning_inputs": tuning_inputs,
         "oracle_sha256": hashlib.sha256(json.dumps(oracle_hashes, sort_keys=True).encode()).hexdigest(),
         "tuning_cohorts": [s.cohort_id for s in subset],
         "scored_cohorts": [s.cohort_id for s in scored],
@@ -724,16 +738,36 @@ def cmd_run(args: argparse.Namespace) -> int:
                   flush=True)
         report["suites"][suite] = suite_report
 
-    (out / "report.json").write_text(json.dumps(report, indent=1, sort_keys=True), encoding="utf-8")
+    report_bytes = json.dumps(report, indent=1, sort_keys=True).encode("utf-8")
+    (out / "report.json").write_bytes(report_bytes)
     (out / "report.md").write_text(_report_markdown(report), encoding="utf-8")
+    installs: list[tuple[Path, str]] = []
     if not args.only and not args.limit_cohorts:
         for suite, entries in selected.items():
             name = ("baseline_hparams_selected.json" if grid["schema_version"] == "oci_baseline_tuning_v1"
                     else f"baseline_hparams_selected_{suite}.json")
-            (out / name).write_text(
-                json.dumps(_selected_spec(grid, entries, grid_sha, report["grid"], suite), indent=2) + "\n",
-                encoding="utf-8")
+            data = (json.dumps(_selected_spec(grid, entries, grid_sha, report["grid"], suite), indent=2)
+                    + "\n").encode("utf-8")
+            (out / name).write_bytes(data)
+            target = suites[suite].get("settings_file")
+            if not target:
+                continue
+            record = provenance.build_record(
+                suite=suite, source=source, settings_file=target, settings_bytes=data, grid=report["grid"],
+                grid_sha256=grid_sha, report_sha256=hashlib.sha256(report_bytes).hexdigest(),
+                preprocessing=cate_baselines.PREPROCESSING_VERSION, inputs=tuning_inputs)
+            prov = out / provenance.selected_name(suite)
+            prov.write_text(json.dumps(record, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+            try:
+                installs += [(out / name, target),
+                             (prov, provenance.installed_relpath(suite, source, record.get("round")))]
+            except RoundsError as exc:  # a tabular split whose manifest names no round
+                print(f"note: {exc}; {prov} has no install path", flush=True)
     print(f"wrote {out / 'report.md'}", flush=True)
+    if installs:
+        print("install (after review; prereg verifies the provenance records):", flush=True)
+        for path, target in installs:
+            print(f"  cp {path} {target}", flush=True)
     return 0
 
 

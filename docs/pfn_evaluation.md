@@ -175,7 +175,12 @@ settings file its selection replaces (`settings_file`). With
 `selection_requires_splits`, only candidates whose every tree stage can split
 at every context size of the suite's `feasible_context_sizes` and of its scored
 cohorts are eligible (`oci.evaluation.cate_baselines.split_feasibility`); every
-report lists each candidate's infeasible stages.
+report lists each candidate's infeasible stages. Beside each selected file of
+such a suite, `run` writes `baseline_provenance_<suite>.json`. It ties the selected
+file's SHA-256 to the suite, the grid, the report, and the inputs the reader read:
+the val split's round and tabular manifest, or the validation arm's designed-draw
+inputs. `python -m oci.rounds prereg` verifies the installed records
+([prior_rounds.md](prior_rounds.md), "Baseline settings").
 
 `oci/evaluation/pfn_inference.py` adds statistical inference to the PFNs:
 cross-fitted nuisances, an AIPW ATE with an influence-function interval, and

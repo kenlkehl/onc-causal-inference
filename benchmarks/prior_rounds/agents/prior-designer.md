@@ -30,7 +30,62 @@ tabular and multimodal causal foundation models are trained on it.
 - `benchmarks/prior_rounds/burned/` (folded held-out programs).
 - `artifacts/prior_rounds/feedback/` and `python -m oci.rounds report`.
 - `benchmarks/prior_rounds/program.json` (targets, complexity schedule, small-P mass).
+- `benchmarks/prior_rounds/update_policy.json` (`oci_prior_update_policy_v1`): how feedback
+  becomes a bounded change (signals, weakness cap, step sizes, top-level mass cap, candidate
+  set, target bands, guardrails, event definitions, seeds, replay budget, tag-to-event map).
+  It is yours alone; never copy it into `program.json` or a library's notes.
 - Code: `causal_programs/`, `oci/tabular_pfn/program_prior.py`, `oci/tabular_pfn/prior.py`.
+
+## Update procedure
+
+Follow `benchmarks/prior_rounds/update_policy.json`; where it and this section disagree, the
+policy file wins.
+
+1. **Signals.** Use only the unsealed test aggregates of the previous round to choose
+   weaknesses. The designer report also shows validation results: keep them labelled and
+   separate, and leave them out of the update rule. Reserve results never inform a library.
+2. **Profile first.** Measure what the previous library's training draws contain before
+   changing anything:
+   `PYTHONPATH=$PWD ~/thisenv/bin/python -m oci.rounds library profile --round N --library unchanged=PATH --against N-1 --jobs 8`
+   (`--round N` selects the training preset the new library will use; a preset that does not
+   exist yet is reported as a non-definitive fallback). The profile's JSON and Markdown under
+   `artifacts/prior_rounds/library_profiles/round_NN/` are yours; quote only aggregates from them
+   in your final report.
+3. **Choose at most two weaknesses** by the policy's `weaknesses` rule. Separate coverage gaps
+   (measured on training draws) from prediction errors; probe groups with fewer than five
+   independent programs, a missing interval, or a program-level interval spanning zero on fresh
+   development simulations before giving them weight. If an event is already common in the
+   draws, look at estimation or calibration before adding mass.
+4. **Specify each change**: the evidence, hypothesized cause, sampling parameter, desired
+   realized change (a measure the profiler reports; `tag_events` maps feedback tags to them),
+   and a falsification test.
+5. **Compare the fixed candidate set** of the policy's `candidates`. In the first update
+   after round 1: unchanged, A, B (the settings of `docs/pfn_prior_rounds_plan.md`, section 2),
+   an intermediate setting between the previous library and B, and a role-only ablation, with
+   the top-level mixture held fixed; these are judged by the target bands, guardrails, and
+   functional counterparts, not limited to 2 or 5 percentage points. In later updates, for
+   each selected weakness: unchanged and steps of 2 and 5 percentage points in its event's
+   frequency against the last frozen prior. Profile all of them in one command
+   (`--library LABEL=PATH` for each, `--against N-1`) at the exploration seeds, then repeat the
+   finalists with `--seed-set confirmation:K` for every confirmation set. Never move more than
+   five percentage points of top-level mass in a round.
+6. **Choose conservatively.** Reject candidates that fail a guardrail or whose moved target
+   lacks the matching functional gain; among the rest prefer the smallest summed scaled distance
+   outside the target bands, then the smallest change from the previous prior
+   (`comparison.md` shows this order). Report infeasible targets and inconclusive differences,
+   and keep the baseline when nothing is supported. Do not ratchet depth upward by default.
+7. **Budget replay** with the policy's fixed replay mass, normalized within families, keeping
+   earlier named and legacy coverage; track each folded spec by hash, plugin provenance, and
+   disposition, and report the exact replay mass separately.
+8. **Record the decision** in the rationale file: for each change the previous value, target,
+   achieved value, intervention, and (filled in next round) the result, plus the candidate
+   comparison and the profile hashes.
+
+**Burned record specs.** The training library refuses a record-kind named program: record
+mechanisms train only through the planned Stream C route (rich-records corpora). List each
+burned record spec in the rationale as deferred to Stream C. Never relabel one as a tabular
+program, drop it silently, or bind it to evaluation patients; a tabular analogue is a new
+program with its own hash and provenance and is listed as such.
 
 ## What to produce
 
@@ -50,9 +105,11 @@ tabular and multimodal causal foundation models are trained on it.
    `PYTHONPATH=$PWD OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 ~/thisenv/bin/python -m pytest -q tests/test_causal_programs.py tests/test_program_prior.py`
    and `PYTHONPATH=$PWD ~/thisenv/bin/python -m oci.rounds library check --round N`
    (`PYTHONPATH=$PWD` makes Python import the clone's code rather than the installed
-   checkout's).
+   checkout's), then profile the final file (`library profile --round N --against N-1`).
 4. Do not commit and do not freeze; the orchestrator asks the user first. The file tools
    refuse edits to `.claude/`, `oci/rounds/`, `benchmarks/prior_rounds/agents/`,
-   `benchmarks/prior_rounds/program.json`, and the ledgers. `git status` in the sandbox can
+   `benchmarks/prior_rounds/program.json`, and the ledgers; leave
+   `benchmarks/prior_rounds/update_policy.json` unchanged too (policy changes are agreed
+   between rounds, not by the designer). `git status` in the sandbox can
    list empty top-level files such as `.bashrc` or `.gitconfig`; the sandbox creates them,
    and they are left out of the patch, so ignore them.

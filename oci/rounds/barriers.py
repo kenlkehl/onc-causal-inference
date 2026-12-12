@@ -88,6 +88,7 @@ WRAPPER_FLAGS = ("--round", "--sealed-root", "--heldout-root")
 CLAUDE_HOME_KEEP = frozenset({"shell-snapshots"})
 #: Repository paths the designer may not edit with the file tools.
 DESIGNER_NO_EDIT = (".claude", "oci/rounds", "benchmarks/prior_rounds/agents", "benchmarks/prior_rounds/program.json",
+                    "benchmarks/prior_rounds/update_policy.json",  # changed only by the approval process
                     "benchmarks/rounds_ledger.jsonl", "benchmarks/sealed_ledger.jsonl")
 
 ROOM_PROMPTS = {
