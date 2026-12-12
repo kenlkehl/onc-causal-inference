@@ -81,6 +81,9 @@ def write_program(repo: Path, **over) -> dict:
         tabular={"query_rows": 24, "context_pool": 120, "n_ctx_grid": [40, 120], "min_arm_rows": 3},
     )
     program["novelty"] = dict(program["novelty"], quantile_samples=100)
+    # No designed reserve draws unless a test asks for them (the stand-in bench renders no corpora).
+    program["corpus_pools"] = dict(program["corpus_pools"], reserve=dict(program["corpus_pools"]["reserve"],
+                                                                          standard_arms=[]))
     program.update(over)
     path = repo / "benchmarks" / "prior_rounds" / "program.json"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -124,12 +127,17 @@ def tiny_tabular_run(path: Path, seed: int = 0, *, small_p_fixes: bool = False) 
 
 
 class FakeBench:
-    """heldout_bench stand-in: answers ``schema --json`` and records ``add-draws`` calls."""
+    """heldout_bench stand-in: answers ``schema --json`` and records ``add-draws`` calls.
+
+    ``add-draws`` renders no corpus: it writes an empty arm manifest, a coverage record in
+    which every staged program is ``degenerate`` (compatible, no usable draw) or, with
+    ``coverage = "incompatible"``, has no compatible corpus, and the summary line."""
 
     def __init__(self) -> None:
         self.calls: list[list[str]] = []
         self.staged: list[dict] = []
         self.schema = SCHEMA_JSON
+        self.coverage = "degenerate"
 
     def __call__(self, args, cwd):
         self.calls.append(list(args))
@@ -137,8 +145,26 @@ class FakeBench:
             return SimpleNamespace(returncode=0, stdout=json.dumps(self.schema), stderr="")
         if args[0] == "add-draws":
             specs = Path(args[args.index("--specs") + 1])
-            self.staged.extend(json.loads(p.read_text()) for p in sorted(specs.glob("*.json")))
-            return SimpleNamespace(returncode=0, stdout="", stderr="")
+            staged = [json.loads(p.read_text()) for p in sorted(specs.glob("*.json"))]
+            self.staged.extend(staged)
+            arm = args[args.index("--arm") + 1]
+            manifest = Path(args[args.index("--input-root") + 1]) / arm / "manifest.json"
+            if not manifest.is_file():
+                manifest.parent.mkdir(parents=True, exist_ok=True)
+                manifest.write_text(json.dumps({"schema_version": "heldout_bench_export_v1", "arm": arm,
+                                                "corpora": [], "files": {}}))
+            k = int(args[args.index("--draws-per-spec") + 1])
+            compatible = 0 if self.coverage == "incompatible" else 1
+            programs = {cp.program_sha256(spec): {"compatible_corpora": compatible, "draws_added": 0,
+                                                  "draws_present": 0, "draws_degenerate": compatible * k,
+                                                  "cohorts_added": 0} for spec in staged}
+            coverage = Path(args[args.index("--coverage") + 1])
+            coverage.parent.mkdir(parents=True, exist_ok=True)
+            coverage.write_text(json.dumps({"schema": "oci_program_draw_coverage_v1", "programs": programs}))
+            summary = {"programs": len(programs), "programs_unused": len(programs) * (1 - compatible),
+                       "programs_degenerate": len(programs) * compatible, "draws_added": 0, "cohorts_added": 0,
+                       "corpora": compatible}
+            return SimpleNamespace(returncode=0, stdout=json.dumps(summary) + "\n", stderr="")
         return SimpleNamespace(returncode=2, stdout="", stderr="unknown")
 
 
@@ -284,6 +310,7 @@ def test_reset_discards_a_pool_and_restarts_its_cap(rounds, capsys):
     assert entry["discarded"] == "reset_01" and entry["specs"] == 4 and entry["submissions"] == 4
     assert not env.split_dir(1, "val").exists() and state.spec_records(env, 1, "val") == []
     assert (env.sealed_round(1) / "discarded" / "reset_01" / "visible" / "val").is_dir()
+    assert (env.sealed_round(1) / "discarded" / "reset_01" / "completeness" / "val.json").is_file()
     assert (env.sealed_round(1) / "novelty.json").is_file()
     assert heldout.submissions(env, 1, "tabular") == [] and not heldout._closed(env, 1)
     assert heldout.remaining(env, 1, program)["tabular"] > full["tabular"]
@@ -391,7 +418,7 @@ def test_cli_status_and_remaining_print_counts_and_hashes_only(rounds, capsys):
 # One round end to end
 
 
-def test_round_end_to_end(rounds, capsys):
+def test_round_end_to_end(rounds, capsys, monkeypatch):
     env, tmp = rounds.env, rounds.tmp
     _freeze(rounds)
 
@@ -451,7 +478,8 @@ def test_round_end_to_end(rounds, capsys):
     val_dir = env.split_dir(1, "val")
     metas = [json.loads(p.read_text()) for p in (val_dir / "tabular_oracle").rglob("*.json")
              if p.name != "manifest.json"]
-    assert metas and all(set(m) <= {"kind", "spec_sha256", "draw", "tag", "dl_bucket", "p", "p_bucket"} for m in metas)
+    assert metas and all(set(m) <= {"kind", "spec_sha256", "draw", "tag", "dl_bucket", "p", "p_bucket", "cell"}
+                         and m["cell"] == "primary" for m in metas)
     assert not (env.split_dir(1, "test") / "tabular_oracle").exists()
     assert (env.split_dir(1, "test") / "SEALED").is_file()
     assert any((rounds.sealed_root / "prior_rounds" / "round_01" / "oracle" / "tabular").rglob("*.npz"))
@@ -469,6 +497,8 @@ def test_round_end_to_end(rounds, capsys):
     assert "E1:tabular_pfn_raw_x_r01" in out and "E2:tabular_pfn_raw_x_r01" in out
     results = json.loads((val_dir / "results.json").read_text())
     assert {r["method"] for r in results["records"]} >= {"tabular_pfn_raw_x_r01", "causal_forest_raw_x"}
+    scored = [r for r in results["records"] if "dgp_spec_sha256" in r]
+    assert scored and {r["dgp_cell"] for r in scored} == {"primary"}  # the oracle metadata's cell
     with pytest.raises(RoundsError, match="registration is fixed"):
         methods.register(env, 1, tabular=run1, heldout_methods=[])
 
@@ -489,17 +519,30 @@ def test_round_end_to_end(rounds, capsys):
     block = prereg.read_part_b(path)
     assert block["reserve"] is not None and "heldout_bench/FREEZE.json" in block["file_sha256"]
     assert set(block["checkpoint_sha256"]) == {"tabular_pfn_raw_x_r01"}
+    assert block["completeness"]["test"]["tabular_specs"] == 2 and block["completeness"]["test"]["record_specs"] == 1
+    assert block["completeness"]["reserve"]["tabular_specs"] == 2
+    raw_x = block["baseline_settings"]["files"]["benchmarks/prior_rounds/baseline_hparams_raw_x.json"]
+    assert raw_x["status"] == "interim_untuned" and "causal_forest_raw_x:forest:n40" in raw_x["infeasible_splits"]
+    assert block["baseline_settings"]["context_sizes"] == {"tabular": [40, 120]}
+    assert "Baseline settings not resolved" in path.read_text()
     assert not any(sha in path.read_text() for sha in accepted)  # spec sets are digests
     capsys.readouterr()
     rounds.git["dirty"] = True
     assert cli.main(["seal-run", "--round", "1", "--split", "test"], env=env) == 2
     assert "not clean" in capsys.readouterr().err
     rounds.git["dirty"] = False
+    with monkeypatch.context() as patch:  # a split whose completeness no longer matches Part B is refused
+        complete = heldout.split_completeness
+        patch.setattr(heldout, "split_completeness",
+                      lambda *a, **k: dict(complete(*a, **k), counts={"tabular_specs": 99}))
+        assert cli.main(["seal-run", "--round", "1", "--split", "test"], env=env) == 2
+        assert "completeness differs from Part B" in capsys.readouterr().err
     assert cli.main(["seal-run", "--round", "1", "--split", "test"], env=env) == 0
     assert cli.main(["seal-run", "--round", "1", "--split", "reserve"], env=env) == 0
     captured = capsys.readouterr()
     assert not _FLOATS.search(captured.out) and not _FLOATS.search(captured.err)
     assert "sealed tier=round_test" in captured.out and "sealed tier=round_reserve" in captured.out
+    assert "note: baseline settings not resolved" in captured.out
     assert cli.main(["seal-run", "--round", "1", "--split", "test"], env=env) == 2
     assert "already sealed" in capsys.readouterr().err
     with pytest.raises(RoundsError, match="fixed"):
@@ -726,3 +769,197 @@ def test_reserve_trajectory_lists_each_method_once():
                                       (2, summary(["fm_r02", "fm_r01", "causal_forest_explicit"]))])
     rows = [line for line in text.splitlines() if line.startswith(("| 1 ", "| 2 "))]
     assert [r.split(" | ")[2] for r in rows] == ["fm_r01", "causal_forest_explicit", "fm_r02"]
+
+
+# ---------------------------------------------------------------------------
+# Primary cell only
+
+
+def secondary_spec(kind: str, cell: str) -> dict:
+    """An otherwise eligible spec of a secondary cell (a latent confounder, or unclipped propensities)."""
+
+    spec = tabular_spec(3) if kind == "tabular" else record_spec()
+    spec["cell"] = cell
+    if cell == "secondary_latent" and kind == "tabular":
+        spec["columns"].append({"name": "u", "type": "continuous_gaussian", "role": "latent"})
+        spec["treatment"] = {"op": "add", "args": [col("x0"), col("u")]}
+        spec["outcome"] = {"op": "add", "args": [col("x0"), col("u")]}
+    return spec
+
+
+@pytest.mark.parametrize("reserve", [False, True])
+def test_secondary_cells_are_refused_without_counting(rounds, reserve):
+    env, scope = rounds.env, (None if reserve else 1)
+    _freeze(rounds)
+    program, _ = heldout.load_program(env.program_path)
+    before = (heldout.remaining(env, scope, program), heldout.open_slots(env, scope, program))
+    observed = sorted(heldout.documented_union(env))
+    for kind in ("tabular", "record"):
+        for cell in ("secondary_latent", "secondary_positivity"):
+            spec = secondary_spec(kind, cell)
+            cp.validate(spec, observed_columns=observed if kind == "record" else None)  # valid but for its cell
+            with pytest.raises(RoundsError, match="primary-cell programs only"):
+                _submit(env, scope, spec, tmp=rounds.tmp, name=f"{kind}_{cell}")
+    assert (heldout.remaining(env, scope, program), heldout.open_slots(env, scope, program)) == before
+    assert heldout.submissions(env, scope, "tabular") == heldout.submissions(env, scope, "record") == []
+    assert state.events(env, heldout.SUBMIT_EVENT[reserve], scope) == []
+    # An otherwise eligible out-of-support primary program is accepted.
+    result, _ = _submit(env, scope, tabular_spec(3), tmp=rounds.tmp, name="primary")
+    assert result["accepted"] and result["reason"] == "out_of_support"
+
+
+def test_tabular_cohorts_carry_the_primary_cell_and_refuse_other_cells(tmp_path):
+    from oci.rounds.tabular import TabularDataError, load_tabular_truths
+
+    with pytest.raises(TabularDataError, match="not a primary-cell program"):
+        _generate_one(tmp_path / "latent", secondary_spec("tabular", "secondary_latent"))
+    specs = [spec for spec, _ in _generate_one(tmp_path, tabular_spec(3))]
+    frozen = SimpleNamespace(frozen=True)
+
+    def truths():
+        return load_tabular_truths(tmp_path / "oracle", specs, frozen_digest="f", verified_digest="f", reader=frozen)
+
+    assert {m["cell"] for m in truths().metadata.values()} == {"primary"}
+    (meta_path,) = (tmp_path / "oracle").rglob("*.json")
+    meta = json.loads(meta_path.read_text())
+    meta_path.write_text(json.dumps({k: v for k, v in meta.items() if k != "cell"}))
+    with pytest.raises(TabularDataError, match="no valid cell"):
+        truths()
+    meta_path.write_text(json.dumps(dict(meta, cell="tertiary")))
+    with pytest.raises(TabularDataError, match="no valid cell"):
+        truths()
+
+
+# ---------------------------------------------------------------------------
+# Drawable record programs and split completeness
+
+
+def test_record_types_covering_counts_generators_and_arm_contexts():
+    schema = json.loads(json.dumps(SCHEMA_JSON))
+    schema["arms"] = {"validation": {"contexts": ["cll"]}, "test_iid": {"contexts": ["hnscc"]}}
+    arms = ["validation", "test_iid"]
+    assert heldout.record_types_covering(schema, {"ecog", "albumin"}, arms) == {"validation": 1, "test_iid": 1}
+    assert heldout.record_types_covering(schema, {"ecog", "cll.ighv"}, arms) == {"validation": 1, "test_iid": 0}
+    assert heldout.record_types_covering(schema, {"ecog", "pro_count_180"}, arms) == {"validation": 0, "test_iid": 0}
+    assert heldout.record_types_covering(schema, {"pro_count_180"}, arms) == {"validation": 1, "test_iid": 1}
+    # A schema without an arms mapping counts every documented context.
+    assert heldout.record_types_covering(SCHEMA_JSON, {"ecog", "cll.ighv"}, ["test_iid"]) == {"test_iid": 1}
+
+
+def _with_column(spec: dict, old: str, new: str) -> dict:
+    return json.loads(json.dumps(spec).replace(f'"{old}"', f'"{new}"'))
+
+
+def test_record_spec_no_record_type_can_draw_is_refused_without_counting(rounds):
+    env = rounds.env
+    _freeze(rounds)
+    # ecog is documented by notes_only and pro_count_180 by pros_only, but no record type has both.
+    split = _with_column(record_spec(), "ldh", "pro_count_180")
+    with pytest.raises(RoundsError, match="documents every required column together"):
+        _submit(env, 1, split, kind="record", tmp=rounds.tmp, name="split_columns")
+    with pytest.raises(RoundsError, match="documents every required column together"):
+        _submit(env, None, split, kind="record", tmp=rounds.tmp, name="split_columns_reserve")
+    assert heldout.submissions(env, 1, "record") == [] and state.events(env, "heldout_submitted", 1) == []
+    program, _ = heldout.load_program(env.program_path)
+    assert heldout.open_slots(env, 1, program)["record"] == 1
+    # A context column with the note columns is documented together by notes_only in the cll context.
+    spec = _with_column(record_spec(), "ldh", "cll.ighv")
+    spec["targets"]["treat_rate"] = 0.9
+    result, _ = _submit(env, 1, spec, kind="record", tmp=rounds.tmp, name="context_column")
+    assert result["accepted"] and result["reason"] == "out_of_support"
+
+
+def _record_variant(*, treat_rate: float) -> dict:
+    spec = record_spec()
+    spec["targets"] = dict(spec["targets"], treat_rate=treat_rate)
+    return spec
+
+
+def test_mixed_split_is_complete_only_when_every_part_accounts_for_its_specs(rounds, capsys):
+    env, tmp = rounds.env, rounds.tmp
+    write_program(rounds.repo, targets={"tabular": 4, "tabular_small_p_min": 2, "small_p_max": 5, "record": 2})
+    _freeze(rounds)
+    for i, p in enumerate((2, 3, 7, 8)):
+        assert _submit(env, 1, tabular_spec(p), tmp=tmp, name=f"tab{i}")[0]["accepted"]
+    for i, rate in enumerate((0.3, 0.9)):
+        assert _submit(env, 1, _record_variant(treat_rate=rate), tmp=tmp, name=f"rec{i}")[0]["accepted"]
+    log = sealed.SealedLog(sealed=True)
+    assert heldout.close(env, 1, log)["counts"]["val"] == {"tabular": 2, "record": 1}
+    spec_hashes = [r["spec_sha256"] for r in state.spec_records(env, 1, "val")]
+    capsys.readouterr()
+
+    # The tabular part alone leaves the record spec unaccounted for; evaluate refuses before predicting.
+    summary = heldout.generate(env, 1, "val", log, parts=("tabular",))
+    assert summary["complete"] is False
+    assert "incomplete: the heldout part is not generated (1 record specs)" in capsys.readouterr().out
+    methods.register(env, 1, tabular=tiny_tabular_run(tmp / "runs" / "tab"), heldout_methods=[], log=log)
+    with pytest.raises(RoundsError, match="the val split is incomplete"):
+        evaluation.evaluate_val(env, 1, sealed.SealedLog(sealed=False), n_boot=40)
+    assert not (env.split_dir(1, "val") / "results.json").exists() and not state.events(env, "val_scored", 1)
+
+    # A record program with no compatible corpus keeps the split incomplete, so the heldout part may run again.
+    rounds.bench.coverage = "incompatible"
+    summary = heldout.generate(env, 1, "val", log, parts=("heldout",))
+    assert summary["complete"] is False and summary["heldout_programs_unused"] == 1
+    report = heldout.split_completeness(env, 1, "val")
+    assert report["counts"]["record_specs_incompatible"] == 1
+    assert any("no compatible validation corpus" in problem for problem in report["problems"])
+    add = [c for c in rounds.bench.calls if c[0] == "add-draws"]
+    assert add[-1][add[-1].index("--coverage") + 1] == str(heldout.coverage_path(env, 1, "val"))
+    rounds.bench.coverage = "degenerate"
+    assert heldout.generate(env, 1, "val", log, parts=("heldout",))["complete"] is True
+    report = heldout.require_complete(env, 1, "val")
+    assert report["expected_parts"] == ["tabular", "heldout"]
+    assert report["counts"]["record_specs_degenerate"] == 1 and report["counts"]["tabular_draws"] == 2
+    with pytest.raises(RoundsError, match="already generated"):
+        heldout.generate(env, 1, "val", log, parts=("heldout",))
+    # Spec identities stay in the sealed diagnostics; the console shows counts and file hashes only.
+    path = heldout.completeness_path(env, 1, "val")
+    assert path.resolve().is_relative_to(rounds.sealed_root.resolve())
+    assert len(json.loads(path.read_text())["diagnostics"]["record_degenerate"]) == 1
+    out = capsys.readouterr().out
+    assert "complete=True" in out and not any(sha in out for sha in spec_hashes)
+
+    # Once a pre-registration pins the test split, its program draws are fixed.
+    rounds.bench.coverage = "incompatible"
+    assert heldout.generate(env, 1, "test", log)["complete"] is False
+    state.log_event(env, "prereg_written", 1, part_b_sha256="0" * 64, preregistration_sha256="1" * 64,
+                    reserve=False, freeze_recorded=False)
+    rounds.bench.coverage = "degenerate"
+    with pytest.raises(RoundsError, match="pinned by a pre-registration"):
+        heldout.generate(env, 1, "test", log, parts=("heldout",))
+
+
+def test_tabular_completeness_accounts_for_skipped_contexts_and_detects_changes(rounds):
+    env, tmp = rounds.env, rounds.tmp
+    # No 40-row context can hold 21 rows in each arm, so every draw skips it; a 5% treatment rate leaves a
+    # spec with no usable context at all. The small-P specs (one of which goes to val) have the low rate.
+    write_program(rounds.repo, targets={"tabular": 4, "tabular_small_p_min": 2, "small_p_max": 5, "record": 0},
+                  tabular={"query_rows": 24, "context_pool": 120, "n_ctx_grid": [40, 120], "min_arm_rows": 21})
+    _freeze(rounds)
+    for i, (p, rate) in enumerate(((2, 0.05), (3, 0.05), (7, 0.42), (8, 0.42))):
+        assert _submit(env, 1, tabular_spec(p, treat_rate=rate), tmp=tmp, name=f"tab{i}")[0]["accepted"]
+    log = sealed.SealedLog(sealed=True)
+    heldout.close(env, 1, log)
+    assert heldout.generate(env, 1, "val", log)["complete"] is True
+    report = heldout.require_complete(env, 1, "val")
+    assert report["expected_parts"] == ["tabular"]  # a single-source split
+    counts = report["counts"]
+    assert counts["tabular_draws"] == 2 and counts["tabular_cohorts"] == 1
+    assert counts["tabular_contexts_skipped"] == 3 and counts["tabular_specs_without_cohorts"] == 1
+
+    manifest = env.split_dir(1, "val") / "tabular" / "manifest.json"
+    original = manifest.read_bytes()
+    edited = json.loads(original)
+    edited["draws"] = edited["draws"][:1]
+    manifest.write_text(json.dumps(edited))
+    problems = heldout.split_completeness(env, 1, "val")["problems"]
+    assert any("differs from the one its generation recorded" in p for p in problems)
+    assert any("1 tabular specs have no draws" in p for p in problems)
+    assert any("skipped contexts do not add up" in p for p in problems)
+    with pytest.raises(RoundsError, match="the val split is incomplete"):
+        heldout.require_complete(env, 1, "val")
+    manifest.unlink()
+    assert any("manifest is missing" in p for p in heldout.split_completeness(env, 1, "val")["problems"])
+    manifest.write_bytes(original)
+    assert heldout.split_completeness(env, 1, "val")["complete"]

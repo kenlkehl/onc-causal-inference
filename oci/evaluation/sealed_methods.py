@@ -31,7 +31,12 @@ from typing import Any, Protocol
 
 import numpy as np
 
-from oci.evaluation.cate_baselines import build_baselines, load_baseline_spec, predict_cohort
+from oci.evaluation.cate_baselines import (
+    PREPROCESSING_VERSION,
+    build_baselines,
+    load_baseline_spec,
+    predict_cohort,
+)
 from oci.evaluation.cate_metrics import CohortPrediction
 from oci.evaluation.heldout_data import CohortInputs
 
@@ -72,9 +77,13 @@ class BaselineSuite:
         self.baselines = build_baselines(self.spec)
 
     def identity(self) -> dict[str, Any]:
+        # format_version 2: ContextPreprocessor ``context_preprocessor_v2`` (missingness indicators
+        # independent of value variation; intercept-only fallback). Predictions stored under
+        # version 1 come from the earlier preprocessing and never resume under this identity.
         return {
             "kind": "baselines",
-            "format_version": 1,
+            "format_version": 2,
+            "preprocessing": PREPROCESSING_VERSION,
             "spec_sha256": self.spec_sha256,
             "baselines": [b.name for b in self.baselines],
             "featurizer": self.featurizer.identity(),

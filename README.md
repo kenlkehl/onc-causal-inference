@@ -626,7 +626,9 @@ exported cohorts with equal cohort weights and cluster-bootstrap intervals. The
 baselines run on a label-free featurizer of the notes and structured modalities (`TextStreamFeaturizer`)
 and, as a second suite, on `ExplicitMultimodalFeaturizer`
 (`multimodal_presence_2026-12-09`); the primary comparator is
-`causal_forest_explicit`. Their settings are tuned on the validation tier from a
+`causal_forest_explicit`. Their context-only preprocessing keeps the missingness
+indicator of a column that is constant where observed, and its version is part of
+each suite's recorded identity. Their settings are tuned on the validation tier from a
 grid declared in advance (`scripts/tune_cate_baselines.py`); the bundled
 settings files are marked interim, and a sealed test tier refuses them until
 tuning replaces them. A sealed run refuses to start until its pre-registration's
@@ -682,7 +684,12 @@ chunks encoded without truncation (`multimodal_presence_chunks64_2026-12-10`), s
 no part of a note's text is cut, and Stage 3 needs an `mmai_v23` cache built
 with `NOTE_CHUNK_TOKENS=64`. A program counts as novel when its description length
 under the frozen grammar is high or the grammar cannot express it; unusual
-parameter values alone do not count. A reserve written once by another isolated
+parameter values alone do not count. Only primary-cell programs are taken, and a
+record program only when some record type of each arm it is drawn on documents all
+its required columns together. Scoring and pre-registration refuse a split whose
+generated cohorts do not account for every assigned program, and every endpoint
+also reports a separately named program-level interval that resamples record
+programs rather than their draws. A reserve written once by another isolated
 author is scored every round and stays sealed until the user unseals it; per-round
 test results are development checkpoints and the reserve is the confirmatory
 measure. A pool authored under a faulty rule can be reset before anything is

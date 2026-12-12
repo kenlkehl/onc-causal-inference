@@ -33,9 +33,17 @@ and functional forms. They should vary in difficulty.
   split) or the `test_iid` corpora (test split); the reserve's record programs are drawn on the
   `test_shift` corpora.
 
-Every program must be a primary cell: treatment, outcome, and effect read only observed columns.
-`./run causal_programs validate FILE` checks this; for record programs pass
-`--observed-columns` with the documented columns you use.
+Every program must be a primary cell (`"cell": "primary"`): treatment, outcome, and effect read
+only observed columns. `./run causal_programs validate FILE` checks that a program is consistent
+with the cell it declares (for record programs pass `--observed-columns` with the documented
+columns you use); `submit` refuses any other cell without counting the submission.
+
+A record program must also be drawable on every arm its programs are drawn on: at least one
+record type of that arm must document all the columns in `requires` together. A record type is
+one generator of the schema below, with one of the arm's contexts for the generators that have
+context columns. For example, columns of two different contexts are never documented together,
+and a context's columns cannot be drawn on an arm without that context. `submit` refuses a
+record program that no record type supports, without counting the submission.
 
 ## Round rules
 

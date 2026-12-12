@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 
 from oci.evaluation.cate_baselines import (
+    FOREST_MAX_SAMPLES,
+    PREPROCESSING_VERSION,
     AIPWConstant,
     ArmMean,
     CausalForest,
@@ -15,11 +19,13 @@ from oci.evaluation.cate_baselines import (
     TLearner,
     _classifier_factory,
     build_baselines,
+    infeasible_splits,
     is_scaled,
     load_baseline_spec,
     predict_cohort,
     predict_forest_family,
     resolve_params,
+    split_feasibility,
 )
 from oci.evaluation.cate_metrics import CohortTruth, cohort_metrics
 
@@ -202,3 +208,151 @@ def test_fixed_settings_are_unchanged_by_resolution():
     same = dict(hgb, min_samples_leaf={"coef": 20.0, "power": 0.0, "min": 1})
     scaled = TLearner(nuisance="hgb", nuisance_params=same).fit(X, t, y, seed=1).predict(X[:40])["cate"]
     assert np.array_equal(fixed, scaled)
+
+
+# ---------------------------------------------------------------------------
+# Missingness indicators independent of value variation; intercept-only fallback
+
+
+RAW_X = Path(__file__).resolve().parents[1] / "benchmarks" / "prior_rounds" / "baseline_hparams_raw_x.json"
+
+
+def test_constant_observed_column_keeps_its_missingness_indicator():
+    pre = ContextPreprocessor().fit(np.array([[1.0], [np.nan], [1.0], [np.nan]]))
+    Z = pre.transform(np.array([[1.0], [np.nan], [1.0], [np.nan]]))
+    assert Z.shape == (4, 1) and not pre.intercept_only_
+    assert pre.keep_.size == 0 and list(pre.indicator_cols_) == [0]
+    np.testing.assert_allclose(Z[:, 0], [-1.0, 1.0, -1.0, 1.0])
+
+
+def test_indicator_columns_are_original_indices_with_context_statistics():
+    rng = np.random.default_rng(0)
+    X = np.column_stack([rng.normal(size=8), np.where(np.arange(8) % 2, np.nan, 3.0),
+                         np.full(8, np.nan), rng.normal(size=8)])
+    X[:3, 3] = np.nan
+    pre = ContextPreprocessor().fit(X)
+    assert list(pre.keep_) == [0, 3] and list(pre.indicator_cols_) == [1, 3]
+    np.testing.assert_allclose(pre.indicator_mean_, [0.5, 3 / 8])
+    query = np.array([[0.0, np.nan, 5.0, 1.0], [np.nan, 3.0, np.nan, np.nan]])
+    Z = pre.transform(query)
+    assert Z.shape == (2, 4)  # two values, then the indicators of columns 1 and 3
+    np.testing.assert_allclose(Z[:, 2], (np.array([1.0, 0.0]) - 0.5) / 0.5)
+    np.testing.assert_allclose(Z[:, 3], (np.array([0.0, 1.0]) - 3 / 8) / np.sqrt(3 / 8 * 5 / 8))
+    assert Z[1, 0] == 0.0  # a missing kept value is imputed with the context mean
+    with pytest.raises(ValueError, match="4 columns"):
+        pre.transform(query[:, :3])
+    assert PREPROCESSING_VERSION == "context_preprocessor_v2"
+
+
+def test_no_usable_column_gives_one_zero_column():
+    for X in (np.ones((6, 3)), np.full((6, 2), np.nan)):
+        pre = ContextPreprocessor().fit(X)
+        assert pre.intercept_only_
+        np.testing.assert_array_equal(pre.transform(X[:4]), np.zeros((4, 1)))
+
+
+def _missingness_context(n=400, seed=0):
+    """One column observed as a constant; its missingness carries the effect (0.0 vs +0.4)."""
+
+    rng = np.random.default_rng(seed)
+    x = np.where(rng.random(n) < 0.5, 1.0, np.nan)
+    t = (np.arange(n) % 2).astype(float)
+    y = rng.binomial(1, 0.3 + 0.4 * np.isnan(x) * t).astype(float)
+    return x[:, None], t, y
+
+
+def test_raw_x_baselines_fit_a_missingness_only_column_and_use_it():
+    pytest.importorskip("econml")
+    X, t, y = _missingness_context()
+    spec, _ = load_baseline_spec(RAW_X)
+    query = np.array([[1.0], [np.nan]])
+    for baseline in build_baselines(spec):
+        cate = baseline.fit(X, t, y, seed=1).predict(query)["cate"]
+        assert np.all(np.isfinite(cate)), baseline.name
+        if baseline.name != "arm_mean_raw_x":
+            assert cate[1] > cate[0], baseline.name  # the indicator reaches every learner
+    forests = [b for b in build_baselines(spec) if isinstance(b, CausalForest)]
+    family = predict_forest_family(forests, X, t, y, query, cohort_id="c", seed=1)
+    alone = predict_cohort(CausalForest(forest_params=dict(spec["learners"]["forest_leaf25"]),
+                                        name="causal_forest_raw_x"), X, t, y, query, cohort_id="c", seed=1)
+    np.testing.assert_array_equal(family[0].cate, alone.cate)
+    assert family[0].cate[1] > family[0].cate[0]
+
+
+@pytest.mark.parametrize("kind", ["constant", "missing"])
+def test_constant_and_empty_contexts_give_finite_constant_predictions(kind):
+    pytest.importorskip("econml")
+    rng = np.random.default_rng(1)
+    n = 200
+    X = np.ones((n, 3)) if kind == "constant" else np.full((n, 3), np.nan)
+    t = (np.arange(n) % 2).astype(float)
+    y = rng.binomial(1, 0.3, n).astype(float)
+    spec, _ = load_baseline_spec(RAW_X)
+    for baseline in build_baselines(spec):
+        out = baseline.fit(X, t, y, seed=0).predict(X[:5])
+        assert np.all(np.isfinite(out["cate"])) and np.ptp(out["cate"]) == 0.0, baseline.name
+    forests = [b for b in build_baselines(spec) if isinstance(b, CausalForest)]
+    (prediction,) = predict_forest_family(forests, X, t, y, X[:5], cohort_id="c")
+    assert np.all(np.isfinite(prediction.cate)) and np.ptp(prediction.cate) == 0.0
+    assert np.isfinite(prediction.ate)
+
+
+def test_baseline_suite_identity_records_the_preprocessing_version(tmp_path):
+    from oci.evaluation.sealed_methods import BaselineSuite
+
+    spec = {"baselines": [{"type": "arm_mean", "name": "arm_mean"}]}
+    featurizer = type("F", (), {"identity": lambda self: {"kind": "test"}})()
+    identity = BaselineSuite("suite", featurizer, "s.json", spec, "0" * 64).identity()
+    assert identity["format_version"] == 2 and identity["preprocessing"] == PREPROCESSING_VERSION
+
+
+# ---------------------------------------------------------------------------
+# Split feasibility of tree-based stages over context sizes
+
+
+def test_forest_subsample_share_is_econml_default():
+    econml = pytest.importorskip("econml.dml")
+    import inspect
+
+    assert inspect.signature(econml.CausalForestDML).parameters["max_samples"].default == FOREST_MAX_SAMPLES
+
+
+def test_split_feasibility_flags_fixed_leaves_on_small_contexts():
+    spec, _ = load_baseline_spec(RAW_X)
+    grid = [50, 100, 200, 400, 800, 2000]
+    cells = {(c["baseline"], c["stage"], c["n_ctx"]): c for c in split_feasibility(spec, grid)}
+    forest = [cells[("causal_forest_raw_x", "forest", n)] for n in grid]
+    assert [c["feasible"] for c in forest] == [False, False, False, True, True, True]
+    assert forest[2]["rows"] == 45 and forest[2]["required"] == 50  # floor(0.45 * 200) // 2
+    for name in ("r_learner_hgb_raw_x", "dr_learner_hgb_raw_x"):
+        assert [cells[(name, "final", n)]["feasible"] for n in grid] == [False, False, False, True, True, True]
+    assert "causal_forest_raw_x:forest:n200" in infeasible_splits(spec, grid)
+    # Row-scaled leaves resolve per context size and can be feasible on the whole grid.
+    spec["learners"]["forest_leaf25"]["min_samples_leaf"] = {"coef": 0.1, "power": 1.0, "min": 2, "max": 25}
+    spec["learners"]["hgb_final_stumps"]["min_samples_leaf"] = {"coef": 0.2, "power": 1.0, "min": 2, "max": 100}
+    spec["learners"]["hgb_classifier"]["min_samples_leaf"] = {"coef": 0.1, "power": 1.0, "min": 2, "max": 20}
+    spec["learners"]["hgb_classifier_depth2"]["min_samples_leaf"] = {"coef": 0.1, "power": 1.0, "min": 2, "max": 40}
+    assert infeasible_splits(spec, grid) == []
+
+
+def test_crossover_fixture_splits_only_with_a_feasible_leaf_size():
+    """Group effects +0.6 (x = 0) and -0.6 (x = 1): the configured leaf cannot split at 200 rows."""
+
+    pytest.importorskip("econml")
+    x = np.repeat([0, 1], 100)
+    t = np.arange(200) % 2
+    y = x ^ t
+    y[::5] ^= 1
+    X, query = x[:, None].astype(float), np.array([[0.0], [1.0]])
+    spec, _ = load_baseline_spec(RAW_X)
+    forest_only = {"learners": spec["learners"],
+                   "baselines": [b for b in spec["baselines"] if b["type"] == "causal_forest"]}
+    (forest,) = build_baselines(forest_only)
+    assert infeasible_splits(forest_only, [200]) == ["causal_forest_raw_x:forest:n200"]
+    flat = forest.fit(X, t.astype(float), y.astype(float), seed=1).predict(query)["cate"]
+    assert flat[0] == flat[1]  # every tree is a single leaf
+    spec["learners"]["forest_leaf25"]["min_samples_leaf"] = {"coef": 0.1, "power": 1.0, "min": 2, "max": 25}
+    assert infeasible_splits(forest_only, [50, 100, 200]) == []
+    (forest,) = build_baselines(forest_only)
+    cate = forest.fit(X, t.astype(float), y.astype(float), seed=1).predict(query)["cate"]
+    assert cate[0] > 0.1 > -0.1 > cate[1]

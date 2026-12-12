@@ -195,8 +195,9 @@ def usable_context(context_ids: list[str], treatment: dict[str, int], outcome: d
 
 def _corpus_draws(arm: str, generator: str, corpus_index: int, context_key: str, corpus: str, *,
                   specs: list[ProgramSpec], prefix: str, draws_per_spec: int, entropy: int,
-                  paths: ArmPaths) -> tuple[dict[str, Any], set[str]]:
-    """Add the missing program draws of one corpus; returns its counts and the compatible programs."""
+                  paths: ArmPaths) -> tuple[dict[str, Any], dict[str, dict[str, int]]]:
+    """Add the missing program draws of one corpus; returns its counts and, per compatible
+    program, its draws added, present, and degenerate and its cohorts added."""
 
     cfg = registry.ARMS[arm]
     out_in, out_or = paths.corpus_input(generator, corpus), paths.corpus_oracle(generator, corpus)
@@ -210,7 +211,7 @@ def _corpus_draws(arm: str, generator: str, corpus_index: int, context_key: str,
     ids: list[str] = []
     pool_ids: list[str] = []
     added = []
-    compatible: set[str] = set()
+    compatible: dict[str, dict[str, int]] = {}
     for spec in specs:
         if records is None:
             world = pd.read_parquet(out_or / "world.parquet")
@@ -225,11 +226,13 @@ def _corpus_draws(arm: str, generator: str, corpus_index: int, context_key: str,
         if not spec.requires <= set(observed):
             continue
         counts["specs_compatible"] += 1
-        compatible.add(spec.sha256)
+        mine = compatible.setdefault(spec.sha256, {"draws_added": 0, "draws_present": 0, "draws_degenerate": 0,
+                                                   "cohorts_added": 0})
         for k in range(draws_per_spec):
             dgp = draw_name(prefix, spec.sha256, k)
             if dgp in present:
                 counts["draws_present"] += 1
+                mine["draws_present"] += 1
                 continue
             sim = causal_programs.simulate_on_records(
                 spec.program, records,
@@ -243,12 +246,14 @@ def _corpus_draws(arm: str, generator: str, corpus_index: int, context_key: str,
                     program_rng(entropy, arm, generator, corpus_index, "program_context", prefix, spec.sha256, k))
             except ExportError:
                 counts["draws_degenerate"] += 1
+                mine["draws_degenerate"] += 1
                 continue
             outcome = dict(zip(ids, oracle["outcome"].astype(int)))
             usable = [c for c in cohorts if usable_context(c["context_ids"], treatment, outcome)]
             counts["cohorts_unusable"] += len(cohorts) - len(usable)
             if not usable:
                 counts["draws_degenerate"] += 1
+                mine["draws_degenerate"] += 1
                 continue
             cohorts = usable
             labels = oracle.set_index("patient_id").loc[pool_ids, ["treatment", "outcome"]].reset_index()
@@ -268,6 +273,8 @@ def _corpus_draws(arm: str, generator: str, corpus_index: int, context_key: str,
             added.append({"dgp": dgp, "draw_source": DRAW_SOURCE, "cohorts": cohorts})
             counts["draws_added"] += 1
             counts["cohorts_added"] += len(cohorts)
+            mine["draws_added"] += 1
+            mine["cohorts_added"] += len(cohorts)
     if added:
         episodes["draws"].extend(added)
         _atomic_write(out_in / "episodes.json", _json_bytes(episodes))
@@ -301,10 +308,17 @@ def add_program_draws(
     input_root: str | Path | None = None,
     oracle_root: str | Path | None = None,
     plugins: str | Path | None = None,
+    coverage: str | Path | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Add program draws to every finished corpus of an arm; returns (summary, per-corpus counts).
 
-    Every returned value is an integer, a boolean, or a string (names and hashes).
+    Every returned value is an integer, a boolean, or a string (names and hashes). The
+    summary counts ``programs_unused`` (no compatible finished corpus) and
+    ``programs_degenerate`` (compatible, but no draw of any compatible corpus has a usable
+    cohort, and none was present before). ``coverage``, a file path (for the sealed
+    programs of a test arm, under the sealed root), receives the per-program record
+    (``oci_program_draw_coverage_v1``: per program hash, its compatible corpora and draws
+    added, present, and degenerate, and cohorts added); it is never printed.
     """
 
     if arm not in registry.ARMS:
@@ -327,12 +341,18 @@ def add_program_draws(
     plugin_ops = load_plugins_quietly(plugins) if plugins else []
     try:
         specs, spec_counts = load_specs(specs_dir)
-        per_corpus, used = [], set()
+        per_corpus = []
+        per_program: dict[str, dict[str, int]] = {
+            spec.sha256: {"compatible_corpora": 0, "draws_added": 0, "draws_present": 0, "draws_degenerate": 0,
+                          "cohorts_added": 0} for spec in specs}
         for generator, index, context, corpus in corpora:
             counts, compatible = _corpus_draws(arm, generator, index, context, corpus, specs=specs, prefix=prefix,
                                                draws_per_spec=draws_per_spec, entropy=entropy, paths=paths)
             per_corpus.append(counts)
-            used |= compatible
+            for sha, stats in compatible.items():
+                per_program[sha]["compatible_corpora"] += 1
+                for key, value in stats.items():
+                    per_program[sha][key] += value
     finally:
         if plugin_ops:
             causal_programs.unload_plugins(plugin_ops)
@@ -347,7 +367,10 @@ def add_program_draws(
         "arm": arm,
         **spec_counts,
         "programs": len(specs),
-        "programs_unused": len(specs) - len(used),
+        "programs_unused": sum(1 for stats in per_program.values() if not stats["compatible_corpora"]),
+        "programs_degenerate": sum(1 for stats in per_program.values()
+                                   if stats["compatible_corpora"] and not stats["draws_added"]
+                                   and not stats["draws_present"]),
         "programs_sha256": hashlib.sha256("\n".join(spec.sha256 for spec in specs).encode()).hexdigest(),
         "corpora": len(per_corpus),
         "compatible_pairs": sum(c["specs_compatible"] for c in per_corpus),
@@ -356,4 +379,8 @@ def add_program_draws(
         "manifest_rewritten": rewritten,
         "manifest_sha256": manifest_sha,
     }
+    if coverage is not None:
+        record = {"schema": "oci_program_draw_coverage_v1", "arm": arm, "prefix": prefix,
+                  "draws_per_spec": int(draws_per_spec), "corpora": len(per_corpus), "programs": per_program}
+        _atomic_write(Path(coverage), _json_bytes(record))
     return summary, per_corpus

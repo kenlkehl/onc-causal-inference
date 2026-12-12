@@ -349,6 +349,55 @@ draws. The single run's deviation log records this.
   `has_pro_stream` is now `has_pro_modality` (`heldout_bench_program_columns_v3`; values
   unchanged). No heldout corpus had been rendered and both pools were empty, so no submitted
   program read the old name.
+- Submission checks (2026-12-11): `submit` refuses, without counting the submission or using a
+  slot, a program whose cell is not `primary` (the general schema allows `secondary_latent` and
+  `secondary_positivity`, which the novelty gate would otherwise accept), and a record program
+  that no record type of an arm it is drawn on supports (a generator, with one of the arm's
+  contexts for the generators with context columns, documenting every column of `requires`
+  together; the val and test arms of `corpus_pools` for a round, the reserve arm for the
+  reserve). Tabular oracle metadata records the cell (`dgp_cell` in every scored record), and
+  loading a tabular oracle without a valid cell fails. Both pools were empty and no round-1
+  spec had been scored.
+- Split completeness (2026-12-11): `evaluate`, `prereg`, and `seal-run` refuse a split whose
+  generated cohorts do not account for every spec assigned to it, before any prediction or
+  scored ledger event (`oci.rounds.heldout.split_completeness`). Expected parts come from the
+  assigned specs and, for the reserve, its standard arms, whose designed draws never stand in
+  for a record program. The tabular manifest must match its generation's hash and hold
+  `draws_per_spec` draws of every assigned spec; contexts skipped under the scoring rule are
+  counted, and a spec with no usable context in any draw is counted as degenerate without
+  blocking. A record program with no draw under the split's prefix is degenerate (compatible
+  corpora, no usable draw), incompatible (no compatible corpus), or missing, from a per-program
+  coverage record that `add-draws --coverage` writes under the sealed root; incompatible and
+  missing programs block. While a program had no compatible corpus, `generate --part heldout`
+  may run again until the split is scored or pinned by a pre-registration. Part B adds
+  `completeness` (the test split's and the generated reserve's counts), the reserve block adds
+  `context_sizes`, and the sealed run refuses when the current counts differ from Part B.
+  `prereg` also refuses a generated but incomplete reserve. Previously a tabular-only
+  generation could pass as a complete split, an incompatible record program left no trace,
+  and the reserve's designed draws could hide missing program draws. No split had been scored.
+- Program-level intervals (2026-12-11): every endpoint and group aggregate also reports a
+  program-level interval (`program_ci_low`, `program_ci_high`, `program_p_value`, with counts
+  `programs` and `program_clusters`; the endpoints' `program_p_holm` is a separate Holm family)
+  from a nested bootstrap that resamples record programs (`dgp_program_sha256`) and then
+  patient worlds within each program; tabular cohorts already cluster by spec and designed draws
+  keep their world clusters, so without record-program draws it equals the existing interval.
+  The endpoints, their cluster-bootstrap intervals, and their Holm adjustment are unchanged;
+  which interval is primary is left to the user before round 1's pre-registration. The
+  existing interval treats one program's draws on different worlds as independent and is
+  conditional on the split's programs. No split had been scored.
+- Raw-X baselines and baseline settings (2026-12-11): the baselines' context-only preprocessing
+  is now `context_preprocessor_v2` (missingness indicators selected independently of the
+  observed values' variance, and a constant zero column when a context has no usable column;
+  see the 2026-12-11 baselines row of the single run's deviation log). Part B adds
+  `baseline_settings`: each referenced settings file's `status` and the tree stages that cannot
+  split at the context sizes scored (`baseline:stage:nN`,
+  `oci.evaluation.cate_baselines.split_feasibility`); `prereg`, `seal-run`, and Part A note any
+  settings file that is not `validation_tuned` or cannot split, without refusing. With the
+  bundled settings the raw-X causal forest cannot split at 50, 100, or 200 context rows, the
+  R- and DR-learners' final stages cannot split at 200 or fewer, and some per-arm outcome and
+  nuisance stages cannot split at 50 to 200; the explicit suite's forest and final stages
+  cannot split at 100 or 200. The settings files are unchanged and change only on the val
+  split. No split had been scored.
 
 ## Ledger events
 

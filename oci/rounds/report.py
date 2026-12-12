@@ -16,6 +16,15 @@ Endpoints of a round, on its test split (Holm-adjusted together within the round
 * ``G1:{model_N}-{model_N-1}``: paired ``pooled_het_skill`` difference (progress);
 * ``G2:{model_N}-{model_N-1}``: paired per-cohort ``cate_rmse`` difference.
 
+Every endpoint and group aggregate carries two intervals: the pre-registered two-stage
+cluster bootstrap (``ci_low``, ``ci_high``, ``p_value``, ``p_holm``), conditional on the
+split's programs, and a program-level interval that also resamples programs
+(``program_ci_low``, ``program_ci_high``, ``program_p_value``, and ``program_p_holm``, a
+separate Holm family; counts ``programs`` and ``program_clusters``): a heldout program
+draw's cohorts on every patient world count as one program
+(:func:`oci.evaluation.cate_metrics._program_cluster_index`, keyed by
+``dgp_program_sha256``), while tabular specs and designed draws keep their clusters.
+
 Secondary breakdowns (``groups``) per source by tag, DL bucket, P bucket, and context
 size, and, where a source has more than one value, by generator (``gen:``), heldout_bench
 arm (``arm:``), and draw source (``draw:``: ``program`` or ``designed``), plus the designed
@@ -40,6 +49,7 @@ from typing import Any
 from oci.evaluation.cate_metrics import (
     DEFAULT_N_BOOT,
     PRIMARY_METRICS,
+    PROGRAM_KEY,
     aggregate_pooled_skill,
     holm_adjust,
     paired_difference,
@@ -184,30 +194,39 @@ def summarize_round(
             model_rows = [r for r in mine if r["method"] == model]
             if not model_rows:
                 continue
-            tests[f"E1:{model}"] = aggregate_pooled_skill(model_rows, n_boot=n_boot, null_value=0.0)
+            tests[f"E1:{model}"] = aggregate_pooled_skill(model_rows, n_boot=n_boot, null_value=0.0,
+                                                          program_key=PROGRAM_KEY)
             if comparator:
-                tests[f"E2:{model}"] = paired_pooled_skill_difference(mine, model, comparator, n_boot=n_boot)
+                tests[f"E2:{model}"] = paired_pooled_skill_difference(mine, model, comparator, n_boot=n_boot,
+                                                                      program_key=PROGRAM_KEY)
         for current, previous in models[source]["pairs"]:
-            tests[f"G1:{current}-{previous}"] = paired_pooled_skill_difference(mine, current, previous, n_boot=n_boot)
-            tests[f"G2:{current}-{previous}"] = paired_difference(mine, current, previous, "cate_rmse", n_boot=n_boot)
+            tests[f"G1:{current}-{previous}"] = paired_pooled_skill_difference(mine, current, previous, n_boot=n_boot,
+                                                                               program_key=PROGRAM_KEY)
+            tests[f"G2:{current}-{previous}"] = paired_difference(mine, current, previous, "cate_rmse", n_boot=n_boot,
+                                                                  program_key=PROGRAM_KEY)
         endpoints[source] = tests
     adjusted = holm_adjust({f"{s}|{k}": v.get("p_value") for s, tests in endpoints.items() for k, v in tests.items()})
+    # The program-level p-values form a separate family; which interval is primary is not decided here.
+    adjusted_program = holm_adjust({f"{s}|{k}": v.get("program_p_value")
+                                    for s, tests in endpoints.items() for k, v in tests.items()})
     for source, tests in endpoints.items():
         for key, value in tests.items():
             value["p_holm"] = adjusted[f"{source}|{key}"]
+            value["program_p_holm"] = adjusted_program[f"{source}|{key}"]
     groups: dict[str, Any] = {}
     for source in SOURCES:
         mine = [r for r in rows if r["source"] == source]
         if not mine:
             continue
-        groups[source] = summarize(mine, n_boot=n_boot)
+        groups[source] = summarize(mine, n_boot=n_boot, program_key=PROGRAM_KEY)
         for field, prefix, needs_two in SLICES:
             values = sorted({str(r.get(field)) for r in mine if r.get(field) is not None})
             if needs_two and len(values) < 2:
                 continue
             for value in values:
                 subset = [r for r in mine if str(r.get(field)) == value]
-                groups[f"{source}:{prefix}:{value}"] = summarize(subset, metrics=GROUP_METRICS, n_boot=n_boot)
+                groups[f"{source}:{prefix}:{value}"] = summarize(subset, metrics=GROUP_METRICS, n_boot=n_boot,
+                                                                 program_key=PROGRAM_KEY)
     for source in SOURCES:
         mine = [r for r in annotated if r["source"] == source and not is_primary(r)]
         cells = sorted({str(r.get("dgp_cell")) for r in mine
@@ -239,12 +258,23 @@ def _fmt(value: Any, digits: int = 4) -> str:
     return "—" if value is None else f"{float(value):.{digits}f}"
 
 
+PROGRAM_NOTE = ("Mean [95% CI] and its p-values resample clusters (the spec for tabular cohorts, the patient "
+                "world for heldout cohorts) and are conditional on this split's programs. The program-level "
+                "interval also resamples programs (a record program's cohorts on every world count as one "
+                "program; tabular specs and designed draws keep their clusters), with its own Holm family.")
+
+
 def _endpoint_table(tests: Mapping[str, Mapping[str, Any]]) -> str:
-    lines = ["| Endpoint | Cohorts | Clusters | Mean [95% CI] | p | p (Holm) |", "|---|---:|---:|---|---:|---:|"]
+    lines = ["| Endpoint | Cohorts | Clusters | Mean [95% CI] | p | p (Holm) | Program clusters | "
+             "Program-level 95% CI | p (program) | p (program, Holm) |",
+             "|---|---:|---:|---|---:|---:|---:|---|---:|---:|"]
     for key, value in tests.items():
         ci = f"{_fmt(value.get('mean'))} [{_fmt(value.get('ci_low'))}, {_fmt(value.get('ci_high'))}]"
+        program_ci = f"[{_fmt(value.get('program_ci_low'))}, {_fmt(value.get('program_ci_high'))}]"
         lines.append(f"| {key} | {value.get('cohorts', 0)} | {value.get('clusters', 0)} | {ci} | "
-                     f"{_fmt(value.get('p_value'))} | {_fmt(value.get('p_holm'))} |")
+                     f"{_fmt(value.get('p_value'))} | {_fmt(value.get('p_holm'))} | "
+                     f"{value.get('program_clusters', '—')} | {program_ci} | {_fmt(value.get('program_p_value'))} | "
+                     f"{_fmt(value.get('program_p_holm'))} |")
     return "\n".join(lines)
 
 
@@ -271,7 +301,7 @@ def markdown_round(summary: Mapping[str, Any], *, title: str) -> str:
         lines += ["Comparators: " + ", ".join(f"{s} `{c}`" for s, c in comps.items()) + ".", ""]
     for source, tests in (summary.get("endpoints") or {}).items():
         if tests:
-            lines += [f"## Endpoints: {source} cohorts", "", _endpoint_table(tests), ""]
+            lines += [f"## Endpoints: {source} cohorts", "", _endpoint_table(tests), "", PROGRAM_NOTE, ""]
     lines += _gap_table(summary.get("in_prior_gap") or {}, "##")
     for key, table in (summary.get("groups") or {}).items():
         metrics = PRIMARY_METRICS if ":" not in key else GROUP_METRICS

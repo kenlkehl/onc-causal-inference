@@ -127,6 +127,154 @@ def build_suite_baselines(names: list[str] | tuple[str, ...]) -> list:
     return chosen
 
 
+# ------------------------------------------------------------------------------
+# Explicit multimodal features: the reference adapters' requirements, shared encodings
+# ------------------------------------------------------------------------------
+#: ``precompute_cohort_raw_features`` flags whose outputs are independent additions.
+_ADDITIVE_NEEDS = (
+    "need_nadir_peak", "need_icd", "need_lex", "need_tfidf", "need_sent", "need_latest_sent",
+    "need_num", "need_note_stream", "need_presence",
+)
+#: Settings that change the text units (and so the sentence, number, and note-stream outputs).
+_TEXT_UNIT_NEEDS = ("balanced_sentences", "note_chunk_tokens", "max_sentences", "sent_max_length", "sent_batch_size")
+
+
+def explicit_feature_needs(cfg, *, need_note_stream: bool = False) -> dict:
+    """``precompute_cohort_raw_features`` arguments for one feature config with structured features.
+
+    Mirrors the reference adapters (``oci.evaluation.sealed_fm_methods.PatientEncodingCache``
+    and ``oci.longitudinal.multimodal_pfn.extract_explicit_features_and_stream``): presets with
+    ``always_include_note_meta`` need the note timeline (16 columns), plus the 10 cadence
+    columns when they also use presence features, read with ``note_timeline_day_from_index``.
+    """
+
+    meta = bool(cfg.always_include_note_meta)
+    return {
+        "need_nadir_peak": bool(cfg.include_nadir_peak),
+        "need_icd": cfg.icd_svd_dim > 0,
+        "need_lex": cfg.lex_svd_dim > 0,
+        "need_tfidf": cfg.lex_tfidf_dim > 0,
+        "need_sent": cfg.sent_km_k > 0,
+        "need_latest_sent": cfg.sent_km_k > 0 and bool(cfg.include_latest_sent_km),
+        "need_num": cfg.num_km_k > 0,
+        "need_note_stream": bool(need_note_stream),
+        "need_note_meta": meta,
+        "need_note_cadence": meta and bool(cfg.include_presence_features),
+        "need_presence": bool(cfg.include_presence_features),
+        "note_day_from_index": meta and bool(cfg.note_timeline_day_from_index),
+        "balanced_sentences": bool(cfg.use_balanced_sentences),
+        "max_sentences": int(cfg.max_sentences),
+        "sent_batch_size": int(cfg.sent_batch_size),
+        "sent_max_length": int(cfg.sent_max_length),
+        "note_chunk_tokens": int(cfg.note_chunk_tokens),
+    }
+
+
+def _reads_number_batch(needs: dict) -> bool:
+    # precompute_cohort_raw_features builds the number batch (which sets the cadence
+    # columns' numeric-mention counts) exactly when numbers or the note stream are needed.
+    return bool(needs["need_num"] or needs["need_note_stream"])
+
+
+def _text_unit(needs: dict) -> tuple | None:
+    """The text-unit settings a consumer's sentence/number/note-stream outputs depend on."""
+
+    if not (needs["need_sent"] or needs["need_num"] or needs["need_note_stream"]):
+        return None
+    lossless_or_numbers = needs["balanced_sentences"] or needs["note_chunk_tokens"] > 0 or _reads_number_batch(needs)
+    encoder = "notes_and_numbers" if lossless_or_numbers else "sentences"
+    return (encoder, *(needs[k] for k in _TEXT_UNIT_NEEDS))
+
+
+def _note_meta_variant(needs: dict) -> tuple | None:
+    if not needs["need_note_meta"]:
+        return None
+    return (bool(needs["need_note_cadence"]), bool(needs["note_day_from_index"]))
+
+
+def partition_feature_needs(consumers: dict) -> list[tuple[dict, list]]:
+    """Group feature consumers that can share one ``precompute_cohort_raw_features`` call.
+
+    ``consumers`` maps a key to :func:`explicit_feature_needs` output. Consumers share a
+    call when every output they read is the one their own reference call would produce:
+    the same text units for sentences, numbers, or note streams; the same note timeline
+    variant (cadence columns and day source); and, for cadence columns, the same presence
+    of the number batch that sets their numeric-mention counts. Additive outputs are
+    unioned. Returns ``[(merged_needs, [keys])]`` in first-appearance order.
+    """
+
+    groups: list[dict] = []
+    for key, needs in consumers.items():
+        unit = _text_unit(needs)
+        meta = _note_meta_variant(needs)
+        cadence_nb = _reads_number_batch(needs) if needs["need_note_cadence"] else None
+        for g in groups:
+            if unit is not None and g["unit"] is not None and unit != g["unit"]:
+                continue
+            if meta is not None and g["meta"] is not None and meta != g["meta"]:
+                continue
+            reads_nb = g["reads_nb"] or _reads_number_batch(needs)
+            wanted = [w for w in (g["cadence_nb"], cadence_nb) if w is not None]
+            if any(w != reads_nb for w in wanted):
+                continue
+            break
+        else:
+            g = {"unit": None, "meta": None, "reads_nb": False, "cadence_nb": None, "needs": None, "keys": []}
+            groups.append(g)
+        if g["needs"] is None:
+            g["needs"] = dict(needs)
+        else:
+            merged = g["needs"]
+            for k in _ADDITIVE_NEEDS:
+                merged[k] = bool(merged[k] or needs[k])
+            if unit is not None and g["unit"] is None:
+                merged.update({k: needs[k] for k in _TEXT_UNIT_NEEDS})
+            if meta is not None and g["meta"] is None:
+                merged.update(need_note_meta=True, need_note_cadence=needs["need_note_cadence"],
+                              note_day_from_index=needs["note_day_from_index"])
+        if g["unit"] is None and unit is None:
+            # No consumer reads text units yet: keep the call from encoding text at all.
+            g["needs"].update(balanced_sentences=False, note_chunk_tokens=0)
+        g["unit"] = g["unit"] if g["unit"] is not None else unit
+        g["meta"] = g["meta"] if g["meta"] is not None else meta
+        g["reads_nb"] = g["reads_nb"] or _reads_number_batch(needs)
+        g["cadence_nb"] = g["cadence_nb"] if g["cadence_nb"] is not None else cadence_nb
+        g["keys"].append(key)
+    return [(g["needs"], g["keys"]) for g in groups]
+
+
+def precompute_feature_groups(rows: list[dict], device, backbone, tokenizer, groups: list[tuple[dict, list]]) -> dict:
+    """``{consumer key: PrecomputedCohortFeatures}``, one encoding per group of :func:`partition_feature_needs`."""
+
+    out: dict = {}
+    for needs, keys in groups:
+        pre = precompute_cohort_raw_features(rows, device, backbone=backbone, tokenizer=tokenizer, **needs)
+        out.update({key: pre for key in keys})
+    return out
+
+
+def assemble_suite_features(pre, ctx_start: int, ctx_end: int, q_start: int, q_end: int, cfg):
+    """``assemble_explicit_features_from_precomputed`` (structured features included), refusing
+    an encoding that lacks the note timeline/cadence columns the config requires."""
+
+    if cfg.always_include_note_meta:
+        from oci.longitudinal.events import NOTE_CADENCE_SIZE
+        from oci.longitudinal.mmai_v23 import TIMELINE_META_DIM
+
+        width = TIMELINE_META_DIM + (NOTE_CADENCE_SIZE if cfg.include_presence_features else 0)
+        if pre.x_note_meta is None:
+            raise ValueError(
+                f"the feature config needs {width} note timeline/cadence columns, but the cohort "
+                "encoding has none (precompute with need_note_meta=True)"
+            )
+        if pre.x_note_meta.shape[1] != width:
+            raise ValueError(
+                f"the feature config needs {width} note timeline/cadence columns, but the cohort "
+                f"encoding has {pre.x_note_meta.shape[1]}"
+            )
+    return assemble_explicit_features_from_precomputed(pre, ctx_start, ctx_end, q_start, q_end, cfg)
+
+
 def _np(x) -> np.ndarray:
     if isinstance(x, torch.Tensor):
         return x.detach().float().cpu().numpy()
@@ -268,6 +416,44 @@ def _stage2_metrics(pred: np.ndarray, truth: np.ndarray) -> dict:
     }
 
 
+def average_fold_role_reports(fold_reports: list[list[dict]], n_folds: int) -> list[dict]:
+    """Per-feature role probabilities averaged over a model's ``n_folds`` outer folds.
+
+    ``fold_reports`` holds one ``column_role_report`` per fold of the model's own fold
+    list (one preprocessing mode), so ``n_folds`` is that list's length. A feature absent
+    from some folds counts as zero there; its label shows the folds it appeared in
+    (``feature (k/n_folds)``).
+    """
+
+    n_folds = int(n_folds)
+    if n_folds < 1 or len(fold_reports) != n_folds:
+        raise ValueError(f"expected one role report per fold ({n_folds}), got {len(fold_reports)}")
+    sums: dict[str, dict[str, float]] = {}
+    counts: dict[str, int] = {}
+    for rep in fold_reports:
+        seen: set[str] = set()
+        for row in rep:
+            fn = row["feature"]
+            if fn in seen:
+                raise ValueError(f"feature {fn!r} appears twice in one fold's role report")
+            seen.add(fn)
+            acc = sums.setdefault(fn, {})
+            for k, v in row.items():
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    acc[k] = acc.get(k, 0.0) + float(v)
+            counts[fn] = counts.get(fn, 0) + 1
+    avg_report = []
+    for fn, acc in sums.items():
+        avg = {k: float(v / n_folds) for k, v in acc.items()}
+        p_sig = float(avg.get("p_signal", 0.0))
+        avg["p_signal"] = p_sig
+        avg["p_any_confounder"] = float(avg.get("p_confounder", 0.0) + avg.get("p_dual_role", 0.0))
+        avg["p_any_modifier"] = float(avg.get("p_modifier", 0.0) + avg.get("p_dual_role", 0.0))
+        best_r = max(ROLE_NAMES[1:], key=lambda r: avg.get(f"p_{r}", 0.0)) if p_sig >= 0.5 else "noise"
+        avg_report.append({"feature": f"{fn} ({counts[fn]}/{n_folds})", "predicted_role": best_r, **avg})
+    return avg_report
+
+
 @torch.inference_mode()
 def _score_tabular_model(model, X_ctx_t, t_ctx_t, y_ctx_t, X_q_t, *, M_ctx_t=None, M_q_t=None):
     ol, pl, sc, _ = model(X_ctx_t, t_ctx_t, y_ctx_t, X_q_t, M_ctx=M_ctx_t, M_q=M_q_t)
@@ -355,11 +541,11 @@ def run_stage2_suite(
         for label, tab_model in tabular_models:
             pfn_cate = np.empty(len(pred_df), dtype=np.float64)
             pfn_prop = np.empty(len(pred_df), dtype=np.float64)
-            fold_role_acc: dict[str, dict[str, float]] = {}
-            fold_role_cnt: dict[str, int] = {}
+            model_folds = fold_data[_small_p_fixes(tab_model)]
+            fold_reports: list[list[dict]] = []
             t0 = time.perf_counter()
 
-            for val_m, tr_m, X_tr, M_tr, X_va, M_va, fnames in fold_data[_small_p_fixes(tab_model)]:
+            for val_m, tr_m, X_tr, M_tr, X_va, M_va, fnames in model_folds:
                 mem, scale = tab_model.condition(
                     torch.from_numpy(X_tr).to(device),
                     torch.from_numpy(t_all[tr_m]).to(device),
@@ -377,19 +563,7 @@ def run_stage2_suite(
                 pfn_cate[val_m] = (p1 - p0).numpy()
                 pfn_prop[val_m] = pl.float().sigmoid().cpu().numpy()
 
-                rep = tab_model.column_role_report(mem, fnames, calibrated=True)
-                for row in rep:
-                    fn = row["feature"]
-                    if fn not in fold_role_acc:
-                        fold_role_acc[fn] = {
-                            k: float(v) for k, v in row.items() if isinstance(v, (int, float))
-                        }
-                        fold_role_cnt[fn] = 1
-                    else:
-                        for k, v in row.items():
-                            if isinstance(v, (int, float)):
-                                fold_role_acc[fn][k] += float(v)
-                        fold_role_cnt[fn] += 1
+                fold_reports.append(tab_model.column_role_report(mem, fnames, calibrated=True))
 
             if str(device).startswith("cuda"):
                 torch.cuda.synchronize(device)
@@ -404,25 +578,7 @@ def run_stage2_suite(
                 f"PredSD={m['pred_sd']:.4f} PropRMSE={m['prop_rmse']:.4f} ({dt:.2f}s)"
             )
 
-            n_folds = float(len(fold_data))
-            avg_report = []
-            for fn, sums in fold_role_acc.items():
-                cnt = fold_role_cnt[fn]
-                avg = {k: float(v / n_folds) for k, v in sums.items()}
-                p_sig = float(avg.get("p_signal", 0.0))
-                avg["p_signal"] = p_sig
-                avg["p_any_confounder"] = float(
-                    avg.get("p_confounder", 0.0) + avg.get("p_dual_role", 0.0)
-                )
-                avg["p_any_modifier"] = float(
-                    avg.get("p_modifier", 0.0) + avg.get("p_dual_role", 0.0)
-                )
-                best_r = (
-                    max(ROLE_NAMES[1:], key=lambda r: avg.get(f"p_{r}", 0.0))
-                    if p_sig >= 0.5
-                    else "noise"
-                )
-                avg_report.append({"feature": f"{fn} ({cnt}/{int(n_folds)})", "predicted_role": best_r, **avg})
+            avg_report = average_fold_role_reports(fold_reports, len(model_folds))
             role_txt = format_role_summary(avg_report, top_k=8)
             seed_res["role_summaries"][label] = role_txt
             print(role_txt, flush=True)
@@ -481,6 +637,23 @@ def run_multimodal_cohort_suite(
     t0 = time.monotonic()
     use_bf16 = str(device).startswith("cuda") and torch.cuda.is_bf16_supported()
 
+    # Each preset and model reads the encoding its reference adapter would build; presets
+    # and models with incompatible text units or note timeline variants get separate ones.
+    feature_consumers = {("preset", p): explicit_feature_needs(EXPLICIT_FEATURE_PRESETS[p]) for p in all_presets}
+    for mm_i, (_, mm_m) in enumerate(multimodal_models):
+        feature_consumers[("model", mm_i)] = explicit_feature_needs(
+            mm_m.feature_cfg,
+            need_note_stream=getattr(getattr(mm_m, "temporal_encoder", None), "has_note_numeric", False),
+        )
+    feature_groups = partition_feature_needs(feature_consumers)
+    if len(feature_groups) > 1:
+        print(
+            f"  [{suite_name}] {len(feature_groups)} cohort encodings per cohort for incompatible presets/models: "
+            + "; ".join(", ".join(str(k[1]) if k[0] == "preset" else multimodal_models[k[1]][0] for k in keys)
+                        for _, keys in feature_groups),
+            flush=True,
+        )
+
     for idx, (tag, cname, cpath) in enumerate(cohort_items, 1):
         raw_rows = pq.read_table(cpath).to_pylist()
         n_total = len(raw_rows)
@@ -499,50 +672,7 @@ def run_multimodal_cohort_suite(
         cohort_id = f"cohort_{processed:04d}"
         processed += 1
 
-        need_num_any = any(EXPLICIT_FEATURE_PRESETS[p].num_km_k > 0 for p in all_presets) or any(
-            getattr(mm_m.feature_cfg, "num_km_k", 0) > 0 for _, mm_m in multimodal_models
-        )
-        need_tfidf_any = any(
-            getattr(EXPLICIT_FEATURE_PRESETS[p], "lex_tfidf_dim", 0) > 0 for p in all_presets
-        ) or any(
-            getattr(mm_m.feature_cfg, "lex_tfidf_dim", 0) > 0 for _, mm_m in multimodal_models
-        )
-        need_ns_any = any(
-            getattr(getattr(mm_m, "temporal_encoder", None), "has_note_numeric", False)
-            for _, mm_m in multimodal_models
-        )
-        need_bal_any = any(EXPLICIT_FEATURE_PRESETS[p].use_balanced_sentences for p in all_presets) or any(
-            getattr(mm_m.feature_cfg, "use_balanced_sentences", False)
-            for _, mm_m in multimodal_models
-        )
-        need_presence_any = any(
-            getattr(EXPLICIT_FEATURE_PRESETS[p], "include_presence_features", False) for p in all_presets
-        ) or any(
-            getattr(mm_m.feature_cfg, "include_presence_features", False)
-            for _, mm_m in multimodal_models
-        )
-        note_units = {EXPLICIT_FEATURE_PRESETS[p].note_chunk_tokens for p in all_presets} | {
-            getattr(mm_m.feature_cfg, "note_chunk_tokens", 0) for _, mm_m in multimodal_models
-        }
-        if len(note_units) > 1:
-            raise SystemExit(f"the presets and models use different note units (note_chunk_tokens {sorted(note_units)})")
-        pre = precompute_cohort_raw_features(
-            rows,
-            device,
-            backbone=backbone,
-            tokenizer=tokenizer,
-            need_nadir_peak=True,
-            need_presence=need_presence_any,
-            need_icd=True,
-            need_lex=True,
-            need_tfidf=need_tfidf_any,
-            need_sent=True,
-            need_latest_sent=True,
-            need_num=need_num_any,
-            need_note_stream=need_ns_any,
-            balanced_sentences=need_bal_any,
-            note_chunk_tokens=next(iter(note_units)),
-        )
+        pres = precompute_feature_groups(rows, device, backbone, tokenizer, feature_groups)
 
         grp_bucket = by_group.setdefault(
             tag, {n_ctx: {m: [] for m in method_names} for n_ctx in n_ctx_list}
@@ -555,9 +685,8 @@ def run_multimodal_cohort_suite(
 
             cached_explicit: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
             for preset in all_presets:
-                fcfg = EXPLICIT_FEATURE_PRESETS[preset]
-                Xc, Xq, _ = assemble_explicit_features_from_precomputed(
-                    pre, 0, eff_ctx, q_start, q_end, fcfg
+                Xc, Xq, _ = assemble_suite_features(
+                    pres[("preset", preset)], 0, eff_ctx, q_start, q_end, EXPLICIT_FEATURE_PRESETS[preset]
                 )
                 cached_explicit[preset] = (Xc, Xq)
 
@@ -603,9 +732,10 @@ def run_multimodal_cohort_suite(
                 overall[n_ctx][run5_label].append(rec5)
                 grp_bucket[n_ctx][run5_label].append(rec5)
 
-            for mm_label, mm_model in multimodal_models:
-                # Reuse precomputed explicit multimodal features & note stream matching the model's config!
-                mm_Xc, mm_Xq, _ = assemble_explicit_features_from_precomputed(
+            for mm_i, (mm_label, mm_model) in enumerate(multimodal_models):
+                # The precomputed encoding of the model's own feature config (and note stream).
+                pre = pres[("model", mm_i)]
+                mm_Xc, mm_Xq, _ = assemble_suite_features(
                     pre, 0, eff_ctx, q_start, q_end, mm_model.feature_cfg
                 )
                 mm_ns = None

@@ -44,13 +44,28 @@ DEFAULT_SPEC_PATH = Path(__file__).resolve().parents[2] / "benchmarks" / "baseli
 # ---------------------------------------------------------------------------
 # Context-only preprocessing
 # ---------------------------------------------------------------------------
+#: Version of :class:`ContextPreprocessor`'s output, recorded in every baseline suite's identity.
+#: ``context_preprocessor_v2``: missingness indicators for every column whose missingness varies over
+#: the context rows (whatever its observed values), in the original column order, and one all-zero
+#: column (intercept-only learners) when no value or indicator column remains. The first version
+#: added indicators only for value columns that vary and returned zero columns in that case.
+PREPROCESSING_VERSION = "context_preprocessor_v2"
+
+
 @dataclass
 class ContextPreprocessor:
     """Mean-impute, add missingness indicators, and standardize using context rows only.
 
-    Columns with no observed context value or no variation are dropped; a
-    missingness indicator is added for every kept column with any missing
-    context value. Standardized values are clipped to ``[-clip, clip]``.
+    Value columns are kept when at least two context values are observed and they
+    vary; kept values are standardized with the context mean and standard
+    deviation and clipped to ``[-clip, clip]``. Missingness indicators are chosen
+    separately: one for every input column whose missingness varies over the
+    context rows, whether or not its observed values vary (a column observed with a
+    single value still carries its missingness pattern). ``indicator_cols_`` holds
+    their indices in the original feature space, and each indicator is
+    standardized with its context rate. When neither a value column nor an
+    indicator remains, :meth:`transform` returns one all-zero column
+    (``intercept_only_``), so every learner fits an intercept-only model.
     """
 
     clip: float = 10.0
@@ -60,11 +75,15 @@ class ContextPreprocessor:
     indicator_cols_: np.ndarray | None = field(default=None, init=False)
     indicator_mean_: np.ndarray | None = field(default=None, init=False)
     indicator_sd_: np.ndarray | None = field(default=None, init=False)
+    n_features_in_: int | None = field(default=None, init=False)
+    intercept_only_: bool = field(default=False, init=False)
 
     def fit(self, X: np.ndarray) -> "ContextPreprocessor":
         X = np.asarray(X, dtype=np.float64)
         if X.ndim != 2:
             raise ValueError("feature matrix must be two-dimensional")
+        if X.shape[0] == 0:
+            raise ValueError("cannot fit the preprocessor on zero context rows")
         observed = np.isfinite(X)
         counts = observed.sum(axis=0)
         filled = np.where(observed, X, 0.0)
@@ -75,23 +94,30 @@ class ContextPreprocessor:
         self.keep_ = np.flatnonzero(keep)
         self.mean_ = mean[keep]
         self.sd_ = np.sqrt(var[keep])
-        missing_any = (~observed[:, keep]).any(axis=0)
-        indicators = (~observed[:, keep][:, missing_any]).astype(np.float64)
-        ind_sd = indicators.std(axis=0)
+        rate = (~observed).mean(axis=0)
+        ind_sd = np.sqrt(rate * (1.0 - rate))
         usable = ind_sd > 1e-12
-        self.indicator_cols_ = np.flatnonzero(missing_any)[usable]
-        self.indicator_mean_ = indicators.mean(axis=0)[usable]
+        self.indicator_cols_ = np.flatnonzero(usable)
+        self.indicator_mean_ = rate[usable]
         self.indicator_sd_ = ind_sd[usable]
+        self.n_features_in_ = int(X.shape[1])
+        self.intercept_only_ = not (self.keep_.size or self.indicator_cols_.size)
         return self
 
     def transform(self, X: np.ndarray) -> np.ndarray:
         if self.keep_ is None:
             raise RuntimeError("ContextPreprocessor must be fitted first")
-        X = np.asarray(X, dtype=np.float64)[:, self.keep_]
-        observed = np.isfinite(X)
-        values = np.where(observed, (X - self.mean_) / self.sd_, 0.0)
+        X = np.asarray(X, dtype=np.float64)
+        if X.ndim != 2 or X.shape[1] != self.n_features_in_:
+            raise ValueError(f"expected a two-dimensional matrix with {self.n_features_in_} columns, "
+                             f"got shape {X.shape}")
+        if self.intercept_only_:
+            return np.zeros((X.shape[0], 1))
+        kept = X[:, self.keep_]
+        observed = np.isfinite(kept)
+        values = np.where(observed, (np.where(observed, kept, 0.0) - self.mean_) / self.sd_, 0.0)
         values = np.clip(values, -self.clip, self.clip)
-        missing = (~observed[:, self.indicator_cols_]).astype(np.float64)
+        missing = (~np.isfinite(X[:, self.indicator_cols_])).astype(np.float64)
         indicators = (missing - self.indicator_mean_) / self.indicator_sd_
         return np.hstack([values, indicators]) if indicators.size else values
 
@@ -515,6 +541,83 @@ def build_baselines(spec: Mapping[str, Any]) -> list[CateBaseline]:
                 resolve_params(entry[key], 100)  # reject malformed row-scaled settings now
         baselines.append(_BASELINE_TYPES[kind](**entry))
     return baselines
+
+
+#: Share of the fit rows each causal-forest tree subsamples (EconML ``CausalForestDML``'s
+#: ``max_samples`` default, which ``CausalForestHead`` keeps); an honest tree splits on half
+#: of its subsample and estimates leaf effects on the other half.
+FOREST_MAX_SAMPLES = 0.45
+
+
+def _hgb_split_rows(params: Mapping[str, Any], rows: int, *, classifier: bool) -> tuple[int, int]:
+    """``(training rows, min_samples_leaf)`` of a gradient-boosting fit on ``rows`` rows.
+
+    Early stopping (``early_stopping`` true, or ``"auto"`` above 10,000 rows) holds out
+    ``ceil(validation_fraction * rows)`` rows; a classifier whose holdout would have fewer
+    than two rows fits without it (``_fit_probability``)."""
+
+    resolved = resolve_params(params, rows)
+    leaf = int(resolved.get("min_samples_leaf", 20))
+    stopping = resolved.get("early_stopping", "auto")
+    if stopping == "auto":
+        stopping = rows > 10_000
+    holdout = int(np.ceil(float(resolved.get("validation_fraction") or 0.1) * rows)) if stopping else 0
+    if classifier and holdout < 2:
+        holdout = 0
+    return rows - holdout, leaf
+
+
+def split_feasibility(spec: Mapping[str, Any], sizes: Sequence[int]) -> list[dict[str, Any]]:
+    """Whether each tree-based stage of each baseline can make a single split, per context size.
+
+    A split needs ``2 * min_samples_leaf`` rows (row-scaled settings resolved as in
+    fitting): for the causal forest, rows of the split half of each honest tree's
+    subsample (``floor(FOREST_MAX_SAMPLES * n) // 2``, the whole subsample for a
+    non-honest forest); for gradient-boosting stages, the training rows left after the
+    early-stopping holdout. Stage rows assume balanced arms: per-arm outcome models fit
+    ``n // 2`` rows, cross-fitted nuisances ``n - ceil(n / folds)`` rows. Elastic-net
+    stages have no leaf size and are not listed. Depends on the settings and sizes only,
+    never on data. Returns one record per (baseline, stage, size): ``baseline``,
+    ``stage``, ``n_ctx``, ``rows``, ``min_samples_leaf``, ``required``, ``feasible``.
+    """
+
+    learners = spec.get("learners", {})
+
+    def block(entry: Mapping[str, Any], key: str) -> Mapping[str, Any]:
+        value = entry.get(key, {})
+        return dict(learners[value]) if isinstance(value, str) else dict(value or {})
+
+    out: list[dict[str, Any]] = []
+    for entry in spec.get("baselines", []):
+        kind, name = entry.get("type"), str(entry.get("name", entry.get("type")))
+        folds = int(entry.get("folds", 5))
+        for n in sorted({int(s) for s in sizes}):
+            stages: list[tuple[str, int, int]] = []
+            if kind == "causal_forest":
+                params = resolve_params(block(entry, "forest_params"), n)
+                subsample = int(np.floor(FOREST_MAX_SAMPLES * n))
+                rows = subsample // 2 if params.get("honest", True) else subsample
+                stages.append(("forest", rows, int(params.get("min_samples_leaf", 5))))
+            if kind in ("t_learner", "r_learner", "dr_learner", "aipw_constant") and entry.get("nuisance") == "hgb":
+                nuisance = block(entry, "nuisance_params")
+                fold_rows = n - int(np.ceil(n / folds))
+                arm_rows = {"t_learner": n // 2, "dr_learner": fold_rows // 2, "aipw_constant": fold_rows // 2,
+                            "r_learner": fold_rows}[kind]
+                label = "nuisance" if kind == "r_learner" else "outcome_per_arm"
+                stages.append((label, *_hgb_split_rows(nuisance, arm_rows, classifier=True)))
+            if kind in ("r_learner", "dr_learner") and entry.get("final") == "hgb":
+                stages.append(("final", *_hgb_split_rows(block(entry, "final_params"), n, classifier=False)))
+            for stage, rows, leaf in stages:
+                out.append({"baseline": name, "stage": stage, "n_ctx": n, "rows": int(rows),
+                            "min_samples_leaf": int(leaf), "required": 2 * int(leaf),
+                            "feasible": int(rows) >= 2 * int(leaf)})
+    return out
+
+
+def infeasible_splits(spec: Mapping[str, Any], sizes: Sequence[int]) -> list[str]:
+    """``baseline:stage:nN`` labels of the stages :func:`split_feasibility` finds unable to split."""
+
+    return [f"{c['baseline']}:{c['stage']}:n{c['n_ctx']}" for c in split_feasibility(spec, sizes) if not c["feasible"]]
 
 
 def predict_cohort(

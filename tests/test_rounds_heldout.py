@@ -32,6 +32,7 @@ from tests.test_heldout_bench_program_draws import (  # noqa: F401 (module fixtu
     small_registry,
 )
 from tests.test_rounds import (
+    tabular_spec,
     tiny_tabular_run,
     write_library,
     write_program,
@@ -139,6 +140,7 @@ def test_round_val_scores_program_draws_on_a_heldout_arm(arms, tmp_path, capsys)
     assert set(generated["heldout_manifest_sha256"]) == {"pilot"}
     val_specs = state.spec_records(env, 1, "val")
     assert len(val_specs) == 1
+    assert heldout.require_complete(env, 1, "val")["counts"]["record_specs_covered"] == 1
 
     model = {"name": "sparse_tabular_causal_pfn_r01", "kind": "python", "source": "heldout", "role": "model",
              "fm": "sparse_tabular_causal_pfn", "round": 1, "checkpoint_sha256": hashlib.sha256(b"m").hexdigest(),
@@ -161,3 +163,45 @@ def test_round_val_scores_program_draws_on_a_heldout_arm(arms, tmp_path, capsys)
     summary = results["summary"]
     assert f"heldout:tag:{tag}" in summary["groups"]
     assert "E2:sparse_tabular_causal_pfn_r01" in summary["endpoints"]["heldout"]
+
+
+def test_reserve_record_program_needs_its_own_draws_beside_the_standard_arms(arms, tmp_path, capsys):
+    """A mixed reserve: the designed draws of its standard arm never stand in for an assigned record program."""
+
+    repo = tmp_path / "repo"
+    sealed_root = tmp_path / "sealed"
+    sealed_root.mkdir()
+    (sealed_root / "SEALED").write_text("sealed\n")
+    program = write_program(repo, reserve_targets={"tabular": 1, "tabular_small_p_min": 1, "record": 1})
+    program["novelty"]["dl_quantile"] = 5
+    program["novelty"]["dl_buckets"] = [5, 50, 95]
+    program["corpus_pools"]["reserve"] = {"arm": "pilot", "standard_arms": ["pilot"]}
+    (repo / "benchmarks" / "prior_rounds" / "program.json").write_text(json.dumps(program))
+    write_library(repo)
+    write_raw_x_settings(repo)
+    env = RoundsEnv(repo_root=repo, sealed_root=sealed_root, heldout_input_root=arms / "inputs",
+                    git=lambda: {"commit": "c0ffee", "dirty": False}, tracked=lambda path: True,
+                    heldout_bench=in_process_bench)
+    from oci.rounds import cli
+
+    log = sealed.SealedLog(sealed=True)
+    cli.library_freeze(env, 1, log)
+    for name, spec, kind in (("core", {k: v for k, v in SPEC_CORE.items() if k != "meta"}, "record"),
+                             ("tab", tabular_spec(2, treat_rate=0.43), "tabular")):
+        path = tmp_path / "author" / f"{name}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(spec))
+        assert heldout.submit(env, None, kind=kind, tag="interaction", file=path)["accepted"]
+    heldout.close(env, None, log)
+
+    assert heldout.generate(env, None, "reserve", log, parts=("tabular",))["complete"] is False
+    report = heldout.split_completeness(env, None, "reserve")
+    assert report["expected_parts"] == ["tabular", "heldout"]
+    assert report["counts"]["standard_cohorts_pilot"] > 0 and report["counts"]["tabular_draws"] == 1
+    assert report["problems"] == ["the heldout part is not generated (1 record specs)"]
+
+    assert heldout.generate(env, None, "reserve", log, parts=("heldout",))["complete"] is True
+    counts = heldout.require_complete(env, None, "reserve")["counts"]
+    assert counts["record_specs_covered"] + counts["record_specs_degenerate"] == 1
+    assert counts["record_specs_incompatible"] == counts["record_specs_missing"] == 0
+    assert counts["record_specs_covered"] == 0 or counts["program_cohorts"] > 0

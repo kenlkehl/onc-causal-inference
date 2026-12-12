@@ -31,7 +31,10 @@ for a v1 grid, ``baseline_hparams_selected_<suite>.json`` for v2) with ``"status
 archived: its methods file is gone, so ``run`` refuses it.
 ``--reuse-from`` copies the predictions of an earlier tuning run for every
 candidate whose resolved settings, featurizer entry, and cohort feature
-matrices are identical; ``--refit`` names baselines fitted afresh regardless.
+matrices are identical, when the earlier run used the same baseline preprocessing
+(``preprocessing`` in its report: ``cate_baselines.PREPROCESSING_VERSION``; reports
+without it used ``context_preprocessor_v1``); ``--refit`` names baselines fitted
+afresh regardless.
 ``holdout`` summarizes a sealed validation
 ``results.json`` (primary cells, true ITE) on the cohorts inside and outside the
 tuning subset.
@@ -357,7 +360,13 @@ def _summary(records: list[dict[str, Any]], n_boot: int) -> dict[str, Any]:
 def _reuse_index(reuse_dir: Path) -> dict[str, Any]:
     """An earlier tuning run's featurizer, feature directory, and ``resolved entry -> prediction dir``."""
 
+    from oci.evaluation.cate_baselines import PREPROCESSING_VERSION
+
     report = json.loads((reuse_dir / "report.json").read_text(encoding="utf-8"))
+    donor = report.get("preprocessing", "context_preprocessor_v1")
+    if donor != PREPROCESSING_VERSION:
+        raise SystemExit(f"{reuse_dir} was fitted with baseline preprocessing {donor}, not {PREPROCESSING_VERSION}; "
+                         "its predictions cannot be reused")
     grid_path = Path(report["grid"])
     grid_path = grid_path if grid_path.is_absolute() else REPO_ROOT / grid_path
     grid, sha = load_grid(grid_path)
@@ -378,6 +387,8 @@ def _reuse_index(reuse_dir: Path) -> dict[str, Any]:
 
 def cmd_run(args: argparse.Namespace) -> int:
     import shutil
+
+    from oci.evaluation import cate_baselines
 
     grid, grid_sha = load_grid(args.grid)
     candidates = expand_candidates(grid)
@@ -487,6 +498,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     scored = [s for s in subset if keep_cells is None or cells[s.cohort_id] in keep_cells]
     report: dict[str, Any] = {
         "schema_version": "oci_baseline_tuning_report_v2",
+        "preprocessing": cate_baselines.PREPROCESSING_VERSION,
         "grid_sha256": grid_sha,
         "grid": str(Path(args.grid).resolve().relative_to(REPO_ROOT)) if Path(args.grid).resolve().is_relative_to(REPO_ROOT) else str(args.grid),
         "manifest_sha256": reader.manifest_sha256(),

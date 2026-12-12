@@ -510,3 +510,38 @@ def test_generators_filter_and_plugins(arms, tmp_path, capsys):
     assert lines[-1]["corpora"] == 1 and lines[-1]["plugin_ops"] == 1
     assert lines[-1]["draws_added"] + lines[-1]["draws_degenerate"] == 2 and lines[-1]["draws_added"] >= 1
     assert "plugin.cubes.cube" not in causal_programs.OPS  # unloaded afterwards
+
+
+def test_add_draws_coverage_record_accounts_for_every_program(arms, tmp_path, capsys):
+    """``--coverage`` records each program's compatible corpora and draws, so a program with no
+    compatible corpus (an hnscc column on the cll pilot) cannot disappear silently."""
+
+    spec_hnscc = _program(["age", "hnscc.p16"], col("age"), col("hnscc.p16"), col("hnscc.p16"), tag="hnscc_p16")
+    specs = _write_specs(tmp_path / "specs", {"core": SPEC_CORE, "pro": SPEC_PRO, "hnscc": spec_hnscc})
+    coverage = tmp_path / "coverage" / "val.json"
+    code, lines, out = _add(capsys, arms, specs, "--coverage", str(coverage))
+    assert code == 0
+    summary = lines[-1]
+    record = json.loads(coverage.read_text())
+    assert record["schema"] == "oci_program_draw_coverage_v1" and record["prefix"] == "r01v_"
+    shas = {name: causal_programs.program_sha256(spec)
+            for name, spec in (("core", SPEC_CORE), ("pro", SPEC_PRO), ("hnscc", spec_hnscc))}
+    programs = record["programs"]
+    assert set(programs) == set(shas.values())
+    assert programs[shas["hnscc"]] == {"compatible_corpora": 0, "draws_added": 0, "draws_present": 0,
+                                       "draws_degenerate": 0, "cohorts_added": 0}
+    assert programs[shas["core"]]["compatible_corpora"] == 3 and programs[shas["pro"]]["compatible_corpora"] == 2
+    assert summary["programs_unused"] == 1
+    assert summary["programs_degenerate"] == sum(
+        1 for p in programs.values() if p["compatible_corpora"] and not p["draws_added"] and not p["draws_present"])
+    for key in ("draws_added", "draws_present", "draws_degenerate", "cohorts_added"):
+        assert sum(p[key] for p in programs.values()) == summary[key]
+    for p in programs.values():
+        assert p["draws_added"] + p["draws_present"] + p["draws_degenerate"] == 2 * p["compatible_corpora"]
+    assert shas["core"] not in out  # program hashes stay in the coverage file
+    # A second run finds every usable draw present; the record says so.
+    code, lines, _ = _add(capsys, arms, specs, "--coverage", str(coverage))
+    again = json.loads(coverage.read_text())["programs"]
+    assert code == 0 and lines[-1]["draws_added"] == 0
+    for sha, p in programs.items():
+        assert again[sha]["draws_present"] == p["draws_added"] + p["draws_present"]

@@ -237,7 +237,8 @@ def cmd_add_draws(args) -> int:
     generators = tuple(g.strip() for g in args.generators.split(",") if g.strip())
     summary, per_corpus = add_program_draws(
         args.arm, specs_dir=args.specs, prefix=args.prefix, draws_per_spec=args.draws_per_spec,
-        generators=generators, input_root=args.input_root, oracle_root=_sealed_root(args), plugins=args.plugins)
+        generators=generators, input_root=args.input_root, oracle_root=_sealed_root(args), plugins=args.plugins,
+        coverage=args.coverage)
     for counts in per_corpus:
         _print(counts)
     _print(summary)
@@ -316,6 +317,9 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("--oracle-root", "--sealed-root", dest="sealed_root", default=None,
                      help=f"sealed root for test arms (default ${ORACLE_ENV})")
     add.add_argument("--plugins", default=None, help="directory of causal_programs operator plugins")
+    add.add_argument("--coverage", default=None,
+                     help="write the per-program coverage record (compatible corpora, draws, cohorts) to this "
+                          "file; for a test arm keep it under the sealed root (it names program hashes)")
     return parser
 
 

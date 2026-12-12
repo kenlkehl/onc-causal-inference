@@ -13,12 +13,22 @@ protocol in words; Part B holds one fenced ``json`` block (schema
     file_sha256       {path: file}: program.json, the library, the methods file, every
                       baseline-settings file, and heldout_bench/FREEZE.json when it exists
     reserve           null, or {spec_set_sha256, spec_counts, checkpoint_sha256,
-                      manifest_sha256} of the reserve as generated at writing time
+                      manifest_sha256, context_sizes} of the reserve as generated at writing time
+    completeness      {test, reserve}: the counts of :func:`oci.rounds.heldout.split_completeness`
+                      (the reserve's null when it is not generated)
+    baseline_settings {context_sizes: {source: sizes}, files: {path: {status, infeasible_splits}}}:
+                      each referenced baseline-settings file's tuning status and the
+                      ``baseline:stage:nN`` cells whose tree stages cannot split at the sizes scored
+                      (:func:`oci.evaluation.cate_baselines.split_feasibility`)
 
+``prereg`` refuses an incomplete test split, or a generated but incomplete reserve.
 :func:`verify_round_preregistration` is the sealed evaluator's protocol check for the
-round kinds: it refuses unless every hash matches the run (a sealed run also needs
-``heldout_bench/FREEZE.json``, and every scored heldout_bench arm's manifest must carry
-it). The baseline-settings files are hashed but their tuning status is not required.
+round kinds: it refuses unless every hash matches the run and the split's completeness
+counts match Part B (a sealed run also needs ``heldout_bench/FREEZE.json``, and every
+scored heldout_bench arm's manifest must carry it). The baseline-settings files are hashed
+but their tuning status is not required: ``prereg`` and ``seal-run`` print a note when a
+settings file is not ``validation_tuned`` or has stages that cannot split, and Part A
+states it.
 """
 
 from __future__ import annotations
@@ -77,7 +87,65 @@ def _split_block(env: RoundsEnv, round_number: int, split: str, methods_spec: Ma
         "spec_counts": counts,
         "checkpoint_sha256": _scored_checkpoints(methods_spec, list(parts)),
         "manifest_sha256": CompositeReader(parts).manifest_sha256(),
+        "context_sizes": {source: sorted({int(spec.n_ctx) for spec in reader.cohorts()})
+                          for source, reader in parts.items()},
     }
+
+
+def baseline_settings_report(env: RoundsEnv, methods_spec: Mapping[str, Any],
+                             context_sizes: Mapping[str, Sequence[int]]) -> dict[str, Any]:
+    """Each baseline-settings file's tuning status and the tree stages that cannot split at the
+    context sizes of the sources whose baseline suites use it (``baseline:stage:nN``)."""
+
+    from oci.evaluation.cate_baselines import infeasible_splits, load_baseline_spec
+
+    root = env.repo_root
+    files: dict[str, dict[str, Any]] = {}
+    for entry in methods_spec.get("methods", []):
+        if entry.get("kind") != "baselines" or not entry.get("spec"):
+            continue
+        sizes = context_sizes.get(str(entry.get("source", "heldout")))
+        if not sizes:
+            continue
+        path = Path(entry["spec"]) if Path(entry["spec"]).is_absolute() else root / entry["spec"]
+        spec, _ = load_baseline_spec(path)
+        rel = repo_relative(path, root)
+        record = files.setdefault(rel, {"status": str(spec.get("status", "unspecified")), "infeasible_splits": []})
+        record["infeasible_splits"] = sorted(set(record["infeasible_splits"]) | set(infeasible_splits(spec, sizes)))
+    sizes_out = {str(k): sorted({int(n) for n in v}) for k, v in context_sizes.items() if v}
+    return {"context_sizes": dict(sorted(sizes_out.items())), "files": dict(sorted(files.items()))}
+
+
+def unresolved_baseline_settings(report: Mapping[str, Any] | None) -> list[str]:
+    """One line per baseline-settings file that is not ``validation_tuned`` or has stages that cannot split."""
+
+    lines = []
+    for rel, record in ((report or {}).get("files") or {}).items():
+        issues = []
+        if record.get("status") != "validation_tuned":
+            issues.append(f"status {record.get('status')}")
+        cells = list(record.get("infeasible_splits") or [])
+        if cells:
+            issues.append(f"{len(cells)} stage/context-size cells cannot split ({', '.join(cells)})")
+        if issues:
+            lines.append(f"{rel}: " + "; ".join(issues))
+    return lines
+
+
+def baseline_settings_note(env: RoundsEnv, round_number: int) -> str | None:
+    """The console note of unresolved baseline settings, from round N's committed Part B."""
+
+    path = env.preregistration_path(round_number)
+    if not path.is_file():
+        return None
+    try:
+        block = read_part_b(path)
+    except RoundsError:
+        return None
+    lines = unresolved_baseline_settings(block.get("baseline_settings"))
+    if not lines:
+        return None
+    return "note: baseline settings not resolved on the validation tier:\n  " + "\n  ".join(lines)
 
 
 def _file_hashes(env: RoundsEnv, round_number: int, methods_spec: Mapping[str, Any]) -> dict[str, str]:
@@ -118,11 +186,17 @@ def part_b(env: RoundsEnv, round_number: int) -> dict[str, Any]:
     generated = {e.get("split") for e in state.events(env, "heldout_generated", round_number)}
     if "test" not in generated:
         raise RoundsError("generate the test split first")
+    test_complete = heldout.require_complete(env, round_number, "test")
     val_digest, val_counts = spec_set(env, round_number, "val")
     test = _split_block(env, round_number, "test", methods_spec)
-    reserve = None
+    reserve = reserve_complete = None
     if state.events(env, "reserve_generated", None):
+        reserve_complete = heldout.require_complete(env, None, RESERVE)
         reserve = _split_block(env, round_number, RESERVE, methods_spec)
+    sizes: dict[str, set[int]] = {}
+    for block in (test, reserve or {}):
+        for source, values in (block.get("context_sizes") or {}).items():
+            sizes.setdefault(source, set()).update(values)
     return {
         "schema_version": PART_B_SCHEMA,
         "round": int(round_number),
@@ -137,6 +211,9 @@ def part_b(env: RoundsEnv, round_number: int) -> dict[str, Any]:
         "manifest_sha256": test["manifest_sha256"],
         "file_sha256": _file_hashes(env, round_number, methods_spec),
         "reserve": reserve,
+        "completeness": {"test": test_complete["counts"],
+                         "reserve": None if reserve_complete is None else reserve_complete["counts"]},
+        "baseline_settings": baseline_settings_report(env, methods_spec, sizes),
     }
 
 
@@ -179,7 +256,16 @@ def _part_a(round_number: int, program: Mapping[str, Any], methods_spec: Mapping
         f"{block['spec_counts']['test_record']} record specs; the reserve is "
         + ("pinned below." if block.get("reserve") else "not generated, so this round scores no reserve run."),
         "",
+        ("Each sealed run refuses a split whose generated cohorts do not account for every assigned spec "
+         "(Part B `completeness`). Specs whose every context is unusable under the pre-specified rule are "
+         "counted as degenerate and not scored. Every endpoint also reports a program-level interval that "
+         "resamples programs; the Holm-adjusted endpoints above use the cluster-bootstrap interval."),
+        "",
     ]
+    unresolved = unresolved_baseline_settings(block.get("baseline_settings"))
+    if unresolved:
+        lines += ["Baseline settings not resolved on the validation tier at writing time:", ""]
+        lines += [f"- {line}" for line in unresolved] + [""]
     return lines
 
 
@@ -204,6 +290,10 @@ def write_prereg(env: RoundsEnv, round_number: int, log: sealed.SealedLog | None
                     freeze_recorded=sealed.FREEZE_FILE in block["file_sha256"])
     log.emit("preregistration written", path=repo_relative(path, env.repo_root), part_b_sha256=part_b_sha,
              reserve=block["reserve"] is not None)
+    unresolved = unresolved_baseline_settings(block.get("baseline_settings"))
+    if unresolved:
+        print("note: baseline settings not resolved on the validation tier:\n  " + "\n  ".join(unresolved),
+              flush=True)
     if sealed.FREEZE_FILE not in block["file_sha256"]:
         print(f"note: {sealed.FREEZE_FILE} is missing; sealed runs refuse until `python -m heldout_bench.cli "
               "freeze` is run and committed, and the pre-registration is written again.", flush=True)
@@ -291,6 +381,12 @@ def verify_round_preregistration(
             _refuse("the val specs differ from Part B")
     if spec_set(env, scope, split)[0] != pinned["spec_set_sha256"]:
         _refuse(f"the {split} specs differ from Part B")
+    pinned_complete = (block.get("completeness") or {}).get("reserve" if split == RESERVE else "test")
+    if pinned_complete is None:
+        _refuse(f"Part B records no completeness counts for the {split} split; write the pre-registration again")
+    current_complete = heldout.split_completeness(env, scope, split)
+    if not current_complete["complete"] or current_complete["counts"] != dict(pinned_complete):
+        _refuse(f"the {split} split's completeness differs from Part B")
 
     from oci.rounds.evaluation import CompositeReader, make_kind
 
@@ -323,9 +419,12 @@ def verify_round_preregistration(
 __all__ = [
     "PART_B_SCHEMA",
     "PART_B_SECTIONS",
+    "baseline_settings_note",
+    "baseline_settings_report",
     "part_b",
     "read_part_b",
     "spec_set",
+    "unresolved_baseline_settings",
     "verify_round_preregistration",
     "write_prereg",
 ]

@@ -92,12 +92,43 @@ off a grid but within its range is scored at the nearest grid value, so unusual 
 alone do not make a program novel. A record program's level read costs the column's documented
 level count. Duplicates of named, burned, round, or reserve programs are rejected. An accepted program is moved into the sealed root at once; after
 the round closes, a keyed hash splits the accepted programs into val (40%) and test (60%).
+Before novelty is scored, `submit` refuses without counting the submission a program whose cell
+is not `primary` (treatment, outcome, and effect read observed columns only), and a record
+program that no record type of an arm it is drawn on supports: on the val and test arms of
+`corpus_pools` (the reserve arm for the reserve), at least one generator, with one of the arm's
+contexts for the generators that have context columns, must document every column of `requires`
+together. Tabular oracle metadata records the cell, and every scored record carries it as
+`dgp_cell`.
+
+**Completeness.** `evaluate`, `prereg`, and `seal-run` refuse a split whose generated cohorts do
+not account for every spec assigned to it, before any prediction or scored ledger event
+(`oci.rounds.heldout.split_completeness`). The expected parts follow from the assigned specs
+(tabular specs need the tabular part, record specs the heldout part) and, for the reserve, its
+standard arms, whose designed draws never stand in for a record program. The tabular manifest
+must match the hash its generation recorded and hold `draws_per_spec` draws of every assigned
+spec. Contexts skipped under the scoring rule (see Limits) are counted, and a spec with no usable
+context in any draw is counted as degenerate without blocking. Each record program is
+`covered` (program draws under the split's prefix), `degenerate` (compatible corpora but no
+usable draw), `incompatible` (no compatible corpus), or `missing`; the last two block.
+`add-draws` writes a per-program coverage record under the sealed root for this check. While a
+record program has no compatible corpus, `generate --part heldout` can run again (after the
+missing corpora are rendered) until the split is scored or pinned by a pre-registration. Every
+`generate` ends with a `completeness` line of counts and prints each problem; the diagnostics
+with spec hashes stay under the sealed root. Part B records the test split's and the
+generated reserve's completeness counts, and a sealed run refuses when they no longer match.
 
 **Endpoints.** Per round on its test split (Holm-adjusted): each round-N model's pooled
 heterogeneity skill against zero and against the comparator causal forest (`causal_forest_raw_x`
 on tabular cohorts, `causal_forest_explicit` on rendered records), and the paired difference
 between the round-N and round-(N−1) model of each family (skill and CATE RMSE), which measures
-what round N's prior added on mechanisms new to both. Results are also broken down by tag, DL
+what round N's prior added on mechanisms new to both. Every endpoint and slice also reports a
+separately named program-level interval (`program_ci_low`, `program_ci_high`, `program_p_value`,
+with `programs` and `program_clusters`; Holm-adjusted as their own family for the endpoints): a
+nested bootstrap that resamples record programs, then patient worlds within each program, so
+that a record program's draws on several worlds count once. Tabular cohorts already cluster by
+spec and designed draws keep their world clusters, so without record-program draws it equals the
+cluster-bootstrap interval. The Holm-adjusted endpoints above use the cluster-bootstrap
+interval. Results are also broken down by tag, DL
 bucket, feature-count bucket, and context size, and in the user and unsealed reports by
 generator, heldout_bench arm, draw source (program or designed), the designed draws' mechanism
 families, secondary cells, and SES-barrier equity strata (secondary cells and equity strata are
@@ -214,7 +245,13 @@ On a new setup, round 1 runs in this order:
   submit command reads the frozen library and writes the sealed root); only their path arguments
   are restricted to the room.
 - The raw-X baseline settings (`benchmarks/prior_rounds/baseline_hparams_raw_x.json`) are interim;
-  they may change only on a round's val split, and each pre-registration hashes them.
+  they may change only on a round's val split, and each pre-registration hashes them. Part B also
+  records each baseline-settings file's tuning `status` and the tree stages that cannot split at
+  the context sizes scored (`baseline:stage:nN`, from
+  `oci.evaluation.cate_baselines.split_feasibility`: a stage of `n` rows needs `2 ×
+  min_samples_leaf`; the causal forest's honest trees split half of a 45% subsample). `prereg`,
+  `seal-run`, and Part A note any settings file that is not `validation_tuned` or cannot split;
+  neither blocks a run.
 - A cohort is scored only when each arm of its context has at least two patients and both outcome
   values (the cross-fitted baselines cannot fit other contexts). The rule reads context labels
   only and applies to every method alike; rare-outcome programs lose more small contexts.

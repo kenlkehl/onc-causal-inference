@@ -3,9 +3,10 @@
 Submission (:func:`submit`), for a round whose library is frozen (the reserve uses the
 latest frozen library, or ``causal_programs``' default grammar before any freeze):
 
-1. the spec must be a valid ``causal_program_v1`` of the requested kind with a tag from
-   the program's vocabulary; a record program may require only documented record
-   columns (``python -m heldout_bench.cli schema --json``, the union over generators);
+1. the spec must be a valid ``causal_program_v1`` of the requested kind and of the
+   ``primary`` cell, with a tag from the program's vocabulary; a record program may require
+   only documented record columns (``python -m heldout_bench.cli schema --json``, the union
+   over generators);
 2. open slots: at most ``targets.tabular`` tabular specs, of which at least
    ``targets.tabular_small_p_min`` have ``P <= targets.small_p_max``, and
    ``targets.record`` record specs (a submission with no open slot is refused without
@@ -23,12 +24,29 @@ latest frozen library, or ``causal_programs``' default grammar before any freeze
    bucket, tag). The console shows only the decision, the bits (or ``out_of_support``),
    and the submissions remaining.
 
+A record program must also be drawable: on each heldout_bench arm its specs may be drawn
+on (the val and test arms of ``corpus_pools`` for a round, the reserve arm for the reserve),
+at least one record type (generator, with the arm's contexts for note-bearing generators)
+must document every column of ``requires`` together. Non-primary cells and record programs
+that no record type supports are refused without being counted.
+
 Closing assigns the pool to val and test by keyed SHA-256 with the sealed entropy
 (stratified by kind and, for tabular specs, small versus larger P); the reserve pool is
 simply closed. Generation writes the tabular cohorts (:mod:`oci.rounds.tabular`) and
 hands the record specs (``meta.tag`` set to the submitted tag) to ``python -m
 heldout_bench.cli add-draws`` on the split's arm, with the round's draw prefix (``r01_``,
-``reserve_``); either part can run first (``parts``).
+``reserve_``) and a per-program coverage record under the sealed root; either part can
+run first (``parts``), and the heldout part can run again while a program has no
+compatible corpus, until the split is scored or pre-registered.
+
+:func:`split_completeness` (shared by ``evaluate``, ``prereg``, and ``seal-run``, which
+refuse an incomplete split before any prediction or scored ledger event) reconciles a
+split's assigned specs with its generated parts, the tabular manifest, the program draws
+under the split's prefix, and the coverage record. Specs whose every context is unusable
+under the pre-specified rule (``min_arm_rows`` and both outcome values per arm) are
+counted as degenerate and do not block; a record program without any draw that had no
+compatible corpus, or whose draws are missing, blocks. Spec identities of the
+diagnostics stay under the sealed root; the console and the ledger see counts only.
 """
 
 from __future__ import annotations
@@ -37,7 +55,8 @@ import copy
 import json
 import math
 import shutil
-from collections.abc import Mapping
+from collections import Counter
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +84,10 @@ RESET_EVENT = {False: "heldout_reset", True: "reserve_reset"}
 VISIBLE_ARMS = ("pilot", "validation")
 #: Parts of a split's generation (tabular cohorts, heldout_bench program draws).
 PARTS = ("tabular", "heldout")
+#: The only cell a round or reserve program may have: treatment, outcome, and effect read observed columns.
+PRIMARY_CELL = "primary"
+COMPLETENESS_SCHEMA = "oci_prior_rounds_completeness_v1"
+COVERAGE_SCHEMA = "oci_program_draw_coverage_v1"
 
 
 # ---------------------------------------------------------------------------
@@ -140,6 +163,41 @@ def documented_levels(schema: Mapping[str, Any]) -> dict[str, int]:
         for entry in schema.values():
             add(entry)
     return out
+
+
+def record_types_covering(schema: Mapping[str, Any], names: set[str], arms: Sequence[str]) -> dict[str, int]:
+    """Per arm, the number of record types (generator, and context for generators with context
+    columns) whose documented columns include every name in ``names`` together.
+
+    The arm's contexts come from the schema's ``arms`` mapping; a schema without one counts
+    every documented context."""
+
+    contexts = {str(k): _column_names(v) for k, v in (schema.get("context_columns") or {}).items()} \
+        if isinstance(schema.get("context_columns"), Mapping) else {}
+    generators = schema.get("generators")
+    if not isinstance(generators, Mapping):
+        generators = {k: {"columns": v} for k, v in schema.items() if isinstance(v, list)}
+    arm_info = schema.get("arms")
+    out: dict[str, int] = {}
+    for arm in arms:
+        info = arm_info.get(arm) if isinstance(arm_info, Mapping) else None
+        arm_contexts = [str(c) for c in info.get("contexts", [])] if isinstance(info, Mapping) else list(contexts)
+        n = 0
+        for entry in generators.values():
+            base = _column_names(entry.get("columns") if isinstance(entry, Mapping) else entry)
+            if isinstance(entry, Mapping) and entry.get("context_columns") is True and arm_contexts:
+                n += sum(1 for c in arm_contexts if names <= base | contexts.get(c, set()))
+            elif names <= base:
+                n += 1
+        out[arm] = n
+    return out
+
+
+def _submission_arms(program: Mapping[str, Any], reserve: bool) -> tuple[str, ...]:
+    """The heldout_bench arms a scope's record specs may be drawn on."""
+
+    pools = program["corpus_pools"]
+    return (pools[RESERVE]["arm"],) if reserve else tuple(dict.fromkeys(pools[s]["arm"] for s in ("val", "test")))
 
 
 def level_reads(program: Mapping[str, Any]) -> list[tuple[str, int]]:
@@ -308,6 +366,9 @@ def submit(env: RoundsEnv, round_number: int | None, *, kind: str, tag: str, fil
             canonical = cp.canonicalize(spec)
         except cp.ProgramError as exc:
             raise RoundsError(f"invalid spec: {exc}") from None
+        if canonical["cell"] != PRIMARY_CELL:
+            raise RoundsError(f"invalid spec: the prior rounds take primary-cell programs only, not cell "
+                              f"{canonical['cell']!r} (this submission is not counted)")
         if kind == "record":
             names = {(r if isinstance(r, str) else r["name"]) for r in canonical["requires"]}
             missing = sorted(names - observed)
@@ -317,6 +378,11 @@ def submit(env: RoundsEnv, round_number: int | None, *, kind: str, tag: str, fil
                              if name in column_levels and level >= column_levels[name]})
             if beyond:
                 raise RoundsError(f"invalid spec: level reads at or above the documented level count of {beyond}")
+            covering = record_types_covering(schema, names, _submission_arms(program, reserve))
+            lacking = sorted(arm for arm, n in covering.items() if n == 0)
+            if lacking:
+                raise RoundsError(f"no record type of the {', '.join(lacking)} arm documents every required column "
+                                  "together, so the program could never be drawn (this submission is not counted)")
         sha = cp.program_sha256(spec)
         p = feature_count(canonical)
         slots = open_slots(env, round_number, program)
@@ -480,7 +546,8 @@ def _bench_summary(result: Any) -> dict[str, int]:
         summary = json.loads(lines[-1]) if lines else {}
     except json.JSONDecodeError:
         return {}
-    keys = ("draws_added", "draws_present", "draws_degenerate", "cohorts_added", "programs_unused", "corpora")
+    keys = ("draws_added", "draws_present", "draws_degenerate", "cohorts_added", "programs_unused",
+            "programs_degenerate", "corpora")
     return {f"heldout_{k}": int(summary[k]) for k in keys
             if isinstance(summary, Mapping) and isinstance(summary.get(k), int) and not isinstance(summary[k], bool)}
 
@@ -507,11 +574,14 @@ def generate(env: RoundsEnv, round_number: int | None, split: str, log: SealedLo
         raise RoundsError("close the submissions first")
     previous = [e for e in state.events(env, GENERATE_EVENT[reserve], round_number) if e.get("split") == split]
     done = {part for e in previous for part in e.get("parts", PARTS)}
-    todo = tuple(part for part in PARTS if part in parts and part not in done)
+    retry = {"heldout"} if "heldout" in parts and _programs_uncovered(previous) else set()
+    todo = tuple(part for part in PARTS if part in parts and (part not in done or part in retry))
     if not todo:
         raise RoundsError(f"the {split} split is already generated ({', '.join(sorted(done & set(parts)))})")
     if previous and _scored(env, round_number, split):
         raise RoundsError(f"the {split} split is already scored; its cohorts are fixed")
+    if retry and _pinned(env, round_number, split):
+        raise RoundsError(f"the {split} split is pinned by a pre-registration; its program draws are fixed")
     if not reserve and split == "test" and int(round_number) > 1 and "heldout" in todo:
         _require_previous_sealed(env, int(round_number) - 1)
     records = state.spec_records(env, round_number, split_stage(round_number, split))
@@ -558,7 +628,8 @@ def generate(env: RoundsEnv, round_number: int | None, split: str, log: SealedLo
             for directory in state.plugin_dirs_for(env, round_number, record):
                 _merge_plugins(directory, plugin_staging)
         args = ["add-draws", "--arm", arm, "--specs", str(staging), "--prefix", prefix,
-                "--draws-per-spec", str(int(program["draws_per_spec"])), "--input-root", str(env.heldout_root)]
+                "--draws-per-spec", str(int(program["draws_per_spec"])), "--input-root", str(env.heldout_root),
+                "--coverage", str(coverage_path(env, round_number, split))]
         if arm not in VISIBLE_ARMS:
             args += ["--sealed-root", str(env.require_sealed_root())]
         if plugin_staging.is_dir():
@@ -579,7 +650,210 @@ def generate(env: RoundsEnv, round_number: int | None, split: str, log: SealedLo
     flat = {k: (",".join(v) if isinstance(v, list) else v) for k, v in summary.items() if not isinstance(v, Mapping)}
     log.emit("generated", scope=str(state.scope_key(round_number)), **flat,
              **{f"manifest_{k}": v for k, v in manifests.items()})
+    report = split_completeness(env, round_number, split)
+    log.emit("completeness", scope=str(state.scope_key(round_number)), split=split, complete=report["complete"],
+             **report["counts"])
+    for problem in report["problems"]:
+        print(f"incomplete: {problem}", flush=True)
+    summary["complete"] = report["complete"]
     return summary
+
+
+def _programs_uncovered(previous: Sequence[Mapping[str, Any]]) -> bool:
+    """Whether the split's last heldout generation left a program without a compatible corpus."""
+
+    heldout_runs = [e for e in previous if "heldout" in e.get("parts", PARTS)]
+    return bool(heldout_runs) and int(heldout_runs[-1].get("heldout_programs_unused") or 0) > 0
+
+
+def _pinned(env: RoundsEnv, round_number: int | None, split: str) -> bool:
+    """Whether a pre-registration pins the split's inputs (a round's test split, or the reserve)."""
+
+    if split == RESERVE:
+        return any(e.get("reserve") for e in state.events(env, "prereg_written"))
+    return split == "test" and state.last_event(env, "prereg_written", round_number) is not None
+
+
+def coverage_path(env: RoundsEnv, round_number: int | None, split: str) -> Path:
+    """The per-program coverage record ``add-draws`` writes for a split (under the sealed root)."""
+
+    return env.sealed_round(round_number) / "coverage" / f"{split}.json"
+
+
+def completeness_path(env: RoundsEnv, round_number: int | None, split: str) -> Path:
+    """The completeness diagnostics of a split, with spec hashes (under the sealed root)."""
+
+    return env.sealed_round(round_number) / "completeness" / f"{split}.json"
+
+
+def _tabular_completeness(env: RoundsEnv, round_number: int | None, split: str, specs: Mapping[str, Any],
+                          generated: set[str], events: Sequence[Mapping[str, Any]], program: Mapping[str, Any],
+                          problems: list[str], counts: dict[str, int], diagnostics: dict[str, Any]) -> None:
+    path = env.split_dir(round_number, split) / "tabular" / "manifest.json"
+    if not specs:
+        if path.is_file():
+            problems.append("tabular cohorts exist for a split with no tabular specs")
+        return
+    if "tabular" not in generated:
+        problems.append(f"the tabular part is not generated ({len(specs)} tabular specs)")
+        return
+    if not path.is_file():
+        problems.append("the tabular part was generated but its manifest is missing")
+        return
+    data = path.read_bytes()
+    recorded = [e.get("tabular_manifest_sha256") for e in events if e.get("tabular_manifest_sha256")]
+    if not recorded or recorded[-1] != sha256_bytes(data):
+        problems.append("the tabular manifest differs from the one its generation recorded")
+    manifest = json.loads(data.decode("utf-8"))
+    draws = list(manifest.get("draws", []))
+    per_spec = Counter(str(d["spec_sha256"]) for d in draws)
+    cohorts = Counter()
+    for d in draws:
+        cohorts[str(d["spec_sha256"])] += len(d.get("cohorts", []))
+    expected_draws = int(program["draws_per_spec"])
+    grid = len(program["tabular"]["n_ctx_grid"])
+    missing = sorted(sha for sha in specs if per_spec.get(sha, 0) == 0)
+    wrong = sorted(sha for sha in specs if 0 < per_spec.get(sha, 0) != expected_draws)
+    extra = sorted(sha for sha in per_spec if sha not in specs)
+    empty = sorted(sha for sha in specs if per_spec.get(sha, 0) and cohorts.get(sha, 0) == 0)
+    skipped = sum(grid - len(d.get("cohorts", [])) for d in draws)
+    if missing:
+        problems.append(f"{len(missing)} tabular specs have no draws in the manifest")
+    if wrong:
+        problems.append(f"{len(wrong)} tabular specs do not have {expected_draws} draws")
+    if extra:
+        problems.append(f"the tabular manifest holds draws of {len(extra)} specs not assigned to the split")
+    if skipped != int(manifest.get("skipped_cohorts", -1)):
+        problems.append("the tabular manifest's skipped contexts do not add up")
+    counts.update(tabular_draws=len(draws), tabular_cohorts=sum(cohorts.values()), tabular_contexts_skipped=skipped,
+                  tabular_specs_without_cohorts=len(empty))
+    diagnostics.update(tabular_missing=missing, tabular_wrong_draws=wrong, tabular_unassigned=extra,
+                       tabular_without_cohorts=empty)
+
+
+def _heldout_completeness(env: RoundsEnv, round_number: int | None, split: str, specs: Mapping[str, Any],
+                          generated: set[str], program: Mapping[str, Any], problems: list[str],
+                          counts: dict[str, int], diagnostics: dict[str, Any]) -> None:
+    from oci.evaluation.heldout_data import HeldoutInputReader
+
+    reserve = split == RESERVE
+    pools = program["corpus_pools"]
+    arm = pools[RESERVE if reserve else split]["arm"]
+    prefix = RESERVE_PREFIX if reserve else draw_prefix(round_number)
+    allow = split != "val"
+    if specs:
+        manifest = env.heldout_root / arm / "manifest.json"
+        if "heldout" not in generated:
+            problems.append(f"the heldout part is not generated ({len(specs)} record specs)")
+        elif not manifest.is_file():
+            problems.append(f"the heldout part was generated but the {arm} arm has no manifest")
+        else:
+            reader = HeldoutInputReader(env.heldout_root, [arm], allow_sealed=allow, include_prefixes=(prefix,),
+                                        include_standard=False)
+            cohorts = reader.cohorts()
+            drawn = Counter(c.dgp[len(prefix):len(prefix) + 12] for c in cohorts)
+            path = coverage_path(env, round_number, split)
+            coverage = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+            if coverage and coverage.get("schema") != COVERAGE_SCHEMA:
+                problems.append("the program coverage record has an unexpected schema")
+                coverage = {}
+            per_program = coverage.get("programs", {}) if isinstance(coverage.get("programs"), Mapping) else {}
+            category: dict[str, list[str]] = {"covered": [], "degenerate": [], "incompatible": [], "missing": []}
+            for sha in sorted(specs):
+                stats = per_program.get(sha)
+                if drawn.get(sha[:12]):
+                    category["covered"].append(sha)
+                elif stats is None:
+                    category["missing"].append(sha)
+                elif not int(stats.get("compatible_corpora", 0)):
+                    category["incompatible"].append(sha)
+                elif not int(stats.get("draws_added", 0)) and not int(stats.get("draws_present", 0)):
+                    category["degenerate"].append(sha)
+                else:
+                    category["missing"].append(sha)
+            unassigned = sorted(short for short in drawn if short not in {sha[:12] for sha in specs})
+            if category["incompatible"]:
+                problems.append(f"{len(category['incompatible'])} record specs had no compatible {arm} corpus "
+                                "(render the missing corpora and generate --part heldout again)")
+            if category["missing"]:
+                problems.append(f"{len(category['missing'])} record specs have no program draws on the {arm} arm")
+            if unassigned:
+                problems.append(f"the {arm} arm holds {prefix} program draws of {len(unassigned)} programs not "
+                                "assigned to the split")
+            counts.update({f"record_specs_{k}": len(v) for k, v in category.items()})
+            counts.update(program_cohorts=len(cohorts), program_draws=len({c.dgp_key for c in cohorts}))
+            diagnostics.update({f"record_{k}": v for k, v in category.items()}, record_unassigned_prefixes=unassigned)
+    standard = tuple(pools[RESERVE]["standard_arms"]) if reserve else ()
+    for name in standard:
+        if not (env.heldout_root / name / "manifest.json").is_file():
+            problems.append(f"the reserve's standard arm {name} has no manifest")
+            continue
+        n = len(HeldoutInputReader(env.heldout_root, [name], allow_sealed=allow).cohorts())
+        counts[f"standard_cohorts_{name}"] = n
+        if not n:
+            problems.append(f"the reserve's standard arm {name} has no designed cohorts")
+
+
+def split_completeness(env: RoundsEnv, round_number: int | None, split: str) -> dict[str, Any]:
+    """Whether a split's generated cohorts account for every spec assigned to it.
+
+    Expected parts come from the assigned specs (tabular specs: the tabular part; record
+    specs: the heldout part) and, for the reserve, the configured standard arms (their
+    designed draws never stand in for a record program). Tabular: the manifest must match
+    its generation record and list ``draws_per_spec`` draws of every assigned spec and no
+    other spec; contexts skipped under the pre-specified rule are counted
+    (``tabular_contexts_skipped``), and a spec with no usable context in any draw is
+    counted (``tabular_specs_without_cohorts``) without blocking. Record programs: each is
+    ``covered`` (program draws under the split's prefix), ``degenerate`` (compatible
+    corpora but no usable draw), ``incompatible`` (no compatible corpus), or ``missing``;
+    the last two block, as do draws of unassigned programs. Writes the diagnostics, with
+    spec hashes, to :func:`completeness_path` under the sealed root and returns
+    ``{"split", "complete", "expected_parts", "generated_parts", "counts", "problems"}``;
+    counts are integers and problems name counts only.
+    """
+
+    program, _ = load_program(env.program_path)
+    reserve = _is_reserve(round_number)
+    if reserve:
+        split = RESERVE
+    elif split not in ("val", "test"):
+        raise RoundsError("split must be val or test")
+    records = state.spec_records(env, round_number, split_stage(round_number, split))
+    tabular = {r["spec_sha256"]: r for r in records if r["kind"] == "tabular"}
+    record_specs = {r["spec_sha256"]: r for r in records if r["kind"] == "record"}
+    events = [e for e in state.events(env, GENERATE_EVENT[reserve], round_number) if e.get("split") == split]
+    generated = {part for e in events for part in e.get("parts", PARTS)}
+    expected = [part for part, specs in (("tabular", tabular), ("heldout", record_specs)) if specs]
+    if reserve and program["corpus_pools"][RESERVE]["standard_arms"] and "heldout" not in expected:
+        expected.append("heldout")
+    problems: list[str] = []
+    counts: dict[str, int] = {"tabular_specs": len(tabular), "record_specs": len(record_specs)}
+    diagnostics: dict[str, Any] = {}
+    if not records and not expected:
+        problems.append("no specs are assigned to the split")
+    _tabular_completeness(env, round_number, split, tabular, generated, events, program, problems, counts,
+                          diagnostics)
+    _heldout_completeness(env, round_number, split, record_specs, generated, program, problems, counts, diagnostics)
+    report = {"schema": COMPLETENESS_SCHEMA, "split": split, "complete": not problems, "expected_parts": expected,
+              "generated_parts": sorted(generated), "counts": counts, "problems": problems}
+    path = completeness_path(env, round_number, split)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({**report, "diagnostics": diagnostics}, indent=1, sort_keys=True) + "\n",
+                    encoding="utf-8")
+    return report
+
+
+def require_complete(env: RoundsEnv, round_number: int | None, split: str, log: SealedLog | None = None
+                     ) -> dict[str, Any]:
+    """:func:`split_completeness`, refusing an incomplete split (counts only on the console)."""
+
+    report = split_completeness(env, round_number, split)
+    if log is not None:
+        log.emit("completeness", scope=str(state.scope_key(round_number)), split=report["split"],
+                 complete=report["complete"], **report["counts"])
+    if not report["complete"]:
+        raise RoundsError(f"the {report['split']} split is incomplete: " + "; ".join(report["problems"]))
+    return report
 
 
 # ---------------------------------------------------------------------------
@@ -589,7 +863,8 @@ def generate(env: RoundsEnv, round_number: int | None, split: str, log: SealedLo
 def reset(env: RoundsEnv, round_number: int | None, log: SealedLog, *, confirm: bool = False) -> dict[str, Any]:
     """Discard a round's (or the reserve's) held-out pool so it can be authored again.
 
-    Moves the scope's sealed ``specs/``, ``plugins/``, ``oracle/``, and ``staging/`` and its
+    Moves the scope's sealed ``specs/``, ``plugins/``, ``oracle/``, ``staging/``, ``coverage/``, and
+    ``completeness/`` and its
     visible split directories to ``discarded/reset_KK/`` under the scope's sealed directory,
     keeps the novelty thresholds and the entropy, and logs ``heldout_reset`` /
     ``reserve_reset``; :func:`oci.rounds.state.events` then ignores the scope's earlier
@@ -624,7 +899,7 @@ def reset(env: RoundsEnv, round_number: int | None, log: SealedLog, *, confirm: 
     target.mkdir(parents=True)
     n_specs = sum(1 for _ in (scope_dir / "specs").glob("*/*.json")) if (scope_dir / "specs").is_dir() else 0
     moved = []
-    for name in ("specs", "plugins", "oracle", "staging"):
+    for name in ("specs", "plugins", "oracle", "staging", "coverage", "completeness"):
         if (scope_dir / name).exists():
             shutil.move(str(scope_dir / name), str(target / name))
             moved.append(name)
@@ -696,8 +971,11 @@ __all__ = [
     "print_remaining",
     "pruned_record_program",
     "remaining",
+    "record_types_covering",
+    "require_complete",
     "reset",
     "spec_index",
+    "split_completeness",
     "submissions",
     "submit",
 ]

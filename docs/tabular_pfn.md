@@ -99,6 +99,15 @@ differ are refused with the mismatched tensors listed, and `train_args.json` rec
 (`by_family/<family>/<metric>`, families `program`, `named:<label>`, and the legacy names) and
 feature-count buckets (`by_p/<bucket>/<metric>` for P ≤ 5, 6–20, 21–200, and > 200), and an
 `eval_smallp_*` monitor scores 32 studies with P ≤ 5 on the tier registry's `selection` seeds.
+`null_hte_cate_rmse`, `non_null_cate_rmse`, and `within_study_cate_pearson` group studies by the
+prior's structural `is_null_hte` flag (a constant effect on the link scale, so a constant log odds
+ratio counts as null although its risk differences vary). The `rd_*` keys group them on the
+risk-difference scale as `oci.evaluation.cate_metrics` does (null when the query true-ITE SD is at
+most `NULL_TOL`; a collapsed prediction on a non-null study scores a correlation of 0):
+`rd_null_studies`, `rd_null_cate_rmse`, `rd_non_null_cate_rmse`, `rd_null_false_het_sd`,
+`rd_within_study_cate_pearson` (also per family and P bucket), `rd_collapsed_studies`, and
+`null_hte_studies` with `null_hte_rd_varying_studies` (flagged studies whose risk differences
+vary).
 
 ## Usage
 

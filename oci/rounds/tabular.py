@@ -19,8 +19,8 @@ reserve directories carry a ``SEALED`` marker)::
     {spec[:16]}/{draw}.npz               # X_pool (NaN = missing), t_pool, y_pool, X_query
 
 Oracles (``true_ite``, ``true_y0``, ``true_y1``, ``true_propensity`` for pool then query
-rows, and a JSON with the spec's tag, DL bucket, P, P bucket, spec hash, and draw; never
-the spec) go to ``artifacts/prior_rounds/round_NN/val/tabular_oracle/`` for val and to
+rows, and a JSON with the spec's tag, DL bucket, P, P bucket, cell, spec hash, and draw;
+never the spec) go to ``artifacts/prior_rounds/round_NN/val/tabular_oracle/`` for val and to
 ``$OCI_HELDOUT_ORACLE_ROOT/prior_rounds/round_NN/oracle/tabular/`` for test (the reserve:
 ``.../prior_rounds/reserve/oracle/tabular/``).
 
@@ -45,13 +45,16 @@ from typing import Any
 
 import numpy as np
 
+from causal_programs.schema import CELLS
 from oci.evaluation.cate_metrics import CohortPrediction, CohortTruth
 from oci.evaluation.tiers import SEALED_MARKER, assert_not_test_tier, prior_round_seed
 
 TABULAR_SCHEMA = "oci_prior_round_tabular_v1"
 ORACLE_ARRAYS = ("true_ite", "true_y0", "true_y1", "true_propensity")
-#: Oracle metadata keys (the spec itself is never written beside its cohorts).
-ORACLE_META_KEYS = ("kind", "spec_sha256", "draw", "tag", "dl_bucket", "p", "p_bucket")
+#: Oracle metadata keys (the spec itself is never written beside its cohorts). ``cell`` is the
+#: program's ``causal_programs`` cell (always ``primary`` for round and reserve specs); the scorer
+#: carries it into every record as ``dgp_cell``.
+ORACLE_META_KEYS = ("kind", "spec_sha256", "draw", "tag", "dl_bucket", "p", "p_bucket", "cell")
 
 
 class TabularDataError(ValueError):
@@ -147,6 +150,10 @@ def generate_tabular(
     for record in sorted(specs, key=lambda r: r["spec_sha256"]):
         sha = record["spec_sha256"]
         short = sha[:16]
+        cell = record["spec"].get("cell")
+        if cell != "primary":
+            raise TabularDataError(f"tabular spec {short} is not a primary-cell program; round cohorts are "
+                                   "primary only")
         context = load_plugins(record) if load_plugins is not None else contextlib.nullcontext()
         with context:
             for k in range(int(draws)):
@@ -173,7 +180,7 @@ def generate_tabular(
                 oracle = _npz_bytes(**{name: np.asarray(study[name], dtype=np.float64) for name in ORACLE_ARRAYS})
                 meta = {"kind": "tabular", "spec_sha256": sha, "draw": draw, "tag": record.get("tag"),
                         "dl_bucket": record.get("dl_bucket"), "p": int(X.shape[1]),
-                        "p_bucket": record.get("p_bucket")}
+                        "p_bucket": record.get("p_bucket"), "cell": cell}
                 _atomic_write(oracle_dir / short / f"{draw}.npz", oracle)
                 _atomic_write(oracle_dir / short / f"{draw}.json",
                               json.dumps(meta, sort_keys=True).encode("utf-8"))
@@ -375,7 +382,8 @@ class TabularCohortReader:
 @dataclass(frozen=True)
 class TabularOracleBundle:
     """Truths per cohort with the oracle metadata (``identified``, ``overlap``, and
-    ``equity_strata`` are empty: tabular programs have no secondary estimands here)."""
+    ``equity_strata`` are empty: tabular programs have no secondary estimands here; the
+    metadata's ``cell`` must be a ``causal_programs`` cell)."""
 
     truths: dict[str, CohortTruth]
     identified: dict[str, CohortTruth]
@@ -421,6 +429,9 @@ def load_tabular_truths(
             meta = json.loads(raw.decode("utf-8"))
             if meta.get("spec_sha256") != spec.spec_sha256:
                 raise TabularDataError(f"{meta_path} belongs to another spec")
+            if meta.get("cell") not in CELLS:
+                raise TabularDataError(f"{meta_path} has no valid cell (got {meta.get('cell')!r}); "
+                                       "regenerate the split's tabular cohorts")
             metadata[spec.dgp_key] = {k: meta.get(k) for k in ORACLE_META_KEYS}
         arrays = cache[spec.dgp_key]
         n_total = arrays["true_ite"].shape[0]

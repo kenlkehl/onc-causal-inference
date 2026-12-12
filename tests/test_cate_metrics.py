@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
+
 import numpy as np
 import pytest
 
 from oci.evaluation.cate_metrics import (
     ORACLE_CONSTANT_REFERENCE,
+    PROGRAM_KEY,
     ZERO_REFERENCE,
     CohortPrediction,
     CohortTruth,
     _bootstrap_means,
     _bootstrap_ratios,
     _cluster_index,
+    _program_cluster_index,
     aggregate,
     aggregate_pooled_skill,
     cohort_metrics,
@@ -354,3 +358,85 @@ def test_paired_pooled_skill_difference_matches_the_difference_of_pooled_skills(
     assert diff["mean"] == pytest.approx(expected)
     assert diff["mean"] > 0 and diff["cohorts"] == 3
     assert diff["ci_low"] <= diff["mean"] <= diff["ci_high"]
+
+
+# ---------------------------------------------------------------------------
+# Program-level uncertainty for programs reused across patient worlds
+
+
+def _program_records(*, draws=3, method="m", skills=None, extra_draws=0):
+    """Seven programs on each of 12 worlds, ``draws`` draws and six context sizes each; four
+    programs have pooled skill +0.30 and three -0.25, with equal denominators."""
+
+    skills = skills or [0.30] * 4 + [-0.25] * 3
+    records = []
+    for p, skill in enumerate(skills):
+        sha = hashlib.sha256(f"program {p}".encode()).hexdigest()
+        for w in range(12):
+            for d in range(draws + extra_draws):
+                for n in (100, 200, 400, 800, 2000, 5000):
+                    dgp = f"test_iid/longitudinal/world{w:02d}/r01_{sha[:12]}_d{d:02d}"
+                    records.append({"cohort_id": f"{dgp}/n{n}", "method": method, "corpus_id": f"test_iid/world{w:02d}",
+                                    "dgp_id": dgp, PROGRAM_KEY: sha, "het_sst": 1.0, "het_sse": 1.0 - skill,
+                                    "cate_rmse": 1.0 - skill})
+    return records
+
+
+def test_program_level_interval_counts_programs_not_worlds():
+    records = _program_records()
+    assert len(_program_cluster_index(records)) == 7
+    out = aggregate_pooled_skill(records, n_boot=2000, null_value=0.0, program_key=PROGRAM_KEY)
+    assert out["mean"] == pytest.approx((4 * 0.30 - 3 * 0.25) / 7)
+    assert out["clusters"] == 12 and out["programs"] == 7 and out["program_clusters"] == 7
+    # Every world holds every program, so the world-cluster interval treats the 252 program draws
+    # as independent and excludes zero ...
+    assert out["ci_low"] > 0.0 and out["p_value"] < 0.05
+    # ... while the program-level interval reflects the spread between the seven programs.
+    assert out["program_ci_low"] < 0.0 < out["program_ci_high"]
+    assert out["program_p_value"] > 0.05
+    assert out["program_ci_high"] - out["program_ci_low"] > 2 * (out["ci_high"] - out["ci_low"])
+    # Duplicating identical draws adds cohorts but no independent program.
+    more = aggregate_pooled_skill(_program_records(extra_draws=3), n_boot=2000, null_value=0.0,
+                                  program_key=PROGRAM_KEY)
+    assert more["cohorts"] == 2 * out["cohorts"] and more["programs"] == 7 and more["program_clusters"] == 7
+    assert more["program_ci_low"] == pytest.approx(out["program_ci_low"], abs=1e-12)
+    assert more["program_ci_high"] == pytest.approx(out["program_ci_high"], abs=1e-12)
+    # Without program_key the result is the existing one.
+    plain = aggregate_pooled_skill(records, n_boot=2000, null_value=0.0)
+    assert "program_ci_low" not in plain
+    assert {k: plain[k] for k in plain} == {k: out[k] for k in plain}
+
+
+def test_program_level_fields_align_paired_methods_and_metrics():
+    records = _program_records() + _program_records(method="base", skills=[0.0] * 7)
+    e1 = aggregate_pooled_skill([r for r in records if r["method"] == "m"], n_boot=500, null_value=0.0,
+                                program_key=PROGRAM_KEY)
+    e2 = paired_pooled_skill_difference(records, "m", "base", n_boot=500, program_key=PROGRAM_KEY)
+    assert e2["programs"] == 7 and e2["program_clusters"] == 7
+    assert e2["program_ci_low"] == pytest.approx(e1["program_ci_low"], abs=1e-12)
+    assert e2["program_ci_high"] == pytest.approx(e1["program_ci_high"], abs=1e-12)
+    g2 = paired_difference(records, "m", "base", "cate_rmse", n_boot=500, program_key=PROGRAM_KEY)
+    assert g2["programs"] == 7 and g2["program_ci_low"] < 0.0 < g2["program_ci_high"]
+    summary = summarize(records, metrics=("pooled_het_skill", "cate_rmse"), n_boot=200, program_key=PROGRAM_KEY)
+    assert summary["m"]["programs"] == 7 and summary["m"]["pooled_het_skill"]["programs"] == 7
+    assert "programs" not in summarize(records, metrics=("cate_rmse",), n_boot=50)["m"]
+
+
+def test_program_level_interval_equals_the_existing_one_without_programs():
+    """Tabular cohorts (cluster = spec) and designed draws (cluster = world) keep their grouping."""
+
+    rng = np.random.default_rng(3)
+    records = []
+    for c in range(6):
+        for d in range(3):
+            for n in (50, 100):
+                records.append({"cohort_id": f"s{c}/d{d}/n{n}", "method": "m", "corpus_id": f"s{c}",
+                                "dgp_id": f"s{c}/d{d}", "het_sse": float(rng.uniform(0.2, 1.2)), "het_sst": 1.0,
+                                "x": float(rng.normal())})
+    assert [list(map(list, c)) for c in _program_cluster_index(records)] == \
+        [list(map(list, c)) for c in _cluster_index(records)]
+    for out in (aggregate(records, "x", n_boot=300, null_value=0.0, program_key=PROGRAM_KEY),
+                aggregate_pooled_skill(records, n_boot=300, null_value=0.0, program_key=PROGRAM_KEY)):
+        assert out["programs"] == 0 and out["program_clusters"] == out["clusters"] == 6
+        assert (out["program_ci_low"], out["program_ci_high"]) == (out["ci_low"], out["ci_high"])
+        assert out["program_p_value"] == out["p_value"]

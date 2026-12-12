@@ -285,7 +285,13 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
      `scripts/run_multimodal_eval_h200.sh` evaluates real OCI Stage-2 catalogs, Full-LLM
      realistic cohorts, complex out-of-family Full-LLM cohorts, and complex tabular
      `S7`–`S12b` stress cohorts head-to-head against one or more `MultimodalTabularPFN`
-     checkpoints via `--multimodal-run-dir` (repeatable).
+     checkpoints via `--multimodal-run-dir` (repeatable). Each preset and checkpoint gets the
+     cohort encoding its reference adapter builds (`explicit_feature_needs`: note timeline and
+     cadence columns, read with `note_timeline_day_from_index` where the config says so);
+     presets and checkpoints whose text units or note-timeline variants differ get separate
+     encodings, and assembly refuses an encoding that lacks the timeline/cadence columns a config
+     needs. Role summaries average each model's per-fold role reports over its own outer folds
+     (`feature (k/n)`, a feature absent from a fold counting as 0 there).
 
 2. **Stage-3 Multimodal Foundation Pre-Training (`MultimodalTabularPFN`):**
    `MultimodalTabularPFN` is a self-contained Stage-3 synthetic foundation-model pre-training

@@ -179,3 +179,16 @@ def test_archived_v1_grid_is_refused_cleanly_and_selected_settings_are_tuned():
 
     assert selected["status"] == tune.TUNED_STATUS == sealed.TUNED_SETTINGS_STATUS
     assert [b.name for b in build_baselines(selected)] == ["causal_forest_explicit"]
+
+
+@pytest.mark.parametrize("donor", [None, "context_preprocessor_v1"])
+def test_reuse_refuses_predictions_made_under_other_preprocessing(tmp_path, donor):
+    from oci.evaluation.cate_baselines import PREPROCESSING_VERSION
+
+    assert PREPROCESSING_VERSION == "context_preprocessor_v2"
+    report = {"schema_version": "oci_baseline_tuning_report_v2", "grid": "benchmarks/baseline_tuning_v2.json"}
+    if donor is not None:
+        report["preprocessing"] = donor
+    (tmp_path / "report.json").write_text(json.dumps(report))
+    with pytest.raises(SystemExit, match="cannot be reused"):
+        tune._reuse_index(tmp_path)

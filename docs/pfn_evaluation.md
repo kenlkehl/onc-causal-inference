@@ -87,6 +87,26 @@ rows a learner is fitted on, `{"coef": c, "power": p, "min": a, "max": b}`
 resolving to `clip(round(c · n^p), a, b)`, so leaf sizes can follow the context
 size.
 
+The preprocessing (`ContextPreprocessor`, `context_preprocessor_v2`) fits on the
+context rows: a column enters with its context mean imputed and standardized when
+it has at least two observed values with nonzero variance, and its missingness
+indicator enters, centered and scaled by context statistics, whenever the column
+is missing on some but not all context rows, so a column that is constant where
+observed but informatively missing still contributes its indicator. A context with
+no usable value or indicator gives every learner one constant zero column, so
+predictions stay finite and constant. Each suite's recorded identity carries the
+preprocessing version (`format_version` 2), so earlier predictions never resume
+under it, and `scripts/tune_cate_baselines.py` records it and refuses to reuse
+predictions made with another. `split_feasibility` (and `infeasible_splits`)
+report, per baseline and context size, the rows each tree stage is fitted on and
+whether they reach `2 × min_samples_leaf`, from the settings and sizes alone
+(balanced arms assumed): the causal forest's honest trees split half of a 45%
+subsample, the T-learner's outcome models one arm, the R-learner's nuisances the
+training rows of a cross-fitting fold and the DR-learner's outcome models one arm
+of them, and the final models every context row; a gradient-boosting stage with
+early stopping also loses its holdout. A stage that cannot split predicts a
+constant.
+
 The baselines run as two suites, each a `baselines` entry of the methods file
 with its own featurizer and settings file:
 
@@ -153,6 +173,24 @@ The development scripts report the same harness:
 (classical baselines on Suites 2–4; `--baselines`, `--no-baselines`), and
 `scripts/eval_n5000_raw_notes.py` (predictions are frozen and hashed before the
 oracle columns are read) each add a `harness` block.
+
+`scripts/eval_n5000_raw_notes.py` runs one frozen TinyOncBERT pass per note
+representation (`note_chunk_tokens`, sentence balancing, `max_sentences`,
+`sent_max_length`), which is part of each feature signature (`+chunk64` in its
+tag), so models with different note units never share an encoding or a fold
+projection. The cohort text carries no note dates, so its notes are undated by
+default, and methods whose features read note days (the cadence block, the
+timeline columns under `note_timeline_day_from_index`, and the end-to-end note
+stream) are flagged `note_timing: "undated"`. `--dated-notes-run RUN_DIR` reads
+the cohort from a dated-notes run's `input/analysis_cohort.parquet` after
+checking its SHA-256 against the run's manifest and takes each note's relative
+day from its header (`verified_dates`); `--synthetic-note-days` gives undated
+notes a 30-day spacing ending on day zero and flags it
+(`synthetic_30_day_spacing`). Before any prediction, each Stage-2 catalog variant
+must have its file in every outer fold (a variant with none is skipped and
+reported; partial coverage stops the run), and each method's out-of-fold
+predictions must cover every patient exactly once with finite values before they
+are frozen.
 
 ## Generating held-out cohorts
 

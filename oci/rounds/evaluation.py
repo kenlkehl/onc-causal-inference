@@ -4,7 +4,9 @@ A round's cohorts come from two sources read by one :class:`CompositeReader`: th
 tabular cohorts (:class:`oci.rounds.tabular.TabularCohortReader`) and the heldout_bench
 program draws of the split's arm (:class:`oci.evaluation.heldout_data.HeldoutInputReader`
 with the round's draw prefix; the reserve adds the designed draws of ``test_iid`` and
-``test_shift``). Each method predicts only the cohorts of its ``source``. Scoring goes
+``test_shift``). Each method predicts only the cohorts of its ``source``. ``evaluate`` and
+``seal-run`` first refuse an incomplete split (:func:`oci.rounds.heldout.require_complete`).
+Scoring goes
 through :func:`oci.evaluation.sealed.seal` with a :class:`RoundRunKind`
 (``prior_round_NN_test``, ``prior_reserve_round_NN``), so freezing, the oracle barrier,
 the console discipline, and the ledger entry are those of the single-run evaluation;
@@ -330,6 +332,7 @@ def evaluate_val(env: RoundsEnv, round_number: int, log: sealed.SealedLog, *, jo
     program, _ = load_program(env.program_path)
     if not [e for e in state.events(env, "heldout_generated", round_number) if e.get("split") == "val"]:
         raise RoundsError("generate the val split first")
+    heldout.require_complete(env, round_number, "val", log)
     methods_spec, methods_sha = load_round_methods(env, round_number)
     kind = make_kind(env, round_number, "val")
     paths = kind.paths()
@@ -363,6 +366,12 @@ def seal_run(env: RoundsEnv, round_number: int, split: str, *, jobs: int = 1,
         raise RoundsError(f"{sealed.FREEZE_FILE} is missing: run `python -m heldout_bench.cli freeze`, commit it, "
                           "and write the pre-registration again before a sealed round run")
     methods_spec, methods_sha = load_round_methods(env, round_number)
+    heldout.require_complete(env, None if split == RESERVE else round_number, split, log)
+    from oci.rounds.prereg import baseline_settings_note
+
+    note = baseline_settings_note(env, round_number)
+    if note:
+        print(note, flush=True)
     kind = make_kind(env, round_number, split)
     paths = kind.paths()
     reader = kind.reader(paths)

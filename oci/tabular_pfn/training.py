@@ -97,6 +97,57 @@ def flatten_eval_metrics(ev: dict, prefix: str = "eval_") -> dict:
     return row
 
 
+def risk_difference_heterogeneity_metrics(
+    records: Sequence[dict],
+    structural_null: dict[str, bool] | None = None,
+) -> dict:
+    """Null-heterogeneity diagnostics on the risk-difference scale, as the shared harness defines them.
+
+    ``records`` are :func:`oci.evaluation.cate_metrics.cohort_metrics` rows of one method (one row
+    per study). A study is null on the risk-difference scale when its query true-ITE SD is at most
+    ``cate_metrics.NULL_TOL`` (the rows' ``null_cohort``), and a prediction whose SD is below
+    ``cate_metrics.COLLAPSE_TOL`` on a non-null study scores a correlation of zero (``collapsed``),
+    exactly as in the sealed and round evaluations. The prior's structural ``is_null_hte`` flag
+    instead means a constant effect on the link scale (a constant log odds ratio, for example), whose
+    risk differences still vary with baseline risk (and, on the ``rd`` link, with clipping); the
+    historical ``null_hte_cate_rmse``, ``non_null_cate_rmse``, and ``within_study_cate_pearson``
+    keys keep that structural grouping. ``structural_null`` maps cohort IDs to that flag and adds the
+    count of flagged studies and of flagged studies whose risk differences vary.
+
+    Keys: ``rd_null_studies``, ``rd_null_cate_rmse`` and ``rd_non_null_cate_rmse`` (CATE RMSE pooled
+    over the query rows of risk-difference-null and non-null studies), ``rd_null_false_het_sd`` (mean
+    predicted-CATE SD on risk-difference-null studies), ``rd_within_study_cate_pearson`` (mean
+    within-study Pearson r over non-null studies, collapsed predictions scored 0), and
+    ``rd_collapsed_studies``; with ``structural_null`` also ``null_hte_studies`` and
+    ``null_hte_rd_varying_studies``. Undefined means are NaN.
+    """
+
+    def pooled_rmse(rows: list[dict]) -> float:
+        n = sum(int(r["n"]) for r in rows)
+        if n == 0:
+            return float("nan")
+        return float(np.sqrt(sum(float(r["cate_mse"]) * int(r["n"]) for r in rows) / n))
+
+    def mean_or_nan(values: list[float]) -> float:
+        return float(np.mean(values)) if values else float("nan")
+
+    null_rows = [r for r in records if r["null_cohort"]]
+    non_null_rows = [r for r in records if not r["null_cohort"]]
+    out = {
+        "rd_null_studies": len(null_rows),
+        "rd_null_cate_rmse": pooled_rmse(null_rows),
+        "rd_non_null_cate_rmse": pooled_rmse(non_null_rows),
+        "rd_null_false_het_sd": mean_or_nan([float(r["false_het_sd"]) for r in null_rows]),
+        "rd_within_study_cate_pearson": mean_or_nan([float(r["pearson"]) for r in non_null_rows]),
+        "rd_collapsed_studies": int(sum(bool(r["collapsed"]) for r in non_null_rows)),
+    }
+    if structural_null is not None:
+        flagged = [r for r in records if structural_null[str(r["cohort_id"])]]
+        out["null_hte_studies"] = len(flagged)
+        out["null_hte_rd_varying_studies"] = int(sum(not r["null_cohort"] for r in flagged))
+    return out
+
+
 def resolve_init_checkpoint(path: str | Path) -> Path:
     """Checkpoint file of an ``init_from`` argument: a file as given, or a run directory's final
     ``checkpoint.pt``."""
@@ -349,7 +400,12 @@ def evaluate_tabular(
     when given (normally from ``oci.evaluation.tiers.TierRegistry``), otherwise
     ``2 * (seed + i) + 1`` for ``i < studies``. The result keeps the historical
     pooled keys and adds ``harness``: per-method cohort-level summaries from
-    ``oci.evaluation.cate_metrics`` (each study is one bootstrap cluster).
+    ``oci.evaluation.cate_metrics`` (each study is one bootstrap cluster). The historical
+    ``null_hte_cate_rmse``, ``non_null_cate_rmse``, and ``within_study_cate_pearson`` group
+    studies by the prior's structural ``is_null_hte`` flag (a constant effect on the link scale);
+    the ``rd_*`` keys of :func:`risk_difference_heterogeneity_metrics` (top level, and
+    ``rd_within_study_cate_pearson`` per family and P bucket) group them by the query true-ITE SD
+    on the risk-difference scale, as the harness does.
     """
     was_training = model.training
     model.eval()
@@ -392,6 +448,8 @@ def evaluate_tabular(
     pb_wr: dict[str, list[float]] = {}
     pb_arm_sq: dict[str, list[np.ndarray]] = {}
     pb_auc: dict[str, list[float]] = {}
+    study_groups: dict[str, tuple[str, str]] = {}
+    structural_null: dict[str, bool] = {}
 
     for idx_ep, ep in enumerate(episodes, 1):
         X = ep["X"]
@@ -442,6 +500,8 @@ def evaluate_tabular(
 
         fam = str(ep["meta"].get("family", "sparse_oci"))
         pb = p_bucket(int(X.shape[1]))
+        study_groups[cohort] = (fam, pb)
+        structural_null[cohort] = bool(ep["meta"]["is_null_hte"])
         if not ep["meta"]["is_null_hte"] and cate_np.std() > 1e-8 and tcate_q.std() > 1e-8:
             r_ep = float(np.corrcoef(cate_np, tcate_q)[0, 1])
             within_rs.append(r_ep)
@@ -556,8 +616,18 @@ def evaluate_tabular(
         for name, _ in P_BUCKETS
         if name in pb_sq
     }
+    scored = score_cohorts(harness_preds, harness_truths)
+    # Additive risk-difference-scale null diagnostics (the keys above keep the structural flag).
+    pfn_rows = [r for r in scored if r["method"] == "tabular_pfn"]
+    out.update(risk_difference_heterogeneity_metrics(pfn_rows, structural_null))
+    for group_key, position in (("by_family", 0), ("by_p_bucket", 1)):
+        for name, metrics in out[group_key].items():
+            group_rows = [r for r in pfn_rows if study_groups[r["cohort_id"]][position] == name]
+            metrics["rd_within_study_cate_pearson"] = risk_difference_heterogeneity_metrics(group_rows)[
+                "rd_within_study_cate_pearson"
+            ]
     out["episode_seeds"] = [int(episode_seeds[0]), int(episode_seeds[-1])]
-    out["harness"] = summarize(score_cohorts(harness_preds, harness_truths), n_boot=1000)
+    out["harness"] = summarize(scored, n_boot=1000)
     return out
 
 

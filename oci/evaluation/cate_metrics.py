@@ -20,6 +20,18 @@ barely vary. ``pooled_het_skill`` pools the ratio over non-null cohorts:
 ``1 - sum(centered squared error) / sum(true centered sum of squares)``, so a
 cohort counts in proportion to its true heterogeneity; its interval comes from
 the same two-stage bootstrap (``aggregate_pooled_skill``).
+
+These intervals are conditional on the set of data-generating programs: a
+program applied to several patient worlds (a prior round's record program,
+drawn on every compatible heldout_bench corpus) contributes one draw per world,
+and the worlds resample independently. With ``program_key`` (the record field
+naming the program, :data:`PROGRAM_KEY` for scored records), the aggregation
+functions add a program-level interval that also covers variation between
+programs (``program_ci_low``, ``program_ci_high``, ``program_p_value``, and the
+counts ``programs`` and ``program_clusters``; :func:`_program_cluster_index`).
+Records without a program keep their cluster and draw, so for tabular cohorts
+(whose cluster is already their program) and designed draws the program-level
+interval equals the existing one.
 """
 
 from __future__ import annotations
@@ -48,6 +60,9 @@ _BOOT_BLOCK_ELEMENTS = 4_000_000
 ZERO_REFERENCE = "reference:zero"
 ORACLE_CONSTANT_REFERENCE = "reference:oracle_constant_ate"
 REFERENCE_METHODS = frozenset({ZERO_REFERENCE, ORACLE_CONSTANT_REFERENCE})
+#: Scored-record field naming the causal program of a heldout_bench program draw (the oracle
+#: metadata's ``program_sha256`` with the sealed scorer's ``dgp_`` prefix).
+PROGRAM_KEY = "dgp_program_sha256"
 
 #: Pre-specified primary metrics, in reporting order.
 PRIMARY_METRICS: tuple[str, ...] = (
@@ -331,6 +346,71 @@ def _cluster_index(records: Sequence[Mapping[str, Any]]) -> list[list[np.ndarray
     ]
 
 
+def _program_cluster_index(
+    records: Sequence[Mapping[str, Any]], program_key: str = PROGRAM_KEY
+) -> list[list[np.ndarray]]:
+    """Record indices grouped by program, then by patient world within it.
+
+    A record naming a program (``record[program_key]``) is clustered by that
+    program; within it, every cohort on one patient world (``corpus_id``: its
+    draws, the corpora derived from the world, and its context sizes) stays
+    together, so a program counts once however many worlds or draws it has. A
+    record without a program keeps :func:`_cluster_index`'s grouping (cluster,
+    then draw), so on records without programs both indices, and the bootstrap
+    replicates drawn with one seed, are identical. Records of every method share
+    the keys, so paired comparisons stay aligned.
+    """
+
+    groups: dict[str, dict[str, list[int]]] = {}
+    for index, record in enumerate(records):
+        program = record.get(program_key)
+        if program:
+            top = f"program:{program}"
+            unit = str(record.get("corpus_id") or record["cohort_id"])
+        else:
+            top = f"cluster:{record.get('corpus_id') or record['cohort_id']}"
+            unit = str(record.get("dgp_id") or record["cohort_id"])
+        groups.setdefault(top, {}).setdefault(unit, []).append(index)
+    return [
+        [np.asarray(members, dtype=np.int64) for _, members in sorted(units.items())]
+        for _, units in sorted(groups.items())
+    ]
+
+
+def _program_fields(
+    records: Sequence[Mapping[str, Any]],
+    numerators: np.ndarray,
+    denominators: np.ndarray | None,
+    *,
+    program_key: str,
+    n_boot: int,
+    seed: int,
+    ci: float,
+    null_value: float | None,
+    transform: Any = None,
+) -> dict[str, Any]:
+    """The program-level fields of an aggregate: counts, interval, and (with ``null_value``) p-value."""
+
+    clusters = _program_cluster_index(records, program_key)
+    out: dict[str, Any] = {
+        "programs": len({str(r[program_key]) for r in records if r.get(program_key)}),
+        "program_clusters": len(clusters),
+        "program_ci_low": None,
+        "program_ci_high": None,
+    }
+    if n_boot > 0 and len(records) > 1:
+        values = _bootstrap_ratios(numerators[None, :], None if denominators is None else denominators[None, :],
+                                   clusters, n_boot=n_boot, seed=seed)[0]
+        if transform is not None:
+            values = transform(values)
+        tail = (1.0 - ci) / 2.0
+        out["program_ci_low"] = float(np.quantile(values, tail))
+        out["program_ci_high"] = float(np.quantile(values, 1.0 - tail))
+        if null_value is not None:
+            out["program_p_value"] = bootstrap_p_value(values, null_value)
+    return out
+
+
 def _bootstrap_ratios(
     numerators: np.ndarray,
     denominators: np.ndarray | None,
@@ -398,12 +478,14 @@ def aggregate(
     seed: int = 0,
     ci: float = 0.95,
     null_value: float | None = None,
+    program_key: str | None = None,
 ) -> dict[str, Any]:
     """Equal-weight mean of ``metric`` over cohorts with a cluster-bootstrap interval.
 
     Cohorts where the metric is undefined (``None``) are left out and counted.
     With ``null_value``, the result also holds a two-sided bootstrap p-value
-    for the mean equalling it (``p_value``, with a +1 correction).
+    for the mean equalling it (``p_value``, with a +1 correction). With
+    ``program_key``, it also holds the program-level fields (module docstring).
     """
 
     usable = [r for r in records if r.get(metric) is not None]
@@ -433,6 +515,9 @@ def aggregate(
         result["ci_high"] = float(np.quantile(means, 1.0 - tail))
         if null_value is not None:
             result["p_value"] = bootstrap_p_value(means, null_value)
+    if program_key is not None:
+        result.update(_program_fields(usable, values, None, program_key=program_key, n_boot=n_boot, seed=seed,
+                                      ci=ci, null_value=null_value))
     return result
 
 
@@ -443,13 +528,14 @@ def aggregate_pooled_skill(
     seed: int = 0,
     ci: float = 0.95,
     null_value: float | None = None,
+    program_key: str | None = None,
 ) -> dict[str, Any]:
     """``pooled_het_skill`` over non-null cohorts, with a cluster-bootstrap interval.
 
     ``1 - sum(het_sse) / sum(het_sst)`` over cohorts where both are defined
     (null cohorts and records scored before these fields existed are left out
     and counted). With ``null_value``, a two-sided bootstrap p-value as in
-    :func:`aggregate`.
+    :func:`aggregate`; with ``program_key``, the program-level fields.
     """
 
     usable = [r for r in records if r.get("het_sse") is not None and r.get("het_sst") is not None]
@@ -479,6 +565,9 @@ def aggregate_pooled_skill(
         result["ci_high"] = float(np.quantile(skills, 1.0 - tail))
         if null_value is not None:
             result["p_value"] = bootstrap_p_value(skills, null_value)
+    if program_key is not None:
+        result.update(_program_fields(usable, sse, sst, program_key=program_key, n_boot=n_boot, seed=seed, ci=ci,
+                                      null_value=null_value, transform=lambda ratios: 1.0 - ratios))
     return result
 
 
@@ -490,11 +579,13 @@ def paired_pooled_skill_difference(
     n_boot: int = DEFAULT_N_BOOT,
     seed: int = 0,
     ci: float = 0.95,
+    program_key: str | None = None,
 ) -> dict[str, Any]:
     """``pooled_het_skill(a) - pooled_het_skill(b)`` on shared non-null cohorts, with a cluster CI.
 
     Both methods are scored against the same truths, so the difference is
-    ``(sum sse_b - sum sse_a) / sum sst`` and is resampled jointly.
+    ``(sum sse_b - sum sse_a) / sum sst`` and is resampled jointly. With
+    ``program_key``, the program-level fields (the program of method ``a``'s record).
     """
 
     by_method: dict[str, dict[str, Mapping[str, Any]]] = {method_a: {}, method_b: {}}
@@ -508,7 +599,8 @@ def paired_pooled_skill_difference(
         if a.get("het_sse") is None or b.get("het_sse") is None:
             continue
         paired.append({"cohort_id": cohort, "corpus_id": a.get("corpus_id"), "dgp_id": a.get("dgp_id"),
-                       "gain": float(b["het_sse"]) - float(a["het_sse"]), "het_sst": float(a["het_sst"])})
+                       "gain": float(b["het_sse"]) - float(a["het_sse"]), "het_sst": float(a["het_sst"]),
+                       **({program_key: a.get(program_key)} if program_key else {})})
     result: dict[str, Any] = {
         "metric": "pooled_het_skill", "method_a": method_a, "method_b": method_b,
         "cohorts": len(paired), "mean": None, "median": None, "ci_low": None, "ci_high": None,
@@ -528,6 +620,9 @@ def paired_pooled_skill_difference(
         result["ci_low"] = float(np.quantile(diffs, tail))
         result["ci_high"] = float(np.quantile(diffs, 1.0 - tail))
         result["p_value"] = bootstrap_p_value(diffs, 0.0)
+    if program_key is not None:
+        result.update(_program_fields(paired, gain, sst, program_key=program_key, n_boot=n_boot, seed=seed, ci=ci,
+                                      null_value=0.0))
     return result
 
 
@@ -562,8 +657,10 @@ def paired_difference(
     n_boot: int = DEFAULT_N_BOOT,
     seed: int = 0,
     ci: float = 0.95,
+    program_key: str | None = None,
 ) -> dict[str, Any]:
-    """Mean per-cohort difference ``metric(a) - metric(b)`` on shared cohorts, with a cluster CI."""
+    """Mean per-cohort difference ``metric(a) - metric(b)`` on shared cohorts, with a cluster CI
+    (and, with ``program_key``, the program-level fields)."""
 
     by_method: dict[str, dict[str, Mapping[str, Any]]] = {method_a: {}, method_b: {}}
     for record in records:
@@ -583,9 +680,11 @@ def paired_difference(
                 "corpus_id": a.get("corpus_id"),
                 "dgp_id": a.get("dgp_id"),
                 "difference": float(a[metric]) - float(b[metric]),
+                **({program_key: a.get(program_key)} if program_key else {}),
             }
         )
-    out = aggregate(paired, "difference", n_boot=n_boot, seed=seed, ci=ci, null_value=0.0)
+    out = aggregate(paired, "difference", n_boot=n_boot, seed=seed, ci=ci, null_value=0.0,
+                    program_key=program_key)
     out.update(method_a=method_a, method_b=method_b, metric=metric)
     return out
 
@@ -596,8 +695,10 @@ def summarize(
     metrics: Sequence[str] = PRIMARY_METRICS + SECONDARY_METRICS,
     n_boot: int = DEFAULT_N_BOOT,
     seed: int = 0,
+    program_key: str | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Per-method aggregates of every metric, plus collapse and null-cohort counts."""
+    """Per-method aggregates of every metric, plus collapse and null-cohort counts (and, with
+    ``program_key``, each aggregate's program-level fields and the method's ``programs`` count)."""
 
     methods: dict[str, list[Mapping[str, Any]]] = {}
     for record in records:
@@ -614,12 +715,15 @@ def summarize(
             "collapsed_fraction": float(np.mean([bool(r.get("collapsed")) for r in rows])),
             "reference": method in REFERENCE_METHODS,
         }
+        if program_key is not None:
+            entry["programs"] = len({str(r[program_key]) for r in rows if r.get(program_key)})
+            entry["program_clusters"] = len(_program_cluster_index(rows, program_key))
         for metric in metrics:
             if metric == "pooled_het_skill":
                 if any("het_sse" in r for r in rows):
-                    entry[metric] = aggregate_pooled_skill(rows, n_boot=n_boot, seed=seed)
+                    entry[metric] = aggregate_pooled_skill(rows, n_boot=n_boot, seed=seed, program_key=program_key)
             elif any(metric in r for r in rows):
-                entry[metric] = aggregate(rows, metric, n_boot=n_boot, seed=seed)
+                entry[metric] = aggregate(rows, metric, n_boot=n_boot, seed=seed, program_key=program_key)
         summary[method] = entry
     return summary
 
