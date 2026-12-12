@@ -151,6 +151,19 @@ scored, sealed, pre-registered, or folded (for the reserve: once any pre-registr
 reserve run exists) and once the heldout part is generated. Each reset is recorded in
 "Deviations".
 
+`library reset --round N --confirm-reset` discards round N's library freeze so that a revised
+library can be frozen in its place. It is refused unless the round's only remaining ledger
+entries are its freezes and resets (no undiscarded submission, close, or generation, and
+nothing registered, scored, pre-registered, sealed, unsealed, or folded), while a later round's
+library is frozen, and, for the latest frozen round (whose grammar scores the reserve's
+novelty), while the reserve has an undiscarded pool. It moves the round's sealed novelty
+thresholds to `discarded/library_reset_KK/` and logs `library_reset` with the discarded
+library, grammar, and novelty hashes and commit; the round's earlier `library_frozen` entries
+stay in the ledger but no longer count, and the next `library freeze` computes thresholds for
+the new grammar. The ledger does not track training runs: runs trained on the discarded
+library are moved aside by hand (`register` refuses a checkpoint whose library hash is not the
+frozen one). Each library reset is recorded in "Deviations".
+
 ## Generation
 
 `generate` runs two parts, in either order and once each (`--part`); the heldout part can
@@ -497,12 +510,32 @@ draws. The single run's deviation log records this.
   comparison does not set it against round N−1's frozen library (the user's decision), so an
   outdated audit cannot authorize a changed library. Round 1's frozen library and its training
   are unchanged; its profile reproduces the review's measurements.
+- Round 1 restart (2026-12-11, the user's decision): with both round-1 pools empty after the
+  second reset and nothing of round 1 registered, scored, or pre-registered, round 1's tabular
+  training on library `4476ade0…` was stopped at step 26,743 and discarded (moved to
+  `artifacts/prior_rounds/superseded/`), and round 1's library was replaced before training
+  restarted from scratch. `library reset --round 1` discarded the old freeze (its novelty
+  thresholds moved to the sealed `discarded/library_reset_01/`), and the revised library was
+  frozen in its place. The revision applies the update policy's first-comparison procedure to
+  round 1 itself: the candidates unchanged, A, B, intermediate, and role-only were profiled
+  against the old library on the policy's exploration seeds; B was rejected by the cost
+  guardrail (2.27 times the old mean expression nodes against a cap of 2); and the
+  intermediate setting (every changed medium and complex grammar parameter halfway between the
+  old library and B) had the smallest summed distance outside the target bands on the
+  exploration seeds and on each of the three confirmation seed sets, passing every guardrail.
+  The rule for the confirmation sets (lowest mean distance among candidates passing on all
+  three) was written down after the exploration comparison and before any confirmation profile.
+  The top-level mixture, named programs, padding, small-P targets, and Stream-B fraction are
+  unchanged (`benchmarks/prior_rounds/library/round_01.md`, "How the grammar settings were
+  chosen"). This supersedes the plan, in the "Round 1, Stage 3" entry, to keep the step-45,000
+  tabular checkpoint of the old library. Fresh challenger and reserve-author sessions write both
+  pools after the re-freeze, so their novelty is scored under the new grammar.
 
 ## Ledger events
 
 `library_frozen`, `heldout_submitted`, `reserve_submitted`, `heldout_closed`,
 `reserve_closed`, `heldout_generated`, `reserve_generated`, `heldout_reset`, `reserve_reset`,
-`checkpoints_registered`,
+`library_reset`, `checkpoints_registered`,
 `val_scored`, `prereg_written`, `test_sealed`, `reserve_sealed`, `test_unsealed`,
 `reserve_unsealed`, `folded`. Each carries `round` (an integer, or `"reserve"`); the sealed
 and unseal entries carry the sealed evaluator's fields (run kind, tier, digests, code and

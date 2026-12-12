@@ -1,5 +1,7 @@
 # PFN prior rounds — implementation plan for Claude
 
+**Status.** Sections 3, 4 and 4.3 are implemented (`library profile`, `benchmarks/prior_rounds/update_policy.json`, designer paired feedback, baseline provenance). Round 1 was restarted on a revised library chosen by the first-comparison procedure of section 4.2: see the "Round 1 restart" deviation in `docs/design_notes/prior_rounds_protocol.md` and `benchmarks/prior_rounds/library/round_01.md`. The Round 1 figures below describe the library before that revision.
+
 **Goal.** Make each round's change to the training distribution deliberate, measurable and testable. Preserve useful one-variable, randomized, homogeneous and null studies. Find out when the sampler produces them accidentally, especially in regimes meant to teach multivariable adjustment and effect modification.
 
 **Scope.** Start with diagnostics and a reproducible comparison of candidate priors. Keep Round 1, active runs, frozen files, ledgers and scoring rules intact. This is a design handoff for the framework maintainer and prior designer. Keep it out of challenger and reserve-author inputs. No candidate below has been approved or trained.

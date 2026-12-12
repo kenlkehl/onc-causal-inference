@@ -234,6 +234,11 @@ with a test in `tests/test_rounds_barriers.py`, then rerun the self-test.
   first if its room remains). A reset is refused once the heldout part is generated or the
   round is scored, sealed, pre-registered, or folded.
 
+- *A frozen library must be replaced and nothing of its round is submitted, trained, or
+  scored.* Only with the user's approval: reset any pools first, then `PY -m oci.rounds library
+  reset --round N --confirm-reset`, a deviation entry, commit the revised library, and `library
+  freeze` again. Move run directories trained on the discarded library aside.
+
 - *The self-test fails.* Report the failing rows. Check that `claude` and `bwrap` are on
   `PATH`, that the workspace is on local disk (bubblewrap creates mount points in the working
   directory, which fails intermittently on network mounts such as sshfs), and whether managed

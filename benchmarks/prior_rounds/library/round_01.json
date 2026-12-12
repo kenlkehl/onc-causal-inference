@@ -1136,7 +1136,7 @@
   "regimes": [
    {
     "name": "simple",
-    "weight": 0.5,
+    "weight": 0.425,
     "roles": {
      "confounder": {
       "a": 2.0,
@@ -1179,26 +1179,26 @@
    },
    {
     "name": "medium",
-    "weight": 0.3,
+    "weight": 0.325,
     "roles": {
      "confounder": {
-      "a": 2.0,
-      "b": 3.0,
+      "a": 1.75,
+      "b": 3.5,
       "max": 10
      },
      "dual": {
-      "a": 3.0,
-      "b": 1.0,
+      "a": 2.5,
+      "b": 1.5,
       "max": 4
      },
      "modifier": {
-      "a": 2.0,
-      "b": 2.0,
+      "a": 1.75,
+      "b": 3.0,
       "max": 6
      },
      "prognostic": {
-      "a": 2.0,
-      "b": 2.0,
+      "a": 1.75,
+      "b": 3.0,
       "max": 8
      },
      "instrument": {
@@ -1215,33 +1215,38 @@
     "expressions": {
      "max_depth": 2,
      "leaf_prior": {
-      "a": 4.0,
-      "b": 1.5
+      "a": 3.0,
+      "b": 2.25
+     },
+     "op_alpha": {
+      "wsum": 2.4,
+      "mul": 0.85,
+      "if": 0.45
      }
     }
    },
    {
     "name": "complex",
-    "weight": 0.2,
+    "weight": 0.25,
     "roles": {
      "confounder": {
       "a": 1.5,
-      "b": 4.0,
+      "b": 5.5,
       "max": 30
      },
      "dual": {
       "a": 2.0,
-      "b": 2.0,
+      "b": 2.5,
       "max": 8
      },
      "modifier": {
       "a": 1.5,
-      "b": 3.0,
+      "b": 5.0,
       "max": 15
      },
      "prognostic": {
       "a": 1.5,
-      "b": 3.0,
+      "b": 5.0,
       "max": 20
      },
      "instrument": {
@@ -1266,8 +1271,13 @@
     "expressions": {
      "max_depth": 3,
      "leaf_prior": {
-      "a": 2.5,
-      "b": 2.0
+      "a": 2.25,
+      "b": 3.5
+     },
+     "op_alpha": {
+      "wsum": 2.4,
+      "mul": 0.85,
+      "if": 0.45
      }
     }
    }

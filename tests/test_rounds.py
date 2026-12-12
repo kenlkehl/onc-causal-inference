@@ -422,6 +422,66 @@ def test_library_freeze_needs_a_clean_committed_tree_and_logs_hashes(rounds, cap
         _submit(rounds.env, 1, tabular_spec(2), tmp=rounds.tmp, name="changed")
 
 
+def test_library_reset_discards_an_unused_freeze_so_a_revised_library_can_be_frozen(rounds, capsys):
+    env, tmp = rounds.env, rounds.tmp
+    log = sealed.SealedLog(sealed=True)
+    with pytest.raises(RoundsError, match="not frozen"):
+        cli.library_reset(env, 1, log, confirm=True)
+    first = _freeze(rounds)
+    novelty = env.sealed_round(1) / "novelty.json"
+    old_novelty = novelty.read_bytes()
+    with pytest.raises(RoundsError, match="--confirm-reset"):
+        cli.library_reset(env, 1, log)
+
+    # An undiscarded pool blocks the reset, in the round and in the reserve (scored under this grammar).
+    assert _submit(env, 1, tabular_spec(2), tmp=tmp, name="tab")[0]["accepted"]
+    with pytest.raises(RoundsError, match="heldout_submitted"):
+        cli.library_reset(env, 1, log, confirm=True)
+    heldout.reset(env, 1, log, confirm=True)
+    assert _submit(env, None, tabular_spec(7, treat_rate=0.43), tmp=tmp, name="res")[0]["accepted"]
+    with pytest.raises(RoundsError, match="reserve's novelty"):
+        cli.library_reset(env, 1, log, confirm=True)
+    heldout.reset(env, None, log, confirm=True)
+
+    entry = cli.library_reset(env, 1, log, confirm=True)
+    assert entry["discarded"] == "library_reset_01" and entry["moved"] == ["novelty.json"]
+    assert (entry["library_sha256"], entry["grammar_sha256"]) == (first["library_sha256"], first["grammar_sha256"])
+    assert not novelty.exists()
+    assert (env.sealed_round(1) / "discarded" / "library_reset_01" / "novelty.json").read_bytes() == old_novelty
+    assert state.last_event(env, "library_frozen", 1) is None and state.latest_frozen_round(env) is None
+    assert sum(e.get("event") == "library_frozen" for e in state.ledger(env)) == 1  # kept as written
+    with pytest.raises(RoundsError, match="not frozen"):
+        _submit(env, 1, tabular_spec(2), tmp=tmp, name="unfrozen")
+    with pytest.raises(RoundsError, match="not frozen"):
+        cli.library_reset(env, 1, log, confirm=True)
+
+    # A revised library freezes in its place, with thresholds computed for its grammar.
+    path = env.library_path(1)
+    library = json.loads(path.read_text())
+    library["grammar"]["regimes"][0]["weight"], library["grammar"]["regimes"][1]["weight"] = 0.4, 0.4
+    path.write_text(json.dumps(library))
+    second = _freeze(rounds)
+    assert second["library_sha256"] != first["library_sha256"]
+    assert second["grammar_sha256"] != first["grammar_sha256"]
+    assert novelty.is_file() and json.loads(novelty.read_text())["grammar"] == second["library_sha256"]
+    assert state.frozen_library(env, 1)["library_sha256"] == second["library_sha256"]
+    capsys.readouterr()
+    cli.status(env, log)
+    out = capsys.readouterr().out
+    assert "library_resets=1" in out and second["library_sha256"][:16] in out and not _FLOATS.search(out)
+    assert _submit(env, 1, tabular_spec(2), tmp=tmp, name="after")[0]["accepted"]
+
+    # Anything trained, scored, or frozen later keeps the freeze.
+    heldout.reset(env, 1, log, confirm=True)
+    state.log_event(env, "checkpoints_registered", 1, methods_sha256="0" * 64)
+    with pytest.raises(RoundsError, match="can no longer be reset .*checkpoints_registered"):
+        cli.library_reset(env, 1, log, confirm=True)
+    state.log_event(env, "library_frozen", 2, library_sha256="1" * 64)
+    with pytest.raises(RoundsError, match="later library is frozen .*round_02"):
+        cli.library_reset(env, 1, log, confirm=True)
+    assert state.frozen_library(env, 1)["library_sha256"] == second["library_sha256"]
+
+
 def test_cli_submit_kinds_are_the_program_kinds():
     assert KINDS == ("tabular", "record")
     parser = cli.build_parser()

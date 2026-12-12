@@ -73,7 +73,10 @@ The reserve is written once, after round 1's freeze (`reserve submit`, `reserve 
 `reserve generate`), and unsealed only with `unseal --reserve --confirm-reserve-unseal`. A pool
 authored under a faulty rule can be discarded before anything is scored (`heldout reset --round
 N --confirm-reset`, `reserve reset --confirm-reset`; a deviation in the protocol) and authored
-again by a fresh session; the discarded specs move to the sealed root's `discarded/`. Per-round
+again by a fresh session; the discarded specs move to the sealed root's `discarded/`. A frozen
+library with nothing of its round submitted, trained, or scored can likewise be replaced
+(`library reset --round N --confirm-reset`, then `library freeze` again; a deviation in the
+protocol). Per-round
 test results are development checkpoints; the reserve is the confirmatory measure. Round
 1 trains from scratch (45,000 tabular steps, then 1,500 Stage-3 steps); later rounds warm-start
 both models from the previous round (`TABULAR_INIT_FROM`, `MM_INIT_FROM`; about 10,000 tabular

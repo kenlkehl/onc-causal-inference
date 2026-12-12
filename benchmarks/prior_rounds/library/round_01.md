@@ -78,24 +78,101 @@ beta-geometric draws, truncated at the maximum shown.
 
 | Regime | Weight | Expression depth (max) | Leaf prior | Active columns (max per role) | Declared noise columns |
 |---|---|---|---|---|---|
-| `simple` | 0.5 | 1 | Beta(9, 1), mostly bare columns | confounder 4, dual 2, modifier 3, prognostic 3, instrument 2 | up to 6, Beta-geometric(0.5, 8) |
-| `medium` | 0.3 | 2 | Beta(4, 1.5) | confounder 10, dual 4, modifier 6, prognostic 8, instrument 3 | up to 12, Beta-geometric(1.5, 3) |
-| `complex` | 0.2 | 3 | Beta(2.5, 2) | confounder 30, dual 8, modifier 15, prognostic 20, instrument 6 | up to 120, Beta-geometric(1.2, 6); more missingness (MCAR, MAR, MNAR) |
+| `simple` | 0.425 | 1 | Beta(9, 1), mostly bare columns | confounder 4, dual 2, modifier 3, prognostic 3, instrument 2 | up to 6, Beta-geometric(0.5, 8) |
+| `medium` | 0.325 | 2 | Beta(3, 2.25) | confounder 10, dual 4, modifier 6, prognostic 8, instrument 3 | up to 12, Beta-geometric(1.5, 3) |
+| `complex` | 0.25 | 3 | Beta(2.25, 3.5) | confounder 30, dual 8, modifier 15, prognostic 20, instrument 6 | up to 120, Beta-geometric(1.2, 6); more missingness (MCAR, MAR, MNAR) |
 
-All three regimes favour short expressions, since a node is a leaf with
-probability equal to the leaf prior's mean. The medium and complex regimes
-still reach depth 2 and 3: interactions, thresholds, conjunctions, and
-`if` branches.
+Role-count parameters (beta-geometric `(a, b)`; a smaller `a` or a larger
+`b` gives more columns):
 
-The simple regime's role counts (confounder Beta-geometric(2, 3); modifier
-and prognostic (2, 1.5)) and its noise columns put its median program at
-about 6 columns. Program sizes, before padding:
+| Regime | Confounder | Dual | Modifier | Prognostic | Instrument |
+|---|---|---|---|---|---|
+| `simple` | (2, 3) | (5, 1) | (2, 1.5) | (2, 1.5) | (6, 1) |
+| `medium` | (1.75, 3.5) | (2.5, 1.5) | (1.75, 3) | (1.75, 3) | (4, 1) |
+| `complex` | (1.5, 5.5) | (2, 2.5) | (1.5, 5) | (1.5, 5) | (2, 2) |
 
-| Regime | Share with P ≤ 5 | Share with P ≤ 10 |
-|---|---|---|
-| `simple` | about 0.49 | about 0.91 |
-| `medium` | about 0.40 | about 0.74 |
-| `complex` | about 0.08 | about 0.23 |
+The medium and complex regimes raise three operator weights above the base
+grammar's: `wsum` 2.4 (base 0.8), `mul` 0.85 (base 0.5), and `if` 0.45
+(base 0.3). A weighted sum reads several columns in one node, so these
+regimes produce more equations with several inputs, and more products and
+branches. The simple regime keeps the base weights.
+
+A node is a leaf with probability equal to the leaf prior's mean: 0.9 in
+the simple regime, 0.57 in the medium regime, and 0.39 in the complex
+regime. The medium and complex regimes reach depth 2 and 3: interactions,
+thresholds, conjunctions, and `if` branches.
+
+The simple regime's role counts and its noise columns put its median
+program at about 6 columns. Program sizes, before padding (4,000 draws per
+regime):
+
+| Regime | Share with P ≤ 5 | Share with P ≤ 10 | Median P |
+|---|---|---|---|
+| `simple` | about 0.49 | about 0.91 | 6 |
+| `medium` | about 0.29 | about 0.66 | 8 |
+| `complex` | about 0.04 | about 0.15 | 22 |
+
+## How the grammar settings were chosen
+
+The regime weights, leaf priors, operator weights, and role counts of the
+medium and complex regimes were chosen with the update policy's
+first-comparison procedure (`benchmarks/prior_rounds/update_policy.json`,
+`library profile`). The starting point had regime weights 0.5/0.3/0.2, leaf
+priors Beta(4, 1.5) and Beta(2.5, 2), base operator weights, and role
+counts confounder (2, 3), dual (3, 1), modifier and prognostic (2, 2) in
+the medium regime and confounder (1.5, 4), dual (2, 2), modifier and
+prognostic (1.5, 3) in the complex regime. Its grammar draws were mostly
+one-variable studies: 39% read exactly one input, 5% read four or more,
+3% had an effect equation with two or more inputs, and 47% of intended
+crossovers had no realized effect.
+
+Five candidates were profiled under the round's training preset, on the
+policy's exploration seeds and then its three confirmation seed sets:
+
+- `unchanged`;
+- `A`: leaf priors Beta(2, 3) (medium) and Beta(2, 5) (complex), and
+  operator weights `wsum` 4, `mul` 1.2, `if` 0.6 in both;
+- `B`: A plus regime weights 0.35/0.35/0.30 and role counts confounder,
+  modifier, and prognostic (1.5, 4) and dual (2, 2) in the medium regime,
+  (1.5, 7) and (2, 3) in the complex regime;
+- `intermediate`: every changed parameter halfway between the starting
+  point and B (this library);
+- `role_only`: B's regime weights and role counts without A's expression
+  settings.
+
+On the exploration seeds B met every target band but failed the cost
+guardrail: its programs had 2.27 times the starting point's mean
+expression nodes, against a cap of 2, so the update rule rejected it.
+Of the other candidates, the intermediate setting had the smallest summed
+distance outside the target bands on the exploration seeds and on each
+confirmation set (2.88, 2.59, and 2.39 scaled units, against 3.78 to 4.08
+for A and 4.17 to 4.65 for `role_only`), passed every guardrail on all
+four seed sets, and moved each target's functional counterpart toward its
+band.
+
+Grammar draws (5,000 per seed set, 928 rows) and whole-library P (2,000
+studies, 48 rows), in percent. Each cell gives the starting point, then
+this library: the exploration seeds first, then the range over the three
+confirmation sets.
+
+| Measure | Target | Exploration | Confirmation sets |
+|---|---|---|---|
+| Reads four or more inputs | 20 to 35 | 5.0 → 16.0 | 4.9–5.4 → 14.7–15.5 |
+| Effect equation reads two or more inputs | at least 10 | 2.6 → 8.1 | 2.7–2.9 → 7.5–8.2 |
+| No realized effect among intended crossovers | at most 35 | 47.4 → 43.6 | 44.8–49.2 → 38.5–41.4 |
+| Reads exactly one input | at least 15 | 38.9 → 31.6 | 39.1–39.6 → 31.0–32.6 |
+| Whole library, P ≤ 5 | 10 to 20 | 17.0 → 15.5 | 15.7–17.3 → 14.0–15.6 |
+| Whole library, P ≤ 10 | 23 to 37 | 28.6 → 26.2 | 27.1–28.8 → 24.9–25.6 |
+| Four or more functionally effective inputs (500 draws) | counterpart | 3.6 → 10.6 | 2.8–5.0 → 10.6–13.2 |
+| Mean expression nodes | at most 2× | 4.4 → 6.9 | 4.5–4.6 → 6.7–6.8 |
+
+The intermediate setting leaves three targets short of their bands. The
+guardrails held: intentional null mass (25.4% → 25.8%), the simple regime's
+one-input share (49.4% → 49.2%), rows with propensity outside [0.05, 0.95]
+(6.6% → 6.8%), studies with a functional treatment input (69% → 70%) or
+effect input (54% → 55%), and Stream B binding (100%). The profiles and the
+comparison are private artifacts under
+`artifacts/prior_rounds/library_candidates/round_01/`.
 
 ## Padding
 
@@ -131,15 +208,15 @@ columns keeps all of them.
 
 | Measure | Target | Measured |
 |---|---|---|
-| Whole-library share with P ≤ 5 | 0.15 ± 0.05 | 0.170 |
-| Whole-library share with P ≤ 10 | 0.30 ± 0.07 | 0.286 |
+| Whole-library share with P ≤ 5 | 0.15 ± 0.05 | 0.155 |
+| Whole-library share with P ≤ 10 | 0.30 ± 0.07 | 0.262 |
 
 The measured values come from `library_small_p_fractions` over 2,000 studies
 on seeds 0 to 1,999. In that sample:
 
 - The branch shares were 0.40 grammar, 0.49 legacy, and 0.11 named.
 - The median P was 57.
-- The 90th percentile of P was about 1,450.
+- The 90th percentile of P was about 1,410.
 
 `tests/test_program_prior.py` checks the two targets.
 

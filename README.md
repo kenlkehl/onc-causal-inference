@@ -702,6 +702,7 @@ test feedback. A reserve written once by another isolated
 author is scored every round and stays sealed until the user unseals it; per-round
 test results are development checkpoints and the reserve is the confirmatory
 measure. A pool authored under a faulty rule can be reset before anything is
+scored, and a frozen library before anything of its round is submitted, trained, or
 scored. The round's mechanisms are then folded into the material later libraries
 may use (with any operator plugins they carry, which a library declares). The prior
 designer, challenger, and reserve author run as separate clean-room Claude Code

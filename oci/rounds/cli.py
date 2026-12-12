@@ -5,6 +5,7 @@ Commands (protocol: ``docs/design_notes/prior_rounds_protocol.md``)::
     status
     library check --round N            library freeze --round N
     library profile --round N [--library [LABEL=]PATH ...] [--against M] [--jobs J]
+    library reset --round N --confirm-reset
     heldout submit --round N --kind tabular|record --tag TAG FILE [--plugins DIR]
     heldout remaining --round N        heldout close --round N [--allow-short]
     heldout reset --round N --confirm-reset
@@ -87,7 +88,7 @@ def status(env: RoundsEnv, log: SealedLog) -> None:
             library=frozen[-1]["library_sha256"][:16] if frozen else "-",
             tabular_submitted=tab, tabular_accepted=tab_ok, record_submitted=rec, record_accepted=rec_ok,
             closed=has("heldout_closed", n), generated=",".join(generated) or "-",
-            resets=resets("heldout_reset", n),
+            resets=resets("heldout_reset", n), library_resets=resets(state.LIBRARY_RESET_EVENT, n),
             registered=has("checkpoints_registered", n), val_scored=has("val_scored", n),
             prereg=has("prereg_written", n), test_sealed=has("test_sealed", n),
             reserve_sealed=has("reserve_sealed", n),
@@ -416,6 +417,65 @@ def library_freeze(env: RoundsEnv, round_number: int, log: SealedLog) -> dict[st
     return entry
 
 
+LIBRARY_RESET_KEEPS = frozenset({"library_frozen", "heldout_reset", state.LIBRARY_RESET_EVENT})
+
+
+def library_reset(env: RoundsEnv, round_number: int, log: SealedLog, *, confirm: bool = False) -> dict[str, Any]:
+    """Discard round N's library freeze so a revised library can be frozen in its place.
+
+    Refused without ``confirm``; when the library is not frozen; when a later round's library
+    is frozen; when round N has any ledger event left besides its freezes and resets (an
+    undiscarded held-out submission, close, or generation, registered checkpoints, scoring,
+    pre-registration, sealing, unsealing, or folding); and, for the latest frozen round (whose
+    grammar scores the reserve's novelty), while the reserve has an undiscarded pool or any
+    other event. Moves the round's sealed novelty thresholds to
+    ``discarded/library_reset_KK/`` and logs ``library_reset`` with the discarded hashes;
+    :func:`oci.rounds.state.events` then ignores the round's earlier ``library_frozen``
+    entries. The ledger does not track training runs: runs trained on the discarded library
+    must be moved aside by hand (``register`` refuses a checkpoint whose library hash is not
+    the frozen one)."""
+
+    if not confirm:
+        raise RoundsError("a library reset discards the round's freeze and novelty thresholds; pass --confirm-reset")
+    frozen = state.last_event(env, "library_frozen", round_number)
+    if frozen is None:
+        raise RoundsError(f"the {round_label(round_number)} library is not frozen")
+    entries = state.effective_ledger(env)
+    later = sorted({int(e["round"]) for e in entries if e.get("event") == "library_frozen"
+                    and isinstance(e.get("round"), int) and int(e["round"]) > int(round_number)})
+    if later:
+        raise RoundsError(f"a later library is frozen ({', '.join(round_label(n) for n in later)})")
+    blockers = sorted({str(e.get("event")) for e in entries
+                       if e.get("round") == int(round_number) and e.get("event") not in LIBRARY_RESET_KEEPS})
+    if blockers:
+        raise RoundsError(f"the {round_label(round_number)} library can no longer be reset "
+                          f"({', '.join(blockers)}); reset the held-out pool first if it is only submitted")
+    if state.latest_frozen_round(env) == int(round_number):
+        reserve_events = sorted({str(e.get("event")) for e in entries
+                                 if e.get("round") == RESERVE and e.get("event") != "reserve_reset"})
+        if reserve_events:
+            raise RoundsError(f"the reserve's novelty was scored under this library ({', '.join(reserve_events)}); "
+                              "reset the reserve pool first")
+    env.require_sealed_root()
+    label = f"library_reset_{len(state.events(env, state.LIBRARY_RESET_EVENT, round_number)) + 1:02d}"
+    scope_dir = env.sealed_round(round_number)
+    target = scope_dir / "discarded" / label
+    if target.exists():
+        raise RoundsError(f"{label} already exists in the sealed scope")
+    moved = []
+    novelty = scope_dir / "novelty.json"
+    if novelty.is_file():
+        target.mkdir(parents=True)
+        novelty.replace(target / "novelty.json")
+        moved.append("novelty.json")
+    entry = state.log_event(env, state.LIBRARY_RESET_EVENT, round_number, discarded=label,
+                            library_sha256=frozen.get("library_sha256"), grammar_sha256=frozen.get("grammar_sha256"),
+                            novelty_sha256=frozen.get("novelty_sha256"), commit=frozen.get("commit"), moved=moved)
+    log.emit("library reset", round=int(round_number), discarded=label,
+             library_sha256=frozen.get("library_sha256"), grammar_sha256=frozen.get("grammar_sha256"))
+    return entry
+
+
 # ---------------------------------------------------------------------------
 # report
 
@@ -501,6 +561,11 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument("--small-p-draws", type=int, default=500, help="0 skips the small-P fractions")
     freeze = lsub.add_parser("freeze")
     freeze.add_argument("--round", type=int, required=True)
+    lreset = lsub.add_parser("reset", help="discard a round's library freeze so a revised library can be frozen "
+                                           "(nothing of the round may be submitted, trained, or scored)")
+    lreset.add_argument("--round", type=int, required=True)
+    lreset.add_argument("--confirm-reset", action="store_true",
+                        help="required: the freeze and its novelty thresholds are discarded")
     prof = lsub.add_parser("profile", help="what a library's training draws contain (private JSON and Markdown; "
                                            "the console prints aggregates and hashes only)")
     prof.add_argument("--round", type=int, required=True,
@@ -624,6 +689,8 @@ def run(args: argparse.Namespace, env: RoundsEnv) -> int:
             library_check(env, args.round, quantile_samples=args.quantile_samples, small_p_draws=args.small_p_draws)
         elif args.action == "profile":
             library_profile(env, args)
+        elif args.action == "reset":
+            library_reset(env, args.round, log, confirm=args.confirm_reset)
         else:
             library_freeze(env, args.round, log)
     elif command in ("heldout", "reserve"):
