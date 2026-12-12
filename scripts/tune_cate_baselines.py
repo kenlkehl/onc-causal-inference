@@ -1,24 +1,37 @@
 #!/usr/bin/env python
-"""Tune the classical CATE baselines on the heldout_bench validation arm.
+"""Tune the classical CATE baselines on visible validation data.
 
 The grid, the tuning-cohort rule, and the selection rule are pre-declared in a
-grid file (``benchmarks/baseline_tuning_v2.json``; schema
-``oci_baseline_tuning_v2``, or ``oci_baseline_tuning_v1`` for the earlier
-one-suite grid):
+grid file (``benchmarks/baseline_tuning_v2.json`` for the single sealed run, schema
+``oci_baseline_tuning_v2``; ``benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json``
+for the prior rounds, schema ``oci_baseline_tuning_v3``; ``oci_baseline_tuning_v1``
+for the earlier one-suite grid):
 
-* tuning cohorts: in every validation corpus, the ``draws_per_corpus`` DGP draws
-  with the smallest SHA-256 of ``salt:corpus_key:dgp`` (among the first
-  ``scheduled_draws`` draws when set, so draws appended later never enter), at
-  every context size; the criterion is scored on the tuning cohorts of the
-  grid's ``cells`` (all cells when unset);
-* suites: each featurizer of ``suites`` (v2) is tuned separately on its
+* sources: a suite reads the heldout_bench validation arm (``source: "heldout"``,
+  the default; designed draws only) or, in a v3 grid, a prior round's visible val
+  split of tabular cohorts (``source: "tabular"``: ``--round N`` or
+  ``--tabular-dir``, holding ``tabular/`` and ``tabular_oracle/``). One run tunes
+  suites of one source;
+* tuning cohorts: heldout, in every validation corpus the ``draws_per_corpus`` DGP
+  draws with the smallest SHA-256 of ``salt:corpus_key:dgp`` (among the first
+  ``scheduled_draws`` draws when set, so draws appended later never enter);
+  tabular, for every val spec the ``tabular_source.draws_per_spec`` draws with the
+  smallest SHA-256 of ``tabular_source.salt:spec_sha256:draw``; at every context
+  size; the criterion is scored on the tuning cohorts of the grid's ``cells``
+  (all cells when unset);
+* suites: each featurizer of ``suites`` (v2, v3) is tuned separately on its
   ``baselines`` (all candidates' baselines when unset), and its selected
-  baselines are named with the suite's ``name_suffix``;
+  baselines are named with the suite's ``name_suffix``; a v3 suite's own
+  ``candidates`` replace the grid's for the same baseline;
 * candidates: for each baseline, the product of its ``axes`` in the listed
   order (the first candidate is the setting before tuning);
 * selection: the lowest equal-weight mean of ``criterion`` over the scored
   tuning cohorts (estimand ``true_ite``); an earlier candidate within
-  ``tie_tolerance`` of the best wins.
+  ``tie_tolerance`` of the best wins. With ``selection_requires_splits`` (v3),
+  only candidates whose every tree stage can split at every size of the
+  suite's ``feasible_context_sizes`` and of its scored cohorts are eligible
+  (``cate_baselines.split_feasibility``, from settings and sizes alone); every
+  report lists each candidate's infeasible stages.
 
 ``run`` featurizes every tuning cohort once per suite (one task per corpus, so
 a GPU featurizer encodes each corpus once), fits every candidate on the cached
@@ -26,7 +39,8 @@ matrices (resumable; one file per candidate and cohort; a cohort's causal-forest
 candidates share one nuisance fit through ``predict_forest_family``), scores the frozen
 predictions against the validation oracle, and writes ``report.json``,
 ``report.md``, and the selected settings files (``baseline_hparams_selected.json``
-for a v1 grid, ``baseline_hparams_selected_<suite>.json`` for v2) with ``"status":
+for a v1 grid, ``baseline_hparams_selected_<suite>.json`` for v2 and v3, a v3
+suite naming the ``settings_file`` it replaces) with ``"status":
 "validation_tuned"``. The one-suite ``benchmarks/baseline_tuning_v1.json`` is
 archived: its methods file is gone, so ``run`` refuses it.
 ``--reuse-from`` copies the predictions of an earlier tuning run for every
@@ -39,11 +53,17 @@ afresh regardless.
 ``results.json`` (primary cells, true ITE) on the cohorts inside and outside the
 tuning subset.
 
-Only the validation arm is read; paths under a ``SEALED`` marker are refused.
+Only the validation arm and a round's val split are read; paths under a ``SEALED``
+marker are refused.
 
 Usage:
     python scripts/tune_cate_baselines.py run --out artifacts/heldout_eval/validation/baseline_tuning_two_suites \
         --jobs 14 --feature-jobs 1 --reuse-from artifacts/heldout_eval/validation/baseline_tuning_pool5000
+    python scripts/tune_cate_baselines.py run --grid benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json \
+        --suites text_stream,explicit_multimodal --out artifacts/prior_rounds/baseline_tuning/heldout \
+        --jobs 14 --feature-jobs 1
+    python scripts/tune_cate_baselines.py run --grid benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json \
+        --suites raw_x --round 1 --out artifacts/prior_rounds/baseline_tuning/raw_x --jobs 14
     python scripts/tune_cate_baselines.py holdout --results artifacts/heldout_eval/validation/pool5000_supplemented/results.json
 """
 
@@ -83,8 +103,10 @@ from oci.evaluation.sealed_report import PRIMARY_CELL, is_primary
 from oci.evaluation.tiers import assert_not_test_tier
 
 DEFAULT_GRID = REPO_ROOT / "benchmarks" / "baseline_tuning_v2.json"
-GRID_SCHEMAS = ("oci_baseline_tuning_v1", "oci_baseline_tuning_v2")
+GRID_SCHEMAS = ("oci_baseline_tuning_v1", "oci_baseline_tuning_v2", "oci_baseline_tuning_v3")
 DEFAULT_INPUT_ROOT = REPO_ROOT / "artifacts" / "heldout_2026-12-09"
+DEFAULT_ROUNDS_ROOT = REPO_ROOT / "artifacts" / "prior_rounds"
+SOURCES = ("heldout", "tabular")
 METRICS = ("cate_rmse", "het_skill", "centered_rmse", "ate_abs", "spearman")
 #: ``status`` of the settings files this script selects; the sealed test tier
 #: refuses any other (``oci.evaluation.sealed.TUNED_SETTINGS_STATUS``).
@@ -103,23 +125,40 @@ def load_grid(path: str | Path) -> tuple[dict[str, Any], str]:
         raise SystemExit(f"{path}: unexpected schema {grid.get('schema_version')!r}")
     if grid.get("arm") != "validation":
         raise SystemExit("baseline tuning reads only the validation arm")
+    v3 = grid["schema_version"] == "oci_baseline_tuning_v3"
+    for name, block in (grid.get("suites") or {}).items():
+        source = block.get("source", "heldout")
+        if source not in SOURCES or (source != "heldout" and not v3):
+            raise SystemExit(f"{path}: suite {name} has source {source!r}")
+    if v3 and any(b.get("source") == "tabular" for b in grid["suites"].values()):
+        if (grid.get("tabular_source") or {}).get("split") != "val":
+            raise SystemExit(f"{path}: tabular suites tune only on a round's visible val split")
     return grid, hashlib.sha256(raw).hexdigest()
 
 
 def grid_suites(grid: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """``suite -> {"featurizer", "name_suffix", "subdir"}`` (a v1 grid has one suite at the run root)."""
+    """``suite -> {"featurizer", "name_suffix", "subdir", "baselines", "source", "candidates",
+    "feasible_context_sizes", "settings_file"}`` (a v1 grid has one suite at the run root)."""
 
     if grid["schema_version"] == "oci_baseline_tuning_v1":
         return {"baselines": {"featurizer": _featurizer_entry(grid), "name_suffix": "", "subdir": "",
-                              "baselines": None}}
+                              "baselines": None, "source": "heldout", "candidates": None,
+                              "feasible_context_sizes": [], "settings_file": None}}
     return {name: {"featurizer": dict(block["featurizer"]), "name_suffix": str(block.get("name_suffix", "")),
-                   "subdir": name, "baselines": block.get("baselines")}
+                   "subdir": name, "baselines": block.get("baselines"),
+                   "source": str(block.get("source", "heldout")), "candidates": block.get("candidates"),
+                   "feasible_context_sizes": [int(n) for n in block.get("feasible_context_sizes", [])],
+                   "settings_file": block.get("settings_file")}
             for name, block in grid["suites"].items()}
 
 
-def suite_candidates(candidates: dict[str, list[dict[str, Any]]], block: dict[str, Any]) -> dict[str, list]:
-    """The candidates of the baselines a suite tunes (all of them unless the suite lists ``baselines``)."""
+def suite_candidates(grid: dict[str, Any], block: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """The expanded candidates of the baselines a suite tunes: the grid's, a suite's own ``candidates``
+    replacing the grid's of the same baseline, restricted to the suite's ``baselines`` when listed."""
 
+    merged = dict(grid["candidates"])
+    merged.update(block.get("candidates") or {})
+    candidates = expand_candidates({"candidates": merged})
     wanted = block.get("baselines")
     if wanted is None:
         return candidates
@@ -127,6 +166,15 @@ def suite_candidates(candidates: dict[str, list[dict[str, Any]]], block: dict[st
     if unknown:
         raise SystemExit(f"suite lists unknown baselines {unknown}")
     return {name: rows for name, rows in candidates.items() if name in wanted}
+
+
+def candidate_infeasible(entry: dict[str, Any], blocks: dict[str, Any], sizes: list[int]) -> list[str]:
+    """``stage:nN`` of the tree stages of one candidate that cannot split at a context size."""
+
+    from oci.evaluation.cate_baselines import split_feasibility
+
+    checks = split_feasibility({"learners": blocks, "baselines": [entry]}, sizes)
+    return [f"{c['stage']}:n{c['n_ctx']}" for c in checks if not c["feasible"]]
 
 
 def resolved_entry(entry: dict[str, Any], blocks: dict[str, Any]) -> str:
@@ -183,6 +231,20 @@ def tuning_specs(specs: list[CohortSpec], grid: dict[str, Any]) -> list[CohortSp
     return [s for s in specs if (s.corpus_key, s.dgp) in chosen]
 
 
+def tabular_tuning_specs(specs: list[Any], grid: dict[str, Any]) -> list[Any]:
+    """For every tabular spec, the ``tabular_source.draws_per_spec`` draws with the smallest SHA-256 of
+    ``salt:spec_sha256:draw``, at every context size."""
+
+    source = grid["tabular_source"]
+    salt, per_spec = str(source["salt"]), int(source["draws_per_spec"])
+    chosen: set[tuple[str, str]] = set()
+    for sha in sorted({s.spec_sha256 for s in specs}):
+        draws = sorted({s.draw for s in specs if s.spec_sha256 == sha})
+        ranked = sorted(draws, key=lambda d: hashlib.sha256(f"{salt}:{sha}:{d}".encode()).hexdigest())
+        chosen.update((sha, d) for d in ranked[:per_spec])
+    return [s for s in specs if (s.spec_sha256, s.draw) in chosen]
+
+
 def _safe(cohort_id: str) -> str:
     return cohort_id.replace("/", "__")
 
@@ -192,6 +254,30 @@ def _validation_specs(input_root: Path) -> tuple[HeldoutInputReader, list[Cohort
     specs = [s for s in reader.cohorts() if s.arm == "validation"]
     if not specs:
         raise SystemExit("no validation cohorts")
+    return reader, specs
+
+
+def _tabular_dir(args: argparse.Namespace) -> Path:
+    """A round's visible val split directory (``tabular/`` and ``tabular_oracle/``)."""
+
+    if bool(args.tabular_dir) == bool(args.round):
+        raise SystemExit("tabular suites need exactly one of --round N or --tabular-dir PATH")
+    if args.tabular_dir:
+        return Path(args.tabular_dir)
+    return Path(args.rounds_root) / f"round_{int(args.round):02d}" / "val"
+
+
+def _tabular_specs(split_dir: Path, grid: dict[str, Any]) -> tuple[Any, list[Any]]:
+    from oci.rounds.tabular import TabularCohortReader
+
+    split = grid["tabular_source"]["split"]
+    reader = TabularCohortReader(split_dir / "tabular")  # refuses paths under a SEALED marker
+    if reader.split != split:
+        raise SystemExit(f"{split_dir / 'tabular'} holds the {reader.split!r} split; tabular suites tune only on "
+                         f"{split!r}")
+    specs = reader.cohorts()
+    if not specs:
+        raise SystemExit("no tabular val cohorts")
     return reader, specs
 
 
@@ -213,10 +299,15 @@ def _featurizer_entry(grid: dict[str, Any]) -> dict[str, Any]:
     raise SystemExit(f"{grid['methods_file']} has no entry {grid['methods_entry']!r}")
 
 
-def _featurize_init(root: str, featurizer: dict[str, Any]) -> None:
+def _featurize_init(source: str, root: str, featurizer: dict[str, Any]) -> None:
     from oci.evaluation.sealed_methods import build_featurizer
 
-    _WORKER["reader"] = HeldoutInputReader(root, ["validation"])
+    if source == "tabular":
+        from oci.rounds.tabular import TabularCohortReader
+
+        _WORKER["reader"] = TabularCohortReader(root)
+    else:
+        _WORKER["reader"] = HeldoutInputReader(root, ["validation"])
     _WORKER["featurizer"] = build_featurizer(featurizer)
 
 
@@ -349,6 +440,33 @@ def load_validation_truths(
     return truths, hashes, cells
 
 
+def load_tabular_val_truths(
+    oracle_root: Path, specs: list[Any], reader: Any, frozen_digest: str, verified_digest: str
+) -> tuple[dict[str, CohortTruth], dict[str, str], dict[str, str]]:
+    """A round's val tabular truths (after the reader is closed and the predictions are frozen),
+    oracle file hashes, and each cohort's cell."""
+
+    from oci.rounds.tabular import load_tabular_truths
+
+    for spec in specs:
+        if spec.split != "val":
+            raise SystemExit(f"baseline tuning reads only a round's val split, not {spec.split!r}")
+    bundle = load_tabular_truths(oracle_root, specs, frozen_digest=frozen_digest, verified_digest=verified_digest,
+                                 reader=reader)
+    cells = {s.cohort_id: str(bundle.metadata[s.dgp_key].get("cell") or PRIMARY_CELL) for s in specs}
+    return bundle.truths, dict(bundle.hashes), cells
+
+
+def _predictions_digest(root: Path, paths: list[Path]) -> str:
+    """SHA-256 over ``relative path:file SHA-256`` of every prediction file, in path order."""
+
+    digest = hashlib.sha256()
+    for path in sorted(paths):
+        rel = path.relative_to(root).as_posix()
+        digest.update(f"{rel}:{hashlib.sha256(path.read_bytes()).hexdigest()}\n".encode())
+    return digest.hexdigest()
+
+
 def _summary(records: list[dict[str, Any]], n_boot: int) -> dict[str, Any]:
     return {m: aggregate(records, m, n_boot=n_boot) for m in METRICS}
 
@@ -377,7 +495,7 @@ def _reuse_index(reuse_dir: Path) -> dict[str, Any]:
     for suite, block in suites.items():
         base = reuse_dir / block["subdir"] if block["subdir"] else reuse_dir
         entries = {}
-        for baseline, rows in expand_candidates(grid).items():
+        for baseline, rows in suite_candidates(grid, block).items():
             for index, row in enumerate(rows):
                 entries.setdefault(resolved_entry(row["entry"], grid["blocks"]),
                                    base / "predictions" / baseline / f"c{index:02d}")
@@ -391,34 +509,51 @@ def cmd_run(args: argparse.Namespace) -> int:
     from oci.evaluation import cate_baselines
 
     grid, grid_sha = load_grid(args.grid)
-    candidates = expand_candidates(grid)
     suites = grid_suites(grid)
-    if args.only:
-        wanted = [n.strip() for n in args.only.split(",") if n.strip()]
-        unknown = sorted(set(wanted) - set(candidates))
-        if unknown:
-            raise SystemExit(f"unknown baselines {unknown}")
-        candidates = {k: v for k, v in candidates.items() if k in wanted}
     if args.suites:
         wanted = [n.strip() for n in args.suites.split(",") if n.strip()]
         unknown = sorted(set(wanted) - set(suites))
         if unknown:
             raise SystemExit(f"unknown suites {unknown}")
         suites = {k: v for k, v in suites.items() if k in wanted}
+    sources = sorted({block["source"] for block in suites.values()})
+    if len(sources) > 1:
+        by_source = {s: ",".join(n for n, b in suites.items() if b["source"] == s) for s in sources}
+        raise SystemExit("the suites read different sources; tune them in separate runs: "
+                         + "; ".join(f"--suites {names} ({source})" for source, names in by_source.items()))
+    source = sources[0]
+    suite_rows = {suite: suite_candidates(grid, block) for suite, block in suites.items()}
+    all_baselines = {name for rows in suite_rows.values() for name in rows}
+    if args.only:
+        wanted = [n.strip() for n in args.only.split(",") if n.strip()]
+        unknown = sorted(set(wanted) - all_baselines)
+        if unknown:
+            raise SystemExit(f"unknown baselines {unknown}")
+        suite_rows = {suite: {k: v for k, v in rows.items() if k in wanted} for suite, rows in suite_rows.items()}
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     input_root = Path(args.input_root)
-    reader, specs = _validation_specs(input_root)
-    subset = tuning_specs(specs, grid)
+    if source == "tabular":
+        split_dir = _tabular_dir(args)
+        reader, specs = _tabular_specs(split_dir, grid)
+        subset = tabular_tuning_specs(specs, grid)
+        worker_root = str(split_dir / "tabular")
+    else:
+        if args.round or args.tabular_dir:
+            raise SystemExit("--round and --tabular-dir apply to tabular suites only")
+        reader, specs = _validation_specs(input_root)
+        subset = tuning_specs(specs, grid)
+        worker_root = str(input_root)
     if args.limit_cohorts:
         subset = subset[: args.limit_cohorts]
-    print(f"tuning cohorts: {len(subset)} of {len(specs)} validation cohorts; suites: {', '.join(suites)}; "
-          f"candidates per suite: {sum(len(v) for v in candidates.values())}", flush=True)
+    print(f"tuning cohorts: {len(subset)} of {len(specs)} {source} validation cohorts; suites: "
+          f"{', '.join(suites)}; candidates per suite: "
+          f"{', '.join(f'{k} {sum(len(v) for v in rows.values())}' for k, rows in suite_rows.items())}", flush=True)
     (out / "tuning_cohorts.json").write_text(json.dumps([s.cohort_id for s in subset], indent=1), encoding="utf-8")
     reuse = _reuse_index(Path(args.reuse_from)) if args.reuse_from else {}
     refit = {n.strip() for n in (args.refit or "").split(",") if n.strip()}
-    if refit - set(candidates):
-        raise SystemExit(f"unknown baselines in --refit: {sorted(refit - set(candidates))}")
+    if refit - all_baselines:
+        raise SystemExit(f"unknown baselines in --refit: {sorted(refit - all_baselines)}")
     ctx = mp.get_context("spawn")
     blocks = grid["blocks"]
     tasks: list[tuple] = []
@@ -436,7 +571,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             t0 = time.time()
             jobs = max(1, min(args.feature_jobs or args.jobs, len(groups)))
             with ProcessPoolExecutor(max_workers=jobs, mp_context=ctx, initializer=_featurize_init,
-                                     initargs=(str(input_root), block["featurizer"])) as pool:
+                                     initargs=(source, worker_root, block["featurizer"])) as pool:
                 done = 0
                 for n in pool.map(_featurize_task, list(groups.values()), [str(features)] * len(groups)):
                     done += n
@@ -445,23 +580,23 @@ def cmd_run(args: argparse.Namespace) -> int:
         donor = next((r for r in reuse.values() if _same_featurizer(r["featurizer"], block["featurizer"])), None)
         same: dict[str, bool] = {}
         reused[suite] = 0
-        for baseline, rows in suite_candidates(candidates, block).items():
+        for baseline, rows in suite_rows[suite].items():
             for index, row in enumerate(rows):
-                source = (donor["entries"].get(resolved_entry(row["entry"], blocks))
-                          if donor and baseline not in refit else None)
+                donor_dir = (donor["entries"].get(resolved_entry(row["entry"], blocks))
+                             if donor and baseline not in refit else None)
                 for spec in subset:
                     name = f"{_safe(spec.cohort_id)}.npz"
                     path = base / "predictions" / baseline / f"c{index:02d}" / name
                     if path.is_file():
                         continue
-                    if source is not None and (source / name).is_file():
+                    if donor_dir is not None and (donor_dir / name).is_file():
                         if spec.cohort_id not in same:
                             donor_features = donor["features"] / name
                             same[spec.cohort_id] = donor_features.is_file() and _same_features(
                                 features / name, donor_features)
                         if same[spec.cohort_id]:
                             path.parent.mkdir(parents=True, exist_ok=True)
-                            shutil.copyfile(source / name, path)
+                            shutil.copyfile(donor_dir / name, path)
                             reused[suite] += 1
                             continue
                     if row["entry"].get("type") == "causal_forest":
@@ -492,15 +627,32 @@ def cmd_run(args: argparse.Namespace) -> int:
                     print(f"fitted {done}/{len(tasks)} ({rate * 60:.1f}/min, "
                           f"{(len(tasks) - done) / max(rate, 1e-9) / 60:.0f} min left)", flush=True)
 
-    reader.freeze()
-    truths, oracle_hashes, cells = load_validation_truths(input_root, subset)
+    predictions_sha256 = None
+    if source == "tabular":
+        prediction_files = [out / suites[suite]["subdir"] / "predictions" / baseline / f"c{index:02d}"
+                            / f"{_safe(spec.cohort_id)}.npz"
+                            for suite, rows_by in suite_rows.items() for baseline, rows in rows_by.items()
+                            for index in range(len(rows)) for spec in subset]
+        predictions_sha256 = _predictions_digest(out, prediction_files)
+        reader.freeze()
+        truths, oracle_hashes, cells = load_tabular_val_truths(
+            split_dir / "tabular_oracle", subset, reader, predictions_sha256,
+            _predictions_digest(out, prediction_files))
+    else:
+        reader.freeze()
+        truths, oracle_hashes, cells = load_validation_truths(input_root, subset)
     keep_cells = grid.get("cells")
     scored = [s for s in subset if keep_cells is None or cells[s.cohort_id] in keep_cells]
+    require_splits = bool(grid.get("selection_requires_splits"))
     report: dict[str, Any] = {
         "schema_version": "oci_baseline_tuning_report_v2",
         "preprocessing": cate_baselines.PREPROCESSING_VERSION,
         "grid_sha256": grid_sha,
         "grid": str(Path(args.grid).resolve().relative_to(REPO_ROOT)) if Path(args.grid).resolve().is_relative_to(REPO_ROOT) else str(args.grid),
+        "source": source,
+        "tabular_dir": str(split_dir) if source == "tabular" else None,
+        "predictions_sha256": predictions_sha256,
+        "selection_requires_splits": require_splits,
         "manifest_sha256": reader.manifest_sha256(),
         "oracle_sha256": hashlib.sha256(json.dumps(oracle_hashes, sort_keys=True).encode()).hexdigest(),
         "tuning_cohorts": [s.cohort_id for s in subset],
@@ -524,10 +676,12 @@ def cmd_run(args: argparse.Namespace) -> int:
     selected: dict[str, list[dict[str, Any]]] = {}
     for suite, block in suites.items():
         base = out / block["subdir"] if block["subdir"] else out
+        sizes = sorted(set(block["feasible_context_sizes"]) | {int(s.n_ctx) for s in scored})
         suite_report: dict[str, Any] = {"featurizer": block["featurizer"], "name_suffix": block["name_suffix"],
+                                        "settings_file": block["settings_file"], "feasibility_sizes": sizes,
                                         "baselines": {}}
         selected[suite] = []
-        for baseline, rows in suite_candidates(candidates, block).items():
+        for baseline, rows in suite_rows[suite].items():
             results = []
             for index, row in enumerate(rows):
                 records = []
@@ -541,10 +695,15 @@ def cmd_run(args: argparse.Namespace) -> int:
                         prop=data.get("prop"),
                     )
                     records.append(cohort_metrics(pred, truths[spec.cohort_id]))
+                infeasible = candidate_infeasible(row["entry"], blocks, sizes)
                 results.append({"index": index, "label": row["label"], "entry": row["entry"],
+                                "infeasible_splits": infeasible, "eligible": not (require_splits and infeasible),
                                 "summary": _summary(records, args.n_boot), "records": records})
-            best_value = min(r["summary"][crit]["mean"] for r in results)
-            chosen = next(r for r in results
+            eligible = [r for r in results if r["eligible"]]
+            if not eligible:
+                raise SystemExit(f"{suite}: no candidate of {baseline} can split at every context size {sizes}")
+            best_value = min(r["summary"][crit]["mean"] for r in eligible)
+            chosen = next(r for r in eligible
                           if r["summary"][crit]["mean"] <= best_value + float(grid["tie_tolerance"]))
             diff = None
             if chosen["index"] != 0:
@@ -588,14 +747,16 @@ def _selected_spec(grid: dict[str, Any], entries: list[dict[str, Any]], grid_sha
             if isinstance(entry.get(key), str):
                 used[entry[key]] = grid["blocks"][entry[key]]
         baselines.append(entry)
-    featurizer = grid_suites(grid)[suite]["featurizer"]["factory"]
+    block = grid_suites(grid)[suite]
+    featurizer = block["featurizer"]["factory"]
+    target = f" Replaces {block['settings_file']}." if block.get("settings_file") else ""
     return {
         "schema_version": "oci_cate_baselines_v1",
         "status": TUNED_STATUS,
         "rule": "Classical CATE baselines for foundation-model evaluations. Change only on the validation tier; "
                 "the SHA-256 of this file is recorded with every validation and sealed result. Selected by "
                 f"scripts/tune_cate_baselines.py from {grid_path} (SHA-256 {grid_sha}), suite {suite} "
-                f"(featurizer {featurizer}).",
+                f"(featurizer {featurizer}, source {block['source']}).{target}",
         "learners": dict(sorted(used.items())),
         "baselines": baselines,
     }
@@ -628,6 +789,8 @@ def _report_markdown(report: dict[str, Any]) -> str:
                       "|---:|---|" + "---:|" * len(METRICS)]
             for cand in entry["candidates"]:
                 mark = " **(selected)**" if cand["index"] == entry["selected_index"] else ""
+                if cand.get("infeasible_splits"):
+                    mark += f" (cannot split: {', '.join(cand['infeasible_splits'])})"
                 lines.append(f"| {cand['index']} | {cand['label']}{mark} | "
                              + " | ".join(_fmt(cand["summary"][m]) for m in METRICS) + " |")
             if entry["selected_minus_before"]:
@@ -668,7 +831,12 @@ def build_parser() -> argparse.ArgumentParser:
     run = sub.add_parser("run", help="featurize, fit every candidate, score, select")
     run.add_argument("--out", required=True)
     run.add_argument("--grid", default=str(DEFAULT_GRID))
-    run.add_argument("--input-root", default=str(DEFAULT_INPUT_ROOT))
+    run.add_argument("--input-root", default=str(DEFAULT_INPUT_ROOT), help="heldout_bench export (heldout suites)")
+    run.add_argument("--round", type=int, default=0,
+                     help="tabular suites: the round whose visible val split is read (ROUNDS_ROOT/round_NN/val)")
+    run.add_argument("--rounds-root", default=str(DEFAULT_ROUNDS_ROOT))
+    run.add_argument("--tabular-dir", default=None,
+                     help="tabular suites: a val split directory holding tabular/ and tabular_oracle/")
     run.add_argument("--jobs", type=int, default=4, help="fitting workers")
     run.add_argument("--feature-jobs", type=int, default=0,
                      help="featurizing workers, one corpus each (default --jobs; 1 for a GPU featurizer)")

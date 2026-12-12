@@ -334,6 +334,12 @@ def evaluate_val(env: RoundsEnv, round_number: int, log: sealed.SealedLog, *, jo
         raise RoundsError("generate the val split first")
     heldout.require_complete(env, round_number, "val", log)
     methods_spec, methods_sha = load_round_methods(env, round_number)
+    from oci.rounds.prereg import tuning_hint, untuned_baseline_settings
+
+    untuned = untuned_baseline_settings(env, methods_spec)
+    if untuned:  # visible val is scored with interim settings; prereg and seal-run refuse them
+        print("note: baseline settings not tuned on validation data (prereg and seal-run refuse them; "
+              f"{tuning_hint()}):\n  " + "\n  ".join(untuned), flush=True)
     kind = make_kind(env, round_number, "val")
     paths = kind.paths()
     reader = kind.reader(paths)
@@ -366,9 +372,10 @@ def seal_run(env: RoundsEnv, round_number: int, split: str, *, jobs: int = 1,
         raise RoundsError(f"{sealed.FREEZE_FILE} is missing: run `python -m heldout_bench.cli freeze`, commit it, "
                           "and write the pre-registration again before a sealed round run")
     methods_spec, methods_sha = load_round_methods(env, round_number)
-    heldout.require_complete(env, None if split == RESERVE else round_number, split, log)
-    from oci.rounds.prereg import baseline_settings_note
+    from oci.rounds.prereg import baseline_settings_note, require_tuned_baseline_settings
 
+    require_tuned_baseline_settings(env, methods_spec, f"a sealed {split} run")
+    heldout.require_complete(env, None if split == RESERVE else round_number, split, log)
     note = baseline_settings_note(env, round_number)
     if note:
         print(note, flush=True)

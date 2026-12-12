@@ -192,3 +192,185 @@ def test_reuse_refuses_predictions_made_under_other_preprocessing(tmp_path, dono
     (tmp_path / "report.json").write_text(json.dumps(report))
     with pytest.raises(SystemExit, match="cannot be reused"):
         tune._reuse_index(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# The prior rounds' tuning grid (raw-X tabular suite, text-stream and explicit heldout suites)
+
+ROUNDS_GRID = REPO / "benchmarks" / "prior_rounds" / "baseline_tuning_rounds_2026-12-11.json"
+
+
+def _resolved_setting(entry, blocks):
+    entry = dict(entry)
+    if entry["type"] in ("aipw_constant", "r_learner", "dr_learner"):
+        entry.setdefault("propensity_clip", list(PROPENSITY_CLIP))
+    for key in ("nuisance_params", "final_params", "forest_params"):
+        if isinstance(entry.get(key), str):
+            entry[key] = blocks[entry[key]]
+    return json.dumps(entry, sort_keys=True)
+
+
+def test_rounds_grid_declares_the_scored_context_sizes_and_every_baseline_can_split():
+    from heldout_bench.registry import CONTEXT_SIZES
+    from oci.rounds.methods import ROUND_FEATURE_PRESET
+
+    grid, digest = tune.load_grid(ROUNDS_GRID)
+    assert len(digest) == 64 and grid["selection_requires_splits"] is True
+    suites = tune.grid_suites(grid)
+    assert set(suites) == {"raw_x", "text_stream", "explicit_multimodal"}
+    program = json.loads((REPO / "benchmarks" / "prior_rounds" / "program.json").read_text())
+    assert suites["raw_x"]["source"] == "tabular" and suites["raw_x"]["name_suffix"] == "_raw_x"
+    assert suites["raw_x"]["feasible_context_sizes"] == program["tabular"]["n_ctx_grid"]
+    assert grid["tabular_source"]["split"] == "val"
+    assert 0 < grid["tabular_source"]["draws_per_spec"] < program["draws_per_spec"]
+    for name in ("text_stream", "explicit_multimodal"):
+        assert suites[name]["source"] == "heldout" and suites[name]["feasible_context_sizes"] == list(CONTEXT_SIZES)
+    assert suites["explicit_multimodal"]["featurizer"]["kwargs"] == {"feature_preset": ROUND_FEATURE_PRESET}
+    # The heldout suites keep the single run's tuning cohorts (same salt and schedule).
+    v2, _ = tune.load_grid(tune.DEFAULT_GRID)
+    assert all(grid[k] == v2[k] for k in ("salt", "draws_per_corpus", "scheduled_draws", "cells", "criterion"))
+    for suite, block in suites.items():
+        sizes = block["feasible_context_sizes"]
+        for baseline, rows in tune.suite_candidates(grid, block).items():
+            for row in rows:
+                built = build_baselines({"learners": grid["blocks"], "baselines": [row["entry"]]})
+                assert built[0].name == baseline
+            feasible = [r for r in rows if not tune.candidate_infeasible(r["entry"], grid["blocks"], sizes)]
+            assert feasible, (suite, baseline)
+            first = rows[0]["entry"]
+            if first.get("final") == "hgb" or first["type"] == "causal_forest":
+                # Row-scaled leaves (the boosting final stage's included) are among the feasible candidates.
+                key = "forest_params" if first["type"] == "causal_forest" else "final_params"
+                scaled = [r for r in feasible if isinstance(grid["blocks"][r["entry"][key]]["min_samples_leaf"], dict)]
+                assert scaled, (suite, baseline)
+
+
+def test_rounds_settings_files_are_candidates_of_their_suites():
+    from oci.rounds import methods
+
+    grid, _ = tune.load_grid(ROUNDS_GRID)
+    suites = tune.grid_suites(grid)
+    referenced = {e["spec"] for e in methods.HELDOUT_BASELINES}
+    referenced.add("benchmarks/prior_rounds/baseline_hparams_raw_x.json")
+    assert {b["settings_file"] for b in suites.values()} == referenced
+    for block in suites.values():
+        settings = json.loads((REPO / block["settings_file"]).read_text())
+        assert settings["status"] in ("interim_untuned", tune.TUNED_STATUS)
+        rows_by = tune.suite_candidates(grid, block)
+        suffix = block["name_suffix"]
+        assert [b["name"] for b in settings["baselines"]] == [n + suffix for n in rows_by]
+        for entry in settings["baselines"]:
+            base = entry["name"][: len(entry["name"]) - len(suffix)]
+            options = {_resolved_setting(dict(r["entry"], name=entry["name"]), grid["blocks"]) for r in rows_by[base]}
+            assert _resolved_setting(entry, settings["learners"]) in options, entry["name"]
+        if settings["status"] == "interim_untuned":  # before tuning, the settings are each suite's first candidates
+            for entry in settings["baselines"]:
+                first = rows_by[entry["name"][: len(entry["name"]) - len(suffix)]][0]["entry"]
+                assert (_resolved_setting(entry, settings["learners"])
+                        == _resolved_setting(dict(first, name=entry["name"]), grid["blocks"]))
+
+
+def test_rounds_heldout_settings_start_from_the_single_runs_values():
+    for shared, rounds_file in (("baseline_hparams.json", "baseline_hparams_text_stream.json"),
+                                ("baseline_hparams_explicit.json", "baseline_hparams_explicit.json")):
+        a = json.loads((REPO / "benchmarks" / shared).read_text())
+        b = json.loads((REPO / "benchmarks" / "prior_rounds" / rounds_file).read_text())
+        if b["status"] == "interim_untuned":
+            assert (a["learners"], a["baselines"]) == (b["learners"], b["baselines"])
+
+
+def test_tuning_run_refuses_suites_of_two_sources(tmp_path):
+    with pytest.raises(SystemExit, match="separate runs"):
+        tune.main(["run", "--grid", str(ROUNDS_GRID), "--out", str(tmp_path / "out")])
+    with pytest.raises(SystemExit, match="exactly one of --round"):
+        tune.main(["run", "--grid", str(ROUNDS_GRID), "--suites", "raw_x", "--out", str(tmp_path / "out")])
+
+
+def _tabular_val_split(split_dir: Path, *, split: str = "val", draws: int = 3) -> None:
+    import causal_programs as cp
+    from oci.rounds import heldout, state
+    from oci.rounds.tabular import generate_tabular
+
+    records = []
+    for p in (2, 3):
+        roles = ["confounder", "modifier"] + ["noise"] * (p - 2)
+        spec = {"schema": "causal_program_v1", "kind": "tabular", "cell": "primary",
+                "columns": [{"name": f"x{i}", "type": "continuous_gaussian", "role": r} for i, r in enumerate(roles)],
+                "treatment": {"op": "col", "name": "x0"}, "outcome": {"op": "col", "name": "x0"},
+                "effect": {"op": "col", "name": "x1"}, "link": "logit",
+                "targets": {"treat_rate": 0.45, "control_risk": 0.4, "regime": "benefit", "effect_size": 0.5}}
+        records.append({"spec_sha256": cp.program_sha256(spec), "kind": "tabular", "tag": "interaction",
+                        "dl_bucket": "x", "p": heldout.feature_count(cp.canonicalize(spec)), "p_bucket": "p",
+                        "spec": spec, "plugins": False})
+    settings = {"query_rows": 30, "context_pool": 120, "n_ctx_grid": [40, 120], "min_arm_rows": 2}
+    generate_tabular(records, input_dir=split_dir / "tabular", oracle_dir=split_dir / "tabular_oracle",
+                     entropy="e" * 64, round_number=1, split=split, draws=draws, settings=settings, sealed=False,
+                     load_plugins=lambda record: state.plugins_loaded([]))
+
+
+def test_tabular_tuning_subset_takes_the_declared_draws_of_every_spec(tmp_path):
+    from oci.rounds.tabular import TabularCohortReader
+
+    _tabular_val_split(tmp_path / "val")
+    grid, _ = tune.load_grid(ROUNDS_GRID)
+    specs = TabularCohortReader(tmp_path / "val" / "tabular").cohorts()
+    subset = tune.tabular_tuning_specs(specs, grid)
+    assert tune.tabular_tuning_specs(list(reversed(specs)), grid) == [s for s in reversed(specs) if s in subset]
+    per_spec = {}
+    for s in subset:
+        per_spec.setdefault(s.spec_sha256, set()).add(s.draw)
+    assert len(per_spec) == 2 and all(len(d) == grid["tabular_source"]["draws_per_spec"] for d in per_spec.values())
+    assert {s.n_ctx for s in subset} == {s.n_ctx for s in specs}
+
+
+def test_tabular_tuning_refuses_a_split_other_than_val(tmp_path):
+    _tabular_val_split(tmp_path / "test", split="test", draws=1)
+    grid, _ = tune.load_grid(ROUNDS_GRID)
+    with pytest.raises(SystemExit, match="tune only on 'val'"):
+        tune._tabular_specs(tmp_path / "test", grid)
+    (tmp_path / "SEALED").write_text("sealed\n")
+    with pytest.raises(Exception, match="SEALED|sealed"):
+        tune._tabular_specs(tmp_path / "test", grid)
+
+
+def test_tabular_tuning_run_selects_only_candidates_that_can_split(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    split_dir = tmp_path / "round_01" / "val"
+    _tabular_val_split(split_dir)
+    rounds_grid, _ = tune.load_grid(ROUNDS_GRID)
+    grid = {k: rounds_grid[k] for k in ("schema_version", "rule", "arm", "salt", "draws_per_corpus",
+                                        "scheduled_draws", "cells", "criterion", "tie_tolerance",
+                                        "selection_requires_splits", "tabular_source")}
+    raw_x = dict(rounds_grid["suites"]["raw_x"], baselines=["arm_mean", "causal_forest"], candidates={},
+                 feasible_context_sizes=[40, 120])
+    grid["suites"] = {"raw_x": raw_x}
+    grid["blocks"] = {"leaf25": {"n_estimators": 24, "min_samples_leaf": 25},
+                      "leaf_sqrt": {"n_estimators": 24, "min_samples_leaf": {"coef": 0.35, "power": 0.5, "min": 3}}}
+    grid["candidates"] = {"arm_mean": {"type": "arm_mean"},
+                          "causal_forest": {"type": "causal_forest",
+                                            "axes": {"forest_params": ["leaf25", "leaf_sqrt"]}}}
+    grid_path = tmp_path / "grid.json"
+    grid_path.write_text(json.dumps(grid))
+    out = tmp_path / "out"
+    env = dict(os.environ, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
+               CUDA_VISIBLE_DEVICES="")
+    result = subprocess.run(
+        [sys.executable, str(REPO / "scripts" / "tune_cate_baselines.py"), "run", "--grid", str(grid_path),
+         "--suites", "raw_x", "--round", "1", "--rounds-root", str(tmp_path), "--out", str(out), "--jobs", "2",
+         "--n-boot", "20"], capture_output=True, text=True, env=env, timeout=600)
+    assert result.returncode == 0, result.stderr[-3000:]
+    report = json.loads((out / "report.json").read_text())
+    assert report["source"] == "tabular" and len(report["predictions_sha256"]) == 64
+    assert len({c.rsplit("/", 1)[0] for c in report["tuning_cohorts"]}) == 4  # 2 specs x 2 draws
+    forest = report["suites"]["raw_x"]["baselines"]["causal_forest_raw_x"]
+    first, second = forest["candidates"]
+    assert first["infeasible_splits"] == ["forest:n40", "forest:n120"] and not first["eligible"]
+    assert second["infeasible_splits"] == [] and second["eligible"] and forest["selected_index"] == 1
+    selected = json.loads((out / "baseline_hparams_selected_raw_x.json").read_text())
+    assert selected["status"] == tune.TUNED_STATUS
+    assert "Replaces benchmarks/prior_rounds/baseline_hparams_raw_x.json" in selected["rule"]
+    assert [b.name for b in build_baselines(selected)] == ["arm_mean_raw_x", "causal_forest_raw_x"]
+    assert "cannot split: forest:n40, forest:n120" in (out / "report.md").read_text()

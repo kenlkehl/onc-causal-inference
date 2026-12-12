@@ -62,7 +62,7 @@ training does.
 | 3. Train the tabular model, then Stage 3 | `ROUND=NN STAGE=both ./scripts/train_programs_round.sh` (on the GPU host) | GPU |
 | 4. The held-out challenger writes and submits programs; close the round | `barrier run --role heldout-challenger --round N` (it runs `heldout submit`), `heldout remaining`, `heldout close --round N` | |
 | 5. Generate cohorts | `generate --round N --split val`, `--split test` | LLM (rendering, once) |
-| 6. Register the checkpoints and score val | `register --round N --tabular RUN [--multimodal RUN]`, `evaluate --round N` | |
+| 6. Register the checkpoints, score val, and tune the baseline settings (see Baseline settings) | `register --round N --tabular RUN [--multimodal RUN]`, `evaluate --round N`, `scripts/tune_cate_baselines.py run --grid benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json` | GPU (explicit features), commit |
 | 7. Pre-register, then seal the test split and the reserve | `prereg --round N`, `seal-run --round N --split test`, `--split reserve` | commit |
 | 8. Unseal the round's test split | `unseal --round N` | |
 | 9. Aggregate feedback | `report --audience designer`, `--audience challenger` | |
@@ -121,14 +121,18 @@ generated reserve's completeness counts, and a sealed run refuses when they no l
 heterogeneity skill against zero and against the comparator causal forest (`causal_forest_raw_x`
 on tabular cohorts, `causal_forest_explicit` on rendered records), and the paired difference
 between the round-N and round-(N−1) model of each family (skill and CATE RMSE), which measures
-what round N's prior added on mechanisms new to both. Every endpoint and slice also reports a
-separately named program-level interval (`program_ci_low`, `program_ci_high`, `program_p_value`,
-with `programs` and `program_clusters`; Holm-adjusted as their own family for the endpoints): a
-nested bootstrap that resamples record programs, then patient worlds within each program, so
-that a record program's draws on several worlds count once. Tabular cohorts already cluster by
-spec and designed draws keep their world clusters, so without record-program draws it equals the
-cluster-bootstrap interval. The Holm-adjusted endpoints above use the cluster-bootstrap
-interval. Results are also broken down by tag, DL
+what round N's prior added on mechanisms new to both. Every endpoint and slice reports two
+intervals. The program-level interval is primary for the test split and the reserve (Part B
+`primary_interval: "program_level"`): each endpoint's interval, p-value, and Holm adjustment come
+from `program_ci_low`, `program_ci_high`, `program_p_value`, and `program_p_holm` (counts
+`programs` and `program_clusters`), a nested bootstrap that resamples record programs, then
+patient worlds within each program, so that a record program's draws on several worlds count
+once. Tabular cohorts already cluster by spec and designed draws keep their world clusters, so
+without record-program draws the two intervals are equal. The two-stage cluster-bootstrap
+interval (`ci_low`, `ci_high`, `p_value`, and `p_holm`, its own Holm family) is reported as a
+secondary interval, conditional on the split's programs. The round, progress, and reserve
+reports show the program-level interval first; breakdown tables show the cluster-bootstrap
+interval, with the program-level one in the summary JSON. Results are also broken down by tag, DL
 bucket, feature-count bucket, and context size, and in the user and unsealed reports by
 generator, heldout_bench arm, draw source (program or designed), the designed draws' mechanism
 families, secondary cells, and SES-barrier equity strata (secondary cells and equity strata are
@@ -136,6 +140,40 @@ never pooled with primary cells). The in-prior gap compares a model's last train
 evaluation with its held-out CATE RMSE on cohorts of the same context size (the run's
 `eval_context_size`); P still differs. The designer and challenger feedback holds the tag, DL,
 P, and context-size aggregates only.
+
+**Baseline settings.** The rounds' baselines read three settings files:
+`benchmarks/prior_rounds/baseline_hparams_raw_x.json` (raw-X suite, tabular cohorts),
+`benchmarks/prior_rounds/baseline_hparams_text_stream.json`, and
+`benchmarks/prior_rounds/baseline_hparams_explicit.json` (heldout cohorts; the explicit suite on
+`multimodal_presence_chunks64_2026-12-10`). The single run's `benchmarks/baseline_hparams*.json`
+stay pinned by its pre-registration. `prereg` and `seal-run` (test and reserve) refuse unless
+every file is `validation_tuned`; `evaluate` scores val with interim settings and prints a note.
+`scripts/tune_cate_baselines.py` tunes them with
+`benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json` (schema
+`oci_baseline_tuning_v3`), one run per source, on visible data only. The raw-X suite is tuned
+again on every round's val split before that round's `prereg`; the heldout suites are tuned once,
+because their tuning cohorts (the validation arm's designed draws) do not change between rounds.
+
+```bash
+# Raw-X suite: round N's visible val split of tabular cohorts (after generate --split val);
+# for each val spec, two of its three draws, at every context size.
+python scripts/tune_cate_baselines.py run --grid benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json \
+    --suites raw_x --round N --out artifacts/prior_rounds/baseline_tuning/raw_x_round_NN --jobs 14
+# Heldout suites: the designed draws of the heldout_2026-12-09 validation arm (the single run's
+# tuning cohorts); the explicit features encode notes, so run it on a GPU host.
+python scripts/tune_cate_baselines.py run --grid benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json \
+    --suites text_stream,explicit_multimodal --out artifacts/prior_rounds/baseline_tuning/heldout \
+    --jobs 14 --feature-jobs 1
+```
+
+Each run writes `report.md` and `baseline_hparams_selected_<suite>.json` (status
+`validation_tuned`), whose rule names the settings file it replaces; copy it over that file and
+commit it before `prereg`. The grid's candidates include leaf sizes that scale with the rows a
+stage is fitted on (the boosting final stage's included). Only candidates whose every tree stage
+can split at every context size of the suite (`feasible_context_sizes`: 50 to 2,000 for raw-X,
+100 to 5,000 for the heldout suites) and of its scored cohorts are eligible
+(`oci.evaluation.cate_baselines.split_feasibility`); among them the lowest mean CATE RMSE wins,
+and the report lists every candidate's infeasible stages.
 
 ## Who sees what
 
@@ -244,14 +282,14 @@ On a new setup, round 1 runs in this order:
 - The `./run` wrapper's `causal_programs` and `submit` commands run outside any sandbox (the
   submit command reads the frozen library and writes the sealed root); only their path arguments
   are restricted to the room.
-- The raw-X baseline settings (`benchmarks/prior_rounds/baseline_hparams_raw_x.json`) are interim;
-  they may change only on a round's val split, and each pre-registration hashes them. Part B also
-  records each baseline-settings file's tuning `status` and the tree stages that cannot split at
-  the context sizes scored (`baseline:stage:nN`, from
+- The baseline settings change only through the tuning above, and each pre-registration hashes
+  them. Part B also records each baseline-settings file's tuning `status` and the tree stages
+  that cannot split at the context sizes scored (`baseline:stage:nN`, from
   `oci.evaluation.cate_baselines.split_feasibility`: a stage of `n` rows needs `2 ×
-  min_samples_leaf`; the causal forest's honest trees split half of a 45% subsample). `prereg`,
-  `seal-run`, and Part A note any settings file that is not `validation_tuned` or cannot split;
-  neither blocks a run.
+  min_samples_leaf`; the causal forest's honest trees split half of a 45% subsample). A settings
+  file that is not `validation_tuned` blocks `prereg` and `seal-run`; stages that cannot split
+  are only noted (by `prereg`, `seal-run`, and Part A). The raw-X suite is tuned again on each
+  round's val split, so that round's visible val scores of the raw-X baselines are in-sample.
 - A cohort is scored only when each arm of its context has at least two patients and both outcome
   values (the cross-fitted baselines cannot fit other contexts). The rule reads context labels
   only and applies to every method alike; rare-outcome programs lose more small contexts.
@@ -271,6 +309,8 @@ On a new setup, round 1 runs in this order:
 | `$OCI_ROUNDS_WORKSPACE/` (default `/tmp/oci_rounds`) | Clean rooms, the designer's clone, and `.barrier/` (self-test record, `./run` logs, designer patches) |
 | `benchmarks/prior_rounds/burned/round_NN/` | Folded programs and plugins |
 | `benchmarks/prior_rounds/methods_round_NN.json` | Each round's methods file |
+| `benchmarks/prior_rounds/baseline_hparams_{raw_x,text_stream,explicit}.json` | The rounds' baseline settings |
+| `benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json` | Their tuning grid |
 | `benchmarks/rounds_ledger.jsonl` | Append-only, float-free ledger |
 | `docs/design_notes/prior_rounds/round_NN_preregistration.md` | Each round's pre-registration |
 | `artifacts/prior_rounds/round_NN/`, `artifacts/prior_rounds/reserve/`, `artifacts/prior_rounds/feedback/` | Visible inputs and val results, sealed-split inputs (`SEALED`), aggregate feedback |

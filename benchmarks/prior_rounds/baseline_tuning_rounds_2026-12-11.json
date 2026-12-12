@@ -1,0 +1,478 @@
+{
+ "schema_version": "oci_baseline_tuning_v3",
+ "rule": "Pre-declared tuning grid for the classical baselines of the prior rounds (python -m oci.rounds), run by scripts/tune_cate_baselines.py on visible data only, once per source. Suites: raw_x (source tabular: the raw columns of a round's visible val split of tabular cohorts, oci.rounds.tabular:raw_featurizer) selects benchmarks/prior_rounds/baseline_hparams_raw_x.json; text_stream and explicit_multimodal (source heldout: the designed draws of the heldout_2026-12-09 validation arm; the explicit suite on multimodal_presence_chunks64_2026-12-10, the rounds' explicit features) select benchmarks/prior_rounds/baseline_hparams_text_stream.json and benchmarks/prior_rounds/baseline_hparams_explicit.json. Tuning cohorts: heldout, in every validation corpus the draws_per_corpus DGP draws with the smallest SHA-256 of salt:corpus_key:dgp among the first scheduled_draws draws (the subset of benchmarks/baseline_tuning_v2.json); tabular, for every val spec the tabular_source.draws_per_spec draws with the smallest SHA-256 of tabular_source.salt:spec_sha256:draw; at every context size; the criterion is scored on the tuning cohorts of the listed cells. Candidates: for each baseline (a suite's own candidates replace the grid's), the product of its axes in order; the first candidate is the suite's setting before tuning, the others make leaf sizes, including the boosting final stage's, scale with the rows a learner is fitted on ({coef, power, min}: max(min, round(coef * n^power))). Selection: only candidates whose every tree stage can split at every context size of the suite's feasible_context_sizes and of its scored cohorts are eligible (oci.evaluation.cate_baselines.split_feasibility, from settings and sizes alone); each baseline takes the eligible candidate with the lowest equal-weight mean of criterion over the scored tuning cohorts (estimand true_ite), an earlier eligible candidate within tie_tolerance of the best winning.",
+ "arm": "validation",
+ "salt": "oci_baseline_tuning_v1",
+ "draws_per_corpus": 3,
+ "scheduled_draws": 12,
+ "cells": [
+  "primary"
+ ],
+ "criterion": "cate_rmse",
+ "tie_tolerance": 1e-06,
+ "selection_requires_splits": true,
+ "tabular_source": {
+  "split": "val",
+  "salt": "oci_baseline_tuning_rounds_2026-12-11",
+  "draws_per_spec": 2
+ },
+ "suites": {
+  "raw_x": {
+   "source": "tabular",
+   "featurizer": {
+    "kind": "python",
+    "factory": "oci.rounds.tabular:raw_featurizer"
+   },
+   "name_suffix": "_raw_x",
+   "baselines": [
+    "arm_mean",
+    "t_learner_hgb",
+    "r_learner_hgb",
+    "dr_learner_hgb",
+    "causal_forest"
+   ],
+   "candidates": {
+    "t_learner_hgb": {
+     "type": "t_learner",
+     "nuisance": "hgb",
+     "axes": {
+      "nuisance_params": [
+       "hgb_classifier_depth2_all_features",
+       "hgb_classifier_depth2_all_features_scaled",
+       "hgb_classifier_depth2_all_features_scaled_small"
+      ]
+     }
+    },
+    "dr_learner_hgb": {
+     "type": "dr_learner",
+     "nuisance": "hgb",
+     "final": "hgb",
+     "axes": {
+      "nuisance_params": [
+       "hgb_classifier_depth2_all_features",
+       "hgb_classifier_depth2_all_features_scaled"
+      ],
+      "final_params": [
+       "hgb_final_stumps",
+       "hgb_final_stumps_scaled",
+       "hgb_final_stumps_frac005"
+      ],
+      "propensity_clip": [
+       [
+        0.02,
+        0.98
+       ]
+      ]
+     }
+    }
+   },
+   "feasible_context_sizes": [
+    50,
+    100,
+    200,
+    400,
+    800,
+    2000
+   ],
+   "settings_file": "benchmarks/prior_rounds/baseline_hparams_raw_x.json"
+  },
+  "text_stream": {
+   "source": "heldout",
+   "featurizer": {
+    "kind": "python",
+    "factory": "oci.evaluation.sealed_featurizers:text_stream"
+   },
+   "name_suffix": "",
+   "feasible_context_sizes": [
+    100,
+    200,
+    400,
+    800,
+    2000,
+    5000
+   ],
+   "settings_file": "benchmarks/prior_rounds/baseline_hparams_text_stream.json"
+  },
+  "explicit_multimodal": {
+   "source": "heldout",
+   "featurizer": {
+    "kind": "python",
+    "factory": "oci.evaluation.sealed_fm_methods:explicit_multimodal",
+    "kwargs": {
+     "feature_preset": "multimodal_presence_chunks64_2026-12-10"
+    }
+   },
+   "name_suffix": "_explicit",
+   "baselines": [
+    "arm_mean",
+    "t_learner_hgb",
+    "r_learner_hgb",
+    "dr_learner_hgb",
+    "causal_forest"
+   ],
+   "feasible_context_sizes": [
+    100,
+    200,
+    400,
+    800,
+    2000,
+    5000
+   ],
+   "settings_file": "benchmarks/prior_rounds/baseline_hparams_explicit.json"
+  }
+ },
+ "blocks": {
+  "enet_classifier": {
+   "l1_ratio": 0.8,
+   "cv_folds": 3,
+   "regularization_grid_size": 10,
+   "minimum_log10_c": -3.0,
+   "maximum_log10_c": 2.0,
+   "max_iter": 2000,
+   "tolerance": 0.001,
+   "n_jobs": 1
+  },
+  "enet_classifier_strong": {
+   "l1_ratio": 0.8,
+   "cv_folds": 3,
+   "regularization_grid_size": 10,
+   "minimum_log10_c": -3.0,
+   "maximum_log10_c": 0.0,
+   "max_iter": 2000,
+   "tolerance": 0.001,
+   "n_jobs": 1
+  },
+  "enet_final_eps01": {
+   "l1_ratio": [
+    0.5,
+    1.0
+   ],
+   "n_alphas": 30,
+   "eps": 0.1,
+   "cv": 5,
+   "max_iter": 5000,
+   "tol": 0.0001
+  },
+  "hgb_classifier": {
+   "max_iter": 300,
+   "learning_rate": 0.05,
+   "max_leaf_nodes": 15,
+   "min_samples_leaf": 20,
+   "l2_regularization": 1.0,
+   "early_stopping": true,
+   "validation_fraction": 0.15,
+   "n_iter_no_change": 20
+  },
+  "hgb_classifier_scaled": {
+   "max_iter": 300,
+   "learning_rate": 0.05,
+   "max_leaf_nodes": 15,
+   "min_samples_leaf": {
+    "coef": 0.3,
+    "power": 0.5,
+    "min": 5
+   },
+   "l2_regularization": 1.0,
+   "early_stopping": true,
+   "validation_fraction": 0.15,
+   "n_iter_no_change": 20
+  },
+  "hgb_classifier_depth2": {
+   "max_iter": 300,
+   "learning_rate": 0.03,
+   "max_depth": 2,
+   "max_leaf_nodes": 4,
+   "min_samples_leaf": 40,
+   "l2_regularization": 10.0,
+   "max_features": 0.3,
+   "early_stopping": true,
+   "validation_fraction": 0.15,
+   "n_iter_no_change": 20
+  },
+  "hgb_classifier_depth2_scaled": {
+   "max_iter": 300,
+   "learning_rate": 0.03,
+   "max_depth": 2,
+   "max_leaf_nodes": 4,
+   "min_samples_leaf": {
+    "coef": 0.6,
+    "power": 0.5,
+    "min": 5
+   },
+   "l2_regularization": 10.0,
+   "max_features": 0.3,
+   "early_stopping": true,
+   "validation_fraction": 0.15,
+   "n_iter_no_change": 20
+  },
+  "hgb_classifier_depth2_scaled_small": {
+   "max_iter": 300,
+   "learning_rate": 0.03,
+   "max_depth": 2,
+   "max_leaf_nodes": 4,
+   "min_samples_leaf": {
+    "coef": 0.3,
+    "power": 0.5,
+    "min": 5
+   },
+   "l2_regularization": 10.0,
+   "max_features": 0.3,
+   "early_stopping": true,
+   "validation_fraction": 0.15,
+   "n_iter_no_change": 20
+  },
+  "hgb_final_stumps": {
+   "max_iter": 100,
+   "learning_rate": 0.02,
+   "max_depth": 1,
+   "max_leaf_nodes": 2,
+   "min_samples_leaf": 100,
+   "l2_regularization": 10.0,
+   "early_stopping": true,
+   "validation_fraction": 0.15,
+   "n_iter_no_change": 20
+  },
+  "hgb_final_stumps_scaled": {
+   "max_iter": 100,
+   "learning_rate": 0.02,
+   "max_depth": 1,
+   "max_leaf_nodes": 2,
+   "min_samples_leaf": {
+    "coef": 1.4,
+    "power": 0.5,
+    "min": 10
+   },
+   "l2_regularization": 10.0,
+   "early_stopping": true,
+   "validation_fraction": 0.15,
+   "n_iter_no_change": 20
+  },
+  "forest_leaf25": {
+   "n_estimators": 400,
+   "min_samples_leaf": 25
+  },
+  "forest_leaf_sqrt035": {
+   "n_estimators": 400,
+   "min_samples_leaf": {
+    "coef": 0.35,
+    "power": 0.5,
+    "min": 3
+   }
+  },
+  "forest_leaf_sqrt07": {
+   "n_estimators": 400,
+   "min_samples_leaf": {
+    "coef": 0.7,
+    "power": 0.5,
+    "min": 3
+   }
+  },
+  "forest_leaf_frac001": {
+   "n_estimators": 400,
+   "min_samples_leaf": {
+    "coef": 0.01,
+    "power": 1.0,
+    "min": 3
+   }
+  },
+  "hgb_classifier_depth2_all_features": {
+   "max_iter": 300,
+   "learning_rate": 0.03,
+   "max_depth": 2,
+   "max_leaf_nodes": 4,
+   "min_samples_leaf": 40,
+   "l2_regularization": 10.0,
+   "early_stopping": true,
+   "validation_fraction": 0.15,
+   "n_iter_no_change": 20
+  },
+  "hgb_classifier_depth2_all_features_scaled": {
+   "max_iter": 300,
+   "learning_rate": 0.03,
+   "max_depth": 2,
+   "max_leaf_nodes": 4,
+   "min_samples_leaf": {
+    "coef": 0.6,
+    "power": 0.5,
+    "min": 5
+   },
+   "l2_regularization": 10.0,
+   "early_stopping": true,
+   "validation_fraction": 0.15,
+   "n_iter_no_change": 20
+  },
+  "hgb_classifier_depth2_all_features_scaled_small": {
+   "max_iter": 300,
+   "learning_rate": 0.03,
+   "max_depth": 2,
+   "max_leaf_nodes": 4,
+   "min_samples_leaf": {
+    "coef": 0.3,
+    "power": 0.5,
+    "min": 5
+   },
+   "l2_regularization": 10.0,
+   "early_stopping": true,
+   "validation_fraction": 0.15,
+   "n_iter_no_change": 20
+  },
+  "hgb_final_stumps_frac005": {
+   "max_iter": 100,
+   "learning_rate": 0.02,
+   "max_depth": 1,
+   "max_leaf_nodes": 2,
+   "min_samples_leaf": {
+    "coef": 0.05,
+    "power": 1.0,
+    "min": 10
+   },
+   "l2_regularization": 10.0,
+   "early_stopping": true,
+   "validation_fraction": 0.15,
+   "n_iter_no_change": 20
+  },
+  "forest_leaf_frac005": {
+   "n_estimators": 400,
+   "min_samples_leaf": {
+    "coef": 0.05,
+    "power": 1.0,
+    "min": 3
+   }
+  }
+ },
+ "candidates": {
+  "arm_mean": {
+   "type": "arm_mean",
+   "axes": {}
+  },
+  "aipw_constant_enet": {
+   "type": "aipw_constant",
+   "nuisance": "enet",
+   "axes": {
+    "nuisance_params": [
+     "enet_classifier"
+    ],
+    "propensity_clip": [
+     [
+      0.05,
+      0.95
+     ]
+    ]
+   }
+  },
+  "t_learner_enet": {
+   "type": "t_learner",
+   "nuisance": "enet",
+   "axes": {
+    "nuisance_params": [
+     "enet_classifier_strong"
+    ]
+   }
+  },
+  "t_learner_hgb": {
+   "type": "t_learner",
+   "nuisance": "hgb",
+   "axes": {
+    "nuisance_params": [
+     "hgb_classifier_depth2",
+     "hgb_classifier_depth2_scaled",
+     "hgb_classifier_depth2_scaled_small"
+    ]
+   }
+  },
+  "r_learner_enet": {
+   "type": "r_learner",
+   "nuisance": "enet",
+   "final": "enet",
+   "axes": {
+    "nuisance_params": [
+     "enet_classifier"
+    ],
+    "final_params": [
+     "enet_final_eps01"
+    ],
+    "propensity_clip": [
+     [
+      0.05,
+      0.95
+     ]
+    ]
+   }
+  },
+  "dr_learner_enet": {
+   "type": "dr_learner",
+   "nuisance": "enet",
+   "final": "enet",
+   "axes": {
+    "nuisance_params": [
+     "enet_classifier"
+    ],
+    "final_params": [
+     "enet_final_eps01"
+    ],
+    "propensity_clip": [
+     [
+      0.05,
+      0.95
+     ]
+    ]
+   }
+  },
+  "r_learner_hgb": {
+   "type": "r_learner",
+   "nuisance": "hgb",
+   "final": "hgb",
+   "axes": {
+    "nuisance_params": [
+     "hgb_classifier",
+     "hgb_classifier_scaled"
+    ],
+    "final_params": [
+     "hgb_final_stumps",
+     "hgb_final_stumps_scaled",
+     "hgb_final_stumps_frac005"
+    ],
+    "propensity_clip": [
+     [
+      0.02,
+      0.98
+     ]
+    ]
+   }
+  },
+  "dr_learner_hgb": {
+   "type": "dr_learner",
+   "nuisance": "hgb",
+   "final": "hgb",
+   "axes": {
+    "nuisance_params": [
+     "hgb_classifier_depth2",
+     "hgb_classifier_depth2_scaled"
+    ],
+    "final_params": [
+     "hgb_final_stumps",
+     "hgb_final_stumps_scaled",
+     "hgb_final_stumps_frac005"
+    ],
+    "propensity_clip": [
+     [
+      0.02,
+      0.98
+     ]
+    ]
+   }
+  },
+  "causal_forest": {
+   "type": "causal_forest",
+   "axes": {
+    "forest_params": [
+     "forest_leaf25",
+     "forest_leaf_sqrt035",
+     "forest_leaf_sqrt07",
+     "forest_leaf_frac001",
+     "forest_leaf_frac005"
+    ]
+   }
+  }
+ }
+}

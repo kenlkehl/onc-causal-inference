@@ -159,6 +159,24 @@ holdout --results RESULTS.json` summarizes a validation run's primary cells on
 the cohorts outside the tuning subset, on the tuning cohorts, and on all
 cohorts; validation results for the baselines are reported both ways.
 
+The prior rounds tune their own settings files with
+`benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json` (schema
+`oci_baseline_tuning_v3`; [prior_rounds.md](prior_rounds.md), "Baseline
+settings"), since `benchmarks/baseline_tuning_v2.json` is pinned by the single
+run's pre-registration. A v3 suite names its `source`: `heldout` (the
+validation arm's designed draws, with the v2 tuning cohorts) or `tabular` (a
+round's visible val split of tabular cohorts, `--round N` or `--tabular-dir
+DIR` holding `tabular/` and `tabular_oracle/`: for each val spec the
+`tabular_source.draws_per_spec` draws with the smallest salted SHA-256, at
+every context size; its truths load only after the input reader is closed and
+the predictions' digest verifies). One run tunes suites of one source. A suite
+may replace the grid's candidates for a baseline (`candidates`) and names the
+settings file its selection replaces (`settings_file`). With
+`selection_requires_splits`, only candidates whose every tree stage can split
+at every context size of the suite's `feasible_context_sizes` and of its scored
+cohorts are eligible (`oci.evaluation.cate_baselines.split_feasibility`); every
+report lists each candidate's infeasible stages.
+
 `oci/evaluation/pfn_inference.py` adds statistical inference to the PFNs:
 cross-fitted nuisances, an AIPW ATE with an influence-function interval, and
 the best linear projection test. Each primary group of a validation or
@@ -390,7 +408,8 @@ two patients and both outcome values. The sealed evaluator takes its run kinds f
 `oci.rounds` registers `prior_round_NN_test` (tier `round_test`) and `prior_reserve_round_NN`
 (tier `round_reserve`), each with its own reader (the heldout reader with a prefix filter, or
 `TabularCohortReader` for tabular program cohorts), truth loader, and pre-registration check
-(Part B schema `oci_prior_round_part_b_v1`). Both foundation-model factories pass the
+(Part B schema `oci_prior_round_part_b_v1`; a round endpoint's primary interval is program-level,
+while the single run's endpoints keep the cluster bootstrap). Both foundation-model factories pass the
 missingness masks of the context and query rows to the model. The protocol is
 [docs/design_notes/prior_rounds_protocol.md](design_notes/prior_rounds_protocol.md).
 

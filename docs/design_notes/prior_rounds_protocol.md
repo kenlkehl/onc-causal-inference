@@ -38,6 +38,8 @@ enforce the columns above; `barrier selftest` checks them before any role runs
 | `benchmarks/prior_rounds/library/round_NN.json` | Round N's library (`prior_library_v1`); its hash is the SHA-256 of the file bytes |
 | `benchmarks/prior_rounds/methods_round_NN.json` | Round N's methods file (`oci_sealed_methods_v1`), written by `register` |
 | `benchmarks/prior_rounds/baseline_hparams_raw_x.json` | Raw-X baseline settings for tabular cohorts |
+| `benchmarks/prior_rounds/baseline_hparams_{text_stream,explicit}.json` | The rounds' baseline settings for heldout cohorts (text-stream and explicit suites) |
+| `benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json` | The grid that tunes the three settings files (`scripts/tune_cate_baselines.py`, schema `oci_baseline_tuning_v3`) |
 | `benchmarks/prior_rounds/burned/round_NN/` | Folded specs, plugins, and `index.json` (tag, DL bucket, P bucket, split) |
 | `benchmarks/rounds_ledger.jsonl` | Append-only, float-free ledger of every rounds event and sealed run |
 | `docs/design_notes/prior_rounds/round_NN_preregistration.md` | Round N's pre-registration |
@@ -198,15 +200,29 @@ the designed draws of `test_iid` and `test_shift`.
   features (`multimodal_presence_chunks64_2026-12-10`: the columns of the single run's
   `multimodal_presence_2026-12-09`, built from lossless 64-token note chunks), the round-N
   `MultimodalTabularPFN` when registered (on its checkpoint's own feature preset), and both
-  baseline suites of the single-run evaluation, the explicit suite on the same features as
-  the tabular model (`causal_forest_explicit` is the comparator);
+  baseline suites of the single-run evaluation with the rounds' own settings files
+  (`baseline_hparams_text_stream.json`, `baseline_hparams_explicit.json`), the explicit suite on
+  the same features as the tabular model (`causal_forest_explicit` is the comparator);
 * the round-(N−1) models of round N−1's methods file, for the progress endpoints.
 
 Model entries carry `fm`, `round`, and the registered `checkpoint_sha256`. The ledger
 entry records each checkpoint's SHA-256, the prior library and warm-start (`init_from`)
 hashes its settings record, and whether the tabular checkpoint was trained on the frozen
-round library (`library_matches`). The raw-X settings are interim; they change only on a
-round's val split, and the pre-registration hashes them.
+round library (`library_matches`).
+
+The three baseline-settings files change only through `scripts/tune_cate_baselines.py` with
+`benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json`, on visible data: the raw-X
+suite on each round's val split of tabular cohorts, tuned again every round before its
+pre-registration (for each val spec, two of its three draws,
+chosen by a salted hash, at every context size), the text-stream and explicit suites on the
+designed draws of the `heldout_2026-12-09` validation arm (the single run's tuning cohorts).
+Candidates include leaf sizes that scale with the rows a stage is fitted on, the boosting final
+stage's included; only candidates whose every tree stage can split at every context size the
+suite scores are eligible (`oci.evaluation.cate_baselines.split_feasibility`), and the lowest
+mean CATE RMSE among them is selected. The tuning writes files with status
+`validation_tuned`; `prereg` and `seal-run` refuse any referenced settings file with another
+status, while the visible val split may be scored with interim settings (with a note). Each
+pre-registration hashes the files.
 
 ## Scoring and endpoints
 
@@ -216,10 +232,17 @@ directory). The test split and the reserve are scored through the sealed evaluat
 `round_test`; `prior_reserve_round_NN`, tier `round_reserve`): predictions are frozen and
 hashed, the input readers are closed, the oracle is loaded, and the results stay under the
 sealed root with one ledger entry; the console shows counts and hashes only. Every metric
-uses the true ITE on primary cells with two-stage cluster-bootstrap intervals: `n_boot`
-replicates for the test split and the reserve, `feedback_n_boot` for the val split.
+uses the true ITE on primary cells, with `n_boot` bootstrap replicates for the test split and
+the reserve and `feedback_n_boot` for the val split, and carries two intervals. The
+program-level interval is primary for the test split and the reserve: it resamples programs,
+then the patient worlds within each (a record program's cohorts on every world count as one
+program; a tabular spec is its own program, and designed draws keep their world clusters).
+The two-stage cluster-bootstrap interval is secondary: it resamples clusters (the spec for
+tabular cohorts, the patient world for heldout cohorts) and is conditional on the split's
+programs.
 
-Per round, on its test split, Holm-adjusted together:
+Per round, on its test split, with the program-level p-values Holm-adjusted together (the
+primary inference; the cluster-bootstrap p-values form a secondary Holm family):
 
 * `E1:{model}`: each round-N model's `pooled_het_skill` on its source, against 0;
 * `E2:{model}`: the paired `pooled_het_skill` of the model minus the source's comparator;
@@ -234,8 +257,8 @@ cells, by secondary cell and SES-barrier equity stratum; the in-prior versus hel
 model's last training-time `eval_cate_rmse` against its held-out `cate_rmse` on cohorts of the
 run's `eval_context_size`, omitted when no cohort has that size; P is not matched). The
 designer and challenger feedback carries only the source, tag, DL, P, and context-size groups.
-The reserve trajectory (per round, each model's skill on the reserve, each method listed once)
-stays sealed.
+The reserve trajectory (per round, each model's skill on the reserve with its program-level
+interval, each method listed once) stays sealed.
 
 Each round's test results are development checkpoints: the program has no stopping rule tied
 to them, later libraries are designed with knowledge of their aggregate feedback, and the
@@ -248,13 +271,16 @@ unsealed once, on the user's request.
 `prereg --round N` (after the test split is generated and the checkpoints are registered,
 and before any sealed run of the round) writes Part A (the endpoints in words) and Part B,
 one JSON block (schema `oci_prior_round_part_b_v1`): the round, `n_boot`, the library,
-program, and methods SHA-256s; the SHA-256 of each split's sorted spec hashes and the counts
+program, and methods SHA-256s; `primary_interval` (`program_level`); the SHA-256 of each
+split's sorted spec hashes and the counts
 per kind; the scored models' checkpoints; the input manifests of the test split's sources;
 the SHA-256s of `program.json`, the library, the methods file, every baseline-settings file,
 and `heldout_bench/FREEZE.json`; and the same split fields for the reserve if it is
-generated (else `null`, and that round scores no reserve run). A sealed run refuses unless
-the working tree is clean, the pre-registration is committed, and every recorded hash
-matches the run; it also refuses without `heldout_bench/FREEZE.json` (run `python -m
+generated (else `null`, and that round scores no reserve run). `prereg` refuses unless every
+referenced baseline-settings file is `validation_tuned`. A sealed run refuses unless the
+working tree is clean, the pre-registration is committed, every recorded hash matches the
+run, Part B names the program-level interval as primary, and every baseline-settings file is
+`validation_tuned`; it also refuses without `heldout_bench/FREEZE.json` (run `python -m
 heldout_bench.cli freeze`, commit it, and write the pre-registration again), and every
 scored heldout_bench arm's manifest must carry that freeze record. `unseal` re-hashes the
 pre-registration against the ledger entry.
@@ -398,6 +424,38 @@ draws. The single run's deviation log records this.
   nuisance stages cannot split at 50 to 200; the explicit suite's forest and final stages
   cannot split at 100 or 200. The settings files are unchanged and change only on the val
   split. No split had been scored.
+- Primary interval (2026-12-11, the user's decision before round 1's pre-registration): the
+  program-level interval is primary for the round endpoints of the test split and the reserve.
+  Each endpoint's conclusion uses `program_ci_low`, `program_ci_high`, `program_p_value`, and
+  `program_p_holm` (the endpoints' program-level p-values Holm-adjusted together); the
+  two-stage cluster-bootstrap interval stays reported as a secondary interval, conditional on
+  the split's programs, with its own Holm family. Part B records `primary_interval:
+  "program_level"`, Part A states it, the sealed run refuses a Part B without it, and the
+  round, progress, and reserve-trajectory reports show the program-level interval first. The
+  single run (`sealed_2026-12-09`) is unchanged. No split had been scored.
+- Baseline tuning grid (2026-12-11, the user's decision): the rounds' baselines are tuned with
+  their own grid, `benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json` (schema
+  `oci_baseline_tuning_v3`), because `benchmarks/baseline_tuning_v2.json` is pinned by the
+  single run's pre-registration. The grid adds row-scaled leaf candidates (a causal-forest leaf
+  of 5% of the rows, and a boosting final-stage leaf of 5% of the rows beside the existing
+  square-root-scaled one) and selects only among candidates whose every tree stage can split at
+  every context size the suite scores. Its raw-X suite tunes
+  `benchmarks/prior_rounds/baseline_hparams_raw_x.json` on each round's visible val split of
+  tabular cohorts (two of each spec's three draws), tuned again every round before its
+  pre-registration, with the per-arm outcome models' settings of
+  that file (all features) as its first candidates. The heldout baseline suites now read the
+  rounds' own settings files, `benchmarks/prior_rounds/baseline_hparams_text_stream.json` and
+  `benchmarks/prior_rounds/baseline_hparams_explicit.json` (interim values copied unchanged from
+  the single run's files, which stay pinned by its pre-registration), tuned on the designed
+  draws of the validation arm with the explicit suite on the rounds' 64-token-chunk features.
+  No settings value changed, and no split had been scored.
+- Tuned baseline settings required (2026-12-11, the user's decision): `prereg` and `seal-run`
+  (the test split and the reserve) refuse unless every baseline-settings file the round's
+  methods file references has status `validation_tuned`, as the single sealed run requires;
+  the sealed run's protocol check refuses it too. The visible val split may still be scored with
+  interim settings (`evaluate` prints a note). Tree stages that cannot split at the scored
+  context sizes remain a printed note and a Part A list, not a refusal. This replaces the
+  note-only handling of settings status in the raw-X baselines bullet above. No split had been scored.
 
 ## Ledger events
 

@@ -6,6 +6,8 @@ protocol in words; Part B holds one fenced ``json`` block (schema
 ``oci_prior_round_part_b_v1``)::
 
     round, n_boot, library_sha256, program_json_sha256, methods_sha256
+    primary_interval  "program_level": every endpoint's primary inference uses the
+                      program-level interval (oci.rounds.report.PRIMARY_INTERVAL)
     spec_set_sha256   {val, test}: SHA-256 of the sorted spec hashes of each split
     spec_counts       {val_tabular, val_record, test_tabular, test_record}
     checkpoint_sha256 {method: checkpoint} of the methods scored on the test split
@@ -21,14 +23,18 @@ protocol in words; Part B holds one fenced ``json`` block (schema
                       ``baseline:stage:nN`` cells whose tree stages cannot split at the sizes scored
                       (:func:`oci.evaluation.cate_baselines.split_feasibility`)
 
-``prereg`` refuses an incomplete test split, or a generated but incomplete reserve.
+``prereg`` refuses an incomplete test split, a generated but incomplete reserve, and
+baseline settings that are not tuned: every baseline-settings file the methods file
+references must have ``"status": "validation_tuned"`` (:func:`require_tuned_baseline_settings`,
+as the single sealed run requires; ``scripts/tune_cate_baselines.py`` with
+:data:`TUNING_GRID` on visible validation data writes such files).
 :func:`verify_round_preregistration` is the sealed evaluator's protocol check for the
-round kinds: it refuses unless every hash matches the run and the split's completeness
-counts match Part B (a sealed run also needs ``heldout_bench/FREEZE.json``, and every
-scored heldout_bench arm's manifest must carry it). The baseline-settings files are hashed
-but their tuning status is not required: ``prereg`` and ``seal-run`` print a note when a
-settings file is not ``validation_tuned`` or has stages that cannot split, and Part A
-states it.
+round kinds: it refuses unless every hash matches the run, the split's completeness
+counts match Part B, Part B names the program-level interval as primary, and every
+baseline-settings file is ``validation_tuned`` (a sealed run also needs
+``heldout_bench/FREEZE.json``, and every scored heldout_bench arm's manifest must carry
+it). Tree stages that cannot split at the scored context sizes are not refused:
+``prereg`` and ``seal-run`` print a note, and Part A lists them.
 """
 
 from __future__ import annotations
@@ -51,10 +57,13 @@ from oci.rounds.config import (
     sha256_bytes,
     sha256_file,
 )
+from oci.rounds.report import PRIMARY_INTERVAL
 
 PART_B_SCHEMA = "oci_prior_round_part_b_v1"
 PART_B_SECTIONS = ("checkpoint_sha256", "file_sha256", "manifest_sha256")
 SPLIT_KEYS = ("spec_set_sha256", "spec_counts", "checkpoint_sha256", "manifest_sha256")
+#: The grid that tunes the rounds' baseline settings (raw_x, text_stream, explicit_multimodal suites).
+TUNING_GRID = "benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json"
 
 
 def _spec_hashes(env: RoundsEnv, round_number: int | None, split: str) -> list[dict[str, Any]]:
@@ -116,6 +125,36 @@ def baseline_settings_report(env: RoundsEnv, methods_spec: Mapping[str, Any],
     return {"context_sizes": dict(sorted(sizes_out.items())), "files": dict(sorted(files.items()))}
 
 
+def untuned_baseline_settings(env: RoundsEnv, methods_spec: Mapping[str, Any]) -> list[str]:
+    """``method: path has status S`` for every baseline-settings file the methods file references
+    whose ``status`` is not ``validation_tuned`` (all sources, as the single sealed run checks)."""
+
+    lines = []
+    for name, path in sealed._referenced_spec_files(methods_spec, env.repo_root).items():
+        rel = repo_relative(Path(path), env.repo_root)
+        if not Path(path).is_file():
+            lines.append(f"{name}: {rel} does not exist")
+            continue
+        status = json.loads(Path(path).read_text(encoding="utf-8")).get("status")
+        if status != sealed.TUNED_SETTINGS_STATUS:
+            lines.append(f"{name}: {rel} has status {status!r}")
+    return lines
+
+
+def tuning_hint() -> str:
+    return (f"tune them on visible validation data with `python scripts/tune_cate_baselines.py run --grid "
+            f"{TUNING_GRID}` (docs/prior_rounds.md, \"Baseline settings\") and install the selected files")
+
+
+def require_tuned_baseline_settings(env: RoundsEnv, methods_spec: Mapping[str, Any], what: str) -> None:
+    """Refuse unless every referenced baseline-settings file is ``validation_tuned``."""
+
+    lines = untuned_baseline_settings(env, methods_spec)
+    if lines:
+        raise RoundsError(f"{what} needs baseline settings with status {sealed.TUNED_SETTINGS_STATUS!r}: "
+                          + "; ".join(lines) + f"; {tuning_hint()}")
+
+
 def unresolved_baseline_settings(report: Mapping[str, Any] | None) -> list[str]:
     """One line per baseline-settings file that is not ``validation_tuned`` or has stages that cannot split."""
 
@@ -132,6 +171,9 @@ def unresolved_baseline_settings(report: Mapping[str, Any] | None) -> list[str]:
     return lines
 
 
+UNRESOLVED_NOTE = "note: baseline settings with tree stages that cannot split at the scored context sizes:"
+
+
 def baseline_settings_note(env: RoundsEnv, round_number: int) -> str | None:
     """The console note of unresolved baseline settings, from round N's committed Part B."""
 
@@ -145,7 +187,7 @@ def baseline_settings_note(env: RoundsEnv, round_number: int) -> str | None:
     lines = unresolved_baseline_settings(block.get("baseline_settings"))
     if not lines:
         return None
-    return "note: baseline settings not resolved on the validation tier:\n  " + "\n  ".join(lines)
+    return f"{UNRESOLVED_NOTE}\n  " + "\n  ".join(lines)
 
 
 def _file_hashes(env: RoundsEnv, round_number: int, methods_spec: Mapping[str, Any]) -> dict[str, str]:
@@ -183,6 +225,7 @@ def part_b(env: RoundsEnv, round_number: int) -> dict[str, Any]:
     if state.frozen_library(env, round_number)["library_sha256"] != library_sha:
         raise RoundsError(f"the {round_label(round_number)} library changed after it was frozen")
     methods_spec, methods_sha = _registered_methods(env, round_number)
+    require_tuned_baseline_settings(env, methods_spec, "a pre-registration")
     generated = {e.get("split") for e in state.events(env, "heldout_generated", round_number)}
     if "test" not in generated:
         raise RoundsError("generate the test split first")
@@ -204,6 +247,7 @@ def part_b(env: RoundsEnv, round_number: int) -> dict[str, Any]:
         "library_sha256": library_sha,
         "program_json_sha256": program_sha,
         "methods_sha256": methods_sha,
+        "primary_interval": PRIMARY_INTERVAL,
         "spec_set_sha256": {"val": val_digest, "test": test["spec_set_sha256"]},
         "spec_counts": {**{f"val_{k}": v for k, v in val_counts.items()},
                         **{f"test_{k}": v for k, v in test["spec_counts"].items()}},
@@ -233,8 +277,14 @@ def _part_a(round_number: int, program: Mapping[str, Any], methods_spec: Mapping
         "## Part A: endpoints",
         "",
         (f"Each source's cohorts are scored on the true ITE of primary cells with {int(program['n_boot'])} "
-         "two-stage cluster-bootstrap replicates (cluster: the spec for tabular cohorts, the patient world "
-         "for heldout_bench cohorts). The endpoints below are Holm-adjusted together."),
+         "bootstrap replicates. Primary inference for every endpoint below (its interval, p-value, and "
+         "Holm adjustment) uses the program-level interval (Part B `primary_interval`: "
+         f"`{PRIMARY_INTERVAL}`), which resamples programs and then the patient worlds within each: a "
+         "record program's cohorts on every heldout_bench world count as one program, and tabular specs "
+         "keep their spec cluster. The program-level p-values of the endpoints below are Holm-adjusted "
+         "together. The two-stage cluster-bootstrap interval (cluster: the spec for tabular cohorts, the "
+         "patient world for heldout_bench cohorts) is reported as a secondary interval, conditional on the "
+         "split's programs, with its own Holm family."),
         "",
     ]
     for source, entry in models.items():
@@ -258,13 +308,17 @@ def _part_a(round_number: int, program: Mapping[str, Any], methods_spec: Mapping
         "",
         ("Each sealed run refuses a split whose generated cohorts do not account for every assigned spec "
          "(Part B `completeness`). Specs whose every context is unusable under the pre-specified rule are "
-         "counted as degenerate and not scored. Every endpoint also reports a program-level interval that "
-         "resamples programs; the Holm-adjusted endpoints above use the cluster-bootstrap interval."),
+         "counted as degenerate and not scored."),
+        "",
+        (f"Every baseline-settings file is tuned on visible validation data (status "
+         f"`{sealed.TUNED_SETTINGS_STATUS}`; `prereg` and `seal-run` refuse other settings); Part B "
+         "pins each file's SHA-256."),
         "",
     ]
     unresolved = unresolved_baseline_settings(block.get("baseline_settings"))
     if unresolved:
-        lines += ["Baseline settings not resolved on the validation tier at writing time:", ""]
+        lines += ["Baseline settings with tree stages that cannot split at the scored context sizes "
+                  "(at writing time; these stages fit no split there):", ""]
         lines += [f"- {line}" for line in unresolved] + [""]
     return lines
 
@@ -292,8 +346,7 @@ def write_prereg(env: RoundsEnv, round_number: int, log: sealed.SealedLog | None
              reserve=block["reserve"] is not None)
     unresolved = unresolved_baseline_settings(block.get("baseline_settings"))
     if unresolved:
-        print("note: baseline settings not resolved on the validation tier:\n  " + "\n  ".join(unresolved),
-              flush=True)
+        print(f"{UNRESOLVED_NOTE}\n  " + "\n  ".join(unresolved), flush=True)
     if sealed.FREEZE_FILE not in block["file_sha256"]:
         print(f"note: {sealed.FREEZE_FILE} is missing; sealed runs refuse until `python -m heldout_bench.cli "
               "freeze` is run and committed, and the pre-registration is written again.", flush=True)
@@ -352,6 +405,9 @@ def verify_round_preregistration(
         _refuse("program.json differs from Part B")
     if block.get("methods_sha256") != ctx.methods_sha256:
         _refuse("the methods file differs from Part B")
+    if block.get("primary_interval") != PRIMARY_INTERVAL:
+        _refuse(f"Part B names primary interval {block.get('primary_interval')!r}, not {PRIMARY_INTERVAL!r}; "
+                "write the pre-registration again")
 
     files = dict(block["file_sha256"])
     if sealed.FREEZE_FILE not in files:
@@ -367,6 +423,9 @@ def verify_round_preregistration(
             _refuse(f"Part B records {rel}, which does not exist")
         if sha256_file(path) != sha:
             _refuse(f"{rel} differs from its Part B SHA-256")
+    untuned = untuned_baseline_settings(env, ctx.methods_spec)
+    if untuned:
+        _refuse(f"baseline settings must have status {sealed.TUNED_SETTINGS_STATUS!r}: " + "; ".join(untuned))
 
     if split == RESERVE:
         pinned = block.get("reserve")
@@ -419,12 +478,15 @@ def verify_round_preregistration(
 __all__ = [
     "PART_B_SCHEMA",
     "PART_B_SECTIONS",
+    "TUNING_GRID",
     "baseline_settings_note",
     "baseline_settings_report",
     "part_b",
     "read_part_b",
+    "require_tuned_baseline_settings",
     "spec_set",
     "unresolved_baseline_settings",
+    "untuned_baseline_settings",
     "verify_round_preregistration",
     "write_prereg",
 ]

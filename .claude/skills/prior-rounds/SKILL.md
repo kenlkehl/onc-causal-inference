@@ -171,7 +171,15 @@ Below, `NN` is the two-digit round (`01`), and `N` the integer.
    `PY -m oci.rounds register --round N --tabular RUN_DIR --multimodal RUN_DIR`, then
    `PY -m oci.rounds evaluate --round N --split val`. Show the user the validation report. It
    is the visible tuning split: anything decided from it (baseline settings, method fixes) is
-   recorded before step 7.
+   recorded before step 7. Tune the baseline settings as `docs/prior_rounds.md`, "Baseline
+   settings", gives (step 7 refuses settings that are not tuned): every round, the raw-X suite on
+   this round's val split, `PY scripts/tune_cate_baselines.py run --grid benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json
+   --suites raw_x --round N --out artifacts/prior_rounds/baseline_tuning/raw_x_round_NN` on this
+   machine; and, when `evaluate` notes them as not tuned (normally only round 1), the heldout
+   suites (`--suites text_stream,explicit_multimodal`; GPU for the explicit features) as commands
+   the user runs on the GPU host. Show the user each `report.md`;
+   on approval, copy each `baseline_hparams_selected_<suite>.json` over the settings file its
+   rule names and commit them (gate).
 7. **Pre-register (gate).** `PY -m oci.rounds prereg --round N`; commit the generated
    `docs/design_notes/prior_rounds/round_NN_preregistration.md` on approval. Then
    `PY -m oci.rounds seal-run --round N --split test` and

@@ -16,14 +16,15 @@ Endpoints of a round, on its test split (Holm-adjusted together within the round
 * ``G1:{model_N}-{model_N-1}``: paired ``pooled_het_skill`` difference (progress);
 * ``G2:{model_N}-{model_N-1}``: paired per-cohort ``cate_rmse`` difference.
 
-Every endpoint and group aggregate carries two intervals: the pre-registered two-stage
-cluster bootstrap (``ci_low``, ``ci_high``, ``p_value``, ``p_holm``), conditional on the
-split's programs, and a program-level interval that also resamples programs
-(``program_ci_low``, ``program_ci_high``, ``program_p_value``, and ``program_p_holm``, a
-separate Holm family; counts ``programs`` and ``program_clusters``): a heldout program
-draw's cohorts on every patient world count as one program
-(:func:`oci.evaluation.cate_metrics._program_cluster_index`, keyed by
-``dgp_program_sha256``), while tabular specs and designed draws keep their clusters.
+Every endpoint and group aggregate carries two intervals. The program-level interval is
+primary (:data:`PRIMARY_INTERVAL`, recorded in each summary and in Part B): it resamples
+programs, then the patient worlds within each (``program_ci_low``, ``program_ci_high``,
+``program_p_value``, and ``program_p_holm``, Holm-adjusted together within the round;
+counts ``programs`` and ``program_clusters``); a heldout program draw's cohorts on every
+patient world count as one program (:func:`oci.evaluation.cate_metrics._program_cluster_index`,
+keyed by ``dgp_program_sha256``), while tabular specs and designed draws keep their
+clusters. The two-stage cluster bootstrap (``ci_low``, ``ci_high``, ``p_value``, and
+``p_holm``, its own Holm family) is secondary: it is conditional on the split's programs.
 
 Secondary breakdowns (``groups``) per source by tag, DL bucket, P bucket, and context
 size, and, where a source has more than one value, by generator (``gen:``), heldout_bench
@@ -60,6 +61,10 @@ from oci.evaluation.cate_metrics import (
 from oci.evaluation.sealed_report import EQUITY_ESTIMANDS, mechanism_family
 
 SOURCES = ("tabular", "heldout")
+#: The interval of every endpoint's primary inference (its interval, p-value, and Holm
+#: adjustment): ``program_level`` (the ``program_*`` fields). The cluster-bootstrap fields are
+#: secondary, conditional on the split's programs. Part B records it (``primary_interval``).
+PRIMARY_INTERVAL = "program_level"
 #: Metrics of the breakdown groups (the per-source overall group has every metric).
 GROUP_METRICS = ("pooled_het_skill", "het_skill", "centered_rmse", "cate_rmse", "ate_abs", "spearman")
 FEEDBACK_METRICS = ("pooled_het_skill", "cate_rmse", "ate_abs", "spearman")
@@ -205,8 +210,9 @@ def summarize_round(
             tests[f"G2:{current}-{previous}"] = paired_difference(mine, current, previous, "cate_rmse", n_boot=n_boot,
                                                                   program_key=PROGRAM_KEY)
         endpoints[source] = tests
+    # Primary: the program-level p-values, Holm-adjusted together. Secondary: the cluster-bootstrap
+    # p-values (conditional on the split's programs), their own Holm family.
     adjusted = holm_adjust({f"{s}|{k}": v.get("p_value") for s, tests in endpoints.items() for k, v in tests.items()})
-    # The program-level p-values form a separate family; which interval is primary is not decided here.
     adjusted_program = holm_adjust({f"{s}|{k}": v.get("program_p_value")
                                     for s, tests in endpoints.items() for k, v in tests.items()})
     for source, tests in endpoints.items():
@@ -250,31 +256,38 @@ def summarize_round(
         if held is not None:
             gap[name] = {"in_prior_cate_rmse": metrics["eval_cate_rmse"], "heldout_cate_rmse": held,
                          "gap": held - float(metrics["eval_cate_rmse"]), "n_ctx": int(size)}
-    return {"label": label, "round": methods_spec.get("round"), "comparators": comparators,
-            "endpoints": endpoints, "groups": groups, "in_prior": in_prior, "in_prior_gap": gap}
+    return {"label": label, "round": methods_spec.get("round"), "primary_interval": PRIMARY_INTERVAL,
+            "comparators": comparators, "endpoints": endpoints, "groups": groups, "in_prior": in_prior,
+            "in_prior_gap": gap}
 
 
 def _fmt(value: Any, digits: int = 4) -> str:
     return "—" if value is None else f"{float(value):.{digits}f}"
 
 
-PROGRAM_NOTE = ("Mean [95% CI] and its p-values resample clusters (the spec for tabular cohorts, the patient "
-                "world for heldout cohorts) and are conditional on this split's programs. The program-level "
-                "interval also resamples programs (a record program's cohorts on every world count as one "
-                "program; tabular specs and designed draws keep their clusters), with its own Holm family.")
+PROGRAM_NOTE = ("Primary inference: the program-level interval, which resamples programs and then the "
+                "patient worlds within each (a record program's cohorts on every world count as one program; "
+                "tabular specs and designed draws keep their clusters); its p-values are Holm-adjusted together "
+                "and decide each endpoint. Secondary: the cluster-bootstrap interval, which resamples clusters "
+                "(the spec for tabular cohorts, the patient world for heldout cohorts) and is conditional on "
+                "this split's programs, with its own Holm family.")
+GROUP_NOTE = ("Breakdown tables (secondary, unadjusted): mean [95% cluster-bootstrap interval, conditional on "
+              "this split's programs]; each breakdown's program-level interval is in the summary JSON "
+              "(`program_ci_low`, `program_ci_high`).")
 
 
 def _endpoint_table(tests: Mapping[str, Mapping[str, Any]]) -> str:
-    lines = ["| Endpoint | Cohorts | Clusters | Mean [95% CI] | p | p (Holm) | Program clusters | "
-             "Program-level 95% CI | p (program) | p (program, Holm) |",
-             "|---|---:|---:|---|---:|---:|---:|---|---:|---:|"]
+    lines = ["| Endpoint | Cohorts | Mean | Programs | Primary: program-level 95% CI | p (program) | "
+             "p (program, Holm) | Clusters | Secondary: cluster 95% CI (conditional on the split's programs) | "
+             "p (cluster) | p (cluster, Holm) |",
+             "|---|---:|---:|---:|---|---:|---:|---:|---|---:|---:|"]
     for key, value in tests.items():
-        ci = f"{_fmt(value.get('mean'))} [{_fmt(value.get('ci_low'))}, {_fmt(value.get('ci_high'))}]"
+        cluster_ci = f"[{_fmt(value.get('ci_low'))}, {_fmt(value.get('ci_high'))}]"
         program_ci = f"[{_fmt(value.get('program_ci_low'))}, {_fmt(value.get('program_ci_high'))}]"
-        lines.append(f"| {key} | {value.get('cohorts', 0)} | {value.get('clusters', 0)} | {ci} | "
-                     f"{_fmt(value.get('p_value'))} | {_fmt(value.get('p_holm'))} | "
+        lines.append(f"| {key} | {value.get('cohorts', 0)} | {_fmt(value.get('mean'))} | "
                      f"{value.get('program_clusters', '—')} | {program_ci} | {_fmt(value.get('program_p_value'))} | "
-                     f"{_fmt(value.get('program_p_holm'))} |")
+                     f"{_fmt(value.get('program_p_holm'))} | {value.get('clusters', 0)} | {cluster_ci} | "
+                     f"{_fmt(value.get('p_value'))} | {_fmt(value.get('p_holm'))} |")
     return "\n".join(lines)
 
 
@@ -303,6 +316,8 @@ def markdown_round(summary: Mapping[str, Any], *, title: str) -> str:
         if tests:
             lines += [f"## Endpoints: {source} cohorts", "", _endpoint_table(tests), "", PROGRAM_NOTE, ""]
     lines += _gap_table(summary.get("in_prior_gap") or {}, "##")
+    if summary.get("groups"):
+        lines += [GROUP_NOTE, ""]
     for key, table in (summary.get("groups") or {}).items():
         metrics = PRIMARY_METRICS if ":" not in key else GROUP_METRICS
         lines += [f"## {key}", "", to_markdown(table, metrics=metrics), ""]
@@ -360,16 +375,21 @@ def progress_markdown(rounds: Sequence[tuple[int, str, Mapping[str, Any]]]) -> s
     (``rounds``: ``(round, split label, summary)``)."""
 
     lines = ["# Prior rounds progress", "",
-             "| Round | Split | Source | Endpoint | Cohorts | Mean [95% CI] | p (Holm) |",
-             "|---:|---|---|---|---:|---|---:|"]
+             ("Primary: the program-level 95% interval and its Holm-adjusted p-value. Secondary: the "
+              "cluster-bootstrap interval, conditional on the split's programs."), "",
+             "| Round | Split | Source | Endpoint | Cohorts | Mean [program-level 95% CI] | p (program, Holm) | "
+             "Cluster 95% CI (secondary) | p (cluster, Holm) |",
+             "|---:|---|---|---|---:|---|---:|---|---:|"]
     for round_number, split, summary in rounds:
         for source, tests in (summary.get("endpoints") or {}).items():
             for key, value in tests.items():
-                ci = f"{_fmt(value.get('mean'))} [{_fmt(value.get('ci_low'))}, {_fmt(value.get('ci_high'))}]"
+                ci = (f"{_fmt(value.get('mean'))} [{_fmt(value.get('program_ci_low'))}, "
+                      f"{_fmt(value.get('program_ci_high'))}]")
+                cluster_ci = f"[{_fmt(value.get('ci_low'))}, {_fmt(value.get('ci_high'))}]"
                 lines.append(f"| {round_number} | {split} | {source} | {key} | {value.get('cohorts', 0)} | {ci} | "
-                             f"{_fmt(value.get('p_holm'))} |")
-    if len(lines) == 4:
-        lines.append("| — | — | — | no scored rounds | 0 | — | — |")
+                             f"{_fmt(value.get('program_p_holm'))} | {cluster_ci} | {_fmt(value.get('p_holm'))} |")
+    if len(lines) == 6:
+        lines.append("| — | — | — | no scored rounds | 0 | — | — | — | — |")
     return "\n".join(lines)
 
 
@@ -380,7 +400,8 @@ def reserve_trajectory(rounds: Sequence[tuple[int, Mapping[str, Any]]]) -> str:
     run) is listed once, in the first round that scored it."""
 
     lines = ["# Reserve trajectory (unsealed)", "",
-             "| Round | Source | Model | Cohorts | pooled_het_skill [95% CI] | cate_rmse [95% CI] |",
+             "| Round | Source | Model | Cohorts | pooled_het_skill [program-level 95% CI] | "
+             "cate_rmse [program-level 95% CI] |",
              "|---:|---|---|---:|---|---|"]
     shown: set[tuple[str, str]] = set()
     for round_number, summary in rounds:
@@ -394,6 +415,8 @@ def reserve_trajectory(rounds: Sequence[tuple[int, Mapping[str, Any]]]) -> str:
                 rmse = entry.get("cate_rmse") or {}
                 lines.append(
                     f"| {round_number} | {source} | {method} | {entry.get('cohorts', 0)} | "
-                    f"{_fmt(skill.get('mean'))} [{_fmt(skill.get('ci_low'))}, {_fmt(skill.get('ci_high'))}] | "
-                    f"{_fmt(rmse.get('mean'))} [{_fmt(rmse.get('ci_low'))}, {_fmt(rmse.get('ci_high'))}] |")
+                    f"{_fmt(skill.get('mean'))} [{_fmt(skill.get('program_ci_low'))}, "
+                    f"{_fmt(skill.get('program_ci_high'))}] | "
+                    f"{_fmt(rmse.get('mean'))} [{_fmt(rmse.get('program_ci_low'))}, "
+                    f"{_fmt(rmse.get('program_ci_high'))}] |")
     return "\n".join(lines)

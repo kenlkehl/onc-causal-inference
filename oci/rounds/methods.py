@@ -11,8 +11,15 @@ registration is fixed. Every entry names its cohort ``source``:
 * ``heldout`` cohorts (heldout_bench program draws): the sealed evaluation's methods
   structure with the round-N and round-(N-1) checkpoints of both foundation models
   (``SparseTabularCausalPFN`` on explicit multimodal features and, when registered,
-  ``MultimodalTabularPFN``) and both baseline suites; the explicit features are
-  ``ROUND_FEATURE_PRESET`` (``multimodal_presence_chunks64_2026-12-10``).
+  ``MultimodalTabularPFN``) and both baseline suites, with the rounds' own settings files
+  (``benchmarks/prior_rounds/baseline_hparams_text_stream.json`` and
+  ``benchmarks/prior_rounds/baseline_hparams_explicit.json``; the single run's files stay
+  pinned by its pre-registration); the explicit features are ``ROUND_FEATURE_PRESET``
+  (``multimodal_presence_chunks64_2026-12-10``).
+
+Every settings file is tuned by ``scripts/tune_cate_baselines.py`` with
+``benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json`` on visible validation
+data; ``prereg`` and ``seal-run`` refuse files that are not ``validation_tuned``.
 
 Model entries carry ``fm`` (``tabular_pfn``, ``sparse_tabular_causal_pfn``,
 ``multimodal_tabular_pfn``), ``round``, and the ``checkpoint_sha256`` recorded at
@@ -45,7 +52,7 @@ HELDOUT_BASELINES = (
         "name": "baselines_text_stream",
         "kind": "baselines",
         "source": "heldout",
-        "spec": "benchmarks/baseline_hparams.json",
+        "spec": "benchmarks/prior_rounds/baseline_hparams_text_stream.json",
         "featurizer": {"kind": "python", "factory": "oci.evaluation.sealed_featurizers:text_stream"},
         "role": "baseline",
     },
@@ -53,7 +60,7 @@ HELDOUT_BASELINES = (
         "name": "baselines_explicit_multimodal",
         "kind": "baselines",
         "source": "heldout",
-        "spec": "benchmarks/baseline_hparams_explicit.json",
+        "spec": "benchmarks/prior_rounds/baseline_hparams_explicit.json",
         "featurizer": {
             "kind": "python",
             "factory": "oci.evaluation.sealed_fm_methods:explicit_multimodal",

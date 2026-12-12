@@ -495,6 +495,7 @@ def test_round_end_to_end(rounds, capsys, monkeypatch):
     evaluation.evaluate_val(env, 1, sealed.SealedLog(sealed=False), n_boot=40)
     out = capsys.readouterr().out
     assert "E1:tabular_pfn_raw_x_r01" in out and "E2:tabular_pfn_raw_x_r01" in out
+    assert "note: baseline settings not tuned on validation data" in out  # interim settings score val
     results = json.loads((val_dir / "results.json").read_text())
     assert {r["method"] for r in results["records"]} >= {"tabular_pfn_raw_x_r01", "causal_forest_raw_x"}
     scored = [r for r in results["records"] if "dgp_spec_sha256" in r]
@@ -505,6 +506,14 @@ def test_round_end_to_end(rounds, capsys, monkeypatch):
     # Sealed test needs a committed pre-registration, then the heldout_bench freeze.
     with pytest.raises(RoundsError, match="pre-registration"):
         evaluation.seal_run(env, 1, "test")
+    # The pre-registration needs baseline settings tuned on validation data.
+    raw_x_path = rounds.repo / "benchmarks" / "prior_rounds" / "baseline_hparams_raw_x.json"
+    interim = raw_x_path.read_text()
+    with pytest.raises(RoundsError, match="baseline_hparams_raw_x.json has status 'interim_untuned'"):
+        prereg.write_prereg(env, 1, sealed.SealedLog(sealed=True))
+    assert not env.preregistration_path(1).exists()
+    tuned = json.dumps(dict(json.loads(interim), status="validation_tuned"))
+    raw_x_path.write_text(tuned)
     prereg.write_prereg(env, 1, sealed.SealedLog(sealed=True))
     capsys.readouterr()
     assert cli.main(["seal-run", "--round", "1", "--split", "test"], env=env) == 2
@@ -522,9 +531,11 @@ def test_round_end_to_end(rounds, capsys, monkeypatch):
     assert block["completeness"]["test"]["tabular_specs"] == 2 and block["completeness"]["test"]["record_specs"] == 1
     assert block["completeness"]["reserve"]["tabular_specs"] == 2
     raw_x = block["baseline_settings"]["files"]["benchmarks/prior_rounds/baseline_hparams_raw_x.json"]
-    assert raw_x["status"] == "interim_untuned" and "causal_forest_raw_x:forest:n40" in raw_x["infeasible_splits"]
+    assert raw_x["status"] == "validation_tuned" and "causal_forest_raw_x:forest:n40" in raw_x["infeasible_splits"]
     assert block["baseline_settings"]["context_sizes"] == {"tabular": [40, 120]}
-    assert "Baseline settings not resolved" in path.read_text()
+    assert block["primary_interval"] == "program_level"
+    assert "Baseline settings with tree stages that cannot split" in path.read_text()
+    assert "Primary inference for every endpoint" in path.read_text()
     assert not any(sha in path.read_text() for sha in accepted)  # spec sets are digests
     capsys.readouterr()
     rounds.git["dirty"] = True
@@ -537,12 +548,34 @@ def test_round_end_to_end(rounds, capsys, monkeypatch):
                       lambda *a, **k: dict(complete(*a, **k), counts={"tabular_specs": 99}))
         assert cli.main(["seal-run", "--round", "1", "--split", "test"], env=env) == 2
         assert "completeness differs from Part B" in capsys.readouterr().err
+    # Settings no longer tuned: seal-run refuses before predicting, for the test split and the reserve.
+    raw_x_path.write_text(interim)
+    for split in ("test", "reserve"):
+        assert cli.main(["seal-run", "--round", "1", "--split", split], env=env) == 2
+        err = capsys.readouterr().err
+        assert "status 'interim_untuned'" in err and "predicting" not in err
+    with monkeypatch.context() as patch:  # the sealed evaluator's protocol check refuses them too
+        patch.setattr(prereg, "require_tuned_baseline_settings", lambda *a, **k: None)
+        untuned_path = prereg.write_prereg(env, 1, sealed.SealedLog(sealed=True))
+        methods_spec, methods_sha = evaluation.load_round_methods(env, 1)
+        n_boot = heldout.load_program(env.program_path)[0]["n_boot"]
+        ctx = evaluation._context(env, methods_spec, methods_sha, preregistration=untuned_path, n_boot=n_boot)
+        with pytest.raises(sealed.SealedRunError, match="baseline settings must have status 'validation_tuned'"):
+            prereg.verify_round_preregistration(env, 1, "test", ctx, {}, n_boot=n_boot)
+    raw_x_path.write_text(tuned)
+    path = prereg.write_prereg(env, 1, sealed.SealedLog(sealed=True))
+    text = path.read_text()
+    path.write_text(text.replace('"primary_interval": "program_level"', '"primary_interval": "cluster"'))
+    assert cli.main(["seal-run", "--round", "1", "--split", "test"], env=env) == 2
+    assert "primary interval 'cluster'" in capsys.readouterr().err
+    path.write_text(text)
+    capsys.readouterr()
     assert cli.main(["seal-run", "--round", "1", "--split", "test"], env=env) == 0
     assert cli.main(["seal-run", "--round", "1", "--split", "reserve"], env=env) == 0
     captured = capsys.readouterr()
     assert not _FLOATS.search(captured.out) and not _FLOATS.search(captured.err)
     assert "sealed tier=round_test" in captured.out and "sealed tier=round_reserve" in captured.out
-    assert "note: baseline settings not resolved" in captured.out
+    assert prereg.UNRESOLVED_NOTE in captured.out
     assert cli.main(["seal-run", "--round", "1", "--split", "test"], env=env) == 2
     assert "already sealed" in capsys.readouterr().err
     with pytest.raises(RoundsError, match="fixed"):
@@ -570,7 +603,8 @@ def test_round_end_to_end(rounds, capsys, monkeypatch):
     evaluation.unseal_round(env, 1)
     out = capsys.readouterr().out
     assert "E1:tabular_pfn_raw_x_r01" in out
-    assert (env.split_dir(1, "test") / "unsealed" / "report.md").is_file()
+    unsealed_text = (env.split_dir(1, "test") / "unsealed" / "report.md").read_text()
+    assert "Primary: program-level 95% CI" in unsealed_text and "conditional on the split's programs" in unsealed_text
     assert evaluation.unsealed(env, 1)
 
     # Reports: the user's progress table; aggregate feedback for the designer and challenger.
@@ -769,6 +803,73 @@ def test_reserve_trajectory_lists_each_method_once():
                                       (2, summary(["fm_r02", "fm_r01", "causal_forest_explicit"]))])
     rows = [line for line in text.splitlines() if line.startswith(("| 1 ", "| 2 "))]
     assert [r.split(" | ")[2] for r in rows] == ["fm_r01", "causal_forest_explicit", "fm_r02"]
+
+
+def test_round_reports_make_the_program_level_interval_primary():
+    from oci.rounds import report
+
+    endpoint = {"mean": 0.1, "cohorts": 4, "clusters": 4, "ci_low": 0.01, "ci_high": 0.19, "p_value": 0.02,
+                "p_holm": 0.04, "program_clusters": 2, "program_ci_low": -0.31, "program_ci_high": 0.52,
+                "program_p_value": 0.3, "program_p_holm": 0.6}
+    summary = {"primary_interval": report.PRIMARY_INTERVAL, "endpoints": {"heldout": {"E1:fm_r01": endpoint}},
+               "groups": {"heldout": {"fm_r01": {"cohorts": 4, "pooled_het_skill": endpoint, "cate_rmse": endpoint}}}}
+    assert report.PRIMARY_INTERVAL == "program_level"
+    text = report.markdown_round(summary, title="t")
+    header = next(line for line in text.splitlines() if line.startswith("| Endpoint"))
+    assert header.index("Primary: program-level 95% CI") < header.index("Secondary: cluster 95% CI")
+    assert "conditional on the split's programs" in header and "Primary inference" in text
+    row = next(line for line in text.splitlines() if line.startswith("| E1:fm_r01"))
+    assert row.index("[-0.3100, 0.5200]") < row.index("[0.0100, 0.1900]")
+    assert "Breakdown tables (secondary, unadjusted)" in text
+    progress = report.progress_markdown([(1, "test", summary)])
+    row = next(line for line in progress.splitlines() if "E1:fm_r01" in line)
+    assert "0.1000 [-0.3100, 0.5200] | 0.6000 | [0.0100, 0.1900] | 0.0400" in row
+    trajectory = report.reserve_trajectory([(1, summary)])
+    assert "program-level 95% CI" in trajectory and "[-0.3100, 0.5200]" in trajectory
+    assert "[0.0100, 0.1900]" not in trajectory
+
+
+def test_untuned_baseline_settings_are_listed_for_every_referenced_file(rounds):
+    env = rounds.env
+    raw_x = write_raw_x_settings(rounds.repo)
+    other = rounds.repo / "benchmarks" / "prior_rounds" / "baseline_hparams_text_stream.json"
+    other.write_text(json.dumps(dict(json.loads(raw_x.read_text()), status="validation_tuned")))
+    spec = {"methods": [
+        {"name": "baselines_raw_x", "kind": "baselines", "source": "tabular",
+         "spec": "benchmarks/prior_rounds/baseline_hparams_raw_x.json"},
+        {"name": "baselines_text_stream", "kind": "baselines", "source": "heldout",
+         "spec": "benchmarks/prior_rounds/baseline_hparams_text_stream.json"},
+        {"name": "baselines_gone", "kind": "baselines", "source": "heldout",
+         "spec": "benchmarks/prior_rounds/missing.json"}]}
+    lines = prereg.untuned_baseline_settings(env, spec)
+    assert lines == [
+        "baselines_raw_x: benchmarks/prior_rounds/baseline_hparams_raw_x.json has status 'interim_untuned'",
+        "baselines_gone: benchmarks/prior_rounds/missing.json does not exist"]
+    with pytest.raises(RoundsError, match="a sealed test run needs baseline settings with status 'validation_tuned'"):
+        prereg.require_tuned_baseline_settings(env, spec, "a sealed test run")
+    raw_x.write_text(json.dumps(dict(json.loads(raw_x.read_text()), status="validation_tuned")))
+    prereg.require_tuned_baseline_settings(env, {"methods": spec["methods"][:2]}, "a pre-registration")
+    assert prereg.TUNING_GRID in prereg.tuning_hint() and (REPO / prereg.TUNING_GRID).is_file()
+
+
+def test_round_baselines_use_the_rounds_own_settings_files():
+    paths = [e["spec"] for e in methods.HELDOUT_BASELINES]
+    assert paths == ["benchmarks/prior_rounds/baseline_hparams_text_stream.json",
+                     "benchmarks/prior_rounds/baseline_hparams_explicit.json"]
+    for rel in paths:
+        settings = json.loads((REPO / rel).read_text())
+        assert settings["schema_version"] == "oci_cate_baselines_v1" and settings["status"]
+
+
+def test_round_summary_records_the_primary_interval_and_both_holm_families():
+    from oci.rounds import report
+
+    spec = {"round": 1, "comparators": {"heldout": "causal_forest_explicit"},
+            "methods": [{"name": "fm_r01", "kind": "python", "source": "heldout", "role": "model", "round": 1}]}
+    summary = report.summarize_round(_report_records(), spec, n_boot=20)
+    assert summary["primary_interval"] == "program_level"
+    tests = summary["endpoints"]["heldout"]
+    assert tests and all({"program_p_holm", "p_holm", "program_ci_low", "ci_low"} <= set(v) for v in tests.values())
 
 
 # ---------------------------------------------------------------------------
