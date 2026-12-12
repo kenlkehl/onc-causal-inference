@@ -55,7 +55,8 @@ class TrainingStream:
             low = self.seed * 100_000
             high = low + 2 * (self.steps * self.grad_accum)
             return low, high, low % 2
-        if self.generator == "mmai_v23":
+        if self.generator in ("mmai_v23", "rich_records"):
+            # Stage-3 Stream A and Stream C episodes: 2 * (seed * 100000 + step * 100 + micro + 1)
             low = 2 * (self.seed * 100_000 + 1)
             high = 2 * (self.seed * 100_000 + self.steps * 100 + self.micro_steps + 1)
             return low, high, 0

@@ -630,11 +630,20 @@ class NoteNumericStreamData:
 RETENTION_PATIENT_SHARE = 0.90
 
 
+def _share_reached(ret: np.ndarray) -> float:
+    """The highest retention that at least :data:`RETENTION_PATIENT_SHARE` of the patients reach
+    (an order statistic, so ``p10 >= floor`` exactly when that share of patients is at the floor)."""
+    s = np.sort(np.asarray(ret, dtype=np.float64))
+    need = max(1, math.ceil(RETENTION_PATIENT_SHARE * len(s) - 1e-9))
+    return float(s[len(s) - need])
+
+
 def chunk_retention_summary(unit_counts) -> dict[str, Any]:
     """Unit retention of a cohort from per-patient ``(kept, total)`` counts.
 
-    Returns patients, kept and total units, the retention of the patient at the 10th
-    percentile of retention (``p10``, the long-record end), the median, the minimum, the
+    Returns patients, kept and total units, the highest retention that 90% of the patients
+    reach (``p10``, the long-record end: an order statistic, not an interpolated quantile, so a
+    cohort passes a floor exactly when 90% of its patients meet it), the median, the minimum, the
     mean, the number of patients below full retention, and the 50th and 90th percentiles of
     the total unit count.
     """
@@ -649,7 +658,7 @@ def chunk_retention_summary(unit_counts) -> dict[str, Any]:
         "patients": len(arr),
         "kept_units": int(kept.sum()),
         "total_units": int(total.sum()),
-        "p10": float(np.quantile(ret, 1.0 - RETENTION_PATIENT_SHARE)),
+        "p10": _share_reached(ret),
         "median": float(np.median(ret)),
         "min": float(ret.min()),
         "mean": float(ret.mean()),
@@ -869,6 +878,7 @@ def encode_cohort_notes_and_numbers(
     need_chunk_stream: bool = False,
     need_note_types: bool = False,
     unit_counts_out: list[tuple[int, int]] | None = None,
+    chunk_texts_out: list[str] | None = None,
 ) -> tuple[
     SentenceBatch | None,
     SentenceBatch | None,
@@ -891,6 +901,8 @@ def encode_cohort_notes_and_numbers(
     note's canonical type (``note_type_ids``, :func:`note_types.note_type_index`).
     ``unit_counts_out`` (a list) receives ``(kept, total)`` units per patient, ``total``
     counted before the ``max_sentences`` cap (:func:`note_clauses_with_notes`).
+    ``chunk_texts_out`` (a list, with ``need_chunk_stream``) receives each unit's text in the
+    chunk stream's order, so a cache can key repeated units by their text.
     """
     dev = torch.device(device)
     n_pats = len(rows)
@@ -1187,6 +1199,8 @@ def encode_cohort_notes_and_numbers(
                 chunk_note_idx = torch.from_numpy(np.asarray(c_gn, dtype=np.int64)[order_c])
                 src = sent_unique_embs if sent_unique_embs is not None else note_embs.new_empty((0, hidden_size))
                 chunk_embs = src[c_sid_t].to(torch.float16)
+                if chunk_texts_out is not None:
+                    chunk_texts_out.extend(uniq_texts[int(i)] for i in np.asarray(c_sid, dtype=np.int64)[order_c])
             note_type_ids = None
             if need_note_types:
                 note_type_ids = torch.tensor(
@@ -1509,6 +1523,52 @@ def fit_and_project_num_km(
     return X_ctx, X_q, labels
 
 
+def first_occurrence_rows(rows: np.ndarray, keys: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The first row of each distinct key among ``rows`` (in order of first occurrence) and how
+    many of ``rows`` carry it."""
+    rows = np.asarray(rows, dtype=np.int64)
+    if not len(rows):
+        return rows, np.empty(0, dtype=np.int64)
+    k = np.asarray(keys[rows])
+    _, first, counts = np.unique(k, return_index=True, return_counts=True)
+    order = np.argsort(first, kind="stable")
+    return rows[first[order]], counts[order].astype(np.int64)
+
+
+def _ragged_rows(offsets: np.ndarray, indices: np.ndarray) -> np.ndarray:
+    starts = np.asarray(offsets[indices], dtype=np.int64)
+    lens = np.asarray(offsets[indices + 1], dtype=np.int64) - starts
+    total = int(lens.sum())
+    if total == 0:
+        return np.empty(0, dtype=np.int64)
+    base = np.cumsum(lens) - lens
+    return np.arange(total, dtype=np.int64) - np.repeat(base - starts, lens)
+
+
+def _keyed_anchor_pool(num_embs_mm, num_offsets, ctx_idx, mention_keys, max_pool, device):
+    """:func:`fit_and_project_num_km`'s pool and ``log1p`` support weights over the distinct
+    context anchors of a cache (``mention_keys`` identify anchors)."""
+    rows, counts = first_occurrence_rows(_ragged_rows(num_offsets, np.asarray(ctx_idx, dtype=np.int64)),
+                                         mention_keys)
+    pool_embs = torch.from_numpy(np.asarray(num_embs_mm[rows])).to(device=device, dtype=torch.float32)
+    pool_w = torch.log1p(torch.from_numpy(counts).to(device=device, dtype=torch.float32))
+    if len(pool_embs) > max_pool:
+        # The best-supported half (core cohort variables) plus a deterministic stride over the rest
+        n_top = min(max_pool // 2, len(pool_embs))
+        top_idx = torch.topk(pool_w, n_top, largest=True).indices
+        keep_mask = torch.zeros(len(pool_embs), device=device, dtype=torch.bool)
+        keep_mask[top_idx] = True
+        rem_idx = torch.nonzero(~keep_mask, as_tuple=False).squeeze(-1)
+        n_rem = max_pool - n_top
+        if len(rem_idx) > n_rem:
+            stride = torch.linspace(0, len(rem_idx) - 1, steps=n_rem, device=device).long()
+            rem_idx = rem_idx[stride]
+        sel_idx = torch.cat([top_idx, rem_idx], dim=0)
+        pool_embs = pool_embs[sel_idx]
+        pool_w = pool_w[sel_idx]
+    return pool_embs, pool_w
+
+
 @torch.no_grad()
 def project_cached_num_km(
     num_embs_mm: np.ndarray,
@@ -1524,8 +1584,17 @@ def project_cached_num_km(
     max_pool: int = 8192,
     n_iter: int = 12,
     chunk_patients: int = 256,
+    mention_keys: np.ndarray | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Memory-bounded, strictly context-only GPU ``NumKM`` projection over cached ``mmai/v23`` memmaps."""
+    """Memory-bounded, strictly context-only GPU ``NumKM`` projection over cached ``mmai/v23`` memmaps.
+
+    Without ``mention_keys`` the centroids are fitted, unweighted, on a uniform stride over every
+    context mention (the ``mmai/v23`` stores). ``mention_keys`` (one integer per mention row, equal
+    for mentions of the same ``[MASK]`` anchor: template and slot) fits them as
+    :func:`fit_and_project_num_km` does on live records: each distinct context anchor once,
+    weighted by ``log1p`` of its mention count, the best-supported half of ``max_pool`` plus a
+    stride over the rest, so a lab table repeated in every note weighs as one anchor.
+    """
     n_ctx = len(ctx_idx)
     n_q = len(q_idx)
     if num_km_k <= 0 or n_ctx == 0:
@@ -1568,25 +1637,29 @@ def project_cached_num_km(
             torch.full((n_q, num_km_k), float("nan"), device=device, dtype=torch.float32),
         )
 
-    pool_chunks: list[torch.Tensor] = []
-    stride_step = max(1, total_ctx_m // max_pool)
-    global_cursor = 0
-    for s in range(0, n_ctx, chunk_patients):
-        embs_c, _, _, _ = _gather(ctx_idx[s : s + chunk_patients])
-        m_c = len(embs_c)
-        if m_c == 0:
-            continue
-        first_off = (-global_cursor) % stride_step
-        if first_off < m_c:
-            pool_chunks.append(embs_c[first_off::stride_step])
-        global_cursor += m_c
+    if mention_keys is not None:
+        pool_embs, pool_w = _keyed_anchor_pool(num_embs_mm, num_offsets, ctx_idx, mention_keys, max_pool, device)
+        centroids = _fit_spherical_kmeans(pool_embs, num_km_k, weights=pool_w, n_iter=n_iter)
+    else:
+        pool_chunks: list[torch.Tensor] = []
+        stride_step = max(1, total_ctx_m // max_pool)
+        global_cursor = 0
+        for s in range(0, n_ctx, chunk_patients):
+            embs_c, _, _, _ = _gather(ctx_idx[s : s + chunk_patients])
+            m_c = len(embs_c)
+            if m_c == 0:
+                continue
+            first_off = (-global_cursor) % stride_step
+            if first_off < m_c:
+                pool_chunks.append(embs_c[first_off::stride_step])
+            global_cursor += m_c
 
-    pool_embs = torch.cat(pool_chunks, dim=0)
-    if len(pool_embs) > max_pool:
-        take = torch.linspace(0, len(pool_embs) - 1, steps=max_pool, device=device).long()
-        pool_embs = pool_embs[take]
+        pool_embs = torch.cat(pool_chunks, dim=0)
+        if len(pool_embs) > max_pool:
+            take = torch.linspace(0, len(pool_embs) - 1, steps=max_pool, device=device).long()
+            pool_embs = pool_embs[take]
 
-    centroids = _fit_spherical_kmeans(pool_embs, num_km_k, weights=None, n_iter=n_iter)
+        centroids = _fit_spherical_kmeans(pool_embs, num_km_k, weights=None, n_iter=n_iter)
     k_eff = len(centroids)
 
     # Pass 2: chunked projection for context & query independently (zero leakage, low VRAM)

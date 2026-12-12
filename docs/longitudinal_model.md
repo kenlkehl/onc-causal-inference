@@ -294,8 +294,8 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
      - *Every chunk.* The per-patient cap is `max_sentences = 2,048` units. The featurizer and the
        rich-records cache count each patient's kept and total units (`chunk_retention_summary`)
        and fail closed (`ValueError`) unless 90% of the patients of a cohort, or of a cache split,
-       keep at least `min_chunk_retention = 0.95` of their units, that is, unless the patient at
-       the 90th percentile of record length loses at most 5% of its chunks. SentKM's MaxSim runs
+       keep at least `min_chunk_retention = 0.95` of their units (the summary's `p10` is the
+       retention that 90% of patients reach, an order statistic). SentKM's MaxSim runs
        in blocks of 131,072 unit occurrences and NumKM gathers its anchors in blocks, so memory
        grows linearly with the units kept.
      - *Note types.* `note_type_vocab = "contract_2026-12-11"` types every note with the 15-type
@@ -303,7 +303,14 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
        and portal contacts and pathology, imaging, and molecular reports kept apart, plus
        unclassified clinic notes. The type comes from the note's title line (`rich_records`: an
        upper-case title such as `TELEPHONE ENCOUNTER`; `heldout_bench`: `[Day N] Title`) or, in
-       MMAI v23, from its `event_type`. The 16 note-timeline columns become 38 (8 generic, then a
+       MMAI v23, from its `event_type` (an event type that is not a v23 type but names a
+       canonical type gives that type, and any other falls back to the title). Notes with empty
+       text count in no timeline column.
+     - *Day markers.* A leading `[Day N]` marker (the `heldout_bench` note header) is removed
+       from every note's text before any text feature reads it (`strip_day_markers`, which only
+       this preset sets; `note_types.strip_note_day_markers`): the training corpora carry the day
+       in `day_from_index` only, and the marker would otherwise enter NumKM, the note stream's
+       numeric mentions, and the clinical TF-IDF as a measurement of `-N`. The 16 note-timeline columns become 38 (8 generic, then a
        log count and a share per type), all from day differences, so the timeline-and-cadence
        block has 48 columns. The `heldout_bench` titles are copies (`oci` never imports
        `heldout_bench`), checked against `heldout_bench.scaffold` by `tests/test_heldout_bench.py`;
@@ -424,17 +431,26 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
        days and timeline parts, `[MASK]`-anchored numeric mentions with their note, each note's
        clinical 1-2gram counts over the split's vocabulary (1-2grams of at least two patients,
        at most 50,000), the structured summary and presence vectors with each patient's
-       structured event days and encounter settings, the documented table, each patient's kept
-       and total units, the last-note-to-index gaps, and the backbone's SHA-256. A tenth of the
+       structured event days and encounter settings, each patient's structured events (labs,
+       vitals, PROs, encounters) as canonical JSON, a 64-bit key of each chunk's text and of each
+       mention's `[MASK]` anchor, the documented table, each patient's kept and total units, the
+       last-note-to-index gaps, and the backbone's SHA-256 (format `rich_records_cache_v2`;
+       loading a cache of another format fails with the rebuild command). A tenth of the
        cohorts, chosen by a hash of the question ID (`--monitor-fraction`), or the cohorts named
        by `--monitor-cohorts` form the `monitor` split and the rest `train`. It refuses a
        non-empty output directory, writes no `manifest.json` when a split's retention fails the
        preset's floor (`retention_failed.json` instead), and never opens the corpus's `oracle/`
        directory or reads a column named like latent truth (`true_*`, `oracle_*`,
        `ground_truth*`, `latent*`).
-     - *Patients:* one cohort, one cancer, or the whole split (`--rich-within-cohort-prob`,
-       default 0.65), at a log-uniform context size in `--rich-min-context`..`--rich-max-context`
-       (defaults 120 and 4,000) with `--rich-query-size` (128) query patients.
+     - *Patients:* a log-uniform context size in `--rich-min-context`..`--rich-max-context`
+       (defaults 120 and 4,000) with `--rich-query-size` (128) query patients, from one cohort
+       or one cancer (each half the time, chosen uniformly) with probability
+       `--rich-within-cohort-prob` (default 0.65), else from the whole split. A cohort or cancer
+       smaller than the request gives a smaller episode (a pool under two patients falls back to
+       the split), so one-cohort episodes, the only ones whose disease-feature columns are
+       readable, keep their rate at every requested size; rich-records cohorts hold about 500
+       patients, so larger episodes always mix cohorts. The query count is at most a fifth of
+       the episode.
      - *Treatment and outcome* come from the prior library, which Stream C requires
        (`--prior-library`): a grammar or named program bound to the episode's documented
        columns (the contract's 70 columns, plus the cohort's 8 disease-feature columns when the
@@ -442,33 +458,47 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
        contract type, columns seen in under 10% of patients left out, up to 8 draws), or, in a
        fraction `stream_c.record_program_prob` of episodes, one of the library's
        `stream_c.record_programs`, which read the documented columns by name
-       (`causal_programs.simulate_on_records`). Training refuses a library whose record programs
+       (`causal_programs.simulate_on_records`). Only record programs whose every column is
+       bindable in the episode (observed in at least 10% of its patients and not constant) are
+       drawn, by their renormalized weights; when none is, the episode takes a bound tabular
+       program instead (`record_unreadable`). Training refuses a library whose record programs
        read a column the cache does not document. Legacy macros are never drawn
        (`sample_library_program`, as in Stream B), and an episode in which no program binds
        within the 8 draws is skipped (`rich_skipped` in `metrics.jsonl`). The library choice
        uses its own random stream (`[seed, 4513]`).
-     - *Note thinning* (`--rich-note-presence-prob`, default 0.35 in the preset): 40% of
-       episodes thin notes, 15% MCAR and 25% by an access collider of severity and SES
+     - *Note thinning* (`--rich-note-presence-prob P`, 0.35 in the preset): a fraction `P` of
+       episodes thin notes, 3/8 of them MCAR and 5/8 by an access collider of severity and SES
        barriers; every note channel (note stream, chunk stream, SentKM, NumKM with recomputed
        note positions, TF-IDF over the retained notes' per-note 1-2gram counts, the timeline and
        cadence, and the note-dependent parts of the structured summary and presence vectors) is
        rebuilt from the retained notes, and the documented columns computed from note metadata
-       are not revealed.
+       neither enter the episode's mechanism nor are revealed.
+     - *SentKM and NumKM* are fitted as the live featurizer fits them: each distinct context
+       chunk text once (by its key), and each distinct context `[MASK]` anchor once with a
+       `log1p(count)` weight, so boilerplate and copied sections repeated across notes do not
+       fill the centroid pool. The MaxSim and NumKM projections read every unit.
      - *Observation mode:* `notes_only` (`--rich-notes-only-prob`, 0.40), `longitudinal`
        (`--rich-longitudinal-prob`, 0.40: the structured summary and presence columns as
        well), or `documented` (the rest: 30–70% of the program's columns and 5 to 39 others,
        revealed as extracted variables, half the time with up to 30% MCAR missingness). The
-       learned temporal columns come from the note stream, as in Stream A, and `notes_only`
-       micro-steps detach the tabular head under `--detach-head-on-notes-only`.
+       learned temporal columns come from the note stream, as in Stream A; in `longitudinal`
+       episodes the temporal encoder also reads each patient's structured events and retained
+       note days (`rows_ctx`, `rows_q`), as the sealed evaluator gives it a `longitudinal`
+       corpus's rows. `notes_only` micro-steps detach the tabular head under
+       `--detach-head-on-notes-only`.
      - *Monitoring* (`--rich-eval-split`, default `monitor`; `--rich-eval-studies`,
        `--rich-eval-context`) uses the `rich_records` selection seeds of
-       `benchmarks/pfn_tiers.json` and logs CATE RMSE, the zero and arm-mean baselines, within-
-       and pooled correlation, propensity and ATE error, and the same by observation mode.
+       `benchmarks/pfn_tiers.json` (at most its `max_studies`, 256) and logs CATE RMSE, the
+       zero and arm-mean baselines, within- and pooled correlation, propensity and ATE error,
+       the mean context size, and the same by observation mode. The monitors run when any of
+       them has studies; without the longitudinal monitor (`--eval-studies 0`), checkpoint
+       selection uses Stream A's monitor, else Stream C's.
      - Stage 3 checks that the cache was built with the run's feature preset (note units, cap,
-       note-type vocabulary) and backbone. Settings record the cache's `manifest.json` SHA-256,
-       and resume refuses a changed `rich_prob`, cache, or day-shift setting. With `P = 0` and
-       the shift off, the micro-step schedule and every episode are the same as without the
-       options.
+       note-type vocabulary) and backbone, and with `P > 0` that `v23_prob + rich_prob +
+       multimodal_prob` is at most 1 (tabular replay takes the rest). Settings record the
+       cache's `manifest.json` SHA-256, and resume refuses a changed `rich_prob`, cache, or
+       day-shift setting. With `P = 0` and the shift off, the micro-step schedule and every
+       episode are the same as without the options.
    - **No checkpoint selection (`--no-select-best-checkpoint`):** Periodic in-domain evaluations
      log diagnostics only; the final `checkpoint.pt` at step `1,500` is evaluated directly,
      matching `SparseTabularCausalPFN_2026-12-09`.
@@ -504,6 +534,11 @@ python -m oci.longitudinal.mmai_v23 evaluate \
   --tabular-run-dir artifacts/SparseTabularCausalPFN_2026-12-09 \
   --multimodal-run-dir artifacts/MultimodalTabularPFN_2026-12-09 --device cuda
 ```
+
+`mmai_v23 evaluate` refuses a cache whose text units differ from a `--multimodal-run-dir`
+checkpoint's feature preset (`note_chunk_tokens`) and gives the episodes the checkpoint's chunk
+stream and note-type vocabulary, as training's Stream-A monitor does (the note-day shift needs
+a rich cache and is not applied).
 
 Evaluation seeds come from the tier registry (`benchmarks/pfn_tiers.json`):
 without `--seed`, `mmai_v23 evaluate` uses the `validation_final` seed and

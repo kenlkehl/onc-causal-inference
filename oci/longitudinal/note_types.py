@@ -209,17 +209,51 @@ def classify_note_title(title: str) -> int:
 def note_type_index(note: Any) -> int:
     """Canonical type index of one note (a dict or a text).
 
-    A note's ``event_type`` (MMAI v23) decides when present; otherwise its title does.
+    A note's ``event_type`` decides when it is an MMAI v23 event type or a canonical type name;
+    otherwise (no ``event_type``, or one of neither kind) its title does.
     """
     if isinstance(note, dict):
         et = str(note.get("event_type") or "").strip().lower()
         if et:
             canon = V23_EVENT_TYPE_TO_CANONICAL.get(et)
-            return NOTE_TYPE_TO_ID[canon] if canon is not None else UNKNOWN_NOTE_TYPE
+            if canon is not None:
+                return NOTE_TYPE_TO_ID[canon]
+            if et in NOTE_TYPE_TO_ID:
+                return NOTE_TYPE_TO_ID[et]
         text = note.get("text")
     else:
         text = note
     return classify_note_title(note_title(text))
+
+
+def strip_day_marker(text: Any) -> Any:
+    """A note text without a leading ``[Day N]`` marker (``heldout_bench`` headers; the
+    training corpora carry the day in ``day_from_index`` only). Other values pass unchanged."""
+    if not isinstance(text, str) or _DAY_PREFIX_RE.match(text) is None:
+        return text
+    return _DAY_PREFIX_RE.sub("", text, count=1)
+
+
+def strip_note_day_markers(rows: Sequence[dict]) -> list[dict]:
+    """Shallow copies of patient rows whose notes' texts have no leading ``[Day N]`` marker
+    (rows and notes without one are returned as they are)."""
+    out = []
+    for row in rows:
+        notes = row.get("notes")
+        if not notes:
+            out.append(row)
+            continue
+        new_notes = []
+        changed = False
+        for n in notes:
+            if isinstance(n, dict) and isinstance(n.get("text"), str):
+                text = strip_day_marker(n["text"])
+                if text is not n["text"]:
+                    n = {**n, "text": text}
+                    changed = True
+            new_notes.append(n)
+        out.append({**row, "notes": new_notes} if changed else row)
+    return out
 
 
 def v23_type_to_canonical(v23_index: int) -> int:
@@ -295,9 +329,10 @@ def extract_rich_note_timeline(notes: Sequence[Any], *, undated_note_days: str =
     """Rich note timeline of one patient's notes (days of ``note_numbers.note_relative_days``:
     every note's ``day_from_index``, or every note's ISO date; ``undated_note_days`` is its
     ``undated`` policy)."""
-    from .note_numbers import note_relative_days
+    from .note_numbers import note_relative_days, note_text
 
-    notes = list(notes or ())
+    # Notes without text are not notes (as the note encoder and the rich cache read them)
+    notes = [n for n in (notes or ()) if note_text(n)]
     if not notes:
         return np.zeros(RICH_TIMELINE_DIM, dtype=np.float32)
     return rich_timeline_features_from_parts(
@@ -312,12 +347,13 @@ def extract_rich_note_timeline_and_cadence(
 ) -> np.ndarray:
     """Rich note timeline plus the 10 note-cadence columns (``events.note_cadence_stats``)."""
     from .events import note_cadence_stats
-    from .note_numbers import note_relative_days
+    from .note_numbers import note_relative_days, note_text
 
+    notes = [n for n in (notes or ()) if note_text(n)]
     base = extract_rich_note_timeline(notes, undated_note_days=undated_note_days)
     cad = np.asarray(
         note_cadence_stats(
-            note_relative_days(list(notes or ()), undated=undated_note_days),
+            note_relative_days(notes, undated=undated_note_days),
             numeric_mention_count=numeric_mention_count,
         ),
         dtype=np.float32,
@@ -348,5 +384,7 @@ __all__ = [
     "note_words",
     "rich_timeline_feature_names",
     "rich_timeline_features_from_parts",
+    "strip_day_marker",
+    "strip_note_day_markers",
     "v23_type_to_canonical",
 ]

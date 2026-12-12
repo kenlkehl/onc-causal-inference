@@ -221,7 +221,9 @@ class ExplicitFeatureConfig:
     ``note_type_vocab = "contract_2026-12-11"`` (``note_types``) replaces the 16 note-timeline
     columns by the rich timeline (8 generic columns plus a log-count and a share for each of
     the 15 canonical note types, read from each note's ``event_type`` or title) and puts each
-    note's type in the note stream; it needs ``note_timeline_day_from_index``.
+    note's type in the note stream; it needs ``note_timeline_day_from_index``. Under it every
+    text feature reads notes without a leading ``[Day N]`` marker (heldout_bench headers; the
+    training corpora date notes only by ``day_from_index``).
     ``note_chunk_stream`` puts every selected unit's embedding in the note stream for learned
     pooling within each note (``MultimodalPFNConfig.note_chunk_pooling``); it needs
     ``note_chunk_tokens > 0``. ``min_chunk_retention > 0`` makes feature assembly fail closed
@@ -646,18 +648,26 @@ def precompute_cohort_raw_features(
     note_chunk_stream: bool = False,
     need_unit_counts: bool = False,
     undated_note_days: str = "error",
+    strip_day_markers: bool = False,
 ) -> PrecomputedCohortFeatures:
     """Precompute row-independent raw patient representations on ``device``.
 
     ``note_type_vocab`` selects the rich note timeline and puts note types in the note
     stream, ``note_chunk_stream`` the unit embeddings, and ``need_unit_counts`` records each
     patient's ``(kept, total)`` units (see :class:`ExplicitFeatureConfig`).
+    ``strip_day_markers`` removes a leading ``[Day N]`` marker from every note's text before any
+    text feature reads it (``note_types.strip_note_day_markers``; heldout_bench headers, which no
+    training corpus carries: the day comes from ``day_from_index``).
     ``undated_note_days`` is ``note_numbers.compute_note_days``'s ``undated`` policy for every
     reader of note days (the note encoder and the note timeline and cadence columns):
     ``"error"`` refuses a patient with a note without a usable day, ``"synthetic_spacing"``
     gives such notes the 30-day fill, for callers that flag the results.
     """
     dev = torch.device(device)
+    if strip_day_markers:
+        from .note_types import strip_note_day_markers
+
+        rows = strip_note_day_markers(rows)
     x_struct = torch.from_numpy(
         np.asarray([patient_summary_vector(r) for r in rows], dtype=np.float32)
     ).to(dev)
@@ -978,7 +988,10 @@ def feature_cfg_encode_kwargs(cfg: ExplicitFeatureConfig) -> dict:
     every config without them, so earlier presets call it exactly as before)."""
     out: dict = {}
     if cfg.note_type_vocab:
+        # The rich vocabulary's records are read without heldout_bench's [Day N] note headers,
+        # as the training corpora (rich records, mmai_v23) are written.
         out["note_type_vocab"] = cfg.note_type_vocab
+        out["strip_day_markers"] = True
     if cfg.note_chunk_stream:
         out["note_chunk_stream"] = True
     if cfg.min_chunk_retention > 0.0:
@@ -2616,8 +2629,10 @@ class MultimodalTabularPFN(nn.Module):
         n_ctx = len(context_rows)
         ns = note_stream
         if self.temporal_encoder.has_note_numeric and ns is None:
+            from .note_types import strip_note_day_markers
+
             _, _, _, ns = encode_cohort_notes_and_numbers(
-                all_rows,
+                strip_note_day_markers(all_rows) if self.feature_cfg.note_type_vocab else all_rows,
                 self.backbone,
                 self.tokenizer,
                 device,
@@ -2676,23 +2691,28 @@ class MultimodalTabularPFN(nn.Module):
         always_screen_learned_cols: bool | None = None,
         learned_gate_floor: float = 0.0,
         aux_z_collector: list | None = None,
+        rows_ctx: list[dict] | None = None,
+        rows_q: list[dict] | None = None,
     ):
-        """Run end-to-end notes-only multimodal PFN with ``StructuredTemporalEncoder`` + Tabular head.
+        """Run end-to-end multimodal PFN from precomputed explicit columns with
+        ``StructuredTemporalEncoder`` + Tabular head.
 
-        Used by both cached ``mmai/v23`` episodes and raw-notes-only cohorts (zero structured modalities).
-        Falls back cleanly to ``self.tabular_head`` for checkpoints without a note-numeric stream.
+        Used by cached ``mmai/v23`` episodes and raw-notes-only cohorts (no structured events,
+        ``rows_ctx``/``rows_q`` None), and by Stream-C ``longitudinal`` episodes, whose rows
+        carry the patients' structured events and note days (the temporal encoder then reads
+        them as it reads a ``longitudinal`` corpus's rows). Falls back cleanly to
+        ``self.tabular_head`` for checkpoints without a temporal encoder, or without a
+        note-numeric stream when no rows are given.
         """
         device = self.centers.device
-        if (
-            self.temporal_encoder is None
-            or not self.temporal_encoder.has_note_numeric
-            or note_stream_ctx is None
-            or note_stream_q is None
-        ):
+        enc = self.temporal_encoder
+        has_rows = rows_ctx is not None and rows_q is not None
+        has_notes = enc is not None and enc.has_note_numeric and note_stream_ctx is not None and note_stream_q is not None
+        if enc is None or not (has_rows or has_notes):
             return self.tabular_head(X_exp_ctx, t_ctx, y_ctx, X_exp_q)
         with _autocast(device, precision):
-            Z_ctx = self.temporal_encoder(None, note_stream=note_stream_ctx)
-            Z_q = self.temporal_encoder(None, note_stream=note_stream_q)
+            Z_ctx = enc(rows_ctx if has_rows else None, note_stream=note_stream_ctx if has_notes else None)
+            Z_q = enc(rows_q if has_rows else None, note_stream=note_stream_q if has_notes else None)
         out = self._condition_and_query_hybrid(
             X_exp_ctx,
             Z_ctx,
@@ -3621,6 +3641,13 @@ def train_multimodal_pfn(
         raise ValueError("v23_note_day_shift requires v23_cache_dir and rich_cache_dir (the gaps come from it)")
     if not 0.0 <= float(rich_note_presence_prob) <= 1.0:
         raise ValueError("rich_note_presence_prob must be in [0, 1]")
+    if rich_prob > 0.0:
+        v23_share = float(v23_prob) if v23_cache_dir is not None else 0.0
+        if v23_share + float(rich_prob) + float(multimodal_prob) > 1.0 + 1e-12:
+            raise ValueError(
+                "v23_prob + rich_prob + multimodal_prob must be at most 1 (the tabular stream takes the rest of "
+                f"each step's micro-steps); got {v23_share:g} + {float(rich_prob):g} + {float(multimodal_prob):g}"
+            )
     if not (0.0 <= float(rich_notes_only_prob) <= 1.0 and 0.0 <= float(rich_longitudinal_prob)
             and float(rich_notes_only_prob) + float(rich_longitudinal_prob) <= 1.0 + 1e-12):
         raise ValueError("rich_notes_only_prob and rich_longitudinal_prob must be probabilities summing to at most 1")
@@ -3952,6 +3979,9 @@ def train_multimodal_pfn(
             "within_cohort_prob": float(rich_within_cohort_prob),
             "notes_only_prob": float(rich_notes_only_prob),
             "longitudinal_prob": float(rich_longitudinal_prob),
+            # longitudinal episodes give the temporal encoder the structured events, as the
+            # sealed evaluator does on a longitudinal corpus
+            "include_structured_rows": model.temporal_encoder is not None,
         }
         if library_path is not None:
             from functools import partial
@@ -3990,6 +4020,10 @@ def train_multimodal_pfn(
             )
         if rich_eval_studies > 0 and rich_eval_split in (rich_manifest.get("splits") or {}) \
                 and "tabular_sampler" in rich_episode_kwargs:
+            from oci.evaluation.tiers import TierRegistry
+
+            # The monitor's seeds are the registry's rich_records selection seeds (max_studies enforced)
+            TierRegistry.load().episode_seeds("rich_records", "selection", int(rich_eval_studies))
             rich_val_store = RichRecordsEpisodeStore(rich_cache_dir, split=rich_eval_split)
 
     head_frozen = bool(model.model_cfg.freeze_tabular_head)
@@ -4089,21 +4123,23 @@ def train_multimodal_pfn(
             torch.cuda.empty_cache()
         eval_workers = min(num_workers, 2)
         eval_inflight = min(eval_workers, 2) if eval_workers > 0 else None
-        long_ev = evaluate_multimodal_pfn(
-            model,
-            seed=seed,
-            purpose="selection",
-            studies=eval_studies,
-            context_size=eval_context_size,
-            query_size=eval_query_size,
-            bank=bank,
-            precision=precision,
-            num_workers=eval_workers,
-            max_inflight=eval_inflight,
-            paraphrase_bank_path=pbank_local,
-            use_informative_presence_stream=use_informative_presence_stream,
-        )
-        _release_host_memory()
+        long_ev = None
+        if eval_studies > 0:
+            long_ev = evaluate_multimodal_pfn(
+                model,
+                seed=seed,
+                purpose="selection",
+                studies=eval_studies,
+                context_size=eval_context_size,
+                query_size=eval_query_size,
+                bank=bank,
+                precision=precision,
+                num_workers=eval_workers,
+                max_inflight=eval_inflight,
+                paraphrase_bank_path=pbank_local,
+                use_informative_presence_stream=use_informative_presence_stream,
+            )
+            _release_host_memory()
         tab_ev = None
         if tabular_eval_studies > 0:
             head_still_frozen = bool(head_frozen or (cur_step <= effective_freeze_steps))
@@ -4168,22 +4204,32 @@ def train_multimodal_pfn(
             _release_host_memory()
         if dev.type == "cuda":
             torch.cuda.empty_cache()
-        sel_cate = (
-            0.5 * (float(long_ev["cate_rmse"]) + float(v23_ev["cate_rmse"]))
-            if v23_ev is not None
-            else float(long_ev["cate_rmse"])
-        )
+        # Checkpoint selection: the longitudinal monitor (with Stream A's when it runs); without
+        # the longitudinal monitor, Stream A's, else Stream C's; None when none ran.
+        if long_ev is not None:
+            sel_cate = (
+                0.5 * (float(long_ev["cate_rmse"]) + float(v23_ev["cate_rmse"]))
+                if v23_ev is not None
+                else float(long_ev["cate_rmse"])
+            )
+        elif v23_ev is not None:
+            sel_cate = float(v23_ev["cate_rmse"])
+        elif rich_ev is not None and rich_ev.get("cate_rmse") is not None:
+            sel_cate = float(rich_ev["cate_rmse"])
+        else:
+            sel_cate = None
+        long_get = long_ev.get if long_ev is not None else (lambda _k, _d=None: None)
         ev_rec = {
             "step": cur_step,
             "event": "eval",
             "elapsed_s": round(elapsed_s, 2),
             "eval_time_s": round(time.monotonic() - t_ev, 2),
-            "eval_cate_rmse": long_ev["cate_rmse"],
-            "eval_within_r": long_ev["mean_within_study_cate_pearson"],
-            "eval_pool_r": long_ev["cate_pearson"],
-            "eval_ate_rmse": long_ev["ate_rmse"],
-            "eval_risk_rmse": long_ev["risk_rmse"],
-            "eval_prop_rmse": long_ev.get("propensity_rmse"),
+            "eval_cate_rmse": long_get("cate_rmse"),
+            "eval_within_r": long_get("mean_within_study_cate_pearson"),
+            "eval_pool_r": long_get("cate_pearson"),
+            "eval_ate_rmse": long_get("ate_rmse"),
+            "eval_risk_rmse": long_get("risk_rmse"),
+            "eval_prop_rmse": long_get("propensity_rmse"),
             "tab_cate_rmse": tab_ev["cate_rmse"] if tab_ev else None,
             "tab_within_r": tab_ev.get("within_study_cate_pearson") if tab_ev else None,
             "tab_role_auroc": tab_ev.get("role_signal_auroc") if tab_ev else None,
@@ -4218,12 +4264,17 @@ def train_multimodal_pfn(
                 f" | rich_cate={rich_ev['cate_rmse']:.4f} "
                 f"rich_wr={rich_ev.get('within_r') or 0.0:+.3f}"
             )
-        print(
-            f"[multimodal_pfn eval step={cur_step}] "
+        long_str = (
             f"long_cate={ev_rec['eval_cate_rmse']:.4f} "
             f"within_r={ev_rec['eval_within_r'] or 0.0:+.3f} "
             f"ate={ev_rec['eval_ate_rmse']:.4f} "
             f"prop={ev_rec['eval_prop_rmse'] or 0.0:.4f} | "
+            if long_ev is not None
+            else "long=off | "
+        )
+        print(
+            f"[multimodal_pfn eval step={cur_step}] "
+            f"{long_str}"
             f"tab_cate={ev_rec['tab_cate_rmse'] or 0.0:.4f} "
             f"tab_wr={ev_rec['tab_within_r'] or 0.0:+.3f} "
             f"role_auc={ev_rec['tab_role_auroc'] or 0.0:.4f}"
@@ -4235,9 +4286,13 @@ def train_multimodal_pfn(
         return ev_rec
 
     t_start = time.monotonic()
-    if start_step == 0 and eval_step_zero and eval_studies > 0:
+    # Monitors run when any of them has studies (the longitudinal one only with eval_studies > 0)
+    any_eval = (eval_studies > 0 or tabular_eval_studies > 0 or (v23_val_store is not None and v23_eval_studies > 0)
+                or (rich_val_store is not None and rich_eval_studies > 0))
+    if start_step == 0 and eval_step_zero and any_eval:
         ev0 = _run_dual_eval(0, 0.0)
-        if select_best_checkpoint and ev0["selection_cate_rmse"] < best_eval_cate:
+        if select_best_checkpoint and ev0["selection_cate_rmse"] is not None \
+                and ev0["selection_cate_rmse"] < best_eval_cate:
             best_eval_cate = float(ev0["selection_cate_rmse"])
             settings["best_eval_cate_rmse"] = best_eval_cate
             save_multimodal_pfn_checkpoint(best_path, model, optimizer, scheduler, 0, settings, prior)
@@ -4504,7 +4559,8 @@ def train_multimodal_pfn(
                     )
                     aux_out = []
                     with _temporary_freeze_tabular_head(model, detach_head_now):
-                        if ep.get("note_stream_ctx") is not None:
+                        rich_rows = ep.get("rows_ctx") is not None
+                        if ep.get("note_stream_ctx") is not None or rich_rows:
                             ol, pl, sc, _ = model.forward_notes_only_from_explicit(
                                 ep["X_ctx"],
                                 ep["X_q"],
@@ -4516,6 +4572,7 @@ def train_multimodal_pfn(
                                 always_screen_learned_cols=cur_screen_learned,
                                 learned_gate_floor=cur_gate_floor,
                                 aux_z_collector=aux_out if cur_aux_z_weight > 0.0 else None,
+                                **({"rows_ctx": ep["rows_ctx"], "rows_q": ep["rows_q"]} if rich_rows else {}),
                             )
                         else:
                             ol, pl, sc, _ = model.forward_tabular(ep["X_ctx"], ep["t_ctx"], ep["y_ctx"], ep["X_q"])
@@ -4752,9 +4809,10 @@ def train_multimodal_pfn(
                     ckpt_path, model, optimizer, scheduler, step, settings, prior
                 )
 
-            if eval_every > 0 and eval_studies > 0 and (step % eval_every == 0 or step == steps):
+            if eval_every > 0 and any_eval and (step % eval_every == 0 or step == steps):
                 ev = _run_dual_eval(step, elapsed)
-                if select_best_checkpoint and ev["selection_cate_rmse"] < best_eval_cate:
+                if select_best_checkpoint and ev["selection_cate_rmse"] is not None \
+                        and ev["selection_cate_rmse"] < best_eval_cate:
                     best_eval_cate = float(ev["selection_cate_rmse"])
                     settings["best_eval_cate_rmse"] = best_eval_cate
                     save_multimodal_pfn_checkpoint(

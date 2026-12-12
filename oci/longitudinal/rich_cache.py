@@ -7,15 +7,20 @@ memory-mapped arrays in the layout of the format-3 MMAI v23 cache, with per-note
 for every note channel:
 
 * every selected 64-token unit's embedding with its note (``sent_*``), so SentKM and the
-  chunk stream follow note thinning;
+  chunk stream follow note thinning, and a 64-bit key of its text (``sent_text_key``), so
+  SentKM fits its centroids on each distinct unit once, as the live featurizer does;
 * mean-pooled note embeddings, days, and timeline parts (canonical note type, words, day);
-* ``[MASK]``-anchored numeric mentions with their note (``num_*``);
+* ``[MASK]``-anchored numeric mentions with their note (``num_*``) and a key of their anchor
+  (template and slot, ``num_anchor_key``), so NumKM weighs each distinct anchor by
+  ``log1p`` of its count, as the live featurizer does;
 * each note's clinical 1-2gram counts over the split's lexical vocabulary
   (``lex_note_*``: the 1-2grams of at least two patients, most frequent first, capped), so
   the TF-IDF columns follow note thinning too;
 * the 220-d structured summary and 64-d presence vectors, with each patient's structured
   event days and encounter settings, so the note-dependent parts are recomputed for the
-  retained notes;
+  retained notes, and each patient's structured events themselves (labs, vitals, PROs,
+  encounters as JSON, ``struct_rows``), which the learned temporal encoder reads in
+  ``longitudinal`` episodes as it reads a ``longitudinal`` corpus's rows;
 * the documented table (the record realism contract's 70 columns and the cohort's 8
   disease-feature columns), the input of Stream C's causal programs;
 * each patient's ``(kept, total)`` units under the preset's ``max_sentences`` cap (the
@@ -35,7 +40,8 @@ notes; and one of three observation modes: ``notes_only`` (the columns of the ev
 ``notes_only`` corpora), ``longitudinal`` (the structured summary and presence columns as
 well, as the ``longitudinal`` corpora give them), or ``documented`` (a revealed subset of
 documented columns, as extracted variables). The learned temporal columns come from the note
-stream alone, as in Stream A. :meth:`RichRecordsEpisodeStore.episode_mechanism` draws only an
+stream, and in ``longitudinal`` episodes also from the structured events (the episode's
+``rows_ctx`` and ``rows_q``). :meth:`RichRecordsEpisodeStore.episode_mechanism` draws only an
 episode's patients and mechanism, with the same generators and calls as ``sample_episode`` (the
 library profiler's Stream C layer, ``oci.rounds.profile``, measures training draws with it).
 
@@ -87,7 +93,8 @@ from .note_types import (
     rich_timeline_features_from_parts,
 )
 
-RICH_CACHE_FORMAT = "rich_records_cache_v1"
+#: v2 adds the unit text keys, the numeric anchor keys, and the structured event rows.
+RICH_CACHE_FORMAT = "rich_records_cache_v2"
 DEFAULT_FEATURE_PRESET = "multimodal_presence_chunks64_rich_2026-12-11"
 TRAIN_SPLIT = "train"
 MONITOR_SPLIT = "monitor"
@@ -133,6 +140,35 @@ def documented_column_specs() -> dict[str, dict[str, Any]]:
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def text_key(text: str) -> int:
+    """A 64-bit key of a text (BLAKE2b): equal texts, equal keys."""
+    return int.from_bytes(hashlib.blake2b(text.encode("utf-8"), digest_size=8).digest(), "little")
+
+
+#: Structured modalities of a record row, as the temporal encoder reads them.
+STRUCTURED_KEYS = ("labs", "vitals", "pros", "encounters")
+
+
+def _check_event_keys(obj: Any, where: str) -> None:
+    """Refuse structured events with a latent-truth key at any depth."""
+    if isinstance(obj, dict):
+        bad = [k for k in obj if str(k).lower().startswith(FORBIDDEN_PREFIXES)]
+        if bad:
+            raise ValueError(f"{where}: latent-truth event fields {bad[:5]} may not enter the rich cache")
+        for v in obj.values():
+            _check_event_keys(v, where)
+    elif isinstance(obj, list):
+        for v in obj:
+            _check_event_keys(v, where)
+
+
+def structured_row_bytes(row: Mapping[str, Any], where: str) -> bytes:
+    """One patient's structured events as canonical JSON (checked for latent-truth fields)."""
+    events = {k: list(row.get(k) or ()) for k in STRUCTURED_KEYS}
+    _check_event_keys(events, where)
+    return json.dumps(events, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
 #: Backbone files whose bytes define the encoder (as ``sealed_fm_methods.BACKBONE_FILES``).
@@ -335,6 +371,7 @@ def prepare_rich_cache(
         w = {
             "sent_embs": _ArrayWriter(sp / "sent_embs.fp16.npy", np.float16, hidden),
             "sent_note_local": _ArrayWriter(sp / "sent_note_local.int16.npy", np.int16),
+            "sent_key": _ArrayWriter(sp / "sent_text_key.uint64.npy", np.uint64),
             "note_embs": _ArrayWriter(sp / "note_embs.fp16.npy", np.float16, hidden),
             "note_days": _ArrayWriter(sp / "note_days.fp32.npy", np.float32),
             "note_parts": _ArrayWriter(sp / "note_timeline_parts.int32.npy", np.int32, 3),
@@ -342,13 +379,15 @@ def prepare_rich_cache(
             "num_vals": _ArrayWriter(sp / "num_vals.fp32.npy", np.float32),
             "num_pos": _ArrayWriter(sp / "num_pos.fp16.npy", np.float16),
             "num_note_local": _ArrayWriter(sp / "num_note_local.int16.npy", np.int16),
+            "num_key": _ArrayWriter(sp / "num_anchor_key.uint64.npy", np.uint64),
             "lex_indices": _ArrayWriter(sp / "lex_note_indices.int32.npy", np.int32),
             "lex_counts": _ArrayWriter(sp / "lex_note_counts.uint16.npy", np.uint16),
             "xm_kind": _ArrayWriter(sp / "xm_kind.int8.npy", np.int8),
             "xm_day": _ArrayWriter(sp / "xm_day.fp32.npy", np.float32),
             "xm_setting": _ArrayWriter(sp / "xm_setting.int8.npy", np.int8),
+            "struct": _ArrayWriter(sp / "struct_rows.uint8.npy", np.uint8),
         }
-        sent_off, note_off, num_off, lex_ptr, xm_off = [0], [0], [0], [0], [0]
+        sent_off, note_off, num_off, lex_ptr, xm_off, struct_off = [0], [0], [0], [0], [0], [0]
         x_struct, x_presence, documented, unit_counts, gaps, cohort_index = [], [], [], [], [], []
         patient_ids: list[str] = []
         for c in members:
@@ -378,17 +417,22 @@ def prepare_rich_cache(
             for start in range(0, len(pids), int(batch_patients)):
                 rows = rec.slice(start, int(batch_patients)).to_pylist()
                 counts_out: list[tuple[int, int]] = []
+                chunk_texts: list[str] = []
                 _, _, nb, ns = encode_cohort_notes_and_numbers(
                     rows, backbone, tokenizer, dev,
                     need_sent=False, need_latest_sent=False, need_num=True, need_note_stream=True,
                     balanced_sentences=True, max_sentences=cfg.max_sentences, batch_size=cfg.sent_batch_size,
                     max_length=cfg.sent_max_length, note_chunk_tokens=cfg.note_chunk_tokens,
                     need_chunk_stream=True, need_note_types=True, unit_counts_out=counts_out,
+                    chunk_texts_out=chunk_texts,
                 )
                 n_base = np.zeros(len(rows) + 1, dtype=np.int64)
                 n_base[1:] = np.cumsum(ns.note_lengths)
                 c_gn = ns.chunk_note_idx.numpy()
                 c_embs = ns.chunk_embs.to("cpu", torch.float16).numpy()
+                if len(chunk_texts) != len(c_gn):
+                    raise RuntimeError(f"{qid}: {len(chunk_texts)} unit texts for {len(c_gn)} units")
+                c_keys = np.fromiter((text_key(t) for t in chunk_texts), dtype=np.uint64, count=len(chunk_texts))
                 n_embs = ns.note_embs.to("cpu", torch.float32).numpy().astype(np.float16)
                 types = ns.note_type_ids.numpy()
                 if len(nb.flat_emb_idx):
@@ -400,10 +444,16 @@ def prepare_rich_cache(
                     m_emb = nb.unique_embs[nb.flat_emb_idx[order_t]].to("cpu", torch.float16).numpy()
                     m_val = nb.values.cpu().numpy()[order]
                     m_pos = nb.note_pos.cpu().numpy()[order]
+                    if len(nb.unique_templates) != len(nb.unique_embs):
+                        raise RuntimeError(f"{qid}: numeric anchors without their templates")
+                    anchor_key = np.fromiter((text_key(t) for t in nb.unique_templates), dtype=np.uint64,
+                                             count=len(nb.unique_templates))
+                    m_key = anchor_key[nb.flat_emb_idx.cpu().numpy()[order]]
                 else:
                     m_pid = m_nidx = np.empty(0, dtype=np.int64)
                     m_emb = np.empty((0, hidden), dtype=np.float16)
                     m_val = m_pos = np.empty(0, dtype=np.float32)
+                    m_key = np.empty(0, dtype=np.uint64)
                 c_lo = np.searchsorted(c_gn, n_base, side="left")
                 m_lo = np.searchsorted(m_pid, np.arange(len(rows) + 1), side="left")
                 for i, row in enumerate(rows):
@@ -414,6 +464,7 @@ def prepare_rich_cache(
                     ca, cb = int(c_lo[i]), int(c_lo[i + 1])
                     w["sent_embs"].append(c_embs[ca:cb])
                     w["sent_note_local"].append(c_gn[ca:cb] - a)
+                    w["sent_key"].append(c_keys[ca:cb])
                     sent_off.append(sent_off[-1] + (cb - ca))
                     w["note_embs"].append(n_embs[a:b])
                     days = list(ns.note_days[i])
@@ -428,6 +479,7 @@ def prepare_rich_cache(
                     w["num_vals"].append(m_val[ma:mb])
                     w["num_pos"].append(m_pos[ma:mb])
                     w["num_note_local"].append(m_nidx[ma:mb])
+                    w["num_key"].append(m_key[ma:mb])
                     num_off.append(num_off[-1] + (mb - ma))
                     for cnt in _note_ngram_counts(valid):
                         ids = sorted(term_id[t] for t in cnt if t in term_id)
@@ -440,6 +492,9 @@ def prepare_rich_cache(
                     w["xm_day"].append(xdays)
                     w["xm_setting"].append(settings)
                     xm_off.append(xm_off[-1] + len(kinds))
+                    blob = structured_row_bytes(row, f"{qid}/{row['patient_id']}")
+                    w["struct"].append(np.frombuffer(blob, dtype=np.uint8))
+                    struct_off.append(struct_off[-1] + len(blob))
                     x_struct.append(np.asarray(patient_summary_vector(row), dtype=np.float32))
                     x_presence.append(np.asarray(patient_presence_vector(row), dtype=np.float32))
                     gaps.append(float(-max(days)) if days else float("nan"))
@@ -455,6 +510,7 @@ def prepare_rich_cache(
         np.save(sp / "num_offsets.int64.npy", np.asarray(num_off, dtype=np.int64))
         np.save(sp / "lex_note_indptr.int64.npy", np.asarray(lex_ptr, dtype=np.int64))
         np.save(sp / "xm_offsets.int64.npy", np.asarray(xm_off, dtype=np.int64))
+        np.save(sp / "struct_row_offsets.int64.npy", np.asarray(struct_off, dtype=np.int64))
         np.save(sp / "x_struct.fp32.npy", np.stack(x_struct).astype(np.float32))
         np.save(sp / "x_presence.fp32.npy", np.stack(x_presence).astype(np.float32))
         np.save(sp / "documented.fp64.npy", np.concatenate(documented, axis=0))
@@ -522,7 +578,11 @@ def load_rich_manifest(cache_dir: str | Path) -> dict[str, Any]:
         raise FileNotFoundError(f"{path} not found (a cache that failed its retention check has none)")
     manifest = json.loads(path.read_text(encoding="utf-8"))
     if manifest.get("format") != RICH_CACHE_FORMAT:
-        raise ValueError(f"{path}: format {manifest.get('format')!r} is not {RICH_CACHE_FORMAT}")
+        raise ValueError(
+            f"{path}: format {manifest.get('format')!r} is not {RICH_CACHE_FORMAT}; rebuild the cache with "
+            f"`python -m oci.longitudinal.rich_cache prepare --corpus CORPUS --output-dir NEW_DIR` (v2 adds "
+            "the unit and numeric-anchor keys and the structured event rows)"
+        )
     return manifest
 
 
@@ -692,6 +752,7 @@ class RichRecordsEpisodeStore:
 
         self.sent_embs = mm("sent_embs.fp16.npy")
         self.sent_note_local = mm("sent_note_local.int16.npy")
+        self.sent_text_key = mm("sent_text_key.uint64.npy")
         self.sent_offsets = np.load(sp / "sent_offsets.int64.npy")
         self.note_embs = mm("note_embs.fp16.npy")
         self.note_days = mm("note_days.fp32.npy")
@@ -701,6 +762,7 @@ class RichRecordsEpisodeStore:
         self.num_vals = mm("num_vals.fp32.npy")
         self.num_pos = mm("num_pos.fp16.npy")
         self.num_note_local = mm("num_note_local.int16.npy")
+        self.num_anchor_key = mm("num_anchor_key.uint64.npy")
         self.num_offsets = np.load(sp / "num_offsets.int64.npy")
         self.lex_indptr = np.load(sp / "lex_note_indptr.int64.npy")
         self.lex_indices = mm("lex_note_indices.int32.npy")
@@ -709,6 +771,8 @@ class RichRecordsEpisodeStore:
         self.xm_kind = mm("xm_kind.int8.npy")
         self.xm_day = mm("xm_day.fp32.npy")
         self.xm_setting = mm("xm_setting.int8.npy")
+        self.struct_rows = mm("struct_rows.uint8.npy")
+        self.struct_offsets = np.load(sp / "struct_row_offsets.int64.npy")
         self.x_struct = np.load(sp / "x_struct.fp32.npy")
         self.x_presence = np.load(sp / "x_presence.fp32.npy")
         self.documented = np.load(sp / "documented.fp64.npy")
@@ -727,9 +791,12 @@ class RichRecordsEpisodeStore:
         self.cohorts = list(self.manifest["cohorts"])
         n_lengths = np.diff(self.note_offsets)
         self.note_lengths = n_lengths.astype(np.int64)
-        if not (len(self.sent_note_local) == int(self.sent_offsets[-1])
+        if not (len(self.sent_note_local) == int(self.sent_offsets[-1]) == len(self.sent_text_key)
+                and len(self.num_anchor_key) == int(self.num_offsets[-1])
                 and self.note_parts.shape == (int(self.note_offsets[-1]), 3)
                 and len(self.lex_indptr) == int(self.note_offsets[-1]) + 1
+                and len(self.struct_offsets) == self.num_patients + 1
+                and len(self.struct_rows) == int(self.struct_offsets[-1])
                 and len(self.x_struct) == self.num_patients == len(self.documented)):
             raise ValueError(f"{sp}: cache arrays disagree in length")
         self.cohort_to_indices: dict[int, np.ndarray] = {
@@ -742,6 +809,7 @@ class RichRecordsEpisodeStore:
             k: np.concatenate([self.cohort_to_indices[c] for c in v]) for k, v in sorted(cancers.items())
         }
         self.note_derived = note_derived_documented_columns()
+        self._note_derived_mask = np.asarray([n in self.note_derived for n in self.documented_columns], dtype=bool)
         self.column_specs = documented_column_specs()
         self._meta_memo: dict[tuple[str, bool], tuple[np.ndarray, np.ndarray]] = {}
 
@@ -802,8 +870,10 @@ class RichRecordsEpisodeStore:
         return {
             "sel": np.asarray(sel, dtype=np.int64), "kept": kept, "ix": ix, "units": units, "mentions": mentions,
             "sent_embs": np.asarray(self.sent_embs[units["rows"]], dtype=np.float16),
+            "sent_keys": np.asarray(self.sent_text_key[units["rows"]], dtype=np.uint64),
             "num_embs": np.asarray(self.num_embs[mentions["rows"]], dtype=np.float16),
             "num_vals": np.asarray(self.num_vals[mentions["rows"]], dtype=np.float32),
+            "num_keys": np.asarray(self.num_anchor_key[mentions["rows"]], dtype=np.uint64),
         }
 
     def _arrays(self, sel, kept, arrays: Mapping[str, Any] | None) -> Mapping[str, Any]:
@@ -955,6 +1025,19 @@ class RichRecordsEpisodeStore:
             xp[i, -CROSS_MODAL_PRESENCE_SIZE:] = np.asarray(cross_modal_presence_vector(row), dtype=np.float32)
         return xs, xp
 
+    def structured_event_rows(self, sel: np.ndarray, kept: Sequence[Sequence[int]] | None) -> list[dict[str, Any]]:
+        """The selected patients' rows as the temporal encoder reads a ``longitudinal`` corpus's
+        rows: their structured events and their retained notes' days."""
+        out = []
+        for i, p_idx in enumerate(np.asarray(sel, dtype=np.int64).tolist()):
+            a, b = int(self.struct_offsets[p_idx]), int(self.struct_offsets[p_idx + 1])
+            row = json.loads(np.asarray(self.struct_rows[a:b]).tobytes())
+            n0, n1 = int(self.note_offsets[p_idx]), int(self.note_offsets[p_idx + 1])
+            keep = np.arange(n1 - n0, dtype=np.int64) if kept is None else np.asarray(kept[i], dtype=np.int64)
+            row["notes"] = [{"day_from_index": float(d)} for d in np.asarray(self.note_days[n0 + keep], dtype=np.float64)]
+            out.append(row)
+        return out
+
     # -- patients and their columns --
 
     @staticmethod
@@ -965,49 +1048,72 @@ class RichRecordsEpisodeStore:
 
     def select_patients(self, rng: np.random.Generator, n_ctx: int, n_q: int,
                         within_cohort_prob: float = 0.65) -> tuple[np.ndarray, str]:
-        """An episode's patients and their scope: ``min(n_ctx + n_q, patients)`` drawn without
-        replacement from one cohort (``cohort:ID``) or one cancer (``cancer:NAME``) with
-        probability ``within_cohort_prob`` (each half the time, among those large enough), else
-        from the whole split (``split``)."""
-        n_tot = min(int(n_ctx + n_q), self.num_patients)
+        """An episode's patients and their scope. With probability ``within_cohort_prob`` the
+        scope is one cohort (``cohort:ID``) or one cancer (``cancer:NAME``), each half the time
+        and drawn uniformly, and ``min(n_ctx + n_q, its patients)`` patients are drawn from it
+        without replacement (a cohort smaller than the request gives a smaller episode, so
+        cohort episodes keep their rate at every requested size); otherwise, or when the chosen
+        pool has fewer than two patients, ``min(n_ctx + n_q, patients)`` from the whole split
+        (``split``)."""
+        n_req = int(n_ctx + n_q)
         scope = "split"
         pool = None
         if rng.random() < within_cohort_prob:
-            cohorts_ok = [c for c, idx in self.cohort_to_indices.items() if len(idx) >= n_tot]
-            cancers_ok = [k for k, idx in self.cancer_to_indices.items() if len(idx) >= n_tot]
-            if cohorts_ok and rng.random() < 0.5:
-                c = int(rng.choice(cohorts_ok))
+            if rng.random() < 0.5:
+                c = int(rng.choice(sorted(self.cohort_to_indices)))
                 pool, scope = self.cohort_to_indices[c], f"cohort:{self.cohorts[c]['cohort']}"
-            elif cancers_ok:
-                k = str(rng.choice(cancers_ok))
+            else:
+                k = str(rng.choice(sorted(self.cancer_to_indices)))
                 pool, scope = self.cancer_to_indices[k], f"cancer:{k}"
+            if len(pool) < 2:
+                pool, scope = None, "split"
         if pool is None:
-            sel = rng.choice(self.num_patients, size=n_tot, replace=False)
+            sel = rng.choice(self.num_patients, size=min(n_req, self.num_patients), replace=False)
         else:
-            sel = rng.choice(pool, size=n_tot, replace=False)
+            sel = rng.choice(pool, size=min(n_req, len(pool)), replace=False)
         return sel, scope
 
-    def episode_columns(self, sel: np.ndarray) -> np.ndarray:
+    def episode_columns(self, sel: np.ndarray, thinned: bool = False) -> np.ndarray:
         """Indices of the documented columns an episode's programs may read: the contract's
-        columns, plus the disease-feature slots when every patient is from one cohort."""
+        columns, plus the disease-feature slots when every patient is from one cohort, less the
+        columns computed from note metadata when the episode's notes are thinned (its notes no
+        longer show what those columns count)."""
         one_cohort = len(np.unique(self.cohort_index[sel])) == 1
-        return np.arange(len(self.documented_columns) if one_cohort else self.n_contract, dtype=np.int64)
+        idx = np.arange(len(self.documented_columns) if one_cohort else self.n_contract, dtype=np.int64)
+        if thinned:
+            idx = idx[~self._note_derived_mask[idx]]
+        return idx
+
+    @staticmethod
+    def thin_mode(rng: np.random.Generator, note_presence_prob: float) -> str:
+        """Whether and how an episode's notes are thinned: with probability
+        ``note_presence_prob``, MCAR (3/8 of thinned episodes) or the access collider (5/8)."""
+        if note_presence_prob <= 0.0:
+            return "none"
+        u = float(rng.random())
+        if u < 0.375 * float(note_presence_prob):
+            return "mcar"
+        return "access_collider" if u < float(note_presence_prob) else "none"
 
     def episode_mechanism(self, seed: int, n_ctx: int, n_q: int, *, tabular_sampler=None,
                           record_programs: Sequence[Mapping[str, Any]] = (), record_program_prob: float = 0.0,
-                          within_cohort_prob: float = 0.65, trace: dict[str, Any] | None = None) -> dict[str, Any]:
-        """The patients, scope, readable columns, and library mechanism that
+                          within_cohort_prob: float = 0.65, note_presence_prob: float = 0.0,
+                          trace: dict[str, Any] | None = None) -> dict[str, Any]:
+        """The patients, scope, thinning decision, readable columns, and library mechanism that
         :meth:`sample_episode` draws for ``seed`` with these arguments (the same generators and
-        calls; note thinning and the observation mode use the patient generator only after the
-        patients are drawn and never enter the mechanism), without building any note channel.
-        ``dgp`` is None when no program binds. ``trace`` (a dict) receives what the binding
-        attempts did."""
+        calls: the thinning decision is the patient generator's next draw and decides only which
+        columns are readable; the retained notes and the observation mode use the patient
+        generator afterwards and never enter the mechanism), without building any note channel.
+        ``dgp`` is None when no program binds; ``one_cohort`` says whether every patient is from
+        one cohort. ``trace`` (a dict) receives what the binding attempts did."""
         rng, lib_rng = self.episode_rngs(seed)
         sel, scope = self.select_patients(rng, n_ctx, n_q, within_cohort_prob)
-        col_idx = self.episode_columns(sel)
+        thin = self.thin_mode(rng, note_presence_prob)
+        col_idx = self.episode_columns(sel, thinned=thin != "none")
         dgp = self._program_outcomes(sel, col_idx, lib_rng, tabular_sampler, record_programs, record_program_prob,
                                      trace=trace)
-        return {"sel": sel, "scope": scope, "col_idx": col_idx, "dgp": dgp}
+        return {"sel": sel, "scope": scope, "col_idx": col_idx, "dgp": dgp, "thin_mode": thin,
+                "one_cohort": bool(len(np.unique(self.cohort_index[sel])) == 1)}
 
     # -- treatment and outcome from library programs --
 
@@ -1016,8 +1122,10 @@ class RichRecordsEpisodeStore:
                           record_program_prob: float, trace: dict[str, Any] | None = None) -> dict[str, Any] | None:
         """Treatment and outcome from a library program over the episode's documented columns
         (None when nothing binds within the attempts). ``trace``, when given, receives the
-        path (``use_record``), the number of bindable columns, the attempts made, the failures
-        by kind, and why nothing bound (``reason``); it never changes a draw."""
+        path (``use_record``; ``record_fallback`` when the record path was drawn but no record
+        program could read the episode's bindable columns), the number of bindable columns, the
+        attempts made, the failures by kind, and why nothing bound (``reason``); it never
+        changes a draw."""
         from causal_programs.binding import (
             BindingError,
             bind_to_records,
@@ -1037,20 +1145,26 @@ class RichRecordsEpisodeStore:
                 continue
             columns[name] = dict(self.column_specs[name])
         use_record = bool(record_programs) and lib_rng.random() < float(record_program_prob)
-        weights = np.asarray([float(r.get("weight", 1.0)) for r in record_programs], dtype=np.float64)
         failures: Counter = Counter()
+        # Record programs read their columns as they are: only those whose every column is
+        # bindable here (observed often enough and not constant) can run; with none, the
+        # episode takes a bound tabular program instead.
+        readable = [i for i, r in enumerate(record_programs)
+                    if all(c in columns for c in record_requires(r["program"]))] if use_record else []
+        fallback = bool(use_record and not readable)
+        if fallback:
+            use_record = False
+            failures["record_unreadable"] += 1
+        weights = np.asarray([float(record_programs[i].get("weight", 1.0)) for i in readable], dtype=np.float64)
         if trace is not None:
-            trace.update(use_record=bool(use_record), bindable_columns=len(columns), attempts=0, reason=None,
-                         failures=failures)
+            trace.update(use_record=bool(use_record), record_fallback=fallback, bindable_columns=len(columns),
+                         attempts=0, reason=None, failures=failures)
         for attempt in range(1, _LIBRARY_BIND_ATTEMPTS + 1):
             try:
                 if use_record:
-                    entry = record_programs[int(lib_rng.choice(len(record_programs), p=weights / weights.sum()))]
+                    entry = record_programs[readable[int(lib_rng.choice(len(readable), p=weights / weights.sum()))]]
                     bound = entry["program"]
                     reads = record_requires(bound)
-                    if any(r not in table for r in reads):
-                        failures["record_unreadable"] += 1
-                        continue
                     source_sha = None
                     kind = "record"
                     label = str(entry.get("name", ""))
@@ -1118,6 +1232,7 @@ class RichRecordsEpisodeStore:
         kept_override: Sequence[Sequence[int]] | None = None,
         sel_override: np.ndarray | None = None,
         obs_mode_override: str | None = None,
+        include_structured_rows: bool = True,
     ) -> dict[str, Any] | None:
         """One Stream-C episode on ``device``, or ``None`` when no library program binds.
 
@@ -1125,11 +1240,15 @@ class RichRecordsEpisodeStore:
         ``partial(sample_library_program, library)``) and ``record_programs`` (the library's
         ``stream_c.record_programs``; a fraction ``record_program_prob`` of episodes use one)
         assign treatment and outcome from the episode patients' documented columns.
-        ``note_presence_prob > 0`` thins notes in 40% of episodes (15% MCAR, 25% access
-        collider) and rebuilds every note channel from the retained notes; the documented
-        columns computed from note metadata are then not revealed. ``sel_override``,
-        ``kept_override``, and ``obs_mode_override`` fix the patients, the retained notes,
-        and the observation mode (tests).
+        A fraction ``note_presence_prob`` of episodes thin their notes (3/8 of them MCAR, 5/8
+        through the access collider; :meth:`thin_mode`) and rebuild every note channel from the
+        retained notes; the documented columns computed from note metadata then neither enter
+        the mechanism nor are revealed. ``longitudinal`` episodes also carry the patients'
+        structured events and retained note days (``rows_ctx``, ``rows_q``, as a
+        ``longitudinal`` corpus's rows reach the temporal encoder) when
+        ``include_structured_rows``. ``sel_override``, ``kept_override``, and
+        ``obs_mode_override`` fix the patients, the retained notes, and the observation mode
+        (tests); retained notes fixed by ``kept_override`` count as thinned.
         """
         if not 0.0 <= notes_only_prob <= 1.0 or not 0.0 <= longitudinal_prob <= 1.0 - notes_only_prob + 1e-12:
             raise ValueError("notes_only_prob and longitudinal_prob must be probabilities summing to at most 1")
@@ -1146,22 +1265,18 @@ class RichRecordsEpisodeStore:
             n_tot = len(sel)
         eff_q = min(int(n_q), max(1, n_tot // 5))
         eff_ctx = n_tot - eff_q
-        col_idx = self.episode_columns(sel)
 
         # 2. Note thinning (MCAR or access collider) before any channel is built
-        thin_mode = "none"
         kept: list[list[int]] | None = None
         if kept_override is not None:
             kept = [list(k) for k in kept_override]
             thin_mode = "fixed"
-        elif note_presence_prob > 0.0:
-            thin_u = float(rng.random())
+        else:
+            thin_mode = self.thin_mode(rng, note_presence_prob)
             keep_probs = None
-            if thin_u < 0.15:
-                thin_mode = "mcar"
+            if thin_mode == "mcar":
                 keep_probs = rng.uniform(0.30, 0.90, size=n_tot).astype(np.float32)
-            elif thin_u < 0.40:
-                thin_mode = "access_collider"
+            elif thin_mode == "access_collider":
                 doc = self.documented[sel]
                 j = {n: i for i, n in enumerate(self.documented_columns)}
                 sev = _standardize(np.nanmean(np.column_stack([
@@ -1173,6 +1288,7 @@ class RichRecordsEpisodeStore:
                 keep_probs = (1.0 / (1.0 + np.exp(-np.clip(0.6 + 0.55 * sev + 0.85 * acc, -6.0, 6.0)))).astype(np.float32)
             if keep_probs is not None:
                 kept = draw_kept_notes(self.note_lengths[sel].tolist(), keep_probs, rng)
+        col_idx = self.episode_columns(sel, thinned=thin_mode != "none")
 
         # 3. Treatment and outcome from a library program over the documented columns
         dgp = self._program_outcomes(sel, col_idx, lib_rng, tabular_sampler, record_programs, record_program_prob)
@@ -1186,11 +1302,16 @@ class RichRecordsEpisodeStore:
         sent_src, sent_off = self.sentence_arrays(sel, kept, arrays=arrays)
         from .mmai_v23 import project_cached_sent_km
 
-        s_ctx, s_q = project_cached_sent_km(sent_src, sent_off, ctx_rel, q_rel, sent_km_k, dev)
+        # Centroids are fitted on each distinct context text or anchor once, weighted by
+        # log1p(count), as the live featurizer fits them (repeated boilerplate and copied
+        # sections would otherwise fill the centroid pool).
+        s_ctx, s_q = project_cached_sent_km(sent_src, sent_off, ctx_rel, q_rel, sent_km_k, dev,
+                                            unit_keys=arrays["sent_keys"])
         text_c, text_q = [s_ctx], [s_q]
         num_src = self.mention_arrays(sel, kept, arrays=arrays)
         if num_km_k > 0:
-            n_c, n_qt = project_cached_num_km(*num_src, ctx_rel, q_rel, num_km_k, dev, tau=num_km_tau)
+            n_c, n_qt = project_cached_num_km(*num_src, ctx_rel, q_rel, num_km_k, dev, tau=num_km_tau,
+                                              mention_keys=arrays["num_keys"])
             text_c.append(n_c)
             text_q.append(n_qt)
         if lex_tfidf_dim > 0:
@@ -1217,12 +1338,16 @@ class RichRecordsEpisodeStore:
         if obs_mode not in OBS_MODES:
             raise ValueError(f"obs_mode must be one of {OBS_MODES}")
         revealed: list[str] = []
+        rows_ctx = rows_q = None
         if obs_mode == "longitudinal":
             xs, xp = self.structured_rows(sel, kept)
             lead = np.concatenate([xs, xp], axis=1) if include_presence else xs
+            if include_structured_rows:
+                rows = self.structured_event_rows(sel, kept)
+                rows_ctx, rows_q = rows[:eff_ctx], rows[eff_ctx:]
         elif obs_mode == "documented":
             names = [self.documented_columns[j] for j in col_idx]
-            allowed = [i for i, n in enumerate(names) if kept is None or n not in self.note_derived]
+            allowed = list(range(len(names)))
             active = [i for i in allowed if names[i] in set(dgp["program_columns"])]
             inactive = [i for i in allowed if i not in set(active)]
             frac = float(rng.uniform(0.30, 0.70))
@@ -1255,6 +1380,8 @@ class RichRecordsEpisodeStore:
             "X_q": X_q,
             "note_stream_ctx": ns_ctx,
             "note_stream_q": ns_q,
+            "rows_ctx": rows_ctx,
+            "rows_q": rows_q,
             "t_ctx": torch.from_numpy(dgp["t"][:eff_ctx]).to(dev),
             "y_ctx": torch.from_numpy(dgp["y"][:eff_ctx]).to(dev),
             "true_y0_q": torch.from_numpy(true_y0[eff_ctx:]).to(dev),
@@ -1295,7 +1422,7 @@ def evaluate_on_rich(model, store: RichRecordsEpisodeStore, *, studies: int, con
     model.eval()
     head = getattr(model, "tabular_head", model)
     device = head.centers.device
-    sq_cate, sq_zero, sq_arm, sq_prop, ate_errs, within_rs = [], [], [], [], [], []
+    sq_cate, sq_zero, sq_arm, sq_prop, ate_errs, within_rs, n_ctxs = [], [], [], [], [], [], []
     p_all, t_all = [], []
     by_obs: dict[str, list] = {}
     skipped = 0
@@ -1304,10 +1431,13 @@ def evaluate_on_rich(model, store: RichRecordsEpisodeStore, *, studies: int, con
         if ep is None:
             skipped += 1
             continue
-        if ep.get("note_stream_ctx") is not None and hasattr(model, "forward_notes_only_from_explicit"):
+        n_ctxs.append(int(ep["meta"]["n_ctx"]))
+        rich_rows = ep.get("rows_ctx") is not None
+        if (ep.get("note_stream_ctx") is not None or rich_rows) and hasattr(model, "forward_notes_only_from_explicit"):
             ol, pl, sc, _ = model.forward_notes_only_from_explicit(
                 ep["X_ctx"], ep["X_q"], ep["note_stream_ctx"], ep["note_stream_q"], ep["t_ctx"], ep["y_ctx"],
                 precision=precision,
+                **({"rows_ctx": ep["rows_ctx"], "rows_q": ep["rows_q"]} if rich_rows else {}),
             )
         else:
             ol, pl, sc, _ = model.forward_tabular(ep["X_ctx"], ep["t_ctx"], ep["y_ctx"], ep["X_q"])
@@ -1347,6 +1477,7 @@ def evaluate_on_rich(model, store: RichRecordsEpisodeStore, *, studies: int, con
         "studies": len(sq_cate),
         "skipped": skipped,
         "context_size": int(context_size),
+        "mean_n_ctx": float(np.mean(n_ctxs)),
         "cate_rmse": rmse(sq_cate),
         "zero_cate_rmse": rmse(sq_zero),
         "arm_mean_cate_rmse": rmse(sq_arm),

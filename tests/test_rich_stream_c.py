@@ -134,6 +134,35 @@ def test_rich_titles_match_the_composer_and_the_notes_index(corpus):
     assert checked > 100
 
 
+def test_note_type_index_falls_back_to_canonical_types_and_titles():
+    # An event type that is a canonical type name, then the title when neither table knows it
+    assert nt.note_type_index({"event_type": "telephone", "text": "x"}) == nt.NOTE_TYPE_TO_ID["telephone"]
+    assert nt.note_type_index({"event_type": "unlisted", "text": "RADIOLOGY REPORT: CT\nFindings"}) == \
+        nt.NOTE_TYPE_TO_ID["imaging"]
+
+
+def test_day_markers_are_stripped_before_number_extraction():
+    from oci.longitudinal.note_numbers import extract_sentence_number_mentions
+
+    text = "[Day -12] Oncology Progress Note\nPatient seen."
+    assert nt.strip_day_marker(text) == "Oncology Progress Note\nPatient seen."
+    assert nt.strip_day_marker("Oncology Progress Note [Day -3]") == "Oncology Progress Note [Day -3]"
+    assert nt.strip_day_marker(None) is None
+    # The marker is read as a -12 measurement unless it is stripped
+    assert extract_sentence_number_mentions(text)[1] == (-12.0,)
+    assert extract_sentence_number_mentions(nt.strip_day_marker(text))[1] == ()
+    rows = [{"patient_id": 1, "notes": [{"text": text, "day_from_index": -12.0}, {"text": "plain", "day_from_index": -1.0}]},
+            {"patient_id": 2, "notes": []}]
+    out = nt.strip_note_day_markers(rows)
+    assert out[0]["notes"][0]["text"] == "Oncology Progress Note\nPatient seen."
+    assert out[0]["notes"][1] is rows[0]["notes"][1] and out[1] is rows[1]
+    assert rows[0]["notes"][0]["text"] == text  # inputs are not modified
+    # Empty-text notes count in no rich timeline
+    with_empty = [{"text": "", "day_from_index": -5.0}, {"text": "Telephone encounter\nx", "day_from_index": -2.0}]
+    np.testing.assert_array_equal(nt.extract_rich_note_timeline(with_empty),
+                                  nt.extract_rich_note_timeline(with_empty[1:]))
+
+
 def test_note_type_index_reads_heldout_titles_v23_event_types_and_keywords():
     assert nt.note_type_index({"text": "[Day -12] Telephone encounter\nCaller: patient"}) == nt.NOTE_TYPE_TO_ID["telephone"]
     assert nt.note_type_index("[Day -3] Hospital discharge summary\n...") == nt.NOTE_TYPE_TO_ID["discharge_summary"]
@@ -171,7 +200,7 @@ def test_rich_preset_settings_and_legacy_defaults():
         if name != RICH:
             assert mm.feature_cfg_encode_kwargs(preset) == {}
     assert mm.feature_cfg_encode_kwargs(cfg) == {"note_type_vocab": nt.NOTE_TYPE_VOCAB, "note_chunk_stream": True,
-                                                 "need_unit_counts": True}
+                                                 "need_unit_counts": True, "strip_day_markers": True}
     with pytest.raises(ValueError):
         replace(base, note_type_vocab="bogus")
     with pytest.raises(ValueError):
@@ -296,8 +325,14 @@ def test_chunk_retention_is_the_long_record_end_and_fails_closed():
     counts = np.array([[100, 100]] * 9 + [[200, 400]])
     s = chunk_retention_summary(counts)
     assert s["patients_truncated"] == 1 and s["min"] == 0.5 and s["median"] == 1.0
-    assert s["p10"] == pytest.approx(np.quantile([1.0] * 9 + [0.5], 0.10))
+    # p10: the retention that 90% of patients reach (an order statistic, not an interpolation)
+    assert s["p10"] == 1.0
     check_chunk_retention(np.array([[10, 10]] * 10), 0.95)
+    # 9 of 10 patients keep everything: 90% meet the floor, so the check passes
+    check_chunk_retention(np.array([[10, 10]] * 9 + [[4, 10]]), 0.95)
+    with pytest.raises(ValueError, match="retention"):
+        check_chunk_retention(np.array([[10, 10]] * 8 + [[4, 10]] * 2), 0.95)
+    assert chunk_retention_summary(np.array([[10, 10]] * 8 + [[4, 10]] * 2))["p10"] == 0.4
     with pytest.raises(ValueError, match="retention"):
         check_chunk_retention(np.array([[50, 100]] * 3 + [[10, 10]] * 7), 0.95)
 
@@ -626,7 +661,8 @@ def test_episode_mechanism_draws_the_patients_and_mechanism_of_sample_episode(ca
             ep = store.sample_episode(seed, n_ctx, 1, "cpu", **kw, note_presence_prob=presence,
                                       within_cohort_prob=0.5, include_note_stream=False)
             trace = {}
-            mech = store.episode_mechanism(seed, n_ctx, 1, **library_kw, within_cohort_prob=0.5, trace=trace)
+            mech = store.episode_mechanism(seed, n_ctx, 1, **library_kw, within_cohort_prob=0.5,
+                                           note_presence_prob=presence, trace=trace)
             dgp = mech["dgp"]
             assert (ep is None) == (dgp is None)
             if ep is None:
@@ -634,7 +670,13 @@ def test_episode_mechanism_draws_the_patients_and_mechanism_of_sample_episode(ca
                 seen.add("skipped")
                 continue
             assert np.array_equal(ep["sel"], mech["sel"]) and ep["meta"]["cohort_scope"] == mech["scope"]
-            assert np.array_equal(mech["col_idx"], store.episode_columns(ep["sel"]))
+            assert ep["meta"]["thin_mode"] == mech["thin_mode"]
+            thinned = mech["thin_mode"] != "none"
+            assert np.array_equal(mech["col_idx"], store.episode_columns(ep["sel"], thinned=thinned))
+            assert mech["one_cohort"] == (len(np.unique(store.cohort_index[ep["sel"]])) == 1)
+            if thinned:
+                seen.add("thinned")
+                assert not set(dgp["program_columns"]) & rc.note_derived_documented_columns()
             for key in ("program_kind", "program_label", "program_sha256", "bound_program_sha256", "program_tag",
                         "program_columns", "library_attempts", "is_null_hte"):
                 assert ep["meta"][key] == dgp[key], key
@@ -646,10 +688,186 @@ def test_episode_mechanism_draws_the_patients_and_mechanism_of_sample_episode(ca
             assert torch.equal(ep["true_prop_q"], torch.from_numpy(dgp["true_prop"][n:].astype(np.float32)))
             assert trace["attempts"] == dgp["library_attempts"]
             assert trace["use_record"] == (dgp["program_kind"] == "record")
+            # A record program whose columns are not all bindable is never drawn
+            assert dgp["program_label"] != "rec2"
             seen.add(dgp["program_kind"])
             if trace["failures"].get("record_unreadable"):
-                seen.add("record_unreadable")
-    assert {"record", "tabular_bound", "record_unreadable"} <= seen
+                assert trace["record_fallback"] and dgp["program_kind"] == "tabular_bound"
+    assert {"record", "tabular_bound", "thinned"} <= seen
+
+
+def _fake_store(cohort_sizes, cancers):
+    """A store holding only what patient selection reads."""
+    store = object.__new__(rc.RichRecordsEpisodeStore)
+    store.cohort_index = np.repeat(np.arange(len(cohort_sizes)), cohort_sizes)
+    store.num_patients = int(sum(cohort_sizes))
+    store.cohorts = [{"cohort": f"q{c}", "cancer": cancers[c]} for c in range(len(cohort_sizes))]
+    store.cohort_to_indices = {c: np.flatnonzero(store.cohort_index == c) for c in range(len(cohort_sizes))}
+    store.cancer_to_indices = {k: np.flatnonzero(np.isin(store.cohort_index, [c for c in range(len(cohort_sizes))
+                                                                              if cancers[c] == k]))
+                               for k in sorted(set(cancers))}
+    return store
+
+
+def test_cohort_episodes_keep_their_rate_when_the_request_exceeds_a_cohort():
+    """Rich-records cohorts hold about 500 patients; an 800 + 128 request must still give
+    one-cohort episodes (smaller ones) at the configured rate, not fall back to the split."""
+    store = _fake_store([500, 500, 500], ["a", "a", "b"])
+    scopes, sizes = [], {}
+    for seed in range(600):
+        rng = np.random.default_rng(seed)
+        sel, scope = store.select_patients(rng, 800, 128, within_cohort_prob=0.65)
+        kind = scope.split(":")[0]
+        scopes.append(kind)
+        sizes.setdefault(kind, set()).add(len(sel))
+        assert len(np.unique(sel)) == len(sel)
+        if kind == "cohort":
+            assert len(np.unique(store.cohort_index[sel])) == 1
+    share = {k: scopes.count(k) / len(scopes) for k in ("cohort", "cancer", "split")}
+    assert abs(share["cohort"] - 0.325) < 0.06 and abs(share["cancer"] - 0.325) < 0.06
+    assert sizes["cohort"] == {500} and sizes["split"] == {928} and sizes["cancer"] == {500, 928}
+    # A request smaller than a cohort is drawn in full from it
+    sel, scope = store.select_patients(np.random.default_rng(1), 40, 10, within_cohort_prob=1.0)
+    assert len(sel) == 50
+    # One-patient pools fall back to the split
+    tiny = _fake_store([1, 1], ["a", "b"])
+    for seed in range(20):
+        sel, scope = tiny.select_patients(np.random.default_rng(seed), 4, 1, within_cohort_prob=1.0)
+        assert scope == "split" and len(sel) == 2
+
+
+def test_record_programs_read_only_bindable_columns_and_fall_back_to_tabular(cache, tmp_path):
+    store = rc.RichRecordsEpisodeStore(cache, "train")
+    lib = load_library(_library(tmp_path / "lib.json"), use_cache=False)
+    sampler = partial(sample_library_program, lib)
+    disease = [{"name": "d0", "weight": 1.0, "program": _record_program(effect="disease_0")}]
+    sel = np.arange(store.num_patients)
+    # A multi-cohort episode reads no disease slot: the record path falls back to a tabular program
+    contract_only = store.episode_columns(sel)[:store.n_contract]
+    trace = {}
+    dgp = store._program_outcomes(sel, contract_only, np.random.default_rng(0), sampler, disease, 1.0, trace=trace)
+    assert dgp["program_kind"] == "tabular_bound" and trace["record_fallback"] and not trace["use_record"]
+    assert trace["failures"]["record_unreadable"] == 1
+    trace = {}
+    assert store._program_outcomes(sel, contract_only, np.random.default_rng(0), None, disease, 1.0,
+                                   trace=trace) is None
+    assert trace["reason"] == "no_sampler" and trace["failures"]["record_unreadable"] == 1
+    # An all-missing (or constant) slot is not bindable, so no record program reads it
+    j = store.documented_columns.index("disease_0")
+    full = store.episode_columns(sel)
+    store.documented = np.array(store.documented, copy=True)
+    store.documented[:, j] = 1.0
+    for seed in range(5):
+        dgp = store._program_outcomes(sel, full, np.random.default_rng(seed), sampler, disease, 1.0)
+        assert dgp["program_kind"] == "tabular_bound"
+    store.documented[:, j] = np.nan
+    trace = {}
+    dgp = store._program_outcomes(sel, full, np.random.default_rng(0), sampler, disease, 1.0, trace=trace)
+    assert dgp["program_kind"] == "tabular_bound" and trace["record_fallback"]
+
+
+def test_note_thinning_follows_its_probability_and_hides_note_derived_columns(cache):
+    store = rc.RichRecordsEpisodeStore(cache, "train")
+    lib_rng_free = {"within_cohort_prob": 0.0}
+    for p in (0.0, 0.35, 1.0):
+        modes = [store.episode_mechanism(2 * s, 4, 1, note_presence_prob=p, **lib_rng_free)["thin_mode"]
+                 for s in range(400)]
+        thinned = np.mean([m != "none" for m in modes])
+        assert abs(thinned - p) < 0.07
+        if p > 0:
+            mcar = np.mean([m == "mcar" for m in modes]) / thinned
+            assert abs(mcar - 0.375) < 0.12
+    sel = np.arange(store.num_patients)
+    names = [store.documented_columns[j] for j in store.episode_columns(sel, thinned=True)]
+    assert not set(names) & rc.note_derived_documented_columns()
+    assert set(store.documented_columns) - set(names) == rc.note_derived_documented_columns()
+
+
+def test_longitudinal_episodes_carry_the_structured_events_of_their_records(cache, corpus, tmp_path):
+    from oci.longitudinal.events import cross_modal_presence_vector
+
+    _, out = corpus
+    lib = load_library(_library(tmp_path / "lib.json"), use_cache=False)
+    store = rc.RichRecordsEpisodeStore(cache, "train")
+    by_pid = {f"{COHORTS[0]}:{r['patient_id']}": r for r in _records(out, COHORTS[0])}
+    sel = np.arange(store.num_patients)
+    ep = store.sample_episode(4, 5, 1, "cpu", **_stream_c_kwargs(lib, record_program_prob=0.0), sel_override=sel,
+                              obs_mode_override="longitudinal")
+    rows = ep["rows_ctx"] + ep["rows_q"]
+    assert len(ep["rows_ctx"]) == ep["meta"]["n_ctx"] and len(rows) == len(sel)
+    for p_idx, row in zip(sel, rows):
+        rec = by_pid[store.patient_ids[p_idx]]
+        for key in rc.STRUCTURED_KEYS:
+            assert row[key] == json.loads(json.dumps(list(rec.get(key) or ()))), key
+        assert [n["day_from_index"] for n in row["notes"]] == [float(n["day_from_index"]) for n in rec["notes"]
+                                                               if n.get("text")]
+        assert cross_modal_presence_vector(row) == pytest.approx(cross_modal_presence_vector(rec))
+        assert not any(str(k).startswith(rc.FORBIDDEN_PREFIXES) for k in row)
+    # Thinned rows hold the retained notes' days; other modes and the opt-out carry no rows
+    kept = [[0] for _ in sel]
+    thin = store.sample_episode(4, 5, 1, "cpu", **_stream_c_kwargs(lib, record_program_prob=0.0), sel_override=sel,
+                                kept_override=kept, obs_mode_override="longitudinal")
+    assert all(len(r["notes"]) == 1 for r in thin["rows_ctx"] + thin["rows_q"])
+    for mode in ("notes_only", "documented"):
+        other = store.sample_episode(4, 5, 1, "cpu", **_stream_c_kwargs(lib, record_program_prob=0.0),
+                                     sel_override=sel, obs_mode_override=mode)
+        assert other["rows_ctx"] is None and other["rows_q"] is None
+    off = store.sample_episode(4, 5, 1, "cpu", **_stream_c_kwargs(lib, record_program_prob=0.0), sel_override=sel,
+                               obs_mode_override="longitudinal", include_structured_rows=False)
+    assert off["rows_ctx"] is None
+    assert torch.equal(torch.nan_to_num(off["X_ctx"], nan=-7.0), torch.nan_to_num(ep["X_ctx"], nan=-7.0))
+
+
+def test_keyed_sentkm_and_numkm_fit_each_distinct_context_text_once_as_the_live_featurizer():
+    from oci.longitudinal.mmai_v23 import project_cached_sent_km
+    from oci.longitudinal.model import _fit_sentence_concepts
+    from oci.longitudinal.multimodal_pfn import slice_sentence_batch
+    from oci.longitudinal.note_numbers import (
+        NumberMentionBatch,
+        fit_and_project_num_km,
+        project_cached_num_km,
+        slice_number_mention_batch,
+    )
+
+    g = torch.Generator().manual_seed(5)
+    n_pat, n_ctx, dim = 12, 9, 16
+    uniq = torch.nn.functional.normalize(torch.randn(60, dim, generator=g), dim=-1)
+    # Every patient repeats one boilerplate text and one copied paragraph many times
+    flat, pids = [], []
+    for p in range(n_pat):
+        own = torch.randint(2, 60, (int(torch.randint(3, 9, (1,), generator=g)),), generator=g).tolist()
+        items = own + [0] * 30 + [1] * 12
+        flat += items
+        pids += [p] * len(items)
+    flat_t, pids_t = torch.tensor(flat), torch.tensor(pids)
+    offsets = np.concatenate([[0], np.cumsum(np.bincount(pids, minlength=n_pat))]).astype(np.int64)
+    sent_mm = uniq[flat_t].numpy()
+    keys = flat_t.numpy().astype(np.uint64)
+    ctx_idx, q_idx = np.arange(n_ctx), np.arange(n_ctx, n_pat)
+    sb = SentenceBatch(unique_embs=uniq, flat_idx=flat_t, patient_ids=pids_t, num_patients=n_pat)
+    ctx_sb, q_sb = slice_sentence_batch(sb, 0, n_ctx), slice_sentence_batch(sb, n_ctx, n_pat)
+    for max_pool in (4096, 16):
+        cents, _, _ = _fit_sentence_concepts(ctx_sb, 6, max_pool=max_pool)
+        want_c, want_q = _project_sentence_maxsim(ctx_sb, cents), _project_sentence_maxsim(q_sb, cents)
+        got_c, got_q = project_cached_sent_km(sent_mm, offsets, ctx_idx, q_idx, 6, torch.device("cpu"),
+                                              max_pool=max_pool, chunk_patients=4, unit_keys=keys)
+        torch.testing.assert_close(got_c, want_c, rtol=0, atol=1e-5)
+        torch.testing.assert_close(got_q, want_q, rtol=0, atol=1e-5)
+    # Mentions: a lab line copied into every note is one weighted anchor
+    vals = torch.rand(len(flat), generator=g) * 10
+    pos = torch.rand(len(flat), generator=g)
+    nb = NumberMentionBatch(unique_embs=uniq, flat_emb_idx=flat_t, values=vals, patient_ids=pids_t, note_pos=pos,
+                            note_idx=torch.zeros(len(flat), dtype=torch.long), num_patients=n_pat)
+    want_c, want_q = fit_and_project_num_km(slice_number_mention_batch(nb, 0, n_ctx),
+                                            slice_number_mention_batch(nb, n_ctx, n_pat), 5, tau=0.5)
+    got_c, got_q = project_cached_num_km(sent_mm, vals.numpy(), pos.numpy(), offsets, ctx_idx, q_idx, 5,
+                                         torch.device("cpu"), tau=0.5, chunk_patients=4, mention_keys=keys)
+    torch.testing.assert_close(got_c, want_c, rtol=0, atol=1e-4, equal_nan=True)
+    torch.testing.assert_close(got_q, want_q, rtol=0, atol=1e-4, equal_nan=True)
+    # Without keys (the mmai_v23 stores) the legacy fits are unchanged
+    legacy_c, _ = project_cached_num_km(sent_mm, vals.numpy(), pos.numpy(), offsets, ctx_idx, q_idx, 5,
+                                        torch.device("cpu"), tau=0.5, chunk_patients=4)
+    assert legacy_c.shape == got_c.shape
 
 
 # ---------------------------------------------------------------------------
@@ -744,8 +962,22 @@ def test_tier_registry_has_disjoint_rich_records_seeds():
     sel = reg.seed_range("rich_records", "selection")
     final = reg.seed_range("rich_records", "validation_final")
     assert sel[1] < final[0]
-    # Training seeds are even, monitor seeds odd
+    # Training seeds are even, monitor seeds odd; the Stage-3 training stream is registered
     assert all(s % 2 == 1 for s in reg.episode_seeds("rich_records", "selection", 4))
+    from oci.evaluation.tiers import TierViolation, TrainingStream
+
+    low, high, parity = TrainingStream("rich_records", seed=42, steps=5_000).seed_range()
+    assert parity == 0 and low == 2 * (42 * 100_000 + 1)
+    reg.assert_disjoint([TrainingStream("rich_records", seed=42, steps=5_000),
+                         TrainingStream("mmai_v23", seed=42, steps=5_000)])
+    with pytest.raises(TierViolation, match="256"):
+        reg.episode_seeds("rich_records", "selection", 257)
+
+
+def test_trainer_refuses_stream_probabilities_above_one(tmp_path):
+    with pytest.raises(ValueError, match="at most 1"):
+        mm.train_multimodal_pfn(run_dir=tmp_path / "r", tabular_init_dir=tmp_path, backbone_path=tmp_path,
+                                rich_cache_dir=tmp_path, rich_prob=0.6, multimodal_prob=0.5)
 
 
 def test_stage3_trains_on_stream_c_and_checks_it_on_resume(cache, tmp_path):
@@ -785,6 +1017,30 @@ def test_stage3_trains_on_stream_c_and_checks_it_on_resume(cache, tmp_path):
     ev = rc.evaluate_on_rich(model, store, studies=2, context_size=4, query_size=1, seed=991001,
                              episode_kwargs=_stream_c_kwargs(load_library(lib, use_cache=False)))
     assert ev["studies"] + ev["skipped"] == 2
+    # Longitudinal episodes reach the temporal encoder with their structured rows, others without
+    calls = []
+    enc = model.temporal_encoder
+    orig_forward = enc.forward
+    enc.forward = lambda rows, note_stream=None: (calls.append(rows is not None), orig_forward(rows, note_stream))[1]
+    try:
+        for mode, want in (("longitudinal", True), ("notes_only", False)):
+            calls.clear()
+            ev = rc.evaluate_on_rich(model, store, studies=2, context_size=4, query_size=1, seed=991001,
+                                     episode_kwargs=_stream_c_kwargs(load_library(lib, use_cache=False),
+                                                                     obs_mode_override=mode))
+            assert ev["studies"] > 0 and calls and all(c == want for c in calls)
+    finally:
+        del enc.forward
     # A resume with another Stream-C mixture is refused
     with pytest.raises(ValueError, match="resume settings differ"):
         mm.train_multimodal_pfn(**{**kwargs, "steps": 3, "rich_prob": 0.5})
+    # Longitudinal-only Stream C trains through the structured rows, and the Stream-C monitor
+    # runs on its own when the other monitors have no studies
+    run2 = tmp_path / "run_long"
+    assert mm.train_multimodal_pfn(**{**kwargs, "run_dir": run2, "steps": 1, "rich_notes_only_prob": 0.0,
+                                      "rich_longitudinal_prob": 1.0, "rich_eval_studies": 2,
+                                      "eval_every": 1})["step"] == 1
+    recs = [json.loads(line) for line in (run2 / "metrics.jsonl").read_text().splitlines()]
+    evals = [r for r in recs if r["event"] == "eval"]
+    assert evals and all(r["eval_cate_rmse"] is None and r["rich_studies"] is not None for r in evals)
+    assert any(r["rich_loss"] is not None for r in recs if r["event"] == "train")

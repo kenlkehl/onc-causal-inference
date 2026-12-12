@@ -2198,11 +2198,19 @@ def project_cached_sent_km(
     max_pool: int = 4096,
     n_iter: int = 10,
     chunk_patients: int = 256,
+    unit_keys: np.ndarray | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Memory-bounded, strictly context-only spherical k-means MaxSim projection on GPU.
 
     Never reads ``q_idx`` while fitting ``centroids`` (exact zero query leakage) and chunks
     projection over patients so peak VRAM stays ``< 50 MB`` even at ``N_ctx = 5,000``.
+
+    Without ``unit_keys`` the mean direction and the ``max_pool`` farthest units are taken over
+    every context unit occurrence (the ``mmai/v23`` stores). ``unit_keys`` (one integer per unit
+    row, equal for units of the same text) fits the centroids on each distinct context unit once,
+    as ``model._fit_sentence_concepts`` does on live records, so a paragraph copied into every
+    note is one unit of the pool, not one per copy. The MaxSim projection reads every unit either
+    way.
     """
     n_ctx = len(ctx_idx)
     n_q = len(q_idx)
@@ -2212,7 +2220,16 @@ def project_cached_sent_km(
             torch.zeros((n_q, 0), device=device, dtype=torch.float32),
         )
 
-    def _gather_slice(indices: np.ndarray) -> tuple[torch.Tensor, torch.Tensor]:
+    first_mask: np.ndarray | None = None
+    if unit_keys is not None:
+        from .note_numbers import _ragged_rows, first_occurrence_rows
+
+        ctx_rows = _ragged_rows(sent_offsets, np.asarray(ctx_idx, dtype=np.int64))
+        first_rows, _ = first_occurrence_rows(ctx_rows, unit_keys)
+        first_mask = np.zeros(len(unit_keys), dtype=bool)
+        first_mask[first_rows] = True
+
+    def _gather_slice(indices: np.ndarray, *, distinct: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
         starts = sent_offsets[indices]
         ends = sent_offsets[indices + 1]
         lens = ends - starts
@@ -2225,6 +2242,9 @@ def project_cached_sent_km(
         chunks = [sent_embs_mm[int(s) : int(e)] for s, e in zip(starts, ends) if e > s]
         mat_np = np.concatenate(chunks, axis=0)
         pat_ids_np = np.repeat(np.arange(len(indices), dtype=np.int64), lens)
+        if distinct and first_mask is not None:
+            keep = np.concatenate([first_mask[int(s) : int(e)] for s, e in zip(starts, ends) if e > s])
+            mat_np, pat_ids_np = mat_np[keep], pat_ids_np[keep]
         embs_t = torch.from_numpy(mat_np).to(device=device, dtype=torch.float32, non_blocking=False)
         pids_t = torch.from_numpy(pat_ids_np).to(device=device, dtype=torch.long, non_blocking=False)
         return embs_t, pids_t
@@ -2234,7 +2254,7 @@ def project_cached_sent_km(
     sum_v = torch.zeros((1, dim), device=device, dtype=torch.float32)
     total_ctx_sents = 0
     for s in range(0, n_ctx, chunk_patients):
-        embs_c, _ = _gather_slice(ctx_idx[s : s + chunk_patients])
+        embs_c, _ = _gather_slice(ctx_idx[s : s + chunk_patients], distinct=True)
         if len(embs_c) > 0:
             sum_v += embs_c.sum(dim=0, keepdim=True)
             total_ctx_sents += len(embs_c)
@@ -2251,7 +2271,7 @@ def project_cached_sent_km(
     pool_embs: torch.Tensor | None = None
     pool_dists: torch.Tensor | None = None
     for s in range(0, n_ctx, chunk_patients):
-        embs_c, _ = _gather_slice(ctx_idx[s : s + chunk_patients])
+        embs_c, _ = _gather_slice(ctx_idx[s : s + chunk_patients], distinct=True)
         if len(embs_c) == 0:
             continue
         dist_c = 1.0 - (embs_c @ mean_v.T).squeeze(-1)
@@ -3601,7 +3621,7 @@ def main(argv: list[str] | None = None) -> None:
         )
     elif args.cmd == "evaluate":
         from oci.tabular_pfn.training import load_tabular_run
-        from .multimodal_pfn import load_multimodal_pfn_run
+        from .multimodal_pfn import _v23_rich_kwargs, load_multimodal_pfn_run
 
         store = MMAIv23EpisodeStore(args.cache_dir, split=args.split)
         results: dict[str, Any] = {}
@@ -3662,6 +3682,9 @@ def main(argv: list[str] | None = None) -> None:
             res_t["checkpoint_step"] = int(tab_s.get("step", -1))
             results["SparseTabularCausalPFN"] = res_t
         if mm_m is not None:
+            # The cache's text units must be the model's, and the model's chunk stream and note
+            # vocabulary reach the episodes as in training (rich presets only)
+            check_v23_cache_note_units(store, int(mm_m.feature_cfg.note_chunk_tokens))
             mm_target = (
                 mm_m
                 if (
@@ -3687,6 +3710,7 @@ def main(argv: list[str] | None = None) -> None:
                 include_note_cadence=bool(mm_m.feature_cfg.include_presence_features),
                 seed=_v23_eval_seed(args.seed),
                 notes_only_prob=args.notes_only_prob,
+                **_v23_rich_kwargs(mm_m.feature_cfg, None),
             )
             res_b["checkpoint_step"] = int(mm_s.get("step", -1))
             results["MultimodalTabularPFN"] = res_b

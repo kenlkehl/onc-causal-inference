@@ -360,13 +360,16 @@ Both factories:
   and every other corpus. The error gives the cohort's retention quantiles; on
   sealed tiers `predict` replaces it with counts only (`METHOD: note-unit
   retention check failed: N of M patients below 95% retention; cap K`) and drops
-  the original exception.
+  the original exception. The same preset removes each note's leading
+  `[Day N]` header before any text feature reads it, since no training corpus
+  carries one (`docs/longitudinal_model.md`, "Day markers").
 
 `predict` writes each such cohort's retention summary beside its predictions
 (`cohorts/<digest>.features.json`, outside the prediction digest; the same for
 the `explicit_multimodal` featurizer of a baseline suite) and, when a method is
 frozen, the aggregate in `feature_report.json` (cohorts, cohorts and patients
-truncated, the lowest, median, and highest cohort `p10`, the lowest patient
+truncated, the lowest, median, and highest cohort `p10` (the retention that 90%
+of the cohort's patients reach), the lowest patient
 retention, and the largest 90th percentile of chunks per patient). The console
 shows the counts, and on unsealed tiers the lowest and median cohort `p10`.
 
