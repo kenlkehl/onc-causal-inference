@@ -725,7 +725,8 @@ def test_cohort_episodes_keep_their_rate_when_the_request_exceeds_a_cohort():
             assert len(np.unique(store.cohort_index[sel])) == 1
     share = {k: scopes.count(k) / len(scopes) for k in ("cohort", "cancer", "split")}
     assert abs(share["cohort"] - 0.325) < 0.06 and abs(share["cancer"] - 0.325) < 0.06
-    assert sizes["cohort"] == {500} and sizes["split"] == {928} and sizes["cancer"] == {500, 928}
+    # Cancer "a" (two cohorts) holds the request, so cancer episodes draw from it in full
+    assert sizes["cohort"] == {500} and sizes["split"] == {928} and sizes["cancer"] == {928}
     # A request smaller than a cohort is drawn in full from it
     sel, scope = store.select_patients(np.random.default_rng(1), 40, 10, within_cohort_prob=1.0)
     assert len(sel) == 50
@@ -734,6 +735,21 @@ def test_cohort_episodes_keep_their_rate_when_the_request_exceeds_a_cohort():
     for seed in range(20):
         sel, scope = tiny.select_patients(np.random.default_rng(seed), 4, 1, within_cohort_prob=1.0)
         assert scope == "split" and len(sel) == 2
+
+
+def test_cohort_episodes_draw_from_cohorts_that_hold_the_request():
+    """Cohorts of varying size: a request goes to a cohort that holds it (uniformly among those),
+    else to the largest, capped at its size."""
+    store = _fake_store([250, 600, 1200, 5200], ["a", "b", "c", "d"])
+    for n_ctx, allowed in ((100, {0, 1, 2, 3}), (800, {2, 3}), (3000, {3}), (6000, {3})):
+        used = set()
+        for seed in range(400):
+            sel, scope = store.select_patients(np.random.default_rng(seed), n_ctx, 128, within_cohort_prob=1.0)
+            if scope.startswith("cohort:"):
+                c = int(np.unique(store.cohort_index[sel])[0])
+                used.add(c)
+                assert len(sel) == min(n_ctx + 128, 5200)
+        assert used == allowed, (n_ctx, used)
 
 
 def test_record_programs_read_only_bindable_columns_and_fall_back_to_tabular(cache, tmp_path):

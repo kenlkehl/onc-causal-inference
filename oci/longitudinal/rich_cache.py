@@ -1049,10 +1049,11 @@ class RichRecordsEpisodeStore:
     def select_patients(self, rng: np.random.Generator, n_ctx: int, n_q: int,
                         within_cohort_prob: float = 0.65) -> tuple[np.ndarray, str]:
         """An episode's patients and their scope. With probability ``within_cohort_prob`` the
-        scope is one cohort (``cohort:ID``) or one cancer (``cancer:NAME``), each half the time
-        and drawn uniformly, and ``min(n_ctx + n_q, its patients)`` patients are drawn from it
-        without replacement (a cohort smaller than the request gives a smaller episode, so
-        cohort episodes keep their rate at every requested size); otherwise, or when the chosen
+        scope is one cohort (``cohort:ID``) or one cancer (``cancer:NAME``), each half the time:
+        drawn uniformly among the pools holding at least ``n_ctx + n_q`` patients, or, when none
+        does, among the largest, and ``min(n_ctx + n_q, its patients)`` patients are drawn from it
+        without replacement (so cohorts of varying size serve the requests they can hold, and
+        one-cohort episodes keep their rate at every requested size); otherwise, or when the chosen
         pool has fewer than two patients, ``min(n_ctx + n_q, patients)`` from the whole split
         (``split``)."""
         n_req = int(n_ctx + n_q)
@@ -1060,11 +1061,15 @@ class RichRecordsEpisodeStore:
         pool = None
         if rng.random() < within_cohort_prob:
             if rng.random() < 0.5:
-                c = int(rng.choice(sorted(self.cohort_to_indices)))
-                pool, scope = self.cohort_to_indices[c], f"cohort:{self.cohorts[c]['cohort']}"
+                pools = [(f"cohort:{self.cohorts[c]['cohort']}", self.cohort_to_indices[c])
+                         for c in sorted(self.cohort_to_indices)]
             else:
-                k = str(rng.choice(sorted(self.cancer_to_indices)))
-                pool, scope = self.cancer_to_indices[k], f"cancer:{k}"
+                pools = [(f"cancer:{k}", self.cancer_to_indices[k]) for k in sorted(self.cancer_to_indices)]
+            sizes = np.asarray([len(p) for _, p in pools])
+            eligible = np.flatnonzero(sizes >= n_req)
+            if not len(eligible):
+                eligible = np.flatnonzero(sizes == sizes.max())
+            scope, pool = pools[int(rng.choice(eligible))]
             if len(pool) < 2:
                 pool, scope = None, "split"
         if pool is None:

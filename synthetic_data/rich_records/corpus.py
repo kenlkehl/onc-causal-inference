@@ -63,8 +63,23 @@ class GenerateConfig:
     max_repairs: int = 3
     max_restarts: int = 2
     bank_path: Path | None = None
+    #: (smallest, largest): cohort sizes log-spaced over the run's cohorts, assigned by the seed
+    #: (``cohort_sizes_for``); replaces ``patients_per_cohort``.
+    cohort_size_range: tuple | None = None
+    #: Cohort ID -> patients, for every cohort of the run; replaces ``patients_per_cohort``.
+    cohort_sizes: dict = field(default_factory=dict)
 
     def __post_init__(self):
+        if self.cohort_size_range is not None and self.cohort_sizes:
+            raise ValueError("give cohort_size_range or cohort_sizes, not both")
+        if self.cohort_size_range is not None:
+            lo, hi = (int(v) for v in self.cohort_size_range)
+            if not 1 <= lo <= hi:
+                raise ValueError("cohort_size_range needs 1 <= smallest <= largest")
+            self.cohort_size_range = (lo, hi)
+        for cid, n in self.cohort_sizes.items():
+            if int(n) != n or int(n) < 1:
+                raise ValueError(f"cohort_sizes[{cid}] must be a positive integer")
         scales = {"narrative_length_scale": self.narrative_length_scale,
                   **{f"narrative_length_scale_by_type[{k}]": v for k, v in self.narrative_length_scale_by_type.items()}}
         for name, value in scales.items():
@@ -78,6 +93,35 @@ class GenerateConfig:
     def length_scale(self, note_type: str) -> float:
         """The requested-words scale of a note type's narrative sections."""
         return float(self.narrative_length_scale_by_type.get(note_type, self.narrative_length_scale))
+
+    @property
+    def variable_sizes(self) -> bool:
+        return self.cohort_size_range is not None or bool(self.cohort_sizes)
+
+    def cohort_sizes_for(self, cohort_ids: list[str]) -> dict[str, int]:
+        """Patients per cohort. With ``cohort_size_range`` (lo, hi), the sizes are K geometrically
+        spaced values from lo to hi, ``exp(log lo + k / (K - 1) * log(hi / lo))`` rounded to tens
+        (lo and hi themselves at the ends), given to the cohorts in the
+        order of ``sha256(f"{seed}:{id}")`` (so size is unrelated to cancer or question); with
+        ``cohort_sizes``, the given sizes (every cohort needs one); else ``patients_per_cohort``."""
+        ids = list(cohort_ids)
+        if self.cohort_sizes:
+            missing = sorted(set(ids) - set(self.cohort_sizes))
+            extra = sorted(set(self.cohort_sizes) - set(ids))
+            if missing or extra:
+                raise ValueError(f"cohort_sizes must name exactly the run's cohorts (missing {missing}, "
+                                 f"not in the run {extra})")
+            return {c: int(self.cohort_sizes[c]) for c in ids}
+        if self.cohort_size_range is None:
+            return {c: int(self.patients_per_cohort) for c in ids}
+        lo, hi = self.cohort_size_range
+        k = len(ids)
+        sizes = [lo if k == 1 or hi == lo else
+                 (lo if i == 0 else hi if i == k - 1 else
+                  max(1, int(round(math.exp(math.log(lo) + i / (k - 1) * math.log(hi / lo)) / 10.0)) * 10))
+                 for i in range(k)]
+        order = sorted(ids, key=lambda c: hashlib.sha256(f"{self.seed}:{c}".encode()).hexdigest())
+        return {c: sizes[i] for i, c in enumerate(order)}
 
 
 def code_sha256() -> str:
@@ -285,11 +329,10 @@ def oracle_row(sim) -> dict:
 # ---------------------------------------------------------------- shards and the run
 
 
-def _shards(cfg: GenerateConfig) -> list[tuple[int, int]]:
-    out = []
-    for start in range(0, cfg.patients_per_cohort, cfg.shard_size):
-        out.append((start, min(cfg.patients_per_cohort, start + cfg.shard_size)))
-    return out
+def _shards(cfg: GenerateConfig, size: int) -> list[tuple[int, int]]:
+    """Patient index ranges of one cohort's shards (a cohort of ``size`` patients holds indices
+    0..size-1, so a larger cohort of the same question extends a smaller one)."""
+    return [(start, min(size, start + cfg.shard_size)) for start in range(0, size, cfg.shard_size)]
 
 
 def _shard_files(cohort_dir: Path, oracle_dir: Path, k: int) -> dict:
@@ -370,6 +413,9 @@ def run_identity(cfg: GenerateConfig, cohorts: list[CohortSpec], writer) -> dict
         "schema_version": SCHEMA_VERSION, "contract_version": CONTRACT_VERSION, "prompt_version": PROMPT_VERSION,
         "code_sha256": code_sha256(), "seed": cfg.seed, "cohorts": [c.id for c in cohorts],
         "patients_per_cohort": cfg.patients_per_cohort, "shard_size": cfg.shard_size,
+        # Recorded only when sizes vary, so fixed-size runs keep their identity.
+        **({"cohort_size_range": list(cfg.cohort_size_range) if cfg.cohort_size_range else None,
+            "cohort_sizes": cfg.cohort_sizes_for([c.id for c in cohorts])} if cfg.variable_sizes else {}),
         "imported_lab_share": cfg.imported_lab_share, "feature_count": cfg.feature_count,
         "narrative_length_scale": cfg.narrative_length_scale,
         "narrative_length_scale_by_type": {k: float(v) for k, v in sorted(cfg.narrative_length_scale_by_type.items())},
@@ -391,6 +437,7 @@ def generate(cfg: GenerateConfig, writer, log=print) -> dict:
                             bank_path=cfg.bank_path)
     if cfg.shard_size < 1 or cfg.patients_per_cohort < 1:
         raise ValueError("--shard-size and --patients-per-cohort must be positive")
+    sizes = cfg.cohort_sizes_for([c.id for c in cohorts])
     identity = run_identity(cfg, cohorts, writer)
     run_path = out / "run.json"
     if run_path.exists():
@@ -406,12 +453,13 @@ def generate(cfg: GenerateConfig, writer, log=print) -> dict:
         _write_json(out / "oracle" / cohort.id / "cohort_oracle.json", cohort_oracle(cohort))
     pending = []
     for cohort in cohorts:
-        for k, (lo, hi) in enumerate(_shards(cfg)):
+        for k, (lo, hi) in enumerate(_shards(cfg, sizes[cohort.id])):
             files = _shard_files(out / "cohorts" / cohort.id, out / "oracle" / cohort.id, k)
             if _shard_done(files, out):
                 continue
             pending.append((cohort, k, lo, hi, files))
-    log(f"{len(cohorts)} cohorts, {len(_shards(cfg))} shards each; {len(pending)} shards to render")
+    n_shards = sum(len(_shards(cfg, n)) for n in sizes.values())
+    log(f"{len(cohorts)} cohorts, {sum(sizes.values())} patients in {n_shards} shards; {len(pending)} shards to render")
     with ThreadPoolExecutor(max_workers=max(1, cfg.workers)) as pool:
         futures = [(c, k, files, [pool.submit(render_patient, c, i, cfg, writer) for i in range(lo, hi)])
                    for c, k, lo, hi, files in pending]
@@ -447,10 +495,11 @@ def build_manifest(out: Path, cfg: GenerateConfig, cohorts: list[CohortSpec], id
     oracle_files: dict = {}
     drop_reasons: Counter = Counter()
     drop_cohorts: dict = {}
+    sizes = cfg.cohort_sizes_for([c.id for c in cohorts])
     for cohort in cohorts:
         cdir = out / "cohorts" / cohort.id
         kept_c = planned_c = 0
-        for k, _ in enumerate(_shards(cfg)):
+        for k, _ in enumerate(_shards(cfg, sizes[cohort.id])):
             sf = _shard_files(cdir, out / "oracle" / cohort.id, k)
             marker = json.loads(sf["done"].read_text())
             s = marker["summary"]
@@ -520,9 +569,11 @@ def build_manifest(out: Path, cfg: GenerateConfig, cohorts: list[CohortSpec], id
         "seed": cfg.seed,
         "writer": identity["writer"],
         "writer_settings": identity["writer_settings"],
-        "settings": {k: identity[k] for k in ("patients_per_cohort", "shard_size", "imported_lab_share",
+        "settings": {k: identity[k] for k in ("patients_per_cohort", "cohort_size_range", "cohort_sizes",
+                                              "shard_size", "imported_lab_share",
                                               "feature_count", "narrative_length_scale",
-                                              "narrative_length_scale_by_type", "max_repairs", "max_restarts")},
+                                              "narrative_length_scale_by_type", "max_repairs", "max_restarts")
+                     if k in identity},
         "cohorts": cohort_rows,
         "counts": {"cohorts": len(cohorts), "patients_planned": n_planned, "patients_kept": len(patients_kept),
                    "kept_fraction": round(len(patients_kept) / n_planned, 4) if n_planned else None,

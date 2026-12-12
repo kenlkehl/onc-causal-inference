@@ -117,6 +117,36 @@ def test_resume_refuses_a_different_identity(corpus):
                  log=lambda _m: None)
 
 
+def test_cohort_sizes_vary_and_extend_the_same_patients(corpus, tmp_path):
+    ids = [c.id for c in build_cohorts()]
+    sizes = GenerateConfig(output=Path("unused"), cohort_size_range=(250, 5200)).cohort_sizes_for(ids)
+    assert sorted(sizes.values())[0] == 250 and sorted(sizes.values())[-1] == 5200
+    assert len(set(sizes.values())) > 60 and sorted(sizes, key=sizes.get) != sorted(ids)
+    q = sorted(sizes.values())
+    assert 900 < q[len(q) // 2] < 1400  # log-spaced: the median is near the geometric mean
+    assert GenerateConfig(output=Path("unused"), cohort_size_range=(250, 5200), seed=7).cohort_sizes_for(ids) != sizes
+    with pytest.raises(ValueError, match="not both"):
+        GenerateConfig(output=Path("unused"), cohort_size_range=(10, 20), cohort_sizes={"lung_q01": 3})
+    with pytest.raises(ValueError, match="exactly the run's cohorts"):
+        GenerateConfig(output=Path("unused"), cohort_sizes={"lung_q01": 3}).cohort_sizes_for(COHORTS)
+
+    # Explicit sizes: a larger cohort holds the smaller run's patients unchanged, plus more.
+    out, cfg, m = corpus
+    other = tmp_path / "sized"
+    sized = _config(other, cohort_sizes={"lung_q01": 30, "testis_q01": 10})
+    m2 = generate(sized, CachedWriter(FakeWriter(), out / "cache"), log=lambda _m: None)
+    assert {c["cohort"]: c["patients"] for c in m2["cohorts"]} == {"lung_q01": 30, "testis_q01": 10}
+    assert m2["settings"]["cohort_sizes"] == {"lung_q01": 30, "testis_q01": 10}
+    assert "cohort_sizes" not in m["settings"] and m2["counts"]["patients_planned"] == 40
+    small = {r["patient_id"]: r for r in _read(out, "lung_q01", "records")}
+    large = {r["patient_id"]: r for r in _read(other, "lung_q01", "records")}
+    assert set(small) < set(large) and all(large[k] == v for k, v in small.items())
+    assert set(_read(other, "testis_q01", "records")[i]["patient_id"] for i in range(10)) < \
+        {r["patient_id"] for r in _read(out, "testis_q01", "records")}
+    with pytest.raises(SystemExit, match="different identity"):
+        generate(_config(other, cohort_sizes={"lung_q01": 30, "testis_q01": 20}), FakeWriter(), log=lambda _m: None)
+
+
 def test_a_note_type_scale_changes_only_that_types_requests(tmp_path):
     asked = {}
 

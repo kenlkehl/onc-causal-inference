@@ -171,7 +171,14 @@ python -m synthetic_data.cli rich-records report ./rich_pilot
   prints the full profile.
 - `generate` renders a corpus. Options: `--output`, `--cohorts` (comma-separated
   training question IDs; default: all 80), `--limit`, `--patients-per-cohort`
-  (default 500), `--seed` (default 20261211), `--shard-size` (default 50),
+  (default 500, every cohort), or instead `--cohort-size-range SMALLEST LARGEST`
+  (cohort sizes geometrically spaced from SMALLEST to LARGEST over the run's
+  cohorts, rounded to tens, and given to the cohorts in an order set by the seed,
+  so size is unrelated to cancer or question) or `--cohort-sizes JSON` (a file
+  mapping every cohort ID of the run to its patients); a cohort of N patients
+  holds patient indices 0..N-1, so a larger cohort of the same question extends a
+  smaller one with the same patients, and varying sizes are part of the run
+  identity and the manifest's `settings`; `--seed` (default 20261211), `--shard-size` (default 50),
   `--workers` (patients rendered at once, default 8), `--imported-lab-share`
   (default 0.75), `--features-per-cohort` (default 8), `--narrative-length-scale`
   (default 1.0: each narrative section's requested words times this factor, rounded
@@ -255,7 +262,7 @@ fraction, the overall drop fraction, and the kept fraction by planned note
 count. When QC dropped more than 10% of any cohort's patients (the contract's
 drop rule), `generate` writes no `manifest.json`: it writes the same content to
 `drop_report.json` and exits with an error. There is no top-up of replacement
-patients; each cohort renders its `--patients-per-cohort` patients.
+patients; each cohort renders its planned patients.
 
 The manifest has no timestamps and no absolute paths. It lists the SHA-256 of
 every output file, with the oracle files listed separately.

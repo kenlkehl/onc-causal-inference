@@ -40,7 +40,13 @@ def build_parser() -> argparse.ArgumentParser:
     gen = sub.add_parser("generate", help="Render a corpus (resumable at shard granularity)")
     _cohort_args(gen)
     gen.add_argument("--output", required=True, help="Output directory")
-    gen.add_argument("--patients-per-cohort", type=int, default=500)
+    sizes = gen.add_mutually_exclusive_group()
+    sizes.add_argument("--patients-per-cohort", type=int, default=500, help="Patients in every cohort")
+    sizes.add_argument("--cohort-size-range", type=int, nargs=2, metavar=("SMALLEST", "LARGEST"), default=None,
+                       help="Cohort sizes log-spaced from SMALLEST to LARGEST over the run's cohorts, assigned to "
+                            "them by the seed")
+    sizes.add_argument("--cohort-sizes", default=None, metavar="JSON",
+                       help="JSON file mapping every cohort ID of the run to its number of patients")
     gen.add_argument("--shard-size", type=int, default=50, help="Patients per shard")
     gen.add_argument("--workers", type=int, default=8, help="Patients rendered concurrently")
     gen.add_argument("--narrative-length-scale", type=float, default=1.0,
@@ -173,6 +179,9 @@ def _run(args) -> int:
         if not (math.isfinite(args.narrative_length_scale) and args.narrative_length_scale > 0):
             raise ValueError("--narrative-length-scale must be a positive finite number")
         by_type = _type_scales(args.narrative_length_scale_type)
+        explicit = json.loads(Path(args.cohort_sizes).read_text()) if args.cohort_sizes else {}
+        if not isinstance(explicit, dict):
+            raise ValueError("--cohort-sizes must name a JSON object of cohort ID -> patients")
         writer = make_writer(args)
         cfg = GenerateConfig(
             output=Path(args.output), question_ids=_ids(args.cohorts), limit=args.limit,
@@ -182,6 +191,8 @@ def _run(args) -> int:
             narrative_length_scale_by_type=by_type,
             max_repairs=args.max_repairs, max_restarts=args.max_restarts,
             bank_path=Path(args.bank) if args.bank else None,
+            cohort_size_range=tuple(args.cohort_size_range) if args.cohort_size_range else None,
+            cohort_sizes=explicit,
         )
         manifest = generate(cfg, writer, log=lambda msg: print(msg, file=sys.stderr))
         c = manifest["counts"]

@@ -444,13 +444,14 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
        `ground_truth*`, `latent*`).
      - *Patients:* a log-uniform context size in `--rich-min-context`..`--rich-max-context`
        (defaults 120 and 4,000) with `--rich-query-size` (128) query patients, from one cohort
-       or one cancer (each half the time, chosen uniformly) with probability
-       `--rich-within-cohort-prob` (default 0.65), else from the whole split. A cohort or cancer
-       smaller than the request gives a smaller episode (a pool under two patients falls back to
-       the split), so one-cohort episodes, the only ones whose disease-feature columns are
-       readable, keep their rate at every requested size; rich-records cohorts hold about 500
-       patients, so larger episodes always mix cohorts. The query count is at most a fifth of
-       the episode.
+       or one cancer (each half the time) with probability `--rich-within-cohort-prob`
+       (default 0.65), else from the whole split. The cohort or cancer is chosen uniformly among
+       those holding the request, or, when none does, among the largest, which then gives a
+       smaller episode (a pool under two patients falls back to the split); so with cohorts of
+       varying size (`rich-records generate --cohort-size-range`) each request goes to cohorts
+       that can serve it, and one-cohort episodes, the only ones whose disease-feature columns
+       are readable, keep their rate at every requested size. The query count is at most a fifth
+       of the episode.
      - *Treatment and outcome* come from the prior library, which Stream C requires
        (`--prior-library`): a grammar or named program bound to the episode's documented
        columns (the contract's 70 columns, plus the cohort's 8 disease-feature columns when the
