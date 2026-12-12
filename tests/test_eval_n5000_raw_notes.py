@@ -83,7 +83,20 @@ def test_encode_raw_notes_passes_the_configured_note_unit(script, monkeypatch, p
     assert kwargs["note_chunk_tokens"] == (64 if preset == CHUNKS64 else 0)
     assert kwargs["max_length"] == 96 and kwargs["max_sentences"] == 320
     assert kwargs["balanced_sentences"] is True
+    assert kwargs["undated_note_days"] == "error"  # dated rows unless the caller passes the undated policy
     assert enc.key == key and enc.summary()["note_chunk_tokens"] == key.note_chunk_tokens
+
+
+def test_undated_note_day_policy_follows_the_note_date_source(script):
+    # The undated default keeps the encoder's 30-day fill (results flagged note_timing=undated);
+    # the dated sources give every note a day_from_index, so a missing one fails closed.
+    assert script.undated_note_day_policy("none") == "synthetic_spacing"
+    assert script.note_timing_flag("none", reads_note_days=True) == "undated"
+    for source in ("dated_notes_manifest", "synthetic_30_day_spacing"):
+        assert script.undated_note_day_policy(source) == "error"
+        rows = script.build_note_rows(["a<new_note>b"], source) if source != "dated_notes_manifest" else None
+        if rows is not None:
+            assert all("day_from_index" in n for r in rows for n in r["notes"])
 
 
 _VOCAB = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]", ".", ";", ":", ",", "-", "/", "(", ")",
@@ -117,8 +130,12 @@ def test_long_chart_is_read_whole_only_by_the_64_token_preset(script, tmp_path):
         key = script._encoding_key(_preset(preset))
         encs[preset] = script.encode_raw_notes(
             rows, model, tok, "cpu", key, need_sent=True, need_num=True, need_note_stream=True, batch_size=4,
+            undated_note_days=script.undated_note_day_policy("none"),
         )
     legacy, chunked = encs[LEGACY], encs[CHUNKS64]
+    with pytest.raises(ValueError, match="cannot compute note days"):  # undated rows need the flagged policy
+        script.encode_raw_notes(rows, model, tok, "cpu", script._encoding_key(_preset(CHUNKS64)),
+                                need_sent=True, need_num=True, need_note_stream=True, batch_size=4)
     assert chunked.n_nums == 5  # 9, 2, 7, 8, 6: every number of the chart
     assert legacy.n_nums < chunked.n_nums  # the legacy pass cuts the long clause at 96 tokens
     assert legacy.n_sents != chunked.n_sents

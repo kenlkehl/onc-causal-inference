@@ -204,7 +204,10 @@ the cohort from a dated-notes run's `input/analysis_cohort.parquet` after
 checking its SHA-256 against the run's manifest and takes each note's relative
 day from its header (`verified_dates`); `--synthetic-note-days` gives undated
 notes a 30-day spacing ending on day zero and flags it
-(`synthetic_30_day_spacing`). Before any prediction, each Stage-2 catalog variant
+(`synthetic_30_day_spacing`). The note encoder refuses notes without a usable day
+(`compute_note_days`); the undated default is its one caller that passes the encoder's 30-day
+fill for the note stream's days (`undated="synthetic_spacing"`), and those methods carry the
+`note_timing: "undated"` flag. Before any prediction, each Stage-2 catalog variant
 must have its file in every outer fold (a variant with none is skipped and
 reported; partial coverage stops the run), and each method's out-of-fold
 predictions must cover every patient exactly once with finite values before they

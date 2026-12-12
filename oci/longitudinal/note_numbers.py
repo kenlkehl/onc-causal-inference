@@ -205,8 +205,24 @@ def _parse_note_day_ordinal(date_val: Any) -> float | None:
         return None
 
 
-def compute_note_days(notes: Sequence[Any]) -> list[float]:
-    """Return chronological non-positive ``day_from_index`` values (one per non-empty note)."""
+#: How :func:`compute_note_days` treats notes without a usable day: ``"error"`` (the default)
+#: refuses them; ``"synthetic_spacing"`` gives each undated note a day 30 days before the next
+#: note's slot, ending on day zero (the earlier behavior, for callers that flag such results).
+UNDATED_NOTE_DAY_POLICIES = ("error", "synthetic_spacing")
+
+
+def compute_note_days(notes: Sequence[Any], *, undated: str = "error") -> list[float]:
+    """Return chronological non-positive ``day_from_index`` values (one per non-empty note).
+
+    The days are each note's ``day_from_index`` when every note has a finite one; otherwise,
+    when every note has an ISO ``date`` (``YYYY-MM-DD``), the days before the latest note's
+    date. Any other record has notes without a usable day: ``undated="error"`` raises a
+    ``ValueError`` naming their positions (no note text), and ``undated="synthetic_spacing"``
+    keeps the earlier fill (each undated note 30 days per position before the last note, dated
+    notes on their dates). Days are then made non-decreasing and at most zero.
+    """
+    if undated not in UNDATED_NOTE_DAY_POLICIES:
+        raise ValueError(f"undated must be one of {UNDATED_NOTE_DAY_POLICIES}, not {undated!r}")
     valid_notes = [
         n for n in (notes or ()) if (n.get("text") if isinstance(n, dict) else n)
     ]
@@ -233,6 +249,20 @@ def compute_note_days(notes: Sequence[Any]) -> list[float]:
             for n in valid_notes
         ]
         finite_ords = [o for o in ords if o is not None]
+        if undated == "error" and len(finite_ords) < n_notes:
+            missing = [i for i, (v, o) in enumerate(zip(explicit, ords)) if v is None and o is None]
+            if missing:
+                shown = f"{missing[:20]}{' ...' if len(missing) > 20 else ''}"
+                problem = (f"{len(missing)} of {n_notes} non-empty notes (positions {shown}) have neither a "
+                           "finite day_from_index nor an ISO date (YYYY-MM-DD)")
+            else:
+                problem = (f"the {n_notes} non-empty notes mix day_from_index and ISO dates, which are on "
+                           "different clocks")
+            raise ValueError(
+                f"cannot compute note days: {problem}. Every note needs a day_from_index, or every note an "
+                "ISO date. Pass undated='synthetic_spacing' only where results are flagged as having "
+                "undated notes."
+            )
         if finite_ords:
             max_ord = max(finite_ords)
             days = []
@@ -290,6 +320,7 @@ def note_clauses_with_notes(
     balanced: bool = True,
     chunker: NoteChunker | None = None,
     note_units: Sequence[Sequence[str]] | None = None,
+    undated_note_days: str = "error",
 ) -> tuple[list[tuple[str, int, float]], list[float]]:
     """Extract note clauses preserving chronological ``(clause, note_idx, note_pos)`` metadata.
 
@@ -301,9 +332,10 @@ def note_clauses_with_notes(
     token-budget chunks instead of its clauses, no length filter applies, and the ordering,
     deduplication, and ``max_sentences`` cap are the same. ``note_units`` passes chunks
     computed beforehand (one list per non-empty note, as ``chunk_cohort_notes`` returns).
+    ``undated_note_days`` is :func:`compute_note_days`'s ``undated`` policy.
     """
     valid_notes = [n for n in (notes or ()) if note_text(n)]
-    note_days = compute_note_days(valid_notes)
+    note_days = compute_note_days(valid_notes, undated=undated_note_days)
     n_notes = len(valid_notes)
     if n_notes == 0:
         return [], []
@@ -616,6 +648,7 @@ def encode_cohort_notes_and_numbers(
     batch_size: int = 256,
     max_length: int = 96,
     note_chunk_tokens: int = 0,
+    undated_note_days: str = "error",
 ) -> tuple[
     SentenceBatch | None,
     SentenceBatch | None,
@@ -630,7 +663,8 @@ def encode_cohort_notes_and_numbers(
     ``note_chunk_tokens > 0`` makes the text units clause-aware chunks of at most that many
     tokens (``note_chunks``), parses numbers per chunk with ``chunk_number_mentions``, and
     encodes both without truncation; ``0`` keeps the legacy clause units, whose encoder
-    passes cut text at ``max_length`` tokens.
+    passes cut text at ``max_length`` tokens. ``undated_note_days`` is
+    :func:`compute_note_days`'s ``undated`` policy (``"error"``: every note needs a day).
     """
     dev = torch.device(device)
     n_pats = len(rows)
@@ -655,6 +689,7 @@ def encode_cohort_notes_and_numbers(
             numeric_min_chars=5,
             balanced=balanced_sentences,
             note_units=units,
+            undated_note_days=undated_note_days,
         )
         per_pat_clauses.append(clauses_meta)
         per_pat_days.append(note_days)
@@ -670,6 +705,7 @@ def encode_cohort_notes_and_numbers(
                     numeric_min_chars=5,
                     balanced=balanced_sentences,
                     note_units=last_units,
+                    undated_note_days=undated_note_days,
                 )
                 per_pat_latest.append([c for c, _, _ in lat_meta])
             else:

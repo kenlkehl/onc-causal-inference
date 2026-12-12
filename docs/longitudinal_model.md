@@ -223,7 +223,11 @@ python -m oci.longitudinal.cli predict --run-dir artifacts/longitudinal_run \
 
 Both input files use `patient_id` and sequence columns for `notes`, `labs`,
 `encounters`, `vitals`, and optional `pros`. Events may occur on or before the index
-day (`day_from_index <= 0`), and `delta_years` is optional. Context also requires
+day (`day_from_index <= 0`), and `delta_years` is optional. Every note needs a day: either
+every note of a patient carries `day_from_index`, or every note carries an ISO `date`
+(`YYYY-MM-DD`, read as days before the patient's latest note); the note encoder refuses other
+patients (`compute_note_days` in `oci/longitudinal/note_numbers.py`) rather than invent days.
+Context also requires
 `treatment_indicator` and `outcome_indicator`. Patient IDs must be unique within each
 file and disjoint across files; context and query files may use different Arrow ID
 types. Output columns are `patient_id`, `risk_control`, `risk_treated`,

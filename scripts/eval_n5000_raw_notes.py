@@ -283,6 +283,14 @@ def build_note_rows(texts: list[str], note_dates: str) -> list[dict[str, Any]]:
     return [{"notes": split_undated_notes(txt, synthetic_days=synthetic)} for txt in texts]
 
 
+def undated_note_day_policy(note_dates: str) -> str:
+    """The note encoder's policy for notes without a day: the undated default (``none``) keeps
+    the encoder's 30-day fill for its note days, flagged ``note_timing: "undated"``; the dated
+    sources give every note a ``day_from_index``, so a note without one is an error."""
+
+    return "synthetic_spacing" if note_dates == "none" else "error"
+
+
 def note_timing_flag(note_dates: str, *, reads_note_days: bool) -> str:
     """How a method's note-day features were built (``not_used`` when it reads no note days)."""
     if not reads_note_days:
@@ -339,8 +347,14 @@ def encode_raw_notes(
     need_num: bool,
     need_note_stream: bool,
     batch_size: int,
+    undated_note_days: str = "error",
 ) -> RawNoteEncoding:
-    """Run ``encode_cohort_notes_and_numbers`` with exactly the settings of ``key``."""
+    """Run ``encode_cohort_notes_and_numbers`` with exactly the settings of ``key``.
+
+    ``undated_note_days`` is the encoder's policy for notes without a day: ``"error"`` for
+    dated rows, ``"synthetic_spacing"`` (:func:`undated_note_day_policy`) for the undated
+    default, whose results are flagged ``note_timing: "undated"``.
+    """
     n_patients = len(rows)
     t_enc = time.monotonic()
     sb_all, _, nb, note_stream_all = encode_cohort_notes_and_numbers(
@@ -358,6 +372,7 @@ def encode_raw_notes(
         batch_size=int(batch_size),
         max_length=key.sent_max_length,
         note_chunk_tokens=key.note_chunk_tokens,
+        undated_note_days=undated_note_days,
     )
     enc = RawNoteEncoding(key=key, n_patients=n_patients, seconds=time.monotonic() - t_enc)
     if sb_all is not None:
@@ -1064,6 +1079,7 @@ def main() -> None:
             need_num=plan["need_num"],
             need_note_stream=plan["need_note_stream"],
             batch_size=int(args.batch_size),
+            undated_note_days=undated_note_day_policy(note_dates),
         )
         encodings[key] = enc
         print(
