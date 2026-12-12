@@ -372,6 +372,16 @@ def test_qc_flags_structure_failures(patients):
         assert not result.checks["structure"] and not result.passed
     fenced = "```\n" + raw + "\n```"
     assert check_note(plan, fenced, truth).checks["structure"]
+    # Writers that drop a marker's last bracket (Nemotron 3.5) or start the text on the marker's line.
+    two = raw.replace(">>>\n", ">>\n").replace("<<<end>>>", "<<<end>>")
+    assert two.count(">>>") == 0 and parse_sections(two, keys)[0] == parse_sections(raw, keys)[0]
+    assert check_note(plan, two, truth).checks["structure"]
+    inline = raw.replace(f"<<<{keys[0]}>>>\n", f"<<<{keys[0]}>>> ", 1)
+    assert parse_sections(inline, keys)[0] == parse_sections(raw, keys)[0]
+    for text in (raw.replace(f"<<<{keys[0]}>>>", f"<<{keys[0]}>>>"),      # malformed opening
+                 raw.replace(f"<<<{keys[1]}>>>\n", f"x <<<{keys[1]}>>>\n"),  # marker not at a line start
+                 raw.replace("<<<end>>>", f"<<<end>>><<<{keys[0]}>>>")):   # marker glued after the end
+        assert not check_note(plan, text, truth).checks["structure"]
     missing = raw.replace(plan.narrative_sections[0].facts[0].text, "") if plan.narrative_sections[0].facts else raw
     if missing != raw:
         assert not check_note(plan, missing, truth).passed

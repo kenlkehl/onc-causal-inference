@@ -17,7 +17,9 @@ CHECKS = (
 )
 #: Checks of the code-built text alone (sections, titles, header): a failure is a programming error.
 CODE_CHECKS = ("copied_verbatim", "imported_exact", "code_study_terms")
-MARKER = re.compile(r"^[ \t]*<<<\s*([a-z_]+)\s*>>>[ \t]*$", re.MULTILINE)
+#: A section marker at the start of a line: ``<<<key>>>``, or ``<<<key>>`` (some writers drop the last bracket),
+#: optionally followed by the start of the section's text on the same line.
+MARKER = re.compile(r"^[ \t]*<<<\s*([a-z_]+)\s*>>>?[ \t]*", re.MULTILINE)
 END_KEY = "end"
 _REASONING = re.compile(r"<(think|reasoning)>.*?</\1>", re.DOTALL | re.IGNORECASE)
 _FENCE = re.compile(r"^\s*```[a-zA-Z0-9_-]*\s*\n(.*?)\n\s*```\s*$", re.DOTALL)
@@ -215,7 +217,8 @@ class QCResult:
 
 
 def parse_sections(raw: str, keys: list[str]) -> tuple[dict | None, list[str]]:
-    """Split a writer response at ``<<<key>>>`` markers; every key once, then ``<<<end>>>``."""
+    """Split a writer response at ``<<<key>>>`` markers (:data:`MARKER`: ``<<<key>>`` and text after
+    the marker on its line are accepted); every key once, then ``<<<end>>>``."""
     text = _REASONING.sub("", raw or "").strip()
     fence = _FENCE.match(text)
     if fence:

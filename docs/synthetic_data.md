@@ -402,7 +402,8 @@ resends the original request with a new seed.
 **QC.** The checks are deterministic:
 
 - `structure`: every requested section exactly once, then `<<<end>>>`, and
-  nothing outside the markers.
+  nothing outside the markers. A marker starts a line; one closed by two
+  brackets (`<<<hpi>>`) and section text on the marker's line are accepted.
 - `facts_present`: every listed fact appears in its section.
 - `unlisted_values`, `vital_values`, `value_free_sections`: no unlisted lab,
   ECOG, weight, or weight-loss value, no vital-sign value, and no measurement
