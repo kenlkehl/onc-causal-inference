@@ -2,7 +2,7 @@
   "schema_version": "oci_prior_update_policy_v1",
   "status": "provisional",
   "description": "How the prior designer turns a round's aggregate feedback into a bounded change of the next training library. Provisional development defaults (docs/pfn_prior_rounds_plan.md, sections 4.2 and 5); changes are agreed between rounds by the framework maintainer and the user. Designer-only: never copied into program.json, the challenger's clean room, or the reserve author's.",
-  "profile_command": "PYTHONPATH=$PWD ~/thisenv/bin/python -m oci.rounds library profile --round N --against N-1 --library unchanged=PATH --library A=PATH --library B=PATH --library intermediate=PATH --library role_only=PATH --jobs 8",
+  "profile_command": "PYTHONPATH=$PWD ~/thisenv/bin/python -m oci.rounds library profile --round N --against N-1 --library unchanged=PATH --library step_2pp=PATH --library step_5pp=PATH --jobs 8",
   "signals": {
     "update_rule_uses": "unsealed_test_aggregates",
     "validation": "reported separately and labelled; never an input to the update rule (it can reflect interim baseline settings or reuse the cohorts that selected the raw-X settings)",
@@ -47,18 +47,18 @@
     ],
     "small_group_rule": "fewer than min_independent_programs, a missing interval, or a program-level interval spanning zero: probe on fresh development simulations before giving the hypothesis weight; repeated draws and context sizes do not add independent programs",
     "already_common_rule": "if the event is already common in training draws, investigate estimation or calibration before adding mass",
-    "no_weakness_rule": "with no supported weakness, address measured coverage gaps only",
+    "no_weakness_rule": "with no supported weakness, address measured coverage gaps only: each target the last frozen library misses moves toward its band by the subsequent_rounds step candidates (unchanged, step_2pp, step_5pp)",
     "grammar_cannot_produce_rule": "if no setting of the current grammar produces the event, escalate to an opt-in grammar version (plan section 5)"
   },
   "steps_pp": [
     2,
     5
   ],
-  "steps_pp_applies_to": "feedback-driven weaknesses (candidates.subsequent_rounds), not the first comparison's coverage targets",
+  "steps_pp_applies_to": "every update from round 2 on (candidates.subsequent_rounds): feedback-driven weaknesses and, with no supported weakness, measured coverage gaps",
   "max_top_level_mass_moved": 0.05,
   "candidates": {
     "first_comparison": {
-      "applies_to": "the first update after round 1 (round 2's library)",
+      "applies_to": "used once, for round 1's restart (2026-12-11; chosen: intermediate, library 05f1c066) and never rerun: A and B are absolute settings, and against a deeper previous library a rerun would raise depth whatever the feedback says (no_depth_ratchet)",
       "set": [
         "unchanged",
         "A",
@@ -70,13 +70,13 @@
       "bounds": "grammar parameters are not limited by steps_pp here: candidates are judged by the target bands, guardrails, and functional counterparts (B moves several targets by much more than 5 percentage points); max_top_level_mass_moved still applies"
     },
     "subsequent_rounds": {
-      "applies_to": "every later update, and any feedback-driven weakness",
+      "applies_to": "every update from round 2 on: feedback-driven weaknesses and coverage gaps",
       "set": [
         "unchanged",
         "step_2pp",
         "step_5pp"
       ],
-      "definitions": "for each selected weakness event, raise its frequency in fresh grammar draws by each of steps_pp relative to the last frozen prior; profile the joint change, since tags overlap"
+      "definitions": "for each selected weakness event, raise its frequency in fresh grammar draws by each of steps_pp relative to the last frozen prior; with no supported weakness, move each target the last frozen library misses toward its band by each of steps_pp instead; profile the joint change, since tags and targets overlap"
     }
   },
   "selection": {
@@ -150,6 +150,11 @@
       "max_decrease": 0.05,
       "note": "Stream B binding success"
     },
+    "stream_c.bound_rate": {
+      "max_decrease": 0.05,
+      "requires_layer": "stream_c",
+      "note": "Stream C binding success on the rich-records cache; applies only when the round's multimodal preset trains on Stream C (rich_prob > 0)"
+    },
     "cost.mean_nodes": {
       "max_ratio": 2.0,
       "note": "compute cost of evaluation"
@@ -212,13 +217,17 @@
     "dispositions": [
       "replayed_named",
       "tabular_analogue",
+      "stream_c_record_program",
       "deferred_stream_c",
       "excluded_with_reason"
     ]
   },
   "record_specs": {
-    "disposition": "deferred_stream_c",
-    "rule": "burned record programs train only through the planned Stream C route (rich-records corpora); the training library refuses a record-kind named program; never relabel a record spec as tabular, drop it silently, or bind it to evaluation patients; a tabular analogue needs its own hash and provenance and is listed as such"
+    "disposition": "stream_c_record_program",
+    "rule": "burned record programs train only through Stage-3 Stream C: the library's stream_c.record_programs, drawn on the rich-records cache's documented columns; the training library refuses a record-kind named program; a record program that reads a column the cache does not document is listed as deferred_stream_c with that column named; never relabel a record spec as tabular, drop it silently, or bind it to evaluation patients; a tabular analogue needs its own hash and provenance and is listed as such",
+    "record_program_prob_max": 0.1,
+    "status": "provisional",
+    "mass_rule": "stream_c.record_program_prob, the share of Stream C episodes that draw a record program, is at most record_program_prob_max; weights are normalized within families (by feedback tag); pair each replayed family with fresh parameter, sign, or column variants written as new record programs with their own hashes; report the exact record-program mass (record_program_prob times Stage 3's Stream C probability) separately"
   },
   "tag_events": {
     "crossover": "grammar.substantial_crossover",

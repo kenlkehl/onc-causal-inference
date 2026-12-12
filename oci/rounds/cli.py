@@ -4,7 +4,7 @@ Commands (protocol: ``docs/design_notes/prior_rounds_protocol.md``)::
 
     status
     library check --round N            library freeze --round N
-    library profile --round N [--library [LABEL=]PATH ...] [--against M] [--jobs J]
+    library profile --round N [--library [LABEL=]PATH ...] [--against M] [--rich-cache-dir DIR] [--jobs J]
     library reset --round N --confirm-reset
     heldout submit --round N --kind tabular|record --tag TAG FILE [--plugins DIR]
     heldout remaining --round N        heldout close --round N [--allow-short]
@@ -200,6 +200,9 @@ _PROFILE_OVERRIDES = (
     ("realized_seed", "realized_seed"), ("realized_draws", "realized_draws"),
     ("stream_b_episodes", "stream_b_episodes"),
     ("stream_b_max_patients", "stream_b_max_patients"),
+    ("stream_c_episodes", "stream_c_episodes"),
+    ("stream_c_effective_episodes", "stream_c_effective_episodes"),
+    ("stream_c_max_patients", "stream_c_max_patients"),
 )
 
 
@@ -246,8 +249,10 @@ def _profile_inputs(env: RoundsEnv, round_number: int, libraries: Sequence[str])
 
 
 def _reusable_profile(saved: Path, library: Path, settings: dict[str, Any], preset: dict[str, Any],
-                      mm_preset: dict[str, Any], skip: Sequence[str]) -> dict[str, Any] | None:
-    """A saved profile computed for these bytes, settings, presets, and code, or None."""
+                      mm_preset: dict[str, Any], skip: Sequence[str],
+                      rich_cache: tuple[str | None, str] | None = None) -> dict[str, Any] | None:
+    """A saved profile computed for these bytes, settings, presets, rich cache (``(directory,
+    source)`` of its Stream C layer), and code, or None."""
 
     from oci.rounds import profile as prof
 
@@ -263,6 +268,10 @@ def _reusable_profile(saved: Path, library: Path, settings: dict[str, Any], pres
     for key, want in (("preset", preset), ("multimodal_preset", mm_preset)):
         have = data.get(key) or {}
         if (have.get("name"), have.get("sha256")) != (want["name"], want["sha256"]):
+            return None
+    if rich_cache is not None and "stream_c" not in skip:
+        cache = (data.get("stream_c") or {}).get("cache") or {}
+        if (cache.get("dir"), cache.get("source")) != rich_cache:
             return None
     try:
         return None if prof.profile_status(data, library) else data
@@ -291,6 +300,8 @@ def library_profile(env: RoundsEnv, args: argparse.Namespace) -> dict[str, Any]:
         mm_preset = prof.multimodal_preset(round_number)
     except prof.ProfileError as exc:
         raise RoundsError(str(exc)) from None
+    cache_dir, cache_source = prof.stream_c_cache_dir(mm_preset, args.rich_cache_dir)
+    rich_cache = (None if cache_dir is None else str(cache_dir), cache_source)
     skip = sorted(set(args.skip or ()))
     out_dir = Path(args.out) if args.out else profile_dir(env, round_number)
     settings_json = prof._jsonable(asdict(settings))
@@ -309,7 +320,8 @@ def library_profile(env: RoundsEnv, args: argparse.Namespace) -> dict[str, Any]:
     computed: dict[Path, dict[str, Any]] = {}
     for label, path in targets:
         saved = out_dir / f"{label}.json"
-        data = None if args.fresh else _reusable_profile(saved, path, settings_json, preset, mm_preset, skip)
+        data = None if args.fresh else _reusable_profile(saved, path, settings_json, preset, mm_preset, skip,
+                                                         rich_cache)
         reused = data is not None
         if data is None and path in computed:
             # The same file under another label (``unchanged=`` the --against library): one computation.
@@ -318,7 +330,8 @@ def library_profile(env: RoundsEnv, args: argparse.Namespace) -> dict[str, Any]:
             try:
                 data = prof.profile_library(path, round_number=round_number, label=label, settings=settings,
                                             p_buckets=program["p_buckets"], preset=preset, mm_preset=mm_preset,
-                                            policy=policy, policy_sha256=policy_sha, skip=skip, jobs=args.jobs)
+                                            policy=policy, policy_sha256=policy_sha, skip=skip, jobs=args.jobs,
+                                            rich_cache_dir=args.rich_cache_dir)
             except prof.ProfileError as exc:
                 raise RoundsError(str(exc)) from None
         else:
@@ -632,18 +645,27 @@ def build_parser() -> argparse.ArgumentParser:
                              ("--realized-seed", int, "first realized-behavior seed (default 817165200, step 2)"),
                              ("--realized-draws", int, "whole-library draws per context size (default 500)"),
                              ("--stream-b-episodes", int, "Stream B episodes (default 100)"),
-                             ("--stream-b-max-patients", int, "cap on Stream B patients per episode (0: preset)")):
+                             ("--stream-b-max-patients", int, "cap on Stream B patients per episode (0: preset)"),
+                             ("--stream-c-episodes", int, "Stream C episodes (default 100)"),
+                             ("--stream-c-effective-episodes", int,
+                              "first Stream C episodes whose bound draws get permutation sensitivity (default 50)"),
+                             ("--stream-c-max-patients", int,
+                              "cap on Stream C context patients per episode (0: the preset's rich_max_context)")):
         prof.add_argument(flag, type=kind, default=None, help=text)
+    prof.add_argument("--rich-cache-dir", default=None,
+                      help="rich-records cache for the Stream C layer (default: the round's multimodal preset's "
+                           "rich_cache_dir; a profile on another cache is not a freeze audit)")
     prof.add_argument("--seed-set", default="exploration",
                       help="the policy's seed set: exploration (default) or confirmation:K")
     prof.add_argument("--context-sizes", default=None,
                       help="comma-separated training context sizes (default: preset minimum, geometric middle, maximum)")
-    prof.add_argument("--skip", action="append", choices=("effective", "mixture", "realized", "stream_b"),
+    prof.add_argument("--skip", action="append", choices=("effective", "mixture", "realized", "stream_b", "stream_c"),
                       help="skip a layer (repeatable)")
     prof.add_argument("--out", default=None, help="output directory (default artifacts/prior_rounds/"
                                                   "library_profiles/round_NN)")
     prof.add_argument("--fresh", action="store_true", help="recompute saved profiles that are still current")
-    prof.add_argument("--jobs", type=int, default=1, help="worker processes for the mixture and Stream B layers")
+    prof.add_argument("--jobs", type=int, default=1, help="worker processes for the mixture, Stream B, and Stream C "
+                                                          "layers")
 
     for name in ("heldout", "reserve"):
         group = sub.add_parser(name, help=f"{'round' if name == 'heldout' else 'reserve'} held-out specs")

@@ -28,7 +28,11 @@ allow only managed hooks) or from instructions alone:
   task outputs, and Claude Code's history. The paths the designer may not edit
   (:data:`DESIGNER_NO_EDIT`) are read-only in the clone, refused to the file tools, and, where
   they exist in the clone, denied to the shell's writes by exact path (``denyWrite``), so a
-  ``chmod`` cannot reopen them. (bubblewrap creates mount points in the working directory,
+  ``chmod`` cannot reopen them. The main checkout's Stage-3 Stream C caches
+  (``artifacts/rich_records_cache_*`` with a ``manifest.json``; training records, never latent
+  truth) are linked into the clone's ``artifacts/`` (:func:`link_rich_caches`) so ``library
+  profile`` can measure Stream C; the links are denied to writes and to the file tools.
+  (bubblewrap creates mount points in the working directory,
   which fails intermittently on network mounts such as sshfs; the clone avoids that.) After
   the session the launcher writes the designer's changes as a patch, which ``barrier apply``
   applies to the main checkout's working tree for the user to review.
@@ -77,6 +81,9 @@ STATE_DIR = ".barrier"
 SELFTEST_FILE = "selftest.json"
 SELFTEST_SCHEMA = "oci_barrier_selftest_v1"
 SELFTEST_MAX_AGE_HOURS = 24
+#: Stage-3 Stream C cache directories under the main checkout's ``artifacts/`` that the designer's
+#: clone links to (:func:`link_rich_caches`).
+RICH_CACHE_PREFIX = "rich_records_cache_"
 SELFTEST_DIR = "_barrier_selftest"  # under artifacts/prior_rounds/ (git-ignored)
 RUN_MODEL = "opus"
 SELFTEST_MODEL = "haiku"
@@ -468,12 +475,13 @@ def designer_settings(env: RoundsEnv, workspace: Path, checkout: Path, *, home: 
                       tmp_root: Path | None = None) -> dict[str, Any]:
     denied = designer_denied_paths(env, workspace, checkout, home=home, tmp_root=tmp_root)
     root = Path(os.path.realpath(checkout))
-    edit_deny = [f"Edit(/{root}/{rel})" for rel in DESIGNER_NO_EDIT] + [f"Edit(/{root}/{rel}/**)"
-                                                                        for rel in DESIGNER_NO_EDIT]
+    no_edit = [*DESIGNER_NO_EDIT, *(f"artifacts/{name}" for name in linked_rich_caches(root))]
+    edit_deny = [f"Edit(/{root}/{rel})" for rel in no_edit] + [f"Edit(/{root}/{rel}/**)" for rel in no_edit]
+    deny_write = [*protected_paths(root), *(root / "artifacts" / name for name in linked_rich_caches(root))]
     return {
         "sandbox": {"enabled": True, "autoAllowBashIfSandboxed": True, "allowUnsandboxedCommands": False,
                     "filesystem": {"denyRead": [str(p) for p in denied],
-                                   "denyWrite": [str(p) for p in protected_paths(root)]}},
+                                   "denyWrite": [str(p) for p in deny_write]}},
         "permissions": {"allow": [f"Edit(/{root}/**)"], "deny": edit_deny},
     }
 
@@ -500,10 +508,46 @@ def _git(args: Sequence[str], cwd: Path, **kwargs: Any) -> subprocess.CompletedP
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=False, **kwargs)
 
 
+def linked_rich_caches(checkout: Path) -> list[str]:
+    """Names of the Stream C cache links in a designer clone's ``artifacts/``."""
+
+    artifacts = Path(checkout) / "artifacts"
+    if not artifacts.is_dir():
+        return []
+    return sorted(p.name for p in artifacts.iterdir() if p.name.startswith(RICH_CACHE_PREFIX) and p.is_symlink())
+
+
+def link_rich_caches(env: RoundsEnv, checkout: Path) -> list[str]:
+    """Link each of the main checkout's Stage-3 Stream C caches (``artifacts/rich_records_cache_*``
+    directories with a ``manifest.json``, not themselves links) into the clone's ``artifacts/``, so
+    ``library profile`` finds the cache the round's multimodal preset names (relative to the
+    clone). A cache holds training records only (``rich_cache prepare`` never opens a corpus's
+    ``oracle/`` directory). Stale links are removed; returns the linked names."""
+
+    target_root = Path(checkout) / "artifacts"
+    for name in linked_rich_caches(checkout):
+        (target_root / name).unlink()
+    source_root = env.repo_root / "artifacts"
+    if not source_root.is_dir():
+        return []
+    linked = []
+    for src in sorted(source_root.glob(f"{RICH_CACHE_PREFIX}*")):
+        if src.is_symlink() or not src.is_dir() or not (src / "manifest.json").is_file():
+            continue
+        dst = target_root / src.name
+        if os.path.lexists(dst):
+            raise RoundsError(f"{dst} exists in the designer clone and is not a cache link")
+        target_root.mkdir(parents=True, exist_ok=True)
+        dst.symlink_to(Path(os.path.realpath(src)), target_is_directory=True)
+        linked.append(src.name)
+    return linked
+
+
 def build_designer_checkout(env: RoundsEnv, checkout: Path) -> str:
     """A shallow clone of the committed ``HEAD`` (kept if it exists, so a session can be started
-    again), with the designer's aggregate feedback (``*_designer.md``) copied in and the protected
-    paths read-only; returns its ``HEAD`` commit."""
+    again), with the designer's aggregate feedback (``*_designer.md``) copied in, the Stream C caches
+    linked (:func:`link_rich_caches`), and the protected paths read-only; returns its ``HEAD``
+    commit."""
 
     workspace = workspace_root(env)
     if not _inside(checkout.parent, workspace):
@@ -525,6 +569,7 @@ def build_designer_checkout(env: RoundsEnv, checkout: Path) -> str:
         for src in sorted(env.feedback_dir.glob(f"*{DESIGNER_FEEDBACK_SUFFIX}")):
             if src.is_file() and not src.is_symlink():
                 shutil.copyfile(src, feedback / src.name)
+    link_rich_caches(env, checkout)
     _make_read_only(protected_paths(checkout))
     return _git(["rev-parse", "HEAD"], checkout).stdout.strip()
 
@@ -1077,7 +1122,7 @@ def clean_role(env: RoundsEnv, role: str, round_number: int | None) -> None:
 __all__ = [
     "CHALLENGER", "DESIGNER", "RESERVE_AUTHOR", "ROLES", "Denied", "Probe", "Session", "ToolCall",
     "apply_designer", "build_designer_checkout", "build_room", "claude_command", "clean_role", "designer_patch",
-    "designer_settings", "evaluate_probes", "exec_main",
+    "designer_settings", "evaluate_probes", "exec_main", "link_rich_caches", "linked_rich_caches",
     "parse_stream", "plan_exec", "require_selftest", "role_inputs", "room_settings", "run_role", "selftest",
     "workspace_root",
 ]

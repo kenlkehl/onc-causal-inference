@@ -268,6 +268,8 @@ python -m oci.rounds library profile --round N --jobs 8
 python -m oci.rounds library profile --round N --against N-1 --library A=PATH --library B=PATH --jobs 8
 # The same comparison on one of the update policy's confirmation seed sets
 python -m oci.rounds library profile --round N --against N-1 --library A=PATH --seed-set confirmation:1
+# Stream C on another rich cache than the multimodal preset's (not a freeze audit)
+python -m oci.rounds library profile --round N --rich-cache-dir DIR --jobs 8
 ```
 
 Each library is loaded as training loads it (its declared plugins only) and measured in layers:
@@ -310,6 +312,26 @@ Each library is loaded as training loads it (its declared plugins only) and meas
   uses times the bound rate: the round's `MultimodalTabularPFN_programs_roundNN` preset's, or, for
   a round without one, the library's `stream_b.library_prob` (0.5 when absent), as
   `scripts/train_programs_round.sh` passes it.
+- **Stream C**: library mechanisms on rich-records patients as Stage-3 training draws them
+  (`RichRecordsEpisodeStore.episode_mechanism`, the patients and mechanism that `sample_episode`
+  draws for the same seed): 100 episodes by default on the training split of the multimodal
+  preset's `rich_cache_dir` (resolved under the repository root, as training resolves it;
+  `--rich-cache-dir` measures another cache), with context sizes log-uniform over the preset's
+  `rich_min_context` to `rich_max_context` (capped by `--stream-c-max-patients`) plus
+  `rich_query_size`, patients from one cohort, one cancer, or the whole split at the preset's
+  `rich_within_cohort_prob`, and the library's sampler and `stream_c` record programs at its
+  `record_program_prob`. It reports bound and skipped episodes, binding attempts and failures by
+  kind, the share of episodes on the record-program path beside `record_program_prob`, bound
+  programs by kind (record or bound tabular) and source (record, grammar, or named), scope,
+  columns read, distinct programs and collisions, and realized behavior; the training share is the
+  preset's `rich_prob` times the bound share (skipped episodes train nothing). Effective inputs
+  (as above, the inputs being the bound program's `requires` columns, heavy-tailed ones on the
+  `log1p` scale) are measured on the bound episodes among the first 50
+  (`--stream-c-effective-episodes`), overall and by kind, each replay checked against the
+  episode's own propensity and risks. The layer records the cache manifest's SHA-256. Without a
+  cache, or when record programs read columns the cache does not document (which training
+  refuses), the layer is recorded as missing with its reason and the other layers are still
+  measured.
 
 Sampling uses generators of its own and wraps the library sampler without changing what it
 draws, so no training stream changes. Shares carry Wilson 95% intervals and differences Newcombe
@@ -321,15 +343,16 @@ and `comparison.md` for `--against`) hold expression structures and named-progra
 are prior-designer material. A saved profile records the library and plugin hashes, the presets,
 the git commit, and a hash of the profiler and sampler sources; it is reused while all of them and
 the settings match (`--fresh` recomputes), and `library check` reports it as `current`, `stale`
-(with the reasons: library, plugin, code, the round's tabular or multimodal preset, or the update
-policy's SHA-256), or `missing`, and whether it is a complete freeze audit. Comparisons refuse
-profiles with different settings (counts, seeds, or definitions), skipped layers, presets, or
-profiler code. With `--against`, every `--library` file is a candidate, round N−1's own file
-included (as `unchanged=PATH`; its profile is computed once), and `baseline_round_MM` is the
-baseline's reserved label. From round 2, `library freeze --round N` refuses a library unless its
-profile (`round_NN.json`) is current and complete (every layer, the round's own
-`SparseTabularCausalPFN_programs_roundNN` preset, the default counts and definitions at one of
-the policy's seed sets, and the current `update_policy.json`), and a saved comparison
+(with the reasons: library, plugin, code, the round's tabular or multimodal preset, the rich
+cache's manifest, or the update policy's SHA-256), or `missing`, and whether it is a complete
+freeze audit. Comparisons refuse profiles with different settings (counts, seeds, or
+definitions), skipped layers, presets, rich caches, or profiler code. With `--against`, every
+`--library` file is a candidate, round N−1's own file included (as `unchanged=PATH`; its profile
+is computed once), and `baseline_round_MM` is the baseline's reserved label. From round 2, `library freeze --round N` refuses a library unless its
+profile (`round_NN.json`) is current and complete (every layer, Stream C measured on the
+multimodal preset's own rich cache whenever that preset trains on Stream C (`rich_prob > 0`), the
+round's own `SparseTabularCausalPFN_programs_roundNN` preset, the default counts and definitions
+at one of the policy's seed sets, and the current `update_policy.json`), and a saved comparison
 (`comparison.json`) sets it against round N−1's frozen library under the same policy, settings,
 presets, and code without rejecting it: add the round's tabular preset, then run
 `library profile --round N --against N-1` on the committed library.
@@ -338,21 +361,33 @@ The update policy (`benchmarks/prior_rounds/update_policy.json`, schema
 `oci_prior_update_policy_v1`, provisional) is the prior designer's rule for turning feedback into a
 bounded change: unsealed test aggregates only (validation labelled and excluded, the reserve
 never), at most two weaknesses, at most five points of top-level mass moved per round, fixed
-candidate sets (in the first update after round 1: unchanged, the plan's settings A and B, an
-intermediate setting, and a role-only ablation, judged by the target bands; in later updates, steps
-of 2 or 5 percentage points in each selected weakness's event), target bands with tolerances, guardrails, event definitions, exploration and
-confirmation seeds, a replay budget, and a map from feedback tags to profiled events. The profiler
-reads its event definitions, tolerances, and seeds, scores each candidate's distance outside the
-target bands, its functional counterparts, and its guardrails against the baseline, and orders the
-candidates by the rule in `comparison.md`. A target that moves toward its band needs its
-counterpart to move by the target's direction of change times the counterpart's `direction`
-(`same` or `opposite`), strictly unless the target gives a `functional_slack`; a candidate
-missing a target, guardrail, or needed counterpart (a skipped layer) is incomplete and rejected.
-The policy and profiles never enter `program.json` or a clean room. A library
-refuses a record-kind named program; record programs enter a library only through its `stream_c`
-section, which Stage-3 Stream C (rich-records corpora) reads ([tabular PFN](tabular_pfn.md),
-[longitudinal model](longitudinal_model.md)). The designer's instructions and the update policy
-still list burned record programs as deferred to Stream C.
+candidate sets, target bands with tolerances, guardrails, event definitions, exploration and
+confirmation seeds, a replay budget, and a map from feedback tags to profiled events. The first
+comparison (unchanged, the plan's settings A and B, an intermediate setting, and a role-only
+ablation, judged by the target bands) chose round 1's restarted library and is not rerun. Every
+update from round 2 compares unchanged with steps of 2 and 5 percentage points, in each selected
+weakness's event or, with no supported weakness, in each target the last frozen library misses. The
+profiler reads the policy's event definitions, tolerances, and seeds, scores each candidate's
+distance outside the target bands, its functional counterparts, and its guardrails against the
+baseline, and orders the candidates by the rule in `comparison.md`. A target that moves toward its
+band needs its counterpart to move by the target's direction of change times the counterpart's
+`direction` (`same` or `opposite`), strictly unless the target gives a `functional_slack`; a
+candidate missing a target, guardrail, or needed counterpart (a skipped layer, or a Stream C layer
+without its rich cache, which leaves the `stream_c.bound_rate` guardrail without a value) is
+incomplete and rejected. The guardrails include each binding rate: Stream B's and Stream C's may
+fall by at most five points. The Stream C guardrail (`requires_layer: stream_c`) applies only when
+the round's multimodal preset trains on Stream C (`rich_prob > 0`); otherwise the comparison
+records it as not applicable.
+
+The policy and profiles never enter `program.json` or a clean room. A library refuses a record-kind
+named program; record programs enter a library only through its `stream_c` section, which Stage-3
+Stream C (rich-records corpora) reads ([tabular PFN](tabular_pfn.md), [longitudinal
+model](longitudinal_model.md)). Burned record programs go there with the disposition
+`stream_c_record_program`, with `stream_c.record_program_prob` at most 0.10
+(`record_specs.record_program_prob_max`, provisional) and weights normalized within tag families;
+one that reads a column the cache does not document stays `deferred_stream_c`. The prior designer's
+clone links the main checkout's Stream C caches (`artifacts/rich_records_cache_*` with a
+`manifest.json`), denied to its writes and file tools, so its profiles measure Stream C.
 
 ## Who sees what
 
@@ -394,7 +429,10 @@ operating system rather than by hooks or instructions:
   task outputs, or Claude Code's transcripts and history; its file tools reach only the clone
   and may not edit `.claude/`, `oci/rounds/`, the agent instructions, `program.json`,
   `update_policy.json`, or the ledgers, which are also read-only in the clone and denied to the
-  shell's writes by exact path (sandbox `denyWrite`). After the session the
+  shell's writes by exact path (sandbox `denyWrite`). The main checkout's Stage-3 Stream C
+  caches (`artifacts/rich_records_cache_*` with a `manifest.json`) are linked into the clone's
+  `artifacts/` so `library profile` can measure Stream C; the links are denied to its writes and
+  file tools and never enter the patch. After the session the
   launcher writes the clone's changes as a patch (`.barrier/designer_round_NN.patch`), and
   `barrier apply --round N` applies it to the main checkout's working tree for the commit gate.
 - `barrier selftest` runs one cheap Haiku session per role against sentinel files: reads,

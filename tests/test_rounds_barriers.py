@@ -256,6 +256,47 @@ def test_designer_clone_holds_only_designer_feedback_and_protects_its_no_edit_pa
     assert not checkout.exists()
 
 
+def test_designer_clone_links_stream_c_caches_read_only(fake, tmp_path):
+    env, workspace = fake
+    repo = env.repo_root
+    _write(repo / ".gitignore", "artifacts/\n")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    cache = repo / "artifacts" / "rich_records_cache_chunks64_test"
+    _write(cache / "manifest.json", "{}\n")
+    _write(cache / "train" / "documented.fp64.npy", "d\n")
+    _write(repo / "artifacts" / "rich_records_cache_unfinished" / "retention_failed.json", "{}\n")  # no manifest
+    _write(repo / "artifacts" / "other_cache" / "manifest.json", "{}\n")
+    checkout = barriers.designer_dir(workspace, 2)
+    barriers.build_designer_checkout(env, checkout)
+    link = checkout / "artifacts" / cache.name
+    assert link.is_symlink() and Path(os.path.realpath(link)) == Path(os.path.realpath(cache))
+    assert barriers.linked_rich_caches(checkout) == [cache.name]
+    assert (link / "train" / "documented.fp64.npy").read_text() == "d\n"
+    assert not (checkout / "artifacts" / "rich_records_cache_unfinished").exists()
+    assert not (checkout / "artifacts" / "other_cache").exists()
+    settings = barriers.designer_settings(env, workspace, checkout, home=tmp_path / "home", tmp_root=tmp_path / "t")
+    root = Path(os.path.realpath(checkout))
+    assert str(root / "artifacts" / cache.name) in settings["sandbox"]["filesystem"]["denyWrite"]
+    assert f"Edit(/{root}/artifacts/{cache.name}/**)" in settings["permissions"]["deny"]
+    # The links never enter the designer's patch.
+    assert barriers._excluded_from_patch(f"artifacts/{cache.name}")
+    # Preparing a kept clone again drops links whose cache is gone and keeps the others.
+    gone = repo / "artifacts" / "rich_records_cache_old"
+    _write(gone / "manifest.json", "{}\n")
+    barriers.build_designer_checkout(env, checkout)
+    assert barriers.linked_rich_caches(checkout) == [cache.name, gone.name]
+    barriers.remove_tree(gone, repo)
+    barriers.build_designer_checkout(env, checkout)
+    assert barriers.linked_rich_caches(checkout) == [cache.name]
+    mode = stat.S_IMODE(cache.stat().st_mode)
+    barriers.remove_tree(checkout, workspace)
+    # Removing the clone neither follows nor changes the linked cache.
+    assert not checkout.exists() and (cache / "manifest.json").is_file()
+    assert stat.S_IMODE(cache.stat().st_mode) == mode
+
+
 def test_designer_patch_round_trip_leaves_out_protected_paths(fake):
     env, workspace = fake
     repo = env.repo_root
@@ -539,17 +580,30 @@ def test_designer_instructions_follow_the_update_policy():
     assert "unsealed test aggregates" in text and "Reserve results never inform a library" in text
     assert ("unchanged, A, B (the settings of `docs/pfn_prior_rounds_plan.md`, section 2), an intermediate "
             "setting between the previous library and B, and a role-only ablation") in text
-    assert "not limited to 2 or 5 percentage points" in text  # the steps apply to later, feedback-driven updates
+    assert "not limited to 2 or 5 percentage points" in text  # the first comparison's candidates
+    # The first comparison ran once, for round 1's restart; from round 2 every update uses the steps,
+    # and with no supported weakness the steps address the targets the last library misses.
+    assert "was used once, for round 1's restart; do not rerun it" in text
+    assert ("From round 2, for each selected weakness: unchanged and steps of 2 and 5 percentage points" in text
+            and "With no supported weakness, the same steps move each target the last frozen library misses "
+                "toward its band" in text)
+    assert "Its Stream C layer reads the Stage-3 rich-records cache" in text
     assert "previous value, target, achieved value, intervention" in text
     assert "Stream C" in text and "Never relabel one as a tabular program, drop it silently" in text
+    assert "the library's `stream_c` section" in text and "within the policy's `record_specs` mass" in text
     policy = json.loads((REPO / "benchmarks" / "prior_rounds" / "update_policy.json").read_text(encoding="utf-8"))
     assert policy["schema_version"] == "oci_prior_update_policy_v1"
     assert policy["signals"]["reserve"] == "never"
-    assert policy["record_specs"]["disposition"] == "deferred_stream_c"
+    specs = policy["record_specs"]
+    assert specs["disposition"] == "stream_c_record_program" and specs["record_program_prob_max"] == 0.1
+    assert "deferred_stream_c" in specs["rule"] and "deferred_stream_c" in policy["replay"]["dispositions"]
     first, later = policy["candidates"]["first_comparison"], policy["candidates"]["subsequent_rounds"]
     assert first["set"] == ["unchanged", "A", "B", "intermediate", "role_only_ablation"]
     assert "not limited by steps_pp" in first["bounds"] and "pfn_prior_rounds_plan.md" in first["definitions"]
+    assert "never rerun" in first["applies_to"] and policy["selection"]["no_depth_ratchet"] is True
     assert later["set"] == ["unchanged", "step_2pp", "step_5pp"] and policy["steps_pp"] == [2, 5]
+    assert "coverage gaps" in later["applies_to"] and "step_2pp" in policy["weaknesses"]["no_weakness_rule"]
+    assert "step_2pp=PATH" in policy["profile_command"] and "A=PATH" not in policy["profile_command"]
 
 
 def test_agent_instructions_exist_and_room_roles_never_describe_the_prior():

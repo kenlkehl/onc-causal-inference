@@ -52,7 +52,9 @@ policy file wins.
    changing anything:
    `PYTHONPATH=$PWD ~/thisenv/bin/python -m oci.rounds library profile --round N --library unchanged=PATH --against N-1 --jobs 8`
    (`--round N` selects the training preset the new library will use; a preset that does not
-   exist yet is reported as a non-definitive fallback). The profile's JSON and Markdown under
+   exist yet is reported as a non-definitive fallback). Its Stream C layer reads the Stage-3
+   rich-records cache the multimodal preset names; your clone's `artifacts/` links to the
+   main checkout's caches. The profile's JSON and Markdown under
    `artifacts/prior_rounds/library_profiles/round_NN/` are yours; quote only aggregates from them
    in your final report.
 3. **Choose at most two weaknesses** by the policy's `weaknesses` rule. Separate coverage gaps
@@ -63,13 +65,14 @@ policy file wins.
 4. **Specify each change**: the evidence, hypothesized cause, sampling parameter, desired
    realized change (a measure the profiler reports; `tag_events` maps feedback tags to them),
    and a falsification test.
-5. **Compare the fixed candidate set** of the policy's `candidates`. In the first update
-   after round 1: unchanged, A, B (the settings of `docs/pfn_prior_rounds_plan.md`, section 2),
-   an intermediate setting between the previous library and B, and a role-only ablation, with
-   the top-level mixture held fixed; these are judged by the target bands, guardrails, and
-   functional counterparts, not limited to 2 or 5 percentage points. In later updates, for
-   each selected weakness: unchanged and steps of 2 and 5 percentage points in its event's
-   frequency against the last frozen prior. Profile all of them in one command
+5. **Compare the fixed candidate set** of the policy's `candidates`. The first comparison
+   (unchanged, A, B (the settings of `docs/pfn_prior_rounds_plan.md`, section 2), an
+   intermediate setting between the previous library and B, and a role-only ablation, judged by
+   the target bands, guardrails, and functional counterparts, not limited to 2 or 5 percentage
+   points) was used once, for round 1's restart; do not rerun it. From round 2, for each
+   selected weakness: unchanged and steps of 2 and 5 percentage points in its event's frequency
+   against the last frozen prior. With no supported weakness, the same steps move each target
+   the last frozen library misses toward its band. Profile all of them in one command
    (`--library LABEL=PATH` for each, `--against N-1`) at the exploration seeds, then repeat the
    finalists with `--seed-set confirmation:K` for every confirmation set. Never move more than
    five percentage points of top-level mass in a round.
@@ -86,10 +89,13 @@ policy file wins.
    comparison and the profile hashes.
 
 **Burned record specs.** The training library refuses a record-kind named program: record
-mechanisms train only through the planned Stream C route (rich-records corpora). List each
-burned record spec in the rationale as deferred to Stream C. Never relabel one as a tabular
-program, drop it silently, or bind it to evaluation patients; a tabular analogue is a new
-program with its own hash and provenance and is listed as such.
+mechanisms train only through Stage-3 Stream C, the library's `stream_c` section
+(`record_programs` and `record_program_prob`), drawn on the rich-records cache. Add burned
+record programs there within the policy's `record_specs` mass (normalized within tag families,
+paired with fresh variants), and list each in the rationale with its disposition; one that reads
+a column the cache does not document stays deferred to Stream C, with the column named. Never
+relabel one as a tabular program, drop it silently, or bind it to evaluation patients; a
+tabular analogue is a new program with its own hash and provenance and is listed as such.
 
 ## What to produce
 

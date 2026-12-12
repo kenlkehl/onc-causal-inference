@@ -616,6 +616,24 @@ draws. The single run's deviation log records this.
   schema (encounter rules and `pro_recency_days`), and their contents are sealed, so they could
   not be rechecked. Nothing of the pool had been generated or scored. A fresh challenger session
   wrote the pool under the revised rules; the reserve pool was still empty.
+- Update policy after round 1's restart (2026-12-12, the user's decision): the policy's first
+  comparison (unchanged, A, B, an intermediate setting, and a role-only ablation), written for
+  round 2's library, chose round 1's restarted library and is not rerun. A and B are absolute
+  settings: against the intermediate library, B's cost ratio would fall from 2.27 to about 1.5,
+  so a rerun would raise depth whatever the feedback says. From round 2 every update compares
+  unchanged with steps of 2 and 5 percentage points, in each supported weakness's event or, with
+  no supported weakness, in each target the last frozen library misses (after round 1: four or
+  more inputs, multivariable effect equations, and zero effect among intended crossovers).
+  Burned record programs enter a library through its `stream_c` section (disposition
+  `stream_c_record_program`; one that reads a column the rich-records cache does not document
+  stays `deferred_stream_c`), with `stream_c.record_program_prob` at most 0.10 (provisional) and
+  weights normalized within tag families. The profiler gains a Stream C layer (binding success,
+  record-program share, and functional inputs of the bound programs on the cache's documented
+  columns), and the policy a guardrail on Stream C binding success (at most 5 points below the
+  previous library), which enters the round-2 freeze gate when the round's multimodal preset
+  draws Stream C. The prior designer's clone links the main checkout's Stream C caches, denied
+  to its writes and file tools. Round 1's frozen library, its training, and its pools are
+  unaffected.
 
 ## Ledger events
 

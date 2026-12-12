@@ -608,6 +608,50 @@ def test_record_programs_reading_undocumented_columns_never_bind(cache, tmp_path
     assert ep is None
 
 
+def test_episode_mechanism_draws_the_patients_and_mechanism_of_sample_episode(cache, tmp_path):
+    """The library profiler's Stream C layer reads ``episode_mechanism``; it must be the episode
+    training samples, whatever the note thinning and observation mode do afterwards."""
+
+    entry = {"name": "rec1", "weight": 1.0, "program": _record_program()}
+    unreadable = {"name": "rec2", "weight": 1.0, "program": _record_program(effect="hnscc_p16")}
+    lib = load_library(_library(tmp_path / "lib.json", {"record_program_prob": 0.5,
+                                                        "record_programs": [entry, unreadable]}), use_cache=False)
+    store = rc.RichRecordsEpisodeStore(cache, "train")
+    kw = _stream_c_kwargs(lib)
+    library_kw = {k: kw[k] for k in ("tabular_sampler", "record_programs", "record_program_prob")}
+    seen = set()
+    for seed in range(0, 48, 2):
+        n_ctx = 2 + seed % 4
+        for presence in (0.0, 0.9):
+            ep = store.sample_episode(seed, n_ctx, 1, "cpu", **kw, note_presence_prob=presence,
+                                      within_cohort_prob=0.5, include_note_stream=False)
+            trace = {}
+            mech = store.episode_mechanism(seed, n_ctx, 1, **library_kw, within_cohort_prob=0.5, trace=trace)
+            dgp = mech["dgp"]
+            assert (ep is None) == (dgp is None)
+            if ep is None:
+                assert trace["reason"] in {"attempts_exhausted", "no_columns"}
+                seen.add("skipped")
+                continue
+            assert np.array_equal(ep["sel"], mech["sel"]) and ep["meta"]["cohort_scope"] == mech["scope"]
+            assert np.array_equal(mech["col_idx"], store.episode_columns(ep["sel"]))
+            for key in ("program_kind", "program_label", "program_sha256", "bound_program_sha256", "program_tag",
+                        "program_columns", "library_attempts", "is_null_hte"):
+                assert ep["meta"][key] == dgp[key], key
+            n = ep["meta"]["n_ctx"]
+            assert torch.equal(ep["t_ctx"], torch.from_numpy(dgp["t"][:n]))
+            assert torch.equal(ep["y_ctx"], torch.from_numpy(dgp["y"][:n]))
+            assert torch.equal(ep["true_y0_q"], torch.from_numpy(dgp["p0"].astype(np.float32)[n:]))
+            assert torch.equal(ep["true_y1_q"], torch.from_numpy(dgp["p1"].astype(np.float32)[n:]))
+            assert torch.equal(ep["true_prop_q"], torch.from_numpy(dgp["true_prop"][n:].astype(np.float32)))
+            assert trace["attempts"] == dgp["library_attempts"]
+            assert trace["use_record"] == (dgp["program_kind"] == "record")
+            seen.add(dgp["program_kind"])
+            if trace["failures"].get("record_unreadable"):
+                seen.add("record_unreadable")
+    assert {"record", "tabular_bound", "record_unreadable"} <= seen
+
+
 # ---------------------------------------------------------------------------
 # Stream A: chunk stream, rich timeline, and the note-day shift
 

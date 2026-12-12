@@ -35,7 +35,9 @@ notes; and one of three observation modes: ``notes_only`` (the columns of the ev
 ``notes_only`` corpora), ``longitudinal`` (the structured summary and presence columns as
 well, as the ``longitudinal`` corpora give them), or ``documented`` (a revealed subset of
 documented columns, as extracted variables). The learned temporal columns come from the note
-stream alone, as in Stream A.
+stream alone, as in Stream A. :meth:`RichRecordsEpisodeStore.episode_mechanism` draws only an
+episode's patients and mechanism, with the same generators and calls as ``sample_episode`` (the
+library profiler's Stream C layer, ``oci.rounds.profile``, measures training draws with it).
 
 ``python -m oci.longitudinal.rich_cache prepare --corpus DIR --output-dir DIR`` builds a
 cache; ``report --cache-dir DIR`` prints its retention and size summary.
@@ -953,11 +955,69 @@ class RichRecordsEpisodeStore:
             xp[i, -CROSS_MODAL_PRESENCE_SIZE:] = np.asarray(cross_modal_presence_vector(row), dtype=np.float32)
         return xs, xp
 
+    # -- patients and their columns --
+
+    @staticmethod
+    def episode_rngs(seed: int) -> tuple[np.random.Generator, np.random.Generator]:
+        """An episode's two generators: patients, note thinning, and observation (``seed``),
+        and the library mechanism (``[seed, 4513]``)."""
+        return np.random.default_rng(seed), np.random.default_rng([int(seed), _LIBRARY_RNG_TAG])
+
+    def select_patients(self, rng: np.random.Generator, n_ctx: int, n_q: int,
+                        within_cohort_prob: float = 0.65) -> tuple[np.ndarray, str]:
+        """An episode's patients and their scope: ``min(n_ctx + n_q, patients)`` drawn without
+        replacement from one cohort (``cohort:ID``) or one cancer (``cancer:NAME``) with
+        probability ``within_cohort_prob`` (each half the time, among those large enough), else
+        from the whole split (``split``)."""
+        n_tot = min(int(n_ctx + n_q), self.num_patients)
+        scope = "split"
+        pool = None
+        if rng.random() < within_cohort_prob:
+            cohorts_ok = [c for c, idx in self.cohort_to_indices.items() if len(idx) >= n_tot]
+            cancers_ok = [k for k, idx in self.cancer_to_indices.items() if len(idx) >= n_tot]
+            if cohorts_ok and rng.random() < 0.5:
+                c = int(rng.choice(cohorts_ok))
+                pool, scope = self.cohort_to_indices[c], f"cohort:{self.cohorts[c]['cohort']}"
+            elif cancers_ok:
+                k = str(rng.choice(cancers_ok))
+                pool, scope = self.cancer_to_indices[k], f"cancer:{k}"
+        if pool is None:
+            sel = rng.choice(self.num_patients, size=n_tot, replace=False)
+        else:
+            sel = rng.choice(pool, size=n_tot, replace=False)
+        return sel, scope
+
+    def episode_columns(self, sel: np.ndarray) -> np.ndarray:
+        """Indices of the documented columns an episode's programs may read: the contract's
+        columns, plus the disease-feature slots when every patient is from one cohort."""
+        one_cohort = len(np.unique(self.cohort_index[sel])) == 1
+        return np.arange(len(self.documented_columns) if one_cohort else self.n_contract, dtype=np.int64)
+
+    def episode_mechanism(self, seed: int, n_ctx: int, n_q: int, *, tabular_sampler=None,
+                          record_programs: Sequence[Mapping[str, Any]] = (), record_program_prob: float = 0.0,
+                          within_cohort_prob: float = 0.65, trace: dict[str, Any] | None = None) -> dict[str, Any]:
+        """The patients, scope, readable columns, and library mechanism that
+        :meth:`sample_episode` draws for ``seed`` with these arguments (the same generators and
+        calls; note thinning and the observation mode use the patient generator only after the
+        patients are drawn and never enter the mechanism), without building any note channel.
+        ``dgp`` is None when no program binds. ``trace`` (a dict) receives what the binding
+        attempts did."""
+        rng, lib_rng = self.episode_rngs(seed)
+        sel, scope = self.select_patients(rng, n_ctx, n_q, within_cohort_prob)
+        col_idx = self.episode_columns(sel)
+        dgp = self._program_outcomes(sel, col_idx, lib_rng, tabular_sampler, record_programs, record_program_prob,
+                                     trace=trace)
+        return {"sel": sel, "scope": scope, "col_idx": col_idx, "dgp": dgp}
+
     # -- treatment and outcome from library programs --
 
     def _program_outcomes(self, sel: np.ndarray, col_idx: np.ndarray, lib_rng: np.random.Generator,
                           tabular_sampler, record_programs: Sequence[Mapping[str, Any]],
-                          record_program_prob: float) -> dict[str, Any] | None:
+                          record_program_prob: float, trace: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        """Treatment and outcome from a library program over the episode's documented columns
+        (None when nothing binds within the attempts). ``trace``, when given, receives the
+        path (``use_record``), the number of bindable columns, the attempts made, the failures
+        by kind, and why nothing bound (``reason``); it never changes a draw."""
         from causal_programs.binding import (
             BindingError,
             bind_to_records,
@@ -978,6 +1038,10 @@ class RichRecordsEpisodeStore:
             columns[name] = dict(self.column_specs[name])
         use_record = bool(record_programs) and lib_rng.random() < float(record_program_prob)
         weights = np.asarray([float(r.get("weight", 1.0)) for r in record_programs], dtype=np.float64)
+        failures: Counter = Counter()
+        if trace is not None:
+            trace.update(use_record=bool(use_record), bindable_columns=len(columns), attempts=0, reason=None,
+                         failures=failures)
         for attempt in range(1, _LIBRARY_BIND_ATTEMPTS + 1):
             try:
                 if use_record:
@@ -985,12 +1049,16 @@ class RichRecordsEpisodeStore:
                     bound = entry["program"]
                     reads = record_requires(bound)
                     if any(r not in table for r in reads):
+                        failures["record_unreadable"] += 1
                         continue
                     source_sha = None
                     kind = "record"
                     label = str(entry.get("name", ""))
                 else:
                     if tabular_sampler is None or not columns:
+                        if trace is not None:
+                            trace.update(attempts=attempt - 1,
+                                         reason="no_sampler" if tabular_sampler is None else "no_columns")
                         return None
                     program = tabular_sampler(lib_rng)
                     bound = bind_to_records(program, columns, lib_rng)
@@ -999,11 +1067,15 @@ class RichRecordsEpisodeStore:
                     kind = "tabular_bound"
                     label = ""
                 sim = simulate_on_records(bound, table, lib_rng, observed_columns=list(table))
-            except (BindingError, ProgramError):
+            except (BindingError, ProgramError) as exc:
+                failures["binding" if isinstance(exc, BindingError) else "program"] += 1
                 continue
             arrs = [np.asarray(sim[k], dtype=np.float64) for k in ("true_propensity", "true_y0", "true_y1")]
             if not all(np.isfinite(a).all() for a in arrs):
+                failures["nonfinite"] += 1
                 continue
+            if trace is not None:
+                trace["attempts"] = attempt
             return {
                 "true_prop": arrs[0], "p0": arrs[1], "p1": arrs[2],
                 "t": np.asarray(sim["t"], dtype=np.float32), "y": np.asarray(sim["y"], dtype=np.float32),
@@ -1013,7 +1085,10 @@ class RichRecordsEpisodeStore:
                 "bound_program_sha256": str(sim["meta"]["program_sha256"]),
                 "program_tag": str(sim["meta"].get("tag", "")),
                 "program_columns": list(reads), "library_attempts": attempt,
+                "bound_program": bound,
             }
+        if trace is not None:
+            trace.update(attempts=_LIBRARY_BIND_ATTEMPTS, reason="attempts_exhausted")
         return None
 
     def sample_episode(
@@ -1059,8 +1134,7 @@ class RichRecordsEpisodeStore:
         if not 0.0 <= notes_only_prob <= 1.0 or not 0.0 <= longitudinal_prob <= 1.0 - notes_only_prob + 1e-12:
             raise ValueError("notes_only_prob and longitudinal_prob must be probabilities summing to at most 1")
         dev = torch.device(device)
-        rng = np.random.default_rng(seed)
-        lib_rng = np.random.default_rng([int(seed), _LIBRARY_RNG_TAG])
+        rng, lib_rng = self.episode_rngs(seed)
 
         # 1. Patients: one cohort, one cancer, or the whole split
         if sel_override is not None:
@@ -1068,26 +1142,11 @@ class RichRecordsEpisodeStore:
             n_tot = len(sel)
             scope = "fixed"
         else:
-            n_tot = min(int(n_ctx + n_q), self.num_patients)
-            scope = "split"
-            pool = None
-            if rng.random() < within_cohort_prob:
-                cohorts_ok = [c for c, idx in self.cohort_to_indices.items() if len(idx) >= n_tot]
-                cancers_ok = [k for k, idx in self.cancer_to_indices.items() if len(idx) >= n_tot]
-                if cohorts_ok and rng.random() < 0.5:
-                    c = int(rng.choice(cohorts_ok))
-                    pool, scope = self.cohort_to_indices[c], f"cohort:{self.cohorts[c]['cohort']}"
-                elif cancers_ok:
-                    k = str(rng.choice(cancers_ok))
-                    pool, scope = self.cancer_to_indices[k], f"cancer:{k}"
-            if pool is None:
-                sel = rng.choice(self.num_patients, size=n_tot, replace=False)
-            else:
-                sel = rng.choice(pool, size=n_tot, replace=False)
+            sel, scope = self.select_patients(rng, n_ctx, n_q, within_cohort_prob)
+            n_tot = len(sel)
         eff_q = min(int(n_q), max(1, n_tot // 5))
         eff_ctx = n_tot - eff_q
-        one_cohort = len(np.unique(self.cohort_index[sel])) == 1
-        col_idx = np.arange(len(self.documented_columns) if one_cohort else self.n_contract, dtype=np.int64)
+        col_idx = self.episode_columns(sel)
 
         # 2. Note thinning (MCAR or access collider) before any channel is built
         thin_mode = "none"

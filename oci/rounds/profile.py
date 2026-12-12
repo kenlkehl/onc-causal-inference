@@ -40,15 +40,32 @@ only. Layers:
   presence reads, and realized diversity; the training share uses the Stream-B library
   probability training uses (the round's multimodal preset's, else the library's
   ``stream_b.library_prob``, as ``scripts/train_programs_round.sh`` passes it).
+* **Stream C**: library mechanisms assigned to rich-records patients as Stage-3 training
+  assigns them, on the training split of the rich cache the round's multimodal preset names
+  (``rich_cache_dir``, or ``--rich-cache-dir``): patients chosen as
+  :meth:`~oci.longitudinal.rich_cache.RichRecordsEpisodeStore.sample_episode` chooses them
+  (one cohort, one cancer, or the split) at log-uniform context sizes over the preset's
+  ``rich_min_context``..``rich_max_context`` plus ``rich_query_size`` query patients, and the
+  mechanism from ``RichRecordsEpisodeStore.episode_mechanism`` (the same generators and calls
+  as training, with the library sampler training passes and the library's ``stream_c`` record
+  programs and probability). Bound share (one minus the skip rate), attempts, record against
+  bound grammar or named programs, scope, reads per bound program, distinct programs and
+  collisions, realized behavior, the training share (the preset's ``rich_prob`` times the
+  bound share), and effective inputs on a subsample of bound draws (the frozen-statistics
+  permutations above, applied to the bound program on the episode's documented table). The
+  cache's ``manifest.json`` SHA-256 is recorded; without a cache, or when the library's record
+  programs read a column the cache does not document (training refuses such a library), the
+  layer is recorded as missing with the reason.
 
 Sampling is deterministic and separate from training. The grammar stream follows the plan's
 recipe (one generator alternating :func:`causal_programs.sample_program` and
 :func:`causal_programs.simulate`); effective inputs and the frozen-statistics evaluation use
 generators of their own; the training mixture calls
-:func:`oci.tabular_pfn.program_prior.sample_library_study` on fixed seeds; Stream B wraps the
-library sampler in a recorder that passes the generator through unchanged. Nothing here
-modifies a sampler, so no training RNG stream changes. Shares carry Wilson 95% intervals and
-comparisons Newcombe intervals for differences of independent shares.
+:func:`oci.tabular_pfn.program_prior.sample_library_study` on fixed seeds; Streams B and C wrap
+the library sampler in a recorder that passes the generator through unchanged, and Stream C's
+episode seeds and sizes come from generators of their own. Nothing here modifies a sampler, so
+no training RNG stream changes. Shares carry Wilson 95% intervals and comparisons Newcombe
+intervals for differences of independent shares.
 """
 
 from __future__ import annotations
@@ -94,11 +111,12 @@ POLICY_PATH = "benchmarks/prior_rounds/update_policy.json"
 PROFILE_DIR = "artifacts/prior_rounds/library_profiles"
 TABULAR_PRESET_PREFIX = "SparseTabularCausalPFN_programs_round"
 MULTIMODAL_PRESET_PREFIX = "MultimodalTabularPFN_programs_round"
-LAYERS = ("effective", "mixture", "realized", "stream_b")
+LAYERS = ("effective", "mixture", "realized", "stream_b", "stream_c")
 #: Files whose code decides a profile (hashed into ``code.source_sha256``).
 SOURCE_FILES = (
     "oci/rounds/profile.py", "oci/tabular_pfn/program_prior.py", "oci/tabular_pfn/prior.py",
     "oci/tabular_pfn/presets.py", "oci/longitudinal/multimodal_pfn_presets.py", "synthetic_data/longitudinal.py",
+    "oci/longitudinal/rich_cache.py",
     "causal_programs/binding.py", "causal_programs/covariates.py", "causal_programs/expr.py",
     "causal_programs/grammar.py", "causal_programs/numeric.py", "causal_programs/plugins.py",
     "causal_programs/program.py", "causal_programs/schema.py",
@@ -107,8 +125,15 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 _Z95 = 1.959963984540054
 _EFFECTIVE_TAG = 4701
 _NAMED_TAG = 4702
+_STREAM_C_EFFECTIVE_TAG = 4703
 _STREAM_B_SIZE_TAG = 7919
+_STREAM_C_SIZE_TAG = 7927
 _DESIGN_TAG = 721
+#: Stream C program kinds (``RichRecordsEpisodeStore``) and episode scopes.
+STREAM_C_KINDS = ("record", "tabular_bound")
+STREAM_C_SCOPES = ("cohort", "cancer", "split")
+#: Effective-input measures reported per Stream C program kind.
+STREAM_C_EFFECTIVE_BY_KIND = ("t_ge1", "d_ge1", "d_ge2", "conf_ge2", "any_ge4", "read_inert_any")
 _ROLE_ABBR = {"confounder": "C", "dual": "D", "modifier": "M", "prognostic": "P", "instrument": "I",
               "noise": "N", "latent": "L"}
 #: Operators whose function uses sample statistics of its argument; the frozen evaluator
@@ -137,7 +162,10 @@ class ProfileSettings:
     crossover at 5% of rows below -0.01 and 5% above +0.01, and bias shares at +-0.01. The update
     policy (``events``, ``effective_inputs``, ``seeds``) overrides the matching fields.
     ``context_sizes`` empty means the preset's minimum, geometric middle, and maximum;
-    ``stream_b_max_patients`` 0 means the multimodal preset's maximum.
+    ``stream_b_max_patients`` 0 means the multimodal preset's maximum. Stream C draws
+    ``stream_c_episodes`` episodes, with effective inputs for the bound ones among the first
+    ``stream_c_effective_episodes``; ``stream_c_max_patients`` caps the context size (0: the
+    preset's ``rich_max_context``).
     """
 
     seed: int = 81256
@@ -154,6 +182,9 @@ class ProfileSettings:
     context_sizes: tuple[int, ...] = ()
     stream_b_episodes: int = 100
     stream_b_max_patients: int = 0
+    stream_c_episodes: int = 100
+    stream_c_effective_episodes: int = 50
+    stream_c_max_patients: int = 0
     const_propensity_sd: float = 1e-6
     near_const_d_sd: float = 1e-4
     zero_d_max: float = 1e-6
@@ -775,7 +806,16 @@ def mechanism_sensitivity(program: Mapping[str, Any], n: int, rng: np.random.Gen
     base = record_mechanism(program, leaves, n)
     replay_ok = all(np.array_equal(base["s"][slot], cp.evaluate(program[slot], cols, n=n, log1p_columns=log1p))
                     for slot in SLOTS)
-    out: dict[str, Any] = {
+    out = _mechanism_header(base, replay_ok)
+    if not permute:
+        return out
+    out.update(_permutation_sensitivity(program, leaves, base, n, rng, s,
+                                        [(c["name"], c["role"]) for c in program["columns"]]))
+    return out
+
+
+def _mechanism_header(base: Mapping[str, Any], replay_ok: bool) -> dict[str, Any]:
+    return {
         "if_nodes": len(base["if_fracs"]),
         "if_inactive": sum(1 for f in base["if_fracs"] if f <= 0.0 or f >= 1.0),
         "flat_args": base["flat_args"],
@@ -783,13 +823,20 @@ def mechanism_sensitivity(program: Mapping[str, Any], n: int, rng: np.random.Gen
         "replay_ok": bool(replay_ok),
         "effect_flat": not np.any(base["s"]["effect"]),
     }
-    if not permute:
-        return out
+
+
+def _permutation_sensitivity(program: Mapping[str, Any], leaves: Mapping[tuple[str, str, Any], np.ndarray],
+                             base: Mapping[str, Any], n: int, rng: np.random.Generator, s: ProfileSettings,
+                             variables: Sequence[tuple[str, str | None]]) -> dict[str, Any]:
+    """Each ``(name, role)`` variable permuted (with its mask and level indicators) against the
+    recorded evaluation ``base``, in order, ``s.permutations`` times (see
+    :func:`mechanism_sensitivity`), and the per-mechanism counts."""
+
     reads = {slot: {name for _, name in iter_refs(program[slot])} for slot in SLOTS}
     read_any = set().union(*reads.values())
-    variables = []
-    for c in program["columns"]:
-        name = c["name"]
+    out: dict[str, Any] = {}
+    rows = []
+    for name, role in variables:
         sq = dict.fromkeys(RMS_KEYS, 0.0)
         for _ in range(max(1, int(s.permutations))):
             perm = rng.permutation(n)
@@ -811,20 +858,51 @@ def mechanism_sensitivity(program: Mapping[str, Any], n: int, rng: np.random.Gen
         eff_y = rms["control_risk"] > s.tol_control_risk
         eff_d = rms["s_effect"] > s.tol_score and rms["effect_path"] > s.tol_effect
         eff_rd = rms["effect"] > s.tol_effect
-        variables.append({"role": c["role"], "read": name in read_any,
-                          "read_slots": [slot for slot in SLOTS if name in reads[slot]],
-                          "rms": rms, "eff_t": eff_t, "eff_y": eff_y, "eff_d": eff_d, "eff_rd": eff_rd,
-                          "zero": all(v == 0.0 for v in rms.values())})
-    out["variables"] = variables
-    out["eff_t"] = sum(v["eff_t"] for v in variables)
-    out["eff_y"] = sum(v["eff_y"] for v in variables)
-    out["eff_d"] = sum(v["eff_d"] for v in variables)
-    out["eff_rd"] = sum(v["eff_rd"] for v in variables)
-    out["eff_conf"] = sum(v["eff_t"] and v["eff_y"] for v in variables)
-    out["eff_any"] = sum(_functional(v) for v in variables)
-    out["read_inert"] = sum(v["read"] and not _functional(v) for v in variables)
-    out["read_zero"] = sum(v["read"] and v["zero"] for v in variables)
-    out["unread_changed"] = sum((not v["read"]) and not v["zero"] for v in variables)
+        rows.append({"role": role, "read": name in read_any,
+                     "read_slots": [slot for slot in SLOTS if name in reads[slot]],
+                     "rms": rms, "eff_t": eff_t, "eff_y": eff_y, "eff_d": eff_d, "eff_rd": eff_rd,
+                     "zero": all(v == 0.0 for v in rms.values())})
+    out["variables"] = rows
+    out["eff_t"] = sum(v["eff_t"] for v in rows)
+    out["eff_y"] = sum(v["eff_y"] for v in rows)
+    out["eff_d"] = sum(v["eff_d"] for v in rows)
+    out["eff_rd"] = sum(v["eff_rd"] for v in rows)
+    out["eff_conf"] = sum(v["eff_t"] and v["eff_y"] for v in rows)
+    out["eff_any"] = sum(_functional(v) for v in rows)
+    out["read_inert"] = sum(v["read"] and not _functional(v) for v in rows)
+    out["read_zero"] = sum(v["read"] and v["zero"] for v in rows)
+    out["unread_changed"] = sum((not v["read"]) and not v["zero"] for v in rows)
+    return out
+
+
+def record_mechanism_sensitivity(program: Mapping[str, Any], table: Mapping[str, Any], n: int,
+                                 rng: np.random.Generator, s: ProfileSettings, *,
+                                 outcomes: Mapping[str, Any] | None = None,
+                                 roles: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """:func:`mechanism_sensitivity` for a canonical ``kind: "record"`` program on the documented
+    table it was simulated on (a Stream C episode's patients), its ``requires`` columns being the
+    variables.
+
+    Leaves are scaled as :func:`causal_programs.simulate_on_records` scales them (heavy-tailed
+    ``requires`` entries on the ``log1p`` scale, level indicators, missingness indicators).
+    ``replay_ok`` compares the recorded slot scores with :func:`causal_programs.evaluate`;
+    ``episode_ok`` (with ``outcomes``, the episode's ``true_prop``, ``p0``, and ``p1``) compares
+    the recorded propensity and risks with the episode's own. ``roles`` maps a column to the
+    declared role of the program column bound to it (bound tabular programs)."""
+
+    names = [r if isinstance(r, str) else r["name"] for r in program.get("requires") or []]
+    log1p = {r["name"] for r in program.get("requires") or [] if not isinstance(r, str)}
+    cols = {name: np.asarray(table[name], dtype=np.float64).reshape(-1) for name in names}
+    leaves = leaf_arrays(program, cols, log1p)
+    base = record_mechanism(program, leaves, n)
+    replay_ok = all(np.array_equal(base["s"][slot], cp.evaluate(program[slot], cols, n=n, log1p_columns=log1p))
+                    for slot in SLOTS)
+    out = _mechanism_header(base, replay_ok)
+    out["episode_ok"] = None if outcomes is None else all(
+        np.array_equal(base["out"][mine], np.asarray(outcomes[theirs], dtype=np.float64))
+        for mine, theirs in (("e", "true_prop"), ("p0", "p0"), ("p1", "p1")))
+    out.update(_permutation_sensitivity(program, leaves, base, n, rng, s,
+                                        [(name, (roles or {}).get(name)) for name in names]))
     return out
 
 
@@ -1091,8 +1169,16 @@ def tabular_preset(round_number: int, explicit: str | None = None) -> dict[str, 
             "sha256": sha, "prior": _jsonable(prior), "run": run}
 
 
+#: Stage-3 ``train`` settings the Stream B and Stream C layers read, with ``train``'s defaults.
+MULTIMODAL_DEFAULTS: dict[str, Any] = {
+    "min_context_size": 100, "context_size": 5000, "query_size": 64, "stream_b_library_prob": 0.0,
+    "paraphrase_bank": None, "rich_cache_dir": None, "rich_prob": 0.0, "rich_train_split": "train",
+    "rich_min_context": 120, "rich_max_context": 4000, "rich_query_size": 128, "rich_within_cohort_prob": 0.65,
+}
+
+
 def multimodal_preset(round_number: int) -> dict[str, Any]:
-    """The Stage-3 preset whose Stream B a round's library feeds (same fallback rule)."""
+    """The Stage-3 preset whose Streams B and C a round's library feeds (same fallback rule)."""
 
     from oci.longitudinal.multimodal_pfn_presets import PRESETS
 
@@ -1105,10 +1191,7 @@ def multimodal_preset(round_number: int) -> dict[str, Any]:
                          and int(n[len(MULTIMODAL_PRESET_PREFIX):]) < int(round_number))
         name, kind = (earlier[-1] if earlier else None), "fallback"
     train = dict(PRESETS[name]["train"]) if name else {}
-    keys = ("min_context_size", "context_size", "query_size", "stream_b_library_prob", "paraphrase_bank")
-    defaults = {"min_context_size": 100, "context_size": 5000, "query_size": 64, "stream_b_library_prob": 0.0,
-                "paraphrase_bank": None}
-    settings = {k: train.get(k, defaults[k]) for k in keys}
+    settings = {k: train.get(k, default) for k, default in MULTIMODAL_DEFAULTS.items()}
     sha = hashlib.sha256(json.dumps(_jsonable(train), sort_keys=True).encode()).hexdigest() if name else None
     return {"name": name or "defaults", "kind": kind, "definitive": kind == "round", "intended": intended,
             "sha256": sha, **settings}
@@ -1487,6 +1570,248 @@ def profile_stream_b(library_path: str, mm: Mapping[str, Any], s: ProfileSetting
     return out
 
 
+def stream_c_cache_dir(mm: Mapping[str, Any], override: str | Path | None = None,
+                       root: Path = REPO_ROOT) -> tuple[Path | None, str]:
+    """The rich cache Stream C reads and where it comes from: ``override`` (``--rich-cache-dir``),
+    else the multimodal preset's ``rich_cache_dir``, a relative path under the repository root
+    as Stage-3 training resolves it. The source is ``multimodal_preset`` when the directory is
+    the preset's, else ``override``."""
+
+    raw = mm.get("rich_cache_dir")
+    preset_dir = None if not raw else (Path(raw) if Path(raw).is_absolute() else Path(root) / raw).resolve()
+    if override is None:
+        return preset_dir, "multimodal_preset"
+    path = Path(override).expanduser().resolve()
+    return path, ("multimodal_preset" if preset_dir is not None and path == preset_dir else "override")
+
+
+def rich_manifest_sha256(cache_dir: str | Path | None) -> str | None:
+    """SHA-256 of a rich cache's ``manifest.json`` (None without one)."""
+
+    if not cache_dir:
+        return None
+    path = Path(cache_dir) / "manifest.json"
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
+def stream_c_sizes(mm: Mapping[str, Any], s: ProfileSettings) -> list[tuple[int, int]]:
+    """``(seed, n_ctx)`` of each Stream C episode: context sizes log-uniform over the preset's
+    ``rich_min_context``..``rich_max_context`` (capped by ``s.stream_c_max_patients``) as
+    ``multimodal_pfn._sample_log_uniform_int`` draws them, and even episode seeds (as
+    training's), both from a generator of the profile's own."""
+
+    lo, hi = int(mm["rich_min_context"]), int(mm["rich_max_context"])
+    if s.stream_c_max_patients:
+        hi = max(lo, min(hi, int(s.stream_c_max_patients)))
+    out = []
+    for k in range(int(s.stream_c_episodes)):
+        r = np.random.default_rng([int(s.seed), k + 1, _STREAM_C_SIZE_TAG])
+        n_ctx = lo if lo >= hi else int(max(lo, min(hi, round(math.exp(r.uniform(math.log(lo), math.log(hi)))))))
+        out.append((2 * int(r.integers(1 << 40)), n_ctx))
+    return out
+
+
+def stream_c_episode(store: Any, seed: int, n_ctx: int, n_q: int, s: ProfileSettings, *,
+                     sampler: Callable[[np.random.Generator], dict[str, Any]] | None,
+                     record_programs: Sequence[Mapping[str, Any]], record_program_prob: float,
+                     within_cohort_prob: float, named_label: Callable[[Mapping[str, Any]], str | None] | None = None,
+                     effective_rng: np.random.Generator | None = None) -> dict[str, Any]:
+    """One Stream-C training episode's patients and mechanism
+    (:meth:`~oci.longitudinal.rich_cache.RichRecordsEpisodeStore.episode_mechanism`, the
+    sampler wrapped in a recorder), and what happened; with ``effective_rng``, a bound
+    episode's effective inputs (:func:`record_mechanism_sensitivity`)."""
+
+    recorder = RecordingSampler(sampler) if sampler is not None else None
+    trace: dict[str, Any] = {}
+    mech = store.episode_mechanism(int(seed), int(n_ctx), int(n_q), tabular_sampler=recorder,
+                                   record_programs=record_programs, record_program_prob=float(record_program_prob),
+                                   within_cohort_prob=float(within_cohort_prob), trace=trace)
+    sel, dgp = mech["sel"], mech["dgp"]
+    rec: dict[str, Any] = {
+        "n_requested": int(n_ctx) + int(n_q), "n_patients": len(sel), "scope": str(mech["scope"]).split(":", 1)[0],
+        "one_cohort": len(mech["col_idx"]) == len(store.documented_columns), "columns": len(mech["col_idx"]),
+        "bindable_columns": int(trace.get("bindable_columns", 0)), "use_record": bool(trace.get("use_record")),
+        "attempts": int(trace.get("attempts", 0)), "reason": trace.get("reason"),
+        "failures": {k: int(v) for k, v in sorted((trace.get("failures") or {}).items())},
+        "tabular_draws": len(recorder.drawn) if recorder is not None else 0, "bound": dgp is not None,
+    }
+    if dgp is None:
+        return rec
+    kind = str(dgp["program_kind"])
+    canon = cp.canonicalize(dgp["bound_program"])
+    if kind == "record":
+        source = "record"
+    else:
+        named = named_label is not None and recorder is not None and named_label(recorder.drawn[-1]) is not None
+        source = "named" if named else "grammar"
+    rec.update(kind=kind, source=source, reads=len(dgp["program_columns"]), program_sha256=dgp["program_sha256"],
+               bound_sha256=dgp["bound_program_sha256"], structure=structure_key(canon),
+               is_null_hte=bool(dgp["is_null_hte"]))
+    rec.update(realized_behavior(dgp["true_prop"], dgp["p0"], dgp["p1"], s))
+    rec["_bias_thr"] = s.bias_threshold
+    if effective_rng is not None:
+        names = [r if isinstance(r, str) else r["name"] for r in canon.get("requires") or []]
+        index = {name: j for j, name in enumerate(store.documented_columns)}
+        table = {name: np.asarray(store.documented[sel, index[name]], dtype=np.float64) for name in names}
+        roles = {b["column"]: b["declared_role"] for b in (dgp["bound_program"].get("meta") or {}).get("binding") or []}
+        rec["mechanism"] = record_mechanism_sensitivity(canon, table, len(sel), effective_rng, s, outcomes=dgp,
+                                                        roles=roles)
+    return rec
+
+
+_WORKER_STREAM_C: dict[tuple[str, str, str | None], Any] = {}
+
+
+def _stream_c_store(cache_dir: str, split: str, manifest_sha256: str | None) -> Any:
+    from oci.longitudinal.rich_cache import RichRecordsEpisodeStore
+
+    key = (str(cache_dir), str(split), manifest_sha256)
+    if key not in _WORKER_STREAM_C:
+        _WORKER_STREAM_C.clear()
+        _WORKER_STREAM_C[key] = RichRecordsEpisodeStore(cache_dir, split=split)
+    return _WORKER_STREAM_C[key]
+
+
+def stream_c_task(task: tuple[str, str, str, str | None, int, int, int, float, dict[str, Any], bool, int]
+                  ) -> dict[str, Any]:
+    """Worker-safe :func:`stream_c_episode` with the library's sampler and ``stream_c`` record
+    programs, as Stage-3 training passes them (``multimodal_pfn.train``)."""
+
+    from functools import partial
+
+    from oci.tabular_pfn.program_prior import (
+        library_record_programs,
+        sample_library_program,
+    )
+
+    path, cache_dir, split, manifest_sha, seed, n_ctx, n_q, within, settings, effective, k = task
+    library = _worker_library(path)
+    store = _stream_c_store(cache_dir, split, manifest_sha)
+    s = ProfileSettings.from_dict(settings)
+    eff_rng = np.random.default_rng([int(s.seed), _STREAM_C_EFFECTIVE_TAG, int(k)]) if effective else None
+    return stream_c_episode(store, seed, n_ctx, n_q, s, sampler=partial(sample_library_program, library),
+                            record_programs=library_record_programs(library),
+                            record_program_prob=float(library.stream_c["record_program_prob"]),
+                            within_cohort_prob=within, named_label=library.named_label, effective_rng=eff_rng)
+
+
+def stream_c_effective_summary(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Effective inputs of the bound Stream C draws that carry them, overall and by program kind."""
+
+    pool = [r for r in records if "variables" in (r.get("mechanism") or {})]
+    mech = [r["mechanism"] for r in pool]
+    n = len(mech)
+    out: dict[str, Any] = {"n": n, "headline": {k: share(sum(1 for m in mech if f(m)), n) for k, f in EFFECTIVE.items()}}
+    out["by_kind"] = {}
+    for kind in STREAM_C_KINDS:
+        sub = [r["mechanism"] for r in pool if r["kind"] == kind]
+        out["by_kind"][kind] = {"n": len(sub), **{name: share(sum(1 for m in sub if EFFECTIVE[name](m)), len(sub))
+                                                  for name in STREAM_C_EFFECTIVE_BY_KIND}}
+    out["mean_counts"] = {key: (float(np.mean([m[key] for m in mech])) if n else None)
+                          for key in ("eff_t", "eff_y", "eff_d", "eff_rd", "eff_conf", "eff_any", "read_inert")}
+    out["mean_counts"]["reads"] = float(np.mean([r["reads"] for r in pool])) if n else None
+    out["replay_mismatches"] = sum(1 for m in mech if not m["replay_ok"])
+    out["episode_mismatches"] = sum(1 for m in mech if m.get("episode_ok") is False)
+    out["unfrozen_ops_any"] = share(sum(1 for m in mech if m["unfrozen_ops"] > 0), n)
+    return out
+
+
+def stream_c_summary(episodes: Sequence[Mapping[str, Any]], *, rich_prob: float,
+                     record_program_prob: float) -> dict[str, Any]:
+    """Binding, scope, diversity, realized behavior, and effective inputs of Stream C episodes;
+    the training share is ``rich_prob`` times the bound share (skipped episodes train nothing)."""
+
+    n = len(episodes)
+    bound = [e for e in episodes if e["bound"]]
+    record_path = [e for e in episodes if e["use_record"]]
+    tabular_path = [e for e in episodes if not e["use_record"]]
+    out: dict[str, Any] = {"episodes": n, "bound": share(len(bound), n), "skipped": share(n - len(bound), n),
+                           "attempts": _counts(e["attempts"] for e in episodes),
+                           "attempts_bound": _quantiles(e["attempts"] for e in bound),
+                           "no_columns": share(sum(1 for e in episodes if e["reason"] == "no_columns"), n),
+                           "record_path": share(len(record_path), n), "record_program_prob": float(record_program_prob)}
+    out["bound_by_path"] = {"record": share(sum(1 for e in record_path if e["bound"]), len(record_path)),
+                            "tabular": share(sum(1 for e in tabular_path if e["bound"]), len(tabular_path))}
+    out["kind"] = {k: share(sum(1 for e in bound if e["kind"] == k), len(bound)) for k in STREAM_C_KINDS}
+    out["source"] = {k: share(sum(1 for e in bound if e["source"] == k), len(bound))
+                     for k in ("record", "grammar", "named")}
+    failures: Counter = Counter()
+    for e in episodes:
+        failures.update(e["failures"])
+    out["failures"] = {k: int(v) for k, v in sorted(failures.items())}
+    out["scope"] = {k: share(sum(1 for e in episodes if e["scope"] == k), n) for k in STREAM_C_SCOPES}
+    out["bound_by_scope"] = {k: share(sum(1 for e in episodes if e["scope"] == k and e["bound"]),
+                                      sum(1 for e in episodes if e["scope"] == k)) for k in STREAM_C_SCOPES}
+    out["one_cohort"] = share(sum(1 for e in episodes if e["one_cohort"]), n)
+    out["patients"] = _quantiles(e["n_patients"] for e in episodes)
+    out["bindable_columns"] = _quantiles(e["bindable_columns"] for e in episodes)
+    out["reads"] = _quantiles(e["reads"] for e in bound)
+    out["distinct_programs"] = len({e["program_sha256"] for e in bound})
+    out["distinct_bound"] = len({e["bound_sha256"] for e in bound})
+    out["program_collision"] = collision_rate(Counter(e["program_sha256"] for e in bound))
+    out["bound_collision"] = collision_rate(Counter(e["bound_sha256"] for e in bound))
+    out["structure_collision"] = collision_rate(Counter(e["structure"] for e in bound))
+    out["realized_bound"] = realized_summary(bound) if bound else {"n": 0}
+    out["null_hte"] = share(sum(1 for e in bound if e["is_null_hte"]), len(bound))
+    out["rich_prob"] = float(rich_prob)
+    out["training_share"] = float(rich_prob) * len(bound) / n if n else None
+    out["effective"] = stream_c_effective_summary(bound)
+    return out
+
+
+def profile_stream_c(library_path: str, library: Any, mm: Mapping[str, Any], s: ProfileSettings, *,
+                     cache_dir: Path | None, cache_source: str, jobs: int = 1) -> dict[str, Any]:
+    """Stream C episodes on the rich cache's training split (see the module docstring); a layer
+    with ``status: "missing"`` and ``missing_reason`` when it cannot be measured."""
+
+    from causal_programs.binding import record_requires
+    from oci.tabular_pfn.program_prior import library_record_programs
+
+    t0 = time.perf_counter()
+    split = str(mm.get("rich_train_split") or "train")
+    sha = rich_manifest_sha256(cache_dir)
+    out: dict[str, Any] = {
+        "cache": {"dir": None if cache_dir is None else str(cache_dir), "source": cache_source, "split": split,
+                  "manifest_sha256": sha},
+        "rich_prob": float(mm.get("rich_prob") or 0.0),
+        "context": {"min": int(mm["rich_min_context"]), "max": int(mm["rich_max_context"]),
+                    "query": int(mm["rich_query_size"]), "within_cohort_prob": float(mm["rich_within_cohort_prob"])},
+        "record_programs": len(library_record_programs(library)),
+        "record_program_prob": float(library.stream_c["record_program_prob"]),
+    }
+
+    def missing(reason: str, **extra: Any) -> dict[str, Any]:
+        return {**out, **extra, "status": "missing", "missing_reason": reason, "episodes": 0,
+                "runtime_s": time.perf_counter() - t0}
+
+    if cache_dir is None:
+        return missing("no_rich_cache_dir")
+    if sha is None:
+        return missing("no_cache_manifest")
+    try:
+        store = _stream_c_store(str(cache_dir), split, sha)
+    except (OSError, ValueError, KeyError) as exc:
+        return missing("cache_unreadable", error=type(exc).__name__)
+    documented = set(store.manifest["documented_columns"])
+    unreadable = [r for r in library_record_programs(library) if set(record_requires(r["program"])) - documented]
+    if unreadable:
+        # Stage-3 training refuses a library whose record programs read undocumented columns.
+        return missing("record_programs_read_undocumented_columns", record_programs_unreadable=len(unreadable))
+    settings = _jsonable(asdict(s))
+    n_q = int(mm["rich_query_size"])
+    within = float(mm["rich_within_cohort_prob"])
+    tasks = [(library_path, str(cache_dir), split, sha, seed, n_ctx, n_q, within, settings,
+              k < int(s.stream_c_effective_episodes), k) for k, (seed, n_ctx) in enumerate(stream_c_sizes(mm, s))]
+    episodes = _map(stream_c_task, tasks, jobs)
+    out.update(stream_c_summary(episodes, rich_prob=out["rich_prob"], record_program_prob=out["record_program_prob"]))
+    out["status"] = "measured"
+    out["split_patients"] = int(store.num_patients)
+    out["split_cohorts"] = len(store.cohort_to_indices)
+    out["sizes"] = _quantiles(t[5] for t in tasks)
+    out["runtime_s"] = time.perf_counter() - t0
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Hashes, code version, staleness
 
@@ -1542,9 +1867,11 @@ def library_identity(library: Any) -> dict[str, Any]:
 def profile_status(profile: Mapping[str, Any], library_path: Path, *, round_number: int | None = None,
                    policy_sha256: str | None = None, root: Path = REPO_ROOT) -> list[str]:
     """Why a saved profile no longer describes the library as training would load it (empty when
-    current): the library bytes, a declared plugin file, the profiler and sampler code, with
-    ``round_number`` the tabular and multimodal presets the round resolves to, and with
-    ``policy_sha256`` the update policy its targets were evaluated under."""
+    current): the library bytes, a declared plugin file, the rich cache its Stream C layer read
+    (``rich_cache``: the cache's ``manifest.json`` changed, appeared, or disappeared), the
+    profiler and sampler code, with ``round_number`` the tabular and multimodal presets the
+    round resolves to, and with ``policy_sha256`` the update policy its targets were evaluated
+    under."""
 
     reasons = []
     path = Path(library_path)
@@ -1561,6 +1888,9 @@ def profile_status(profile: Mapping[str, Any], library_path: Path, *, round_numb
             reasons.append("preset")
         if _preset_key(profile.get("multimodal_preset")) != _preset_key(multimodal_preset(round_number)):
             reasons.append("multimodal_preset")
+    cache = (profile.get("stream_c") or {}).get("cache")
+    if isinstance(cache, Mapping) and rich_manifest_sha256(cache.get("dir")) != cache.get("manifest_sha256"):
+        reasons.append("rich_cache")
     if policy_sha256 is not None and (profile.get("policy") or {}).get("sha256") != policy_sha256:
         reasons.append("policy_sha256")
     if profile.get("code", {}).get("source_sha256") != source_sha256(source_hashes(root)):
@@ -1592,22 +1922,48 @@ def settings_problems(settings: Mapping[str, Any], policy: Mapping[str, Any]) ->
     return out
 
 
+def stream_c_required(profile: Mapping[str, Any]) -> bool:
+    """Whether the profile's multimodal preset trains on Stream C (``rich_prob > 0``)."""
+
+    return float((profile.get("multimodal_preset") or {}).get("rich_prob") or 0.0) > 0.0
+
+
+def inapplicable_layers(profile: Mapping[str, Any]) -> tuple[str, ...]:
+    """Layers the profile's training presets never draw, whose guardrails do not apply
+    (``requires_layer``): ``stream_c`` unless :func:`stream_c_required`."""
+
+    return () if stream_c_required(profile) else ("stream_c",)
+
+
 def audit_problems(profile: Mapping[str, Any], policy: Mapping[str, Any] | None) -> list[str]:
     """Why a current profile is not a complete audit for a library freeze (empty when it is): a
-    skipped or absent layer, a tabular preset that is not the round's own (``definitive``), or
-    settings other than :func:`standard_settings` (needs the update policy). Tokens only."""
+    skipped or absent layer (the Stream C layer only when the multimodal preset trains on it,
+    :func:`stream_c_required`; then also a cache other than the preset's), a tabular preset that
+    is not the round's own (``definitive``), or settings other than :func:`standard_settings`
+    (needs the update policy). Tokens only."""
 
     problems = []
-    if profile.get("skipped"):
-        problems.append("skipped:" + ",".join(sorted(profile["skipped"])))
+    skipped = set(profile.get("skipped") or ())
+    if skipped:
+        problems.append("skipped:" + ",".join(sorted(skipped)))
     absent = [layer for layer in ("grammar", "mixture", "stream_b") if not profile.get(layer)]
     if profile.get("mixture") and not profile["mixture"].get("realized"):
         absent.append("realized")
     if profile.get("grammar") and not ((profile["grammar"].get("effective") or {}).get("n")):
         absent.append("effective")
-    absent = [layer for layer in absent if layer not in set(profile.get("skipped") or ())]
+    stream_c = profile.get("stream_c") or {}
+    stream_c_note = None
+    if stream_c_required(profile) and "stream_c" not in skipped:
+        if not stream_c.get("episodes"):
+            absent.append("stream_c")
+            stream_c_note = f"stream_c_missing:{stream_c.get('missing_reason') or 'not_measured'}"
+        elif (stream_c.get("cache") or {}).get("source") != "multimodal_preset":
+            stream_c_note = "stream_c_cache_override"
+    absent = [layer for layer in absent if layer not in skipped]
     if absent:
         problems.append("layers_missing:" + ",".join(absent))
+    if stream_c_note:
+        problems.append(stream_c_note)
     preset = profile.get("preset") or {}
     if preset.get("definitive") is not True:
         problems.append(f"preset_not_definitive:{preset.get('name')}")
@@ -1650,6 +2006,8 @@ def comparison_problems(comparison: Mapping[str, Any], *, library_sha256: str, p
     if profile is not None and _preset_key(comparison.get("multimodal_preset")) != _preset_key(
             profile.get("multimodal_preset")):
         problems.append("comparison multimodal preset differs from the profile's")
+    if profile is not None and comparison.get("rich_cache_manifest_sha256") != _rich_cache_key(profile):
+        problems.append("comparison rich cache differs from the profile's")
     if comparison.get("code_source_sha256") != source_sha256(source_hashes(root)):
         problems.append("comparison is stale (source_sha256)")
     ranking = comparison.get("ranking")
@@ -1709,6 +2067,13 @@ def flat_metrics(profile: Mapping[str, Any]) -> dict[str, float | None]:
         out["stream_b.bound_rate"] = sb["bound"]["share"]
         out["stream_b.presence_reads"] = sb["presence_reads"]["share"]
         out["stream_b.training_library_share"] = sb.get("training_library_share")
+    sc = profile.get("stream_c") or {}
+    if sc.get("episodes"):
+        out["stream_c.bound_rate"] = sc["bound"]["share"]
+        out["stream_c.record_share"] = sc["kind"]["record"]["share"]
+        out["stream_c.training_share"] = sc.get("training_share")
+        for name, entry in ((sc.get("effective") or {}).get("headline") or {}).items():
+            out[f"stream_c.effective.{name}"] = entry["share"]
     return out
 
 
@@ -1751,7 +2116,8 @@ def _bounds(spec: Mapping[str, Any]) -> tuple[float, float]:
 
 
 def evaluate_targets(metrics: Mapping[str, float | None], policy: Mapping[str, Any] | None,
-                     baseline: Mapping[str, float | None] | None = None) -> dict[str, Any]:
+                     baseline: Mapping[str, float | None] | None = None, *,
+                     inapplicable_layers: Iterable[str] = ()) -> dict[str, Any]:
     """Distances outside the policy's target bands (scaled by tolerance), the functional
     counterparts of moved targets, and the guardrails (including the top-level mass moved)
     against ``baseline`` (the previous frozen library's measures).
@@ -1763,7 +2129,9 @@ def evaluate_targets(metrics: Mapping[str, float | None], policy: Mapping[str, A
     otherwise. ``missing`` lists every target, guardrail, top-level mass, or needed counterpart
     without a value (a skipped layer, an empty denominator, or a measure absent from the
     baseline); such a candidate is incomplete, its summed distance is None, and
-    :func:`rank_candidates` rejects it.
+    :func:`rank_candidates` rejects it. A guardrail whose ``requires_layer`` is in
+    ``inapplicable_layers`` (a layer training does not draw, :func:`inapplicable_layers`) is
+    recorded as not applicable and never counts as missing.
     """
 
     if not policy:
@@ -1806,10 +2174,15 @@ def evaluate_targets(metrics: Mapping[str, float | None], policy: Mapping[str, A
                                "toward_band": toward, "expected_sign": int(expected), "gain": gain,
                                "value": c_value, "baseline": c_prev, "ok": ok})
     guards = []
+    skip_layers = frozenset(inapplicable_layers)
     for key, spec in (policy.get("guardrails") or {}).items():
         value = metrics.get(key)
         prev = None if baseline is None else baseline.get(key)
         ok = None
+        if spec.get("requires_layer") in skip_layers:
+            guards.append({"metric": key, "value": value, "baseline": prev, "rule": dict(spec), "ok": None,
+                           "not_applicable": True})
+            continue
         if value is not None and prev is not None:
             ok = True
             if "max_abs_change" in spec:
@@ -1887,6 +2260,8 @@ COMPARED = (
     ("effective", "headline", "d_ge1"), ("effective", "headline", "d_ge2"),
     ("effective", "headline", "rd_ge1"), ("effective", "headline", "read_inert_any"),
     ("mixture", "p", "p_le_5"), ("mixture", "p", "p_le_10"),
+    ("stream_c", "", "bound"), ("stream_c", "effective", "t_ge1"), ("stream_c", "effective", "d_ge1"),
+    ("stream_c", "effective", "conf_ge2"),
 )
 
 
@@ -1896,9 +2271,22 @@ def _share_at(profile: Mapping[str, Any], path: tuple[str, str, str]) -> dict[st
         block = ((profile.get("grammar") or {}).get("effective") or {}).get("headline") or {}
     elif top == "grammar":
         block = (profile.get("grammar") or {}).get(mid) or {}
+    elif top == "stream_c":
+        block = profile.get("stream_c") or {}
+        block = ((block.get("effective") or {}).get("headline") or {}) if mid == "effective" else block
     else:
         block = (profile.get(top) or {}).get(mid) or {}
     return block.get(name)
+
+
+def _compared_label(path: tuple[str, str, str]) -> str:
+    return ".".join(p for p in path if p) if path[0] == "stream_c" else f"{path[0]}.{path[2]}"
+
+
+def _rich_cache_key(profile: Mapping[str, Any]) -> str | None:
+    """The SHA-256 of the rich cache manifest a profile's Stream C layer read (None without one)."""
+
+    return (((profile.get("stream_c") or {}).get("cache")) or {}).get("manifest_sha256")
 
 
 def _settings_order(*settings: Mapping[str, Any]) -> list[str]:
@@ -1915,7 +2303,7 @@ def _preset_key(preset: Mapping[str, Any] | None) -> tuple[Any, ...]:
 def comparability_problem(a: Mapping[str, Any], b: Mapping[str, Any]) -> str | None:
     """Why two profiles cannot be compared (None when they can): different settings (draw counts,
     seeds, or measurement definitions), skipped layers, training presets (and so context sizes),
-    multimodal presets, or profiler and sampler code."""
+    multimodal presets, rich caches (Stream C), or profiler and sampler code."""
 
     sa, sb = a.get("settings") or {}, b.get("settings") or {}
     for key in _settings_order(sa, sb):
@@ -1928,6 +2316,8 @@ def comparability_problem(a: Mapping[str, Any], b: Mapping[str, Any]) -> str | N
         return "profiles use different training presets; compare under one preset"
     if _preset_key(a.get("multimodal_preset")) != _preset_key(b.get("multimodal_preset")):
         return "profiles use different multimodal presets; compare under one preset"
+    if _rich_cache_key(a) != _rich_cache_key(b):
+        return "profiles use different rich caches (Stream C); compare on one cache"
     if (a.get("code") or {}).get("source_sha256") != (b.get("code") or {}).get("source_sha256"):
         return "profiles come from different profiler or sampler code (source_sha256); recompute with --fresh"
     return None
@@ -1944,11 +2334,12 @@ def compare(baseline: Mapping[str, Any], candidates: Sequence[Mapping[str, Any]]
         if problem:
             raise ProfileError(problem)
     base_metrics = flat_metrics(baseline)
-    evaluations = {c["label"]: evaluate_targets(flat_metrics(c), policy, base_metrics) for c in candidates}
+    evaluations = {c["label"]: evaluate_targets(flat_metrics(c), policy, base_metrics,
+                                                inapplicable_layers=inapplicable_layers(c)) for c in candidates}
     rows = []
     for path in COMPARED:
         b = _share_at(baseline, path)
-        row: dict[str, Any] = {"metric": f"{path[0]}.{path[2]}", "baseline": b, "candidates": {}}
+        row: dict[str, Any] = {"metric": _compared_label(path), "baseline": b, "candidates": {}}
         for cand in candidates:
             c = _share_at(cand, path)
             row["candidates"][cand["label"]] = {"value": c, "diff": newcombe(c, b) if (b and c) else None}
@@ -1961,6 +2352,7 @@ def compare(baseline: Mapping[str, Any], candidates: Sequence[Mapping[str, Any]]
         "settings": baseline.get("settings"), "skipped": sorted(baseline.get("skipped") or ()),
         "preset": {k: preset.get(k) for k in ("name", "kind", "definitive", "sha256")},
         "multimodal_preset": {k: mm.get(k) for k in ("name", "kind", "definitive", "sha256")},
+        "rich_cache_manifest_sha256": _rich_cache_key(baseline),
         "code_source_sha256": (baseline.get("code") or {}).get("source_sha256"),
         "rows": rows,
         "policy": evaluations,
@@ -1977,8 +2369,9 @@ def profile_library(library_path: str | Path, *, round_number: int, label: str, 
                     p_buckets: Sequence[Sequence[Any]], preset: Mapping[str, Any] | None = None,
                     mm_preset: Mapping[str, Any] | None = None, policy: Mapping[str, Any] | None = None,
                     policy_sha256: str | None = None, skip: Iterable[str] = (), jobs: int = 1,
-                    root: Path = REPO_ROOT) -> dict[str, Any]:
-    """Profile one library file as training loads it (only its declared plugins registered)."""
+                    rich_cache_dir: str | Path | None = None, root: Path = REPO_ROOT) -> dict[str, Any]:
+    """Profile one library file as training loads it (only its declared plugins registered).
+    ``rich_cache_dir`` overrides the multimodal preset's rich cache for the Stream C layer."""
 
     from oci.tabular_pfn.program_prior import LibraryError, load_library
 
@@ -1994,7 +2387,7 @@ def profile_library(library_path: str | Path, *, round_number: int, label: str, 
         raise ProfileError(f"the training prior rejects {path.name}: {exc}") from None
     preset = dict(preset or tabular_preset(round_number))
     mm_preset = dict(mm_preset or multimodal_preset(round_number))
-    s = settings if "effective" not in skip else replace(settings, effective_draws=0)
+    s = settings if "effective" not in skip else replace(settings, effective_draws=0, stream_c_effective_episodes=0)
     hashes = source_hashes(root)
     profile: dict[str, Any] = {
         "schema": PROFILE_SCHEMA, "label": label, "round": int(round_number),
@@ -2023,6 +2416,12 @@ def profile_library(library_path: str | Path, *, round_number: int, label: str, 
         profile["stream_b"]["library_prob_source"] = source
         profile["stream_b"]["library_file_prob"] = library.stream_b.get("library_prob")
         runtime["stream_b"] = time.perf_counter() - t
+    if "stream_c" not in skip:
+        t = time.perf_counter()
+        cache_dir, cache_source = stream_c_cache_dir(mm_preset, rich_cache_dir, root)
+        profile["stream_c"] = profile_stream_c(str(path), library, mm_preset, s, cache_dir=cache_dir,
+                                               cache_source=cache_source, jobs=jobs)
+        runtime["stream_c"] = time.perf_counter() - t
     runtime["total"] = time.perf_counter() - t0
     profile["runtime_s"] = runtime
     profile["metrics"] = flat_metrics(profile)
@@ -2143,6 +2542,7 @@ def profile_markdown(profile: Mapping[str, Any]) -> str:
                   (f"- Presence reads among bound {_fmt(sb['presence_reads'])}; distinct programs "
                    f"{sb['distinct_programs']} of {sb['bound']['k']}; training share "
                    f"{_pct(sb.get('training_library_share'))}%"), ""]
+    lines += _stream_c_markdown(profile.get("stream_c"))
     tg = profile.get("targets") or {}
     if tg.get("targets"):
         lines += ["## Policy targets", "", "| Metric | Value | Band | Scaled distance |", "|---|---:|---|---:|"]
@@ -2153,6 +2553,53 @@ def profile_markdown(profile: Mapping[str, Any]) -> str:
         lines += ["", f"Sum of scaled distances: {_num(tg['sum_scaled_distance'])}"
                   + (f" (incomplete: {', '.join(tg['missing'])})" if tg.get("missing") else ""), ""]
     return "\n".join(lines).rstrip() + "\n"
+
+
+def _stream_c_markdown(sc: Mapping[str, Any] | None) -> list[str]:
+    """The Stream C section of a profile's Markdown (nothing for profiles without the layer)."""
+
+    if not sc:
+        return []
+    cache = sc.get("cache") or {}
+    where = (f"rich cache `{str(cache.get('manifest_sha256'))[:16]}` ({cache.get('source')}), split "
+             f"`{cache.get('split')}`")
+    if not sc.get("episodes"):
+        return [f"## Stream C: not measured ({sc.get('missing_reason', 'no episodes')})", "",
+                f"- {where}; training probability {_pct(sc.get('rich_prob'))}%", ""]
+    lines = [(f"## Stream C (episodes = {sc['episodes']} on {sc['split_patients']} patients in "
+              f"{sc['split_cohorts']} cohorts; {where})"), "",
+             (f"- Bound {_fmt(sc['bound'])} (skipped {_fmt(sc['skipped'])}); attempts {sc['attempts']}; "
+              f"failures {sc['failures'] or '-'}"),
+             (f"- Record-program path {_fmt(sc['record_path'])} of episodes (record_program_prob "
+              f"{sc['record_program_prob']}, {sc['record_programs']} record programs), bound there "
+              f"{_fmt(sc['bound_by_path']['record'])}; tabular path bound {_fmt(sc['bound_by_path']['tabular'])}"),
+             ("- Bound by kind: " + ", ".join(f"{k} {_fmt(v)}" for k, v in sc["kind"].items())
+              + "; by source: " + ", ".join(f"{k} {_fmt(v)}" for k, v in sc["source"].items())),
+             ("- Scope: " + ", ".join(f"{k} {_fmt(v)} (bound {_fmt(sc['bound_by_scope'][k])})"
+                                      for k, v in sc["scope"].items())
+              + f"; one cohort {_fmt(sc['one_cohort'])}"),
+             (f"- Reads per bound program p50 {_num((sc.get('reads') or {}).get('p50'))}, mean "
+              f"{_num((sc.get('reads') or {}).get('mean'))}; bindable columns p50 "
+              f"{_num((sc.get('bindable_columns') or {}).get('p50'))}; distinct programs {sc['distinct_programs']} "
+              f"of {sc['bound']['k']} (collision {_pct(sc['program_collision'])}%, structures "
+              f"{_pct(sc['structure_collision'])}%)"),
+             (f"- Training share {_pct(sc.get('training_share'))}% (rich_prob {_pct(sc.get('rich_prob'))}% times the "
+              f"bound share)")]
+    rb = sc.get("realized_bound") or {}
+    if rb.get("n"):
+        lines.append(f"- Realized (bound): near-constant D {_fmt(rb['near_const_d'])}, zero D {_fmt(rb['zero_d'])}, "
+                     f"substantial crossover {_fmt(rb['substantial_crossover'])}, B > thr {_fmt(rb['bias_pos'])}, "
+                     f"B < -thr {_fmt(rb['bias_neg'])}")
+    eff = sc.get("effective") or {}
+    lines += ["", (f"Effective inputs on bound Stream C draws (n = {eff.get('n', 0)}; replay mismatches "
+                   f"{eff.get('replay_mismatches', 0)}, episode mismatches {eff.get('episode_mismatches', 0)}):"), "",
+              "| Measure | All |" + "".join(f" {k} |" for k in STREAM_C_KINDS),
+              "|---|---:|" + "---:|" * len(STREAM_C_KINDS)]
+    for name in STREAM_C_EFFECTIVE_BY_KIND:
+        cells = "".join(f" {_fmt(((eff.get('by_kind') or {}).get(k) or {}).get(name))} |" for k in STREAM_C_KINDS)
+        lines.append(f"| {name} | {_fmt((eff.get('headline') or {}).get(name))} |{cells}")
+    lines.append("")
+    return lines
 
 
 def comparison_markdown(result: Mapping[str, Any]) -> str:
@@ -2187,8 +2634,9 @@ def comparison_markdown(result: Mapping[str, Any]) -> str:
                        + (f"; incomplete: {', '.join(ev['missing'])}" if ev.get("missing") else "")), "",
                   "| Guardrail | Value | Baseline | Rule | OK |", "|---|---:|---:|---|---|"]
         for gr in ev["guardrails"]:
-            rule = ", ".join(f"{k} {v}" for k, v in gr["rule"].items() if k != "note")
-            lines.append(f"| {gr['metric']} | {_num(gr['value'])} | {_num(gr['baseline'])} | {rule} | {gr['ok']} |")
+            rule = ", ".join(f"{k} {v}" for k, v in gr["rule"].items() if k not in ("note", "requires_layer"))
+            ok = "not applicable" if gr.get("not_applicable") else gr["ok"]
+            lines.append(f"| {gr['metric']} | {_num(gr['value'])} | {_num(gr['baseline'])} | {rule} | {ok} |")
         if ev["functional"]:
             lines += ["", ("| Moved target | Functional counterpart | Direction | Toward band | Expected sign | "
                            "Value | Baseline | OK |"), "|---|---|---|---|---:|---:|---:|---|"]
@@ -2258,12 +2706,42 @@ def console_lines(profile: Mapping[str, Any]) -> list[str]:
                    f"presence_reads={_share_txt(sb['presence_reads'])} distinct_programs={sb['distinct_programs']} "
                    f"training_library_share={_num(sb.get('training_library_share'))} "
                    f"design_bank={sb['design_bank']} paraphrase_bank={sb['paraphrase_bank']}")
+    out += _stream_c_console(profile.get("stream_c"))
     tg = profile.get("targets") or {}
     if tg.get("targets"):
         out.append("targets sum_scaled_distance=" + _num(tg["sum_scaled_distance"]) + " "
                    + " ".join(f"{r['metric']}={_num(r['value'])}:{_num(r['scaled_distance'])}" for r in tg["targets"]))
     out.append("runtime_s " + " ".join(f"{k}={v:.1f}" for k, v in profile["runtime_s"].items()))
     return out
+
+
+def _stream_c_console(sc: Mapping[str, Any] | None) -> list[str]:
+    """Stream C console lines: aggregates, the cache hash and source only."""
+
+    if not sc:
+        return []
+    cache = sc.get("cache") or {}
+    head = (f"stream_c cache_sha256={str(cache.get('manifest_sha256') or '-')[:16]} source={cache.get('source')} "
+            f"split={cache.get('split')} rich_prob={_num(sc.get('rich_prob'))}")
+    if not sc.get("episodes"):
+        return [f"{head} status=missing reason={sc.get('missing_reason', 'no_episodes')}"]
+    eff = sc.get("effective") or {}
+    by_kind = eff.get("by_kind") or {}
+    return [
+        (f"{head} episodes={sc['episodes']} bound={_share_txt(sc['bound'])} "
+         f"attempts_bound_mean={_num((sc.get('attempts_bound') or {}).get('mean'))} "
+         f"record_path={_share_txt(sc['record_path'])} record_program_prob={_num(sc['record_program_prob'])} "
+         f"kind_record={_share_txt(sc['kind']['record'])} source_named={_share_txt(sc['source']['named'])} "
+         + " ".join(f"scope_{k}={_share_txt(v)}" for k, v in sc["scope"].items())
+         + f" reads_p50={_num((sc.get('reads') or {}).get('p50'))} distinct_programs={sc['distinct_programs']} "
+         f"program_collision={_num(sc['program_collision'])} structure_collision={_num(sc['structure_collision'])} "
+         f"training_share={_num(sc.get('training_share'))}"),
+        (f"stream_c effective n={eff.get('n', 0)} "
+         + " ".join(f"{k}={_share_txt((eff.get('headline') or {}).get(k))}" for k in STREAM_C_EFFECTIVE_BY_KIND)
+         + " " + " ".join(f"{kind}_n={(by_kind.get(kind) or {}).get('n', 0)}" for kind in STREAM_C_KINDS)
+         + f" replay_mismatches={eff.get('replay_mismatches', 0)} "
+         f"episode_mismatches={eff.get('episode_mismatches', 0)}"),
+    ]
 
 
 def _num(value: float | None) -> str:
@@ -2355,6 +2833,7 @@ __all__ = [
     "effect_status",
     "evaluate_targets",
     "flat_metrics",
+    "inapplicable_layers",
     "load_policy",
     "mechanism_sensitivity",
     "newcombe",
@@ -2365,12 +2844,15 @@ __all__ = [
     "profile_mixture",
     "profile_status",
     "profile_stream_b",
+    "profile_stream_c",
     "program_structure",
     "rank_candidates",
     "realized_behavior",
     "record_mechanism",
+    "record_mechanism_sensitivity",
     "repetition",
     "replay_mechanism",
+    "rich_manifest_sha256",
     "sample_program_with_regime",
     "sample_with_regime",
     "save_profile",
@@ -2381,6 +2863,11 @@ __all__ = [
     "stream_b_episode",
     "stream_b_library_prob",
     "stream_b_summary",
+    "stream_c_cache_dir",
+    "stream_c_episode",
+    "stream_c_required",
+    "stream_c_sizes",
+    "stream_c_summary",
     "structure_key",
     "tabular_preset",
     "top_level_mass_moved",

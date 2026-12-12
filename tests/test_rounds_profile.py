@@ -12,6 +12,7 @@ import hashlib
 import json
 import re
 from dataclasses import asdict, replace
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -28,7 +29,10 @@ from oci.tabular_pfn.program_prior import LibraryError, load_library
 REPO = Path(__file__).resolve().parents[1]
 BUCKETS = [[1, 1], [2, 2], [3, 5], [6, 10], [11, 30], [31, 100], [101, None]]
 TINY = pr.ProfileSettings(grammar_draws=30, rows=120, effective_draws=8, mixture_draws=16, realized_draws=6,
-                          context_sizes=(80,), stream_b_episodes=1, stream_b_max_patients=60)
+                          context_sizes=(80,), stream_b_episodes=1, stream_b_max_patients=60, stream_c_episodes=8,
+                          stream_c_effective_episodes=4, stream_c_max_patients=200)
+#: A tiny rich cache's cohorts: (question id, cancer, patients).
+RICH_COHORTS = (("lung_q01", "lung", 400), ("lung_q02", "lung", 400), ("breast_q01", "breast", 500))
 
 
 def col(name: str, **kw) -> dict:
@@ -61,7 +65,7 @@ def default_grammar() -> dict:
 
 
 def write_library(path: Path, *, padding: dict | None = None, named: bool = True, legacy: bool = True,
-                  round_number: int = 1) -> Path:
+                  round_number: int = 1, stream_c: dict | None = None) -> Path:
     grammar = default_grammar()
     if named:
         prog = json.loads((cp.EXAMPLES_DIR / "one_confounder_one_modifier.json").read_text())
@@ -73,9 +77,92 @@ def write_library(path: Path, *, padding: dict | None = None, named: bool = True
            "small_p": {"p_le_5": 0.1, "p_le_10": 0.2}, "stream_b": {"library_prob": 0.5}}
     if padding is not None:
         raw["padding"] = padding
+    if stream_c is not None:
+        raw["stream_c"] = stream_c
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(raw))
     return path
+
+
+def record_program(treatment="ecog", outcome="ldh", effect="ses_barrier_score", *, regime="crossover",
+                   tag="fixture_record") -> dict:
+    """A Stream-C record program over documented columns (``ldh`` read on the log1p scale)."""
+
+    requires = sorted({treatment, outcome, effect})
+    return {"schema": "causal_program_v1", "kind": "record", "cell": "primary",
+            "requires": [{"name": r, "heavy_tailed": True} if r == "ldh" else r for r in requires],
+            "treatment": col(treatment), "outcome": col(outcome), "effect": col(effect), "link": "logit",
+            "targets": {"treat_rate": 0.4, "control_risk": 0.3, "regime": regime, "effect_size": 0.3},
+            "meta": {"tag": tag}}
+
+
+def write_rich_cache(root: Path, cohorts=RICH_COHORTS, seed: int = 5) -> Path:
+    """A minimal rich cache (``rich_records_cache_v1`` layout, one one-unit note per patient) whose
+    documented table holds random values of each contract column's type; only the documented
+    table and cohort structure matter to Stream C's mechanisms."""
+
+    from oci.longitudinal import rich_cache as rc
+
+    rng = np.random.default_rng(seed)
+    names = rc.documented_column_names()
+    specs = rc.documented_column_specs()
+    n = sum(m for _, _, m in cohorts)
+    doc = np.empty((n, len(names)))
+    for j, name in enumerate(names):
+        kind = specs[name]["type"]
+        if kind == "binary":
+            values = (rng.random(n) < 0.3).astype(float)
+        elif kind == "ordinal":
+            values = rng.integers(0, 4, n).astype(float)
+        elif kind == "count":
+            values = rng.poisson(2.0, n).astype(float)
+        elif specs[name]["heavy_tailed"]:
+            values = rng.lognormal(3.0, 1.0, n)
+        else:
+            values = rng.normal(size=n)
+        values[rng.random(n) < 0.1] = np.nan
+        doc[:, j] = values
+    sp = root / "train"
+    sp.mkdir(parents=True)
+    hidden, one = 4, np.arange(n + 1, dtype=np.int64)
+    arrays = {
+        "sent_embs.fp16.npy": np.zeros((n, hidden), np.float16), "sent_note_local.int16.npy": np.zeros(n, np.int16),
+        "sent_offsets.int64.npy": one, "note_embs.fp16.npy": np.zeros((n, hidden), np.float16),
+        "note_days.fp32.npy": -np.ones(n, np.float32), "note_timeline_parts.int32.npy": np.zeros((n, 3), np.int32),
+        "note_offsets.int64.npy": one, "num_embs.fp16.npy": np.zeros((0, hidden), np.float16),
+        "num_vals.fp32.npy": np.zeros(0, np.float32), "num_pos.fp16.npy": np.zeros(0, np.float16),
+        "num_note_local.int16.npy": np.zeros(0, np.int16), "num_offsets.int64.npy": np.zeros(n + 1, np.int64),
+        "lex_note_indptr.int64.npy": np.zeros(n + 1, np.int64), "lex_note_indices.int32.npy": np.zeros(0, np.int32),
+        "lex_note_counts.uint16.npy": np.zeros(0, np.uint16), "xm_offsets.int64.npy": np.zeros(n + 1, np.int64),
+        "xm_kind.int8.npy": np.zeros(0, np.int8), "xm_day.fp32.npy": np.zeros(0, np.float32),
+        "xm_setting.int8.npy": np.zeros(0, np.int8), "x_struct.fp32.npy": np.zeros((n, 2), np.float32),
+        "x_presence.fp32.npy": np.zeros((n, 2), np.float32), "documented.fp64.npy": doc,
+        "unit_counts.int32.npy": np.ones((n, 2), np.int32), "last_note_gap.fp32.npy": np.ones(n, np.float32),
+        "cohort_index.int32.npy": np.repeat(np.arange(len(cohorts)), [m for _, _, m in cohorts]).astype(np.int32),
+    }
+    for name, arr in arrays.items():
+        np.save(sp / name, arr)
+    (sp / "patient_ids.json").write_text(json.dumps([f"{q}:{i}" for q, _, m in cohorts for i in range(m)]))
+    (sp / "lexical_vocab.json").write_text("[]")
+    manifest = {"format": rc.RICH_CACHE_FORMAT, "documented_columns": names, "disease_slots": rc.DISEASE_SLOTS,
+                "note_chunk_tokens": 64,
+                "cohorts": [{"cohort": q, "cancer": k, "split": "train", "patients": m, "disease_features": []}
+                            for q, k, m in cohorts],
+                "splits": {"train": {"patients": n, "cohorts": len(cohorts)}}}
+    (root / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    return root
+
+
+@pytest.fixture(scope="module")
+def rich_cache(tmp_path_factory):
+    return write_rich_cache(tmp_path_factory.mktemp("rich") / "cache")
+
+
+def small_mm(**over) -> dict:
+    """Round 1's multimodal preset with Stream C context sizes that fit single cohorts of the tiny cache."""
+
+    return {**pr.multimodal_preset(1), "rich_min_context": 40, "rich_max_context": 300, "rich_query_size": 16,
+            **over}
 
 
 # ---------------------------------------------------------------------------
@@ -341,7 +428,7 @@ def test_stream_b_training_share_uses_the_probability_training_uses(tmp_path):
     assert pr.stream_b_library_prob(fallback, none) == (0.5, "default")
     prof = pr.profile_library(tmp_path / "lib02.json", round_number=99, label="x",
                               settings=replace(TINY, grammar_draws=4, effective_draws=1), p_buckets=BUCKETS,
-                              skip=("mixture",))
+                              skip=("mixture", "stream_c"))
     sb = prof["stream_b"]
     assert sb["library_prob"] == 0.2 and sb["library_prob_source"] == "library"
     assert sb["training_library_share"] == pytest.approx(0.2 * sb["bound"]["k"] / sb["episodes"])
@@ -366,13 +453,167 @@ def test_the_stream_b_recorder_does_not_change_the_episode():
 
 
 # ---------------------------------------------------------------------------
+# Stream C
+
+
+def _stream_c_library(path: Path, prob: float, *programs: dict) -> Path:
+    entries = [{"name": f"rec{k}", "weight": 1.0, "program": prog} for k, prog in enumerate(programs)]
+    return write_library(path, stream_c={"record_program_prob": prob, "record_programs": entries})
+
+
+def _stream_c(path: Path, cache: Path, mm: dict, s: pr.ProfileSettings = TINY) -> dict:
+    return pr.profile_stream_c(str(path), load_library(path, use_cache=False), mm, s, cache_dir=cache,
+                               cache_source="override")
+
+
+def test_stream_c_context_sizes_are_drawn_as_training_draws_them():
+    from oci.longitudinal.multimodal_pfn import _sample_log_uniform_int
+
+    mm = pr.multimodal_preset(1)
+    for s in (TINY, replace(TINY, stream_c_max_patients=0), replace(TINY, seed=7, stream_c_episodes=20)):
+        hi = min(mm["rich_max_context"], s.stream_c_max_patients or mm["rich_max_context"])
+        sizes = pr.stream_c_sizes(mm, s)
+        assert len(sizes) == s.stream_c_episodes and all(seed % 2 == 0 for seed, _ in sizes)
+        assert [n for _, n in sizes] == [
+            _sample_log_uniform_int(np.random.default_rng([s.seed, k + 1, 7927]), mm["rich_min_context"], hi)
+            for k in range(s.stream_c_episodes)]
+        assert len({seed for seed, _ in sizes}) == len(sizes)
+
+
+def test_stream_c_counts_binding_and_skipped_episodes(rich_cache, tmp_path):
+    from oci.longitudinal.rich_cache import RichRecordsEpisodeStore
+
+    # A record program reading a disease slot binds only when every patient is from one cohort.
+    lib = _stream_c_library(tmp_path / "lib.json", 1.0, record_program(effect="disease_0"))
+    mm = small_mm(rich_prob=0.25)
+    sc = _stream_c(lib, rich_cache, mm, replace(TINY, stream_c_episodes=12, stream_c_effective_episodes=0))
+    n, bound = sc["episodes"], sc["bound"]["k"]
+    assert sc["status"] == "measured" and n == 12 and 0 < bound < n
+    assert bound == sc["one_cohort"]["k"] and sc["skipped"]["k"] == n - bound
+    assert sc["attempts"] == {"1": bound, "8": n - bound} and sc["failures"] == {"record_unreadable": 8 * (n - bound)}
+    assert sc["record_path"]["k"] == n and sc["kind"]["record"]["k"] == bound
+    assert sc["training_share"] == pytest.approx(0.25 * bound / n)
+    assert sc["distinct_programs"] == 1 and sc["program_collision"] == pytest.approx(1.0)
+    assert sc["effective"]["n"] == 0 and sc["split_patients"] == 1300 and sc["split_cohorts"] == 3
+    assert sum(sc["scope"][k]["k"] for k in pr.STREAM_C_SCOPES) == n
+    # Each episode as stream_c_episode records it, against the store's own selection.
+    store = RichRecordsEpisodeStore(rich_cache)
+    library = load_library(lib, use_cache=False)
+    for seed, n_ctx in pr.stream_c_sizes(mm, replace(TINY, stream_c_episodes=12)):
+        rec = pr.stream_c_episode(store, seed, n_ctx, 16, TINY, sampler=None, record_programs=list(
+            library.stream_c["record_programs"]), record_program_prob=1.0, within_cohort_prob=0.65)
+        sel, scope = store.select_patients(store.episode_rngs(seed)[0], n_ctx, 16, 0.65)
+        assert rec["n_patients"] == len(sel) and rec["scope"] == scope.split(":")[0]
+        assert rec["one_cohort"] == (len(np.unique(store.cohort_index[sel])) == 1) == rec["bound"]
+        if not rec["bound"]:
+            assert rec["reason"] == "attempts_exhausted" and rec["attempts"] == 8
+
+
+def test_stream_c_record_share_follows_the_library_probability(rich_cache, tmp_path):
+    mm = small_mm()
+    sizes = pr.stream_c_sizes(mm, TINY)
+    for prob in (0.0, 0.5, 1.0):
+        lib = _stream_c_library(tmp_path / f"lib{prob}.json", prob, record_program())
+        sc = _stream_c(lib, rich_cache, mm)
+        expected = sum(np.random.default_rng([seed, 4513]).random() < prob for seed, _ in sizes)
+        assert sc["record_path"]["k"] == expected and sc["record_program_prob"] == prob
+        assert sc["kind"]["record"]["k"] == sc["bound_by_path"]["record"]["k"] == expected
+        assert sc["source"]["record"]["k"] == expected
+        assert sc["source"]["grammar"]["k"] + sc["source"]["named"]["k"] == sc["kind"]["tabular_bound"]["k"]
+        assert pr.flat_metrics({"stream_c": sc})["stream_c.record_share"] == sc["kind"]["record"]["share"]
+    plain = _stream_c(write_library(tmp_path / "plain.json"), rich_cache, mm)
+    assert plain["record_programs"] == 0 and plain["record_path"]["k"] == 0 and plain["kind"]["record"]["k"] == 0
+
+
+def test_stream_c_effective_inputs_replay_record_and_bound_programs(rich_cache, tmp_path):
+    from oci.longitudinal.rich_cache import RichRecordsEpisodeStore
+    from oci.tabular_pfn.program_prior import (
+        library_record_programs,
+        sample_library_program,
+    )
+
+    lib = _stream_c_library(tmp_path / "lib.json", 0.5, record_program())
+    s = replace(TINY, stream_c_episodes=10, stream_c_effective_episodes=10)
+    sc = _stream_c(lib, rich_cache, small_mm(), s)
+    eff = sc["effective"]
+    assert eff["n"] == sc["bound"]["k"] == 10
+    assert eff["replay_mismatches"] == 0 and eff["episode_mismatches"] == 0
+    rec, tab = eff["by_kind"]["record"], eff["by_kind"]["tabular_bound"]
+    assert rec["n"] > 0 and tab["n"] > 0 and rec["n"] + tab["n"] == 10
+    # Treatment reads ecog, the effect reads ses_barrier_score, and nothing feeds both equations.
+    assert rec["t_ge1"]["share"] == 1.0 and rec["d_ge1"]["share"] == 1.0 and rec["conf_ge2"]["k"] == 0
+    assert set(eff["headline"]) >= set(pr.STREAM_C_EFFECTIVE_BY_KIND)
+    flat = pr.flat_metrics({"stream_c": sc})
+    assert flat["stream_c.effective.d_ge1"] == eff["headline"]["d_ge1"]["share"]
+    # One record-bound episode in detail: variables are the requires columns, and the recorded
+    # propensity and risks are the episode's own (a perturbed risk is a mismatch).
+    store = RichRecordsEpisodeStore(rich_cache)
+    library = load_library(lib, use_cache=False)
+    programs = library_record_programs(library)
+    seed, n_ctx = pr.stream_c_sizes(small_mm(), s)[0]
+    ep = pr.stream_c_episode(store, seed, n_ctx, 16, s, sampler=partial(sample_library_program, library),
+                             record_programs=programs, record_program_prob=1.0, within_cohort_prob=0.65,
+                             effective_rng=np.random.default_rng(3))
+    mech = ep["mechanism"]
+    assert ep["kind"] == "record" and mech["replay_ok"] and mech["episode_ok"] is True
+    assert [v["read_slots"] for v in mech["variables"]] == [["treatment"], ["outcome"], ["effect"]]
+    assert [(v["eff_t"], v["eff_d"]) for v in mech["variables"]] == [(True, False), (False, False), (False, True)]
+    drawn = store.episode_mechanism(seed, n_ctx, 16, record_programs=programs, record_program_prob=1.0)
+    sel, dgp = drawn["sel"], drawn["dgp"]
+    index = {name: j for j, name in enumerate(store.documented_columns)}
+    table = {name: store.documented[sel, index[name]] for name in ("ecog", "ldh", "ses_barrier_score")}
+    program = cp.canonicalize(dgp["bound_program"])
+    bad = dict(dgp, p0=dgp["p0"] + 1e-9)
+    assert pr.record_mechanism_sensitivity(program, table, len(sel), np.random.default_rng(3), s,
+                                           outcomes=dgp)["episode_ok"] is True
+    assert pr.record_mechanism_sensitivity(program, table, len(sel), np.random.default_rng(3), s,
+                                           outcomes=bad)["episode_ok"] is False
+
+
+def test_a_missing_or_unusable_rich_cache_is_a_missing_layer(rich_cache, tmp_path):
+    lib = write_library(tmp_path / "lib.json")
+    mm = small_mm()
+    no_dir = pr.profile_stream_c(str(lib), load_library(lib, use_cache=False), mm, TINY, cache_dir=None,
+                                 cache_source="multimodal_preset")
+    assert (no_dir["status"], no_dir["missing_reason"], no_dir["episodes"]) == ("missing", "no_rich_cache_dir", 0)
+    assert pr.stream_c_cache_dir({"rich_cache_dir": None}) == (None, "multimodal_preset")
+    assert _stream_c(lib, tmp_path / "absent", mm)["missing_reason"] == "no_cache_manifest"
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "manifest.json").write_text(json.dumps({"format": "other"}))
+    gone = _stream_c(lib, broken, mm)
+    assert gone["missing_reason"] == "cache_unreadable" and gone["error"] == "ValueError"
+    assert gone["cache"]["manifest_sha256"] == hashlib.sha256((broken / "manifest.json").read_bytes()).hexdigest()
+    # Stage-3 training refuses record programs that read columns the cache does not document.
+    odd = _stream_c_library(tmp_path / "odd.json", 0.5, record_program(effect="hnscc_p16"))
+    refused = _stream_c(odd, rich_cache, mm)
+    assert refused["missing_reason"] == "record_programs_read_undocumented_columns"
+    assert refused["record_programs_unreadable"] == 1
+    for layer in (no_dir, gone, refused):
+        assert pr.flat_metrics({"stream_c": layer}).get("stream_c.bound_rate") is None
+        assert pr._stream_c_markdown(layer)[0].startswith("## Stream C: not measured")
+        assert "status=missing" in pr._stream_c_console(layer)[0]
+
+
+def test_preset_and_override_rich_caches_resolve_like_training(tmp_path):
+    mm = pr.multimodal_preset(1)
+    preset_dir = (pr.REPO_ROOT / mm["rich_cache_dir"]).resolve()
+    assert pr.stream_c_cache_dir(mm) == (preset_dir, "multimodal_preset")
+    assert pr.stream_c_cache_dir(mm, preset_dir) == (preset_dir, "multimodal_preset")
+    assert pr.stream_c_cache_dir(mm, tmp_path) == (tmp_path.resolve(), "override")
+    assert pr.stream_c_cache_dir(dict(mm, rich_cache_dir=str(tmp_path)), tmp_path) == (tmp_path.resolve(),
+                                                                                        "multimodal_preset")
+
+
+# ---------------------------------------------------------------------------
 # Whole profiles, staleness, policy, and comparison
 
 
 @pytest.fixture(scope="module")
-def tiny_profile(tmp_path_factory):
+def tiny_profile(tmp_path_factory, rich_cache):
     path = write_library(tmp_path_factory.mktemp("lib") / "lib.json")
-    prof = pr.profile_library(path, round_number=1, label="fixture", settings=TINY, p_buckets=BUCKETS)
+    prof = pr.profile_library(path, round_number=1, label="fixture", settings=TINY, p_buckets=BUCKETS,
+                              rich_cache_dir=rich_cache)
     return path, prof
 
 
@@ -385,7 +626,9 @@ def test_profile_records_identity_and_settings(tiny_profile):
     assert prof["settings"]["grammar_draws"] == 30 and prof["grammar"]["n"] == 30
     assert prof["grammar"]["mechanism"]["replay_mismatches"] == 0
     assert prof["named"] and prof["stream_b"]["episodes"] == 1
-    assert set(prof["runtime_s"]) >= {"grammar", "named", "mixture", "stream_b", "total"}
+    assert prof["stream_c"]["episodes"] == 8 and prof["stream_c"]["status"] == "measured"
+    assert prof["stream_c"]["cache"]["source"] == "override"
+    assert set(prof["runtime_s"]) >= {"grammar", "named", "mixture", "stream_b", "stream_c", "total"}
     assert pr.profile_status(prof, path, round_number=1) == []
 
 
@@ -571,6 +814,159 @@ def test_markdown_and_json_round_trip(tiny_profile, tmp_path):
     assert saved["library"]["sha256"] == prof["library"]["sha256"]
     text = md_path.read_text()
     assert "## Grammar draws" in text and "## Repetition" in text and "## Stream B" in text
+    assert "## Stream C (episodes = 8" in text and "Effective inputs on bound Stream C draws" in text
+
+
+def _without_stream_c(prof: dict, reason: str = "no_cache_manifest") -> dict:
+    out = json.loads(json.dumps(prof))
+    sc = out["stream_c"]
+    out["stream_c"] = {"cache": dict(sc["cache"], manifest_sha256=None), "rich_prob": sc["rich_prob"],
+                       "status": "missing", "missing_reason": reason, "episodes": 0}
+    return out
+
+
+def _stream_c_tokens(problems: list[str]) -> list[str]:
+    return [p for p in problems if "stream_c" in p and not p.startswith("settings:")]
+
+
+def test_stream_c_is_required_for_a_freeze_audit_only_when_the_preset_trains_on_it(tiny_profile, tmp_path):
+    _, prof = tiny_profile
+    policy, _ = pr.load_policy(REPO / pr.POLICY_PATH)
+    assert prof["multimodal_preset"]["rich_prob"] > 0 and pr.stream_c_required(prof)
+    measured = pr.audit_problems(prof, policy)
+    assert "stream_c_cache_override" in measured and not any(p.startswith("layers_missing") for p in measured)
+    on_preset = json.loads(json.dumps(prof))
+    on_preset["stream_c"]["cache"]["source"] = "multimodal_preset"
+    assert _stream_c_tokens(pr.audit_problems(on_preset, policy)) == []
+    missing = pr.audit_problems(_without_stream_c(prof), policy)
+    assert "layers_missing:stream_c" in missing and "stream_c_missing:no_cache_manifest" in missing
+    absent = json.loads(json.dumps(prof))
+    del absent["stream_c"]
+    assert "stream_c_missing:not_measured" in pr.audit_problems(absent, policy)
+    skipped = dict(_without_stream_c(prof), skipped=["stream_c"])
+    assert _stream_c_tokens(pr.audit_problems(skipped, policy)) == ["skipped:stream_c"]
+    for case in (_without_stream_c(prof), absent):
+        case["multimodal_preset"]["rich_prob"] = 0.0
+        assert not pr.stream_c_required(case)
+        assert _stream_c_tokens(pr.audit_problems(case, policy)) == []
+    # The rest of a profile is measured when the cache is missing.
+    lib = write_library(tmp_path / "lib.json")
+    rest = pr.profile_library(lib, round_number=1, label="x", settings=replace(TINY, grammar_draws=4,
+                              effective_draws=1), p_buckets=BUCKETS, skip=("mixture", "stream_b"),
+                              rich_cache_dir=tmp_path / "absent")
+    assert rest["grammar"]["n"] == 4 and rest["stream_c"]["missing_reason"] == "no_cache_manifest"
+    assert "stream_c" in rest["runtime_s"] and "stream_c" not in rest["skipped"]
+    assert "## Stream C: not measured (no_cache_manifest)" in pr.profile_markdown(rest)
+
+
+def test_a_changed_rich_cache_makes_a_profile_stale(tiny_profile, rich_cache, tmp_path):
+    path, prof = tiny_profile
+    moved = json.loads(json.dumps(prof))
+    copy = tmp_path / "cache"
+    copy.mkdir()
+    (copy / "manifest.json").write_bytes((rich_cache / "manifest.json").read_bytes())
+    moved["stream_c"]["cache"]["dir"] = str(copy)
+    assert pr.profile_status(moved, path, round_number=1) == []
+    (copy / "manifest.json").write_bytes((rich_cache / "manifest.json").read_bytes() + b"\n")
+    assert pr.profile_status(moved, path, round_number=1) == ["rich_cache"]
+    (copy / "manifest.json").unlink()
+    assert pr.profile_status(moved, path, round_number=1) == ["rich_cache"]
+    # A profile whose cache was missing is stale once the cache appears.
+    missing = _without_stream_c(prof)
+    missing["stream_c"]["cache"]["dir"] = str(copy)
+    assert pr.profile_status(missing, path, round_number=1) == []
+    (copy / "manifest.json").write_bytes((rich_cache / "manifest.json").read_bytes())
+    assert pr.profile_status(missing, path, round_number=1) == ["rich_cache"]
+    # A rich_cache.py change is a code change.
+    assert "oci/longitudinal/rich_cache.py" in pr.SOURCE_FILES
+
+
+def test_comparisons_refuse_profiles_on_different_rich_caches(tiny_profile):
+    _, prof = tiny_profile
+    other = json.loads(json.dumps(prof))
+    other["label"] = "other"
+    result = pr.compare(prof, [other], None)
+    assert result["rich_cache_manifest_sha256"] == prof["stream_c"]["cache"]["manifest_sha256"]
+    rows = {row["metric"]: row for row in result["rows"]}
+    assert rows["stream_c.bound"]["baseline"] == prof["stream_c"]["bound"]
+    assert rows["stream_c.effective.d_ge1"]["baseline"] == prof["stream_c"]["effective"]["headline"]["d_ge1"]
+    for changed in (dict(other["stream_c"]["cache"], manifest_sha256="0" * 64), None):
+        if changed is None:
+            other = _without_stream_c(other)
+        else:
+            other["stream_c"]["cache"] = changed
+        with pytest.raises(pr.ProfileError, match="different rich caches"):
+            pr.compare(prof, [other], None)
+    stale = dict(result, rich_cache_manifest_sha256="0" * 64)
+    found = pr.comparison_problems(stale, library_sha256=prof["library"]["sha256"], profile=prof, policy=None,
+                                   policy_sha256=None)
+    assert "comparison rich cache differs from the profile's" in found
+    found = pr.comparison_problems(result, library_sha256=prof["library"]["sha256"], profile=prof, policy=None,
+                                   policy_sha256=None)
+    assert "comparison rich cache differs from the profile's" not in found
+
+
+def test_the_stream_c_guardrail_rejects_a_lower_binding_rate_and_a_missing_layer(tiny_profile):
+    _, prof = tiny_profile
+    policy = json.loads((REPO / pr.POLICY_PATH).read_text())
+    names = list(policy["guardrails"])
+    assert names[names.index("stream_b.bound_rate") + 1] == "stream_c.bound_rate"
+    spec = policy["guardrails"]["stream_c.bound_rate"]
+    assert spec["max_decrease"] == 0.05 and spec["requires_layer"] == "stream_c"
+    assert "rich_prob > 0" in spec["note"]
+    only = {"guardrails": {"stream_c.bound_rate": policy["guardrails"]["stream_c.bound_rate"]}}
+    base = pr.flat_metrics(prof)
+    rate = base["stream_c.bound_rate"]
+    assert rate == prof["stream_c"]["bound"]["share"]
+    ev = {label: pr.evaluate_targets(dict(base, **{"stream_c.bound_rate": value}), only, base)
+          for label, value in (("down6", rate - 0.06), ("down4", rate - 0.04), ("missing", None))}
+    assert ev["down6"]["guardrails_ok"] is False and ev["down4"]["guardrails_ok"] is True
+    assert ev["missing"]["missing"] == ["guardrail:stream_c.bound_rate"]
+    no_layer = pr.flat_metrics(_without_stream_c(prof))
+    assert "stream_c.bound_rate" not in no_layer
+    ev["no_layer"] = pr.evaluate_targets(no_layer, only, base)
+    ranking = pr.rank_candidates(ev)
+    assert ranking["order"] == ["down4"]
+    assert ranking["rejected"]["missing"] == ranking["rejected"]["no_layer"] == [
+        "incomplete:guardrail:stream_c.bound_rate"]
+    assert ranking["rejected"]["down6"] == ["guardrail:stream_c.bound_rate"]
+    # Where training never draws Stream C the guardrail does not apply: no value is needed and
+    # a lower rate is not a failure.
+    assert pr.stream_c_required(prof) and pr.inapplicable_layers(prof) == ()
+    off = dict(json.loads(json.dumps(prof)))
+    off["multimodal_preset"] = dict(off["multimodal_preset"], rich_prob=0.0)
+    assert pr.inapplicable_layers(off) == ("stream_c",)
+    for label, metrics in (("no_layer", no_layer), ("down6", dict(base, **{"stream_c.bound_rate": rate - 0.06}))):
+        res = pr.evaluate_targets(metrics, only, base, inapplicable_layers=pr.inapplicable_layers(off))
+        assert res["missing"] == [] and res["guardrails_ok"] is None, label
+        assert res["guardrails"][0]["not_applicable"] is True and res["guardrails"][0]["ok"] is None
+
+
+def test_an_old_profile_without_stream_c_loads_renders_and_compares(tiny_profile, tmp_path):
+    path, prof = tiny_profile
+    old = json.loads(json.dumps(prof))
+    del old["stream_c"], old["runtime_s"]["stream_c"]
+    for key in ("stream_c_episodes", "stream_c_effective_episodes", "stream_c_max_patients"):
+        del old["settings"][key]
+    for key in [k for k in old["multimodal_preset"] if k.startswith("rich_")]:
+        del old["multimodal_preset"][key]
+    json_path, md_path = pr.save_profile(old, tmp_path)
+    loaded = json.loads(json_path.read_text())
+    assert pr.ProfileSettings.from_dict(loaded["settings"]).stream_c_episodes == pr.ProfileSettings().stream_c_episodes
+    assert "Stream C" not in md_path.read_text() and pr.console_lines(loaded)
+    assert not any(k.startswith("stream_c.") for k in pr.flat_metrics(loaded))
+    assert pr.profile_status(loaded, path) == []
+    policy, _ = pr.load_policy(REPO / pr.POLICY_PATH)
+    assert not pr.stream_c_required(loaded)
+    assert _stream_c_tokens(pr.audit_problems(loaded, policy)) == []
+    other = dict(json.loads(json.dumps(loaded)), label="other")
+    result = pr.compare(loaded, [other], policy)
+    assert result["rich_cache_manifest_sha256"] is None
+    assert {row["metric"]: row["baseline"] for row in result["rows"]}["stream_c.bound"] is None
+    # Its preset records no Stream C, so the Stream C guardrail does not apply to the comparison.
+    assert result["policy"]["other"]["missing"] == []
+    md = pr.comparison_markdown(result)
+    assert "stream_c.bound" in md and "| stream_c.bound_rate | - | - | max_decrease 0.05 | not applicable |" in md
 
 
 # ---------------------------------------------------------------------------
@@ -588,33 +984,44 @@ def _fake_repo(tmp_path: Path) -> RoundsEnv:
 
 
 FLAGS = ["--grammar-draws", "20", "--rows", "100", "--effective-draws", "4", "--mixture-draws", "8",
-         "--realized-draws", "4", "--context-sizes", "80", "--skip", "stream_b"]
+         "--realized-draws", "4", "--context-sizes", "80", "--skip", "stream_b", "--skip", "stream_c"]
 
 
 READY_FLAGS = ["--grammar-draws", "20", "--rows", "100", "--effective-draws", "4", "--mixture-draws", "8",
-               "--realized-draws", "4", "--context-sizes", "80", "--stream-b-episodes", "1",
+               "--realized-draws", "4", "--context-sizes", "80", "--stream-c-episodes", "4",
+               "--stream-c-effective-episodes", "2", "--stream-c-max-patients", "200", "--stream-b-episodes", "1",
                "--stream-b-max-patients", "60"]
 READY_SETTINGS = replace(pr.ProfileSettings(), grammar_draws=20, rows=100, effective_draws=4, mixture_draws=8,
-                         realized_draws=4, context_sizes=(80,), stream_b_episodes=1, stream_b_max_patients=60)
+                         realized_draws=4, context_sizes=(80,), stream_b_episodes=1, stream_b_max_patients=60,
+                         stream_c_episodes=4, stream_c_effective_episodes=2, stream_c_max_patients=200)
 #: A reduced policy whose measures a 20-draw profile always has (the gate logic, not the bands, is tested).
 READY_POLICY = {
     "targets": {"grammar.ge4_inputs": {"band": [0.2, 0.35], "tolerance": 0.05, "functional": "effective.any_ge4",
                                        "direction": "same"},
                 "mixture.p_le_10": {"band": [0.23, 0.37], "tolerance": 0.02}},
     "guardrails": {"grammar.intended_null": {"max_abs_change": 0.02}, "stream_b.bound_rate": {"max_decrease": 0.05},
-                   "cost.mean_nodes": {"max_ratio": 2.0}},
+                   "stream_c.bound_rate": {"max_decrease": 0.05}, "cost.mean_nodes": {"max_ratio": 2.0}},
     "max_top_level_mass_moved": 0.05,
 }
 
 
 @pytest.fixture
-def round_two(tmp_path, monkeypatch):
+def round_two(tmp_path, monkeypatch, rich_cache):
     """A fake repository with round 1's library, a round-2 library, a round-2 tabular preset, a
-    reduced policy, and the tiny profile settings standing in for the policy's standard ones."""
+    reduced policy, the tiny profile settings standing in for the policy's standard ones, and a
+    copy of the tiny rich cache as the multimodal preset's cache."""
 
+    import shutil
+
+    from oci.longitudinal import multimodal_pfn_presets as mm_presets
     from oci.tabular_pfn import presets as tabular_presets
 
     env = _fake_repo(tmp_path)
+    cache = shutil.copytree(rich_cache, tmp_path / "rich_cache")
+    mm_name = "MultimodalTabularPFN_programs_round01"
+    preset = json.loads(json.dumps(mm_presets.PRESETS[mm_name]))
+    preset["train"]["rich_cache_dir"] = str(cache)
+    monkeypatch.setitem(mm_presets.PRESETS, mm_name, preset)
     policy = json.loads((REPO / pr.POLICY_PATH).read_text())
     policy.update(READY_POLICY)
     policy_path = env.repo_root / pr.POLICY_PATH
@@ -706,6 +1113,68 @@ def test_freeze_readiness_pins_the_update_policy(round_two, capsys):
     assert _readiness(env, lib) == ["comparison rejects this library (round_02: guardrail:cost.mean_nodes)"]
     policy_path.unlink()
     assert "update policy missing (benchmarks/prior_rounds/update_policy.json)" in _readiness(env, lib)
+
+
+def test_freeze_readiness_needs_stream_c_on_the_presets_rich_cache(round_two, capsys, monkeypatch, tmp_path):
+    import shutil
+
+    from oci.longitudinal import multimodal_pfn_presets as mm_presets
+    from oci.rounds import state
+
+    env, base, lib, _ = round_two
+    state.log_event(env, "library_frozen", 1, library_sha256=hashlib.sha256(base.read_bytes()).hexdigest())
+    assert cli.main(["library", "profile", "--round", "2", "--against", "1", *READY_FLAGS], env=env) == 0
+    out = capsys.readouterr().out
+    cache = Path(mm_presets.PRESETS["MultimodalTabularPFN_programs_round01"]["train"]["rich_cache_dir"])
+    sha = hashlib.sha256((cache / "manifest.json").read_bytes()).hexdigest()
+    assert f"stream_c cache_sha256={sha[:16]} source=multimodal_preset" in out and "stream_c effective n=" in out
+    assert _readiness(env, lib) == []
+    folder = env.repo_root / pr.PROFILE_DIR / "round_02"
+    assert json.loads((folder / "comparison.json").read_text())["rich_cache_manifest_sha256"] == sha
+    # A changed cache makes the profile stale.
+    manifest = (cache / "manifest.json").read_bytes()
+    (cache / "manifest.json").write_bytes(manifest + b"\n")
+    assert "profile stale (rich_cache)" in _readiness(env, lib)
+    (cache / "manifest.json").write_bytes(manifest)
+    assert _readiness(env, lib) == []
+    # Another cache (--rich-cache-dir) is not a freeze audit, even with the same contents.
+    other = shutil.copytree(cache, tmp_path / "other_cache")
+    assert cli.main(["library", "profile", "--round", "2", "--against", "1", *READY_FLAGS, "--rich-cache-dir",
+                     str(other)], env=env) == 0
+    assert "source=override" in capsys.readouterr().out
+    assert "profile incomplete (stream_c_cache_override)" in _readiness(env, lib)
+    # Without the preset's cache, the layer is missing and the comparison cannot rank the library.
+    preset = json.loads(json.dumps(mm_presets.PRESETS["MultimodalTabularPFN_programs_round01"]))
+    preset["train"]["rich_cache_dir"] = str(tmp_path / "absent")
+    monkeypatch.setitem(mm_presets.PRESETS, "MultimodalTabularPFN_programs_round01", preset)
+    assert cli.main(["library", "profile", "--round", "2", "--against", "1", *READY_FLAGS], env=env) == 0
+    assert "status=missing reason=no_cache_manifest" in capsys.readouterr().out
+    found = _readiness(env, lib)
+    assert "profile incomplete (layers_missing:stream_c; stream_c_missing:no_cache_manifest)" in found
+    assert "comparison rejects this library (round_02: incomplete:guardrail:stream_c.bound_rate)" in found
+
+
+def test_cli_stream_c_prints_aggregates_and_hashes_only_and_reuses_on_one_cache(tmp_path, capsys, rich_cache):
+    import shutil
+
+    env = _fake_repo(tmp_path)
+    _stream_c_library(env.library_path(1), 0.5, record_program(), record_program("frailty_count", "ldh", "disease_0"))
+    flags = [*FLAGS[:-2], "--stream-c-episodes", "6", "--stream-c-effective-episodes", "3",
+             "--stream-c-max-patients", "200"]
+    assert cli.main(["library", "profile", "--round", "1", "--rich-cache-dir", str(rich_cache), *flags], env=env) == 0
+    out = capsys.readouterr().out
+    assert "stream_c cache_sha256=" in out and "source=override" in out and "episodes=6" in out
+    assert "reused=no" in out
+    for name in ("ecog", "ldh", "ses_barrier", "frailty", "disease_", "fixture_record", "rec0", "rec1", "wsum("):
+        assert name not in out, name
+    assert not re.search(r"\bc\d+[A-Z]", out)
+    saved = json.loads((env.repo_root / pr.PROFILE_DIR / "round_01" / "round_01.json").read_text())
+    assert saved["stream_c"]["episodes"] == 6 and saved["settings"]["stream_c_episodes"] == 6
+    assert cli.main(["library", "profile", "--round", "1", "--rich-cache-dir", str(rich_cache), *flags], env=env) == 0
+    assert "reused=yes" in capsys.readouterr().out
+    other = shutil.copytree(rich_cache, tmp_path / "other")
+    assert cli.main(["library", "profile", "--round", "1", "--rich-cache-dir", str(other), *flags], env=env) == 0
+    assert "reused=no" in capsys.readouterr().out
 
 
 def test_against_keeps_an_explicit_candidate_that_is_the_previous_library(tmp_path, capsys, monkeypatch):
