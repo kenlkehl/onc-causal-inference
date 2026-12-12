@@ -163,7 +163,10 @@ class Patients:
 
 
 def arm_pooling(arm: str):
-    return ("max", None) if arm == "max" else ("lme", float(arm.split("_")[1]))
+    """Pooling of an arm label. A prefix before the last '-' only names the experiment
+    (e.g. ``l0-max`` = max pooling fitted with lambda = 0)."""
+    base = arm.rsplit("-", 1)[-1]
+    return ("max", None) if base == "max" else ("lme", float(base.split("_")[1]))
 
 
 # ------------------------------------------------------------------- initialization
@@ -254,7 +257,7 @@ def fit_arm(train: Patients, q0, lam_fraction: float, arm: str, cfg, seed: int):
     lam = lam_fraction * lam_max
     queries = torch.nn.Parameter(q0.clone())
     optimizer = torch.optim.AdamW([queries], **_adamw_parameters(cfg))
-    model, history = None, []
+    model, history, diagnostics = None, [], []
     for _ in range(int(cfg.epochs)):
         optimizer.zero_grad(set_to_none=True)
         normalized = F.normalize(queries, dim=1)
@@ -265,7 +268,15 @@ def fit_arm(train: Patients, q0, lam_fraction: float, arm: str, cfg, seed: int):
         beta = torch.tensor(model.coefficients, dtype=torch.float32, device=x.device)
         dina_loss = dina.torch_loss(train.y, train.t, train.a, train.nu, model.intercept + x @ beta)
         loss = dina_loss + query_regularizer(normalized, z, q0, cfg)
+        # Diagnostics only (no effect on the update): per-query gradient norms of the DINA
+        # data term (exactly 0 for a query with beta_k = 0) and of the full objective.
+        dina_grad = torch.autograd.grad(dina_loss, queries, retain_graph=True)[0]
         loss.backward()
+        diagnostics.append(np.concatenate([
+            [float(np.linalg.norm(model.coefficients))],
+            torch.linalg.vector_norm(dina_grad, dim=1).detach().cpu().numpy(),
+            torch.linalg.vector_norm(queries.grad, dim=1).detach().cpu().numpy(),
+        ]))
         torch.nn.utils.clip_grad_norm_([queries], max_norm=float(cfg.gradient_clip_norm))
         optimizer.step()
         with torch.no_grad():  # unit norm and bounded drift from Q0, as in Method 10
@@ -282,11 +293,15 @@ def fit_arm(train: Patients, q0, lam_fraction: float, arm: str, cfg, seed: int):
         final = F.normalize(queries, dim=1).detach().clone()
         x, center, scale = _standardize(train.pooled(final, pooling, temperature))
     model = beta_step(x.cpu().numpy(), train, lam, model)
+    train_loss = dina.loss(train.y_np, train.t_np, train.dn["a"], train.dn["nu"],
+                           model.intercept + x.cpu().numpy() @ np.asarray(model.coefficients, float)).mean()
     return {
         "queries": final.cpu(), "q0": q0, "beta0": float(model.intercept),
         "beta": np.asarray(model.coefficients, float), "center": center.cpu(), "scale": scale.cpu(),
         "lambda": float(lam), "lambda_max": float(lam_max), "lambda_fraction": float(lam_fraction),
-        "history": np.asarray(history, float), "arm": arm,
+        "history": np.asarray(history, float), "arm": arm, "train_dina_loss": float(train_loss),
+        # columns: ||beta||_2, then K per-query DINA-term gradient norms, then K full-objective norms
+        "diagnostics": np.asarray(diagnostics, float).reshape(len(diagnostics), 1 + 2 * len(q0)),
         "drift": torch.linalg.vector_norm(final - q0, dim=1).cpu().numpy(),
     }
 
@@ -328,6 +343,23 @@ def ranking_rows(heldout: Patients, queries: np.ndarray, query_ids=None, **label
             "cosine_score": cos[np.arange(len(cos)), best],
         }
     )
+    for key, value in labels.items():
+        frame.insert(0, key, value)
+    return frame
+
+
+def query_top_rows(heldout: Patients, queries: np.ndarray, top: int = 50, **labels) -> pd.DataFrame:
+    """Each query's own top held-out chunks by raw cosine (per-query identity profile)."""
+    with torch.no_grad():
+        q = torch.as_tensor(np.asarray(queries, np.float32), device=heldout.H.device)
+        cos = (heldout.H @ q.T).cpu().numpy()
+    frames = []
+    for k in range(cos.shape[1]):
+        order = np.lexsort((heldout.chunk_ids, -cos[:, k]))[:top]
+        frames.append(pd.DataFrame({"query_id": k, "rank": np.arange(1, len(order) + 1),
+                                    "patient_row": heldout.rows[heldout.owner[order]],
+                                    "chunk_id": heldout.chunk_ids[order], "cosine_score": cos[order, k]}))
+    frame = pd.concat(frames, ignore_index=True)
     for key, value in labels.items():
         frame.insert(0, key, value)
     return frame
@@ -409,9 +441,11 @@ def run_repeat(seed, args, arms, fractions, fitted_fractions, fingerprint, cohor
     # Inner CV over Method 10's query subfolds: choose lambda per arm by held-out DINA loss.
     inner_loss = {arm: np.zeros((args.inner_folds, len(fractions))) for arm in arms}
     seconds = {arm: {"inner_cv": 0.0, "refit": 0.0} for arm in arms}
+    inner_constant = np.zeros(args.inner_folds)
     for j, (inner_train, valid) in enumerate(inner_sets, start=1):
         q0 = initial_queries(inner_train, cfg, base_seed + j)
         null_loss = constant_dina_loss(inner_train, valid)
+        inner_constant[j - 1] = null_loss
         for arm in arms:
             for f, fraction in enumerate(fractions):
                 if fraction == NULL:
@@ -426,6 +460,7 @@ def run_repeat(seed, args, arms, fractions, fitted_fractions, fingerprint, cohor
     # Refit on all outer-training rows with each arm's selected lambda; score outer held-out rows.
     q0 = initial_queries(train, cfg, base_seed)
     rankings = [ranking_rows(heldout, q0.cpu().numpy(), **tag, arm="init", variant="all")]
+    query_top = [query_top_rows(heldout, q0.cpu().numpy(), **tag, arm="init")]
     params, summary = {"q0": q0.cpu().numpy()}, []
     for arm in arms:
         mean_loss = inner_loss[arm].mean(axis=0)
@@ -443,7 +478,8 @@ def run_repeat(seed, args, arms, fractions, fitted_fractions, fingerprint, cohor
             fit["beta0"] = float(dina.constant_effect(train.y_np, train.t_np, train.dn["a"], train.dn["nu"]))
         selected, queries = np.abs(fit["beta"]) > ZERO_TOL, fit["queries"].numpy()
         rankings.extend(arm_rankings(heldout, fit, **tag))
-        for key in ("queries", "beta", "drift", "history"):
+        query_top.append(query_top_rows(heldout, queries, **tag, arm=arm))
+        for key in ("queries", "beta", "drift", "history", "diagnostics"):
             params[f"{arm}__{key}"] = np.asarray(fit[key])
         params[f"{arm}__beta0"] = np.asarray(fit["beta0"])
         params[f"{arm}__selected"] = selected
@@ -460,6 +496,16 @@ def run_repeat(seed, args, arms, fractions, fitted_fractions, fingerprint, cohor
             "heldout_constant_dina_loss": constant_dina_loss(train, heldout),
             "train_dina_loss_first_last": ([float(fit["history"][0, 0]), float(fit["history"][-1, 0])]
                                            if len(fit["history"]) else None),
+            "train_dina_loss": fit["train_dina_loss"],
+            "train_constant_dina_loss": constant_dina_loss(train, train),
+            "inner_cv_constant_loss": float(inner_constant.mean()),
+            "beta_l2": float(np.linalg.norm(fit["beta"])), "beta_max_abs": float(np.max(np.abs(fit["beta"]))),
+            "dina_grad_norm_first_last": ([float(fit["diagnostics"][0, 1:1 + len(queries)].mean()),
+                                           float(fit["diagnostics"][-1, 1:1 + len(queries)].mean())]
+                                          if len(fit["diagnostics"]) else None),
+            "total_grad_norm_first_last": ([float(fit["diagnostics"][0, 1 + len(queries):].mean()),
+                                            float(fit["diagnostics"][-1, 1 + len(queries):].mean())]
+                                           if len(fit["diagnostics"]) else None),
             "max_query_cosine": float(np.max(np.triu(queries @ queries.T, 1))),
             "inner_cv_seconds": round(seconds[arm]["inner_cv"], 1), "refit_seconds": round(seconds[arm]["refit"], 1),
         })
@@ -468,6 +514,7 @@ def run_repeat(seed, args, arms, fractions, fitted_fractions, fingerprint, cohor
         rankings.append(ranking_rows(heldout, stored["effect_queries"], **tag, arm="original_m10", variant="all"))
 
     pd.concat([r for r in rankings if len(r)], ignore_index=True).to_parquet(f"{stem}_rankings.parquet", index=False)
+    pd.concat(query_top, ignore_index=True).to_parquet(f"{stem}_query_top.parquet", index=False)
     np.savez_compressed(f"{stem}_params.npz", **params)
     # The summary is written last: its presence marks the repeat complete.
     Path(f"{stem}_summary.json").write_text(json.dumps(

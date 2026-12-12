@@ -254,3 +254,108 @@ def test_nuisances_are_out_of_fold():  # (vi)
             assert train == fit_rows and other == heldout_rows, path.name
         else:
             assert train | other == fit_rows and not ((train | other) & heldout_rows), path.name
+
+
+# ------------------------------------------------------------- no-LASSO follow-up
+def test_lambda_zero_restores_dina_gradient():
+    """The L1 gate: with every beta_k = 0 the DINA term sends no gradient to the queries;
+    lambda = 0 keeps the coefficients nonzero and the gradient flowing."""
+    assert rq.arm_pooling("l0-lme_0.05") == ("lme", 0.05) and rq.arm_pooling("l0-max") == ("max", None)
+    train, _ = synthetic_training()
+    q0 = rq.initial_queries(train, CFG, seed=3)
+    free = rq.fit_arm(train, q0, 0.0, "l0-max", CFG, seed=3)
+    gated = rq.fit_arm(train, q0, 50.0, "max", CFG, seed=3)
+    k = len(q0)
+    assert free["lambda"] == 0.0 and np.all(np.abs(free["beta"]) > rq.ZERO_TOL)
+    assert free["diagnostics"].shape == (CFG.epochs, 1 + 2 * k)
+    assert np.all(free["diagnostics"][:, 1:1 + k] > 0)
+    assert np.all(gated["beta"] == 0) and np.all(gated["diagnostics"][:, 1:1 + k] == 0)
+    assert np.all(gated["diagnostics"][:, 1 + k:] > 0)  # R(Q) still moves the queries
+    assert free["train_dina_loss"] <= rq.constant_dina_loss(train, train) + 1e-9
+    frozen = rq.fit_arm(train, q0, 0.0, "q0l0-max", Cfg({**CFG, "epochs": 0}), seed=3)
+    assert torch.equal(frozen["queries"], torch.nn.functional.normalize(q0, dim=1)) and frozen["diagnostics"].shape == (0, 1 + 2 * k)
+
+
+def test_query_top_rows_are_each_querys_own_ranking():
+    heldout = fake_patients([np.eye(4)[:2], np.eye(4)[2:]])
+    frame = rq.query_top_rows(heldout, np.eye(4)[[0, 3]], top=2, arm="l0-max")
+    assert frame.groupby("query_id").chunk_id.first().tolist() == [5000, 5003]
+    assert frame.groupby("query_id").size().tolist() == [2, 2]
+
+
+def test_macro_modifier_metrics():
+    base = pd.DataFrame({"chunk_id": np.arange(200), "patient_row": np.arange(200) // 2})
+    base["L_a"] = base.chunk_id < 100          # common: prevalence 0.5
+    base["L_b"] = base.chunk_id % 20 == 0      # rare: prevalence 0.05
+    base["L_any"] = base.L_a | base.L_b
+    ranked = base.assign(cosine_score=-base.chunk_id.astype(float), query_index=base.chunk_id % 3)
+    m = ev.list_metrics(ranked, ["a", "b"], base)
+    assert m["R@20_b"] == pytest.approx(1 / 10) and m["R@20_a"] == pytest.approx(20 / 100)
+    assert m["macro_R@20"] == pytest.approx((0.2 + 0.1) / 2)
+    assert m["enrich@50_a"] == pytest.approx(2.0) and m["enrich@50_b"] == pytest.approx((3 / 50) / 0.05)
+    assert m["macro_enrich@50"] == pytest.approx((2.0 + 1.2) / 2) and m["distinct_queries@50"] == 3
+    empty = ev.empty_metrics(["a", "b"], base)
+    assert empty["macro_enrich@50"] == 0 and empty["macro_R@50"] == 0 and np.isnan(empty["macro_AP"])
+
+
+def _write_job(out, tag, arms, code, rng, init_shift=0.0, with_query_top=False):
+    chunks = np.arange(200 * (tag["outer_fold"] - 1), 200 * tag["outer_fold"])
+    frames, fits, tops = [], [], []
+    for arm, variant in [("init", "all")] + [(a, v) for a in arms for v in ("selected", "all")]:
+        score = rng.random(200) + (init_shift if arm == "init" else 0.0)
+        frames.append(pd.DataFrame({**tag, "arm": arm, "variant": variant, "patient_row": chunks // 4,
+                                    "chunk_id": chunks, "query_index": rng.integers(0, 3, 200), "cosine_score": score}))
+    for arm in ["init", *arms]:
+        for q in range(3):
+            tops.append(pd.DataFrame({**tag, "arm": arm, "query_id": q, "rank": np.arange(1, 51),
+                                      "patient_row": chunks[:50] // 4, "chunk_id": rng.permutation(chunks)[:50],
+                                      "cosine_score": np.linspace(1, 0, 50)}))
+    for arm in arms:
+        fits.append({**tag, "arm": arm, "lambda_fraction": 0.0, "null_chosen": False, "n_active": 3,
+                     "zero_active_queries": False, "inner_cv_loss": 0.6, "heldout_dina_loss": 0.6 + rng.random() / 100,
+                     "heldout_constant_dina_loss": 0.6, "mean_drift": 0.3, "max_query_cosine": 0.5,
+                     "inner_cv_seconds": 1.0, "refit_seconds": 1.0, "train_dina_loss": 0.55,
+                     "train_constant_dina_loss": 0.6, "inner_cv_constant_loss": 0.6, "beta_l2": 0.4,
+                     "dina_grad_norm_first_last": [1e-3, 2e-4]})
+    stem = out / f"c_outer{tag['outer_fold']}_seed{tag['repeat']}"
+    pd.concat(frames).to_parquet(f"{stem}_rankings.parquet")
+    if with_query_top:
+        pd.concat(tops).to_parquet(f"{stem}_query_top.parquet")
+    np.savez(f"{stem}_params.npz", q0=np.zeros((2, 3)))
+    Path(f"{stem}_summary.json").write_text(json.dumps(
+        {"job": tag, "arms": list(arms), "lambda_fractions": [0.0], "seconds": 1, "heldout_patients": 50,
+         "heldout_eligible_chunks": 200, "witness_config": {}, "dropped_query_config_keys": {}, "code": code,
+         "fits": fits}))
+
+
+def test_evaluate_followup_across_code_versions(tmp_path):
+    rng = np.random.default_rng(6)
+    labels = pd.DataFrame({"chunk_id": np.arange(800), "chunk_text": "x", "L_a": rng.random(800) < 0.4,
+                           "L_b": rng.random(800) < 0.1})
+    labels["L_any"] = labels.L_a | labels.L_b
+    labels.to_parquet(tmp_path / "labels.parquet")
+    new, old = tmp_path / "results_l0", tmp_path / "results_primary"
+    new.mkdir(), old.mkdir()
+    for fold in (1, 2, 3):
+        for rep in (0, 1):
+            tag = {"cohort": "c", "outer_fold": fold, "repeat": rep}
+            _write_job(new, tag, ("l0-max", "l0-lme_0.05"), {"v": 2}, rng, with_query_top=True)
+            _write_job(old, tag, ("max", "lme_0.05"), {"v": 1}, rng, init_shift=10.0)
+    cmd = [sys.executable, str(HERE / "evaluate.py"), "--results-dir", str(new), str(old), "--out-dir",
+           str(tmp_path / "eval"), "--labels", f"c={tmp_path / 'labels.parquet'}", "--bootstrap", "10"]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    ranking = pd.read_parquet(tmp_path / "eval/heldout_chunk_ranking.parquet")
+    assert ranking.loc[ranking.arm == "init", "cosine_score"].max() < 2  # init lists come whole from the first dir
+    mp = pd.read_csv(tmp_path / "eval/metric_paired_differences.csv")
+    assert {"init/all:l0-max/all", "max/all:l0-max/all", "l0-max/all:l0-lme_0.05/all"} <= set(mp.spec)
+    assert (mp[mp.metric == "macro_enrich@50"].pairs == 6).all()
+    red = pd.read_csv(tmp_path / "eval/query_redundancy.csv")
+    assert set(red.arm) == {"init", "l0-max", "l0-lme_0.05"} and len(red) == 18
+    text = (tmp_path / "eval/paired_comparison.md").read_text()
+    assert "No-LASSO follow-up: go/no-go" in text and "**Overall:" in text
+    study = json.loads((tmp_path / "eval/study_config.json").read_text())
+    assert len(study["code_by_results_dir"]) == 2
+    # A directory that mixes code versions is refused.
+    _write_job(new, {"cohort": "c", "outer_fold": 4, "repeat": 0}, ("l0-max",), {"v": 3}, rng)
+    assert subprocess.run(cmd, capture_output=True, text=True).returncode != 0

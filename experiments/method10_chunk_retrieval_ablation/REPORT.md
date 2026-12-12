@@ -165,3 +165,105 @@ Ranges below are over the all-query, Q0, and original_m10 lists.
 - **Label audits:** `.../label_audit/`, `.../label_audit_fresh/`
 - **Code, tests, and the decisions fixed before results:** `experiments/method10_chunk_retrieval_ablation/`
   (`README.md`, `run_all.sh`).
+
+# Follow-up: DINA without LASSO (2026-12-11)
+
+## Bottom line
+
+- **Removing LASSO does not rescue the DINA query learner.** With lambda = 0, every coefficient
+  stays nonzero and the DINA gradient reaches the queries. Held-out retrieval then matches the
+  untrained Q0 but does not beat it, and held-out DINA loss is far worse than the constant-effect
+  model in every run. The preregistered verdict is **Harmful** for both arms in both cohorts, via
+  the loss clause.
+- **LASSO explains the first study's retrieval loss, not a lack of gain.** With beta = 0, the DINA
+  term sends no gradient to the queries. In the reproduced Max job, beta was 0 in all 120 epochs,
+  so only R(Q) moved the queries, out to the drift cap, and retrieval fell below Q0. With
+  lambda = 0, the queries still reach the drift cap, but they move in data-driven directions and
+  keep Q0-level retrieval.
+- **No generalizable effect signal at n = 800.** Even five unpenalized coefficients on the frozen
+  Q0 features do not beat the constant-effect model out of sample.
+- **Recommendation:** keep Q0 and production Method 10 as the baseline. Stop pursuing patient-level
+  DINA query learning unless there is a larger sample or a different objective.
+
+## Setup
+
+- The design was fixed in the README before the runs.
+- Same code path as the first study, with the lambda grid set to {0}: arms `l0-max` and
+  `l0-lme_0.05`. Q0 seeds, folds, nuisances, R(Q), drift cap and 120 epochs are unchanged.
+- Retrieval uses all five queries.
+- Runs: 2 cohorts x 5 folds x 5 repeats.
+- Engineering pass (one fold, one seed per cohort, no labels): losses finite, gradients nonzero,
+  drift within the cap.
+- **New primary metric:** `macro_enrich@50`, the per-modifier P@50 divided by the modifier's
+  held-out prevalence, averaged over modifiers with equal weight. For PD-L1 it equals lift@50.
+- Intervals are fold-level t-intervals (4 df).
+
+## Results (all-query lists, mean of 25 paired runs)
+
+| list | five-mod macro enrich@50 | P@50 | macro AP | PD-L1 enrich@50 | P@50 | AP |
+|---|---|---|---|---|---|---|
+| Q0 (untrained) | 0.751 | 0.966 | 0.366 | 1.555 | 0.545 | 0.432 |
+| DINA + LASSO, max | 0.653 | 0.910 | 0.351 | 1.355 | 0.475 | 0.417 |
+| DINA + LASSO, lme_0.05 | 0.680 | 0.928 | 0.350 | 1.282 | 0.450 | 0.414 |
+| **DINA lambda = 0, max** | 0.761 | 0.968 | 0.366 | 1.524 | 0.534 | 0.442 |
+| **DINA lambda = 0, lme_0.05** | 0.754 | 0.958 | 0.370 | 1.271 | 0.446 | 0.423 |
+| production Method 10 (5 runs) | 0.661 | 0.980 | 0.366 | 1.149 | 0.404 | 0.405 |
+
+**Primary contrasts: lambda = 0 minus Q0, macro_enrich@50**
+
+| cohort | arm | diff | fold-level 95% CI |
+|---|---|---|---|
+| five-modifier | max | +0.010 | [-0.077, 0.097] |
+| five-modifier | lme_0.05 | +0.003 | [-0.100, 0.107] |
+| PD-L1 | max | -0.030 | [-0.328, 0.268] |
+| PD-L1 | lme_0.05 | -0.283 | [-0.810, 0.244] |
+
+**Held-out DINA loss minus constant-effect loss (nats per patient)**
+
+| cohort | lambda = 0, max | lambda = 0, lme_0.05 | DINA + LASSO (max, lme) | Q0 + unpenalized beta (max, lme) |
+|---|---|---|---|---|
+| five-modifier | +0.575 [0.362, 0.789] | +0.152 [0.080, 0.224] | +0.000, +0.001 | +0.002, +0.002 |
+| PD-L1 | +1.075 [0.478, 1.672] | +0.347 [0.112, 0.583] | +0.000, +0.001 | +0.004, +0.002 |
+
+- **The lambda = 0 fits overfit.**
+  - Training loss falls 0.10–0.28 below the constant-effect model.
+  - Mean ||beta|| is 13–20, and up to 92 during training.
+  - The fits put large opposing coefficients on similar queries (maximum query cosine 0.83–0.86).
+- **The frozen-Q0 diagnostic** (`q0l0-*`; epochs 0, lambda 0):
+  - training loss improves by only 0.005–0.007;
+  - held-out loss is slightly worse, and every interval includes 0.
+- **lambda = 0 vs the LASSO fit:**
+  - macro enrichment +0.07 to +0.17, all intervals include 0;
+  - five-modifier macro AP +0.015 / +0.020, intervals above 0.
+- **Pooling with L1 removed:** lme_0.05 minus max on macro enrichment is -0.007 [-0.042, 0.028]
+  (five-modifier) and -0.253 [-0.633, 0.127] (PD-L1). There is no pooling advantage.
+
+**Per modifier (five-modifier cohort, all-query lists)**
+
+- **Which modifiers are found:** every list over-retrieves histology and EGFR (enrichment
+  1.0–1.6). Every list under-retrieves NLR (0.03–0.16) and hemoglobin (0.06–0.42), both *below
+  random*. lambda = 0 does not change this.
+- **Distinct queries, overlapping concepts:** the five queries' own top-50 chunk sets barely
+  overlap (Jaccard <= 0.04), yet their dominant modifiers cover only about 2.8 of the 5.
+- **Best single query:** for NLR and hemoglobin it reaches an enrichment of only 1.1–1.3.
+
+## Caveats
+
+- **The DINA + LASSO references come from the earlier code version.** The changed code was
+  checked by rerunning one job (five-modifier, outer 1, seed 0):
+  - Q0 matched to 1.5e-8;
+  - inner CV picked the same lambda, with the same beta support;
+  - inner losses differed only at the small-lambda candidates, which overfit and amplify GPU
+    floating-point nondeterminism.
+- **The `q0l0` runs used a later revision.** It differs only by a shape fix for the epochs = 0
+  path.
+- **The go/no-go thresholds are decision principles, not calibrated tests.**
+- **The production Method 10 row has 5 runs** (repeat 0 only).
+
+## Files (follow-up)
+
+- `.../<cohort>/evaluation_nolasso/`: `paired_comparison.md` (with the go/no-go table),
+  `metric_paired_differences.csv`, `excess_dina_loss.csv`, `query_identity.csv`,
+  `query_redundancy.csv`, `fold_metrics.csv`, `study_config.json`
+- `.../<cohort>/results_nolasso/`, `results_q0l0/`, `engineering_nolasso/`
+- `.../five_conf_five_mod/repro_lasso/`
