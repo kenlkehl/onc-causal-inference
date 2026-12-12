@@ -226,7 +226,9 @@ Both input files use `patient_id` and sequence columns for `notes`, `labs`,
 day (`day_from_index <= 0`), and `delta_years` is optional. Every note needs a day: either
 every note of a patient carries `day_from_index`, or every note carries an ISO `date`
 (`YYYY-MM-DD`, read as days before the patient's latest note); the note encoder refuses other
-patients (`compute_note_days` in `oci/longitudinal/note_numbers.py`) rather than invent days.
+patients (`compute_note_days` in `oci/longitudinal/note_numbers.py`) rather than invent days,
+and refuses a note with `day_from_index > 0` (after the index day). The note timeline and
+cadence columns read their days by the same rule (`note_relative_days`).
 Context also requires
 `treatment_indicator` and `outcome_indicator`. Patient IDs must be unique within each
 file and disjoint across files; context and query files may use different Arrow ID
@@ -254,10 +256,14 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
      `NumKM` (`tau = 0.70`) + `192`-d context-only correlation-deduplicated clinical TF-IDF (`max_corr = 0.60`).
      Handles every partial modality subset cleanly (`notes_only`, `longitudinal`, `longitudinal_no_pros`,
      `pros_only`, `labs_only`). Its note-timeline columns (span, notes in the last 90 and 180 days) read
-     each note's `day_from_index`, falling back to ISO `date`
-     (`ExplicitFeatureConfig.note_timeline_day_from_index=True`); every other preset, including
+     every note's `day_from_index`, or every note's ISO `date`, by the note encoder's rule
+     (`ExplicitFeatureConfig.note_timeline_day_from_index=True`; `note_numbers.note_relative_days`);
+     every other preset, including
      `sent_256_num_128_tfidf_192` of the archived `MultimodalTabularPFN_2026-12-03` recipe, reads ISO
-     dates only, as its checkpoints were trained.
+     dates only, as its checkpoints were trained. The note encoder and the timeline and cadence
+     columns refuse a patient with a note without a usable day; `precompute_cohort_raw_features`
+     takes `undated_note_days="synthetic_spacing"` (the 30-day fill) for callers that flag such
+     results.
    - **Presence features use pretreatment events only:** `patient_presence_vector`,
      `modality_presence_stats`, `day_presence_stats`, `acute_encounter_presence_stats`,
      `cross_modal_presence_vector`, and `note_cadence_stats` raise `ValueError` on any event with
@@ -280,8 +286,8 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
      pooled embeddings, and the `[MASK]` anchors of every window), and numbers are parsed clause
      by clause within each chunk (`chunk_number_mentions`). On the Stream-A `mmai/v23` charts the
      selected chunks hold 96% of the note text (clauses: 46%); on the `heldout_2026-12-09` pilot,
-     all of it. The prior rounds' explicit-feature methods and the archived
-     `MultimodalTabularPFN_programs_round01_v23chunks64_2026-12-10` recipe use this preset.
+     all of it. The archived `MultimodalTabularPFN_programs_round01_v23chunks64_2026-12-10` recipe
+     uses this preset.
    - **Long records (`multimodal_presence_chunks64_rich_2026-12-11`).** The
      `multimodal_presence_chunks64_2026-12-10` columns, set up for records of about 35 notes and
      12,000 words per patient (`docs/design_notes/record_realism_targets_2026-12-11.md`):
@@ -305,6 +311,11 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
        `tests/test_rich_stream_c.py`.
      - *Chunk stream.* `note_chunk_stream = True` adds every kept chunk's embedding, with its note,
        to the note stream, which the learned within-note pooling of Stage 3 reads.
+     - *Evaluation.* The prior rounds' explicit-feature methods (`oci.rounds.methods.ROUND_FEATURE_PRESET`)
+       use this preset on the `heldout_bench` records, and a `MultimodalTabularPFN` checkpoint is
+       always featurized with its own training preset. The sealed adapters apply the same
+       retention check to every cohort (context and query patients) and write each cohort's
+       retention beside its predictions (`docs/pfn_evaluation.md`).
 
      On a fake-writer `rich_records_v1` corpus (120 patients; 343 units per patient at the
      median, 644 at the 90th percentile, 1,459 at most), a cap of 320 keeps 50% of the units of
@@ -376,7 +387,10 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
    - **Chunked cache (`artifacts/mmai_v23_multimodal_cache_chunks64`):** `python -m oci.longitudinal.mmai_v23 prepare
      --note-chunk-tokens 64` (`NOTE_CHUNK_TOKENS=64` for the H200 script) builds the cache from
      64-token note chunks, encoded without truncation; its `manifest.json` records
-     `note_chunk_tokens` and `sent_max_length`. Stage 3 checks that the training and validation
+     `note_chunk_tokens` and `sent_max_length`. Every note needs a day: `--undated-note-days`
+     (default `error`) stops the build at a patient with a note without a usable day, and
+     `synthetic_spacing` gives such notes the 30-day fill; the manifest records the policy
+     (`undated_note_days`). Stage 3 checks that the training and validation
      caches were built with its feature preset's `note_chunk_tokens` and stops otherwise
      (`check_v23_cache_note_units`); a cache without the field counts as clause units.
      `MultimodalTabularPFN_programs_round01` and the archived

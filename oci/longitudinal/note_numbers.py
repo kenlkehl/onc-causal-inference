@@ -206,31 +206,28 @@ def _parse_note_day_ordinal(date_val: Any) -> float | None:
         return None
 
 
-#: How :func:`compute_note_days` treats notes without a usable day: ``"error"`` (the default)
-#: refuses them; ``"synthetic_spacing"`` gives each undated note a day 30 days before the next
-#: note's slot, ending on day zero (the earlier behavior, for callers that flag such results).
+#: How :func:`compute_note_days` and :func:`note_relative_days` treat notes without a usable
+#: day: ``"error"`` (the default) refuses them; ``"synthetic_spacing"`` gives each undated note a
+#: day 30 days before the next note's slot, ending on day zero (the earlier behavior, for callers
+#: that flag such results).
 UNDATED_NOTE_DAY_POLICIES = ("error", "synthetic_spacing")
 
 
-def compute_note_days(notes: Sequence[Any], *, undated: str = "error") -> list[float]:
-    """Return chronological non-positive ``day_from_index`` values (one per non-empty note).
+def _positions(indices: Sequence[int]) -> str:
+    return f"{list(indices[:20])}{' ...' if len(indices) > 20 else ''}"
 
-    The days are each note's ``day_from_index`` when every note has a finite one; otherwise,
-    when every note has an ISO ``date`` (``YYYY-MM-DD``), the days before the latest note's
-    date. Any other record has notes without a usable day: ``undated="error"`` raises a
-    ``ValueError`` naming their positions (no note text), and ``undated="synthetic_spacing"``
-    keeps the earlier fill (each undated note 30 days per position before the last note, dated
-    notes on their dates). Days are then made non-decreasing and at most zero.
+
+def _resolve_note_days(valid_notes: Sequence[Any], undated: str) -> list[float]:
+    """One day per note of ``valid_notes`` (non-empty notes, in their order), before ordering.
+
+    The rule of :func:`compute_note_days`: every note's ``day_from_index`` when every note has a
+    finite one, otherwise every note's ISO ``date`` as days before the latest date, otherwise
+    the ``undated`` policy. A note with a finite ``day_from_index > 0`` (after the index day)
+    raises a ``ValueError`` under either policy. Errors name note positions, never note text.
     """
     if undated not in UNDATED_NOTE_DAY_POLICIES:
         raise ValueError(f"undated must be one of {UNDATED_NOTE_DAY_POLICIES}, not {undated!r}")
-    valid_notes = [
-        n for n in (notes or ()) if (n.get("text") if isinstance(n, dict) else n)
-    ]
     n_notes = len(valid_notes)
-    if n_notes == 0:
-        return []
-
     explicit: list[float | None] = []
     for n in valid_notes:
         if isinstance(n, dict) and n.get("day_from_index") is not None:
@@ -242,44 +239,81 @@ def compute_note_days(notes: Sequence[Any], *, undated: str = "error") -> list[f
         else:
             explicit.append(None)
 
+    late = [i for i, v in enumerate(explicit) if v is not None and v > 0.0]
+    if late:
+        raise ValueError(
+            f"cannot compute note days: {len(late)} of {n_notes} non-empty notes (positions "
+            f"{_positions(late)}) have day_from_index > 0, after the index day. Notes must be on or "
+            "before the index day (day_from_index <= 0)."
+        )
     if all(v is not None for v in explicit):
-        days = [min(0.0, float(v)) for v in explicit]
-    else:
-        ords = [
-            _parse_note_day_ordinal(n.get("date")) if isinstance(n, dict) else None
-            for n in valid_notes
-        ]
-        finite_ords = [o for o in ords if o is not None]
-        if undated == "error" and len(finite_ords) < n_notes:
-            missing = [i for i, (v, o) in enumerate(zip(explicit, ords)) if v is None and o is None]
-            if missing:
-                shown = f"{missing[:20]}{' ...' if len(missing) > 20 else ''}"
-                problem = (f"{len(missing)} of {n_notes} non-empty notes (positions {shown}) have neither a "
-                           "finite day_from_index nor an ISO date (YYYY-MM-DD)")
-            else:
-                problem = (f"the {n_notes} non-empty notes mix day_from_index and ISO dates, which are on "
-                           "different clocks")
-            raise ValueError(
-                f"cannot compute note days: {problem}. Every note needs a day_from_index, or every note an "
-                "ISO date. Pass undated='synthetic_spacing' only where results are flagged as having "
-                "undated notes."
-            )
-        if finite_ords:
-            max_ord = max(finite_ords)
-            days = []
-            for idx, o in enumerate(ords):
-                if o is not None:
-                    days.append(min(0.0, float(o - max_ord)))
-                else:
-                    days.append(float(-30.0 * (n_notes - 1 - idx)))
+        return [min(0.0, float(v)) for v in explicit]
+
+    ords = [
+        _parse_note_day_ordinal(n.get("date")) if isinstance(n, dict) else None
+        for n in valid_notes
+    ]
+    finite_ords = [o for o in ords if o is not None]
+    if undated == "error" and len(finite_ords) < n_notes:
+        missing = [i for i, (v, o) in enumerate(zip(explicit, ords)) if v is None and o is None]
+        if missing:
+            problem = (f"{len(missing)} of {n_notes} non-empty notes (positions {_positions(missing)}) have "
+                       "neither a finite day_from_index nor an ISO date (YYYY-MM-DD)")
         else:
-            days = [float(-30.0 * (n_notes - 1 - idx)) for idx in range(n_notes)]
+            problem = (f"the {n_notes} non-empty notes mix day_from_index and ISO dates, which are on "
+                       "different clocks")
+        raise ValueError(
+            f"cannot compute note days: {problem}. Every note needs a day_from_index, or every note an "
+            "ISO date. Pass undated='synthetic_spacing' only where results are flagged as having "
+            "undated notes."
+        )
+    if finite_ords:
+        max_ord = max(finite_ords)
+        return [
+            min(0.0, float(o - max_ord)) if o is not None else float(-30.0 * (n_notes - 1 - idx))
+            for idx, o in enumerate(ords)
+        ]
+    return [float(-30.0 * (n_notes - 1 - idx)) for idx in range(n_notes)]
+
+
+def compute_note_days(notes: Sequence[Any], *, undated: str = "error") -> list[float]:
+    """Return chronological non-positive ``day_from_index`` values (one per non-empty note).
+
+    The days are each note's ``day_from_index`` when every note has a finite one; otherwise,
+    when every note has an ISO ``date`` (``YYYY-MM-DD``), the days before the latest note's
+    date. Any other record has notes without a usable day: ``undated="error"`` raises a
+    ``ValueError`` naming their positions (no note text), and ``undated="synthetic_spacing"``
+    keeps the earlier fill (each undated note 30 days per position before the last note, dated
+    notes on their dates). A note with ``day_from_index > 0`` (after the index day) raises a
+    ``ValueError`` under either policy. Days are then made non-decreasing in note order.
+    """
+    if undated not in UNDATED_NOTE_DAY_POLICIES:
+        raise ValueError(f"undated must be one of {UNDATED_NOTE_DAY_POLICIES}, not {undated!r}")
+    valid_notes = [n for n in (notes or ()) if note_text(n)]
+    if not valid_notes:
+        return []
+    days = _resolve_note_days(valid_notes, undated)
 
     # Enforce monotonic non-decreasing <= 0 order for EventTransformer clock safety
     out = [min(0.0, days[0])]
     for d in days[1:]:
         out.append(min(0.0, max(out[-1], d)))
     return out
+
+
+def note_relative_days(notes: Sequence[Any], *, undated: str = "error") -> list[float]:
+    """Sorted days of a patient's non-empty notes, for the note timeline and cadence columns.
+
+    The days follow :func:`compute_note_days`'s rule and ``undated`` policy (and refuse
+    ``day_from_index > 0``), but keep each note's own day, sorted, rather than making them
+    non-decreasing in note order; for notes in chronological order the two agree.
+    """
+    valid_notes = [n for n in (notes or ()) if note_text(n)]
+    if not valid_notes:
+        if undated not in UNDATED_NOTE_DAY_POLICIES:
+            raise ValueError(f"undated must be one of {UNDATED_NOTE_DAY_POLICIES}, not {undated!r}")
+        return []
+    return sorted(_resolve_note_days(valid_notes, undated))
 
 
 def days_to_event_times(days: Sequence[float]) -> list[list[float]]:
@@ -625,18 +659,64 @@ def chunk_retention_summary(unit_counts) -> dict[str, Any]:
     }
 
 
-def check_chunk_retention(unit_counts, min_retention: float, *, where: str = "cohort") -> dict[str, Any]:
-    """Fail closed (``ValueError``) unless 90% of the patients keep ``min_retention`` of their units.
+class ChunkRetentionError(ValueError):
+    """:func:`check_chunk_retention`'s failure.
 
-    ``unit_counts`` holds ``(kept, total)`` per patient. Returns :func:`chunk_retention_summary`.
+    Its text gives the cohort's retention quantiles; :meth:`counts_message` gives counts only
+    (patients below the floor, patients, and the unit cap), which the sealed evaluator shows on
+    sealed tiers instead.
+    """
+
+    def __init__(self, message: str, *, patients_below: int, patients: int, min_retention: float,
+                 cap: int | None = None) -> None:
+        super().__init__(message)
+        self.patients_below = int(patients_below)
+        self.patients = int(patients)
+        self.min_retention = float(min_retention)
+        self.cap = None if cap is None else int(cap)
+
+    def __reduce__(self):
+        return (_chunk_retention_error,
+                (str(self), self.patients_below, self.patients, self.min_retention, self.cap))
+
+    def counts_message(self) -> str:
+        """The failure as integers only: patients below the floor (as a whole percent), and the cap."""
+        percent = self.min_retention * 100.0
+        floor = f"{int(round(percent))}%" if abs(percent - round(percent)) < 1e-9 else "min_chunk_retention"
+        cap = "" if self.cap is None else f"; cap {self.cap}"
+        return (f"note-unit retention check failed: {self.patients_below} of {self.patients} patients "
+                f"below {floor} retention{cap}")
+
+
+def _chunk_retention_error(message: str, patients_below: int, patients: int, min_retention: float,
+                           cap: int | None) -> ChunkRetentionError:
+    return ChunkRetentionError(message, patients_below=patients_below, patients=patients,
+                               min_retention=min_retention, cap=cap)
+
+
+def check_chunk_retention(unit_counts, min_retention: float, *, where: str = "cohort",
+                          cap: int | None = None) -> dict[str, Any]:
+    """Fail closed (:class:`ChunkRetentionError`, a ``ValueError``) unless 90% of the patients keep
+    ``min_retention`` of their units.
+
+    ``unit_counts`` holds ``(kept, total)`` per patient, and ``cap`` is the per-patient unit cap
+    (``max_sentences``), reported by :meth:`ChunkRetentionError.counts_message`. Returns
+    :func:`chunk_retention_summary`.
     """
     summary = chunk_retention_summary(unit_counts)
     if min_retention > 0.0 and summary["p10"] < float(min_retention):
-        raise ValueError(
+        arr = np.asarray(unit_counts.cpu() if hasattr(unit_counts, "cpu") else unit_counts,
+                         dtype=np.float64).reshape(-1, 2)
+        ret = np.where(arr[:, 1] > 0, arr[:, 0] / np.maximum(arr[:, 1], 1.0), 1.0)
+        raise ChunkRetentionError(
             f"{where}: note-unit retention {summary['p10']:.4f} at the 10th percentile of patients is below "
             f"min_chunk_retention={min_retention:g} (median {summary['median']:.4f}, min {summary['min']:.4f}, "
             f"{summary['patients_truncated']} of {summary['patients']} patients truncated; 90th percentile "
-            f"of units per patient {summary['units_p90']:.0f}); raise max_sentences"
+            f"of units per patient {summary['units_p90']:.0f}); raise max_sentences",
+            patients_below=int((ret < float(min_retention)).sum()),
+            patients=summary["patients"],
+            min_retention=min_retention,
+            cap=cap,
         )
     return summary
 

@@ -291,9 +291,11 @@ def note_words(note: Any) -> int:
     return len(str(text or "").split())
 
 
-def extract_rich_note_timeline(notes: Sequence[Any]) -> np.ndarray:
-    """Rich note timeline of one patient's notes (days from ``day_from_index``, else ISO dates)."""
-    from .mmai_v23 import _note_relative_days
+def extract_rich_note_timeline(notes: Sequence[Any], *, undated_note_days: str = "error") -> np.ndarray:
+    """Rich note timeline of one patient's notes (days of ``note_numbers.note_relative_days``:
+    every note's ``day_from_index``, or every note's ISO date; ``undated_note_days`` is its
+    ``undated`` policy)."""
+    from .note_numbers import note_relative_days
 
     notes = list(notes or ())
     if not notes:
@@ -301,20 +303,23 @@ def extract_rich_note_timeline(notes: Sequence[Any]) -> np.ndarray:
     return rich_timeline_features_from_parts(
         [note_type_index(n) for n in notes],
         [note_words(n) for n in notes],
-        _note_relative_days(notes),
+        note_relative_days(notes, undated=undated_note_days),
     )
 
 
 def extract_rich_note_timeline_and_cadence(
-    notes: Sequence[Any], numeric_mention_count: int = 0
+    notes: Sequence[Any], numeric_mention_count: int = 0, *, undated_note_days: str = "error"
 ) -> np.ndarray:
     """Rich note timeline plus the 10 note-cadence columns (``events.note_cadence_stats``)."""
     from .events import note_cadence_stats
-    from .mmai_v23 import _note_relative_days
+    from .note_numbers import note_relative_days
 
-    base = extract_rich_note_timeline(notes)
+    base = extract_rich_note_timeline(notes, undated_note_days=undated_note_days)
     cad = np.asarray(
-        note_cadence_stats(_note_relative_days(list(notes or ())), numeric_mention_count=numeric_mention_count),
+        note_cadence_stats(
+            note_relative_days(list(notes or ()), undated=undated_note_days),
+            numeric_mention_count=numeric_mention_count,
+        ),
         dtype=np.float32,
     )
     return np.concatenate([base, cad], axis=0)

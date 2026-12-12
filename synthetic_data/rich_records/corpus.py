@@ -3,7 +3,9 @@
 Output layout (``rich_records_v1``)::
 
     OUT/run.json                                   run identity (resume refuses a mismatch)
-    OUT/manifest.json                              versions, writer, cohorts, counts, measurement, hashes
+    OUT/manifest.json                              versions, writer, cohorts, counts, measurement, drop rule,
+                                                   hashes (written only when QC dropped at most 10% of
+                                                   each cohort's patients; otherwise OUT/drop_report.json)
     OUT/cohorts/{question_id}/cohort.json          cohort definition (disease features, cancer, ICD-10-CM)
     OUT/cohorts/{question_id}/records/part-NNNNN.parquet     kept patients' rows (canonical row schema)
     OUT/cohorts/{question_id}/documented/part-NNNNN.parquet  documented columns of the kept patients
@@ -31,16 +33,15 @@ import pyarrow.parquet as pq
 
 from .cohorts import CohortSpec, build_cohorts
 from .compose import COPIED, IMPORTED, Composer, words
-from .contract import CONTRACT_VERSION, SCHEMA_VERSION
+from .contract import CONTRACT_VERSION, MAX_DROP_FRACTION, SCHEMA_VERSION
 from .documented import documented_frame, documented_row, notes_meta
 from .prompts import PROMPT_VERSION, PromptState, build_messages, patient_header, repair_messages, timeline_entry
-from .qc import CHECKS, check_note, truth_for
+from .qc import CHECKS, check_note, code_problems, truth_for
 from .record import build_record, records_table
 from .simulate import SYMPTOMS, feature_loading, simulate_patient
 from .stats import KEPT_BUCKETS, bucket_label, profile
 from .writer import WriterRequest, request_seed
 
-CODE_CHECKS = ("copied_verbatim", "imported_exact")
 PACKAGE_DIR = Path(__file__).resolve().parent
 
 
@@ -103,6 +104,10 @@ def _write_parquet(path: Path, table: pa.Table) -> None:
 # ---------------------------------------------------------------- one patient
 
 
+class CodeBuiltError(RuntimeError):
+    """A code-built section, title, or header failed a ``CODE_CHECKS`` check: a programming error."""
+
+
 @dataclass
 class PatientResult:
     patient_id: int
@@ -126,6 +131,10 @@ def render_patient(cohort: CohortSpec, index: int, cfg: GenerateConfig, writer) 
     sim = simulate_patient(cohort, index, cfg.seed)
     plans = Composer(sim, cfg.seed, imported_lab_share=cfg.imported_lab_share).build()
     truth = truth_for(sim, cohort)
+    for plan in plans:  # code-built text is fixed before any request; a failure stops generation
+        if problems := code_problems(plan, truth):
+            raise CodeBuiltError(f"{cohort.id} patient {index} note {plan.index + 1} ({plan.note_type}): "
+                                 + "; ".join(message for _check, message in problems))
     state = PromptState(patient_header(sim), [])
     previous: dict = {}
     previous_day = None
@@ -167,11 +176,8 @@ def render_patient(cohort: CohortSpec, index: int, cfg: GenerateConfig, writer) 
                         passed = True
                         sections = result.sections
                         break
-                    if set(failed) <= set(CODE_CHECKS):
-                        break  # code-built sections: the writer cannot repair them
                     messages = repair_messages(messages, raw, [m for _c, m in result.problems])
-                if passed or (final is not None and set(c for c, ok in final.checks.items() if not ok)
-                              <= set(CODE_CHECKS)):
+                if passed:
                     break
         checked += 1
         for c, ok in first.checks.items():
@@ -393,6 +399,14 @@ def generate(cfg: GenerateConfig, writer, log=print) -> dict:
             kept = sum(r.kept for r in results)
             log(f"{cohort.id} shard {k}: kept {kept}/{len(results)}")
     manifest = build_manifest(out, cfg, cohorts, identity)
+    if not manifest["drop_rule"]["met"]:
+        # Fail closed: no manifest.json (readers need it), the report beside the shards for diagnosis.
+        (out / "manifest.json").unlink(missing_ok=True)
+        _write_json(out / "drop_report.json", manifest)
+        broken = {c: v["drop_fraction"] for c, v in manifest["drop_rule"]["cohorts"].items() if not v["met"]}
+        raise SystemExit(f"QC dropped more than {MAX_DROP_FRACTION:.0%} of the rendered patients of "
+                         f"{len(broken)} cohort(s) ({broken}); no manifest written, see {out / 'drop_report.json'}")
+    (out / "drop_report.json").unlink(missing_ok=True)
     _write_json(out / "manifest.json", manifest)
     return manifest
 
@@ -410,6 +424,7 @@ def build_manifest(out: Path, cfg: GenerateConfig, cohorts: list[CohortSpec], id
     files: dict = {}
     oracle_files: dict = {}
     drop_reasons: Counter = Counter()
+    drop_cohorts: dict = {}
     for cohort in cohorts:
         cdir = out / "cohorts" / cohort.id
         kept_c = planned_c = 0
@@ -448,6 +463,10 @@ def build_manifest(out: Path, cfg: GenerateConfig, cohorts: list[CohortSpec], id
         files[str(cohort_json.relative_to(out))] = file_sha256(cohort_json)
         oracle_json = out / "oracle" / cohort.id / "cohort_oracle.json"
         oracle_files[str(oracle_json.relative_to(out))] = file_sha256(oracle_json)
+        drop_fraction = round(1 - kept_c / planned_c, 4) if planned_c else 0.0
+        drop_cohorts[cohort.id] = {"patients": planned_c, "dropped": planned_c - kept_c,
+                                   "drop_fraction": drop_fraction,
+                                   "met": planned_c - kept_c <= MAX_DROP_FRACTION * planned_c}
         cohort_rows.append({"cohort": cohort.id, "cancer": cohort.question["cancer"],
                             "icd10cm": cohort.question["icd10cm"], "patients": planned_c, "kept": kept_c,
                             "disease_features": [f.column for f in cohort.features]})
@@ -492,6 +511,13 @@ def build_manifest(out: Path, cfg: GenerateConfig, cohorts: list[CohortSpec], id
             "composition_share_of_words": composition,
             "qc_pass_rate_first_response": rates(first_fail),
             "qc_pass_rate_final": rates(final_fail),
+            "kept_fraction_by_planned_notes": kept_by_bucket,
+        },
+        "drop_rule": {
+            "max_drop_fraction": MAX_DROP_FRACTION,
+            "drop_fraction": round(1 - len(patients_kept) / n_planned, 4) if n_planned else 0.0,
+            "met": all(c["met"] for c in drop_cohorts.values()),
+            "cohorts": drop_cohorts,
             "kept_fraction_by_planned_notes": kept_by_bucket,
         },
         "files": dict(sorted(files.items())),

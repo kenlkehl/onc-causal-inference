@@ -4,6 +4,12 @@ Everything here is deterministic given the corpus seed, the cohort, and the pati
 quantities (burden, frailty, access, reserves, symptom paths, noise multipliers) stay in
 :class:`Latent` and reach the record only through documented facts, structured values, and cadence.
 Latent access acts only through the four documented access barriers.
+
+The tissue diagnosis (the pathology report) is the diagnosis day: malignant ICD-10-CM coding and
+the cancer in the problem lists start there. An initial workup study ordered by primary care may
+precede it and names no diagnosis; the staging study follows it before the consultation. Weight
+loss (more than 5% of body weight over six months) is evaluated on each note's day from the latent
+weight path, and the documented column on the index day.
 """
 
 from __future__ import annotations
@@ -136,6 +142,23 @@ class PatientSim:
     symptoms: np.ndarray  # (len(SYMPTOMS), 365) daily levels
     fever_days: set
     weights: np.ndarray   # daily latent weight (kg)
+
+    def weight_loss_pct(self, day: int) -> float:
+        """Percent loss of latent body weight over the 180 days before ``day``."""
+        ref = latent_weight(self.latent, self.static.height_cm, day - 180)
+        return float(100 * (ref - latent_weight(self.latent, self.static.height_cm, day)) / ref)
+
+    def weight_loss_on(self, day: int) -> int:
+        """1 when the patient has lost more than 5% of body weight over the six months before ``day``."""
+        return int(self.weight_loss_pct(day) > 5)
+
+
+def latent_weight(latent: Latent, height_cm: int, day) -> np.ndarray | float:
+    """Latent body weight (kg) on ``day`` (array or scalar): loss accelerates after the disease onset."""
+    w0 = latent.bmi * (height_cm / 100) ** 2
+    since_onset = np.clip(np.asarray(day) - latent.onset_day, 0, None)
+    out = w0 * (1 - np.clip(latent.weight_loss_rate * since_onset / 180, 0, 0.3))
+    return out if np.ndim(out) else float(out)
 
 
 # ---------------------------------------------------------------- static facts and latent state
@@ -398,15 +421,12 @@ def simulate_patient(cohort: CohortSpec, index: int, seed: int) -> PatientSim:
         diagnosis = -int(r_course.integers(150, 336))
     else:
         diagnosis = -int(np.clip(round(r_course.lognormal(math.log(92), 0.4)), 45, 190))
-    first_gap = int(r_course.integers(3, 15))
-    if cohort.profile.pathology_first:
-        pathology_day, imaging_day = diagnosis, diagnosis + int(r_course.integers(4, 18))
-    else:
-        imaging_day, pathology_day = diagnosis, diagnosis + first_gap
-    consult = max(pathology_day, imaging_day) + int(r_course.integers(4, 22))
-    consult = min(consult, -22)
-    pathology_day, imaging_day = min(pathology_day, consult - 2), min(imaging_day, consult - 2)
-    diagnosis = min(pathology_day, imaging_day)
+    # The tissue diagnosis is the diagnosis day; a workup study may precede it, the staging study follows.
+    pathology_day = diagnosis
+    workup_day = diagnosis - int(r_course.integers(3, 15)) if cohort.profile.workup else None
+    staging_day = diagnosis + int(r_course.integers(1, 11))
+    consult = min(staging_day + int(r_course.integers(4, 22)), -22)
+    staging_day = min(staging_day, consult - 1)
     latent.early_diagnosis = early
     latent.onset_day = int(max(WINDOW_START - 60, diagnosis - r_course.integers(30, 150)))
     activity = _activity(DAYS, latent, diagnosis)
@@ -419,14 +439,10 @@ def simulate_patient(cohort: CohortSpec, index: int, seed: int) -> PatientSim:
                 if d + k <= WINDOW_END:
                     fever_days.add(int(d + k))
 
-    # Daily weight: loss accelerates after onset.
-    w0 = latent.bmi * (static.height_cm / 100) ** 2
-    since_onset = np.clip(DAYS - latent.onset_day, 0, None)
-    weights = w0 * (1 - np.clip(latent.weight_loss_rate * since_onset / 180, 0, 0.3))
-    c_idx = consult - WINDOW_START
-    ref = weights[max(0, c_idx - 180)] if c_idx >= 180 else w0 * (1 - np.clip(
-        latent.weight_loss_rate * max(0, consult - 180 - latent.onset_day) / 180, 0, 0.3))
-    latent.weight_loss_pct_6mo = float(100 * (ref - weights[c_idx]) / ref)
+    # Daily weight: loss accelerates after onset. The documented deficit holds on the index day.
+    weights = latent_weight(latent, static.height_cm, DAYS)
+    ref = latent_weight(latent, static.height_cm, -180)
+    latent.weight_loss_pct_6mo = float(100 * (ref - latent_weight(latent, static.height_cm, 0)) / ref)
     static.deficits["weight_loss"] = int(latent.weight_loss_pct_6mo > 5)
 
     features = {}
@@ -436,17 +452,20 @@ def simulate_patient(cohort: CohortSpec, index: int, seed: int) -> PatientSim:
         features[f.column] = int(r_feat.random() < _sigmoid(logit))
 
     visits: list[Visit] = [
-        Visit(imaging_day, "imaging", "diagnostic", detail={"first": imaging_day == diagnosis}),
-        Visit(pathology_day, "pathology", "diagnostic", detail={"first": pathology_day == diagnosis}),
+        Visit(pathology_day, "pathology", "diagnostic"),
+        Visit(staging_day, "imaging", "staging"),
         Visit(consult, "oncology_consult"),
     ]
-    anchors = {imaging_day, pathology_day, consult}
+    if workup_day is not None:
+        visits.append(Visit(workup_day, "imaging", "workup"))
+    anchors = {pathology_day, staging_day, consult} | ({workup_day} if workup_day is not None else set())
     m_vis = latent.mcar["visits"]
 
-    # Primary care: 2-6 visits before the consultation, one ordering the diagnostic study.
+    # Primary care: 2-6 visits before the consultation, one ordering the workup study (or the biopsy).
     n_pc = 2 + int(r_time.binomial(4, min(0.9, 0.22 * m_vis + 0.12 * max(latent.frailty, 0)
                                          + 0.05 * sum(static.comorbidities.values()))))
-    order_day = max(WINDOW_START, diagnosis - int(r_time.integers(2, 25)))
+    first_test = workup_day if workup_day is not None else pathology_day
+    order_day = max(WINDOW_START, first_test - int(r_time.integers(2, 25)))
     pc_days = [order_day]
     cand = np.arange(WINDOW_START, consult)
     pc_weight = 1 + 2.5 * ((cand >= latent.onset_day) & (cand < diagnosis))
@@ -463,8 +482,8 @@ def simulate_patient(cohort: CohortSpec, index: int, seed: int) -> PatientSim:
     pre_rate = 0.26 / 30 * latent.mcar["phone"] * math.exp(0.15 * latent.frailty)
     u = np.clip((DAYS - diagnosis) / max(span, 1), 0, 1)
     rate = np.where(DAYS < diagnosis, pre_rate, post_rate * (0.65 + 0.7 * u)) * 0.85
-    n_calls = int(r_time.poisson(rate.sum()))
-    call_days = sorted(int(d) for d in r_time.choice(DAYS, size=n_calls, p=rate / rate.sum()))
+    n_calls = min(int(r_time.poisson(rate.sum())), len(DAYS))
+    call_days = sorted(int(d) for d in r_time.choice(DAYS, size=n_calls, p=rate / rate.sum(), replace=False))
     sym_max = symptoms.max(axis=0)
     phone_visits: list[Visit] = []
     for d in call_days:
@@ -513,7 +532,6 @@ def simulate_patient(cohort: CohortSpec, index: int, seed: int) -> PatientSim:
                             max(4, min(14, post_span // (n_prog + 2))))
     for d in sorted(set(progress_days)):
         visits.append(Visit(d, "oncology_progress"))
-    clinic_days = sorted({consult, *progress_days})
     anchors |= set(progress_days)
 
     # Emergency visits and admissions.
@@ -553,31 +571,42 @@ def simulate_patient(cohort: CohortSpec, index: int, seed: int) -> PatientSim:
                 stays.append(Stay(d, d + los, complaint))
         ed_visits.append(visit)
     visits += ed_visits
+    fever_days |= {v.day for v in ed_visits if v.subtype == "fever"}
+    ed_days = {v.day for v in ed_visits}
+    stay_days = {d for st in stays for d in range(st.admit, st.discharge + 1)}
+    clinic_days = sorted({consult, *progress_days})
+    # Days ancillary events (calls, nursing and social-work follow-ups, interval imaging, lab draws) avoid.
+    blocked = ed_days | stay_days | anchors
     for k, stay in enumerate(stays):
         visits.append(Visit(stay.admit, "admission", stay=k, detail={"complaint": stay.complaint}))
         for d in range(stay.admit + 1, stay.discharge):
             visits.append(Visit(d, "inpatient_day", stay=k, detail={"hospital_day": d - stay.admit + 1}))
         visits.append(Visit(stay.discharge, "discharge", stay=k))
-    visits += [v for v in phone_visits if _free(v.day, stays)]
+    visits += [v for v in phone_visits if v.day not in blocked]
 
 
-    # Nursing: intake, then distress screens and symptom visits.
+    # Nursing: intake, then distress screens and symptom visits. A symptom visit is a lab-and-nurse visit
+    # (its labs, vital signs, and encounter belong to the lab draw that day).
     intake = consult if r_time.random() < 0.6 else min(consult + int(r_time.integers(1, 8)), WINDOW_END)
-    if not _free(intake, stays):
+    if intake in blocked and intake != consult:
         intake = consult
     visits.append(Visit(intake, "nursing", "intake"))
     p_n = _sigmoid(-1.3 + 0.5 * latent.burden + 0.4 * latent.frailty + 0.3 * float(symptoms.mean()))
     n_more = int(r_time.binomial(4, p_n))
-    post_cand = np.array([d for d in range(consult + 1, WINDOW_END + 1) if _free(d, stays)])
+    post_cand = np.array([d for d in range(consult + 1, WINDOW_END + 1) if d not in blocked])
+    lab_nurse_days: set[int] = set()
     if n_more and len(post_cand):
         distress = r_time.random() < 0.6
-        if distress:
-            later_clinic = [d for d in clinic_days if d > consult] or [int(post_cand[0])]
+        later_clinic = [d for d in clinic_days if d > consult]
+        if distress and later_clinic:
             visits.append(Visit(int(r_time.choice(later_clinic)), "nursing", "distress_screen"))
             n_more -= 1
-        w_sym = np.exp(1.1 * sym_max[post_cand - WINDOW_START])
-        for d in _place(r_time, post_cand, w_sym, n_more, set(), 5):
+        nurse_cand = post_cand[post_cand < max(clinic_days)]  # lab draws precede the final oncology note
+        w_sym = np.exp(1.1 * sym_max[nurse_cand - WINDOW_START])
+        for d in _place(r_time, nurse_cand, w_sym, n_more, set(), 5):
             visits.append(Visit(d, "nursing", "symptom_visit"))
+            visits.append(Visit(d, "lab_only"))
+            lab_nurse_days.add(d)
 
     # Social work: more with documented access barriers and limited support.
     lam = 0.22 + 0.65 * static.ses_barrier_score + 0.45 * static.deficits["limited_support"] \
@@ -585,7 +614,7 @@ def simulate_patient(cohort: CohortSpec, index: int, seed: int) -> PatientSim:
     n_sw = int(min(4, r_time.poisson(lam)))
     if n_sw and len(post_cand):
         first = int(min(consult + r_time.integers(0, 22), WINDOW_END))
-        first = first if _free(first, stays) else consult
+        first = first if first not in blocked else consult
         visits.append(Visit(first, "social_work", "psychosocial_assessment"))
         rest_cand = np.array([d for d in post_cand if d > first])
         if len(rest_cand) and n_sw > 1:
@@ -595,13 +624,15 @@ def simulate_patient(cohort: CohortSpec, index: int, seed: int) -> PatientSim:
                 visits.append(Visit(d, "social_work", sub))
 
     # Interval imaging, 0-3 after the consultation.
-    img_cand = np.array([d for d in range(consult + 21, WINDOW_END + 1) if _free(d, stays)])
+    img_cand = np.array([d for d in range(consult + 21, WINDOW_END + 1) if d not in blocked])
     n_img = int(r_time.binomial(3, min(0.85, post_span / 260))) if len(img_cand) else 0
     for d in _place(r_time, img_cand, np.ones(len(img_cand)), n_img, set(), 30):
         visits.append(Visit(d, "imaging", "interval"))
 
-    # Lab-only draws between visits.
-    lab_cand = np.array([d for d in range(diagnosis + 1, WINDOW_END + 1) if _free(d, stays)])
+    # Lab-only draws between visits, before the final oncology note (whose labs the notes then state).
+    final_clinic = max(clinic_days)
+    lab_cand = np.array([d for d in range(diagnosis + 1, final_clinic)
+                         if d not in blocked and d not in lab_nurse_days])
     n_lab = int(r_time.poisson(post_span / 30 * 0.4 * latent.mcar["labs"])) if len(lab_cand) else 0
     for d in _place(r_time, lab_cand, np.ones(len(lab_cand)), n_lab, set(), 3):
         visits.append(Visit(d, "lab_only"))
@@ -615,16 +646,19 @@ def simulate_patient(cohort: CohortSpec, index: int, seed: int) -> PatientSim:
         d for d in lab_values if _free(d, stays) and any(
             v.day == d and v.kind in ("primary_care", "oncology_consult", "oncology_progress", "lab_only")
             for v in visits))
+    call_blocked = blocked | {v.day for v in visits if v.kind == "phone"}
     for d in outpatient_lab_days:
         if r_time.random() < 0.24 * latent.mcar["phone"]:
             call = d + int(r_time.integers(1, 4))
-            if call <= WINDOW_END and _free(call, stays):
+            if call <= WINDOW_END and call not in call_blocked:
                 result_calls.append(Visit(call, "phone", "result_notification", detail={"lab_day": d}))
+                call_blocked.add(call)
     for v in [v for v in visits if v.kind == "imaging"]:
         if r_time.random() < 0.55:
             call = v.day + int(r_time.integers(1, 4))
-            if call <= WINDOW_END and _free(call, stays) and call != consult:
+            if call <= WINDOW_END and call not in call_blocked:
                 result_calls.append(Visit(call, "phone", "result_notification", detail={"imaging_day": v.day}))
+                call_blocked.add(call)
     visits += result_calls
 
     vitals = _vitals(r_labs, visits, stays, static, latent, weights, symptoms, fever_days, lab_values)
@@ -694,11 +728,6 @@ def _lab_orders(rng, visits: list[Visit], stays: list[Stay]) -> dict[int, set]:
             add(v.day, "CBC_DIFF", "CMP" if rng.random() < 0.7 else "BMP")
             if rng.random() < 0.2:
                 add(v.day, "LDH")
-        elif v.kind == "nursing" and v.subtype == "symptom_visit":
-            if rng.random() < 0.5:
-                add(v.day, "CBC_DIFF")
-            if rng.random() < 0.3:
-                add(v.day, "BMP")
     for panels in orders.values():
         if "CMP" in panels:
             panels.discard("BMP")
@@ -739,6 +768,8 @@ def _lab_values(rng, orders, static: Static, latent: Latent, activity, stays, fe
         "lymph_frac": float(np.clip(rng.normal(0.27, 0.05), 0.1, 0.45)),
     }
     ldh_sens = math.exp(rng.normal(0, 0.5))
+    # Chronic renal drift: creatinine rises over the year, faster with a low renal reserve.
+    cr_drift = float(rng.normal(0.04, 0.06) + 0.08 * max(-latent.renal_reserve, 0.0))
     ar = {k: 0.0 for k in base}
     last_day = None
     values: dict[int, dict] = {}
@@ -750,9 +781,10 @@ def _lab_values(rng, orders, static: Static, latent: Latent, activity, stays, fe
         for k in ar:
             ar[k] = rho * ar[k] + math.sqrt(1 - rho * rho) * rng.normal()
         last_day = day
-        stay_day = next((day - s.admit for s in stays if s.admit <= day <= s.discharge), None)
-        acute = 0.0 if stay_day is None else math.exp(-stay_day / 3)
-        infection = 1.0 if (day in fever_days or (stay_day is not None and acute > 0.3 and day in fever_days)) else 0.0
+        stay = next((s for s in stays if s.admit <= day <= s.discharge), None)
+        acute = 0.0 if stay is None else math.exp(-(day - stay.admit) / 3)
+        # Infection markers on fever days, and decaying over a stay admitted for fever.
+        infection = 1.0 if day in fever_days else (acute if stay is not None and stay.complaint == "fever" else 0.0)
         hgb = base["hemoglobin"] - 0.35 * act - 1.3 * mar * act / 2 - 0.5 * acute + 0.35 * ar["hemoglobin"]
         wbc = base["wbc"] * math.exp(0.08 * act - 0.25 * mar * act / 2 + 0.45 * infection + 0.1 * ar["wbc"])
         plt = base["platelets"] * math.exp(0.06 * act - 0.55 * mar * act / 2 - 0.3 * hep * act / 2
@@ -760,7 +792,8 @@ def _lab_values(rng, orders, static: Static, latent: Latent, activity, stays, fe
         nfrac = float(np.clip(base["neut_frac"] + 0.1 * infection + 0.02 * ar["neut_frac"], 0.3, 0.92))
         lfrac = float(np.clip(base["lymph_frac"] - 0.03 * act - 0.08 * infection + 0.02 * ar["lymph_frac"],
                               0.04, 0.5))
-        cr = base["creatinine"] * math.exp(0.25 * acute + 0.07 * ar["creatinine"])
+        cr = base["creatinine"] * math.exp(cr_drift * (day - WINDOW_START) / 365 + 0.25 * acute
+                                           + 0.07 * ar["creatinine"])
         bili = base["bilirubin"] * math.exp(0.9 * hep * act + 0.15 * ar["bilirubin"])
         out = {
             "wbc": wbc, "hemoglobin": hgb, "hematocrit": hgb * 3.0 + 0.6 * ar["hemoglobin"],
@@ -812,15 +845,20 @@ def _vitals(rng, visits, stays, static: Static, latent: Latent, weights, symptom
     for day in sorted(days_with):
         idx = day - WINDOW_START
         kind = days_with[day]
-        complaint = kind.split(":", 1)[1] if kind.startswith("emergency") else ""
-        fever = day in fever_days or complaint == "fever"
-        dysp = complaint == "dyspnea" or symptoms[3, idx] > 2.6
-        pain = complaint == "pain" or symptoms[1, idx] > 2.8
+        # The presenting complaint drives the emergency visit's vital signs, and its effect decays over a stay.
+        complaint, effect = (kind.split(":", 1)[1], 1.0) if kind.startswith("emergency") else ("", 0.0)
+        stay = next((s for s in stays if s.admit <= day <= s.discharge), None)
+        if stay is not None and not complaint:
+            complaint, effect = stay.complaint, math.exp(-(day - stay.admit) / 1.5)
+        acute = kind.startswith("emergency") or stay is not None
+        fever = 1.0 if day in fever_days else (effect if complaint == "fever" else 0.0)
+        dysp = max(float(symptoms[3, idx] > 2.6), effect if complaint == "dyspnea" else 0.0)
+        pain = max(float(symptoms[1, idx] > 2.8), effect if complaint == "pain" else 0.0)
         hgb = None
         for panel in labs.get(day, {}).values():
             hgb = panel.get("hemoglobin", hgb)
-        temp = rng.normal(38.6, 0.4) if fever else rng.normal(36.75, 0.22)
-        sys_bp = base_sys + rng.normal(0, 7) + 9 * pain - 10 * (fever and kind.startswith(("emergency", "admission")))
+        temp = rng.normal(36.75 + 1.85 * fever, 0.22 + 0.18 * fever)
+        sys_bp = base_sys + rng.normal(0, 7) + 9 * pain - 10 * fever * acute
         pulse = base_pulse + rng.normal(0, 6) + 14 * fever + 9 * dysp + 5 * pain + (
             3 * max(0.0, 12 - hgb) if hgb is not None else 0.0)
         rr = rng.normal(16, 1.2) + 5 * dysp + 2 * fever
@@ -845,7 +883,14 @@ _SYMPTOM_ICD = {"fatigue": "R53.83", "pain": "R52", "nausea": "R11.0", "dyspnea"
 _LAB_CPT = {"CBC_DIFF": "85025", "BMP": "80048", "CMP": "80053", "LDH": "83615"}
 
 
+#: Visits that make the day an outpatient encounter (record realism contract, "Encounter modality").
+OUTPATIENT_VISITS = ("primary_care", "oncology_consult", "oncology_progress", "lab_only")
+
+
 def _encounters(visits, stays, static: Static, cohort: CohortSpec, diagnosis: int, labs) -> list[dict]:
+    """One outpatient encounter per day with a clinic visit or lab draw, one emergency encounter per
+    emergency visit, and one inpatient encounter per stay, dated on its discharge day. Imaging,
+    pathology, nursing, social-work, and telephone or portal events add no encounter."""
     chronic = [vocab.COMORBIDITIES[k][2] for k, v in static.comorbidities.items() if v]
     chronic += [vocab.BACKGROUND_CONDITIONS[k][1] for k in static.background]
     if static.neuropathy_grade:
@@ -854,39 +899,36 @@ def _encounters(visits, stays, static: Static, cohort: CohortSpec, diagnosis: in
     if static.insurance == "uninsured":
         social.append("Z59.7")
     out = []
-    prof = cohort.profile
+    outpatient: dict[int, tuple[list, list]] = {}  # day -> (ICD-10-CM codes, CPT codes)
     for v in sorted(visits, key=lambda v: (v.day, _KIND_ORDER[v.kind])):
         cancer = [cohort.question["icd10cm"]] if v.day >= diagnosis else []
         lab_cpt = [_LAB_CPT[p] for p in sorted(labs.get(v.day, {}))]
-        if v.kind == "primary_care":
-            reason = ["Z00.00"] if v.subtype == "visit" and v.day < diagnosis - 60 else ["R53.83"]
-            out.append(_enc(v.day, "outpatient", cancer + reason + chronic[:4], ["99214"] + lab_cpt))
-        elif v.kind == "imaging":
-            cpt = prof.imaging[1] if v.subtype == "diagnostic" else prof.interval_imaging[1]
-            out.append(_enc(v.day, "outpatient", cancer or ["R68.89"], [cpt]))
-        elif v.kind == "pathology":
-            out.append(_enc(v.day, "outpatient", cancer or ["R68.89"], [prof.biopsy[1], "88305"]))
-        elif v.kind == "oncology_consult":
-            out.append(_enc(v.day, "outpatient", cancer + chronic[:3] + social, ["99205"] + lab_cpt))
-        elif v.kind == "oncology_progress":
-            out.append(_enc(v.day, "outpatient", cancer + chronic[:2], ["99215" if len(lab_cpt) > 2 else "99214"]
-                            + lab_cpt))
-        elif v.kind == "nursing" and v.subtype == "symptom_visit":
-            out.append(_enc(v.day, "outpatient", cancer + ["R53.83"], ["99211"] + lab_cpt))
-        elif v.kind == "social_work" and not any(
-                w.day == v.day and w.kind in ("oncology_consult", "oncology_progress") for w in visits):
-            out.append(_enc(v.day, "outpatient", cancer + (social or ["Z71.89"]), ["96156"]))
-        elif v.kind == "lab_only":
-            out.append(_enc(v.day, "outpatient", cancer, ["36415"] + lab_cpt))
+        if v.kind in OUTPATIENT_VISITS:
+            icd, cpt = outpatient.setdefault(v.day, ([], []))
+            if v.kind == "primary_care":
+                reason = ["Z00.00"] if v.subtype == "visit" and v.day < diagnosis - 60 else ["R53.83"]
+                icd += cancer + reason + chronic[:4]
+                cpt += ["99214"]
+            elif v.kind == "oncology_consult":
+                icd += cancer + chronic[:3] + social
+                cpt += ["99205"]
+            elif v.kind == "oncology_progress":
+                icd += cancer + chronic[:2]
+                cpt += ["99215" if len(lab_cpt) > 2 else "99214"]
+            else:
+                nurse = any(w.day == v.day and w.kind == "nursing" and w.subtype == "symptom_visit" for w in visits)
+                icd += cancer + (["R53.83"] if nurse else [])
+                cpt += ["99211"] if nurse else ["36415"]
+            cpt += lab_cpt
         elif v.kind == "emergency":
             out.append(_enc(v.day, "emergency", cancer + [_COMPLAINT_ICD[v.subtype]] + chronic[:2],
                             ["99285" if v.detail.get("admitted") else "99284"] + lab_cpt))
-        elif v.kind in ("admission", "inpatient_day", "discharge"):
+        elif v.kind == "discharge":
             stay = stays[v.stay]
-            code = {"admission": "99223", "inpatient_day": "99232", "discharge": "99239"}[v.kind]
             out.append(_enc(v.day, "inpatient", cancer + [_COMPLAINT_ICD[stay.complaint]] + chronic[:3],
-                            [code] + (lab_cpt if v.kind != "admission" else [])))
-    return out
+                            ["99239"] + lab_cpt))
+    out += [_enc(day, "outpatient", icd, cpt) for day, (icd, cpt) in outpatient.items()]
+    return sorted(out, key=lambda e: (e["day_from_index"], e["setting"]))
 
 
 def _enc(day, setting, icd, cpt) -> dict:

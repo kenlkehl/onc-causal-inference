@@ -43,7 +43,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from oci.longitudinal.events import note_lexical_vector
+from oci.longitudinal.events import NOTE_CADENCE_SIZE, note_lexical_vector
 from oci.longitudinal.mmai_v23 import (
     extract_note_timeline_and_cadence_features,
     extract_note_timeline_features,
@@ -289,6 +289,25 @@ def undated_note_day_policy(note_dates: str) -> str:
     sources give every note a ``day_from_index``, so a note without one is an error."""
 
     return "synthetic_spacing" if note_dates == "none" else "error"
+
+
+def note_meta_blocks(notes: list[dict[str, Any]], note_dates: str) -> dict[tuple[bool, bool], np.ndarray]:
+    """One patient's 16-column note timeline and 26-column timeline and cadence, keyed by
+    ``(with cadence, timeline reads day_from_index)``.
+
+    Undated notes (``note_dates == "none"``) have no days, so the columns that read days keep
+    their no-day values (zero span and recent-note counts, zero cadence), and the methods that
+    read them are flagged ``note_timing: "undated"``; the note-day readers refuse such notes.
+    """
+    if note_dates == "none":
+        base = extract_note_timeline_features(notes)  # ISO dates only; undated notes carry none
+        with_cadence = np.concatenate([base, np.zeros(NOTE_CADENCE_SIZE, dtype=np.float32)])
+        return {(cad, rel): (with_cadence if cad else base) for cad in (False, True) for rel in (False, True)}
+    out = {}
+    for rel in (False, True):
+        out[(False, rel)] = extract_note_timeline_features(notes, use_day_from_index=rel)
+        out[(True, rel)] = extract_note_timeline_and_cadence_features(notes, use_day_from_index=rel)
+    return out
 
 
 def note_timing_flag(note_dates: str, *, reads_note_days: bool) -> str:
@@ -1051,11 +1070,8 @@ def main() -> None:
     note_ngrams: list[Any] = []
     for i, row in enumerate(rows):
         notes = row["notes"]
-        for rel in (False, True):
-            tl_meta[(False, rel)][i] = extract_note_timeline_features(notes, use_day_from_index=rel)
-            tl_meta[(True, rel)][i] = extract_note_timeline_and_cadence_features(
-                notes, use_day_from_index=rel
-            )
+        for block_key, block in note_meta_blocks(notes, note_dates).items():
+            tl_meta[block_key][i] = block
         if need_lex_svd:
             lex_list.append(note_lexical_vector(notes))
         if need_tfidf:

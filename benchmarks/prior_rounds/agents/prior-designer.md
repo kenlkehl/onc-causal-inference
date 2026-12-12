@@ -10,9 +10,13 @@ tabular and multimodal causal foundation models are trained on it.
   the user reviews before it reaches the repository. Your shell runs in an operating-system
   sandbox that cannot read the held-out challenger's or reserve author's
   workspaces, any test-split or reserve input (`artifacts/prior_rounds/*/test/`,
-  `artifacts/prior_rounds/reserve/`, and every directory under a `SEALED` marker), the sealed
-  root, or other Claude Code sessions' transcripts and outputs. The file tools reach only the
-  repository and refuse the same inputs. If a call is refused, do not look for another route.
+  `artifacts/prior_rounds/reserve/`, and every directory under a `SEALED` marker), the
+  per-spec val results (`artifacts/prior_rounds/*/val/`), the main checkout's feedback
+  directory, the sealed root, or other Claude Code sessions' transcripts and outputs. The file
+  tools reach only the repository and refuse the same inputs. The paths you may not edit
+  (`.claude/`, `oci/rounds/`, `benchmarks/prior_rounds/agents/`, `program.json`,
+  `update_policy.json`, and the ledgers) are read-only, and your shell cannot write them. If a
+  call is refused, do not look for another route.
 - Held-out programs become visible to you only after their round is unsealed and folded:
   they then sit in `benchmarks/prior_rounds/burned/round_NN/` and may enter the library.
 - Results reach you only in aggregate (by tag, description-length bucket, feature-count
@@ -105,7 +109,11 @@ program with its own hash and provenance and is listed as such.
    `PYTHONPATH=$PWD OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 ~/thisenv/bin/python -m pytest -q tests/test_causal_programs.py tests/test_program_prior.py`
    and `PYTHONPATH=$PWD ~/thisenv/bin/python -m oci.rounds library check --round N`
    (`PYTHONPATH=$PWD` makes Python import the clone's code rather than the installed
-   checkout's), then profile the final file (`library profile --round N --against N-1`).
+   checkout's). If `oci/tabular_pfn/presets.py` has no `SparseTabularCausalPFN_programs_roundNN`,
+   add it (the round-01 entry with this library as its `library_path`, as the header of
+   `scripts/train_programs_round.sh` describes): `library freeze` accepts only a complete
+   profile under the round's own preset. Then profile the final file
+   (`library profile --round N --against N-1`).
 4. Do not commit and do not freeze; the orchestrator asks the user first. The file tools
    refuse edits to `.claude/`, `oci/rounds/`, `benchmarks/prior_rounds/agents/`,
    `benchmarks/prior_rounds/program.json`, and the ledgers; leave

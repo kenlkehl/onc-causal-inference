@@ -142,9 +142,11 @@ def test_ceiling_column_copies_match_the_world_and_documented_view():
     from heldout_bench.world import DEFICIT_COLUMNS, DEFICITS, add_derived, documented_view
     from oci.evaluation import sealed_ceiling
 
-    expected_modality_summaries = (set(LONGITUDINAL_FEATURES) | set(PRESENCE_FEATURES) | set(PRO_ONLY_FEATURES)
-                                 | set(CONTACT_FEATURES))
+    expected_modality_summaries = set(LONGITUDINAL_FEATURES) | set(PRESENCE_FEATURES) | set(PRO_ONLY_FEATURES)
     assert set(sealed_ceiling.MECHANISM_MODALITY_SUMMARIES) == expected_modality_summaries
+    # The note-contact counts are documented in every record with notes; the documented ceiling keeps them.
+    assert set(sealed_ceiling.NOTE_CONTACT_COLUMNS) == set(CONTACT_FEATURES)
+    assert not set(CONTACT_FEATURES) & expected_modality_summaries
     derived_deficits = set(DEFICIT_COLUMNS) - {d.name for d in DEFICITS}
     for key, context in CONTEXTS.items():
         world = sample_traits(context, 60, np.random.default_rng(3)).table
@@ -239,6 +241,53 @@ def test_writer_guard():
         with pytest.raises(WriterRefused):
             check_writer(_Served(model, [model]), allow_other=True)
     assert classify("claude-haiku-5-5") == "allowed"
+
+
+def _openai_client(tmp_path, models, replies):
+    """An ``OpenAIChatClient`` whose ``/models`` lists ``models`` and whose POSTs pop ``replies``."""
+
+    from heldout_bench.transport import OpenAIChatClient
+
+    client = OpenAIChatClient("http://writer.invalid/v1", "inkling-2-mini", cache_dir=tmp_path / "cache")
+
+    def request(method, path, body=None):
+        if method == "GET":
+            return {"data": models}
+        return replies.pop(0)
+
+    client._request = request
+    return client
+
+
+def _openai_reply(model, text="Note text."):
+    return {"model": model, "choices": [{"message": {"content": text}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2}}
+
+
+def test_writer_guard_reads_root_and_response_model(tmp_path):
+    # A served name aliasing denied weights is refused through its root.
+    client = _openai_client(tmp_path, [{"id": "inkling-2-mini", "root": "Qwen/Qwen3-32B"}], [])
+    with pytest.raises(WriterRefused):
+        check_writer(client)
+    # A root naming a fallback family needs the declaration; a bare weights path leaves the name's family.
+    client = _openai_client(tmp_path, [{"id": "inkling-2-mini", "root": "meta-llama/Llama-4"}], [])
+    with pytest.raises(WriterRefused):
+        check_writer(client)
+    assert check_writer(client, allow_other=True)["family"] == "fallback"
+    client = _openai_client(tmp_path, [{"id": "inkling-2-mini", "root": "/weights/inkling-2-mini"}],
+                            [_openai_reply("inkling-2-mini"), _openai_reply("/weights/inkling-2-mini"),
+                             _openai_reply("qwen3-32b"), _openai_reply("llama-4")])
+    identity = check_writer(client)
+    assert identity["family"] == "allowed" and identity["root"] == "/weights/inkling-2-mini"
+    messages = [{"role": "user", "content": "Write."}]
+    sampling = {"temperature": 0.7, "top_p": 0.95, "max_tokens": 50}
+    assert client.complete(messages, seed=1, **sampling).text == "Note text."
+    assert client.complete(messages, seed=2, **sampling).text == "Note text."
+    # A response from another family (denied or a different class) is refused and never cached.
+    for seed in (3, 4):
+        with pytest.raises(WriterRefused):
+            client.complete(messages, seed=seed, **sampling)
+    assert len(list((tmp_path / "cache").glob("*/*.json"))) == 2
 
 
 class _Tokens:
@@ -573,3 +622,39 @@ def test_longitudinal_rows_pass_the_events_readers_and_notes_match_modalities():
     assert table["ldh"].notna().all()
     assert np.array_equal(table["pro_fatigue"].notna().to_numpy(), table["has_pro_modality"].to_numpy() == 1)
     assert table["ecog"].between(0, 4).all()
+
+
+# ---------------------------------------------------------------------------
+# Drop rule
+
+
+def test_finalize_and_verify_fail_closed_on_the_drop_rule(tmp_path):
+    from heldout_bench.export import ExportError, arm_paths, drop_rule, finalize_arm, verify_arm
+
+    paths = arm_paths("pilot", tmp_path / "inputs")
+    corpus = paths.input_dir / "longitudinal" / "cll_01"
+    corpus.mkdir(parents=True)
+
+    def write(rendered, dropped):
+        (corpus / "corpus.json").write_text(json.dumps({
+            "generator": "longitudinal", "corpus": "cll_01", "writer": {"model": "fake-echo"},
+            "patients_rendered": rendered, "patients_kept": rendered - dropped, "patients_dropped": dropped,
+            "drop_rule_met": dropped <= 0.10 * rendered}))
+
+    write(100, 11)
+    (paths.input_dir / "manifest.json").write_text("{}")
+    with pytest.raises(ExportError, match="no manifest written"):
+        finalize_arm(paths)
+    assert not (paths.input_dir / "manifest.json").exists()
+    write(100, 10)
+    manifest = finalize_arm(paths)
+    assert manifest["drop_rule"] == {"max_drop_fraction": 0.10, "met": True,
+                                     "corpora": {"longitudinal/cll_01": {"drop_fraction": 0.10, "met": True}}}
+    # verify refuses a manifest whose drop rule fails or is missing, whatever its flag says.
+    qc = {"longitudinal/cll_01": {"patients_rendered": 100, "patients_kept": 80, "patients_dropped": 20,
+                                  "drop_rule_met": True}}
+    assert not drop_rule(qc)["met"]
+    for record in ({"qc": qc, "drop_rule": {"met": True}}, {"qc": manifest["qc"]}):
+        (paths.input_dir / "manifest.json").write_text(json.dumps({"files": {}, "corpora": [], **record}))
+        with pytest.raises(ExportError, match="drop rule"):
+            verify_arm(paths)

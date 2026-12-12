@@ -262,13 +262,14 @@ COMMON_COLUMNS: tuple[ColumnDoc, ...] = (
     _c("pro_burst_14d", "count", True, "Largest number of PRO form days within any 15-day window.", "PRO-CTCAE",
        PRO_GENERATORS),
     _c("pro_completion_rate", "continuous", False,
-       "Distinct PRO form days / (outpatient visits + 4), capped at 2 (needs the encounter modality).",
+       "Distinct PRO form days / (distinct outpatient-encounter days + 4), capped at 2 (needs the encounter "
+       "modality).",
        "PRO-CTCAE", (L,)),
     _c("has_pro_modality", "binary", False, "1 when the patient completed any PRO-CTCAE form.", "PRO-CTCAE",
        PRO_GENERATORS),
     _c("pro_count_180", "count", True, "Distinct PRO form days on days -180 to -1.", "PRO-CTCAE", PRO_GENERATORS),
     _c("pro_recency_days", "count", True,
-       "Days from the most recent PRO form to index; 180 when the patient completed no form.", "PRO-CTCAE",
+       "Days from the most recent PRO form on days -180 to -1 to index; 180 when there is none.", "PRO-CTCAE",
        PRO_GENERATORS),
 )
 _COMMON_BY_NAME = {c.name: c for c in COMMON_COLUMNS}

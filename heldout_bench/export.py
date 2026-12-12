@@ -750,6 +750,22 @@ def _input_files(arm_dir: Path) -> list[Path]:
     return out
 
 
+def drop_rule(qc: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """The contract's drop rule over an arm's corpora: at most ``MAX_DROP_FRACTION`` of rendered patients dropped.
+
+    Rendering never stops on the rule (it tops up until each corpus has its patients); ``finalize`` and
+    ``verify`` refuse an arm where any corpus breaks it.
+    """
+
+    corpora = {}
+    for key, entry in qc.items():
+        rendered, dropped = int(entry["patients_rendered"]), int(entry["patients_dropped"])
+        met = bool(entry["drop_rule_met"]) and dropped <= MAX_DROP_FRACTION * rendered
+        corpora[key] = {"drop_fraction": dropped / rendered if rendered else 0.0, "met": met}
+    return {"max_drop_fraction": MAX_DROP_FRACTION, "met": all(c["met"] for c in corpora.values()),
+            "corpora": corpora}
+
+
 def finalize_arm(paths: ArmPaths) -> dict[str, Any]:
     arm_dir = paths.input_dir
     corpora, qc = [], {}
@@ -760,6 +776,12 @@ def finalize_arm(paths: ArmPaths) -> dict[str, Any]:
             k: summary[k] for k in ("patients_rendered", "patients_kept", "patients_dropped", "drop_rule_met")}
     if not corpora:
         raise ExportError(f"no finished corpora under {arm_dir}")
+    rule = drop_rule(qc)
+    if not rule["met"]:
+        (arm_dir / "manifest.json").unlink(missing_ok=True)
+        broken = {k: round(v["drop_fraction"], 4) for k, v in rule["corpora"].items() if not v["met"]}
+        raise ExportError(f"{paths.arm}: QC dropped more than {MAX_DROP_FRACTION:.0%} of rendered patients "
+                          f"(drop fraction by corpus: {broken}); no manifest written")
     files = {}
     for path in _input_files(arm_dir):
         data = path.read_bytes()
@@ -776,6 +798,7 @@ def finalize_arm(paths: ArmPaths) -> dict[str, Any]:
         "freeze": json.loads(FREEZE_PATH.read_text()) if FREEZE_PATH.is_file() else None,
         "writers": [json.loads(w) for w in writers],
         "qc": qc,
+        "drop_rule": rule,
     }
     if paths.sealed_root is not None:
         (arm_dir / SEALED_MARKER).write_text("sealed test-tier inputs\n", encoding="utf-8")
@@ -788,6 +811,10 @@ def verify_arm(paths: ArmPaths) -> dict[str, Any]:
 
     manifest = json.loads((paths.input_dir / "manifest.json").read_text(encoding="utf-8"))
     problems = []
+    if "drop_rule" not in manifest or not drop_rule(manifest.get("qc", {}))["met"] or \
+            not manifest["drop_rule"].get("met"):
+        problems.append(f"drop rule not met (more than {MAX_DROP_FRACTION:.0%} of rendered patients dropped "
+                        "in some corpus, or no drop-rule record)")
     for relative, entry in manifest["files"].items():
         data = (paths.input_dir / relative).read_bytes()
         if sha256_bytes(data) != entry["sha256"]:

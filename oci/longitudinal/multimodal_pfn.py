@@ -645,12 +645,17 @@ def precompute_cohort_raw_features(
     note_type_vocab: str = "",
     note_chunk_stream: bool = False,
     need_unit_counts: bool = False,
+    undated_note_days: str = "error",
 ) -> PrecomputedCohortFeatures:
     """Precompute row-independent raw patient representations on ``device``.
 
     ``note_type_vocab`` selects the rich note timeline and puts note types in the note
     stream, ``note_chunk_stream`` the unit embeddings, and ``need_unit_counts`` records each
     patient's ``(kept, total)`` units (see :class:`ExplicitFeatureConfig`).
+    ``undated_note_days`` is ``note_numbers.compute_note_days``'s ``undated`` policy for every
+    reader of note days (the note encoder and the note timeline and cadence columns):
+    ``"error"`` refuses a patient with a note without a usable day, ``"synthetic_spacing"``
+    gives such notes the 30-day fill, for callers that flag the results.
     """
     dev = torch.device(device)
     x_struct = torch.from_numpy(
@@ -720,6 +725,7 @@ def precompute_cohort_raw_features(
             batch_size=sent_batch_size,
             max_length=sent_max_length,
             note_chunk_tokens=note_chunk_tokens,
+            undated_note_days=undated_note_days,
             **extra_encode,
         )
     elif need_sent:
@@ -750,11 +756,15 @@ def precompute_cohort_raw_features(
             else:
                 m_counts = [0] * len(rows)
             meta_rows = [
-                extract_rich_note_timeline_and_cadence(r.get("notes") or (), numeric_mention_count=m_counts[i])
+                extract_rich_note_timeline_and_cadence(
+                    r.get("notes") or (), numeric_mention_count=m_counts[i], undated_note_days=undated_note_days
+                )
                 for i, r in enumerate(rows)
             ]
         else:
-            meta_rows = [extract_rich_note_timeline(r.get("notes") or ()) for r in rows]
+            meta_rows = [
+                extract_rich_note_timeline(r.get("notes") or (), undated_note_days=undated_note_days) for r in rows
+            ]
         x_note_meta = torch.from_numpy(np.asarray(meta_rows, dtype=np.float32)).to(dev)
     elif need_note_meta:
         from .mmai_v23 import (
@@ -777,6 +787,7 @@ def precompute_cohort_raw_features(
                             r.get("notes") or (),
                             numeric_mention_count=m_counts[i],
                             use_day_from_index=note_day_from_index,
+                            undated_note_days=undated_note_days,
                         )
                         for i, r in enumerate(rows)
                     ],
@@ -788,7 +799,9 @@ def precompute_cohort_raw_features(
                 np.asarray(
                     [
                         extract_note_timeline_features(
-                            r.get("notes") or (), use_day_from_index=note_day_from_index
+                            r.get("notes") or (),
+                            use_day_from_index=note_day_from_index,
+                            undated_note_days=undated_note_days,
                         )
                         for r in rows
                     ],
@@ -838,7 +851,7 @@ def assemble_explicit_features_from_precomputed(
                 "min_chunk_retention > 0 needs per-patient unit counts (precompute with need_unit_counts=True)"
             )
         counts = torch.cat([pre.unit_counts[ctx_start:ctx_end], pre.unit_counts[q_start:q_end]], dim=0)
-        check_chunk_retention(counts, cfg.min_chunk_retention)
+        check_chunk_retention(counts, cfg.min_chunk_retention, cap=cfg.max_sentences)
     ctx_parts: list[torch.Tensor] = []
     q_parts: list[torch.Tensor] = []
     names: list[str] = []

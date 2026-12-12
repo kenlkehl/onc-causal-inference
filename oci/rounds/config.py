@@ -255,7 +255,13 @@ class RoundsEnv:
 
     @property
     def raw_x_baselines_path(self) -> Path:
+        """The interim raw-X settings (``interim_untuned``), scored on a visible val split until the
+        round's own file exists."""
         return self.repo_root / "benchmarks" / "prior_rounds" / "baseline_hparams_raw_x.json"
+
+    def raw_x_round_baselines_path(self, round_number: int) -> Path:
+        """Round N's raw-X settings, tuned on round N's visible val tabular cohorts."""
+        return self.repo_root / "benchmarks" / "prior_rounds" / f"baseline_hparams_raw_x_{round_label(round_number)}.json"
 
     def preregistration_path(self, round_number: int) -> Path:
         return (self.repo_root / "docs" / "design_notes" / "prior_rounds"

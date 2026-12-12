@@ -11,7 +11,10 @@ model families may write.
   for example vLLM or SGLang serving an open-weights model. ``extra_body``
   adds server-specific request fields (for example
   ``{"chat_template_kwargs": {"enable_thinking": false}}`` or ``top_k``); they
-  are part of the cache key and recorded in the corpus manifest.
+  are part of the cache key and recorded in the corpus manifest. ``/models``
+  lists each served name with its ``root`` (the weights it aliases), and both
+  reach the writer guard; every response's ``model`` must be the checked name
+  or its root (or another name of the same family class, never a denied one).
 * ``DatabricksGatewayClient``: a Claude endpoint of the Databricks Unity AI
   Gateway (Anthropic Messages API at ``{host}/ai-gateway/anthropic``), with
   bearer tokens from the Databricks CLI login (``databricks auth token``).
@@ -38,6 +41,8 @@ import time
 from typing import Any, Callable, Protocol
 import urllib.error
 import urllib.request
+
+from heldout_bench.writer_guard import WriterRefused, classify
 
 THINK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
@@ -121,6 +126,7 @@ class OpenAIChatClient:
     #: Server-specific request fields merged into every request body (and its cache key).
     extra_body: dict[str, Any] | None = None
     _cache: RequestCache = field(init=False, repr=False)
+    _roots: dict[str, str] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.base_url = self.base_url.rstrip("/")
@@ -154,8 +160,30 @@ class OpenAIChatClient:
         raise RuntimeError("unreachable")
 
     def served_models(self) -> list[str]:
+        """Every model ID and ``root`` (the weights a served name aliases) the server lists."""
+
         data = self._request("GET", "/models")
-        return [str(item["id"]) for item in data.get("data", [])]
+        out: list[str] = []
+        self._roots = {}
+        for item in data.get("data", []):
+            model_id = str(item["id"])
+            root = str(item.get("root") or model_id)
+            self._roots[model_id] = root
+            out += [name for name in (model_id, root) if name not in out]
+        return out
+
+    def served_root(self) -> str | None:
+        """The ``root`` the server listed for the requested model (after ``served_models``)."""
+
+        return self._roots.get(self.model)
+
+    def _check_response_model(self, served: str) -> None:
+        """The model a response reports must be the checked writer, never another or a denied family."""
+
+        if not served or served in (self.model, self.served_root()):
+            return
+        if classify(served) == "denied" or classify(served) != classify(self.model):
+            raise WriterRefused(f"the server answered with model {served!r}, not the checked writer {self.model!r}")
 
     def complete(self, messages: list[dict[str, str]], *, seed: int, temperature: float, top_p: float,
                  max_tokens: int) -> Completion:
@@ -163,9 +191,11 @@ class OpenAIChatClient:
         key = request_key(payload)
         cached = self._cache.get(key)
         if cached is not None:
+            self._check_response_model(str(cached.get("served_model") or ""))
             return Completion(cached["text"], cached["finish_reason"], cached["prompt_tokens"],
                               cached["completion_tokens"], True)
         data = self._request("POST", "/chat/completions", canonical(payload))
+        self._check_response_model(str(data.get("model") or ""))
         choice = data["choices"][0]
         usage = data.get("usage") or {}
         record = {

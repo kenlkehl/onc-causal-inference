@@ -32,8 +32,8 @@ from tests.test_heldout_bench_program_draws import (  # noqa: F401 (module fixtu
     small_registry,
 )
 from tests.test_rounds import (
+    round_run,
     tabular_spec,
-    tiny_tabular_run,
     write_library,
     write_program,
     write_raw_x_settings,
@@ -179,7 +179,7 @@ def test_round_val_scores_program_draws_on_a_heldout_arm(arms, tmp_path, capsys)
              "factory": "tests.test_rounds_heldout:make_constant", "kwargs": {"value": 0.02, "checkpoint": True}}
     comparator = {"name": "causal_forest_explicit", "kind": "python", "source": "heldout", "role": "baseline",
                   "factory": "tests.test_rounds_heldout:make_constant", "kwargs": {"value": 0.0}}
-    methods.register(env, 1, tabular=tiny_tabular_run(tmp_path / "runs" / "tab"), tabular_methods=[],
+    methods.register(env, 1, tabular=round_run(env, tmp_path / "runs" / "tab"), tabular_methods=[],
                      heldout_methods=[model, comparator])
     kind = evaluation.make_kind(env, 1, "val")
     parts = kind.sources()

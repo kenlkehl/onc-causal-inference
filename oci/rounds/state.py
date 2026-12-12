@@ -51,6 +51,7 @@ from oci.rounds.config import (
     RoundsError,
     round_label,
     sha256_bytes,
+    sha256_file,
 )
 
 ENTROPY_SCHEMA = "oci_prior_rounds_entropy_v1"
@@ -224,21 +225,54 @@ def read_library(env: RoundsEnv, round_number: int) -> tuple[dict[str, Any], str
     return library, sha256_bytes(raw), path
 
 
+def library_plugin_dirs(library: Mapping[str, Any], path: Path) -> list[Path]:
+    """The plugin directories a library declares (``plugins``: ``{"dir", "sha256"}`` entries, ``dir``
+    relative to the library file's directory), each holding exactly the listed ``.py`` files with the
+    listed SHA-256s, as training checks them (``oci.tabular_pfn.program_prior``)."""
+
+    raw = library.get("plugins")
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise RoundsError(f"{path.name}: plugins must be a list of {{'dir', 'sha256'}} entries")
+    out: list[Path] = []
+    for i, entry in enumerate(raw):
+        where = f"{path.name}: plugins[{i}]"
+        if not isinstance(entry, Mapping) or sorted(entry) != ["dir", "sha256"]:
+            raise RoundsError(f"{where} must be {{'dir': PATH, 'sha256': {{FILE: HEX}}}}")
+        rel, hashes = entry["dir"], entry["sha256"]
+        if not isinstance(rel, str) or not rel or Path(rel).is_absolute():
+            raise RoundsError(f"{where}: dir must be a path relative to the library file's directory")
+        if not isinstance(hashes, Mapping) or not hashes:
+            raise RoundsError(f"{where}: sha256 must map each file name to its SHA-256")
+        directory = (path.parent / rel).resolve()
+        if not directory.is_dir():
+            raise RoundsError(f"{where}: no plugin directory {rel}")
+        present = sorted(f.name for f in directory.glob("*.py"))
+        if present != sorted(hashes):
+            raise RoundsError(f"{where}: the directory's .py files {present} differ from the listed files")
+        for name in present:
+            if sha256_file(directory / name) != hashes[name]:
+                raise RoundsError(f"{where}: {name} does not have its listed SHA-256")
+        out.append(directory)
+    return out
+
+
 @contextmanager
 def library_grammar(env: RoundsEnv, round_number: int, *, frozen: bool = True) -> Iterator[tuple[Any, str]]:
-    """The library's grammar (burned plugins registered while it is used) and its hash.
+    """The library's grammar (the plugins the library declares registered while it is used) and its hash.
 
     With ``frozen``, the file must still hash to the ``library_frozen`` ledger entry.
     """
 
     import causal_programs as cp
 
-    library, sha, _ = read_library(env, round_number)
+    library, sha, path = read_library(env, round_number)
     if frozen:
         entry = frozen_library(env, round_number)
         if entry["library_sha256"] != sha:
             raise RoundsError(f"the {round_label(round_number)} library changed after it was frozen")
-    with plugins_loaded(burned_plugin_dirs(env)):
+    with plugins_loaded(library_plugin_dirs(library, path)):
         try:
             grammar = cp.Grammar.from_json(library["grammar"])
         except (cp.GrammarError, cp.ProgramError) as exc:

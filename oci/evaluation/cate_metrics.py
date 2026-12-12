@@ -31,7 +31,22 @@ programs (``program_ci_low``, ``program_ci_high``, ``program_p_value``, and the
 counts ``programs`` and ``program_clusters``; :func:`_program_cluster_index`).
 Records without a program keep their cluster and draw, so for tabular cohorts
 (whose cluster is already their program) and designed draws the program-level
-interval equals the existing one.
+interval equals the existing one. ``programs`` counts record programs and
+tabular specs (:func:`count_programs`); designed draws count none.
+
+The program-level index is nested: programs, then the patient worlds within
+each. Where record programs and designed draws share patient worlds (a reserve
+pool scored on ``test_shift``, whose worlds carry both the reserve's program
+draws and the designed draws), the programs and the designed draws' world
+clusters are resampled as independent top-level clusters, an approximation to
+the crossed programs-by-worlds design that ignores the dependence through the
+shared worlds.
+
+An interval or p-value needs at least :data:`MIN_BOOTSTRAP_CLUSTERS` top-level
+clusters (programs, for the program-level fields); with fewer it is ``None``,
+because the bootstrap would resample only within one cluster (a single
+program's draws and context sizes) and report within-cluster spread, or no
+spread, as a between-cluster interval.
 """
 
 from __future__ import annotations
@@ -63,6 +78,12 @@ REFERENCE_METHODS = frozenset({ZERO_REFERENCE, ORACLE_CONSTANT_REFERENCE})
 #: Scored-record field naming the causal program of a heldout_bench program draw (the oracle
 #: metadata's ``program_sha256`` with the sealed scorer's ``dgp_`` prefix).
 PROGRAM_KEY = "dgp_program_sha256"
+#: Scored-record field naming a prior round's tabular spec (its program hash); counted by
+#: :func:`count_programs`, never used for clustering (the cohort's cluster is already the spec).
+TABULAR_SPEC_KEY = "dgp_spec_sha256"
+#: Fewest top-level clusters (programs for the program-level fields) with which an interval or
+#: p-value is reported; with one, the bootstrap would resample only within that cluster.
+MIN_BOOTSTRAP_CLUSTERS = 2
 
 #: Pre-specified primary metrics, in reporting order.
 PRIMARY_METRICS: tuple[str, ...] = (
@@ -393,12 +414,14 @@ def _program_fields(
 
     clusters = _program_cluster_index(records, program_key)
     out: dict[str, Any] = {
-        "programs": len({str(r[program_key]) for r in records if r.get(program_key)}),
+        "programs": count_programs(records, program_key),
         "program_clusters": len(clusters),
         "program_ci_low": None,
         "program_ci_high": None,
     }
-    if n_boot > 0 and len(records) > 1:
+    if null_value is not None:
+        out["program_p_value"] = None
+    if n_boot > 0 and len(clusters) >= MIN_BOOTSTRAP_CLUSTERS:
         values = _bootstrap_ratios(numerators[None, :], None if denominators is None else denominators[None, :],
                                    clusters, n_boot=n_boot, seed=seed)[0]
         if transform is not None:
@@ -409,6 +432,20 @@ def _program_fields(
         if null_value is not None:
             out["program_p_value"] = bootstrap_p_value(values, null_value)
     return out
+
+
+def count_programs(records: Sequence[Mapping[str, Any]], program_key: str = PROGRAM_KEY) -> int:
+    """Distinct programs among ``records``: record programs (``record[program_key]``) and tabular
+    specs (:data:`TABULAR_SPEC_KEY`, for records without a program; a tabular cohort's cluster is
+    already its spec). Designed draws name no program and count none."""
+
+    names = set()
+    for record in records:
+        if record.get(program_key):
+            names.add(f"program:{record[program_key]}")
+        elif record.get(TABULAR_SPEC_KEY):
+            names.add(f"spec:{record[TABULAR_SPEC_KEY]}")
+    return len(names)
 
 
 def _bootstrap_ratios(
@@ -427,7 +464,9 @@ def _bootstrap_ratios(
     of its numerators over the cohorts drawn divided by the sum of
     ``denominators[j]`` (the cohort count when ``denominators`` is ``None``).
     Every row uses the same resamples. Returns ``(k, n_boot)``. With one
-    corpus this resamples draws; with one cohort per draw, cohorts.
+    corpus this resamples draws; with one cohort per draw, cohorts. The
+    aggregation functions call it only with at least
+    :data:`MIN_BOOTSTRAP_CLUSTERS` clusters.
     """
 
     rng = np.random.default_rng(seed)
@@ -486,6 +525,8 @@ def aggregate(
     With ``null_value``, the result also holds a two-sided bootstrap p-value
     for the mean equalling it (``p_value``, with a +1 correction). With
     ``program_key``, it also holds the program-level fields (module docstring).
+    With fewer than :data:`MIN_BOOTSTRAP_CLUSTERS` clusters the interval and
+    p-value are ``None``.
     """
 
     usable = [r for r in records if r.get(metric) is not None]
@@ -508,7 +549,9 @@ def aggregate(
     result["median"] = float(np.median(values))
     result["clusters"] = len(clusters)
     result["draws"] = sum(len(corpus) for corpus in clusters)
-    if n_boot > 0 and len(usable) > 1:
+    if null_value is not None:
+        result["p_value"] = None
+    if n_boot > 0 and len(clusters) >= MIN_BOOTSTRAP_CLUSTERS:
         means = _bootstrap_means(values, clusters, n_boot=n_boot, seed=seed)
         tail = (1.0 - ci) / 2.0
         result["ci_low"] = float(np.quantile(means, tail))
@@ -558,7 +601,9 @@ def aggregate_pooled_skill(
     result["mean"] = float(1.0 - sse.sum() / sst.sum())
     result["clusters"] = len(clusters)
     result["draws"] = sum(len(corpus) for corpus in clusters)
-    if n_boot > 0 and len(usable) > 1:
+    if null_value is not None:
+        result["p_value"] = None
+    if n_boot > 0 and len(clusters) >= MIN_BOOTSTRAP_CLUSTERS:
         skills = 1.0 - _bootstrap_ratios(sse[None, :], sst[None, :], clusters, n_boot=n_boot, seed=seed)[0]
         tail = (1.0 - ci) / 2.0
         result["ci_low"] = float(np.quantile(skills, tail))
@@ -614,7 +659,8 @@ def paired_pooled_skill_difference(
     result["mean"] = float(gain.sum() / sst.sum())
     result["clusters"] = len(clusters)
     result["draws"] = sum(len(corpus) for corpus in clusters)
-    if n_boot > 0 and len(paired) > 1:
+    result["p_value"] = None
+    if n_boot > 0 and len(clusters) >= MIN_BOOTSTRAP_CLUSTERS:
         diffs = _bootstrap_ratios(gain[None, :], sst[None, :], clusters, n_boot=n_boot, seed=seed)[0]
         tail = (1.0 - ci) / 2.0
         result["ci_low"] = float(np.quantile(diffs, tail))
@@ -716,7 +762,7 @@ def summarize(
             "reference": method in REFERENCE_METHODS,
         }
         if program_key is not None:
-            entry["programs"] = len({str(r[program_key]) for r in rows if r.get(program_key)})
+            entry["programs"] = count_programs(rows, program_key)
             entry["program_clusters"] = len(_program_cluster_index(rows, program_key))
         for metric in metrics:
             if metric == "pooled_het_skill":

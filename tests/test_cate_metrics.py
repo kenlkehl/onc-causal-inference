@@ -158,13 +158,17 @@ def test_bootstrap_keeps_the_cohorts_of_a_draw_together():
         np.asarray([r["v"] for r in records]), _cluster_index(records), n_boot=500, seed=0
     )
     assert set(np.round(means, 12)) <= {0.0, 0.5, 1.0}
+    # One cluster reports no interval; with two corpora a replicate still moves whole draws.
+    assert aggregate(records, "v", n_boot=200, seed=0)["ci_low"] is None
+    records = [dict(r, cohort_id=f"{c}/{r['cohort_id']}", corpus_id=c, dgp_id=f"{c}/{r['dgp_id']}")
+               for c in ("A", "B") for r in records]
     out = aggregate(records, "v", n_boot=2000, seed=0)
-    assert out["clusters"] == 1 and out["draws"] == 2
+    assert out["clusters"] == 2 and out["draws"] == 4
     assert out["ci_low"] == 0.0 and out["ci_high"] == 1.0
     # Without draw ids every cohort is its own draw and the interval narrows.
     loose = aggregate([{k: v for k, v in r.items() if k != "dgp_id"} for r in records], "v",
                       n_boot=2000, seed=0)
-    assert loose["draws"] == 6 and loose["ci_high"] - loose["ci_low"] < 1.0
+    assert loose["draws"] == 12 and loose["ci_high"] - loose["ci_low"] < 1.0
 
 
 def test_bootstrap_weights_cohorts_equally_across_draws_of_different_size():
@@ -440,3 +444,50 @@ def test_program_level_interval_equals_the_existing_one_without_programs():
         assert out["programs"] == 0 and out["program_clusters"] == out["clusters"] == 6
         assert (out["program_ci_low"], out["program_ci_high"]) == (out["ci_low"], out["ci_high"])
         assert out["program_p_value"] == out["p_value"]
+
+
+@pytest.mark.parametrize("draws", [1, 3])
+def test_one_program_reports_no_program_level_interval(draws):
+    """One program over six context sizes is one program cluster: no interval or p-value."""
+
+    records = [r for r in _program_records(draws=draws) if r[PROGRAM_KEY] == _program_records(draws=1)[0][PROGRAM_KEY]]
+    assert len(_program_cluster_index(records)) == 1
+    out = aggregate_pooled_skill(records, n_boot=500, null_value=0.0, program_key=PROGRAM_KEY)
+    assert out["programs"] == 1 and out["program_clusters"] == 1
+    assert out["program_ci_low"] is None and out["program_ci_high"] is None and out["program_p_value"] is None
+    out = aggregate(records, "cate_rmse", n_boot=500, null_value=0.0, program_key=PROGRAM_KEY)
+    assert out["program_ci_low"] is None and out["program_p_value"] is None
+    both = records + [dict(r, method="base", het_sse=1.0, cate_rmse=1.0) for r in records]
+    for diff in (paired_pooled_skill_difference(both, "m", "base", n_boot=500, program_key=PROGRAM_KEY),
+                 paired_difference(both, "m", "base", "cate_rmse", n_boot=500, program_key=PROGRAM_KEY)):
+        assert diff["program_ci_low"] is None and diff["program_ci_high"] is None and diff["program_p_value"] is None
+
+
+def test_one_cluster_reports_no_cluster_bootstrap_interval():
+    records = [{"cohort_id": f"s0/d{d}/n{n}", "method": "m", "corpus_id": "s0", "dgp_id": f"s0/d{d}",
+                "het_sse": 0.5 + 0.1 * d, "het_sst": 1.0, "x": float(d + n / 100)}
+               for d in range(3) for n in (50, 100)]
+    for out in (aggregate(records, "x", n_boot=300, null_value=0.0),
+                aggregate_pooled_skill(records, n_boot=300, null_value=0.0)):
+        assert out["clusters"] == 1 and out["mean"] is not None
+        assert out["ci_low"] is None and out["ci_high"] is None and out["p_value"] is None
+    both = records + [dict(r, method="base", het_sse=1.0, x=0.0) for r in records]
+    for diff in (paired_pooled_skill_difference(both, "m", "base", n_boot=300),
+                 paired_difference(both, "m", "base", "x", n_boot=300)):
+        assert diff["ci_low"] is None and diff["ci_high"] is None and diff["p_value"] is None
+    table = to_markdown(summarize(records, metrics=("pooled_het_skill", "x"), n_boot=50),
+                        metrics=("pooled_het_skill", "x"))
+    assert "None" not in table and "[" not in table
+
+
+def test_tabular_programs_count_specs():
+    records = []
+    for s in range(4):
+        spec = hashlib.sha256(f"spec {s}".encode()).hexdigest()
+        for d in range(2):
+            records.append({"cohort_id": f"{spec}/d{d}/n50", "method": "m", "corpus_id": spec,
+                            "dgp_id": f"{spec}/d{d}", "dgp_spec_sha256": spec, "dgp_kind": "tabular",
+                            "het_sse": 0.5, "het_sst": 1.0})
+    out = aggregate_pooled_skill(records, n_boot=100, null_value=0.0, program_key=PROGRAM_KEY)
+    assert out["programs"] == 4 and out["program_clusters"] == 4
+    assert summarize(records, metrics=("pooled_het_skill",), n_boot=20, program_key=PROGRAM_KEY)["m"]["programs"] == 4

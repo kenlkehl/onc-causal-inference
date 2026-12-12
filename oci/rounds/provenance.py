@@ -20,15 +20,20 @@ No record holds cohort identifiers. Installed records live in
 ``benchmarks/prior_rounds/baseline_provenance/`` (:func:`installed_relpath`):
 ``{suite}_round_NN.json`` for a tabular suite, tuned again on every round's val split, and
 ``{suite}.json`` for a heldout suite, tuned once and valid while its designed inputs and the
-grid are unchanged. The settings file itself carries no round, so identical winners of two
-rounds' tunings are the same file with two records.
+grid are unchanged. A tabular suite's settings are installed per round too
+(:func:`suite_settings_file`): the grid's ``settings_file`` names the interim file, and round
+N's tuned file is ``<stem>_round_NN.json`` beside it, so a later round's tuning never
+replaces the file an earlier round's pre-registration pinned.
 
 :func:`evidence` is what ``prereg`` checks and Part B pins (``baseline_provenance``): for
 every baseline-settings file the round's methods file references, the record of the grid
 suite that selects it must name that suite, source, and file, the approved grid
-(:data:`TUNING_GRID`) at its current SHA-256, the installed file's SHA-256, and the inputs
-of now (round N's visible val tabular manifest; the validation arm's designed inputs).
-The sealed run recomputes it and refuses when it differs from Part B.
+(:data:`TUNING_GRID`) at its current SHA-256, the installed file's SHA-256, the baseline
+preprocessing of now (``cate_baselines.PREPROCESSING_VERSION``), and the inputs of now (round
+N's visible val tabular manifest; the validation arm's designed inputs); and the methods
+entry must use the grid suite's featurizer (kind, factory, and keyword arguments). Part B
+pins each file's preprocessing and featurizer with the rest. The sealed run recomputes the
+evidence and refuses when it differs from Part B.
 """
 
 from __future__ import annotations
@@ -36,7 +41,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from oci.rounds.config import (
@@ -72,6 +77,26 @@ def installed_relpath(suite: str, source: str, round_number: int | None) -> str:
             raise RoundsError(f"a tabular suite's provenance names its round ({suite})")
         return f"{PROVENANCE_DIR}/{suite}_{round_label(int(round_number))}.json"
     return f"{PROVENANCE_DIR}/{suite}.json"
+
+
+def suite_settings_file(settings_file: str, source: str, round_number: int | None) -> str:
+    """The settings file a suite's tuning installs: round N's ``<stem>_round_NN.json`` beside the grid's
+    ``settings_file`` for a tabular suite, the grid's ``settings_file`` for a heldout suite."""
+
+    if source != "tabular":
+        return str(settings_file)
+    if not round_number:
+        raise RoundsError(f"a tabular suite's settings file names its round ({settings_file})")
+    path = PurePosixPath(str(settings_file))
+    return str(path.with_name(f"{path.stem}_{round_label(int(round_number))}{path.suffix}"))
+
+
+def normalized_featurizer(entry: Mapping[str, Any] | None) -> dict[str, Any]:
+    """A featurizer entry as it builds a featurizer: ``kind``, ``factory``, and ``kwargs`` (empty when absent)."""
+
+    entry = dict(entry or {})
+    return {"kind": entry.get("kind"), "factory": entry.get("factory"),
+            "kwargs": dict(sorted(dict(entry.get("kwargs") or {}).items()))}
 
 
 def _scheduled(dgp: str, scheduled_draws: int | None) -> bool:
@@ -159,13 +184,17 @@ def build_record(*, suite: str, source: str, settings_file: str | None, settings
 # Verification (prereg, seal-run, and the sealed run's protocol check)
 
 
-def grid_settings_suites(grid: Mapping[str, Any]) -> dict[str, tuple[str, str]]:
-    """``settings file -> (suite, source)`` of a v3 grid's suites."""
+def grid_settings_suites(grid: Mapping[str, Any], round_number: int | None = None) -> dict[str, tuple[str, str]]:
+    """``settings file -> (suite, source)`` of a v3 grid's suites; with ``round_number``, a tabular
+    suite's entry is round N's file (:func:`suite_settings_file`), else the grid's interim file."""
 
     out: dict[str, tuple[str, str]] = {}
     for name, block in (grid.get("suites") or {}).items():
         if block.get("settings_file"):
-            out[str(block["settings_file"])] = (str(name), str(block.get("source", "heldout")))
+            source = str(block.get("source", "heldout"))
+            rel = (suite_settings_file(block["settings_file"], source, round_number)
+                   if round_number is not None else str(block["settings_file"]))
+            out[rel] = (str(name), source)
     return out
 
 
@@ -217,6 +246,11 @@ def _check_record(record: Any, *, rel: str, prov_rel: str, suite: str, source: s
     if record.get("settings_sha256") != settings_sha:
         problems.append(f"{rel} is not the file the tuning selected ({prov_rel} records another SHA-256); "
                         "install the selected file or tune again")
+    from oci.evaluation.cate_baselines import PREPROCESSING_VERSION
+
+    if record.get("preprocessing") != PREPROCESSING_VERSION:
+        problems.append(f"{prov_rel} was tuned with baseline preprocessing {record.get('preprocessing')!r}, "
+                        f"not {PREPROCESSING_VERSION}; tune again")
     pinned: dict[str, Any]
     try:
         if source == "tabular":
@@ -254,21 +288,27 @@ def evidence(env: RoundsEnv, round_number: int, methods_spec: Mapping[str, Any])
     grid_bytes = grid_path.read_bytes()
     grid_sha = sha256_bytes(grid_bytes)
     grid = json.loads(grid_bytes)
-    suites = grid_settings_suites(grid)
+    suites = grid_settings_suites(grid, round_number)
     current = _CurrentInputs(env, round_number, str(grid.get("arm", "validation")), grid.get("scheduled_draws"))
+    entries = {str(e.get("name")): e for e in methods_spec.get("methods", [])}
     files: dict[str, Any] = {}
     problems: list[str] = []
-    for _name, path in sorted(_referenced_spec_files(methods_spec, root).items()):
+    for name, path in sorted(_referenced_spec_files(methods_spec, root).items()):
         rel = repo_relative(Path(path), root)
+        if rel not in suites:
+            problems.append(f"no suite of {TUNING_GRID} selects {rel} for {round_label(round_number)}")
+            continue
+        suite, source = suites[rel]
+        featurizer = normalized_featurizer(grid["suites"][suite].get("featurizer"))
+        if normalized_featurizer(entries.get(name, {}).get("featurizer")) != featurizer:
+            problems.append(f"{name} uses featurizer {normalized_featurizer(entries.get(name, {}).get('featurizer'))}, "
+                            f"not the {suite} suite's {featurizer} that {rel} was tuned on")
+            continue
         if rel in files:
             continue
         if not Path(path).is_file():
             problems.append(f"{rel} does not exist")
             continue
-        if rel not in suites:
-            problems.append(f"no suite of {TUNING_GRID} selects {rel}")
-            continue
-        suite, source = suites[rel]
         prov_rel = installed_relpath(suite, source, round_number)
         prov_path = root / prov_rel
         if not prov_path.is_file():
@@ -290,7 +330,8 @@ def evidence(env: RoundsEnv, round_number: int, methods_spec: Mapping[str, Any])
             continue
         files[rel] = {"suite": suite, "source": source, "provenance": prov_rel,
                       "provenance_sha256": sha256_bytes(raw), "settings_sha256": record["settings_sha256"],
-                      "report_sha256": record.get("report_sha256"), **pinned}
+                      "report_sha256": record.get("report_sha256"), "preprocessing": record["preprocessing"],
+                      "featurizer": featurizer, **pinned}
     if problems:
         raise RoundsError("baseline settings provenance: " + "; ".join(problems) + "; " + install_hint())
     return {"schema_version": PROVENANCE_SCHEMA, "grid": TUNING_GRID, "grid_sha256": grid_sha,
@@ -299,8 +340,9 @@ def evidence(env: RoundsEnv, round_number: int, methods_spec: Mapping[str, Any])
 
 def install_hint() -> str:
     return (f"each `scripts/tune_cate_baselines.py run --grid {TUNING_GRID}` writes "
-            "baseline_hparams_selected_<suite>.json and baseline_provenance_<suite>.json; install the first over "
-            f"the settings file its rule names and the second as {PROVENANCE_DIR}/<suite>_round_NN.json (raw-X) "
+            "baseline_hparams_selected_<suite>.json and baseline_provenance_<suite>.json; install the first as "
+            "the settings file its rule names (benchmarks/prior_rounds/baseline_hparams_raw_x_round_NN.json for "
+            f"raw-X) and the second as {PROVENANCE_DIR}/<suite>_round_NN.json (raw-X) "
             f"or {PROVENANCE_DIR}/<suite>.json (heldout suites), as the run prints (docs/prior_rounds.md, "
             "\"Baseline settings\")")
 
@@ -316,6 +358,8 @@ __all__ = [
     "grid_settings_suites",
     "install_hint",
     "installed_relpath",
+    "normalized_featurizer",
     "reader_inputs",
     "selected_name",
+    "suite_settings_file",
 ]

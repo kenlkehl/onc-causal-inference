@@ -254,8 +254,9 @@ in a separate oracle directory. It is an independent implementation of the
 contract the held-out benchmark also implements, with its own writer family
 (gpt-oss, Nemotron, or Qwen on an OpenAI-compatible server; Claude and Inkling
 are refused). `plan` profiles simulated records without a writer, `generate`
-renders a resumable corpus (`--fake-writer` for dry runs), and `report`
-summarizes its manifest. See
+renders a resumable corpus (`--fake-writer` for dry runs) and writes its
+manifest only when QC dropped at most 10% of each cohort's patients, and
+`report` summarizes the manifest. See
 [Synthetic data](docs/synthetic_data.md#rich-multi-note-training-records).
 `python -m oci.longitudinal.rich_cache prepare` encodes such a corpus once for
 Stage-3 training (Stream C), with every 64-token note chunk and per-note
@@ -649,7 +650,8 @@ median), composed like EHR notes from written narrative, sections copied forward
 from earlier notes, and imported lab tables, vital signs, and medication lists.
 A configurable note writer writes the narrative (an OpenAI-compatible server
 such as vLLM with an open-weights model, or a Claude endpoint of a Databricks AI
-Gateway). There is a visible validation arm and two sealed test arms
+Gateway). `finalize` and `verify` refuse an arm where QC dropped more than 10%
+of a corpus's rendered patients. There is a visible validation arm and two sealed test arms
 (`test_iid`, `test_shift`). Their rendered records are reused by the prior
 rounds (below), which add program-mechanism draws to them (`add-draws`); the
 designed draws of the test arms are scored only inside the rounds' sealed
@@ -684,8 +686,8 @@ without seeing the library: a visible val split, and a sealed test split
 unsealed once per round. The mechanisms are tabular programs, which simulate
 their own patients as numeric tables, and record programs, which assign a
 treatment and an outcome to rendered held-out patient records. The rounds read clinical notes as clause-aware 64-token
-chunks encoded without truncation (`multimodal_presence_chunks64_2026-12-10`), so
-no part of a note's text is cut, and Stage 3 needs an `mmai_v23` cache built
+chunks encoded without truncation (`multimodal_presence_chunks64_rich_2026-12-11` for
+the explicit-feature methods), so no part of a note's text is cut, and Stage 3 needs an `mmai_v23` cache built
 with `NOTE_CHUNK_TOKENS=64`. Round 1's Stage 3 (`MultimodalTabularPFN_programs_round01`)
 reads long records: every chunk of every note (up to 2,048 per patient, failing
 closed below 95% retention for 90% of the patients), a 15-type note vocabulary,
@@ -696,8 +698,10 @@ Stream B, and tabular replay. A program counts as novel when its description len
 under the frozen grammar is high or the grammar cannot express it; unusual
 parameter values alone do not count. Only primary-cell programs are taken, and a
 record program only when some record type of each arm it is drawn on documents all
-its required columns together. Scoring and pre-registration refuse a split whose
-generated cohorts do not account for every assigned program. Each endpoint's
+its required columns together (categorical columns read only by level). Registration
+takes only checkpoints trained on the frozen round library, and scoring and
+pre-registration refuse a split whose generated cohorts do not account for every
+assigned program. Each endpoint's
 primary interval is program-level: it resamples record programs rather than
 their draws, and the cluster-bootstrap interval, conditional on the split's
 programs, is reported as secondary. The classical baselines use the rounds' own
@@ -705,7 +709,8 @@ settings files, tuned on visible data with a grid whose leaf sizes scale with
 the rows and whose selection admits only settings that can split at every
 scored context size (`benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json`);
 pre-registration and sealed runs refuse settings that are not tuned on the current
-round's validation data (each settings file carries a tuning provenance record). The
+round's validation data (each settings file carries a tuning provenance record, and
+each round has its own raw-X settings file). The
 prior designer profiles what each library's training draws contain (`library profile`)
 and changes the prior under a versioned, bounded update policy driven by the unsealed
 test feedback. A reserve written once by another isolated

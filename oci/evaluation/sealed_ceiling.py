@@ -14,11 +14,15 @@ and run kind:
     What a perfect reader of the record would extract: the raw values the
     notes state (demographics, labs, ECOG, comorbidities, frailty deficits,
     SES/access barriers, medication count, neuropathy grade, and disease
-    features), with undocumented MNAR values set missing. Derived indices and
-    mechanism-specific modality summaries are dropped; cohorts with structured modalities
-    add the generic ``patient_summary_vector`` + ``patient_presence_vector``
-    computed directly from the cohort's observed modalities (so ``pros_only``
-    sees strictly the PRO modality and ``longitudinal_no_pros`` sees no PROs).
+    features), with undocumented MNAR values set missing, and the six note-contact
+    counts (``NOTE_CONTACT_COLUMNS``: telephone, triage, portal, nursing, and
+    social-work notes, which the note types and headers state and the generic
+    note cadence does not separate). Derived indices and mechanism-specific
+    modality summaries are dropped; cohorts with notes add the 26-d note timeline
+    and cadence, and cohorts with structured modalities the generic
+    ``patient_summary_vector`` + ``patient_presence_vector`` computed directly from
+    the cohort's observed modalities (so ``pros_only`` sees strictly the PRO
+    modality and ``longitudinal_no_pros`` sees no PROs).
 
 ``engineered`` (``engineered_covariate_ceiling``)
     Every column of the world table except identifiers, documentation flags,
@@ -65,8 +69,19 @@ DERIVED_COLUMNS = (
     "log_ldh_ratio",
     "polypharmacy",
 )
-#: Mechanism-specific modality, presence, and note-contact summaries dropped from the documented ceiling
-#: (the generic note-cadence and modality summaries replace them).
+#: Note-contact counts every record with notes documents (``heldout_bench.modalities.CONTACT_FEATURES``):
+#: the note types and headers state them, and the generic note cadence counts all notes together, so the
+#: documented ceiling keeps them.
+NOTE_CONTACT_COLUMNS = (
+    "phone_contact_count_180",
+    "triage_call_count_90",
+    "portal_message_count_180",
+    "nursing_contact_count_180",
+    "social_work_note_count_180",
+    "days_since_triage_call",
+)
+#: Mechanism-specific modality and presence summaries dropped from the documented ceiling (the generic
+#: note-cadence and modality summaries replace them).
 MECHANISM_MODALITY_SUMMARIES = (
     "crcl_slope_180",
     "ed_visits_90",
@@ -91,12 +106,6 @@ MECHANISM_MODALITY_SUMMARIES = (
     "pro_burst_14d",
     "pro_count_180",
     "pro_recency_days",
-    "phone_contact_count_180",
-    "triage_call_count_90",
-    "portal_message_count_180",
-    "nursing_contact_count_180",
-    "social_work_note_count_180",
-    "days_since_triage_call",
 )
 #: World columns observable strictly from the PRO modality (used by ``pros_only`` engineered ceiling).
 PRO_ONLY_WORLD_COLUMNS = (
@@ -265,9 +274,10 @@ class OracleCovariateFeaturizer:
         if self.covariates == "engineered":
             return {"kind": "oracle_covariates_v2", "excluded_columns": list(ID_COLUMNS),
                     "excluded_prefixes": list(EXCLUDED_PREFIXES)}
-        return {"kind": "documented_covariates_v2", "excluded_columns": list(ID_COLUMNS),
+        return {"kind": "documented_covariates_v3", "excluded_columns": list(ID_COLUMNS),
                 "excluded_prefixes": list(EXCLUDED_PREFIXES), "derived_columns": list(DERIVED_COLUMNS),
                 "mechanism_modality_summaries": list(MECHANISM_MODALITY_SUMMARIES),
+                "note_contact_columns": list(NOTE_CONTACT_COLUMNS),
                 "undocumented": "missing",
                 "modality_summary": "patient_summary_vector+patient_presence_vector+note_cadence"}
 

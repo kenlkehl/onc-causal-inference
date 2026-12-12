@@ -37,7 +37,8 @@ enforce the columns above; `barrier selftest` checks them before any role runs
 | `benchmarks/prior_rounds/program.json` | Round settings |
 | `benchmarks/prior_rounds/library/round_NN.json` | Round N's library (`prior_library_v1`); its hash is the SHA-256 of the file bytes |
 | `benchmarks/prior_rounds/methods_round_NN.json` | Round N's methods file (`oci_sealed_methods_v1`), written by `register` |
-| `benchmarks/prior_rounds/baseline_hparams_raw_x.json` | Raw-X baseline settings for tabular cohorts |
+| `benchmarks/prior_rounds/baseline_hparams_raw_x_round_NN.json` | Round N's raw-X baseline settings for tabular cohorts, tuned on round N's visible val split |
+| `benchmarks/prior_rounds/baseline_hparams_raw_x.json` | Interim raw-X settings (`interim_untuned`), scored on a visible val split until the round's own file exists |
 | `benchmarks/prior_rounds/baseline_hparams_{text_stream,explicit}.json` | The rounds' baseline settings for heldout cohorts (text-stream and explicit suites) |
 | `benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json` | The grid that tunes the three settings files (`scripts/tune_cate_baselines.py`, schema `oci_baseline_tuning_v3`) |
 | `benchmarks/prior_rounds/baseline_provenance/` | Tuning provenance of the installed settings (`oci_baseline_provenance_v1`): `raw_x_round_NN.json` per round, `text_stream.json`, `explicit_multimodal.json` |
@@ -59,12 +60,12 @@ heldout_bench program draws live in the `heldout_2026-12-09` export arms themsel
 | Step | Command | Preconditions and effect |
 |---|---|---|
 | Library | `library check --round N` | Validates the library and prints its hash, the full and mechanism description-length (DL) percentiles of its grammar, and the small-P fractions under the round's training preset |
-| Freeze | `library freeze --round N` | Library committed, working tree clean, round N−1 folded, and for N ≥ 2 audited (a current `library profile` of it and a comparison against round N−1's frozen library). Computes the novelty thresholds (stored sealed) and logs `library_frozen` (library, grammar, novelty, and program hashes, commit) |
+| Freeze | `library freeze --round N` | Library committed, working tree clean, round N−1 folded, and for N ≥ 2 audited (a current, complete `library profile` of it under the round's own tabular preset, the update policy's standard settings, and the current update policy, and a comparison against round N−1's frozen library under the same settings that does not reject it). Computes the novelty thresholds (stored sealed) and logs `library_frozen` (library, grammar, novelty, program, and update-policy hashes, commit) |
 | Training | (outside the tool) | The round's models train on the frozen library |
-| Submit | `heldout submit --round N --kind tabular\|table --tag TAG FILE [--plugins DIR]` | After the freeze only; see [Submission](#submission) |
+| Submit | `heldout submit --round N --kind tabular\|record --tag TAG FILE [--plugins DIR]` | After the freeze only; see [Submission](#submission) |
 | Close | `heldout close --round N [--allow-short]` | Assigns the pool to val and test; refuses a pool below its targets unless `--allow-short` |
 | Generate | `generate --round N --split val\|test [--part all\|tabular\|heldout]` | See [Generation](#generation) |
-| Register | `register --round N --tabular RUN [--multimodal RUN]` | Logs each run's final `checkpoint.pt` SHA-256 and writes the methods file; fixed once val is scored |
+| Register | `register --round N --tabular RUN [--multimodal RUN]` | Logs each run's final `checkpoint.pt` SHA-256 and writes the methods file; refuses a checkpoint not trained on the frozen round library; fixed once val is scored |
 | Validate | `evaluate --round N` | Visible scoring of the val split |
 | Pre-register | `prereg --round N` | Writes the pre-registration; commit it |
 | Seal | `seal-run --round N --split test` and `--split reserve` | Sealed scoring; counts and hashes only |
@@ -91,16 +92,20 @@ submission:
 
 1. must validate, carry a tag from `tag_vocabulary`, and, for a record program, require only
    documented columns: the union of every generator's `columns` and every context's
-   `context_columns` in `python -m heldout_bench.cli schema --json`;
+   `context_columns` in `python -m heldout_bench.cli schema --json`; a record program reads a
+   column by level (`{"op": "col", "name": ..., "level": k}`) only when the schema documents it
+   as `categorical` with `levels`, and reads such a column only by level (binary, ordinal,
+   count, and continuous columns are read by value);
 2. needs an open slot: at most `targets.tabular` tabular specs, of which at least
-   `targets.tabular_small_p_min` have `P <= targets.small_p_max`, and `targets.table` record
+   `targets.tabular_small_p_min` have `P <= targets.small_p_max`, and `targets.record` record
    specs (P counts output columns: a categorical column with k levels gives k − 1, latent
    columns none; for a record program, the columns its expressions read). A submission with no
    open slot is refused and not counted;
 3. counts against the cap of `submission_cap_multiplier` times the kind's target;
 4. is rejected as a `duplicate` when its canonical hash equals a named program of the frozen
    library, a burned spec, or any spec of any round or of the reserve;
-5. otherwise is scored under the frozen grammar (with the burned plugins registered):
+5. otherwise is scored under the frozen grammar (with the plugins its library declares registered,
+   each hash-checked as training checks them):
    * a tabular spec by its full description length (`causal_programs.description_length`),
      accepted when it is out of the grammar's support (`novelty.accept_out_of_support.tabular`)
      or its bits reach the `novelty.dl_quantile` percentile of programs sampled from the
@@ -128,8 +133,8 @@ source files are deleted. The ledger records every counted submission (hash, dec
 reason, DL bucket, P bucket, tag, grammar and novelty hashes). The console prints only
 `submission accepted|rejected spec_sha256=… bits=… remaining=…` (or `out_of_support` in
 place of the bits): the bits are the challenger's only view of the prior, limited by the
-cap. The reserve uses the latest frozen library (the `causal_programs` default grammar
-before the first freeze) and `reserve_targets`.
+cap. The reserve uses the latest frozen library and `reserve_targets`; `reserve submit`, like
+`barrier run --role reserve-author`, is refused until round 1's library is frozen.
 
 ## Split assignment
 
@@ -167,8 +172,9 @@ frozen one). Each library reset is recorded in "Deviations".
 ## Generation
 
 `generate` runs two parts, in either order and once each (`--part`); the heldout part can
-follow once its corpora are rendered, until the split is scored (val), sealed (test), or any
-reserve run is sealed.
+follow once its corpora are rendered, and runs again while a record program had no compatible
+corpus or the coverage record does not account for the arm's finished corpora and draws, until
+the split is scored (val) or pinned by a pre-registration (test, reserve).
 
 **Tabular cohorts.** Each tabular spec gets `draws_per_spec` draws. A draw simulates
 `tabular.context_pool + tabular.query_rows` rows in one `causal_programs.simulate` call with
@@ -195,7 +201,11 @@ evaluates each spec on every compatible finished corpus at no LLM cost, names th
 oracles beside the arm's other oracles, and re-finalizes the arm manifest. Its seeds come
 from the arm's entropy under its own purposes (`program_labels`, `program_context`). The
 generate event records the arm manifests' SHA-256s and the draws added. The bootstrap
-cluster of a heldout cohort is its patient world.
+cluster of a heldout cohort is its patient world. A split with record specs is complete only
+when the coverage record `add-draws --coverage` wrote under the sealed root names the split's
+arm, prefix, and `draws_per_spec` and as many corpora as the arm manifest lists as finished,
+and, for every record spec, its added, present, and degenerate draws make `draws_per_spec`
+per compatible corpus and its draws on the arm are exactly the added and present ones.
 
 **Which draws a reader scores.** `HeldoutInputReader` leaves program draws out by default,
 so `sealed_2026-12-09` and the baseline tuning script score designed draws only. A round's
@@ -208,28 +218,35 @@ the designed draws of `test_iid` and `test_shift`.
 
 * **tabular cohorts:** the round-N `SparseTabularCausalPFN` on raw columns with their
   missingness masks (`oci.rounds.tabular:tabular_pfn_raw`, the run's final `checkpoint.pt`
-  with cross-fitted AIPW intervals) and the raw-X baseline suite (arm mean, T-, R-, and
-  DR-learners with gradient boosting, and the causal forest `causal_forest_raw_x`, which is
-  the comparator; each baseline imputes, adds missingness indicators, and standardizes on
-  context rows only);
+  with cross-fitted AIPW intervals) and the raw-X baseline suite on round N's own settings
+  file `baseline_hparams_raw_x_round_NN.json` (arm mean, T-, R-, and DR-learners with gradient
+  boosting, and the causal forest `causal_forest_raw_x`, which is the comparator; each
+  baseline imputes, adds missingness indicators, and standardizes on context rows only);
 * **heldout cohorts:** the round-N `SparseTabularCausalPFN` on the explicit multimodal
-  features (`multimodal_presence_chunks64_2026-12-10`: the columns of the single run's
-  `multimodal_presence_2026-12-09`, built from lossless 64-token note chunks), the round-N
+  features (`multimodal_presence_chunks64_rich_2026-12-11`: the structured, presence, SentKM,
+  NumKM, and TF-IDF columns of the single run's `multimodal_presence_2026-12-09` from every
+  lossless 64-token note chunk, up to 2,048 per patient, failing closed unless 90% of a
+  cohort's patients keep 95% of their chunks, with a note timeline over the record realism
+  contract's 15 note types), the round-N
   `MultimodalTabularPFN` when registered (on its checkpoint's own feature preset), and both
   baseline suites of the single-run evaluation with the rounds' own settings files
   (`baseline_hparams_text_stream.json`, `baseline_hparams_explicit.json`), the explicit suite on
   the same features as the tabular model (`causal_forest_explicit` is the comparator);
 * the round-(N−1) models of round N−1's methods file, for the progress endpoints.
 
-Model entries carry `fm`, `round`, and the registered `checkpoint_sha256`. The ledger
-entry records each checkpoint's SHA-256, the prior library and warm-start (`init_from`)
-hashes its settings record, and whether the tabular checkpoint was trained on the frozen
-round library (`library_matches`).
+Model entries carry `fm`, `round`, and the registered `checkpoint_sha256`. `register`
+refuses a tabular checkpoint, or a given multimodal checkpoint, whose settings do not record
+the frozen round library's SHA-256 as `prior_library_sha256`. The ledger entry records each
+checkpoint's SHA-256, the prior library and warm-start (`init_from`) hashes its settings
+record, and `library_matches`; `prereg` and the sealed run refuse a registration without
+`library_matches: true`.
 
-The three baseline-settings files change only through `scripts/tune_cate_baselines.py` with
+The baseline-settings files change only through `scripts/tune_cate_baselines.py` with
 `benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json`, on visible data: the raw-X
 suite on each round's val split of tabular cohorts, tuned again every round before its
-pre-registration (for each val spec, two of its three draws,
+pre-registration and installed as that round's own file (`baseline_hparams_raw_x_round_NN.json`
+beside the grid's `settings_file`, so a later round's tuning never replaces a pinned file;
+for each val spec, two of its three draws,
 chosen by a salted hash, at every context size), the text-stream and explicit suites on the
 designed draws of the `heldout_2026-12-09` validation arm (the single run's tuning cohorts).
 Candidates include leaf sizes that scale with the rows a stage is fitted on, the boosting final
@@ -237,8 +254,11 @@ stage's included; only candidates whose every tree stage can split at every cont
 suite scores are eligible (`oci.evaluation.cate_baselines.split_feasibility`), and the lowest
 mean CATE RMSE among them is selected. The tuning writes files with status
 `validation_tuned`; `prereg` and `seal-run` refuse any referenced settings file with another
-status, while the visible val split may be scored with interim settings (with a note). Each
-pre-registration hashes the files.
+status, while the visible val split may be scored with interim settings (with a note; until
+round N's raw-X file exists, `evaluate` scores the raw-X suite with the interim
+`baseline_hparams_raw_x.json`). Each pre-registration hashes the files and pins each file's
+tuning provenance, including its baseline preprocessing (`context_preprocessor_v2`) and the
+featurizer of its grid suite, which the methods entry must use.
 
 ## Scoring and endpoints
 
@@ -255,16 +275,27 @@ then the patient worlds within each (a record program's cohorts on every world c
 program; a tabular spec is its own program, and designed draws keep their world clusters).
 The two-stage cluster-bootstrap interval is secondary: it resamples clusters (the spec for
 tabular cohorts, the patient world for heldout cohorts) and is conditional on the split's
-programs.
+programs. Every group aggregate, secondary cells and equity strata included, carries both
+intervals, and `programs` counts record programs and tabular specs. An interval or p-value
+needs at least two top-level clusters (programs for the program-level interval, specs or
+worlds for the cluster bootstrap); with fewer it is reported as missing and stays out of the
+Holm adjustment. In the reserve's pool, record programs and the designed draws of `test_iid`
+and `test_shift` share patient worlds; the program-level index treats each record program and
+each designed-draw world as a separate top-level cluster, a nested approximation to the
+crossed programs-by-worlds design.
 
 Per round, on its test split, with the program-level p-values Holm-adjusted together (the
 primary inference; the cluster-bootstrap p-values form a secondary Holm family):
 
 * `E1:{model}`: each round-N model's `pooled_het_skill` on its source, against 0;
-* `E2:{model}`: the paired `pooled_het_skill` of the model minus the source's comparator;
+* `E2:{model}`: the paired `pooled_het_skill` of the model minus the source's comparator,
+  against 0;
 * `G1:{model_N}-{model_N−1}`: the paired `pooled_het_skill` difference of the same model
   family across rounds (the gain from round N's prior on mechanisms new to both);
 * `G2:{model_N}-{model_N−1}`: the paired per-cohort `cate_rmse` difference.
+
+Every p-value is two-sided: twice the smaller share of bootstrap replicates on either side of
+the null value.
 
 Secondary, unadjusted: every metric per source, and per source by tag, DL bucket, P bucket,
 and context size, and (where a source has more than one value) by generator, heldout_bench
@@ -299,7 +330,8 @@ verifies: the approved grid at its SHA-256, the installed file's SHA-256, and th
 (for raw-X, round N's visible val tabular manifest; for the heldout suites, the validation arm's
 scheduled designed draws). A sealed run refuses unless the
 working tree is clean, the pre-registration is committed, every recorded hash matches the
-run, Part B names the program-level interval as primary, every baseline-settings file is
+run, the registration records checkpoints trained on the frozen round library, Part B names
+the program-level interval as primary, every baseline-settings file is
 `validation_tuned`, and the recomputed provenance evidence equals Part B's; it also refuses without `heldout_bench/FREEZE.json` (run `python -m
 heldout_bench.cli freeze`, commit it, and write the pre-registration again), and every
 scored heldout_bench arm's manifest must carry that freeze record. `unseal` re-hashes the
@@ -378,6 +410,13 @@ draws. The single run's deviation log records this.
   can train on synthetic training records with the same realism targets and a feature preset
   that keeps every note chunk. The tabular stage and its final checkpoint are unchanged; the
   launcher is stopped after the tabular stage writes its step-45,000 `checkpoint.pt`.
+- Round 1, explicit features (2026-12-12): before any round-1 checkpoint was registered and
+  before the explicit baseline suite was tuned, the explicit features of the heldout-cohort
+  methods (the tabular model on explicit features and the explicit baseline suite) changed from
+  `multimodal_presence_chunks64_2026-12-10` to `multimodal_presence_chunks64_rich_2026-12-11`,
+  the preset round 1's Stage 3 trains on, because the earlier preset's 320-unit cap drops about
+  half of the 64-token chunks of the longest held-out records under the record realism contract.
+  The tuning grid's explicit suite (`baseline_tuning_rounds_2026-12-11.json`) moved with it.
 - Held-out records (2026-12-11): the `heldout_2026-12-09` records now follow
   `docs/design_notes/record_realism_targets_2026-12-11.md` (about 35 notes and 12,000 words per
   patient at the median, telephone, portal, nursing, and social-work notes included, and notes
@@ -530,6 +569,53 @@ draws. The single run's deviation log records this.
   chosen"). This supersedes the plan, in the "Round 1, Stage 3" entry, to keep the step-45,000
   tabular checkpoint of the old library. Fresh challenger and reserve-author sessions write both
   pools after the re-freeze, so their novelty is scored under the new grammar.
+- Library profiler and update policy (2026-12-12, external methods review
+  `docs/methods_review_2026-12-12.md`, items 5–7): after round 1's re-freeze and before any
+  round-1 result existed, the profiler's functional effect inputs changed from any change in the
+  risk difference, which baseline-risk inputs produce through the link's curvature, to a change
+  in the effect equation's score that moves the risk difference through that score alone; the
+  old measure is reported separately (`rd_*`). Explicit `--library` files equal to the
+  baseline are kept in a comparison. A candidate with a skipped target, guardrail, or
+  functional counterpart is rejected as incomplete. Comparisons refuse profiles with different
+  settings, presets, or profiler code. Each functional counterpart has a direction in the
+  policy, signed by its target's change, and needs a strictly positive gain at zero slack. From
+  round 2, the freeze gate also requires a definitive, unskipped profile under the policy's
+  standard settings and the current policy SHA-256. Rerunning round 1's five-candidate
+  comparison on the exploration seeds under the corrected profiler gave the same guardrail
+  outcomes, summed distances, and ranking (intermediate first; B rejected by cost), so round 1's
+  library choice stands; its studies with two or more functional effect inputs are 1.8% → 6.2%
+  rather than the old measure's 25.6% → 27.8% (`benchmarks/prior_rounds/library/round_01.md`).
+- Methods review fixes (2026-12-12, from an external methods review): `register` refuses a
+  tabular checkpoint, or a given multimodal checkpoint, whose settings do not record the frozen
+  round library's SHA-256, and `prereg` and the sealed run refuse a registration without
+  `library_matches: true` (the protocol already stated the refusal). Round N's raw-X settings
+  are installed as `baseline_hparams_raw_x_round_NN.json`, which round N's methods file names,
+  so a later round's tuning no longer replaces a file an earlier round pinned; `evaluate` scores
+  the visible val split with the interim `baseline_hparams_raw_x.json` until round N's file
+  exists. The provenance check adds the baseline preprocessing and the grid suite's featurizer,
+  which Part B pins. Intervals and p-values need at least two top-level clusters (before, a
+  single program or world gave a within-cluster interval and a p-value near zero), secondary
+  cells and equity strata carry the program-level interval, and `programs` counts tabular specs.
+  Part A states the endpoints as tests against 0 with two-sided p-values, as computed. A record
+  program may read only documented categorical columns by level (before, a level read of any
+  other column was accepted, priced at 64 levels, and evaluated as the plain value), and reads
+  those only by level. Split completeness requires a current coverage record and exact draw
+  accounting per record program, and `generate --part heldout` runs again while the record is
+  stale. Novelty grammars register only the plugins their library declares, hash-checked.
+  `reserve submit` waits for round 1's freeze, as the reserve author's session does. The prior
+  designer's clone receives only `*_designer.md` feedback, its shell cannot read the main
+  checkout's feedback directory or any `artifacts/prior_rounds/*/val/`, and the files it may not
+  edit are read-only and denied to its shell's writes. At the time, round 1's tabular training
+  was running on its frozen library, nothing of round 1 was registered, generated, or scored,
+  its challenger pool was open with programs accepted under the earlier level rule, and the
+  reserve pool was empty.
+- Round 1, third pool reset (2026-12-12, the user's decision): after the methods review fixes
+  above, round 1's challenger pool (stopped mid-session with 23 tabular and 12 record programs
+  accepted) was discarded with `heldout reset --round 1 --confirm-reset`. Its record programs
+  had been accepted under the earlier `level` rule and against the earlier documented-column
+  schema (encounter rules and `pro_recency_days`), and their contents are sealed, so they could
+  not be rechecked. Nothing of the pool had been generated or scored. A fresh challenger session
+  wrote the pool under the revised rules; the reserve pool was still empty.
 
 ## Ledger events
 

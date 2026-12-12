@@ -34,6 +34,9 @@ from heldout_bench.qc import (
 )
 from heldout_bench.scaffold import LAB_LABELS, NoteSpec, NotePlan
 from heldout_bench.transport import ChatClient
+from heldout_bench.world import DEFICITS
+
+WEIGHT_LOSS = next(item for item in DEFICITS if item.name == "weight_loss")
 
 
 @dataclass(frozen=True)
@@ -95,6 +98,9 @@ def problems_for(plan: NotePlan, note_index: int, qc: NoteQC) -> list[str]:
         label = LAB_LABELS.get(variable) or labels.get(variable) or variable.replace("_", " ")
         out.append(f"Remove every {label} value; the sections you write must not report it")
     findings = {f.variable: (f.kind, f.text) for n in plan.notes for f in n.facts if f.kind in ("causal", "negation")}
+    if plan.weight_loss_since is not None:
+        # Notes before the six-month loss passes 5% state its absence; a contradiction is a later denial.
+        findings["weight_loss"] = ("causal", WEIGHT_LOSS.present_text)
     for variable in qc.contradicted:
         kind, text = findings.get(variable, ("causal", variable.replace("_", " ")))
         if kind == "negation":

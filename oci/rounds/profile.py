@@ -15,9 +15,12 @@ only. Layers:
   missingness mask and level indicators, and the mechanism is recomputed with every sample
   statistic of the original evaluation fixed (standardizations, quantile thresholds and knots,
   the final slot standardization, and the treatment and outcome intercepts). The RMS changes in
-  propensity, control risk, risk difference, and slot scores are compared with prespecified
-  tolerances. This is functional sensitivity: correlated inputs make some permutations
-  unrealistic.
+  propensity, control risk, slot scores, and the risk difference (through the effect equation
+  alone, and in total) are compared with prespecified tolerances; an effect input moves the
+  effect score and the risk difference through the effect equation, so baseline-risk curvature
+  under a nonlinear link never makes an outcome input an effect input (total risk-difference
+  sensitivity is a separate measure). This is functional sensitivity: correlated inputs make
+  some permutations unrealistic.
 * **Realized behavior**: the intended effect regime against zero, constant nonzero, one-sign,
   and sign-changing risk differences ``D = true_y1 - true_y0``; the spread and tails of ``D``,
   propensity spread, clipping, overlap, sign prevalence, substantial crossover, and whether a
@@ -33,7 +36,10 @@ only. Layers:
   draws, with their own denominators).
 * **Stream B**: library mechanisms bound to simulated longitudinal records
   (``synthetic_data.longitudinal._library_presence_mechanism``): attempted, bound, and fallback
-  episodes, binding success by program complexity, presence reads, and realized diversity.
+  episodes, binding success by program complexity and by source (grammar or named draw),
+  presence reads, and realized diversity; the training share uses the Stream-B library
+  probability training uses (the round's multimodal preset's, else the library's
+  ``stream_b.library_prob``, as ``scripts/train_programs_round.sh`` passes it).
 
 Sampling is deterministic and separate from training. The grammar stream follows the plan's
 recipe (one generator alternating :func:`causal_programs.sample_program` and
@@ -81,8 +87,8 @@ from causal_programs.schema import (
     SLOTS,
 )
 
-PROFILE_SCHEMA = "oci_library_profile_v1"
-COMPARISON_SCHEMA = "oci_library_profile_comparison_v1"
+PROFILE_SCHEMA = "oci_library_profile_v2"
+COMPARISON_SCHEMA = "oci_library_profile_comparison_v2"
 POLICY_SCHEMA = "oci_prior_update_policy_v1"
 POLICY_PATH = "benchmarks/prior_rounds/update_policy.json"
 PROFILE_DIR = "artifacts/prior_rounds/library_profiles"
@@ -729,16 +735,33 @@ def _rms(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.sqrt(np.mean(diff * diff)))
 
 
+#: RMS changes recorded per permuted column: propensity, control risk, total risk difference,
+#: risk difference through the effect equation alone, and the three standardized slot scores.
+RMS_KEYS = ("propensity", "control_risk", "effect", "effect_path", "s_treatment", "s_outcome", "s_effect")
+
+
+def _functional(v: Mapping[str, Any]) -> bool:
+    """A permuted column changes propensity, control risk, or the risk difference (any path)."""
+
+    return bool(v["eff_t"] or v["eff_y"] or v["eff_d"] or v["eff_rd"])
+
+
 def mechanism_sensitivity(program: Mapping[str, Any], n: int, rng: np.random.Generator, s: ProfileSettings, *,
                           permute: bool) -> dict[str, Any]:
     """Branch use and flat arguments of a canonical tabular program on a fresh sample, plus (with
     ``permute``) each base column's functional sensitivity with frozen statistics.
 
     Every column (with its mask and level indicators) is permuted ``s.permutations`` times; the
-    RMS changes pool the permutations. A column is effective for treatment, control risk, or the
-    effect when its RMS change exceeds ``s.tol_propensity``, ``s.tol_control_risk``, or
-    ``s.tol_effect``; a confounder by function when it is effective for both of the first two.
-    ``replay_ok`` is False when the recorded evaluation differs from
+    RMS changes pool the permutations. A column is effective for treatment or control risk when
+    the RMS change in propensity or control risk exceeds ``s.tol_propensity`` or
+    ``s.tol_control_risk``, and a confounder by function when it is effective for both. It is
+    effective for the effect when it moves the effect equation: the RMS change in the
+    standardized effect score exceeds ``s.tol_score`` and the RMS change in the risk difference
+    through the effect equation alone (``effect_path``: the permuted effect score with the
+    treatment and outcome scores at their original values) exceeds ``s.tol_effect``. The total
+    risk-difference change (``effect``) also moves through baseline risk under a nonlinear link,
+    so a pure outcome input can change it; it is reported separately (``eff_rd``) and never
+    counts as an effect input. ``replay_ok`` is False when the recorded evaluation differs from
     :func:`causal_programs.evaluate` (counted, never expected).
     """
 
@@ -767,14 +790,17 @@ def mechanism_sensitivity(program: Mapping[str, Any], n: int, rng: np.random.Gen
     variables = []
     for c in program["columns"]:
         name = c["name"]
-        sq = dict.fromkeys(("propensity", "control_risk", "effect", "s_treatment", "s_outcome", "s_effect"), 0.0)
+        sq = dict.fromkeys(RMS_KEYS, 0.0)
         for _ in range(max(1, int(s.permutations))):
             perm = rng.permutation(n)
             moved = {k: (v[perm] if k[1] == name else v) for k, v in leaves.items()}
             rep = replay_mechanism(program, moved, n, base)
+            path = _mechanism_outputs(program, {**base["s"], "effect": rep["s"]["effect"]}, base["alpha"],
+                                      base["beta"])
             pairs = (("propensity", rep["out"]["e"], base["out"]["e"]),
                      ("control_risk", rep["out"]["p0"], base["out"]["p0"]),
                      ("effect", rep["out"]["d"], base["out"]["d"]),
+                     ("effect_path", path["d"], base["out"]["d"]),
                      ("s_treatment", rep["s"]["treatment"], base["s"]["treatment"]),
                      ("s_outcome", rep["s"]["outcome"], base["s"]["outcome"]),
                      ("s_effect", rep["s"]["effect"], base["s"]["effect"]))
@@ -783,18 +809,20 @@ def mechanism_sensitivity(program: Mapping[str, Any], n: int, rng: np.random.Gen
         rms = {k: math.sqrt(v / max(1, int(s.permutations))) for k, v in sq.items()}
         eff_t = rms["propensity"] > s.tol_propensity
         eff_y = rms["control_risk"] > s.tol_control_risk
-        eff_d = rms["effect"] > s.tol_effect
+        eff_d = rms["s_effect"] > s.tol_score and rms["effect_path"] > s.tol_effect
+        eff_rd = rms["effect"] > s.tol_effect
         variables.append({"role": c["role"], "read": name in read_any,
                           "read_slots": [slot for slot in SLOTS if name in reads[slot]],
-                          "rms": rms, "eff_t": eff_t, "eff_y": eff_y, "eff_d": eff_d,
+                          "rms": rms, "eff_t": eff_t, "eff_y": eff_y, "eff_d": eff_d, "eff_rd": eff_rd,
                           "zero": all(v == 0.0 for v in rms.values())})
     out["variables"] = variables
     out["eff_t"] = sum(v["eff_t"] for v in variables)
     out["eff_y"] = sum(v["eff_y"] for v in variables)
     out["eff_d"] = sum(v["eff_d"] for v in variables)
+    out["eff_rd"] = sum(v["eff_rd"] for v in variables)
     out["eff_conf"] = sum(v["eff_t"] and v["eff_y"] for v in variables)
-    out["eff_any"] = sum(v["eff_t"] or v["eff_y"] or v["eff_d"] for v in variables)
-    out["read_inert"] = sum(v["read"] and not (v["eff_t"] or v["eff_y"] or v["eff_d"]) for v in variables)
+    out["eff_any"] = sum(_functional(v) for v in variables)
+    out["read_inert"] = sum(v["read"] and not _functional(v) for v in variables)
     out["read_zero"] = sum(v["read"] and v["zero"] for v in variables)
     out["unread_changed"] = sum((not v["read"]) and not v["zero"] for v in variables)
     return out
@@ -864,6 +892,8 @@ EFFECTIVE: dict[str, Callable[[Mapping[str, Any]], bool]] = {
     "y_ge2": lambda m: m["eff_y"] >= 2,
     "d_ge1": lambda m: m["eff_d"] >= 1,
     "d_ge2": lambda m: m["eff_d"] >= 2,
+    "rd_ge1": lambda m: m["eff_rd"] >= 1,
+    "rd_ge2": lambda m: m["eff_rd"] >= 2,
     "conf_ge1": lambda m: m["eff_conf"] >= 1,
     "conf_ge2": lambda m: m["eff_conf"] >= 2,
     "conf_ge4": lambda m: m["eff_conf"] >= 4,
@@ -971,6 +1001,7 @@ def effective_summary(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "eff_t": float(np.mean([m["eff_t"] for m in mech])) if n else None,
         "eff_y": float(np.mean([m["eff_y"] for m in mech])) if n else None,
         "eff_d": float(np.mean([m["eff_d"] for m in mech])) if n else None,
+        "eff_rd": float(np.mean([m["eff_rd"] for m in mech])) if n else None,
         "eff_conf": float(np.mean([m["eff_conf"] for m in mech])) if n else None,
         "eff_any": float(np.mean([m["eff_any"] for m in mech])) if n else None,
     }
@@ -980,12 +1011,13 @@ def effective_summary(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "effect": share(sum(1 for r in pool if r["mechanism"]["eff_d"] < r["reads"]["effect"]), n),
     }
     rms_read = [v["rms"] for m in mech for v in m["variables"] if v["read"]]
-    out["rms_read"] = {k: _quantiles(x[k] for x in rms_read) for k in ("propensity", "control_risk", "effect")}
+    out["rms_read"] = {k: _quantiles(x[k] for x in rms_read) for k in RMS_KEYS}
     groups: dict[str, list[Mapping[str, Any]]] = {}
     for r in pool:
         groups.setdefault(str(r.get("complexity")), []).append(r["mechanism"])
     out["by_complexity"] = {k: {"n": len(v), **{name: share(sum(1 for m in v if EFFECTIVE[name](m)), len(v))
-                                                for name in ("conf_ge2", "d_ge1", "d_ge2", "read_inert_any")}}
+                                                for name in ("conf_ge2", "d_ge1", "d_ge2", "rd_ge1",
+                                                             "read_inert_any")}}
                             for k, v in sorted(groups.items())}
     return out
 
@@ -1296,15 +1328,13 @@ class RecordingSampler:
         return program
 
 
-def _named_hashes(library: Any) -> set[str]:
-    return {cp.program_sha256(p) for p in library.named_programs.values()} if library is not None else set()
-
-
 def stream_b_episode(sampler: Callable[[np.random.Generator], dict[str, Any]], design: Any, paraphrase_bank: Any,
                      seed: int, step: int, n_patients: int, s: ProfileSettings,
-                     named: set[str] | frozenset[str] = frozenset()) -> dict[str, Any]:
+                     named_label: Callable[[Mapping[str, Any]], str | None] | None = None) -> dict[str, Any]:
     """One Stream-B training episode with every episode drawing its mechanism from the library
-    (``library_prob=1``; the episode's own generators are unchanged), and what happened."""
+    (``library_prob=1``; the episode's own generators are unchanged), and what happened.
+    ``named_label`` (the library's :meth:`~oci.tabular_pfn.program_prior.Library.named_label`)
+    tells a named draw from a grammar draw as training does, by the drawn program itself."""
 
     from synthetic_data.longitudinal import sample_informative_presence_episode
 
@@ -1317,7 +1347,8 @@ def stream_b_episode(sampler: Callable[[np.random.Generator], dict[str, Any]], d
     for i, program in enumerate(recorder.drawn):
         canon = cp.canonicalize(program)
         st = program_structure(canon)
-        draws.append({"source": "named" if cp.program_sha256(canon) in named else "grammar",
+        named = named_label is not None and named_label(program) is not None
+        draws.append({"source": "named" if named else "grammar",
                       "union": st["union"], "p_program": st["p_program"], "nodes": st["nodes"],
                       "bound": bound and i == len(recorder.drawn) - 1})
     rec: dict[str, Any] = {"n_patients": int(n_patients), "attempts": len(recorder.drawn), "bound": bound,
@@ -1369,11 +1400,8 @@ def stream_b_task(task: tuple[str, int, int, int, str | None, dict[str, Any]]) -
     design = None
     if designs:
         design = designs[int(np.random.default_rng([int(seed), int(step), 1, _DESIGN_TAG]).integers(len(designs)))]
-    key = f"named|{path}"
-    if key not in _WORKER_STREAM_B:
-        _WORKER_STREAM_B[key] = _named_hashes(library)
     rec = stream_b_episode(partial(sample_library_program, library), design, bank, seed, step, n_patients,
-                           ProfileSettings.from_dict(settings), _WORKER_STREAM_B[key])
+                           ProfileSettings.from_dict(settings), library.named_label)
     rec["design"] = design is not None
     rec["paraphrase_bank"] = bank is not None
     return rec
@@ -1431,13 +1459,29 @@ def stream_b_summary(episodes: Sequence[Mapping[str, Any]], *, library_prob: flo
     return out
 
 
-def profile_stream_b(library_path: str, mm: Mapping[str, Any], s: ProfileSettings, *, jobs: int = 1) -> dict[str, Any]:
+def stream_b_library_prob(mm: Mapping[str, Any], library: Any) -> tuple[float, str]:
+    """The Stream-B library probability training uses, and where it comes from: the round's own
+    multimodal preset's ``stream_b_library_prob`` (``multimodal_preset``); for a round without
+    one, the library file's ``stream_b.library_prob`` (``library``), or 0.5 when the file has no
+    such value (``default``), as ``scripts/train_programs_round.sh`` passes it with
+    ``--stream-b-library-prob``."""
+
+    if mm.get("kind") == "round":
+        return float(mm.get("stream_b_library_prob") or 0.0), "multimodal_preset"
+    value = (library.raw.get("stream_b") or {}).get("library_prob")
+    if value is None:
+        return 0.5, "default"
+    return float(value), "library"
+
+
+def profile_stream_b(library_path: str, mm: Mapping[str, Any], s: ProfileSettings, *, library_prob: float,
+                     jobs: int = 1) -> dict[str, Any]:
     t0 = time.perf_counter()
     settings = _jsonable(asdict(s))
     tasks = [(library_path, int(s.seed), k + 1, n, mm.get("paraphrase_bank"), settings)
              for k, n in enumerate(stream_b_sizes(mm, s))]
     episodes = _map(stream_b_task, tasks, jobs)
-    out = stream_b_summary(episodes, library_prob=float(mm.get("stream_b_library_prob") or 0.0))
+    out = stream_b_summary(episodes, library_prob=float(library_prob))
     out["runtime_s"] = time.perf_counter() - t0
     out["sizes"] = _quantiles(t[3] for t in tasks)
     return out
@@ -1496,10 +1540,11 @@ def library_identity(library: Any) -> dict[str, Any]:
 
 
 def profile_status(profile: Mapping[str, Any], library_path: Path, *, round_number: int | None = None,
-                   root: Path = REPO_ROOT) -> list[str]:
+                   policy_sha256: str | None = None, root: Path = REPO_ROOT) -> list[str]:
     """Why a saved profile no longer describes the library as training would load it (empty when
-    current): the library bytes, a declared plugin file, the intended preset, or the profiler and
-    sampler code changed."""
+    current): the library bytes, a declared plugin file, the profiler and sampler code, with
+    ``round_number`` the tabular and multimodal presets the round resolves to, and with
+    ``policy_sha256`` the update policy its targets were evaluated under."""
 
     reasons = []
     path = Path(library_path)
@@ -1512,13 +1557,110 @@ def profile_status(profile: Mapping[str, Any], library_path: Path, *, round_numb
             if not file.is_file() or hashlib.sha256(file.read_bytes()).hexdigest() != sha:
                 reasons.append(f"plugin:{entry['dir']}/{name}")
     if round_number is not None:
-        preset = tabular_preset(round_number)
-        saved = profile.get("preset") or {}
-        if saved.get("name") != preset["name"] or saved.get("sha256") != preset["sha256"]:
+        if _preset_key(profile.get("preset")) != _preset_key(tabular_preset(round_number)):
             reasons.append("preset")
+        if _preset_key(profile.get("multimodal_preset")) != _preset_key(multimodal_preset(round_number)):
+            reasons.append("multimodal_preset")
+    if policy_sha256 is not None and (profile.get("policy") or {}).get("sha256") != policy_sha256:
+        reasons.append("policy_sha256")
     if profile.get("code", {}).get("source_sha256") != source_sha256(source_hashes(root)):
         reasons.append("source_sha256")
     return reasons
+
+
+def standard_settings(policy: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The settings a freeze audit accepts: the default draw counts and rows, the policy's event
+    definitions and tolerances, the preset's context sizes, and one of the policy's seed sets
+    (exploration or a confirmation set)."""
+
+    sets = ["exploration"] + [f"confirmation:{k}" for k in range(1, len((policy.get("seeds") or {})
+                                                                     .get("confirmation") or []) + 1)]
+    return [_jsonable(asdict(ProfileSettings().with_policy(policy, seed_set=name))) for name in sets]
+
+
+def settings_problems(settings: Mapping[str, Any], policy: Mapping[str, Any]) -> list[str]:
+    """Settings keys that keep a profile from being a freeze audit (empty for standard settings)."""
+
+    standard = standard_settings(policy)
+    if any(dict(settings) == st for st in standard):
+        return []
+    seeds = ("seed", "mixture_seed", "realized_seed")
+    ref = standard[0]
+    out = [k for k in _settings_order(settings, ref) if k not in seeds and settings.get(k) != ref.get(k)]
+    if not any(all(settings.get(k) == st.get(k) for k in seeds) for st in standard):
+        out.append("seed_set")
+    return out
+
+
+def audit_problems(profile: Mapping[str, Any], policy: Mapping[str, Any] | None) -> list[str]:
+    """Why a current profile is not a complete audit for a library freeze (empty when it is): a
+    skipped or absent layer, a tabular preset that is not the round's own (``definitive``), or
+    settings other than :func:`standard_settings` (needs the update policy). Tokens only."""
+
+    problems = []
+    if profile.get("skipped"):
+        problems.append("skipped:" + ",".join(sorted(profile["skipped"])))
+    absent = [layer for layer in ("grammar", "mixture", "stream_b") if not profile.get(layer)]
+    if profile.get("mixture") and not profile["mixture"].get("realized"):
+        absent.append("realized")
+    if profile.get("grammar") and not ((profile["grammar"].get("effective") or {}).get("n")):
+        absent.append("effective")
+    absent = [layer for layer in absent if layer not in set(profile.get("skipped") or ())]
+    if absent:
+        problems.append("layers_missing:" + ",".join(absent))
+    preset = profile.get("preset") or {}
+    if preset.get("definitive") is not True:
+        problems.append(f"preset_not_definitive:{preset.get('name')}")
+    if policy is None:
+        problems.append("no_update_policy")
+    else:
+        bad = settings_problems(profile.get("settings") or {}, policy)
+        if bad:
+            problems.append("settings:" + ",".join(bad))
+    return problems
+
+
+def comparison_problems(comparison: Mapping[str, Any], *, library_sha256: str, profile: Mapping[str, Any] | None,
+                        policy: Mapping[str, Any] | None, policy_sha256: str | None,
+                        root: Path = REPO_ROOT) -> list[str]:
+    """Why a saved comparison cannot audit a library freeze, beyond its baseline (checked by the
+    caller against the ledger): its schema, whether it includes the library and does not reject
+    it, the update policy it was ranked under, its settings, layers, presets, and code against the
+    library's profile and the current sources. Human-readable."""
+
+    problems = []
+    if comparison.get("schema") != COMPARISON_SCHEMA:
+        problems.append(f"comparison schema is not {COMPARISON_SCHEMA}")
+    labels = [c.get("label") for c in comparison.get("candidates") or [] if c.get("sha256") == library_sha256]
+    if not labels:
+        problems.append("comparison does not include this library")
+    if policy_sha256 is None or comparison.get("policy_sha256") != policy_sha256:
+        problems.append("comparison was not ranked under the current update policy")
+    if comparison.get("skipped") != []:
+        problems.append("comparison skipped layers")
+    settings = comparison.get("settings")
+    if not isinstance(settings, Mapping) or (policy is not None and settings_problems(settings, policy)):
+        problems.append("comparison settings are not the update policy's standard settings")
+    elif profile is not None and dict(settings) != profile.get("settings"):
+        problems.append("comparison settings differ from the profile's")
+    preset = comparison.get("preset") or {}
+    if preset.get("definitive") is not True or (profile is not None and _preset_key(preset)
+                                                != _preset_key(profile.get("preset"))):
+        problems.append("comparison preset is not the profile's definitive preset")
+    if profile is not None and _preset_key(comparison.get("multimodal_preset")) != _preset_key(
+            profile.get("multimodal_preset")):
+        problems.append("comparison multimodal preset differs from the profile's")
+    if comparison.get("code_source_sha256") != source_sha256(source_hashes(root)):
+        problems.append("comparison is stale (source_sha256)")
+    ranking = comparison.get("ranking")
+    if not isinstance(ranking, Mapping):
+        problems.append("comparison has no update-rule ranking")
+    else:
+        for label in labels:
+            why = (ranking.get("rejected") or {}).get(label)
+            if why:
+                problems.append(f"comparison rejects this library ({label}: {','.join(why)})")
+    return problems
 
 
 # ---------------------------------------------------------------------------
@@ -1570,14 +1712,36 @@ def flat_metrics(profile: Mapping[str, Any]) -> dict[str, float | None]:
     return out
 
 
+#: Expected sign of a functional counterpart's change relative to its target's change.
+FUNCTIONAL_DIRECTIONS = {"same": 1.0, "opposite": -1.0}
+
+
 def load_policy(path: Path | None) -> tuple[dict[str, Any] | None, str | None]:
+    """The update policy and the SHA-256 of its bytes (``(None, None)`` without a file). Every
+    target with a ``functional`` counterpart must give its ``direction`` (``same`` or
+    ``opposite``) and a non-negative ``functional_slack`` when it has one."""
+
     if path is None or not Path(path).is_file():
         return None, None
     raw = Path(path).read_bytes()
     policy = json.loads(raw.decode("utf-8"))
     if policy.get("schema_version") != POLICY_SCHEMA:
         raise ProfileError(f"{Path(path).name}: schema_version must be {POLICY_SCHEMA!r}")
+    for key, spec in (policy.get("targets") or {}).items():
+        _functional_direction(key, spec)
     return policy, hashlib.sha256(raw).hexdigest()
+
+
+def _functional_direction(key: str, spec: Mapping[str, Any]) -> float | None:
+    if not spec.get("functional"):
+        return None
+    direction = spec.get("direction")
+    if direction not in FUNCTIONAL_DIRECTIONS:
+        raise ProfileError(f"update policy target {key!r}: a functional counterpart needs direction "
+                           f"'same' or 'opposite' (got {direction!r})")
+    if float(spec.get("functional_slack", 0.0)) < 0:
+        raise ProfileError(f"update policy target {key!r}: functional_slack must be non-negative")
+    return FUNCTIONAL_DIRECTIONS[direction]
 
 
 def _bounds(spec: Mapping[str, Any]) -> tuple[float, float]:
@@ -1590,34 +1754,56 @@ def evaluate_targets(metrics: Mapping[str, float | None], policy: Mapping[str, A
                      baseline: Mapping[str, float | None] | None = None) -> dict[str, Any]:
     """Distances outside the policy's target bands (scaled by tolerance), the functional
     counterparts of moved targets, and the guardrails (including the top-level mass moved)
-    against ``baseline`` (the previous frozen library's measures)."""
+    against ``baseline`` (the previous frozen library's measures).
+
+    A target that moves toward its band needs its functional counterpart to move in the expected
+    direction: the policy's ``direction`` (``same`` or ``opposite``) times the sign of the
+    target's change, so a two-sided band entered from above expects the counterpart to fall. The
+    gain must be strictly positive when ``functional_slack`` is 0 and at least ``-slack``
+    otherwise. ``missing`` lists every target, guardrail, top-level mass, or needed counterpart
+    without a value (a skipped layer, an empty denominator, or a measure absent from the
+    baseline); such a candidate is incomplete, its summed distance is None, and
+    :func:`rank_candidates` rejects it.
+    """
 
     if not policy:
         return {"targets": [], "sum_scaled_distance": None, "change_from_baseline": None, "guardrails": [],
-                "guardrails_ok": None, "functional": [], "functional_ok": None}
-    targets, functional = [], []
+                "guardrails_ok": None, "functional": [], "functional_ok": None, "missing": [], "complete": None}
+    targets, functional, missing = [], [], []
     total, change = 0.0, 0.0
     for key, spec in (policy.get("targets") or {}).items():
         value = metrics.get(key)
         lo, hi = _bounds(spec)
         tol = float(spec["tolerance"])
         dist = None if value is None else max(0.0, lo - value, value - hi) / tol
-        if dist is not None:
+        if dist is None:
+            missing.append(key)
+        else:
             total += dist
         prev = None if baseline is None else baseline.get(key)
+        if baseline is not None and prev is None:
+            missing.append(f"baseline:{key}")
         if value is not None and prev is not None:
             change += abs(value - prev) / tol
         targets.append({"metric": key, "value": value, "baseline": prev, "low": None if math.isinf(lo) else lo,
                         "high": None if math.isinf(hi) else hi, "tolerance": tol, "scaled_distance": dist})
         counterpart = spec.get("functional")
+        direction = _functional_direction(key, spec)
         if counterpart and value is not None and prev is not None and value != prev:
             prev_dist = max(0.0, lo - prev, prev - hi) / tol
-            toward = dist is not None and dist < prev_dist
+            toward = dist < prev_dist
             c_value, c_prev = metrics.get(counterpart), baseline.get(counterpart) if baseline else None
-            ok = None
-            if toward and c_value is not None and c_prev is not None:
-                ok = c_value - c_prev >= -float(spec.get("functional_slack", 0.0))
-            functional.append({"metric": key, "counterpart": counterpart, "toward_band": toward,
+            expected = direction * (1.0 if value > prev else -1.0)
+            ok = gain = None
+            if toward:
+                if c_value is None or c_prev is None:
+                    missing.append(f"functional:{counterpart}")
+                else:
+                    gain = expected * (c_value - c_prev)
+                    slack = float(spec.get("functional_slack", 0.0))
+                    ok = gain > 0.0 if slack == 0.0 else gain >= -slack
+            functional.append({"metric": key, "counterpart": counterpart, "direction": spec["direction"],
+                               "toward_band": toward, "expected_sign": int(expected), "gain": gain,
                                "value": c_value, "baseline": c_prev, "ok": ok})
     guards = []
     for key, spec in (policy.get("guardrails") or {}).items():
@@ -1634,19 +1820,24 @@ def evaluate_targets(metrics: Mapping[str, float | None], policy: Mapping[str, A
                 ok = ok and value - prev <= float(spec["max_increase"])
             if "max_ratio" in spec and prev > 0:
                 ok = ok and value / prev <= float(spec["max_ratio"])
+        elif baseline is not None:
+            missing.append(f"guardrail:{key}")
         guards.append({"metric": key, "value": value, "baseline": prev, "rule": dict(spec), "ok": ok})
     cap = policy.get("max_top_level_mass_moved")
     if cap is not None:
         moved = top_level_mass_moved(metrics, baseline)
+        if moved is None and baseline is not None:
+            missing.append("guardrail:library.top_level_mass_moved")
         guards.append({"metric": "library.top_level_mass_moved", "value": moved, "baseline": 0.0 if moved is not None
                        else None, "rule": {"max": float(cap)},
                        "ok": None if moved is None else moved <= float(cap) + 1e-12})
     checked = [g["ok"] for g in guards if g["ok"] is not None]
     f_checked = [f["ok"] for f in functional if f["ok"] is not None]
-    return {"targets": targets, "sum_scaled_distance": total,
+    complete = not missing
+    return {"targets": targets, "sum_scaled_distance": total if not any(t["value"] is None for t in targets) else None,
             "change_from_baseline": change if baseline is not None else None, "guardrails": guards,
             "guardrails_ok": all(checked) if checked else None, "functional": functional,
-            "functional_ok": all(f_checked) if f_checked else None}
+            "functional_ok": all(f_checked) if f_checked else None, "missing": missing, "complete": complete}
 
 
 def top_level_mass_moved(metrics: Mapping[str, float | None],
@@ -1662,16 +1853,22 @@ def top_level_mass_moved(metrics: Mapping[str, float | None],
 
 
 def rank_candidates(evaluations: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
-    """The update rule's order: candidates failing a guardrail or a functional counterpart are
-    rejected; the rest are ordered by summed scaled distance outside the target bands, then by the
-    scaled change from the baseline."""
+    """The update rule's order: candidates that are incomplete (a target, guardrail, or needed
+    functional counterpart without a value) or fail a guardrail or a functional counterpart are
+    rejected; the rest are ordered by summed scaled distance outside the target bands, then by
+    the scaled change from the baseline."""
 
-    rejected = {lab: [*(f"guardrail:{g['metric']}" for g in ev["guardrails"] if g["ok"] is False),
-                      *(f"functional:{f['metric']}" for f in ev["functional"] if f["ok"] is False)]
-                for lab, ev in evaluations.items()}
-    rejected = {lab: why for lab, why in rejected.items() if why}
+    rejected = {}
+    for lab, ev in evaluations.items():
+        why = [f"incomplete:{m}" for m in ev.get("missing") or ()]
+        if not why and ev.get("sum_scaled_distance") is None:
+            why.append("incomplete:sum_scaled_distance")
+        why += [f"guardrail:{g['metric']}" for g in ev["guardrails"] if g["ok"] is False]
+        why += [f"functional:{f['metric']}" for f in ev["functional"] if f["ok"] is False]
+        if why:
+            rejected[lab] = why
     kept = [lab for lab in evaluations if lab not in rejected]
-    order = sorted(kept, key=lambda lab: (evaluations[lab]["sum_scaled_distance"] or 0.0,
+    order = sorted(kept, key=lambda lab: (float(evaluations[lab]["sum_scaled_distance"]),
                                           evaluations[lab].get("change_from_baseline") or 0.0, lab))
     return {"order": order, "rejected": rejected}
 
@@ -1688,7 +1885,7 @@ COMPARED = (
     ("grammar", "headline", "same_bare_column"), ("grammar", "headline", "d_varies_effect_flat"),
     ("effective", "headline", "conf_ge2"), ("effective", "headline", "conf_ge4"), ("effective", "headline", "any_ge4"),
     ("effective", "headline", "d_ge1"), ("effective", "headline", "d_ge2"),
-    ("effective", "headline", "read_inert_any"),
+    ("effective", "headline", "rd_ge1"), ("effective", "headline", "read_inert_any"),
     ("mixture", "p", "p_le_5"), ("mixture", "p", "p_le_10"),
 )
 
@@ -1704,18 +1901,48 @@ def _share_at(profile: Mapping[str, Any], path: tuple[str, str, str]) -> dict[st
     return block.get(name)
 
 
+def _settings_order(*settings: Mapping[str, Any]) -> list[str]:
+    known = [f.name for f in fields(ProfileSettings)]
+    extra = sorted({k for st in settings for k in st} - set(known))
+    return known + extra
+
+
+def _preset_key(preset: Mapping[str, Any] | None) -> tuple[Any, ...]:
+    preset = preset or {}
+    return preset.get("name"), preset.get("sha256")
+
+
+def comparability_problem(a: Mapping[str, Any], b: Mapping[str, Any]) -> str | None:
+    """Why two profiles cannot be compared (None when they can): different settings (draw counts,
+    seeds, or measurement definitions), skipped layers, training presets (and so context sizes),
+    multimodal presets, or profiler and sampler code."""
+
+    sa, sb = a.get("settings") or {}, b.get("settings") or {}
+    for key in _settings_order(sa, sb):
+        if sa.get(key) != sb.get(key):
+            return f"profiles differ in {key}; compare at equal draw counts, seeds, and definitions"
+    if sorted(a.get("skipped") or ()) != sorted(b.get("skipped") or ()):
+        return "profiles skip different layers; compare profiles of the same layers"
+    pa, pb = a.get("preset") or {}, b.get("preset") or {}
+    if _preset_key(pa) != _preset_key(pb) or pa.get("run") != pb.get("run"):
+        return "profiles use different training presets; compare under one preset"
+    if _preset_key(a.get("multimodal_preset")) != _preset_key(b.get("multimodal_preset")):
+        return "profiles use different multimodal presets; compare under one preset"
+    if (a.get("code") or {}).get("source_sha256") != (b.get("code") or {}).get("source_sha256"):
+        return "profiles come from different profiler or sampler code (source_sha256); recompute with --fresh"
+    return None
+
+
 def compare(baseline: Mapping[str, Any], candidates: Sequence[Mapping[str, Any]],
             policy: Mapping[str, Any] | None) -> dict[str, Any]:
     """Each candidate against the baseline: share differences with Newcombe intervals, target
-    distances, and guardrails. Refuses profiles drawn at different counts or seeds."""
+    distances, and guardrails. Refuses profiles that :func:`comparability_problem` rejects; the
+    shared settings, skipped layers, presets, and code hash are recorded."""
 
-    keys = ("grammar_draws", "rows", "effective_draws", "permutations", "mixture_draws", "mixture_rows",
-            "realized_draws", "seed", "mixture_seed", "realized_seed", "realized_seed_step", "context_sizes",
-            "stream_b_episodes", "stream_b_max_patients")
     for cand in candidates:
-        for key in keys:
-            if baseline["settings"].get(key) != cand["settings"].get(key):
-                raise ProfileError(f"profiles differ in {key}; compare at equal draw counts and seeds")
+        problem = comparability_problem(baseline, cand)
+        if problem:
+            raise ProfileError(problem)
     base_metrics = flat_metrics(baseline)
     evaluations = {c["label"]: evaluate_targets(flat_metrics(c), policy, base_metrics) for c in candidates}
     rows = []
@@ -1726,10 +1953,15 @@ def compare(baseline: Mapping[str, Any], candidates: Sequence[Mapping[str, Any]]
             c = _share_at(cand, path)
             row["candidates"][cand["label"]] = {"value": c, "diff": newcombe(c, b) if (b and c) else None}
         rows.append(row)
+    preset, mm = baseline.get("preset") or {}, baseline.get("multimodal_preset") or {}
     return {
         "schema": COMPARISON_SCHEMA, "baseline": {"label": baseline["label"], "sha256": baseline["library"]["sha256"]},
         "candidates": [{"label": c["label"], "sha256": c["library"]["sha256"], "preset": c["preset"]["name"],
                         "definitive": c["preset"]["definitive"]} for c in candidates],
+        "settings": baseline.get("settings"), "skipped": sorted(baseline.get("skipped") or ()),
+        "preset": {k: preset.get(k) for k in ("name", "kind", "definitive", "sha256")},
+        "multimodal_preset": {k: mm.get(k) for k in ("name", "kind", "definitive", "sha256")},
+        "code_source_sha256": (baseline.get("code") or {}).get("source_sha256"),
         "rows": rows,
         "policy": evaluations,
         "baseline_targets": evaluate_targets(base_metrics, policy, None),
@@ -1786,7 +2018,9 @@ def profile_library(library_path: str | Path, *, round_number: int, label: str, 
         runtime["mixture"] = time.perf_counter() - t
     if "stream_b" not in skip:
         t = time.perf_counter()
-        profile["stream_b"] = profile_stream_b(str(path), mm_preset, s, jobs=jobs)
+        prob, source = stream_b_library_prob(mm_preset, library)
+        profile["stream_b"] = profile_stream_b(str(path), mm_preset, s, library_prob=prob, jobs=jobs)
+        profile["stream_b"]["library_prob_source"] = source
         profile["stream_b"]["library_file_prob"] = library.stream_b.get("library_prob")
         runtime["stream_b"] = time.perf_counter() - t
     runtime["total"] = time.perf_counter() - t0
@@ -1847,8 +2081,11 @@ def profile_markdown(profile: Mapping[str, Any]) -> str:
         lines.append(f"| {status} | " + " | ".join(str(row.get(c, 0)) for c in D_CLASSES) + " |")
     eff = g["effective"]
     lines += ["", (f"## Effective inputs (n = {eff['n']}; tolerances: propensity {settings['tol_propensity']}, "
-                   f"control risk {settings['tol_control_risk']}, effect {settings['tol_effect']})"),
-              "", "| Measure | % |", "|---|---:|"]
+                   f"control risk {settings['tol_control_risk']}, effect score {settings['tol_score']} and risk "
+                   f"difference through the effect equation {settings['tol_effect']})"), "",
+              ("`d_*` count effect inputs (the effect score and the risk difference through the effect equation "
+               "move); `rd_*` count inputs that move the total risk difference, including baseline-risk "
+               "curvature under a nonlinear link."), "", "| Measure | % |", "|---|---:|"]
     lines += [f"| {k} | {_fmt(v)} |" for k, v in eff["headline"].items()]
     lines += [f"| fewer effective than read: {k} | {_fmt(v)} |" for k, v in eff["fewer_effective_than_read"].items()]
     mech = g["mechanism"]
@@ -1913,7 +2150,8 @@ def profile_markdown(profile: Mapping[str, Any]) -> str:
             dist = "-" if row["scaled_distance"] is None else f"{row['scaled_distance']:.2f}"
             lines.append(f"| {row['metric']} | {_pct(row['value'])} | [{_pct(row['low'])}, {_pct(row['high'])}] | "
                          f"{dist} |")
-        lines += ["", f"Sum of scaled distances: {tg['sum_scaled_distance']:.2f}", ""]
+        lines += ["", f"Sum of scaled distances: {_num(tg['sum_scaled_distance'])}"
+                  + (f" (incomplete: {', '.join(tg['missing'])})" if tg.get("missing") else ""), ""]
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -1944,18 +2182,19 @@ def comparison_markdown(result: Mapping[str, Any]) -> str:
         for row in ev["targets"]:
             dist = "-" if row["scaled_distance"] is None else f"{row['scaled_distance']:.2f}"
             lines.append(f"| {row['metric']} | {_pct(row['value'])} | [{_pct(row['low'])}, {_pct(row['high'])}] | {dist} |")
-        lines += ["", (f"Sum of scaled distances: {ev['sum_scaled_distance']:.2f}; scaled change from the "
-                       f"baseline: {_num(ev['change_from_baseline'])}"), "",
+        lines += ["", (f"Sum of scaled distances: {_num(ev['sum_scaled_distance'])}; scaled change from the "
+                       f"baseline: {_num(ev['change_from_baseline'])}"
+                       + (f"; incomplete: {', '.join(ev['missing'])}" if ev.get("missing") else "")), "",
                   "| Guardrail | Value | Baseline | Rule | OK |", "|---|---:|---:|---|---|"]
         for gr in ev["guardrails"]:
             rule = ", ".join(f"{k} {v}" for k, v in gr["rule"].items() if k != "note")
             lines.append(f"| {gr['metric']} | {_num(gr['value'])} | {_num(gr['baseline'])} | {rule} | {gr['ok']} |")
         if ev["functional"]:
-            lines += ["", "| Moved target | Functional counterpart | Toward band | Value | Baseline | OK |",
-                      "|---|---|---|---:|---:|---|"]
+            lines += ["", ("| Moved target | Functional counterpart | Direction | Toward band | Expected sign | "
+                           "Value | Baseline | OK |"), "|---|---|---|---|---:|---:|---:|---|"]
             for f in ev["functional"]:
-                lines.append(f"| {f['metric']} | {f['counterpart']} | {f['toward_band']} | {_num(f['value'])} | "
-                             f"{_num(f['baseline'])} | {f['ok']} |")
+                lines.append(f"| {f['metric']} | {f['counterpart']} | {f['direction']} | {f['toward_band']} | "
+                             f"{f['expected_sign']:+d} | {_num(f['value'])} | {_num(f['baseline'])} | {f['ok']} |")
         lines.append("")
     ranking = result.get("ranking")
     if ranking:
@@ -2046,7 +2285,9 @@ def comparison_console(result: Mapping[str, Any]) -> list[str]:
         out.append(f"compare {cand['label']} vs {result['baseline']['label']} definitive="
                    f"{'yes' if cand['definitive'] else 'NO'} sum_scaled_distance={_num(ev['sum_scaled_distance'])} "
                    f"change_from_baseline={_num(ev['change_from_baseline'])} guardrails_ok={ev['guardrails_ok']} "
-                   f"functional_ok={ev['functional_ok']} failed=" + (",".join(g["metric"] for g in guards) or "-"))
+                   f"functional_ok={ev['functional_ok']} complete={ev.get('complete')} failed="
+                   + (",".join(g["metric"] for g in guards) or "-")
+                   + " missing=" + (",".join(ev.get("missing") or ()) or "-"))
     ranking = result.get("ranking")
     if ranking:
         out.append("compare order=" + (",".join(ranking["order"]) or "-") + " rejected="
@@ -2097,13 +2338,18 @@ __all__ = [
     "PROFILE_DIR",
     "PROFILE_SCHEMA",
     "STATELESS_OPS",
+    "FUNCTIONAL_DIRECTIONS",
+    "RMS_KEYS",
     "FrozenEvaluator",
     "ProfileError",
     "ProfileSettings",
     "RecordingSampler",
+    "audit_problems",
     "collision_rate",
+    "comparability_problem",
     "compare",
     "comparison_markdown",
+    "comparison_problems",
     "console_lines",
     "draw_record",
     "effect_status",
@@ -2128,9 +2374,12 @@ __all__ = [
     "sample_program_with_regime",
     "sample_with_regime",
     "save_profile",
+    "settings_problems",
     "share",
     "source_hashes",
+    "standard_settings",
     "stream_b_episode",
+    "stream_b_library_prob",
     "stream_b_summary",
     "structure_key",
     "tabular_preset",

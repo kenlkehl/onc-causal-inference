@@ -100,15 +100,20 @@ def test_documented_covariates_mask_undocumented_values_and_drop_derived_ones():
         "latent_frailty": [1.0, 2.0, 3.0, 4.0], "pack_years": [10, 30, 5, 40],
         "doc_pack_years": [True, False, True, False], "creatinine": [0.8, 1.1, 1.4, 0.9],
         "crcl": [90.0, 70.0, 50.0, 80.0], "ecog_band": [0, 1, 0, 2], "crcl_slope_180": [0.1, 0.2, 0.3, 0.4],
-        "stage": ["I", "II", "I", "III"],
+        "stage": ["I", "II", "I", "III"], "triage_call_count_90": [0, 2, 1, 0],
     })
     documented = documented_frame(frame)
-    assert list(documented.columns) == ["pack_years", "creatinine", "stage"]
+    # Note-contact counts are documented by the notes themselves and stay in the documented ceiling.
+    assert list(documented.columns) == ["pack_years", "creatinine", "stage", "triage_call_count_90"]
+    documented = documented.drop(columns=["triage_call_count_90"])
     assert documented["pack_years"].tolist()[0] == 10.0 and np.isnan(documented["pack_years"][1])
     X_ctx, X_q, names = covariate_matrix(documented, 3)
     assert names == ["pack_years", "pack_years:missing", "creatinine", "stage=I", "stage=II"]
     assert X_q.tolist() == [[7.5, 1.0, 0.9, 0.0, 0.0]]
-    assert OracleCovariateFeaturizer("documented").identity()["kind"] == "documented_covariates_v2"
+    identity = OracleCovariateFeaturizer("documented").identity()
+    assert identity["kind"] == "documented_covariates_v3"
+    assert "triage_call_count_90" in identity["note_contact_columns"]
+    assert "triage_call_count_90" not in identity["mechanism_modality_summaries"]
     assert OracleCovariateFeaturizer().identity()["kind"] == "oracle_covariates_v2"
     with pytest.raises(ValueError, match="covariates"):
         OracleCovariateFeaturizer("raw")

@@ -77,7 +77,12 @@ def test_event_rates_and_timing(simulated):
         assert 1 <= kinds["nursing"] <= 5
         assert kinds["social_work"] <= 4
         diagnostic = [p for p in plans if p.note_type == "diagnostic_report"]
-        assert min(p.day for p in diagnostic) == d
+        # The tissue diagnosis is the diagnosis day; a workup study may precede it, the staging study follows.
+        assert [p.day for p in diagnostic if p.subtype == "pathology"] == [d]
+        workup = [p.day for p in diagnostic if p.subtype == "imaging_workup"]
+        staging = [p.day for p in diagnostic if p.subtype == "imaging_staging"]
+        assert len(workup) == (1 if sim.cohort.profile.workup else 0) and all(w < d for w in workup)
+        assert len(staging) == 1 and d < staging[0] < consult
         later = [p for p in diagnostic if p.subtype == "imaging_interval"]
         assert len(later) <= 3 and all(p.day > consult for p in later)
         assert kinds["admission_hp"] == kinds["discharge_summary"] == len(sim.stays)

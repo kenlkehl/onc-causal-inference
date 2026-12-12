@@ -26,7 +26,8 @@ one note (``NoteEvent``):
 * Telephone and portal encounters (``telephone`` and ``portal`` notes) follow
   a daily rate of 0.3 per 30 days before the diagnosis and 3.5 per 30 days
   after it, scaled by burden, frailty, the SES barrier count, and MCAR noise,
-  never on an outpatient visit day or inside a hospital stay. Each has a typed
+  never on an outpatient visit day, an emergency visit day, or inside a hospital
+  stay. Each has a typed
   reason: symptom triage (the symptom drawn from that day's fatigue, burden,
   inflammation, and cardiopulmonary state), a refill request, scheduling (more
   often with a transport barrier), financial or insurance questions (more often
@@ -45,8 +46,11 @@ one note (``NoteEvent``):
   vital signs whose complaint-driven changes resolve over the stay; an admission
   writes the emergency note and an admission history and physical on its first
   day, an inpatient progress note on each later hospital day, and a discharge
-  summary on the discharge day. Admissions never span the consultation or the
-  final visit, and outpatient and emergency visits never fall inside a stay.
+  summary on the discharge day. Admissions never span the consultation, the
+  final visit, the diagnosis day, or a diagnostic report's day, and outpatient
+  and emergency visits never fall inside a stay. Telephone, portal, social-work
+  follow-up, and interval imaging events never fall on an emergency or
+  hospital day.
 * Nursing: an intake note with the consultation, a distress screen at the first
   oncology follow-up (half of records), and symptom-visit notes at later
   lab-and-nurse visits (at most five nursing notes). Social work: a
@@ -62,7 +66,10 @@ the body weight. The ``longitudinal`` corpora also deliver the structured
 modalities (labs, encounters, vitals, PRO-CTCAE forms with informative and MCAR
 completion and dropout, including 0-PRO patients); the ``notes_only`` corpora
 deliver the notes alone, and their documented lab, ECOG, and weight columns are
-the values the notes state. Note cadence (``note_count_180``,
+the values the notes state. The encounter modality has one outpatient encounter
+per visit day (primary care, oncology, and lab-and-nurse visits), one emergency
+encounter per emergency visit, and one inpatient encounter per stay, dated on
+its discharge day. Note cadence (``note_count_180``,
 ``note_burst_14d``), the contact columns (``CONTACT_FEATURES``), and
 ``cross_modal_burst_7d`` count delivered notes. Every mechanism input is a
 function of what the record documents, so primary cells stay causally
@@ -90,6 +97,7 @@ from heldout_bench.world import (
     note_cadence,
     report_note_days,
     sample_traits,
+    weight_loss_pct_on,
 )
 
 DAYS = np.arange(-365, 1)
@@ -254,6 +262,9 @@ class PatientRecord:
     first_oncology: int = 0
     final_visit: int = 0
     diagnosis_day: int = 0
+    #: Six-month weight loss at the index (percent; the cachexia path's endpoint). A note states the loss on
+    #: its own day (``world.weight_loss_pct_on``).
+    weight_loss_pct: float = 0.0
 
     def delivered_note_days(self) -> list[int]:
         """Days of every note the corpus delivers (one per note event)."""
@@ -331,7 +342,8 @@ def _latent_paths(table: pd.DataFrame, context: ContextSpec, rng: np.random.Gene
     log_cr = (np.log(table["creatinine"].to_numpy())[:, None] + drift[:, None] * (t_years - 1.0)[None, :]
               + aki - aki[:, -1:] + _ou(rng, n, 1 / 20, 0.05))
 
-    # Cachexia: linear loss of the six-month percentage over days -180..0.
+    # Cachexia: linear loss of the six-month percentage over days -180..0 (the six-month loss on a day is
+    # ``world.weight_loss_pct_on``).
     w_index = table["weight_kg"].to_numpy()
     loss = table["weight_loss_pct"].to_numpy() / 100.0
     w_start = w_index / (1.0 - loss)
@@ -629,7 +641,7 @@ def _free_days(lo: int, hi: int, taken: set[int]) -> list[int]:
 
 def _patient_record(p: _Patient, context: ContextSpec, rng: np.random.Generator, *,
                     with_pros: bool) -> PatientRecord:
-    out = PatientRecord()
+    out = PatientRecord(weight_loss_pct=p.weight_loss_pct)
     visits = _visit_days(p.B, p.ses, p.outside_care, rng)
     final = visits[-1]
     first_oncology = next((d for d in visits if d >= -150), visits[0])
@@ -650,10 +662,12 @@ def _patient_record(p: _Patient, context: ContextSpec, rng: np.random.Generator,
             mu[day + 1 + 365] += TRIAGE_ED_BUMP
     ed_candidates = [d for d in _ed_days(mu, rng) if d not in visit_set]
 
-    # Admissions from the ED; later ED and outpatient visits inside a stay do not happen.
+    # Admissions from the ED; later ED and outpatient visits inside a stay do not happen. A stay never spans
+    # the consultation, the final visit, the diagnosis day, or a diagnostic report's day.
     ed_days: list[int] = []
     stays: dict[int, int] = {}  # admission day -> discharge day
     inpatient_days: set[int] = set()
+    anchors = {first_oncology, final, diagnosis_day, *(int(d) for d in report_days.values())}
     for d in ed_candidates:
         if d in inpatient_days or any(a <= d <= b for a, b in stays.items()):
             continue
@@ -661,12 +675,14 @@ def _patient_record(p: _Patient, context: ContextSpec, rng: np.random.Generator,
         if d <= -10 and rng.random() < min(0.75, 0.38 + 0.12 * p.F + 0.08 * p.B):
             los = int(rng.integers(3, 8))
             discharge = min(-2, d + los)
-            if discharge > d and not (d <= first_oncology <= discharge) and not (d <= final <= discharge):
+            if discharge > d and not any(d <= a <= discharge for a in anchors):
                 stays[d] = discharge
                 inpatient_days.update(range(d + 1, discharge + 1))
     visits = [d for d in visits if d not in inpatient_days]
     lab_only = {d for d in visits if d not in (first_oncology, final) and rng.random() < LAB_ONLY_PROB}
-    phone = [e for e in phone if e.day not in inpatient_days]
+    # Emergency and hospital days carry no telephone, portal, social-work follow-up, or interval imaging event.
+    acute_days = inpatient_days | set(ed_days)
+    phone = [e for e in phone if e.day not in acute_days]
 
     def cancer_codes(day: int) -> list[str]:
         return [context.icd10] if day >= diagnosis_day else []
@@ -773,14 +789,14 @@ def _patient_record(p: _Patient, context: ContextSpec, rng: np.random.Generator,
         notes.append(NoteEvent(assessed, "social_work", reason="psychosocial assessment"))
         d0, d1 = SW_FOLLOWUPS
         k = min(MAX_SW_FOLLOWUPS, int(rng.poisson(d0 + d1 * p.ses)))
-        free = _free_days(assessed + 1, -1, inpatient_days)
+        free = _free_days(assessed + 1, -1, acute_days)
         for day in sorted(int(d) for d in rng.choice(free, size=min(k, len(free)), replace=False)) if free else []:
             topic = "barrier follow-up" if p.ses > 0 and rng.random() < 0.6 else "resource referral"
             notes.append(NoteEvent(day, "social_work", reason=topic))
 
     # Interval imaging after the consultation.
     k = min(MAX_INTERVAL_IMAGING, int(rng.poisson(INTERVAL_IMAGING_MEAN * math.exp(0.3 * p.B))))
-    free = _free_days(first_oncology + 10, -2, inpatient_days)
+    free = _free_days(first_oncology + 10, -2, acute_days)
     imaging_days = sorted(int(d) for d in rng.choice(free, size=min(k, len(free)), replace=False)) if free else []
     for day in imaging_days:
         notes.append(NoteEvent(day, "interval_imaging"))
@@ -794,7 +810,7 @@ def _patient_record(p: _Patient, context: ContextSpec, rng: np.random.Generator,
         if rng.random() >= prob:
             continue
         day = source_day + int(rng.integers(1, 4))
-        if day > -1 or day in inpatient_days or day in phone_days or day in visit_set:
+        if day > -1 or day in acute_days or day in phone_days or day in visit_set:
             continue
         phone.append(NoteEvent(day, "telephone", reason="result", detail=kind, ref_day=int(source_day)))
         phone_days.add(day)
@@ -954,12 +970,12 @@ def observed_features(table: pd.DataFrame, patients: list[PatientRecord]) -> pd.
         pro_prev_120 = sum(1 for d in pro_days if -180 <= d < -60)
         row["pro_dropoff_60d"] = float(pro_last_60 - pro_prev_120 / 2.0)
         row["pro_burst_14d"] = float(max_window_count(pro_days, 14.0))
-        row["pro_completion_rate"] = float(
-            min(2.0, len(pro_days) / float(max(len(rec.outpatient_days) + 4, 1)))
-        )
+        outpatient_days = {int(e["day_from_index"]) for e in rec.encounters if e["setting"] == "outpatient"}
+        row["pro_completion_rate"] = float(min(2.0, len(pro_days) / float(len(outpatient_days) + 4)))
         row["has_pro_modality"] = 1.0 if pro_days else 0.0
-        row["pro_count_180"] = float(sum(1 for d in pro_days if d >= -180))
-        row["pro_recency_days"] = float(-pro_days[-1]) if pro_days else 180.0
+        recent_pros = [d for d in pro_days if -180 <= d <= -1]
+        row["pro_count_180"] = float(len(recent_pros))
+        row["pro_recency_days"] = float(-recent_pros[-1]) if recent_pros else 180.0
 
         recent = _window(weights, -180, -1)
         row["weight_change_180"] = 100.0 * (recent[-1][1] - recent[0][1]) / recent[0][1] if len(recent) >= 2 else 0.0
@@ -1023,9 +1039,12 @@ def notes_only_table(table: pd.DataFrame, patients: list[PatientRecord]) -> pd.D
     """The ``notes_only`` table of simulated patients: what their notes state.
 
     ``table`` is a ``longitudinal`` table (or a trait table) of the same
-    patients in order. Labs, ECOG, and weight become the values the notes
-    state, the note-cadence and contact columns count the notes, structured-only
-    summaries are dropped, and the derived columns are recomputed.
+    patients in order. Labs, ECOG, weight, and the six-month weight-loss
+    percentage become the values the notes state (the final oncology note
+    states the weight and, when documented, the percentage on its day), the
+    note-cadence and contact columns count the notes, structured-only summaries
+    are dropped, and the derived columns are recomputed. The weight-loss
+    deficit stays the one at the index.
     """
 
     if len(table) != len(patients):
@@ -1034,6 +1053,7 @@ def notes_only_table(table: pd.DataFrame, patients: list[PatientRecord]) -> pd.D
     documented = pd.DataFrame([documented_note_values(record) for record in patients], index=out.index)
     for column in documented.columns:
         out[column] = documented[column].to_numpy()
+    out["weight_loss_pct"] = [weight_loss_pct_on(record.weight_loss_pct, record.final_visit) for record in patients]
     add_derived(out)
     return out
 

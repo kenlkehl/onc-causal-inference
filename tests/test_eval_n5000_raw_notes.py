@@ -149,13 +149,11 @@ def test_long_chart_is_read_whole_only_by_the_64_token_preset(script, tmp_path):
 # Finding 7: note dates
 # --------------------------------------------------------------------------------------------
 def test_undated_notes_get_no_days_and_timing_methods_are_flagged(script):
-    from oci.longitudinal.mmai_v23 import extract_note_timeline_and_cadence_features
-
     texts = ["first note<new_note>second note<new_note> <new_note>third note"]
     (row,) = script.build_note_rows(texts, "none")
     assert [n["text"] for n in row["notes"]] == ["first note", "second note", "third note"]
     assert all("day_from_index" not in n for n in row["notes"])
-    feats = extract_note_timeline_and_cadence_features(row["notes"], use_day_from_index=True)
+    feats = script.note_meta_blocks(row["notes"], "none")[(True, True)]
     assert np.all(feats[9:12] == 0) and np.all(feats[16:] == 0)  # no fabricated span or cadence
 
     (synthetic,) = script.build_note_rows(texts, "synthetic_30_day_spacing")
@@ -470,3 +468,31 @@ def test_main_refuses_a_missing_middle_stage2_fold_before_predicting(script, mon
     with pytest.raises(RuntimeError, match=r"missing outer folds \[2\]"):
         _run_main(script, monkeypatch, tmp_path, skip_fold=2)
     assert not (tmp_path / "out").exists()  # nothing frozen, nothing scored
+
+
+def test_undated_notes_keep_the_no_day_note_columns(script):
+    """The undated default gives the day-reading timeline and cadence columns no days (as before
+    the shared note-day rule, which refuses undated notes); the synthetic and dated sources read
+    the notes' days."""
+    from oci.longitudinal.events import NOTE_CADENCE_SIZE
+    from oci.longitudinal.mmai_v23 import (
+        _note_event_type_index,
+        _timeline_features_from_parts,
+        extract_note_timeline_and_cadence_features,
+    )
+
+    text = "First visit.<new_note>Second visit with labs.<new_note>Third."
+    undated = script.split_undated_notes(text)
+    blocks = script.note_meta_blocks(undated, "none")
+    no_days = _timeline_features_from_parts([_note_event_type_index(n) for n in undated],
+                                            [len(n["text"].split()) for n in undated], [])
+    for rel in (False, True):
+        np.testing.assert_array_equal(blocks[(False, rel)], no_days)
+        np.testing.assert_array_equal(blocks[(True, rel)], np.r_[no_days, np.zeros(NOTE_CADENCE_SIZE, np.float32)])
+    with pytest.raises(ValueError, match="neither a finite day_from_index"):
+        extract_note_timeline_and_cadence_features(undated, use_day_from_index=True)
+    synthetic = script.split_undated_notes(text, synthetic_days=True)
+    blocks = script.note_meta_blocks(synthetic, "synthetic_30_day_spacing")
+    np.testing.assert_array_equal(blocks[(True, True)],
+                                  extract_note_timeline_and_cadence_features(synthetic, use_day_from_index=True))
+    assert blocks[(True, True)][16:].any()

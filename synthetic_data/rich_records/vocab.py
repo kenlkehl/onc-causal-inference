@@ -198,6 +198,25 @@ CONDITION_PATTERNS = {
         (r"\bfinancial distress\b", r"\bdifficulty affording\b", r"\bcannot afford\b", r"\bcan't afford\b"),
         (r"\bno financial distress\b", r"\bno difficulty affording\b"),
     ),
+    "weight_loss": (
+        (r"\bunintentional weight loss of (?:more than|over|greater than) 5\b",
+         r"\b(?:significant|substantial|marked) (?:unintentional |unintended )?weight loss\b"),
+        (r"\bno (?:unintentional |unintended |significant |recent )?weight loss\b",
+         r"\bdenies (?:any )?(?:unintentional |unintended |recent )?weight loss\b"),
+    ),
+    "adl_help": (
+        (r"\bneeds (?:help|assistance) with (?:bathing|dressing|activities of daily living|adls?)\b",
+         r"\brequires (?:help|assistance) with (?:bathing|dressing|activities of daily living|adls?)\b",
+         r"\bdependent (?:for|in|with) (?:bathing|dressing|activities of daily living|adls?)\b"),
+        (r"\bindependent (?:in|with) (?:all )?(?:activities of daily living|adls?)\b",
+         r"\bdoes not need (?:help|assistance) with (?:activities of daily living|adls?|bathing|dressing)\b"),
+    ),
+    "outside_fragmented_care": (
+        (r"\bfragmented care\b", r"\bcare (?:at|from) an outside (?:hospital|facility|health system)\b",
+         r"\bincomplete (?:outside )?records\b"),
+        (r"\ball (?:of (?:her|his|their) )?(?:oncology )?care within this (?:health )?system\b",
+         r"\bno outside (?:hospital )?records\b"),
+    ),
 }
 NEGATION_CUES = r"(?:\bno\b|\bnot\b|\bdenies\b|\bdenied\b|\bwithout\b|\bnegative for\b|\bnever\b|\bfree of\b|\bnor\b)"
 FAMILY_CUES = (

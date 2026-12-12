@@ -23,20 +23,24 @@ class CancerProfile:
     sex: str  # any | male | female | mostly_female
     age: tuple[float, float]
     ever_smoker: float
-    imaging: tuple[str, str]
+    #: The initial study primary care orders for the symptoms, before any tissue diagnosis (None when the
+    #: biopsy comes first): it describes an abnormality and names no diagnosis.
+    workup: tuple[str, str] | None
+    #: The staging study after the tissue diagnosis; its report documents the imaging features.
+    staging: tuple[str, str]
     interval_imaging: tuple[str, str]
     biopsy: tuple[str, str, str]
     diagnosis_line: str
     symptoms: dict
     hepatic: float = 0.08
     marrow: float = 0.05
-    pathology_first: bool = False
 
 
 _GI = {"fatigue": 0.6, "pain": 0.8, "nausea": 0.7, "dyspnea": 0.2, "appetite": 0.8}
 CANCER_PROFILES = {
     "lung cancer": CancerProfile(
         "lung", "any", (68, 9), 0.85, ("CT chest with contrast", "71260"),
+        ("PET/CT skull base to mid-thigh", "78815"),
         ("CT chest, abdomen, and pelvis with contrast", "71260"),
         ("CT-guided core needle biopsy", "32405", "lung mass, core needle biopsy"),
         "carcinoma consistent with a primary lung origin",
@@ -44,25 +48,29 @@ CANCER_PROFILES = {
     ),
     "colon cancer": CancerProfile(
         "colon", "any", (66, 11), 0.45, ("CT abdomen and pelvis with contrast", "74177"),
+        ("CT chest, abdomen, and pelvis with contrast", "71260"),
         ("CT abdomen and pelvis with contrast", "74177"),
         ("colonoscopy with biopsy", "45380", "colon mass, endoscopic biopsy"),
         "adenocarcinoma arising in the colon", _GI, hepatic=0.20,
     ),
     "rectal cancer": CancerProfile(
-        "rectum", "any", (63, 11), 0.45, ("MRI pelvis with and without contrast", "72197"),
+        "rectum", "any", (63, 11), 0.45, ("CT abdomen and pelvis with contrast", "74177"),
+        ("MRI pelvis with and without contrast", "72197"),
         ("CT chest, abdomen, and pelvis with contrast", "74177"),
         ("flexible sigmoidoscopy with biopsy", "45331", "rectal mass, endoscopic biopsy"),
         "adenocarcinoma arising in the rectum", _GI, hepatic=0.15,
     ),
     "pancreatic cancer": CancerProfile(
-        "pancreas", "any", (69, 9), 0.50, ("CT abdomen, pancreas protocol", "74170"),
+        "pancreas", "any", (69, 9), 0.50, ("CT abdomen and pelvis with contrast", "74177"),
+        ("CT abdomen, pancreas protocol", "74170"),
         ("CT abdomen and pelvis with contrast", "74177"),
         ("endoscopic ultrasound with fine-needle biopsy", "43242", "pancreatic mass, fine-needle biopsy"),
         "adenocarcinoma consistent with a pancreatic primary",
         {"fatigue": 0.8, "pain": 1.0, "nausea": 0.8, "dyspnea": 0.2, "appetite": 1.0}, hepatic=0.35,
     ),
     "ovarian cancer": CancerProfile(
-        "ovary", "female", (62, 11), 0.35, ("CT abdomen and pelvis with contrast", "74177"),
+        "ovary", "female", (62, 11), 0.35, ("transvaginal pelvic ultrasound", "76830"),
+        ("CT abdomen and pelvis with contrast", "74177"),
         ("CT abdomen and pelvis with contrast", "74177"),
         ("image-guided omental biopsy", "49180", "omental nodule, core needle biopsy"),
         "carcinoma consistent with an adnexal primary",
@@ -70,21 +78,23 @@ CANCER_PROFILES = {
     ),
     "prostate cancer": CancerProfile(
         "prostate", "male", (69, 8), 0.45, ("MRI prostate with and without contrast", "72197"),
+        ("CT abdomen and pelvis with contrast", "74177"),
         ("bone scan, whole body", "78306"),
         ("transrectal ultrasound-guided prostate biopsy", "55700", "prostate, systematic needle biopsies"),
         "adenocarcinoma of the prostate",
         {"fatigue": 0.5, "pain": 0.6, "nausea": 0.1, "dyspnea": 0.1, "appetite": 0.3},
     ),
     "cutaneous melanoma": CancerProfile(
-        "skin", "any", (63, 13), 0.35, ("PET/CT skull base to mid-thigh", "78815"),
+        "skin", "any", (63, 13), 0.35, None, ("PET/CT skull base to mid-thigh", "78815"),
         ("CT chest, abdomen, and pelvis with contrast", "71260"),
         ("excisional skin biopsy", "11102", "skin lesion, excisional biopsy"),
         "melanoma of the skin",
         {"fatigue": 0.4, "pain": 0.3, "nausea": 0.1, "dyspnea": 0.2, "appetite": 0.3},
-        hepatic=0.08, pathology_first=True,
+        hepatic=0.08,
     ),
     "kidney cancer": CancerProfile(
-        "kidney", "any", (64, 11), 0.50, ("CT abdomen with and without contrast", "74170"),
+        "kidney", "any", (64, 11), 0.50, ("ultrasound of the kidneys", "76770"),
+        ("CT abdomen with and without contrast", "74170"),
         ("CT chest, abdomen, and pelvis with contrast", "74177"),
         ("CT-guided renal mass biopsy", "50200", "renal mass, core needle biopsy"),
         "renal cell carcinoma",
@@ -93,19 +103,22 @@ CANCER_PROFILES = {
     "esophageal cancer": CancerProfile(
         "esophagus", "any", (67, 9), 0.70, ("CT chest and abdomen with contrast", "71260"),
         ("PET/CT skull base to mid-thigh", "78815"),
+        ("PET/CT skull base to mid-thigh", "78815"),
         ("upper endoscopy with biopsy", "43239", "esophageal mass, endoscopic biopsy"),
         "carcinoma arising in the esophagus",
         {"fatigue": 0.6, "pain": 0.6, "nausea": 0.6, "dyspnea": 0.3, "appetite": 1.0},
     ),
     "intrahepatic cholangiocarcinoma": CancerProfile(
-        "liver", "any", (66, 10), 0.40, ("MRI abdomen with and without contrast", "74183"),
+        "liver", "any", (66, 10), 0.40, ("ultrasound of the abdomen", "76700"),
+        ("MRI abdomen with and without contrast", "74183"),
         ("CT chest, abdomen, and pelvis with contrast", "74177"),
         ("ultrasound-guided liver biopsy", "47000", "liver mass, core needle biopsy"),
         "adenocarcinoma consistent with an intrahepatic biliary primary",
         {"fatigue": 0.8, "pain": 0.8, "nausea": 0.6, "dyspnea": 0.2, "appetite": 0.8}, hepatic=0.55,
     ),
     "hepatocellular carcinoma": CancerProfile(
-        "liver", "any", (65, 10), 0.50, ("CT abdomen, multiphase liver protocol", "74170"),
+        "liver", "any", (65, 10), 0.50, ("ultrasound of the abdomen", "76700"),
+        ("CT abdomen, multiphase liver protocol", "74170"),
         ("MRI abdomen with and without contrast", "74183"),
         ("ultrasound-guided liver biopsy", "47000", "liver mass, core needle biopsy"),
         "hepatocellular carcinoma",
@@ -113,6 +126,7 @@ CANCER_PROFILES = {
     ),
     "thyroid cancer": CancerProfile(
         "thyroid", "any", (52, 14), 0.30, ("ultrasound of the neck and thyroid", "76536"),
+        ("CT neck with contrast", "70491"),
         ("ultrasound of the neck and thyroid", "76536"),
         ("ultrasound-guided fine-needle aspiration", "10005", "thyroid nodule, fine-needle aspiration"),
         "carcinoma of thyroid origin",
@@ -120,6 +134,7 @@ CANCER_PROFILES = {
     ),
     "testicular cancer": CancerProfile(
         "testis", "male", (34, 9), 0.25, ("ultrasound of the scrotum", "76870"),
+        ("CT chest, abdomen, and pelvis with contrast", "71260"),
         ("CT abdomen and pelvis with contrast", "74177"),
         ("inguinal exploration with tissue sampling", "54530", "testicular mass, surgical specimen"),
         "germ cell neoplasm of the testis",
@@ -128,26 +143,30 @@ CANCER_PROFILES = {
     "breast cancer": CancerProfile(
         "breast", "mostly_female", (61, 12), 0.35, ("diagnostic mammogram and breast ultrasound", "77066"),
         ("CT chest, abdomen, and pelvis with contrast", "71260"),
+        ("CT chest, abdomen, and pelvis with contrast", "71260"),
         ("ultrasound-guided breast core biopsy", "19083", "breast mass, core needle biopsy"),
         "carcinoma of the breast",
         {"fatigue": 0.5, "pain": 0.4, "nausea": 0.2, "dyspnea": 0.2, "appetite": 0.3}, hepatic=0.08,
     ),
     "cervical cancer": CancerProfile(
-        "cervix", "female", (50, 12), 0.45, ("MRI pelvis with and without contrast", "72197"),
+        "cervix", "female", (50, 12), 0.45, ("transvaginal pelvic ultrasound", "76830"),
+        ("MRI pelvis with and without contrast", "72197"),
         ("PET/CT skull base to mid-thigh", "78815"),
         ("colposcopy with cervical biopsy", "57454", "cervix, colposcopic biopsy"),
         "carcinoma of the uterine cervix",
         {"fatigue": 0.5, "pain": 0.6, "nausea": 0.3, "dyspnea": 0.1, "appetite": 0.4},
     ),
     "malignant glioma": CancerProfile(
-        "brain", "any", (60, 12), 0.35, ("MRI brain with and without contrast", "70553"),
+        "brain", "any", (60, 12), 0.35, ("CT head without contrast", "70450"),
+        ("MRI brain with and without contrast", "70553"),
         ("MRI brain with and without contrast", "70553"),
         ("stereotactic brain biopsy", "61750", "brain lesion, stereotactic biopsy"),
         "diffuse glioma",
         {"fatigue": 0.8, "pain": 0.5, "nausea": 0.5, "dyspnea": 0.0, "appetite": 0.3},
     ),
     "multiple myeloma": CancerProfile(
-        "bone marrow", "any", (68, 9), 0.35, ("whole-body low-dose CT skeletal survey", "77075"),
+        "bone marrow", "any", (68, 9), 0.35, ("X-ray of the lumbar spine", "72100"),
+        ("whole-body low-dose CT skeletal survey", "77075"),
         ("PET/CT skull base to mid-thigh", "78815"),
         ("bone marrow aspiration and biopsy", "38221", "bone marrow, aspirate and core biopsy"),
         "plasma cell neoplasm",

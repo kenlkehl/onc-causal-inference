@@ -28,8 +28,9 @@ protocol in words; Part B holds one fenced ``json`` block (schema
                       designed_inputs_sha256 (heldout suites)}}}: the verified tuning provenance of
                       every referenced baseline-settings file (:func:`oci.rounds.provenance.evidence`)
 
-``prereg`` refuses an incomplete test split, a generated but incomplete reserve, and
-baseline settings that are not tuned: every baseline-settings file the methods file
+``prereg`` refuses a registration whose checkpoints were not trained on the frozen round
+library (the ledger's ``library_matches``), an incomplete test split, a generated but
+incomplete reserve, and baseline settings that are not tuned: every baseline-settings file the methods file
 references must have ``"status": "validation_tuned"`` (:func:`require_tuned_baseline_settings`,
 as the single sealed run requires; ``scripts/tune_cate_baselines.py`` with
 :data:`TUNING_GRID` on visible validation data writes such files), and an installed
@@ -38,7 +39,7 @@ raw-X suite) or to the validation arm's designed draws (the heldout suites), the
 grid at its current SHA-256, and the installed file's SHA-256
 (:mod:`oci.rounds.provenance`). :func:`verify_round_preregistration` is the sealed
 evaluator's protocol check for the round kinds: it refuses unless every hash matches the
-run, the split's completeness counts match Part B, Part B names the program-level interval
+run, the registration records checkpoints trained on the frozen round library, the split's completeness counts match Part B, Part B names the program-level interval
 as primary, every baseline-settings file is ``validation_tuned``, and the provenance
 evidence recomputed now equals Part B's ``baseline_provenance`` (a sealed run also needs
 ``heldout_bench/FREEZE.json``, and every scored heldout_bench arm's manifest must carry
@@ -226,6 +227,13 @@ def _registered_methods(env: RoundsEnv, round_number: int) -> tuple[dict[str, An
     return methods_spec, methods_sha
 
 
+def registration_matches_library(env: RoundsEnv, round_number: int) -> bool:
+    """Whether round N's last registration recorded checkpoints trained on the frozen round library."""
+
+    entry = state.last_event(env, "checkpoints_registered", round_number)
+    return entry is not None and entry.get("library_matches") is True
+
+
 def part_b(env: RoundsEnv, round_number: int) -> dict[str, Any]:
     """The Part B block of round N as the repository and the sealed root stand now."""
 
@@ -234,6 +242,9 @@ def part_b(env: RoundsEnv, round_number: int) -> dict[str, Any]:
     if state.frozen_library(env, round_number)["library_sha256"] != library_sha:
         raise RoundsError(f"the {round_label(round_number)} library changed after it was frozen")
     methods_spec, methods_sha = _registered_methods(env, round_number)
+    if not registration_matches_library(env, round_number):
+        raise RoundsError(f"the {round_label(round_number)} registration does not record checkpoints trained on "
+                          f"the frozen round library; register --round {round_number} with such checkpoints")
     require_tuned_baseline_settings(env, methods_spec, "a pre-registration")
     tuning_provenance = provenance.evidence(env, round_number, methods_spec)
     generated = {e.get("split") for e in state.events(env, "heldout_generated", round_number)}
@@ -292,8 +303,10 @@ def _part_a(round_number: int, program: Mapping[str, Any], methods_spec: Mapping
          "Holm adjustment) uses the program-level interval (Part B `primary_interval`: "
          f"`{PRIMARY_INTERVAL}`), which resamples programs and then the patient worlds within each: a "
          "record program's cohorts on every heldout_bench world count as one program, and tabular specs "
-         "keep their spec cluster. The program-level p-values of the endpoints below are Holm-adjusted "
-         "together. The two-stage cluster-bootstrap interval (cluster: the spec for tabular cohorts, the "
+         "keep their spec cluster. Every p-value is two-sided: twice the smaller share of bootstrap "
+         "replicates on either side of the null value. The program-level p-values of the endpoints below are "
+         "Holm-adjusted together, and an endpoint with fewer than two programs has no interval or p-value and "
+         "stays out of the adjustment. The two-stage cluster-bootstrap interval (cluster: the spec for tabular cohorts, the "
          "patient world for heldout_bench cohorts) is reported as a secondary interval, conditional on the "
          "split's programs, with its own Holm family."),
         "",
@@ -303,8 +316,8 @@ def _part_a(round_number: int, program: Mapping[str, Any], methods_spec: Mapping
             continue
         lines.append(f"- `{source}` cohorts (comparator `{comparators.get(source)}`):")
         for model in entry["current"]:
-            lines.append(f"  - `E1:{model}`: `pooled_het_skill` > 0; `E2:{model}`: paired `pooled_het_skill` "
-                         "minus the comparator's > 0.")
+            lines.append(f"  - `E1:{model}`: `pooled_het_skill` against 0; `E2:{model}`: paired "
+                         "`pooled_het_skill` minus the comparator's, against 0.")
         for current, previous in entry["pairs"]:
             lines.append(f"  - `G1:{current}-{previous}`: paired `pooled_het_skill` difference; "
                          f"`G2:{current}-{previous}`: paired `cate_rmse` difference.")
@@ -423,6 +436,8 @@ def verify_round_preregistration(
         _refuse("program.json differs from Part B")
     if block.get("methods_sha256") != ctx.methods_sha256:
         _refuse("the methods file differs from Part B")
+    if not registration_matches_library(env, round_number):
+        _refuse("the registration does not record checkpoints trained on the frozen round library")
     if block.get("primary_interval") != PRIMARY_INTERVAL:
         _refuse(f"Part B names primary interval {block.get('primary_interval')!r}, not {PRIMARY_INTERVAL!r}; "
                 "write the pre-registration again")

@@ -12,7 +12,13 @@ Usage::
         --compare artifacts/heldout_eval/validation/RUN/results.json
 
 ``predict`` runs every method on every cohort's inputs (resumably) and freezes
-each method's predictions with a digest. ``seal`` re-verifies the frozen
+each method's predictions with a digest. A method (or its featurizer) with a
+``cohort_report`` method, such as the explicit multimodal features of a
+retention-checked preset, gets each cohort's report written beside its
+predictions (``cohorts/<digest>.features.json``, outside the digest) and their
+aggregate in ``feature_report.json`` at freezing, and the console shows the
+aggregate's counts (sealed tiers) or counts and lowest retention quantiles
+(:func:`write_feature_report`). ``seal`` re-verifies the frozen
 predictions, closes the input reader, loads the oracle, and scores. ``run``
 does both. ``ceiling`` runs the methods of an oracle-covariate methods file on
 each cohort's true patient characteristics instead of its records
@@ -478,9 +484,83 @@ class FrozenRun:
 # Predict
 
 
+#: Schema of a method's ``feature_report.json``.
+FEATURE_REPORT_SCHEMA = "oci_feature_report_v1"
+
+
+def _cohort_report_file(method_dir: Path, spec: CohortSpec) -> Path:
+    return _cohort_file(method_dir, spec).with_suffix(".features.json")
+
+
+def _save_cohort_report(method: Any, spec: CohortSpec, method_dir: Path) -> None:
+    """Write a cohort's feature report when the method, or else its featurizer, keeps one."""
+
+    for source in (method, getattr(method, "featurizer", None)):
+        cohort_report = getattr(source, "cohort_report", None)
+        if callable(cohort_report):
+            report = cohort_report(spec.cohort_id)
+            if report is not None:
+                path = _cohort_report_file(method_dir, spec)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(report, sort_keys=True, default=_json_default), encoding="utf-8")
+            return
+
+
+def write_feature_report(method_dir: Path, name: str, specs: Sequence[CohortSpec], log: SealedLog
+                         ) -> dict[str, Any] | None:
+    """Aggregate a method's per-cohort feature reports into ``feature_report.json``.
+
+    For note-unit retention: the cohorts reported, those with a truncated patient, the
+    truncated patients summed over cohorts, the lowest, median, and highest cohort ``p10``
+    (the retention the fail-closed check compares with ``min_chunk_retention``), the lowest
+    patient retention, and the largest 90th percentile of units per patient. The console
+    shows the counts, plus the lowest and median ``p10`` when the tier is not sealed.
+    Returns the aggregate (``None`` when no cohort has a report).
+    """
+
+    reports = {}
+    for spec in specs:
+        path = _cohort_report_file(method_dir, spec)
+        if path.is_file():
+            reports[spec.cohort_id] = json.loads(path.read_text(encoding="utf-8"))
+    retention = [r["unit_retention"] for r in reports.values() if isinstance(r.get("unit_retention"), Mapping)]
+    if not retention:
+        return None
+    p10 = np.asarray([r["p10"] for r in retention], dtype=np.float64)
+    aggregate = {
+        "schema_version": FEATURE_REPORT_SCHEMA,
+        "method": name,
+        "cohorts": len(reports),
+        "min_chunk_retention": sorted({float(r["min_chunk_retention"]) for r in reports.values()
+                                       if "min_chunk_retention" in r}),
+        "max_sentences": sorted({int(r["max_sentences"]) for r in reports.values() if "max_sentences" in r}),
+        "unit_retention": {
+            "cohorts": len(retention),
+            "cohorts_truncated": int(sum(int(r["patients_truncated"]) > 0 for r in retention)),
+            "patients_truncated": int(sum(int(r["patients_truncated"]) for r in retention)),
+            "p10_min": float(p10.min()),
+            "p10_median": float(np.median(p10)),
+            "p10_max": float(p10.max()),
+            "patient_min": float(min(float(r["min"]) for r in retention)),
+            "units_p90_max": float(max(float(r["units_p90"]) for r in retention)),
+        },
+    }
+    tmp = method_dir / "feature_report.json.tmp"
+    tmp.write_text(json.dumps(aggregate, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, method_dir / "feature_report.json")
+    ur = aggregate["unit_retention"]
+    fields: dict[str, Any] = {"method": name, "cohorts": ur["cohorts"], "cohorts_truncated": ur["cohorts_truncated"],
+                              "patients_truncated": ur["patients_truncated"]}
+    if not log.sealed:
+        fields.update(p10_min=f"{ur['p10_min']:.4f}", p10_median=f"{ur['p10_median']:.4f}")
+    log.emit("note-unit retention", **fields)
+    return aggregate
+
+
 def _predict_one(method: Method, reader: HeldoutInputReader, spec: CohortSpec, method_dir: Path) -> None:
     predictions = _conform(method.predict(reader.inputs(spec)), spec)
     save_predictions(_cohort_file(method_dir, spec), predictions)
+    _save_cohort_report(method, spec, method_dir)
 
 
 _WORKER: dict[str, Any] = {}
@@ -541,10 +621,50 @@ def _predict_baseline_suite(method: Any, reader: HeldoutInputReader, todo: Seque
         for spec in todo:
             inputs = reader.inputs(spec)
             X_ctx, X_q, _, _ = method.featurizer.featurize(inputs)
+            _save_cohort_report(method, spec, method_dir)
             pending.add(pool.submit(_fit_worker_task, spec, X_ctx, X_q, np.asarray(inputs.t_ctx),
                                     np.asarray(inputs.y_ctx), str(method_dir)))
             drain(2 * jobs)
         drain(0)
+
+
+def _sealed_retention_message(exc: BaseException, name: str) -> str | None:
+    """A note-unit retention failure as counts only (sealed tiers), or ``None`` for other errors.
+
+    ``ChunkRetentionError`` (``oci.longitudinal.note_numbers``) carries the counts; its own text
+    gives retention quantiles and is dropped, with the exception chain, on sealed tiers.
+    """
+
+    counts = getattr(exc, "counts_message", None)
+    if not callable(counts):
+        return None
+    message = f"{name}: {counts()}"
+    return "note-unit retention check failed" if _FLOAT_TEXT.search(message) else message
+
+
+def _predict_todo(method: Method, reader: HeldoutInputReader, todo: Sequence[CohortSpec], method_dir: Path,
+                  entry: Mapping[str, Any] | None, jobs: int, log: SealedLog) -> None:
+    if jobs > 1 and len(todo) > 1 and hasattr(method, "featurizer") and hasattr(method, "spec"):
+        _predict_baseline_suite(method, reader, todo, method_dir, jobs, log)
+    elif jobs > 1 and entry is not None and len(todo) > 1:
+        import multiprocessing as mp
+        from concurrent.futures import ProcessPoolExecutor
+
+        ctx = mp.get_context("spawn")
+        with ProcessPoolExecutor(
+            max_workers=jobs,
+            mp_context=ctx,
+            initializer=_worker_init,
+            initargs=(*reader.worker_args(), dict(entry)),
+        ) as pool:
+            for done, _ in enumerate(pool.map(_worker_task, todo, [str(method_dir)] * len(todo)), start=1):
+                if done % 25 == 0 or done == len(todo):
+                    log.emit("progress", method=method.name, done=done, of=len(todo))
+    else:
+        for done, spec in enumerate(todo, start=1):
+            _predict_one(method, reader, spec, method_dir)
+            if done % 25 == 0 or done == len(todo):
+                log.emit("progress", method=method.name, done=done, of=len(todo))
 
 
 def predict_methods(
@@ -583,27 +703,14 @@ def predict_methods(
         log.emit("predicting", method=method.name, index=m_index, methods=len(methods),
                  cohorts=len(specs), remaining=len(todo))
         entry = None if entries is None else entries.get(method.name)
-        if jobs > 1 and len(todo) > 1 and hasattr(method, "featurizer") and hasattr(method, "spec"):
-            _predict_baseline_suite(method, reader, todo, method_dir, jobs, log)
-        elif jobs > 1 and entry is not None and len(todo) > 1:
-            import multiprocessing as mp
-            from concurrent.futures import ProcessPoolExecutor
-
-            ctx = mp.get_context("spawn")
-            with ProcessPoolExecutor(
-                max_workers=jobs,
-                mp_context=ctx,
-                initializer=_worker_init,
-                initargs=(*reader.worker_args(), dict(entry)),
-            ) as pool:
-                for done, _ in enumerate(pool.map(_worker_task, todo, [str(method_dir)] * len(todo)), start=1):
-                    if done % 25 == 0 or done == len(todo):
-                        log.emit("progress", method=method.name, done=done, of=len(todo))
-        else:
-            for done, spec in enumerate(todo, start=1):
-                _predict_one(method, reader, spec, method_dir)
-                if done % 25 == 0 or done == len(todo):
-                    log.emit("progress", method=method.name, done=done, of=len(todo))
+        try:
+            _predict_todo(method, reader, todo, method_dir, entry, jobs, log)
+        except Exception as exc:
+            message = _sealed_retention_message(exc, method.name) if log.sealed else None
+            if message is None:
+                raise
+            raise SealedRunError(message) from None
+        write_feature_report(method_dir, method.name, specs, log)
         records[method.name] = freeze_method(method_dir, method.name, identity, specs)
         log.emit("frozen", method=method.name, predictions=records[method.name]["predictions"],
                  digest=records[method.name]["digest"])

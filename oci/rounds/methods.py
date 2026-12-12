@@ -6,8 +6,11 @@ final ``checkpoint.pt`` and writes ``benchmarks/prior_rounds/methods_round_NN.js
 registration is fixed. Every entry names its cohort ``source``:
 
 * ``tabular`` cohorts: the round-N and round-(N-1) ``SparseTabularCausalPFN`` on raw
-  columns (``oci.rounds.tabular:tabular_pfn_raw``) and the raw-X baseline suite
-  (``benchmarks/prior_rounds/baseline_hparams_raw_x.json``);
+  columns (``oci.rounds.tabular:tabular_pfn_raw``) and the raw-X baseline suite on round N's
+  own settings file (``benchmarks/prior_rounds/baseline_hparams_raw_x_round_NN.json``, tuned
+  on round N's visible val tabular cohorts; until it exists, ``evaluate`` scores the visible
+  val split with the interim ``benchmarks/prior_rounds/baseline_hparams_raw_x.json``,
+  :func:`with_interim_raw_x`);
 * ``heldout`` cohorts (heldout_bench program draws): the sealed evaluation's methods
   structure with the round-N and round-(N-1) checkpoints of both foundation models
   (``SparseTabularCausalPFN`` on explicit multimodal features and, when registered,
@@ -15,7 +18,9 @@ registration is fixed. Every entry names its cohort ``source``:
   (``benchmarks/prior_rounds/baseline_hparams_text_stream.json`` and
   ``benchmarks/prior_rounds/baseline_hparams_explicit.json``; the single run's files stay
   pinned by its pre-registration); the explicit features are ``ROUND_FEATURE_PRESET``
-  (``multimodal_presence_chunks64_2026-12-10``).
+  (``multimodal_presence_chunks64_rich_2026-12-11``: every 64-token note chunk up to 2,048
+  per patient, failing closed unless 90% of a cohort's patients keep 95% of their chunks),
+  and ``MultimodalTabularPFN`` featurizes with its checkpoint's own feature preset.
 
 Every settings file is tuned by ``scripts/tune_cate_baselines.py`` with
 ``benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json`` on visible validation
@@ -46,8 +51,9 @@ from oci.rounds.config import (
 )
 
 COMPARATORS = {"tabular": "causal_forest_raw_x", "heldout": "causal_forest_explicit"}
-#: Explicit multimodal features of the heldout-cohort methods (lossless 64-token note chunks).
-ROUND_FEATURE_PRESET = "multimodal_presence_chunks64_2026-12-10"
+#: Explicit multimodal features of the heldout-cohort methods: the long-record preset (lossless
+#: 64-token note chunks, 2,048 per patient, a 95% retention floor, the contract note types).
+ROUND_FEATURE_PRESET = "multimodal_presence_chunks64_rich_2026-12-11"
 HELDOUT_BASELINES = (
     {
         "name": "baselines_text_stream",
@@ -142,11 +148,11 @@ def register(env: RoundsEnv, round_number: int, *, tabular: str | Path, multimod
              tabular_methods: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
     """Log the checkpoints and write the round's methods file.
 
-    The round-(N-1) models are copied from round N-1's methods file. A tabular checkpoint
-    whose settings record a prior library other than the frozen round library is noted
-    on the console (``library_matches=False``) and in the ledger. ``heldout_methods`` /
-    ``tabular_methods`` replace the generated entries of a source (tests use small
-    stand-ins); the file and the ledger record whatever is written.
+    The round-(N-1) models are copied from round N-1's methods file. Every registered
+    checkpoint (the tabular one and, when given, the multimodal one) must record the frozen
+    round library's SHA-256 as its ``prior_library_sha256``; any other value, or none, is
+    refused. ``heldout_methods`` / ``tabular_methods`` replace the generated entries of a
+    source (tests use small stand-ins); the file and the ledger record whatever is written.
     """
 
     log = log or SealedLog(sealed=True)
@@ -156,11 +162,19 @@ def register(env: RoundsEnv, round_number: int, *, tabular: str | Path, multimod
                           "the registration is fixed")
     current_tab = _run_record(env, tabular)
     current_mm = None if multimodal is None else _run_record(env, multimodal)
+    for label, record in (("tabular", current_tab), ("multimodal", current_mm)):
+        if record is not None and record.get("prior_library_sha256") != frozen["library_sha256"]:
+            recorded = record.get("prior_library_sha256")
+            raise RoundsError(
+                f"the {label} checkpoint {record['run_dir']} was trained on "
+                f"{'no prior library' if recorded is None else 'prior library ' + str(recorded)[:16]}, not the "
+                f"frozen {round_label(round_number)} library {str(frozen['library_sha256'])[:16]}; "
+                "only checkpoints trained on the frozen round library can be registered")
     entries = _model_entries(round_number, current_tab, current_mm)
     previous = previous_model_entries(env, round_number)
     entries += previous
     entries.append({"name": "baselines_raw_x", "kind": "baselines", "source": "tabular", "role": "baseline",
-                    "spec": repo_relative(env.raw_x_baselines_path, env.repo_root),
+                    "spec": repo_relative(env.raw_x_round_baselines_path(round_number), env.repo_root),
                     "featurizer": {"kind": "python", "factory": "oci.rounds.tabular:raw_featurizer"}})
     entries += [dict(e) for e in HELDOUT_BASELINES]
     if tabular_methods is not None:
@@ -180,7 +194,8 @@ def register(env: RoundsEnv, round_number: int, *, tabular: str | Path, multimod
     data = (json.dumps(spec, indent=2) + "\n").encode("utf-8")
     path.write_bytes(data)
     methods_sha = sha256_bytes(data)
-    library_matches = current_tab.get("prior_library_sha256") == frozen["library_sha256"]
+    library_matches = all(r is None or r.get("prior_library_sha256") == frozen["library_sha256"]
+                          for r in (current_tab, current_mm))
     state.log_event(env, "checkpoints_registered", round_number, tabular=_ledger_record(current_tab),
                     multimodal=_ledger_record(current_mm), previous_models=len(previous),
                     library_matches=library_matches, methods_path=repo_relative(path, env.repo_root),
@@ -189,6 +204,24 @@ def register(env: RoundsEnv, round_number: int, *, tabular: str | Path, multimod
              **({"multimodal_checkpoint_sha256": current_mm["checkpoint_sha256"]} if current_mm else {}),
              library_matches=library_matches, methods=len(entries), methods_sha256=methods_sha)
     return {"methods_path": path, "methods_sha256": methods_sha, "entries": entries}
+
+
+def with_interim_raw_x(env: RoundsEnv, round_number: int, methods_spec: Mapping[str, Any]
+                       ) -> tuple[dict[str, Any], list[str]]:
+    """The methods spec with the interim raw-X settings in place of round N's own file while that file
+    does not exist (the visible val split only), and the names of the entries substituted."""
+
+    own = repo_relative(env.raw_x_round_baselines_path(round_number), env.repo_root)
+    interim = repo_relative(env.raw_x_baselines_path, env.repo_root)
+    substituted: list[str] = []
+    entries = []
+    for entry in methods_spec.get("methods", []):
+        entry = dict(entry)
+        if entry.get("kind") == "baselines" and entry.get("spec") == own and not (env.repo_root / own).is_file():
+            entry["spec"] = interim
+            substituted.append(str(entry["name"]))
+        entries.append(entry)
+    return {**dict(methods_spec), "methods": entries}, substituted
 
 
 def method_sources(methods_spec: Mapping[str, Any]) -> dict[str, str]:

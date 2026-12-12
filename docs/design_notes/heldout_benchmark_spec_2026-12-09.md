@@ -125,7 +125,11 @@ optional server-specific request fields in `--request-extra`) or a Claude
 endpoint of the Databricks Unity AI Gateway (`--writer databricks`).
 `writer_guard.py` always refuses the denied families (Nemotron, Gemma, gpt-oss,
 Qwen), allows `claude` and `inkling`, and allows any other family only when it
-is declared (`--allow-other-writer`). The served model, its family class, the
+is declared (`--allow-other-writer`). For an OpenAI-compatible server it reads
+every served name and its `root` (the weights a name aliases): a denied root is
+refused, a root naming another known family sets the family class (the more
+restrictive one), and a response whose `model` is another served name of a
+different family class is refused. The served model, its family class, the
 transport, and the sampling settings are recorded in every corpus summary, and
 requests are cached by canonical SHA-256. One writer, with one set of sampling
 settings, renders the validation and both test arms of a benchmark version, so
@@ -268,11 +272,16 @@ causes, and primary cells carry no collider bias.
   drawn core labs (creatinine, albumin, hemoglobin, platelets, ANC, LDH,
   bilirubin, ALT); oncology clinic notes state that day's ECOG; the final
   oncology note states the body weight, the only weight the notes write (so no
-  weight trend is written and `weight_loss_pct` stays partially documented). The latest
-  result of every core lab falls on a lab-reporting note's day (the final visit
-  draws every panel, and later results come only from emergency visits), so a
-  `notes_only` record's latest stated value is the simulation's latest value.
-  The `notes_only` table's labs, ECOG, and weight are the values its notes
+  weight trend is written and `weight_loss_pct` stays partially documented).
+  Weight loss is stated as it stands on the note's day: the six-month loss on
+  day `d` is `weight_loss_pct` (the loss at the index) times `(d + 180) / 180`,
+  the simulated weight path (`world.weight_loss_pct_on`), and the deficit is
+  present when that loss exceeds 5%. The documented `weight_loss` is the one at
+  the index. The latest result of every core lab falls on a lab-reporting
+  note's day (the final visit draws every panel, and later results come only
+  from emergency visits), so a `notes_only` record's latest stated value is the
+  simulation's latest value. The `notes_only` table's labs, ECOG, weight, and
+  `weight_loss_pct` (on the final oncology note's day) are the values its notes
   state (`modalities.notes_only_table`, written to the oracle side as
   `notes_only_world.parquet` when the `longitudinal` corpus is rendered); its
   note-cadence and contact columns count its notes; it has no structured-modality summaries.
@@ -409,11 +418,14 @@ draw JSON.
   `causal`, earlier ones `superseded`); imported facts sit in the imported
   table and narrative facts in a named section. Static facts are placed once:
   age and sex in the consultation's history of present illness; height and
-  medication count imported; the eight frailty deficits in the nursing intake;
+  medication count imported; the eight frailty deficits in the nursing intake
+  (weight loss as it stands on the intake day);
   `insurance_fact` and all three `SES_BINARY` facts (affirmed or explicitly
   negated) in the social-work assessment's screening block, else the nursing
-  intake; a documented weight-loss percentage in a random oncology clinic
-  note; each context feature in its report, else the consultation.
+  intake; in the final oncology note, the weight-loss deficit when the loss
+  has passed 5% by its day and, when documented, the six-month weight-loss
+  percentage on its day; each context feature in its report, else the
+  consultation.
   Comorbidities and neuropathy are facts of every written past medical
   history (the consultation also states every absence), and documented
   smoking and alcohol history of every written social history. Telephone
@@ -448,10 +460,20 @@ draw JSON.
   outside telephone and portal notes, flags values in history sections,
   mentions of the cancer in notes before the diagnosis day, and mentions of
   undocumented smoking or alcohol history, scans for forbidden content, and
-  runs contradiction checks across all notes: a note without a finding's fact
-  must not deny a present comorbidity, deficit, or SES barrier, must not affirm
-  an absent comorbidity, and must not name an insurance tier other than the
-  patient's (any `INSURANCE_PATTERNS` pattern of another tier).
+  runs contradiction checks across all notes: a note whose narrative does not
+  state a finding's fact (a fact only an imported section states does not
+  exempt the narrative) must not deny a present comorbidity, deficit, or SES
+  barrier, must not affirm an absent comorbidity, and must not name an
+  insurance tier other than the patient's (any `INSURANCE_PATTERNS` pattern of
+  another tier). Disease features and the falls deficit are checked only on
+  notes dated on or after the diagnosis day, so a finding first documented then
+  never reaches an earlier note or its repair request; weight loss only on notes
+  dated on or after the day the weight path's six-month loss passes 5%; a
+  disease feature's episodic terms (fevers, chills, sweats) are checked only on
+  oncology clinic notes. Forbidden content names oncologic plans and outcomes
+  (chemotherapy, cycles, regimens, a bare "treatment", response to cancer
+  therapy, survival), never supportive care ("plan to start antibiotics",
+  "response to IV fluids", "bowel regimen").
   `present_patterns` strictly exclude negated phrasing (e.g., `"no financial
   distress"` never triggers an affirmed match).
 * **Rendering** (`render.py`): a failing note gets up to 3 repair requests
@@ -462,7 +484,11 @@ draw JSON.
   text. A patient is kept only when every note passes; `qc_detail.json` and
   `report` give the kept fraction by planned-note count, since longer records
   have more chances to fail, and the corpus summary gives notes and words per
-  patient, the writer's share of the words, and words by note type.
+  patient, the writer's share of the words, and words by note type. Rendering
+  tops up with further blocks until a corpus has its patients and never stops
+  on the drop rule; `finalize` and `verify` refuse an arm where QC dropped more
+  than 10% of a corpus's rendered patients (`MAX_DROP_FRACTION`), and the arm
+  manifest records each corpus's drop fraction under `drop_rule`.
 
 ## 6. Export, zero-cost partial-modality derivation, and sealing (`export.py`, `cli.py`)
 

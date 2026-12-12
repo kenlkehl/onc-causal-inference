@@ -16,15 +16,22 @@ Endpoints of a round, on its test split (Holm-adjusted together within the round
 * ``G1:{model_N}-{model_N-1}``: paired ``pooled_het_skill`` difference (progress);
 * ``G2:{model_N}-{model_N-1}``: paired per-cohort ``cate_rmse`` difference.
 
-Every endpoint and group aggregate carries two intervals. The program-level interval is
+Every endpoint and group aggregate (secondary cells and equity strata included) carries two
+intervals. The program-level interval is
 primary (:data:`PRIMARY_INTERVAL`, recorded in each summary and in Part B): it resamples
 programs, then the patient worlds within each (``program_ci_low``, ``program_ci_high``,
 ``program_p_value``, and ``program_p_holm``, Holm-adjusted together within the round;
-counts ``programs`` and ``program_clusters``); a heldout program draw's cohorts on every
+counts ``programs``, the record programs and tabular specs, and ``program_clusters``); a
+heldout program draw's cohorts on every
 patient world count as one program (:func:`oci.evaluation.cate_metrics._program_cluster_index`,
 keyed by ``dgp_program_sha256``), while tabular specs and designed draws keep their
 clusters. The two-stage cluster bootstrap (``ci_low``, ``ci_high``, ``p_value``, and
 ``p_holm``, its own Holm family) is secondary: it is conditional on the split's programs.
+An interval or p-value of fewer than two top-level clusters (programs for the program-level
+fields) is ``None`` (rendered ``—``) and stays out of the Holm adjustment. On the reserve, the
+reserve's record programs and the designed draws share the ``test_shift`` patient worlds; the
+nested index treats them as independent top-level clusters, an approximation to the crossed
+programs-by-worlds design.
 
 Secondary breakdowns (``groups``) per source by tag, DL bucket, P bucket, and context
 size, and, where a source has more than one value, by generator (``gen:``), heldout_bench
@@ -287,12 +294,14 @@ def summarize_round(
                         if r.get("estimand", "true_ite") == "true_ite" and r.get("dgp_cell")})
         for cell in cells:
             subset = [r for r in mine if r.get("estimand", "true_ite") == "true_ite" and str(r.get("dgp_cell")) == cell]
-            groups[f"{source}:cell:{cell}"] = summarize(subset, metrics=GROUP_METRICS, n_boot=n_boot)
+            groups[f"{source}:cell:{cell}"] = summarize(subset, metrics=GROUP_METRICS, n_boot=n_boot,
+                                                        program_key=PROGRAM_KEY)
         for estimand in sorted(EQUITY_ESTIMANDS):
             subset = [r for r in mine if r.get("estimand") == estimand
                       and (r.get("dgp_cell") or "primary") == "primary"]
             if subset:
-                groups[f"{source}:equity:{estimand}"] = summarize(subset, metrics=GROUP_METRICS, n_boot=n_boot)
+                groups[f"{source}:equity:{estimand}"] = summarize(subset, metrics=GROUP_METRICS, n_boot=n_boot,
+                                                                  program_key=PROGRAM_KEY)
     paired: dict[str, Any] = {}
     for source in SOURCES if paired_differences else ():
         mine = [r for r in rows if r["source"] == source]

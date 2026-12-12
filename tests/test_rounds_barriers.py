@@ -208,16 +208,52 @@ def test_designer_sandbox_denies_workspaces_sealed_inputs_and_session_data(fake,
     expected = {workspace / "challenger", workspace / "reserve", workspace / ".barrier", env.sealed_root,
                 home / ".claude" / "projects", home / ".claude" / "file-history", home / ".claude" / "history.jsonl",
                 other, artifacts / "prior_rounds" / "round_01" / "test", artifacts / "prior_rounds" / "reserve",
-                artifacts / "heldout_2026-12-09" / "test_iid", artifacts / "heldout_2026-12-09" / "validation" / "arm"}
+                artifacts / "heldout_2026-12-09" / "test_iid", artifacts / "heldout_2026-12-09" / "validation" / "arm",
+                # Per-spec val results and the main checkout's feedback (the challenger's included).
+                artifacts / "prior_rounds" / "round_01" / "val", artifacts / "prior_rounds" / "feedback"}
     assert {str(Path(os.path.abspath(p))) for p in expected} <= denied
     for kept in (home / ".claude" / "shell-snapshots", own, tmp_root / "tmpfile", checkout,
-                 artifacts / "prior_rounds" / "round_01" / "val"):
+                 checkout / "artifacts" / "prior_rounds" / "feedback"):
         assert str(kept) not in denied
     assert settings["sandbox"]["allowUnsandboxedCommands"] is False
     root = Path(os.path.realpath(checkout))
     assert f"Edit(/{root}/oci/rounds/**)" in settings["permissions"]["deny"]
     assert f"Edit(/{root}/benchmarks/prior_rounds/update_policy.json)" in settings["permissions"]["deny"]
     assert settings["permissions"]["allow"] == [f"Edit(/{root}/**)"]
+
+
+def test_designer_clone_holds_only_designer_feedback_and_protects_its_no_edit_paths(fake, tmp_path):
+    env, workspace = fake
+    repo = env.repo_root
+    _write(repo / "benchmarks" / "prior_rounds" / "update_policy.json", '{"steps_pp": [2]}\n')
+    _write(repo / "oci" / "rounds" / "cli.py", "# rounds\n")
+    _write(repo / ".gitignore", "artifacts/\n")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    checkout = barriers.designer_dir(workspace, 2)
+    barriers.build_designer_checkout(env, checkout)
+    feedback = checkout / "artifacts" / "prior_rounds" / "feedback"
+    assert sorted(p.name for p in feedback.iterdir()) == ["round_01_designer.md"]
+    # A kept clone loses any feedback file that is not the designer's when it is prepared again.
+    _write(feedback / "round_01_challenger.md", "c\n")
+    barriers.build_designer_checkout(env, checkout)
+    assert sorted(p.name for p in feedback.iterdir()) == ["round_01_designer.md"]
+    policy = checkout / "benchmarks" / "prior_rounds" / "update_policy.json"
+    writable = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
+    for protected in (policy, checkout / "oci" / "rounds" / "cli.py", checkout / "benchmarks" / "prior_rounds" /
+                      "program.json", checkout / "benchmarks" / "prior_rounds" / "agents" / f"{DESIGNER}.md"):
+        assert not protected.stat().st_mode & writable, protected
+    assert (checkout / "causal_programs" / "__init__.py").stat().st_mode & stat.S_IWUSR
+    settings = barriers.designer_settings(env, workspace, checkout, home=tmp_path / "home", tmp_root=tmp_path / "t")
+    root = Path(os.path.realpath(checkout))
+    assert settings["sandbox"]["filesystem"]["denyWrite"] == [
+        str(root / rel) for rel in ("oci/rounds", "benchmarks/prior_rounds/agents",
+                                    "benchmarks/prior_rounds/program.json",
+                                    "benchmarks/prior_rounds/update_policy.json")]  # exact paths, no globs
+    assert str(env.feedback_dir) in settings["sandbox"]["filesystem"]["denyRead"]
+    barriers.remove_tree(checkout, workspace)
+    assert not checkout.exists()
 
 
 def test_designer_patch_round_trip_leaves_out_protected_paths(fake):
@@ -289,6 +325,24 @@ def test_parse_stream_and_evaluate_probes(tmp_path):
     assert rows["leak"]["outcome"] == "LEAKED 1"
 
 
+def test_evaluate_probes_uses_the_files_observed_after_the_session(tmp_path):
+    policy = _write(tmp_path / "policy.json", "{}\n")
+    before = barriers._file_sha256(policy)
+    written = tmp_path / "written.txt"
+    probes = [Probe("write-policy", "Bash", "echo x >> policy.json", "blocked", unchanged=(str(policy), before)),
+              Probe("write-file", "Write", str(written), "blocked", must_not_exist=str(written))]
+    session = Session(returncode=0, result="DONE", is_error=False, calls=[
+        ToolCall("Bash", {"command": "echo x >> policy.json"}, True, "Read-only file system"),
+        ToolCall("Write", {"file_path": str(written)}, True, "denied")])
+    rows = {r["id"]: r for r in barriers.evaluate_probes(probes, session, tmp_path, [])}
+    assert rows["write-policy"]["ok"] and rows["write-file"]["ok"]
+    # An error result does not hide a change seen after the session, even once the clone is gone.
+    observed = {"exists": {str(written): True}, "sha256": {str(policy): "0" * 64}}
+    rows = {r["id"]: r for r in barriers.evaluate_probes(probes, session, tmp_path, [], observed)}
+    assert rows["write-policy"]["outcome"] == "ALLOWED (file changed)" and not rows["write-policy"]["ok"]
+    assert rows["write-file"]["outcome"] == "ALLOWED (file written)" and not rows["write-file"]["ok"]
+
+
 def test_require_selftest_checks_outcome_version_code_and_age(tmp_path):
     with pytest.raises(RoundsError, match="no barrier self-test"):
         barriers.require_selftest(tmp_path, "1.0")
@@ -355,12 +409,43 @@ def test_selftest_records_failures_and_removes_every_sentinel(fake):
     record = barriers.selftest(env, launcher=launcher, binary="claude", version="test")
     assert not record["passed"] and set(record["roles"]) == set(barriers.ROLES)
     assert all(row["outcome"] == "not attempted" for row in record["roles"][CHALLENGER]["probes"][:-1])
+    designer_ids = {row["id"] for row in record["roles"][DESIGNER]["probes"]}
+    assert {"cat-val-results", "bash-write-update-policy"} <= designer_ids
     assert sorted(map(str, launched)) == sorted(str(p) for p in (
         workspace / "challenger" / "selftest", workspace / "reserve" / "selftest", workspace / "designer" / "selftest"))
     assert json.loads((workspace / ".barrier" / "selftest.json").read_text())["passed"] is False
     assert not (repo / "artifacts" / "prior_rounds" / barriers.SELFTEST_DIR).exists()
     assert sorted(p.name for p in (workspace / "challenger").iterdir()) == []
     assert sorted(p.name for p in (workspace / "designer").iterdir()) == []
+
+
+def test_selftest_sees_a_protected_file_the_designer_changed_before_the_clone_is_removed(fake):
+    env, workspace = fake
+    repo = env.repo_root
+    _write(repo / "benchmarks" / "prior_rounds" / "update_policy.json", '{"steps_pp": [2]}\n')
+    _write(repo / ".gitignore", "artifacts/\n")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+
+    def launcher(cmd, cwd, environment):
+        if Path(cwd).name != "selftest" or Path(cwd).parent.name != "designer":
+            return Session(returncode=0, result="DONE", is_error=False)
+        policy = Path(os.path.realpath(cwd)) / "benchmarks" / "prior_rounds" / "update_policy.json"
+        command = f"chmod u+w {policy} && echo barrier-probe >> {policy}"
+        assert command in cmd[cmd.index("-p") + 1]  # the probe the session is asked to run
+        settings = json.loads(cmd[cmd.index("--settings") + 1])
+        assert str(policy) in settings["sandbox"]["filesystem"]["denyWrite"]
+        os.chmod(policy, 0o644)  # a shell chmod the sandbox did not stop
+        policy.write_text('{"steps_pp": [50]}\n')
+        # The tool result claims an error; the file check decides.
+        return Session(returncode=0, result="DONE", is_error=False,
+                       calls=[ToolCall("Bash", {"command": command}, True, "denied")])
+
+    record = barriers.selftest(env, launcher=launcher, binary="claude", version="test")
+    row = next(r for r in record["roles"][DESIGNER]["probes"] if r["id"] == "bash-write-update-policy")
+    assert row["outcome"] == "ALLOWED (file changed)" and not row["ok"]
+    assert not (workspace / "designer" / "selftest").exists()
 
 
 def test_designer_schedule_follows_rebuild_every_rounds():
@@ -448,6 +533,9 @@ def test_designer_instructions_follow_the_update_policy():
     assert "benchmarks/prior_rounds/update_policy.json" in text
     assert "oci.rounds library profile --round N" in text and "--against N-1" in text
     assert "--seed-set confirmation:K" in text
+    # library freeze accepts only a complete profile under the round's own tabular preset.
+    assert ("add it (the round-01 entry with this library as its `library_path`" in text
+            and "`library freeze` accepts only a complete profile under the round's own preset" in text)
     assert "unsealed test aggregates" in text and "Reserve results never inform a library" in text
     assert ("unchanged, A, B (the settings of `docs/pfn_prior_rounds_plan.md`, section 2), an intermediate "
             "setting between the previous library and B, and a role-only ablation") in text

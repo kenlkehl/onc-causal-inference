@@ -244,6 +244,13 @@ rendered notes of kept patients and for the plan:
 - the kept fraction by planned note count (1–20, 21–40, 41–80, 81–150, 151+);
 - acceptance flags for each target.
 
+The manifest's `drop_rule` block gives each cohort's patients, drops, and drop
+fraction, the overall drop fraction, and the kept fraction by planned note
+count. When QC dropped more than 10% of any cohort's patients (the contract's
+drop rule), `generate` writes no `manifest.json`: it writes the same content to
+`drop_report.json` and exits with an error. There is no top-up of replacement
+patients; each cohort renders its `--patients-per-cohort` patients.
+
 The manifest has no timestamps and no absolute paths. It lists the SHA-256 of
 every output file, with the oracle files listed separately.
 
@@ -253,8 +260,9 @@ every output file, with the oracle files listed separately.
 `synthetic_data/designs/nemotron_5000.json.gz`: 80 questions across 17
 cancers. Held-out questions are refused. Each cohort uses its question's
 `cancer` and `icd10cm` and a fixed clinical profile per cancer: sex and age
-mix, diagnostic imaging and biopsy, presenting symptoms, and the chance of
-hepatic and marrow involvement.
+mix, the workup study primary care orders (none when the biopsy comes first,
+as for melanoma), the biopsy, the staging study, presenting symptoms, and the
+chance of hepatic and marrow involvement.
 
 Eight disease features are drawn from the note findings pooled over the
 question's 50 designs: three pathology, three imaging, and two consultation
@@ -275,31 +283,39 @@ outside care) and the insurance tier.
 
 Some history is only partly documented. Smoking status is stated for 78% of
 patients, and pack-years for half of ever-smokers. Alcohol use is stated for
-62%. The six-month weight-loss percentage appears in the consultation for half
-of patients (when it is at least 2%). None of these are documented columns.
+62%. The six-month weight-loss percentage on the consultation day appears in
+the consultation for half of patients (when it is at least 2%). None of these
+are documented columns. Weight loss of more than 5% over six months is
+evaluated on each note's day from the latent weight path, so the functional
+screens agree with the recorded weights; the documented `weight_loss` column
+is its value on the index day.
 The home medication list is chosen by comorbidity from non-oncologic drugs, and
 its length is `medication_count`.
 
-**Timeline.** The diagnosis day is the day of the earliest diagnostic report.
-Questions about established disease (second-line, relapsed, residual, and
-similar wording) place 70% of their patients' diagnoses 150–335 days before
-the index; other questions place 35% there. The remaining patients are newly
-diagnosed, with a lognormal lag (median 92 days, 45–190). The consultation
-falls 4–22 days after the last diagnostic report, and no later than day -22.
+**Timeline.** The diagnosis day is the day of the pathology report (the
+tissue diagnosis). Questions about established disease (second-line,
+relapsed, residual, and similar wording) place 70% of their patients'
+diagnoses 150–335 days before the index; other questions place 35% there. The
+remaining patients are newly diagnosed, with a lognormal lag (median 92 days,
+45–190). The workup imaging report, which names no diagnosis, falls 3–14 days
+before the diagnosis; the staging imaging report, which documents the imaging
+features, 1–10 days after it. The consultation falls 4–21 days after the
+staging report, and no later than day -22.
 
 | Note type | Cadence |
 |---|---|
-| Primary care | 2–6 visits before the consultation, more around symptom onset; one orders the diagnostic study |
+| Primary care | 2–6 visits before the consultation, more around symptom onset; one orders the workup study (or refers for the biopsy) |
 | Oncology progress | Planned first, about every 27 days from the consultation to the index (3–10), one in the last 10 days; hospital stays end before them |
 | Telephone and portal, before the diagnosis | 0.22 per 30 days, scaled by MCAR noise and frailty |
 | Telephone and portal, after the diagnosis | A patient rate of 2.65 per 30 days, scaled by burden, frailty, the SES barrier score, and MCAR noise and clipped to 2–8.5; times 0.55 at the diagnosis, rising to 1.15 at the index. With result notifications, the median patient has about 2.9 contacts per 30 days after the diagnosis and 0.3 before it |
-| Result notifications | Follow 24% of outpatient lab days and 55% of imaging reports by 1–3 days |
+| Result notifications | Follow 24% of outpatient lab days and 55% of imaging reports by 1–3 days, on a day with no other event |
 | Emergency | Daily hazard driven by frailty, disease activity, symptoms, transport barrier, insurance tier 2, and MCAR noise; higher on fever days, the day after a triage call, and within 30 days of a discharge |
 | Admission | Probability rises with frailty, activity, severity, and age. The stay lasts 1 day plus a negative binomial count whose mean grows from 2.8 days with frailty and disease activity, up to 24 days, and it ends before the next diagnostic, consultation, primary care, or progress visit |
 | Inpatient progress | One per hospital day |
-| Nursing | An intake, then up to four distress screens and symptom visits |
+| Nursing | An intake, then up to four distress screens and symptom visits; a symptom visit is a lab-and-nurse visit before the final oncology visit |
 | Social work | Poisson count rising with the SES barrier score, limited support, and help with daily activities (at most 4) |
 | Interval imaging | 0–3 reports, at least 30 days apart |
+| Lab-only draws | Between the diagnosis and the final oncology visit, at least 3 days apart |
 
 Telephone reasons are drawn from the symptom paths and the documented
 barriers:
@@ -311,15 +327,30 @@ barriers:
   tier 2.
 - Portal messages are more frequent with portal engagement.
 
+Telephone and portal contacts are distinct days. Contacts, nursing symptom
+visits, social-work follow-ups, interval imaging, and lab-only draws avoid
+emergency and hospital days, clinic visit days, and the diagnostic reports'
+days.
+
 Notes before the diagnosis day never mention the cancer. The cancer's ICD-10-CM
 code appears on encounters only from that day.
 
+The encounter modality follows the contract's rules: one outpatient encounter
+per day with a primary care, oncology, or lab-only visit (same-day visits share
+it), one emergency encounter per emergency visit, and one inpatient encounter
+per stay on its discharge day. Imaging and pathology reports, nursing,
+social-work, and telephone or portal notes add none.
+
 **Modalities.** Lab values come from patient baselines, the disease course, acute
-illness, and AR(1) noise. They are rounded to their reporting decimals.
+illness, a chronic creatinine drift (faster with low renal reserve), and AR(1)
+noise. They are rounded to their reporting decimals. Infection markers rise on
+fever days and decay over a stay admitted for fever.
 
 There is one vital-sign event per clinical visit day. The values follow fever,
 pain, dyspnea, anemia, and COPD, and the weight follows the weight-loss
-trajectory.
+trajectory. An emergency complaint's effect decays over the hospital days of
+its stay. The examination's neck row reports palpable lymphadenopathy when a
+present disease feature describes cervical or supraclavicular nodes.
 
 About two thirds of patients answer PRO-CTCAE forms. Enrollment depends on
 engagement and the SES barrier score. Enrolled patients answer at oncology
@@ -380,21 +411,28 @@ resends the original request with a new seed.
   histology, or biomarkers in any section.
 - `cancer_treatment`, `outcome_terms`, `oncologic_refill`, `calendar_dates`,
   `derived_scores`: no cancer treatment, study arm, study outcome, oncologic
-  drug in a refill request, calendar date, or derived score.
+  drug in a refill request, calendar date, or derived score in the narrative.
 - `contradiction_findings`, `contradiction_conditions`,
   `contradiction_insurance`: no denied present finding, no affirmed absent
-  condition, and no other insurance.
+  condition (comorbidities, the frailty deficits including help with daily
+  activities, the access barriers including outside care, and weight loss as
+  of the note's day), and no other insurance. Numbers with thousands
+  separators ("1,250") are read as one value.
 - `phone_reason`: a telephone call addresses its typed reason, and no call
   other than a triage call gives emergency advice.
 - `portal_voice`: portal messages are in the first person, without clinical
   abbreviations.
-- `copied_verbatim`, `imported_exact`: copied sections are value-free and
-  match their source, and imported tables and vital-sign blocks equal the
-  structured modalities.
+- `copied_verbatim`, `imported_exact`, `code_study_terms`: copied sections
+  are value-free and match their source, imported tables and vital-sign
+  blocks equal the structured modalities, and no title, header line, or
+  imported or copied section names a study treatment or outcome term.
+  Composition removes such terms from code-built text (a matching list item,
+  else its sentence; a row or boilerplate variant left empty is dropped). These
+  checks need no writer output and run before a patient's first request; a
+  failure is a generator bug and stops generation (`CodeBuiltError`).
 
 Each attempt allows up to `--max-repairs` repairs, and up to `--max-restarts`
-fresh attempts follow. A patient is kept only when every note passes. A
-failure in the code-built sections is not sent for repair.
+fresh attempts follow. A patient is kept only when every note passes.
 
 **Writer.** The writer speaks the OpenAI-compatible chat-completions protocol
 over one or more base URLs. Patients are routed by ID, and a failed request

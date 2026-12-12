@@ -80,7 +80,7 @@
     }
   },
   "selection": {
-    "rule": "reject candidates that fail a guardrail or whose moved target has no matching functional gain; among the rest minimize the summed distance outside the target bands scaled by each tolerance; break ties by the smallest scaled change from the previous prior; confirm on every confirmation seed set before choosing; report infeasible targets and inconclusive differences and keep the baseline when nothing is supported",
+    "rule": "reject candidates that are incomplete (a target, guardrail, or needed functional counterpart without a value), fail a guardrail, or whose target moved toward its band without a functional gain in the expected direction (the target's direction of change times its counterpart's direction, same or opposite; strictly positive, or at least -functional_slack when a slack is given); among the rest minimize the summed distance outside the target bands scaled by each tolerance; break ties by the smallest scaled change from the previous prior; confirm on every confirmation seed set before choosing; report infeasible targets and inconclusive differences and keep the baseline when nothing is supported",
     "no_depth_ratchet": true,
     "reassess_each_round": true
   },
@@ -91,17 +91,20 @@
         0.35
       ],
       "tolerance": 0.05,
-      "functional": "effective.any_ge4"
+      "functional": "effective.any_ge4",
+      "direction": "same"
     },
     "grammar.effect_ge2": {
       "min": 0.1,
       "tolerance": 0.03,
-      "functional": "effective.d_ge2"
+      "functional": "effective.d_ge2",
+      "direction": "same"
     },
     "grammar.zero_among_crossover": {
       "max": 0.35,
       "tolerance": 0.05,
-      "functional": "grammar.substantial_among_crossover"
+      "functional": "grammar.substantial_among_crossover",
+      "direction": "opposite"
     },
     "grammar.one_input": {
       "min": 0.15,
@@ -170,7 +173,7 @@
       "effect": 0.005,
       "score": 0.05
     },
-    "definition": "a column is effective for an equation when permuting it (with its missingness mask and level indicators, every sample statistic and both intercepts frozen) changes the RMS of propensity, control risk, or risk difference by more than the tolerance"
+    "definition": "permuting a column (with its missingness mask and level indicators, every sample statistic and both intercepts frozen) makes it effective for treatment or control risk when the RMS change in propensity or control risk exceeds its tolerance, and effective for the effect (effective.d_*) when the RMS change in the standardized effect score exceeds the score tolerance and the RMS change in the risk difference through the effect equation alone (treatment and outcome scores at their original values) exceeds the effect tolerance; the total risk-difference change, which also moves through baseline risk under a nonlinear link, is reported separately (effective.rd_*) and never makes an outcome input an effect input"
   },
   "seeds": {
     "exploration": {

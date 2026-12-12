@@ -337,8 +337,14 @@ def evaluate_val(env: RoundsEnv, round_number: int, log: sealed.SealedLog, *, jo
         raise RoundsError("generate the val split first")
     heldout.require_complete(env, round_number, "val", log)
     methods_spec, methods_sha = load_round_methods(env, round_number)
+    from oci.rounds.methods import with_interim_raw_x
     from oci.rounds.prereg import tuning_hint, untuned_baseline_settings
 
+    methods_spec, interim = with_interim_raw_x(env, round_number, methods_spec)
+    if interim:
+        print(f"note: {repo_relative(env.raw_x_round_baselines_path(round_number), env.repo_root)} does not exist; "
+              f"{', '.join(interim)} scores the visible val split with the interim "
+              f"{repo_relative(env.raw_x_baselines_path, env.repo_root)}", flush=True)
     untuned = untuned_baseline_settings(env, methods_spec)
     if untuned:  # visible val is scored with interim settings; prereg and seal-run refuse them
         print("note: baseline settings not tuned on validation data (prereg and seal-run refuse them; "

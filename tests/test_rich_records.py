@@ -473,3 +473,183 @@ def test_request_cache_is_keyed_by_identity_and_request(tmp_path, patients):
     writer.complete(WriterRequest([{"role": "user", "content": "a"}], 6, plan=plan))
     assert writer.misses == 2
     assert len(list(tmp_path.rglob("*.json"))) == 2
+
+
+# ---------------------------------------------------------------- study terms in code-built text
+
+
+def test_scrub_terms_removes_list_items_then_sentences():
+    from synthetic_data.rich_records.compose import BOILERPLATE, scrub_terms, terms_regex
+
+    rx = terms_regex(["uncontrolled pain", "chest pain", "palpitations", "hospitalization"])
+    warning = scrub_terms(BOILERPLATE["discharge_warning_signs"][2], rx)
+    assert "uncontrolled pain" not in warning and "chest pain" not in warning
+    assert warning.startswith("Call the clinic") and warning.endswith("or any other concern.")
+    assert scrub_terms("Cardiovascular: Denies chest pain or edema.", rx) == "Cardiovascular: Denies edema."
+    assert scrub_terms("Eyes: Denies vision changes.\nCardiovascular: Denies chest pain or palpitations.", rx) \
+        == "Eyes: Denies vision changes."
+    assert scrub_terms("Notified of the hospitalization. Follow-up arranged.", rx) == "Follow-up arranged."
+    assert scrub_terms("Denies nausea, vomiting, or chest pain.", rx) == "Denies nausea or vomiting."
+    assert scrub_terms("No study terms here.", rx) == "No study terms here."
+
+
+def test_code_built_text_never_names_a_study_term_in_any_cohort():
+    """Every training cohort: hospitalized patients' notes, every boilerplate variant, and full ROS and exams."""
+    from synthetic_data.rich_records.compose import BOILERPLATE, terms_regex
+    from synthetic_data.rich_records.corpus import GenerateConfig, render_patient
+    from synthetic_data.rich_records.qc import code_problems
+
+    hospitalized = 0
+    for spec in build_cohorts():
+        study = terms_regex([*spec.treatment_terms, *spec.outcome_terms]) or re.compile(r"(?!)")
+        rendered = False
+        for i in range(12):
+            sim = simulate_patient(spec, i, SEED)
+            composer = Composer(sim, SEED)
+            plans = composer.build()
+            truth = truth_for(sim, spec)
+            assert all(code_problems(plan, truth) == [] for plan in plans), spec.id
+            for day in (sim.consult_day, sim.visits[-1].day):
+                for text in (composer.ros_text(day, True), composer.exam_text(day, True)):
+                    assert not study.search(composer.clean(text)), spec.id
+            if sim.stays and not rendered:
+                assert any(p.note_type == "discharge_summary" for p in plans)
+                result = render_patient(spec, i, GenerateConfig(output=Path("unused")), FakeWriter())
+                assert result.kept, (spec.id, result.drop_reason)
+                rendered = True
+                hospitalized += 1
+        for key, (_title, *variants) in BOILERPLATE.items():
+            for text in variants:
+                assert not study.search(composer.clean(text)), (spec.id, key)
+    assert hospitalized >= 60
+
+
+def test_a_study_term_in_code_built_text_stops_generation(monkeypatch):
+    from synthetic_data.rich_records import compose
+    from synthetic_data.rich_records.corpus import CodeBuiltError, GenerateConfig, render_patient
+
+    spec = next(c for c in build_cohorts() if "uncontrolled pain" in c.outcome_terms)
+    index = next(i for i in range(40) if simulate_patient(spec, i, SEED).stays)
+    monkeypatch.setattr(compose.Composer, "clean", lambda self, text: text)
+    monkeypatch.setitem(compose.BOILERPLATE, "discharge_warning_signs",
+                        ("When to seek care", "Return for uncontrolled pain.", "Return for uncontrolled pain."))
+    with pytest.raises(CodeBuiltError, match="uncontrolled pain"):
+        render_patient(spec, index, GenerateConfig(output=Path("unused")), FakeWriter())
+
+
+# ---------------------------------------------------------------- QC numbers and conditions
+
+
+def test_value_mentions_read_thousands_separators():
+    assert [(m.component, m.value) for m in value_mentions("LDH 1,250 U/L today.")] == [("ldh", 1250.0)]
+    assert [(m.component, m.value) for m in value_mentions("platelet count of 1,050")] == [("platelets", 1050.0)]
+    assert [(m.component, m.value) for m in value_mentions("WBC 12.5")] == [("wbc", 12.5)]
+
+
+def test_qc_checks_weight_loss_adl_help_and_outside_care(patients):
+    sim, plan, truth = find(patients, lambda sim, p: p.note_type == "oncology_progress")
+    assert {"adl_help", "outside_fragmented_care"} <= set(truth.conditions)
+    key = plan.narrative_sections[0].key
+
+    def flagged(text, **truth_changes):
+        changed = truth_for(sim, sim.cohort)
+        for name, value in truth_changes.items():
+            setattr(changed, name, value)
+        return not check_note(plan, inject(fake(plan), key, text), changed).checks["contradiction_conditions"]
+
+    losing, stable = frozenset({plan.day}), frozenset()
+    assert flagged("He denies weight loss.", weight_loss_days=losing)
+    assert not flagged("He denies weight loss.", weight_loss_days=stable)
+    assert flagged("Significant unintentional weight loss.", weight_loss_days=stable)
+    adl = dict(truth.conditions, adl_help=1, outside_fragmented_care=0)
+    assert flagged("She is independent in all activities of daily living.", conditions=adl)
+    assert flagged("She receives fragmented care at two hospitals.", conditions=adl)
+    assert not flagged("She has no outside hospital records.", conditions=adl)
+
+
+# ---------------------------------------------------------------- timeline and clinical coherence
+
+
+@pytest.fixture(scope="module")
+def many():
+    out = []
+    for spec in build_cohorts()[::4]:
+        for i in range(15):
+            out.append(simulate_patient(spec, i, SEED))
+    return out
+
+
+def test_malignant_coding_starts_at_the_tissue_diagnosis_and_workup_precedes_it(many):
+    for sim in many:
+        pathology = [v.day for v in sim.visits if v.kind == "pathology"]
+        assert pathology == [sim.diagnosis_day]
+        icd = sim.cohort.question["icd10cm"]
+        assert all((icd in e["icd10cm"]) == (e["day_from_index"] >= sim.diagnosis_day) for e in sim.encounters)
+        workup = [v.day for v in sim.visits if v.kind == "imaging" and v.subtype == "workup"]
+        staging = [v.day for v in sim.visits if v.kind == "imaging" and v.subtype == "staging"]
+        assert all(d < sim.diagnosis_day for d in workup) and len(staging) == 1
+        assert sim.diagnosis_day < staging[0] < sim.consult_day
+    # Primary care orders the workup study (or refers for the biopsy), never the staging study.
+    for spec in build_cohorts():
+        sim = simulate_patient(spec, 0, SEED)
+        order = next(p for p in Composer(sim, SEED).build() if p.subtype == "orders_workup")
+        facts = " ".join(f.text for s in order.narrative_sections for f in s.facts)
+        assert spec.profile.staging[0] not in facts or spec.profile.staging == spec.profile.workup
+        assert (spec.profile.workup[0] if spec.profile.workup else spec.profile.biopsy[0]) in facts
+
+
+def test_weight_loss_follows_the_weight_path(many):
+    for sim in many[:60]:
+        assert sim.static.deficits["weight_loss"] == int(sim.weight_loss_pct(0) > 5)
+        composer = Composer(sim, SEED)
+        for plan in composer.notes or composer.build():
+            for s in plan.sections:
+                if s.key == "functional" and plan.day >= sim.consult_day:
+                    line = next(x for x in s.text.lower().splitlines() if "weight loss" in x).lstrip("- ")
+                    assert (not line.startswith("no ")) == bool(sim.weight_loss_on(plan.day)), plan.day
+
+
+def test_ancillary_events_avoid_acute_days_anchors_and_clinic_days(many):
+    for sim in many:
+        ed = {v.day for v in sim.visits if v.kind == "emergency"}
+        stay = {d for s in sim.stays for d in range(s.admit, s.discharge + 1)}
+        clinic = {v.day for v in sim.visits if v.kind in ("primary_care", "oncology_consult", "oncology_progress")}
+        anchors = {v.day for v in sim.visits if v.kind in ("pathology", "imaging") and v.subtype != "interval"}
+        blocked = ed | stay | clinic | anchors
+        calls = [v.day for v in sim.visits if v.kind == "phone"]
+        assert len(calls) == len(set(calls)) and not set(calls) & blocked
+        for v in sim.visits:
+            if v.kind == "lab_only" or (v.kind == "imaging" and v.subtype == "interval") or (
+                    v.kind == "nursing" and v.subtype == "symptom_visit") or (
+                    v.kind == "social_work" and v.subtype != "psychosocial_assessment"):
+                assert v.day not in blocked, (v.kind, v.day)
+        progress = [v.day for v in sim.visits if v.kind == "oncology_progress"]
+        assert all(v.day < max(progress) for v in sim.visits if v.kind == "lab_only")
+
+
+def test_inpatient_vitals_decay_and_creatinine_drifts(many):
+    import numpy as np
+
+    first, later, slopes = [], [], []
+    for sim in many:
+        for s in sim.stays:
+            if s.complaint == "fever" and s.discharge - s.admit >= 3:
+                first.append(sim.vitals[s.admit]["temperature_c"])
+                later.append(sim.vitals[s.admit + 3]["temperature_c"])
+        stay = {d for s in sim.stays for d in range(s.admit, s.discharge + 1)}
+        cr = [(d, c["creatinine"]) for d, panels in sim.labs.items() if d not in stay
+              for c in panels.values() if "creatinine" in c]
+        if len(cr) >= 5:
+            slopes.append(np.polyfit([d for d, _ in cr], [v for _, v in cr], 1)[0])
+    assert first and np.mean(first) > np.mean(later) + 0.8
+    assert np.median(slopes) > 0
+
+
+def test_neck_exam_follows_palpable_nodes():
+    spec = build_cohorts(["lung_q02"])[0]
+    feature = next(f for f in spec.features if "supraclavicular" in f.present)
+    for i in range(30):
+        sim = simulate_patient(spec, i, SEED)
+        exam = Composer(sim, SEED).exam_text(sim.consult_day, True)
+        neck = next(line for line in exam.splitlines() if line.startswith("Neck:"))
+        assert ("palpable lymphadenopathy" in neck) == bool(sim.features[feature.column])

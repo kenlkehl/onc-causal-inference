@@ -25,6 +25,14 @@ Method and featurizer factories for methods files (``{"kind": "python", "factory
 Every fitted feature (sentence and number concepts, TF-IDF vocabulary, scaling) uses
 the cohort's context rows only. TinyOncBERT encodings are computed one patient at a time
 and cached per corpus so a cohort's features never depend on evaluation order or resuming.
+
+A feature preset with ``min_chunk_retention > 0`` (``multimodal_presence_chunks64_rich_2026-12-11``,
+the prior rounds' explicit features and their Stage-3 recipe) counts each patient's kept and
+total note units under its ``max_sentences`` cap, fails closed (``ValueError``) when a
+cohort's retention is below the floor (``note_numbers.check_chunk_retention``), and keeps the
+cohort's retention summary for :func:`cohort_report`, which the sealed evaluator writes beside
+the cohort's predictions. ``MultimodalTabularPFN`` always featurizes with its checkpoint's
+own training feature configuration.
 """
 
 from __future__ import annotations
@@ -332,6 +340,21 @@ class PatientEncodingCache:
         return merge_precomputed(parts)
 
 
+def cohort_feature_report(pre, cfg) -> dict[str, Any] | None:
+    """A cohort's note-unit retention (``note_numbers.chunk_retention_summary`` of its context and
+    query patients) under ``cfg``, or ``None`` when the configuration keeps no unit counts."""
+
+    if pre.unit_counts is None:
+        return None
+    from oci.longitudinal.note_numbers import chunk_retention_summary
+
+    return {
+        "max_sentences": int(cfg.max_sentences),
+        "min_chunk_retention": float(cfg.min_chunk_retention),
+        "unit_retention": chunk_retention_summary(pre.unit_counts),
+    }
+
+
 def _numpy(tensor) -> np.ndarray:
     return tensor.detach().float().cpu().numpy().astype(np.float32)
 
@@ -352,7 +375,7 @@ def _prediction(predict, X_ctx, X_q, inputs: CohortInputs, method: str, crossfit
         method=method,
         M_ctx=M_ctx,
         M_q=M_q,
-        corpus_id=spec.corpus_key,
+        corpus_id=spec.cluster_key,
         dgp_id=spec.dgp_key,
         crossfit_folds=crossfit_folds,
         seed=spec.seed(),
@@ -404,6 +427,7 @@ class ExplicitMultimodalFeaturizer:
         bert, tokenizer = _load_frozen_backbone(self.backbone_path, self.device)
         self.encodings = PatientEncodingCache(bert, tokenizer, self.device, self.cfg, need_note_stream=False)
         self.backbone_sha256 = backbone_sha256(self.backbone_path)
+        self.reports: dict[str, dict[str, Any]] = {}
 
     def identity(self) -> dict[str, Any]:
         return {
@@ -415,17 +439,25 @@ class ExplicitMultimodalFeaturizer:
         }
 
     def features(self, inputs: CohortInputs) -> tuple[np.ndarray, np.ndarray]:
-        """``(X_ctx, X_q)`` as float32."""
+        """``(X_ctx, X_q)`` as float32 (fails closed below the preset's ``min_chunk_retention``)."""
 
         from oci.longitudinal.multimodal_pfn import assemble_explicit_features_from_precomputed
 
         rows = cohort_rows(inputs)
         pre = self.encodings.cohort(inputs, rows)
         n, total = inputs.n_ctx, len(rows)
+        report = cohort_feature_report(pre, self.cfg)
+        if report is not None:
+            self.reports[inputs.spec.cohort_id] = report
         X_ctx, X_q, _ = assemble_explicit_features_from_precomputed(
             pre, 0, n, n, total, self.cfg, include_struct=not is_notes_only(inputs)
         )
         return _numpy(X_ctx), _numpy(X_q)
+
+    def cohort_report(self, cohort_id: str) -> dict[str, Any] | None:
+        """The featurized cohort's note-unit retention (``None`` without unit counts); returned once."""
+
+        return self.reports.pop(cohort_id, None)
 
     def featurize(self, inputs: CohortInputs):
         X_ctx, X_q = self.features(inputs)
@@ -564,10 +596,13 @@ class MultimodalTabularPFNMethod:
             backbone_override=None if backbone is None else _resolve(backbone),
         )
         self.uses_note_stream = multimodal_pfn_uses_note_stream(self.model)
+        # The checkpoint's own training feature configuration (rich-preset checkpoints get the
+        # rich features, their 2,048-unit cap, and the retention floor).
         self.encodings = PatientEncodingCache(
             self.model.backbone, self.model.tokenizer, self.device, self.model.feature_cfg,
             need_note_stream=self.uses_note_stream,
         )
+        self.reports: dict[str, dict[str, Any]] = {}
         self._identity = {
             "kind": "multimodal_tabular_pfn",
             "format_version": checkpoint_format_version(self.model.tabular_head.cfg),
@@ -595,6 +630,9 @@ class MultimodalTabularPFNMethod:
         rows = cohort_rows(inputs)
         pre = self.encodings.cohort(inputs, rows)
         n, total = inputs.n_ctx, len(rows)
+        report = cohort_feature_report(pre, self.model.feature_cfg)
+        if report is not None:
+            self.reports[inputs.spec.cohort_id] = report
         X_ctx, X_q, _ = assemble_explicit_features_from_precomputed(
             pre, 0, n, n, total, self.model.feature_cfg, include_struct=not notes_only
         )
@@ -603,6 +641,11 @@ class MultimodalTabularPFNMethod:
             uses_note_stream=self.uses_note_stream,
         )
         return X_ctx, X_q, Z_ctx, Z_q
+
+    def cohort_report(self, cohort_id: str) -> dict[str, Any] | None:
+        """The featurized cohort's note-unit retention (``None`` without unit counts); returned once."""
+
+        return self.reports.pop(cohort_id, None)
 
     def _predictor(self, n_explicit: int | None):
         return multimodal_pfn_predictor(self.model, n_explicit)

@@ -27,10 +27,19 @@ Strict lab checks also flag a lab, ECOG, or body-weight value written in a
 narrative that has no narrative fact for it (an imported laboratory table or
 weight is never restated), any value of the other laboratory tests (no plan
 lists them), and vital-sign values outside telephone and portal notes.
-Contradiction checks flag a narrative without a finding's fact that denies a
-present comorbidity, deficit, or SES barrier, that affirms an absent
-comorbidity, that names an insurance tier other than the patient's, or that
-states a different pack-year or drinks-per-week number than the record.
+Contradiction checks flag a narrative that does not state a finding in its own
+sections (an imported section's statement does not exempt it) and that denies a
+present comorbidity, deficit, SES barrier, or disease finding, affirms an absent
+comorbidity, names an insurance tier other than the patient's, or states a
+different pack-year or drinks-per-week number than the record. Chronic items
+(comorbidities, the stable deficits, SES items, insurance, smoking and alcohol)
+apply to every note. Disease findings and falls (documented over the six months
+before the oncology intake) apply only to notes dated on or after the diagnosis
+day, and outside oncology clinic notes a disease
+finding's denial check ignores episodic symptom words (``EPISODIC_TERMS``: an
+emergency note's "denies fevers" does not deny B symptoms). Weight loss
+applies only to notes dated on or after the day the weight path's six-month
+loss passes 5% (``NotePlan.weight_loss_since``).
 History sections (``value_free``) may state no laboratory, ECOG, weight, or
 vital-sign value; notes written before the diagnosis may not mention cancer;
 and a record that does not document smoking or alcohol use may not mention it.
@@ -44,7 +53,7 @@ from typing import Any, Iterable
 
 from heldout_bench.contexts import CONTEXTS
 from heldout_bench.scaffold import ECOG_TERMS, UNDOCUMENTED_PATTERNS, NoteSpec, NotePlan
-from heldout_bench.modalities import PHONE_NOTE_TYPES
+from heldout_bench.modalities import ONCOLOGY_NOTE_TYPES, PHONE_NOTE_TYPES
 from heldout_bench.world import COMORBIDITIES, DEFICITS, INSURANCE_PATTERNS, LABS, SES_BINARY
 
 WINDOW = 60
@@ -68,13 +77,33 @@ DERIVED_PATTERNS = (
     r"creatinine clearance", r"\bcr\s?cl\b", r"\be?gfr\b", r"glomerular", r"cockcroft", r"\bmdrd\b",
     r"\bckd-epi\b", r"frailty (?:index|score)", r"ses (?:score|index|barrier score)", r"\bcalvert\b", r"\bauc\b", r"eligib",
 )
+#: Objects that only an oncologic treatment plan takes ("start the first-line chemotherapy", "will receive
+#: systemic therapy"); supportive care ("plan to start antibiotics", "will receive IV fluids", "a bowel
+#: regimen", "treatment for pneumonia") never matches.
+_DETERMINERS = r"(?:(?:the|a|an|her|his|their|planned|initial|next) )*"
+_CANCER_WORDS = r"(?:cancer|tumou?r|malignancy|lymphoma|leuka?emia|myeloma|sarcoma|carcinoma)"
+#: What a treatment plan names: an oncologic therapy, a bare "treatment"/"therapy" (in these records the
+#: cancer's), or treatment of the cancer; never a named supportive therapy ("antibiotics", "physical therapy",
+#: "treatment for pneumonia").
+_ONC_PLAN = (r"(?:(?:first-line|second-line|systemic|cancer|anticancer|oncologic|cancer-directed) (?:treatment|therapy)"
+             rf"|chemo\w*|immunotherapy|regimen\b|cycles? (?:of\b|\d)|treatment (?:of|for) {_DETERMINERS}{_CANCER_WORDS}"
+             r"|(?:treatment|therapy)\b(?!\s+(?:for|of|with|to)\b))")
 OUTCOME_PATTERNS = (
-    r"\bdied\b", r"\bdeath\b", r"\bmortality\b", r"\bsurvival\b", r"\bresponse\b", r"\bremission\b",
-    r"\bprognos", r"\brelapse",
+    r"\bdied\b", r"\bdeath\b", r"\bmortality\b", r"\bsurvival\b", r"\bremission\b", r"\bprognos", r"\brelapse",
+    # Tumor response only: a "good response to IV fluids" or to antibiotics is supportive care.
+    r"\b(?:complete|partial|objective|overall|tumou?r|radiographic|radiologic|metabolic|pathologic(?:al)?|"
+    r"durable) response\b",
+    r"\bresponse (?:to|after) (?:the )?(?:chemo\w*|immunotherapy|systemic therapy|cancer (?:therapy|treatment))\b",
+    r"\bresponse rate\b", r"\brecist\b",
 )
 PLAN_PATTERNS = (
-    r"will receive(?! (?:a |an )?(?:call|message|reply|letter|copy|reminder|text))", r"plan(?:s|ned)? to (?:start|begin|initiate|treat|give)", r"randomi[sz]",
-    r"treatment arm", r"study arm", r"clinical trial", r"regimen", r"cycle \d", r"\bc\d d\d\b",
+    rf"will receive {_DETERMINERS}{_ONC_PLAN}",
+    rf"plan(?:s|ned)? to (?:start|begin|initiate|give) {_DETERMINERS}{_ONC_PLAN}",
+    rf"plan(?:s|ned)? to treat {_DETERMINERS}{_CANCER_WORDS}\b", r"randomi[sz]",
+    r"treatment arm", r"study arm", r"clinical trial",
+    r"\b(?:chemotherapy|chemo|treatment|cancer|oncologic|systemic|first-line|second-line|study|induction|"
+    r"adjuvant|neoadjuvant) regimen\b",
+    r"cycle \d", r"\bc\d d\d\b",
 )
 FATAL_FORBIDDEN = DERIVED_PATTERNS + OUTCOME_PATTERNS + PLAN_PATTERNS
 #: Other laboratory values a note may not write (no plan ever lists them).
@@ -316,6 +345,16 @@ def contradiction_checks(plan: NotePlan) -> dict[str, dict[str, Any]]:
     counselling ("report any weight loss", "fall precautions"), not statements
     about the patient. The documented insurance tier is contradicted by a note
     that names another tier (``INSURANCE_PATTERNS``).
+
+    Each check carries its ``scope``: ``patient`` (chronic items, checked on
+    every note), ``post_diagnosis`` (disease findings and ``WINDOWED_DEFICITS``,
+    checked only on notes dated on or after the diagnosis day, so no finding
+    first documented then reaches an earlier note or its repair request), or
+    ``since_day`` (weight loss, checked only on notes dated on or after
+    ``NotePlan.weight_loss_since``, the day the weight path's six-month loss
+    passes 5%; a plan without that day uses its earliest note stating the
+    loss). A disease finding's check also lists its ``episodic`` terms, which
+    only oncology clinic notes are checked for (``scoped_check``).
     """
 
     items = {item.name: item for item in (*COMORBIDITIES, *DEFICITS, *SES_BINARY)}
@@ -327,22 +366,60 @@ def contradiction_checks(plan: NotePlan) -> dict[str, dict[str, Any]]:
             if check is not None and fact.kind == "negation" and fact.variable in comorbidities:
                 item = comorbidities[fact.variable]
                 out[fact.variable] = {"type": "affirmed", "terms": list(item.terms),
-                                      "patterns": list(item.present_patterns)}
+                                      "patterns": list(item.present_patterns), "scope": "patient"}
                 continue
             if check is None or fact.kind != "causal":
                 continue
             if fact.variable == "insurance_tier" and check["type"] == "pattern":
-                out[fact.variable] = insurance_contradiction(_insurance_tier(check))
+                out[fact.variable] = {**insurance_contradiction(_insurance_tier(check)), "scope": "patient"}
                 continue
             if fact.variable in MNAR_NUMERIC and check["type"] == "numeric":
-                out[fact.variable] = {**check, "type": "inconsistent"}
+                out[fact.variable] = {**check, "type": "inconsistent", "scope": "patient"}
                 continue
             if check["type"] != "affirmed":
                 continue
             item = items.get(fact.variable)
-            out[fact.variable] = {"type": "negated", "terms": list(check["terms"]),
-                                  "patterns": list(item.absent_patterns) if item else []}
+            entry = {"type": "negated", "terms": list(check["terms"]),
+                     "patterns": list(item.absent_patterns) if item else [], "scope": "patient"}
+            if fact.fact_id.startswith("feature:"):
+                entry["scope"] = "post_diagnosis"
+                entry["episodic"] = [t for t in check["terms"] if t.lower() in EPISODIC_TERMS]
+            elif fact.variable in WINDOWED_DEFICITS:
+                entry["scope"] = "post_diagnosis"
+            elif fact.variable == "weight_loss":
+                if fact.variable in out:  # notes are in day order: keep the earliest note stating it
+                    continue
+                entry.update(scope="since_day", since_day=int(note.day))
+            out[fact.variable] = entry
+    if plan.weight_loss_since is not None:
+        item = items["weight_loss"]
+        out["weight_loss"] = {"type": "negated", "terms": list(item.terms), "patterns": list(item.absent_patterns),
+                              "scope": "since_day", "since_day": int(plan.weight_loss_since)}
     return out
+
+
+#: Symptom words that come and go ("denies fevers" on one day); a disease finding's denial check uses them
+#: only in oncology clinic notes, where the finding itself is assessed.
+EPISODIC_TERMS = frozenset({"fever", "fevers", "chills", "night sweats", "sweats"})
+#: Deficits documented over the six months before the oncology intake, not chronic history (weight loss
+#: follows the weight path instead: ``NotePlan.weight_loss_since``).
+WINDOWED_DEFICITS = ("falls",)
+
+
+def scoped_check(check: dict[str, Any], note: NoteSpec) -> dict[str, Any] | None:
+    """The contradiction check as it applies to ``note`` (None when it does not apply)."""
+
+    if check.get("scope") == "post_diagnosis" and note.encounter.get("pre_diagnosis"):
+        return None
+    if check.get("scope") == "since_day" and note.day < check["since_day"]:
+        return None
+    episodic = set(check.get("episodic") or ())
+    if episodic and note.note_type not in ONCOLOGY_NOTE_TYPES:
+        terms = [t for t in check["terms"] if t not in episodic]
+        if not terms and not check.get("patterns"):
+            return None
+        return {**check, "terms": terms}
+    return check
 
 
 #: Partially documented history items whose number every note must agree with.
@@ -396,9 +473,13 @@ def check_note(note: NoteSpec, sections: dict[str, str], patterns: Iterable[str]
             result.unlisted.append(name)
     if note.note_type not in PHONE_NOTE_TYPES and _vital_values(text):
         result.unlisted.append("vital_signs")
-    carried = {f.variable for f in note.facts}
+    # A finding the narrative states is checked by its fact; one only an imported section states is not.
+    carried = {f.variable for f in note.facts if f.placement == "narrative"}
     for variable, check in (contradictions or {}).items():
-        if variable not in carried and _contradicts(check, text):
+        if variable in carried:
+            continue
+        scoped = scoped_check(check, note)
+        if scoped is not None and _contradicts(scoped, text):
             result.contradicted.append(variable)
     value_terms = (*(t for spec in LABS.values() for t in spec.terms), *ECOG_TERMS, *WEIGHT_TERMS,
                    *(t for terms in OTHER_LAB_TERMS.values() for t in terms))

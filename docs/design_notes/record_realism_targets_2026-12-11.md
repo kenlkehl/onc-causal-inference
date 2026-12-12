@@ -81,6 +81,34 @@ The latent symptom and access state shapes telephone, nursing, and social-work c
 Treatment and outcome mechanisms read it only through documented columns, so primary cells
 stay identified.
 
+### Diagnosis and timeline
+
+- The tissue diagnosis (the pathology report) is the diagnosis day. Malignant ICD-10-CM codes
+  and the cancer in problem lists start on it. An initial workup study may come before it. That
+  study describes an abnormality and names no diagnosis. Staging imaging, the report that
+  documents the imaging features, comes after the tissue diagnosis and before the consultation.
+  A context without a pathology report is diagnosed on its imaging report. Primary care orders
+  the workup study or the biopsy, never a staging-only study.
+- A hospital stay never spans the diagnosis day, a diagnostic report, the consultation, or the
+  final oncology visit.
+- Telephone and portal contacts, social-work follow-ups, interval imaging, and lab-only draws
+  never fall on an emergency visit day or inside a stay.
+- An emergency complaint's effect on vital signs and labs decays over the stay. It does not
+  stop after the admission day.
+
+### Encounter modality
+
+Encounters are emitted by these rules, which both generators follow:
+
+| Setting | Emitted | Day | Not encounters |
+|---|---|---|---|
+| `outpatient` | one row per day with a primary care visit, an oncology consultation or progress visit, or a lab-only (lab-and-nurse) visit; same-day visits share the row | the visit day | imaging and pathology reports, nursing and social-work notes, telephone and portal contacts |
+| `emergency` | one row per emergency visit | the visit day | |
+| `inpatient` | one row per stay | the discharge day | admission and hospital days |
+
+Counts of outpatient visits (for example `pro_completion_rate`) count distinct outpatient
+encounter days.
+
 ## Composition
 
 A note is a list of sections. Each section has one source:
@@ -128,6 +156,12 @@ never mention the cancer, in any section.
   affirmed, and the insurance tier always matches.
 - A patient is kept only when every note passes after repairs. The report gives the kept
   fraction by planned-note count, because longer records have more chances to fail.
+- Drop rule: QC may drop at most 10% of the rendered patients of each corpus (held-out) or cohort
+  (training). Rendering never stops on the rule. A corpus that breaks it fails closed: the
+  held-out `finalize` and `verify` refuse the arm, and the training generator writes no
+  manifest. Each manifest records the drop fractions.
+- Code-built text (imported and copied sections and headers) never names the study treatment
+  or outcome. A hit there is a generator bug, not a QC failure to repair or drop.
 
 ## Documented columns
 
@@ -265,10 +299,10 @@ fall within one window `[d, d + 14]` (or `[d, d + 7]`), not a count over the las
 | `pro_fatigue_slope` | continuous | no | Least-squares slope of fatigue severity over form days, in points per 30 days; 0 with fewer than two forms on different days. |
 | `pro_dropoff_60d` | continuous | no | PRO forms on days -60 to -1 minus half the forms on days -180 to -61 (negative = recent drop-off). |
 | `pro_burst_14d` | count | yes | Largest number of PRO form days within any 15-day window. |
-| `pro_completion_rate` | continuous | no | Distinct PRO form days / (outpatient visits + 4), capped at 2 (needs the encounter modality). |
+| `pro_completion_rate` | continuous | no | Distinct PRO form days / (distinct outpatient-encounter days + 4), capped at 2 (needs the encounter modality). |
 | `has_pro_modality` | binary | no | 1 when the patient completed any PRO-CTCAE form. |
 | `pro_count_180` | count | yes | Distinct PRO form days on days -180 to -1. |
-| `pro_recency_days` | count | yes | Days from the most recent PRO form to index; 180 when the patient completed no form. |
+| `pro_recency_days` | count | yes | Days from the most recent PRO form on days -180 to -1 to index; 180 when there is none. |
 
 `note_count_180` and `note_burst_14d` count every note type, telephone and portal included.
 

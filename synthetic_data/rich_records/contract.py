@@ -17,6 +17,8 @@ SCHEMA_VERSION = "rich_records_v1"
 
 WINDOW_START = -365
 WINDOW_END = -1
+#: QC may drop at most this fraction of a cohort's rendered patients; a corpus breaking it fails closed.
+MAX_DROP_FRACTION = 0.10
 DAYS_PER_YEAR = 365.25
 MODALITIES = ("notes", "labs", "encounters", "vitals", "pros")
 ROW_COLUMNS = ("patient_id", "clinical_text", "notes", "labs", "encounters", "vitals", "pros")

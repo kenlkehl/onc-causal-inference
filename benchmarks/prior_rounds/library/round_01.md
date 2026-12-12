@@ -170,9 +170,18 @@ The intermediate setting leaves three targets short of their bands. The
 guardrails held: intentional null mass (25.4% → 25.8%), the simple regime's
 one-input share (49.4% → 49.2%), rows with propensity outside [0.05, 0.95]
 (6.6% → 6.8%), studies with a functional treatment input (69% → 70%) or
-effect input (54% → 55%), and Stream B binding (100%). The profiles and the
+effect input (40.6% → 40.8%), and Stream B binding (100%). The profiles and the
 comparison are private artifacts under
 `artifacts/prior_rounds/library_candidates/round_01/`.
+
+An effect input counts as functional when changing it moves the effect
+equation's score and, through that score alone, the risk difference. Counting
+any change in the risk difference instead, which a baseline-risk input also
+produces through the link's curvature, gives 54% → 55%. Studies with two or
+more functional effect inputs, the counterpart of the "effect equation reads
+two or more inputs" target, go from 1.8% to 6.2% (500 exploration draws). The
+exploration comparison under this definition (2026-12-12) has the same
+guardrail outcomes, summed distances, and ranking as above.
 
 ## Padding
 

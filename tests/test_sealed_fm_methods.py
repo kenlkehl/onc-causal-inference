@@ -191,3 +191,275 @@ def test_multimodal_pfn_predictor_splits_explicit_and_learned_columns():
     assert np.allclose(out["mu1"] - out["mu0"], Xq[:, -1], atol=1e-6) and np.allclose(out["mu0_sd"], 1)
     method._predictor(None)(Xc, np.r_[np.zeros(15), np.ones(15)], np.zeros(30), Xq)
     assert method.model.log[-1] == ("head", 7)
+
+
+# ---------------------------------------------------------------------------
+# Long records: the rounds' explicit features keep every 64-token chunk and fail closed
+
+
+def _long_record_rows(chunks_per_patient: list[int], seed: int = 11) -> list[dict]:
+    """heldout_bench-shaped records (``[Day N] Title`` notes over about 30 notes) whose notes
+    hold ``chunks_per_patient`` distinct 64-token chunks in total (one 50-word clause each)."""
+    from oci.longitudinal.note_types import HELDOUT_NOTE_TITLES
+
+    rng = np.random.default_rng(seed)
+    titles = sorted(HELDOUT_NOTE_TITLES)
+    rows = []
+    for i, total in enumerate(chunks_per_patient):
+        n_notes = 30
+        days = np.sort(rng.choice(np.arange(-365, 0), size=n_notes, replace=False))
+        per_note = np.full(n_notes, total // n_notes)
+        per_note[: total % n_notes] += 1
+        notes = []
+        for k, (day, n_clauses) in enumerate(zip(days, per_note)):
+            clauses = [" ".join(rng.choice(WORDS, size=50)) + "." for _ in range(int(n_clauses))]
+            notes.append({"day_from_index": int(day), "delta_years": None if k == 0 else 0.01,
+                          "text": f"[Day {int(day)}] {titles[k % len(titles)]}\n" + "\n".join(clauses)})
+        rows.append({"patient_id": f"long{seed}_{i:02d}", "notes": notes, "labs": [], "encounters": [],
+                     "vitals": [], "pros": []})
+    return rows
+
+
+@pytest.fixture(scope="module")
+def encoder_dir(encoder, tmp_path_factory):
+    bert, tok = encoder
+    path = tmp_path_factory.mktemp("bert_dir")
+    bert.save_pretrained(path)
+    tok.save_pretrained(path)
+    return path
+
+
+def _small_dims(cfg):
+    return replace(cfg, sent_km_k=8, num_km_k=4, lex_tfidf_dim=12)
+
+
+def _round_featurizer(encoder_dir, **overrides):
+    from oci.rounds.methods import ROUND_FEATURE_PRESET
+
+    featurizer = fm.ExplicitMultimodalFeaturizer(backbone=str(encoder_dir), feature_preset=ROUND_FEATURE_PRESET,
+                                                 device="cpu", deterministic=False)
+    featurizer.cfg = replace(_small_dims(featurizer.cfg), **overrides)
+    featurizer.encodings.cfg = featurizer.cfg
+    return featurizer
+
+
+def test_round_features_keep_long_heldout_records_and_report_retention(encoder_dir):
+    """Records whose 90th-percentile patient holds about 1,000 64-token chunks keep every chunk
+    under the rounds' explicit features, on longitudinal and notes_only exports."""
+    from oci.longitudinal.multimodal_pfn import EXPLICIT_FEATURE_PRESETS
+    from oci.longitudinal.note_numbers import RETENTION_PATIENT_SHARE
+    from oci.rounds.methods import ROUND_FEATURE_PRESET
+
+    cfg = EXPLICIT_FEATURE_PRESETS[ROUND_FEATURE_PRESET]
+    assert (cfg.note_chunk_tokens, cfg.max_sentences, cfg.min_chunk_retention) == (64, 2048, 0.95)
+    assert cfg.note_type_vocab == "contract_2026-12-11"
+    lengths = [150, 200, 250, 300, 350, 400, 450, 500, 1000, 1050]
+    rows = _long_record_rows(lengths)
+    featurizer = _round_featurizer(encoder_dir)
+    for generator in ("longitudinal", "notes_only"):
+        inputs = _inputs(rows, 7, generator=generator)
+        X_ctx, X_q = featurizer.features(inputs)
+        assert X_ctx.shape[0] == 7 and X_q.shape[0] == 3 and X_ctx.shape[1] == X_q.shape[1]
+        report = featurizer.cohort_report(inputs.spec.cohort_id)
+        assert featurizer.cohort_report(inputs.spec.cohort_id) is None  # returned once
+        retention = report["unit_retention"]
+        assert report["max_sentences"] == 2048 and report["min_chunk_retention"] == 0.95
+        assert retention["patients"] == len(lengths) and retention["patients_truncated"] == 0
+        assert retention["p10"] == 1.0 and retention["min"] == 1.0
+        assert retention["units_p90"] >= 0.9 * np.quantile(lengths, RETENTION_PATIENT_SHARE)
+
+
+def test_round_features_fail_closed_when_the_cap_drops_chunks(encoder_dir):
+    rows = _long_record_rows([150, 200, 250, 300, 350, 400, 450, 500, 1000, 1050], seed=12)
+    from oci.longitudinal.note_numbers import ChunkRetentionError
+
+    capped = _round_featurizer(encoder_dir, max_sentences=900)  # the two longest keep < 95%
+    for generator in ("longitudinal", "notes_only"):
+        inputs = _inputs(rows, 7, generator=generator)
+        with pytest.raises(ChunkRetentionError, match="min_chunk_retention=0.95") as failure:
+            capped.features(inputs)
+        assert failure.value.counts_message() == (
+            "note-unit retention check failed: 2 of 10 patients below 95% retention; cap 900")
+        retention = capped.cohort_report(inputs.spec.cohort_id)["unit_retention"]
+        assert retention["patients_truncated"] == 2 and retention["p10"] < 0.95
+
+
+def test_multimodal_adapter_featurizes_with_the_checkpoints_feature_config(encoder, encoder_dir, tmp_path,
+                                                                             monkeypatch):
+    from types import SimpleNamespace
+
+    from oci.longitudinal import multimodal_pfn as mm
+    from oci.tabular_pfn.model import TabularModelConfig
+
+    bert, tok = encoder
+    trained_cfg = _small_dims(mm.EXPLICIT_FEATURE_PRESETS["multimodal_presence_chunks64_rich_2026-12-11"])
+    model = SimpleNamespace(backbone=bert, tokenizer=tok, feature_cfg=trained_cfg, temporal_encoder=None,
+                            tabular_head=SimpleNamespace(cfg=TabularModelConfig()), backbone_path=str(encoder_dir))
+    saved = {"step": 3, "explicit_feature_cfg": mm.config_record(trained_cfg)}
+    monkeypatch.setattr(mm, "load_multimodal_pfn_run", lambda run, device, **kw: (model, saved))
+    (tmp_path / "checkpoint.pt").write_bytes(b"stub")
+    method = fm.multimodal_tabular_pfn(name="mm", run_dir=str(tmp_path), device="cpu", deterministic=False)
+    assert method.encodings.cfg is trained_cfg
+    assert method.identity()["feature_config"]["min_chunk_retention"] == 0.95
+
+    rows = _long_record_rows([120, 150, 180, 210, 240, 270, 300, 330, 360, 390], seed=13)
+    inputs = _inputs(rows, 7, generator="longitudinal")
+    X_ctx, X_q, Z_ctx, Z_q = method.features(inputs)
+    assert Z_ctx is None and X_ctx.shape[0] == 7
+    assert method.cohort_report(inputs.spec.cohort_id)["unit_retention"]["p10"] == 1.0
+    model.feature_cfg = replace(trained_cfg, max_sentences=200)
+    method.encodings = fm.PatientEncodingCache(bert, tok, "cpu", model.feature_cfg, need_note_stream=False)
+    with pytest.raises(ValueError, match="retention"):
+        method.features(inputs)
+
+
+class _StubReader:
+    def __init__(self, specs):
+        self.specs = specs
+
+    def cohorts(self):
+        return list(self.specs)
+
+    def inputs(self, spec):
+        return spec
+
+
+class _ReportingMethod:
+    """A method whose featurizer keeps per-cohort retention reports (as the explicit features do)."""
+
+    def __init__(self, name, retention):
+        self.name = name
+        self.featurizer = SimpleFeaturizer(retention)
+
+    def identity(self):
+        return {"kind": "stub", "name": self.name}
+
+    def predict(self, spec):
+        from oci.evaluation.cate_metrics import CohortPrediction
+
+        return [CohortPrediction(cohort_id=spec.cohort_id, method=self.name, cate=np.zeros(len(spec.query_ids)))]
+
+
+class SimpleFeaturizer:
+    def __init__(self, retention):
+        self.retention = retention
+
+    def cohort_report(self, cohort_id):
+        p10 = self.retention[cohort_id]
+        return {"max_sentences": 2048, "min_chunk_retention": 0.95,
+                "unit_retention": {"patients": 10, "kept_units": 900, "total_units": 1000, "p10": p10,
+                                   "median": 1.0, "min": p10 - 0.01, "mean": 0.99,
+                                   "patients_truncated": int(p10 < 1.0), "units_p50": 300.0, "units_p90": 1000.0}}
+
+
+@pytest.mark.parametrize("sealed_tier", [False, True])
+def test_sealed_predict_writes_per_cohort_and_aggregate_feature_reports(tmp_path, sealed_tier):
+    import io
+    import json
+
+    from oci.evaluation import sealed
+
+    specs = [CohortSpec(arm="validation", generator="notes_only", corpus=f"c{i}", dgp="d00", n_ctx=2,
+                        context_ids=("a", "b"), query_ids=("q",)) for i in range(3)]
+    retention = {specs[0].cohort_id: 1.0, specs[1].cohort_id: 0.97, specs[2].cohort_id: 0.99}
+    method = _ReportingMethod("stub_method", retention)
+    stream = io.StringIO()
+    log = sealed.SealedLog(sealed=sealed_tier, stream=stream)
+    store = tmp_path / "store"
+    records = sealed.predict_methods(_StubReader(specs), [method], store, log)
+    assert records["stub_method"]["predictions"] == 3
+    method_dir = store / "stub_method"
+    for spec in specs:
+        report = json.loads(sealed._cohort_report_file(method_dir, spec).read_text())
+        assert report["unit_retention"]["p10"] == retention[spec.cohort_id]
+    aggregate = json.loads((method_dir / "feature_report.json").read_text())
+    ur = aggregate["unit_retention"]
+    assert aggregate["schema_version"] == sealed.FEATURE_REPORT_SCHEMA and aggregate["cohorts"] == 3
+    assert (ur["cohorts_truncated"], ur["patients_truncated"]) == (2, 2)
+    assert ur["p10_min"] == 0.97 and ur["p10_median"] == 0.99 and ur["p10_max"] == 1.0
+    assert ur["patient_min"] == pytest.approx(0.96) and aggregate["min_chunk_retention"] == [0.95]
+    line = next(x for x in stream.getvalue().splitlines() if x.startswith("note-unit retention"))
+    assert "patients_truncated=2" in line
+    if sealed_tier:
+        sealed.assert_float_free(line)
+    else:
+        assert "p10_min=0.9700" in line
+    # The reports sit outside the frozen digest: the frozen run still verifies.
+    sealed.FrozenRun.load(store, ["stub_method"], specs)
+
+
+def test_methods_without_reports_write_none(tmp_path):
+    from oci.evaluation import sealed
+
+    specs = [CohortSpec(arm="validation", generator="notes_only", corpus="c0", dgp="d00", n_ctx=2,
+                        context_ids=("a", "b"), query_ids=("q",))]
+    method = _ReportingMethod("plain", {})
+    method.featurizer = object()  # no cohort_report
+    sealed.predict_methods(_StubReader(specs), [method], tmp_path, sealed.SealedLog(sealed=True, stream=io_sink()))
+    assert not (tmp_path / "plain" / "feature_report.json").exists()
+    assert not sealed._cohort_report_file(tmp_path / "plain", specs[0]).exists()
+
+
+def io_sink():
+    import io
+
+    return io.StringIO()
+
+
+def test_retention_failure_counts_survive_pickling_and_are_float_free():
+    import pickle
+
+    from oci.evaluation.sealed import assert_float_free
+    from oci.longitudinal.note_numbers import ChunkRetentionError, check_chunk_retention
+
+    counts = torch.tensor([[900, 1000], [900, 1050], [10, 10]])
+    assert check_chunk_retention(counts, 0.0, cap=900)["patients"] == 3
+    with pytest.raises(ChunkRetentionError, match="at the 10th percentile of patients") as failure:
+        check_chunk_retention(counts, 0.95, cap=900)
+    copy = pickle.loads(pickle.dumps(failure.value))  # as a worker process returns it
+    assert str(copy) == str(failure.value)
+    expected = "note-unit retention check failed: 2 of 3 patients below 95% retention; cap 900"
+    assert copy.counts_message() == failure.value.counts_message() == expected
+    assert_float_free(expected)
+
+
+class _RetentionFailingMethod(_ReportingMethod):
+    def __init__(self, name, error=None):
+        super().__init__(name, {})
+        self.error = error
+
+    def predict(self, spec):
+        from oci.longitudinal.note_numbers import check_chunk_retention
+
+        if self.error is not None:
+            raise self.error
+        check_chunk_retention(torch.tensor([[900, 1000], [900, 1050], [10, 10]]), 0.95, cap=900)
+
+
+@pytest.mark.parametrize("sealed_tier", [False, True])
+def test_sealed_tiers_report_retention_failures_as_counts_only(tmp_path, sealed_tier):
+    import traceback
+
+    from oci.evaluation import sealed
+    from oci.longitudinal.note_numbers import ChunkRetentionError
+
+    specs = [CohortSpec(arm="validation", generator="longitudinal", corpus="c0", dgp="d00", n_ctx=2,
+                        context_ids=("a", "b"), query_ids=("q",))]
+    log = sealed.SealedLog(sealed=sealed_tier, stream=io_sink())
+    method = _RetentionFailingMethod("stub_method")
+    if not sealed_tier:
+        with pytest.raises(ChunkRetentionError, match="at the 10th percentile of patients"):
+            sealed.predict_methods(_StubReader(specs), [method], tmp_path / "open", log)
+    else:
+        with pytest.raises(sealed.SealedRunError) as failure:
+            sealed.predict_methods(_StubReader(specs), [method], tmp_path / "sealed", log)
+        assert str(failure.value) == (
+            "stub_method: note-unit retention check failed: 2 of 3 patients below 95% retention; cap 900")
+        assert failure.value.__cause__ is None and failure.value.__suppress_context__
+        shown = "".join(traceback.format_exception(failure.value))
+        assert "percentile" not in shown and "median" not in shown
+        sealed.assert_float_free(str(failure.value))
+    # Other errors keep their own message on either tier.
+    other = _RetentionFailingMethod("other_method", error=RuntimeError("unrelated failure"))
+    with pytest.raises(RuntimeError, match="unrelated failure"):
+        sealed.predict_methods(_StubReader(specs), [other], tmp_path / "other", log)

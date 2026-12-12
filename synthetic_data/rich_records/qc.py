@@ -6,15 +6,17 @@ import re
 from dataclasses import dataclass, field
 
 from . import vocab
-from .compose import COPIED, IMPORTED, LAB_LABELS, NARRATIVE, NotePlan
-from .contract import LAB_UNITS
+from .compose import COPIED, IMPORTED, LAB_LABELS, NARRATIVE, NotePlan, terms_regex
+from .contract import LAB_UNITS, WINDOW_END, WINDOW_START
 
 CHECKS = (
     "structure", "facts_present", "unlisted_values", "vital_values", "value_free_sections",
     "pre_diagnosis_cancer", "cancer_treatment", "outcome_terms", "oncologic_refill", "calendar_dates",
     "derived_scores", "contradiction_findings", "contradiction_conditions", "contradiction_insurance",
-    "phone_reason", "portal_voice", "copied_verbatim", "imported_exact",
+    "phone_reason", "portal_voice", "copied_verbatim", "imported_exact", "code_study_terms",
 )
+#: Checks of the code-built text alone (sections, titles, header): a failure is a programming error.
+CODE_CHECKS = ("copied_verbatim", "imported_exact", "code_study_terms")
 MARKER = re.compile(r"^[ \t]*<<<\s*([a-z_]+)\s*>>>[ \t]*$", re.MULTILINE)
 END_KEY = "end"
 _REASONING = re.compile(r"<(think|reasoning)>.*?</\1>", re.DOTALL | re.IGNORECASE)
@@ -36,7 +38,9 @@ _LAB_PATS = _alias_regex(vocab.LAB_ALIASES, vocab.LAB_CASE_SENSITIVE_ALIASES)
 _VITAL_PATS = _alias_regex(vocab.VITAL_ALIASES, vocab.VITAL_CASE_SENSITIVE_ALIASES)
 _ECOG_PATS = _alias_regex({"ecog": vocab.ECOG_ALIASES}, {"ecog": ("PS",)})
 _WEIGHT_PATS = _alias_regex({"weight": vocab.WEIGHT_ALIASES}, {})
-_NUMBER = re.compile(r"(?<![A-Za-z0-9.,/])(\d+(?:\.\d+)?)(?:\s*/\s*(\d{2,3})(?![\d/]))?(?![\d])")
+#: A number, with thousands separators read as one value ("1,250" is 1250), or a blood-pressure pair.
+_NUMBER = re.compile(r"(?<![A-Za-z0-9.,/])(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+                     r"(?:\s*/\s*(\d{2,3})(?![\d/]))?(?![\d])")
 _DOSE_UNIT = re.compile(r"^\s*(?:mg|mcg|meq|units?|tablets?|capsules?|ml|puffs?|drops?)\b(?!\s*/)", re.IGNORECASE)
 _LAB_UNIT = re.compile(r"^\s*(?:" + "|".join(vocab.LAB_UNIT_PATTERNS) + r")", re.IGNORECASE)
 _VITAL_UNIT = re.compile(r"^\s*(?:" + "|".join(vocab.VITAL_UNIT_PATTERNS) + r")", re.IGNORECASE)
@@ -102,7 +106,7 @@ def value_mentions(text: str, masked: list[tuple[int, int]] = ()) -> list[Mentio
         if len(before_words) > 6:
             before = " ".join(before_words[-6:]) + " "
         after = text[m.end():m.end() + 24]
-        value = float(m.group(1))
+        value = float(m.group(1).replace(",", ""))
         if m.group(2) is not None and 60 <= value <= 260 and 30 <= float(m.group(2)) <= 160:
             out.append(Mention("vital", "blood_pressure", value, start, m.end()))
             continue
@@ -154,12 +158,7 @@ def _norm_sentence(text: str) -> str:
     return _norm(text).rstrip(".")
 
 
-def _terms_regex(terms, case_sensitive=False) -> re.Pattern | None:
-    terms = sorted({t for t in terms if t}, key=len, reverse=True)
-    if not terms:
-        return None
-    body = "|".join(re.escape(t) for t in terms)
-    return re.compile(r"(?<![A-Za-z0-9])(?:" + body + r")(?![A-Za-z0-9])", 0 if case_sensitive else re.IGNORECASE)
+_terms_regex = terms_regex
 
 
 @dataclass
@@ -177,6 +176,9 @@ class PatientTruth:
     labs: dict  # day -> {panel: {component: value}}
     vitals: dict
     height_cm: int
+    #: Days on which the patient has lost more than 5% of body weight over six months (the
+    #: ``weight_loss`` condition holds per note day, as the imported weights show it).
+    weight_loss_days: frozenset = frozenset()
 
     def __post_init__(self):
         self._cancer = _terms_regex([*vocab.CANCER_GENERIC_TERMS, *vocab.BIOMARKER_TERMS, *self.cancer_terms])
@@ -184,6 +186,7 @@ class PatientTruth:
         self._stage = re.compile("|".join(vocab.STAGE_PATTERNS), re.IGNORECASE)
         self._treat = _terms_regex([*vocab.ONCOLOGIC_DRUGS, *vocab.CANCER_TREATMENT_TERMS, *self.treatment_terms])
         self._outcome = _terms_regex(self.outcome_terms)
+        self._study = _terms_regex([*self.treatment_terms, *self.outcome_terms])
         self._drugs = _terms_regex(vocab.ONCOLOGIC_DRUGS)
         self._derived = _terms_regex(vocab.DERIVED_SCORE_TERMS)
         self._abbrev = _terms_regex(vocab.CLINICAL_ABBREVIATIONS)
@@ -347,8 +350,8 @@ def check_note(plan: NotePlan, raw: str | None, truth: PatientTruth) -> QCResult
                 result.fail("pre_diagnosis_cancer", f"the note predates the diagnosis but mentions {hit.group(0)!r}")
     if truth._treat is not None and (hit := truth._treat.search(narrative_text)):
         result.fail("cancer_treatment", f"the narrative names a cancer treatment or study arm: {hit.group(0)!r}")
-    if truth._outcome is not None and (hit := truth._outcome.search(full_text)):
-        result.fail("outcome_terms", f"the note names the study outcome: {hit.group(0)!r}")
+    if truth._outcome is not None and (hit := truth._outcome.search(narrative_text)):
+        result.fail("outcome_terms", f"the narrative names the study outcome: {hit.group(0)!r}")
     if plan.subtype == "refill" and truth._drugs is not None and (hit := truth._drugs.search(narrative_text)):
         result.fail("oncologic_refill", f"the refill request names an oncologic drug: {hit.group(0)!r}")
     if hit := _DATE.search(narrative_text):
@@ -373,7 +376,8 @@ def check_note(plan: NotePlan, raw: str | None, truth: PatientTruth) -> QCResult
         cleaned = norm_full.replace(_norm_sentence(keep), " ")
         if _norm_sentence(opposite) in cleaned:
             result.fail("contradiction_findings", f"the note states {opposite!r}, contradicting the record")
-    for concept, state in truth.conditions.items():
+    conditions = {**truth.conditions, "weight_loss": int(plan.day in truth.weight_loss_days)}
+    for concept, state in conditions.items():
         aff, den = truth._conditions[concept]
         for sentence in re.split(r"(?<=[.!?;\n])\s+", narrative_text):
             if state:
@@ -397,20 +401,37 @@ def check_note(plan: NotePlan, raw: str | None, truth: PatientTruth) -> QCResult
             result.fail("contradiction_insurance", f"the narrative mentions {hit.group(0)!r}, but the patient's "
                                                    "insurance is documented differently")
 
-    # Code-built sections: copies verbatim and value-free; imported values equal the structured modalities.
-    for s in plan.sections:
-        if s.source == COPIED and not s.text:
-            result.fail("copied_verbatim", f"copied section {s.key} is empty")
-        if s.source in (COPIED, IMPORTED) and s.value_free:
-            if any(m.kind in ("lab", "vital", "ecog", "weight") for m in value_mentions(s.text)):
-                result.fail("copied_verbatim", f"section {s.key} must be value-free")
-        if s.source == IMPORTED and s.kind in ("labs", "vitals"):
-            for message in verify_imported(plan, s, truth):
-                result.fail("imported_exact", message)
+    for check, message in code_problems(plan, truth):
+        result.fail(check, message)
     # Deduplicate problem messages while keeping their order.
     seen = set()
     result.problems = [p for p in result.problems if not (p in seen or seen.add(p))]
     return result
+
+
+def code_problems(plan: NotePlan, truth: PatientTruth) -> list[tuple[str, str]]:
+    """The ``CODE_CHECKS`` on a note's code-built text, which needs no writer output.
+
+    Copies are verbatim and value-free; imported values equal the structured modalities; no title, header
+    line, or imported or copied section names a study treatment or outcome term.
+    """
+    problems = []
+    for s in plan.sections:
+        if s.source == COPIED and not s.text:
+            problems.append(("copied_verbatim", f"copied section {s.key} is empty"))
+        if s.source in (COPIED, IMPORTED) and s.value_free:
+            if any(m.kind in ("lab", "vital", "ecog", "weight") for m in value_mentions(s.text)):
+                problems.append(("copied_verbatim", f"section {s.key} must be value-free"))
+        if s.source == IMPORTED and s.kind in ("labs", "vitals"):
+            problems += [("imported_exact", message) for message in verify_imported(plan, s, truth)]
+    if truth._study is not None:
+        code_text = [("title", plan.title), *(("header", h) for h in plan.header)]
+        code_text += [(f"section {s.key} title", s.title) for s in plan.sections]
+        code_text += [(f"section {s.key}", s.text) for s in plan.sections if s.source != NARRATIVE]
+        for where, text in code_text:
+            if hit := truth._study.search(text):
+                problems.append(("code_study_terms", f"code-built {where} names a study term: {hit.group(0)!r}"))
+    return problems
 
 
 _LAB_ROW = re.compile(r"^\s+(?P<name>[A-Za-z0-9 ]+?) (?P<value>\d+(?:\.\d+)?) (?P<unit>\S+) \(ref ", re.MULTILINE)
@@ -459,9 +480,10 @@ def truth_for(sim, cohort) -> PatientTruth:
     """The patient-level truth QC compares every note against."""
     st = sim.static
     conditions = dict(st.comorbidities)
-    conditions.update({k: st.deficits[k] for k in ("falls", "incontinence", "slow_gait", "cognitive",
+    conditions.update({k: st.deficits[k] for k in ("falls", "adl_help", "incontinence", "slow_gait", "cognitive",
                                                    "limited_support")})
-    conditions.update({k: st.barriers[k] for k in ("transport_barrier", "financial_distress")})
+    conditions.update({k: st.barriers[k] for k in ("transport_barrier", "financial_distress",
+                                                   "outside_fragmented_care")})
     cancer = cohort.question["cancer"]
     cancer_terms = [cancer, *cancer.split()[-1:], cohort.profile.diagnosis_line]
     cancer_terms += [f.name.replace("_", " ") for f in cohort.features if f.category == "pathology"]
@@ -477,7 +499,9 @@ def truth_for(sim, cohort) -> PatientTruth:
         labs=sim.labs,
         vitals=sim.vitals,
         height_cm=st.height_cm,
+        weight_loss_days=frozenset(int(d) for d in range(WINDOW_START, WINDOW_END + 1) if sim.weight_loss_on(int(d))),
     )
 
 
-__all__ = ["CHECKS", "NARRATIVE", "check_note", "parse_sections", "truth_for", "value_mentions", "PatientTruth"]
+__all__ = ["CHECKS", "CODE_CHECKS", "NARRATIVE", "check_note", "code_problems", "parse_sections", "truth_for",
+           "value_mentions", "PatientTruth"]

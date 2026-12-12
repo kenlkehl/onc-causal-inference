@@ -5,11 +5,17 @@ vital-sign blocks, problem and medication lists, allergies, review-of-systems an
 templates, boilerplate). Copied sections repeat a value-free section of the latest earlier note
 of the same family verbatim. Narrative sections are left for the writer with a word target and
 the facts they must state. Section sizes follow per-type whole-note lengths and LLM shares.
+
+Code-built text (imported and copied sections and header lines) never names the cohort's study
+treatment or outcome terms: ``scrub_terms`` removes a matching list item, else its sentence, and
+drops a row or boilerplate variant left empty. QC's ``code_study_terms`` check confirms it, and a
+hit there is a programming error that stops generation.
 """
 
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -61,6 +67,9 @@ SYMPTOM_TERMS = {
     "appetite": ("appetite", "eating", "eat ", "hungry", "food"),
     "fever": ("fever", "temperature", "chills", "febrile"),
 }
+#: Disease features that describe cervical or supraclavicular lymph nodes.
+NECK_NODES = re.compile(r"\b(?:supraclavicular|cervical|neck)\b[^.]*\b(?:lymph|nod)|"
+                        r"\b(?:lymph|nod)[^.]*\b(?:supraclavicular|cervical|neck)\b", re.IGNORECASE)
 SEVERITY = ((0.8, ""), (1.8, "mild"), (2.8, "moderate"), (99, "severe"))
 COMPLAINT_TEXT = {
     "fever": "fever and chills", "pain": "worsening pain", "dyspnea": "shortness of breath",
@@ -76,6 +85,75 @@ REASON_LABEL = {
 
 def words(text: str) -> int:
     return len(text.split())
+
+
+def terms_regex(terms, case_sensitive=False) -> re.Pattern | None:
+    """One regex matching any of ``terms`` as whole words (longest first)."""
+    terms = sorted({t for t in terms if t}, key=len, reverse=True)
+    if not terms:
+        return None
+    body = "|".join(re.escape(t) for t in terms)
+    return re.compile(r"(?<![A-Za-z0-9])(?:" + body + r")(?![A-Za-z0-9])", 0 if case_sensitive else re.IGNORECASE)
+
+
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
+_LIST_SEP = re.compile(r"(,\s+(?:(?:or|and)\s+)?|\s+(?:or|and)\s+)")
+_ROW_LABEL = re.compile(r"^(\s*(?:[-*]\s+|\d+\.\s+)?[A-Z][A-Za-z0-9 ,/()-]{0,40}:\s+)(.*)$")
+
+
+def _drop_list_items(sentence: str, regex: re.Pattern) -> str:
+    """``sentence`` without the list items that match ``regex``; empty when the sentence cannot keep them out.
+
+    Items are separated by commas and ``or``/``and``. The first item carries the lead-in ("Denies chest
+    pain or palpitations."): when its tail matches, the next item takes its place after the lead-in
+    ("Denies palpitations."); otherwise a match there drops the sentence.
+    """
+    end = len(sentence.rstrip(".!?;"))
+    body, stop = sentence[:end], sentence[end:]
+    parts = _LIST_SEP.split(body)
+    items, seps = parts[0::2], parts[1::2]
+    hit = regex.search(items[0])
+    if hit and len(items) > 1 and hit.start() > 0 and not items[0][hit.end():].strip():
+        items, seps = [items[0][:hit.start()] + items[1], *items[2:]], seps[1:]
+        hit = regex.search(items[0])
+    if hit:
+        return ""
+    keep_items, keep_seps = [items[0]], []
+    for i in range(1, len(items)):
+        if regex.search(items[i]):
+            if i == len(items) - 1 and keep_seps:
+                keep_seps[-1] = seps[i - 1]  # the removed last item's conjunction moves to the new last item
+            continue
+        keep_items.append(items[i])
+        keep_seps.append(seps[i - 1])
+    if len(keep_items) == 2:
+        keep_seps = [re.sub(r"^,\s+(?=(?:or|and)\s)", " ", keep_seps[0])]
+    out = keep_items[0] + "".join(sep + item for sep, item in zip(keep_seps, keep_items[1:])) + stop
+    return "" if regex.search(out) else out
+
+
+def scrub_terms(text: str, regex: re.Pattern | None) -> str:
+    """Code-built ``text`` with every mention of a ``regex`` term removed.
+
+    Per line and sentence: matching list items are removed, else the sentence; a labelled row
+    ("Cardiovascular: ...") or line left empty is dropped. Text without a match is returned unchanged.
+    """
+    if regex is None or not regex.search(text):
+        return text
+    lines = []
+    for line in text.split("\n"):
+        if not regex.search(line):
+            lines.append(line)
+            continue
+        label = _ROW_LABEL.match(line)
+        prefix, rest = (label.group(1), label.group(2)) if label and not regex.search(label.group(1)) else ("", line)
+        if label and regex.search(label.group(1)):
+            continue
+        sentences = [x if not regex.search(x) else _drop_list_items(x, regex) for x in _SENTENCE_END.split(rest)]
+        kept = " ".join(x for x in sentences if x)
+        if kept.strip():
+            lines.append(prefix + kept)
+    return "\n".join(lines)
 
 
 def fmt_lab(component: str, value: float) -> str:
@@ -184,8 +262,10 @@ class Composer:
         self.last: dict = {}
         self.notes: list[NotePlan] = []
         self.pain_site = PAIN_SITE.get(self.profile.organ, "pain")
-        self.forbidden = tuple(t.lower() for t in sim.cohort.treatment_terms + sim.cohort.outcome_terms)
+        self.forbidden = terms_regex(sim.cohort.treatment_terms + sim.cohort.outcome_terms)
         self.features = [(f, sim.features[f.column]) for f in sim.cohort.features]
+        #: A present disease feature with palpable neck nodes (the examination's neck row follows it).
+        self.neck_nodes = any(state and NECK_NODES.search(f.present) for f, state in self.features)
 
     # ------------------------------------------------------------------ helpers
 
@@ -214,11 +294,15 @@ class Composer:
         return self.cohort.question["cancer"]
 
     def _safe(self, text: str) -> bool:
-        low = text.lower()
-        return not any(t in low for t in self.forbidden)
+        return self.forbidden is None or not self.forbidden.search(text)
+
+    def clean(self, text: str) -> str:
+        """Code-built text without the cohort's treatment and outcome terms (``scrub_terms``)."""
+        return scrub_terms(text, self.forbidden)
 
     def _history(self, family: str, key: str, title: str, text: str, kind: str = "history") -> Section:
         """An imported section, or a verbatim copy when the family's latest copy has the same text."""
+        text = self.clean(text)
         prev = self.last.get((family, key))
         if prev is not None and prev[1] == text:
             return Section(key, title, COPIED, text=text, copied_from=prev[0], value_free=True, kind=kind)
@@ -228,8 +312,10 @@ class Composer:
         return Section(key, title, NARRATIVE, facts=list(facts or []), value_free=value_free, guidance=guidance,
                        voice=voice, weight=weight)
 
-    def _imp(self, key, title, text, kind="boilerplate") -> Section:
-        return Section(key, title, IMPORTED, text=text, kind=kind)
+    def _imp(self, key, title, text, kind="boilerplate") -> Section | None:
+        """An imported section; None (an unavailable variant) when cleaning leaves nothing."""
+        text = self.clean(text)
+        return Section(key, title, IMPORTED, text=text, kind=kind) if text.strip() else None
 
     # ------------------------------------------------------------------ imported content
 
@@ -307,7 +393,8 @@ class Composer:
         lines = []
         for k in keys:
             present, absent, _ = vocab.FRAILTY_DEFICITS[k]
-            text = present if st.deficits[k] else absent
+            state = self.sim.weight_loss_on(day) if k == "weight_loss" else st.deficits[k]
+            text = present if state else absent
             lines.append(text[0].upper() + text[1:] + ".")
         style = self.style[family]
         return "\n".join(("- " if style == 0 else "") + line for line in lines)
@@ -427,7 +514,8 @@ class Composer:
             rows += [
                 ("HEENT", "Hearing aids in place bilaterally." if st.comorbidities["hearing_loss"]
                  else "Normocephalic, oropharynx clear."),
-                ("Neck", "Supple, no lymphadenopathy."),
+                ("Neck", "Supple, with palpable lymphadenopathy." if self.neck_nodes else
+                 "Supple, no lymphadenopathy."),
                 ("Extremities", "Trace bilateral ankle edema." if st.comorbidities["heart_failure"]
                  else "No edema."),
                 ("Skin", "Warm and dry, no rash."),
@@ -471,6 +559,7 @@ class Composer:
                  author: str, setting: str, summary: str, scale: float = 1.0, **extra) -> NotePlan:
         """Choose section variants toward the type's word target and split the narrative target."""
         target = NOTE_TYPES[note_type]
+        header = [line for line in (self.clean(h) for h in header) if line.strip()]
         sigma = 0.55 * min(math.log(target.max_words / target.median_words),
                            math.log(target.median_words / target.min_words)) / 1.2816
         total = float(np.clip(target.median_words * scale * math.exp(self.rng.normal(0, sigma)),
@@ -550,8 +639,9 @@ class Composer:
             assessment_facts.append(Fact("context", "chronic conditions to address: " + ", ".join(chronic[:4]),
                                          checked=False))
         if ordering:
-            assessment_facts.append(Fact("context", f"orders {self.profile.imaging[0]} to evaluate the symptoms",
-                                         checked=False))
+            order = (f"orders {self.profile.workup[0]} to evaluate the symptoms" if self.profile.workup else
+                     f"refers for {self.profile.biopsy[0]} of the abnormal {self.profile.organ} lesion")
+            assessment_facts.append(Fact("context", order, checked=False))
         slots = [
             self._narr("concern", "Reason for visit", 0.08, "One or two sentences on why the patient came in.",
                        sym[:1], value_free=True),
@@ -580,22 +670,31 @@ class Composer:
         return self.assemble(v, "primary_care", v.subtype, "PRIMARY CARE OFFICE VISIT",
                              ["Internal medicine clinic, established patient", "Author: primary care physician"],
                              slots, "primary care physician", "outpatient clinic",
-                             f"primary care visit ({concern})" + ("; diagnostic imaging ordered" if ordering else ""))
+                             f"primary care visit ({concern})" + (("; workup imaging ordered" if self.profile.workup
+                                                                   else "; biopsy referral") if ordering else ""))
 
     def imaging(self, v: Visit) -> NotePlan:
+        """Workup (before the tissue diagnosis, naming none), staging (documents the imaging features), or
+        interval imaging."""
         fam = "diagnostic"
-        diagnostic = v.subtype == "diagnostic"
-        modality = self.profile.imaging[0] if diagnostic else self.profile.interval_imaging[0]
+        diagnostic = v.subtype == "staging"
+        modality = {"workup": self.profile.workup, "staging": self.profile.staging}.get(
+            v.subtype, self.profile.interval_imaging)[0]
         sentences = self.feature_sentences(("imaging",))
         findings = []
-        if diagnostic:
+        impression = "summarize; do not recommend treatment"
+        if v.subtype == "workup":
+            findings = [Fact("context", f"describe an abnormality of the {self.profile.organ} that needs further "
+                                        "evaluation, without naming a diagnosis or adding measurements",
+                             checked=False)]
+            impression = "summarize; recommend tissue sampling; name no diagnosis"
+            indication = "Evaluation of persistent symptoms reported by the primary care physician."
+        elif diagnostic:
             findings = [Fact("sentence", s) for s in sentences]
             findings.append(Fact("context", f"describe the primary abnormality of the {self.profile.organ} "
                                             "without adding measurements", checked=False))
-            if v.day > self.sim.diagnosis_day:
-                findings.append(Fact("context", f"known {self.cancer_name()}; staging study", checked=False))
-            indication = (f"Known {self.cancer_name()}, staging." if v.day > self.sim.diagnosis_day
-                          else "Evaluation of persistent symptoms reported by the primary care physician.")
+            findings.append(Fact("context", f"known {self.cancer_name()}; staging study", checked=False))
+            indication = f"Known {self.cancer_name()}, staging."
         else:
             findings = [Fact("context", s, checked=False) for s in sentences]
             findings.append(Fact("context", "comparison with the prior study; describe interval appearance "
@@ -610,12 +709,12 @@ class Composer:
             self._imp("comparison", "Comparison", comparison),
             self._narr("findings", "Findings", 0.7, "Radiology findings, organized by region.", findings),
             self._narr("impression", "Impression", 0.3, "Numbered impression summarizing the key findings.",
-                       [Fact("context", "summarize; do not recommend treatment", checked=False)]),
+                       [Fact("context", impression, checked=False)]),
         ]
         slots += self._fillers(fam, ("radiology_dose", "radiology_communication", "radiology_attestation"))
         return self.assemble(v, "diagnostic_report", "imaging_" + v.subtype, f"RADIOLOGY REPORT: {modality.upper()}",
                              [f"Examination: {modality}"], slots, "radiologist", "radiology",
-                             f"{modality} report ({'diagnostic study' if diagnostic else 'interval study'})"
+                             f"{modality} report ({v.subtype} study)"
                              + ("; documented: " + " ".join(sentences) if diagnostic and sentences else ""))
 
     def pathology(self, v: Visit) -> NotePlan:
@@ -641,9 +740,10 @@ class Composer:
 
     def onc_history_text(self) -> str:
         p = self.profile
-        lines = [
-            f"Diagnostic imaging: {p.imaging[0]}.",
+        lines = [f"Initial imaging: {p.workup[0]}."] if p.workup else []
+        lines += [
             f"Tissue diagnosis: {p.biopsy[0]}, showing {p.diagnosis_line}.",
+            f"Staging imaging: {p.staging[0]}.",
         ]
         sentences = self.feature_sentences(("pathology", "imaging", "consultation"))
         if sentences:
@@ -658,7 +758,7 @@ class Composer:
         hpi_facts += self.symptom_facts(v.day)
         hpi_facts.append(Fact("context", f"referred after the diagnosis of {self.cancer_name()} "
                                          f"({self.profile.diagnosis_line})", checked=False))
-        pct = round(self.sim.latent.weight_loss_pct_6mo)
+        pct = round(self.sim.weight_loss_pct(v.day))
         if st.documentation["weight_loss_pct"] and pct >= 2:
             hpi_facts.append(Fact("weight_loss_pct", f"weight loss of about {pct}% over six months",
                                   component="weight_loss_pct", value=float(pct)))

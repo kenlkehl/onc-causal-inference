@@ -20,7 +20,6 @@ _LAB_COLUMN = {
 }
 _FRAILTY = ("falls", "weight_loss", "adl_help", "cognitive", "incontinence", "slow_gait", "limited_support")
 _COMORBIDITIES = ("diabetes", "heart_failure", "copd", "ckd", "prior_mi", "hearing_loss")
-DISCHARGE_CPT = "99239"
 
 
 def _lab_series(labs: list[dict], component: str) -> list[tuple[int, float]]:
@@ -126,7 +125,7 @@ def documented_row(record: dict, static, notes_meta: list[dict], features: dict)
     row["platelet_nadir_180"] = min(plt180) if plt180 else row["platelets"]
     anc180 = [v for d, v in series["anc"] if d >= -180]
     row["anc_cv_180"] = float(np.std(anc180) / np.mean(anc180)) if len(anc180) >= 2 else 0.0
-    discharges = [e["day_from_index"] for e in encounters if e["setting"] == "inpatient" and DISCHARGE_CPT in e["cpt"]]
+    discharges = [e["day_from_index"] for e in encounters if e["setting"] == "inpatient"]
     row["days_since_discharge"] = float(-max(discharges)) if discharges else float("nan")
 
     # Observation presence.
@@ -158,11 +157,12 @@ def documented_row(record: dict, static, notes_meta: list[dict], features: dict)
         row["pro_fatigue_slope"] = 0.0
     row["pro_dropoff_60d"] = sum(1 for d, _ in forms if d >= -60) - 0.5 * sum(1 for d, _ in forms if -180 <= d <= -61)
     row["pro_burst_14d"] = _burst(form_days, 14)
-    outpatient = sum(1 for e in encounters if e["setting"] == "outpatient")
-    row["pro_completion_rate"] = min(2.0, len(form_days) / (outpatient + 4))
+    outpatient_days = {int(e["day_from_index"]) for e in encounters if e["setting"] == "outpatient"}
+    row["pro_completion_rate"] = min(2.0, len(form_days) / (len(outpatient_days) + 4))
     row["has_pro_modality"] = int(bool(forms))
-    row["pro_count_180"] = sum(1 for d in form_days if d >= -180)
-    row["pro_recency_days"] = -form_days[-1] if form_days else 180
+    recent_forms = [d for d in form_days if -180 <= d <= -1]
+    row["pro_count_180"] = len(recent_forms)
+    row["pro_recency_days"] = -recent_forms[-1] if recent_forms else 180
     for column, value in features.items():
         row[column] = int(value)
     return row
@@ -194,4 +194,4 @@ def notes_meta(plans) -> list[dict]:
     return out
 
 
-__all__ = ["DISCHARGE_CPT", "documented_frame", "documented_row", "notes_meta"]
+__all__ = ["documented_frame", "documented_row", "notes_meta"]

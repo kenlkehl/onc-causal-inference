@@ -172,6 +172,28 @@ SES_BINARY: tuple[BinaryItem, ...] = (
 DEFICIT_COLUMNS = tuple(d.name for d in DEFICITS) + ("polypharmacy",)
 SES_COLUMNS = ("insurance_tier", *(s.name for s in SES_BINARY))
 MNAR_VARIABLES = ("pack_years", "alcohol_per_week", "weight_loss_pct")
+#: Six-month weight loss (percent of body weight) above which the weight-loss deficit is present.
+WEIGHT_LOSS_THRESHOLD = 5.0
+
+
+def weight_loss_pct_on(weight_loss_pct: float, day: int) -> float:
+    """Percent of body weight lost over the 180 days before ``day`` (one decimal).
+
+    The cachexia path (``modalities``) loses ``weight_loss_pct``, the six-month
+    loss at the index, linearly over days -180..0 from a stable earlier weight,
+    so the six-month loss on day ``d`` is that percentage times
+    ``(d + 180) / 180`` (none before day -180). At the index it is
+    ``weight_loss_pct`` itself, which the documented ``weight_loss`` reads.
+    """
+
+    return round(float(weight_loss_pct) * min(max((day + 180) / 180.0, 0.0), 1.0), 1)
+
+
+def weight_loss_onset_day(weight_loss_pct: float) -> int | None:
+    """First day the six-month loss exceeds ``WEIGHT_LOSS_THRESHOLD`` (None when it does not by the index)."""
+
+    return next((day for day in range(-180, 1)
+                 if weight_loss_pct_on(weight_loss_pct, day) > WEIGHT_LOSS_THRESHOLD), None)
 #: Note-cadence columns every record with notes documents (``modalities.note_cadence`` and
 #: ``modalities.contact_features``); missing in a trait table until the record is simulated.
 NOTE_CADENCE_COLUMNS = (
@@ -421,7 +443,7 @@ def sample_traits(context: ContextSpec, n: int, rng: np.random.Generator) -> Wor
                           "incontinence": -1.9, "slow_gait": -1.4, "limited_support": -1.2}
     for name, a in deficit_intercepts.items():
         table[name] = bern(a + 1.2 * F)
-    table["weight_loss"] = weight_loss_pct > 5.0
+    table["weight_loss"] = weight_loss_pct > WEIGHT_LOSS_THRESHOLD  # at the index (``weight_loss_pct_on``)
     table["polypharmacy"] = table["medication_count"] >= 5
 
     for spec in context.features:

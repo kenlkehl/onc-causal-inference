@@ -40,7 +40,8 @@ candidates share one nuisance fit through ``predict_forest_family``), scores the
 predictions against the validation oracle, and writes ``report.json``,
 ``report.md``, and the selected settings files (``baseline_hparams_selected.json``
 for a v1 grid, ``baseline_hparams_selected_<suite>.json`` for v2 and v3, a v3
-suite naming the ``settings_file`` it replaces) with ``"status":
+suite naming the ``settings_file`` it is installed as: the grid's for a heldout suite, round N's
+``<stem>_round_NN.json`` beside the grid's for a tabular suite) with ``"status":
 "validation_tuned"``. For a suite that names its ``settings_file`` it also writes
 ``baseline_provenance_<suite>.json`` (:mod:`oci.rounds.provenance`, schema
 ``oci_baseline_provenance_v1``): the selected file's SHA-256, the suite and its
@@ -746,10 +747,17 @@ def cmd_run(args: argparse.Namespace) -> int:
         for suite, entries in selected.items():
             name = ("baseline_hparams_selected.json" if grid["schema_version"] == "oci_baseline_tuning_v1"
                     else f"baseline_hparams_selected_{suite}.json")
-            data = (json.dumps(_selected_spec(grid, entries, grid_sha, report["grid"], suite), indent=2)
-                    + "\n").encode("utf-8")
-            (out / name).write_bytes(data)
             target = suites[suite].get("settings_file")
+            problem = prov_target = None
+            if target:
+                try:  # a tabular suite installs round N's own file and record
+                    target = provenance.suite_settings_file(target, source, tuning_inputs.get("round"))
+                    prov_target = provenance.installed_relpath(suite, source, tuning_inputs.get("round"))
+                except RoundsError as exc:  # a tabular split whose manifest names no round
+                    problem = exc
+            data = (json.dumps(_selected_spec(grid, entries, grid_sha, report["grid"], suite,
+                                              settings_file=target), indent=2) + "\n").encode("utf-8")
+            (out / name).write_bytes(data)
             if not target:
                 continue
             record = provenance.build_record(
@@ -758,11 +766,10 @@ def cmd_run(args: argparse.Namespace) -> int:
                 preprocessing=cate_baselines.PREPROCESSING_VERSION, inputs=tuning_inputs)
             prov = out / provenance.selected_name(suite)
             prov.write_text(json.dumps(record, indent=1, sort_keys=True) + "\n", encoding="utf-8")
-            try:
-                installs += [(out / name, target),
-                             (prov, provenance.installed_relpath(suite, source, record.get("round")))]
-            except RoundsError as exc:  # a tabular split whose manifest names no round
-                print(f"note: {exc}; {prov} has no install path", flush=True)
+            if problem is not None:
+                print(f"note: {problem}; {out / name} and {prov} have no install path", flush=True)
+                continue
+            installs += [(out / name, target), (prov, prov_target)]
     print(f"wrote {out / 'report.md'}", flush=True)
     if installs:
         print("install (after review; prereg verifies the provenance records):", flush=True)
@@ -772,7 +779,9 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def _selected_spec(grid: dict[str, Any], entries: list[dict[str, Any]], grid_sha: str, grid_path: str,
-                   suite: str) -> dict[str, Any]:
+                   suite: str, *, settings_file: str | None = None) -> dict[str, Any]:
+    """The selected settings file; ``settings_file``: where it is installed (default: the suite's)."""
+
     used: dict[str, Any] = {}
     baselines = []
     for entry in entries:
@@ -783,7 +792,8 @@ def _selected_spec(grid: dict[str, Any], entries: list[dict[str, Any]], grid_sha
         baselines.append(entry)
     block = grid_suites(grid)[suite]
     featurizer = block["featurizer"]["factory"]
-    target = f" Replaces {block['settings_file']}." if block.get("settings_file") else ""
+    settings_file = settings_file or block.get("settings_file")
+    target = f" Installed as {settings_file}." if settings_file else ""
     return {
         "schema_version": "oci_cate_baselines_v1",
         "status": TUNED_STATUS,

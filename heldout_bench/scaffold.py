@@ -54,7 +54,6 @@ from heldout_bench.modalities import (
     CBC_DIFF,
     CMP,
     COMPONENT_DECIMALS,
-    ONCOLOGY_NOTE_TYPES,
     NoteEvent,
     PatientRecord,
     RecordWorld,
@@ -67,7 +66,10 @@ from heldout_bench.world import (
     INSURANCE_TEXT,
     LABS,
     SES_BINARY,
+    WEIGHT_LOSS_THRESHOLD,
     BinaryItem,
+    weight_loss_onset_day,
+    weight_loss_pct_on,
 )
 
 NOTE_TYPES = {
@@ -370,6 +372,9 @@ class NotePlan:
     header_style: str = "upper"
     #: Partially documented history items the record does not document (no note may mention them).
     undocumented: list[str] = field(default_factory=list)
+    #: First day the six-month weight loss exceeds 5% (None when it does not by the index): notes dated on
+    #: or after it must not deny the weight loss, and no earlier note states it.
+    weight_loss_since: int | None = None
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self)
@@ -385,7 +390,8 @@ class NotePlan:
                                   sections=sections, continuity_from=note.get("continuity_from")))
         return cls(patient_id=record["patient_id"], cancer=record["cancer"], setting=record["setting"],
                    notes=notes, demographics=record.get("demographics", ""),
-                   header_style=record.get("header_style", "upper"), undocumented=record.get("undocumented", []))
+                   header_style=record.get("header_style", "upper"), undocumented=record.get("undocumented", []),
+                   weight_loss_since=record.get("weight_loss_since"))
 
     def checked_facts(self) -> list[tuple[NoteSpec, Fact]]:
         return [(n, f) for n in self.notes for f in n.facts if f.check is not None]
@@ -1031,7 +1037,6 @@ def build_plan(world: RecordWorld, i: int, patient_id: str, rng: np.random.Gener
                       encounter=_encounter(e, refills.get(k))) for k, e in enumerate(events)]
     pairs = list(zip(notes, events))
     consult = next(n for n in notes if n.note_type == "consult")
-    oncology = [n for n in notes if n.note_type in ONCOLOGY_NOTE_TYPES]
     intake = next(n for n, e in pairs if e.note_type == "nursing" and e.reason == "intake")
     assessment = next((n for n, e in pairs if e.note_type == "social_work"
                        and e.reason == "psychosocial assessment"), None)
@@ -1050,9 +1055,17 @@ def build_plan(world: RecordWorld, i: int, patient_id: str, rng: np.random.Gener
                               numeric_check(row["medication_count"], 0, ("medication", "medications", "meds",
                                                                           "prescription", "prescriptions")),
                               placement="imported"))
+    # Weight loss is stated as it stands on the note's day (the weight path), the other deficits as recorded.
+    weight_loss_pct = record.weight_loss_pct
+    final = next(n for n, e in pairs if e.weight)  # the final oncology note, which states the body weight
     for item in DEFICITS:
-        intake.facts.append(_copy(binary_facts(item, bool(row[item.name]), "deficit"),
-                                  section=main_name[intake.index]))
+        present = (weight_loss_pct_on(weight_loss_pct, intake.day) > WEIGHT_LOSS_THRESHOLD
+                   if item.name == "weight_loss" else bool(row[item.name]))
+        intake.facts.append(_copy(binary_facts(item, present, "deficit"), section=main_name[intake.index]))
+    # Loss that has passed 5% by the final oncology note is stated there too (an absence is the intake's).
+    if weight_loss_pct_on(weight_loss_pct, final.day) > WEIGHT_LOSS_THRESHOLD:
+        weight_item = next(item for item in DEFICITS if item.name == "weight_loss")
+        final.facts.append(_copy(binary_facts(weight_item, True, "weight"), section=main_name[final.index]))
     screening = None
     if assessment is not None:
         screening, ses_facts = _sw_screening(row)
@@ -1063,9 +1076,8 @@ def build_plan(world: RecordWorld, i: int, patient_id: str, rng: np.random.Gener
             intake.facts.append(_copy(binary_facts(item, bool(row[item.name]), "ses"),
                                       section=main_name[intake.index]))
     if bool(row["doc_weight_loss_pct"]):
-        target = oncology[int(rng.integers(len(oncology)))]
-        target.facts.append(_copy(mnar_fact("weight_loss_pct", float(row["weight_loss_pct"])),
-                                  section=main_name[target.index]))
+        final.facts.append(_copy(mnar_fact("weight_loss_pct", weight_loss_pct_on(weight_loss_pct, final.day)),
+                                 section=main_name[final.index]))
     reports = {n.note_type: n for n in notes if n.note_type in REPORT_NOTE_TYPES}
     for spec in context.features:
         home = reports.get(spec.note_type, consult)
@@ -1151,7 +1163,8 @@ def build_plan(world: RecordWorld, i: int, patient_id: str, rng: np.random.Gener
         _word_targets(note, event, notes)
     return NotePlan(patient_id=patient_id, cancer=context.cancer, setting=context.setting, notes=notes,
                     demographics=f"{int(row['age'])}-year-old {sex}", header_style=header_style,
-                    undocumented=[v for v in UNDOCUMENTED_PATTERNS if not bool(row[f"doc_{v}"])])
+                    undocumented=[v for v in UNDOCUMENTED_PATTERNS if not bool(row[f"doc_{v}"])],
+                    weight_loss_since=weight_loss_onset_day(weight_loss_pct))
 
 
 def _telephone_facts(note: NoteSpec, event: NoteEvent, row: pd.Series, refill: str | None) -> None:
@@ -1363,6 +1376,7 @@ def _layout(note: NoteSpec, event: NoteEvent, row: pd.Series, record: PatientRec
                 _imported("Attestation", ATTESTATION)]
     if kind == "discharge":
         follow = ("Follow up with the primary care clinic within one week." if pre
+                  else "Keep the scheduled oncology consultation." if event.day < record.first_oncology
                   else "Follow up in the oncology clinic at the next scheduled visit.")
         admission_labs = (record.labs_on(links.admission_day) if links.admission_day is not None else {})
         pertinent = ([_imported("Admission laboratory results", lab_table_text(admission_labs, bool(row["male"])))]

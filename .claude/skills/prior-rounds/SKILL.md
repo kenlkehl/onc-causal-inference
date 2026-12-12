@@ -144,7 +144,9 @@ Below, `NN` is the two-digit round (`01`), and `N` the integer.
    approval commit the library (and any library code or preset) with the attribution trailer,
    then `PY -m oci.rounds library freeze --round N` (it requires a committed library, a clean
    tree, and, for N ≥ 2, round N−1 folded and the step-1 `library profile --round N --against
-   N-1` still current for the committed library). For N ≥ 2, then
+   N-1` still current and complete for the committed library: every layer, the round's own
+   `SparseTabularCausalPFN_programs_roundNN` preset, the update policy's standard settings and current
+   SHA-256, and a comparison that does not reject it). For N ≥ 2, then
    `PY -m oci.rounds barrier clean --role prior-designer --round N`.
 3. **Training (gate).** Prepare, never launch:
    - Round 1: `ROUND=01 STAGE=both ./scripts/train_programs_round.sh`.
@@ -157,7 +159,7 @@ Below, `NN` is the two-digit round (`01`), and `N` the integer.
      default). Set the warm-start Stage-2 learning rate with the user when round 2 is set up.
      Use a from-scratch rebuild instead when `benchmarks/prior_rounds/program.json` schedules one
      for this round.
-   Stage 3 reads 64-token note chunks (`multimodal_presence_chunks64_2026-12-10`) and stops at
+   Stage 3 reads 64-token note chunks (`multimodal_presence_chunks64_rich_2026-12-11`) and stops at
    once without the matching Stream-A cache, so include its build, before Stage 3 starts, in
    the commands: `NOTE_CHUNK_TOKENS=64 OUTPUT_DIR=artifacts/mmai_v23_multimodal_cache_chunks64
    ./scripts/prepare_mmai_v23_cache_h200.sh` (once per GPU host).
@@ -174,8 +176,11 @@ Below, `NN` is the two-digit round (`01`), and `N` the integer.
    rewrites the arm manifests an earlier pre-registration pinned).
 6. **Register and validate** (after training finishes; the user tells you, or the run's final
    `checkpoint.pt` and log show the last step).
-   `PY -m oci.rounds register --round N --tabular RUN_DIR --multimodal RUN_DIR`, then
-   `PY -m oci.rounds evaluate --round N --split val`. Show the user the validation report. It
+   `PY -m oci.rounds register --round N --tabular RUN_DIR --multimodal RUN_DIR` (refused for a
+   checkpoint not trained on the frozen round library; tell the user, never work around it), then
+   `PY -m oci.rounds evaluate --round N --split val` (until round N's raw-X settings exist it
+   scores the raw-X suite with the interim `baseline_hparams_raw_x.json` and says so). Show the
+   user the validation report. It
    is the visible tuning split: anything decided from it (baseline settings, method fixes) is
    recorded before step 7. Tune the baseline settings as `docs/prior_rounds.md`, "Baseline
    settings", gives (step 7 refuses settings that are not tuned): every round, the raw-X suite on
@@ -185,12 +190,14 @@ Below, `NN` is the two-digit round (`01`), and `N` the integer.
    suites (`--suites text_stream,explicit_multimodal`; GPU for the explicit features) as commands
    the user runs on the GPU host. Show the user each `report.md`;
    on approval, install each suite's two files as the run's closing `cp` lines print them:
-   `baseline_hparams_selected_<suite>.json` over the settings file its rule names, and
-   `baseline_provenance_<suite>.json` as
+   `baseline_hparams_selected_<suite>.json` as the settings file its rule names
+   (`benchmarks/prior_rounds/baseline_hparams_raw_x_round_NN.json` for raw-X, a new file every
+   round), and `baseline_provenance_<suite>.json` as
    `benchmarks/prior_rounds/baseline_provenance/raw_x_round_NN.json` (raw-X, every round) or
    `benchmarks/prior_rounds/baseline_provenance/<suite>.json` (heldout suites, once); commit them
    (gate). Step 7 refuses a settings file without a matching provenance record (a stale raw-X
-   record from another round, another val manifest, changed designed draws, a changed grid, or a
+   record or file from another round, the interim raw-X file, another val manifest, changed
+   designed draws, a changed grid, other baseline preprocessing, another featurizer, or a
    substituted file); identical winners of a fresh tuning are fine.
 7. **Pre-register (gate).** `PY -m oci.rounds prereg --round N`; commit the generated
    `docs/design_notes/prior_rounds/round_NN_preregistration.md` on approval. Then

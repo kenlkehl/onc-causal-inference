@@ -13,7 +13,11 @@ allowed only when the caller declares them (``allow_other=True``,
 manifest.
 
 An OpenAI-compatible server must list the requested model in ``/models``, and
-no model it serves may be denied. A gateway endpoint (``client.gateway``) has
+no model it serves, by name or by ``root`` (the weights a served name aliases),
+may be denied. The family is the more restrictive of the requested name's and
+its root's, a root that names no known family (for example a bare weights path)
+leaving the name's; ``OpenAIChatClient`` also refuses a response whose
+``model`` is another served name of a different family class. A gateway endpoint (``client.gateway``) has
 no model list; its name and the model ID its probe answer reports are both
 checked, and the family is that of the reported ID.
 """
@@ -26,6 +30,7 @@ from typing import Any
 DENIED = re.compile(r"nemotron|gemma|gpt[-_]?oss|qwen|qwq", re.IGNORECASE)
 ALLOWED = re.compile(r"claude|inkling", re.IGNORECASE)
 FALLBACK = re.compile(r"llama|mistral|glm", re.IGNORECASE)
+RESTRICTIVENESS = {"allowed": 0, "fallback": 1, "unknown": 2, "denied": 3}
 
 
 class WriterRefused(RuntimeError):
@@ -50,6 +55,7 @@ def check_writer(client: Any, *, allow_other: bool = False, allow_fallback: bool
 
     allow_other = allow_other or allow_fallback
     served = client.served_models()
+    root = None
     if getattr(client, "gateway", False):
         if len(served) != 1:
             raise WriterRefused(f"gateway endpoint {client.model!r} did not report one served model ({served})")
@@ -58,13 +64,20 @@ def check_writer(client: Any, *, allow_other: bool = False, allow_fallback: bool
         if client.model not in served:
             raise WriterRefused(f"requested model {client.model!r} is not served (served: {served})")
         checked, family_id = list(served), client.model
+        served_root = getattr(client, "served_root", None)
+        root = served_root() if callable(served_root) else None
+        if root and classify(root) != "unknown" and \
+                RESTRICTIVENESS[classify(root)] > RESTRICTIVENESS[classify(family_id)]:
+            family_id = root
     for model_id in checked:
         if classify(model_id) == "denied":
             raise WriterRefused(f"the endpoint serves a denied family: {model_id!r}")
     family = classify(family_id)
     if family == "allowed" or (family in ("fallback", "unknown") and allow_other):
         describe = getattr(client, "describe", None)
-        return {"model": client.model, "served": sorted(served), "family": family,
-                **(describe() if callable(describe) else {})}
+        identity = {"model": client.model, "served": sorted(served), "family": family}
+        if root and root != client.model:
+            identity["root"] = root
+        return {**identity, **(describe() if callable(describe) else {})}
     raise WriterRefused(f"writer {family_id!r} is {family}; allowed without a declaration: claude, inkling "
                         "(declare any other family that is not denied with --allow-other-writer)")

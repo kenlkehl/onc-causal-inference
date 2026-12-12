@@ -10,6 +10,7 @@ import pytest
 
 from heldout_bench.contexts import CONTEXTS
 from heldout_bench.modalities import (
+    DAYS,
     LONGITUDINAL_FEATURES,
     PRESENCE_FEATURES,
     PRO_ONLY_FEATURES,
@@ -17,6 +18,7 @@ from heldout_bench.modalities import (
     notes_only_table,
     sample_longitudinal,
     sample_notes_only,
+    _latent_paths,
 )
 from heldout_bench.prompts import TIMELINE_LIMIT, note_messages, prefix_lines, timeline_lines
 from heldout_bench.qc import (
@@ -40,7 +42,14 @@ from heldout_bench.scaffold import (
     planned_words,
 )
 from heldout_bench.transport import FakeChatClient, OpenAIChatClient, _payload, echo_note, request_key
-from heldout_bench.world import COMORBIDITIES, LABS, note_cadence, sample_traits
+from heldout_bench.world import (
+    COMORBIDITIES,
+    LABS,
+    note_cadence,
+    sample_traits,
+    weight_loss_onset_day,
+    weight_loss_pct_on,
+)
 
 MODALITY_SUMMARIES = set(LONGITUDINAL_FEATURES) | set(PRESENCE_FEATURES) | set(PRO_ONLY_FEATURES)
 
@@ -456,3 +465,146 @@ def test_social_work_follows_ses_barriers_and_contact_columns_count_notes(worlds
         derived = notes_only_table(table.iloc[[i]], [record])
         assert derived["phone_contact_count_180"].iat[0] == phone
         assert not set(MODALITY_SUMMARIES) - {"note_count_180", "note_burst_14d"} & set(derived.columns)
+
+
+def _hodgkin_b_symptoms():
+    from heldout_bench.scaffold import feature_fact
+
+    spec = next(f for f in CONTEXTS["hodgkin"].features if f.name == "b_symptoms")
+    return feature_fact(spec, 1)
+
+
+def test_disease_findings_never_reach_notes_written_before_the_diagnosis():
+    fact = _hodgkin_b_symptoms()
+    pathology = NoteSpec(index=1, day=-60, note_type="pathology", facts=[fact])
+    early = NoteSpec(index=0, day=-120, note_type="primary_care", encounter={"pre_diagnosis": True})
+    ed = NoteSpec(index=2, day=-30, note_type="ed")
+    progress = NoteSpec(index=3, day=-20, note_type="progress")
+    plan = NotePlan("p", "hodgkin", "y", [early, pathology, ed, progress])
+    checks = contradiction_checks(plan)
+    assert checks["b_symptoms"]["scope"] == "post_diagnosis"
+
+    def qc(note, text):
+        return check_note(note, {"History of present illness": text}, [], checks)
+
+    # A primary care note before the diagnosis may deny fevers; its repair request never names the finding.
+    denial = "Denies fevers, night sweats, or B symptoms."
+    result = qc(early, denial)
+    assert result.passed and not any("B symptoms" in p for p in problems_for(plan, 0, result))
+    # After the diagnosis, a non-oncology note's review of systems may deny today's fevers or sweats (episodic
+    # terms) but not the finding itself; oncology clinic notes are checked for every term.
+    assert qc(ed, "Denies fevers or night sweats today.").passed
+    assert qc(ed, "No B symptoms.").contradicted == ["b_symptoms"]
+    assert qc(progress, "Denies fevers.").contradicted == ["b_symptoms"]
+
+
+def test_social_work_narrative_is_checked_against_ses_facts_it_imports():
+    from heldout_bench.world import SES_BINARY
+
+    item = next(i for i in SES_BINARY if i.name == "transport_barrier")
+    fact = binary_facts(item, True, "ses")
+    fact.placement = "imported"
+    social = NoteSpec(index=0, day=-30, note_type="social_work", facts=[fact])
+    plan = NotePlan("p", "x", "y", [social])
+    result = check_note(social, {"Assessment": "No transportation barriers; drives himself."}, [],
+                        contradiction_checks(plan))
+    assert result.contradicted == ["transport_barrier"]
+
+
+def test_forbidden_patterns_spare_supportive_care_and_catch_oncologic_plans():
+    patterns = forbidden_patterns("dlbcl")
+    for text in ("Good response to IV fluids.", "Plan to start antibiotics.", "Will receive IV antibiotics.",
+                 "Continue bowel regimen.", "Plan to start physical therapy.", "Will receive treatment for pneumonia."):
+        assert not find_forbidden(text, patterns), text
+    for text in ("Plan to start chemotherapy.", "Partial response on imaging.", "Will receive treatment for her "
+                 "lymphoma.", "Starting cycle 2 next week.", "Plan to begin systemic therapy.", "Overall survival"):
+        assert find_forbidden(text, patterns), text
+
+
+def test_stays_and_contacts_avoid_acute_days_and_diagnostic_anchors(worlds):
+    contacts = ("telephone", "portal", "interval_imaging")
+    seen_stays = 0
+    for rec in worlds["longitudinal"].patients:
+        notes = sorted(rec.notes, key=lambda n: n.day)
+        acute = {n.day for n in notes if n.note_type in ("ed", "admission", "inpatient_progress", "discharge")}
+        anchors = {rec.diagnosis_day, rec.first_oncology, rec.final_visit,
+                   *(n.day for n in notes if n.note_type in ("pathology", "imaging"))}
+        for admit in (n.day for n in notes if n.note_type == "admission"):
+            discharge = min(n.day for n in notes if n.note_type == "discharge" and n.day > admit)
+            assert not any(admit <= a <= discharge for a in anchors)
+            seen_stays += 1
+        sw_followups = [n for n in notes if n.note_type == "social_work" and n.reason != "psychosocial assessment"]
+        assert not any(n.day in acute for n in notes if n.note_type in contacts)
+        assert not any(n.day in acute for n in sw_followups)
+    assert seen_stays > 20
+
+
+def test_weight_loss_path_matches_the_simulated_weights():
+    context = CONTEXTS["dlbcl"]
+    table = sample_traits(context, 200, np.random.default_rng(4)).table
+    weight = _latent_paths(table, context, np.random.default_rng(5))["weight"]
+    for day in (-185, -181, -180, -150, -90, -30, -9, 0):
+        k = int(np.searchsorted(DAYS, day))
+        loss = 100.0 * (1.0 - weight[:, k] / weight[:, k - 180])
+        expected = [weight_loss_pct_on(pct, day) for pct in table["weight_loss_pct"]]
+        assert np.allclose(loss, expected, atol=0.05 + 1e-9), day
+    for pct in table["weight_loss_pct"]:
+        onset = weight_loss_onset_day(pct)
+        assert (onset is not None) == (pct > 5.0) and weight_loss_pct_on(pct, 0) == pct
+        if onset is not None:
+            assert weight_loss_pct_on(pct, onset) > 5.0 >= weight_loss_pct_on(pct, onset - 1)
+
+
+@pytest.mark.parametrize("generator", ["notes_only", "longitudinal"])
+def test_weight_loss_is_stated_as_it_stands_on_each_notes_day(worlds, generator):
+    """A note dated before the six-month loss passes 5% does not state the loss and is never required to."""
+
+    world = worlds[generator]
+    table = world.table
+    found = 0
+    for i, record in enumerate(world.patients):
+        pct = record.weight_loss_pct
+        onset = weight_loss_onset_day(pct)
+        # The documented deficit is the one at the index; the notes_only percentage is the one its notes state.
+        assert bool(table["weight_loss"].iat[i]) == (pct > 5.0)
+        if generator == "notes_only":
+            assert table["weight_loss_pct"].iat[i] == weight_loss_pct_on(pct, record.final_visit)
+        if i >= 120:
+            continue
+        plan = build_plan(world, i, f"p{i}", np.random.default_rng(i))
+        assert plan.weight_loss_since == onset
+        for note in plan.notes:
+            for fact in note.facts:
+                if fact.variable == "weight_loss":
+                    assert (fact.kind == "causal") == (weight_loss_pct_on(pct, note.day) > 5.0)
+                elif fact.variable == "weight_loss_pct":
+                    assert fact.check["value"] == weight_loss_pct_on(pct, note.day)
+                    assert note.day == record.final_visit
+        final = [n.day for n in plan.notes if any(f.fact_id == "weight:weight_loss" for f in n.facts)]
+        assert final == ([record.final_visit] if weight_loss_pct_on(pct, record.final_visit) > 5.0 else [])
+        if onset is None:
+            continue
+        before = [n for n in plan.notes if n.day < onset]
+        after = [n for n in plan.notes if n.day >= onset and n.note_type == "ed"
+                 and "weight_loss" not in {f.variable for f in n.facts}]
+        if not before or not after:
+            continue
+        found += 1
+        # No earlier note states the loss (an intake before it states its absence) ...
+        assert not any(f.variable in ("weight_loss", "weight_loss_pct") and f.kind == "causal"
+                       for n in before for f in n.facts)
+        checks = contradiction_checks(plan)
+        assert checks["weight_loss"]["scope"] == "since_day" and checks["weight_loss"]["since_day"] == onset
+        # ... and none is held to it: a denial there passes and draws no repair naming it; a later note may not
+        # deny it, and its repair names the finding.
+        for note in before:
+            texts = {s.name: "Denies weight loss." for s in note.narrative_sections()}
+            result = check_note(note, texts, [], checks)
+            assert "weight_loss" not in result.contradicted
+            assert not any("weight loss" in p for p in problems_for(plan, note.index, result))
+        late = after[0]
+        result = check_note(late, {s.name: "Denies weight loss." for s in late.narrative_sections()}, [], checks)
+        assert result.contradicted == ["weight_loss"]
+        assert any("has this finding: unintentional weight loss" in p
+                   for p in problems_for(plan, late.index, result))
+    assert found > 0

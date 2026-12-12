@@ -62,15 +62,15 @@ training does.
 | 3. Train the tabular model, then Stage 3 | `ROUND=NN STAGE=both ./scripts/train_programs_round.sh` (on the GPU host) | GPU |
 | 4. The held-out challenger writes and submits programs; close the round | `barrier run --role heldout-challenger --round N` (it runs `heldout submit`), `heldout remaining`, `heldout close --round N` | |
 | 5. Generate cohorts | `generate --round N --split val`, `--split test` | LLM (rendering, once) |
-| 6. Register the checkpoints, score val, and tune the baseline settings (see Baseline settings) | `register --round N --tabular RUN [--multimodal RUN]`, `evaluate --round N`, `scripts/tune_cate_baselines.py run --grid benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json` | GPU (explicit features), commit |
+| 6. Register the checkpoints (only checkpoints trained on the frozen round library), score val, and tune the baseline settings (see Baseline settings) | `register --round N --tabular RUN [--multimodal RUN]`, `evaluate --round N`, `scripts/tune_cate_baselines.py run --grid benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json` | GPU (explicit features), commit |
 | 7. Pre-register, then seal the test split and the reserve | `prereg --round N`, `seal-run --round N --split test`, `--split reserve` | commit |
 | 8. Unseal the round's test split | `unseal --round N` | |
 | 9. Aggregate feedback | `report --audience designer`, `--audience challenger` | |
 | 10. Fold the round's programs into `benchmarks/prior_rounds/burned/` | `fold --round N` | commit |
 | 11. Progress table | `report --audience user` | |
 
-The reserve is written once, after round 1's freeze (`reserve submit`, `reserve close`,
-`reserve generate`), and unsealed only with `unseal --reserve --confirm-reserve-unseal`. A pool
+The reserve is written once, after round 1's freeze (`reserve submit`, refused until then,
+`reserve close`, `reserve generate`), and unsealed only with `unseal --reserve --confirm-reserve-unseal`. A pool
 authored under a faulty rule can be discarded before anything is scored (`heldout reset --round
 N --confirm-reset`, `reserve reset --confirm-reset`; a deviation in the protocol) and authored
 again by a fresh session; the discarded specs move to the sealed root's `discarded/`. A frozen
@@ -92,8 +92,11 @@ over its required columns) for record programs. It is accepted when that DL reac
 grammar cannot express it (an operator, production, or structure it does not generate, or a value
 outside a parameter grid's range; `novelty.accept_out_of_support`, true for both kinds). A value
 off a grid but within its range is scored at the nearest grid value, so unusual parameter values
-alone do not make a program novel. A record program's level read costs the column's documented
-level count. Duplicates of named, burned, round, or reserve programs are rejected. An accepted program is moved into the sealed root at once; after
+alone do not make a program novel. A record program reads a column by level only when the
+schema documents it as categorical with `levels`, below its level count, and reads such a
+column only by level (binary, ordinal, count, and continuous columns are read by value); a
+level read costs the column's documented level count. The grammar is loaded with the plugins
+its library declares, hash-checked as training checks them. Duplicates of named, burned, round, or reserve programs are rejected. An accepted program is moved into the sealed root at once; after
 the round closes, a keyed hash splits the accepted programs into val (40%) and test (60%).
 Before novelty is scored, `submit` refuses without counting the submission a program whose cell
 is not `primary` (treatment, outcome, and effect read observed columns only), and a record
@@ -112,9 +115,14 @@ must match the hash its generation recorded and hold `draws_per_spec` draws of e
 spec. Contexts skipped under the scoring rule (see Limits) are counted, and a spec with no usable
 context in any draw is counted as degenerate without blocking. Each record program is
 `covered` (program draws under the split's prefix), `degenerate` (compatible corpora but no
-usable draw), `incompatible` (no compatible corpus), or `missing`; the last two block.
-`add-draws` writes a per-program coverage record under the sealed root for this check. While a
-record program has no compatible corpus, `generate --part heldout` can run again (after the
+usable draw), `incompatible` (no compatible corpus), `missing` (not in the coverage record), or
+`inconsistent` (its added, present, and degenerate draws do not make `draws_per_spec` per
+compatible corpus, or its draws on the arm are not the added and present ones); the last three
+block. `add-draws` writes a per-program coverage record under the sealed root for this check; a
+missing record, or one that does not name the split's arm, prefix, and `draws_per_spec` and as
+many corpora as the arm manifest lists as finished (a corpus rendered or a generation
+interrupted after it), blocks too. While a record program has no compatible corpus or the
+coverage record is stale or inconsistent, `generate --part heldout` can run again (after the
 missing corpora are rendered) until the split is scored or pinned by a pre-registration. Every
 `generate` ends with a `completeness` line of counts and prints each problem; the diagnostics
 with spec hashes stay under the sealed root. Part B records the test split's and the
@@ -133,7 +141,12 @@ patient worlds within each program, so that a record program's draws on several 
 once. Tabular cohorts already cluster by spec and designed draws keep their world clusters, so
 without record-program draws the two intervals are equal. The two-stage cluster-bootstrap
 interval (`ci_low`, `ci_high`, `p_value`, and `p_holm`, its own Holm family) is reported as a
-secondary interval, conditional on the split's programs. The round, progress, and reserve
+secondary interval, conditional on the split's programs. Every p-value is two-sided. An interval
+or p-value needs at least two top-level clusters (programs, or specs and worlds); with fewer it is
+reported as `—` and stays out of the Holm adjustment. In the reserve's pool, record programs and
+the designed draws of `test_iid` and `test_shift` share worlds; the program-level index treats
+each record program and each designed-draw world as its own top-level cluster, a nested
+approximation to the crossed design. The round, progress, and reserve
 reports show the program-level interval first; breakdown tables show the cluster-bootstrap
 interval, with the program-level one in the summary JSON. Results are also broken down by tag, DL
 bucket, feature-count bucket, and context size, and in the user and unsealed reports by
@@ -168,10 +181,14 @@ sizes do not add to it), and a difference with fewer than five is marked too sma
 challenger's feedback has no section labels or paired differences.
 
 **Baseline settings.** The rounds' baselines read three settings files:
-`benchmarks/prior_rounds/baseline_hparams_raw_x.json` (raw-X suite, tabular cohorts),
+`benchmarks/prior_rounds/baseline_hparams_raw_x_round_NN.json` (raw-X suite, tabular cohorts;
+round N's own file, which round N's methods file names, so a later round's tuning never replaces
+it; until it exists, `evaluate` scores the visible val split with the interim
+`benchmarks/prior_rounds/baseline_hparams_raw_x.json`),
 `benchmarks/prior_rounds/baseline_hparams_text_stream.json`, and
 `benchmarks/prior_rounds/baseline_hparams_explicit.json` (heldout cohorts; the explicit suite on
-`multimodal_presence_chunks64_2026-12-10`). The single run's `benchmarks/baseline_hparams*.json`
+`multimodal_presence_chunks64_rich_2026-12-11`, every 64-token note chunk up to 2,048 per patient,
+failing closed below 95% retention). The single run's `benchmarks/baseline_hparams*.json`
 stay pinned by its pre-registration. `prereg` and `seal-run` (test and reserve) refuse unless
 every file is `validation_tuned`; `evaluate` scores val with interim settings and prints a note.
 `scripts/tune_cate_baselines.py` tunes them with
@@ -195,7 +212,8 @@ python scripts/tune_cate_baselines.py run --grid benchmarks/prior_rounds/baselin
 ```
 
 Each run writes `report.md`, `report.json`, and per suite `baseline_hparams_selected_<suite>.json`
-(status `validation_tuned`; its rule names the settings file it replaces) and
+(status `validation_tuned`; its rule names the settings file it is installed as: round N's
+`baseline_hparams_raw_x_round_NN.json` for raw-X) and
 `baseline_provenance_<suite>.json` (schema `oci_baseline_provenance_v1`, `oci/rounds/provenance.py`).
 The provenance record ties the selected file's SHA-256 to the suite and its source, the grid's
 path and SHA-256, the SHA-256 of `report.json`, and the inputs, read from the tuning reader rather
@@ -210,7 +228,7 @@ before `prereg` and commit them:
 
 ```bash
 # Raw-X, every round (NN is the val split's round):
-cp OUT/baseline_hparams_selected_raw_x.json benchmarks/prior_rounds/baseline_hparams_raw_x.json
+cp OUT/baseline_hparams_selected_raw_x.json benchmarks/prior_rounds/baseline_hparams_raw_x_round_NN.json
 cp OUT/baseline_provenance_raw_x.json benchmarks/prior_rounds/baseline_provenance/raw_x_round_NN.json
 # Heldout suites, once:
 cp OUT/baseline_hparams_selected_text_stream.json benchmarks/prior_rounds/baseline_hparams_text_stream.json
@@ -219,15 +237,16 @@ cp OUT/baseline_hparams_selected_explicit_multimodal.json benchmarks/prior_round
 cp OUT/baseline_provenance_explicit_multimodal.json benchmarks/prior_rounds/baseline_provenance/explicit_multimodal.json
 ```
 
-The settings file carries no round. When a round's fresh raw-X tuning selects the same settings
-as an earlier round, the file is unchanged and only the round's new provenance record is added.
 For every settings file the round's methods file references, `prereg` refuses unless the
 installed record names that file's grid suite, source, and settings file and the approved grid
 (`benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json`) at its current SHA-256. The
-record must match the installed file's SHA-256 and the current inputs: round N's visible val
-tabular manifest for raw-X, and the validation arm's designed inputs for the heldout suites. A
-stale raw-X record from another round, another val manifest, changed designed draws, a changed
-grid, or a substituted settings file is refused. Part B pins the verified evidence
+record must match the installed file's SHA-256, the baseline preprocessing of now
+(`context_preprocessor_v2`), and the current inputs: round N's visible val tabular manifest for
+raw-X, and the validation arm's designed inputs for the heldout suites; and the methods entry
+must use its grid suite's featurizer (kind, factory, and keyword arguments). A stale raw-X record
+or settings file from another round, the interim raw-X file, another val manifest, changed
+designed draws, a changed grid, other preprocessing, another featurizer, or a substituted
+settings file is refused. Part B pins the verified evidence
 (`baseline_provenance`). `seal-run` checks it before predicting, and the sealed run's protocol
 check recomputes it and refuses when it differs from Part B.
 
@@ -261,10 +280,15 @@ Each library is loaded as training loads it (its declared plugins only) and meas
 - **Effective inputs** (the first 500 draws): each base column is permuted with its missingness mask
   and level indicators and the mechanism recomputed with every sample statistic of the original
   evaluation fixed (standardizations, quantile thresholds and knots, the final standardization, and
-  the treatment and outcome intercepts). A column is effective for treatment, control risk, or the
-  effect when the RMS change exceeds 0.01, 0.01, or 0.005, and a confounder by function when it is
-  effective for both of the first two. Correlated inputs make some permutations unrealistic, so
-  this is functional sensitivity, not a causal role.
+  the treatment and outcome intercepts). A column is effective for treatment or control risk when
+  the RMS change in propensity or control risk exceeds 0.01, and a confounder by function when it
+  is effective for both. It is effective for the effect (`d_*`) when it moves the effect equation:
+  the RMS change in the standardized effect score exceeds 0.05 and the RMS change in the risk
+  difference through the effect equation alone (treatment and outcome scores held at their
+  original values) exceeds 0.005. The total risk-difference change also moves through baseline
+  risk under a nonlinear link (and clipping under the `rd` link), so it is reported separately
+  (`rd_*`) and never makes an outcome input an effect input. Correlated inputs make some
+  permutations unrealistic, so this is functional sensitivity, not a causal role.
 - **Realized behavior**: the intended effect regime against zero, constant, one-sign, and
   sign-changing risk differences `D = true_y1 - true_y0`; the spread and tails of `D`, propensity
   spread, clipping, overlap, substantial crossover (at least 5% of rows below −0.01 and 5% above
@@ -280,9 +304,12 @@ Each library is loaded as training loads it (its declared plugins only) and meas
   with their own denominators), and P stratum.
 - **Stream B**: library mechanisms bound to simulated longitudinal records as Stage-3 training binds
   them (`synthetic_data.longitudinal._library_presence_mechanism`, every episode drawing from the
-  library): attempted, bound, and fallback episodes, binding success by distinct inputs and source,
-  presence reads, and realized diversity; the training share is the multimodal preset's library
-  probability times the bound rate.
+  library): attempted, bound, and fallback episodes, binding success by distinct inputs and source
+  (a named draw is one the library's `named_label` recognizes, as training labels it), presence
+  reads, and realized diversity; the training share is the Stream-B library probability training
+  uses times the bound rate: the round's `MultimodalTabularPFN_programs_roundNN` preset's, or, for
+  a round without one, the library's `stream_b.library_prob` (0.5 when absent), as
+  `scripts/train_programs_round.sh` passes it.
 
 Sampling uses generators of its own and wraps the library sampler without changing what it
 draws, so no training stream changes. Shares carry Wilson 95% intervals and differences Newcombe
@@ -294,10 +321,18 @@ and `comparison.md` for `--against`) hold expression structures and named-progra
 are prior-designer material. A saved profile records the library and plugin hashes, the presets,
 the git commit, and a hash of the profiler and sampler sources; it is reused while all of them and
 the settings match (`--fresh` recomputes), and `library check` reports it as `current`, `stale`
-(with the reasons), or `missing`. Comparisons refuse profiles drawn at different counts or seeds.
-From round 2, `library freeze --round N` refuses a library without a current profile
-(`round_NN.json`) and a saved comparison (`comparison.json`) that sets it against round N−1's
-frozen library: run `library profile --round N --against N-1` on the committed library first.
+(with the reasons: library, plugin, code, the round's tabular or multimodal preset, or the update
+policy's SHA-256), or `missing`, and whether it is a complete freeze audit. Comparisons refuse
+profiles with different settings (counts, seeds, or definitions), skipped layers, presets, or
+profiler code. With `--against`, every `--library` file is a candidate, round N−1's own file
+included (as `unchanged=PATH`; its profile is computed once), and `baseline_round_MM` is the
+baseline's reserved label. From round 2, `library freeze --round N` refuses a library unless its
+profile (`round_NN.json`) is current and complete (every layer, the round's own
+`SparseTabularCausalPFN_programs_roundNN` preset, the default counts and definitions at one of
+the policy's seed sets, and the current `update_policy.json`), and a saved comparison
+(`comparison.json`) sets it against round N−1's frozen library under the same policy, settings,
+presets, and code without rejecting it: add the round's tabular preset, then run
+`library profile --round N --against N-1` on the committed library.
 
 The update policy (`benchmarks/prior_rounds/update_policy.json`, schema
 `oci_prior_update_policy_v1`, provisional) is the prior designer's rule for turning feedback into a
@@ -308,8 +343,12 @@ intermediate setting, and a role-only ablation, judged by the target bands; in l
 of 2 or 5 percentage points in each selected weakness's event), target bands with tolerances, guardrails, event definitions, exploration and
 confirmation seeds, a replay budget, and a map from feedback tags to profiled events. The profiler
 reads its event definitions, tolerances, and seeds, scores each candidate's distance outside the
-target bands and its guardrails against the baseline, and orders the candidates by the rule in
-`comparison.md`. The policy and profiles never enter `program.json` or a clean room. A library
+target bands, its functional counterparts, and its guardrails against the baseline, and orders the
+candidates by the rule in `comparison.md`. A target that moves toward its band needs its
+counterpart to move by the target's direction of change times the counterpart's `direction`
+(`same` or `opposite`), strictly unless the target gives a `functional_slack`; a candidate
+missing a target, guardrail, or needed counterpart (a skipped layer) is incomplete and rejected.
+The policy and profiles never enter `program.json` or a clean room. A library
 refuses a record-kind named program; record programs enter a library only through its `stream_c`
 section, which Stage-3 Stream C (rich-records corpora) reads ([tabular PFN](tabular_pfn.md),
 [longitudinal model](longitudinal_model.md)). The designer's instructions and the update policy
@@ -347,19 +386,24 @@ operating system rather than by hooks or instructions:
   refuses pipes, `&&`, `;`, redirections, and substitutions, and allows writes only in the room
   outside `inputs/` and `run`.
 - The prior designer works in a shallow clone of the committed `HEAD` on local disk
-  (`designer/round_NN/`, with the aggregate feedback copied in) under Claude Code's OS sandbox
-  (bubblewrap). Its shell commands cannot read the challenger and reserve rooms, the workspace's
-  `.barrier/` state, the sealed root, the main checkout's test and reserve inputs (and every
-  directory under a `SEALED` marker), other sessions' task outputs, or Claude Code's
-  transcripts and history; its file tools reach only the clone and may not edit `.claude/`,
-  `oci/rounds/`, the agent instructions, `program.json`, or the ledgers. After the session the
+  (`designer/round_NN/`, with the designer's aggregate feedback files, `*_designer.md`, copied
+  in) under Claude Code's OS sandbox (bubblewrap). Its shell commands cannot read the challenger
+  and reserve rooms, the workspace's `.barrier/` state, the sealed root, the main checkout's
+  test and reserve inputs (and every directory under a `SEALED` marker), its visible val splits'
+  per-spec results (`artifacts/prior_rounds/*/val/`), its feedback directory, other sessions'
+  task outputs, or Claude Code's transcripts and history; its file tools reach only the clone
+  and may not edit `.claude/`, `oci/rounds/`, the agent instructions, `program.json`,
+  `update_policy.json`, or the ledgers, which are also read-only in the clone and denied to the
+  shell's writes by exact path (sandbox `denyWrite`). After the session the
   launcher writes the clone's changes as a patch (`.barrier/designer_round_NN.patch`), and
   `barrier apply --round N` applies it to the main checkout's working tree for the commit gate.
 - `barrier selftest` runs one cheap Haiku session per role against sentinel files: reads,
-  listings, writes, and `./run` calls that must be refused, and ones that must work. It decides
-  each probe from the sessions' recorded tool calls and results, never from an agent's report,
-  fails if any forbidden sentinel's text reached a session, and records the outcome in the
-  workspace. `barrier run` refuses unless a passing self-test from the last 24 hours matches the
+  listings, writes, and `./run` calls that must be refused, and ones that must work (for the
+  designer, among others, reading a sentinel `val/results.json` and a shell `chmod` and write of
+  the clone's `update_policy.json`). It decides each probe from the sessions' recorded tool calls
+  and results and from the probed files as they are after the sessions (before the rooms are
+  removed), never from an agent's report, fails if any forbidden sentinel's text reached a
+  session, and records the outcome in the workspace. `barrier run` refuses unless a passing self-test from the last 24 hours matches the
   installed Claude Code version and the barrier code.
 
 ## Setup on a machine
@@ -377,8 +421,8 @@ operating system rather than by hooks or instructions:
   run checks that each scored arm's manifest carries it, so the freeze is not rerun once a test
   arm exists. Record programs reuse the rendered corpora at no further LLM cost.
 - Stage 3 needs the format-3 `mmai_v23` cache built from 64-token note chunks, since the
-  rounds' Stage 3 and explicit-feature methods use the `multimodal_presence_chunks64_2026-12-10`
-  preset ([note units](longitudinal_model.md)): `NOTE_CHUNK_TOKENS=64
+  rounds' Stage 3 and explicit-feature methods use 64-token chunks (the
+  `multimodal_presence_chunks64_rich_2026-12-11` preset, [note units](longitudinal_model.md)): `NOTE_CHUNK_TOKENS=64
   OUTPUT_DIR=artifacts/mmai_v23_multimodal_cache_chunks64 ./scripts/prepare_mmai_v23_cache_h200.sh`
   on the GPU host, before Stage 3 starts. Stage 3 stops at once on a cache built with other
   units.
@@ -454,7 +498,7 @@ On a new setup, round 1 runs in this order:
 | `$OCI_ROUNDS_WORKSPACE/` (default `/tmp/oci_rounds`) | Clean rooms, the designer's clone, and `.barrier/` (self-test record, `./run` logs, designer patches) |
 | `benchmarks/prior_rounds/burned/round_NN/` | Folded programs and plugins |
 | `benchmarks/prior_rounds/methods_round_NN.json` | Each round's methods file |
-| `benchmarks/prior_rounds/baseline_hparams_{raw_x,text_stream,explicit}.json` | The rounds' baseline settings |
+| `benchmarks/prior_rounds/baseline_hparams_{raw_x_round_NN,text_stream,explicit}.json` | The rounds' baseline settings (`baseline_hparams_raw_x.json`: the interim raw-X settings) |
 | `benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json` | Their tuning grid |
 | `benchmarks/prior_rounds/baseline_provenance/{raw_x_round_NN,text_stream,explicit_multimodal}.json` | The installed tuning provenance of the settings files |
 | `benchmarks/rounds_ledger.jsonl` | Append-only, float-free ledger |

@@ -54,6 +54,8 @@ def test_layout_counts_and_manifest(corpus):
     assert m["schema_version"] == "rich_records_v1" and m["contract_version"] == "record_realism_v1"
     assert m["writer"]["family"] == "fake"
     assert m["counts"]["patients_planned"] == 40 and m["counts"]["patients_kept"] == 40
+    assert m["drop_rule"]["met"] and m["drop_rule"]["drop_fraction"] == 0.0 and m["drop_rule"]["max_drop_fraction"] == 0.1
+    assert not (out / "drop_report.json").exists()
     assert m["counts"]["notes_kept"] == m["counts"]["notes_checked"] > 600
     assert set(m["measurement"]["qc_pass_rate_final"]) == set(CHECKS)
     assert all(v == 1.0 for v in m["measurement"]["qc_pass_rate_first_response"].values())
@@ -201,11 +203,13 @@ def test_documented_values_recompute_from_the_record(corpus):
                            for f in r["pros"]]
                 assert d["pro_fatigue"] == fatigue[-1][("fatigue", "severity")]
                 assert abs(d["pro_pain_mean"] - np.mean([f[("general_pain", "severity")] for f in fatigue])) < 1e-6
-                assert d["has_pro_modality"] == 1 and d["pro_recency_days"] == -r["pros"][-1]["day_from_index"]
+                recent = [f["day_from_index"] for f in r["pros"] if f["day_from_index"] >= -180]
+                assert d["has_pro_modality"] == 1 and d["pro_recency_days"] == (-recent[-1] if recent else 180)
             else:
                 assert _missing(d["pro_fatigue"]) and d["has_pro_modality"] == 0 and d["pro_recency_days"] == 180
-            outpatient = sum(1 for e in r["encounters"] if e["setting"] == "outpatient")
-            assert abs(d["pro_completion_rate"] - min(2.0, len(r["pros"]) / (outpatient + 4))) < 1e-6
+            outpatient = {e["day_from_index"] for e in r["encounters"] if e["setting"] == "outpatient"}
+            assert len(outpatient) == sum(1 for e in r["encounters"] if e["setting"] == "outpatient")
+            assert abs(d["pro_completion_rate"] - min(2.0, len(r["pros"]) / (len(outpatient) + 4))) < 1e-6
             assert d["polypharmacy"] == int(d["medication_count"] >= 5)
             assert d["frailty_count"] == sum(d[k] for k in ("falls", "weight_loss", "adl_help", "cognitive",
                                                              "incontinence", "slow_gait", "limited_support",
@@ -270,7 +274,14 @@ def test_repairs_restarts_and_drops(tmp_path):
     cfg = GenerateConfig(output=out, question_ids=["lung_q02"], patients_per_cohort=4, shard_size=4, workers=1,
                          max_repairs=1, max_restarts=1)
     stuck_id = simulate_patient(build_cohorts(["lung_q02"])[0], 2, cfg.seed).patient_id
-    m = generate(cfg, _FlakyWriter(stuck=(stuck_id, 1)), log=lambda _m: None)
+    # One of four patients dropped breaks the 10% drop rule: no manifest, a drop report instead.
+    with pytest.raises(SystemExit, match="dropped more than 10%"):
+        generate(cfg, _FlakyWriter(stuck=(stuck_id, 1)), log=lambda _m: None)
+    assert not (out / "manifest.json").exists()
+    m = json.loads((out / "drop_report.json").read_text())
+    assert m["drop_rule"]["cohorts"]["lung_q02"] == {"patients": 4, "dropped": 1, "drop_fraction": 0.25,
+                                                     "met": False}
+    assert not m["drop_rule"]["met"] and m["drop_rule"]["kept_fraction_by_planned_notes"]
     assert m["counts"]["patients_kept"] == 3
     assert m["measurement"]["qc_pass_rate_first_response"]["structure"] < 0.01
     assert m["measurement"]["qc_pass_rate_final"]["structure"] > 0.95

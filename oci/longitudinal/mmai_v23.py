@@ -19,7 +19,9 @@ Provides:
      ``--note-chunk-tokens N`` builds the units as clause-aware chunks of at most ``N``
      tokens (``note_chunks``) encoded without truncation; the manifest records ``N``
      (``0``: clauses), and Stage-3 training refuses a cache whose ``N`` differs from its
-     feature preset's ``note_chunk_tokens``.
+     feature preset's ``note_chunk_tokens``. Every note needs a day (``--undated-note-days``,
+     default ``error``; ``synthetic_spacing`` gives undated notes the 30-day fill and the
+     manifest records the policy).
   4. Fast GPU-accelerated on-the-fly causal study re-equater (``MMAIv23EpisodeStore``) that
      samples within-cancer (65%) or pan-cancer (35%) cohorts, computes strictly context-only
      chunked spherical k-means MaxSim (``< 50 MB`` VRAM), and re-equates diverse causal DGPs
@@ -76,6 +78,7 @@ from .model import _BIDIRECTIONAL_MODELS, _fit_lexical_basis
 from .note_chunks import encode_mask_anchors_lossless, encode_pooled_lossless, make_note_chunker
 from .note_numbers import (
     CLINICAL_NUMERIC_FACTOR_NAMES,
+    UNDATED_NOTE_DAY_POLICIES,
     NoteNumericStreamData,
     chunk_cohort_notes,
     chunk_number_mentions,
@@ -83,6 +86,7 @@ from .note_numbers import (
     encode_masked_number_templates,
     extract_sentence_number_mentions,
     note_clauses_with_notes,
+    note_relative_days,
     parse_clinical_numeric_factors_from_notes,
     project_cached_num_km,
     project_dedup_tfidf_from_dense,
@@ -655,31 +659,6 @@ def _parse_iso_day(date_val: Any) -> float | None:
         return None
 
 
-def _note_relative_days(notes: list[dict[str, Any]]) -> list[float]:
-    """Extract note timestamps as days relative to index (<=0), supporting ``day_from_index`` or ISO ``date``."""
-    rel_days: list[float] = []
-    iso_days: list[float] = []
-    for n in notes:
-        raw_rel = n.get("day_from_index")
-        if raw_rel is not None:
-            try:
-                d = float(raw_rel)
-                if math.isfinite(d):
-                    rel_days.append(d)
-                    continue
-            except (TypeError, ValueError):
-                pass
-        d_iso = _parse_iso_day(n.get("date"))
-        if d_iso is not None:
-            iso_days.append(d_iso)
-    if rel_days:
-        return sorted(rel_days)
-    if iso_days:
-        max_d = max(iso_days)
-        return sorted(d - max_d for d in iso_days)
-    return []
-
-
 def _note_event_type_index(note: dict[str, Any]) -> int:
     """Index of ``note['event_type']`` in ``_EVENT_TYPES_ORDER`` (``-1`` for any other type)."""
     et = str(note.get("event_type") or "").lower()
@@ -752,21 +731,23 @@ def _timeline_features_from_parts(
 
 
 def extract_note_timeline_features(
-    notes: list[dict[str, Any]], *, use_day_from_index: bool = False
+    notes: list[dict[str, Any]], *, use_day_from_index: bool = False, undated_note_days: str = "error"
 ) -> np.ndarray:
     """Compute 16 safe operational chart-timeline features (zero clinical/oracle leakage).
 
     Columns 9-11 (span, notes in the last 90 and 180 days) read note days. By default
     (``use_day_from_index=False``) only ISO ``date`` fields count, so notes that carry only
     ``day_from_index`` give zeros there. ``use_day_from_index=True`` (the
-    ``multimodal_presence_2026-12-09`` feature preset) reads ``day_from_index`` first and
-    falls back to ISO dates (see :func:`_note_relative_days`).
+    ``multimodal_presence_2026-12-09`` feature preset) reads the days of
+    :func:`note_numbers.note_relative_days`: every note's ``day_from_index``, or every note's
+    ISO date, with ``undated_note_days`` (``note_numbers.compute_note_days``'s ``undated``
+    policy) deciding records with notes without a usable day.
     """
     if len(notes) == 0:
         return np.zeros(TIMELINE_META_DIM, dtype=np.float32)
     type_index = [_note_event_type_index(n) for n in notes]
     words = [len(str(n.get("text") or "").split()) for n in notes]
-    days = _note_relative_days(notes) if use_day_from_index else _note_iso_days(notes)
+    days = note_relative_days(notes, undated=undated_note_days) if use_day_from_index else _note_iso_days(notes)
     return _timeline_features_from_parts(type_index, words, days)
 
 
@@ -775,14 +756,18 @@ def extract_note_timeline_and_cadence_features(
     numeric_mention_count: int = 0,
     *,
     use_day_from_index: bool = True,
+    undated_note_days: str = "error",
 ) -> np.ndarray:
     """Compute 26-d note timeline + burstiness/cadence/dropoff features.
 
-    The 10 cadence columns always use :func:`_note_relative_days`; ``use_day_from_index``
-    applies to the 16 timeline columns (see :func:`extract_note_timeline_features`).
+    The 10 cadence columns always use :func:`note_numbers.note_relative_days` (with the
+    ``undated_note_days`` policy); ``use_day_from_index`` applies to the 16 timeline columns
+    (see :func:`extract_note_timeline_features`).
     """
-    base16 = extract_note_timeline_features(notes, use_day_from_index=use_day_from_index)
-    days = _note_relative_days(notes)
+    base16 = extract_note_timeline_features(
+        notes, use_day_from_index=use_day_from_index, undated_note_days=undated_note_days
+    )
+    days = note_relative_days(notes, undated=undated_note_days)
     cad10 = np.asarray(
         note_cadence_stats(days, numeric_mention_count=numeric_mention_count), dtype=np.float32
     )
@@ -1628,6 +1613,7 @@ def prepare_v23_cache(
     device: str = "cuda",
     num_io_threads: int = 16,
     note_chunk_tokens: int = 0,
+    undated_note_days: str = "error",
 ) -> dict[str, Any]:
     """Build memory-mapped frozen TinyOncBERT + numeric/note/lexical + factor cache for MMAI v23.
 
@@ -1635,8 +1621,13 @@ def prepare_v23_cache(
     patient immediately once all of their notes arrive so peak host RAM stays low (<2 GB).
     By default excludes every patient read by TinyOncBERT (``train_unseen`` only) while
     preserving ``validation`` and ``test`` splits cleanly for zero-shot evaluation.
+    ``undated_note_days`` is ``note_numbers.compute_note_days``'s ``undated`` policy for the
+    cached note days (``"error"``: a patient with a note without a usable day stops the build);
+    the manifest records it.
     """
     t0 = time.monotonic()
+    if undated_note_days not in UNDATED_NOTE_DAY_POLICIES:
+        raise ValueError(f"undated_note_days must be one of {UNDATED_NOTE_DAY_POLICIES}")
     note_chunk_tokens = int(note_chunk_tokens)
     if note_chunk_tokens < 0 or note_chunk_tokens > int(sent_max_length):
         raise ValueError(f"note_chunk_tokens must be in [0, sent_max_length={sent_max_length}]")
@@ -1773,6 +1764,7 @@ def prepare_v23_cache(
                     numeric_min_chars=5,
                     balanced=True,
                     note_units=units,
+                    undated_note_days=undated_note_days,
                 )
                 sents = [c for c, _, _ in clauses_meta]
                 s_nidxs = [ni for _, ni, _ in clauses_meta]
@@ -2042,6 +2034,7 @@ def prepare_v23_cache(
         "min_sentence_chars": min_sentence_chars,
         "note_chunk_tokens": note_chunk_tokens,
         "sent_max_length": int(sent_max_length),
+        "undated_note_days": undated_note_days,
         "timeline_meta_dim": TIMELINE_META_DIM,
         "cancer_groups": list(CANCER_GROUPS),
         "vocab": vocab,
@@ -3494,6 +3487,13 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Text units as clause-aware chunks of at most this many tokens, encoded without "
         "truncation (0: legacy clauses)",
     )
+    pr.add_argument(
+        "--undated-note-days",
+        default="error",
+        choices=UNDATED_NOTE_DAY_POLICIES,
+        help="Notes without a usable day: error (default) stops the build; synthetic_spacing gives "
+        "them the 30-day fill (recorded in the manifest)",
+    )
     pr.add_argument("--flush-patients", default=256, type=int)
     pr.add_argument("--max-patients-per-split", default=None, type=int)
     pr.add_argument("--num-io-threads", default=16, type=int)
@@ -3572,6 +3572,7 @@ def main(argv: list[str] | None = None) -> None:
             device=args.device,
             num_io_threads=args.num_io_threads,
             note_chunk_tokens=args.note_chunk_tokens,
+            undated_note_days=args.undated_note_days,
         )
         print(json.dumps({"splits": manifest["splits"], "elapsed_s": manifest["elapsed_s"]}, indent=2))
     elif args.cmd == "rebuild-factors":

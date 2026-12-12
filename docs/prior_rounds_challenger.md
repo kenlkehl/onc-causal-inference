@@ -45,6 +45,12 @@ context columns. For example, columns of two different contexts are never docume
 and a context's columns cannot be drawn on an arm without that context. `submit` refuses a
 record program that no record type supports, without counting the submission.
 
+A record program reads a categorical column (type `categorical` in the schema below, with
+numbered levels) one level at a time, `{"op": "col", "name": ..., "level": j}` with `j` below its
+level count, and reads every other column (binary, ordinal, count, continuous) by value, without
+`level`. `submit` refuses, without counting the submission, a record program that reads a
+categorical column by value or another column by level.
+
 ## Round rules
 
 * **Targets and cap.** `targets` in `program.json` gives the round's numbers of tabular and record
@@ -280,10 +286,10 @@ query patients. Each program adds a few independent draws per corpus.
 | `pro_fatigue_slope` | continuous | no | longitudinal, pros_only | Least-squares slope of fatigue severity over form days, in points per 30 days; 0 with fewer than two forms on different days. |
 | `pro_dropoff_60d` | continuous | no | longitudinal, pros_only | PRO forms on days -60 to -1 minus half the forms on days -180 to -61 (negative = recent drop-off). |
 | `pro_burst_14d` | count | yes | longitudinal, pros_only | Largest number of PRO form days within any 15-day window. |
-| `pro_completion_rate` | continuous | no | longitudinal | Distinct PRO form days / (outpatient visits + 4), capped at 2 (needs the encounter modality). |
+| `pro_completion_rate` | continuous | no | longitudinal | Distinct PRO form days / (distinct outpatient-encounter days + 4), capped at 2 (needs the encounter modality). |
 | `has_pro_modality` | binary | no | longitudinal, pros_only | 1 when the patient completed any PRO-CTCAE form. |
 | `pro_count_180` | count | yes | longitudinal, pros_only | Distinct PRO form days on days -180 to -1. |
-| `pro_recency_days` | count | yes | longitudinal, pros_only | Days from the most recent PRO form to index; 180 when the patient completed no form. |
+| `pro_recency_days` | count | yes | longitudinal, pros_only | Days from the most recent PRO form on days -180 to -1 to index; 180 when there is none. |
 
 ## Disease-feature columns (per context)
 

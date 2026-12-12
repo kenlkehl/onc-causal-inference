@@ -212,7 +212,9 @@ notes a 30-day spacing ending on day zero and flags it
 (`synthetic_30_day_spacing`). The note encoder refuses notes without a usable day
 (`compute_note_days`); the undated default is its one caller that passes the encoder's 30-day
 fill for the note stream's days (`undated="synthetic_spacing"`), and those methods carry the
-`note_timing: "undated"` flag. Before any prediction, each Stage-2 catalog variant
+`note_timing: "undated"` flag. The note timeline and cadence columns read days by the same rule
+and refuse undated notes, so in the undated default the script gives their day-reading columns
+no days (zero span, recent-note counts, and cadence; `note_meta_blocks`). Before any prediction, each Stage-2 catalog variant
 must have its file in every outer fold (a variant with none is skipped and
 reported; partial coverage stops the run), and each method's out-of-fold
 predictions must cover every patient exactly once with finite values before they
@@ -251,7 +253,8 @@ authenticated by the Databricks CLI login of `--databricks-profile`, default
 `unity-gateway`). It should be a model family used nowhere in training or
 tuning, and one writer with one set of sampling settings writes the validation
 arm and both test arms. The writer guard checks the served model before any
-request: it always refuses Nemotron, Gemma, gpt-oss, and Qwen-family models,
+request: it always refuses Nemotron, Gemma, gpt-oss, and Qwen-family models
+(by served name, by the `root` a name aliases, and by each response's `model`),
 accepts Claude and Inkling models, and accepts any other family only when it is
 declared with `--allow-other-writer`; the identity it records goes into each
 corpus manifest. Four generators produce each arm in the Suite 2 row schema:
@@ -303,7 +306,8 @@ exhausted, default 2), `--workers` (concurrent patients, default 32),
 patient whose note still fails QC after its restarts is dropped; a corpus
 renders further blocks of patients until it has its kept patients, and its
 `drop_rule_met` flag records whether at most 10% of the rendered patients were
-dropped. The `report` subcommand prints, per rendered corpus, the
+dropped. `finalize` and `verify` refuse an arm with a corpus that dropped more
+than 10% (the arm manifest's `drop_rule` lists each corpus's drop fraction). The `report` subcommand prints, per rendered corpus, the
 first-attempt fact pass rate, repairs by reason, restarts, drops, truncations,
 tokens, notes per kept patient, planned notes per patient, the kept fraction by
 planned-note-count bucket, patients per hour, and the kept patients' notes and
@@ -346,7 +350,25 @@ Both factories:
   rows;
 * add a cross-fitted AIPW ATE interval (5 folds by default, `crossfit_folds: 0`
   turns it off), which re-conditions the head on context folds and reuses the
-  cohort's label-free features.
+  cohort's label-free features;
+* under a feature preset with a retention floor (`min_chunk_retention > 0`:
+  `multimodal_presence_chunks64_rich_2026-12-11`, the prior rounds' explicit
+  features and the round-1 Stage-3 recipe's preset), count each patient's kept
+  and total note chunks under the preset's 2,048-unit cap and stop with a
+  `ValueError` unless 90% of the cohort's context and query patients keep 95% of
+  them (`note_numbers.check_chunk_retention`), on `longitudinal`, `notes_only`,
+  and every other corpus. The error gives the cohort's retention quantiles; on
+  sealed tiers `predict` replaces it with counts only (`METHOD: note-unit
+  retention check failed: N of M patients below 95% retention; cap K`) and drops
+  the original exception.
+
+`predict` writes each such cohort's retention summary beside its predictions
+(`cohorts/<digest>.features.json`, outside the prediction digest; the same for
+the `explicit_multimodal` featurizer of a baseline suite) and, when a method is
+frozen, the aggregate in `feature_report.json` (cohorts, cohorts and patients
+truncated, the lowest, median, and highest cohort `p10`, the lowest patient
+retention, and the largest 90th percentile of chunks per patient). The console
+shows the counts, and on unsealed tiers the lowest and median cohort `p10`.
 
 TinyOncBERT encodes one patient at a time, and the encodings are cached for the
 current corpus. A patient's encoding therefore depends only on that patient,
@@ -432,7 +454,7 @@ oracle, in one of two forms, named by the methods file's `covariates`:
 
 | `covariates` | Methods file | Run kind | Covariates |
 |---|---|---|---|
-| `documented` | `benchmarks/sealed_ceiling_documented_2026-12-09.json` | `documented_covariate_ceiling` | What a perfect reader of the record would extract: raw documented note characteristics (including explicit SES variables, with undocumented values masked), plus generic input-derived `patient_summary_vector` (220-d), `patient_presence_vector` (64-d), and 26-d note timeline/cadence (with `pros_only` restricted strictly to PRO-modality features and `longitudinal_no_pros` excluding PROs) |
+| `documented` | `benchmarks/sealed_ceiling_documented_2026-12-09.json` | `documented_covariate_ceiling` | What a perfect reader of the record would extract: raw documented note characteristics (including explicit SES variables, with undocumented values masked, and the six note-contact counts that telephone, portal, nursing, and social-work notes state: `phone_contact_count_180`, `triage_call_count_90`, `portal_message_count_180`, `nursing_contact_count_180`, `social_work_note_count_180`, `days_since_triage_call`), plus generic input-derived `patient_summary_vector` (220-d), `patient_presence_vector` (64-d), and 26-d note timeline/cadence (with `pros_only` restricted strictly to PRO-modality features and `longitudinal_no_pros` excluding PROs) |
 | `engineered` | `benchmarks/sealed_ceiling_engineered_2026-12-09.json` | `engineered_covariate_ceiling` | Every column except identifiers (`patient_id`, `patient_index`, `is_query`), documentation flags, and latent variables (`latent_*`, which no record states): raw values plus derived clinical/SES indices (`ses_barrier_score`, CrCl, frailty, bands) and observed modality/presence summaries (strictly generator-matched on `longitudinal_no_pros` and `pros_only`) |
 
 The gap between the ordinary run and the documented ceiling is accuracy lost
