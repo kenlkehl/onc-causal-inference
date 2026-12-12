@@ -145,12 +145,17 @@ class PatientSim:
 
     def weight_loss_pct(self, day: int) -> float:
         """Percent loss of latent body weight over the 180 days before ``day``."""
-        ref = latent_weight(self.latent, self.static.height_cm, day - 180)
-        return float(100 * (ref - latent_weight(self.latent, self.static.height_cm, day)) / ref)
+        return weight_loss_pct_on(self.latent, self.static.height_cm, day)
 
     def weight_loss_on(self, day: int) -> int:
         """1 when the patient has lost more than 5% of body weight over the six months before ``day``."""
         return int(self.weight_loss_pct(day) > 5)
+
+
+def weight_loss_pct_on(latent: Latent, height_cm: int, day: int) -> float:
+    """Percent loss of latent body weight over the 180 days before ``day``."""
+    ref = latent_weight(latent, height_cm, day - 180)
+    return float(100 * (ref - latent_weight(latent, height_cm, day)) / ref)
 
 
 def latent_weight(latent: Latent, height_cm: int, day) -> np.ndarray | float:
@@ -439,11 +444,10 @@ def simulate_patient(cohort: CohortSpec, index: int, seed: int) -> PatientSim:
                 if d + k <= WINDOW_END:
                     fever_days.add(int(d + k))
 
-    # Daily weight: loss accelerates after onset. The documented deficit holds on the index day.
+    # Daily weight: loss accelerates after onset. The latent loss is the one at the index; the documented
+    # deficit is set once the visits are known (the last oncology clinic note's day).
     weights = latent_weight(latent, static.height_cm, DAYS)
-    ref = latent_weight(latent, static.height_cm, -180)
-    latent.weight_loss_pct_6mo = float(100 * (ref - latent_weight(latent, static.height_cm, 0)) / ref)
-    static.deficits["weight_loss"] = int(latent.weight_loss_pct_6mo > 5)
+    latent.weight_loss_pct_6mo = weight_loss_pct_on(latent, static.height_cm, 0)
 
     features = {}
     for f in cohort.features:
@@ -666,6 +670,10 @@ def simulate_patient(cohort: CohortSpec, index: int, seed: int) -> PatientSim:
     pros = _pros(r_pro, latent, static, symptoms, clinic_days, consult, stays)
 
     visits.sort(key=lambda v: (v.day, _KIND_ORDER[v.kind], v.subtype))
+    # The documented weight-loss deficit is the one the last oncology clinic note states (the day the documented
+    # ECOG comes from); notes end before the index, so the index-day loss is never written.
+    last_onc = max(v.day for v in visits if v.kind in ("oncology_consult", "oncology_progress"))
+    static.deficits["weight_loss"] = int(weight_loss_pct_on(latent, static.height_cm, last_onc) > 5)
     return PatientSim(
         cohort=cohort, index=index, patient_id=patient_id, latent=latent, static=static, features=features,
         diagnosis_day=diagnosis, consult_day=consult, visits=visits, stays=stays, labs=lab_values,

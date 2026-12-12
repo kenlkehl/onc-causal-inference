@@ -434,6 +434,17 @@ def _program_fields(
     return out
 
 
+def _program_tags(record: Mapping[str, Any], program_key: str | None) -> dict[str, Any]:
+    """A paired row's program fields from method ``a``'s record: its program and, for a tabular cohort,
+    its spec (:func:`count_programs` counts either)."""
+    if not program_key:
+        return {}
+    tags = {program_key: record.get(program_key)}
+    if record.get(TABULAR_SPEC_KEY):
+        tags[TABULAR_SPEC_KEY] = record[TABULAR_SPEC_KEY]
+    return tags
+
+
 def count_programs(records: Sequence[Mapping[str, Any]], program_key: str = PROGRAM_KEY) -> int:
     """Distinct programs among ``records``: record programs (``record[program_key]``) and tabular
     specs (:data:`TABULAR_SPEC_KEY`, for records without a program; a tabular cohort's cluster is
@@ -645,7 +656,7 @@ def paired_pooled_skill_difference(
             continue
         paired.append({"cohort_id": cohort, "corpus_id": a.get("corpus_id"), "dgp_id": a.get("dgp_id"),
                        "gain": float(b["het_sse"]) - float(a["het_sse"]), "het_sst": float(a["het_sst"]),
-                       **({program_key: a.get(program_key)} if program_key else {})})
+                       **_program_tags(a, program_key)})
     result: dict[str, Any] = {
         "metric": "pooled_het_skill", "method_a": method_a, "method_b": method_b,
         "cohorts": len(paired), "mean": None, "median": None, "ci_low": None, "ci_high": None,
@@ -726,7 +737,7 @@ def paired_difference(
                 "corpus_id": a.get("corpus_id"),
                 "dgp_id": a.get("dgp_id"),
                 "difference": float(a[metric]) - float(b[metric]),
-                **({program_key: a.get(program_key)} if program_key else {}),
+                **_program_tags(a, program_key),
             }
         )
     out = aggregate(paired, "difference", n_boot=n_boot, seed=seed, ci=ci, null_value=0.0,

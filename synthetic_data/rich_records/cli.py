@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -139,8 +140,8 @@ def _type_scales(items) -> dict:
             raise ValueError(f"--narrative-length-scale-type {item!r}: use TYPE=SCALE")
         if name in out:
             raise ValueError(f"--narrative-length-scale-type: {name} given twice")
-        if not scale > 0:
-            raise ValueError(f"--narrative-length-scale-type {item!r}: the scale must be positive")
+        if not (math.isfinite(scale) and scale > 0):
+            raise ValueError(f"--narrative-length-scale-type {item!r}: the scale must be a positive finite number")
         out[name] = scale
     return out
 
@@ -169,8 +170,8 @@ def _run(args) -> int:
                 print(f"{key.replace('_', ' ')}: median {q['median']}, p10 {q['p10']}, p90 {q['p90']}")
         return 0
     if args.command == "generate":
-        if not args.narrative_length_scale > 0:
-            raise ValueError("--narrative-length-scale must be positive")
+        if not (math.isfinite(args.narrative_length_scale) and args.narrative_length_scale > 0):
+            raise ValueError("--narrative-length-scale must be a positive finite number")
         by_type = _type_scales(args.narrative_length_scale_type)
         writer = make_writer(args)
         cfg = GenerateConfig(

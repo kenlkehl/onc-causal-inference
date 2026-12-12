@@ -186,6 +186,9 @@ def test_notes_only_table_is_what_the_notes_state(worlds):
             assert all(kind == "superseded" for day, _, kind in stated[name] if day < latest)
         # The weight is stated once (the final oncology note), so no weight trend is written.
         assert len(stated["weight_kg"]) == 1 and stated["weight_kg"][0][1] == table["weight_kg"].iat[i]
+        # The weight-loss deficit is the one the notes state last, consistent with the percentage.
+        affirmed = any(f.variable == "weight_loss" and f.kind == "causal" for n in plan.notes for f in n.facts)
+        assert bool(table["weight_loss"].iat[i]) == affirmed == (table["weight_loss_pct"].iat[i] > 5.0), i
         assert (table["note_count_180"].iat[i], table["note_burst_14d"].iat[i]) == note_cadence(
             record.delivered_note_days())
 
@@ -565,10 +568,13 @@ def test_weight_loss_is_stated_as_it_stands_on_each_notes_day(worlds, generator)
     for i, record in enumerate(world.patients):
         pct = record.weight_loss_pct
         onset = weight_loss_onset_day(pct)
-        # The documented deficit is the one at the index; the notes_only percentage is the one its notes state.
-        assert bool(table["weight_loss"].iat[i]) == (pct > 5.0)
+        # The longitudinal deficit is the one at the index; the notes_only percentage and deficit are the ones
+        # its notes state (the final oncology note's day).
         if generator == "notes_only":
             assert table["weight_loss_pct"].iat[i] == weight_loss_pct_on(pct, record.final_visit)
+            assert bool(table["weight_loss"].iat[i]) == (weight_loss_pct_on(pct, record.final_visit) > 5.0)
+        else:
+            assert bool(table["weight_loss"].iat[i]) == (pct > 5.0)
         if i >= 120:
             continue
         plan = build_plan(world, i, f"p{i}", np.random.default_rng(i))

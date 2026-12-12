@@ -300,9 +300,15 @@ class Composer:
         """Code-built text without the cohort's treatment and outcome terms (``scrub_terms``)."""
         return scrub_terms(text, self.forbidden)
 
-    def _history(self, family: str, key: str, title: str, text: str, kind: str = "history") -> Section:
-        """An imported section, or a verbatim copy when the family's latest copy has the same text."""
+    def _history(self, family: str, key: str, title: str, text: str, kind: str = "history") -> Section | None:
+        """An imported section, or a verbatim copy when the family's latest copy has the same text.
+
+        None (the section is left out) when cleaning leaves nothing, as for an allergy list whose only
+        reaction is a study term.
+        """
         text = self.clean(text)
+        if not text.strip():
+            return None
         prev = self.last.get((family, key))
         if prev is not None and prev[1] == text:
             return Section(key, title, COPIED, text=text, copied_from=prev[0], value_free=True, kind=kind)

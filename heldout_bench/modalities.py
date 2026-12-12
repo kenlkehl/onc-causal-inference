@@ -97,6 +97,7 @@ from heldout_bench.world import (
     note_cadence,
     report_note_days,
     sample_traits,
+    WEIGHT_LOSS_THRESHOLD,
     weight_loss_pct_on,
 )
 
@@ -1044,7 +1045,8 @@ def notes_only_table(table: pd.DataFrame, patients: list[PatientRecord]) -> pd.D
     states the weight and, when documented, the percentage on its day), the
     note-cadence and contact columns count the notes, structured-only summaries
     are dropped, and the derived columns are recomputed. The weight-loss
-    deficit stays the one at the index.
+    deficit is the one the final oncology note states (the loss on its day
+    above 5%), consistent with the percentage.
     """
 
     if len(table) != len(patients):
@@ -1054,6 +1056,7 @@ def notes_only_table(table: pd.DataFrame, patients: list[PatientRecord]) -> pd.D
     for column in documented.columns:
         out[column] = documented[column].to_numpy()
     out["weight_loss_pct"] = [weight_loss_pct_on(record.weight_loss_pct, record.final_visit) for record in patients]
+    out["weight_loss"] = out["weight_loss_pct"].to_numpy() > WEIGHT_LOSS_THRESHOLD
     add_derived(out)
     return out
 

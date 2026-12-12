@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -67,8 +68,8 @@ class GenerateConfig:
         scales = {"narrative_length_scale": self.narrative_length_scale,
                   **{f"narrative_length_scale_by_type[{k}]": v for k, v in self.narrative_length_scale_by_type.items()}}
         for name, value in scales.items():
-            if not float(value) > 0:
-                raise ValueError(f"{name} must be positive")
+            if not (math.isfinite(float(value)) and float(value) > 0):
+                raise ValueError(f"{name} must be a positive finite number")
         unknown = sorted(set(self.narrative_length_scale_by_type) - set(NOTE_TYPES))
         if unknown:
             raise ValueError(f"narrative_length_scale_by_type: unknown note type(s) {unknown}; "

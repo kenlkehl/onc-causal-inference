@@ -491,3 +491,10 @@ def test_tabular_programs_count_specs():
     out = aggregate_pooled_skill(records, n_boot=100, null_value=0.0, program_key=PROGRAM_KEY)
     assert out["programs"] == 4 and out["program_clusters"] == 4
     assert summarize(records, metrics=("pooled_het_skill",), n_boot=20, program_key=PROGRAM_KEY)["m"]["programs"] == 4
+    # Paired endpoints count the same specs.
+    both = records + [dict(r, method="base", het_sse=0.8, x=0.0) for r in records]
+    for r in both:
+        r["x"] = r.get("x", 1.0)
+    for diff in (paired_pooled_skill_difference(both, "m", "base", n_boot=50, program_key=PROGRAM_KEY),
+                 paired_difference(both, "m", "base", "x", n_boot=50, program_key=PROGRAM_KEY)):
+        assert diff["programs"] == 4 and diff["program_clusters"] == 4

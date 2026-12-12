@@ -420,11 +420,36 @@ def check_note(plan: NotePlan, raw: str | None, truth: PatientTruth) -> QCResult
     return result
 
 
-_CLAUSE_BREAK = re.compile(r"[,:]|\bbut\b|\bhowever\b", re.I)
+#: Ends a negation cue's own clause in ``negated`` (``value_mentions`` uses ``_CLAUSE_BREAK``).
+_NEG_CLAUSE_BREAK = re.compile(r"[,:]|\bbut\b|\bhowever\b", re.I)
 _LIST_LEAD = frozenset(("and", "or", "nor", "a", "an", "the", "any", "prior", "previous", "past", "known",
                         "history", "of", "chronic", "other"))
 _NOT_A_LIST_ITEM = re.compile(r"\b(?:he|she|they|i|we|patient|has|have|had|is|was|are|were|reports?|endorses?|"
                               r"describes?|notes?|with|but|however)\b|:", re.I)
+#: A clause, not a list item: a subject or verb ("lives alone", "walks with a cane", "COPD is mild").
+_CLAUSE_ITEM = re.compile(r"\b(?:he|she|they|i|we|patient|has|have|had|is|was|are|were|reports?|endorses?|"
+                          r"describes?|notes?|with|but|however|lives?|walks?|uses?|needs?|requires?|fell|fallen|"
+                          r"smokes?|smoked|drinks?|cannot|can't|can|ambulates?)\b|:", re.I)
+#: "not" or "never" heads a list only before a verb of having or reporting ("does not have diabetes, ...").
+_LIST_HEAD_NOT = re.compile(r"(?:not|never)\s+(?:(?:any|a|an|ever|previously|been)\s+)?(?:have|has|had|having|"
+                            r"reports?|reported|reporting|endorsed?|endorses|endorsing|experienced?|experiences|"
+                            r"experiencing|developed?|develops|noted?|notes|diagnosed|history)\b", re.I)
+#: A predicate closing a whole list ("No diabetes, heart failure, or prior MI is documented").
+_LIST_PREDICATE = re.compile(r"\s+(?:is|are|was|were)\s+(?:(?:not\s+)?(?:documented|noted|reported|present|seen|"
+                             r"identified|known|recorded|endorsed|mentioned))\b.*$", re.I | re.S)
+
+
+def _heads_list(segment: str) -> bool:
+    """Whether the last negation cue in ``segment`` can govern the comma-separated items after it."""
+    hits = list(re.finditer(vocab.NEGATION_CUES, segment, re.I))
+    if not hits:
+        return False
+    hit = hits[-1]
+    word = hit.group(0).lower()
+    if word in ("not", "never"):
+        return bool(_LIST_HEAD_NOT.match(segment, hit.start()))
+    # "in no acute distress" is a closed exam finding, not the head of a list.
+    return not (word == "no" and re.search(r"\bin\s+$", segment[:hit.start()], re.I))
 
 
 def negated(sentence: str, start: int) -> bool:
@@ -432,14 +457,17 @@ def negated(sentence: str, start: int) -> bool:
 
     A cue governs it within its own clause (the 60 characters before it, up to a comma, colon, "but", or
     "however"), or from the head of a comma-separated list the mention closes or continues: "does not have
-    diabetes, heart failure, or a prior myocardial infarction". A list item is at most four words with no
-    cue, subject, or verb; the head is the sentence's first segment holding a cue, or an item that starts
-    with one ("no falls, no cognitive impairment, ..."). Anything else ends the list, and the mention counts
-    as affirmed.
+    diabetes, heart failure, or a prior myocardial infarction". A list item is at most four words before the
+    mention, and the mention's own item (to the next comma, less a predicate closing the whole list such as
+    "is documented") at most six words per conjunct, with no cue, subject, or verb. The head is the
+    sentence's first segment holding a cue, or an item that starts with one ("no falls, no cognitive
+    impairment, ..."); "not" or "never" heads a list only before a verb of having or reporting, and "in no
+    acute distress" heads none. Anything else ends the list, and the mention counts as affirmed ("Patient
+    is not married, lives alone").
     """
     cue = vocab.NEGATION_CUES
     prefix = sentence[max(0, start - 60):start]
-    if re.search(cue, _CLAUSE_BREAK.split(prefix)[-1], re.I):
+    if re.search(cue, _NEG_CLAUSE_BREAK.split(prefix)[-1], re.I):
         return True
     segments = sentence[:start].split(",")
     if len(segments) < 2:
@@ -447,11 +475,15 @@ def negated(sentence: str, start: int) -> bool:
     own = segments[-1].split()
     if len(own) > 3 or any(w.lower() not in _LIST_LEAD for w in own):
         return False
+    item = re.sub(r"^(?:and|or|nor)\s+", "", (segments[-1] + sentence[start:].split(",")[0]).strip(), flags=re.I)
+    item = _LIST_PREDICATE.sub("", item)
+    if _CLAUSE_ITEM.search(item) or any(len(p.split()) > 6 for p in re.split(r"\b(?:and|or|nor)\b", item, flags=re.I)):
+        return False
     for i in range(len(segments) - 2, -1, -1):
         item = segments[i].strip()
         item = re.sub(r"^(?:and|or|nor)\s+", "", item, flags=re.I)
         if re.match(cue, item, re.I) or (i == 0 and re.search(cue, item, re.I)):
-            return True
+            return _heads_list(item)
         if not item or len(item.split()) > 4 or re.search(cue, item, re.I) or _NOT_A_LIST_ITEM.search(item):
             return False
     return False

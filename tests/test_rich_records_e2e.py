@@ -144,8 +144,10 @@ def test_a_note_type_scale_changes_only_that_types_requests(tmp_path):
     assert any(k[0] == "diagnostic_report" for k in base)
     with pytest.raises(ValueError, match="unknown note type"):
         _config(tmp_path / "bad", narrative_length_scale_by_type={"radiology": 2.0})
-    with pytest.raises(ValueError, match="must be positive"):
-        _config(tmp_path / "bad", narrative_length_scale_by_type={"social_work": 0.0})
+    for bad in ({"narrative_length_scale_by_type": {"social_work": 0.0}}, {"narrative_length_scale": float("inf")},
+                {"narrative_length_scale_by_type": {"social_work": float("nan")}}):
+        with pytest.raises(ValueError, match="must be a positive finite number"):
+            _config(tmp_path / "bad", **bad)
 
 
 def test_records_follow_the_row_schema(corpus):
@@ -345,6 +347,7 @@ def test_the_cli_reads_note_type_scales():
                                                                           "social_work": 2.25}
     assert _type_scales([]) == {}
     for bad, message in ((["social_work"], "TYPE=SCALE"), (["social_work=x"], "TYPE=SCALE"),
-                         (["social_work=1.5", "social_work=2"], "given twice"), (["social_work=-1"], "positive")):
+                         (["social_work=1.5", "social_work=2"], "given twice"), (["social_work=-1"], "positive"),
+                         (["social_work=inf"], "finite"), (["social_work=nan"], "finite")):
         with pytest.raises(ValueError, match=message):
             _type_scales(bad)

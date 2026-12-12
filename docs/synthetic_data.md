@@ -294,7 +294,10 @@ the consultation for half of patients (when it is at least 2%). None of these
 are documented columns. Weight loss of more than 5% over six months is
 evaluated on each note's day from the latent weight path, so the functional
 screens agree with the recorded weights; the documented `weight_loss` column
-is its value on the index day.
+is its value on the day of the last oncology clinic note (the note the
+documented ECOG comes from), since no note is written on the index day. A
+history section that removing the study's terms leaves empty (an allergy list
+whose only reaction is a study outcome) is left out of the note.
 The home medication list is chosen by comorbidity from non-oncologic drugs, and
 its length is `medication_count`.
 
@@ -434,8 +437,13 @@ resends the original request with a new seed.
   of the note's day), and no other insurance. A negation covers its own
   clause and the comma-separated list it heads ("does not have diabetes,
   heart failure, or COPD"); a list item is at most four words with no
-  negation, subject, or verb. Numbers with thousands separators ("1,250") are
-  read as one value.
+  negation, subject, or verb, and the mentioned item itself (less a predicate
+  closing the whole list, such as "is documented") is a short noun phrase, so
+  a clause after a negated lead ("is not married, lives alone"; "does not
+  smoke, COPD is mild") counts as affirmed. "not" or "never" heads a list only
+  before a verb of having or reporting, and "in no acute distress" heads none.
+  Numbers with thousands separators ("1,250") are read as one value, and a
+  labelled value ("Hemoglobin: 11.4") is read as that value.
 - `phone_reason`: a telephone call addresses its typed reason, and no call
   other than a triage call gives emergency advice.
 - `portal_voice`: portal messages are in the first person, without clinical

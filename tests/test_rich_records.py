@@ -384,6 +384,14 @@ def test_a_negation_governs_the_whole_list_it_heads(patients):
         ("He has no diabetes, he has hypertension, COPD.", ("COPD",), False),
         ("History is notable for hypertension, heart failure, and COPD.", ("heart failure", "COPD"), False),
         ("Past history: hypertension, heart failure.", ("heart failure",), False),
+        ("No history of diabetes, hypertension, or COPD.", ("hypertension", "COPD"), True),
+        ("Denies fever, chills, or weight loss.", ("chills", "weight loss"), True),
+        # A negated lead clause does not govern a clause or an item after it.
+        ("Patient is not married, lives alone.", ("lives alone",), False),
+        ("In no acute distress, type 2 diabetes mellitus and COPD.", ("type 2 diabetes mellitus", "COPD"), False),
+        ("No drug allergies, walks with a cane.", ("walks with a cane",), False),
+        ("She does not smoke, COPD is mild.", ("COPD",), False),
+        ("No falls, no cognitive impairment, lives alone.", ("lives alone",), False),
     ]
     for sentence, mentions, expected in cases:
         for m in mentions:
@@ -634,6 +642,33 @@ def test_a_study_term_in_code_built_text_stops_generation(monkeypatch):
 # ---------------------------------------------------------------- QC numbers and conditions
 
 
+def test_value_mentions_read_labelled_values_and_stop_at_sentence_breaks():
+    def found(text):
+        return [(m.kind, m.component, m.value) for m in value_mentions(text)]
+
+    assert found("ECOG: 1") == [("ecog", "ecog", 1.0)]
+    assert found("Hemoglobin: 11.4") == [("lab", "hemoglobin", 11.4)]
+    assert found("Creatinine: 1.4 mg/dL") == [("lab", "creatinine", 1.4)]
+    assert found("Hemoglobin 11.4, platelets 200") == [("lab", "hemoglobin", 11.4), ("lab", "platelets", 200.0)]
+    assert found("Hemoglobin is stable.\nHe walked 3 blocks.") == []
+    assert found("Hemoglobin is stable; he walked 3 blocks.") == []
+
+
+def test_a_history_section_that_cleaning_empties_is_left_out(cohort):
+    """An allergy list whose only reaction is a study term is omitted, never imported or copied empty."""
+    from synthetic_data.rich_records.qc import code_problems
+
+    term = cohort.outcome_terms[0]
+    sim = simulate_patient(cohort, 0, SEED)
+    sim.static.allergies = [("penicillin", term)]
+    plans = Composer(sim, SEED).build()
+    truth = truth_for(sim, cohort)
+    assert sum(p.note_type in ("oncology_consult", "oncology_progress") for p in plans) >= 2
+    assert all(code_problems(plan, truth) == [] for plan in plans)
+    assert not any(s.key == "allergies" for plan in plans for s in plan.sections)
+    assert all(s.text.strip() for plan in plans for s in plan.sections if s.source != NARRATIVE)
+
+
 def test_value_mentions_read_thousands_separators():
     assert [(m.component, m.value) for m in value_mentions("LDH 1,250 U/L today.")] == [("ldh", 1250.0)]
     assert [(m.component, m.value) for m in value_mentions("platelet count of 1,050")] == [("platelets", 1050.0)]
@@ -693,10 +728,19 @@ def test_malignant_coding_starts_at_the_tissue_diagnosis_and_workup_precedes_it(
 
 
 def test_weight_loss_follows_the_weight_path(many):
+    from synthetic_data.rich_records.documented import documented_row, notes_meta
+    from synthetic_data.rich_records.record import build_record
+
     for sim in many[:60]:
-        assert sim.static.deficits["weight_loss"] == int(sim.weight_loss_pct(0) > 5)
         composer = Composer(sim, SEED)
-        for plan in composer.notes or composer.build():
+        plans = composer.notes or composer.build()
+        # The documented deficit is the one the last oncology clinic note states, not the unwritten index day's.
+        last_onc = max(p.day for p in plans if p.note_type in ("oncology_consult", "oncology_progress"))
+        assert sim.static.deficits["weight_loss"] == sim.weight_loss_on(last_onc)
+        record = build_record(sim, [(p.day, p.title) for p in plans])
+        row = documented_row(record, sim.static, notes_meta(plans), sim.features)
+        assert row["weight_loss"] == sim.weight_loss_on(last_onc)
+        for plan in plans:
             for s in plan.sections:
                 if s.key == "functional" and plan.day >= sim.consult_day:
                     line = next(x for x in s.text.lower().splitlines() if "weight loss" in x).lstrip("- ")
