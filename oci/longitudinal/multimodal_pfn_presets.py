@@ -224,7 +224,7 @@ PRESETS["MultimodalTabularPFN_programs_round01"] = {
         "rich_eval_studies": 32,
         "rich_eval_context": 800,
         "rich_min_context": 120,
-        "rich_max_context": 4000,
+        "rich_max_context": 5000,
         "rich_query_size": 128,
         "rich_notes_only_prob": 0.40,
         "rich_longitudinal_prob": 0.40,
