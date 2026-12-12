@@ -13,7 +13,7 @@ protocol, endpoints, and rationale are in `docs/prior_rounds.md` and
 | Role | Who | Sees | Never sees |
 |---|---|---|---|
 | Orchestrator | you (main session) | CLI output (counts, hashes, metrics), the roles' final reports, aggregate feedback | library internals, spec contents, the workspace, the sealed root |
-| Prior designer | `barrier run --role prior-designer --round N` (round 1: the session that built the framework) | a clone of the committed repository: library, prior code, burned specs, aggregate feedback | unburned held-out specs, the challenger and reserve rooms, test and reserve inputs, the sealed root |
+| Prior designer | `barrier run --role prior-designer --round N` (round 1: the session that built the framework; from round 2 only for what `library optimize` leaves to review: its review list, new families, search-space changes) | a clone of the committed repository: library, prior code, burned specs, aggregate feedback, the round's `library optimize` decision and proposal | unburned held-out specs, the challenger and reserve rooms, test and reserve inputs, the sealed root |
 | Held-out challenger | `barrier run --role heldout-challenger --round N`, fresh each round | its room's `inputs/`: `causal_programs`, `docs/prior_rounds_challenger.md`, `program.json`, burned specs, challenger feedback | the library, prior and model code, the reserve, the sealed root |
 | Reserve author | `barrier run --role reserve-author`, once | its room's `inputs/`: `causal_programs`, `docs/prior_rounds_challenger.md`, `program.json` | everything round-specific, the library, the sealed root |
 | User | the human | everything visible; the reserve only when they unseal it | — |
@@ -33,7 +33,9 @@ role. These barriers do not depend on hooks: DFCI's managed settings allow only 
 
 ## Rules for the orchestrator
 
-1. **Do not open** `benchmarks/prior_rounds/library/round_*.{json,md}`, anything under
+1. **Do not open** `benchmarks/prior_rounds/library/round_*.{json,md}`, the `library optimize`
+   outputs under `artifacts/prior_rounds/library_candidates/` (designer material; copy files
+   from there with `cp` without reading them), anything under
    `$OCI_ROUNDS_WORKSPACE/` (rooms, clones, `.barrier/`), test-split inputs under
    `artifacts/prior_rounds/*/test/`, or `$OCI_HELDOUT_ORACLE_ROOT` (do not list or print it
    either). Use the CLI's printed counts, hashes, and metrics, and remove rooms and clones with
@@ -128,26 +130,62 @@ frozen round-1 grammar) and before the first `seal-run --split reserve`.
 
 Below, `NN` is the two-digit round (`01`), and `N` the integer.
 
-1. **Library.** Round 1's library (`round_01.json`) ships with the framework. For N ≥ 2,
-   `PY -m oci.rounds barrier run --role prior-designer --round N` (in the background; the
-   tree must hold round N−1's fold commit, which the clone starts from). It prints the files of
-   the designer's patch and its hash, then the report (files, library hash, tests, direction of
-   the change). `PY -m oci.rounds barrier apply --round N` applies the patch to the working
-   tree. Run `PY -m oci.rounds library check --round N` yourself (hash, DL quantiles, small-P
+1. **Library.** Round 1's library (`round_01.json`) ships with the framework. For N ≥ 2 the
+   routine update is `library optimize`: deterministic code chooses the parameters and the
+   winner, never an agent.
+   1. The typed test feedback is round N−1's step 9 output
+      (`artifacts/prior_rounds/feedback/round_{N-1}_designer_feedback.json`); if `library
+      optimize` calls it missing or stale, rerun `PY -m oci.rounds report --audience designer
+      --round N-1`.
+   2. If `oci/tabular_pfn/presets.py` has no `SparseTabularCausalPFN_programs_roundNN`, add it
+      first (the round-01 entry with `benchmarks/prior_rounds/library/round_NN.json` as its
+      `library_path`, as the header of `scripts/train_programs_round.sh` describes) and commit it
+      (gate): profiles under a fallback preset are not definitive, and such a decision is not
+      freeze-ready.
+   3. `PY -m oci.rounds library optimize --round N --jobs 8` (in the background). It checks that
+      round N−1 is frozen, unsealed, and folded, exports its input bundle, and runs the worker
+      without the sealed root or the workspace in its environment. It prints aggregates and
+      hashes only (mode, outcome, signal and replay counts, search counts, the winner's hash,
+      the review count, `freeze_ready`). Then `PY -m oci.rounds library optimize --round N
+      --verify` (read-only). Show the user the console lines and point them to
+      `artifacts/prior_rounds/library_candidates/round_NN/proposal/round_NN.md` (parameter diff,
+      confirmation results, replay accounting, review list), which you do not open.
+   4. On the user's approval of an `adopt_candidate` or `keep_control` decision,
+      `cp artifacts/prior_rounds/library_candidates/round_NN/proposal/round_NN.json
+      benchmarks/prior_rounds/library/round_NN.json` and the same for `round_NN.md` (the
+      rationale). For a `review_required` decision, or when the user wants review-list items, a
+      new family, or a search-space change handled, run the prior designer:
+      `PY -m oci.rounds barrier run --role prior-designer --round N` (in the background; the tree
+      must hold round N−1's fold commit, which the clone starts from; the clone gets the
+      decision and proposal). It prints the files of the designer's patch and its hash, then the
+      report (files, library hash, tests, direction of the change);
+      `PY -m oci.rounds barrier apply --round N` applies the patch to the working tree. A library
+      other than the decision's winner is frozen only with an override the user decides: write
+      `artifacts/prior_rounds/library_candidates/round_NN/override.json` as
+      `{"schema": "oci_prior_optimizer_override_v1", "library_sha256": SHA, "reason": ...,
+      "decided_by": ...}` with the SHA-256 `library check` prints. A search-space change is an
+      `update_policy.json` change the user approves; then rerun `library optimize --round N
+      --fresh`.
+
+   Run `PY -m oci.rounds library check --round N` yourself (hash, DL quantiles, small-P
    fractions, and whether the library's profile is current). For N ≥ 2, also run
    `PY -m oci.rounds library profile --round N --against N-1` and show the user its console
    aggregates (shares, counts, hashes). Never open the profile files under
    `artifacts/prior_rounds/library_profiles/`: they hold program structures, which are designer
-   material. The designer's rationale (`round_NN.md`) carries the before/after table and the
-   decisions under `benchmarks/prior_rounds/update_policy.json`; the user reads it there.
+   material. The rationale (`round_NN.md`, the optimizer's proposal or the designer's) carries
+   the before/after table and the decisions under `benchmarks/prior_rounds/update_policy.json`;
+   the user reads it there.
 2. **Commit and freeze (gate).** Show the user `git status --short` and `git diff --stat`; on
    approval commit the library (and any library code or preset) with the attribution trailer,
    then `PY -m oci.rounds library freeze --round N` (it requires a committed library, a clean
    tree, and, for N ≥ 2, round N−1 folded and the step-1 `library profile --round N --against
    N-1` still current and complete for the committed library: every layer, the round's own
    `SparseTabularCausalPFN_programs_roundNN` preset, the update policy's standard settings and current
-   SHA-256, and a comparison that does not reject it). For N ≥ 2, then
-   `PY -m oci.rounds barrier clean --role prior-designer --round N`.
+   SHA-256, and a comparison that does not reject it; and, from the policy optimizer's
+   `applies_from_round`, a `library optimize` decision that still verifies, does not require
+   review, and whose winner is the committed library, or an `override.json` naming it; the
+   ledger records `optimizer: decision` or `override`). For N ≥ 2, then
+   `PY -m oci.rounds barrier clean --role prior-designer --round N` if the designer ran.
 3. **Training (gate).** Prepare, never launch:
    - Round 1: `ROUND=01 STAGE=both ./scripts/train_programs_round.sh`.
    - Round N ≥ 2, warm start: `ROUND=NN STAGE=both
@@ -215,7 +253,9 @@ Below, `NN` is the two-digit round (`01`), and `N` the integer.
    in CATE RMSE; from round 2, the G1 and G2 differences against the previous checkpoint) with
    program-level intervals, flagging groups with fewer than five independent programs. They are
    not endpoints. The challenger's version has neither the labels nor the paired differences,
-   and neither version shows the reserve.
+   and neither version shows the reserve. The designer's command also writes the test section's
+   paired differences as typed JSON (`round_NN_designer_feedback.json`, `oci_prior_feedback_v1`),
+   the input of round N+1's `library optimize`.
 10. **Fold (gate).** `PY -m oci.rounds fold --round N` copies the round's specs to
     `benchmarks/prior_rounds/burned/round_NN/`; commit the burned specs, feedback, and ledger
     on approval.

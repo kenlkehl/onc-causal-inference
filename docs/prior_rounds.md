@@ -57,7 +57,7 @@ training does.
 
 | Step | Command | Gate |
 |---|---|---|
-| 1. Design the library (round 1 ships with the framework; later rounds: the prior designer) | `barrier run --role prior-designer --round N`, `barrier apply --round N`, `library check --round N`, `library profile --round N --against N-1` (see Library profile) | |
+| 1. Design the library (round 1 ships with the framework; later rounds: `library optimize`, and the prior designer for its review list) | `library optimize --round N` (see library optimize), or `barrier run --role prior-designer --round N` and `barrier apply --round N`; then `library check --round N`, `library profile --round N --against N-1` (see Library profile) | |
 | 2. Commit and freeze it | `python -m oci.rounds library freeze --round N` | commit |
 | 3. Train the tabular model, then Stage 3 | `ROUND=NN STAGE=both ./scripts/train_programs_round.sh` (on the GPU host) | GPU |
 | 4. The held-out challenger writes and submits programs; close the round | `barrier run --role heldout-challenger --round N` (it runs `heldout submit`), `heldout remaining`, `heldout close --round N` | |
@@ -65,7 +65,7 @@ training does.
 | 6. Register the checkpoints (only checkpoints trained on the frozen round library), score val, and tune the baseline settings (see Baseline settings) | `register --round N --tabular RUN [--multimodal RUN]`, `evaluate --round N`, `scripts/tune_cate_baselines.py run --grid benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json` | GPU (explicit features), commit |
 | 7. Pre-register, then seal the test split and the reserve | `prereg --round N`, `seal-run --round N --split test`, `--split reserve` | commit |
 | 8. Unseal the round's test split | `unseal --round N` | |
-| 9. Aggregate feedback | `report --audience designer`, `--audience challenger` | |
+| 9. Aggregate feedback (the designer report also writes the typed feedback for `library optimize`) | `report --audience designer`, `--audience challenger` | |
 | 10. Fold the round's programs into `benchmarks/prior_rounds/burned/` | `fold --round N` | commit |
 | 11. Progress table | `report --audience user` | |
 
@@ -177,8 +177,11 @@ Each difference reports its cohorts, `programs`, and the program-level interval
 (`program_ci_low`, `program_ci_high`) from the endpoints' nested bootstrap, so a record program on
 several patient worlds counts once; the interval is never built from two methods' separate intervals.
 `independent_programs` counts tabular specs and record programs once each (repeated draws and context
-sizes do not add to it), and a difference with fewer than five is marked too small to weigh. The
-challenger's feedback has no section labels or paired differences.
+sizes do not add to it), and a difference with fewer than five is marked too small to weigh. Once
+the test split is unsealed, the designer report also writes the test section's paired differences
+as typed JSON (`round_NN_designer_feedback.json`, `oci_prior_feedback_v1`, allowlisted fields
+only), the input of `library optimize`. The challenger's feedback has no section labels or paired
+differences.
 
 **Baseline settings.** The rounds' baselines read three settings files:
 `benchmarks/prior_rounds/baseline_hparams_raw_x_round_NN.json` (raw-X suite, tabular cohorts;
@@ -355,7 +358,10 @@ round's own `SparseTabularCausalPFN_programs_roundNN` preset, the default counts
 at one of the policy's seed sets, and the current `update_policy.json`), and a saved comparison
 (`comparison.json`) sets it against round N−1's frozen library under the same policy, settings,
 presets, and code without rejecting it: add the round's tabular preset, then run
-`library profile --round N --against N-1` on the committed library.
+`library profile --round N --against N-1` on the committed library. From the update policy's
+`optimizer.applies_from_round` (round 2), `library freeze` also needs the round's `library
+optimize` decision to verify against the committed library and be freeze-ready, or an override
+(see library optimize).
 
 The update policy (`benchmarks/prior_rounds/update_policy.json`, schema
 `oci_prior_update_policy_v1`, provisional) is the prior designer's rule for turning feedback into a
@@ -366,7 +372,8 @@ confirmation seeds, a replay budget, and a map from feedback tags to profiled ev
 comparison (unchanged, the plan's settings A and B, an intermediate setting, and a role-only
 ablation, judged by the target bands) chose round 1's restarted library and is not rerun. Every
 update from round 2 compares unchanged with steps of 2 and 5 percentage points, in each selected
-weakness's event or, with no supported weakness, in each target the last frozen library misses. The
+weakness's event or, with no supported weakness, in each target the last frozen library misses;
+`library optimize` runs this comparison under the policy's `optimizer` block. The
 profiler reads the policy's event definitions, tolerances, and seeds, scores each candidate's
 distance outside the target bands, its functional counterparts, and its guardrails against the
 baseline, and orders the candidates by the rule in `comparison.md`. A target that moves toward its
@@ -389,12 +396,157 @@ one that reads a column the cache does not document stays `deferred_stream_c`. T
 clone links the main checkout's Stream C caches (`artifacts/rich_records_cache_*` with a
 `manifest.json`), denied to its writes and file tools, so its profiles measure Stream C.
 
+## library optimize
+
+From round 2 the routine library update is code (`oci/rounds/optimizer.py`): no agent or LLM
+chooses parameters or the winner, and keeping round N−1's grammar is a valid result.
+
+```bash
+# After round N-1 is unsealed, reported to the designer, and folded, and the round's
+# SparseTabularCausalPFN_programs_roundNN preset is committed
+python -m oci.rounds library optimize --round N --jobs 8
+# Recompute the decision from the saved profiles (read-only); checks the committed library when present
+python -m oci.rounds library optimize --round N --verify
+# Start again (after a policy change, a new probe file, or new feedback); keeps override.json
+python -m oci.rounds library optimize --round N --fresh --jobs 8
+```
+
+**Inputs.** The command (the trusted side, in `oci/rounds/cli.py`) refuses unless the update
+policy has an `optimizer` block that applies to round N, round N is not frozen, and round N−1 is
+frozen (its file unchanged since), unsealed, and folded with the folded index the ledger records.
+It then exports an input bundle (`oci_prior_optimizer_inputs_v1`,
+`artifacts/prior_rounds/library_candidates/round_NN/inputs/`, every file hashed in `inputs.json`):
+round N−1's frozen library bytes and its declared plugins (hash-checked), the update policy, the
+typed feedback, the folded index, specs, and plugins, the probe results if any, the round's
+tabular and multimodal presets, the rich cache's manifest SHA-256 and documented columns
+(required when the multimodal preset trains on Stream C), `program.json`'s `p_buckets`, the
+policy's standard profile settings, and code hashes. The typed feedback
+(`artifacts/prior_rounds/feedback/round_NN_designer_feedback.json`, `oci_prior_feedback_v1`) is
+written by `report --audience designer` from the unsealed **test** summary only: one entry per
+paired difference of a source group and its tag, DL-bucket, P-bucket, and context-size groups, with
+the source, model, group, kind (`forest_rmse`, `G1`, `G2`), comparator, mean, program-level
+interval, independent programs, and the summary's SHA-256; never validation or reserve results,
+cohorts, program identities, or free text. The export refuses feedback that is missing, malformed,
+or not what the current summary gives. Development probe results
+(`artifacts/prior_rounds/probes/round_NN.json`, `oci_prior_probe_results_v1`: absolute CATE error
+and calibration per model, simulator, seed set, and protocol) are optional. A bundle that no longer
+matches what an export would give now is stale: rerun with `--fresh`.
+
+**Worker.** The bundle goes to `python -m oci.rounds.optimizer run`, a subprocess started without
+`OCI_HELDOUT_ORACLE_ROOT` and `OCI_ROUNDS_WORKSPACE` (it refuses to start with either set). It
+never imports the ledger, sealed-root, held-out, or sealed-evaluation modules (it exits with an
+error if one was loaded), never calls an LLM, and never writes the canonical library, commits,
+freezes, or trains. Every choice comes from the policy's `optimizer` block (schema
+`oci_prior_optimizer_v1`, provisional), which the profiler and `library optimize` validate when they load it: unknown
+keys, metrics, groups, or parameter kinds and invalid bounds are errors.
+
+1. **Replay.** The control library is round N−1's library with its grammar and legacy weights
+   unchanged and the named group's top-level probability at `replay.total_mass` (below 1). Within
+   the group, `replay.split` divides the mass between the original named programs, exact replays
+   of the folded tabular specs, and fresh variants of them (`replay.variant_transforms`:
+   `target_grid_step`, which moves the treatment rate and control risk one step on the previous
+   grammar's target grids, and `effect_sign`; each variant has its own canonical hash and
+   `meta.provenance`), each share divided equally among tag families and within a family; an
+   empty share goes to the others in proportion. Folded record specs go only to
+   `stream_c.record_programs` under the same split, with `stream_c.record_program_prob` set to
+   `replay.record_program_prob` (at most `record_specs.record_program_prob_max`); one that reads a
+   column the rich cache does not document, or any record spec when Stream C is inactive, is
+   `deferred_stream_c` with the columns named. Duplicates by canonical hash and specs whose
+   plugins are undeclared, mismatched, or disallowed are `excluded_with_reason`. Every folded spec
+   gets a disposition. If the control alone fails a guardrail or the top-level mass cap against
+   round N−1's library, the run stops with `review_required`.
+2. **Weaknesses.** From the feedback's tag groups only, sources and models kept apart (a tag group
+   and a context-size group describe the same studies). Probe failures beyond
+   `optimizer.probes.tolerances` come first; then `forest_rmse` differences (current model minus
+   the tuned forest) with at least `weaknesses.min_independent_programs` independent programs and
+   a positive program-level lower bound, ranked by that bound. The `tag_events` map and
+   `optimizer.event_specs` turn a tag into an event with a source, direction, saturation,
+   tolerance, and parameter groups; signals are deduplicated by event and at most
+   `weaknesses.max_distinct` are selected. `G1`/`G2` regressions, unmapped tags, events the
+   profiler does not measure, events already at saturation, weaknesses confined to rendered
+   records, and missing probes or tolerances are flagged. Every signal gets a written reason. With
+   no selected weakness the round is a coverage round: each standing target round N−1 misses moves
+   toward its band.
+3. **Goals.** For each step in `steps_pp`, relative to round N−1's values: capped at the saturation
+   in feedback mode, at the nearest band boundary in coverage mode. The common goal for scoring is
+   round N−1's value plus the largest step (capped the same way).
+4. **Search.** Only the parameters listed in the selected events' or targets' `parameter_groups`
+   change (weights, Beta parameters, probabilities, and regime weights), by the factors in
+   `optimizer.search.factors` within `optimizer.bounds` relative to round N−1's grammar; probability
+   vectors are renormalized, fixed zeros stay zero, and paths absent from the grammar are listed.
+   Depth, the operator vocabulary, padding, legacy weights, the top-level mixture, and the small-P
+   settings stay fixed. Proposals come in a fixed order (every single-parameter change, pairwise and
+   all-of joint changes of the `joint_top` best singles, one refinement), deduplicated by content,
+   at most `max_proposals_per_step` per step; each is screened on reduced profiles (grammar and
+   effective-input layers at the screen draws on the exploration seeds), the `shortlist` best get
+   full exploration profiles, and one finalist per step is chosen by closeness to its step goals.
+   Reduced profiles never qualify a candidate. The finalists are written to `finalists.json` and
+   each `confirmation_K/lock.json` before any confirmation profile is computed.
+5. **Decision.** One objective (`common_goal_v1`, `profile.objective_score`, also reported under
+   `objective` in comparisons given event goals) scores every candidate: the standing score (the
+   summed distance outside the target bands, scaled by tolerance) times `standing_weight` plus, for
+   each selected event, its shortfall from the common goal over its tolerance (floored at zero)
+   times `event_weight`; a target that is also a selected event counts once. The control, the
+   finalists, and round N−1's library are profiled with the full layers on every confirmation seed
+   set, in separate immutable directories. A finalist qualifies when, on every set, it passes every
+   guardrail (the top-level mass cap among them) and functional check against round N−1's library
+   and beats the control by `objective.min_gain`; in feedback mode it also needs a Newcombe
+   interval excluding zero in the event's direction for every selected event (measured against the
+   control, on the event's own denominator), each event's functional counterpart moving with it,
+   and a standing increase of at most `max_standing_increase`. Among qualifying finalists the
+   lowest mean confirmation score wins; within `practical_tie` of it, the smaller change, then the
+   content hash. With none, the control is kept (`keep_control`; an event no finalist supported is
+   listed as inconclusive). A control that fails a check on a confirmation set stops the run with
+   `review_required`. Seeds are never rerolled and the search space never changes after
+   confirmation.
+
+**Outputs** (under `artifacts/prior_rounds/library_candidates/round_NN/`): `screening/`,
+`exploration/`, and `confirmation_K/` profiles; `libraries/` (staged candidates); `finalists.json`;
+`decision.json` (`oci_prior_optimizer_decision_v1`: deterministic content only, the same for any
+`--jobs`: the input hashes, settings, replay dispositions and counts, signals with reasons, goals,
+every proposal with its screen and exploration records or the reason it was rejected, the lock,
+confirmation results, the winner's hash and parameter changes, the review list, and the outcome
+`adopt_candidate`, `keep_control`, or `review_required`, with `freeze_ready` and its blockers);
+`runtime.json` (paths, timing, job count, profiles computed and reused); and
+`proposal/round_NN.md` (the decision in Markdown, with the parameter diff and the finalists),
+`round_NN.json`, and `round_NN.patch` (the proposed library, relative to
+`benchmarks/prior_rounds/library/`; not written under `review_required`). Profiles are reused on a
+rerun only while their inputs match; confirmation profiles are never rewritten. The console prints
+aggregates and hashes only: counts of signals, replay dispositions, proposals, finalists, and
+confirmation sets, the outcome, the winner's label and hash prefix, and whether the decision is
+freeze-ready. The outputs are prior-designer and user material: the orchestrator copies the
+proposal into `benchmarks/prior_rounds/library/` without opening it.
+
+**Review list.** The decision lists what code cannot settle for the prior designer: an unmapped or
+unmeasured event, an event already common despite persistent errors, missing probes or probe
+tolerances, a checkpoint regression, a weakness confined to rendered records, a parameter group
+that is missing or absent from the grammar, a goal unreachable within the bounds, an exhausted
+search budget, an inconclusive event, unsupported variants, a replay guardrail failure, or a
+missing round preset. A finite search does not prove that the grammar cannot produce an event; a
+new mechanism family, operator, or change to the search space is the designer's work, gets its own
+tests, and changes the policy through the between-round approval before another search
+(`--fresh`). The designer's clone receives the round's `decision.json` and proposal (never the
+inputs, profiles, or staged libraries).
+
+**Freeze.** From `optimizer.applies_from_round`, `library freeze` re-exports the inputs, refuses a
+stale bundle, recomputes the decision from the saved profiles and staged libraries
+(`optimizer.verify`: the recomputed `decision.json`, the lock order, the confirmation outputs, the
+proposal, and the committed library's content hash, plugin directories aside, against the
+winner's), and needs `freeze_ready`. A library that differs from the decision's winner (the
+designer's, or the user's) needs
+`artifacts/prior_rounds/library_candidates/round_NN/override.json`
+(`oci_prior_optimizer_override_v1`: `library_sha256`, the SHA-256 of the committed library file,
+`reason`, and `decided_by`). The `library_frozen` ledger entry records which one held, `optimizer:
+decision` or `override`, with the file's SHA-256, so the automatic decision and a human override
+stay separately attributable. Rounds before `applies_from_round`, and round 1, keep the earlier
+audit unchanged.
+
 ## Who sees what
 
 | Role | Runs as | Sees | Never sees |
 |---|---|---|---|
 | Orchestrator | the main Claude Code session running the skill | command output (counts, hashes, metrics), the roles' final reports | library internals, program contents, the workspace, the sealed root |
-| Prior designer | `barrier run --role prior-designer --round N` | a clone of the committed repository: the library, prior code, burned programs, aggregate feedback | unburned held-out programs, challenger and reserve rooms, test and reserve inputs, the sealed root |
+| Prior designer | `barrier run --role prior-designer --round N` | a clone of the committed repository: the library, prior code, burned programs, aggregate feedback, the round's `library optimize` decision and proposal | unburned held-out programs, challenger and reserve rooms, test and reserve inputs, the sealed root |
 | Held-out challenger | `barrier run --role heldout-challenger --round N` (fresh each round) | its room's copies of `causal_programs`, [the challenger guide](prior_rounds_challenger.md), `program.json`, burned programs, and challenger feedback | the library, the model and prior code, the reserve, the sealed root |
 | Reserve author | `barrier run --role reserve-author` (once) | its room's copies of `causal_programs`, the challenger guide, and `program.json` | everything round-specific, the library, the sealed root |
 | User | | everything visible; the reserve when they unseal it | |
@@ -421,8 +573,8 @@ operating system rather than by hooks or instructions:
   refuses pipes, `&&`, `;`, redirections, and substitutions, and allows writes only in the room
   outside `inputs/` and `run`.
 - The prior designer works in a shallow clone of the committed `HEAD` on local disk
-  (`designer/round_NN/`, with the designer's aggregate feedback files, `*_designer.md`, copied
-  in) under Claude Code's OS sandbox (bubblewrap). Its shell commands cannot read the challenger
+  (`designer/round_NN/`, with the designer's aggregate feedback files, `*_designer.md`, and the
+  round's `library optimize` `decision.json` and proposal copied in) under Claude Code's OS sandbox (bubblewrap). Its shell commands cannot read the challenger
   and reserve rooms, the workspace's `.barrier/` state, the sealed root, the main checkout's
   test and reserve inputs (and every directory under a `SEALED` marker), its visible val splits'
   per-spec results (`artifacts/prior_rounds/*/val/`), its feedback directory, other sessions'
@@ -532,6 +684,8 @@ On a new setup, round 1 runs in this order:
 | `benchmarks/prior_rounds/library/round_NN.{json,md}` | Each round's library and its rationale |
 | `benchmarks/prior_rounds/update_policy.json` | The prior designer's update policy (provisional) |
 | `artifacts/prior_rounds/library_profiles/round_NN/` | Library profiles and comparisons (designer material) |
+| `artifacts/prior_rounds/library_candidates/round_NN/` | `library optimize`'s input bundle, profiles, decision, proposal, and any `override.json` (designer and user material) |
+| `artifacts/prior_rounds/probes/round_NN.json` | Development probe results for `library optimize` (optional) |
 | `benchmarks/prior_rounds/agents/{prior-designer,heldout-challenger,reserve-author}.md` | The barrier roles' instructions (`barrier run` appends them to Claude Code's system prompt) |
 | `$OCI_ROUNDS_WORKSPACE/` (default `/tmp/oci_rounds`) | Clean rooms, the designer's clone, and `.barrier/` (self-test record, `./run` logs, designer patches) |
 | `benchmarks/prior_rounds/burned/round_NN/` | Folded programs and plugins |
@@ -541,5 +695,5 @@ On a new setup, round 1 runs in this order:
 | `benchmarks/prior_rounds/baseline_provenance/{raw_x_round_NN,text_stream,explicit_multimodal}.json` | The installed tuning provenance of the settings files |
 | `benchmarks/rounds_ledger.jsonl` | Append-only, float-free ledger |
 | `docs/design_notes/prior_rounds/round_NN_preregistration.md` | Each round's pre-registration |
-| `artifacts/prior_rounds/round_NN/`, `artifacts/prior_rounds/reserve/`, `artifacts/prior_rounds/feedback/` | Visible inputs and val results, sealed-split inputs (`SEALED`), aggregate feedback |
+| `artifacts/prior_rounds/round_NN/`, `artifacts/prior_rounds/reserve/`, `artifacts/prior_rounds/feedback/` | Visible inputs and val results, sealed-split inputs (`SEALED`), aggregate feedback (with the typed `round_NN_designer_feedback.json`) |
 | `$OCI_HELDOUT_ORACLE_ROOT/prior_rounds/` | Sealed programs, oracles, and results |

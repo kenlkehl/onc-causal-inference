@@ -2084,7 +2084,8 @@ FUNCTIONAL_DIRECTIONS = {"same": 1.0, "opposite": -1.0}
 def load_policy(path: Path | None) -> tuple[dict[str, Any] | None, str | None]:
     """The update policy and the SHA-256 of its bytes (``(None, None)`` without a file). Every
     target with a ``functional`` counterpart must give its ``direction`` (``same`` or
-    ``opposite``) and a non-negative ``functional_slack`` when it has one."""
+    ``opposite``) and a non-negative ``functional_slack`` when it has one; an ``optimizer``
+    block must pass :func:`validate_optimizer`."""
 
     if path is None or not Path(path).is_file():
         return None, None
@@ -2094,6 +2095,8 @@ def load_policy(path: Path | None) -> tuple[dict[str, Any] | None, str | None]:
         raise ProfileError(f"{Path(path).name}: schema_version must be {POLICY_SCHEMA!r}")
     for key, spec in (policy.get("targets") or {}).items():
         _functional_direction(key, spec)
+    if "optimizer" in policy:
+        validate_optimizer(policy)
     return policy, hashlib.sha256(raw).hexdigest()
 
 
@@ -2324,10 +2327,13 @@ def comparability_problem(a: Mapping[str, Any], b: Mapping[str, Any]) -> str | N
 
 
 def compare(baseline: Mapping[str, Any], candidates: Sequence[Mapping[str, Any]],
-            policy: Mapping[str, Any] | None) -> dict[str, Any]:
+            policy: Mapping[str, Any] | None, *,
+            event_goals: Mapping[str, Mapping[str, Any]] | None = None) -> dict[str, Any]:
     """Each candidate against the baseline: share differences with Newcombe intervals, target
     distances, and guardrails. Refuses profiles that :func:`comparability_problem` rejects; the
-    shared settings, skipped layers, presets, and code hash are recorded."""
+    shared settings, skipped layers, presets, and code hash are recorded. With ``event_goals`` (and
+    a policy with an ``optimizer`` block) each candidate's and the baseline's
+    :func:`objective_score` is added under ``objective``."""
 
     for cand in candidates:
         problem = comparability_problem(baseline, cand)
@@ -2358,7 +2364,359 @@ def compare(baseline: Mapping[str, Any], candidates: Sequence[Mapping[str, Any]]
         "policy": evaluations,
         "baseline_targets": evaluate_targets(base_metrics, policy, None),
         "ranking": rank_candidates(evaluations) if policy else None,
+        **({"objective": {"baseline": objective_score(base_metrics, policy, event_goals),
+                          "candidates": {c["label"]: objective_score(flat_metrics(c), policy, event_goals)
+                                         for c in candidates}}}
+           if event_goals is not None and policy and policy.get("optimizer") else {}),
     }
+
+
+# ---------------------------------------------------------------------------
+# The optimizer block of the update policy, share entries, and the common-goal objective
+
+OPTIMIZER_VERSION = "oci_prior_optimizer_v1"
+OBJECTIVE_VERSION = "common_goal_v1"
+PROBE_SCHEMA = "oci_prior_probe_results_v1"
+#: Kinds of grammar parameters the optimizer may scale (``optimizer.parameter_groups``).
+PARAMETER_KINDS = ("weight", "beta", "probability", "scalar_probability", "regime_weight")
+#: Probe metrics a policy may give tolerances for (``optimizer.probes.tolerances``).
+PROBE_METRICS = ("cate_rmse", "ate_abs_error", "calibration_slope")
+#: Feedback sources (``oci.rounds.report.SOURCES``) an event spec may name.
+EVENT_SOURCES = ("tabular", "heldout")
+VARIANT_TRANSFORMS = ("target_grid_step", "effect_sign")
+REPLAY_SPLIT_KEYS = ("original_named", "exact_replay", "fresh_variants")
+_OPTIMIZER_KEYS = {"version", "status", "note", "applies_from_round", "objective", "event_specs",
+                   "target_parameter_groups", "parameter_groups", "bounds", "search", "confirmation", "probes"}
+_OBJECTIVE_KEYS = {"version", "standing_weight", "event_weight", "min_gain", "practical_tie", "max_standing_increase",
+                   "note"}
+_EVENT_SPEC_KEYS = {"sources", "direction", "saturation", "tolerance", "functional", "parameter_groups", "note"}
+_SEARCH_KEYS = {"factors", "max_proposals_per_step", "shortlist", "joint_top", "screen", "note"}
+_SCREEN_KEYS = {"grammar_draws", "effective_draws"}
+_CONFIRMATION_KEYS = {"seed_sets", "event_rule", "note"}
+_PROBES_KEYS = {"schema", "tolerances", "note"}
+_REPLAY_OPTIMIZER_KEYS = ("split", "variant_transforms", "variants_per_program", "record_program_prob")
+_METRIC_LAYERS = {
+    "repetition": {f"{kind}_{name}" for kind in ("structure", "exact") for name in ("top10_share", "collision")},
+    "library": {"top_level.grammar", "top_level.named", "top_level.legacy", "top_level_mass_moved"},
+    "mixture": {"p_le_5", "p_le_10"},
+    "stream_b": {"bound_rate", "presence_reads", "training_library_share"},
+    "cost": {"mean_nodes"},
+}
+
+
+def known_metric(name: str) -> bool:
+    """Whether ``name`` is a measure :func:`flat_metrics` can report (``grammar.ge4_inputs``,
+    ``events.threshold``, ``realized.n80.zero_d``, ...); the optimizer block names no other."""
+
+    if not isinstance(name, str) or "." not in name:
+        return False
+    layer, rest = name.split(".", 1)
+    if layer == "grammar":
+        if rest in HEADLINE or rest == "if_inactive_any":
+            return True
+        stratum, _, measure = rest.rpartition(".")
+        return bool(stratum) and measure in STRATUM_MEASURES
+    if layer == "effective":
+        return rest in EFFECTIVE
+    if layer == "events":
+        return rest in EVENTS
+    if layer == "realized":
+        if rest == "overlap_rows_mean":
+            return True
+        size, _, measure = rest.partition(".")
+        return size[:1] == "n" and size[1:].isdigit() and measure in ("near_const_d", "zero_d",
+                                                                        "substantial_crossover", "const_propensity")
+    if layer == "stream_c":
+        if rest in ("bound_rate", "record_share", "training_share"):
+            return True
+        return rest.startswith("effective.") and rest[len("effective."):] in EFFECTIVE
+    return rest in _METRIC_LAYERS.get(layer, set())
+
+
+def _fail(where: str, message: str) -> None:
+    raise ProfileError(f"update policy optimizer{where}: {message}")
+
+
+def _known_keys(block: Any, allowed: set[str], where: str) -> Mapping[str, Any]:
+    if not isinstance(block, Mapping):
+        _fail(where, "must be an object")
+    unknown = sorted(set(block) - allowed)
+    if unknown:
+        _fail(where, f"unknown key(s) {unknown}")
+    return block
+
+
+def _number(value: Any, where: str, *, lo: float | None = None, hi: float | None = None, lo_open: bool = False,
+            integer: bool = False) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        _fail(where, f"must be a finite number (got {value!r})")
+    if integer and int(value) != value:
+        _fail(where, f"must be an integer (got {value!r})")
+    if lo is not None and (value < lo or (lo_open and value == lo)):
+        _fail(where, f"must be {'>' if lo_open else '>='} {lo:g} (got {value!r})")
+    if hi is not None and value > hi:
+        _fail(where, f"must be <= {hi:g} (got {value!r})")
+    return float(value)
+
+
+def tag_event_map(policy: Mapping[str, Any]) -> dict[str, str | None]:
+    """The policy's ``tag_events`` (tag -> measured event metric, or None when no event is measured
+    on grammar draws), without its ``notes``. Raises :class:`ProfileError` for a value that is
+    neither a string nor null."""
+
+    out: dict[str, str | None] = {}
+    for tag, metric in (policy.get("tag_events") or {}).items():
+        if tag == "notes":
+            continue
+        if metric is not None and not isinstance(metric, str):
+            raise ProfileError(f"update policy tag_events.{tag}: expected a metric name or null")
+        out[str(tag)] = metric
+    return out
+
+
+def parse_parameter_path(path: Any) -> tuple[str | None, list[str]]:
+    """``(regime, keys)`` of a grammar parameter path: ``base.roles.confounder.a`` is ``(None,
+    ["roles", "confounder", "a"])`` and ``regimes.medium.expressions.leaf_prior.a`` is
+    ``("medium", ["expressions", "leaf_prior", "a"])``; ``regimes.NAME.weight`` addresses a regime's
+    weight. Raises :class:`ProfileError` for any other form."""
+
+    if not isinstance(path, str) or not path:
+        raise ProfileError(f"parameter path {path!r}: expected a dotted string")
+    parts = path.split(".")
+    if any(not p for p in parts):
+        raise ProfileError(f"parameter path {path!r}: empty component")
+    if parts[0] == "base" and len(parts) >= 2:
+        return None, parts[1:]
+    if parts[0] == "regimes" and len(parts) >= 3:
+        return parts[1], parts[2:]
+    raise ProfileError(f"parameter path {path!r}: must start with 'base.' or 'regimes.NAME.'")
+
+
+def validate_optimizer(policy: Mapping[str, Any]) -> None:
+    """Check the update policy's ``optimizer`` block (``oci_prior_optimizer_v1``) and the replay
+    fields it uses: no unknown keys, metrics :func:`known_metric` knows, an event spec for every
+    measured ``tag_events`` event and none for anything else, parameter paths with one kind each,
+    positive bounds and factors, confirmation seed sets, and a replay split that sums to one.
+    Raises :class:`ProfileError`."""
+
+    opt = _known_keys(policy.get("optimizer"), _OPTIMIZER_KEYS, "")
+    if opt.get("version") != OPTIMIZER_VERSION:
+        _fail(".version", f"must be {OPTIMIZER_VERSION!r}")
+    _number(opt.get("applies_from_round"), ".applies_from_round", lo=2, integer=True)
+    obj = _known_keys(opt.get("objective"), _OBJECTIVE_KEYS, ".objective")
+    if obj.get("version") != OBJECTIVE_VERSION:
+        _fail(".objective.version", f"must be {OBJECTIVE_VERSION!r}")
+    for key in ("standing_weight", "event_weight"):
+        _number(obj.get(key), f".objective.{key}", lo=0.0, lo_open=True)
+    for key in ("min_gain", "practical_tie", "max_standing_increase"):
+        _number(obj.get(key), f".objective.{key}", lo=0.0)
+    groups = opt.get("parameter_groups")
+    if not isinstance(groups, Mapping) or not groups:
+        _fail(".parameter_groups", "must map group names to parameter lists")
+    kinds: dict[str, str] = {}
+    for name, entries in groups.items():
+        where = f".parameter_groups.{name}"
+        if not isinstance(entries, list) or not entries:
+            _fail(where, "must be a non-empty list")
+        for i, entry in enumerate(entries):
+            entry = _known_keys(entry, {"path", "kind"}, f"{where}[{i}]")
+            path, kind = entry.get("path"), entry.get("kind")
+            if kind not in PARAMETER_KINDS:
+                _fail(f"{where}[{i}].kind", f"must be one of {PARAMETER_KINDS}")
+            try:
+                regime, keys = parse_parameter_path(path)
+            except ProfileError as exc:
+                _fail(f"{where}[{i}]", str(exc))
+            if kind == "regime_weight" and (regime is None or keys != ["weight"]):
+                _fail(f"{where}[{i}]", "a regime_weight path is regimes.NAME.weight")
+            if kind != "regime_weight" and keys == ["weight"] and regime is not None:
+                _fail(f"{where}[{i}]", "regimes.NAME.weight needs kind regime_weight")
+            if kind == "beta" and keys[-1] not in ("a", "b"):
+                _fail(f"{where}[{i}]", "a beta parameter path ends in .a or .b (max stays fixed)")
+            if kinds.setdefault(path, kind) != kind:
+                _fail(f"{where}[{i}]", f"{path} is listed with kinds {kinds[path]!r} and {kind!r}")
+    tag_events = {v for v in tag_event_map(policy).values() if v is not None}
+    specs = opt.get("event_specs")
+    if not isinstance(specs, Mapping):
+        _fail(".event_specs", "must be an object")
+    missing = sorted(tag_events - set(specs))
+    if missing:
+        _fail(".event_specs", f"no spec for the measured tag event(s) {missing}")
+    for metric, spec in specs.items():
+        where = f".event_specs.{metric}"
+        if metric not in tag_events or not known_metric(metric):
+            _fail(where, "is not a measured tag_events metric")
+        spec = _known_keys(spec, _EVENT_SPEC_KEYS, where)
+        sources = spec.get("sources")
+        if not isinstance(sources, list) or not sources or set(sources) - set(EVENT_SOURCES) \
+                or len(set(sources)) != len(sources):
+            _fail(f"{where}.sources", f"must list distinct sources from {EVENT_SOURCES}")
+        if spec.get("direction") not in ("increase", "decrease"):
+            _fail(f"{where}.direction", "must be 'increase' or 'decrease'")
+        _number(spec.get("saturation"), f"{where}.saturation", lo=0.0, hi=1.0)
+        _number(spec.get("tolerance"), f"{where}.tolerance", lo=0.0, lo_open=True)
+        if "functional" in spec and not known_metric(spec["functional"]):
+            _fail(f"{where}.functional", f"unknown metric {spec['functional']!r}")
+        if not isinstance(spec.get("parameter_groups"), list):
+            _fail(f"{where}.parameter_groups", "must be a list (empty when no parameter applies)")
+        for group in spec["parameter_groups"]:
+            if group not in groups:
+                _fail(f"{where}.parameter_groups", f"unknown group {group!r}")
+    tpg = opt.get("target_parameter_groups")
+    if not isinstance(tpg, Mapping):
+        _fail(".target_parameter_groups", "must be an object")
+    for metric, names in tpg.items():
+        if not known_metric(metric):
+            _fail(f".target_parameter_groups.{metric}", "unknown metric")
+        if not isinstance(names, list) or any(n not in groups for n in names):
+            _fail(f".target_parameter_groups.{metric}", "must list known parameter groups")
+    bounds = _known_keys(opt.get("bounds"), {"min_factor", "max_factor", "note"}, ".bounds")
+    lo = _number(bounds.get("min_factor"), ".bounds.min_factor", lo=0.0, hi=1.0, lo_open=True)
+    hi = _number(bounds.get("max_factor"), ".bounds.max_factor", lo=1.0)
+    search = _known_keys(opt.get("search"), _SEARCH_KEYS, ".search")
+    factors = search.get("factors")
+    if not isinstance(factors, list) or not factors:
+        _fail(".search.factors", "must be a non-empty list")
+    for f in factors:
+        _number(f, ".search.factors", lo=lo, hi=hi)
+        if f == 1.0:
+            _fail(".search.factors", "a factor of 1 is no proposal")
+    if len(set(factors)) != len(factors):
+        _fail(".search.factors", "factors repeat")
+    _number(search.get("max_proposals_per_step"), ".search.max_proposals_per_step", lo=1, integer=True)
+    _number(search.get("shortlist"), ".search.shortlist", lo=1, integer=True)
+    _number(search.get("joint_top"), ".search.joint_top", lo=2, integer=True)
+    screen = _known_keys(search.get("screen"), _SCREEN_KEYS, ".search.screen")
+    _number(screen.get("grammar_draws"), ".search.screen.grammar_draws", lo=1, integer=True)
+    _number(screen.get("effective_draws"), ".search.screen.effective_draws", lo=0, integer=True)
+    conf = _known_keys(opt.get("confirmation"), _CONFIRMATION_KEYS, ".confirmation")
+    if conf.get("seed_sets") != "all":
+        _fail(".confirmation.seed_sets", "must be 'all' (every confirmation set of the policy's seeds)")
+    if conf.get("event_rule") != "newcombe_lower_bound_positive":
+        _fail(".confirmation.event_rule", "must be 'newcombe_lower_bound_positive'")
+    if not (policy.get("seeds") or {}).get("confirmation"):
+        _fail(".confirmation", "the policy lists no confirmation seed sets")
+    probes = _known_keys(opt.get("probes"), _PROBES_KEYS, ".probes")
+    if probes.get("schema") != PROBE_SCHEMA:
+        _fail(".probes.schema", f"must be {PROBE_SCHEMA!r}")
+    tolerances = probes.get("tolerances")
+    if tolerances is not None:
+        if not isinstance(tolerances, Mapping) or not tolerances:
+            _fail(".probes.tolerances", "must be null or map probe metrics to {min, max}")
+        for metric, rule in tolerances.items():
+            if metric not in PROBE_METRICS:
+                _fail(f".probes.tolerances.{metric}", f"unknown probe metric; use {PROBE_METRICS}")
+            rule = _known_keys(rule, {"min", "max"}, f".probes.tolerances.{metric}")
+            if not rule:
+                _fail(f".probes.tolerances.{metric}", "needs min or max")
+            for key, value in rule.items():
+                _number(value, f".probes.tolerances.{metric}.{key}")
+    replay = policy.get("replay")
+    if not isinstance(replay, Mapping):
+        _fail("", "the policy needs a replay block")
+    for key in _REPLAY_OPTIMIZER_KEYS:
+        if key not in replay:
+            _fail("", f"replay.{key} is required")
+    if _number(replay.get("total_mass"), " replay.total_mass", lo=0.0, hi=1.0) >= 1.0:
+        _fail(" replay.total_mass", "must be below 1 (the grammar and legacy weights stay)")
+    split = replay["split"]
+    if not isinstance(split, Mapping) or sorted(split) != sorted(REPLAY_SPLIT_KEYS):
+        _fail(" replay.split", f"must give exactly {REPLAY_SPLIT_KEYS}")
+    for key, value in split.items():
+        _number(value, f" replay.split.{key}", lo=0.0, hi=1.0)
+    if abs(sum(float(v) for v in split.values()) - 1.0) > 1e-9:
+        _fail(" replay.split", "must sum to 1")
+    transforms = replay["variant_transforms"]
+    if not isinstance(transforms, list) or set(transforms) - set(VARIANT_TRANSFORMS) \
+            or len(set(transforms)) != len(transforms):
+        _fail(" replay.variant_transforms", f"must list distinct transforms from {VARIANT_TRANSFORMS}")
+    _number(replay["variants_per_program"], " replay.variants_per_program", lo=0, hi=len(transforms), integer=True)
+    cap = (policy.get("record_specs") or {}).get("record_program_prob_max")
+    _number(replay["record_program_prob"], " replay.record_program_prob", lo=0.0,
+            hi=1.0 if cap is None else float(cap))
+
+
+def flat_entries(profile: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """The share entries (``k``, ``n``, ``share``, ``ci``) behind the proportions of
+    :func:`flat_metrics`, for intervals on differences (conditional events keep their own
+    denominators)."""
+
+    out: dict[str, Any] = {}
+    g = profile.get("grammar") or {}
+    for name, entry in (g.get("headline") or {}).items():
+        out[f"grammar.{name}"] = entry
+    for stratum, block in (g.get("by_complexity") or {}).items():
+        for name in STRATUM_MEASURES:
+            if name in block:
+                out[f"grammar.{stratum}.{name}"] = block[name]
+    for name, entry in ((g.get("effective") or {}).get("headline") or {}).items():
+        out[f"effective.{name}"] = entry
+    for name, entry in (g.get("events") or {}).items():
+        out[f"events.{name}"] = entry
+    mix = profile.get("mixture") or {}
+    if mix.get("p"):
+        out["mixture.p_le_5"] = mix["p"]["p_le_5"]
+        out["mixture.p_le_10"] = mix["p"]["p_le_10"]
+    sb = profile.get("stream_b") or {}
+    if sb.get("episodes"):
+        out["stream_b.bound_rate"] = sb["bound"]
+    sc = profile.get("stream_c") or {}
+    if sc.get("episodes"):
+        out["stream_c.bound_rate"] = sc["bound"]
+    return {k: v for k, v in out.items() if isinstance(v, Mapping) and "n" in v}
+
+
+def objective_score(metrics: Mapping[str, float | None], policy: Mapping[str, Any],
+                    event_goals: Mapping[str, Mapping[str, Any]] | None = None) -> dict[str, Any]:
+    """The optimizer's common-goal objective (``common_goal_v1``): the standing score (the summed
+    distance outside the policy's target bands scaled by each tolerance, as
+    :func:`evaluate_targets`) times ``standing_weight`` plus, for each selected event
+    (``event_goals``: metric -> ``{"goal", "direction", "tolerance"}``), its remaining shortfall from
+    the common goal divided by its tolerance (floored at zero) times ``event_weight``. A target
+    that is also a selected event counts once, as the event. ``total`` is None when a measure is
+    missing."""
+
+    weights = policy["optimizer"]["objective"]
+    goals = dict(event_goals or {})
+    standing, missing = 0.0, []
+    terms: dict[str, float] = {}
+    for key, spec in (policy.get("targets") or {}).items():
+        if key in goals:
+            continue
+        value = metrics.get(key)
+        if value is None:
+            missing.append(key)
+            continue
+        lo, hi = _bounds(spec)
+        dist = max(0.0, lo - value, value - hi) / float(spec["tolerance"])
+        terms[key] = dist
+        standing += dist
+    events: dict[str, float] = {}
+    for metric, goal in sorted(goals.items()):
+        value = metrics.get(metric)
+        if value is None:
+            missing.append(metric)
+            continue
+        short = (float(goal["goal"]) - value) if goal["direction"] == "increase" else (value - float(goal["goal"]))
+        events[metric] = max(0.0, short) / float(goal["tolerance"])
+    total = None if missing else (float(weights["standing_weight"]) * standing
+                                  + float(weights["event_weight"]) * sum(events.values()))
+    return {"version": OBJECTIVE_VERSION, "standing": standing, "standing_terms": terms, "events": events,
+            "total": total, "missing": missing}
+
+
+def supported_change(candidate: Mapping[str, Any] | None, control: Mapping[str, Any] | None,
+                     direction: str) -> dict[str, Any]:
+    """Whether a share moved in ``direction`` against the control: the Newcombe 95% interval of
+    the difference excludes zero on that side (independent draws: identical seeds do not pair
+    programs once the grammar's branches differ)."""
+
+    diff = newcombe(candidate, control) if candidate and control else None
+    if diff is None:
+        return {"diff": None, "ci": None, "supported": False}
+    lo, hi = diff["ci"]
+    ok = lo > 0.0 if direction == "increase" else hi < 0.0
+    return {"diff": diff["diff"], "ci": diff["ci"], "supported": bool(ok)}
 
 
 # ---------------------------------------------------------------------------
@@ -2872,4 +3230,19 @@ __all__ = [
     "tabular_preset",
     "top_level_mass_moved",
     "wilson",
+    "EVENT_SOURCES",
+    "OBJECTIVE_VERSION",
+    "OPTIMIZER_VERSION",
+    "PARAMETER_KINDS",
+    "PROBE_METRICS",
+    "PROBE_SCHEMA",
+    "REPLAY_SPLIT_KEYS",
+    "VARIANT_TRANSFORMS",
+    "flat_entries",
+    "known_metric",
+    "objective_score",
+    "parse_parameter_path",
+    "supported_change",
+    "tag_event_map",
+    "validate_optimizer",
 ]

@@ -33,6 +33,10 @@ tabular and multimodal causal foundation models are trained on it.
 - `benchmarks/prior_rounds/library/round_{N-1}.json` and its rationale file.
 - `benchmarks/prior_rounds/burned/` (folded held-out programs).
 - `artifacts/prior_rounds/feedback/` and `python -m oci.rounds report`.
+- From round 2, `artifacts/prior_rounds/library_candidates/round_NN/` (copied into your clone
+  when the orchestrator ran `library optimize`): `decision.json` and `proposal/round_NN.md`
+  (the signals, goals, finalists, confirmation results, replay accounting, and review list) and
+  `proposal/round_NN.json` (the proposed library).
 - `benchmarks/prior_rounds/program.json` (targets, complexity schedule, small-P mass).
 - `benchmarks/prior_rounds/update_policy.json` (`oci_prior_update_policy_v1`): how feedback
   becomes a bounded change (signals, weakness cap, step sizes, top-level mass cap, candidate
@@ -41,6 +45,23 @@ tabular and multimodal causal foundation models are trained on it.
 - Code: `causal_programs/`, `oci/tabular_pfn/program_prior.py`, `oci/tabular_pfn/prior.py`.
 
 ## Update procedure
+
+From round 2 the routine update is code: the orchestrator runs
+`python -m oci.rounds library optimize --round N` before it starts you (`docs/prior_rounds.md`,
+"library optimize"). It reads the typed test feedback and the policy's `optimizer` block,
+replays the folded programs, searches the policy's parameter groups, confirms on every
+confirmation seed set, and writes its decision, review list, and proposed library to
+`artifacts/prior_rounds/library_candidates/round_NN/`. Agents never choose parameters or
+winners for it. You are started for what the code cannot decide: the items of its review list
+(unmeasured events, unreachable goals, already-common events, records-only weaknesses, missing
+probe tolerances, targets without a parameter group, replay guardrail failures, unsupported
+variants, a missing round preset), new families or operators the grammar cannot produce, and
+changes to the search space. Start from the proposal. A library that differs from the decision's
+winner is frozen only with an override the user records
+(`library_candidates/round_NN/override.json`), so explain every difference in the rationale.
+Search-space changes (parameter groups, bounds, event specifications) are changes to
+`update_policy.json`, which you do not edit: describe them in your report and rationale for the
+user.
 
 Follow `benchmarks/prior_rounds/update_policy.json`; where it and this section disagree, the
 policy file wins.
@@ -69,10 +90,11 @@ policy file wins.
    (unchanged, A, B (the settings of `docs/pfn_prior_rounds_plan.md`, section 2), an
    intermediate setting between the previous library and B, and a role-only ablation, judged by
    the target bands, guardrails, and functional counterparts, not limited to 2 or 5 percentage
-   points) was used once, for round 1's restart; do not rerun it. From round 2, for each
-   selected weakness: unchanged and steps of 2 and 5 percentage points in its event's frequency
-   against the last frozen prior. With no supported weakness, the same steps move each target
-   the last frozen library misses toward its band. Profile all of them in one command
+   points) was used once, for round 1's restart; do not rerun it. From round 2, `library
+   optimize` compares, for each selected weakness, unchanged and steps of 2 and 5 percentage
+   points in its event's frequency against the last frozen prior. With no supported weakness, the
+   same steps move each target the last frozen library misses toward its band. When you compare
+   candidates of your own (a new family or a review item), profile them all in one command
    (`--library LABEL=PATH` for each, `--against N-1`) at the exploration seeds, then repeat the
    finalists with `--seed-set confirmation:K` for every confirmation set. Never move more than
    five percentage points of top-level mass in a round.

@@ -710,10 +710,14 @@ the rows and whose selection admits only settings that can split at every
 scored context size (`benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json`);
 pre-registration and sealed runs refuse settings that are not tuned on the current
 round's validation data (each settings file carries a tuning provenance record, and
-each round has its own raw-X settings file). The
-prior designer profiles what each library's training draws contain (`library profile`)
-and changes the prior under a versioned, bounded update policy driven by the unsealed
-test feedback. A reserve written once by another isolated
+each round has its own raw-X settings file). What each library's training draws
+contain is profiled (`library profile`). From round 2 the routine prior update is
+deterministic code (`library optimize`): under a versioned, bounded update policy
+driven by the unsealed test feedback, it searches the grammar's listed parameters,
+locks finalists before confirmation, and adopts one only if it beats the replay
+control on every confirmation seed set; the freeze needs its verified decision or a
+recorded override, and the prior designer handles its review list and new mechanism
+families. A reserve written once by another isolated
 author is scored every round and stays sealed until the user unseals it; per-round
 test results are development checkpoints and the reserve is the confirmatory
 measure. A pool authored under a faulty rule can be reset before anything is
@@ -734,6 +738,7 @@ python -m causal_programs catalog                       # the program language
 python -m oci.rounds status                             # what is frozen, closed, generated, sealed
 python -m oci.rounds library check --round 1            # library hash, DL quantiles, small-P shares
 python -m oci.rounds library profile --round 2 --against 1 --library draft=PATH   # designer: what training draws contain
+python -m oci.rounds library optimize --round 2 --jobs 8 # deterministic library update from round 2 (--verify rechecks)
 python -m oci.rounds barrier selftest                   # probe the barrier sessions (a few cents of Haiku)
 python -m oci.rounds barrier run --role heldout-challenger --round 1   # the round's held-out programs
 ROUND=01 STAGE=both ./scripts/train_programs_round.sh   # round-1 tabular + Stage-3 training (GPU host)
@@ -773,7 +778,7 @@ Claude Code from the repository root, and ask for a step with `/prior-rounds` (f
 | [Sparse tabular CausalPFN](docs/tabular_pfn.md) | Zero-shot tabular causal foundation model (`oci.tabular_pfn`) for candidate tables from one column up to `P = 3,500+` features, with calibrated confounder/modifier/instrument role reports, the program-library prior (`--prior-library`), small-P settings (`small_p_fixes`), warm starts (`--init-from`), numerical settings, and training presets (`SparseTabularCausalPFN_2026-12-09`, `SparseTabularCausalPFN_programs_round01`) |
 | [Sparse tabular PFN experiments](docs/tabular_pfn_experiments.md) | Architectural design log, bug fixes, 7-/8-family prior iterations, calibration ablations, and synthetic + real Stage-2 benchmarks |
 | [Evaluating the causal foundation models](docs/pfn_evaluation.md) | Tiers, metrics, classical baselines, the held-out cohort generator (`heldout_bench`), and the sealed evaluator |
-| [Prior rounds](docs/prior_rounds.md) | Iterative program-library priors with rolling held-out mechanisms: the program language (`causal_programs`), a round's steps (`python -m oci.rounds`), novelty, endpoints, the reserve, the clean-room barrier sessions, setup, and limits |
+| [Prior rounds](docs/prior_rounds.md) | Iterative program-library priors with rolling held-out mechanisms: the program language (`causal_programs`), a round's steps (`python -m oci.rounds`), the deterministic library update (`library optimize`), novelty, endpoints, the reserve, the clean-room barrier sessions, setup, and limits |
 | [Challenger guide](docs/prior_rounds_challenger.md) | What the held-out challenger and reserve author read: round rules, tags, commands, and the documented record columns (`python -m heldout_bench.cli schema`) |
 | [Prior rounds protocol](docs/design_notes/prior_rounds_protocol.md) | Roles, files, submission and novelty, split assignment, generation, methods, endpoints (`E1`/`E2`/`G1`/`G2`), pre-registration, unseal, fold, and ledger events |
 | [Record realism targets (2026-12-11)](docs/design_notes/record_realism_targets_2026-12-11.md) | The shared contract for the held-out and training records: note types (telephone, portal, nursing, and social work included), per-type rates and lengths, narrative, copied-forward, and imported sections, writer rules, QC invariants, new documented cadence columns, and pilot acceptance |

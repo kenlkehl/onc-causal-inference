@@ -20,7 +20,8 @@ allow only managed hooks) or from instructions alone:
   ``inputs/`` and ``run``.
 * The prior designer works in a shallow clone of the repository's committed ``HEAD`` on local
   disk (``designer/round_NN/`` in the workspace, with the designer's aggregate feedback files,
-  ``*_designer.md``, copied in), under Claude Code's OS sandbox (bubblewrap). The sandbox
+  ``*_designer.md``, and the round's ``library optimize`` decision and proposal copied in), under
+  Claude Code's OS sandbox (bubblewrap). The sandbox
   denies its shell commands read access to the challenger and reserve workspaces, the sealed
   roots, the main checkout's test and reserve inputs (and every directory under a ``SEALED``
   marker), its visible val splits' per-spec results (``artifacts/prior_rounds/*/val/``), its
@@ -100,6 +101,9 @@ WRAPPER_FLAGS = ("--round", "--sealed-root", "--heldout-root")
 CLAUDE_HOME_KEEP = frozenset({"shell-snapshots"})
 #: The aggregate feedback files copied into the designer's clone (the challenger's stay out).
 DESIGNER_FEEDBACK_SUFFIX = "_designer.md"
+#: The round's ``library optimize`` files copied into the designer's clone (its decision with the
+#: review list, and the proposal); inputs, profiles, and staged libraries stay out.
+OPTIMIZER_FILES = ("decision.json", "proposal/{label}.md", "proposal/{label}.json")
 #: Repository paths the designer may not edit (file tools refused; read-only and shell-write-denied in the clone).
 DESIGNER_NO_EDIT = (".claude", "oci/rounds", "benchmarks/prior_rounds/agents", "benchmarks/prior_rounds/program.json",
                     "benchmarks/prior_rounds/update_policy.json",  # changed only by the approval process
@@ -543,11 +547,12 @@ def link_rich_caches(env: RoundsEnv, checkout: Path) -> list[str]:
     return linked
 
 
-def build_designer_checkout(env: RoundsEnv, checkout: Path) -> str:
+def build_designer_checkout(env: RoundsEnv, checkout: Path, round_number: int | None = None) -> str:
     """A shallow clone of the committed ``HEAD`` (kept if it exists, so a session can be started
-    again), with the designer's aggregate feedback (``*_designer.md``) copied in, the Stream C caches
-    linked (:func:`link_rich_caches`), and the protected paths read-only; returns its ``HEAD``
-    commit."""
+    again), with the designer's aggregate feedback (``*_designer.md``) and, for ``round_number``,
+    that round's ``library optimize`` decision and proposal (:data:`OPTIMIZER_FILES`) copied in,
+    the Stream C caches linked (:func:`link_rich_caches`), and the protected paths read-only;
+    returns its ``HEAD`` commit."""
 
     workspace = workspace_root(env)
     if not _inside(checkout.parent, workspace):
@@ -569,6 +574,18 @@ def build_designer_checkout(env: RoundsEnv, checkout: Path) -> str:
         for src in sorted(env.feedback_dir.glob(f"*{DESIGNER_FEEDBACK_SUFFIX}")):
             if src.is_file() and not src.is_symlink():
                 shutil.copyfile(src, feedback / src.name)
+    candidates = checkout / "artifacts" / "prior_rounds" / "library_candidates"
+    if candidates.exists():
+        shutil.rmtree(candidates)
+    if round_number is not None:
+        label = round_label(int(round_number))
+        source = env.artifacts / "library_candidates" / label
+        for rel in OPTIMIZER_FILES:
+            src = source / rel.format(label=label)
+            if src.is_file() and not src.is_symlink():
+                dst = candidates / label / rel.format(label=label)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dst)
     link_rich_caches(env, checkout)
     _make_read_only(protected_paths(checkout))
     return _git(["rev-parse", "HEAD"], checkout).stdout.strip()
@@ -1075,7 +1092,7 @@ def run_role(env: RoundsEnv, role: str, round_number: int | None, *, model: str 
         prompt = ROOM_PROMPTS[role].format(n=round_number, label=round_label(round_number) if round_number else "")
     else:
         cwd = designer_dir(workspace, int(round_number))
-        head = build_designer_checkout(env, cwd)
+        head = build_designer_checkout(env, cwd, int(round_number))
         print(f"designer checkout commit={head}", flush=True)
         settings = designer_settings(env, workspace, cwd)
         program, _ = load_program(env.program_path)

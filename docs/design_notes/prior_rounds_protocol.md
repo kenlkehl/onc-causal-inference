@@ -634,6 +634,28 @@ draws. The single run's deviation log records this.
   draws Stream C. The prior designer's clone links the main checkout's Stream C caches, denied
   to its writes and file tools. Round 1's frozen library, its training, and its pools are
   unaffected.
+- Deterministic library update (2026-12-12, the user's decision): from round 2 (the update
+  policy's `optimizer.applies_from_round`) the routine library update is code, `python -m
+  oci.rounds library optimize --round N` (`oci/rounds/optimizer.py`; plan:
+  `pfn_prior_optimizer_plan_2026-12-12.md`), not the prior designer. The trusted side checks that
+  round N−1 is frozen, unsealed, and folded, and exports an input bundle (round N−1's library, the
+  update policy, the folded programs, the typed test feedback `oci_prior_feedback_v1` that
+  `report --audience designer` writes from the unsealed test summary only, optional probe
+  results, presets, and the rich cache's documented columns) to a worker subprocess without the
+  sealed root or the barrier workspace in its environment. The worker builds the replay control
+  (the named group at a fixed top-level mass, folded record programs only in `stream_c`), selects
+  at most two supported weaknesses, searches the policy's listed grammar parameters within
+  bounds on reduced and full profiles, locks one finalist per step before confirmation, and
+  adopts a finalist only if it beats the control by the policy's common-goal objective on every
+  confirmation seed set; otherwise it keeps the control. No LLM chooses parameters or the winner.
+  The prior designer reviews the decision's review list, new mechanism families, and changes to
+  the search space, which change the policy through the between-round approval. From that round
+  `library freeze` also requires the decision to verify against the committed library (recomputed
+  from the saved profiles) and be freeze-ready, or an `override.json` naming the library's
+  SHA-256 with a reason and who decided; the `library_frozen` entry records `optimizer:
+  decision` or `override` with the file's SHA-256. Round 1's library, its freeze, and its pools
+  are unaffected; the policy's SHA-256 changes, so round-1 profiles report stale until
+  recomputed.
 
 ## Ledger events
 
@@ -643,4 +665,6 @@ draws. The single run's deviation log records this.
 `val_scored`, `prereg_written`, `test_sealed`, `reserve_sealed`, `test_unsealed`,
 `reserve_unsealed`, `folded`. Each carries `round` (an integer, or `"reserve"`); the sealed
 and unseal entries carry the sealed evaluator's fields (run kind, tier, digests, code and
-pre-registration hashes). No entry holds a floating-point value.
+pre-registration hashes). From the update policy's `optimizer.applies_from_round`,
+`library_frozen` also carries `optimizer` (`decision` or `override`) and `optimizer_sha256`. No
+entry holds a floating-point value.

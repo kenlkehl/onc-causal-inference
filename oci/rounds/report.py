@@ -62,7 +62,9 @@ Each carries the program-level fields (``programs``, ``program_clusters``,
 once, whatever its draws, worlds, and context sizes), and ``too_small`` (fewer than
 :data:`MIN_FEEDBACK_PROGRAMS`). The designer's feedback labels the unsealed test section as
 the input to the library update rule and the val section as visible validation, excluded
-from it.
+from it. :func:`feedback_json` exports the test section's paired differences alone as typed
+JSON (``oci_prior_feedback_v1``, checked by :func:`validate_feedback`), the input of
+``library optimize`` (:mod:`oci.rounds.optimizer`).
 """
 
 from __future__ import annotations
@@ -509,6 +511,140 @@ def feedback_markdown(round_number: int, sections: Sequence[tuple[str, Mapping[s
             lines += [f"| {kind} | {reason} | {n} |" for reason, n in sorted(counts.items())]
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Typed feedback for the deterministic library update (``library optimize``)
+
+FEEDBACK_SCHEMA = "oci_prior_feedback_v1"
+FEEDBACK_KINDS = ("forest_rmse", "G1", "G2")
+FEEDBACK_ENTRY_KEYS = ("source", "model", "group_prefix", "group_value", "kind", "comparison", "mean",
+                       "program_ci_low", "program_ci_high", "independent_programs", "too_small")
+_FEEDBACK_KEYS = ("schema", "round", "split", "summary_sha256", "entries")
+_NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:+-")
+
+
+class FeedbackError(ValueError):
+    """A feedback file is not a valid ``oci_prior_feedback_v1`` export."""
+
+
+def summary_sha256(summary: Mapping[str, Any]) -> str:
+    """SHA-256 of a summary's canonical JSON (sorted keys, compact separators)."""
+
+    import hashlib
+
+    text = json.dumps(summary, sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _finite(value: Any) -> float | None:
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    import math
+
+    value = float(value)
+    return value if math.isfinite(value) else None
+
+
+def feedback_json(round_number: int, summary: Mapping[str, Any], methods_spec: Mapping[str, Any]) -> dict[str, Any]:
+    """The update rule's input (``oci_prior_feedback_v1``) from a round's unsealed **test** summary only:
+    one entry per paired difference of the source group and its tag, DL-bucket, P-bucket, and
+    context-size groups, holding only the allowlisted fields (source, model, group prefix and value,
+    kind, comparison, mean, program-level interval, independent programs, too small). Never
+    validation or reserve results, cohorts, program identities, or free text."""
+
+    models = round_models(methods_spec)
+    comparators = dict(methods_spec.get("comparators") or {})
+    entries = []
+    for group, diffs in (summary.get("paired_differences") or {}).items():
+        parts = str(group).split(":")
+        if parts[0] not in SOURCES or not (len(parts) == 1 or (len(parts) == 3 and parts[1] in FEEDBACK_PREFIXES)):
+            continue
+        source = parts[0]
+        prefix, value = (parts[1], parts[2]) if len(parts) == 3 else (None, None)
+        keys = []
+        if comparators.get(source):
+            keys += [(f"forest_rmse:{m}-{comparators[source]}", "forest_rmse", m, str(comparators[source]))
+                     for m in models[source]["current"]]
+        for current, previous in models[source]["pairs"]:
+            keys += [(f"{kind}:{current}-{previous}", kind, current, previous) for kind in ("G1", "G2")]
+        for key, kind, model, comparison in keys:
+            diff = diffs.get(key)
+            if diff is None:
+                continue
+            independent = int(diff.get("independent_programs") or 0)
+            entries.append({"source": source, "model": str(model), "group_prefix": prefix, "group_value": value,
+                            "kind": kind, "comparison": comparison, "mean": _finite(diff.get("mean")),
+                            "program_ci_low": _finite(diff.get("program_ci_low")),
+                            "program_ci_high": _finite(diff.get("program_ci_high")),
+                            "independent_programs": independent, "too_small": independent < MIN_FEEDBACK_PROGRAMS})
+    entries.sort(key=lambda e: (e["source"], e["group_prefix"] or "", e["group_value"] or "", e["kind"], e["model"],
+                                e["comparison"]))
+    return validate_feedback({"schema": FEEDBACK_SCHEMA, "round": int(round_number), "split": "test",
+                              "summary_sha256": summary_sha256(summary), "entries": entries})
+
+
+def _name(value: Any, where: str, *, optional: bool = False) -> str | None:
+    if value is None and optional:
+        return None
+    if not isinstance(value, str) or not 0 < len(value) <= 96 or set(value) - _NAME_CHARS:
+        raise FeedbackError(f"{where}: expected a short identifier (letters, digits, '._:+-')")
+    return value
+
+
+def validate_feedback(data: Any) -> dict[str, Any]:
+    """Check an ``oci_prior_feedback_v1`` export strictly: exactly the allowlisted keys, the test split,
+    known sources, kinds, and group prefixes, finite numbers or null, a program-level interval in
+    order, and ``too_small`` consistent with the independent programs. Returns the data;
+    raises :class:`FeedbackError`."""
+
+    if not isinstance(data, Mapping) or sorted(data) != sorted(_FEEDBACK_KEYS):
+        raise FeedbackError(f"feedback must hold exactly the keys {list(_FEEDBACK_KEYS)}")
+    if data["schema"] != FEEDBACK_SCHEMA:
+        raise FeedbackError(f"feedback schema must be {FEEDBACK_SCHEMA!r}")
+    if not isinstance(data["round"], int) or isinstance(data["round"], bool) or data["round"] < 1:
+        raise FeedbackError("feedback round must be a positive integer")
+    if data["split"] != "test":
+        raise FeedbackError("feedback comes from the unsealed test split only")
+    sha = data["summary_sha256"]
+    if not isinstance(sha, str) or len(sha) != 64 or set(sha) - set("0123456789abcdef"):
+        raise FeedbackError("feedback summary_sha256 must be a lowercase hex SHA-256")
+    if not isinstance(data["entries"], list):
+        raise FeedbackError("feedback entries must be a list")
+    seen = set()
+    for i, entry in enumerate(data["entries"]):
+        where = f"feedback entries[{i}]"
+        if not isinstance(entry, Mapping) or sorted(entry) != sorted(FEEDBACK_ENTRY_KEYS):
+            raise FeedbackError(f"{where} must hold exactly the keys {list(FEEDBACK_ENTRY_KEYS)}")
+        if entry["source"] not in SOURCES:
+            raise FeedbackError(f"{where}: source must be one of {SOURCES}")
+        if entry["kind"] not in FEEDBACK_KINDS:
+            raise FeedbackError(f"{where}: kind must be one of {FEEDBACK_KINDS}")
+        _name(entry["model"], f"{where}.model")
+        _name(entry["comparison"], f"{where}.comparison")
+        if (entry["group_prefix"] is None) != (entry["group_value"] is None):
+            raise FeedbackError(f"{where}: group_prefix and group_value are both null (source group) or both set")
+        if entry["group_prefix"] is not None and entry["group_prefix"] not in FEEDBACK_PREFIXES:
+            raise FeedbackError(f"{where}: group_prefix must be one of {FEEDBACK_PREFIXES}")
+        _name(entry["group_value"], f"{where}.group_value", optional=True)
+        for key in ("mean", "program_ci_low", "program_ci_high"):
+            value = entry[key]
+            if value is not None and _finite(value) is None:
+                raise FeedbackError(f"{where}.{key} must be a finite number or null")
+        lo, hi = entry["program_ci_low"], entry["program_ci_high"]
+        if (lo is None) != (hi is None) or (lo is not None and lo > hi):
+            raise FeedbackError(f"{where}: the program-level interval must be ordered (or both null)")
+        n = entry["independent_programs"]
+        if not isinstance(n, int) or isinstance(n, bool) or n < 0:
+            raise FeedbackError(f"{where}.independent_programs must be a non-negative integer")
+        if entry["too_small"] is not (n < MIN_FEEDBACK_PROGRAMS):
+            raise FeedbackError(f"{where}.too_small must be independent_programs < {MIN_FEEDBACK_PROGRAMS}")
+        key = (entry["source"], entry["group_prefix"], entry["group_value"], entry["kind"], entry["model"],
+               entry["comparison"])
+        if key in seen:
+            raise FeedbackError(f"{where}: repeats an earlier entry")
+        seen.add(key)
+    return dict(data)
 
 
 def progress_markdown(rounds: Sequence[tuple[int, str, Mapping[str, Any]]]) -> str:

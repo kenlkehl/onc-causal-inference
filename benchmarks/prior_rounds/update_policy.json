@@ -220,7 +220,20 @@
       "stream_c_record_program",
       "deferred_stream_c",
       "excluded_with_reason"
-    ]
+    ],
+    "split": {
+      "original_named": 0.5,
+      "exact_replay": 0.3,
+      "fresh_variants": 0.2
+    },
+    "variant_transforms": [
+      "target_grid_step",
+      "effect_sign"
+    ],
+    "variants_per_program": 1,
+    "record_program_prob": 0.1,
+    "split_rule": "the named group's top-level probability stays at total_mass (grammar and legacy weights unchanged); within it, split shares go to the previous library's original named programs, exact replays of folded specs (with earlier exact replays), and fresh variants (with earlier variants); each share is divided equally among tag families and equally within a family; an empty share is redistributed over the others in proportion; folded record specs go only to stream_c.record_programs with the same split, and stream_c.record_program_prob is set to record_program_prob (at most record_specs.record_program_prob_max) once a record program exists",
+    "variant_rule": "target_grid_step moves treat_rate and control_risk one step each on the previous grammar's base target grids (direction from a seed derived from the source hash); effect_sign swaps benefit and harm; each variant is validated, gets its own canonical hash, and records meta.provenance {source_sha256, transform, seed}; a program no listed transform applies to is flagged, never given an invented covariate or interaction variant"
   },
   "record_specs": {
     "disposition": "stream_c_record_program",
@@ -258,5 +271,413 @@
     "intervention",
     "falsification_test",
     "next_round_result"
-  ]
+  ],
+  "optimizer": {
+    "version": "oci_prior_optimizer_v1",
+    "status": "provisional",
+    "applies_from_round": 2,
+    "note": "python -m oci.rounds library optimize --round N: the deterministic update from round 2 on (docs/prior_rounds.md, 'library optimize'). Weaknesses come from the typed test feedback (report --audience designer writes it) and optional probe results; goals are relative to round N-1's frozen library; the search scales the listed grammar parameters within bounds and holds depth, the operator vocabulary, padding, legacy weights, the top-level mixture, and small_p fixed; finalists are locked before confirmation. Numerical values are provisional.",
+    "objective": {
+      "version": "common_goal_v1",
+      "standing_weight": 1.0,
+      "event_weight": 1.0,
+      "min_gain": 0.5,
+      "practical_tie": 0.25,
+      "max_standing_increase": 0.5,
+      "note": "standing: the summed distance outside the target bands scaled by tolerance (sum_scaled_distance); events: each selected event's shortfall from its common goal (round N-1's value plus the largest step, capped at saturation) over its tolerance, floored at zero; a target that is also a selected event counts once; the winner must beat the replay control by min_gain on every confirmation set (feedback mode also needs a Newcombe-supported improvement of every selected event and a standing increase of at most max_standing_increase); within practical_tie the smaller change, then the content hash, wins"
+    },
+    "event_specs": {
+      "grammar.substantial_crossover": {
+        "sources": [
+          "tabular"
+        ],
+        "direction": "increase",
+        "saturation": 0.35,
+        "tolerance": 0.02,
+        "parameter_groups": [
+          "effect_regime",
+          "effect_roles"
+        ]
+      },
+      "events.interaction_op": {
+        "sources": [
+          "tabular"
+        ],
+        "direction": "increase",
+        "saturation": 0.6,
+        "tolerance": 0.02,
+        "parameter_groups": [
+          "interaction_ops",
+          "effect_roles"
+        ]
+      },
+      "events.nonmonotone_effect": {
+        "sources": [
+          "tabular"
+        ],
+        "direction": "increase",
+        "saturation": 0.5,
+        "tolerance": 0.02,
+        "parameter_groups": [
+          "nonmonotone_ops"
+        ]
+      },
+      "events.threshold": {
+        "sources": [
+          "tabular"
+        ],
+        "direction": "increase",
+        "saturation": 0.6,
+        "tolerance": 0.02,
+        "parameter_groups": [
+          "threshold_ops"
+        ]
+      },
+      "grammar.one_input": {
+        "sources": [
+          "tabular"
+        ],
+        "direction": "increase",
+        "saturation": 0.35,
+        "tolerance": 0.02,
+        "parameter_groups": [
+          "regime_weights",
+          "simple_roles"
+        ]
+      },
+      "effective.conf_ge4": {
+        "sources": [
+          "tabular"
+        ],
+        "direction": "increase",
+        "saturation": 0.4,
+        "tolerance": 0.02,
+        "parameter_groups": [
+          "confounder_roles",
+          "leaf_priors"
+        ]
+      },
+      "grammar.intended_null": {
+        "sources": [
+          "tabular"
+        ],
+        "direction": "increase",
+        "saturation": 0.3,
+        "tolerance": 0.02,
+        "parameter_groups": [],
+        "note": "a guardrail (max_abs_change 0.02): a null-effect weakness goes to the review list, not the search"
+      },
+      "grammar.overlap_any": {
+        "sources": [
+          "tabular"
+        ],
+        "direction": "increase",
+        "saturation": 0.6,
+        "tolerance": 0.02,
+        "parameter_groups": [],
+        "note": "positivity depends on target grids, which the search does not change: a near-positivity weakness goes to the review list"
+      },
+      "events.missing_read": {
+        "sources": [
+          "tabular"
+        ],
+        "direction": "increase",
+        "saturation": 0.5,
+        "tolerance": 0.02,
+        "parameter_groups": [
+          "missingness"
+        ]
+      },
+      "events.heavy_tail_read": {
+        "sources": [
+          "tabular"
+        ],
+        "direction": "increase",
+        "saturation": 0.5,
+        "tolerance": 0.02,
+        "parameter_groups": [
+          "heavy_tail"
+        ]
+      },
+      "events.correlated_confounders": {
+        "sources": [
+          "tabular"
+        ],
+        "direction": "increase",
+        "saturation": 0.5,
+        "tolerance": 0.02,
+        "parameter_groups": [
+          "factor_rank"
+        ]
+      },
+      "events.nonlogit_link": {
+        "sources": [
+          "tabular"
+        ],
+        "direction": "increase",
+        "saturation": 0.6,
+        "tolerance": 0.02,
+        "parameter_groups": [
+          "link"
+        ]
+      }
+    },
+    "target_parameter_groups": {
+      "grammar.ge4_inputs": [
+        "regime_weights",
+        "medium_roles",
+        "complex_roles"
+      ],
+      "grammar.effect_ge2": [
+        "effect_roles",
+        "leaf_priors"
+      ],
+      "grammar.zero_among_crossover": [
+        "effect_roles"
+      ],
+      "grammar.one_input": [
+        "regime_weights",
+        "simple_roles"
+      ],
+      "mixture.p_le_5": [],
+      "mixture.p_le_10": []
+    },
+    "parameter_groups": {
+      "effect_regime": [
+        {
+          "path": "base.effect_regime.crossover",
+          "kind": "probability"
+        }
+      ],
+      "effect_roles": [
+        {
+          "path": "base.roles.modifier.b",
+          "kind": "beta"
+        },
+        {
+          "path": "base.roles.dual.b",
+          "kind": "beta"
+        },
+        {
+          "path": "regimes.medium.roles.modifier.b",
+          "kind": "beta"
+        },
+        {
+          "path": "regimes.complex.roles.modifier.b",
+          "kind": "beta"
+        }
+      ],
+      "interaction_ops": [
+        {
+          "path": "base.expressions.op_alpha.mul",
+          "kind": "weight"
+        },
+        {
+          "path": "base.expressions.op_alpha.min",
+          "kind": "weight"
+        },
+        {
+          "path": "base.expressions.op_alpha.max",
+          "kind": "weight"
+        },
+        {
+          "path": "base.expressions.op_alpha.ratio",
+          "kind": "weight"
+        }
+      ],
+      "nonmonotone_ops": [
+        {
+          "path": "base.expressions.op_alpha.quad",
+          "kind": "weight"
+        },
+        {
+          "path": "base.expressions.op_alpha.abs",
+          "kind": "weight"
+        },
+        {
+          "path": "base.expressions.op_alpha.rbf",
+          "kind": "weight"
+        },
+        {
+          "path": "base.expressions.op_alpha.band",
+          "kind": "weight"
+        }
+      ],
+      "threshold_ops": [
+        {
+          "path": "base.expressions.op_alpha.step",
+          "kind": "weight"
+        },
+        {
+          "path": "base.expressions.op_alpha.band",
+          "kind": "weight"
+        },
+        {
+          "path": "base.expressions.op_alpha.hinge_pos",
+          "kind": "weight"
+        },
+        {
+          "path": "base.expressions.op_alpha.hinge_neg",
+          "kind": "weight"
+        }
+      ],
+      "confounder_roles": [
+        {
+          "path": "base.roles.confounder.b",
+          "kind": "beta"
+        },
+        {
+          "path": "regimes.medium.roles.confounder.b",
+          "kind": "beta"
+        },
+        {
+          "path": "regimes.complex.roles.confounder.b",
+          "kind": "beta"
+        }
+      ],
+      "leaf_priors": [
+        {
+          "path": "regimes.medium.expressions.leaf_prior.a",
+          "kind": "beta"
+        },
+        {
+          "path": "regimes.complex.expressions.leaf_prior.a",
+          "kind": "beta"
+        }
+      ],
+      "regime_weights": [
+        {
+          "path": "regimes.simple.weight",
+          "kind": "regime_weight"
+        },
+        {
+          "path": "regimes.medium.weight",
+          "kind": "regime_weight"
+        },
+        {
+          "path": "regimes.complex.weight",
+          "kind": "regime_weight"
+        }
+      ],
+      "simple_roles": [
+        {
+          "path": "regimes.simple.roles.confounder.a",
+          "kind": "beta"
+        },
+        {
+          "path": "regimes.simple.roles.prognostic.a",
+          "kind": "beta"
+        }
+      ],
+      "medium_roles": [
+        {
+          "path": "regimes.medium.roles.confounder.b",
+          "kind": "beta"
+        },
+        {
+          "path": "regimes.medium.roles.prognostic.b",
+          "kind": "beta"
+        }
+      ],
+      "complex_roles": [
+        {
+          "path": "regimes.complex.roles.confounder.b",
+          "kind": "beta"
+        },
+        {
+          "path": "regimes.complex.roles.prognostic.b",
+          "kind": "beta"
+        }
+      ],
+      "missingness": [
+        {
+          "path": "base.missingness.alpha.mcar",
+          "kind": "weight"
+        },
+        {
+          "path": "base.missingness.alpha.mar",
+          "kind": "weight"
+        },
+        {
+          "path": "base.missingness.alpha.mnar",
+          "kind": "weight"
+        },
+        {
+          "path": "regimes.complex.missingness.alpha.mar",
+          "kind": "weight"
+        },
+        {
+          "path": "regimes.complex.missingness.alpha.mnar",
+          "kind": "weight"
+        }
+      ],
+      "heavy_tail": [
+        {
+          "path": "base.types.heavy_tailed_prob",
+          "kind": "scalar_probability"
+        },
+        {
+          "path": "base.types.alpha.continuous_lognormal",
+          "kind": "weight"
+        },
+        {
+          "path": "base.types.alpha.continuous_t",
+          "kind": "weight"
+        }
+      ],
+      "factor_rank": [
+        {
+          "path": "base.factors.rank.a",
+          "kind": "beta"
+        },
+        {
+          "path": "base.factors.rank.b",
+          "kind": "beta"
+        }
+      ],
+      "link": [
+        {
+          "path": "base.link.logit",
+          "kind": "probability"
+        },
+        {
+          "path": "base.link.cloglog",
+          "kind": "probability"
+        },
+        {
+          "path": "base.link.probit",
+          "kind": "probability"
+        }
+      ]
+    },
+    "bounds": {
+      "min_factor": 0.5,
+      "max_factor": 2.0,
+      "note": "every parameter's value relative to round N-1's grammar; probability vectors are renormalized, fixed zeros stay zero, and paths absent from the grammar are skipped and listed"
+    },
+    "search": {
+      "factors": [
+        0.8,
+        1.25
+      ],
+      "max_proposals_per_step": 32,
+      "shortlist": 3,
+      "joint_top": 3,
+      "screen": {
+        "grammar_draws": 1500,
+        "effective_draws": 150
+      },
+      "note": "single-parameter proposals at each factor, then pairwise and all-of joint proposals of the joint_top best singles, then one refinement of the best proposal (factors squared and square-rooted, within bounds); deduplicated by content; screened on reduced profiles (grammar and effective layers at the screen draws, exploration seeds); the shortlist gets full exploration profiles"
+    },
+    "confirmation": {
+      "seed_sets": "all",
+      "event_rule": "newcombe_lower_bound_positive",
+      "note": "the locked finalists, the control, and round N-1's library are profiled on every confirmation seed set in separate immutable directories; seeds are never rerolled"
+    },
+    "probes": {
+      "schema": "oci_prior_probe_results_v1",
+      "tolerances": null,
+      "note": "absolute CATE error and calibration tolerances for development probes (cate_rmse, ate_abs_error, calibration_slope: {min, max}); null until agreed between rounds, which flags probe-based hypotheses for review"
+    }
+  }
 }

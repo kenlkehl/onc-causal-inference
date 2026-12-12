@@ -841,6 +841,18 @@ def test_round_end_to_end(rounds, capsys, monkeypatch):
         assert "tabular:tag:" in text and not re.search(r"\b[0-9a-f]{12,}\b", text)
         assert "/r01/" not in text and '"op"' not in text  # no cohort identifiers or spec contents
     assert "## Submissions" in challenger.read_text() and "## Submissions" not in designer.read_text()
+    # The designer report also writes the typed test feedback `library optimize` reads.
+    from oci.rounds import report as reports
+
+    typed = json.loads(cli.feedback_json_path(env, 1).read_text())
+    assert reports.validate_feedback(typed) == typed and typed["split"] == "test" and typed["entries"]
+    assert all(set(e) == set(reports.FEEDBACK_ENTRY_KEYS) for e in typed["entries"])
+    flat = json.dumps(typed).replace(typed["summary_sha256"], "")
+    strings = [v for e in typed["entries"] for v in e.values() if isinstance(v, str)]  # hashes would be strings
+    assert not any(re.search(r"[0-9a-f]{12,}", s) for s in strings) and "/r01/" not in flat and '"op"' not in flat
+    test_summary = json.loads((env.split_dir(1, "test") / "unsealed" / "report.json").read_text())["summary"]
+    assert typed["summary_sha256"] == reports.summary_sha256(test_summary)
+    assert not cli.feedback_json_path(env, 1).with_name("round_01_challenger_feedback.json").exists()
 
     # Fold copies the round's specs into the burned set; the next library may then be frozen.
     result = evaluation.fold(env, 1, sealed.SealedLog(sealed=True))
@@ -855,7 +867,9 @@ def test_round_end_to_end(rounds, capsys, monkeypatch):
     with pytest.raises(RoundsError, match="not audited: .*profile missing; comparison missing"):
         _freeze(rounds, 2)
     monkeypatch.setattr(cli, "profile_readiness", lambda *a, **k: [])  # the audit itself: test_rounds_profile
-    _freeze(rounds, 2)
+    entry = _freeze(rounds, 2)
+    # Without an update policy the optimizer does not govern the round (its gate: test_rounds_optimizer).
+    assert "optimizer" not in entry and "optimizer" not in state.last_event(env, "library_frozen", 1)
     # A burned spec is a duplicate in round 2.
     again, _ = _submit(env, 2, tabular_spec(3), tmp=tmp, name="burned")
     assert not again["accepted"] and again["reason"] == "duplicate"

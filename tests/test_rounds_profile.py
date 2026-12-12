@@ -1024,6 +1024,8 @@ def round_two(tmp_path, monkeypatch, rich_cache):
     monkeypatch.setitem(mm_presets.PRESETS, mm_name, preset)
     policy = json.loads((REPO / pr.POLICY_PATH).read_text())
     policy.update(READY_POLICY)
+    # The profile audit alone (the optimizer gate: test_rounds_optimizer and the test below).
+    policy.pop("optimizer")
     policy_path = env.repo_root / pr.POLICY_PATH
     policy_path.write_text(json.dumps(policy, indent=1))
     monkeypatch.setitem(tabular_presets.PRESETS, "SparseTabularCausalPFN_programs_round02",
@@ -1113,6 +1115,55 @@ def test_freeze_readiness_pins_the_update_policy(round_two, capsys):
     assert _readiness(env, lib) == ["comparison rejects this library (round_02: guardrail:cost.mean_nodes)"]
     policy_path.unlink()
     assert "update policy missing (benchmarks/prior_rounds/update_policy.json)" in _readiness(env, lib)
+
+
+def test_freeze_readiness_adds_the_optimizer_gate_from_its_first_round(round_two, capsys):
+    from oci.rounds import state
+
+    env, base, lib, policy_path = round_two
+    state.log_event(env, "library_frozen", 1, library_sha256=hashlib.sha256(base.read_bytes()).hexdigest())
+    assert cli.main(["library", "profile", "--round", "2", "--against", "1", *READY_FLAGS], env=env) == 0
+    capsys.readouterr()
+    assert _readiness(env, lib) == []
+    policy = json.loads(policy_path.read_text())
+    policy["optimizer"] = json.loads((REPO / pr.POLICY_PATH).read_text())["optimizer"]
+    policy["optimizer"]["applies_from_round"] = 3
+    policy_path.write_text(json.dumps(policy, indent=1))
+    assert cli.main(["library", "profile", "--round", "2", "--against", "1", *READY_FLAGS], env=env) == 0
+    capsys.readouterr()
+    assert _readiness(env, lib) == []  # round 2 precedes the optimizer's first round
+    policy["optimizer"]["applies_from_round"] = 2
+    policy_path.write_text(json.dumps(policy, indent=1))
+    assert cli.main(["library", "profile", "--round", "2", "--against", "1", *READY_FLAGS], env=env) == 0
+    capsys.readouterr()
+    assert _readiness(env, lib) == [("optimizer decision missing (run `python -m oci.rounds library optimize "
+                                     "--round 2`)")]
+    # An override naming the library stands in for the decision.
+    folder = cli.candidates_dir(env, 2)
+    folder.mkdir(parents=True)
+    sha = hashlib.sha256(lib.read_bytes()).hexdigest()
+    (folder / "override.json").write_text(json.dumps({"schema": "oci_prior_optimizer_override_v1",
+                                                      "library_sha256": sha, "reason": "a new family",
+                                                      "decided_by": "user"}))
+    assert _readiness(env, lib) == []
+
+
+def test_objective_counts_a_target_that_is_also_an_event_once_and_needs_every_measure():
+    policy = json.loads((REPO / pr.POLICY_PATH).read_text())
+    policy["targets"] = {"grammar.one_input": {"min": 0.15, "tolerance": 0.03},
+                         "grammar.ge4_inputs": {"band": [0.2, 0.35], "tolerance": 0.05}}
+    metrics = {"grammar.one_input": 0.09, "grammar.ge4_inputs": 0.45}
+    plain = pr.objective_score(metrics, policy)
+    assert plain["standing"] == pytest.approx(0.06 / 0.03 + 0.1 / 0.05) and plain["total"] == plain["standing"]
+    goals = {"grammar.one_input": {"goal": 0.14, "direction": "increase", "tolerance": 0.02}}
+    with_event = pr.objective_score(metrics, policy, goals)
+    assert with_event["standing_terms"] == {"grammar.ge4_inputs": pytest.approx(2.0)}
+    assert with_event["events"] == {"grammar.one_input": pytest.approx(0.05 / 0.02)}
+    assert with_event["total"] == pytest.approx(2.0 + 2.5)
+    assert pr.objective_score({"grammar.one_input": 0.2}, policy)["total"] is None
+    assert pr.supported_change(pr.share(600, 1000), pr.share(500, 1000), "increase")["supported"]
+    assert not pr.supported_change(pr.share(52, 100), pr.share(50, 100), "increase")["supported"]
+    assert not pr.supported_change(pr.share(600, 1000), pr.share(500, 1000), "decrease")["supported"]
 
 
 def test_freeze_readiness_needs_stream_c_on_the_presets_rich_cache(round_two, capsys, monkeypatch, tmp_path):

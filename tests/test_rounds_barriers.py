@@ -541,6 +541,42 @@ def test_room_roles_submit_with_the_kinds_the_cli_accepts():
                 assert phrase not in flat, (role, phrase)
 
 
+def test_designer_clone_gets_the_rounds_optimizer_decision_but_not_its_inputs_or_profiles(fake):
+    env, workspace = fake
+    repo = env.repo_root
+    _write(repo / ".gitignore", "artifacts/\n")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    candidates = repo / "artifacts" / "prior_rounds" / "library_candidates"
+    for rel in ("round_02/decision.json", "round_02/proposal/round_02.md", "round_02/proposal/round_02.json",
+                "round_02/proposal/round_02.patch", "round_02/inputs/inputs.json", "round_02/inputs/feedback.json",
+                "round_02/exploration/control.json", "round_02/libraries/abc.json", "round_03/decision.json"):
+        _write(candidates / rel, "{}\n")
+    checkout = barriers.designer_dir(workspace, 2)
+    barriers.build_designer_checkout(env, checkout, 2)
+    copied = checkout / "artifacts" / "prior_rounds" / "library_candidates"
+    assert sorted(p.relative_to(copied).as_posix() for p in copied.rglob("*") if p.is_file()) == [
+        "round_02/decision.json", "round_02/proposal/round_02.json", "round_02/proposal/round_02.md"]
+    # Without a round (the self-test) nothing of the optimizer is copied, and stale copies go.
+    barriers.build_designer_checkout(env, checkout)
+    assert not copied.exists()
+    barriers.remove_tree(checkout, workspace)
+
+
+def test_designer_instructions_route_routine_updates_through_library_optimize():
+    text = " ".join((REPO / "benchmarks" / "prior_rounds" / "agents" / f"{DESIGNER}.md")
+                    .read_text(encoding="utf-8").split())
+    assert "python -m oci.rounds library optimize --round N" in text
+    assert "review list" in text and "artifacts/prior_rounds/library_candidates/round_NN/" in text
+    assert "never choose parameters or winners" in text
+    # The optimizer, its policy block, and the prompt templates of the clean rooms stay apart.
+    for role in barriers.ROOM_ROLES:
+        prose = (REPO / "benchmarks" / "prior_rounds" / "agents" / f"{role}.md").read_text(encoding="utf-8")
+        assert "library optimize" not in prose and "library_candidates" not in prose, role
+    assert all("library_candidates" not in rel for rel in barriers.COMMON_INPUTS)
+
+
 def test_designer_instructions_declare_library_plugins():
     text = " ".join((REPO / "benchmarks" / "prior_rounds" / "agents" / f"{DESIGNER}.md")
                     .read_text(encoding="utf-8").split())
@@ -584,7 +620,8 @@ def test_designer_instructions_follow_the_update_policy():
     # The first comparison ran once, for round 1's restart; from round 2 every update uses the steps,
     # and with no supported weakness the steps address the targets the last library misses.
     assert "was used once, for round 1's restart; do not rerun it" in text
-    assert ("From round 2, for each selected weakness: unchanged and steps of 2 and 5 percentage points" in text
+    assert ("From round 2, `library optimize` compares, for each selected weakness, unchanged and steps of 2 and 5 "
+            "percentage points" in text
             and "With no supported weakness, the same steps move each target the last frozen library misses "
                 "toward its band" in text)
     assert "Its Stream C layer reads the Stage-3 rich-records cache" in text

@@ -5,6 +5,7 @@ Commands (protocol: ``docs/design_notes/prior_rounds_protocol.md``)::
     status
     library check --round N            library freeze --round N
     library profile --round N [--library [LABEL=]PATH ...] [--against M] [--rich-cache-dir DIR] [--jobs J]
+    library optimize --round N [--jobs J] [--verify] [--fresh]
     library reset --round N --confirm-reset
     heldout submit --round N --kind tabular|record --tag TAG FILE [--plugins DIR]
     heldout remaining --round N        heldout close --round N [--allow-short]
@@ -25,7 +26,10 @@ Commands (protocol: ``docs/design_notes/prior_rounds_protocol.md``)::
 
 Everything that touches sealed material prints counts and hashes only. ``library profile``
 (:mod:`oci.rounds.profile`) prints aggregates, hashes, and paths; its JSON and Markdown files hold
-expression structures and are designer material. The barrier commands
+expression structures and are designer material. ``library optimize`` exports an input bundle and
+runs the deterministic library update (:mod:`oci.rounds.optimizer`) as a subprocess without the
+sealed root or the barrier workspace in its environment; it prints aggregates, hashes, and
+paths, and its decision and proposal files are designer material. The barrier commands
 run the prior designer, held-out challenger, and reserve author as clean-room Claude Code
 sessions (:mod:`oci.rounds.barriers`); ``barrier exec`` is the clean rooms' ``./run`` wrapper.
 """
@@ -380,7 +384,9 @@ def profile_readiness(env: RoundsEnv, round_number: int, path: Path, sha: str) -
     every layer measured, under the round's own (definitive) tabular preset, at the update
     policy's standard settings, and evaluated under the current ``update_policy.json``
     (SHA-256). The saved comparison must set it against round N-1's frozen library under the
-    same policy, settings, presets, and code, and must not reject it."""
+    same policy, settings, presets, and code, and must not reject it. From the policy optimizer's
+    ``applies_from_round``, the library must also be the verified decision of ``library optimize``
+    or carry an override (:func:`optimizer_readiness`)."""
 
     from oci.rounds import profile as prof
 
@@ -426,12 +432,15 @@ def profile_readiness(env: RoundsEnv, round_number: int, path: Path, sha: str) -
         if previous is None or base != previous.get("library_sha256"):
             problems.append(f"comparison baseline is not the frozen {round_label(round_number - 1)} library")
         problems.extend(found)
+    if optimizer_applies(policy, round_number):
+        problems.extend(optimizer_readiness(env, round_number, path, sha))
     return problems
 
 
 def library_freeze(env: RoundsEnv, round_number: int, log: SealedLog) -> dict[str, Any]:
     """Freeze round N's library: committed and clean, round N-1 folded, and for N >= 2 audited
-    (:func:`profile_readiness`); logs the hashes."""
+    (:func:`profile_readiness`); logs the hashes and, where the policy's optimizer governs the
+    round, whether the library is the optimizer's ``decision`` or an ``override``."""
 
     import causal_programs as cp
 
@@ -467,7 +476,8 @@ def library_freeze(env: RoundsEnv, round_number: int, log: SealedLog) -> dict[st
     entry = state.log_event(env, "library_frozen", round_number, library_sha256=sha, grammar_sha256=grammar_sha,
                             novelty_sha256=novelty_sha, program_sha256=program_sha,
                             update_policy_sha256=policy_sha,
-                            library_path=repo_relative(path, env.repo_root), commit=git.get("commit"))
+                            library_path=repo_relative(path, env.repo_root), commit=git.get("commit"),
+                            **(_optimizer_freeze_record(env, round_number) if round_number > 1 else {}))
     log.emit("library frozen", round=int(round_number), library_sha256=sha, grammar_sha256=grammar_sha,
              novelty_sha256=novelty_sha)
     return entry
@@ -533,6 +543,347 @@ def library_reset(env: RoundsEnv, round_number: int, log: SealedLog, *, confirm:
 
 
 # ---------------------------------------------------------------------------
+# library optimize (the trusted side; the worker is oci.rounds.optimizer)
+
+#: The probe results a round's update may use (``oci_prior_probe_results_v1``), by round N-1.
+PROBES_DIR = "artifacts/prior_rounds/probes"
+CODE_ROOT = Path(__file__).resolve().parents[2]
+
+
+def candidates_dir(env: RoundsEnv, round_number: int) -> Path:
+    from oci.rounds.optimizer import CANDIDATES_DIR
+
+    return env.repo_root / CANDIDATES_DIR / round_label(round_number)
+
+
+def feedback_json_path(env: RoundsEnv, round_number: int) -> Path:
+    """The typed test feedback of round N (``oci_prior_feedback_v1``), beside the designer report."""
+
+    return env.feedback_dir / f"{round_label(round_number)}_designer_feedback.json"
+
+
+def probes_path(env: RoundsEnv, round_number: int) -> Path:
+    return env.repo_root / PROBES_DIR / f"{round_label(round_number)}.json"
+
+
+def optimizer_applies(policy: dict[str, Any] | None, round_number: int) -> bool:
+    """Whether the update policy's ``optimizer`` block governs round N's library."""
+
+    opt = (policy or {}).get("optimizer")
+    return isinstance(opt, dict) and int(round_number) >= int(opt.get("applies_from_round", 2))
+
+
+def _load_policy_for_optimizer(env: RoundsEnv, round_number: int) -> tuple[dict[str, Any], str, bytes]:
+    from oci.rounds import profile as prof
+
+    path = env.repo_root / prof.POLICY_PATH
+    if not path.is_file():
+        raise RoundsError(f"no update policy ({prof.POLICY_PATH})")
+    try:
+        policy, policy_sha = prof.load_policy(path)
+    except (prof.ProfileError, OSError, ValueError) as exc:
+        raise RoundsError(f"the update policy is invalid: {exc}") from None
+    if not optimizer_applies(policy, round_number):
+        raise RoundsError(f"the update policy's optimizer does not apply to {round_label(round_number)}")
+    return policy, policy_sha, path.read_bytes()
+
+
+def _dir_hashes(directory: Path) -> dict[str, str]:
+    return {f.name: sha256_bytes(f.read_bytes()) for f in sorted(directory.glob("*.py"))}
+
+
+def export_optimizer_inputs(env: RoundsEnv, round_number: int, out: Path) -> dict[str, Any]:
+    """Check the round's state and write ``library optimize``'s input bundle to the new directory
+    ``out`` (:func:`oci.rounds.optimizer.write_bundle`): round N-1 frozen (its file unchanged),
+    unsealed, and folded (the folded index matching the ledger), round N not frozen, the policy's
+    optimizer applying to round N, the designer feedback export present and current, optional
+    probe results valid, and, when the round's multimodal preset trains on rich records, the rich
+    cache's manifest present. Raises :class:`RoundsError` on any missing, stale, or malformed input."""
+
+    from oci.rounds import evaluation, optimizer
+    from oci.rounds import profile as prof
+    from oci.rounds import report as reports
+
+    n = int(round_number)
+    if n < 2:
+        raise RoundsError("library optimize starts at round 2 (round 1's library has no earlier round)")
+    policy, _, policy_bytes = _load_policy_for_optimizer(env, n)
+    if state.last_event(env, "library_frozen", n) is not None:
+        raise RoundsError(f"the {round_label(n)} library is already frozen")
+    previous = state.last_event(env, "library_frozen", n - 1)
+    if previous is None:
+        raise RoundsError(f"the {round_label(n - 1)} library is not frozen")
+    _, prev_sha, prev_path = state.read_library(env, n - 1)
+    if prev_sha != previous.get("library_sha256"):
+        raise RoundsError(f"{repo_relative(prev_path, env.repo_root)} changed after its freeze")
+    if not evaluation.unsealed(env, n - 1):
+        raise RoundsError(f"{round_label(n - 1)} is not unsealed")
+    folded = state.last_event(env, "folded", n - 1)
+    if folded is None:
+        raise RoundsError(f"{round_label(n - 1)} is not folded")
+    burned = env.burned_dir / round_label(n - 1)
+    index_path = burned / "index.json"
+    if not index_path.is_file():
+        raise RoundsError(f"no folded index {repo_relative(index_path, env.repo_root)}")
+    index_bytes = index_path.read_bytes()
+    if sha256_bytes(index_bytes) != folded.get("index_sha256"):
+        raise RoundsError(f"{repo_relative(index_path, env.repo_root)} differs from the folded index in the ledger")
+    try:
+        index = json.loads(index_bytes.decode("utf-8"))
+        entries = list(index["specs"])
+    except (ValueError, KeyError, TypeError):
+        raise RoundsError("the folded index is malformed") from None
+    specs: dict[str, bytes] = {}
+    plugins: list[dict[str, Any]] = []
+    for entry in entries:
+        sha = str(entry.get("spec_sha256", ""))
+        if len(sha) != 64 or set(sha) - set("0123456789abcdef"):
+            raise RoundsError("the folded index has a malformed spec hash")
+        spec_file = burned / "specs" / f"{sha}.json"
+        if spec_file.is_file():
+            specs[sha] = spec_file.read_bytes()
+        plugin_dir = burned / "plugins" / sha
+        if plugin_dir.is_dir():
+            plugins.append({"canonical_dir": f"../burned/{round_label(n - 1)}/plugins/{sha}",
+                            "source_dir": plugin_dir, "source": "folded", "spec_sha256": sha})
+    prev_bytes = prev_path.read_bytes()
+    prev_lib = json.loads(prev_bytes.decode("utf-8"))
+    for i, entry in enumerate(prev_lib.get("plugins") or []):
+        directory = (prev_path.parent / str(entry.get("dir", ""))).resolve()
+        if not directory.is_dir() or _dir_hashes(directory) != dict(entry.get("sha256") or {}):
+            raise RoundsError(f"the {round_label(n - 1)} library's plugins[{i}] directory differs from its "
+                              "declared hashes")
+        plugins.append({"canonical_dir": str(entry["dir"]), "source_dir": directory, "source": "previous_library",
+                        "spec_sha256": None})
+    # The typed test feedback: written by `report --audience designer`, current with the unsealed summary.
+    fb_path = feedback_json_path(env, n - 1)
+    hint = f"run `python -m oci.rounds report --audience designer --round {n - 1}`"
+    if not fb_path.is_file():
+        raise RoundsError(f"no feedback export {repo_relative(fb_path, env.repo_root)}; {hint}")
+    try:
+        feedback = reports.validate_feedback(json.loads(fb_path.read_text(encoding="utf-8")))
+    except (ValueError, reports.FeedbackError) as exc:
+        raise RoundsError(f"the feedback export is malformed ({exc}); {hint}") from None
+    summary = _summary(env.split_dir(n - 1, "test") / "unsealed" / "report.json")
+    if summary is None:
+        raise RoundsError(f"{round_label(n - 1)} has no unsealed test report")
+    methods_spec, _ = evaluation.load_round_methods(env, n - 1)
+    if reports.feedback_json(n - 1, summary, methods_spec) != feedback:
+        raise RoundsError(f"the feedback export is stale; {hint}")
+    probes = None
+    probe_file = probes_path(env, n - 1)
+    if probe_file.is_file():
+        try:
+            probes = optimizer.validate_probes(json.loads(probe_file.read_text(encoding="utf-8")))
+        except (ValueError, optimizer.OptimizerInputError) as exc:
+            raise RoundsError(f"the probe results are malformed ({exc})") from None
+        if probes["round"] != n - 1:
+            raise RoundsError(f"the probe results are for round {probes['round']}, not {round_label(n - 1)}")
+    try:
+        preset = prof.tabular_preset(n)
+        mm_preset = prof.multimodal_preset(n)
+    except prof.ProfileError as exc:
+        raise RoundsError(str(exc)) from None
+    rich_cache = None
+    if float(mm_preset.get("rich_prob") or 0.0) > 0.0:
+        cache_dir, _ = prof.stream_c_cache_dir(mm_preset, None, root=env.repo_root)
+        manifest = None if cache_dir is None else cache_dir / "manifest.json"
+        if manifest is None or not manifest.is_file():
+            raise RoundsError(f"the {mm_preset['name']} preset trains on rich records but its rich cache has no "
+                              "manifest")
+        try:
+            documented = json.loads(manifest.read_text(encoding="utf-8"))["documented_columns"]
+        except (ValueError, KeyError, TypeError):
+            raise RoundsError("the rich cache's manifest lists no documented columns") from None
+        rich_cache = {"manifest_sha256": sha256_bytes(manifest.read_bytes()),
+                      "documented_columns": sorted(str(c) for c in documented)}
+    program, _ = load_program(env.program_path)
+    try:
+        return optimizer.write_bundle(
+            out, round_number=n, previous_bytes=prev_bytes, previous_frozen_sha256=prev_sha,
+            previous_path=repo_relative(prev_path, env.repo_root), policy_bytes=policy_bytes, feedback=feedback,
+            folded_index_bytes=index_bytes, folded_specs=specs, folded_ledger_sha256=folded.get("index_sha256"),
+            plugins=plugins, probes=probes, presets={"tabular": preset, "multimodal": mm_preset},
+            rich_cache=rich_cache, p_buckets=program["p_buckets"], settings=prof.standard_settings(policy))
+    except optimizer.OptimizerError as exc:
+        raise RoundsError(str(exc)) from None
+
+
+def _stale_inputs(env: RoundsEnv, round_number: int, inputs: Path) -> list[str]:
+    """Why the saved input bundle is not what an export would write now (empty when current).
+    Raises :class:`RoundsError` when an export is refused."""
+
+    import tempfile
+
+    if not (inputs / "inputs.json").is_file():
+        return ["the input bundle is missing"]
+    with tempfile.TemporaryDirectory(prefix="oci_optimize_inputs_") as tmp:
+        export_optimizer_inputs(env, round_number, Path(tmp) / "inputs")
+        fresh = json.loads((Path(tmp) / "inputs" / "inputs.json").read_text(encoding="utf-8"))
+    try:
+        saved = json.loads((inputs / "inputs.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ["the saved inputs.json is unreadable"]
+    if saved == fresh:
+        return []
+    changed = sorted(k for k in set(saved) | set(fresh) if saved.get(k) != fresh.get(k))
+    return [f"the input bundle is stale ({','.join(changed)})"]
+
+
+def _worker_env() -> dict[str, str]:
+    import os
+
+    from oci.rounds.optimizer import SCRUBBED_ENV
+
+    child = {k: v for k, v in os.environ.items() if k not in SCRUBBED_ENV}
+    child["PYTHONPATH"] = os.pathsep.join([str(CODE_ROOT), *filter(None, [os.environ.get("PYTHONPATH")])])
+    return child
+
+
+def _run_optimizer_worker(env: RoundsEnv, argv: Sequence[str]) -> int:
+    """``python -m oci.rounds.optimizer ARGV`` in a subprocess without the sealed root or the
+    barrier workspace in its environment; its output is streamed to the console. Tests may set
+    ``env.extra["optimizer_runner"]`` (a callable taking ``argv`` and returning the exit code)."""
+
+    import subprocess
+
+    runner = env.extra.get("optimizer_runner")
+    if runner is not None:
+        return int(runner(list(argv)))
+    proc = subprocess.Popen([sys.executable, "-m", "oci.rounds.optimizer", *argv], cwd=str(CODE_ROOT),
+                            env=_worker_env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+    return proc.wait()
+
+
+def optimizer_verification(env: RoundsEnv, round_number: int, library_path: Path | None) -> list[str]:
+    """Why round N's optimizer run does not verify (empty when it does): the saved inputs must be
+    what an export would write now, and :func:`oci.rounds.optimizer.verify` must recompute the
+    decision, finalists, lock order, and proposal from the saved profiles (read-only), and, with
+    ``library_path``, find that library's normalized content to be the winner's."""
+
+    from oci.rounds import optimizer
+
+    folder = candidates_dir(env, round_number)
+    inputs = folder / "inputs"
+    try:
+        problems = _stale_inputs(env, round_number, inputs)
+    except RoundsError as exc:
+        return [f"optimizer: an export is refused now ({exc})"]
+    if problems:
+        return [f"optimizer: {p}" for p in problems]
+    return [f"optimizer verify: {p}" for p in optimizer.verify(inputs, folder, library=library_path)]
+
+
+def optimizer_readiness(env: RoundsEnv, round_number: int, path: Path, sha: str) -> list[str]:
+    """Why round N's library is not the optimizer's decision (empty when it is): an
+    ``override.json`` (``oci_prior_optimizer_override_v1``) naming the library's file SHA-256, or
+    a decision that verifies (:func:`optimizer_verification`), does not require review, has no
+    freeze blockers, and whose winner is the committed library."""
+
+    from oci.rounds import optimizer
+
+    folder = candidates_dir(env, round_number)
+    override = folder / "override.json"
+    if override.is_file():
+        try:
+            data = json.loads(override.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return ["optimizer override unreadable"]
+        return [f"optimizer override: {p}" for p in optimizer.check_override(data, sha)]
+    decision_path = folder / "decision.json"
+    if not decision_path.is_file():
+        return [f"optimizer decision missing (run `python -m oci.rounds library optimize --round {int(round_number)}`)"]
+    problems = optimizer_verification(env, round_number, path)
+    try:
+        decision = json.loads(decision_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return problems + ["optimizer decision unreadable"]
+    if decision.get("outcome") == "review_required":
+        problems.append("optimizer decision requires review (freeze another library only with an override.json)")
+    if decision.get("freeze_blockers"):
+        problems.append(f"optimizer decision not freeze-ready ({'; '.join(map(str, decision['freeze_blockers']))})")
+    return problems
+
+
+def _optimizer_freeze_record(env: RoundsEnv, round_number: int) -> dict[str, Any]:
+    """The freeze ledger's ``optimizer`` fields (``decision`` or ``override`` and its file's SHA-256)
+    when the policy's optimizer governs the round, else nothing (earlier rounds unchanged)."""
+
+    from oci.rounds import profile as prof
+
+    try:
+        policy, _ = prof.load_policy(env.repo_root / prof.POLICY_PATH)
+    except (prof.ProfileError, OSError, ValueError):
+        return {}
+    if not optimizer_applies(policy, round_number):
+        return {}
+    folder = candidates_dir(env, round_number)
+    for kind, name in (("override", "override.json"), ("decision", "decision.json")):
+        if (folder / name).is_file():
+            return {"optimizer": kind, "optimizer_sha256": sha256_bytes((folder / name).read_bytes())}
+    return {"optimizer": None, "optimizer_sha256": None}
+
+
+def library_optimize(env: RoundsEnv, args: argparse.Namespace) -> dict[str, Any]:
+    """``library optimize --round N``: export the input bundle (or check that the saved one is
+    current), run the worker, and print aggregates, hashes, and paths; ``--verify`` recomputes the
+    saved run read-only (and checks the round's library file against the winner when it exists);
+    ``--fresh`` discards an earlier run (``override.json`` kept)."""
+
+    import shutil
+
+    n = int(args.round)
+    folder = candidates_dir(env, n)
+    inputs = folder / "inputs"
+    if args.verify:
+        if not (folder / "decision.json").is_file():
+            raise RoundsError(f"no optimizer run in {repo_relative(folder, env.repo_root)}")
+        library = env.library_path(n)
+        problems = optimizer_verification(env, n, library if library.is_file() else None)
+        for problem in problems:
+            print(f"verify problem: {problem}", flush=True)
+        decision_sha = sha256_bytes((folder / "decision.json").read_bytes())
+        print(f"optimize verify {'ok' if not problems else 'FAILED'} problems={len(problems)} "
+              f"decision_sha256={decision_sha[:16]} library={'checked' if library.is_file() else 'absent'}",
+              flush=True)
+        if problems:
+            raise RoundsError(f"the {round_label(n)} optimizer run does not verify")
+        return {"problems": problems}
+    if args.fresh and folder.exists():
+        for child in sorted(folder.iterdir()):
+            if child.name == "override.json":
+                continue
+            if child.is_dir():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+    if (inputs / "inputs.json").is_file():
+        stale = _stale_inputs(env, n, inputs)
+        if stale:
+            raise RoundsError(f"{'; '.join(stale)}; rerun with --fresh")
+    else:
+        if inputs.exists():
+            shutil.rmtree(inputs)
+        export_optimizer_inputs(env, n, inputs)
+    inputs_sha = sha256_bytes((inputs / "inputs.json").read_bytes())
+    print(f"optimize inputs round={n} inputs_sha256={inputs_sha[:16]} "
+          f"path={repo_relative(inputs, env.repo_root)}", flush=True)
+    code = _run_optimizer_worker(env, ["run", "--bundle", str(inputs), "--out", str(folder),
+                                       "--jobs", str(int(args.jobs))])
+    if code != 0:
+        raise RoundsError(f"the optimizer worker failed (exit {code})")
+    decision = json.loads((folder / "decision.json").read_text(encoding="utf-8"))
+    proposal = folder / "proposal"
+    files = [p for p in (proposal / f"{round_label(n)}.{s}" for s in ("json", "md", "patch")) if p.is_file()]
+    print(f"optimize written decision={repo_relative(folder / 'decision.json', env.repo_root)} "
+          + " ".join(f"{p.suffix[1:]}={repo_relative(p, env.repo_root)}" for p in files), flush=True)
+    return decision
+
+
+# ---------------------------------------------------------------------------
 # report
 
 
@@ -594,6 +945,15 @@ def report(env: RoundsEnv, audience: str, round_number: int | None) -> Path | No
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(text, encoding="utf-8")
     print(text, end="", flush=True)
+    if audience == "designer":
+        test = _summary(env.split_dir(round_number, "test") / "unsealed" / "report.json")
+        if test is not None:
+            # The typed input of `library optimize` (the unsealed test section's paired differences only).
+            data = reports.feedback_json(round_number, test, methods_spec)
+            path = feedback_json_path(env, round_number)
+            path.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+            print(f"feedback json written path={repo_relative(path, env.repo_root)} entries={len(data['entries'])} "
+                  f"summary_sha256={data['summary_sha256'][:16]}", flush=True)
     return out
 
 
@@ -666,6 +1026,15 @@ def build_parser() -> argparse.ArgumentParser:
     prof.add_argument("--fresh", action="store_true", help="recompute saved profiles that are still current")
     prof.add_argument("--jobs", type=int, default=1, help="worker processes for the mixture, Stream B, and Stream C "
                                                           "layers")
+    opt = lsub.add_parser("optimize", help="deterministic library update for round N >= 2 (export the inputs, run "
+                                           "the worker; the console prints aggregates, hashes, and paths)")
+    opt.add_argument("--round", type=int, required=True)
+    opt.add_argument("--jobs", type=int, default=1, help="profile worker processes (the decision does not depend "
+                                                         "on it)")
+    opt.add_argument("--verify", action="store_true", help="recompute the saved run read-only (and check the round's "
+                                                           "library file against the winner when it exists)")
+    opt.add_argument("--fresh", action="store_true", help="discard the earlier run (override.json kept) and start "
+                                                          "from a new export")
 
     for name in ("heldout", "reserve"):
         group = sub.add_parser(name, help=f"{'round' if name == 'heldout' else 'reserve'} held-out specs")
@@ -755,6 +1124,8 @@ def run(args: argparse.Namespace, env: RoundsEnv) -> int:
             library_check(env, args.round, quantile_samples=args.quantile_samples, small_p_draws=args.small_p_draws)
         elif args.action == "profile":
             library_profile(env, args)
+        elif args.action == "optimize":
+            library_optimize(env, args)
         elif args.action == "reset":
             library_reset(env, args.round, log, confirm=args.confirm_reset)
         else:
@@ -824,4 +1195,20 @@ def main(argv: Sequence[str] | None = None, *, env: RoundsEnv | None = None) -> 
         return 2
 
 
-__all__ = ["build_parser", "library_check", "library_freeze", "library_profile", "main", "report", "run", "status"]
+__all__ = [
+    "build_parser",
+    "candidates_dir",
+    "export_optimizer_inputs",
+    "feedback_json_path",
+    "library_check",
+    "library_freeze",
+    "library_optimize",
+    "library_profile",
+    "main",
+    "optimizer_applies",
+    "optimizer_readiness",
+    "optimizer_verification",
+    "report",
+    "run",
+    "status",
+]
