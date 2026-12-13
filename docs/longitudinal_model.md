@@ -559,7 +559,7 @@ training first turns off PyTorch's cuDNN attention backend
 
 | Preset | Recipe |
 |---|---|
-| `MultimodalTabularPFN_programs_round01` | Round 1 of the prior rounds on long records (run by `scripts/train_programs_round.sh`): the `MultimodalTabularPFN_2026-12-09` recipe initialized from `artifacts/prior_rounds/round_01/SparseTabularCausalPFN_programs_round01` (`final`), with `prior_library=benchmarks/prior_rounds/library/round_01.json` and `stream_b_library_prob=0.5`; the `multimodal_presence_chunks64_rich_2026-12-11` feature preset with `note_chunk_pooling` and `note_type_embedding`; Stream C from `artifacts/rich_records_cache_chunks64_2026-12-11` (`rich_prob=0.25`, splits `train` and `monitor`, contexts 120–20,000 with 128 queries, note thinning 0.35, observation modes 0.40/0.40/0.20, within-cohort 0.65, monitor 32 studies at 800); Stream A from `artifacts/mmai_v23_multimodal_cache_chunks64` (`v23_prob=0.125`, contexts 120–20,000) with `v23_note_day_shift`; Stream B at `multimodal_prob=0.25` (contexts 100–5,000, `simulated_max_context`); tabular replay with contexts 80–20,000. Note streams stay on the host (`host_note_stream`), training passes with more than 5,000 context patients encode whole blocks covering at least 5,000 of them with gradients (`encoder_grad_patients`), and a 4-study monitor runs at 20,000 patients (`eval_large_context_size`, `eval_large_studies`) beside the 5,000-patient Stream-B monitor. Of the 8 micro-steps of a step, 1 is Stream A, 2 Stream C, 2 Stream B, and 3 tabular replay (during the frozen-head phase: 2, 3, 3, and none) |
+| `MultimodalTabularPFN_programs_round01` | Round 1 of the prior rounds on long records (run by `scripts/train_programs_round.sh`): the `MultimodalTabularPFN_2026-12-09` recipe initialized from `artifacts/prior_rounds/round_01/SparseTabularCausalPFN_programs_round01` (`final`), with `prior_library=benchmarks/prior_rounds/library/round_01.json` and `stream_b_library_prob=0.5`; the `multimodal_presence_chunks64_rich_2026-12-11` feature preset with `note_chunk_pooling` and `note_type_embedding`; Stream C from `artifacts/rich_records_cache_chunks64_2026-12-11` (`rich_prob=0.25`, splits `train` and `monitor`, contexts 120–20,000 with 128 queries, note thinning 0.35, observation modes 0.40/0.40/0.20, within-cohort 0.65, monitor 32 studies at 800); Stream A from `artifacts/mmai_v23_multimodal_cache_chunks64` (`v23_prob=0.125`, contexts 120–20,000) with `v23_note_day_shift`; Stream B at `multimodal_prob=0.25` (contexts 100–5,000, `simulated_max_context`); tabular replay with contexts 80–20,000. Note streams stay on the host (`host_note_stream`), every context patient's encoding gets gradients (`encoder_grad_patients` unset), and a 4-study monitor runs at 20,000 patients (`eval_large_context_size`, `eval_large_studies`) beside the 5,000-patient Stream-B monitor. Of the 8 micro-steps of a step, 1 is Stream A, 2 Stream C, 2 Stream B, and 3 tabular replay (during the frozen-head phase: 2, 3, 3, and none) |
 | `MultimodalTabularPFN_programs_round01_v23chunks64_2026-12-10` | The earlier round-1 recipe: the same initialization, library, and `stream_b_library_prob`, the `multimodal_presence_chunks64_2026-12-10` feature preset (64-token chunks under the 320-unit cap), and the chunked cache `artifacts/mmai_v23_multimodal_cache_chunks64`, without the rich corpus |
 | `MultimodalTabularPFN_2026-12-09` | Production recipe ([pre-registration Part A4](design_notes/pfn_sealed_preregistration_2026-12-09.md); `scripts/train_multimodal_tabular_pfn_2026-12-09.sh`): initialized from `SparseTabularCausalPFN_2026-12-09` (`final`), `multimodal_presence_2026-12-09`, `enable_presence_features=True`, `cross_modal_clock_dim=4`, exhaustive 31-subset informative-presence Stream B, Stream-A independent-sign confounding + note thinning/cadence, `select_best_checkpoint=False` |
 | `MultimodalTabularPFN_2026-12-03` | Archived 2026-12-03 recipe (3-d clock, no explicit presence block, initialized from archived `SparseTabularCausalPFN_2026-11-29`) |
@@ -577,7 +577,11 @@ recipes and runs are unchanged) let Stage 3 train on contexts of up to 20,000 pa
   patients with gradients and the other context blocks without; query patients always get
   gradients. Context and query patients then fall in separate blocks. The block choice is
   drawn from the run seed, the step, and the micro-step. Every patient's learned columns still
-  enter the head.
+  enter the head. This saves time, not memory: with checkpointed blocks the encoder's peak is
+  one block whatever the context size. On an H200 NVL (`scripts/profile_pfn_context_scaling.py`,
+  rich-record density) a 20,000-patient pass peaked near 90 GiB (the head's), and full gradients
+  took 35–38 s per 20,000-patient episode against 23 s with `K = 5,000`, about 20% more over a
+  run, so the round-1 preset leaves it unset.
 - `--simulated-max-context N` caps Stream-B contexts at `min(--context-size, N)` (Stream B
   encodes its text with the backbone in every episode).
 - `--eval-large-context-size N --eval-large-studies S` adds a monitor at a context of `N`
@@ -633,12 +637,16 @@ When the tabular head has `small_p_fixes` ([tabular PFN](tabular_pfn.md)), Stage
 conditioning applies the same small-P computations through the shared tabular helpers, so the
 head sees the features it was trained on; with the setting off it is unchanged.
 `scripts/train_programs_round.sh` runs a round's tabular and Stage-3 training (`ROUND`,
-`STAGE=tabular|multimodal|both`, `TABULAR_INIT_FROM`, `MM_INIT_FROM`, `MM_INIT_HEAD`,
+`STAGE=tabular|multimodal|both`, `TABULAR_INIT_FROM`, `MM_INIT_FROM`, `MM_INIT_HEAD`, `MM_PRESET`,
 `TABULAR_STEPS`, `MM_STEPS`, `LIBRARY`, `DEVICE`, `NUM_WORKERS`; with `MM_INIT_FROM` it passes
 `--init-from-head ${MM_INIT_HEAD:-tabular_init_dir}`, so a warm-started round's Stage 3 combines
 the round's new tabular head with the previous round's temporal encoder): it refuses a dirty tree, resumes when a
 checkpoint exists, uses the round-01 presets with explicit overrides for later rounds, and
 stops with the rebuild command when Stage 3 needs a format-3 `mmai_v23` cache that is missing.
-Stage 3 of `MultimodalTabularPFN_programs_round01` also reads the Stream-C cache
-`artifacts/rich_records_cache_chunks64_2026-12-11` and stops at startup when it is missing or was
-built with other note units, cap, or backbone.
+Before Stage 2 starts it also checks the Stream-C cache of a preset with `rich_cache_dir` (here
+`artifacts/rich_records_cache_chunks64_2026-12-11`): a missing cache, a missing training split, or
+one built with other note units, cap, retention floor, or backbone stops it with the `rich_cache
+prepare` command. `MM_PRESET` picks another Stage-3 preset for a new run (for example the archived
+`MultimodalTabularPFN_programs_round01_v23chunks64_2026-12-10`, which needs no rich cache; presets
+named `MultimodalTabularPFN_programs_roundNN*` get no library or tabular-run overrides); a resumed
+run keeps its recorded preset and refuses a different `MM_PRESET`.

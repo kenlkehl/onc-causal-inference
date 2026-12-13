@@ -808,7 +808,6 @@ def test_programs_round01_presets_are_the_2026_12_09_recipe_with_the_library():
         "tabular_max_context": 20000,
         "v23_max_context": 20000,
         "host_note_stream": True,
-        "encoder_grad_patients": 5000,
         "eval_large_context_size": 20000,
         "eval_large_studies": 4,
     }

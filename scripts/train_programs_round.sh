@@ -7,8 +7,9 @@
 #   2. Stage 3 (STAGE=multimodal|both): MultimodalTabularPFN initialized from the round's final
 #      tabular checkpoint (the MultimodalTabularPFN_2026-12-09 recipe), or warm-started from an
 #      earlier Stage-3 run (MM_INIT_FROM: its temporal encoder, with the tabular head and its L2-SP
-#      anchor from the round's tabular checkpoint), with tabular replay from the library and part
-#      of the Stream-B episodes driven by library programs.
+#      anchor from the round's tabular checkpoint), with tabular replay from the library, part
+#      of the Stream-B episodes driven by library programs, and, in presets with a rich-records
+#      cache (rich_cache_dir), Stream-C episodes with library mechanisms.
 #
 # Each stage resumes when its RUN_DIR/checkpoint.pt exists (the recorded preset, steps, and
 # init source are reused on resume). The final checkpoint.pt of each stage is evaluated
@@ -33,6 +34,12 @@
 #                          source (every weight from MM_INIT_FROM)
 #   TABULAR_STEPS          Stage-2 steps (default 45000 from scratch, 10000 warm-started)
 #   MM_STEPS               Stage-3 steps (default 1500)
+#   MM_PRESET              Stage-3 preset for a new run (default MultimodalTabularPFN_programs_round${ROUND}
+#                          when it exists, else MultimodalTabularPFN_programs_round01); a resumed run
+#                          keeps its recorded preset and refuses a different MM_PRESET. Presets named
+#                          MultimodalTabularPFN_programs_round${ROUND}* (for example the archived
+#                          MultimodalTabularPFN_programs_round01_v23chunks64_2026-12-10) are the round's own
+#                          and get no library or tabular-run overrides
 #   LIBRARY                prior library (default benchmarks/prior_rounds/library/round_${ROUND}.json)
 #   STREAM_B_LIBRARY_PROB  Stage-3 Stream-B library fraction for a round without its own preset
 #                          (default: the library's stream_b.library_prob)
@@ -89,6 +96,7 @@ esac
 DEVICE="${DEVICE:-cuda}"
 TABULAR_INIT_FROM="${TABULAR_INIT_FROM:-}"
 MM_INIT_FROM="${MM_INIT_FROM:-}"
+MM_PRESET_REQUEST="${MM_PRESET:-}"
 TABULAR_NUM_WORKERS="${TABULAR_NUM_WORKERS:-${NUM_WORKERS:-12}}"
 MM_NUM_WORKERS="${MM_NUM_WORKERS:-${NUM_WORKERS:-3}}"
 LIBRARY="${LIBRARY:-benchmarks/prior_rounds/library/round_${ROUND}.json}"
@@ -104,7 +112,8 @@ if [[ ! -f "${LIBRARY}" ]]; then
 fi
 
 CODE_PATHS=(oci/longitudinal oci/tabular_pfn causal_programs synthetic_data/longitudinal.py
-            synthetic_data/longitudinal_history.py oci/evaluation/sealed_fm_methods.py
+            synthetic_data/longitudinal_history.py synthetic_data/rich_records/contract.py
+            oci/evaluation/sealed_fm_methods.py
             oci/evaluation/heldout_data.py oci/evaluation/cate_metrics.py oci/evaluation/tiers.py
             benchmarks/pfn_tiers.json "${LIBRARY}" scripts/train_programs_round.sh)
 if command -v git >/dev/null 2>&1 && git -C "${REPO_ROOT}" rev-parse --git-dir >/dev/null 2>&1; then
@@ -165,23 +174,34 @@ print(f"Final checkpoint: {path} step {step} sha256 {digest.hexdigest()}")
 EOF
 }
 
-# Resolve the Stage-3 preset first, so a stale mmai_v23 cache fails before Stage 2 starts.
+# Resolve the Stage-3 preset first, so a stale mmai_v23 or missing rich-records cache fails before
+# Stage 2 starts.
 MM_EXTRA=()
 if [[ "${STAGE}" != "tabular" ]]; then
   if [[ -f "${MM_RUN}/checkpoint.pt" ]]; then
     MM_PRESET="$(recorded "${MM_RUN}/train_args.json" preset)"
     MM_PRESET="${MM_PRESET:-${BASE_MM_PRESET}}"
+    if [[ -n "${MM_PRESET_REQUEST}" && "${MM_PRESET_REQUEST}" != "${MM_PRESET}" ]]; then
+      echo "${MM_RUN} was trained with preset ${MM_PRESET}; it cannot resume as ${MM_PRESET_REQUEST}." >&2
+      exit 2
+    fi
     MM_INIT_FROM="${MM_INIT_FROM:-$(recorded "${MM_RUN}/train_args.json" args init_from)}"
     MM_INIT_HEAD="${MM_INIT_HEAD:-$(recorded "${MM_RUN}/train_args.json" args init_from_head)}"
     MM_INIT_HEAD="${MM_INIT_HEAD:-source}"  # runs recorded before init_from_head existed
     MM_STEPS="${MM_STEPS:-$(recorded "${MM_RUN}/train_args.json" args steps)}"
+  elif [[ -n "${MM_PRESET_REQUEST}" ]]; then
+    if ! preset_exists multimodal "${MM_PRESET_REQUEST}"; then
+      echo "MM_PRESET=${MM_PRESET_REQUEST} is not a preset in oci/longitudinal/multimodal_pfn_presets.py." >&2
+      exit 2
+    fi
+    MM_PRESET="${MM_PRESET_REQUEST}"
   elif preset_exists multimodal "MultimodalTabularPFN_programs_round${ROUND}"; then
     MM_PRESET="MultimodalTabularPFN_programs_round${ROUND}"
   else
     MM_PRESET="${BASE_MM_PRESET}"
   fi
   MM_STEPS="${MM_STEPS:-1500}"
-  if [[ "${MM_PRESET}" != "MultimodalTabularPFN_programs_round${ROUND}" ]]; then
+  if [[ "${MM_PRESET}" != "MultimodalTabularPFN_programs_round${ROUND}"* ]]; then
     if [[ -z "${STREAM_B_LIBRARY_PROB:-}" ]]; then
       STREAM_B_LIBRARY_PROB="$(recorded "${LIBRARY}" stream_b library_prob)"
       STREAM_B_LIBRARY_PROB="${STREAM_B_LIBRARY_PROB:-0.5}"
@@ -230,6 +250,99 @@ if problems:
     print(f"The mmai_v23 cache {cache} is not a format-3 cache: {'; '.join(problems)}", file=sys.stderr)
     print("Rebuild it on the GPU host (about 5-7 minutes on one H200), then rerun this script:", file=sys.stderr)
     print(f"  OUTPUT_DIR={cache} ./scripts/prepare_mmai_v23_cache_h200.sh", file=sys.stderr)
+    sys.exit(3)
+EOF
+  then
+    exit 1
+  fi
+
+  # Stream A reads the mmai_v23 cache in the text units of the preset's feature preset (Stage 3
+  # refuses other units at startup, after Stage 2); a cache under the preset's per-patient cap is
+  # noted, since Stream-A charts are then truncated.
+  if ! "${PYTHON}" - "${MM_PRESET}" "${REPO_ROOT}" <<'EOF'
+import json, sys
+from pathlib import Path
+
+from oci.longitudinal.multimodal_pfn import EXPLICIT_FEATURE_PRESETS
+from oci.longitudinal.multimodal_pfn_presets import get_preset
+
+train = get_preset(sys.argv[1])["train"]
+root = Path(sys.argv[2])
+uses_v23 = float(train.get("v23_prob") or 0.0) > 0.0 or int(train.get("v23_eval_studies") or 0) > 0
+if not train.get("v23_cache_dir") or not uses_v23:
+    sys.exit(0)
+cache = root / train["v23_cache_dir"]
+cfg = EXPLICIT_FEATURE_PRESETS[train["feature_preset"]]
+try:
+    manifest = json.loads((cache / "manifest.json").read_text(encoding="utf-8"))
+except (OSError, ValueError) as exc:
+    print(f"The mmai_v23 cache {cache} has no readable manifest.json ({exc}).", file=sys.stderr)
+    sys.exit(3)
+built, want = int(manifest.get("note_chunk_tokens") or 0), int(cfg.note_chunk_tokens)
+rebuild = (f"  NOTE_CHUNK_TOKENS={want} MAX_SENTENCES={cfg.max_sentences} OUTPUT_DIR=NEW_DIR "
+           "./scripts/prepare_mmai_v23_cache_h200.sh")
+if built != want:
+    unit = f"note_chunk_tokens={built}" if built else "clause units"
+    print(f"The mmai_v23 cache {cache} was built with {unit}, but the feature preset {train['feature_preset']} "
+          f"uses note_chunk_tokens={want}. Build a cache for it on the GPU host, set the preset's v23_cache_dir, "
+          "and rerun this script:", file=sys.stderr)
+    print(rebuild, file=sys.stderr)
+    sys.exit(3)
+cap = int(manifest.get("max_sentences_per_patient") or 0)
+if cap and cap < int(cfg.max_sentences):
+    print(f"Note: the mmai_v23 cache {cache} keeps at most {cap} units per patient, below the feature preset's "
+          f"{cfg.max_sentences}, so Stream-A episodes see truncated charts (the cache records no per-patient "
+          "retention). A cache at the preset's cap:", file=sys.stderr)
+    print(rebuild, file=sys.stderr)
+EOF
+  then
+    exit 1
+  fi
+
+  # Stream C (rich_prob > 0) and the Stream-A note-day shift need the preset's rich-records cache,
+  # built with its feature preset (note units, cap, retention floor) and backbone.
+  if ! "${PYTHON}" - "${MM_PRESET}" "${REPO_ROOT}" <<'EOF'
+import sys
+from pathlib import Path
+
+from oci.longitudinal.multimodal_pfn import EXPLICIT_FEATURE_PRESETS
+from oci.longitudinal.multimodal_pfn_presets import get_preset
+from oci.longitudinal.rich_cache import check_rich_cache_compatible, load_rich_manifest
+
+train = get_preset(sys.argv[1])["train"]
+root = Path(sys.argv[2])
+use_rich = float(train.get("rich_prob") or 0.0) > 0.0
+if not train.get("rich_cache_dir") or not (use_rich or train.get("v23_note_day_shift")):
+    sys.exit(0)
+cache = root / train["rich_cache_dir"]
+problems = []
+try:
+    manifest = load_rich_manifest(cache)
+except (OSError, ValueError) as exc:
+    manifest = None
+    problems.append(f"no readable manifest of the current cache format ({exc})")
+if manifest is not None:
+    splits = manifest.get("splits") or {}
+    split = train.get("rich_train_split", "train")
+    if split not in splits:
+        problems.append(f"no {split} split")
+    try:
+        check_rich_cache_compatible(manifest, EXPLICIT_FEATURE_PRESETS[train["feature_preset"]],
+                                    root / train.get("backbone_path", "artifacts/tinyoncbert_6l_384d"))
+    except ValueError as exc:
+        problems.append(str(exc))
+    if use_rich and int(train.get("rich_eval_studies") or 0) > 0 \
+            and train.get("rich_eval_split", "monitor") not in splits:
+        print(f"Note: the rich cache has no {train.get('rich_eval_split', 'monitor')} split; "
+              "the Stream-C monitor is skipped.", file=sys.stderr)
+if problems:
+    print(f"The rich-records cache {cache} is not usable: {'; '.join(problems)}", file=sys.stderr)
+    print("Build it from the training-side rich_records_v1 corpus on the GPU host, then rerun this script:",
+          file=sys.stderr)
+    print(f"  {sys.executable} -m oci.longitudinal.rich_cache prepare --corpus RICH_CORPUS_DIR "
+          f"--output-dir {cache} --feature-preset {train['feature_preset']} --device cuda", file=sys.stderr)
+    print("or run the archived recipe: MM_PRESET=MultimodalTabularPFN_programs_round01_v23chunks64_2026-12-10",
+          file=sys.stderr)
     sys.exit(3)
 EOF
   then

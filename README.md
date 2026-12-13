@@ -700,8 +700,7 @@ training-side rich-records corpus with treatment and outcome from the round's
 library, beside Stream A (notes moved back by the rich corpus's last-note gaps),
 Stream B, and tabular replay. Round 1 trains at contexts up to 20,000 patients
 (Streams A and C and tabular replay; Stream B up to 5,000), with note streams kept in
-host memory and the temporal encoder's gradients taken on 5,000 context patients
-per pass; its tabular model (`SparseTabularCausalPFN_programs_round01`) trains on
+host memory and full gradients through every context patient's encoding; its tabular model (`SparseTabularCausalPFN_programs_round01`) trains on
 contexts of 80 to 20,000 rows, and tabular program cohorts run from 50 to 20,000 rows.
 `scripts/profile_pfn_context_scaling.py` measures GPU memory and time per context
 size on the training GPU before such a launch. A program counts as novel when its description length

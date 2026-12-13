@@ -338,7 +338,8 @@ def profile_multimodal(args) -> dict[str, Any]:
     train = get_mm_preset(args.preset)["train"]
     parsed, _ = parse_train_args(["train", "--preset", args.preset, "--run-dir", str(args.out / "unused_run")])
     cfg = model_config_from_args(parsed)
-    grad_patients = train.get("encoder_grad_patients")
+    grad_patients = train.get("encoder_grad_patients") if args.encoder_grad_patients is None else (
+        args.encoder_grad_patients or None)
     query = int(train.get("rich_query_size", train["query_size"]))
     torch.manual_seed(0)
     encoder = StructuredTemporalEncoder(cfg).to(device)
@@ -460,6 +461,8 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--max-host-gib", type=float, default=60.0,
                            help="skip cells whose synthetic note stream needs more host memory")
             p.add_argument("--precision", default="auto", help="encoder autocast precision (as in training)")
+            p.add_argument("--encoder-grad-patients", type=int, default=None,
+                           help="context patients with encoder gradients (default: the preset's; 0: every patient)")
     return parser
 
 

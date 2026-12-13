@@ -139,11 +139,11 @@ def test_round01_preset_reaches_20000_patients_and_resumes_older_runs():
     train = get_preset("MultimodalTabularPFN_programs_round01")["train"]
     assert train["context_size"] == train["tabular_max_context"] == train["v23_max_context"] == 20000
     assert train["rich_max_context"] == 20000 and train["simulated_max_context"] == 5000
-    assert train["host_note_stream"] is True and train["encoder_grad_patients"] == 5000
+    assert train["host_note_stream"] is True and "encoder_grad_patients" not in train  # full gradients
     assert train["eval_context_size"] == 5000
     assert (train["eval_large_context_size"], train["eval_large_studies"]) == (20000, 4)
     args, _ = mm.parse_train_args(["train", "--run-dir", "/tmp/x", "--preset", "MultimodalTabularPFN_programs_round01"])
-    assert args.host_note_stream and args.encoder_grad_patients == 5000 and args.simulated_max_context == 5000
+    assert args.host_note_stream and args.encoder_grad_patients is None and args.simulated_max_context == 5000
     legacy, _ = mm.parse_train_args(["train", "--run-dir", "/tmp/x", "--preset", "MultimodalTabularPFN_2026-12-09"])
     for key in ("host_note_stream", "encoder_grad_patients", "simulated_max_context", "eval_large_context_size",
                 "eval_large_studies"):

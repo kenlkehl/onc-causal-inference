@@ -44,10 +44,11 @@ modality-identifiable features (``stream_b_library_prob=0.5``). It reads long re
 * contexts up to 20,000 patients: Streams A and C and tabular replay draw contexts up to
   20,000 (``v23_max_context``, ``rich_max_context``, ``tabular_max_context``), Stream B up to
   5,000 (``simulated_max_context``, since its text is encoded live), note streams stay on the
-  host and reach the device one temporal-encoder block at a time (``host_note_stream``), a
-  training pass with more than 5,000 context patients encodes seeded blocks covering 5,000 of
-  them with gradients and the rest without (``encoder_grad_patients``), and a 4-study monitor
-  runs at a 20,000-patient context (``eval_large_context_size``, ``eval_large_studies``).
+  host and reach the device one temporal-encoder block at a time (``host_note_stream``), every
+  context patient's encoding gets gradients (``encoder_grad_patients`` unset: on an H200 NVL a
+  20,000-patient pass peaks near 90 GiB either way, and full gradients cost about 20% more
+  Stage-3 time than a 5,000-patient subset), and a 4-study monitor runs at a 20,000-patient
+  context (``eval_large_context_size``, ``eval_large_studies``).
 
 ``MultimodalTabularPFN_programs_round01_v23chunks64_2026-12-10`` keeps the earlier
 round-1 recipe (feature preset ``multimodal_presence_chunks64_2026-12-10``, Streams A and
@@ -244,7 +245,6 @@ PRESETS["MultimodalTabularPFN_programs_round01"] = {
         "tabular_max_context": 20000,
         "v23_max_context": 20000,
         "host_note_stream": True,
-        "encoder_grad_patients": 5000,
         "eval_large_context_size": 20000,
         "eval_large_studies": 4,
     },
