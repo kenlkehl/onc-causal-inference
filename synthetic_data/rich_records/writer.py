@@ -1,7 +1,7 @@
 """Note writers: an OpenAI-compatible HTTP writer with a family guard, a request cache, and a fake writer.
 
 The HTTP writer speaks the chat-completions protocol to one or more base URLs, checks the served
-model on each server's ``/models`` list, and accepts only the gpt-oss, Nemotron, and Qwen families
+model on each server's ``/models`` list, and accepts only the gpt-oss, Nemotron, Gemma, and Qwen families
 (Claude and Inkling are always refused). Every request carries its own seed, and responses are
 cached on disk under the SHA-256 of the writer identity and the request body, so interrupted
 runs resume and reruns reproduce the same bytes. Corpus generation caches through one
@@ -31,6 +31,7 @@ from .qc import END_KEY
 
 ACCEPTED_FAMILIES = {
     "gpt-oss": re.compile(r"gpt[-_ ]?oss", re.IGNORECASE),
+    "gemma": re.compile(r"gemma", re.IGNORECASE),
     "nemotron": re.compile(r"nemotron", re.IGNORECASE),
     "qwen": re.compile(r"qwen", re.IGNORECASE),
 }
@@ -61,7 +62,7 @@ def writer_family(*names: str) -> str:
             raise WriterRefused(f"writer model {name!r} matches more than one family: {sorted(hits)}")
         families |= hits
     if not families:
-        raise WriterRefused(f"writer model {names[0]!r} is not gpt-oss, Nemotron, or Qwen")
+        raise WriterRefused(f"writer model {names[0]!r} is not gpt-oss, Nemotron, Gemma, or Qwen")
     if len(families) > 1:
         raise WriterRefused(f"writer model names disagree on the family: {sorted(families)}")
     return families.pop()
@@ -172,10 +173,12 @@ class HTTPWriter:
         if is_nemotron_3_5(name):
             body["temperature"] = 1.0
             body.update(nemotron_3_5_extra_body(enable_thinking=s.enable_thinking))
-        elif self.family in ("nemotron", "qwen"):
+        elif self.family in ("nemotron", "qwen", "gemma"):
             body["chat_template_kwargs"] = {"enable_thinking": s.enable_thinking}
         elif self.family == "gpt-oss":
             body["reasoning_effort"] = "medium" if s.enable_thinking else "low"
+        if {"model", "messages", "seed"} & s.request_extra.keys():
+            raise WriterRefused("request_extra cannot override the model, messages or seed")
         body.update(s.request_extra)
         return body
 
@@ -191,6 +194,8 @@ class HTTPWriter:
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # noqa: S310
                     data = json.loads(resp.read().decode())
+                if data.get("model") and data["model"] != self.model:
+                    raise WriterRefused(f"expected {self.model!r}, server returned {data['model']!r}")
                 message = (data.get("choices") or [{}])[0].get("message") or {}
                 return str(message.get("content") or "")
             except urllib.error.HTTPError as exc:
@@ -273,6 +278,40 @@ class FakeWriter:
         return "\n".join(out)
 
 
+class MixedWriter:
+    """One writer per patient, including retries. The routing hash is independent of shard order."""
+
+    family = "mixed"
+
+    def __init__(self, nemotron: HTTPWriter, gemma: HTTPWriter, gemma_share: float, seed: int):
+        if not 0 < gemma_share < 1:
+            raise ValueError("gemma_share must be strictly between zero and one")
+        self.members = {"nemotron": nemotron, "gemma": gemma}
+        self.gemma_share = gemma_share
+        self.seed = seed
+
+    def connect(self) -> dict:
+        for family, member in self.members.items():
+            member.connect()
+            if member.family != family:
+                raise WriterRefused(f"expected {family}, got {member.family}")
+        return self.identity()
+
+    def identity(self) -> dict:
+        return {"kind": "patient_mixture_v1", "family": self.family, "seed": self.seed,
+                "gemma_share": self.gemma_share, "members": {k: v.identity() for k, v in self.members.items()}}
+
+    def effective_settings(self) -> dict:
+        return {k: v.effective_settings() for k, v in self.members.items()}
+
+    def for_patient(self, patient_id: int) -> HTTPWriter:
+        u = request_seed("writer", self.seed, patient_id) / (1 << 31)
+        return self.members["gemma" if u < self.gemma_share else "nemotron"]
+
+    def complete(self, request: WriterRequest) -> str:
+        return self.for_patient(request.route).complete(request)
+
+
 class CachedWriter:
     """Wraps a writer with an on-disk response cache keyed by the SHA-256 of identity and request."""
 
@@ -287,8 +326,9 @@ class CachedWriter:
         return getattr(self.writer, name)
 
     def key(self, request: WriterRequest) -> str:
-        body = self.writer.request_body(request.messages, request.seed)
-        return hashlib.sha256(_canonical({"identity": self.writer.cache_identity(), "body": body})).hexdigest()
+        member = self.writer.for_patient(request.route) if isinstance(self.writer, MixedWriter) else self.writer
+        body = member.request_body(request.messages, request.seed)
+        return hashlib.sha256(_canonical({"identity": member.cache_identity(), "body": body})).hexdigest()
 
     def _read_request_file(self, key: str) -> str | None:
         path = self.cache_dir / key[:2] / f"{key}.json"
@@ -391,5 +431,5 @@ class ShardCache:
             self._entries = None
 
 
-__all__ = ["CachedWriter", "FakeWriter", "HTTPWriter", "ShardCache", "WriterError", "WriterRefused", "WriterRequest",
+__all__ = ["CachedWriter", "FakeWriter", "HTTPWriter", "MixedWriter", "ShardCache", "WriterError", "WriterRefused", "WriterRequest",
            "WriterSettings", "request_seed", "writer_family"]

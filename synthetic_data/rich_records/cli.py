@@ -35,6 +35,7 @@ def build_parser() -> argparse.ArgumentParser:
     plan = sub.add_parser("plan", help="Simulate and compose without rendering; print the profile")
     _cohort_args(plan)
     plan.add_argument("--patients-per-cohort", type=int, default=200)
+    plan.add_argument("--vary-documentation", action="store_true")
     plan.add_argument("--json", action="store_true", help="Print the profile as JSON")
 
     gen = sub.add_parser("generate", help="Render a corpus (resumable at shard granularity)")
@@ -47,6 +48,8 @@ def build_parser() -> argparse.ArgumentParser:
                             "them by the seed")
     sizes.add_argument("--cohort-sizes", default=None, metavar="JSON",
                        help="JSON file mapping every cohort ID of the run to its number of patients")
+    gen.add_argument("--vary-documentation", action="store_true",
+                     help="Vary source history, clinical prose style and imported lab share across patients")
     gen.add_argument("--shard-size", type=int, default=50, help="Patients per shard")
     gen.add_argument("--workers", type=int, default=8, help="Patients rendered concurrently")
     gen.add_argument("--narrative-length-scale", type=float, default=1.0,
@@ -63,6 +66,11 @@ def build_parser() -> argparse.ArgumentParser:
     writer.add_argument("--base-url", action="append", default=[],
                         help="OpenAI-compatible base URL ending in /v1 (repeat for several servers)")
     writer.add_argument("--model", default=None, help="Served model ID (default: the server's only model)")
+    writer.add_argument("--gemma-base-url", action="append", default=[],
+                        help="Gemma endpoint(s) for a patient-level mixture with Nemotron --base-url")
+    writer.add_argument("--gemma-model", help="Served ID on the Gemma endpoints")
+    writer.add_argument("--gemma-share", type=float, help="Patient fraction assigned to Gemma (default 0.5)")
+    writer.add_argument("--gemma-api-key-env", default=None, help="Defaults to --api-key-env")
     writer.add_argument("--api-key-env", default="OPENAI_API_KEY", help="Environment variable with the API key")
     writer.add_argument("--temperature", type=float, default=0.7)
     writer.add_argument("--top-p", type=float, default=0.95)
@@ -85,11 +93,13 @@ def _ids(text):
 
 
 def make_writer(args):
-    from .writer import CachedWriter, FakeWriter, HTTPWriter, WriterSettings
+    from .writer import CachedWriter, FakeWriter, HTTPWriter, MixedWriter, WriterSettings
 
     cache = Path(args.cache_dir) if args.cache_dir else Path(args.output) / "cache"
+    if not args.gemma_base_url and (args.gemma_model or args.gemma_share is not None or args.gemma_api_key_env):
+        raise ValueError("Gemma mixture settings require --gemma-base-url")
     if args.fake_writer:
-        if args.base_url:
+        if args.base_url or args.gemma_base_url:
             raise SystemExit("--fake-writer and --base-url are mutually exclusive")
         writer = FakeWriter()
     else:
@@ -102,6 +112,10 @@ def make_writer(args):
                                   request_extra=extra, enable_thinking=args.enable_thinking)
         writer = HTTPWriter(args.base_url, args.model, settings, api_key=os.environ.get(args.api_key_env),
                             timeout=args.timeout)
+        if args.gemma_base_url:
+            gemma = HTTPWriter(args.gemma_base_url, args.gemma_model, settings,
+                               api_key=os.environ.get(args.gemma_api_key_env or args.api_key_env), timeout=args.timeout)
+            writer = MixedWriter(writer, gemma, 0.5 if args.gemma_share is None else args.gemma_share, args.seed)
     writer.connect()
     return CachedWriter(writer, cache)
 
@@ -166,7 +180,8 @@ def _run(args) -> int:
         prof, rates = plan_profile(question_ids=_ids(args.cohorts), limit=args.limit,
                                    patients_per_cohort=args.patients_per_cohort, seed=args.seed,
                                    imported_lab_share=args.imported_lab_share,
-                                   feature_count=args.features_per_cohort, bank_path=args.bank)
+                                   feature_count=args.features_per_cohort, bank_path=args.bank,
+                                   vary_documentation=args.vary_documentation)
         if args.json:
             print(json.dumps({"profile": prof, "rates": rates}, indent=2))
         else:
@@ -192,7 +207,7 @@ def _run(args) -> int:
             max_repairs=args.max_repairs, max_restarts=args.max_restarts,
             bank_path=Path(args.bank) if args.bank else None,
             cohort_size_range=tuple(args.cohort_size_range) if args.cohort_size_range else None,
-            cohort_sizes=explicit,
+            cohort_sizes=explicit, vary_documentation=args.vary_documentation,
         )
         manifest = generate(cfg, writer, log=lambda msg: print(msg, file=sys.stderr))
         c = manifest["counts"]

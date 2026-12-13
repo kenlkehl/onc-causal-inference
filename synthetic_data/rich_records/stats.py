@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from array import array
 from collections import defaultdict
 
 import numpy as np
@@ -20,7 +21,7 @@ KEPT_BUCKETS = ((1, 20), (21, 40), (41, 80), (81, 150), (151, None))
 
 
 def quantiles(values) -> dict:
-    x = np.asarray(list(values), dtype=float)
+    x = np.asarray(values if isinstance(values, array) else list(values), dtype=float)
     if not len(x):
         return {"n": 0, "median": None, "p10": None, "p90": None, "p99": None, "mean": None, "min": None,
                 "max": None}
@@ -37,32 +38,50 @@ def bucket_label(n: int) -> str:
     return "0"
 
 
-def profile(notes: list[dict], patients: list[dict]) -> dict:
-    """Per-type and per-patient length and share statistics.
+class NoteStats:
+    """Accumulate compact counts and lengths instead of retaining millions of dicts."""
 
-    ``notes``: dicts with ``patient_id``, ``note_type``, ``words``, ``narrative_words``.
-    ``patients``: dicts with ``patient_id`` and ``cohort``.
-    """
-    by_type: dict = defaultdict(list)
-    per_patient_type: dict = defaultdict(lambda: defaultdict(int))
-    per_patient_words: dict = defaultdict(int)
-    per_patient_notes: dict = defaultdict(int)
-    for n in notes:
-        by_type[n["note_type"]].append(n)
-        per_patient_type[n["patient_id"]][n["note_type"]] += 1
-        per_patient_words[n["patient_id"]] += n["words"]
-        per_patient_notes[n["patient_id"]] += 1
+    def __init__(self):
+        self.lengths = defaultdict(lambda: array("I"))
+        self.narrative = defaultdict(int)
+        self.by_patient = defaultdict(lambda: defaultdict(int))
+        self.counts = defaultdict(int)
+        self.words = defaultdict(int)
+        self.total_words = self.total_narrative = self.copied = self.n = 0
+
+    def append(self, note: dict):
+        pid, kind, length = note["patient_id"], note["note_type"], note["words"]
+        self.lengths[kind].append(length)
+        self.narrative[kind] += note["narrative_words"]
+        self.by_patient[pid][kind] += 1
+        self.counts[pid] += 1
+        self.words[pid] += length
+        self.total_words += length
+        self.total_narrative += note["narrative_words"]
+        self.copied += note.get("copied_words", 0)
+        self.n += 1
+
+    def __len__(self):
+        return self.n
+
+
+def profile(notes: list[dict] | NoteStats, patients: list[dict]) -> dict:
+    """Per-type and per-patient length and share statistics."""
+    stats = notes if isinstance(notes, NoteStats) else NoteStats()
+    if stats is not notes:
+        for note in notes:
+            stats.append(note)
     ids = [p["patient_id"] for p in patients]
     out: dict = {"patients": len(ids), "notes": len(notes), "per_type": {}, "per_patient": {}, "acceptance": {}}
     checks: dict = {}
     for name, target in NOTE_TYPES.items():
-        rows = by_type.get(name, [])
-        total = sum(r["words"] for r in rows)
-        share = (sum(r["narrative_words"] for r in rows) / total) if total else None
-        w = quantiles(r["words"] for r in rows)
+        rows = stats.lengths[name]
+        total = sum(rows)
+        share = (stats.narrative[name] / total) if total else None
+        w = quantiles(rows)
         out["per_type"][name] = {
             "label": target.label,
-            "notes_per_patient": quantiles(per_patient_type[i][name] for i in ids),
+            "notes_per_patient": quantiles(stats.by_patient[i].get(name, 0) for i in ids),
             "words_per_note": w,
             "llm_share": round(share, 4) if share is not None else None,
             "target": {"median_words": target.median_words, "min_words": target.min_words,
@@ -74,14 +93,14 @@ def profile(notes: list[dict], patients: list[dict]) -> dict:
                 "p10_p90_inside_range": target.min_words <= w["p10"] and w["p90"] <= target.max_words,
                 "llm_share_within_0.10": abs(share - target.llm_share) <= LLM_SHARE_TOLERANCE,
             }
-    total = sum(n["words"] for n in notes)
-    notes_q = quantiles(per_patient_notes[i] for i in ids)
-    words_q = quantiles(per_patient_words[i] for i in ids)
+    total = stats.total_words
+    notes_q = quantiles(stats.counts[i] for i in ids)
+    words_q = quantiles(stats.words[i] for i in ids)
     out["per_patient"] = {
         "notes": notes_q,
         "words": words_q,
-        "words_per_note": quantiles(n["words"] for n in notes),
-        "llm_share": round(sum(n["narrative_words"] for n in notes) / total, 4) if total else None,
+        "words_per_note": quantiles(array("I", (x for v in stats.lengths.values() for x in v))),
+        "llm_share": round(stats.total_narrative / total, 4) if total else None,
     }
     by_cohort: dict = defaultdict(int)
     for p in patients:

@@ -425,6 +425,11 @@ python -m oci.evaluation.sealed status
 python -m oci.evaluation.sealed unseal
 ```
 
+For paired validation on the same underlying people, labels and full-chart
+targets, use the [documentation shift methods](design_notes/stream_c_documentation.md#paired-validation)
+in a separate run. These comparisons quantify sensitivity to exported chart
+availability. They leave the reference benchmark and the sealed protocol unchanged.
+
 Each run reads only the input files (an allow-list of columns, every file
 checked against the arm manifest), writes per-cohort predictions and their
 SHA-256 digest, re-verifies them, closes the input reader, and only then loads

@@ -1,0 +1,151 @@
+# Stream C source charts and record availability
+
+This addendum separates clinical simulation, what a practice documents, and what a
+researcher can retrieve. The [reference record targets](record_realism_targets_2026-12-11.md)
+continue to describe the original single-writer control and the independent held-out
+source generator. The Stream C recipe below supersedes the single-writer, one-year,
+fixed-style requirements for training. The two simulators retain their independent
+code, prompts, contexts and model families. The source schema, pre-index cut,
+consistency checks and per-cohort 10% maximum QC loss remain in force. The reference
+note counts and word distributions are descriptive diagnostics for this variant.
+A sparse exported view is allowed to have no notes at all.
+
+## Cohorts
+
+[The production size map](../../example_configs/stream_c_220k.json) covers all 80
+training-bank questions across 17 cancers. Large cohorts are distributed over distinct
+cancers. The nine default monitoring questions have their own size allocation.
+
+| Patients per question | Training questions | Monitoring questions |
+|---:|---:|---:|
+| 500 | 36 | 4 |
+| 1,500 | 18 | 2 |
+| 5,000 | 10 | 2 |
+| 10,000 | 5 | 1 |
+| 25,000 | 2 | 0 |
+| **Patients before QC** | **195,000** | **25,000** |
+
+Even at the QC limit each 25,000-patient question and the pooled monitor can hold
+20,000 context and 128 query patients. Only two training questions support that
+size alone. Sampling a proposed cohort uniformly and falling back to the full
+training split when it is too small preserves large studies. The chance of a
+single-cohort episode still depends on size. The distribution is a design choice,
+not an estimate of clinical prevalence.
+
+## Rendering
+
+The [December 13 pilot report](stream_c_pilot_2026-12-13.md) records the original
+30-chart run, QC findings and the estimate for 220,000 attempted charts.
+
+Run the two NVIDIA NVFP4 endpoints in text-only mode. Each URL must include /v1.
+[The startup script](../../scripts/stream_c_spot_startup.sh) is for single-GPU G4
+VMs named stream-c-nemotron and stream-c-gemma on the Ubuntu 24.04 CUDA 12.9 DLVM.
+It binds vLLM to loopback. Forward ports over SSH and keep the writer ports private.
+
+```bash
+export NEMOTRON_URL=http://127.0.0.1:18731/v1
+export GEMMA_URL=http://127.0.0.1:18732/v1
+scripts/generate_stream_c.sh pilot
+python scripts/report_stream_c_pilot.py artifacts/rich_records/mixed_pilot
+# After checking the pilot and allocating production capacity
+scripts/generate_stream_c.sh production
+python -m oci.longitudinal.rich_cache prepare \
+  --corpus artifacts/rich_records/mixed_production \
+  --output-dir artifacts/rich_records_cache_chunks64_2026-12-11 --device cuda
+```
+
+The pilot uses a separate seed, three questions and 40 patients per question by
+default. PILOT_N, WORKERS, OUTPUT, PYTHON and GEMMA_SHARE can be overridden.
+The writer settings and model names, all cohort sizes and the source code digest
+are part of the run identity. Use the same arguments and output directory to
+resume. If a Spot VM is reclaimed, bring up the same model on a replacement,
+restore the tunnel and resume. Finished shards are verified, and the cache stores
+individual responses by model, settings and request. Never point two concurrent
+generation jobs at the same output.
+
+The pilot report counts distinct notes sent to each writer, retries and restarts,
+charts retained, and final QC failures by check. It reads the note index, QC log
+and completion markers. It can also summarize a failed run or completed shards
+of a partial run. A failed cohort blocks the corpus manifest even if the overall
+drop rate across cohorts is low.
+
+* The default 50/50 mixture hashes patient ID and run seed. All of a patient's
+  notes and repairs stay on one writer. The models are
+  `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` and
+  `nvidia/Gemma-4-31B-IT-NVFP4`. A serving failure never changes the writer.
+  The held-out generator refuses both families.
+* With `--vary-documentation`, 70%, 25% and 5% of patients in expectation have
+  one, two and five years of simulated source history. Longer histories extend
+  background care before the diagnosis. They do not establish five years of
+  active cancer care. Blocks of 100 patients within each question share a writing
+  convention. Concise, standard and narrative styles vary clinician prompts,
+  requested narrative lengths and the fraction of lab results imported as tables.
+  No style instruction overrides a clinical fact.
+* Shard completion files record the writer, history days and style by patient in
+  `summary.source`. The manifest reports planned and retained counts for each
+  under `measurement.source_counts`. Check for differential attrition and inspect
+  both writers before scaling. Only synthetic chart content enters generation.
+  Writer IDs and latent patient state never become PFN inputs.
+
+## Training
+
+The reference chart's documented values determine the potential risks and the
+treatment and outcome draws. This remains a simulator of causal effects based on
+documented information. The latent state can affect those risks through that
+information. A separate random stream then changes which evidence reaches the PFN.
+It leaves the selected patients, mechanism, treatment, outcome and simulated
+query risks fixed. Existing pre-binding note thinning remains a separate operation.
+
+In Round 1, `--rich-capture-prob 0.65` applies to notes-only and longitudinal
+training studies. Explicitly documented studies retain their own extraction
+experiment. The monitoring run retains its prior sampling rules. Set the
+probability to zero to disable the additional training perturbation.
+The four equally likely practice profiles are referral, ambulatory, limited feeds
+and fragmented care. A study shares its history ceiling, note types and feed
+availability. Patients vary around that policy. In fragmented care, the observed
+fraction also depends on access barriers and functional status. The training
+policies are proposed stresses and can be varied in later experiments.
+
+Every text channel uses the retained notes. The summaries, presence features,
+inter-event gaps and temporal inputs use only the visible events. Study-level
+metrics record how often capture varied, the fraction of single-cohort studies,
+the fraction whose program used a disease slot in any role, the proportion of
+notes retained and the proportion of patients with no notes. A slot used by a
+program may be prognostic or affect treatment alone.
+
+## Paired validation
+
+After training, run the separate methods file against an existing validation
+export. This does not regenerate records, change the official benchmark, read
+sealed test results or consume another test evaluation.
+
+```bash
+python -m oci.evaluation.sealed run --tier validation --run-kind documentation_shift_v1 \
+  --methods benchmarks/documentation_shift_validation.json
+```
+
+All four methods use the same final multimodal checkpoint, context labels, patient
+order and queries. Each has an isolated feature cache. The reference passes the
+original inputs. The remaining methods apply deterministic export rules that
+training does not use.
+
+| View | Intervention |
+|---|---|
+| delayed_export | Remove the last 21 days of notes, 45 days of encounters and seven days of other feeds. |
+| referral_packet | Keep the last three oncology or diagnostic notes and last lab, vital and PRO events. Exclude encounters. |
+| incomplete_documentation | Remove lines about functional status, falls, finances, transportation and insurance. An earlier recorded ECOG may appear as copied history in a later progress note. Omit structured days −120 through −31. |
+
+A retained note can summarize events outside the export window. Losing a lab feed
+does not erase values in narrative text. The text intervention removes matching
+lines only and may leave indirect evidence. An unchanged prediction after masking
+does not establish that the underlying clinical variable is irrelevant.
+
+Report paired changes in CATE RMSE against the reference (P2), calibration and
+within-study ranking by modality and context size. Keep the benchmark's secondary
+missingness, hidden-confounder and overlap scenarios separate. Compare the same
+views on a new mechanism or disease distribution only under the applicable
+sealed protocol. The full-information risks remain the comparison target.
+Removing a modifier loses information, and removing a confounder can defeat
+identification. A deterioration can include irreducible uncertainty and bias as
+well as model error. This test does not estimate the optimal effect conditional
+on the reduced chart. External EHR validation remains a separate experiment.

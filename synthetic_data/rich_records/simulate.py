@@ -139,9 +139,13 @@ class PatientSim:
     vitals: dict        # day -> {field: value}
     encounters: list    # dicts in the row schema without delta_years
     pros: list          # (day, responses)
-    symptoms: np.ndarray  # (len(SYMPTOMS), 365) daily levels
+    symptoms: np.ndarray  # (len(SYMPTOMS), history_days) daily levels
     fever_days: set
     weights: np.ndarray   # daily latent weight (kg)
+
+    @property
+    def window_start(self) -> int:
+        return -len(self.weights)
 
     def weight_loss_pct(self, day: int) -> float:
         """Percent loss of latent body weight over the 180 days before ``day``."""
@@ -360,13 +364,14 @@ def _activity(day: np.ndarray, latent: Latent, diagnosis: int) -> np.ndarray:
 
 
 def _symptom_paths(rng, latent: Latent, activity: np.ndarray) -> np.ndarray:
-    weeks = np.arange(WINDOW_START, WINDOW_END + 7, 7)
-    out = np.zeros((len(SYMPTOMS), len(DAYS)))
+    days = np.arange(-len(activity), WINDOW_END + 1)
+    weeks = np.arange(days[0], WINDOW_END + 7, 7)
+    out = np.zeros((len(SYMPTOMS), len(days)))
     for i, s in enumerate(SYMPTOMS):
         noise = np.zeros(len(weeks))
         for w in range(len(weeks)):
             noise[w] = (0.75 * noise[w - 1] if w else 0.0) + rng.normal(0, 0.32)
-        daily = np.interp(DAYS, weeks, noise)
+        daily = np.interp(days, weeks, noise)
         out[i] = latent.symptom_base[s] + 0.3 * latent.frailty + 1.25 * latent.symptom_load[s] * activity + daily
     return out
 
@@ -395,7 +400,7 @@ def _place(rng, candidates: np.ndarray, weights: np.ndarray, n: int, taken: set,
 
 
 def _ed_complaint(rng, sim_sym: np.ndarray, day: int, fever: bool, deficits: dict, pre: bool) -> str:
-    idx = day - WINDOW_START
+    idx = day + sim_sym.shape[1]
     levels = {s: sim_sym[i, idx] for i, s in enumerate(SYMPTOMS)}
     options = {
         "fever": 3.0 if fever else 0.05,
@@ -412,8 +417,12 @@ def _ed_complaint(rng, sim_sym: np.ndarray, day: int, fever: bool, deficits: dic
     return str(keys[int(rng.choice(len(keys), p=w / w.sum()))])
 
 
-def simulate_patient(cohort: CohortSpec, index: int, seed: int) -> PatientSim:
+def simulate_patient(cohort: CohortSpec, index: int, seed: int, *, history_days: int = 365) -> PatientSim:
     """Simulate one patient of a cohort (deterministic in seed, cohort, and index)."""
+    if not 365 <= history_days <= 1825:
+        raise ValueError("source history must span 365 to 1825 days")
+    window_start = -history_days
+    history = np.arange(window_start, WINDOW_END + 1)
     ss = np.random.SeedSequence(seed_entropy("rich_records_patient", seed, cohort.id, index))
     r_static, r_course, r_time, r_labs, r_pro, r_feat = (np.random.default_rng(s) for s in ss.spawn(6))
     forbidden = cohort.treatment_terms + cohort.outcome_terms
@@ -433,12 +442,12 @@ def simulate_patient(cohort: CohortSpec, index: int, seed: int) -> PatientSim:
     consult = min(staging_day + int(r_course.integers(4, 22)), -22)
     staging_day = min(staging_day, consult - 1)
     latent.early_diagnosis = early
-    latent.onset_day = int(max(WINDOW_START - 60, diagnosis - r_course.integers(30, 150)))
-    activity = _activity(DAYS, latent, diagnosis)
+    latent.onset_day = int(max(window_start - 60, diagnosis - r_course.integers(30, 150)))
+    activity = _activity(history, latent, diagnosis)
     symptoms = _symptom_paths(r_course, latent, activity)
     fever_days: set[int] = set()
-    fever_hazard = 0.0012 + 0.003 * np.clip(activity, 0, 3) * (DAYS >= diagnosis)
-    for d, h in zip(DAYS, fever_hazard, strict=True):
+    fever_hazard = 0.0012 + 0.003 * np.clip(activity, 0, 3) * (history >= diagnosis)
+    for d, h in zip(history, fever_hazard, strict=True):
         if r_course.random() < h and int(d) not in fever_days:
             for k in range(int(r_course.integers(1, 3))):
                 if d + k <= WINDOW_END:
@@ -446,7 +455,7 @@ def simulate_patient(cohort: CohortSpec, index: int, seed: int) -> PatientSim:
 
     # Daily weight: loss accelerates after onset. The latent loss is the one at the index; the documented
     # deficit is set once the visits are known (the last oncology clinic note's day).
-    weights = latent_weight(latent, static.height_cm, DAYS)
+    weights = latent_weight(latent, static.height_cm, history)
     latent.weight_loss_pct_6mo = weight_loss_pct_on(latent, static.height_cm, 0)
 
     features = {}
@@ -468,10 +477,12 @@ def simulate_patient(cohort: CohortSpec, index: int, seed: int) -> PatientSim:
     # Primary care: 2-6 visits before the consultation, one ordering the workup study (or the biopsy).
     n_pc = 2 + int(r_time.binomial(4, min(0.9, 0.22 * m_vis + 0.12 * max(latent.frailty, 0)
                                          + 0.05 * sum(static.comorbidities.values()))))
+    if history_days > 365:
+        n_pc += int(r_time.poisson(1.5 * (history_days / 365 - 1)))
     first_test = workup_day if workup_day is not None else pathology_day
-    order_day = max(WINDOW_START, first_test - int(r_time.integers(2, 25)))
+    order_day = max(window_start, first_test - int(r_time.integers(2, 25)))
     pc_days = [order_day]
-    cand = np.arange(WINDOW_START, consult)
+    cand = np.arange(window_start, consult)
     pc_weight = 1 + 2.5 * ((cand >= latent.onset_day) & (cand < diagnosis))
     pc_days += _place(r_time, cand, pc_weight, n_pc - 1, set(pc_days) | anchors, 12)
     for d in sorted(set(pc_days)):
@@ -484,14 +495,14 @@ def simulate_patient(cohort: CohortSpec, index: int, seed: int) -> PatientSim:
                                     + 0.12 * (static.ses_barrier_score - 1)) * latent.mcar["phone"]
     post_rate = float(np.clip(post_rate, 2.0 / 30, 8.5 / 30))
     pre_rate = 0.26 / 30 * latent.mcar["phone"] * math.exp(0.15 * latent.frailty)
-    u = np.clip((DAYS - diagnosis) / max(span, 1), 0, 1)
-    rate = np.where(DAYS < diagnosis, pre_rate, post_rate * (0.65 + 0.7 * u)) * 0.85
-    n_calls = min(int(r_time.poisson(rate.sum())), len(DAYS))
-    call_days = sorted(int(d) for d in r_time.choice(DAYS, size=n_calls, p=rate / rate.sum(), replace=False))
+    u = np.clip((history - diagnosis) / max(span, 1), 0, 1)
+    rate = np.where(history < diagnosis, pre_rate, post_rate * (0.65 + 0.7 * u)) * 0.85
+    n_calls = min(int(r_time.poisson(rate.sum())), len(history))
+    call_days = sorted(int(d) for d in r_time.choice(history, size=n_calls, p=rate / rate.sum(), replace=False))
     sym_max = symptoms.max(axis=0)
     phone_visits: list[Visit] = []
     for d in call_days:
-        idx = d - WINDOW_START
+        idx = d - window_start
         pre = d < diagnosis
         weights_r = {
             "symptom_triage": (0.12 if pre else 0.27) * math.exp(0.8 * (sym_max[idx] - 1.5))
@@ -545,8 +556,8 @@ def simulate_patient(cohort: CohortSpec, index: int, seed: int) -> PatientSim:
     hazard = np.exp(-6.7 + 0.45 * latent.frailty + 0.45 * np.clip(activity, 0, 3) + 0.45 * np.clip(sym_max - 2, 0, None)
                     + 0.3 * static.barriers["transport_barrier"] + 0.3 * (static.insurance_tier == 2)
                     + latent.mcar["ed"])
-    draws = r_time.random(len(DAYS))
-    for i, d in enumerate(DAYS):
+    draws = r_time.random(len(history))
+    for i, d in enumerate(history):
         d = int(d)
         if d > WINDOW_END - 1 or d in anchors or not _free(d, stays) or len(ed_visits) >= 9:
             continue
@@ -606,7 +617,7 @@ def simulate_patient(cohort: CohortSpec, index: int, seed: int) -> PatientSim:
             visits.append(Visit(int(r_time.choice(later_clinic)), "nursing", "distress_screen"))
             n_more -= 1
         nurse_cand = post_cand[post_cand < max(clinic_days)]  # lab draws precede the final oncology note
-        w_sym = np.exp(1.1 * sym_max[nurse_cand - WINDOW_START])
+        w_sym = np.exp(1.1 * sym_max[nurse_cand - window_start])
         for d in _place(r_time, nurse_cand, w_sym, n_more, set(), 5):
             visits.append(Visit(d, "nursing", "symptom_visit"))
             visits.append(Visit(d, "lab_only"))
@@ -782,7 +793,7 @@ def _lab_values(rng, orders, static: Static, latent: Latent, activity, stays, fe
     last_day = None
     values: dict[int, dict] = {}
     for day in sorted(orders):
-        idx = day - WINDOW_START
+        idx = day + len(activity)
         act = float(np.clip(activity[idx], 0, 4))
         gap = 30 if last_day is None else day - last_day
         rho = math.exp(-gap / 20)
@@ -800,7 +811,7 @@ def _lab_values(rng, orders, static: Static, latent: Latent, activity, stays, fe
         nfrac = float(np.clip(base["neut_frac"] + 0.1 * infection + 0.02 * ar["neut_frac"], 0.3, 0.92))
         lfrac = float(np.clip(base["lymph_frac"] - 0.03 * act - 0.08 * infection + 0.02 * ar["lymph_frac"],
                               0.04, 0.5))
-        cr = base["creatinine"] * math.exp(cr_drift * (day - WINDOW_START) / 365 + 0.25 * acute
+        cr = base["creatinine"] * math.exp(cr_drift * (day + 365) / 365 + 0.25 * acute
                                            + 0.07 * ar["creatinine"])
         bili = base["bilirubin"] * math.exp(0.9 * hep * act + 0.15 * ar["bilirubin"])
         out = {
@@ -851,7 +862,7 @@ def _vitals(rng, visits, stays, static: Static, latent: Latent, weights, symptom
     base_sys = rng.normal(121 + 0.35 * (static.age - 60) + 7 * htn, 7)
     base_pulse = rng.normal(76, 7)
     for day in sorted(days_with):
-        idx = day - WINDOW_START
+        idx = day + len(weights)
         kind = days_with[day]
         # The presenting complaint drives the emergency visit's vital signs, and its effect decays over a stay.
         complaint, effect = (kind.split(":", 1)[1], 1.0) if kind.startswith("emergency") else ("", 0.0)
@@ -954,7 +965,7 @@ def _pros(rng, latent: Latent, static: Static, symptoms, clinic_days, consult, s
     dropped_at = None
     if latent.pro_home:
         for d in range(consult + 7, WINDOW_END + 1, 7):
-            idx = d - WINDOW_START
+            idx = d + symptoms.shape[1]
             if rng.random() < _sigmoid(-3.6 + 0.75 * float(symptoms[:, idx].max()) + 0.4 * latent.frailty):
                 dropped_at = d
                 break
@@ -964,13 +975,13 @@ def _pros(rng, latent: Latent, static: Static, symptoms, clinic_days, consult, s
     for d in clinic_days:
         if dropped_at is not None and d > dropped_at and rng.random() < 0.5:
             continue
-        idx = d - WINDOW_START
+        idx = d + symptoms.shape[1]
         p = 0.78 * math.exp(-0.2 * max(0.0, float(symptoms[0, idx]) - 2))
         if rng.random() < p:
             days.add(d)
     forms = []
     for d in sorted(days):
-        idx = d - WINDOW_START
+        idx = d + symptoms.shape[1]
         responses = []
         for symptom, attributes in PRO_ATTRIBUTES.items():
             level = float(symptoms[SYMPTOMS.index(PRO_SYMPTOM[symptom]), idx])

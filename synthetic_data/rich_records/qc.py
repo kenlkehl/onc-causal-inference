@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 from . import vocab
 from .compose import COPIED, IMPORTED, LAB_LABELS, NARRATIVE, NotePlan, terms_regex
-from .contract import LAB_UNITS, WINDOW_END, WINDOW_START
+from .contract import LAB_UNITS, WINDOW_END
 
 CHECKS = (
     "structure", "facts_present", "unlisted_values", "vital_values", "value_free_sections",
@@ -586,7 +586,7 @@ def truth_for(sim, cohort) -> PatientTruth:
         labs=sim.labs,
         vitals=sim.vitals,
         height_cm=st.height_cm,
-        weight_loss_days=frozenset(int(d) for d in range(WINDOW_START, WINDOW_END + 1) if sim.weight_loss_on(int(d))),
+        weight_loss_days=frozenset(int(d) for d in range(sim.window_start, WINDOW_END + 1) if sim.weight_loss_on(int(d))),
     )
 
 

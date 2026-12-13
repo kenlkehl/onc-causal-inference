@@ -136,6 +136,12 @@ reasoning tokens.
 
 ## Rich multi-note training records
 
+The [Stream C production recipe](design_notes/stream_c_documentation.md) selects
+80 cohorts totaling 220,000 planned patients with a 50/50 patient-level mixture
+of NVIDIA Nemotron and Gemma NVFP4 writers. It varies history and documentation
+style, then applies practice and patient capture policies during training.
+The commands below describe the single-writer reference and general controls.
+
 `python -m synthetic_data.cli rich-records` generates long, multi-note patient
 records for training the causal foundation models. It implements the record
 realism contract (`docs/design_notes/record_realism_targets_2026-12-11.md`,
@@ -192,7 +198,11 @@ python -m synthetic_data.cli rich-records report ./rich_pilot
   several servers), `--model`, `--api-key-env` (default `OPENAI_API_KEY`),
   `--temperature` (default 0.7), `--top-p` (default 0.95), `--max-tokens`
   (default 2048), `--request-extra` (a JSON object merged last into every
-  request body), `--enable-thinking`, `--timeout`, and `--fake-writer`.
+  request body), `--enable-thinking`, `--timeout`, and `--fake-writer`. With Nemotron as the
+  primary writer, add `--gemma-base-url` (repeatable), `--gemma-model`,
+  `--gemma-share` and optionally `--gemma-api-key-env` for a mixture. The
+  `--vary-documentation` switch on plan and generate enables variable source
+  histories and imported lab shares. Generate also varies clinician prose.
   [Note-writer servers](note_writer_servers.md) lists the servers in use and the
   measured production settings and costs.
 - `report PATH` summarizes `manifest.json`: counts, the rendered profile

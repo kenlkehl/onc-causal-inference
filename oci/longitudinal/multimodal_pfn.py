@@ -3721,6 +3721,7 @@ def train_multimodal_pfn(
     rich_longitudinal_prob: float = 0.40,
     rich_within_cohort_prob: float = 0.65,
     rich_note_presence_prob: float = 0.35,
+    rich_capture_prob: float = 0.0,
     v23_note_day_shift: bool = False,
     host_note_stream: bool = False,
     encoder_grad_patients: int | None = None,
@@ -3818,6 +3819,8 @@ def train_multimodal_pfn(
         raise ValueError("rich_prob > 0 requires rich_cache_dir")
     if v23_note_day_shift and (rich_cache_dir is None or v23_cache_dir is None):
         raise ValueError("v23_note_day_shift requires v23_cache_dir and rich_cache_dir (the gaps come from it)")
+    if not 0.0 <= float(rich_capture_prob) <= 1.0:
+        raise ValueError("rich_capture_prob must be in [0, 1]")
     if not 0.0 <= float(rich_note_presence_prob) <= 1.0:
         raise ValueError("rich_note_presence_prob must be in [0, 1]")
     if not 0.0 <= float(v23_prob) <= 1.0 or not 0.0 <= float(multimodal_prob) <= 1.0:
@@ -3941,6 +3944,7 @@ def train_multimodal_pfn(
             "stream_b_library_prob": float(settings.get("stream_b_library_prob", 0.0)),
             "init_from_sha256": settings.get("init_info", {}).get("init_from_sha256"),
             "rich_prob": float(settings.get("rich_prob", 0.0)),
+            "rich_capture_prob": float(settings.get("rich_capture_prob", 0.0)),
             "rich_cache_manifest_sha256": settings.get("rich_cache_manifest_sha256"),
             "v23_note_day_shift": bool(settings.get("v23_note_day_shift", False)),
         }
@@ -3955,6 +3959,7 @@ def train_multimodal_pfn(
             "stream_b_library_prob": float(stream_b_library_prob),
             "init_from_sha256": init_src_sha,
             "rich_prob": float(rich_prob) if rich_cache_dir is not None else 0.0,
+            "rich_capture_prob": float(rich_capture_prob),
             "rich_cache_manifest_sha256": rich_manifest_sha,
             "v23_note_day_shift": bool(v23_note_day_shift),
         }
@@ -4066,6 +4071,7 @@ def train_multimodal_pfn(
                 "rich_longitudinal_prob": float(rich_longitudinal_prob),
                 "rich_within_cohort_prob": float(rich_within_cohort_prob),
                 "rich_note_presence_prob": float(rich_note_presence_prob),
+                "rich_capture_prob": float(rich_capture_prob),
             })
         if v23_note_day_shift:
             settings["v23_note_day_shift"] = True
@@ -4724,6 +4730,9 @@ def train_multimodal_pfn(
             v23_n_list, v23_p_list = [], []
             rich_losses, rich_cates, rich_props, rich_n_list, rich_p_list = [], [], [], [], []
             rich_skipped = 0
+            rich_capture_stats = {k: [] for k in ("rich_capture_fraction", "rich_single_cohort_fraction",
+                                                  "rich_disease_program_fraction", "rich_notes_retained",
+                                                  "rich_no_notes_fraction")}
             valid_micros = 0
             n_head_detached_micros = 0
 
@@ -4818,7 +4827,7 @@ def train_multimodal_pfn(
                     # Even seeds strictly reserved for training (benchmarks/pfn_tiers.json rich_records)
                     rich_seed = 2 * (seed * 100_000 + step * 100 + micro_idx + 1)
                     ep = rich_train_store.sample_episode(
-                        rich_seed, n_ctx_ep, rich_query_size, dev, **rich_episode_kwargs
+                        rich_seed, n_ctx_ep, rich_query_size, dev, capture_prob=rich_capture_prob, **rich_episode_kwargs
                     )
                     if ep is None:
                         rich_skipped += 1
@@ -4863,6 +4872,13 @@ def train_multimodal_pfn(
                             rich_cates.append(float(parts["cate_loss"]))
                             rich_props.append(float(parts["propensity_loss"]))
                             rich_n_list.append(int(ep_meta["n_ctx"]))
+                            rich_capture_stats["rich_capture_fraction"].append(float(ep_meta["capture"] != "reference"))
+                            rich_capture_stats["rich_single_cohort_fraction"].append(float(ep_meta["single_cohort"]))
+                            rich_capture_stats["rich_disease_program_fraction"].append(
+                                float(any(c.startswith("disease_") for c in ep_meta["program_columns"]))
+                            )
+                            rich_capture_stats["rich_notes_retained"].append(ep_meta["notes_retained"])
+                            rich_capture_stats["rich_no_notes_fraction"].append(ep_meta["no_notes"])
                             rich_p_list.append(int(ep_meta["p"]))
                     continue
 
@@ -4973,7 +4989,7 @@ def train_multimodal_pfn(
                 "mean_v23_p": v23_p_list, "mean_tab_n": tab_n_list, "mean_tab_p": tab_p_list,
                 **({
                     "rich_loss": rich_losses, "rich_cate_loss": rich_cates, "rich_prop_loss": rich_props,
-                    "mean_rich_n": rich_n_list, "mean_rich_p": rich_p_list,
+                    "mean_rich_n": rich_n_list, "mean_rich_p": rich_p_list, **rich_capture_stats,
                 } if use_rich else {}),
             })
             # Add the full L2-SP penalty once per replica *after* summing data gradients.
@@ -5222,6 +5238,8 @@ def _build_parser(train_defaults: dict | None = None) -> argparse.ArgumentParser
     tr.add_argument("--rich-notes-only-prob", type=float, default=0.40)
     tr.add_argument("--rich-longitudinal-prob", type=float, default=0.40)
     tr.add_argument("--rich-within-cohort-prob", type=float, default=0.65)
+    tr.add_argument("--rich-capture-prob", type=float, default=0.0,
+                    help="Training probability of partial chart capture in Stream C notes and longitudinal studies")
     tr.add_argument("--rich-note-presence-prob", type=float, default=0.35)
     tr.add_argument("--use-informative-presence-stream", action="store_true")
     tr.add_argument(
@@ -5456,7 +5474,7 @@ _ADDED_TRAIN_ARG_DEFAULTS = {"prior_library": None, "stream_b_library_prob": 0.0
                              "rich_eval_studies": 32, "rich_eval_context": 800, "rich_min_context": 120,
                              "rich_max_context": 4000, "rich_query_size": 128, "rich_notes_only_prob": 0.40,
                              "rich_longitudinal_prob": 0.40, "rich_within_cohort_prob": 0.65,
-                             "rich_note_presence_prob": 0.35, "host_note_stream": False,
+                             "rich_note_presence_prob": 0.35, "rich_capture_prob": 0.0, "host_note_stream": False,
                              "encoder_grad_patients": None, "simulated_max_context": None,
                              "eval_large_context_size": 0, "eval_large_studies": 0}
 
@@ -5664,6 +5682,7 @@ def _dispatch(args: argparse.Namespace, preset: str | None, group: TrainingGroup
             rich_longitudinal_prob=float(args.rich_longitudinal_prob),
             rich_within_cohort_prob=float(args.rich_within_cohort_prob),
             rich_note_presence_prob=float(args.rich_note_presence_prob),
+            rich_capture_prob=float(args.rich_capture_prob),
             v23_note_day_shift=bool(args.v23_note_day_shift),
             host_note_stream=bool(args.host_note_stream),
             encoder_grad_patients=args.encoder_grad_patients,

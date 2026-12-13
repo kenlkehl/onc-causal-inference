@@ -1,0 +1,50 @@
+{
+  "schema_version": "oci_sealed_methods_v1",
+  "primary_comparator": "reference",
+  "methods": [
+    {
+      "name": "reference",
+      "kind": "python",
+      "factory": "oci.evaluation.documentation_shift:DocumentationShiftMethod",
+      "kwargs": {
+        "run_dir": "artifacts/prior_rounds/round_01/MultimodalTabularPFN_programs_round01",
+        "checkpoint": "final",
+        "inference_batch_size": 128,
+        "view": "reference"
+      }
+    },
+    {
+      "name": "delayed_export",
+      "kind": "python",
+      "factory": "oci.evaluation.documentation_shift:DocumentationShiftMethod",
+      "kwargs": {
+        "run_dir": "artifacts/prior_rounds/round_01/MultimodalTabularPFN_programs_round01",
+        "checkpoint": "final",
+        "inference_batch_size": 128,
+        "view": "delayed_export"
+      }
+    },
+    {
+      "name": "referral_packet",
+      "kind": "python",
+      "factory": "oci.evaluation.documentation_shift:DocumentationShiftMethod",
+      "kwargs": {
+        "run_dir": "artifacts/prior_rounds/round_01/MultimodalTabularPFN_programs_round01",
+        "checkpoint": "final",
+        "inference_batch_size": 128,
+        "view": "referral_packet"
+      }
+    },
+    {
+      "name": "incomplete_documentation",
+      "kind": "python",
+      "factory": "oci.evaluation.documentation_shift:DocumentationShiftMethod",
+      "kwargs": {
+        "run_dir": "artifacts/prior_rounds/round_01/MultimodalTabularPFN_programs_round01",
+        "checkpoint": "final",
+        "inference_batch_size": 128,
+        "view": "incomplete_documentation"
+      }
+    }
+  ]
+}

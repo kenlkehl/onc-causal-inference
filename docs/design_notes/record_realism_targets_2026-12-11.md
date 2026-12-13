@@ -1,6 +1,11 @@
 # Record realism targets (`record_realism_v1`, 2026-12-11)
 
-This is the contract for the synthetic patient records that the causal foundation models are
+The [Stream C addendum](stream_c_documentation.md) supersedes the one-year and
+single-writer requirements for the mixed training recipe and separates the
+source chart from what each practice exports. The original targets below
+continue to define the reference distribution and its quality checks.
+
+This is the reference contract for the synthetic patient records that the causal foundation models are
 evaluated on (`heldout_bench`, the held-out arms) and trained on (`synthetic_data`, the rich
 training corpus). Both generators implement it independently. They share this document and the
 documented column names in "Documented columns", and nothing else: no code, contexts,

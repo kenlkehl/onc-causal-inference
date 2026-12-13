@@ -23,7 +23,7 @@ import hashlib
 import json
 import math
 import os
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -40,7 +40,7 @@ from .prompts import PROMPT_VERSION, PromptState, build_messages, patient_header
 from .qc import CHECKS, check_note, code_problems, truth_for
 from .record import build_record, records_table
 from .simulate import SYMPTOMS, feature_loading, simulate_patient
-from .stats import KEPT_BUCKETS, bucket_label, profile
+from .stats import KEPT_BUCKETS, NoteStats, bucket_label, profile
 from .writer import WriterRequest, request_seed
 
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -56,6 +56,7 @@ class GenerateConfig:
     shard_size: int = 50
     workers: int = 8
     imported_lab_share: float = 0.75
+    vary_documentation: bool = False
     feature_count: int = 8
     narrative_length_scale: float = 1.0
     #: Note type -> length scale replacing ``narrative_length_scale`` for that type's notes.
@@ -187,12 +188,34 @@ class PatientResult:
     checked_notes: int
     requests: int
     drop_reason: str = ""
+    writer_family: str = ""
+    history_days: int = 365
+    style: str = "standard"
+
+
+# Independent of the cohort-size allocation, patient state and causal program.
+_STYLES = {
+    "concise": (0.78, 0.18, "Use compact clinical shorthand and short problem-oriented clauses."),
+    "narrative": (1.12, -0.32, "Use connected prose, spelling out clinical terms where practical."),
+    "standard": (1.0, 0.0, ""),
+}
+
+
+def source_profile(seed: int, cohort_id: str, index: int) -> tuple[int, str]:
+    """History before capture. Simulated practices of 100 charts share a writing convention."""
+    u = request_seed("history", seed, cohort_id, index) / (1 << 31)
+    style = request_seed("practice", seed, cohort_id, index // 100) % len(_STYLES)
+    return (365 if u < 0.70 else 730 if u < 0.95 else 1825), tuple(_STYLES)[style]
 
 
 def render_patient(cohort: CohortSpec, index: int, cfg: GenerateConfig, writer) -> PatientResult:
     """Simulate, compose, and render one patient; keep it only when every note passes QC."""
-    sim = simulate_patient(cohort, index, cfg.seed)
-    plans = Composer(sim, cfg.seed, imported_lab_share=cfg.imported_lab_share).build()
+    days, style = source_profile(cfg.seed, cohort.id, index) if cfg.vary_documentation else (365, "standard")
+    scale, share_delta, direction = _STYLES[style]
+    sim = simulate_patient(cohort, index, cfg.seed, history_days=days)
+    family = writer.for_patient(sim.patient_id).family if hasattr(writer, "for_patient") else writer.family
+    share = min(1.0, max(0.0, cfg.imported_lab_share + share_delta))
+    plans = Composer(sim, cfg.seed, imported_lab_share=share).build()
     truth = truth_for(sim, cohort)
     for plan in plans:  # code-built text is fixed before any request; a failure stops generation
         if problems := code_problems(plan, truth):
@@ -223,7 +246,9 @@ def render_patient(cohort: CohortSpec, index: int, cfg: GenerateConfig, writer) 
         else:
             first = final = None
             base = build_messages(state, plan, previous.get(plan.family), previous_day,
-                                  length_scale=cfg.length_scale(plan.note_type))
+                                  length_scale=scale * cfg.length_scale(plan.note_type))
+            if direction and not any(section.voice == "patient" for section in narr):
+                base[0]["content"] += "\nStyle for clinician prose only, subject to all fact and format rules: " + direction
             for attempt in range(1 + cfg.max_restarts):
                 messages = base
                 for repair in range(1 + cfg.max_repairs):
@@ -294,7 +319,7 @@ def render_patient(cohort: CohortSpec, index: int, cfg: GenerateConfig, writer) 
         patient_id=sim.patient_id, index=index, kept=kept, planned_notes=len(plans), record=record,
         documented=documented, notes_index=notes_index, qc=qc_rows, oracle=oracle_row(sim),
         first_checks=first_fail, final_checks=final_fail, checked_notes=checked, requests=requests,
-        drop_reason=drop_reason,
+        drop_reason=drop_reason, writer_family=family, history_days=days, style=style,
     )
 
 
@@ -372,6 +397,7 @@ def _write_shard(cohort: CohortSpec, k: int, results: list[PatientResult], files
         "patients": len(results), "kept": len(kept),
         "planned_notes": {str(r.patient_id): r.planned_notes for r in results},
         "kept_ids": [r.patient_id for r in kept],
+        "source": {str(r.patient_id): [r.writer_family, r.history_days, r.style] for r in results},
         "drop_reasons": {str(r.patient_id): r.drop_reason for r in results if not r.kept},
         "checked_notes": sum(r.checked_notes for r in results),
         "requests": sum(r.requests for r in results),
@@ -417,6 +443,7 @@ def run_identity(cfg: GenerateConfig, cohorts: list[CohortSpec], writer) -> dict
         **({"cohort_size_range": list(cfg.cohort_size_range) if cfg.cohort_size_range else None,
             "cohort_sizes": cfg.cohort_sizes_for([c.id for c in cohorts])} if cfg.variable_sizes else {}),
         "imported_lab_share": cfg.imported_lab_share, "feature_count": cfg.feature_count,
+        "vary_documentation": cfg.vary_documentation,
         "narrative_length_scale": cfg.narrative_length_scale,
         "narrative_length_scale_by_type": {k: float(v) for k, v in sorted(cfg.narrative_length_scale_by_type.items())},
         "max_repairs": cfg.max_repairs, "max_restarts": cfg.max_restarts,
@@ -461,20 +488,31 @@ def generate(cfg: GenerateConfig, writer, log=print) -> dict:
     n_shards = sum(len(_shards(cfg, n)) for n in sizes.values())
     log(f"{len(cohorts)} cohorts, {sum(sizes.values())} patients in {n_shards} shards; {len(pending)} shards to render")
     sharded = hasattr(writer, "shard")  # a CachedWriter: one cache file per shard
-    with ThreadPoolExecutor(max_workers=max(1, cfg.workers)) as pool:
-        futures = []
-        for c, k, lo, hi, files in pending:
-            view = writer.shard(f"{c.id}/part-{k:05d}") if sharded else writer
-            futures.append((c, k, files, view, [pool.submit(render_patient, c, i, cfg, view) for i in range(lo, hi)]))
-        for cohort, k, files, view, futs in futures:
-            try:
-                results = [f.result() for f in futs]
-            finally:
-                if view is not writer:
-                    view.close()
-            _write_shard(cohort, k, results, files, out)
-            kept = sum(r.kept for r in results)
-            log(f"{cohort.id} shard {k}: kept {kept}/{len(results)}")
+    # Keep a bounded number of shards in flight. A completed future owns the entire chart.
+    queue = deque()
+    def flush():
+        cohort, k, files, view, futs = queue[0]
+        results = [f.result() for f in futs]
+        if view is not writer:
+            view.close()
+        queue.popleft()
+        _write_shard(cohort, k, results, files, out)
+        kept = sum(r.kept for r in results)
+        log(f"{cohort.id} shard {k}: kept {kept}/{len(results)}")
+
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, cfg.workers)) as pool:
+            for c, k, lo, hi, files in pending:
+                view = writer.shard(f"{c.id}/part-{k:05d}") if sharded else writer
+                queue.append((c, k, files, view, [pool.submit(render_patient, c, i, cfg, view) for i in range(lo, hi)]))
+                if len(queue) >= 1 + math.ceil(max(1, cfg.workers) / cfg.shard_size):
+                    flush()
+            while queue:
+                flush()
+    finally:
+        for _, _, _, view, _ in queue:
+            if view is not writer:
+                view.close()
     manifest = build_manifest(out, cfg, cohorts, identity)
     if not manifest["drop_rule"]["met"]:
         # Fail closed: no manifest.json (readers need it), the report beside the shards for diagnosis.
@@ -492,7 +530,7 @@ def generate(cfg: GenerateConfig, writer, log=print) -> dict:
 
 
 def build_manifest(out: Path, cfg: GenerateConfig, cohorts: list[CohortSpec], identity: dict) -> dict:
-    notes_rendered, notes_planned, patients_kept, patients_planned = [], [], [], []
+    notes_rendered, notes_planned, patients_kept, patients_planned = NoteStats(), NoteStats(), [], []
     first_fail: Counter = Counter()
     final_fail: Counter = Counter()
     checked = requests = 0
@@ -502,6 +540,7 @@ def build_manifest(out: Path, cfg: GenerateConfig, cohorts: list[CohortSpec], id
     oracle_files: dict = {}
     drop_reasons: Counter = Counter()
     drop_cohorts: dict = {}
+    source_counts = {k: defaultdict(Counter) for k in ("writer", "history_days", "style")}
     sizes = cfg.cohort_sizes_for([c.id for c in cohorts])
     for cohort in cohorts:
         cdir = out / "cohorts" / cohort.id
@@ -512,6 +551,10 @@ def build_manifest(out: Path, cfg: GenerateConfig, cohorts: list[CohortSpec], id
             s = marker["summary"]
             kept_ids = set(s["kept_ids"])
             for pid, n in s["planned_notes"].items():
+                for dimension, value in zip(source_counts, s["source"][pid], strict=True):
+                    stats = source_counts[dimension][str(value)]
+                    stats["planned"] += 1
+                    stats["kept"] += int(int(pid) in kept_ids)
                 b = buckets[bucket_label(n)]
                 b[0] += 1
                 b[1] += int(int(pid) in kept_ids)
@@ -550,12 +593,11 @@ def build_manifest(out: Path, cfg: GenerateConfig, cohorts: list[CohortSpec], id
                             "disease_features": [f.column for f in cohort.features]})
     rendered_prof = profile(notes_rendered, patients_kept)
     planned_prof = profile(notes_planned, patients_planned)
-    total = sum(n["words"] for n in notes_rendered) or 1
+    total = notes_rendered.total_words or 1
     composition = {
-        "narrative": round(sum(n["narrative_words"] for n in notes_rendered) / total, 4),
-        "copied": round(sum(n["copied_words"] for n in notes_rendered) / total, 4),
-        "imported_and_headers": round(1 - sum(n["narrative_words"] + n["copied_words"]
-                                              for n in notes_rendered) / total, 4),
+        "narrative": round(notes_rendered.total_narrative / total, 4),
+        "copied": round(notes_rendered.copied / total, 4),
+        "imported_and_headers": round(1 - (notes_rendered.copied + notes_rendered.total_narrative) / total, 4),
     }
 
     def rates(fails: Counter) -> dict:
@@ -577,7 +619,7 @@ def build_manifest(out: Path, cfg: GenerateConfig, cohorts: list[CohortSpec], id
         "writer": identity["writer"],
         "writer_settings": identity["writer_settings"],
         "settings": {k: identity[k] for k in ("patients_per_cohort", "cohort_size_range", "cohort_sizes",
-                                              "shard_size", "imported_lab_share",
+                                              "shard_size", "imported_lab_share", "vary_documentation",
                                               "feature_count", "narrative_length_scale",
                                               "narrative_length_scale_by_type", "max_repairs", "max_restarts")
                      if k in identity},
@@ -587,6 +629,7 @@ def build_manifest(out: Path, cfg: GenerateConfig, cohorts: list[CohortSpec], id
                    "notes_checked": checked, "notes_kept": len(notes_rendered), "writer_requests": requests,
                    "drops_by_note_type": dict(sorted(drop_reasons.items()))},
         "measurement": {
+            "source_counts": source_counts,
             "rendered": rendered_prof,
             "planned": planned_prof,
             "composition_share_of_words": composition,
@@ -607,21 +650,24 @@ def build_manifest(out: Path, cfg: GenerateConfig, cohorts: list[CohortSpec], id
 
 
 def plan_profile(question_ids=None, limit=None, patients_per_cohort: int = 200, seed: int = 20261211,
-                 imported_lab_share: float = 0.75, feature_count: int = 8, bank_path=None) -> tuple[dict, dict]:
+                 imported_lab_share: float = 0.75, feature_count: int = 8, bank_path=None,
+                 vary_documentation: bool = False) -> tuple[dict, dict]:
     """Simulate and compose without rendering: the planned profile and the event rates."""
     cohorts = build_cohorts(question_ids=question_ids, limit=limit, feature_count=feature_count, bank_path=bank_path)
     notes, patients = [], []
     phone_pre, phone_post = [], []
     for cohort in cohorts:
         for i in range(patients_per_cohort):
-            sim = simulate_patient(cohort, i, seed)
-            plans = Composer(sim, seed, imported_lab_share=imported_lab_share).build()
+            days, style = source_profile(seed, cohort.id, i) if vary_documentation else (365, "standard")
+            sim = simulate_patient(cohort, i, seed, history_days=days)
+            share = min(1.0, max(0.0, imported_lab_share + _STYLES[style][1]))
+            plans = Composer(sim, seed, imported_lab_share=share).build()
             patients.append({"patient_id": sim.patient_id, "cohort": cohort.id})
             for p in plans:
                 notes.append({"patient_id": sim.patient_id, "note_type": p.note_type, "words": p.target_words,
                               "narrative_words": p.planned_narrative_words()})
             d = sim.diagnosis_day
-            pre_days = d - (-365)
+            pre_days = d - sim.window_start
             post_days = -1 - d + 1
             calls = [p.day for p in plans if p.note_type == "phone_portal"]
             if pre_days > 0:

@@ -727,6 +727,14 @@ def test_qc_checks_weight_loss_adl_help_and_outside_care(patients):
     assert flagged("She is independent in all activities of daily living.", conditions=adl)
     assert flagged("She receives fragmented care at two hospitals.", conditions=adl)
     assert not flagged("She has no outside hospital records.", conditions=adl)
+    barrier = dict(truth.conditions, transport_barrier=1)
+    assert not flagged("Her goals include securing reliable transportation to clinic.", conditions=barrier)
+    assert not flagged("He has no reliable transportation.", conditions=barrier)
+    assert flagged("He has reliable transportation to clinic.", conditions=barrier)
+    assert flagged("She reports no transportation barriers.", conditions=barrier)
+    assert flagged("After help securing reliable transportation, he now has reliable transportation.",
+                   conditions=barrier)
+    assert flagged("He has no reliable transportation.", conditions=dict(truth.conditions, transport_barrier=0))
 
 
 # ---------------------------------------------------------------- timeline and clinical coherence
@@ -836,3 +844,30 @@ def test_closed_negations_stop_at_the_comma():
         assert not negated(text, text.index(condition))
     text = "No history of hypertension, type 2 diabetes mellitus, or COPD."
     assert negated(text, text.index("COPD"))
+
+
+def test_mixed_http_writers_stay_patient_stable_and_cache_by_served_model(tmp_path):
+    from synthetic_data.rich_records.writer import CachedWriter, MixedWriter
+
+    nemotron = "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4"
+    gemma = "nvidia/Gemma-4-31B-IT-NVFP4"
+    with _Server([{"id": nemotron}]) as n, _Server([{"id": gemma}]) as g:
+        a = HTTPWriter([n.url], nemotron, WriterSettings())
+        b = HTTPWriter([g.url], gemma, WriterSettings())
+        mix = MixedWriter(a, b, 0.5, 67)
+        assert set(mix.connect()["members"]) == {"nemotron", "gemma"}
+        cache = CachedWriter(mix, tmp_path)
+        patients = {mix.for_patient(i).family: i for i in range(40)}
+        assert len(patients) == 2
+        for i in patients.values():
+            for seed in (1, 2):
+                cache.complete(WriterRequest([], seed, route=i))
+                cache.complete(WriterRequest([], seed, route=i))
+        assert cache.hits == cache.misses == 4
+        assert [v["model"] for v in n.bodies] == [nemotron] * 2
+        assert [v["model"] for v in g.bodies] == [gemma] * 2
+        assert not g.bodies[0]["chat_template_kwargs"]["enable_thinking"]
+        with pytest.raises(WriterRefused):
+            MixedWriter(b, a, 0.5, 67).connect()
+        with pytest.raises(WriterRefused):
+            HTTPWriter([g.url], gemma, WriterSettings(request_extra={"model": "other"})).request_body([], 1)

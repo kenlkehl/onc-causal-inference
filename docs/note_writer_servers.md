@@ -24,7 +24,7 @@ served model's name, its `root`, and every response's `model`:
 | Role | Generator | Guard |
 |---|---|---|
 | Held-out notes: pilot, `validation`, `test_iid`, `test_shift` | `python -m heldout_bench.cli generate` | `heldout_bench/writer_guard.py`: accepts Inkling and Claude; refuses Nemotron, Gemma, gpt-oss, Qwen, QwQ; other families only with `--allow-other-writer` |
-| Training notes: the `rich_records_v1` corpus behind Stream C | `python -m synthetic_data.cli rich-records generate` | `synthetic_data/rich_records/writer.py`: accepts gpt-oss, Nemotron, Qwen; refuses Claude and Inkling |
+| Training notes: the `rich_records_v1` corpus behind Stream C | `python -m synthetic_data.cli rich-records generate` | `synthetic_data/rich_records/writer.py`: accepts gpt-oss, Nemotron, Gemma and Qwen. See the [mixed-writer recipe](design_notes/stream_c_documentation.md) |
 
 ## Servers (checked 2026-12-12)
 

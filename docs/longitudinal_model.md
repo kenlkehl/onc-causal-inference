@@ -531,6 +531,10 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
        chunk text once (by its key), and each distinct context `[MASK]` anchor once with a
        `log1p(count)` weight, so boilerplate and copied sections repeated across notes do not
        fill the centroid pool. The MaxSim and NumKM projections read every unit.
+     - *Practice and patient capture:* the current Round 1 preset applies
+       [partial observation](design_notes/stream_c_documentation.md) after the
+       mechanism draw in 65% of eligible training episodes. It affects notes-only
+       and longitudinal records. Reference monitoring keeps this extra step off.
      - *Observation mode:* `notes_only` (`--rich-notes-only-prob`, 0.40), `longitudinal`
        (`--rich-longitudinal-prob`, 0.40: the structured summary and presence columns as
        well), or `documented` (the rest: 30–70% of the program's columns and 5 to 39 others,

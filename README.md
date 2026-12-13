@@ -328,8 +328,11 @@ imported tables and templates, the four structured record modalities, a
 documented-column table under the contract's column names, and latent truth
 in a separate oracle directory. It is an independent implementation of the
 contract the held-out benchmark also implements, with its own writer family
-(gpt-oss, Nemotron, or Qwen on an OpenAI-compatible server; Claude and Inkling
-are refused). `plan` profiles simulated records without a writer, `generate`
+(gpt-oss, Nemotron, Gemma or Qwen on an OpenAI-compatible server). The
+[Stream C production recipe](docs/design_notes/stream_c_documentation.md) uses
+80 cohorts from 500 to 25,000 patients, mixed writers and one to five years
+of simulated history. Training varies how much of a chart the PFN sees, and
+paired validation tests additional documentation shifts. `plan` profiles simulated records without a writer, `generate`
 renders a resumable corpus (`--fake-writer` for dry runs) and writes its
 manifest only when QC dropped at most 10% of each cohort's patients, and
 `report` summarizes the manifest. See

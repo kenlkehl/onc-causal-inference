@@ -1240,6 +1240,7 @@ class RichRecordsEpisodeStore:
         obs_mode_override: str | None = None,
         include_structured_rows: bool = True,
         host_note_stream: bool = False,
+        capture_prob: float = 0.0,
     ) -> dict[str, Any] | None:
         """One Stream-C episode on ``device``, or ``None`` when no library program binds.
 
@@ -1259,6 +1260,8 @@ class RichRecordsEpisodeStore:
         keeps the note stream in host memory (:meth:`note_stream` with ``host``); every other
         tensor is on ``device``.
         """
+        if not 0 <= capture_prob <= 1:
+            raise ValueError("capture_prob must be a probability")
         if not 0.0 <= notes_only_prob <= 1.0 or not 0.0 <= longitudinal_prob <= 1.0 - notes_only_prob + 1e-12:
             raise ValueError("notes_only_prob and longitudinal_prob must be probabilities summing to at most 1")
         dev = torch.device(device)
@@ -1304,7 +1307,25 @@ class RichRecordsEpisodeStore:
         if dgp is None:
             return None
 
-        # 4. Note channels over the retained notes, context-fitted
+        # 4. Capture is downstream of the DGP. A separate RNG also preserves paired draws.
+        if obs_mode_override is not None:
+            obs_mode = obs_mode_override
+        else:
+            u = float(rng.random())
+            obs_mode = ("notes_only" if u < notes_only_prob
+                        else "longitudinal" if u < notes_only_prob + longitudinal_prob else "documented")
+        if obs_mode not in OBS_MODES:
+            raise ValueError(f"obs_mode must be one of {OBS_MODES}")
+        capture = None
+        if capture_prob and obs_mode != "documented":
+            from .record_capture import draw_capture
+
+            capture_rng = np.random.default_rng([int(seed), 51729])
+            if capture_rng.random() < capture_prob:
+                capture = draw_capture(self, sel, kept, capture_rng)
+                kept = capture.notes
+
+        # Note channels over the retained notes, context-fitted
         ctx_rel = np.arange(eff_ctx, dtype=np.int64)
         q_rel = np.arange(eff_ctx, n_tot, dtype=np.int64)
         arrays = self.channel_arrays(sel, kept)
@@ -1337,22 +1358,21 @@ class RichRecordsEpisodeStore:
         text_c.append(torch.from_numpy(meta_rows[:eff_ctx]).to(dev))
         text_q.append(torch.from_numpy(meta_rows[eff_ctx:]).to(dev))
 
-        # 5. Observation mode
-        if obs_mode_override is not None:
-            obs_mode = obs_mode_override
-        else:
-            u = float(rng.random())
-            obs_mode = ("notes_only" if u < notes_only_prob
-                        else "longitudinal" if u < notes_only_prob + longitudinal_prob else "documented")
-        if obs_mode not in OBS_MODES:
-            raise ValueError(f"obs_mode must be one of {OBS_MODES}")
+        # 5. Expose only the selected structured records or documented extracts.
         revealed: list[str] = []
         rows_ctx = rows_q = None
         if obs_mode == "longitudinal":
-            xs, xp = self.structured_rows(sel, kept)
+            if include_structured_rows or capture is not None:
+                rows = self.structured_event_rows(sel, kept)
+            if capture is None:
+                xs, xp = self.structured_rows(sel, kept)
+            else:
+                # Never reuse summaries of the unfiltered chart for a partial feed.
+                capture.structured(rows, capture_rng)
+                xs = np.asarray([patient_summary_vector(row) for row in rows], dtype=np.float32)
+                xp = np.asarray([patient_presence_vector(row) for row in rows], dtype=np.float32)
             lead = np.concatenate([xs, xp], axis=1) if include_presence else xs
             if include_structured_rows:
-                rows = self.structured_event_rows(sel, kept)
                 rows_ctx, rows_q = rows[:eff_ctx], rows[eff_ctx:]
         elif obs_mode == "documented":
             names = [self.documented_columns[j] for j in col_idx]
@@ -1382,6 +1402,8 @@ class RichRecordsEpisodeStore:
                                   note_types=bool(note_type_vocab), arrays=arrays, host=host_note_stream)
             ns_ctx = ns.slice_patients(0, eff_ctx)
             ns_q = ns.slice_patients(eff_ctx, n_tot)
+        lengths = arrays["ix"]["kept_len"]
+        units_kept, no_notes = lengths.sum(), (lengths == 0).sum()
         del arrays
         true_y0, true_y1 = dgp["p0"].astype(np.float32), dgp["p1"].astype(np.float32)
         return {
@@ -1402,6 +1424,10 @@ class RichRecordsEpisodeStore:
             "meta": {
                 "split": self.split,
                 "cohort_scope": scope,
+                "single_cohort": bool(len(np.unique(self.cohort_index[sel])) == 1),
+                "capture": capture.profile if capture is not None else "reference",
+                "notes_retained": float(units_kept / max(1, self.note_lengths[sel].sum())),
+                "no_notes": float(no_notes / n_tot),
                 "obs_mode": obs_mode,
                 "thin_mode": thin_mode,
                 "dgp_mode": dgp["program_kind"],

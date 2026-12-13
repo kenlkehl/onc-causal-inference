@@ -487,3 +487,32 @@ def test_latest_note_tables_are_compact_and_scored_in_blocks(encoder, monkeypatc
     monkeypatch.setattr(mm, "_project_sentence_maxsim", check)
     mm.assemble_explicit_features_from_precomputed(pre, 0, 20, 20, 25, cfg)
     assert calls == [mm.MAXSIM_BLOCK] * 4
+
+
+def test_documentation_shift_uses_distinct_patient_encodings(encoder, encoder_dir, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from oci.evaluation.documentation_shift import VIEWS, DocumentationShiftMethod
+    from oci.longitudinal import multimodal_pfn as mm
+    from oci.tabular_pfn.model import TabularModelConfig
+
+    bert, tok = encoder
+    cfg = _small_dims(mm.EXPLICIT_FEATURE_PRESETS["multimodal_presence_chunks64_rich_2026-12-11"])
+    model = SimpleNamespace(backbone=bert, tokenizer=tok, feature_cfg=cfg, temporal_encoder=None,
+                            tabular_head=SimpleNamespace(cfg=TabularModelConfig()), backbone_path=str(encoder_dir))
+    monkeypatch.setattr(mm, "load_multimodal_pfn_run", lambda *a, **kw: (model, {"step": 3}))
+    (tmp_path / "checkpoint.pt").write_bytes(b"test checkpoint")
+    rows = _rows(3, 10)
+    for i, row in enumerate(rows):
+        row["notes"] = [{"text": f"Oncology clinic progress note\nECOG {i % 4}\nStable disease.",
+                         "day_from_index": -3}]
+    inputs = _inputs(rows, 7, generator="notes_only")
+    counts = {}
+    for view in VIEWS:
+        method = DocumentationShiftMethod(name=view, view=view, run_dir=str(tmp_path), device="cpu",
+                                          deterministic=False, inference_batch_size=4)
+        assert method.identity()["documentation_view"] == view
+        x, q, _, _ = method.features(inputs)
+        assert len(x) == 7 and len(q) == 3
+        counts[view] = method.cohort_report(inputs.spec.cohort_id)["unit_retention"]["total_units"]
+    assert counts["delayed_export"] == 0 < counts["reference"]

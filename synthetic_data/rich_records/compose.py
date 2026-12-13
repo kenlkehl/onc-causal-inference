@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from . import vocab
-from .contract import LAB_DECIMALS, LAB_RANGES, LAB_UNITS, NOTE_TYPES, WINDOW_START
+from .contract import LAB_DECIMALS, LAB_RANGES, LAB_UNITS, NOTE_TYPES
 from .simulate import SYMPTOMS, PatientSim, Visit, seed_entropy
 
 NARRATIVE, COPIED, IMPORTED = "narrative", "copied", "imported"
@@ -270,7 +270,7 @@ class Composer:
     # ------------------------------------------------------------------ helpers
 
     def levels(self, day: int) -> dict:
-        idx = day - WINDOW_START
+        idx = day - self.sim.window_start
         return {s: float(self.sim.symptoms[i, idx]) for i, s in enumerate(SYMPTOMS)}
 
     def symptom_phrase(self, s: str) -> str:
@@ -553,7 +553,7 @@ class Composer:
     def ecog(self, day: int) -> int:
         sim = self.sim
         lv = self.levels(day)
-        idx = day - WINDOW_START
+        idx = day - self.sim.window_start
         act = float(np.clip(_activity_at(sim, idx), 0, 4))
         z = (0.35 + 0.55 * sim.latent.frailty + 0.45 * (act - 1) + 0.25 * max(lv["fatigue"] - 1, 0)
              + 0.15 * (self.static.age - 65) / 10 + self.rng.normal(0, 0.3))
@@ -1256,9 +1256,9 @@ def lab_fact(component: str, value: float, note: str = "") -> Fact:
 
 
 def _activity_at(sim: PatientSim, idx: int) -> float:
-    from .simulate import DAYS, _activity
+    from .simulate import _activity
 
-    return float(_activity(DAYS[idx:idx + 1], sim.latent, sim.diagnosis_day)[0])
+    return float(_activity(np.array([sim.window_start + idx]), sim.latent, sim.diagnosis_day)[0])
 
 
 _ONES = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",

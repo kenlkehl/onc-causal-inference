@@ -344,6 +344,8 @@ class _FlakyWriter(FakeWriter):
 
 
 def test_repairs_restarts_and_drops(tmp_path):
+    from scripts.report_stream_c_pilot import report
+
     out = tmp_path / "flaky"
     cfg = GenerateConfig(output=out, question_ids=["lung_q02"], patients_per_cohort=4, shard_size=4, workers=1,
                          max_repairs=1, max_restarts=1)
@@ -357,6 +359,12 @@ def test_repairs_restarts_and_drops(tmp_path):
                                                      "met": False}
     assert not m["drop_rule"]["met"] and m["drop_rule"]["kept_fraction_by_planned_notes"]
     assert m["counts"]["patients_kept"] == 3
+    pilot = report(out)
+    assert pilot["corpus_qc"] == "failed"
+    summary = pilot["writers"]["fake"]
+    assert summary["failed_checks_at_drop"] == {"structure": 1}
+    assert summary["kept"] == 3 and summary["notes_retried"] == summary["notes_requested"]
+    assert summary["notes_requested"] + summary["extra_requests"] == m["counts"]["writer_requests"]
     assert m["measurement"]["qc_pass_rate_first_response"]["structure"] < 0.01
     assert m["measurement"]["qc_pass_rate_final"]["structure"] > 0.95
     qc = [json.loads(line) for line in (out / "cohorts" / "lung_q02" / "qc" / "part-00000.jsonl").read_text()
@@ -385,3 +393,25 @@ def test_the_cli_reads_note_type_scales():
                          (["social_work=inf"], "finite"), (["social_work=nan"], "finite")):
         with pytest.raises(ValueError, match=message):
             _type_scales(bad)
+
+
+def test_varied_source_cache_records_provenance_and_rejects_setting_change(tmp_path):
+    from scripts.report_stream_c_pilot import report
+
+    out = tmp_path / "varied"
+    cfg = _config(out, vary_documentation=True, patients_per_cohort=4, shard_size=2, seed=20261227)
+    writer = CachedWriter(FakeWriter(), out / "cache")
+    m = generate(cfg, writer, log=lambda _m: None)
+    assert m["settings"]["vary_documentation"] is True
+    assert m["measurement"]["source_counts"]["writer"]["fake"] == {"planned": 8, "kept": 8}
+    pilot = report(out)
+    assert pilot["corpus_qc"] == "passed"
+    assert pilot["writers"]["fake"]["extra_requests"] == 0
+    assert len(m["measurement"]["source_counts"]["style"]) == 2
+    for done in (out / "cohorts").glob("*/done/*.json"):
+        s = json.loads(done.read_text())["summary"]
+        assert set(s["source"]) == set(s["planned_notes"])
+        assert all(v[1] in (365, 730, 1825) for v in s["source"].values())
+    cfg.vary_documentation = False
+    with pytest.raises(SystemExit, match="vary_documentation"):
+        generate(cfg, writer, log=lambda _m: None)

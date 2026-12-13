@@ -1132,3 +1132,44 @@ def test_anchor_pool_gathers_only_selected_rows_even_with_tied_counts():
     pool, w = _keyed_anchor_pool(Table(), np.array([0, 100]), [0], keys, 8, "cpu")
     assert torch.equal(pool, torch.from_numpy(data).float()[reference])
     assert torch.equal(w, weights[reference])
+
+
+def test_capture_is_downstream_and_rebuilds_every_channel(cache, tmp_path):
+    from oci.longitudinal.record_capture import PROFILES
+
+    entry = {"name": "rec", "weight": 1.0, "program": _record_program()}
+    lib = load_library(_library(tmp_path / "lib.json", {"record_program_prob": 1.0, "record_programs": [entry]}),
+                       use_cache=False)
+    store = rc.RichRecordsEpisodeStore(cache, "train")
+    kw = _stream_c_kwargs(lib, obs_mode_override="longitudinal")
+    seen = set()
+    for seed in range(80):
+        partial_ep = store.sample_episode(seed, 5, 1, "cpu", capture_prob=1, **kw)
+        seen.add(partial_ep["meta"]["capture"])
+        full = store.sample_episode(seed, 5, 1, "cpu", **kw)
+        assert full["meta"]["capture"] == "reference"
+        assert full["meta"]["bound_program_sha256"] == partial_ep["meta"]["bound_program_sha256"]
+        for k in ("sel", "t_ctx", "y_ctx", "true_y0_q", "true_y1_q", "true_prop_q"):
+            np.testing.assert_array_equal(partial_ep[k], full[k])
+        assert partial_ep["meta"]["notes_retained"] < 1
+        rows = partial_ep["rows_ctx"] + partial_ep["rows_q"]
+        x = torch.cat([partial_ep["X_ctx"], partial_ep["X_q"]]).numpy()
+        original = full["rows_ctx"] + full["rows_q"]
+        for i, row in enumerate(rows):
+            np.testing.assert_allclose(x[i, :220], patient_summary_vector(row), rtol=1e-6)
+            np.testing.assert_allclose(x[i, 220:284], patient_presence_vector(row), rtol=1e-6)
+            assert row["notes"] == [original[i]["notes"][j] for j in partial_ep["kept"][i]]
+            for key in rc.STRUCTURED_KEYS:
+                for j, event in enumerate(row[key]):
+                    gap = None if not j else (event["day_from_index"] - row[key][j - 1]["day_from_index"]) / 365.25
+                    assert event["delta_years"] == gap
+        # For a fixed note subset every text feature should agree with the unaugmented featurizer.
+        other = store.sample_episode(seed, 5, 1, "cpu", kept_override=partial_ep["kept"], **kw)
+        for field in ("X_ctx", "X_q"):
+            torch.testing.assert_close(partial_ep[field][:, 284:], other[field][:, 284:], equal_nan=True)
+        if seen == set(PROFILES):
+            break
+    assert seen == set(PROFILES)
+    documented = store.sample_episode(3, 5, 1, "cpu", capture_prob=1,
+                                      **_stream_c_kwargs(lib, obs_mode_override="documented"))
+    assert documented["meta"]["capture"] == "reference"
