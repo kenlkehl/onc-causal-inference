@@ -58,8 +58,8 @@ def _client(args, paths):
         client = FakeChatClient(echo_note, model="fake-echo", cache_dir=paths.request_cache)
         return client, {"model": "fake-echo", "served": ["fake-echo"], "family": "fake"}
     if args.writer == "databricks":
-        if args.request_extra:
-            raise ExportError("--request-extra applies to --writer openai only")
+        if args.request_extra or args.skip_reasoning:
+            raise ExportError("--request-extra and --skip-reasoning apply to --writer openai only")
         if not args.model:
             raise ExportError("--model (the full gateway endpoint name) is required with --writer databricks")
         try:
@@ -79,7 +79,7 @@ def _client(args, paths):
             raise ExportError("--request-extra must be a JSON object")
         try:
             client = OpenAIChatClient(args.base_url, args.model, api_key=api_key, cache_dir=paths.request_cache,
-                                      extra_body=extra)
+                                      extra_body=extra, skip_reasoning=args.skip_reasoning)
         except ValueError as exc:
             raise ExportError(str(exc)) from None
     try:
@@ -286,6 +286,10 @@ def build_parser() -> argparse.ArgumentParser:
     gen.add_argument("--request-extra", default=None,
                      help="JSON object of extra request fields for every request (openai), e.g. "
                           "'{\"chat_template_kwargs\": {\"enable_thinking\": false}}'; part of the cache key")
+    gen.add_argument("--skip-reasoning", action="store_true",
+                     help="end every request with an empty assistant message the server continues "
+                          "(continue_final_message), so a reasoning model writes its answer without a hidden "
+                          "reasoning segment (openai; part of the cache key)")
     gen.add_argument("--temperature", type=float, default=RenderSettings.temperature,
                      help=f"sampling temperature (openai; default {RenderSettings.temperature})")
     gen.add_argument("--top-p", type=float, default=RenderSettings.top_p,

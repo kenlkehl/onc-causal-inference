@@ -11,7 +11,11 @@ model families may write.
   for example vLLM or SGLang serving an open-weights model. ``extra_body``
   adds server-specific request fields (for example
   ``{"chat_template_kwargs": {"enable_thinking": false}}`` or ``top_k``); they
-  are part of the cache key and recorded in the corpus manifest. ``/models``
+  are part of the cache key and recorded in the corpus manifest.
+  ``skip_reasoning`` ends every request with an empty assistant message that
+  the server continues (``continue_final_message``), so a reasoning model whose
+  chat template opens the model's turn at its visible answer writes no hidden
+  reasoning. ``/models``
   lists each served name with its ``root`` (the weights it aliases), and both
   reach the writer guard; every response's ``model`` must be the checked name
   or its root (or another name of the same family class, never a denied one).
@@ -45,6 +49,8 @@ import urllib.request
 from heldout_bench.writer_guard import WriterRefused, classify
 
 THINK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+#: Request fields ``OpenAIChatClient(skip_reasoning=True)`` adds (vLLM's chat-template controls).
+SKIP_REASONING_FIELDS = {"add_generation_prompt": False, "continue_final_message": True}
 
 
 @dataclass(frozen=True)
@@ -125,17 +131,33 @@ class OpenAIChatClient:
     retries: int = 6
     #: Server-specific request fields merged into every request body (and its cache key).
     extra_body: dict[str, Any] | None = None
+    #: Open the model's answer directly instead of letting it reason first: every request ends with an
+    #: empty assistant message and asks the server to continue it (``continue_final_message``), so a
+    #: chat template that starts the model's turn with its visible-answer marker leaves no room for a
+    #: reasoning segment. Part of the cache key and the corpus manifest.
+    skip_reasoning: bool = False
     _cache: RequestCache = field(init=False, repr=False)
     _roots: dict[str, str] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.base_url = self.base_url.rstrip("/")
         self._cache = RequestCache(self.cache_dir)
-        _payload(self.model, [], 0, 0.0, 1.0, 1, self.extra_body)  # reject conflicting extra fields early
+        if self.skip_reasoning and set(SKIP_REASONING_FIELDS) & set(self.extra_body or {}):
+            raise ValueError(f"--skip-reasoning sets {sorted(SKIP_REASONING_FIELDS)}; leave them out of the extra fields")
+        _payload(self.model, [], 0, 0.0, 1.0, 1, self._extra())  # reject conflicting extra fields early
+
+    def _extra(self) -> dict[str, Any]:
+        return {**(self.extra_body or {}), **(SKIP_REASONING_FIELDS if self.skip_reasoning else {})}
+
+    def _messages(self, messages: list[dict[str, str]]) -> list[dict[str, str]]:
+        return [*messages, {"role": "assistant", "content": ""}] if self.skip_reasoning else messages
 
     def describe(self) -> dict[str, Any]:
-        return {"transport": "openai_chat_completions", "extra_body": dict(self.extra_body or {}),
-                "sampling": "temperature, top_p, seed, and max_tokens sent with every request"}
+        out = {"transport": "openai_chat_completions", "extra_body": dict(self.extra_body or {}),
+               "sampling": "temperature, top_p, seed, and max_tokens sent with every request"}
+        if self.skip_reasoning:
+            out["skip_reasoning"] = True
+        return out
 
     def _request(self, method: str, path: str, body: bytes | None = None) -> dict[str, Any]:
         headers = {"Content-Type": "application/json"}
@@ -187,7 +209,8 @@ class OpenAIChatClient:
 
     def complete(self, messages: list[dict[str, str]], *, seed: int, temperature: float, top_p: float,
                  max_tokens: int) -> Completion:
-        payload = _payload(self.model, messages, seed, temperature, top_p, max_tokens, self.extra_body)
+        payload = _payload(self.model, self._messages(messages), seed, temperature, top_p, max_tokens,
+                           self._extra())
         key = request_key(payload)
         cached = self._cache.get(key)
         if cached is not None:

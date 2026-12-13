@@ -193,6 +193,8 @@ python -m synthetic_data.cli rich-records report ./rich_pilot
   `--temperature` (default 0.7), `--top-p` (default 0.95), `--max-tokens`
   (default 2048), `--request-extra` (a JSON object merged last into every
   request body), `--enable-thinking`, `--timeout`, and `--fake-writer`.
+  [Note-writer servers](note_writer_servers.md) lists the servers in use and the
+  measured production settings and costs.
 - `report PATH` summarizes `manifest.json`: counts, the rendered profile
   against the targets, the composition shares, the QC pass rates, and the kept
   fraction by planned note count. `--json` prints the measurement block.

@@ -273,6 +273,40 @@ def test_openai_client_extra_fields_are_sent_and_keyed(tmp_path):
         OpenAIChatClient("http://localhost:1/v1", "m", extra_body={"temperature": 0.1})
     client = OpenAIChatClient("http://localhost:1/v1", "m", cache_dir=tmp_path, extra_body=extra)
     assert client.describe()["extra_body"] == extra
+    assert "skip_reasoning" not in client.describe()
+
+
+def test_openai_client_skip_reasoning_continues_an_empty_answer(tmp_path):
+    sent = []
+
+    def make(skip, cache):
+        client = OpenAIChatClient("http://localhost:1/v1", "m", cache_dir=cache,
+                                  extra_body={"reasoning_effort": "none"}, skip_reasoning=skip)
+
+        def request(method, path, body=None):
+            sent.append(json.loads(body))
+            return {"model": "m", "choices": [{"message": {"content": "Note."}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 1}}
+
+        client._request = request
+        return client
+
+    messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+    sampling = {"seed": 1, "temperature": 0.7, "top_p": 0.95, "max_tokens": 50}
+    skip = make(True, tmp_path / "a")
+    assert skip.complete(messages, **sampling).text == "Note."
+    body = sent[-1]
+    assert body["messages"] == [*messages, {"role": "assistant", "content": ""}]
+    assert body["continue_final_message"] is True and body["add_generation_prompt"] is False
+    assert body["reasoning_effort"] == "none" and skip.describe()["skip_reasoning"] is True
+    assert messages[-1]["role"] == "user"  # the caller's list is not modified
+    plain = make(False, tmp_path / "a")  # same cache: a plain request must not hit the skip entry
+    assert not plain.complete(messages, **sampling).cached
+    assert sent[-1]["messages"] == messages and "continue_final_message" not in sent[-1]
+    assert skip.complete(messages, **sampling).cached
+    with pytest.raises(ValueError, match="skip-reasoning"):
+        OpenAIChatClient("http://localhost:1/v1", "m", extra_body={"continue_final_message": True},
+                         skip_reasoning=True)
 
 
 def test_cli_writer_flags(tmp_path):
@@ -290,6 +324,11 @@ def test_cli_writer_flags(tmp_path):
     args = parser.parse_args([*base, "--allow-fallback-writer", "--max-restarts", "4", "--temperature", "0.6"])
     assert args.allow_other_writer and args.max_restarts == 4 and args.temperature == 0.6
     assert parser.parse_args(base).max_restarts == RenderSettings.max_restarts
+    assert not parser.parse_args(base).skip_reasoning and parser.parse_args([*base, "--skip-reasoning"]).skip_reasoning
+    databricks = ["generate", "--arm", "pilot", "--input-root", str(tmp_path), "--writer", "databricks",
+                  "--model", "endpoint", "--skip-reasoning"]
+    with pytest.raises(ExportError, match="skip-reasoning"):
+        cli._client(parser.parse_args(databricks), paths)
 
 
 # --------------------------------------------------------------------------

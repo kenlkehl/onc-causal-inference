@@ -121,7 +121,8 @@ by bidirectional import-boundary tests). The note writer is not fixed by the
 code: any model whose family was used nowhere in the training corpora, priors,
 or tuning cohorts may write, through an OpenAI-compatible server
 (`--writer openai`, for example an open-weights model served by vLLM, with
-optional server-specific request fields in `--request-extra`) or a Claude
+optional server-specific request fields in `--request-extra`, and
+`--skip-reasoning` to open the model's visible answer directly) or a Claude
 endpoint of the Databricks Unity AI Gateway (`--writer databricks`).
 `writer_guard.py` always refuses the denied families (Nemotron, Gemma, gpt-oss,
 Qwen), allows `claude` and `inkling`, and allows any other family only when it

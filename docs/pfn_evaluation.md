@@ -269,7 +269,8 @@ request: it always refuses Nemotron, Gemma, gpt-oss, and Qwen-family models
 (by served name, by the `root` a name aliases, and by each response's `model`),
 accepts Claude and Inkling models, and accepts any other family only when it is
 declared with `--allow-other-writer`; the identity it records goes into each
-corpus manifest. Four generators produce each arm in the Suite 2 row schema:
+corpus manifest. [Note-writer servers](note_writer_servers.md) lists the servers
+in use, each model's chat-template behavior, and measured costs. Four generators produce each arm in the Suite 2 row schema:
 `longitudinal` (rendered), plus `notes_only`, `longitudinal_no_pros`, and
 `pros_only` (derived deterministically from `longitudinal` at no extra LLM
 cost).
@@ -308,7 +309,9 @@ is needed).
 as the served model ID, `--api-key-env`, `--temperature` default 0.8, `--top-p`
 default 0.95, and `--request-extra` for a JSON object of extra request fields
 such as `'{"chat_template_kwargs": {"enable_thinking": false}}'`, which may not
-replace a field the generator sets) or `--writer databricks` (`--model` as the
+replace a field the generator sets, and `--skip-reasoning`, which ends every
+request with an empty assistant message the server continues so that a
+reasoning model writes its answer with no hidden reasoning segment) or `--writer databricks` (`--model` as the
 full gateway endpoint name, `--databricks-profile`, `--databricks-host`,
 `--effort` default `low`; Claude 5.5 models take no temperature, top-p, or
 seed, so a rerun is byte-identical only from the request cache);
