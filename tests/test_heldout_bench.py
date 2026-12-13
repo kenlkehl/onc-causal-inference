@@ -771,7 +771,7 @@ def test_skip_reasoning_checks_server_and_only_caches_visible_answers(tmp_path):
         return replies.pop(0)
 
     client._request = request
-    assert check_writer(client)["skip_reasoning"] and calls[0]["max_tokens"] == 1
+    assert check_writer(client)["skip_reasoning"] and calls[0]["max_tokens"] == 16
     assert all(calls[0][k] == v for k, v in SKIP_REASONING_FIELDS.items())
     assert calls[0]["messages"][-1] == {"role": "assistant", "content": ""}
     kw = {"temperature": 0.1, "seed": 1, "max_tokens": 50, "top_p": 0.95}
@@ -798,3 +798,44 @@ def test_skip_reasoning_checks_server_and_only_caches_visible_answers(tmp_path):
     replies.append(separate)
     with pytest.raises(WriterRefused):
         check_writer(client)
+
+
+def test_writer_probe_and_prompt_opened_channels():
+    from heldout_bench.transport import OpenAIChatClient, clean_text
+    model = "thinkingmachines/Inkling-2-Mini"
+    client = OpenAIChatClient("", model, skip_reasoning=True)
+    channel = "trace<|END|><|START|>assistant<|CHANNEL|>final<|MESSAGE|>OK<|END|>"
+    assert clean_text(channel) == "OK"
+    for text in ("  \nOK", " ", "<think>trace</think>OK", channel):
+        def request(method, path, body):
+            assert json.loads(body)["max_tokens"] == 16
+            return _openai_reply(model, text)
+        client._request = request
+        if text.strip() == "OK":
+            client.probe_skip_reasoning()
+        else:
+            with pytest.raises(WriterRefused):
+                client.probe_skip_reasoning()
+
+
+def test_empty_gateway_answer_is_not_cached(tmp_path):
+    from heldout_bench.transport import GatewayError
+    client, calls = _gateway(tmp_path, [_reply(), _reply("  "), _reply("OK")])
+    check_writer(client)
+    messages = [{"role": "user", "content": "write"}]
+    kw = dict(seed=3, temperature=0.8, top_p=0.95, max_tokens=200)
+    with pytest.raises(GatewayError, match="no visible"):
+        client.complete(messages, **kw)
+    assert client.complete(messages, **kw).text == "OK"
+    assert len(calls) == 3
+
+
+def test_render_settings_validate_python_scales():
+    for value in (0.0, -1.0, float("inf"), float("nan")):
+        with pytest.raises(ValueError):
+            RenderSettings(narrative_length_scale=value)
+        with pytest.raises(ValueError):
+            RenderSettings(narrative_length_scale_type=(("consult", value),))
+    for keys in (("unknown",), ("consult", "consult")):
+        with pytest.raises(ValueError):
+            RenderSettings(narrative_length_scale_type=tuple((key, 1.0) for key in keys))

@@ -1175,7 +1175,7 @@ MULTIMODAL_DEFAULTS: dict[str, Any] = {
     "query_size": 64, "stream_b_library_prob": 0.0,
     "paraphrase_bank": None, "rich_cache_dir": None, "rich_prob": 0.0, "rich_train_split": "train",
     "rich_min_context": 120, "rich_max_context": 4000, "rich_query_size": 128, "rich_within_cohort_prob": 0.65,
-    "rich_note_presence_prob": 0.35,
+    "rich_note_presence_prob": 0.35, "rich_capture_prob": 0.0,
 }
 
 
@@ -1620,7 +1620,8 @@ def stream_c_episode(store: Any, seed: int, n_ctx: int, n_q: int, s: ProfileSett
                      record_programs: Sequence[Mapping[str, Any]], record_program_prob: float,
                      within_cohort_prob: float, named_label: Callable[[Mapping[str, Any]], str | None] | None = None,
                      effective_rng: np.random.Generator | None = None,
-                     note_presence_prob: float = 0.0) -> dict[str, Any]:
+                     note_presence_prob: float = 0.0, capture_prob: float = 0.0,
+                     notes_only_prob: float = 0.4, longitudinal_prob: float = 0.4) -> dict[str, Any]:
     """One Stream-C training episode's patients and mechanism
     (:meth:`~oci.longitudinal.rich_cache.RichRecordsEpisodeStore.episode_mechanism`, the
     sampler wrapped in a recorder), and what happened; with ``effective_rng``, a bound
@@ -1631,12 +1632,13 @@ def stream_c_episode(store: Any, seed: int, n_ctx: int, n_q: int, s: ProfileSett
     mech = store.episode_mechanism(int(seed), int(n_ctx), int(n_q), tabular_sampler=recorder,
                                    record_programs=record_programs, record_program_prob=float(record_program_prob),
                                    within_cohort_prob=float(within_cohort_prob),
-                                   note_presence_prob=float(note_presence_prob), trace=trace)
+                                   note_presence_prob=float(note_presence_prob), capture_prob=capture_prob,
+                                   notes_only_prob=notes_only_prob, longitudinal_prob=longitudinal_prob, trace=trace)
     sel, dgp = mech["sel"], mech["dgp"]
     rec: dict[str, Any] = {
         "n_requested": int(n_ctx) + int(n_q), "n_patients": len(sel), "scope": str(mech["scope"]).split(":", 1)[0],
         # Thinned episodes read fewer columns, so the store says whether the patients share one cohort.
-        "one_cohort": bool(mech["one_cohort"]), "thin_mode": str(mech.get("thin_mode") or "none"),
+        "captured": mech["captured"], "one_cohort": bool(mech["one_cohort"]), "thin_mode": str(mech.get("thin_mode") or "none"),
         "columns": len(mech["col_idx"]), "bindable_columns": int(trace.get("bindable_columns", 0)),
         # The record path as drawn: an episode no record program can read falls back to a tabular one.
         "use_record": bool(trace.get("use_record") or trace.get("record_fallback")),
@@ -1688,7 +1690,7 @@ def _note_presence_prob(mm: Mapping[str, Any]) -> float:
     return float(mm.get("rich_note_presence_prob", MULTIMODAL_DEFAULTS["rich_note_presence_prob"]))
 
 
-def stream_c_task(task: tuple[str, str, str, str | None, int, int, int, float, float, dict[str, Any], bool, int]
+def stream_c_task(task: tuple[str, str, str, str | None, int, int, int, float, dict[str, float], dict[str, Any], bool, int]
                   ) -> dict[str, Any]:
     """Worker-safe :func:`stream_c_episode` with the library's sampler and ``stream_c`` record
     programs, as Stage-3 training passes them (``multimodal_pfn.train``)."""
@@ -1700,7 +1702,7 @@ def stream_c_task(task: tuple[str, str, str, str | None, int, int, int, float, f
         sample_library_program,
     )
 
-    path, cache_dir, split, manifest_sha, seed, n_ctx, n_q, within, presence, settings, effective, k = task
+    path, cache_dir, split, manifest_sha, seed, n_ctx, n_q, within, observation, settings, effective, k = task
     library = _worker_library(path)
     store = _stream_c_store(cache_dir, split, manifest_sha)
     s = ProfileSettings.from_dict(settings)
@@ -1709,7 +1711,7 @@ def stream_c_task(task: tuple[str, str, str, str | None, int, int, int, float, f
                             record_programs=library_record_programs(library),
                             record_program_prob=float(library.stream_c["record_program_prob"]),
                             within_cohort_prob=within, named_label=library.named_label, effective_rng=eff_rng,
-                            note_presence_prob=presence)
+                            **observation)
 
 
 def stream_c_effective_summary(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -1761,6 +1763,7 @@ def stream_c_summary(episodes: Sequence[Mapping[str, Any]], *, rich_prob: float,
     out["bound_by_scope"] = {k: share(sum(1 for e in episodes if e["scope"] == k and e["bound"]),
                                       sum(1 for e in episodes if e["scope"] == k)) for k in STREAM_C_SCOPES}
     out["one_cohort"] = share(sum(1 for e in episodes if e["one_cohort"]), n)
+    out["captured"] = share(sum(1 for e in episodes if e.get("captured")), n)
     out["thinned"] = share(sum(1 for e in episodes if e.get("thin_mode", "none") != "none"), n)
     out["patients"] = _quantiles(e["n_patients"] for e in episodes)
     out["bindable_columns"] = _quantiles(e["bindable_columns"] for e in episodes)
@@ -1795,7 +1798,8 @@ def profile_stream_c(library_path: str, library: Any, mm: Mapping[str, Any], s: 
         "rich_prob": float(mm.get("rich_prob") or 0.0),
         "context": {"min": int(mm["rich_min_context"]), "max": int(mm["rich_max_context"]),
                     "query": int(mm["rich_query_size"]), "within_cohort_prob": float(mm["rich_within_cohort_prob"]),
-                    "note_presence_prob": _note_presence_prob(mm)},
+                    "note_presence_prob": _note_presence_prob(mm),
+                    "capture_prob": float(mm.get("rich_capture_prob", 0.0))},
         "record_programs": len(library_record_programs(library)),
         "record_program_prob": float(library.stream_c["record_program_prob"]),
     }
@@ -1820,8 +1824,10 @@ def profile_stream_c(library_path: str, library: Any, mm: Mapping[str, Any], s: 
     settings = _jsonable(asdict(s))
     n_q = int(mm["rich_query_size"])
     within = float(mm["rich_within_cohort_prob"])
-    presence = _note_presence_prob(mm)
-    tasks = [(library_path, str(cache_dir), split, sha, seed, n_ctx, n_q, within, presence, settings,
+    observation = dict(note_presence_prob=_note_presence_prob(mm), capture_prob=float(mm.get("rich_capture_prob", 0.0)),
+                       notes_only_prob=float(mm.get("rich_notes_only_prob", 0.4)),
+                       longitudinal_prob=float(mm.get("rich_longitudinal_prob", 0.4)))
+    tasks = [(library_path, str(cache_dir), split, sha, seed, n_ctx, n_q, within, observation, settings,
               k < int(s.stream_c_effective_episodes), k) for k, (seed, n_ctx) in enumerate(stream_c_sizes(mm, s))]
     episodes = _map(stream_c_task, tasks, jobs)
     out.update(stream_c_summary(episodes, rich_prob=out["rich_prob"], record_program_prob=out["record_program_prob"]))
@@ -2999,6 +3005,7 @@ def _stream_c_markdown(sc: Mapping[str, Any] | None) -> list[str]:
               f"{_pct(sc['structure_collision'])}%)"),
              (f"- Training share {_pct(sc.get('training_share'))}% (rich_prob {_pct(sc.get('rich_prob'))}% times the "
               f"bound share)")]
+    lines.append(f"- Notes thinned {_fmt(sc.get('thinned'))}, partial chart capture {_fmt(sc.get('captured'))}")
     rb = sc.get("realized_bound") or {}
     if rb.get("n"):
         lines.append(f"- Realized (bound): near-constant D {_fmt(rb['near_const_d'])}, zero D {_fmt(rb['zero_d'])}, "
@@ -3145,6 +3152,7 @@ def _stream_c_console(sc: Mapping[str, Any] | None) -> list[str]:
         (f"{head} episodes={sc['episodes']} bound={_share_txt(sc['bound'])} "
          f"attempts_bound_mean={_num((sc.get('attempts_bound') or {}).get('mean'))} "
          f"record_path={_share_txt(sc['record_path'])} record_program_prob={_num(sc['record_program_prob'])} "
+         f"thinned={_share_txt(sc.get('thinned'))} captured={_share_txt(sc.get('captured'))} "
          f"kind_record={_share_txt(sc['kind']['record'])} source_named={_share_txt(sc['source']['named'])} "
          + " ".join(f"scope_{k}={_share_txt(v)}" for k, v in sc["scope"].items())
          + f" reads_p50={_num((sc.get('reads') or {}).get('p50'))} distinct_programs={sc['distinct_programs']} "

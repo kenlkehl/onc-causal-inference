@@ -409,6 +409,7 @@ def test_train_resume_and_evaluate_multimodal_pfn_end_to_end(tmp_path):
 
     # Resume to step 3 cleanly
     res2 = train_multimodal_pfn(
+        rich_capture_prob=0.15,  # inactive with no rich cache
         run_dir=run_dir,
         tabular_init_dir=tab_dir,
         backbone_path=bert_dir,

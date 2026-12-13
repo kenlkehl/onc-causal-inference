@@ -14,7 +14,7 @@ import numpy as np
 from .events import DAYS_PER_YEAR
 from .note_types import NOTE_TYPES
 
-CAPTURE_VERSION = "practice_v1"
+CAPTURE_VERSION = "practice_v2"
 PROFILES = ("referral", "ambulatory", "fragmented", "limited_feeds")
 _FEEDS = ("labs", "vitals", "encounters", "pros")
 
@@ -25,17 +25,33 @@ class Capture:
     days: np.ndarray
     notes: list[list[int]]
     feeds: dict[str, np.ndarray]
+    acute_days: list[set[int]] | None = None
 
     def structured(self, rows: list[dict], rng: np.random.Generator) -> None:
         """Filter newly decoded event rows in place and remove timing traces of lost events."""
         for i, row in enumerate(rows):
+            excluded = set()
+            if self.profile == "ambulatory":
+                # Billing dates can omit the middle of a hospital stay.
+                excluded.update(e["day_from_index"] for e in row["encounters"]
+                                if e.get("setting") in ("emergency", "inpatient"))
+                if self.acute_days is not None:
+                    excluded.update(self.acute_days[i])
             for feed in _FEEDS:
                 events = row[feed]
-                keep = rng.random(len(events)) < self.feeds[feed][i]
+                if feed == "labs":
+                    # A blood draw can contain several panels.
+                    days = dict.fromkeys(e["day_from_index"] for e in events)
+                    draws = dict(zip(days, rng.random(len(days)) < self.feeds[feed][i], strict=True))
+                    keep = [draws[e["day_from_index"]] for e in events]
+                else:
+                    keep = rng.random(len(events)) < self.feeds[feed][i]
                 visible = []
                 previous = None
                 for event, observed in zip(events, keep, strict=True):
                     day = event["day_from_index"]
+                    if day in excluded and feed in ("encounters", "labs", "vitals"):
+                        continue
                     if observed and -self.days[i] <= day < 0:
                         gap = None if previous is None else (day - previous) / DAYS_PER_YEAR
                         visible.append({**event, "delta_years": gap})
@@ -70,19 +86,29 @@ def draw_capture(store, sel, kept, rng: np.random.Generator, profile: str | None
     days = np.maximum(30, np.rint(ceiling * rng.uniform(0.45, 1.0, n))).astype(int)
     availability = rng.uniform(0.65, 1.0, n)
     if name == "fragmented":
-        # Selection on documented access and functional status, independent of T and Y given the chart.
-        j = store.documented_columns.index
-        barriers = np.nan_to_num(store.documented[sel, j("ses_barrier_score")])
-        ecog = np.nan_to_num(store.documented[sel, j("ecog")])
-        availability *= 0.15 + 0.85 / (1 + np.exp(0.9 * barriers - 0.5 * ecog - 1))
+        # Fixed units avoid using query statistics. Which factors increase or
+        # decrease availability varies by practice, independently of T and Y.
+        drivers = (("ses_barrier_score", 1, 1), ("ecog", 1, 1), ("frailty_count", 2, 2),
+                   ("ed_visits_90", 1, 2), ("age", 65, 15))
+        logit = np.full(n, rng.uniform(-1, 1))
+        for k in rng.choice(len(drivers), size=int(rng.integers(1, 4)), replace=False):
+            column, center, scale = drivers[k]
+            values = store.documented[sel, store.documented_columns.index(column)]
+            effect = rng.choice([-1, 1]) * rng.uniform(0.25, 1.25)
+            logit += effect * np.clip(np.nan_to_num((values - center) / scale), -3, 3)
+        availability *= 0.15 + 0.85 / (1 + np.exp(-logit))
     type_allowed = np.array([t not in omitted for t in NOTE_TYPES] + [True])  # -1: unclassified
     notes = []
+    acute_days = [] if name == "ambulatory" else None
     for i, patient in enumerate(sel):
         start, end = store.note_offsets[patient:patient + 2]
         local = np.arange(end - start) if kept is None else np.asarray(kept[i], dtype=int)
         idx = start + local
         day = store.note_days[idx]
-        ok = (day >= -days[i]) & (day < 0) & type_allowed[store.note_parts[idx, 0]]
+        allowed = type_allowed[store.note_parts[idx, 0]]
+        if acute_days is not None:
+            acute_days.append(set(day[~allowed].tolist()))
+        ok = (day >= -days[i]) & (day < 0) & allowed
         ok &= rng.random(len(local)) < retention * availability[i]
         notes.append(local[ok].tolist())
-    return Capture(name, days, notes, {k: v * availability for k, v in rates.items()})
+    return Capture(name, days, notes, {k: v * availability for k, v in rates.items()}, acute_days)

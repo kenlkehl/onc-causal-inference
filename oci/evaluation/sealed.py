@@ -118,6 +118,7 @@ EVAL_CODE_FILES = ("cate_metrics.py", "heldout_data.py", "sealed.py", "sealed_re
 #: function (``tests/test_sealed_eval.py`` checks both).
 METHOD_CODE_FILES = (
     "oci/evaluation/cate_baselines.py",
+    "oci/evaluation/documentation_shift.py",
     "oci/evaluation/pfn_inference.py",
     "oci/evaluation/sealed_ceiling.py",
     "oci/evaluation/sealed_featurizers.py",
@@ -131,9 +132,11 @@ METHOD_CODE_FILES = (
     "oci/longitudinal/model.py",
     "oci/longitudinal/multimodal_pfn.py",
     "oci/longitudinal/multimodal_pfn_presets.py",
+    "oci/longitudinal/multimodal_predict.py",
     "oci/longitudinal/note_chunks.py",
     "oci/longitudinal/note_numbers.py",
     "oci/longitudinal/note_types.py",
+    "oci/longitudinal/record_capture.py",
     "oci/longitudinal/rich_cache.py",
     "oci/longitudinal/training.py",
     "oci/models/causal_forest_head.py",
@@ -141,6 +144,7 @@ METHOD_CODE_FILES = (
     "oci/models/htr_number_summary.py",
     "oci/models/lossless_tokenization.py",
     "oci/tabular_pfn/model.py",
+    "oci/tabular_pfn/distributed.py",
     "oci/tabular_pfn/preprocessing.py",
     "oci/tabular_pfn/prior.py",
     "oci/tabular_pfn/program_prior.py",

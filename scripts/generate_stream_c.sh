@@ -26,5 +26,5 @@ exec "${PYTHON:-python}" -m synthetic_data.cli rich-records generate \
   --vary-documentation "${endpoints[@]}" \
   --model "${NEMOTRON_MODEL:-nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4}" \
   --gemma-model "$GEMMA_MODEL" --gemma-share "${GEMMA_SHARE:-0.5}" \
-  --workers "${WORKERS:-48}" --narrative-length-scale 1.5 \
+  --workers "${WORKERS:-48}" --max-tokens 3072 --narrative-length-scale 1.5 \
   --narrative-length-scale-type diagnostic_report=2.5 --narrative-length-scale-type social_work=2.25

@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, deque
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields, replace
 from functools import partial
@@ -3217,6 +3217,44 @@ def _mixed_episode_worker(job):
     raise ValueError(f"Unknown mixed episode kind: {kind!r}")
 
 
+@contextmanager
+def _rich_prefetch(jobs, prepare, *, enabled):
+    """Overlap one CPU chart decode with training, without copying decoded records via IPC.
+
+    Only the calling thread projects to the device. The iterator follows the same
+    rank-local schedule as training, including skipped studies and restarts.
+    """
+    if not enabled:
+        def synchronous(key):
+            project = prepare(key)
+            return project() if project is not None else None
+
+        yield synchronous
+        return
+
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="rich-cpu") as pool:
+        def submit():
+            key = next(jobs, None)
+            return key, pool.submit(prepare, key) if key is not None else None
+
+        key, future = submit()
+
+        def consume(expected):
+            nonlocal key, future
+            if key != expected or future is None:
+                raise RuntimeError(f"Stream C prefetch order mismatch: expected {expected}, got {key}")
+            project = future.result()
+            key, future = submit()
+            return project() if project is not None else None
+
+        yield consume
+
+
+def _detach_rich_head(meta, detach_notes):
+    """Partial charts provide robustness supervision to the encoder only."""
+    return meta["capture"] != "reference" or (detach_notes and meta["obs_mode"] == "notes_only")
+
+
 class _MixedEpisodePrefetcher:
     """Overlap CPU episode simulation (longitudinal + tabular) with GPU compute deterministically."""
 
@@ -3823,6 +3861,9 @@ def train_multimodal_pfn(
         raise ValueError("rich_capture_prob must be in [0, 1]")
     if not 0.0 <= float(rich_note_presence_prob) <= 1.0:
         raise ValueError("rich_note_presence_prob must be in [0, 1]")
+    eff_rich_capture_prob = float(rich_capture_prob) if rich_cache_dir is not None and rich_prob > 0 else 0.0
+    if eff_rich_capture_prob + rich_note_presence_prob > 1 + 1e-12:
+        raise ValueError("rich_capture_prob and rich_note_presence_prob must sum to at most 1")
     if not 0.0 <= float(v23_prob) <= 1.0 or not 0.0 <= float(multimodal_prob) <= 1.0:
         raise ValueError("v23_prob and multimodal_prob must be in [0, 1]")
     if float(v23_prob) + float(rich_prob) + float(multimodal_prob) > 1.0 + 1e-9:
@@ -3944,7 +3985,8 @@ def train_multimodal_pfn(
             "stream_b_library_prob": float(settings.get("stream_b_library_prob", 0.0)),
             "init_from_sha256": settings.get("init_info", {}).get("init_from_sha256"),
             "rich_prob": float(settings.get("rich_prob", 0.0)),
-            "rich_capture_prob": float(settings.get("rich_capture_prob", 0.0)),
+            "rich_capture_prob": (float(settings.get("rich_capture_prob", 0.0))
+                                  if settings.get("rich_prob", 0.0) > 0 else 0.0),
             "rich_cache_manifest_sha256": settings.get("rich_cache_manifest_sha256"),
             "v23_note_day_shift": bool(settings.get("v23_note_day_shift", False)),
         }
@@ -3959,7 +4001,7 @@ def train_multimodal_pfn(
             "stream_b_library_prob": float(stream_b_library_prob),
             "init_from_sha256": init_src_sha,
             "rich_prob": float(rich_prob) if rich_cache_dir is not None else 0.0,
-            "rich_capture_prob": float(rich_capture_prob),
+            "rich_capture_prob": eff_rich_capture_prob,
             "rich_cache_manifest_sha256": rich_manifest_sha,
             "v23_note_day_shift": bool(v23_note_day_shift),
         }
@@ -4071,7 +4113,7 @@ def train_multimodal_pfn(
                 "rich_longitudinal_prob": float(rich_longitudinal_prob),
                 "rich_within_cohort_prob": float(rich_within_cohort_prob),
                 "rich_note_presence_prob": float(rich_note_presence_prob),
-                "rich_capture_prob": float(rich_capture_prob),
+                "rich_capture_prob": eff_rich_capture_prob,
             })
         if v23_note_day_shift:
             settings["v23_note_day_shift"] = True
@@ -4650,6 +4692,20 @@ def train_multimodal_pfn(
     def _local_studies(step):
         return _assigned_studies(_step_kinds(step), context_ranges, seed, step, group)
 
+    def _rich_jobs():
+        for step in range(start_step + 1, steps + 1):
+            for micro_idx, kind, n_ctx_ep, _ in _local_studies(step):
+                if kind == "rich":
+                    yield step, micro_idx, n_ctx_ep
+
+    def _prepare_rich(key):
+        step, micro_idx, n_ctx_ep = key
+        # Even seeds strictly reserved for training (benchmarks/pfn_tiers.json rich_records).
+        rich_seed = 2 * (seed * 100_000 + step * 100 + micro_idx + 1)
+        return rich_train_store.prepare_episode(
+            rich_seed, n_ctx_ep, rich_query_size, dev, capture_prob=eff_rich_capture_prob, **rich_episode_kwargs
+        )
+
     def _train_jobs():
         # Only CPU-simulated multimodal & pure-tabular episodes enter the worker prefetcher;
         # memory-mapped GPU v23 episodes execute directly in the main process (zero worker RAM).
@@ -4717,7 +4773,9 @@ def train_multimodal_pfn(
     model.train()
     with _MixedEpisodePrefetcher(
         _train_jobs(), num_workers=prefetch_workers, max_inflight=max_inflight
-    ) as prefetcher:
+    ) as prefetcher, _rich_prefetch(
+        _rich_jobs(), _prepare_rich, enabled=num_workers > 0 and n_rich_p1 + n_rich_p2 > 0
+    ) as rich_next:
         for step in range(start_step + 1, steps + 1):
             cur_head_frozen = bool(head_frozen or (step <= effective_freeze_steps))
             if not head_frozen:
@@ -4824,19 +4882,13 @@ def train_multimodal_pfn(
                     continue
                 if kind_sched == "rich":
                     assert rich_train_store is not None
-                    # Even seeds strictly reserved for training (benchmarks/pfn_tiers.json rich_records)
-                    rich_seed = 2 * (seed * 100_000 + step * 100 + micro_idx + 1)
-                    ep = rich_train_store.sample_episode(
-                        rich_seed, n_ctx_ep, rich_query_size, dev, capture_prob=rich_capture_prob, **rich_episode_kwargs
-                    )
+                    ep = rich_next((step, micro_idx, n_ctx_ep))
                     if ep is None:
                         rich_skipped += 1
                         continue
                     oracle = torch.stack([ep["true_y0_q"], ep["true_y1_q"]], dim=1)
                     ep_meta = ep["meta"]
-                    detach_head_now = bool(
-                        detach_head_on_notes_only and ep_meta["obs_mode"] == "notes_only" and not cur_head_frozen
-                    )
+                    detach_head_now = not cur_head_frozen and _detach_rich_head(ep_meta, detach_head_on_notes_only)
                     aux_out = _SequentialAux() if cur_aux_z_weight > 0.0 else None
                     with _temporary_freeze_tabular_head(model, detach_head_now):
                         rich_rows = ep.get("rows_ctx") is not None
@@ -5239,7 +5291,8 @@ def _build_parser(train_defaults: dict | None = None) -> argparse.ArgumentParser
     tr.add_argument("--rich-longitudinal-prob", type=float, default=0.40)
     tr.add_argument("--rich-within-cohort-prob", type=float, default=0.65)
     tr.add_argument("--rich-capture-prob", type=float, default=0.0,
-                    help="Training probability of partial chart capture in Stream C notes and longitudinal studies")
+                    help="Probability of partial chart capture with the tabular head frozen. Mutually exclusive "
+                         "with --rich-note-presence-prob. Applies to notes-only and longitudinal training.")
     tr.add_argument("--rich-note-presence-prob", type=float, default=0.35)
     tr.add_argument("--use-informative-presence-stream", action="store_true")
     tr.add_argument(

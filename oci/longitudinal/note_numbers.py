@@ -39,7 +39,7 @@ from oci.models.htr_number_summary import (
 )
 
 from .events import _SENTENCE_SPLIT_RE
-from .model import _BIDIRECTIONAL_MODELS, SentenceBatch
+from .model import MAXSIM_BLOCK, _BIDIRECTIONAL_MODELS, SentenceBatch
 from .note_chunks import (
     CLAUSE_STRIP_CHARS,
     NoteChunker,
@@ -1471,7 +1471,8 @@ def fit_and_project_num_km(
     centroids = _fit_spherical_kmeans(pool_embs, num_km_k, weights=pool_w, n_iter=n_iter)
     k_eff = len(centroids)
 
-    if gather_chunks or table.device != dev:
+    if (gather_chunks or table.device != dev or q_nb.unique_embs.device != dev
+            or max(len(ctx_nb.flat_emb_idx), len(q_nb.flat_emb_idx)) > MAXSIM_BLOCK):
         X_ctx = _project_mentions_to_matrix(
             ctx_nb.unique_embs, ctx_nb.values, ctx_nb.patient_ids, ctx_nb.note_pos, n_ctx, centroids,
             tau=tau, emb_index=ctx_nb.flat_emb_idx,

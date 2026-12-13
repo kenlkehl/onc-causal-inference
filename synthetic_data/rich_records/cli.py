@@ -74,7 +74,7 @@ def build_parser() -> argparse.ArgumentParser:
     writer.add_argument("--api-key-env", default="OPENAI_API_KEY", help="Environment variable with the API key")
     writer.add_argument("--temperature", type=float, default=0.7)
     writer.add_argument("--top-p", type=float, default=0.95)
-    writer.add_argument("--max-tokens", type=int, default=2048)
+    writer.add_argument("--max-tokens", type=int, default=3072)
     writer.add_argument("--request-extra", default=None,
                         help="JSON object merged last into every request body")
     writer.add_argument("--enable-thinking", action="store_true",
@@ -127,8 +127,9 @@ def _report(path: Path, as_json: bool) -> int:
         print(json.dumps(m["measurement"], indent=2))
         return 0
     c = m["counts"]
-    print(f"{m['schema_version']} ({m['contract_version']}), seed {m['seed']}, writer "
-          f"{m['writer'].get('family')}/{m['writer'].get('model')}")
+    members = m["writer"].get("members", {"single": m["writer"]})
+    writers = ", ".join(f"{w['family']}/{w['model']}" for w in members.values())
+    print(f"{m['schema_version']} ({m['contract_version']}), seed {m['seed']}, writer {writers}")
     print(f"cohorts {c['cohorts']}; patients kept {c['patients_kept']}/{c['patients_planned']} "
           f"({c['kept_fraction']}); notes kept {c['notes_kept']}; writer requests {c['writer_requests']}")
     meas = m["measurement"]

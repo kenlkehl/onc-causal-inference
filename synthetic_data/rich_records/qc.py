@@ -22,7 +22,7 @@ CODE_CHECKS = ("copied_verbatim", "imported_exact", "code_study_terms")
 MARKER = re.compile(r"^[ \t]*<<<\s*([a-z_]+)\s*>>>?[ \t]*", re.MULTILINE)
 # Gemma sometimes joins a full marker to the previous sentence. Restore only
 # the missing line break. Never manufacture a marker or infer an ending.
-_JOINED_MARKER = re.compile(r"(?<=[.!?])(?=<<<[a-z_]+>>>[ \t]*(?:\r?\n|\Z))")
+_JOINED_MARKER = re.compile(r"(?:(?<=[.!?])|(?<=[.!?][\"'”’]))(?=<<<[a-z_]+>>>?[ \t]*(?:\r?\n|\Z))")
 END_KEY = "end"
 _REASONING = re.compile(r"<(think|reasoning)>.*?</\1>", re.DOTALL | re.IGNORECASE)
 _FENCE = re.compile(r"^\s*```[a-zA-Z0-9_-]*\s*\n(.*?)\n\s*```\s*$", re.DOTALL)

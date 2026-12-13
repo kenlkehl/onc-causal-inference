@@ -1012,7 +1012,7 @@ def _project_sentence_maxsim(sent_batch, centroids, *, block: int = 0):
     if len(sent_batch.flat_idx) == 0 or len(sent_batch.unique_embs) == 0:
         return torch.zeros((n_pat, k), device=device, dtype=torch.float32)
     table = sent_batch.unique_embs
-    if table.device != device and not block:
+    if not block and (table.device != device or len(sent_batch.flat_idx) > MAXSIM_BLOCK):
         block = MAXSIM_BLOCK
     if block > 0:
         out = torch.full((n_pat, k), float("-inf"), device=device, dtype=torch.float32)

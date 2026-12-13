@@ -477,14 +477,18 @@ def simulate_patient(cohort: CohortSpec, index: int, seed: int, *, history_days:
     # Primary care: 2-6 visits before the consultation, one ordering the workup study (or the biopsy).
     n_pc = 2 + int(r_time.binomial(4, min(0.9, 0.22 * m_vis + 0.12 * max(latent.frailty, 0)
                                          + 0.05 * sum(static.comorbidities.values()))))
-    if history_days > 365:
-        n_pc += int(r_time.poisson(1.5 * (history_days / 365 - 1)))
     first_test = workup_day if workup_day is not None else pathology_day
     order_day = max(window_start, first_test - int(r_time.integers(2, 25)))
     pc_days = [order_day]
-    cand = np.arange(window_start, consult)
+    cand = np.arange(-365, consult)
     pc_weight = 1 + 2.5 * ((cand >= latent.onset_day) & (cand < diagnosis))
     pc_days += _place(r_time, cand, pc_weight, n_pc - 1, set(pc_days) | anchors, 12)
+    # Preserve the recent visit schedule. Older records are sparser, with
+    # at most two routine visits and two calls per additional year.
+    for end in range(-365, window_start, -365):
+        older = np.arange(max(window_start, end - 365), end)
+        count = int(r_time.binomial(2, 0.4 * len(older) / 365))
+        pc_days += _place(r_time, older, np.ones(len(older)), count, set(pc_days) | anchors, 12)
     for d in sorted(set(pc_days)):
         visits.append(Visit(d, "primary_care", "orders_workup" if d == order_day else "visit"))
     anchors |= set(pc_days)
@@ -497,8 +501,14 @@ def simulate_patient(cohort: CohortSpec, index: int, seed: int, *, history_days:
     pre_rate = 0.26 / 30 * latent.mcar["phone"] * math.exp(0.15 * latent.frailty)
     u = np.clip((history - diagnosis) / max(span, 1), 0, 1)
     rate = np.where(history < diagnosis, pre_rate, post_rate * (0.65 + 0.7 * u)) * 0.85
-    n_calls = min(int(r_time.poisson(rate.sum())), len(history))
-    call_days = sorted(int(d) for d in r_time.choice(history, size=n_calls, p=rate / rate.sum(), replace=False))
+    call_days = []
+    for end in range(0, window_start, -365):
+        year = (history >= end - 365) & (history < end)
+        intensity = rate[year] * (0.25 if end else 1.0)
+        n_calls = min(int(r_time.poisson(intensity.sum())), len(intensity) if not end else min(2, len(intensity)))
+        call_days.extend(int(d) for d in r_time.choice(history[year], size=n_calls,
+                                                      p=intensity / intensity.sum(), replace=False))
+    call_days.sort()
     sym_max = symptoms.max(axis=0)
     phone_visits: list[Visit] = []
     for d in call_days:
@@ -553,13 +563,15 @@ def simulate_patient(cohort: CohortSpec, index: int, seed: int, *, history_days:
     triage_next = {v.day + 1: v.detail.get("severity", 1.5) for v in phone_visits if v.subtype == "symptom_triage"}
     stays: list[Stay] = []
     ed_visits: list[Visit] = []
+    ed_counts = {}
     hazard = np.exp(-6.7 + 0.45 * latent.frailty + 0.45 * np.clip(activity, 0, 3) + 0.45 * np.clip(sym_max - 2, 0, None)
                     + 0.3 * static.barriers["transport_barrier"] + 0.3 * (static.insurance_tier == 2)
                     + latent.mcar["ed"])
     draws = r_time.random(len(history))
     for i, d in enumerate(history):
         d = int(d)
-        if d > WINDOW_END - 1 or d in anchors or not _free(d, stays) or len(ed_visits) >= 9:
+        year = (-d - 1) // 365
+        if d > WINDOW_END - 1 or d in anchors or not _free(d, stays) or ed_counts.get(year, 0) >= 9:
             continue
         recent = stays and 0 < d - stays[-1].discharge <= 30
         p_ed = hazard[i] * (3.5 if recent else 1.0) + (0.15 if d in fever_days else 0.0)
@@ -585,6 +597,7 @@ def simulate_patient(cohort: CohortSpec, index: int, seed: int, *, history_days:
                 visit.stay = len(stays)
                 stays.append(Stay(d, d + los, complaint))
         ed_visits.append(visit)
+        ed_counts[year] = ed_counts.get(year, 0) + 1
     visits += ed_visits
     fever_days |= {v.day for v in ed_visits if v.subtype == "fever"}
     ed_days = {v.day for v in ed_visits}
@@ -811,7 +824,7 @@ def _lab_values(rng, orders, static: Static, latent: Latent, activity, stays, fe
         nfrac = float(np.clip(base["neut_frac"] + 0.1 * infection + 0.02 * ar["neut_frac"], 0.3, 0.92))
         lfrac = float(np.clip(base["lymph_frac"] - 0.03 * act - 0.08 * infection + 0.02 * ar["lymph_frac"],
                               0.04, 0.5))
-        cr = base["creatinine"] * math.exp(cr_drift * (day + 365) / 365 + 0.25 * acute
+        cr = base["creatinine"] * math.exp(cr_drift * (max(day, -365) + 365) / 365 + 0.25 * acute
                                            + 0.07 * ar["creatinine"])
         bili = base["bilirubin"] * math.exp(0.9 * hep * act + 0.15 * ar["bilirubin"])
         out = {

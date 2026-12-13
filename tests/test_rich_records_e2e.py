@@ -399,15 +399,18 @@ def test_varied_source_cache_records_provenance_and_rejects_setting_change(tmp_p
     from scripts.report_stream_c_pilot import report
 
     out = tmp_path / "varied"
-    cfg = _config(out, vary_documentation=True, patients_per_cohort=4, shard_size=2, seed=20261227)
+    cfg = _config(out, vary_documentation=True, patients_per_cohort=30, shard_size=10, seed=20261227)
     writer = CachedWriter(FakeWriter(), out / "cache")
     m = generate(cfg, writer, log=lambda _m: None)
     assert m["settings"]["vary_documentation"] is True
-    assert m["measurement"]["source_counts"]["writer"]["fake"] == {"planned": 8, "kept": 8}
+    assert m["measurement"]["source_counts"]["writer"]["fake"] == {"planned": 60, "kept": 60}
     pilot = report(out)
     assert pilot["corpus_qc"] == "passed"
     assert pilot["writers"]["fake"]["extra_requests"] == 0
-    assert len(m["measurement"]["source_counts"]["style"]) == 2
+    assert len(m["measurement"]["source_counts"]["style"]) == 3
+    assert [v["kept"] for v in pilot["by_source"]["style"].values()] == [20] * 3
+    assert sum(v["kept"] for v in pilot["by_source"]["history_days"].values()) == 60
+    assert pilot["by_source"]["writer_family"]["fake"]["mean_completion_tokens"] is None
     for done in (out / "cohorts").glob("*/done/*.json"):
         s = json.loads(done.read_text())["summary"]
         assert set(s["source"]) == set(s["planned_notes"])
@@ -415,3 +418,35 @@ def test_varied_source_cache_records_provenance_and_rejects_setting_change(tmp_p
     cfg.vary_documentation = False
     with pytest.raises(SystemExit, match="vary_documentation"):
         generate(cfg, writer, log=lambda _m: None)
+
+
+def test_slow_first_shard_does_not_hold_up_later_shards(tmp_path, monkeypatch):
+    import threading
+    from synthetic_data.rich_records import corpus
+    from synthetic_data.rich_records.writer import WriterText
+    from scripts.report_stream_c_pilot import report
+
+    class UsageWriter(FakeWriter):
+        def complete(self, request):
+            return WriterText(super().complete(request), 100)
+
+    rendered = threading.Event()
+    original, write = corpus.render_patient, corpus._write_shard
+
+    def slow(cohort, index, *args):
+        if index == 0:
+            assert rendered.wait(20), "first shard blocked other completed writes"
+        return original(cohort, index, *args)
+
+    def flush(cohort, k, *args):
+        write(cohort, k, *args)
+        if k == 1:
+            rendered.set()
+
+    monkeypatch.setattr(corpus, "render_patient", slow)
+    monkeypatch.setattr(corpus, "_write_shard", flush)
+    cfg = _config(tmp_path, question_ids=["lung_q01"], patients_per_cohort=3, shard_size=1)
+    m = generate(cfg, CachedWriter(UsageWriter(), tmp_path / "cache"), log=lambda _: None)
+    summary = report(tmp_path)["by_source"]["joint"]["fake/365/standard"]
+    assert summary["mean_completion_tokens"] == pytest.approx(100 * m["counts"]["writer_requests"] / 3)
+    assert summary["mean_repairs"] == 0

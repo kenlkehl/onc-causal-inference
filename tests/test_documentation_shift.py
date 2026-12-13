@@ -55,8 +55,26 @@ def test_paired_view_rebuilds_clocks_and_text_without_changing_study():
     packet = documentation_view(base, "referral_packet").patients.iloc[0]
     assert len(packet.labs) == 1 and packet.labs[0]["delta_years"] is None
     redacted = documentation_view(base, "incomplete_documentation").patients.iloc[0]
-    assert "ECOG 3" not in redacted.clinical_text and "copied forward" in redacted.clinical_text
+    assert "ECOG 3" not in redacted.clinical_text and "copied forward" not in redacted.clinical_text
+    assert "ECOG 2" in redacted.notes[-1]["text"]
     assert redacted.labs[-1]["delta_years"] == pytest.approx(130 / 365.25)
     assert "ECOG 3" in base.patients.iloc[0].notes[-1]["text"]
     with pytest.raises(ValueError):
         documentation_view(base, "bad")
+
+
+def test_packet_keeps_the_draw_and_redaction_keeps_the_paragraph():
+    from oci.evaluation.documentation_shift import _incomplete, _clock
+    labs = [{"day_from_index": -30, "panel": "CBC_DIFF"}]
+    labs.extend({"day_from_index": -5, "panel": p} for p in ("CBC_DIFF", "CMP", "LDH"))
+    spec = CohortSpec("validation", "longitudinal", "demo", "a", 1, ("a",), ("b",))
+    frame = pd.DataFrame([{"patient_id": pid, "labs": labs} for pid in ("a", "b")])
+    inputs = CohortInputs(spec, frame, np.array([1]), np.array([0]))
+    packet = documentation_view(inputs, "referral_packet").patients.iloc[0]
+    assert [e["panel"] for e in packet.labs] == ["CBC_DIFF", "CMP", "LDH"]
+    assert [e["delta_years"] for e in packet.labs] == [None, 0.0, 0.0]
+    for status in ("PS 1", "performance status: 2", "Karnofsky 80%", "ECOG is 1", "No falls"):
+        note, = _incomplete([{"text": f"HPI: {status}. Pain improved. Financial concerns. Scan stable."}])
+        assert note["text"] == "HPI: Pain improved. Scan stable."
+    with pytest.raises(ValueError):
+        _clock([{"day_from_index": 0}])

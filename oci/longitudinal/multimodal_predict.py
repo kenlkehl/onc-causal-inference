@@ -22,10 +22,15 @@ from .training import OBSERVED
 def _read_inputs(context, queries, notes_only):
     """Project only pretreatment modalities. Labels are read only from context."""
     tables, ids, frames = [], [], []
+    context_fields = None
     for path, labels in ((context, OBSERVED), (queries, [])):
         dataset = ds.dataset(path, format="parquet")
         fields = ("notes",) if notes_only else MODALITIES
         available = [name for name in fields if name in dataset.schema.names]
+        if context_fields is not None and available != context_fields:
+            mismatch = sorted(set(context_fields) ^ set(available))
+            raise ValueError(f"Context and query modality columns differ: {', '.join(mismatch)}")
+        context_fields = available
         if not available:
             raise ValueError(f"{path} needs at least one of {fields}")
         table = dataset.to_table(columns=["patient_id", *available, *labels])
@@ -71,20 +76,23 @@ def predict_multimodal(run_dir, context, queries, output, *, device=None, backbo
         inference_batch_size=inference_batch_size, temporal_batch_size=temporal_batch_size,
     )
     method.encodings.retain_patients = False
-    if temporal_batch_size and temporal_batch_size < method.model.model_cfg.temporal_chunk_size:
+    if (temporal_batch_size and method.model.temporal_encoder is not None
+            and (not notes_only or method.uses_note_stream)
+            and temporal_batch_size < method.model.model_cfg.temporal_chunk_size):
         warnings.warn("Smaller temporal batches can change learned features and predictions in mixed precision.",
                       stacklevel=2)
     pred, = method.predict(inputs)
+    prop = np.asarray(pred.prop, dtype=np.float32)
     columns = {
         "risk_control": pred.mu0, "risk_treated": pred.mu1, "risk_difference": pred.cate,
-        "risk_control_sd": pred.mu0_sd, "risk_treated_sd": pred.mu1_sd, "propensity_score": pred.prop,
+        "risk_control_sd": pred.mu0_sd, "risk_treated_sd": pred.mu1_sd, "propensity_score": prop,
     }
     if not all(np.isfinite(x).all() for x in columns.values()):
         raise ValueError("Model returned nonfinite predictions")
     table = pa.table({
         "patient_id": query_ids,
         **{name: pa.array(values, type=pa.float32()) for name, values in columns.items()},
-        "outside_overlap": (pred.prop < 0.05) | (pred.prop > 0.95),
+        "outside_overlap": (prop < np.float32(0.05)) | (prop > np.float32(0.95)),
     })
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:

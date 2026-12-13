@@ -13,6 +13,7 @@ import pyarrow.parquet as pq
 
 def report(root: Path) -> dict:
     counts = defaultdict(Counter)
+    strata = {name: defaultdict(Counter) for name in ("writer_family", "history_days", "style", "joint")}
     lengths = defaultdict(list)
     problems = defaultdict(Counter)
     failed_checks = defaultdict(Counter)
@@ -20,6 +21,7 @@ def report(root: Path) -> dict:
         summary = json.loads(path.read_text())["summary"]
         source = summary["source"]
         kept = set(summary["kept_ids"])
+        tokens, repairs, missing = Counter(), Counter(), set()
         for pid, (writer, _, _) in source.items():
             counts[writer]["planned"] += 1
             counts[writer]["kept"] += int(int(pid) in kept)
@@ -29,6 +31,13 @@ def report(root: Path) -> dict:
         with qc.open() as rows:
             for line in rows:
                 result = json.loads(line)
+                pid = str(result["patient_id"])
+                for attempt in result["attempts"]:
+                    repairs[pid] += int(attempt["repair"] > 0)
+                    if attempt.get("completion_tokens") is not None:
+                        tokens[pid] += attempt["completion_tokens"]
+                    elif attempt.get("attempt") or attempt.get("repair"):
+                        missing.add(pid)
                 if not result["passed"]:
                     writer = source[str(result["patient_id"])][0]
                     failed_checks[writer].update(result["attempts"][-1]["failed"])
@@ -38,6 +47,8 @@ def report(root: Path) -> dict:
         for row in pq.read_table(index, columns=fields).to_pylist():
             pid = row["patient_id"]
             writer = source[str(pid)][0]
+            if row["requests"] and str(pid) not in tokens:
+                missing.add(str(pid))
             counts[writer]["requests"] += row["requests"]
             counts[writer]["notes_requested"] += int(row["requests"] > 0)
             counts[writer]["notes_retried"] += int(row["requests"] > 1)
@@ -45,6 +56,14 @@ def report(root: Path) -> dict:
             if row["patient_kept"]:
                 counts[writer]["kept_notes"] += 1
                 words[pid] += row["rendered_words"]
+        for pid, (writer, days, style) in source.items():
+            for name, key in (("writer_family", writer), ("history_days", str(days)), ("style", style),
+                              ("joint", f"{writer}/{days}/{style}")):
+                group = strata[name][key]
+                group["kept" if int(pid) in kept else "dropped"] += 1
+                group["repairs"] += repairs[pid]
+                group["tokens"] += tokens[pid]
+                group["unknown"] += int(pid in missing)
         for pid, total in words.items():
             lengths[source[str(pid)][0]].append(total)
     if not counts:
@@ -57,7 +76,18 @@ def report(root: Path) -> dict:
                          "drop_notes": dict(problems[name]),
                          "failed_checks_at_drop": dict(failed_checks[name]),
                          "median_words_kept": median(lengths[name]) if lengths[name] else None}
-    return {"corpus_qc": status, "writers": writers}
+    # Include work on dropped charts. Older shards lack API usage, so never impute it from words.
+    breakdown = {}
+    for name, groups in strata.items():
+        breakdown[name] = {}
+        for key, group in sorted(groups.items()):
+            total = group["kept"] + group["dropped"]
+            breakdown[name][key] = {
+                "kept": group["kept"], "dropped": group["dropped"], "drop_fraction": group["dropped"] / total,
+                "mean_repairs": group["repairs"] / total,
+                "mean_completion_tokens": None if group["unknown"] else group["tokens"] / total,
+            }
+    return {"corpus_qc": status, "writers": writers, "by_source": breakdown}
 
 
 if __name__ == "__main__":

@@ -96,7 +96,7 @@ def documented_row(record: dict, static, notes_meta: list[dict], features: dict)
     def count(days_back: int, pred) -> int:
         return sum(1 for n in notes_meta if n["day"] >= -days_back and pred(n))
 
-    note_days = [n["day"] for n in notes_meta]
+    note_days = [n["day"] for n in notes_meta if -365 <= n["day"] < 0]
     row["note_count_180"] = count(180, lambda n: True)
     row["note_burst_14d"] = _burst(note_days, 14)
     row["phone_contact_count_180"] = count(180, lambda n: n["note_type"] == "phone_portal")
@@ -125,23 +125,24 @@ def documented_row(record: dict, static, notes_meta: list[dict], features: dict)
     row["platelet_nadir_180"] = min(plt180) if plt180 else row["platelets"]
     anc180 = [v for d, v in series["anc"] if d >= -180]
     row["anc_cv_180"] = float(np.std(anc180) / np.mean(anc180)) if len(anc180) >= 2 else 0.0
-    discharges = [e["day_from_index"] for e in encounters if e["setting"] == "inpatient"]
+    discharges = [e["day_from_index"] for e in encounters if e["setting"] == "inpatient"
+                  and -365 <= e["day_from_index"] < 0]
     row["days_since_discharge"] = float(-max(discharges)) if discharges else float("nan")
 
     # Observation presence.
-    lab_days = sorted({int(e["day_from_index"]) for e in labs})
+    lab_days = sorted({int(e["day_from_index"]) for e in labs if -365 <= e["day_from_index"] < 0})
     row["lab_burst_14d"] = _burst(lab_days, 14)
     recent_labs = sum(1 for d in lab_days if d >= -30)
     earlier_labs = sum(1 for d in lab_days if -180 <= d <= -31)
     row["lab_cadence_ratio"] = (recent_labs + 0.5) / (earlier_labs / 5 + 0.5)
     events = []
     for modality_events in (labs, vitals, encounters, record["notes"]):
-        events += sorted({int(e["day_from_index"]) for e in modality_events})
+        events += sorted({int(e["day_from_index"]) for e in modality_events if -365 <= e["day_from_index"] < 0})
     row["cross_modal_burst_7d"] = _burst(events, 7)
 
     # PRO-CTCAE.
     forms = [(int(p["day_from_index"]), {(r["symptom"], r["attribute"]): r["score"] for r in p["responses"]})
-             for p in pros]
+             for p in pros if -365 <= p["day_from_index"] < 0]
     form_days = sorted({d for d, _ in forms})
     if forms:
         row["pro_fatigue"] = float(forms[-1][1][("fatigue", "severity")])
@@ -157,7 +158,8 @@ def documented_row(record: dict, static, notes_meta: list[dict], features: dict)
         row["pro_fatigue_slope"] = 0.0
     row["pro_dropoff_60d"] = sum(1 for d, _ in forms if d >= -60) - 0.5 * sum(1 for d, _ in forms if -180 <= d <= -61)
     row["pro_burst_14d"] = _burst(form_days, 14)
-    outpatient_days = {int(e["day_from_index"]) for e in encounters if e["setting"] == "outpatient"}
+    outpatient_days = {int(e["day_from_index"]) for e in encounters if e["setting"] == "outpatient"
+                       and -365 <= e["day_from_index"] < 0}
     row["pro_completion_rate"] = min(2.0, len(form_days) / (len(outpatient_days) + 4))
     row["has_pro_modality"] = int(bool(forms))
     recent_forms = [d for d in form_days if -180 <= d <= -1]

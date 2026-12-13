@@ -606,12 +606,13 @@ def multimodal_pfn_learned_columns(model, rows, note_stream, n_ctx: int, n_query
         return None, None
     total = n_ctx + n_query
     with torch.inference_mode(), _autocast(model.centers.device, "auto"):
-        if notes_only:
-            Z_ctx = enc(None, note_stream=note_stream.slice_patients(0, n_ctx))
-            Z_q = enc(None, note_stream=note_stream.slice_patients(n_ctx, total))
-        else:
-            Z_all = enc(rows, note_stream=note_stream)
-            Z_ctx, Z_q = Z_all[:n_ctx], Z_all[n_ctx:]
+        # Keep padding and temporal chunk boundaries in context independent of queries.
+        def encode(start, end):
+            stream = note_stream.slice_patients(start, end) if note_stream is not None else None
+            return enc(None if notes_only else rows[start:end], note_stream=stream)
+
+        Z_ctx = encode(0, n_ctx)
+        Z_q = encode(n_ctx, total)
     return Z_ctx, Z_q
 
 
@@ -760,6 +761,7 @@ class MultimodalTabularPFNMethod:
             predictor = self._predictor(X_ctx.shape[1])
             Xc = np.hstack([_numpy(X_ctx), _numpy(Z_ctx)])
             Xq = np.hstack([_numpy(X_q), _numpy(Z_q)])
+        del X_ctx, X_q, Z_ctx, Z_q
         return [_prediction(predictor, Xc, Xq, inputs, self.name, self.crossfit_folds)]
 
 

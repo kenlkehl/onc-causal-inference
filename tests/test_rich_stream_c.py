@@ -1053,7 +1053,7 @@ def test_stage3_trains_on_stream_c_and_checks_it_on_resume(cache, tmp_path):
                                             note_type_embedding=True),
         "feature_cfg": feat, "steps": 2, "grad_accum_steps": 2, "multimodal_prob": 0.0, "rich_cache_dir": cache,
         "rich_prob": 1.0, "rich_min_context": 4, "rich_max_context": 4, "rich_query_size": 1, "rich_eval_studies": 0,
-        "save_every": 1, "eval_every": 100, "eval_studies": 0, "tabular_eval_studies": 0, "num_workers": 0,
+        "save_every": 1, "eval_every": 100, "eval_studies": 0, "tabular_eval_studies": 0, "num_workers": 1,
         "device": "cpu", "precision": "fp32",
     }
     assert mm.train_multimodal_pfn(**kwargs)["step"] == 2
@@ -1173,3 +1173,68 @@ def test_capture_is_downstream_and_rebuilds_every_channel(cache, tmp_path):
     documented = store.sample_episode(3, 5, 1, "cpu", capture_prob=1,
                                       **_stream_c_kwargs(lib, obs_mode_override="documented"))
     assert documented["meta"]["capture"] == "reference"
+
+
+def test_split_balances_unequal_cohorts_and_preserves_large_single_studies():
+    store = _fake_store([500] * 10 + [25000] * 2, [str(i) for i in range(12)])
+    rng = np.random.default_rng(98)
+    sel, scope = store.select_patients(rng, 4800, 120, 0)
+    assert scope == "split" and len(np.unique(sel)) == 4920
+    np.testing.assert_array_equal(np.bincount(store.cohort_index[sel]), np.full(12, 410))
+    assert len(set(store.cohort_index[sel[-120:]])) > 1
+    for _ in range(15):
+        sel, scope = store.select_patients(rng, 20000, 128, 1)
+        assert scope != "split" and len(np.unique(sel)) == 20128
+
+
+def test_capture_and_thinning_disjoint_and_head_frozen(cache, tmp_path):
+    store = rc.RichRecordsEpisodeStore(cache, "train")
+    entry = {"name": "rec", "weight": 1.0, "program": _record_program()}
+    lib = load_library(_library(tmp_path / "lib.json", {"record_program_prob": 1.0, "record_programs": [entry]}),
+                       use_cache=False)
+    opts = dict(note_presence_prob=0.35, capture_prob=0.65, notes_only_prob=0., longitudinal_prob=1.)
+    seen = set()
+    for seed in range(12):
+        ep = store.sample_episode(seed, 5, 1, "cpu", **_stream_c_kwargs(lib), **opts)
+        meta = ep["meta"]
+        captured = meta["capture"] != "reference"
+        assert captured == store.episode_mechanism(seed, 5, 1, **opts)["captured"]
+        assert captured == (meta["thin_mode"] == "none")
+        assert mm._detach_rich_head(meta, False) == captured
+        seen.add(captured)
+    assert seen == {True, False}
+    with pytest.raises(ValueError, match="summing"):
+        store.episode_mechanism(3, 5, 1, note_presence_prob=0.4, capture_prob=0.7)
+
+
+def test_capture_synchronizes_draws_and_acute_care():
+    from oci.longitudinal.record_capture import Capture
+
+    def events(*days):
+        return [{"day_from_index": d} for d in days]
+    row = dict(labs=events(-10, -9, -9, -8, -7, -5), vitals=events(-9, -8, -7, -5), pros=[],
+               encounters=[dict(day_from_index=d, setting=s)
+                           for d, s in [(-9, "emergency"), (-7, "inpatient"), (-5, "outpatient")]])
+    feeds = {key: np.ones(1) for key in row}
+    Capture("ambulatory", np.array([60]), [], feeds, [{-8}]).structured([row], np.random.default_rng(0))
+    assert [e["day_from_index"] for e in row["labs"]] == [-10, -5]
+    for key in ("vitals", "encounters"):
+        assert [e["day_from_index"] for e in row[key]] == [-5]
+    for seed in range(10):
+        row["labs"] = events(-10, -10, -10)
+        Capture("referral", np.array([60]), [], dict(feeds, labs=[0.5])).structured([row], np.random.default_rng(seed))
+        assert len(row["labs"]) in (0, 3)
+
+
+def test_rich_prefetch_projects_in_order_on_caller():
+    import threading
+    caller = threading.get_ident()
+    for enabled in (True, False):
+        def prepare(key):
+            assert (threading.get_ident() != caller) == enabled
+            if key == 1:
+                return None
+            return lambda: (key, threading.get_ident())
+
+        with mm._rich_prefetch(iter(range(3)), prepare, enabled=enabled) as fetch:
+            assert [fetch(i) for i in range(3)] == [(0, caller), None, (2, caller)]

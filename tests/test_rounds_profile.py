@@ -520,9 +520,13 @@ def test_stream_c_thins_notes_at_the_presets_note_presence_probability(rich_cach
     lib = _stream_c_library(tmp_path / "lib.json", 0.0, record_program())
     assert pr.MULTIMODAL_DEFAULTS["rich_note_presence_prob"] == 0.35
     for prob, expect in ((0.0, "none"), (1.0, "all")):
-        sc = _stream_c(lib, rich_cache, small_mm(rich_note_presence_prob=prob))
+        sc = _stream_c(lib, rich_cache, small_mm(rich_note_presence_prob=prob, rich_capture_prob=0.0))
         assert sc["context"]["note_presence_prob"] == prob
         assert sc["thinned"]["k"] == (0 if expect == "none" else sc["episodes"])
+        assert sc["captured"]["k"] == 0
+    sc = _stream_c(lib, rich_cache, small_mm(rich_note_presence_prob=0.0, rich_capture_prob=1.0,
+                                             rich_longitudinal_prob=1., rich_notes_only_prob=0.))
+    assert sc["context"]["capture_prob"] == 1 and sc["captured"]["k"] == sc["episodes"]
 
 
 def test_stream_c_record_share_follows_the_library_probability(rich_cache, tmp_path):

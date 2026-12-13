@@ -22,13 +22,18 @@ from .sealed_fm_methods import MultimodalTabularPFNMethod, cohort_rows
 
 VIEWS = ("reference", "delayed_export", "referral_packet", "incomplete_documentation")
 _PACKET = {NOTE_TYPE_TO_ID[t] for t in ("oncology_consult", "oncology_progress", "pathology", "imaging")}
-# Remove whole lines rather than individual negations or numbers. These are lexical
-# perturbations, not claims that the clinical concept has disappeared from the chart.
-_STATUS = re.compile(r"\b(?:ECOG|Karnofsky|performance status|falls?|financial|transportation|insurance)\b", re.IGNORECASE)
-_ECOG = re.compile(r"\bECOG(?: performance status)?\s*[:=]?\s*[0-4]\b", re.IGNORECASE)
+# Lexical perturbation only. A statement's negation travels with the statement.
+_STATUS = re.compile(
+    r"\b(?:ECOG|Karnofsky|performance status|PS(?=\s*(?:(?:is|of|score)\s*)?[:=]?\s*[0-4]\b)"
+    r"|falls?|financial|transportation|insurance)\b", re.IGNORECASE)
+_SCORE = re.compile(
+    r"\b(?:(?:ECOG(?: performance status| PS)?|performance status|PS)\s*(?:(?:is|of|score)\s*)?[:=]?\s*[0-4]\b"
+    r"|Karnofsky(?: performance status)?\s*(?:(?:is|of|score)\s*)?[:=]?\s*\d{1,3}\s*%?)", re.IGNORECASE)
+_HEADER = re.compile(r"^([A-Za-z][A-Za-z /&-]{0,40}:)\s*")
 
 
 def _clock(events):
+    """Benchmark views end on day −1. Same-day ordering relative to treatment is unknown."""
     out = []
     prev = None
     for e in events:
@@ -41,15 +46,26 @@ def _clock(events):
 
 
 def _incomplete(notes):
-    """Remove explicit lines, occasionally retaining an older score in a copied history."""
+    """Preserve unrelated sentences and carry only an earlier documented score forward."""
     previous = None
     for note in notes:
         text = note["text"]
-        lines = [line for line in text.splitlines() if not _STATUS.search(line)]
+        lines = []
+        for line in text.splitlines():
+            if not _STATUS.search(line):
+                lines.append(line)
+                continue
+            header = _HEADER.match(line)
+            title = ""
+            if header and not _STATUS.search(header[1]):
+                title, line = header[1], line[header.end():]
+            kept = [s for s in re.split(r"(?<=[.!?;])\s+", line) if not _STATUS.search(s)]
+            if title or kept:
+                lines.append(" ".join(filter(None, [title, *kept])))
         if previous and note_type_index(note) == NOTE_TYPE_TO_ID["oncology_progress"]:
-            lines.append(f"Prior assessment (copied forward): {previous}.")
-        if match := _ECOG.search(text):
-            previous = match.group()
+            lines.append(previous)
+        if match := _SCORE.search(text):
+            previous = match.group().strip()
         if text := "\n".join(lines).strip():
             yield {**note, "text": text}
 
@@ -71,7 +87,9 @@ def documentation_view(inputs: CohortInputs, view: str) -> CohortInputs:
             row["notes"] = [e for e in row["notes"] if note_type_index(e) in _PACKET][-3:]
             row["encounters"] = []
             for key in ("labs", "pros", "vitals"):
-                row[key] = row[key][-1:]
+                if row[key]:
+                    latest = max(e["day_from_index"] for e in row[key])
+                    row[key] = [e for e in row[key] if e["day_from_index"] == latest]
         else:
             row["notes"] = list(_incomplete(row["notes"]))
             # A migration gap takes out a block of all structured history.

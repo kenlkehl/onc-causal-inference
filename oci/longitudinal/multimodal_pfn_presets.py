@@ -238,7 +238,7 @@ PRESETS["MultimodalTabularPFN_programs_round01"] = {
         "rich_longitudinal_prob": 0.40,
         "rich_within_cohort_prob": 0.65,
         "rich_note_presence_prob": 0.35,
-        "rich_capture_prob": 0.65,
+        "rich_capture_prob": 0.15,
         # Contexts up to 20,000 patients (Streams A and C, tabular replay); Stream B, whose text
         # the backbone encodes live, stays at 5,000.
         "context_size": 20000,

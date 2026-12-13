@@ -58,7 +58,7 @@ import math
 import sys
 import time
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -1054,30 +1054,41 @@ class RichRecordsEpisodeStore:
 
     def select_patients(self, rng: np.random.Generator, n_ctx: int, n_q: int,
                         within_cohort_prob: float = 0.65) -> tuple[np.ndarray, str]:
-        """Propose one uniformly sampled cohort or cancer, or the whole split.
-
-        Draw the pool before testing capacity so a large pool cannot absorb
-        requests for smaller ones. If it cannot serve the full request, use
-        the split. Only the split's capacity can shorten a study.
-        """
+        """Choose a feasible scope at the requested size. Balance pooled studies by cohort."""
         n_req = int(n_ctx + n_q)
-        scope = "split"
-        pool = None
         if rng.random() < within_cohort_prob:
             if rng.random() < 0.5:
-                pools = [(f"cohort:{self.cohorts[c]['cohort']}", self.cohort_to_indices[c])
-                         for c in sorted(self.cohort_to_indices)]
+                pools = [(f"cohort:{self.cohorts[c]['cohort']}", ix)
+                         for c, ix in sorted(self.cohort_to_indices.items()) if len(ix) >= n_req]
             else:
-                pools = [(f"cancer:{k}", self.cancer_to_indices[k]) for k in sorted(self.cancer_to_indices)]
+                pools = [(f"cancer:{k}", ix) for k, ix in sorted(self.cancer_to_indices.items())
+                         if len(ix) >= n_req]
             if pools:
-                scope, pool = pools[int(rng.integers(len(pools)))]
-                if len(pool) < max(2, n_req):
-                    pool, scope = None, "split"
-        if pool is None:
-            sel = rng.choice(self.num_patients, size=min(n_req, self.num_patients), replace=False)
-        else:
-            sel = rng.choice(pool, size=min(n_req, len(pool)), replace=False)
-        return sel, scope
+                # Smaller pools qualify for fewer log-uniform sizes. Limit their advantage to 4:1.
+                weights = 1 / np.sqrt([len(ix) for _, ix in pools])
+                weights = np.minimum(weights, 4 * weights.min())
+                scope, pool = pools[rng.choice(len(pools), p=weights / weights.sum())]
+                return rng.choice(pool, size=n_req, replace=False), scope
+
+        # Equal quotas, redistributing any shortfall among cohorts with capacity.
+        # Shuffle before the context/query cut, even when selecting the entire split.
+        n_req = min(n_req, self.num_patients)
+        pools = list(self.cohort_to_indices.values())
+        sizes = np.array([len(ix) for ix in pools])
+        quota = np.zeros(len(pools), dtype=int)
+        remaining = n_req
+        while remaining:
+            available = np.flatnonzero(quota < sizes)
+            each, extra = divmod(remaining, len(available))
+            quota[available] += each
+            if extra:
+                quota[rng.choice(available, extra, replace=False)] += 1
+            np.minimum(quota, sizes, out=quota)
+            remaining = n_req - int(quota.sum())
+        sel = np.concatenate([rng.choice(pool, count, replace=False)
+                              for pool, count in zip(pools, quota, strict=True) if count])
+        rng.shuffle(sel)
+        return sel, "split"
 
     def episode_columns(self, sel: np.ndarray, thinned: bool = False) -> np.ndarray:
         """Indices of the documented columns an episode's programs may read: the contract's
@@ -1101,10 +1112,22 @@ class RichRecordsEpisodeStore:
             return "mcar"
         return "access_collider" if u < float(note_presence_prob) else "none"
 
+    @staticmethod
+    def _capture_rng(seed, thin, obs_mode, note_presence_prob, capture_prob):
+        """Conditional draw gives disjoint marginal probabilities for thinning and capture."""
+        if not (0 <= note_presence_prob <= 1 and 0 <= capture_prob <= 1
+                and note_presence_prob + capture_prob <= 1 + 1e-12):
+            raise ValueError("note_presence_prob and capture_prob must be probabilities summing to at most 1")
+        if thin != "none" or obs_mode == "documented" or not capture_prob or note_presence_prob == 1:
+            return None
+        rng = np.random.default_rng([int(seed), 51729])
+        return rng if rng.random() < capture_prob / (1 - note_presence_prob) else None
+
     def episode_mechanism(self, seed: int, n_ctx: int, n_q: int, *, tabular_sampler=None,
                           record_programs: Sequence[Mapping[str, Any]] = (), record_program_prob: float = 0.0,
                           within_cohort_prob: float = 0.65, note_presence_prob: float = 0.0,
-                          trace: dict[str, Any] | None = None) -> dict[str, Any]:
+                          capture_prob: float = 0.0, notes_only_prob: float = 0.40,
+                          longitudinal_prob: float = 0.40, trace: dict[str, Any] | None = None) -> dict[str, Any]:
         """The patients, scope, thinning decision, readable columns, and library mechanism that
         :meth:`sample_episode` draws for ``seed`` with these arguments (the same generators and
         calls: the thinning decision is the patient generator's next draw and decides only which
@@ -1118,7 +1141,12 @@ class RichRecordsEpisodeStore:
         col_idx = self.episode_columns(sel, thinned=thin != "none")
         dgp = self._program_outcomes(sel, col_idx, lib_rng, tabular_sampler, record_programs, record_program_prob,
                                      trace=trace)
+        # Only unthinned studies can be captured. For those, the next draw is the observation mode.
+        eligible = thin == "none" and rng.random() < notes_only_prob + longitudinal_prob
+        mode = "longitudinal" if eligible else "documented"
+        captured = self._capture_rng(seed, thin, mode, note_presence_prob, capture_prob) is not None
         return {"sel": sel, "scope": scope, "col_idx": col_idx, "dgp": dgp, "thin_mode": thin,
+                "captured": captured,
                 "one_cohort": bool(len(np.unique(self.cohort_index[sel])) == 1)}
 
     # -- treatment and outcome from library programs --
@@ -1211,7 +1239,12 @@ class RichRecordsEpisodeStore:
             trace.update(attempts=_LIBRARY_BIND_ATTEMPTS, reason="attempts_exhausted")
         return None
 
-    def sample_episode(
+    def sample_episode(self, seed: int, n_ctx: int, n_q: int, device, **kwargs) -> dict[str, Any] | None:
+        """Prepare a Stream C study and project its text channels on the calling thread."""
+        project = self.prepare_episode(seed, n_ctx, n_q, device, **kwargs)
+        return project() if project is not None else None
+
+    def prepare_episode(
         self,
         seed: int,
         n_ctx: int,
@@ -1241,8 +1274,11 @@ class RichRecordsEpisodeStore:
         include_structured_rows: bool = True,
         host_note_stream: bool = False,
         capture_prob: float = 0.0,
-    ) -> dict[str, Any] | None:
-        """One Stream-C episode on ``device``, or ``None`` when no library program binds.
+    ) -> Callable[[], dict[str, Any]] | None:
+        """Prepare the CPU portion, returning a device projection or None if no program binds.
+
+        Chart capture simulates partial observation of a fixed full-chart effect.
+        The training loop freezes the tabular head on every such study.
 
         ``tabular_sampler`` (``rng -> tabular program``, for example
         ``partial(sample_library_program, library)``) and ``record_programs`` (the library's
@@ -1317,46 +1353,12 @@ class RichRecordsEpisodeStore:
         if obs_mode not in OBS_MODES:
             raise ValueError(f"obs_mode must be one of {OBS_MODES}")
         capture = None
-        if capture_prob and obs_mode != "documented":
+        capture_rng = self._capture_rng(seed, thin_mode, obs_mode, note_presence_prob, capture_prob)
+        if capture_rng is not None:
             from .record_capture import draw_capture
 
-            capture_rng = np.random.default_rng([int(seed), 51729])
-            if capture_rng.random() < capture_prob:
-                capture = draw_capture(self, sel, kept, capture_rng)
-                kept = capture.notes
-
-        # Note channels over the retained notes, context-fitted
-        ctx_rel = np.arange(eff_ctx, dtype=np.int64)
-        q_rel = np.arange(eff_ctx, n_tot, dtype=np.int64)
-        arrays = self.channel_arrays(sel, kept)
-        sent_src, sent_off = self.sentence_arrays(sel, kept, arrays=arrays)
-        from .mmai_v23 import project_cached_sent_km
-
-        # Centroids are fitted on each distinct context text or anchor once, weighted by
-        # log1p(count), as the live featurizer fits them (repeated boilerplate and copied
-        # sections would otherwise fill the centroid pool).
-        s_ctx, s_q = project_cached_sent_km(sent_src, sent_off, ctx_rel, q_rel, sent_km_k, dev,
-                                            unit_keys=arrays["sent_keys"])
-        text_c, text_q = [s_ctx], [s_q]
-        num_src = self.mention_arrays(sel, kept, arrays=arrays)
-        if num_km_k > 0:
-            n_c, n_qt = project_cached_num_km(*num_src, ctx_rel, q_rel, num_km_k, dev, tau=num_km_tau,
-                                              mention_keys=arrays["num_keys"])
-            text_c.append(n_c)
-            text_q.append(n_qt)
-        if lex_tfidf_dim > 0:
-            pid, term, cnt = self.term_counts(sel, kept)
-            in_ctx = pid < eff_ctx
-            tf_c, tf_q = tfidf_from_term_counts(
-                (pid[in_ctx], term[in_ctx], cnt[in_ctx]), (pid[~in_ctx] - eff_ctx, term[~in_ctx], cnt[~in_ctx]),
-                eff_ctx, eff_q, self.alpha_rank, dev, max_cols=lex_tfidf_dim, max_corr=lex_tfidf_max_corr,
-                cand_vocab=lex_tfidf_cand_vocab,
-            )
-            text_c.append(tf_c)
-            text_q.append(tf_q)
-        meta_rows = self.note_meta_rows(sel, kept, note_type_vocab=note_type_vocab)
-        text_c.append(torch.from_numpy(meta_rows[:eff_ctx]).to(dev))
-        text_q.append(torch.from_numpy(meta_rows[eff_ctx:]).to(dev))
+            capture = draw_capture(self, sel, kept, capture_rng)
+            kept = capture.notes
 
         # 5. Expose only the selected structured records or documented extracts.
         revealed: list[str] = []
@@ -1393,58 +1395,97 @@ class RichRecordsEpisodeStore:
                 lead[rng.random(lead.shape) < miss_p[None, :]] = np.nan
         else:
             lead = np.zeros((n_tot, 0), dtype=np.float32)
-        X_ctx = torch.cat([torch.from_numpy(np.ascontiguousarray(lead[:eff_ctx])).to(dev), *text_c], dim=1)
-        X_q = torch.cat([torch.from_numpy(np.ascontiguousarray(lead[eff_ctx:])).to(dev), *text_q], dim=1)
 
-        ns_ctx = ns_q = None
-        if include_note_stream:
-            ns = self.note_stream(sel, kept, dev, chunk_stream=include_chunk_stream,
-                                  note_types=bool(note_type_vocab), arrays=arrays, host=host_note_stream)
-            ns_ctx = ns.slice_patients(0, eff_ctx)
-            ns_q = ns.slice_patients(eff_ctx, n_tot)
-        lengths = arrays["ix"]["kept_len"]
-        units_kept, no_notes = lengths.sum(), (lengths == 0).sum()
-        del arrays
-        true_y0, true_y1 = dgp["p0"].astype(np.float32), dgp["p1"].astype(np.float32)
-        return {
-            "X_ctx": X_ctx,
-            "X_q": X_q,
-            "note_stream_ctx": ns_ctx,
-            "note_stream_q": ns_q,
-            "rows_ctx": rows_ctx,
-            "rows_q": rows_q,
-            "t_ctx": torch.from_numpy(dgp["t"][:eff_ctx]).to(dev),
-            "y_ctx": torch.from_numpy(dgp["y"][:eff_ctx]).to(dev),
-            "true_y0_q": torch.from_numpy(true_y0[eff_ctx:]).to(dev),
-            "true_y1_q": torch.from_numpy(true_y1[eff_ctx:]).to(dev),
-            "true_prop_q": torch.from_numpy(dgp["true_prop"][eff_ctx:].astype(np.float32)).to(dev),
-            "true_ite_q": (true_y1 - true_y0)[eff_ctx:],
-            "kept": kept,
-            "sel": sel,
-            "meta": {
-                "split": self.split,
-                "cohort_scope": scope,
-                "single_cohort": bool(len(np.unique(self.cohort_index[sel])) == 1),
-                "capture": capture.profile if capture is not None else "reference",
-                "notes_retained": float(units_kept / max(1, self.note_lengths[sel].sum())),
-                "no_notes": float(no_notes / n_tot),
-                "obs_mode": obs_mode,
-                "thin_mode": thin_mode,
-                "dgp_mode": dgp["program_kind"],
-                "program_kind": dgp["program_kind"],
-                "program_label": dgp["program_label"],
-                "program_sha256": dgp["program_sha256"],
-                "bound_program_sha256": dgp["bound_program_sha256"],
-                "program_tag": dgp["program_tag"],
-                "program_columns": dgp["program_columns"],
-                "library_attempts": dgp["library_attempts"],
-                "is_null_hte": dgp["is_null_hte"],
-                "revealed_columns": revealed,
-                "n_ctx": eff_ctx,
-                "n_q": eff_q,
-                "p": int(X_ctx.shape[1]),
-            },
-        }
+        def project():
+            # GPU work stays on the training thread, including any device RNG draws.
+            # Note channels over the retained notes, context-fitted
+            ctx_rel = np.arange(eff_ctx, dtype=np.int64)
+            q_rel = np.arange(eff_ctx, n_tot, dtype=np.int64)
+            arrays = self.channel_arrays(sel, kept)
+            sent_src, sent_off = self.sentence_arrays(sel, kept, arrays=arrays)
+            from .mmai_v23 import project_cached_sent_km
+
+            # Centroids are fitted on each distinct context text or anchor once, weighted by
+            # log1p(count), as the live featurizer fits them (repeated boilerplate and copied
+            # sections would otherwise fill the centroid pool).
+            s_ctx, s_q = project_cached_sent_km(sent_src, sent_off, ctx_rel, q_rel, sent_km_k, dev,
+                                                unit_keys=arrays["sent_keys"])
+            text_c, text_q = [s_ctx], [s_q]
+            num_src = self.mention_arrays(sel, kept, arrays=arrays)
+            if num_km_k > 0:
+                n_c, n_qt = project_cached_num_km(*num_src, ctx_rel, q_rel, num_km_k, dev, tau=num_km_tau,
+                                                  mention_keys=arrays["num_keys"])
+                text_c.append(n_c)
+                text_q.append(n_qt)
+            if lex_tfidf_dim > 0:
+                pid, term, cnt = self.term_counts(sel, kept)
+                in_ctx = pid < eff_ctx
+                tf_c, tf_q = tfidf_from_term_counts(
+                    (pid[in_ctx], term[in_ctx], cnt[in_ctx]), (pid[~in_ctx] - eff_ctx, term[~in_ctx], cnt[~in_ctx]),
+                    eff_ctx, eff_q, self.alpha_rank, dev, max_cols=lex_tfidf_dim, max_corr=lex_tfidf_max_corr,
+                    cand_vocab=lex_tfidf_cand_vocab,
+                )
+                text_c.append(tf_c)
+                text_q.append(tf_q)
+            meta_rows = self.note_meta_rows(sel, kept, note_type_vocab=note_type_vocab)
+            text_c.append(torch.from_numpy(meta_rows[:eff_ctx]).to(dev))
+            text_q.append(torch.from_numpy(meta_rows[eff_ctx:]).to(dev))
+
+            X_ctx = torch.cat([torch.from_numpy(np.ascontiguousarray(lead[:eff_ctx])).to(dev), *text_c], dim=1)
+            X_q = torch.cat([torch.from_numpy(np.ascontiguousarray(lead[eff_ctx:])).to(dev), *text_q], dim=1)
+
+            ns_ctx = ns_q = None
+            if include_note_stream:
+                ns = self.note_stream(sel, kept, dev, chunk_stream=include_chunk_stream,
+                                      note_types=bool(note_type_vocab), arrays=arrays, host=host_note_stream)
+                ns_ctx = ns.slice_patients(0, eff_ctx)
+                ns_q = ns.slice_patients(eff_ctx, n_tot)
+            lengths = arrays["ix"]["kept_len"]
+            units_kept, no_notes = lengths.sum(), (lengths == 0).sum()
+            del arrays
+            true_y0, true_y1 = dgp["p0"].astype(np.float32), dgp["p1"].astype(np.float32)
+            return {
+                "X_ctx": X_ctx,
+                "X_q": X_q,
+                "note_stream_ctx": ns_ctx,
+                "note_stream_q": ns_q,
+                "rows_ctx": rows_ctx,
+                "rows_q": rows_q,
+                "t_ctx": torch.from_numpy(dgp["t"][:eff_ctx]).to(dev),
+                "y_ctx": torch.from_numpy(dgp["y"][:eff_ctx]).to(dev),
+                "true_y0_q": torch.from_numpy(true_y0[eff_ctx:]).to(dev),
+                "true_y1_q": torch.from_numpy(true_y1[eff_ctx:]).to(dev),
+                "true_prop_q": torch.from_numpy(dgp["true_prop"][eff_ctx:].astype(np.float32)).to(dev),
+                "true_ite_q": (true_y1 - true_y0)[eff_ctx:],
+                "kept": kept,
+                "sel": sel,
+                "meta": {
+                    "split": self.split,
+                    "cohort_scope": scope,
+                    "single_cohort": bool(len(np.unique(self.cohort_index[sel])) == 1),
+                    "capture": capture.profile if capture is not None else "reference",
+                    "target_before_capture": capture is not None,
+                    "notes_retained": float(units_kept / max(1, self.note_lengths[sel].sum())),
+                    "no_notes": float(no_notes / n_tot),
+                    "obs_mode": obs_mode,
+                    "thin_mode": thin_mode,
+                    "dgp_mode": dgp["program_kind"],
+                    "program_kind": dgp["program_kind"],
+                    "program_label": dgp["program_label"],
+                    "program_sha256": dgp["program_sha256"],
+                    "bound_program_sha256": dgp["bound_program_sha256"],
+                    "program_tag": dgp["program_tag"],
+                    "program_columns": dgp["program_columns"],
+                    "library_attempts": dgp["library_attempts"],
+                    "is_null_hte": dgp["is_null_hte"],
+                    "revealed_columns": revealed,
+                    "n_ctx": eff_ctx,
+                    "n_q": eff_q,
+                    "p": int(X_ctx.shape[1]),
+                },
+            }
+
+        return project
 
 
 @torch.inference_mode()

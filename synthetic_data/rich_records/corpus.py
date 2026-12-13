@@ -23,8 +23,8 @@ import hashlib
 import json
 import math
 import os
-from collections import Counter, defaultdict, deque
-from concurrent.futures import ThreadPoolExecutor
+from collections import Counter, defaultdict
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -36,7 +36,7 @@ from .cohorts import CohortSpec, build_cohorts
 from .compose import COPIED, IMPORTED, Composer, words
 from .contract import CONTRACT_VERSION, MAX_DROP_FRACTION, NOTE_TYPES, SCHEMA_VERSION
 from .documented import documented_frame, documented_row, notes_meta
-from .prompts import PROMPT_VERSION, PromptState, build_messages, patient_header, repair_messages, timeline_entry
+from .prompts import requested_words, PROMPT_VERSION, PromptState, build_messages, patient_header, repair_messages, timeline_entry
 from .qc import CHECKS, check_note, code_problems, truth_for
 from .record import build_record, records_table
 from .simulate import SYMPTOMS, feature_loading, simulate_patient
@@ -202,10 +202,17 @@ _STYLES = {
 
 
 def source_profile(seed: int, cohort_id: str, index: int) -> tuple[int, str]:
-    """History before capture. Simulated practices of 100 charts share a writing convention."""
+    """Each 30-patient block contains three ten-patient practices in seeded order."""
     u = request_seed("history", seed, cohort_id, index) / (1 << 31)
-    style = request_seed("practice", seed, cohort_id, index // 100) % len(_STYLES)
-    return (365 if u < 0.70 else 730 if u < 0.95 else 1825), tuple(_STYLES)[style]
+    block, slot = divmod(index // 10, len(_STYLES))
+    styles = sorted(_STYLES, key=lambda name: request_seed("practice", seed, cohort_id, block, name))
+    return (365 if u < 0.70 else 730 if u < 0.95 else 1825), styles[slot]
+
+
+def _planned_words(plan, scale):
+    # Targets describe the intended style. Writer-specific calibration only affects the prompt.
+    narrative = sum(requested_words(s.target_words, scale) for s in plan.narrative_sections)
+    return plan.target_words - plan.planned_narrative_words() + narrative, narrative
 
 
 def render_patient(cohort: CohortSpec, index: int, cfg: GenerateConfig, writer) -> PatientResult:
@@ -248,7 +255,7 @@ def render_patient(cohort: CohortSpec, index: int, cfg: GenerateConfig, writer) 
             base = build_messages(state, plan, previous.get(plan.family), previous_day,
                                   length_scale=scale * cfg.length_scale(plan.note_type))
             if direction and not any(section.voice == "patient" for section in narr):
-                base[0]["content"] += "\nStyle for clinician prose only, subject to all fact and format rules: " + direction
+                base[-1]["content"] += "\nStyle for clinician prose only, subject to all fact and format rules: " + direction
             for attempt in range(1 + cfg.max_restarts):
                 messages = base
                 for repair in range(1 + cfg.max_repairs):
@@ -260,6 +267,7 @@ def render_patient(cohort: CohortSpec, index: int, cfg: GenerateConfig, writer) 
                     final = result
                     failed = [c for c, ok in result.checks.items() if not ok]
                     attempts.append({"attempt": attempt, "repair": repair, "failed": failed,
+                                     "completion_tokens": getattr(raw, "completion_tokens", None),
                                      "problems": [m for _c, m in result.problems]})
                     if result.passed:
                         passed = True
@@ -298,10 +306,11 @@ def render_patient(cohort: CohortSpec, index: int, cfg: GenerateConfig, writer) 
         copied = sum(words(s.block()) for s in plan.sections if s.source == COPIED)
         imported = sum(words(s.block()) for s in plan.sections if s.source == IMPORTED)
         qc_row = attempts_by_index.get(plan.index)
+        planned, narrative = _planned_words(plan, scale)
         notes_index.append({
             "patient_id": sim.patient_id, "note_index": plan.index, "day_from_index": plan.day,
             "note_type": plan.note_type, "subtype": plan.subtype, "family": plan.family,
-            "planned_words": plan.target_words, "planned_narrative_words": plan.planned_narrative_words(),
+            "planned_words": planned, "planned_narrative_words": narrative,
             "code_words": plan.code_words(), "copied_words": copied, "imported_words": imported,
             "rendered_words": words(text) if text is not None else None,
             "narrative_words": narrative_words,
@@ -489,28 +498,40 @@ def generate(cfg: GenerateConfig, writer, log=print) -> dict:
     log(f"{len(cohorts)} cohorts, {sum(sizes.values())} patients in {n_shards} shards; {len(pending)} shards to render")
     sharded = hasattr(writer, "shard")  # a CachedWriter: one cache file per shard
     # Keep a bounded number of shards in flight. A completed future owns the entire chart.
-    queue = deque()
-    def flush():
-        cohort, k, files, view, futs = queue[0]
-        results = [f.result() for f in futs]
-        if view is not writer:
-            view.close()
-        queue.popleft()
-        _write_shard(cohort, k, results, files, out)
-        kept = sum(r.kept for r in results)
-        log(f"{cohort.id} shard {k}: kept {kept}/{len(results)}")
-
+    workers = max(1, cfg.workers)
+    window = 2 + math.ceil(2 * workers / cfg.shard_size)
+    queue, active = {}, {}
+    pending = iter(pending)
     try:
-        with ThreadPoolExecutor(max_workers=max(1, cfg.workers)) as pool:
-            for c, k, lo, hi, files in pending:
-                view = writer.shard(f"{c.id}/part-{k:05d}") if sharded else writer
-                queue.append((c, k, files, view, [pool.submit(render_patient, c, i, cfg, view) for i in range(lo, hi)]))
-                if len(queue) >= 1 + math.ceil(max(1, cfg.workers) / cfg.shard_size):
-                    flush()
-            while queue:
-                flush()
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            while True:
+                while len(queue) < window:
+                    shard = next(pending, None)
+                    if shard is None:
+                        break
+                    c, k, lo, hi, files = shard
+                    key = (c.id, k)
+                    view = writer.shard(f"{c.id}/part-{k:05d}") if sharded else writer
+                    futures = [pool.submit(render_patient, c, i, cfg, view) for i in range(lo, hi)]
+                    queue[key] = (c, files, view, futures)
+                    active.update(dict.fromkeys(futures, key))
+                if not active:
+                    break
+                done, _ = wait(active, return_when=FIRST_COMPLETED)
+                for future in done:
+                    key = active.pop(future)
+                    future.result()  # surface exceptions as soon as a worker fails
+                    c, files, view, futures = queue[key]
+                    if any(f in active for f in futures):
+                        continue
+                    results = [f.result() for f in futures]  # preserve patient order in the shard
+                    if view is not writer:
+                        view.close()
+                    del queue[key]
+                    _write_shard(c, key[1], results, files, out)
+                    log(f"{c.id} shard {key[1]}: kept {sum(r.kept for r in results)}/{len(results)}")
     finally:
-        for _, _, _, view, _ in queue:
+        for _, _, view, _ in queue.values():
             if view is not writer:
                 view.close()
     manifest = build_manifest(out, cfg, cohorts, identity)
@@ -664,8 +685,9 @@ def plan_profile(question_ids=None, limit=None, patients_per_cohort: int = 200, 
             plans = Composer(sim, seed, imported_lab_share=share).build()
             patients.append({"patient_id": sim.patient_id, "cohort": cohort.id})
             for p in plans:
-                notes.append({"patient_id": sim.patient_id, "note_type": p.note_type, "words": p.target_words,
-                              "narrative_words": p.planned_narrative_words()})
+                planned, narrative = _planned_words(p, _STYLES[style][0])
+                notes.append({"patient_id": sim.patient_id, "note_type": p.note_type, "words": planned,
+                              "narrative_words": narrative})
             d = sim.diagnosis_day
             pre_days = d - sim.window_start
             post_days = -1 - d + 1

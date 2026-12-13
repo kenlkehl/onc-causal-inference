@@ -92,12 +92,12 @@ def request_key(payload: dict[str, Any]) -> str:
 def clean_text(text: str) -> str:
     """Return only visible text, including when the prompt opened the reasoning tag."""
     text = text or ""
-    if "<|channel|>" in text:
+    if "<|channel|>" in text.lower():
         # Discard analysis, tool calls, and incomplete channels, including truncated payloads.
         parts = []
         for channel in CHANNEL.finditer(text):
             if channel[1].lower() == "final":
-                parts.append(re.split(r"<\|(?:end|return|start|channel)\|>", text[channel.end():], 1)[0])
+                parts.append(re.split(r"<\|(?:end|return|start|channel)\|>", text[channel.end():], maxsplit=1, flags=re.IGNORECASE)[0])
         text = "\n".join(parts)
     text = THINK.sub("", text)
     return THINK_END.split(text)[-1].strip()
@@ -252,7 +252,7 @@ class OpenAIChatClient:
     def probe_skip_reasoning(self) -> None:
         """Check the actual template and response format without using the patient cache."""
         messages = self._messages([{"role": "user", "content": PROBE_PROMPT}])
-        self._generate(_payload(self.model, messages, 0, 0.0, 1.0, 1, self._extra()), strict=True)
+        self._generate(_payload(self.model, messages, 0, 0.0, 1.0, 16, self._extra()), strict=True)
 
     def _generate(self, payload: dict[str, Any], *, strict: bool = False) -> dict[str, Any]:
         """One uncached request. With ``skip_reasoning``, reasoning in the visible answer refuses the writer, and
@@ -265,10 +265,12 @@ class OpenAIChatClient:
         message = choice["message"]
         content = message.get("content") or ""
         separate = bool(message.get("reasoning_content") or message.get("reasoning"))
-        if self.skip_reasoning and (re.search(r"</?think>|<\|channel\|>analysis", content, re.IGNORECASE)
-                                    or (strict and separate)):
+        tagged = bool(re.search(r"</?think>|<\|channel\|>", content, re.IGNORECASE))
+        if self.skip_reasoning and (tagged or (strict and separate)):
             raise WriterRefused("The writer returned reasoning with --skip-reasoning enabled")
         visible = clean_text(content)
+        if strict and (not visible or choice.get("finish_reason") == "length" or visible.startswith("<")):
+            raise WriterRefused("The writer probe returned no complete visible answer")
         if not visible:
             raise RuntimeError("The writer returned no visible answer. Check the template and token limit.")
         record = {
@@ -278,7 +280,7 @@ class OpenAIChatClient:
             "completion_tokens": int(usage.get("completion_tokens") or 0),
             "served_model": str(data.get("model") or ""),
         }
-        if self.skip_reasoning and separate:
+        if separate or tagged:
             record["reasoning_dropped"] = True
         return record
 
@@ -441,8 +443,8 @@ class DatabricksGatewayClient:
         body = self.body(messages, max_tokens)
         key = request_key({"api": "anthropic_messages", "body": body, "seed": int(seed)})
         cached = self._cache.get(key)
-        if cached is not None:
-            return Completion(cached["text"], cached["finish_reason"], cached["prompt_tokens"],
+        if cached is not None and (visible := clean_text(cached.get("text") or "")):
+            return Completion(visible, cached["finish_reason"], cached["prompt_tokens"],
                               cached["completion_tokens"], True)
         data = self._request(body)
         served = str(data.get("model") or "")
@@ -459,6 +461,8 @@ class DatabricksGatewayClient:
             "served_model": served,
             "usage": usage,
         }
+        if not record["text"]:
+            raise GatewayError("The gateway returned no visible answer")
         self._cache.put(key, record)
         return Completion(record["text"], record["finish_reason"], record["prompt_tokens"],
                           record["completion_tokens"], False)

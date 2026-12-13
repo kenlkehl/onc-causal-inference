@@ -141,10 +141,11 @@ INSURANCE_MENTIONS = {
 
 # A goal of securing a ride, or its explicit absence, can coexist with a barrier.
 # Exclude only that mention so a separate denial in the same sentence still fails QC.
-_TRANSPORT_AVAILABLE = "".join(
-    rf"(?<!\b{cue}\s)" for cue in
-    ("securing", "obtaining", "finding", "to secure", "to obtain", "needs", "lacks", "without", "no")
-) + r"\breliable transportation\b"
+_TRANSPORT_AVAILABLE = (
+    r"(?<!\bnot )(?<!\bno )(?<!\bwithout )(?<!\bdifficulty )"
+    r"\b(?:has|reports|confirms|confirmed|with)\s+(?:access to\s+)?reliable transportation\b"
+    r"|\breliable transportation (?:is )?(?:available|confirmed|in place)\b"
+)
 
 # Contradiction patterns for generic concepts: (affirmation regexes, denial regexes).
 CONDITION_PATTERNS = {
@@ -199,7 +200,7 @@ CONDITION_PATTERNS = {
     "transport_barrier": (
         (r"\btransportation barriers?\b", r"\bno (?:reliable )?(?:ride|transportation)\b",
          r"\bdifficulty getting to (?:clinic|appointments)\b"),
-        (r"\bno transportation barriers?\b", _TRANSPORT_AVAILABLE),
+        (r"\b(?:no|denies) transportation barriers?\b", _TRANSPORT_AVAILABLE),
     ),
     "financial_distress": (
         (r"\bfinancial distress\b", r"\bdifficulty affording\b", r"\bcannot afford\b", r"\bcan't afford\b"),

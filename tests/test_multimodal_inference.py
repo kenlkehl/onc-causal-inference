@@ -184,3 +184,74 @@ def test_host_embeddings_and_streamed_cuda_predictions(checkpoint, monkeypatch):
     for b, r in zip(longitudinal._fit_sentence_concepts(batch, 5, max_pool=32),
                     longitudinal._fit_sentence_concepts(resident, 5, max_pool=32), strict=True):
         torch.testing.assert_close(b, r)
+
+
+def test_inconsistent_modalities_are_rejected(tmp_path):
+    ctx, q = tmp_path / "c.parquet", tmp_path / "q.parquet"
+    pq.write_table(pa.table({"patient_id": [1, 2], "notes": [[], []], "vitals": [[], []],
+                             "treatment_indicator": [0, 1], "outcome_indicator": [1, 0]}), ctx)
+    pq.write_table(pa.table({"patient_id": [3], "notes": [[]]}), q)
+    with pytest.raises(ValueError, match="vitals"):
+        _read_inputs(ctx, q, False)
+    _read_inputs(ctx, q, True)
+
+
+def test_repeated_occurrences_trigger_chunking(monkeypatch):
+    from oci.longitudinal import model, note_numbers as numbers
+    embs = torch.eye(2)
+    ids = torch.arange(12) % 2
+    patients = torch.arange(12) // 4
+    sentence = model.SentenceBatch(embs, ids, patients, 3)
+    nb = numbers.NumberMentionBatch(embs, ids, torch.arange(12).float(), patients,
+                                    torch.arange(12).float() / 12, ids, 3)
+    expected = model._project_sentence_maxsim(sentence, embs)
+    expected_num = numbers.fit_and_project_num_km(nb, nb, 2)
+    monkeypatch.setattr(model, "MAXSIM_BLOCK", 3)
+    monkeypatch.setattr(numbers, "MAXSIM_BLOCK", 3)
+    project = numbers._project_mentions_to_matrix
+
+    def check(*args, **kwargs):
+        assert kwargs["emb_index"] is not None
+        return project(*args, **kwargs)
+
+    monkeypatch.setattr(numbers, "_project_mentions_to_matrix", check)
+    torch.testing.assert_close(model._project_sentence_maxsim(sentence, embs), expected)
+    torch.testing.assert_close(numbers.fit_and_project_num_km(nb, nb, 2), expected_num, equal_nan=True)
+
+
+def test_overlap_uses_exported_precision_and_inactive_encoder_does_not_warn(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import warnings
+    from oci.longitudinal import multimodal_predict as predict
+
+    props = np.array([0.04999999999, 0.95000000001, 0.01, 0.99])
+    result = SimpleNamespace(prop=props, mu0=props, mu1=props, cate=props, mu0_sd=props, mu1_sd=props)
+    method = SimpleNamespace(model=SimpleNamespace(temporal_encoder=object(),
+                                                   model_cfg=SimpleNamespace(temporal_chunk_size=10)),
+                             uses_note_stream=False, encodings=SimpleNamespace(),
+                             predict=lambda data: [result])
+    monkeypatch.setattr(predict, "MultimodalTabularPFNMethod", lambda **kw: method)
+    monkeypatch.setattr(predict, "_read_inputs", lambda *args: (object(), pa.array(range(4))))
+    out = tmp_path / "predictions.parquet"
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        predict.predict_multimodal(tmp_path, None, None, out, notes_only=True, temporal_batch_size=1)
+    assert pq.read_table(out)["outside_overlap"].to_pylist() == [False, False, True, True]
+
+
+def test_longitudinal_context_has_its_own_temporal_batch():
+    from types import SimpleNamespace
+    from oci.evaluation.sealed_fm_methods import multimodal_pfn_learned_columns
+
+    calls = []
+
+    def encode(rows, note_stream):
+        calls.append((rows, note_stream))
+        return torch.full((len(rows), 1), sum(rows))
+
+    model = SimpleNamespace(centers=torch.zeros(1), temporal_encoder=encode)
+    stream = SimpleNamespace(slice_patients=lambda a, b: (a, b))
+    ctx, query = multimodal_pfn_learned_columns(model, [1, 2, 3, 100, 200], stream, 3, 2,
+                                                 notes_only=False, uses_note_stream=True)
+    assert calls == [([1, 2, 3], (0, 3)), ([100, 200], (3, 5))]
+    assert ctx[0, 0] == 6 and query[0, 0] == 300

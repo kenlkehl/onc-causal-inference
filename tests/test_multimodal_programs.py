@@ -802,7 +802,7 @@ def test_programs_round01_presets_are_the_2026_12_09_recipe_with_the_library():
         "rich_longitudinal_prob": 0.40,
         "rich_within_cohort_prob": 0.65,
         "rich_note_presence_prob": 0.35,
-        "rich_capture_prob": 0.65,
+        "rich_capture_prob": 0.15,
         # contexts up to 20,000 patients (Stream B, encoded live, up to 5,000)
         "context_size": 20000,
         "simulated_max_context": 5000,

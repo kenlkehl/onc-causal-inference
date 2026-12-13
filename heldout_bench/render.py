@@ -19,6 +19,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import hashlib
+import math
 from typing import Callable
 
 from heldout_bench.prompts import note_messages, repair_messages
@@ -32,7 +33,7 @@ from heldout_bench.qc import (
     ordering_ok,
     parse_sections,
 )
-from heldout_bench.scaffold import LAB_LABELS, NoteSpec, NotePlan
+from heldout_bench.scaffold import LAB_LABELS, NOTE_TYPES, NoteSpec, NotePlan
 from heldout_bench.transport import ChatClient
 from heldout_bench.world import DEFICITS
 
@@ -51,6 +52,17 @@ class RenderSettings:
     #: or, for a note type listed in ``narrative_length_scale_type`` (sorted ``(type, scale)`` pairs), its scale.
     narrative_length_scale: float = 1.0
     narrative_length_scale_type: tuple[tuple[str, float], ...] = ()
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.narrative_length_scale) or self.narrative_length_scale <= 0:
+            raise ValueError("narrative_length_scale must be finite and positive")
+        seen = set()
+        for name, scale in self.narrative_length_scale_type:
+            if name in seen:
+                raise ValueError(f"Duplicate narrative length scale for {name!r}")
+            seen.add(name)
+            if name not in NOTE_TYPES or not math.isfinite(scale) or scale <= 0:
+                raise ValueError(f"Invalid narrative length scale for {name!r}: {scale}")
 
     def length_scale(self, note_type: str) -> float:
         return dict(self.narrative_length_scale_type).get(note_type, self.narrative_length_scale)

@@ -14,6 +14,7 @@ section's facts and neutral filler; it exists for tests and offline pilots of th
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -37,6 +38,23 @@ ACCEPTED_FAMILIES = {
 }
 REFUSED_FAMILIES = re.compile(r"claude|anthropic|opus|sonnet|haiku|inkling", re.IGNORECASE)
 FAKE_WRITER_VERSION = "rich_records_fake_writer_v1"
+
+
+class WriterText(str):
+    """A string with optional usage from the API, preserved across cache hits."""
+
+    def __new__(cls, text, completion_tokens=None):
+        if not isinstance(text, str) or not text.strip():
+            raise WriterError("writer returned no visible text")
+        obj = super().__new__(cls, text)
+        obj.completion_tokens = completion_tokens
+        return obj
+
+
+def _entry(key, response):
+    if not isinstance(response, str) or not response.strip():
+        raise WriterError("writer returned no visible text")
+    return {"key": key, "response": response, "completion_tokens": getattr(response, "completion_tokens", None)}
 
 
 class WriterRefused(ValueError):
@@ -72,7 +90,7 @@ def writer_family(*names: str) -> str:
 class WriterSettings:
     temperature: float = 0.7
     top_p: float = 0.95
-    max_tokens: int = 2048
+    max_tokens: int = 3072
     request_extra: dict = field(default_factory=dict)
     enable_thinking: bool = False
 
@@ -150,8 +168,7 @@ class HTTPWriter:
         return self.identity()
 
     def identity(self) -> dict:
-        return {"kind": "openai_chat", "family": self.family, "model": self.model,
-                "served": self.served, "servers": len(self.base_urls)}
+        return self.cache_identity()
 
     def cache_identity(self) -> dict:
         return {"kind": "openai_chat", "family": self.family, "model": self.model, "served": self.served}
@@ -197,14 +214,19 @@ class HTTPWriter:
                 if data.get("model") and data["model"] != self.model:
                     raise WriterRefused(f"expected {self.model!r}, server returned {data['model']!r}")
                 message = (data.get("choices") or [{}])[0].get("message") or {}
-                return str(message.get("content") or "")
+                content = message.get("content")
+                if isinstance(content, str) and content.strip():
+                    return WriterText(content, (data.get("usage") or {}).get("completion_tokens"))
+                reasoning = message.get("reasoning_content") or message.get("reasoning")
+                last_error = "reasoning only" if reasoning else "empty content"
             except urllib.error.HTTPError as exc:
                 last_error = f"HTTP {exc.code}"
                 if exc.code < 500 and exc.code != 429:
                     raise WriterError(f"the writer server refused the request ({last_error})") from exc
             except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
                 last_error = type(exc).__name__
-            time.sleep(min(60.0, 2.0 ** attempt))
+            if attempt + 1 < self.retries:
+                time.sleep(min(60.0, 2.0 ** attempt))
         raise WriterError(f"the writer request failed after {self.retries} attempts ({last_error})")
 
 
@@ -335,8 +357,9 @@ class CachedWriter:
         if not path.exists():
             return None
         try:
-            return json.loads(path.read_text())["response"]
-        except (OSError, ValueError, KeyError):
+            row = json.loads(path.read_text())
+            return WriterText(row["response"], row.get("completion_tokens"))
+        except (OSError, ValueError, KeyError, TypeError, WriterError):
             return None
 
     def _count(self, hit: bool) -> None:
@@ -363,7 +386,7 @@ class CachedWriter:
         path = self.cache_dir / key[:2] / f"{key}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(f".tmp{os.getpid()}.{threading.get_ident()}")
-        tmp.write_text(json.dumps({"key": key, "response": response}, ensure_ascii=False))
+        tmp.write_text(json.dumps(_entry(key, response), ensure_ascii=False))
         os.replace(tmp, path)
         self._count(False)
         return response
@@ -382,6 +405,7 @@ class ShardCache:
         self.path = parent.cache_dir / "shards" / f"{name}.jsonl" if parent.cache_dir else None
         self._entries: dict[str, str] | None = None
         self._handle = None
+        self._clean_end = 0
         self._lock = threading.Lock()
 
     def __getattr__(self, name):
@@ -391,13 +415,39 @@ class ShardCache:
         if self._entries is None:
             self._entries = {}
             if self.path.exists():
-                for line in self.path.read_text(encoding="utf-8").splitlines():
-                    try:
-                        row = json.loads(line)
-                        self._entries[row["key"]] = row["response"]
-                    except (ValueError, KeyError, TypeError):
-                        continue
+                with self.path.open("rb") as source:
+                    fcntl.flock(source, fcntl.LOCK_SH)
+                    for line in source:
+                        try:
+                            row = json.loads(line.decode("utf-8"))
+                            self._entries[row["key"]] = WriterText(row["response"], row.get("completion_tokens"))
+                        except (ValueError, KeyError, TypeError, WriterError):
+                            continue
         return self._entries
+
+    @staticmethod
+    def _repair_tail(handle, end: int) -> None:
+        """With the append lock held, preserve complete records and remove only a torn final line."""
+        handle.seek(end - 1)
+        if handle.read(1) == b"\n":
+            return
+        # Back up one chunk at a time until the final record's start.
+        start = end
+        while start:
+            size = min(8192, start)
+            start -= size
+            handle.seek(start)
+            pos = handle.read(size).rfind(b"\n")
+            if pos >= 0:
+                start += pos + 1
+                break
+        handle.seek(start)
+        try:
+            json.loads(handle.read().decode("utf-8"))
+        except ValueError:  # includes UnicodeDecodeError
+            handle.truncate(start)
+        else:
+            handle.write(b"\n")
 
     def complete(self, request: WriterRequest) -> str:
         if self.path is None:
@@ -411,13 +461,22 @@ class ShardCache:
             self.parent._count(True)
             return cached
         response = self.parent.writer.complete(request)
-        line = json.dumps({"key": key, "response": response}, ensure_ascii=False) + "\n"
+        line = json.dumps(_entry(key, response), ensure_ascii=False) + "\n"
         with self._lock:
             if self._handle is None:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
-                self._handle = self.path.open("a", encoding="utf-8")
-            self._handle.write(line)
-            self._handle.flush()
+                self._handle = self.path.open("a+b")
+            handle = self._handle
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                end = handle.seek(0, os.SEEK_END)
+                if end and end != self._clean_end:
+                    self._repair_tail(handle, end)
+                handle.write(line.encode("utf-8"))
+                handle.flush()
+                self._clean_end = handle.tell()
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
             self._load()[key] = response
         self.parent._count(False)
         return response
@@ -428,6 +487,7 @@ class ShardCache:
                 os.fsync(self._handle.fileno())
                 self._handle.close()
                 self._handle = None
+                self._clean_end = 0
             self._entries = None
 
 

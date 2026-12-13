@@ -453,9 +453,11 @@ def test_joined_gemma_markers_restore_only_missing_line_breaks():
     sections, errors = parse_sections(text, keys)
     assert not errors and sections == {"findings": "No change.", "impression": "Stable."}
     assert parse_sections("<<<call>>>\nCall back?<<<end>>>", ["call"])[0] == {"call": "Call back?"}
+    assert parse_sections(text.removesuffix(">"), keys)[0] == sections
+    assert parse_sections('<<<call>>>\n"Stable."<<<end>>', ["call"])[0] == {"call": '"Stable."'}
     for bad in (
         text.removesuffix("<<<end>>>"),
-        text.removesuffix(">"),
+        text.removesuffix(">>"),
         text + "\nMore words.",
         text.replace("Stable.", ""),
         text.replace(".<<<impression>>>", " <<<impression>>>"),
@@ -759,6 +761,9 @@ def test_qc_checks_weight_loss_adl_help_and_outside_care(patients):
     barrier = dict(truth.conditions, transport_barrier=1)
     assert not flagged("Her goals include securing reliable transportation to clinic.", conditions=barrier)
     assert not flagged("He has no reliable transportation.", conditions=barrier)
+    for cue in ("does not have", "Lack of", "arranging", "establishing", "requires", "difficulty with"):
+        assert not flagged(f"{cue} reliable transportation.", conditions=barrier)
+    assert flagged("Denies transportation barriers.", conditions=barrier)
     assert flagged("He has reliable transportation to clinic.", conditions=barrier)
     assert flagged("She reports no transportation barriers.", conditions=barrier)
     assert flagged("After help securing reliable transportation, he now has reliable transportation.",
@@ -900,3 +905,98 @@ def test_mixed_http_writers_stay_patient_stable_and_cache_by_served_model(tmp_pa
             MixedWriter(b, a, 0.5, 67).connect()
         with pytest.raises(WriterRefused):
             HTTPWriter([g.url], gemma, WriterSettings(request_extra={"model": "other"})).request_body([], 1)
+
+
+@pytest.mark.parametrize("tail", [b'{"key":"x"', b'{"key":"x","response":"\xe2\x80'])
+def test_torn_shard_then_new_miss_is_durable(tmp_path, tail):
+    from synthetic_data.rich_records.writer import CachedWriter, WriterError, WriterText
+
+    class Echo(FakeWriter):
+        def complete(self, request):
+            return WriterText("café", 12) if request.seed else " "
+
+    writer = CachedWriter(Echo(), tmp_path)
+    shard = writer.shard("partial")
+    shard.path.parent.mkdir(parents=True)
+    prefix = b'{"key":"old","response":"ok"}\n'
+    shard.path.write_bytes(prefix + tail)
+    with pytest.raises(WriterError):
+        shard.complete(WriterRequest([], 0))
+    assert shard.path.read_bytes() == prefix + tail
+    request = WriterRequest([], 1)
+    shard.complete(request)
+    shard.close()
+    assert [json.loads(line)["response"] for line in shard.path.read_text().splitlines()] == ["ok", "café"]
+    again = writer.shard("partial")
+    result = again.complete(request)
+    assert result == "café" and result.completion_tokens == 12 and writer.hits == 1
+    again.close()
+
+
+@pytest.mark.parametrize("message", [{"content": "  "}, {"content": None, "reasoning_content": "hidden"}])
+def test_http_blank_never_cached(tmp_path, monkeypatch, message):
+    import io
+    from synthetic_data.rich_records.writer import CachedWriter, WriterError
+    monkeypatch.setattr("urllib.request.urlopen", lambda *args, **kwargs: io.BytesIO(
+        json.dumps({"choices": [{"message": message}]}).encode()))
+    writer = HTTPWriter(["http://example.test"], "Qwen/Qwen3-32B", WriterSettings(), retries=1)
+    writer.model = writer.requested_model
+    with pytest.raises(WriterError):
+        CachedWriter(writer, tmp_path).shard("failed").complete(WriterRequest([], 0))
+    assert not list(tmp_path.rglob("*.jsonl"))
+
+
+def test_mixed_identity_replica_invariant(monkeypatch):
+    from synthetic_data.rich_records.writer import MixedWriter
+    monkeypatch.setattr(HTTPWriter, "_get", lambda self, url: {"data": [{"id": self.requested_model}]})
+
+    def identity(n):
+        members = [HTTPWriter(["http://example.test"] * n, model, WriterSettings())
+                   for model in ("nvidia/Nemotron-3.5", "nvidia/Gemma-4-31B")]
+        return MixedWriter(*members, 0.5, 123).connect()
+    assert identity(1) == identity(4)
+
+
+def test_source_styles_are_balanced_for_small_pilots():
+    from collections import Counter
+    from synthetic_data.rich_records.corpus import source_profile
+    assert sorted(Counter(source_profile(321, "lung_q01", i)[1] for i in range(30)).values()) == [10] * 3
+
+
+def test_remote_history_does_not_change_one_year_features(cohort):
+    from synthetic_data.rich_records.documented import documented_row, notes_meta
+    from synthetic_data.rich_records.record import build_record
+    import numpy as np
+
+    sim = simulate_patient(cohort, 3, SEED)
+    plans = Composer(sim, SEED).build()
+    record = build_record(sim, [(plan.day, "") for plan in plans])
+    # No recent discharge. An old inpatient stay and a dense remote workup
+    # must not supply a discharge time or inflate the recent burst measures.
+    record["encounters"] = [e for e in record["encounters"] if e["setting"] != "inpatient"]
+    meta = notes_meta(plans)
+    before = documented_row(record, sim.static, meta, sim.features)
+    days = range(-600, -580)
+    for name in ("labs", "notes", "vitals", "encounters"):
+        record[name] = [dict(record[name][0], day_from_index=d) for d in days] + record[name]
+    record["encounters"][0]["setting"] = "inpatient"
+    meta = [dict(meta[0], day=d) for d in days for _ in range(10)] + meta
+    after = documented_row(record, sim.static, meta, sim.features)
+    for name in ("days_since_discharge", "pro_completion_rate", "lab_burst_14d", "note_burst_14d",
+                 "cross_modal_burst_7d"):
+        np.testing.assert_equal(before[name], after[name])
+
+
+def test_emergency_budget_renews_by_year(cohort):
+    from collections import Counter
+    totals = []
+    for index in range(50):
+        sim = simulate_patient(cohort, index, SEED, history_days=1825)
+        per_year = Counter((-v.day - 1) // 365 for v in sim.visits if v.kind == "emergency")
+        assert max(per_year.values(), default=0) <= 9
+        totals.append(sum(per_year.values()))
+        for year in range(1, 5):
+            calls = [v for v in sim.visits if v.kind == "phone" and v.subtype != "result_notification"
+                     and (-v.day - 1) // 365 == year]
+            assert len(calls) <= 2
+    assert max(totals) > 9

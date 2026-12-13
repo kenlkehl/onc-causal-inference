@@ -28,10 +28,17 @@ cancers. The nine default monitoring questions have their own size allocation.
 
 Even at the QC limit each 25,000-patient question and the pooled monitor can hold
 20,000 context and 128 query patients. Only two training questions support that
-size alone. Sampling a proposed cohort uniformly and falling back to the full
-training split when it is too small preserves large studies. The chance of a
-single-cohort episode still depends on size. The distribution is a design choice,
-not an estimate of clinical prevalence.
+size alone. For each study the trainer draws a context size on a log scale,
+then chooses a question (32.5%), a cancer (32.5%) or the entire split (35%).
+Only pools large enough for both context and queries qualify. Smaller eligible
+pools receive weight proportional to the inverse square root of size, capped
+at four times the weight of the largest eligible pool. If no pool qualifies
+in the chosen category, the study uses the split.
+
+Split studies allocate equal numbers to each question, distribute remainders
+randomly and reallocate any shortfall to questions with spare capacity.
+A final shuffle mixes questions before separating context and query patients.
+These sampling probabilities are design choices for training.
 
 ## Rendering
 
@@ -60,13 +67,18 @@ default. PILOT_N, WORKERS, OUTPUT, PYTHON and GEMMA_SHARE can be overridden.
 The writer settings and model names, all cohort sizes and the source code digest
 are part of the run identity. Use the same arguments and output directory to
 resume. If a Spot VM is reclaimed, bring up the same model on a replacement,
-restore the tunnel and resume. Finished shards are verified, and the cache stores
-individual responses by model, settings and request. Never point two concurrent
+restore the tunnel and resume. The number of replicas may change. Each completed
+shard is verified independently. The cache stores individual responses by model,
+settings and request. A partial last line after preemption cannot corrupt the next
+response. Never point two concurrent
 generation jobs at the same output.
 
 The pilot report counts distinct notes sent to each writer, retries and restarts,
-charts retained, and final QC failures by check. It reads the note index, QC log
-and completion markers. It can also summarize a failed run or completed shards
+charts retained, and final QC failures by check. The `by_source` section groups
+patients by writer, history, style and their combinations. Mean repair counts
+and completion tokens include attempts on dropped charts. Token means are null
+where the API or a historical cache omitted usage. The report reads the note
+index, QC log and completion markers. It can also summarize a failed run or completed shards
 of a partial run. A failed cohort blocks the corpus manifest even if the overall
 drop rate across cohorts is low.
 
@@ -78,8 +90,12 @@ drop rate across cohorts is low.
 * With `--vary-documentation`, 70%, 25% and 5% of patients in expectation have
   one, two and five years of simulated source history. Longer histories extend
   background care before the diagnosis. They do not establish five years of
-  active cancer care. Blocks of 100 patients within each question share a writing
-  convention. Concise, standard and narrative styles vary clinician prompts,
+  active cancer care. Emergency visits have a separate cap of nine per year
+  counting back from the index. Older years have sparser routine care and
+  stable baseline creatinine drift. Burst measures, discharge recency and PRO
+  completion use the final 365 days. Each consecutive group of 30 patients
+  contains three practices of ten, with the three styles assigned in seeded
+  order. Concise, standard and narrative styles vary clinician prompts,
   requested narrative lengths and the fraction of lab results imported as tables.
   No style instruction overrides a clinical fact.
 * Shard completion files record the writer, history days and style by patient in
@@ -112,7 +128,8 @@ before restarting. Run only one launcher for this project at a time.
 
 The VM uses the default VPC, one gVNIC, a CUDA Ubuntu Advanced Compute Image
 and a disposable Hyperdisk. The eight writers run independently within one
-host. This configuration assumes the single network interface is sufficient
+host. The startup script downloads each model once, then starts a separate
+systemd service per GPU with automatic restart on failure. This configuration assumes the single network interface is sufficient
 in the target project. No multi-host networking or firewall rules are created.
 See [Google's A4 provisioning guide](https://docs.cloud.google.com/compute/docs/gpus/create-gpu-vm-a3u-a4).
 The launcher prints an SSH forwarding command and an early deletion command.
@@ -150,17 +167,29 @@ treatment and outcome draws. This remains a simulator of causal effects based on
 documented information. The latent state can affect those risks through that
 information. A separate random stream then changes which evidence reaches the PFN.
 It leaves the selected patients, mechanism, treatment, outcome and simulated
-query risks fixed. Existing pre-binding note thinning remains a separate operation.
+query risks fixed. Two mutually exclusive experiments vary what the model sees.
 
-In Round 1, `--rich-capture-prob 0.65` applies to notes-only and longitudinal
-training studies. Explicitly documented studies retain their own extraction
-experiment. The monitoring run retains its prior sampling rules. Set the
-probability to zero to disable the additional training perturbation.
+* In 35% of studies the trainer thins notes before assigning the causal program.
+  It excludes columns computed from note cadence and cross-modal counts.
+* In 15% of notes-only and longitudinal studies the trainer masks parts of the
+  record after assigning the causal program. The resulting full-chart effect
+  can be unidentifiable from the retained evidence. These studies train the
+  encoder with the tabular head frozen. Set `--rich-capture-prob 0` to omit
+  this robustness experiment. The explicitly documented view and monitoring
+  studies use their own observation rules.
+
+With training workers enabled, one background thread decodes the next study,
+filters feeds and computes structured summaries. GPU projection runs in the
+training process on the calling thread. This bounds queued output at one
+additional study per rank.
+
 The four equally likely practice profiles are referral, ambulatory, limited feeds
 and fragmented care. A study shares its history ceiling, note types and feed
-availability. Patients vary around that policy. In fragmented care, the observed
-fraction also depends on access barriers and functional status. The training
-policies are proposed stresses and can be varied in later experiments.
+availability. Patients vary around that policy. Fragmented care draws a new
+subset of drivers from access, functional status, frailty, emergency use and
+age, with variable directions and strengths. Ambulatory records omit acute
+encounters and linked laboratory and vital-sign days. Lab panels from a single
+day stay together.
 
 Every text channel uses the retained notes. The summaries, presence features,
 inter-event gaps and temporal inputs use only the visible events. Study-level
@@ -188,8 +217,8 @@ training does not use.
 | View | Intervention |
 |---|---|
 | delayed_export | Remove the last 21 days of notes, 45 days of encounters and seven days of other feeds. |
-| referral_packet | Keep the last three oncology or diagnostic notes and last lab, vital and PRO events. Exclude encounters. |
-| incomplete_documentation | Remove lines about functional status, falls, finances, transportation and insurance. An earlier recorded ECOG may appear as copied history in a later progress note. Omit structured days −120 through −31. |
+| referral_packet | Keep the last three oncology or diagnostic notes and all events on the latest available day for each lab, vital and PRO feed. Exclude encounters. |
+| incomplete_documentation | Remove sentences about functional status, falls, finances, transportation and insurance. A later progress note may repeat an earlier documented score. Omit structured days −120 through −31. |
 
 A retained note can summarize events outside the export window. Losing a lab feed
 does not erase values in narrative text. The text intervention removes matching

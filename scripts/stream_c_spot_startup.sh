@@ -26,13 +26,35 @@ for attempt in {1..60}; do
 done
 nvidia-smi
 [[ $(nvidia-smi -L | grep -c '^GPU ') == "${#models[@]}" ]] || exit 1
+# Populate the shared cache once per distinct model before starting replicas.
+runuser -u streamwriter -- vllm-env/bin/python - "${models[@]}" <<'PY'
+import sys
+import time
+from huggingface_hub import snapshot_download
+
+for model in dict.fromkeys(sys.argv[1:]):
+    for attempt in range(4):
+        try:
+            snapshot_download(model, ignore_patterns=["*.bin", "*.pt", "*.gguf", "original/*"])
+            break
+        except Exception:
+            if attempt == 3:
+                raise
+            time.sleep(15 * 2**attempt)
+PY
 for gpu in "${!models[@]}"; do
+  backend=()
+  if [[ ${#models[@]} == 8 && ${models[gpu]} == "$nemotron" ]]; then
+    backend=(--moe-backend flashinfer_cutedsl)
+  fi
   # Local, single-GPU replicas share the on-disk model cache. Use distinct vLLM rendezvous ports.
-  runuser -u streamwriter -- env PATH="/home/streamwriter/vllm-env/bin:/usr/local/cuda/bin:$PATH" \
+  systemd-run --unit="stream-c-gpu-$gpu" --uid=streamwriter --working-directory=/home/streamwriter \
+    --property=Restart=on-failure --property=RestartSec=15s \
+    --property="StandardOutput=append:/var/log/stream-c-gpu-$gpu.log" --property=StandardError=inherit \
+    /usr/bin/env HOME=/home/streamwriter MAX_JOBS=24 PATH="/home/streamwriter/vllm-env/bin:/usr/local/cuda/bin:$PATH" \
     CUDA_VISIBLE_DEVICES="$gpu" CUDA_HOME=/usr/local/cuda VLLM_PORT="$((29000 + 100 * gpu))" \
     VLLM_HOST_IP=127.0.0.1 HF_HUB_DISABLE_TELEMETRY=1 VLLM_NO_USAGE_STATS=1 \
-    vllm-env/bin/vllm serve "${models[gpu]}" --host 127.0.0.1 --port "$((8000 + gpu))" --max-model-len 16384 \
+    /home/streamwriter/vllm-env/bin/vllm serve "${models[gpu]}" --host 127.0.0.1 --port "$((8000 + gpu))" --max-model-len 16384 \
     --gpu-memory-utilization 0.93 --max-num-seqs 32 --limit-mm-per-prompt '{"image":0,"video":0}' \
-    --no-enable-log-requests >>"/var/log/stream-c-gpu-$gpu.log" 2>&1 &
+    "${backend[@]}" --no-enable-log-requests
 done
-wait -n
