@@ -774,6 +774,14 @@ def extract_note_timeline_and_cadence_features(
     return np.concatenate([base16, cad10], axis=0)
 
 
+def _most_frequent(counts: Counter[str], top_k: int, min_count: int) -> list[str]:
+    """The ``top_k`` most frequent names with at least ``min_count`` patients, ties broken by name, so the
+    vocabulary does not depend on the order the records were loaded in."""
+
+    ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:top_k]
+    return [name for name, count in ranked if count >= min_count]
+
+
 def fit_v23_factor_vocab(
     train_records: dict[str, dict[str, list[dict[str, Any]]]],
     *,
@@ -810,9 +818,9 @@ def fit_v23_factor_vocab(
                     agent_cnt[aname] += 1
                     seen_a.add(aname)
 
-    biomarkers = [k for k, c in bio_pos_cnt.most_common(top_k_biomarkers) if c >= eff_min]
-    neg_biomarkers = [k for k, c in bio_neg_cnt.most_common(top_k_neg_biomarkers) if c >= eff_min]
-    agents = [k for k, c in agent_cnt.most_common(top_k_agents) if c >= eff_min]
+    biomarkers = _most_frequent(bio_pos_cnt, top_k_biomarkers, eff_min)
+    neg_biomarkers = _most_frequent(bio_neg_cnt, top_k_neg_biomarkers, eff_min)
+    agents = _most_frequent(agent_cnt, top_k_agents, eff_min)
 
     names: list[str] = []
     is_binary: list[bool] = []

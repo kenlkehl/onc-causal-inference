@@ -342,6 +342,13 @@ def test_v23_dual_format_extraction_parser_and_train_only_vocab(tmp_path):
     assert "PD-L1" in vocab["biomarkers"]  # PDL1 alias normalized to PD-L1
     assert "RARE_TEST_GENE" not in vocab["biomarkers"]
 
+    # Tied counts are ordered by name, whatever order the records arrive in
+    tied = {f"S{i}": {"biomarkers": [{"biomarker": gene, "result": "positive"} for gene in genes]}
+            for i, genes in enumerate((["KRAS", "ALK"], ["ALK", "KRAS"], ["BRAF"], ["BRAF"]))}
+    forward = fit_v23_factor_vocab(tied, min_count=2, top_k_biomarkers=2)
+    backward = fit_v23_factor_vocab(dict(reversed(list(tied.items()))), min_count=2, top_k_biomarkers=2)
+    assert forward == backward and forward["biomarkers"] == ["ALK", "BRAF"]
+
     age, sex = parse_demographics_from_notes([{"text": "Patient is a 68-year-old female with lung cancer."}])
     assert age == 68.0 and sex == 1.0
     vec, cg_id = featurize_v23_patient(loaded_pq["P1"], vocab, age_years=age, sex_female=sex)
