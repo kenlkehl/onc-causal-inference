@@ -51,6 +51,10 @@ def _read(out: Path, cohort: str, kind: str) -> list[dict]:
 
 def test_layout_counts_and_manifest(corpus):
     out, cfg, m = corpus
+    cache = [p.relative_to(out / "cache") for p in (out / "cache").rglob("*") if p.is_file()]
+    done = sorted(p.relative_to(out / "cohorts") for p in (out / "cohorts").glob("*/done/part-*.json"))
+    assert sorted(Path(p.parts[1], "done", p.name).with_suffix(".json") for p in cache) == done  # one file a shard
+    assert all(p.parts[0] == "shards" and p.suffix == ".jsonl" for p in cache)
     assert m["schema_version"] == "rich_records_v1" and m["contract_version"] == "record_realism_v1"
     assert m["writer"]["family"] == "fake"
     assert m["counts"]["patients_planned"] == 40 and m["counts"]["patients_kept"] == 40

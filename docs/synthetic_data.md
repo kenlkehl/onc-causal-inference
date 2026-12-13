@@ -222,7 +222,7 @@ OUT/cohorts/{question_id}/qc/part-NNNNN.jsonl             every attempt of every
 OUT/cohorts/{question_id}/done/part-NNNNN.json            shard marker with file hashes and QC counts
 OUT/oracle/{question_id}/cohort_oracle.json        disease-feature loadings on the latent burden
 OUT/oracle/{question_id}/part-NNNNN.parquet        latent truth per patient (true_* columns)
-OUT/cache/                                         writer response cache
+OUT/cache/shards/{question_id}/part-NNNNN.jsonl    writer responses of one shard, appended as they arrive
 ```
 
 Records use the canonical row schema `patient_id, clinical_text, notes, labs,
@@ -519,7 +519,9 @@ body, so server URLs are not part of the key.
 4. If QC drops many long records, read `qc/*.jsonl` for the failing checks. A
    rerun with higher `--max-repairs` or `--max-restarts` needs a new
    `--output`, because the identity changes. Pass the first run's cache with
-   `--cache-dir` to reuse its responses.
+   `--cache-dir` to reuse its responses (its shard files, and the one-file-per-
+   request layout `CACHE/KK/KEY.json` of earlier runs, are both read; new
+   responses go to the shard files).
 
 Simulation and composition take about 10 ms per patient. The fake writer takes
 about 0.4 s per patient, most of it QC.

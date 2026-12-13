@@ -577,6 +577,39 @@ def test_request_cache_is_keyed_by_identity_and_request(tmp_path, patients):
     assert len(list(tmp_path.rglob("*.json"))) == 2
 
 
+def test_shard_cache_keeps_one_appended_file_per_shard_and_resumes_from_it(tmp_path, patients):
+    from synthetic_data.rich_records.writer import CachedWriter
+
+    _sim, plan, _truth = find(patients, lambda sim, p: p.note_type == "nursing")
+
+    class Refuse(FakeWriter):  # same cache identity as FakeWriter, but any request is an error
+        def complete(self, request):
+            raise AssertionError("a cached request was sent")
+
+    a, b, c = (WriterRequest([{"role": "user", "content": text}], 5, plan=plan) for text in ("a", "b", "c"))
+    writer = CachedWriter(FakeWriter(), tmp_path)
+    shard = writer.shard("lung_q01/part-00003")
+    first = [shard.complete(a), shard.complete(b)]
+    assert shard.complete(a) == first[0]  # read back from the file: the shard is loaded on first use
+    shard.close()
+    path = tmp_path / "shards" / "lung_q01" / "part-00003.jsonl"
+    assert [p for p in tmp_path.rglob("*") if p.is_file()] == [path]
+    assert len(path.read_text().splitlines()) == 2 and writer.misses == 2
+
+    with path.open("a") as handle:  # an interrupted run's last line
+        handle.write('{"key": "cut off')
+    resumed = CachedWriter(Refuse(), tmp_path).shard("lung_q01/part-00003")
+    assert [resumed.complete(a), resumed.complete(b)] == first and resumed.parent.hits == 2
+    with pytest.raises(AssertionError, match="was sent"):
+        resumed.complete(c)
+
+    CachedWriter(FakeWriter(), tmp_path).complete(c)  # the per-request layout is read as a fallback
+    other = CachedWriter(Refuse(), tmp_path).shard("lung_q01/part-00004")
+    assert other.complete(c) == FakeWriter().complete(c)
+    other.close()
+    assert not (tmp_path / "shards" / "lung_q01" / "part-00004.jsonl").exists()
+
+
 # ---------------------------------------------------------------- study terms in code-built text
 
 

@@ -4,8 +4,12 @@ The HTTP writer speaks the chat-completions protocol to one or more base URLs, c
 model on each server's ``/models`` list, and accepts only the gpt-oss, Nemotron, and Qwen families
 (Claude and Inkling are always refused). Every request carries its own seed, and responses are
 cached on disk under the SHA-256 of the writer identity and the request body, so interrupted
-runs resume and reruns reproduce the same bytes. The fake writer echoes each section's facts and
-neutral filler; it exists for tests and offline pilots of the pipeline.
+runs resume and reruns reproduce the same bytes. Corpus generation caches through one
+append-only JSONL file per shard (``CachedWriter.shard``: ``CACHE/shards/{cohort}/part-NNNNN.jsonl``),
+so a corpus of hundreds of thousands of patients leaves one cache file per shard rather than one
+per request; a shard's file also reads responses from the per-request layout
+(``CACHE/{key[:2]}/{key}.json``) that ``CachedWriter.complete`` writes. The fake writer echoes each
+section's facts and neutral filler; it exists for tests and offline pilots of the pipeline.
 """
 
 from __future__ import annotations
@@ -286,28 +290,106 @@ class CachedWriter:
         body = self.writer.request_body(request.messages, request.seed)
         return hashlib.sha256(_canonical({"identity": self.writer.cache_identity(), "body": body})).hexdigest()
 
+    def _read_request_file(self, key: str) -> str | None:
+        path = self.cache_dir / key[:2] / f"{key}.json"
+        if not path.exists():
+            return None
+        try:
+            return json.loads(path.read_text())["response"]
+        except (OSError, ValueError, KeyError):
+            return None
+
+    def _count(self, hit: bool) -> None:
+        with self._lock:
+            if hit:
+                self.hits += 1
+            else:
+                self.misses += 1
+
+    def shard(self, name: str) -> ShardCache:
+        """A view of this cache for one shard (``name`` like ``{cohort}/part-NNNNN``): one append-only file."""
+
+        return ShardCache(self, name)
+
     def complete(self, request: WriterRequest) -> str:
         if self.cache_dir is None:
             return self.writer.complete(request)
         key = self.key(request)
-        path = self.cache_dir / key[:2] / f"{key}.json"
-        if path.exists():
-            try:
-                cached = json.loads(path.read_text())
-                with self._lock:
-                    self.hits += 1
-                return cached["response"]
-            except (OSError, ValueError, KeyError):
-                pass
+        cached = self._read_request_file(key)
+        if cached is not None:
+            self._count(True)
+            return cached
         response = self.writer.complete(request)
+        path = self.cache_dir / key[:2] / f"{key}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(f".tmp{os.getpid()}.{threading.get_ident()}")
         tmp.write_text(json.dumps({"key": key, "response": response}, ensure_ascii=False))
         os.replace(tmp, path)
-        with self._lock:
-            self.misses += 1
+        self._count(False)
         return response
 
 
-__all__ = ["CachedWriter", "FakeWriter", "HTTPWriter", "WriterError", "WriterRefused", "WriterRequest",
+class ShardCache:
+    """One shard's view of a :class:`CachedWriter`: responses in ``CACHE/shards/{name}.jsonl``.
+
+    The file is read once, on the shard's first request (a line that does not parse, such as one cut
+    off by an interrupted run, is skipped and its request sent again); a key it lacks is looked up in
+    the per-request layout; new responses are appended and flushed as they arrive and kept in memory
+    until :meth:`close`, which syncs the file. Threads rendering the shard's patients share the view."""
+
+    def __init__(self, parent: CachedWriter, name: str):
+        self.parent = parent
+        self.path = parent.cache_dir / "shards" / f"{name}.jsonl" if parent.cache_dir else None
+        self._entries: dict[str, str] | None = None
+        self._handle = None
+        self._lock = threading.Lock()
+
+    def __getattr__(self, name):
+        return getattr(self.parent, name)
+
+    def _load(self) -> dict[str, str]:
+        if self._entries is None:
+            self._entries = {}
+            if self.path.exists():
+                for line in self.path.read_text(encoding="utf-8").splitlines():
+                    try:
+                        row = json.loads(line)
+                        self._entries[row["key"]] = row["response"]
+                    except (ValueError, KeyError, TypeError):
+                        continue
+        return self._entries
+
+    def complete(self, request: WriterRequest) -> str:
+        if self.path is None:
+            return self.parent.writer.complete(request)
+        key = self.parent.key(request)
+        with self._lock:
+            cached = self._load().get(key)
+        if cached is None:
+            cached = self.parent._read_request_file(key)
+        if cached is not None:
+            self.parent._count(True)
+            return cached
+        response = self.parent.writer.complete(request)
+        line = json.dumps({"key": key, "response": response}, ensure_ascii=False) + "\n"
+        with self._lock:
+            if self._handle is None:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                self._handle = self.path.open("a", encoding="utf-8")
+            self._handle.write(line)
+            self._handle.flush()
+            self._load()[key] = response
+        self.parent._count(False)
+        return response
+
+    def close(self) -> None:
+        with self._lock:
+            if self._handle is not None:
+                os.fsync(self._handle.fileno())
+                self._handle.close()
+                self._handle = None
+            self._entries = None
+
+
+__all__ = ["CachedWriter", "FakeWriter", "HTTPWriter", "ShardCache", "WriterError", "WriterRefused", "WriterRequest",
            "WriterSettings", "request_seed", "writer_family"]

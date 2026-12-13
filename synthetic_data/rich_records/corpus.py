@@ -14,7 +14,7 @@ Output layout (``rich_records_v1``)::
     OUT/cohorts/{question_id}/done/part-NNNNN.json           shard completion marker with file hashes
     OUT/oracle/{question_id}/cohort_oracle.json    feature loadings (latent truth, evaluation only)
     OUT/oracle/{question_id}/part-NNNNN.parquet    per-patient latent truth (``true_*`` columns)
-    OUT/cache/                                     writer response cache (default location)
+    OUT/cache/shards/{question_id}/part-NNNNN.jsonl writer responses of one shard (default cache location)
 """
 
 from __future__ import annotations
@@ -460,11 +460,18 @@ def generate(cfg: GenerateConfig, writer, log=print) -> dict:
             pending.append((cohort, k, lo, hi, files))
     n_shards = sum(len(_shards(cfg, n)) for n in sizes.values())
     log(f"{len(cohorts)} cohorts, {sum(sizes.values())} patients in {n_shards} shards; {len(pending)} shards to render")
+    sharded = hasattr(writer, "shard")  # a CachedWriter: one cache file per shard
     with ThreadPoolExecutor(max_workers=max(1, cfg.workers)) as pool:
-        futures = [(c, k, files, [pool.submit(render_patient, c, i, cfg, writer) for i in range(lo, hi)])
-                   for c, k, lo, hi, files in pending]
-        for cohort, k, files, futs in futures:
-            results = [f.result() for f in futs]
+        futures = []
+        for c, k, lo, hi, files in pending:
+            view = writer.shard(f"{c.id}/part-{k:05d}") if sharded else writer
+            futures.append((c, k, files, view, [pool.submit(render_patient, c, i, cfg, view) for i in range(lo, hi)]))
+        for cohort, k, files, view, futs in futures:
+            try:
+                results = [f.result() for f in futs]
+            finally:
+                if view is not writer:
+                    view.close()
             _write_shard(cohort, k, results, files, out)
             kept = sum(r.kept for r in results)
             log(f"{cohort.id} shard {k}: kept {kept}/{len(results)}")
