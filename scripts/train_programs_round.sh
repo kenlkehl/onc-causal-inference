@@ -18,6 +18,7 @@
 #
 # Usage:
 #   ROUND=01 CUDA_VISIBLE_DEVICES=0 ./scripts/train_programs_round.sh
+#   ROUND=01 CUDA_VISIBLE_DEVICES=0,1 NPROC_PER_NODE=2 ./scripts/train_programs_round.sh
 #   ROUND=02 STAGE=both \
 #     TABULAR_INIT_FROM=artifacts/prior_rounds/round_01/SparseTabularCausalPFN_programs_round01 \
 #     MM_INIT_FROM=artifacts/prior_rounds/round_01/MultimodalTabularPFN_programs_round01 \
@@ -43,9 +44,11 @@
 #   LIBRARY                prior library (default benchmarks/prior_rounds/library/round_${ROUND}.json)
 #   STREAM_B_LIBRARY_PROB  Stage-3 Stream-B library fraction for a round without its own preset
 #                          (default: the library's stream_b.library_prob)
-#   DEVICE                 torch device (default cuda); CUDA_VISIBLE_DEVICES selects the GPU
-#   NUM_WORKERS            episode workers (default 12 for Stage 2, 3 for Stage 3; TABULAR_NUM_WORKERS
-#                          and MM_NUM_WORKERS set them separately)
+#   DEVICE                 torch device (default cuda); CUDA_VISIBLE_DEVICES selects the GPUs
+#   NPROC_PER_NODE         torchrun processes on this host (default 1, one per visible GPU in use)
+#   NUM_WORKERS            episode workers per process (defaults split 12 for Stage 2, 3 for Stage 3
+#                          across processes, rounding up); TABULAR_NUM_WORKERS and MM_NUM_WORKERS
+#                          override them separately per process
 #   PYTHON                 interpreter (default ~/thisenv/bin/python); ALLOW_DIRTY=1 skips the clean-tree check
 #
 # Run directories: artifacts/prior_rounds/round_${ROUND}/SparseTabularCausalPFN_programs_round${ROUND}
@@ -94,11 +97,24 @@ case "${STAGE}" in
   *) echo "STAGE must be tabular, multimodal, or both (got ${STAGE})." >&2; exit 2 ;;
 esac
 DEVICE="${DEVICE:-cuda}"
+NPROC_PER_NODE="${NPROC_PER_NODE:-1}"
+if [[ ! "${NPROC_PER_NODE}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "NPROC_PER_NODE must be a positive integer." >&2
+  exit 2
+fi
+TRAIN=("${PYTHON}")
+if (( NPROC_PER_NODE > 1 )); then
+  if [[ "${DEVICE}" != cuda && "${DEVICE}" != cpu ]]; then
+    echo "Use DEVICE=cuda and select the GPUs with CUDA_VISIBLE_DEVICES, or use DEVICE=cpu." >&2
+    exit 2
+  fi
+  TRAIN+=(-m torch.distributed.run --standalone --nproc-per-node="${NPROC_PER_NODE}")
+fi
 TABULAR_INIT_FROM="${TABULAR_INIT_FROM:-}"
 MM_INIT_FROM="${MM_INIT_FROM:-}"
 MM_PRESET_REQUEST="${MM_PRESET:-}"
-TABULAR_NUM_WORKERS="${TABULAR_NUM_WORKERS:-${NUM_WORKERS:-12}}"
-MM_NUM_WORKERS="${MM_NUM_WORKERS:-${NUM_WORKERS:-3}}"
+TABULAR_NUM_WORKERS="${TABULAR_NUM_WORKERS:-${NUM_WORKERS:-$(((12 + NPROC_PER_NODE - 1) / NPROC_PER_NODE))}}"
+MM_NUM_WORKERS="${MM_NUM_WORKERS:-${NUM_WORKERS:-$(((3 + NPROC_PER_NODE - 1) / NPROC_PER_NODE))}}"
 LIBRARY="${LIBRARY:-benchmarks/prior_rounds/library/round_${ROUND}.json}"
 ROUND_DIR="${REPO_ROOT}/artifacts/prior_rounds/round_${ROUND}"
 TAB_RUN="${ROUND_DIR}/SparseTabularCausalPFN_programs_round${ROUND}"
@@ -126,7 +142,15 @@ if command -v git >/dev/null 2>&1 && git -C "${REPO_ROOT}" rev-parse --git-dir >
   echo "Commit: $(git -C "${REPO_ROOT}" rev-parse HEAD)"
 fi
 
-"${PYTHON}" -c "import torch, oci.tabular_pfn.presets as p; assert torch.cuda.is_available() or '${DEVICE}' != 'cuda', 'CUDA not available'; print('oci from', p.__file__)"
+"${PYTHON}" - "${DEVICE}" "${NPROC_PER_NODE}" <<'EOF'
+import sys
+import torch
+import oci.tabular_pfn.presets as p
+
+if sys.argv[1] == "cuda" and torch.cuda.device_count() < int(sys.argv[2]):
+    sys.exit(f"Requested {sys.argv[2]} CUDA devices but only {torch.cuda.device_count()} visible")
+print("oci from", p.__file__)
+EOF
 
 # recorded FILE KEY...: a value from a JSON file (empty when absent).
 recorded() {
@@ -353,7 +377,7 @@ fi
 echo "=== Program-prior round ${ROUND} (STAGE=${STAGE}) ==="
 echo "PYTHON=${PYTHON}"
 echo "LIBRARY=${LIBRARY}"
-echo "DEVICE=${DEVICE} CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-}"
+echo "DEVICE=${DEVICE} CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-} NPROC_PER_NODE=${NPROC_PER_NODE}"
 
 if [[ "${STAGE}" != "multimodal" ]]; then
   mkdir -p "${TAB_RUN}"
@@ -380,7 +404,7 @@ if [[ "${STAGE}" != "multimodal" ]]; then
 
   echo "=== Stage 2: SparseTabularCausalPFN preset ${TAB_PRESET}: ${TAB_MODE} (${TABULAR_STEPS} steps) ==="
   echo "RUN_DIR=${TAB_RUN} NUM_WORKERS=${TABULAR_NUM_WORKERS} INIT_FROM=${TABULAR_INIT_FROM:-<scratch>}"
-  "${PYTHON}" -m oci.tabular_pfn.cli "${TAB_MODE}" \
+  "${TRAIN[@]}" -m oci.tabular_pfn.cli "${TAB_MODE}" \
     --run-dir "${TAB_RUN}" \
     --preset "${TAB_PRESET}" \
     --steps "${TABULAR_STEPS}" \
@@ -399,7 +423,7 @@ if [[ "${STAGE}" != "tabular" ]]; then
   mkdir -p "${MM_RUN}"
   echo "=== Stage 3: MultimodalTabularPFN preset ${MM_PRESET} (${MM_STEPS} steps) ==="
   echo "RUN_DIR=${MM_RUN} NUM_WORKERS=${MM_NUM_WORKERS} INIT_FROM=${MM_INIT_FROM:-<round tabular checkpoint>}"
-  "${PYTHON}" -m oci.longitudinal.multimodal_pfn train \
+  "${TRAIN[@]}" -m oci.longitudinal.multimodal_pfn train \
     --run-dir "${MM_RUN}" \
     --preset "${MM_PRESET}" \
     --steps "${MM_STEPS}" \

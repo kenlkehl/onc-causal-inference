@@ -61,7 +61,6 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 from transformers import (
-    AutoConfig,
     AutoModel,
     AutoTokenizer,
     get_cosine_schedule_with_warmup,
@@ -71,6 +70,7 @@ from synthetic_data.paraphrase_bank import load_paraphrase_bank
 from synthetic_data.study_designs import DEFAULT_BANK, load_bank
 
 from oci.models.htr_number_summary import ChunkNumberSummary, HTR_NUMBER_FREQUENCIES
+from oci.tabular_pfn.distributed import SINGLE_PROCESS, TrainingGroup, training_session
 from oci.tabular_pfn.model import (
     SparseTabularCausalPFN,
     TabularMemory,
@@ -3672,6 +3672,7 @@ def train_multimodal_pfn(
     simulated_max_context: int | None = None,
     eval_large_context_size: int = 0,
     eval_large_studies: int = 0,
+    group: TrainingGroup = SINGLE_PROCESS,
 ) -> dict:
     """Train ``MultimodalTabularPFN`` on Stream-B multimodal episodes, optional MMAI v23 (Stream A),
     optional rich-records (Stream C) episodes, and tabular replay.
@@ -3733,6 +3734,8 @@ def train_multimodal_pfn(
     """
     from .mmai_v23 import UNMEASURED_CONF_SIGNS
 
+    if grad_accum_steps < 1:
+        raise ValueError("grad_accum_steps must be positive")
     disable_cudnn_attention()
     if tabular_init_checkpoint not in ("best", "final"):
         raise ValueError("tabular_init_checkpoint must be 'best' or 'final'")
@@ -3782,7 +3785,8 @@ def train_multimodal_pfn(
         int(context_size) if simulated_max_context is None else min(int(context_size), int(simulated_max_context))
     )
     run_dir = Path(run_dir)
-    run_dir.mkdir(parents=True, exist_ok=True)
+    if group.primary:
+        run_dir.mkdir(parents=True, exist_ok=True)
     dev = torch.device(device)
     ckpt_path = run_dir / "checkpoint.pt"
     best_path = run_dir / "best_checkpoint.pt"
@@ -3910,12 +3914,14 @@ def train_multimodal_pfn(
             bank = load_bank(design_bank_path)
         if pbank_local is None and paraphrase_bank_path is not None:
             pbank_local = Path(paraphrase_bank_path)
-        print(
+        group.log(
             f"[multimodal_pfn] Resuming {run_dir} from step {start_step}/{steps}",
             file=sys.stderr,
             flush=True,
         )
     else:
+        # Start the new temporal encoder from the same seed at any world size.
+        torch.manual_seed(seed)
         backbone, tokenizer = _load_frozen_backbone(backbone_path, dev)
         tab_head = tab_init_model.to(dev)
         model = MultimodalTabularPFN(
@@ -3929,7 +3935,7 @@ def train_multimodal_pfn(
         if init_src is not None:
             _load_init_temporal_and_check_backbone(model, init_src, init_src_path)
             what = "every weight" if init_from_head == "source" else "the temporal encoder"
-            print(
+            group.log(
                 f"[multimodal_pfn] Warm-started {what} from {init_src_path} "
                 f"(step {init_info['init_from_step']}, sha256 {init_src_sha}); fresh optimizer",
                 file=sys.stderr,
@@ -3939,7 +3945,7 @@ def train_multimodal_pfn(
             init_info["structured_init"] = model.temporal_encoder.load_from_longitudinal_checkpoint(
                 structured_init_dir
             )
-            print(
+            group.log(
                 f"[multimodal_pfn] Warm-started StructuredTemporalEncoder from {structured_init_dir}: "
                 f"{init_info['structured_init']}",
                 file=sys.stderr,
@@ -4018,17 +4024,21 @@ def train_multimodal_pfn(
         ):
             if value != default:
                 settings[key] = value
-        if bank is not None:
+        if bank is not None and group.primary:
             sha = _write_gzip_json(run_dir / DESIGN_BANK_FILENAME, bank)
             settings["design_bank_file"] = DESIGN_BANK_FILENAME
             settings["design_bank_sha256"] = sha
         pbank_local = None
         if paraphrase_bank_path is not None:
-            pbank_obj = load_paraphrase_bank(paraphrase_bank_path)
-            sha_p = _write_gzip_json(run_dir / PARAPHRASE_BANK_FILENAME, pbank_obj)
-            settings["paraphrase_bank_file"] = PARAPHRASE_BANK_FILENAME
-            settings["paraphrase_bank_sha256"] = sha_p
             pbank_local = run_dir / PARAPHRASE_BANK_FILENAME
+            if group.primary:
+                pbank_obj = load_paraphrase_bank(paraphrase_bank_path)
+                sha_p = _write_gzip_json(pbank_local, pbank_obj)
+                settings["paraphrase_bank_file"] = PARAPHRASE_BANK_FILENAME
+                settings["paraphrase_bank_sha256"] = sha_p
+
+    settings["world_size"] = group.size
+    group.sync_model(model)
 
     # Optional MMAI v23 long-note pan-cancer episode store (strictly TinyOncBERT-disjoint train_unseen)
     v23_train_store = None
@@ -4057,7 +4067,7 @@ def train_multimodal_pfn(
                     f"sidecars (format 3); rebuild {v23_cache_path} with `python -m "
                     f"oci.longitudinal.mmai_v23 prepare`"
                 )
-            print(
+            group.log(
                 f"[multimodal_pfn] Loaded MMAI v23 train store ({v23_train_split}: "
                 f"{v23_train_store.num_patients:,} patients, "
                 f"cutoff={v23_train_store.manifest.get('tinyoncbert_notes_cutoff', 0):,}, "
@@ -4078,7 +4088,7 @@ def train_multimodal_pfn(
                     f"v23_note_presence_prob > 0 requires per-note provenance sidecars in "
                     f"{v23_cache_path / v23_eval_split}; rebuild the cache with `prepare`"
                 )
-            print(
+            group.log(
                 f"[multimodal_pfn] Loaded MMAI v23 eval store ({v23_eval_split}: "
                 f"{v23_val_store.num_patients:,} patients, studies={v23_eval_studies})",
                 file=sys.stderr,
@@ -4151,7 +4161,7 @@ def train_multimodal_pfn(
             )
         if rich_prob > 0.0:
             rich_train_store = RichRecordsEpisodeStore(rich_cache_dir, split=rich_train_split)
-            print(
+            group.log(
                 f"[multimodal_pfn] Loaded Stream-C rich store ({rich_train_split}: "
                 f"{rich_train_store.num_patients:,} patients, {len(rich_train_store.cohorts)} cohorts, "
                 f"record programs={len(rich_episode_kwargs.get('record_programs', ()))}, "
@@ -4202,7 +4212,7 @@ def train_multimodal_pfn(
         raise RuntimeError("No trainable parameters found in MultimodalTabularPFN")
     if head_frozen:
         n_temp_params = sum(p.numel() for p in param_groups[temp_group_idx]["params"]) if temp_group_idx is not None else 0
-        print(
+        group.log(
             f"[multimodal_pfn] Tabular PFN head STRICTLY FROZEN (0 head updates, 0 tabular replay); "
             f"training {n_temp_params:,} temporal+adapter params at lr={temporal_lr:g}",
             file=sys.stderr,
@@ -4221,7 +4231,7 @@ def train_multimodal_pfn(
             if effective_freeze_steps < steps
             else "none (freeze_steps >= steps)"
         )
-        print(
+        group.log(
             f"[multimodal_pfn] 2-phase selective co-adaptation: Phase 3a frozen-head warmup "
             f"(steps 1..{min(effective_freeze_steps, steps)}, 0% tabular replay) -> Phase 3b gentle co-adaptation "
             f"({p2_range}, tab_lr={tabular_lr:g}, anchor={anchor_weight:g}, "
@@ -4487,7 +4497,7 @@ def train_multimodal_pfn(
     # Monitors run when any of them has studies (the longitudinal one only with eval_studies > 0)
     any_eval = (eval_studies > 0 or tabular_eval_studies > 0 or (v23_val_store is not None and v23_eval_studies > 0)
                 or (rich_val_store is not None and rich_eval_studies > 0) or eval_large_studies > 0)
-    if start_step == 0 and eval_step_zero and any_eval:
+    if group.primary and start_step == 0 and eval_step_zero and any_eval:
         ev0 = _run_dual_eval(0, 0.0)
         if select_best_checkpoint and ev0["selection_cate_rmse"] is not None \
                 and ev0["selection_cate_rmse"] < best_eval_cate:
@@ -4495,6 +4505,7 @@ def train_multimodal_pfn(
             settings["best_eval_cate_rmse"] = best_eval_cate
             save_multimodal_pfn_checkpoint(best_path, model, optimizer, scheduler, 0, settings, prior)
 
+    group.barrier()
     if start_step >= steps:
         return {"step": start_step, "best_eval_cate_rmse": best_eval_cate}
 
@@ -4560,7 +4571,7 @@ def train_multimodal_pfn(
         for step in range(start_step + 1, steps + 1):
             kinds = _step_kinds(step)
             for micro_idx, kind in enumerate(kinds):
-                if kind in ("v23", "rich"):
+                if not group.owns(micro_idx) or kind in ("v23", "rich"):
                     continue
                 ep_rng = np.random.default_rng([seed, step, micro_idx, 7919])
                 if kind == "multimodal":
@@ -4662,6 +4673,8 @@ def train_multimodal_pfn(
 
             kinds = _step_kinds(step)
             for micro_idx, kind_sched in enumerate(kinds):
+                if not group.owns(micro_idx):
+                    continue
                 if kind_sched == "v23":
                     assert v23_train_store is not None
                     ep_rng = np.random.default_rng([seed, step, micro_idx, 7919])
@@ -4902,6 +4915,24 @@ def train_multimodal_pfn(
                         tab_n_list.append(n_ctx_ep)
                         tab_p_list.append(int(prov["p"]))
 
+            metrics = group.metrics(dev, {
+                "valid_micros": valid_micros,
+                "n_head_detached_micros": n_head_detached_micros,
+                **({"rich_skipped": rich_skipped} if use_rich else {}),
+            }, {
+                "mm_loss": mm_losses, "mm_cate_loss": mm_cates, "mm_prop_loss": mm_props,
+                "v23_loss": v23_losses, "v23_cate_loss": v23_cates, "v23_prop_loss": v23_props,
+                "tab_loss": tab_losses, "tab_cate_loss": tab_cates, "tab_role_loss": tab_roles,
+                "aux_z_loss": aux_z_losses, "mean_mm_n": mm_n_list, "mean_v23_n": v23_n_list,
+                "mean_v23_p": v23_p_list, "mean_tab_n": tab_n_list, "mean_tab_p": tab_p_list,
+                **({
+                    "rich_loss": rich_losses, "rich_cate_loss": rich_cates, "rich_prop_loss": rich_props,
+                    "mean_rich_n": rich_n_list, "mean_rich_p": rich_p_list,
+                } if use_rich else {}),
+            })
+            # Add the full L2-SP penalty once per replica *after* summing data gradients.
+            # A rank that saw only detached episodes must still update the shared head.
+            group.sum_gradients((p for grp in param_groups for p in grp["params"]), dev)
             anchor_val = 0.0
             drift_rms = 0.0
             if anchor_snapshot is not None:
@@ -4916,7 +4947,7 @@ def train_multimodal_pfn(
                     with torch.no_grad():
                         _, drift_rms = _anchor_penalty(model.tabular_head, anchor_snapshot)
 
-            if valid_micros > 0:
+            if metrics["valid_micros"] > 0:
                 all_trainable = [
                     p for grp in param_groups for p in grp["params"] if p.grad is not None
                 ]
@@ -4925,6 +4956,14 @@ def train_multimodal_pfn(
                 optimizer.step()
             scheduler.step()
 
+            need_save = save_every > 0 and (step % save_every == 0 or step == steps)
+            need_eval = eval_every > 0 and any_eval and (step % eval_every == 0 or step == steps)
+            if step % 10 == 0:
+                _release_host_memory()
+            if not group.primary:
+                if need_eval or need_save:
+                    group.barrier()
+                continue
             elapsed = time.monotonic() - t_start
             rec = {
                 "step": step,
@@ -4946,37 +4985,14 @@ def train_multimodal_pfn(
                     if cur_screen_learned is None
                     else cur_screen_learned
                 ),
-                "n_head_detached_micros": n_head_detached_micros,
-                "mm_loss": float(np.mean(mm_losses)) if mm_losses else None,
-                "mm_cate_loss": float(np.mean(mm_cates)) if mm_cates else None,
-                "mm_prop_loss": float(np.mean(mm_props)) if mm_props else None,
-                "v23_loss": float(np.mean(v23_losses)) if v23_losses else None,
-                "v23_cate_loss": float(np.mean(v23_cates)) if v23_cates else None,
-                "v23_prop_loss": float(np.mean(v23_props)) if v23_props else None,
-                "tab_loss": float(np.mean(tab_losses)) if tab_losses else None,
-                "tab_cate_loss": float(np.mean(tab_cates)) if tab_cates else None,
-                "tab_role_loss": float(np.mean(tab_roles)) if tab_roles else None,
+                **metrics,
+                "world_size": group.size,
                 "anchor_loss": anchor_val,
-                "aux_z_loss": float(np.mean(aux_z_losses)) if aux_z_losses else None,
                 "aux_z_weight": cur_aux_z_weight,
                 "learned_gate_floor": cur_gate_floor,
                 "head_drift_rms": drift_rms,
-                "mean_mm_n": float(np.mean(mm_n_list)) if mm_n_list else None,
-                "mean_v23_n": float(np.mean(v23_n_list)) if v23_n_list else None,
-                "mean_v23_p": float(np.mean(v23_p_list)) if v23_p_list else None,
-                "mean_tab_n": float(np.mean(tab_n_list)) if tab_n_list else None,
-                "mean_tab_p": float(np.mean(tab_p_list)) if tab_p_list else None,
                 "elapsed_s": round(elapsed, 2),
             }
-            if use_rich:
-                rec.update({
-                    "rich_loss": float(np.mean(rich_losses)) if rich_losses else None,
-                    "rich_cate_loss": float(np.mean(rich_cates)) if rich_cates else None,
-                    "rich_prop_loss": float(np.mean(rich_props)) if rich_props else None,
-                    "mean_rich_n": float(np.mean(rich_n_list)) if rich_n_list else None,
-                    "mean_rich_p": float(np.mean(rich_p_list)) if rich_p_list else None,
-                    "rich_skipped": rich_skipped,
-                })
             with metrics_path.open("a", encoding="utf-8") as mf:
                 mf.write(json.dumps(rec) + "\n")
 
@@ -4984,10 +5000,10 @@ def train_multimodal_pfn(
                 v23_msg = (
                     f"v23_loss={rec['v23_loss'] or 0.0:.3f} "
                     f"v23_cate={rec['v23_cate_loss'] or 0.0:.4f} | "
-                    if v23_losses
+                    if rec["v23_loss"] is not None
                     else ""
                 )
-                if rich_losses:
+                if rec.get("rich_loss") is not None:
                     v23_msg += f"rich_loss={rec['rich_loss'] or 0.0:.3f} rich_cate={rec['rich_cate_loss'] or 0.0:.4f} | "
                 print(
                     f"[multimodal_pfn step={step:4d}/{steps}] "
@@ -5001,16 +5017,12 @@ def train_multimodal_pfn(
                     flush=True,
                 )
 
-            if step % 10 == 0:
-                _release_host_memory()
-
-            need_save = save_every > 0 and (step % save_every == 0 or step == steps)
             if need_save:
                 save_multimodal_pfn_checkpoint(
                     ckpt_path, model, optimizer, scheduler, step, settings, prior
                 )
 
-            if eval_every > 0 and any_eval and (step % eval_every == 0 or step == steps):
+            if need_eval:
                 ev = _run_dual_eval(step, elapsed)
                 if select_best_checkpoint and ev["selection_cate_rmse"] is not None \
                         and ev["selection_cate_rmse"] < best_eval_cate:
@@ -5024,6 +5036,8 @@ def train_multimodal_pfn(
                             ckpt_path, model, optimizer, scheduler, step, settings, prior
                         )
                 model.train()
+            if need_eval or need_save:
+                group.barrier()
 
     return {"step": steps, "best_eval_cate_rmse": best_eval_cate}
 
@@ -5213,7 +5227,8 @@ def _build_parser(train_defaults: dict | None = None) -> argparse.ArgumentParser
     tr.add_argument("--num-km-tau", type=float, default=None)
     tr.add_argument("--lex-tfidf-max-corr", type=float, default=None)
     tr.add_argument("--steps", type=int, default=1500)
-    tr.add_argument("--grad-accum-steps", type=int, default=8)
+    tr.add_argument("--grad-accum-steps", type=int, default=8,
+                    help="Total studies per optimizer step across all torchrun ranks.")
     tr.add_argument("--multimodal-prob", type=float, default=0.5)
     tr.add_argument("--multimodal-notes-only-prob", type=float, default=0.0)
     tr.add_argument("--min-context-size", type=int, default=100)
@@ -5392,7 +5407,7 @@ def _input_hashes(args: argparse.Namespace) -> dict:
     return out
 
 
-def _record_or_check_train_args(args: argparse.Namespace, preset: str | None) -> None:
+def _record_or_check_train_args(args: argparse.Namespace, preset: str | None, *, world_size: int = 1) -> None:
     """Write ``RUN_DIR/train_args.json`` for a new run; on resume, check it.
 
     A run started from a preset resumes only with that preset and the same
@@ -5432,7 +5447,8 @@ def _record_or_check_train_args(args: argparse.Namespace, preset: str | None) ->
         "preset": preset,
         "args": settings,
         **_input_hashes(args),
-        "machine": {"device": args.device, "num_workers": args.num_workers, "max_inflight": args.max_inflight},
+        "machine": {"device": args.device, "num_workers": args.num_workers, "max_inflight": args.max_inflight,
+                    "world_size": world_size},
         "code": _code_provenance(),
     }
     if preset is not None:
@@ -5473,7 +5489,15 @@ def model_config_from_args(args: argparse.Namespace) -> MultimodalPFNConfig:
 def main(argv: list[str] | None = None) -> None:
     args, preset = parse_train_args(list(sys.argv[1:] if argv is None else argv))
     if args.cmd == "train":
-        _record_or_check_train_args(args, preset)
+        with training_session(args.device) as group:
+            return _dispatch(args, preset, group)
+    return _dispatch(args, preset, SINGLE_PROCESS)
+
+
+def _dispatch(args: argparse.Namespace, preset: str | None, group: TrainingGroup) -> None:
+    if args.cmd == "train":
+        if group.primary:
+            _record_or_check_train_args(args, preset, world_size=group.size)
         model_cfg = model_config_from_args(args)
         feat_cfg = EXPLICIT_FEATURE_PRESETS[args.feature_preset]
         if args.num_km_tau is not None:
@@ -5481,6 +5505,7 @@ def main(argv: list[str] | None = None) -> None:
         if args.lex_tfidf_max_corr is not None:
             feat_cfg = replace(feat_cfg, lex_tfidf_max_corr=float(args.lex_tfidf_max_corr))
         summary = train_multimodal_pfn(
+            group=group,
             run_dir=args.run_dir,
             tabular_init_dir=args.tabular_init_dir,
             backbone_path=args.backbone_path,
@@ -5570,7 +5595,7 @@ def main(argv: list[str] | None = None) -> None:
             eval_large_context_size=int(args.eval_large_context_size),
             eval_large_studies=int(args.eval_large_studies),
         )
-        print(json.dumps(summary, indent=2))
+        group.log(json.dumps(summary, indent=2))
     elif args.cmd == "evaluate":
         model, saved = load_multimodal_pfn_run(
             args.run_dir,

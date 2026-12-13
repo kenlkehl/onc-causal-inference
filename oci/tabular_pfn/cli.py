@@ -18,6 +18,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
+from .distributed import SINGLE_PROCESS, TrainingGroup, training_session
 from .model import (
     LOO_MODES,
     SparseTabularCausalPFN,
@@ -359,7 +360,8 @@ def _library_record(library_path: str | None) -> dict:
     }
 
 
-def _write_train_args(args, cfg: TabularModelConfig, prior: PriorConfig, preset: dict | None) -> None:
+def _write_train_args(args, cfg: TabularModelConfig, prior: PriorConfig, preset: dict | None,
+                      *, world_size: int = 1) -> None:
     """Record the resolved recipe in ``RUN_DIR/train_args.json`` (and how it differs from the preset).
 
     With a program library the record holds ``prior_library_sha256`` (file bytes); with
@@ -371,6 +373,7 @@ def _write_train_args(args, cfg: TabularModelConfig, prior: PriorConfig, preset:
         "run": _run_args(args),
         "prior": json.loads(json.dumps(asdict(prior))),
         "model": asdict(cfg),
+        "machine": {"device": args.device, "num_workers": args.num_workers, "world_size": world_size},
         **_library_record(prior.library_path),
         **_code_provenance(),
     }
@@ -462,7 +465,8 @@ def main(argv=None):
         p.add_argument("--min-context-size", type=int, default=80)
         p.add_argument("--context-size", type=int, default=3000)
         p.add_argument("--query-size", type=int, default=64)
-        p.add_argument("--grad-accum-steps", type=int, default=8)
+        p.add_argument("--grad-accum-steps", type=int, default=8,
+                       help="Total studies per optimizer step across all torchrun ranks.")
         p.add_argument("--lr", type=float, default=5e-4)
         p.add_argument("--weight-decay", type=float, default=1e-2)
         p.add_argument("--warmup-steps", type=int, default=100)
@@ -564,11 +568,18 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command in ("train", "resume") and args.steps is None:
         parser.error("--steps is required without --preset")
+    if args.command in ("train", "resume"):
+        with training_session(args.device) as group:
+            return _dispatch(args, preset, group)
+    return _dispatch(args, preset, SINGLE_PROCESS)
+
+
+def _dispatch(args, preset, group: TrainingGroup):
     if args.command == "resume":
         _check_resume_args(args, preset)
     if args.command in ("train", "resume"):
         cfg = (
-            TabularModelConfig(**{k: getattr(args, k) for k in vars(defaults)})
+            TabularModelConfig(**{k: getattr(args, k) for k in vars(TabularModelConfig())})
             if args.command == "train"
             else TabularModelConfig()
         )
@@ -598,7 +609,8 @@ def main(argv=None):
                 presence_modality_blocks=args.presence_modality_blocks,
                 library_path=args.library_path,
             )
-            _write_train_args(args, cfg, prior, preset)
+            if group.primary:
+                _write_train_args(args, cfg, prior, preset, world_size=group.size)
         else:
             prior = PriorConfig()
         run_tabular_training(
@@ -607,6 +619,7 @@ def main(argv=None):
             args.device,
             cfg=cfg,
             prior=prior,
+            group=group,
             min_context_size=args.min_context_size,
             context_size=args.context_size,
             query_size=args.query_size,

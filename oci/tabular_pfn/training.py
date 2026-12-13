@@ -6,6 +6,7 @@ from dataclasses import asdict, fields, replace
 import gc
 import json
 import math
+import multiprocessing
 import os
 from collections.abc import Sequence
 from pathlib import Path
@@ -18,6 +19,7 @@ from torch.nn import functional as F
 
 from oci.evaluation.cate_metrics import CohortPrediction, CohortTruth, score_cohorts, summarize
 
+from .distributed import SINGLE_PROCESS, TrainingGroup
 from .model import SparseTabularCausalPFN, TabularModelConfig, checkpoint_format_version
 from .prior import DGP_FAMILIES, ROLE_TO_ID, PriorConfig, sample_tabular_study
 
@@ -53,6 +55,13 @@ def disable_cudnn_attention() -> None:
     compute the same attention without the leak, and were faster for these models.
     """
     torch.backends.cuda.enable_cudnn_sdp(False)
+
+
+def _episode_pool(num_workers: int) -> ProcessPoolExecutor:
+    # Never fork a live process group (including the rank-zero monitors).
+    distributed = torch.distributed.is_available() and torch.distributed.is_initialized()
+    ctx = multiprocessing.get_context("spawn") if distributed else None
+    return ProcessPoolExecutor(max_workers=num_workers, mp_context=ctx)
 
 
 def _sample_episode_worker(args):
@@ -431,7 +440,7 @@ def evaluate_tabular(
     ]
 
     if num_workers > 0 and studies > 1:
-        with ProcessPoolExecutor(max_workers=num_workers) as pool:
+        with _episode_pool(num_workers) as pool:
             episodes = list(pool.map(_sample_episode_worker, tasks))
     else:
         episodes = [_sample_episode_worker(t) for t in tasks]
@@ -698,6 +707,7 @@ def run_tabular_training(
     seed: int = 42,
     resume: bool = False,
     init_from: str | Path | None = None,
+    group: TrainingGroup = SINGLE_PROCESS,
 ) -> Path:
     """Train or resume SparseTabularCausalPFN on high-P sparse synthetic causal studies.
 
@@ -719,9 +729,12 @@ def run_tabular_training(
         raise ValueError("eval_large_context_size and eval_large_studies must be set together")
     if eval_large_studies > 0:
         large_context_monitor_seeds(eval_large_studies)  # range check before training starts
+    if grad_accum_steps < 1:
+        raise ValueError("grad_accum_steps must be positive")
     disable_cudnn_attention()
     run_dir = Path(run_dir)
-    run_dir.mkdir(parents=True, exist_ok=True)
+    if group.primary:
+        run_dir.mkdir(parents=True, exist_ok=True)
     dev = torch.device(device if (device != "cuda" or torch.cuda.is_available()) else "cpu")
 
     start_step = 0
@@ -787,12 +800,16 @@ def run_tabular_training(
         if library_sha is not None:
             settings["prior_library_sha256"] = library_sha
 
+    group.sync_model(model)
+    settings["world_size"] = group.size
     # Strictly enforce train split for Nemotron oncology designs during training
     prior = replace(prior, design_split="train")
     prior_dict = asdict(prior)
-    rng = np.random.default_rng(seed + start_step * 997)
+    # One draw per global episode, even on resume or after changing world size.
+    rng = np.random.default_rng(seed)
+    rng.bit_generator.advance(start_step * grad_accum_steps)
     metrics_path = run_dir / "metrics.jsonl"
-    pool = ProcessPoolExecutor(max_workers=num_workers) if num_workers > 0 else None
+    pool = _episode_pool(num_workers) if num_workers > 0 else None
 
     def _lr_for_step(s: int) -> float:
         if warmup_steps > 0 and s <= warmup_steps:
@@ -808,7 +825,8 @@ def run_tabular_training(
             ep_seed = int(seed * 100_000 + (step_num * grad_accum_steps + ep_i) * 2)
             log_n = rng.uniform(math.log(min_context_size), math.log(context_size))
             n_ctx = int(round(math.exp(log_n)))
-            tasks.append((ep_seed, n_ctx, query_size, None, prior_dict, None))
+            if group.owns(ep_i):
+                tasks.append((ep_seed, n_ctx, query_size, None, prior_dict, None))
         return tasks
 
     t_start = time.time()
@@ -876,19 +894,28 @@ def run_tabular_training(
                 del out_logits, prop_logits, scale, mem, loss, comps
             del episodes
 
+            group.sum_gradients(model.parameters(), dev)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
 
+            metrics = group.metrics(dev, acc, {"mean_n_ctx": n_list, "mean_p": p_list})
+            need_eval = eval_every > 0 and (step % eval_every == 0 or step == steps)
+            need_save = save_every > 0 and (step % save_every == 0 or step == steps)
+            if not group.primary:
+                if need_eval or step % 250 == 0:
+                    _release_host_memory()
+                if need_eval or need_save:
+                    group.barrier()
+                continue
             row = {
                 "step": step,
                 "lr": cur_lr,
-                **acc,
-                "mean_n_ctx": float(np.mean(n_list)),
-                "mean_p": float(np.mean(p_list)),
+                **metrics,
+                "world_size": group.size,
                 "elapsed_s": round(time.time() - t_start, 2),
             }
 
-            if eval_every > 0 and (step % eval_every == 0 or step == steps):
+            if need_eval:
                 ev = evaluate_tabular(
                     model,
                     studies=eval_studies,
@@ -971,10 +998,12 @@ def run_tabular_training(
                     )
                 print(msg, flush=True)
 
-            if save_every > 0 and (step % save_every == 0 or step == steps):
+            if need_save:
                 save_tabular_checkpoint(
                     run_dir / "checkpoint.pt", model, optimizer, step, settings, prior
                 )
+            if need_eval or need_save:
+                group.barrier()
     finally:
         if pool is not None:
             pool.shutdown(wait=True)

@@ -85,6 +85,39 @@ previous round's temporal encoder), with a from-scratch rebuild every `rebuild_e
 rounds (`benchmarks/prior_rounds/program.json`). The warm-start Stage-2 learning rate is set
 when round 2 is set up.
 
+### Multi-GPU PFN training
+
+Run the launcher **once** on the host. Set `NPROC_PER_NODE` to the number of GPUs to use.
+It starts one process per GPU via the selected Python interpreter's `torch.distributed.run`
+(`torchrun`) for each training stage. The default is one process. For example, to run both
+stages of round 1 on two available GPUs, use
+
+```bash
+ROUND=01 STAGE=both CUDA_VISIBLE_DEVICES=0,1 NPROC_PER_NODE=2 ./scripts/train_programs_round.sh
+```
+
+Use `STAGE=tabular` or `STAGE=multimodal` to run just one stage. Keep `DEVICE=cuda` without
+an index. To use the underlying CLIs directly, replace `python -m` with
+`torchrun --standalone --nproc-per-node=2 -m` before `oci.tabular_pfn.cli train`,
+`oci.tabular_pfn.cli resume` or `oci.longitudinal.multimodal_pfn train`. Keep the same run
+directory and preset on resume. Stop the previous launcher before changing GPU counts.
+
+- Each GPU holds a full model, optimizer and its own studies. A single study must still fit on
+  one GPU. The global `--grad-accum-steps` counts studies per optimizer step across all GPUs.
+  For Round 1, two GPUs each take six of the twelve tabular studies and four of the eight
+  Stage 3 studies per step. Uneven splits work. Extra ranks beyond the study count stay idle.
+- Ranks share the same study schedule and sum gradients before clipping. The learning rate,
+  step count and stream proportions stay fixed. Rounding and reduction order can change
+  individual weights. Tabular resume advances the context-size generator to the next global
+  step, including when the process count changes. New Stage 3 runs seed temporal encoder
+  initialization from the training seed. Both changes also apply to single-process runs.
+- Only rank zero evaluates monitors and writes shared artifacts. Checkpoints load in the
+  single-process tools. The training metrics record the active `world_size` at each step.
+- Episode worker overrides (`NUM_WORKERS`, `TABULAR_NUM_WORKERS`, `MM_NUM_WORKERS`) are
+  **per process**. The launcher's defaults divide the usual worker counts across ranks,
+  rounding up. Reduce them if host memory is tight. Do not use two independent launchers for
+  the same run directory.
+
 **Novelty.** A submitted program is scored under the frozen library's grammar: its full DL for
 tabular programs, the DL of its mechanism (expressions, link, regime, targets, parameters; leaves
 over its required columns) for record programs. It is accepted when that DL reaches the
