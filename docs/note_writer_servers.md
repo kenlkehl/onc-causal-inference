@@ -30,7 +30,8 @@ served model's name, its `root`, and every response's `model`:
 
 | Role | Base URL | Served model ID | vLLM | Context | Load |
 |---|---|---|---|---|---|
-| Held-out writer | `http://172.24.216.113:8001/v1` | `thinkingmachines/Inkling-2-Mini` | 0.35.0 | 1,048,576 | Idle outside our runs |
+| Held-out writer | `http://172.24.216.113:8001/v1` | `thinkingmachines/Inkling-2-Mini` | 0.35.0 | 1,048,576 | Idle outside our runs; down since 2026-12-13 |
+| Held-out writer (GCP, from 2026-12-13) | `http://127.0.0.1:18001/v1`, an SSH tunnel to the VM below | `thinkingmachines/Inkling-2-Mini` | 0.35.0, patched | 131,072 | Ours only |
 | Training writer | `http://sn4622130540:8000/v1` | `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` | 0.33.0 | 250,000 | Shared: about 900 other requests were running on 2026-12-12 |
 | Design bank (November 2026) | `http://172.24.216.113:8002/v1` | `RedHatAI/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-FP8` | | | Not responding on 2026-12-12 |
 
@@ -69,9 +70,48 @@ an empty assistant message and sets `continue_final_message: true` and
 `add_generation_prompt: false`. vLLM then ends the prompt at
 `<|message_model|><|content_text|>`, the opening of the visible answer, so the
 model writes no reasoning. The option is part of the request cache key and the
-corpus manifest's writer identity. Without the clinical facts that
+corpus manifest's writer identity. The writer check probes the server once and
+refuses it if the probe reply reasons. The model can still open a thinking
+block after its visible answer has begun (once in about 2,500 requests on the
+GCP server below; never in about 21,000 on the old server); vLLM's `inkling`
+reasoning parser returns that block apart from the answer, and the client keeps
+the visible answer for QC, drops the block, and counts it (`reasoning_dropped`
+in the corpus summary and `report`). Without the clinical facts that
 `heldout_bench` prompts supply, the model sometimes declines to write a note
 when its reasoning is skipped.
+
+**GCP server.** VM `inkling-writer-rtxpro6000` in project `profile-notes`,
+zone `us-west4-a`: a spot `g4-standard-48` (one RTX PRO 6000 Blackwell, 96 GB;
+the project has no on-demand quota for this GPU, and the us-central1 and
+us-east zones were out of spot capacity on 2026-12-13), image
+`common-cu129-ubuntu-2404-nvidia-580`, termination action STOP, about $1.70 per
+hour. vLLM 0.35.0 in `~/vllm-env` (`~/serve.sh`, log `~/vllm.log`) listens on
+the VM's `127.0.0.1:8000` only; `gcloud compute ssh inkling-writer-rtxpro6000
+--zone us-west4-a --project profile-notes -- -N -L 18001:127.0.0.1:8000` makes
+it `http://127.0.0.1:18001/v1` here, and no firewall port is opened. It serves
+with the vLLM recipe's DSpark speculative decoding:
+
+```bash
+vllm serve thinkingmachines/Inkling-2-Mini --host 127.0.0.1 --port 8000 \
+  --reasoning-parser inkling \
+  --speculative-config '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}' \
+  --max-model-len 131072 --gpu-memory-utilization 0.92 --max-num-seqs 256 \
+  --limit-mm-per-prompt '{"image":0,"video":0}'
+```
+
+Three things the RTX PRO 6000 (SM120) needs: `python3.12-dev` (Triton compiles
+a helper against `Python.h`); text-only serving (the vision encoder's
+flash-attention PTX needs a newer driver than 580, and the writer sends text
+only); and a patch to vLLM's `vllm/models/inkling2/nvidia/ops/trtllm_bmm.py`
+(`~/patch_expert_plan.py` on the VM, the original kept as `.py.orig`). On SM12x
+the expert GEMMs are Triton kernels that take the expert plan's tile bound
+`max_ctas` as a compile-time constant, and the bound changes with every batch's
+token count, so the server compiled kernels at almost every step: about 200
+completion tokens/s with the GPU idle. The patch rounds the bound, an upper
+bound on the tiles launched, up to a power of two, so each kernel compiles once
+per bucket; the extra tiles exit at once. With it the server delivered about
+3,000 completion tokens/s at 56 running requests, the GPU at 99%. Reapply the
+patch after reinstalling vLLM.
 
 **Production settings (held-out arms).** Serve with speculative decoding on,
 and render with
@@ -87,16 +127,16 @@ and render with
   --narrative-length-scale-type telephone=0.75
 ```
 
-These are the last pilot's settings below with two changes made after it,
-which a check pilot has not yet measured: consult 3.0 (from 2.2, because
-consultations were still short) and 6 restarts (from 4, because 3 of 27 long
-records were dropped). Every arm uses the same settings; corpus.json records
-them under `render_settings`.
+These are the lengths pilot's settings with two changes made after it, consult
+3.0 (from 2.2, because consultations were still short) and 6 restarts (from 4,
+because 3 of 27 long records were dropped), both measured by the check pilot
+(last row below). Every arm uses the same settings; corpus.json records them
+under `render_settings`.
 
 **Measured.** Pilot arm (2 CLL corpora), all with
 `--request-extra '{"reasoning_effort":"none"}' --max-tokens 4096`; the first
-three rows on 2026-12-12 with speculative decoding on, the last on 2026-12-13
-with it off:
+three rows on 2026-12-12 with speculative decoding on, the fourth on 2026-12-13
+with it off, and the last on the GCP server:
 
 | Setting | Rendered / kept (drop) | Requests per rendered patient | Completion tokens per rendered patient | First-attempt fact pass | Truncated | Patients per hour |
 |---|---|---|---|---|---|---|
@@ -104,6 +144,7 @@ with it off:
 | `--skip-reasoning`, 64 workers, 2 restarts (`artifacts/heldout_pilots_2026-12-12/inkling_skip_reasoning`) | 156 / 140 (10.3%; one corpus 12.3%, over the 10% limit) | 46 | ~15,200 | 0.98–0.99 | 62 | 427–442 |
 | `--skip-reasoning --max-restarts 4` (`…/inkling_skip_reasoning_restarts4`, replayed through the 2-restart run's request cache) | 144 / 140 (2.8%) | 49 | ~16,100 | 0.98–0.99 | 59 | not comparable (cache hits) |
 | `--skip-reasoning --max-restarts 4`, 64 workers, the length scales below (`artifacts/heldout_pilots_2026-12-13/inkling_skip_reasoning_lengths`) | 143 / 137 (4.2%; 1.4% and 6.9%) | 50 | ~17,550 (~18,300 per kept patient) | 0.98 | 78 | 194–236 |
+| Production settings (consult 3.0, 6 restarts), 64 workers, GCP server (`artifacts/heldout_pilots_2026-12-13/inkling_production_check_gcp_rtxpro6000`) | 131 / 130 (0.8%; 1.4% and 0%) | 50 | ~17,600 (~17,750 per kept patient) | 0.98 | 72 | 342–346 |
 
 - **Error profile without reasoning.** The writer omits required facts less
   often ("failed" repairs 865 → 194 per corpus pair), but contradicts the
@@ -127,7 +168,13 @@ with it off:
   targets (telephone 97 and 97, portal 96 and 94, admission 1,188 and 1,175,
   pathology 320 and 316); consultations rose from 734 and 659 to 860 and 788
   words, still 14% and 21% short of 1,000. Completion tokens per kept patient
-  rose about 10%.
+  rose about 10%. With consult 3.0 (check pilot), consultations reached 904 and
+  848 words (10% and 15.2% short), and the other 12 types stayed within 15% of
+  their targets.
+- **Check pilot** (production settings, GCP server): 6 restarts kept all 23
+  patients with 51–100 planned notes and dropped 1 of 131 patients overall; 2
+  of 6,519 replies had a reasoning block that the client dropped
+  (`reasoning_dropped`).
 - **Server throughput** (synthetic requests: ~1,800 uncached prompt tokens,
   exactly 300 completion tokens, skip-reasoning prefill): 1,812 completion
   tokens/s at 32 concurrent requests, 2,245 at 64, 2,474 at 128, 2,583 at 256,
@@ -137,7 +184,9 @@ with it off:
   2,802 at 512, so the same ceiling but 17–21% less at 64 or fewer requests.
   On the real pilot workload (about 60 concurrent patients, each writing its
   notes in sequence), the server delivered about 1,840 completion tokens/s
-  with speculative decoding on and about 1,040 with it off.
+  with speculative decoding on and about 1,040 with it off. The GCP server
+  delivered about 3,000 at the same load, with only 22% of its 385,600-token KV
+  cache in use (prompts average about 1,450 tokens).
 - **Projection for the held-out arms** (about 267,000 kept patients): about
   4.9 billion completion tokens and about 520 server-hours at the server's
   ceiling with `--skip-reasoning --max-restarts 4` and the length scales
@@ -145,7 +194,12 @@ with it off:
   billion and about 2,400 server-hours at effort 0, on one server like this
   one. `validation` alone (about 68,000 kept patients) is about 1.25 billion
   tokens and 130 server-hours. Production blocks hold 1,100 patients, so
-  `--workers` of 256 or more keeps the server near its ceiling.
+  `--workers` of 256 or more keeps the server near its ceiling. At the GCP
+  server's 3,000 tokens/s (measured at 56 running requests; its ceiling with
+  more is not yet measured), the arms take about 450 VM-hours (about $770 at
+  the spot price) and `validation` about 115. `generate` takes one
+  `--base-url`, so several VMs divide that as separate `generate` processes
+  over disjoint `--corpus` lists.
 
 ## Nemotron 3.5 Super (training writer)
 
