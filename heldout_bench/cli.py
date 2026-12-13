@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -33,6 +34,7 @@ from heldout_bench.export import (
     write_freeze,
 )
 from heldout_bench.render import RenderSettings
+from heldout_bench.scaffold import NOTE_TYPES
 from heldout_bench.transport import DatabricksGatewayClient, FakeChatClient, GatewayError, OpenAIChatClient, echo_note
 from heldout_bench.writer_guard import WriterRefused, check_writer
 
@@ -88,6 +90,32 @@ def _client(args, paths):
         raise ExportError(str(exc)) from None
 
 
+def _length_scales(args) -> tuple[float, tuple[tuple[str, float], ...]]:
+    """``--narrative-length-scale`` and the per-type ``--narrative-length-scale-type TYPE=SCALE`` values."""
+
+    def positive(text: str, flag: str) -> float:
+        try:
+            value = float(text)
+        except ValueError:
+            value = math.nan
+        if not math.isfinite(value) or value <= 0:
+            raise ExportError(f"{flag} must be a positive number (got {text!r})")
+        return value
+
+    overall = positive(str(args.narrative_length_scale), "--narrative-length-scale")
+    by_type: dict[str, float] = {}
+    for item in args.narrative_length_scale_type or ():
+        note_type, sep, value = item.partition("=")
+        note_type = note_type.strip()
+        if not sep or note_type not in NOTE_TYPES:
+            raise ExportError(f"--narrative-length-scale-type takes TYPE=SCALE with TYPE one of "
+                              f"{', '.join(sorted(NOTE_TYPES))} (got {item!r})")
+        if note_type in by_type:
+            raise ExportError(f"--narrative-length-scale-type gives {note_type} twice")
+        by_type[note_type] = positive(value.strip(), "--narrative-length-scale-type")
+    return overall, tuple(sorted(by_type.items()))
+
+
 def cmd_freeze(args) -> int:
     record = write_freeze()
     _print(record)
@@ -117,9 +145,11 @@ def cmd_generate(args) -> int:
         client, writer = _client(args, paths)
         writer_kind = "fake" if args.fake_writer else args.writer
         max_tokens = args.max_tokens or DEFAULT_MAX_TOKENS.get(writer_kind, RenderSettings.max_tokens)
+        length_scale, length_scale_type = _length_scales(args)
         settings = RenderSettings(temperature=args.temperature, top_p=args.top_p, max_tokens=max_tokens,
                                   max_repairs=args.max_repairs, max_restarts=args.max_restarts,
-                                  workers=args.workers)
+                                  workers=args.workers, narrative_length_scale=length_scale,
+                                  narrative_length_scale_type=length_scale_type)
         for generator in rendered_gens:
             for index, context, corpus in registry.ARMS[arm].corpora():
                 if selected and corpus not in selected:
@@ -299,12 +329,19 @@ def build_parser() -> argparse.ArgumentParser:
     gen.add_argument("--effort", default="low", choices=["low", "medium", "high"],
                      help="Claude effort (databricks; default low)")
     gen.add_argument("--max-tokens", type=int, default=None,
-                     help="per-request cap (default 2048 for openai, 4000 for databricks)")
+                     help="per-request cap (default "
+                          + ", ".join(f"{n} for {k}" for k, n in DEFAULT_MAX_TOKENS.items()) + ")")
     gen.add_argument("--max-repairs", type=int, default=RenderSettings.max_repairs,
                      help=f"repair requests per attempt at a failing note (default {RenderSettings.max_repairs})")
     gen.add_argument("--max-restarts", type=int, default=RenderSettings.max_restarts,
                      help="fresh attempts at a note whose repairs are exhausted "
                           f"(default {RenderSettings.max_restarts})")
+    gen.add_argument("--narrative-length-scale", type=float, default=RenderSettings.narrative_length_scale,
+                     help="writer length calibration: multiply the word targets requested for narrative sections "
+                          "(default 1: the plan's words)")
+    gen.add_argument("--narrative-length-scale-type", action="append", default=[], metavar="TYPE=SCALE",
+                     help="per-note-type length calibration, overriding --narrative-length-scale for TYPE "
+                          "(repeatable)")
     gen.add_argument("--workers", type=int, default=32, help="concurrent patients")
     gen.add_argument("--allow-other-writer", "--allow-fallback-writer", dest="allow_other_writer",
                      action="store_true",

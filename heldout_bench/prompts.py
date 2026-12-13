@@ -17,6 +17,11 @@ share a prefix (prefix caching on the serving side):
    encounter details, its style, the sections to write with their word targets,
    facts, and details, and the names of the sections the record system adds.
 
+The word target a request states is the plan's section words times the
+writer's length scale for the note type (``requested_words``; 1 states the
+plan's words unchanged). The scale calibrates a writer that writes longer or
+shorter than asked; it changes no plan, fact, or QC check.
+
 Prompts never mention treatment, plans, arms, outcomes, drug or brand names of
 the comparison, or derived-index names; ``tests/test_heldout_bench.py`` checks
 rendered prompts against the forbidden patterns of ``qc.py``. Nothing in a
@@ -104,12 +109,19 @@ def section_facts(note: NoteSpec) -> list[tuple[Section, list[Fact]]]:
     return out
 
 
-def note_messages(plan: NotePlan, note: NoteSpec,
-                  rendered: dict[int, dict[str, str]] | None = None) -> list[dict[str, str]]:
+def requested_words(words: int, length_scale: float = 1.0) -> int:
+    """The word target a request states for a section planned at ``words`` words."""
+
+    return words if length_scale == 1.0 else max(1, round(words * length_scale))
+
+
+def note_messages(plan: NotePlan, note: NoteSpec, rendered: dict[int, dict[str, str]] | None = None,
+                  length_scale: float = 1.0) -> list[dict[str, str]]:
     """Chat messages that request one note's narrative sections.
 
     ``rendered`` maps earlier note indices to their narrative sections' text
-    (for the continuity block).
+    (for the continuity block); ``length_scale`` multiplies the stated word targets
+    (``requested_words``).
     """
 
     lines = prefix_lines(plan, note)
@@ -127,7 +139,7 @@ def note_messages(plan: NotePlan, note: NoteSpec,
     lines += ["", "Write these sections, in this order. Start each with its header line exactly as shown."]
     number = 0
     for section, facts in section_facts(note):
-        head = f"{section_header(section.name)} About {section.words} words."
+        head = f"{section_header(section.name)} About {requested_words(section.words, length_scale)} words."
         if section.value_free:
             head += " History section: no laboratory value, performance status, weight, or vital sign."
         if section.name == "Social history":
@@ -149,10 +161,10 @@ def note_messages(plan: NotePlan, note: NoteSpec,
 
 
 def repair_messages(plan: NotePlan, note: NoteSpec, rendered: dict[int, dict[str, str]] | None, previous: str,
-                    problems: list[str]) -> list[dict[str, str]]:
+                    problems: list[str], length_scale: float = 1.0) -> list[dict[str, str]]:
     """Messages asking for corrected sections, listing the problems QC found."""
 
-    messages = note_messages(plan, note, rendered)
+    messages = note_messages(plan, note, rendered, length_scale)
     messages += [
         {"role": "assistant", "content": previous},
         {"role": "user", "content": "\n".join(

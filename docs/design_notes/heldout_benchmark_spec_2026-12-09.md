@@ -123,7 +123,10 @@ or tuning cohorts may write, through an OpenAI-compatible server
 (`--writer openai`, for example an open-weights model served by vLLM, with
 optional server-specific request fields in `--request-extra`, and
 `--skip-reasoning` to open the model's visible answer directly) or a Claude
-endpoint of the Databricks Unity AI Gateway (`--writer databricks`).
+endpoint of the Databricks Unity AI Gateway (`--writer databricks`). A writer
+that writes longer or shorter than asked is calibrated per note type
+(`--narrative-length-scale-type TYPE=SCALE`, which multiplies the word targets
+a request states and changes nothing else).
 `writer_guard.py` always refuses the denied families (Nemotron, Gemma, gpt-oss,
 Qwen), allows `claude` and `inkling`, and allows any other family only when it
 is declared (`--allow-other-writer`). For an OpenAI-compatible server it reads

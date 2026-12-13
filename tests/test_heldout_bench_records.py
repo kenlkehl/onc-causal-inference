@@ -20,7 +20,7 @@ from heldout_bench.modalities import (
     sample_notes_only,
     _latent_paths,
 )
-from heldout_bench.prompts import TIMELINE_LIMIT, note_messages, prefix_lines, timeline_lines
+from heldout_bench.prompts import TIMELINE_LIMIT, note_messages, prefix_lines, requested_words, timeline_lines
 from heldout_bench.qc import (
     cancer_patterns,
     check_fact,
@@ -264,6 +264,41 @@ def test_render_restarts_a_note_whose_repairs_are_exhausted():
     assert not never.kept and never.restarts == 2
 
 
+def test_length_scale_changes_only_the_requested_words_of_its_note_types():
+    world = sample_notes_only(CONTEXTS["mesothelioma"], 4, np.random.default_rng(3))
+    plan = build_plan(world, 0, "p0", np.random.default_rng(0))
+    note = next(n for n in plan.notes if n.narrative_sections())
+    planned = [s.words for s in note.narrative_sections()]
+
+    def stated(messages):
+        return [int(w) for w in re.findall(r"About (\d+) words\.", messages[1]["content"])]
+
+    assert stated(note_messages(plan, note)) == planned
+    assert note_messages(plan, note, None, 1.0) == note_messages(plan, note)  # same requests, same cache keys
+    assert stated(note_messages(plan, note, None, 1.5)) == [requested_words(w, 1.5) for w in planned]
+    assert requested_words(40, 1.5) == 60 and requested_words(40, 0.75) == 30 and requested_words(1, 0.1) == 1
+    scaled = note_messages(plan, note, None, 2.0)
+    assert re.sub(r"About \d+ words", "", scaled[1]["content"]) == re.sub(
+        r"About \d+ words", "", note_messages(plan, note)[1]["content"])
+
+    settings = RenderSettings(narrative_length_scale=0.5, narrative_length_scale_type=((note.note_type, 2.0),))
+    assert settings.length_scale(note.note_type) == 2.0 and settings.length_scale("no_such_type") == 0.5
+    sent: list[list[dict[str, str]]] = []
+
+    def respond(messages, seed):
+        sent.append(messages)
+        return echo_note(messages, seed)
+
+    rendered = render_patient(plan, FakeChatClient(respond), "mesothelioma", 9, settings)
+    assert rendered.kept
+    by_type = {}
+    for n, messages in zip(plan.notes, sent):  # echo_note passes QC, so one request per note
+        by_type.setdefault(n.note_type, []).append(
+            stated(messages) == [requested_words(s.words, settings.length_scale(n.note_type))
+                                 for s in n.narrative_sections()])
+    assert by_type and all(all(v) for v in by_type.values())
+
+
 def test_openai_client_extra_fields_are_sent_and_keyed(tmp_path):
     extra = {"chat_template_kwargs": {"enable_thinking": False}, "top_k": 40}
     payload = _payload("m", [{"role": "user", "content": "x"}], 1, 0.8, 0.95, 100, extra)
@@ -329,6 +364,19 @@ def test_cli_writer_flags(tmp_path):
                   "--model", "endpoint", "--skip-reasoning"]
     with pytest.raises(ExportError, match="skip-reasoning"):
         cli._client(parser.parse_args(databricks), paths)
+    assert cli._length_scales(parser.parse_args(base)) == (1.0, ())
+    scaled = parser.parse_args([*base, "--narrative-length-scale", "1.1", "--narrative-length-scale-type",
+                                "telephone=0.75", "--narrative-length-scale-type", "consult=2.2"])
+    assert cli._length_scales(scaled) == (1.1, (("consult", 2.2), ("telephone", 0.75)))
+    for bad, match in ((["--narrative-length-scale-type", "memo=2"], "TYPE=SCALE"),
+                       (["--narrative-length-scale-type", "consult"], "TYPE=SCALE"),
+                       (["--narrative-length-scale-type", "consult=0"], "positive"),
+                       (["--narrative-length-scale-type", "consult=nan"], "positive"),
+                       (["--narrative-length-scale", "-1"], "positive"),
+                       (["--narrative-length-scale-type", "consult=2", "--narrative-length-scale-type", "consult=3"],
+                        "twice")):
+        with pytest.raises(ExportError, match=match):
+            cli._length_scales(parser.parse_args([*base, *bad]))
 
 
 # --------------------------------------------------------------------------

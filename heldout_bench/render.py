@@ -47,6 +47,13 @@ class RenderSettings:
     max_repairs: int = 3
     max_restarts: int = 2
     workers: int = 32
+    #: Writer length calibration: requested narrative words times this scale (``prompts.requested_words``),
+    #: or, for a note type listed in ``narrative_length_scale_type`` (sorted ``(type, scale)`` pairs), its scale.
+    narrative_length_scale: float = 1.0
+    narrative_length_scale_type: tuple[tuple[str, float], ...] = ()
+
+    def length_scale(self, note_type: str) -> float:
+        return dict(self.narrative_length_scale_type).get(note_type, self.narrative_length_scale)
 
 
 @dataclass
@@ -160,6 +167,7 @@ def render_patient(plan: NotePlan, client: ChatClient, context_key: str, render_
     per_restart = settings.max_repairs + 1
     for note in plan.notes:
         expected = [s.name for s in note.narrative_sections()]
+        scale = settings.length_scale(note.note_type)
 
         def run(body: str) -> tuple[dict[str, str], NoteQC]:
             sections, structure = parse_sections(body, expected)
@@ -171,7 +179,7 @@ def render_patient(plan: NotePlan, client: ChatClient, context_key: str, render_
             if restart:
                 result.restarts += 1
             base = restart * per_restart
-            completion = client.complete(note_messages(plan, note, narratives),
+            completion = client.complete(note_messages(plan, note, narratives, scale),
                                          seed=request_seed(render_seed, note.index, base), **sampling)
             body = completion.text
             _account(result, completion)
@@ -189,7 +197,7 @@ def render_patient(plan: NotePlan, client: ChatClient, context_key: str, render_
                         key = ("structure" if reason == "structure" else
                                f"{reason}:{item.lower() if reason in ('forbidden', 'pre_diagnosis') else item}")
                         result.repair_reasons[key] = result.repair_reasons.get(key, 0) + 1
-                messages = repair_messages(plan, note, narratives, body, problems_for(plan, note.index, qc))
+                messages = repair_messages(plan, note, narratives, body, problems_for(plan, note.index, qc), scale)
                 completion = client.complete(messages, seed=request_seed(render_seed, note.index, base + attempt),
                                              **sampling)
                 body = completion.text

@@ -318,8 +318,15 @@ seed, so a rerun is byte-identical only from the request cache);
 `--max-tokens` (default 3,072 for `openai` and 4,000 for the gateway, which
 counts thinking), `--max-repairs` (repair requests per attempt at a failing
 note, default 3), `--max-restarts` (fresh attempts at a note whose repairs are
-exhausted, default 2), `--workers` (concurrent patients, default 32),
-`--allow-other-writer`, and `--fake-writer` (echo writer for dry runs). A
+exhausted, default 2), `--narrative-length-scale` (a writer length
+calibration: each narrative section's requested word target is its planned
+words times this scale, default 1) with per-note-type overrides
+`--narrative-length-scale-type TYPE=SCALE` (repeatable; the scales change only
+the stated targets, never a plan, fact, or QC check, and corpus.json records
+them under `render_settings`), `--workers` (concurrent patients, default 32),
+`--allow-other-writer`, and `--fake-writer` (echo writer for dry runs). The
+measured settings for Inkling 2 Mini are in
+[note_writer_servers.md](note_writer_servers.md). A
 patient whose note still fails QC after its restarts is dropped; a corpus
 renders further blocks of patients until it has its kept patients, and its
 `drop_rule_met` flag records whether at most 10% of the rendered patients were
