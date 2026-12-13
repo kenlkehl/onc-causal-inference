@@ -71,15 +71,37 @@ an empty assistant message and sets `continue_final_message: true` and
 model writes no reasoning. The option is part of the request cache key and the
 corpus manifest's writer identity. Without the clinical facts that
 `heldout_bench` prompts supply, the model sometimes declines to write a note
-when its reasoning is skipped; measure QC on real prompts before adopting it.
+when its reasoning is skipped.
 
-**Measured.**
+**Measured.** Pilot arm (2 CLL corpora), 2026-12-12, all with
+`--request-extra '{"reasoning_effort":"none"}' --max-tokens 4096`:
 
-| Pilot (2026-12-12, pilot arm, 2 corpora) | Rendered / kept | Requests per rendered patient | Completion tokens per patient | First-attempt fact pass | Truncated | Patients per hour |
+| Setting | Rendered / kept (drop) | Requests per rendered patient | Completion tokens per rendered patient | First-attempt fact pass | Truncated | Patients per hour |
 |---|---|---|---|---|---|---|
-| Effort 0, 32 workers (`artifacts/heldout_2026-12-09/pilot`) | 145 / 139 | 50 | ~78,000 | 0.88–0.89 | 337 | 88–98 |
+| Effort 0, 32 workers (`artifacts/heldout_2026-12-09/pilot`) | 145 / 139 (4.1%) | 50 | ~79,000 | 0.88–0.89 | 337 | 88–98 |
+| `--skip-reasoning`, 64 workers, 2 restarts (`artifacts/heldout_pilots_2026-12-12/inkling_skip_reasoning`) | 156 / 140 (10.3%; one corpus 12.3%, over the 10% limit) | 46 | ~15,200 | 0.98–0.99 | 62 | 427–442 |
+| `--skip-reasoning --max-restarts 4` (`…/inkling_skip_reasoning_restarts4`, replayed through the 2-restart run's request cache) | 144 / 140 (2.8%) | 49 | ~16,100 | 0.98–0.99 | 59 | not comparable (cache hits) |
 
-The pilot kept about 36 notes and 10,000–13,000 words per patient.
+- **Error profile without reasoning.** The writer omits required facts less
+  often ("failed" repairs 865 → 194 per corpus pair), but contradicts the
+  patient's state more often (223 → 444) and states lab values the note was not
+  given more often (12 → 296). Repairs fix most of these. With 2 restarts, 6 of
+  30 patients with 51–100 planned notes were dropped, against none at effort 0;
+  with 4 restarts, none of 27.
+- **Note lengths without reasoning** (median words, the two corpora; contract
+  target ±15% in brackets): consultation 734 and 659 [850–1,150], short;
+  telephone 119 and 122 and portal 122 and 118 [77–104], long; pathology 292
+  and 300 [298–403], at the edge. Every other type stays within 15% of its
+  target. At effort 0, every type was within range.
+- **Server throughput** (synthetic requests: ~1,800 uncached prompt tokens,
+  exactly 300 completion tokens, skip-reasoning prefill): 1,812 completion
+  tokens/s at 32 concurrent requests, 2,245 at 64, 2,474 at 128, 2,583 at 256,
+  and 2,661 at 512. The server saturates near 2,500 tokens/s, so more
+  concurrency than about 128 buys little.
+- **Projection for the held-out arms** (about 267,000 kept patients): about
+  4.4 billion completion tokens and about 490 server-hours with
+  `--skip-reasoning --max-restarts 4`, against about 22 billion and about
+  2,400 server-hours at effort 0, on one server like this one.
 
 ## Nemotron 3.5 Super (training writer)
 
