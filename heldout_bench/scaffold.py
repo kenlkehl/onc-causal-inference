@@ -1028,16 +1028,25 @@ def build_plan(world: RecordWorld, i: int, patient_id: str, rng: np.random.Gener
     male = bool(row["male"])
     sex = "man" if male else "woman"
     background = sample_background(row, rng)
-    header_style = "upper" if rng.random() < 0.5 else "title"
+    convention = record.documentation.convention if record.documentation else None
+    header_style = "upper" if rng.random() < (convention.upper_probability if convention else 0.5) else "title"
     refills = {k: str(rng.choice(background.medications)) for k, e in enumerate(events)
                if e.note_type == "telephone" and e.reason == "refill" and background.medications}
     notes = [NoteSpec(index=k, day=int(e.day), note_type=e.note_type,
                       style={"abbreviation": str(rng.choice(STYLE_ABBREVIATION)),
                              "words": _target_words(e.note_type, rng)},
                       encounter=_encounter(e, refills.get(k))) for k, e in enumerate(events)]
+    if convention:
+        for note in notes:
+            if note.note_type == "portal":  # Preserve the patient voice.
+                continue
+            note.style.update(instruction=convention.instruction, rewrite_scale=convention.rewrite_scale)
+            note.style["words"] = round(note.style["words"] * convention.length_scale)
+            if rng.random() < 0.8:
+                note.style["abbreviation"] = convention.abbreviation
     pairs = list(zip(notes, events))
     consult = next(n for n in notes if n.note_type == "consult")
-    intake = next(n for n, e in pairs if e.note_type == "nursing" and e.reason == "intake")
+    intake = next((n for n, e in pairs if e.note_type == "nursing" and e.reason == "intake"), consult)
     assessment = next((n for n, e in pairs if e.note_type == "social_work"
                        and e.reason == "psychosocial assessment"), None)
     main_name = {n.index: MAIN_SECTIONS[_main_key(e)][0][0] for n, e in pairs}
@@ -1091,7 +1100,8 @@ def build_plan(world: RecordWorld, i: int, patient_id: str, rng: np.random.Gener
     tables: dict[int, bool] = {}
     for note, event in pairs:
         if event.labs:
-            tables[note.index] = bool(rng.random() < IMPORTED_LAB_SHARE)
+            table_share = convention.table_probability if convention else IMPORTED_LAB_SHARE
+            tables[note.index] = bool(rng.random() < table_share)
             values = record.labs_on(event.day)
             for lab, spec in LABS.items():
                 if spec.component in values:
@@ -1122,9 +1132,10 @@ def build_plan(world: RecordWorld, i: int, patient_id: str, rng: np.random.Gener
     sources: dict[str, int] = {}
     last_in_family: dict[str, tuple[int, int]] = {}
     penicillin = any(drug == "penicillin" for drug, _ in background.allergies)
+    carry = convention.carry_pathology if convention else PROGRESS_REPORT_COPY_PROB
     links = _Links(reports={name: (reports[kind].index, source) for name, kind, source in REPORT_COPIES
                             if kind in reports},
-                   carry_reports=bool(rng.random() < PROGRESS_REPORT_COPY_PROB),
+                   carry_reports=bool(rng.random() < carry),
                    copy_inpatient_hpi=bool(rng.random() < INPATIENT_HPI_COPY_PROB),
                    copy_discharge_hpi=bool(rng.random() < DISCHARGE_HPI_COPY_PROB),
                    assessment=assessment.index if assessment is not None else None, screening=screening,
@@ -1438,7 +1449,8 @@ def _history(note: NoteSpec, event: NoteEvent, row: pd.Series, background: Backg
         if section.source != "copied" or section.copy_from is not None or section.name not in HISTORY_SECTIONS:
             continue
         name = section.name
-        fresh = (name not in sources or rng.random() < REWRITE_PROB[note.note_type]
+        rewrite = REWRITE_PROB[note.note_type] * note.style.get("rewrite_scale", 1.0)
+        fresh = (name not in sources or rng.random() < rewrite
                  or (note.note_type == "consult" and name in CONSULT_FRESH))
         if not fresh:
             section.copy_from = sources[name]

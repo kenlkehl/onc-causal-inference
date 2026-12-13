@@ -59,18 +59,20 @@ def default_simulator(draw: Draw, generator: str) -> Callable[[int, np.random.Ge
 
     context = draw.context_spec
     if generator == "notes_only":
-        def simulate(n: int, rng: np.random.Generator) -> pd.DataFrame:
-            # The same record simulation as the corpus (export._sample_block).
-            tables = [sample_notes_only(context, min(NOTES_ONLY_CHUNK, n - start), rng).table
-                      for start in range(0, n, NOTES_ONLY_CHUNK)]
-            return pd.concat(tables, ignore_index=True)
+        sample, chunk = sample_notes_only, NOTES_ONLY_CHUNK
     elif generator in ("longitudinal", "longitudinal_no_pros", "pros_only"):
-        def simulate(n: int, rng: np.random.Generator) -> pd.DataFrame:
-            tables = [sample_longitudinal(context, min(LONGITUDINAL_CHUNK, n - start), rng).table
-                      for start in range(0, n, LONGITUDINAL_CHUNK)]
-            return pd.concat(tables, ignore_index=True)
+        sample, chunk = sample_longitudinal, LONGITUDINAL_CHUNK
     else:
         raise ValueError(f"unknown generator {generator!r}")
+
+    def simulate(n: int, rng: np.random.Generator) -> pd.DataFrame:
+        # As in export, vary documentation before computing the predictors. Keep
+        # a separate stream so archive lengths cannot change the next clinical block.
+        documentation_rng = np.random.default_rng(rng.integers(2**63))
+        tables = [sample(context, min(chunk, n - start), rng, documentation_rng=documentation_rng).table
+                  for start in range(0, n, chunk)]
+        return pd.concat(tables, ignore_index=True)
+
     return simulate
 
 

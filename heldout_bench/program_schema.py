@@ -46,15 +46,15 @@ MODALITY_GENERATORS = (L, LN)
 PRO_GENERATORS = (L, P)
 
 GENERATOR_DESCRIPTIONS = {
-    N: "Dated clinical notes only, one per note-bearing encounter over the year before index (about 35 per "
-       "patient at the median): primary care notes before the oncology consultation, the consultation and "
+    N: "Dated clinical notes only, with varying history, note availability and style. They may include "
+       "primary care notes before the oncology consultation, the consultation and "
        "oncology progress notes, nursing and social work notes, telephone encounters and patient portal "
        "messages, emergency notes, admission histories and physicals, daily inpatient progress notes, discharge "
        "summaries, and pathology and imaging reports. Notes are composed like electronic health record notes: "
        "written narrative, sections copied forward from earlier notes, and imported laboratory tables, vital "
        "signs, and medication lists. The same patients and notes as the matching longitudinal corpus, without "
        "the structured modalities.",
-    L: "Dated clinical notes plus four structured modalities over the year before index: labs (CBC with "
+    L: "Dated clinical notes plus four structured modalities within the last year before index: labs (CBC with "
        "differential, BMP, CMP, LDH panels), encounters (outpatient, emergency, inpatient with ICD-10-CM and "
        "CPT codes), vital signs, and PRO-CTCAE patient-reported symptom forms. Every number a note states "
        "equals the structured value recorded that day.",

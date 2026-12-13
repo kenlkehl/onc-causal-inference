@@ -30,6 +30,7 @@ PURPOSE_CODES = {
     # Program draws (``program_draws.py``) add the prefix, program hash, and draw index.
     "program_labels": 9,
     "program_context": 10,
+    "documentation": 11,
 }
 PUBLISHED_ENTROPY = {
     "validation": 271828182845904523536028747135266249775,

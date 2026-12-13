@@ -87,6 +87,7 @@ import pandas as pd
 from scipy.special import expit
 
 from heldout_bench.contexts import ContextSpec
+from heldout_bench.documentation import Documentation, apply_source, draw as draw_documentation
 from heldout_bench.schema import LAB_UNITS, PRO_INSTRUMENT, PRO_ITEMS, RECALL_DAYS
 from heldout_bench.world import (
     LABS,
@@ -266,6 +267,7 @@ class PatientRecord:
     #: Six-month weight loss at the index (percent; the cachexia path's endpoint). A note states the loss on
     #: its own day (``world.weight_loss_pct_on``).
     weight_loss_pct: float = 0.0
+    documentation: Documentation | None = None
 
     def delivered_note_days(self) -> list[int]:
         """Days of every note the corpus delivers (one per note event)."""
@@ -1014,17 +1016,22 @@ def observed_features(table: pd.DataFrame, patients: list[PatientRecord]) -> pd.
 
 
 def _simulate(context: ContextSpec, n: int, rng: np.random.Generator, *,
-              with_pros: bool) -> tuple[pd.DataFrame, list[PatientRecord]]:
+              with_pros: bool, documentation_rng: np.random.Generator | None) -> tuple[pd.DataFrame, list[PatientRecord]]:
     table = sample_traits(context, n, rng).table
     paths = _latent_paths(table, context, rng)
     patients = [_patient_record(_Patient(paths, table, i), context, rng, with_pros=with_pros) for i in range(n)]
+    # The raw process remains available for calibration of the core event simulator.
+    if documentation_rng is not None:
+        for patient in patients:
+            apply_source(patient, draw_documentation(documentation_rng), documentation_rng)
     return table, patients
 
 
-def sample_longitudinal(context: ContextSpec, n: int, rng: np.random.Generator) -> RecordWorld:
+def sample_longitudinal(context: ContextSpec, n: int, rng: np.random.Generator, *,
+                        documentation_rng: np.random.Generator | None = None) -> RecordWorld:
     """Records of a ``longitudinal`` corpus: notes plus the four structured modalities."""
 
-    table, patients = _simulate(context, n, rng, with_pros=True)
+    table, patients = _simulate(context, n, rng, with_pros=True, documentation_rng=documentation_rng)
     observed = observed_features(table, patients)
     for column in observed.columns:
         table[column] = observed[column].to_numpy()
@@ -1063,7 +1070,8 @@ def notes_only_table(table: pd.DataFrame, patients: list[PatientRecord]) -> pd.D
     return out
 
 
-def sample_notes_only(context: ContextSpec, n: int, rng: np.random.Generator) -> RecordWorld:
+def sample_notes_only(context: ContextSpec, n: int, rng: np.random.Generator, *,
+                      documentation_rng: np.random.Generator | None = None) -> RecordWorld:
     """Records of a ``notes_only`` corpus: the same record simulation, documented by the notes alone.
 
     The table's labs, ECOG, and weight are the values the notes state, and its
@@ -1073,18 +1081,19 @@ def sample_notes_only(context: ContextSpec, n: int, rng: np.random.Generator) ->
     no notes-only column reads.
     """
 
-    table, patients = _simulate(context, n, rng, with_pros=False)
+    table, patients = _simulate(context, n, rng, with_pros=False, documentation_rng=documentation_rng)
     return RecordWorld(context=context, table=notes_only_table(table, patients), generator="notes_only",
                        patients=patients)
 
 
-def sample_records(generator: str, context: ContextSpec, n: int, rng: np.random.Generator) -> RecordWorld:
+def sample_records(generator: str, context: ContextSpec, n: int, rng: np.random.Generator, *,
+                   documentation_rng: np.random.Generator) -> RecordWorld:
     """Simulated records of a generator with notes (``longitudinal`` corpora are rendered from them)."""
 
     if generator == "notes_only":
-        return sample_notes_only(context, n, rng)
+        return sample_notes_only(context, n, rng, documentation_rng=documentation_rng)
     if generator == "longitudinal":
-        return sample_longitudinal(context, n, rng)
+        return sample_longitudinal(context, n, rng, documentation_rng=documentation_rng)
     raise ValueError(f"{generator!r} has no simulated note records")
 
 

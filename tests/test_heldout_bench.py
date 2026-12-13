@@ -461,9 +461,10 @@ def test_projection_simulates_longitudinal_worlds_for_longitudinal_corpora(corpu
 
     calls = []
 
-    def spy(context, n, rng):
+    def spy(context, n, rng, *, documentation_rng):
         calls.append(n)
-        world = sample_notes_only(context, n, rng)
+        world = sample_notes_only(context, n, rng, documentation_rng=documentation_rng)
+        assert all(p.documentation is not None for p in world.patients)
         return type("World", (), {"table": world.table})()
 
     monkeypatch.setattr(projection, "sample_longitudinal", spy)
@@ -629,6 +630,7 @@ def test_longitudinal_rows_pass_the_events_readers_and_notes_match_modalities():
 
 
 def test_finalize_and_verify_fail_closed_on_the_drop_rule(tmp_path):
+    from heldout_bench.documentation import VERSION
     from heldout_bench.export import ExportError, arm_paths, drop_rule, finalize_arm, verify_arm
 
     paths = arm_paths("pilot", tmp_path / "inputs")
@@ -638,6 +640,7 @@ def test_finalize_and_verify_fail_closed_on_the_drop_rule(tmp_path):
     def write(rendered, dropped):
         (corpus / "corpus.json").write_text(json.dumps({
             "generator": "longitudinal", "corpus": "cll_01", "writer": {"model": "fake-echo"},
+            "documentation_version": VERSION,
             "patients_rendered": rendered, "patients_kept": rendered - dropped, "patients_dropped": dropped,
             "drop_rule_met": dropped <= 0.10 * rendered}))
 

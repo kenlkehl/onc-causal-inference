@@ -35,6 +35,7 @@ import pyarrow.parquet as pq
 
 from heldout_bench import registry
 from heldout_bench.contexts import CONTEXTS
+from heldout_bench.documentation import VERSION as DOCUMENTATION_VERSION
 from heldout_bench.mechanisms import build_draw, corpus_regimes
 from heldout_bench.projection import identified_ite
 from heldout_bench.render import RenderSettings, RenderedPatient, render_corpus
@@ -333,8 +334,11 @@ def max_blocks(needed: int, block_size: int) -> int:
     return max(MIN_MAX_BLOCKS, -(-int(needed) // per_block) + SPARE_BLOCKS)
 
 
-def _sample_block(generator: str, context_key: str, n: int, rng: np.random.Generator) -> RecordWorld:
-    return sample_records(generator, CONTEXTS[context_key], n, rng)
+def _read_completed(path: Path) -> dict[str, Any]:
+    summary = json.loads(path.read_text(encoding="utf-8"))
+    if summary.get("documentation_version") != DOCUMENTATION_VERSION:
+        raise ExportError(f"{path} uses a different documentation process. Use a separate input root.")
+    return summary
 
 
 def render_kept_patients(
@@ -359,14 +363,18 @@ def render_kept_patients(
     failures: dict[str, int] = {}
     repair_reasons: dict[str, int] = {}
     by_notes: dict[str, dict[str, int]] = {}
+    documentation_qc: dict[str, dict[str, int]] = {}
     kept_words: list[list[tuple[str, int, int]]] = []
     notes_tables = []
     started = time.time()
     for block in range(max_blocks(needed, block_size)):
         if kept_total >= needed:
             break
-        world = _sample_block(generator, context_key, block_size,
-                              registry.rng(entropy, arm, generator, corpus_index, "world", block))
+        world = sample_records(
+            generator, CONTEXTS[context_key], block_size,
+            registry.rng(entropy, arm, generator, corpus_index, "world", block),
+            documentation_rng=registry.rng(entropy, arm, generator, corpus_index, "documentation", block),
+        )
         plans = []
         for i in range(block_size):
             pid = patient_id(entropy, arm, generator, corpus, block, i)
@@ -391,6 +399,13 @@ def render_kept_patients(
             bucket = by_notes.setdefault(note_count_bucket(len(plans[i].notes)), {"rendered": 0, "kept": 0})
             bucket["rendered"] += 1
             bucket["kept"] += int(result.kept)
+            source = world.patients[i].documentation
+            assert source is not None
+            for dimension in ("history", "feed", "style"):
+                key = f"{dimension}/{getattr(source, dimension)}"
+                counts = documentation_qc.setdefault(key, {"rendered": 0, "kept": 0})
+                counts["rendered"] += 1
+                counts["kept"] += int(result.kept)
             if result.kept:
                 if sorted(note.day for note in plans[i].notes) != delivered_note_days(world, i):
                     raise ExportError(f"{plans[i].patient_id}: planned note days differ from the days the "
@@ -426,6 +441,7 @@ def render_kept_patients(
     if kept_total < needed:
         raise ExportError(f"{arm}/{generator}/{corpus}: only {kept_total} of {needed} patients passed QC")
     summary = {
+        "documentation_version": DOCUMENTATION_VERSION,
         "patients_rendered": rendered_total,
         "patients_kept": kept_total,
         "patients_dropped": rendered_total - kept_total,
@@ -433,7 +449,8 @@ def render_kept_patients(
         **stats,
         "words": word_summary(kept_words),
     }
-    detail = {"failures_by_fact": failures, "repairs_by_reason": repair_reasons,
+    detail = {"by_documentation": documentation_qc,
+              "failures_by_fact": failures, "repairs_by_reason": repair_reasons,
               "by_planned_notes": dict(sorted(by_notes.items(), key=lambda kv: int(kv[0].split("-")[0].rstrip("+")))),
               "wall_seconds": time.time() - started}
     return CorpusInputs(pd.concat(tables, ignore_index=True), rows, summary, detail,
@@ -485,7 +502,7 @@ def generate_corpus(
     cfg = registry.ARMS[arm]
     done_path = paths.corpus_input(generator, corpus) / "corpus.json"
     if done_path.is_file():
-        return json.loads(done_path.read_text(encoding="utf-8"))
+        return _read_completed(done_path)
     needed = cfg.needed(corpus)
     inputs = render_kept_patients(arm, generator, corpus_index, context_key, corpus, entropy=entropy,
                                   client=client, settings=settings, needed=needed,
@@ -595,7 +612,7 @@ def derive_partial_modality_corpora(
     if not parent_done.is_file():
         raise ExportError(f"longitudinal/{corpus} must be generated before deriving partial-modality corpora")
 
-    parent_summary = json.loads(parent_done.read_text(encoding="utf-8"))
+    parent_summary = _read_completed(parent_done)
     parent_episodes = json.loads((parent_in / "episodes.json").read_text(encoding="utf-8"))
     world_df = pd.read_parquet(parent_or / "world.parquet")
     query_ids = list(parent_episodes["query_ids"])
@@ -612,7 +629,7 @@ def derive_partial_modality_corpora(
             raise ExportError(f"unknown derived generator {der_gen!r}")
         done_path = paths.corpus_input(der_gen, corpus) / "corpus.json"
         if done_path.is_file():
-            summaries.append(json.loads(done_path.read_text(encoding="utf-8")))
+            summaries.append(_read_completed(done_path))
             continue
 
         out_in = paths.corpus_input(der_gen, corpus)
@@ -675,6 +692,7 @@ def derive_partial_modality_corpora(
             "query": len(query_ids),
             "pool": len(pool_ids),
             "cohort_sizes": list(registry.ARMS[arm].cohort_sizes(corpus)),
+            "documentation_version": parent_summary["documentation_version"],
             "writer": parent_summary["writer"],
             "render_settings": parent_summary.get("render_settings", {}),
             "spec_sha256": spec_sha256(),
@@ -790,7 +808,7 @@ def finalize_arm(paths: ArmPaths) -> dict[str, Any]:
     arm_dir = paths.input_dir
     corpora, qc = [], {}
     for done in sorted(arm_dir.glob("*/*/corpus.json")):
-        summary = json.loads(done.read_text(encoding="utf-8"))
+        summary = _read_completed(done)
         corpora.append({"generator": summary["generator"], "corpus": summary["corpus"],
                         "pool": summary.get("pool"), "query": summary.get("query"),
                         "cohort_sizes": summary.get("cohort_sizes")})

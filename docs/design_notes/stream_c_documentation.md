@@ -2,9 +2,10 @@
 
 This addendum separates clinical simulation, what a practice documents, and what a
 researcher can retrieve. The [reference record targets](record_realism_targets_2026-12-11.md)
-continue to describe the original single-writer control and the independent held-out
-source generator. The Stream C recipe below supersedes the single-writer, one-year,
-fixed-style requirements for training. The two simulators retain their independent
+describe the one-year clinical reference. The
+[held-out benchmark](heldout_benchmark_spec_2026-12-09.md) defines the independently
+sampled history, note feeds and writing styles used in evaluation. The Stream C
+recipe below governs training. The two simulators retain their independent
 code, prompts, contexts and model families. The source schema, pre-index cut,
 consistency checks and per-cohort 10% maximum QC loss remain in force. The reference
 note counts and word distributions are descriptive diagnostics for this variant.

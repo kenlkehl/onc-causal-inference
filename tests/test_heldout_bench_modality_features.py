@@ -142,7 +142,9 @@ def test_projection_simulates_notes_only_patients_like_the_corpus(monkeypatch):
                       generator="notes_only", rng=np.random.default_rng(2))
     simulate = projection.default_simulator(draw, "notes_only")
     simulated = simulate(300, np.random.default_rng(7))
-    expected = sample_notes_only(context, 300, np.random.default_rng(7)).table
+    rng = np.random.default_rng(7)
+    doc_rng = np.random.default_rng(rng.integers(2**63))
+    expected = sample_notes_only(context, 300, rng, documentation_rng=doc_rng).table
     pd.testing.assert_frame_equal(simulated, expected)
     assert simulated["note_count_180"].notna().all() and simulated["note_burst_14d"].notna().all()
     # Every dlbcl patient has a pathology and an imaging report beyond the (at most 7) clinic notes.
@@ -159,7 +161,10 @@ def test_projection_simulates_notes_only_patients_like_the_corpus(monkeypatch):
     monkeypatch.setattr(projection, "NOTES_ONLY_CHUNK", 400)
     out = projection.identified_ite(draw, corpus.table, np.random.default_rng(0), generator="notes_only",
                                     n_simulated=1000)
-    assert calls == [(400, {}), (400, {}), (200, {})] and out.shape == (len(corpus.table),)
+    assert [n for n, _ in calls] == [400, 400, 200] and out.shape == (len(corpus.table),)
+    stream = calls[0][1]["documentation_rng"]
+    assert isinstance(stream, np.random.Generator)
+    assert all(kwargs["documentation_rng"] is stream for _, kwargs in calls)
 
 
 def test_insurance_tier_depends_on_access_and_age():

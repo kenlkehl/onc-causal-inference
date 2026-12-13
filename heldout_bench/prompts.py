@@ -135,6 +135,8 @@ def note_messages(plan: NotePlan, note: NoteSpec, rendered: dict[int, dict[str, 
     lines += ["", f"NOTE TO WRITE: {title}, Day {note.day}.", _diagnosis_line(plan, note)]
     if note.encounter.get("details"):
         lines += ["This encounter:", *(f"- {d}" for d in note.encounter["details"])]
+    if "instruction" in note.style:
+        lines.append(note.style["instruction"])
     lines.append(f"Abbreviation use: {note.style['abbreviation']}.")
     lines += ["", "Write these sections, in this order. Start each with its header line exactly as shown."]
     number = 0

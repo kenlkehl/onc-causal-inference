@@ -1,16 +1,13 @@
 # Record realism targets (`record_realism_v1`, 2026-12-11)
 
-The [Stream C addendum](stream_c_documentation.md) supersedes the one-year and
-single-writer requirements for the mixed training recipe and separates the
-source chart from what each practice exports. The original targets below
-continue to define the reference distribution and its quality checks.
+This document defines the clinical reference distribution for the one-year core simulation
+and its quality checks. The [Stream C recipe](stream_c_documentation.md) specifies training
+history, note writers and export availability. The [held-out benchmark](heldout_benchmark_spec_2026-12-09.md)
+specifies the independent evaluation windows, note feeds, writing styles and writer.
+Use the counts and lengths below as descriptive checks when source coverage varies.
 
-This is the reference contract for the synthetic patient records that the causal foundation models are
-evaluated on (`heldout_bench`, the held-out arms) and trained on (`synthetic_data`, the rich
-training corpus). Both generators implement it independently. They share this document and the
-documented column names in "Documented columns", and nothing else: no code, contexts,
-prompts, or writer model family. `tests/test_heldout_bench.py` checks that neither generator
-imports the other.
+Both generators use the documented column names below. They have independent code, contexts,
+prompts and writer families. The import boundary is tested in `tests/test_heldout_bench.py`.
 
 The targets are design targets for a cohort of patients in the year before an oncology
 treatment decision. Pilot renders measure each generator against them (see "Measurement").
