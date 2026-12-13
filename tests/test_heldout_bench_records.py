@@ -716,3 +716,16 @@ def test_observed_weight_loss_stops_at_final_visit(worlds):
     assert not table["weight_loss"].iat[0]
     for key in ("weight_loss_pct", "weight_loss", "frailty_count", "frailty_index"):
         assert table[key].iat[0] == notes[key].iat[0]
+
+
+def test_render_accounting_counts_dropped_reasoning_replies():
+    from heldout_bench.render import PatientQC, RenderedPatient, _account
+    from heldout_bench.transport import Completion
+
+    result = RenderedPatient("p", None, PatientQC([], True))
+    for dropped in (False, True, True):
+        _account(result, Completion("Note.", "stop", 3, 2, False, dropped))
+    fake = FakeChatClient(lambda messages, seed: "Note.")
+    _account(result, fake.complete([{"role": "user", "content": "u"}], seed=1, temperature=0.7, top_p=0.95,
+                                   max_tokens=50))
+    assert (result.requests, result.reasoning_dropped) == (4, 2)

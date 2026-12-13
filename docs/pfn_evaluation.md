@@ -311,7 +311,11 @@ default 0.95, and `--request-extra` for a JSON object of extra request fields
 such as `'{"chat_template_kwargs": {"enable_thinking": false}}'`, which may not
 replace a field the generator sets, and `--skip-reasoning`, which ends every
 request with an empty assistant message the server continues so that a
-reasoning model writes its answer with no hidden reasoning segment) or `--writer databricks` (`--model` as the
+reasoning model writes its answer with no hidden reasoning segment; the writer
+check refuses a server whose probe reply still reasons, and a later reply with a
+reasoning block the server returns apart from the answer keeps its visible
+answer for QC, drops the reasoning, and counts toward the corpus's
+`reasoning_dropped`) or `--writer databricks` (`--model` as the
 full gateway endpoint name, `--databricks-profile`, `--databricks-host`,
 `--effort` default `low`; Claude 5.5 models take no temperature, top-p, or
 seed, so a rerun is byte-identical only from the request cache);

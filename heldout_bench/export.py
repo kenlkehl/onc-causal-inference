@@ -353,8 +353,8 @@ def render_kept_patients(
 ) -> CorpusInputs:
     tables, rows = [], []
     rendered_total = kept_total = 0
-    stats = {"requests": 0, "repairs": 0, "restarts": 0, "cached": 0, "truncated": 0, "prompt_tokens": 0,
-             "completion_tokens": 0, "checked_facts": 0, "first_attempt_failed": 0, "notes": 0,
+    stats = {"requests": 0, "repairs": 0, "restarts": 0, "cached": 0, "truncated": 0, "reasoning_dropped": 0,
+             "prompt_tokens": 0, "completion_tokens": 0, "checked_facts": 0, "first_attempt_failed": 0, "notes": 0,
              "planned_notes": 0}
     failures: dict[str, int] = {}
     repair_reasons: dict[str, int] = {}
@@ -687,6 +687,7 @@ def derive_partial_modality_corpora(
             "repairs": 0,
             "cached": 0,
             "truncated": 0,
+            "reasoning_dropped": 0,
             "prompt_tokens": 0,
             "completion_tokens": 0,
             "checked_facts": 0,

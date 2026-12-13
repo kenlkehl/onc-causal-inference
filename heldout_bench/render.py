@@ -68,6 +68,8 @@ class RenderedPatient:
     completion_tokens: int = 0
     cached: int = 0
     truncated: int = 0
+    #: Replies whose separate reasoning block was dropped (skip-reasoning; the visible answer went to QC).
+    reasoning_dropped: int = 0
     checked_facts: int = 0
     first_attempt_failed: int = 0
     failed_note: int | None = None
@@ -231,6 +233,7 @@ def _account(result: RenderedPatient, completion) -> None:
     result.completion_tokens += completion.completion_tokens
     result.cached += int(completion.cached)
     result.truncated += int(completion.finish_reason == "length")
+    result.reasoning_dropped += int(getattr(completion, "reasoning_dropped", False))
 
 
 def render_corpus(

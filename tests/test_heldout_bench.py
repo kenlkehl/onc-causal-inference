@@ -756,9 +756,10 @@ def test_skip_reasoning_checks_server_and_only_caches_visible_answers(tmp_path):
     extra["template"]["a"] = 2
     assert client.describe()["extra_body"]["template"]["a"] == 1
     calls = []
-    bad = _openai_reply(name)
-    bad["choices"][0]["message"]["reasoning_content"] = "trace"
-    replies = [_openai_reply(name, "OK"), bad, _openai_reply(name, None), _openai_reply(name)]
+    separate = _openai_reply(name)
+    separate["choices"][0]["message"]["reasoning_content"] = "trace"
+    replies = [_openai_reply(name, "OK"), _openai_reply(name, "<think>trace</think>Note text."),
+               _openai_reply(name, None), separate, _openai_reply(name)]
 
     def request(method, path, body=None):
         if method == "GET":
@@ -775,11 +776,22 @@ def test_skip_reasoning_checks_server_and_only_caches_visible_answers(tmp_path):
         with pytest.raises(ValueError):
             client.complete(invalid, **kw)
     msg = [{"role": "user", "content": "Write."}]
+    # Reasoning inside the visible answer refuses the writer; an empty answer is an error; neither is cached.
     for error in (WriterRefused, RuntimeError):
         with pytest.raises(error):
             client.complete(msg, **kw)
         assert not list(tmp_path.rglob("*.json"))
-    assert not client.complete(msg, **kw).cached and client.complete(msg, **kw).cached
+    # A reasoning block returned apart from the answer is dropped and counted, also from the cache.
+    first, again = client.complete(msg, **kw), client.complete(msg, **kw)
+    assert (first.text, first.cached, first.reasoning_dropped) == ("Note text.", False, True)
+    assert (again.text, again.cached, again.reasoning_dropped) == ("Note text.", True, True)
+    plain = client.complete(msg, **{**kw, "seed": 2})
+    assert not plain.cached and not plain.reasoning_dropped and client.complete(msg, **{**kw, "seed": 2}).cached
     client.skip_reasoning = False
     replies.append(_openai_reply(name, "trace</think>new"))
-    assert client.complete(msg, **kw).text == "new"
+    assert client.complete(msg, **{**kw, "seed": 3}).text == "new"
+    # The writer check's probe stays strict: a separate reasoning block refuses the writer.
+    client.skip_reasoning = True
+    replies.append(separate)
+    with pytest.raises(WriterRefused):
+        check_writer(client)

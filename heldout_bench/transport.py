@@ -15,7 +15,12 @@ model families may write.
   ``skip_reasoning`` ends every request with an empty assistant message that
   the server continues (``continue_final_message``), so a reasoning model whose
   chat template opens the model's turn at its visible answer writes no hidden
-  reasoning. ``/models``
+  reasoning. The writer check probes this once (a reasoning reply refuses the
+  writer); afterwards a reply whose model opened a reasoning block after its
+  visible answer had begun, which the server returns apart from the answer,
+  keeps the visible answer for QC, drops the reasoning, and is counted
+  (``Completion.reasoning_dropped``). Reasoning inside the visible answer
+  refuses the writer. ``/models``
   lists each served name with its ``root`` (the weights it aliases), and both
   reach the writer guard; every response's ``model`` must be the checked name
   or its root (or another name of the same family class, never a denied one).
@@ -63,6 +68,8 @@ class Completion:
     prompt_tokens: int
     completion_tokens: int
     cached: bool
+    #: The server returned a reasoning block apart from the visible answer, which was dropped (skip-reasoning).
+    reasoning_dropped: bool = False
 
 
 class ChatClient(Protocol):
@@ -236,37 +243,44 @@ class OpenAIChatClient:
             visible = clean_text(cached.get("text") or "")
             if visible:
                 return Completion(visible, cached["finish_reason"], cached["prompt_tokens"],
-                                  cached["completion_tokens"], True)
+                                  cached["completion_tokens"], True, bool(cached.get("reasoning_dropped")))
         record = self._generate(payload)
         self._cache.put(key, record)
         return Completion(record["text"], record["finish_reason"], record["prompt_tokens"],
-                          record["completion_tokens"], False)
+                          record["completion_tokens"], False, bool(record.get("reasoning_dropped")))
 
     def probe_skip_reasoning(self) -> None:
         """Check the actual template and response format without using the patient cache."""
         messages = self._messages([{"role": "user", "content": PROBE_PROMPT}])
-        self._generate(_payload(self.model, messages, 0, 0.0, 1.0, 1, self._extra()))
+        self._generate(_payload(self.model, messages, 0, 0.0, 1.0, 1, self._extra()), strict=True)
 
-    def _generate(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def _generate(self, payload: dict[str, Any], *, strict: bool = False) -> dict[str, Any]:
+        """One uncached request. With ``skip_reasoning``, reasoning in the visible answer refuses the writer, and
+        so does a separate reasoning block when ``strict`` (the writer check's probe); otherwise a separate
+        reasoning block is dropped and the record says so."""
         data = self._request("POST", "/chat/completions", canonical(payload))
         self._check_response_model(str(data.get("model") or ""))
         choice = data["choices"][0]
         usage = data.get("usage") or {}
         message = choice["message"]
         content = message.get("content") or ""
-        if self.skip_reasoning and (message.get("reasoning_content") or message.get("reasoning")
-                                    or re.search(r"</?think>|<\|channel\|>analysis", content, re.IGNORECASE)):
+        separate = bool(message.get("reasoning_content") or message.get("reasoning"))
+        if self.skip_reasoning and (re.search(r"</?think>|<\|channel\|>analysis", content, re.IGNORECASE)
+                                    or (strict and separate)):
             raise WriterRefused("The writer returned reasoning with --skip-reasoning enabled")
         visible = clean_text(content)
         if not visible:
             raise RuntimeError("The writer returned no visible answer. Check the template and token limit.")
-        return {
+        record = {
             "text": visible,
             "finish_reason": str(choice.get("finish_reason") or ""),
             "prompt_tokens": int(usage.get("prompt_tokens") or 0),
             "completion_tokens": int(usage.get("completion_tokens") or 0),
             "served_model": str(data.get("model") or ""),
         }
+        if self.skip_reasoning and separate:
+            record["reasoning_dropped"] = True
+        return record
 
 
 GATEWAY_MESSAGES_PATH = "/ai-gateway/anthropic/v1/messages"
