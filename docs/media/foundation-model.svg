@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1120 686" width="1120" height="686" role="img" aria-labelledby="title desc">
+  <title id="title">Learning to estimate treatment effects across studies</title>
+  <desc id="desc">In training, the model reads a simulated cohort and a new patient's pretreatment features. It predicts a 5 percentage point difference when the simulator specifies 10. The error guides the next update. In a new cohort the trained network stays fixed. An illustrative 40 percent response under A and 52 percent under B imply a 12 percentage point difference.</desc>
+  <defs>
+    <style>
+      text { font-family: "Noto Sans", "DejaVu Sans", Arial, sans-serif; fill: #112e43; font-size: 20px }
+      .head { font-size: 27px; font-weight: 700 }
+      .label { font-size: 18px; font-weight: 700 }
+      .sub { font-size: 17px; fill: #415d70 }
+      .value { font-size: 25px; font-weight: 700 }
+      .a { fill: #3155b4 }
+      .b { fill: #007665 }
+      .light { fill: #ffffff }
+      .mid { text-anchor: middle }
+      .rule { fill: none; stroke: #ccdadd; stroke-width: 1.5 }
+    </style>
+    <g id="patient">
+      <circle cy="-7" r="5.6"/>
+      <path d="M-11 11 Q-10 0 0 0 Q10 0 11 11Z"/>
+    </g>
+    <g id="arrow" fill="none" stroke="#527383" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M0 0H55m-10-9 10 9-10 9"/>
+    </g>
+    <g id="model">
+      <rect x="-86" y="-79" width="172" height="158" rx="20" fill="#112e43"/>
+      <path d="M-51-44 0-6-51 8 0-55 51-2 0-30-51-18 0-55-51-44 0-30 51-40 0-55 M0-6 51-2 M-51 8 0-6 51-40 M-51-18 0-6" stroke="#93b9c2" stroke-width="2" fill="none"/>
+      <g fill="#ffffff">
+        <circle cx="-51" cy="-44" r="6"/><circle cx="-51" cy="-18" r="6"/><circle cx="-51" cy="8" r="6"/>
+        <circle cy="-55" r="6"/><circle cy="-30" r="6"/><circle cy="-6" r="6"/>
+      </g>
+      <circle cx="51" cy="-40" r="8" fill="#9ab6ff"/><circle cx="51" cy="-2" r="8" fill="#75dfbe"/>
+      <text class="mid light label" y="52">Model</text>
+    </g>
+  </defs>
+  <rect width="1120" height="686" rx="22" fill="#f5f8f7"/>
+  <text x="35" y="51" class="head">Training on simulated studies</text>
+  <text x="1084" y="48" text-anchor="end" class="sub">Illustrative six-month response probabilities</text>
+  <rect x="31" y="77" width="394" height="213" rx="15" fill="#fff" stroke="#ccdadd"/>
+  <g class="mid">
+    <text x="109" y="114" class="label">Severity</text>
+    <text x="224" y="114" class="label">Treatment</text>
+    <text x="355" y="114" class="label">Response</text>
+    <path d="M48 129H408" class="rule"/>
+    <text x="109" y="160">High</text><text x="224" y="160" class="a label">A</text><text x="355" y="160">Yes</text>
+    <text x="109" y="199">Low</text><text x="224" y="199" class="b label">B</text><text x="355" y="199">No</text>
+    <rect x="45" y="218" width="366" height="55" rx="8" fill="#fde9d5"/>
+    <text x="109" y="253">High</text><text x="283" y="252" style="fill:#954016" class="label">Predict both options</text>
+  </g>
+  <use xlink:href="#arrow" x="438" y="184"/>
+  <use xlink:href="#model" x="593" y="184"/>
+  <use xlink:href="#arrow" x="692" y="184"/>
+  <rect x="760" y="77" width="329" height="213" rx="15" fill="#fff" stroke="#ccdadd"/>
+  <g class="mid">
+    <text x="897" y="114" class="label">Predicted</text><text x="1021" y="114" class="label">Known</text>
+    <path d="M776 129H1073" class="rule"/>
+    <text x="803" y="160" class="a label">A</text><text x="897" y="160">32%</text><text x="1021" y="160">30%</text>
+    <text x="803" y="199" class="b label">B</text><text x="897" y="199">37%</text><text x="1021" y="199">40%</text>
+    <rect x="773" y="218" width="303" height="55" rx="8" fill="#ddf4ed"/>
+    <text x="808" y="252" class="label">B − A</text><text x="899" y="252" class="label">+5 pts</text><text x="1022" y="252" class="label">+10 pts</text>
+  </g>
+  <path d="M924 291V306 Q924 327 903 327H211 Q193 327 193 309V303m-8 9 8-9 8 9" fill="none" stroke="#007665" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="280" y="310" width="564" height="37" fill="#f5f8f7"/>
+  <text class="mid b label" x="562" y="334">Use the errors to update the model. Draw another study.</text>
+  <path d="M31 368H1089" class="rule"/>
+  <text class="head" x="35" y="417">Prediction in a new cohort</text>
+  <text class="sub" x="1084" y="415" text-anchor="end">The trained network weights stay fixed</text>
+  <rect x="31" y="442" width="394" height="211" rx="15" fill="#fff" stroke="#ccdadd"/>
+  <g fill="#3155b4"><use xlink:href="#patient" x="71" y="481"/><use xlink:href="#patient" x="101" y="481"/><use xlink:href="#patient" x="101" y="511"/></g>
+  <g fill="#007665"><use xlink:href="#patient" x="131" y="481"/><use xlink:href="#patient" x="71" y="511"/><use xlink:href="#patient" x="131" y="511"/></g>
+  <text class="label" x="167" y="487">Cohort records</text>
+  <text class="sub" x="167" y="516">With observed outcomes</text>
+  <path d="M48 547H408" class="rule"/>
+  <use xlink:href="#patient" transform="translate(100 599) scale(1.8)" fill="#a74316"/>
+  <text class="label" x="167" y="591">New patient</text>
+  <text class="sub" x="167" y="620">Pretreatment record only</text>
+  <use xlink:href="#arrow" x="438" y="548"/>
+  <use xlink:href="#model" x="593" y="548"/>
+  <use xlink:href="#arrow" x="692" y="548"/>
+  <rect x="760" y="442" width="329" height="211" rx="15" fill="#fff" stroke="#ccdadd"/>
+  <text class="a label" x="785" y="496">A</text>
+  <rect x="816" y="479" width="172" height="20" rx="5" fill="#e7eef0"/>
+  <rect x="816" y="479" width="68.8" height="20" rx="5" fill="#3155b4"/>
+  <text class="a value" x="1001" y="498">40%</text>
+  <text class="b label" x="785" y="546">B</text>
+  <rect x="816" y="529" width="172" height="20" rx="5" fill="#e7eef0"/>
+  <rect x="816" y="529" width="89.44" height="20" rx="5" fill="#007665"/>
+  <text class="b value" x="1001" y="548">52%</text>
+  <rect x="773" y="579" width="303" height="55" rx="8" fill="#ddf4ed"/>
+  <text x="925" y="614" class="mid b label">+12 percentage points</text>
+</svg>

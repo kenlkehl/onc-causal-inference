@@ -1,19 +1,89 @@
 # Oncology Causal Inference (OCI)
 
-OCI is a research pipeline for estimating how the effect of a treatment varies
-between patients when the relevant patient characteristics are recorded only in
-unstructured clinical text, with a focus on oncology. It finds candidate clinical
-characteristics in the notes, turns them into explicit patient-level
-measurements, and uses those measurements to estimate per-patient treatment
-effects and an overall treatment effect.
+**For patients with a given clinical history, how much would the chance of
+response change if they received treatment B instead of A?**
 
-You can also supply the variables yourself: use [explicit-only extraction](#extract-supplied-variables-without-stage-1)
-for variables still in text, or [tabular mode](#analyze-pre-structured-tabular-data-without-an-llm)
-for columns that are already measured.
+OCI is a research project that studies questions like this using oncology
+electronic health records. It includes [causal foundation models](#how-the-causal-foundation-model-works)
+that learn across studies and a [text discovery workflow](#how-it-works) that
+identifies and measures clinical characteristics in notes.
 
-The motivating question is: **for a patient with these documented
-characteristics, which of two treatments is expected to produce the better
-outcome, and by how much?**
+## How the causal foundation model works
+
+[**Watch the narrated walkthrough** (2 min 37 s, captioned MP4)](docs/media/foundation-model.mp4?raw=true)
+· [Read the transcript](docs/media/foundation-model-transcript.md)
+· [Training guide](#develop-the-foundation-model-priors-in-rounds)
+· [Evaluation guide](#evaluate-the-causal-foundation-models)
+
+Imagine a patient who received A and responded by six months. Would they also
+have responded under B? Their chart records only the outcome under A.
+In a simulated study, we know each patient's **probability of response under
+both treatments**. We can use those probabilities to teach a model how to
+make the comparison across many different studies.
+
+![Training uses a simulator to check predictions under A and B and update the model. In a new cohort, the trained model estimates 40% under A and 52% under B, a difference of 12 percentage points. All numbers are illustrative.](docs/media/foundation-model.svg)
+
+### What happens in one training study?
+
+1. **Draw a study.** A program specifies how patient characteristics affect
+   treatment choice and outcomes. For example, disease severity might influence
+   both which treatment a patient receives and whether they respond. A biomarker
+   might change the benefit of B relative to A. The [program library](docs/prior_rounds.md#the-program-language)
+   defines which scenarios the model encounters and how often. This distribution
+   is the model's *prior*. The library stays fixed during a training round.
+2. **Give the model a cohort.** For a group of patients called the *context*,
+   the model sees pretreatment records, the treatment each person received,
+   and the observed outcome. For the patient whose response it must predict,
+   the model sees only the pretreatment record.
+3. **Estimate both probabilities.** The model fits regressions within the
+   cohort to predict treatment choice and outcome. It then looks for patterns
+   in the prediction errors. For example, did patients who unexpectedly
+   received B respond more often than predicted? Did that pattern vary with
+   the biomarker? A neural network weighs evidence across patients and
+   features to refine the estimates for A and B.
+4. **Check the answers and learn.** In the training example above, the model
+   estimates a 5 percentage point advantage for B. The simulator specifies
+   10 points. Errors in the two probabilities and their difference help update
+   the network. Training repeats across many studies.
+
+### How do tables and clinical notes enter the model?
+
+The [tabular model](docs/tabular_pfn.md) learns from patient tables with
+different columns, missing values, and study sizes. In Round 1, each tabular
+study supplies 80 to 20,000 context patients. The model estimates both
+probabilities for 128 additional patients.
+
+The [multimodal model](docs/longitudinal_model.md) starts with the trained
+tabular model. A language model converts passages from clinical notes into
+numerical features. A second network learns patterns over time across notes,
+labs, vital signs, visits, and patient-reported symptoms. For example, two
+patients with the same latest lab value may have very different trends.
+The network adds 32 learned columns to the patient table. Training mixes
+studies with patient histories and studies with tables alone.
+
+### What does a prediction mean in a new cohort?
+
+OCI uses a [prior-data fitted network (PFN)](https://arxiv.org/abs/2112.10510).
+The network learns across studies which patterns to look for. In a new cohort,
+the model fits the regressions to that cohort's data while the trained network
+weights stay fixed. This use of the cohort as context is called **in-context
+learning**.
+
+In the fictional example above, **52% under B minus 40% under A gives +12
+percentage points**. This is the estimated conditional average treatment
+effect (CATE) for patients with this profile. An individual patient's outcome
+remains uncertain. A causal interpretation requires a well-defined comparison,
+both treatments represented among similar patients, and adequate measurement
+and adjustment for common causes of treatment choice and outcome.
+
+### How do we know what transfers?
+
+Separately designed simulations test whether the model
+can identify who benefits more and estimate **how much** they benefit. A
+model can get the ordering right while consistently underestimating the
+differences. Results from each [training round](docs/prior_rounds.md) guide
+the next mix of studies. A separate set of results stays sealed for a final
+assessment. Accuracy in real patient populations remains an open question.
 
 ## Key ideas
 
@@ -30,6 +100,12 @@ outcome, and by how much?**
 Other terms are defined in the [glossary](docs/glossary.md).
 
 ## How it works
+
+OCI's **text discovery workflow** finds candidate characteristics in notes,
+turns them into patient-level measurements, and estimates treatment effects.
+You can also supply the variables yourself. Use [explicit-only extraction](#extract-supplied-variables-without-stage-1)
+for variables still in text, or [tabular mode](#analyze-pre-structured-tabular-data-without-an-llm)
+for columns that are already measured.
 
 1. **Stage 1: find evidence in text.** Up to ten independent text models
    (lexical, neural, embedding, and topic models) point to passages associated
