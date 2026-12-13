@@ -248,7 +248,7 @@ def _exact_loo_residuals(A_ctx, y_ctx, lambdas, intercept_reg):
 
 def _fit_ard_loo_cv_ridge(A_ctx, y_ctx, lambdas, cv_temp, *, intercept_reg=1e-4, loo_mode="clamp_legacy",
                           max_leverage=None):
-    """Differentiable closed-form batched LOO-CV Ridge via Cholesky (strictly PD, fp32).
+    """Differentiable closed-form batched LOO-CV Ridge via Cholesky with an fp64 retry.
 
     ``loo_mode="clamp_legacy"`` (format 1) computes the leverage in fp32 and
     clamps ``1 - h`` at 0.01, which understates LOO errors of weakly penalized
@@ -266,7 +266,23 @@ def _fit_ard_loo_cv_ridge(A_ctx, y_ctx, lambdas, cv_temp, *, intercept_reg=1e-4,
     eye = torch.eye(d, device=A_ctx.device, dtype=A_ctx.dtype)
     pen = lambdas[:, None, None] * eye[None]
     pen[:, 0, 0] = intercept_reg
-    chol = torch.linalg.cholesky(G.unsqueeze(0) + pen)  # (K, D, D)
+    try:
+        chol = torch.linalg.cholesky(G.unsqueeze(0) + pen)  # (K, D, D)
+    except torch.linalg.LinAlgError:
+        # Nearly dependent columns can lose a small positive penalty to fp32
+        # roundoff. Rebuild the Gram matrix AND right-hand side from the design
+        # in fp64, preserving the penalty grid, intercept and autograd graph.
+        # A second failure or nonfinite input must still stop training.
+        if A_ctx.dtype != torch.float32 or not all(
+            bool(torch.isfinite(x).all()) for x in (A_ctx, y_ctx, lambdas)
+        ):
+            raise
+        fit64, y_loo64 = _fit_ard_loo_cv_ridge(
+            A_ctx.double(), y_ctx.double(), lambdas.double(), cv_temp,
+            intercept_reg=intercept_reg, loo_mode=loo_mode, max_leverage=max_leverage,
+        )
+        return RidgeFit(weights=fit64.weights.float(), chol=fit64.chol.float(),
+                        alpha=fit64.alpha.float()), y_loo64.float()
     w = torch.cholesky_solve(rhs, chol).squeeze(-1)  # (K, D)
 
     if loo_mode == "exact":
