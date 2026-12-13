@@ -31,6 +31,7 @@ model families may write.
 from __future__ import annotations
 
 import configparser
+import copy
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -48,7 +49,9 @@ import urllib.request
 
 from heldout_bench.writer_guard import WriterRefused, classify
 
-THINK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+THINK = re.compile(r"<think>.*?(?:</think>|\Z)", re.DOTALL | re.IGNORECASE)
+THINK_END = re.compile(r"</think>", re.IGNORECASE)
+CHANNEL = re.compile(r"<\|channel\|>(\w+).*?<\|message\|>", re.DOTALL | re.IGNORECASE)
 #: Request fields ``OpenAIChatClient(skip_reasoning=True)`` adds (vLLM's chat-template controls).
 SKIP_REASONING_FIELDS = {"add_generation_prompt": False, "continue_final_message": True}
 
@@ -80,7 +83,17 @@ def request_key(payload: dict[str, Any]) -> str:
 
 
 def clean_text(text: str) -> str:
-    return THINK.sub("", text or "").strip()
+    """Return only visible text, including when the prompt opened the reasoning tag."""
+    text = text or ""
+    if "<|channel|>" in text:
+        # Discard analysis, tool calls, and incomplete channels, including truncated payloads.
+        parts = []
+        for channel in CHANNEL.finditer(text):
+            if channel[1].lower() == "final":
+                parts.append(re.split(r"<\|(?:end|return|start|channel)\|>", text[channel.end():], 1)[0])
+        text = "\n".join(parts)
+    text = THINK.sub("", text)
+    return THINK_END.split(text)[-1].strip()
 
 
 class RequestCache:
@@ -142,6 +155,7 @@ class OpenAIChatClient:
     def __post_init__(self) -> None:
         self.base_url = self.base_url.rstrip("/")
         self._cache = RequestCache(self.cache_dir)
+        self.extra_body = copy.deepcopy(self.extra_body)
         if self.skip_reasoning and set(SKIP_REASONING_FIELDS) & set(self.extra_body or {}):
             raise ValueError(f"--skip-reasoning sets {sorted(SKIP_REASONING_FIELDS)}; leave them out of the extra fields")
         _payload(self.model, [], 0, 0.0, 1.0, 1, self._extra())  # reject conflicting extra fields early
@@ -150,10 +164,14 @@ class OpenAIChatClient:
         return {**(self.extra_body or {}), **(SKIP_REASONING_FIELDS if self.skip_reasoning else {})}
 
     def _messages(self, messages: list[dict[str, str]]) -> list[dict[str, str]]:
-        return [*messages, {"role": "assistant", "content": ""}] if self.skip_reasoning else messages
+        if not self.skip_reasoning:
+            return messages
+        if not messages or messages[-1].get("role") == "assistant":
+            raise ValueError("--skip-reasoning requires a nonempty conversation ending before the assistant turn")
+        return [*messages, {"role": "assistant", "content": ""}]
 
     def describe(self) -> dict[str, Any]:
-        out = {"transport": "openai_chat_completions", "extra_body": dict(self.extra_body or {}),
+        out = {"transport": "openai_chat_completions", "extra_body": copy.deepcopy(self.extra_body or {}),
                "sampling": "temperature, top_p, seed, and max_tokens sent with every request"}
         if self.skip_reasoning:
             out["skip_reasoning"] = True
@@ -215,22 +233,40 @@ class OpenAIChatClient:
         cached = self._cache.get(key)
         if cached is not None:
             self._check_response_model(str(cached.get("served_model") or ""))
-            return Completion(cached["text"], cached["finish_reason"], cached["prompt_tokens"],
-                              cached["completion_tokens"], True)
+            visible = clean_text(cached.get("text") or "")
+            if visible:
+                return Completion(visible, cached["finish_reason"], cached["prompt_tokens"],
+                                  cached["completion_tokens"], True)
+        record = self._generate(payload)
+        self._cache.put(key, record)
+        return Completion(record["text"], record["finish_reason"], record["prompt_tokens"],
+                          record["completion_tokens"], False)
+
+    def probe_skip_reasoning(self) -> None:
+        """Check the actual template and response format without using the patient cache."""
+        messages = self._messages([{"role": "user", "content": PROBE_PROMPT}])
+        self._generate(_payload(self.model, messages, 0, 0.0, 1.0, 1, self._extra()))
+
+    def _generate(self, payload: dict[str, Any]) -> dict[str, Any]:
         data = self._request("POST", "/chat/completions", canonical(payload))
         self._check_response_model(str(data.get("model") or ""))
         choice = data["choices"][0]
         usage = data.get("usage") or {}
-        record = {
-            "text": clean_text(choice["message"].get("content") or ""),
+        message = choice["message"]
+        content = message.get("content") or ""
+        if self.skip_reasoning and (message.get("reasoning_content") or message.get("reasoning")
+                                    or re.search(r"</?think>|<\|channel\|>analysis", content, re.IGNORECASE)):
+            raise WriterRefused("The writer returned reasoning with --skip-reasoning enabled")
+        visible = clean_text(content)
+        if not visible:
+            raise RuntimeError("The writer returned no visible answer. Check the template and token limit.")
+        return {
+            "text": visible,
             "finish_reason": str(choice.get("finish_reason") or ""),
             "prompt_tokens": int(usage.get("prompt_tokens") or 0),
             "completion_tokens": int(usage.get("completion_tokens") or 0),
             "served_model": str(data.get("model") or ""),
         }
-        self._cache.put(key, record)
-        return Completion(record["text"], record["finish_reason"], record["prompt_tokens"],
-                          record["completion_tokens"], False)
 
 
 GATEWAY_MESSAGES_PATH = "/ai-gateway/anthropic/v1/messages"

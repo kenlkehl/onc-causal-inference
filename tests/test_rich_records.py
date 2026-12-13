@@ -824,3 +824,15 @@ def test_neck_exam_follows_palpable_nodes():
         exam = Composer(sim, SEED).exam_text(sim.consult_day, True)
         neck = next(line for line in exam.splitlines() if line.startswith("Neck:"))
         assert ("palpable lymphadenopathy" in neck) == bool(sim.features[feature.column])
+
+
+def test_closed_negations_stop_at_the_comma():
+    from synthetic_data.rich_records.qc import negated
+
+    for prefix, condition in [("No drug allergies", "type 2 diabetes mellitus and COPD"),
+                              ("No acute distress", "type 2 diabetes mellitus"), ("No tobacco use", "COPD"),
+                              ("No prior surgeries", "heart failure")]:
+        text = f"{prefix}, {condition}."
+        assert not negated(text, text.index(condition))
+    text = "No history of hypertension, type 2 diabetes mellitus, or COPD."
+    assert negated(text, text.index("COPD"))

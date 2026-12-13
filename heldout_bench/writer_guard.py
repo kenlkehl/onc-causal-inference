@@ -74,6 +74,8 @@ def check_writer(client: Any, *, allow_other: bool = False, allow_fallback: bool
             raise WriterRefused(f"the endpoint serves a denied family: {model_id!r}")
     family = classify(family_id)
     if family == "allowed" or (family in ("fallback", "unknown") and allow_other):
+        if getattr(client, "skip_reasoning", False):
+            client.probe_skip_reasoning()
         describe = getattr(client, "describe", None)
         identity = {"model": client.model, "served": sorted(served), "family": family}
         if root and root != client.model:

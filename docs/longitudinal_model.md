@@ -414,7 +414,11 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
      - **Phase 3a (steps `1..250`, frozen-head annealed warmup):** Holds `tabular_head` frozen
        (`--tabular-freeze-steps 250`, `tabular_lr = 0.0`, `0%` tabular replay) while waking up
        the from-scratch 5-modality encoder via annealed `aux_z_loss` (`0.35 → 0.0`) and smooth
-       affine ARD gate floor (`0.20 → 0.0`).
+       affine ARD gate floor (`0.20 → 0.0`). The trainer backpropagates first through
+       the full prediction head and then through the learned-column-only head. It adds
+       their gradients at the temporal columns and backpropagates once through the
+       encoder. The profiler measures this connected warmup step on synthetic charts,
+       including notes with unusually many measurements.
      - **Phase 3b (steps `251..1500`, selective gentle head co-adaptation):** Gently unfreezes
        `tabular_head` (`--tabular-lr 2e-5`, L2-SP `--anchor-weight 2e-4`) on a 3-way mixture
        (`50%` 8-family tabular replay / `25%` Stream-A `mmai/v23` / `25%` Stream-B informative-presence
@@ -497,13 +501,10 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
      - *Patients:* a log-uniform context size in `--rich-min-context`..`--rich-max-context`
        (defaults 120 and 4,000) with `--rich-query-size` (128) query patients, from one cohort
        or one cancer (each half the time) with probability `--rich-within-cohort-prob`
-       (default 0.65), else from the whole split. The cohort or cancer is chosen uniformly among
-       those holding the request, or, when none does, among the largest, which then gives a
-       smaller episode (a pool under two patients falls back to the split); so with cohorts of
-       varying size (`rich-records generate --cohort-size-range`) each request goes to cohorts
-       that can serve it, and one-cohort episodes, the only ones whose disease-feature columns
-       are readable, keep their rate at every requested size. The query count is at most a fifth
-       of the episode.
+       (default 0.65), else from the whole split. Draw the proposed cohort or cancer
+       uniformly. If it cannot hold the request, draw from the whole split. Only the
+       split's size can shorten a study. Thus large studies less often use the disease
+       features specific to one cohort. The query count is at most a fifth of the episode.
      - *Treatment and outcome* come from the prior library, which Stream C requires
        (`--prior-library`): a grammar or named program bound to the episode's documented
        columns (the contract's 70 columns, plus the cohort's 8 disease-feature columns when the
@@ -619,8 +620,8 @@ training first turns off PyTorch's cuDNN attention backend
 **Large contexts.** These `multimodal_pfn train` options (all off by default, so earlier
 recipes and runs are unchanged) let Stage 3 train on contexts of up to 20,000 patients:
 
-- `--host-note-stream` builds the Stream-A and Stream-C note streams in host memory (Stream C
-  keeps mention embeddings in float16, as cached). The temporal encoder moves each
+- `--host-note-stream` builds the Stream-A and Stream-C note streams in host memory.
+  Both keep mention embeddings in the cached float16 format. The temporal encoder moves each
   `temporal_chunk_size` block of patients to the device when it encodes it, inside the
   checkpointed closure in training, so the recompute moves the block again and only the block
   in use is on the device. The values equal those of a device-resident stream.
@@ -640,14 +641,21 @@ recipes and runs are unchanged) let Stage 3 train on contexts of up to 20,000 pa
   patients on Stream C's `--rich-eval-split` (else on Stream A's `--v23-eval-split`), capped by
   the split's size, logged in `metrics.jsonl` as `eval_large_*` (`source`, `context_size`,
   `mean_n_ctx`, `studies`, CATE, zero-CATE, propensity, and ATE errors, within-study and
-  pooled correlations); its Stream-C seeds are the `rich_records` selection seeds.
+  pooled correlations). Its seeds occupy a separate range in the source's selection
+  tier. The log includes the seed base and distinguishes requested size from mean
+  actual context size.
 
 Checkpoint settings record these options only when they differ from their defaults.
 
 The sealed adapter (`oci/evaluation/sealed_fm_methods.py`) keeps its per-patient TinyOncBERT
-encodings in host memory (`PatientEncodingCache`), merges a cohort's there, moves the merged
-features to the device for the explicit columns, and leaves the note stream on the host for the
-temporal encoder's blocks; the values are those of encodings kept on the device.
+encodings in host memory (`PatientEncodingCache`). It merges a cohort there and
+projects tables with more than 131,072 distinct embeddings in blocks. The temporal
+encoder transfers one block of histories at a time. Numeric values use a signed
+log transform. Relative day markers are excluded from numeric mentions.
+
+With multiple GPUs the trainer assigns the most expensive studies first to the
+rank with the least estimated work. Context length and stream determine the cost
+estimate. The original micro-step index determines each study's random draws.
 
 **Program-library training (prior rounds).** These `multimodal_pfn train` options connect Stage 3
 to a prior round's program library ([prior rounds](prior_rounds.md)):

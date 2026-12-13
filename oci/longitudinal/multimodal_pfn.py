@@ -576,7 +576,7 @@ def encode_cohort_sentences(
         )
 
     sb_all = _build(per_pat_all)
-    sb_latest = _build(per_pat_latest) if per_pat_latest is not None else None
+    sb_latest = _build(per_pat_latest).compact() if per_pat_latest is not None else None
     return sb_all, sb_latest
 
 
@@ -917,8 +917,8 @@ def assemble_explicit_features_from_precomputed(
                     raise ValueError("PrecomputedCohortFeatures missing sb_latest")
                 ctx_lat = slice_sentence_batch(pre.sb_latest, ctx_start, ctx_end)
                 q_lat = slice_sentence_batch(pre.sb_latest, q_start, q_end)
-                sl_c = _project_sentence_maxsim(ctx_lat, centroids)
-                sl_q = _project_sentence_maxsim(q_lat, centroids)
+                sl_c = _project_sentence_maxsim(ctx_lat, centroids, block=block)
+                sl_q = _project_sentence_maxsim(q_lat, centroids, block=block)
                 ctx_parts.append(sl_c)
                 q_parts.append(sl_q)
                 names.extend(f"sent_latest_km_{i}" for i in range(sl_c.shape[1]))
@@ -1812,6 +1812,44 @@ def _apply_pairs_diff(
 # ==============================================================================
 # 4. HYBRID MULTIMODAL PFN (FROZEN TINYONCBERT + TEMPORAL ENCODER + TABULAR PFN)
 # ==============================================================================
+class _SequentialAux:
+    """One episode's temporal outputs and the leaves shared by its two head passes."""
+
+    forward = None
+
+    def detach(self, ctx, query):
+        self.outputs = (ctx, query)
+        self.leaves = tuple(z.detach().requires_grad_(z.requires_grad) for z in self.outputs)
+        return self.leaves
+
+    def propagate(self):
+        # A frozen encoder or a head ignoring a column can leave an input unused.
+        pairs = [(z, leaf.grad) for z, leaf in zip(self.outputs, self.leaves, strict=True) if leaf.grad is not None]
+        if pairs:
+            outputs, grads = zip(*pairs, strict=True)
+            torch.autograd.backward(outputs, grads)
+
+
+def _backward_study(model, loss, aux, oracle, true_prop, weight, accumulation, aux_losses) -> bool:
+    """Accumulate each head's gradients separately, then run the shared encoder backward once."""
+    if not torch.isfinite(loss):
+        return False
+    updated = loss.requires_grad
+    if updated:
+        (loss / accumulation).backward()
+    if aux is not None and aux.forward is not None:
+        ol, pl, sc, memory = aux.forward()
+        del memory
+        z_loss, _ = model.tabular_head.loss_components(ol, pl, sc, oracle, true_prop, true_roles=None)
+        if torch.isfinite(z_loss):
+            aux_losses.append(float(z_loss.detach()))
+            if z_loss.requires_grad:
+                ((z_loss * weight) / accumulation).backward()
+                updated = True
+        aux.propagate()
+    return updated
+
+
 class MultimodalTabularPFN(nn.Module):
     """Hybrid multimodal CausalPFN with frozen clinical text encoder."""
 
@@ -2675,6 +2713,25 @@ class MultimodalTabularPFN(nn.Module):
             prop_logits = base_prop_logit + head.prop_residual_scale.float() * attn_prop
             return outcome_logits, prop_logits, scale, mem
 
+    def _hybrid_heads(self, X_ctx, Z_ctx, t, y, X_q, Z_q, screen, floor, aux):
+        # Training defers the Z-only pass until the main head has been freed.
+        # Callers collecting logits in a list still receive both differentiable outputs.
+        if isinstance(aux, _SequentialAux) and Z_ctx.shape[1]:
+            Z_ctx, Z_q = aux.detach(Z_ctx, Z_q)
+        out = self._condition_and_query_hybrid(
+            X_ctx, Z_ctx, t, y, X_q, Z_q, always_screen_learned_cols=screen, learned_gate_floor=floor,
+        )
+        if aux is not None and Z_ctx.shape[1]:
+            extra = partial(
+                self._condition_and_query_hybrid, X_ctx.new_empty((len(X_ctx), 0)), Z_ctx, t, y,
+                X_q.new_empty((len(X_q), 0)), Z_q, learned_gate_floor=floor,
+            )
+            if isinstance(aux, _SequentialAux):
+                aux.forward = extra
+            else:
+                aux.append(extra())
+        return out
+
     def forward_multimodal_from_explicit(
         self,
         X_exp_ctx: torch.Tensor,
@@ -2688,7 +2745,7 @@ class MultimodalTabularPFN(nn.Module):
         precision: str = "auto",
         always_screen_learned_cols: bool | None = None,
         learned_gate_floor: float = 0.0,
-        aux_z_collector: list | None = None,
+        aux_z_collector: list | _SequentialAux | None = None,
         encoder_grad_patients: int | None = None,
         encoder_grad_seed: int | None = None,
     ):
@@ -2739,25 +2796,8 @@ class MultimodalTabularPFN(nn.Module):
             )
         Z_ctx = Z_all[:n_ctx]
         Z_q = Z_all[n_ctx:]
-        out = self._condition_and_query_hybrid(
-            X_exp_ctx,
-            Z_ctx,
-            t_ctx,
-            y_ctx,
-            X_exp_q,
-            Z_q,
-            always_screen_learned_cols=always_screen_learned_cols,
-            learned_gate_floor=learned_gate_floor,
-        )
-        if aux_z_collector is not None and Z_ctx.shape[1] > 0:
-            empty_c = X_exp_ctx.new_empty((len(X_exp_ctx), 0))
-            empty_q = X_exp_q.new_empty((len(X_exp_q), 0))
-            aux_z_collector.append(
-                self._condition_and_query_hybrid(
-                    empty_c, Z_ctx, t_ctx, y_ctx, empty_q, Z_q, learned_gate_floor=learned_gate_floor
-                )
-            )
-        return out
+        return self._hybrid_heads(X_exp_ctx, Z_ctx, t_ctx, y_ctx, X_exp_q, Z_q,
+                                  always_screen_learned_cols, learned_gate_floor, aux_z_collector)
 
     def forward_notes_only_from_explicit(
         self,
@@ -2771,7 +2811,7 @@ class MultimodalTabularPFN(nn.Module):
         precision: str = "auto",
         always_screen_learned_cols: bool | None = None,
         learned_gate_floor: float = 0.0,
-        aux_z_collector: list | None = None,
+        aux_z_collector: list | _SequentialAux | None = None,
         rows_ctx: list[dict] | None = None,
         rows_q: list[dict] | None = None,
         encoder_grad_patients: int | None = None,
@@ -2800,25 +2840,8 @@ class MultimodalTabularPFN(nn.Module):
             Z_ctx = enc(rows_ctx if has_rows else None, note_stream=note_stream_ctx if has_notes else None,
                         **_encoder_partial_kwargs(encoder_grad_patients, encoder_grad_seed))
             Z_q = enc(rows_q if has_rows else None, note_stream=note_stream_q if has_notes else None)
-        out = self._condition_and_query_hybrid(
-            X_exp_ctx,
-            Z_ctx,
-            t_ctx,
-            y_ctx,
-            X_exp_q,
-            Z_q,
-            always_screen_learned_cols=always_screen_learned_cols,
-            learned_gate_floor=learned_gate_floor,
-        )
-        if aux_z_collector is not None and Z_ctx.shape[1] > 0:
-            empty_c = X_exp_ctx.new_empty((len(X_exp_ctx), 0))
-            empty_q = X_exp_q.new_empty((len(X_exp_q), 0))
-            aux_z_collector.append(
-                self._condition_and_query_hybrid(
-                    empty_c, Z_ctx, t_ctx, y_ctx, empty_q, Z_q, learned_gate_floor=learned_gate_floor
-                )
-            )
-        return out
+        return self._hybrid_heads(X_exp_ctx, Z_ctx, t_ctx, y_ctx, X_exp_q, Z_q,
+                                  always_screen_learned_cols, learned_gate_floor, aux_z_collector)
 
     def forward(
         self,
@@ -2829,7 +2852,7 @@ class MultimodalTabularPFN(nn.Module):
         precision: str = "auto",
         always_screen_learned_cols: bool | None = None,
         learned_gate_floor: float = 0.0,
-        aux_z_collector: list | None = None,
+        aux_z_collector: list | _SequentialAux | None = None,
         encoder_grad_patients: int | None = None,
         encoder_grad_seed: int | None = None,
     ):
@@ -3287,6 +3310,16 @@ def _score_multimodal_pfn_episode(
     )
 
 
+def _large_selection_seed(generator: str, regular: int, large: int) -> int:
+    """Reserve the upper part of this stream's selection tier for the large monitor."""
+    from oci.evaluation.tiers import TierRegistry
+
+    registry = TierRegistry.load()
+    offset = max(128, int(regular))
+    registry.episode_seeds(generator, "selection", offset + int(large))
+    return registry.base_seed(generator, "selection") + offset
+
+
 def _v23_selection_seed() -> int:
     from oci.evaluation.tiers import TierRegistry
 
@@ -3492,6 +3525,28 @@ def _sample_log_uniform_int(rng: np.random.Generator, lo: int, hi: int) -> int:
         return int(lo)
     val = math.exp(rng.uniform(math.log(lo), math.log(hi)))
     return int(max(lo, min(hi, round(val))))
+
+
+def _assigned_studies(kinds, ranges, seed, step, group):
+    """Partition a global step by estimated work without changing any episode draw.
+
+    Study attention is quadratic. Record encoders add patient-wise work. Give
+    the largest jobs first to the least loaded rank, then visit local studies
+    in original micro-step order. The tabular feature draw uses the RNG just
+    after its context draw, as in single-device training.
+    """
+    jobs, costs = [], []
+    for i, kind in enumerate(kinds):
+        rng = np.random.default_rng([seed, step, i, 7919])
+        n = _sample_log_uniform_int(rng, *ranges[kind])
+        jobs.append((i, kind, n, rng))
+        costs.append(n * (n + (1000 if kind == "tabular" else 4000)))
+    load = [0] * group.size
+    owner = [0] * len(jobs)
+    for i in sorted(range(len(jobs)), key=costs.__getitem__, reverse=True):
+        owner[i] = min(range(group.size), key=load.__getitem__)
+        load[owner[i]] += costs[i]
+    return [job for job in jobs if owner[job[0]] == group.rank]
 
 
 def _set_tabular_head_trainable(model: MultimodalTabularPFN, trainable: bool) -> None:
@@ -3765,13 +3820,13 @@ def train_multimodal_pfn(
         raise ValueError("v23_note_day_shift requires v23_cache_dir and rich_cache_dir (the gaps come from it)")
     if not 0.0 <= float(rich_note_presence_prob) <= 1.0:
         raise ValueError("rich_note_presence_prob must be in [0, 1]")
-    if rich_prob > 0.0:
-        v23_share = float(v23_prob) if v23_cache_dir is not None else 0.0
-        if v23_share + float(rich_prob) + float(multimodal_prob) > 1.0 + 1e-12:
-            raise ValueError(
-                "v23_prob + rich_prob + multimodal_prob must be at most 1 (the tabular stream takes the rest of "
-                f"each step's micro-steps); got {v23_share:g} + {float(rich_prob):g} + {float(multimodal_prob):g}"
-            )
+    if not 0.0 <= float(v23_prob) <= 1.0 or not 0.0 <= float(multimodal_prob) <= 1.0:
+        raise ValueError("v23_prob and multimodal_prob must be in [0, 1]")
+    if float(v23_prob) + float(rich_prob) + float(multimodal_prob) > 1.0 + 1e-9:
+        raise ValueError(
+            "v23_prob + rich_prob + multimodal_prob must be at most 1 (the tabular stream takes the rest of "
+            f"each step's micro-steps); got {float(v23_prob):g} + {float(rich_prob):g} + {float(multimodal_prob):g}"
+        )
     if not (0.0 <= float(rich_notes_only_prob) <= 1.0 and 0.0 <= float(rich_longitudinal_prob)
             and float(rich_notes_only_prob) + float(rich_longitudinal_prob) <= 1.0 + 1e-12):
         raise ValueError("rich_notes_only_prob and rich_longitudinal_prob must be probabilities summing to at most 1")
@@ -4080,7 +4135,10 @@ def train_multimodal_pfn(
                 file=sys.stderr,
                 flush=True,
             )
-        if v23_eval_studies > 0 and (v23_cache_path / v23_eval_split).is_dir():
+        if (v23_eval_studies > 0 or eval_large_studies > 0) and (v23_cache_path / v23_eval_split).is_dir():
+            from oci.evaluation.tiers import TierRegistry
+
+            TierRegistry.load().episode_seeds("mmai_v23", "selection", int(v23_eval_studies))
             v23_val_store = MMAIv23EpisodeStore(v23_cache_path, split=v23_eval_split)
             check_v23_cache_note_units(v23_val_store, model.feature_cfg.note_chunk_tokens)
             if v23_note_presence_prob > 0.0 and not v23_val_store.has_note_provenance_cache:
@@ -4174,10 +4232,17 @@ def train_multimodal_pfn(
                 and "tabular_sampler" in rich_episode_kwargs:
             from oci.evaluation.tiers import TierRegistry
 
-            # The monitors' seeds are the registry's rich_records selection seeds (max_studies enforced)
-            TierRegistry.load().episode_seeds("rich_records", "selection", max(int(rich_eval_studies),
-                                                                               int(eval_large_studies)))
+            TierRegistry.load().episode_seeds("rich_records", "selection", int(rich_eval_studies))
             rich_val_store = RichRecordsEpisodeStore(rich_cache_dir, split=rich_eval_split)
+
+    large_seed = None
+    if eval_large_studies > 0:
+        if rich_val_store is not None:
+            large_seed = _large_selection_seed("rich_records", rich_eval_studies, eval_large_studies)
+        elif v23_val_store is not None:
+            large_seed = _large_selection_seed("mmai_v23", v23_eval_studies, eval_large_studies)
+        else:
+            raise ValueError("eval_large_studies needs an available rich or v23 evaluation split")
 
     head_frozen = bool(model.model_cfg.freeze_tabular_head)
     effective_freeze_steps = 0 if head_frozen else max(0, int(tabular_freeze_steps))
@@ -4268,14 +4333,14 @@ def train_multimodal_pfn(
     prior_train_dict = asdict(replace(prior, design_split="train"))
     cached_tab_ev: dict | None = None
 
-    def _large_context_eval() -> dict | None:
-        """The large-context monitor on Stream C's eval split (else Stream A's), or ``None``."""
+    def _large_context_eval() -> dict:
+        """Monitor Stream C's evaluation split when available, otherwise Stream A's."""
         if rich_val_store is not None:
             from .rich_cache import evaluate_on_rich
 
             ev = evaluate_on_rich(
                 model, rich_val_store, studies=eval_large_studies, context_size=eval_large_context_size,
-                query_size=rich_query_size, seed=_rich_selection_seed(), episode_kwargs=rich_episode_kwargs,
+                query_size=rich_query_size, seed=large_seed, episode_kwargs=rich_episode_kwargs,
                 precision=precision,
             )
             source = "rich"
@@ -4295,7 +4360,7 @@ def train_multimodal_pfn(
                 include_note_cadence=v23_include_note_cadence,
                 note_presence_prob=v23_note_presence_prob,
                 numeric_factor_boost=v23_numeric_factor_boost,
-                seed=_v23_selection_seed(),
+                seed=large_seed,
                 notes_only_prob=v23_notes_only_prob,
                 prior=prior,
                 unmeasured_conf_sign=v23_unmeasured_conf_sign,
@@ -4303,9 +4368,10 @@ def train_multimodal_pfn(
             )
             source = "v23"
         else:
-            return None
+            raise RuntimeError("No evaluation split for the large-context monitor")
         return {
             "source": source,
+            "seed": large_seed,
             "context_size": int(eval_large_context_size),
             "mean_n_ctx": ev.get("mean_n_ctx"),
             "studies": ev.get("studies"),
@@ -4472,6 +4538,9 @@ def train_multimodal_pfn(
                 f" | rich_cate={rich_ev['cate_rmse']:.4f} "
                 f"rich_wr={rich_ev.get('within_r') or 0.0:+.3f}"
             )
+        if large_ev is not None:
+            v23_str += (f" | eval_large_cate={large_ev['cate_rmse']}"
+                        f" eval_large_mean_n_ctx={large_ev['mean_n_ctx']}")
         long_str = (
             f"long_cate={ev_rec['eval_cate_rmse']:.4f} "
             f"within_r={ev_rec['eval_within_r'] or 0.0:+.3f} "
@@ -4565,17 +4634,24 @@ def train_multimodal_pfn(
         step_rng.shuffle(kinds)
         return kinds
 
+    context_ranges = {
+        "multimodal": (min_context_size, stream_b_max_context),
+        "tabular": (tabular_min_context, tabular_max_context),
+        "v23": (v23_min_context, v23_max_context),
+        "rich": (rich_min_context, rich_max_context),
+    }
+
+    def _local_studies(step):
+        return _assigned_studies(_step_kinds(step), context_ranges, seed, step, group)
+
     def _train_jobs():
         # Only CPU-simulated multimodal & pure-tabular episodes enter the worker prefetcher;
         # memory-mapped GPU v23 episodes execute directly in the main process (zero worker RAM).
         for step in range(start_step + 1, steps + 1):
-            kinds = _step_kinds(step)
-            for micro_idx, kind in enumerate(kinds):
-                if not group.owns(micro_idx) or kind in ("v23", "rich"):
+            for micro_idx, kind, n_ctx_ep, ep_rng in _local_studies(step):
+                if kind in ("v23", "rich"):
                     continue
-                ep_rng = np.random.default_rng([seed, step, micro_idx, 7919])
                 if kind == "multimodal":
-                    n_ctx_ep = _sample_log_uniform_int(ep_rng, min_context_size, stream_b_max_context)
                     design = _select_episode_design(
                         seed, step, False, train_designs, micro_step=micro_idx + 1
                     )
@@ -4614,9 +4690,6 @@ def train_multimodal_pfn(
                             ),
                         )
                 else:
-                    n_ctx_ep = _sample_log_uniform_int(
-                        ep_rng, tabular_min_context, tabular_max_context
-                    )
                     p_ep = _sample_log_uniform_int(
                         ep_rng, tabular_min_features, tabular_max_features
                     )
@@ -4671,14 +4744,9 @@ def train_multimodal_pfn(
                 else None
             )
 
-            kinds = _step_kinds(step)
-            for micro_idx, kind_sched in enumerate(kinds):
-                if not group.owns(micro_idx):
-                    continue
+            for micro_idx, kind_sched, n_ctx_ep, _rng in _local_studies(step):
                 if kind_sched == "v23":
                     assert v23_train_store is not None
-                    ep_rng = np.random.default_rng([seed, step, micro_idx, 7919])
-                    n_ctx_ep = _sample_log_uniform_int(ep_rng, v23_min_context, v23_max_context)
                     v23_seed = 2 * (seed * 100_000 + step * 100 + micro_idx + 1)
                     want_ns = bool(v23_use_note_stream and v23_train_store.has_note_stream_cache)
                     ep = v23_train_store.sample_episode(
@@ -4708,10 +4776,10 @@ def train_multimodal_pfn(
                     detach_head_now = bool(
                         detach_head_on_notes_only and v23_is_notes_only and not cur_head_frozen
                     )
-                    aux_out: list = []
+                    aux_out = _SequentialAux() if cur_aux_z_weight > 0.0 else None
                     with _temporary_freeze_tabular_head(model, detach_head_now):
                         if want_ns and ep.get("note_stream_ctx") is not None:
-                            ol, pl, sc, _ = model.forward_notes_only_from_explicit(
+                            ol, pl, sc, head_memory = model.forward_notes_only_from_explicit(
                                 ep["X_ctx"],
                                 ep["X_q"],
                                 ep["note_stream_ctx"],
@@ -4721,28 +4789,21 @@ def train_multimodal_pfn(
                                 precision=precision,
                                 always_screen_learned_cols=cur_screen_learned,
                                 learned_gate_floor=cur_gate_floor,
-                                aux_z_collector=aux_out if cur_aux_z_weight > 0.0 else None,
+                                aux_z_collector=aux_out,
                                 **_encoder_grad_kwargs(encoder_grad_patients, seed, step, micro_idx),
                             )
                         else:
-                            ol, pl, sc, _ = model.forward_tabular(
+                            ol, pl, sc, head_memory = model.forward_tabular(
                                 ep["X_ctx"], ep["t_ctx"], ep["y_ctx"], ep["X_q"]
                             )
                         ep_loss, parts = model.tabular_head.loss_components(
                             ol, pl, sc, oracle, ep["true_prop_q"], true_roles=None
                         )
-                        total_ep_loss = ep_loss
-                        if aux_out and cur_aux_z_weight > 0.0:
-                            ol_z, pl_z, sc_z, _ = aux_out[0]
-                            z_loss, _ = model.tabular_head.loss_components(
-                                ol_z, pl_z, sc_z, oracle, ep["true_prop_q"], true_roles=None
-                            )
-                            if torch.isfinite(z_loss):
-                                total_ep_loss = total_ep_loss + cur_aux_z_weight * z_loss
-                                aux_z_losses.append(float(z_loss.detach().item()))
+                        del head_memory
+                        updated = _backward_study(model, ep_loss, aux_out, oracle, ep["true_prop_q"],
+                                                  cur_aux_z_weight, grad_accum_steps, aux_z_losses)
                         del ep, aux_out
-                        if torch.isfinite(total_ep_loss) and total_ep_loss.requires_grad:
-                            (total_ep_loss / grad_accum_steps).backward()
+                        if updated:
                             valid_micros += 1
                             if detach_head_now:
                                 n_head_detached_micros += 1
@@ -4754,8 +4815,6 @@ def train_multimodal_pfn(
                     continue
                 if kind_sched == "rich":
                     assert rich_train_store is not None
-                    ep_rng = np.random.default_rng([seed, step, micro_idx, 7919])
-                    n_ctx_ep = _sample_log_uniform_int(ep_rng, rich_min_context, rich_max_context)
                     # Even seeds strictly reserved for training (benchmarks/pfn_tiers.json rich_records)
                     rich_seed = 2 * (seed * 100_000 + step * 100 + micro_idx + 1)
                     ep = rich_train_store.sample_episode(
@@ -4769,11 +4828,11 @@ def train_multimodal_pfn(
                     detach_head_now = bool(
                         detach_head_on_notes_only and ep_meta["obs_mode"] == "notes_only" and not cur_head_frozen
                     )
-                    aux_out = []
+                    aux_out = _SequentialAux() if cur_aux_z_weight > 0.0 else None
                     with _temporary_freeze_tabular_head(model, detach_head_now):
                         rich_rows = ep.get("rows_ctx") is not None
                         if ep.get("note_stream_ctx") is not None or rich_rows:
-                            ol, pl, sc, _ = model.forward_notes_only_from_explicit(
+                            ol, pl, sc, head_memory = model.forward_notes_only_from_explicit(
                                 ep["X_ctx"],
                                 ep["X_q"],
                                 ep["note_stream_ctx"],
@@ -4783,27 +4842,20 @@ def train_multimodal_pfn(
                                 precision=precision,
                                 always_screen_learned_cols=cur_screen_learned,
                                 learned_gate_floor=cur_gate_floor,
-                                aux_z_collector=aux_out if cur_aux_z_weight > 0.0 else None,
+                                aux_z_collector=aux_out,
                                 **({"rows_ctx": ep["rows_ctx"], "rows_q": ep["rows_q"]} if rich_rows else {}),
                                 **_encoder_grad_kwargs(encoder_grad_patients, seed, step, micro_idx),
                             )
                         else:
-                            ol, pl, sc, _ = model.forward_tabular(ep["X_ctx"], ep["t_ctx"], ep["y_ctx"], ep["X_q"])
+                            ol, pl, sc, head_memory = model.forward_tabular(ep["X_ctx"], ep["t_ctx"], ep["y_ctx"], ep["X_q"])
                         ep_loss, parts = model.tabular_head.loss_components(
                             ol, pl, sc, oracle, ep["true_prop_q"], true_roles=None
                         )
-                        total_ep_loss = ep_loss
-                        if aux_out and cur_aux_z_weight > 0.0:
-                            ol_z, pl_z, sc_z, _ = aux_out[0]
-                            z_loss, _ = model.tabular_head.loss_components(
-                                ol_z, pl_z, sc_z, oracle, ep["true_prop_q"], true_roles=None
-                            )
-                            if torch.isfinite(z_loss):
-                                total_ep_loss = total_ep_loss + cur_aux_z_weight * z_loss
-                                aux_z_losses.append(float(z_loss.detach().item()))
+                        del head_memory
+                        updated = _backward_study(model, ep_loss, aux_out, oracle, ep["true_prop_q"],
+                                                  cur_aux_z_weight, grad_accum_steps, aux_z_losses)
                         del ep, aux_out
-                        if torch.isfinite(total_ep_loss) and total_ep_loss.requires_grad:
-                            (total_ep_loss / grad_accum_steps).backward()
+                        if updated:
                             valid_micros += 1
                             if detach_head_now:
                                 n_head_detached_micros += 1
@@ -4815,7 +4867,8 @@ def train_multimodal_pfn(
                     continue
 
                 meta, kind, payload, prov = prefetcher.next_item()
-                _, _, n_ctx_ep = meta
+                if meta != (step, micro_idx, n_ctx_ep):
+                    raise RuntimeError("Prefetched episode disagrees with the local training schedule")
                 if kind in ("multimodal", "multimodal_presence"):
                     rows = payload
                     ctx_rows = rows[:n_ctx_ep]
@@ -4840,33 +4893,26 @@ def train_multimodal_pfn(
                     detach_head_now = bool(
                         detach_head_on_notes_only and mm_notes_only and not cur_head_frozen
                     )
-                    aux_out = []
+                    aux_out = _SequentialAux() if cur_aux_z_weight > 0.0 else None
                     with _temporary_freeze_tabular_head(model, detach_head_now):
-                        ol, pl, sc, _ = model(
+                        ol, pl, sc, head_memory = model(
                             ctx_rows,
                             q_rows,
                             notes_only=mm_notes_only,
                             precision=precision,
                             always_screen_learned_cols=cur_screen_learned,
                             learned_gate_floor=cur_gate_floor,
-                            aux_z_collector=aux_out if cur_aux_z_weight > 0.0 else None,
+                            aux_z_collector=aux_out,
                             **_encoder_grad_kwargs(encoder_grad_patients, seed, step, micro_idx),
                         )
                         ep_loss, parts = model.tabular_head.loss_components(
                             ol, pl, sc, oracle, true_prop, true_roles=None
                         )
-                        total_ep_loss = ep_loss
-                        if aux_out and cur_aux_z_weight > 0.0:
-                            ol_z, pl_z, sc_z, _ = aux_out[0]
-                            z_loss, _ = model.tabular_head.loss_components(
-                                ol_z, pl_z, sc_z, oracle, true_prop, true_roles=None
-                            )
-                            if torch.isfinite(z_loss):
-                                total_ep_loss = total_ep_loss + cur_aux_z_weight * z_loss
-                                aux_z_losses.append(float(z_loss.detach().item()))
+                        del head_memory
+                        updated = _backward_study(model, ep_loss, aux_out, oracle, true_prop,
+                                                  cur_aux_z_weight, grad_accum_steps, aux_z_losses)
                         del rows, ctx_rows, q_rows, aux_out
-                        if torch.isfinite(total_ep_loss) and total_ep_loss.requires_grad:
-                            (total_ep_loss / grad_accum_steps).backward()
+                        if updated:
                             valid_micros += 1
                             if detach_head_now:
                                 n_head_detached_micros += 1

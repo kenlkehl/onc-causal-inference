@@ -2575,7 +2575,7 @@ class MMAIv23EpisodeStore:
                     loc = np.clip(
                         np.asarray(self.num_note_local[m0:m1], dtype=np.int64), 0, n_len - 1
                     )
-                    m_e_chunks.append(np.asarray(self.num_embs[m0:m1], dtype=np.float32))
+                    m_e_chunks.append(np.asarray(self.num_embs[m0:m1]))
                     m_v_chunks.append(np.asarray(self.num_vals[m0:m1], dtype=np.float32))
                     m_gn_chunks.append(loc + note_base)
             else:
@@ -2591,6 +2591,8 @@ class MMAIv23EpisodeStore:
 
         if m_e_chunks:
             m_ctx_t = torch.from_numpy(np.concatenate(m_e_chunks, axis=0)).to(device)
+            if device.type != "cpu":
+                m_ctx_t = m_ctx_t.float()
             m_val_t = torch.from_numpy(np.concatenate(m_v_chunks, axis=0)).to(device)
             m_gn_t = torch.from_numpy(np.concatenate(m_gn_chunks, axis=0)).to("cpu", dtype=torch.long)
             # Ensure global note index order (already sorted per patient in v2 caches, defensive guard)
@@ -3356,6 +3358,7 @@ def evaluate_on_v23(
     harness_preds: list = []
     harness_truths: dict = {}
 
+    context_sizes = []
     for i in range(studies):
         # Odd seeds strictly reserved for held-out evaluation!
         ep_seed = 2 * (seed + i) + 1
@@ -3406,6 +3409,7 @@ def evaluate_on_v23(
         true_prop = ep["true_prop_q"].float().cpu().numpy()
         pred_prop = pl.float().sigmoid().cpu().numpy()
 
+        context_sizes.append(len(ep["t_ctx"]))
         t_np = ep["t_ctx"].float().cpu().numpy()
         y_np = ep["y_ctx"].float().cpu().numpy()
         p1_bar = float(y_np[t_np > 0.5].mean()) if (t_np > 0.5).any() else 0.5
@@ -3471,6 +3475,7 @@ def evaluate_on_v23(
         "split": store.split,
         "studies": studies,
         "context_size": context_size,
+        "mean_n_ctx": float(np.mean(context_sizes)),
         "sent_km_k": sent_km_k,
         "num_km_k": eff_num_km_k,
         "lex_svd_dim": eff_lex_dim,

@@ -148,8 +148,8 @@ def test_day_markers_are_stripped_before_number_extraction():
     assert nt.strip_day_marker(text) == "Oncology Progress Note\nPatient seen."
     assert nt.strip_day_marker("Oncology Progress Note [Day -3]") == "Oncology Progress Note [Day -3]"
     assert nt.strip_day_marker(None) is None
-    # The marker is read as a -12 measurement unless it is stripped
-    assert extract_sentence_number_mentions(text)[1] == (-12.0,)
+    # Numeric extraction also excludes markers in presets that retain raw headers.
+    assert extract_sentence_number_mentions(text)[1] == ()
     assert extract_sentence_number_mentions(nt.strip_day_marker(text))[1] == ()
     rows = [{"patient_id": 1, "notes": [{"text": text, "day_from_index": -12.0}, {"text": "plain", "day_from_index": -1.0}]},
             {"patient_id": 2, "notes": []}]
@@ -730,39 +730,32 @@ def _fake_store(cohort_sizes, cancers):
     return store
 
 
-def test_cohort_episodes_keep_their_rate_when_the_request_exceeds_a_cohort():
-    """Rich-records cohorts hold about 500 patients; an 800 + 128 request must still give
-    one-cohort episodes (smaller ones) at the configured rate, not fall back to the split."""
-    store = _fake_store([500, 500, 500], ["a", "a", "b"])
-    scopes, sizes = [], {}
-    for seed in range(600):
-        rng = np.random.default_rng(seed)
-        sel, scope = store.select_patients(rng, 800, 128, within_cohort_prob=0.65)
-        kind = scope.split(":")[0]
-        scopes.append(kind)
-        sizes.setdefault(kind, set()).add(len(sel))
-        assert len(np.unique(sel)) == len(sel)
-        if kind == "cohort":
-            assert len(np.unique(store.cohort_index[sel])) == 1
-    share = {k: scopes.count(k) / len(scopes) for k in ("cohort", "cancer", "split")}
-    assert abs(share["cohort"] - 0.325) < 0.06 and abs(share["cancer"] - 0.325) < 0.06
-    # Cancer "a" (two cohorts) holds the request, so cancer episodes draw from it in full
-    assert sizes["cohort"] == {500} and sizes["split"] == {928} and sizes["cancer"] == {928}
-    # A request smaller than a cohort is drawn in full from it
-    sel, scope = store.select_patients(np.random.default_rng(1), 40, 10, within_cohort_prob=1.0)
-    assert len(sel) == 50
-    # One-patient pools fall back to the split
-    tiny = _fake_store([1, 1], ["a", "b"])
-    for seed in range(20):
-        sel, scope = tiny.select_patients(np.random.default_rng(seed), 4, 1, within_cohort_prob=1.0)
-        assert scope == "split" and len(sel) == 2
+def test_oversized_requests_use_the_split_instead_of_the_largest_cohort():
+    store = _fake_store([500] + [496] * 10, list("abcdefghijk"))
+    for seed in range(60):
+        sel, scope = store.select_patients(np.random.default_rng(seed), 800, 64, within_cohort_prob=1)
+        assert scope == "split" and len(np.unique(sel)) == 864
+    sel, scope = store.select_patients(np.random.default_rng(8), 20000, 64, within_cohort_prob=1)
+    assert scope == "split" and len(sel) == store.num_patients
+
+
+def test_pool_proposals_do_not_concentrate_on_the_largest_cohort():
+    store = _fake_store([500, 600, 5200], ["a", "b", "c"])
+    rng = np.random.default_rng(9)
+    counts = np.zeros(3, dtype=int)
+    for _ in range(3000):
+        n = round(np.exp(rng.uniform(np.log(120), np.log(20000))))
+        sel, scope = store.select_patients(rng, n, 64, 1)
+        assert len(sel) == min(n + 64, store.num_patients)
+        if scope.startswith("cohort:"):
+            counts[store.cohort_index[sel[0]]] += 1
+    assert counts.max() < 5 * counts.min()
 
 
 def test_cohort_episodes_draw_from_cohorts_that_hold_the_request():
-    """Cohorts of varying size: a request goes to a cohort that holds it (uniformly among those),
-    else to the largest, capped at its size."""
+    """Only pools that can serve the full request supply single-cohort episodes."""
     store = _fake_store([250, 600, 1200, 5200], ["a", "b", "c", "d"])
-    for n_ctx, allowed in ((100, {0, 1, 2, 3}), (800, {2, 3}), (3000, {3}), (6000, {3})):
+    for n_ctx, allowed in ((100, {0, 1, 2, 3}), (800, {2, 3}), (3000, {3}), (6000, set())):
         used = set()
         for seed in range(400):
             sel, scope = store.select_patients(np.random.default_rng(seed), n_ctx, 128, within_cohort_prob=1.0)
@@ -978,6 +971,8 @@ def test_stream_a_host_note_streams_hold_the_device_stream_values(v23_cache):
         assert torch.equal(torch.nan_to_num(dev["X_ctx"], nan=-7.0), torch.nan_to_num(host["X_ctx"], nan=-7.0))
         for part in ("note_stream_ctx", "note_stream_q"):
             a, b = dev[part], host[part]
+            if len(b.mention_ctx):
+                assert b.mention_ctx.dtype == torch.float16
             for name in ("note_embs", "note_times", "mention_ctx", "mention_vals", "chunk_embs", "note_type_ids"):
                 assert torch.equal(getattr(a, name), getattr(b, name)), name
             assert torch.equal(a.mention_note_idx.cpu(), b.mention_note_idx.cpu())
@@ -1112,7 +1107,28 @@ def test_stage3_trains_on_stream_c_and_checks_it_on_resume(cache, tmp_path):
     evals = [r for r in recs if r["event"] == "eval"]
     assert evals and all(r["eval_large_source"] == "rich" and r["eval_large_context_size"] == 5 for r in evals)
     assert all(r["eval_large_studies"] is not None and "rich_studies" not in r for r in evals)
+    assert all(r["eval_large_mean_n_ctx"] == 5 and r["eval_large_seed"] != 991001 for r in evals)
     assert any(r["rich_loss"] is not None for r in recs if r["event"] == "train")
     _, saved3 = mm.load_multimodal_pfn_run(run3, device="cpu", backbone_override=manifest["backbone_path"])
     assert saved3["settings"]["host_note_stream"] is True and saved3["settings"]["encoder_grad_patients"] == 1
     assert "host_note_stream" not in saved["settings"]
+
+
+def test_anchor_pool_gathers_only_selected_rows_even_with_tied_counts():
+    from oci.longitudinal.note_numbers import _keyed_anchor_pool
+
+    data = np.arange(200, dtype=np.float16).reshape(100, 2)
+
+    class Table:
+        def __getitem__(self, rows):
+            assert len(rows) == 8
+            return data[rows]
+
+    keys = np.arange(100) % 40
+    weights = torch.log1p(torch.bincount(torch.from_numpy(keys)).float())
+    top = weights.topk(4).indices
+    rest = torch.tensor([i for i in range(40) if i not in top])
+    reference = torch.cat((top, rest[torch.linspace(0, len(rest) - 1, 4).long()]))
+    pool, w = _keyed_anchor_pool(Table(), np.array([0, 100]), [0], keys, 8, "cpu")
+    assert torch.equal(pool, torch.from_numpy(data).float()[reference])
+    assert torch.equal(w, weights[reference])

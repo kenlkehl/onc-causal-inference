@@ -732,3 +732,54 @@ def test_block_bound_covers_the_largest_corpus():
     assert (blocks - 1) * BLOCK_STRIDE + 1100 < 2**31
     with pytest.raises(ExportError, match="stride"):
         max_blocks(100, BLOCK_STRIDE)
+
+
+def test_skip_reasoning_checks_server_and_only_caches_visible_answers(tmp_path):
+    import json
+
+    from heldout_bench.transport import (
+        SKIP_REASONING_FIELDS,
+        OpenAIChatClient,
+        clean_text,
+    )
+
+    assert clean_text("trace</think> note") == "note"
+    assert clean_text("before<think>truncated") == "before"
+    analysis = "<|channel|>analysis<|message|>trace<|end|>"
+    assert clean_text(analysis) == ""
+    assert clean_text(analysis + "<|start|>assistant<|channel|>final<|message|>note<|return|>") == "note"
+    name = "inkling-2-mini"
+    with pytest.raises(ValueError):
+        OpenAIChatClient("", name, skip_reasoning=True, extra_body={"continue_final_message": True})
+    extra = {"template": {"a": 1}}
+    client = OpenAIChatClient("", name, cache_dir=tmp_path, skip_reasoning=True, extra_body=extra)
+    extra["template"]["a"] = 2
+    assert client.describe()["extra_body"]["template"]["a"] == 1
+    calls = []
+    bad = _openai_reply(name)
+    bad["choices"][0]["message"]["reasoning_content"] = "trace"
+    replies = [_openai_reply(name, "OK"), bad, _openai_reply(name, None), _openai_reply(name)]
+
+    def request(method, path, body=None):
+        if method == "GET":
+            return {"data": [{"id": name}]}
+        calls.append(json.loads(body))
+        return replies.pop(0)
+
+    client._request = request
+    assert check_writer(client)["skip_reasoning"] and calls[0]["max_tokens"] == 1
+    assert all(calls[0][k] == v for k, v in SKIP_REASONING_FIELDS.items())
+    assert calls[0]["messages"][-1] == {"role": "assistant", "content": ""}
+    kw = {"temperature": 0.1, "seed": 1, "max_tokens": 50, "top_p": 0.95}
+    for invalid in ([], [{"role": "assistant"}]):
+        with pytest.raises(ValueError):
+            client.complete(invalid, **kw)
+    msg = [{"role": "user", "content": "Write."}]
+    for error in (WriterRefused, RuntimeError):
+        with pytest.raises(error):
+            client.complete(msg, **kw)
+        assert not list(tmp_path.rglob("*.json"))
+    assert not client.complete(msg, **kw).cached and client.complete(msg, **kw).cached
+    client.skip_reasoning = False
+    replies.append(_openai_reply(name, "trace</think>new"))
+    assert client.complete(msg, **kw).text == "new"

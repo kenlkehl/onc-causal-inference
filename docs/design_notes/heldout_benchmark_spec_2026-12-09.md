@@ -299,8 +299,8 @@ causes, and primary cells carry no collider bias.
   Weight loss is stated as it stands on the note's day: the six-month loss on
   day `d` is `weight_loss_pct` (the loss at the index) times `(d + 180) / 180`,
   the simulated weight path (`world.weight_loss_pct_on`), and the deficit is
-  present when that loss exceeds 5%. The `longitudinal` table's `weight_loss`
-  is the one at the index. The latest result of every core lab falls on a lab-reporting
+  present when that loss exceeds 5%. Both observed tables use the loss at the final oncology visit
+  for the percentage, the deficit and the derived frailty measures. The latest result of every core lab falls on a lab-reporting
   note's day (the final visit draws every panel, and later results come only
   from emergency visits), so a `notes_only` record's latest stated value is the
   simulation's latest value. The `notes_only` table's labs, ECOG, weight,

@@ -101,8 +101,8 @@ class ChunkNumberSummary(nn.Module):
         super().__init__()
         self._model_dim = int(model_dim)
         self._num_queries = int(num_queries)
-        # Periodic features of log(1 + value) with trainable frequencies
-        # (Gorishniy et al., 2022), plus the log value itself. Only magnitude
+        # Periodic features of signed log(1 + abs(value)) with trainable frequencies
+        # (Gorishniy et al., 2022), plus the log value itself. Only the signed value
         # enters: a value's digit count or written precision does not.
         self.frequencies = nn.Parameter(torch.randn(int(num_frequencies)))
         self.value_projection = nn.Sequential(
@@ -125,7 +125,7 @@ class ChunkNumberSummary(nn.Module):
         nn.init.zeros_(self.output.weight)
 
     def encode_values(self, values: torch.Tensor) -> torch.Tensor:
-        log_value = torch.log1p(values.clamp(min=0.0, max=HTR_NUMBER_MAX_VALUE))
+        log_value = values.sign() * torch.log1p(values.abs().clamp(max=HTR_NUMBER_MAX_VALUE))
         angles = 2.0 * math.pi * log_value[:, None] * self.frequencies[None, :]
         features = torch.cat(
             [log_value[:, None] / 10.0, torch.sin(angles), torch.cos(angles)],
@@ -158,24 +158,32 @@ class ChunkNumberSummary(nn.Module):
                 dim=1,
             )
         )
-        # Lay the mentions out densely per chunk with a gather built on the
-        # CPU, which keeps the pooling deterministic on CUDA.
-        chunk_index = chunk_index.to("cpu", dtype=torch.long)
-        counts = torch.bincount(chunk_index, minlength=int(num_chunks))
-        width = int(counts.max().item())
-        first = torch.cumsum(counts, dim=0) - counts
-        slot = torch.arange(chunk_index.numel()) - first[chunk_index]
-        gather = torch.full((int(num_chunks), width), chunk_index.numel(), dtype=torch.long)
-        gather[chunk_index, slot] = torch.arange(chunk_index.numel())
-        valid = (gather < chunk_index.numel()).to(device)
-        gather = gather.to(device)
-        padded = torch.cat([mentions, mentions.new_zeros(1, self._model_dim)], dim=0)[gather]
+        # Keep padding below twice the actual mention count, even if a
+        # single chart has hundreds of results. Indices stay deterministic.
+        counts = torch.bincount(chunk_index.to("cpu", dtype=torch.long), minlength=int(num_chunks))
+        first = counts.cumsum(0) - counts
+        groups, summaries = [], []
+        upper = 1
+        while upper // 2 < int(counts.max()):
+            rows = torch.where((counts > upper // 2) & (counts <= upper))[0]
+            upper *= 2
+            if not len(rows):
+                continue
+            slots = torch.arange(int(counts[rows].max()))
+            valid = slots < counts[rows, None]
+            gather = first[rows, None] + slots
+            gather.masked_fill_(~valid, 0)
+            padded = mentions[gather.to(device)]
+            groups.append(rows)
+            summaries.append(self._pool(padded, valid.to(device)))
+        pooled = torch.cat(summaries)
+        out = pooled.new_zeros(int(num_chunks), self._num_queries, self._model_dim)
+        out.index_copy_(0, torch.cat(groups).to(device), pooled)
+        return self.output(out.flatten(1))
 
+    def _pool(self, padded: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
         scores = torch.einsum("cmd,qd->cmq", self.keys(padded), self.queries)
         scores = scores / math.sqrt(self._model_dim)
-        # A finite fill keeps chunks without mentions free of NaN; zeroing
-        # their weights gives them a zero summary (the output has no bias).
         scores = scores.masked_fill(~valid[:, :, None], torch.finfo(scores.dtype).min)
         weights = torch.softmax(scores, dim=1) * valid[:, :, None].to(scores.dtype)
-        pooled = torch.einsum("cmq,cmd->cqd", weights, self.values(padded))
-        return self.output(pooled.reshape(int(num_chunks), -1))
+        return torch.einsum("cmq,cmd->cqd", weights, self.values(padded))

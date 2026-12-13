@@ -597,3 +597,12 @@ def test_mmai_v23_v8_cache_end_to_end_training_and_eval(tmp_path):
     assert ev_res["num_km_k"] == 6
     assert ev_res["lex_svd_dim"] == 4
     assert np.isfinite(ev_res["cate_rmse"])
+
+
+def test_chart_timeline_markers_are_not_numeric_measurements():
+    from oci.longitudinal.note_numbers import chunk_number_mentions
+
+    text = "[Day -12] Recent encounters:\n- Day -12: clinic\n- Day -45: biopsy\nDay 0: Hemoglobin 10.4 g/dL"
+    for extract in (extract_sentence_number_mentions, chunk_number_mentions):
+        masked, values = extract(text)
+        assert values == (10.4,) and masked.count("[MASK]") == 1

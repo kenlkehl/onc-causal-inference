@@ -61,7 +61,7 @@ commits, freezes, or trains. Every choice is code and policy data (the update po
    winner passes every guardrail and functional check, gains on the control, moves every
    selected event in the right direction, and keeps the standing increase bounded; its mean
    gain over the sets reaches the required gain (:func:`required_gain`: ``objective.min_gain``,
-   or less when the smallest step can achieve less); and in feedback mode each selected event's
+   capped by half the total smallest-step reach) or improves to zero on every set; in feedback mode each selected event's
    improvement has a positive Newcombe lower bound on the confirmation draws pooled over the sets
    (``confirmation.event_rule``). Otherwise the control is kept. Seeds are never rerolled.
 
@@ -1386,19 +1386,19 @@ def searched_metrics(mode: str, selected: Sequence[Mapping[str, Any]], outside: 
 
 
 def required_gain(goals: Mapping[str, Any], policy: Mapping[str, Any], mode: str, searched: Sequence[str]) -> float:
-    """The objective gain a winner needs (``min_gain``, or less when the smallest step cannot reach
-    it): the smaller of ``objective.min_gain`` and the gain of reaching the smallest step's goal on
-    any one searched goal measure (its move over its tolerance, times the event or standing
-    weight). A step goal capped at a band boundary or saturation counts only its capped move, so a
-    candidate that brings a target fully into its band, or fully reaches a step goal, can qualify."""
+    """Require min_gain up to half the combined achievable smallest-step gain.
 
+    Sum capped moves so one nearly satisfied goal cannot set the bar for all
+    other goals. Allow sampling variation between exploration and confirmation.
+    """
     w = policy["optimizer"]["objective"]
     weight = float(w["event_weight"] if mode == "feedback" else w["standing_weight"])
     smallest = min(step_labels(policy), key=lambda item: item[1])[0]
     reach = [weight * abs(float(g["goal"]) - float(g["baseline"])) / float(g["tolerance"])
              for metric, g in (goals.get("steps") or {}).get(smallest, {}).items()
              if metric in searched and abs(float(g["goal"]) - float(g["baseline"])) >= _EPS]
-    return float(min([float(w["min_gain"]), *reach]))
+    minimum = float(w["min_gain"])
+    return min(minimum, 0.5 * sum(reach)) if reach else minimum
 
 
 def judge(candidate: Mapping[str, Any], control: Mapping[str, Any], baseline: Mapping[str, Any],
@@ -1457,8 +1457,8 @@ def judge(candidate: Mapping[str, Any], control: Mapping[str, Any], baseline: Ma
 def confirm(rows: Sequence[Mapping[str, Any]], mode: str, selected: Sequence[Mapping[str, Any]],
             gain_needed: float) -> dict[str, Any]:
     """Whether a finalist beats the control over all confirmation sets: it passes every per-set check
-    (:func:`judge`), its mean objective gain over the sets is at least ``gain_needed``
-    (:func:`required_gain`), and, in feedback mode, every selected event's change is supported by a
+    (:func:`judge`), it reaches the required mean gain or improves to zero loss on every set,
+    and, in feedback mode, every selected event's change is supported by a
     Newcombe interval on the sets' pooled draws (counts summed over sets) that excludes zero in the
     event's direction."""
 
@@ -1467,7 +1467,9 @@ def confirm(rows: Sequence[Mapping[str, Any]], mode: str, selected: Sequence[Map
     mean_gain = None if not gains or any(g is None for g in gains) else float(np.mean(gains))
     if mean_gain is None:
         reasons.append("incomplete:gain")
-    elif mean_gain < float(gain_needed) - _EPS:
+    elif mean_gain < float(gain_needed) - _EPS and not all(
+        row.get("objective") == 0.0 and row["gain"] > 0.0 for row in rows
+    ):
         reasons.append("gain_below_required")
     events = {}
     if mode == "feedback":

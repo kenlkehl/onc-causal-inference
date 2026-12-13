@@ -1171,7 +1171,8 @@ def tabular_preset(round_number: int, explicit: str | None = None) -> dict[str, 
 
 #: Stage-3 ``train`` settings the Stream B and Stream C layers read, with ``train``'s defaults.
 MULTIMODAL_DEFAULTS: dict[str, Any] = {
-    "min_context_size": 100, "context_size": 5000, "query_size": 64, "stream_b_library_prob": 0.0,
+    "min_context_size": 100, "context_size": 5000, "simulated_max_context": None,
+    "query_size": 64, "stream_b_library_prob": 0.0,
     "paraphrase_bank": None, "rich_cache_dir": None, "rich_prob": 0.0, "rich_train_split": "train",
     "rich_min_context": 120, "rich_max_context": 4000, "rich_query_size": 128, "rich_within_cohort_prob": 0.65,
     "rich_note_presence_prob": 0.35,
@@ -1494,6 +1495,8 @@ def stream_b_task(task: tuple[str, int, int, int, str | None, dict[str, Any]]) -
 def stream_b_sizes(mm: Mapping[str, Any], s: ProfileSettings) -> list[int]:
     lo = int(mm["min_context_size"])
     hi = int(mm["context_size"])
+    if mm.get("simulated_max_context") is not None:
+        hi = min(hi, int(mm["simulated_max_context"]))
     if s.stream_b_max_patients:
         hi = max(lo, min(hi, int(s.stream_b_max_patients)))
     sizes = []

@@ -125,6 +125,8 @@ def test_partial_gradient_arguments_reach_the_encoder_only_when_set():
 
 def test_trainer_checks_the_large_context_settings(tmp_path):
     base = {"run_dir": tmp_path / "r", "tabular_init_dir": tmp_path, "backbone_path": tmp_path}
+    with pytest.raises(ValueError, match="v23_prob"):
+        mm.train_multimodal_pfn(**base, v23_cache_dir=tmp_path, v23_prob=0.6, multimodal_prob=0.5)
     with pytest.raises(ValueError, match="encoder_grad_patients"):
         mm.train_multimodal_pfn(**base, encoder_grad_patients=0)
     with pytest.raises(ValueError, match="simulated_max_context"):
@@ -193,3 +195,78 @@ def test_precomputed_features_move_between_devices_with_their_index_tensors_on_t
     assert merged_host.unit_counts.device.type == "cpu"
     kept = precomputed_to(merged_direct, "cpu", keep_note_stream=True)
     assert kept.note_stream is merged_direct.note_stream
+
+
+@pytest.mark.parametrize("generator", ["rich_records", "mmai_v23"])
+def test_large_monitor_uses_disjoint_selection_seeds(generator):
+    from oci.evaluation.tiers import TierRegistry, TierViolation
+
+    registry = TierRegistry.load()
+    base = mm._large_selection_seed(generator, 48, 4)
+    actual = {2 * (base + i) + 1 for i in range(4)}
+    assert actual.isdisjoint(registry.episode_seeds(generator, "selection", 48))
+    assert actual <= set(registry.episode_seeds(generator, "selection", 256))
+    with pytest.raises(TierViolation):
+        mm._large_selection_seed(generator, 255, 4)
+
+
+@pytest.mark.parametrize("frozen", [False, True])
+def test_sequential_warmup_matches_joint_backward(frozen):
+    from types import SimpleNamespace
+
+    from tests.test_multimodal_pfn import _tiny_v4_config
+
+    cfg = _encoder().cfg
+    model = mm.MultimodalTabularPFN(torch.nn.Identity(), SimpleNamespace(pad_token="[PAD]"),
+                                     mm.SparseTabularCausalPFN(_tiny_v4_config()), cfg).train()
+    mm._set_tabular_head_trainable(model, not frozen)
+    x = torch.randn(27, 11)
+    t, y = torch.randint(2, (2, 20)).float()
+    oracle, prop = torch.rand(7, 2), torch.rand(7)
+    args = x[:20], x[20:], _stream(20), _stream(7), t, y
+    aux = []
+    out = model.forward_notes_only_from_explicit(*args, aux_z_collector=aux, learned_gate_floor=0.25)
+
+    def loss(output):
+        return model.tabular_head.loss_components(*output[:3], oracle, prop, true_roles=None)[0]
+
+    z_loss = loss(aux[0])
+    ((loss(out) + 0.35 * z_loss) / 3).backward()
+    expected = {key: p.grad.clone() for key, p in model.named_parameters() if p.grad is not None}
+    model.zero_grad(set_to_none=True)
+    deferred = mm._SequentialAux()
+    out = model.forward_notes_only_from_explicit(*args, aux_z_collector=deferred, learned_gate_floor=0.25)
+    log = []
+    assert mm._backward_study(model, loss(out), deferred, oracle, prop, 0.35, 3, log)
+    assert log == pytest.approx([float(z_loss.detach())])
+    actual = {key: p.grad for key, p in model.named_parameters() if p.grad is not None}
+    assert any(key.startswith("temporal_encoder") for key in actual)
+    assert any(key.startswith("tabular_head") for key in actual) != frozen
+    torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-6)
+
+
+def test_rank_balancing_preserves_studies_and_separates_expensive_episodes():
+    import numpy as np
+
+    from oci.tabular_pfn.distributed import TrainingGroup
+
+    kinds = ["v23", "tabular", "rich", "multimodal", "tabular"]
+    bounds = {"v23": (19000, 20000), "rich": (17000, 19000), "multimodal": (100, 500), "tabular": (100, 500)}
+    jobs = [mm._assigned_studies(kinds, bounds, 42, 5, TrainingGroup(i, 2)) for i in range(2)]
+    assert all(len({job[0] for job in rank} & {0, 2}) == 1 for rank in jobs)
+    assert sorted(job[0] for rank in jobs for job in rank) == list(range(5))
+    for rank in jobs:
+        for i, kind, n, rng in rank:
+            expected = np.random.default_rng([42, 5, i, 7919])
+            assert n == mm._sample_log_uniform_int(expected, *bounds[kind])
+            assert rng.random() == expected.random()
+
+
+def test_profile_fits_nonnegative_curvature_and_skewed_mentions():
+    from scripts.profile_pfn_context_scaling import fit_quadratic, synthetic_note_stream
+
+    _, b, c = fit_quadratic([1, 2, 3], [1, 3, 4])
+    assert c == 0 and b == pytest.approx(1.5)
+    stream = synthetic_note_stream(12, notes=20, units=34, mentions=100, dim=8, seed=10)
+    counts = torch.bincount(stream.mention_note_idx, minlength=240).reshape(12, 20)
+    assert counts.max() > 20 and torch.all(counts.sum(dim=1) == 100)

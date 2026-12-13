@@ -663,9 +663,9 @@ draws. The single run's deviation log records this.
     functional checks, a positive objective gain on the control, each selected event moving in
     its direction with its functional counterpart moving as the policy's `functional_direction`
     says, and a bounded standing increase); its mean gain over the sets must reach the required
-    gain, the smaller of `objective.min_gain` and the gain of fully reaching the smallest step's
-    goal on one searched measure (a step goal capped at a band boundary or saturation counts its
-    capped move), so a candidate that fully reaches a step goal can qualify; and each selected
+    gain, the smaller of `objective.min_gain` and half the sum of weighted smallest-step gains
+    across the searched measures, counting capped moves. Positive gains to zero loss on every
+    set also meet the gain threshold. In feedback mode each selected
     event's improvement must have a positive Newcombe lower bound on the confirmation draws
     pooled over the sets (`confirmation.event_rule: pooled_newcombe_lower_bound_positive`). The
     first rules required `min_gain` and a Newcombe-supported event on each set separately, which

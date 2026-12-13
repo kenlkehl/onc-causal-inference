@@ -336,8 +336,10 @@ from oci.longitudinal.rich_cache import check_rich_cache_compatible, load_rich_m
 train = get_preset(sys.argv[1])["train"]
 root = Path(sys.argv[2])
 use_rich = float(train.get("rich_prob") or 0.0) > 0.0
-if not train.get("rich_cache_dir") or not (use_rich or train.get("v23_note_day_shift")):
+if not (use_rich or train.get("v23_note_day_shift")):
     sys.exit(0)
+if not train.get("rich_cache_dir"):
+    sys.exit("Stream C and the Stream-A note-day shift require rich_cache_dir")
 cache = root / train["rich_cache_dir"]
 problems = []
 try:

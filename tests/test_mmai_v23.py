@@ -498,6 +498,23 @@ def test_multimodal_pfn_three_way_v23_training_resume_and_eval(tmp_path):
         sent_max_length=32,
     )
 
+    # No ordinary v23 or rich monitor. The large monitor must still run and
+    # report the validation set's actual support when the request is too large.
+    large = tmp_path / "large_only"
+    train_multimodal_pfn(
+        run_dir=large, tabular_init_dir=tab_dir, backbone_path=bert_dir, design_bank_path=None,
+        paraphrase_bank_path=None, v23_cache_dir=cache_dir, v23_prob=0.0, v23_eval_split="validation",
+        v23_eval_studies=0, v23_query_size=6, eval_studies=0, tabular_eval_studies=0,
+        eval_large_studies=1, eval_large_context_size=20000, eval_every=1, eval_step_zero=True,
+        model_cfg=mm_cfg, feature_cfg=feat_cfg, multimodal_prob=0.0, tabular_min_context=16,
+        tabular_max_context=20, tabular_min_features=12, tabular_max_features=20, grad_accum_steps=1,
+        steps=1, device="cpu", precision="fp32", num_workers=0,
+    )
+    metrics = [json.loads(line) for line in (large / "metrics.jsonl").read_text().splitlines()]
+    large_evals = [r for r in metrics if r["event"] == "eval"]
+    assert large_evals and all(r["eval_large_source"] == "v23" and 0 < r["eval_large_mean_n_ctx"] < 20000
+                               for r in large_evals)
+
     # 3-way mixing with grad_accum_steps=3 -> 1 v23 + 1 multimodal + 1 tabular per step!
     res1 = train_multimodal_pfn(
         run_dir=run_dir,

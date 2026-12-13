@@ -385,11 +385,13 @@ def _write_train_args(args, cfg: TabularModelConfig, prior: PriorConfig, preset:
                                "step": int(src.get("step", 0))}
     if preset is not None:
         record["preset_sha256"] = preset_sha256(preset)
+        defaults = {"run": args.run_defaults, "prior": json.loads(json.dumps(asdict(PriorConfig()))),
+                    "model": asdict(TabularModelConfig())}
         record["differences_from_preset"] = {
-            f"{part}.{key}": {"preset": preset[part][key], "used": record[part][key]}
+            f"{part}.{key}": {"preset": preset[part].get(key), "used": value}
             for part in ("run", "prior", "model")
-            for key in preset[part]
-            if record[part][key] != preset[part][key]
+            for key, value in sorted(record[part].items())
+            if value != preset[part].get(key, defaults[part].get(key))
         }
     args.run_dir.mkdir(parents=True, exist_ok=True)
     (args.run_dir / TRAIN_ARGS_FILE).write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
@@ -562,6 +564,7 @@ def main(argv=None):
     p_pred.add_argument("--outcome-col", default="outcome_indicator")
 
     argv = list(sys.argv[1:] if argv is None else argv)
+    p_train.set_defaults(run_defaults={key: p_train.get_default(key) for key in RUN_KEYS})
     preset = _requested_preset(argv)
     if preset is not None and argv[0] in ("train", "resume"):
         (p_train if argv[0] == "train" else p_resume).set_defaults(**cli_defaults(preset, command=argv[0]))

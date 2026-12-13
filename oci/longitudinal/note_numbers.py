@@ -63,6 +63,7 @@ _MONTH_YEAR_RE = re.compile(
 _YEAR_CONTEXT_RE = re.compile(r"(?i)\b(?:in|since|from|until|circa|year|dated|on)\s+(?:19|20)\d{2}\b")
 _HYPHEN_ID_RE = re.compile(r"\b[A-Za-z]{2,6}-\d+(?:-\d+)*\b")
 _LIST_BULLET_RE = re.compile(r"^\s*\d{1,2}[.)]\s+")
+_DAY_MARKER_RE = re.compile(r"(?i)\[\s*day\s+[-+]?\d+\s*\]|\bday\s+[-+]?\d+\s*:")
 _PHONE_RE = re.compile(r"\b\d{3}[-.\s]\d{3}[-.\s]\d{4}\b")
 _WS_RE = re.compile(r"\s+")
 
@@ -74,6 +75,7 @@ _UNARY_MINUS_PREV_CHARS = frozenset(" \t(:=<>[,;")
 def _excluded_spans(text: str) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
     for pat in (
+        _DAY_MARKER_RE,
         _ISO_DATE_RE,
         _US_DATE_RE,
         _MONTH_DATE_RE,
@@ -1044,7 +1046,7 @@ def encode_cohort_notes_and_numbers(
                         patient_ids=torch.tensor(lp_ids, device=dev, dtype=torch.long),
                         num_patients=n_pats,
                         unique_texts=uniq_texts,
-                    )
+                    ).compact()
 
     # 2. [MASK]-anchored numeric mention pass (deduplicated across masked templates!)
     nb: NumberMentionBatch | None = None
@@ -1551,13 +1553,13 @@ def _keyed_anchor_pool(num_embs_mm, num_offsets, ctx_idx, mention_keys, max_pool
     context anchors of a cache (``mention_keys`` identify anchors)."""
     rows, counts = first_occurrence_rows(_ragged_rows(num_offsets, np.asarray(ctx_idx, dtype=np.int64)),
                                          mention_keys)
-    pool_embs = torch.from_numpy(np.asarray(num_embs_mm[rows])).to(device=device, dtype=torch.float32)
+    # Rank only the small count vector on the original device to preserve topk tie order.
     pool_w = torch.log1p(torch.from_numpy(counts).to(device=device, dtype=torch.float32))
-    if len(pool_embs) > max_pool:
+    if len(rows) > max_pool:
         # The best-supported half (core cohort variables) plus a deterministic stride over the rest
-        n_top = min(max_pool // 2, len(pool_embs))
+        n_top = min(max_pool // 2, len(rows))
         top_idx = torch.topk(pool_w, n_top, largest=True).indices
-        keep_mask = torch.zeros(len(pool_embs), device=device, dtype=torch.bool)
+        keep_mask = torch.zeros(len(rows), device=device, dtype=torch.bool)
         keep_mask[top_idx] = True
         rem_idx = torch.nonzero(~keep_mask, as_tuple=False).squeeze(-1)
         n_rem = max_pool - n_top
@@ -1565,8 +1567,9 @@ def _keyed_anchor_pool(num_embs_mm, num_offsets, ctx_idx, mention_keys, max_pool
             stride = torch.linspace(0, len(rem_idx) - 1, steps=n_rem, device=device).long()
             rem_idx = rem_idx[stride]
         sel_idx = torch.cat([top_idx, rem_idx], dim=0)
-        pool_embs = pool_embs[sel_idx]
+        rows = rows[sel_idx.cpu().numpy()]
         pool_w = pool_w[sel_idx]
+    pool_embs = torch.from_numpy(np.asarray(num_embs_mm[rows])).to(device=device, dtype=torch.float32)
     return pool_embs, pool_w
 
 

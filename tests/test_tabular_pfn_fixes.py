@@ -230,9 +230,12 @@ def test_preset_flags_can_be_overridden_and_the_override_is_recorded(monkeypatch
 
     calls = _capture_training(monkeypatch)
     main(["train", "--run-dir", str(tmp_path), "--preset", "SparseTabularCausalPFN_2026-12-09", "--device", "cpu",
-          "--loo-mode", "clamp_legacy", "--no-zero-x2-binary", "--steps", "10"])
+          "--loo-mode", "clamp_legacy", "--no-zero-x2-binary", "--steps", "10",
+          "--eval-large-context-size", "1200", "--eval-large-studies", "2"])
     assert (calls[0]["cfg"].loo_mode, calls[0]["cfg"].zero_x2_binary, calls[0]["steps"]) == ("clamp_legacy", False, 10)
     diffs = json.loads((tmp_path / "train_args.json").read_text())["differences_from_preset"]
+    assert diffs.pop("run.eval_large_context_size") == {"preset": None, "used": 1200}
+    assert diffs.pop("run.eval_large_studies") == {"preset": None, "used": 2}
     assert set(diffs) == {"model.loo_mode", "model.zero_x2_binary", "run.steps"}
 
 

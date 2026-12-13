@@ -182,15 +182,13 @@ each record program and each designed-draw world as its own top-level cluster, a
 approximation to the crossed design. The round, progress, and reserve
 reports show the program-level interval first; breakdown tables show the cluster-bootstrap
 interval, with the program-level one in the summary JSON. Results are also broken down by tag, DL
-bucket, feature-count bucket, and context-size bucket (`n:5000` holds cohorts of 5,000 to 9,999
-rows; the bucket edges are 50, 100, 200, 400, 800, 2,000, 5,000, 10,000, and 20,000, and smaller
-cohorts keep their own size; heldout corpora differ in size, so their whole-pool cohorts fall
-between the grid sizes), and in the user and unsealed reports by
+bucket, feature-count bucket, and context-size bucket (exact through 800, then grouped by upper
+bounds of 2,000, 5,000, 10,000 and 20,000. For example, `n:5000` covers 2,001 through
+5,000 patients so each world contributes at most one size per draw), and in the user and unsealed reports by
 generator, heldout_bench arm, draw source (program or designed), the designed draws' mechanism
 families, secondary cells, and SES-barrier equity strata (secondary cells and equity strata are
 never pooled with primary cells). The in-prior gap compares a model's last training-time
-evaluation with its held-out CATE RMSE on cohorts in the context-size bucket of the run's
-`eval_context_size`; P still differs. The designer and challenger feedback holds the tag, DL,
+evaluation with held-out CATE RMSE at exactly the run's `eval_context_size`. The feature count can differ. The designer and challenger feedback holds the tag, DL,
 P, and context-size aggregates only.
 
 **Designer feedback.** `report --audience designer` labels its two sections. The unsealed test
@@ -551,9 +549,9 @@ are errors.
    and has a positive objective gain over the control (in feedback mode also every selected event
    moving in its direction, each event's functional counterpart moving as its spec's
    `functional_direction` says, and a standing increase of at most `max_standing_increase`); its
-   mean gain over the sets reaches the required gain (`required_gain` in the decision: the smaller
-   of `objective.min_gain` and the gain of fully reaching the smallest step's goal on one searched
-   goal measure, so a candidate that fully reaches a step goal can qualify); and, in feedback mode,
+   mean gain reaches the smaller of `objective.min_gain` and half the sum of the weighted
+   smallest-step gains across searched goals, using each capped move. A positive improvement
+   to zero loss on every set also meets the gain test. In feedback mode,
    each selected event's improvement over the control has a Newcombe interval excluding zero on the
    confirmation draws pooled over the sets (`confirmation.event_rule`; on the event's own
    denominator; `confirmation_pooled` in the decision). Among qualifying finalists the lowest mean

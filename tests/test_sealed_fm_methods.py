@@ -463,3 +463,27 @@ def test_sealed_tiers_report_retention_failures_as_counts_only(tmp_path, sealed_
     other = _RetentionFailingMethod("other_method", error=RuntimeError("unrelated failure"))
     with pytest.raises(RuntimeError, match="unrelated failure"):
         sealed.predict_methods(_StubReader(specs), [other], tmp_path / "other", log)
+
+
+def test_latest_note_tables_are_compact_and_scored_in_blocks(encoder, monkeypatch):
+    from oci.longitudinal import multimodal_pfn as mm
+
+    cfg = _cfg(include_latest_sent_km=True, note_chunk_stream=True, note_chunk_tokens=64)
+    rows = _rows(7, 25)
+    cache = fm.PatientEncodingCache(*encoder, "cpu", cfg, need_note_stream=True)
+    pre = cache.cohort(_inputs(rows, 20), rows)
+    assert len(pre.sb_latest.unique_embs) == len(pre.sb_latest.flat_idx.unique())
+    assert len(pre.sb_latest.unique_embs) < len(pre.sb_all.unique_embs)
+    assert len(pre.sb_latest.unique_texts) == len(pre.sb_latest.unique_embs)
+    calls = []
+    score = mm._project_sentence_maxsim
+
+    def check(sb, centers, *, block=0):
+        calls.append(block)
+        projected = score(sb, centers, block=block)
+        torch.testing.assert_close(projected, score(sb, centers))
+        return projected
+
+    monkeypatch.setattr(mm, "_project_sentence_maxsim", check)
+    mm.assemble_explicit_features_from_precomputed(pre, 0, 20, 20, 25, cfg)
+    assert calls == [mm.MAXSIM_BLOCK] * 4

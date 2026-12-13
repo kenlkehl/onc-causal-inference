@@ -267,3 +267,41 @@ def test_standalone_htr_trains_with_number_summaries(tmp_path, tiny_bert):
     assert np.isfinite(predictions["estimated_cate"]).all()
     run = json.loads((out / "run.json").read_text())
     assert run["identity"]["config"]["architecture"]["htr_numeric_queries"] == 2
+
+
+def test_signed_number_encoding_keeps_positive_values_exact():
+    import math
+
+    torch.manual_seed(9)
+    summary = ChunkNumberSummary(hidden_dim=5, model_dim=16, num_queries=2)
+    values = torch.tensor([-3.5, 0.0, 3.5, 1e16])
+    actual = summary.encode_values(values)
+    log = torch.log1p(values[1:].clamp(max=1e12))[:, None]
+    angle = 2 * math.pi * log * summary.frequencies[None]
+    old = summary.value_projection(torch.cat([log / 10, angle.sin(), angle.cos()], dim=1))
+    assert torch.equal(actual[1:], old)
+    assert not torch.equal(actual[0], actual[1]) and not torch.equal(actual[0], actual[2])
+
+
+def test_number_padding_is_bounded_for_outlier_notes():
+    torch.manual_seed(6)
+    summary = ChunkNumberSummary(hidden_dim=5, model_dim=8, num_queries=2)
+    with torch.no_grad():
+        summary.output.weight.normal_()
+    counts = torch.tensor([0, 1, 3, 2, 253, 0] + [1] * 100)
+    ids = torch.arange(len(counts)).repeat_interleave(counts)
+    ctx = torch.randn(len(ids), 5, requires_grad=True)
+    vals = torch.randn(len(ids))
+    sizes = []
+    hook = summary.keys.register_forward_pre_hook(lambda mod, args: sizes.append(args[0].numel() // 8))
+    got = summary(ctx, vals, ids, len(counts))
+    hook.remove()
+    assert sum(sizes) <= 2 * len(ids)
+    c = summary.context_projection(ctx)
+    v = summary.encode_values(vals)
+    mentions = summary.mention(torch.cat((c, v, c * v), dim=1))
+    dense = torch.nn.utils.rnn.pad_sequence(mentions.split(counts.tolist()), batch_first=True)
+    valid = torch.arange(dense.shape[1]) < counts[:, None]
+    expected = summary.output(summary._pool(dense, valid).flatten(1))
+    torch.testing.assert_close(got, expected)
+    torch.testing.assert_close(torch.autograd.grad(got.sum(), ctx)[0], torch.autograd.grad(expected.sum(), ctx)[0])

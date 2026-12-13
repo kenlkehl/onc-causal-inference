@@ -410,11 +410,11 @@ def test_required_gain_lets_a_step_that_fully_reaches_its_goal_qualify():
                                                       "direction": "increase"}} for label, step in steps}}
     # Reaching the smallest step's goal is worth step / tolerance (0.02 / 0.05 = 0.4 < min_gain 0.5).
     assert opt.required_gain(goals, policy, "coverage", ["grammar.ge4_inputs"]) == pytest.approx(
-        min(policy["optimizer"]["objective"]["min_gain"], smallest[1] / 0.05))
+        min(policy["optimizer"]["objective"]["min_gain"], 0.5 * smallest[1] / 0.05))
     # A goal capped at the band boundary counts only its capped move.
     capped = copy.deepcopy(goals)
     capped["steps"][smallest[0]]["grammar.ge4_inputs"]["goal"] = 0.205
-    assert opt.required_gain(capped, policy, "coverage", ["grammar.ge4_inputs"]) == pytest.approx(0.1)
+    assert opt.required_gain(capped, policy, "coverage", ["grammar.ge4_inputs"]) == pytest.approx(0.05)
     # Measures the search cannot move do not lower it.
     assert opt.required_gain(capped, policy, "coverage", []) == policy["optimizer"]["objective"]["min_gain"]
 
@@ -1299,3 +1299,16 @@ def test_freeze_needs_the_verified_decision_or_an_override(e2e, capsys):
             assert cli.optimizer_verification(env, 2, lib2) == []
         finally:
             capsys.readouterr()
+
+
+def test_confirmation_combines_reach_and_accepts_a_perfect_improvement():
+    policy = unit_policy()
+    step = min(opt.step_labels(policy), key=lambda x: x[1])[0]
+    goals = {"steps": {step: {k: {"baseline": 0, "goal": v, "tolerance": 1}
+                              for k, v in [("near", 0.01), ("far", 0.67)]}}}
+    needed = opt.required_gain(goals, policy, "coverage", ["near", "far"])
+    assert needed == pytest.approx(0.34)
+    rows = [{"gain": 0.08, "reasons": [], "objective": 0.0, "control_objective": 0.08} for _ in range(3)]
+    assert opt.confirm(rows, "coverage", [], needed)["qualifies"]
+    rows[0]["reasons"].append("guardrail")
+    assert not opt.confirm(rows, "coverage", [], needed)["qualifies"]

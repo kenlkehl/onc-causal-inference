@@ -1022,6 +1022,10 @@ def test_round_summary_slices_and_matched_in_prior_gap(tmp_path):
     assert groups["heldout"]["fm_r01"]["cohorts"] == 6  # primary cells only
     assert groups["heldout:cell:mnar"]["fm_r01"]["cohorts"] == 6
     gap = summary["in_prior_gap"]
+    extra = [dict(_report_records()[1], cohort_id=f"size{i}", n_ctx=n, cate_rmse=v)
+             for i, (n, v) in enumerate(((5000, 0.1), (2780, 5.0), (5370, 8.0)))]
+    exact = report.summarize_round(extra, spec, n_boot=20, repo_root=tmp_path)
+    assert exact["in_prior_gap"]["fm_r00"]["heldout_cate_rmse"] == 0.1
     assert set(gap) == {"fm_r01"} and gap["fm_r01"]["n_ctx"] == 800
     assert gap["fm_r01"]["heldout_cate_rmse"] == groups["heldout:n:800"]["fm_r01"]["cate_rmse"]["mean"]
     text = report.markdown_round(summary, title="t")
@@ -1698,7 +1702,26 @@ def test_context_size_buckets_pool_corpus_sizes_between_grid_sizes():
     program = json.loads((Path(__file__).resolve().parents[1] / "benchmarks/prior_rounds/program.json").read_text())
     assert set(program["tabular"]["n_ctx_grid"]) <= set(N_CTX_BUCKET_EDGES)
     assert [n_ctx_bucket(n) for n in (20, 50, 99, 800, 1999, 2466, 5000, 9999, 13157, 20000)] == [
-        20, 50, 50, 800, 800, 2000, 5000, 5000, 10000, 20000]
+        20, 50, 99, 800, 2000, 5000, 5000, 10000, 20000, 20000]
     assert n_ctx_bucket(None) is None
     (row,) = annotate([{"generator": "longitudinal", "n_ctx": 7022}])
-    assert row["n_bucket"] == 5000 and row["n_ctx"] == 7022
+    assert row["n_bucket"] == 10000 and row["n_ctx"] == 7022
+
+
+@pytest.mark.parametrize("count", [8, 12])
+def test_context_buckets_give_each_world_one_vote(count):
+    from heldout_bench.registry import (
+        CONTEXT_SIZES,
+        POOL_RANGE,
+        cohort_sizes_for_pool,
+        geometric_pool_sizes,
+    )
+    from oci.rounds.report import n_ctx_bucket
+
+    top = 0
+    for pool in geometric_pool_sizes(count, *POOL_RANGE):
+        sizes = cohort_sizes_for_pool(CONTEXT_SIZES, pool)
+        buckets = {n_ctx_bucket(n) for n in sizes}
+        assert len(buckets) == len(sizes)
+        top += 20000 in buckets
+    assert top >= 3

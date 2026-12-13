@@ -439,6 +439,12 @@ _LIST_PREDICATE = re.compile(r"\s+(?:is|are|was|were)\s+(?:(?:not\s+)?(?:documen
                              r"identified|known|recorded|endorsed|mentioned))\b.*$", re.I | re.S)
 
 
+_CLOSED_NEGATION = re.compile(
+    r"no\s+(?:(?:known\s+)?(?:drug\s+)?allergies|acute\s+distress|"
+    r"(?:tobacco|alcohol|drug|substance)\s+use|prior\s+(?:surgeries|surgery))\s*$", re.IGNORECASE
+)
+
+
 def _heads_list(segment: str) -> bool:
     """Whether the last negation cue in ``segment`` can govern the comma-separated items after it."""
     hits = list(re.finditer(vocab.NEGATION_CUES, segment, re.I))
@@ -448,7 +454,8 @@ def _heads_list(segment: str) -> bool:
     word = hit.group(0).lower()
     if word in ("not", "never"):
         return bool(_LIST_HEAD_NOT.match(segment, hit.start()))
-    # "in no acute distress" is a closed exam finding, not the head of a list.
+    if _CLOSED_NEGATION.match(segment, hit.start()):
+        return False
     return not (word == "no" and re.search(r"\bin\s+$", segment[:hit.start()], re.I))
 
 

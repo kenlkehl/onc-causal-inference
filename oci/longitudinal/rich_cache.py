@@ -1054,14 +1054,12 @@ class RichRecordsEpisodeStore:
 
     def select_patients(self, rng: np.random.Generator, n_ctx: int, n_q: int,
                         within_cohort_prob: float = 0.65) -> tuple[np.ndarray, str]:
-        """An episode's patients and their scope. With probability ``within_cohort_prob`` the
-        scope is one cohort (``cohort:ID``) or one cancer (``cancer:NAME``), each half the time:
-        drawn uniformly among the pools holding at least ``n_ctx + n_q`` patients, or, when none
-        does, among the largest, and ``min(n_ctx + n_q, its patients)`` patients are drawn from it
-        without replacement (so cohorts of varying size serve the requests they can hold, and
-        one-cohort episodes keep their rate at every requested size); otherwise, or when the chosen
-        pool has fewer than two patients, ``min(n_ctx + n_q, patients)`` from the whole split
-        (``split``)."""
+        """Propose one uniformly sampled cohort or cancer, or the whole split.
+
+        Draw the pool before testing capacity so a large pool cannot absorb
+        requests for smaller ones. If it cannot serve the full request, use
+        the split. Only the split's capacity can shorten a study.
+        """
         n_req = int(n_ctx + n_q)
         scope = "split"
         pool = None
@@ -1071,13 +1069,10 @@ class RichRecordsEpisodeStore:
                          for c in sorted(self.cohort_to_indices)]
             else:
                 pools = [(f"cancer:{k}", self.cancer_to_indices[k]) for k in sorted(self.cancer_to_indices)]
-            sizes = np.asarray([len(p) for _, p in pools])
-            eligible = np.flatnonzero(sizes >= n_req)
-            if not len(eligible):
-                eligible = np.flatnonzero(sizes == sizes.max())
-            scope, pool = pools[int(rng.choice(eligible))]
-            if len(pool) < 2:
-                pool, scope = None, "split"
+            if pools:
+                scope, pool = pools[int(rng.integers(len(pools)))]
+                if len(pool) < max(2, n_req):
+                    pool, scope = None, "split"
         if pool is None:
             sel = rng.choice(self.num_patients, size=min(n_req, self.num_patients), replace=False)
         else:

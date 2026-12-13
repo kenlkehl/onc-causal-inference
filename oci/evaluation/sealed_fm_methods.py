@@ -131,6 +131,36 @@ def _cat(parts: list):
     return torch.cat(parts, dim=0)
 
 
+def _merge_tables(batches, field: str, *, sort: bool):
+    """Copy the first occurrence of each key, without creating one tensor per row."""
+    import torch
+
+    keys = dict.fromkeys(key for batch in batches for key in getattr(batch, field))
+    ordered = tuple(sorted(keys) if sort else keys)
+    del keys
+    index = {key: i for i, key in enumerate(ordered)}
+    ref = batches[0].unique_embs
+    table = ref.new_empty((len(ordered), ref.shape[1]))
+    seen = bytearray(len(ordered))
+    maps = []
+    for batch in batches:
+        names = getattr(batch, field)
+        if len(names) != len(batch.unique_embs):
+            raise ValueError(f"cannot merge embeddings without {field}")
+        local = [index[key] for key in names]
+        mapping = torch.tensor(local, device=ref.device, dtype=torch.long)
+        maps.append(mapping)
+        new = []
+        for i, j in enumerate(local):
+            if not seen[j]:
+                seen[j] = 1
+                new.append(i)
+        if new:
+            rows = torch.tensor(new, device=ref.device, dtype=torch.long)
+            table.index_copy_(0, mapping[rows], batch.unique_embs[rows])
+    return table, ordered, maps
+
+
 def merge_sentence_batches(batches: list):
     """Merge one-patient ``SentenceBatch`` objects in order (sentences deduplicated, sorted by text)."""
 
@@ -143,23 +173,15 @@ def merge_sentence_batches(batches: list):
             return None
         raise ValueError("per-patient encodings disagree on sentence batches")
     ref = batches[0].unique_embs
-    first: dict[str, Any] = {}
-    for b in batches:
-        if len(b.unique_texts) != len(b.unique_embs):
-            raise ValueError("sentence batch without its texts cannot be merged")
-        for text, emb in zip(b.unique_texts, b.unique_embs):
-            first.setdefault(text, emb)
-    texts = tuple(sorted(first))
-    index = {text: i for i, text in enumerate(texts)}
+    table, texts, maps = _merge_tables(batches, "unique_texts", sort=True)
     flat, pids = [], []
     for p, b in enumerate(batches):
         if len(b.flat_idx):
-            local = torch.tensor([index[t] for t in b.unique_texts], device=ref.device, dtype=torch.long)
-            flat.append(local[b.flat_idx])
+            flat.append(maps[p][b.flat_idx])
             pids.append(torch.full_like(b.flat_idx, p))
     empty = torch.empty((0,), device=ref.device, dtype=torch.long)
     return SentenceBatch(
-        unique_embs=torch.stack([first[t] for t in texts]) if texts else ref.new_empty((0, ref.shape[1])),
+        unique_embs=table,
         flat_idx=torch.cat(flat) if flat else empty,
         patient_ids=torch.cat(pids) if pids else empty,
         num_patients=len(batches),
@@ -179,23 +201,11 @@ def merge_number_batches(batches: list):
             return None
         raise ValueError("per-patient encodings disagree on number batches")
     ref = batches[0].unique_embs
-    keys: list[str] = []
-    embs: list[Any] = []
-    index: dict[str, int] = {}
+    table, keys, maps = _merge_tables(batches, "unique_templates", sort=False)
     parts: dict[str, list] = {k: [] for k in ("flat", "values", "pids", "pos", "nidx")}
     for p, b in enumerate(batches):
-        if len(b.unique_templates) != len(b.unique_embs):
-            raise ValueError("number batch without its templates cannot be merged")
-        local = []
-        for key, emb in zip(b.unique_templates, b.unique_embs):
-            if key not in index:
-                index[key] = len(keys)
-                keys.append(key)
-                embs.append(emb)
-            local.append(index[key])
         if len(b.flat_emb_idx):
-            local_t = torch.tensor(local, device=ref.device, dtype=torch.long)
-            parts["flat"].append(local_t[b.flat_emb_idx])
+            parts["flat"].append(maps[p][b.flat_emb_idx])
             parts["values"].append(b.values)
             parts["pids"].append(torch.full_like(b.flat_emb_idx, p))
             parts["pos"].append(b.note_pos)
@@ -205,7 +215,7 @@ def merge_number_batches(batches: list):
         return torch.cat(parts[name]) if parts[name] else torch.empty((0,), device=ref.device, dtype=dtype)
 
     return NumberMentionBatch(
-        unique_embs=torch.stack(embs) if embs else ref.new_empty((0, ref.shape[1])),
+        unique_embs=table,
         flat_emb_idx=cat("flat", torch.long),
         values=cat("values", torch.float32),
         patient_ids=cat("pids", torch.long),
@@ -329,7 +339,9 @@ class PatientEncodingCache:
     The backbone encodes each patient on ``device``; the cache holds the encodings in host
     memory, merges a cohort's there, and returns the cohort's features on ``device`` except its
     note stream, which stays on the host for the temporal encoder to move one block of patients
-    at a time. Every copy is exact, so features equal those of encodings kept on the device.
+    at a time. Large embedding tables also stay on the host for blockwise projection.
+    The representation stays fp32. Ranking a large sentence pool on CPU may round
+    near-tied distances differently from GPU ranking.
     """
 
     def __init__(self, backbone, tokenizer, device: str, cfg, *, need_note_stream: bool):
@@ -384,7 +396,15 @@ class PatientEncodingCache:
             if pid not in self.cache:
                 self.cache[pid] = self.encode_patient(row)
             parts.append(self.cache[pid])
+        from oci.longitudinal.model import MAXSIM_BLOCK
+
         merged = merge_precomputed(parts)
+        # Protect standard sealed runs too, including explicit-feature baselines.
+        # Keep small tables resident for the ordinary fast path.
+        host_embeddings = host_embeddings or any(
+            batch is not None and len(batch.unique_embs) > MAXSIM_BLOCK
+            for batch in (merged.sb_all, merged.sb_latest, merged.nb)
+        )
         if not self.retain_patients:
             # Single-cohort prediction needs only the merged tensors from here on.
             self.cache.clear()
@@ -715,8 +735,10 @@ class MultimodalTabularPFNMethod:
         X_ctx, X_q, _ = assemble_explicit_features_from_precomputed(
             pre, 0, n, n, total, self.model.feature_cfg, include_struct=not notes_only
         )
+        note_stream = pre.note_stream
+        del pre
         Z_ctx, Z_q = multimodal_pfn_learned_columns(
-            self.model, rows, pre.note_stream, n, total - n, notes_only=notes_only,
+            self.model, rows, note_stream, n, total - n, notes_only=notes_only,
             uses_note_stream=self.uses_note_stream,
         )
         return X_ctx, X_q, Z_ctx, Z_q

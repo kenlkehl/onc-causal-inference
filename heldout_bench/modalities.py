@@ -929,6 +929,8 @@ def observed_features(table: pd.DataFrame, patients: list[PatientRecord]) -> pd.
             row[lab] = rec.labs_on(day)[LABS[lab].component]
         weights = [(e["day_from_index"], e["weight_kg"]) for e in rec.vitals]
         row["weight_kg"] = weights[-1][1]
+        row["weight_loss_pct"] = weight_loss_pct_on(rec.weight_loss_pct, rec.final_visit)
+        row["weight_loss"] = row["weight_loss_pct"] > WEIGHT_LOSS_THRESHOLD
         row["ecog"] = float(rec.ecog_by_day[rec.final_visit])
 
         age, male = float(table["age"].iat[i]), bool(table["male"].iat[i])

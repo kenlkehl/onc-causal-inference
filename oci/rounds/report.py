@@ -34,17 +34,17 @@ nested index treats them as independent top-level clusters, an approximation to 
 programs-by-worlds design.
 
 Secondary breakdowns (``groups``) per source by tag, DL bucket, P bucket, and context-size
-bucket (``n:``: the largest :data:`N_CTX_BUCKET_EDGES` value at or below a cohort's size, so
-``n:5000`` holds cohorts of 5,000 to 9,999 rows; heldout corpora differ in size, and their
+bucket (exact through 800 and upper-inclusive above it, so
+``n:5000`` holds 2,001 through 5,000 rows. Held-out corpora differ in size and their
 whole-pool cohorts fall between the grid sizes), and, where a source has more than one value, by generator (``gen:``), heldout_bench
 arm (``arm:``), and draw source (``draw:``: ``program`` or ``designed``), plus the designed
 draws' mechanism families (``mech:``, as in :mod:`oci.evaluation.sealed_report`).
 Secondary cells (``cell:``) and the SES-barrier equity strata (``equity:``) are summarized
 on their own, never pooled with primary cells. The in-prior versus held-out gap compares a
 model's last training-time ``eval_cate_rmse`` (its run's ``metrics.jsonl``) with its
-held-out ``cate_rmse`` in the context-size bucket of the run's evaluation context size
+held-out ``cate_rmse`` at exactly the evaluation context size
 (``eval_context_size`` in its ``train_args.json``), and is omitted when no held-out cohort
-falls in that bucket. Designer and challenger feedback (:func:`feedback_markdown`) holds only the
+has that size. Designer and challenger feedback (:func:`feedback_markdown`) holds only the
 source, tag, DL-bucket, P-bucket, and context-size aggregates, never spec contents, hashes,
 or cohort identifiers.
 
@@ -103,7 +103,7 @@ STANDARD = "standard"
 SLICES = (("tag", "tag", False), ("dl_bucket", "dl", False), ("p_bucket", "p", False), ("n_bucket", "n", False),
           ("generator", "gen", True), ("arm", "arm", True), ("draw", "draw", True),
           ("mechanism_family", "mech", False))
-#: Lower edges of the context-size buckets (``n:`` groups): the rounds' tabular grid and the
+#: Upper edges of the context-size buckets (``n:`` groups): the rounds' tabular grid and the
 #: heldout_bench grid, up to the largest corpus pool.
 N_CTX_BUCKET_EDGES = (50, 100, 200, 400, 800, 2000, 5000, 10000, 20000)
 #: Group prefixes the designer and challenger feedback shows.
@@ -118,13 +118,11 @@ def is_primary(record: Mapping[str, Any]) -> bool:
 
 
 def n_ctx_bucket(n_ctx: Any) -> int | None:
-    """The largest :data:`N_CTX_BUCKET_EDGES` value at or below ``n_ctx`` (the size itself
-    below the smallest edge; ``None`` without a size)."""
-
+    """Exact sizes through 800, then the inclusive upper edge used by the sealed report."""
     if n_ctx is None:
         return None
     n = int(n_ctx)
-    return max((e for e in N_CTX_BUCKET_EDGES if e <= n), default=n)
+    return n if n <= 800 else next((edge for edge in N_CTX_BUCKET_EDGES if n <= edge), n)
 
 
 def annotate(records: Sequence[Mapping[str, Any]], spec_index: Mapping[str, Mapping[str, Any]] | None = None
@@ -342,8 +340,9 @@ def summarize_round(
         size = metrics.get("eval_context_size")
         if "eval_cate_rmse" not in metrics or size is None:
             continue
-        entry = groups.get(f"{metrics['source']}:n:{n_ctx_bucket(size)}", {}).get(name)
-        held = (entry or {}).get("cate_rmse", {}).get("mean") if entry else None
+        matched = [r["cate_rmse"] for r in rows if r["source"] == metrics["source"] and r["method"] == name
+                   and r.get("n_ctx") is not None and int(r["n_ctx"]) == int(size) and r.get("cate_rmse") is not None]
+        held = sum(matched) / len(matched) if matched else None
         if held is not None:
             gap[name] = {"in_prior_cate_rmse": metrics["eval_cate_rmse"], "heldout_cate_rmse": held,
                          "gap": held - float(metrics["eval_cate_rmse"]), "n_ctx": int(size)}

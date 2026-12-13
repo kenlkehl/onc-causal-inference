@@ -655,13 +655,8 @@ def test_weight_loss_is_stated_as_it_stands_on_each_notes_day(worlds, generator)
     for i, record in enumerate(world.patients):
         pct = record.weight_loss_pct
         onset = weight_loss_onset_day(pct)
-        # The longitudinal deficit is the one at the index; the notes_only percentage and deficit are the ones
-        # its notes state (the final oncology note's day).
-        if generator == "notes_only":
-            assert table["weight_loss_pct"].iat[i] == weight_loss_pct_on(pct, record.final_visit)
-            assert bool(table["weight_loss"].iat[i]) == (weight_loss_pct_on(pct, record.final_visit) > 5.0)
-        else:
-            assert bool(table["weight_loss"].iat[i]) == (pct > 5.0)
+        assert table["weight_loss_pct"].iat[i] == weight_loss_pct_on(pct, record.final_visit)
+        assert bool(table["weight_loss"].iat[i]) == (weight_loss_pct_on(pct, record.final_visit) > 5.0)
         if i >= 120:
             continue
         plan = build_plan(world, i, f"p{i}", np.random.default_rng(i))
@@ -701,3 +696,23 @@ def test_weight_loss_is_stated_as_it_stands_on_each_notes_day(worlds, generator)
         assert any("has this finding: unintentional weight loss" in p
                    for p in problems_for(plan, late.index, result))
     assert found > 0
+
+def test_observed_weight_loss_stops_at_final_visit(worlds):
+    from copy import deepcopy
+
+    from heldout_bench.modalities import notes_only_table, observed_features
+    from heldout_bench.world import add_derived
+
+    world = worlds["longitudinal"]
+    rec = deepcopy(next(p for p in world.patients if p.final_visit <= -4))
+    rec.weight_loss_pct = 5.1
+    table = world.table.iloc[:1].copy()
+    table["weight_loss"] = True
+    table["weight_loss_pct"] = 5.1
+    obs = observed_features(table, [rec])
+    table[obs.columns] = obs
+    add_derived(table)
+    notes = notes_only_table(table, [rec])
+    assert not table["weight_loss"].iat[0]
+    for key in ("weight_loss_pct", "weight_loss", "frailty_count", "frailty_index"):
+        assert table[key].iat[0] == notes[key].iat[0]

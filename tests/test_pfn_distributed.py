@@ -28,6 +28,7 @@ def _train(root: Path, group: TrainingGroup, device: str):
     train_multimodal_pfn(**_common_kwargs(
         out / "mm", root / "tab_init", root / "tiny_bert", group=group, device=device,
         steps=3, tabular_freeze_steps=1, multimodal_prob=0.5, temporal_lr=2e-5, tabular_lr=1e-5,
+        multimodal_notes_only_prob=1.0, detach_head_on_notes_only=True, num_workers=int(group.size > 1),
         eval_every=3, eval_step_zero=True, tabular_eval_studies=2, tabular_eval_context=32,
         tabular_eval_features=14, eval_query_size=8,
     ))
@@ -51,7 +52,12 @@ def _worker(root: Path, device: str):
                     reason="CPU distributed backend unavailable")
 def test_torchrun_matches_single_process(tmp_path):
     _tiny_setup(tmp_path)
-    _train(tmp_path, TrainingGroup(), "cpu")
+    threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        _train(tmp_path, TrainingGroup(), "cpu")
+    finally:
+        torch.set_num_threads(threads)
     subprocess.run(
         [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2",
          "-m", "tests.test_pfn_distributed", str(tmp_path), "cpu"],
@@ -69,10 +75,12 @@ def test_torchrun_matches_single_process(tmp_path):
         assert single["optimizer"]["state"].keys() == multi["optimizer"]["state"].keys()
         logs = [[json.loads(s) for s in (p / "metrics.jsonl").read_text().splitlines()] for p in runs]
         assert len(logs[0]) == len(logs[1]) == (2 if stage == "tab" else 5)
+        if stage == "mm":
+            assert any(row.get("n_head_detached_micros", 0) for row in logs[1])
         for expected, actual in zip(*logs):
             assert (expected.get("event"), expected["step"]) == (actual.get("event"), actual["step"])
             for key in ("loss", "mean_p", "mean_n_ctx", "mm_loss", "tab_loss", "valid_micros",
-                        "mean_mm_n", "mean_tab_n", "tabular_head_frozen", "tab_cate_rmse", "eval_cate_rmse"):
+                        "mean_mm_n", "mean_tab_n", "n_head_detached_micros", "anchor_loss", "tabular_head_frozen", "tab_cate_rmse", "eval_cate_rmse"):
                 if expected.get(key) is not None:
                     assert actual[key] == pytest.approx(expected[key], abs=1e-5)
 
@@ -83,6 +91,7 @@ def test_torchrun_matches_single_process(tmp_path):
     result = train_multimodal_pfn(**_common_kwargs(
         distributed / "mm", tmp_path / "tab_init", tmp_path / "tiny_bert", resume=True, steps=4,
         tabular_freeze_steps=1, multimodal_prob=0.5, temporal_lr=2e-5, tabular_lr=1e-5,
+        multimodal_notes_only_prob=1.0, detach_head_on_notes_only=True,
     ))
     assert result["step"] == 4
     for stage, step in [("tab", 3), ("mm", 4)]:

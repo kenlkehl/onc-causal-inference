@@ -1340,3 +1340,10 @@ def test_record_named_programs_are_deferred_to_stream_c(tmp_path):
         load_library(path, use_cache=False)
     with pytest.raises(pr.ProfileError, match="Stream C"):
         pr.profile_library(path, round_number=2, label="x", settings=TINY, p_buckets=BUCKETS)
+
+
+def test_stream_b_profile_uses_training_context_cap_before_adding_queries():
+    mm = pr.multimodal_preset(1)
+    assert mm["simulated_max_context"] == 5000
+    sizes = pr.stream_b_sizes(mm, pr.ProfileSettings(stream_b_episodes=1000))
+    assert 4500 < max(sizes) - mm["query_size"] <= 5000

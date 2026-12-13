@@ -11,14 +11,11 @@ and, per context size N and feature count P, times one study's synthesis (CPU, t
 prior without the program library so P is the requested count), one training forward and
 backward pass (the training loss, in train mode, with the model's gradient checkpointing), and
 one sealed-style inference (full-context prediction plus the 5-fold cross-fitted nuisances).
-``multimodal`` measures the two GPU-heavy parts of a Stage-3 pass separately: the temporal
-encoder (the preset's ``MultimodalPFNConfig``, random weights) on a synthetic host-resident note
-stream of ``--notes`` notes, ``--units`` chunk embeddings, and ``--mentions-per-unit`` numeric
-mentions per patient (the preset's ``encoder_grad_patients`` in training; notes only, so the
-structured-event encoders are not timed), and the tabular head at ``--head-features`` columns
-(the explicit features plus the learned ones) on a prior study. With gradient checkpointing the
-encoder's activations do not stay alive into the head, so a pass's peak is about the larger of
-the two peaks, and its time about their sum. Each cell records peak allocated GPU memory, seconds, and host RSS; a cell that runs
+``multimodal`` measures a connected Stage 3 warmup pass through the temporal encoder and
+the hybrid head, including the preset's auxiliary learned-column loss. It also times the
+encoder and tabular head separately. Synthetic notes have a heavy-tailed mention count per
+note. The explicit columns are simulated, so timings exclude record assembly, structured
+events, and optimizer state. Each cell records peak GPU allocation, seconds and host RSS. A cell that runs
 out of GPU memory is recorded as ``oom`` and the later, larger cells of that P are skipped.
 
 The projection fits seconds per training episode as ``a + b N + c N^2`` over the measured sizes
@@ -81,8 +78,7 @@ def _peak_gib(torch, device) -> float | None:
 
 
 def fit_quadratic(sizes: list[int], seconds: list[float]) -> tuple[float, float, float] | None:
-    """Least-squares ``a + b N + c N^2`` (non-negative ``c`` when the data allow; ``None`` with
-    fewer than two points)."""
+    """Least-squares ``a + b N + c N^2`` with nonnegative curvature. Return ``None`` with fewer than two points."""
 
     if len(sizes) < 2:
         return None
@@ -90,6 +86,9 @@ def fit_quadratic(sizes: list[int], seconds: list[float]) -> tuple[float, float,
     t = np.asarray(seconds, dtype=np.float64)
     cols = [np.ones_like(n), n, n**2] if len(sizes) >= 3 else [np.ones_like(n), n**2]
     coef, *_ = np.linalg.lstsq(np.stack(cols, axis=1), t, rcond=None)
+    if coef[-1] < 0:
+        linear, *_ = np.linalg.lstsq(np.stack([np.ones_like(n), n], axis=1), t, rcond=None)
+        return float(linear[0]), float(linear[1]), 0.0
     if len(sizes) >= 3:
         return float(coef[0]), float(coef[1]), float(coef[2])
     return float(coef[0]), 0.0, float(coef[1])
@@ -296,6 +295,11 @@ def synthetic_note_stream(n_patients: int, *, notes: int, units: int, mentions: 
         local = (np.arange(per_patient, dtype=np.int64) * notes) // max(per_patient, 1)
         return torch.from_numpy((base[:, None] + local[None, :]).reshape(-1))
 
+    # Keep a fixed patient total while concentrating mentions in a few long notes.
+    # Group by note as in the real caches, without materializing a patient x mention x note matrix.
+    weights = rng.pareto(1.5, size=(n_patients, notes)) + 1
+    counts = rng.multinomial(mentions, weights / weights.sum(axis=1, keepdims=True))
+    mention_ids = np.repeat(np.arange(total, dtype=np.int64), counts.ravel())
     gen = torch.Generator().manual_seed(seed)
     return NoteNumericStreamData(
         note_embs=torch.randn(total, dim, generator=gen),
@@ -304,7 +308,7 @@ def synthetic_note_stream(n_patients: int, *, notes: int, units: int, mentions: 
         note_lengths=[notes] * n_patients,
         mention_ctx=torch.randn(n_patients * mentions, dim, generator=gen).half(),
         mention_vals=torch.randn(n_patients * mentions, generator=gen),
-        mention_note_idx=note_index(mentions),
+        mention_note_idx=torch.from_numpy(mention_ids),
         chunk_embs=torch.randn(n_patients * units, dim, generator=gen).half(),
         chunk_note_idx=note_index(units),
         note_type_ids=torch.from_numpy(rng.integers(0, 15, size=total)),
@@ -315,14 +319,43 @@ def stream_host_gib(n_patients: int, *, notes: int, units: int, mentions: int, d
     return n_patients * (notes * (dim * 4 + 12 + 8) + units * (dim * 2 + 8) + mentions * (dim * 2 + 12)) / 2**30
 
 
+def _connected_pass(model, stream, ep, n, device, precision, grad_patients, aux_weight, floor, seed, screen):
+    """Time one real training graph with simulated explicit columns and cached notes."""
+    import torch
+
+    from oci.longitudinal.multimodal_pfn import _backward_study, _SequentialAux
+
+    def tensor(key):
+        return torch.as_tensor(ep[key], device=device, dtype=torch.float32)
+
+    x = tensor("X").masked_fill(tensor("M").bool(), float("nan"))
+    oracle = torch.stack([tensor("true_y0")[n:], tensor("true_y1")[n:]], dim=1)
+    prop = tensor("true_propensity")[n:]
+    aux = _SequentialAux() if aux_weight else None
+    ol, pl, sc, memory = model.forward_notes_only_from_explicit(
+        x[:n], x[n:], stream.slice_patients(0, n), stream.slice_patients(n, len(x)),
+        tensor("t")[:n], tensor("y")[:n], precision=precision, aux_z_collector=aux,
+        encoder_grad_patients=grad_patients, encoder_grad_seed=seed, learned_gate_floor=floor,
+        always_screen_learned_cols=screen,
+    )
+    del memory
+    loss, _ = model.tabular_head.loss_components(ol, pl, sc, oracle, prop, true_roles=None)
+    logged = []
+    if not _backward_study(model, loss, aux, oracle, prop, aux_weight, 1, logged) or (aux_weight and not logged):
+        raise RuntimeError("Connected profile did not complete a finite training pass")
+    return logged[0] if logged else None
+
+
 def profile_multimodal(args) -> dict[str, Any]:
     from dataclasses import replace
+    from types import SimpleNamespace
 
     import torch
 
     from oci.evaluation.pfn_inference import tabular_pfn_predictor
     from oci.longitudinal.multimodal_pfn import (
-        StructuredTemporalEncoder,
+        MultimodalTabularPFN,
+        _temporary_freeze_tabular_head,
         model_config_from_args,
         parse_train_args,
     )
@@ -342,10 +375,19 @@ def profile_multimodal(args) -> dict[str, Any]:
         args.encoder_grad_patients or None)
     query = int(train.get("rich_query_size", train["query_size"]))
     torch.manual_seed(0)
-    encoder = StructuredTemporalEncoder(cfg).to(device)
+    explicit = args.head_features - cfg.learned_temporal_dim
+    if explicit < 1:
+        raise ValueError("--head-features must exceed the learned temporal width")
     tab = get_tab_preset(args.tabular_preset)
     prior = replace(PriorConfig(**{**tab["prior"], "library_path": None}), design_split="train")
     head = SparseTabularCausalPFN(TabularModelConfig(**tab["model"])).to(device)
+    # Precomputed features bypass the text backbone in this pass.
+    model = MultimodalTabularPFN(torch.nn.Identity(), SimpleNamespace(pad_token="[PAD]"), head, cfg).to(device)
+    encoder = model.temporal_encoder
+    aux_weight = float(train.get("aux_z_loss_weight", 0.0))
+    floor = float(train.get("learned_gate_floor", 0.0))
+    freeze = cfg.freeze_tabular_head or int(train.get("tabular_freeze_steps", 0)) > 0
+    screen = True if train.get("screen_learned_during_warmup_only") and train.get("temporal_warmup_steps") else None
     predictor = tabular_pfn_predictor(head, device)
     report = _base_report("multimodal", args.preset, torch, device, args.num_workers)
     report["run"] = {"min_context_size": train["min_context_size"], "context_size": train["context_size"],
@@ -367,7 +409,29 @@ def profile_multimodal(args) -> dict[str, Any]:
                 continue
             stream = synthetic_note_stream(n + query, notes=args.notes, units=units, mentions=mentions,
                                            dim=cfg.note_hidden_dim, seed=n + units)
+            cell["max_mentions_per_note"] = int(torch.bincount(stream.mention_note_idx, minlength=1).max())
+            cell["aux_z_weight"] = aux_weight
+            cell["warmup_head_frozen"] = freeze
+            phase = "connected"
             try:
+                ep = sample_tabular_study(2 * (1000 + n), n + query, num_features=explicit, prior=prior)
+                for rep in range(args.repeats):
+                    model.train()
+                    model.zero_grad(set_to_none=True)
+                    _reset_peak(torch, device)
+                    _sync(torch, device)
+                    t0 = time.perf_counter()
+                    with _temporary_freeze_tabular_head(model, freeze):
+                        cell["aux_z_loss"] = _connected_pass(
+                            model, stream, ep, n, device, args.precision, grad_patients, aux_weight, floor,
+                            1000 + rep, screen,
+                        )
+                    _sync(torch, device)
+                    cell["train_s"] = time.perf_counter() - t0
+                    cell["train_peak_gib"] = _peak_gib(torch, device)
+                del ep
+                model.zero_grad(set_to_none=True)
+                phase = "encoder"
                 for rep in range(args.repeats):
                     encoder.train()
                     encoder.zero_grad(set_to_none=True)
@@ -395,23 +459,25 @@ def profile_multimodal(args) -> dict[str, Any]:
                 cell["encoder_infer_s"] = time.perf_counter() - t0
                 cell["encoder_infer_peak_gib"] = _peak_gib(torch, device)
             except torch.cuda.OutOfMemoryError:
-                cell["status"] = "oom (encoder)"
-                encoder.zero_grad(set_to_none=True)
+                cell["status"] = f"oom ({phase})"
+                model.zero_grad(set_to_none=True)
                 oom = True
             cell["rss_gib"] = host_rss_gib()
             del stream
             gc.collect()
             if not oom:
                 head_cell: dict[str, Any] = {}
+                # The isolated baseline always measures trainable tabular parameters.
+                if cfg.freeze_tabular_head:
+                    head.requires_grad_(True)
                 oom = _tabular_cell(head_cell, head, predictor, prior, n, args.head_features, query, device, args.repeats)
+                if cfg.freeze_tabular_head:
+                    head.requires_grad_(False)
                 cell.update({f"head_{k}": v for k, v in head_cell.items() if k != "status"})
                 if oom:
                     cell["status"] = "oom (head)"
                 else:
                     cell["synth_s"] = head_cell["synth_s"]
-                    cell["train_s"] = cell["encoder_train_s"] + head_cell["train_s"]
-                    cell["train_peak_gib"] = max(cell["encoder_train_peak_gib"] or 0.0, head_cell["train_peak_gib"] or 0.0) \
-                        if device.type == "cuda" else None
                     cell["infer_s"] = cell["encoder_infer_s"] + head_cell["infer_s"]
                     cell["infer_peak_gib"] = max(cell["encoder_infer_peak_gib"] or 0.0, head_cell["infer_peak_gib"] or 0.0) \
                         if device.type == "cuda" else None

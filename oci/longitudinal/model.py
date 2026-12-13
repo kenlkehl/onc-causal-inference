@@ -866,6 +866,16 @@ class SentenceBatch:
     num_patients: int
     unique_texts: tuple[str, ...] = ()
 
+    def compact(self) -> "SentenceBatch":
+        """Keep only embeddings used by these occurrences, in original table order."""
+        used, inverse = torch.unique(self.flat_idx, sorted=True, return_inverse=True)
+        if len(used) == len(self.unique_embs):
+            return self
+        return SentenceBatch(
+            self.unique_embs[used.to(self.unique_embs.device)], inverse, self.patient_ids, self.num_patients,
+            tuple(self.unique_texts[i] for i in used.tolist()) if self.unique_texts else (),
+        )
+
     @classmethod
     def concat(cls, batches):
         """Merge chunked SentenceBatch objects while preserving canonical deduplicated order."""
