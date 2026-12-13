@@ -447,6 +447,35 @@ def test_qc_flags_dates_scores_voice_and_reason(patients):
     assert not check_note(plan, raw, truth).checks["phone_reason"]
 
 
+def test_joined_gemma_markers_restore_only_missing_line_breaks():
+    keys = ["findings", "impression"]
+    text = "<<<findings>>>\nNo change.<<<impression>>>\nStable.<<<end>>>"
+    sections, errors = parse_sections(text, keys)
+    assert not errors and sections == {"findings": "No change.", "impression": "Stable."}
+    assert parse_sections("<<<call>>>\nCall back?<<<end>>>", ["call"])[0] == {"call": "Call back?"}
+    for bad in (
+        text.removesuffix("<<<end>>>"),
+        text.removesuffix(">"),
+        text + "\nMore words.",
+        text.replace("Stable.", ""),
+        text.replace(".<<<impression>>>", " <<<impression>>>"),
+        text.replace("<<<impression>>>", "<<<other>>>"),
+        text.replace("<<<impression>>>", "<<<findings>>>"),
+        text.replace("<<<impression>>>\n", "<<<impression>>> "),
+        text.replace("change.", "change.<<<extra>>>\nMore."),
+    ):
+        assert parse_sections(bad, keys)[0] is None
+    assert parse_sections(text, keys[::-1])[0] is None
+
+
+def test_qc_checks_content_after_restoring_line_breaks(patients):
+    _, plan, truth = find(patients, lambda sim, p: p.note_type == "oncology_progress")
+    key = plan.narrative_sections[0].key
+    raw = inject(fake(plan), key, "Seen on March 3.")
+    result = check_note(plan, raw.replace(".\n<<<", ".<<<"), truth)
+    assert result.checks["structure"] and not result.checks["calendar_dates"]
+
+
 def test_qc_flags_structure_failures(patients):
     sim, plan, truth = find(patients, lambda sim, p: len(p.narrative_sections) >= 2)
     raw = fake(plan)

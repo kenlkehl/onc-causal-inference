@@ -20,6 +20,9 @@ CODE_CHECKS = ("copied_verbatim", "imported_exact", "code_study_terms")
 #: A section marker at the start of a line: ``<<<key>>>``, or ``<<<key>>`` (some writers drop the last bracket),
 #: optionally followed by the start of the section's text on the same line.
 MARKER = re.compile(r"^[ \t]*<<<\s*([a-z_]+)\s*>>>?[ \t]*", re.MULTILINE)
+# Gemma sometimes joins a full marker to the previous sentence. Restore only
+# the missing line break. Never manufacture a marker or infer an ending.
+_JOINED_MARKER = re.compile(r"(?<=[.!?])(?=<<<[a-z_]+>>>[ \t]*(?:\r?\n|\Z))")
 END_KEY = "end"
 _REASONING = re.compile(r"<(think|reasoning)>.*?</\1>", re.DOTALL | re.IGNORECASE)
 _FENCE = re.compile(r"^\s*```[a-zA-Z0-9_-]*\s*\n(.*?)\n\s*```\s*$", re.DOTALL)
@@ -228,12 +231,14 @@ def _drop_title_heading(body: str, title: str | None) -> str:
 
 def parse_sections(raw: str, keys: list[str], titles: dict | None = None) -> tuple[dict | None, list[str]]:
     """Split a writer response at ``<<<key>>>`` markers (:data:`MARKER`: ``<<<key>>`` and text after
-    the marker on its line are accepted); every key once, then ``<<<end>>>``. With ``titles``
+    the marker on its line are accepted). A complete marker ending a line may immediately
+    follow sentence punctuation. Require every key once in order, then ``<<<end>>>``. With ``titles``
     (key to section title), a leading heading that repeats a section's title is dropped."""
     text = _REASONING.sub("", raw or "").strip()
     fence = _FENCE.match(text)
     if fence:
         text = fence.group(1).strip()
+    text = _JOINED_MARKER.sub("\n", text)
     marks = list(MARKER.finditer(text))
     problems = []
     if not marks:
@@ -270,6 +275,8 @@ def parse_sections(raw: str, keys: list[str], titles: dict | None = None) -> tup
     for key, body in found.items():
         if "<<<" in body or ">>>" in body:
             problems.append(f"section {key} contains a marker fragment")
+    if not problems and order != [*keys, END_KEY]:
+        problems.append("sections are out of order")
     return (found if not problems else None), problems
 
 

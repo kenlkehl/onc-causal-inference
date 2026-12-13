@@ -87,6 +87,61 @@ drop rate across cohorts is low.
   both writers before scaling. Only synthetic chart content enters generation.
   Writer IDs and latent patient state never become PFN inputs.
 
+## Optional eight-GPU B200 pilot
+
+The [A4 Spot launcher](../../scripts/stream_c_b200_spot.py) defaults to a
+read-only inventory and command preview. On December 13 the `profile-notes`
+project listed nine US zones for `a4-highgpu-8g` and a regional preemptible
+B200 quota of 128. Actual free capacity can be lower. The script has been
+tested with simulated allocation outcomes and a live inventory query only.
+
+```bash
+python scripts/stream_c_b200_spot.py
+```
+
+Adding `--launch` requests **one paid Spot VM**. The defaults are 12 passes
+through the US zone list and a 60-minute VM lifetime including startup.
+Use `--zones us-west2-c us-central1-b us-east1-d` to restrict or prioritize
+locations, `--sweeps` to limit passes and `--minutes` for the runtime limit.
+Each request completes before the next one starts. After a pass with no
+capacity, the launcher waits with increasing backoff and jitter and rotates
+the first zone. It stops on success, a pre-existing VM, quota or permission
+errors, and ambiguous failures. After an interruption check for the VM
+before restarting. Run only one launcher for this project at a time.
+
+The VM uses the default VPC, one gVNIC, a CUDA Ubuntu Advanced Compute Image
+and a disposable Hyperdisk. The eight writers run independently within one
+host. This configuration assumes the single network interface is sufficient
+in the target project. No multi-host networking or firewall rules are created.
+See [Google's A4 provisioning guide](https://docs.cloud.google.com/compute/docs/gpus/create-gpu-vm-a3u-a4).
+The launcher prints an SSH forwarding command and an early deletion command.
+Forward the ports, check `/var/log/stream-c.log` and the per-GPU logs
+`/var/log/stream-c-gpu-N.log` on the VM, and verify all eight local endpoints
+before starting any generation.
+
+```bash
+for port in {18800..18807}; do curl -fsS "http://127.0.0.1:$port/v1/models" || break; done
+```
+
+For a separately authorized pilot, the first four ports serve Nemotron
+and the last four serve Gemma. Setting `STREAM_C_B200=1` points the generator
+to these ports with 192 workers by default. Keep the output on durable
+storage outside the VM. If the VM is reclaimed, reacquire it and rerun
+the same command with the same output directory after restoring the tunnel.
+
+```bash
+STREAM_C_B200=1 PILOT_N=100 OUTPUT=artifacts/rich_records/a4_pilot scripts/generate_stream_c.sh pilot
+python scripts/report_stream_c_pilot.py artifacts/rich_records/a4_pilot
+```
+
+At the [Iowa Spot price](https://cloud.google.com/spot-vms/pricing?hl=en)
+of $43.5968 per VM-hour, matching the original $5,687 G4 projection requires
+about 1,687 attempted charts per billed hour across all eight GPUs. Compare
+the same patient mix and QC version on both machine types. Measure cost per
+retained chart as well as completion tokens per dollar, including model
+startup, interruptions, retries and idle time. The original G4 pilot predates
+the Gemma parser correction, so it gives a provisional threshold.
+
 ## Training
 
 The reference chart's documented values determine the potential risks and the

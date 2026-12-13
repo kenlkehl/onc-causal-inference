@@ -56,11 +56,35 @@ Both original rejected **notes** passed an offline recheck. Rendering had
 stopped at the failure, so the two incomplete charts remain excluded. The
 original manifest and QC limit are unchanged.
 
-Gemma omitted the required `<<<end>>>` marker on 152 first responses. Its
-server reported zero length-limit stops. Prompt and output-format testing
-should target that specific failure before scaling. Keep checking the end
-marker to catch incomplete responses. The writer comparison uses different
-patients and should not be interpreted as a head-to-head quality ranking.
+### Follow-up on Gemma formatting
+
+The parser reported 152 missing end markers on Gemma's first responses.
+Inspection of the cached responses corrected that diagnosis. **150 had a
+complete `<<<end>>>` immediately after sentence punctuation.** Some intermediate
+section markers were joined to the preceding sentence too. Only two outputs
+actually lacked the end marker. The server reported zero length-limit stops.
+
+The parser now restores a line break before a complete marker that follows
+sentence punctuation and ends a line. It requires the expected sections once
+each in order, a real end marker and all the existing content checks. With
+the original histories and transportation rules held fixed, replaying all
+1,590 responses produced the following comparison.
+
+| Gemma first responses | Original parser | Updated parser |
+|---|---:|---:|
+| Failed structure | 152 | 2 |
+| Passed all checks | 489 / 656 (74.5%) | 636 / 656 (97.0%) |
+| Required another request | 167 | 20 |
+
+Three recovered responses failed other checks. No previously accepted
+response failed under the new parser. Nemotron's first-pass count changed
+from 625 to 626 of 673. The 147 recovered Gemma notes accounted for 152
+subsequent requests, or 17.7% of the original 859 calls. This is a replay
+estimate. Accepting a different first response can change the prompts for
+later notes. The two models wrote different charts, so these results measure
+the parser change within each writer. They cannot establish comparative
+clinical quality. The production cost calculation below retains the original
+measurements pending another live pilot.
 
 The local pilot is under `artifacts/rich_records/mixed_pilot_2026-12-13`.
 The manifest's record file hashes verified. The generator digest predates
