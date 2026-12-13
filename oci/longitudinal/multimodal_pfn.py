@@ -139,6 +139,7 @@ from .events import (
     vital_vector,
 )
 from .model import (
+    MAXSIM_BLOCK,
     _BIDIRECTIONAL_MODELS,
     ArmScale,
     CrossModalTimeline,
@@ -594,7 +595,7 @@ def slice_sentence_batch(sb: SentenceBatch, start: int, end: int) -> SentenceBat
         )
     used_uniq, inv = torch.unique(sub_flat, sorted=True, return_inverse=True)
     return SentenceBatch(
-        unique_embs=sb.unique_embs[used_uniq],
+        unique_embs=sb.unique_embs[used_uniq.to(sb.unique_embs.device)],
         flat_idx=inv,
         patient_ids=sub_pat,
         num_patients=end - start,
@@ -921,6 +922,9 @@ def assemble_explicit_features_from_precomputed(
                 ctx_parts.append(sl_c)
                 q_parts.append(sl_q)
                 names.extend(f"sent_latest_km_{i}" for i in range(sl_c.shape[1]))
+                del ctx_lat, q_lat
+        # Release the indexed embedding tables before slicing the number tables.
+        del ctx_sb, q_sb
 
     if cfg.num_km_k > 0:
         if pre.nb is None:
@@ -934,6 +938,7 @@ def assemble_explicit_features_from_precomputed(
         ctx_parts.append(n_c)
         q_parts.append(n_q)
         names.extend(f"num_km_{i}" for i in range(n_c.shape[1]))
+        del ctx_nb, q_nb
 
     if cfg.lex_svd_dim > 0:
         if pre.lex_raw is None:
@@ -977,10 +982,6 @@ def assemble_explicit_features_from_precomputed(
     X_ctx = torch.cat(ctx_parts, dim=1)
     X_q = torch.cat(q_parts, dim=1)
     return X_ctx, X_q, names
-
-
-#: Sentence occurrences scored at a time by the rich preset's SentKM MaxSim (about 128 MB at K=256).
-MAXSIM_BLOCK = 131072
 
 
 def feature_cfg_encode_kwargs(cfg: ExplicitFeatureConfig) -> dict:
@@ -1908,6 +1909,7 @@ class MultimodalTabularPFN(nn.Module):
         M_exp_q: torch.Tensor | None = None,
         always_screen_learned_cols: bool | None = None,
         learned_gate_floor: float = 0.0,
+        inference_batch_size: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, ArmScale, TabularMemory]:
         """Exact differentiable ``SparseTabularCausalPFN`` forward preserving gradients into ``Z``.
 
@@ -2486,32 +2488,37 @@ class MultimodalTabularPFN(nn.Module):
                 g_ptau=g_ptau,
             )
 
-            ctx_slots = head._build_patient_slots(X_s, X2_s, M_s, mem, X_sat=X_sat, M_c=M_c)
-            context = head._assemble_context(ctx_slots, t_f, y_f, scale)
-            attn_memories = []
-            use_bf16 = context.is_cuda and torch.cuda.is_bf16_supported()
-            use_ckpt = (
-                self.training
-                and torch.is_grad_enabled()
-                and (head.training or context.requires_grad)
-                and ((v5 and n_ctx > 1200) or (v4 and n_ctx > 4000))
-            )
-            with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_bf16):
-                for i, layer in enumerate(head.study_layers):
-                    if use_ckpt:
-                        context = checkpoint(layer.slot_mix, context, use_reentrant=False)
-                    else:
-                        context = layer.slot_mix(context)
-                    memory = layer.sample_norm(context).transpose(0, 1)
-                    attn_memories.append(memory)
-                    if i + 1 < len(head.study_layers):
+            if inference_batch_size is not None:
+                mem.host_context = (head._host_slots(
+                    X_s, X2_s, M_s, mem, X_sat, M_c, scale, inference_batch_size, t=t_f, y=y_f,
+                ), inference_batch_size)
+            else:
+                ctx_slots = head._build_patient_slots(X_s, X2_s, M_s, mem, X_sat=X_sat, M_c=M_c)
+                context = head._assemble_context(ctx_slots, t_f, y_f, scale)
+                attn_memories = []
+                use_bf16 = context.is_cuda and torch.cuda.is_bf16_supported()
+                use_ckpt = (
+                    self.training
+                    and torch.is_grad_enabled()
+                    and (head.training or context.requires_grad)
+                    and ((v5 and n_ctx > 1200) or (v4 and n_ctx > 4000))
+                )
+                with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                    for i, layer in enumerate(head.study_layers):
                         if use_ckpt:
-                            context = checkpoint(
-                                layer.sample_mix, context, memory, use_reentrant=False
-                            )
+                            context = checkpoint(layer.slot_mix, context, use_reentrant=False)
                         else:
-                            context = layer.sample_mix(context, memory)
-            mem.attn_memories = attn_memories
+                            context = layer.slot_mix(context)
+                        memory = layer.sample_norm(context).transpose(0, 1)
+                        attn_memories.append(memory)
+                        if i + 1 < len(head.study_layers):
+                            if use_ckpt:
+                                context = checkpoint(
+                                    layer.sample_mix, context, memory, use_reentrant=False
+                                )
+                            else:
+                                context = layer.sample_mix(context, memory)
+                mem.attn_memories = attn_memories
 
             # 8. Differentiable query scoring
             Zl_qs, Zl2_qs, Ml_qs = _apply_learned_standardize_diff(
@@ -2662,14 +2669,7 @@ class MultimodalTabularPFN(nn.Module):
             prop_feats = torch.stack([e_prob, e_logit, h_e.sqrt(), log_n], dim=-1)
             base_prop_logit = e_logit + head.prop_cal(prop_feats).squeeze(-1)
 
-            q_slots = head._build_patient_slots(Xq_s, Xq2_s, Mq_s, mem, X_sat=Xq_sat, M_c=Mq_c)
-            arm_q = head._assemble_arm_queries(q_slots, scale)
-            arm_pooled = head._attend_queries(arm_q, mem.attn_memories)
-            attn_logits = head.head(arm_pooled).reshape(n_q, 2, -1)
-
-            prop_q = head._assemble_propensity_queries(q_slots, scale)
-            prop_pooled = head._attend_queries(prop_q, mem.attn_memories)
-            attn_prop = head.propensity_head(prop_pooled).squeeze(-1)
+            attn_logits, attn_prop = head._query_attention(Xq_s, Xq2_s, Mq_s, mem, Xq_sat, Mq_c, scale)
 
             outcome_logits = solver_bin_logits + head.attn_residual_scale.float() * attn_logits
             prop_logits = base_prop_logit + head.prop_residual_scale.float() * attn_prop
@@ -5299,6 +5299,20 @@ def _build_parser(train_defaults: dict | None = None) -> argparse.ArgumentParser
     ev.add_argument("--use-best", action="store_true", help="Prefer best_checkpoint.pt over checkpoint.pt.")
     ev.add_argument("--use-informative-presence-stream", action="store_true")
     ev.add_argument("--output", default=None, type=Path)
+    pred = sub.add_parser("predict", help="Predict effects from a multimodal PFN checkpoint")
+    pred.add_argument("--run-dir", type=Path, required=True)
+    pred.add_argument("--context", type=Path, required=True, help="Labeled context Parquet")
+    pred.add_argument("--queries", type=Path, required=True, help="Pretreatment query Parquet")
+    pred.add_argument("--output", type=Path, required=True, help="New predictions Parquet")
+    pred.add_argument("--device", help="Torch device (default CUDA if available, otherwise CPU)")
+    pred.add_argument("--backbone-path", type=Path, help="Local TinyOncBERT directory override")
+    pred.add_argument("--use-best", action="store_true")
+    pred.add_argument("--notes-only", action="store_true", help="Use only the notes modality")
+    pred.add_argument("--low-memory", action="store_true",
+                      help="Keep embeddings and study states on the host and stream attention")
+    pred.add_argument("--batch-size", type=int, help="Study attention patient block for --low-memory (default 128)")
+    pred.add_argument("--temporal-batch-size", type=int,
+                      help="Optional cap on the checkpoint's temporal batch size. May change predictions.")
     return parser
 
 
@@ -5336,6 +5350,11 @@ def parse_train_args(argv: list[str]) -> tuple[argparse.Namespace, str | None]:
                 defaults[key] = str(REPO_ROOT / defaults[key])
     parser = _build_parser(defaults)
     args = parser.parse_args(argv)
+    if args.cmd == "predict":
+        for flag in ("batch_size", "temporal_batch_size"):
+            size = getattr(args, flag)
+            if size is not None and (size < 1 or not args.low_memory):
+                parser.error(f"--{flag.replace('_', '-')} must be positive and requires --low-memory")
     if args.cmd == "train" and (
         (args.tabular_init_dir is None and args.init_from is None) or args.backbone_path is None
     ):
@@ -5495,6 +5514,17 @@ def main(argv: list[str] | None = None) -> None:
 
 
 def _dispatch(args: argparse.Namespace, preset: str | None, group: TrainingGroup) -> None:
+    if args.cmd == "predict":
+        from .multimodal_predict import predict_multimodal
+
+        count = predict_multimodal(
+            args.run_dir, args.context, args.queries, args.output, device=args.device,
+            backbone_path=args.backbone_path, use_best=args.use_best, notes_only=args.notes_only,
+            inference_batch_size=(args.batch_size or 128) if args.low_memory else None,
+            temporal_batch_size=args.temporal_batch_size,
+        )
+        print(f"Wrote predictions for {count} patients to {args.output}")
+        return
     if args.cmd == "train":
         if group.primary:
             _record_or_check_train_args(args, preset, world_size=group.size)

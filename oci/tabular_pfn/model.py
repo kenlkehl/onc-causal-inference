@@ -194,6 +194,10 @@ class TabularMemory:
     active_col: torch.Tensor | None = None  # (P,) bool
     xsat_valid: torch.Tensor | None = None  # (P,) bool
 
+    # Inference only. Store the initial context on the host instead of every layer's
+    # keys on the device. A query runs through the study layers alongside this context.
+    host_context: tuple[torch.Tensor, int] | None = None
+
     def max_gate(self, kind: str) -> torch.Tensor:
         if kind == "er":
             parts = [self.g_er_lin, self.g_er_nl, self.g_er_sat, self.g_er_miss]
@@ -1156,6 +1160,73 @@ class SparseTabularCausalPFN(nn.Module):
         tok = self.outcome_token(token_in).unsqueeze(1)
         return torch.cat([slots, tok], dim=1)
 
+    def _host_slots(self, X, X2, M, mem, X_sat, M_c, scale, batch_size, *, t=None, y=None):
+        """Build context or query tokens in patient blocks, with fp32 host storage."""
+        if self.training or torch.is_grad_enabled():
+            raise RuntimeError("streaming requires eval() and disabled gradients")
+        if batch_size < 1:
+            raise ValueError("inference_batch_size must be positive")
+        n = len(X)
+        rows = n if t is not None else 3 * n
+        out = torch.empty((rows, self.cfg.attn_slots + 1, self.cfg.study_width), device="cpu",
+                          dtype=torch.float32)
+        for start in range(0, n, batch_size):
+            end = min(start + batch_size, n)
+            sl = slice(start, end)
+            slots = self._build_patient_slots(
+                X[sl], X2[sl], M[sl], mem,
+                X_sat=None if X_sat is None else X_sat[sl], M_c=None if M_c is None else M_c[sl],
+            )
+            if t is not None:
+                out[sl].copy_(self._assemble_context(slots, t[sl], y[sl], scale))
+            else:
+                out[2 * start:2 * end].copy_(self._assemble_arm_queries(slots, scale))
+                out[2 * n + start:2 * n + end].copy_(self._assemble_propensity_queries(slots, scale))
+        return out
+
+    def _stream_study(self, ctx, queries, batch_size):
+        """Run one layer at a time, alternating independent patient and slot blocks.
+
+        Slot attention has no cross-patient dependencies. Sample attention has no
+        cross-slot dependencies. Only the context supplies keys/values, even for the
+        last layer, where only the outcome token of each query is needed.
+        """
+        dev = self.centers.device
+        n = len(ctx)
+        state = torch.cat((ctx, queries))
+        use_bf16 = dev.type == "cuda" and torch.cuda.is_bf16_supported()
+        with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_bf16):
+            for i, layer in enumerate(self.study_layers):
+                for rows in state.split(batch_size):
+                    rows.copy_(layer.slot_mix(rows.to(dev)))
+                last = i == len(self.study_layers) - 1
+                # Bound the working set of keys and values, keeping every context
+                # row in the same softmax. Tile the query axis as well for backends
+                # that materialize an attention matrix.
+                slots = max(1, min(8, batch_size * state.shape[1] // n))
+                columns = state[:, -1:] if last else state
+                for block in columns.split(slots, dim=1):
+                    memory = layer.sample_norm(block[:n].contiguous().to(dev)).transpose(0, 1)
+                    per_row = n * layer.heads * block.shape[1]
+                    limit = max(1, min(batch_size * 16, (64 << 20) // per_row))
+                    targets = block[n:] if last else block
+                    for rows in targets.split(limit):
+                        rows.copy_(layer.sample_mix(rows.contiguous().to(dev), memory))
+        return state[n:, -1].contiguous().to(dev)
+
+    def _query_attention(self, X, X2, M, mem, X_sat, M_c, scale):
+        n_q = len(X)
+        if mem.host_context is not None:
+            ctx, size = mem.host_context
+            q = self._host_slots(X, X2, M, mem, X_sat, M_c, scale, size)
+            pooled = self._stream_study(ctx, q, size)
+            arm_pooled, prop_pooled = pooled[:2 * n_q], pooled[2 * n_q:]
+        else:
+            slots = self._build_patient_slots(X, X2, M, mem, X_sat=X_sat, M_c=M_c)
+            arm_pooled = self._attend_queries(self._assemble_arm_queries(slots, scale), mem.attn_memories)
+            prop_pooled = self._attend_queries(self._assemble_propensity_queries(slots, scale), mem.attn_memories)
+        return self.head(arm_pooled).reshape(n_q, 2, -1), self.propensity_head(prop_pooled).squeeze(-1)
+
     def _attend_queries(self, queries, attn_memories):
         use_bf16 = queries.is_cuda and torch.cuda.is_bf16_supported()
         with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_bf16):
@@ -1218,6 +1289,7 @@ class SparseTabularCausalPFN(nn.Module):
         y_ctx: torch.Tensor,
         *,
         M_ctx: torch.Tensor | None = None,
+        inference_batch_size: int | None = None,
     ) -> tuple[TabularMemory, ArmScale]:
         """Condition on observational context table ``(X_ctx, t_ctx, y_ctx)`` (zero oracle info)."""
         device_type = X_ctx.device.type
@@ -1675,6 +1747,12 @@ class SparseTabularCausalPFN(nn.Module):
                 g_ptau=g_ptau,
             )
 
+            if inference_batch_size is not None:
+                tmp_mem.host_context = (self._host_slots(
+                    X_s, X2_s, M_s, tmp_mem, X_sat, M_c, scale, inference_batch_size, t=t_f, y=y_f,
+                ), inference_batch_size)
+                return tmp_mem, scale
+
             ctx_slots = self._build_patient_slots(X_s, X2_s, M_s, tmp_mem, X_sat=X_sat, M_c=M_c)
             context = self._assemble_context(ctx_slots, t_f, y_f, scale)
             attn_memories = []
@@ -1852,14 +1930,7 @@ class SparseTabularCausalPFN(nn.Module):
             prop_feats = torch.stack([e_prob, e_logit, h_e.sqrt(), log_n], dim=-1)
             base_prop_logit = e_logit + self.prop_cal(prop_feats).squeeze(-1)
 
-            q_slots = self._build_patient_slots(X_s, X2_s, M_s, mem, X_sat=X_sat, M_c=M_c)
-            arm_q = self._assemble_arm_queries(q_slots, scale)
-            arm_pooled = self._attend_queries(arm_q, mem.attn_memories)
-            attn_logits = self.head(arm_pooled).reshape(n_q, 2, -1)
-
-            prop_q = self._assemble_propensity_queries(q_slots, scale)
-            prop_pooled = self._attend_queries(prop_q, mem.attn_memories)
-            attn_prop = self.propensity_head(prop_pooled).squeeze(-1)
+            attn_logits, attn_prop = self._query_attention(X_s, X2_s, M_s, mem, X_sat, M_c, scale)
 
             outcome_logits = solver_bin_logits + self.attn_residual_scale.float() * attn_logits
             prop_logits = base_prop_logit + self.prop_residual_scale.float() * attn_prop

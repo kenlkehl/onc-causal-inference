@@ -756,7 +756,7 @@ def slice_number_mention_batch(nb: NumberMentionBatch, start: int, end: int) -> 
         else ()
     )
     return NumberMentionBatch(
-        unique_embs=nb.unique_embs[used_uniq],
+        unique_embs=nb.unique_embs[used_uniq.to(nb.unique_embs.device)],
         flat_emb_idx=inv,
         values=sub_vals,
         patient_ids=sub_pat,
@@ -1311,7 +1311,7 @@ def _project_mentions_to_matrix(
     def _chunk(start: int, end: int) -> torch.Tensor:
         if emb_index is None:
             return embs[start:end]
-        return embs[emb_index[start:end]]
+        return embs[emb_index[start:end].to(embs.device)].to(dev)
 
     k = len(centroids)
     if num_patients == 0 or k == 0:
@@ -1427,7 +1427,7 @@ def fit_and_project_num_km(
     ``gather_chunks`` gathers mention embeddings one projection chunk at a time instead of
     materializing every mention's embedding (the rich preset's long records).
     """
-    dev = ctx_nb.unique_embs.device
+    dev = ctx_nb.flat_emb_idx.device
     n_ctx = ctx_nb.num_patients
     n_q = q_nb.num_patients
     if num_km_k <= 0:
@@ -1445,15 +1445,14 @@ def fit_and_project_num_km(
     # measurements dominate over isolated noisy boilerplate mentions.
     counts = torch.bincount(ctx_nb.flat_emb_idx, minlength=len(ctx_nb.unique_embs)).float()
     nonzero = counts > 0
-    pool_embs = ctx_nb.unique_embs[nonzero]
     pool_w = torch.log1p(counts[nonzero])
     pool_orig_idx = torch.nonzero(nonzero, as_tuple=False).squeeze(-1)
 
-    if len(pool_embs) > max_pool:
+    if len(pool_w) > max_pool:
         # Keep top half by support (core cohort variables) + deterministic stride over remainder
-        n_top = min(max_pool // 2, len(pool_embs))
+        n_top = min(max_pool // 2, len(pool_w))
         top_idx = torch.topk(pool_w, n_top, largest=True).indices
-        keep_mask = torch.zeros(len(pool_embs), device=dev, dtype=torch.bool)
+        keep_mask = torch.zeros(len(pool_w), device=dev, dtype=torch.bool)
         keep_mask[top_idx] = True
         rem_idx = torch.nonzero(~keep_mask, as_tuple=False).squeeze(-1)
         n_rem = max_pool - n_top
@@ -1461,14 +1460,16 @@ def fit_and_project_num_km(
             stride = torch.linspace(0, len(rem_idx) - 1, steps=n_rem, device=dev).long()
             rem_idx = rem_idx[stride]
         sel_idx = torch.cat([top_idx, rem_idx], dim=0)
-        pool_embs = pool_embs[sel_idx]
         pool_w = pool_w[sel_idx]
         pool_orig_idx = pool_orig_idx[sel_idx]
 
+    # Index before transferring so a host table only sends the selected anchors.
+    table = ctx_nb.unique_embs
+    pool_embs = table[pool_orig_idx.to(table.device)].to(dev)
     centroids = _fit_spherical_kmeans(pool_embs, num_km_k, weights=pool_w, n_iter=n_iter)
     k_eff = len(centroids)
 
-    if gather_chunks:
+    if gather_chunks or table.device != dev:
         X_ctx = _project_mentions_to_matrix(
             ctx_nb.unique_embs, ctx_nb.values, ctx_nb.patient_ids, ctx_nb.note_pos, n_ctx, centroids,
             tau=tau, emb_index=ctx_nb.flat_emb_idx,

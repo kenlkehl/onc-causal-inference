@@ -983,6 +983,10 @@ def _fit_lexical_basis(lex_ctx, max_dim):
     return mu, basis, rms
 
 
+# MaxSim scores at most this many occurrences per block (~128 MiB at K=256).
+MAXSIM_BLOCK = 131072
+
+
 @torch.no_grad()
 def _project_sentence_maxsim(sent_batch, centroids, *, block: int = 0):
     """Per-patient maximum cosine similarity to each study-specific sentence prototype.
@@ -997,12 +1001,15 @@ def _project_sentence_maxsim(sent_batch, centroids, *, block: int = 0):
         return torch.zeros((n_pat, k), device=device, dtype=torch.float32)
     if len(sent_batch.flat_idx) == 0 or len(sent_batch.unique_embs) == 0:
         return torch.zeros((n_pat, k), device=device, dtype=torch.float32)
+    table = sent_batch.unique_embs
+    if table.device != device and not block:
+        block = MAXSIM_BLOCK
     if block > 0:
         out = torch.full((n_pat, k), float("-inf"), device=device, dtype=torch.float32)
         cent_t = centroids.float().T
         for start in range(0, len(sent_batch.flat_idx), int(block)):
             f_idx = sent_batch.flat_idx[start : start + int(block)]
-            vals = sent_batch.unique_embs[f_idx].float() @ cent_t
+            vals = table[f_idx.to(table.device)].to(device=device, dtype=torch.float32) @ cent_t
             idx = sent_batch.patient_ids[start : start + int(block)].unsqueeze(-1).expand(-1, k)
             out.scatter_reduce_(0, idx, vals, reduce="amax", include_self=True)
         return torch.where(torch.isfinite(out), out, torch.zeros_like(out))
@@ -1026,11 +1033,19 @@ def _fit_sentence_concepts(ctx_sent, max_dim, *, max_pool=4096, n_iter=10, maxsi
     if ctx_sent is None or len(ctx_sent.unique_embs) == 0 or max_dim <= 0:
         return None, None, None
     pool = ctx_sent.unique_embs.float()
+    dev = ctx_sent.flat_idx.device
+    # Within the projection budget, use the exact same device reductions as
+    # the ordinary path for candidate ranking, including near ties.
+    if len(pool) <= MAXSIM_BLOCK:
+        pool = pool.to(dev)
     if len(pool) > max_pool:
         mean_v = F.normalize(pool.mean(dim=0, keepdim=True), p=2, dim=-1)
-        dist = 1.0 - (pool @ mean_v.T).squeeze(-1)
+        # A host-resident embedding table needs only one distance per unique
+        # sentence on the accelerator until we know which rows to cluster.
+        dist = (1.0 - (pool @ mean_v.T).squeeze(-1)).to(dev)
         top = torch.topk(dist, max_pool, largest=True).indices
-        pool = pool[top]
+        pool = pool[top.to(pool.device)]
+    pool = pool.to(dev)
 
     k = min(max_dim, len(pool))
     mean_v = F.normalize(pool.mean(dim=0, keepdim=True), p=2, dim=-1)

@@ -699,6 +699,25 @@ Run pilots first; a planning grid gives a provisional size that still needs
 an independent confirmation. See
 [Sample-size calculator](docs/sample_size_calculator.md).
 
+## Predict with a trained multimodal PFN
+
+Give the model a **context** cohort with observed treatments and outcomes
+and a **query** cohort with pretreatment records. It estimates each query
+patient's risk under both treatments and the difference between them.
+Point `--run-dir` at a completed Stage 3 run.
+
+```bash
+python -m oci.longitudinal.multimodal_pfn predict \
+  --run-dir artifacts/prior_rounds/round_01/MultimodalTabularPFN_programs_round01 \
+  --context labeled_patients.parquet --queries new_patients.parquet \
+  --output predictions.parquet --device cuda --low-memory
+```
+
+`--low-memory` keeps large note embeddings and intermediate patient representations
+in system RAM. Every query still uses the full context cohort. This can save
+substantial GPU memory at the cost of more host memory and a longer run.
+See [input columns, outputs, and memory tuning](docs/longitudinal_model.md#predict-with-a-stage-3-multimodal-pfn).
+
 ## Evaluate the causal foundation models
 
 `python -m oci.evaluation.sealed` scores the in-context causal foundation

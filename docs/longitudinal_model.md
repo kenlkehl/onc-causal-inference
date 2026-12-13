@@ -237,6 +237,58 @@ types. Output columns are `patient_id`, `risk_control`, `risk_treated`,
 `outside_overlap`. If either arm has fewer than five context patients, `predict` warns
 on `stderr`.
 
+## Predict with a Stage 3 multimodal PFN
+
+Use this command with a trained `MultimodalTabularPFN` run directory containing
+`checkpoint.pt`. Pass `--use-best` to load `best_checkpoint.pt` or
+`--backbone-path /path/to/tinyoncbert` if the frozen backbone moved.
+
+```bash
+python -m oci.longitudinal.multimodal_pfn predict \
+  --run-dir artifacts/prior_rounds/round_01/MultimodalTabularPFN_programs_round01 \
+  --context labeled_patients.parquet --queries new_patients.parquet \
+  --output predictions.parquet --device cuda --low-memory --batch-size 128
+```
+
+* Supply one row per patient with a unique `patient_id`. The two files must
+  have disjoint IDs. Use pretreatment event lists in the longitudinal format
+  above. The supported columns are `notes`, `labs`, `encounters`, `vitals`
+  and `pros`. Missing modalities are treated as empty. Each file needs at
+  least one modality. Pass `--notes-only` to use the notes-only model path.
+* The context file needs binary `treatment_indicator` and `outcome_indicator`
+  and both treatment groups. The reader ignores any query labels.
+* The new Parquet file preserves query order and IDs and includes
+  `risk_control`, `risk_treated`, `risk_difference` (treated minus control),
+  `risk_control_sd`, `risk_treated_sd`, `propensity_score` and `outside_overlap`.
+  The flag indicates a predicted probability of treatment below 0.05 or above
+  0.95. The SDs describe each arm separately. The command skips cross-fitting
+  and produces patient predictions only. Choose a new output path each time.
+
+### GPU memory and numerical agreement
+
+The default runs the standard forward pass. `--low-memory` keeps the large
+embedding tables and intermediate study states in system RAM. The GPU processes
+note embeddings in blocks and study attention in groups of patients and feature
+slots. Each attention calculation still uses all context patients as keys.
+Feature fitting uses only the context. The checkpoint's note retention rules apply.
+
+* Start with `--low-memory` alone. Its default attention batch size is 128.
+  Lower `--batch-size` to 64 or 32 for smaller attention blocks. The full
+  regression fits, feature indices and attention keys still grow with the study.
+  Host memory grows with chart length and cohort size. There is no fixed VRAM cap.
+* The temporal encoder keeps the checkpoint's batch size for numerical
+  consistency. If very long histories exhaust memory during this step, add
+  `--temporal-batch-size 128` to cap this separately. Mixed-precision rounding
+  can change learned features and predictions when this setting changes.
+  Even with the default, attention kernels can round differently and near-ties
+  in large sentence pools can change which examples are clustered. Use the same
+  settings across comparisons and check agreement on a representative subset.
+* For repeated in-process evaluations, pass `inference_batch_size=128` to
+  `oci.evaluation.sealed_fm_methods.MultimodalTabularPFNMethod`. It reuses
+  patient encodings in RAM within a corpus. The one-shot command releases
+  per-patient cache entries after merging them. Neither writes a patient
+  cache to disk.
+
 ## Explicit Multimodal Composition (`ExplicitMultimodalFeaturizer`) and Stage-3 Pre-Training (`MultimodalTabularPFN`)
 
 In addition to end-to-end `CausalStudyModel` training, `oci/longitudinal/multimodal_pfn.py`

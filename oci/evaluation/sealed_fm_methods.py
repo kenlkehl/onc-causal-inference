@@ -260,12 +260,13 @@ def concat_note_streams(streams: list):
     )
 
 
-def precomputed_to(pre, device, *, keep_note_stream: bool = False):
+def precomputed_to(pre, device, *, keep_note_stream: bool = False, host_embeddings: bool = False):
     """``PrecomputedCohortFeatures`` on ``device`` where the encoder puts them: every feature
     tensor and every tensor of the sentence and number batches, the note stream by
     ``NoteNumericStreamData.to`` (its index tensors on the CPU), and the unit counts on the CPU
-    as always. With ``keep_note_stream`` the note stream stays where it is. Copies between
-    devices are exact."""
+    as always. With ``keep_note_stream`` the note stream stays where it is. With
+    ``host_embeddings`` the two large embedding tables stay in RAM. Their indices and
+    the fitted centroids live on the compute device and projections gather in blocks."""
 
     import dataclasses
 
@@ -279,7 +280,10 @@ def precomputed_to(pre, device, *, keep_note_stream: bool = False):
     def move_batch(batch):
         if batch is None:
             return None
-        return dataclasses.replace(batch, **{f.name: move(getattr(batch, f.name)) for f in dataclasses.fields(batch)})
+        return dataclasses.replace(batch, **{
+            f.name: move(getattr(batch, f.name)) for f in dataclasses.fields(batch)
+            if not (host_embeddings and f.name == "unique_embs")
+        })
 
     out = {}
     for f in dataclasses.fields(pre):
@@ -336,6 +340,7 @@ class PatientEncodingCache:
         self.need_note_stream = need_note_stream
         self.corpus: str | None = None
         self.cache: dict[str, Any] = {}
+        self.retain_patients = True
 
     def encode_patient(self, row: dict[str, Any]):
         from oci.longitudinal.multimodal_pfn import (
@@ -370,7 +375,7 @@ class PatientEncodingCache:
         )
         return precomputed_to(pre, "cpu")
 
-    def cohort(self, inputs: CohortInputs, rows: list[dict[str, Any]]):
+    def cohort(self, inputs: CohortInputs, rows: list[dict[str, Any]], *, host_embeddings: bool = False):
         if inputs.spec.corpus_key != self.corpus:
             self.corpus, self.cache = inputs.spec.corpus_key, {}
         parts = []
@@ -379,7 +384,12 @@ class PatientEncodingCache:
             if pid not in self.cache:
                 self.cache[pid] = self.encode_patient(row)
             parts.append(self.cache[pid])
-        return precomputed_to(merge_precomputed(parts), self.device, keep_note_stream=True)
+        merged = merge_precomputed(parts)
+        if not self.retain_patients:
+            # Single-cohort prediction needs only the merged tensors from here on.
+            self.cache.clear()
+            parts.clear()
+        return precomputed_to(merged, self.device, keep_note_stream=True, host_embeddings=host_embeddings)
 
 
 def cohort_feature_report(pre, cfg) -> dict[str, Any] | None:
@@ -585,12 +595,13 @@ def multimodal_pfn_learned_columns(model, rows, note_stream, n_ctx: int, n_query
     return Z_ctx, Z_q
 
 
-def multimodal_pfn_predictor(model, n_explicit: int | None):
+def multimodal_pfn_predictor(model, n_explicit: int | None, *, inference_batch_size: int | None = None):
     """A ``predict(X_ctx, t_ctx, y_ctx, X_q)`` function for ``MultimodalTabularPFN``."""
 
     import torch
 
     dev = model.centers.device
+    streaming = {} if inference_batch_size is None else {"inference_batch_size": inference_batch_size}
 
     def predict(X_ctx, t_ctx, y_ctx, X_q, M_ctx=None, M_q=None) -> dict[str, np.ndarray]:
         def tensor(value):
@@ -599,10 +610,15 @@ def multimodal_pfn_predictor(model, n_explicit: int | None):
         Xc, Xq, t, y = tensor(X_ctx), tensor(X_q), tensor(t_ctx), tensor(y_ctx)
         with torch.inference_mode():
             if n_explicit is None:
-                ol, pl, sc, _ = model.tabular_head(Xc, t, y, Xq)
+                if streaming:
+                    mem, sc = model.tabular_head.condition(Xc, t, y, **streaming)
+                    ol, pl = model.tabular_head.query(Xq, mem, sc)
+                else:
+                    ol, pl, sc, _ = model.tabular_head(Xc, t, y, Xq)
             else:
                 ol, pl, sc, _ = model._condition_and_query_hybrid(
                     Xc[:, :n_explicit], Xc[:, n_explicit:], t, y, Xq[:, :n_explicit], Xq[:, n_explicit:],
+                    **streaming,
                 )
             mean, sd = model.risk_stats(ol, sc)
         mean, sd = mean.float().cpu().numpy(), sd.float().cpu().numpy()
@@ -618,13 +634,25 @@ def multimodal_pfn_predictor(model, n_explicit: int | None):
 class MultimodalTabularPFNMethod:
     """``MultimodalTabularPFN``: explicit multimodal features plus learned temporal columns."""
 
+    inference_batch_size: int | None = None
+
     def __init__(self, name: str, run_dir: str, *, checkpoint: str = "final", crossfit_folds: int = 5,
-                 device: str | None = None, backbone: str | None = None, deterministic: bool = True):
+                 device: str | None = None, backbone: str | None = None, deterministic: bool = True,
+                 inference_batch_size: int | None = None, temporal_batch_size: int | None = None):
         from oci.longitudinal.multimodal_pfn import load_multimodal_pfn_run
         from oci.tabular_pfn.model import checkpoint_format_version
 
         if checkpoint not in ("final", "best"):
             raise ValueError("checkpoint must be 'final' (checkpoint.pt) or 'best' (best_checkpoint.pt)")
+        if inference_batch_size is not None and (
+            type(inference_batch_size) is not int or inference_batch_size < 1
+        ):
+            raise ValueError("inference_batch_size must be a positive integer")
+        if temporal_batch_size is not None and (
+            type(temporal_batch_size) is not int or temporal_batch_size < 1 or inference_batch_size is None
+        ):
+            raise ValueError("temporal_batch_size must be positive and requires inference_batch_size")
+        self.inference_batch_size = inference_batch_size
         self.name = name
         self.determinism = enable_determinism() if deterministic else {"deterministic_algorithms": False}
         self.device = _device(device)
@@ -638,6 +666,13 @@ class MultimodalTabularPFNMethod:
             backbone_override=None if backbone is None else _resolve(backbone),
         )
         self.uses_note_stream = multimodal_pfn_uses_note_stream(self.model)
+        # Keep the checkpoint's temporal batches unless explicitly overridden.
+        # Different padding shapes in mixed precision can change learned columns.
+        if temporal_batch_size and self.model.temporal_encoder is not None:
+            from dataclasses import replace
+
+            enc = self.model.temporal_encoder
+            enc.cfg = replace(enc.cfg, temporal_chunk_size=min(temporal_batch_size, enc.cfg.temporal_chunk_size))
         # The checkpoint's own training feature configuration (rich-preset checkpoints get the
         # rich features, their 2,048-unit cap, and the retention floor).
         self.encodings = PatientEncodingCache(
@@ -647,6 +682,8 @@ class MultimodalTabularPFNMethod:
         self.reports: dict[str, dict[str, Any]] = {}
         self._identity = {
             "kind": "multimodal_tabular_pfn",
+            **({"inference_batch_size": inference_batch_size} if inference_batch_size else {}),
+            **({"temporal_batch_size": temporal_batch_size} if temporal_batch_size else {}),
             "format_version": checkpoint_format_version(self.model.tabular_head.cfg),
             "checkpoint": repo_relative(self.path),
             "checkpoint_sha256": sha256_file(self.path),
@@ -670,7 +707,7 @@ class MultimodalTabularPFNMethod:
 
         notes_only = is_notes_only(inputs)
         rows = cohort_rows(inputs)
-        pre = self.encodings.cohort(inputs, rows)
+        pre = self.encodings.cohort(inputs, rows, host_embeddings=self.inference_batch_size is not None)
         n, total = inputs.n_ctx, len(rows)
         report = cohort_feature_report(pre, self.model.feature_cfg)
         if report is not None:
@@ -690,7 +727,7 @@ class MultimodalTabularPFNMethod:
         return self.reports.pop(cohort_id, None)
 
     def _predictor(self, n_explicit: int | None):
-        return multimodal_pfn_predictor(self.model, n_explicit)
+        return multimodal_pfn_predictor(self.model, n_explicit, inference_batch_size=self.inference_batch_size)
 
     def predict(self, inputs: CohortInputs) -> list[CohortPrediction]:
         X_ctx, X_q, Z_ctx, Z_q = self.features(inputs)
