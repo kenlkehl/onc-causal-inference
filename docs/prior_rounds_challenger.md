@@ -151,18 +151,19 @@ the clinical question given to models; notes never name either treatment.
 
 ## Arms and sizes
 
-| arm | contexts | corpora per context | query patients | context pool | context sizes N_ctx |
+| arm | contexts | corpora per context | query patients | context pools | grid sizes N_ctx |
 |---|---|---|---|---|---|
 | `pilot` | cll | 2 | 20 | 40 | 20, 40 |
-| `validation` | hnscc, dlbcl, mesothelioma, aml_older | 2 | 200 | 5000 | 100, 200, 400, 800, 2000, 5000 |
-| `test_iid` | hnscc, dlbcl, mesothelioma, aml_older | 3 | 200 | 5000 | 100, 200, 400, 800, 2000, 5000 |
-| `test_shift` | anal_scc, sarcoma, net, hodgkin | 3 | 200 | 5000 | 100, 200, 400, 800, 2000, 5000 |
+| `validation` | hnscc, dlbcl, mesothelioma, aml_older | 2 | 200 | 2,000 to 20,000 (one size per corpus) | 100, 200, 400, 800, 2,000, 5,000, 10,000 |
+| `test_iid` | hnscc, dlbcl, mesothelioma, aml_older | 3 | 200 | 2,000 to 20,000 (one size per corpus) | 100, 200, 400, 800, 2,000, 5,000, 10,000 |
+| `test_shift` | anal_scc, sarcoma, net, hodgkin | 3 | 200 | 2,000 to 20,000 (one size per corpus) | 100, 200, 400, 800, 2,000, 5,000, 10,000 |
 
-Every corpus has fixed query patients and a context pool. A draw evaluates the program on all of
-the corpus's patients (query and pool), samples `T` and `Y`, and forms context cohorts of each size
-N_ctx as disjoint blocks of a random permutation of the pool (the largest size is the whole pool),
-each with both treatment arms. Models get `T` and `Y` of the context cohort only and predict the
-query patients. Each program adds a few independent draws per corpus.
+Every corpus has fixed query patients and a context pool, and pools differ between corpora (up to
+20,000 patients). A draw evaluates the program on all of the corpus's patients
+(query and pool), samples `T` and `Y`, and forms one context cohort for each grid size N_ctx below
+the corpus's pool and one of the whole pool, from a random permutation of the pool (disjoint blocks
+while they fit), each with both treatment arms. Models get `T` and `Y` of the context cohort only
+and predict the query patients. Each program adds a few independent draws per corpus.
 
 ## Columns
 

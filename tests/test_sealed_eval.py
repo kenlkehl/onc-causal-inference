@@ -873,3 +873,18 @@ def test_text_stream_tfidf_is_left_out_only_for_tokenless_context():
     unique = [f"token{chr(97 + i)}{chr(97 + i)}" for i in range(24)]
     with pytest.raises(ValueError, match="no terms remain"):
         featurizer.featurize(inputs(unique, 20))
+
+
+def test_context_size_buckets_pool_large_cohorts_across_corpora():
+    from oci.evaluation.sealed_report import _group_keys, _sort_key, context_size_label
+
+    assert [context_size_label(n) for n in (40, 100, 800, 801, 2000, 2470, 5000, 7020, 10000, 16220, 20000, 25000)] \
+        == ["n40", "n100", "n800", "n801-2000", "n801-2000", "n2001-5000", "n2001-5000", "n5001-10000",
+            "n5001-10000", "n10001-20000", "n10001-20000", "n20001+"]
+    keys = _group_keys({"arm": "test_iid", "generator": "notes_only", "n_ctx": 16220, "dgp_mechanism": "V1"})
+    assert keys == ["test_iid", "test_iid/notes_only", "test_iid/notes_only/n10001-20000",
+                    "test_iid:size:n10001-20000", "test_iid:mech:V"]
+    ordered = sorted(["test_iid:size:n10001-20000", "test_iid:size:n100", "test_iid:size:n2001-5000",
+                      "test_iid/notes_only/n10001-20000", "test_iid/notes_only/n800", "test_iid"], key=_sort_key)
+    assert ordered == ["test_iid", "test_iid/notes_only/n800", "test_iid/notes_only/n10001-20000",
+                       "test_iid:size:n100", "test_iid:size:n2001-5000", "test_iid:size:n10001-20000"]

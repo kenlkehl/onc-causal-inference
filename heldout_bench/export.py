@@ -56,7 +56,10 @@ SPEC_PATH = REPO_ROOT / "docs" / "design_notes" / "heldout_benchmark_spec_2026-1
 FREEZE_PATH = PACKAGE_DIR / "FREEZE.json"
 DEFAULT_INPUT_ROOT = REPO_ROOT / "artifacts" / "heldout_2026-12-09"
 ORACLE_DIR = "heldout_2026-12-09"
-MAX_BLOCKS = 8
+#: Fewest blocks a corpus may sample before it stops short (``max_blocks``).
+MIN_MAX_BLOCKS = 8
+#: Spare blocks beyond those a corpus needs at the largest allowed drop fraction (``max_blocks``).
+SPARE_BLOCKS = 2
 BLOCK_STRIDE = 100_000
 MAX_DROP_FRACTION = 0.10
 #: Planned-note buckets for the drop diagnostics (``qc_detail.json`` ``by_planned_notes``).
@@ -319,6 +322,17 @@ def note_count_bucket(count: int) -> str:
     return "0"
 
 
+def max_blocks(needed: int, block_size: int) -> int:
+    """Blocks a corpus may sample: enough for ``needed`` kept patients if QC drops ``MAX_DROP_FRACTION`` of
+    every block, plus ``SPARE_BLOCKS``, and at least ``MIN_MAX_BLOCKS``. Block seeds and patient IDs are
+    distinct while ``block_size < BLOCK_STRIDE``."""
+
+    if block_size >= BLOCK_STRIDE:
+        raise ExportError(f"block size {block_size} must stay below the block stride {BLOCK_STRIDE}")
+    per_block = max(1, int(block_size * (1.0 - MAX_DROP_FRACTION)))
+    return max(MIN_MAX_BLOCKS, -(-int(needed) // per_block) + SPARE_BLOCKS)
+
+
 def _sample_block(generator: str, context_key: str, n: int, rng: np.random.Generator) -> RecordWorld:
     return sample_records(generator, CONTEXTS[context_key], n, rng)
 
@@ -348,7 +362,7 @@ def render_kept_patients(
     kept_words: list[list[tuple[str, int, int]]] = []
     notes_tables = []
     started = time.time()
-    for block in range(MAX_BLOCKS):
+    for block in range(max_blocks(needed, block_size)):
         if kept_total >= needed:
             break
         world = _sample_block(generator, context_key, block_size,
@@ -428,20 +442,23 @@ def render_kept_patients(
 
 def context_cohorts(pool: list[str], sizes: tuple[int, ...], treatment: dict[str, int],
                     rng: np.random.Generator) -> list[dict[str, Any]]:
-    """Disjoint consecutive blocks of a fresh permutation; the largest size is the whole pool."""
+    """One cohort per size (ascending) from a fresh permutation of the pool: disjoint consecutive blocks
+    while they fit, else the permutation's first ``n`` patients (the whole pool when ``n`` is its size).
+    Redrawn until every cohort has both treatment arms."""
 
+    sizes = tuple(sorted(int(n) for n in sizes))
+    if not sizes or sizes[0] < 1 or sizes[-1] > len(pool):
+        raise ExportError(f"context sizes {sizes} do not fit a pool of {len(pool)}")
     for _ in range(200):
         order = [pool[i] for i in rng.permutation(len(pool))]
         cohorts, start = [], 0
         for size in sizes:
-            if size >= len(pool):
-                ids = list(order)
-            else:
+            if start + size <= len(pool):
                 ids = order[start:start + size]
                 start += size
+            else:
+                ids = order[:size]
             cohorts.append({"n_ctx": len(ids), "context_ids": ids})
-        if start > len(pool):
-            raise ExportError("context sizes do not fit the pool as disjoint blocks")
         if all(len({treatment[p] for p in c["context_ids"]}) == 2 for c in cohorts):
             return cohorts
     raise ExportError("could not draw contexts with both treatment arms")
@@ -469,7 +486,7 @@ def generate_corpus(
     done_path = paths.corpus_input(generator, corpus) / "corpus.json"
     if done_path.is_file():
         return json.loads(done_path.read_text(encoding="utf-8"))
-    needed = cfg.query_size + cfg.pool_size
+    needed = cfg.needed(corpus)
     inputs = render_kept_patients(arm, generator, corpus_index, context_key, corpus, entropy=entropy,
                                   client=client, settings=settings, needed=needed,
                                   block_size=cfg.block_size, progress=progress)
@@ -517,7 +534,8 @@ def generate_corpus(
                   _json_bytes({**inputs.qc_detail, **inputs.summary}))
     summary = {"arm": arm, "generator": generator, "corpus": corpus, "context": context_key,
                "draws": len(draws_meta), "query": len(query_ids), "pool": len(pool_ids),
-               "writer": writer, "render_settings": asdict(settings), "spec_sha256": spec_sha256(),
+               "cohort_sizes": list(cfg.cohort_sizes(corpus)), "writer": writer,
+               "render_settings": asdict(settings), "spec_sha256": spec_sha256(),
                "code_sha256": code_tree_sha256(), **inputs.summary}
     _atomic_write(done_path, _json_bytes(summary))
     return add_supplement_draws(arm, generator, corpus_index, context_key, corpus, entropy=entropy,
@@ -540,7 +558,7 @@ def _write_draw(arm: str, generator: str, corpus_index: int, corpus: str, k: int
         draw, table, registry.rng(entropy, arm, generator, corpus_index, "projection", k),
         generator=generator, n_simulated=n_simulated)
     treatment = dict(zip(ids, oracle["treatment"].astype(int)))
-    cohorts = context_cohorts(pool_ids, cfg.context_sizes, treatment,
+    cohorts = context_cohorts(pool_ids, cfg.cohort_sizes(corpus), treatment,
                               registry.rng(entropy, arm, generator, corpus_index, "context_draw", k))
     labels = oracle.set_index("patient_id").loc[pool_ids, ["treatment", "outcome"]].reset_index()
     labels = labels.astype({"treatment": np.int8, "outcome": np.int8})
@@ -656,6 +674,7 @@ def derive_partial_modality_corpora(
             "draws": len(draws_meta),
             "query": len(query_ids),
             "pool": len(pool_ids),
+            "cohort_sizes": list(registry.ARMS[arm].cohort_sizes(corpus)),
             "writer": parent_summary["writer"],
             "render_settings": parent_summary.get("render_settings", {}),
             "spec_sha256": spec_sha256(),
@@ -771,7 +790,9 @@ def finalize_arm(paths: ArmPaths) -> dict[str, Any]:
     corpora, qc = [], {}
     for done in sorted(arm_dir.glob("*/*/corpus.json")):
         summary = json.loads(done.read_text(encoding="utf-8"))
-        corpora.append({"generator": summary["generator"], "corpus": summary["corpus"]})
+        corpora.append({"generator": summary["generator"], "corpus": summary["corpus"],
+                        "pool": summary.get("pool"), "query": summary.get("query"),
+                        "cohort_sizes": summary.get("cohort_sizes")})
         qc[f"{summary['generator']}/{summary['corpus']}"] = {
             k: summary[k] for k in ("patients_rendered", "patients_kept", "patients_dropped", "drop_rule_met")}
     if not corpora:

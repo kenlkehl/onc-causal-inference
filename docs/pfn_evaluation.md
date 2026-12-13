@@ -64,10 +64,10 @@ Holm-adjusted within each arm, are:
 * **P2**: each foundation model's paired CATE RMSE minus the methods file's `primary_comparator` (`causal_forest_explicit`);
 * **P4**: each foundation model's paired CATE RMSE minus `reference:zero`.
 
-In addition to overall arm, generator (`notes_only`, `longitudinal`, `longitudinal_no_pros`, `pros_only`), and context-size (`100..5000`) breakdowns, reports tabulate mechanism-family subgroups (`V`, `S`, `L`, `E1`, `E2`, `P1_burst`, `P2_dropout`, `P3_cross`) and query-row SES-barrier equity strata (`equity_ses_low`: `ses_barrier_score == 0`, `equity_ses_high`: `ses_barrier_score >= 2`, reporting `cate_rmse`, `ate_bias`, `ate_abs`, `pred_mean`, and `false_het_sd`). A stratum record's `null_draw` says whether the whole cohort's true ITE is null, and its `false_het_sd` is reported only on null draws (a draw whose effect is merely constant within the stratum reports none). The strata come from `ses_barrier_score` in each corpus's `oracle/world.parquet`, which every corpus of the four generators must have: a missing table, column, or value is an error rather than a dropped stratum, and the table's SHA-256 enters the recorded oracle hashes.
+In addition to overall arm, generator (`notes_only`, `longitudinal`, `longitudinal_no_pros`, `pros_only`), and context-size breakdowns (corpora have different pools, so sizes are bucketed by `sealed_report.context_size_label`: sizes up to 800 on their own, then 801-2,000, 2,001-5,000, 5,001-10,000, and 10,001-20,000, per arm and generator and per arm over all generators as `ARM:size:BUCKET`, so that every large-cohort bucket pools several patient worlds), reports tabulate mechanism-family subgroups (`V`, `S`, `L`, `E1`, `E2`, `P1_burst`, `P2_dropout`, `P3_cross`) and query-row SES-barrier equity strata (`equity_ses_low`: `ses_barrier_score == 0`, `equity_ses_high`: `ses_barrier_score >= 2`, reporting `cate_rmse`, `ate_bias`, `ate_abs`, `pred_mean`, and `false_het_sd`). A stratum record's `null_draw` says whether the whole cohort's true ITE is null, and its `false_het_sd` is reported only on null draws (a draw whose effect is merely constant within the stratum reports none). The strata come from `ses_barrier_score` in each corpus's `oracle/world.parquet`, which every corpus of the four generators must have: a missing table, column, or value is an error rather than a dropped stratum, and the table's SHA-256 enters the recorded oracle hashes.
 
 The primary endpoints and the main tables (per arm, per arm and generator, and
-per arm, generator, and context size) use the true ITE on primary cells only
+per arm, generator, and context-size bucket) use the true ITE on primary cells only
 (`dgp_cell` `primary`). Secondary cells are never pooled with them: each is
 summarized on its own (groups `ARM:CELL` and `ARM:CELL/GENERATOR`) under the
 true ITE, and under the estimand the cell exists for, which is scored only
@@ -246,6 +246,18 @@ same-family note's narrative, never their values, and returns
 Only `longitudinal` is rendered; `notes_only` keeps its notes, drops the
 structured modalities, and takes its table values from what the notes state.
 
+Corpora come in different sizes. Each has 200 fixed query rows and a context
+pool; the pools of an arm's corpora are spaced geometrically from 2,000 to
+20,000 (8 validation corpora, 67,820 kept patients; 12 corpora in each test
+arm, 99,710 each), dealt so that every context spans small to large pools. A
+corpus's context cohorts are the grid sizes 100, 200, 400, 800, 2,000, 5,000,
+and 10,000 below its pool, plus the whole pool, drawn from a fresh permutation
+of the pool for each draw (disjoint blocks while they fit). `python -m
+heldout_bench.cli layout --arm ARM` prints every corpus's pool, query rows,
+cohort sizes, and block bound; the arm manifest and each `corpus.json` record
+the pool, query rows, and cohort sizes, and the sealed reader checks every
+cohort against them.
+
 The note writer is any chat model reached through an OpenAI-compatible server
 (`--writer openai`, the default; for example vLLM serving an open-weights model)
 or a Claude endpoint of a Databricks Unity AI Gateway (`--writer databricks`,
@@ -265,6 +277,8 @@ cost).
 ```bash
 # Dry run with the echo writer (any non-default input root)
 python -m heldout_bench.cli generate --arm pilot --generator all --input-root /tmp/hb_dry --fake-writer
+# Per-corpus pools, query rows, and cohort sizes of an arm (counts only)
+python -m heldout_bench.cli layout --arm validation
 # Pilot with the real writer, then its throughput and QC report
 WRITER="--writer openai --base-url http://HOST:8000/v1 --model SERVED_MODEL_ID"
 # or, for a Claude endpoint of the Databricks gateway:
@@ -373,9 +387,12 @@ of the cohort's patients reach), the lowest patient
 retention, and the largest 90th percentile of chunks per patient). The console
 shows the counts, and on unsealed tiers the lowest and median cohort `p10`.
 
-TinyOncBERT encodes one patient at a time, and the encodings are cached for the
-current corpus. A patient's encoding therefore depends only on that patient,
-and a cohort's features do not depend on which cohorts were predicted first.
+TinyOncBERT encodes one patient at a time, and the encodings are cached in host
+memory for the current corpus. A patient's encoding therefore depends only on that patient,
+and a cohort's features do not depend on which cohorts were predicted first. A cohort's
+merged features also stay in host memory: the explicit columns move to the GPU, and the
+temporal encoder moves its note stream one block of patients at a time (the same values as
+encodings kept on the GPU), so cohorts of 20,000 patients fit.
 The identity records the checkpoint SHA-256, the backbone SHA-256, and the
 numerics format (`format_version`). Run these methods with `--jobs 1` on a GPU.
 By default (`deterministic: true`) the adapters switch PyTorch to deterministic

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import json
+import math
 from pathlib import Path
 import secrets
 
@@ -53,14 +55,60 @@ SECONDARY_CELLS = ("secondary_mnar", "secondary_latent", "secondary_positivity")
 REGIMES = ("benefit", "harm", "crossover", "null")
 
 QUERY_SIZE = 200
+#: Context-pool size of every corpus of an arm configured with one size (``pool_range`` unset).
 POOL_SIZE = 5000
-CONTEXT_SIZES = (100, 200, 400, 800, 2000, 5000)
+#: Smallest and largest context pool of the validation and test arms' corpora (``pool_range``).
+POOL_RANGE = (2000, 20000)
+#: Context-size grid: a corpus's cohorts are the grid sizes below its pool, plus the whole pool.
+CONTEXT_SIZES = (100, 200, 400, 800, 2000, 5000, 10000)
 BLOCK_SIZE = 1100
 ORACLE_SUBDIR = "heldout_2026-12-09"
 
 
+def geometric_pool_sizes(count: int, smallest: int, largest: int) -> list[int]:
+    """``count`` pool sizes spaced geometrically from ``smallest`` to ``largest`` inclusive, rounded to tens
+    (the ends exactly)."""
+
+    if count < 1 or smallest < 1 or largest < smallest:
+        raise ValueError("pool sizes need count >= 1 and 1 <= smallest <= largest")
+    if count == 1:
+        return [int(largest)]
+    ratio = math.log(largest / smallest) / (count - 1)
+    sizes = [round(smallest * math.exp(i * ratio) / 10.0) * 10 for i in range(count)]
+    sizes[0], sizes[-1] = int(smallest), int(largest)
+    return sizes
+
+
+def cohort_sizes_for_pool(grid: tuple[int, ...], pool: int) -> tuple[int, ...]:
+    """Cohort sizes of a pool of ``pool`` patients: the ``grid`` sizes below it, then the whole pool."""
+
+    pool = int(pool)
+    if pool < 1:
+        raise ValueError("a context pool needs at least one patient")
+    return tuple(sorted({int(n) for n in grid if 0 < int(n) < pool} | {pool}))
+
+
+def _arm_rng(arm: str) -> np.random.Generator:
+    """Public, entropy-free generator for an arm's pool-size layout (counts only; never seeds data)."""
+
+    digest = hashlib.sha256(f"heldout_2026-12-09:pool_sizes:{arm}".encode()).digest()
+    return np.random.default_rng(int.from_bytes(digest[:16], "big"))
+
+
 @dataclass(frozen=True)
 class ArmConfig:
+    """An arm's corpora and sizes.
+
+    With ``pool_range`` set, the arm's corpora have different context pools:
+    ``geometric_pool_sizes`` over the range across all its corpora, dealt in
+    rank tiers of one size per context (each context gets one size from every
+    tier, so every context spans small to large pools), with the context order
+    within a tier and the replicate order within a context permuted by a public
+    generator keyed by the arm name (``_arm_rng``). Without it every corpus has
+    ``pool_size``. A corpus's cohorts are the ``context_sizes`` grid sizes below
+    its pool plus the whole pool (``cohort_sizes``).
+    """
+
     arm: str
     contexts: tuple[str, ...]
     corpora_per_context: int
@@ -68,6 +116,7 @@ class ArmConfig:
     query_size: int = QUERY_SIZE
     pool_size: int = POOL_SIZE
     context_sizes: tuple[int, ...] = CONTEXT_SIZES
+    pool_range: tuple[int, int] | None = None
 
     @property
     def sealed(self) -> bool:
@@ -84,13 +133,58 @@ class ArmConfig:
                 index += 1
         return out
 
+    def pool_sizes(self) -> dict[str, int]:
+        """Context-pool size of every corpus, keyed by corpus ID."""
+
+        corpora = self.corpora()
+        if self.pool_range is None:
+            return {corpus: int(self.pool_size) for _, _, corpus in corpora}
+        sizes = geometric_pool_sizes(len(corpora), *self.pool_range)
+        n_ctx = len(self.contexts)
+        rng = _arm_rng(self.arm)
+        dealt: dict[str, list[int]] = {context: [] for context in self.contexts}
+        for tier in range(self.corpora_per_context):
+            tier_sizes = sizes[tier * n_ctx:(tier + 1) * n_ctx]
+            for j, c in enumerate(rng.permutation(n_ctx)):
+                dealt[self.contexts[int(c)]].append(tier_sizes[j])
+        out = {}
+        for context in self.contexts:
+            order = rng.permutation(self.corpora_per_context)
+            for k in range(self.corpora_per_context):
+                out[f"{context}_{k + 1:02d}"] = int(dealt[context][int(order[k])])
+        return out
+
+    def pool_size_of(self, corpus: str) -> int:
+        sizes = self.pool_sizes()
+        if corpus not in sizes:
+            raise KeyError(f"{corpus!r} is not a corpus of the {self.arm} arm")
+        return sizes[corpus]
+
+    def cohort_sizes(self, corpus: str) -> tuple[int, ...]:
+        """The corpus's cohort sizes: the grid sizes below its pool, then the whole pool."""
+
+        return cohort_sizes_for_pool(self.context_sizes, self.pool_size_of(corpus))
+
+    def needed(self, corpus: str) -> int:
+        """Kept patients the corpus needs: its query rows plus its pool."""
+
+        return int(self.query_size) + self.pool_size_of(corpus)
+
+    def layout(self) -> list[dict[str, object]]:
+        """Per corpus: index, context, ID, pool, query rows, and cohort sizes (counts only)."""
+
+        return [{"corpus_index": index, "context": context, "corpus": corpus,
+                 "pool": self.pool_size_of(corpus), "query": int(self.query_size),
+                 "cohort_sizes": list(self.cohort_sizes(corpus))}
+                for index, context, corpus in self.corpora()]
+
 
 ARMS: dict[str, ArmConfig] = {
     "pilot": ArmConfig("pilot", ("cll",), 2, 60, query_size=20, pool_size=40,
                        context_sizes=(20, 40)),
-    "validation": ArmConfig("validation", VALIDATION_CONTEXTS, 2, BLOCK_SIZE),
-    "test_iid": ArmConfig("test_iid", VALIDATION_CONTEXTS, 3, BLOCK_SIZE),
-    "test_shift": ArmConfig("test_shift", SHIFT_CONTEXTS, 3, BLOCK_SIZE),
+    "validation": ArmConfig("validation", VALIDATION_CONTEXTS, 2, BLOCK_SIZE, pool_range=POOL_RANGE),
+    "test_iid": ArmConfig("test_iid", VALIDATION_CONTEXTS, 3, BLOCK_SIZE, pool_range=POOL_RANGE),
+    "test_shift": ArmConfig("test_shift", SHIFT_CONTEXTS, 3, BLOCK_SIZE, pool_range=POOL_RANGE),
 }
 
 

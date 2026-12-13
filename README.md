@@ -653,7 +653,9 @@ A configurable note writer writes the narrative (an OpenAI-compatible server
 such as vLLM with an open-weights model, or a Claude endpoint of a Databricks AI
 Gateway). `finalize` and `verify` refuse an arm where QC dropped more than 10%
 of a corpus's rendered patients. There is a visible validation arm and two sealed test arms
-(`test_iid`, `test_shift`). Their rendered records are reused by the prior
+(`test_iid`, `test_shift`). Corpora have different context pools (2,000 to 20,000 patients,
+geometric across each arm's corpora), and each draw scores cohorts of the grid sizes 100 to
+10,000 below a corpus's pool plus the whole pool (`layout --arm ARM` lists them). Their rendered records are reused by the prior
 rounds (below), which add program-mechanism draws to them (`add-draws`); the
 designed draws of the test arms are scored only inside the rounds' sealed
 reserve. The `ceiling`
@@ -665,6 +667,7 @@ own error.
 ```bash
 python -m heldout_bench.cli generate --arm validation --generator all --writer openai --base-url http://HOST:8000/v1 --model SERVED_MODEL_ID
 python -m heldout_bench.cli finalize --arm validation
+python -m heldout_bench.cli layout --arm validation   # pools, query rows, and cohort sizes per corpus
 python -m oci.evaluation.sealed run --tier validation --run-kind val_2026-12-09 --methods benchmarks/sealed_methods_2026-12-09.json
 # The same methods on the documented true characteristics, compared with the run above
 python -m oci.evaluation.sealed ceiling --tier validation --methods benchmarks/sealed_ceiling_documented_2026-12-09.json \
@@ -695,7 +698,13 @@ closed below 95% retention for 90% of the patients), a 15-type note vocabulary,
 learned pooling of each note's chunks, and Stream-C episodes from a cache of the
 training-side rich-records corpus with treatment and outcome from the round's
 library, beside Stream A (notes moved back by the rich corpus's last-note gaps),
-Stream B, and tabular replay. A program counts as novel when its description length
+Stream B, and tabular replay. Round 1 trains at contexts up to 20,000 patients
+(Streams A and C and tabular replay; Stream B up to 5,000), with note streams kept in
+host memory and the temporal encoder's gradients taken on 5,000 context patients
+per pass; its tabular model (`SparseTabularCausalPFN_programs_round01`) trains on
+contexts of 80 to 20,000 rows, and tabular program cohorts run from 50 to 20,000 rows.
+`scripts/profile_pfn_context_scaling.py` measures GPU memory and time per context
+size on the training GPU before such a launch. A program counts as novel when its description length
 under the frozen grammar is high or the grammar cannot express it; unusual
 parameter values alone do not count. Only primary-cell programs are taken, and a
 record program only when some record type of each arm it is drawn on documents all

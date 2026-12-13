@@ -15,8 +15,8 @@
   "draws_per_spec": 3,
   "tabular": {
     "query_rows": 200,
-    "context_pool": 2000,
-    "n_ctx_grid": [50, 100, 200, 400, 800, 2000],
+    "context_pool": 20000,
+    "n_ctx_grid": [50, 100, 200, 400, 800, 2000, 5000, 10000, 20000],
     "min_arm_rows": 2
   },
   "corpus_pools": {

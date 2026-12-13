@@ -1263,7 +1263,8 @@ class StructuredTemporalEncoder(nn.Module):
     def _pool_note_chunks(self, ns: NoteNumericStreamData, total_notes: int, fallback: torch.Tensor) -> torch.Tensor:
         """Attention-pool each note's unit embeddings (zero-initialized score: the mean pooling)."""
         device = fallback.device
-        x = ns.chunk_embs.to(device=device, dtype=torch.float32)
+        # To the device as stored (float16, possibly from the host), then float32 there (exact)
+        x = ns.chunk_embs.to(device).to(torch.float32)
         if x.numel() == 0:
             return fallback
         g = ns.chunk_note_idx.to(device=device, dtype=torch.long)
@@ -1416,10 +1417,11 @@ class StructuredTemporalEncoder(nn.Module):
             )
             total_notes = int(len(ns_eff.note_embs))
             if total_notes > 0:
-                note_in = ns_eff.note_embs.to(device=device, dtype=dtype)
+                note_in = ns_eff.note_embs.to(device).to(dtype)
                 if self.has_chunk_pooling and ns_eff.chunk_embs is not None and ns_eff.chunk_note_idx is not None:
                     note_in = self._pool_note_chunks(ns_eff, total_notes, note_in)
-                m_ctx_in = ns_eff.mention_ctx.to(device=device, dtype=dtype)
+                # Host streams keep mention embeddings in float16 (exact); converted on the device
+                m_ctx_in = ns_eff.mention_ctx.to(device).to(dtype)
                 if self.has_text_adapter:
                     note_in = self.note_text_adapter(note_in)
                     m_ctx_in = self.num_anchor_adapter(m_ctx_in)
@@ -1525,11 +1527,62 @@ class StructuredTemporalEncoder(nn.Module):
             flat_in = torch.cat([flat_in, xm_t], dim=1)
         return self.out_proj(flat_in).float()
 
+    def grad_blocks(
+        self,
+        n_patients: int,
+        *,
+        context_count: int | None = None,
+        grad_patients: int | None = None,
+        grad_seed: int | None = None,
+    ) -> list[tuple[int, int, bool]] | None:
+        """The ``(start, end, with_grad)`` patient blocks of a partial-gradient pass, or ``None``.
+
+        A pass is partial only in training with gradients enabled, with ``grad_patients`` set and
+        more than that many context patients (the first ``context_count`` patients; all of them
+        when ``None``). Context and query patients then fall in separate blocks of
+        ``temporal_chunk_size``; a seeded random set of context blocks covering at least
+        ``grad_patients`` patients and every query block are encoded with gradients, the other
+        context blocks without.
+        """
+        if grad_patients is None or not (self.training and torch.is_grad_enabled()):
+            return None
+        n_ctx = int(n_patients if context_count is None else context_count)
+        if not 0 <= n_ctx <= n_patients:
+            raise ValueError("context_count must be between 0 and the number of patients")
+        if int(grad_patients) < 1:
+            raise ValueError("grad_patients must be positive")
+        if n_ctx <= int(grad_patients):
+            return None
+        chunk = self.cfg.temporal_chunk_size
+        ctx_blocks = [(s, min(n_ctx, s + chunk)) for s in range(0, n_ctx, chunk)]
+        rng = np.random.default_rng([0 if grad_seed is None else int(grad_seed), n_ctx, 6151])
+        chosen: set[int] = set()
+        covered = 0
+        for b in rng.permutation(len(ctx_blocks)).tolist():
+            if covered >= int(grad_patients):
+                break
+            chosen.add(b)
+            covered += ctx_blocks[b][1] - ctx_blocks[b][0]
+        blocks = [(s, e, i in chosen) for i, (s, e) in enumerate(ctx_blocks)]
+        blocks += [(s, min(n_patients, s + chunk), True) for s in range(n_ctx, n_patients, chunk)]
+        return blocks
+
     def forward(
         self,
         rows: list[dict] | None,
         note_stream: NoteNumericStreamData | None = None,
+        *,
+        context_count: int | None = None,
+        grad_patients: int | None = None,
+        grad_seed: int | None = None,
     ) -> torch.Tensor:
+        """Learned columns of every patient, encoded in blocks of ``temporal_chunk_size``.
+
+        ``note_stream`` may live on the host: each block's tensors move to the encoder's
+        device inside :meth:`_encode_chunk` (inside the checkpointed closure in training, so
+        the recompute moves them again and no device copy outlives its block).
+        ``grad_patients`` and ``grad_seed`` make a training pass partial (:meth:`grad_blocks`).
+        """
         n_patients = (
             len(rows)
             if rows is not None
@@ -1538,14 +1591,21 @@ class StructuredTemporalEncoder(nn.Module):
         if n_patients == 0:
             return self.labs.weight.new_empty((0, self.cfg.learned_temporal_dim), dtype=torch.float32)
         chunk = self.cfg.temporal_chunk_size
-        if n_patients <= chunk:
-            return self._encode_chunk(rows, note_stream)
+        blocks = self.grad_blocks(
+            n_patients, context_count=context_count, grad_patients=grad_patients, grad_seed=grad_seed
+        )
+        if blocks is None:
+            if n_patients <= chunk:
+                return self._encode_chunk(rows, note_stream)
+            blocks = [(s, min(n_patients, s + chunk), True) for s in range(0, n_patients, chunk)]
         outputs = []
-        for start in range(0, n_patients, chunk):
-            end = min(n_patients, start + chunk)
+        for start, end, with_grad in blocks:
             sub_rows = rows[start:end] if rows is not None else None
             sub_ns = note_stream.slice_patients(start, end) if note_stream is not None else None
-            if self.training and torch.is_grad_enabled():
+            if not with_grad:
+                with torch.no_grad():
+                    out = self._encode_chunk(sub_rows, sub_ns)
+            elif self.training and torch.is_grad_enabled():
                 # Dummy requires_grad tensor satisfies PyTorch checkpoint when inputs are Python dicts.
                 dummy = self.labs.weight.new_zeros(1, requires_grad=True)
                 out = checkpoint(
@@ -1640,6 +1700,18 @@ class StructuredTemporalEncoder(nn.Module):
 # ==============================================================================
 # 3. DIFFERENTIABLE HYBRID STANDARDIZATION & PAIR HELPERS (ZERO EDITS TO oci/tabular_pfn)
 # ==============================================================================
+def _encoder_partial_kwargs(grad_patients: int | None, grad_seed: int | None, *,
+                            context_count: int | None = None) -> dict:
+    """``StructuredTemporalEncoder.forward`` arguments of a partial-gradient pass (none without
+    ``grad_patients``, so a full pass calls the encoder exactly as before)."""
+    if grad_patients is None:
+        return {}
+    out = {"grad_patients": int(grad_patients), "grad_seed": grad_seed}
+    if context_count is not None:
+        out["context_count"] = int(context_count)
+    return out
+
+
 def _standardize_learned_context_diff(Z_ctx: torch.Tensor):
     """Differentiable column-wise standardization for strictly finite learned features."""
     Z_f = Z_ctx.float()
@@ -2617,8 +2689,14 @@ class MultimodalTabularPFN(nn.Module):
         always_screen_learned_cols: bool | None = None,
         learned_gate_floor: float = 0.0,
         aux_z_collector: list | None = None,
+        encoder_grad_patients: int | None = None,
+        encoder_grad_seed: int | None = None,
     ):
-        """Run multimodal PFN given precomputed explicit multimodal features (fast for multi-preset eval)."""
+        """Run multimodal PFN given precomputed explicit multimodal features (fast for multi-preset eval).
+
+        ``encoder_grad_patients`` and ``encoder_grad_seed`` make a training pass of the temporal
+        encoder partial over the context rows (:meth:`StructuredTemporalEncoder.grad_blocks`).
+        """
         device = self.centers.device
         if t_ctx is None or y_ctx is None:
             t_ctx, y_ctx = binary_observations(context_rows, device)
@@ -2655,7 +2733,10 @@ class MultimodalTabularPFN(nn.Module):
                 ),
             )
         with _autocast(device, precision):
-            Z_all = self.temporal_encoder(all_rows, note_stream=ns)
+            Z_all = self.temporal_encoder(
+                all_rows, note_stream=ns,
+                **_encoder_partial_kwargs(encoder_grad_patients, encoder_grad_seed, context_count=n_ctx),
+            )
         Z_ctx = Z_all[:n_ctx]
         Z_q = Z_all[n_ctx:]
         out = self._condition_and_query_hybrid(
@@ -2693,6 +2774,8 @@ class MultimodalTabularPFN(nn.Module):
         aux_z_collector: list | None = None,
         rows_ctx: list[dict] | None = None,
         rows_q: list[dict] | None = None,
+        encoder_grad_patients: int | None = None,
+        encoder_grad_seed: int | None = None,
     ):
         """Run end-to-end multimodal PFN from precomputed explicit columns with
         ``StructuredTemporalEncoder`` + Tabular head.
@@ -2702,7 +2785,10 @@ class MultimodalTabularPFN(nn.Module):
         carry the patients' structured events and note days (the temporal encoder then reads
         them as it reads a ``longitudinal`` corpus's rows). Falls back cleanly to
         ``self.tabular_head`` for checkpoints without a temporal encoder, or without a
-        note-numeric stream when no rows are given.
+        note-numeric stream when no rows are given. ``encoder_grad_patients`` and
+        ``encoder_grad_seed`` make a training pass of the temporal encoder partial over the
+        context rows (:meth:`StructuredTemporalEncoder.grad_blocks`); query rows always get
+        gradients.
         """
         device = self.centers.device
         enc = self.temporal_encoder
@@ -2711,7 +2797,8 @@ class MultimodalTabularPFN(nn.Module):
         if enc is None or not (has_rows or has_notes):
             return self.tabular_head(X_exp_ctx, t_ctx, y_ctx, X_exp_q)
         with _autocast(device, precision):
-            Z_ctx = enc(rows_ctx if has_rows else None, note_stream=note_stream_ctx if has_notes else None)
+            Z_ctx = enc(rows_ctx if has_rows else None, note_stream=note_stream_ctx if has_notes else None,
+                        **_encoder_partial_kwargs(encoder_grad_patients, encoder_grad_seed))
             Z_q = enc(rows_q if has_rows else None, note_stream=note_stream_q if has_notes else None)
         out = self._condition_and_query_hybrid(
             X_exp_ctx,
@@ -2743,6 +2830,8 @@ class MultimodalTabularPFN(nn.Module):
         always_screen_learned_cols: bool | None = None,
         learned_gate_floor: float = 0.0,
         aux_z_collector: list | None = None,
+        encoder_grad_patients: int | None = None,
+        encoder_grad_seed: int | None = None,
     ):
         """End-to-end longitudinal multimodal (or notes-only) forward pass."""
         device = self.centers.device
@@ -2776,6 +2865,8 @@ class MultimodalTabularPFN(nn.Module):
                 always_screen_learned_cols=always_screen_learned_cols,
                 learned_gate_floor=learned_gate_floor,
                 aux_z_collector=aux_z_collector,
+                encoder_grad_patients=encoder_grad_patients,
+                encoder_grad_seed=encoder_grad_seed,
             )
         return self.forward_multimodal_from_explicit(
             X_exp_ctx,
@@ -2787,6 +2878,8 @@ class MultimodalTabularPFN(nn.Module):
             always_screen_learned_cols=always_screen_learned_cols,
             learned_gate_floor=learned_gate_floor,
             aux_z_collector=aux_z_collector,
+            encoder_grad_patients=encoder_grad_patients,
+            encoder_grad_seed=encoder_grad_seed,
         )
 
 
@@ -3200,9 +3293,20 @@ def _v23_selection_seed() -> int:
     return TierRegistry.load().base_seed("mmai_v23", "selection")
 
 
-def _v23_rich_kwargs(feature_cfg: ExplicitFeatureConfig, shift_gaps) -> dict:
-    """Stream-A episode options of the rich recipe (none for the other feature presets)."""
+def _encoder_grad_kwargs(grad_patients: int | None, seed: int, step: int, micro_idx: int) -> dict:
+    """Partial-gradient arguments of one training micro-step (none without ``grad_patients``)."""
+    if grad_patients is None:
+        return {}
+    grad_seed = int(np.random.default_rng([int(seed), int(step), int(micro_idx), 6151]).integers(2**62))
+    return {"encoder_grad_patients": int(grad_patients), "encoder_grad_seed": grad_seed}
+
+
+def _v23_rich_kwargs(feature_cfg: ExplicitFeatureConfig, shift_gaps, *, host_note_stream: bool = False) -> dict:
+    """Stream-A episode options of the rich recipe (none for the other feature presets) and, with
+    ``host_note_stream``, a note stream kept on the host."""
     out: dict = {}
+    if host_note_stream:
+        out["host_note_stream"] = True
     if feature_cfg.note_chunk_stream:
         out["include_chunk_stream"] = True
     if feature_cfg.note_type_vocab:
@@ -3563,6 +3667,11 @@ def train_multimodal_pfn(
     rich_within_cohort_prob: float = 0.65,
     rich_note_presence_prob: float = 0.35,
     v23_note_day_shift: bool = False,
+    host_note_stream: bool = False,
+    encoder_grad_patients: int | None = None,
+    simulated_max_context: int | None = None,
+    eval_large_context_size: int = 0,
+    eval_large_studies: int = 0,
 ) -> dict:
     """Train ``MultimodalTabularPFN`` on Stream-B multimodal episodes, optional MMAI v23 (Stream A),
     optional rich-records (Stream C) episodes, and tabular replay.
@@ -3609,6 +3718,18 @@ def train_multimodal_pfn(
     back by a last-note-to-index gap drawn from the rich cache's training split (the v23
     cache dates every last note at day 0). With ``rich_prob = 0`` and the shift off the
     micro-step schedule and every episode are unchanged.
+
+    Large contexts: ``host_note_stream`` builds Stream-A and Stream-C note streams on the host
+    and moves each ``temporal_chunk_size`` block to the device inside the temporal encoder
+    (the same values; only the block in use is on the device). ``encoder_grad_patients``
+    encodes, in a training pass with more context patients than that, a seeded random set of
+    context blocks covering at least that many patients with gradients and the other context
+    blocks without (query patients always with). ``simulated_max_context`` caps Stream-B
+    contexts (log-uniform on ``[min_context_size, min(context_size, simulated_max_context)]``),
+    whose text the backbone encodes live in every episode. ``eval_large_context_size`` with
+    ``eval_large_studies > 0`` adds a monitor at that context size on Stream C's
+    ``rich_eval_split`` (else Stream A's ``v23_eval_split``), logged as ``eval_large_*``.
+    The defaults keep every episode and monitor unchanged.
     """
     from .mmai_v23 import UNMEASURED_CONF_SIGNS
 
@@ -3651,6 +3772,15 @@ def train_multimodal_pfn(
     if not (0.0 <= float(rich_notes_only_prob) <= 1.0 and 0.0 <= float(rich_longitudinal_prob)
             and float(rich_notes_only_prob) + float(rich_longitudinal_prob) <= 1.0 + 1e-12):
         raise ValueError("rich_notes_only_prob and rich_longitudinal_prob must be probabilities summing to at most 1")
+    if encoder_grad_patients is not None and int(encoder_grad_patients) < 1:
+        raise ValueError("encoder_grad_patients must be positive (or None for every patient)")
+    if simulated_max_context is not None and int(simulated_max_context) < int(min_context_size):
+        raise ValueError("simulated_max_context must be at least min_context_size")
+    if int(eval_large_studies) < 0 or (int(eval_large_studies) > 0 and int(eval_large_context_size) < 1):
+        raise ValueError("eval_large_studies > 0 needs a positive eval_large_context_size")
+    stream_b_max_context = (
+        int(context_size) if simulated_max_context is None else min(int(context_size), int(simulated_max_context))
+    )
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     dev = torch.device(device)
@@ -3878,6 +4008,16 @@ def train_multimodal_pfn(
             })
         if v23_note_day_shift:
             settings["v23_note_day_shift"] = True
+        # Large-context settings, recorded only when used (earlier runs' settings are unchanged)
+        for key, value, default in (
+            ("host_note_stream", bool(host_note_stream), False),
+            ("encoder_grad_patients", encoder_grad_patients, None),
+            ("simulated_max_context", simulated_max_context, None),
+            ("eval_large_context_size", int(eval_large_context_size), 0),
+            ("eval_large_studies", int(eval_large_studies), 0),
+        ):
+            if value != default:
+                settings[key] = value
         if bank is not None:
             sha = _write_gzip_json(run_dir / DESIGN_BANK_FILENAME, bank)
             settings["design_bank_file"] = DESIGN_BANK_FILENAME
@@ -3983,6 +4123,8 @@ def train_multimodal_pfn(
             # sealed evaluator does on a longitudinal corpus
             "include_structured_rows": model.temporal_encoder is not None,
         }
+        if host_note_stream:
+            rich_episode_kwargs["host_note_stream"] = True
         if library_path is not None:
             from functools import partial
 
@@ -4018,12 +4160,13 @@ def train_multimodal_pfn(
                 file=sys.stderr,
                 flush=True,
             )
-        if rich_eval_studies > 0 and rich_eval_split in (rich_manifest.get("splits") or {}) \
+        if (rich_eval_studies > 0 or eval_large_studies > 0) and rich_eval_split in (rich_manifest.get("splits") or {}) \
                 and "tabular_sampler" in rich_episode_kwargs:
             from oci.evaluation.tiers import TierRegistry
 
-            # The monitor's seeds are the registry's rich_records selection seeds (max_studies enforced)
-            TierRegistry.load().episode_seeds("rich_records", "selection", int(rich_eval_studies))
+            # The monitors' seeds are the registry's rich_records selection seeds (max_studies enforced)
+            TierRegistry.load().episode_seeds("rich_records", "selection", max(int(rich_eval_studies),
+                                                                               int(eval_large_studies)))
             rich_val_store = RichRecordsEpisodeStore(rich_cache_dir, split=rich_eval_split)
 
     head_frozen = bool(model.model_cfg.freeze_tabular_head)
@@ -4115,6 +4258,55 @@ def train_multimodal_pfn(
     prior_train_dict = asdict(replace(prior, design_split="train"))
     cached_tab_ev: dict | None = None
 
+    def _large_context_eval() -> dict | None:
+        """The large-context monitor on Stream C's eval split (else Stream A's), or ``None``."""
+        if rich_val_store is not None:
+            from .rich_cache import evaluate_on_rich
+
+            ev = evaluate_on_rich(
+                model, rich_val_store, studies=eval_large_studies, context_size=eval_large_context_size,
+                query_size=rich_query_size, seed=_rich_selection_seed(), episode_kwargs=rich_episode_kwargs,
+                precision=precision,
+            )
+            source = "rich"
+        elif v23_val_store is not None and evaluate_on_v23_fn is not None:
+            ev = evaluate_on_v23_fn(
+                model if (v23_use_note_stream and v23_val_store.has_note_stream_cache) else model.tabular_head,
+                v23_val_store,
+                studies=eval_large_studies,
+                context_size=eval_large_context_size,
+                query_size=v23_query_size,
+                sent_km_k=v23_sent_km_k,
+                num_km_k=v23_num_km_k if v23_val_store.has_num_cache else 0,
+                num_km_tau=v23_num_km_tau,
+                lex_svd_dim=v23_lex_svd_dim if v23_val_store.has_lex_cache else 0,
+                lex_tfidf_dim=v23_lex_tfidf_dim if v23_val_store.has_lex_cache else 0,
+                lex_tfidf_max_corr=v23_lex_tfidf_max_corr,
+                include_note_cadence=v23_include_note_cadence,
+                note_presence_prob=v23_note_presence_prob,
+                numeric_factor_boost=v23_numeric_factor_boost,
+                seed=_v23_selection_seed(),
+                notes_only_prob=v23_notes_only_prob,
+                prior=prior,
+                unmeasured_conf_sign=v23_unmeasured_conf_sign,
+                **_v23_rich_kwargs(model.feature_cfg, v23_shift_gaps, host_note_stream=host_note_stream),
+            )
+            source = "v23"
+        else:
+            return None
+        return {
+            "source": source,
+            "context_size": int(eval_large_context_size),
+            "mean_n_ctx": ev.get("mean_n_ctx"),
+            "studies": ev.get("studies"),
+            "cate_rmse": ev.get("cate_rmse"),
+            "zero_cate_rmse": ev.get("zero_cate_rmse"),
+            "within_r": ev.get("within_r"),
+            "pool_r": ev.get("pool_r"),
+            "prop_rmse": ev.get("prop_rmse"),
+            "ate_rmse": ev.get("ate_rmse"),
+        }
+
     def _run_dual_eval(cur_step: int, elapsed_s: float) -> dict:
         nonlocal cached_tab_ev
         t_ev = time.monotonic()
@@ -4184,7 +4376,7 @@ def train_multimodal_pfn(
                 notes_only_prob=v23_notes_only_prob,
                 prior=prior,
                 unmeasured_conf_sign=v23_unmeasured_conf_sign,
-                **_v23_rich_kwargs(model.feature_cfg, v23_shift_gaps),
+                **_v23_rich_kwargs(model.feature_cfg, v23_shift_gaps, host_note_stream=host_note_stream),
             )
             _release_host_memory()
         rich_ev = None
@@ -4201,6 +4393,10 @@ def train_multimodal_pfn(
                 episode_kwargs=rich_episode_kwargs,
                 precision=precision,
             )
+            _release_host_memory()
+        large_ev = None
+        if eval_large_studies > 0:
+            large_ev = _large_context_eval()
             _release_host_memory()
         if dev.type == "cuda":
             torch.cuda.empty_cache()
@@ -4250,6 +4446,8 @@ def train_multimodal_pfn(
                 "rich_ate_rmse": rich_ev.get("ate_rmse"),
                 "rich_studies": rich_ev.get("studies"),
             })
+        if large_ev is not None:
+            ev_rec.update({f"eval_large_{k}": v for k, v in large_ev.items()})
         with metrics_path.open("a", encoding="utf-8") as mf:
             mf.write(json.dumps(ev_rec) + "\n")
         v23_str = (
@@ -4288,7 +4486,7 @@ def train_multimodal_pfn(
     t_start = time.monotonic()
     # Monitors run when any of them has studies (the longitudinal one only with eval_studies > 0)
     any_eval = (eval_studies > 0 or tabular_eval_studies > 0 or (v23_val_store is not None and v23_eval_studies > 0)
-                or (rich_val_store is not None and rich_eval_studies > 0))
+                or (rich_val_store is not None and rich_eval_studies > 0) or eval_large_studies > 0)
     if start_step == 0 and eval_step_zero and any_eval:
         ev0 = _run_dual_eval(0, 0.0)
         if select_best_checkpoint and ev0["selection_cate_rmse"] is not None \
@@ -4366,7 +4564,7 @@ def train_multimodal_pfn(
                     continue
                 ep_rng = np.random.default_rng([seed, step, micro_idx, 7919])
                 if kind == "multimodal":
-                    n_ctx_ep = _sample_log_uniform_int(ep_rng, min_context_size, context_size)
+                    n_ctx_ep = _sample_log_uniform_int(ep_rng, min_context_size, stream_b_max_context)
                     design = _select_episode_design(
                         seed, step, False, train_designs, micro_step=micro_idx + 1
                     )
@@ -4489,7 +4687,7 @@ def train_multimodal_pfn(
                         numeric_factor_boost=v23_numeric_factor_boost,
                         prior=prior,
                         unmeasured_conf_sign=v23_unmeasured_conf_sign,
-                        **_v23_rich_kwargs(model.feature_cfg, v23_shift_gaps),
+                        **_v23_rich_kwargs(model.feature_cfg, v23_shift_gaps, host_note_stream=host_note_stream),
                     )
                     oracle = torch.stack([ep["true_y0_q"], ep["true_y1_q"]], dim=1)
                     ep_meta = ep["meta"]
@@ -4511,6 +4709,7 @@ def train_multimodal_pfn(
                                 always_screen_learned_cols=cur_screen_learned,
                                 learned_gate_floor=cur_gate_floor,
                                 aux_z_collector=aux_out if cur_aux_z_weight > 0.0 else None,
+                                **_encoder_grad_kwargs(encoder_grad_patients, seed, step, micro_idx),
                             )
                         else:
                             ol, pl, sc, _ = model.forward_tabular(
@@ -4573,6 +4772,7 @@ def train_multimodal_pfn(
                                 learned_gate_floor=cur_gate_floor,
                                 aux_z_collector=aux_out if cur_aux_z_weight > 0.0 else None,
                                 **({"rows_ctx": ep["rows_ctx"], "rows_q": ep["rows_q"]} if rich_rows else {}),
+                                **_encoder_grad_kwargs(encoder_grad_patients, seed, step, micro_idx),
                             )
                         else:
                             ol, pl, sc, _ = model.forward_tabular(ep["X_ctx"], ep["t_ctx"], ep["y_ctx"], ep["X_q"])
@@ -4637,6 +4837,7 @@ def train_multimodal_pfn(
                             always_screen_learned_cols=cur_screen_learned,
                             learned_gate_floor=cur_gate_floor,
                             aux_z_collector=aux_out if cur_aux_z_weight > 0.0 else None,
+                            **_encoder_grad_kwargs(encoder_grad_patients, seed, step, micro_idx),
                         )
                         ep_loss, parts = model.tabular_head.loss_components(
                             ol, pl, sc, oracle, true_prop, true_roles=None
@@ -4915,6 +5116,30 @@ def _build_parser(train_defaults: dict | None = None) -> argparse.ArgumentParser
         "--rich-cache-dir training split (the v23 cache dates every last note at day 0).",
     )
     tr.add_argument(
+        "--host-note-stream",
+        action="store_true",
+        help="Keep Stream-A and Stream-C note streams on the host and move each temporal-encoder "
+        "block to the device when it is encoded (the same values; for contexts of many patients).",
+    )
+    tr.add_argument(
+        "--encoder-grad-patients",
+        type=int,
+        default=None,
+        help="In training passes with more context patients than this, encode a seeded random set of "
+        "context blocks covering at least this many patients with gradients and the rest without "
+        "(query patients always with). Default: every patient.",
+    )
+    tr.add_argument(
+        "--simulated-max-context",
+        type=int,
+        default=None,
+        help="Largest Stream-B (simulated, live-encoded) context; default --context-size.",
+    )
+    tr.add_argument("--eval-large-context-size", type=int, default=0,
+                    help="Context size of the large-context monitor (Stream C, else Stream A); 0 = off.")
+    tr.add_argument("--eval-large-studies", type=int, default=0,
+                    help="Studies of the large-context monitor; 0 = off.")
+    tr.add_argument(
         "--rich-cache-dir",
         default=None,
         type=Path,
@@ -5151,7 +5376,9 @@ _ADDED_TRAIN_ARG_DEFAULTS = {"prior_library": None, "stream_b_library_prob": 0.0
                              "rich_eval_studies": 32, "rich_eval_context": 800, "rich_min_context": 120,
                              "rich_max_context": 4000, "rich_query_size": 128, "rich_notes_only_prob": 0.40,
                              "rich_longitudinal_prob": 0.40, "rich_within_cohort_prob": 0.65,
-                             "rich_note_presence_prob": 0.35}
+                             "rich_note_presence_prob": 0.35, "host_note_stream": False,
+                             "encoder_grad_patients": None, "simulated_max_context": None,
+                             "eval_large_context_size": 0, "eval_large_studies": 0}
 
 
 def _input_hashes(args: argparse.Namespace) -> dict:
@@ -5218,30 +5445,36 @@ def _record_or_check_train_args(args: argparse.Namespace, preset: str | None) ->
     path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
 
 
+def model_config_from_args(args: argparse.Namespace) -> MultimodalPFNConfig:
+    """The ``MultimodalPFNConfig`` that ``train`` builds from its parsed arguments."""
+
+    return MultimodalPFNConfig(
+        learned_temporal_dim=args.learned_temporal_dim,
+        event_width=args.event_width,
+        event_layers=args.event_layers,
+        event_heads=args.event_heads,
+        temporal_chunk_size=args.temporal_chunk_size,
+        always_screen_learned_cols=(not args.no_always_screen_learned)
+        and (not args.screen_learned_during_warmup_only),
+        enable_note_numeric_stream=bool(args.enable_note_numeric_stream),
+        note_numeric_queries=args.note_numeric_queries,
+        note_numeric_frequencies=args.note_numeric_frequencies,
+        enable_text_adapter=bool(args.enable_text_adapter),
+        text_adapter_bottleneck=args.text_adapter_bottleneck,
+        enable_presence_features=bool(args.enable_presence_features),
+        cross_modal_clock_dim=int(args.cross_modal_clock_dim),
+        freeze_tabular_head=bool(args.freeze_tabular_head),
+        freeze_cate_gates=bool(args.freeze_cate_gates),
+        note_chunk_pooling=bool(args.note_chunk_pooling),
+        note_type_embedding=bool(args.note_type_embedding),
+    )
+
+
 def main(argv: list[str] | None = None) -> None:
     args, preset = parse_train_args(list(sys.argv[1:] if argv is None else argv))
     if args.cmd == "train":
         _record_or_check_train_args(args, preset)
-        model_cfg = MultimodalPFNConfig(
-            learned_temporal_dim=args.learned_temporal_dim,
-            event_width=args.event_width,
-            event_layers=args.event_layers,
-            event_heads=args.event_heads,
-            temporal_chunk_size=args.temporal_chunk_size,
-            always_screen_learned_cols=(not args.no_always_screen_learned)
-            and (not args.screen_learned_during_warmup_only),
-            enable_note_numeric_stream=bool(args.enable_note_numeric_stream),
-            note_numeric_queries=args.note_numeric_queries,
-            note_numeric_frequencies=args.note_numeric_frequencies,
-            enable_text_adapter=bool(args.enable_text_adapter),
-            text_adapter_bottleneck=args.text_adapter_bottleneck,
-            enable_presence_features=bool(args.enable_presence_features),
-            cross_modal_clock_dim=int(args.cross_modal_clock_dim),
-            freeze_tabular_head=bool(args.freeze_tabular_head),
-            freeze_cate_gates=bool(args.freeze_cate_gates),
-            note_chunk_pooling=bool(args.note_chunk_pooling),
-            note_type_embedding=bool(args.note_type_embedding),
-        )
+        model_cfg = model_config_from_args(args)
         feat_cfg = EXPLICIT_FEATURE_PRESETS[args.feature_preset]
         if args.num_km_tau is not None:
             feat_cfg = replace(feat_cfg, num_km_tau=float(args.num_km_tau))
@@ -5331,6 +5564,11 @@ def main(argv: list[str] | None = None) -> None:
             rich_within_cohort_prob=float(args.rich_within_cohort_prob),
             rich_note_presence_prob=float(args.rich_note_presence_prob),
             v23_note_day_shift=bool(args.v23_note_day_shift),
+            host_note_stream=bool(args.host_note_stream),
+            encoder_grad_patients=args.encoder_grad_patients,
+            simulated_max_context=args.simulated_max_context,
+            eval_large_context_size=int(args.eval_large_context_size),
+            eval_large_studies=int(args.eval_large_studies),
         )
         print(json.dumps(summary, indent=2))
     elif args.cmd == "evaluate":

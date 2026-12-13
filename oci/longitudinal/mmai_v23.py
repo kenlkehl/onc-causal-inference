@@ -2844,6 +2844,7 @@ class MMAIv23EpisodeStore:
         include_chunk_stream: bool = False,
         note_type_vocab: str = "",
         note_day_shift_gaps: np.ndarray | None = None,
+        host_note_stream: bool = False,
     ) -> dict[str, Any]:
         """Sample one long-note MMAI v23 causal study directly onto ``device``.
 
@@ -2856,7 +2857,9 @@ class MMAIv23EpisodeStore:
         gap drawn from it (a separate random stream, so every other draw is unchanged), since
         the cache dates every patient's last note at day 0: the note times and cadence are
         computed from the shifted days, and the timeline columns depend only on differences
-        between note days. With the defaults episodes are unchanged.
+        between note days. With the defaults episodes are unchanged. ``host_note_stream`` keeps
+        the note stream in host memory (the temporal encoder moves each block of patients to its
+        device; the same values); every other tensor is on ``device``.
 
         ``unmeasured_conf_sign`` (``"same"`` or ``"independent"``) sets the signs
         of the optional unmeasured confounder; see :func:`_add_unmeasured_confounder`.
@@ -2952,8 +2955,9 @@ class MMAIv23EpisodeStore:
         kept_notes: list[list[int]] | None = None
         note_stream_ctx = note_stream_q = None
         if (include_note_stream or include_note_cadence) and self.has_note_stream_cache:
+            note_dev = torch.device("cpu") if host_note_stream else dev
             ns_all = self._gather_note_stream(
-                sel, dev, include_chunks=bool(include_chunk_stream and include_note_stream),
+                sel, note_dev, include_chunks=bool(include_chunk_stream and include_note_stream),
                 include_types=bool(note_type_vocab and include_note_stream), day_shift=day_shift,
             )
             keep_probs = None
@@ -2972,7 +2976,7 @@ class MMAIv23EpisodeStore:
                         1.0 / (1.0 + np.exp(-np.clip(0.6 + 0.55 * sev_proxy + 0.85 * acc_lat, -6.0, 6.0)))
                     ).astype(np.float32)
             ns_all, cad_all_np, kept_notes = self._thin_note_stream_and_cadence(
-                ns_all, keep_probs, rng, dev, return_kept=True
+                ns_all, keep_probs, rng, note_dev, return_kept=True
             )
             if include_note_stream:
                 note_stream_ctx = ns_all.slice_patients(0, eff_ctx)
@@ -3312,11 +3316,13 @@ def evaluate_on_v23(
     include_chunk_stream: bool = False,
     note_type_vocab: str = "",
     note_day_shift_gaps: np.ndarray | None = None,
+    host_note_stream: bool = False,
 ) -> dict[str, Any]:
     """Evaluate a ``SparseTabularCausalPFN`` or ``MultimodalTabularPFN`` on ``mmai/v23``.
 
-    ``include_chunk_stream``, ``note_type_vocab``, and ``note_day_shift_gaps`` are passed to
-    :meth:`MMAIv23EpisodeStore.sample_episode` (the chunk stream only with the note stream).
+    ``include_chunk_stream``, ``note_type_vocab``, ``note_day_shift_gaps``, and
+    ``host_note_stream`` are passed to :meth:`MMAIv23EpisodeStore.sample_episode` (the chunk
+    stream only with the note stream).
     """
     was_training = tabular_head.training
     tabular_head.eval()
@@ -3366,6 +3372,7 @@ def evaluate_on_v23(
             include_chunk_stream=bool(include_chunk_stream and use_note_stream),
             note_type_vocab=note_type_vocab,
             note_day_shift_gaps=note_day_shift_gaps,
+            **({"host_note_stream": True} if host_note_stream else {}),
         )
         if use_note_stream and ep.get("note_stream_ctx") is not None:
             ol, pl, sc, _ = tabular_head.forward_notes_only_from_explicit(

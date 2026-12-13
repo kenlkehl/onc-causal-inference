@@ -45,7 +45,7 @@ import pandas as pd
 
 from oci.evaluation.cate_metrics import DEFAULT_N_BOOT, CohortPrediction, paired_difference
 from oci.evaluation.heldout_data import CohortInputs, CohortSpec, HeldoutDataError, HeldoutInputReader
-from oci.evaluation.sealed_report import PRIMARY_CELL
+from oci.evaluation.sealed_report import PRIMARY_CELL, _label_order, context_size_label
 from oci.evaluation.tiers import assert_not_test_tier
 
 WORLD_FILE = "world.parquet"
@@ -469,13 +469,14 @@ def method_pairs(ceiling: Mapping[str, Any], notes: Mapping[str, Any]) -> list[t
 
 
 def _groups(records: Sequence[Mapping[str, Any]]) -> dict[str, list[Mapping[str, Any]]]:
-    """Primary cells per arm, size, generator, and generator by size; each secondary cell per arm."""
+    """Primary cells per arm, context-size bucket (``sealed_report.context_size_label``), generator,
+    and generator by bucket; each secondary cell per arm."""
 
     out: dict[str, list[Mapping[str, Any]]] = {}
     for record in records:
-        arm, gen, n = record.get("arm"), record.get("generator"), record.get("n_ctx")
+        arm, gen, n = record.get("arm"), record.get("generator"), context_size_label(record.get("n_ctx"))
         cell = record.get("dgp_cell") or PRIMARY_CELL
-        keys = ((f"{arm}", f"{arm}/n{n}", f"{arm}/{gen}", f"{arm}/{gen}/n{n}")
+        keys = ((f"{arm}", f"{arm}/{n}", f"{arm}/{gen}", f"{arm}/{gen}/{n}")
                 if cell == PRIMARY_CELL else (f"{arm}:{cell}",))
         for key in keys:
             out.setdefault(key, []).append(record)
@@ -490,8 +491,9 @@ def _group_order(key: str) -> tuple[Any, ...]:
         return (arm, 3, cell, -1)
     parts = key.split("/")
 
-    def size(part: str) -> int | None:
-        return int(part[1:]) if part.startswith("n") and part[1:].isdigit() else None
+    def size(part: str) -> float | None:
+        order = _label_order(part) if part.startswith("n") else -1.0
+        return order if order >= 0 else None
 
     if len(parts) == 1:
         return (parts[0], 0, "", -1)

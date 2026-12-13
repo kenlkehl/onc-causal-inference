@@ -211,7 +211,7 @@ def _resolved_setting(entry, blocks):
 
 
 def test_rounds_grid_declares_the_scored_context_sizes_and_every_baseline_can_split():
-    from heldout_bench.registry import CONTEXT_SIZES
+    from heldout_bench.registry import ARMS
     from oci.rounds.methods import ROUND_FEATURE_PRESET
 
     grid, digest = tune.load_grid(ROUNDS_GRID)
@@ -223,8 +223,12 @@ def test_rounds_grid_declares_the_scored_context_sizes_and_every_baseline_can_sp
     assert suites["raw_x"]["feasible_context_sizes"] == program["tabular"]["n_ctx_grid"]
     assert grid["tabular_source"]["split"] == "val"
     assert 0 < grid["tabular_source"]["draws_per_spec"] < program["draws_per_spec"]
+    # The heldout suites declare every cohort size scored on the heldout arms (each corpus's grid
+    # sizes below its pool, plus the whole pool).
+    scored = sorted({n for arm in ("validation", "test_iid", "test_shift")
+                     for corpus in ARMS[arm].pool_sizes() for n in ARMS[arm].cohort_sizes(corpus)})
     for name in ("text_stream", "explicit_multimodal"):
-        assert suites[name]["source"] == "heldout" and suites[name]["feasible_context_sizes"] == list(CONTEXT_SIZES)
+        assert suites[name]["source"] == "heldout" and suites[name]["feasible_context_sizes"] == scored
     assert suites["explicit_multimodal"]["featurizer"]["kwargs"] == {"feature_preset": ROUND_FEATURE_PRESET}
     # The heldout suites keep the single run's tuning cohorts (same salt and schedule).
     v2, _ = tune.load_grid(tune.DEFAULT_GRID)

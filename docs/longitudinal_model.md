@@ -559,10 +559,39 @@ training first turns off PyTorch's cuDNN attention backend
 
 | Preset | Recipe |
 |---|---|
-| `MultimodalTabularPFN_programs_round01` | Round 1 of the prior rounds on long records (run by `scripts/train_programs_round.sh`): the `MultimodalTabularPFN_2026-12-09` recipe initialized from `artifacts/prior_rounds/round_01/SparseTabularCausalPFN_programs_round01` (`final`), with `prior_library=benchmarks/prior_rounds/library/round_01.json` and `stream_b_library_prob=0.5`; the `multimodal_presence_chunks64_rich_2026-12-11` feature preset with `note_chunk_pooling` and `note_type_embedding`; Stream C from `artifacts/rich_records_cache_chunks64_2026-12-11` (`rich_prob=0.25`, splits `train` and `monitor`, contexts 120–5,000 with 128 queries (the largest heldout context), note thinning 0.35, observation modes 0.40/0.40/0.20, within-cohort 0.65, monitor 32 studies at 800); Stream A from `artifacts/mmai_v23_multimodal_cache_chunks64` (`v23_prob=0.125`) with `v23_note_day_shift`; Stream B at `multimodal_prob=0.25`. Of the 8 micro-steps of a step, 1 is Stream A, 2 Stream C, 2 Stream B, and 3 tabular replay (during the frozen-head phase: 2, 3, 3, and none) |
+| `MultimodalTabularPFN_programs_round01` | Round 1 of the prior rounds on long records (run by `scripts/train_programs_round.sh`): the `MultimodalTabularPFN_2026-12-09` recipe initialized from `artifacts/prior_rounds/round_01/SparseTabularCausalPFN_programs_round01` (`final`), with `prior_library=benchmarks/prior_rounds/library/round_01.json` and `stream_b_library_prob=0.5`; the `multimodal_presence_chunks64_rich_2026-12-11` feature preset with `note_chunk_pooling` and `note_type_embedding`; Stream C from `artifacts/rich_records_cache_chunks64_2026-12-11` (`rich_prob=0.25`, splits `train` and `monitor`, contexts 120–20,000 with 128 queries, note thinning 0.35, observation modes 0.40/0.40/0.20, within-cohort 0.65, monitor 32 studies at 800); Stream A from `artifacts/mmai_v23_multimodal_cache_chunks64` (`v23_prob=0.125`, contexts 120–20,000) with `v23_note_day_shift`; Stream B at `multimodal_prob=0.25` (contexts 100–5,000, `simulated_max_context`); tabular replay with contexts 80–20,000. Note streams stay on the host (`host_note_stream`), training passes with more than 5,000 context patients encode whole blocks covering at least 5,000 of them with gradients (`encoder_grad_patients`), and a 4-study monitor runs at 20,000 patients (`eval_large_context_size`, `eval_large_studies`) beside the 5,000-patient Stream-B monitor. Of the 8 micro-steps of a step, 1 is Stream A, 2 Stream C, 2 Stream B, and 3 tabular replay (during the frozen-head phase: 2, 3, 3, and none) |
 | `MultimodalTabularPFN_programs_round01_v23chunks64_2026-12-10` | The earlier round-1 recipe: the same initialization, library, and `stream_b_library_prob`, the `multimodal_presence_chunks64_2026-12-10` feature preset (64-token chunks under the 320-unit cap), and the chunked cache `artifacts/mmai_v23_multimodal_cache_chunks64`, without the rich corpus |
 | `MultimodalTabularPFN_2026-12-09` | Production recipe ([pre-registration Part A4](design_notes/pfn_sealed_preregistration_2026-12-09.md); `scripts/train_multimodal_tabular_pfn_2026-12-09.sh`): initialized from `SparseTabularCausalPFN_2026-12-09` (`final`), `multimodal_presence_2026-12-09`, `enable_presence_features=True`, `cross_modal_clock_dim=4`, exhaustive 31-subset informative-presence Stream B, Stream-A independent-sign confounding + note thinning/cadence, `select_best_checkpoint=False` |
 | `MultimodalTabularPFN_2026-12-03` | Archived 2026-12-03 recipe (3-d clock, no explicit presence block, initialized from archived `SparseTabularCausalPFN_2026-11-29`) |
+
+**Large contexts.** These `multimodal_pfn train` options (all off by default, so earlier
+recipes and runs are unchanged) let Stage 3 train on contexts of up to 20,000 patients:
+
+- `--host-note-stream` builds the Stream-A and Stream-C note streams in host memory (Stream C
+  keeps mention embeddings in float16, as cached). The temporal encoder moves each
+  `temporal_chunk_size` block of patients to the device when it encodes it, inside the
+  checkpointed closure in training, so the recompute moves the block again and only the block
+  in use is on the device. The values equal those of a device-resident stream.
+- `--encoder-grad-patients K`: in a training pass with more than `K` context patients, the
+  temporal encoder encodes a seeded random set of context blocks covering at least `K`
+  patients with gradients and the other context blocks without; query patients always get
+  gradients. Context and query patients then fall in separate blocks. The block choice is
+  drawn from the run seed, the step, and the micro-step. Every patient's learned columns still
+  enter the head.
+- `--simulated-max-context N` caps Stream-B contexts at `min(--context-size, N)` (Stream B
+  encodes its text with the backbone in every episode).
+- `--eval-large-context-size N --eval-large-studies S` adds a monitor at a context of `N`
+  patients on Stream C's `--rich-eval-split` (else on Stream A's `--v23-eval-split`), capped by
+  the split's size, logged in `metrics.jsonl` as `eval_large_*` (`source`, `context_size`,
+  `mean_n_ctx`, `studies`, CATE, zero-CATE, propensity, and ATE errors, within-study and
+  pooled correlations); its Stream-C seeds are the `rich_records` selection seeds.
+
+Checkpoint settings record these options only when they differ from their defaults.
+
+The sealed adapter (`oci/evaluation/sealed_fm_methods.py`) keeps its per-patient TinyOncBERT
+encodings in host memory (`PatientEncodingCache`), merges a cohort's there, moves the merged
+features to the device for the explicit columns, and leaves the note stream on the host for the
+temporal encoder's blocks; the values are those of encodings kept on the device.
 
 **Program-library training (prior rounds).** These `multimodal_pfn train` options connect Stage 3
 to a prior round's program library ([prior rounds](prior_rounds.md)):

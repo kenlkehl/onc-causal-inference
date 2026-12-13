@@ -27,6 +27,10 @@ from .prior import DGP_FAMILIES, ROLE_TO_ID, PriorConfig, sample_tabular_study
 SMALL_P_MONITOR_STUDIES = 32
 SMALL_P_MONITOR_SEED_OFFSET = 256
 SMALL_P_MONITOR_MAX_P = 5
+#: Large-context monitor (``eval_large_context_size`` > 0): the offset of its seeds inside the
+#: ``selection`` purpose, disjoint from the main and small-P monitors.
+LARGE_CONTEXT_MONITOR_SEED_OFFSET = 384
+LARGE_CONTEXT_MONITOR_MAX_STUDIES = 128
 #: P buckets of ``evaluate_tabular``'s ``by_p_bucket`` (inclusive upper bounds).
 P_BUCKETS = (("p_le_5", 5), ("p_6_20", 20), ("p_21_200", 200), ("p_gt_200", None))
 
@@ -656,6 +660,19 @@ def small_p_monitor_seeds(studies: int = SMALL_P_MONITOR_STUDIES) -> list[int]:
     return seeds[SMALL_P_MONITOR_SEED_OFFSET:]
 
 
+def large_context_monitor_seeds(studies: int) -> list[int]:
+    """Large-context monitor seeds: ``selection`` seeds ``LARGE_CONTEXT_MONITOR_SEED_OFFSET ..`` (odd)."""
+
+    if not 0 < int(studies) <= LARGE_CONTEXT_MONITOR_MAX_STUDIES:
+        raise ValueError(f"eval_large_studies must be in 1..{LARGE_CONTEXT_MONITOR_MAX_STUDIES}")
+    from oci.evaluation.tiers import TierRegistry
+
+    seeds = TierRegistry.load().episode_seeds(
+        "tabular_prior", "selection", LARGE_CONTEXT_MONITOR_SEED_OFFSET + int(studies)
+    )
+    return seeds[LARGE_CONTEXT_MONITOR_SEED_OFFSET:]
+
+
 def run_tabular_training(
     run_dir: str | Path,
     steps: int,
@@ -675,6 +692,8 @@ def run_tabular_training(
     eval_studies: int = 48,
     eval_context_size: int = 800,
     eval_num_features: int | None = 500,
+    eval_large_context_size: int = 0,
+    eval_large_studies: int = 0,
     num_workers: int = 0,
     seed: int = 42,
     resume: bool = False,
@@ -691,8 +710,15 @@ def run_tabular_training(
     a resume refuses a library whose bytes changed; evaluations then also run the small-P
     monitor (:data:`SMALL_P_MONITOR_STUDIES` named and grammar programs with P <= 5 on
     ``selection`` seeds), logged as ``eval_smallp_*`` keys. Every evaluation logs its
-    ``by_family`` and ``by_p_bucket`` metrics (:func:`flatten_eval_metrics`).
+    ``by_family`` and ``by_p_bucket`` metrics (:func:`flatten_eval_metrics`). With
+    ``eval_large_context_size`` and ``eval_large_studies`` both positive, every evaluation also
+    runs ``eval_large_studies`` studies at that context size (``eval_num_features`` columns,
+    :func:`large_context_monitor_seeds`), logged as ``eval_large_*`` keys.
     """
+    if (eval_large_context_size > 0) != (eval_large_studies > 0):
+        raise ValueError("eval_large_context_size and eval_large_studies must be set together")
+    if eval_large_studies > 0:
+        large_context_monitor_seeds(eval_large_studies)  # range check before training starts
     disable_cudnn_attention()
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -889,6 +915,19 @@ def run_tabular_training(
                         episode_seeds=small_p_monitor_seeds(SMALL_P_MONITOR_STUDIES),
                     )
                     row.update(flatten_eval_metrics(ev_small, "eval_smallp_"))
+                if eval_large_studies > 0:
+                    ev_large = evaluate_tabular(
+                        model,
+                        studies=eval_large_studies,
+                        context_size=eval_large_context_size,
+                        query_size=query_size,
+                        num_features=eval_num_features,
+                        prior=prior,
+                        compute_baselines=True,
+                        num_workers=min(num_workers, 4),
+                        episode_seeds=large_context_monitor_seeds(eval_large_studies),
+                    )
+                    row.update(flatten_eval_metrics(ev_large, "eval_large_"))
                 if ev["cate_rmse"] < best_cate:
                     best_cate = ev["cate_rmse"]
                     settings["best_eval_cate_rmse"] = float(best_cate)
@@ -909,6 +948,11 @@ def run_tabular_training(
                     f"prop={row['propensity_loss']:.3f} role={row['role_loss']:.3f}) "
                     f"N={row['mean_n_ctx']:.0f} P={row['mean_p']:.0f}"
                 )
+                if "eval_large_cate_rmse" in row:
+                    msg += (
+                        f" | N={eval_large_context_size} cate={row['eval_large_cate_rmse']:.4f} "
+                        f"(arm={row['eval_large_arm_mean_cate_rmse']:.4f})"
+                    )
                 if "eval_smallp_cate_rmse" in row:
                     msg += (
                         f" | SMALL-P cate={row['eval_smallp_cate_rmse']:.4f} "

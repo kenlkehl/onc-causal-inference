@@ -492,6 +492,41 @@ def test_training_jobs_carry_the_library(tmp_path, monkeypatch):
                                               stream_b_library_prob=0.5))
 
 
+
+def test_simulated_max_context_caps_stream_b_contexts(tmp_path, monkeypatch):
+    b_dir, tab_dir = _tiny_setup(tmp_path)
+
+    class _Stop(Exception):
+        pass
+
+    def capture(cap):
+        captured = []
+
+        class _Capture:
+            def __init__(self, jobs, **kw):
+                self._jobs = jobs
+
+            def __enter__(self):
+                for _ in range(16):
+                    captured.append(next(self._jobs))
+                raise _Stop
+
+            def __exit__(self, *exc):
+                return False
+
+        monkeypatch.setattr(multimodal_pfn, "_MixedEpisodePrefetcher", _Capture)
+        with pytest.raises(_Stop):
+            train_multimodal_pfn(**_common_kwargs(
+                tmp_path / f"run_{cap}", tab_dir, b_dir, steps=8, grad_accum_steps=2, multimodal_prob=1.0,
+                min_context_size=16, context_size=400, use_informative_presence_stream=True,
+                simulated_max_context=cap,
+            ))
+        return [meta[2] for meta, job in captured if job[0] == "multimodal_presence"]
+
+    uncapped, capped = capture(None), capture(20)
+    assert len(uncapped) == len(capped) == 16
+    assert max(uncapped) > 20 and all(16 <= n <= 20 for n in capped)
+
 def test_resume_refuses_a_changed_library(tmp_path):
     pytest.importorskip("oci.tabular_pfn.program_prior")
     b_dir, tab_dir = _tiny_setup(tmp_path)
@@ -761,12 +796,21 @@ def test_programs_round01_presets_are_the_2026_12_09_recipe_with_the_library():
         "rich_eval_studies": 32,
         "rich_eval_context": 800,
         "rich_min_context": 120,
-        "rich_max_context": 5000,
+        "rich_max_context": 20000,
         "rich_query_size": 128,
         "rich_notes_only_prob": 0.40,
         "rich_longitudinal_prob": 0.40,
         "rich_within_cohort_prob": 0.65,
         "rich_note_presence_prob": 0.35,
+        # contexts up to 20,000 patients (Stream B, encoded live, up to 5,000)
+        "context_size": 20000,
+        "simulated_max_context": 5000,
+        "tabular_max_context": 20000,
+        "v23_max_context": 20000,
+        "host_note_stream": True,
+        "encoder_grad_patients": 5000,
+        "eval_large_context_size": 20000,
+        "eval_large_studies": 4,
     }
     for preset in (v23, r1):
         assert set(base) <= set(preset) and preset["tabular_init_checkpoint"] == "final"

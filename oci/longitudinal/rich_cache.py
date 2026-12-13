@@ -886,21 +886,27 @@ class RichRecordsEpisodeStore:
     def note_stream(self, sel: np.ndarray, kept: Sequence[Sequence[int]] | None, device, *,
                     chunk_stream: bool = True, note_types: bool = True,
                     day_shift: np.ndarray | None = None,
-                    arrays: Mapping[str, Any] | None = None) -> NoteNumericStreamData:
-        """Note stream of the selected patients' retained notes (times from their days)."""
-        dev = torch.device(device)
+                    arrays: Mapping[str, Any] | None = None, host: bool = False) -> NoteNumericStreamData:
+        """Note stream of the selected patients' retained notes (times from their days).
+
+        With ``host`` the stream stays in host memory, its mention embeddings in float16 as
+        stored (``device`` is ignored); the temporal encoder moves each block of patients to
+        its device and converts there, so the values equal those of a device stream.
+        """
+        dev = torch.device("cpu") if host else torch.device(device)
         a = self._arrays(sel, kept, arrays)
         ix = a["ix"]
         g = ix["global"][ix["mask"]]
         days = self._note_days(ix, day_shift)
         split_at = ix["kept_base"][1:-1]
+        mention_ctx = torch.from_numpy(a["num_embs"])
         out = NoteNumericStreamData(
             note_embs=torch.from_numpy(np.asarray(self.note_embs[g], dtype=np.float32)).to(dev),
             note_times=torch.from_numpy(_event_times(days, ix["kept_len"])).to(dev),
             note_days=[a.tolist() for a in np.split(days, split_at)],
             note_lengths=ix["kept_len"].tolist(),
-            # fp16 to the device, then fp32 there (exact)
-            mention_ctx=torch.from_numpy(a["num_embs"]).to(dev).float(),
+            # fp16 to the device, then fp32 there (exact); a host stream keeps fp16
+            mention_ctx=mention_ctx if host else mention_ctx.to(dev).float(),
             mention_vals=torch.from_numpy(a["num_vals"]).to(dev),
             mention_note_idx=torch.from_numpy(a["mentions"]["note"].copy()),
         )
@@ -1238,6 +1244,7 @@ class RichRecordsEpisodeStore:
         sel_override: np.ndarray | None = None,
         obs_mode_override: str | None = None,
         include_structured_rows: bool = True,
+        host_note_stream: bool = False,
     ) -> dict[str, Any] | None:
         """One Stream-C episode on ``device``, or ``None`` when no library program binds.
 
@@ -1253,7 +1260,9 @@ class RichRecordsEpisodeStore:
         ``longitudinal`` corpus's rows reach the temporal encoder) when
         ``include_structured_rows``. ``sel_override``, ``kept_override``, and
         ``obs_mode_override`` fix the patients, the retained notes, and the observation mode
-        (tests); retained notes fixed by ``kept_override`` count as thinned.
+        (tests); retained notes fixed by ``kept_override`` count as thinned. ``host_note_stream``
+        keeps the note stream in host memory (:meth:`note_stream` with ``host``); every other
+        tensor is on ``device``.
         """
         if not 0.0 <= notes_only_prob <= 1.0 or not 0.0 <= longitudinal_prob <= 1.0 - notes_only_prob + 1e-12:
             raise ValueError("notes_only_prob and longitudinal_prob must be probabilities summing to at most 1")
@@ -1375,7 +1384,7 @@ class RichRecordsEpisodeStore:
         ns_ctx = ns_q = None
         if include_note_stream:
             ns = self.note_stream(sel, kept, dev, chunk_stream=include_chunk_stream,
-                                  note_types=bool(note_type_vocab), arrays=arrays)
+                                  note_types=bool(note_type_vocab), arrays=arrays, host=host_note_stream)
             ns_ctx = ns.slice_patients(0, eff_ctx)
             ns_q = ns.slice_patients(eff_ctx, n_tot)
         del arrays

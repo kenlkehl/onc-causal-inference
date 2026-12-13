@@ -11,8 +11,9 @@ and context), :func:`add_program_draws` adds ``draws_per_spec`` draws named
 * ``causal_programs.simulate_on_records`` over all the corpus's patients (query
   and pool), with only the documented columns declared observed;
 * context-row labels (``labels/{dgp}.parquet``), the draw's context cohorts
-  (disjoint blocks of a fresh permutation of the pool, one per context size,
-  each with both arms) appended to ``episodes.json`` with
+  (one per cohort size of the corpus, ``ArmConfig.cohort_sizes``: blocks of a
+  fresh permutation of the pool, disjoint while they fit, each with both arms)
+  appended to ``episodes.json`` with
   ``"draw_source": "program"``. A cohort is kept only when each arm of its
   context has at least ``MIN_ARM_ROWS`` patients and both outcome values (the
   rule of the prior rounds' tabular cohorts; the cross-fitted baselines cannot
@@ -223,6 +224,9 @@ def _corpus_draws(arm: str, generator: str, corpus_index: int, context_key: str,
             observed = list(records.columns)
             ids = world["patient_id"].astype(str).tolist()
             pool_ids = sorted(i for i in ids if i not in query)
+            if len(pool_ids) != cfg.pool_size_of(corpus):
+                raise ExportError(f"{generator}/{corpus}: its pool has {len(pool_ids)} patients, the registry "
+                                  f"{cfg.pool_size_of(corpus)}")
         if not spec.requires <= set(observed):
             continue
         counts["specs_compatible"] += 1
@@ -242,7 +246,7 @@ def _corpus_draws(arm: str, generator: str, corpus_index: int, context_key: str,
             treatment = dict(zip(ids, oracle["treatment"].astype(int)))
             try:
                 cohorts = context_cohorts(
-                    pool_ids, cfg.context_sizes, treatment,
+                    pool_ids, cfg.cohort_sizes(corpus), treatment,
                     program_rng(entropy, arm, generator, corpus_index, "program_context", prefix, spec.sha256, k))
             except ExportError:
                 counts["draws_degenerate"] += 1

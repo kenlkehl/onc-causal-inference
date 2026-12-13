@@ -236,3 +236,47 @@ def test_supplement_draws_append_without_touching_scheduled_draws(small_arms, tm
     assert data(snapshot(tmp_path / "fresh")) == data(after)
     finalize_arm(paths)
     assert verify_arm(paths)["cohorts"] == 2 * 5 * 2
+
+
+def test_corpora_of_different_sizes_round_trip_through_the_manifest_and_reader(monkeypatch, tmp_path, capsys):
+    arms = dict(registry.ARMS)
+    arms["pilot"] = registry.ArmConfig("pilot", ("cll",), 2, 40, query_size=6, context_sizes=(8, 12, 20),
+                                       pool_range=(16, 30))
+    monkeypatch.setattr(registry, "ARMS", arms)
+    cfg = registry.ARMS["pilot"]
+    assert sorted(cfg.pool_sizes().values()) == [16, 30]
+    paths = arm_paths("pilot", tmp_path / "inputs")
+    entropy = registry.entropy_for("pilot")
+    client = FakeChatClient(echo_note, model="fake-echo", cache_dir=paths.request_cache)
+    for index, context, corpus in cfg.corpora():
+        summary = generate_corpus("pilot", "longitudinal", index, context, corpus, entropy=entropy, client=client,
+                                  writer=WRITER, paths=paths, n_simulated=4000)
+        assert summary["pool"] == cfg.pool_size_of(corpus) and summary["query"] == 6
+        assert summary["cohort_sizes"] == list(cfg.cohort_sizes(corpus))
+    manifest = finalize_arm(paths)
+    by_corpus = {entry["corpus"]: entry for entry in manifest["corpora"]}
+    for corpus, pool in cfg.pool_sizes().items():
+        assert by_corpus[corpus]["pool"] == pool and by_corpus[corpus]["cohort_sizes"] == list(cfg.cohort_sizes(corpus))
+    verify_arm(paths)
+
+    reader = HeldoutInputReader(tmp_path / "inputs", ["pilot"])
+    sizes = reader.corpus_sizes()
+    specs = reader.cohorts()
+    for spec in specs:
+        declared = sizes[("pilot", spec.generator, spec.corpus)]
+        assert spec.n_ctx in declared["cohort_sizes"] and len(spec.query_ids) == declared["query"]
+    pools = {spec.corpus: max(s.n_ctx for s in specs if s.corpus == spec.corpus) for spec in specs}
+    assert pools == cfg.pool_sizes()
+    # A cohort whose size the manifest does not declare is refused.
+    small = next(corpus for corpus, pool in cfg.pool_sizes().items() if pool == 16)
+    tampered = {**manifest, "corpora": [{**e, "cohort_sizes": [8, 12]} if e["corpus"] == small else e
+                                        for e in manifest["corpora"]]}
+    (paths.input_dir / "manifest.json").write_text(json.dumps(tampered))
+    with pytest.raises(Exception, match="not one of the corpus's cohort sizes"):
+        HeldoutInputReader(tmp_path / "inputs", ["pilot"]).cohorts()
+
+    capsys.readouterr()
+    assert bench_cli.main(["layout", "--arm", "pilot"]) == 0
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert [line["pool"] for line in lines[:-1]] == [cfg.pool_size_of(c) for _, _, c in cfg.corpora()]
+    assert lines[-1]["kept_patients_needed"] == 16 + 30 + 2 * 6

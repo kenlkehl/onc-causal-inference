@@ -4,7 +4,8 @@ Recipes are named by model class and date (``SparseTabularCausalPFN_YYYY-MM-DD``
 model class and prior round (``SparseTabularCausalPFN_programs_roundNN``):
 
 * ``SparseTabularCausalPFN_programs_round01``: the ``SparseTabularCausalPFN_2026-12-09``
-  run and model settings trained on the round-1 program library
+  model settings, with context sizes up to 20,000 (log-uniform from 80) and a 20,000-row
+  monitor (``eval_large_context_size``), trained on the round-1 program library
   (``benchmarks/prior_rounds/library/round_01.json``: simplicity-weighted grammar
   programs, named small-P programs, and the eight legacy families as macros run with the
   2026-12-09 prior settings), with the small-P model fixes (``small_p_fixes``).
@@ -41,8 +42,12 @@ from .prior import PriorConfig
 RUN_KEYS = (
     "steps", "min_context_size", "context_size", "query_size", "grad_accum_steps", "lr",
     "weight_decay", "warmup_steps", "save_every", "eval_every", "eval_studies",
-    "eval_context_size", "eval_num_features", "seed",
+    "eval_context_size", "eval_num_features", "eval_large_context_size", "eval_large_studies", "seed",
 )
+#: ``run`` keys added after runs were first recorded, with their defaults: a recorded run
+#: without the key holds the default (resume checks), and presets that leave the key out
+#: keep their hashes.
+RUN_KEY_DEFAULTS = {"eval_large_context_size": 0, "eval_large_studies": 0}
 
 _BASE_RUN = {
     "steps": 45_000, "min_context_size": 80, "context_size": 8000, "query_size": 128,
@@ -69,6 +74,8 @@ _BASE_MODEL = {
     "ridge_grid_size": 9, "decouple_rlearner_propensity": True, "use_v3_solver_basis": True,
     "use_v4_interactions": True, "use_v5_epistasis": True,
 }
+#: Round-1 run settings: contexts up to 20,000 rows and a large-context monitor.
+_ROUND01_RUN = {**_BASE_RUN, "context_size": 20_000, "eval_large_context_size": 20_000, "eval_large_studies": 8}
 #: Round-1 program library (relative to the repository root; its file hash is recorded in
 #: ``train_args.json`` and every checkpoint).
 ROUND01_LIBRARY = "benchmarks/prior_rounds/library/round_01.json"
@@ -77,9 +84,10 @@ PRESETS: dict[str, dict] = {
     "SparseTabularCausalPFN_programs_round01": {
         "description": "SparseTabularCausalPFN on the round-1 program library (grammar programs, named "
         "small-P programs, and the eight legacy families with the 2026-12-09 prior settings), with the "
-        "2026-12-09 model and run settings plus the small-P model fixes.",
+        "2026-12-09 model settings plus the small-P model fixes, context sizes 80 to 20,000, and a "
+        "20,000-row monitor.",
         "checkpoint": "final",
-        "run": _BASE_RUN,
+        "run": _ROUND01_RUN,
         "prior": {**_PRIOR_8_FAMILY, "library_path": ROUND01_LIBRARY},
         "model": {**_BASE_MODEL, "loo_mode": "exact", "loo_max_leverage": 0.98, "zero_x2_binary": True,
                   "small_p_fixes": True},

@@ -292,6 +292,21 @@ class HeldoutInputReader:
                 )
         return sorted(out)
 
+    def corpus_sizes(self) -> dict[tuple[str, str, str], dict[str, Any]]:
+        """Per ``(arm, generator, corpus)``: its context ``pool``, ``query`` rows, and ``cohort_sizes`` (the
+        grid sizes below its pool and the whole pool) from the arm manifest; ``None`` where an older
+        manifest does not record them. Corpora of one arm have different pools."""
+
+        out: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for arm in self.arms:
+            for entry in self._manifests[arm].get("corpora", []):
+                key = (arm, _check_id(entry["generator"], "generator"), _check_id(entry["corpus"], "corpus"))
+                sizes = entry.get("cohort_sizes")
+                out[key] = {"pool": None if entry.get("pool") is None else int(entry["pool"]),
+                            "query": None if entry.get("query") is None else int(entry["query"]),
+                            "cohort_sizes": None if sizes is None else [int(n) for n in sizes]}
+        return out
+
     def _episodes_for(self, arm: str, generator: str, corpus: str) -> dict[str, Any]:
         key = f"{arm}/{generator}/{corpus}"
         if key not in self._episodes:
@@ -341,12 +356,18 @@ class HeldoutInputReader:
 
     def cohorts(self) -> list[CohortSpec]:
         specs: list[CohortSpec] = []
+        sizes = self.corpus_sizes()
         for arm, generator, corpus in self.corpora():
             episodes = self._episodes_for(arm, generator, corpus)
             parent = self.derived_from(arm, generator, corpus)
             query = tuple(str(p) for p in episodes["query_ids"])
             if len(set(query)) != len(query):
                 raise HeldoutDataError(f"{arm}/{generator}/{corpus}: duplicate query rows")
+            declared = sizes[(arm, generator, corpus)]
+            allowed = set(declared["cohort_sizes"]) if declared["cohort_sizes"] is not None else None
+            if declared["query"] is not None and declared["query"] != len(query):
+                raise HeldoutDataError(f"{arm}/{generator}/{corpus}: {len(query)} query rows, the manifest "
+                                       f"{declared['query']}")
             for draw in episodes["draws"]:
                 dgp = _check_id(draw["dgp"], "dgp")
                 if not self.keeps_draw(dgp, draw.get("draw_source")):
@@ -359,6 +380,9 @@ class HeldoutInputReader:
                         )
                     if len(set(context)) != len(context):
                         raise HeldoutDataError(f"{arm}/{generator}/{corpus}/{dgp}: duplicate context rows")
+                    if allowed is not None and int(cohort["n_ctx"]) not in allowed:
+                        raise HeldoutDataError(f"{arm}/{generator}/{corpus}/{dgp}: context size {cohort['n_ctx']} "
+                                               "is not one of the corpus's cohort sizes")
                     specs.append(
                         CohortSpec(
                             arm=arm,

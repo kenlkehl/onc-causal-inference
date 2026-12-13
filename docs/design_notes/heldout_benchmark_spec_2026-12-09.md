@@ -14,11 +14,11 @@ in-context causal foundation models (`SparseTabularCausalPFN` and
 classical baselines. It produces three evaluation arms across four modality
 generators:
 
-| Arm | Use | Corpora | Draws per corpus (`notes_only` / `longitudinal` / `longitudinal_no_pros` / `pros_only`) | Who sees results |
-|---|---|---:|---|---|
-| `validation` | baseline tuning, validation diagnostics | 8 | 16 / 16 / 12 / 8 | everyone |
-| `test_iid` | sealed test, same contexts as validation | 12 | 20 / 20 / 12 / 8 | nobody until `unseal` |
-| `test_shift` | sealed test, unseen cancers & shifted mechanisms | 12 | 20 / 20 / 12 / 8 | nobody until `unseal` |
+| Arm | Use | Corpora | Context pools | Kept patients (pools + 200 query rows per corpus) | Draws per corpus (`notes_only` / `longitudinal` / `longitudinal_no_pros` / `pros_only`) | Who sees results |
+|---|---|---:|---|---:|---|---|
+| `validation` | baseline tuning, validation diagnostics | 8 | 2,000 to 20,000 | 67,820 | 16 / 16 / 12 / 8 | everyone |
+| `test_iid` | sealed test, same contexts as validation | 12 | 2,000 to 20,000 | 99,710 | 20 / 20 / 12 / 8 | nobody until `unseal` |
+| `test_shift` | sealed test, unseen cancers & shifted mechanisms | 12 | 2,000 to 20,000 | 99,710 | 20 / 20 / 12 / 8 | nobody until `unseal` |
 
 A `pilot` arm (CLL, 2 corpora × 60 patients per generator, 4 draws per corpus)
 measures writer throughput and QC pass rates; it is never scored.
@@ -141,9 +141,28 @@ The records implement the record realism contract
 [`record_realism_targets_2026-12-11.md`](record_realism_targets_2026-12-11.md) (`record_realism_v1`:
 note types, per-type rates and lengths, and narrative, copied-forward, and imported sections).
 
-Each corpus simulates patients in blocks of `1,100` (`registry.BLOCK_SIZE`) until
-`5,200` pass QC (200 fixed query + 5,000 context pool; context sizes
-`100, 200, 400, 800, 2000, 5000`).
+Corpora of an arm have different context pools (`ArmConfig.pool_range`,
+`registry.POOL_RANGE`): pool sizes spaced geometrically from 2,000 to 20,000
+across the arm's corpora (`geometric_pool_sizes`, rounded to tens), dealt in
+rank tiers of one size per context so that every context spans small to large
+pools, with the context order within a tier and the replicate order within a
+context permuted by a public generator keyed by the arm name (counts only; it
+seeds no data). `python -m heldout_bench.cli layout --arm ARM` prints each
+corpus's pool, query rows, and cohort sizes:
+
+| Arm | Pools by context (replicates `_01`, `_02`, `_03`) |
+|---|---|
+| `validation` | hnscc 2,000, 14,390; dlbcl 2,780, 20,000; mesothelioma 3,860, 7,460; aml_older 10,360, 5,370 |
+| `test_iid` | hnscc 4,620, 3,750, 16,220; dlbcl 5,700, 2,470, 20,000; mesothelioma 8,660, 13,160, 3,040; aml_older 10,670, 2,000, 7,020 |
+| `test_shift` | anal_scc 16,220, 3,040, 4,620; sarcoma 3,750, 13,160, 5,700; net 20,000, 2,000, 7,020; hodgkin 8,660, 2,470, 10,670 |
+
+Each corpus simulates patients in blocks of `1,100` (`registry.BLOCK_SIZE`)
+until 200 fixed query rows plus its pool pass QC (`ArmConfig.needed`), sampling
+at most `export.max_blocks` blocks: enough at a 10% drop in every block, plus
+two, and at least eight (23 for a 20,200-patient corpus). A corpus's context
+cohorts are the grid sizes `100, 200, 400, 800, 2000, 5000, 10000`
+(`registry.CONTEXT_SIZES`) below its pool, plus the whole pool, so the largest
+cohort of every corpus has a size of its own, up to 20,000.
 
 ### Four latent factors (`world.py`, `sample_traits`)
 
@@ -332,7 +351,7 @@ causes, and primary cells carry no collider bias.
 
 ## 4. Nonlinear & interacting mechanisms (`mechanisms.py`)
 
-Each draw fixes one mechanism over a corpus's 5,200 retained patients and
+Each draw fixes one mechanism over a corpus's retained patients (its query rows and pool) and
 samples factual `(T, Y)` with corpus standardization constants stored in the
 draw JSON.
 
@@ -540,8 +559,8 @@ import).
   generator and context document a spec's `requires`. Each draw runs
   `causal_programs.simulate_on_records` over all of the corpus's patients with
   only the documented columns observed, writes context-row labels, appends
-  context cohorts (the corpus's query rows; disjoint pool blocks per context
-  size, each with both arms) to `episodes.json` with `"draw_source": "program"`,
+  context cohorts (the corpus's query rows; one pool cohort per cohort size of
+  the corpus, each with both arms) to `episodes.json` with `"draw_source": "program"`,
   keeping a cohort only when each arm of its context has at least two patients
   and both outcome values (a draw with no usable cohort is counted as
   degenerate and not written), and writes the oracle (`true_ite_identified` equals `true_ite`; every row in
@@ -562,7 +581,11 @@ Scoring uses `oci/evaluation/cate_metrics.py` via `python -m oci.evaluation.seal
 (equal cohort weights, two-stage cluster bootstrap over patient world then draw:
 a `longitudinal` corpus and the `notes_only`, `longitudinal_no_pros`, and
 `pros_only` corpora derived from it, which name it in `corpus.json`
-`derived_from`, form one cluster).
+`derived_from`, form one cluster). Because corpora have different pools,
+results by context size are reported in buckets (`sealed_report.context_size_label`:
+sizes up to 800 on their own, then 801-2,000, 2,001-5,000, 5,001-10,000, and
+10,001-20,000), per arm and generator and per arm over all generators
+(`{arm}:size:`), so that each large-cohort bucket pools several patient worlds.
 Single-run sealed protocol, primary endpoints (`P1`, `P2`, `P4`), mechanism-family
 subgroups, generator slices, SES-barrier equity strata (`equity_ses_low`,
 `equity_ses_high`), and post-unseal ceilings are fixed in

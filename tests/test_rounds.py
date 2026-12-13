@@ -1690,3 +1690,15 @@ def test_tabular_completeness_accounts_for_skipped_contexts_and_detects_changes(
     assert any("manifest is missing" in p for p in heldout.split_completeness(env, 1, "val")["problems"])
     manifest.write_bytes(original)
     assert heldout.split_completeness(env, 1, "val")["complete"]
+
+
+def test_context_size_buckets_pool_corpus_sizes_between_grid_sizes():
+    from oci.rounds.report import N_CTX_BUCKET_EDGES, annotate, n_ctx_bucket
+
+    program = json.loads((Path(__file__).resolve().parents[1] / "benchmarks/prior_rounds/program.json").read_text())
+    assert set(program["tabular"]["n_ctx_grid"]) <= set(N_CTX_BUCKET_EDGES)
+    assert [n_ctx_bucket(n) for n in (20, 50, 99, 800, 1999, 2466, 5000, 9999, 13157, 20000)] == [
+        20, 50, 50, 800, 800, 2000, 5000, 5000, 10000, 20000]
+    assert n_ctx_bucket(None) is None
+    (row,) = annotate([{"generator": "longitudinal", "n_ctx": 7022}])
+    assert row["n_bucket"] == 5000 and row["n_ctx"] == 7022

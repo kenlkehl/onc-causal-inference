@@ -149,12 +149,15 @@ each record program and each designed-draw world as its own top-level cluster, a
 approximation to the crossed design. The round, progress, and reserve
 reports show the program-level interval first; breakdown tables show the cluster-bootstrap
 interval, with the program-level one in the summary JSON. Results are also broken down by tag, DL
-bucket, feature-count bucket, and context size, and in the user and unsealed reports by
+bucket, feature-count bucket, and context-size bucket (`n:5000` holds cohorts of 5,000 to 9,999
+rows; the bucket edges are 50, 100, 200, 400, 800, 2,000, 5,000, 10,000, and 20,000, and smaller
+cohorts keep their own size; heldout corpora differ in size, so their whole-pool cohorts fall
+between the grid sizes), and in the user and unsealed reports by
 generator, heldout_bench arm, draw source (program or designed), the designed draws' mechanism
 families, secondary cells, and SES-barrier equity strata (secondary cells and equity strata are
 never pooled with primary cells). The in-prior gap compares a model's last training-time
-evaluation with its held-out CATE RMSE on cohorts of the same context size (the run's
-`eval_context_size`); P still differs. The designer and challenger feedback holds the tag, DL,
+evaluation with its held-out CATE RMSE on cohorts in the context-size bucket of the run's
+`eval_context_size`; P still differs. The designer and challenger feedback holds the tag, DL,
 P, and context-size aggregates only.
 
 **Designer feedback.** `report --audience designer` labels its two sections. The unsealed test
@@ -255,8 +258,8 @@ check recomputes it and refuses when it differs from Part B.
 
 The grid's candidates include leaf sizes that scale with the rows a stage is fitted on (the
 boosting final stage's included). Only candidates whose every tree stage can split at every
-context size of the suite (`feasible_context_sizes`: 50 to 2,000 for raw-X, 100 to 5,000 for the
-heldout suites) and of its scored cohorts are eligible
+context size of the suite (`feasible_context_sizes`: 50 to 20,000 for raw-X, the rounds' tabular
+grid, and 100 to 20,000 for the heldout suites) and of its scored cohorts are eligible
 (`oci.evaluation.cate_baselines.split_feasibility`); among them the lowest mean CATE RMSE wins,
 and the report lists every candidate's infeasible stages.
 

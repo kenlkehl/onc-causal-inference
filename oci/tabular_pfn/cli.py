@@ -25,7 +25,7 @@ from .model import (
     format_role_summary,
 )
 from .preprocessing import TabularPreprocessor, read_tabular_file
-from .presets import PRESETS, RUN_KEYS, cli_defaults, get_preset, preset_sha256
+from .presets import PRESETS, RUN_KEY_DEFAULTS, RUN_KEYS, cli_defaults, get_preset, preset_sha256
 from .prior import DGP_FAMILIES, ROLE_NAMES, PriorConfig
 from .training import (
     evaluate_tabular,
@@ -413,7 +413,8 @@ def _check_resume_args(args, preset: dict | None) -> None:
         raise SystemExit(f"{path} records preset {saved.get('preset')!r}; resume was given {requested!r}")
     if requested is None:
         return
-    changed = {k: (saved["run"].get(k), v) for k, v in _run_args(args).items() if saved["run"].get(k) != v}
+    recorded = {k: saved["run"].get(k, RUN_KEY_DEFAULTS.get(k)) for k in RUN_KEYS}
+    changed = {k: (recorded[k], v) for k, v in _run_args(args).items() if recorded[k] != v}
     if changed:
         raise SystemExit(f"resume settings differ from {path} (saved, given): {changed}")
 
@@ -454,6 +455,10 @@ def main(argv=None):
         p.add_argument("--eval-studies", type=int, default=48)
         p.add_argument("--eval-context-size", type=int, default=800)
         p.add_argument("--eval-num-features", type=int, default=500)
+        p.add_argument("--eval-large-context-size", type=int, default=0,
+                       help="Context size of the large-context monitor (0: off; set with --eval-large-studies).")
+        p.add_argument("--eval-large-studies", type=int, default=0,
+                       help="Studies of the large-context monitor per evaluation (0: off; at most 128).")
         p.add_argument("--min-context-size", type=int, default=80)
         p.add_argument("--context-size", type=int, default=3000)
         p.add_argument("--query-size", type=int, default=64)
@@ -614,6 +619,8 @@ def main(argv=None):
             eval_studies=args.eval_studies,
             eval_context_size=args.eval_context_size,
             eval_num_features=args.eval_num_features,
+            eval_large_context_size=args.eval_large_context_size,
+            eval_large_studies=args.eval_large_studies,
             num_workers=args.num_workers,
             seed=args.seed,
             resume=(args.command == "resume"),

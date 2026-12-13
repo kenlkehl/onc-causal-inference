@@ -383,8 +383,10 @@ def documented_records(world: pd.DataFrame, generator: str, context_key: str) ->
 def _arms_json() -> dict[str, Any]:
     out = {}
     for arm, cfg in registry.ARMS.items():
+        pools = cfg.pool_sizes()
         out[arm] = {"contexts": list(cfg.contexts), "corpora_per_context": cfg.corpora_per_context,
-                    "query_size": cfg.query_size, "pool_size": cfg.pool_size,
+                    "query_size": cfg.query_size, "pool_sizes": pools,
+                    "pool_range": [min(pools.values()), max(pools.values())],
                     "context_sizes": list(cfg.context_sizes), "sealed": cfg.sealed}
     return out
 
@@ -491,19 +493,23 @@ def schema_markdown(generator: str | None = None) -> str:
         "",
         "## Arms and sizes",
         "",
-        "| arm | contexts | corpora per context | query patients | context pool | context sizes N_ctx |",
+        "| arm | contexts | corpora per context | query patients | context pools | grid sizes N_ctx |",
         "|---|---|---|---|---|---|",
     ]
     for arm, cfg in arms.items():
+        pools = sorted(set(cfg.pool_sizes().values()))
+        pool_text = f"{pools[0]:,}" if len(pools) == 1 else f"{pools[0]:,} to {pools[-1]:,} (one size per corpus)"
         lines.append(f"| `{arm}` | {', '.join(cfg.contexts)} | {cfg.corpora_per_context} | {cfg.query_size} | "
-                     f"{cfg.pool_size} | {', '.join(str(n) for n in cfg.context_sizes)} |")
+                     f"{pool_text} | {', '.join(f'{n:,}' for n in cfg.context_sizes)} |")
     lines += [
         "",
-        "Every corpus has fixed query patients and a context pool. A draw evaluates the program on all of",
-        "the corpus's patients (query and pool), samples `T` and `Y`, and forms context cohorts of each size",
-        "N_ctx as disjoint blocks of a random permutation of the pool (the largest size is the whole pool),",
-        "each with both treatment arms. Models get `T` and `Y` of the context cohort only and predict the",
-        "query patients. Each program adds a few independent draws per corpus.",
+        "Every corpus has fixed query patients and a context pool, and pools differ between corpora (up to",
+        (f"{max(max(c.pool_sizes().values()) for c in arms.values()):,} patients). A draw evaluates the program "
+         "on all of the corpus's patients"),
+        "(query and pool), samples `T` and `Y`, and forms one context cohort for each grid size N_ctx below",
+        "the corpus's pool and one of the whole pool, from a random permutation of the pool (disjoint blocks",
+        "while they fit), each with both treatment arms. Models get `T` and `Y` of the context cohort only",
+        "and predict the query patients. Each program adds a few independent draws per corpus.",
         "",
         "## Columns",
         "",

@@ -2,10 +2,15 @@
 
 A run's per-cohort records of primary cells (``dgp_cell`` ``primary``) are
 summarized per arm, per arm and generator (``notes_only``, ``longitudinal``,
-``longitudinal_no_pros``, ``pros_only``), per arm, generator, and context size,
+``longitudinal_no_pros``, ``pros_only``), per arm, generator, and context-size
+bucket, per arm and context-size bucket over all generators (``{arm}:size:``),
 and per arm and mechanism family (``V``, ``S``, ``L``, ``E1``, ``E2``,
 ``P1_burst``, ``P2_dropout``, ``P3_cross``), with equal-weight cohort means and
-two-stage cluster-bootstrap intervals (``cate_metrics.summarize``).
+two-stage cluster-bootstrap intervals (``cate_metrics.summarize``). Corpora have
+different pools, so a corpus's whole-pool cohort has a size of its own; the
+buckets (:func:`context_size_label`: sizes up to 800 on their own, then
+801-2,000, 2,001-5,000, 5,001-10,000, 10,001-20,000, and above) pool the large
+cohorts of several patient worlds.
 
 Secondary cells (MNAR, latent frailty, structural positivity) are never pooled
 with primary cells: each is summarized on its own per arm and per arm and
@@ -26,6 +31,7 @@ within each arm's family):
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
+from itertools import pairwise
 from typing import Any
 
 from oci.evaluation.cate_metrics import (
@@ -46,6 +52,8 @@ EQUITY_ESTIMANDS = frozenset({"equity_ses_low", "equity_ses_high"})
 INTERVAL_METRICS = ("ate_covered", "ate_ci_width", "ate_estimate_abs", "cate_coverage", "cate_interval_width")
 #: Metrics highlighted for SES-barrier equity strata.
 EQUITY_METRICS = ("cate_rmse", "ate_bias", "ate_abs", "pred_mean", "false_het_sd")
+#: Context sizes up to the first edge keep their own label; larger sizes fall in ``(lo, hi]`` buckets.
+CONTEXT_SIZE_EDGES = (800, 2000, 5000, 10000, 20000)
 
 _MECHANISM_FAMILY = {
     "V1": "V", "V2": "V", "V3": "V", "V4": "V", "V5": "V",
@@ -58,6 +66,33 @@ _MECHANISM_FAMILY = {
     "P2_pro_only": "P2_dropout",
     "P3_cross": "P3_cross",
 }
+
+
+def context_size_label(n: int | None) -> str:
+    """``n{n}`` for a context size up to 800; else ``n{lo+1}-{hi}`` for the ``(lo, hi]`` bucket of
+    :data:`CONTEXT_SIZE_EDGES` that holds it, or ``n{last+1}+`` above the last edge."""
+
+    if n is None:
+        return "nNone"
+    n = int(n)
+    if n <= CONTEXT_SIZE_EDGES[0]:
+        return f"n{n}"
+    for lo, hi in pairwise(CONTEXT_SIZE_EDGES):
+        if n <= hi:
+            return f"n{lo + 1}-{hi}"
+    return f"n{CONTEXT_SIZE_EDGES[-1] + 1}+"
+
+
+def _label_order(label: str) -> float:
+    """Sort value of a :func:`context_size_label`: its size, upper bound, or lower bound plus a half."""
+
+    body = label.removeprefix("n")
+    head, sep, tail = body.partition("-")
+    if sep and tail.isdigit():
+        return float(tail)
+    if body.endswith("+") and body[:-1].isdigit():
+        return float(body[:-1]) + 0.5
+    return float(head) if head.isdigit() else -1.0
 
 
 def mechanism_family(mechanism: str | None) -> str | None:
@@ -89,7 +124,8 @@ def _group_keys(record: Mapping[str, Any]) -> list[str]:
     fam = mechanism_family(record.get("dgp_mechanism"))
 
     if estimand == PRIMARY_ESTIMAND and cell == PRIMARY_CELL:
-        keys = [f"{arm}", f"{arm}/{gen}", f"{arm}/{gen}/n{n}"]
+        size = context_size_label(n)
+        keys = [f"{arm}", f"{arm}/{gen}", f"{arm}/{gen}/{size}", f"{arm}:size:{size}"]
         if fam is not None:
             keys.append(f"{arm}:mech:{fam}")
         return keys
@@ -103,10 +139,14 @@ def _group_keys(record: Mapping[str, Any]) -> list[str]:
 
 
 def _sort_key(key: str) -> tuple[Any, ...]:
-    """Primary groups (arm, generator, size), mechanism families, secondary cells, then equity strata."""
+    """Primary groups (arm, generator, size), size buckets, mechanism families, secondary cells, then equity
+    strata."""
 
     if key.startswith(("equity_ses_low:", "equity_ses_high:")):
         return (4, key, "", "", "", -1)
+    if ":size:" in key:
+        arm, _, label = key.partition(":size:")
+        return (1, "", arm, "", "", _label_order(label))
     if ":mech:" in key:
         arm, _, fam = key.partition(":mech:")
         return (1, "", arm, fam, "", -1)
@@ -117,7 +157,7 @@ def _sort_key(key: str) -> tuple[Any, ...]:
     cell = head[0] if len(labels) > 1 else ""
     gen = head[1] if len(head) > 1 else ""
     n = head[2] if len(head) > 2 else ""
-    size = int(n[1:]) if n.startswith("n") and n[1:].isdigit() else -1
+    size = _label_order(n) if n.startswith("n") else -1
     bucket = 2 if len(labels) > 1 else 0
     return (bucket, estimand, arm, cell, gen, size)
 

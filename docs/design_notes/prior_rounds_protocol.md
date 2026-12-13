@@ -183,7 +183,8 @@ seed `prior_round_seed(entropy, round, split, spec hash, draw)`
 equals an even training-episode seed; the reserve uses round 0). The first
 `context_pool` rows are the context pool and the rest the query rows. Context cohorts take
 disjoint consecutive blocks of the pool for the sizes of `tabular.n_ctx_grid` (a size that
-no longer fits, such as 2,000, takes the whole pool). A context with fewer than
+no longer fits takes the first rows of the pool: with the 20,000-row pool and the grid 50 to
+20,000, the sizes up to 10,000 are disjoint and 20,000 is the whole pool). A context with fewer than
 `tabular.min_arm_rows` rows in either arm, or one outcome value in either arm, is left out
 and counted. Inputs (`X` with NaN for missing cells, `t`, `y`, query `X`) are visible;
 oracles (`true_ite`, `true_y0`, `true_y1`, `true_propensity`) are visible for val (with the

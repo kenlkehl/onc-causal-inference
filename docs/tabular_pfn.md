@@ -136,6 +136,19 @@ and cuDNN 9.26 on an H200, every training episode whose attention ran on it kept
 memory, which filled a 100 GiB job in about four hours; the flash and memory-efficient backends
 compute the same attention and were faster here. Prediction and evaluation leave the setting alone.
 
+Every evaluation (`--eval-every`) scores `--eval-studies` held-out prior studies at
+`--eval-context-size` rows (the tier registry's first `selection` seeds) and, with a program
+library, the small-P monitor (`eval_smallp_*` keys). `--eval-large-context-size N` with
+`--eval-large-studies K` (both 0, off, by default; K at most 128) adds K studies at N rows on
+`selection` seeds 384 onward, logged as `eval_large_*` keys: the model's behavior at the largest
+contexts it trains on. Runs recorded before these keys existed resume with them off.
+
+Context-row attention grows with the square of the context size, so raise `--context-size` only
+after `scripts/profile_pfn_context_scaling.py tabular --out DIR` on the training GPU: per context
+size and feature count it records one study's synthesis time, one training pass (time and peak
+GPU memory), one cross-fitted inference, and host memory, and projects seconds per step and wall
+time under the preset's log-uniform context distribution.
+
 ### Numerical settings and presets
 
 Two `TabularModelConfig` fields control the leave-one-out ridges and the squared channel. Their
@@ -153,7 +166,7 @@ format 1. Named recipes live in `oci/tabular_pfn/presets.py`:
 
 | Preset | Recipe |
 |---|---|
-| `SparseTabularCausalPFN_programs_round01` | The `SparseTabularCausalPFN_2026-12-09` run and model settings with `small_p_fixes=True`, trained on the round-1 program library (`benchmarks/prior_rounds/library/round_01.json`; legacy macros use the 2026-12-09 prior settings). Run directory `artifacts/prior_rounds/round_01/SparseTabularCausalPFN_programs_round01` (`scripts/train_programs_round.sh`). Evaluates final `checkpoint.pt` directly |
+| `SparseTabularCausalPFN_programs_round01` | The `SparseTabularCausalPFN_2026-12-09` model settings with `small_p_fixes=True` and its run settings except context sizes: `context_size` 20,000 (log-uniform from 80, so each episode's context-row attention costs up to 6.25 times an 8,000-row one) and a 20,000-row monitor (`eval_large_context_size` 20,000, `eval_large_studies` 8), trained on the round-1 program library (`benchmarks/prior_rounds/library/round_01.json`; legacy macros use the 2026-12-09 prior settings). Run directory `artifacts/prior_rounds/round_01/SparseTabularCausalPFN_programs_round01` (`scripts/train_programs_round.sh`). Evaluates final `checkpoint.pt` directly |
 | `SparseTabularCausalPFN_2026-12-09` | Production 8-family prior (`informative_presence_ehr` added, `presence_modality_blocks=True`), exact fp64 LOO ridge (`loo_max_leverage=0.98`), `zero_x2_binary=True`, 45,000 steps, seed 42 ([pre-registration](design_notes/pfn_sealed_preregistration_2026-12-09.md)). Evaluates final `checkpoint.pt` directly |
 | `SparseTabularCausalPFN_2026-12-08` | Archived 7-family recipe with exact fp64 LOO ridge and `zero_x2_binary=True` |
 | `SparseTabularCausalPFN_2026-11-29` | Archived 7-family recipe, 45,000 steps, seed 42, legacy clamped LOO numerics |

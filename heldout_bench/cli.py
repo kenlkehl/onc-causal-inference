@@ -1,8 +1,10 @@
-"""``python -m heldout_bench.cli``: freeze, generate, supplement, finalize, verify, report, schema, add-draws.
+"""``python -m heldout_bench.cli``: freeze, generate, supplement, finalize, verify, report, layout, schema,
+add-draws.
 
 Test arms (``test_iid``, ``test_shift``) need the sealed root
 (``$OCI_HELDOUT_ORACLE_ROOT`` or ``--sealed-root``) and, to generate, a
 matching ``heldout_bench/FREEZE.json``; their output is counts and hashes only.
+``layout`` prints an arm's per-corpus pools, query rows, and cohort sizes;
 ``schema`` prints the documented columns that record causal programs may read;
 ``add-draws`` adds ``program`` draws from such programs to finished corpora
 (no rendering) and prints counts and hashes only.
@@ -25,6 +27,7 @@ from heldout_bench.export import (
     derive_partial_modality_corpora,
     finalize_arm,
     generate_corpus,
+    max_blocks,
     verify_arm,
     verify_freeze,
     write_freeze,
@@ -199,6 +202,7 @@ def cmd_report(args) -> int:
         kept = summary["patients_kept"]
         _print({
             "corpus": f"{summary['generator']}/{summary['corpus']}",
+            "pool": summary.get("pool"), "cohort_sizes": summary.get("cohort_sizes"),
             "rendered": summary["patients_rendered"], "kept": kept,
             "notes": summary["notes"], "notes_per_kept_patient": round(summary["notes"] / max(1, kept), 1),
             "planned_notes_per_patient": round(summary.get("planned_notes", 0)
@@ -218,6 +222,19 @@ def cmd_report(args) -> int:
             "failures_by_fact": detail.get("failures_by_fact", {}),
             "repairs_by_reason": dict(sorted(detail.get("repairs_by_reason", {}).items(), key=lambda kv: -kv[1])),
         })
+    return 0
+
+
+def cmd_layout(args) -> int:
+    """Each corpus's pool, query rows, and cohort sizes, and the arm's patient totals (counts only)."""
+
+    cfg = registry.ARMS[args.arm]
+    layout = cfg.layout()
+    for entry in layout:
+        _print({"arm": args.arm, **entry})
+    _print({"arm": args.arm, "corpora": len(layout), "pool_patients": sum(e["pool"] for e in layout),
+            "kept_patients_needed": sum(e["pool"] + e["query"] for e in layout),
+            "max_blocks": {e["corpus"]: max_blocks(e["pool"] + e["query"], cfg.block_size) for e in layout}})
     return 0
 
 
@@ -300,6 +317,8 @@ def build_parser() -> argparse.ArgumentParser:
     sup.add_argument("--jobs", type=int, default=1, help="corpora in parallel")
     for name in ("finalize", "verify", "report"):
         common(sub.add_parser(name))
+    lay = sub.add_parser("layout", help="per-corpus pools, query rows, and cohort sizes of an arm (counts only)")
+    lay.add_argument("--arm", required=True, choices=sorted(registry.ARMS))
     sch = sub.add_parser("schema", help="documented columns that record causal programs may read")
     sch.add_argument("--generator", default=None, choices=list(registry.GENERATORS),
                      help="one generator (default: all four)")
@@ -326,7 +345,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     handlers = {"freeze": cmd_freeze, "generate": cmd_generate, "supplement": cmd_supplement,
-                "finalize": cmd_finalize, "verify": cmd_verify, "report": cmd_report, "schema": cmd_schema,
+                "finalize": cmd_finalize, "verify": cmd_verify, "report": cmd_report, "layout": cmd_layout,
+                "schema": cmd_schema,
                 "add-draws": cmd_add_draws}
     try:
         return handlers[args.command](args)

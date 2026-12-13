@@ -72,7 +72,10 @@
     200,
     400,
     800,
-    2000
+    2000,
+    5000,
+    10000,
+    20000
    ],
    "settings_file": "benchmarks/prior_rounds/baseline_hparams_raw_x.json"
   },
@@ -89,7 +92,25 @@
     400,
     800,
     2000,
-    5000
+    2470,
+    2780,
+    3040,
+    3750,
+    3860,
+    4620,
+    5000,
+    5370,
+    5700,
+    7020,
+    7460,
+    8660,
+    10000,
+    10360,
+    10670,
+    13160,
+    14390,
+    16220,
+    20000
    ],
    "settings_file": "benchmarks/prior_rounds/baseline_hparams_text_stream.json"
   },
@@ -116,7 +137,25 @@
     400,
     800,
     2000,
-    5000
+    2470,
+    2780,
+    3040,
+    3750,
+    3860,
+    4620,
+    5000,
+    5370,
+    5700,
+    7020,
+    7460,
+    8660,
+    10000,
+    10360,
+    10670,
+    13160,
+    14390,
+    16220,
+    20000
    ],
    "settings_file": "benchmarks/prior_rounds/baseline_hparams_explicit.json"
   }

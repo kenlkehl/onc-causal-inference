@@ -402,9 +402,12 @@ def test_archived_preset_hashes_are_unchanged():
     assert set(PRESETS) == set(PRESET_HASHES) | {"SparseTabularCausalPFN_programs_round01"}
 
 
-def test_round01_preset_is_the_production_recipe_plus_the_library_and_small_p_fixes():
+def test_round01_preset_is_the_production_recipe_plus_the_library_small_p_fixes_and_20k_contexts():
     new, base = get_preset("SparseTabularCausalPFN_programs_round01"), get_preset("SparseTabularCausalPFN_2026-12-09")
-    assert new["run"] == base["run"] and new["run"]["steps"] == 45_000 and new["run"]["seed"] == 42
+    assert new["run"]["steps"] == 45_000 and new["run"]["seed"] == 42
+    assert {k: v for k, v in new["run"].items() if base["run"].get(k) != v} == {
+        "context_size": 20_000, "eval_large_context_size": 20_000, "eval_large_studies": 8}
+    assert new["run"]["min_context_size"] == 80
     assert {k for k in new["prior"] if new["prior"][k] != base["prior"][k]} == {"library_path"}
     assert new["prior"]["library_path"] == ROUND01_REL
     assert {k for k in new["model"] if new["model"][k] != base["model"][k]} == {"small_p_fixes"}
@@ -468,3 +471,57 @@ def test_training_resume_refuses_a_checkpoint_with_another_library_hash(tmp_path
         run_tabular_training(run, 5, "cpu", resume=True, eval_every=0, save_every=0)
     saved = torch.load(run / "checkpoint.pt", weights_only=False)
     assert asdict(prior)["library_path"] == saved["prior"]["library_path"]
+
+
+def test_round01_preset_passes_the_large_context_monitor(monkeypatch, tmp_path, lib):
+    from oci.tabular_pfn.cli import main
+
+    calls = _capture_training(monkeypatch)
+    main(["train", "--run-dir", str(tmp_path), "--preset", "SparseTabularCausalPFN_programs_round01",
+          "--device", "cpu"])
+    (call,) = calls
+    assert call["context_size"] == 20_000 and call["min_context_size"] == 80
+    assert call["eval_large_context_size"] == 20_000 and call["eval_large_studies"] == 8
+
+
+def test_resume_accepts_a_run_recorded_before_the_large_context_keys(monkeypatch, tmp_path):
+    from oci.tabular_pfn.cli import main
+
+    calls = _capture_training(monkeypatch)
+    run = tmp_path / "run"
+    main(["train", "--run-dir", str(run), "--preset", "SparseTabularCausalPFN_2026-12-09", "--device", "cpu"])
+    path = run / "train_args.json"
+    record = json.loads(path.read_text())
+    for key in ("eval_large_context_size", "eval_large_studies"):
+        del record["run"][key]
+    path.write_text(json.dumps(record))
+    main(["resume", "--run-dir", str(run), "--preset", "SparseTabularCausalPFN_2026-12-09", "--device", "cpu"])
+    assert calls[-1]["resume"] and calls[-1]["eval_large_studies"] == 0
+    with pytest.raises(SystemExit, match="resume settings differ"):
+        main(["resume", "--run-dir", str(run), "--preset", "SparseTabularCausalPFN_2026-12-09", "--device", "cpu",
+              "--eval-large-context-size", "5000", "--eval-large-studies", "2"])
+
+
+def test_large_context_monitor_seeds_are_disjoint_selection_seeds():
+    from oci.tabular_pfn.training import (
+        SMALL_P_MONITOR_STUDIES,
+        large_context_monitor_seeds,
+        selection_episode_seeds,
+        small_p_monitor_seeds,
+    )
+
+    large = large_context_monitor_seeds(8)
+    assert len(large) == 8 and all(s % 2 == 1 for s in large)
+    assert not set(large) & set(selection_episode_seeds(64))
+    assert not set(large) & set(small_p_monitor_seeds(SMALL_P_MONITOR_STUDIES))
+    with pytest.raises(ValueError):
+        large_context_monitor_seeds(0)
+    with pytest.raises(ValueError):
+        large_context_monitor_seeds(129)
+
+
+def test_large_context_monitor_must_be_set_with_both_keys(tmp_path):
+    from oci.tabular_pfn.training import run_tabular_training
+
+    with pytest.raises(ValueError, match="set together"):
+        run_tabular_training(tmp_path / "run", 1, "cpu", eval_large_context_size=1000)

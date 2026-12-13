@@ -635,6 +635,27 @@ def test_stream_c_episodes_take_library_mechanisms_over_documented_columns(cache
     assert store.sample_episode(10, 5, 1, "cpu", sent_km_k=4) is None
 
 
+
+def test_host_note_streams_hold_the_device_stream_values(cache, tmp_path):
+    entry = {"name": "rec1", "weight": 1.0, "program": _record_program()}
+    lib = load_library(_library(tmp_path / "lib.json", {"record_program_prob": 1.0, "record_programs": [entry]}),
+                       use_cache=False)
+    store = rc.RichRecordsEpisodeStore(cache, "train")
+    for mode in ("notes_only", "longitudinal"):
+        dev = store.sample_episode(10, 5, 1, "cpu", **_stream_c_kwargs(lib), obs_mode_override=mode)
+        host = store.sample_episode(10, 5, 1, "cpu", **_stream_c_kwargs(lib), obs_mode_override=mode,
+                                    host_note_stream=True)
+        assert torch.equal(torch.nan_to_num(dev["X_ctx"], nan=-7.0), torch.nan_to_num(host["X_ctx"], nan=-7.0))
+        assert torch.equal(dev["t_ctx"], host["t_ctx"]) and torch.equal(dev["true_y1_q"], host["true_y1_q"])
+        for part in ("note_stream_ctx", "note_stream_q"):
+            a, b = dev[part], host[part]
+            assert b.mention_ctx.dtype == torch.float16 and a.mention_ctx.dtype == torch.float32
+            assert torch.equal(a.mention_ctx, b.mention_ctx.float())
+            for name in ("note_embs", "note_times", "mention_vals", "mention_note_idx", "chunk_embs",
+                         "chunk_note_idx", "note_type_ids"):
+                assert torch.equal(getattr(a, name), getattr(b, name)), name
+            assert a.note_days == b.note_days and a.note_lengths == b.note_lengths
+
 def test_record_programs_reading_undocumented_columns_never_bind(cache, tmp_path):
     prog = _record_program(effect="hnscc_p16")
     store = rc.RichRecordsEpisodeStore(cache, "train")
@@ -943,6 +964,25 @@ def test_stream_a_rich_options_and_note_day_shift(v23_cache):
         store.sample_episode(seed=40, note_type_vocab="bogus", **kw)
 
 
+
+def test_stream_a_host_note_streams_hold_the_device_stream_values(v23_cache):
+    from oci.longitudinal.mmai_v23 import MMAIv23EpisodeStore
+
+    store = MMAIv23EpisodeStore(v23_cache, split="train_unseen")
+    kw = {"n_ctx": 20, "n_q": 5, "device": "cpu", "sent_km_k": 4, "num_km_k": 4, "include_note_stream": True,
+          "include_note_cadence": True, "notes_only_prob": 1.0, "note_presence_prob": 1.0,
+          "include_chunk_stream": True, "note_type_vocab": nt.NOTE_TYPE_VOCAB}
+    for seed in (40, 41, 42):
+        dev = store.sample_episode(seed=seed, **kw)
+        host = store.sample_episode(seed=seed, host_note_stream=True, **kw)
+        assert torch.equal(torch.nan_to_num(dev["X_ctx"], nan=-7.0), torch.nan_to_num(host["X_ctx"], nan=-7.0))
+        for part in ("note_stream_ctx", "note_stream_q"):
+            a, b = dev[part], host[part]
+            for name in ("note_embs", "note_times", "mention_ctx", "mention_vals", "chunk_embs", "note_type_ids"):
+                assert torch.equal(getattr(a, name), getattr(b, name)), name
+            assert torch.equal(a.mention_note_idx.cpu(), b.mention_note_idx.cpu())
+            assert a.note_days == b.note_days and a.note_lengths == b.note_lengths
+
 # ---------------------------------------------------------------------------
 # Training integration
 
@@ -959,7 +999,9 @@ def test_trainer_refuses_stream_c_without_a_library_or_cache(tmp_path):
 def test_resume_defaults_cover_every_added_train_argument():
     args, _ = mm.parse_train_args(["train", "--run-dir", "/tmp/x", "--preset", "MultimodalTabularPFN_2026-12-09"])
     added = {k for k in vars(args) if k.startswith("rich_")} | {"note_chunk_pooling", "note_type_embedding",
-                                                                 "v23_note_day_shift"}
+                                                                 "v23_note_day_shift", "host_note_stream",
+                                                                 "encoder_grad_patients", "simulated_max_context",
+                                                                 "eval_large_context_size", "eval_large_studies"}
     for key in added:
         assert key in mm._ADDED_TRAIN_ARG_DEFAULTS, key
         assert mm._ADDED_TRAIN_ARG_DEFAULTS[key] == getattr(args, key), key
@@ -1060,3 +1102,17 @@ def test_stage3_trains_on_stream_c_and_checks_it_on_resume(cache, tmp_path):
     evals = [r for r in recs if r["event"] == "eval"]
     assert evals and all(r["eval_cate_rmse"] is None and r["rich_studies"] is not None for r in evals)
     assert any(r["rich_loss"] is not None for r in recs if r["event"] == "train")
+    # Large contexts: host note streams, partial encoder gradients, and the large-context monitor
+    # (on the Stream-C eval split, here alone)
+    run3 = tmp_path / "run_large"
+    assert mm.train_multimodal_pfn(**{**kwargs, "run_dir": run3, "steps": 1, "host_note_stream": True,
+                                      "encoder_grad_patients": 1, "eval_large_context_size": 5,
+                                      "eval_large_studies": 2, "eval_every": 1})["step"] == 1
+    recs = [json.loads(line) for line in (run3 / "metrics.jsonl").read_text().splitlines()]
+    evals = [r for r in recs if r["event"] == "eval"]
+    assert evals and all(r["eval_large_source"] == "rich" and r["eval_large_context_size"] == 5 for r in evals)
+    assert all(r["eval_large_studies"] is not None and "rich_studies" not in r for r in evals)
+    assert any(r["rich_loss"] is not None for r in recs if r["event"] == "train")
+    _, saved3 = mm.load_multimodal_pfn_run(run3, device="cpu", backbone_override=manifest["backbone_path"])
+    assert saved3["settings"]["host_note_stream"] is True and saved3["settings"]["encoder_grad_patients"] == 1
+    assert "host_note_stream" not in saved["settings"]

@@ -658,3 +658,77 @@ def test_finalize_and_verify_fail_closed_on_the_drop_rule(tmp_path):
         (paths.input_dir / "manifest.json").write_text(json.dumps({"files": {}, "corpora": [], **record}))
         with pytest.raises(ExportError, match="drop rule"):
             verify_arm(paths)
+
+
+# ---------------------------------------------------------------------------
+# Corpus sizes
+
+
+def test_arm_corpora_have_geometric_pools_dealt_across_contexts():
+    for arm, count, kept in (("validation", 8, 67_820), ("test_iid", 12, 99_710), ("test_shift", 12, 99_710)):
+        cfg = registry.ARMS[arm]
+        pools = cfg.pool_sizes()
+        assert list(pools) == [corpus for _, _, corpus in cfg.corpora()] and len(pools) == count
+        ranked = sorted(pools.values())
+        assert ranked == registry.geometric_pool_sizes(count, *registry.POOL_RANGE)
+        assert ranked[0] == 2000 and ranked[-1] == 20000 and len(set(ranked)) == count
+        assert all(n % 10 == 0 for n in ranked)
+        assert sum(cfg.needed(corpus) for corpus in pools) == kept
+        # Every context holds one pool from each rank tier, so it spans small to large pools.
+        n_ctx = len(cfg.contexts)
+        for context in cfg.contexts:
+            tiers = sorted(ranked.index(n) // n_ctx for c, n in pools.items() if c.startswith(context + "_"))
+            assert tiers == list(range(cfg.corpora_per_context))
+        assert pools == cfg.pool_sizes()  # deterministic
+        for corpus, pool in pools.items():
+            sizes = cfg.cohort_sizes(corpus)
+            assert sizes[-1] == pool and list(sizes[:-1]) == [n for n in registry.CONTEXT_SIZES if n < pool]
+    assert registry.ARMS["validation"].cohort_sizes(
+        next(c for c, n in registry.ARMS["validation"].pool_sizes().items() if n == 20000)
+    ) == (100, 200, 400, 800, 2000, 5000, 10000, 20000)
+    # A one-size arm keeps one pool per corpus; the pilot is unchanged.
+    assert registry.ARMS["pilot"].pool_sizes() == {"cll_01": 40, "cll_02": 40}
+    assert registry.ARMS["pilot"].cohort_sizes("cll_01") == (20, 40)
+    uniform = registry.ArmConfig("validation", ("hnscc",), 1, 1100, context_sizes=(100, 200, 400, 800, 2000, 5000))
+    assert uniform.cohort_sizes("hnscc_01") == (100, 200, 400, 800, 2000, 5000)
+    with pytest.raises(KeyError):
+        uniform.pool_size_of("dlbcl_01")
+
+
+def test_context_cohorts_are_disjoint_while_they_fit_then_overlap():
+    from heldout_bench.export import ExportError, context_cohorts
+
+    pool = [f"p{i:03d}" for i in range(100)]
+    treatment = {p: i % 2 for i, p in enumerate(pool)}
+    cohorts = context_cohorts(pool, (80, 10, 20, 40, 100), treatment, np.random.default_rng(3))
+    assert [c["n_ctx"] for c in cohorts] == [10, 20, 40, 80, 100]
+    small = [set(c["context_ids"]) for c in cohorts[:3]]
+    assert not (small[0] & small[1]) and not (small[0] & small[2]) and not (small[1] & small[2])
+    order = cohorts[0]["context_ids"] + cohorts[1]["context_ids"] + cohorts[2]["context_ids"]
+    assert cohorts[3]["context_ids"][:70] == order  # first 80 of the same permutation
+    assert set(cohorts[4]["context_ids"]) == set(pool)
+    # Sizes that fit as disjoint blocks below a whole-pool cohort reproduce the earlier rule exactly.
+    rng_new, rng_old = np.random.default_rng(11), np.random.default_rng(11)
+    new = context_cohorts(pool, (10, 20, 40, 100), treatment, rng_new)
+    perm = [pool[i] for i in rng_old.permutation(len(pool))]
+    assert [c["context_ids"] for c in new] == [perm[:10], perm[10:30], perm[30:70], perm]
+    with pytest.raises(ExportError, match="do not fit"):
+        context_cohorts(pool, (10, 101), treatment, np.random.default_rng(0))
+
+
+def test_block_bound_covers_the_largest_corpus():
+    from heldout_bench.export import (
+        BLOCK_STRIDE,
+        MAX_DROP_FRACTION,
+        ExportError,
+        max_blocks,
+    )
+
+    assert max_blocks(5200, 1100) == 8 and max_blocks(60, 60) == 8
+    blocks = max_blocks(20200, 1100)
+    assert blocks == 23
+    # Every block but the spares dropping the largest allowed fraction still reaches the corpus.
+    assert (blocks - 2) * int(1100 * (1 - MAX_DROP_FRACTION)) >= 20200
+    assert (blocks - 1) * BLOCK_STRIDE + 1100 < 2**31
+    with pytest.raises(ExportError, match="stride"):
+        max_blocks(100, BLOCK_STRIDE)

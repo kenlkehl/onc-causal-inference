@@ -260,6 +260,41 @@ def concat_note_streams(streams: list):
     )
 
 
+def precomputed_to(pre, device, *, keep_note_stream: bool = False):
+    """``PrecomputedCohortFeatures`` on ``device`` where the encoder puts them: every feature
+    tensor and every tensor of the sentence and number batches, the note stream by
+    ``NoteNumericStreamData.to`` (its index tensors on the CPU), and the unit counts on the CPU
+    as always. With ``keep_note_stream`` the note stream stays where it is. Copies between
+    devices are exact."""
+
+    import dataclasses
+
+    import torch
+
+    dev = torch.device(device)
+
+    def move(value):
+        return value.to(dev) if isinstance(value, torch.Tensor) else value
+
+    def move_batch(batch):
+        if batch is None:
+            return None
+        return dataclasses.replace(batch, **{f.name: move(getattr(batch, f.name)) for f in dataclasses.fields(batch)})
+
+    out = {}
+    for f in dataclasses.fields(pre):
+        value = getattr(pre, f.name)
+        if f.name == "unit_counts":
+            out[f.name] = value
+        elif f.name == "note_stream":
+            out[f.name] = value if (value is None or keep_note_stream) else value.to(dev)
+        elif f.name in ("sb_all", "sb_latest", "nb"):
+            out[f.name] = move_batch(value)
+        else:
+            out[f.name] = move(value)
+    return dataclasses.replace(pre, **out)
+
+
 def merge_precomputed(parts: list):
     """One cohort's ``PrecomputedCohortFeatures`` from per-patient ones, in row order."""
 
@@ -285,7 +320,13 @@ def merge_precomputed(parts: list):
 
 
 class PatientEncodingCache:
-    """Per-patient raw features for one corpus at a time (cleared when the corpus changes)."""
+    """Per-patient raw features for one corpus at a time (cleared when the corpus changes).
+
+    The backbone encodes each patient on ``device``; the cache holds the encodings in host
+    memory, merges a cohort's there, and returns the cohort's features on ``device`` except its
+    note stream, which stays on the host for the temporal encoder to move one block of patients
+    at a time. Every copy is exact, so features equal those of encodings kept on the device.
+    """
 
     def __init__(self, backbone, tokenizer, device: str, cfg, *, need_note_stream: bool):
         self.backbone = backbone
@@ -303,7 +344,7 @@ class PatientEncodingCache:
         )
 
         cfg = self.cfg
-        return precompute_cohort_raw_features(
+        pre = precompute_cohort_raw_features(
             [row],
             self.device,
             backbone=self.backbone,
@@ -327,6 +368,7 @@ class PatientEncodingCache:
             note_chunk_tokens=cfg.note_chunk_tokens,
             **feature_cfg_encode_kwargs(cfg),
         )
+        return precomputed_to(pre, "cpu")
 
     def cohort(self, inputs: CohortInputs, rows: list[dict[str, Any]]):
         if inputs.spec.corpus_key != self.corpus:
@@ -337,7 +379,7 @@ class PatientEncodingCache:
             if pid not in self.cache:
                 self.cache[pid] = self.encode_patient(row)
             parts.append(self.cache[pid])
-        return merge_precomputed(parts)
+        return precomputed_to(merge_precomputed(parts), self.device, keep_note_stream=True)
 
 
 def cohort_feature_report(pre, cfg) -> dict[str, Any] | None:
