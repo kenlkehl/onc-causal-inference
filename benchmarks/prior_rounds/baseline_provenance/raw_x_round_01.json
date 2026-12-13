@@ -1,0 +1,16 @@
+{
+ "grid": "benchmarks/prior_rounds/baseline_tuning_rounds_2026-12-11.json",
+ "grid_sha256": "f8319aaedf4a37bae4f638dda0deb6454e441dfba39efeda7aa8d620d03c3d91",
+ "manifest_sha256": {
+  "tabular_val": "a76589c4f2f9b4d85d149d4a56efb76724708d99f7dfe6ac9bb635d11643eff6"
+ },
+ "preprocessing": "context_preprocessor_v2",
+ "report_sha256": "879309c05dcb30bb6f6bfc2f81e4f7393cafab0116bd9fbd6bc085ad27062d75",
+ "round": 1,
+ "schema_version": "oci_baseline_provenance_v1",
+ "settings_file": "benchmarks/prior_rounds/baseline_hparams_raw_x_round_01.json",
+ "settings_sha256": "3abcc36344e21c035784f4df54a9e5404771e19d099d7b4c158cd1fa97a3e205",
+ "source": "tabular",
+ "split": "val",
+ "suite": "raw_x"
+}
