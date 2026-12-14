@@ -184,6 +184,8 @@ class PatientTruth:
     #: Days on which the patient has lost more than 5% of body weight over six months (the
     #: ``weight_loss`` condition holds per note day, as the imported weights show it).
     weight_loss_days: frozenset = frozenset()
+    #: A new presenting symptom can occur in a patient with intact baseline cognition.
+    new_memory_loss: bool = False
 
     def __post_init__(self):
         self._cancer = _terms_regex([*vocab.CANCER_GENERIC_TERMS, *vocab.BIOMARKER_TERMS, *self.cancer_terms])
@@ -411,6 +413,12 @@ def check_note(plan: NotePlan, raw: str | None, truth: PatientTruth) -> QCResult
                     continue
                 for pat in aff:
                     for hit in pat.finditer(sentence):
+                        # Exempt only the documented symptom. Other mentions in the
+                        # same sentence (e.g. dementia) still need their own check.
+                        if (concept == "cognitive" and truth.new_memory_loss
+                                and hit.group().lower() == "memory loss"
+                                and re.search(r"\bnew\s+$", sentence[:hit.start()], re.I)):
+                            continue
                         if not negated(sentence, hit.start()) and not any(d.search(sentence) for d in den):
                             result.fail("contradiction_conditions",
                                         f"the narrative affirms {concept.replace('_', ' ')}, documented as absent")
@@ -584,6 +592,7 @@ def truth_for(sim, cohort) -> PatientTruth:
     return PatientTruth(
         diagnosis_day=sim.diagnosis_day,
         features=[(f.present, f.absent, sim.features[f.column]) for f in cohort.features],
+        new_memory_loss=any(f.name == "new_memory_loss" and sim.features[f.column] for f in cohort.features),
         conditions=conditions,
         insurance=st.insurance,
         cancer_terms=tuple(t for t in cancer_terms if t not in ("cancer",)),

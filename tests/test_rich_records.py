@@ -372,6 +372,32 @@ def test_qc_flags_contradictions(patients):
     assert check_note(plan, inject(fake(plan), key, text), truth).checks["contradiction_conditions"]
 
 
+def test_new_memory_loss_is_distinct_from_baseline_cognitive_impairment():
+    cohort = build_cohorts(["glioma_q03"])[0]
+    feature = next(f for f in cohort.features if f.name == "new_memory_loss")
+    sim = simulate_patient(cohort, 0, SEED)
+    sim.static.deficits["cognitive"] = 0
+    sim.features[feature.column] = 1
+    truth = truth_for(sim, cohort)
+    assert truth.new_memory_loss and not truth.conditions["cognitive"]
+    consult = next(p for p in Composer(sim, SEED).build() if p.note_type == "oncology_consult")
+    raw = fake(consult)
+    assert feature.present in raw
+    assert check_note(consult, raw, truth).passed
+    key = consult.narrative_sections[0].key
+    for extra in ("dementia", "mild cognitive impairment", "chronic memory loss", "memory decline"):
+        text = inject(raw, key, f"Patient has new memory loss and {extra}.")
+        assert not check_note(consult, text, truth).checks["contradiction_conditions"]
+    assert not check_note(consult, inject(raw, key, feature.absent), truth).checks["contradiction_findings"]
+    assert not check_note(consult, raw.replace(feature.present, ""), truth).checks["facts_present"]
+    sim.features[feature.column] = 0
+    absent = truth_for(sim, cohort)
+    result = check_note(consult, raw, absent)
+    assert not absent.new_memory_loss
+    assert not result.checks["contradiction_conditions"]
+    assert not result.checks["contradiction_findings"]
+
+
 def test_a_negation_governs_the_whole_list_it_heads(patients):
     cases = [
         (("He does not have diabetes, heart failure, COPD, chronic kidney disease, or a prior myocardial "
