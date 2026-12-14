@@ -456,6 +456,14 @@ def main(argv=None):
         )
         p.add_argument("--steps", type=int, default=None, help="Total optimizer steps (required without --preset).")
         p.add_argument("--save-every", type=int, default=250)
+        p.add_argument(
+            "--recovery-every", type=int, default=0,
+            help="Also refresh checkpoint.pt every N steps for preemption recovery (0 disables).",
+        )
+        p.add_argument(
+            "--stop-at-step", type=int,
+            help="Save and exit after this absolute step while keeping the full LR and evaluation schedule.",
+        )
         p.add_argument("--eval-every", type=int, default=250)
         p.add_argument("--eval-studies", type=int, default=48)
         p.add_argument("--eval-context-size", type=int, default=800)
@@ -631,6 +639,8 @@ def _dispatch(args, preset, group: TrainingGroup):
             weight_decay=args.weight_decay,
             warmup_steps=args.warmup_steps,
             save_every=args.save_every,
+            recovery_every=args.recovery_every,
+            stop_at_step=args.stop_at_step,
             eval_every=args.eval_every,
             eval_studies=args.eval_studies,
             eval_context_size=args.eval_context_size,

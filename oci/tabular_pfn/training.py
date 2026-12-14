@@ -697,6 +697,8 @@ def run_tabular_training(
     weight_decay: float = 1e-2,
     warmup_steps: int = 100,
     save_every: int = 250,
+    recovery_every: int = 0,
+    stop_at_step: int | None = None,
     eval_every: int = 250,
     eval_studies: int = 48,
     eval_context_size: int = 800,
@@ -725,6 +727,13 @@ def run_tabular_training(
     runs ``eval_large_studies`` studies at that context size (``eval_num_features`` columns,
     :func:`large_context_monitor_seeds`), logged as ``eval_large_*`` keys.
     """
+    # Runtime controls only. Keep the full step horizon for the LR schedule,
+    # episode seeds and selection monitors, including on a short benchmark.
+    if recovery_every < 0:
+        raise ValueError("recovery_every must be nonnegative")
+    if stop_at_step is not None and not 1 <= stop_at_step <= steps:
+        raise ValueError("stop_at_step must be within the training horizon")
+    end_step = steps if stop_at_step is None else stop_at_step
     if (eval_large_context_size > 0) != (eval_large_studies > 0):
         raise ValueError("eval_large_context_size and eval_large_studies must be set together")
     if eval_large_studies > 0:
@@ -800,6 +809,8 @@ def run_tabular_training(
         if library_sha is not None:
             settings["prior_library_sha256"] = library_sha
 
+    if stop_at_step is not None and end_step <= start_step:
+        raise ValueError("stop_at_step must be after the loaded checkpoint")
     group.sync_model(model)
     settings["world_size"] = group.size
     # Strictly enforce train split for Nemotron oncology designs during training
@@ -833,17 +844,17 @@ def run_tabular_training(
     try:
         # 1-step async prefetch so CPU high-P episode synthesis overlaps with GPU forward/backward
         pending_futures = None
-        if pool is not None and start_step < steps:
+        if pool is not None and start_step < end_step:
             pending_futures = [pool.submit(_sample_episode_worker, t) for t in _make_tasks(start_step + 1)]
 
-        for step in range(start_step + 1, steps + 1):
+        for step in range(start_step + 1, end_step + 1):
             cur_lr = _lr_for_step(step)
             for pg in optimizer.param_groups:
                 pg["lr"] = cur_lr
 
             if pool is not None:
                 episodes = [f.result() for f in pending_futures]
-                if step < steps:
+                if step < end_step:
                     pending_futures = [pool.submit(_sample_episode_worker, t) for t in _make_tasks(step + 1)]
                 else:
                     pending_futures = None
@@ -901,6 +912,7 @@ def run_tabular_training(
             metrics = group.metrics(dev, acc, {"mean_n_ctx": n_list, "mean_p": p_list})
             need_eval = eval_every > 0 and (step % eval_every == 0 or step == steps)
             need_save = save_every > 0 and (step % save_every == 0 or step == steps)
+            need_save |= (recovery_every > 0 and step % recovery_every == 0) or step == stop_at_step
             if not group.primary:
                 if need_eval or step % 250 == 0:
                     _release_host_memory()

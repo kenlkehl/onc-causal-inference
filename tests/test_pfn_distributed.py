@@ -16,6 +16,37 @@ from oci.tabular_pfn.training import run_tabular_training
 from tests.test_multimodal_programs import _common_kwargs, _tiny_setup, _tiny_v4_config
 
 
+def test_recovery_and_bounded_resume_preserve_training(tmp_path, monkeypatch):
+    from oci.tabular_pfn import training
+
+    options = dict(
+        steps=5, device="cpu", cfg=_tiny_v4_config(),
+        prior=PriorConfig(min_features=12, max_features=16, family_weights=(1, 0, 0, 0, 0, 0, 0, 0)),
+        min_context_size=24, context_size=36, query_size=8, grad_accum_steps=2,
+        eval_every=0, warmup_steps=1, save_every=5,
+    )
+    full, split = tmp_path / "full", tmp_path / "split"
+    run_tabular_training(full, **options)
+    saves = []
+    save = training.save_tabular_checkpoint
+
+    def record(path, model, optimizer, step, settings, prior):
+        saves.append(step)
+        save(path, model, optimizer, step, settings, prior)
+
+    monkeypatch.setattr(training, "save_tabular_checkpoint", record)
+    run_tabular_training(split, **options, recovery_every=2, stop_at_step=3)
+    assert saves == [2, 3]
+    run_tabular_training(split, **options, resume=True, recovery_every=2)
+    assert saves == [2, 3, 4, 5]
+    a, b = [torch.load(path / "checkpoint.pt", map_location="cpu", weights_only=False)
+            for path in (full, split)]
+    for key in ("weights", "optimizer"):
+        torch.testing.assert_close(a[key], b[key], rtol=0, atol=0)
+    with pytest.raises(ValueError, match="after the loaded checkpoint"):
+        run_tabular_training(split, **options, resume=True, stop_at_step=4)
+
+
 def _train(root: Path, group: TrainingGroup, device: str):
     out = root / f"ranks_{group.size}"
     run_tabular_training(
