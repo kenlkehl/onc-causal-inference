@@ -9,7 +9,7 @@ if [[ "${STREAM_C_B200:-0}" == 1 ]]; then
     if (( gpu < 4 )); then flag=--base-url; else flag=--gemma-base-url; fi
     endpoints+=("$flag" "http://127.0.0.1:$((18800 + gpu))/v1")
   done
-  : "${WORKERS:=960}"
+  : "${WORKERS:=1536}"
   : "${STREAM_C_PROCESSES:=4}"
 else
   : "${NEMOTRON_URL:?Set NEMOTRON_URL for Nemotron 3.5 Super VL 120B NVFP4}"

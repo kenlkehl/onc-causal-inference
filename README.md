@@ -332,8 +332,8 @@ contract the held-out benchmark also implements, with its own writer family
 [Stream C production recipe](docs/design_notes/stream_c_documentation.md) uses
 80 cohorts from 500 to 25,000 patients, mixed writers and one to five years
 of simulated history. The [eight-B200 setup](docs/design_notes/stream_c_documentation.md#eight-gpu-b200-generation)
-uses four client processes with 960 chart workers in total and up to
-128 concurrent sequences per GPU. Run
+uses four client processes with 1,536 chart workers in total and up to
+256 concurrent sequences per GPU. Run
 `python scripts/report_stream_c_b200.py` through the forwarded ports to check
 throughput, queue depth and KV cache use during generation.
 

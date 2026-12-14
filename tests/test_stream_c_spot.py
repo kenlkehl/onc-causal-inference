@@ -84,7 +84,7 @@ def test_tunnel_matches_the_eight_writer_endpoints():
     cmd = subprocess.check_output(["bash", str(script), "pilot"], text=True,
                                   env={**os.environ, "PYTHON": "echo", "STREAM_C_B200": "1",
                                        "WORKERS": "", "STREAM_C_PROCESSES": ""})
-    assert "--workers 960 --processes 4 " in cmd
+    assert "--workers 1536 --processes 4 " in cmd
     override = subprocess.check_output(["bash", str(script), "production"], text=True,
                                        env={**os.environ, "PYTHON": "echo", "STREAM_C_B200": "1",
                                             "WORKERS": "256", "STREAM_C_PROCESSES": "2"})
@@ -101,7 +101,7 @@ def test_tunnel_matches_the_eight_writer_endpoints():
 
 
 @pytest.mark.parametrize(("hostname", "replicas", "limit"), [
-    ("stream-c-b200", 8, 128), ("stream-c-gemma", 1, 32), ("stream-c-nemotron", 1, 32),
+    ("stream-c-b200", 8, 256), ("stream-c-gemma", 1, 32), ("stream-c-nemotron", 1, 32),
 ])
 def test_writer_concurrency_by_host(hostname, replicas, limit):
     # Exercise the model selection and service arguments in isolation. Skip
@@ -135,10 +135,15 @@ def test_replica_metrics_use_counter_deltas_and_per_gpu_gauges(monkeypatch):
     monkeypatch.setattr(metrics.urllib.request, "urlopen", handle)
     first = [metrics.read_gpu(i) for i in range(8)]
     last = [dict(r, generation_tokens_total=510, e2e_request_latency_seconds_count=20) for r in first]
+    last[1]["num_requests_waiting"] = 8
     report = metrics.summarize([first, last], 10)
     assert report["nemotron"]["requests_per_s"] == 4
     assert report["gemma"]["completion_tokens_per_s"] == 200
     assert report["nemotron"]["running_per_gpu"] == 1.5
+    assert report["nemotron"]["peak_running_per_gpu"] == 3
+    assert report["nemotron"]["waiting_per_gpu"] == 1
+    assert report["nemotron"]["queued_sample_percent"] == 12.5
+    assert report["gemma"]["queued_sample_percent"] == 0
     assert report["gemma"]["mean_kv_percent"] == 5.5
     assert report["gemma"]["peak_kv_percent"] == 7
     last[6]["generation_tokens_total"] = 0

@@ -166,8 +166,8 @@ STREAM_C_B200=1 scripts/generate_stream_c.sh production
 | Setting | Eight B200s | Two single-GPU G4 writers |
 | --- | ---: | ---: |
 | Client processes | 4 | 1 |
-| Patient workers across all processes and both writers | 960 | 48 |
-| Maximum concurrent sequences per vLLM replica | 128 | 32 |
+| Patient workers across all processes and both writers | 1,536 | 48 |
+| Maximum concurrent sequences per vLLM replica | 256 | 32 |
 | Maximum context per request | 16,384 | 16,384 |
 | GPU memory utilization target | 0.93 | 0.93 |
 
@@ -182,10 +182,18 @@ One coordinator verifies prior shards and writes the final manifest. It
 starts four Python processes so that chart composition and QC can use
 multiple CPU cores. Each process claims whole shards as patients finish.
 Only the owner writes a shard's cache, results and completion marker.
-With 240 workers per process and 50 patients per shard, each process
-refills below 300 outstanding patients and caps open shards at 41.
+With 384 workers per process and 50 patients per shard, each process
+refills below 480 outstanding patients and caps open shards at 64.
 To change concurrency on resume, use the same pinned generator and output
 directory. Run only one coordinator for that directory.
+
+The [response cache](../../synthetic_data/rich_records/writer.py) stores one
+append-only JSONL file per shard. On opening a shard, the worker lists the
+cache root once to find two-digit hexadecimal directories containing
+individual responses. It checks those directories only for matching key
+prefixes. A shard-only run avoids a network filesystem lookup for every
+new prompt. Responses written to the individual layout by another process
+in a new prefix directory become discoverable when the next shard opens.
 
 Once all replicas are warm and uncached requests are flowing, run this
 read-only check on the client host with the same SSH tunnels open.
@@ -195,8 +203,10 @@ python scripts/report_stream_c_b200.py --seconds 300
 ```
 
 The report sums request and completion token rates over each model's four
-replicas. Running and waiting counts are per GPU. KV cache usage measures
-the fraction of reserved cache in use. Check peaks and preemptions alongside
+replicas. Running and waiting counts are per GPU. `peak_running_per_gpu`
+is the highest observed count on any replica. `queued_sample_percent`
+is the percentage of replica observations with at least one request waiting.
+KV cache usage measures the fraction of reserved cache in use. Check peaks and preemptions alongside
 throughput. Compare several full shards on similar cohorts, including QC
 retention and retries. A small pilot can finish before all workers have
 work. Reduce `WORKERS` if queues grow without gains or cache pressure causes
@@ -205,30 +215,34 @@ generation only.
 
 ### B200 throughput reference
 
-On December 14, 2026, the same eight-GPU node ran three configurations on
-`esophagus_q01`, with four replicas of each model and the same sampling settings.
-Both five-minute measurements began after startup and initial cache replay.
+On December 14, 2026, four client processes rendered glioma charts on one
+eight-B200 VM, with four replicas per writer. Each row covers two minutes
+of live generation sampled every five seconds. All windows used the same
+sampling settings and shard cache optimization. Rates are totals for the
+node. Peaks are the highest KV use observed on any replica of each writer.
 
-| Client processes | Total workers | Sequences per GPU | Window | Requests/s | Completion tokens/s |
-| ---: | ---: | ---: | --- | ---: | ---: |
-| 1 | 192 | 32 | One hour | 44.1 | 11,191 |
-| 1 | 512 | 128 | Five minutes | 73.9 | 18,414 |
-| 4 | 960 | 128 | Five minutes | 124.2 | 31,124 |
+| Total workers | Sequences per GPU | Requests/s | Completion tokens/s | Peak Nemotron KV | Peak Gemma KV |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 960 | 128 | 125.5 | 30,948 | 27.5% | 47.8% |
+| 1,536 | 128 | 124.2 | 31,530 | 27.5% | 47.9% |
+| **1,536** | **256** | **132.4** | **32,406** | **43.2%** | **80.7%** |
+| 1,792 | 256 | 135.2 | 32,906 | 49.2% | 94.4% |
 
-With four client processes, the following averages and peaks cover all
-replicas of each writer. Neither writer had a cache preemption.
+At 1,536 workers and a ceiling of 128, an average of 57 Nemotron and
+66 Gemma requests waited per replica. At 256, the queues cleared and
+active requests averaged 182 and 194 per replica respectively. The extra
+256 workers in the last trial yielded 1.5% more completion tokens per second
+and left little room in Gemma's cache for longer prompts. The launcher
+uses 1,536 workers. No KV preemptions occurred in these windows.
 
-| Writer | Active requests per GPU | Waiting per GPU | Mean KV use | Peak KV use |
-| --- | ---: | ---: | ---: | ---: |
-| Nemotron | 126.2 | 5.5 | 27.1% | 27.5% |
-| Gemma | 102.3 | 0.0 | 38.3% | 45.5% |
-
-Nemotron frequently reached its sequence limit even with cache capacity
-available. Additional client workers can increase queueing at that point.
-These measurements cover different patients and changes to both scheduling
-and concurrency. Longer notes, host CPU limits and cohort mix can change the
-rates. Check retained charts per hour over a longer window before using these
-results for budgeting.
+These short windows cover different patients. They exclude initialization,
+cache replay and the service restart. A later sample at 1,536 workers
+reached 96.5% KV use on one Gemma replica as the mix of charts changed.
+Measure retained charts per hour over
+a longer window for budgeting. If all replicas suddenly have few active
+requests, check client CPU and shared filesystem waits before raising
+server limits. Startup checks, replay, or a slow shared mount can leave
+the GPUs waiting for requests.
 
 At the [Iowa Spot price](https://cloud.google.com/spot-vms/pricing?hl=en)
 of $43.5968 per VM-hour, matching the original $5,687 G4 projection requires

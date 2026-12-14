@@ -608,6 +608,43 @@ def test_request_cache_is_keyed_by_identity_and_request(tmp_path, patients):
     assert len(list(tmp_path.rglob("*.json"))) == 2
 
 
+def test_shard_misses_skip_absent_request_prefixes_and_preserve_fallback(tmp_path, monkeypatch):
+    from synthetic_data.rich_records.writer import CachedWriter
+
+    class Echo(FakeWriter):
+        def complete(self, request):
+            return str(request.seed)
+
+    root = tmp_path / "cache"
+    writer = CachedWriter(Echo(), root)
+    reads = []
+    read_file = writer._read_request_file
+
+    def record(key):
+        reads.append(key)
+        return read_file(key)
+
+    monkeypatch.setattr(writer, "_read_request_file", record)
+    a, b, c, d = (WriterRequest([], seed) for seed in range(4))
+    shard = writer.shard("first")
+    assert shard.complete(a) == shard.complete(a) == "0"
+    assert not reads
+    # A direct write is visible even to an already open shard.
+    assert writer.complete(b) == shard.complete(b) == "1"
+    assert reads == [writer.key(b)] * 2
+    shard.close()
+    # Another process can populate the request layout between shards.
+    CachedWriter(Echo(), root).complete(c)
+    reads.clear()
+    shard = writer.shard("second")
+    assert writer.key(d)[:2] not in {writer.key(b)[:2], writer.key(c)[:2]}
+    assert shard.complete(d) == "3"
+    assert shard.complete(c) == "2"
+    assert reads == [writer.key(c)]
+    assert (writer.hits, writer.misses) == (3, 3)
+    shard.close()
+
+
 def test_shard_cache_keeps_one_appended_file_per_shard_and_resumes_from_it(tmp_path, patients):
     from synthetic_data.rich_records.writer import CachedWriter
 

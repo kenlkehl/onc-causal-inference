@@ -12,7 +12,7 @@ case "$(hostname -s)" in
   stream-c-gemma*) models=("$gemma") ;;
   stream-c-b200)
     models=("$nemotron" "$nemotron" "$nemotron" "$nemotron" "$gemma" "$gemma" "$gemma" "$gemma")
-    max_seqs=128 ;;
+    max_seqs=256 ;;
   *) echo "Unknown Stream C writer"; exit 2 ;;
 esac
 export DEBIAN_FRONTEND=noninteractive

@@ -350,6 +350,7 @@ class CachedWriter:
         self.hits = 0
         self.misses = 0
         self._lock = threading.Lock()
+        self._request_prefixes: set[str] = set()
 
     def __getattr__(self, name):
         return getattr(self.writer, name)
@@ -361,8 +362,6 @@ class CachedWriter:
 
     def _read_request_file(self, key: str) -> str | None:
         path = self.cache_dir / key[:2] / f"{key}.json"
-        if not path.exists():
-            return None
         try:
             row = json.loads(path.read_text())
             return WriterText(row["response"], row.get("completion_tokens"))
@@ -395,7 +394,9 @@ class CachedWriter:
         tmp = path.with_suffix(f".tmp{os.getpid()}.{threading.get_ident()}")
         tmp.write_text(json.dumps(_entry(key, response), ensure_ascii=False))
         os.replace(tmp, path)
-        self._count(False)
+        with self._lock:
+            self._request_prefixes.add(key[:2])
+            self.misses += 1
         return response
 
 
@@ -403,13 +404,22 @@ class ShardCache:
     """One shard's view of a :class:`CachedWriter`: responses in ``CACHE/shards/{name}.jsonl``.
 
     The file is read once, on the shard's first request (a line that does not parse, such as one cut
-    off by an interrupted run, is skipped and its request sent again); a key it lacks is looked up in
-    the per-request layout; new responses are appended and flushed as they arrive and kept in memory
+    off by an interrupted run, is skipped and its request sent again). A missing key falls back to
+    the per-request layout if its prefix exists. New responses are appended, flushed and kept in memory
     until :meth:`close`, which syncs the file. Threads rendering the shard's patients share the view."""
 
     def __init__(self, parent: CachedWriter, name: str):
         self.parent = parent
         self.path = parent.cache_dir / "shards" / f"{name}.jsonl" if parent.cache_dir else None
+        # One directory listing per shard avoids a remote lookup on every new
+        # request. Pick up other writers' prefixes when opening the next shard.
+        if parent.cache_dir is not None:
+            try:
+                prefixes = {p for p in os.listdir(parent.cache_dir) if re.fullmatch(r"[0-9a-f]{2}", p)}
+            except FileNotFoundError:
+                prefixes = set()
+            with parent._lock:
+                parent._request_prefixes.update(prefixes)
         self._entries: dict[str, str] | None = None
         self._handle = None
         self._clean_end = 0
@@ -462,7 +472,7 @@ class ShardCache:
         key = self.parent.key(request)
         with self._lock:
             cached = self._load().get(key)
-        if cached is None:
+        if cached is None and key[:2] in self.parent._request_prefixes:
             cached = self.parent._read_request_file(key)
         if cached is not None:
             self.parent._count(True)
