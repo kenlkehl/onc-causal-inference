@@ -6,6 +6,7 @@ import ast
 import json
 import re
 import threading
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -379,13 +380,19 @@ def test_new_memory_loss_is_distinct_from_baseline_cognitive_impairment():
     sim.static.deficits["cognitive"] = 0
     sim.features[feature.column] = 1
     truth = truth_for(sim, cohort)
-    assert truth.new_memory_loss and not truth.conditions["cognitive"]
+    assert truth.memory_loss_from_day == sim.consult_day and not truth.conditions["cognitive"]
     consult = next(p for p in Composer(sim, SEED).build() if p.note_type == "oncology_consult")
     raw = fake(consult)
     assert feature.present in raw
     assert check_note(consult, raw, truth).passed
     key = consult.narrative_sections[0].key
-    for extra in ("dementia", "mild cognitive impairment", "chronic memory loss", "memory decline"):
+    repeated = inject(raw, key, "Current symptoms include headache and memory loss.")
+    for day in (sim.consult_day, sim.consult_day + 1):
+        assert check_note(replace(consult, day=day), repeated, truth).checks["contradiction_conditions"]
+    earlier = replace(consult, day=sim.consult_day - 1)
+    assert not check_note(earlier, repeated, truth).checks["contradiction_conditions"]
+    for extra in ("dementia", "mild cognitive impairment", "chronic memory loss", "memory decline",
+                  "long-standing memory loss", "memory loss at baseline"):
         text = inject(raw, key, f"Patient has new memory loss and {extra}.")
         assert not check_note(consult, text, truth).checks["contradiction_conditions"]
     assert not check_note(consult, inject(raw, key, feature.absent), truth).checks["contradiction_findings"]
@@ -393,7 +400,7 @@ def test_new_memory_loss_is_distinct_from_baseline_cognitive_impairment():
     sim.features[feature.column] = 0
     absent = truth_for(sim, cohort)
     result = check_note(consult, raw, absent)
-    assert not absent.new_memory_loss
+    assert absent.memory_loss_from_day is None
     assert not result.checks["contradiction_conditions"]
     assert not result.checks["contradiction_findings"]
 

@@ -184,8 +184,8 @@ class PatientTruth:
     #: Days on which the patient has lost more than 5% of body weight over six months (the
     #: ``weight_loss`` condition holds per note day, as the imported weights show it).
     weight_loss_days: frozenset = frozenset()
-    #: A new presenting symptom can occur in a patient with intact baseline cognition.
-    new_memory_loss: bool = False
+    #: First documentation of the presenting symptom, independent of baseline cognition.
+    memory_loss_from_day: int | None = None
 
     def __post_init__(self):
         self._cancer = _terms_regex([*vocab.CANCER_GENERIC_TERMS, *vocab.BIOMARKER_TERMS, *self.cancer_terms])
@@ -413,11 +413,16 @@ def check_note(plan: NotePlan, raw: str | None, truth: PatientTruth) -> QCResult
                     continue
                 for pat in aff:
                     for hit in pat.finditer(sentence):
-                        # Exempt only the documented symptom. Other mentions in the
-                        # same sentence (e.g. dementia) still need their own check.
-                        if (concept == "cognitive" and truth.new_memory_loss
+                        # Once documented, the symptom may recur without the word
+                        # "new". Still check claims of baseline loss and separate
+                        # diagnoses such as dementia, even in the same sentence.
+                        if (concept == "cognitive" and truth.memory_loss_from_day is not None
+                                and plan.day >= truth.memory_loss_from_day
                                 and hit.group().lower() == "memory loss"
-                                and re.search(r"\bnew\s+$", sentence[:hit.start()], re.I)):
+                                and not re.search(r"\b(?:chronic|long[- ]?standing|pre[- ]?existing|baseline|"
+                                                  r"prior|history of)\s+$", sentence[:hit.start()], re.I)
+                                and not re.match(r"\s+(?:at baseline|for years|since childhood)\b",
+                                                 sentence[hit.end():], re.I)):
                             continue
                         if not negated(sentence, hit.start()) and not any(d.search(sentence) for d in den):
                             result.fail("contradiction_conditions",
@@ -592,7 +597,9 @@ def truth_for(sim, cohort) -> PatientTruth:
     return PatientTruth(
         diagnosis_day=sim.diagnosis_day,
         features=[(f.present, f.absent, sim.features[f.column]) for f in cohort.features],
-        new_memory_loss=any(f.name == "new_memory_loss" and sim.features[f.column] for f in cohort.features),
+        memory_loss_from_day=sim.consult_day if any(
+            f.name == "new_memory_loss" and sim.features[f.column] for f in cohort.features
+        ) else None,
         conditions=conditions,
         insurance=st.insurance,
         cancer_terms=tuple(t for t in cancer_terms if t not in ("cancer",)),
