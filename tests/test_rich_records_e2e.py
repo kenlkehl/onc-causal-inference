@@ -477,3 +477,41 @@ def test_refill_when_each_open_shard_has_a_straggler(tmp_path, monkeypatch):
     assert len(list((tmp_path / "cohorts/lung_q01/done").glob("part-*.json"))) == 5
     cfg.workers = 2
     assert generate(cfg, writer, log=lambda _: None) == manifest
+
+
+def test_parallel_render_and_resume_match_one_process(tmp_path):
+    kwargs = {"question_ids": ["lung_q01"], "workers": 5, "patients_per_cohort": 7, "shard_size": 2}
+    cfg = _config(tmp_path / "parallel", **kwargs)
+    writer = CachedWriter(FakeWriter(), cfg.output / "cache")
+    messages = []
+    result = generate(cfg, writer, log=messages.append, processes=3)
+    assert len(messages) == 5
+    assert len({line.split(":")[0] for line in messages[1:]}) == 4
+    assert writer.misses == result["counts"]["writer_requests"] and writer.hits == 0
+    other = _config(tmp_path / "serial", **kwargs)
+    assert generate(other, FakeWriter()) == result
+    assert _files(other.output) == _files(cfg.output)
+    # Verify only damaged shards return to the queue, and replay uses their original caches.
+    for k in (0, 2):
+        (cfg.output / "cohorts/lung_q01/records" / f"part-{k:05d}.parquet").write_bytes(b"truncated")
+    resumed = CachedWriter(FakeWriter(), cfg.output / "cache")
+    messages.clear()
+    assert generate(cfg, resumed, log=messages.append, processes=2) == result
+    assert len(messages) == 3 and "2 shards to render" in messages[0]
+    assert resumed.misses == 0 and resumed.hits > 0
+    assert _files(other.output) == _files(cfg.output)
+
+
+class _FailingWriter(FakeWriter):
+    def complete(self, request):
+        raise RuntimeError("deliberate worker failure")
+
+
+def test_parallel_writer_failure_stops_before_manifest(tmp_path):
+    cfg = _config(tmp_path, question_ids=["lung_q01"], workers=2, patients_per_cohort=4, shard_size=1)
+    writer = CachedWriter(_FailingWriter(), tmp_path / "cache")
+    with pytest.raises(ValueError, match="processes"):
+        generate(cfg, writer, processes=3)
+    with pytest.raises(RuntimeError, match="chart renderer"):
+        generate(cfg, writer, processes=2)
+    assert not (tmp_path / "manifest.json").exists()

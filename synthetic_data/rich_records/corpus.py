@@ -22,11 +22,13 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import multiprocessing
 import os
 from collections import Counter, defaultdict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from functools import lru_cache
+from multiprocessing.connection import wait as wait_for_pipes
 from pathlib import Path
 
 import pyarrow as pa
@@ -41,7 +43,7 @@ from .qc import CHECKS, check_note, code_problems, truth_for
 from .record import build_record, records_table
 from .simulate import SYMPTOMS, feature_loading, simulate_patient
 from .stats import KEPT_BUCKETS, NoteStats, bucket_label, profile
-from .writer import WriterRequest, request_seed
+from .writer import CachedWriter, WriterRequest, request_seed
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 
@@ -466,42 +468,13 @@ def cohort_oracle(cohort: CohortSpec) -> dict:
         f.column: feature_loading(cohort.id, f.name) for f in cohort.features}}
 
 
-def generate(cfg: GenerateConfig, writer, log=print) -> dict:
-    """Generate (or resume) a corpus; returns the manifest."""
+def _render_shards(cfg, writer, pending, workers, log):
     out = Path(cfg.output)
-    cohorts = build_cohorts(question_ids=cfg.question_ids, limit=cfg.limit, feature_count=cfg.feature_count,
-                            bank_path=cfg.bank_path)
-    if cfg.shard_size < 1 or cfg.patients_per_cohort < 1:
-        raise ValueError("--shard-size and --patients-per-cohort must be positive")
-    sizes = cfg.cohort_sizes_for([c.id for c in cohorts])
-    identity = run_identity(cfg, cohorts, writer)
-    run_path = out / "run.json"
-    if run_path.exists():
-        existing = json.loads(run_path.read_text())
-        if existing != identity:
-            diff = sorted(k for k in set(existing) | set(identity) if existing.get(k) != identity.get(k))
-            raise SystemExit(f"{out} holds a run with a different identity ({', '.join(diff)}); "
-                             "resume needs the same settings, code, and writer, or use a new --output")
-    else:
-        _write_json(run_path, identity)
-    for cohort in cohorts:
-        _write_json(out / "cohorts" / cohort.id / "cohort.json", cohort.describe())
-        _write_json(out / "oracle" / cohort.id / "cohort_oracle.json", cohort_oracle(cohort))
-    pending = []
-    for cohort in cohorts:
-        for k, (lo, hi) in enumerate(_shards(cfg, sizes[cohort.id])):
-            files = _shard_files(out / "cohorts" / cohort.id, out / "oracle" / cohort.id, k)
-            if _shard_done(files, out):
-                continue
-            pending.append((cohort, k, lo, hi, files))
-    n_shards = sum(len(_shards(cfg, n)) for n in sizes.values())
-    log(f"{len(cohorts)} cohorts, {sum(sizes.values())} patients in {n_shards} shards; {len(pending)} shards to render")
     sharded = hasattr(writer, "shard")  # a CachedWriter: one cache file per shard
     # Refill on patient completions. A few long charts in each shard can
     # otherwise leave most workers idle until an entire shard finishes.
     # Keep only a small backlog of runnable patients and independently bound
     # the open shards (each retains its cache and completed charts until flush).
-    workers = max(1, cfg.workers)
     refill = workers + math.ceil(workers / 4)
     max_open_shards = 2 + math.ceil(8 * workers / cfg.shard_size)
     queue, active = {}, {}
@@ -538,6 +511,118 @@ def generate(cfg: GenerateConfig, writer, log=print) -> dict:
         for _, _, view, _ in queue.values():
             if view is not writer:
                 view.close()
+
+
+def _claim_shards(shards, cursor):
+    # Only the index is shared. A process owns the whole shard and its cache
+    # from the first patient through the atomic completion marker.
+    while True:
+        with cursor.get_lock():
+            index = cursor.value
+            if index >= len(shards):
+                return
+            cursor.value += 1
+        yield shards[index]
+
+
+def _render_process(cfg, backend, cache_dir, shards, cursor, workers, pipe):
+    with pipe:
+        writer = CachedWriter(backend, cache_dir)
+        _render_shards(cfg, writer, _claim_shards(shards, cursor), workers, pipe.send)
+        pipe.send((writer.hits, writer.misses))
+
+
+def _parallel_render(cfg, writer, pending, processes, log):
+    # Spawn fresh interpreters so Python chart composition and QC can run
+    # simultaneously. The coordinator alone handles verification and the manifest.
+    if not isinstance(writer, CachedWriter):
+        raise TypeError("multiple rendering processes require a CachedWriter")
+    ctx = multiprocessing.get_context("spawn")
+    cursor = ctx.Value("q", 0)
+    base, extra = divmod(cfg.workers, processes)
+    children = {}
+    try:
+        for rank in range(processes):
+            receive, send = ctx.Pipe(duplex=False)
+            proc = ctx.Process(target=_render_process, args=(
+                cfg, writer.writer, writer.cache_dir, pending, cursor, base + (rank < extra), send))
+            try:
+                proc.start()
+            except BaseException:
+                receive.close()
+                raise
+            finally:
+                send.close()
+            children[receive] = proc
+        while children:
+            for pipe in wait_for_pipes(children):
+                proc = children[pipe]
+                try:
+                    message = pipe.recv()
+                except EOFError as exc:
+                    proc.join()
+                    raise RuntimeError(f"chart renderer {proc.pid} exited early ({proc.exitcode})") from exc
+                if isinstance(message, str):
+                    log(message)
+                    continue
+                proc.join()
+                if proc.exitcode:
+                    raise RuntimeError(f"chart renderer {proc.pid} failed ({proc.exitcode})")
+                hits, misses = message
+                writer.hits += hits
+                writer.misses += misses
+                pipe.close()
+                del children[pipe]
+    finally:
+        for proc in children.values():
+            if proc.is_alive():
+                proc.terminate()
+        for pipe, proc in children.items():
+            proc.join()
+            pipe.close()
+
+
+def generate(cfg: GenerateConfig, writer, log=print, *, processes: int = 1) -> dict:
+    """Generate (or resume) a corpus; returns the manifest."""
+    if not 1 <= processes <= max(1, cfg.workers):
+        raise ValueError("processes must be positive and cannot exceed workers")
+    out = Path(cfg.output)
+    cohorts = build_cohorts(question_ids=cfg.question_ids, limit=cfg.limit, feature_count=cfg.feature_count,
+                            bank_path=cfg.bank_path)
+    if cfg.shard_size < 1 or cfg.patients_per_cohort < 1:
+        raise ValueError("--shard-size and --patients-per-cohort must be positive")
+    sizes = cfg.cohort_sizes_for([c.id for c in cohorts])
+    identity = run_identity(cfg, cohorts, writer)
+    run_path = out / "run.json"
+    if run_path.exists():
+        existing = json.loads(run_path.read_text())
+        if existing != identity:
+            diff = sorted(k for k in set(existing) | set(identity) if existing.get(k) != identity.get(k))
+            raise SystemExit(f"{out} holds a run with a different identity ({', '.join(diff)}); "
+                             "resume needs the same settings, code, and writer, or use a new --output")
+    else:
+        _write_json(run_path, identity)
+    for cohort in cohorts:
+        _write_json(out / "cohorts" / cohort.id / "cohort.json", cohort.describe())
+        _write_json(out / "oracle" / cohort.id / "cohort_oracle.json", cohort_oracle(cohort))
+    shards = []
+    for cohort in cohorts:
+        for k, (lo, hi) in enumerate(_shards(cfg, sizes[cohort.id])):
+            files = _shard_files(out / "cohorts" / cohort.id, out / "oracle" / cohort.id, k)
+            shards.append((cohort, k, lo, hi, files))
+    n_shards = len(shards)
+    if processes > 1:
+        with ThreadPoolExecutor(max_workers=min(8, processes * 2)) as pool:
+            verified = pool.map(lambda shard: _shard_done(shard[-1], out), shards)
+            pending = [shard for shard, done in zip(shards, verified, strict=True) if not done]
+    else:
+        pending = [shard for shard in shards if not _shard_done(shard[-1], out)]
+    log(f"{len(cohorts)} cohorts, {sum(sizes.values())} patients in {n_shards} shards; {len(pending)} shards to render")
+    processes = min(processes, len(pending))
+    if processes > 1:
+        _parallel_render(cfg, writer, pending, processes, log)
+    elif pending:
+        _render_shards(cfg, writer, pending, max(1, cfg.workers), log)
     manifest = build_manifest(out, cfg, cohorts, identity)
     if not manifest["drop_rule"]["met"]:
         # Fail closed: no manifest.json (readers need it), the report beside the shards for diagnosis.

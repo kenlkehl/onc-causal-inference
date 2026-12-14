@@ -14,8 +14,9 @@ and repairs for that patient use the assigned model. With seed 20261211,
 109,673 patients go to Nemotron and 110,327 to Gemma.
 
 The [generator](../../synthetic_data/rich_records/corpus.py) feeds both models
-from one queue with 512 workers. Each vLLM replica accepts up to 128 concurrent
-sequences. The [monitoring command](stream_c_documentation.md#concurrency-and-monitoring)
+from four client processes with 240 workers each. They claim shards from
+a shared list. Each vLLM replica accepts up to 128 concurrent sequences.
+The [monitoring command](stream_c_documentation.md#concurrency-and-monitoring)
 reports throughput and cache pressure separately for each model.
 A worker writes one chart in sequence. Both writers have patients in the
 final shard. A slower writer can occupy more workers throughout the run.

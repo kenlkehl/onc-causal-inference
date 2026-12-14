@@ -82,11 +82,18 @@ def test_tunnel_matches_the_eight_writer_endpoints():
     script = Path(__file__).resolve().parents[1] / "scripts/generate_stream_c.sh"
     # Print the invocation without running the generator or contacting any server.
     cmd = subprocess.check_output(["bash", str(script), "pilot"], text=True,
-                                  env={**os.environ, "PYTHON": "echo", "STREAM_C_B200": "1", "WORKERS": ""})
-    assert "--workers 512 " in cmd
+                                  env={**os.environ, "PYTHON": "echo", "STREAM_C_B200": "1",
+                                       "WORKERS": "", "STREAM_C_PROCESSES": ""})
+    assert "--workers 960 --processes 4 " in cmd
     override = subprocess.check_output(["bash", str(script), "production"], text=True,
-                                       env={**os.environ, "PYTHON": "echo", "STREAM_C_B200": "1", "WORKERS": "256"})
-    assert "--workers 256 " in override
+                                       env={**os.environ, "PYTHON": "echo", "STREAM_C_B200": "1",
+                                            "WORKERS": "256", "STREAM_C_PROCESSES": "2"})
+    assert "--workers 256 --processes 2 " in override
+    single = subprocess.check_output(["bash", str(script), "pilot"], text=True,
+                                     env={**os.environ, "PYTHON": "echo", "STREAM_C_B200": "0",
+                                          "WORKERS": "", "STREAM_C_PROCESSES": "",
+                                          "GEMMA_URL": "gemma", "NEMOTRON_URL": "nemotron"})
+    assert "--workers 48 --processes 1 " in single
     for gpu in range(8):
         assert f"127.0.0.1:{18800 + gpu}:127.0.0.1:{8000 + gpu}" in tunnel
         flag = "--base-url" if gpu < 4 else "--gemma-base-url"

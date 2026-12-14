@@ -9,7 +9,8 @@ if [[ "${STREAM_C_B200:-0}" == 1 ]]; then
     if (( gpu < 4 )); then flag=--base-url; else flag=--gemma-base-url; fi
     endpoints+=("$flag" "http://127.0.0.1:$((18800 + gpu))/v1")
   done
-  : "${WORKERS:=512}"
+  : "${WORKERS:=960}"
+  : "${STREAM_C_PROCESSES:=4}"
 else
   : "${NEMOTRON_URL:?Set NEMOTRON_URL for Nemotron 3.5 Super VL 120B NVFP4}"
   : "${GEMMA_URL:?Set GEMMA_URL for Gemma 4 31B FP4}"
@@ -26,5 +27,6 @@ exec "${PYTHON:-python}" -m synthetic_data.cli rich-records generate \
   --vary-documentation "${endpoints[@]}" \
   --model "${NEMOTRON_MODEL:-nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4}" \
   --gemma-model "$GEMMA_MODEL" --gemma-share "${GEMMA_SHARE:-0.5}" \
-  --workers "${WORKERS:-48}" --max-tokens 3072 --narrative-length-scale 1.5 \
+  --workers "${WORKERS:-48}" --processes "${STREAM_C_PROCESSES:-1}" \
+  --max-tokens 3072 --narrative-length-scale 1.5 \
   --narrative-length-scale-type diagnostic_report=2.5 --narrative-length-scale-type social_work=2.25

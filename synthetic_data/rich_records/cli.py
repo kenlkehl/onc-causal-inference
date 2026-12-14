@@ -52,6 +52,7 @@ def build_parser() -> argparse.ArgumentParser:
                      help="Vary source history, clinical prose style and imported lab share across patients")
     gen.add_argument("--shard-size", type=int, default=50, help="Patients per shard")
     gen.add_argument("--workers", type=int, default=8, help="Patients rendered concurrently")
+    gen.add_argument("--processes", type=int, default=1, help="Split the total patient workers across this many processes")
     gen.add_argument("--narrative-length-scale", type=float, default=1.0,
                      help="Multiply each narrative section's requested words (a writer calibration from a pilot; "
                           "the contract's targets and measurements are unchanged)")
@@ -211,7 +212,7 @@ def _run(args) -> int:
             cohort_size_range=tuple(args.cohort_size_range) if args.cohort_size_range else None,
             cohort_sizes=explicit, vary_documentation=args.vary_documentation,
         )
-        manifest = generate(cfg, writer, log=lambda msg: print(msg, file=sys.stderr))
+        manifest = generate(cfg, writer, log=lambda msg: print(msg, file=sys.stderr), processes=args.processes)
         c = manifest["counts"]
         print(f"kept {c['patients_kept']}/{c['patients_planned']} patients; manifest at "
               f"{Path(args.output) / 'manifest.json'}")
