@@ -113,13 +113,12 @@ drop rate across cohorts is low.
   both writers before scaling. Only synthetic chart content enters generation.
   Writer IDs and latent patient state never become PFN inputs.
 
-## Optional eight-GPU B200 pilot
+## Eight-GPU B200 generation
 
 The [A4 Spot launcher](../../scripts/stream_c_b200_spot.py) defaults to a
 read-only inventory and command preview. On December 13 the `profile-notes`
 project listed nine US zones for `a4-highgpu-8g` and a regional preemptible
-B200 quota of 128. Actual free capacity can be lower. The script has been
-tested with simulated allocation outcomes and a live inventory query only.
+B200 quota of 128. Actual free capacity can be lower.
 
 ```bash
 python scripts/stream_c_b200_spot.py
@@ -150,16 +149,69 @@ before starting any generation.
 for port in {18800..18807}; do curl -fsS "http://127.0.0.1:$port/v1/models" || break; done
 ```
 
-For a separately authorized pilot, the first four ports serve Nemotron
-and the last four serve Gemma. Setting `STREAM_C_B200=1` points the generator
-to these ports with 192 workers by default. Keep the output on durable
-storage outside the VM. If the VM is reclaimed, reacquire it and rerun
-the same command with the same output directory after restoring the tunnel.
+The first four ports serve Nemotron and the last four serve Gemma. Set
+`STREAM_C_B200=1` for both pilot and production. Keep the output on durable
+storage outside the VM. On a replacement VM, restore the tunnel and rerun
+the same command from the pinned checkout with the same output directory.
 
 ```bash
 STREAM_C_B200=1 PILOT_N=100 OUTPUT=artifacts/rich_records/a4_pilot scripts/generate_stream_c.sh pilot
 python scripts/report_stream_c_pilot.py artifacts/rich_records/a4_pilot
+# After pilot review, with sufficient VM lifetime for production
+STREAM_C_B200=1 scripts/generate_stream_c.sh production
 ```
+
+### Concurrency and monitoring
+
+| Setting | Eight B200s | Two single-GPU G4 writers |
+| --- | ---: | ---: |
+| Patient workers across both writers | 512 | 48 |
+| Maximum concurrent sequences per vLLM replica | 128 | 32 |
+| Maximum context per request | 16,384 | 16,384 |
+| GPU memory utilization target | 0.93 | 0.93 |
+
+The [client launcher](../../scripts/generate_stream_c.sh) accepts a `WORKERS`
+override. The [VM startup script](../../scripts/stream_c_spot_startup.sh) sets
+`--max-num-seqs` when it starts each server. Changing this limit requires
+restarting the services. Each worker renders one patient's notes in order.
+The scheduler adds work as individual patients finish, retaining completed
+charts until it can write each shard in patient order. With 512 workers and
+50 patients per shard, it refills below 640 outstanding patients and caps
+open shards at 84 to bound memory use.
+
+Once all replicas are warm and uncached requests are flowing, run this
+read-only check on the client host with the same SSH tunnels open.
+
+```bash
+python scripts/report_stream_c_b200.py --seconds 300
+```
+
+The report sums request and completion token rates over each model's four
+replicas. Running and waiting counts are per GPU. KV cache usage measures
+the fraction of reserved cache in use. Check peaks and preemptions alongside
+throughput. Compare several full shards on similar cohorts, including QC
+retention and retries. A small pilot can finish before all 512 workers have
+work. Reduce `WORKERS` if queues grow without gains or cache pressure causes
+preemptions. The default client and server limits apply to synthetic chart
+generation only.
+
+### B200 throughput reference
+
+On December 14, 2026, the same eight-GPU node ran both configurations on
+`esophagus_q01`, with four replicas of each model and the same sampling settings.
+The five-minute measurement began after startup and the initial cache replay.
+
+| Workers / sequences per GPU | Window | Requests/s | Completion tokens/s |
+| --- | --- | ---: | ---: |
+| 192 / 32 | Preceding hour | 44.1 | 11,191 |
+| 512 / 128 with patient-level refill | Five minutes | 73.9 | 18,414 |
+
+At 512 workers, Nemotron averaged 38.9 active requests per GPU and 8.4% KV
+cache use, peaking at 15.4%. Gemma averaged 34.1 and 12.8%, peaking at 24.7%.
+Neither writer had a cache preemption. The measurement covers different
+patients and changes both scheduling and concurrency. It estimates the
+combined effect on this workload. Longer notes or a different cohort mix can
+change the rates.
 
 At the [Iowa Spot price](https://cloud.google.com/spot-vms/pricing?hl=en)
 of $43.5968 per VM-hour, matching the original $5,687 G4 projection requires

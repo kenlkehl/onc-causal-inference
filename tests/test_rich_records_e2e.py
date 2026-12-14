@@ -450,3 +450,30 @@ def test_slow_first_shard_does_not_hold_up_later_shards(tmp_path, monkeypatch):
     summary = report(tmp_path)["by_source"]["joint"]["fake/365/standard"]
     assert summary["mean_completion_tokens"] == pytest.approx(100 * m["counts"]["writer_requests"] / 3)
     assert summary["mean_repairs"] == 0
+
+
+def test_refill_when_each_open_shard_has_a_straggler(tmp_path, monkeypatch):
+    import threading
+
+    from synthetic_data.rich_records import corpus
+
+    # Four incomplete shards each occupy one worker. The other two must
+    # continue with the fifth shard even before a single shard is writable.
+    fifth = threading.Event()
+    original = corpus.render_patient
+
+    def delayed(cohort, index, *args):
+        if index == 24:
+            fifth.set()
+        elif index % 6 == 0:
+            assert fifth.wait(20), "idle workers never received more patients"
+        return original(cohort, index, *args)
+
+    monkeypatch.setattr(corpus, "render_patient", delayed)
+    cfg = _config(tmp_path, question_ids=["lung_q01"], patients_per_cohort=25, shard_size=6, workers=6)
+    writer = CachedWriter(FakeWriter(), tmp_path / "cache")
+    manifest = generate(cfg, writer, log=lambda _: None)
+    assert manifest["counts"]["patients_kept"] == 25
+    assert len(list((tmp_path / "cohorts/lung_q01/done").glob("part-*.json"))) == 5
+    cfg.workers = 2
+    assert generate(cfg, writer, log=lambda _: None) == manifest

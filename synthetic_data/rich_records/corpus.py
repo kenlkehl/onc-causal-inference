@@ -497,15 +497,19 @@ def generate(cfg: GenerateConfig, writer, log=print) -> dict:
     n_shards = sum(len(_shards(cfg, n)) for n in sizes.values())
     log(f"{len(cohorts)} cohorts, {sum(sizes.values())} patients in {n_shards} shards; {len(pending)} shards to render")
     sharded = hasattr(writer, "shard")  # a CachedWriter: one cache file per shard
-    # Keep a bounded number of shards in flight. A completed future owns the entire chart.
+    # Refill on patient completions. A few long charts in each shard can
+    # otherwise leave most workers idle until an entire shard finishes.
+    # Keep only a small backlog of runnable patients and independently bound
+    # the open shards (each retains its cache and completed charts until flush).
     workers = max(1, cfg.workers)
-    window = 2 + math.ceil(2 * workers / cfg.shard_size)
+    refill = workers + math.ceil(workers / 4)
+    max_open_shards = 2 + math.ceil(8 * workers / cfg.shard_size)
     queue, active = {}, {}
     pending = iter(pending)
     try:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             while True:
-                while len(queue) < window:
+                while len(active) < refill and len(queue) < max_open_shards:
                     shard = next(pending, None)
                     if shard is None:
                         break

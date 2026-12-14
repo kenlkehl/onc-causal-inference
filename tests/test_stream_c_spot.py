@@ -8,6 +8,7 @@ from subprocess import CompletedProcess
 
 import pytest
 
+from scripts import report_stream_c_b200 as metrics
 from scripts import stream_c_b200_spot as spot
 
 
@@ -81,8 +82,61 @@ def test_tunnel_matches_the_eight_writer_endpoints():
     script = Path(__file__).resolve().parents[1] / "scripts/generate_stream_c.sh"
     # Print the invocation without running the generator or contacting any server.
     cmd = subprocess.check_output(["bash", str(script), "pilot"], text=True,
-                                  env={**os.environ, "PYTHON": "echo", "STREAM_C_B200": "1"})
+                                  env={**os.environ, "PYTHON": "echo", "STREAM_C_B200": "1", "WORKERS": ""})
+    assert "--workers 512 " in cmd
+    override = subprocess.check_output(["bash", str(script), "production"], text=True,
+                                       env={**os.environ, "PYTHON": "echo", "STREAM_C_B200": "1", "WORKERS": "256"})
+    assert "--workers 256 " in override
     for gpu in range(8):
         assert f"127.0.0.1:{18800 + gpu}:127.0.0.1:{8000 + gpu}" in tunnel
         flag = "--base-url" if gpu < 4 else "--gemma-base-url"
         assert f"{flag} http://127.0.0.1:{18800 + gpu}/v1" in cmd
+
+
+@pytest.mark.parametrize(("hostname", "replicas", "limit"), [
+    ("stream-c-b200", 8, 128), ("stream-c-gemma", 1, 32), ("stream-c-nemotron", 1, 32),
+])
+def test_writer_concurrency_by_host(hostname, replicas, limit):
+    # Exercise the model selection and service arguments in isolation. Skip
+    # logging, installation and downloads, and substitute a dry-run launcher.
+    script = spot.STARTUP.read_text()
+    config = script[script.index("nemotron="):script.index("export DEBIAN_FRONTEND")]
+    launch = script[script.index('for gpu in "${!models[@]}"'):]
+    dry_run = """set -eu
+hostname() { echo "$TEST_HOST"; }
+systemd-run() { echo "$*"; }
+"""
+    lines = subprocess.check_output(["bash", "-c", dry_run + config + launch], text=True,
+                                    env={**os.environ, "TEST_HOST": hostname}).splitlines()
+    assert len(lines) == replicas
+    for i, line in enumerate(lines):
+        assert f"--port {8000 + i} " in line
+        assert f"--max-num-seqs {limit} " in line
+
+
+def test_replica_metrics_use_counter_deltas_and_per_gpu_gauges(monkeypatch):
+    import io
+
+    def handle(url, timeout):
+        i = int(url.split(":")[-1].split("/")[0]) - 18800
+        name = "nvidia/Nemotron" if i < 4 else "nvidia/Gemma"
+        series = {**dict.fromkeys(metrics.COUNTERS, 10), "num_requests_running": i,
+                  "num_requests_waiting": 0, "kv_cache_usage_perc": i / 100}
+        return io.BytesIO("".join(f'vllm:{k}{{engine="0",model_name="{name}"}} {v}\n'
+                                  for k, v in series.items()).encode())
+
+    monkeypatch.setattr(metrics.urllib.request, "urlopen", handle)
+    first = [metrics.read_gpu(i) for i in range(8)]
+    last = [dict(r, generation_tokens_total=510, e2e_request_latency_seconds_count=20) for r in first]
+    report = metrics.summarize([first, last], 10)
+    assert report["nemotron"]["requests_per_s"] == 4
+    assert report["gemma"]["completion_tokens_per_s"] == 200
+    assert report["nemotron"]["running_per_gpu"] == 1.5
+    assert report["gemma"]["mean_kv_percent"] == 5.5
+    assert report["gemma"]["peak_kv_percent"] == 7
+    last[6]["generation_tokens_total"] = 0
+    with pytest.raises(ValueError, match="counter reset"):
+        metrics.summarize([first, last], 10)
+    last[0]["model"] = "nvidia/Gemma"
+    with pytest.raises(ValueError, match="Unexpected nemotron"):
+        metrics.summarize([first, last], 10)

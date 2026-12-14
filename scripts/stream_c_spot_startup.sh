@@ -6,10 +6,13 @@ exec >>/var/log/stream-c.log 2>&1
 date
 nemotron=nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4
 gemma=nvidia/Gemma-4-31B-IT-NVFP4
+max_seqs=32
 case "$(hostname -s)" in
   stream-c-nemotron*) models=("$nemotron") ;;
   stream-c-gemma*) models=("$gemma") ;;
-  stream-c-b200) models=("$nemotron" "$nemotron" "$nemotron" "$nemotron" "$gemma" "$gemma" "$gemma" "$gemma") ;;
+  stream-c-b200)
+    models=("$nemotron" "$nemotron" "$nemotron" "$nemotron" "$gemma" "$gemma" "$gemma" "$gemma")
+    max_seqs=128 ;;
   *) echo "Unknown Stream C writer"; exit 2 ;;
 esac
 export DEBIAN_FRONTEND=noninteractive
@@ -55,6 +58,6 @@ for gpu in "${!models[@]}"; do
     CUDA_VISIBLE_DEVICES="$gpu" CUDA_HOME=/usr/local/cuda VLLM_PORT="$((29000 + 100 * gpu))" \
     VLLM_HOST_IP=127.0.0.1 HF_HUB_DISABLE_TELEMETRY=1 VLLM_NO_USAGE_STATS=1 \
     /home/streamwriter/vllm-env/bin/vllm serve "${models[gpu]}" --host 127.0.0.1 --port "$((8000 + gpu))" --max-model-len 16384 \
-    --gpu-memory-utilization 0.93 --max-num-seqs 32 --limit-mm-per-prompt '{"image":0,"video":0}' \
+    --gpu-memory-utilization 0.93 --max-num-seqs "$max_seqs" --limit-mm-per-prompt '{"image":0,"video":0}' \
     "${backend[@]}" --no-enable-log-requests
 done

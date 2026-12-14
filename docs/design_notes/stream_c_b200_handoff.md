@@ -2,8 +2,7 @@
 
 Keep four B200s on each writer while both have work. When one family
 finishes, move its cards to the other family if enough independent work
-remains to benefit. For the 220,000-chart run the likely gap is about a
-minute. Let the existing replicas finish a handful of long charts.
+remains to benefit. Let the existing replicas finish a handful of long charts.
 
 ## What runs today
 
@@ -15,7 +14,9 @@ and repairs for that patient use the assigned model. With seed 20261211,
 109,673 patients go to Nemotron and 110,327 to Gemma.
 
 The [generator](../../synthetic_data/rich_records/corpus.py) feeds both models
-from one queue with 192 workers and at most ten 50-patient shards in flight.
+from one queue with 512 workers. Each vLLM replica accepts up to 128 concurrent
+sequences. The [monitoring command](stream_c_documentation.md#concurrency-and-monitoring)
+reports throughput and cache pressure separately for each model.
 A worker writes one chart in sequence. Both writers have patients in the
 final shard. A slower writer can occupy more workers throughout the run.
 An idle GPU between note requests gives no evidence that its family is done.
@@ -39,17 +40,22 @@ On December 13 the first 3,950 completed charts averaged 46.8 requests for
 Nemotron and 45.3 for Gemma. Mean request latencies at the servers were
 2.81 and 2.97 seconds respectively. From service launch to engine readiness
 on this node took about 12½ minutes for Nemotron and 3¾ minutes for Gemma.
-These were cold starts. Measure cached restart times separately when available.
+Those measurements include cold starts. On December 14, with the same
+weights already cached on the VM and 128 sequences per GPU, all four Gemma
+servers were ready within 110 seconds and all four Nemotron servers within
+179 seconds. Restoring a generator also requires checking the saved shards
+on durable storage. Allow for both steps when estimating an interruption.
 
 For a check on the likely gap, we simulated the actual 1,500 patient plans
 in the final cohort, `thyroid_q05`, without calling either model. We used
-the worker and shard limits above, measured request times including the
+192 workers and a ten-shard window, measured request times including the
 average retry burden, and independent lognormal variation in chart time
 (log standard deviation 0.2). In 400 runs per scenario, weighting work by
 note count gave a median 45-second gap and one remaining chart. Weighting
 work 75% by requested narrative words and 25% by note count gave 76 seconds
 and two charts. These are sensitivity estimates. They assume normal service
-and omit outages, preemption and final file validation.
+and omit outages, preemption and final file validation. Recompute the gap
+with current concurrency and observed latency before moving any GPU.
 
 ## How to move capacity safely
 

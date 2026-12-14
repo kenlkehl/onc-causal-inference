@@ -331,7 +331,12 @@ contract the held-out benchmark also implements, with its own writer family
 (gpt-oss, Nemotron, Gemma or Qwen on an OpenAI-compatible server). The
 [Stream C production recipe](docs/design_notes/stream_c_documentation.md) uses
 80 cohorts from 500 to 25,000 patients, mixed writers and one to five years
-of simulated history. Training varies how much of a chart the PFN sees, and
+of simulated history. The [eight-B200 setup](docs/design_notes/stream_c_documentation.md#eight-gpu-b200-generation)
+uses 512 chart workers and up to 128 concurrent sequences per GPU. Run
+`python scripts/report_stream_c_b200.py` through the forwarded ports to check
+throughput, queue depth and KV cache use during generation.
+
+Training varies how much of a chart the PFN sees, and
 paired validation tests additional documentation shifts. `plan` profiles simulated records without a writer, `generate`
 renders a resumable corpus (`--fake-writer` for dry runs) and writes its
 manifest only when QC dropped at most 10% of each cohort's patients, and
