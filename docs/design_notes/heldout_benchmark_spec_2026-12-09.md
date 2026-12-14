@@ -192,7 +192,7 @@ The held-out simulator has its own clinical models, sampling code, prompts and w
 
 The simulator builds a dated outline for every note. It assigns the checked facts, laboratory tables, vital signs, medication lists and sections copied from earlier notes. The writer produces narrative sections using that outline and earlier information available by the note date. A copied section retains its original text. The writer receives neither future outcomes nor treatment assignment.
 
-Production requests use temperature 0.8, nucleus probability 0.95, a limit of 4,096 output tokens and no reasoning text. After the style adjustment, the requested narrative word counts use these multipliers to account for the writer's typical output lengths.
+Production requests use temperature 1.0 and top-p 1.0, with a limit of 4,096 output tokens and no reasoning text. The [Inkling 2 Mini checkpoint](https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/main/generation_config.json) sets the temperature and leaves top-p unrestricted. The renderer sends both values explicitly for the first attempt and all repairs. After the style adjustment, the requested narrative word counts use these multipliers to account for the writer's typical output lengths.
 
 | Note type | Multiplier |
 |---|---:|
@@ -207,6 +207,8 @@ Production requests use temperature 0.8, nucleus probability 0.95, a limit of 4,
 | Telephone, portal | 0.75 |
 
 Automated checks look for missing facts, contradictions, unsupported values, disclosures before diagnosis, future treatment information and invalid section structure. A failing note can receive three repair requests per attempt and up to six fresh attempts after the first. These checks can miss errors in free prose.
+
+If reasoning markers appear in an answer, or the server returns only reasoning, the renderer discards the entire reply. It retries the same note from the original prompt with a new seed, using the same six-restart budget. This applies to both initial and repair requests. An exhausted budget counts as a failed note. The startup probe and model identity checks must pass before any response can be used.
 
 A patient qualifies only when every planned note passes. The generator draws patients in blocks of 1,100, renders additional patients if needed and randomly samples the target number from those who pass. The maximum allowed loss is **10% of rendered patients in each corpus**. A corpus above that limit prevents the arm from being finalized. The validation review should also compare loss by history window, note feed, style and planned note count. Longer charts offer more opportunities for a note to fail, so a low overall loss alone does not rule out selection bias.
 

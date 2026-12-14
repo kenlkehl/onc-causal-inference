@@ -88,7 +88,8 @@ def writer_family(*names: str) -> str:
 
 @dataclass
 class WriterSettings:
-    temperature: float = 0.7
+    # Resolve after connecting, since endpoints can advertise a model under an alias.
+    temperature: float | None = None
     top_p: float = 0.95
     max_tokens: int = 3072
     request_extra: dict = field(default_factory=dict)
@@ -182,9 +183,11 @@ class HTTPWriter:
 
     def request_body(self, messages: list, seed: int) -> dict:
         s = self.settings
-        body: dict[str, Any] = {"model": self.model, "messages": messages, "temperature": s.temperature,
-                                "top_p": s.top_p, "max_tokens": s.max_tokens, "seed": seed}
         name = f"{self.model} {self.served[0]['root'] if self.served else ''}"
+        gemma4 = self.family == "gemma" and re.search(r"gemma[-_ .]?4(?!\d)", name, re.I)
+        temperature = s.temperature if s.temperature is not None else (1.0 if gemma4 else 0.7)
+        body: dict[str, Any] = {"model": self.model, "messages": messages, "temperature": temperature,
+                                "top_p": s.top_p, "max_tokens": s.max_tokens, "seed": seed}
         from ..llm_client import is_nemotron_3_5, nemotron_3_5_extra_body
 
         if is_nemotron_3_5(name):
@@ -192,6 +195,10 @@ class HTTPWriter:
             body.update(nemotron_3_5_extra_body(enable_thinking=s.enable_thinking))
         elif self.family in ("nemotron", "qwen", "gemma"):
             body["chat_template_kwargs"] = {"enable_thinking": s.enable_thinking}
+            if gemma4:
+                # Google Gemma 4 IT, including NVIDIA's NVFP4 release. Pin the
+                # cutoff in the request, manifest and response cache key.
+                body["top_k"] = 64
         elif self.family == "gpt-oss":
             body["reasoning_effort"] = "medium" if s.enable_thinking else "low"
         if {"model", "messages", "seed"} & s.request_extra.keys():

@@ -264,6 +264,66 @@ def test_render_restarts_a_note_whose_repairs_are_exhausted():
     assert not never.kept and never.restarts == 2
 
 
+@pytest.mark.parametrize("during_repair", [False, True])
+def test_skip_reasoning_restarts_only_the_affected_note(tmp_path, during_repair):
+    world = sample_notes_only(CONTEXTS["mesothelioma"], 4, np.random.default_rng(3))
+    plan = build_plan(world, 0, "p0", np.random.default_rng(0))
+    client = OpenAIChatClient("", "thinkingmachines/Inkling-2-Mini", skip_reasoning=True, cache_dir=tmp_path)
+    settings = RenderSettings(max_repairs=1, max_restarts=1)
+    target = plan.notes[1]
+    seeds = [request_seed(9, target.index, i) for i in range(3)]
+    sent = {}
+
+    def request(method, path, body):
+        payload = json.loads(body)
+        seed = payload["seed"]
+        sent[seed] = payload
+        text = echo_note(payload["messages"], seed)
+        if seed == seeds[int(during_repair)]:
+            text = "<ThInK>discard-me</ThInK>" + text
+        elif during_repair and seed == seeds[0]:
+            text = "malformed"
+        return {"model": client.model, "choices": [{"message": {"content": text}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5}}
+
+    client._request = request
+    result = render_patient(plan, client, "mesothelioma", 9, settings)
+    assert result.kept and (result.reasoning_rejected, result.restarts) == (1, 1)
+    assert result.repairs == int(during_repair)
+    assert result.requests == len(plan.notes) + 1 + int(during_repair)
+    assert result.completion_tokens == result.requests * 5 and result.prompt_tokens == result.requests * 10
+    assert sent[seeds[2]] == {**sent[seeds[0]], "seed": seeds[2]}
+    assert "discard-me" not in str(sent) + str(result.texts)
+    assert client._cache.get(request_key(sent[seeds[int(during_repair)]])) is None
+    assert all("discard-me" not in f.read_text() for f in tmp_path.rglob("*.json"))
+
+
+def test_skip_reasoning_exhaustion_is_local_but_wrong_model_still_stops(tmp_path):
+    from heldout_bench.render import render_corpus
+    from heldout_bench.writer_guard import WriterRefused
+
+    world = sample_notes_only(CONTEXTS["mesothelioma"], 4, np.random.default_rng(3))
+    plan = build_plan(world, 0, "p0", np.random.default_rng(0))
+    client = OpenAIChatClient("", "thinkingmachines/Inkling-2-Mini", skip_reasoning=True, cache_dir=tmp_path)
+    settings = RenderSettings(workers=2, max_repairs=3, max_restarts=2)
+    blocked = {request_seed(9, 0, attempt) for attempt in (0, 4, 8)}
+
+    def request(method, path, body):
+        payload = json.loads(body)
+        seed = payload["seed"]
+        text = "<|content_thinking|>discard-me" if seed in blocked else echo_note(payload["messages"], seed)
+        return {"model": client.model, "choices": [{"message": {"content": text}, "finish_reason": "stop"}]}
+
+    client._request = request
+    failed, passed = render_corpus([plan, plan], client, "mesothelioma", [9, 10], settings)
+    assert passed.kept and not failed.kept and failed.failed_note == 0
+    assert failed.requests == failed.reasoning_rejected == 3 and failed.restarts == 2 and not failed.repairs
+    assert failed.failure["structure"] == ["reasoning in writer response"]
+    client._request = lambda *args: {"model": "gemma-4"}
+    with pytest.raises(WriterRefused, match="answered with model"):
+        render_patient(plan, client, "mesothelioma", 11, settings)
+
+
 def test_length_scale_changes_only_the_requested_words_of_its_note_types():
     world = sample_notes_only(CONTEXTS["mesothelioma"], 4, np.random.default_rng(3))
     plan = build_plan(world, 0, "p0", np.random.default_rng(0))
@@ -352,6 +412,9 @@ def test_cli_writer_flags(tmp_path):
     base = ["generate", "--arm", "pilot", "--input-root", str(tmp_path), "--base-url", "http://localhost:1/v1",
             "--model", "m"]
     paths = arm_paths("pilot", tmp_path)
+    inkling = parser.parse_args([*base[:-1], "thinkingmachines/Inkling-2-Mini"])
+    assert (inkling.temperature, inkling.top_p) == (1.0, 1.0)
+    assert (RenderSettings().temperature, RenderSettings().top_p) == (1.0, 1.0)
     with pytest.raises(ExportError, match="JSON"):
         cli._client(parser.parse_args([*base, "--request-extra", "{bad"]), paths)
     with pytest.raises(ExportError, match="object"):

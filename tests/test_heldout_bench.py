@@ -779,7 +779,7 @@ def test_skip_reasoning_checks_server_and_only_caches_visible_answers(tmp_path):
         with pytest.raises(ValueError):
             client.complete(invalid, **kw)
     msg = [{"role": "user", "content": "Write."}]
-    # Reasoning inside the visible answer refuses the writer; an empty answer is an error; neither is cached.
+    # Tagged content rejects the reply before caching. Empty answers also stay out of the cache.
     for error in (WriterRefused, RuntimeError):
         with pytest.raises(error):
             client.complete(msg, **kw)
@@ -798,6 +798,33 @@ def test_skip_reasoning_checks_server_and_only_caches_visible_answers(tmp_path):
     replies.append(separate)
     with pytest.raises(WriterRefused):
         check_writer(client)
+
+
+def test_skip_reasoning_rejects_reasoning_only_and_replaces_tagged_cache(tmp_path):
+    from heldout_bench.transport import ReasoningRejected
+
+    model = "inkling-2-mini"
+    hidden = _openai_reply(model, None)
+    hidden["choices"][0]["message"]["reasoning"] = "must never be stored"
+    replies = [hidden, _openai_reply(model), _openai_reply(model, "Replacement.")]
+    client = _openai_client(tmp_path, [{"id": model}], replies)
+    client.skip_reasoning = True
+    messages = [{"role": "user", "content": "Write."}]
+    settings = dict(temperature=1.0, top_p=1.0, seed=40, max_tokens=120)
+    with pytest.raises(ReasoningRejected) as error:
+        client.complete(messages, **settings)
+    assert not error.value.usage.text and error.value.usage.completion_tokens == 2
+    assert not list(tmp_path.rglob("*.json"))
+
+    client.complete(messages, **settings)
+    path, = tmp_path.rglob("*.json")
+    cached = json.loads(path.read_text())
+    cached["text"] = "<think>trace</think>Do not reuse."
+    path.write_text(json.dumps(cached))
+    fresh = client.complete(messages, **settings)
+    assert fresh.text == "Replacement." and not fresh.cached
+    assert client.complete(messages, **settings).cached
+    assert "trace" not in path.read_text()
 
 
 def test_writer_probe_and_prompt_opened_channels():

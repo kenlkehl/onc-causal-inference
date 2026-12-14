@@ -19,6 +19,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import hashlib
+import logging
 import math
 from typing import Callable
 
@@ -34,7 +35,7 @@ from heldout_bench.qc import (
     parse_sections,
 )
 from heldout_bench.scaffold import LAB_LABELS, NOTE_TYPES, NoteSpec, NotePlan
-from heldout_bench.transport import ChatClient
+from heldout_bench.transport import ChatClient, ReasoningRejected
 from heldout_bench.world import DEFICITS
 
 WEIGHT_LOSS = next(item for item in DEFICITS if item.name == "weight_loss")
@@ -42,8 +43,10 @@ WEIGHT_LOSS = next(item for item in DEFICITS if item.name == "weight_loss")
 
 @dataclass(frozen=True)
 class RenderSettings:
-    temperature: float = 0.8
-    top_p: float = 0.95
+    # Inkling 2 Mini generation_config.json sets temperature 1.0 and
+    # leaves nucleus sampling unrestricted. Send both values explicitly.
+    temperature: float = 1.0
+    top_p: float = 1.0
     max_tokens: int = 3072
     max_repairs: int = 3
     max_restarts: int = 2
@@ -54,6 +57,8 @@ class RenderSettings:
     narrative_length_scale_type: tuple[tuple[str, float], ...] = ()
 
     def __post_init__(self) -> None:
+        if self.max_repairs < 0 or self.max_restarts < 0:
+            raise ValueError("max_repairs and max_restarts must be nonnegative")
         if not math.isfinite(self.narrative_length_scale) or self.narrative_length_scale <= 0:
             raise ValueError("narrative_length_scale must be finite and positive")
         seen = set()
@@ -82,6 +87,8 @@ class RenderedPatient:
     truncated: int = 0
     #: Replies whose separate reasoning block was dropped (skip-reasoning; the visible answer went to QC).
     reasoning_dropped: int = 0
+    #: Whole responses rejected before QC because the answer contained reasoning.
+    reasoning_rejected: int = 0
     checked_facts: int = 0
     first_attempt_failed: int = 0
     failed_note: int | None = None
@@ -188,23 +195,36 @@ def render_patient(plan: NotePlan, client: ChatClient, context_key: str, render_
             return sections, check_note(note, sections, patterns, opposite, structure=structure, cancer=cancer,
                                         undocumented=plan.undocumented)
 
-        first = True
+        checked = sum(f.check is not None and f.placement == "narrative" for f in note.facts)
+        result.checked_facts += checked
         for restart in range(settings.max_restarts + 1):
             if restart:
                 result.restarts += 1
             base = restart * per_restart
-            completion = client.complete(note_messages(plan, note, narratives, scale),
-                                         seed=request_seed(render_seed, note.index, base), **sampling)
-            body = completion.text
-            _account(result, completion)
-            sections, qc = run(body)
-            if first:
-                result.checked_facts += sum(f.check is not None and f.placement == "narrative" for f in note.facts)
-                result.first_attempt_failed += len(qc.failed)
-                first = False
-            attempt = 0
-            while not qc.passed and attempt < settings.max_repairs:
-                attempt += 1
+            messages = note_messages(plan, note, narratives, scale)
+            for attempt in range(per_restart):
+                seed = request_seed(render_seed, note.index, base + attempt)
+                try:
+                    completion = client.complete(messages, seed=seed, **sampling)
+                except ReasoningRejected as exc:
+                    # Never quote a rejected response in a repair prompt. The next
+                    # restart uses the original messages and a fresh deterministic seed.
+                    _account(result, exc.usage)
+                    result.reasoning_rejected += 1
+                    if not restart and not attempt:
+                        result.first_attempt_failed += checked
+                    qc = NoteQC(note.index, structure=["reasoning in writer response"])
+                    logging.getLogger(__name__).warning(
+                        "Discarded reasoning in %s response (restart %d/%d, repair %d)",
+                        note.note_type, restart, settings.max_restarts, attempt)
+                    break
+                body = completion.text
+                _account(result, completion)
+                sections, qc = run(body)
+                if not restart and not attempt:
+                    result.first_attempt_failed += len(qc.failed)
+                if qc.passed or attempt == settings.max_repairs:
+                    break
                 result.repairs += 1
                 for reason in NoteQC.REASONS:
                     for item in getattr(qc, reason):
@@ -212,11 +232,6 @@ def render_patient(plan: NotePlan, client: ChatClient, context_key: str, render_
                                f"{reason}:{item.lower() if reason in ('forbidden', 'pre_diagnosis') else item}")
                         result.repair_reasons[key] = result.repair_reasons.get(key, 0) + 1
                 messages = repair_messages(plan, note, narratives, body, problems_for(plan, note.index, qc), scale)
-                completion = client.complete(messages, seed=request_seed(render_seed, note.index, base + attempt),
-                                             **sampling)
-                body = completion.text
-                _account(result, completion)
-                sections, qc = run(body)
             if qc.passed:
                 break
         note_qcs.append(qc)

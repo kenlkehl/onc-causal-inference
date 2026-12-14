@@ -240,6 +240,7 @@ def cmd_report(args) -> int:
             "requests": summary["requests"], "repairs": summary["repairs"],
             "restarts": summary.get("restarts", 0), "truncated": summary["truncated"],
             "reasoning_dropped": summary.get("reasoning_dropped", 0),
+            "reasoning_rejected": summary.get("reasoning_rejected", 0),
             "first_pass_fact_rate": round(1 - summary["first_attempt_failed"] / max(1, summary["checked_facts"]), 4),
             "drop_rate": round(summary["patients_dropped"] / max(1, summary["patients_rendered"]), 4),
             "completion_tokens_per_note": round(summary["completion_tokens"] / max(1, summary["notes"]), 1),

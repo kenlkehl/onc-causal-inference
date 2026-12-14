@@ -358,6 +358,7 @@ def render_kept_patients(
     tables, rows = [], []
     rendered_total = kept_total = 0
     stats = {"requests": 0, "repairs": 0, "restarts": 0, "cached": 0, "truncated": 0, "reasoning_dropped": 0,
+             "reasoning_rejected": 0,
              "prompt_tokens": 0, "completion_tokens": 0, "checked_facts": 0, "first_attempt_failed": 0, "notes": 0,
              "planned_notes": 0}
     failures: dict[str, int] = {}
@@ -502,7 +503,18 @@ def generate_corpus(
     cfg = registry.ARMS[arm]
     done_path = paths.corpus_input(generator, corpus) / "corpus.json"
     if done_path.is_file():
-        return _read_completed(done_path)
+        summary = _read_completed(done_path)
+        # A completed corpus bypasses the request cache. Check the same
+        # writer and sampling contract before reusing all of its patients.
+        if summary.get("writer") != writer:
+            raise ExportError(f"{done_path} uses a different writer or request options. Use a separate input root.")
+        saved = summary.get("render_settings", {})
+        requested = json.loads(json.dumps(asdict(settings)))  # tuples are lists on disk
+        changed = sorted(k for k, v in requested.items() if k != "workers" and saved.get(k) != v)
+        if changed:
+            raise ExportError(f"{done_path} uses different render settings ({', '.join(changed)}). "
+                              "Use a separate input root.")
+        return summary
     needed = cfg.needed(corpus)
     inputs = render_kept_patients(arm, generator, corpus_index, context_key, corpus, entropy=entropy,
                                   client=client, settings=settings, needed=needed,
@@ -706,6 +718,7 @@ def derive_partial_modality_corpora(
             "cached": 0,
             "truncated": 0,
             "reasoning_dropped": 0,
+            "reasoning_rejected": 0,
             "prompt_tokens": 0,
             "completion_tokens": 0,
             "checked_facts": 0,

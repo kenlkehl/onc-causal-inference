@@ -76,7 +76,12 @@ block after its visible answer has begun (once in about 2,500 requests on the
 GCP server below; never in about 21,000 on the old server); vLLM's `inkling`
 reasoning parser returns that block apart from the answer, and the client keeps
 the visible answer for QC, drops the block, and counts it (`reasoning_dropped`
-in the corpus summary and `report`). Without the clinical facts that
+in the corpus summary and `report`). If the visible answer contains reasoning
+markers or the server returns only reasoning, the renderer discards the
+response before caching, counts it under `reasoning_rejected` and restarts
+that note with a fresh seed. This uses the existing `--max-restarts` budget.
+The startup probe and model identity checks still stop the run on failure.
+Without the clinical facts that
 `heldout_bench` prompts supply, the model sometimes declines to write a note
 when its reasoning is skipped.
 
@@ -117,7 +122,8 @@ patch after reinstalling vLLM.
 and render with
 
 ```bash
---skip-reasoning --max-restarts 6 --request-extra '{"reasoning_effort":"none"}' --max-tokens 4096 --workers 256 \
+--temperature 1.0 --top-p 1.0 --skip-reasoning --max-restarts 6 \
+  --request-extra '{"reasoning_effort":"none"}' --max-tokens 4096 --workers 256 \
   --narrative-length-scale-type admission=1.45 --narrative-length-scale-type consult=3.0 \
   --narrative-length-scale-type discharge=1.25 --narrative-length-scale-type ed=1.3 \
   --narrative-length-scale-type inpatient_progress=1.2 --narrative-length-scale-type imaging=1.2 \
@@ -144,7 +150,7 @@ with it off, and the last on the GCP server:
 | `--skip-reasoning`, 64 workers, 2 restarts (`artifacts/heldout_pilots_2026-12-12/inkling_skip_reasoning`) | 156 / 140 (10.3%; one corpus 12.3%, over the 10% limit) | 46 | ~15,200 | 0.98–0.99 | 62 | 427–442 |
 | `--skip-reasoning --max-restarts 4` (`…/inkling_skip_reasoning_restarts4`, replayed through the 2-restart run's request cache) | 144 / 140 (2.8%) | 49 | ~16,100 | 0.98–0.99 | 59 | not comparable (cache hits) |
 | `--skip-reasoning --max-restarts 4`, 64 workers, the length scales below (`artifacts/heldout_pilots_2026-12-13/inkling_skip_reasoning_lengths`) | 143 / 137 (4.2%; 1.4% and 6.9%) | 50 | ~17,550 (~18,300 per kept patient) | 0.98 | 78 | 194–236 |
-| Production settings (consult 3.0, 6 restarts), 64 workers, GCP server (`artifacts/heldout_pilots_2026-12-13/inkling_production_check_gcp_rtxpro6000`) | 131 / 130 (0.8%; 1.4% and 0%) | 50 | ~17,600 (~17,750 per kept patient) | 0.98 | 72 | 342–346 |
+| Pilot (consult 3.0, 6 restarts), 64 workers, GCP server (`artifacts/heldout_pilots_2026-12-13/inkling_production_check_gcp_rtxpro6000`) | 131 / 130 (0.8%; 1.4% and 0%) | 50 | ~17,600 (~17,750 per kept patient) | 0.98 | 72 | 342–346 |
 
 - **Error profile without reasoning.** The writer omits required facts less
   often ("failed" repairs 865 → 194 per corpus pair), but contradicts the
@@ -201,7 +207,12 @@ with it off, and the last on the GCP server:
   `--base-url`, so several VMs divide that as separate `generate` processes
   over disjoint `--corpus` lists.
 
-## Nemotron 3.5 Super (training writer)
+## Gemma 4 and Nemotron 3.5 Super (training writers)
+
+The [mixed production recipe](design_notes/stream_c_documentation.md)
+resolves sampling after checking the served model ID and root. Gemma 4 uses
+temperature 1.0, top-p 0.95 and top-k 64. Nemotron 3.5 uses temperature 1.0,
+top-p 0.95 and unrestricted top-k. Both run with thinking disabled.
 
 **Request settings.** `rich-records` sends NVIDIA's recommended Nemotron 3.5
 sampling profile (`nemotron_3_5_extra_body` in `synthetic_data/llm_client.py`)

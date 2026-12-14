@@ -79,3 +79,28 @@ def test_refuse_to_resume_a_different_source_process(tmp_path):
     old.write_text(json.dumps({"documentation_version": "old"}))
     with pytest.raises(ExportError, match="different documentation"):
         _read_completed(old)
+
+
+def test_completed_corpus_checks_sampling_but_allows_worker_changes(tmp_path):
+    from dataclasses import asdict, replace
+    from heldout_bench.export import DOCUMENTATION_VERSION, arm_paths, generate_corpus
+    from heldout_bench.render import RenderSettings
+
+    paths = arm_paths("pilot", tmp_path)
+    done = paths.corpus_input("longitudinal", "hnscc_01") / "corpus.json"
+    done.parent.mkdir(parents=True)
+    settings = RenderSettings(narrative_length_scale_type=(("consult", 3.0),))
+    writer = {"model": "thinkingmachines/Inkling-2-Mini", "extra_body": {"reasoning_effort": "none"}}
+    done.write_text(json.dumps({"documentation_version": DOCUMENTATION_VERSION,
+                                "writer": writer, "render_settings": asdict(settings)}))
+
+    def resume(current, **options):
+        return generate_corpus("pilot", "longitudinal", 0, "hnscc", "hnscc_01", entropy=0,
+                               client=None, writer={**writer, **options}, paths=paths, settings=current)
+
+    assert resume(replace(settings, workers=2))["writer"] == writer
+    for key, value in [("temperature", 0.8), ("top_p", 0.95), ("max_tokens", 123)]:
+        with pytest.raises(ExportError, match=key):
+            resume(replace(settings, **{key: value}))
+    with pytest.raises(ExportError, match="different writer"):
+        resume(settings, extra_body={"reasoning_effort": "low"})

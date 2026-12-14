@@ -72,7 +72,8 @@ def build_parser() -> argparse.ArgumentParser:
     writer.add_argument("--gemma-share", type=float, help="Patient fraction assigned to Gemma (default 0.5)")
     writer.add_argument("--gemma-api-key-env", default=None, help="Defaults to --api-key-env")
     writer.add_argument("--api-key-env", default="OPENAI_API_KEY", help="Environment variable with the API key")
-    writer.add_argument("--temperature", type=float, default=0.7)
+    writer.add_argument("--temperature", type=float,
+                        help="Gemma 4 defaults to 1.0 with top-k 64. Nemotron 3.5 uses 1.0. Other writers default to 0.7.")
     writer.add_argument("--top-p", type=float, default=0.95)
     writer.add_argument("--max-tokens", type=int, default=3072)
     writer.add_argument("--request-extra", default=None,

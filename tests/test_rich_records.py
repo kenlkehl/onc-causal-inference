@@ -901,10 +901,36 @@ def test_mixed_http_writers_stay_patient_stable_and_cache_by_served_model(tmp_pa
         assert [v["model"] for v in n.bodies] == [nemotron] * 2
         assert [v["model"] for v in g.bodies] == [gemma] * 2
         assert not g.bodies[0]["chat_template_kwargs"]["enable_thinking"]
+        for server, top_k in ((n, 0), (g, 64)):
+            for payload in server.bodies:
+                assert (payload["temperature"], payload["top_p"], payload["top_k"]) == (1.0, 0.95, top_k)
+        # Check the production CLI path too. Generic CLI defaults must not override a writer profile.
+        from synthetic_data.rich_records.cli import build_parser, make_writer
+
+        args = build_parser().parse_args([
+            "generate", "--seed", "67", "--output", str(tmp_path), "--base-url", n.url, "--model", nemotron,
+            "--gemma-base-url", g.url, "--gemma-model", gemma,
+        ])
+        default = make_writer(args)
+        assert default.effective_settings() == mix.effective_settings()
+        args.temperature = 0.7
+        changed = make_writer(args)
+        for family, pid in patients.items():
+            request = WriterRequest([], 42, route=pid)
+            assert (default.key(request) == changed.key(request)) == (family == "nemotron")
         with pytest.raises(WriterRefused):
             MixedWriter(b, a, 0.5, 67).connect()
         with pytest.raises(WriterRefused):
             HTTPWriter([g.url], gemma, WriterSettings(request_extra={"model": "other"})).request_body([], 1)
+
+
+def test_gemma4_sampling_uses_served_root_and_preserves_other_defaults():
+    for root, temperature, top_k in (("google/gemma-4-31B-it", 1.0, 64), ("google/gemma-3-27b-it", 0.7, None)):
+        with _Server([{"id": "chart-writer", "root": root}]) as server:
+            writer = HTTPWriter([server.url], None, WriterSettings())
+            writer.connect()
+            body = writer.effective_settings()
+            assert (body["temperature"], body["top_p"], body.get("top_k")) == (temperature, 0.95, top_k)
 
 
 @pytest.mark.parametrize("tail", [b'{"key":"x"', b'{"key":"x","response":"\xe2\x80'])

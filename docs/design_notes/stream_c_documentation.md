@@ -87,6 +87,15 @@ drop rate across cohorts is low.
   `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` and
   `nvidia/Gemma-4-31B-IT-NVFP4`. A serving failure never changes the writer.
   The held-out generator refuses both families.
+* The production recipe uses temperature 1.0 and top-p 0.95 for both models.
+  [Gemma 4](https://huggingface.co/google/gemma-4-31B-it#sampling-parameters)
+  uses top-k 64. [Nemotron 3.5](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4)
+  uses unrestricted top-k and min-p 0 for text. Reasoning is disabled.
+  Check `writer_settings` in `run.json` for the resolved values. A change in
+  sampling requires a new output directory. Each response cache key includes
+  the individual writer and its complete request, so unchanged requests can
+  be replayed. See the [B200 handoff plan](stream_c_b200_handoff.md) for how
+  the two writers share the eight GPUs.
 * With `--vary-documentation`, 70%, 25% and 5% of patients in expectation have
   one, two and five years of simulated source history. Longer histories extend
   background care before the diagnosis. They do not establish five years of

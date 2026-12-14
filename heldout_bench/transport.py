@@ -19,8 +19,9 @@ model families may write.
   writer); afterwards a reply whose model opened a reasoning block after its
   visible answer had begun, which the server returns apart from the answer,
   keeps the visible answer for QC, drops the reasoning, and is counted
-  (``Completion.reasoning_dropped``). Reasoning inside the visible answer
-  refuses the writer. ``/models``
+  (``Completion.reasoning_dropped``). Reasoning inside a visible answer
+  rejects that response before caching. The renderer can restart the note.
+  ``/models``
   lists each served name with its ``root`` (the weights it aliases), and both
   reach the writer guard; every response's ``model`` must be the checked name
   or its root (or another name of the same family class, never a denied one).
@@ -57,6 +58,7 @@ from heldout_bench.writer_guard import WriterRefused, classify
 THINK = re.compile(r"<think>.*?(?:</think>|\Z)", re.DOTALL | re.IGNORECASE)
 THINK_END = re.compile(r"</think>", re.IGNORECASE)
 CHANNEL = re.compile(r"<\|channel\|>(\w+).*?<\|message\|>", re.DOTALL | re.IGNORECASE)
+REASONING_TAG = re.compile(r"</?think>|<\|(?:channel|content_thinking)\|>", re.IGNORECASE)
 #: Request fields ``OpenAIChatClient(skip_reasoning=True)`` adds (vLLM's chat-template controls).
 SKIP_REASONING_FIELDS = {"add_generation_prompt": False, "continue_final_message": True}
 
@@ -70,6 +72,14 @@ class Completion:
     cached: bool
     #: The server returned a reasoning block apart from the visible answer, which was dropped (skip-reasoning).
     reasoning_dropped: bool = False
+
+
+class ReasoningRejected(WriterRefused):
+    """One unusable response from an already verified writer. Keep only usage."""
+
+    def __init__(self, finish_reason: str, prompt_tokens: int, completion_tokens: int):
+        super().__init__("Discarded a response containing reasoning with --skip-reasoning enabled")
+        self.usage = Completion("", finish_reason, prompt_tokens, completion_tokens, cached=False)
 
 
 class ChatClient(Protocol):
@@ -240,8 +250,9 @@ class OpenAIChatClient:
         cached = self._cache.get(key)
         if cached is not None:
             self._check_response_model(str(cached.get("served_model") or ""))
-            visible = clean_text(cached.get("text") or "")
-            if visible:
+            text = cached.get("text") or ""
+            visible = clean_text(text)
+            if visible and not (self.skip_reasoning and REASONING_TAG.search(text)):
                 return Completion(visible, cached["finish_reason"], cached["prompt_tokens"],
                                   cached["completion_tokens"], True, bool(cached.get("reasoning_dropped")))
         record = self._generate(payload)
@@ -255,9 +266,7 @@ class OpenAIChatClient:
         self._generate(_payload(self.model, messages, 0, 0.0, 1.0, 16, self._extra()), strict=True)
 
     def _generate(self, payload: dict[str, Any], *, strict: bool = False) -> dict[str, Any]:
-        """One uncached request. With ``skip_reasoning``, reasoning in the visible answer refuses the writer, and
-        so does a separate reasoning block when ``strict`` (the writer check's probe); otherwise a separate
-        reasoning block is dropped and the record says so."""
+        """Probe failures refuse the writer. A tagged note reply is rejected in full."""
         data = self._request("POST", "/chat/completions", canonical(payload))
         self._check_response_model(str(data.get("model") or ""))
         choice = data["choices"][0]
@@ -265,9 +274,13 @@ class OpenAIChatClient:
         message = choice["message"]
         content = message.get("content") or ""
         separate = bool(message.get("reasoning_content") or message.get("reasoning"))
-        tagged = bool(re.search(r"</?think>|<\|channel\|>", content, re.IGNORECASE))
-        if self.skip_reasoning and (tagged or (strict and separate)):
+        tagged = bool(REASONING_TAG.search(content))
+        if self.skip_reasoning and strict and (tagged or separate):
             raise WriterRefused("The writer returned reasoning with --skip-reasoning enabled")
+        if self.skip_reasoning and (tagged or (separate and not content.strip())):
+            raise ReasoningRejected(str(choice.get("finish_reason") or ""),
+                                    int(usage.get("prompt_tokens") or 0),
+                                    int(usage.get("completion_tokens") or 0))
         visible = clean_text(content)
         if strict and (not visible or choice.get("finish_reason") == "length" or visible.startswith("<")):
             raise WriterRefused("The writer probe returned no complete visible answer")
