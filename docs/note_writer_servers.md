@@ -139,6 +139,17 @@ because 3 of 27 long records were dropped), both measured by the check pilot
 (last row below). Every arm uses the same settings; corpus.json records them
 under `render_settings`.
 
+**Block scheduling.** The [held-out renderer](../heldout_bench/render.py)
+starts the charts with the most requested narrative words first in each
+block of up to 1,100 patients. The estimate includes the note-type length
+scales and excludes copied and imported text. Each worker writes one
+patient's notes in sequence, including any repairs. Starting long charts
+early leaves shorter charts to fill free slots near the end of a block.
+Progress counts finished patients. The renderer preserves each patient's
+seed and restores the original row order before QC summaries and sampling.
+Every block must finish before the generator decides how many more patients
+to draw.
+
 **Measured.** Pilot arm (2 CLL corpora), all with
 `--request-extra '{"reasoning_effort":"none"}' --max-tokens 4096`; the first
 three rows on 2026-12-12 with speculative decoding on, the fourth on 2026-12-13

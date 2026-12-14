@@ -324,6 +324,60 @@ def test_skip_reasoning_exhaustion_is_local_but_wrong_model_still_stops(tmp_path
         render_patient(plan, client, "mesothelioma", 11, settings)
 
 
+def test_longest_first_preserves_patient_seed_and_row_order(monkeypatch):
+    from heldout_bench import render
+
+    def plan(pid, kind, words):
+        return NotePlan(pid, "cancer", "setting", [
+            NoteSpec(i, i - 10, kind, sections=[Section("HPI", "narrative", n)])
+            for i, n in enumerate(words)
+        ])
+
+    plans = [plan("short", "telephone", [20]), plan("a", "telephone", [70, 40]),
+             plan("b", "telephone", [60, 50]), plan("long", "consult", [50])]
+    plans[0].notes[0].sections.extend([Section("Labs", "imported", 500), Section("Hx", "copied", 500)])
+    calls = []
+
+    def record(patient, client, context, seed, settings):
+        calls.append((patient.patient_id, seed))
+        return patient.patient_id
+
+    monkeypatch.setattr(render, "render_patient", record)
+    settings = RenderSettings(workers=1, narrative_length_scale_type=(("consult", 3.0),))
+    result = render.render_corpus(plans, None, "dlbcl", [8, 9, 10, 11], settings)
+    assert calls == [("long", 11), ("a", 9), ("b", 10), ("short", 8)]
+    assert result == ["short", "a", "b", "long"]
+    assert render.render_corpus([], None, "dlbcl", [], settings) == []
+    with pytest.raises(ValueError, match="seed"):
+        render.render_corpus(plans, None, "dlbcl", [8], settings)
+
+
+def test_block_progress_counts_finished_patients_without_waiting_for_longest(monkeypatch):
+    from threading import Event
+
+    from heldout_bench import render
+
+    plans = [NotePlan(str(i), "cancer", "setting", [NoteSpec(0, -1, "telephone",
+             sections=[Section("HPI", "narrative", 100 - i)])]) for i in range(3)]
+    completed = []
+    release = Event()
+
+    def record(patient, client, context, seed, settings):
+        if seed == 0:
+            assert release.wait(5), "progress stalled behind the first patient"
+        return patient.patient_id
+
+    def progress(n, total):
+        completed.append((n, total))
+        if n == 2:
+            release.set()
+
+    monkeypatch.setattr(render, "render_patient", record)
+    result = render.render_corpus(plans, None, "dlbcl", [0, 1, 2], RenderSettings(workers=2), progress)
+    assert result == ["0", "1", "2"]
+    assert completed == [(1, 3), (2, 3), (3, 3)]
+
+
 def test_length_scale_changes_only_the_requested_words_of_its_note_types():
     world = sample_notes_only(CONTEXTS["mesothelioma"], 4, np.random.default_rng(3))
     plan = build_plan(world, 0, "p0", np.random.default_rng(0))

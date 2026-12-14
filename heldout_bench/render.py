@@ -16,14 +16,14 @@ patient's header style. Nothing here depends on which model writes the notes.
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 import hashlib
 import logging
 import math
 from typing import Callable
 
-from heldout_bench.prompts import note_messages, repair_messages
+from heldout_bench.prompts import note_messages, repair_messages, requested_words
 from heldout_bench.qc import (
     NoteQC,
     PatientQC,
@@ -263,6 +263,15 @@ def _account(result: RenderedPatient, completion) -> None:
     result.reasoning_dropped += int(getattr(completion, "reasoning_dropped", False))
 
 
+def _planned_work(plan: NotePlan, settings: RenderSettings) -> tuple[int, int]:
+    """Estimate decode work using only the narrative the writer will be asked to supply."""
+    words = 0
+    for note in plan.notes:
+        scale = settings.length_scale(note.note_type)
+        words += sum(requested_words(section.words, scale) for section in note.narrative_sections())
+    return words, len(plan.notes)
+
+
 def render_corpus(
     plans: list[NotePlan],
     client: ChatClient,
@@ -271,18 +280,17 @@ def render_corpus(
     settings: RenderSettings = RenderSettings(),
     progress: Callable[[int, int], None] | None = None,
 ) -> list[RenderedPatient]:
-    """Render every plan (thread pool; order of the results follows ``plans``)."""
-
-    out: list[RenderedPatient | None] = [None] * len(plans)
-
-    def work(i: int) -> tuple[int, RenderedPatient]:
-        return i, render_patient(plans[i], client, context_key, render_seeds[i], settings)
-
-    done = 0
+    """Start the longest charts first within a block, returning every result in input order."""
+    if len(plans) != len(render_seeds):
+        raise ValueError("each patient plan requires one render seed")
+    # Keep the original indices for seeds, QC, row alignment and downstream sampling.
+    # Ties retain input order. A patient's notes and retries still run sequentially.
+    order = sorted(range(len(plans)), key=lambda i: _planned_work(plans[i], settings), reverse=True)
     with ThreadPoolExecutor(max_workers=max(1, settings.workers)) as pool:
-        for i, rendered in pool.map(work, range(len(plans))):
-            out[i] = rendered
-            done += 1
+        jobs = {i: pool.submit(render_patient, plans[i], client, context_key, render_seeds[i], settings)
+                for i in order}
+        for done, future in enumerate(as_completed(jobs.values()), 1):
+            future.result()  # Surface a failure as soon as the task finishes.
             if progress is not None:
                 progress(done, len(plans))
-    return [r for r in out if r is not None]
+    return [jobs[i].result() for i in range(len(plans))]
