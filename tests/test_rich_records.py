@@ -1053,6 +1053,77 @@ def test_mixed_identity_replica_invariant(monkeypatch):
     assert identity(1) == identity(4)
 
 
+def test_http_replica_load_is_shared_with_spawned_renderers():
+    import multiprocessing
+
+    model = "nvidia/Gemma-4-31B-IT-NVFP4"
+    started, resume = threading.Event(), threading.Event()
+    with _Server([{"id": model}]) as a, _Server([{"id": model}]) as b:
+        handler = a.httpd.RequestHandlerClass
+        send = handler.do_POST
+
+        def hold_first(self):
+            started.set()
+            resume.wait(timeout=30)
+            send(self)
+
+        handler.do_POST = hold_first
+        writer = HTTPWriter([a.url, b.url], model, WriterSettings(), timeout=5, retries=1)
+        writer.connect()
+        proc = multiprocessing.get_context("spawn").Process(
+            target=writer.complete, args=(WriterRequest([], 1, route=4),))
+        proc.start()
+        try:
+            assert started.wait(timeout=25)
+            # One outstanding call on A. Even a second call after B finishes
+            # goes to B, despite all three patient IDs mapping to the same parity.
+            for seed in (2, 3):
+                writer.complete(WriterRequest([], seed, route=4 * seed))
+            assert [body["seed"] for body in b.bodies] == [2, 3]
+        finally:
+            resume.set()
+            proc.join(timeout=10)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join()
+        assert proc.exitcode == 0
+        # A is eligible again. Equal loads rotate even for the same patient.
+        for seed in (4, 5):
+            writer.complete(WriterRequest([], seed, route=4))
+        assert [body["seed"] for body in a.bodies] == [1, 4]
+        assert [body["seed"] for body in b.bodies] == [2, 3, 5]
+
+
+def test_replica_retry_releases_before_backoff_and_recovers(monkeypatch):
+    import io
+    from types import SimpleNamespace
+    from synthetic_data.rich_records import writer as module
+
+    writer = HTTPWriter(["http://a.test", "http://b.test"], "Qwen/Qwen3-32B", WriterSettings())
+    writer.model = writer.requested_model
+    calls = []
+    now = 100
+
+    def respond(req, **kwargs):
+        calls.append((req.host, req.data))
+        if len(calls) == 1:
+            raise TimeoutError
+        return io.BytesIO(b'{"choices":[{"message":{"content":"ok"}}]}')
+
+    def backoff(seconds):
+        assert list(writer._replicas._active) == [0, 0]
+
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: now, sleep=backoff))
+    monkeypatch.setattr("urllib.request.urlopen", respond)
+    assert writer.complete(WriterRequest([], 1)) == "ok"
+    assert calls[0][1] == calls[1][1]
+    writer.complete(WriterRequest([], 2))
+    now += 10
+    writer.complete(WriterRequest([], 3))
+    assert [host for host, _ in calls] == ["a.test", "b.test", "b.test", "a.test"]
+    assert list(writer._replicas._active) == [0, 0]
+
+
 def test_source_styles_are_balanced_for_small_pilots():
     from collections import Counter
     from synthetic_data.rich_records.corpus import source_profile

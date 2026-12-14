@@ -146,6 +146,10 @@ def test_replica_metrics_use_counter_deltas_and_per_gpu_gauges(monkeypatch):
     assert report["gemma"]["queued_sample_percent"] == 0
     assert report["gemma"]["mean_kv_percent"] == 5.5
     assert report["gemma"]["peak_kv_percent"] == 7
+    assert [r["mean_waiting"] for r in report["nemotron"]["replicas"]] == [0, 4, 0, 0]
+    assert report["gemma"]["replicas"][2] == {
+        "gpu": 6, "mean_running": 6, "mean_waiting": 0, "peak_kv_percent": 6,
+    }
     last[6]["generation_tokens_total"] = 0
     with pytest.raises(ValueError, match="counter reset"):
         metrics.summarize([first, last], 10)

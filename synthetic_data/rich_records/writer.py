@@ -17,6 +17,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import multiprocessing
 import os
 import re
 import threading
@@ -117,6 +118,39 @@ def _canonical(obj) -> bytes:
     return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
 
 
+class _ReplicaPool:
+    """Outstanding HTTP attempts for one model, shared by the renderer's spawned processes."""
+
+    def __init__(self, size: int):
+        ctx = multiprocessing.get_context("spawn")
+        self._lock = ctx.Lock()
+        self._active = ctx.Array("i", size, lock=False)
+        self._retry_at = ctx.Array("d", size, lock=False)
+        self._cursor = ctx.Value("i", 0, lock=False)
+
+    def acquire(self, tried: set[int]) -> int:
+        # Reserve before dropping the lock so concurrent callers see one another.
+        # Rotate ties, including when a single patient is the only work left.
+        with self._lock:
+            size = len(self._active)
+            now = time.monotonic()
+            candidates = (i for i in range(size) if i not in tried)
+            index = min(candidates, key=lambda i: (
+                self._retry_at[i] > now, self._active[i], (i - self._cursor.value) % size,
+            ))
+            self._active[index] += 1
+            self._cursor.value = (index + 1) % size
+            return index
+
+    def release(self, index: int, unavailable: bool) -> None:
+        with self._lock:
+            self._active[index] -= 1
+            # A failing server can look permanently idle. Prefer its peers for
+            # a few seconds, without blocking when every replica has failed.
+            if unavailable:
+                self._retry_at[index] = time.monotonic() + 5.0
+
+
 class HTTPWriter:
     """OpenAI-compatible chat completions over one or more base URLs."""
 
@@ -125,6 +159,7 @@ class HTTPWriter:
         if not base_urls:
             raise ValueError("the HTTP writer needs at least one base URL")
         self.base_urls = [u.rstrip("/") for u in base_urls]
+        self._replicas = _ReplicaPool(len(base_urls)) if len(base_urls) > 1 else None
         self.requested_model = model
         self.settings = settings
         self.api_key = api_key or "EMPTY"
@@ -211,11 +246,17 @@ class HTTPWriter:
             raise WriterError("connect() must run before the first request")
         payload = _canonical(self.request_body(request.messages, request.seed))
         last_error = None
+        tried: set[int] = set()
         for attempt in range(self.retries):
-            url = self.base_urls[(request.route + attempt) % len(self.base_urls)]
-            req = urllib.request.Request(url + "/chat/completions", data=payload, method="POST", headers={
-                "Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}"})
+            if len(tried) == len(self.base_urls):
+                tried.clear()
+            unavailable = False
+            index = self._replicas.acquire(tried) if self._replicas else 0
             try:
+                tried.add(index)
+                url = self.base_urls[index]
+                req = urllib.request.Request(url + "/chat/completions", data=payload, method="POST", headers={
+                    "Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}"})
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # noqa: S310
                     data = json.loads(resp.read().decode())
                 if data.get("model") and data["model"] != self.model:
@@ -230,8 +271,13 @@ class HTTPWriter:
                 last_error = f"HTTP {exc.code}"
                 if exc.code < 500 and exc.code != 429:
                     raise WriterError(f"the writer server refused the request ({last_error})") from exc
+                unavailable = True
             except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
                 last_error = type(exc).__name__
+                unavailable = True
+            finally:
+                if self._replicas:
+                    self._replicas.release(index, unavailable)
             if attempt + 1 < self.retries:
                 time.sleep(min(60.0, 2.0 ** attempt))
         raise WriterError(f"the writer request failed after {self.retries} attempts ({last_error})")

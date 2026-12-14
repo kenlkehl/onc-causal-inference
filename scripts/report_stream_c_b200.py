@@ -60,6 +60,15 @@ def summarize(samples, elapsed):
             "mean_kv_percent": round(100 * mean(r["kv_cache_usage_perc"] for r in rows), 2),
             "peak_kv_percent": round(100 * max(r["kv_cache_usage_perc"] for r in rows), 2),
             "preemptions": int(preemptions),
+            "replicas": [
+                {
+                    "gpu": start + i,
+                    "mean_running": round(mean(r["num_requests_running"] for r in series), 1),
+                    "mean_waiting": round(mean(r["num_requests_waiting"] for r in series), 1),
+                    "peak_kv_percent": round(100 * max(r["kv_cache_usage_perc"] for r in series), 2),
+                }
+                for i, series in enumerate(zip(*replicas, strict=True))
+            ],
         }
     return result
 

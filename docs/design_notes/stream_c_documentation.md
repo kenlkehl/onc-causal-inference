@@ -187,6 +187,16 @@ refills below 480 outstanding patients and caps open shards at 64.
 To change concurrency on resume, use the same pinned generator and output
 directory. Run only one coordinator for that directory.
 
+The patient ID and seed select the writer model for the entire chart. For
+each uncached note or repair, the four client processes share a count of
+outstanding HTTP requests per replica. The client reserves the least busy
+replica of the selected model and rotates ties. The count includes requests
+waiting for a response and excludes traffic from other clients. A retry
+tries a different replica when available. After a connection error, HTTP
+429 or server error, the client favors other replicas for five seconds.
+Replica selection leaves the prompt, seed, sampling settings and cache key
+unchanged. The model ID and root must match on all replicas of a writer.
+
 The [response cache](../../synthetic_data/rich_records/writer.py) stores one
 append-only JSONL file per shard. On opening a shard, the worker lists the
 cache root once to find two-digit hexadecimal directories containing
@@ -206,6 +216,8 @@ The report sums request and completion token rates over each model's four
 replicas. Running and waiting counts are per GPU. `peak_running_per_gpu`
 is the highest observed count on any replica. `queued_sample_percent`
 is the percentage of replica observations with at least one request waiting.
+The `replicas` list shows mean running and waiting requests and peak KV use
+for each GPU. Compare the queues within each model before raising concurrency.
 KV cache usage measures the fraction of reserved cache in use. Check peaks and preemptions alongside
 throughput. Compare several full shards on similar cohorts, including QC
 retention and retries. A small pilot can finish before all workers have
@@ -216,7 +228,8 @@ generation only.
 ### B200 throughput reference
 
 On December 14, 2026, four client processes rendered glioma charts on one
-eight-B200 VM, with four replicas per writer. Each row covers two minutes
+eight-B200 VM, with four replicas per writer and a fixed replica per patient
+for this concurrency experiment. Each row covers two minutes
 of live generation sampled every five seconds. All windows used the same
 sampling settings and shard cache optimization. Rates are totals for the
 node. Peaks are the highest KV use observed on any replica of each writer.
@@ -243,6 +256,19 @@ a longer window for budgeting. If all replicas suddenly have few active
 requests, check client CPU and shared filesystem waits before raising
 server limits. Startup checks, replay, or a slow shared mount can leave
 the GPUs waiting for requests.
+
+During liver chart generation on the same node, we compared routing policies
+with 1,536 workers and 256 sequences per GPU. Each row covers about two minutes
+at full load. The four values are averages for Gemma GPUs 4 through 7 in order.
+
+| Replica selection | Running per GPU | Waiting per GPU | Peak Gemma KV | Node completion tokens/s |
+| --- | --- | --- | ---: | ---: |
+| Fixed per patient | 92, 255, 255, 78 | 0, 222, 164, 0 | 96.9% | 28,148 |
+| Fewest outstanding requests | 245, 246, 246, 245 | 0, 0, 0, 0 | 93.5% | 29,051 |
+
+Both windows had zero KV preemptions. The patient mix differed between windows,
+so the rates describe observed throughput. The client restart and replay of
+156 partial shards took about 17 minutes to return to full load on this mount.
 
 At the [Iowa Spot price](https://cloud.google.com/spot-vms/pricing?hl=en)
 of $43.5968 per VM-hour, matching the original $5,687 G4 projection requires
