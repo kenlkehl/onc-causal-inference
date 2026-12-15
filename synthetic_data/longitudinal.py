@@ -1187,21 +1187,13 @@ def sample_informative_presence_episode(
             tau_set = {int(x) for x in mechanism["tau_pool"]}
         elif "role_names" in mechanism:
             key_to_j = {k: j for j, k in enumerate(all_keys)}
-            for rn in mechanism["role_names"]["t"]:
-                clean = rn.split(".", 1)[1] if "." in rn else rn
-                if clean in key_to_j:
-                    t_set.add(key_to_j[clean])
-            for rn in mechanism["role_names"]["y"]:
-                clean = rn.split(".", 1)[1] if "." in rn else rn
-                if clean in key_to_j:
-                    y_set.add(key_to_j[clean])
-            for rn in mechanism["role_names"]["tau"]:
-                clean = rn.split(".", 1)[1] if "." in rn else rn
-                if clean in key_to_j:
-                    tau_set.add(key_to_j[clean])
+            refs = mechanism["role_names"]
+            t_set = {key_to_j[name] for name in refs["t"] if name in key_to_j}
+            y_set = {key_to_j[name] for name in refs["y"] if name in key_to_j}
+            tau_set = {key_to_j[name] for name in refs["tau"] if name in key_to_j}
         for j in range(len(all_keys)):
             in_t, in_y, in_e = j in t_set, j in y_set, j in tau_set
-            is_c = in_t and in_y
+            is_c = in_t and (in_y or in_e)
             if is_c and in_e:
                 all_roles[j] = 5
             elif in_e:
@@ -1539,7 +1531,7 @@ def _library_presence_mechanism(sampler, clin_dicts, pres_dicts, lib_rng: np.ran
             continue
         sim = simulate_on_records(bound, records, lib_rng, observed_columns=list(columns))
         reads = record_requires(bound)
-        from causal_programs.expr import iter_refs
+        from causal_programs.program import record_role_names
 
         otype = str(sim["meta"].get("outcome_type", "binary"))
         y_arr = np.asarray(sim["y"], dtype=np.int64 if otype == "binary" else np.float32)
@@ -1558,11 +1550,7 @@ def _library_presence_mechanism(sampler, clin_dicts, pres_dicts, lib_rng: np.ran
             "program_columns": reads,
             "program_reads_presence": any(k.startswith("pres.") for k in reads),
             "library_attempts": attempt,
-            "role_names": {
-                "t": set(iter_refs(bound["treatment"])),
-                "y": set(iter_refs(bound["outcome"])),
-                "tau": set(iter_refs(bound["effect"])) if not sim["meta"]["is_null_hte"] else set(),
-            },
+            "role_names": record_role_names(bound, is_null_hte=sim["meta"]["is_null_hte"]),
         }
         if "event" in sim:
             out["event_obs"] = np.asarray(sim["event"], dtype=np.float32)

@@ -651,9 +651,6 @@ def _mechanism(prog: Mapping[str, Any], columns: Mapping[str, np.ndarray], n: in
     t_c = np.exp(b_cens) * ((-np.log(u_c) / np.exp(c_lin)) ** (1.0 / k_shape))
     obs_time = np.maximum(np.minimum(t_ev, t_c), 1e-6)
     obs_event = (t_ev <= t_c).astype(np.float64)
-    if float(obs_event.sum()) < 2.0:
-        earliest = np.argsort(obs_time)[: min(2, n)]
-        obs_event[earliest] = 1.0
     return {"s": s, "e": e, "p0": eta0, "p1": eta1, "tau": tau, "t": t, "y": obs_time,
             "time": obs_time, "event": obs_event,
             "alpha": float(alpha), "beta": float(-shift), "outcome_type": "survival"}
@@ -662,6 +659,15 @@ def _mechanism(prog: Mapping[str, Any], columns: Mapping[str, np.ndarray], n: in
 def _is_null_hte(prog: Mapping[str, Any], s_effect: np.ndarray) -> bool:
     tg = prog["targets"]
     return tg["regime"] == "null" or float(tg.get("effect_size", 0.0)) == 0.0 or not np.any(s_effect)
+
+
+def record_role_names(program: Mapping[str, Any], *, is_null_hte: bool) -> dict[str, set[str]]:
+    """Names read by a bound record program. Preserve namespaces and missingness reads."""
+    return {
+        "t": {name for _, name in iter_refs(program["treatment"])},
+        "y": {name for _, name in iter_refs(program["outcome"])},
+        "tau": set() if is_null_hte else {name for _, name in iter_refs(program["effect"])},
+    }
 
 
 def _structural_role(name: str, refs: Mapping[str, set[str]]) -> str:

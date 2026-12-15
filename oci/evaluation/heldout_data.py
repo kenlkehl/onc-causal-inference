@@ -112,7 +112,10 @@ def is_program_draw(dgp: str, draw_source: str | None = None) -> bool:
 
 
 def _check_columns(columns: Iterable[str], where: str) -> None:
-    bad = [c for c in columns if str(c).lower().startswith(FORBIDDEN_PREFIXES)]
+    reserved = {"treatment", "outcome", "event", "treatment_indicator", "outcome_indicator",
+                "event_time", "event_indicator", "is_query"}
+    bad = [c for c in columns if str(c).lower().startswith(FORBIDDEN_PREFIXES)
+           or str(c).lower() in reserved]
     if bad:
         raise HeldoutDataError(f"{where} has oracle-like columns {bad}")
 
@@ -388,7 +391,7 @@ class HeldoutInputReader:
                     raise HeldoutDataError(f"{arm}/{generator}/{corpus}/{dgp}: unsupported outcome_type {draw_otype!r}")
                 raw_hints = draw.get("hints_file")
                 hints_file = str(raw_hints) if raw_hints else None
-                if hints_file is not None and (".." in hints_file or hints_file.startswith("/")):
+                if hints_file is not None and hints_file != f"hints/{dgp}.json":
                     raise HeldoutDataError(f"{arm}/{generator}/{corpus}/{dgp}: unsafe hints_file {hints_file!r}")
                 for cohort in draw["cohorts"]:
                     context = tuple(str(p) for p in cohort["context_ids"])

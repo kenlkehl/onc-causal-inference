@@ -20,6 +20,7 @@ import causal_programs as cp
 from heldout_bench import registry
 from heldout_bench.contexts import CONTEXTS
 from heldout_bench.export import (
+    ExportError,
     arm_paths,
     build_blinded_role_hints,
     build_prestructured_tabular,
@@ -719,10 +720,17 @@ def test_cate_baselines_continuous_and_survival_and_binary_guard():
         # Continuous predictions must NOT be clipped to [-1, 1]
         if b.name != "arm_mean":
             assert float(np.max(np.abs(pc.cate))) > 1.0
+        if isinstance(b, (AIPWConstant, DRLearner)):
+            with pytest.raises(ValueError, match="censoring-adjusted"):
+                predict_cohort(b, X_ctx, t_ctx, time_ctx, X_q, cohort_id="s", seed=1,
+                               outcome_type="survival", event_ctx=ev_ctx)
+            continue
         ps = predict_cohort(
             b, X_ctx, t_ctx, time_ctx, X_q, cohort_id="s", seed=1, outcome_type="survival", event_ctx=ev_ctx
         )
         assert ps.cate.shape == (n_q,) and np.all(np.isfinite(ps.cate))
+        assert ps.ate_lo is None and ps.ate_hi is None
+        assert ps.cate_lo is None and ps.cate_hi is None
 
     # TLearner continuous and survival should correlate positively with true CATE
     pc_t = predict_cohort(TLearner(nuisance="enet"), X_ctx, t_ctx, y_cont, X_q, cohort_id="c", seed=1, outcome_type="continuous")
@@ -781,6 +789,13 @@ def test_heldout_bench_v2_multi_outcome_tabular_hints_blinding_and_reader(tmp_pa
         include_prestructured_tabular=True,
         include_role_hints=True,
     )
+
+    with pytest.raises(ExportError, match="different outcome or feature options"):
+        generate_corpus("pilot", "longitudinal", c_idx, c_ctx, c_name, entropy=999,
+                        client=client, writer=writer, paths=paths, n_simulated=500)
+    with pytest.raises(ExportError, match="different outcome or feature options"):
+        derive_partial_modality_corpora("pilot", c_idx, c_ctx, c_name, entropy=999,
+                                       paths=paths, n_simulated=500, derived_generators=("notes_only",))
 
     # Also test program_draws.py with native continuous (identity) and survival (cox) record programs
     specs_dir = tmp_path / "rec_specs"

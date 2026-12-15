@@ -340,15 +340,14 @@ def _corpus_draws(arm: str, generator: str, corpus_index: int, context_key: str,
             if otype != "binary":
                 ep_entry["outcome_type"] = otype
             if include_role_hints and tabular_cols:
-                from causal_programs.expr import iter_refs
+                from causal_programs.program import record_role_names
 
-                t_refs = {name for name, _ in iter_refs(spec.program["treatment"])}
-                y_refs = {name for name, _ in iter_refs(spec.program["outcome"])}
-                e_refs = {name for name, _ in iter_refs(spec.program["effect"])}
+                refs = record_role_names(spec.program, is_null_hte=bool(meta.get("is_null_hte", False)))
+                confounders = refs["t"] & (refs["y"] | refs["tau"])
                 hint_rng = np.random.default_rng(
                     [int(entropy) & 0xFFFFFFFF, corpus_index, int(spec.sha256[:8], 16), k, 0x48494E54]
                 )
-                hints = build_blinded_role_hints(tabular_cols, t_refs & y_refs, e_refs, hint_rng)
+                hints = build_blinded_role_hints(tabular_cols, confounders, refs["tau"], hint_rng)
                 hints_rel = f"{HINTS_DIR}/{dgp}.json"
                 _atomic_write(out_in / hints_rel, _json_bytes(hints))
                 ep_entry["hints_file"] = hints_rel

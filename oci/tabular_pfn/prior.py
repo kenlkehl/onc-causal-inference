@@ -3398,8 +3398,6 @@ def convert_study_outcome(
         t_c = time_scale * np.exp(b_cens) * ((-np.log(u_c) / np.exp(c_lin)) ** (1.0 / k_shape))
         obs_time = np.maximum(np.minimum(t_ev, t_c), 1e-6).astype(np.float32)
         obs_event = (t_ev <= t_c).astype(np.float32)
-        if float(obs_event.sum()) < 2.0:
-            obs_event[np.argsort(obs_time)[: min(2, n)]] = 1.0
 
         meta.update(
             outcome_type="survival",

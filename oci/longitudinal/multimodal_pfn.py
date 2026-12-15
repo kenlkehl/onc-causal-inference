@@ -90,6 +90,7 @@ from oci.tabular_pfn.model import (
 )
 from oci.tabular_pfn.outcomes import (
     breslow_cumulative_hazard,
+    evaluation_scale,
     cox_working_weights,
     nelson_aalen_cumulative_hazard,
     normalize_role_hints_tensor,
@@ -3671,15 +3672,17 @@ def _score_multimodal_pfn_episode(
         m1 = float(y_np[t_np > 0.5].mean()) if np.any(t_np > 0.5) else float(y_np.mean())
         m0 = float(y_np[t_np <= 0.5].mean()) if np.any(t_np <= 0.5) else float(y_np.mean())
         arm_mean_ite = m1 - m0
-        ridge_ite = np.full(len(q_rows), arm_mean_ite, dtype=np.float32)
-        outcome_scale = max(float(np.std(y_np)), 1e-3)
+        ridge_ite = _ridge_t_learner_cate(ctx_rows, q_rows, continuous_y=y_np)
+        outcome_scale = evaluation_scale(otype, y_np)
     else:
         from oci.tabular_pfn.outcomes import cox_arm_log_hazard_centers
 
-        ev_use = event_ctx.to(device) if event_ctx is not None else torch.ones_like(y_use)
+        if event_ctx is None:
+            raise ValueError("Survival evaluation requires event_ctx")
+        ev_use = event_ctx.to(device)
         centers, _, _ = cox_arm_log_hazard_centers(y_use.float(), ev_use.float(), t_use.float())
         arm_mean_ite = float((centers[1] - centers[0]).item())
-        ridge_ite = np.full(len(q_rows), arm_mean_ite, dtype=np.float32)
+        ridge_ite = None
         outcome_scale = 1.0
 
     prop_err = None
@@ -3695,7 +3698,7 @@ def _score_multimodal_pfn_episode(
         true_ite=true_ite,
         arm_err=(pred - truth).ravel(),
         arm_mean_err=arm_mean_ite - true_ite,
-        ridge_err=ridge_ite - true_ite,
+        ridge_err=None if ridge_ite is None else ridge_ite - true_ite,
         prop_err=prop_err,
         outcome_type=otype,
         outcome_scale=outcome_scale,
@@ -3767,8 +3770,9 @@ def _harness_summary(records: list[dict]) -> dict:
         preds.append(CohortPrediction(cohort_id=cohort, method="model", cate=rec["pred_ite"]))
         preds.append(CohortPrediction(cohort_id=cohort, method="arm_mean_raw",
                                       cate=true_ite + np.asarray(rec["arm_mean_err"])))
-        preds.append(CohortPrediction(cohort_id=cohort, method="ridge_r",
-                                      cate=true_ite + np.asarray(rec["ridge_err"])))
+        if rec["ridge_err"] is not None:
+            preds.append(CohortPrediction(cohort_id=cohort, method="ridge_t",
+                                          cate=true_ite + np.asarray(rec["ridge_err"])))
     return summarize(score_cohorts(preds, truths), n_boot=1000)
 
 
@@ -3946,7 +3950,7 @@ def evaluate_multimodal_pfn(
                 ep_t_ctx = torch.from_numpy(t_all[:context_size]).to(dev)
                 ep_y_ctx = torch.from_numpy(y_all[:context_size]).to(dev)
                 if ep_otype == "survival":
-                    ev_all = np.asarray([r.get("event_indicator", 1) for r in rows], dtype=np.float32)
+                    ev_all = np.asarray([r["event_indicator"] for r in rows[:context_size]], dtype=np.float32)
                     ep_ev_ctx = torch.from_numpy(ev_all[:context_size]).to(dev)
                     eta_obs_ctx = np.where(
                         t_all[:context_size] > 0.5, y1_all[:context_size], y0_all[:context_size]
@@ -4009,7 +4013,7 @@ def evaluate_multimodal_pfn(
     result["harness"] = _harness_summary(records)
     if len(by_outcome_type) > 1 or "binary" not in by_outcome_type:
         norm_sq = np.concatenate(
-            [((r["pred_ite"] - r["true_ite"]) / max(float(r.get("outcome_scale", 1.0)), 1e-3)) ** 2 for r in records]
+            [((r["pred_ite"] - r["true_ite"]) / max(float(r.get("outcome_scale", 1.0)), 1e-4)) ** 2 for r in records]
         )
         result["norm_cate_rmse"] = float(np.sqrt(np.mean(norm_sq)))
         result["by_outcome_type"] = {
@@ -4020,7 +4024,7 @@ def evaluate_multimodal_pfn(
                         np.mean(
                             np.concatenate(
                                 [
-                                    ((r["pred_ite"] - r["true_ite"]) / max(float(r.get("outcome_scale", 1.0)), 1e-3)) ** 2
+                                    ((r["pred_ite"] - r["true_ite"]) / max(float(r.get("outcome_scale", 1.0)), 1e-4)) ** 2
                                     for r in vals
                                 ]
                             )
@@ -5061,20 +5065,15 @@ def train_multimodal_pfn(
             _release_host_memory()
         if dev.type == "cuda":
             torch.cuda.empty_cache()
-        # Checkpoint selection: the longitudinal monitor (with Stream A's when it runs); without
-        # the longitudinal monitor, Stream A's, else Stream C's; None when none ran.
-        if long_ev is not None:
-            sel_cate = (
-                0.5 * (float(long_ev["cate_rmse"]) + float(v23_ev["cate_rmse"]))
-                if v23_ev is not None
-                else float(long_ev["cate_rmse"])
-            )
-        elif v23_ev is not None:
-            sel_cate = float(v23_ev["cate_rmse"])
-        elif rich_ev is not None and rich_ev.get("cate_rmse") is not None:
-            sel_cate = float(rich_ev["cate_rmse"])
-        else:
-            sel_cate = None
+        # Preserve the stream weights while comparing continuous outcomes in
+        # context SD units. The original binary-only monitors report raw RMSE.
+        monitors = [r for r in (long_ev, v23_ev) if r is not None]
+        if not monitors and rich_ev is not None and rich_ev.get("cate_rmse") is not None:
+            monitors = [rich_ev]
+        sel_cate = (
+            float(np.mean([r.get("norm_cate_rmse", r["cate_rmse"]) for r in monitors]))
+            if monitors else None
+        )
         long_get = long_ev.get if long_ev is not None else (lambda _k, _d=None: None)
         ev_rec = {
             "step": cur_step,
@@ -5097,6 +5096,10 @@ def train_multimodal_pfn(
             "v23_ate_rmse": v23_ev["ate_rmse"] if v23_ev else None,
             "selection_cate_rmse": sel_cate,
         }
+        for label, metrics in (("eval", long_ev), ("tab", tab_ev), ("v23", v23_ev), ("rich", rich_ev)):
+            if metrics and "norm_cate_rmse" in metrics:
+                ev_rec[f"{label}_norm_cate_rmse"] = metrics["norm_cate_rmse"]
+                ev_rec[f"{label}_by_outcome_type"] = metrics["by_outcome_type"]
         if rich_ev is not None:
             ev_rec.update({
                 "rich_cate_rmse": rich_ev["cate_rmse"],
@@ -5567,7 +5570,7 @@ def train_multimodal_pfn(
                         mm_t_ctx = torch.from_numpy(t_all[:n_ctx_ep]).to(dev)
                         mm_y_ctx = torch.from_numpy(y_all[:n_ctx_ep]).to(dev)
                         if mm_otype == "survival":
-                            ev_all = np.asarray([r.get("event_indicator", 1) for r in rows], dtype=np.float32)
+                            ev_all = np.asarray([r["event_indicator"] for r in ctx_rows], dtype=np.float32)
                             mm_ev_ctx = torch.from_numpy(ev_all[:n_ctx_ep]).to(dev)
                             eta_obs_ctx = np.where(
                                 t_all[:n_ctx_ep] > 0.5, y1_all[:n_ctx_ep], y0_all[:n_ctx_ep]
@@ -5735,7 +5738,7 @@ def train_multimodal_pfn(
                     tab_rh = None
                     if model.tabular_head.cfg.enable_role_hints and prior.role_hint_prob > 0.0:
                         hint_rng = np.random.default_rng(
-                            (seed * 1_000_003 + step * 97 + group.rank * 31 + micro_idx) & 0xFFFFFFFF
+                            [seed, step, micro_idx, 0x48494E54]
                         )
                         rh_np = sample_training_role_hints(
                             ep["roles"], hint_rng, prob=prior.role_hint_prob
@@ -5814,7 +5817,7 @@ def train_multimodal_pfn(
                     p for grp in param_groups for p in grp["params"] if p.grad is not None
                 ]
                 if all_trainable:
-                    torch.nn.utils.clip_grad_norm_(all_trainable, max_norm=1.0)
+                    torch.nn.utils.clip_grad_norm_(all_trainable, max_norm=1.0, error_if_nonfinite=True)
                 optimizer.step()
             scheduler.step()
 

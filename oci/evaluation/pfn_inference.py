@@ -1,7 +1,9 @@
 """Statistical inference for in-context causal foundation models.
 
 An in-context model returns point predictions for query rows. This module adds
-the inferential layer that OCI's Stage 2 reports for its own estimators:
+inference for fully observed binary and continuous outcomes. For censored
+outcomes only the model's conditional log hazard predictions are supported.
+The fully observed outcome analysis includes:
 
 * per-arm posterior standard deviations from the outcome head (kept rather than
   discarded);
@@ -26,7 +28,7 @@ from sklearn.model_selection import StratifiedKFold
 
 from oci.evaluation.cate_metrics import CohortPrediction
 from oci.models.causal_forest_head import summarize_doubly_robust_scores
-from oci.tabular_pfn.outcomes import breslow_baseline_curve, normalize_outcome_type
+from oci.tabular_pfn.outcomes import normalize_outcome_type
 
 Predictor = Callable[..., dict[str, np.ndarray]]
 PROPENSITY_CLIP = (0.02, 0.98)
@@ -178,38 +180,6 @@ def aipw_scores(
     return mu1 - mu0 + t * (y - mu1) / e - (1.0 - t) * (y - mu0) / (1.0 - e)
 
 
-def cox_orthogonal_scores(
-    time: np.ndarray,
-    event: np.ndarray,
-    t: np.ndarray,
-    eta0: np.ndarray,
-    eta1: np.ndarray,
-    prop: np.ndarray,
-    *,
-    clip: tuple[float, float] = PROPENSITY_CLIP,
-) -> np.ndarray:
-    """Neyman-orthogonal one-step Cox log-HR pseudo-outcomes for ATE and BLP inference."""
-
-    time_a = np.asarray(time, dtype=np.float64).reshape(-1)
-    ev_a = np.asarray(event, dtype=np.float64).reshape(-1)
-    t_a = np.asarray(t, dtype=np.float64).reshape(-1)
-    e0 = np.asarray(eta0, dtype=np.float64).reshape(-1)
-    e1 = np.asarray(eta1, dtype=np.float64).reshape(-1)
-    e = np.clip(np.asarray(prop, dtype=np.float64).reshape(-1), *clip)
-
-    eta_obs = np.where(t_a > 0.5, e1, e0)
-    eta_obs = eta_obs - float(eta_obs.mean())
-    ev_times, cum_h0 = breslow_baseline_curve(time_a, ev_a, eta_obs)
-    if len(ev_times) == 0:
-        return e1 - e0
-    idx = np.searchsorted(ev_times, time_a, side="right") - 1
-    H0 = np.where(idx >= 0, cum_h0[np.clip(idx, 0, len(cum_h0) - 1)], 0.0)
-    expected = H0 * np.exp(np.clip(eta_obs, -15.0, 15.0))
-    mart = ev_a - expected
-    w = np.clip(expected, 0.05, 15.0)
-    return (e1 - e0) + ((t_a - e) / (e * (1.0 - e))) * (mart / w)
-
-
 def pfn_aipw_ate(
     t: np.ndarray,
     y: np.ndarray,
@@ -222,25 +192,6 @@ def pfn_aipw_ate(
 
     psi = aipw_scores(
         t, y, nuisances["mu0"], nuisances["mu1"], nuisances["prop"], clip=clip
-    )
-    summary = summarize_doubly_robust_scores(psi, alpha=alpha)
-    summary["scores"] = psi
-    return summary
-
-
-def pfn_cox_ate(
-    time: np.ndarray,
-    event: np.ndarray,
-    t: np.ndarray,
-    nuisances: dict[str, np.ndarray],
-    *,
-    alpha: float = 0.05,
-    clip: tuple[float, float] = PROPENSITY_CLIP,
-) -> dict[str, Any]:
-    """Cross-fitted orthogonal Cox average log-HR of the context rows with an influence-function CI."""
-
-    psi = cox_orthogonal_scores(
-        time, event, t, nuisances["mu0"], nuisances["mu1"], nuisances["prop"], clip=clip
     )
     summary = summarize_doubly_robust_scores(psi, alpha=alpha)
     summary["scores"] = psi
@@ -277,7 +228,10 @@ def pfn_cohort_prediction(
     """Query predictions conditioned on the full context, plus the cross-fitted ATE and BLP.
 
     Supports ``outcome_type`` in ``{"binary", "continuous", "survival"}``. For survival, ``y_ctx``
-    is follow-up time and ``event_ctx`` is the binary absorbing event indicator. Set
+    is follow-up time and ``event_ctx`` is the binary absorbing event indicator. Survival
+    returns conditional log HR predictions only. Dividing an event residual by the
+    individual's observed cumulative hazard does not give a mean-zero correction
+    even at the true nuisance functions. No survival ATE, CI or BLP is reported. Set
     ``crossfit_folds=0`` to skip the cross-fitted inference.
     """
 
@@ -290,7 +244,9 @@ def pfn_cohort_prediction(
         pred = predict(X_ctx, t_ctx, y_ctx, X_q, M_ctx, M_q)
     ate = ate_lo = ate_hi = None
     details: dict[str, Any] = {}
-    if crossfit_folds:
+    if otype == "survival":
+        details = {"estimand": "conditional_log_hazard_ratio", "inference": "prediction_only"}
+    elif crossfit_folds:
         nuisances = crossfit_pfn_nuisances(
             predict,
             X_ctx,
@@ -302,10 +258,7 @@ def pfn_cohort_prediction(
             folds=crossfit_folds,
             seed=seed,
         )
-        if otype == "survival":
-            summary = pfn_cox_ate(y_ctx, event_ctx, t_ctx, nuisances, alpha=alpha)
-        else:
-            summary = pfn_aipw_ate(t_ctx, y_ctx, nuisances, alpha=alpha)
+        summary = pfn_aipw_ate(t_ctx, y_ctx, nuisances, alpha=alpha)
         ate, ate_lo, ate_hi = summary["ate"], summary["ate_ci_lower"], summary["ate_ci_upper"]
         details = {
             "aipw": {k: v for k, v in summary.items() if k != "scores"},

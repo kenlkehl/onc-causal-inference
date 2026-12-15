@@ -33,6 +33,7 @@ from .outcomes import (
     format_prediction_columns,
     merge_role_hint_specs,
     normalize_outcome_type,
+    reserved_feature_columns,
 )
 from .preprocessing import TabularPreprocessor, read_tabular_file
 from .presets import PRESETS, RUN_KEY_DEFAULTS, RUN_KEYS, cli_defaults, get_preset, preset_sha256
@@ -152,9 +153,12 @@ def predict_tabular(
         modifier_cols=modifier_cols,
         features_json=features_json,
     )
-    exclude = {id_col, treatment_col, y_col}
-    if ev_col is not None:
-        exclude.add(ev_col)
+    exclude = reserved_feature_columns(id_col, treatment_col, outcome_col, time_col, event_col)
+    requested = set(hint_spec.all_cols)
+    if feature_cols is not None:
+        requested.update(feature_cols)
+    if bad := sorted(exclude & requested):
+        raise ValueError(f"Features and role hints cannot include ID/label columns: {bad}")
     if feature_cols is None:
         feature_cols = [
             c
@@ -201,10 +205,14 @@ def predict_tabular(
             strata = 2 * (t_all > 0.5).astype(int) + (y_all > med).astype(int)
         else:
             strata = (t_all > 0.5).astype(int)
+        # Continue the cycle across strata. Restarting it at zero can leave folds empty
+        # even when K <= N (e.g. four groups of two observations and K = 4).
+        offset = 0
         for s_val in np.unique(strata):
             idx_s = np.flatnonzero(strata == s_val)
             rng.shuffle(idx_s)
-            fold_id[idx_s] = np.arange(len(idx_s)) % cv_folds
+            fold_id[idx_s] = (offset + np.arange(len(idx_s))) % cv_folds
+            offset += len(idx_s)
 
         p0_arr = np.empty(n_total, dtype=np.float32)
         p1_arr = np.empty(n_total, dtype=np.float32)

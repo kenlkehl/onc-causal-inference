@@ -484,7 +484,7 @@ class ArmMean:
 
 @dataclass
 class AIPWConstant:
-    """A constant CATE equal to the cross-fitted AIPW / orthogonal Cox ATE of the context rows, with its CI."""
+    """A constant CATE equal to the cross-fitted AIPW ATE of the context rows, with its CI."""
 
     nuisance: str = "enet"
     nuisance_params: Mapping[str, Any] = field(default_factory=dict)
@@ -494,6 +494,9 @@ class AIPWConstant:
 
     def fit(self, X, t, y, *, seed: int = 0, outcome_type: str = "binary", event: np.ndarray | None = None) -> "AIPWConstant":
         X, t, y, ev = _validate_context(X, t, y, outcome_type=outcome_type, event=event)
+        if outcome_type == "survival":
+            raise ValueError("AIPWConstant needs a validated censoring-adjusted score for survival. "
+                             "Use a survival-specific comparator for these cohorts.")
         self.outcome_type_ = str(outcome_type)
         Z = ContextPreprocessor().fit_transform(X)
         factory = _classifier_factory(self.nuisance, self.nuisance_params, seed)
@@ -507,15 +510,7 @@ class AIPWConstant:
             clip=_clip_bounds(self.propensity_clip),
             outcome_type=self.outcome_type_, event=ev, reg_factory=reg_factory,
         )
-        if self.outcome_type_ == "survival":
-            from oci.evaluation.pfn_inference import cox_orthogonal_scores
-
-            assert ev is not None
-            scores = cox_orthogonal_scores(
-                y, ev, t, nuis["mu0"], nuis["mu1"], nuis["e"], clip=_clip_bounds(self.propensity_clip)
-            )
-        else:
-            scores = _aipw_scores(t, y, nuis["e"], nuis["mu0"], nuis["mu1"])
+        scores = _aipw_scores(t, y, nuis["e"], nuis["mu0"], nuis["mu1"])
         self.summary_ = summarize_doubly_robust_scores(scores)
         return self
 
@@ -528,10 +523,6 @@ class AIPWConstant:
             ate = float(np.clip(s["ate"], -1.0, 1.0))
             lo = float(np.clip(s["ate_ci_lower"], -1.0, 1.0))
             hi = float(np.clip(s["ate_ci_upper"], -1.0, 1.0))
-        elif otype == "survival":
-            ate = float(np.clip(s["ate"], -5.5, 5.5))
-            lo = float(np.clip(s["ate_ci_lower"], -5.5, 5.5))
-            hi = float(np.clip(s["ate_ci_upper"], -5.5, 5.5))
         else:
             ate = float(s["ate"])
             lo = float(s["ate_ci_lower"])
@@ -660,7 +651,7 @@ class RLearner:
 
 @dataclass
 class DRLearner:
-    """DR-learner: regress cross-fitted AIPW / orthogonal Cox pseudo-outcomes on x; also reports ATE."""
+    """DR-learner: regress cross-fitted AIPW pseudo-outcomes on x; also reports ATE."""
 
     nuisance: str = "enet"
     final: str = "enet"
@@ -672,6 +663,9 @@ class DRLearner:
 
     def fit(self, X, t, y, *, seed: int = 0, outcome_type: str = "binary", event: np.ndarray | None = None) -> "DRLearner":
         X, t, y, ev = _validate_context(X, t, y, outcome_type=outcome_type, event=event)
+        if outcome_type == "survival":
+            raise ValueError("DRLearner needs a validated censoring-adjusted score for survival. "
+                             "Use a survival-specific comparator for these cohorts.")
         self.outcome_type_ = str(outcome_type)
         self.pre_ = ContextPreprocessor().fit(X)
         Z = self.pre_.transform(X)
@@ -686,32 +680,17 @@ class DRLearner:
             clip=_clip_bounds(self.propensity_clip),
             outcome_type=self.outcome_type_, event=ev, reg_factory=reg_factory,
         )
-        if self.outcome_type_ == "survival":
-            from oci.evaluation.pfn_inference import cox_orthogonal_scores
-
-            assert ev is not None
-            psi = cox_orthogonal_scores(
-                y, ev, t, nuis["mu0"], nuis["mu1"], nuis["e"], clip=_clip_bounds(self.propensity_clip)
-            )
-            psi_fit = np.clip(psi, -15.0, 15.0)
-        else:
-            psi = _aipw_scores(t, y, nuis["e"], nuis["mu0"], nuis["mu1"])
-            psi_fit = psi
+        psi = _aipw_scores(t, y, nuis["e"], nuis["mu0"], nuis["mu1"])
         self.summary_ = summarize_doubly_robust_scores(psi)
-        self.tau_ = _fit_regression(_regressor_factory(self.final, self.final_params, seed), Z, psi_fit)
+        self.tau_ = _fit_regression(_regressor_factory(self.final, self.final_params, seed), Z, psi)
         self.e_ = _fit_probability(factory, Z, t)
         if self.outcome_type_ == "binary":
             self.m0_ = _fit_probability(factory, Z[t == 0], y[t == 0])
             self.m1_ = _fit_probability(factory, Z[t == 1], y[t == 1])
-        elif self.outcome_type_ == "continuous":
+        else:
             assert reg_factory is not None
             self.m0_ = _fit_regression(reg_factory, Z[t == 0], y[t == 0])
             self.m1_ = _fit_regression(reg_factory, Z[t == 1], y[t == 1])
-        else:
-            assert reg_factory is not None and ev is not None
-            z_cox, w_cox, _ = _cox_1step_pseudo(y, ev)
-            self.m0_ = _fit_regression(reg_factory, Z[t == 0], z_cox[t == 0], sample_weight=w_cox[t == 0])
-            self.m1_ = _fit_regression(reg_factory, Z[t == 1], z_cox[t == 1], sample_weight=w_cox[t == 1])
         return self
 
     def predict(self, X) -> dict[str, Any]:
@@ -723,14 +702,10 @@ class DRLearner:
             cate = np.clip(raw, -1.0, 1.0)
             mu0 = _proba(self.m0_, Z)
             mu1 = _proba(self.m1_, Z)
-        elif otype == "continuous":
+        else:
             cate = raw
             mu0 = np.asarray(self.m0_.predict(Z), dtype=np.float64)
             mu1 = np.asarray(self.m1_.predict(Z), dtype=np.float64)
-        else:
-            cate = np.clip(raw, -5.5, 5.5)
-            mu0 = np.clip(np.asarray(self.m0_.predict(Z), dtype=np.float64), -5.5, 5.5)
-            mu1 = np.clip(np.asarray(self.m1_.predict(Z), dtype=np.float64), -5.5, 5.5)
         return {
             "cate": cate,
             "mu0": mu0,
@@ -772,20 +747,20 @@ class CausalForest:
             y_fit = y
             cf_otype = self.outcome_type_
         self.head_ = CausalForestHead(random_state=seed, outcome_type=cf_otype, n_jobs=1, **params).fit(Z, t, y_fit)
-        self.ate_ = self.head_.training_doubly_robust_ate()
+        self.ate_ = None if self.outcome_type_ == "survival" else self.head_.training_doubly_robust_ate()
         return self
 
     def predict(self, X) -> dict[str, Any]:
         Z = self.pre_.transform(X)
-        pred = self.head_.predict(Z, return_ci=True)
+        pred = self.head_.predict(Z, return_ci=self.outcome_type_ != "survival")
         e_hat, _ = self.head_.nuisance_predictions(Z)
         out = {
             "cate": np.asarray(pred["tau_pred"], dtype=np.float64),
             "prop": np.clip(e_hat, *PROPENSITY_CLIP),
-            "ate": self.ate_["ate"],
-            "ate_lo": self.ate_["ate_ci_lower"],
-            "ate_hi": self.ate_["ate_ci_upper"],
         }
+        if self.ate_ is None:
+            return out
+        out.update(ate=self.ate_["ate"], ate_lo=self.ate_["ate_ci_lower"], ate_hi=self.ate_["ate_ci_upper"])
         if "tau_lower" in pred and "tau_upper" in pred:
             out["cate_lo"] = np.asarray(pred["tau_lower"], dtype=np.float64)
             out["cate_hi"] = np.asarray(pred["tau_upper"], dtype=np.float64)
@@ -996,7 +971,8 @@ def predict_forest_family(
         if index:
             head.refit_final_stage(**{name: params.get(name, defaults[name]) for name in final})
         forest.pre_, forest.head_ = pre, head
-        forest.ate_ = head.training_doubly_robust_ate()
+        forest.outcome_type_ = outcome_type
+        forest.ate_ = None if outcome_type == "survival" else head.training_doubly_robust_ate()
         out.append(_as_prediction(forest.name, forest.predict(X_q), cohort_id=cohort_id,
                                   corpus_id=corpus_id, dgp_id=dgp_id))
         del forest.head_  # the shared head is refitted for the next forest

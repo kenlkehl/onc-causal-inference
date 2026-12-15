@@ -264,7 +264,9 @@ def check_input_frame(columns: list[str]) -> None:
 def check_tabular_sidecar_columns(columns: list[str]) -> None:
     if "patient_id" not in columns:
         raise ExportError(f"{TABULAR_SIDECAR_FILE} must contain 'patient_id'")
-    bad = [c for c in columns if c.lower().startswith(FORBIDDEN_INPUT_PREFIXES)]
+    reserved = {"treatment", "outcome", "event", "treatment_indicator", "outcome_indicator",
+                "event_time", "event_indicator", "is_query"}
+    bad = [c for c in columns if c.lower().startswith(FORBIDDEN_INPUT_PREFIXES) or c.lower() in reserved]
     if bad:
         raise ExportError(f"{TABULAR_SIDECAR_FILE} contains forbidden oracle-like columns: {bad}")
     overlap = [c for c in columns if c != "patient_id" and c in INPUT_COLUMNS]
@@ -339,8 +341,10 @@ def build_blinded_role_hints(
     *,
     noisy_fraction: float = 0.40,
 ) -> dict[str, list[str]]:
-    """Sample realistic partial and noisy user-designated clinical hints strictly over exposed
-    ``tabular.parquet`` column names (zero oracle leakage)."""
+    """Sample partial, noisy hints over exposed columns using simulator role information.
+
+    Evaluate this assisted condition separately from unaided or clinician-specified hints.
+    """
     avail = [
         c
         for c in tabular_columns
@@ -614,6 +618,26 @@ def context_cohorts(pool: list[str], sizes: tuple[int, ...], treatment: dict[str
     raise ExportError("could not draw contexts with both treatment arms")
 
 
+def _draw_options(outcome_types, include_prestructured_tabular, include_role_hints):
+    """Persist nondefault generation options so a resume cannot silently reuse different labels."""
+    cycle = list(outcome_types or ("binary",))
+    if any(ot not in ("binary", "continuous", "survival") for ot in cycle):
+        raise ExportError(f"Unsupported outcome cycle {cycle}")
+    if include_role_hints and not include_prestructured_tabular:
+        raise ExportError("Role hints require prestructured tabular columns")
+    if cycle == ["binary"] and not include_prestructured_tabular:
+        return {}
+    return {"draw_options": {
+        "outcome_types": cycle, "include_prestructured_tabular": include_prestructured_tabular,
+        "include_role_hints": include_role_hints,
+    }}
+
+
+def _check_draw_options(path, summary, options):
+    if summary.get("draw_options") != options.get("draw_options"):
+        raise ExportError(f"{path} uses different outcome or feature options. Use a separate input root.")
+
+
 def generate_corpus(
     arm: str,
     generator: str,
@@ -637,8 +661,10 @@ def generate_corpus(
                           "(derive_partial_modality_corpora), not rendered")
     cfg = registry.ARMS[arm]
     done_path = paths.corpus_input(generator, corpus) / "corpus.json"
+    options = _draw_options(outcome_types, include_prestructured_tabular, include_role_hints)
     if done_path.is_file():
         summary = _read_completed(done_path)
+        _check_draw_options(done_path, summary, options)
         # A completed corpus bypasses the request cache. Check the same
         # writer and sampling contract before reusing all of its patients.
         if summary.get("writer") != writer:
@@ -714,7 +740,7 @@ def generate_corpus(
                "draws": len(draws_meta), "query": len(query_ids), "pool": len(pool_ids),
                "cohort_sizes": list(cfg.cohort_sizes(corpus)), "writer": writer,
                "render_settings": asdict(settings), "spec_sha256": spec_sha256(),
-               "code_sha256": code_tree_sha256(), **inputs.summary}
+               "code_sha256": code_tree_sha256(), **inputs.summary, **options}
     _atomic_write(done_path, _json_bytes(summary))
     return add_supplement_draws(arm, generator, corpus_index, context_key, corpus, entropy=entropy,
                                 paths=paths, n_simulated=n_simulated)
@@ -768,8 +794,12 @@ def _write_draw(arm: str, generator: str, corpus_index: int, corpus: str, k: int
         hint_rng = np.random.default_rng([int(entropy) & 0xFFFFFFFF, corpus_index, k, 0x48494E54])
         t_names = {t.name for t in draw.treatment_terms}
         y_names = {t.name for t in draw.outcome_terms}
-        conf_names = t_names & y_names
-        mod_names = _draw_modifier_sources(draw.modifier)
+        for term in draw.treatment_interactions:
+            t_names.update((term.a.name, term.b.name))
+        for term in draw.outcome_interactions:
+            y_names.update((term.a.name, term.b.name))
+        mod_names = _draw_modifier_sources(draw.modifier) if draw.delta1 else set()
+        conf_names = t_names & (y_names | mod_names)
         hints = build_blinded_role_hints(tabular_columns, conf_names, mod_names, hint_rng)
         hints_rel = f"{HINTS_DIR}/{dgp}.json"
         _atomic_write(out_in / hints_rel, _json_bytes(hints))
@@ -806,6 +836,7 @@ def derive_partial_modality_corpora(
         raise ExportError(f"longitudinal/{corpus} must be generated before deriving partial-modality corpora")
 
     parent_summary = _read_completed(parent_done)
+    options = _draw_options(outcome_types, include_prestructured_tabular, include_role_hints)
     parent_episodes = json.loads((parent_in / "episodes.json").read_text(encoding="utf-8"))
     world_df = pd.read_parquet(parent_or / "world.parquet")
     query_ids = list(parent_episodes["query_ids"])
@@ -822,7 +853,9 @@ def derive_partial_modality_corpora(
             raise ExportError(f"unknown derived generator {der_gen!r}")
         done_path = paths.corpus_input(der_gen, corpus) / "corpus.json"
         if done_path.is_file():
-            summaries.append(_read_completed(done_path))
+            saved = _read_completed(done_path)
+            _check_draw_options(done_path, saved, options)
+            summaries.append(saved)
             continue
 
         out_in = paths.corpus_input(der_gen, corpus)
@@ -892,6 +925,7 @@ def derive_partial_modality_corpora(
         )
         _atomic_write(out_or / "world.parquet", _parquet_bytes(pa.Table.from_pandas(der_world, preserve_index=False)))
         summary = {
+            **options,
             "arm": arm,
             "generator": der_gen,
             "corpus": corpus,
@@ -970,11 +1004,18 @@ def add_supplement_draws(
     ids = table["patient_id"].tolist()
     pool_ids = sorted(i for i in ids if i not in query_ids)
     context = CONTEXTS[context_key]
+    options = summary.get("draw_options", {})
+    cycle = options.get("outcome_types", ["binary"])
+    tabular_columns = None
+    if options.get("include_prestructured_tabular"):
+        tabular_columns = pq.read_schema(out_in / TABULAR_SIDECAR_FILE).names
     for k, mechanism, cell in missing:
         episodes["draws"].append(_write_draw(
             arm, generator, corpus_index, corpus, k, mechanism, cell,
             registry.supplement_regime(corpus_index, k - first), table=table, context=context, ids=ids,
-            pool_ids=pool_ids, entropy=entropy, paths=paths, n_simulated=n_simulated))
+            pool_ids=pool_ids, entropy=entropy, paths=paths, n_simulated=n_simulated,
+            outcome_type=cycle[k % len(cycle)], tabular_columns=tabular_columns,
+            include_role_hints=options.get("include_role_hints", False)))
     _atomic_write(out_in / "episodes.json", _json_bytes(episodes))
     summary = {**summary, "draws": len(episodes["draws"]),
                "supplement_draws": [f"d{first + j:02d}" for j in range(len(supplement))]}

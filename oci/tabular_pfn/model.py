@@ -19,6 +19,7 @@ Scales cleanly to P = 3,500+ candidate features and N = 10,000+ patients via:
 
 from dataclasses import dataclass
 import math
+import warnings
 
 import numpy as np
 import torch
@@ -1423,6 +1424,13 @@ class SparseTabularCausalPFN(nn.Module):
             otype, t_f, y_raw, ev_f = validate_context_outcome(
                 t_ctx, y_ctx, outcome_type=outcome_type, event=event_ctx
             )
+            if otype != "binary" and not self.cfg.enable_multi_outcome:
+                warnings.warn(
+                    f"Requested {otype} with multi-outcome conditioning disabled. "
+                    "A binary checkpoint has no trained endpoint-specific embeddings. "
+                    "Use a checkpoint trained for this outcome before interpreting the predictions.",
+                    stacklevel=2,
+                )
             n_ctx, p = X_ctx.shape
             scale = ArmScale.from_context(t_f, y_raw, outcome_type=otype, event=ev_f)
             rh = normalize_role_hints_tensor(role_hints, p, device=X_ctx.device)

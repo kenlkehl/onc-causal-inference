@@ -1477,17 +1477,15 @@ class RichRecordsEpisodeStore:
         # Compute exact 6-class roles on leading revealed pre-structured columns from bound_program AST.
         revealed_roles = np.zeros(n_tabular_cols, dtype=np.int64)
         if n_tabular_cols > 0 and dgp.get("bound_program") is not None:
-            from causal_programs.expr import iter_refs
+            from causal_programs.program import record_role_names
 
-            bp = dgp["bound_program"]
-            t_refs = set(iter_refs(bp["treatment"]))
-            y_refs = set(iter_refs(bp["outcome"]))
-            e_refs = set(iter_refs(bp["effect"])) if not dgp.get("is_null_hte", False) else set()
+            refs = record_role_names(dgp["bound_program"], is_null_hte=dgp["is_null_hte"])
+            t_refs, y_refs, e_refs = refs["t"], refs["y"], refs["tau"]
             for j_col, col_name in enumerate(revealed):
                 in_t = col_name in t_refs
                 in_y = col_name in y_refs
                 in_e = col_name in e_refs
-                is_c = in_t and in_y
+                is_c = in_t and (in_y or in_e)
                 if is_c and in_e:
                     revealed_roles[j_col] = 5  # dual_role
                 elif in_e:
@@ -1643,7 +1641,7 @@ def evaluate_on_rich(model, store: RichRecordsEpisodeStore, *, studies: int, con
     by_otype_norm_sq: dict[str, list[np.ndarray]] = {}
     by_otype_wr: dict[str, list[float]] = {}
     skipped = 0
-    from oci.tabular_pfn.outcomes import cox_arm_log_hazard_centers
+    from oci.tabular_pfn.outcomes import cox_arm_log_hazard_centers, evaluation_scale
 
     for i in range(int(studies)):
         ep = store.sample_episode(2 * (int(seed) + i) + 1, context_size, query_size, device, **dict(episode_kwargs))
@@ -1686,7 +1684,7 @@ def evaluate_on_rich(model, store: RichRecordsEpisodeStore, *, studies: int, con
             arm = (float(y_np[t_np > 0.5].mean()) if (t_np > 0.5).any() else 0.5) - (
                 float(y_np[t_np <= 0.5].mean()) if (t_np <= 0.5).any() else 0.5)
         err = (pred_ite - true_ite) ** 2
-        norm_s = float(sc.outcome_norm_scale().item())
+        norm_s = evaluation_scale(ep_otype, y_np)
         by_otype_norm_sq.setdefault(ep_otype, []).append(((pred_ite - true_ite) / max(norm_s, 1e-4)) ** 2)
         sq_cate.append(err)
         sq_zero.append(true_ite ** 2)

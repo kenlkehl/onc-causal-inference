@@ -36,6 +36,15 @@ _OUTCOME_ALIASES: dict[str, str] = {
 ORACLE_COLUMN_PREFIXES: tuple[str, ...] = ("true_", "oracle_", "ground_truth")
 
 
+def reserved_feature_columns(
+    id_col: str, treatment_col: str, outcome_col: str, time_col: str | None, event_col: str | None
+) -> set[str]:
+    """Exclude all configured labels and standard endpoints, including inactive endpoints."""
+    names = {"patient_id", "treatment_indicator", "outcome_indicator", "event_time", "event_indicator"}
+    names.update(c for c in (id_col, treatment_col, outcome_col, time_col, event_col) if c)
+    return names
+
+
 def normalize_outcome_type(outcome_type: str | None) -> str:
     """Canonicalize outcome type strings into ``'binary'``, ``'continuous'``, or ``'survival'``."""
     raw = "binary" if outcome_type is None else str(outcome_type).strip().lower()
@@ -49,6 +58,16 @@ def normalize_outcome_type(outcome_type: str | None) -> str:
 
 def outcome_type_id(outcome_type: str | None) -> int:
     return OUTCOME_TYPE_TO_ID[normalize_outcome_type(outcome_type)]
+
+
+def evaluation_scale(outcome_type: str, y_ctx: np.ndarray) -> float:
+    """Express continuous errors in context SDs, retain risk differences and log HRs.
+
+    Do not use the histogram Jacobian or other training weights to score a checkpoint.
+    """
+    if normalize_outcome_type(outcome_type) == "continuous":
+        return max(float(np.std(y_ctx, dtype=np.float64)), 1e-4)
+    return 1.0
 
 
 def validate_context_outcome(
@@ -130,14 +149,16 @@ def breslow_cumulative_hazard(
     d_g.scatter_add_(0, inv, ev_s)
     w_g = torch.zeros(n_uniq, dtype=torch.float64, device=t64.device)
     w_g.scatter_add_(0, inv, exp_s)
-    risk_g = torch.flip(torch.cumsum(torch.flip(w_g, [0]), dim=0), [0]).clamp_min(1e-12)
+    # Clipped log hazards imply every nonempty risk set has weight >= exp(-40).
+    # An absolute floor here biases late events after a high-risk subject exits.
+    risk_g = torch.flip(torch.cumsum(torch.flip(w_g, [0]), dim=0), [0])
     inc_g = (d_g / risk_g) * torch.exp(-eta_shift)
     H_g = torch.cumsum(inc_g, dim=0)
 
     H_sorted = H_g[inv]
     H_out = torch.empty_like(H_sorted)
     H_out[order] = H_sorted
-    return H_out.to(dtype=time.dtype)
+    return H_out.to(dtype=time.dtype if time.is_floating_point() else torch.float64)
 
 
 def nelson_aalen_cumulative_hazard(time: torch.Tensor, event: torch.Tensor) -> torch.Tensor:
@@ -164,13 +185,10 @@ def breslow_baseline_curve(
         raise ValueError("Survival times must be finite and strictly positive")
     if not np.all(np.isin(ev, [0.0, 1.0])):
         raise ValueError("Event indicator must be binary in {0, 1}")
-    eta_arr = (
-        np.zeros_like(t)
-        if eta is None
-        else np.clip(np.asarray(eta, dtype=np.float64).reshape(-1), -20.0, 20.0)
-    )
-    if eta_arr.shape != t.shape:
-        raise ValueError("eta must match time/event length")
+    eta_arr = np.zeros_like(t) if eta is None else np.asarray(eta, dtype=np.float64).reshape(-1)
+    if eta_arr.shape != t.shape or not np.isfinite(eta_arr).all():
+        raise ValueError("eta must be finite and match time/event length")
+    eta_arr = np.clip(eta_arr, -20.0, 20.0)
 
     order = np.argsort(t, kind="mergesort")
     t_s = t[order]
@@ -182,7 +200,7 @@ def breslow_baseline_curve(
     uniq_t, idx_first, inv = np.unique(t_s, return_index=True, return_inverse=True)
     d_g = np.bincount(inv, weights=ev_s, minlength=len(uniq_t))
     w_g = np.bincount(inv, weights=exp_s, minlength=len(uniq_t))
-    risk_g = np.maximum(np.cumsum(w_g[::-1])[::-1], 1e-12)
+    risk_g = np.cumsum(w_g[::-1])[::-1]
     inc_g = (d_g / risk_g) * np.exp(-shift)
     H_g = np.cumsum(inc_g)
     has_ev = d_g > 0.0
@@ -296,7 +314,7 @@ def _dedup_names(names: Sequence[str] | None) -> tuple[str, ...]:
         return ()
     out: list[str] = []
     seen: set[str] = set()
-    for raw in names:
+    for raw in (names,) if isinstance(names, str) else names:
         for part in str(raw).split(","):
             name = part.strip()
             if not name or name in seen:
@@ -395,8 +413,8 @@ def merge_role_hint_specs(
     """Combine explicit CLI/API column lists and an optional features JSON specification."""
     json_spec = parse_role_hints_json(features_json) if features_json is not None else RoleHintSpec()
     return RoleHintSpec(
-        confounder_cols=_dedup_names((*json_spec.confounder_cols, *(confounder_cols or ()))),
-        modifier_cols=_dedup_names((*json_spec.modifier_cols, *(modifier_cols or ()))),
+        confounder_cols=_dedup_names((*json_spec.confounder_cols, *_dedup_names(confounder_cols))),
+        modifier_cols=_dedup_names((*json_spec.modifier_cols, *_dedup_names(modifier_cols))),
     )
 
 

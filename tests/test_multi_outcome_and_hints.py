@@ -476,7 +476,7 @@ def test_survival_time_unit_invariance_cox_recovery_and_inference():
     torch.testing.assert_close(ol_s, ol_d, atol=2e-5, rtol=2e-5)
     torch.testing.assert_close(pl_s, pl_d, atol=2e-5, rtol=2e-5)
 
-    # Cross-fitted orthogonal Cox ATE + BLP inference
+    # A log HR prediction does not license AIPW intervals or a BLP test on censored times.
     pred_fn = inf.tabular_pfn_predictor(model, "cpu", outcome_type="survival", role_hints=hints)
     cpred, details = inf.pfn_cohort_prediction(
         pred_fn,
@@ -491,10 +491,21 @@ def test_survival_time_unit_invariance_cox_recovery_and_inference():
         outcome_type="survival",
         event_ctx=coh["event_ctx"],
     )
-    assert cpred.ate is not None and np.isfinite(cpred.ate) and cpred.ate < 0.0
-    assert cpred.ate_lo is not None and cpred.ate_hi is not None and cpred.ate_lo < cpred.ate < cpred.ate_hi
-    assert np.isfinite(details["aipw"]["ate_stderr"]) and details["aipw"]["ate_stderr"] > 0.0
-    assert details["blp"]["status"] == "ok" and np.isfinite(details["blp"]["beta2_heterogeneity"])
+    assert cpred.ate is None and cpred.ate_lo is None and cpred.ate_hi is None
+    assert np.isfinite(cpred.cate).all() and cpred.cate.mean() < 0
+    assert details == {"estimand": "conditional_log_hazard_ratio", "inference": "prediction_only"}
+
+
+def test_binary_checkpoint_warns_about_nonbinary_predictions():
+    model = SparseTabularCausalPFN(_small_multi_cfg(enable_multi_outcome=False)).eval()
+    rng = np.random.default_rng(31)
+    with torch.inference_mode(), pytest.warns(UserWarning, match="multi-outcome conditioning disabled"):
+        model.condition(
+            torch.tensor(rng.normal(size=(50, 20)), dtype=torch.float32),
+            (torch.arange(50) % 2).float(),
+            torch.tensor(rng.normal(size=50), dtype=torch.float32),
+            outcome_type="continuous",
+        )
 
 
 def test_loss_balance_across_outcomes_and_propensity_grad_isolation():

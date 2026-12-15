@@ -774,7 +774,8 @@ def _train_locked(directory, steps, device, save_every, settings, cfg, resume_ov
 
 
 def _ridge_t_learner_cate(
-    context_rows, query_rows, *, alphas=(1.0, 10.0, 100.0, 1000.0, 10000.0)
+    context_rows, query_rows, *, alphas=(1.0, 10.0, 100.0, 1000.0, 10000.0),
+    continuous_y=None,
 ):
     """Observational LOO-CV Ridge T-learner baseline on structured patient summaries.
 
@@ -784,7 +785,10 @@ def _ridge_t_learner_cate(
     x_ctx = np.asarray([patient_summary_vector(r) for r in context_rows], dtype=np.float64)
     x_q = np.asarray([patient_summary_vector(r) for r in query_rows], dtype=np.float64)
     t_ctx = np.asarray([r["treatment_indicator"] for r in context_rows], dtype=np.int64)
-    y_ctx = np.asarray([r["outcome_indicator"] for r in context_rows], dtype=np.float64)
+    binary = continuous_y is None
+    y_ctx = np.asarray(
+        [r["outcome_indicator"] for r in context_rows] if binary else continuous_y, dtype=np.float64
+    )
 
     mean = x_ctx.mean(axis=0)
     std = x_ctx.std(axis=0)
@@ -801,10 +805,10 @@ def _ridge_t_learner_cate(
         mask = t_ctx == arm
         n_arm = int(mask.sum())
         if n_arm == 0:
-            preds.append(np.full(len(query_rows), 0.5, dtype=np.float64))
+            preds.append(np.full(len(query_rows), 0.5 if binary else y_ctx.mean(), dtype=np.float64))
             continue
         if n_arm < 3:
-            rate = (y_ctx[mask].sum() + 0.5) / (n_arm + 1.0)
+            rate = (y_ctx[mask].sum() + 0.5) / (n_arm + 1.0) if binary else y_ctx[mask].mean()
             preds.append(np.full(len(query_rows), rate, dtype=np.float64))
             continue
         xa = np.hstack([np.ones((n_arm, 1)), z_ctx[mask]])
@@ -825,7 +829,8 @@ def _ridge_t_learner_cate(
             if loo_mse < best_loo:
                 best_loo = loo_mse
                 best_coef = coef
-        preds.append(np.clip(xq @ best_coef, 0.0, 1.0))
+        pred = xq @ best_coef
+        preds.append(np.clip(pred, 0.0, 1.0) if binary else pred)
     return preds[1] - preds[0]
 
 
@@ -851,7 +856,6 @@ def _aggregate_eval(records):
     true_ites = np.concatenate([r["true_ite"] for r in records])
     arm_errors = np.concatenate([r["arm_err"] for r in records])
     arm_mean_errs = np.concatenate([r["arm_mean_err"] for r in records])
-    ridge_errs = np.concatenate([r["ridge_err"] for r in records])
     ate_errs = np.array([float(np.mean(r["pred_ite"]) - np.mean(r["true_ite"])) for r in records])
     within_corrs = [
         c for r in records if (c := _safe_corr(r["pred_ite"], r["true_ite"], pearsonr)) is not None
@@ -861,7 +865,6 @@ def _aggregate_eval(records):
         studies=len(records),
         query_patients=int(len(true_ites)),
         risk_rmse=float(np.sqrt(np.mean(arm_errors**2))),
-        risk_brier=float(np.mean(arm_errors**2)),
         cate_rmse=float(np.sqrt(np.mean((pred_ites - true_ites) ** 2))),
         ate_rmse=float(np.sqrt(np.mean(ate_errs**2))),
         ate_bias=float(np.mean(ate_errs)),
@@ -870,8 +873,12 @@ def _aggregate_eval(records):
         mean_within_study_cate_pearson=float(np.mean(within_corrs)) if within_corrs else None,
         arm_mean_cate_rmse=float(np.sqrt(np.mean(arm_mean_errs**2))),
         zero_cate_rmse=float(np.sqrt(np.mean(true_ites**2))),
-        linear_t_learner_cate_rmse=float(np.sqrt(np.mean(ridge_errs**2))),
     )
+    if all(r.get("outcome_type", "binary") == "binary" for r in records):
+        out["risk_brier"] = float(np.mean(arm_errors**2))
+    if all(r["ridge_err"] is not None for r in records):
+        ridge_errs = np.concatenate([r["ridge_err"] for r in records])
+        out["linear_t_learner_cate_rmse"] = float(np.sqrt(np.mean(ridge_errs**2)))
     if prop_errs:
         all_pe = np.concatenate(prop_errs)
         out["propensity_rmse"] = float(np.sqrt(np.mean(all_pe**2)))

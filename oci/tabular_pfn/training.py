@@ -26,7 +26,7 @@ from .model import (
     TabularModelConfig,
     checkpoint_format_version,
 )
-from .outcomes import sample_training_role_hints
+from .outcomes import evaluation_scale, sample_training_role_hints
 from .prior import DGP_FAMILIES, ROLE_TO_ID, PriorConfig, sample_tabular_study
 
 #: Small-P monitor (runs when the prior has a program library): studies per evaluation and the
@@ -39,6 +39,8 @@ SMALL_P_MONITOR_MAX_P = 5
 #: ``selection`` purpose, disjoint from the main and small-P monitors.
 LARGE_CONTEXT_MONITOR_SEED_OFFSET = 384
 LARGE_CONTEXT_MONITOR_MAX_STUDIES = 128
+GRAD_PROBE_SEED_OFFSET = SMALL_P_MONITOR_SEED_OFFSET + SMALL_P_MONITOR_STUDIES
+GRAD_PROBE_MAX_STUDIES = LARGE_CONTEXT_MONITOR_SEED_OFFSET - GRAD_PROBE_SEED_OFFSET
 #: P buckets of ``evaluate_tabular``'s ``by_p_bucket`` (inclusive upper bounds).
 P_BUCKETS = (("p_le_5", 5), ("p_6_20", 20), ("p_21_200", 200), ("p_gt_200", None))
 
@@ -86,9 +88,15 @@ def _sample_episode_worker(args):
             seed, n_ctx + n_q, library=load_library(prior.library_path), max_p=SMALL_P_MONITOR_MAX_P,
             prior=prior,
         )
-    return sample_tabular_study(
+    episode = sample_tabular_study(
         seed, n_ctx + n_q, num_features=num_features, prior=prior, family=family
     )
+    # Preserve the global draw identity when distributing studies across ranks.
+    if prior.role_hint_prob > 0.0 and prior.design_split == "train":
+        episode["role_hints"] = sample_training_role_hints(
+            episode["roles"], np.random.default_rng([int(seed), 0x48494E54]), prob=prior.role_hint_prob
+        )
+    return episode
 
 
 def p_bucket(p: int) -> str:
@@ -511,6 +519,7 @@ def evaluate_tabular(
     pb_arm_sq: dict[str, list[np.ndarray]] = {}
     pb_auc: dict[str, list[float]] = {}
     otype_norm_sq: dict[str, list[np.ndarray]] = {}
+    otype_raw_sq: dict[str, list[np.ndarray]] = {}
     otype_wr: dict[str, list[float]] = {}
     hinted_norm_sq: list[np.ndarray] = []
     unhinted_matched_norm_sq: list[np.ndarray] = []
@@ -564,9 +573,10 @@ def evaluate_tabular(
         cate_np = p1_np - p0_np
         e_np = prop_logits.float().sigmoid().cpu().numpy()
 
-        norm_s = float(scale.outcome_norm_scale().item())
+        norm_s = evaluation_scale(otype, y_ctx)
         norm_sq_i = ((cate_np - tcate_q) / max(norm_s, 1e-4)) ** 2
         otype_norm_sq.setdefault(otype, []).append(norm_sq_i)
+        otype_raw_sq.setdefault(otype, []).append((cate_np - tcate_q) ** 2)
         if not ep["meta"]["is_null_hte"] and cate_np.std() > 1e-8 and tcate_q.std() > 1e-8:
             otype_wr.setdefault(otype, []).append(float(np.corrcoef(cate_np, tcate_q)[0, 1]))
         if want_hint_diag and idx_ep <= 8:
@@ -603,7 +613,8 @@ def evaluate_tabular(
 
         cohort = f"study_{idx_ep:05d}"
         harness_truths[cohort] = CohortTruth(
-            cohort_id=cohort, true_ite=tcate_q, true_y0=t0_q, true_y1=t1_q, true_prop=te_q
+            cohort_id=cohort, true_ite=tcate_q, true_y0=t0_q, true_y1=t1_q, true_prop=te_q,
+            outcome_type=otype, outcome_scale=norm_s,
         )
         harness_preds.append(
             CohortPrediction(cohort_id=cohort, method="tabular_pfn", cate=cate_np,
@@ -746,6 +757,7 @@ def evaluate_tabular(
         out["by_outcome_type"] = {
             ot: {
                 "studies": len(sq_list),
+                "cate_rmse": float(np.sqrt(np.mean(np.concatenate(otype_raw_sq[ot])))),
                 "norm_cate_rmse": float(np.sqrt(np.mean(np.concatenate(sq_list)))),
                 "within_study_cate_pearson": float(np.mean(otype_wr[ot])) if otype_wr.get(ot) else 0.0,
             }
@@ -758,7 +770,9 @@ def evaluate_tabular(
         )
     scored = score_cohorts(harness_preds, harness_truths)
     # Additive risk-difference-scale null diagnostics (the keys above keep the structural flag).
-    pfn_rows = [r for r in scored if r["method"] == "tabular_pfn"]
+    pfn_rows = [
+        r for r in scored if r["method"] == "tabular_pfn" and r["outcome_type"] == "binary"
+    ]
     out.update(risk_difference_heterogeneity_metrics(pfn_rows, structural_null))
     for group_key, position in (("by_family", 0), ("by_p_bucket", 1)):
         for name, metrics in out[group_key].items():
@@ -939,8 +953,9 @@ def probe_gradient_balance(
         for g_t, (lo, hi, _) in zip(gs, offsets, strict=True):
             if g_t is not None:
                 arr = g_t.detach().float().cpu().numpy().reshape(-1)
-                if np.all(np.isfinite(arr)):
-                    out_v[lo:hi] = arr
+                if not np.isfinite(arr).all():
+                    raise FloatingPointError("Non-finite gradient in the loss-balance probe")
+                out_v[lo:hi] = arr
         return out_v
 
     def _stats_from_vecs(vecs: dict[str, np.ndarray], mask: np.ndarray | None = None) -> dict[str, float]:
@@ -1215,7 +1230,8 @@ def run_tabular_training(
                 for line in fh:
                     if "eval_cate_rmse" in line:
                         try:
-                            val_c = float(json.loads(line)["eval_cate_rmse"])
+                            logged = json.loads(line)
+                            val_c = float(logged.get("eval_norm_cate_rmse", logged["eval_cate_rmse"]))
                             if math.isfinite(val_c) and val_c < best_cate:
                                 best_cate = val_c
                         except Exception:
@@ -1243,6 +1259,14 @@ def run_tabular_training(
 
     if stop_at_step is not None and end_step <= start_step:
         raise ValueError("stop_at_step must be after the loaded checkpoint")
+    if not 0 <= grad_probe_studies <= GRAD_PROBE_MAX_STUDIES:
+        raise ValueError(f"grad_probe_studies must be in [0, {GRAD_PROBE_MAX_STUDIES}] within the selection tier")
+    if grad_probe_studies and eval_studies > GRAD_PROBE_SEED_OFFSET:
+        raise ValueError("The main evaluation would overlap the gradient probe selection seeds")
+    if (prior.continuous_outcome_prob or prior.survival_outcome_prob) and not model.cfg.enable_multi_outcome:
+        raise ValueError("Nonbinary training requires enable_multi_outcome=True")
+    if prior.role_hint_prob and not model.cfg.enable_role_hints:
+        raise ValueError("Training with role hints requires enable_role_hints=True")
     group.sync_model(model)
     settings["world_size"] = group.size
     settings["study_assignment"] = "largest_first" if group.size > 1 else "sequential"
@@ -1292,6 +1316,7 @@ def run_tabular_training(
             model.train()
             optimizer.zero_grad(set_to_none=True)
             acc = {
+                "invalid_studies": 0,
                 "loss": 0.0,
                 "outcome_loss": 0.0,
                 "cate_loss": 0.0,
@@ -1310,7 +1335,7 @@ def run_tabular_training(
             }
             p_list, n_list = [], []
 
-            for ep_idx, ep in enumerate(episodes):
+            for ep in episodes:
                 n_ctx = len(ep["t"]) - query_size
                 otype = str(ep["meta"].get("outcome_type", "binary"))
                 p_list.append(ep["meta"]["p"])
@@ -1339,16 +1364,7 @@ def run_tabular_training(
                 t_prop = torch.from_numpy(ep["true_propensity"][n_ctx:]).to(dev)
                 roles = torch.from_numpy(ep["roles"]).to(dev)
 
-                rh = None
-                if model.cfg.enable_role_hints and prior.role_hint_prob > 0.0:
-                    hint_rng = np.random.default_rng(
-                        (seed * 1_000_003 + step * 97 + group.rank * 31 + ep_idx) & 0xFFFFFFFF
-                    )
-                    rh_np = sample_training_role_hints(
-                        ep["roles"], hint_rng, prob=prior.role_hint_prob
-                    )
-                    if rh_np is not None:
-                        rh = torch.from_numpy(rh_np).to(dev)
+                rh = ep.get("role_hints") if model.cfg.enable_role_hints else None
 
                 out_logits, prop_logits, scale, mem = model(
                     X_ctx,
@@ -1378,15 +1394,19 @@ def run_tabular_training(
                     acc["loss"] += float(loss.item()) / grad_accum_steps
                     for k, v in comps.items():
                         acc[k] = acc.get(k, 0.0) + float(v.item()) / grad_accum_steps
+                else:
+                    acc["invalid_studies"] += 1
                 del ep, X_ctx, M_ctx, t_ctx, y_ctx, ev_ctx, X_q, M_q, oracle, t_prop, roles, rh
                 del out_logits, prop_logits, scale, mem, loss, comps
             del episodes
 
             group.sum_gradients(model.parameters(), dev)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            metrics = group.metrics(dev, acc, {"mean_n_ctx": n_list, "mean_p": p_list})
+            if metrics["invalid_studies"]:
+                raise FloatingPointError(f"Nonfinite training loss at step {step} in {metrics['invalid_studies']} studies")
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
             optimizer.step()
 
-            metrics = group.metrics(dev, acc, {"mean_n_ctx": n_list, "mean_p": p_list})
             need_eval = eval_every > 0 and (step % eval_every == 0 or step == steps)
             need_save = save_every > 0 and (step % save_every == 0 or step == steps)
             need_save |= (recovery_every > 0 and step % recovery_every == 0) or step == stop_at_step
@@ -1453,7 +1473,9 @@ def run_tabular_training(
                         query_size=min(int(query_size), 64),
                         num_features=min(int(eval_num_features), 128) if eval_num_features is not None else 128,
                         prior=prior,
-                        seed=900_001 + int(step),
+                        # Keep the same study draws across checkpoints, inside the
+                        # registered selection range between small-P and large-N.
+                        seed=(selection_episode_seeds(GRAD_PROBE_SEED_OFFSET + 1)[-1] - 1) // 2,
                     )
                     row.update(flatten_grad_probe_metrics(gp, "eval_grad/"))
                 sel_metric = float(ev.get("norm_cate_rmse", ev["cate_rmse"]))

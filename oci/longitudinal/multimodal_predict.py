@@ -21,6 +21,7 @@ from oci.tabular_pfn.outcomes import (
     format_prediction_columns,
     merge_role_hint_specs,
     normalize_outcome_type,
+    reserved_feature_columns,
     validate_context_outcome,
 )
 
@@ -30,7 +31,7 @@ def _normalize_col_list(cols: Sequence[str] | None) -> list[str]:
         return []
     out: list[str] = []
     seen: set[str] = set()
-    for raw in cols:
+    for raw in (cols,) if isinstance(cols, str) else cols:
         for part in str(raw).split(","):
             name = part.strip()
             if not name or name in seen:
@@ -77,8 +78,8 @@ def _read_inputs(
         features_json=features_json,
     )
     requested_tab = _normalize_col_list(tabular_cols)
-    reserved = {"patient_id", *ctx_labels}
-    bad_reserved = [c for c in requested_tab if c in reserved]
+    reserved = reserved_feature_columns("patient_id", treatment_col, outcome_col, time_col, event_col)
+    bad_reserved = [c for c in (*requested_tab, *hint_spec.all_cols) if c in reserved]
     if bad_reserved:
         raise ValueError(f"Tabular feature columns cannot include ID/label columns: {', '.join(bad_reserved)}")
     # Modality list columns are already handled through the multimodal pipeline.
@@ -93,10 +94,11 @@ def _read_inputs(
     tab_cols = list(requested_tab)
     if not hint_spec.is_empty:
         for c in hint_spec.all_cols:
-            if c in reserved or c in MODALITIES or c in tab_cols:
+            if c in MODALITIES:
+                raise ValueError(f"Role hints require a scalar baseline column, got modality {c!r}")
+            if c in tab_cols:
                 continue
-            if c in ctx_names:
-                tab_cols.append(c)
+            tab_cols.append(c)
 
     if tab_cols:
         missing_ctx = [c for c in tab_cols if c not in ctx_names]
@@ -165,6 +167,7 @@ def _read_inputs(
         n_ctx=len(t),
         context_ids=ids[0],
         query_ids=ids[1],
+        outcome_type=otype,
     )
     inputs = CohortInputs(
         spec,

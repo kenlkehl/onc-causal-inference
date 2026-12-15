@@ -3448,7 +3448,7 @@ def evaluate_on_v23(
     by_otype_norm_sq: dict[str, list[np.ndarray]] = {}
     by_otype_wr: dict[str, list[float]] = {}
     from oci.evaluation.cate_metrics import CohortPrediction, CohortTruth, score_cohorts, summarize
-    from oci.tabular_pfn.outcomes import cox_arm_log_hazard_centers
+    from oci.tabular_pfn.outcomes import cox_arm_log_hazard_centers, evaluation_scale
 
     harness_preds: list = []
     harness_truths: dict = {}
@@ -3544,7 +3544,7 @@ def evaluate_on_v23(
             arm_ite = p1_bar - p0_bar
 
         err_c = (pred_ite - true_ite) ** 2
-        norm_s = float(sc.outcome_norm_scale().item())
+        norm_s = evaluation_scale(ep_otype, y_np)
         by_otype_norm_sq.setdefault(ep_otype, []).append(((pred_ite - true_ite) / max(norm_s, 1e-4)) ** 2)
         sq_cate.append(err_c)
         sq_zero.append(true_ite ** 2)
@@ -3555,7 +3555,7 @@ def evaluate_on_v23(
         all_pred_ite.append(pred_ite)
         all_true_ite.append(true_ite)
         cohort = f"study_{i:05d}"
-        oscale = float(np.std(y_np)) if ep_otype == "continuous" and float(np.std(y_np)) > 1e-3 else 1.0
+        oscale = norm_s
         harness_truths[cohort] = CohortTruth(
             cohort_id=cohort,
             true_ite=true_ite,
