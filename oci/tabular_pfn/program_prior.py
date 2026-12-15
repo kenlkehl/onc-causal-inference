@@ -711,7 +711,7 @@ def sample_library_program(library: Library, rng: np.random.Generator, *, max_tr
 
 
 def sample_small_p_monitor_study(seed: int, n_total: int, *, library: Library, max_p: int = 5,
-                                 max_tries: int = 500) -> dict:
+                                 max_tries: int = 500, prior: PriorConfig | None = None) -> dict:
     """A small-P monitor study: a named program with at most ``max_p`` columns (half of the
     draws, uniformly over such programs) or a grammar program with at most ``max_p`` columns
     (rejection sampled), simulated without padding. ``meta["family"]`` is ``"named:<macro>"``
@@ -736,6 +736,15 @@ def sample_small_p_monitor_study(seed: int, n_total: int, *, library: Library, m
     else:
         meta.update(family=f"{NAMED_PREFIX}{label}", source="named", macro=label)
     meta.update(library_sha256=library.sha256, monitor="small_p")
+    if (
+        prior is not None
+        and meta.get("outcome_type", "binary") == "binary"
+        and (prior.continuous_outcome_prob > 0.0 or prior.survival_outcome_prob > 0.0)
+    ):
+        from .prior import convert_study_outcome, sample_outcome_type
+
+        otype = sample_outcome_type(prior, rng)
+        study = convert_study_outcome(study, otype, rng)
     return study
 
 

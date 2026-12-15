@@ -102,6 +102,9 @@ SECONDARY_METRICS: tuple[str, ...] = (
     "false_het_sd",
     "risk_rmse",
     "prop_rmse",
+    "cate_nrmse",
+    "centered_nrmse",
+    "ate_nabs",
     "cate_coverage",
     "cate_interval_width",
     "ate_estimate_abs",
@@ -197,6 +200,12 @@ class CohortTruth:
     ``ate_target`` is the estimand of a cohort-level ATE estimate (for example
     the mean true ITE over the context rows an AIPW estimate is computed on);
     it defaults to the mean true ITE over the query rows.
+
+    ``outcome_type`` is ``"binary"`` (default), ``"continuous"``, or ``"survival"``
+    (Cox log-hazard). ``outcome_scale`` is an optional positive scale used for
+    scale-normalized metrics (``cate_nrmse``, ``centered_nrmse``, ``ate_nabs``,
+    and cross-scale ``pooled_het_skill``); defaults to ``1.0`` (exact legacy
+    scale for binary and Cox log-hazard cohorts).
     """
 
     cohort_id: str
@@ -205,6 +214,8 @@ class CohortTruth:
     true_y1: np.ndarray | None = None
     true_prop: np.ndarray | None = None
     ate_target: float | None = None
+    outcome_type: str = "binary"
+    outcome_scale: float | None = None
 
     def __post_init__(self) -> None:
         ite = _as_vector(self.true_ite, name="true_ite")
@@ -214,6 +225,15 @@ class CohortTruth:
             object.__setattr__(
                 self, name, _optional_vector(getattr(self, name), name=name, length=n)
             )
+        otype = str(self.outcome_type)
+        if otype not in ("binary", "continuous", "survival"):
+            raise ValueError(f"Unsupported outcome_type {otype!r}")
+        object.__setattr__(self, "outcome_type", otype)
+        if self.outcome_scale is not None:
+            sc = float(self.outcome_scale)
+            if not np.isfinite(sc) or sc <= 0.0:
+                raise ValueError(f"outcome_scale must be positive and finite, got {self.outcome_scale!r}")
+            object.__setattr__(self, "outcome_scale", sc)
 
 
 def _correlation(left: np.ndarray, right: np.ndarray, *, rank: bool) -> float:
@@ -255,19 +275,30 @@ def cohort_metrics(
     centered_error = (p - p.mean()) - (t - t.mean())
     pred_sd = float(p.std())
     true_sd = float(t.std())
-    null_cohort = true_sd <= null_tol
-    collapsed = pred_sd < collapse_tol
+    scale = float(truth.outcome_scale) if truth.outcome_scale is not None else 1.0
+    eff_null_tol = null_tol * scale if truth.outcome_type == "continuous" else null_tol
+    eff_collapse_tol = collapse_tol * scale if truth.outcome_type == "continuous" else collapse_tol
+    null_cohort = true_sd <= eff_null_tol
+    collapsed = pred_sd < eff_collapse_tol
+    cate_rmse = float(np.sqrt(np.mean(error**2)))
+    centered_rmse = float(np.sqrt(np.mean(centered_error**2)))
+    ate_abs = float(abs(p.mean() - t.mean()))
     out: dict[str, Any] = {
         "cohort_id": prediction.cohort_id,
         "method": prediction.method,
         "corpus_id": prediction.cluster,
         "dgp_id": prediction.dgp_id,
+        "outcome_type": truth.outcome_type,
+        "outcome_scale": scale,
         "n": int(p.shape[0]),
         "cate_mse": float(np.mean(error**2)),
-        "cate_rmse": float(np.sqrt(np.mean(error**2))),
-        "centered_rmse": float(np.sqrt(np.mean(centered_error**2))),
+        "cate_rmse": cate_rmse,
+        "centered_rmse": centered_rmse,
+        "cate_nrmse": float(cate_rmse / scale),
+        "centered_nrmse": float(centered_rmse / scale),
         "ate_bias": float(p.mean() - t.mean()),
-        "ate_abs": float(abs(p.mean() - t.mean())),
+        "ate_abs": ate_abs,
+        "ate_nabs": float(ate_abs / scale),
         "pred_mean": float(p.mean()),
         "pred_sd": pred_sd,
         "true_sd": true_sd,
@@ -279,6 +310,8 @@ def cohort_metrics(
         "het_skill": None,
         "het_sse": None,
         "het_sst": None,
+        "het_sse_norm": None,
+        "het_sst_norm": None,
         "false_het_sd": None,
     }
     if null_cohort:
@@ -287,6 +320,8 @@ def cohort_metrics(
         denominator = float(np.sum((t - t.mean()) ** 2))
         out["het_sse"] = float(np.sum(centered_error**2))
         out["het_sst"] = denominator
+        out["het_sse_norm"] = float(out["het_sse"] / (scale * scale))
+        out["het_sst_norm"] = float(denominator / (scale * scale))
         out["het_skill"] = float(1.0 - out["het_sse"] / denominator)
         if collapsed:
             out["pearson"] = 0.0
@@ -297,15 +332,17 @@ def cohort_metrics(
 
     if prediction.mu0 is not None and prediction.mu1 is not None:
         if truth.true_y0 is not None and truth.true_y1 is not None:
-            out["risk_rmse"] = float(
-                np.sqrt(
-                    0.5
-                    * (
-                        np.mean((prediction.mu0 - truth.true_y0) ** 2)
-                        + np.mean((prediction.mu1 - truth.true_y1) ** 2)
-                    )
-                )
-            )
+            if truth.outcome_type == "survival":
+                # Cox log-hazards are identifiable up to a global additive constant; compare
+                # arm-averaged centered log-hazards so arbitrary baseline offsets do not penalize.
+                p_center = 0.5 * (float(prediction.mu0.mean()) + float(prediction.mu1.mean()))
+                t_center = 0.5 * (float(truth.true_y0.mean()) + float(truth.true_y1.mean()))
+                e0 = (prediction.mu0 - p_center) - (truth.true_y0 - t_center)
+                e1 = (prediction.mu1 - p_center) - (truth.true_y1 - t_center)
+            else:
+                e0 = prediction.mu0 - truth.true_y0
+                e1 = prediction.mu1 - truth.true_y1
+            out["risk_rmse"] = float(np.sqrt(0.5 * (np.mean(e0**2) + np.mean(e1**2))))
     if prediction.prop is not None and truth.true_prop is not None:
         out["prop_rmse"] = float(np.sqrt(np.mean((prediction.prop - truth.true_prop) ** 2)))
     if prediction.cate_lo is not None and prediction.cate_hi is not None:
@@ -606,8 +643,14 @@ def aggregate_pooled_skill(
     }
     if not usable:
         return result
-    sse = np.asarray([float(r["het_sse"]) for r in usable], dtype=np.float64)
-    sst = np.asarray([float(r["het_sst"]) for r in usable], dtype=np.float64)
+    use_norm = (
+        len({str(r.get("outcome_type", "binary")) for r in usable}) > 1
+        or any(float(r.get("outcome_scale", 1.0)) != 1.0 for r in usable)
+    ) and all(r.get("het_sse_norm") is not None and r.get("het_sst_norm") is not None for r in usable)
+    sse_key = "het_sse_norm" if use_norm else "het_sse"
+    sst_key = "het_sst_norm" if use_norm else "het_sst"
+    sse = np.asarray([float(r[sse_key]) for r in usable], dtype=np.float64)
+    sst = np.asarray([float(r[sst_key]) for r in usable], dtype=np.float64)
     clusters = _cluster_index(usable)
     result["mean"] = float(1.0 - sse.sum() / sst.sum())
     result["clusters"] = len(clusters)
@@ -650,12 +693,24 @@ def paired_pooled_skill_difference(
         if method in by_method:
             by_method[method][str(record["cohort_id"])] = record
     paired = []
+    shared_pairs = []
     for cohort in sorted(set(by_method[method_a]) & set(by_method[method_b])):
         a, b = by_method[method_a][cohort], by_method[method_b][cohort]
         if a.get("het_sse") is None or b.get("het_sse") is None:
             continue
+        shared_pairs.append((cohort, a, b))
+    use_norm = (
+        len({str(a.get("outcome_type", "binary")) for _, a, _ in shared_pairs}) > 1
+        or any(float(a.get("outcome_scale", 1.0)) != 1.0 for _, a, _ in shared_pairs)
+    ) and all(
+        a.get("het_sse_norm") is not None and b.get("het_sse_norm") is not None and a.get("het_sst_norm") is not None
+        for _, a, b in shared_pairs
+    )
+    sse_key = "het_sse_norm" if use_norm else "het_sse"
+    sst_key = "het_sst_norm" if use_norm else "het_sst"
+    for cohort, a, b in shared_pairs:
         paired.append({"cohort_id": cohort, "corpus_id": a.get("corpus_id"), "dgp_id": a.get("dgp_id"),
-                       "gain": float(b["het_sse"]) - float(a["het_sse"]), "het_sst": float(a["het_sst"]),
+                       "gain": float(b[sse_key]) - float(a[sse_key]), "het_sst": float(a[sst_key]),
                        **_program_tags(a, program_key)})
     result: dict[str, Any] = {
         "metric": "pooled_het_skill", "method_a": method_a, "method_b": method_b,
@@ -783,6 +838,25 @@ def summarize(
                 entry[metric] = aggregate(rows, metric, n_boot=n_boot, seed=seed, program_key=program_key)
         summary[method] = entry
     return summary
+
+
+def summarize_by_outcome_type(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    metrics: Sequence[str] = PRIMARY_METRICS + SECONDARY_METRICS,
+    n_boot: int = DEFAULT_N_BOOT,
+    seed: int = 0,
+    program_key: str | None = None,
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """Per-outcome-type :func:`summarize` tables so binary, continuous, and survival cohorts are
+    always inspectable on their native scales without cross-scale pooling."""
+    by_otype: dict[str, list[Mapping[str, Any]]] = {}
+    for record in records:
+        by_otype.setdefault(str(record.get("outcome_type", "binary")), []).append(record)
+    return {
+        otype: summarize(rows, metrics=metrics, n_boot=n_boot, seed=seed, program_key=program_key)
+        for otype, rows in sorted(by_otype.items())
+    }
 
 
 def _format_aggregate(value: Mapping[str, Any] | None) -> str:

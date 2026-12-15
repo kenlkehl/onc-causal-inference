@@ -91,10 +91,29 @@ class BaselineSuite:
 
     def predict(self, inputs: CohortInputs) -> list[CohortPrediction]:
         X_ctx, X_q, _, _ = self.featurizer.featurize(inputs)
-        return predict_matrices(self.baselines, X_ctx, inputs.t_ctx, inputs.y_ctx, X_q, inputs.spec)
+        return predict_matrices(
+            self.baselines,
+            X_ctx,
+            inputs.t_ctx,
+            inputs.y_ctx,
+            X_q,
+            inputs.spec,
+            outcome_type=inputs.outcome_type,
+            event_ctx=inputs.event_ctx,
+        )
 
 
-def predict_matrices(baselines, X_ctx, t_ctx, y_ctx, X_q, spec) -> list[CohortPrediction]:
+def predict_matrices(
+    baselines,
+    X_ctx,
+    t_ctx,
+    y_ctx,
+    X_q,
+    spec,
+    *,
+    outcome_type: str = "binary",
+    event_ctx: np.ndarray | None = None,
+) -> list[CohortPrediction]:
     """Every baseline fitted on one cohort's featurized context rows and evaluated on its query rows."""
 
     return [
@@ -108,6 +127,8 @@ def predict_matrices(baselines, X_ctx, t_ctx, y_ctx, X_q, spec) -> list[CohortPr
             corpus_id=spec.cluster_key,
             dgp_id=spec.dgp_key,
             seed=spec.seed(),
+            outcome_type=outcome_type,
+            event_ctx=event_ctx,
         )
         for baseline in baselines
     ]

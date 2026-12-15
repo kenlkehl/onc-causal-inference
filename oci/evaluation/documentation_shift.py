@@ -99,7 +99,12 @@ def documentation_view(inputs: CohortInputs, view: str) -> CohortInputs:
         for key in MODALITIES:
             row[key] = _clock(row[key])
         row["clinical_text"] = "\n\n<new_note>\n\n".join(n["text"] for n in row["notes"])
-    return replace(inputs, patients=pd.DataFrame(rows, columns=INPUT_COLUMNS))
+    pat_df = pd.DataFrame(rows, columns=INPUT_COLUMNS)
+    if inputs.tabular_cols:
+        extra = [c for c in inputs.tabular_cols if c in inputs.patients.columns and c not in pat_df.columns]
+        if extra:
+            pat_df = pd.concat([pat_df, inputs.patients[extra].reset_index(drop=True)], axis=1)
+    return replace(inputs, patients=pat_df)
 
 
 class DocumentationShiftMethod(MultimodalTabularPFNMethod):

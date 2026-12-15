@@ -42,11 +42,16 @@ from heldout_bench.render import RenderSettings, RenderedPatient, render_corpus
 from heldout_bench.scaffold import NotePlan, build_plan
 from heldout_bench.schema import (
     EXPORT_SCHEMA,
+    EXPORT_SCHEMA_V2,
+    EXPORT_SCHEMAS,
     FORBIDDEN_INPUT_PREFIXES,
+    HINTS_DIR,
     INPUT_COLUMNS,
     LABEL_COLUMNS,
     NOTE_SEPARATOR,
     SEALED_MARKER,
+    SURVIVAL_LABEL_COLUMNS,
+    TABULAR_SIDECAR_FILE,
 )
 from heldout_bench.modalities import RecordWorld, notes_only_table, sample_records, modality_columns
 from heldout_bench.transport import ChatClient
@@ -254,6 +259,133 @@ def check_input_frame(columns: list[str]) -> None:
     bad = [c for c in columns if c not in INPUT_COLUMNS or c.lower().startswith(FORBIDDEN_INPUT_PREFIXES)]
     if bad:
         raise ExportError(f"input columns outside the allow-list: {bad}")
+
+
+def check_tabular_sidecar_columns(columns: list[str]) -> None:
+    if "patient_id" not in columns:
+        raise ExportError(f"{TABULAR_SIDECAR_FILE} must contain 'patient_id'")
+    bad = [c for c in columns if c.lower().startswith(FORBIDDEN_INPUT_PREFIXES)]
+    if bad:
+        raise ExportError(f"{TABULAR_SIDECAR_FILE} contains forbidden oracle-like columns: {bad}")
+    overlap = [c for c in columns if c != "patient_id" and c in INPUT_COLUMNS]
+    if overlap:
+        raise ExportError(f"{TABULAR_SIDECAR_FILE} overlaps patients.parquet columns: {overlap}")
+
+
+def build_prestructured_tabular(
+    world_table: pd.DataFrame,
+    generator: str,
+    context_key: str,
+    rng: np.random.Generator,
+    *,
+    missing_rate: float = 0.08,
+) -> pd.DataFrame:
+    """Build a strictly non-oracle pre-structured baseline covariate table (``tabular.parquet``).
+
+    Uses ``heldout_bench.program_schema.documented_records`` so only documented, observable
+    patient-level baseline clinical variables appear (never ``latent_*``, ``doc_*``, ``true_*``,
+    or ``oracle_*`` columns), with mild MCAR partial missingness on numeric columns.
+    """
+    from heldout_bench.program_schema import documented_records
+
+    base = world_table.drop(columns=["is_query"], errors="ignore").reset_index(drop=True)
+    doc_df = documented_records(base, generator, context_key)
+    keep_cols = [
+        c
+        for c in doc_df.columns
+        if not str(c).lower().startswith(FORBIDDEN_INPUT_PREFIXES) and c not in INPUT_COLUMNS
+    ]
+    out = pd.DataFrame({"patient_id": base["patient_id"].astype(str).to_numpy()})
+    for col in keep_cols:
+        vals = doc_df[col].to_numpy(dtype=np.float64, copy=True)
+        if missing_rate > 0.0 and np.isfinite(vals).all() and np.unique(vals).size > 2:
+            col_miss = float(rng.uniform(0.0, missing_rate))
+            if col_miss > 0.0:
+                mask = rng.random(len(vals)) < col_miss
+                if not mask.all():
+                    vals[mask] = np.nan
+        out[col] = vals
+    out = out.sort_values("patient_id").reset_index(drop=True)
+    check_tabular_sidecar_columns(list(out.columns))
+    return out
+
+
+def _draw_modifier_sources(spec: Any) -> set[str]:
+    if not isinstance(spec, dict):
+        return set()
+    names: set[str] = set()
+    src = spec.get("source")
+    if isinstance(src, str) and src not in {"bands", "index", "albumin_x_ed"} and "_x_" not in src:
+        names.add(src)
+    if src == "albumin_x_ed":
+        names.update({"albumin", "ed_visits_90"})
+    if isinstance(spec.get("band"), str):
+        names.add(spec["band"])
+    if isinstance(spec.get("components"), list):
+        for comp in spec["components"]:
+            if isinstance(comp, (list, tuple)) and comp:
+                names.add(str(comp[0]))
+    for child in ("left", "right"):
+        if isinstance(spec.get(child), dict):
+            names.update(_draw_modifier_sources(spec[child]))
+    return names
+
+
+def build_blinded_role_hints(
+    tabular_columns: list[str],
+    confounder_names: set[str],
+    modifier_names: set[str],
+    rng: np.random.Generator,
+    *,
+    noisy_fraction: float = 0.40,
+) -> dict[str, list[str]]:
+    """Sample realistic partial and noisy user-designated clinical hints strictly over exposed
+    ``tabular.parquet`` column names (zero oracle leakage)."""
+    avail = [
+        c
+        for c in tabular_columns
+        if c != "patient_id" and not str(c).lower().startswith(FORBIDDEN_INPUT_PREFIXES)
+    ]
+    if not avail:
+        return {"confounders": [], "effect_modifiers": []}
+    avail_set = set(avail)
+    # Match both exact names and context-prefixed documented names (e.g. ``{ctx}.{col}``).
+    def _match(names: set[str]) -> list[str]:
+        hits = []
+        for col in avail:
+            suffix = col.split(".", 1)[1] if "." in col else col
+            if col in names or suffix in names:
+                hits.append(col)
+        return sorted(set(hits))
+
+    true_conf = _match(confounder_names)
+    true_mod = _match(modifier_names)
+    keep_rate = float(rng.uniform(0.30, 0.85))
+    chosen_conf: list[str] = []
+    chosen_mod: list[str] = []
+    if true_conf:
+        k_c = max(1, int(round(keep_rate * len(true_conf))))
+        chosen_conf.extend(
+            str(x) for x in rng.choice(true_conf, size=min(k_c, len(true_conf)), replace=False)
+        )
+    if true_mod:
+        k_m = max(1, int(round(keep_rate * len(true_mod))))
+        chosen_mod.extend(
+            str(x) for x in rng.choice(true_mod, size=min(k_m, len(true_mod)), replace=False)
+        )
+    if float(rng.random()) < noisy_fraction:
+        non_conf = sorted(avail_set - set(true_conf) - set(chosen_conf))
+        if non_conf:
+            n_fp = int(rng.integers(1, min(3, len(non_conf)) + 1))
+            chosen_conf.extend(str(x) for x in rng.choice(non_conf, size=n_fp, replace=False))
+        non_mod = sorted(avail_set - set(true_mod) - set(chosen_mod))
+        if non_mod:
+            n_fp = int(rng.integers(1, min(3, len(non_mod)) + 1))
+            chosen_mod.extend(str(x) for x in rng.choice(non_mod, size=n_fp, replace=False))
+    return {
+        "confounders": sorted(set(chosen_conf)),
+        "effect_modifiers": sorted(set(chosen_mod)),
+    }
 
 
 # --------------------------------------------------------------------------
@@ -496,6 +628,9 @@ def generate_corpus(
     settings: RenderSettings = RenderSettings(),
     n_simulated: int = 200_000,
     progress: Callable[[str], None] | None = None,
+    outcome_types: tuple[str, ...] = ("binary",),
+    include_prestructured_tabular: bool = False,
+    include_role_hints: bool = False,
 ) -> dict[str, Any]:
     if generator not in registry.RENDERED_GENERATORS:
         raise ExportError(f"{generator} corpora are derived from the longitudinal corpus "
@@ -538,11 +673,25 @@ def generate_corpus(
     schedule = [schedule[i] for i in mech_rng.permutation(len(schedule))]
     regimes = corpus_regimes(len(schedule), mech_rng)
 
+    tabular_cols: list[str] | None = None
+    if include_prestructured_tabular:
+        tab_rng = np.random.default_rng([int(entropy) & 0xFFFFFFFF, corpus_index, 0x5441424C])
+        tab_df = build_prestructured_tabular(table, generator, context_key, tab_rng)
+        _atomic_write(
+            out_in / TABULAR_SIDECAR_FILE,
+            _parquet_bytes(pa.Table.from_pandas(tab_df, preserve_index=False)),
+        )
+        tabular_cols = list(tab_df.columns)
+
+    ot_cycle = tuple(outcome_types) if outcome_types else ("binary",)
     draws_meta = []
     for k, ((mechanism, cell), regime) in enumerate(zip(schedule, regimes)):
+        ot = ot_cycle[k % len(ot_cycle)]
         draws_meta.append(_write_draw(arm, generator, corpus_index, corpus, k, mechanism, cell, regime,
                                       table=table, context=context, ids=ids, pool_ids=pool_ids,
-                                      entropy=entropy, paths=paths, n_simulated=n_simulated))
+                                      entropy=entropy, paths=paths, n_simulated=n_simulated,
+                                      outcome_type=ot, tabular_columns=tabular_cols,
+                                      include_role_hints=include_role_hints))
 
     frame = pd.DataFrame(rows).sort_values("patient_id").reset_index(drop=True)
     check_input_frame(list(frame.columns))
@@ -573,14 +722,17 @@ def generate_corpus(
 
 def _write_draw(arm: str, generator: str, corpus_index: int, corpus: str, k: int, mechanism: str,
                 cell: str, regime: str, *, table: pd.DataFrame, context: Any, ids: list[str],
-                pool_ids: list[str], entropy: int, paths: ArmPaths, n_simulated: int) -> dict[str, Any]:
+                pool_ids: list[str], entropy: int, paths: ArmPaths, n_simulated: int,
+                outcome_type: str = "binary", tabular_columns: list[str] | None = None,
+                include_role_hints: bool = False) -> dict[str, Any]:
     """Fit, sample, and write draw ``d{k:02d}`` of a corpus; returns its ``episodes.json`` entry."""
 
     cfg = registry.ARMS[arm]
     out_in, out_or = paths.corpus_input(generator, corpus), paths.corpus_oracle(generator, corpus)
     dgp = f"d{k:02d}"
     draw = build_draw(table, context, dgp=dgp, mechanism=mechanism, cell=cell, regime=regime,
-                      generator=generator, rng=registry.rng(entropy, arm, generator, corpus_index, "mechanism", k))
+                      generator=generator, rng=registry.rng(entropy, arm, generator, corpus_index, "mechanism", k),
+                      outcome_type=outcome_type)
     oracle = draw.sample(table, registry.rng(entropy, arm, generator, corpus_index, "labels", k))
     oracle.insert(0, "patient_id", ids)
     oracle["true_ite_identified"] = identified_ite(
@@ -589,14 +741,40 @@ def _write_draw(arm: str, generator: str, corpus_index: int, corpus: str, k: int
     treatment = dict(zip(ids, oracle["treatment"].astype(int)))
     cohorts = context_cohorts(pool_ids, cfg.cohort_sizes(corpus), treatment,
                               registry.rng(entropy, arm, generator, corpus_index, "context_draw", k))
-    labels = oracle.set_index("patient_id").loc[pool_ids, ["treatment", "outcome"]].reset_index()
-    labels = labels.astype({"treatment": np.int8, "outcome": np.int8})
-    assert tuple(labels.columns) == LABEL_COLUMNS
+    if outcome_type == "survival":
+        labels = oracle.set_index("patient_id").loc[pool_ids, ["treatment", "outcome", "event"]].reset_index()
+        labels = labels.astype({"treatment": np.int8, "outcome": np.float64, "event": np.int8})
+        assert tuple(labels.columns) == SURVIVAL_LABEL_COLUMNS
+    elif outcome_type == "continuous":
+        labels = oracle.set_index("patient_id").loc[pool_ids, ["treatment", "outcome"]].reset_index()
+        labels = labels.astype({"treatment": np.int8, "outcome": np.float64})
+        assert tuple(labels.columns) == LABEL_COLUMNS
+    else:
+        labels = oracle.set_index("patient_id").loc[pool_ids, ["treatment", "outcome"]].reset_index()
+        labels = labels.astype({"treatment": np.int8, "outcome": np.int8})
+        assert tuple(labels.columns) == LABEL_COLUMNS
     _atomic_write(out_in / "labels" / f"{dgp}.parquet", _parquet_bytes(pa.Table.from_pandas(labels, preserve_index=False)))
     _atomic_write(out_or / f"{dgp}.parquet", _parquet_bytes(pa.Table.from_pandas(oracle, preserve_index=False)))
-    _atomic_write(out_or / f"{dgp}.json", _json_bytes({**draw.to_json(), "corpus": corpus, "arm": arm,
-                                                       "generator": generator}))
-    return {"dgp": dgp, "cohorts": cohorts}
+    meta_record = {**draw.to_json(), "corpus": corpus, "arm": arm, "generator": generator}
+    if outcome_type != "binary":
+        meta_record["outcome_type"] = outcome_type
+        if "outcome_scale" in draw.outcome_params:
+            meta_record["outcome_scale"] = float(draw.outcome_params["outcome_scale"])
+    _atomic_write(out_or / f"{dgp}.json", _json_bytes(meta_record))
+    entry: dict[str, Any] = {"dgp": dgp, "cohorts": cohorts}
+    if outcome_type != "binary":
+        entry["outcome_type"] = outcome_type
+    if include_role_hints and tabular_columns:
+        hint_rng = np.random.default_rng([int(entropy) & 0xFFFFFFFF, corpus_index, k, 0x48494E54])
+        t_names = {t.name for t in draw.treatment_terms}
+        y_names = {t.name for t in draw.outcome_terms}
+        conf_names = t_names & y_names
+        mod_names = _draw_modifier_sources(draw.modifier)
+        hints = build_blinded_role_hints(tabular_columns, conf_names, mod_names, hint_rng)
+        hints_rel = f"{HINTS_DIR}/{dgp}.json"
+        _atomic_write(out_in / hints_rel, _json_bytes(hints))
+        entry["hints_file"] = hints_rel
+    return entry
 
 
 def derive_partial_modality_corpora(
@@ -609,6 +787,9 @@ def derive_partial_modality_corpora(
     paths: ArmPaths,
     n_simulated: int = 200_000,
     derived_generators: tuple[str, ...] = registry.DERIVED_GENERATORS,
+    outcome_types: tuple[str, ...] = ("binary",),
+    include_prestructured_tabular: bool = False,
+    include_role_hints: bool = False,
 ) -> list[dict[str, Any]]:
     """Derive zero-extra-LLM-cost corpora (``notes_only``, ``longitudinal_no_pros``, ``pros_only``) from a
     finished ``longitudinal`` corpus.
@@ -672,6 +853,19 @@ def derive_partial_modality_corpora(
         else:
             raise ExportError(f"unsupported derived generator {der_gen!r}")
 
+        der_tab_cols: list[str] | None = None
+        if include_prestructured_tabular:
+            tab_rng = np.random.default_rng(
+                [int(entropy) & 0xFFFFFFFF, corpus_index, registry.GENERATOR_CODES[der_gen], 0x5441424C]
+            )
+            tab_df = build_prestructured_tabular(der_table, der_gen, context_key, tab_rng)
+            _atomic_write(
+                out_in / TABULAR_SIDECAR_FILE,
+                _parquet_bytes(pa.Table.from_pandas(tab_df, preserve_index=False)),
+            )
+            der_tab_cols = list(tab_df.columns)
+
+        ot_cycle = tuple(outcome_types) if outcome_types else ("binary",)
         schedule = registry.draw_schedule(arm, der_gen)
         mech_rng = registry.rng(entropy, arm, der_gen, corpus_index, "mechanism", 10_000)
         schedule = [schedule[i] for i in mech_rng.permutation(len(schedule))]
@@ -681,6 +875,9 @@ def derive_partial_modality_corpora(
                 arm, der_gen, corpus_index, corpus, k, mechanism, cell, regime,
                 table=der_table, context=context, ids=ids, pool_ids=pool_ids,
                 entropy=entropy, paths=paths, n_simulated=n_simulated,
+                outcome_type=ot_cycle[k % len(ot_cycle)],
+                tabular_columns=der_tab_cols,
+                include_role_hints=include_role_hints,
             )
             for k, ((mechanism, cell), regime) in enumerate(zip(schedule, regimes))
         ]
@@ -836,13 +1033,21 @@ def finalize_arm(paths: ArmPaths) -> dict[str, Any]:
         raise ExportError(f"{paths.arm}: QC dropped more than {MAX_DROP_FRACTION:.0%} of rendered patients "
                           f"(drop fraction by corpus: {broken}); no manifest written")
     files = {}
+    uses_v2 = False
     for path in _input_files(arm_dir):
         data = path.read_bytes()
-        files[str(path.relative_to(arm_dir))] = {"sha256": sha256_bytes(data), "bytes": len(data)}
+        rel = str(path.relative_to(arm_dir))
+        files[rel] = {"sha256": sha256_bytes(data), "bytes": len(data)}
+        if path.name == TABULAR_SIDECAR_FILE or HINTS_DIR in path.relative_to(arm_dir).parts:
+            uses_v2 = True
+        elif path.name == "episodes.json":
+            ep = json.loads(data.decode("utf-8"))
+            if any(d.get("outcome_type", "binary") != "binary" or d.get("hints_file") for d in ep.get("draws", [])):
+                uses_v2 = True
     writers = sorted({json.dumps(json.loads(d.read_text())["writer"], sort_keys=True)
                       for d in arm_dir.glob("*/*/corpus.json")})
     manifest = {
-        "schema_version": EXPORT_SCHEMA,
+        "schema_version": EXPORT_SCHEMA_V2 if uses_v2 else EXPORT_SCHEMA,
         "arm": paths.arm,
         "corpora": corpora,
         "files": files,
@@ -879,6 +1084,19 @@ def verify_arm(paths: ArmPaths) -> dict[str, Any]:
                 check_input_frame(list(frame.columns))
             except ExportError as exc:
                 problems.append(f"{relative}: {exc}")
+        elif relative.endswith(TABULAR_SIDECAR_FILE):
+            frame = pq.read_table(io.BytesIO(data)).to_pandas()
+            try:
+                check_tabular_sidecar_columns(list(frame.columns))
+            except ExportError as exc:
+                problems.append(f"{relative}: {exc}")
+        elif f"/{HINTS_DIR}/" in f"/{relative}" and relative.endswith(".json"):
+            payload = json.loads(data.decode("utf-8"))
+            for vals in payload.values():
+                if isinstance(vals, list):
+                    bad = [c for c in vals if str(c).lower().startswith(FORBIDDEN_INPUT_PREFIXES)]
+                    if bad:
+                        problems.append(f"{relative}: forbidden hint columns {bad}")
     listed = set(manifest["files"])
     present = {str(p.relative_to(paths.input_dir)) for p in _input_files(paths.input_dir)}
     if present - listed:

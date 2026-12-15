@@ -592,10 +592,31 @@ def _fit_worker_init(baseline_spec: Mapping[str, Any]) -> None:
     _WORKER["baselines"] = build_baselines(baseline_spec)
 
 
-def _fit_worker_task(spec: CohortSpec, X_ctx, X_q, t_ctx, y_ctx, method_dir: str) -> str:
+def _fit_worker_task(
+    spec: CohortSpec,
+    X_ctx,
+    X_q,
+    t_ctx,
+    y_ctx,
+    method_dir: str,
+    outcome_type: str = "binary",
+    event_ctx=None,
+) -> str:
     from oci.evaluation.sealed_methods import predict_matrices
 
-    predictions = _conform(predict_matrices(_WORKER["baselines"], X_ctx, t_ctx, y_ctx, X_q, spec), spec)
+    predictions = _conform(
+        predict_matrices(
+            _WORKER["baselines"],
+            X_ctx,
+            t_ctx,
+            y_ctx,
+            X_q,
+            spec,
+            outcome_type=outcome_type,
+            event_ctx=event_ctx,
+        ),
+        spec,
+    )
     save_predictions(_cohort_file(Path(method_dir), spec), predictions)
     return spec.cohort_id
 
@@ -627,8 +648,19 @@ def _predict_baseline_suite(method: Any, reader: HeldoutInputReader, todo: Seque
             inputs = reader.inputs(spec)
             X_ctx, X_q, _, _ = method.featurizer.featurize(inputs)
             _save_cohort_report(method, spec, method_dir)
-            pending.add(pool.submit(_fit_worker_task, spec, X_ctx, X_q, np.asarray(inputs.t_ctx),
-                                    np.asarray(inputs.y_ctx), str(method_dir)))
+            pending.add(
+                pool.submit(
+                    _fit_worker_task,
+                    spec,
+                    X_ctx,
+                    X_q,
+                    np.asarray(inputs.t_ctx),
+                    np.asarray(inputs.y_ctx),
+                    str(method_dir),
+                    inputs.outcome_type,
+                    None if inputs.event_ctx is None else np.asarray(inputs.event_ctx),
+                )
+            )
             drain(2 * jobs)
         drain(0)
 

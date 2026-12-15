@@ -131,6 +131,19 @@ class TextStreamFeaturizer:
         n_q = len(texts) - n_ctx
         blocks_ctx, blocks_q = [], []
 
+        if inputs.tabular_cols:
+            from oci.tabular_pfn.preprocessing import TabularPreprocessor
+
+            tab_cols = [c for c in inputs.tabular_cols if c in frame.columns]
+            if tab_cols:
+                pre_tab = TabularPreprocessor()
+                pre_tab.fit(frame.iloc[:n_ctx], tab_cols, allow_empty=True)
+                if pre_tab.feature_names:
+                    X_tab_ctx, _ = pre_tab.transform(frame.iloc[:n_ctx])
+                    X_tab_q, _ = pre_tab.transform(frame.iloc[n_ctx:])
+                    blocks_ctx.append(X_tab_ctx.astype(np.float64))
+                    blocks_q.append(X_tab_q.astype(np.float64))
+
         vectorizer = TfidfVectorizer(
             ngram_range=(1, 2),
             min_df=min(self.min_df, max(1, n_ctx // 10)),

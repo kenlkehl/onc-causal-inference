@@ -193,8 +193,18 @@ class OracleCovariateReader(HeldoutInputReader):
         absent = [p for p in rows if p not in world.index]
         if absent:
             raise HeldoutDataError(f"{spec.cohort_id}: {len(absent)} rows have no true covariates")
-        return CeilingInputs(spec=base.spec, patients=base.patients, t_ctx=base.t_ctx, y_ctx=base.y_ctx,
-                             question=base.question, covariates=world.loc[rows].reset_index(drop=True))
+        return CeilingInputs(
+            spec=base.spec,
+            patients=base.patients,
+            t_ctx=base.t_ctx,
+            y_ctx=base.y_ctx,
+            question=base.question,
+            outcome_type=base.outcome_type,
+            event_ctx=base.event_ctx,
+            tabular_cols=base.tabular_cols,
+            role_hint_spec=base.role_hint_spec,
+            covariates=world.loc[rows].reset_index(drop=True),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -371,10 +381,20 @@ class OracleTabularPFNMethod:
         return dict(self._identity)
 
     def predict(self, inputs: CohortInputs) -> list[CohortPrediction]:
-        from oci.evaluation.sealed_fm_methods import _prediction
+        from oci.evaluation.pfn_inference import tabular_pfn_predictor
+        from oci.evaluation.sealed_fm_methods import _prediction, _resolve_inputs_role_hints
 
-        X_ctx, X_q, _, _ = self.featurizer.featurize(inputs)
-        return [_prediction(self.predictor, X_ctx.astype(np.float32), X_q.astype(np.float32),
+        X_ctx, X_q, names = covariate_matrix(self.featurizer.frame(inputs), inputs.n_ctx)
+        sources = [n.split("=", 1)[0].removesuffix(":missing") for n in names]
+        hints = _resolve_inputs_role_hints(inputs, names, sources)
+        predictor = (
+            tabular_pfn_predictor(
+                self.model, self.device, outcome_type=inputs.outcome_type, role_hints=hints
+            )
+            if (inputs.outcome_type != "binary" or hints is not None)
+            else self.predictor
+        )
+        return [_prediction(predictor, X_ctx.astype(np.float32), X_q.astype(np.float32),
                             inputs, self.name, self.crossfit_folds)]
 
 
@@ -425,10 +445,23 @@ class OracleMultimodalPFNHeadMethod:
         return dict(self._identity)
 
     def predict(self, inputs: CohortInputs) -> list[CohortPrediction]:
-        from oci.evaluation.sealed_fm_methods import _prediction
+        from oci.evaluation.sealed_fm_methods import (
+            _prediction,
+            _resolve_inputs_role_hints,
+            multimodal_pfn_predictor,
+        )
 
-        X_ctx, X_q, _, _ = self.featurizer.featurize(inputs)
-        return [_prediction(self.predictor, X_ctx.astype(np.float32), X_q.astype(np.float32),
+        X_ctx, X_q, names = covariate_matrix(self.featurizer.frame(inputs), inputs.n_ctx)
+        sources = [n.split("=", 1)[0].removesuffix(":missing") for n in names]
+        hints = _resolve_inputs_role_hints(inputs, names, sources)
+        predictor = (
+            multimodal_pfn_predictor(
+                self.model, None, outcome_type=inputs.outcome_type, role_hints=hints
+            )
+            if (inputs.outcome_type != "binary" or hints is not None)
+            else self.predictor
+        )
+        return [_prediction(predictor, X_ctx.astype(np.float32), X_q.astype(np.float32),
                             inputs, self.name, self.crossfit_folds)]
 
 

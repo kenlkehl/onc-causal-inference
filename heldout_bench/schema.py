@@ -54,7 +54,14 @@ PRO_ITEMS = tuple((s, a) for s, attributes in PRO_ATTRIBUTES.items() for a in at
 
 #: Must equal ``oci.evaluation.heldout_data.EXPORT_SCHEMA``.
 EXPORT_SCHEMA = "heldout_bench_export_v1"
+#: Extended export schema supporting multi-outcome draws (binary, continuous, Cox survival),
+#: optional pre-structured patient-level ``tabular.parquet``, and optional blinded ``hints/*.json``.
+EXPORT_SCHEMA_V2 = "heldout_bench_export_v2"
+EXPORT_SCHEMAS = (EXPORT_SCHEMA, EXPORT_SCHEMA_V2)
 INPUT_COLUMNS = ("patient_id", "clinical_text", "notes", "labs", "encounters", "vitals", "pros")
 FORBIDDEN_INPUT_PREFIXES = ("true_", "oracle_", "doc_", "ground_truth", "latent_")
 LABEL_COLUMNS = ("patient_id", "treatment", "outcome")
+SURVIVAL_LABEL_COLUMNS = ("patient_id", "treatment", "outcome", "event")
+TABULAR_SIDECAR_FILE = "tabular.parquet"
+HINTS_DIR = "hints"
 SEALED_MARKER = "SEALED"

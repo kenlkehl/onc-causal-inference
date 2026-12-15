@@ -83,7 +83,8 @@ def _sample_episode_worker(args):
         if family != SMALL_P_MONITOR_FAMILY or prior.library_path is None:
             raise ValueError(f"unknown episode family {family!r}")
         return sample_small_p_monitor_study(
-            seed, n_ctx + n_q, library=load_library(prior.library_path), max_p=SMALL_P_MONITOR_MAX_P
+            seed, n_ctx + n_q, library=load_library(prior.library_path), max_p=SMALL_P_MONITOR_MAX_P,
+            prior=prior,
         )
     return sample_tabular_study(
         seed, n_ctx + n_q, num_features=num_features, prior=prior, family=family
@@ -511,6 +512,9 @@ def evaluate_tabular(
     pb_auc: dict[str, list[float]] = {}
     otype_norm_sq: dict[str, list[np.ndarray]] = {}
     otype_wr: dict[str, list[float]] = {}
+    hinted_norm_sq: list[np.ndarray] = []
+    unhinted_matched_norm_sq: list[np.ndarray] = []
+    want_hint_diag = bool(float(eval_prior.role_hint_prob) > 0.0)
     study_groups: dict[str, tuple[str, str]] = {}
     structural_null: dict[str, bool] = {}
 
@@ -561,9 +565,32 @@ def evaluate_tabular(
         e_np = prop_logits.float().sigmoid().cpu().numpy()
 
         norm_s = float(scale.outcome_norm_scale().item())
-        otype_norm_sq.setdefault(otype, []).append(((cate_np - tcate_q) / max(norm_s, 1e-4)) ** 2)
+        norm_sq_i = ((cate_np - tcate_q) / max(norm_s, 1e-4)) ** 2
+        otype_norm_sq.setdefault(otype, []).append(norm_sq_i)
         if not ep["meta"]["is_null_hte"] and cate_np.std() > 1e-8 and tcate_q.std() > 1e-8:
             otype_wr.setdefault(otype, []).append(float(np.corrcoef(cate_np, tcate_q)[0, 1]))
+        if want_hint_diag and idx_ep <= 8:
+            rh_eval = sample_training_role_hints(
+                roles,
+                np.random.default_rng([int(episode_seeds[idx_ep - 1]), 0x4556414C]),
+                prob=1.0,
+            )
+            if rh_eval is not None:
+                ol_h, _, sc_h, _ = model(
+                    X_ctx_t,
+                    t_ctx_t,
+                    y_ctx_t,
+                    X_q_t,
+                    M_ctx=M_ctx_t,
+                    M_q=M_q_t,
+                    outcome_type=otype,
+                    event_ctx=ev_ctx_t,
+                    role_hints=rh_eval,
+                )
+                mh, _ = model.risk_stats(ol_h, sc_h)
+                cate_h = (mh[:, 1] - mh[:, 0]).cpu().numpy()
+                hinted_norm_sq.append(((cate_h - tcate_q) / max(norm_s, 1e-4)) ** 2)
+                unhinted_matched_norm_sq.append(norm_sq_i)
 
         all_p0.append(p0_np)
         all_p1.append(p1_np)
@@ -713,7 +740,9 @@ def evaluate_tabular(
         for name, _ in P_BUCKETS
         if name in pb_sq
     }
+    all_norm_sq = [arr for sq_list in otype_norm_sq.values() for arr in sq_list]
     if len(otype_norm_sq) > 1 or any(k != "binary" for k in otype_norm_sq):
+        out["norm_cate_rmse"] = float(np.sqrt(np.mean(np.concatenate(all_norm_sq))))
         out["by_outcome_type"] = {
             ot: {
                 "studies": len(sq_list),
@@ -722,6 +751,11 @@ def evaluate_tabular(
             }
             for ot, sq_list in sorted(otype_norm_sq.items())
         }
+    if hinted_norm_sq:
+        out["hinted_norm_cate_rmse"] = float(np.sqrt(np.mean(np.concatenate(hinted_norm_sq))))
+        out["unhinted_matched_norm_cate_rmse"] = float(
+            np.sqrt(np.mean(np.concatenate(unhinted_matched_norm_sq)))
+        )
     scored = score_cohorts(harness_preds, harness_truths)
     # Additive risk-difference-scale null diagnostics (the keys above keep the structural flag).
     pfn_rows = [r for r in scored if r["method"] == "tabular_pfn"]
@@ -996,7 +1030,12 @@ def probe_gradient_balance(
                 t0 = st["true_y0"][context_size:]
                 t1 = st["true_y1"][context_size:]
                 if otype == "survival":
-                    c0 = float(0.5 * (st["true_y0"][:context_size] + st["true_y1"][:context_size]).mean())
+                    eta_obs_ctx = np.where(
+                        st["t"][:context_size] > 0.5,
+                        st["true_y1"][:context_size],
+                        st["true_y0"][:context_size],
+                    )
+                    c0 = float(eta_obs_ctx.mean())
                     t0 = t0 - c0
                     t1 = t1 - c0
                 oracle = torch.stack(
@@ -1417,8 +1456,9 @@ def run_tabular_training(
                         seed=900_001 + int(step),
                     )
                     row.update(flatten_grad_probe_metrics(gp, "eval_grad/"))
-                if ev["cate_rmse"] < best_cate:
-                    best_cate = ev["cate_rmse"]
+                sel_metric = float(ev.get("norm_cate_rmse", ev["cate_rmse"]))
+                if sel_metric < best_cate:
+                    best_cate = sel_metric
                     settings["best_eval_cate_rmse"] = float(best_cate)
                     save_tabular_checkpoint(
                         run_dir / "best_checkpoint.pt", model, optimizer, step, settings, prior

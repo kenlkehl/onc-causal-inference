@@ -3234,6 +3234,8 @@ class MMAIv23EpisodeStore:
 
         # 5. Assemble observed input columns: notes-only vs hybrid structured + long-note
         is_notes_only = bool(rng.random() < notes_only_prob)
+        n_tabular_cols = 0
+        rev_loc_sorted = np.empty(0, dtype=np.int64)
         if is_notes_only:
             X_ctx = torch.cat(text_ctx_parts, dim=1)
             X_q = torch.cat(text_q_parts, dim=1)
@@ -3256,7 +3258,9 @@ class MMAIv23EpisodeStore:
                 if n_inact_keep > 0
                 else np.empty(0, dtype=np.int64)
             )
-            obs_orig = valid_arr[np.sort(np.concatenate([rev_act, rev_inact]))]
+            rev_loc_sorted = np.sort(np.concatenate([rev_act, rev_inact])).astype(np.int64)
+            obs_orig = valid_arr[rev_loc_sorted]
+            n_tabular_cols = int(len(obs_orig))
             X_struct_np = F_raw[:, obs_orig].copy()
             # Realistic EHR structured missingness (MCAR/MAR 0-30%) on half of hybrid episodes
             if rng.random() < 0.50 and X_struct_np.shape[1] > 0:
@@ -3268,6 +3272,44 @@ class MMAIv23EpisodeStore:
             X_ctx = torch.cat([X_s_ctx, *text_ctx_parts], dim=1)
             X_q = torch.cat([X_s_q, *text_q_parts], dim=1)
             obs_mode = "hybrid"
+
+        # Exact 6-class roles on leading revealed pre-structured columns & optional user role hints
+        # (uses a dedicated RNG so legacy binary draws without role_hint_prob stay bit-identical).
+        p_tot = int(X_ctx.shape[1])
+        role_hints_t = None
+        M_ctx_t = None
+        M_q_t = None
+        if n_tabular_cols > 0:
+            M_ctx_t = (~torch.isfinite(X_ctx)).float()
+            M_q_t = (~torch.isfinite(X_q)).float()
+            if prior is not None and float(getattr(prior, "role_hint_prob", 0.0)) > 0.0:
+                from oci.tabular_pfn.outcomes import sample_training_role_hints
+
+                col_roles = np.zeros(p_tot, dtype=np.int64)
+                c_set = set(int(x) for x in c_loc)
+                p_set = set(int(x) for x in p_loc)
+                m_set = set(int(x) for x in ht_locs)
+                for j_col, loc_id in enumerate(rev_loc_sorted):
+                    li = int(loc_id)
+                    is_c = li in c_set
+                    is_m = li in m_set
+                    if is_c and is_m:
+                        col_roles[j_col] = 5  # dual_role
+                    elif is_m:
+                        col_roles[j_col] = 4  # modifier
+                    elif is_c:
+                        col_roles[j_col] = 3  # confounder
+                    elif li in p_set:
+                        col_roles[j_col] = 2  # prognostic
+                rh_np = sample_training_role_hints(
+                    col_roles[:n_tabular_cols],
+                    np.random.default_rng([int(seed) & 0xFFFFFFFF, 0x56323348]),
+                    prob=float(prior.role_hint_prob),
+                )
+                if rh_np is not None:
+                    full_rh = np.zeros((p_tot, 2), dtype=np.float32)
+                    full_rh[:n_tabular_cols] = rh_np
+                    role_hints_t = torch.from_numpy(full_rh).to(dev)
 
         n_active_cont = int(np.sum(~valid_bin[np.unique(np.concatenate([c_loc, ht_locs]))]))
         otype = "binary"
@@ -3333,6 +3375,7 @@ class MMAIv23EpisodeStore:
                 "n_ctx": eff_ctx,
                 "n_q": eff_q,
                 "p": int(X_ctx.shape[1]),
+                "n_tabular_cols": n_tabular_cols,
                 "n_conf": int(len(c_loc)),
                 "n_mod": int(len(ht_locs)),
                 "n_active_continuous": n_active_cont,
@@ -3340,6 +3383,11 @@ class MMAIv23EpisodeStore:
         }
         if event_ctx_t is not None:
             out["event_ctx"] = event_ctx_t
+        if M_ctx_t is not None:
+            out["M_ctx"] = M_ctx_t
+            out["M_q"] = M_q_t
+        if role_hints_t is not None:
+            out["role_hints"] = role_hints_t
         return out
 
 
@@ -3397,7 +3445,10 @@ def evaluate_on_v23(
     all_pred_ite, all_true_ite = [], []
     by_mode: dict[str, dict[str, list]] = {}
     by_obs: dict[str, dict[str, list]] = {}
+    by_otype_norm_sq: dict[str, list[np.ndarray]] = {}
+    by_otype_wr: dict[str, list[float]] = {}
     from oci.evaluation.cate_metrics import CohortPrediction, CohortTruth, score_cohorts, summarize
+    from oci.tabular_pfn.outcomes import cox_arm_log_hazard_centers
 
     harness_preds: list = []
     harness_truths: dict = {}
@@ -3429,6 +3480,11 @@ def evaluate_on_v23(
             note_day_shift_gaps=note_day_shift_gaps,
             **({"host_note_stream": True} if host_note_stream else {}),
         )
+        ep_otype = str(ep["meta"].get("outcome_type", "binary"))
+        ep_ev = ep.get("event_ctx") if ep_otype == "survival" else None
+        ep_rh = ep.get("role_hints")
+        ep_mc = ep.get("M_ctx")
+        ep_mq = ep.get("M_q")
         if use_note_stream and ep.get("note_stream_ctx") is not None:
             ol, pl, sc, _ = tabular_head.forward_notes_only_from_explicit(
                 ep["X_ctx"],
@@ -3437,13 +3493,36 @@ def evaluate_on_v23(
                 ep["note_stream_q"],
                 ep["t_ctx"],
                 ep["y_ctx"],
+                M_exp_ctx=ep_mc,
+                M_exp_q=ep_mq,
+                outcome_type=ep_otype,
+                event_ctx=ep_ev,
+                role_hints=ep_rh,
             )
         elif hasattr(tabular_head, "forward_tabular"):
             ol, pl, sc, _ = tabular_head.forward_tabular(
-                ep["X_ctx"], ep["t_ctx"], ep["y_ctx"], ep["X_q"]
+                ep["X_ctx"],
+                ep["t_ctx"],
+                ep["y_ctx"],
+                ep["X_q"],
+                M_ctx=ep_mc,
+                M_q=ep_mq,
+                outcome_type=ep_otype,
+                event_ctx=ep_ev,
+                role_hints=ep_rh,
             )
         else:
-            ol, pl, sc, _ = tabular_head(ep["X_ctx"], ep["t_ctx"], ep["y_ctx"], ep["X_q"])
+            ol, pl, sc, _ = tabular_head(
+                ep["X_ctx"],
+                ep["t_ctx"],
+                ep["y_ctx"],
+                ep["X_q"],
+                M_ctx=ep_mc,
+                M_q=ep_mq,
+                outcome_type=ep_otype,
+                event_ctx=ep_ev,
+                role_hints=ep_rh,
+            )
         pred_m, _ = tabular_head.risk_stats(ol, sc)
         pred_np = pred_m.float().cpu().numpy()
         pred_ite = pred_np[:, 1] - pred_np[:, 0]
@@ -3456,11 +3535,17 @@ def evaluate_on_v23(
         context_sizes.append(len(ep["t_ctx"]))
         t_np = ep["t_ctx"].float().cpu().numpy()
         y_np = ep["y_ctx"].float().cpu().numpy()
-        p1_bar = float(y_np[t_np > 0.5].mean()) if (t_np > 0.5).any() else 0.5
-        p0_bar = float(y_np[t_np <= 0.5].mean()) if (t_np <= 0.5).any() else 0.5
-        arm_ite = p1_bar - p0_bar
+        if ep_otype == "survival" and ep_ev is not None:
+            arm_c, _, _ = cox_arm_log_hazard_centers(ep["y_ctx"], ep_ev, ep["t_ctx"])
+            arm_ite = float((arm_c[1] - arm_c[0]).item())
+        else:
+            p1_bar = float(y_np[t_np > 0.5].mean()) if (t_np > 0.5).any() else 0.5
+            p0_bar = float(y_np[t_np <= 0.5].mean()) if (t_np <= 0.5).any() else 0.5
+            arm_ite = p1_bar - p0_bar
 
         err_c = (pred_ite - true_ite) ** 2
+        norm_s = float(sc.outcome_norm_scale().item())
+        by_otype_norm_sq.setdefault(ep_otype, []).append(((pred_ite - true_ite) / max(norm_s, 1e-4)) ** 2)
         sq_cate.append(err_c)
         sq_zero.append(true_ite ** 2)
         sq_arm.append((arm_ite - true_ite) ** 2)
@@ -3470,8 +3555,16 @@ def evaluate_on_v23(
         all_pred_ite.append(pred_ite)
         all_true_ite.append(true_ite)
         cohort = f"study_{i:05d}"
-        harness_truths[cohort] = CohortTruth(cohort_id=cohort, true_ite=true_ite, true_y0=true_y0,
-                                             true_y1=true_y1, true_prop=true_prop)
+        oscale = float(np.std(y_np)) if ep_otype == "continuous" and float(np.std(y_np)) > 1e-3 else 1.0
+        harness_truths[cohort] = CohortTruth(
+            cohort_id=cohort,
+            true_ite=true_ite,
+            true_y0=true_y0,
+            true_y1=true_y1,
+            true_prop=true_prop,
+            outcome_type=ep_otype,
+            outcome_scale=oscale,
+        )
         harness_preds.append(CohortPrediction(cohort_id=cohort, method="model", cate=pred_ite,
                                               mu0=pred_np[:, 0], mu1=pred_np[:, 1], prop=pred_prop))
         harness_preds.append(CohortPrediction(cohort_id=cohort, method="arm_mean_raw",
@@ -3483,6 +3576,7 @@ def evaluate_on_v23(
             if math.isfinite(r_val):
                 within_rs.append(r_val)
                 w_r = r_val
+                by_otype_wr.setdefault(ep_otype, []).append(r_val)
 
         for bucket_map, key in ((by_mode, ep["meta"]["dgp_mode"]), (by_obs, ep["meta"]["obs_mode"])):
             b = bucket_map.setdefault(key, {"sq": [], "zero": [], "wr": [], "prop": []})
@@ -3515,7 +3609,7 @@ def evaluate_on_v23(
     if was_training:
         tabular_head.train()
 
-    return {
+    out_eval = {
         "split": store.split,
         "studies": studies,
         "context_size": context_size,
@@ -3538,6 +3632,18 @@ def evaluate_on_v23(
         "eval_seed": int(seed),
         "harness": summarize(score_cohorts(harness_preds, harness_truths), n_boot=1000),
     }
+    if len(by_otype_norm_sq) > 1 or any(k != "binary" for k in by_otype_norm_sq):
+        all_norm_sq = [arr for sq_list in by_otype_norm_sq.values() for arr in sq_list]
+        out_eval["norm_cate_rmse"] = float(np.sqrt(np.mean(np.concatenate(all_norm_sq))))
+        out_eval["by_outcome_type"] = {
+            ot: {
+                "studies": len(sq_list),
+                "norm_cate_rmse": float(np.sqrt(np.mean(np.concatenate(sq_list)))),
+                "within_r": float(np.mean(by_otype_wr[ot])) if by_otype_wr.get(ot) else 0.0,
+            }
+            for ot, sq_list in sorted(by_otype_norm_sq.items())
+        }
+    return out_eval
 
 
 # ==============================================================================

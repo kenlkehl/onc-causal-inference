@@ -57,12 +57,18 @@ from heldout_bench.export import (
     _json_bytes,
     _parquet_bytes,
     arm_paths,
+    build_blinded_role_hints,
     context_cohorts,
     finalize_arm,
     sha256_bytes,
 )
 from heldout_bench.program_schema import all_documented_names, documented_records
-from heldout_bench.schema import LABEL_COLUMNS
+from heldout_bench.schema import (
+    HINTS_DIR,
+    LABEL_COLUMNS,
+    SURVIVAL_LABEL_COLUMNS,
+    TABULAR_SIDECAR_FILE,
+)
 
 DRAW_SOURCE = "program"
 #: Fewest context patients per arm for a usable program cohort (with both outcome values).
@@ -167,9 +173,10 @@ def finished_corpora(arm: str, paths: ArmPaths, generators: tuple[str, ...]) -> 
     return out
 
 
-def _oracle_frame(ids: list[str], sim: dict[str, Any]) -> pd.DataFrame:
+def _oracle_frame(ids: list[str], sim: dict[str, Any], *, outcome_type: str = "binary") -> pd.DataFrame:
     ite = np.asarray(sim["true_ite"], dtype=np.float64)
-    frame = pd.DataFrame({
+    y_arr = np.asarray(sim["y"], dtype=np.int8 if outcome_type == "binary" else np.float64)
+    data: dict[str, Any] = {
         "patient_id": ids,
         "true_prop": np.asarray(sim["true_propensity"], dtype=np.float64),
         "true_y0": np.asarray(sim["true_y0"], dtype=np.float64),
@@ -177,16 +184,44 @@ def _oracle_frame(ids: list[str], sim: dict[str, Any]) -> pd.DataFrame:
         "true_ite": ite,
         "true_in_overlap": np.ones(len(ids), dtype=bool),
         "treatment": np.asarray(sim["t"], dtype=np.int8),
-        "outcome": np.asarray(sim["y"], dtype=np.int8),
+        "outcome": y_arr,
         "true_ite_identified": ite.copy(),
-    })
-    assert tuple(frame.columns) == ORACLE_COLUMNS
+    }
+    if outcome_type == "survival":
+        data["event"] = np.asarray(sim["event"], dtype=np.int8)
+    frame = pd.DataFrame(data)
+    if outcome_type != "survival":
+        assert tuple(frame.columns) == ORACLE_COLUMNS
     return frame
 
 
-def usable_context(context_ids: list[str], treatment: dict[str, int], outcome: dict[str, int]) -> bool:
-    """Each arm has at least ``MIN_ARM_ROWS`` context patients and both outcome values."""
-
+def usable_context(
+    context_ids: list[str],
+    treatment: dict[str, int],
+    outcome: dict[str, Any],
+    *,
+    outcome_type: str = "binary",
+    event: dict[str, int] | None = None,
+) -> bool:
+    """Each arm has at least ``MIN_ARM_ROWS`` context patients and valid outcome signal."""
+    if outcome_type == "survival":
+        if event is None:
+            return False
+        for arm in (0, 1):
+            rows = [p for p in context_ids if treatment[p] == arm]
+            if len(rows) < MIN_ARM_ROWS:
+                return False
+            times = np.asarray([float(outcome[p]) for p in rows], dtype=np.float64)
+            evs = np.asarray([int(event[p]) for p in rows], dtype=np.int64)
+            if not np.all(np.isfinite(times)) or not np.all(times > 0.0) or int(evs.sum()) < 2:
+                return False
+        return True
+    if outcome_type == "continuous":
+        for arm in (0, 1):
+            ys = np.asarray([float(outcome[p]) for p in context_ids if treatment[p] == arm], dtype=np.float64)
+            if len(ys) < MIN_ARM_ROWS or not np.all(np.isfinite(ys)) or float(np.std(ys)) <= 1e-8:
+                return False
+        return True
     for arm in (0, 1):
         ys = [outcome[p] for p in context_ids if treatment[p] == arm]
         if len(ys) < MIN_ARM_ROWS or len(set(ys)) < 2:
@@ -196,7 +231,7 @@ def usable_context(context_ids: list[str], treatment: dict[str, int], outcome: d
 
 def _corpus_draws(arm: str, generator: str, corpus_index: int, context_key: str, corpus: str, *,
                   specs: list[ProgramSpec], prefix: str, draws_per_spec: int, entropy: int,
-                  paths: ArmPaths) -> tuple[dict[str, Any], dict[str, dict[str, int]]]:
+                  paths: ArmPaths, include_role_hints: bool = False) -> tuple[dict[str, Any], dict[str, dict[str, int]]]:
     """Add the missing program draws of one corpus; returns its counts and, per compatible
     program, its draws added, present, and degenerate and its cohorts added."""
 
@@ -213,6 +248,10 @@ def _corpus_draws(arm: str, generator: str, corpus_index: int, context_key: str,
     pool_ids: list[str] = []
     added = []
     compatible: dict[str, dict[str, int]] = {}
+    tabular_cols: list[str] | None = None
+    if include_role_hints and (out_in / TABULAR_SIDECAR_FILE).is_file():
+        tabular_cols = list(pd.read_parquet(out_in / TABULAR_SIDECAR_FILE).columns)
+
     for spec in specs:
         if records is None:
             world = pd.read_parquet(out_or / "world.parquet")
@@ -232,6 +271,7 @@ def _corpus_draws(arm: str, generator: str, corpus_index: int, context_key: str,
         counts["specs_compatible"] += 1
         mine = compatible.setdefault(spec.sha256, {"draws_added": 0, "draws_present": 0, "draws_degenerate": 0,
                                                    "cohorts_added": 0})
+        otype = causal_programs.schema.link_outcome_type(str(spec.program.get("link", "logit")))
         for k in range(draws_per_spec):
             dgp = draw_name(prefix, spec.sha256, k)
             if dgp in present:
@@ -242,7 +282,7 @@ def _corpus_draws(arm: str, generator: str, corpus_index: int, context_key: str,
                 spec.program, records,
                 program_rng(entropy, arm, generator, corpus_index, "program_labels", prefix, spec.sha256, k),
                 observed_columns=observed)
-            oracle = _oracle_frame(ids, sim)
+            oracle = _oracle_frame(ids, sim, outcome_type=otype)
             treatment = dict(zip(ids, oracle["treatment"].astype(int)))
             try:
                 cohorts = context_cohorts(
@@ -252,29 +292,67 @@ def _corpus_draws(arm: str, generator: str, corpus_index: int, context_key: str,
                 counts["draws_degenerate"] += 1
                 mine["draws_degenerate"] += 1
                 continue
-            outcome = dict(zip(ids, oracle["outcome"].astype(int)))
-            usable = [c for c in cohorts if usable_context(c["context_ids"], treatment, outcome)]
+            outcome_map = dict(
+                zip(ids, oracle["outcome"].astype(int if otype == "binary" else float))
+            )
+            event_map = dict(zip(ids, oracle["event"].astype(int))) if otype == "survival" else None
+            usable = [
+                c
+                for c in cohorts
+                if usable_context(c["context_ids"], treatment, outcome_map, outcome_type=otype, event=event_map)
+            ]
             counts["cohorts_unusable"] += len(cohorts) - len(usable)
             if not usable:
                 counts["draws_degenerate"] += 1
                 mine["draws_degenerate"] += 1
                 continue
             cohorts = usable
-            labels = oracle.set_index("patient_id").loc[pool_ids, ["treatment", "outcome"]].reset_index()
-            labels = labels.astype({"treatment": np.int8, "outcome": np.int8})
-            assert tuple(labels.columns) == LABEL_COLUMNS
+            if otype == "survival":
+                labels = oracle.set_index("patient_id").loc[pool_ids, ["treatment", "outcome", "event"]].reset_index()
+                labels = labels.astype({"treatment": np.int8, "outcome": np.float64, "event": np.int8})
+                assert tuple(labels.columns) == SURVIVAL_LABEL_COLUMNS
+            elif otype == "continuous":
+                labels = oracle.set_index("patient_id").loc[pool_ids, ["treatment", "outcome"]].reset_index()
+                labels = labels.astype({"treatment": np.int8, "outcome": np.float64})
+                assert tuple(labels.columns) == LABEL_COLUMNS
+            else:
+                labels = oracle.set_index("patient_id").loc[pool_ids, ["treatment", "outcome"]].reset_index()
+                labels = labels.astype({"treatment": np.int8, "outcome": np.int8})
+                assert tuple(labels.columns) == LABEL_COLUMNS
             meta = sim["meta"]
-            record = {
+            record: dict[str, Any] = {
                 "dgp": dgp, "mechanism": DRAW_SOURCE, "draw_source": DRAW_SOURCE, "cell": "primary",
                 "program_sha256": spec.sha256, "tag": spec.tag, "prefix": prefix, "draw_index": k,
                 "context": context_key, "corpus": corpus, "arm": arm, "generator": generator,
                 "achieved": meta.get("achieved", {}), "is_null_hte": bool(meta.get("is_null_hte", False)),
             }
+            if otype != "binary":
+                record["outcome_type"] = otype
+                if otype == "continuous":
+                    record["outcome_scale"] = max(float(np.std(oracle["outcome"].to_numpy(dtype=np.float64))), 1e-3)
+                else:
+                    record["outcome_scale"] = 1.0
             _atomic_write(out_in / "labels" / f"{dgp}.parquet",
                           _parquet_bytes(pa.Table.from_pandas(labels, preserve_index=False)))
             _atomic_write(out_or / f"{dgp}.parquet", _parquet_bytes(pa.Table.from_pandas(oracle, preserve_index=False)))
             _atomic_write(out_or / f"{dgp}.json", _json_bytes(record))
-            added.append({"dgp": dgp, "draw_source": DRAW_SOURCE, "cohorts": cohorts})
+            ep_entry: dict[str, Any] = {"dgp": dgp, "draw_source": DRAW_SOURCE, "cohorts": cohorts}
+            if otype != "binary":
+                ep_entry["outcome_type"] = otype
+            if include_role_hints and tabular_cols:
+                from causal_programs.expr import iter_refs
+
+                t_refs = {name for name, _ in iter_refs(spec.program["treatment"])}
+                y_refs = {name for name, _ in iter_refs(spec.program["outcome"])}
+                e_refs = {name for name, _ in iter_refs(spec.program["effect"])}
+                hint_rng = np.random.default_rng(
+                    [int(entropy) & 0xFFFFFFFF, corpus_index, int(spec.sha256[:8], 16), k, 0x48494E54]
+                )
+                hints = build_blinded_role_hints(tabular_cols, t_refs & y_refs, e_refs, hint_rng)
+                hints_rel = f"{HINTS_DIR}/{dgp}.json"
+                _atomic_write(out_in / hints_rel, _json_bytes(hints))
+                ep_entry["hints_file"] = hints_rel
+            added.append(ep_entry)
             counts["draws_added"] += 1
             counts["cohorts_added"] += len(cohorts)
             mine["draws_added"] += 1
@@ -313,6 +391,7 @@ def add_program_draws(
     oracle_root: str | Path | None = None,
     plugins: str | Path | None = None,
     coverage: str | Path | None = None,
+    include_role_hints: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Add program draws to every finished corpus of an arm; returns (summary, per-corpus counts).
 
@@ -351,7 +430,8 @@ def add_program_draws(
                           "cohorts_added": 0} for spec in specs}
         for generator, index, context, corpus in corpora:
             counts, compatible = _corpus_draws(arm, generator, index, context, corpus, specs=specs, prefix=prefix,
-                                               draws_per_spec=draws_per_spec, entropy=entropy, paths=paths)
+                                               draws_per_spec=draws_per_spec, entropy=entropy, paths=paths,
+                                               include_role_hints=include_role_hints)
             per_corpus.append(counts)
             for sha, stats in compatible.items():
                 per_program[sha]["compatible_corpora"] += 1

@@ -55,11 +55,15 @@ from oci.evaluation.cate_metrics import CohortTruth
 from oci.evaluation.tiers import assert_not_test_tier
 
 EXPORT_SCHEMA = "heldout_bench_export_v1"
+EXPORT_SCHEMA_V2 = "heldout_bench_export_v2"
+EXPORT_SCHEMAS = (EXPORT_SCHEMA, EXPORT_SCHEMA_V2)
 #: Columns of ``patients.parquet`` a method may see.
 INPUT_COLUMNS = ("patient_id", "clinical_text", "notes", "labs", "encounters", "vitals", "pros")
 #: Column-name prefixes that never appear in input files.
 FORBIDDEN_PREFIXES = ("true_", "oracle_", "doc_", "ground_truth", "latent_")
 LABEL_COLUMNS = ("patient_id", "treatment", "outcome")
+SURVIVAL_LABEL_COLUMNS = ("patient_id", "treatment", "outcome", "event")
+TABULAR_SIDECAR_FILE = "tabular.parquet"
 ORACLE_REQUIRED = ("patient_id", "true_ite")
 ORACLE_OPTIONAL = ("true_y0", "true_y1", "true_prop", "true_ite_identified", "true_in_overlap")
 #: Arms scored by each ``--tier`` of the sealed evaluator.
@@ -126,6 +130,8 @@ class CohortSpec:
     query_ids: tuple[str, ...]
     #: ``generator/corpus`` of the corpus whose world this one reuses (``derived_from``).
     derived_from: str | None = None
+    outcome_type: str = "binary"
+    hints_file: str | None = None
 
     @property
     def corpus_key(self) -> str:
@@ -216,13 +222,14 @@ class HeldoutInputReader:
         self._manifests: dict[str, dict[str, Any]] = {}
         self._manifest_sha: dict[str, str] = {}
         self._patients: dict[str, pd.DataFrame] = {}
+        self._tabular: dict[str, tuple[pd.DataFrame | None, tuple[str, ...]]] = {}
         self._episodes: dict[str, dict[str, Any]] = {}
         self._derived: dict[str, str | None] = {}
         for arm in self.arms:
             path = self.root / arm / "manifest.json"
             data = self._read_raw(path)
             manifest = json.loads(data.decode("utf-8"))
-            if manifest.get("schema_version") != EXPORT_SCHEMA:
+            if manifest.get("schema_version") not in EXPORT_SCHEMAS:
                 raise HeldoutDataError(f"{path}: schema {manifest.get('schema_version')!r}")
             if manifest.get("arm") != arm:
                 raise HeldoutDataError(f"{path}: manifest is for arm {manifest.get('arm')!r}")
@@ -376,6 +383,13 @@ class HeldoutInputReader:
                 dgp = _check_id(draw["dgp"], "dgp")
                 if not self.keeps_draw(dgp, draw.get("draw_source")):
                     continue
+                draw_otype = str(draw.get("outcome_type", "binary"))
+                if draw_otype not in ("binary", "continuous", "survival"):
+                    raise HeldoutDataError(f"{arm}/{generator}/{corpus}/{dgp}: unsupported outcome_type {draw_otype!r}")
+                raw_hints = draw.get("hints_file")
+                hints_file = str(raw_hints) if raw_hints else None
+                if hints_file is not None and (".." in hints_file or hints_file.startswith("/")):
+                    raise HeldoutDataError(f"{arm}/{generator}/{corpus}/{dgp}: unsafe hints_file {hints_file!r}")
                 for cohort in draw["cohorts"]:
                     context = tuple(str(p) for p in cohort["context_ids"])
                     if set(context) & set(query):
@@ -397,6 +411,8 @@ class HeldoutInputReader:
                             context_ids=context,
                             query_ids=query,
                             derived_from=parent,
+                            outcome_type=draw_otype,
+                            hints_file=hints_file,
                         )
                     )
                     if len(context) != specs[-1].n_ctx:
@@ -425,22 +441,75 @@ class HeldoutInputReader:
         data = self._read_checked(arm, f"{generator}/{corpus}/context.json")
         return json.loads(data.decode("utf-8"))
 
+    def tabular_sidecar(self, arm: str, generator: str, corpus: str) -> tuple[pd.DataFrame | None, tuple[str, ...]]:
+        """Optional pre-structured baseline patient table (``tabular.parquet``), manifest-checked."""
+        key = f"{arm}/{generator}/{corpus}"
+        if key not in self._tabular:
+            rel = f"{generator}/{corpus}/{TABULAR_SIDECAR_FILE}"
+            if rel not in self._manifests[arm].get("files", {}):
+                self._tabular[key] = (None, ())
+            else:
+                data = self._read_checked(arm, rel)
+                frame = pd.read_parquet(io.BytesIO(data))
+                if "patient_id" not in frame.columns:
+                    raise HeldoutDataError(f"{key}/{TABULAR_SIDECAR_FILE} lacks patient_id")
+                _check_columns(frame.columns, f"{key}/{TABULAR_SIDECAR_FILE}")
+                overlap = [c for c in frame.columns if c != "patient_id" and c in INPUT_COLUMNS]
+                if overlap:
+                    raise HeldoutDataError(f"{key}/{TABULAR_SIDECAR_FILE} overlaps patients.parquet columns {overlap}")
+                frame = frame.assign(patient_id=frame["patient_id"].astype(str))
+                if frame["patient_id"].duplicated().any():
+                    raise HeldoutDataError(f"{key}/{TABULAR_SIDECAR_FILE} repeats patient IDs")
+                cols = tuple(c for c in frame.columns if c != "patient_id")
+                self._tabular[key] = (frame.set_index("patient_id"), cols)
+        return self._tabular[key]
+
+    def role_hints(self, spec: CohortSpec):
+        """Optional blinded clinical role hints (``hints/{dgp}.json``), manifest-checked."""
+        if not spec.hints_file:
+            return None
+        from oci.tabular_pfn.outcomes import parse_role_hints_json
+
+        rel = f"{spec.generator}/{spec.corpus}/{spec.hints_file}"
+        data = self._read_checked(spec.arm, rel)
+        payload = json.loads(data.decode("utf-8"))
+        try:
+            hint_spec = parse_role_hints_json(payload)
+        except ValueError as exc:
+            raise HeldoutDataError(f"{spec.dgp_key}/{spec.hints_file}: {exc}") from exc
+        _check_columns(hint_spec.all_cols, f"{spec.dgp_key}/{spec.hints_file}")
+        return None if hint_spec.is_empty else hint_spec
+
     def labels(self, spec: CohortSpec) -> pd.DataFrame:
         data = self._read_checked(spec.arm, f"{spec.generator}/{spec.corpus}/labels/{spec.dgp}.parquet")
         frame = pd.read_parquet(io.BytesIO(data))
-        if tuple(frame.columns) != LABEL_COLUMNS:
+        expected = SURVIVAL_LABEL_COLUMNS if spec.outcome_type == "survival" else LABEL_COLUMNS
+        if tuple(frame.columns) != expected:
             raise HeldoutDataError(f"{spec.dgp_key} labels have columns {list(frame.columns)}")
         frame = frame.assign(patient_id=frame["patient_id"].astype(str))
         if set(frame["patient_id"]) & set(spec.query_ids):
             raise HeldoutDataError(f"{spec.dgp_key} labels include query rows")
-        for column in ("treatment", "outcome"):
-            values = set(np.unique(frame[column].to_numpy(dtype=np.float64)))
-            if not values <= {0.0, 1.0}:
-                raise HeldoutDataError(f"{spec.dgp_key} {column} is not binary")
+        t_vals = set(np.unique(frame["treatment"].to_numpy(dtype=np.float64)))
+        if not t_vals <= {0.0, 1.0}:
+            raise HeldoutDataError(f"{spec.dgp_key} treatment is not binary")
+        y_arr = frame["outcome"].to_numpy(dtype=np.float64)
+        if spec.outcome_type == "binary":
+            if not set(np.unique(y_arr)) <= {0.0, 1.0}:
+                raise HeldoutDataError(f"{spec.dgp_key} outcome is not binary")
+        elif spec.outcome_type == "continuous":
+            if not np.all(np.isfinite(y_arr)):
+                raise HeldoutDataError(f"{spec.dgp_key} continuous outcome contains non-finite values")
+        else:
+            if not np.all(np.isfinite(y_arr)) or not np.all(y_arr > 0.0):
+                raise HeldoutDataError(f"{spec.dgp_key} survival outcome times must be strictly positive and finite")
+            ev_vals = set(np.unique(frame["event"].to_numpy(dtype=np.float64)))
+            if not ev_vals <= {0.0, 1.0}:
+                raise HeldoutDataError(f"{spec.dgp_key} event is not binary")
         return frame.set_index("patient_id")
 
     def inputs(self, spec: CohortSpec) -> CohortInputs:
         patients = self.patients(spec.arm, spec.generator, spec.corpus)
+        tab_df, tab_cols = self.tabular_sidecar(spec.arm, spec.generator, spec.corpus)
         labels = self.labels(spec)
         missing = [p for p in spec.context_ids if p not in labels.index]
         if missing:
@@ -452,14 +521,33 @@ class HeldoutInputReader:
         ctx_labels = labels.loc[list(spec.context_ids)]
         t = ctx_labels["treatment"].to_numpy(dtype=np.float64)
         y = ctx_labels["outcome"].to_numpy(dtype=np.float64)
+        ev = (
+            ctx_labels["event"].to_numpy(dtype=np.float64)
+            if spec.outcome_type == "survival"
+            else None
+        )
         if t.min() == t.max():
             raise HeldoutDataError(f"{spec.cohort_id}: the context has a single treatment arm")
+        pat_out = patients.loc[rows].reset_index(drop=True)
+        if tab_df is not None and tab_cols:
+            absent_tab = [p for p in rows if p not in tab_df.index]
+            if absent_tab:
+                raise HeldoutDataError(
+                    f"{spec.cohort_id}: {len(absent_tab)} rows are not in {TABULAR_SIDECAR_FILE}"
+                )
+            tab_slice = tab_df.loc[rows, list(tab_cols)].reset_index(drop=True)
+            pat_out = pd.concat([pat_out, tab_slice], axis=1)
+        rh_spec = self.role_hints(spec)
         return CohortInputs(
             spec=spec,
-            patients=patients.loc[rows].reset_index(drop=True),
+            patients=pat_out,
             t_ctx=t,
             y_ctx=y,
             question=self.question(spec.arm, spec.generator, spec.corpus),
+            outcome_type=spec.outcome_type,
+            event_ctx=ev,
+            tabular_cols=tab_cols,
+            role_hint_spec=rh_spec,
         )
 
 
@@ -561,6 +649,16 @@ def load_truths(
         def column(name: str) -> np.ndarray | None:
             return query[name].to_numpy(dtype=np.float64) if name in query.columns else None
 
+        meta_d = metadata[spec.dgp_key]
+        otype = str(meta_d.get("outcome_type", spec.outcome_type))
+        raw_scale = meta_d.get("outcome_scale")
+        if raw_scale is None and isinstance(meta_d.get("achieved"), Mapping):
+            raw_scale = meta_d["achieved"].get("outcome_scale")
+        if raw_scale is None and otype == "continuous" and "outcome" in context.columns:
+            ctx_sd = float(np.std(context["outcome"].to_numpy(dtype=np.float64)))
+            raw_scale = ctx_sd if np.isfinite(ctx_sd) and ctx_sd > 1e-6 else 1.0
+        oscale = None if raw_scale is None else float(raw_scale)
+
         truths[spec.cohort_id] = CohortTruth(
             cohort_id=spec.cohort_id,
             true_ite=query["true_ite"].to_numpy(dtype=np.float64),
@@ -568,6 +666,8 @@ def load_truths(
             true_y1=column("true_y1"),
             true_prop=column("true_prop"),
             ate_target=float(context["true_ite"].mean()),
+            outcome_type=otype,
+            outcome_scale=oscale,
         )
         if "true_ite_identified" in frame.columns and not np.array_equal(
             frame["true_ite_identified"].to_numpy(dtype=np.float64),
@@ -580,6 +680,8 @@ def load_truths(
                 true_y1=None,
                 true_prop=column("true_prop"),
                 ate_target=float(context["true_ite_identified"].mean()),
+                outcome_type=otype,
+                outcome_scale=oscale,
             )
         if "true_in_overlap" in frame.columns:
             mask = query["true_in_overlap"].to_numpy(dtype=bool)

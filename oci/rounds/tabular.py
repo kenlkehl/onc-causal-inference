@@ -99,9 +99,35 @@ def context_blocks(pool: int, sizes: Sequence[int]) -> list[tuple[int, int, int]
 # Generation
 
 
-def usable_context(t: np.ndarray, y: np.ndarray, min_arm: int) -> bool:
-    """At least ``min_arm`` rows in each arm, and both outcome values in each arm."""
-
+def usable_context(
+    t: np.ndarray,
+    y: np.ndarray,
+    min_arm: int,
+    *,
+    outcome_type: str = "binary",
+    event: np.ndarray | None = None,
+) -> bool:
+    """At least ``min_arm`` rows in each arm, with usable outcome variation / events per arm."""
+    if outcome_type == "survival":
+        if event is None:
+            return False
+        ev = np.asarray(event, dtype=np.float64)
+        for arm in (0, 1):
+            m = t == arm
+            if int(m.sum()) < min_arm:
+                return False
+            ya = y[m]
+            if not np.all(np.isfinite(ya)) or not np.all(ya > 0.0):
+                return False
+            if int((ev[m] > 0.5).sum()) < 2:
+                return False
+        return True
+    if outcome_type == "continuous":
+        for arm in (0, 1):
+            ya = y[t == arm]
+            if len(ya) < min_arm or not np.all(np.isfinite(ya)) or float(np.std(ya)) <= 1e-8:
+                return False
+        return True
     for arm in (0, 1):
         ya = y[t == arm]
         if len(ya) < min_arm or len(np.unique(ya)) < 2:
@@ -121,6 +147,7 @@ def generate_tabular(
     settings: Mapping[str, Any],
     sealed: bool,
     load_plugins=None,
+    include_role_hints: bool = False,
 ) -> dict[str, Any]:
     """Write the cohorts of accepted tabular specs; returns counts and the manifest hash.
 
@@ -165,22 +192,64 @@ def generate_tabular(
                 X = np.where(M > 0, np.nan, X).astype(np.float32)
                 t = np.asarray(study["t"], dtype=np.float32)
                 y = np.asarray(study["y"], dtype=np.float32)
+                otype = str(study.get("meta", {}).get("outcome_type", "binary"))
+                ev = np.asarray(study["event"], dtype=np.float32) if otype == "survival" else None
                 rel = f"{short}/{draw}.npz"
-                data = _npz_bytes(X_pool=X[:pool], t_pool=t[:pool], y_pool=y[:pool], X_query=X[pool:])
+                npz_payload: dict[str, np.ndarray] = {
+                    "X_pool": X[:pool],
+                    "t_pool": t[:pool],
+                    "y_pool": y[:pool],
+                    "X_query": X[pool:],
+                }
+                if ev is not None:
+                    npz_payload["event_pool"] = ev[:pool]
+                if include_role_hints and "roles" in study:
+                    from oci.tabular_pfn.outcomes import sample_training_role_hints
+
+                    rh = sample_training_role_hints(
+                        np.asarray(study["roles"]),
+                        np.random.default_rng([seed, 0x48494E54]),
+                        prob=1.0,
+                    )
+                    if rh is not None:
+                        npz_payload["role_hints"] = rh.astype(np.float32)
+                data = _npz_bytes(**npz_payload)
                 _atomic_write(input_dir / rel, data)
                 files[rel] = {"sha256": _sha256(data), "bytes": len(data)}
                 cohorts = []
                 for n_ctx, start, stop in blocks:
-                    if not usable_context(t[start:stop], y[start:stop], min_arm):
+                    if not usable_context(
+                        t[start:stop],
+                        y[start:stop],
+                        min_arm,
+                        outcome_type=otype,
+                        event=None if ev is None else ev[start:stop],
+                    ):
                         skipped += 1
                         continue
                     cohorts.append({"n_ctx": n_ctx, "start": start, "stop": stop})
-                listing.append({"spec_sha256": sha, "draw": draw, "p": int(X.shape[1]), "file": rel,
-                                "cohorts": cohorts})
+                draw_entry: dict[str, Any] = {
+                    "spec_sha256": sha,
+                    "draw": draw,
+                    "p": int(X.shape[1]),
+                    "file": rel,
+                    "cohorts": cohorts,
+                }
+                if otype != "binary":
+                    draw_entry["outcome_type"] = otype
+                if "role_hints" in npz_payload:
+                    draw_entry["has_role_hints"] = True
+                listing.append(draw_entry)
                 oracle = _npz_bytes(**{name: np.asarray(study[name], dtype=np.float64) for name in ORACLE_ARRAYS})
                 meta = {"kind": "tabular", "spec_sha256": sha, "draw": draw, "tag": record.get("tag"),
                         "dl_bucket": record.get("dl_bucket"), "p": int(X.shape[1]),
                         "p_bucket": record.get("p_bucket"), "cell": cell}
+                if otype != "binary":
+                    meta["outcome_type"] = otype
+                    if otype == "continuous":
+                        meta["outcome_scale"] = float(max(np.std(y[:pool]), 1e-4))
+                    elif otype == "survival":
+                        meta["outcome_scale"] = 1.0
                 _atomic_write(oracle_dir / short / f"{draw}.npz", oracle)
                 _atomic_write(oracle_dir / short / f"{draw}.json",
                               json.dumps(meta, sort_keys=True).encode("utf-8"))
@@ -223,6 +292,7 @@ class TabularCohortSpec:
     file: str
     query_ids: tuple[str, ...]
     round_number: int = 0
+    outcome_type: str = "binary"
 
     @property
     def arm(self) -> str:
@@ -270,6 +340,10 @@ class TabularInputs:
     t_ctx: np.ndarray
     y_ctx: np.ndarray
     X_q: np.ndarray
+    outcome_type: str = "binary"
+    event_ctx: np.ndarray | None = None
+    role_hints: np.ndarray | None = None
+    role_hint_spec: Any = None
 
     @property
     def n_ctx(self) -> int:
@@ -341,7 +415,9 @@ class TabularCohortReader:
                 specs.append(TabularCohortSpec(
                     split=self.split, spec_sha256=str(entry["spec_sha256"]), draw=str(entry["draw"]),
                     n_ctx=int(cohort["n_ctx"]), start=int(cohort["start"]), stop=int(cohort["stop"]),
-                    p=int(entry["p"]), file=str(entry["file"]), query_ids=query, round_number=self.round_number,
+                    p=int(entry["p"]), file=str(entry["file"]), query_ids=query,
+                    round_number=self.round_number,
+                    outcome_type=str(entry.get("outcome_type", "binary")),
                 ))
         ids = [s.cohort_id for s in specs]
         if len(set(ids)) != len(ids):
@@ -355,7 +431,10 @@ class TabularCohortReader:
             if entry is None or entry.get("sha256") != _sha256(data):
                 raise TabularDataError(f"{rel} does not match its manifest hash")
             with np.load(io.BytesIO(data), allow_pickle=False) as npz:
-                if set(npz.files) != {"X_pool", "t_pool", "y_pool", "X_query"}:
+                required = {"X_pool", "t_pool", "y_pool", "X_query"}
+                allowed = required | {"event_pool", "role_hints"}
+                got = set(npz.files)
+                if not required.issubset(got) or not got.issubset(allowed):
                     raise TabularDataError(f"{rel} holds unexpected arrays {sorted(npz.files)}")
                 self._cache = {rel: {k: npz[k] for k in npz.files}}
         return self._cache[rel]
@@ -366,12 +445,20 @@ class TabularCohortReader:
         t = arrays["t_pool"][rows].astype(np.float64)
         if t.min() == t.max():
             raise TabularDataError(f"{spec.cohort_id}: the context has a single treatment arm")
+        otype = spec.outcome_type
+        ev = arrays["event_pool"][rows].astype(np.float64) if "event_pool" in arrays else None
+        if otype == "survival" and ev is None:
+            raise TabularDataError(f"{spec.cohort_id}: survival cohort missing event_pool")
+        rh = arrays["role_hints"].astype(np.float32) if "role_hints" in arrays else None
         return TabularInputs(
             spec=spec,
             X_ctx=arrays["X_pool"][rows].astype(np.float64),
             t_ctx=t,
             y_ctx=arrays["y_pool"][rows].astype(np.float64),
             X_q=arrays["X_query"].astype(np.float64),
+            outcome_type=otype,
+            event_ctx=ev,
+            role_hints=rh,
         )
 
 
@@ -433,6 +520,10 @@ def load_tabular_truths(
                 raise TabularDataError(f"{meta_path} has no valid cell (got {meta.get('cell')!r}); "
                                        "regenerate the split's tabular cohorts")
             metadata[spec.dgp_key] = {k: meta.get(k) for k in ORACLE_META_KEYS}
+            if meta.get("outcome_type") and meta.get("outcome_type") != "binary":
+                metadata[spec.dgp_key]["outcome_type"] = str(meta["outcome_type"])
+            if meta.get("outcome_scale") is not None:
+                metadata[spec.dgp_key]["outcome_scale"] = float(meta["outcome_scale"])
         arrays = cache[spec.dgp_key]
         n_total = arrays["true_ite"].shape[0]
         n_query = len(spec.query_ids)
@@ -440,6 +531,8 @@ def load_tabular_truths(
         if spec.stop > n_total - n_query:
             raise TabularDataError(f"{spec.cohort_id}: context rows overlap the query rows")
         ctx = slice(spec.start, spec.stop)
+        otype = str(metadata[spec.dgp_key].get("outcome_type", spec.outcome_type))
+        oscale = metadata[spec.dgp_key].get("outcome_scale")
         truths[spec.cohort_id] = CohortTruth(
             cohort_id=spec.cohort_id,
             true_ite=arrays["true_ite"][q],
@@ -447,6 +540,8 @@ def load_tabular_truths(
             true_y1=arrays["true_y1"][q],
             true_prop=arrays["true_propensity"][q],
             ate_target=float(np.mean(arrays["true_ite"][ctx])),
+            outcome_type=otype,
+            outcome_scale=None if oscale is None else float(oscale),
         )
     return TabularOracleBundle(truths=truths, identified={}, metadata=metadata, hashes=hashes,
                                overlap={}, equity_strata={})
@@ -512,11 +607,22 @@ class TabularPFNRawMethod:
         return dict(self._identity)
 
     def predict(self, inputs: TabularInputs) -> list[CohortPrediction]:
+        from oci.evaluation.pfn_inference import tabular_pfn_predictor
         from oci.evaluation.sealed_fm_methods import _prediction
 
         X_ctx = np.asarray(inputs.X_ctx, dtype=np.float32)
         X_q = np.asarray(inputs.X_q, dtype=np.float32)
-        return [_prediction(self.predictor, X_ctx, X_q, inputs, self.name, self.crossfit_folds,
+        predictor = (
+            tabular_pfn_predictor(
+                self.model,
+                self.device,
+                outcome_type=inputs.outcome_type,
+                role_hints=inputs.role_hints,
+            )
+            if (inputs.outcome_type != "binary" or inputs.role_hints is not None)
+            else self.predictor
+        )
+        return [_prediction(predictor, X_ctx, X_q, inputs, self.name, self.crossfit_folds,
                             M_ctx=inputs.M_ctx, M_q=inputs.M_q)]
 
 

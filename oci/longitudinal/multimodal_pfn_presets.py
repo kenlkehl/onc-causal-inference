@@ -253,14 +253,19 @@ PRESETS["MultimodalTabularPFN_programs_round01"] = {
 
 PRESETS["MultimodalTabularPFN_multi_outcome_v1"] = {
     "description": (
-        "Multi-outcome (binary, continuous, Cox single-absorbing-event survival) and role-hint-aware "
-        "MultimodalTabularPFN initialized from SparseTabularCausalPFN_multi_outcome_v1, inheriting "
-        "its normalized CATE loss balance, multi-outcome prior mixture, and role-hint conditioning "
-        "across Streams A, B, C, and tabular replay."
+        "Multi-outcome (binary, continuous, Cox single-absorbing-event survival), "
+        "pre-structured tabular-fused multimodal, and role-hint-aware MultimodalTabularPFN "
+        "initialized from SparseTabularCausalPFN_multi_outcome_v1, inheriting its normalized "
+        "CATE loss balance, multi-outcome prior mixture, and role-hint conditioning across "
+        "Streams A, B, C (including longitudinal_documented fusion), and tabular replay."
     ),
     "train": {
         **PRESETS["MultimodalTabularPFN_programs_round01"]["train"],
         "tabular_init_dir": "artifacts/SparseTabularCausalPFN_multi_outcome_v1",
+        "rich_notes_only_prob": 0.25,
+        "rich_longitudinal_prob": 0.25,
+        "rich_longitudinal_documented_prob": 0.25,
+        "stream_b_tabular_prob": 0.60,
     },
 }
 

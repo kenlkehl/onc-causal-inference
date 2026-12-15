@@ -849,6 +849,8 @@ def inverse_link(link: str, eta: np.ndarray) -> np.ndarray:
         return expit(eta)
     if link == "cloglog":
         return -np.expm1(-np.exp(np.minimum(eta, 30.0)))
+    if link in ("identity", "cox"):
+        return np.asarray(eta, dtype=float)
     raise ValueError(f"unknown link {link!r}")
 
 
@@ -874,6 +876,8 @@ class Draw:
     positivity: dict[str, Any] | None = None
     targets: dict[str, float] = field(default_factory=dict)
     achieved: dict[str, float] = field(default_factory=dict)
+    outcome_type: str = "binary"
+    outcome_params: dict[str, float] = field(default_factory=dict)
 
     @property
     def context_spec(self) -> ContextSpec:
@@ -924,12 +928,39 @@ class Draw:
         u_t = rng.random(len(table))
         u_y = rng.random(len(table))
         treatment = (u_t < out["true_prop"]).astype(np.int8)
-        risk = np.where(treatment == 1, out["true_y1"], out["true_y0"])
-        outcome = (u_y < risk).astype(np.int8)
-        return pd.DataFrame({**out, "treatment": treatment, "outcome": outcome})
+        if self.outcome_type == "binary":
+            risk = np.where(treatment == 1, out["true_y1"], out["true_y0"])
+            outcome = (u_y < risk).astype(np.int8)
+            return pd.DataFrame({**out, "treatment": treatment, "outcome": outcome})
+        if self.outcome_type == "continuous":
+            mu_obs = np.where(treatment == 1, out["true_y1"], out["true_y0"])
+            noise_sd = float(self.outcome_params.get("noise_sd", 1.0))
+            outcome = mu_obs + rng.normal(0.0, noise_sd, size=len(table))
+            return pd.DataFrame({**out, "treatment": treatment, "outcome": outcome.astype(np.float64)})
+        if self.outcome_type == "survival":
+            eta_obs = np.where(treatment == 1, out["true_y1"], out["true_y0"])
+            shape = float(self.outcome_params.get("weibull_shape", 1.2))
+            base_scale = float(self.outcome_params.get("base_scale", 1.0))
+            censor_rate = float(self.outcome_params.get("censor_rate", 0.5))
+            censor_dep = float(self.outcome_params.get("censor_dependence", 0.0))
+            u_ev = np.clip(u_y, 1e-12, 1.0 - 1e-12)
+            haz_mult = np.exp(np.clip(eta_obs, -8.0, 8.0))
+            t_ev = base_scale * ((-np.log(u_ev)) / haz_mult) ** (1.0 / max(shape, 0.25))
+            u_c = np.clip(rng.random(len(table)), 1e-12, 1.0 - 1e-12)
+            c_rate = censor_rate * np.exp(
+                np.clip(censor_dep * (eta_obs - float(eta_obs.mean())), -4.0, 4.0)
+            )
+            t_c = -np.log(u_c) / np.maximum(c_rate, 1e-8)
+            obs_time = np.maximum(np.minimum(t_ev, t_c), 1e-4).astype(np.float64)
+            event = (t_ev <= t_c).astype(np.int8)
+            return pd.DataFrame({**out, "treatment": treatment, "outcome": obs_time, "event": event})
+        raise ValueError(f"unsupported outcome_type {self.outcome_type!r}")
 
     def to_json(self) -> dict[str, Any]:
         record = asdict(self)
+        if self.outcome_type == "binary" and not self.outcome_params:
+            record.pop("outcome_type", None)
+            record.pop("outcome_params", None)
         record["prevalence_class"] = self.modifier.get("prevalence_class")
         record["modifier_form"] = self.modifier.get("form")
         record["modifier_source"] = self.modifier.get("source")
@@ -939,6 +970,8 @@ class Draw:
     def from_json(cls, record: dict[str, Any]) -> "Draw":
         data = {k: v for k, v in record.items()
                 if k not in {"prevalence_class", "modifier_form", "modifier_source"}}
+        data.setdefault("outcome_type", "binary")
+        data.setdefault("outcome_params", {})
         data["treatment_terms"] = [Term(**t) for t in data["treatment_terms"]]
         data["outcome_terms"] = [Term(**t) for t in data["outcome_terms"]]
         data["treatment_interactions"] = [
@@ -1123,15 +1156,30 @@ def build_draw(
     regime: str,
     generator: str,
     rng: np.random.Generator,
+    outcome_type: str = "binary",
 ) -> Draw:
-    """Fit one draw to a corpus table (spec section 4, 2026-12-09)."""
+    """Fit one draw to a corpus table (spec section 4, 2026-12-09).
+
+    With ``outcome_type == "binary"`` (the default), the sampling sequence and
+    fitted draw are bit-for-bit identical to the frozen v1 benchmark. With
+    ``"continuous"`` or ``"survival"`` (single-absorbing-event Cox PH), the
+    outcome link and effect scale are calibrated on the corresponding target
+    scale using a separate RNG step only when non-binary.
+    """
+    if outcome_type not in ("binary", "continuous", "survival"):
+        raise ValueError(f"unsupported outcome_type {outcome_type!r}")
 
     cls = resolve_class(mechanism, cell, rng)
     modifier = build_modifier(cls, table, context, rng, generator)
     if cls == "S3" and regime in {"benefit", "harm"}:
         # The rare stratum reverses the effect: benefit outside and harm inside, or the reverse.
         regime = "crossover" if regime == "benefit" else "reverse_crossover"
-    link = "cloglog" if cls == "V5" else "logit"
+    if outcome_type == "continuous":
+        link = "identity"
+    elif outcome_type == "survival":
+        link = "cox"
+    else:
+        link = "cloglog" if cls == "V5" else "logit"
 
     candidates = []
     for name in candidate_columns(context, generator=generator):
@@ -1205,8 +1253,128 @@ def build_draw(
                 outcome_terms=y_terms, intercept=0.0,
                 modifier=modifier, delta0=0.0, delta1=0.0,
                 treatment_interactions=t_inter, outcome_interactions=y_inter,
-                positivity=positivity, targets=targets)
+                positivity=positivity, targets=targets, outcome_type=outcome_type)
     _solve_alpha(draw, table, targets["treat_rate"])
+
+    if outcome_type == "continuous":
+        # Calibrate continuous outcome on a realistic clinical scale (e.g. biomarker / lab / QoL units).
+        outcome_scale = float(np.exp(rng.uniform(np.log(1.5), np.log(25.0))))
+        control_mean = float(rng.choice([-10.0, 0.0, 5.0, 20.0, 50.0]) + rng.uniform(-2.0, 2.0))
+        noise_sd = float(outcome_scale * rng.uniform(0.45, 1.15))
+        raw_eta0 = draw.outcome_linear_predictor(table)
+        eta_sd = float(np.std(raw_eta0))
+        prog_scale = (0.75 * outcome_scale / eta_sd) if eta_sd > 1e-6 else 1.0
+        for t_obj in draw.outcome_terms:
+            t_obj.coef *= prog_scale
+        for it_obj in draw.outcome_interactions:
+            it_obj.coef *= prog_scale
+        draw.intercept = control_mean - float(np.mean(draw.outcome_linear_predictor(table)))
+        if regime == "null":
+            draw.delta0 = 0.0
+            draw.delta1 = 0.0
+            achieved_sd = 0.0
+        else:
+            target_sd = float(outcome_scale * rng.uniform(0.18, 0.50))
+            g = modifier_value(table, context, modifier)
+            g_sd = float(np.std(g))
+            if g_sd > 1e-8:
+                scale_eff = target_sd / g_sd
+                draw.delta0, draw.delta1 = _deltas(regime, scale_eff, ratio)
+                ate = float(np.mean(draw.tau(table)))
+                max_ate = 0.85 * outcome_scale
+                if abs(ate) > max_ate:
+                    draw.delta0 -= ate - np.sign(ate) * max_ate
+                achieved_sd = float(np.std(draw.tau(table)))
+            else:
+                achieved_sd = 0.0
+        out = draw.evaluate(table)
+        y_total_sd = float(np.sqrt(np.var(out["true_y0"]) + noise_sd ** 2))
+        draw.outcome_params = {
+            "control_mean": control_mean,
+            "outcome_scale": y_total_sd,
+            "noise_sd": noise_sd,
+        }
+        draw.achieved = {
+            "treat_rate": float(np.mean(out["true_prop"])),
+            "control_mean": float(np.mean(out["true_y0"])),
+            "outcome_scale": y_total_sd,
+            "noise_sd": noise_sd,
+            "ite_sd": float(np.std(out["true_ite"])),
+            "ate": float(np.mean(out["true_ite"])),
+            "naive_bias": naive_bias(draw, table),
+            "effect_ratio": float(ratio),
+            "solved_ite_sd": float(achieved_sd),
+        }
+        return draw
+
+    if outcome_type == "survival":
+        # Calibrate single-absorbing-event Cox PH log-hazards with Weibull baseline & right censoring.
+        raw_eta0 = draw.outcome_linear_predictor(table)
+        eta_sd = float(np.std(raw_eta0))
+        target_prog_sd = float(rng.uniform(0.45, 0.90))
+        prog_scale = (target_prog_sd / eta_sd) if eta_sd > 1e-6 else 1.0
+        for t_obj in draw.outcome_terms:
+            t_obj.coef *= prog_scale
+        for it_obj in draw.outcome_interactions:
+            it_obj.coef *= prog_scale
+        draw.intercept = -float(np.mean(draw.outcome_linear_predictor(table)))
+        if regime == "null":
+            draw.delta0 = 0.0
+            draw.delta1 = 0.0
+            achieved_sd = 0.0
+        else:
+            target_sd = float(rng.uniform(0.20, 0.55))
+            g = modifier_value(table, context, modifier)
+            g_sd = float(np.std(g))
+            if g_sd > 1e-8:
+                scale_eff = target_sd / g_sd
+                draw.delta0, draw.delta1 = _deltas(regime, scale_eff, ratio)
+                ate = float(np.mean(draw.tau(table)))
+                if abs(ate) > 0.65:
+                    draw.delta0 -= ate - np.sign(ate) * 0.65
+                achieved_sd = float(np.std(draw.tau(table)))
+            else:
+                achieved_sd = 0.0
+        out = draw.evaluate(table)
+        shape = float(rng.uniform(0.85, 1.75))
+        target_event_rate = float(rng.uniform(0.40, 0.80))
+        censor_dep = float(rng.uniform(0.0, 0.45))
+        # Calibrate exponential censoring rate on a fixed probe grid so E[T_ev <= T_c] ~= target_event_rate.
+        e_prob = out["true_prop"]
+        eta_mix = np.where(e_prob >= 0.5, out["true_y1"], out["true_y0"])
+        eta_shift = eta_mix - float(eta_mix.mean())
+        cal_rng = np.random.default_rng(int(rng.integers(2**31 - 1)))
+        u_ev_cal = np.clip(cal_rng.random(len(table)), 1e-12, 1.0 - 1e-12)
+        t_ev_cal = ((-np.log(u_ev_cal)) / np.exp(np.clip(eta_mix, -8.0, 8.0))) ** (1.0 / shape)
+        dep_mult = np.exp(np.clip(censor_dep * eta_shift, -4.0, 4.0))
+
+        def _event_rate_gap(log_c: float) -> float:
+            cr = float(np.exp(log_c)) * dep_mult
+            # P(T_c >= t_ev_cal) = exp(-cr * t_ev_cal)
+            return float(np.mean(np.exp(-cr * t_ev_cal))) - target_event_rate
+
+        censor_rate = float(np.exp(_root(lambda lc: -_event_rate_gap(lc), lo=-12.0, hi=12.0)))
+        draw.outcome_params = {
+            "weibull_shape": shape,
+            "base_scale": 1.0,
+            "censor_rate": censor_rate,
+            "censor_dependence": censor_dep,
+            "target_event_rate": target_event_rate,
+            "outcome_scale": 1.0,
+        }
+        draw.achieved = {
+            "treat_rate": float(np.mean(out["true_prop"])),
+            "target_event_rate": target_event_rate,
+            "weibull_shape": shape,
+            "outcome_scale": 1.0,
+            "ite_sd": float(np.std(out["true_ite"])),
+            "ate": float(np.mean(out["true_ite"])),
+            "naive_bias": naive_bias(draw, table),
+            "effect_ratio": float(ratio),
+            "solved_ite_sd": float(achieved_sd),
+        }
+        return draw
+
     _solve_intercept(draw, table, targets["control_risk"])
 
     if regime == "null":

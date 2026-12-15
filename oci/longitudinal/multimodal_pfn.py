@@ -3144,8 +3144,20 @@ class MultimodalTabularPFN(nn.Module):
                 )
                 M_exp_ctx = torch.cat([mt_c, (~torch.isfinite(X_exp_ctx)).float()], dim=1)
                 M_exp_q = torch.cat([mt_q, (~torch.isfinite(X_exp_q)).float()], dim=1)
+            n_extra = int(et_c.shape[1])
             X_exp_ctx = torch.cat([et_c, X_exp_ctx], dim=1)
             X_exp_q = torch.cat([et_q, X_exp_q], dim=1)
+            if role_hints is not None and n_extra > 0 and X_exp_ctx.shape[1] > n_extra:
+                rh_in = (
+                    role_hints.to(device=device, dtype=torch.float32)
+                    if isinstance(role_hints, torch.Tensor)
+                    else torch.as_tensor(role_hints, device=device, dtype=torch.float32)
+                )
+                if rh_in.ndim == 2 and rh_in.shape == (n_extra, 2):
+                    role_hints = torch.cat(
+                        [rh_in, rh_in.new_zeros((int(X_exp_ctx.shape[1]) - n_extra, 2))],
+                        dim=0,
+                    )
         if notes_only:
             if t_ctx is None or y_ctx is None:
                 t_ctx, y_ctx = binary_observations(context_rows, device)
@@ -3478,11 +3490,13 @@ def _mixed_episode_worker(job):
     if kind == "multimodal_presence":
         from synthetic_data.longitudinal import sample_informative_presence_episode
 
-        # (kind, design, seed, step, size, micro_step, paraphrase_ref[, held_out[, library_ref, library_prob]])
+        # (kind, design, seed, step, size, micro_step, paraphrase_ref[, held_out[, library_ref, library_prob[, include_extra_tabular, role_hint_prob]]])
         _, design, seed, step, size, micro_step, pbank_ref, *rest = job
         held_out = bool(rest[0]) if rest else False
         library_ref = rest[1] if len(rest) > 1 else None
         library_prob = float(rest[2]) if len(rest) > 2 else 0.0
+        include_extra_tabular = bool(rest[3]) if len(rest) > 3 else False
+        role_hint_prob = float(rest[4]) if len(rest) > 4 else 0.0
         p_bank = _get_worker_paraphrase_bank(pbank_ref)
         library = _get_worker_library_sampler(library_ref) if library_prob > 0.0 else None
         rows, prov = sample_informative_presence_episode(
@@ -3495,6 +3509,8 @@ def _mixed_episode_worker(job):
             held_out=held_out,
             library=library,
             library_prob=library_prob if library is not None else 0.0,
+            include_extra_tabular=include_extra_tabular,
+            role_hint_prob=role_hint_prob,
         )
         return "multimodal_presence", rows, prov
     if kind == "tabular":
@@ -3604,19 +3620,67 @@ def _score_multimodal_pfn_episode(
     *,
     notes_only: bool = False,
     precision: str = "auto",
+    outcome_type: str = "binary",
+    t_ctx: torch.Tensor | None = None,
+    y_ctx: torch.Tensor | None = None,
+    event_ctx: torch.Tensor | None = None,
+    truth_override: np.ndarray | None = None,
+    extra_tabular_ctx: np.ndarray | torch.Tensor | None = None,
+    extra_tabular_q: np.ndarray | torch.Tensor | None = None,
+    extra_tabular_M_ctx: np.ndarray | torch.Tensor | None = None,
+    extra_tabular_M_q: np.ndarray | torch.Tensor | None = None,
+    role_hints: np.ndarray | torch.Tensor | None = None,
 ) -> dict:
     device = model.centers.device
     ctx_rows = rows[:context_size]
     q_rows = rows[context_size:]
+    otype = str(outcome_type)
     outcome_logits, prop_logits, scale, _ = model(
-        ctx_rows, q_rows, notes_only=notes_only, precision=precision
+        ctx_rows,
+        q_rows,
+        notes_only=notes_only,
+        extra_tabular_ctx=extra_tabular_ctx,
+        extra_tabular_q=extra_tabular_q,
+        extra_tabular_M_ctx=extra_tabular_M_ctx,
+        extra_tabular_M_q=extra_tabular_M_q,
+        t_ctx=t_ctx,
+        y_ctx=y_ctx,
+        outcome_type=otype,
+        event_ctx=event_ctx,
+        role_hints=role_hints,
+        precision=precision,
     )
     pred = model.risks(outcome_logits, scale).detach().cpu().numpy()
-    truth = np.asarray([[r[k] for k in TARGETS] for r in q_rows], dtype=np.float32)
-    t, y = binary_observations(ctx_rows, device)
-    rates = ArmScale.from_context(t, y).rate
-    arm_mean_ite = float((rates[1] - rates[0]).item())
-    ridge_ite = _ridge_t_learner_cate(ctx_rows, q_rows)
+    if truth_override is not None:
+        truth = np.asarray(truth_override, dtype=np.float32)
+    else:
+        truth = np.asarray([[r[k] for k in TARGETS] for r in q_rows], dtype=np.float32)
+
+    if t_ctx is None or y_ctx is None:
+        t_use, y_use = binary_observations(ctx_rows, device)
+    else:
+        t_use, y_use = t_ctx.to(device), y_ctx.to(device)
+    if otype == "binary":
+        rates = ArmScale.from_context(t_use, y_use).rate
+        arm_mean_ite = float((rates[1] - rates[0]).item())
+        ridge_ite = _ridge_t_learner_cate(ctx_rows, q_rows)
+        outcome_scale = 1.0
+    elif otype == "continuous":
+        y_np = y_use.detach().float().cpu().numpy()
+        t_np = t_use.detach().float().cpu().numpy()
+        m1 = float(y_np[t_np > 0.5].mean()) if np.any(t_np > 0.5) else float(y_np.mean())
+        m0 = float(y_np[t_np <= 0.5].mean()) if np.any(t_np <= 0.5) else float(y_np.mean())
+        arm_mean_ite = m1 - m0
+        ridge_ite = np.full(len(q_rows), arm_mean_ite, dtype=np.float32)
+        outcome_scale = max(float(np.std(y_np)), 1e-3)
+    else:
+        from oci.tabular_pfn.outcomes import cox_arm_log_hazard_centers
+
+        ev_use = event_ctx.to(device) if event_ctx is not None else torch.ones_like(y_use)
+        centers, _, _ = cox_arm_log_hazard_centers(y_use.float(), ev_use.float(), t_use.float())
+        arm_mean_ite = float((centers[1] - centers[0]).item())
+        ridge_ite = np.full(len(q_rows), arm_mean_ite, dtype=np.float32)
+        outcome_scale = 1.0
 
     prop_err = None
     if all(r.get(PROPENSITY_COL) is not None for r in q_rows):
@@ -3633,6 +3697,8 @@ def _score_multimodal_pfn_episode(
         arm_mean_err=arm_mean_ite - true_ite,
         ridge_err=ridge_ite - true_ite,
         prop_err=prop_err,
+        outcome_type=otype,
+        outcome_scale=outcome_scale,
     )
 
 
@@ -3690,7 +3756,14 @@ def _harness_summary(records: list[dict]) -> dict:
     for index, rec in enumerate(records):
         cohort = f"study_{index:05d}"
         true_ite = np.asarray(rec["true_ite"], dtype=np.float64)
-        truths[cohort] = CohortTruth(cohort_id=cohort, true_ite=true_ite)
+        otype = str(rec.get("outcome_type", "binary"))
+        oscale = rec.get("outcome_scale")
+        truths[cohort] = CohortTruth(
+            cohort_id=cohort,
+            true_ite=true_ite,
+            outcome_type=otype,
+            outcome_scale=None if oscale is None else float(oscale),
+        )
         preds.append(CohortPrediction(cohort_id=cohort, method="model", cate=rec["pred_ite"]))
         preds.append(CohortPrediction(cohort_id=cohort, method="arm_mean_raw",
                                       cate=true_ite + np.asarray(rec["arm_mean_err"])))
@@ -3714,6 +3787,8 @@ def evaluate_multimodal_pfn(
     paraphrase_bank_path: str | Path | None = None,
     purpose: str | None = None,
     use_informative_presence_stream: bool = False,
+    prior: PriorConfig | None = None,
+    stream_b_tabular_prob: float = 0.0,
 ) -> dict:
     """Evaluate ``MultimodalTabularPFN`` on held-out longitudinal studies.
 
@@ -3742,16 +3817,30 @@ def evaluate_multimodal_pfn(
     by_design: dict[str, list[dict]] = {}
     by_width: dict[str, list[dict]] = {}
     by_gen: dict[str, list[dict]] = {}
+    by_outcome_type: dict[str, list[dict]] = {}
 
     pbank_str = str(paraphrase_bank_path) if paraphrase_bank_path else None
+    eval_multi_outcome = bool(
+        prior is not None and (prior.continuous_outcome_prob > 0.0 or prior.survival_outcome_prob > 0.0)
+    )
+    eval_role_hint_prob = (
+        float(prior.role_hint_prob)
+        if (prior is not None and model.tabular_head.cfg.enable_role_hints and prior.role_hint_prob > 0.0)
+        else 0.0
+    )
+    eval_tab_prob = float(stream_b_tabular_prob) if use_informative_presence_stream else 0.0
+    dev = model.centers.device
 
     def _eval_jobs():
         for step in range(1, studies + 1):
             design = _select_episode_design(seed, step, True, designs)
             if use_informative_presence_stream:
-                yield (
-                    step,
-                    (
+                inc_tab = bool(
+                    eval_tab_prob > 0.0
+                    and float(np.random.default_rng([seed, step, 0x544142]).random()) < eval_tab_prob
+                )
+                if inc_tab or eval_role_hint_prob > 0.0:
+                    job = (
                         "multimodal_presence",
                         design,
                         2 * seed + 1,
@@ -3760,8 +3849,23 @@ def evaluate_multimodal_pfn(
                         0,
                         pbank_str,
                         True,
-                    ),
-                )
+                        None,
+                        0.0,
+                        inc_tab,
+                        eval_role_hint_prob,
+                    )
+                else:
+                    job = (
+                        "multimodal_presence",
+                        design,
+                        2 * seed + 1,
+                        step,
+                        context_size + query_size,
+                        0,
+                        pbank_str,
+                        True,
+                    )
+                yield (step, job)
             else:
                 yield (
                     step,
@@ -3787,16 +3891,97 @@ def evaluate_multimodal_pfn(
         _eval_jobs(), num_workers=num_workers, max_inflight=max_inflight
     ) as prefetcher:
         for done_idx in range(1, studies + 1):
-            _, _, rows, prov = prefetcher.next_item()
+            step_meta, _, rows, prov = prefetcher.next_item()
+            ep_otype = str(prov.get("outcome_type", "binary"))
+            ep_t_ctx = ep_y_ctx = ep_ev_ctx = None
+            truth_override = None
+            if ep_otype == "binary" and eval_multi_outcome:
+                from oci.tabular_pfn.prior import convert_study_outcome, sample_outcome_type
+
+                out_rng = np.random.default_rng([seed, int(step_meta), 524287])
+                ep_otype = sample_outcome_type(prior, out_rng)
+                if ep_otype != "binary":
+                    t_all = np.asarray([r["treatment_indicator"] for r in rows], dtype=np.float32)
+                    y_all = np.asarray([r["outcome_indicator"] for r in rows], dtype=np.float32)
+                    y0_all = np.asarray([r[TARGETS[0]] for r in rows], dtype=np.float32)
+                    y1_all = np.asarray([r[TARGETS[1]] for r in rows], dtype=np.float32)
+                    pr_all = np.asarray([r[PROPENSITY_COL] for r in rows], dtype=np.float32)
+                    conv = convert_study_outcome(
+                        {
+                            "t": t_all,
+                            "y": y_all,
+                            "true_y0": y0_all,
+                            "true_y1": y1_all,
+                            "true_ite": y1_all - y0_all,
+                            "true_propensity": pr_all,
+                            "meta": {
+                                "outcome_type": "binary",
+                                "is_null_hte": bool(prov.get("is_null_hte", False)),
+                            },
+                        },
+                        ep_otype,
+                        out_rng,
+                    )
+                    ep_t_ctx = torch.from_numpy(conv["t"][:context_size]).to(dev)
+                    ep_y_ctx = torch.from_numpy(conv["y"][:context_size]).to(dev)
+                    if ep_otype == "survival":
+                        ep_ev_ctx = torch.from_numpy(conv["event"][:context_size]).to(dev)
+                        eta_obs_ctx = np.where(
+                            conv["t"][:context_size] > 0.5,
+                            conv["true_y1"][:context_size],
+                            conv["true_y0"][:context_size],
+                        )
+                        ctx_center = float(eta_obs_ctx.mean())
+                        q0 = conv["true_y0"][context_size:] - ctx_center
+                        q1 = conv["true_y1"][context_size:] - ctx_center
+                    else:
+                        q0 = conv["true_y0"][context_size:]
+                        q1 = conv["true_y1"][context_size:]
+                    truth_override = np.stack([q0, q1], axis=1).astype(np.float32)
+            elif ep_otype != "binary":
+                t_all = np.asarray([r["treatment_indicator"] for r in rows], dtype=np.float32)
+                y_all = np.asarray([r["outcome_indicator"] for r in rows], dtype=np.float32)
+                y0_all = np.asarray([r[TARGETS[0]] for r in rows], dtype=np.float32)
+                y1_all = np.asarray([r[TARGETS[1]] for r in rows], dtype=np.float32)
+                ep_t_ctx = torch.from_numpy(t_all[:context_size]).to(dev)
+                ep_y_ctx = torch.from_numpy(y_all[:context_size]).to(dev)
+                if ep_otype == "survival":
+                    ev_all = np.asarray([r.get("event_indicator", 1) for r in rows], dtype=np.float32)
+                    ep_ev_ctx = torch.from_numpy(ev_all[:context_size]).to(dev)
+                    eta_obs_ctx = np.where(
+                        t_all[:context_size] > 0.5, y1_all[:context_size], y0_all[:context_size]
+                    )
+                    ctx_center = float(eta_obs_ctx.mean())
+                    q0 = y0_all[context_size:] - ctx_center
+                    q1 = y1_all[context_size:] - ctx_center
+                else:
+                    q0 = y0_all[context_size:]
+                    q1 = y1_all[context_size:]
+                truth_override = np.stack([q0, q1], axis=1).astype(np.float32)
+
+            et_all = prov.get("extra_tabular")
+            et_m_all = prov.get("extra_tabular_M")
+            et_rh = prov.get("extra_tabular_role_hints") if eval_role_hint_prob > 0.0 else None
             rec = _score_multimodal_pfn_episode(
                 model,
                 rows,
                 context_size,
                 notes_only=bool(prov.get("notes_only", False)),
                 precision=precision,
+                outcome_type=ep_otype,
+                t_ctx=ep_t_ctx,
+                y_ctx=ep_y_ctx,
+                event_ctx=ep_ev_ctx,
+                truth_override=truth_override,
+                extra_tabular_ctx=et_all[:context_size] if et_all is not None else None,
+                extra_tabular_q=et_all[context_size:] if et_all is not None else None,
+                extra_tabular_M_ctx=et_m_all[:context_size] if et_m_all is not None else None,
+                extra_tabular_M_q=et_m_all[context_size:] if et_m_all is not None else None,
+                role_hints=et_rh,
             )
             del rows
             records.append(rec)
+            by_outcome_type.setdefault(ep_otype, []).append(rec)
             if done_idx % 16 == 0:
                 _release_host_memory()
             if designs:
@@ -3822,6 +4007,29 @@ def evaluate_multimodal_pfn(
     result["eval_seed"] = int(seed)
     result["eval_purpose"] = purpose or "development"
     result["harness"] = _harness_summary(records)
+    if len(by_outcome_type) > 1 or "binary" not in by_outcome_type:
+        norm_sq = np.concatenate(
+            [((r["pred_ite"] - r["true_ite"]) / max(float(r.get("outcome_scale", 1.0)), 1e-3)) ** 2 for r in records]
+        )
+        result["norm_cate_rmse"] = float(np.sqrt(np.mean(norm_sq)))
+        result["by_outcome_type"] = {
+            ot: {
+                **_aggregate_eval(vals),
+                "norm_cate_rmse": float(
+                    np.sqrt(
+                        np.mean(
+                            np.concatenate(
+                                [
+                                    ((r["pred_ite"] - r["true_ite"]) / max(float(r.get("outcome_scale", 1.0)), 1e-3)) ** 2
+                                    for r in vals
+                                ]
+                            )
+                        )
+                    )
+                ),
+            }
+            for ot, vals in sorted(by_outcome_type.items())
+        }
     if designs:
         result["by_width"] = {k: _aggregate_eval(v) for k, v in sorted(by_width.items())}
         result["by_generalization"] = {k: _aggregate_eval(v) for k, v in sorted(by_gen.items())}
@@ -4027,6 +4235,7 @@ def train_multimodal_pfn(
     resume: bool = True,
     prior_library: str | Path | None = None,
     stream_b_library_prob: float = 0.0,
+    stream_b_tabular_prob: float = 0.0,
     init_from: str | Path | None = None,
     init_from_head: str = "source",
     rich_cache_dir: str | Path | None = None,
@@ -4040,6 +4249,7 @@ def train_multimodal_pfn(
     rich_query_size: int = 128,
     rich_notes_only_prob: float = 0.40,
     rich_longitudinal_prob: float = 0.40,
+    rich_longitudinal_documented_prob: float = 0.0,
     rich_within_cohort_prob: float = 0.65,
     rich_note_presence_prob: float = 0.35,
     rich_capture_prob: float = 0.0,
@@ -4124,8 +4334,12 @@ def train_multimodal_pfn(
         raise ValueError("v23_note_presence_prob > 0 requires v23_include_note_cadence=True")
     if not 0.0 <= float(stream_b_library_prob) <= 1.0:
         raise ValueError("stream_b_library_prob must be in [0, 1]")
+    if not 0.0 <= float(stream_b_tabular_prob) <= 1.0:
+        raise ValueError("stream_b_tabular_prob must be in [0, 1]")
     if stream_b_library_prob > 0.0 and not use_informative_presence_stream:
         raise ValueError("stream_b_library_prob > 0 requires use_informative_presence_stream=True")
+    if stream_b_tabular_prob > 0.0 and not use_informative_presence_stream:
+        raise ValueError("stream_b_tabular_prob > 0 requires use_informative_presence_stream=True")
     if init_from is not None and structured_init_dir:
         raise ValueError("init_from and structured_init_dir are mutually exclusive")
     if tabular_init_dir is None and init_from is None:
@@ -4155,8 +4369,13 @@ def train_multimodal_pfn(
             f"each step's micro-steps); got {float(v23_prob):g} + {float(rich_prob):g} + {float(multimodal_prob):g}"
         )
     if not (0.0 <= float(rich_notes_only_prob) <= 1.0 and 0.0 <= float(rich_longitudinal_prob)
-            and float(rich_notes_only_prob) + float(rich_longitudinal_prob) <= 1.0 + 1e-12):
-        raise ValueError("rich_notes_only_prob and rich_longitudinal_prob must be probabilities summing to at most 1")
+            and 0.0 <= float(rich_longitudinal_documented_prob)
+            and float(rich_notes_only_prob) + float(rich_longitudinal_prob)
+            + float(rich_longitudinal_documented_prob) <= 1.0 + 1e-12):
+        raise ValueError(
+            "rich_notes_only_prob, rich_longitudinal_prob, and rich_longitudinal_documented_prob "
+            "must be probabilities summing to at most 1"
+        )
     if encoder_grad_patients is not None and int(encoder_grad_patients) < 1:
         raise ValueError("encoder_grad_patients must be positive (or None for every patient)")
     if simulated_max_context is not None and int(simulated_max_context) < int(min_context_size):
@@ -4278,6 +4497,10 @@ def train_multimodal_pfn(
                                   if settings.get("rich_prob", 0.0) > 0 else 0.0),
             "rich_cache_manifest_sha256": settings.get("rich_cache_manifest_sha256"),
             "v23_note_day_shift": bool(settings.get("v23_note_day_shift", False)),
+            "stream_b_tabular_prob": float(settings.get("stream_b_tabular_prob", 0.0)),
+            "rich_longitudinal_documented_prob": float(
+                settings.get("rich_longitudinal_documented_prob", 0.0)
+            ),
         }
         given = {
             "v23_unmeasured_conf_sign": v23_unmeasured_conf_sign,
@@ -4293,6 +4516,10 @@ def train_multimodal_pfn(
             "rich_capture_prob": eff_rich_capture_prob,
             "rich_cache_manifest_sha256": rich_manifest_sha,
             "v23_note_day_shift": bool(v23_note_day_shift),
+            "stream_b_tabular_prob": float(stream_b_tabular_prob),
+            "rich_longitudinal_documented_prob": (
+                float(rich_longitudinal_documented_prob) if rich_cache_dir is not None else 0.0
+            ),
         }
         if resumed != given:
             raise ValueError(f"resume settings differ from {ckpt_path} (saved {resumed}, given {given})")
@@ -4404,6 +4631,10 @@ def train_multimodal_pfn(
                 "rich_note_presence_prob": float(rich_note_presence_prob),
                 "rich_capture_prob": eff_rich_capture_prob,
             })
+            if float(rich_longitudinal_documented_prob) > 0.0:
+                settings["rich_longitudinal_documented_prob"] = float(rich_longitudinal_documented_prob)
+        if float(stream_b_tabular_prob) > 0.0:
+            settings["stream_b_tabular_prob"] = float(stream_b_tabular_prob)
         if v23_note_day_shift:
             settings["v23_note_day_shift"] = True
         # Large-context settings, recorded only when used (earlier runs' settings are unchanged)
@@ -4530,9 +4761,13 @@ def train_multimodal_pfn(
         }
         if host_note_stream:
             rich_episode_kwargs["host_note_stream"] = True
+        if float(rich_longitudinal_documented_prob) > 0.0:
+            rich_episode_kwargs["longitudinal_documented_prob"] = float(rich_longitudinal_documented_prob)
         if prior.continuous_outcome_prob > 0.0 or prior.survival_outcome_prob > 0.0:
             rich_episode_kwargs["continuous_outcome_prob"] = float(prior.continuous_outcome_prob)
             rich_episode_kwargs["survival_outcome_prob"] = float(prior.survival_outcome_prob)
+        if model.tabular_head.cfg.enable_role_hints and prior.role_hint_prob > 0.0:
+            rich_episode_kwargs["role_hint_prob"] = float(prior.role_hint_prob)
         if library_path is not None:
             from functools import partial
 
@@ -4733,6 +4968,15 @@ def train_multimodal_pfn(
         eval_inflight = min(eval_workers, 2) if eval_workers > 0 else None
         long_ev = None
         if eval_studies > 0:
+            eval_mm_extra: dict = {}
+            if (
+                prior.continuous_outcome_prob > 0.0
+                or prior.survival_outcome_prob > 0.0
+                or prior.role_hint_prob > 0.0
+                or float(stream_b_tabular_prob) > 0.0
+            ):
+                eval_mm_extra["prior"] = prior
+                eval_mm_extra["stream_b_tabular_prob"] = float(stream_b_tabular_prob)
             long_ev = evaluate_multimodal_pfn(
                 model,
                 seed=seed,
@@ -4746,6 +4990,7 @@ def train_multimodal_pfn(
                 max_inflight=eval_inflight,
                 paraphrase_bank_path=pbank_local,
                 use_informative_presence_stream=use_informative_presence_stream,
+                **eval_mm_extra,
             )
             _release_host_memory()
         tab_ev = None
@@ -5010,8 +5255,19 @@ def train_multimodal_pfn(
                         seed, step, False, train_designs, micro_step=micro_idx + 1
                     )
                     if use_informative_presence_stream:
-                        yield (
-                            (step, micro_idx, n_ctx_ep),
+                        inc_tab = bool(
+                            float(stream_b_tabular_prob) > 0.0
+                            and float(
+                                np.random.default_rng([seed, step, micro_idx, 0x544142]).random()
+                            )
+                            < float(stream_b_tabular_prob)
+                        )
+                        sb_rh_prob = (
+                            float(prior.role_hint_prob)
+                            if (model.tabular_head.cfg.enable_role_hints and prior.role_hint_prob > 0.0)
+                            else 0.0
+                        )
+                        sb_job = (
                             (
                                 "multimodal_presence",
                                 design,
@@ -5023,8 +5279,24 @@ def train_multimodal_pfn(
                                 False,
                                 stream_b_library_ref,
                                 float(stream_b_library_prob),
-                            ),
+                                inc_tab,
+                                sb_rh_prob,
+                            )
+                            if (inc_tab or sb_rh_prob > 0.0)
+                            else (
+                                "multimodal_presence",
+                                design,
+                                seed,
+                                step,
+                                n_ctx_ep + query_size,
+                                micro_idx + 1,
+                                pbank_str,
+                                False,
+                                stream_b_library_ref,
+                                float(stream_b_library_prob),
+                            )
                         )
+                        yield ((step, micro_idx, n_ctx_ep), sb_job)
                     else:
                         yield (
                             (step, micro_idx, n_ctx_ep),
@@ -5134,6 +5406,7 @@ def train_multimodal_pfn(
                     ep_meta = ep["meta"]
                     v23_otype = str(ep_meta.get("outcome_type", "binary"))
                     v23_ev_ctx = ep.get("event_ctx") if v23_otype == "survival" else None
+                    v23_rh = ep.get("role_hints") if model.tabular_head.cfg.enable_role_hints else None
                     v23_is_notes_only = bool(ep_meta.get("obs_mode") == "notes_only")
                     detach_head_now = bool(
                         detach_head_on_notes_only and v23_is_notes_only and not cur_head_frozen
@@ -5148,8 +5421,11 @@ def train_multimodal_pfn(
                                 ep["note_stream_q"],
                                 ep["t_ctx"],
                                 ep["y_ctx"],
+                                M_exp_ctx=ep.get("M_ctx"),
+                                M_exp_q=ep.get("M_q"),
                                 outcome_type=v23_otype,
                                 event_ctx=v23_ev_ctx,
+                                role_hints=v23_rh,
                                 precision=precision,
                                 always_screen_learned_cols=cur_screen_learned,
                                 learned_gate_floor=cur_gate_floor,
@@ -5162,8 +5438,11 @@ def train_multimodal_pfn(
                                 ep["t_ctx"],
                                 ep["y_ctx"],
                                 ep["X_q"],
+                                M_ctx=ep.get("M_ctx"),
+                                M_q=ep.get("M_q"),
                                 outcome_type=v23_otype,
                                 event_ctx=v23_ev_ctx,
+                                role_hints=v23_rh,
                             )
                         ep_loss, parts = model.tabular_head.loss_components(
                             ol,
@@ -5199,6 +5478,7 @@ def train_multimodal_pfn(
                     ep_meta = ep["meta"]
                     rich_otype = str(ep_meta.get("outcome_type", "binary"))
                     rich_ev_ctx = ep.get("event_ctx") if rich_otype == "survival" else None
+                    rich_rh = ep.get("role_hints") if model.tabular_head.cfg.enable_role_hints else None
                     detach_head_now = not cur_head_frozen and _detach_rich_head(ep_meta, detach_head_on_notes_only)
                     aux_out = _SequentialAux() if cur_aux_z_weight > 0.0 else None
                     with _temporary_freeze_tabular_head(model, detach_head_now):
@@ -5211,8 +5491,11 @@ def train_multimodal_pfn(
                                 ep["note_stream_q"],
                                 ep["t_ctx"],
                                 ep["y_ctx"],
+                                M_exp_ctx=ep.get("M_ctx"),
+                                M_exp_q=ep.get("M_q"),
                                 outcome_type=rich_otype,
                                 event_ctx=rich_ev_ctx,
+                                role_hints=rich_rh,
                                 precision=precision,
                                 always_screen_learned_cols=cur_screen_learned,
                                 learned_gate_floor=cur_gate_floor,
@@ -5226,8 +5509,11 @@ def train_multimodal_pfn(
                                 ep["t_ctx"],
                                 ep["y_ctx"],
                                 ep["X_q"],
+                                M_ctx=ep.get("M_ctx"),
+                                M_q=ep.get("M_q"),
                                 outcome_type=rich_otype,
                                 event_ctx=rich_ev_ctx,
+                                role_hints=rich_rh,
                             )
                         ep_loss, parts = model.tabular_head.loss_components(
                             ol,
@@ -5268,62 +5554,94 @@ def train_multimodal_pfn(
                     rows = payload
                     ctx_rows = rows[:n_ctx_ep]
                     q_rows = rows[n_ctx_ep:]
-                    mm_otype = "binary"
+                    mm_otype = str(prov.get("outcome_type", "binary"))
                     mm_t_ctx: torch.Tensor | None = None
                     mm_y_ctx: torch.Tensor | None = None
                     mm_ev_ctx: torch.Tensor | None = None
-                    if prior.continuous_outcome_prob > 0.0 or prior.survival_outcome_prob > 0.0:
-                        from oci.tabular_pfn.prior import convert_study_outcome, sample_outcome_type
-
-                        mm_out_rng = np.random.default_rng([seed, step, micro_idx, 524287])
-                        mm_otype = sample_outcome_type(prior, mm_out_rng)
                     if mm_otype != "binary":
                         t_all = np.asarray([r["treatment_indicator"] for r in rows], dtype=np.float32)
                         y_all = np.asarray([r["outcome_indicator"] for r in rows], dtype=np.float32)
                         y0_all = np.asarray([r[TARGETS[0]] for r in rows], dtype=np.float32)
                         y1_all = np.asarray([r[TARGETS[1]] for r in rows], dtype=np.float32)
                         pr_all = np.asarray([r[PROPENSITY_COL] for r in rows], dtype=np.float32)
-                        conv = convert_study_outcome(
-                            {
-                                "t": t_all,
-                                "y": y_all,
-                                "true_y0": y0_all,
-                                "true_y1": y1_all,
-                                "true_ite": y1_all - y0_all,
-                                "true_propensity": pr_all,
-                                "meta": {"outcome_type": "binary"},
-                            },
-                            mm_otype,
-                            mm_out_rng,
-                        )
-                        mm_t_ctx = torch.from_numpy(conv["t"][:n_ctx_ep]).to(dev)
-                        mm_y_ctx = torch.from_numpy(conv["y"][:n_ctx_ep]).to(dev)
+                        mm_t_ctx = torch.from_numpy(t_all[:n_ctx_ep]).to(dev)
+                        mm_y_ctx = torch.from_numpy(y_all[:n_ctx_ep]).to(dev)
                         if mm_otype == "survival":
-                            mm_ev_ctx = torch.from_numpy(conv["event"][:n_ctx_ep]).to(dev)
-                            ctx_center = float(
-                                0.5 * (conv["true_y0"][:n_ctx_ep] + conv["true_y1"][:n_ctx_ep]).mean()
+                            ev_all = np.asarray([r.get("event_indicator", 1) for r in rows], dtype=np.float32)
+                            mm_ev_ctx = torch.from_numpy(ev_all[:n_ctx_ep]).to(dev)
+                            eta_obs_ctx = np.where(
+                                t_all[:n_ctx_ep] > 0.5, y1_all[:n_ctx_ep], y0_all[:n_ctx_ep]
                             )
-                            q0 = conv["true_y0"][n_ctx_ep:] - ctx_center
-                            q1 = conv["true_y1"][n_ctx_ep:] - ctx_center
+                            ctx_center = float(eta_obs_ctx.mean())
+                            q0 = y0_all[n_ctx_ep:] - ctx_center
+                            q1 = y1_all[n_ctx_ep:] - ctx_center
                         else:
-                            q0 = conv["true_y0"][n_ctx_ep:]
-                            q1 = conv["true_y1"][n_ctx_ep:]
+                            q0 = y0_all[n_ctx_ep:]
+                            q1 = y1_all[n_ctx_ep:]
                         oracle = torch.stack(
                             [torch.from_numpy(q0).to(dev), torch.from_numpy(q1).to(dev)],
                             dim=1,
                         ).float()
                         true_prop = torch.from_numpy(pr_all[n_ctx_ep:]).to(dev).float()
                     else:
-                        oracle = torch.tensor(
-                            [[r[k] for k in TARGETS] for r in q_rows],
-                            device=dev,
-                            dtype=torch.float32,
-                        )
-                        true_prop = torch.tensor(
-                            [r[PROPENSITY_COL] for r in q_rows],
-                            device=dev,
-                            dtype=torch.float32,
-                        )
+                        if prior.continuous_outcome_prob > 0.0 or prior.survival_outcome_prob > 0.0:
+                            from oci.tabular_pfn.prior import convert_study_outcome, sample_outcome_type
+
+                            mm_out_rng = np.random.default_rng([seed, step, micro_idx, 524287])
+                            mm_otype = sample_outcome_type(prior, mm_out_rng)
+                        if mm_otype != "binary":
+                            t_all = np.asarray([r["treatment_indicator"] for r in rows], dtype=np.float32)
+                            y_all = np.asarray([r["outcome_indicator"] for r in rows], dtype=np.float32)
+                            y0_all = np.asarray([r[TARGETS[0]] for r in rows], dtype=np.float32)
+                            y1_all = np.asarray([r[TARGETS[1]] for r in rows], dtype=np.float32)
+                            pr_all = np.asarray([r[PROPENSITY_COL] for r in rows], dtype=np.float32)
+                            conv = convert_study_outcome(
+                                {
+                                    "t": t_all,
+                                    "y": y_all,
+                                    "true_y0": y0_all,
+                                    "true_y1": y1_all,
+                                    "true_ite": y1_all - y0_all,
+                                    "true_propensity": pr_all,
+                                    "meta": {
+                                        "outcome_type": "binary",
+                                        "is_null_hte": bool(prov.get("is_null_hte", False)),
+                                    },
+                                },
+                                mm_otype,
+                                mm_out_rng,
+                            )
+                            mm_t_ctx = torch.from_numpy(conv["t"][:n_ctx_ep]).to(dev)
+                            mm_y_ctx = torch.from_numpy(conv["y"][:n_ctx_ep]).to(dev)
+                            if mm_otype == "survival":
+                                mm_ev_ctx = torch.from_numpy(conv["event"][:n_ctx_ep]).to(dev)
+                                eta_obs_ctx = np.where(
+                                    conv["t"][:n_ctx_ep] > 0.5,
+                                    conv["true_y1"][:n_ctx_ep],
+                                    conv["true_y0"][:n_ctx_ep],
+                                )
+                                ctx_center = float(eta_obs_ctx.mean())
+                                q0 = conv["true_y0"][n_ctx_ep:] - ctx_center
+                                q1 = conv["true_y1"][n_ctx_ep:] - ctx_center
+                            else:
+                                q0 = conv["true_y0"][n_ctx_ep:]
+                                q1 = conv["true_y1"][n_ctx_ep:]
+                            oracle = torch.stack(
+                                [torch.from_numpy(q0).to(dev), torch.from_numpy(q1).to(dev)],
+                                dim=1,
+                            ).float()
+                            true_prop = torch.from_numpy(pr_all[n_ctx_ep:]).to(dev).float()
+                        else:
+                            oracle = torch.tensor(
+                                [[r[k] for k in TARGETS] for r in q_rows],
+                                device=dev,
+                                dtype=torch.float32,
+                            )
+                            true_prop = torch.tensor(
+                                [r[PROPENSITY_COL] for r in q_rows],
+                                device=dev,
+                                dtype=torch.float32,
+                            )
                     if kind == "multimodal_presence":
                         mm_notes_only = bool(prov.get("notes_only", False))
                     else:
@@ -5331,6 +5649,13 @@ def train_multimodal_pfn(
                         if multimodal_notes_only_prob > 0.0:
                             drop_rng = np.random.default_rng([seed, step, micro_idx, 104729])
                             mm_notes_only = bool(drop_rng.random() < multimodal_notes_only_prob)
+                    mm_et_all = prov.get("extra_tabular")
+                    mm_et_m_all = prov.get("extra_tabular_M")
+                    mm_rh = (
+                        prov.get("extra_tabular_role_hints")
+                        if model.tabular_head.cfg.enable_role_hints
+                        else None
+                    )
                     detach_head_now = bool(
                         detach_head_on_notes_only and mm_notes_only and not cur_head_frozen
                     )
@@ -5340,10 +5665,15 @@ def train_multimodal_pfn(
                             ctx_rows,
                             q_rows,
                             notes_only=mm_notes_only,
+                            extra_tabular_ctx=mm_et_all[:n_ctx_ep] if mm_et_all is not None else None,
+                            extra_tabular_q=mm_et_all[n_ctx_ep:] if mm_et_all is not None else None,
+                            extra_tabular_M_ctx=mm_et_m_all[:n_ctx_ep] if mm_et_m_all is not None else None,
+                            extra_tabular_M_q=mm_et_m_all[n_ctx_ep:] if mm_et_m_all is not None else None,
                             t_ctx=mm_t_ctx,
                             y_ctx=mm_y_ctx,
                             outcome_type=mm_otype,
                             event_ctx=mm_ev_ctx,
+                            role_hints=mm_rh,
                             precision=precision,
                             always_screen_learned_cols=cur_screen_learned,
                             learned_gate_floor=cur_gate_floor,
@@ -5632,6 +5962,13 @@ def _build_parser(train_defaults: dict | None = None) -> argparse.ArgumentParser
         help="Fraction of Stream-B training episodes whose treatment and outcome come from library "
         "programs (needs --prior-library and --use-informative-presence-stream).",
     )
+    tr.add_argument(
+        "--stream-b-tabular-prob",
+        type=float,
+        default=0.0,
+        help="Fraction of Stream-B episodes that also supply pre-structured patient-level tabular "
+        "covariates (and optional role hints) alongside raw multimodal streams.",
+    )
     tr.add_argument("--structured-init-dir", default=None, type=Path)
     tr.add_argument("--design-bank", default=str(DEFAULT_BANK))
     tr.add_argument("--paraphrase-bank", default=None)
@@ -5707,6 +6044,13 @@ def _build_parser(train_defaults: dict | None = None) -> argparse.ArgumentParser
     tr.add_argument("--rich-query-size", type=int, default=128)
     tr.add_argument("--rich-notes-only-prob", type=float, default=0.40)
     tr.add_argument("--rich-longitudinal-prob", type=float, default=0.40)
+    tr.add_argument(
+        "--rich-longitudinal-documented-prob",
+        type=float,
+        default=0.0,
+        help="Fraction of Stream-C episodes that fuse pre-structured documented covariates "
+        "together with all 5 longitudinal streams.",
+    )
     tr.add_argument("--rich-within-cohort-prob", type=float, default=0.65)
     tr.add_argument("--rich-capture-prob", type=float, default=0.0,
                     help="Probability of partial chart capture with the tabular head frozen. Mutually exclusive "
@@ -5951,13 +6295,14 @@ def _code_provenance() -> dict:
 
 
 #: ``train`` arguments added after runs were first recorded, with the values those runs used.
-_ADDED_TRAIN_ARG_DEFAULTS = {"prior_library": None, "stream_b_library_prob": 0.0, "init_from": None,
-                             "init_from_head": "source", "note_chunk_pooling": False,
+_ADDED_TRAIN_ARG_DEFAULTS = {"prior_library": None, "stream_b_library_prob": 0.0, "stream_b_tabular_prob": 0.0,
+                             "init_from": None, "init_from_head": "source", "note_chunk_pooling": False,
                              "note_type_embedding": False, "v23_note_day_shift": False, "rich_cache_dir": None,
                              "rich_prob": 0.0, "rich_train_split": "train", "rich_eval_split": "monitor",
                              "rich_eval_studies": 32, "rich_eval_context": 800, "rich_min_context": 120,
                              "rich_max_context": 4000, "rich_query_size": 128, "rich_notes_only_prob": 0.40,
-                             "rich_longitudinal_prob": 0.40, "rich_within_cohort_prob": 0.65,
+                             "rich_longitudinal_prob": 0.40, "rich_longitudinal_documented_prob": 0.0,
+                             "rich_within_cohort_prob": 0.65,
                              "rich_note_presence_prob": 0.35, "rich_capture_prob": 0.0, "host_note_stream": False,
                              "encoder_grad_patients": None, "simulated_max_context": None,
                              "eval_large_context_size": 0, "eval_large_studies": 0}
@@ -6160,6 +6505,7 @@ def _dispatch(args: argparse.Namespace, preset: str | None, group: TrainingGroup
             resume=not args.no_resume,
             prior_library=args.prior_library,
             stream_b_library_prob=float(args.stream_b_library_prob),
+            stream_b_tabular_prob=float(args.stream_b_tabular_prob),
             init_from=args.init_from,
             init_from_head=args.init_from_head,
             rich_cache_dir=args.rich_cache_dir,
@@ -6173,6 +6519,7 @@ def _dispatch(args: argparse.Namespace, preset: str | None, group: TrainingGroup
             rich_query_size=args.rich_query_size,
             rich_notes_only_prob=float(args.rich_notes_only_prob),
             rich_longitudinal_prob=float(args.rich_longitudinal_prob),
+            rich_longitudinal_documented_prob=float(args.rich_longitudinal_documented_prob),
             rich_within_cohort_prob=float(args.rich_within_cohort_prob),
             rich_note_presence_prob=float(args.rich_note_presence_prob),
             rich_capture_prob=float(args.rich_capture_prob),

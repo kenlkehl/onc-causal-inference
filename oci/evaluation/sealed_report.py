@@ -144,6 +144,9 @@ def _sort_key(key: str) -> tuple[Any, ...]:
 
     if key.startswith(("equity_ses_low:", "equity_ses_high:")):
         return (4, key, "", "", "", -1)
+    if ":outcome:" in key:
+        arm, _, otype = key.partition(":outcome:")
+        return (1, "", arm, f"outcome:{otype}", "", -1)
     if ":size:" in key:
         arm, _, label = key.partition(":size:")
         return (1, "", arm, "", "", _label_order(label))
@@ -186,13 +189,15 @@ def primary_endpoints(
             mine = [r for r in rows if r["method"] == model]
             if not mine:
                 continue
+            otypes = {str(r.get("outcome_type", "binary")) for r in mine}
+            rmse_metric = "cate_nrmse" if (len(otypes) > 1 or any(ot != "binary" for ot in otypes)) else "cate_rmse"
             tests[f"P1:{label_prefix}{model}"] = aggregate_pooled_skill(mine, n_boot=n_boot, null_value=0.0)
             if comparator and comparator != model:
                 tests[f"P2:{label_prefix}{model}"] = paired_difference(
-                    rows, model, comparator, "cate_rmse", n_boot=n_boot
+                    rows, model, comparator, rmse_metric, n_boot=n_boot
                 )
             tests[f"P4:{label_prefix}{model}"] = paired_difference(
-                rows, model, ZERO_REFERENCE, "cate_rmse", n_boot=n_boot
+                rows, model, ZERO_REFERENCE, rmse_metric, n_boot=n_boot
             )
         out[arm] = tests
     return out
@@ -204,10 +209,16 @@ def summarize_run(
     *,
     n_boot: int = DEFAULT_N_BOOT,
 ) -> dict[str, Any]:
+    outcome_types = {str(r.get("outcome_type", "binary")) for r in records}
+    multi_outcome = len(outcome_types) > 1 or any(ot != "binary" for ot in outcome_types)
     groups: dict[str, list[Mapping[str, Any]]] = {}
     for record in records:
         for key in _group_keys(record):
             groups.setdefault(key, []).append(record)
+        if multi_outcome and is_primary(record):
+            arm = record.get("arm")
+            otype = str(record.get("outcome_type", "binary"))
+            groups.setdefault(f"{arm}:outcome:{otype}", []).append(record)
     endpoints = primary_endpoints(records, methods_spec, n_boot=n_boot)
     for arm, tests in endpoints.items():
         adjusted = holm_adjust({k: v.get("p_value") for k, v in tests.items()})

@@ -139,6 +139,22 @@ class _ConstantClassifier:
         return np.column_stack([1.0 - p, p])
 
 
+class _ConstantRegressor:
+    """Weighted constant prediction, used when a continuous/survival arm has tiny N or zero variance."""
+
+    def __init__(self, y: np.ndarray, sample_weight: np.ndarray | None = None) -> None:
+        y_arr = np.asarray(y, dtype=np.float64)
+        if sample_weight is not None:
+            w = np.asarray(sample_weight, dtype=np.float64)
+            w_sum = float(np.sum(w))
+            self.value_ = float(np.sum(w * y_arr) / w_sum) if w_sum > 1e-12 else float(np.mean(y_arr))
+        else:
+            self.value_ = float(np.mean(y_arr))
+
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        return np.full(X.shape[0], self.value_, dtype=np.float64)
+
+
 _SCALED_KEYS = frozenset({"coef", "power", "min", "max"})
 
 
@@ -184,6 +200,87 @@ def _regressor_factory(kind: str, params: Mapping[str, Any], seed: int) -> Calla
     raise ValueError(f"unknown final learner {kind!r}")
 
 
+def _nuisance_regressor_factory(kind: str, params: Mapping[str, Any], seed: int) -> Callable[[int], Any]:
+    """Adapt nuisance learner settings (designed for classifiers) to a continuous/survival regressor."""
+    if kind == "enet":
+        def _make(n: int) -> Any:
+            resolved = resolve_params(params, n)
+            l1 = resolved.get("l1_ratio", 0.8)
+            cv = int(resolved.get("cv_folds", resolved.get("cv", 3)))
+            max_iter = int(resolved.get("max_iter", 2000))
+            tol = float(resolved.get("tolerance", resolved.get("tol", 1e-3)))
+            n_alphas = int(resolved.get("n_alphas", resolved.get("regularization_grid_size", 16)))
+            return ElasticNetCV(
+                l1_ratio=l1,
+                cv=max(2, min(cv, max(2, n // 3))),
+                n_alphas=max(5, n_alphas),
+                max_iter=max_iter,
+                tol=tol,
+                random_state=seed,
+                n_jobs=1,
+            )
+        return _make
+    if kind == "hgb":
+        return lambda n: HistGradientBoostingRegressor(random_state=seed, **resolve_params(params, n))
+    raise ValueError(f"unknown nuisance learner {kind!r}")
+
+
+def _fit_regression(
+    factory: Callable[[int], Any],
+    X: np.ndarray,
+    y: np.ndarray,
+    *,
+    sample_weight: np.ndarray | None = None,
+) -> Any:
+    y_arr = np.asarray(y, dtype=np.float64)
+    if y_arr.size == 0:
+        raise ValueError("cannot fit a regression model on zero rows")
+    if y_arr.size < 4 or float(np.std(y_arr)) < 1e-12:
+        return _ConstantRegressor(y_arr, sample_weight)
+    model = factory(y_arr.size)
+    params = model.get_params() if hasattr(model, "get_params") else {}
+    if params.get("early_stopping") is True:
+        if int(np.ceil(float(params.get("validation_fraction") or 0.1) * y_arr.size)) < 2:
+            model.set_params(early_stopping=False)
+    if isinstance(model, ElasticNetCV):
+        cv_val = int(params.get("cv") or 3)
+        if cv_val > y_arr.size:
+            model.set_params(cv=max(2, y_arr.size))
+    if sample_weight is not None:
+        return model.fit(X, y_arr, sample_weight=np.asarray(sample_weight, dtype=np.float64))
+    return model.fit(X, y_arr)
+
+
+def _cox_1step_pseudo(time: np.ndarray, event: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(z_cox, weights, H_na)`` for 1-step Cox IRLS partial-likelihood regression."""
+    from oci.tabular_pfn.outcomes import breslow_baseline_curve
+
+    t_arr = np.asarray(time, dtype=np.float64).reshape(-1)
+    ev_arr = np.asarray(event, dtype=np.float64).reshape(-1)
+    ev_times, cum_h0 = breslow_baseline_curve(t_arr, ev_arr, np.zeros_like(t_arr))
+    if len(ev_times) == 0:
+        H_na = np.full_like(t_arr, 0.5)
+    else:
+        idx = np.searchsorted(ev_times, t_arr, side="right") - 1
+        H_na = np.where(idx >= 0, cum_h0[np.clip(idx, 0, len(cum_h0) - 1)], 0.0)
+    w = np.clip(H_na, 0.05, 15.0)
+    z_cox = np.clip((ev_arr - H_na) / w, -5.0, 5.0)
+    return z_cox, w, H_na
+
+
+def _cox_arm_centers(t: np.ndarray, time: np.ndarray, event: np.ndarray) -> tuple[float, float]:
+    """Smoothed Nelson-Aalen arm log-hazard rates centered to the observed-arm mean."""
+    _, _, H_na = _cox_1step_pseudo(time, event)
+    ev = np.asarray(event, dtype=np.float64)
+    rates = []
+    for arm in (0, 1):
+        m = t == arm
+        rates.append(float(np.log((ev[m].sum() + 0.5) / (H_na[m].sum() + 0.5))))
+    obs = np.where(t > 0.5, rates[1], rates[0])
+    shift = float(obs.mean())
+    return rates[0] - shift, rates[1] - shift
+
+
 def _fit_probability(factory: Callable[[int], Any], X: np.ndarray, y: np.ndarray) -> Any:
     y = np.asarray(y, dtype=int)
     if y.size == 0:
@@ -203,8 +300,23 @@ def _proba(model: Any, X: np.ndarray) -> np.ndarray:
     return np.asarray(model.predict_proba(X), dtype=np.float64)[:, 1]
 
 
-def _folds(t: np.ndarray, y: np.ndarray, k: int, seed: int) -> list[tuple[np.ndarray, np.ndarray]]:
-    strata = 2 * np.asarray(t, dtype=int) + np.asarray(y, dtype=int)
+def _folds(
+    t: np.ndarray,
+    y: np.ndarray,
+    k: int,
+    seed: int,
+    *,
+    outcome_type: str = "binary",
+    event: np.ndarray | None = None,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    if outcome_type == "survival":
+        ev = np.ones_like(y) if event is None else np.asarray(event, dtype=np.float64)
+        strata = 2 * np.asarray(t, dtype=int) + (ev > 0.5).astype(int)
+    elif outcome_type == "continuous":
+        med = float(np.median(y))
+        strata = 2 * np.asarray(t, dtype=int) + (y > med).astype(int)
+    else:
+        strata = 2 * np.asarray(t, dtype=int) + np.asarray(y, dtype=int)
     smallest = np.bincount(strata, minlength=4)
     smallest = smallest[smallest > 0].min()
     n_splits = int(max(2, min(k, smallest)))
@@ -222,22 +334,46 @@ def _crossfit_nuisances(
     seed: int,
     arm_models: bool,
     clip: tuple[float, float] = PROPENSITY_CLIP,
+    outcome_type: str = "binary",
+    event: np.ndarray | None = None,
+    reg_factory: Callable[[int], Any] | None = None,
 ) -> dict[str, np.ndarray]:
-    """Out-of-fold e(x) clipped to ``clip``, and either m(x) = E[Y|x] or the per-arm mu0(x), mu1(x)."""
+    """Out-of-fold e(x) clipped to ``clip``, and either m(x) = E[Y|x] or per-arm mu0(x), mu1(x)."""
 
     n = X.shape[0]
     e = np.empty(n)
     m = np.empty(n)
     mu0 = np.empty(n)
     mu1 = np.empty(n)
-    for train, held in _folds(t, y, folds, seed):
+    for train, held in _folds(t, y, folds, seed, outcome_type=outcome_type, event=event):
         e[held] = _proba(_fit_probability(factory, X[train], t[train]), X[held])
-        if arm_models:
-            for arm, target in ((0, mu0), (1, mu1)):
-                rows = train[t[train] == arm]
-                target[held] = _proba(_fit_probability(factory, X[rows], y[rows]), X[held])
+        if outcome_type == "binary":
+            if arm_models:
+                for arm, target in ((0, mu0), (1, mu1)):
+                    rows = train[t[train] == arm]
+                    target[held] = _proba(_fit_probability(factory, X[rows], y[rows]), X[held])
+            else:
+                m[held] = _proba(_fit_probability(factory, X[train], y[train]), X[held])
+        elif outcome_type == "continuous":
+            assert reg_factory is not None
+            if arm_models:
+                for arm, target in ((0, mu0), (1, mu1)):
+                    rows = train[t[train] == arm]
+                    target[held] = np.asarray(_fit_regression(reg_factory, X[rows], y[rows]).predict(X[held]), dtype=np.float64)
+            else:
+                m[held] = np.asarray(_fit_regression(reg_factory, X[train], y[train]).predict(X[held]), dtype=np.float64)
         else:
-            m[held] = _proba(_fit_probability(factory, X[train], y[train]), X[held])
+            assert reg_factory is not None and event is not None
+            z_tr, w_tr, _ = _cox_1step_pseudo(y[train], event[train])
+            if arm_models:
+                for arm, target in ((0, mu0), (1, mu1)):
+                    arm_mask = t[train] == arm
+                    rows = train[arm_mask]
+                    pred = _fit_regression(reg_factory, X[rows], z_tr[arm_mask], sample_weight=w_tr[arm_mask]).predict(X[held])
+                    target[held] = np.clip(np.asarray(pred, dtype=np.float64), -5.5, 5.5)
+            else:
+                pred = _fit_regression(reg_factory, X[train], z_tr, sample_weight=w_tr).predict(X[held])
+                m[held] = np.clip(np.asarray(pred, dtype=np.float64), -5.5, 5.5)
     e = np.clip(e, *clip)
     out = {"e": e}
     if arm_models:
@@ -275,29 +411,64 @@ class CateBaseline(Protocol):
         ...
 
 
-def _validate_context(X: np.ndarray, t: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, ...]:
+def _validate_context(
+    X: np.ndarray,
+    t: np.ndarray,
+    y: np.ndarray,
+    *,
+    outcome_type: str = "binary",
+    event: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
     X = np.asarray(X, dtype=np.float64)
     t = np.asarray(t, dtype=np.float64).reshape(-1)
     y = np.asarray(y, dtype=np.float64).reshape(-1)
     if X.ndim != 2 or X.shape[0] != t.shape[0] or t.shape != y.shape:
         raise ValueError("context X, t, and y must be aligned")
-    if not set(np.unique(t)).issubset({0.0, 1.0}) or not set(np.unique(y)).issubset({0.0, 1.0}):
+    if not set(np.unique(t)).issubset({0.0, 1.0}):
         raise ValueError("treatment and outcome must be binary")
     if np.unique(t).size < 2:
         raise ValueError("context must contain both treatment arms")
-    return X, t, y
+    otype = str(outcome_type)
+    if otype == "binary":
+        if not set(np.unique(y)).issubset({0.0, 1.0}):
+            raise ValueError("treatment and outcome must be binary")
+        return X, t, y, None
+    if otype == "continuous":
+        if not np.all(np.isfinite(y)):
+            raise ValueError("continuous outcome must be finite")
+        return X, t, y, None
+    if otype == "survival":
+        if event is None:
+            raise ValueError("survival outcome requires event indicator")
+        ev = np.asarray(event, dtype=np.float64).reshape(-1)
+        if ev.shape != y.shape:
+            raise ValueError("context event must align with y")
+        if not np.all(np.isfinite(y)) or not np.all(y > 0.0):
+            raise ValueError("survival follow-up times must be strictly positive and finite")
+        if not set(np.unique(ev)).issubset({0.0, 1.0}):
+            raise ValueError("survival event indicator must be binary")
+        return X, t, y, ev
+    raise ValueError(f"unsupported outcome_type {outcome_type!r}")
 
 
 @dataclass
 class ArmMean:
-    """Difference of smoothed arm event rates; the same rule as ``ArmScale.from_context``."""
+    """Difference of smoothed arm event rates (binary), arm means (continuous), or Cox log-hazards (survival)."""
 
     name: str = "arm_mean"
 
-    def fit(self, X, t, y, *, seed: int = 0) -> "ArmMean":
-        _, t, y = _validate_context(X, t, y)
-        self.rate0_ = float((y[t == 0].sum() + 0.5) / ((t == 0).sum() + 1.0))
-        self.rate1_ = float((y[t == 1].sum() + 0.5) / ((t == 1).sum() + 1.0))
+    def fit(self, X, t, y, *, seed: int = 0, outcome_type: str = "binary", event: np.ndarray | None = None) -> "ArmMean":
+        _, t, y, ev = _validate_context(X, t, y, outcome_type=outcome_type, event=event)
+        self.outcome_type_ = str(outcome_type)
+        if self.outcome_type_ == "binary":
+            self.rate0_ = float((y[t == 0].sum() + 0.5) / ((t == 0).sum() + 1.0))
+            self.rate1_ = float((y[t == 1].sum() + 0.5) / ((t == 1).sum() + 1.0))
+        elif self.outcome_type_ == "continuous":
+            self.rate0_ = float(np.mean(y[t == 0]))
+            self.rate1_ = float(np.mean(y[t == 1]))
+        else:
+            assert ev is not None
+            self.rate0_, self.rate1_ = _cox_arm_centers(t, y, ev)
         self.prop_ = float(t.mean())
         return self
 
@@ -313,7 +484,7 @@ class ArmMean:
 
 @dataclass
 class AIPWConstant:
-    """A constant CATE equal to the cross-fitted AIPW ATE of the context rows (clipped to [-1, 1]), with its CI."""
+    """A constant CATE equal to the cross-fitted AIPW / orthogonal Cox ATE of the context rows, with its CI."""
 
     nuisance: str = "enet"
     nuisance_params: Mapping[str, Any] = field(default_factory=dict)
@@ -321,29 +492,55 @@ class AIPWConstant:
     propensity_clip: tuple[float, float] = PROPENSITY_CLIP
     name: str = "aipw_constant"
 
-    def fit(self, X, t, y, *, seed: int = 0) -> "AIPWConstant":
-        X, t, y = _validate_context(X, t, y)
+    def fit(self, X, t, y, *, seed: int = 0, outcome_type: str = "binary", event: np.ndarray | None = None) -> "AIPWConstant":
+        X, t, y, ev = _validate_context(X, t, y, outcome_type=outcome_type, event=event)
+        self.outcome_type_ = str(outcome_type)
         Z = ContextPreprocessor().fit_transform(X)
         factory = _classifier_factory(self.nuisance, self.nuisance_params, seed)
+        reg_factory = (
+            None
+            if self.outcome_type_ == "binary"
+            else _nuisance_regressor_factory(self.nuisance, self.nuisance_params, seed)
+        )
         nuis = _crossfit_nuisances(
             Z, t, y, factory, folds=self.folds, seed=seed, arm_models=True,
             clip=_clip_bounds(self.propensity_clip),
+            outcome_type=self.outcome_type_, event=ev, reg_factory=reg_factory,
         )
-        self.summary_ = summarize_doubly_robust_scores(
-            _aipw_scores(t, y, nuis["e"], nuis["mu0"], nuis["mu1"])
-        )
+        if self.outcome_type_ == "survival":
+            from oci.evaluation.pfn_inference import cox_orthogonal_scores
+
+            assert ev is not None
+            scores = cox_orthogonal_scores(
+                y, ev, t, nuis["mu0"], nuis["mu1"], nuis["e"], clip=_clip_bounds(self.propensity_clip)
+            )
+        else:
+            scores = _aipw_scores(t, y, nuis["e"], nuis["mu0"], nuis["mu1"])
+        self.summary_ = summarize_doubly_robust_scores(scores)
         return self
 
     def predict(self, X) -> dict[str, Any]:
         n = np.asarray(X).shape[0]
         s = self.summary_
-        # A risk difference lies in [-1, 1]; tiny contexts can push the AIPW mean outside it.
-        ate = float(np.clip(s["ate"], -1.0, 1.0))
+        otype = getattr(self, "outcome_type_", "binary")
+        if otype == "binary":
+            # A risk difference lies in [-1, 1]; tiny contexts can push the AIPW mean outside it.
+            ate = float(np.clip(s["ate"], -1.0, 1.0))
+            lo = float(np.clip(s["ate_ci_lower"], -1.0, 1.0))
+            hi = float(np.clip(s["ate_ci_upper"], -1.0, 1.0))
+        elif otype == "survival":
+            ate = float(np.clip(s["ate"], -5.5, 5.5))
+            lo = float(np.clip(s["ate_ci_lower"], -5.5, 5.5))
+            hi = float(np.clip(s["ate_ci_upper"], -5.5, 5.5))
+        else:
+            ate = float(s["ate"])
+            lo = float(s["ate_ci_lower"])
+            hi = float(s["ate_ci_upper"])
         return {
             "cate": np.full(n, ate),
             "ate": ate,
-            "ate_lo": float(np.clip(s["ate_ci_lower"], -1.0, 1.0)),
-            "ate_hi": float(np.clip(s["ate_ci_upper"], -1.0, 1.0)),
+            "ate_lo": lo,
+            "ate_hi": hi,
         }
 
 
@@ -355,20 +552,40 @@ class TLearner:
     nuisance_params: Mapping[str, Any] = field(default_factory=dict)
     name: str = "t_learner"
 
-    def fit(self, X, t, y, *, seed: int = 0) -> "TLearner":
-        X, t, y = _validate_context(X, t, y)
+    def fit(self, X, t, y, *, seed: int = 0, outcome_type: str = "binary", event: np.ndarray | None = None) -> "TLearner":
+        X, t, y, ev = _validate_context(X, t, y, outcome_type=outcome_type, event=event)
+        self.outcome_type_ = str(outcome_type)
         self.pre_ = ContextPreprocessor().fit(X)
         Z = self.pre_.transform(X)
         factory = _classifier_factory(self.nuisance, self.nuisance_params, seed)
-        self.m0_ = _fit_probability(factory, Z[t == 0], y[t == 0])
-        self.m1_ = _fit_probability(factory, Z[t == 1], y[t == 1])
         self.e_ = _fit_probability(factory, Z, t)
+        if self.outcome_type_ == "binary":
+            self.m0_ = _fit_probability(factory, Z[t == 0], y[t == 0])
+            self.m1_ = _fit_probability(factory, Z[t == 1], y[t == 1])
+        elif self.outcome_type_ == "continuous":
+            rf = _nuisance_regressor_factory(self.nuisance, self.nuisance_params, seed)
+            self.m0_ = _fit_regression(rf, Z[t == 0], y[t == 0])
+            self.m1_ = _fit_regression(rf, Z[t == 1], y[t == 1])
+        else:
+            assert ev is not None
+            rf = _nuisance_regressor_factory(self.nuisance, self.nuisance_params, seed)
+            z_cox, w_cox, _ = _cox_1step_pseudo(y, ev)
+            self.m0_ = _fit_regression(rf, Z[t == 0], z_cox[t == 0], sample_weight=w_cox[t == 0])
+            self.m1_ = _fit_regression(rf, Z[t == 1], z_cox[t == 1], sample_weight=w_cox[t == 1])
         return self
 
     def predict(self, X) -> dict[str, Any]:
         Z = self.pre_.transform(X)
-        mu0 = _proba(self.m0_, Z)
-        mu1 = _proba(self.m1_, Z)
+        otype = getattr(self, "outcome_type_", "binary")
+        if otype == "binary":
+            mu0 = _proba(self.m0_, Z)
+            mu1 = _proba(self.m1_, Z)
+        elif otype == "continuous":
+            mu0 = np.asarray(self.m0_.predict(Z), dtype=np.float64)
+            mu1 = np.asarray(self.m1_.predict(Z), dtype=np.float64)
+        else:
+            mu0 = np.clip(np.asarray(self.m0_.predict(Z), dtype=np.float64), -5.5, 5.5)
+            mu1 = np.clip(np.asarray(self.m1_.predict(Z), dtype=np.float64), -5.5, 5.5)
         return {"cate": mu1 - mu0, "mu0": mu0, "mu1": mu1, "prop": _proba(self.e_, Z)}
 
 
@@ -384,34 +601,66 @@ class RLearner:
     propensity_clip: tuple[float, float] = PROPENSITY_CLIP
     name: str = "r_learner"
 
-    def fit(self, X, t, y, *, seed: int = 0) -> "RLearner":
-        X, t, y = _validate_context(X, t, y)
+    def fit(self, X, t, y, *, seed: int = 0, outcome_type: str = "binary", event: np.ndarray | None = None) -> "RLearner":
+        X, t, y, ev = _validate_context(X, t, y, outcome_type=outcome_type, event=event)
+        self.outcome_type_ = str(outcome_type)
         self.pre_ = ContextPreprocessor().fit(X)
         Z = self.pre_.transform(X)
         factory = _classifier_factory(self.nuisance, self.nuisance_params, seed)
+        reg_factory = (
+            None
+            if self.outcome_type_ == "binary"
+            else _nuisance_regressor_factory(self.nuisance, self.nuisance_params, seed)
+        )
         nuis = _crossfit_nuisances(
             Z, t, y, factory, folds=self.folds, seed=seed, arm_models=False,
             clip=_clip_bounds(self.propensity_clip),
+            outcome_type=self.outcome_type_, event=ev, reg_factory=reg_factory,
         )
         t_res = t - nuis["e"]
-        y_res = y - nuis["m"]
-        weight = t_res**2
-        pseudo = y_res / t_res
-        self.tau_ = _regressor_factory(self.final, self.final_params, seed)(Z.shape[0]).fit(
-            Z, pseudo, sample_weight=weight
+        if self.outcome_type_ == "survival":
+            from oci.tabular_pfn.outcomes import breslow_baseline_curve
+
+            assert ev is not None
+            m_c = nuis["m"] - float(np.mean(nuis["m"]))
+            ev_times, cum_h0 = breslow_baseline_curve(y, ev, m_c)
+            if len(ev_times) > 0:
+                idx = np.searchsorted(ev_times, y, side="right") - 1
+                H0 = np.where(idx >= 0, cum_h0[np.clip(idx, 0, len(cum_h0) - 1)], 0.0)
+            else:
+                H0 = np.full_like(y, 0.5)
+            expected = H0 * np.exp(np.clip(m_c, -15.0, 15.0))
+            w_cox = np.clip(expected, 0.05, 15.0)
+            y_res = (ev - expected) / w_cox
+            weight = w_cox * (t_res**2)
+            pseudo = np.clip(y_res / t_res, -15.0, 15.0)
+        else:
+            y_res = y - nuis["m"]
+            weight = t_res**2
+            pseudo = y_res / t_res
+        self.tau_ = _fit_regression(
+            _regressor_factory(self.final, self.final_params, seed),
+            Z, pseudo, sample_weight=weight,
         )
         self.e_ = _fit_probability(factory, Z, t)
         return self
 
     def predict(self, X) -> dict[str, Any]:
         Z = self.pre_.transform(X)
-        cate = np.clip(np.asarray(self.tau_.predict(Z), dtype=np.float64), -1.0, 1.0)
+        raw = np.asarray(self.tau_.predict(Z), dtype=np.float64)
+        otype = getattr(self, "outcome_type_", "binary")
+        if otype == "binary":
+            cate = np.clip(raw, -1.0, 1.0)
+        elif otype == "survival":
+            cate = np.clip(raw, -5.5, 5.5)
+        else:
+            cate = raw
         return {"cate": cate, "prop": _proba(self.e_, Z)}
 
 
 @dataclass
 class DRLearner:
-    """DR-learner: regress cross-fitted AIPW pseudo-outcomes on x; also reports the AIPW ATE."""
+    """DR-learner: regress cross-fitted AIPW / orthogonal Cox pseudo-outcomes on x; also reports ATE."""
 
     nuisance: str = "enet"
     final: str = "enet"
@@ -421,30 +670,71 @@ class DRLearner:
     propensity_clip: tuple[float, float] = PROPENSITY_CLIP
     name: str = "dr_learner"
 
-    def fit(self, X, t, y, *, seed: int = 0) -> "DRLearner":
-        X, t, y = _validate_context(X, t, y)
+    def fit(self, X, t, y, *, seed: int = 0, outcome_type: str = "binary", event: np.ndarray | None = None) -> "DRLearner":
+        X, t, y, ev = _validate_context(X, t, y, outcome_type=outcome_type, event=event)
+        self.outcome_type_ = str(outcome_type)
         self.pre_ = ContextPreprocessor().fit(X)
         Z = self.pre_.transform(X)
         factory = _classifier_factory(self.nuisance, self.nuisance_params, seed)
+        reg_factory = (
+            None
+            if self.outcome_type_ == "binary"
+            else _nuisance_regressor_factory(self.nuisance, self.nuisance_params, seed)
+        )
         nuis = _crossfit_nuisances(
             Z, t, y, factory, folds=self.folds, seed=seed, arm_models=True,
             clip=_clip_bounds(self.propensity_clip),
+            outcome_type=self.outcome_type_, event=ev, reg_factory=reg_factory,
         )
-        psi = _aipw_scores(t, y, nuis["e"], nuis["mu0"], nuis["mu1"])
+        if self.outcome_type_ == "survival":
+            from oci.evaluation.pfn_inference import cox_orthogonal_scores
+
+            assert ev is not None
+            psi = cox_orthogonal_scores(
+                y, ev, t, nuis["mu0"], nuis["mu1"], nuis["e"], clip=_clip_bounds(self.propensity_clip)
+            )
+            psi_fit = np.clip(psi, -15.0, 15.0)
+        else:
+            psi = _aipw_scores(t, y, nuis["e"], nuis["mu0"], nuis["mu1"])
+            psi_fit = psi
         self.summary_ = summarize_doubly_robust_scores(psi)
-        self.tau_ = _regressor_factory(self.final, self.final_params, seed)(Z.shape[0]).fit(Z, psi)
-        self.m0_ = _fit_probability(factory, Z[t == 0], y[t == 0])
-        self.m1_ = _fit_probability(factory, Z[t == 1], y[t == 1])
+        self.tau_ = _fit_regression(_regressor_factory(self.final, self.final_params, seed), Z, psi_fit)
         self.e_ = _fit_probability(factory, Z, t)
+        if self.outcome_type_ == "binary":
+            self.m0_ = _fit_probability(factory, Z[t == 0], y[t == 0])
+            self.m1_ = _fit_probability(factory, Z[t == 1], y[t == 1])
+        elif self.outcome_type_ == "continuous":
+            assert reg_factory is not None
+            self.m0_ = _fit_regression(reg_factory, Z[t == 0], y[t == 0])
+            self.m1_ = _fit_regression(reg_factory, Z[t == 1], y[t == 1])
+        else:
+            assert reg_factory is not None and ev is not None
+            z_cox, w_cox, _ = _cox_1step_pseudo(y, ev)
+            self.m0_ = _fit_regression(reg_factory, Z[t == 0], z_cox[t == 0], sample_weight=w_cox[t == 0])
+            self.m1_ = _fit_regression(reg_factory, Z[t == 1], z_cox[t == 1], sample_weight=w_cox[t == 1])
         return self
 
     def predict(self, X) -> dict[str, Any]:
         Z = self.pre_.transform(X)
         s = self.summary_
+        otype = getattr(self, "outcome_type_", "binary")
+        raw = np.asarray(self.tau_.predict(Z), dtype=np.float64)
+        if otype == "binary":
+            cate = np.clip(raw, -1.0, 1.0)
+            mu0 = _proba(self.m0_, Z)
+            mu1 = _proba(self.m1_, Z)
+        elif otype == "continuous":
+            cate = raw
+            mu0 = np.asarray(self.m0_.predict(Z), dtype=np.float64)
+            mu1 = np.asarray(self.m1_.predict(Z), dtype=np.float64)
+        else:
+            cate = np.clip(raw, -5.5, 5.5)
+            mu0 = np.clip(np.asarray(self.m0_.predict(Z), dtype=np.float64), -5.5, 5.5)
+            mu1 = np.clip(np.asarray(self.m1_.predict(Z), dtype=np.float64), -5.5, 5.5)
         return {
-            "cate": np.clip(np.asarray(self.tau_.predict(Z), dtype=np.float64), -1.0, 1.0),
-            "mu0": _proba(self.m0_, Z),
-            "mu1": _proba(self.m1_, Z),
+            "cate": cate,
+            "mu0": mu0,
+            "mu1": mu1,
             "prop": _proba(self.e_, Z),
             "ate": s["ate"],
             "ate_lo": s["ate_ci_lower"],
@@ -464,16 +754,24 @@ class CausalForest:
     forest_params: Mapping[str, Any] = field(default_factory=dict)
     name: str = "causal_forest"
 
-    def fit(self, X, t, y, *, seed: int = 0) -> "CausalForest":
+    def fit(self, X, t, y, *, seed: int = 0, outcome_type: str = "binary", event: np.ndarray | None = None) -> "CausalForest":
         from oci.models.causal_forest_head import CausalForestHead
 
-        X, t, y = _validate_context(X, t, y)
+        X, t, y, ev = _validate_context(X, t, y, outcome_type=outcome_type, event=event)
+        self.outcome_type_ = str(outcome_type)
         self.pre_ = ContextPreprocessor().fit(X)
         Z = self.pre_.transform(X)
         params = resolve_params(self.forest_params, Z.shape[0])
         if "n_jobs" in params:
             raise ValueError("causal_forest: n_jobs is fixed at 1 so that predictions are reproducible")
-        self.head_ = CausalForestHead(random_state=seed, outcome_type="binary", n_jobs=1, **params).fit(Z, t, y)
+        if self.outcome_type_ == "survival":
+            assert ev is not None
+            y_fit, _, _ = _cox_1step_pseudo(y, ev)
+            cf_otype = "continuous"
+        else:
+            y_fit = y
+            cf_otype = self.outcome_type_
+        self.head_ = CausalForestHead(random_state=seed, outcome_type=cf_otype, n_jobs=1, **params).fit(Z, t, y_fit)
         self.ate_ = self.head_.training_doubly_robust_ate()
         return self
 
@@ -631,10 +929,17 @@ def predict_cohort(
     corpus_id: str | None = None,
     dgp_id: str | None = None,
     seed: int = 0,
+    outcome_type: str = "binary",
+    event_ctx: np.ndarray | None = None,
 ) -> CohortPrediction:
     """Fit ``baseline`` on a cohort's context rows and return its frozen query predictions."""
 
-    out = baseline.fit(X_ctx, t_ctx, y_ctx, seed=seed).predict(X_q)
+    if outcome_type != "binary" or event_ctx is not None:
+        out = baseline.fit(
+            X_ctx, t_ctx, y_ctx, seed=seed, outcome_type=outcome_type, event=event_ctx
+        ).predict(X_q)
+    else:
+        out = baseline.fit(X_ctx, t_ctx, y_ctx, seed=seed).predict(X_q)
     return _as_prediction(baseline.name, out, cohort_id=cohort_id, corpus_id=corpus_id, dgp_id=dgp_id)
 
 
@@ -649,6 +954,8 @@ def predict_forest_family(
     corpus_id: str | None = None,
     dgp_id: str | None = None,
     seed: int = 0,
+    outcome_type: str = "binary",
+    event_ctx: np.ndarray | None = None,
 ) -> list[CohortPrediction]:
     """``predict_cohort`` for causal forests that differ only in final-forest settings.
 
@@ -665,7 +972,7 @@ def predict_forest_family(
         return []
     final = CausalForestHead.FINAL_STAGE_PARAMETERS
     defaults = {name: inspect.signature(CausalForestHead).parameters[name].default for name in final}
-    X, t, y = _validate_context(X_ctx, t_ctx, y_ctx)
+    X, t, y, ev = _validate_context(X_ctx, t_ctx, y_ctx, outcome_type=outcome_type, event=event_ctx)
     resolved = [resolve_params(forest.forest_params, X.shape[0]) for forest in forests]
     for params in resolved:
         if "n_jobs" in params:
@@ -675,8 +982,15 @@ def predict_forest_family(
         raise ValueError("forests in a family may differ only in " + ", ".join(final))
     pre = ContextPreprocessor().fit(X)
     Z = pre.transform(X)
-    head = CausalForestHead(random_state=seed, outcome_type="binary", n_jobs=1, **resolved[0])
-    head.fit(Z, t, y, cache_values=True)
+    if outcome_type == "survival":
+        assert ev is not None
+        y_fit, _, _ = _cox_1step_pseudo(y, ev)
+        cf_otype = "continuous"
+    else:
+        y_fit = y
+        cf_otype = outcome_type
+    head = CausalForestHead(random_state=seed, outcome_type=cf_otype, n_jobs=1, **resolved[0])
+    head.fit(Z, t, y_fit, cache_values=True)
     out = []
     for index, (forest, params) in enumerate(zip(forests, resolved)):
         if index:

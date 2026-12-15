@@ -108,6 +108,8 @@ _SETTINGS = ("", "outpatient", "emergency", "inpatient")
 _SETTING_CODE = {s: i for i, s in enumerate(_SETTINGS)}
 #: Stream-C observation modes.
 OBS_MODES = ("notes_only", "longitudinal", "documented")
+#: Extended Stream-C observation modes including fused pre-structured tabular + 5-modality longitudinal.
+ALL_OBS_MODES = (*OBS_MODES, "longitudinal_documented")
 
 _LIBRARY_RNG_TAG = 4513
 _LIBRARY_BIND_ATTEMPTS = 8
@@ -1278,6 +1280,8 @@ class RichRecordsEpisodeStore:
         capture_prob: float = 0.0,
         continuous_outcome_prob: float = 0.0,
         survival_outcome_prob: float = 0.0,
+        longitudinal_documented_prob: float = 0.0,
+        role_hint_prob: float = 0.0,
     ) -> Callable[[], dict[str, Any]] | None:
         """Prepare the CPU portion, returning a device projection or None if no program binds.
 
@@ -1302,8 +1306,16 @@ class RichRecordsEpisodeStore:
         """
         if not 0 <= capture_prob <= 1:
             raise ValueError("capture_prob must be a probability")
-        if not 0.0 <= notes_only_prob <= 1.0 or not 0.0 <= longitudinal_prob <= 1.0 - notes_only_prob + 1e-12:
-            raise ValueError("notes_only_prob and longitudinal_prob must be probabilities summing to at most 1")
+        if (
+            not 0.0 <= notes_only_prob <= 1.0
+            or not 0.0 <= longitudinal_prob <= 1.0
+            or not 0.0 <= longitudinal_documented_prob <= 1.0
+            or notes_only_prob + longitudinal_prob + longitudinal_documented_prob > 1.0 + 1e-12
+        ):
+            raise ValueError(
+                "notes_only_prob, longitudinal_prob, and longitudinal_documented_prob "
+                "must be probabilities summing to at most 1"
+            )
         dev = torch.device(device)
         rng, lib_rng = self.episode_rngs(seed)
 
@@ -1387,35 +1399,38 @@ class RichRecordsEpisodeStore:
             obs_mode = obs_mode_override
         else:
             u = float(rng.random())
-            obs_mode = ("notes_only" if u < notes_only_prob
-                        else "longitudinal" if u < notes_only_prob + longitudinal_prob else "documented")
-        if obs_mode not in OBS_MODES:
-            raise ValueError(f"obs_mode must be one of {OBS_MODES}")
+            if u < notes_only_prob:
+                obs_mode = "notes_only"
+            elif u < notes_only_prob + longitudinal_prob:
+                obs_mode = "longitudinal"
+            elif u < notes_only_prob + longitudinal_prob + longitudinal_documented_prob:
+                obs_mode = "longitudinal_documented"
+            else:
+                obs_mode = "documented"
+        if obs_mode not in ALL_OBS_MODES:
+            raise ValueError(f"obs_mode must be one of {ALL_OBS_MODES}")
         capture = None
-        capture_rng = self._capture_rng(seed, thin_mode, obs_mode, note_presence_prob, capture_prob)
+        capture_rng = self._capture_rng(
+            seed,
+            thin_mode,
+            "longitudinal" if obs_mode == "longitudinal_documented" else obs_mode,
+            note_presence_prob,
+            capture_prob,
+        )
         if capture_rng is not None:
             from .record_capture import draw_capture
 
             capture = draw_capture(self, sel, kept, capture_rng)
             kept = capture.notes
 
-        # 5. Expose only the selected structured records or documented extracts.
+        # 5. Expose only the selected structured records and/or documented extracts.
         revealed: list[str] = []
         rows_ctx = rows_q = None
-        if obs_mode == "longitudinal":
-            if include_structured_rows or capture is not None:
-                rows = self.structured_event_rows(sel, kept)
-            if capture is None:
-                xs, xp = self.structured_rows(sel, kept)
-            else:
-                # Never reuse summaries of the unfiltered chart for a partial feed.
-                capture.structured(rows, capture_rng)
-                xs = np.asarray([patient_summary_vector(row) for row in rows], dtype=np.float32)
-                xp = np.asarray([patient_presence_vector(row) for row in rows], dtype=np.float32)
-            lead = np.concatenate([xs, xp], axis=1) if include_presence else xs
-            if include_structured_rows:
-                rows_ctx, rows_q = rows[:eff_ctx], rows[eff_ctx:]
-        elif obs_mode == "documented":
+        want_long = obs_mode in ("longitudinal", "longitudinal_documented")
+        want_doc = obs_mode in ("documented", "longitudinal_documented")
+
+        lead_parts: list[np.ndarray] = []
+        if want_doc:
             names = [self.documented_columns[j] for j in col_idx]
             allowed = list(range(len(names)))
             active = [i for i in allowed if names[i] in set(dgp["program_columns"])]
@@ -1427,13 +1442,62 @@ class RichRecordsEpisodeStore:
             rev_in = rng.choice(inactive, size=n_in, replace=False).tolist() if n_in else []
             cols = sorted(rev_act + rev_in)
             revealed = [names[i] for i in cols]
-            lead = self.documented[np.ix_(sel, col_idx[cols])].astype(np.float32) if cols else np.zeros((n_tot, 0), np.float32)
-            if lead.shape[1] and rng.random() < 0.5:
-                miss_p = rng.uniform(0.0, 0.30, size=lead.shape[1]).astype(np.float32)
-                lead = lead.copy()
-                lead[rng.random(lead.shape) < miss_p[None, :]] = np.nan
-        else:
-            lead = np.zeros((n_tot, 0), dtype=np.float32)
+            doc_lead = (
+                self.documented[np.ix_(sel, col_idx[cols])].astype(np.float32)
+                if cols
+                else np.zeros((n_tot, 0), np.float32)
+            )
+            if doc_lead.shape[1] and rng.random() < 0.5:
+                miss_p = rng.uniform(0.0, 0.30, size=doc_lead.shape[1]).astype(np.float32)
+                doc_lead = doc_lead.copy()
+                doc_lead[rng.random(doc_lead.shape) < miss_p[None, :]] = np.nan
+            lead_parts.append(doc_lead)
+
+        if want_long:
+            if include_structured_rows or capture is not None:
+                rows = self.structured_event_rows(sel, kept)
+            if capture is None:
+                xs, xp = self.structured_rows(sel, kept)
+            else:
+                # Never reuse summaries of the unfiltered chart for a partial feed.
+                capture.structured(rows, capture_rng)
+                xs = np.asarray([patient_summary_vector(row) for row in rows], dtype=np.float32)
+                xp = np.asarray([patient_presence_vector(row) for row in rows], dtype=np.float32)
+            lead_parts.append(np.concatenate([xs, xp], axis=1) if include_presence else xs)
+            if include_structured_rows:
+                rows_ctx, rows_q = rows[:eff_ctx], rows[eff_ctx:]
+
+        lead = (
+            np.concatenate(lead_parts, axis=1)
+            if len(lead_parts) > 1
+            else (lead_parts[0] if lead_parts else np.zeros((n_tot, 0), dtype=np.float32))
+        )
+        n_tabular_cols = len(revealed)
+
+        # Compute exact 6-class roles on leading revealed pre-structured columns from bound_program AST.
+        revealed_roles = np.zeros(n_tabular_cols, dtype=np.int64)
+        if n_tabular_cols > 0 and dgp.get("bound_program") is not None:
+            from causal_programs.expr import iter_refs
+
+            bp = dgp["bound_program"]
+            t_refs = set(iter_refs(bp["treatment"]))
+            y_refs = set(iter_refs(bp["outcome"]))
+            e_refs = set(iter_refs(bp["effect"])) if not dgp.get("is_null_hte", False) else set()
+            for j_col, col_name in enumerate(revealed):
+                in_t = col_name in t_refs
+                in_y = col_name in y_refs
+                in_e = col_name in e_refs
+                is_c = in_t and in_y
+                if is_c and in_e:
+                    revealed_roles[j_col] = 5  # dual_role
+                elif in_e:
+                    revealed_roles[j_col] = 4  # modifier
+                elif is_c:
+                    revealed_roles[j_col] = 3  # confounder
+                elif in_y:
+                    revealed_roles[j_col] = 2  # prognostic
+                elif in_t:
+                    revealed_roles[j_col] = 1  # instrument
 
         def project():
             # GPU work stays on the training thread, including any device RNG draws.
@@ -1472,6 +1536,21 @@ class RichRecordsEpisodeStore:
 
             X_ctx = torch.cat([torch.from_numpy(np.ascontiguousarray(lead[:eff_ctx])).to(dev), *text_c], dim=1)
             X_q = torch.cat([torch.from_numpy(np.ascontiguousarray(lead[eff_ctx:])).to(dev), *text_q], dim=1)
+            M_ctx_t = (~torch.isfinite(X_ctx)).float() if n_tabular_cols > 0 else None
+            M_q_t = (~torch.isfinite(X_q)).float() if n_tabular_cols > 0 else None
+            role_hints_t = None
+            if n_tabular_cols > 0 and role_hint_prob > 0.0:
+                from oci.tabular_pfn.outcomes import sample_training_role_hints
+
+                rh_np = sample_training_role_hints(
+                    revealed_roles,
+                    np.random.default_rng([int(seed) & 0xFFFFFFFF, 0x52494348, 2]),
+                    prob=float(role_hint_prob),
+                )
+                if rh_np is not None:
+                    full_rh = np.zeros((int(X_ctx.shape[1]), 2), dtype=np.float32)
+                    full_rh[:n_tabular_cols] = rh_np
+                    role_hints_t = torch.from_numpy(full_rh).to(dev)
 
             ns_ctx = ns_q = None
             if include_note_stream:
@@ -1530,6 +1609,7 @@ class RichRecordsEpisodeStore:
                     "library_attempts": dgp["library_attempts"],
                     "is_null_hte": dgp["is_null_hte"],
                     "revealed_columns": revealed,
+                    "n_tabular_cols": n_tabular_cols,
                     "n_ctx": eff_ctx,
                     "n_q": eff_q,
                     "p": int(X_ctx.shape[1]),
@@ -1537,6 +1617,11 @@ class RichRecordsEpisodeStore:
             }
             if ev_ctx_np is not None:
                 out["event_ctx"] = torch.from_numpy(ev_ctx_np).to(dev)
+            if M_ctx_t is not None:
+                out["M_ctx"] = M_ctx_t
+                out["M_q"] = M_q_t
+            if role_hints_t is not None:
+                out["role_hints"] = role_hints_t
             return out
 
         return project
@@ -1555,7 +1640,11 @@ def evaluate_on_rich(model, store: RichRecordsEpisodeStore, *, studies: int, con
     sq_cate, sq_zero, sq_arm, sq_prop, ate_errs, within_rs, n_ctxs = [], [], [], [], [], [], []
     p_all, t_all = [], []
     by_obs: dict[str, list] = {}
+    by_otype_norm_sq: dict[str, list[np.ndarray]] = {}
+    by_otype_wr: dict[str, list[float]] = {}
     skipped = 0
+    from oci.tabular_pfn.outcomes import cox_arm_log_hazard_centers
+
     for i in range(int(studies)):
         ep = store.sample_episode(2 * (int(seed) + i) + 1, context_size, query_size, device, **dict(episode_kwargs))
         if ep is None:
@@ -1563,23 +1652,42 @@ def evaluate_on_rich(model, store: RichRecordsEpisodeStore, *, studies: int, con
             continue
         n_ctxs.append(int(ep["meta"]["n_ctx"]))
         rich_rows = ep.get("rows_ctx") is not None
+        ep_otype = str(ep["meta"].get("outcome_type", "binary"))
+        ep_ev = ep.get("event_ctx") if ep_otype == "survival" else None
+        ep_mc = ep.get("M_ctx")
+        ep_mq = ep.get("M_q")
+        ep_rh = ep.get("role_hints")
         if (ep.get("note_stream_ctx") is not None or rich_rows) and hasattr(model, "forward_notes_only_from_explicit"):
             ol, pl, sc, _ = model.forward_notes_only_from_explicit(
                 ep["X_ctx"], ep["X_q"], ep["note_stream_ctx"], ep["note_stream_q"], ep["t_ctx"], ep["y_ctx"],
+                M_exp_ctx=ep_mc,
+                M_exp_q=ep_mq,
+                outcome_type=ep_otype,
+                event_ctx=ep_ev,
+                role_hints=ep_rh,
                 precision=precision,
                 **({"rows_ctx": ep["rows_ctx"], "rows_q": ep["rows_q"]} if rich_rows else {}),
             )
         else:
-            ol, pl, sc, _ = model.forward_tabular(ep["X_ctx"], ep["t_ctx"], ep["y_ctx"], ep["X_q"])
+            ol, pl, sc, _ = model.forward_tabular(
+                ep["X_ctx"], ep["t_ctx"], ep["y_ctx"], ep["X_q"],
+                M_ctx=ep_mc, M_q=ep_mq, outcome_type=ep_otype, event_ctx=ep_ev, role_hints=ep_rh,
+            )
         pred, _ = head.risk_stats(ol, sc)
         pred = pred.float().cpu().numpy()
         pred_ite = pred[:, 1] - pred[:, 0]
         true_ite = np.asarray(ep["true_ite_q"], dtype=np.float64)
         t_np = ep["t_ctx"].float().cpu().numpy()
         y_np = ep["y_ctx"].float().cpu().numpy()
-        arm = (float(y_np[t_np > 0.5].mean()) if (t_np > 0.5).any() else 0.5) - (
-            float(y_np[t_np <= 0.5].mean()) if (t_np <= 0.5).any() else 0.5)
+        if ep_otype == "survival" and ep_ev is not None:
+            arm_c, _, _ = cox_arm_log_hazard_centers(ep["y_ctx"], ep_ev, ep["t_ctx"])
+            arm = float((arm_c[1] - arm_c[0]).item())
+        else:
+            arm = (float(y_np[t_np > 0.5].mean()) if (t_np > 0.5).any() else 0.5) - (
+                float(y_np[t_np <= 0.5].mean()) if (t_np <= 0.5).any() else 0.5)
         err = (pred_ite - true_ite) ** 2
+        norm_s = float(sc.outcome_norm_scale().item())
+        by_otype_norm_sq.setdefault(ep_otype, []).append(((pred_ite - true_ite) / max(norm_s, 1e-4)) ** 2)
         sq_cate.append(err)
         sq_zero.append(true_ite ** 2)
         sq_arm.append((arm - true_ite) ** 2)
@@ -1591,6 +1699,7 @@ def evaluate_on_rich(model, store: RichRecordsEpisodeStore, *, studies: int, con
             r = float(np.corrcoef(pred_ite, true_ite)[0, 1])
             if math.isfinite(r):
                 within_rs.append(r)
+                by_otype_wr.setdefault(ep_otype, []).append(r)
         by_obs.setdefault(ep["meta"]["obs_mode"], []).append(err)
     if was_training:
         model.train()
@@ -1602,7 +1711,7 @@ def evaluate_on_rich(model, store: RichRecordsEpisodeStore, *, studies: int, con
     def rmse(chunks):
         return float(np.sqrt(np.mean(np.concatenate(chunks))))
 
-    return {
+    out_eval = {
         "split": store.split,
         "studies": len(sq_cate),
         "skipped": skipped,
@@ -1618,6 +1727,18 @@ def evaluate_on_rich(model, store: RichRecordsEpisodeStore, *, studies: int, con
         "by_obs_mode": {k: rmse(v) for k, v in sorted(by_obs.items())},
         "eval_seed": int(seed),
     }
+    if len(by_otype_norm_sq) > 1 or any(k != "binary" for k in by_otype_norm_sq):
+        all_norm_sq = [arr for sq_list in by_otype_norm_sq.values() for arr in sq_list]
+        out_eval["norm_cate_rmse"] = rmse(all_norm_sq)
+        out_eval["by_outcome_type"] = {
+            ot: {
+                "studies": len(sq_list),
+                "norm_cate_rmse": rmse(sq_list),
+                "within_r": float(np.mean(by_otype_wr[ot])) if by_otype_wr.get(ot) else 0.0,
+            }
+            for ot, sq_list in sorted(by_otype_norm_sq.items())
+        }
+    return out_eval
 
 
 # --------------------------------------------------------------------------

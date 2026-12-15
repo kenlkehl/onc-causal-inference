@@ -1002,6 +1002,8 @@ def sample_informative_presence_episode(
     held_out: bool = False,
     library=None,
     library_prob: float = 0.0,
+    include_extra_tabular: bool = False,
+    role_hint_prob: float = 0.0,
 ) -> tuple[list[dict], dict]:
     """Generate one fast multimodal episode with exhaustive modality subsets, bursts, dropout,
     and nonlinear/interacting presence/SES/clinical causal equations.
@@ -1121,28 +1123,31 @@ def sample_informative_presence_episode(
         mechanism = _builtin_presence_mechanism(ep_rng, Z_mat, keep_clin, keep_pres, latents_list, n_patients)
     true_prop, p0, p1 = mechanism["true_prop"], mechanism["p0"], mechanism["p1"]
     t_obs, y_obs = mechanism["t_obs"], mechanism["y_obs"]
+    otype = str(mechanism.get("outcome_type", "binary"))
+    ev_obs = mechanism.get("event_obs")
     obs_p = np.where(t_obs == 1, p1, p0)
 
     rows: list[dict] = []
     for pid in range(n_patients):
         st = raw_records_list[pid]
-        rows.append(
-            dict(
-                patient_id=pid,
-                **st,
-                clinical_text=NOTE_SEPARATOR.join(n["text"] for n in st["notes"]) if st["notes"] else "",
-                treatment_indicator=int(t_obs[pid]),
-                outcome_indicator=int(y_obs[pid]),
-                true_treatment_prob=float(true_prop[pid]),
-                true_outcome_prob=float(obs_p[pid]),
-                true_y0_prob=float(p0[pid]),
-                true_y1_prob=float(p1[pid]),
-                true_ite_prob=float(p1[pid] - p0[pid]),
-                true_y0=float(p0[pid]),
-                true_y1=float(p1[pid]),
-                true_ite=float(p1[pid] - p0[pid]),
-            )
+        row_d = dict(
+            patient_id=pid,
+            **st,
+            clinical_text=NOTE_SEPARATOR.join(n["text"] for n in st["notes"]) if st["notes"] else "",
+            treatment_indicator=int(t_obs[pid]),
+            outcome_indicator=int(y_obs[pid]) if otype == "binary" else float(y_obs[pid]),
+            true_treatment_prob=float(true_prop[pid]),
+            true_outcome_prob=float(obs_p[pid]),
+            true_y0_prob=float(p0[pid]),
+            true_y1_prob=float(p1[pid]),
+            true_ite_prob=float(p1[pid] - p0[pid]),
+            true_y0=float(p0[pid]),
+            true_y1=float(p1[pid]),
+            true_ite=float(p1[pid] - p0[pid]),
         )
+        if ev_obs is not None:
+            row_d["event_indicator"] = int(ev_obs[pid])
+        rows.append(row_d)
 
     prov = {
         "design_id": design["id"] if design is not None else "presence_sim",
@@ -1158,13 +1163,132 @@ def sample_informative_presence_episode(
         "mechanism_source": "library" if "program_sha256" in mechanism else "builtin",
         "program_sha256": mechanism.get("program_sha256"),
     }
+    if otype != "binary":
+        prov["outcome_type"] = otype
     if "program_sha256" in mechanism:
         for key in ("bound_program_sha256", "program_tag", "program_columns", "program_reads_presence",
                     "library_attempts"):
             prov[key] = mechanism[key]
     if library_fallback:
         prov["library_fallback"] = True
+
+    if include_extra_tabular:
+        # Build realistic pre-structured patient-level tabular covariates (active clinical subset +
+        # noise/stage distractors + realistic MCAR/MAR missingness) using a dedicated RNG stream so
+        # all base longitudinal draws remain 100% bit-exact.
+        tab_rng = np.random.default_rng([int(seed), int(step), int(micro_step), 0x5441424C])
+        all_roles = np.zeros(len(all_keys), dtype=np.int64)
+        t_set: set[int] = set()
+        y_set: set[int] = set()
+        tau_set: set[int] = set()
+        if "t_pool" in mechanism:
+            t_set = {int(x) for x in mechanism["t_pool"]}
+            y_set = {int(x) for x in mechanism["y_pool"]}
+            tau_set = {int(x) for x in mechanism["tau_pool"]}
+        elif "role_names" in mechanism:
+            key_to_j = {k: j for j, k in enumerate(all_keys)}
+            for rn in mechanism["role_names"]["t"]:
+                clean = rn.split(".", 1)[1] if "." in rn else rn
+                if clean in key_to_j:
+                    t_set.add(key_to_j[clean])
+            for rn in mechanism["role_names"]["y"]:
+                clean = rn.split(".", 1)[1] if "." in rn else rn
+                if clean in key_to_j:
+                    y_set.add(key_to_j[clean])
+            for rn in mechanism["role_names"]["tau"]:
+                clean = rn.split(".", 1)[1] if "." in rn else rn
+                if clean in key_to_j:
+                    tau_set.add(key_to_j[clean])
+        for j in range(len(all_keys)):
+            in_t, in_y, in_e = j in t_set, j in y_set, j in tau_set
+            is_c = in_t and in_y
+            if is_c and in_e:
+                all_roles[j] = 5
+            elif in_e:
+                all_roles[j] = 4
+            elif is_c:
+                all_roles[j] = 3
+            elif in_y:
+                all_roles[j] = 2
+            elif in_t:
+                all_roles[j] = 1
+
+        clin_valid = [j for j in keep_clin if j < n_c_raw]
+        act_clin = [j for j in clin_valid if all_roles[j] > 0]
+        inact_clin = [j for j in clin_valid if all_roles[j] == 0]
+        rev_frac = float(tab_rng.uniform(0.35, 0.80))
+        sel_act = (
+            tab_rng.choice(act_clin, size=max(1, int(round(len(act_clin) * rev_frac))), replace=False).tolist()
+            if act_clin
+            else []
+        )
+        sel_inact = (
+            tab_rng.choice(inact_clin, size=min(len(inact_clin), int(tab_rng.integers(2, 10))), replace=False).tolist()
+            if inact_clin
+            else []
+        )
+        sel_cols = sorted(sel_act + sel_inact)
+        tab_blocks: list[np.ndarray] = []
+        tab_roles_list: list[int] = []
+        if sel_cols:
+            tab_blocks.append(M_raw[:, sel_cols].astype(np.float32))
+            tab_roles_list.extend(int(all_roles[j]) for j in sel_cols)
+        # Add realistic patient-level demographics/noise covariates (e.g. one-hot stage + numeric distractors)
+        n_noise_num = int(tab_rng.integers(4, 12))
+        tab_blocks.append(tab_rng.standard_normal((n_patients, n_noise_num)).astype(np.float32))
+        tab_roles_list.extend([0] * n_noise_num)
+        stage_cat = tab_rng.integers(0, 4, size=n_patients)
+        stage_oh = np.column_stack([(stage_cat == lvl).astype(np.float32) for lvl in (1, 2, 3)])
+        tab_blocks.append(stage_oh)
+        tab_roles_list.extend([0, 0, 0])
+
+        X_tab = np.concatenate(tab_blocks, axis=1).astype(np.float32)
+        if X_tab.shape[1] > 0 and float(tab_rng.random()) < 0.60:
+            miss_p = tab_rng.uniform(0.0, 0.25, size=X_tab.shape[1]).astype(np.float32)
+            X_tab[tab_rng.random(X_tab.shape) < miss_p[None, :]] = np.nan
+        M_tab = (~np.isfinite(X_tab)).astype(np.float32)
+        tab_roles = np.asarray(tab_roles_list, dtype=np.int64)
+        prov["extra_tabular"] = X_tab
+        prov["extra_tabular_M"] = M_tab
+        prov["extra_tabular_roles"] = tab_roles
+        if float(role_hint_prob) > 0.0:
+            rh = _sample_role_hints_local(tab_roles, tab_rng, prob=float(role_hint_prob))
+            if rh is not None:
+                prov["extra_tabular_role_hints"] = rh.astype(np.float32)
     return rows, prov
+
+
+def _sample_role_hints_local(
+    roles: np.ndarray,
+    rng: np.random.Generator,
+    *,
+    prob: float = 0.50,
+    noisy_fraction: float = 0.40,
+) -> np.ndarray | None:
+    """Pure-NumPy partial/noisy role hint sampler matching ``oci.tabular_pfn.outcomes``."""
+    if prob <= 0.0 or len(roles) == 0 or float(rng.random()) >= prob:
+        return None
+    p = len(roles)
+    hints = np.zeros((p, 2), dtype=np.float32)
+    true_conf = np.flatnonzero((roles == 3) | (roles == 5))
+    true_mod = np.flatnonzero((roles == 4) | (roles == 5))
+    keep_rate = float(rng.uniform(0.25, 0.85))
+    if len(true_conf) > 0:
+        k_c = max(1, int(round(keep_rate * len(true_conf))))
+        hints[rng.choice(true_conf, size=min(k_c, len(true_conf)), replace=False), 0] = 1.0
+    if len(true_mod) > 0:
+        k_m = max(1, int(round(keep_rate * len(true_mod))))
+        hints[rng.choice(true_mod, size=min(k_m, len(true_mod)), replace=False), 1] = 1.0
+    if float(rng.random()) < noisy_fraction:
+        distractor_conf = np.flatnonzero((roles == 0) | (roles == 1) | (roles == 2))
+        if len(distractor_conf) > 0:
+            n_fp = int(rng.integers(1, min(4, len(distractor_conf)) + 1))
+            hints[rng.choice(distractor_conf, size=n_fp, replace=False), 0] = 1.0
+        distractor_mod = np.flatnonzero((roles == 0) | (roles == 1) | (roles == 2) | (roles == 3))
+        if len(distractor_mod) > 0:
+            n_fp = int(rng.integers(1, min(3, len(distractor_mod)) + 1))
+            hints[rng.choice(distractor_mod, size=n_fp, replace=False), 1] = 1.0
+    return hints if float(hints.sum()) > 0.0 else None
 
 
 def _builtin_presence_mechanism(
@@ -1245,6 +1369,7 @@ def _builtin_presence_mechanism(
 
     # Nonlinear + interacting CATE surface (1D nonlinearities, pairwise interactions, epistasis, conjunctions)
     ht_part = np.zeros(n_patients, dtype=np.float32)
+    tau_pool = np.empty(0, dtype=np.int64)
     if not is_null_hte:
         if pres_role_mode in ("presence_modifier", "presence_both") and len(pres_arr) > 0:
             tau_pool = np.unique(np.concatenate([_pick(pres_arr, 1, 3), _pick(clin_arr, 1, 3)]))
@@ -1325,6 +1450,9 @@ def _builtin_presence_mechanism(
         "y_obs": y_obs,
         "is_null_hte": is_null_hte,
         "presence_role_mode": pres_role_mode,
+        "t_pool": t_pool,
+        "y_pool": y_pool,
+        "tau_pool": tau_pool,
     }
 
 
@@ -1411,12 +1539,17 @@ def _library_presence_mechanism(sampler, clin_dicts, pres_dicts, lib_rng: np.ran
             continue
         sim = simulate_on_records(bound, records, lib_rng, observed_columns=list(columns))
         reads = record_requires(bound)
-        return {
+        from causal_programs.expr import iter_refs
+
+        otype = str(sim["meta"].get("outcome_type", "binary"))
+        y_arr = np.asarray(sim["y"], dtype=np.int64 if otype == "binary" else np.float32)
+        out = {
             "true_prop": np.asarray(sim["true_propensity"], dtype=np.float64),
             "p0": np.asarray(sim["true_y0"], dtype=np.float64),
             "p1": np.asarray(sim["true_y1"], dtype=np.float64),
             "t_obs": np.asarray(sim["t"], dtype=np.int64),
-            "y_obs": np.asarray(sim["y"], dtype=np.int64),
+            "y_obs": y_arr,
+            "outcome_type": otype,
             "is_null_hte": bool(sim["meta"]["is_null_hte"]),
             "presence_role_mode": "library",
             "program_sha256": str(bound["meta"]["source_program_sha256"]),
@@ -1425,5 +1558,13 @@ def _library_presence_mechanism(sampler, clin_dicts, pres_dicts, lib_rng: np.ran
             "program_columns": reads,
             "program_reads_presence": any(k.startswith("pres.") for k in reads),
             "library_attempts": attempt,
+            "role_names": {
+                "t": set(iter_refs(bound["treatment"])),
+                "y": set(iter_refs(bound["outcome"])),
+                "tau": set(iter_refs(bound["effect"])) if not sim["meta"]["is_null_hte"] else set(),
+            },
         }
+        if "event" in sim:
+            out["event_obs"] = np.asarray(sim["event"], dtype=np.float32)
+        return out
     return None
