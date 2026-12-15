@@ -25,8 +25,21 @@ class TrainingGroup:
     def primary(self) -> bool:
         return self.rank == 0
 
-    def owns(self, micro: int) -> bool:
-        return micro % self.size == self.rank
+    def local_indices(self, costs: Sequence[int]) -> list[int]:
+        """Assign whole studies largest first, preserving local draw order.
+
+        All ranks see the same costs. Stable sorts and first-minimum tie
+        breaking give identical ownership without communication or RNG draws.
+        """
+        if self.size == 1:
+            return list(range(len(costs)))
+        load = [0] * self.size
+        owners = [0] * len(costs)
+        for i in sorted(range(len(costs)), key=costs.__getitem__, reverse=True):
+            rank = min(range(self.size), key=load.__getitem__)
+            owners[i] = rank
+            load[rank] += costs[i]
+        return [i for i, rank in enumerate(owners) if rank == self.rank]
 
     def barrier(self) -> None:
         if self.size > 1:

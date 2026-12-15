@@ -1,19 +1,52 @@
 """Exercise the real PFN optimizers with tiny studies and two torchrun ranks."""
 
 import json
+import math
 import os
 import subprocess
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 
 from oci.longitudinal.multimodal_pfn import train_multimodal_pfn
 from oci.tabular_pfn.distributed import TrainingGroup, training_session
 from oci.tabular_pfn.prior import PriorConfig
-from oci.tabular_pfn.training import run_tabular_training
+from oci.tabular_pfn.training import _tabular_studies, run_tabular_training
 from tests.test_multimodal_programs import _common_kwargs, _tiny_setup, _tiny_v4_config
+
+
+@pytest.mark.parametrize("size", [1, 2, 4, 8, 16])
+def test_tabular_assignment_preserves_global_draws_on_resume(size):
+    # Step 6090 used to place the two largest studies on the same GPU.
+    rngs = [np.random.default_rng(42) for _ in range(size)]
+    reference = np.random.default_rng(42)
+    for rng in [reference, *rngs]:
+        rng.bit_generator.advance(6089 * 12)
+    for step in range(6090, 6093):
+        expected = [
+            (4_200_000 + (step * 12 + i) * 2,
+             round(math.exp(reference.uniform(math.log(80), math.log(20000)))))
+            for i in range(12)
+        ]
+        parts = [_tabular_studies(rng, 42, step, 12, 80, 20000, TrainingGroup(rank, size))
+                 for rank, rng in enumerate(rngs)]
+        assert sorted(study for part in parts for study in part) == expected
+        assert all(part == sorted(part) for part in parts)
+        assert sum(bool(part) for part in parts) == min(size, 12)
+        if size == 8 and step == 6090:
+            assert parts[0] == [expected[10]] and parts[1] == [expected[2]]
+            assert [parts[i][0][1] for i in (0, 1)] == [18518, 17710]
+    assert all(rng.bit_generator.state == reference.bit_generator.state for rng in rngs)
+
+
+def test_assignment_breaks_ties_stably_and_accumulates_work():
+    costs = [1, 9, 5, 5, 1, 1]
+    assert TrainingGroup(0, 2).local_indices(costs) == [0, 1, 4]
+    assert TrainingGroup(1, 2).local_indices(costs) == [2, 3, 5]
+    assert TrainingGroup(1, 2).local_indices([7] * 5) == [1, 3]
 
 
 def test_recovery_and_bounded_resume_preserve_training(tmp_path, monkeypatch):

@@ -682,6 +682,30 @@ def large_context_monitor_seeds(studies: int) -> list[int]:
     return seeds[LARGE_CONTEXT_MONITOR_SEED_OFFSET:]
 
 
+def _tabular_studies(
+    rng: np.random.Generator,
+    seed: int,
+    step: int,
+    count: int,
+    min_context_size: int,
+    context_size: int,
+    group: TrainingGroup,
+) -> list[tuple[int, int]]:
+    """Draw the global step, then select local (episode seed, context size) pairs."""
+    studies = []
+    costs = []
+    for i in range(count):
+        ep_seed = seed * 100_000 + (step * count + i) * 2
+        log_n = rng.uniform(math.log(min_context_size), math.log(context_size))
+        n = int(round(math.exp(log_n)))
+        studies.append((int(ep_seed), n))
+        # Relative work from a quadratic fit to Round 1 GB300 step times:
+        # ~0.185 + 1.43e-4 n + 1.15e-8 n² seconds per study. Scale to
+        # integers for deterministic scheduling. Only ratios affect ownership.
+        costs.append(16_000_000 + n * (12_500 + n))
+    return [studies[i] for i in group.local_indices(costs)]
+
+
 def run_tabular_training(
     run_dir: str | Path,
     steps: int,
@@ -813,6 +837,7 @@ def run_tabular_training(
         raise ValueError("stop_at_step must be after the loaded checkpoint")
     group.sync_model(model)
     settings["world_size"] = group.size
+    settings["study_assignment"] = "largest_first" if group.size > 1 else "sequential"
     # Strictly enforce train split for Nemotron oncology designs during training
     prior = replace(prior, design_split="train")
     prior_dict = asdict(prior)
@@ -830,15 +855,10 @@ def run_tabular_training(
         return lr * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog)))
 
     def _make_tasks(step_num: int):
-        tasks = []
-        for ep_i in range(grad_accum_steps):
-            # Even seeds for training; log-uniform N_ctx and P across all 3 OCI DGP families
-            ep_seed = int(seed * 100_000 + (step_num * grad_accum_steps + ep_i) * 2)
-            log_n = rng.uniform(math.log(min_context_size), math.log(context_size))
-            n_ctx = int(round(math.exp(log_n)))
-            if group.owns(ep_i):
-                tasks.append((ep_seed, n_ctx, query_size, None, prior_dict, None))
-        return tasks
+        studies = _tabular_studies(
+            rng, seed, step_num, grad_accum_steps, min_context_size, context_size, group
+        )
+        return [(ep_seed, n_ctx, query_size, None, prior_dict, None) for ep_seed, n_ctx in studies]
 
     t_start = time.time()
     try:
@@ -924,6 +944,7 @@ def run_tabular_training(
                 "lr": cur_lr,
                 **metrics,
                 "world_size": group.size,
+                "study_assignment": settings["study_assignment"],
                 "elapsed_s": round(time.time() - t_start, 2),
             }
 

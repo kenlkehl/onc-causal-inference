@@ -104,8 +104,11 @@ directory and preset on resume. Stop the previous launcher before changing GPU c
 
 - Each GPU holds a full model, optimizer and its own studies. A single study must still fit on
   one GPU. The global `--grad-accum-steps` counts studies per optimizer step across all GPUs.
-  For Round 1, two GPUs each take six of the twelve tabular studies and four of the eight
-  Stage 3 studies per step. Uneven splits work. Extra ranks beyond the study count stay idle.
+  Round 1 uses twelve tabular studies or eight Stage 3 studies per step. Each rank draws the
+  same global schedule. Both stages assign the study with the highest estimated cost first
+  and place each subsequent study on the least-loaded GPU. Tabular cost includes per-study
+  overhead, per-patient work and quadratic attention. Study counts can differ across GPUs.
+  Extra ranks beyond the study count stay idle.
 - Ranks share the same study schedule and sum gradients before clipping. The learning rate,
   step count and stream proportions stay fixed. Rounding and reduction order can change
   individual weights. Tabular resume advances the context-size generator to the next global

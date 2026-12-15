@@ -3579,12 +3579,7 @@ def _assigned_studies(kinds, ranges, seed, step, group):
         n = _sample_log_uniform_int(rng, *ranges[kind])
         jobs.append((i, kind, n, rng))
         costs.append(n * (n + (1000 if kind == "tabular" else 4000)))
-    load = [0] * group.size
-    owner = [0] * len(jobs)
-    for i in sorted(range(len(jobs)), key=costs.__getitem__, reverse=True):
-        owner[i] = min(range(group.size), key=load.__getitem__)
-        load[owner[i]] += costs[i]
-    return [job for job in jobs if owner[job[0]] == group.rank]
+    return [jobs[i] for i in group.local_indices(costs)]
 
 
 def _set_tabular_head_trainable(model: MultimodalTabularPFN, trainable: bool) -> None:
