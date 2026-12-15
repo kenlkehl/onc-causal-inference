@@ -3,6 +3,12 @@
 Recipes are named by model class and date (``SparseTabularCausalPFN_YYYY-MM-DD``) or by
 model class and prior round (``SparseTabularCausalPFN_programs_roundNN``):
 
+* ``SparseTabularCausalPFN_multi_outcome_v1``: extends ``SparseTabularCausalPFN_programs_round01``
+  with binary (50%), affine-invariant continuous (25%), and single-absorbing-event Cox survival
+  (25%) outcomes, partial/noisy confounder & modifier role-hint training (50%), gradient-calibrated
+  scale-normalized ``rmse_mse`` CATE supervision (``cate_loss_weight=0.85``) plus direct ARD CATE
+  supervision on gates/solvers (``ard_cate_loss_weight=0.35``), and periodic gradient-balance
+  probing (``grad_probe_studies=6``).
 * ``SparseTabularCausalPFN_programs_round01``: the ``SparseTabularCausalPFN_2026-12-09``
   model settings, with context sizes up to 20,000 (log-uniform from 80) and a 20,000-row
   monitor (``eval_large_context_size``), trained on the round-1 program library
@@ -42,12 +48,13 @@ from .prior import PriorConfig
 RUN_KEYS = (
     "steps", "min_context_size", "context_size", "query_size", "grad_accum_steps", "lr",
     "weight_decay", "warmup_steps", "save_every", "eval_every", "eval_studies",
-    "eval_context_size", "eval_num_features", "eval_large_context_size", "eval_large_studies", "seed",
+    "eval_context_size", "eval_num_features", "eval_large_context_size", "eval_large_studies",
+    "grad_probe_studies", "seed",
 )
 #: ``run`` keys added after runs were first recorded, with their defaults: a recorded run
 #: without the key holds the default (resume checks), and presets that leave the key out
 #: keep their hashes.
-RUN_KEY_DEFAULTS = {"eval_large_context_size": 0, "eval_large_studies": 0}
+RUN_KEY_DEFAULTS = {"eval_large_context_size": 0, "eval_large_studies": 0, "grad_probe_studies": 0}
 
 _BASE_RUN = {
     "steps": 45_000, "min_context_size": 80, "context_size": 8000, "query_size": 128,
@@ -84,9 +91,11 @@ PRESETS: dict[str, dict] = {
     "SparseTabularCausalPFN_multi_outcome_v1": {
         "description": "Multi-outcome SparseTabularCausalPFN supporting binary (50%), continuous (25%), "
         "and Cox time-to-event (25%) outcomes, user-designated confounder/modifier candidate hints "
-        "(50% partial/noisy hint training), and scale-normalized balanced CATE + ARD CATE supervision.",
+        "(50% partial/noisy hint training), and gradient-calibrated CATE + ARD CATE supervision "
+        "(matching ~0.3x CATE-to-outcome gradient norm on the outcome head plus targeted gate/solver "
+        "supervision, with periodic gradient-balance probing at eval_every).",
         "checkpoint": "final",
-        "run": _ROUND01_RUN,
+        "run": {**_ROUND01_RUN, "grad_probe_studies": 6},
         "prior": {
             **_PRIOR_8_FAMILY,
             "library_path": ROUND01_LIBRARY,
@@ -104,8 +113,8 @@ PRESETS: dict[str, dict] = {
             "enable_role_hints": True,
             "cate_loss_normalize": True,
             "cate_loss_type": "rmse_mse",
-            "cate_loss_weight": 3.0,
-            "ard_cate_loss_weight": 0.8,
+            "cate_loss_weight": 0.85,
+            "ard_cate_loss_weight": 0.35,
         },
     },
     "SparseTabularCausalPFN_programs_round01": {

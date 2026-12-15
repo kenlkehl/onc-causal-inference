@@ -2213,6 +2213,7 @@ class SparseTabularCausalPFN(nn.Module):
         mod_screen_logits: torch.Tensor | None = None,
         true_roles: torch.Tensor | None = None,
         ard_tau: torch.Tensor | None = None,
+        return_attached: bool = False,
     ):
         """Histogram NLL + (scale-normalized) CATE loss + optional ARD CATE + propensity + role loss."""
         logits = outcome_logits.float()
@@ -2309,7 +2310,7 @@ class SparseTabularCausalPFN(nn.Module):
 
         total_det = total.detach().clamp_min(1e-8)
         cate_share = (w_cate.detach() + w_ard_cate.detach()) / total_det
-        return total, {
+        out = {
             "outcome_loss": outcome_loss.detach(),
             "cate_loss": cate_loss.detach(),
             "propensity_loss": prop_loss.detach(),
@@ -2325,6 +2326,15 @@ class SparseTabularCausalPFN(nn.Module):
             "weighted_role": w_role.detach(),
             "cate_loss_share": cate_share,
         }
+        if return_attached:
+            out["attached"] = {
+                "outcome": w_out,
+                "cate": w_cate,
+                "ard_cate": w_ard_cate,
+                "propensity": w_prop,
+                "role": w_role,
+            }
+        return total, out
 
     @torch.no_grad()
     def column_role_report(

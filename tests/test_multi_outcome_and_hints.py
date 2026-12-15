@@ -42,6 +42,8 @@ from oci.tabular_pfn.presets import get_preset as get_tab_preset
 from oci.tabular_pfn.prior import PriorConfig, sample_tabular_study
 from oci.tabular_pfn.training import (
     load_warm_start_weights,
+    parameter_group_name,
+    probe_gradient_balance,
     run_tabular_training,
     save_tabular_checkpoint,
 )
@@ -580,7 +582,7 @@ def test_loss_balance_across_outcomes_and_propensity_grad_isolation():
                 if param.grad is not None:
                     assert torch.isfinite(param.grad).all(), name
         mean_share = float(np.mean(shares))
-        assert 0.15 <= mean_share <= 0.55, (otype, mean_share, shares)
+        assert 0.03 <= mean_share <= 0.45, (otype, mean_share, shares)
 
     # Decoupled R-learner propensity isolation: prop_loss alone must not flow to rlearner_prop_gate_head
     m_multi.zero_grad()
@@ -599,6 +601,100 @@ def test_loss_balance_across_outcomes_and_propensity_grad_isolation():
     prop_only.backward()
     assert m_multi.log_lam_er.grad is None or float(m_multi.log_lam_er.grad.abs().max().item()) == 0.0
     assert m_multi.log_lam_tau.grad is None or float(m_multi.log_lam_tau.grad.abs().max().item()) == 0.0
+
+
+def test_gradient_balance_probe_and_astra_calibrated_weights():
+    # Parameter group mapping aligns with Astra's step-15,000 probe groups + opt-in modules
+    assert parameter_group_name("study_layers.0.ff.0.weight") == "study_encoder"
+    assert parameter_group_name("outcome_type_embed.weight") == "study_encoder"
+    assert parameter_group_name("survival_token_proj.weight") == "study_encoder"
+    assert parameter_group_name("col_in.0.weight") == "column_encoder"
+    assert parameter_group_name("hint_col_proj.weight") == "column_encoder"
+    assert parameter_group_name("head.1.weight") == "outcome_readout"
+    assert parameter_group_name("role_head.weight") == "screen_and_role"
+    assert parameter_group_name("propensity_head.1.weight") == "propensity_readout"
+    assert parameter_group_name("cate_gate_head.weight") == "gates_and_solvers"
+    assert parameter_group_name("hint_gate_bias.weight") == "gates_and_solvers"
+
+    preset = get_tab_preset("SparseTabularCausalPFN_multi_outcome_v1")
+    assert preset["model"]["cate_loss_weight"] == 0.85
+    assert preset["model"]["ard_cate_loss_weight"] == 0.35
+    assert preset["run"]["grad_probe_studies"] == 6
+
+    torch.manual_seed(17)
+    m_leg = SparseTabularCausalPFN(
+        _small_multi_cfg(
+            enable_multi_outcome=False,
+            enable_role_hints=False,
+            cate_loss_normalize=False,
+            cate_loss_type="mse",
+            cate_loss_weight=2.0,
+            ard_cate_loss_weight=0.0,
+        )
+    ).eval()
+    gp_leg = probe_gradient_balance(
+        m_leg, studies=3, context_size=120, query_size=32, num_features=24, prior=PriorConfig(), seed=701
+    )
+    assert not m_leg.training
+    assert all(p.grad is None for p in m_leg.parameters())
+
+    torch.manual_seed(17)
+    m_cal = SparseTabularCausalPFN(
+        _small_multi_cfg(
+            cate_loss_weight=float(preset["model"]["cate_loss_weight"]),
+            ard_cate_loss_weight=float(preset["model"]["ard_cate_loss_weight"]),
+        )
+    ).eval()
+    # Attached weighted loss terms sum identically to total loss
+    st = sample_tabular_study(31, 152, num_features=24, prior=PriorConfig(survival_outcome_prob=1.0))
+    m_cal.train()
+    ol, pl, sc, mem = m_cal(
+        torch.from_numpy(st["X"][:120]),
+        torch.from_numpy(st["t"][:120]),
+        torch.from_numpy(st["y"][:120]),
+        torch.from_numpy(st["X"][120:]),
+        outcome_type="survival",
+        event_ctx=torch.from_numpy(st["event"][:120]),
+    )
+    c0 = float(0.5 * (st["true_y0"][:120] + st["true_y1"][:120]).mean())
+    orc = torch.stack(
+        [torch.from_numpy(st["true_y0"][120:] - c0), torch.from_numpy(st["true_y1"][120:] - c0)],
+        dim=1,
+    ).float()
+    tot, parts = m_cal.loss_components(
+        ol,
+        pl,
+        sc,
+        orc,
+        torch.from_numpy(st["true_propensity"][120:]).float(),
+        role_logits=mem.role_logits,
+        nuis_screen_logits=mem.nuis_screen_logits,
+        mod_screen_logits=mem.mod_screen_logits,
+        true_roles=torch.from_numpy(st["roles"]).long(),
+        ard_tau=mem.last_ard_tau,
+        return_attached=True,
+    )
+    att_sum = sum(parts["attached"].values())
+    torch.testing.assert_close(att_sum, tot, atol=1e-6, rtol=1e-6)
+    m_cal.eval()
+
+    gp_cal = probe_gradient_balance(
+        m_cal,
+        studies=6,
+        context_size=120,
+        query_size=32,
+        num_features=24,
+        prior=PriorConfig(continuous_outcome_prob=0.25, survival_outcome_prob=0.25, role_hint_prob=0.5),
+        seed=701,
+    )
+    assert not m_cal.training
+    assert all(p.grad is None for p in m_cal.parameters())
+    assert set(gp_cal["by_outcome_type"]) == {"binary", "continuous", "survival"}
+    assert gp_cal["by_group"]["gates_and_solvers"]["norm_ard_cate"] > 0.0
+    assert gp_cal["ratio_cate_total_to_outcome"] > gp_leg["ratio_cate_total_to_outcome"]
+    for ot in ("binary", "continuous", "survival"):
+        assert np.isfinite(gp_cal["by_outcome_type"][ot]["ratio_cate_total_to_outcome"])
+        assert gp_cal["by_outcome_type"][ot]["ratio_cate_total_to_outcome"] > 0.05
 
 
 def test_role_hints_guaranteed_screening_and_legacy_warm_start(tmp_path):
@@ -954,6 +1050,7 @@ def test_presets_and_stage2_stage3_multi_outcome_training_smoke(tmp_path):
         eval_studies=3,
         eval_context_size=80,
         eval_num_features=16,
+        grad_probe_studies=3,
         save_every=2,
         num_workers=0,
         seed=7,
@@ -968,6 +1065,10 @@ def test_presets_and_stage2_stage3_multi_outcome_training_smoke(tmp_path):
     assert log_lines and "cate_loss_share" in log_lines[-1]
     assert np.isfinite(log_lines[-1]["cate_loss_share"])
     assert any(k.startswith("eval_by_outcome/") for k in log_lines[-1])
+    assert "eval_grad/ratio_cate_to_outcome" in log_lines[-1]
+    assert "eval_grad/ratio_cate_total_to_outcome" in log_lines[-1]
+    assert "eval_grad/gates_and_solvers/ratio_cate_total_to_outcome" in log_lines[-1]
+    assert any(k.startswith("eval_grad/by_outcome/") for k in log_lines[-1])
 
     # Stage-3 1-step smoke test inheriting multi-outcome head & prior from Stage-2 checkpoint
     _, _, bpath = _make_tiny_bert(tmp_path)

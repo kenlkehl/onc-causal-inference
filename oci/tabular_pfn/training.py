@@ -799,6 +799,281 @@ def _tabular_studies(
     return [studies[i] for i in group.local_indices(costs)]
 
 
+def parameter_group_name(name: str) -> str:
+    """Partition ``SparseTabularCausalPFN`` parameters into interpretable groups.
+
+    Matches the diagnostic partition used in the Round-1 step-15,000 gradient probe
+    (``column_encoder``, ``study_encoder``, ``outcome_readout``, ``gates_and_solvers``,
+    ``screen_and_role``, ``propensity_readout``), extending it cleanly to the opt-in
+    multi-outcome and role-hint modules.
+    """
+    if name.startswith(
+        (
+            "study_layers.",
+            "cell_proj.",
+            "col_to_study.",
+            "outcome_token.",
+            "outcome_type_embed.",
+            "survival_token_proj.",
+        )
+    ):
+        return "study_encoder"
+    if name.startswith(
+        (
+            "col_in.",
+            "col_global_blocks.",
+            "nuis_col_layers.",
+            "rob_update.",
+            "rob_global_block",
+            "cate_col_layers.",
+            "col_outcome_type_embed.",
+            "hint_col_proj.",
+            "hint_col2_proj.",
+        )
+    ):
+        return "column_encoder"
+    if name.startswith(("head.", "arm_cal.", "attn_residual_scale")):
+        return "outcome_readout"
+    if name.startswith(("role_head.", "mod_screen_head.", "nuis_screen_head.")):
+        return "screen_and_role"
+    if name.startswith(("propensity_head.", "prop_cal.", "prop_residual_scale")):
+        return "propensity_readout"
+    return "gates_and_solvers"
+
+
+def probe_gradient_balance(
+    model: SparseTabularCausalPFN,
+    *,
+    studies: int = 6,
+    context_size: int = 400,
+    query_size: int = 64,
+    num_features: int | None = 128,
+    prior: PriorConfig = PriorConfig(),
+    seed: int = 900_001,
+) -> dict:
+    """Measure per-component weighted gradient norms and CATE-outcome alignment without mutating weights.
+
+    Draws ``studies`` odd-seeded held-out episodes (stratified across active outcome types when
+    multi-outcome prior probabilities are non-zero), differentiates each attached weighted loss
+    component (``outcome``, ``cate``, ``ard_cate``, ``propensity``, ``role``) via
+    ``torch.autograd.grad`` without touching ``.grad``, and reports full-model, per-parameter-group,
+    and per-outcome-type gradient ratios and cosines.
+    """
+    was_training = model.training
+    device = model.centers.device
+    eval_prior = replace(prior, design_split="held_out")
+
+    active_otypes: list[str] = []
+    p_cont = float(eval_prior.continuous_outcome_prob)
+    p_surv = float(eval_prior.survival_outcome_prob)
+    if max(0.0, 1.0 - p_cont - p_surv) > 0.0 or (p_cont <= 0.0 and p_surv <= 0.0):
+        active_otypes.append("binary")
+    if p_cont > 0.0:
+        active_otypes.append("continuous")
+    if p_surv > 0.0:
+        active_otypes.append("survival")
+
+    named_params = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+    params = [p for _, p in named_params]
+    groups = [parameter_group_name(n) for n, _ in named_params]
+    uniq_groups = sorted(set(groups))
+    total_elems = sum(p.numel() for p in params)
+    offsets: list[tuple[int, int, str]] = []
+    pos = 0
+    for (_, p), g in zip(named_params, groups, strict=True):
+        offsets.append((pos, pos + p.numel(), g))
+        pos += p.numel()
+
+    group_masks: dict[str, np.ndarray] = {}
+    for g in uniq_groups:
+        m = np.zeros(total_elems, dtype=bool)
+        for lo, hi, gg in offsets:
+            if gg == g:
+                m[lo:hi] = True
+        group_masks[g] = m
+
+    term_keys = ("outcome", "cate", "ard_cate", "propensity", "role")
+    agg = {k: np.zeros(total_elems, dtype=np.float64) for k in term_keys}
+    by_otype_agg: dict[str, dict[str, np.ndarray]] = {}
+    by_otype_count: dict[str, int] = {}
+
+    def _flat_grad(loss_t: torch.Tensor, *, retain: bool) -> np.ndarray:
+        if not loss_t.requires_grad:
+            return np.zeros(total_elems, dtype=np.float64)
+        gs = torch.autograd.grad(loss_t, params, allow_unused=True, retain_graph=retain)
+        out_v = np.zeros(total_elems, dtype=np.float64)
+        for g_t, (lo, hi, _) in zip(gs, offsets, strict=True):
+            if g_t is not None:
+                arr = g_t.detach().float().cpu().numpy().reshape(-1)
+                if np.all(np.isfinite(arr)):
+                    out_v[lo:hi] = arr
+        return out_v
+
+    def _stats_from_vecs(vecs: dict[str, np.ndarray], mask: np.ndarray | None = None) -> dict[str, float]:
+        def _sel(k: str) -> np.ndarray:
+            v = vecs[k]
+            return v if mask is None else v[mask]
+
+        g_out = _sel("outcome")
+        g_cate = _sel("cate")
+        g_ard = _sel("ard_cate")
+        g_ctot = g_cate + g_ard
+        g_prop = _sel("propensity")
+        g_role = _sel("role")
+
+        n_out = float(np.linalg.norm(g_out))
+        n_cate = float(np.linalg.norm(g_cate))
+        n_ard = float(np.linalg.norm(g_ard))
+        n_ctot = float(np.linalg.norm(g_ctot))
+        n_prop = float(np.linalg.norm(g_prop))
+        n_role = float(np.linalg.norm(g_role))
+
+        def _cos(a: np.ndarray, b: np.ndarray, na: float, nb: float) -> float:
+            if na <= 1e-12 or nb <= 1e-12:
+                return 0.0
+            return float(np.dot(a, b) / (na * nb))
+
+        return {
+            "norm_outcome": n_out,
+            "norm_cate": n_cate,
+            "norm_ard_cate": n_ard,
+            "norm_cate_total": n_ctot,
+            "norm_propensity": n_prop,
+            "norm_role": n_role,
+            "ratio_cate_to_outcome": n_cate / max(n_out, 1e-12),
+            "ratio_ard_to_outcome": n_ard / max(n_out, 1e-12),
+            "ratio_cate_total_to_outcome": n_ctot / max(n_out, 1e-12),
+            "cos_cate_outcome": _cos(g_cate, g_out, n_cate, n_out),
+            "cos_cate_total_outcome": _cos(g_ctot, g_out, n_ctot, n_out),
+        }
+
+    n_valid = 0
+    try:
+        model.train()
+        with torch.enable_grad():
+            for i in range(max(1, int(studies))):
+                ep_seed = 2 * (int(seed) + i) + 1
+                target_ot = active_otypes[i % len(active_otypes)]
+                if target_ot == "binary":
+                    ep_prior = replace(eval_prior, continuous_outcome_prob=0.0, survival_outcome_prob=0.0)
+                elif target_ot == "continuous":
+                    ep_prior = replace(eval_prior, continuous_outcome_prob=1.0, survival_outcome_prob=0.0)
+                else:
+                    ep_prior = replace(eval_prior, continuous_outcome_prob=0.0, survival_outcome_prob=1.0)
+                st = sample_tabular_study(
+                    ep_seed, context_size + query_size, num_features=num_features, prior=ep_prior
+                )
+                otype = str(st.get("meta", {}).get("outcome_type", "binary"))
+                X_ctx = torch.from_numpy(st["X"][:context_size]).to(device)
+                M_ctx = torch.from_numpy(st["M"][:context_size]).to(device)
+                t_ctx = torch.from_numpy(st["t"][:context_size]).to(device)
+                y_ctx = torch.from_numpy(st["y"][:context_size]).to(device)
+                ev_ctx = (
+                    torch.from_numpy(st["event"][:context_size]).to(device)
+                    if otype == "survival"
+                    else None
+                )
+                X_q = torch.from_numpy(st["X"][context_size:]).to(device)
+                M_q = torch.from_numpy(st["M"][context_size:]).to(device)
+                rh = None
+                if float(eval_prior.role_hint_prob) > 0.0:
+                    rh = sample_training_role_hints(
+                        st["roles"],
+                        np.random.default_rng([ep_seed, 0x47524144]),
+                        prob=float(eval_prior.role_hint_prob),
+                    )
+                ol, pl, sc, mem = model(
+                    X_ctx,
+                    t_ctx,
+                    y_ctx,
+                    X_q,
+                    M_ctx=M_ctx,
+                    M_q=M_q,
+                    outcome_type=otype,
+                    event_ctx=ev_ctx,
+                    role_hints=rh,
+                )
+                t0 = st["true_y0"][context_size:]
+                t1 = st["true_y1"][context_size:]
+                if otype == "survival":
+                    c0 = float(0.5 * (st["true_y0"][:context_size] + st["true_y1"][:context_size]).mean())
+                    t0 = t0 - c0
+                    t1 = t1 - c0
+                oracle = torch.stack(
+                    [torch.from_numpy(t0).to(device), torch.from_numpy(t1).to(device)], dim=1
+                ).float()
+                true_prop = torch.from_numpy(st["true_propensity"][context_size:]).to(device).float()
+                true_roles = torch.from_numpy(st["roles"]).to(device).long()
+                _, parts = model.loss_components(
+                    ol,
+                    pl,
+                    sc,
+                    oracle,
+                    true_prop,
+                    role_logits=mem.role_logits,
+                    nuis_screen_logits=mem.nuis_screen_logits,
+                    mod_screen_logits=mem.mod_screen_logits,
+                    true_roles=true_roles,
+                    ard_tau=mem.last_ard_tau,
+                    return_attached=True,
+                )
+                attached = parts["attached"]
+                if otype not in by_otype_agg:
+                    by_otype_agg[otype] = {k: np.zeros(total_elems, dtype=np.float64) for k in term_keys}
+                    by_otype_count[otype] = 0
+                active_terms = [k for k in term_keys if attached[k].requires_grad]
+                for idx_k, k in enumerate(term_keys):
+                    if k in active_terms:
+                        is_last = idx_k == max(term_keys.index(ak) for ak in active_terms)
+                        g_v = _flat_grad(attached[k], retain=not is_last)
+                        agg[k] += g_v
+                        by_otype_agg[otype][k] += g_v
+                by_otype_count[otype] += 1
+                n_valid += 1
+    finally:
+        model.train(was_training)
+
+    denom = float(max(1, n_valid))
+    mean_agg = {k: v / denom for k, v in agg.items()}
+    summary = _stats_from_vecs(mean_agg)
+    summary["studies"] = n_valid
+    summary["by_group"] = {g: _stats_from_vecs(mean_agg, group_masks[g]) for g in uniq_groups}
+    summary["by_outcome_type"] = {}
+    for ot in sorted(by_otype_agg):
+        cnt = float(max(1, by_otype_count[ot]))
+        ot_vecs = {k: v / cnt for k, v in by_otype_agg[ot].items()}
+        ot_stats = _stats_from_vecs(ot_vecs)
+        ot_stats["studies"] = int(by_otype_count[ot])
+        summary["by_outcome_type"][ot] = ot_stats
+    return summary
+
+
+def flatten_grad_probe_metrics(probe: dict, prefix: str = "eval_grad/") -> dict[str, float]:
+    """Flatten :func:`probe_gradient_balance` output into compact ``metrics.jsonl`` keys."""
+    row: dict[str, float] = {}
+    for k in (
+        "norm_outcome",
+        "norm_cate",
+        "norm_ard_cate",
+        "norm_cate_total",
+        "ratio_cate_to_outcome",
+        "ratio_ard_to_outcome",
+        "ratio_cate_total_to_outcome",
+        "cos_cate_outcome",
+        "cos_cate_total_outcome",
+    ):
+        if k in probe:
+            row[f"{prefix}{k}"] = float(probe[k])
+    for grp, gstats in (probe.get("by_group") or {}).items():
+        if grp in ("gates_and_solvers", "outcome_readout"):
+            for k in ("ratio_cate_total_to_outcome", "cos_cate_outcome"):
+                row[f"{prefix}{grp}/{k}"] = float(gstats[k])
+    for ot, ostats in (probe.get("by_outcome_type") or {}).items():
+        for k in ("ratio_cate_to_outcome", "ratio_cate_total_to_outcome", "cos_cate_outcome"):
+            row[f"{prefix}by_outcome/{ot}/{k}"] = float(ostats[k])
+    return row
+
+
 def run_tabular_training(
     run_dir: str | Path,
     steps: int,
@@ -822,6 +1097,7 @@ def run_tabular_training(
     eval_num_features: int | None = 500,
     eval_large_context_size: int = 0,
     eval_large_studies: int = 0,
+    grad_probe_studies: int = 0,
     num_workers: int = 0,
     seed: int = 42,
     resume: bool = False,
@@ -1130,6 +1406,17 @@ def run_tabular_training(
                         episode_seeds=large_context_monitor_seeds(eval_large_studies),
                     )
                     row.update(flatten_eval_metrics(ev_large, "eval_large_"))
+                if grad_probe_studies > 0:
+                    gp = probe_gradient_balance(
+                        model,
+                        studies=int(grad_probe_studies),
+                        context_size=min(int(eval_context_size), 400),
+                        query_size=min(int(query_size), 64),
+                        num_features=min(int(eval_num_features), 128) if eval_num_features is not None else 128,
+                        prior=prior,
+                        seed=900_001 + int(step),
+                    )
+                    row.update(flatten_grad_probe_metrics(gp, "eval_grad/"))
                 if ev["cate_rmse"] < best_cate:
                     best_cate = ev["cate_rmse"]
                     settings["best_eval_cate_rmse"] = float(best_cate)
@@ -1171,6 +1458,13 @@ def run_tabular_training(
                         f"null={row['eval_null_hte_cate_rmse']:.4f} "
                         f"roleAUC={row['eval_role_signal_auroc']:.3f} "
                         f"gE(c/i)={row['eval_confounder_prop_gate']:.2f}/{row['eval_instrument_prop_gate']:.2f}"
+                    )
+                if "eval_grad/ratio_cate_total_to_outcome" in row:
+                    msg += (
+                        f" | GRAD gC/gO={row['eval_grad/ratio_cate_to_outcome']:.2f}"
+                        f"(tot={row['eval_grad/ratio_cate_total_to_outcome']:.2f}, "
+                        f"gates={row.get('eval_grad/gates_and_solvers/ratio_cate_total_to_outcome', float('nan')):.2f}, "
+                        f"cos={row.get('eval_grad/cos_cate_outcome', float('nan')):+.2f})"
                     )
                 print(msg, flush=True)
 

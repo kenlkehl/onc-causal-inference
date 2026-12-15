@@ -923,24 +923,28 @@ class ArmScale:
         return self.rate
 
     def outcome_norm_scale(self):
-        """Context-only positive denominator normalizing CATE error across outcome scales.
+        """Context-only positive denominator normalizing CATE gradients across outcome scales.
 
-        * ``binary``: mean arm Bernoulli SD (~0.40-0.48), mapping probability errors to O(1).
-        * ``continuous``: context outcome SD, making CATE loss strictly affine-invariant.
-        * ``survival``: dimensionless log-hazard reference scale (1.65, matching the natural
-          log-hazard spread relative to binary probability SD) so binary, continuous, and
-          Cox survival contribute matched CATE loss magnitudes in multi-outcome training
-          while remaining strictly invariant to follow-up time units.
+        Accounts for both the outcome units and the histogram-readout Jacobian on the shared
+        ``[-6, +6]`` sinh grid (binary outputs pass through a bounded sigmoid ``sigma'(z) ~ 0.18``,
+        whereas continuous and Cox log-hazard outputs are linear in the bin centers):
+
+        * ``binary``: mean arm Bernoulli SD (~0.40-0.48).
+        * ``continuous``: ``1.75 * context_sd``, strictly affine-invariant and Jacobian-matched
+          to binary so ``||g_cate|| / ||g_outcome||`` matches across outcome types.
+        * ``survival``: dimensionless log-hazard Jacobian reference ``4.0``, strictly
+          time-unit-invariant and gradient-matched to binary and continuous.
         """
         if self.outcome_type == "binary":
             return self.sd.mean().clamp_min(0.15)
         if self.outcome_type == "continuous":
-            return (
+            base = (
                 self.sd.mean().clamp_min(1e-4)
                 if self.grid_scale is None
                 else self.grid_scale.clamp_min(1e-4)
             )
-        return self.rate.new_tensor(1.65)
+            return 1.75 * base
+        return self.rate.new_tensor(4.0)
 
     def logit_offsets(self, risks):
         """Backward-compatible alias for :meth:`to_grid_offsets`."""

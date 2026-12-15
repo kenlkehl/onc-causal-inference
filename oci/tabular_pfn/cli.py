@@ -555,6 +555,8 @@ def main(argv=None):
                        help="Context size of the large-context monitor (0: off; set with --eval-large-studies).")
         p.add_argument("--eval-large-studies", type=int, default=0,
                        help="Studies of the large-context monitor per evaluation (0: off; at most 128).")
+        p.add_argument("--grad-probe-studies", type=int, default=0,
+                       help="Lightweight gradient-balance probe studies per evaluation (0: off).")
         p.add_argument("--min-context-size", type=int, default=80)
         p.add_argument("--context-size", type=int, default=3000)
         p.add_argument("--query-size", type=int, default=64)
@@ -750,6 +752,7 @@ def _dispatch(args, preset, group: TrainingGroup):
             eval_num_features=args.eval_num_features,
             eval_large_context_size=args.eval_large_context_size,
             eval_large_studies=args.eval_large_studies,
+            grad_probe_studies=args.grad_probe_studies,
             num_workers=args.num_workers,
             seed=args.seed,
             resume=(args.command == "resume"),
