@@ -1,0 +1,34 @@
+{
+  "schema_version": "oci_sealed_methods_v1",
+  "primary_comparator": "exponential_t",
+  "methods": [
+    {
+      "name": "unadjusted_km",
+      "kind": "python",
+      "factory": "oci.evaluation.rmst:RMSTReference",
+      "kwargs": {
+        "adjusted": false
+      },
+      "role": "baseline"
+    },
+    {
+      "name": "exponential_t",
+      "kind": "python",
+      "factory": "oci.evaluation.rmst:RMSTReference",
+      "kwargs": {
+        "adjusted": true
+      },
+      "role": "baseline"
+    },
+    {
+      "name": "SparseTabularCausalPFN_rmst_v1",
+      "kind": "python",
+      "factory": "oci.rounds.tabular:tabular_pfn_raw",
+      "kwargs": {
+        "run_dir": "artifacts/SparseTabularCausalPFN_rmst_v1",
+        "checkpoint": "final",
+        "crossfit_folds": 0
+      }
+    }
+  ]
+}

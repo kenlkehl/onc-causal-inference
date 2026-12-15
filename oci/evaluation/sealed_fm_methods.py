@@ -454,6 +454,7 @@ def _prediction(predict, X_ctx, X_q, inputs: CohortInputs, method: str, crossfit
         M_q=M_q,
         outcome_type=inputs.outcome_type,
         event_ctx=event_ctx,
+        horizon_days=getattr(spec, "horizon_days", None),
         corpus_id=spec.cluster_key,
         dgp_id=spec.dgp_key,
         crossfit_folds=crossfit_folds,

@@ -135,6 +135,7 @@ class CohortSpec:
     derived_from: str | None = None
     outcome_type: str = "binary"
     hints_file: str | None = None
+    horizon_days: float | None = None
 
     @property
     def corpus_key(self) -> str:
@@ -159,7 +160,10 @@ class CohortSpec:
     def labels(self) -> dict[str, Any]:
         """Grouping fields attached to every scored record."""
 
-        return {"arm": self.arm, "generator": self.generator, "n_ctx": self.n_ctx}
+        out = {"arm": self.arm, "generator": self.generator, "n_ctx": self.n_ctx}
+        if self.horizon_days is not None:
+            out["horizon_days"] = self.horizon_days
+        return out
 
     def seed(self) -> int:
         """A stable per-cohort seed for stochastic methods."""
@@ -387,8 +391,13 @@ class HeldoutInputReader:
                 if not self.keeps_draw(dgp, draw.get("draw_source")):
                     continue
                 draw_otype = str(draw.get("outcome_type", "binary"))
-                if draw_otype not in ("binary", "continuous", "survival"):
+                if draw_otype not in ("binary", "continuous", "survival", "rmst"):
                     raise HeldoutDataError(f"{arm}/{generator}/{corpus}/{dgp}: unsupported outcome_type {draw_otype!r}")
+                horizon = None
+                if draw_otype == "rmst":
+                    from causal_programs.rmst import horizon_days
+
+                    horizon = horizon_days(draw.get("horizon_days"))
                 raw_hints = draw.get("hints_file")
                 hints_file = str(raw_hints) if raw_hints else None
                 if hints_file is not None and hints_file != f"hints/{dgp}.json":
@@ -414,7 +423,7 @@ class HeldoutInputReader:
                             context_ids=context,
                             query_ids=query,
                             derived_from=parent,
-                            outcome_type=draw_otype,
+                            outcome_type=draw_otype, horizon_days=horizon,
                             hints_file=hints_file,
                         )
                     )
@@ -486,7 +495,7 @@ class HeldoutInputReader:
     def labels(self, spec: CohortSpec) -> pd.DataFrame:
         data = self._read_checked(spec.arm, f"{spec.generator}/{spec.corpus}/labels/{spec.dgp}.parquet")
         frame = pd.read_parquet(io.BytesIO(data))
-        expected = SURVIVAL_LABEL_COLUMNS if spec.outcome_type == "survival" else LABEL_COLUMNS
+        expected = SURVIVAL_LABEL_COLUMNS if spec.outcome_type in ("survival", "rmst") else LABEL_COLUMNS
         if tuple(frame.columns) != expected:
             raise HeldoutDataError(f"{spec.dgp_key} labels have columns {list(frame.columns)}")
         frame = frame.assign(patient_id=frame["patient_id"].astype(str))
@@ -505,6 +514,8 @@ class HeldoutInputReader:
         else:
             if not np.all(np.isfinite(y_arr)) or not np.all(y_arr > 0.0):
                 raise HeldoutDataError(f"{spec.dgp_key} survival outcome times must be strictly positive and finite")
+            if spec.outcome_type == "rmst" and (y_arr > spec.horizon_days).any():
+                raise HeldoutDataError(f"{spec.dgp_key} RMST follow-up exceeds the horizon")
             ev_vals = set(np.unique(frame["event"].to_numpy(dtype=np.float64)))
             if not ev_vals <= {0.0, 1.0}:
                 raise HeldoutDataError(f"{spec.dgp_key} event is not binary")
@@ -526,7 +537,7 @@ class HeldoutInputReader:
         y = ctx_labels["outcome"].to_numpy(dtype=np.float64)
         ev = (
             ctx_labels["event"].to_numpy(dtype=np.float64)
-            if spec.outcome_type == "survival"
+            if spec.outcome_type in ("survival", "rmst")
             else None
         )
         if t.min() == t.max():
@@ -655,6 +666,10 @@ def load_truths(
         meta_d = metadata[spec.dgp_key]
         otype = str(meta_d.get("outcome_type", spec.outcome_type))
         raw_scale = meta_d.get("outcome_scale")
+        if "rmst" in (otype, spec.outcome_type) and (
+            otype != spec.outcome_type or spec.horizon_days is None or raw_scale != spec.horizon_days
+        ):
+            raise HeldoutDataError(f"{spec.dgp_key}: RMST horizon differs from oracle")
         if raw_scale is None and isinstance(meta_d.get("achieved"), Mapping):
             raw_scale = meta_d["achieved"].get("outcome_scale")
         if raw_scale is None and otype == "continuous" and "outcome" in context.columns:

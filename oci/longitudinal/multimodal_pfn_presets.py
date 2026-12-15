@@ -270,6 +270,16 @@ PRESETS["MultimodalTabularPFN_multi_outcome_v1"] = {
 }
 
 
+PRESETS["MultimodalTabularPFN_rmst_v1"] = {
+    "description": "Mixed binary, continuous and direct restricted mean survival time training.",
+    "train": {
+        **PRESETS["MultimodalTabularPFN_multi_outcome_v1"]["train"],
+        "tabular_init_dir": "artifacts/SparseTabularCausalPFN_rmst_v1",
+        "rich_cache_dir": "artifacts/rich_records_cache_mixed_rmst_v1",
+    },
+}
+
+
 def get_preset(name: str) -> dict:
     """A deep copy of preset ``name`` with its ``name`` filled in."""
 

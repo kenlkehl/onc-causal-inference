@@ -132,13 +132,14 @@ def _simulate_survival_cohort(
     }
 
 
-def _make_mm_checkpoint(tmp_path: Path, *, multi_outcome: bool = True):
+def _make_mm_checkpoint(tmp_path: Path, *, multi_outcome: bool = True, rmst: bool = False):
     bert, tok, bpath = _make_tiny_bert(tmp_path)
     tab = SparseTabularCausalPFN(
         _small_multi_cfg(
             study_layers=2,
             bins=17,
             enable_multi_outcome=multi_outcome,
+            enable_rmst=rmst,
             enable_role_hints=multi_outcome,
         )
     )
@@ -884,11 +885,11 @@ def test_multimodal_forward_with_prestructured_tabular_multi_outcome_and_hints(t
         assert temp_grads and all(torch.isfinite(g).all() for g in temp_grads)
 
 
-@pytest.mark.parametrize("outcome_type", ["binary", "continuous", "survival"])
+@pytest.mark.parametrize("outcome_type", ["binary", "continuous", "survival", "rmst"])
 def test_predict_multimodal_parquet_with_prestructured_tabular_hints_and_streaming(
     tmp_path, outcome_type, monkeypatch
 ):
-    run_dir, _, _ = _make_mm_checkpoint(tmp_path, multi_outcome=True)
+    run_dir, _, _ = _make_mm_checkpoint(tmp_path, multi_outcome=True, rmst=outcome_type == "rmst")
     monkeypatch.setattr(fm, "enable_determinism", dict)
 
     rows = _rows(11, 36)
@@ -926,7 +927,7 @@ def test_predict_multimodal_parquet_with_prestructured_tabular_hints_and_streami
         }
         if i < 28:
             rec["treatment_indicator"] = int(t_arr[i])
-            if outcome_type == "survival":
+            if outcome_type in ("survival", "rmst"):
                 rec["event_time"] = float(y_arr[i])
                 rec["event_indicator"] = int(ev_arr[i])
             else:
@@ -957,6 +958,8 @@ def test_predict_multimodal_parquet_with_prestructured_tabular_hints_and_streami
         "--confounder-cols", "baseline_age",
         "--features-json", str(hints_json),
     ]
+    if outcome_type == "rmst":
+        common_args += ["--horizon-days", "2"]
     mm.main([*common_args, "--output", str(out_dense)])
     mm.main([*common_args, "--low-memory", "--batch-size", "4", "--output", str(out_stream)])
 
@@ -979,6 +982,10 @@ def test_predict_multimodal_parquet_with_prestructured_tabular_hints_and_streami
         assert float(
             np.abs(t_dense["treatment_effect"].to_numpy() - t_notab["treatment_effect"].to_numpy()).max()
         ) > 1e-3
+    elif outcome_type == "rmst":
+        expected_cols = ["rmst_control_days", "rmst_treated_days", "rmst_difference_days", "horizon_days"]
+        assert np.all(t_dense["horizon_days"].to_numpy() == 2)
+        assert np.all(t_dense["rmst_control_days"].to_numpy() <= 2)
     else:
         expected_cols = [
             "log_hazard_control", "log_hazard_treated",
@@ -1024,7 +1031,8 @@ def test_predict_multimodal_validation_errors(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_presets_and_stage2_stage3_multi_outcome_training_smoke(tmp_path):
+@pytest.mark.parametrize("rmst_only", [False, True])
+def test_presets_and_stage2_stage3_multi_outcome_training_smoke(tmp_path, rmst_only):
     # Both new presets resolve cleanly
     tab_preset = get_tab_preset("SparseTabularCausalPFN_multi_outcome_v1")
     assert tab_preset["model"]["enable_multi_outcome"] is True
@@ -1039,12 +1047,13 @@ def test_presets_and_stage2_stage3_multi_outcome_training_smoke(tmp_path):
 
     # Stage-2 2-step smoke test with binary + continuous + survival + role hints
     s2_dir = tmp_path / "stage2"
-    cfg = _small_multi_cfg(study_layers=1, bins=17)
+    cfg = _small_multi_cfg(study_layers=1, bins=17, enable_rmst=rmst_only)
     prior = PriorConfig(
         min_features=12,
         max_features=20,
-        continuous_outcome_prob=0.33,
-        survival_outcome_prob=0.33,
+        continuous_outcome_prob=0.0 if rmst_only else 0.33,
+        survival_outcome_prob=1.0 if rmst_only else 0.33,
+        survival_estimand="rmst" if rmst_only else "log_hr",
         role_hint_prob=0.50,
     )
     s2_res = run_tabular_training(

@@ -201,8 +201,8 @@ class CohortTruth:
     the mean true ITE over the context rows an AIPW estimate is computed on);
     it defaults to the mean true ITE over the query rows.
 
-    ``outcome_type`` is ``"binary"`` (default), ``"continuous"``, or ``"survival"``
-    (Cox log-hazard). ``outcome_scale`` is an optional positive scale used for
+    ``outcome_type`` is ``"binary"`` (default), ``"continuous"``, ``"rmst"`` (restricted
+    mean survival time) or ``"survival"`` (Cox log-hazard). ``outcome_scale`` is an optional positive scale used for
     scale-normalized metrics (``cate_nrmse``, ``centered_nrmse``, ``ate_nabs``,
     and cross-scale ``pooled_het_skill``); defaults to ``1.0`` (exact legacy
     scale for binary and Cox log-hazard cohorts).
@@ -226,7 +226,7 @@ class CohortTruth:
                 self, name, _optional_vector(getattr(self, name), name=name, length=n)
             )
         otype = str(self.outcome_type)
-        if otype not in ("binary", "continuous", "survival"):
+        if otype not in ("binary", "continuous", "survival", "rmst"):
             raise ValueError(f"Unsupported outcome_type {otype!r}")
         object.__setattr__(self, "outcome_type", otype)
         if self.outcome_scale is not None:
@@ -276,8 +276,8 @@ def cohort_metrics(
     pred_sd = float(p.std())
     true_sd = float(t.std())
     scale = float(truth.outcome_scale) if truth.outcome_scale is not None else 1.0
-    eff_null_tol = null_tol * scale if truth.outcome_type == "continuous" else null_tol
-    eff_collapse_tol = collapse_tol * scale if truth.outcome_type == "continuous" else collapse_tol
+    eff_null_tol = null_tol * scale if truth.outcome_type in ("continuous", "rmst") else null_tol
+    eff_collapse_tol = collapse_tol * scale if truth.outcome_type in ("continuous", "rmst") else collapse_tol
     null_cohort = true_sd <= eff_null_tol
     collapsed = pred_sd < eff_collapse_tol
     cate_rmse = float(np.sqrt(np.mean(error**2)))

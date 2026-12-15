@@ -341,7 +341,12 @@ def _baseline_r_learner(
     Xc = (Xc - mu) / sd
     Xq = (Xq - mu) / sd
 
-    if outcome_type == "survival" and event_ctx is not None:
+    if outcome_type == "rmst":
+        from .outcomes import rmst_working_time
+
+        y_work = rmst_working_time(*(torch.as_tensor(v) for v in (t_ctx, y_ctx, event_ctx))).double().numpy()
+        y_scale = 1.0
+    elif outcome_type == "survival" and event_ctx is not None:
         from .outcomes import nelson_aalen_cumulative_hazard
 
         H_na = nelson_aalen_cumulative_hazard(
@@ -388,6 +393,8 @@ def _baseline_r_learner(
         return np.clip(tau_q, -0.95, 0.95)
     if outcome_type == "continuous":
         return tau_q * y_scale
+    if outcome_type == "rmst":
+        return np.clip(tau_q, -1.0, 1.0)
     return np.clip(tau_q, -4.0, 4.0)
 
 
@@ -536,7 +543,7 @@ def evaluate_tabular(
         otype = str(ep["meta"].get("outcome_type", "binary"))
         X_ctx, M_ctx, t_ctx, y_ctx = X[:context_size], M[:context_size], t[:context_size], y[:context_size]
         X_q, M_q = X[context_size:], M[context_size:]
-        ev_ctx = ep["event"][:context_size] if otype == "survival" else None
+        ev_ctx = ep["event"][:context_size] if otype in ("survival", "rmst") else None
         t0_q = ep["true_y0"][context_size:].copy()
         t1_q = ep["true_y1"][context_size:].copy()
         if otype == "survival":
@@ -658,7 +665,7 @@ def evaluate_tabular(
             inst_ge.append(float(full_ge[inst_mask].mean()))
 
         # Arm-mean baseline (or unadjusted Cox log-HR for survival)
-        if otype == "survival":
+        if otype in ("survival", "rmst"):
             arm_diff = float((scale.rate[1] - scale.rate[0]).item())
         else:
             y0_bar = float(y_ctx[t_ctx < 0.5].mean()) if (t_ctx < 0.5).any() else float(y_ctx.mean())
@@ -1019,7 +1026,7 @@ def probe_gradient_balance(
                 y_ctx = torch.from_numpy(st["y"][:context_size]).to(device)
                 ev_ctx = (
                     torch.from_numpy(st["event"][:context_size]).to(device)
-                    if otype == "survival"
+                    if otype in ("survival", "rmst")
                     else None
                 )
                 X_q = torch.from_numpy(st["X"][context_size:]).to(device)
@@ -1265,6 +1272,8 @@ def run_tabular_training(
         raise ValueError("The main evaluation would overlap the gradient probe selection seeds")
     if (prior.continuous_outcome_prob or prior.survival_outcome_prob) and not model.cfg.enable_multi_outcome:
         raise ValueError("Nonbinary training requires enable_multi_outcome=True")
+    if prior.survival_outcome_prob and prior.survival_estimand == "rmst" and not model.cfg.enable_rmst:
+        raise ValueError("The RMST prior requires enable_rmst=True")
     if prior.role_hint_prob and not model.cfg.enable_role_hints:
         raise ValueError("Training with role hints requires enable_role_hints=True")
     group.sync_model(model)
@@ -1346,7 +1355,7 @@ def run_tabular_training(
                 y_ctx = torch.from_numpy(ep["y"][:n_ctx]).to(dev)
                 ev_ctx = (
                     torch.from_numpy(ep["event"][:n_ctx]).to(dev)
-                    if otype == "survival"
+                    if otype in ("survival", "rmst")
                     else None
                 )
                 X_q = torch.from_numpy(ep["X"][n_ctx:]).to(dev)

@@ -155,6 +155,13 @@ PRESETS: dict[str, dict] = {
 }
 
 
+_RMST = copy.deepcopy(PRESETS["SparseTabularCausalPFN_multi_outcome_v1"])
+_RMST["description"] = "Mixed binary, continuous and direct restricted mean survival time training."
+_RMST["prior"]["survival_estimand"] = "rmst"
+_RMST["model"]["enable_rmst"] = True
+PRESETS["SparseTabularCausalPFN_rmst_v1"] = _RMST
+
+
 def get_preset(name: str) -> dict:
     """A deep copy of preset ``name``, with every config field resolved."""
 
@@ -175,12 +182,14 @@ HASH_OMIT_AT_DEFAULT = {
         "library_path": None,
         "continuous_outcome_prob": 0.0,
         "survival_outcome_prob": 0.0,
+        "survival_estimand": "log_hr",
         "role_hint_prob": 0.0,
     },
     "model": {
         "small_p_fixes": False,
         "small_p_em_min_features": 8,
         "enable_multi_outcome": False,
+        "enable_rmst": False,
         "enable_role_hints": False,
         "cate_loss_normalize": False,
         "cate_loss_type": "mse",
@@ -209,7 +218,7 @@ PRIOR_FLAGS = (
     "min_features", "max_features", "null_hte_prob", "instrument_prob", "unmeasured_conf_prob",
     "extraction_noise_prob", "fragmented_dup_prob", "collider_prob", "dense_conf_prob", "mnar_prob",
     "rd_scale_prob", "rct_prob", "max_treatment_logit_std", "presence_modality_blocks", "library_path",
-    "continuous_outcome_prob", "survival_outcome_prob", "role_hint_prob",
+    "continuous_outcome_prob", "survival_outcome_prob", "survival_estimand", "role_hint_prob",
 )
 
 

@@ -2014,7 +2014,14 @@ class MultimodalTabularPFN(nn.Module):
                 if (self.training and learned_gate_floor > 0.0 and d_l > 0)
                 else 0.0
             )
-            scale = ArmScale.from_context(t_f, y_raw, outcome_type=otype, event=ev_f)
+            y_work = y_raw
+            if otype == "rmst":
+                from oci.tabular_pfn.outcomes import rmst_working_time
+
+                if not cfg.enable_rmst:
+                    raise ValueError("RMST requires an RMST checkpoint")
+                y_work = rmst_working_time(t_f, y_raw, ev_f)
+            scale = ArmScale.from_context(t_f, y_work, outcome_type=otype, event=ev_f)
 
             rh: torch.Tensor | None = None
             if role_hints is not None and p > 0:
@@ -2029,9 +2036,10 @@ class MultimodalTabularPFN(nn.Module):
 
             H_na: torch.Tensor | None = None
             surv_feats: torch.Tensor | None = None
-            if otype == "binary":
-                y_stat = y_raw
-                y_tok = y_raw
+            if otype in ("binary", "rmst"):
+                y_stat = y_tok = y_work
+                if otype == "rmst":
+                    surv_feats = torch.stack([ev_f, y_raw], dim=-1)
             elif otype == "continuous":
                 y_stat = (y_raw - scale.global_mean) / scale.global_sd.clamp_min(1e-4)
                 y_tok = y_raw
@@ -2802,7 +2810,7 @@ class MultimodalTabularPFN(nn.Module):
                 e_r_prob = e_r_q.clamp(0.01, 0.99)
             else:
                 e_r_prob = e_prob
-            if otype == "binary":
+            if otype in ("binary", "rmst"):
                 y0_raw = (m_q - e_r_prob * tau_q).clamp(0.01, 0.99)
                 y1_raw = (m_q + (1.0 - e_r_prob) * tau_q).clamp(0.01, 0.99)
             elif otype == "continuous":
@@ -2816,7 +2824,7 @@ class MultimodalTabularPFN(nn.Module):
                 y0_raw = (m_q - e_r_prob * tau_q).clamp(-5.5, 5.5)
                 y1_raw = (m_q + (1.0 - e_r_prob) * tau_q).clamp(-5.5, 5.5)
 
-            if torch.is_grad_enabled() and cfg.ard_cate_loss_weight > 0.0:
+            if torch.is_grad_enabled() and cfg.ard_cate_loss_weight > 0.0 and otype != "rmst":
                 if otype == "continuous" and scale.grid_scale is not None:
                     mem.last_ard_tau = tau_q * scale.grid_scale
                 else:
@@ -2831,7 +2839,7 @@ class MultimodalTabularPFN(nn.Module):
             cal = head.arm_cal(arm_feats)
             delta_shift = cal[:, :2]
             log_sigma = cal[:, 2:]
-            if otype == "binary":
+            if otype in ("binary", "rmst"):
                 base_delta = scale.logit_offsets(torch.stack([y0_raw, y1_raw], dim=1))
             elif otype == "continuous":
                 base_delta = torch.stack([y0_raw, y1_raw], dim=1) - scale.base_token_offsets()[None, :]
@@ -3674,6 +3682,10 @@ def _score_multimodal_pfn_episode(
         arm_mean_ite = m1 - m0
         ridge_ite = _ridge_t_learner_cate(ctx_rows, q_rows, continuous_y=y_np)
         outcome_scale = evaluation_scale(otype, y_np)
+    elif otype == "rmst":
+        arm_mean_ite = float((scale.rate[1] - scale.rate[0]).item())
+        ridge_ite = None
+        outcome_scale = 1.0
     else:
         from oci.tabular_pfn.outcomes import cox_arm_log_hazard_centers
 
@@ -3928,8 +3940,9 @@ def evaluate_multimodal_pfn(
                     )
                     ep_t_ctx = torch.from_numpy(conv["t"][:context_size]).to(dev)
                     ep_y_ctx = torch.from_numpy(conv["y"][:context_size]).to(dev)
-                    if ep_otype == "survival":
+                    if ep_otype in ("survival", "rmst"):
                         ep_ev_ctx = torch.from_numpy(conv["event"][:context_size]).to(dev)
+                    if ep_otype == "survival":
                         eta_obs_ctx = np.where(
                             conv["t"][:context_size] > 0.5,
                             conv["true_y1"][:context_size],
@@ -4769,6 +4782,7 @@ def train_multimodal_pfn(
             rich_episode_kwargs["longitudinal_documented_prob"] = float(rich_longitudinal_documented_prob)
         if prior.continuous_outcome_prob > 0.0 or prior.survival_outcome_prob > 0.0:
             rich_episode_kwargs["continuous_outcome_prob"] = float(prior.continuous_outcome_prob)
+            rich_episode_kwargs["survival_estimand"] = prior.survival_estimand
             rich_episode_kwargs["survival_outcome_prob"] = float(prior.survival_outcome_prob)
         if model.tabular_head.cfg.enable_role_hints and prior.role_hint_prob > 0.0:
             rich_episode_kwargs["role_hint_prob"] = float(prior.role_hint_prob)
@@ -5408,7 +5422,7 @@ def train_multimodal_pfn(
                     oracle = torch.stack([ep["true_y0_q"], ep["true_y1_q"]], dim=1)
                     ep_meta = ep["meta"]
                     v23_otype = str(ep_meta.get("outcome_type", "binary"))
-                    v23_ev_ctx = ep.get("event_ctx") if v23_otype == "survival" else None
+                    v23_ev_ctx = ep.get("event_ctx") if v23_otype in ("survival", "rmst") else None
                     v23_rh = ep.get("role_hints") if model.tabular_head.cfg.enable_role_hints else None
                     v23_is_notes_only = bool(ep_meta.get("obs_mode") == "notes_only")
                     detach_head_now = bool(
@@ -5480,7 +5494,7 @@ def train_multimodal_pfn(
                     oracle = torch.stack([ep["true_y0_q"], ep["true_y1_q"]], dim=1)
                     ep_meta = ep["meta"]
                     rich_otype = str(ep_meta.get("outcome_type", "binary"))
-                    rich_ev_ctx = ep.get("event_ctx") if rich_otype == "survival" else None
+                    rich_ev_ctx = ep.get("event_ctx") if rich_otype in ("survival", "rmst") else None
                     rich_rh = ep.get("role_hints") if model.tabular_head.cfg.enable_role_hints else None
                     detach_head_now = not cur_head_frozen and _detach_rich_head(ep_meta, detach_head_on_notes_only)
                     aux_out = _SequentialAux() if cur_aux_z_weight > 0.0 else None
@@ -5616,8 +5630,9 @@ def train_multimodal_pfn(
                             )
                             mm_t_ctx = torch.from_numpy(conv["t"][:n_ctx_ep]).to(dev)
                             mm_y_ctx = torch.from_numpy(conv["y"][:n_ctx_ep]).to(dev)
-                            if mm_otype == "survival":
+                            if mm_otype in ("survival", "rmst"):
                                 mm_ev_ctx = torch.from_numpy(conv["event"][:n_ctx_ep]).to(dev)
+                            if mm_otype == "survival":
                                 eta_obs_ctx = np.where(
                                     conv["t"][:n_ctx_ep] > 0.5,
                                     conv["true_y1"][:n_ctx_ep],
@@ -5718,7 +5733,7 @@ def train_multimodal_pfn(
                     y_ctx_t = torch.from_numpy(y[:n_ctx_ep]).to(dev)
                     ev_ctx_t = (
                         torch.from_numpy(ep["event"][:n_ctx_ep]).to(dev)
-                        if tab_otype == "survival"
+                        if tab_otype in ("survival", "rmst")
                         else None
                     )
                     X_q_t = torch.from_numpy(X[n_ctx_ep:]).to(dev)
@@ -6198,10 +6213,11 @@ def _build_parser(train_defaults: dict | None = None) -> argparse.ArgumentParser
     pred.add_argument(
         "--outcome-type",
         default="binary",
-        help="Outcome type: binary, continuous, or survival (aliases: time_to_event, tte, cox).",
+        help="Outcome type: binary, continuous, rmst or survival (aliases: time_to_event, tte, cox).",
     )
     pred.add_argument("--treatment-col", default="treatment_indicator")
     pred.add_argument("--outcome-col", default="outcome_indicator")
+    pred.add_argument("--horizon-days", type=float, help="Pre-specified RMST horizon in days")
     pred.add_argument("--time-col", default=None, help="Follow-up time column for survival outcomes (default: event_time).")
     pred.add_argument("--event-col", default=None, help="Binary absorbing event status column for survival outcomes (default: event_indicator).")
     pred.add_argument("--tabular-cols", action="append", default=None, help="Pre-structured patient-level tabular column(s) in the Parquet files to fuse with multimodal streams.")
@@ -6423,6 +6439,7 @@ def _dispatch(args: argparse.Namespace, preset: str | None, group: TrainingGroup
             outcome_col=args.outcome_col,
             time_col=args.time_col,
             event_col=args.event_col,
+            horizon_days=args.horizon_days,
             tabular_cols=args.tabular_cols,
             confounder_cols=args.confounder_cols,
             modifier_cols=args.modifier_cols,

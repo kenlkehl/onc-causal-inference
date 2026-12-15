@@ -877,7 +877,7 @@ class Draw:
     targets: dict[str, float] = field(default_factory=dict)
     achieved: dict[str, float] = field(default_factory=dict)
     outcome_type: str = "binary"
-    outcome_params: dict[str, float] = field(default_factory=dict)
+    outcome_params: dict[str, Any] = field(default_factory=dict)
 
     @property
     def context_spec(self) -> ContextSpec:
@@ -913,6 +913,10 @@ class Draw:
     def risks(self, table: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
         eta = self.outcome_linear_predictor(table)
         tau = self.tau(table)
+        if self.outcome_type == "rmst":
+            from causal_programs.rmst import arm_mean
+
+            return arm_mean(eta, 0., self.outcome_params), arm_mean(eta, tau, self.outcome_params)
         return inverse_link(self.link, eta), inverse_link(self.link, eta + tau)
 
     def evaluate(self, table: pd.DataFrame) -> dict[str, np.ndarray]:
@@ -937,6 +941,12 @@ class Draw:
             noise_sd = float(self.outcome_params.get("noise_sd", 1.0))
             outcome = mu_obs + rng.normal(0.0, noise_sd, size=len(table))
             return pd.DataFrame({**out, "treatment": treatment, "outcome": outcome.astype(np.float64)})
+        if self.outcome_type == "rmst":
+            from causal_programs.rmst import sample_followup
+
+            y, event = sample_followup(self.outcome_linear_predictor(table), self.tau(table),
+                                       treatment, self.outcome_params, rng)
+            return pd.DataFrame({**out, "treatment": treatment, "outcome": y, "event": event})
         if self.outcome_type == "survival":
             eta_obs = np.where(treatment == 1, out["true_y1"], out["true_y0"])
             shape = float(self.outcome_params.get("weibull_shape", 1.2))
@@ -1157,6 +1167,7 @@ def build_draw(
     generator: str,
     rng: np.random.Generator,
     outcome_type: str = "binary",
+    rmst_design: dict | None = None,
 ) -> Draw:
     """Fit one draw to a corpus table (spec section 4, 2026-12-09).
 
@@ -1166,7 +1177,7 @@ def build_draw(
     outcome link and effect scale are calibrated on the corresponding target
     scale using a separate RNG step only when non-binary.
     """
-    if outcome_type not in ("binary", "continuous", "survival"):
+    if outcome_type not in ("binary", "continuous", "survival", "rmst"):
         raise ValueError(f"unsupported outcome_type {outcome_type!r}")
 
     cls = resolve_class(mechanism, cell, rng)
@@ -1176,6 +1187,8 @@ def build_draw(
         regime = "crossover" if regime == "benefit" else "reverse_crossover"
     if outcome_type == "continuous":
         link = "identity"
+    elif outcome_type == "rmst":
+        link = "rmst"
     elif outcome_type == "survival":
         link = "cox"
     else:
@@ -1307,8 +1320,8 @@ def build_draw(
         }
         return draw
 
-    if outcome_type == "survival":
-        # Calibrate single-absorbing-event Cox PH log-hazards with Weibull baseline & right censoring.
+    if outcome_type in ("survival", "rmst"):
+        # Shared prognostic scores and log-hazard modifiers.
         raw_eta0 = draw.outcome_linear_predictor(table)
         eta_sd = float(np.std(raw_eta0))
         target_prog_sd = float(rng.uniform(0.45, 0.90))
@@ -1335,6 +1348,20 @@ def build_draw(
                 achieved_sd = float(np.std(draw.tau(table)))
             else:
                 achieved_sd = 0.0
+        if outcome_type == "rmst":
+            from causal_programs.rmst import draw_parameters
+
+            params = draw_parameters(rng, held_out=True, **(rmst_design or {}))
+            draw.outcome_params = {**params, "outcome_scale": params["horizon_days"]}
+            out = draw.evaluate(table)
+            draw.achieved = {
+                "treat_rate": float(np.mean(out["true_prop"])),
+                "ite_sd": float(np.std(out["true_ite"])),
+                "ate": float(np.mean(out["true_ite"])),
+                "naive_bias": naive_bias(draw, table),
+                "outcome_scale": params["horizon_days"],
+            }
+            return draw
         out = draw.evaluate(table)
         shape = float(rng.uniform(0.85, 1.75))
         target_event_rate = float(rng.uniform(0.40, 0.80))

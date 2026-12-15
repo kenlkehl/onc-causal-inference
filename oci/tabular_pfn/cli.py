@@ -103,6 +103,7 @@ def predict_tabular(
     outcome_col: str = "outcome_indicator",
     outcome_type: str = "binary",
     time_col: str | None = None,
+    horizon_days: float | None = None,
     event_col: str | None = None,
     feature_cols: list[str] | None = None,
     confounder_cols: Sequence[str] | None = None,
@@ -119,7 +120,7 @@ def predict_tabular(
 ):
     """Estimate counterfactual arm outcomes, uncertainty SDs, propensities, CATEs, and roles.
 
-    Supports ``outcome_type`` in ``{"binary", "continuous", "survival"}`` (aliases
+    Supports ``outcome_type`` in ``{"binary", "continuous", "survival", "rmst"}`` (aliases
     ``"time_to_event"``, ``"tte"``, ``"cox"``; for survival, ``time_col`` defaults to
     ``"event_time"`` and ``event_col`` to ``"event_indicator"``) and user-designated
     ``confounder_cols`` / ``modifier_cols`` / ``features_json`` candidate hints.
@@ -137,9 +138,11 @@ def predict_tabular(
     device = model.centers.device
     otype = normalize_outcome_type(outcome_type)
     ctx_tbl = read_tabular_file(context_file)
-    if otype == "survival":
+    if otype in ("survival", "rmst"):
         y_col = time_col or (outcome_col if outcome_col != "outcome_indicator" else "event_time")
         ev_col = event_col or "event_indicator"
+        if len({treatment_col, y_col, ev_col}) != 3:
+            raise ValueError("Treatment, follow-up time and event columns must be distinct")
         if y_col not in ctx_tbl.column_names or ev_col not in ctx_tbl.column_names:
             raise ValueError(
                 f"Survival prediction requires time column {y_col!r} and event column {ev_col!r} in context"
@@ -180,6 +183,14 @@ def predict_tabular(
             if c not in feature_cols and c not in exclude:
                 feature_cols.append(c)
 
+    if otype == "rmst":
+        from .outcomes import normalize_rmst_followup
+
+        u, d = normalize_rmst_followup(ctx_tbl[y_col], ctx_tbl[ev_col], horizon_days)
+        for col, values in ((y_col, u), (ev_col, d)):
+            ctx_tbl = ctx_tbl.set_column(ctx_tbl.column_names.index(col), col, pa.array(values))
+    elif horizon_days is not None:
+        raise ValueError("--horizon-days requires --outcome-type rmst")
     need_roles = role_report_path is not None or print_roles
     report = None
     if cv_folds is not None:
@@ -198,7 +209,7 @@ def predict_tabular(
         rng = np.random.default_rng(seed)
         # Stratified fold assignment by treatment arm (and outcome / event status)
         fold_id = np.empty(n_total, dtype=np.int64)
-        if otype == "survival" and ev_all is not None:
+        if otype in ("survival", "rmst") and ev_all is not None:
             strata = 2 * (t_all > 0.5).astype(int) + (ev_all > 0.5).astype(int)
         elif otype == "continuous":
             med = float(np.median(y_all))
@@ -353,7 +364,11 @@ def predict_tabular(
     output.parent.mkdir(parents=True, exist_ok=True)
     id_field = q_tbl.schema.field(id_col) if id_col in q_tbl.column_names else pa.field("patient_id", pa.int64())
     q_ids = q_tbl[id_col].to_pylist() if id_col in q_tbl.column_names else list(range(q_tbl.num_rows))
+    if otype == "rmst":
+        p0_arr, p1_arr = p0_arr * horizon_days, p1_arr * horizon_days
     pred_cols = format_prediction_columns(otype, p0_arr, p1_arr, s0_arr, s1_arr, prop_arr)
+    if otype == "rmst":
+        pred_cols["horizon_days"] = np.full_like(p0_arr, horizon_days)
     schema = pa.schema(
         [
             id_field,
@@ -621,6 +636,7 @@ def main(argv=None):
         "the architecture must be shape-compatible.",
     )
     p_train.add_argument("--continuous-outcome-prob", type=float, default=0.0)
+    p_train.add_argument("--survival-estimand", choices=("log_hr", "rmst"), default="log_hr")
     p_train.add_argument("--survival-outcome-prob", type=float, default=0.0)
     p_train.add_argument("--role-hint-prob", type=float, default=0.0)
     defaults = TabularModelConfig()
@@ -673,8 +689,9 @@ def main(argv=None):
     p_pred.add_argument(
         "--outcome-type",
         default="binary",
-        help="Outcome type: binary, continuous, or survival (aliases: time_to_event, tte, cox).",
+        help="Outcome type: binary, continuous, rmst or survival (aliases: time_to_event, tte, cox).",
     )
+    p_pred.add_argument("--horizon-days", type=float, help="Pre-specified RMST horizon in days")
     p_pred.add_argument("--time-col", default=None, help="Follow-up time column for survival outcomes (default: event_time).")
     p_pred.add_argument("--event-col", default=None, help="Binary absorbing event status column for survival outcomes (default: event_indicator).")
     p_pred.add_argument("--confounder-cols", action="append", default=None, help="Designated candidate confounder column(s) (comma-separated or repeatable).")
@@ -731,6 +748,7 @@ def _dispatch(args, preset, group: TrainingGroup):
                 library_path=args.library_path,
                 continuous_outcome_prob=args.continuous_outcome_prob,
                 survival_outcome_prob=args.survival_outcome_prob,
+                survival_estimand=args.survival_estimand,
                 role_hint_prob=args.role_hint_prob,
             )
             if group.primary:
@@ -816,6 +834,7 @@ def _dispatch(args, preset, group: TrainingGroup):
             outcome_type=args.outcome_type,
             time_col=args.time_col,
             event_col=args.event_col,
+            horizon_days=args.horizon_days,
             confounder_cols=args.confounder_cols,
             modifier_cols=args.modifier_cols,
             features_json=args.features_json,

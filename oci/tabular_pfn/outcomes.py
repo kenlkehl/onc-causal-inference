@@ -22,8 +22,8 @@ from typing import Any
 import numpy as np
 import torch
 
-OUTCOME_TYPES: tuple[str, ...] = ("binary", "continuous", "survival")
-OUTCOME_TYPE_TO_ID: dict[str, int] = {"binary": 0, "continuous": 1, "survival": 2}
+OUTCOME_TYPES: tuple[str, ...] = ("binary", "continuous", "survival", "rmst")
+OUTCOME_TYPE_TO_ID: dict[str, int] = {"binary": 0, "continuous": 1, "survival": 2, "rmst": 3}
 _OUTCOME_ALIASES: dict[str, str] = {
     "binary": "binary",
     "continuous": "continuous",
@@ -32,6 +32,7 @@ _OUTCOME_ALIASES: dict[str, str] = {
     "time-to-event": "survival",
     "tte": "survival",
     "cox": "survival",
+    "rmst": "rmst",
 }
 ORACLE_COLUMN_PREFIXES: tuple[str, ...] = ("true_", "oracle_", "ground_truth")
 
@@ -95,10 +96,10 @@ def validate_context_outcome(
                 "Binary outcome_type requires context y in {0, 1}; "
                 "pass outcome_type='continuous' or outcome_type='survival' for non-binary outcomes"
             )
-    elif otype == "survival":
+    elif otype in ("survival", "rmst"):
         if event is None:
             raise ValueError(
-                "outcome_type='survival' requires event_ctx (1 = absorbing event, 0 = right-censored)"
+                f"outcome_type={otype!r} requires event_ctx (1 = absorbing event, 0 = right-censored)"
             )
         ev_f = (
             event.to(device=y_f.device, dtype=torch.float32)
@@ -111,7 +112,9 @@ def validate_context_outcome(
             raise ValueError("event_ctx must be binary in {0, 1} for a single absorbing event")
         if not (y_f > 0.0).all():
             raise ValueError("Survival follow-up times (y_ctx) must be strictly positive")
-        if float(ev_f.sum().item()) < 1.0:
+        if otype == "rmst" and (y_f > 1).any():
+            raise ValueError("Internal RMST follow-up must be normalized to the horizon")
+        if otype == "survival" and float(ev_f.sum().item()) < 1.0:
             raise ValueError("Survival context must contain at least one observed event (event == 1)")
     return otype, t_f, y_f, ev_f
 
@@ -564,6 +567,13 @@ def format_prediction_columns(
             "risk_treated_sd": s1,
             "propensity_score": pr,
         }
+    if otype == "rmst":
+        return {
+            "rmst_control_days": m0,
+            "rmst_treated_days": m1,
+            "rmst_difference_days": diff,
+            "propensity_score": pr,
+        }
     if otype == "continuous":
         return {
             "outcome_control": m0,
@@ -582,3 +592,42 @@ def format_prediction_columns(
         "log_hazard_treated_sd": s1,
         "propensity_score": pr,
     }
+
+
+def rmst_working_time(treatment, time, event):
+    """Context feature on [0,1] for screening and ridge initialization.
+
+    Use the arm Kaplan–Meier conditional remaining area for an early censor.
+    This is a working feature only. Direct targets come from the simulator.
+    Tied failures precede censoring. Carry the last survival step through 1.
+    """
+    if event is None:
+        raise ValueError("RMST requires event indicators")
+    work = time.clone()
+    for arm in (0, 1):
+        mask = treatment == arm
+        u = time[mask].double()
+        if not len(u):
+            continue
+        d = event[mask].double()
+        times, inv, count = torch.unique(u, sorted=True, return_inverse=True, return_counts=True)
+        deaths = torch.zeros_like(times).scatter_add_(0, inv, d)
+        risk = len(u) - count.cumsum(0) + count
+        s = (1. - deaths / risk).cumprod(0)
+        area = s * torch.diff(times, append=times.new_ones(1))
+        tail = area.flip(0).cumsum(0).flip(0)
+        imputed = u + (tail / s.clamp_min(1e-15))[inv]
+        work[mask] = torch.where(d.bool(), u, imputed.clamp(max=1.)).to(work.dtype)
+    return work
+
+
+def normalize_rmst_followup(time, event, horizon):
+    """Convert days to model fractions, administratively censoring at the specified horizon."""
+    from causal_programs.rmst import horizon_days
+
+    h = horizon_days(horizon)
+    u = np.asarray(time, dtype=np.float64)
+    d = np.asarray(event, dtype=np.float64)
+    if u.shape != d.shape or not np.isfinite(u).all() or not (u > 0).all() or not np.isin(d, [0, 1]).all():
+        raise ValueError("RMST requires aligned positive follow-up days and binary event indicators")
+    return np.minimum(u / h, 1.).astype(np.float32), (d * (u <= h)).astype(np.float32)

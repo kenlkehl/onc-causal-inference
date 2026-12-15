@@ -3351,6 +3351,7 @@ class MMAIv23EpisodeStore:
                     shift = float(eta_obs_ctx.mean())
                     t0_q_np = t0_q_np - shift
                     t1_q_np = t1_q_np - shift
+                if otype in ("survival", "rmst"):
                     event_ctx_t = torch.from_numpy(conv["event"][:eff_ctx]).to(dev)
         out = {
             "X_ctx": X_ctx,
@@ -3371,6 +3372,7 @@ class MMAIv23EpisodeStore:
                 "thin_mode": thin_mode,
                 "thin_omitted": thin_omitted,
                 "scale": scale_mode,
+                **({"horizon_days": conv["meta"]["horizon_days"]} if otype == "rmst" else {}),
                 "outcome_type": otype,
                 "n_ctx": eff_ctx,
                 "n_q": eff_q,
@@ -3481,7 +3483,7 @@ def evaluate_on_v23(
             **({"host_note_stream": True} if host_note_stream else {}),
         )
         ep_otype = str(ep["meta"].get("outcome_type", "binary"))
-        ep_ev = ep.get("event_ctx") if ep_otype == "survival" else None
+        ep_ev = ep.get("event_ctx") if ep_otype in ("survival", "rmst") else None
         ep_rh = ep.get("role_hints")
         ep_mc = ep.get("M_ctx")
         ep_mq = ep.get("M_q")
@@ -3535,7 +3537,9 @@ def evaluate_on_v23(
         context_sizes.append(len(ep["t_ctx"]))
         t_np = ep["t_ctx"].float().cpu().numpy()
         y_np = ep["y_ctx"].float().cpu().numpy()
-        if ep_otype == "survival" and ep_ev is not None:
+        if ep_otype == "rmst":
+            arm_ite = float((sc.rate[1] - sc.rate[0]).item())
+        elif ep_otype == "survival" and ep_ev is not None:
             arm_c, _, _ = cox_arm_log_hazard_centers(ep["y_ctx"], ep_ev, ep["t_ctx"])
             arm_ite = float((arm_c[1] - arm_c[0]).item())
         else:

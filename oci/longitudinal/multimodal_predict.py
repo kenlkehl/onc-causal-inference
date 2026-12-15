@@ -52,6 +52,7 @@ def _read_inputs(
     treatment_col: str = "treatment_indicator",
     outcome_col: str = "outcome_indicator",
     time_col: str | None = None,
+    horizon_days: float | None = None,
     event_col: str | None = None,
     tabular_cols: Sequence[str] | None = None,
     confounder_cols: Sequence[str] | None = None,
@@ -63,9 +64,11 @@ def _read_inputs(
     Labels (treatment, outcome, and survival event indicator) are read only from context.
     """
     otype = normalize_outcome_type(outcome_type)
-    if otype == "survival":
+    if otype in ("survival", "rmst"):
         y_col = time_col or (outcome_col if outcome_col != "outcome_indicator" else "event_time")
         ev_col: str | None = event_col or "event_indicator"
+        if len({treatment_col, y_col, ev_col}) != 3:
+            raise ValueError("Treatment, follow-up time and event columns must be distinct")
         ctx_labels = (treatment_col, y_col, ev_col)
     else:
         y_col = outcome_col
@@ -156,7 +159,13 @@ def _read_inputs(
     else:
         if not np.isin(t, [0, 1]).all():
             raise ValueError(f"Context {treatment_col} must be binary")
-        validate_context_outcome(t, y, outcome_type=otype, event=ev)
+        if otype == "rmst":
+            from oci.tabular_pfn.outcomes import normalize_rmst_followup
+
+            u, d = normalize_rmst_followup(y, ev, horizon_days)
+            validate_context_outcome(t, u, outcome_type=otype, event=d)
+        else:
+            validate_context_outcome(t, y, outcome_type=otype, event=ev)
     if len(np.unique(t)) != 2:
         raise ValueError("The context must include both treatment groups")
     spec = CohortSpec(
@@ -167,7 +176,7 @@ def _read_inputs(
         n_ctx=len(t),
         context_ids=ids[0],
         query_ids=ids[1],
-        outcome_type=otype,
+        outcome_type=otype, horizon_days=horizon_days,
     )
     inputs = CohortInputs(
         spec,
@@ -198,6 +207,7 @@ def predict_multimodal(
     treatment_col: str = "treatment_indicator",
     outcome_col: str = "outcome_indicator",
     time_col: str | None = None,
+    horizon_days: float | None = None,
     event_col: str | None = None,
     tabular_cols: Sequence[str] | None = None,
     confounder_cols: Sequence[str] | None = None,
@@ -214,6 +224,8 @@ def predict_multimodal(
     if output.exists():
         raise FileExistsError(output)
     otype = normalize_outcome_type(outcome_type)
+    if otype != "rmst" and horizon_days is not None:
+        raise ValueError("--horizon-days requires --outcome-type rmst")
     has_extra_opts = (
         otype != "binary"
         or treatment_col != "treatment_indicator"
@@ -234,6 +246,7 @@ def predict_multimodal(
             treatment_col=treatment_col,
             outcome_col=outcome_col,
             time_col=time_col,
+            horizon_days=horizon_days,
             event_col=event_col,
             tabular_cols=tabular_cols,
             confounder_cols=confounder_cols,
@@ -283,6 +296,8 @@ def predict_multimodal(
             np.asarray(pred.mu1_sd, dtype=np.float32),
             prop,
         )
+    if otype == "rmst":
+        columns["horizon_days"] = np.full_like(prop, horizon_days)
     if not all(np.isfinite(x).all() for x in columns.values()):
         raise ValueError("Model returned nonfinite predictions")
     table = pa.table({

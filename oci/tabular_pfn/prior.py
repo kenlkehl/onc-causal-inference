@@ -187,6 +187,7 @@ class PriorConfig:
     # Multi-outcome & user role-hint training probabilities (default 0.0 preserves legacy binary prior).
     continuous_outcome_prob: float = 0.0
     survival_outcome_prob: float = 0.0
+    survival_estimand: str = "log_hr"
     role_hint_prob: float = 0.0
 
     def __post_init__(self):
@@ -201,6 +202,8 @@ class PriorConfig:
             raise ValueError("At least one family weight must be positive")
         if self.design_split not in ("train", "held_out"):
             raise ValueError("design_split must be 'train' or 'held_out'")
+        if self.survival_estimand not in {"log_hr", "rmst"}:
+            raise ValueError("survival_estimand must be log_hr or rmst")
         if (
             self.continuous_outcome_prob < 0.0
             or self.survival_outcome_prob < 0.0
@@ -3268,7 +3271,7 @@ def _solve_censor_intercept(
 
 
 def sample_outcome_type(prior: PriorConfig, rng: np.random.Generator) -> str:
-    """Draw ``'binary'``, ``'continuous'``, or ``'survival'`` without consuming RNG when binary-only."""
+    """Draw the configured endpoint without consuming RNG when binary-only."""
     p_cont = float(prior.continuous_outcome_prob)
     p_surv = float(prior.survival_outcome_prob)
     if p_cont <= 0.0 and p_surv <= 0.0:
@@ -3277,7 +3280,7 @@ def sample_outcome_type(prior: PriorConfig, rng: np.random.Generator) -> str:
     if u < p_cont:
         return "continuous"
     if u < p_cont + p_surv:
-        return "survival"
+        return "rmst" if prior.survival_estimand == "rmst" else "survival"
     return "binary"
 
 
@@ -3286,9 +3289,14 @@ def convert_study_outcome(
     outcome_type: str,
     rng: np.random.Generator,
 ) -> dict[str, Any]:
-    """Convert a binary causal study into a continuous or Cox survival study preserving all X/T/HTE geometry."""
+    """Reuse baseline covariates and assignment for a continuous, Cox or RMST study."""
     if outcome_type == "binary" or study.get("meta", {}).get("outcome_type") == outcome_type:
         return study
+
+    if outcome_type == "rmst":
+        from causal_programs.rmst import simulate_study
+
+        return simulate_study(study, rng, normalized=True)
 
     t = np.asarray(study["t"], dtype=np.float64)
     p0 = np.clip(np.asarray(study["true_y0"], dtype=np.float64), 1e-4, 1.0 - 1e-4)

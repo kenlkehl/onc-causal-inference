@@ -98,7 +98,7 @@ MULTI_GRAMMAR_PATH = REPO / "causal_programs" / "examples" / "multi_outcome_gram
 ROUND01_LIB_PATH = REPO / "benchmarks" / "prior_rounds" / "library" / "round_01.json"
 
 
-def _tiny_tabular_model(*, multi_outcome: bool = True, role_hints: bool = True) -> SparseTabularCausalPFN:
+def _tiny_tabular_model(*, multi_outcome: bool = True, role_hints: bool = True, rmst: bool = False) -> SparseTabularCausalPFN:
     cfg = TabularModelConfig(
         col_dim=32,
         study_width=32,
@@ -114,6 +114,7 @@ def _tiny_tabular_model(*, multi_outcome: bool = True, role_hints: bool = True) 
         use_v5_epistasis=False,
         small_p_fixes=True,
         enable_multi_outcome=multi_outcome,
+        enable_rmst=rmst,
         enable_role_hints=role_hints,
         cate_loss_weight=0.85,
         ard_cate_loss_weight=0.35,
@@ -348,11 +349,13 @@ def _make_tiny_v23_store(root: Path, n: int = 80, hidden: int = 16) -> MMAIv23Ep
     return MMAIv23EpisodeStore(root, split="validation")
 
 
-def test_stream_a_v23_multi_outcome_hints_and_evaluator(tmp_path):
+@pytest.mark.parametrize("rmst", [False, True])
+def test_stream_a_v23_multi_outcome_hints_and_evaluator(tmp_path, rmst):
     store = _make_tiny_v23_store(tmp_path / "v23")
     prior = PriorConfig(
         continuous_outcome_prob=0.35,
         survival_outcome_prob=0.35,
+        survival_estimand="rmst" if rmst else "log_hr",
         role_hint_prob=1.0,
     )
     seen = set()
@@ -370,10 +373,10 @@ def test_stream_a_v23_multi_outcome_hints_and_evaluator(tmp_path):
         if ep["role_hints"] is not None:
             saw_hints = True
             assert ep["role_hints"].shape == (ep["X_ctx"].shape[1], 2)
-    assert seen == {"binary", "continuous", "survival"}
+    assert seen == {"binary", "continuous", "rmst" if rmst else "survival"}
     assert saw_hints
 
-    model = _tiny_tabular_model()
+    model = _tiny_tabular_model(rmst=rmst)
     ev = evaluate_on_v23(
         model,
         store,
@@ -523,7 +526,8 @@ def test_stream_b_extra_tabular_hints_native_library_and_multimodal_forward(tmp_
 # ---------------------------------------------------------------------------
 
 
-def test_stream_c_longitudinal_documented_role_hints_and_multi_outcome_eval(tmp_path):
+@pytest.mark.parametrize("rmst", [False, True])
+def test_stream_c_longitudinal_documented_role_hints_and_multi_outcome_eval(tmp_path, rmst):
     from synthetic_data.rich_records.corpus import GenerateConfig, generate
     from synthetic_data.rich_records.writer import FakeWriter
 
@@ -573,6 +577,7 @@ def test_stream_c_longitudinal_documented_role_hints_and_multi_outcome_eval(tmp_
             include_structured_rows=True,
             continuous_outcome_prob=0.4,
             survival_outcome_prob=0.4,
+            survival_estimand="rmst" if rmst else "log_hr",
             role_hint_prob=1.0,
         )
         if ep is None:
@@ -594,7 +599,7 @@ def test_stream_c_longitudinal_documented_role_hints_and_multi_outcome_eval(tmp_
 
     # evaluate_on_rich across binary, continuous, and survival without crashing
     backbone, tok = mm._load_frozen_backbone(bert_dir, torch.device("cpu"))
-    tab_head = _tiny_tabular_model()
+    tab_head = _tiny_tabular_model(rmst=rmst)
     mcfg = mm.MultimodalPFNConfig(
         learned_temporal_dim=8,
         event_width=32,
@@ -626,6 +631,7 @@ def test_stream_c_longitudinal_documented_role_hints_and_multi_outcome_eval(tmp_
             "include_structured_rows": True,
             "continuous_outcome_prob": 0.35,
             "survival_outcome_prob": 0.35,
+            "survival_estimand": "rmst" if rmst else "log_hr",
             "role_hint_prob": 1.0,
         },
     )

@@ -108,7 +108,7 @@ def usable_context(
     event: np.ndarray | None = None,
 ) -> bool:
     """At least ``min_arm`` rows in each arm, with usable outcome variation / events per arm."""
-    if outcome_type == "survival":
+    if outcome_type in ("survival", "rmst"):
         if event is None:
             return False
         ev = np.asarray(event, dtype=np.float64)
@@ -119,7 +119,9 @@ def usable_context(
             ya = y[m]
             if not np.all(np.isfinite(ya)) or not np.all(ya > 0.0):
                 return False
-            if int((ev[m] > 0.5).sum()) < 2:
+            if not np.isin(ev[m], [0, 1]).all():
+                return False
+            if outcome_type == "survival" and int((ev[m] > 0.5).sum()) < 2:
                 return False
         return True
     if outcome_type == "continuous":
@@ -148,6 +150,7 @@ def generate_tabular(
     sealed: bool,
     load_plugins=None,
     include_role_hints: bool = False,
+    rmst_designs: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Write the cohorts of accepted tabular specs; returns counts and the manifest hash.
 
@@ -174,7 +177,7 @@ def generate_tabular(
     files: dict[str, dict[str, Any]] = {}
     listing: list[dict[str, Any]] = []
     skipped = 0
-    for record in sorted(specs, key=lambda r: r["spec_sha256"]):
+    for spec_index, record in enumerate(sorted(specs, key=lambda r: r["spec_sha256"])):
         sha = record["spec_sha256"]
         short = sha[:16]
         cell = record["spec"].get("cell")
@@ -187,13 +190,20 @@ def generate_tabular(
                 draw = f"d{k:02d}"
                 seed = prior_round_seed(entropy, round_number, split, sha, k)
                 study = cp.simulate(record["spec"], pool + n_query, np.random.default_rng(seed))
+                if rmst_designs:
+                    from causal_programs.rmst import draw_parameters, simulate_study
+
+                    outcome_rng = np.random.default_rng([seed, 0x524D5354])
+                    design = rmst_designs[(spec_index * int(draws) + k) % len(rmst_designs)]
+                    params = draw_parameters(outcome_rng, held_out=True, **design)
+                    study = simulate_study(study, outcome_rng, params=params)
                 X = np.asarray(study["X"], dtype=np.float32)
                 M = np.asarray(study["M"], dtype=np.float32)
                 X = np.where(M > 0, np.nan, X).astype(np.float32)
                 t = np.asarray(study["t"], dtype=np.float32)
                 y = np.asarray(study["y"], dtype=np.float32)
                 otype = str(study.get("meta", {}).get("outcome_type", "binary"))
-                ev = np.asarray(study["event"], dtype=np.float32) if otype == "survival" else None
+                ev = np.asarray(study["event"], dtype=np.float32) if otype in ("survival", "rmst") else None
                 rel = f"{short}/{draw}.npz"
                 npz_payload: dict[str, np.ndarray] = {
                     "X_pool": X[:pool],
@@ -237,6 +247,8 @@ def generate_tabular(
                 }
                 if otype != "binary":
                     draw_entry["outcome_type"] = otype
+                if otype == "rmst":
+                    draw_entry["horizon_days"] = study["meta"]["horizon_days"]
                 if "role_hints" in npz_payload:
                     draw_entry["has_role_hints"] = True
                 listing.append(draw_entry)
@@ -248,6 +260,10 @@ def generate_tabular(
                     meta["outcome_type"] = otype
                     if otype == "continuous":
                         meta["outcome_scale"] = float(max(np.std(y[:pool]), 1e-4))
+                    elif otype == "rmst":
+                        meta["outcome_scale"] = study["meta"]["horizon_days"]
+                        meta["rmst"] = study["meta"]["rmst"]
+                        meta["is_null_hte"] = study["meta"]["is_null_hte"]
                     elif otype == "survival":
                         meta["outcome_scale"] = 1.0
                 _atomic_write(oracle_dir / short / f"{draw}.npz", oracle)
@@ -293,6 +309,7 @@ class TabularCohortSpec:
     query_ids: tuple[str, ...]
     round_number: int = 0
     outcome_type: str = "binary"
+    horizon_days: float | None = None
 
     @property
     def arm(self) -> str:
@@ -325,7 +342,10 @@ class TabularCohortSpec:
         return tuple(f"c{i:05d}" for i in range(self.start, self.stop))
 
     def labels(self) -> dict[str, Any]:
-        return {"arm": self.arm, "generator": "tabular", "n_ctx": self.n_ctx, "p": self.p}
+        out = {"arm": self.arm, "generator": "tabular", "n_ctx": self.n_ctx, "p": self.p}
+        if self.horizon_days is not None:
+            out["horizon_days"] = self.horizon_days
+        return out
 
     def seed(self) -> int:
         return int.from_bytes(hashlib.sha256(self.cohort_id.encode()).digest()[:4], "big")
@@ -418,6 +438,7 @@ class TabularCohortReader:
                     p=int(entry["p"]), file=str(entry["file"]), query_ids=query,
                     round_number=self.round_number,
                     outcome_type=str(entry.get("outcome_type", "binary")),
+                    horizon_days=entry.get("horizon_days"),
                 ))
         ids = [s.cohort_id for s in specs]
         if len(set(ids)) != len(ids):
@@ -447,8 +468,15 @@ class TabularCohortReader:
             raise TabularDataError(f"{spec.cohort_id}: the context has a single treatment arm")
         otype = spec.outcome_type
         ev = arrays["event_pool"][rows].astype(np.float64) if "event_pool" in arrays else None
-        if otype == "survival" and ev is None:
+        if otype in ("survival", "rmst") and ev is None:
             raise TabularDataError(f"{spec.cohort_id}: survival cohort missing event_pool")
+        if otype == "rmst":
+            from causal_programs.rmst import horizon_days
+
+            u = arrays["y_pool"][rows]
+            if not (np.isin(ev, [0, 1]).all() and np.isin(t, [0, 1]).all()
+                    and ((u > 0) & (u <= horizon_days(spec.horizon_days))).all()):
+                raise TabularDataError(f"{spec.cohort_id}: invalid RMST labels")
         rh = arrays["role_hints"].astype(np.float32) if "role_hints" in arrays else None
         return TabularInputs(
             spec=spec,
@@ -522,6 +550,9 @@ def load_tabular_truths(
             metadata[spec.dgp_key] = {k: meta.get(k) for k in ORACLE_META_KEYS}
             if meta.get("outcome_type") and meta.get("outcome_type") != "binary":
                 metadata[spec.dgp_key]["outcome_type"] = str(meta["outcome_type"])
+            if meta.get("outcome_type") == "rmst":
+                metadata[spec.dgp_key]["rmst"] = meta["rmst"]
+                metadata[spec.dgp_key]["is_null_hte"] = meta["is_null_hte"]
             if meta.get("outcome_scale") is not None:
                 metadata[spec.dgp_key]["outcome_scale"] = float(meta["outcome_scale"])
         arrays = cache[spec.dgp_key]
@@ -533,6 +564,10 @@ def load_tabular_truths(
         ctx = slice(spec.start, spec.stop)
         otype = str(metadata[spec.dgp_key].get("outcome_type", spec.outcome_type))
         oscale = metadata[spec.dgp_key].get("outcome_scale")
+        if "rmst" in (otype, spec.outcome_type) and (
+            otype != spec.outcome_type or spec.horizon_days is None or spec.horizon_days != oscale
+        ):
+            raise TabularDataError("RMST horizon mismatch between inputs and oracle")
         truths[spec.cohort_id] = CohortTruth(
             cohort_id=spec.cohort_id,
             true_ite=arrays["true_ite"][q],

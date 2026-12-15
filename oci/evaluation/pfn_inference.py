@@ -117,6 +117,8 @@ def crossfit_pfn_nuisances(
     """
 
     otype = normalize_outcome_type(outcome_type)
+    if otype == "rmst":
+        raise ValueError("RMST is prediction-only. Cross-fitted censoring adjustment is unavailable.")
     t = np.asarray(t, dtype=np.float64).reshape(-1)
     y = np.asarray(y, dtype=np.float64).reshape(-1)
     n = t.shape[0]
@@ -219,6 +221,7 @@ def pfn_cohort_prediction(
     M_q: np.ndarray | None = None,
     outcome_type: str = "binary",
     event_ctx: np.ndarray | None = None,
+    horizon_days: float | None = None,
     corpus_id: str | None = None,
     dgp_id: str | None = None,
     crossfit_folds: int = 5,
@@ -236,7 +239,15 @@ def pfn_cohort_prediction(
     """
 
     otype = normalize_outcome_type(outcome_type)
-    if otype == "survival":
+    if otype == "rmst":
+        from oci.tabular_pfn.outcomes import normalize_rmst_followup
+
+        time, event = normalize_rmst_followup(y_ctx, event_ctx, horizon_days)
+        pred = dict(predict(X_ctx, t_ctx, time, X_q, M_ctx, M_q, event_ctx=event, outcome_type="rmst"))
+        for name in ("mu0", "mu1", "mu0_sd", "mu1_sd"):
+            if pred.get(name) is not None:
+                pred[name] = np.asarray(pred[name]) * horizon_days
+    elif otype == "survival":
         pred = predict(X_ctx, t_ctx, y_ctx, X_q, M_ctx, M_q, event_ctx=event_ctx, outcome_type="survival")
     elif otype == "continuous":
         pred = predict(X_ctx, t_ctx, y_ctx, X_q, M_ctx, M_q, outcome_type="continuous")
@@ -244,7 +255,10 @@ def pfn_cohort_prediction(
         pred = predict(X_ctx, t_ctx, y_ctx, X_q, M_ctx, M_q)
     ate = ate_lo = ate_hi = None
     details: dict[str, Any] = {}
-    if otype == "survival":
+    if otype == "rmst":
+        details = {"estimand": "rmst_difference_days", "horizon_days": horizon_days,
+                   "inference": "prediction_only"}
+    elif otype == "survival":
         details = {"estimand": "conditional_log_hazard_ratio", "inference": "prediction_only"}
     elif crossfit_folds:
         nuisances = crossfit_pfn_nuisances(

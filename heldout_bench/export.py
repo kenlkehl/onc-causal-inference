@@ -621,7 +621,7 @@ def context_cohorts(pool: list[str], sizes: tuple[int, ...], treatment: dict[str
 def _draw_options(outcome_types, include_prestructured_tabular, include_role_hints):
     """Persist nondefault generation options so a resume cannot silently reuse different labels."""
     cycle = list(outcome_types or ("binary",))
-    if any(ot not in ("binary", "continuous", "survival") for ot in cycle):
+    if any(ot not in ("binary", "continuous", "survival", "rmst") for ot in cycle):
         raise ExportError(f"Unsupported outcome cycle {cycle}")
     if include_role_hints and not include_prestructured_tabular:
         raise ExportError("Role hints require prestructured tabular columns")
@@ -750,7 +750,7 @@ def _write_draw(arm: str, generator: str, corpus_index: int, corpus: str, k: int
                 cell: str, regime: str, *, table: pd.DataFrame, context: Any, ids: list[str],
                 pool_ids: list[str], entropy: int, paths: ArmPaths, n_simulated: int,
                 outcome_type: str = "binary", tabular_columns: list[str] | None = None,
-                include_role_hints: bool = False) -> dict[str, Any]:
+                include_role_hints: bool = False, rmst_design: dict | None = None) -> dict[str, Any]:
     """Fit, sample, and write draw ``d{k:02d}`` of a corpus; returns its ``episodes.json`` entry."""
 
     cfg = registry.ARMS[arm]
@@ -758,7 +758,7 @@ def _write_draw(arm: str, generator: str, corpus_index: int, corpus: str, k: int
     dgp = f"d{k:02d}"
     draw = build_draw(table, context, dgp=dgp, mechanism=mechanism, cell=cell, regime=regime,
                       generator=generator, rng=registry.rng(entropy, arm, generator, corpus_index, "mechanism", k),
-                      outcome_type=outcome_type)
+                      outcome_type=outcome_type, rmst_design=rmst_design)
     oracle = draw.sample(table, registry.rng(entropy, arm, generator, corpus_index, "labels", k))
     oracle.insert(0, "patient_id", ids)
     oracle["true_ite_identified"] = identified_ite(
@@ -767,7 +767,7 @@ def _write_draw(arm: str, generator: str, corpus_index: int, corpus: str, k: int
     treatment = dict(zip(ids, oracle["treatment"].astype(int)))
     cohorts = context_cohorts(pool_ids, cfg.cohort_sizes(corpus), treatment,
                               registry.rng(entropy, arm, generator, corpus_index, "context_draw", k))
-    if outcome_type == "survival":
+    if outcome_type in ("survival", "rmst"):
         labels = oracle.set_index("patient_id").loc[pool_ids, ["treatment", "outcome", "event"]].reset_index()
         labels = labels.astype({"treatment": np.int8, "outcome": np.float64, "event": np.int8})
         assert tuple(labels.columns) == SURVIVAL_LABEL_COLUMNS
@@ -790,6 +790,8 @@ def _write_draw(arm: str, generator: str, corpus_index: int, corpus: str, k: int
     entry: dict[str, Any] = {"dgp": dgp, "cohorts": cohorts}
     if outcome_type != "binary":
         entry["outcome_type"] = outcome_type
+    if outcome_type == "rmst":
+        entry["horizon_days"] = draw.outcome_params["horizon_days"]
     if include_role_hints and tabular_columns:
         hint_rng = np.random.default_rng([int(entropy) & 0xFFFFFFFF, corpus_index, k, 0x48494E54])
         t_names = {t.name for t in draw.treatment_terms}

@@ -1280,6 +1280,7 @@ class RichRecordsEpisodeStore:
         capture_prob: float = 0.0,
         continuous_outcome_prob: float = 0.0,
         survival_outcome_prob: float = 0.0,
+        survival_estimand: str = "log_hr",
         longitudinal_documented_prob: float = 0.0,
         role_hint_prob: float = 0.0,
     ) -> Callable[[], dict[str, Any]] | None:
@@ -1368,6 +1369,7 @@ class RichRecordsEpisodeStore:
                 PriorConfig(
                     continuous_outcome_prob=float(continuous_outcome_prob),
                     survival_outcome_prob=float(survival_outcome_prob),
+                    survival_estimand=survival_estimand,
                 ),
                 out_rng,
             )
@@ -1391,6 +1393,8 @@ class RichRecordsEpisodeStore:
                     "p1": conv["true_y1"].astype(np.float64),
                     "y": conv["y"].astype(np.float32),
                     "event": conv.get("event"),
+                    "horizon_days": conv["meta"].get("horizon_days"),
+                    "is_null_hte": conv["meta"].get("is_null_hte", dgp["is_null_hte"]),
                     "outcome_type": otype,
                 }
 
@@ -1602,6 +1606,7 @@ class RichRecordsEpisodeStore:
                     "program_label": dgp["program_label"],
                     "program_sha256": dgp["program_sha256"],
                     "bound_program_sha256": dgp["bound_program_sha256"],
+                    **({"horizon_days": dgp["horizon_days"]} if otype == "rmst" else {}),
                     "program_tag": dgp["program_tag"],
                     "program_columns": dgp["program_columns"],
                     "library_attempts": dgp["library_attempts"],
@@ -1651,7 +1656,7 @@ def evaluate_on_rich(model, store: RichRecordsEpisodeStore, *, studies: int, con
         n_ctxs.append(int(ep["meta"]["n_ctx"]))
         rich_rows = ep.get("rows_ctx") is not None
         ep_otype = str(ep["meta"].get("outcome_type", "binary"))
-        ep_ev = ep.get("event_ctx") if ep_otype == "survival" else None
+        ep_ev = ep.get("event_ctx") if ep_otype in ("survival", "rmst") else None
         ep_mc = ep.get("M_ctx")
         ep_mq = ep.get("M_q")
         ep_rh = ep.get("role_hints")
@@ -1677,7 +1682,9 @@ def evaluate_on_rich(model, store: RichRecordsEpisodeStore, *, studies: int, con
         true_ite = np.asarray(ep["true_ite_q"], dtype=np.float64)
         t_np = ep["t_ctx"].float().cpu().numpy()
         y_np = ep["y_ctx"].float().cpu().numpy()
-        if ep_otype == "survival" and ep_ev is not None:
+        if ep_otype == "rmst":
+            arm = float((sc.rate[1] - sc.rate[0]).item())
+        elif ep_otype == "survival" and ep_ev is not None:
             arm_c, _, _ = cox_arm_log_hazard_centers(ep["y_ctx"], ep_ev, ep["t_ctx"])
             arm = float((arm_c[1] - arm_c[0]).item())
         else:

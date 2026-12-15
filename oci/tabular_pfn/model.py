@@ -119,12 +119,15 @@ class TabularModelConfig:
     # Multi-outcome (binary / continuous / Cox survival), user role hints, & balanced CATE loss.
     # All default to off/legacy so archived binary checkpoints load with strict=True unchanged.
     enable_multi_outcome: bool = False
+    enable_rmst: bool = False
     enable_role_hints: bool = False
     cate_loss_normalize: bool = False
     cate_loss_type: str = "mse"  # "mse" | "rmse_mse" | "huber_mse"
     ard_cate_loss_weight: float = 0.0
 
     def __post_init__(self):
+        if self.enable_rmst and not self.enable_multi_outcome:
+            raise ValueError("RMST requires multi-outcome conditioning")
         if (
             min(
                 self.col_dim,
@@ -1118,8 +1121,8 @@ class SparseTabularCausalPFN(nn.Module):
         # 8. Optional zero-initialized multi-outcome & role-hint modules (created last to
         # preserve RNG init order and strict=True loading of archived binary checkpoints).
         if cfg.enable_multi_outcome:
-            self.outcome_type_embed = nn.Embedding(len(OUTCOME_TYPES), s_dim)
-            self.col_outcome_type_embed = nn.Embedding(len(OUTCOME_TYPES), c_dim)
+            self.outcome_type_embed = nn.Embedding(len(OUTCOME_TYPES) if cfg.enable_rmst else 3, s_dim)
+            self.col_outcome_type_embed = nn.Embedding(len(OUTCOME_TYPES) if cfg.enable_rmst else 3, c_dim)
             self.survival_token_proj = nn.Linear(2, s_dim)
             nn.init.zeros_(self.outcome_type_embed.weight)
             nn.init.zeros_(self.col_outcome_type_embed.weight)
@@ -1432,14 +1435,22 @@ class SparseTabularCausalPFN(nn.Module):
                     stacklevel=2,
                 )
             n_ctx, p = X_ctx.shape
-            scale = ArmScale.from_context(t_f, y_raw, outcome_type=otype, event=ev_f)
+            y_work = y_raw
+            if otype == "rmst":
+                from oci.tabular_pfn.outcomes import rmst_working_time
+
+                if not self.cfg.enable_rmst:
+                    raise ValueError("RMST requires an RMST checkpoint")
+                y_work = rmst_working_time(t_f, y_raw, ev_f)
+            scale = ArmScale.from_context(t_f, y_work, outcome_type=otype, event=ev_f)
             rh = normalize_role_hints_tensor(role_hints, p, device=X_ctx.device)
 
             H_na: torch.Tensor | None = None
             surv_feats: torch.Tensor | None = None
-            if otype == "binary":
-                y_stat = y_raw
-                y_tok = y_raw
+            if otype in ("binary", "rmst"):
+                y_stat = y_tok = y_work
+                if otype == "rmst":
+                    surv_feats = torch.stack([ev_f, y_raw], dim=-1)
             elif otype == "continuous":
                 y_stat = (y_raw - scale.global_mean) / scale.global_sd.clamp_min(1e-4)
                 y_tok = y_raw
@@ -2102,7 +2113,7 @@ class SparseTabularCausalPFN(nn.Module):
             e_r_prob = e_r_q.clamp(0.01, 0.99)
         else:
             e_r_prob = e_prob
-        if mem.outcome_type == "binary":
+        if mem.outcome_type in ("binary", "rmst"):
             y0_raw = (m_q - e_r_prob * tau_q).clamp(0.01, 0.99)
             y1_raw = (m_q + (1.0 - e_r_prob) * tau_q).clamp(0.01, 0.99)
         elif mem.outcome_type == "continuous":
@@ -2131,7 +2142,7 @@ class SparseTabularCausalPFN(nn.Module):
             X_s, X2_s, M_s, X_sat, M_c, y0_raw, y1_raw, m_q, e_prob, e_r_prob, tau_q, h_m, h_tau, h_e = (
                 self._query_solver_stats(X_q, M_q, mem)
             )
-            if torch.is_grad_enabled() and self.cfg.ard_cate_loss_weight > 0.0:
+            if torch.is_grad_enabled() and self.cfg.ard_cate_loss_weight > 0.0 and scale.outcome_type != "rmst":
                 if scale.outcome_type == "continuous" and scale.grid_scale is not None:
                     mem.last_ard_tau = tau_q * scale.grid_scale
                 else:
@@ -2146,7 +2157,7 @@ class SparseTabularCausalPFN(nn.Module):
             cal = self.arm_cal(arm_feats)
             delta_shift = cal[:, :2]
             log_sigma = cal[:, 2:]
-            if scale.outcome_type == "binary":
+            if scale.outcome_type in ("binary", "rmst"):
                 base_delta = scale.logit_offsets(torch.stack([y0_raw, y1_raw], dim=1))
             elif scale.outcome_type == "continuous":
                 base_delta = torch.stack([y0_raw, y1_raw], dim=1) - scale.base_token_offsets()[None, :]

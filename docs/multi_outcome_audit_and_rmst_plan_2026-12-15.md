@@ -2,7 +2,7 @@
 
 **Decision on December 15, 2026.** Hold the training restart. Build a direct restricted mean survival time (RMST) target for the survival branch. Keep binary risk differences and continuous mean differences. The existing multi-outcome presets still train conditional log hazard ratios. Do not launch them for the RMST experiment.
 
-The review covers `776e223`, `2cb36a0` and `b4e4171`. The fixes below apply to the current code. The RMST design and release checks are proposed work.
+The review covers `776e223`, `2cb36a0` and `b4e4171`. The [RMST implementation guide](rmst_training_and_validation.md) describes the experimental presets, label generation, validation commands and outstanding checks. The design and release checklist below includes additional research proposals.
 
 ## Findings that affect results
 
@@ -96,7 +96,7 @@ python -m oci.longitudinal.rich_cache prepare \
   --device cuda
 ```
 
-The Python held-out exporter supports binary, continuous and Cox draws, optional structured columns and hints. Ordinary generation defaults to binary. A writer-free RMST relabel command still needs implementation. In an authorized validation job, read `patients.parquet`, `episodes.json` and the corresponding saved world under the oracle boundary. Verify the query IDs and reconstruct the pool. Follow the existing `add_supplement_draws` and `derive_partial_modality_corpora` patterns in `heldout_bench/export.py`. Write to a new root, select a modality-appropriate world, keep oracle quantities outside inputs, and verify a zero-writer round trip. Keep patient partitions fixed, draw schedules reproducible and cohort identifiers paired across hint conditions.
+The Python held-out exporter supports binary, continuous, Cox and RMST draws, optional structured columns and hints. Ordinary generation defaults to binary. Use the [writer-free RMST command](rmst_training_and_validation.md) to reuse finalized validation records in a new root. Keep patient partitions fixed, draw schedules reproducible and cohort identifiers paired across hint conditions.
 
 ### 5. Acceptance checks and launch order
 

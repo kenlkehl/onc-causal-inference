@@ -847,9 +847,9 @@ class ArmScale:
         arms = torch.arange(2, device=t.device)
         mask = t[:, None] == arms
         counts = mask.sum(0).to(dtype=torch.float32)
-        if otype == "binary":
+        if otype in ("binary", "rmst"):
             rates = ((mask * y[:, None]).sum(0) + 0.5) / (counts + 1.0)
-            return cls(rates, (rates * (1.0 - rates)).sqrt(), counts, outcome_type="binary")
+            return cls(rates, (rates * (1.0 - rates)).sqrt(), counts, outcome_type=otype)
         if otype == "continuous":
             y_f = y.float()
             g_mean = y_f.mean()
@@ -900,7 +900,7 @@ class ArmScale:
 
     def to_grid_offsets(self, targets):
         """Map arm targets ``(..., 2)`` onto the centered ``[-6, +6]`` sinh histogram grid."""
-        if self.outcome_type == "binary":
+        if self.outcome_type in ("binary", "rmst"):
             return torch.logit(targets, eps=1e-6) - self.rate.logit()
         center = self.rate if self.center is None else self.center
         g_scale = self.rate.new_ones(()) if self.grid_scale is None else self.grid_scale
@@ -908,7 +908,7 @@ class ArmScale:
 
     def bin_values(self, centers):
         """Map centered histogram bin centers ``(B,)`` back to arm target units ``(2, B)``."""
-        if self.outcome_type == "binary":
+        if self.outcome_type in ("binary", "rmst"):
             return (self.rate.logit()[:, None] + centers[None, :]).sigmoid()
         center = self.rate if self.center is None else self.center
         g_scale = self.rate.new_ones(()) if self.grid_scale is None else self.grid_scale
@@ -916,7 +916,7 @@ class ArmScale:
 
     def base_token_offsets(self):
         """Dimensionless O(1) arm baseline offset for study-transformer outcome tokens."""
-        if self.outcome_type == "binary":
+        if self.outcome_type in ("binary", "rmst"):
             return self.rate.logit()
         if self.arm_offsets is not None:
             return self.arm_offsets
@@ -935,7 +935,7 @@ class ArmScale:
         * ``survival``: dimensionless log-hazard Jacobian reference ``4.0``, strictly
           time-unit-invariant and gradient-matched to binary and continuous.
         """
-        if self.outcome_type == "binary":
+        if self.outcome_type in ("binary", "rmst"):
             return self.sd.mean().clamp_min(0.15)
         if self.outcome_type == "continuous":
             base = (
