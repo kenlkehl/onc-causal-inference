@@ -87,6 +87,10 @@ when round 2 is set up.
 
 ### Multi-GPU PFN training
 
+See the [eight-GPU benchmark and checkpoint handoff](design_notes/tabular_pfn_gpu_handoff.md)
+for Round 1 timings on B200 and RTX PRO 6000 nodes, memory use, and how to verify a
+resume on a Spot VM.
+
 Run the launcher **once** on the host. Set `NPROC_PER_NODE` to the number of GPUs to use.
 It starts one process per GPU via the selected Python interpreter's `torch.distributed.run`
 (`torchrun`) for each training stage. The default is one process. For example, to run both
