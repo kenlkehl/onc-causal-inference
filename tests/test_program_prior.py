@@ -399,7 +399,10 @@ PRESET_HASHES = {
 def test_archived_preset_hashes_are_unchanged():
     for name, expected in PRESET_HASHES.items():
         assert preset_sha256(get_preset(name)) == expected, name
-    assert set(PRESETS) == set(PRESET_HASHES) | {"SparseTabularCausalPFN_programs_round01"}
+    assert set(PRESETS) == set(PRESET_HASHES) | {
+        "SparseTabularCausalPFN_programs_round01",
+        "SparseTabularCausalPFN_multi_outcome_v1",
+    }
 
 
 def test_round01_preset_is_the_production_recipe_plus_the_library_small_p_fixes_and_20k_contexts():

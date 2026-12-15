@@ -184,6 +184,10 @@ class PriorConfig:
     # from the library's hierarchy (grammar programs, named programs, and ``legacy:<family>``
     # macros that run the family samplers with this config), unless a family is requested.
     library_path: str | None = None
+    # Multi-outcome & user role-hint training probabilities (default 0.0 preserves legacy binary prior).
+    continuous_outcome_prob: float = 0.0
+    survival_outcome_prob: float = 0.0
+    role_hint_prob: float = 0.0
 
     def __post_init__(self):
         fw = tuple(float(w) for w in self.family_weights)
@@ -197,6 +201,14 @@ class PriorConfig:
             raise ValueError("At least one family weight must be positive")
         if self.design_split not in ("train", "held_out"):
             raise ValueError("design_split must be 'train' or 'held_out'")
+        if (
+            self.continuous_outcome_prob < 0.0
+            or self.survival_outcome_prob < 0.0
+            or self.continuous_outcome_prob + self.survival_outcome_prob > 1.0 + 1e-9
+        ):
+            raise ValueError("continuous_outcome_prob + survival_outcome_prob must lie in [0, 1]")
+        if not 0.0 <= self.role_hint_prob <= 1.0:
+            raise ValueError("role_hint_prob must lie in [0, 1]")
 
 
 def _resolve_design_bank_path(path: str | None) -> Path | None:
@@ -3241,6 +3253,176 @@ def sample_legacy_family(
     return _dispatch_family(chosen, n_total, p, prior, rng, designs)
 
 
+def _solve_censor_intercept(
+    eta_obs: np.ndarray, c_lin: np.ndarray, k_shape: float, target_event_rate: float
+) -> float:
+    lo, hi = -30.0, 30.0
+    for _ in range(48):
+        mid = 0.5 * (lo + hi)
+        rate = float(_expit(eta_obs - c_lin + k_shape * mid).mean())
+        if rate < target_event_rate:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def sample_outcome_type(prior: PriorConfig, rng: np.random.Generator) -> str:
+    """Draw ``'binary'``, ``'continuous'``, or ``'survival'`` without consuming RNG when binary-only."""
+    p_cont = float(prior.continuous_outcome_prob)
+    p_surv = float(prior.survival_outcome_prob)
+    if p_cont <= 0.0 and p_surv <= 0.0:
+        return "binary"
+    u = float(rng.random())
+    if u < p_cont:
+        return "continuous"
+    if u < p_cont + p_surv:
+        return "survival"
+    return "binary"
+
+
+def convert_study_outcome(
+    study: dict[str, Any],
+    outcome_type: str,
+    rng: np.random.Generator,
+) -> dict[str, Any]:
+    """Convert a binary causal study into a continuous or Cox survival study preserving all X/T/HTE geometry."""
+    if outcome_type == "binary" or study.get("meta", {}).get("outcome_type") == outcome_type:
+        return study
+
+    t = np.asarray(study["t"], dtype=np.float64)
+    p0 = np.clip(np.asarray(study["true_y0"], dtype=np.float64), 1e-4, 1.0 - 1e-4)
+    p1 = np.clip(np.asarray(study["true_y1"], dtype=np.float64), 1e-4, 1.0 - 1e-4)
+    prop = np.clip(np.asarray(study["true_propensity"], dtype=np.float64), 1e-4, 1.0 - 1e-4)
+    n = len(t)
+    lp0 = np.log(p0 / (1.0 - p0))
+    lp1 = np.log(p1 / (1.0 - p1))
+    tau_lat = lp1 - lp0
+    meta = dict(study.get("meta", {}))
+    is_null = bool(meta.get("is_null_hte", False))
+
+    lp0_c = lp0 - float(lp0.mean())
+    lp0_sd = float(lp0_c.std())
+    lp0_unit = (lp0_c / lp0_sd) if lp0_sd > 1e-6 else np.zeros(n, dtype=np.float64)
+
+    tau_mean = float(tau_lat.mean())
+    tau_c = tau_lat - tau_mean
+    tau_sd = float(tau_c.std())
+
+    if outcome_type == "continuous":
+        y0_strength = float(rng.uniform(0.5, 1.8)) if lp0_sd > 1e-6 else 0.0
+        if is_null or tau_sd <= 1e-6:
+            ate_u = float(np.clip(tau_mean, -1.2, 1.2))
+            if abs(ate_u) < 1e-6 and not (tau_mean == 0.0 and tau_sd == 0.0):
+                ate_u = float(rng.uniform(-0.8, 0.8))
+            tau_u = np.full(n, ate_u, dtype=np.float64)
+        else:
+            ate_u = float(np.clip(tau_mean, -1.0, 1.0)) * float(rng.uniform(0.5, 1.2))
+            hte_sd_u = float(rng.uniform(0.25, 1.25))
+            tau_u = ate_u + (tau_c / tau_sd) * hte_sd_u
+
+        # Random affine location & scale so the PFN trains strict affine scale invariance.
+        loc = float(rng.normal(0.0, 10.0))
+        scale_val = float(np.exp(rng.uniform(math.log(0.05), math.log(50.0))))
+        mu0 = loc + scale_val * (y0_strength * lp0_unit)
+        mu1 = mu0 + scale_val * tau_u
+        mu_obs = np.where(t > 0.5, mu1, mu0)
+
+        sig_sd = max(float(mu_obs.std()), 0.25 * scale_val)
+        target_r2 = float(rng.uniform(0.15, 0.85))
+        noise_sd = sig_sd * math.sqrt((1.0 - target_r2) / max(target_r2, 1e-3))
+        noise_roll = float(rng.random())
+        if noise_roll < 0.65:
+            eps = rng.standard_normal(n)
+            noise_kind = "gaussian"
+        elif noise_roll < 0.85:
+            df = 4.0
+            eps = rng.standard_t(df, size=n) / math.sqrt(df / (df - 2.0))
+            noise_kind = "student_t"
+        else:
+            raw_ln = np.exp(0.6 * rng.standard_normal(n))
+            eps = (raw_ln - float(raw_ln.mean())) / max(float(raw_ln.std()), 1e-6)
+            noise_kind = "skewed"
+        if float(rng.random()) < 0.25:
+            het = 1.0 + 0.45 * np.tanh(0.6 * lp0_unit)
+            eps = eps * het
+        y_obs = (mu_obs + noise_sd * eps).astype(np.float32)
+
+        meta.update(
+            outcome_type="continuous",
+            scale="continuous",
+            noise_sd=float(noise_sd),
+            noise_kind=noise_kind,
+            affine_scale=float(scale_val),
+        )
+        return {
+            **study,
+            "y": y_obs,
+            "true_y0": mu0.astype(np.float32),
+            "true_y1": mu1.astype(np.float32),
+            "true_ite": (mu1 - mu0).astype(np.float32),
+            "meta": meta,
+        }
+
+    if outcome_type == "survival":
+        y0_strength = float(rng.uniform(0.35, 1.35)) if lp0_sd > 1e-6 else 0.0
+        if is_null or tau_sd <= 1e-6:
+            ate_hr = float(np.clip(tau_mean, -1.0, 1.0))
+            tau_hr = np.full(n, ate_hr, dtype=np.float64)
+        else:
+            ate_hr = float(np.clip(tau_mean, -0.8, 0.8)) * float(rng.uniform(0.4, 1.0))
+            hte_hr_sd = float(rng.uniform(0.25, 0.95))
+            tau_hr = ate_hr + (tau_c / tau_sd) * hte_hr_sd
+
+        eta0_raw = y0_strength * lp0_unit
+        eta1_raw = eta0_raw + tau_hr
+        eta_obs_raw = np.where(t > 0.5, eta1_raw, eta0_raw)
+        shift = float(eta_obs_raw.mean())
+        eta0 = eta0_raw - shift
+        eta1 = eta1_raw - shift
+        eta_obs = eta_obs_raw - shift
+
+        k_shape = float(np.exp(rng.uniform(math.log(0.5), math.log(2.5))))
+        ev_target = float(rng.uniform(0.22, 0.85))
+        time_scale = float(np.exp(rng.uniform(math.log(0.1), math.log(1000.0))))
+        c_dep = float(rng.uniform(0.15, 0.80)) if float(rng.random()) < 0.40 else 0.0
+        prop_lp = np.log(prop / (1.0 - prop))
+        prop_sd = float(prop_lp.std())
+        prop_unit = (prop_lp - float(prop_lp.mean())) / prop_sd if prop_sd > 1e-6 else np.zeros(n)
+        c_lin = np.clip(c_dep * (0.6 * lp0_unit - 0.4 * prop_unit), -5.0, 5.0)
+        b_cens = _solve_censor_intercept(eta_obs, c_lin, k_shape, ev_target)
+
+        u_ev = np.clip(rng.random(n), 1e-12, 1.0 - 1e-12)
+        u_c = np.clip(rng.random(n), 1e-12, 1.0 - 1e-12)
+        t_ev = time_scale * ((-np.log(u_ev) / np.exp(np.clip(eta_obs, -15.0, 15.0))) ** (1.0 / k_shape))
+        t_c = time_scale * np.exp(b_cens) * ((-np.log(u_c) / np.exp(c_lin)) ** (1.0 / k_shape))
+        obs_time = np.maximum(np.minimum(t_ev, t_c), 1e-6).astype(np.float32)
+        obs_event = (t_ev <= t_c).astype(np.float32)
+        if float(obs_event.sum()) < 2.0:
+            obs_event[np.argsort(obs_time)[: min(2, n)]] = 1.0
+
+        meta.update(
+            outcome_type="survival",
+            scale="logHR",
+            weibull_shape=float(k_shape),
+            time_scale=float(time_scale),
+            censor_dependence=float(c_dep),
+            event_rate_realized=float(obs_event.mean()),
+        )
+        return {
+            **study,
+            "y": obs_time,
+            "time": obs_time,
+            "event": obs_event,
+            "true_y0": eta0.astype(np.float32),
+            "true_y1": eta1.astype(np.float32),
+            "true_ite": (eta1 - eta0).astype(np.float32),
+            "meta": meta,
+        }
+
+    raise ValueError(f"Unsupported outcome_type {outcome_type!r}")
+
+
 def _dispatch_family(
     chosen: str,
     n_total: int,
@@ -3250,20 +3432,23 @@ def _dispatch_family(
     designs: list[dict[str, Any]],
 ) -> dict:
     if chosen == "reequation_calc":
-        return _sample_reequation_calc(n_total, p, prior, rng)
-    if chosen == "nemotron_design":
-        return _sample_nemotron_design(n_total, p, prior, rng, designs)
-    if chosen == "tree_subgroup":
-        return _sample_tree_subgroup(n_total, p, prior, rng)
-    if chosen == "causal_scm":
-        return _sample_causal_scm(n_total, p, prior, rng)
-    if chosen == "interacting_clinical":
-        return _sample_interacting_clinical(n_total, p, prior, rng)
-    if chosen == "universal_nonparametric":
-        return _sample_universal_nonparametric(n_total, p, prior, rng)
-    if chosen == "informative_presence_ehr":
-        return _sample_informative_presence_ehr(n_total, p, prior, rng)
-    return _sample_sparse_oci(n_total, p, prior, rng)
+        study = _sample_reequation_calc(n_total, p, prior, rng)
+    elif chosen == "nemotron_design":
+        study = _sample_nemotron_design(n_total, p, prior, rng, designs)
+    elif chosen == "tree_subgroup":
+        study = _sample_tree_subgroup(n_total, p, prior, rng)
+    elif chosen == "causal_scm":
+        study = _sample_causal_scm(n_total, p, prior, rng)
+    elif chosen == "interacting_clinical":
+        study = _sample_interacting_clinical(n_total, p, prior, rng)
+    elif chosen == "universal_nonparametric":
+        study = _sample_universal_nonparametric(n_total, p, prior, rng)
+    elif chosen == "informative_presence_ehr":
+        study = _sample_informative_presence_ehr(n_total, p, prior, rng)
+    else:
+        study = _sample_sparse_oci(n_total, p, prior, rng)
+    otype = sample_outcome_type(prior, rng)
+    return convert_study_outcome(study, otype, rng)
 
 
 def sample_tabular_study(

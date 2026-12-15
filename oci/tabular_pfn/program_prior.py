@@ -692,6 +692,11 @@ def sample_library_study(
     else:
         meta.update(family=f"{NAMED_PREFIX}{label}", source="named", macro=label)
     meta["library_sha256"] = library.sha256
+    if meta.get("outcome_type", "binary") == "binary":
+        from .prior import convert_study_outcome, sample_outcome_type
+
+        otype = sample_outcome_type(prior, rng)
+        study = convert_study_outcome(study, otype, rng)
     return study
 
 

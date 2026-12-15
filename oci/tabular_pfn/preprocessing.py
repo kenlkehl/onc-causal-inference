@@ -81,6 +81,19 @@ class TabularPreprocessor:
     drop_reference_level: bool = False
     specs: list[_ColumnSpec] = field(default_factory=list)
     feature_names: list[str] = field(default_factory=list)
+    source_columns: list[str] = field(default_factory=list)
+    _fitted: bool = False
+
+    @staticmethod
+    def _num_rows(table) -> int:
+        return int(table.num_rows) if hasattr(table, "num_rows") else int(len(table))
+
+    @staticmethod
+    def _col_values(table, col: str) -> list:
+        series = table[col]
+        if hasattr(series, "to_pylist"):
+            return series.to_pylist()
+        return series.tolist()
 
     @classmethod
     def for_model_config(cls, cfg, **kwargs) -> "TabularPreprocessor":
@@ -115,12 +128,13 @@ class TabularPreprocessor:
         except ValueError:
             return None, False
 
-    def fit(self, table, feature_cols: list[str]) -> "TabularPreprocessor":
+    def fit(self, table, feature_cols: list[str], *, allow_empty: bool = False) -> "TabularPreprocessor":
         self.specs = []
         self.feature_names = []
-        n_rows = table.num_rows
+        self.source_columns = []
+        n_rows = self._num_rows(table)
         for col in feature_cols:
-            raw = table[col].to_pylist()
+            raw = self._col_values(table, col)
             parsed_num = []
             unknown_count = 0
             all_numeric = True
@@ -147,8 +161,10 @@ class TabularPreprocessor:
                         _ColumnSpec(source_name=col, kind="presence", add_unknown_flag=add_unk)
                     )
                     self.feature_names.append(f"{col}__present")
+                    self.source_columns.append(col)
                     if add_unk:
                         self.feature_names.append(f"{col}__documented_unknown")
+                        self.source_columns.append(col)
                     continue
                 if len(finite) == 0 or float(np.std(finite)) < 1e-8:
                     # Drop strictly constant or 100%-missing columns
@@ -159,8 +175,10 @@ class TabularPreprocessor:
                     _ColumnSpec(source_name=col, kind="numeric", add_unknown_flag=add_unk)
                 )
                 self.feature_names.append(col)
+                self.source_columns.append(col)
                 if add_unk:
                     self.feature_names.append(f"{col}__documented_unknown")
+                    self.source_columns.append(col)
             else:
                 counts: dict[str, int] = {}
                 unknown_count = 0
@@ -196,22 +214,27 @@ class TabularPreprocessor:
                 )
                 for cat in kept:
                     self.feature_names.append(f"{col}=={cat}")
+                    self.source_columns.append(col)
                 if add_unk:
                     self.feature_names.append(f"{col}__documented_unknown")
-        if not self.feature_names:
+                    self.source_columns.append(col)
+        if not self.feature_names and not allow_empty:
             raise ValueError("No non-constant candidate features survived preprocessing")
+        self._fitted = True
         return self
 
     def transform(self, table) -> tuple[np.ndarray, np.ndarray]:
-        if not self.specs:
+        if not self._fitted and not self.specs:
             raise RuntimeError("TabularPreprocessor must be fit() before transform()")
-        n_rows = table.num_rows
+        n_rows = self._num_rows(table)
+        if not self.specs:
+            return np.zeros((n_rows, 0), dtype=np.float32), np.zeros((n_rows, 0), dtype=np.float32)
         n_out = len(self.feature_names)
         X = np.zeros((n_rows, n_out), dtype=np.float32)
         M = np.zeros((n_rows, n_out), dtype=np.float32)
         col_pos = 0
         for spec in self.specs:
-            raw = table[spec.source_name].to_pylist()
+            raw = self._col_values(table, spec.source_name)
             if spec.kind == "presence":
                 unk = np.zeros(n_rows, dtype=np.float32)
                 for i, v in enumerate(raw):

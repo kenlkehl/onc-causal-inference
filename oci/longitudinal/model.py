@@ -827,24 +827,128 @@ class ArmScale:
     rate: torch.Tensor
     sd: torch.Tensor
     counts: torch.Tensor
+    outcome_type: str = "binary"
+    center: torch.Tensor | None = None
+    grid_scale: torch.Tensor | None = None
+    global_mean: torch.Tensor | None = None
+    global_sd: torch.Tensor | None = None
+    arm_offsets: torch.Tensor | None = None
 
     @classmethod
-    def from_context(cls, t, y):
+    def from_context(cls, t, y, *, outcome_type: str = "binary", event=None):
+        from oci.tabular_pfn.outcomes import (
+            cox_arm_log_hazard_centers,
+            normalize_outcome_type,
+        )
+
         if t.ndim != 1 or t.shape != y.shape or not len(t):
             raise ValueError("Expected aligned nonempty context observations")
+        otype = normalize_outcome_type(outcome_type)
         arms = torch.arange(2, device=t.device)
         mask = t[:, None] == arms
         counts = mask.sum(0).to(dtype=torch.float32)
-        rates = ((mask * y[:, None]).sum(0) + 0.5) / (counts + 1.0)
-        return cls(rates, (rates * (1.0 - rates)).sqrt(), counts)
+        if otype == "binary":
+            rates = ((mask * y[:, None]).sum(0) + 0.5) / (counts + 1.0)
+            return cls(rates, (rates * (1.0 - rates)).sqrt(), counts, outcome_type="binary")
+        if otype == "continuous":
+            y_f = y.float()
+            g_mean = y_f.mean()
+            g_sd = y_f.std(unbiased=False).clamp_min(1e-4)
+            mask_f = mask.to(dtype=torch.float32)
+            arm_means = torch.where(
+                counts > 0.0,
+                (mask_f * y_f[:, None]).sum(0) / counts.clamp_min(1.0),
+                g_mean.expand(2),
+            )
+            arm_sds = []
+            for a in range(2):
+                sel = mask[:, a]
+                if int(sel.sum().item()) >= 2:
+                    arm_sds.append(y_f[sel].std(unbiased=False).clamp_min(0.1 * g_sd))
+                else:
+                    arm_sds.append(g_sd)
+            sd_t = torch.stack(arm_sds)
+            offsets = ((arm_means - g_mean) / g_sd).clamp(-6.0, 6.0)
+            return cls(
+                rate=arm_means,
+                sd=sd_t,
+                counts=counts,
+                outcome_type="continuous",
+                center=arm_means,
+                grid_scale=g_sd,
+                global_mean=g_mean,
+                global_sd=g_sd,
+                arm_offsets=offsets,
+            )
+        if event is None:
+            raise ValueError("ArmScale.from_context(..., outcome_type='survival') requires event")
+        ev_f = event.to(device=y.device, dtype=torch.float32)
+        arm_centers, _H_na, mart_sd = cox_arm_log_hazard_centers(y.float(), ev_f, t.float())
+        zero = y.new_zeros((), dtype=torch.float32)
+        one = y.new_ones((), dtype=torch.float32)
+        return cls(
+            rate=arm_centers,
+            sd=mart_sd,
+            counts=counts,
+            outcome_type="survival",
+            center=arm_centers,
+            grid_scale=one,
+            global_mean=zero,
+            global_sd=one,
+            arm_offsets=arm_centers,
+        )
+
+    def to_grid_offsets(self, targets):
+        """Map arm targets ``(..., 2)`` onto the centered ``[-6, +6]`` sinh histogram grid."""
+        if self.outcome_type == "binary":
+            return torch.logit(targets, eps=1e-6) - self.rate.logit()
+        center = self.rate if self.center is None else self.center
+        g_scale = self.rate.new_ones(()) if self.grid_scale is None else self.grid_scale
+        return (targets - center) / g_scale.clamp_min(1e-6)
+
+    def bin_values(self, centers):
+        """Map centered histogram bin centers ``(B,)`` back to arm target units ``(2, B)``."""
+        if self.outcome_type == "binary":
+            return (self.rate.logit()[:, None] + centers[None, :]).sigmoid()
+        center = self.rate if self.center is None else self.center
+        g_scale = self.rate.new_ones(()) if self.grid_scale is None else self.grid_scale
+        return center[:, None] + g_scale * centers[None, :]
+
+    def base_token_offsets(self):
+        """Dimensionless O(1) arm baseline offset for study-transformer outcome tokens."""
+        if self.outcome_type == "binary":
+            return self.rate.logit()
+        if self.arm_offsets is not None:
+            return self.arm_offsets
+        return self.rate
+
+    def outcome_norm_scale(self):
+        """Context-only positive denominator normalizing CATE error across outcome scales.
+
+        * ``binary``: mean arm Bernoulli SD (~0.40-0.48), mapping probability errors to O(1).
+        * ``continuous``: context outcome SD, making CATE loss strictly affine-invariant.
+        * ``survival``: dimensionless log-hazard reference scale (1.65, matching the natural
+          log-hazard spread relative to binary probability SD) so binary, continuous, and
+          Cox survival contribute matched CATE loss magnitudes in multi-outcome training
+          while remaining strictly invariant to follow-up time units.
+        """
+        if self.outcome_type == "binary":
+            return self.sd.mean().clamp_min(0.15)
+        if self.outcome_type == "continuous":
+            return (
+                self.sd.mean().clamp_min(1e-4)
+                if self.grid_scale is None
+                else self.grid_scale.clamp_min(1e-4)
+            )
+        return self.rate.new_tensor(1.65)
 
     def logit_offsets(self, risks):
-        """Centered log-odds residual relative to each arm's empirical rate."""
-        return torch.logit(risks, eps=1e-6) - self.rate.logit()
+        """Backward-compatible alias for :meth:`to_grid_offsets`."""
+        return self.to_grid_offsets(risks)
 
     def bin_risks(self, centers):
-        """Map centered logit bin centers back to arm-specific probabilities."""
-        return (self.rate.logit()[:, None] + centers[None, :]).sigmoid()
+        """Backward-compatible alias for :meth:`bin_values`."""
+        return self.bin_values(centers)
 
 
 @dataclass

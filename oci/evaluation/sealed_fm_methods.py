@@ -437,6 +437,11 @@ def _prediction(predict, X_ctx, X_q, inputs: CohortInputs, method: str, crossfit
     missingness masks of ``X_ctx``/``X_q`` (passed to the model and its cross-fitting)."""
 
     spec = inputs.spec
+    event_ctx = (
+        None
+        if inputs.event_ctx is None
+        else np.asarray(inputs.event_ctx, dtype=np.float32)
+    )
     prediction, _ = pfn_cohort_prediction(
         predict,
         X_ctx,
@@ -447,12 +452,50 @@ def _prediction(predict, X_ctx, X_q, inputs: CohortInputs, method: str, crossfit
         method=method,
         M_ctx=M_ctx,
         M_q=M_q,
+        outcome_type=inputs.outcome_type,
+        event_ctx=event_ctx,
         corpus_id=spec.cluster_key,
         dgp_id=spec.dgp_key,
         crossfit_folds=crossfit_folds,
         seed=spec.seed(),
     )
     return prediction
+
+
+def _extract_extra_tabular(
+    inputs: CohortInputs,
+    *,
+    small_p_fixes: bool = False,
+) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None, list[str], list[str]]:
+    """Preprocess user-provided patient-level tabular covariates strictly on context rows."""
+    tab_cols = list(inputs.tabular_cols)
+    if not tab_cols:
+        return None, None, None, None, [], []
+    from oci.tabular_pfn.preprocessing import TabularPreprocessor
+
+    pre = TabularPreprocessor(
+        keep_presence_only_columns=bool(small_p_fixes),
+        drop_reference_level=bool(small_p_fixes),
+    )
+    pre.fit(inputs.context, tab_cols, allow_empty=True)
+    if not pre.feature_names:
+        return None, None, None, None, [], []
+    X_tab_ctx, M_tab_ctx = pre.transform(inputs.context)
+    X_tab_q, M_tab_q = pre.transform(inputs.query)
+    return X_tab_ctx, X_tab_q, M_tab_ctx, M_tab_q, list(pre.feature_names), list(pre.source_columns)
+
+
+def _resolve_inputs_role_hints(
+    inputs: CohortInputs,
+    feature_names: list[str],
+    source_columns: list[str],
+) -> np.ndarray | None:
+    spec = inputs.role_hint_spec
+    if spec is None or spec.is_empty:
+        return None
+    from oci.tabular_pfn.outcomes import build_role_hints_array
+
+    return build_role_hints_array(feature_names, spec, source_columns=source_columns, strict=False)
 
 
 # ---------------------------------------------------------------------------
@@ -510,8 +553,10 @@ class ExplicitMultimodalFeaturizer:
             **self.determinism,
         }
 
-    def features(self, inputs: CohortInputs) -> tuple[np.ndarray, np.ndarray]:
-        """``(X_ctx, X_q)`` as float32 (fails closed below the preset's ``min_chunk_retention``)."""
+    def features_with_metadata(
+        self, inputs: CohortInputs, *, small_p_fixes: bool = False
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, list[str], list[str]]:
+        """Explicit multimodal + optional pre-structured tabular features, masks, and names."""
 
         from oci.longitudinal.multimodal_pfn import assemble_explicit_features_from_precomputed
 
@@ -521,10 +566,26 @@ class ExplicitMultimodalFeaturizer:
         report = cohort_feature_report(pre, self.cfg)
         if report is not None:
             self.reports[inputs.spec.cohort_id] = report
-        X_ctx, X_q, _ = assemble_explicit_features_from_precomputed(
+        X_ctx_t, X_q_t, exp_names = assemble_explicit_features_from_precomputed(
             pre, 0, n, n, total, self.cfg, include_struct=not is_notes_only(inputs)
         )
-        return _numpy(X_ctx), _numpy(X_q)
+        X_ctx, X_q = _numpy(X_ctx_t), _numpy(X_q_t)
+        X_tab_c, X_tab_q, M_tab_c, M_tab_q, tab_names, tab_sources = _extract_extra_tabular(
+            inputs, small_p_fixes=small_p_fixes
+        )
+        if X_tab_c is not None:
+            M_ctx = np.hstack([M_tab_c, (~np.isfinite(X_ctx)).astype(np.float32)])
+            M_q = np.hstack([M_tab_q, (~np.isfinite(X_q)).astype(np.float32)])
+            X_ctx = np.hstack([X_tab_c, X_ctx])
+            X_q = np.hstack([X_tab_q, X_q])
+            return X_ctx, X_q, M_ctx, M_q, [*tab_names, *exp_names], [*tab_sources, *exp_names]
+        return X_ctx, X_q, None, None, list(exp_names), list(exp_names)
+
+    def features(self, inputs: CohortInputs) -> tuple[np.ndarray, np.ndarray]:
+        """``(X_ctx, X_q)`` as float32 (fails closed below the preset's ``min_chunk_retention``)."""
+
+        X_ctx, X_q, _, _, _, _ = self.features_with_metadata(inputs)
+        return X_ctx, X_q
 
     def cohort_report(self, cohort_id: str) -> dict[str, Any] | None:
         """The featurized cohort's note-unit retention (``None`` without unit counts); returned once."""
@@ -532,8 +593,8 @@ class ExplicitMultimodalFeaturizer:
         return self.reports.pop(cohort_id, None)
 
     def featurize(self, inputs: CohortInputs):
-        X_ctx, X_q = self.features(inputs)
-        return X_ctx.astype(np.float64), X_q.astype(np.float64), None, None
+        X_ctx, X_q, M_ctx, M_q, _, _ = self.features_with_metadata(inputs)
+        return X_ctx.astype(np.float64), X_q.astype(np.float64), M_ctx, M_q
 
 
 def explicit_multimodal(**kwargs) -> ExplicitMultimodalFeaturizer:
@@ -582,8 +643,22 @@ class SparseTabularCausalPFNMethod:
         return self.featurizer.features(inputs)
 
     def predict(self, inputs: CohortInputs) -> list[CohortPrediction]:
-        X_ctx, X_q = self.features(inputs)
-        return [_prediction(self.predictor, X_ctx, X_q, inputs, self.name, self.crossfit_folds)]
+        X_ctx, X_q, M_ctx, M_q, names, sources = self.featurizer.features_with_metadata(
+            inputs, small_p_fixes=bool(self.model.cfg.small_p_fixes)
+        )
+        hints = _resolve_inputs_role_hints(inputs, names, sources)
+        predictor = (
+            tabular_pfn_predictor(
+                self.model, self.device, outcome_type=inputs.outcome_type, role_hints=hints
+            )
+            if (hints is not None or inputs.outcome_type != "binary")
+            else self.predictor
+        )
+        return [
+            _prediction(
+                predictor, X_ctx, X_q, inputs, self.name, self.crossfit_folds, M_ctx=M_ctx, M_q=M_q
+            )
+        ]
 
 
 def multimodal_pfn_uses_note_stream(model) -> bool:
@@ -616,30 +691,86 @@ def multimodal_pfn_learned_columns(model, rows, note_stream, n_ctx: int, n_query
     return Z_ctx, Z_q
 
 
-def multimodal_pfn_predictor(model, n_explicit: int | None, *, inference_batch_size: int | None = None):
+def multimodal_pfn_predictor(
+    model,
+    n_explicit: int | None,
+    *,
+    inference_batch_size: int | None = None,
+    outcome_type: str = "binary",
+    role_hints: np.ndarray | None = None,
+):
     """A ``predict(X_ctx, t_ctx, y_ctx, X_q)`` function for ``MultimodalTabularPFN``."""
 
     import torch
 
+    from oci.tabular_pfn.outcomes import normalize_outcome_type
+
     dev = model.centers.device
+    default_otype = normalize_outcome_type(outcome_type)
+    default_hints = role_hints
     streaming = {} if inference_batch_size is None else {"inference_batch_size": inference_batch_size}
 
-    def predict(X_ctx, t_ctx, y_ctx, X_q, M_ctx=None, M_q=None) -> dict[str, np.ndarray]:
+    def predict(
+        X_ctx,
+        t_ctx,
+        y_ctx,
+        X_q,
+        M_ctx=None,
+        M_q=None,
+        *,
+        event_ctx=None,
+        outcome_type: str | None = None,
+        role_hints=None,
+    ) -> dict[str, np.ndarray]:
         def tensor(value):
-            return torch.as_tensor(np.asarray(value, dtype=np.float32), device=dev)
+            return None if value is None else torch.as_tensor(
+                np.asarray(value, dtype=np.float32), device=dev
+            )
 
         Xc, Xq, t, y = tensor(X_ctx), tensor(X_q), tensor(t_ctx), tensor(y_ctx)
+        Mc, Mq = tensor(M_ctx), tensor(M_q)
+        otype = default_otype if outcome_type is None else normalize_outcome_type(outcome_type)
+        hints = default_hints if role_hints is None else role_hints
+        extra_kw: dict[str, Any] = {}
+        if otype != "binary" or event_ctx is not None:
+            extra_kw["outcome_type"] = otype
+            extra_kw["event_ctx"] = tensor(event_ctx)
+        if hints is not None:
+            extra_kw["role_hints"] = tensor(hints)
         with torch.inference_mode():
             if n_explicit is None:
+                m_kw: dict[str, Any] = {}
+                if Mc is not None:
+                    m_kw["M_ctx"] = Mc
+                if Mq is not None:
+                    m_kw["M_q"] = Mq
                 if streaming:
-                    mem, sc = model.tabular_head.condition(Xc, t, y, **streaming)
-                    ol, pl = model.tabular_head.query(Xq, mem, sc)
+                    mem, sc = model.tabular_head.condition(
+                        Xc, t, y, **({"M_ctx": Mc} if Mc is not None else {}), **streaming, **extra_kw
+                    )
+                    ol, pl = model.tabular_head.query(
+                        Xq, mem, sc, **({"M_q": Mq} if Mq is not None else {})
+                    )
                 else:
-                    ol, pl, sc, _ = model.tabular_head(Xc, t, y, Xq)
+                    ol, pl, sc, _ = model.tabular_head(
+                        Xc, t, y, Xq, **m_kw, **extra_kw
+                    )
             else:
+                m_exp_kw: dict[str, Any] = {}
+                if Mc is not None:
+                    m_exp_kw["M_exp_ctx"] = Mc[:, :n_explicit]
+                if Mq is not None:
+                    m_exp_kw["M_exp_q"] = Mq[:, :n_explicit]
                 ol, pl, sc, _ = model._condition_and_query_hybrid(
-                    Xc[:, :n_explicit], Xc[:, n_explicit:], t, y, Xq[:, :n_explicit], Xq[:, n_explicit:],
+                    Xc[:, :n_explicit],
+                    Xc[:, n_explicit:],
+                    t,
+                    y,
+                    Xq[:, :n_explicit],
+                    Xq[:, n_explicit:],
+                    **m_exp_kw,
                     **streaming,
+                    **extra_kw,
                 )
             mean, sd = model.risk_stats(ol, sc)
         mean, sd = mean.float().cpu().numpy(), sd.float().cpu().numpy()
@@ -721,8 +852,10 @@ class MultimodalTabularPFNMethod:
     def identity(self) -> dict[str, Any]:
         return dict(self._identity)
 
-    def features(self, inputs: CohortInputs):
-        """Explicit features and learned columns (``None`` when the hybrid head does not apply)."""
+    def features_with_metadata(self, inputs: CohortInputs):
+        """Explicit features (plus optional pre-structured tabular cols), masks, names, and Z."""
+
+        import torch
 
         from oci.longitudinal.multimodal_pfn import assemble_explicit_features_from_precomputed
 
@@ -733,7 +866,7 @@ class MultimodalTabularPFNMethod:
         report = cohort_feature_report(pre, self.model.feature_cfg)
         if report is not None:
             self.reports[inputs.spec.cohort_id] = report
-        X_ctx, X_q, _ = assemble_explicit_features_from_precomputed(
+        X_ctx, X_q, exp_names = assemble_explicit_features_from_precomputed(
             pre, 0, n, n, total, self.model.feature_cfg, include_struct=not notes_only
         )
         note_stream = pre.note_stream
@@ -742,6 +875,28 @@ class MultimodalTabularPFNMethod:
             self.model, rows, note_stream, n, total - n, notes_only=notes_only,
             uses_note_stream=self.uses_note_stream,
         )
+        X_tab_c, X_tab_q, M_tab_c, M_tab_q, tab_names, tab_sources = _extract_extra_tabular(
+            inputs, small_p_fixes=bool(self.model.tabular_head.cfg.small_p_fixes)
+        )
+        M_ctx: np.ndarray | None = None
+        M_q: np.ndarray | None = None
+        if X_tab_c is not None:
+            X_ctx_np, X_q_np = _numpy(X_ctx), _numpy(X_q)
+            M_ctx = np.hstack([M_tab_c, (~np.isfinite(X_ctx_np)).astype(np.float32)])
+            M_q = np.hstack([M_tab_q, (~np.isfinite(X_q_np)).astype(np.float32)])
+            X_ctx = torch.from_numpy(np.hstack([X_tab_c, X_ctx_np]))
+            X_q = torch.from_numpy(np.hstack([X_tab_q, X_q_np]))
+            names = [*tab_names, *exp_names]
+            sources = [*tab_sources, *exp_names]
+        else:
+            names = list(exp_names)
+            sources = list(exp_names)
+        return X_ctx, X_q, Z_ctx, Z_q, M_ctx, M_q, names, sources
+
+    def features(self, inputs: CohortInputs):
+        """Explicit features and learned columns (``None`` when the hybrid head does not apply)."""
+
+        X_ctx, X_q, Z_ctx, Z_q, _, _, _, _ = self.features_with_metadata(inputs)
         return X_ctx, X_q, Z_ctx, Z_q
 
     def cohort_report(self, cohort_id: str) -> dict[str, Any] | None:
@@ -749,20 +904,46 @@ class MultimodalTabularPFNMethod:
 
         return self.reports.pop(cohort_id, None)
 
-    def _predictor(self, n_explicit: int | None):
-        return multimodal_pfn_predictor(self.model, n_explicit, inference_batch_size=self.inference_batch_size)
+    def _predictor(
+        self,
+        n_explicit: int | None,
+        *,
+        outcome_type: str = "binary",
+        role_hints: np.ndarray | None = None,
+    ):
+        return multimodal_pfn_predictor(
+            self.model,
+            n_explicit,
+            inference_batch_size=self.inference_batch_size,
+            outcome_type=outcome_type,
+            role_hints=role_hints,
+        )
 
     def predict(self, inputs: CohortInputs) -> list[CohortPrediction]:
-        X_ctx, X_q, Z_ctx, Z_q = self.features(inputs)
+        X_ctx, X_q, Z_ctx, Z_q, M_ctx, M_q, names, sources = self.features_with_metadata(inputs)
+        hints = _resolve_inputs_role_hints(inputs, names, sources)
         if Z_ctx is None:
-            predictor = self._predictor(None)
+            predictor = self._predictor(None, outcome_type=inputs.outcome_type, role_hints=hints)
             Xc, Xq = _numpy(X_ctx), _numpy(X_q)
+            Mc, Mq = M_ctx, M_q
         else:
-            predictor = self._predictor(X_ctx.shape[1])
+            predictor = self._predictor(
+                X_ctx.shape[1], outcome_type=inputs.outcome_type, role_hints=hints
+            )
             Xc = np.hstack([_numpy(X_ctx), _numpy(Z_ctx)])
             Xq = np.hstack([_numpy(X_q), _numpy(Z_q)])
+            if M_ctx is not None:
+                d_l = int(Z_ctx.shape[1])
+                Mc = np.hstack([M_ctx, np.zeros((len(M_ctx), d_l), dtype=np.float32)])
+                Mq = np.hstack([M_q, np.zeros((len(M_q), d_l), dtype=np.float32)])
+            else:
+                Mc = Mq = None
         del X_ctx, X_q, Z_ctx, Z_q
-        return [_prediction(predictor, Xc, Xq, inputs, self.name, self.crossfit_folds)]
+        return [
+            _prediction(
+                predictor, Xc, Xq, inputs, self.name, self.crossfit_folds, M_ctx=Mc, M_q=Mq
+            )
+        ]
 
 
 def sparse_tabular_causal_pfn(*, name: str, **kwargs) -> SparseTabularCausalPFNMethod:

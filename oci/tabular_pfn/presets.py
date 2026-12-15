@@ -81,6 +81,33 @@ _ROUND01_RUN = {**_BASE_RUN, "context_size": 20_000, "eval_large_context_size": 
 ROUND01_LIBRARY = "benchmarks/prior_rounds/library/round_01.json"
 
 PRESETS: dict[str, dict] = {
+    "SparseTabularCausalPFN_multi_outcome_v1": {
+        "description": "Multi-outcome SparseTabularCausalPFN supporting binary (50%), continuous (25%), "
+        "and Cox time-to-event (25%) outcomes, user-designated confounder/modifier candidate hints "
+        "(50% partial/noisy hint training), and scale-normalized balanced CATE + ARD CATE supervision.",
+        "checkpoint": "final",
+        "run": _ROUND01_RUN,
+        "prior": {
+            **_PRIOR_8_FAMILY,
+            "library_path": ROUND01_LIBRARY,
+            "continuous_outcome_prob": 0.25,
+            "survival_outcome_prob": 0.25,
+            "role_hint_prob": 0.50,
+        },
+        "model": {
+            **_BASE_MODEL,
+            "loo_mode": "exact",
+            "loo_max_leverage": 0.98,
+            "zero_x2_binary": True,
+            "small_p_fixes": True,
+            "enable_multi_outcome": True,
+            "enable_role_hints": True,
+            "cate_loss_normalize": True,
+            "cate_loss_type": "rmse_mse",
+            "cate_loss_weight": 3.0,
+            "ard_cate_loss_weight": 0.8,
+        },
+    },
     "SparseTabularCausalPFN_programs_round01": {
         "description": "SparseTabularCausalPFN on the round-1 program library (grammar programs, named "
         "small-P programs, and the eight legacy families with the 2026-12-09 prior settings), with the "
@@ -134,8 +161,22 @@ def get_preset(name: str) -> dict:
 #: Config fields added after presets were first recorded, with their defaults. A resolved
 #: preset that holds a field's default leaves it out of :func:`preset_sha256`.
 HASH_OMIT_AT_DEFAULT = {
-    "prior": {"presence_modality_blocks": False, "library_path": None},
-    "model": {"small_p_fixes": False, "small_p_em_min_features": 8},
+    "prior": {
+        "presence_modality_blocks": False,
+        "library_path": None,
+        "continuous_outcome_prob": 0.0,
+        "survival_outcome_prob": 0.0,
+        "role_hint_prob": 0.0,
+    },
+    "model": {
+        "small_p_fixes": False,
+        "small_p_em_min_features": 8,
+        "enable_multi_outcome": False,
+        "enable_role_hints": False,
+        "cate_loss_normalize": False,
+        "cate_loss_type": "mse",
+        "ard_cate_loss_weight": 0.0,
+    },
 }
 
 
@@ -159,6 +200,7 @@ PRIOR_FLAGS = (
     "min_features", "max_features", "null_hte_prob", "instrument_prob", "unmeasured_conf_prob",
     "extraction_noise_prob", "fragmented_dup_prob", "collider_prob", "dense_conf_prob", "mnar_prob",
     "rd_scale_prob", "rct_prob", "max_treatment_logit_std", "presence_modality_blocks", "library_path",
+    "continuous_outcome_prob", "survival_outcome_prob", "role_hint_prob",
 )
 
 

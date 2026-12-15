@@ -49,6 +49,7 @@ from .covariates import generate_columns, uses_log1p
 from .expr import OPS, evaluate, iter_refs
 from .numeric import expit, inverse_link, rd_base, solve_intercept
 from .schema import (
+    BINARY_LINKS,
     CELLS,
     COLUMN_TYPES,
     CONST_PARAM,
@@ -75,6 +76,7 @@ from .schema import (
     TARGET_PARAMS,
     WEIGHT_PARAM,
     ProgramError,
+    link_outcome_type,
 )
 
 _TOP_KEYS = frozenset({"schema", "kind", "cell", "columns", "factors", "requires", "treatment",
@@ -367,14 +369,37 @@ def effect_size_relevant(regime: str, effect_root_const: bool) -> bool:
 def _norm_targets(targets: Any, link: str, exprs: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
     if not isinstance(targets, Mapping):
         raise ProgramError("targets must be a dict")
-    _check_keys(targets, ("treat_rate", "control_risk", "regime"),
-                ("effect_size", "treat_strength", "outcome_strength", "hte_ratio"), "targets")
-    regime = targets["regime"]
-    if regime not in REGIMES:
-        raise ProgramError(f"targets: regime must be one of {REGIMES}, got {regime!r}")
-    out: dict[str, Any] = {"regime": regime}
-    for key in ("treat_rate", "control_risk"):
-        out[key] = TARGET_PARAMS[key].quantize(targets[key], "targets")
+    if link in BINARY_LINKS:
+        _check_keys(targets, ("treat_rate", "control_risk", "regime"),
+                    ("effect_size", "treat_strength", "outcome_strength", "hte_ratio"), "targets")
+        regime = targets["regime"]
+        if regime not in REGIMES:
+            raise ProgramError(f"targets: regime must be one of {REGIMES}, got {regime!r}")
+        out: dict[str, Any] = {"regime": regime}
+        for key in ("treat_rate", "control_risk"):
+            out[key] = TARGET_PARAMS[key].quantize(targets[key], "targets")
+    elif link == "identity":
+        _check_keys(targets, ("treat_rate", "regime"),
+                    ("control_mean", "noise_sd", "effect_size", "treat_strength",
+                     "outcome_strength", "hte_ratio"), "targets")
+        regime = targets["regime"]
+        if regime not in REGIMES:
+            raise ProgramError(f"targets: regime must be one of {REGIMES}, got {regime!r}")
+        out = {"regime": regime, "treat_rate": TARGET_PARAMS["treat_rate"].quantize(targets["treat_rate"], "targets")}
+        for key in ("control_mean", "noise_sd"):
+            spec = TARGET_PARAMS[key]
+            out[key] = spec.quantize(targets.get(key, spec.default), "targets")
+    else:  # link == "cox"
+        _check_keys(targets, ("treat_rate", "regime"),
+                    ("event_rate", "weibull_shape", "censor_dependence", "effect_size",
+                     "treat_strength", "outcome_strength", "hte_ratio"), "targets")
+        regime = targets["regime"]
+        if regime not in REGIMES:
+            raise ProgramError(f"targets: regime must be one of {REGIMES}, got {regime!r}")
+        out = {"regime": regime, "treat_rate": TARGET_PARAMS["treat_rate"].quantize(targets["treat_rate"], "targets")}
+        for key in ("event_rate", "weibull_shape", "censor_dependence"):
+            spec = TARGET_PARAMS[key]
+            out[key] = spec.quantize(targets.get(key, spec.default), "targets")
     effect_const = exprs["effect"]["op"] == "const"
     relevant = {
         "treat_strength": exprs["treatment"]["op"] != "const",
@@ -570,26 +595,68 @@ def _mechanism(prog: Mapping[str, Any], columns: Mapping[str, np.ndarray], n: in
     e = propensity(alpha)
     link = prog["link"]
     lin_y = float(tg.get("outcome_strength", 1.0)) * s["outcome"]
-
-    def control(b: float) -> np.ndarray:
-        return rd_base(lin_y + b) if link == "rd" else inverse_link(link, lin_y + b)
-
-    beta = solve_intercept(lambda b: float(control(b).mean()), float(tg["control_risk"]))
-    p0 = control(beta)
     regime = tg["regime"]
     if regime == "null":
         tau = np.zeros(n)
     else:
         d0, d1 = regime_deltas(regime, float(tg.get("hte_ratio", 0.0)))
         tau = float(tg.get("effect_size", 0.0)) * (d0 + d1 * s["effect"])
-    if link == "rd":
-        p1 = np.clip(p0 + tau, *RD_CLIP)
-    else:
-        p1 = inverse_link(link, lin_y + beta + tau)
+
+    if link in BINARY_LINKS:
+        def control(b: float) -> np.ndarray:
+            return rd_base(lin_y + b) if link == "rd" else inverse_link(link, lin_y + b)
+
+        beta = solve_intercept(lambda b: float(control(b).mean()), float(tg["control_risk"]))
+        p0 = control(beta)
+        if link == "rd":
+            p1 = np.clip(p0 + tau, *RD_CLIP)
+        else:
+            p1 = inverse_link(link, lin_y + beta + tau)
+        t = rng.random(n) < e
+        y = rng.random(n) < np.where(t, p1, p0)
+        return {"s": s, "e": e, "p0": p0, "p1": p1, "tau": tau, "t": t, "y": y,
+                "alpha": float(alpha), "beta": float(beta), "outcome_type": "binary"}
+
+    if link == "identity":
+        c_mean = float(tg.get("control_mean", 0.0))
+        noise_sd = float(tg.get("noise_sd", 1.0))
+        p0 = c_mean + lin_y
+        p1 = p0 + tau
+        t = rng.random(n) < e
+        y = np.where(t, p1, p0) + noise_sd * rng.standard_normal(n)
+        return {"s": s, "e": e, "p0": p0, "p1": p1, "tau": tau, "t": t, "y": y,
+                "alpha": float(alpha), "beta": float(c_mean), "outcome_type": "continuous"}
+
+    # link == "cox": Weibull proportional hazards with single absorbing event and
+    # conditionally independent right-censoring (C _|_ T_event | X, A).
+    k_shape = float(tg.get("weibull_shape", 1.2))
+    ev_target = float(tg.get("event_rate", 0.55))
+    c_dep = float(tg.get("censor_dependence", 0.0))
     t = rng.random(n) < e
-    y = rng.random(n) < np.where(t, p1, p0)
-    return {"s": s, "e": e, "p0": p0, "p1": p1, "tau": tau, "t": t, "y": y,
-            "alpha": float(alpha), "beta": float(beta)}
+    eta0_raw = lin_y
+    eta1_raw = lin_y + tau
+    eta_obs_raw = np.where(t, eta1_raw, eta0_raw)
+    shift = float(np.mean(eta_obs_raw))
+    eta0 = eta0_raw - shift
+    eta1 = eta1_raw - shift
+    eta_obs = eta_obs_raw - shift
+    c_lin = np.clip(c_dep * (0.6 * s["outcome"] - 0.4 * s["treatment"]), -6.0, 6.0)
+    b_cens = solve_intercept(
+        lambda b: float(expit(eta_obs - c_lin + k_shape * b).mean()),
+        ev_target,
+    )
+    u_ev = np.clip(rng.random(n), 1e-12, 1.0 - 1e-12)
+    u_c = np.clip(rng.random(n), 1e-12, 1.0 - 1e-12)
+    t_ev = (-np.log(u_ev) / np.exp(np.clip(eta_obs, -15.0, 15.0))) ** (1.0 / k_shape)
+    t_c = np.exp(b_cens) * ((-np.log(u_c) / np.exp(c_lin)) ** (1.0 / k_shape))
+    obs_time = np.maximum(np.minimum(t_ev, t_c), 1e-6)
+    obs_event = (t_ev <= t_c).astype(np.float64)
+    if float(obs_event.sum()) < 2.0:
+        earliest = np.argsort(obs_time)[: min(2, n)]
+        obs_event[earliest] = 1.0
+    return {"s": s, "e": e, "p0": eta0, "p1": eta1, "tau": tau, "t": t, "y": obs_time,
+            "time": obs_time, "event": obs_event,
+            "alpha": float(alpha), "beta": float(-shift), "outcome_type": "survival"}
 
 
 def _is_null_hte(prog: Mapping[str, Any], s_effect: np.ndarray) -> bool:
@@ -681,6 +748,7 @@ def simulate(program: Mapping[str, Any], n: int, rng: np.random.Generator | int 
     y0 = mech["p0"].astype(np.float32)
     y1 = mech["p1"].astype(np.float32)
     used = sorted({c["missing"]["mechanism"] for c in cols if c["role"] != "latent"} - {"none"})
+    outcome_type = mech["outcome_type"]
     meta = {
         "family": "program",
         "program_sha256": program_sha256(program),
@@ -695,7 +763,9 @@ def simulate(program: Mapping[str, Any], n: int, rng: np.random.Generator | int 
         "n_latent": int(sum(1 for c in cols if c["role"] == "latent")),
         "is_null_hte": bool(_is_null_hte(prog, mech["s"]["effect"])),
         "link": prog["link"],
-        "scale": {"logit": "logOR", "rd": "RD"}.get(prog["link"], prog["link"]),
+        "scale": {"logit": "logOR", "rd": "RD", "identity": "continuous", "cox": "logHR"}.get(
+            prog["link"], prog["link"]
+        ),
         "regime": prog["targets"]["regime"],
         "cell": prog["cell"],
         "missingness": ",".join(used) if used else "none",
@@ -703,7 +773,11 @@ def simulate(program: Mapping[str, Any], n: int, rng: np.random.Generator | int 
         "declared_roles": declared,
         "intercepts": {"treatment": mech["alpha"], "outcome": mech["beta"]},
     }
-    return {
+    if outcome_type != "binary":
+        meta["outcome_type"] = outcome_type
+    if outcome_type == "survival":
+        meta["event_rate_realized"] = float(mech["event"].mean())
+    out = {
         "X": X,
         "M": M,
         "t": mech["t"].astype(np.float32),
@@ -715,6 +789,10 @@ def simulate(program: Mapping[str, Any], n: int, rng: np.random.Generator | int 
         "roles": roles,
         "meta": meta,
     }
+    if outcome_type == "survival":
+        out["time"] = mech["time"].astype(np.float32)
+        out["event"] = mech["event"].astype(np.float32)
+    return out
 
 
 def simulate_on_records(program: Mapping[str, Any], records: Mapping[str, Any],
@@ -757,19 +835,29 @@ def simulate_on_records(program: Mapping[str, Any], records: Mapping[str, Any],
     if n < 2:
         raise ProgramError("simulate_on_records needs at least 2 rows")
     mech = _mechanism(prog, columns, n, rng, log1p_cols)
-    return {
+    outcome_type = mech["outcome_type"]
+    y_arr = mech["y"].astype(np.int8) if outcome_type == "binary" else mech["y"].astype(np.float64)
+    meta: dict[str, Any] = {
+        "program_sha256": program_sha256(program),
+        "tag": str((prog.get("meta") or {}).get("tag", "")),
+        "intercepts": {"treatment": mech["alpha"], "outcome": mech["beta"]},
+        "achieved": {"treat_rate": float(mech["e"].mean()), "control_risk": float(mech["p0"].mean()),
+                     "ate": float((mech["p1"] - mech["p0"]).mean())},
+        "is_null_hte": bool(_is_null_hte(prog, mech["s"]["effect"])),
+    }
+    if outcome_type != "binary":
+        meta["outcome_type"] = outcome_type
+    out = {
         "t": mech["t"].astype(np.int8),
-        "y": mech["y"].astype(np.int8),
+        "y": y_arr,
         "true_propensity": mech["e"],
         "true_y0": mech["p0"],
         "true_y1": mech["p1"],
         "true_ite": mech["p1"] - mech["p0"],
-        "meta": {
-            "program_sha256": program_sha256(program),
-            "tag": str((prog.get("meta") or {}).get("tag", "")),
-            "intercepts": {"treatment": mech["alpha"], "outcome": mech["beta"]},
-            "achieved": {"treat_rate": float(mech["e"].mean()), "control_risk": float(mech["p0"].mean()),
-                         "ate": float((mech["p1"] - mech["p0"]).mean())},
-            "is_null_hte": bool(_is_null_hte(prog, mech["s"]["effect"])),
-        },
+        "meta": meta,
     }
+    if outcome_type == "survival":
+        out["time"] = mech["time"].astype(np.float64)
+        out["event"] = mech["event"].astype(np.int8)
+        meta["achieved"]["event_rate"] = float(mech["event"].mean())
+    return out

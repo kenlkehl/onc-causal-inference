@@ -90,6 +90,7 @@ import numpy as np
 from .expr import LEAF_OPS, OPS, OpSpec
 from .program import canonicalize, effect_size_relevant
 from .schema import (
+    BINARY_LINKS,
     COLUMN_TYPES,
     CONST_PARAM,
     FACTOR_PARAMS,
@@ -477,10 +478,18 @@ class _Regime:
             self.miss_strength = _Grid(spec["strength"], MISSING_PARAMS["strength"], f"{where}.strength")
 
     def _init_targets(self, spec: Any, where: str) -> None:
-        keys = ("treat_rate", "control_risk", "treat_strength", "outcome_strength", "effect_size",
-                "effect_size_rd", "hte_ratio")
-        _keys(spec, ("treat_rate", "control_risk", "treat_strength", "outcome_strength"), keys, where)
+        keys = ("treat_rate", "control_risk", "control_mean", "noise_sd", "event_rate",
+                "weibull_shape", "censor_dependence", "treat_strength", "outcome_strength",
+                "effect_size", "effect_size_rd", "hte_ratio")
+        req = ["treat_rate", "treat_strength", "outcome_strength"]
+        if set(self.link) & set(BINARY_LINKS):
+            req.append("control_risk")
+        _keys(spec, tuple(req), keys, where)
         need: set[str] = set()
+        if "identity" in self.link:
+            need.update(("control_mean", "noise_sd"))
+        if "cox" in self.link:
+            need.update(("event_rate", "weibull_shape", "censor_dependence"))
         effect_regimes = set(self.effect_regime) - {"null"}
         if effect_regimes and set(self.link) - {"rd"}:
             need.add("effect_size")
@@ -652,8 +661,16 @@ class _Regime:
             else:
                 exprs[slot] = self._sample_expr(draws, eligible, 0, False, rng)
         targets: dict[str, Any] = {"regime": regime,
-                                   "treat_rate": self.targets["treat_rate"].sample(rng),
-                                   "control_risk": self.targets["control_risk"].sample(rng)}
+                                   "treat_rate": self.targets["treat_rate"].sample(rng)}
+        if link in BINARY_LINKS:
+            targets["control_risk"] = self.targets["control_risk"].sample(rng)
+        elif link == "identity":
+            targets["control_mean"] = self.targets["control_mean"].sample(rng)
+            targets["noise_sd"] = self.targets["noise_sd"].sample(rng)
+        else:  # cox
+            targets["event_rate"] = self.targets["event_rate"].sample(rng)
+            targets["weibull_shape"] = self.targets["weibull_shape"].sample(rng)
+            targets["censor_dependence"] = self.targets["censor_dependence"].sample(rng)
         if exprs["treatment"]["op"] != "const":
             targets["treat_strength"] = self.targets["treat_strength"].sample(rng)
         if exprs["outcome"]["op"] != "const":
@@ -798,8 +815,9 @@ class _Regime:
             comp["expressions"] += _dm_logp(st.dirs, self.dir_alpha)
         comp["params"] += st.params
         tg = prog["targets"]
-        for key in ("treat_rate", "control_risk", "treat_strength", "outcome_strength", "effect_size",
-                    "hte_ratio"):
+        for key in ("treat_rate", "control_risk", "control_mean", "noise_sd", "event_rate",
+                    "weibull_shape", "censor_dependence", "treat_strength", "outcome_strength",
+                    "effect_size", "hte_ratio"):
             if key not in tg:
                 continue
             gkey = "effect_size_rd" if key == "effect_size" and prog["link"] == "rd" else key
@@ -874,8 +892,9 @@ class _Regime:
             comp["expressions"] += _dm_logp(st.dirs, self.dir_alpha)
         comp["params"] += st.params
         tg = prog["targets"]
-        for key in ("treat_rate", "control_risk", "treat_strength", "outcome_strength", "effect_size",
-                    "hte_ratio"):
+        for key in ("treat_rate", "control_risk", "control_mean", "noise_sd", "event_rate",
+                    "weibull_shape", "censor_dependence", "treat_strength", "outcome_strength",
+                    "effect_size", "hte_ratio"):
             if key not in tg:
                 continue
             gkey = "effect_size_rd" if key == "effect_size" and prog["link"] == "rd" else key

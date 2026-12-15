@@ -19,9 +19,20 @@ GRAMMAR_SCHEMA = "causal_grammar_v1"
 
 KINDS = ("tabular", "record")
 CELLS = ("primary", "secondary_latent", "secondary_positivity")
-LINKS = ("logit", "cloglog", "probit", "rd")
+BINARY_LINKS = ("logit", "cloglog", "probit", "rd")
+CONTINUOUS_LINKS = ("identity",)
+SURVIVAL_LINKS = ("cox",)
+LINKS = (*BINARY_LINKS, *CONTINUOUS_LINKS, *SURVIVAL_LINKS)
 REGIMES = ("benefit", "harm", "crossover", "null")
 SLOTS = ("treatment", "outcome", "effect")
+
+
+def link_outcome_type(link: str) -> str:
+    if link in CONTINUOUS_LINKS:
+        return "continuous"
+    if link in SURVIVAL_LINKS:
+        return "survival"
+    return "binary"
 
 #: Declared column roles, in canonical column order.
 ROLES = ("confounder", "dual", "modifier", "prognostic", "instrument", "noise", "latent")
@@ -207,6 +218,16 @@ TARGET_PARAMS = {
                                          f"{RD_MAX_EFFECT_SIZE:g}, for link rd)"),
     "hte_ratio": ParamSpec("hte_ratio", "float", 0.05, 3.0, 0.05, default=0.5,
                            description="heterogeneity SD relative to the mean effect (benefit/harm)"),
+    "control_mean": ParamSpec("control_mean", "float", -100.0, 100.0, 0.1, default=0.0,
+                              description="mean control-arm outcome for link identity"),
+    "noise_sd": ParamSpec("noise_sd", "float", 0.1, 10.0, 0.05, default=1.0,
+                          description="residual outcome noise SD for link identity"),
+    "event_rate": ParamSpec("event_rate", "float", 0.15, 0.90, 0.01, default=0.55,
+                            description="target marginal observed event fraction for link cox"),
+    "weibull_shape": ParamSpec("weibull_shape", "float", 0.5, 3.0, 0.05, default=1.2,
+                               description="Weibull baseline hazard shape k for link cox"),
+    "censor_dependence": ParamSpec("censor_dependence", "float", 0.0, 1.0, 0.05, default=0.0,
+                                   description="covariate-dependent right-censoring strength for link cox"),
 }
 
 WEIGHT_PARAM = ParamSpec("w", "float", -5.0, 5.0, 0.05, nonzero=True, description="term weight")

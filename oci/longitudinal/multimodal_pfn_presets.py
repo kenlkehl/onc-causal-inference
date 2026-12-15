@@ -251,6 +251,19 @@ PRESETS["MultimodalTabularPFN_programs_round01"] = {
     },
 }
 
+PRESETS["MultimodalTabularPFN_multi_outcome_v1"] = {
+    "description": (
+        "Multi-outcome (binary, continuous, Cox single-absorbing-event survival) and role-hint-aware "
+        "MultimodalTabularPFN initialized from SparseTabularCausalPFN_multi_outcome_v1, inheriting "
+        "its normalized CATE loss balance, multi-outcome prior mixture, and role-hint conditioning "
+        "across Streams A, B, C, and tabular replay."
+    ),
+    "train": {
+        **PRESETS["MultimodalTabularPFN_programs_round01"]["train"],
+        "tabular_init_dir": "artifacts/SparseTabularCausalPFN_multi_outcome_v1",
+    },
+}
+
 
 def get_preset(name: str) -> dict:
     """A deep copy of preset ``name`` with its ``name`` filled in."""

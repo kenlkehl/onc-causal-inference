@@ -1227,6 +1227,8 @@ class RichRecordsEpisodeStore:
             return {
                 "true_prop": arrs[0], "p0": arrs[1], "p1": arrs[2],
                 "t": np.asarray(sim["t"], dtype=np.float32), "y": np.asarray(sim["y"], dtype=np.float32),
+                "event": np.asarray(sim["event"], dtype=np.float32) if "event" in sim else None,
+                "outcome_type": str(sim["meta"].get("outcome_type", "binary")),
                 "is_null_hte": bool(sim["meta"]["is_null_hte"]),
                 "program_kind": kind, "program_label": label,
                 "program_sha256": source_sha or str(sim["meta"]["program_sha256"]),
@@ -1274,6 +1276,8 @@ class RichRecordsEpisodeStore:
         include_structured_rows: bool = True,
         host_note_stream: bool = False,
         capture_prob: float = 0.0,
+        continuous_outcome_prob: float = 0.0,
+        survival_outcome_prob: float = 0.0,
     ) -> Callable[[], dict[str, Any]] | None:
         """Prepare the CPU portion, returning a device projection or None if no program binds.
 
@@ -1342,6 +1346,41 @@ class RichRecordsEpisodeStore:
         dgp = self._program_outcomes(sel, col_idx, lib_rng, tabular_sampler, record_programs, record_program_prob)
         if dgp is None:
             return None
+        if dgp.get("outcome_type", "binary") == "binary" and (
+            continuous_outcome_prob > 0.0 or survival_outcome_prob > 0.0
+        ):
+            from oci.tabular_pfn.prior import PriorConfig, convert_study_outcome, sample_outcome_type
+
+            out_rng = np.random.default_rng([int(seed) & 0xFFFFFFFF, 0x52494348])
+            otype = sample_outcome_type(
+                PriorConfig(
+                    continuous_outcome_prob=float(continuous_outcome_prob),
+                    survival_outcome_prob=float(survival_outcome_prob),
+                ),
+                out_rng,
+            )
+            if otype != "binary":
+                conv = convert_study_outcome(
+                    {
+                        "t": dgp["t"],
+                        "y": dgp["y"],
+                        "true_propensity": dgp["true_prop"],
+                        "true_y0": dgp["p0"],
+                        "true_y1": dgp["p1"],
+                        "true_ite": dgp["p1"] - dgp["p0"],
+                        "meta": {"is_null_hte": dgp["is_null_hte"]},
+                    },
+                    otype,
+                    out_rng,
+                )
+                dgp = {
+                    **dgp,
+                    "p0": conv["true_y0"].astype(np.float64),
+                    "p1": conv["true_y1"].astype(np.float64),
+                    "y": conv["y"].astype(np.float32),
+                    "event": conv.get("event"),
+                    "outcome_type": otype,
+                }
 
         # 4. Capture is downstream of the DGP. A separate RNG also preserves paired draws.
         if obs_mode_override is not None:
@@ -1443,8 +1482,19 @@ class RichRecordsEpisodeStore:
             lengths = arrays["ix"]["kept_len"]
             units_kept, no_notes = lengths.sum(), (lengths == 0).sum()
             del arrays
-            true_y0, true_y1 = dgp["p0"].astype(np.float32), dgp["p1"].astype(np.float32)
-            return {
+            otype = str(dgp.get("outcome_type", "binary"))
+            true_y0 = dgp["p0"].astype(np.float32)
+            true_y1 = dgp["p1"].astype(np.float32)
+            y_ctx_np = dgp["y"][:eff_ctx]
+            t0_q_np = true_y0[eff_ctx:]
+            t1_q_np = true_y1[eff_ctx:]
+            ev_ctx_np = dgp.get("event")[:eff_ctx] if dgp.get("event") is not None else None
+            if otype == "survival":
+                eta_obs_ctx = np.where(dgp["t"][:eff_ctx] > 0.5, true_y1[:eff_ctx], true_y0[:eff_ctx])
+                shift = float(eta_obs_ctx.mean())
+                t0_q_np = t0_q_np - shift
+                t1_q_np = t1_q_np - shift
+            out = {
                 "X_ctx": X_ctx,
                 "X_q": X_q,
                 "note_stream_ctx": ns_ctx,
@@ -1452,11 +1502,11 @@ class RichRecordsEpisodeStore:
                 "rows_ctx": rows_ctx,
                 "rows_q": rows_q,
                 "t_ctx": torch.from_numpy(dgp["t"][:eff_ctx]).to(dev),
-                "y_ctx": torch.from_numpy(dgp["y"][:eff_ctx]).to(dev),
-                "true_y0_q": torch.from_numpy(true_y0[eff_ctx:]).to(dev),
-                "true_y1_q": torch.from_numpy(true_y1[eff_ctx:]).to(dev),
+                "y_ctx": torch.from_numpy(y_ctx_np).to(dev),
+                "true_y0_q": torch.from_numpy(t0_q_np).to(dev),
+                "true_y1_q": torch.from_numpy(t1_q_np).to(dev),
                 "true_prop_q": torch.from_numpy(dgp["true_prop"][eff_ctx:].astype(np.float32)).to(dev),
-                "true_ite_q": (true_y1 - true_y0)[eff_ctx:],
+                "true_ite_q": (t1_q_np - t0_q_np),
                 "kept": kept,
                 "sel": sel,
                 "meta": {
@@ -1469,6 +1519,7 @@ class RichRecordsEpisodeStore:
                     "no_notes": float(no_notes / n_tot),
                     "obs_mode": obs_mode,
                     "thin_mode": thin_mode,
+                    "outcome_type": otype,
                     "dgp_mode": dgp["program_kind"],
                     "program_kind": dgp["program_kind"],
                     "program_label": dgp["program_label"],
@@ -1484,6 +1535,9 @@ class RichRecordsEpisodeStore:
                     "p": int(X_ctx.shape[1]),
                 },
             }
+            if ev_ctx_np is not None:
+                out["event_ctx"] = torch.from_numpy(ev_ctx_np).to(dev)
+            return out
 
         return project
 

@@ -20,7 +20,13 @@ from torch.nn import functional as F
 from oci.evaluation.cate_metrics import CohortPrediction, CohortTruth, score_cohorts, summarize
 
 from .distributed import SINGLE_PROCESS, TrainingGroup
-from .model import SparseTabularCausalPFN, TabularModelConfig, checkpoint_format_version
+from .model import (
+    ZERO_INIT_TABULAR_PREFIXES,
+    SparseTabularCausalPFN,
+    TabularModelConfig,
+    checkpoint_format_version,
+)
+from .outcomes import sample_training_role_hints
 from .prior import DGP_FAMILIES, ROLE_TO_ID, PriorConfig, sample_tabular_study
 
 #: Small-P monitor (runs when the prior has a program library): studies per evaluation and the
@@ -102,7 +108,11 @@ def flatten_eval_metrics(ev: dict, prefix: str = "eval_") -> dict:
     for k, v in ev.items():
         if isinstance(v, (int, float)) and not isinstance(v, bool):
             row[f"{prefix}{k}"] = v
-    for group, label in (("by_family", "by_family"), ("by_p_bucket", "by_p")):
+    for group, label in (
+        ("by_family", "by_family"),
+        ("by_p_bucket", "by_p"),
+        ("by_outcome_type", "by_outcome"),
+    ):
         for name, metrics in (ev.get(group) or {}).items():
             for k, v in metrics.items():
                 if isinstance(v, (int, float)) and not isinstance(v, bool):
@@ -184,12 +194,16 @@ def file_sha256(path: str | Path) -> str:
 
 
 def load_warm_start_weights(model: SparseTabularCausalPFN, state_dict: dict) -> None:
-    """Load ``state_dict`` into ``model`` when every parameter and buffer has the same name and
-    shape; otherwise raise ``ValueError`` listing the differences (the run's own config,
-    including numerics flags such as ``small_p_fixes``, ``loo_mode``, or ``zero_x2_binary``,
-    is kept)."""
+    """Load ``state_dict`` into ``model`` when every core parameter and buffer matches in name
+    and shape; opt-in zero-initialized multi-outcome / role-hint modules listed in
+    :data:`ZERO_INIT_TABULAR_PREFIXES` may be absent in older binary checkpoints and stay at
+    their zero initialization."""
     target = model.state_dict()
-    missing = sorted(set(target) - set(state_dict))
+    raw_missing = sorted(set(target) - set(state_dict))
+    allowed_missing = [
+        k for k in raw_missing if k.startswith(ZERO_INIT_TABULAR_PREFIXES)
+    ]
+    missing = [k for k in raw_missing if k not in allowed_missing]
     unexpected = sorted(set(state_dict) - set(target))
     shapes = sorted(
         f"{k}: source {tuple(state_dict[k].shape)} vs run {tuple(v.shape)}"
@@ -208,7 +222,13 @@ def load_warm_start_weights(model: SparseTabularCausalPFN, state_dict: dict) -> 
             "init_from checkpoint is not shape-compatible with this run's model config ("
             + "; ".join(parts) + "); warm starts need the same architecture fields"
         )
-    model.load_state_dict(state_dict, strict=True)
+    if allowed_missing:
+        merged = dict(state_dict)
+        for k in allowed_missing:
+            merged[k] = target[k].clone()
+        model.load_state_dict(merged, strict=True)
+    else:
+        model.load_state_dict(state_dict, strict=True)
 
 
 def _prior_library_sha256(prior: PriorConfig) -> str | None:
@@ -287,10 +307,17 @@ def _fast_loocv_ridge_np(
     return best_loo_pred, y_mean + Xt @ beta
 
 
-def _baseline_r_learner(X_ctx, t_ctx, y_ctx, X_q, *, screen_k: int | None = None):
+def _baseline_r_learner(
+    X_ctx,
+    t_ctx,
+    y_ctx,
+    X_q,
+    *,
+    screen_k: int | None = None,
+    outcome_type: str = "binary",
+    event_ctx: np.ndarray | None = None,
+):
     """Observational LOO-CV R-learner baseline (dense or top-K observationally screened)."""
-    Xc = np.nan_to_num(X_ctx.astype(np.float64), nan=0.0)
-    Xq = np.nan_to_num(X_q.astype(np.float64), nan=0.0)
     # Fill NaNs with context column means
     nan_c = ~np.isfinite(X_ctx)
     nan_q = ~np.isfinite(X_q)
@@ -305,10 +332,27 @@ def _baseline_r_learner(X_ctx, t_ctx, y_ctx, X_q, *, screen_k: int | None = None
     Xc = (Xc - mu) / sd
     Xq = (Xq - mu) / sd
 
+    if outcome_type == "survival" and event_ctx is not None:
+        from .outcomes import nelson_aalen_cumulative_hazard
+
+        H_na = nelson_aalen_cumulative_hazard(
+            torch.from_numpy(y_ctx.astype(np.float32)),
+            torch.from_numpy(event_ctx.astype(np.float32)),
+        ).numpy().astype(np.float64)
+        y_work = (event_ctx.astype(np.float64) - H_na) / np.maximum(H_na, 0.05)
+        y_scale = 1.0
+    elif outcome_type == "continuous":
+        y_f = y_ctx.astype(np.float64)
+        y_scale = max(float(y_f.std()), 1e-4)
+        y_work = (y_f - float(y_f.mean())) / y_scale
+    else:
+        y_work = y_ctx.astype(np.float64)
+        y_scale = 1.0
+
     if screen_k is not None and Xc.shape[1] > screen_k:
         # Strictly observational univariate screening on (T, Y)
         t_c = t_ctx - t_ctx.mean()
-        y_c = y_ctx - y_ctx.mean()
+        y_c = y_work - y_work.mean()
         rt = np.abs(Xc.T @ t_c) / np.maximum(np.linalg.norm(Xc, axis=0) * np.linalg.norm(t_c), 1e-8)
         ry = np.abs(Xc.T @ y_c) / np.maximum(np.linalg.norm(Xc, axis=0) * np.linalg.norm(y_c), 1e-8)
         top = np.argsort(-(rt + 2.0 * ry))[:screen_k]
@@ -316,10 +360,10 @@ def _baseline_r_learner(X_ctx, t_ctx, y_ctx, X_q, *, screen_k: int | None = None
         Xq = Xq[:, top]
 
     e_loo, _ = _fast_loocv_ridge_np(Xc, t_ctx.astype(np.float64), Xq)
-    m_loo, _ = _fast_loocv_ridge_np(Xc, y_ctx.astype(np.float64), Xq)
+    m_loo, _ = _fast_loocv_ridge_np(Xc, y_work, Xq)
     e_loo = np.clip(e_loo, 0.03, 0.97)
     w_res = t_ctx - e_loo
-    y_res = y_ctx - m_loo
+    y_res = y_work - m_loo
     sw = np.maximum(w_res * w_res, 1e-4)
     pseudo = np.clip(
         y_res / np.where(np.abs(w_res) > 1e-2, w_res, np.sign(w_res + 1e-9) * 1e-2), -5.0, 5.0
@@ -331,7 +375,11 @@ def _baseline_r_learner(X_ctx, t_ctx, y_ctx, X_q, *, screen_k: int | None = None
         sample_weight=sw,
         alphas=(10.0, 100.0, 500.0, 2000.0, 10000.0, 50000.0, 200000.0),
     )
-    return np.clip(tau_q, -0.95, 0.95)
+    if outcome_type == "binary":
+        return np.clip(tau_q, -0.95, 0.95)
+    if outcome_type == "continuous":
+        return tau_q * y_scale
+    return np.clip(tau_q, -4.0, 4.0)
 
 
 def save_tabular_checkpoint(
@@ -461,6 +509,8 @@ def evaluate_tabular(
     pb_wr: dict[str, list[float]] = {}
     pb_arm_sq: dict[str, list[np.ndarray]] = {}
     pb_auc: dict[str, list[float]] = {}
+    otype_norm_sq: dict[str, list[np.ndarray]] = {}
+    otype_wr: dict[str, list[float]] = {}
     study_groups: dict[str, tuple[str, str]] = {}
     structural_null: dict[str, bool] = {}
 
@@ -470,10 +520,19 @@ def evaluate_tabular(
         t = ep["t"]
         y = ep["y"]
         roles = ep["roles"]
+        otype = str(ep["meta"].get("outcome_type", "binary"))
         X_ctx, M_ctx, t_ctx, y_ctx = X[:context_size], M[:context_size], t[:context_size], y[:context_size]
         X_q, M_q = X[context_size:], M[context_size:]
-        t0_q = ep["true_y0"][context_size:]
-        t1_q = ep["true_y1"][context_size:]
+        ev_ctx = ep["event"][:context_size] if otype == "survival" else None
+        t0_q = ep["true_y0"][context_size:].copy()
+        t1_q = ep["true_y1"][context_size:].copy()
+        if otype == "survival":
+            eta_obs_ctx = np.where(
+                t_ctx > 0.5, ep["true_y1"][:context_size], ep["true_y0"][:context_size]
+            )
+            ctx_shift = float(eta_obs_ctx.mean())
+            t0_q = t0_q - ctx_shift
+            t1_q = t1_q - ctx_shift
         tcate_q = ep["true_ite"][context_size:]
         te_q = ep["true_propensity"][context_size:]
 
@@ -481,17 +540,30 @@ def evaluate_tabular(
         M_ctx_t = torch.from_numpy(M_ctx).to(device)
         t_ctx_t = torch.from_numpy(t_ctx).to(device)
         y_ctx_t = torch.from_numpy(y_ctx).to(device)
+        ev_ctx_t = None if ev_ctx is None else torch.from_numpy(ev_ctx).to(device)
         X_q_t = torch.from_numpy(X_q).to(device)
         M_q_t = torch.from_numpy(M_q).to(device)
 
         outcome_logits, prop_logits, scale, mem = model(
-            X_ctx_t, t_ctx_t, y_ctx_t, X_q_t, M_ctx=M_ctx_t, M_q=M_q_t
+            X_ctx_t,
+            t_ctx_t,
+            y_ctx_t,
+            X_q_t,
+            M_ctx=M_ctx_t,
+            M_q=M_q_t,
+            outcome_type=otype,
+            event_ctx=ev_ctx_t,
         )
         mean_risk, _ = model.risk_stats(outcome_logits, scale)
         p0, p1 = mean_risk.cpu().unbind(dim=1)
         p0_np, p1_np = p0.numpy(), p1.numpy()
         cate_np = p1_np - p0_np
         e_np = prop_logits.float().sigmoid().cpu().numpy()
+
+        norm_s = float(scale.outcome_norm_scale().item())
+        otype_norm_sq.setdefault(otype, []).append(((cate_np - tcate_q) / max(norm_s, 1e-4)) ** 2)
+        if not ep["meta"]["is_null_hte"] and cate_np.std() > 1e-8 and tcate_q.std() > 1e-8:
+            otype_wr.setdefault(otype, []).append(float(np.corrcoef(cate_np, tcate_q)[0, 1]))
 
         all_p0.append(p0_np)
         all_p1.append(p1_np)
@@ -547,10 +619,14 @@ def evaluate_tabular(
         if inst_mask.any():
             inst_ge.append(float(full_ge[inst_mask].mean()))
 
-        # Arm-mean baseline
-        y0_bar = float(y_ctx[t_ctx < 0.5].mean()) if (t_ctx < 0.5).any() else float(y_ctx.mean())
-        y1_bar = float(y_ctx[t_ctx > 0.5].mean()) if (t_ctx > 0.5).any() else float(y_ctx.mean())
-        arm_ep = np.full_like(tcate_q, y1_bar - y0_bar)
+        # Arm-mean baseline (or unadjusted Cox log-HR for survival)
+        if otype == "survival":
+            arm_diff = float((scale.rate[1] - scale.rate[0]).item())
+        else:
+            y0_bar = float(y_ctx[t_ctx < 0.5].mean()) if (t_ctx < 0.5).any() else float(y_ctx.mean())
+            y1_bar = float(y_ctx[t_ctx > 0.5].mean()) if (t_ctx > 0.5).any() else float(y_ctx.mean())
+            arm_diff = y1_bar - y0_bar
+        arm_ep = np.full_like(tcate_q, arm_diff)
         all_arm_cate.append(arm_ep)
         fam_arm_sq.setdefault(fam, []).append((arm_ep - tcate_q) ** 2)
         pb_arm_sq.setdefault(pb, []).append((arm_ep - tcate_q) ** 2)
@@ -559,11 +635,19 @@ def evaluate_tabular(
         if compute_baselines:
             # Dense Ridge only when P <= 600 (keep eval snappy); screened top-32 always runs
             if X_ctx.shape[1] <= 600:
-                all_ridge_cate.append(_baseline_r_learner(X_ctx, t_ctx, y_ctx, X_q, screen_k=None))
+                all_ridge_cate.append(
+                    _baseline_r_learner(
+                        X_ctx, t_ctx, y_ctx, X_q, screen_k=None, outcome_type=otype, event_ctx=ev_ctx
+                    )
+                )
                 harness_preds.append(
                     CohortPrediction(cohort_id=cohort, method="dense_ridge_r", cate=all_ridge_cate[-1])
                 )
-            all_screen_cate.append(_baseline_r_learner(X_ctx, t_ctx, y_ctx, X_q, screen_k=32))
+            all_screen_cate.append(
+                _baseline_r_learner(
+                    X_ctx, t_ctx, y_ctx, X_q, screen_k=32, outcome_type=otype, event_ctx=ev_ctx
+                )
+            )
             harness_preds.append(
                 CohortPrediction(cohort_id=cohort, method="screened_ridge_r", cate=all_screen_cate[-1])
             )
@@ -629,6 +713,15 @@ def evaluate_tabular(
         for name, _ in P_BUCKETS
         if name in pb_sq
     }
+    if len(otype_norm_sq) > 1 or any(k != "binary" for k in otype_norm_sq):
+        out["by_outcome_type"] = {
+            ot: {
+                "studies": len(sq_list),
+                "norm_cate_rmse": float(np.sqrt(np.mean(np.concatenate(sq_list)))),
+                "within_study_cate_pearson": float(np.mean(otype_wr[ot])) if otype_wr.get(ot) else 0.0,
+            }
+            for ot, sq_list in sorted(otype_norm_sq.items())
+        }
     scored = score_cohorts(harness_preds, harness_truths)
     # Additive risk-difference-scale null diagnostics (the keys above keep the structural flag).
     pfn_rows = [r for r in scored if r["method"] == "tabular_pfn"]
@@ -883,27 +976,75 @@ def run_tabular_training(
 
             model.train()
             optimizer.zero_grad(set_to_none=True)
-            acc = {"loss": 0.0, "outcome_loss": 0.0, "cate_loss": 0.0, "propensity_loss": 0.0, "role_loss": 0.0}
+            acc = {
+                "loss": 0.0,
+                "outcome_loss": 0.0,
+                "cate_loss": 0.0,
+                "propensity_loss": 0.0,
+                "role_loss": 0.0,
+                "ard_cate_loss": 0.0,
+                "outcome_kl": 0.0,
+                "cate_mse_raw": 0.0,
+                "cate_rmse_norm": 0.0,
+                "weighted_outcome": 0.0,
+                "weighted_cate": 0.0,
+                "weighted_ard_cate": 0.0,
+                "weighted_propensity": 0.0,
+                "weighted_role": 0.0,
+                "cate_loss_share": 0.0,
+            }
             p_list, n_list = [], []
 
-            for ep in episodes:
+            for ep_idx, ep in enumerate(episodes):
                 n_ctx = len(ep["t"]) - query_size
+                otype = str(ep["meta"].get("outcome_type", "binary"))
                 p_list.append(ep["meta"]["p"])
                 n_list.append(n_ctx)
                 X_ctx = torch.from_numpy(ep["X"][:n_ctx]).to(dev)
                 M_ctx = torch.from_numpy(ep["M"][:n_ctx]).to(dev)
                 t_ctx = torch.from_numpy(ep["t"][:n_ctx]).to(dev)
                 y_ctx = torch.from_numpy(ep["y"][:n_ctx]).to(dev)
+                ev_ctx = (
+                    torch.from_numpy(ep["event"][:n_ctx]).to(dev)
+                    if otype == "survival"
+                    else None
+                )
                 X_q = torch.from_numpy(ep["X"][n_ctx:]).to(dev)
                 M_q = torch.from_numpy(ep["M"][n_ctx:]).to(dev)
-                oracle = torch.from_numpy(
-                    np.stack([ep["true_y0"][n_ctx:], ep["true_y1"][n_ctx:]], axis=1)
-                ).to(dev)
+                t0_q_np = ep["true_y0"][n_ctx:]
+                t1_q_np = ep["true_y1"][n_ctx:]
+                if otype == "survival":
+                    eta_obs_ctx = np.where(
+                        ep["t"][:n_ctx] > 0.5, ep["true_y1"][:n_ctx], ep["true_y0"][:n_ctx]
+                    )
+                    ctx_shift = float(eta_obs_ctx.mean())
+                    t0_q_np = t0_q_np - ctx_shift
+                    t1_q_np = t1_q_np - ctx_shift
+                oracle = torch.from_numpy(np.stack([t0_q_np, t1_q_np], axis=1)).to(dev)
                 t_prop = torch.from_numpy(ep["true_propensity"][n_ctx:]).to(dev)
                 roles = torch.from_numpy(ep["roles"]).to(dev)
 
+                rh = None
+                if model.cfg.enable_role_hints and prior.role_hint_prob > 0.0:
+                    hint_rng = np.random.default_rng(
+                        (seed * 1_000_003 + step * 97 + group.rank * 31 + ep_idx) & 0xFFFFFFFF
+                    )
+                    rh_np = sample_training_role_hints(
+                        ep["roles"], hint_rng, prob=prior.role_hint_prob
+                    )
+                    if rh_np is not None:
+                        rh = torch.from_numpy(rh_np).to(dev)
+
                 out_logits, prop_logits, scale, mem = model(
-                    X_ctx, t_ctx, y_ctx, X_q, M_ctx=M_ctx, M_q=M_q
+                    X_ctx,
+                    t_ctx,
+                    y_ctx,
+                    X_q,
+                    M_ctx=M_ctx,
+                    M_q=M_q,
+                    outcome_type=otype,
+                    event_ctx=ev_ctx,
+                    role_hints=rh,
                 )
                 loss, comps = model.loss_components(
                     out_logits,
@@ -915,13 +1056,14 @@ def run_tabular_training(
                     nuis_screen_logits=mem.nuis_screen_logits,
                     mod_screen_logits=mem.mod_screen_logits,
                     true_roles=roles,
+                    ard_tau=mem.last_ard_tau,
                 )
                 if torch.isfinite(loss):
                     (loss / grad_accum_steps).backward()
                     acc["loss"] += float(loss.item()) / grad_accum_steps
                     for k, v in comps.items():
-                        acc[k] += float(v.item()) / grad_accum_steps
-                del ep, X_ctx, M_ctx, t_ctx, y_ctx, X_q, M_q, oracle, t_prop, roles
+                        acc[k] = acc.get(k, 0.0) + float(v.item()) / grad_accum_steps
+                del ep, X_ctx, M_ctx, t_ctx, y_ctx, ev_ctx, X_q, M_q, oracle, t_prop, roles, rh
                 del out_logits, prop_logits, scale, mem, loss, comps
             del episodes
 
@@ -1005,6 +1147,7 @@ def run_tabular_training(
                 msg = (
                     f"[step {step:4d}/{steps}] loss={row['loss']:.4f} "
                     f"(out={row['outcome_loss']:.3f} cate={row['cate_loss']:.4f} "
+                    f"cate_share={100.0 * row.get('cate_loss_share', 0.0):.1f}% "
                     f"prop={row['propensity_loss']:.3f} role={row['role_loss']:.3f}) "
                     f"N={row['mean_n_ctx']:.0f} P={row['mean_p']:.0f}"
                 )

@@ -3270,17 +3270,57 @@ class MMAIv23EpisodeStore:
             obs_mode = "hybrid"
 
         n_active_cont = int(np.sum(~valid_bin[np.unique(np.concatenate([c_loc, ht_locs]))]))
-        return {
+        otype = "binary"
+        event_ctx_t = None
+        y_ctx_np = y_obs[:eff_ctx]
+        t0_q_np = true_y0[eff_ctx:]
+        t1_q_np = true_y1[eff_ctx:]
+        ite_q_np = true_ite[eff_ctx:]
+        if prior is not None and (
+            getattr(prior, "continuous_outcome_prob", 0.0) > 0.0
+            or getattr(prior, "survival_outcome_prob", 0.0) > 0.0
+        ):
+            from oci.tabular_pfn.prior import convert_study_outcome, sample_outcome_type
+
+            otype = sample_outcome_type(prior, rng)
+            if otype != "binary":
+                conv = convert_study_outcome(
+                    {
+                        "t": t_obs,
+                        "y": y_obs,
+                        "true_propensity": true_prop,
+                        "true_y0": true_y0,
+                        "true_y1": true_y1,
+                        "true_ite": true_ite,
+                        "meta": {"is_null_hte": mode == "null_hte"},
+                    },
+                    otype,
+                    rng,
+                )
+                y_ctx_np = conv["y"][:eff_ctx]
+                t0_q_np = conv["true_y0"][eff_ctx:]
+                t1_q_np = conv["true_y1"][eff_ctx:]
+                ite_q_np = conv["true_ite"][eff_ctx:]
+                scale_mode = str(conv["meta"].get("scale", scale_mode))
+                if otype == "survival":
+                    eta_obs_ctx = np.where(
+                        t_obs[:eff_ctx] > 0.5, conv["true_y1"][:eff_ctx], conv["true_y0"][:eff_ctx]
+                    )
+                    shift = float(eta_obs_ctx.mean())
+                    t0_q_np = t0_q_np - shift
+                    t1_q_np = t1_q_np - shift
+                    event_ctx_t = torch.from_numpy(conv["event"][:eff_ctx]).to(dev)
+        out = {
             "X_ctx": X_ctx,
             "X_q": X_q,
             "note_stream_ctx": note_stream_ctx,
             "note_stream_q": note_stream_q,
             "t_ctx": torch.from_numpy(t_obs[:eff_ctx]).to(dev),
-            "y_ctx": torch.from_numpy(y_obs[:eff_ctx]).to(dev),
-            "true_y0_q": torch.from_numpy(true_y0[eff_ctx:]).to(dev),
-            "true_y1_q": torch.from_numpy(true_y1[eff_ctx:]).to(dev),
+            "y_ctx": torch.from_numpy(y_ctx_np).to(dev),
+            "true_y0_q": torch.from_numpy(t0_q_np).to(dev),
+            "true_y1_q": torch.from_numpy(t1_q_np).to(dev),
             "true_prop_q": torch.from_numpy(true_prop[eff_ctx:]).to(dev),
-            "true_ite_q": true_ite[eff_ctx:],
+            "true_ite_q": ite_q_np,
             "meta": {
                 "split": self.split,
                 "cohort_scope": cohort_scope,
@@ -3289,6 +3329,7 @@ class MMAIv23EpisodeStore:
                 "thin_mode": thin_mode,
                 "thin_omitted": thin_omitted,
                 "scale": scale_mode,
+                "outcome_type": otype,
                 "n_ctx": eff_ctx,
                 "n_q": eff_q,
                 "p": int(X_ctx.shape[1]),
@@ -3297,6 +3338,9 @@ class MMAIv23EpisodeStore:
                 "n_active_continuous": n_active_cont,
             },
         }
+        if event_ctx_t is not None:
+            out["event_ctx"] = event_ctx_t
+        return out
 
 
 # ==============================================================================

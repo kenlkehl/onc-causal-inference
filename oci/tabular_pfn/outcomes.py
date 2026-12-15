@@ -1,0 +1,566 @@
+"""Multi-outcome utilities (binary, continuous, Cox survival) and role-hint specs for PFNs.
+
+Supports three outcome regimes with a unified API:
+- ``"binary"``: binary outcome ``y in {0, 1}`` -> counterfactual risks ``(mu0, mu1)`` and RD.
+- ``"continuous"``: real-valued outcome ``y in R`` -> counterfactual means ``(mu0, mu1)`` and CATE.
+- ``"survival"``: single absorbing right-censored time-to-event ``(time > 0, event in {0, 1})``
+  under a Cox proportional-hazards model ``h(t | x, a) = h0(t) * exp(eta(x, a))`` -> context-centered
+  counterfactual log-hazards ``(eta0, eta1)`` and conditional log-hazard ratio ``log_hr = eta1 - eta0``.
+
+Also provides context-only parsing and mapping of user-designated confounder and effect-modifier
+candidate lists (or JSON feature specs) onto preprocessed tabular and multimodal feature matrices.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+OUTCOME_TYPES: tuple[str, ...] = ("binary", "continuous", "survival")
+OUTCOME_TYPE_TO_ID: dict[str, int] = {"binary": 0, "continuous": 1, "survival": 2}
+_OUTCOME_ALIASES: dict[str, str] = {
+    "binary": "binary",
+    "continuous": "continuous",
+    "survival": "survival",
+    "time_to_event": "survival",
+    "time-to-event": "survival",
+    "tte": "survival",
+    "cox": "survival",
+}
+ORACLE_COLUMN_PREFIXES: tuple[str, ...] = ("true_", "oracle_", "ground_truth")
+
+
+def normalize_outcome_type(outcome_type: str | None) -> str:
+    """Canonicalize outcome type strings into ``'binary'``, ``'continuous'``, or ``'survival'``."""
+    raw = "binary" if outcome_type is None else str(outcome_type).strip().lower()
+    if raw not in _OUTCOME_ALIASES:
+        raise ValueError(
+            f"Unsupported outcome_type {outcome_type!r}; expected one of {OUTCOME_TYPES} "
+            f"(aliases: time_to_event, tte, cox)"
+        )
+    return _OUTCOME_ALIASES[raw]
+
+
+def outcome_type_id(outcome_type: str | None) -> int:
+    return OUTCOME_TYPE_TO_ID[normalize_outcome_type(outcome_type)]
+
+
+def validate_context_outcome(
+    t: torch.Tensor | np.ndarray,
+    y: torch.Tensor | np.ndarray,
+    *,
+    outcome_type: str = "binary",
+    event: torch.Tensor | np.ndarray | None = None,
+) -> tuple[str, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Validate context treatment and outcome tensors across binary, continuous, and survival."""
+    otype = normalize_outcome_type(outcome_type)
+    t_f = t.float() if isinstance(t, torch.Tensor) else torch.as_tensor(np.asarray(t, dtype=np.float32))
+    y_f = y.float() if isinstance(y, torch.Tensor) else torch.as_tensor(np.asarray(y, dtype=np.float32))
+    if t_f.ndim != 1 or y_f.ndim != 1 or t_f.shape != y_f.shape or len(t_f) == 0:
+        raise ValueError("Expected aligned nonempty 1-D context treatment and outcome tensors")
+    if not torch.isfinite(t_f).all() or not torch.isfinite(y_f).all():
+        raise ValueError("Context treatment and outcome tensors must be finite")
+    if not ((t_f == 0.0) | (t_f == 1.0)).all():
+        raise ValueError("Context treatment must be binary in {0, 1}")
+
+    ev_f: torch.Tensor | None = None
+    if otype == "binary":
+        if not ((y_f == 0.0) | (y_f == 1.0)).all():
+            raise ValueError(
+                "Binary outcome_type requires context y in {0, 1}; "
+                "pass outcome_type='continuous' or outcome_type='survival' for non-binary outcomes"
+            )
+    elif otype == "survival":
+        if event is None:
+            raise ValueError(
+                "outcome_type='survival' requires event_ctx (1 = absorbing event, 0 = right-censored)"
+            )
+        ev_f = (
+            event.to(device=y_f.device, dtype=torch.float32)
+            if isinstance(event, torch.Tensor)
+            else torch.as_tensor(np.asarray(event, dtype=np.float32), device=y_f.device)
+        )
+        if ev_f.ndim != 1 or ev_f.shape != y_f.shape:
+            raise ValueError("event_ctx must be 1-D with the same length as y_ctx (time)")
+        if not torch.isfinite(ev_f).all() or not ((ev_f == 0.0) | (ev_f == 1.0)).all():
+            raise ValueError("event_ctx must be binary in {0, 1} for a single absorbing event")
+        if not (y_f > 0.0).all():
+            raise ValueError("Survival follow-up times (y_ctx) must be strictly positive")
+        if float(ev_f.sum().item()) < 1.0:
+            raise ValueError("Survival context must contain at least one observed event (event == 1)")
+    return otype, t_f, y_f, ev_f
+
+
+def breslow_cumulative_hazard(
+    time: torch.Tensor,
+    event: torch.Tensor,
+    eta: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Exact Breslow cumulative baseline hazard ``H0(T_i; eta)`` evaluated at each patient's time.
+
+    When ``eta is None``, returns the exact tie-safe Nelson-Aalen cumulative hazard ``H_NA(T_i)``.
+    Internal accumulation uses ``float64`` with max-shift stabilization so large cohorts
+    (``N <= 20,000``) and wide log-hazards remain finite and preserve the exact martingale identity
+    ``sum_i (event_i - H0(T_i; eta) * exp(eta_i)) == 0``.
+    """
+    t64 = time.to(dtype=torch.float64)
+    ev64 = event.to(device=t64.device, dtype=torch.float64)
+    if eta is None:
+        eta64 = torch.zeros_like(t64)
+    else:
+        eta64 = eta.to(device=t64.device, dtype=torch.float64).clamp(-20.0, 20.0)
+
+    order = torch.argsort(t64, stable=True)
+    t_s = t64[order]
+    ev_s = ev64[order]
+    eta_s = eta64[order]
+
+    eta_shift = eta_s.max()
+    exp_s = torch.exp((eta_s - eta_shift).clamp(-50.0, 50.0))
+
+    uniq_t, inv = torch.unique_consecutive(t_s, return_inverse=True)
+    n_uniq = int(uniq_t.shape[0])
+    d_g = torch.zeros(n_uniq, dtype=torch.float64, device=t64.device)
+    d_g.scatter_add_(0, inv, ev_s)
+    w_g = torch.zeros(n_uniq, dtype=torch.float64, device=t64.device)
+    w_g.scatter_add_(0, inv, exp_s)
+    risk_g = torch.flip(torch.cumsum(torch.flip(w_g, [0]), dim=0), [0]).clamp_min(1e-12)
+    inc_g = (d_g / risk_g) * torch.exp(-eta_shift)
+    H_g = torch.cumsum(inc_g, dim=0)
+
+    H_sorted = H_g[inv]
+    H_out = torch.empty_like(H_sorted)
+    H_out[order] = H_sorted
+    return H_out.to(dtype=time.dtype)
+
+
+def nelson_aalen_cumulative_hazard(time: torch.Tensor, event: torch.Tensor) -> torch.Tensor:
+    """Exact tie-safe Nelson-Aalen cumulative hazard evaluated at each observation's follow-up time."""
+    return breslow_cumulative_hazard(time, event, eta=None)
+
+
+def breslow_baseline_curve(
+    time: np.ndarray | Sequence[float],
+    event: np.ndarray | Sequence[float],
+    eta: np.ndarray | Sequence[float] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(event_times, cumulative_baseline_hazard)`` step function for survival prediction.
+
+    Given predicted patient log-hazards ``eta_a`` under arm ``a``, counterfactual survival at
+    horizon ``t`` is ``S_a(t | x) = exp(-H0(t) * exp(eta_a(x)))`` using right-continuous step
+    lookup on ``event_times``.
+    """
+    t = np.asarray(time, dtype=np.float64).reshape(-1)
+    ev = np.asarray(event, dtype=np.float64).reshape(-1)
+    if t.shape != ev.shape or len(t) == 0:
+        raise ValueError("Expected aligned nonempty time and event arrays")
+    if not np.all(np.isfinite(t)) or not np.all(t > 0.0):
+        raise ValueError("Survival times must be finite and strictly positive")
+    if not np.all(np.isin(ev, [0.0, 1.0])):
+        raise ValueError("Event indicator must be binary in {0, 1}")
+    eta_arr = (
+        np.zeros_like(t)
+        if eta is None
+        else np.clip(np.asarray(eta, dtype=np.float64).reshape(-1), -20.0, 20.0)
+    )
+    if eta_arr.shape != t.shape:
+        raise ValueError("eta must match time/event length")
+
+    order = np.argsort(t, kind="mergesort")
+    t_s = t[order]
+    ev_s = ev[order]
+    eta_s = eta_arr[order]
+    shift = float(np.max(eta_s))
+    exp_s = np.exp(np.clip(eta_s - shift, -50.0, 50.0))
+
+    uniq_t, idx_first, inv = np.unique(t_s, return_index=True, return_inverse=True)
+    d_g = np.bincount(inv, weights=ev_s, minlength=len(uniq_t))
+    w_g = np.bincount(inv, weights=exp_s, minlength=len(uniq_t))
+    risk_g = np.maximum(np.cumsum(w_g[::-1])[::-1], 1e-12)
+    inc_g = (d_g / risk_g) * np.exp(-shift)
+    H_g = np.cumsum(inc_g)
+    has_ev = d_g > 0.0
+    return uniq_t[has_ev], H_g[has_ev]
+
+
+def predict_survival_at_horizons(
+    event_times: np.ndarray,
+    cum_baseline_hazard: np.ndarray,
+    eta: np.ndarray,
+    horizons: Sequence[float] | np.ndarray,
+) -> np.ndarray:
+    """Compute counterfactual survival probabilities ``S(t | x) = exp(-H0(t) * exp(eta(x)))``."""
+    h_arr = np.asarray(horizons, dtype=np.float64).reshape(-1)
+    eta_arr = np.clip(np.asarray(eta, dtype=np.float64).reshape(-1), -20.0, 20.0)
+    if len(event_times) == 0:
+        return np.ones((len(eta_arr), len(h_arr)), dtype=np.float64)
+    idx = np.searchsorted(event_times, h_arr, side="right") - 1
+    H_at_h = np.where(idx >= 0, cum_baseline_hazard[np.clip(idx, 0, len(cum_baseline_hazard) - 1)], 0.0)
+    return np.exp(-np.exp(eta_arr)[:, None] * H_at_h[None, :])
+
+
+def cox_arm_log_hazard_centers(
+    time: torch.Tensor,
+    event: torch.Tensor,
+    t: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute context-centered empirical arm log-hazard offsets ``[c0, c1]`` and ``H_na``.
+
+    Returns ``(arm_centers (2,), H_na (N,), martingale_sd (2,))`` where
+    ``(counts[0]*c0 + counts[1]*c1) / N == 0`` and ``c1 - c0`` estimates the unadjusted arm log-HR.
+    """
+    H_na = nelson_aalen_cumulative_hazard(time, event)
+    arms = torch.arange(2, device=t.device)
+    mask = (t[:, None] == arms).to(dtype=torch.float32)
+    counts = mask.sum(0)
+    ev_arm = (mask * event[:, None]).sum(0)
+    exp_arm = (mask * H_na[:, None]).sum(0)
+    rel = (ev_arm + 0.5) / (exp_arm + 0.5)
+    beta_arm = torch.log((rel[1] / rel[0]).clamp(1e-3, 1e3)).clamp(-3.0, 3.0)
+    p1 = counts[1] / counts.sum().clamp_min(1.0)
+    c0 = -p1 * beta_arm
+    c1 = (1.0 - p1) * beta_arm
+    centers = torch.stack([c0, c1])
+
+    mart = event - H_na
+    mart_sd = []
+    global_sd = mart.std(unbiased=False).clamp_min(0.1)
+    for a in range(2):
+        sel = mask[:, a] > 0.5
+        if int(sel.sum().item()) >= 2:
+            sd_a = mart[sel].std(unbiased=False).clamp_min(0.1 * global_sd)
+        else:
+            sd_a = global_sd
+        mart_sd.append(sd_a)
+    return centers, H_na, torch.stack(mart_sd)
+
+
+def cox_working_weights(
+    event: torch.Tensor,
+    expected_events: torch.Tensor,
+    *,
+    min_weight: float = 0.02,
+    max_weight: float = 15.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return ``(sqrt_w, weighted_residual, raw_residual)`` for 1-step Cox IRLS / R-learner Ridge.
+
+    Under ``E[event_i | X_i, T_i] = expected_i * exp(delta_i) ≈ expected_i * (1 + delta_i)``,
+    weighted least squares ``sum_i w_i * ((event_i - expected_i) / w_i - delta_i)^2`` is algebraically
+    equivalent to unweighted least squares of ``weighted_residual = (event_i - expected_i) / sqrt(w_i)``
+    on ``sqrt(w_i) * design_i``.
+    """
+    raw_res = event.float() - expected_events.float()
+    w = expected_events.float().clamp(min=min_weight, max=max_weight)
+    sqrt_w = w.sqrt()
+    weighted_res = raw_res / sqrt_w
+    return sqrt_w, weighted_res, raw_res
+
+
+# ---------------------------------------------------------------------------
+# User-designated confounder and effect-modifier candidate hints
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RoleHintSpec:
+    """User-designated candidate confounder and effect-modifier column names."""
+
+    confounder_cols: tuple[str, ...] = ()
+    modifier_cols: tuple[str, ...] = ()
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.confounder_cols and not self.modifier_cols
+
+    @property
+    def all_cols(self) -> tuple[str, ...]:
+        seen: dict[str, None] = {}
+        for c in (*self.confounder_cols, *self.modifier_cols):
+            seen[c] = None
+        return tuple(seen.keys())
+
+
+def _is_oracle_column(name: str) -> bool:
+    low = str(name).strip().lower()
+    return any(low.startswith(pref) for pref in ORACLE_COLUMN_PREFIXES)
+
+
+def _dedup_names(names: Sequence[str] | None) -> tuple[str, ...]:
+    if not names:
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in names:
+        for part in str(raw).split(","):
+            name = part.strip()
+            if not name or name in seen:
+                continue
+            if _is_oracle_column(name):
+                raise ValueError(f"Oracle-prefixed column {name!r} cannot be designated as a feature")
+            seen.add(name)
+            out.append(name)
+    return tuple(out)
+
+
+def parse_role_hints_json(source: str | Path | Mapping[str, Any] | Sequence[Any]) -> RoleHintSpec:
+    """Parse user-designated confounders/modifiers from a JSON file or OCI feature-spec payload.
+
+    Accepts the existing OCI conventions:
+    - ``{"confounders": [...], "effect_modifiers": [...] | "modifiers": [...]}``
+    - ``{"features": [{"column" | "name": "...", "roles": ["confounder", "effect_modifier"|"modifier"|"both"]}]}``
+    - ``[{"column" | "name": "...", "roles": [...]}]``
+    """
+    if isinstance(source, (str, Path)):
+        payload = json.loads(Path(source).read_text())
+    else:
+        payload = source
+
+    confounders: list[str] = []
+    modifiers: list[str] = []
+
+    def _consume_item(item: Any) -> None:
+        if not isinstance(item, Mapping):
+            raise ValueError(f"Feature spec entry must be a mapping, got {type(item).__name__}")
+        col = item.get("column") or item.get("name")
+        if not col or not str(col).strip():
+            raise ValueError("Feature spec entry is missing 'column' / 'name'")
+        col_name = str(col).strip()
+        if _is_oracle_column(col_name):
+            raise ValueError(f"Oracle-prefixed column {col_name!r} cannot be designated as a feature")
+        raw_roles = item.get("roles", item.get("role"))
+        if raw_roles is None:
+            roles = ["confounder", "effect_modifier"]
+        elif isinstance(raw_roles, str):
+            roles = [raw_roles]
+        else:
+            roles = [str(r) for r in raw_roles]
+        for r in roles:
+            rk = r.strip().lower()
+            if rk in {"confounder", "confounders", "nuisance"}:
+                confounders.append(col_name)
+            elif rk in {"effect_modifier", "effect_modifiers", "modifier", "modifiers", "hte"}:
+                modifiers.append(col_name)
+            elif rk in {"both", "dual", "dual_role"}:
+                confounders.append(col_name)
+                modifiers.append(col_name)
+            else:
+                raise ValueError(
+                    f"Unsupported role {r!r} for feature {col_name!r}; expected "
+                    "'confounder', 'effect_modifier'/'modifier', or 'both'"
+                )
+
+    if isinstance(payload, Mapping):
+        if "features" in payload:
+            feats = payload["features"]
+            if not isinstance(feats, Sequence) or isinstance(feats, (str, bytes)):
+                raise ValueError("'features' in role-hint JSON must be a list")
+            for entry in feats:
+                _consume_item(entry)
+        for key in ("confounders", "confounder_cols"):
+            if key in payload and payload[key] is not None:
+                vals = payload[key]
+                if isinstance(vals, (str, bytes)) or not isinstance(vals, Sequence):
+                    raise ValueError(f"{key!r} must be a list of column names")
+                confounders.extend(str(v).strip() for v in vals if str(v).strip())
+        for key in ("effect_modifiers", "modifiers", "modifier_cols"):
+            if key in payload and payload[key] is not None:
+                vals = payload[key]
+                if isinstance(vals, (str, bytes)) or not isinstance(vals, Sequence):
+                    raise ValueError(f"{key!r} must be a list of column names")
+                modifiers.extend(str(v).strip() for v in vals if str(v).strip())
+    elif isinstance(payload, Sequence) and not isinstance(payload, (str, bytes)):
+        for entry in payload:
+            _consume_item(entry)
+    else:
+        raise ValueError(f"Unsupported role-hint JSON root type {type(payload).__name__}")
+
+    return RoleHintSpec(
+        confounder_cols=_dedup_names(confounders),
+        modifier_cols=_dedup_names(modifiers),
+    )
+
+
+def merge_role_hint_specs(
+    *,
+    confounder_cols: Sequence[str] | None = None,
+    modifier_cols: Sequence[str] | None = None,
+    features_json: str | Path | Mapping[str, Any] | Sequence[Any] | None = None,
+) -> RoleHintSpec:
+    """Combine explicit CLI/API column lists and an optional features JSON specification."""
+    json_spec = parse_role_hints_json(features_json) if features_json is not None else RoleHintSpec()
+    return RoleHintSpec(
+        confounder_cols=_dedup_names((*json_spec.confounder_cols, *(confounder_cols or ()))),
+        modifier_cols=_dedup_names((*json_spec.modifier_cols, *(modifier_cols or ()))),
+    )
+
+
+def build_role_hints_array(
+    feature_names: Sequence[str],
+    spec: RoleHintSpec,
+    *,
+    source_columns: Sequence[str] | None = None,
+    strict: bool = False,
+) -> np.ndarray | None:
+    """Map a ``RoleHintSpec`` onto a ``(P, 2)`` float32 mask ``[is_confounder, is_modifier]``.
+
+    When ``source_columns`` (same length as ``feature_names``) is provided—for instance from
+    :class:`TabularPreprocessor`—designating a parent column such as ``"histology"`` automatically
+    marks every expanded child column (``"histology==adeno"``, ``"histology__documented_unknown"``,
+    ``"histology__present"``).
+    """
+    if spec.is_empty:
+        return None
+    p = len(feature_names)
+    if source_columns is not None and len(source_columns) != p:
+        raise ValueError("source_columns must have the same length as feature_names")
+
+    conf_set = set(spec.confounder_cols)
+    mod_set = set(spec.modifier_cols)
+    hints = np.zeros((p, 2), dtype=np.float32)
+    matched_conf: set[str] = set()
+    matched_mod: set[str] = set()
+
+    for j, fname in enumerate(feature_names):
+        src = source_columns[j] if source_columns is not None else fname
+        if fname in conf_set or src in conf_set:
+            hints[j, 0] = 1.0
+            if fname in conf_set:
+                matched_conf.add(fname)
+            if src in conf_set:
+                matched_conf.add(src)
+        if fname in mod_set or src in mod_set:
+            hints[j, 1] = 1.0
+            if fname in mod_set:
+                matched_mod.add(fname)
+            if src in mod_set:
+                matched_mod.add(src)
+
+    if strict:
+        missing = sorted((conf_set - matched_conf) | (mod_set - matched_mod))
+        if missing:
+            raise ValueError(
+                f"Designated confounder/modifier column(s) were not found among surviving features: "
+                f"{', '.join(missing)}"
+            )
+    return hints if float(hints.sum()) > 0.0 else None
+
+
+def normalize_role_hints_tensor(
+    role_hints: torch.Tensor | np.ndarray | None,
+    p: int,
+    *,
+    device: torch.device,
+) -> torch.Tensor | None:
+    """Validate and convert ``role_hints`` into a ``(P, 2)`` float32 tensor in ``[0, 1]``."""
+    if role_hints is None:
+        return None
+    t = (
+        role_hints.to(device=device, dtype=torch.float32)
+        if isinstance(role_hints, torch.Tensor)
+        else torch.as_tensor(role_hints, device=device, dtype=torch.float32)
+    )
+    if t.ndim != 2 or t.shape != (p, 2):
+        raise ValueError(f"Expected role_hints of shape ({p}, 2), got {tuple(t.shape)}")
+    if not torch.isfinite(t).all():
+        raise ValueError("role_hints must be finite")
+    t = t.clamp(0.0, 1.0)
+    if float(t.max().item()) <= 0.0:
+        return None
+    return t
+
+
+def sample_training_role_hints(
+    roles: np.ndarray,
+    rng: np.random.Generator,
+    *,
+    prob: float = 0.50,
+    noisy_fraction: float = 0.40,
+) -> np.ndarray | None:
+    """Sample realistic partial and optionally noisy ``(P, 2)`` user role hints from true roles.
+
+    Role codes follow ``oci.tabular_pfn.prior.ROLE_NAMES``:
+    ``0=noise, 1=instrument, 2=prognostic, 3=confounder, 4=modifier, 5=dual_role``.
+    """
+    if prob <= 0.0 or len(roles) == 0 or float(rng.random()) >= prob:
+        return None
+    p = len(roles)
+    hints = np.zeros((p, 2), dtype=np.float32)
+
+    true_conf = np.flatnonzero((roles == 3) | (roles == 5))
+    true_mod = np.flatnonzero((roles == 4) | (roles == 5))
+    keep_rate = float(rng.uniform(0.25, 0.85))
+
+    if len(true_conf) > 0:
+        k_c = max(1, int(round(keep_rate * len(true_conf))))
+        chosen = rng.choice(true_conf, size=min(k_c, len(true_conf)), replace=False)
+        hints[chosen, 0] = 1.0
+    if len(true_mod) > 0:
+        k_m = max(1, int(round(keep_rate * len(true_mod))))
+        chosen = rng.choice(true_mod, size=min(k_m, len(true_mod)), replace=False)
+        hints[chosen, 1] = 1.0
+
+    # Inject misspecified clinical hints (noise, pure instruments, or role-swapped columns)
+    # so the model learns to exploit helpful hints without blindly trusting bad ones.
+    if float(rng.random()) < noisy_fraction:
+        distractor_conf = np.flatnonzero((roles == 0) | (roles == 1) | (roles == 2))
+        if len(distractor_conf) > 0:
+            n_fp = int(rng.integers(1, min(4, len(distractor_conf)) + 1))
+            hints[rng.choice(distractor_conf, size=n_fp, replace=False), 0] = 1.0
+        distractor_mod = np.flatnonzero((roles == 0) | (roles == 1) | (roles == 2) | (roles == 3))
+        if len(distractor_mod) > 0:
+            n_fp = int(rng.integers(1, min(3, len(distractor_mod)) + 1))
+            hints[rng.choice(distractor_mod, size=n_fp, replace=False), 1] = 1.0
+
+    return hints if float(hints.sum()) > 0.0 else None
+
+
+def format_prediction_columns(
+    outcome_type: str,
+    mu0: np.ndarray,
+    mu1: np.ndarray,
+    mu0_sd: np.ndarray,
+    mu1_sd: np.ndarray,
+    prop: np.ndarray,
+) -> dict[str, np.ndarray]:
+    """Return outcome-appropriate float32 prediction columns for Parquet export."""
+    otype = normalize_outcome_type(outcome_type)
+    m0 = np.asarray(mu0, dtype=np.float32)
+    m1 = np.asarray(mu1, dtype=np.float32)
+    diff = (m1 - m0).astype(np.float32)
+    s0 = np.asarray(mu0_sd, dtype=np.float32)
+    s1 = np.asarray(mu1_sd, dtype=np.float32)
+    pr = np.asarray(prop, dtype=np.float32)
+
+    if otype == "binary":
+        return {
+            "risk_control": m0,
+            "risk_treated": m1,
+            "risk_difference": diff,
+            "risk_control_sd": s0,
+            "risk_treated_sd": s1,
+            "propensity_score": pr,
+        }
+    if otype == "continuous":
+        return {
+            "outcome_control": m0,
+            "outcome_treated": m1,
+            "treatment_effect": diff,
+            "outcome_control_sd": s0,
+            "outcome_treated_sd": s1,
+            "propensity_score": pr,
+        }
+    return {
+        "log_hazard_control": m0,
+        "log_hazard_treated": m1,
+        "log_hazard_ratio": diff,
+        "hazard_ratio": np.exp(np.clip(diff.astype(np.float64), -20.0, 20.0)).astype(np.float32),
+        "log_hazard_control_sd": s0,
+        "log_hazard_treated_sd": s1,
+        "propensity_score": pr,
+    }

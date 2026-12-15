@@ -172,6 +172,10 @@ class CohortInputs:
     t_ctx: np.ndarray
     y_ctx: np.ndarray
     question: Mapping[str, Any] = field(default_factory=dict)
+    outcome_type: str = "binary"
+    event_ctx: np.ndarray | None = None
+    tabular_cols: tuple[str, ...] = ()
+    role_hint_spec: Any = None
 
     @property
     def n_ctx(self) -> int:

@@ -72,6 +72,7 @@ from synthetic_data.study_designs import DEFAULT_BANK, load_bank
 from oci.models.htr_number_summary import ChunkNumberSummary, HTR_NUMBER_FREQUENCIES
 from oci.tabular_pfn.distributed import SINGLE_PROCESS, TrainingGroup, training_session
 from oci.tabular_pfn.model import (
+    ZERO_INIT_TABULAR_PREFIXES,
     SparseTabularCausalPFN,
     TabularMemory,
     TabularModelConfig,
@@ -86,6 +87,15 @@ from oci.tabular_pfn.model import (
     _robinson_epistasis_all_pairs,
     _standardize_context,
     _x2_valid_columns,
+)
+from oci.tabular_pfn.outcomes import (
+    breslow_cumulative_hazard,
+    cox_working_weights,
+    nelson_aalen_cumulative_hazard,
+    normalize_role_hints_tensor,
+    outcome_type_id,
+    sample_training_role_hints,
+    validate_context_outcome,
 )
 from oci.tabular_pfn.prior import PriorConfig, sample_tabular_study
 from oci.tabular_pfn.training import (
@@ -1839,8 +1849,11 @@ def _backward_study(model, loss, aux, oracle, true_prop, weight, accumulation, a
         (loss / accumulation).backward()
     if aux is not None and aux.forward is not None:
         ol, pl, sc, memory = aux.forward()
+        ard_tau = memory.last_ard_tau
         del memory
-        z_loss, _ = model.tabular_head.loss_components(ol, pl, sc, oracle, true_prop, true_roles=None)
+        z_loss, _ = model.tabular_head.loss_components(
+            ol, pl, sc, oracle, true_prop, true_roles=None, ard_tau=ard_tau
+        )
         if torch.isfinite(z_loss):
             aux_losses.append(float(z_loss.detach()))
             if z_loss.requires_grad:
@@ -1915,6 +1928,9 @@ class MultimodalTabularPFN(nn.Module):
             self.tabular_head.eval()
         return self
 
+    def predict_stats(self, logits: torch.Tensor, scale: ArmScale):
+        return self.tabular_head.predict_stats(logits, scale)
+
     def risk_stats(self, logits: torch.Tensor, scale: ArmScale):
         return self.tabular_head.risk_stats(logits, scale)
 
@@ -1930,9 +1946,22 @@ class MultimodalTabularPFN(nn.Module):
         *,
         M_ctx: torch.Tensor | None = None,
         M_q: torch.Tensor | None = None,
+        outcome_type: str = "binary",
+        event_ctx: torch.Tensor | None = None,
+        role_hints: torch.Tensor | np.ndarray | None = None,
     ):
         """Pure tabular forward pass directly through ``self.tabular_head``."""
-        return self.tabular_head(X_ctx, t_ctx, y_ctx, X_q, M_ctx=M_ctx, M_q=M_q)
+        return self.tabular_head(
+            X_ctx,
+            t_ctx,
+            y_ctx,
+            X_q,
+            M_ctx=M_ctx,
+            M_q=M_q,
+            outcome_type=outcome_type,
+            event_ctx=event_ctx,
+            role_hints=role_hints,
+        )
 
     def _condition_and_query_hybrid(
         self,
@@ -1948,13 +1977,17 @@ class MultimodalTabularPFN(nn.Module):
         always_screen_learned_cols: bool | None = None,
         learned_gate_floor: float = 0.0,
         inference_batch_size: int | None = None,
+        outcome_type: str = "binary",
+        event_ctx: torch.Tensor | None = None,
+        role_hints: torch.Tensor | np.ndarray | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, ArmScale, TabularMemory]:
         """Exact differentiable ``SparseTabularCausalPFN`` forward preserving gradients into ``Z``.
 
-        Explicit features ``X_exp`` (which may contain genuine NaNs in Nadir/Peak, or be empty
-        with ``p_exp == 0`` for auxiliary ``Z``-only warmup) are standardized under
-        ``torch.no_grad()`` identically to ``SparseTabularCausalPFN._standardize_context``, while
-        finite learned temporal columns ``Z`` are standardized differentiably and appended.
+        Explicit features ``X_exp`` (which may include pre-structured tabular covariates alongside
+        multimodal explicit features, genuine NaNs, or be empty with ``p_exp == 0`` for auxiliary
+        ``Z``-only warmup) are standardized under ``torch.no_grad()`` identically to
+        ``SparseTabularCausalPFN._standardize_context``, while finite learned temporal columns
+        ``Z`` are standardized differentiably and appended.
         """
         head = self.tabular_head
         cfg = head.cfg
@@ -1969,8 +2002,9 @@ class MultimodalTabularPFN(nn.Module):
         device_type = X_exp_ctx.device.type
 
         with torch.amp.autocast(device_type=device_type, enabled=False):
-            t_f = t_ctx.float()
-            y_f = y_ctx.float()
+            otype, t_f, y_raw, ev_f = validate_context_outcome(
+                t_ctx, y_ctx, outcome_type=outcome_type, event=event_ctx
+            )
             n_ctx, p_exp = X_exp_ctx.shape
             d_l = Z_ctx.shape[1]
             p = p_exp + d_l
@@ -1979,7 +2013,33 @@ class MultimodalTabularPFN(nn.Module):
                 if (self.training and learned_gate_floor > 0.0 and d_l > 0)
                 else 0.0
             )
-            scale = ArmScale.from_context(t_f, y_f)
+            scale = ArmScale.from_context(t_f, y_raw, outcome_type=otype, event=ev_f)
+
+            rh: torch.Tensor | None = None
+            if role_hints is not None and p > 0:
+                rh_t = (
+                    role_hints.to(device=X_exp_ctx.device, dtype=torch.float32)
+                    if isinstance(role_hints, torch.Tensor)
+                    else torch.as_tensor(role_hints, device=X_exp_ctx.device, dtype=torch.float32)
+                )
+                if rh_t.ndim == 2 and rh_t.shape == (p_exp, 2) and d_l > 0:
+                    rh_t = torch.cat([rh_t, rh_t.new_zeros((d_l, 2))], dim=0)
+                rh = normalize_role_hints_tensor(rh_t, p, device=X_exp_ctx.device)
+
+            H_na: torch.Tensor | None = None
+            surv_feats: torch.Tensor | None = None
+            if otype == "binary":
+                y_stat = y_raw
+                y_tok = y_raw
+            elif otype == "continuous":
+                y_stat = (y_raw - scale.global_mean) / scale.global_sd.clamp_min(1e-4)
+                y_tok = y_raw
+            else:
+                H_na = nelson_aalen_cumulative_hazard(y_raw, ev_f)
+                mart0 = ev_f - H_na
+                y_stat = mart0 / mart0.std(unbiased=False).clamp_min(1e-4)
+                y_tok = mart0
+                surv_feats = torch.stack([ev_f, torch.log1p(H_na)], dim=-1)
 
             # 1. Context standardization: explicit columns (no_grad, NaN-safe) + learned columns (diff)
             Zl_s, Zl2_s, Ml_s, cl_mu, cl_sd, zl2_mu, zl2_sd, valid_l = (
@@ -2052,16 +2112,21 @@ class MultimodalTabularPFN(nn.Module):
 
             if small_p:
                 col_stats, raw_nuis_prio = _column_sufficient_stats(
-                    X_s, X2_s, M_s, t_f, y_f, active_col, X_sat=X_sat, M_c=M_c,
+                    X_s, X2_s, M_s, t_f, y_stat, active_col, X_sat=X_sat, M_c=M_c,
                     small_p_fixes=True, value_valid=valid_col,
                 )
             else:
                 col_stats, raw_nuis_prio = _column_sufficient_stats(
-                    X_s, X2_s, M_s, t_f, y_f, valid_col, X_sat=X_sat, M_c=M_c
+                    X_s, X2_s, M_s, t_f, y_stat, valid_col, X_sat=X_sat, M_c=M_c
                 )
 
             # 2. O(P) Round-1 Column Role Encoder & Nuisance Screening
             h_col = head.col_in(col_stats)
+            if cfg.enable_multi_outcome:
+                tid = torch.tensor(outcome_type_id(otype), device=X_s.device, dtype=torch.long)
+                h_col = h_col + head.col_outcome_type_embed(tid).unsqueeze(0)
+            if cfg.enable_role_hints and rh is not None:
+                h_col = h_col + head.hint_col_proj(rh)
             for blk in head.col_global_blocks:
                 h_col = blk(h_col)
             nuis_screen_logits = head.nuis_screen_head(h_col).squeeze(-1)
@@ -2078,6 +2143,8 @@ class MultimodalTabularPFN(nn.Module):
             else:
                 k1 = min(p, cfg.top_k_nuis)
                 nuis_idx = torch.topk(nuis_score, k1, largest=True).indices
+            if rh is not None:
+                nuis_idx = head._append_hinted_indices(nuis_idx, active_col & (rh[:, 0] > 0.5), nuis_score)
             k1 = len(nuis_idx)
 
             # 3. Correlation-Biased Column Attention on Selected Nuisance Columns -> ARD Gates
@@ -2091,7 +2158,23 @@ class MultimodalTabularPFN(nn.Module):
             )
             for layer in head.nuis_col_layers:
                 h_nuis = layer(h_nuis, corr_nuis)
-            nuis_gates = torch.sigmoid(head.nuis_gate_head(h_nuis)).clamp(1e-3, 1.0)
+            nuis_gate_logits = head.nuis_gate_head(h_nuis)
+            if cfg.enable_role_hints and rh is not None:
+                gb = head.hint_gate_bias(rh[nuis_idx])
+                bk = 4 if v3 else 2
+                if cfg.decouple_rlearner_propensity:
+                    g_bias = torch.cat(
+                        [
+                            gb[:, 0:1].expand(-1, bk),
+                            gb[:, 1:2].expand(-1, bk),
+                            gb[:, 2:3].expand(-1, bk),
+                        ],
+                        dim=-1,
+                    )
+                else:
+                    g_bias = torch.cat([gb[:, 0:1].expand(-1, bk), gb[:, 2:3].expand(-1, bk)], dim=-1)
+                nuis_gate_logits = nuis_gate_logits + g_bias
+            nuis_gates = torch.sigmoid(nuis_gate_logits).clamp(1e-3, 1.0)
             v_nuis = active_col[nuis_idx].float()
 
             g_e_sat = g_e_miss = g_er_sat = g_er_miss = g_m_sat = g_m_miss = None
@@ -2162,6 +2245,8 @@ class MultimodalTabularPFN(nn.Module):
                         + 0.35 * g_er_r1_max.detach()
                         + 1e-3 * raw_nuis_prio[nuis_idx].clamp(-10.0, 10.0)
                     )
+                    if rh is not None:
+                        r1_pair_prio = r1_pair_prio + 0.75 * rh[nuis_idx, 0]
                     r1_pair_prio = torch.where(
                         valid_col[nuis_idx], r1_pair_prio, r1_pair_prio.new_full((), -1e5)
                     )
@@ -2177,7 +2262,7 @@ class MultimodalTabularPFN(nn.Module):
                     )
                     corr_ab_n = corr_nuis[pa_nuis, pb_nuis, 0]
                     nuis_p_stats = head._nuis_pair_stats(
-                        P_nuis, t_f, y_f, corr_ab_n, nuis_pair_valid
+                        P_nuis, t_f, y_stat, corr_ab_n, nuis_pair_valid
                     )
                     ha = h_nuis[pa_nuis]
                     hb = h_nuis[pb_nuis]
@@ -2254,11 +2339,24 @@ class MultimodalTabularPFN(nn.Module):
                 r_prop_fit, e_r_loo = prop_fit, e_loo
 
             lam_m = head.log_lam_m.float().exp().clamp(0.05, lam_hi)
-            out_fit, m_loo = _fit_ard_loo_cv_ridge(A_m, y_f, lam_m, cv_temp, **loo_kw)
+            cox_m_mean: torch.Tensor | None = None
+            if otype == "survival":
+                sqrt_w1, y_m_w, _ = cox_working_weights(ev_f, H_na)
+                A_m_w = sqrt_w1.unsqueeze(-1) * A_m
+                out_fit, m_loo_w = _fit_ard_loo_cv_ridge(A_m_w, y_m_w, lam_m, cv_temp, **loo_kw)
+                m_loo_raw = (m_loo_w / sqrt_w1).clamp(-4.0, 4.0)
+                cox_m_mean = m_loo_raw.mean().detach()
+                m_loo = m_loo_raw - cox_m_mean
+                H0_1 = breslow_cumulative_hazard(y_raw, ev_f, m_loo.detach())
+                mu_1 = H0_1 * m_loo.detach().exp()
+                sqrt_w2, y_res, _ = cox_working_weights(ev_f, mu_1)
+                t_res = sqrt_w2 * (t_f - e_r_loo)
+            else:
+                out_fit, m_loo = _fit_ard_loo_cv_ridge(A_m, y_stat, lam_m, cv_temp, **loo_kw)
+                t_res = t_f - e_r_loo
+                y_res = y_stat - m_loo
 
             # 5. Round-2 ALL-P Adjusted Robinson Interaction Scan
-            t_res = t_f - e_r_loo
-            y_res = y_f - m_loo
             rob_feats, raw_mod_prio = _robinson_all_p_stats(
                 X_s, X2_s, t_res, y_res, active_col, X_sat=X_sat, M_c=M_c
             )
@@ -2270,6 +2368,8 @@ class MultimodalTabularPFN(nn.Module):
                     + 0.5 * g_er_r1_max.detach()
                     + 1e-3 * raw_nuis_prio[nuis_idx].clamp(-10.0, 10.0)
                 )
+                if rh is not None:
+                    ref_score = ref_score + 0.75 * rh[nuis_idx, 0]
                 ref_score = torch.where(
                     valid_col[nuis_idx], ref_score, ref_score.new_full((), -1e5)
                 )
@@ -2295,6 +2395,8 @@ class MultimodalTabularPFN(nn.Module):
                         active_col, raw_mod_prio + epi_prio, raw_mod_prio.new_full((), -1e4)
                     )
             h_col2 = h_col + head.rob_update(torch.cat([h_col, rob_feats], dim=-1))
+            if cfg.enable_role_hints and rh is not None:
+                h_col2 = h_col2 + head.hint_col2_proj(rh)
             h_col2 = head.rob_global_block(h_col2)
             if v3:
                 h_col2 = head.rob_global_block2(h_col2)
@@ -2314,6 +2416,8 @@ class MultimodalTabularPFN(nn.Module):
             else:
                 k2 = min(p, cfg.top_k_cate)
                 cate_idx = torch.topk(mod_score, k2, largest=True).indices
+            if rh is not None:
+                cate_idx = head._append_hinted_indices(cate_idx, active_col & (rh[:, 1] > 0.5), mod_score)
 
             # 6. Correlation-Biased Attention on Selected CATE Columns -> ARD Robinson R-Learner
             h_cate = h_col2[cate_idx]
@@ -2326,7 +2430,10 @@ class MultimodalTabularPFN(nn.Module):
             )
             for layer in head.cate_col_layers:
                 h_cate = layer(h_cate, corr_cate)
-            cate_gates = torch.sigmoid(head.cate_gate_head(h_cate)).clamp(1e-3, 1.0)
+            cate_gate_logits = head.cate_gate_head(h_cate)
+            if cfg.enable_role_hints and rh is not None:
+                cate_gate_logits = cate_gate_logits + head.hint_gate_bias(rh[cate_idx])[:, 3:4]
+            cate_gates = torch.sigmoid(cate_gate_logits).clamp(1e-3, 1.0)
             v_cate = active_col[cate_idx].float()
             g_tau_sat = g_tau_miss = None
             cate_pair_a = cate_pair_b = cate_pair_mean = cate_pair_sd = cate_pair_weight = cate_pair_valid = None
@@ -2370,6 +2477,8 @@ class MultimodalTabularPFN(nn.Module):
                         + 0.5 * full_ge.detach()
                         + 1e-3 * (raw_nuis_prio.clamp(-10.0, 10.0) + raw_mod_prio.clamp(-10.0, 10.0))
                     )
+                    if rh is not None:
+                        pair_tau_prio = pair_tau_prio + 0.75 * rh[:, 1] + 0.35 * rh[:, 0]
                     pair_tau_prio = torch.where(
                         valid_col, pair_tau_prio, pair_tau_prio.new_full((), -1e5)
                     )
@@ -2454,6 +2563,8 @@ class MultimodalTabularPFN(nn.Module):
                     torch.stack([g_e_lin, g_e_nl, g_e_sat, g_e_miss], dim=-1).max(dim=-1).values.detach()
                 )
                 attn_prio = attn_prio + 0.35 * full_ge_prop
+            if rh is not None:
+                attn_prio = attn_prio + 0.75 * torch.maximum(rh[:, 0], rh[:, 1])
             attn_prio = torch.where(active_col, attn_prio, attn_prio.new_full((), -1e5))
             k_attn = min(p, cfg.attn_slots)
             attn_idx = torch.topk(attn_prio, k_attn, largest=True).indices
@@ -2524,15 +2635,19 @@ class MultimodalTabularPFN(nn.Module):
                 cate_pair_weight=cate_pair_weight,
                 cate_pair_valid=cate_pair_valid,
                 g_ptau=g_ptau,
+                outcome_type=otype,
+                cox_m_mean=cox_m_mean,
+                role_hints=None if rh is None else rh.detach(),
             )
 
             if inference_batch_size is not None:
                 mem.host_context = (head._host_slots(
-                    X_s, X2_s, M_s, mem, X_sat, M_c, scale, inference_batch_size, t=t_f, y=y_f,
+                    X_s, X2_s, M_s, mem, X_sat, M_c, scale, inference_batch_size,
+                    t=t_f, y=y_tok, surv_feats=surv_feats,
                 ), inference_batch_size)
             else:
                 ctx_slots = head._build_patient_slots(X_s, X2_s, M_s, mem, X_sat=X_sat, M_c=M_c)
-                context = head._assemble_context(ctx_slots, t_f, y_f, scale)
+                context = head._assemble_context(ctx_slots, t_f, y_tok, scale, surv_feats=surv_feats)
                 attn_memories = []
                 use_bf16 = context.is_cuda and torch.cuda.is_bf16_supported()
                 use_ckpt = (
@@ -2686,8 +2801,27 @@ class MultimodalTabularPFN(nn.Module):
                 e_r_prob = e_r_q.clamp(0.01, 0.99)
             else:
                 e_r_prob = e_prob
-            y0_raw = (m_q - e_r_prob * tau_q).clamp(0.01, 0.99)
-            y1_raw = (m_q + (1.0 - e_r_prob) * tau_q).clamp(0.01, 0.99)
+            if otype == "binary":
+                y0_raw = (m_q - e_r_prob * tau_q).clamp(0.01, 0.99)
+                y1_raw = (m_q + (1.0 - e_r_prob) * tau_q).clamp(0.01, 0.99)
+            elif otype == "continuous":
+                y0_raw = (m_q - e_r_prob * tau_q).clamp(-6.0, 6.0)
+                y1_raw = (m_q + (1.0 - e_r_prob) * tau_q).clamp(-6.0, 6.0)
+            else:
+                if mem.cox_m_mean is not None:
+                    m_q = m_q - mem.cox_m_mean
+                m_q = m_q.clamp(-5.5, 5.5)
+                tau_q = tau_q.clamp(-5.5, 5.5)
+                y0_raw = (m_q - e_r_prob * tau_q).clamp(-5.5, 5.5)
+                y1_raw = (m_q + (1.0 - e_r_prob) * tau_q).clamp(-5.5, 5.5)
+
+            if torch.is_grad_enabled() and cfg.ard_cate_loss_weight > 0.0:
+                if otype == "continuous" and scale.grid_scale is not None:
+                    mem.last_ard_tau = tau_q * scale.grid_scale
+                else:
+                    mem.last_ard_tau = tau_q
+            else:
+                mem.last_ard_tau = None
 
             log_n = y0_raw.new_full((n_q,), math.log1p(mem.n_ctx))
             arm_feats = torch.stack(
@@ -2696,7 +2830,12 @@ class MultimodalTabularPFN(nn.Module):
             cal = head.arm_cal(arm_feats)
             delta_shift = cal[:, :2]
             log_sigma = cal[:, 2:]
-            base_delta = scale.logit_offsets(torch.stack([y0_raw, y1_raw], dim=1))
+            if otype == "binary":
+                base_delta = scale.logit_offsets(torch.stack([y0_raw, y1_raw], dim=1))
+            elif otype == "continuous":
+                base_delta = torch.stack([y0_raw, y1_raw], dim=1) - scale.base_token_offsets()[None, :]
+            else:
+                base_delta = scale.to_grid_offsets(torch.stack([y0_raw, y1_raw], dim=1))
             center_delta = (base_delta + delta_shift).clamp(head.centers[0], head.centers[-1])
             sigma = F.softplus(log_sigma + 0.5) + 0.15
             solver_bin_logits = -0.5 * (
@@ -2713,18 +2852,55 @@ class MultimodalTabularPFN(nn.Module):
             prop_logits = base_prop_logit + head.prop_residual_scale.float() * attn_prop
             return outcome_logits, prop_logits, scale, mem
 
-    def _hybrid_heads(self, X_ctx, Z_ctx, t, y, X_q, Z_q, screen, floor, aux):
+    def _hybrid_heads(
+        self,
+        X_ctx,
+        Z_ctx,
+        t,
+        y,
+        X_q,
+        Z_q,
+        screen,
+        floor,
+        aux,
+        *,
+        M_exp_ctx=None,
+        M_exp_q=None,
+        outcome_type: str = "binary",
+        event_ctx=None,
+        role_hints=None,
+    ):
         # Training defers the Z-only pass until the main head has been freed.
         # Callers collecting logits in a list still receive both differentiable outputs.
         if isinstance(aux, _SequentialAux) and Z_ctx.shape[1]:
             Z_ctx, Z_q = aux.detach(Z_ctx, Z_q)
         out = self._condition_and_query_hybrid(
-            X_ctx, Z_ctx, t, y, X_q, Z_q, always_screen_learned_cols=screen, learned_gate_floor=floor,
+            X_ctx,
+            Z_ctx,
+            t,
+            y,
+            X_q,
+            Z_q,
+            M_exp_ctx=M_exp_ctx,
+            M_exp_q=M_exp_q,
+            always_screen_learned_cols=screen,
+            learned_gate_floor=floor,
+            outcome_type=outcome_type,
+            event_ctx=event_ctx,
+            role_hints=role_hints,
         )
         if aux is not None and Z_ctx.shape[1]:
             extra = partial(
-                self._condition_and_query_hybrid, X_ctx.new_empty((len(X_ctx), 0)), Z_ctx, t, y,
-                X_q.new_empty((len(X_q), 0)), Z_q, learned_gate_floor=floor,
+                self._condition_and_query_hybrid,
+                X_ctx.new_empty((len(X_ctx), 0)),
+                Z_ctx,
+                t,
+                y,
+                X_q.new_empty((len(X_q), 0)),
+                Z_q,
+                learned_gate_floor=floor,
+                outcome_type=outcome_type,
+                event_ctx=event_ctx,
             )
             if isinstance(aux, _SequentialAux):
                 aux.forward = extra
@@ -2739,8 +2915,13 @@ class MultimodalTabularPFN(nn.Module):
         context_rows: list[dict],
         query_rows: list[dict],
         *,
+        M_exp_ctx: torch.Tensor | None = None,
+        M_exp_q: torch.Tensor | None = None,
         t_ctx: torch.Tensor | None = None,
         y_ctx: torch.Tensor | None = None,
+        outcome_type: str = "binary",
+        event_ctx: torch.Tensor | None = None,
+        role_hints: torch.Tensor | np.ndarray | None = None,
         note_stream: NoteNumericStreamData | None = None,
         precision: str = "auto",
         always_screen_learned_cols: bool | None = None,
@@ -2758,7 +2939,17 @@ class MultimodalTabularPFN(nn.Module):
         if t_ctx is None or y_ctx is None:
             t_ctx, y_ctx = binary_observations(context_rows, device)
         if self.temporal_encoder is None:
-            return self.tabular_head(X_exp_ctx, t_ctx, y_ctx, X_exp_q)
+            return self.tabular_head(
+                X_exp_ctx,
+                t_ctx,
+                y_ctx,
+                X_exp_q,
+                M_ctx=M_exp_ctx,
+                M_q=M_exp_q,
+                outcome_type=outcome_type,
+                event_ctx=event_ctx,
+                role_hints=role_hints,
+            )
 
         all_rows = list(context_rows) + list(query_rows)
         n_ctx = len(context_rows)
@@ -2796,8 +2987,22 @@ class MultimodalTabularPFN(nn.Module):
             )
         Z_ctx = Z_all[:n_ctx]
         Z_q = Z_all[n_ctx:]
-        return self._hybrid_heads(X_exp_ctx, Z_ctx, t_ctx, y_ctx, X_exp_q, Z_q,
-                                  always_screen_learned_cols, learned_gate_floor, aux_z_collector)
+        return self._hybrid_heads(
+            X_exp_ctx,
+            Z_ctx,
+            t_ctx,
+            y_ctx,
+            X_exp_q,
+            Z_q,
+            always_screen_learned_cols,
+            learned_gate_floor,
+            aux_z_collector,
+            M_exp_ctx=M_exp_ctx,
+            M_exp_q=M_exp_q,
+            outcome_type=outcome_type,
+            event_ctx=event_ctx,
+            role_hints=role_hints,
+        )
 
     def forward_notes_only_from_explicit(
         self,
@@ -2808,6 +3013,11 @@ class MultimodalTabularPFN(nn.Module):
         t_ctx: torch.Tensor,
         y_ctx: torch.Tensor,
         *,
+        M_exp_ctx: torch.Tensor | None = None,
+        M_exp_q: torch.Tensor | None = None,
+        outcome_type: str = "binary",
+        event_ctx: torch.Tensor | None = None,
+        role_hints: torch.Tensor | np.ndarray | None = None,
         precision: str = "auto",
         always_screen_learned_cols: bool | None = None,
         learned_gate_floor: float = 0.0,
@@ -2835,13 +3045,37 @@ class MultimodalTabularPFN(nn.Module):
         has_rows = rows_ctx is not None and rows_q is not None
         has_notes = enc is not None and enc.has_note_numeric and note_stream_ctx is not None and note_stream_q is not None
         if enc is None or not (has_rows or has_notes):
-            return self.tabular_head(X_exp_ctx, t_ctx, y_ctx, X_exp_q)
+            return self.tabular_head(
+                X_exp_ctx,
+                t_ctx,
+                y_ctx,
+                X_exp_q,
+                M_ctx=M_exp_ctx,
+                M_q=M_exp_q,
+                outcome_type=outcome_type,
+                event_ctx=event_ctx,
+                role_hints=role_hints,
+            )
         with _autocast(device, precision):
             Z_ctx = enc(rows_ctx if has_rows else None, note_stream=note_stream_ctx if has_notes else None,
                         **_encoder_partial_kwargs(encoder_grad_patients, encoder_grad_seed))
             Z_q = enc(rows_q if has_rows else None, note_stream=note_stream_q if has_notes else None)
-        return self._hybrid_heads(X_exp_ctx, Z_ctx, t_ctx, y_ctx, X_exp_q, Z_q,
-                                  always_screen_learned_cols, learned_gate_floor, aux_z_collector)
+        return self._hybrid_heads(
+            X_exp_ctx,
+            Z_ctx,
+            t_ctx,
+            y_ctx,
+            X_exp_q,
+            Z_q,
+            always_screen_learned_cols,
+            learned_gate_floor,
+            aux_z_collector,
+            M_exp_ctx=M_exp_ctx,
+            M_exp_q=M_exp_q,
+            outcome_type=outcome_type,
+            event_ctx=event_ctx,
+            role_hints=role_hints,
+        )
 
     def forward(
         self,
@@ -2849,6 +3083,15 @@ class MultimodalTabularPFN(nn.Module):
         query_rows: list[dict],
         *,
         notes_only: bool = False,
+        extra_tabular_ctx: torch.Tensor | np.ndarray | None = None,
+        extra_tabular_q: torch.Tensor | np.ndarray | None = None,
+        extra_tabular_M_ctx: torch.Tensor | np.ndarray | None = None,
+        extra_tabular_M_q: torch.Tensor | np.ndarray | None = None,
+        t_ctx: torch.Tensor | None = None,
+        y_ctx: torch.Tensor | None = None,
+        outcome_type: str = "binary",
+        event_ctx: torch.Tensor | None = None,
+        role_hints: torch.Tensor | np.ndarray | None = None,
         precision: str = "auto",
         always_screen_learned_cols: bool | None = None,
         learned_gate_floor: float = 0.0,
@@ -2856,7 +3099,13 @@ class MultimodalTabularPFN(nn.Module):
         encoder_grad_patients: int | None = None,
         encoder_grad_seed: int | None = None,
     ):
-        """End-to-end longitudinal multimodal (or notes-only) forward pass."""
+        """End-to-end longitudinal multimodal (or notes-only) forward pass.
+
+        Optionally prepends pre-structured patient-level tabular covariates
+        ``(extra_tabular_ctx, extra_tabular_q)`` onto the explicit multimodal feature matrix so
+        they interact directly with both explicit multimodal features and the learned
+        ``StructuredTemporalEncoder`` trajectory columns ``Z`` inside ``tabular_head``.
+        """
         device = self.centers.device
         need_ns = bool(
             self.temporal_encoder is not None and self.temporal_encoder.has_note_numeric
@@ -2871,8 +3120,35 @@ class MultimodalTabularPFN(nn.Module):
             need_note_stream=need_ns,
             include_struct=not notes_only,
         )
+        M_exp_ctx: torch.Tensor | None = None
+        M_exp_q: torch.Tensor | None = None
+        if extra_tabular_ctx is not None or extra_tabular_q is not None:
+            if extra_tabular_ctx is None or extra_tabular_q is None:
+                raise ValueError("Pass both extra_tabular_ctx and extra_tabular_q together")
+            et_c = torch.as_tensor(extra_tabular_ctx, device=device, dtype=torch.float32)
+            et_q = torch.as_tensor(extra_tabular_q, device=device, dtype=torch.float32)
+            if et_c.ndim != 2 or et_q.ndim != 2 or et_c.shape[1] != et_q.shape[1]:
+                raise ValueError("extra_tabular_ctx and extra_tabular_q must be 2-D with equal column count")
+            if et_c.shape[0] != len(context_rows) or et_q.shape[0] != len(query_rows):
+                raise ValueError("extra_tabular row counts must match context_rows and query_rows")
+            if extra_tabular_M_ctx is not None or extra_tabular_M_q is not None:
+                mt_c = (
+                    torch.as_tensor(extra_tabular_M_ctx, device=device, dtype=torch.float32)
+                    if extra_tabular_M_ctx is not None
+                    else (~torch.isfinite(et_c)).float()
+                )
+                mt_q = (
+                    torch.as_tensor(extra_tabular_M_q, device=device, dtype=torch.float32)
+                    if extra_tabular_M_q is not None
+                    else (~torch.isfinite(et_q)).float()
+                )
+                M_exp_ctx = torch.cat([mt_c, (~torch.isfinite(X_exp_ctx)).float()], dim=1)
+                M_exp_q = torch.cat([mt_q, (~torch.isfinite(X_exp_q)).float()], dim=1)
+            X_exp_ctx = torch.cat([et_c, X_exp_ctx], dim=1)
+            X_exp_q = torch.cat([et_q, X_exp_q], dim=1)
         if notes_only:
-            t_ctx, y_ctx = binary_observations(context_rows, device)
+            if t_ctx is None or y_ctx is None:
+                t_ctx, y_ctx = binary_observations(context_rows, device)
             n_ctx = len(context_rows)
             n_tot = n_ctx + len(query_rows)
             ns_ctx = note_stream.slice_patients(0, n_ctx) if note_stream is not None else None
@@ -2884,6 +3160,11 @@ class MultimodalTabularPFN(nn.Module):
                 ns_q,
                 t_ctx,
                 y_ctx,
+                M_exp_ctx=M_exp_ctx,
+                M_exp_q=M_exp_q,
+                outcome_type=outcome_type,
+                event_ctx=event_ctx,
+                role_hints=role_hints,
                 precision=precision,
                 always_screen_learned_cols=always_screen_learned_cols,
                 learned_gate_floor=learned_gate_floor,
@@ -2896,6 +3177,13 @@ class MultimodalTabularPFN(nn.Module):
             X_exp_q,
             context_rows,
             query_rows,
+            M_exp_ctx=M_exp_ctx,
+            M_exp_q=M_exp_q,
+            t_ctx=t_ctx,
+            y_ctx=y_ctx,
+            outcome_type=outcome_type,
+            event_ctx=event_ctx,
+            role_hints=role_hints,
             note_stream=note_stream,
             precision=precision,
             always_screen_learned_cols=always_screen_learned_cols,
@@ -3914,7 +4202,13 @@ def train_multimodal_pfn(
         tab_init_saved = {"step": -1}
         prior_dict = dict(init_src.get("prior") or asdict(PriorConfig()))
     if init_src is not None and init_from_head == "source":
-        _load_init_state(tab_init_model, init_src["tabular_weights"], "tabular head", init_src_path)
+        _load_init_state(
+            tab_init_model,
+            init_src["tabular_weights"],
+            "tabular head",
+            init_src_path,
+            allow_missing_prefixes=ZERO_INIT_TABULAR_PREFIXES,
+        )
         tab_init_model.eval()
     prior_dict["design_split"] = "train"  # strictly enforce train-only designs during training!
     prior = PriorConfig(**prior_dict)
@@ -4236,6 +4530,9 @@ def train_multimodal_pfn(
         }
         if host_note_stream:
             rich_episode_kwargs["host_note_stream"] = True
+        if prior.continuous_outcome_prob > 0.0 or prior.survival_outcome_prob > 0.0:
+            rich_episode_kwargs["continuous_outcome_prob"] = float(prior.continuous_outcome_prob)
+            rich_episode_kwargs["survival_outcome_prob"] = float(prior.survival_outcome_prob)
         if library_path is not None:
             from functools import partial
 
@@ -4782,6 +5079,7 @@ def train_multimodal_pfn(
             mm_n_list, tab_n_list, tab_p_list = [], [], []
             v23_n_list, v23_p_list = [], []
             rich_losses, rich_cates, rich_props, rich_n_list, rich_p_list = [], [], [], [], []
+            cate_shares = []
             rich_skipped = 0
             rich_capture_stats = {k: [] for k in ("rich_capture_fraction", "rich_single_cohort_fraction",
                                                   "rich_disease_program_fraction", "rich_notes_retained",
@@ -4834,6 +5132,8 @@ def train_multimodal_pfn(
                     )
                     oracle = torch.stack([ep["true_y0_q"], ep["true_y1_q"]], dim=1)
                     ep_meta = ep["meta"]
+                    v23_otype = str(ep_meta.get("outcome_type", "binary"))
+                    v23_ev_ctx = ep.get("event_ctx") if v23_otype == "survival" else None
                     v23_is_notes_only = bool(ep_meta.get("obs_mode") == "notes_only")
                     detach_head_now = bool(
                         detach_head_on_notes_only and v23_is_notes_only and not cur_head_frozen
@@ -4848,6 +5148,8 @@ def train_multimodal_pfn(
                                 ep["note_stream_q"],
                                 ep["t_ctx"],
                                 ep["y_ctx"],
+                                outcome_type=v23_otype,
+                                event_ctx=v23_ev_ctx,
                                 precision=precision,
                                 always_screen_learned_cols=cur_screen_learned,
                                 learned_gate_floor=cur_gate_floor,
@@ -4856,10 +5158,21 @@ def train_multimodal_pfn(
                             )
                         else:
                             ol, pl, sc, head_memory = model.forward_tabular(
-                                ep["X_ctx"], ep["t_ctx"], ep["y_ctx"], ep["X_q"]
+                                ep["X_ctx"],
+                                ep["t_ctx"],
+                                ep["y_ctx"],
+                                ep["X_q"],
+                                outcome_type=v23_otype,
+                                event_ctx=v23_ev_ctx,
                             )
                         ep_loss, parts = model.tabular_head.loss_components(
-                            ol, pl, sc, oracle, ep["true_prop_q"], true_roles=None
+                            ol,
+                            pl,
+                            sc,
+                            oracle,
+                            ep["true_prop_q"],
+                            true_roles=None,
+                            ard_tau=head_memory.last_ard_tau,
                         )
                         del head_memory
                         updated = _backward_study(model, ep_loss, aux_out, oracle, ep["true_prop_q"],
@@ -4872,6 +5185,7 @@ def train_multimodal_pfn(
                             v23_losses.append(float(ep_loss.detach().item()))
                             v23_cates.append(float(parts["cate_loss"]))
                             v23_props.append(float(parts["propensity_loss"]))
+                            cate_shares.append(float(parts.get("cate_loss_share", 0.0)))
                             v23_n_list.append(int(ep_meta["n_ctx"]))
                             v23_p_list.append(int(ep_meta["p"]))
                     continue
@@ -4883,6 +5197,8 @@ def train_multimodal_pfn(
                         continue
                     oracle = torch.stack([ep["true_y0_q"], ep["true_y1_q"]], dim=1)
                     ep_meta = ep["meta"]
+                    rich_otype = str(ep_meta.get("outcome_type", "binary"))
+                    rich_ev_ctx = ep.get("event_ctx") if rich_otype == "survival" else None
                     detach_head_now = not cur_head_frozen and _detach_rich_head(ep_meta, detach_head_on_notes_only)
                     aux_out = _SequentialAux() if cur_aux_z_weight > 0.0 else None
                     with _temporary_freeze_tabular_head(model, detach_head_now):
@@ -4895,6 +5211,8 @@ def train_multimodal_pfn(
                                 ep["note_stream_q"],
                                 ep["t_ctx"],
                                 ep["y_ctx"],
+                                outcome_type=rich_otype,
+                                event_ctx=rich_ev_ctx,
                                 precision=precision,
                                 always_screen_learned_cols=cur_screen_learned,
                                 learned_gate_floor=cur_gate_floor,
@@ -4903,9 +5221,22 @@ def train_multimodal_pfn(
                                 **_encoder_grad_kwargs(encoder_grad_patients, seed, step, micro_idx),
                             )
                         else:
-                            ol, pl, sc, head_memory = model.forward_tabular(ep["X_ctx"], ep["t_ctx"], ep["y_ctx"], ep["X_q"])
+                            ol, pl, sc, head_memory = model.forward_tabular(
+                                ep["X_ctx"],
+                                ep["t_ctx"],
+                                ep["y_ctx"],
+                                ep["X_q"],
+                                outcome_type=rich_otype,
+                                event_ctx=rich_ev_ctx,
+                            )
                         ep_loss, parts = model.tabular_head.loss_components(
-                            ol, pl, sc, oracle, ep["true_prop_q"], true_roles=None
+                            ol,
+                            pl,
+                            sc,
+                            oracle,
+                            ep["true_prop_q"],
+                            true_roles=None,
+                            ard_tau=head_memory.last_ard_tau,
                         )
                         del head_memory
                         updated = _backward_study(model, ep_loss, aux_out, oracle, ep["true_prop_q"],
@@ -4918,6 +5249,7 @@ def train_multimodal_pfn(
                             rich_losses.append(float(ep_loss.detach().item()))
                             rich_cates.append(float(parts["cate_loss"]))
                             rich_props.append(float(parts["propensity_loss"]))
+                            cate_shares.append(float(parts.get("cate_loss_share", 0.0)))
                             rich_n_list.append(int(ep_meta["n_ctx"]))
                             rich_capture_stats["rich_capture_fraction"].append(float(ep_meta["capture"] != "reference"))
                             rich_capture_stats["rich_single_cohort_fraction"].append(float(ep_meta["single_cohort"]))
@@ -4936,16 +5268,62 @@ def train_multimodal_pfn(
                     rows = payload
                     ctx_rows = rows[:n_ctx_ep]
                     q_rows = rows[n_ctx_ep:]
-                    oracle = torch.tensor(
-                        [[r[k] for k in TARGETS] for r in q_rows],
-                        device=dev,
-                        dtype=torch.float32,
-                    )
-                    true_prop = torch.tensor(
-                        [r[PROPENSITY_COL] for r in q_rows],
-                        device=dev,
-                        dtype=torch.float32,
-                    )
+                    mm_otype = "binary"
+                    mm_t_ctx: torch.Tensor | None = None
+                    mm_y_ctx: torch.Tensor | None = None
+                    mm_ev_ctx: torch.Tensor | None = None
+                    if prior.continuous_outcome_prob > 0.0 or prior.survival_outcome_prob > 0.0:
+                        from oci.tabular_pfn.prior import convert_study_outcome, sample_outcome_type
+
+                        mm_out_rng = np.random.default_rng([seed, step, micro_idx, 524287])
+                        mm_otype = sample_outcome_type(prior, mm_out_rng)
+                    if mm_otype != "binary":
+                        t_all = np.asarray([r["treatment_indicator"] for r in rows], dtype=np.float32)
+                        y_all = np.asarray([r["outcome_indicator"] for r in rows], dtype=np.float32)
+                        y0_all = np.asarray([r[TARGETS[0]] for r in rows], dtype=np.float32)
+                        y1_all = np.asarray([r[TARGETS[1]] for r in rows], dtype=np.float32)
+                        pr_all = np.asarray([r[PROPENSITY_COL] for r in rows], dtype=np.float32)
+                        conv = convert_study_outcome(
+                            {
+                                "t": t_all,
+                                "y": y_all,
+                                "true_y0": y0_all,
+                                "true_y1": y1_all,
+                                "true_ite": y1_all - y0_all,
+                                "true_propensity": pr_all,
+                                "meta": {"outcome_type": "binary"},
+                            },
+                            mm_otype,
+                            mm_out_rng,
+                        )
+                        mm_t_ctx = torch.from_numpy(conv["t"][:n_ctx_ep]).to(dev)
+                        mm_y_ctx = torch.from_numpy(conv["y"][:n_ctx_ep]).to(dev)
+                        if mm_otype == "survival":
+                            mm_ev_ctx = torch.from_numpy(conv["event"][:n_ctx_ep]).to(dev)
+                            ctx_center = float(
+                                0.5 * (conv["true_y0"][:n_ctx_ep] + conv["true_y1"][:n_ctx_ep]).mean()
+                            )
+                            q0 = conv["true_y0"][n_ctx_ep:] - ctx_center
+                            q1 = conv["true_y1"][n_ctx_ep:] - ctx_center
+                        else:
+                            q0 = conv["true_y0"][n_ctx_ep:]
+                            q1 = conv["true_y1"][n_ctx_ep:]
+                        oracle = torch.stack(
+                            [torch.from_numpy(q0).to(dev), torch.from_numpy(q1).to(dev)],
+                            dim=1,
+                        ).float()
+                        true_prop = torch.from_numpy(pr_all[n_ctx_ep:]).to(dev).float()
+                    else:
+                        oracle = torch.tensor(
+                            [[r[k] for k in TARGETS] for r in q_rows],
+                            device=dev,
+                            dtype=torch.float32,
+                        )
+                        true_prop = torch.tensor(
+                            [r[PROPENSITY_COL] for r in q_rows],
+                            device=dev,
+                            dtype=torch.float32,
+                        )
                     if kind == "multimodal_presence":
                         mm_notes_only = bool(prov.get("notes_only", False))
                     else:
@@ -4962,6 +5340,10 @@ def train_multimodal_pfn(
                             ctx_rows,
                             q_rows,
                             notes_only=mm_notes_only,
+                            t_ctx=mm_t_ctx,
+                            y_ctx=mm_y_ctx,
+                            outcome_type=mm_otype,
+                            event_ctx=mm_ev_ctx,
                             precision=precision,
                             always_screen_learned_cols=cur_screen_learned,
                             learned_gate_floor=cur_gate_floor,
@@ -4969,7 +5351,13 @@ def train_multimodal_pfn(
                             **_encoder_grad_kwargs(encoder_grad_patients, seed, step, micro_idx),
                         )
                         ep_loss, parts = model.tabular_head.loss_components(
-                            ol, pl, sc, oracle, true_prop, true_roles=None
+                            ol,
+                            pl,
+                            sc,
+                            oracle,
+                            true_prop,
+                            true_roles=None,
+                            ard_tau=head_memory.last_ard_tau,
                         )
                         del head_memory
                         updated = _backward_study(model, ep_loss, aux_out, oracle, true_prop,
@@ -4982,6 +5370,7 @@ def train_multimodal_pfn(
                             mm_losses.append(float(ep_loss.detach().item()))
                             mm_cates.append(float(parts["cate_loss"]))
                             mm_props.append(float(parts["propensity_loss"]))
+                            cate_shares.append(float(parts.get("cate_loss_share", 0.0)))
                             mm_n_list.append(n_ctx_ep)
                 else:
                     ep = payload
@@ -4989,19 +5378,50 @@ def train_multimodal_pfn(
                     M = ep["M"]
                     t = ep["t"]
                     y = ep["y"]
+                    tab_otype = str(ep.get("meta", {}).get("outcome_type", "binary"))
                     X_ctx_t = torch.from_numpy(X[:n_ctx_ep]).to(dev)
                     M_ctx_t = torch.from_numpy(M[:n_ctx_ep]).to(dev)
                     t_ctx_t = torch.from_numpy(t[:n_ctx_ep]).to(dev)
                     y_ctx_t = torch.from_numpy(y[:n_ctx_ep]).to(dev)
+                    ev_ctx_t = (
+                        torch.from_numpy(ep["event"][:n_ctx_ep]).to(dev)
+                        if tab_otype == "survival"
+                        else None
+                    )
                     X_q_t = torch.from_numpy(X[n_ctx_ep:]).to(dev)
                     M_q_t = torch.from_numpy(M[n_ctx_ep:]).to(dev)
-                    oracle = torch.from_numpy(
-                        np.stack([ep["true_y0"][n_ctx_ep:], ep["true_y1"][n_ctx_ep:]], axis=1)
-                    ).to(dev)
+                    t0_q_np = ep["true_y0"][n_ctx_ep:]
+                    t1_q_np = ep["true_y1"][n_ctx_ep:]
+                    if tab_otype == "survival":
+                        eta_obs_ctx = np.where(
+                            t[:n_ctx_ep] > 0.5, ep["true_y1"][:n_ctx_ep], ep["true_y0"][:n_ctx_ep]
+                        )
+                        ctx_shift = float(eta_obs_ctx.mean())
+                        t0_q_np = t0_q_np - ctx_shift
+                        t1_q_np = t1_q_np - ctx_shift
+                    oracle = torch.from_numpy(np.stack([t0_q_np, t1_q_np], axis=1)).to(dev)
                     true_prop = torch.from_numpy(ep["true_propensity"][n_ctx_ep:]).to(dev)
                     true_roles = torch.from_numpy(ep["roles"]).to(dev)
+                    tab_rh = None
+                    if model.tabular_head.cfg.enable_role_hints and prior.role_hint_prob > 0.0:
+                        hint_rng = np.random.default_rng(
+                            (seed * 1_000_003 + step * 97 + group.rank * 31 + micro_idx) & 0xFFFFFFFF
+                        )
+                        rh_np = sample_training_role_hints(
+                            ep["roles"], hint_rng, prob=prior.role_hint_prob
+                        )
+                        if rh_np is not None:
+                            tab_rh = torch.from_numpy(rh_np).to(dev)
                     ol, pl, sc, mem = model.forward_tabular(
-                        X_ctx_t, t_ctx_t, y_ctx_t, X_q_t, M_ctx=M_ctx_t, M_q=M_q_t
+                        X_ctx_t,
+                        t_ctx_t,
+                        y_ctx_t,
+                        X_q_t,
+                        M_ctx=M_ctx_t,
+                        M_q=M_q_t,
+                        outcome_type=tab_otype,
+                        event_ctx=ev_ctx_t,
+                        role_hints=tab_rh,
                     )
                     ep_loss, parts = model.tabular_head.loss_components(
                         ol,
@@ -5013,6 +5433,7 @@ def train_multimodal_pfn(
                         nuis_screen_logits=mem.nuis_screen_logits,
                         mod_screen_logits=mem.mod_screen_logits,
                         true_roles=true_roles,
+                        ard_tau=mem.last_ard_tau,
                     )
                     del ep
                     if torch.isfinite(ep_loss):
@@ -5021,6 +5442,7 @@ def train_multimodal_pfn(
                         tab_losses.append(float(ep_loss.detach().item()))
                         tab_cates.append(float(parts["cate_loss"]))
                         tab_roles.append(float(parts.get("role_loss", 0.0)))
+                        cate_shares.append(float(parts.get("cate_loss_share", 0.0)))
                         tab_n_list.append(n_ctx_ep)
                         tab_p_list.append(int(prov["p"]))
 
@@ -5032,6 +5454,7 @@ def train_multimodal_pfn(
                 "mm_loss": mm_losses, "mm_cate_loss": mm_cates, "mm_prop_loss": mm_props,
                 "v23_loss": v23_losses, "v23_cate_loss": v23_cates, "v23_prop_loss": v23_props,
                 "tab_loss": tab_losses, "tab_cate_loss": tab_cates, "tab_role_loss": tab_roles,
+                "cate_loss_share": cate_shares,
                 "aux_z_loss": aux_z_losses, "mean_mm_n": mm_n_list, "mean_v23_n": v23_n_list,
                 "mean_v23_p": v23_p_list, "mean_tab_n": tab_n_list, "mean_tab_p": tab_p_list,
                 **({
@@ -5425,6 +5848,19 @@ def _build_parser(train_defaults: dict | None = None) -> argparse.ArgumentParser
     pred.add_argument("--batch-size", type=int, help="Study attention patient block for --low-memory (default 128)")
     pred.add_argument("--temporal-batch-size", type=int,
                       help="Optional cap on the checkpoint's temporal batch size. May change predictions.")
+    pred.add_argument(
+        "--outcome-type",
+        default="binary",
+        help="Outcome type: binary, continuous, or survival (aliases: time_to_event, tte, cox).",
+    )
+    pred.add_argument("--treatment-col", default="treatment_indicator")
+    pred.add_argument("--outcome-col", default="outcome_indicator")
+    pred.add_argument("--time-col", default=None, help="Follow-up time column for survival outcomes (default: event_time).")
+    pred.add_argument("--event-col", default=None, help="Binary absorbing event status column for survival outcomes (default: event_indicator).")
+    pred.add_argument("--tabular-cols", action="append", default=None, help="Pre-structured patient-level tabular column(s) in the Parquet files to fuse with multimodal streams.")
+    pred.add_argument("--confounder-cols", action="append", default=None, help="Designated candidate confounder column(s) (comma-separated or repeatable).")
+    pred.add_argument("--modifier-cols", action="append", default=None, help="Designated candidate effect-modifier column(s) (comma-separated or repeatable).")
+    pred.add_argument("--features-json", type=Path, default=None, help="Optional JSON spec naming confounder and effect-modifier candidates.")
     return parser
 
 
@@ -5634,6 +6070,15 @@ def _dispatch(args: argparse.Namespace, preset: str | None, group: TrainingGroup
             backbone_path=args.backbone_path, use_best=args.use_best, notes_only=args.notes_only,
             inference_batch_size=(args.batch_size or 128) if args.low_memory else None,
             temporal_batch_size=args.temporal_batch_size,
+            outcome_type=args.outcome_type,
+            treatment_col=args.treatment_col,
+            outcome_col=args.outcome_col,
+            time_col=args.time_col,
+            event_col=args.event_col,
+            tabular_cols=args.tabular_cols,
+            confounder_cols=args.confounder_cols,
+            modifier_cols=args.modifier_cols,
+            features_json=args.features_json,
         )
         print(f"Wrote predictions for {count} patients to {args.output}")
         return

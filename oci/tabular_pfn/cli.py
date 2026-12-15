@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from collections.abc import Sequence
 from dataclasses import asdict, replace
 from pathlib import Path
 
@@ -20,10 +21,18 @@ import torch
 
 from .distributed import SINGLE_PROCESS, TrainingGroup, training_session
 from .model import (
+    CATE_LOSS_TYPES,
     LOO_MODES,
     SparseTabularCausalPFN,
     TabularModelConfig,
     format_role_summary,
+)
+from .outcomes import (
+    OUTCOME_TYPES,
+    build_role_hints_array,
+    format_prediction_columns,
+    merge_role_hint_specs,
+    normalize_outcome_type,
 )
 from .preprocessing import TabularPreprocessor, read_tabular_file
 from .presets import PRESETS, RUN_KEY_DEFAULTS, RUN_KEYS, cli_defaults, get_preset, preset_sha256
@@ -91,7 +100,13 @@ def predict_tabular(
     id_col: str = "patient_id",
     treatment_col: str = "treatment_indicator",
     outcome_col: str = "outcome_indicator",
+    outcome_type: str = "binary",
+    time_col: str | None = None,
+    event_col: str | None = None,
     feature_cols: list[str] | None = None,
+    confounder_cols: Sequence[str] | None = None,
+    modifier_cols: Sequence[str] | None = None,
+    features_json: str | Path | None = None,
     context_size: int | None = None,
     cv_folds: int | None = None,
     query_batch_size: int = 512,
@@ -101,7 +116,12 @@ def predict_tabular(
     calibrate_roles: bool = True,
     seed: int = 42,
 ):
-    """Estimate arm risks, uncertainty SDs, propensities, CATEs, and optional column roles.
+    """Estimate counterfactual arm outcomes, uncertainty SDs, propensities, CATEs, and roles.
+
+    Supports ``outcome_type`` in ``{"binary", "continuous", "survival"}`` (aliases
+    ``"time_to_event"``, ``"tte"``, ``"cox"``; for survival, ``time_col`` defaults to
+    ``"event_time"`` and ``event_col`` to ``"event_indicator"``) and user-designated
+    ``confounder_cols`` / ``modifier_cols`` / ``features_json`` candidate hints.
 
     Supports three modes:
       1. Explicit ``--context`` + ``--queries`` tables.
@@ -114,14 +134,47 @@ def predict_tabular(
     """
     model.eval()
     device = model.centers.device
+    otype = normalize_outcome_type(outcome_type)
     ctx_tbl = read_tabular_file(context_file)
-    exclude = {id_col, treatment_col, outcome_col}
+    if otype == "survival":
+        y_col = time_col or (outcome_col if outcome_col != "outcome_indicator" else "event_time")
+        ev_col = event_col or "event_indicator"
+        if y_col not in ctx_tbl.column_names or ev_col not in ctx_tbl.column_names:
+            raise ValueError(
+                f"Survival prediction requires time column {y_col!r} and event column {ev_col!r} in context"
+            )
+    else:
+        y_col = outcome_col
+        ev_col = None
+
+    hint_spec = merge_role_hint_specs(
+        confounder_cols=confounder_cols,
+        modifier_cols=modifier_cols,
+        features_json=features_json,
+    )
+    exclude = {id_col, treatment_col, y_col}
+    if ev_col is not None:
+        exclude.add(ev_col)
     if feature_cols is None:
         feature_cols = [
             c
             for c in ctx_tbl.column_names
             if c not in exclude and not c.lower().startswith(ORACLE_COLUMN_PREFIXES)
         ]
+    else:
+        feature_cols = list(feature_cols)
+        for c in feature_cols:
+            if c.lower().startswith(ORACLE_COLUMN_PREFIXES):
+                raise ValueError(f"Oracle-prefixed column {c!r} cannot be used as a feature")
+    if not hint_spec.is_empty:
+        missing_hints = [c for c in hint_spec.all_cols if c not in ctx_tbl.column_names]
+        if missing_hints:
+            raise ValueError(
+                f"Designated confounder/modifier column(s) not found in context: {', '.join(missing_hints)}"
+            )
+        for c in hint_spec.all_cols:
+            if c not in feature_cols and c not in exclude:
+                feature_cols.append(c)
 
     need_roles = role_report_path is not None or print_roles
     report = None
@@ -132,13 +185,26 @@ def predict_tabular(
             raise ValueError("--cv-folds must be between 2 and N")
         n_total = ctx_tbl.num_rows
         t_all = np.asarray(ctx_tbl[treatment_col].to_pylist(), dtype=np.float32)
+        y_all = np.asarray(ctx_tbl[y_col].to_pylist(), dtype=np.float32)
+        ev_all = (
+            np.asarray(ctx_tbl[ev_col].to_pylist(), dtype=np.float32)
+            if ev_col is not None
+            else None
+        )
         rng = np.random.default_rng(seed)
-        # Stratified fold assignment by treatment arm
+        # Stratified fold assignment by treatment arm (and outcome / event status)
         fold_id = np.empty(n_total, dtype=np.int64)
-        for arm_val in (0, 1):
-            idx_arm = np.flatnonzero((t_all > 0.5) == bool(arm_val))
-            rng.shuffle(idx_arm)
-            fold_id[idx_arm] = np.arange(len(idx_arm)) % cv_folds
+        if otype == "survival" and ev_all is not None:
+            strata = 2 * (t_all > 0.5).astype(int) + (ev_all > 0.5).astype(int)
+        elif otype == "continuous":
+            med = float(np.median(y_all))
+            strata = 2 * (t_all > 0.5).astype(int) + (y_all > med).astype(int)
+        else:
+            strata = (t_all > 0.5).astype(int)
+        for s_val in np.unique(strata):
+            idx_s = np.flatnonzero(strata == s_val)
+            rng.shuffle(idx_s)
+            fold_id[idx_s] = np.arange(len(idx_s)) % cv_folds
 
         p0_arr = np.empty(n_total, dtype=np.float32)
         p1_arr = np.empty(n_total, dtype=np.float32)
@@ -155,13 +221,24 @@ def predict_tabular(
             pre = TabularPreprocessor.for_model_config(model.cfg)
             X_tr, M_tr = pre.fit_transform(tr_tbl, feature_cols)
             X_va, M_va = pre.transform(va_tbl)
+            rh_tr = build_role_hints_array(
+                pre.feature_names, hint_spec, source_columns=pre.source_columns, strict=False
+            )
             t_tr = np.asarray(tr_tbl[treatment_col].to_pylist(), dtype=np.float32)
-            y_tr = np.asarray(tr_tbl[outcome_col].to_pylist(), dtype=np.float32)
+            y_tr = np.asarray(tr_tbl[y_col].to_pylist(), dtype=np.float32)
+            ev_tr = (
+                torch.from_numpy(np.asarray(tr_tbl[ev_col].to_pylist(), dtype=np.float32)).to(device)
+                if ev_col is not None
+                else None
+            )
             mem, scale = model.condition(
                 torch.from_numpy(X_tr).to(device),
                 torch.from_numpy(t_tr).to(device),
                 torch.from_numpy(y_tr).to(device),
                 M_ctx=torch.from_numpy(M_tr).to(device),
+                outcome_type=otype,
+                event_ctx=ev_tr,
+                role_hints=rh_tr,
             )
             p0, p1, s0, s1, prop = _score_queries_batched(
                 model, X_va, M_va, mem, scale, batch_size=query_batch_size
@@ -177,11 +254,15 @@ def predict_tabular(
                 ):
                     fn = row["feature"]
                     if fn not in role_acc:
-                        role_acc[fn] = {k: v for k, v in row.items() if isinstance(v, (int, float))}
+                        role_acc[fn] = {
+                            k: v
+                            for k, v in row.items()
+                            if isinstance(v, (int, float)) and not isinstance(v, bool)
+                        }
                         role_counts[fn] = 1
                     else:
                         for k, v in row.items():
-                            if isinstance(v, (int, float)):
+                            if isinstance(v, (int, float)) and not isinstance(v, bool):
                                 role_acc[fn][k] += v
                         role_counts[fn] += 1
 
@@ -228,14 +309,25 @@ def predict_tabular(
         pre = TabularPreprocessor.for_model_config(model.cfg)
         X_ctx, M_ctx = pre.fit_transform(ctx_tbl, feature_cols)
         X_q, M_q = pre.transform(q_tbl)
+        rh_ctx = build_role_hints_array(
+            pre.feature_names, hint_spec, source_columns=pre.source_columns, strict=False
+        )
         t_ctx = np.asarray(ctx_tbl[treatment_col].to_pylist(), dtype=np.float32)
-        y_ctx = np.asarray(ctx_tbl[outcome_col].to_pylist(), dtype=np.float32)
+        y_ctx = np.asarray(ctx_tbl[y_col].to_pylist(), dtype=np.float32)
+        ev_ctx = (
+            torch.from_numpy(np.asarray(ctx_tbl[ev_col].to_pylist(), dtype=np.float32)).to(device)
+            if ev_col is not None
+            else None
+        )
 
         mem, scale = model.condition(
             torch.from_numpy(X_ctx).to(device),
             torch.from_numpy(t_ctx).to(device),
             torch.from_numpy(y_ctx).to(device),
             M_ctx=torch.from_numpy(M_ctx).to(device),
+            outcome_type=otype,
+            event_ctx=ev_ctx,
+            role_hints=rh_ctx,
         )
         p0_arr, p1_arr, s0_arr, s1_arr, prop_arr = _score_queries_batched(
             model, X_q, M_q, mem, scale, batch_size=query_batch_size
@@ -253,27 +345,18 @@ def predict_tabular(
     output.parent.mkdir(parents=True, exist_ok=True)
     id_field = q_tbl.schema.field(id_col) if id_col in q_tbl.column_names else pa.field("patient_id", pa.int64())
     q_ids = q_tbl[id_col].to_pylist() if id_col in q_tbl.column_names else list(range(q_tbl.num_rows))
+    pred_cols = format_prediction_columns(otype, p0_arr, p1_arr, s0_arr, s1_arr, prop_arr)
     schema = pa.schema(
         [
             id_field,
-            ("risk_control", pa.float32()),
-            ("risk_treated", pa.float32()),
-            ("risk_difference", pa.float32()),
-            ("risk_control_sd", pa.float32()),
-            ("risk_treated_sd", pa.float32()),
-            ("propensity_score", pa.float32()),
+            *[(name, pa.float32()) for name in pred_cols],
             ("outside_overlap", pa.bool_()),
         ]
     )
     table = pa.Table.from_arrays(
         [
             q_ids,
-            p0_arr,
-            p1_arr,
-            (p1_arr - p0_arr),
-            s0_arr,
-            s1_arr,
-            prop_arr,
+            *pred_cols.values(),
             outside,
         ],
         schema=schema,
@@ -527,6 +610,9 @@ def main(argv=None):
         "with a fresh optimizer and schedule. The run keeps its own model config, including numerics flags; "
         "the architecture must be shape-compatible.",
     )
+    p_train.add_argument("--continuous-outcome-prob", type=float, default=0.0)
+    p_train.add_argument("--survival-outcome-prob", type=float, default=0.0)
+    p_train.add_argument("--role-hint-prob", type=float, default=0.0)
     defaults = TabularModelConfig()
     for key, value in vars(defaults).items():
         flag = "--" + key.replace("_", "-")
@@ -534,6 +620,10 @@ def main(argv=None):
             p_train.add_argument(flag, action=argparse.BooleanOptionalAction, default=value)
         elif key == "loo_mode":
             p_train.add_argument(flag, choices=LOO_MODES, default=value)
+        elif key == "cate_loss_type":
+            p_train.add_argument(flag, choices=CATE_LOSS_TYPES, default=value)
+        elif isinstance(value, str):
+            p_train.add_argument(flag, type=str, default=value)
         else:
             arg_type = float if isinstance(value, float) else int
             p_train.add_argument(flag, type=arg_type, default=value)
@@ -570,6 +660,16 @@ def main(argv=None):
     p_pred.add_argument("--id-col", default="patient_id")
     p_pred.add_argument("--treatment-col", default="treatment_indicator")
     p_pred.add_argument("--outcome-col", default="outcome_indicator")
+    p_pred.add_argument(
+        "--outcome-type",
+        default="binary",
+        help="Outcome type: binary, continuous, or survival (aliases: time_to_event, tte, cox).",
+    )
+    p_pred.add_argument("--time-col", default=None, help="Follow-up time column for survival outcomes (default: event_time).")
+    p_pred.add_argument("--event-col", default=None, help="Binary absorbing event status column for survival outcomes (default: event_indicator).")
+    p_pred.add_argument("--confounder-cols", action="append", default=None, help="Designated candidate confounder column(s) (comma-separated or repeatable).")
+    p_pred.add_argument("--modifier-cols", action="append", default=None, help="Designated candidate effect-modifier column(s) (comma-separated or repeatable).")
+    p_pred.add_argument("--features-json", type=Path, default=None, help="Optional JSON spec naming confounder and effect-modifier candidates.")
 
     argv = list(sys.argv[1:] if argv is None else argv)
     p_train.set_defaults(run_defaults={key: p_train.get_default(key) for key in RUN_KEYS})
@@ -619,6 +719,9 @@ def _dispatch(args, preset, group: TrainingGroup):
                 design_split="train",
                 presence_modality_blocks=args.presence_modality_blocks,
                 library_path=args.library_path,
+                continuous_outcome_prob=args.continuous_outcome_prob,
+                survival_outcome_prob=args.survival_outcome_prob,
+                role_hint_prob=args.role_hint_prob,
             )
             if group.primary:
                 _write_train_args(args, cfg, prior, preset, world_size=group.size)
@@ -699,6 +802,12 @@ def _dispatch(args, preset, group: TrainingGroup):
             id_col=args.id_col,
             treatment_col=args.treatment_col,
             outcome_col=args.outcome_col,
+            outcome_type=args.outcome_type,
+            time_col=args.time_col,
+            event_col=args.event_col,
+            confounder_cols=args.confounder_cols,
+            modifier_cols=args.modifier_cols,
+            features_json=args.features_json,
             context_size=args.context_size,
             cv_folds=args.cv_folds,
             query_batch_size=args.query_batch_size,

@@ -28,9 +28,27 @@ from torch.utils.checkpoint import checkpoint
 
 from oci.longitudinal.model import ArmScale, RidgeFit, _predict_ridge, _sinh_grid
 
+from .outcomes import (
+    OUTCOME_TYPES,
+    breslow_cumulative_hazard,
+    cox_working_weights,
+    nelson_aalen_cumulative_hazard,
+    normalize_role_hints_tensor,
+    outcome_type_id,
+    validate_context_outcome,
+)
 from .prior import ROLE_NAMES
 
 CHECKPOINT_FORMAT_VERSION = 1
+CATE_LOSS_TYPES = ("mse", "rmse_mse", "huber_mse")
+ZERO_INIT_TABULAR_PREFIXES: tuple[str, ...] = (
+    "outcome_type_embed.",
+    "col_outcome_type_embed.",
+    "survival_token_proj.",
+    "hint_col_proj.",
+    "hint_col2_proj.",
+    "hint_gate_bias.",
+)
 COL_STAT_DIM = 24
 COL_STAT_DIM_V3 = 32
 ROB_STAT_DIM = 6
@@ -48,10 +66,19 @@ FIXED_FORMAT_VERSION = 2
 
 
 def checkpoint_format_version(cfg: "TabularModelConfig") -> int:
-    """1 for legacy numerics (format 1 behaviour); 2 when ``loo_mode``, ``zero_x2_binary``, or
-    ``small_p_fixes`` differ from the legacy defaults."""
+    """1 for legacy numerics (format 1 behaviour); 2 when ``loo_mode``, ``zero_x2_binary``,
+    ``small_p_fixes``, multi-outcome, or role-hint options differ from the legacy defaults."""
 
-    legacy = cfg.loo_mode == "clamp_legacy" and not cfg.zero_x2_binary and not cfg.small_p_fixes
+    legacy = (
+        cfg.loo_mode == "clamp_legacy"
+        and not cfg.zero_x2_binary
+        and not cfg.small_p_fixes
+        and not cfg.enable_multi_outcome
+        and not cfg.enable_role_hints
+        and not cfg.cate_loss_normalize
+        and cfg.cate_loss_type == "mse"
+        and cfg.ard_cate_loss_weight == 0.0
+    )
     return CHECKPOINT_FORMAT_VERSION if legacy else FIXED_FORMAT_VERSION
 
 
@@ -88,6 +115,13 @@ class TabularModelConfig:
     #   * the saturating channel ``X_sat`` is zeroed on two-valued columns (a duplicate of X there).
     small_p_fixes: bool = False
     small_p_em_min_features: int = 8
+    # Multi-outcome (binary / continuous / Cox survival), user role hints, & balanced CATE loss.
+    # All default to off/legacy so archived binary checkpoints load with strict=True unchanged.
+    enable_multi_outcome: bool = False
+    enable_role_hints: bool = False
+    cate_loss_normalize: bool = False
+    cate_loss_type: str = "mse"  # "mse" | "rmse_mse" | "huber_mse"
+    ard_cate_loss_weight: float = 0.0
 
     def __post_init__(self):
         if (
@@ -109,6 +143,7 @@ class TabularModelConfig:
             or self.cate_loss_weight < 0
             or self.propensity_loss_weight < 0
             or self.role_loss_weight < 0
+            or self.ard_cate_loss_weight < 0
         ):
             raise ValueError("Invalid tabular PFN model configuration")
         if self.col_dim % self.heads or self.study_width % self.heads:
@@ -123,6 +158,8 @@ class TabularModelConfig:
             raise ValueError("loo_max_leverage must be in (0, 1]")
         if self.small_p_em_min_features < 0:
             raise ValueError("small_p_em_min_features must be >= 0")
+        if self.cate_loss_type not in CATE_LOSS_TYPES:
+            raise ValueError(f"cate_loss_type must be one of {CATE_LOSS_TYPES}")
 
 
 @dataclass
@@ -197,6 +234,11 @@ class TabularMemory:
     # Inference only. Store the initial context on the host instead of every layer's
     # keys on the device. A query runs through the study layers alongside this context.
     host_context: tuple[torch.Tensor, int] | None = None
+    # Multi-outcome & role-hint state
+    outcome_type: str = "binary"
+    cox_m_mean: torch.Tensor | None = None
+    role_hints: torch.Tensor | None = None
+    last_ard_tau: torch.Tensor | None = None
 
     def max_gate(self, kind: str) -> torch.Tensor:
         if kind == "er":
@@ -1072,6 +1114,48 @@ class SparseTabularCausalPFN(nn.Module):
         self.register_buffer("centers", centers)
         self.register_buffer("bin_widths", local_width)
 
+        # 8. Optional zero-initialized multi-outcome & role-hint modules (created last to
+        # preserve RNG init order and strict=True loading of archived binary checkpoints).
+        if cfg.enable_multi_outcome:
+            self.outcome_type_embed = nn.Embedding(len(OUTCOME_TYPES), s_dim)
+            self.col_outcome_type_embed = nn.Embedding(len(OUTCOME_TYPES), c_dim)
+            self.survival_token_proj = nn.Linear(2, s_dim)
+            nn.init.zeros_(self.outcome_type_embed.weight)
+            nn.init.zeros_(self.col_outcome_type_embed.weight)
+            nn.init.zeros_(self.survival_token_proj.weight)
+            nn.init.zeros_(self.survival_token_proj.bias)
+
+        if cfg.enable_role_hints:
+            self.hint_col_proj = nn.Linear(2, c_dim)
+            self.hint_col2_proj = nn.Linear(2, c_dim)
+            self.hint_gate_bias = nn.Linear(2, 4)
+            for mod in (self.hint_col_proj, self.hint_col2_proj, self.hint_gate_bias):
+                nn.init.zeros_(mod.weight)
+                nn.init.zeros_(mod.bias)
+
+    @staticmethod
+    def _append_hinted_indices(
+        base_idx: torch.Tensor,
+        hint_mask: torch.Tensor,
+        score: torch.Tensor,
+    ) -> torch.Tensor:
+        """Append active hinted column indices not already present in ``base_idx``."""
+        if not bool(hint_mask.any().item()):
+            return base_idx
+        present = torch.zeros(len(hint_mask), device=base_idx.device, dtype=torch.bool)
+        present[base_idx] = True
+        extra = torch.nonzero(hint_mask & (~present), as_tuple=False).squeeze(-1)
+        if len(extra) == 0:
+            return base_idx
+        order = torch.argsort(score[extra], descending=True, stable=True)
+        return torch.cat([base_idx, extra[order]], dim=0)
+
+    def _outcome_token_type_bias(self, scale: ArmScale, dtype: torch.dtype, device: torch.device) -> torch.Tensor | None:
+        if not self.cfg.enable_multi_outcome:
+            return None
+        tid = torch.tensor(outcome_type_id(scale.outcome_type), device=device, dtype=torch.long)
+        return self.outcome_type_embed(tid).to(dtype=dtype)
+
     def _loo_kwargs(self) -> dict:
         if self.cfg.loo_mode == "exact":
             return {"loo_mode": "exact", "max_leverage": float(self.cfg.loo_max_leverage)}
@@ -1142,15 +1226,23 @@ class SparseTabularCausalPFN(nn.Module):
             slots = torch.cat([slots, pad], dim=1)
         return slots
 
-    def _assemble_context(self, slots, t, y, scale):
+    def _assemble_context(self, slots, t, y, scale, *, surv_feats: torch.Tensor | None = None):
         arm = t.long()
-        standardized = (y - scale.rate[arm]) / scale.sd[arm]
-        base_logit = scale.rate.logit()[arm]
+        if scale.outcome_type == "survival":
+            standardized = y / scale.sd[arm].clamp_min(1e-4)
+        else:
+            standardized = (y - scale.rate[arm]) / scale.sd[arm].clamp_min(1e-4)
+        base_offset = scale.base_token_offsets()[arm]
         log_n = torch.log1p(scale.counts[arm])
         ones = torch.ones_like(t)
-        token_in = torch.stack([t, standardized, base_logit, log_n, ones, ones], dim=-1)
-        tok = self.outcome_token(token_in).unsqueeze(1)
-        return torch.cat([slots, tok], dim=1)
+        token_in = torch.stack([t, standardized, base_offset, log_n, ones, ones], dim=-1)
+        tok = self.outcome_token(token_in)
+        type_bias = self._outcome_token_type_bias(scale, tok.dtype, tok.device)
+        if type_bias is not None:
+            tok = tok + type_bias
+        if self.cfg.enable_multi_outcome and surv_feats is not None:
+            tok = tok + self.survival_token_proj(surv_feats.to(device=tok.device, dtype=tok.dtype))
+        return torch.cat([slots, tok.unsqueeze(1)], dim=1)
 
     def _assemble_arm_queries(self, slots, scale):
         n_q = len(slots)
@@ -1158,11 +1250,14 @@ class SparseTabularCausalPFN(nn.Module):
         arms = slots.new_tensor([0.0, 1.0]).expand(n_q, 2)
         zeros = torch.zeros_like(arms)
         ones = torch.ones_like(arms)
-        base_logit = scale.rate.logit()[None, :].expand(n_q, 2)
+        base_offset = scale.base_token_offsets()[None, :].expand(n_q, 2)
         log_n = torch.log1p(scale.counts)[None, :].expand(n_q, 2)
-        token_in = torch.stack([arms, zeros, base_logit, log_n, zeros, ones], dim=-1)
-        tok = self.outcome_token(token_in).unsqueeze(2)
-        return torch.cat([s_exp, tok], dim=2).flatten(0, 1)
+        token_in = torch.stack([arms, zeros, base_offset, log_n, zeros, ones], dim=-1)
+        tok = self.outcome_token(token_in)
+        type_bias = self._outcome_token_type_bias(scale, tok.dtype, tok.device)
+        if type_bias is not None:
+            tok = tok + type_bias
+        return torch.cat([s_exp, tok.unsqueeze(2)], dim=2).flatten(0, 1)
 
     def _assemble_propensity_queries(self, slots, scale):
         n_q = len(slots)
@@ -1173,10 +1268,15 @@ class SparseTabularCausalPFN(nn.Module):
         base_logit = tx_rate.logit().expand(n_q)
         log_n = torch.log1p(total_n).expand(n_q)
         token_in = torch.stack([half, zeros, base_logit, log_n, zeros, zeros], dim=-1)
-        tok = self.outcome_token(token_in).unsqueeze(1)
-        return torch.cat([slots, tok], dim=1)
+        tok = self.outcome_token(token_in)
+        type_bias = self._outcome_token_type_bias(scale, tok.dtype, tok.device)
+        if type_bias is not None:
+            tok = tok + type_bias
+        return torch.cat([slots, tok.unsqueeze(1)], dim=1)
 
-    def _host_slots(self, X, X2, M, mem, X_sat, M_c, scale, batch_size, *, t=None, y=None):
+    def _host_slots(
+        self, X, X2, M, mem, X_sat, M_c, scale, batch_size, *, t=None, y=None, surv_feats=None
+    ):
         """Build context or query tokens in patient blocks, with fp32 host storage."""
         if self.training or torch.is_grad_enabled():
             raise RuntimeError("streaming requires eval() and disabled gradients")
@@ -1194,7 +1294,8 @@ class SparseTabularCausalPFN(nn.Module):
                 X_sat=None if X_sat is None else X_sat[sl], M_c=None if M_c is None else M_c[sl],
             )
             if t is not None:
-                out[sl].copy_(self._assemble_context(slots, t[sl], y[sl], scale))
+                sf = None if surv_feats is None else surv_feats[sl]
+                out[sl].copy_(self._assemble_context(slots, t[sl], y[sl], scale, surv_feats=sf))
             else:
                 out[2 * start:2 * end].copy_(self._assemble_arm_queries(slots, scale))
                 out[2 * n + start:2 * n + end].copy_(self._assemble_propensity_queries(slots, scale))
@@ -1306,14 +1407,40 @@ class SparseTabularCausalPFN(nn.Module):
         *,
         M_ctx: torch.Tensor | None = None,
         inference_batch_size: int | None = None,
+        outcome_type: str = "binary",
+        event_ctx: torch.Tensor | None = None,
+        role_hints: torch.Tensor | np.ndarray | None = None,
     ) -> tuple[TabularMemory, ArmScale]:
-        """Condition on observational context table ``(X_ctx, t_ctx, y_ctx)`` (zero oracle info)."""
+        """Condition on observational context table ``(X_ctx, t_ctx, y_ctx)`` (zero oracle info).
+
+        Supports ``outcome_type`` in ``{"binary", "continuous", "survival"}`` (aliases
+        ``"time_to_event"``, ``"tte"``, ``"cox"``; for survival, ``y_ctx`` is positive follow-up
+        time and ``event_ctx`` is the binary absorbing event indicator) and optional user-designated
+        ``role_hints`` of shape ``(P, 2)`` (``[is_confounder, is_modifier]``).
+        """
         device_type = X_ctx.device.type
         with torch.amp.autocast(device_type=device_type, enabled=False):
-            t_f = t_ctx.float()
-            y_f = y_ctx.float()
+            otype, t_f, y_raw, ev_f = validate_context_outcome(
+                t_ctx, y_ctx, outcome_type=outcome_type, event=event_ctx
+            )
             n_ctx, p = X_ctx.shape
-            scale = ArmScale.from_context(t_f, y_f)
+            scale = ArmScale.from_context(t_f, y_raw, outcome_type=otype, event=ev_f)
+            rh = normalize_role_hints_tensor(role_hints, p, device=X_ctx.device)
+
+            H_na: torch.Tensor | None = None
+            surv_feats: torch.Tensor | None = None
+            if otype == "binary":
+                y_stat = y_raw
+                y_tok = y_raw
+            elif otype == "continuous":
+                y_stat = (y_raw - scale.global_mean) / scale.global_sd.clamp_min(1e-4)
+                y_tok = y_raw
+            else:
+                H_na = nelson_aalen_cumulative_hazard(y_raw, ev_f)
+                mart0 = ev_f - H_na
+                y_stat = mart0 / mart0.std(unbiased=False).clamp_min(1e-4)
+                y_tok = mart0
+                surv_feats = torch.stack([ev_f, torch.log1p(H_na)], dim=-1)
 
             # 1. Context-only standardization & O(N * P) observational column stats
             v3 = bool(self.cfg.use_v3_solver_basis)
@@ -1349,16 +1476,21 @@ class SparseTabularCausalPFN(nn.Module):
                     X_sat = X_sat * multi_valued.float().unsqueeze(0)
             if small_p:
                 col_stats, raw_nuis_prio = _column_sufficient_stats(
-                    X_s, X2_s, M_s, t_f, y_f, active_col, X_sat=X_sat, M_c=M_c,
+                    X_s, X2_s, M_s, t_f, y_stat, active_col, X_sat=X_sat, M_c=M_c,
                     small_p_fixes=True, value_valid=valid_col,
                 )
             else:
                 col_stats, raw_nuis_prio = _column_sufficient_stats(
-                    X_s, X2_s, M_s, t_f, y_f, valid_col, X_sat=X_sat, M_c=M_c
+                    X_s, X2_s, M_s, t_f, y_stat, valid_col, X_sat=X_sat, M_c=M_c
                 )
 
             # 2. O(P) Round-1 Column Role Encoder & Nuisance Screening
             h_col = self.col_in(col_stats)
+            if self.cfg.enable_multi_outcome:
+                tid = torch.tensor(outcome_type_id(otype), device=X_s.device, dtype=torch.long)
+                h_col = h_col + self.col_outcome_type_embed(tid).unsqueeze(0)
+            if self.cfg.enable_role_hints and rh is not None:
+                h_col = h_col + self.hint_col_proj(rh)
             for blk in self.col_global_blocks:
                 h_col = blk(h_col)
             nuis_screen_logits = self.nuis_screen_head(h_col).squeeze(-1)
@@ -1367,6 +1499,9 @@ class SparseTabularCausalPFN(nn.Module):
 
             k1 = min(p, self.cfg.top_k_nuis)
             nuis_idx = torch.topk(nuis_score, k1, largest=True).indices  # canonical score order
+            if rh is not None:
+                nuis_idx = self._append_hinted_indices(nuis_idx, active_col & (rh[:, 0] > 0.5), nuis_score)
+                k1 = len(nuis_idx)
 
             # 3. Correlation-Biased Column Attention on Top-K1 Nuisance Columns -> ARD Gates
             h_nuis = h_col[nuis_idx]
@@ -1379,7 +1514,23 @@ class SparseTabularCausalPFN(nn.Module):
             )
             for layer in self.nuis_col_layers:
                 h_nuis = layer(h_nuis, corr_nuis)
-            nuis_gates = torch.sigmoid(self.nuis_gate_head(h_nuis)).clamp(1e-3, 1.0)
+            nuis_gate_logits = self.nuis_gate_head(h_nuis)
+            if self.cfg.enable_role_hints and rh is not None:
+                gb = self.hint_gate_bias(rh[nuis_idx])
+                bk = 4 if v3 else 2
+                if self.cfg.decouple_rlearner_propensity:
+                    g_bias = torch.cat(
+                        [
+                            gb[:, 0:1].expand(-1, bk),
+                            gb[:, 1:2].expand(-1, bk),
+                            gb[:, 2:3].expand(-1, bk),
+                        ],
+                        dim=-1,
+                    )
+                else:
+                    g_bias = torch.cat([gb[:, 0:1].expand(-1, bk), gb[:, 2:3].expand(-1, bk)], dim=-1)
+                nuis_gate_logits = nuis_gate_logits + g_bias
+            nuis_gates = torch.sigmoid(nuis_gate_logits).clamp(1e-3, 1.0)
             v_nuis = active_col[nuis_idx].float()
 
             g_e_sat = g_e_miss = g_er_sat = g_er_miss = g_m_sat = g_m_miss = None
@@ -1436,6 +1587,8 @@ class SparseTabularCausalPFN(nn.Module):
                         + 0.35 * g_er_r1_max.detach()
                         + 1e-3 * raw_nuis_prio[nuis_idx].clamp(-10.0, 10.0)
                     )
+                    if rh is not None:
+                        r1_pair_prio = r1_pair_prio + 0.75 * rh[nuis_idx, 0]
                     r1_pair_prio = torch.where(valid_col[nuis_idx], r1_pair_prio, r1_pair_prio.new_full((), -1e5))
                     k_pn = min(k1, self.cfg.pair_top_k)
                     pn_loc = torch.topk(r1_pair_prio, k_pn, largest=True).indices
@@ -1448,7 +1601,7 @@ class SparseTabularCausalPFN(nn.Module):
                         _build_pairs_context(X_s, valid_col, nuis_pair_a, nuis_pair_b)
                     )
                     corr_ab_n = corr_nuis[pa_nuis, pb_nuis, 0]
-                    nuis_p_stats = self._nuis_pair_stats(P_nuis, t_f, y_f, corr_ab_n, nuis_pair_valid)
+                    nuis_p_stats = self._nuis_pair_stats(P_nuis, t_f, y_stat, corr_ab_n, nuis_pair_valid)
                     ha = h_nuis[pa_nuis]
                     hb = h_nuis[pb_nuis]
                     nuis_p_in = torch.cat(
@@ -1523,11 +1676,26 @@ class SparseTabularCausalPFN(nn.Module):
                 r_prop_fit, e_r_loo = prop_fit, e_loo
 
             lam_m = self.log_lam_m.float().exp().clamp(0.05, lam_hi)
-            out_fit, m_loo = _fit_ard_loo_cv_ridge(A_m, y_f, lam_m, cv_temp, **self._loo_kwargs())
+            cox_m_mean: torch.Tensor | None = None
+            if otype == "survival":
+                sqrt_w1, y_m_w, _ = cox_working_weights(ev_f, H_na)
+                A_m_w = sqrt_w1.unsqueeze(-1) * A_m
+                out_fit, m_loo_w = _fit_ard_loo_cv_ridge(
+                    A_m_w, y_m_w, lam_m, cv_temp, **self._loo_kwargs()
+                )
+                m_loo_raw = (m_loo_w / sqrt_w1).clamp(-4.0, 4.0)
+                cox_m_mean = m_loo_raw.mean().detach()
+                m_loo = m_loo_raw - cox_m_mean
+                H0_1 = breslow_cumulative_hazard(y_raw, ev_f, m_loo.detach())
+                mu_1 = H0_1 * m_loo.detach().exp()
+                sqrt_w2, y_res, _ = cox_working_weights(ev_f, mu_1)
+                t_res = sqrt_w2 * (t_f - e_r_loo)
+            else:
+                out_fit, m_loo = _fit_ard_loo_cv_ridge(A_m, y_stat, lam_m, cv_temp, **self._loo_kwargs())
+                t_res = t_f - e_r_loo
+                y_res = y_stat - m_loo
 
             # 5. Round-2 ALL-P Adjusted Robinson Interaction Scan -> Role Posteriors & CATE Set
-            t_res = t_f - e_r_loo
-            y_res = y_f - m_loo
             rob_feats, raw_mod_prio = _robinson_all_p_stats(
                 X_s, X2_s, t_res, y_res, active_col, X_sat=X_sat, M_c=M_c
             )
@@ -1539,6 +1707,8 @@ class SparseTabularCausalPFN(nn.Module):
                     + 0.5 * g_er_r1_max.detach()
                     + 1e-3 * raw_nuis_prio[nuis_idx].clamp(-10.0, 10.0)
                 )
+                if rh is not None:
+                    ref_score = ref_score + 0.75 * rh[nuis_idx, 0]
                 ref_score = torch.where(valid_col[nuis_idx], ref_score, ref_score.new_full((), -1e5))
                 ref_cols = nuis_idx[torch.topk(ref_score, r_ref, largest=True).indices]
                 cm_feats, cm_prio = _robinson_confounder_mod_stats(
@@ -1562,6 +1732,8 @@ class SparseTabularCausalPFN(nn.Module):
                         active_col, raw_mod_prio + epi_prio, raw_mod_prio.new_full((), -1e4)
                     )
             h_col2 = h_col + self.rob_update(torch.cat([h_col, rob_feats], dim=-1))
+            if self.cfg.enable_role_hints and rh is not None:
+                h_col2 = h_col2 + self.hint_col2_proj(rh)
             h_col2 = self.rob_global_block(h_col2)
             if v3:
                 h_col2 = self.rob_global_block2(h_col2)
@@ -1572,6 +1744,8 @@ class SparseTabularCausalPFN(nn.Module):
             mod_score = torch.where(active_col, mod_score, mod_score.new_full((), -1e5))
             k2 = min(p, self.cfg.top_k_cate)
             cate_idx = torch.topk(mod_score, k2, largest=True).indices
+            if rh is not None:
+                cate_idx = self._append_hinted_indices(cate_idx, active_col & (rh[:, 1] > 0.5), mod_score)
 
             # 6. Correlation-Biased Attention on Top-K2 CATE Columns -> ARD Robinson R-Learner
             h_cate = h_col2[cate_idx]
@@ -1584,7 +1758,10 @@ class SparseTabularCausalPFN(nn.Module):
             )
             for layer in self.cate_col_layers:
                 h_cate = layer(h_cate, corr_cate)
-            cate_gates = torch.sigmoid(self.cate_gate_head(h_cate)).clamp(1e-3, 1.0)
+            cate_gate_logits = self.cate_gate_head(h_cate)
+            if self.cfg.enable_role_hints and rh is not None:
+                cate_gate_logits = cate_gate_logits + self.hint_gate_bias(rh[cate_idx])[:, 3:4]
+            cate_gates = torch.sigmoid(cate_gate_logits).clamp(1e-3, 1.0)
             v_cate = active_col[cate_idx].float()
             g_tau_sat = g_tau_miss = None
             cate_pair_a = cate_pair_b = cate_pair_mean = cate_pair_sd = cate_pair_weight = cate_pair_valid = None
@@ -1617,6 +1794,8 @@ class SparseTabularCausalPFN(nn.Module):
                         + 0.5 * full_ge.detach()
                         + 1e-3 * (raw_nuis_prio.clamp(-10.0, 10.0) + raw_mod_prio.clamp(-10.0, 10.0))
                     )
+                    if rh is not None:
+                        pair_tau_prio = pair_tau_prio + 0.75 * rh[:, 1] + 0.35 * rh[:, 0]
                     pair_tau_prio = torch.where(valid_col, pair_tau_prio, pair_tau_prio.new_full((), -1e5))
                     k_pc = min(p, self.cfg.pair_top_k)
                     cp_nodes = torch.topk(pair_tau_prio, k_pc, largest=True).indices
@@ -1690,6 +1869,8 @@ class SparseTabularCausalPFN(nn.Module):
                     torch.stack([g_e_lin, g_e_nl, g_e_sat, g_e_miss], dim=-1).max(dim=-1).values.detach()
                 )
                 attn_prio = attn_prio + 0.35 * full_ge_prop
+            if rh is not None:
+                attn_prio = attn_prio + 0.75 * torch.maximum(rh[:, 0], rh[:, 1])
             attn_prio = torch.where(active_col, attn_prio, attn_prio.new_full((), -1e5))
             k_attn = min(p, self.cfg.attn_slots)
             attn_idx = torch.topk(attn_prio, k_attn, largest=True).indices
@@ -1761,16 +1942,20 @@ class SparseTabularCausalPFN(nn.Module):
                 cate_pair_weight=cate_pair_weight,
                 cate_pair_valid=cate_pair_valid,
                 g_ptau=g_ptau,
+                outcome_type=otype,
+                cox_m_mean=cox_m_mean,
+                role_hints=None if rh is None else rh.detach(),
             )
 
             if inference_batch_size is not None:
                 tmp_mem.host_context = (self._host_slots(
-                    X_s, X2_s, M_s, tmp_mem, X_sat, M_c, scale, inference_batch_size, t=t_f, y=y_f,
+                    X_s, X2_s, M_s, tmp_mem, X_sat, M_c, scale, inference_batch_size,
+                    t=t_f, y=y_tok, surv_feats=surv_feats,
                 ), inference_batch_size)
                 return tmp_mem, scale
 
             ctx_slots = self._build_patient_slots(X_s, X2_s, M_s, tmp_mem, X_sat=X_sat, M_c=M_c)
-            context = self._assemble_context(ctx_slots, t_f, y_f, scale)
+            context = self._assemble_context(ctx_slots, t_f, y_tok, scale, surv_feats=surv_feats)
             attn_memories = []
             use_bf16 = context.is_cuda and torch.cuda.is_bf16_supported()
             use_ckpt = self.training and ((v5 and n_ctx > 1200) or (v4 and n_ctx > 4000))
@@ -1909,8 +2094,19 @@ class SparseTabularCausalPFN(nn.Module):
             e_r_prob = e_r_q.clamp(0.01, 0.99)
         else:
             e_r_prob = e_prob
-        y0_raw = (m_q - e_r_prob * tau_q).clamp(0.01, 0.99)
-        y1_raw = (m_q + (1.0 - e_r_prob) * tau_q).clamp(0.01, 0.99)
+        if mem.outcome_type == "binary":
+            y0_raw = (m_q - e_r_prob * tau_q).clamp(0.01, 0.99)
+            y1_raw = (m_q + (1.0 - e_r_prob) * tau_q).clamp(0.01, 0.99)
+        elif mem.outcome_type == "continuous":
+            y0_raw = (m_q - e_r_prob * tau_q).clamp(-6.0, 6.0)
+            y1_raw = (m_q + (1.0 - e_r_prob) * tau_q).clamp(-6.0, 6.0)
+        else:
+            if mem.cox_m_mean is not None:
+                m_q = m_q - mem.cox_m_mean
+            m_q = m_q.clamp(-5.5, 5.5)
+            tau_q = tau_q.clamp(-5.5, 5.5)
+            y0_raw = (m_q - e_r_prob * tau_q).clamp(-5.5, 5.5)
+            y1_raw = (m_q + (1.0 - e_r_prob) * tau_q).clamp(-5.5, 5.5)
         return X_s, X2_s, M_s, X_sat, M_c, y0_raw, y1_raw, m_q, e_prob, e_r_prob, tau_q, h_m, h_tau, h_e
 
     def query(
@@ -1921,12 +2117,19 @@ class SparseTabularCausalPFN(nn.Module):
         *,
         M_q: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Predict arm risk histogram logits ``(N_q, 2, bins)`` and propensity logits ``(N_q,)``."""
+        """Predict arm outcome histogram logits ``(N_q, 2, bins)`` and propensity logits ``(N_q,)``."""
         device_type = X_q.device.type
         with torch.amp.autocast(device_type=device_type, enabled=False):
             X_s, X2_s, M_s, X_sat, M_c, y0_raw, y1_raw, m_q, e_prob, e_r_prob, tau_q, h_m, h_tau, h_e = (
                 self._query_solver_stats(X_q, M_q, mem)
             )
+            if torch.is_grad_enabled() and self.cfg.ard_cate_loss_weight > 0.0:
+                if scale.outcome_type == "continuous" and scale.grid_scale is not None:
+                    mem.last_ard_tau = tau_q * scale.grid_scale
+                else:
+                    mem.last_ard_tau = tau_q
+            else:
+                mem.last_ard_tau = None
             n_q = len(X_s)
             log_n = y0_raw.new_full((n_q,), math.log1p(mem.n_ctx))
             arm_feats = torch.stack(
@@ -1935,7 +2138,12 @@ class SparseTabularCausalPFN(nn.Module):
             cal = self.arm_cal(arm_feats)
             delta_shift = cal[:, :2]
             log_sigma = cal[:, 2:]
-            base_delta = scale.logit_offsets(torch.stack([y0_raw, y1_raw], dim=1))
+            if scale.outcome_type == "binary":
+                base_delta = scale.logit_offsets(torch.stack([y0_raw, y1_raw], dim=1))
+            elif scale.outcome_type == "continuous":
+                base_delta = torch.stack([y0_raw, y1_raw], dim=1) - scale.base_token_offsets()[None, :]
+            else:
+                base_delta = scale.to_grid_offsets(torch.stack([y0_raw, y1_raw], dim=1))
             center_delta = (base_delta + delta_shift).clamp(self.centers[0], self.centers[-1])
             sigma = F.softplus(log_sigma + 0.5) + 0.15
             solver_bin_logits = -0.5 * (
@@ -1961,17 +2169,32 @@ class SparseTabularCausalPFN(nn.Module):
         *,
         M_ctx: torch.Tensor | None = None,
         M_q: torch.Tensor | None = None,
+        outcome_type: str = "binary",
+        event_ctx: torch.Tensor | None = None,
+        role_hints: torch.Tensor | np.ndarray | None = None,
     ):
-        mem, scale = self.condition(X_ctx, t_ctx, y_ctx, M_ctx=M_ctx)
+        mem, scale = self.condition(
+            X_ctx,
+            t_ctx,
+            y_ctx,
+            M_ctx=M_ctx,
+            outcome_type=outcome_type,
+            event_ctx=event_ctx,
+            role_hints=role_hints,
+        )
         outcome_logits, prop_logits = self.query(X_q, mem, scale, M_q=M_q)
         return outcome_logits, prop_logits, scale, mem
 
     def risk_stats(self, logits: torch.Tensor, scale: ArmScale):
         probs = logits.float().softmax(dim=-1)
-        values = scale.bin_risks(self.centers).float()
+        values = scale.bin_values(self.centers).float()
         mean = (probs * values).sum(dim=-1)
         var = (probs * (values - mean[..., None]).square()).sum(dim=-1).clamp_min(0.0)
         return mean, var.sqrt()
+
+    def predict_stats(self, logits: torch.Tensor, scale: ArmScale):
+        """Return ``(mean (N_q, 2), sd (N_q, 2))`` in target units (risk / continuous / log-hazard)."""
+        return self.risk_stats(logits, scale)
 
     def risks(self, logits: torch.Tensor, scale: ArmScale):
         mean, _ = self.risk_stats(logits, scale)
@@ -1989,29 +2212,69 @@ class SparseTabularCausalPFN(nn.Module):
         nuis_screen_logits: torch.Tensor | None = None,
         mod_screen_logits: torch.Tensor | None = None,
         true_roles: torch.Tensor | None = None,
+        ard_tau: torch.Tensor | None = None,
     ):
-        """Histogram NLL + direct CATE MSE + propensity BCE + balanced column role & screener loss."""
+        """Histogram NLL + (scale-normalized) CATE loss + optional ARD CATE + propensity + role loss."""
         logits = outcome_logits.float()
         oracle = oracle_risks.float()
-        delta = scale.logit_offsets(oracle).clamp(self.centers[0], self.centers[-1])
+        delta = scale.to_grid_offsets(oracle).clamp(self.centers[0], self.centers[-1])
         nearest = (self.centers - delta[..., None]).abs().argmin(dim=-1)
         sigma = self.bin_widths[nearest].unsqueeze(-1)
         targets = (-0.5 * ((self.centers - delta[..., None]) / sigma).square()).softmax(dim=-1)
         outcome_loss = -(targets * F.log_softmax(logits, dim=-1)).sum(dim=-1).mean()
+        target_entropy = -(targets * targets.clamp_min(1e-12).log()).sum(dim=-1).mean().detach()
+        outcome_kl = (outcome_loss.detach() - target_entropy).clamp_min(0.0)
 
-        pred_risks = self.risks(logits, scale)
-        pred_ite = pred_risks[:, 1] - pred_risks[:, 0]
+        pred_vals = self.risks(logits, scale)
+        pred_ite = pred_vals[:, 1] - pred_vals[:, 0]
         true_ite = oracle[:, 1] - oracle[:, 0]
-        cate_loss = (pred_ite - true_ite).square().mean()
+        diff = pred_ite - true_ite
+        cate_mse_raw = diff.square().mean()
+
+        norm_scale = scale.outcome_norm_scale().float()
+        diff_norm = diff / norm_scale
+        cate_mse_norm = diff_norm.square().mean()
+        cate_rmse_norm = cate_mse_norm.detach().clamp_min(0.0).sqrt()
+
+        use_norm = bool(self.cfg.cate_loss_normalize)
+        active_diff = diff_norm if use_norm else diff
+        active_mse = cate_mse_norm if use_norm else cate_mse_raw
+        if self.cfg.cate_loss_type == "mse":
+            cate_loss = active_mse
+        elif self.cfg.cate_loss_type == "rmse_mse":
+            eps = 1e-4 if use_norm else 1e-5
+            cate_loss = active_mse + 0.5 * torch.sqrt(active_mse + eps)
+        else:  # "huber_mse"
+            beta = 0.25 if use_norm else 0.1
+            cate_loss = 0.5 * active_mse + F.smooth_l1_loss(
+                active_diff, torch.zeros_like(active_diff), beta=beta
+            )
+
+        ard_cate_loss = logits.new_zeros(())
+        if ard_tau is not None and self.cfg.ard_cate_loss_weight > 0.0:
+            ard_diff = (ard_tau.float() - true_ite) / (norm_scale if use_norm else 1.0)
+            ard_mse = ard_diff.square().mean()
+            if self.cfg.cate_loss_type == "rmse_mse":
+                eps = 1e-4 if use_norm else 1e-5
+                ard_cate_loss = ard_mse + 0.5 * torch.sqrt(ard_mse + eps)
+            elif self.cfg.cate_loss_type == "huber_mse":
+                beta = 0.25 if use_norm else 0.1
+                ard_cate_loss = 0.5 * ard_mse + F.smooth_l1_loss(
+                    ard_diff, torch.zeros_like(ard_diff), beta=beta
+                )
+            else:
+                ard_cate_loss = ard_mse
 
         prop_loss = F.binary_cross_entropy_with_logits(
             prop_logits.float(), true_propensity.float()
         )
-        total = (
-            outcome_loss
-            + self.cfg.cate_loss_weight * cate_loss
-            + self.cfg.propensity_loss_weight * prop_loss
-        )
+        w_out = outcome_loss
+        w_cate = self.cfg.cate_loss_weight * cate_loss
+        w_ard_cate = self.cfg.ard_cate_loss_weight * ard_cate_loss
+        w_prop = self.cfg.propensity_loss_weight * prop_loss
+        total = w_out + w_cate + w_prop
+        if self.cfg.ard_cate_loss_weight > 0.0 and ard_tau is not None:
+            total = total + w_ard_cate
 
         def _balanced_bce(sc_logits: torch.Tensor, pos_mask: torch.Tensor) -> torch.Tensor:
             per = F.binary_cross_entropy_with_logits(
@@ -2024,6 +2287,7 @@ class SparseTabularCausalPFN(nn.Module):
             return per.mean()
 
         role_loss = logits.new_zeros(())
+        w_role = logits.new_zeros(())
         if role_logits is not None and true_roles is not None and self.cfg.role_loss_weight > 0:
             # Upweight rare non-noise roles cleanly so 99% noise doesn't collapse role logits to noise
             r_logits = role_logits.float()
@@ -2040,13 +2304,26 @@ class SparseTabularCausalPFN(nn.Module):
             if mod_screen_logits is not None:
                 is_mod = (r_tgt == 4) | (r_tgt == 5)
                 role_loss = role_loss + 0.35 * _balanced_bce(mod_screen_logits, is_mod)
-            total = total + self.cfg.role_loss_weight * role_loss
+            w_role = self.cfg.role_loss_weight * role_loss
+            total = total + w_role
 
+        total_det = total.detach().clamp_min(1e-8)
+        cate_share = (w_cate.detach() + w_ard_cate.detach()) / total_det
         return total, {
             "outcome_loss": outcome_loss.detach(),
             "cate_loss": cate_loss.detach(),
             "propensity_loss": prop_loss.detach(),
             "role_loss": role_loss.detach(),
+            "ard_cate_loss": ard_cate_loss.detach(),
+            "outcome_kl": outcome_kl,
+            "cate_mse_raw": cate_mse_raw.detach(),
+            "cate_rmse_norm": cate_rmse_norm,
+            "weighted_outcome": w_out.detach(),
+            "weighted_cate": w_cate.detach(),
+            "weighted_ard_cate": w_ard_cate.detach(),
+            "weighted_propensity": w_prop.detach(),
+            "weighted_role": w_role.detach(),
+            "cate_loss_share": cate_share,
         }
 
     @torch.no_grad()
@@ -2087,6 +2364,7 @@ class SparseTabularCausalPFN(nn.Module):
             gt.scatter_reduce_(0, mem.cate_pair_a, mem.g_ptau, reduce="amax", include_self=True)
             gt.scatter_reduce_(0, mem.cate_pair_b, mem.g_ptau, reduce="amax", include_self=True)
         ge_np, gm_np, gt_np = ge.cpu().numpy(), gm.cpu().numpy(), gt.cpu().numpy()
+        rh_np = None if mem.role_hints is None else mem.role_hints.detach().cpu().numpy()
         rows = []
         for j in range(p):
             p_sig = float(1.0 - probs[j, 0])
@@ -2107,6 +2385,9 @@ class SparseTabularCausalPFN(nn.Module):
                 "gate_cate": float(gt_np[j]),
                 "raw_signal_score": float(1.0 - raw_probs[j, 0]),
             }
+            if rh_np is not None:
+                row["hinted_confounder"] = bool(rh_np[j, 0] > 0.5)
+                row["hinted_modifier"] = bool(rh_np[j, 1] > 0.5)
             for r_i, r_name in enumerate(ROLE_NAMES):
                 row[f"p_{r_name}"] = float(probs[j, r_i])
             rows.append(row)
