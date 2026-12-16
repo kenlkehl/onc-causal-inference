@@ -1397,6 +1397,34 @@ class RichRecordsEpisodeStore:
                     "is_null_hte": conv["meta"].get("is_null_hte", dgp["is_null_hte"]),
                     "outcome_type": otype,
                 }
+        elif dgp.get("outcome_type") == "survival" and str(survival_estimand) == "rmst":
+            from oci.tabular_pfn.prior import convert_study_outcome
+
+            out_rng = np.random.default_rng([int(seed) & 0xFFFFFFFF, 0x52494348])
+            conv = convert_study_outcome(
+                {
+                    "t": dgp["t"],
+                    "y": dgp["y"],
+                    "event": dgp.get("event"),
+                    "true_propensity": dgp["true_prop"],
+                    "true_y0": dgp["p0"],
+                    "true_y1": dgp["p1"],
+                    "true_ite": dgp["p1"] - dgp["p0"],
+                    "meta": {"outcome_type": "survival", "is_null_hte": dgp["is_null_hte"]},
+                },
+                "rmst",
+                out_rng,
+            )
+            dgp = {
+                **dgp,
+                "p0": conv["true_y0"].astype(np.float64),
+                "p1": conv["true_y1"].astype(np.float64),
+                "y": conv["y"].astype(np.float32),
+                "event": conv.get("event"),
+                "horizon_days": conv["meta"].get("horizon_days"),
+                "is_null_hte": conv["meta"].get("is_null_hte", dgp["is_null_hte"]),
+                "outcome_type": "rmst",
+            }
 
         # 4. Capture is downstream of the DGP. A separate RNG also preserves paired draws.
         if obs_mode_override is not None:
@@ -1700,11 +1728,12 @@ def evaluate_on_rich(model, store: RichRecordsEpisodeStore, *, studies: int, con
         ate_errs.append(float(pred_ite.mean() - true_ite.mean()) ** 2)
         p_all.append(pred_ite)
         t_all.append(true_ite)
-        if float(true_ite.std()) > 1e-5 and float(pred_ite.std()) > 1e-5:
-            r = float(np.corrcoef(pred_ite, true_ite)[0, 1])
-            if math.isfinite(r):
-                within_rs.append(r)
-                by_otype_wr.setdefault(ep_otype, []).append(r)
+        if float(true_ite.std()) > 1e-5:
+            r = float(np.corrcoef(pred_ite, true_ite)[0, 1]) if float(pred_ite.std()) > 1e-5 else 0.0
+            if not math.isfinite(r):
+                r = 0.0
+            within_rs.append(r)
+            by_otype_wr.setdefault(ep_otype, []).append(r)
         by_obs.setdefault(ep["meta"]["obs_mode"], []).append(err)
     if was_training:
         model.train()

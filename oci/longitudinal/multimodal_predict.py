@@ -216,7 +216,8 @@ def predict_multimodal(
 ):
     """Score one cohort with the checkpoint's own feature settings, preserving query order.
 
-    Supports ``binary``, ``continuous``, and single-absorbing-event ``survival`` outcomes,
+    Supports ``binary``, ``continuous``, single-absorbing-event ``survival`` (conditional log HR),
+    and ``rmst`` (restricted mean survival time in days at ``horizon_days``) outcomes,
     optional pre-structured patient-level ``tabular_cols`` fused alongside multimodal streams,
     and user-designated ``confounder_cols`` / ``modifier_cols`` / ``features_json`` hints.
     """

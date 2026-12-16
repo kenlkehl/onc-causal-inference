@@ -1,13 +1,13 @@
 {
   "schema_version": "oci_sealed_methods_v1",
-  "primary_comparator": "exponential_t",
+  "primary_comparator": "cox_rmst_t",
   "methods": [
     {
       "name": "unadjusted_km",
       "kind": "python",
       "factory": "oci.evaluation.rmst:RMSTReference",
       "kwargs": {
-        "adjusted": false
+        "model": "km"
       },
       "role": "baseline"
     },
@@ -16,26 +16,36 @@
       "kind": "python",
       "factory": "oci.evaluation.rmst:RMSTReference",
       "kwargs": {
-        "adjusted": true
+        "model": "exponential"
       },
       "role": "baseline"
     },
     {
-      "name": "SparseTabularCausalPFN_binary_continuous_rmst_v1",
+      "name": "cox_rmst_t",
+      "kind": "python",
+      "factory": "oci.evaluation.rmst:RMSTReference",
+      "kwargs": {
+        "model": "cox"
+      },
+      "role": "baseline"
+    },
+    {
+      "name": "SparseTabularCausalPFN",
       "kind": "python",
       "factory": "oci.evaluation.sealed_fm_methods:sparse_tabular_causal_pfn",
       "kwargs": {
-        "run_dir": "artifacts/SparseTabularCausalPFN_binary_continuous_rmst_v1",
+        "run_dir": "artifacts/SparseTabularCausalPFN",
         "checkpoint": "final",
+        "feature_preset": "multimodal_presence",
         "crossfit_folds": 0
       }
     },
     {
-      "name": "MultimodalTabularPFN_binary_continuous_rmst_v1",
+      "name": "MultimodalTabularPFN",
       "kind": "python",
       "factory": "oci.evaluation.sealed_fm_methods:multimodal_tabular_pfn",
       "kwargs": {
-        "run_dir": "artifacts/MultimodalTabularPFN_binary_continuous_rmst_v1",
+        "run_dir": "artifacts/MultimodalTabularPFN",
         "checkpoint": "final",
         "crossfit_folds": 0
       }

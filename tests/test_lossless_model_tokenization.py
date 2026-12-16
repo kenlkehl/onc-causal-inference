@@ -248,7 +248,7 @@ def test_feature_config_and_round_presets_use_lossless_chunks():
     chunked = {name for name, cfg in EXPLICIT_FEATURE_PRESETS.items() if cfg.note_chunk_tokens}
     chunks64 = "multimodal_presence_chunks64_2026-12-10"
     rich = "multimodal_presence_chunks64_rich_2026-12-11"
-    assert chunked == {chunks64, rich}
+    assert chunked == {"multimodal_presence", chunks64, rich}
     # The rounds' explicit features are the long-record preset that round 1's Stage 3 trains on.
     assert ROUND_FEATURE_PRESET == rich
     base = EXPLICIT_FEATURE_PRESETS["multimodal_presence_2026-12-09"]

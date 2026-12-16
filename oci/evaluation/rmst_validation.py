@@ -2,22 +2,33 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
 import numpy as np
 
-from heldout_bench.rmst import DEFAULT_DESIGN, designs
+from causal_programs.rmst import DEFAULT_DESIGN, designs
 from oci.rounds.tabular import generate_tabular, load_tabular_truths, TabularCohortReader
 from .cate_metrics import summarize
 from .heldout_data import HeldoutInputReader, load_truths
-from .sealed import FrozenRun, SealedLog, predict_methods, score_frozen
+from .sealed import (
+    EVAL_CODE_FILES,
+    METHOD_CODE_FILES,
+    REPO_ROOT,
+    FrozenRun,
+    SealedLog,
+    code_sha256,
+    predict_methods,
+    score_frozen,
+)
 from .sealed_methods import build_method
 from .tiers import assert_not_test_tier
 
 
 def generate_validation(output_root, *, round_number=1, config_path=DEFAULT_DESIGN, env=None):
     """Use only the round's assigned validation programs. Leave the rounds ledger untouched."""
+    import causal_programs as cp
     from oci.rounds import state
     from oci.rounds.config import RoundsEnv, load_program
     from oci.rounds.heldout import _closed
@@ -31,7 +42,12 @@ def generate_validation(output_root, *, round_number=1, config_path=DEFAULT_DESI
     config = json.loads(Path(config_path).read_text())
     design = designs(config)
     pipeline, _ = load_program(env.program_path)
-    records = [r for r in state.spec_records(env, round_number, "val") if r["kind"] == "tabular"]
+    records = [
+        r
+        for r in state.spec_records(env, round_number, "val")
+        if r["kind"] == "tabular"
+        and cp.schema.link_outcome_type(r["spec"].get("link", "logit")) == "binary"
+    ]
     if not records:
         raise ValueError("No assigned tabular validation programs")
     root = Path(output_root)
@@ -67,7 +83,7 @@ def score_validation(source, input_root, output_root, *, references_only=False, 
     specs = reader.cohorts()
     if not specs or any(s.outcome_type != "rmst" for s in specs):
         raise ValueError("Expected an RMST-only validation export")
-    config = json.loads(Path(methods_path or DEFAULT_DESIGN.with_name(f"rmst_{source}_methods_v1.json")).read_text())
+    config = json.loads(Path(methods_path or DEFAULT_DESIGN.with_name(f"rmst_{source}_methods.json")).read_text())
     entries = [m for m in config["methods"] if not references_only or m.get("role") == "baseline"]
     if not entries or len({e["name"] for e in entries}) != len(entries):
         raise ValueError("Expected distinct validation methods")
@@ -90,8 +106,18 @@ def score_validation(source, input_root, output_root, *, references_only=False, 
     names = [m["name"] for m in entries]
     frozen = FrozenRun.load(store, names, specs)
     digest = frozen.digest
-    (output / "frozen.json").write_text(json.dumps(dict(methods=entries, digest=digest,
-        input_hashes=reader.manifest_sha256()), indent=2) + "\n")
+    frozen_record = dict(
+        methods=entries,
+        digest=digest,
+        input_hashes=reader.manifest_sha256(),
+        eval_code_sha256=code_sha256(EVAL_CODE_FILES),
+        method_code_sha256=code_sha256(METHOD_CODE_FILES, REPO_ROOT),
+        rmst_validation_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+    )
+    design_file = root / "design.json"
+    if design_file.is_file():
+        frozen_record["design_sha256"] = hashlib.sha256(design_file.read_bytes()).hexdigest()
+    (output / "frozen.json").write_text(json.dumps(frozen_record, indent=2) + "\n")
     del frozen
     verified = FrozenRun.load(store, names, specs)
     truth = loader(oracle_dir, specs, frozen_digest=digest, verified_digest=verified.digest, reader=reader)
@@ -130,6 +156,8 @@ if __name__ == "__main__":
     score.add_argument("--output-root", type=Path, required=True)
     score.add_argument("--references-only", action="store_true")
     score.add_argument("--methods-path", type=Path)
+    score.add_argument("--arm", choices=("pilot", "validation"), default="validation")
+    score.add_argument("--n-boot", type=int, default=1000)
     opts = vars(parser.parse_args())
     if opts.pop("command") == "generate-tabular":
         print(json.dumps(generate_validation(**opts)))

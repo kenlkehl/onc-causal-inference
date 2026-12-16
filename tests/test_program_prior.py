@@ -400,9 +400,8 @@ def test_archived_preset_hashes_are_unchanged():
     for name, expected in PRESET_HASHES.items():
         assert preset_sha256(get_preset(name)) == expected, name
     assert set(PRESETS) == set(PRESET_HASHES) | {
+        "SparseTabularCausalPFN",
         "SparseTabularCausalPFN_programs_round01",
-        "SparseTabularCausalPFN_multi_outcome_v1",
-        "SparseTabularCausalPFN_binary_continuous_rmst_v1",
     }
 
 

@@ -17,16 +17,16 @@ Positive benefit favors treatment. The oracle conditions on the simulator's full
 
 [The simulator](../causal_programs/rmst.py) samples exponential and Weibull proportional hazards and piecewise exponential hazards with delayed, waning or crossing effects. It integrates the piecewise curves analytically and the Weibull curves numerically. Training reuses round 1 pretreatment covariates and assignment, transforming the prognostic log odds and the treatment log-odds contrast into bounded log-hazard scores. Multimodal validation draws its own prognostic and treatment functions. Validation also varies change times and allows the baseline hazard to change at the breakpoint. Both use the same integration and observation code.
 
-[The validation design](../benchmarks/rmst_validation_v1.json) crosses 180, 365 and 730 days with the five event patterns and five follow-up processes. These cover complete observation to the horizon, staggered administrative cutoff, independent dropout, arm-dependent dropout and dropout depending on arm and baseline prognosis. Each three-draw block covers all horizons. A complete cycle covers 75 combinations. Shorter schedules sample a subset. Draws at different horizons generally represent different studies.
+[The validation design](../benchmarks/rmst_validation.json) crosses 180, 365 and 730 days with the five event patterns and five follow-up processes. These cover complete observation to the horizon, staggered administrative cutoff, independent dropout, arm-dependent dropout and dropout depending on arm and baseline prognosis. Each three-draw block covers all horizons. A complete cycle covers 75 combinations. Shorter schedules sample a subset. Draws at different horizons generally represent different studies.
 
 ## Training and saved models
 
 | Preset | Inputs and initialization |
 |---|---|
-| `SparseTabularCausalPFN_binary_continuous_rmst_v1` | Round 1 program library with target probabilities of 50% binary, 25% continuous and 25% RMST. Partial role hints are sampled with probability 50%. |
-| `MultimodalTabularPFN_binary_continuous_rmst_v1` | Initializes from `artifacts/SparseTabularCausalPFN_binary_continuous_rmst_v1`. Applies the endpoint mixture to Streams A, B, C and tabular replay. Stream C expects `artifacts/rich_records_cache_mixed_rmst_v1`. |
+| `SparseTabularCausalPFN` | Round 1 program library with target probabilities of 50% binary, 25% continuous and 25% RMST. Partial role hints are sampled with probability 50%. |
+| `MultimodalTabularPFN` | Initializes from `artifacts/SparseTabularCausalPFN`. Applies the endpoint mixture to Streams A, B, C and tabular replay. Stream C expects `artifacts/rich_records_cache_mixed_rmst`. |
 
-The model sees follow-up as a fraction of the horizon and a separate event flag. For screening and regression features, an early censor receives a working value based on the remaining area under the arm's Kaplan–Meier curve, carrying the last survival level to the horizon. The network learns the two oracle means and their contrast directly in fractions of the horizon. The auxiliary ARD treatment-effect loss is disabled for RMST. The prediction interface converts the results to days. The day count sets the scale. There is no separate calendar-duration token or constraint that predictions across horizons form one survival curve.
+The model sees follow-up as a fraction of the horizon, an event flag, a horizon-reached flag, and a covariate-adjusted conditional remaining RMST (`rmst_conditional_working_time`) computed from leave-one-out Cox ridge risk scores plus arm-stratified Breslow survival curves. Round-1 univariate screening uses treatment-agnostic pooled Kaplan–Meier working times so screening cannot leak arm-specific differential censoring. The conditional working times remain unbiased under confounding, differential arm censoring, non-proportional arm hazards, and censoring conditionally independent given observed baseline covariates ($C \perp T \mid A, X_{\text{obs}}$). Arm-level censoring rates and at-risk-at-horizon fractions enter the final calibration head (`rmst_cal_proj`). The network learns the two oracle means and their contrast directly in fractions of the horizon (with ARD CATE supervision active on the covariate-adjusted working times). The prediction interface converts both means and posterior standard deviations to days. The day count sets the scale. There is no separate calendar-duration token or constraint that predictions across horizons form one survival curve.
 
 A **training checkpoint** saves learned parameters, optimizer state and progress for a run. The round 1 binary checkpoint remains a reference for binary performance. The multi-outcome presets include an RMST outcome embedding and require a fresh training run and output directory. A preset or a file of oracle labels contains no trained weights. Start with fresh optimizer state when training is authorized. The two method lists expect `checkpoint.pt` in the corresponding preset-named run directories.
 
@@ -44,19 +44,19 @@ The multimodal command requires a finalized validation manifest and the matching
 ```bash
 python -m heldout_bench.rmst \
   --source-root artifacts/heldout_2026-12-09 \
-  --output-root artifacts/heldout_rmst_v1
+  --output-root artifacts/heldout_rmst
 ```
 
 ## Score validation
 
-The [tabular](../benchmarks/rmst_tabular_methods_v1.json) and [multimodal](../benchmarks/rmst_multimodal_methods_v1.json) configurations include unadjusted arm Kaplan–Meier areas and an exponential regression fitted separately to each arm. The latter uses structured inputs or the text feature stream. It assumes a constant hazard conditional on features. Both methods provide point predictions. An arm with no observed failures falls back to the Kaplan–Meier area.
+The [tabular](../benchmarks/rmst_tabular_methods.json) and [multimodal](../benchmarks/rmst_multimodal_methods.json) configurations include three baseline comparators: unadjusted arm Kaplan–Meier areas (`unadjusted_km`), an exposure-scaled CV-tuned exponential regression fitted separately per arm (`exponential_t`), and a CV-tuned L2-penalized arm-stratified Cox/Breslow conditional RMST T-learner (`cox_rmst_t`, the `primary_comparator`). Adjusted models clip standardized features to `[-10, 10]` and use structured inputs or the text feature stream. `cox_rmst_t` allows separate nonparametric baseline survival curves per arm and is consistent under non-proportional arm hazards and baseline covariate-dependent censoring. All baseline methods provide point predictions, falling back to the arm Kaplan–Meier area if an arm has no observed failures.
 
 ```bash
 python -m oci.evaluation.rmst_validation score --references-only \
   --source tabular --input-root artifacts/round_01_rmst_validation \
   --output-root artifacts/rmst_tabular_references
 python -m oci.evaluation.rmst_validation score --references-only \
-  --source multimodal --input-root artifacts/heldout_rmst_v1 \
+  --source multimodal --input-root artifacts/heldout_rmst \
   --output-root artifacts/rmst_multimodal_references
 ```
 

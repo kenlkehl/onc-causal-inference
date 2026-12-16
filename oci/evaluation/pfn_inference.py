@@ -230,12 +230,13 @@ def pfn_cohort_prediction(
 ) -> tuple[CohortPrediction, dict[str, Any]]:
     """Query predictions conditioned on the full context, plus the cross-fitted ATE and BLP.
 
-    Supports ``outcome_type`` in ``{"binary", "continuous", "survival"}``. For survival, ``y_ctx``
-    is follow-up time and ``event_ctx`` is the binary absorbing event indicator. Survival
-    returns conditional log HR predictions only. Dividing an event residual by the
-    individual's observed cumulative hazard does not give a mean-zero correction
-    even at the true nuisance functions. No survival ATE, CI or BLP is reported. Set
-    ``crossfit_folds=0`` to skip the cross-fitted inference.
+    Supports ``outcome_type`` in ``{"binary", "continuous", "survival", "rmst"}``. For
+    ``survival`` and ``rmst``, ``y_ctx`` is follow-up time and ``event_ctx`` is the binary
+    absorbing event indicator; ``rmst`` also requires ``horizon_days`` and returns restricted mean
+    survival times in days (prediction-only). Survival returns conditional log HR predictions
+    only. Dividing an event residual by the individual's observed cumulative hazard does not give
+    a mean-zero correction even at the true nuisance functions. No survival or RMST ATE, CI or BLP
+    is reported. Set ``crossfit_folds=0`` to skip the cross-fitted inference.
     """
 
     otype = normalize_outcome_type(outcome_type)

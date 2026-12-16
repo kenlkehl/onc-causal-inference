@@ -5,11 +5,17 @@ process. No realized times or treatment assignments enter the arm means.
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 
 HORIZONS = (180, 365, 730)
 PATTERNS = ("exponential", "weibull", "delayed", "waning", "crossing")
 CENSORING = ("complete", "administrative", "independent", "differential", "covariate")
+SENSITIVITY_CENSORING = ("informative",)
+ALL_CENSORING = (*CENSORING, *SENSITIVITY_CENSORING)
+DEFAULT_DESIGN = Path(__file__).resolve().parents[1] / "benchmarks/rmst_validation.json"
+
 # Integrate Weibull survival after t = h*x**3 to resolve early events.
 _nodes, _weights = np.polynomial.legendre.leggauss(48)
 _X = (_nodes + 1) / 2
@@ -24,14 +30,47 @@ def horizon_days(value) -> float:
     return float(value)
 
 
+def designs(config, index=0, *, generator_code: int = 0):
+    """Permute a full factorial block. Rotate draws across independent worlds and generators."""
+    if (
+        config["schema"] != "rmst_validation_v1"
+        or config["estimand"] != "rmst_treated_minus_control_days"
+        or config["time_origin"] != "treatment_index"
+        or config["endpoint"] != "single_absorbing_event"
+    ):
+        raise ValueError("Incompatible RMST design")
+    if not set(config["patterns"]) <= set(PATTERNS) or not set(config["censoring"]) <= set(ALL_CENSORING):
+        raise ValueError("Unknown event or observation process")
+    for key in ("horizons_days", "patterns", "censoring"):
+        if not config[key] or len(set(config[key])) != len(config[key]):
+            raise ValueError(f"Empty or duplicate RMST design values in {key}")
+    # Even small corpora see each horizon once per block of three draws.
+    seed_parts = [int(config["seed"]), int(index)]
+    if int(generator_code) != 0:
+        seed_parts.append(int(generator_code))
+    rng = np.random.default_rng(seed_parts)
+    blocks = []
+    for h in config["horizons_days"]:
+        block = [
+            dict(horizon=horizon_days(h), pattern=p, censoring=c)
+            for p in config["patterns"]
+            for c in config["censoring"]
+        ]
+        rng.shuffle(block)
+        blocks.append(block)
+    return [group[i] for group in zip(*blocks, strict=True) for i in rng.permutation(len(blocks))]
+
+
 def draw_parameters(rng, *, horizon=None, pattern=None, censoring=None, held_out=False):
     """Sample the event law before the censoring law. Store the entire law for replay."""
     h = horizon_days(rng.choice(HORIZONS) if horizon is None else horizon)
     pattern = str(rng.choice(PATTERNS)) if pattern is None else pattern
     if pattern not in PATTERNS:
         raise ValueError(f"Unsupported RMST pattern {pattern}")
-    # Change points have physical times independent of the realized follow-up.
-    change = float(rng.uniform(40, 150) if not held_out else rng.uniform(25, 170))
+    # Change points scale proportionally with the horizon so delayed/waning/crossing
+    # regimes remain meaningful across 180, 365, and 730 days while remaining independent
+    # of realized follow-up.
+    change = float(rng.uniform(0.18 * h, 0.55 * h) if not held_out else rng.uniform(0.12 * h, 0.60 * h))
     shape = float(rng.uniform(0.65, 2.0)) if pattern == "weibull" else 1.0
     early, late = {
         "exponential": (1., 1.), "weibull": (1., 1.), "delayed": (0., 1.),
@@ -41,7 +80,7 @@ def draw_parameters(rng, *, horizon=None, pattern=None, censoring=None, held_out
     drift = float(rng.uniform(0.4, 1.9)) if held_out and pattern in PATTERNS[2:] else 1.
     scale = float(np.exp(rng.uniform(np.log(140.), np.log(1250.))))
     censoring = str(rng.choice(CENSORING)) if censoring is None else censoring
-    if censoring not in CENSORING:
+    if censoring not in ALL_CENSORING:
         raise ValueError(f"Unsupported censoring {censoring}")
     return dict(estimand="rmst", horizon_days=h, time_unit="days", time_origin="treatment_index",
                 endpoint="single_absorbing_event", version=1, pattern=pattern, change_day=change,
@@ -90,8 +129,15 @@ def observe(times, censor, horizon):
     return np.minimum(np.minimum(t, c), h), ((t <= c) & (t <= h)).astype(np.int8)
 
 
-def sample_followup(eta, effect, treatment, params, rng):
-    """Generate factual follow-up. Conditional dropout uses baseline prognosis and arm."""
+def sample_followup(eta, effect, treatment, params, rng, *, censor_score=None):
+    """Generate factual follow-up.
+
+    Under ``censoring='covariate'``, censoring depends on arm and ``censor_score`` (which
+    callers on partial-modality benchmarks supply from strictly *observed* pretreatment
+    covariates so conditional independence ``C _|_ T | (A, X_obs)`` holds; defaults to
+    ``eta`` when all prognostic covariates are observed). Under ``censoring='informative'``
+    (MNAR sensitivity), censoring always depends on the true latent prognostic score ``eta``.
+    """
     a = np.asarray(treatment, dtype=float)
     t = event_times(eta, a * effect, params, np.maximum(rng.exponential(size=len(a)), 1e-12))
     mode = params["censoring"]
@@ -99,43 +145,84 @@ def sample_followup(eta, effect, treatment, params, rng):
         c = np.inf
     elif mode == "administrative":
         c = rng.uniform(90., 1100., size=len(a))
-    elif mode in ("independent", "differential", "covariate"):
-        log_rate = 0. if mode == "independent" else params["censor_arm"] * (a - 0.5)
+    elif mode in ("independent", "differential", "covariate", "informative"):
+        log_rate = np.zeros(len(a), dtype=np.float64) if mode == "independent" else params["censor_arm"] * (a - 0.5)
         if mode == "covariate":
-            log_rate += 0.9 * np.tanh(eta)
+            score = np.asarray(eta if censor_score is None else censor_score, dtype=np.float64)
+            log_rate = log_rate + 0.9 * np.tanh(score)
+        elif mode == "informative":
+            log_rate = log_rate + 0.9 * np.tanh(np.asarray(eta, dtype=np.float64))
         c = np.maximum(rng.exponential(size=len(a)), 1e-12) * params["censor_scale_days"] * np.exp(-log_rate)
     else:
         raise ValueError(f"Unknown censoring process {mode}")
     return observe(t, c, params["horizon_days"])
 
 
-def simulate_study(study, rng, *, params=None, normalized=False):
-    """Reuse pretreatment covariates, assignment and structural scores from a binary study.
+def _recompute_rmst_roles(roles: np.ndarray, *, is_null_hte: bool) -> np.ndarray:
+    """Map source hazard/logit roles onto true RMST-scale causal roles.
+
+    Role IDs follow ``oci.tabular_pfn.prior.ROLE_NAMES``:
+    ``0=noise, 1=instrument, 2=prognostic, 3=confounder, 4=modifier, 5=dual_role``.
+    Under any nonzero hazard treatment contrast, ``m_1(eta, effect) - m_0(eta, 0)`` varies
+    nonlinearly with baseline risk ``eta``, so prognostic (2) and confounder (3) variables
+    also modify absolute RMST benefit (becoming 4 and 5 respectively). Under an exact null
+    RMST effect, modifiers (4) are inactive on CATE and dual-role (5) variables are confounders.
+    """
+    out = np.asarray(roles, dtype=np.int64).copy()
+    if is_null_hte:
+        out = np.where(out == 5, 3, out)
+        out = np.where(out == 4, 0, out)
+    else:
+        out = np.where(out == 3, 5, out)
+        out = np.where(out == 2, 4, out)
+    return out
+
+
+def simulate_study(study, rng, *, params=None, normalized=False, censor_score=None):
+    """Reuse pretreatment covariates, assignment and structural scores from a binary or Cox study.
 
     The model consumes fractions of the horizon. Benchmark exports retain days.
     """
     meta = dict(study.get("meta", {}))
-    if meta.get("outcome_type", "binary") != "binary":
-        raise ValueError("An RMST draw requires a binary source study")
+    src_otype = meta.get("outcome_type", "binary")
+    if src_otype not in ("binary", "survival"):
+        raise ValueError("An RMST draw requires a binary or survival source study")
     params = draw_parameters(rng) if params is None else dict(params)
     h = horizon_days(params["horizon_days"])
-    def logit(p):
-        p = np.clip(np.asarray(p, dtype=float), 1e-5, 1 - 1e-5)
-        return np.log(p) - np.log1p(-p)
-    score = logit(study["true_y0"])
-    contrast = logit(study["true_y1"]) - score
+
+    if src_otype == "binary":
+        def logit(p):
+            p = np.clip(np.asarray(p, dtype=float), 1e-5, 1 - 1e-5)
+            return np.log(p) - np.log1p(-p)
+        score = logit(study["true_y0"])
+        contrast = logit(study["true_y1"]) - score
+    else:
+        score = np.asarray(study["true_y0"], dtype=float)
+        contrast = np.asarray(study["true_y1"], dtype=float) - score
+
+    source_is_null = bool(meta.get("is_null_hte", False))
     # Fixed transformations avoid changing a patient's truth with the query mix.
     eta = 2.5 * np.tanh(score / 3.)
-    effect = 1.8 * np.tanh(contrast / 1.8)
+    if source_is_null:
+        # Preserve genuine null-HTE RMST studies (exact zero contrast, tau_RMST == 0)
+        # instead of turning constant binary log-odds ATEs into heterogeneous RMST effects.
+        effect = np.zeros_like(eta)
+    else:
+        effect = 1.8 * np.tanh(contrast / 1.8)
     m0 = arm_mean(eta, 0., params)
     m1 = arm_mean(eta, effect, params)
-    y, event = sample_followup(eta, effect, study["t"], params, rng)
+    y, event = sample_followup(eta, effect, study["t"], params, rng, censor_score=censor_score)
     unit = h if normalized else 1.
     cast = np.float32 if normalized else np.float64
+    is_null_rmst = bool(np.std(m1 - m0) <= h * 1e-7)
     meta.update(outcome_type="rmst", horizon_days=h, scale="fraction_of_horizon" if normalized else "days",
                 rmst=params, source_is_null_hte=meta.get("is_null_hte"),
-                is_null_hte=bool(np.std(m1 - m0) <= h * 1e-7),
+                is_null_hte=is_null_rmst,
                 event_rate_realized=float(event.mean()))
-    return {**study, "y": (y / unit).astype(cast), "time": (y / unit).astype(cast),
-            "event": event.astype(np.float32), "true_y0": (m0 / unit).astype(cast),
-            "true_y1": (m1 / unit).astype(cast), "true_ite": ((m1 - m0) / unit).astype(cast), "meta": meta}
+    out = {**study, "y": (y / unit).astype(cast), "time": (y / unit).astype(cast),
+           "event": event.astype(np.float32), "true_y0": (m0 / unit).astype(cast),
+           "true_y1": (m1 / unit).astype(cast), "true_ite": ((m1 - m0) / unit).astype(cast), "meta": meta}
+    if "roles" in study and study["roles"] is not None:
+        meta["source_roles_present"] = True
+        out["roles"] = _recompute_rmst_roles(study["roles"], is_null_hte=is_null_rmst)
+    return out

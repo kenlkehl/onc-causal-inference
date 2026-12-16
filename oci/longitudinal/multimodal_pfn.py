@@ -95,6 +95,9 @@ from oci.tabular_pfn.outcomes import (
     nelson_aalen_cumulative_hazard,
     normalize_role_hints_tensor,
     outcome_type_id,
+    rmst_conditional_working_time,
+    rmst_support_summary,
+    rmst_working_time,
     sample_training_role_hints,
     validate_context_outcome,
 )
@@ -399,10 +402,32 @@ EXPLICIT_FEATURE_PRESETS: dict[str, ExplicitFeatureConfig] = {
         note_timeline_day_from_index=True,
         note_chunk_tokens=64,
     ),
-    # multimodal_presence_chunks64_2026-12-10 on long rich records: every 64-token chunk of
-    # every note (cap 2,048 units per patient, fail closed below 95% retention for 90% of a
-    # cohort's patients), the chunks in the note stream for learned pooling within each note,
-    # and the 15-type note vocabulary of the record realism contract.
+    # Canonical undated lossless 64-token rich multimodal presence feature configuration:
+    # every 64-token chunk of every note (cap 2,048 units per patient, fail closed below 95%
+    # retention for 90% of a cohort's patients), chunks in the note stream for learned pooling
+    # within each note, and the 15-type canonical note vocabulary.
+    "multimodal_presence": ExplicitFeatureConfig(
+        include_nadir_peak=False,
+        icd_svd_dim=0,
+        sent_km_k=256,
+        include_latest_sent_km=False,
+        lex_svd_dim=0,
+        lex_tfidf_dim=192,
+        lex_tfidf_max_corr=0.60,
+        lex_tfidf_cand_vocab=1500,
+        num_km_k=128,
+        num_km_tau=0.70,
+        use_balanced_sentences=True,
+        max_sentences=2048,
+        include_presence_features=True,
+        always_include_note_meta=True,
+        note_timeline_day_from_index=True,
+        note_chunk_tokens=64,
+        note_type_vocab="contract_2026-12-11",
+        note_chunk_stream=True,
+        min_chunk_retention=0.95,
+    ),
+    # Archived dated alias of multimodal_presence (retained for round-1 checkpoints & tests).
     "multimodal_presence_chunks64_rich_2026-12-11": ExplicitFeatureConfig(
         include_nadir_peak=False,
         icd_svd_dim=0,
@@ -2006,6 +2031,17 @@ class MultimodalTabularPFN(nn.Module):
             otype, t_f, y_raw, ev_f = validate_context_outcome(
                 t_ctx, y_ctx, outcome_type=outcome_type, event=event_ctx
             )
+            if otype == "rmst" and not cfg.enable_rmst:
+                raise ValueError("RMST requires an RMST checkpoint")
+            if otype != "binary" and not cfg.enable_multi_outcome:
+                import warnings
+
+                warnings.warn(
+                    f"Requested {otype} with multi-outcome conditioning disabled. "
+                    "A binary checkpoint has no trained endpoint-specific embeddings. "
+                    "Use a checkpoint trained for this outcome before interpreting the predictions.",
+                    stacklevel=2,
+                )
             n_ctx, p_exp = X_exp_ctx.shape
             d_l = Z_ctx.shape[1]
             p = p_exp + d_l
@@ -2014,14 +2050,10 @@ class MultimodalTabularPFN(nn.Module):
                 if (self.training and learned_gate_floor > 0.0 and d_l > 0)
                 else 0.0
             )
-            y_work = y_raw
+            y_km_arm = y_raw
             if otype == "rmst":
-                from oci.tabular_pfn.outcomes import rmst_working_time
-
-                if not cfg.enable_rmst:
-                    raise ValueError("RMST requires an RMST checkpoint")
-                y_work = rmst_working_time(t_f, y_raw, ev_f)
-            scale = ArmScale.from_context(t_f, y_work, outcome_type=otype, event=ev_f)
+                y_km_arm = rmst_working_time(t_f, y_raw, ev_f)
+            scale = ArmScale.from_context(t_f, y_km_arm, outcome_type=otype, event=ev_f)
 
             rh: torch.Tensor | None = None
             if role_hints is not None and p > 0:
@@ -2036,10 +2068,15 @@ class MultimodalTabularPFN(nn.Module):
 
             H_na: torch.Tensor | None = None
             surv_feats: torch.Tensor | None = None
-            if otype in ("binary", "rmst"):
-                y_stat = y_tok = y_work
-                if otype == "rmst":
-                    surv_feats = torch.stack([ev_f, y_raw], dim=-1)
+            rmst_extra_feats: torch.Tensor | None = None
+            rmst_support: torch.Tensor | None = None
+            if otype == "binary":
+                y_stat = y_tok = y_raw
+            elif otype == "rmst":
+                y_stat = rmst_working_time(t_f, y_raw, ev_f, pooled=True)
+                y_tok = y_km_arm
+                surv_feats = torch.stack([ev_f, y_raw], dim=-1)
+                rmst_support = rmst_support_summary(t_f, y_raw, ev_f)
             elif otype == "continuous":
                 y_stat = (y_raw - scale.global_mean) / scale.global_sd.clamp_min(1e-4)
                 y_tok = y_raw
@@ -2360,6 +2397,26 @@ class MultimodalTabularPFN(nn.Module):
                 mu_1 = H0_1 * m_loo.detach().exp()
                 sqrt_w2, y_res, _ = cox_working_weights(ev_f, mu_1)
                 t_res = sqrt_w2 * (t_f - e_r_loo)
+            elif otype == "rmst":
+                if float(ev_f.sum().item()) >= 1.0:
+                    H_na_r = nelson_aalen_cumulative_hazard(y_raw, ev_f)
+                    sqrt_w1, y_m_w, _ = cox_working_weights(ev_f, H_na_r)
+                    A_m_w = sqrt_w1.unsqueeze(-1) * A_m.detach()
+                    _, eta_loo_w = _fit_ard_loo_cv_ridge(
+                        A_m_w, y_m_w, lam_m.detach(), cv_temp.detach(), **loo_kw
+                    )
+                    eta_loo = (eta_loo_w / sqrt_w1).clamp(-4.0, 4.0)
+                    eta_loo = eta_loo - eta_loo.mean()
+                    y_bj = rmst_conditional_working_time(t_f, y_raw, ev_f, eta_loo.detach())
+                else:
+                    y_bj = y_km_arm
+                y_tok = y_bj
+                rmst_extra_feats = torch.stack(
+                    [(y_raw >= 1.0 - 1e-6).float(), (y_bj - y_raw).clamp(0.0, 1.0)], dim=-1
+                )
+                out_fit, m_loo = _fit_ard_loo_cv_ridge(A_m, y_bj, lam_m, cv_temp, **loo_kw)
+                t_res = t_f - e_r_loo
+                y_res = y_bj - m_loo
             else:
                 out_fit, m_loo = _fit_ard_loo_cv_ridge(A_m, y_stat, lam_m, cv_temp, **loo_kw)
                 t_res = t_f - e_r_loo
@@ -2646,17 +2703,20 @@ class MultimodalTabularPFN(nn.Module):
                 g_ptau=g_ptau,
                 outcome_type=otype,
                 cox_m_mean=cox_m_mean,
+                rmst_support=rmst_support,
                 role_hints=None if rh is None else rh.detach(),
             )
 
             if inference_batch_size is not None:
                 mem.host_context = (head._host_slots(
                     X_s, X2_s, M_s, mem, X_sat, M_c, scale, inference_batch_size,
-                    t=t_f, y=y_tok, surv_feats=surv_feats,
+                    t=t_f, y=y_tok, surv_feats=surv_feats, rmst_feats=rmst_extra_feats,
                 ), inference_batch_size)
             else:
                 ctx_slots = head._build_patient_slots(X_s, X2_s, M_s, mem, X_sat=X_sat, M_c=M_c)
-                context = head._assemble_context(ctx_slots, t_f, y_tok, scale, surv_feats=surv_feats)
+                context = head._assemble_context(
+                    ctx_slots, t_f, y_tok, scale, surv_feats=surv_feats, rmst_feats=rmst_extra_feats
+                )
                 attn_memories = []
                 use_bf16 = context.is_cuda and torch.cuda.is_bf16_supported()
                 use_ckpt = (
@@ -2810,9 +2870,12 @@ class MultimodalTabularPFN(nn.Module):
                 e_r_prob = e_r_q.clamp(0.01, 0.99)
             else:
                 e_r_prob = e_prob
-            if otype in ("binary", "rmst"):
+            if otype == "binary":
                 y0_raw = (m_q - e_r_prob * tau_q).clamp(0.01, 0.99)
                 y1_raw = (m_q + (1.0 - e_r_prob) * tau_q).clamp(0.01, 0.99)
+            elif otype == "rmst":
+                y0_raw = (m_q - e_r_prob * tau_q).clamp(1e-3, 1.0 - 1e-3)
+                y1_raw = (m_q + (1.0 - e_r_prob) * tau_q).clamp(1e-3, 1.0 - 1e-3)
             elif otype == "continuous":
                 y0_raw = (m_q - e_r_prob * tau_q).clamp(-6.0, 6.0)
                 y1_raw = (m_q + (1.0 - e_r_prob) * tau_q).clamp(-6.0, 6.0)
@@ -2824,7 +2887,7 @@ class MultimodalTabularPFN(nn.Module):
                 y0_raw = (m_q - e_r_prob * tau_q).clamp(-5.5, 5.5)
                 y1_raw = (m_q + (1.0 - e_r_prob) * tau_q).clamp(-5.5, 5.5)
 
-            if torch.is_grad_enabled() and cfg.ard_cate_loss_weight > 0.0 and otype != "rmst":
+            if torch.is_grad_enabled() and cfg.ard_cate_loss_weight > 0.0:
                 if otype == "continuous" and scale.grid_scale is not None:
                     mem.last_ard_tau = tau_q * scale.grid_scale
                 else:
@@ -2837,6 +2900,10 @@ class MultimodalTabularPFN(nn.Module):
                 [y0_raw, y1_raw, m_q, e_r_prob, tau_q, h_m.sqrt(), h_tau.sqrt(), log_n], dim=-1
             )
             cal = head.arm_cal(arm_feats)
+            if cfg.enable_rmst and mem.rmst_support is not None:
+                cal = cal + head.rmst_cal_proj(
+                    mem.rmst_support.to(device=cal.device, dtype=cal.dtype)
+                ).unsqueeze(0)
             delta_shift = cal[:, :2]
             log_sigma = cal[:, 2:]
             if otype in ("binary", "rmst"):
@@ -3323,6 +3390,24 @@ def _load_init_state(
     absent_ok = {k for k in set(own) - set(state) if allow_missing_prefixes and k.startswith(allow_missing_prefixes)}
     if absent_ok:
         state = {**state, **{k: own[k] for k in absent_ok}}
+    # Allow upgrading 3-row outcome-type embeddings (binary/continuous/survival) to
+    # 4-row embeddings (+rmst), keeping the new row at its zero initialization.
+    upgraded_keys = {}
+    for k in ("outcome_type_embed.weight", "col_outcome_type_embed.weight"):
+        if k in own and k in state:
+            src_t = state[k]
+            dst_t = own[k]
+            if (
+                src_t.ndim == 2
+                and dst_t.ndim == 2
+                and src_t.shape[1] == dst_t.shape[1]
+                and src_t.shape[0] < dst_t.shape[0]
+            ):
+                up = dst_t.clone()
+                up[: src_t.shape[0]] = src_t.to(device=dst_t.device, dtype=dst_t.dtype)
+                upgraded_keys[k] = up
+    if upgraded_keys:
+        state = {**state, **upgraded_keys}
     missing = sorted(set(own) - set(state))
     unexpected = sorted(set(state) - set(own))
     mismatched = [
@@ -3960,20 +4045,51 @@ def evaluate_multimodal_pfn(
                 y_all = np.asarray([r["outcome_indicator"] for r in rows], dtype=np.float32)
                 y0_all = np.asarray([r[TARGETS[0]] for r in rows], dtype=np.float32)
                 y1_all = np.asarray([r[TARGETS[1]] for r in rows], dtype=np.float32)
-                ep_t_ctx = torch.from_numpy(t_all[:context_size]).to(dev)
-                ep_y_ctx = torch.from_numpy(y_all[:context_size]).to(dev)
-                if ep_otype == "survival":
-                    ev_all = np.asarray([r["event_indicator"] for r in rows[:context_size]], dtype=np.float32)
-                    ep_ev_ctx = torch.from_numpy(ev_all[:context_size]).to(dev)
-                    eta_obs_ctx = np.where(
-                        t_all[:context_size] > 0.5, y1_all[:context_size], y0_all[:context_size]
+                if ep_otype == "survival" and prior is not None and str(prior.survival_estimand) == "rmst":
+                    from oci.tabular_pfn.prior import convert_study_outcome
+
+                    out_rng = np.random.default_rng([seed, int(step_meta), 524287])
+                    pr_all = np.asarray([r[PROPENSITY_COL] for r in rows], dtype=np.float32)
+                    ev_all = np.asarray([r["event_indicator"] for r in rows], dtype=np.float32)
+                    conv = convert_study_outcome(
+                        {
+                            "t": t_all,
+                            "y": y_all,
+                            "event": ev_all,
+                            "true_y0": y0_all,
+                            "true_y1": y1_all,
+                            "true_ite": y1_all - y0_all,
+                            "true_propensity": pr_all,
+                            "meta": {
+                                "outcome_type": "survival",
+                                "is_null_hte": bool(prov.get("is_null_hte", False)),
+                            },
+                        },
+                        "rmst",
+                        out_rng,
                     )
-                    ctx_center = float(eta_obs_ctx.mean())
-                    q0 = y0_all[context_size:] - ctx_center
-                    q1 = y1_all[context_size:] - ctx_center
+                    ep_otype = "rmst"
+                    ep_t_ctx = torch.from_numpy(conv["t"][:context_size]).to(dev)
+                    ep_y_ctx = torch.from_numpy(conv["y"][:context_size]).to(dev)
+                    ep_ev_ctx = torch.from_numpy(conv["event"][:context_size]).to(dev)
+                    q0 = conv["true_y0"][context_size:]
+                    q1 = conv["true_y1"][context_size:]
                 else:
-                    q0 = y0_all[context_size:]
-                    q1 = y1_all[context_size:]
+                    ep_t_ctx = torch.from_numpy(t_all[:context_size]).to(dev)
+                    ep_y_ctx = torch.from_numpy(y_all[:context_size]).to(dev)
+                    if ep_otype in ("survival", "rmst"):
+                        ev_all = np.asarray([r["event_indicator"] for r in rows[:context_size]], dtype=np.float32)
+                        ep_ev_ctx = torch.from_numpy(ev_all[:context_size]).to(dev)
+                    if ep_otype == "survival":
+                        eta_obs_ctx = np.where(
+                            t_all[:context_size] > 0.5, y1_all[:context_size], y0_all[:context_size]
+                        )
+                        ctx_center = float(eta_obs_ctx.mean())
+                        q0 = y0_all[context_size:] - ctx_center
+                        q1 = y1_all[context_size:] - ctx_center
+                    else:
+                        q0 = y0_all[context_size:]
+                        q1 = y1_all[context_size:]
                 truth_override = np.stack([q0, q1], axis=1).astype(np.float32)
 
             et_all = prov.get("extra_tabular")
@@ -4962,7 +5078,7 @@ def train_multimodal_pfn(
             source = "v23"
         else:
             raise RuntimeError("No evaluation split for the large-context monitor")
-        return {
+        out = {
             "source": source,
             "seed": large_seed,
             "context_size": int(eval_large_context_size),
@@ -4975,6 +5091,11 @@ def train_multimodal_pfn(
             "prop_rmse": ev.get("prop_rmse"),
             "ate_rmse": ev.get("ate_rmse"),
         }
+        if "norm_cate_rmse" in ev:
+            out["norm_cate_rmse"] = ev["norm_cate_rmse"]
+        if "by_outcome_type" in ev:
+            out["by_outcome_type"] = ev["by_outcome_type"]
+        return out
 
     def _run_dual_eval(cur_step: int, elapsed_s: float) -> dict:
         nonlocal cached_tab_ev
@@ -5581,20 +5702,50 @@ def train_multimodal_pfn(
                         y0_all = np.asarray([r[TARGETS[0]] for r in rows], dtype=np.float32)
                         y1_all = np.asarray([r[TARGETS[1]] for r in rows], dtype=np.float32)
                         pr_all = np.asarray([r[PROPENSITY_COL] for r in rows], dtype=np.float32)
-                        mm_t_ctx = torch.from_numpy(t_all[:n_ctx_ep]).to(dev)
-                        mm_y_ctx = torch.from_numpy(y_all[:n_ctx_ep]).to(dev)
-                        if mm_otype == "survival":
-                            ev_all = np.asarray([r["event_indicator"] for r in ctx_rows], dtype=np.float32)
-                            mm_ev_ctx = torch.from_numpy(ev_all[:n_ctx_ep]).to(dev)
-                            eta_obs_ctx = np.where(
-                                t_all[:n_ctx_ep] > 0.5, y1_all[:n_ctx_ep], y0_all[:n_ctx_ep]
+                        if mm_otype == "survival" and str(prior.survival_estimand) == "rmst":
+                            from oci.tabular_pfn.prior import convert_study_outcome
+
+                            mm_out_rng = np.random.default_rng([seed, step, micro_idx, 524287])
+                            ev_all = np.asarray([r["event_indicator"] for r in rows], dtype=np.float32)
+                            conv = convert_study_outcome(
+                                {
+                                    "t": t_all,
+                                    "y": y_all,
+                                    "event": ev_all,
+                                    "true_y0": y0_all,
+                                    "true_y1": y1_all,
+                                    "true_ite": y1_all - y0_all,
+                                    "true_propensity": pr_all,
+                                    "meta": {
+                                        "outcome_type": "survival",
+                                        "is_null_hte": bool(prov.get("is_null_hte", False)),
+                                    },
+                                },
+                                "rmst",
+                                mm_out_rng,
                             )
-                            ctx_center = float(eta_obs_ctx.mean())
-                            q0 = y0_all[n_ctx_ep:] - ctx_center
-                            q1 = y1_all[n_ctx_ep:] - ctx_center
+                            mm_otype = "rmst"
+                            mm_t_ctx = torch.from_numpy(conv["t"][:n_ctx_ep]).to(dev)
+                            mm_y_ctx = torch.from_numpy(conv["y"][:n_ctx_ep]).to(dev)
+                            mm_ev_ctx = torch.from_numpy(conv["event"][:n_ctx_ep]).to(dev)
+                            q0 = conv["true_y0"][n_ctx_ep:]
+                            q1 = conv["true_y1"][n_ctx_ep:]
                         else:
-                            q0 = y0_all[n_ctx_ep:]
-                            q1 = y1_all[n_ctx_ep:]
+                            mm_t_ctx = torch.from_numpy(t_all[:n_ctx_ep]).to(dev)
+                            mm_y_ctx = torch.from_numpy(y_all[:n_ctx_ep]).to(dev)
+                            if mm_otype in ("survival", "rmst"):
+                                ev_all = np.asarray([r["event_indicator"] for r in ctx_rows], dtype=np.float32)
+                                mm_ev_ctx = torch.from_numpy(ev_all[:n_ctx_ep]).to(dev)
+                            if mm_otype == "survival":
+                                eta_obs_ctx = np.where(
+                                    t_all[:n_ctx_ep] > 0.5, y1_all[:n_ctx_ep], y0_all[:n_ctx_ep]
+                                )
+                                ctx_center = float(eta_obs_ctx.mean())
+                                q0 = y0_all[n_ctx_ep:] - ctx_center
+                                q1 = y1_all[n_ctx_ep:] - ctx_center
+                            else:
+                                q0 = y0_all[n_ctx_ep:]
+                                q1 = y1_all[n_ctx_ep:]
                         oracle = torch.stack(
                             [torch.from_numpy(q0).to(dev), torch.from_numpy(q1).to(dev)],
                             dim=1,
@@ -6568,6 +6719,12 @@ def _dispatch(args: argparse.Namespace, preset: str | None, group: TrainingGroup
             if args.paraphrase_bank
             else load_run_paraphrase_bank_path(args.run_dir, saved)
         )
+        saved_prior = None
+        if isinstance(saved.get("prior"), dict):
+            valid_prior_fields = {f.name for f in fields(PriorConfig)}
+            saved_prior = PriorConfig(**{k: v for k, v in saved["prior"].items() if k in valid_prior_fields})
+        saved_settings = saved.get("settings") if isinstance(saved.get("settings"), dict) else {}
+        saved_tab_prob = float(saved_settings.get("stream_b_tabular_prob", 0.0) or 0.0)
         res = evaluate_multimodal_pfn(
             model,
             seed=42 if args.seed is None else args.seed,
@@ -6581,6 +6738,8 @@ def _dispatch(args: argparse.Namespace, preset: str | None, group: TrainingGroup
             max_inflight=args.max_inflight,
             paraphrase_bank_path=pbank_path,
             use_informative_presence_stream=bool(args.use_informative_presence_stream),
+            prior=saved_prior,
+            stream_b_tabular_prob=saved_tab_prob,
         )
         res["checkpoint_step"] = int(saved.get("step", -1))
         text = json.dumps(res, indent=2)

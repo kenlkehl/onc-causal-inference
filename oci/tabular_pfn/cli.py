@@ -366,6 +366,7 @@ def predict_tabular(
     q_ids = q_tbl[id_col].to_pylist() if id_col in q_tbl.column_names else list(range(q_tbl.num_rows))
     if otype == "rmst":
         p0_arr, p1_arr = p0_arr * horizon_days, p1_arr * horizon_days
+        s0_arr, s1_arr = s0_arr * horizon_days, s1_arr * horizon_days
     pred_cols = format_prediction_columns(otype, p0_arr, p1_arr, s0_arr, s1_arr, prop_arr)
     if otype == "rmst":
         pred_cols["horizon_days"] = np.full_like(p0_arr, horizon_days)

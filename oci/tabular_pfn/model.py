@@ -36,6 +36,9 @@ from .outcomes import (
     nelson_aalen_cumulative_hazard,
     normalize_role_hints_tensor,
     outcome_type_id,
+    rmst_conditional_working_time,
+    rmst_support_summary,
+    rmst_working_time,
     validate_context_outcome,
 )
 from .prior import ROLE_NAMES
@@ -46,6 +49,8 @@ ZERO_INIT_TABULAR_PREFIXES: tuple[str, ...] = (
     "outcome_type_embed.",
     "col_outcome_type_embed.",
     "survival_token_proj.",
+    "rmst_token_proj.",
+    "rmst_cal_proj.",
     "hint_col_proj.",
     "hint_col2_proj.",
     "hint_gate_bias.",
@@ -241,6 +246,7 @@ class TabularMemory:
     # Multi-outcome & role-hint state
     outcome_type: str = "binary"
     cox_m_mean: torch.Tensor | None = None
+    rmst_support: torch.Tensor | None = None
     role_hints: torch.Tensor | None = None
     last_ard_tau: torch.Tensor | None = None
 
@@ -1128,6 +1134,12 @@ class SparseTabularCausalPFN(nn.Module):
             nn.init.zeros_(self.col_outcome_type_embed.weight)
             nn.init.zeros_(self.survival_token_proj.weight)
             nn.init.zeros_(self.survival_token_proj.bias)
+            if cfg.enable_rmst:
+                self.rmst_token_proj = nn.Linear(2, s_dim)
+                self.rmst_cal_proj = nn.Linear(4, 4)
+                for mod in (self.rmst_token_proj, self.rmst_cal_proj):
+                    nn.init.zeros_(mod.weight)
+                    nn.init.zeros_(mod.bias)
 
         if cfg.enable_role_hints:
             self.hint_col_proj = nn.Linear(2, c_dim)
@@ -1230,7 +1242,16 @@ class SparseTabularCausalPFN(nn.Module):
             slots = torch.cat([slots, pad], dim=1)
         return slots
 
-    def _assemble_context(self, slots, t, y, scale, *, surv_feats: torch.Tensor | None = None):
+    def _assemble_context(
+        self,
+        slots,
+        t,
+        y,
+        scale,
+        *,
+        surv_feats: torch.Tensor | None = None,
+        rmst_feats: torch.Tensor | None = None,
+    ):
         arm = t.long()
         if scale.outcome_type == "survival":
             standardized = y / scale.sd[arm].clamp_min(1e-4)
@@ -1246,6 +1267,8 @@ class SparseTabularCausalPFN(nn.Module):
             tok = tok + type_bias
         if self.cfg.enable_multi_outcome and surv_feats is not None:
             tok = tok + self.survival_token_proj(surv_feats.to(device=tok.device, dtype=tok.dtype))
+        if self.cfg.enable_rmst and rmst_feats is not None:
+            tok = tok + self.rmst_token_proj(rmst_feats.to(device=tok.device, dtype=tok.dtype))
         return torch.cat([slots, tok.unsqueeze(1)], dim=1)
 
     def _assemble_arm_queries(self, slots, scale):
@@ -1279,7 +1302,7 @@ class SparseTabularCausalPFN(nn.Module):
         return torch.cat([slots, tok.unsqueeze(1)], dim=1)
 
     def _host_slots(
-        self, X, X2, M, mem, X_sat, M_c, scale, batch_size, *, t=None, y=None, surv_feats=None
+        self, X, X2, M, mem, X_sat, M_c, scale, batch_size, *, t=None, y=None, surv_feats=None, rmst_feats=None
     ):
         """Build context or query tokens in patient blocks, with fp32 host storage."""
         if self.training or torch.is_grad_enabled():
@@ -1299,7 +1322,8 @@ class SparseTabularCausalPFN(nn.Module):
             )
             if t is not None:
                 sf = None if surv_feats is None else surv_feats[sl]
-                out[sl].copy_(self._assemble_context(slots, t[sl], y[sl], scale, surv_feats=sf))
+                rf = None if rmst_feats is None else rmst_feats[sl]
+                out[sl].copy_(self._assemble_context(slots, t[sl], y[sl], scale, surv_feats=sf, rmst_feats=rf))
             else:
                 out[2 * start:2 * end].copy_(self._assemble_arm_queries(slots, scale))
                 out[2 * n + start:2 * n + end].copy_(self._assemble_propensity_queries(slots, scale))
@@ -1417,16 +1441,19 @@ class SparseTabularCausalPFN(nn.Module):
     ) -> tuple[TabularMemory, ArmScale]:
         """Condition on observational context table ``(X_ctx, t_ctx, y_ctx)`` (zero oracle info).
 
-        Supports ``outcome_type`` in ``{"binary", "continuous", "survival"}`` (aliases
-        ``"time_to_event"``, ``"tte"``, ``"cox"``; for survival, ``y_ctx`` is positive follow-up
-        time and ``event_ctx`` is the binary absorbing event indicator) and optional user-designated
-        ``role_hints`` of shape ``(P, 2)`` (``[is_confounder, is_modifier]``).
+        Supports ``outcome_type`` in ``{"binary", "continuous", "rmst", "survival"}`` (aliases
+        ``"time_to_event"``, ``"tte"``, ``"cox"``; for RMST/survival, ``y_ctx`` is positive
+        follow-up time—normalized to ``(0, 1]`` for RMST—and ``event_ctx`` is the binary
+        absorbing event indicator) and optional user-designated ``role_hints`` of shape ``(P, 2)``
+        (``[is_confounder, is_modifier]``).
         """
         device_type = X_ctx.device.type
         with torch.amp.autocast(device_type=device_type, enabled=False):
             otype, t_f, y_raw, ev_f = validate_context_outcome(
                 t_ctx, y_ctx, outcome_type=outcome_type, event=event_ctx
             )
+            if otype == "rmst" and not self.cfg.enable_rmst:
+                raise ValueError("RMST requires an RMST checkpoint")
             if otype != "binary" and not self.cfg.enable_multi_outcome:
                 warnings.warn(
                     f"Requested {otype} with multi-outcome conditioning disabled. "
@@ -1435,22 +1462,25 @@ class SparseTabularCausalPFN(nn.Module):
                     stacklevel=2,
                 )
             n_ctx, p = X_ctx.shape
-            y_work = y_raw
+            y_km_arm = y_raw
             if otype == "rmst":
-                from oci.tabular_pfn.outcomes import rmst_working_time
-
-                if not self.cfg.enable_rmst:
-                    raise ValueError("RMST requires an RMST checkpoint")
-                y_work = rmst_working_time(t_f, y_raw, ev_f)
-            scale = ArmScale.from_context(t_f, y_work, outcome_type=otype, event=ev_f)
+                y_km_arm = rmst_working_time(t_f, y_raw, ev_f)
+            scale = ArmScale.from_context(t_f, y_km_arm, outcome_type=otype, event=ev_f)
             rh = normalize_role_hints_tensor(role_hints, p, device=X_ctx.device)
 
             H_na: torch.Tensor | None = None
             surv_feats: torch.Tensor | None = None
-            if otype in ("binary", "rmst"):
-                y_stat = y_tok = y_work
-                if otype == "rmst":
-                    surv_feats = torch.stack([ev_f, y_raw], dim=-1)
+            rmst_extra_feats: torch.Tensor | None = None
+            rmst_support: torch.Tensor | None = None
+            if otype == "binary":
+                y_stat = y_tok = y_raw
+            elif otype == "rmst":
+                # Treatment-agnostic pooled KM for Round-1 univariate screening prevents
+                # arm-imputation confounding leakage before covariate adjustment.
+                y_stat = rmst_working_time(t_f, y_raw, ev_f, pooled=True)
+                y_tok = y_km_arm
+                surv_feats = torch.stack([ev_f, y_raw], dim=-1)
+                rmst_support = rmst_support_summary(t_f, y_raw, ev_f)
             elif otype == "continuous":
                 y_stat = (y_raw - scale.global_mean) / scale.global_sd.clamp_min(1e-4)
                 y_tok = y_raw
@@ -1709,6 +1739,28 @@ class SparseTabularCausalPFN(nn.Module):
                 mu_1 = H0_1 * m_loo.detach().exp()
                 sqrt_w2, y_res, _ = cox_working_weights(ev_f, mu_1)
                 t_res = sqrt_w2 * (t_f - e_r_loo)
+            elif otype == "rmst":
+                # Covariate-adjusted, arm-stratified Cox/Breslow conditional remaining RMST
+                # using LOO-CV prognostic log-hazards on the screened nuisance basis A_m.
+                if float(ev_f.sum().item()) >= 1.0:
+                    H_na_r = nelson_aalen_cumulative_hazard(y_raw, ev_f)
+                    sqrt_w1, y_m_w, _ = cox_working_weights(ev_f, H_na_r)
+                    A_m_w = sqrt_w1.unsqueeze(-1) * A_m.detach()
+                    _, eta_loo_w = _fit_ard_loo_cv_ridge(
+                        A_m_w, y_m_w, lam_m.detach(), cv_temp.detach(), **self._loo_kwargs()
+                    )
+                    eta_loo = (eta_loo_w / sqrt_w1).clamp(-4.0, 4.0)
+                    eta_loo = eta_loo - eta_loo.mean()
+                    y_bj = rmst_conditional_working_time(t_f, y_raw, ev_f, eta_loo.detach())
+                else:
+                    y_bj = y_km_arm
+                y_tok = y_bj
+                rmst_extra_feats = torch.stack(
+                    [(y_raw >= 1.0 - 1e-6).float(), (y_bj - y_raw).clamp(0.0, 1.0)], dim=-1
+                )
+                out_fit, m_loo = _fit_ard_loo_cv_ridge(A_m, y_bj, lam_m, cv_temp, **self._loo_kwargs())
+                t_res = t_f - e_r_loo
+                y_res = y_bj - m_loo
             else:
                 out_fit, m_loo = _fit_ard_loo_cv_ridge(A_m, y_stat, lam_m, cv_temp, **self._loo_kwargs())
                 t_res = t_f - e_r_loo
@@ -1963,18 +2015,21 @@ class SparseTabularCausalPFN(nn.Module):
                 g_ptau=g_ptau,
                 outcome_type=otype,
                 cox_m_mean=cox_m_mean,
+                rmst_support=rmst_support,
                 role_hints=None if rh is None else rh.detach(),
             )
 
             if inference_batch_size is not None:
                 tmp_mem.host_context = (self._host_slots(
                     X_s, X2_s, M_s, tmp_mem, X_sat, M_c, scale, inference_batch_size,
-                    t=t_f, y=y_tok, surv_feats=surv_feats,
+                    t=t_f, y=y_tok, surv_feats=surv_feats, rmst_feats=rmst_extra_feats,
                 ), inference_batch_size)
                 return tmp_mem, scale
 
             ctx_slots = self._build_patient_slots(X_s, X2_s, M_s, tmp_mem, X_sat=X_sat, M_c=M_c)
-            context = self._assemble_context(ctx_slots, t_f, y_tok, scale, surv_feats=surv_feats)
+            context = self._assemble_context(
+                ctx_slots, t_f, y_tok, scale, surv_feats=surv_feats, rmst_feats=rmst_extra_feats
+            )
             attn_memories = []
             use_bf16 = context.is_cuda and torch.cuda.is_bf16_supported()
             use_ckpt = self.training and ((v5 and n_ctx > 1200) or (v4 and n_ctx > 4000))
@@ -2113,9 +2168,12 @@ class SparseTabularCausalPFN(nn.Module):
             e_r_prob = e_r_q.clamp(0.01, 0.99)
         else:
             e_r_prob = e_prob
-        if mem.outcome_type in ("binary", "rmst"):
+        if mem.outcome_type == "binary":
             y0_raw = (m_q - e_r_prob * tau_q).clamp(0.01, 0.99)
             y1_raw = (m_q + (1.0 - e_r_prob) * tau_q).clamp(0.01, 0.99)
+        elif mem.outcome_type == "rmst":
+            y0_raw = (m_q - e_r_prob * tau_q).clamp(1e-3, 1.0 - 1e-3)
+            y1_raw = (m_q + (1.0 - e_r_prob) * tau_q).clamp(1e-3, 1.0 - 1e-3)
         elif mem.outcome_type == "continuous":
             y0_raw = (m_q - e_r_prob * tau_q).clamp(-6.0, 6.0)
             y1_raw = (m_q + (1.0 - e_r_prob) * tau_q).clamp(-6.0, 6.0)
@@ -2142,7 +2200,7 @@ class SparseTabularCausalPFN(nn.Module):
             X_s, X2_s, M_s, X_sat, M_c, y0_raw, y1_raw, m_q, e_prob, e_r_prob, tau_q, h_m, h_tau, h_e = (
                 self._query_solver_stats(X_q, M_q, mem)
             )
-            if torch.is_grad_enabled() and self.cfg.ard_cate_loss_weight > 0.0 and scale.outcome_type != "rmst":
+            if torch.is_grad_enabled() and self.cfg.ard_cate_loss_weight > 0.0:
                 if scale.outcome_type == "continuous" and scale.grid_scale is not None:
                     mem.last_ard_tau = tau_q * scale.grid_scale
                 else:
@@ -2155,6 +2213,10 @@ class SparseTabularCausalPFN(nn.Module):
                 [y0_raw, y1_raw, m_q, e_r_prob, tau_q, h_m.sqrt(), h_tau.sqrt(), log_n], dim=-1
             )
             cal = self.arm_cal(arm_feats)
+            if self.cfg.enable_rmst and mem.rmst_support is not None:
+                cal = cal + self.rmst_cal_proj(
+                    mem.rmst_support.to(device=cal.device, dtype=cal.dtype)
+                ).unsqueeze(0)
             delta_shift = cal[:, :2]
             log_sigma = cal[:, 2:]
             if scale.outcome_type in ("binary", "rmst"):

@@ -944,8 +944,21 @@ class Draw:
         if self.outcome_type == "rmst":
             from causal_programs.rmst import sample_followup
 
-            y, event = sample_followup(self.outcome_linear_predictor(table), self.tau(table),
-                                       treatment, self.outcome_params, rng)
+            eta = self.outcome_linear_predictor(table)
+            censor_score = eta
+            if self.cell == "secondary_latent" and "latent_frailty" in table.columns:
+                lf = np.asarray(table["latent_frailty"], dtype=np.float64)
+                lf_sd = float(np.std(lf))
+                if np.isfinite(lf_sd) and lf_sd > 1e-8:
+                    censor_score = eta + 0.5 * (lf - float(np.mean(lf))) / lf_sd
+            y, event = sample_followup(
+                eta,
+                self.tau(table),
+                treatment,
+                self.outcome_params,
+                rng,
+                censor_score=censor_score,
+            )
             return pd.DataFrame({**out, "treatment": treatment, "outcome": y, "event": event})
         if self.outcome_type == "survival":
             eta_obs = np.where(treatment == 1, out["true_y1"], out["true_y0"])
@@ -1020,6 +1033,37 @@ def _solve_intercept(draw: Draw, table: pd.DataFrame, target: float) -> None:
         return float(np.mean(draw.risks(table)[0])) - target
 
     draw.intercept = _root(gap)
+
+
+def _strengthen_null_confounding(
+    draw: Draw,
+    table: pd.DataFrame,
+    treat_rate_target: float,
+    min_bias: float,
+    recenter_fn,
+) -> None:
+    """Enforce nontrivial confounding bias on non-binary null-HTE draws."""
+    if abs(naive_bias(draw, table)) >= min_bias:
+        return
+    y_by_name = {t.name: t for t in draw.outcome_terms}
+    shared = [(t_term, y_by_name[t_term.name]) for t_term in draw.treatment_terms if t_term.name in y_by_name]
+    if not shared:
+        return
+    for t_term, y_term in shared:
+        y_term.shape = t_term.shape
+        y_term.knot = t_term.knot
+        y_term.out_center = t_term.out_center
+        y_term.out_scale = t_term.out_scale
+        y_term.coef = abs(y_term.coef) * np.sign(t_term.coef)
+    for _ in range(16):
+        recenter_fn()
+        if abs(naive_bias(draw, table)) >= min_bias:
+            break
+        for t_term, y_term in shared:
+            t_term.coef *= 1.18
+            y_term.coef *= 1.18
+        _solve_alpha(draw, table, treat_rate_target)
+    recenter_fn()
 
 
 def naive_bias(draw: Draw, table: pd.DataFrame) -> float:
@@ -1285,6 +1329,13 @@ def build_draw(
         if regime == "null":
             draw.delta0 = 0.0
             draw.delta1 = 0.0
+            _strengthen_null_confounding(
+                draw,
+                table,
+                targets["treat_rate"],
+                NULL_MIN_BIAS * outcome_scale,
+                lambda: setattr(draw, "intercept", control_mean - float(np.mean(draw.outcome_linear_predictor(table)))),
+            )
             achieved_sd = 0.0
         else:
             target_sd = float(outcome_scale * rng.uniform(0.18, 0.50))
@@ -1302,6 +1353,7 @@ def build_draw(
                 achieved_sd = 0.0
         out = draw.evaluate(table)
         y_total_sd = float(np.sqrt(np.var(out["true_y0"]) + noise_sd ** 2))
+        draw.targets = {"treat_rate": targets["treat_rate"], "control_mean": control_mean}
         draw.outcome_params = {
             "control_mean": control_mean,
             "outcome_scale": y_total_sd,
@@ -1353,6 +1405,15 @@ def build_draw(
 
             params = draw_parameters(rng, held_out=True, **(rmst_design or {}))
             draw.outcome_params = {**params, "outcome_scale": params["horizon_days"]}
+            draw.targets = {"treat_rate": targets["treat_rate"], "horizon_days": params["horizon_days"]}
+            if regime == "null":
+                _strengthen_null_confounding(
+                    draw,
+                    table,
+                    targets["treat_rate"],
+                    NULL_MIN_BIAS * params["horizon_days"],
+                    lambda: setattr(draw, "intercept", -float(np.mean(draw.outcome_linear_predictor(table)))),
+                )
             out = draw.evaluate(table)
             draw.achieved = {
                 "treat_rate": float(np.mean(out["true_prop"])),
@@ -1362,6 +1423,15 @@ def build_draw(
                 "outcome_scale": params["horizon_days"],
             }
             return draw
+        if regime == "null":
+            _strengthen_null_confounding(
+                draw,
+                table,
+                targets["treat_rate"],
+                0.15,
+                lambda: setattr(draw, "intercept", -float(np.mean(draw.outcome_linear_predictor(table)))),
+            )
+        draw.targets = {"treat_rate": targets["treat_rate"]}
         out = draw.evaluate(table)
         shape = float(rng.uniform(0.85, 1.75))
         target_event_rate = float(rng.uniform(0.40, 0.80))

@@ -2,14 +2,13 @@
 
 Recipe names identify the model class and the outcome mixture, prior round or training date.
 
-* ``SparseTabularCausalPFN_binary_continuous_rmst_v1`` trains on binary (50%), continuous (25%)
-  and restricted mean survival time (25%) studies from the round-1 program library.
-* ``SparseTabularCausalPFN_multi_outcome_v1``: extends ``SparseTabularCausalPFN_programs_round01``
-  with binary (50%), affine-invariant continuous (25%), and single-absorbing-event Cox survival
-  (25%) outcomes, partial/noisy confounder & modifier role-hint training (50%), gradient-calibrated
-  scale-normalized ``rmse_mse`` CATE supervision (``cate_loss_weight=0.85``) plus direct ARD CATE
-  supervision on gates/solvers (``ard_cate_loss_weight=0.35``), and periodic gradient-balance
-  probing (``grad_probe_studies=6``).
+* ``SparseTabularCausalPFN``: current flagship multi-outcome recipe extending
+  ``SparseTabularCausalPFN_programs_round01`` with binary (50%), affine-invariant continuous (25%),
+  and direct restricted mean survival time (RMST, 25%) outcomes from the round-1 program library,
+  partial/noisy confounder & modifier role-hint training (50%), gradient-calibrated scale-normalized
+  ``rmse_mse`` CATE supervision (``cate_loss_weight=0.85``) plus direct ARD CATE supervision on
+  gates/solvers (``ard_cate_loss_weight=0.35``), and periodic gradient-balance probing
+  (``grad_probe_studies=6``).
 * ``SparseTabularCausalPFN_programs_round01``: the ``SparseTabularCausalPFN_2026-12-09``
   model settings, with context sizes up to 20,000 (log-uniform from 80) and a 20,000-row
   monitor (``eval_large_context_size``), trained on the round-1 program library
@@ -89,12 +88,13 @@ _ROUND01_RUN = {**_BASE_RUN, "context_size": 20_000, "eval_large_context_size": 
 ROUND01_LIBRARY = "benchmarks/prior_rounds/library/round_01.json"
 
 PRESETS: dict[str, dict] = {
-    "SparseTabularCausalPFN_multi_outcome_v1": {
-        "description": "Multi-outcome SparseTabularCausalPFN supporting binary (50%), continuous (25%), "
-        "and Cox time-to-event (25%) outcomes, user-designated confounder/modifier candidate hints "
-        "(50% partial/noisy hint training), and gradient-calibrated CATE + ARD CATE supervision "
-        "(matching ~0.3x CATE-to-outcome gradient norm on the outcome head plus targeted gate/solver "
-        "supervision, with periodic gradient-balance probing at eval_every).",
+    "SparseTabularCausalPFN": {
+        "description": "Flagship multi-outcome SparseTabularCausalPFN supporting binary (50%), "
+        "affine-invariant continuous (25%), and direct restricted mean survival time (RMST, 25%) "
+        "outcomes, user-designated confounder/modifier candidate hints (50% partial/noisy hint "
+        "training), and gradient-calibrated CATE + ARD CATE supervision (matching ~0.3x "
+        "CATE-to-outcome gradient norm on the outcome head plus targeted gate/solver supervision, "
+        "with periodic gradient-balance probing at eval_every).",
         "checkpoint": "final",
         "run": {**_ROUND01_RUN, "grad_probe_studies": 6},
         "prior": {
@@ -102,6 +102,7 @@ PRESETS: dict[str, dict] = {
             "library_path": ROUND01_LIBRARY,
             "continuous_outcome_prob": 0.25,
             "survival_outcome_prob": 0.25,
+            "survival_estimand": "rmst",
             "role_hint_prob": 0.50,
         },
         "model": {
@@ -111,6 +112,7 @@ PRESETS: dict[str, dict] = {
             "zero_x2_binary": True,
             "small_p_fixes": True,
             "enable_multi_outcome": True,
+            "enable_rmst": True,
             "enable_role_hints": True,
             "cate_loss_normalize": True,
             "cate_loss_type": "rmse_mse",
@@ -154,13 +156,6 @@ PRESETS: dict[str, dict] = {
         "model": {**_BASE_MODEL, "loo_mode": "clamp_legacy", "zero_x2_binary": False},
     },
 }
-
-
-_BINARY_CONTINUOUS_RMST = copy.deepcopy(PRESETS["SparseTabularCausalPFN_multi_outcome_v1"])
-_BINARY_CONTINUOUS_RMST["description"] = "Mixed binary, continuous and direct restricted mean survival time training."
-_BINARY_CONTINUOUS_RMST["prior"]["survival_estimand"] = "rmst"
-_BINARY_CONTINUOUS_RMST["model"]["enable_rmst"] = True
-PRESETS["SparseTabularCausalPFN_binary_continuous_rmst_v1"] = _BINARY_CONTINUOUS_RMST
 
 
 def get_preset(name: str) -> dict:

@@ -446,7 +446,7 @@ def _prediction(predict, X_ctx, X_q, inputs: CohortInputs, method: str, crossfit
         predict,
         X_ctx,
         np.asarray(inputs.t_ctx, dtype=np.float32),
-        np.asarray(inputs.y_ctx, dtype=np.float32),
+        np.asarray(inputs.y_ctx, dtype=np.float64),
         X_q,
         cohort_id=spec.cohort_id,
         method=method,

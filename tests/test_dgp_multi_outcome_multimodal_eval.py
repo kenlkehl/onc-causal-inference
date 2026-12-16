@@ -514,9 +514,9 @@ def test_stream_b_extra_tabular_hints_native_library_and_multimodal_forward(tmp_
 
     # Preset parses cleanly with new flags
     args, preset = mm.parse_train_args(
-        ["train", "--run-dir", str(tmp_path / "run"), "--preset", "MultimodalTabularPFN_multi_outcome_v1"]
+        ["train", "--run-dir", str(tmp_path / "run"), "--preset", "MultimodalTabularPFN"]
     )
-    assert preset == "MultimodalTabularPFN_multi_outcome_v1"
+    assert preset == "MultimodalTabularPFN"
     assert args.rich_longitudinal_documented_prob == pytest.approx(0.25)
     assert args.stream_b_tabular_prob == pytest.approx(0.60)
 

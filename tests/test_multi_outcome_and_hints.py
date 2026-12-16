@@ -542,8 +542,8 @@ def test_loss_balance_across_outcomes_and_propensity_grad_isolation():
     )
     assert float(parts_leg["cate_loss_share"]) < 0.05
 
-    # Multi-outcome preset weights bring CATE share into balanced range across all 3 outcome types
-    preset = get_tab_preset("SparseTabularCausalPFN_multi_outcome_v1")
+    # Flagship multi-outcome preset weights bring CATE share into balanced range across outcome types
+    preset = get_tab_preset("SparseTabularCausalPFN")
     cw = float(preset["model"]["cate_loss_weight"])
     aw = float(preset["model"]["ard_cate_loss_weight"])
     torch.manual_seed(11)
@@ -628,7 +628,7 @@ def test_gradient_balance_probe_and_astra_calibrated_weights():
     assert parameter_group_name("cate_gate_head.weight") == "gates_and_solvers"
     assert parameter_group_name("hint_gate_bias.weight") == "gates_and_solvers"
 
-    preset = get_tab_preset("SparseTabularCausalPFN_multi_outcome_v1")
+    preset = get_tab_preset("SparseTabularCausalPFN")
     assert preset["model"]["cate_loss_weight"] == 0.85
     assert preset["model"]["ard_cate_loss_weight"] == 0.35
     assert preset["run"]["grad_probe_studies"] == 6
@@ -1033,17 +1033,19 @@ def test_predict_multimodal_validation_errors(tmp_path):
 
 @pytest.mark.parametrize("rmst_only", [False, True])
 def test_presets_and_stage2_stage3_multi_outcome_training_smoke(tmp_path, rmst_only):
-    # Both new presets resolve cleanly
-    tab_preset = get_tab_preset("SparseTabularCausalPFN_multi_outcome_v1")
+    # Both flagship presets resolve cleanly
+    tab_preset = get_tab_preset("SparseTabularCausalPFN")
     assert tab_preset["model"]["enable_multi_outcome"] is True
+    assert tab_preset["model"]["enable_rmst"] is True
     assert tab_preset["model"]["enable_role_hints"] is True
     assert tab_preset["model"]["cate_loss_normalize"] is True
     assert tab_preset["prior"]["continuous_outcome_prob"] > 0.0
     assert tab_preset["prior"]["survival_outcome_prob"] > 0.0
+    assert tab_preset["prior"]["survival_estimand"] == "rmst"
     assert tab_preset["prior"]["role_hint_prob"] > 0.0
 
-    mm_preset = get_mm_preset("MultimodalTabularPFN_multi_outcome_v1")
-    assert "SparseTabularCausalPFN_multi_outcome_v1" in mm_preset["train"]["tabular_init_dir"]
+    mm_preset = get_mm_preset("MultimodalTabularPFN")
+    assert mm_preset["train"]["tabular_init_dir"] == "artifacts/SparseTabularCausalPFN"
 
     # Stage-2 2-step smoke test with binary + continuous + survival + role hints
     s2_dir = tmp_path / "stage2"

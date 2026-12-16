@@ -201,8 +201,10 @@ def generate_tabular(
                 M = np.asarray(study["M"], dtype=np.float32)
                 X = np.where(M > 0, np.nan, X).astype(np.float32)
                 t = np.asarray(study["t"], dtype=np.float32)
-                y = np.asarray(study["y"], dtype=np.float32)
                 otype = str(study.get("meta", {}).get("outcome_type", "binary"))
+                # Preserve exact float64 follow-up times on RMST so non-dyadic horizons never
+                # round above horizon_days in float32.
+                y = np.asarray(study["y"], dtype=np.float64 if otype == "rmst" else np.float32)
                 ev = np.asarray(study["event"], dtype=np.float32) if otype in ("survival", "rmst") else None
                 rel = f"{short}/{draw}.npz"
                 npz_payload: dict[str, np.ndarray] = {
@@ -431,14 +433,23 @@ class TabularCohortReader:
         query = tuple(f"q{i:05d}" for i in range(n_query))
         specs = []
         for entry in self._manifest["draws"]:
+            entry_otype = str(entry.get("outcome_type", "binary"))
+            entry_horizon = entry.get("horizon_days")
+            if entry_otype == "rmst":
+                from causal_programs.rmst import horizon_days as _validate_horizon
+
+                try:
+                    entry_horizon = _validate_horizon(entry_horizon)
+                except ValueError as exc:
+                    raise TabularDataError(f"{entry.get('draw', '?')}: {exc}") from exc
             for cohort in entry["cohorts"]:
                 specs.append(TabularCohortSpec(
                     split=self.split, spec_sha256=str(entry["spec_sha256"]), draw=str(entry["draw"]),
                     n_ctx=int(cohort["n_ctx"]), start=int(cohort["start"]), stop=int(cohort["stop"]),
                     p=int(entry["p"]), file=str(entry["file"]), query_ids=query,
                     round_number=self.round_number,
-                    outcome_type=str(entry.get("outcome_type", "binary")),
-                    horizon_days=entry.get("horizon_days"),
+                    outcome_type=entry_otype,
+                    horizon_days=entry_horizon,
                 ))
         ids = [s.cohort_id for s in specs]
         if len(set(ids)) != len(ids):
@@ -473,7 +484,7 @@ class TabularCohortReader:
         if otype == "rmst":
             from causal_programs.rmst import horizon_days
 
-            u = arrays["y_pool"][rows]
+            u = arrays["y_pool"][rows].astype(np.float64)
             if not (np.isin(ev, [0, 1]).all() and np.isin(t, [0, 1]).all()
                     and ((u > 0) & (u <= horizon_days(spec.horizon_days))).all()):
                 raise TabularDataError(f"{spec.cohort_id}: invalid RMST labels")

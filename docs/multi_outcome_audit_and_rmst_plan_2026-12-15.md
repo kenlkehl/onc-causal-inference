@@ -1,6 +1,6 @@
 # Multi-outcome PFN audit and direct RMST training plan
 
-**Decision on December 15, 2026.** Hold the training restart. Build a direct restricted mean survival time (RMST) target for the survival branch. Keep binary risk differences and continuous mean differences. Use the `_binary_continuous_rmst_v1` presets for this mixture. The `_multi_outcome_v1` presets use conditional log hazard ratios for survival.
+**Decision on December 15, 2026.** Hold the training restart. Build a direct restricted mean survival time (RMST) target for the survival branch. Keep binary risk differences and continuous mean differences. Use the flagship `SparseTabularCausalPFN` and `MultimodalTabularPFN` presets for this binary + continuous + RMST mixture.
 
 The review covers `776e223`, `2cb36a0` and `b4e4171`. The [RMST implementation guide](rmst_training_and_validation.md) describes the experimental presets, label generation, validation commands and outstanding checks. The design and release checklist below includes additional research proposals.
 
@@ -91,7 +91,7 @@ If a compatible Stream C cache is unavailable, the existing preparation command 
 ```bash
 python -m oci.longitudinal.rich_cache prepare \
   --corpus artifacts/rich_records/mixed_production \
-  --output-dir artifacts/rich_records_cache_mixed_rmst_v1 \
+  --output-dir artifacts/rich_records_cache_mixed_rmst \
   --backbone-path artifacts/tinyoncbert_6l_384d \
   --device cuda
 ```

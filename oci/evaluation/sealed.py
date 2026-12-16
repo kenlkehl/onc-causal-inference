@@ -117,9 +117,11 @@ EVAL_CODE_FILES = ("cate_metrics.py", "heldout_data.py", "sealed.py", "sealed_re
 #: module the methods and the scoring code import, at module level or inside a
 #: function (``tests/test_sealed_eval.py`` checks both).
 METHOD_CODE_FILES = (
+    "causal_programs/rmst.py",
     "oci/evaluation/cate_baselines.py",
     "oci/evaluation/documentation_shift.py",
     "oci/evaluation/pfn_inference.py",
+    "oci/evaluation/rmst.py",
     "oci/evaluation/sealed_ceiling.py",
     "oci/evaluation/sealed_featurizers.py",
     "oci/evaluation/sealed_fm_methods.py",
@@ -829,7 +831,10 @@ def score_frozen(
             record.update(spec.labels())
             record["estimand"] = estimand
             if estimand in stratum_names:
-                null_draw = float(np.std(bundle.truths[record["cohort_id"]].true_ite)) <= NULL_TOL
+                full_truth = bundle.truths[record["cohort_id"]]
+                scale = float(full_truth.outcome_scale) if full_truth.outcome_scale is not None else 1.0
+                eff_null_tol = NULL_TOL * scale if full_truth.outcome_type in ("continuous", "rmst") else NULL_TOL
+                null_draw = float(np.std(full_truth.true_ite)) <= eff_null_tol
                 record["null_draw"] = bool(null_draw)
                 if not null_draw:
                     record["false_het_sd"] = None

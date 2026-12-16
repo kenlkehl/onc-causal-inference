@@ -847,9 +847,21 @@ class ArmScale:
         arms = torch.arange(2, device=t.device)
         mask = t[:, None] == arms
         counts = mask.sum(0).to(dtype=torch.float32)
-        if otype in ("binary", "rmst"):
+        if otype == "binary":
             rates = ((mask * y[:, None]).sum(0) + 0.5) / (counts + 1.0)
             return cls(rates, (rates * (1.0 - rates)).sqrt(), counts, outcome_type=otype)
+        if otype == "rmst":
+            y_f = y.float()
+            rates = (((mask * y_f[:, None]).sum(0) + 0.5) / (counts + 1.0)).clamp(1e-3, 1.0 - 1e-3)
+            g_sd = y_f.std(unbiased=False).clamp_min(0.05)
+            arm_sds = []
+            for a in range(2):
+                sel = mask[:, a]
+                if int(sel.sum().item()) >= 2:
+                    arm_sds.append(y_f[sel].std(unbiased=False).clamp_min(0.05))
+                else:
+                    arm_sds.append(g_sd)
+            return cls(rates, torch.stack(arm_sds), counts, outcome_type=otype)
         if otype == "continuous":
             y_f = y.float()
             g_mean = y_f.mean()
@@ -935,8 +947,10 @@ class ArmScale:
         * ``survival``: dimensionless log-hazard Jacobian reference ``4.0``, strictly
           time-unit-invariant and gradient-matched to binary and continuous.
         """
-        if self.outcome_type in ("binary", "rmst"):
+        if self.outcome_type == "binary":
             return self.sd.mean().clamp_min(0.15)
+        if self.outcome_type == "rmst":
+            return self.sd.mean().clamp(0.12, 0.45)
         if self.outcome_type == "continuous":
             base = (
                 self.sd.mean().clamp_min(1e-4)

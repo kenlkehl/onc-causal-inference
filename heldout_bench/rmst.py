@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 
-from causal_programs.rmst import CENSORING, PATTERNS, horizon_days
+from causal_programs.rmst import DEFAULT_DESIGN, designs as _rmst_designs
 from . import registry
 from .contexts import CONTEXTS
 from .export import (
@@ -20,28 +20,13 @@ from .export import (
 )
 from .schema import SEALED_MARKER, TABULAR_SIDECAR_FILE
 
-DEFAULT_DESIGN = REPO_ROOT / "benchmarks/rmst_validation_v1.json"
 
-
-def designs(config, index=0):
-    """Permute a full factorial block. Rotate draws across independent worlds."""
-    if (config["schema"] != "rmst_validation_v1" or config["estimand"] != "rmst_treated_minus_control_days"
-            or config["time_origin"] != "treatment_index" or config["endpoint"] != "single_absorbing_event"):
-        raise ExportError("Incompatible RMST design")
-    if not set(config["patterns"]) <= set(PATTERNS) or not set(config["censoring"]) <= set(CENSORING):
-        raise ExportError("Unknown event or observation process")
-    for key in ("horizons_days", "patterns", "censoring"):
-        if not config[key] or len(set(config[key])) != len(config[key]):
-            raise ExportError(f"Empty or duplicate RMST design values in {key}")
-    # Even small corpora see each horizon once per block of three draws.
-    rng = np.random.default_rng([config["seed"], index])
-    blocks = []
-    for h in config["horizons_days"]:
-        block = [dict(horizon=horizon_days(h), pattern=p, censoring=c)
-                 for p in config["patterns"] for c in config["censoring"]]
-        rng.shuffle(block)
-        blocks.append(block)
-    return [group[i] for group in zip(*blocks, strict=True) for i in rng.permutation(len(blocks))]
+def designs(config, index=0, *, generator_code=0):
+    """Permute a full factorial block. Rotate draws across independent worlds and generators."""
+    try:
+        return _rmst_designs(config, index=index, generator_code=generator_code)
+    except ValueError as exc:
+        raise ExportError(str(exc)) from exc
 
 
 def relabel(source_root, output_root, *, arm="validation", config_path=DEFAULT_DESIGN, n_simulated=200_000):
@@ -99,7 +84,7 @@ def relabel(source_root, output_root, *, arm="validation", config_path=DEFAULT_D
             df = build_prestructured_tabular(table, gen, context, tab_rng)
             df.to_parquet(out / TABULAR_SIDECAR_FILE, index=False)
             tab_cols = list(df.columns)
-        grid = designs(config, idx)
+        grid = designs(config, idx, generator_code=registry.GENERATOR_CODES[gen])
         schedule = registry.draw_schedule(arm, gen)
         rng = registry.rng(entropy, arm, gen, idx, "mechanism", 10_000)
         schedule = [schedule[i] for i in rng.permutation(len(schedule))]

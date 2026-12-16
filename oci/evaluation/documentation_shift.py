@@ -123,3 +123,6 @@ class DocumentationShiftMethod(MultimodalTabularPFNMethod):
 
     def features(self, inputs: CohortInputs):
         return super().features(documentation_view(inputs, self.view))
+
+    def features_with_metadata(self, inputs: CohortInputs):
+        return super().features_with_metadata(documentation_view(inputs, self.view))

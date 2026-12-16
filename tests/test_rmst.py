@@ -69,22 +69,24 @@ def test_followup_ties_and_units():
 def test_multi_outcome_presets_match_initialization_and_benchmark_paths():
     from oci.longitudinal.multimodal_pfn_presets import get_preset as get_mm_preset
 
-    tabular = get_preset("SparseTabularCausalPFN_binary_continuous_rmst_v1")
-    multimodal = get_mm_preset("MultimodalTabularPFN_binary_continuous_rmst_v1")
+    tabular = get_preset("SparseTabularCausalPFN")
+    multimodal = get_mm_preset("MultimodalTabularPFN")
     prior = tabular["prior"]
     assert prior["continuous_outcome_prob"] == prior["survival_outcome_prob"] == 0.25
     assert prior["survival_estimand"] == "rmst"
     assert tabular["model"]["enable_multi_outcome"] and tabular["model"]["enable_rmst"]
     assert multimodal["train"]["tabular_init_dir"] == f"artifacts/{tabular['name']}"
     for source, presets in (("tabular", [tabular]), ("multimodal", [tabular, multimodal])):
-        path = Path(__file__).resolve().parents[1] / "benchmarks" / f"rmst_{source}_methods_v1.json"
-        methods = json.loads(path.read_text())["methods"]
+        path = Path(__file__).resolve().parents[1] / "benchmarks" / f"rmst_{source}_methods.json"
+        cfg = json.loads(path.read_text())
+        assert cfg["primary_comparator"] == "cox_rmst_t"
+        methods = cfg["methods"]
         actual = {m["name"]: m["kwargs"]["run_dir"] for m in methods if m.get("role") != "baseline"}
         assert actual == {preset["name"]: f"artifacts/{preset['name']}" for preset in presets}
 
 
 def test_rmst_preset_forward_backward_and_checkpoint_guard():
-    preset = get_preset("SparseTabularCausalPFN_binary_continuous_rmst_v1")
+    preset = get_preset("SparseTabularCausalPFN")
     assert cli_defaults(preset, command="train")["survival_estimand"] == "rmst"
     prior = PriorConfig(survival_outcome_prob=1., survival_estimand="rmst")
     st = sample_tabular_study(12, 122, num_features=24, prior=prior)
@@ -98,23 +100,31 @@ def test_rmst_preset_forward_backward_and_checkpoint_guard():
     model = SparseTabularCausalPFN(_small_multi_cfg(enable_rmst=True))
     logits, prop, scale, mem = model(*args, **kw)
     means = model.risks(logits, scale)
-    assert (means >= 0).all() and (means <= 1).all() and mem.last_ard_tau is None
+    assert (means >= 0).all() and (means <= 1).all()
+    assert mem.last_ard_tau is not None and torch.isfinite(mem.last_ard_tau).all()
+    assert mem.rmst_support is not None and mem.rmst_support.shape == (4,)
     target = torch.stack((tq("true_y0"), tq("true_y1")), dim=1)
-    loss, _ = model.loss_components(logits, prop, scale, target, tq("true_propensity"))
+    loss, _ = model.loss_components(
+        logits, prop, scale, target, tq("true_propensity"), ard_tau=mem.last_ard_tau
+    )
     loss.backward()
-    assert torch.isfinite(loss) and model.survival_token_proj.weight.grad.abs().sum() > 0
+    assert torch.isfinite(loss)
+    assert model.survival_token_proj.weight.grad.abs().sum() > 0
+    assert model.rmst_token_proj.weight.grad.abs().sum() > 0
+    assert model.rmst_cal_proj.weight.grad.abs().sum() > 0
 
 
 def test_tabular_export_and_prediction_in_days(tmp_path, monkeypatch):
     import causal_programs as cp
-    from heldout_bench.rmst import DEFAULT_DESIGN, designs
+    from causal_programs.rmst import DEFAULT_DESIGN, designs
     from oci.evaluation.rmst import RMSTReference
     from oci.rounds.tabular import load_tabular_truths, TabularCohortReader, TabularPFNRawMethod
     from oci.evaluation.rmst_validation import generate_validation
     from oci.rounds import config, heldout, state
     from oci.tabular_pfn.training import save_tabular_checkpoint
 
-    grammar = cp.Grammar.from_json(Path("causal_programs/examples/multi_outcome_grammar.json"))
+    repo = Path(__file__).resolve().parents[1]
+    grammar = cp.Grammar.from_json(repo / "causal_programs/examples/multi_outcome_grammar.json")
     rng = np.random.default_rng(154)
     for _ in range(100):
         prog = cp.sample_program(grammar, rng)
@@ -144,14 +154,16 @@ def test_tabular_export_and_prediction_in_days(tmp_path, monkeypatch):
         inputs = reader.inputs(spec)
         assert spec.horizon_days in rmst.HORIZONS
         assert inputs.event_ctx is not None and inputs.y_ctx.max() <= spec.horizon_days
-        for model in (method, RMSTReference("km"), RMSTReference("exp", adjusted=True)):
-            pred, = model.predict(inputs)
+        for comp in (method, RMSTReference("km"), RMSTReference("exp", adjusted=True), RMSTReference("cox", model="cox")):
+            pred, = comp.predict(inputs)
             assert np.isfinite(pred.cate).all() and pred.ate is None
             assert 1 < pred.mu0.mean() <= spec.horizon_days
     from oci.evaluation.rmst_validation import score_validation
 
     report = score_validation("tabular", tmp_path, tmp_path / "scores", references_only=True, n_boot=20)
-    assert report and all(set(r) == {"exponential_t", "unadjusted_km"} for r in report.values())
+    assert report and all(set(r) == {"cox_rmst_t", "exponential_t", "unadjusted_km"} for r in report.values())
+    frozen_meta = json.loads((tmp_path / "scores/frozen.json").read_text())
+    assert frozen_meta["eval_code_sha256"] and frozen_meta["method_code_sha256"] and frozen_meta["design_sha256"]
     row = json.loads((tmp_path / "scores/cohorts.jsonl").read_text().splitlines()[0])
     assert row["censoring"] in rmst.CENSORING and row["event_pattern"] in rmst.PATTERNS
     assert row["at_risk_0"] >= 0 and row["at_risk_1"] >= 0
@@ -198,7 +210,7 @@ def test_writer_free_relabel(tmp_path, monkeypatch):
     from oci.evaluation.rmst_validation import score_validation
 
     report = score_validation("multimodal", dst, tmp_path / "scores", references_only=True, n_boot=20, arm="pilot")
-    assert report and all(set(r) == {"exponential_t", "unadjusted_km"} for r in report.values())
+    assert report and all(set(r) == {"cox_rmst_t", "exponential_t", "unadjusted_km"} for r in report.values())
     row = json.loads((tmp_path / "scores/cohorts.jsonl").read_text().splitlines()[0])
     assert row["censoring"] in rmst.CENSORING and row["event_pattern"] in rmst.PATTERNS
     assert row["at_risk_0"] >= 0 and row["at_risk_1"] >= 0
@@ -232,3 +244,230 @@ def test_tabular_cli_horizon_and_model_guard(tmp_path):
     assert (frame.horizon_days == 365).all()
     assert frame.rmst_control_days.between(1., 365).all()
     np.testing.assert_allclose(frame.rmst_difference_days, frame.rmst_treated_days - frame.rmst_control_days)
+
+
+def test_rmst_conditional_working_time_unbiased_and_safe():
+    from oci.tabular_pfn.outcomes import rmst_conditional_working_time, rmst_support_summary
+
+    rng = np.random.default_rng(2026)
+    n = 4000
+    x = rng.normal(size=n)
+    # Strong confounding + covariate-dependent censoring on a null-HTE RMST study
+    e = 1.0 / (1.0 + np.exp(-1.1 * x))
+    t = (rng.random(n) < e).astype(np.float64)
+    params = rmst.draw_parameters(rng, horizon=365.0, pattern="weibull", censoring="covariate", held_out=True)
+    eta = 1.1 * x
+    true_m0 = rmst.arm_mean(eta, 0.0, params) / 365.0
+    u_days, d = rmst.sample_followup(eta, np.zeros(n), t, params, rng, censor_score=eta)
+    u = u_days / 365.0
+
+    y_km = rmst_working_time(torch.from_numpy(t), torch.from_numpy(u), torch.from_numpy(d)).numpy()
+    y_cond = rmst_conditional_working_time(
+        torch.from_numpy(t), torch.from_numpy(u), torch.from_numpy(d), torch.from_numpy(eta)
+    ).numpy()
+    # Conditional working time must lie in [u, 1] and satisfy E[Y_cond - m_A(X) | A] ~= 0
+    # under strong confounding + covariate-dependent censoring, where arm-marginal KM is biased.
+    assert np.all(y_cond >= u - 1e-5) and np.all(y_cond <= 1.0 + 1e-5)
+    bias_cond = max(abs(float(np.mean(y_cond[t == a] - true_m0[t == a]))) for a in (0, 1))
+    bias_km = max(abs(float(np.mean(y_km[t == a] - true_m0[t == a]))) for a in (0, 1))
+    assert bias_cond < 0.015 and bias_cond < 0.5 * bias_km
+    # Even within early-censored rows, conditional imputation tracks risk far better than KM.
+    cens = (d == 0) & (u < 1.0 - 1e-6)
+    assert np.mean((y_cond[cens] - true_m0[cens]) ** 2) < 0.7 * np.mean((y_km[cens] - true_m0[cens]) ** 2)
+    # Pooled KM option is treatment-agnostic
+    y_pool = rmst_working_time(
+        torch.from_numpy(t), torch.from_numpy(u), torch.from_numpy(d), pooled=True
+    ).numpy()
+    y_pool_swapped = rmst_working_time(
+        torch.from_numpy(1.0 - t), torch.from_numpy(u), torch.from_numpy(d), pooled=True
+    ).numpy()
+    np.testing.assert_allclose(y_pool, y_pool_swapped)
+    # Zero-event safety & support summary
+    y_zero = rmst_conditional_working_time(
+        torch.tensor([0.0, 0.0, 1.0, 1.0]),
+        torch.tensor([0.2, 0.8, 0.3, 1.0]),
+        torch.zeros(4),
+        torch.tensor([-0.5, 0.5, -0.5, 0.5]),
+    )
+    assert torch.isfinite(y_zero).all() and (y_zero <= 1.0 + 1e-6).all()
+    supp = rmst_support_summary(torch.from_numpy(t), torch.from_numpy(u), torch.from_numpy(d))
+    assert supp.shape == (4,) and torch.isfinite(supp).all() and (supp >= 0).all() and (supp <= 1).all()
+
+
+def test_rmst_roles_recomputation_null_preservation_and_survival_conversion():
+    rng = np.random.default_rng(101)
+    # Null-HTE source must remain null on RMST and demote any modifier roles
+    base_null = sample_tabular_study(5, 200, num_features=20, prior=PriorConfig(null_hte_prob=1.0))
+    assert base_null["meta"]["is_null_hte"] is True
+    out_null = rmst.simulate_study(base_null, rng, normalized=True)
+    assert out_null["meta"]["is_null_hte"] is True
+    np.testing.assert_array_equal(out_null["true_ite"], 0.0)
+    assert not np.isin(out_null["roles"], [4, 5]).any()
+
+    # Non-null source upgrades prognostic (2->4) and confounder (3->5) roles because RMST is nonlinear in eta
+    base_nonnull = sample_tabular_study(6, 200, num_features=20, prior=PriorConfig(null_hte_prob=0.0))
+    assert base_nonnull["meta"]["is_null_hte"] is False
+    out_nn = rmst.simulate_study(base_nonnull, rng, normalized=True)
+    assert out_nn["meta"]["is_null_hte"] is False
+    had_prog = base_nonnull["roles"] == 2
+    had_conf = base_nonnull["roles"] == 3
+    if had_prog.any():
+        assert np.all(out_nn["roles"][had_prog] == 4)
+    if had_conf.any():
+        assert np.all(out_nn["roles"][had_conf] == 5)
+
+    # Native survival (Cox) study converts cleanly to RMST
+    base_surv = sample_tabular_study(
+        7, 200, num_features=20, prior=PriorConfig(survival_outcome_prob=1.0, survival_estimand="log_hr")
+    )
+    assert base_surv["meta"]["outcome_type"] == "survival"
+    out_from_surv = rmst.simulate_study(base_surv, rng, normalized=True)
+    assert out_from_surv["meta"]["outcome_type"] == "rmst"
+    assert np.isfinite(out_from_surv["true_ite"]).all() and (out_from_surv["y"] <= 1.0).all()
+
+
+def test_rmst_comparators_consistent_on_exponential_and_non_ph():
+    from oci.evaluation.rmst import RMSTReference
+    from oci.rounds.tabular import TabularCohortSpec, TabularInputs
+
+    rng = np.random.default_rng(77)
+    n_ctx, n_q, p = 3000, 300, 6
+    h = 365.0
+    X = rng.normal(size=(n_ctx + n_q, p))
+    e = 1.0 / (1.0 + np.exp(-0.7 * X[:, 0] + 0.5 * X[:, 1]))
+    t = (rng.random(n_ctx + n_q) < e).astype(np.float64)
+    eta = 0.8 * X[:, 0] - 0.6 * X[:, 1] + 0.4 * X[:, 2]
+    tau = -0.35 - 0.55 * X[:, 3]
+
+    spec = TabularCohortSpec(
+        split="val", spec_sha256="a" * 64, draw="d00", n_ctx=n_ctx, start=0, stop=n_ctx,
+        p=p, file="f.npz", query_ids=tuple(f"q{i}" for i in range(n_q)),
+        outcome_type="rmst", horizon_days=h,
+    )
+    # 1. Exponential + covariate-dependent censoring: both exponential_t and cox_rmst_t are accurate
+    p_exp = rmst.draw_parameters(rng, horizon=h, pattern="exponential", censoring="covariate", held_out=True)
+    m0 = rmst.arm_mean(eta, 0.0, p_exp)
+    m1 = rmst.arm_mean(eta, tau, p_exp)
+    u, d = rmst.sample_followup(eta, tau, t, p_exp, rng, censor_score=eta)
+    inputs_exp = TabularInputs(spec, X[:n_ctx], t[:n_ctx], u[:n_ctx], X[n_ctx:], "rmst", d[:n_ctx])
+    true_ite_q = (m1 - m0)[n_ctx:]
+    pred_km, = RMSTReference("km", model="km").predict(inputs_exp)
+    pred_exp, = RMSTReference("exp", model="exponential").predict(inputs_exp)
+    pred_cox, = RMSTReference("cox", model="cox").predict(inputs_exp)
+    rmse_km = float(np.sqrt(np.mean((pred_km.cate - true_ite_q) ** 2)))
+    rmse_exp = float(np.sqrt(np.mean((pred_exp.cate - true_ite_q) ** 2)))
+    rmse_cox = float(np.sqrt(np.mean((pred_cox.cate - true_ite_q) ** 2)))
+    assert rmse_exp < 0.45 * rmse_km
+    assert rmse_cox < 0.45 * rmse_km
+
+    # 2. Non-PH crossing/delayed pattern + covariate censoring: cox_rmst_t beats unadjusted_km cleanly
+    p_cross = rmst.draw_parameters(rng, horizon=h, pattern="crossing", censoring="covariate", held_out=True)
+    m0_c = rmst.arm_mean(eta, 0.0, p_cross)
+    m1_c = rmst.arm_mean(eta, tau, p_cross)
+    u_c, d_c = rmst.sample_followup(eta, tau, t, p_cross, rng, censor_score=eta)
+    inputs_c = TabularInputs(spec, X[:n_ctx], t[:n_ctx], u_c[:n_ctx], X[n_ctx:], "rmst", d_c[:n_ctx])
+    true_ite_c = (m1_c - m0_c)[n_ctx:]
+    pred_km_c, = RMSTReference("km", model="km").predict(inputs_c)
+    pred_cox_c, = RMSTReference("cox", model="cox").predict(inputs_c)
+    assert float(np.sqrt(np.mean((pred_cox_c.cate - true_ite_c) ** 2))) < 0.65 * float(
+        np.sqrt(np.mean((pred_km_c.cate - true_ite_c) ** 2))
+    )
+
+
+def test_non_dyadic_horizon_float64_and_generator_rotation(tmp_path):
+    from causal_programs.rmst import DEFAULT_DESIGN, designs
+    from oci.evaluation.rmst import RMSTReference
+    from oci.rounds.tabular import TabularCohortReader, generate_tabular
+
+    # Non-dyadic horizon 180.1 must survive float64 export, reader, and normalize_rmst_followup
+    u_norm, d_norm = normalize_rmst_followup([1e-12, 180.1], [1, 0], 180.1)
+    assert u_norm[0] > 0.0 and u_norm[1] == pytest.approx(1.0)
+    # Factorial rotation across derived multimodal generators
+    cfg = json.loads(DEFAULT_DESIGN.read_text())
+    g0 = designs(cfg, index=0, generator_code=0)
+    g1 = designs(cfg, index=0, generator_code=1)
+    assert len(g0) == len(g1) == 75
+    assert g0 != g1
+
+    # Non-dyadic horizon through generate_tabular + TabularCohortReader + RMSTReference
+    import causal_programs as cp
+    repo = Path(__file__).resolve().parents[1]
+    grammar = cp.Grammar.from_json(repo / "causal_programs/examples/multi_outcome_grammar.json")
+    rng = np.random.default_rng(154)
+    for _ in range(100):
+        prog = cp.sample_program(grammar, rng)
+        if prog["cell"] == "primary" and cp.schema.link_outcome_type(prog["link"]) == "binary":
+            break
+    rec = [dict(spec=prog, spec_sha256=cp.program_sha256(prog), p=len(prog["columns"]),
+                tag="bin", dl_bucket="simple", p_bucket="small", plugins=[])]
+    generate_tabular(
+        rec,
+        input_dir=tmp_path / "tab",
+        oracle_dir=tmp_path / "oracle",
+        entropy="non-dyadic-test",
+        round_number=1,
+        split="val",
+        draws=1,
+        settings=dict(context_pool=120, query_rows=16, min_arm_rows=4, n_ctx_grid=[100]),
+        sealed=False,
+        rmst_designs=[dict(horizon=180.1, pattern="weibull", censoring="complete")],
+    )
+    reader = TabularCohortReader(tmp_path / "tab")
+    spec, = reader.cohorts()
+    assert spec.horizon_days == pytest.approx(180.1)
+    inputs = reader.inputs(spec)
+    assert inputs.y_ctx.max() <= 180.1
+    pred, = RMSTReference("cox", model="cox").predict(inputs)
+    assert np.isfinite(pred.cate).all()
+
+
+def test_warm_start_upgrades_3row_outcome_embed_to_4row():
+    from oci.longitudinal.multimodal_pfn import _load_init_state
+    from oci.tabular_pfn.model import ZERO_INIT_TABULAR_PREFIXES
+    from oci.tabular_pfn.training import load_warm_start_weights
+
+    src = SparseTabularCausalPFN(_small_multi_cfg(enable_rmst=False))
+    with torch.no_grad():
+        src.outcome_type_embed.weight.copy_(torch.arange(src.outcome_type_embed.weight.numel()).reshape_as(
+            src.outcome_type_embed.weight).float() * 0.01)
+        src.col_outcome_type_embed.weight.copy_(torch.arange(src.col_outcome_type_embed.weight.numel()).reshape_as(
+            src.col_outcome_type_embed.weight).float() * 0.02)
+    dst1 = SparseTabularCausalPFN(_small_multi_cfg(enable_rmst=True))
+    load_warm_start_weights(dst1, src.state_dict())
+    torch.testing.assert_close(dst1.outcome_type_embed.weight[:3], src.outcome_type_embed.weight)
+    assert float(dst1.outcome_type_embed.weight[3].detach().abs().max()) == 0.0
+    torch.testing.assert_close(dst1.col_outcome_type_embed.weight[:3], src.col_outcome_type_embed.weight)
+    assert float(dst1.col_outcome_type_embed.weight[3].detach().abs().max()) == 0.0
+
+    dst2 = SparseTabularCausalPFN(_small_multi_cfg(enable_rmst=True))
+    _load_init_state(dst2, src.state_dict(), "tabular head", "test", allow_missing_prefixes=ZERO_INIT_TABULAR_PREFIXES)
+    torch.testing.assert_close(dst2.outcome_type_embed.weight[:3], src.outcome_type_embed.weight)
+    assert float(dst2.outcome_type_embed.weight[3].detach().abs().max()) == 0.0
+
+
+def test_equity_stratum_null_draw_scales_with_rmst_horizon():
+    from oci.evaluation.cate_metrics import CohortPrediction, CohortTruth
+    from oci.evaluation.heldout_data import CohortSpec, OracleBundle
+    from oci.evaluation.sealed import score_frozen
+
+    spec = CohortSpec("validation", "longitudinal", "c0", "d0", 20, tuple(f"c{i}" for i in range(20)),
+                      tuple(f"q{i}" for i in range(10)), outcome_type="rmst", horizon_days=365.0)
+    # Noise-level floating point jitter (~1e-4 days) on a 365-day horizon is <= NULL_TOL * 365
+    true_ite = np.array([0.0, 1e-4, 0.0, 1e-4, 0.0, 1e-4, 0.0, 1e-4, 0.0, 1e-4])
+    truth = CohortTruth(cohort_id=spec.cohort_id, true_ite=true_ite, outcome_type="rmst", outcome_scale=365.0)
+    pred = CohortPrediction(cohort_id=spec.cohort_id, method="m", cate=np.linspace(0.0, 2.0, 10))
+    bundle = OracleBundle(
+        truths={spec.cohort_id: truth},
+        identified={},
+        overlap={},
+        metadata={spec.dgp_key: {"cell": "primary"}},
+        hashes={},
+        equity_strata={"equity_ses_low": {spec.cohort_id: np.array([True] * 5 + [False] * 5)}},
+    )
+
+    class _FrozenStub:
+        predictions = [pred]
+
+    rows = score_frozen(_FrozenStub(), [spec], bundle)
+    eq_rows = [r for r in rows if r["estimand"] == "equity_ses_low" and r["method"] == "m"]
+    assert len(eq_rows) == 1 and eq_rows[0]["null_draw"] is True and eq_rows[0]["false_het_sd"] is not None

@@ -208,16 +208,32 @@ def load_warm_start_weights(model: SparseTabularCausalPFN, state_dict: dict) -> 
     :data:`ZERO_INIT_TABULAR_PREFIXES` may be absent in older binary checkpoints and stay at
     their zero initialization."""
     target = model.state_dict()
-    raw_missing = sorted(set(target) - set(state_dict))
+    merged = dict(state_dict)
+    # Allow upgrading 3-row outcome-type embeddings (binary/continuous/survival) to
+    # 4-row embeddings (+rmst), keeping the new row at its zero initialization.
+    for k in ("outcome_type_embed.weight", "col_outcome_type_embed.weight"):
+        if k in target and k in merged:
+            src_t = merged[k]
+            dst_t = target[k]
+            if (
+                src_t.ndim == 2
+                and dst_t.ndim == 2
+                and src_t.shape[1] == dst_t.shape[1]
+                and src_t.shape[0] < dst_t.shape[0]
+            ):
+                up = dst_t.clone()
+                up[: src_t.shape[0]] = src_t.to(device=dst_t.device, dtype=dst_t.dtype)
+                merged[k] = up
+    raw_missing = sorted(set(target) - set(merged))
     allowed_missing = [
         k for k in raw_missing if k.startswith(ZERO_INIT_TABULAR_PREFIXES)
     ]
     missing = [k for k in raw_missing if k not in allowed_missing]
-    unexpected = sorted(set(state_dict) - set(target))
+    unexpected = sorted(set(merged) - set(target))
     shapes = sorted(
-        f"{k}: source {tuple(state_dict[k].shape)} vs run {tuple(v.shape)}"
+        f"{k}: source {tuple(merged[k].shape)} vs run {tuple(v.shape)}"
         for k, v in target.items()
-        if k in state_dict and tuple(state_dict[k].shape) != tuple(v.shape)
+        if k in merged and tuple(merged[k].shape) != tuple(v.shape)
     )
     if missing or unexpected or shapes:
         parts = []
@@ -231,13 +247,9 @@ def load_warm_start_weights(model: SparseTabularCausalPFN, state_dict: dict) -> 
             "init_from checkpoint is not shape-compatible with this run's model config ("
             + "; ".join(parts) + "); warm starts need the same architecture fields"
         )
-    if allowed_missing:
-        merged = dict(state_dict)
-        for k in allowed_missing:
-            merged[k] = target[k].clone()
-        model.load_state_dict(merged, strict=True)
-    else:
-        model.load_state_dict(state_dict, strict=True)
+    for k in allowed_missing:
+        merged[k] = target[k].clone()
+    model.load_state_dict(merged, strict=True)
 
 
 def _prior_library_sha256(prior: PriorConfig) -> str | None:
@@ -584,8 +596,11 @@ def evaluate_tabular(
         norm_sq_i = ((cate_np - tcate_q) / max(norm_s, 1e-4)) ** 2
         otype_norm_sq.setdefault(otype, []).append(norm_sq_i)
         otype_raw_sq.setdefault(otype, []).append((cate_np - tcate_q) ** 2)
-        if not ep["meta"]["is_null_hte"] and cate_np.std() > 1e-8 and tcate_q.std() > 1e-8:
-            otype_wr.setdefault(otype, []).append(float(np.corrcoef(cate_np, tcate_q)[0, 1]))
+        if not ep["meta"]["is_null_hte"] and tcate_q.std() > 1e-8:
+            r_ep_o = float(np.corrcoef(cate_np, tcate_q)[0, 1]) if cate_np.std() > 1e-8 else 0.0
+            if not math.isfinite(r_ep_o):
+                r_ep_o = 0.0
+            otype_wr.setdefault(otype, []).append(r_ep_o)
         if want_hint_diag and idx_ep <= 8:
             rh_eval = sample_training_role_hints(
                 roles,
@@ -632,8 +647,10 @@ def evaluate_tabular(
         pb = p_bucket(int(X.shape[1]))
         study_groups[cohort] = (fam, pb)
         structural_null[cohort] = bool(ep["meta"]["is_null_hte"])
-        if not ep["meta"]["is_null_hte"] and cate_np.std() > 1e-8 and tcate_q.std() > 1e-8:
-            r_ep = float(np.corrcoef(cate_np, tcate_q)[0, 1])
+        if not ep["meta"]["is_null_hte"] and tcate_q.std() > 1e-8:
+            r_ep = float(np.corrcoef(cate_np, tcate_q)[0, 1]) if cate_np.std() > 1e-8 else 0.0
+            if not math.isfinite(r_ep):
+                r_ep = 0.0
             within_rs.append(r_ep)
             fam_wr.setdefault(fam, []).append(r_ep)
             pb_wr.setdefault(pb, []).append(r_ep)

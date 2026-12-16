@@ -1,8 +1,11 @@
-"""Multi-outcome utilities (binary, continuous, Cox survival) and role-hint specs for PFNs.
+"""Multi-outcome utilities (binary, continuous, RMST, Cox survival) and role-hint specs for PFNs.
 
-Supports three outcome regimes with a unified API:
+Supports four outcome regimes with a unified API:
 - ``"binary"``: binary outcome ``y in {0, 1}`` -> counterfactual risks ``(mu0, mu1)`` and RD.
 - ``"continuous"``: real-valued outcome ``y in R`` -> counterfactual means ``(mu0, mu1)`` and CATE.
+- ``"rmst"``: single absorbing right-censored time-to-event ``(time > 0, event in {0, 1})``
+  truncated at a prespecified horizon ``h`` -> counterfactual restricted mean survival times
+  ``(m0, m1)`` and expected time gained ``m1 - m0``.
 - ``"survival"``: single absorbing right-censored time-to-event ``(time > 0, event in {0, 1})``
   under a Cox proportional-hazards model ``h(t | x, a) = h0(t) * exp(eta(x, a))`` -> context-centered
   counterfactual log-hazards ``(eta0, eta1)`` and conditional log-hazard ratio ``log_hr = eta1 - eta0``.
@@ -47,7 +50,7 @@ def reserved_feature_columns(
 
 
 def normalize_outcome_type(outcome_type: str | None) -> str:
-    """Canonicalize outcome type strings into ``'binary'``, ``'continuous'``, or ``'survival'``."""
+    """Canonicalize outcome type strings into ``'binary'``, ``'continuous'``, ``'survival'``, or ``'rmst'``."""
     raw = "binary" if outcome_type is None else str(outcome_type).strip().lower()
     if raw not in _OUTCOME_ALIASES:
         raise ValueError(
@@ -594,18 +597,19 @@ def format_prediction_columns(
     }
 
 
-def rmst_working_time(treatment, time, event):
-    """Context feature on [0,1] for screening and ridge initialization.
+def rmst_working_time(treatment, time, event, *, pooled: bool = False):
+    """Context feature on [0,1] for initial screening and arm baseline centering.
 
-    Use the arm Kaplan–Meier conditional remaining area for an early censor.
-    This is a working feature only. Direct targets come from the simulator.
+    Uses Kaplan–Meier conditional remaining area for early censors. With ``pooled=True``,
+    imputes using the treatment-agnostic pooled KM curve so Round-1 univariate screening
+    cannot leak treatment-arm confounding into early-censored observations.
     Tied failures precede censoring. Carry the last survival step through 1.
     """
     if event is None:
         raise ValueError("RMST requires event indicators")
     work = time.clone()
-    for arm in (0, 1):
-        mask = treatment == arm
+    masks = [torch.ones_like(treatment, dtype=torch.bool)] if pooled else [treatment == 0, treatment == 1]
+    for mask in masks:
         u = time[mask].double()
         if not len(u):
             continue
@@ -621,6 +625,114 @@ def rmst_working_time(treatment, time, event):
     return work
 
 
+def rmst_conditional_working_time(
+    treatment: torch.Tensor,
+    time: torch.Tensor,
+    event: torch.Tensor,
+    eta: torch.Tensor,
+    *,
+    n_grid: int = 64,
+) -> torch.Tensor:
+    """Covariate-adjusted, arm-stratified Cox/Breslow conditional remaining RMST on ``[0, 1]``.
+
+    For uncensored or horizon-reaching patients (``event == 1`` or ``time >= 1``), the restricted
+    survival time ``min(T, 1)`` is observed exactly as ``time``. For early-censored patients
+    (``event == 0`` and ``time < 1``) in arm ``a``, computes the conditional remaining RMST
+
+        U_i + int_{U_i}^1 exp(-H_{0,a}(s) * exp(eta_i)) ds / exp(-H_{0,a}(U_i) * exp(eta_i))
+
+    via an exact arm-stratified Breslow baseline hazard ``H_{0,a}`` given out-of-fold prognostic
+    log-hazards ``eta``. Under conditionally independent censoring ``C _|_ T | (A, X)``
+    (confounding, differential arm dropout, and observed-covariate censoring) and arm-specific
+    non-PH hazard curves (delayed, waning, crossing), this target preserves
+    ``E[Y_bj | X, A] = m_A(X)`` while remaining bounded in ``[U_i, 1]`` with zero weight blow-up.
+    """
+    if event is None:
+        raise ValueError("RMST requires event indicators")
+    dev = time.device
+    t64 = time.to(dtype=torch.float64).clamp(min=1e-12, max=1.0)
+    ev64 = event.to(device=dev, dtype=torch.float64)
+    eta64 = eta.to(device=dev, dtype=torch.float64).clamp(-6.0, 6.0)
+    work = t64.clone()
+
+    g = torch.linspace(0.0, 1.0, int(n_grid) + 1, device=dev, dtype=torch.float64)
+    dt = 1.0 / float(n_grid)
+
+    for arm in (0, 1):
+        mask = treatment == arm
+        if not bool(mask.any().item()):
+            continue
+        u_a = t64[mask]
+        d_a = ev64[mask]
+        eta_a = eta64[mask]
+        early_cens = (d_a < 0.5) & (u_a < 1.0 - 1e-7)
+        if not bool(early_cens.any().item()):
+            continue
+        if float(d_a.sum().item()) <= 0.0:
+            work[mask] = torch.where(early_cens, torch.ones_like(u_a), u_a)
+            continue
+
+        order = torch.argsort(u_a, stable=True)
+        u_s = u_a[order]
+        d_s = d_a[order]
+        eta_s = eta_a[order]
+        shift = eta_s.max()
+        exp_s = torch.exp((eta_s - shift).clamp(-50.0, 50.0))
+
+        uniq_t, inv = torch.unique_consecutive(u_s, return_inverse=True)
+        n_uniq = int(uniq_t.shape[0])
+        d_g = torch.zeros(n_uniq, dtype=torch.float64, device=dev).scatter_add_(0, inv, d_s)
+        w_g = torch.zeros(n_uniq, dtype=torch.float64, device=dev).scatter_add_(0, inv, exp_s)
+        risk_g = torch.flip(torch.cumsum(torch.flip(w_g, [0]), dim=0), [0])
+        H_g = torch.cumsum((d_g / risk_g) * torch.exp(-shift), dim=0)
+
+        idx_grid = torch.searchsorted(uniq_t, g, right=True) - 1
+        H_grid = torch.where(idx_grid >= 0, H_g[idx_grid.clamp_min(0)], torch.zeros_like(g))
+        idx_u = torch.searchsorted(uniq_t, u_a, right=True) - 1
+        H_u = torch.where(idx_u >= 0, H_g[idx_u.clamp_min(0)], torch.zeros_like(u_a))
+
+        exp_eta_a = torch.exp(eta_a)
+        S_grid = torch.exp(-(exp_eta_a[:, None] * H_grid[None, :]).clamp_max(80.0))
+        S_u = torch.exp(-(exp_eta_a * H_u).clamp_max(80.0))
+
+        seg = 0.5 * (S_grid[:, :-1] + S_grid[:, 1:]) * dt
+        suffix = torch.zeros_like(S_grid)
+        suffix[:, :-1] = seg.flip(1).cumsum(1).flip(1)
+
+        k_next = torch.searchsorted(g, u_a, right=True).clamp(max=int(n_grid))
+        rem_w = (g[k_next] - u_a).clamp_min(0.0)
+        S_next = S_grid.gather(1, k_next[:, None]).squeeze(1)
+        tail = 0.5 * (S_u + S_next) * rem_w + suffix.gather(1, k_next[:, None]).squeeze(1)
+        cond_rem = torch.where(S_u > 1e-12, tail / S_u.clamp_min(1e-12), torch.zeros_like(tail))
+        imputed = torch.clamp(u_a + cond_rem, min=u_a, max=torch.ones_like(u_a))
+        work[mask] = torch.where(early_cens, imputed, u_a)
+
+    return work.to(dtype=time.dtype)
+
+
+def rmst_support_summary(
+    treatment: torch.Tensor,
+    time: torch.Tensor,
+    event: torch.Tensor,
+) -> torch.Tensor:
+    """Return 4-d study-level censoring/support summary ``[cens0, cens1, at_risk0, at_risk1]``."""
+    t_f = time.float()
+    ev_f = event.float()
+    vals = []
+    for arm in (0, 1):
+        mask = treatment == arm
+        if bool(mask.any().item()):
+            u_a = t_f[mask]
+            d_a = ev_f[mask]
+            cens_a = ((d_a < 0.5) & (u_a < 1.0 - 1e-6)).float().mean()
+            risk_a = (u_a >= 1.0 - 1e-6).float().mean()
+        else:
+            cens_a = t_f.new_zeros(())
+            risk_a = t_f.new_zeros(())
+        vals.append((cens_a, risk_a))
+    return torch.stack([vals[0][0], vals[1][0], vals[0][1], vals[1][1]])
+
+
 def normalize_rmst_followup(time, event, horizon):
     """Convert days to model fractions, administratively censoring at the specified horizon."""
     from causal_programs.rmst import horizon_days
@@ -630,4 +742,5 @@ def normalize_rmst_followup(time, event, horizon):
     d = np.asarray(event, dtype=np.float64)
     if u.shape != d.shape or not np.isfinite(u).all() or not (u > 0).all() or not np.isin(d, [0, 1]).all():
         raise ValueError("RMST requires aligned positive follow-up days and binary event indicators")
-    return np.minimum(u / h, 1.).astype(np.float32), (d * (u <= h)).astype(np.float32)
+    frac = np.clip(u / h, np.float64(1e-7), np.float64(1.0)).astype(np.float32)
+    return frac, (d * (u <= h)).astype(np.float32)

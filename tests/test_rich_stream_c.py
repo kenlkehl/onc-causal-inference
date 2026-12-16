@@ -196,8 +196,9 @@ def test_rich_preset_settings_and_legacy_defaults():
                     "min_chunk_retention": 0.95}
     legacy = mm.ExplicitFeatureConfig()
     assert (legacy.note_type_vocab, legacy.note_chunk_stream, legacy.min_chunk_retention) == ("", False, 0.0)
+    assert mm.EXPLICIT_FEATURE_PRESETS["multimodal_presence"] == cfg
     for name, preset in mm.EXPLICIT_FEATURE_PRESETS.items():
-        if name != RICH:
+        if name not in (RICH, "multimodal_presence"):
             assert mm.feature_cfg_encode_kwargs(preset) == {}
     assert mm.feature_cfg_encode_kwargs(cfg) == {"note_type_vocab": nt.NOTE_TYPE_VOCAB, "note_chunk_stream": True,
                                                  "need_unit_counts": True, "strip_day_markers": True}

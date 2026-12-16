@@ -697,6 +697,10 @@ def sample_library_study(
 
         otype = sample_outcome_type(prior, rng)
         study = convert_study_outcome(study, otype, rng)
+    elif meta.get("outcome_type") == "survival" and str(prior.survival_estimand) == "rmst":
+        from .prior import convert_study_outcome
+
+        study = convert_study_outcome(study, "rmst", rng)
     return study
 
 
@@ -736,15 +740,16 @@ def sample_small_p_monitor_study(seed: int, n_total: int, *, library: Library, m
     else:
         meta.update(family=f"{NAMED_PREFIX}{label}", source="named", macro=label)
     meta.update(library_sha256=library.sha256, monitor="small_p")
-    if (
-        prior is not None
-        and meta.get("outcome_type", "binary") == "binary"
-        and (prior.continuous_outcome_prob > 0.0 or prior.survival_outcome_prob > 0.0)
-    ):
-        from .prior import convert_study_outcome, sample_outcome_type
+    if prior is not None and (prior.continuous_outcome_prob > 0.0 or prior.survival_outcome_prob > 0.0):
+        if meta.get("outcome_type", "binary") == "binary":
+            from .prior import convert_study_outcome, sample_outcome_type
 
-        otype = sample_outcome_type(prior, rng)
-        study = convert_study_outcome(study, otype, rng)
+            otype = sample_outcome_type(prior, rng)
+            study = convert_study_outcome(study, otype, rng)
+        elif meta.get("outcome_type") == "survival" and str(prior.survival_estimand) == "rmst":
+            from .prior import convert_study_outcome
+
+            study = convert_study_outcome(study, "rmst", rng)
     return study
 
 

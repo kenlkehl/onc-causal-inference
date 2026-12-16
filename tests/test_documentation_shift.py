@@ -78,3 +78,30 @@ def test_packet_keeps_the_draw_and_redaction_keeps_the_paragraph():
         assert note["text"] == "HPI: Pain improved. Scan stable."
     with pytest.raises(ValueError):
         _clock([{"day_from_index": 0}])
+
+
+def test_documentation_shift_method_applies_view_in_features_with_metadata(monkeypatch):
+    from oci.evaluation.documentation_shift import DocumentationShiftMethod
+    from oci.evaluation.sealed_fm_methods import MultimodalTabularPFNMethod
+
+    notes = [{"day_from_index": day, "text": f"ONCOLOGY PROGRESS NOTE\nECOG {score}\nVisit {day}"}
+             for day, score in [(-160, 1), (-60, 2), (-5, 3)]]
+    row = {"notes": notes, "clinical_text": "private original", "labs": [
+        {"day_from_index": d, "delta_years": None} for d in (-140, -60, -10)]}
+    patients = pd.DataFrame([{**row, "patient_id": pid} for pid in ("a", "b")])
+    spec = CohortSpec("validation", "longitudinal", "demo", "a", 1, ("a",), ("b",))
+    base = CohortInputs(spec, patients, np.array([1]), np.array([0]))
+
+    seen = []
+
+    def fake_parent_fwm(self, inputs):
+        seen.append(inputs.patients.iloc[0].clinical_text)
+        return ("ok", None)
+
+    monkeypatch.setattr(MultimodalTabularPFNMethod, "features_with_metadata", fake_parent_fwm)
+    method = DocumentationShiftMethod.__new__(DocumentationShiftMethod)
+    method.view = "delayed_export"
+    out = method.features_with_metadata(base)
+    assert out == ("ok", None)
+    assert len(seen) == 1
+    assert "Visit -5" not in seen[0] and "Visit -60" in seen[0]

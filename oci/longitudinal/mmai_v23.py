@@ -3575,12 +3575,13 @@ def evaluate_on_v23(
                                               cate=np.full(true_ite.shape, arm_ite)))
 
         w_r = None
-        if float(true_ite.std()) > 1e-5 and float(pred_ite.std()) > 1e-5:
-            r_val = float(np.corrcoef(pred_ite, true_ite)[0, 1])
-            if math.isfinite(r_val):
-                within_rs.append(r_val)
-                w_r = r_val
-                by_otype_wr.setdefault(ep_otype, []).append(r_val)
+        if float(true_ite.std()) > 1e-5:
+            r_val = float(np.corrcoef(pred_ite, true_ite)[0, 1]) if float(pred_ite.std()) > 1e-5 else 0.0
+            if not math.isfinite(r_val):
+                r_val = 0.0
+            within_rs.append(r_val)
+            w_r = r_val
+            by_otype_wr.setdefault(ep_otype, []).append(r_val)
 
         for bucket_map, key in ((by_mode, ep["meta"]["dgp_mode"]), (by_obs, ep["meta"]["obs_mode"])):
             b = bucket_map.setdefault(key, {"sq": [], "zero": [], "wr": [], "prop": []})
@@ -3835,6 +3836,15 @@ def main(argv: list[str] | None = None) -> None:
             if args.lex_tfidf_max_corr is not None
             else (float(mm_m.feature_cfg.lex_tfidf_max_corr) if mm_m is not None else 0.60)
         )
+        def _saved_prior(saved: dict) -> PriorConfig | None:
+            raw = saved.get("prior")
+            if not isinstance(raw, dict):
+                return None
+            from dataclasses import fields
+
+            valid = {f.name for f in fields(PriorConfig)}
+            return PriorConfig(**{k: v for k, v in raw.items() if k in valid})
+
         if args.tabular_run_dir is not None:
             tab_m, tab_s = load_tabular_run(args.tabular_run_dir, device=args.device, prefer_best=False)
             res_t = evaluate_on_v23(
@@ -3852,6 +3862,7 @@ def main(argv: list[str] | None = None) -> None:
                 numeric_factor_boost=args.numeric_factor_boost,
                 seed=_v23_eval_seed(args.seed),
                 notes_only_prob=args.notes_only_prob,
+                prior=_saved_prior(tab_s),
             )
             res_t["checkpoint_step"] = int(tab_s.get("step", -1))
             results["SparseTabularCausalPFN"] = res_t
@@ -3884,6 +3895,7 @@ def main(argv: list[str] | None = None) -> None:
                 include_note_cadence=bool(mm_m.feature_cfg.include_presence_features),
                 seed=_v23_eval_seed(args.seed),
                 notes_only_prob=args.notes_only_prob,
+                prior=_saved_prior(mm_s),
                 **_v23_rich_kwargs(mm_m.feature_cfg, None),
             )
             res_b["checkpoint_step"] = int(mm_s.get("step", -1))
