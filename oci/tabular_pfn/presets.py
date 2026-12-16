@@ -1,8 +1,9 @@
 """Named training recipes for SparseTabularCausalPFN (``train --preset NAME``).
 
-Recipes are named by model class and date (``SparseTabularCausalPFN_YYYY-MM-DD``) or by
-model class and prior round (``SparseTabularCausalPFN_programs_roundNN``):
+Recipe names identify the model class and the outcome mixture, prior round or training date.
 
+* ``SparseTabularCausalPFN_binary_continuous_rmst_v1`` trains on binary (50%), continuous (25%)
+  and restricted mean survival time (25%) studies from the round-1 program library.
 * ``SparseTabularCausalPFN_multi_outcome_v1``: extends ``SparseTabularCausalPFN_programs_round01``
   with binary (50%), affine-invariant continuous (25%), and single-absorbing-event Cox survival
   (25%) outcomes, partial/noisy confounder & modifier role-hint training (50%), gradient-calibrated
@@ -155,11 +156,11 @@ PRESETS: dict[str, dict] = {
 }
 
 
-_RMST = copy.deepcopy(PRESETS["SparseTabularCausalPFN_multi_outcome_v1"])
-_RMST["description"] = "Mixed binary, continuous and direct restricted mean survival time training."
-_RMST["prior"]["survival_estimand"] = "rmst"
-_RMST["model"]["enable_rmst"] = True
-PRESETS["SparseTabularCausalPFN_rmst_v1"] = _RMST
+_BINARY_CONTINUOUS_RMST = copy.deepcopy(PRESETS["SparseTabularCausalPFN_multi_outcome_v1"])
+_BINARY_CONTINUOUS_RMST["description"] = "Mixed binary, continuous and direct restricted mean survival time training."
+_BINARY_CONTINUOUS_RMST["prior"]["survival_estimand"] = "rmst"
+_BINARY_CONTINUOUS_RMST["model"]["enable_rmst"] = True
+PRESETS["SparseTabularCausalPFN_binary_continuous_rmst_v1"] = _BINARY_CONTINUOUS_RMST
 
 
 def get_preset(name: str) -> dict:

@@ -1,5 +1,9 @@
 """Named Stage-3 training recipes (``python -m oci.longitudinal.multimodal_pfn train --preset NAME``).
 
+``MultimodalTabularPFN_binary_continuous_rmst_v1`` initializes from
+``SparseTabularCausalPFN_binary_continuous_rmst_v1`` and inherits its mixture of binary,
+continuous and restricted mean survival time studies across Streams A, B, C and tabular replay.
+
 ``MultimodalTabularPFN_2026-12-09`` trains the presence-aware, 4-d cross-modal-clock
 ``MultimodalTabularPFN`` starting from the final checkpoint of
 ``SparseTabularCausalPFN_2026-12-09``:
@@ -270,11 +274,11 @@ PRESETS["MultimodalTabularPFN_multi_outcome_v1"] = {
 }
 
 
-PRESETS["MultimodalTabularPFN_rmst_v1"] = {
+PRESETS["MultimodalTabularPFN_binary_continuous_rmst_v1"] = {
     "description": "Mixed binary, continuous and direct restricted mean survival time training.",
     "train": {
         **PRESETS["MultimodalTabularPFN_multi_outcome_v1"]["train"],
-        "tabular_init_dir": "artifacts/SparseTabularCausalPFN_rmst_v1",
+        "tabular_init_dir": "artifacts/SparseTabularCausalPFN_binary_continuous_rmst_v1",
         "rich_cache_dir": "artifacts/rich_records_cache_mixed_rmst_v1",
     },
 }

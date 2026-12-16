@@ -1,5 +1,7 @@
 # Restricted mean survival time for the oncology PFNs
 
+Each multi-outcome preset trains one model across binary, continuous and time-to-event studies. The model shares learned parameters across studies and uses the outcome type to interpret each cohort.
+
 The experimental survival target is **expected days gained through a prespecified horizon**. For overall survival with treatment initiation as day zero, 20 days at a 365-day horizon means an estimated 20 additional days alive during the first year for patients with this profile. The endpoint must describe one absorbing event. Competing risks, recurrent events and delayed entry need separate designs.
 
 ## Target and observations
@@ -21,12 +23,12 @@ Positive benefit favors treatment. The oracle conditions on the simulator's full
 
 | Preset | Inputs and initialization |
 |---|---|
-| `SparseTabularCausalPFN_rmst_v1` | Round 1 program library with target probabilities of 50% binary, 25% continuous and 25% RMST. Partial role hints are sampled with probability 50%. |
-| `MultimodalTabularPFN_rmst_v1` | Initializes from `artifacts/SparseTabularCausalPFN_rmst_v1`. Applies the endpoint mixture to Streams A, B, C and tabular replay. Stream C expects `artifacts/rich_records_cache_mixed_rmst_v1`. |
+| `SparseTabularCausalPFN_binary_continuous_rmst_v1` | Round 1 program library with target probabilities of 50% binary, 25% continuous and 25% RMST. Partial role hints are sampled with probability 50%. |
+| `MultimodalTabularPFN_binary_continuous_rmst_v1` | Initializes from `artifacts/SparseTabularCausalPFN_binary_continuous_rmst_v1`. Applies the endpoint mixture to Streams A, B, C and tabular replay. Stream C expects `artifacts/rich_records_cache_mixed_rmst_v1`. |
 
 The model sees follow-up as a fraction of the horizon and a separate event flag. For screening and regression features, an early censor receives a working value based on the remaining area under the arm's Kaplan–Meier curve, carrying the last survival level to the horizon. The network learns the two oracle means and their contrast directly in fractions of the horizon. The auxiliary ARD treatment-effect loss is disabled for RMST. The prediction interface converts the results to days. The day count sets the scale. There is no separate calendar-duration token or constraint that predictions across horizons form one survival curve.
 
-A **training checkpoint** saves learned parameters, optimizer state and progress for a run. The round 1 binary checkpoint remains a reference for binary performance. RMST needs its own outcome embedding, training run and output directory. A preset or a file of oracle labels contains no trained weights. Start with fresh optimizer state when training is authorized. The two method lists expect `checkpoint.pt` in the corresponding preset-named run directories.
+A **training checkpoint** saves learned parameters, optimizer state and progress for a run. The round 1 binary checkpoint remains a reference for binary performance. The multi-outcome presets include an RMST outcome embedding and require a fresh training run and output directory. A preset or a file of oracle labels contains no trained weights. Start with fresh optimizer state when training is authorized. The two method lists expect `checkpoint.pt` in the corresponding preset-named run directories.
 
 ## Generate validation labels
 

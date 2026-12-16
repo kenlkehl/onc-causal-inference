@@ -76,11 +76,12 @@ remains uncertain. A causal interpretation requires a well-defined comparison,
 both treatments represented among similar patients, and adequate measurement
 and adjustment for common causes of treatment choice and outcome.
 
-For a time-to-event outcome, the [experimental RMST model](docs/rmst_training_and_validation.md)
-estimates the expected time alive or event-free under each treatment up to a
-chosen horizon. At a one-year horizon, a prediction of 290 days under B and
-270 under A means an estimated gain of 20 days in the first year for patients
-with this profile. This model requires training with the RMST preset.
+The [experimental multi-outcome presets](docs/rmst_training_and_validation.md)
+train each model on binary, continuous and time-to-event outcomes. For
+time-to-event studies, the model estimates restricted mean survival time
+(RMST) under each treatment. At a one-year horizon, a prediction of 290 days
+under B and 270 under A means an estimated gain of 20 days in the first year
+for patients with this profile.
 
 ### How do we know what transfers?
 

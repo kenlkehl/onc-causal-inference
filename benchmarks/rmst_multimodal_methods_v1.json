@@ -21,21 +21,21 @@
       "role": "baseline"
     },
     {
-      "name": "SparseTabularCausalPFN_rmst_v1",
+      "name": "SparseTabularCausalPFN_binary_continuous_rmst_v1",
       "kind": "python",
       "factory": "oci.evaluation.sealed_fm_methods:sparse_tabular_causal_pfn",
       "kwargs": {
-        "run_dir": "artifacts/SparseTabularCausalPFN_rmst_v1",
+        "run_dir": "artifacts/SparseTabularCausalPFN_binary_continuous_rmst_v1",
         "checkpoint": "final",
         "crossfit_folds": 0
       }
     },
     {
-      "name": "MultimodalTabularPFN_rmst_v1",
+      "name": "MultimodalTabularPFN_binary_continuous_rmst_v1",
       "kind": "python",
       "factory": "oci.evaluation.sealed_fm_methods:multimodal_tabular_pfn",
       "kwargs": {
-        "run_dir": "artifacts/MultimodalTabularPFN_rmst_v1",
+        "run_dir": "artifacts/MultimodalTabularPFN_binary_continuous_rmst_v1",
         "checkpoint": "final",
         "crossfit_folds": 0
       }

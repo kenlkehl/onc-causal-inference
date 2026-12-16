@@ -66,8 +66,25 @@ def test_followup_ties_and_units():
     torch.testing.assert_close(y, torch.tensor([.25, .75, .5, 1.]))
 
 
+def test_multi_outcome_presets_match_initialization_and_benchmark_paths():
+    from oci.longitudinal.multimodal_pfn_presets import get_preset as get_mm_preset
+
+    tabular = get_preset("SparseTabularCausalPFN_binary_continuous_rmst_v1")
+    multimodal = get_mm_preset("MultimodalTabularPFN_binary_continuous_rmst_v1")
+    prior = tabular["prior"]
+    assert prior["continuous_outcome_prob"] == prior["survival_outcome_prob"] == 0.25
+    assert prior["survival_estimand"] == "rmst"
+    assert tabular["model"]["enable_multi_outcome"] and tabular["model"]["enable_rmst"]
+    assert multimodal["train"]["tabular_init_dir"] == f"artifacts/{tabular['name']}"
+    for source, presets in (("tabular", [tabular]), ("multimodal", [tabular, multimodal])):
+        path = Path(__file__).resolve().parents[1] / "benchmarks" / f"rmst_{source}_methods_v1.json"
+        methods = json.loads(path.read_text())["methods"]
+        actual = {m["name"]: m["kwargs"]["run_dir"] for m in methods if m.get("role") != "baseline"}
+        assert actual == {preset["name"]: f"artifacts/{preset['name']}" for preset in presets}
+
+
 def test_rmst_preset_forward_backward_and_checkpoint_guard():
-    preset = get_preset("SparseTabularCausalPFN_rmst_v1")
+    preset = get_preset("SparseTabularCausalPFN_binary_continuous_rmst_v1")
     assert cli_defaults(preset, command="train")["survival_estimand"] == "rmst"
     prior = PriorConfig(survival_outcome_prob=1., survival_estimand="rmst")
     st = sample_tabular_study(12, 122, num_features=24, prior=prior)

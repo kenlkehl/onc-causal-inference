@@ -21,11 +21,11 @@
       "role": "baseline"
     },
     {
-      "name": "SparseTabularCausalPFN_rmst_v1",
+      "name": "SparseTabularCausalPFN_binary_continuous_rmst_v1",
       "kind": "python",
       "factory": "oci.rounds.tabular:tabular_pfn_raw",
       "kwargs": {
-        "run_dir": "artifacts/SparseTabularCausalPFN_rmst_v1",
+        "run_dir": "artifacts/SparseTabularCausalPFN_binary_continuous_rmst_v1",
         "checkpoint": "final",
         "crossfit_folds": 0
       }
