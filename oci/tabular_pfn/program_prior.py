@@ -604,7 +604,7 @@ def _simulate_program_study(
     num_features: int | None,
     pad: bool = True,
 ) -> dict:
-    study = cp.simulate(program, n_total, rng, permute_columns=False)
+    study = cp.simulate(program, n_total, rng, permute_columns=False, include_conversion_effect=True)
     X, M, roles = study["X"], study["M"], study["roles"]
     meta = dict(study["meta"])
     p0 = X.shape[1]
@@ -617,6 +617,7 @@ def _simulate_program_study(
     n_proxy = 0
     names = list(meta.get("column_names", [f"c{j}" for j in range(p0)]))
     declared = list(meta.get("declared_roles", ["?"] * p0))
+    baseline = meta["baseline_roles"] + [0] * n_extra
     pad_types = "none"
     if n_extra > 0:
         if library.pad_types is not None and rng.random() < library.padding.grammar_type_prob:
@@ -639,6 +640,7 @@ def _simulate_program_study(
         padding_types=pad_types,
         column_names=[names[i] for i in perm],
         declared_roles=[declared[i] for i in perm],
+        baseline_roles=[baseline[i] for i in perm],
     )
     return {
         **study,
@@ -701,6 +703,7 @@ def sample_library_study(
         from .prior import convert_study_outcome
 
         study = convert_study_outcome(study, "rmst", rng)
+    study.pop("_conversion_effect", None)
     return study
 
 
@@ -750,6 +753,7 @@ def sample_small_p_monitor_study(seed: int, n_total: int, *, library: Library, m
             from .prior import convert_study_outcome
 
             study = convert_study_outcome(study, "rmst", rng)
+    study.pop("_conversion_effect", None)
     return study
 
 

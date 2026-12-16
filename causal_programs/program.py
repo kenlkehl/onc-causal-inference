@@ -658,7 +658,18 @@ def _mechanism(prog: Mapping[str, Any], columns: Mapping[str, np.ndarray], n: in
 
 def _is_null_hte(prog: Mapping[str, Any], s_effect: np.ndarray) -> bool:
     tg = prog["targets"]
-    return tg["regime"] == "null" or float(tg.get("effect_size", 0.0)) == 0.0 or not np.any(s_effect)
+    _, slope = regime_deltas(tg["regime"], float(tg.get("hte_ratio", 0.0)))
+    return slope == 0.0 or float(tg.get("effect_size", 0.0)) == 0.0 or not np.any(s_effect)
+
+
+def _conversion_effect(link, tau):
+    """Treatment coefficient in logit-sized units for secondary outcome generators.
+
+    Use a fixed derivative at control risk 1/2 to avoid introducing prognostic
+    variables into the treatment coefficient through the inverse link or clipping.
+    """
+    factor = {"rd": 4., "probit": np.sqrt(8. / np.pi), "cloglog": 2. * np.log(2.)}.get(link, 1.)
+    return np.asarray(tau, dtype=np.float64) * factor
 
 
 def record_role_names(program: Mapping[str, Any], *, is_null_hte: bool) -> dict[str, set[str]]:
@@ -684,7 +695,7 @@ def _structural_role(name: str, refs: Mapping[str, set[str]]) -> str:
 
 
 def simulate(program: Mapping[str, Any], n: int, rng: np.random.Generator | int | None = None, *,
-             permute_columns: bool = True) -> dict[str, Any]:
+             permute_columns: bool = True, include_conversion_effect: bool = False) -> dict[str, Any]:
     """Simulate one study from a tabular program, in the PFN prior's study format.
 
     Returns ``X`` (n, P) float32 with NaN where missing (categorical columns expand to
@@ -701,6 +712,9 @@ def simulate(program: Mapping[str, Any], n: int, rng: np.random.Generator | int 
     ``program_sha256``, ``p``, ``n_active`` (roles >= 2), ``is_null_hte`` (``tau`` constant
     on the link scale), ``tag``, the role counts, ``column_names`` and ``declared_roles``
     (in output order), the link, regime, cell, and the calibrated intercepts.
+    baseline_roles preserves treatment and prognosis membership with the
+    effect slot disabled. include_conversion_effect adds the internal
+    pre-clipping treatment coefficient used to simulate secondary endpoints.
 
     Columns are randomly permuted (recorded in ``meta["column_names"]``) unless
     ``permute_columns`` is False. The same program, ``n``, and seed give identical output.
@@ -723,12 +737,17 @@ def simulate(program: Mapping[str, Any], n: int, rng: np.random.Generator | int 
 
     refs = {slot: ({name for _, name in iter_refs(prog[slot])} if np.any(mech["s"][slot]) else set())
             for slot in SLOTS}
-    x_blocks, m_blocks, names, declared, codes = [], [], [], [], []
+    if _is_null_hte(prog, mech["s"]["effect"]):
+        refs["effect"] = set()
+    baseline_refs = {**refs, "effect": set()}
+    x_blocks, m_blocks, names, declared, codes, baseline_codes = [], [], [], [], [], []
     for c in cols:
         if c["role"] == "latent":
             continue
         name, miss = c["name"], gen.missing[c["name"]]
         role = ROLE_CODES[_structural_role(name, refs)]
+        width = int(c["levels"]) - 1 if c["type"] == "categorical" else 1
+        baseline_codes.extend([ROLE_CODES[_structural_role(name, baseline_refs)]] * width)
         if c["type"] == "categorical":
             code = gen.complete[name]
             for j in range(1, int(c["levels"])):
@@ -777,6 +796,7 @@ def simulate(program: Mapping[str, Any], n: int, rng: np.random.Generator | int 
         "missingness": ",".join(used) if used else "none",
         "column_names": names,
         "declared_roles": declared,
+        "baseline_roles": [baseline_codes[i] for i in perm],
         "intercepts": {"treatment": mech["alpha"], "outcome": mech["beta"]},
     }
     if outcome_type != "binary":
@@ -795,6 +815,8 @@ def simulate(program: Mapping[str, Any], n: int, rng: np.random.Generator | int 
         "roles": roles,
         "meta": meta,
     }
+    if include_conversion_effect:
+        out["_conversion_effect"] = _conversion_effect(prog["link"], mech["tau"])
     if outcome_type == "survival":
         out["time"] = mech["time"].astype(np.float32)
         out["event"] = mech["event"].astype(np.float32)
@@ -803,7 +825,8 @@ def simulate(program: Mapping[str, Any], n: int, rng: np.random.Generator | int 
 
 def simulate_on_records(program: Mapping[str, Any], records: Mapping[str, Any],
                         rng: np.random.Generator | int | None = None, *,
-                        observed_columns: Collection[str] | None = None) -> dict[str, Any]:
+                        observed_columns: Collection[str] | None = None,
+                        include_conversion_effect: bool = False) -> dict[str, Any]:
     """Evaluate a ``kind: "record"`` program's mechanism over patient records.
 
     ``records`` maps documented column names to equal-length numeric arrays (NaN where missing;
@@ -862,6 +885,8 @@ def simulate_on_records(program: Mapping[str, Any], records: Mapping[str, Any],
         "true_ite": mech["p1"] - mech["p0"],
         "meta": meta,
     }
+    if include_conversion_effect:
+        out["_conversion_effect"] = _conversion_effect(prog["link"], mech["tau"])
     if outcome_type == "survival":
         out["time"] = mech["time"].astype(np.float64)
         out["event"] = mech["event"].astype(np.int8)

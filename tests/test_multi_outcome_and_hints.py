@@ -1067,13 +1067,58 @@ def test_monitor_distinguishes_constant_truth_from_collapsed_predictions():
     assert flat["eval_by_rmst_horizon_days/180/false_het_sd_days"] == pytest.approx(18.)
 
 
+def test_rank_monitors_include_collapse_and_ignore_constant_truth():
+    from oci.longitudinal.training import _aggregate_eval
+    from oci.tabular_pfn.outcomes import format_monitor_correlation
+
+    def row(truth, pred, scale):
+        t, p = np.asarray(truth) * scale, np.asarray(pred) * scale
+        return dict(pred_ite=p, true_ite=t, arm_err=p-t, arm_mean_err=-t, ridge_err=None,
+                    prop_err=None, outcome_type="continuous", outcome_scale=scale)
+
+    flat = row([0., .0001], [-1., 1.], 1000.)
+    collapsed = row([-.5, .5], [0., .0000001], 1000.)
+    perfect = row([-.5, .5], [-.5, .5], .05)
+    assert _aggregate_eval([flat])["mean_within_study_cate_pearson"] is None
+    assert format_monitor_correlation(None) == "n/a"
+    assert _aggregate_eval([flat, collapsed, perfect])["mean_within_study_cate_pearson"] == pytest.approx(.5)
+    metrics = training_monitor_metrics([flat, collapsed, perfect])
+    assert metrics["measured_within_r"] == pytest.approx(.5)
+    assert metrics["by_outcome_type"]["continuous"]["norm_false_het_sd"] == pytest.approx(1.)
+
+
+def test_selection_macro_weighting_and_legacy_resume():
+    from oci.tabular_pfn.outcomes import SELECTION_METRIC, checkpoint_score
+    from oci.tabular_pfn.training import parameter_group_name
+
+    def row(kind, n, truth, pred):
+        t = np.full(n, truth)
+        return dict(outcome_type=kind, outcome_scale=1., horizon_days=365,
+                    true_ite=t, pred_ite=np.full(n, pred), arm_mean_err=-t)
+
+    rows = [row("binary", 2, .1, .1), row("binary", 200, .1, 0.),
+            row("continuous", 1000, .7, 0.), row("rmst", 3, .2, .2)]
+    got = training_monitor_metrics(rows)
+    expected = (np.sqrt(.5) + 1 + 0) / 3
+    assert checkpoint_score(got, SELECTION_METRIC) == pytest.approx(expected)
+    assert checkpoint_score(dict(got, cate_rmse=20.), None) == got["norm_cate_rmse"]
+    assert checkpoint_score({"cate_rmse": .2}, None) == .2
+    assert got["by_outcome_type"]["binary"]["false_het_sd"] == 0.
+    null = training_monitor_metrics([row("rmst", 20, 0., .1)])
+    assert null["by_outcome_type"]["rmst"]["relative_cate_rmse"] is None
+    assert null["macro_relative_cate_rmse"] == pytest.approx(.1)
+    assert parameter_group_name("rmst_token_proj.weight") == "study_encoder"
+    assert parameter_group_name("rmst_cal_proj.bias") == "outcome_readout"
+
+
 def test_monitor_normalizes_comparators_and_uses_each_rmst_horizon():
     def rec(kind, scale=1., horizon=None):
         return dict(outcome_type=kind, outcome_scale=scale, horizon_days=horizon,
                     pred_ite=np.array([0., 0.4]) * scale, true_ite=np.array([0.1, 0.3]) * scale,
                     arm_mean_err=np.array([0.2, 0.]) * scale)
 
-    assert training_monitor_metrics([rec("binary")]) == {}
+    binary = training_monitor_metrics([rec("binary")])
+    assert binary["by_outcome_type"]["binary"]["within_study_cate_pearson"] == pytest.approx(1.)
     metrics = training_monitor_metrics([rec("binary"), rec("continuous", 100.),
                                         rec("rmst", horizon=180), rec("rmst", horizon=730)])
     assert metrics["norm_cate_rmse"] == pytest.approx(0.1)

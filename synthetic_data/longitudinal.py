@@ -1004,6 +1004,7 @@ def sample_informative_presence_episode(
     library_prob: float = 0.0,
     include_extra_tabular: bool = False,
     role_hint_prob: float = 0.0,
+    include_conversion_effect: bool = False,
 ) -> tuple[list[dict], dict]:
     """Generate one fast multimodal episode with exhaustive modality subsets, bursts, dropout,
     and nonlinear/interacting presence/SES/clinical causal equations.
@@ -1172,6 +1173,8 @@ def sample_informative_presence_episode(
     if library_fallback:
         prov["library_fallback"] = True
 
+    if include_conversion_effect:
+        prov["_conversion_effect"] = mechanism["_conversion_effect"]
     if include_extra_tabular:
         # Build realistic pre-structured patient-level tabular covariates (active clinical subset +
         # noise/stage distractors + realistic MCAR/MAR missingness) using a dedicated RNG stream so
@@ -1362,6 +1365,7 @@ def _builtin_presence_mechanism(
     # Nonlinear + interacting CATE surface (1D nonlinearities, pairwise interactions, epistasis, conjunctions)
     ht_part = np.zeros(n_patients, dtype=np.float32)
     tau_pool = np.empty(0, dtype=np.int64)
+    interaction_modifiers = set()
     if not is_null_hte:
         if pres_role_mode in ("presence_modifier", "presence_both") and len(pres_arr) > 0:
             tau_pool = np.unique(np.concatenate([_pick(pres_arr, 1, 3), _pick(clin_arr, 1, 3)]))
@@ -1386,6 +1390,7 @@ def _builtin_presence_mechanism(
                         a = int(ep_rng.choice(tau_pool))
                         b = int(ep_rng.choice(partners))
                         if a != b:
+                            interaction_modifiers.add(b)
                             ht_part += float(ep_rng.normal(0.0, 0.75)) * _std_vec(
                                 phi_h.get(a, _nl_transform(Z_mat[:, a], ep_rng))
                                 * _nl_transform(Z_mat[:, b], ep_rng)
@@ -1421,6 +1426,7 @@ def _builtin_presence_mechanism(
         else:
             rd = ate_rd + _std_vec(ht_part).astype(np.float64) * float(ep_rng.uniform(0.06, 0.16))
         p1 = np.clip(p0 + rd, 0.015, 0.985)
+        coefficient = 4. * rd
     else:
         # Logistic log-odds scale
         ate_lo = float(ep_rng.uniform(-1.1, 1.1))
@@ -1430,6 +1436,7 @@ def _builtin_presence_mechanism(
             tau_lo = ate_lo + _std_vec(ht_part).astype(np.float64) * float(ep_rng.uniform(0.35, 1.4))
         p0 = expit(y_lp0)
         p1 = expit(y_lp0 + tau_lo)
+        coefficient = tau_lo
 
     t_obs = (ep_rng.random(n_patients) < true_prop).astype(np.int64)
     obs_p = np.where(t_obs == 1, p1, p0)
@@ -1442,9 +1449,10 @@ def _builtin_presence_mechanism(
         "y_obs": y_obs,
         "is_null_hte": is_null_hte,
         "presence_role_mode": pres_role_mode,
-        "t_pool": t_pool,
+        "_conversion_effect": coefficient,
+        "t_pool": [] if is_rct else t_pool,
         "y_pool": y_pool,
-        "tau_pool": tau_pool,
+        "tau_pool": sorted(set(tau_pool) | interaction_modifiers) if np.ptp(coefficient) > 0 else [],
     }
 
 
@@ -1529,7 +1537,8 @@ def _library_presence_mechanism(sampler, clin_dicts, pres_dicts, lib_rng: np.ran
             bound = bind_to_records(program, columns, lib_rng)
         except BindingError:
             continue
-        sim = simulate_on_records(bound, records, lib_rng, observed_columns=list(columns))
+        sim = simulate_on_records(bound, records, lib_rng, observed_columns=list(columns),
+                                  include_conversion_effect=True)
         reads = record_requires(bound)
         from causal_programs.program import record_role_names
 
@@ -1538,6 +1547,7 @@ def _library_presence_mechanism(sampler, clin_dicts, pres_dicts, lib_rng: np.ran
         out = {
             "true_prop": np.asarray(sim["true_propensity"], dtype=np.float64),
             "p0": np.asarray(sim["true_y0"], dtype=np.float64),
+            "_conversion_effect": sim["_conversion_effect"],
             "p1": np.asarray(sim["true_y1"], dtype=np.float64),
             "t_obs": np.asarray(sim["t"], dtype=np.int64),
             "y_obs": y_arr,

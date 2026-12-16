@@ -341,18 +341,13 @@ def test_rmst_roles_recomputation_null_preservation_and_survival_conversion():
     assert out_hr["meta"]["ite_sd_days"] == pytest.approx(out_hr["true_ite"].std())
     assert out_hr["true_ite"].min() > 0
     assert out_hr["true_ite"].std() > .1
-    np.testing.assert_array_equal(out_hr["roles"][base_null["roles"] == 2], 4)
-    # Non-null source upgrades prognostic (2->4) and confounder (3->5) roles because RMST is nonlinear in eta
+    np.testing.assert_array_equal(out_hr["roles"], base_null["roles"])
+    # A change in the absolute benefit does not activate a structural modifier.
     base_nonnull = sample_tabular_study(6, 200, num_features=20, prior=PriorConfig(null_hte_prob=0.0))
     assert base_nonnull["meta"]["is_null_hte"] is False
     out_nn = rmst.simulate_study(base_nonnull, rng, normalized=True)
     assert out_nn["meta"]["is_null_hte"] is False
-    had_prog = base_nonnull["roles"] == 2
-    had_conf = base_nonnull["roles"] == 3
-    if had_prog.any():
-        assert np.all(out_nn["roles"][had_prog] == 4)
-    if had_conf.any():
-        assert np.all(out_nn["roles"][had_conf] == 5)
+    np.testing.assert_array_equal(out_nn["roles"], base_nonnull["roles"])
 
     # Native survival (Cox) study converts cleanly to RMST
     base_surv = sample_tabular_study(
@@ -509,6 +504,90 @@ def test_equity_stratum_null_draw_scales_with_rmst_horizon():
     rows = score_frozen(_FrozenStub(), [spec], bundle)
     eq_rows = [r for r in rows if r["estimand"] == "equity_ses_low" and r["method"] == "m"]
     assert len(eq_rows) == 1 and eq_rows[0]["null_draw"] is True and eq_rows[0]["false_het_sd"] is not None
+
+
+@pytest.mark.parametrize("log_hr", [0., -.5])
+def test_rmst_controlled_effect_recovers_overlapping_baseline_roles(log_hr):
+    import causal_programs as cp
+    from tests.test_causal_programs import col, program
+
+    cols = [{"name": name, "role": role, "type": "continuous_gaussian"}
+            for name, role in zip(("a", "b", "c", "d"), ("dual", "dual", "modifier", "dual"))]
+    def add(*keys):
+        return {"op": "wsum", "terms": [{"w": 1., "e": col(k)} for k in keys]}
+
+    spec = program(cols, add("b", "d"), add("a", "b"), add("a", "b", "c", "d"), hte_ratio=1.)
+    source = cp.simulate(spec, 300, 42)
+    rng = np.random.default_rng(101)
+    params = rmst.draw_parameters(rng, pattern="exponential", horizon=365)
+    got = rmst.simulate_study(source, rng, params=dict(params, controlled_log_hr=log_hr))
+    assert dict(zip(got["meta"]["column_names"], got["roles"])) == dict(a=2, b=3, c=0, d=1)
+    assert got["meta"]["n_mod"] == got["meta"]["n_dual"] == 0
+    assert got["meta"]["is_null_hte"] == (log_hr == 0.)
+
+
+@pytest.mark.parametrize("kind", ["binary", "continuous", "rmst"])
+def test_randomized_training_roles_have_no_assignment_predictors(kind):
+    opts = dict(rct_prob=1., null_hte_prob=0., continuous_outcome_prob=float(kind == "continuous"),
+                survival_outcome_prob=float(kind == "rmst"), survival_estimand="rmst")
+    source = sample_tabular_study(19, 500, num_features=50, family="sparse_oci", prior=PriorConfig(**opts))
+    assert np.ptp(source["true_propensity"]) == 0
+    assert not np.isin(source["roles"], [1, 3, 5]).any()
+    assert 4 in source["roles"]
+
+
+def test_secondary_treatment_coefficient_ignores_rd_clipping():
+    import causal_programs as cp
+    from tests.test_causal_programs import basic_program
+    from oci.tabular_pfn.prior import convert_study_outcome
+
+    prog = basic_program(link="rd", regime="harm", effect_size=.5, hte_ratio=1., outcome_strength=3.)
+    study = cp.simulate(prog, 500, 4, include_conversion_effect=True)
+    j = study["meta"]["column_names"].index("mut")
+    same_mod = study["X"][:, j] == 1.
+    assert np.ptp(study["true_ite"][same_mod]) > .05
+    assert np.ptp(study["_conversion_effect"][same_mod]) == 0.
+    cont = convert_study_outcome(study, "continuous", np.random.default_rng(5))
+    assert np.ptp(cont["true_ite"][same_mod]) < 1e-5
+    np.testing.assert_array_equal(study["roles"], cont["roles"])
+
+
+def test_censor_score_standardizes_clinical_scales_and_supports_independent_reference():
+    from oci.longitudinal.multimodal_pfn import _record_censor_score
+
+    rng = np.random.default_rng(2026)
+    x = rng.normal([65., 250.], [10., 40.], size=(5000, 2))
+    scores = rmst.observed_censor_score(x)
+    assert abs(scores.mean()) < .03 and scores.std() > .3
+    ref = x[:2000]
+    one = rmst.observed_censor_score(x[2000:2001], reference=ref)
+    np.testing.assert_array_equal(one, rmst.observed_censor_score(x[2000:], reference=ref)[:1])
+    rows = [dict(notes=[], labs=[{}] * n) for n in (1, 8, 20, 50)]
+    assert _record_censor_score(rows).std() > .3
+    assert _record_censor_score([{}])[0] == 0.
+
+
+def test_rmst_full_support_transform_and_legacy_grid():
+    from oci.longitudinal.model import ArmScale
+
+    t = torch.arange(4000) % 2
+    y = t.float()
+    scale = ArmScale.from_context(t, y, outcome_type="rmst", rmst_full_support=True)
+    legacy = ArmScale.from_context(t, y, outcome_type="rmst")
+    assert get_preset("SparseTabularCausalPFN")["model"]["rmst_full_support"]
+    torch.testing.assert_close(scale.rate, legacy.rate)
+    grid = torch.linspace(-6., 6., 61)
+    values = scale.bin_values(grid)
+    assert torch.all(values[:, 0] < .001) and torch.all(values[:, -1] > .999)
+    assert torch.all(values.diff(dim=1) > 0.)
+    assert legacy.bin_values(grid)[1, 0] > .70
+    central = grid.abs() <= 4.
+    torch.testing.assert_close(values[:, central], legacy.bin_values(grid)[..., central])
+    targets = torch.tensor([[.001, .001], [.15, .85], [.999, .999]])
+    offsets = scale.to_grid_offsets(targets)
+    assert torch.all(offsets.abs() < 6.)
+    for j in range(2):
+        torch.testing.assert_close(scale.bin_values(offsets[:, j])[j], targets[:, j])
 
 
 def test_censoring_requires_a_recorded_score_and_ignores_missing_values():

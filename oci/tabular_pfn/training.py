@@ -26,7 +26,10 @@ from .model import (
     TabularModelConfig,
     checkpoint_format_version,
 )
-from .outcomes import evaluation_scale, format_monitor_cate, sample_training_role_hints, training_monitor_metrics
+from .outcomes import (
+    SELECTION_METRIC, checkpoint_score, evaluation_scale, format_monitor_cate,
+    sample_training_role_hints, training_monitor_metrics,
+)
 from .prior import DGP_FAMILIES, ROLE_TO_ID, PriorConfig, sample_tabular_study
 
 #: Small-P monitor (runs when the prior has a program library): studies per evaluation and the
@@ -878,6 +881,7 @@ def parameter_group_name(name: str) -> str:
             "outcome_token.",
             "outcome_type_embed.",
             "survival_token_proj.",
+            "rmst_token_proj.",
         )
     ):
         return "study_encoder"
@@ -895,7 +899,7 @@ def parameter_group_name(name: str) -> str:
         )
     ):
         return "column_encoder"
-    if name.startswith(("head.", "arm_cal.", "attn_residual_scale")):
+    if name.startswith(("head.", "arm_cal.", "rmst_cal_proj.", "attn_residual_scale")):
         return "outcome_readout"
     if name.startswith(("role_head.", "mod_screen_head.", "nuis_screen_head.")):
         return "screen_and_role"
@@ -1211,6 +1215,7 @@ def run_tabular_training(
     start_step = 0
     best_cate = float("inf")
     settings = {
+        "selection_metric": SELECTION_METRIC,
         "min_context_size": min_context_size,
         "context_size": context_size,
         "query_size": query_size,
@@ -1226,6 +1231,7 @@ def run_tabular_training(
         cfg = TabularModelConfig(**saved["model"])
         prior = saved_prior_config(saved)
         saved_settings = saved.get("settings", {}) or {}
+        settings["selection_metric"] = saved_settings.get("selection_metric")
         recorded = saved.get("prior_library_sha256", saved_settings.get("prior_library_sha256"))
         if prior.library_path is not None:
             current = _prior_library_sha256(prior)
@@ -1246,7 +1252,12 @@ def run_tabular_training(
                     if "eval_cate_rmse" in line:
                         try:
                             logged = json.loads(line)
-                            val_c = float(logged.get("eval_norm_cate_rmse", logged["eval_cate_rmse"]))
+                            if int(logged.get("step", 0)) > start_step:
+                                continue
+                            val_c = checkpoint_score(
+                                {k[5:]: v for k, v in logged.items() if k.startswith("eval_")},
+                                settings["selection_metric"],
+                            )
                             if math.isfinite(val_c) and val_c < best_cate:
                                 best_cate = val_c
                         except Exception:
@@ -1510,7 +1521,9 @@ def run_tabular_training(
                         seed=(selection_episode_seeds(GRAD_PROBE_SEED_OFFSET + 1)[-1] - 1) // 2,
                     )
                     row.update(flatten_grad_probe_metrics(gp, "eval_grad/"))
-                sel_metric = float(ev.get("norm_cate_rmse", ev["cate_rmse"]))
+                sel_metric = checkpoint_score(ev, settings["selection_metric"])
+                row["eval_selection_score"] = sel_metric
+                row["selection_metric"] = settings["selection_metric"]
                 if sel_metric < best_cate:
                     best_cate = sel_metric
                     settings["best_eval_cate_rmse"] = float(best_cate)

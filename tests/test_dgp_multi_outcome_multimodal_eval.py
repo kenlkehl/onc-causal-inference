@@ -904,12 +904,14 @@ def test_heldout_bench_v2_multi_outcome_tabular_hints_blinding_and_reader(tmp_pa
         X_ctx, X_q, _, _ = featurizer.featurize(inp)
         assert X_ctx.shape[1] >= len(inp.tabular_cols)
         assert X_q.shape == (len(sp.query_ids), X_ctx.shape[1])
-        # Verify documentation_view preserves tabular_cols, outcome_type, event_ctx, role_hint_spec
+        # Shifted histories preserve outcomes and omit the untimed reference table.
         if sp.generator == "longitudinal":
             shifted = documentation_view(inp, "delayed_export")
             assert shifted.outcome_type == inp.outcome_type
-            assert shifted.tabular_cols == inp.tabular_cols
-            assert all(c in shifted.patients.columns for c in inp.tabular_cols)
+            assert shifted.tabular_cols == () and shifted.role_hint_spec is None
+            assert not set(inp.tabular_cols).intersection(shifted.patients.columns)
+            np.testing.assert_equal(shifted.event_ctx, inp.event_ctx)
+            assert documentation_view(inp, "reference").tabular_cols == inp.tabular_cols
         preds.append(
             predict_cohort(
                 ArmMean(),

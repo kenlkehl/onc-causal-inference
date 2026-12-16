@@ -1319,7 +1319,8 @@ class RichRecordsEpisodeStore:
                     source_sha = str(bound["meta"]["source_program_sha256"])
                     kind = "tabular_bound"
                     label = ""
-                sim = simulate_on_records(bound, table, lib_rng, observed_columns=list(table))
+                sim = simulate_on_records(bound, table, lib_rng, observed_columns=list(table),
+                                          include_conversion_effect=True)
             except (BindingError, ProgramError) as exc:
                 failures["binding" if isinstance(exc, BindingError) else "program"] += 1
                 continue
@@ -1331,6 +1332,7 @@ class RichRecordsEpisodeStore:
                 trace["attempts"] = attempt
             return {
                 "true_prop": arrs[0], "p0": arrs[1], "p1": arrs[2],
+                "_conversion_effect": sim["_conversion_effect"],
                 "t": np.asarray(sim["t"], dtype=np.float32), "y": np.asarray(sim["y"], dtype=np.float32),
                 "event": np.asarray(sim["event"], dtype=np.float32) if "event" in sim else None,
                 "outcome_type": str(sim["meta"].get("outcome_type", "binary")),
@@ -1502,6 +1504,7 @@ class RichRecordsEpisodeStore:
                         "t": dgp["t"],
                         "y": dgp["y"],
                         "true_propensity": dgp["true_prop"],
+                        "_conversion_effect": dgp.get("_conversion_effect"),
                         "true_y0": dgp["p0"],
                         "true_y1": dgp["p1"],
                         "true_ite": dgp["p1"] - dgp["p0"],
@@ -1531,6 +1534,7 @@ class RichRecordsEpisodeStore:
                     "y": dgp["y"],
                     "event": dgp.get("event"),
                     "true_propensity": dgp["true_prop"],
+                    "_conversion_effect": dgp.get("_conversion_effect"),
                     "true_y0": dgp["p0"],
                     "true_y1": dgp["p1"],
                     "true_ite": dgp["p1"] - dgp["p0"],
@@ -1615,10 +1619,11 @@ class RichRecordsEpisodeStore:
         if n_tabular_cols > 0 and dgp.get("bound_program") is not None:
             from causal_programs.program import record_role_names
 
-            refs = record_role_names(dgp["bound_program"], is_null_hte=dgp["is_null_hte"])
+            constant = dgp["is_null_hte"]
+            if dgp.get("outcome_type") == "rmst":
+                constant = dgp["rmst"]["effect_structure"] != "heterogeneous"
+            refs = record_role_names(dgp["bound_program"], is_null_hte=constant)
             t_refs, y_refs, e_refs = refs["t"], refs["y"], refs["tau"]
-            if dgp.get("outcome_type") == "rmst" and not dgp["is_null_hte"]:
-                e_refs = e_refs | y_refs
             for j_col, col_name in enumerate(revealed):
                 in_t = col_name in t_refs
                 in_y = col_name in y_refs
@@ -1775,12 +1780,14 @@ def evaluate_on_rich(model, store: RichRecordsEpisodeStore, *, studies: int, con
     model.eval()
     head = getattr(model, "tabular_head", model)
     device = head.centers.device
-    sq_cate, sq_zero, sq_arm, sq_prop, ate_errs, within_rs, n_ctxs = [], [], [], [], [], [], []
+    sq_cate, sq_zero, sq_arm, sq_prop, ate_errs, n_ctxs = [], [], [], [], [], []
     p_all, t_all = [], []
     by_obs: dict[str, list] = {}
     monitor_records = []
     skipped = 0
-    from oci.tabular_pfn.outcomes import cox_arm_log_hazard_centers, evaluation_scale, training_monitor_metrics
+    from oci.tabular_pfn.outcomes import (
+        cox_arm_log_hazard_centers, evaluation_scale, mean_monitor_correlation, training_monitor_metrics,
+    )
 
     for i in range(int(studies)):
         ep = store.sample_episode(2 * (int(seed) + i) + 1, context_size, query_size, device, **dict(episode_kwargs))
@@ -1838,12 +1845,7 @@ def evaluate_on_rich(model, store: RichRecordsEpisodeStore, *, studies: int, con
         ate_errs.append(float(pred_ite.mean() - true_ite.mean()) ** 2)
         p_all.append(pred_ite)
         t_all.append(true_ite)
-        if float(true_ite.std()) > 1e-5:
-            r = float(np.corrcoef(pred_ite, true_ite)[0, 1]) if float(pred_ite.std()) > 1e-5 else 0.0
-            if not math.isfinite(r):
-                r = 0.0
-            within_rs.append(r)
-        by_obs.setdefault(ep["meta"]["obs_mode"], []).append(err)
+        by_obs.setdefault(ep["meta"]["obs_mode"], []).append(monitor_records[-1])
     if was_training:
         model.train()
     if not sq_cate:
@@ -1863,11 +1865,18 @@ def evaluate_on_rich(model, store: RichRecordsEpisodeStore, *, studies: int, con
         "cate_rmse": rmse(sq_cate),
         "zero_cate_rmse": rmse(sq_zero),
         "arm_mean_cate_rmse": rmse(sq_arm),
-        "within_r": float(np.mean(within_rs)) if within_rs else 0.0,
+        "within_r": mean_monitor_correlation(monitor_records),
         "pool_r": pool_r,
         "prop_rmse": rmse(sq_prop),
         "ate_rmse": float(np.sqrt(np.mean(ate_errs))),
-        "by_obs_mode": {k: rmse(v) for k, v in sorted(by_obs.items())},
+        "by_obs_mode": {
+            k: {
+                "studies": len(v),
+                "cate_rmse": rmse([(r["pred_ite"] - r["true_ite"]) ** 2 for r in v]),
+                "within_r": mean_monitor_correlation(v),
+            }
+            for k, v in sorted(by_obs.items())
+        },
         "eval_seed": int(seed),
     }
     out_eval.update(training_monitor_metrics(monitor_records))

@@ -163,11 +163,13 @@ def sample_followup(eta, effect, treatment, params, rng, *, censor_score=None):
     return observe(t, c, params["horizon_days"])
 
 
-def observed_censor_score(x, missing=None, roles=None):
-    """Use displayed baseline values only, including any measurement error or missingness.
+def observed_censor_score(x, missing=None, roles=None, *, reference=None):
+    """Dropout driver from observed baseline measurements on comparable scales.
 
-    Pick up to four prognostic columns by structural role when available. The values of
-    other patients, the treatment and the outcome never enter a patient's score.
+    Source training generators calibrate their synthetic population before the
+    split. For validation, pass an independent, column-aligned reference draw
+    so that adding patients never changes another patient's score. Masked
+    values, treatment and outcomes never contribute to the calibration.
     """
     x = np.asarray(x)
     if x.ndim != 2 or not x.shape[1]:
@@ -178,26 +180,35 @@ def observed_censor_score(x, missing=None, roles=None):
     display = x[:, idx].astype(np.float64)
     if missing is not None:
         display[np.asarray(missing)[:, idx] > 0] = np.nan
-    return np.where(np.isfinite(display), np.tanh(display), 0.).sum(axis=1) / np.sqrt(len(idx))
+    ref = display if reference is None else np.asarray(reference)[:, idx].astype(np.float64)
+    ok = np.isfinite(ref)
+    counts = np.maximum(1, ok.sum(axis=0))
+    center = np.where(ok, ref, 0.).sum(axis=0) / counts
+    sd = np.sqrt((np.where(ok, ref - center, 0.) ** 2).sum(axis=0) / counts)
+    # A singleton cannot define its own reference distribution.
+    z = (display - np.where(sd > 1e-8, center, 0.)) / np.where(sd > 1e-8, sd, 1.)
+    return np.where(np.isfinite(display), np.tanh(z), 0.).sum(axis=1) / np.sqrt(len(idx))
 
 
-def _recompute_rmst_roles(roles: np.ndarray, *, is_null_hte: bool) -> np.ndarray:
-    """Map source roles to candidate structural roles for absolute RMST benefit.
+def _recompute_rmst_roles(roles, *, constant_coefficient, baseline_roles=None):
+    """Use the shared treatment, baseline prognosis and coefficient ontology.
 
-    Role IDs follow ``oci.tabular_pfn.prior.ROLE_NAMES``:
-    ``0=noise, 1=instrument, 2=prognostic, 3=confounder, 4=modifier, 5=dual_role``.
-    Under any nonzero hazard treatment contrast, ``m_1(eta, effect) - m_0(eta, 0)`` varies
-    nonlinearly with baseline risk ``eta``, so prognostic (2) and confounder (3) variables
-    also modify absolute RMST benefit (becoming 4 and 5 respectively). Under an exact null
-    RMST effect, modifiers (4) are inactive on CATE and dual-role (5) variables are confounders.
+    A common log HR can yield heterogeneous days gained. Only actual changes
+    to the hazard coefficient warrant structural modifier labels. Removing
+    that slot restores the original assignment and baseline memberships.
     """
     out = np.asarray(roles, dtype=np.int64).copy()
-    if is_null_hte:
-        out = np.where(out == 5, 3, out)
-        out = np.where(out == 4, 0, out)
-    else:
-        out = np.where(out == 3, 5, out)
-        out = np.where(out == 2, 4, out)
+    if not constant_coefficient:
+        return out
+    if baseline_roles is not None:
+        baseline = np.asarray(baseline_roles, dtype=np.int64)
+        if baseline.shape != out.shape or not np.isin(baseline, [0, 1, 2, 3]).all():
+            raise ValueError("Expected one baseline role (0–3) per source feature")
+        return baseline.copy()
+    # Legacy generators have already removed modifiers for a constant
+    # coefficient. Older inputs may only carry the coarse six-class labels.
+    out[out == 5] = 3
+    out[out == 4] = 0
     return out
 
 
@@ -223,6 +234,10 @@ def simulate_study(study, rng, *, params=None, normalized=False, censor_score=No
         score = np.asarray(study["true_y0"], dtype=float)
         contrast = np.asarray(study["true_y1"], dtype=float) - score
 
+    if study.get("_conversion_effect") is not None:
+        contrast = np.asarray(study["_conversion_effect"], dtype=np.float64)
+        if contrast.shape != score.shape or not np.isfinite(contrast).all():
+            raise ValueError("Expected one finite source treatment coefficient per patient")
     source_is_null = bool(meta.get("is_null_hte", False))
     # Fixed transformations avoid changing a patient's truth with the query mix.
     eta = 2.5 * np.tanh(score / 3.)
@@ -257,7 +272,10 @@ def simulate_study(study, rng, *, params=None, normalized=False, censor_score=No
            "true_y1": (m1 / unit).astype(cast), "true_ite": ((m1 - m0) / unit).astype(cast), "meta": meta}
     if "roles" in study and study["roles"] is not None:
         meta["source_roles_present"] = True
-        out["roles"] = _recompute_rmst_roles(study["roles"], is_null_hte=is_null_rmst)
+        out["roles"] = _recompute_rmst_roles(
+            study["roles"], constant_coefficient=params["effect_structure"] != "heterogeneous",
+            baseline_roles=meta.get("baseline_roles"),
+        )
         for code, name in enumerate(("n_inst", "n_prog", "n_conf", "n_mod", "n_dual"), 1):
             meta[name] = int(np.sum(out["roles"] == code))
         meta["n_active"] = int(np.sum(out["roles"] >= 2))

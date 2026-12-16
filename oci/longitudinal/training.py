@@ -857,9 +857,7 @@ def _aggregate_eval(records):
     arm_errors = np.concatenate([r["arm_err"] for r in records])
     arm_mean_errs = np.concatenate([r["arm_mean_err"] for r in records])
     ate_errs = np.array([float(np.mean(r["pred_ite"]) - np.mean(r["true_ite"])) for r in records])
-    within_corrs = [
-        c for r in records if (c := _safe_corr(r["pred_ite"], r["true_ite"], pearsonr)) is not None
-    ]
+    from oci.tabular_pfn.outcomes import mean_monitor_correlation
     prop_errs = [r["prop_err"] for r in records if r["prop_err"] is not None]
     out = dict(
         studies=len(records),
@@ -870,7 +868,7 @@ def _aggregate_eval(records):
         ate_bias=float(np.mean(ate_errs)),
         cate_pearson=_safe_corr(pred_ites, true_ites, pearsonr),
         cate_spearman=_safe_corr(pred_ites, true_ites, spearmanr),
-        mean_within_study_cate_pearson=float(np.mean(within_corrs)) if within_corrs else None,
+        mean_within_study_cate_pearson=mean_monitor_correlation(records),
         arm_mean_cate_rmse=float(np.sqrt(np.mean(arm_mean_errs**2))),
         zero_cate_rmse=float(np.sqrt(np.mean(true_ites**2))),
     )

@@ -125,6 +125,7 @@ class TabularModelConfig:
     # All default to off/legacy so archived binary checkpoints load with strict=True unchanged.
     enable_multi_outcome: bool = False
     enable_rmst: bool = False
+    rmst_full_support: bool = False  # preserve the grid of existing checkpoints
     enable_role_hints: bool = False
     cate_loss_normalize: bool = False
     cate_loss_type: str = "mse"  # "mse" | "rmse_mse" | "huber_mse"
@@ -1465,7 +1466,8 @@ class SparseTabularCausalPFN(nn.Module):
             y_km_arm = y_raw
             if otype == "rmst":
                 y_km_arm = rmst_working_time(t_f, y_raw, ev_f)
-            scale = ArmScale.from_context(t_f, y_km_arm, outcome_type=otype, event=ev_f)
+            scale = ArmScale.from_context(t_f, y_km_arm, outcome_type=otype, event=ev_f,
+                                          rmst_full_support=self.cfg.rmst_full_support)
             rh = normalize_role_hints_tensor(role_hints, p, device=X_ctx.device)
 
             H_na: torch.Tensor | None = None

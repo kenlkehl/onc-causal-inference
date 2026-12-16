@@ -89,9 +89,12 @@ from oci.tabular_pfn.model import (
     _x2_valid_columns,
 )
 from oci.tabular_pfn.outcomes import (
+    SELECTION_METRIC,
     breslow_cumulative_hazard,
+    checkpoint_score,
     evaluation_scale,
     format_monitor_cate,
+    format_monitor_correlation,
     training_monitor_metrics,
     cox_working_weights,
     nelson_aalen_cumulative_hazard,
@@ -2055,7 +2058,8 @@ class MultimodalTabularPFN(nn.Module):
             y_km_arm = y_raw
             if otype == "rmst":
                 y_km_arm = rmst_working_time(t_f, y_raw, ev_f)
-            scale = ArmScale.from_context(t_f, y_km_arm, outcome_type=otype, event=ev_f)
+            scale = ArmScale.from_context(t_f, y_km_arm, outcome_type=otype, event=ev_f,
+                                          rmst_full_support=cfg.rmst_full_support)
 
             rh: torch.Tensor | None = None
             if role_hints is not None and p > 0:
@@ -3605,6 +3609,7 @@ def _mixed_episode_worker(job):
             held_out=held_out,
             library=library,
             library_prob=library_prob if library is not None else 0.0,
+            include_conversion_effect=True,
             include_extra_tabular=include_extra_tabular,
             role_hint_prob=role_hint_prob,
         )
@@ -3876,20 +3881,15 @@ def _harness_summary(records: list[dict]) -> dict:
 
 
 def _record_censor_score(rows):
-    """Baseline record volume in the observed modalities only."""
-    counts = [len(row["notes"]) if row.get("notes") is not None else 0 for row in rows]
-    return np.log1p(counts) - np.log(12.)
+    """Patient-local utilization in visible modalities, including structured-only views."""
+    def score(row):
+        notes = row.get("notes")
+        if notes:
+            return np.log1p(len(notes)) - np.log(12.)
+        counts = sum(len(row.get(k) or ()) for k in ("encounters", "labs", "vitals", "pros"))
+        return np.log1p(counts) - np.log(24.) if counts else 0.
 
-
-def _rmst_record_hints(prov, conv, seed):
-    """Assign simulated hints on the same effect scale as the tabular sampler."""
-    if "extra_tabular_role_hints" not in prov or "extra_tabular_roles" not in prov:
-        return prov.get("extra_tabular_role_hints")
-    from causal_programs.rmst import _recompute_rmst_roles
-
-    roles = _recompute_rmst_roles(prov["extra_tabular_roles"], is_null_hte=conv["meta"]["is_null_hte"])
-    # The independent indicator for providing hints was sampled during record generation.
-    return sample_training_role_hints(roles, np.random.default_rng(seed), prob=1.0)
+    return np.asarray([score(row) for row in rows])
 
 
 @torch.inference_mode()
@@ -4030,6 +4030,7 @@ def evaluate_multimodal_pfn(
                         {
                             "t": t_all,
                             "y": y_all,
+                            "_conversion_effect": prov.get("_conversion_effect"),
                             "true_y0": y0_all,
                             "true_y1": y1_all,
                             "true_ite": y1_all - y0_all,
@@ -4076,6 +4077,7 @@ def evaluate_multimodal_pfn(
                             "t": t_all,
                             "y": y_all,
                             "event": ev_all,
+                            "_conversion_effect": prov.get("_conversion_effect"),
                             "true_y0": y0_all,
                             "true_y1": y1_all,
                             "true_ite": y1_all - y0_all,
@@ -4116,8 +4118,6 @@ def evaluate_multimodal_pfn(
             et_all = prov.get("extra_tabular")
             et_m_all = prov.get("extra_tabular_M")
             et_rh = prov.get("extra_tabular_role_hints") if eval_role_hint_prob > 0.0 else None
-            if ep_otype == "rmst" and et_rh is not None and prov.get("outcome_type") != "rmst":
-                et_rh = _rmst_record_hints(prov, conv, [seed, int(step_meta), 0x48494E54])
             rec = _score_multimodal_pfn_episode(
                 model,
                 rows,
@@ -4753,6 +4753,7 @@ def train_multimodal_pfn(
             "prior_library": str(library_path) if library_path is not None else None,
             "prior_library_sha256": library_sha,
             "stream_b_library_prob": float(stream_b_library_prob),
+            "selection_metric": SELECTION_METRIC,
             "best_eval_cate_rmse": best_eval_cate,
         }
         if rich_cache_dir is not None:
@@ -5099,7 +5100,8 @@ def train_multimodal_pfn(
             "ate_rmse": ev.get("ate_rmse"),
         }
         out.update({k: v for k, v in ev.items()
-                    if k.startswith("norm_") or k in ("by_outcome_type", "by_rmst_horizon_days")})
+                    if k.startswith("norm_") or k in ("by_outcome_type", "by_rmst_horizon_days",
+                                                               "macro_relative_cate_rmse")})
         return out
 
     def _run_dual_eval(cur_step: int, elapsed_s: float) -> dict:
@@ -5205,13 +5207,13 @@ def train_multimodal_pfn(
             _release_host_memory()
         if dev.type == "cuda":
             torch.cuda.empty_cache()
-        # Preserve the stream weights while comparing continuous outcomes in
-        # context SD units. The original binary-only monitors report raw RMSE.
+        # Apply the endpoint-balanced score within each participating stream.
+        # Older resumes retain their original checkpoint comparison metric.
         monitors = [r for r in (long_ev, v23_ev) if r is not None]
         if not monitors and rich_ev is not None and rich_ev.get("cate_rmse") is not None:
             monitors = [rich_ev]
         sel_cate = (
-            float(np.mean([r.get("norm_cate_rmse", r["cate_rmse"]) for r in monitors]))
+            float(np.mean([checkpoint_score(r, settings.get("selection_metric")) for r in monitors]))
             if monitors else None
         )
         long_get = long_ev.get if long_ev is not None else (lambda _k, _d=None: None)
@@ -5227,19 +5229,21 @@ def train_multimodal_pfn(
             "eval_risk_rmse": long_get("risk_rmse"),
             "eval_prop_rmse": long_get("propensity_rmse"),
             "tab_cate_rmse": tab_ev["cate_rmse"] if tab_ev else None,
-            "tab_within_r": tab_ev.get("within_study_cate_pearson") if tab_ev else None,
+            "tab_within_r": tab_ev.get("measured_within_r") if tab_ev else None,
             "tab_role_auroc": tab_ev.get("role_signal_auroc") if tab_ev else None,
             "v23_cate_rmse": v23_ev["cate_rmse"] if v23_ev else None,
             "v23_within_r": v23_ev["within_r"] if v23_ev else None,
             "v23_pool_r": v23_ev["pool_r"] if v23_ev else None,
             "v23_prop_rmse": v23_ev["prop_rmse"] if v23_ev else None,
             "v23_ate_rmse": v23_ev["ate_rmse"] if v23_ev else None,
+            "selection_metric": settings.get("selection_metric"),
             "selection_cate_rmse": sel_cate,
         }
         for label, metrics in (("eval", long_ev), ("tab", tab_ev), ("v23", v23_ev), ("rich", rich_ev)):
             if metrics and "norm_cate_rmse" in metrics:
                 ev_rec.update({f"{label}_{k}": v for k, v in metrics.items()
-                               if k.startswith("norm_") or k in ("by_outcome_type", "by_rmst_horizon_days")})
+                               if k.startswith("norm_") or k in ("by_outcome_type", "by_rmst_horizon_days",
+                                                               "macro_relative_cate_rmse")})
         if rich_ev is not None:
             ev_rec.update({
                 "rich_cate_rmse": rich_ev["cate_rmse"],
@@ -5256,7 +5260,7 @@ def train_multimodal_pfn(
             mf.write(json.dumps(ev_rec) + "\n")
         v23_str = (
             f" | {format_monitor_cate(v23_ev, 'v23_')} "
-            f"v23_wr={ev_rec['v23_within_r'] or 0.0:+.3f} "
+            f"v23_wr={format_monitor_correlation(ev_rec['v23_within_r'])} "
             f"v23_prop={ev_rec['v23_prop_rmse'] or 0.0:.4f}"
             if v23_ev is not None
             else ""
@@ -5264,14 +5268,14 @@ def train_multimodal_pfn(
         if rich_ev is not None and rich_ev.get("cate_rmse") is not None:
             v23_str += (
                 f" | {format_monitor_cate(rich_ev, 'rich_')} "
-                f"rich_wr={rich_ev.get('within_r') or 0.0:+.3f}"
+                f"rich_wr={format_monitor_correlation(rich_ev.get('within_r'))}"
             )
         if large_ev is not None:
             v23_str += (f" | {format_monitor_cate(large_ev, 'eval_large_')}"
                         f" eval_large_mean_n_ctx={large_ev['mean_n_ctx']}")
         long_str = (
             f"{format_monitor_cate(long_ev, 'long_')} "
-            f"within_r={ev_rec['eval_within_r'] or 0.0:+.3f} "
+            f"within_r={format_monitor_correlation(ev_rec['eval_within_r'])} "
             f"{'norm_ate' if 'norm_ate_rmse' in long_ev else 'ate'}="
             f"{long_ev.get('norm_ate_rmse', long_ev['ate_rmse']):.4f} "
             f"prop={ev_rec['eval_prop_rmse'] or 0.0:.4f} | "
@@ -5282,7 +5286,7 @@ def train_multimodal_pfn(
             f"[multimodal_pfn eval step={cur_step}] "
             f"{long_str}"
             f"{format_monitor_cate(tab_ev, 'tab_')} "
-            f"tab_wr={ev_rec['tab_within_r'] or 0.0:+.3f} "
+            f"tab_wr={format_monitor_correlation(ev_rec['tab_within_r'])} "
             f"role_auc={ev_rec['tab_role_auroc'] or 0.0:.4f}"
             f"{v23_str} "
             f"({ev_rec['eval_time_s']:.1f}s)",
@@ -5718,6 +5722,7 @@ def train_multimodal_pfn(
                                     "t": t_all,
                                     "y": y_all,
                                     "event": ev_all,
+                                    "_conversion_effect": prov.get("_conversion_effect"),
                                     "true_y0": y0_all,
                                     "true_y1": y1_all,
                                     "true_ite": y1_all - y0_all,
@@ -5774,6 +5779,7 @@ def train_multimodal_pfn(
                                 {
                                     "t": t_all,
                                     "y": y_all,
+                                    "_conversion_effect": prov.get("_conversion_effect"),
                                     "true_y0": y0_all,
                                     "true_y1": y1_all,
                                     "true_ite": y1_all - y0_all,
@@ -5833,8 +5839,6 @@ def train_multimodal_pfn(
                         if model.tabular_head.cfg.enable_role_hints
                         else None
                     )
-                    if mm_otype == "rmst" and mm_rh is not None and prov.get("outcome_type") != "rmst":
-                        mm_rh = _rmst_record_hints(prov, conv, [seed, step, micro_idx, 0x48494E54])
                     detach_head_now = bool(
                         detach_head_on_notes_only and mm_notes_only and not cur_head_frozen
                     )

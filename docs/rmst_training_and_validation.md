@@ -4,6 +4,8 @@ Each multi-outcome preset trains one model across binary, continuous and time-to
 
 The experimental survival target is **expected days gained through a prespecified horizon**. For overall survival with treatment initiation as day zero, 20 days at a 365-day horizon means an estimated 20 additional days alive during the first year for patients with this profile. The endpoint must describe one absorbing event. Competing risks, recurrent events and delayed entry need separate designs.
 
+**Does prediction assume proportional hazards?** The predicted benefit allows treatment effects that change over time, including crossing survival curves. A proportional hazards approximation enters one part of the input processing. When follow-up ends early, the model estimates remaining time using a shared prognostic score and a separate baseline curve in each arm. This can introduce error when a predictor’s effect changes with time or differs by arm. Simulations supply the exact restricted means used as training targets.
+
 ## Target and observations
 
 For treatment arm `a` and horizon `h`, the oracle computes
@@ -15,9 +17,11 @@ benefit(x, h) = m_1(x, h) − m_0(x, h)
 
 Positive benefit favors treatment. The oracle conditions on the simulator's full baseline state. Some settings hide part of that state from the model. The simulator stores both arm means and their difference as `true_y0`, `true_y1` and `true_ite`. It computes them before drawing observed follow-up. Each context patient supplies treatment, observed time `min(T, C, h)` and an event flag equal to one when `T <= C` and `T <= h`. A patient censored at day 60 contributes 60 days of known event-free follow-up. Their remaining survival through the horizon is unknown.
 
-[The simulator](../causal_programs/rmst.py) samples exponential and Weibull proportional hazards and piecewise exponential hazards with delayed, waning or crossing effects. It integrates the piecewise curves analytically and the Weibull curves numerically. Training reuses round 1 pretreatment covariates and assignment, transforming the prognostic log odds and the treatment log-odds contrast into bounded log-hazard scores. Multimodal validation draws its own prognostic and treatment functions. Validation also varies change times and allows the baseline hazard to change at the breakpoint. Both use the same integration and observation code.
+[The simulator](../causal_programs/rmst.py) samples exponential and Weibull proportional hazards and piecewise exponential hazards with delayed, waning or crossing effects. It integrates the piecewise curves analytically and the Weibull curves numerically. Training reuses round 1 pretreatment covariates and assignment, transforming baseline risk and the simulator’s treatment coefficient into bounded log-hazard scores. For a binary source the coefficient comes from the treatment equation before risk clipping. A fixed scale factor converts it to logit-sized units using the derivative at control risk 0.5. This keeps the coefficient independent of a patient’s baseline risk when the source equation specifies a constant treatment effect. Multimodal validation draws its own prognostic and treatment functions. Validation also varies change times and allows the baseline hazard to change at the breakpoint. Both use the same integration and observation code.
 
-For the training prior, programs with exactly equal arm means keep a zero effect. For source studies marked as having a homogeneous effect with a nonzero contrast, a fair coin chooses between an exact zero and a common nonzero log-hazard shift with random sign and magnitude from 0.15 to 0.80. Under exponential and Weibull hazards this gives a constant hazard ratio. Under piecewise laws the same shift applies across patients within each time segment, with the specified temporal pattern. Baseline prognosis can change the number of days gained even when all patients have the same hazard ratio. Each draw records the hazard effect structure and recomputes heterogeneity, candidate modifier roles and the null flag on the RMST scale.
+For the training prior, programs with exactly equal arm means keep a zero effect. For source studies marked as having a homogeneous effect with a nonzero contrast, a fair coin chooses between an exact zero and a common nonzero log-hazard shift with random sign and magnitude from 0.15 to 0.80. Under exponential and Weibull hazards this gives a constant hazard ratio. Under piecewise laws the same shift applies across patients within each time segment, with the specified temporal pattern. Baseline prognosis can change the number of days gained even when all patients have the same hazard ratio. Each draw measures heterogeneity and the null flag in days. Variable roles describe the equations. A prognostic variable earns a modifier label only if it also enters the treatment coefficient. For a common coefficient, overlapping predictors retain their assignment and prognostic roles.
+
+Covariate-dependent dropout uses up to four observed baseline features after centering and scaling, with missing measurements contributing zero. Synthetic training calibrates the scores when constructing the study. Tabular validation calibrates them on 1,024 independent patients from the same program and aligns columns by name. Record-based training uses visible utilization and can use structured event counts when notes are absent.
 
 [The validation design](../benchmarks/rmst_validation.json) crosses 180, 365 and 730 days with the five event patterns and five follow-up processes. These cover complete observation to the horizon, staggered administrative cutoff, independent dropout, arm-dependent dropout and dropout depending on arm and recorded baseline features. Each three-draw block covers all horizons. A complete cycle covers 75 combinations. Shorter schedules sample a subset. Draws at different horizons generally represent different studies.
 
@@ -32,6 +36,8 @@ The model sees follow-up as a fraction of the horizon, event status and whether 
 
 The resulting time is an input feature. Conditional independence of event and censoring times alone cannot guarantee accurate imputation. A shared risk score may miss time-varying effects or treatment interactions. In a [randomized synthetic example](../tests/test_rmst.py) with 100,000 patients, a delayed interaction started at day 90. A score correct for controls missed the interaction. Only 0.02% of one treated subgroup reached day 365 and mean imputed time exceeded the subgroup truth by 89 days. This example measures the working feature before PFN training. For background, see [Modeling restricted mean survival time under general censoring mechanisms](https://pmc.ncbi.nlm.nih.gov/articles/PMC5565738/).
 
+For each arm the RMST histogram retains its central resolution within four logit units of the context estimate. Its two tails extend to at least −7 and +7 logits, so a high-survival arm can still represent a patient with poor prognosis. The checkpoint stores the grid setting.
+
 The calibration head receives each arm’s early censoring rate and fraction at risk at the horizon. The network learns the two oracle means and their contrast in fractions of the horizon. The auxiliary treatment-effect loss also uses the oracle contrast. The output reports both arm means, their difference and arm-level distribution standard deviations in days. The standard deviations describe model spread and have no coverage guarantee. The day count sets the scale. There is no separate calendar-duration token or constraint that predictions across horizons form one survival curve.
 
 A **training checkpoint** saves learned parameters, optimizer state and progress for a run. The round 1 binary checkpoint remains a reference for binary performance. The multi-outcome presets include an RMST outcome embedding and require a fresh training run and output directory. A preset or a file of oracle labels contains no trained weights. Start with fresh optimizer state when training is authorized. The two method lists expect `checkpoint.pt` in the corresponding preset-named run directories.
@@ -44,6 +50,8 @@ binary effects as risk differences, continuous effects in context outcome standa
 and RMST effects as fractions of each horizon. The raw pooled `cate_rmse` field combines
 different units and serves only for log compatibility. Use the endpoint summaries for
 clinical interpretation.
+
+When selecting a best checkpoint, the score `macro_relative_cate_rmse` gives each endpoint equal weight. For each endpoint, average the mean squared errors of individual studies equally, then take the square root. Divide this error by the error of a zero-effect predictor calculated the same way. A score below 1 beats zero on average when all denominators are usable. If an entire endpoint has a zero-predictor error of 0.0001 or less, use its normalized absolute RMSE and mark the relative value undefined. The monitor logs the denominator for each endpoint. Resuming a checkpoint retains its original selection rule. The round 1 preset uses the final checkpoint for evaluation.
 
 For RMST, `cate_rmse_days` converts each study's error to days before pooling.
 `mean_true_ite_sd_days` and `mean_pred_ite_sd_days` average the within-study standard
@@ -61,10 +69,12 @@ weight to each such study. A nearly constant prediction scores zero when the
 true effect varies. When no studies qualify, correlation and pooled heterogeneity
 skill are undefined. Their values are null in the nested summaries and the
 numeric training log omits those keys. `constant_effect_studies` counts the
-remaining studies. On these controls, `false_het_sd_days` measures the mean
-within-study spread in predicted benefit. Smaller values indicate less spurious
-variation. Earlier log files can show zero for a group with no qualifying studies.
-Top-level tabular correlations retain the structural grouping for comparability.
+remaining studies. On these controls, `false_het_sd` measures mean within-study
+spread in predicted benefit. `norm_false_het_sd` reports it in normalized units
+and `false_het_sd_days` reports RMST spread in days. Smaller values indicate less
+spurious variation. Use `measured_within_r` to combine studies with measurable
+variation across endpoints. The tabular `within_study_cate_pearson` also
+reports the separate structural grouping.
 
 ## Generate validation labels
 

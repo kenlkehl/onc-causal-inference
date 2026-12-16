@@ -833,9 +833,10 @@ class ArmScale:
     global_mean: torch.Tensor | None = None
     global_sd: torch.Tensor | None = None
     arm_offsets: torch.Tensor | None = None
+    rmst_full_support: bool = False
 
     @classmethod
-    def from_context(cls, t, y, *, outcome_type: str = "binary", event=None):
+    def from_context(cls, t, y, *, outcome_type: str = "binary", event=None, rmst_full_support=False):
         from oci.tabular_pfn.outcomes import (
             cox_arm_log_hazard_centers,
             normalize_outcome_type,
@@ -861,7 +862,8 @@ class ArmScale:
                     arm_sds.append(y_f[sel].std(unbiased=False).clamp_min(0.05))
                 else:
                     arm_sds.append(g_sd)
-            return cls(rates, torch.stack(arm_sds), counts, outcome_type=otype)
+            return cls(rates, torch.stack(arm_sds), counts, outcome_type=otype,
+                       rmst_full_support=rmst_full_support)
         if otype == "continuous":
             y_f = y.float()
             g_mean = y_f.mean()
@@ -910,10 +912,22 @@ class ArmScale:
             arm_offsets=arm_centers,
         )
 
+    def _rmst_tail_factors(self):
+        """Keep central offsets in logit units. Stretch each outer two units
+        of the six-unit grid enough to reach at least logits -7 and +7.
+        """
+        logits = self.rate.logit()
+        return ((3. + logits) / 2.).clamp_min(1.), ((3. - logits) / 2.).clamp_min(1.)
+
     def to_grid_offsets(self, targets):
         """Map arm targets ``(..., 2)`` onto the centered ``[-6, +6]`` sinh histogram grid."""
         if self.outcome_type in ("binary", "rmst"):
-            return torch.logit(targets, eps=1e-6) - self.rate.logit()
+            delta = torch.logit(targets, eps=1e-6) - self.rate.logit()
+            if self.outcome_type == "rmst" and self.rmst_full_support:
+                left, right = self._rmst_tail_factors()
+                return (delta.clamp(-4., 4.) + (delta + 4.).clamp_max(0.) / left
+                        + (delta - 4.).clamp_min(0.) / right)
+            return delta
         center = self.rate if self.center is None else self.center
         g_scale = self.rate.new_ones(()) if self.grid_scale is None else self.grid_scale
         return (targets - center) / g_scale.clamp_min(1e-6)
@@ -921,7 +935,12 @@ class ArmScale:
     def bin_values(self, centers):
         """Map centered histogram bin centers ``(B,)`` back to arm target units ``(2, B)``."""
         if self.outcome_type in ("binary", "rmst"):
-            return (self.rate.logit()[:, None] + centers[None, :]).sigmoid()
+            offsets = centers[None, :]
+            if self.outcome_type == "rmst" and self.rmst_full_support:
+                left, right = self._rmst_tail_factors()
+                offsets = (offsets.clamp(-4., 4.) + (offsets + 4.).clamp_max(0.) * left[:, None]
+                           + (offsets - 4.).clamp_min(0.) * right[:, None])
+            return (self.rate.logit()[:, None] + offsets).sigmoid()
         center = self.rate if self.center is None else self.center
         g_scale = self.rate.new_ones(()) if self.grid_scale is None else self.grid_scale
         return center[:, None] + g_scale * centers[None, :]

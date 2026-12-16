@@ -681,7 +681,7 @@ def _finalize_outcomes(
     rng: np.random.Generator,
     *,
     force_scale: str | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, str]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, str, np.ndarray]:
     """Calibrate propensity, control outcome, and treatment effect (logOR or bounded RD)."""
     n_total = len(t_signal)
     # Occasional unconfounded / RCT-like studies (matching synthetic_data/longitudinal.py)
@@ -735,7 +735,21 @@ def _finalize_outcomes(
     t_obs = (rng.random(n_total) < true_prop).astype(np.float32)
     p_obs = np.where(t_obs > 0.5, true_y1, true_y0)
     y_obs = (rng.random(n_total) < p_obs).astype(np.float32)
-    return t_obs, y_obs, true_prop, true_y0, true_y1, true_ite, scale_mode
+    # Secondary outcomes need the structural coefficient before clipping a
+    # bounded risk difference. Scale at risk .5 to express it in logit units.
+    coefficient = 4. * rd if scale_mode == "RD" else tau_logit
+    return t_obs, y_obs, true_prop, true_y0, true_y1, true_ite, scale_mode, coefficient
+
+
+def _assignment_roles(roles: np.ndarray, true_prop: np.ndarray) -> np.ndarray:
+    """Remove assignment membership when the treatment equation is disabled.
+
+    Apply this after generating the displayed columns. The measurement process
+    must be identical whether or not the caller requests role supervision.
+    """
+    if np.ptp(true_prop) == 0:
+        return np.array([0, 0, 2, 2, 4, 4], dtype=np.int64)[roles]
+    return roles
 
 
 def _pad_with_noise_proxies_and_instruments(
@@ -1055,13 +1069,14 @@ def _sample_sparse_oci(
     X_full, _, roles_full, t_signal = _pad_with_noise_proxies_and_instruments(
         X_core_obs, bin_core, roles_core, t_signal, p, prior, rng
     )
-    t_obs, y_obs, true_prop, true_y0, true_y1, true_ite, scale_mode = _finalize_outcomes(
+    t_obs, y_obs, true_prop, true_y0, true_y1, true_ite, scale_mode, coefficient = _finalize_outcomes(
         t_signal, y_base, ht_part, not is_null_hte, prior, rng
     )
     X_obs, M, roles_full, miss_mode = _inject_missingness_and_3state(
         X_full, y_base, roles_full, prior, rng
     )
 
+    roles_full = _assignment_roles(roles_full, true_prop)
     perm = rng.permutation(X_obs.shape[1])
     return {
         "X": X_obs[:, perm],
@@ -1072,6 +1087,7 @@ def _sample_sparse_oci(
         "true_y0": true_y0,
         "true_y1": true_y1,
         "true_ite": true_ite,
+        "_conversion_effect": coefficient,
         "roles": roles_full[perm],
         "meta": {
             "family": "sparse_oci",
@@ -1267,13 +1283,14 @@ def _sample_reequation_calc(
     X_full, _, roles_full, t_signal = _pad_with_noise_proxies_and_instruments(
         X_core, bin_core, roles_core, t_signal, p, prior, rng, allow_extra_instruments=(n_inst == 0)
     )
-    t_obs, y_obs, true_prop, true_y0, true_y1, true_ite, scale_mode = _finalize_outcomes(
+    t_obs, y_obs, true_prop, true_y0, true_y1, true_ite, scale_mode, coefficient = _finalize_outcomes(
         t_signal, y_base, ht_part, not is_null_hte, prior, rng
     )
     X_obs, M, roles_full, miss_mode = _inject_missingness_and_3state(
         X_full, y_base, roles_full, prior, rng
     )
 
+    roles_full = _assignment_roles(roles_full, true_prop)
     perm = rng.permutation(X_obs.shape[1])
     return {
         "X": X_obs[:, perm],
@@ -1284,6 +1301,7 @@ def _sample_reequation_calc(
         "true_y0": true_y0,
         "true_y1": true_y1,
         "true_ite": true_ite,
+        "_conversion_effect": coefficient,
         "roles": roles_full[perm],
         "meta": {
             "family": "reequation_calc",
@@ -1494,13 +1512,14 @@ def _sample_nemotron_design(
         rng,
         allow_extra_instruments=not bool((roles_core == ROLE_TO_ID["instrument"]).any()),
     )
-    t_obs, y_obs, true_prop, true_y0, true_y1, true_ite, scale_mode = _finalize_outcomes(
+    t_obs, y_obs, true_prop, true_y0, true_y1, true_ite, scale_mode, coefficient = _finalize_outcomes(
         t_signal, y_base, ht_part, not is_null_hte, prior, rng
     )
     X_obs, M, roles_full, miss_mode = _inject_missingness_and_3state(
         X_full, y_base, roles_full, prior, rng
     )
 
+    roles_full = _assignment_roles(roles_full, true_prop)
     perm = rng.permutation(X_obs.shape[1])
     return {
         "X": X_obs[:, perm],
@@ -1511,6 +1530,7 @@ def _sample_nemotron_design(
         "true_y0": true_y0,
         "true_y1": true_y1,
         "true_ite": true_ite,
+        "_conversion_effect": coefficient,
         "roles": roles_full[perm],
         "meta": {
             "family": "nemotron_design",
@@ -1701,13 +1721,14 @@ def _sample_tree_subgroup(
     X_full, _, roles_full, t_signal = _pad_with_noise_proxies_and_instruments(
         X_core, bin_core, roles_core, t_signal, p, prior, rng
     )
-    t_obs, y_obs, true_prop, true_y0, true_y1, true_ite, scale_mode = _finalize_outcomes(
+    t_obs, y_obs, true_prop, true_y0, true_y1, true_ite, scale_mode, coefficient = _finalize_outcomes(
         t_signal, y_base, ht_part, not is_null_hte, prior, rng
     )
     X_obs, M, roles_full, miss_mode = _inject_missingness_and_3state(
         X_full, y_base, roles_full, prior, rng
     )
 
+    roles_full = _assignment_roles(roles_full, true_prop)
     perm = rng.permutation(X_obs.shape[1])
     return {
         "X": X_obs[:, perm],
@@ -1718,6 +1739,7 @@ def _sample_tree_subgroup(
         "true_y0": true_y0,
         "true_y1": true_y1,
         "true_ite": true_ite,
+        "_conversion_effect": coefficient,
         "roles": roles_full[perm],
         "meta": {
             "family": "tree_subgroup",
@@ -1947,13 +1969,14 @@ def _sample_causal_scm(
         rng,
         allow_extra_instruments=(n_inst_core == 0),
     )
-    t_obs, y_obs, true_prop, true_y0, true_y1, true_ite, scale_mode = _finalize_outcomes(
+    t_obs, y_obs, true_prop, true_y0, true_y1, true_ite, scale_mode, coefficient = _finalize_outcomes(
         t_signal, y_base, ht_part, not is_null_hte, prior, rng
     )
     X_obs, M, roles_full, miss_mode = _inject_missingness_and_3state(
         X_full, y_base, roles_full, prior, rng
     )
 
+    roles_full = _assignment_roles(roles_full, true_prop)
     perm = rng.permutation(X_obs.shape[1])
     return {
         "X": X_obs[:, perm],
@@ -1964,6 +1987,7 @@ def _sample_causal_scm(
         "true_y0": true_y0,
         "true_y1": true_y1,
         "true_ite": true_ite,
+        "_conversion_effect": coefficient,
         "roles": roles_full[perm],
         "meta": {
             "family": "causal_scm",
@@ -2272,13 +2296,14 @@ def _sample_interacting_clinical(
     X_full, _, roles_full, t_signal = _pad_with_noise_proxies_and_instruments(
         X_core, bin_core, roles_core, t_signal, p, prior, rng
     )
-    t_obs, y_obs, true_prop, true_y0, true_y1, true_ite, scale_mode = _finalize_outcomes(
+    t_obs, y_obs, true_prop, true_y0, true_y1, true_ite, scale_mode, coefficient = _finalize_outcomes(
         t_signal, y_base, ht_part, not is_null_hte, prior, rng
     )
     X_obs, M, roles_full, miss_mode = _inject_missingness_and_3state(
         X_full, y_base, roles_full, prior, rng
     )
 
+    roles_full = _assignment_roles(roles_full, true_prop)
     perm = rng.permutation(X_obs.shape[1])
     return {
         "X": X_obs[:, perm],
@@ -2289,6 +2314,7 @@ def _sample_interacting_clinical(
         "true_y0": true_y0,
         "true_y1": true_y1,
         "true_ite": true_ite,
+        "_conversion_effect": coefficient,
         "roles": roles_full[perm],
         "meta": {
             "family": "interacting_clinical",
@@ -2520,6 +2546,11 @@ def _sample_universal_nonparametric(
         y_drivers = np.concatenate([y_drivers, mod_idx])
     ht_drivers = mod_idx if (is_pure_epi and len(mod_idx) >= 2 and rng.random() < 0.65) else np.concatenate([mod_idx, dual_idx])
 
+    if len(ht_drivers) == len(mod_idx):
+        # Pure epistasis restricted to the modifier block excludes the dual
+        # block from the coefficient but retains it in treatment and prognosis.
+        roles_core[dual_idx] = ROLE_TO_ID["confounder"]
+
     t_mode = "composite_mix" if surface_kind == "higher_order_epistasis" else surface_kind
     y_mode = "composite_mix" if surface_kind == "higher_order_epistasis" else surface_kind
     t_lin = (
@@ -2599,13 +2630,14 @@ def _sample_universal_nonparametric(
     X_full, _, roles_full, t_signal = _pad_with_noise_proxies_and_instruments(
         X_core, bin_core, roles_core, t_signal, p, prior, rng
     )
-    t_obs, y_obs, true_prop, true_y0, true_y1, true_ite, scale_mode = _finalize_outcomes(
+    t_obs, y_obs, true_prop, true_y0, true_y1, true_ite, scale_mode, coefficient = _finalize_outcomes(
         t_signal, y_base, ht_part, not is_null_hte, prior, rng
     )
     X_obs, M, roles_full, miss_mode = _inject_missingness_and_3state(
         X_full, y_base, roles_full, prior, rng
     )
 
+    roles_full = _assignment_roles(roles_full, true_prop)
     perm = rng.permutation(X_obs.shape[1])
     return {
         "X": X_obs[:, perm],
@@ -2616,6 +2648,7 @@ def _sample_universal_nonparametric(
         "true_y0": true_y0,
         "true_y1": true_y1,
         "true_ite": true_ite,
+        "_conversion_effect": coefficient,
         "roles": roles_full[perm],
         "meta": {
             "family": "universal_nonparametric",
@@ -3113,7 +3146,7 @@ def _sample_informative_presence_ehr(
         in_t = c in used_t
         in_y = c in used_y
         in_tau = c in used_tau
-        if in_tau and (in_t or in_y):
+        if in_tau and in_t:
             roles_core[c] = ROLE_TO_ID["dual_role"]
         elif in_tau:
             roles_core[c] = ROLE_TO_ID["modifier"]
@@ -3185,13 +3218,14 @@ def _sample_informative_presence_ehr(
         absent = [b for b in _PRESENCE_BLOCKS if b not in present_blocks]
         column_groups = column_groups + [f"absent:{absent[i % len(absent)]}" for i in range(n_zero_cols)]
         column_groups += ["padding"] * (X_full.shape[1] - len(column_groups))
-    t_obs, y_obs, true_prop, true_y0, true_y1, true_ite, scale_mode = _finalize_outcomes(
+    t_obs, y_obs, true_prop, true_y0, true_y1, true_ite, scale_mode, coefficient = _finalize_outcomes(
         t_signal, y_base, ht_part, not is_null_hte, prior, rng
     )
     X_obs, M, roles_full, miss_mode = _inject_missingness_and_3state(
         X_full, y_base, roles_full, prior, rng, protected=protected
     )
 
+    roles_full = _assignment_roles(roles_full, true_prop)
     perm = rng.permutation(X_obs.shape[1])
     block_meta: dict[str, Any] = {}
     if blocks_mode:
@@ -3209,6 +3243,7 @@ def _sample_informative_presence_ehr(
         "true_y0": true_y0,
         "true_y1": true_y1,
         "true_ite": true_ite,
+        "_conversion_effect": coefficient,
         "roles": roles_full[perm],
         "meta": {
             "family": "informative_presence_ehr",
@@ -3307,7 +3342,8 @@ def convert_study_outcome(
     n = len(t)
     lp0 = np.log(p0 / (1.0 - p0))
     lp1 = np.log(p1 / (1.0 - p1))
-    tau_lat = lp1 - lp0
+    coefficient = study.get("_conversion_effect")
+    tau_lat = lp1 - lp0 if coefficient is None else np.asarray(coefficient, dtype=np.float64)
     meta = dict(study.get("meta", {}))
     is_null = bool(meta.get("is_null_hte", False))
 
@@ -3456,7 +3492,9 @@ def _dispatch_family(
     else:
         study = _sample_sparse_oci(n_total, p, prior, rng)
     otype = sample_outcome_type(prior, rng)
-    return convert_study_outcome(study, otype, rng)
+    study = convert_study_outcome(study, otype, rng)
+    study.pop("_conversion_effect", None)
+    return study
 
 
 def sample_tabular_study(

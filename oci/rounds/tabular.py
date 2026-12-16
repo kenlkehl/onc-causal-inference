@@ -168,6 +168,8 @@ def generate_tabular(
     if paired_log_hr is not None:
         # Baseline log risk is bounded by 2.5. Keep both arms inside the
         # simulator's ±6 bound so clipping cannot change a controlled ratio.
+        if include_role_hints:
+            raise TabularDataError("Paired RMST validation requires identical inputs without role hints")
         if (sealed or split != "val" or not rmst_designs or not np.isfinite(paired_log_hr)
                 or not (0 < abs(paired_log_hr) <= 3.5)
                 or any(d["pattern"] not in ("exponential", "weibull") for d in rmst_designs)):
@@ -205,7 +207,8 @@ def generate_tabular(
                 draw = f"d{k:02d}"
                 base_draw = k // copies
                 seed = prior_round_seed(entropy, round_number, split, sha, base_draw)
-                study = cp.simulate(record["spec"], pool + n_query, np.random.default_rng(seed))
+                study = cp.simulate(record["spec"], pool + n_query, np.random.default_rng(seed),
+                                    include_conversion_effect=bool(rmst_designs))
                 if rmst_designs:
                     from causal_programs.rmst import draw_parameters, simulate_study
 
@@ -216,7 +219,18 @@ def generate_tabular(
                         # Pair covariates, assignment, baseline hazards, event shocks and censoring.
                         params["controlled_log_hr"] = float(paired_log_hr) if k % 2 else 0.
                         params["pair"] = base_draw
-                    study = simulate_study(study, outcome_rng, params=params)
+                    censor_score = None
+                    if params["censoring"] == "covariate":
+                        from causal_programs.rmst import observed_censor_score
+
+                        reference = cp.simulate(record["spec"], 1024, np.random.default_rng([seed, 0x524546]))
+                        by_name = {name: i for i, name in enumerate(reference["meta"]["column_names"])}
+                        order = [by_name[name] for name in study["meta"]["column_names"]]
+                        censor_score = observed_censor_score(
+                            study["X"], study["M"], reference["roles"][order],
+                            reference=reference["X"][:, order],
+                        )
+                    study = simulate_study(study, outcome_rng, params=params, censor_score=censor_score)
                 elif continuous_designs:
                     from causal_programs.continuous import simulate_study
 

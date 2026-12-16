@@ -74,12 +74,46 @@ def evaluation_scale(outcome_type: str, y_ctx: np.ndarray) -> float:
     return 1.0
 
 
+SELECTION_METRIC = "macro_relative_cate_rmse_v1"
+
+
+def monitor_study_score(record: Mapping[str, Any]) -> dict:
+    """Apply the same outcome-scaled ranking rules as the evaluation harness."""
+    from oci.evaluation.cate_metrics import CohortPrediction, CohortTruth, cohort_metrics
+
+    return cohort_metrics(
+        CohortPrediction("monitor", "pfn", record["pred_ite"]),
+        CohortTruth("monitor", record["true_ite"], outcome_type=record.get("outcome_type", "binary"),
+                    outcome_scale=record.get("outcome_scale", 1.)),
+    )
+
+
+def mean_monitor_correlation(records) -> float | None:
+    values = [s["pearson"] for r in records if not (s := monitor_study_score(r))["null_cohort"]]
+    return float(np.mean(values)) if values else None
+
+
+def format_monitor_correlation(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:+.3f}"
+
+
+def checkpoint_score(metrics: Mapping[str, Any], version: str | None) -> float:
+    """Keep a resumed run on its original monitor scale."""
+    if version is None:
+        return float(metrics.get("norm_cate_rmse", metrics["cate_rmse"]))
+    if version != SELECTION_METRIC:
+        raise ValueError(f"Unknown checkpoint metric {version}")
+    return float(metrics["macro_relative_cate_rmse"])
+
+
 def training_monitor_metrics(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Comparable errors for the PFN, a zero effect and an unadjusted arm contrast.
 
     The training generators supply RMST as fractions of each study's horizon.
     Convert each query error to days before pooling. Validation exports already
-    use days and are scored separately. Preserve the binary-only log format.
+    use days and are scored separately. Retain pooled errors as diagnostics.
+    For checkpoint selection, first weight studies equally within each endpoint,
+    then average the endpoint RMSEs relative to a constant zero prediction.
     """
     groups: dict[str, list] = {}
     by_horizon: dict[float, list] = {}
@@ -90,11 +124,27 @@ def training_monitor_metrics(records: Sequence[Mapping[str, Any]]) -> dict[str, 
             if h is None or not np.isfinite(h) or h <= 0:
                 raise ValueError("RMST monitor requires horizon_days for every study")
             by_horizon.setdefault(float(h), []).append(record)
-    if not groups or groups.keys() == {"binary"}:
+    if not groups:
         return {}
 
     def rms(errors):
         return float(np.sqrt(np.mean(np.concatenate(errors) ** 2)))
+
+    def relative(rows):
+        from oci.evaluation.cate_metrics import NULL_TOL
+
+        def study_rms(errors):
+            return float(np.sqrt(np.mean([np.mean(np.square(e, dtype=np.float64)) for e in errors])))
+
+        model = study_rms([(r["pred_ite"] - r["true_ite"]) / r["outcome_scale"] for r in rows])
+        zero = study_rms([r["true_ite"] / r["outcome_scale"] for r in rows])
+        # No relative skill is identifiable against a perfect zero prediction.
+        # Retain an absolute normalized penalty for a wholly negligible panel.
+        return {
+            "study_norm_cate_rmse": model,
+            "study_norm_zero_cate_rmse": zero,
+            "relative_cate_rmse": model / zero if zero > NULL_TOL else None,
+        }
 
     def normalized(rows):
         errors = [(r["pred_ite"] - r["true_ite"]) / r["outcome_scale"] for r in rows]
@@ -109,18 +159,9 @@ def training_monitor_metrics(records: Sequence[Mapping[str, Any]]) -> dict[str, 
         # Use the measured contrast and the same scale-aware null/collapse
         # thresholds as validation. A null truth has no rank to recover, but
         # a flat prediction for a varying truth must still score zero.
-        from oci.evaluation.cate_metrics import (
-            CohortPrediction, CohortTruth, aggregate_pooled_skill, cohort_metrics,
-        )
+        from oci.evaluation.cate_metrics import aggregate_pooled_skill
 
-        scores = [
-            cohort_metrics(
-                CohortPrediction(str(i), "pfn", r["pred_ite"]),
-                CohortTruth(str(i), r["true_ite"], outcome_type=r["outcome_type"],
-                            outcome_scale=r["outcome_scale"]),
-            )
-            for i, r in enumerate(rows)
-        ]
+        scores = [monitor_study_score(r) for r in rows]
         corrs = [s["pearson"] for s in scores if not s["null_cohort"]]
         stats = {
             "varying_effect_studies": len(corrs),
@@ -129,6 +170,10 @@ def training_monitor_metrics(records: Sequence[Mapping[str, Any]]) -> dict[str, 
             "within_study_cate_pearson": float(np.mean(corrs)) if corrs else None,
             "pooled_het_skill": aggregate_pooled_skill(scores, n_boot=0)["mean"],
         }
+        false_sd = [s["false_het_sd"] for s in scores if s["null_cohort"]]
+        stats["false_het_sd"] = float(np.mean(false_sd)) if false_sd else None
+        normalized_sd = [s["false_het_sd"] / s["outcome_scale"] for s in scores if s["null_cohort"]]
+        stats["norm_false_het_sd"] = float(np.mean(normalized_sd)) if normalized_sd else None
         if rows[0]["outcome_type"] == "rmst":
             false_sd = [
                 s["false_het_sd"] * r["horizon_days"]
@@ -152,11 +197,19 @@ def training_monitor_metrics(records: Sequence[Mapping[str, Any]]) -> dict[str, 
             "studies": len(rows),
             "cate_rmse": rms([r["pred_ite"] - r["true_ite"] for r in rows]),
             **normalized(rows),
+            **relative(rows),
             **heterogeneity(rows),
         }
         for kind, rows in sorted(groups.items())
     }
-    result = {**normalized(records), "by_outcome_type": by_type}
+    macro = np.mean([m["relative_cate_rmse"] if m["relative_cate_rmse"] is not None
+                     else m["study_norm_cate_rmse"] for m in by_type.values()])
+    result = {
+        **normalized(records),
+        "macro_relative_cate_rmse": float(macro),
+        "measured_within_r": mean_monitor_correlation(records),
+        "by_outcome_type": by_type,
+    }
     if "rmst" in groups:
         by_type["rmst"].update(days(groups["rmst"]))
         result["by_rmst_horizon_days"] = {
@@ -166,7 +219,7 @@ def training_monitor_metrics(records: Sequence[Mapping[str, Any]]) -> dict[str, 
 
 
 def format_monitor_cate(metrics: Mapping[str, Any] | None, label: str) -> str:
-    """Display the CATE RMSE on the same scale as checkpoint selection."""
+    """Display normalized CATE errors, endpoint-balanced score and RMST days."""
     if not metrics or metrics.get("cate_rmse") is None:
         return f"{label.rstrip('_')}=off"
     if "norm_cate_rmse" not in metrics:
@@ -175,6 +228,8 @@ def format_monitor_cate(metrics: Mapping[str, Any] | None, label: str) -> str:
     if "norm_zero_cate_rmse" in metrics:
         text += (f" (zero={metrics['norm_zero_cate_rmse']:.4f} "
                  f"arm={metrics['norm_arm_mean_cate_rmse']:.4f})")
+    if "macro_relative_cate_rmse" in metrics:
+        text += f" {label}macro_rel={metrics['macro_relative_cate_rmse']:.4f}"
     rmst = metrics.get("by_outcome_type", {}).get("rmst", {})
     if "cate_rmse_days" in rmst:
         text += f" rmst_rmse_days={rmst['cate_rmse_days']:.2f}"

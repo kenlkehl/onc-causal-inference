@@ -3130,6 +3130,7 @@ class MMAIv23EpisodeStore:
 
         # Build HTE equation
         ht_locs = np.unique(np.concatenate([m_loc, d_loc])) if not is_null_hte else np.empty(0, dtype=np.int64)
+        interaction_modifiers = set()
         if not is_null_hte and len(ht_locs) > 0:
             if mode == "epistatic_subgroup":
                 if len(ht_locs) >= 2 and rng.random() < 0.55:
@@ -3167,6 +3168,7 @@ class MMAIv23EpisodeStore:
                     for _ in range(int(rng.integers(1, min(3, len(c_loc)) + 1))):
                         ci = int(rng.integers(0, len(c_loc)))
                         mi = int(rng.integers(0, len(ht_locs)))
+                        interaction_modifiers.add(int(c_loc[ci]))
                         ht_part += float(rng.normal(0.0, 0.70)) * _standardize_vec(phi_c[:, ci] * phi_h[:, mi])
 
         # Optional unmeasured confounding (20%)
@@ -3174,7 +3176,7 @@ class MMAIv23EpisodeStore:
             t_signal, y_base, rng, prior, n_tot, sign_mode=unmeasured_conf_sign, sign_seed=seed
         )
 
-        t_obs, y_obs, true_prop, true_y0, true_y1, true_ite, scale_mode = _finalize_outcomes(
+        t_obs, y_obs, true_prop, true_y0, true_y1, true_ite, scale_mode, coefficient = _finalize_outcomes(
             t_signal, y_base, ht_part, not is_null_hte, prior, rng
         )
 
@@ -3305,7 +3307,8 @@ class MMAIv23EpisodeStore:
                         "true_y0": true_y0,
                         "true_y1": true_y1,
                         "true_ite": true_ite,
-                        "meta": {"is_null_hte": mode == "null_hte"},
+                        "_conversion_effect": coefficient,
+                        "meta": {"is_null_hte": is_null_hte},
                     },
                     otype,
                     rng,
@@ -3330,9 +3333,9 @@ class MMAIv23EpisodeStore:
                 from oci.tabular_pfn.outcomes import sample_training_role_hints
 
                 col_roles = np.zeros(p_tot, dtype=np.int64)
-                c_set = set(int(x) for x in c_loc)
-                p_set = set(int(x) for x in p_loc)
-                m_set = set(int(x) for x in ht_locs)
+                c_set = set(map(int, c_loc)) if np.ptp(true_prop) > 0 else set()
+                p_set = set(map(int, y_locs))
+                m_set = (set(map(int, ht_locs)) | interaction_modifiers) if np.ptp(coefficient) > 0 else set()
                 for j_col, loc_id in enumerate(rev_loc_sorted):
                     li = int(loc_id)
                     is_c = li in c_set
@@ -3345,10 +3348,6 @@ class MMAIv23EpisodeStore:
                         col_roles[j_col] = 3  # confounder
                     elif li in p_set:
                         col_roles[j_col] = 2  # prognostic
-                if otype == "rmst":
-                    from causal_programs.rmst import _recompute_rmst_roles
-
-                    col_roles = _recompute_rmst_roles(col_roles, is_null_hte=conv["meta"]["is_null_hte"])
                 rh_np = sample_training_role_hints(
                     col_roles[:n_tabular_cols],
                     np.random.default_rng([int(seed) & 0xFFFFFFFF, 0x56323348]),
@@ -3456,7 +3455,9 @@ def evaluate_on_v23(
     by_obs: dict[str, dict[str, list]] = {}
     monitor_records = []
     from oci.evaluation.cate_metrics import CohortPrediction, CohortTruth, score_cohorts, summarize
-    from oci.tabular_pfn.outcomes import cox_arm_log_hazard_centers, evaluation_scale, training_monitor_metrics
+    from oci.tabular_pfn.outcomes import (
+        cox_arm_log_hazard_centers, evaluation_scale, monitor_study_score, training_monitor_metrics,
+    )
 
     harness_preds: list = []
     harness_truths: dict = {}
@@ -3584,13 +3585,9 @@ def evaluate_on_v23(
         harness_preds.append(CohortPrediction(cohort_id=cohort, method="arm_mean_raw",
                                               cate=np.full(true_ite.shape, arm_ite)))
 
-        w_r = None
-        if float(true_ite.std()) > 1e-5:
-            r_val = float(np.corrcoef(pred_ite, true_ite)[0, 1]) if float(pred_ite.std()) > 1e-5 else 0.0
-            if not math.isfinite(r_val):
-                r_val = 0.0
-            within_rs.append(r_val)
-            w_r = r_val
+        w_r = monitor_study_score(monitor_records[-1])["pearson"]
+        if w_r is not None:
+            within_rs.append(w_r)
 
         for bucket_map, key in ((by_mode, ep["meta"]["dgp_mode"]), (by_obs, ep["meta"]["obs_mode"])):
             b = bucket_map.setdefault(key, {"sq": [], "zero": [], "wr": [], "prop": []})
@@ -3615,7 +3612,7 @@ def evaluate_on_v23(
                 "studies": len(v["sq"]),
                 "cate_rmse": float(np.sqrt(np.mean(np.concatenate(v["sq"])))),
                 "zero_cate_rmse": float(np.sqrt(np.mean(np.concatenate(v["zero"])))),
-                "within_r": float(np.mean(v["wr"])) if v["wr"] else 0.0,
+                "within_r": float(np.mean(v["wr"])) if v["wr"] else None,
                 "prop_rmse": float(np.sqrt(np.mean(np.concatenate(v["prop"])))),
             }
         return out
@@ -3636,7 +3633,7 @@ def evaluate_on_v23(
         "cate_rmse": float(np.sqrt(np.mean(np.concatenate(sq_cate)))),
         "zero_cate_rmse": float(np.sqrt(np.mean(np.concatenate(sq_zero)))),
         "arm_mean_cate_rmse": float(np.sqrt(np.mean(np.concatenate(sq_arm)))),
-        "within_r": float(np.mean(within_rs)) if within_rs else 0.0,
+        "within_r": float(np.mean(within_rs)) if within_rs else None,
         "pool_r": pool_r,
         "risk_rmse": float(np.sqrt(np.mean(np.concatenate(sq_risk)))),
         "prop_rmse": float(np.sqrt(np.mean(np.concatenate(sq_prop)))),
