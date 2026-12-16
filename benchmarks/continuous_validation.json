@@ -1,0 +1,10 @@
+{
+  "schema": "continuous_validation_v1",
+  "estimand": "conditional_mean_treated_minus_control",
+  "noise": ["gaussian", "student_t", "skewed"],
+  "variance": ["constant", "prognosis", "arm_and_prognosis"],
+  "tabular_effect_cycle": ["zero", "constant", "source", "source", "threshold", "threshold", "interaction", "interaction", "interaction"],
+  "seed": 20261216,
+  "include_prestructured_tabular": true,
+  "include_role_hints": false
+}

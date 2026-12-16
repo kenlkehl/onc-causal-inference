@@ -226,7 +226,11 @@ def simulate_study(study, rng, *, params=None, normalized=False, censor_score=No
     source_is_null = bool(meta.get("is_null_hte", False))
     # Fixed transformations avoid changing a patient's truth with the query mix.
     eta = 2.5 * np.tanh(score / 3.)
-    if not np.any(contrast):
+    if "controlled_log_hr" in params:
+        if params["pattern"] not in ("exponential", "weibull") or not np.isfinite(params["controlled_log_hr"]):
+            raise ValueError("A controlled log HR requires a finite value and a PH pattern")
+        effect = np.full_like(eta, float(params["controlled_log_hr"]))
+    elif not np.any(contrast):
         effect = np.zeros_like(eta)
     elif source_is_null:
         # A homogeneous link-scale treatment effect can modify absolute time gained.

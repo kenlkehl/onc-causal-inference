@@ -1,0 +1,66 @@
+# Continuous outcomes in the oncology PFNs
+
+For a treatment comparison at a fixed follow-up time, the target is the difference between two conditional mean outcomes. For example, suppose symptom burden is scored from zero to 100 and lower is better. Means of 32 on treatment and 40 on the comparator give an estimated effect of −8 points for patients with this profile. Neither arm mean is a forecast of the exact score one patient will have.
+
+The tabular and multimodal presets train one network per input modality across binary, continuous and [restricted mean survival time](rmst_training_and_validation.md) studies. In a continuous study, the context provides treatment assignments and numerical outcomes. The model uses the context to estimate the outcome location and scale. It returns arm means and a contrast in the original outcome units. Higher scores may be favorable or adverse. Define the sign before interpreting a difference as benefit.
+
+## What the validation experiments measure
+
+Both experiments use synthetic outcomes. Each draw saves the two conditional means and their difference in the oracle. These are defined before sampling observation noise. The available records may omit information the simulator uses, so the full-state effect can be more specific than any effect recoverable from the recorded history.
+
+* **Tabular** draws use assigned Round 1 validation programs. They retain the baseline covariates, missingness and assignment mechanism. A [separate response generator](../causal_programs/continuous.py) transforms the program's underlying risks into control means and applies one of five contrasts. These cover zero, a constant nonzero difference, a smooth function of the source risk difference, a threshold and an interaction. Changing other query patients leaves an individual’s two means unchanged.
+* **Multimodal** draws reuse the finalized baseline records and query membership of an unsealed pilot or validation export. They use the [benchmark's own treatment and outcome functions](../heldout_bench/mechanisms.py), including nonlinear modifiers and a set of secondary challenges. Relabeling uses no language model. The default [design](../benchmarks/continuous_validation.json) includes prestructured columns and supplies no role hints.
+
+Both experiments cross Gaussian, standardized Student t with four degrees of freedom and centered, scaled lognormal noise with three variance laws. Conditional standard deviation is constant, varies with baseline prognosis, or varies with both prognosis and treatment. All three noise distributions have conditional mean zero. The full tabular schedule has three draws per noise and variance combination. Correlated queries and contexts from one underlying program travel together in the benchmark bootstrap.
+
+## Generate and score
+
+Use fresh output directories. Tabular generation requires an assigned validation round and the rounds environment, including `OCI_HELDOUT_ORACLE_ROOT`. The assignment ledger stays unchanged.
+
+```bash
+python -m oci.evaluation.continuous_validation generate-tabular \
+  --round-number 1 --output-root artifacts/round_01_continuous_validation
+python -m oci.evaluation.continuous_validation score --references-only \
+  --source tabular --input-root artifacts/round_01_continuous_validation \
+  --output-root artifacts/round_01_validation_references/continuous
+```
+
+The following commands require the completed validation manifest and its matching patient worlds.
+
+```bash
+python -m heldout_bench.continuous \
+  --source-root artifacts/heldout_2026-12-09 \
+  --output-root artifacts/heldout_continuous
+python -m oci.evaluation.continuous_validation score --references-only \
+  --source multimodal --input-root artifacts/heldout_continuous \
+  --output-root artifacts/continuous_multimodal_references
+```
+
+The [tabular](../benchmarks/continuous_tabular_methods.json) and [multimodal](../benchmarks/continuous_multimodal_methods.json) methods files specify arm means, cross-validated ridge regressions per arm and gradient-boosted trees per arm. Boosting is the designated comparator. All fit on the context. The adjusted multimodal comparators use structured summaries and text features learned on the same context. Once the specified checkpoints are available, omit `--references-only` and choose new output directories.
+
+The runner saves and verifies a digest of all predictions before opening the oracle. `cohorts.jsonl` records scores and descriptors, `by_noise.json` gives benchmark summaries and `diagnostics.json` compares each method with predicting zero effect. The diagnostics weight each cohort equally. The oracle constant in the detailed scores uses hidden truth and is only a diagnostic.
+
+## Round 1 tabular references
+
+Nine programs give 27 draws with nine context sizes each, ranging from 50 to 20,000 patients. Each draw uses the same 200 query patients across sizes. Six draws have constant effects, including three exact zeros. The table summarizes the 243 cohorts. The normalized error for one cohort is the root mean squared difference between predicted and true effects, divided by the standard deviation of observed outcomes in that draw's entire context pool. The same denominator applies to all nine sizes.
+
+| Predictor | Mean normalized error | Mean error on heterogeneous draws | Mean within-cohort correlation | Median calibration slope | Spurious spread |
+|---|---:|---:|---:|---:|---:|
+| Zero effect | 0.301 | 0.312 | 0.000 | — | 0.000 |
+| Arm means | 0.600 | 0.612 | 0.000 | — | 0.000 |
+| Ridge per arm | 0.475 | 0.498 | 0.191 | 0.238 | 0.368 |
+| Boosting per arm | 0.472 | 0.468 | 0.416 | 0.247 | 0.449 |
+
+Correlation uses heterogeneous draws and scores a constant prediction as zero. The calibration slope comes from regressing true effects on predictions with an intercept within a cohort, restricted to cohorts where both vary. Spurious spread is the average standard deviation of predictions on constant-effect draws, in units of the reference-pool standard deviation.
+
+Boosting recovers some ordering. Its slope near 0.25 indicates predictions that vary much more than justified by the corresponding variation in true effects. On this set, a zero prediction has lower average error even among the heterogeneous draws. Breaking the results down by context size changes that picture.
+
+| Context size | Mean normalized boosting error | Error from predicting zero | Median boosting slope |
+|---:|---:|---:|---:|
+| 50 | 0.845 | 0.301 | 0.075 |
+| 800 | 0.435 | 0.301 | 0.321 |
+| 2,000 | 0.338 | 0.301 | 0.334 |
+| 5,000 | 0.269 | 0.301 | 0.530 |
+| 20,000 | 0.180 | 0.301 | 0.749 |
+
+Boosting first beats zero on the tested grid at 5,000 context patients. The zero scores stay constant because each draw reuses the query patients and reference scale. The comparisons describe these specific simulations and context sizes. They provide a check on the trained PFNs and do not establish accuracy in clinical data.

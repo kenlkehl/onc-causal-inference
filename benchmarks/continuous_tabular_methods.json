@@ -1,0 +1,43 @@
+{
+  "schema_version": "oci_sealed_methods_v1",
+  "primary_comparator": "boosting_t",
+  "methods": [
+    {
+      "name": "arm_mean",
+      "kind": "python",
+      "factory": "oci.evaluation.continuous:ContinuousReference",
+      "kwargs": {
+        "model": "mean"
+      },
+      "role": "baseline"
+    },
+    {
+      "name": "ridge_t",
+      "kind": "python",
+      "factory": "oci.evaluation.continuous:ContinuousReference",
+      "kwargs": {
+        "model": "ridge"
+      },
+      "role": "baseline"
+    },
+    {
+      "name": "boosting_t",
+      "kind": "python",
+      "factory": "oci.evaluation.continuous:ContinuousReference",
+      "kwargs": {
+        "model": "boosting"
+      },
+      "role": "baseline"
+    },
+    {
+      "name": "SparseTabularCausalPFN",
+      "kind": "python",
+      "factory": "oci.rounds.tabular:tabular_pfn_raw",
+      "kwargs": {
+        "run_dir": "artifacts/SparseTabularCausalPFN",
+        "checkpoint": "final",
+        "crossfit_folds": 0
+      }
+    }
+  ]
+}

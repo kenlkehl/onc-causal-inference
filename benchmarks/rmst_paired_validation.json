@@ -1,0 +1,26 @@
+{
+  "schema": "rmst_validation_v1",
+  "estimand": "rmst_treated_minus_control_days",
+  "time_origin": "treatment_index",
+  "endpoint": "single_absorbing_event",
+  "horizons_days": [
+    180,
+    365,
+    730
+  ],
+  "patterns": [
+    "exponential",
+    "weibull"
+  ],
+  "censoring": [
+    "complete",
+    "administrative",
+    "independent",
+    "differential",
+    "covariate"
+  ],
+  "seed": 20261217,
+  "include_prestructured_tabular": true,
+  "include_role_hints": false,
+  "paired_log_hr": -0.5
+}

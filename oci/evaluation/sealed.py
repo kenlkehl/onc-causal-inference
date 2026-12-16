@@ -117,8 +117,10 @@ EVAL_CODE_FILES = ("cate_metrics.py", "heldout_data.py", "sealed.py", "sealed_re
 #: module the methods and the scoring code import, at module level or inside a
 #: function (``tests/test_sealed_eval.py`` checks both).
 METHOD_CODE_FILES = (
+    "causal_programs/continuous.py",
     "causal_programs/rmst.py",
     "oci/evaluation/cate_baselines.py",
+    "oci/evaluation/continuous.py",
     "oci/evaluation/documentation_shift.py",
     "oci/evaluation/pfn_inference.py",
     "oci/evaluation/rmst.py",

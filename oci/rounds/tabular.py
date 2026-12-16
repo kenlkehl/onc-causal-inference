@@ -151,6 +151,8 @@ def generate_tabular(
     load_plugins=None,
     include_role_hints: bool = False,
     rmst_designs: Sequence[Mapping[str, Any]] | None = None,
+    continuous_designs: Sequence[Mapping[str, Any]] | None = None,
+    paired_log_hr: float | None = None,
 ) -> dict[str, Any]:
     """Write the cohorts of accepted tabular specs; returns counts and the manifest hash.
 
@@ -163,6 +165,18 @@ def generate_tabular(
 
     import causal_programs as cp
 
+    if paired_log_hr is not None:
+        # Baseline log risk is bounded by 2.5. Keep both arms inside the
+        # simulator's ±6 bound so clipping cannot change a controlled ratio.
+        if (sealed or split != "val" or not rmst_designs or not np.isfinite(paired_log_hr)
+                or not (0 < abs(paired_log_hr) <= 3.5)
+                or any(d["pattern"] not in ("exponential", "weibull") for d in rmst_designs)):
+            raise TabularDataError("Paired hazard controls require unsealed PH validation and 0 < abs(log HR) <= 3.5")
+    if continuous_designs is not None:
+        if sealed or split != "val" or rmst_designs is not None or not continuous_designs:
+            raise TabularDataError("Continuous designs require a separate unsealed validation export")
+        if include_role_hints:
+            raise TabularDataError("Continuous validation uses unhinted inputs")
     if (input_dir / "manifest.json").exists():
         raise TabularDataError(f"{input_dir} already holds generated cohorts")
     input_dir.mkdir(parents=True, exist_ok=True)
@@ -186,17 +200,29 @@ def generate_tabular(
                                    "primary only")
         context = load_plugins(record) if load_plugins is not None else contextlib.nullcontext()
         with context:
-            for k in range(int(draws)):
+            copies = 2 if paired_log_hr is not None else 1
+            for k in range(int(draws) * copies):
                 draw = f"d{k:02d}"
-                seed = prior_round_seed(entropy, round_number, split, sha, k)
+                base_draw = k // copies
+                seed = prior_round_seed(entropy, round_number, split, sha, base_draw)
                 study = cp.simulate(record["spec"], pool + n_query, np.random.default_rng(seed))
                 if rmst_designs:
                     from causal_programs.rmst import draw_parameters, simulate_study
 
                     outcome_rng = np.random.default_rng([seed, 0x524D5354])
-                    design = rmst_designs[(spec_index * int(draws) + k) % len(rmst_designs)]
+                    design = rmst_designs[(spec_index * int(draws) + base_draw) % len(rmst_designs)]
                     params = draw_parameters(outcome_rng, held_out=True, **design)
+                    if paired_log_hr is not None:
+                        # Pair covariates, assignment, baseline hazards, event shocks and censoring.
+                        params["controlled_log_hr"] = float(paired_log_hr) if k % 2 else 0.
+                        params["pair"] = base_draw
                     study = simulate_study(study, outcome_rng, params=params)
+                elif continuous_designs:
+                    from causal_programs.continuous import simulate_study
+
+                    outcome_rng = np.random.default_rng([seed, 0x434F4E54])
+                    design = continuous_designs[(spec_index * int(draws) + k) % len(continuous_designs)]
+                    study = simulate_study(study, outcome_rng, design=design)
                 X = np.asarray(study["X"], dtype=np.float32)
                 M = np.asarray(study["M"], dtype=np.float32)
                 X = np.where(M > 0, np.nan, X).astype(np.float32)
@@ -261,7 +287,9 @@ def generate_tabular(
                 if otype != "binary":
                     meta["outcome_type"] = otype
                     if otype == "continuous":
-                        meta["outcome_scale"] = float(max(np.std(y[:pool]), 1e-4))
+                        meta["outcome_scale"] = float(max(np.std(y[:pool], dtype=np.float64), 1e-4))
+                        if continuous_designs:
+                            meta["continuous"] = study["meta"]["continuous"]
                     elif otype == "rmst":
                         meta["outcome_scale"] = study["meta"]["horizon_days"]
                         meta["rmst"] = study["meta"]["rmst"]
@@ -561,6 +589,8 @@ def load_tabular_truths(
             metadata[spec.dgp_key] = {k: meta.get(k) for k in ORACLE_META_KEYS}
             if meta.get("outcome_type") and meta.get("outcome_type") != "binary":
                 metadata[spec.dgp_key]["outcome_type"] = str(meta["outcome_type"])
+            if meta.get("outcome_type") == "continuous" and "continuous" in meta:
+                metadata[spec.dgp_key]["continuous"] = meta["continuous"]
             if meta.get("outcome_type") == "rmst":
                 metadata[spec.dgp_key]["rmst"] = meta["rmst"]
                 metadata[spec.dgp_key]["is_null_hte"] = meta["is_null_hte"]
@@ -575,6 +605,8 @@ def load_tabular_truths(
         ctx = slice(spec.start, spec.stop)
         otype = str(metadata[spec.dgp_key].get("outcome_type", spec.outcome_type))
         oscale = metadata[spec.dgp_key].get("outcome_scale")
+        if otype != spec.outcome_type:
+            raise TabularDataError("Endpoint mismatch between inputs and oracle")
         if "rmst" in (otype, spec.outcome_type) and (
             otype != spec.outcome_type or spec.horizon_days is None or spec.horizon_days != oscale
         ):

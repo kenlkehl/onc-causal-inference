@@ -666,6 +666,8 @@ def load_truths(
         meta_d = metadata[spec.dgp_key]
         otype = str(meta_d.get("outcome_type", spec.outcome_type))
         raw_scale = meta_d.get("outcome_scale")
+        if otype != spec.outcome_type:
+            raise HeldoutDataError("Endpoint mismatch between inputs and oracle")
         if "rmst" in (otype, spec.outcome_type) and (
             otype != spec.outcome_type or spec.horizon_days is None or raw_scale != spec.horizon_days
         ):

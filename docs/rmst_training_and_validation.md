@@ -42,7 +42,7 @@ Use a fresh destination for each command. The tabular command reads only already
 
 ```bash
 python -m oci.evaluation.rmst_validation generate-tabular \
-  --round-number 1 --output-root artifacts/round_01_rmst_validation
+  --round-number 1 --output-root artifacts/round_01_rmst_validation_v2
 ```
 
 The multimodal command requires a finalized validation manifest and the matching saved patient worlds. It verifies the source, preserves patient IDs, records and query membership, and writes new assignments, follow-up, oracle labels and manifests. It uses the standard corpus draw schedule, excluding supplemental and program draws. The default design includes prestructured columns and disables role hints. It makes zero calls to note writers. Only pilot and validation arms are supported.
@@ -59,8 +59,8 @@ The [tabular](../benchmarks/rmst_tabular_methods.json) and [multimodal](../bench
 
 ```bash
 python -m oci.evaluation.rmst_validation score --references-only \
-  --source tabular --input-root artifacts/round_01_rmst_validation \
-  --output-root artifacts/rmst_tabular_references
+  --source tabular --input-root artifacts/round_01_rmst_validation_v2 \
+  --output-root artifacts/round_01_validation_references/rmst
 python -m oci.evaluation.rmst_validation score --references-only \
   --source multimodal --input-root artifacts/heldout_rmst \
   --output-root artifacts/rmst_multimodal_references
@@ -74,15 +74,43 @@ With trained weights, the tabular and multimodal prediction commands accept `--o
 
 The Round 1 unsealed reference run used the version 2 observation laws and the three configured reference methods. The table gives mean within-cohort CATE RMSE in days. Each cohort has 200 query patients. Contexts range from 50 to 20,000 patients.
 
-| Horizon | Cohorts | Arm Kaplan–Meier | Arm exponential regression | Arm Cox regression |
-|---|---:|---:|---:|---:|
-| 180 days | 81 | 14.33 | 12.38 | 12.22 |
-| 365 days | 81 | 53.27 | 39.57 | 40.45 |
-| 730 days | 81 | 116.04 | 86.16 | 82.61 |
+| Horizon | Cohorts | Zero effect | Arm Kaplan–Meier | Arm exponential regression | Arm Cox regression |
+|---|---:|---:|---:|---:|---:|
+| 180 days | 81 | 6.47 | 14.33 | 12.38 | 12.22 |
+| 365 days | 81 | 20.96 | 53.27 | 39.57 | 40.45 |
+| 730 days | 81 | 46.45 | 116.04 | 86.16 | 82.61 |
 
 The tabular manifest SHA-256 was `c89a0d865d3367bf1748cb14f1633759b7d0567de0ab21a2fb5b23b2914fe159`. The frozen prediction digest was `a314f272df47b4ad1b4f7845863fe5510235e1dddd401c7d1b3de2aee8963aa4`. One cohort had no follow-up through its horizon in at least one arm. The 27 draws included three exact zeros and 24 varying hazard effects. None had a common nonzero hazard ratio.
 
+A constant zero effect has the lowest mean RMSE at each horizon in this bank. The context size matters. At 50 patients, the mean Cox error divided by the horizon is 0.161. At 20,000 it is 0.054, close to the constant zero benchmark of 0.052. Over those same sizes the median calibration slope rises from 0.038 to 0.756. An improvement over the arm-specific models alone would leave open whether the PFN predicts effects more accurately than zero.
+
 The 81 tabular cohorts per horizon share nine underlying programs. Each horizon samples different event and censoring settings, so differences between horizons cannot be attributed to follow-up duration alone. Treat predictions beyond observed support as extrapolations. Compare each method against the other methods on the same validation manifest and design version.
+
+## Paired hazard-ratio controls
+
+[This separate validation experiment](../benchmarks/rmst_paired_validation.json) asks whether an estimator invents heterogeneity under a true null or misses it under a constant hazard ratio. It pairs two versions of each proportional-hazards study. The same patients have the same baseline hazards, treatment assignments, random draws for event times and censoring, and query membership. Control-arm observations agree exactly. One version specifies zero treatment effect. The other multiplies every treated patient's hazard by `exp(−0.5)`, about 0.61. A patient's absolute gain in days can vary with baseline prognosis even though this ratio is fixed.
+
+```bash
+python -m oci.evaluation.rmst_validation generate-tabular \
+  --round-number 1 --config-path benchmarks/rmst_paired_validation.json \
+  --output-root artifacts/round_01_rmst_paired_validation
+python -m oci.evaluation.rmst_validation score --references-only \
+  --source tabular --input-root artifacts/round_01_rmst_paired_validation \
+  --output-root artifacts/round_01_validation_references/rmst_paired
+```
+
+Round 1 has 27 pairs across nine assigned programs. Each study contributes nine context sizes and 200 query patients, giving 486 scored cohorts. The within-study standard deviation of the true gains was zero for every null study. For the constant nonzero hazard ratio it ranged from 2.69 to 27.73 days, with a median of 10.75 days across the 27 studies.
+
+| Method | Mean RMSE, zero effect | Mean predicted SD, zero effect | Mean RMSE, HR 0.61 | Median slope, HR 0.61 |
+|---|---:|---:|---:|---:|
+| Zero effect | 0.00 | 0.00 | 38.63 | — |
+| Kaplan–Meier per arm | 55.01 | 0.00 | 53.08 | — |
+| Exponential per arm | 40.63 | 30.62 | 39.14 | 0.264 |
+| Cox per arm | 40.01 | 29.12 | 38.42 | 0.257 |
+
+All errors and standard deviations are in days. Each cohort has equal weight here. The slope regresses true gains on predicted gains with an intercept within a cohort where both vary. A slope below one indicates more variation in predictions than the differences in true benefit support. The low slopes and large predicted spread on null studies illustrate why we check calibration alongside ranking. In three contexts per condition, one arm had no patient observed through the horizon. Retain these cases and flag the required extrapolation. These comparisons are descriptive across horizons, context sizes and observation patterns.
+
+The validation runner writes `diagnostics.json` for either RMST bank. It reports the zero predictor alongside the configured methods, separates studies by hazard structure, and records the number of cohorts lacking arm support at the horizon. See the [continuous validation protocol](continuous_training_and_validation.md) for related checks with other response distributions.
 
 ## Before production
 

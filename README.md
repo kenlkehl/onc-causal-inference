@@ -76,12 +76,13 @@ remains uncertain. A causal interpretation requires a well-defined comparison,
 both treatments represented among similar patients, and adequate measurement
 and adjustment for common causes of treatment choice and outcome.
 
-The [experimental multi-outcome presets](docs/rmst_training_and_validation.md)
-train each model on binary, continuous and time-to-event outcomes. For
-time-to-event studies, the model estimates restricted mean survival time
-(RMST) under each treatment. At a one-year horizon, a prediction of 290 days
-under B and 270 under A means an estimated gain of 20 days in the first year
-for patients with this profile.
+The experimental multi-outcome presets train each model on binary, continuous
+and time-to-event outcomes. For [continuous outcomes](docs/continuous_training_and_validation.md),
+the effect is a difference in means, measured in the original units. For
+time-to-event studies, the model estimates [restricted mean survival time
+(RMST)](docs/rmst_training_and_validation.md) under each treatment. At a
+one-year horizon, a prediction of 290 days under B and 270 under A means an
+estimated gain of 20 days in the first year for patients with this profile.
 
 ### How do we know what transfers?
 
@@ -718,13 +719,14 @@ an independent confirmation. See
 ## Predict with a trained multimodal PFN
 
 Give the model a **context** cohort with observed treatments and outcomes
-and a **query** cohort with pretreatment records. It estimates each query
-patient's risk under both treatments and the difference between them.
+and a **query** cohort with pretreatment records. For a binary outcome it
+estimates each query patient's risk under both treatments and the difference
+between them.
 Point `--run-dir` at a completed Stage 3 run.
 
 ```bash
 python -m oci.longitudinal.multimodal_pfn predict \
-  --run-dir artifacts/prior_rounds/round_01/MultimodalTabularPFN_programs_round01 \
+  --run-dir artifacts/MultimodalTabularPFN \
   --context labeled_patients.parquet --queries new_patients.parquet \
   --output predictions.parquet --device cuda --low-memory
 ```

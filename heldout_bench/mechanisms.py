@@ -939,7 +939,13 @@ class Draw:
         if self.outcome_type == "continuous":
             mu_obs = np.where(treatment == 1, out["true_y1"], out["true_y0"])
             noise_sd = float(self.outcome_params.get("noise_sd", 1.0))
-            outcome = mu_obs + rng.normal(0.0, noise_sd, size=len(table))
+            if "noise" in self.outcome_params:
+                from causal_programs.continuous import sample_outcome
+
+                score = (out["true_y0"] - self.outcome_params["control_mean"]) / self.outcome_params["unit"]
+                outcome = sample_outcome(out["true_y0"], out["true_y1"], treatment, score, self.outcome_params, rng)
+            else:
+                outcome = mu_obs + rng.normal(0.0, noise_sd, size=len(table))
             return pd.DataFrame({**out, "treatment": treatment, "outcome": outcome.astype(np.float64)})
         if self.outcome_type == "rmst":
             from causal_programs.rmst import sample_followup
@@ -994,8 +1000,11 @@ class Draw:
 
     @classmethod
     def from_json(cls, record: dict[str, Any]) -> "Draw":
-        data = {k: v for k, v in record.items()
-                if k not in {"prevalence_class", "modifier_form", "modifier_source"}}
+        # Exported oracle metadata adds provenance and the reference-pool
+        # scoring denominator. Neither is a parameter of the structural draw.
+        extras = {"prevalence_class", "modifier_form", "modifier_source",
+                  "corpus", "arm", "generator", "outcome_scale"}
+        data = {k: v for k, v in record.items() if k not in extras}
         data.setdefault("outcome_type", "binary")
         data.setdefault("outcome_params", {})
         data["treatment_terms"] = [Term(**t) for t in data["treatment_terms"]]
@@ -1218,6 +1227,7 @@ def build_draw(
     rng: np.random.Generator,
     outcome_type: str = "binary",
     rmst_design: dict | None = None,
+    continuous_design: dict | None = None,
 ) -> Draw:
     """Fit one draw to a corpus table (spec section 4, 2026-12-09).
 
@@ -1365,6 +1375,16 @@ def build_draw(
             "outcome_scale": y_total_sd,
             "noise_sd": noise_sd,
         }
+        if continuous_design is not None:
+            from causal_programs.continuous import NOISE, VARIANCE, noise_sd as conditional_sd
+
+            noise, variance = continuous_design["noise"], continuous_design["variance"]
+            if noise not in NOISE or variance not in VARIANCE:
+                raise ValueError("Unknown continuous validation design")
+            draw.outcome_params.update(noise=noise, variance=variance, unit=outcome_scale, version=1)
+            sd0 = conditional_sd(draw.outcome_params, (out["true_y0"] - control_mean) / outcome_scale, 0.)
+            y_total_sd = float(np.sqrt(np.var(out["true_y0"]) + np.mean(sd0 ** 2)))
+            draw.outcome_params["outcome_scale"] = y_total_sd
         draw.achieved = {
             "treat_rate": float(np.mean(out["true_prop"])),
             "control_mean": float(np.mean(out["true_y0"])),

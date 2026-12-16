@@ -750,7 +750,8 @@ def _write_draw(arm: str, generator: str, corpus_index: int, corpus: str, k: int
                 cell: str, regime: str, *, table: pd.DataFrame, context: Any, ids: list[str],
                 pool_ids: list[str], entropy: int, paths: ArmPaths, n_simulated: int,
                 outcome_type: str = "binary", tabular_columns: list[str] | None = None,
-                include_role_hints: bool = False, rmst_design: dict | None = None) -> dict[str, Any]:
+                include_role_hints: bool = False, rmst_design: dict | None = None,
+                continuous_design: dict | None = None) -> dict[str, Any]:
     """Fit, sample, and write draw ``d{k:02d}`` of a corpus; returns its ``episodes.json`` entry."""
 
     cfg = registry.ARMS[arm]
@@ -758,7 +759,7 @@ def _write_draw(arm: str, generator: str, corpus_index: int, corpus: str, k: int
     dgp = f"d{k:02d}"
     draw = build_draw(table, context, dgp=dgp, mechanism=mechanism, cell=cell, regime=regime,
                       generator=generator, rng=registry.rng(entropy, arm, generator, corpus_index, "mechanism", k),
-                      outcome_type=outcome_type, rmst_design=rmst_design)
+                      outcome_type=outcome_type, rmst_design=rmst_design, continuous_design=continuous_design)
     oracle = draw.sample(table, registry.rng(entropy, arm, generator, corpus_index, "labels", k))
     oracle.insert(0, "patient_id", ids)
     oracle["true_ite_identified"] = identified_ite(
@@ -786,6 +787,9 @@ def _write_draw(arm: str, generator: str, corpus_index: int, corpus: str, k: int
         meta_record["outcome_type"] = outcome_type
         if "outcome_scale" in draw.outcome_params:
             meta_record["outcome_scale"] = float(draw.outcome_params["outcome_scale"])
+        if continuous_design is not None:
+            # Use one factual reference-pool SD across context sizes for each draw.
+            meta_record["outcome_scale"] = max(float(np.std(labels["outcome"].to_numpy())), 1e-4)
     _atomic_write(out_or / f"{dgp}.json", _json_bytes(meta_record))
     entry: dict[str, Any] = {"dgp": dgp, "cohorts": cohorts}
     if outcome_type != "binary":
