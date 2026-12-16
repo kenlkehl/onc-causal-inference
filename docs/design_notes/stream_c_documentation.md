@@ -398,7 +398,7 @@ measures loss of that information.
 
 A retained note can summarize events outside the export window. Losing a lab feed
 does not erase values in narrative text. The text intervention removes matching
-lines only and may leave indirect evidence. An unchanged prediction after masking
+sentences and may leave indirect evidence. An unchanged prediction after masking
 does not establish that the underlying clinical variable is irrelevant.
 
 Report paired changes in CATE RMSE against the reference (P2), calibration and

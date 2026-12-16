@@ -4,7 +4,7 @@ Each multi-outcome preset trains one model across binary, continuous and time-to
 
 The experimental survival target is **expected days gained through a prespecified horizon**. For overall survival with treatment initiation as day zero, 20 days at a 365-day horizon means an estimated 20 additional days alive during the first year for patients with this profile. The endpoint must describe one absorbing event. Competing risks, recurrent events and delayed entry need separate designs.
 
-**Does prediction assume proportional hazards?** The predicted benefit allows treatment effects that change over time, including crossing survival curves. A proportional hazards approximation enters one part of the input processing. When follow-up ends early, the model estimates remaining time using a shared prognostic score and a separate baseline curve in each arm. This can introduce error when a predictor’s effect changes with time or differs by arm. Simulations supply the exact restricted means used as training targets.
+**Does prediction assume proportional hazards?** The network directly predicts two restricted means at the requested horizon and subtracts them. It learns from simulations that include delayed effects, waning effects and crossing survival curves. A single difference in days cannot identify a curve shape or tell us when a benefit occurs. A Cox proportional hazards approximation enters one part of the input processing. When follow-up ends early, the model estimates remaining time using a shared prognostic score and a separate baseline curve in each arm. This can introduce error when a predictor’s effect changes with time or differs by arm. Simulations supply the exact restricted means used as training targets.
 
 ## Target and observations
 
@@ -82,7 +82,7 @@ Use a fresh destination for each command. The tabular command reads only already
 
 ```bash
 python -m oci.evaluation.rmst_validation generate-tabular \
-  --round-number 1 --output-root artifacts/round_01_rmst_validation_v2
+  --round-number 1 --output-root artifacts/round_01_validation_structural_20261216/rmst
 ```
 
 The multimodal command requires a finalized validation manifest and the matching saved patient worlds. It verifies the source, preserves patient IDs, records and query membership, and writes new assignments, follow-up, oracle labels and manifests. It uses the standard corpus draw schedule, excluding supplemental and program draws. The default design includes prestructured columns and disables role hints. It makes zero calls to note writers. Only pilot and validation arms are supported.
@@ -95,12 +95,14 @@ python -m heldout_bench.rmst \
 
 ## Score validation
 
-The [tabular](../benchmarks/rmst_tabular_methods.json) and [multimodal](../benchmarks/rmst_multimodal_methods.json) configurations include three baseline comparators: unadjusted arm Kaplan–Meier areas (`unadjusted_km`), an exposure-scaled CV-tuned exponential regression fitted separately per arm (`exponential_t`), and a CV-tuned L2-penalized arm-stratified Cox/Breslow conditional RMST T-learner (`cox_rmst_t`, the `primary_comparator`). Adjusted models clip standardized features to `[-10, 10]` and use structured inputs or the text feature stream. `cox_rmst_t` allows separate nonparametric baseline survival curves per arm and time-constant log hazard coefficients within each arm. It can represent a changing treatment hazard ratio across arms. Valid conditional predictions still depend on adequate support, an adequate within-arm covariate model and conditionally independent censoring. All baseline methods provide point predictions, falling back to the arm Kaplan–Meier area if an arm has no observed failures.
+The [tabular](../benchmarks/rmst_tabular_methods.json) and [multimodal](../benchmarks/rmst_multimodal_methods.json) configurations compare the PFN with Kaplan–Meier areas in each arm, exponential regression and Cox regression. The primary comparator (`cox_rmst_t`) fits separate Cox models to the two arms, so the treatment hazard ratio can change over time. Each arm assumes time-constant log hazard coefficients and uses a Breslow baseline. Conditional prediction depends on support, appropriate covariate modeling and conditionally independent censoring.
+
+Both regression comparators clip standardized features to [−10, 10] and tune regularization up to 30,000. A penalty must succeed on every fold. If the best refit fails, the runner tries the other candidates in score order. An arm without events or covariates uses its Kaplan–Meier area. The PFN has its own [prediction procedure](#training-and-saved-models).
 
 ```bash
 python -m oci.evaluation.rmst_validation score --references-only \
-  --source tabular --input-root artifacts/round_01_rmst_validation_v2 \
-  --output-root artifacts/round_01_validation_references/rmst
+  --source tabular --input-root artifacts/round_01_validation_structural_20261216/rmst \
+  --output-root artifacts/round_01_validation_structural_20261216/scores/rmst
 python -m oci.evaluation.rmst_validation score --references-only \
   --source multimodal --input-root artifacts/heldout_rmst \
   --output-root artifacts/rmst_multimodal_references --jobs 3 --resume \
@@ -119,45 +121,47 @@ With trained weights, the tabular and multimodal prediction commands accept `--o
 
 ## Interpreting Round 1
 
-The Round 1 unsealed reference run used the version 2 observation laws and the three configured reference methods. The table gives mean within-cohort CATE RMSE in days. Each cohort has 200 query patients. Contexts range from 50 to 20,000 patients.
+The Round 1 unsealed reference run uses the version 2 observation laws. The tables below report reference estimators only. The nine assigned programs have 1–11 observed columns. This experiment tests small covariate sets. The table gives mean within-cohort CATE RMSE in days. Each cohort has 200 query patients. Contexts range from 50 to 20,000 patients.
 
 | Horizon | Cohorts | Zero effect | Arm Kaplan–Meier | Arm exponential regression | Arm Cox regression |
 |---|---:|---:|---:|---:|---:|
-| 180 days | 81 | 6.47 | 14.33 | 12.38 | 12.22 |
-| 365 days | 81 | 20.96 | 53.27 | 39.57 | 40.45 |
-| 730 days | 81 | 46.45 | 116.04 | 86.16 | 82.61 |
+| 180 days | 81 | 6.41 | 14.23 | 12.21 | 12.06 |
+| 365 days | 81 | 20.63 | 53.40 | 39.35 | 40.35 |
+| 730 days | 81 | 45.63 | 116.24 | 85.76 | 84.18 |
 
-The tabular manifest SHA-256 was `c89a0d865d3367bf1748cb14f1633759b7d0567de0ab21a2fb5b23b2914fe159`. The frozen prediction digest was `a314f272df47b4ad1b4f7845863fe5510235e1dddd401c7d1b3de2aee8963aa4`. One cohort had no follow-up through its horizon in at least one arm. The 27 draws included three exact zeros and 24 varying hazard effects. None had a common nonzero hazard ratio.
+The tabular manifest SHA-256 was `72706641deaed141bc9a8458723c52f20d529abf0a9b1b1e4c35096f5afe4a40`. The frozen prediction digest was `1182a00512fdea9c42bc9b9e670f9b22aa6282a384d8211c5f89e07faba4c59b`. One cohort had no follow-up through its horizon in at least one arm. The 27 draws included three exact zeros and 24 varying hazard effects.
 
-A constant zero effect has the lowest mean RMSE at each horizon in this bank. The context size matters. At 50 patients, the mean Cox error divided by the horizon is 0.161. At 20,000 it is 0.054, close to the constant zero benchmark of 0.052. Over those same sizes the median calibration slope rises from 0.038 to 0.756. An improvement over the arm-specific models alone would leave open whether the PFN predicts effects more accurately than zero.
+Predicting zero effect gives the lowest mean RMSE at each horizon in this bank. At 50 patients, mean Cox error divided by the horizon is 0.162. At 20,000 it is 0.054, close to the zero benchmark of 0.052. Over those same sizes the median calibration slope rises from 0.043 to 0.751. Compare the PFN against zero as well as the arm-specific models.
 
 The 81 tabular cohorts per horizon share nine underlying programs. Each horizon samples different event and censoring settings, so differences between horizons cannot be attributed to follow-up duration alone. Treat predictions beyond observed support as extrapolations. Compare each method against the other methods on the same validation manifest and design version.
 
 ## Paired hazard-ratio controls
 
-[This separate validation experiment](../benchmarks/rmst_paired_validation.json) asks whether an estimator invents heterogeneity under a true null or misses it under a constant hazard ratio. It pairs two versions of each proportional-hazards study. The same patients have the same baseline hazards, treatment assignments, random draws for event times and censoring, and query membership. Control-arm observations agree exactly. One version specifies zero treatment effect. The other multiplies every treated patient's hazard by `exp(−0.5)`, about 0.61. A patient's absolute gain in days can vary with baseline prognosis even though this ratio is fixed.
+[This separate validation experiment](../benchmarks/rmst_paired_validation.json) asks whether an estimator invents heterogeneity under a true null or misses it under a constant hazard ratio. It pairs two versions of each proportional-hazards study. The same patients have the same baseline hazards, treatment assignments, random draws for event times and censoring, and query membership. Control-arm observations agree exactly. One version specifies zero treatment effect. The other multiplies every treated patient's hazard by `exp(−0.5)`, about 0.61. This specifies a common treatment hazard ratio across patients. Their baseline hazards, survival probabilities and absolute gains in days can differ. This constraint belongs to the controlled simulation. The PFN receives no value for the hazard ratio.
 
 ```bash
 python -m oci.evaluation.rmst_validation generate-tabular \
   --round-number 1 --config-path benchmarks/rmst_paired_validation.json \
-  --output-root artifacts/round_01_rmst_paired_validation
+  --output-root artifacts/round_01_validation_structural_20261216/rmst_paired
 python -m oci.evaluation.rmst_validation score --references-only \
-  --source tabular --input-root artifacts/round_01_rmst_paired_validation \
-  --output-root artifacts/round_01_validation_references/rmst_paired
+  --source tabular --input-root artifacts/round_01_validation_structural_20261216/rmst_paired \
+  --output-root artifacts/round_01_validation_structural_20261216/scores/rmst_paired
 ```
 
-Round 1 has 27 pairs across nine assigned programs. Each study contributes nine context sizes and 200 query patients, giving 486 scored cohorts. The within-study standard deviation of the true gains was zero for every null study. For the constant nonzero hazard ratio it ranged from 2.69 to 27.73 days, with a median of 10.75 days across the 27 studies.
+Round 1 covers all 30 combinations of horizon, event law and censoring pattern across nine programs. Each pair contributes two studies, nine context sizes and 200 query patients, giving 540 scored cohorts. The within-study standard deviation of true gains was zero in every null study. For the constant nonzero hazard ratio it ranged from 2.69 to 27.73 days, with a median of 10.46 days.
 
 | Method | Mean RMSE, zero effect | Mean predicted SD, zero effect | Mean RMSE, HR 0.61 | Median slope, HR 0.61 |
 |---|---:|---:|---:|---:|
-| Zero effect | 0.00 | 0.00 | 38.63 | — |
-| Kaplan–Meier per arm | 55.01 | 0.00 | 53.08 | — |
-| Exponential per arm | 40.63 | 30.62 | 39.14 | 0.264 |
-| Cox per arm | 40.01 | 29.12 | 38.42 | 0.257 |
+| Zero effect | 0.00 | 0.00 | 38.44 | — |
+| Kaplan–Meier per arm | 54.75 | 0.00 | 53.09 | — |
+| Exponential per arm | 40.05 | 29.94 | 38.63 | 0.251 |
+| Cox per arm | 39.16 | 28.57 | 38.13 | 0.251 |
 
-All errors and standard deviations are in days. Each cohort has equal weight here. The slope regresses true gains on predicted gains with an intercept within a cohort where both vary. A slope below one indicates more variation in predictions than the differences in true benefit support. The low slopes and large predicted spread on null studies illustrate why we check calibration alongside ranking. In three contexts per condition, one arm had no patient observed through the horizon. Retain these cases and flag the required extrapolation. These comparisons are descriptive across horizons, context sizes and observation patterns.
+Errors and standard deviations are in days. Each cohort has equal weight. The calibration slope regresses true gains on predicted gains with an intercept within a cohort where both vary. The low slopes and large predicted spread on null studies illustrate why we check calibration alongside ranking. In four contexts per condition, one arm had no patient observed through the horizon. Retain these cases and flag the required extrapolation.
 
-The validation runner writes `diagnostics.json` for either RMST bank. It reports the zero predictor alongside the configured methods, separates studies by hazard structure, and records the number of cohorts lacking arm support at the horizon. See the [continuous validation protocol](continuous_training_and_validation.md) for related checks with other response distributions.
+The paired diagnostic subtracts the predicted average effect in the null study from the predicted average effect in its matched nonzero study. It compares that change with the true change for the same query patients. Across 270 matched contexts the true change averaged 35.87 days. The separate-arm Cox comparator estimated 36.59 days on average with a 10.72-day RMSE across pairs and context sizes. This illustrates how a method can recover an average contrast while overstating individual differences.
+
+`by_horizon_days.json` separates the controlled hazard ratios within each horizon. `diagnostics.json` records matched changes, constant predictions on heterogeneous studies, zero-effect benchmarks, and counts of cohorts lacking arm support at the horizon. The repeated contexts and shared programs make these descriptive comparisons dependent. See the [continuous validation protocol](continuous_training_and_validation.md) for related checks.
 
 ## Before production
 
