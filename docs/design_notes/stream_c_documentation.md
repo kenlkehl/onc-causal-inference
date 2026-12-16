@@ -354,10 +354,16 @@ an older one only when the practice received it. A diagnosis code can document
 a condition, while an absent code leaves that condition unknown. Fields such
 as ECOG, medication count, disease-specific indicators and telephone triage
 reason cannot be recovered from these cached events and note types. The
-trainer masks those fields and withholds role hints for any column with no
-observed context values. It applies the usual random column missingness to
-the reconstructed table. These transformations take place when sampling a
-study, so the source charts and embedding cache remain reusable.
+trainer masks those fields. It encodes a recorded diagnosis as a positive
+presence indicator. A zero means that the chart contains no matching code.
+
+The documented table defines neutral changes and slopes for sparse windows.
+Those defaults apply when a practice receives the feed. A missing feed leaves
+its measurements unavailable. A completion rate requires an encounter history
+and a PRO feed. Role hints require variation in values or their availability
+among context patients both before and after random masking. The sampler
+leaves constant columns alone. These transformations take place when sampling
+a study, so the source charts and embedding cache remain reusable.
 
 Study-level metrics record how often capture varied, the fraction of single-cohort studies,
 the fraction whose program used a disease slot in any role, the proportion of

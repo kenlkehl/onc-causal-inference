@@ -774,6 +774,29 @@ def _standardize(x: np.ndarray) -> np.ndarray:
     return out.astype(np.float32)
 
 
+_RMST_KEYS = ("horizon_days", "rmst", "ite_sd_days")
+
+
+def _mask_documented(table: np.ndarray, n_ctx: int, rng) -> tuple[np.ndarray, np.ndarray]:
+    """Mask usable measurements and return context-supported hint indices."""
+    def variation(ctx):
+        finite = np.isfinite(ctx)
+        counts = finite.sum(axis=0)
+        observed = np.where(finite, ctx, 0.).astype(np.float64)
+        mean = observed.sum(axis=0) / np.maximum(counts, 1)
+        variance = np.where(finite, (observed - mean) ** 2, 0.).sum(axis=0) / np.maximum(counts, 1)
+        return (variance > 1e-16) | ((counts > 0) & (counts < n_ctx))
+
+    supported = variation(table[:n_ctx])
+    if table.shape[1] and rng.random() < 0.5:
+        miss_p = rng.uniform(0.0, 0.30, size=table.shape[1]).astype(np.float32)
+        table = table.copy()
+        # A random mask must never be the only signal for a constant feed.
+        table[(rng.random(table.shape) < miss_p) & supported] = np.nan
+        supported &= variation(table[:n_ctx])
+    return table, np.flatnonzero(supported)
+
+
 class RichRecordsEpisodeStore:
     """Memory-mapped Stream-C cache split (:func:`prepare_rich_cache`) and its episode sampler."""
 
@@ -1088,6 +1111,8 @@ class RichRecordsEpisodeStore:
         kept: Sequence[Sequence[int]],
         rows: Sequence[dict],
         columns: Sequence[str],
+        *,
+        capture=None,
     ) -> np.ndarray:
         """Project the selected columns without consulting the full-chart table."""
         from .captured_documented import captured_documented_row
@@ -1095,7 +1120,10 @@ class RichRecordsEpisodeStore:
         table = np.full((len(sel), len(columns)), np.nan, dtype=np.float32)
         for i, (patient, local, row) in enumerate(zip(sel, kept, rows, strict=True)):
             idx = self.note_offsets[patient] + np.asarray(local, dtype=np.int64)
-            visible = captured_documented_row(row, self.note_parts[idx, 0])
+            disabled = [] if capture is None else [
+                name for name, rate in capture.feeds.items() if rate[i] <= 0
+            ]
+            visible = captured_documented_row(row, self.note_parts[idx, 0], unavailable_feeds=disabled)
             table[i] = [visible.get(name, np.nan) for name in columns]
         return table
 
@@ -1489,7 +1517,7 @@ class RichRecordsEpisodeStore:
                     "p1": conv["true_y1"].astype(np.float64),
                     "y": conv["y"].astype(np.float32),
                     "event": conv.get("event"),
-                    "horizon_days": conv["meta"].get("horizon_days"),
+                    **{k: conv["meta"][k] for k in _RMST_KEYS if k in conv["meta"]},
                     "is_null_hte": conv["meta"].get("is_null_hte", dgp["is_null_hte"]),
                     "outcome_type": otype,
                 }
@@ -1518,10 +1546,13 @@ class RichRecordsEpisodeStore:
                 "p1": conv["true_y1"].astype(np.float64),
                 "y": conv["y"].astype(np.float32),
                 "event": conv.get("event"),
-                "horizon_days": conv["meta"].get("horizon_days"),
+                **{k: conv["meta"][k] for k in _RMST_KEYS if k in conv["meta"]},
                 "is_null_hte": conv["meta"].get("is_null_hte", dgp["is_null_hte"]),
                 "outcome_type": "rmst",
             }
+
+        if dgp.get("outcome_type") == "rmst" and not all(k in dgp for k in _RMST_KEYS):
+            raise ValueError(f"RMST episode requires metadata fields {_RMST_KEYS}")
 
         # 5. Expose only the selected structured records and/or documented extracts.
         revealed: list[str] = []
@@ -1548,13 +1579,17 @@ class RichRecordsEpisodeStore:
             cols = sorted(rev_act + rev_in)
             revealed = [names[i] for i in cols]
             if capture is not None:
-                doc_lead = self._captured_table(sel, kept, rows, revealed)
+                from .captured_documented import CODE_PRESENCE_COLUMNS
+
+                doc_lead = self._captured_table(sel, kept, rows, revealed, capture=capture)
+                # Positive-only ICD extracts encode documentation, never confirmed
+                # disease absence. Match the inference preprocessor before masking.
+                for j, name in enumerate(revealed):
+                    if name in CODE_PRESENCE_COLUMNS:
+                        doc_lead[:, j] = np.isfinite(doc_lead[:, j])
             else:
                 doc_lead = self.documented[np.ix_(sel, col_idx[cols])].astype(np.float32)
-            if doc_lead.shape[1] and rng.random() < 0.5:
-                miss_p = rng.uniform(0.0, 0.30, size=doc_lead.shape[1]).astype(np.float32)
-                doc_lead = doc_lead.copy()
-                doc_lead[rng.random(doc_lead.shape) < miss_p[None, :]] = np.nan
+            doc_lead, eligible = _mask_documented(doc_lead, eff_ctx, rng)
             lead_parts.append(doc_lead)
 
         if want_long:
@@ -1643,11 +1678,6 @@ class RichRecordsEpisodeStore:
             if n_tabular_cols > 0 and role_hint_prob > 0.0:
                 from oci.tabular_pfn.outcomes import sample_training_role_hints
 
-                # Neither true nor distractor hints can name a column missing
-                # throughout the captured context. Query rows never select hints.
-                eligible = np.arange(n_tabular_cols)
-                if capture is not None:
-                    eligible = np.flatnonzero(np.isfinite(lead[:eff_ctx, :n_tabular_cols]).any(axis=0))
                 rh_np = sample_training_role_hints(
                     revealed_roles[eligible],
                     np.random.default_rng([int(seed) & 0xFFFFFFFF, 0x52494348, 2]),
@@ -1710,7 +1740,7 @@ class RichRecordsEpisodeStore:
                     "program_label": dgp["program_label"],
                     "program_sha256": dgp["program_sha256"],
                     "bound_program_sha256": dgp["bound_program_sha256"],
-                    **({key: conv["meta"][key] for key in ("horizon_days", "rmst", "ite_sd_days")}
+                    **({key: dgp[key] for key in _RMST_KEYS}
                        if otype == "rmst" else {}),
                     "program_tag": dgp["program_tag"],
                     "program_columns": dgp["program_columns"],

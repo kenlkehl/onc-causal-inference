@@ -1263,9 +1263,43 @@ def test_visible_documented_counts_and_measurements():
     empty = captured_documented_row({key: [] for key in row}, [])
     assert empty["note_count_180"] == empty["pro_count_180"] == empty["has_pro_modality"] == 0
     assert empty["cross_modal_burst_7d"] == 0
-    for name in ("platelets", "weight_kg", "ldh_jump_60", "pro_fatigue", "pro_fatigue_slope",
-                 "days_since_discharge", "diabetes", "lab_cadence_ratio"):
+    for name in ("platelets", "weight_kg", "platelet_nadir_180", "pro_fatigue",
+                 "days_since_discharge", "diabetes", "pro_completion_rate"):
         assert name not in empty
+    assert empty["lab_cadence_ratio"] == 1.0
+    sparse = ("ldh_jump_60", "anc_cv_180", "pro_fatigue_slope", "weight_change_180")
+    assert all(empty[name] == 0.0 for name in sparse)
+    disabled = captured_documented_row(row, types, unavailable_feeds=("pros", "vitals", "labs"))
+    assert not set((*sparse, "lab_cadence_ratio", "pro_completion_rate")).intersection(disabled)
+    no_denominator = captured_documented_row(row, types, unavailable_feeds=("encounters",))
+    assert no_denominator["pro_count_180"] > 0 and "pro_completion_rate" not in no_denominator
+    old = captured_documented_row(dict(row, labs=[lab(-205, 220, 400, 3)]), types)
+    assert old["platelet_nadir_180"] == 220
+
+    # Event ordering, treatment-day events and follow-up cannot change baseline.
+    scrambled = {k: list(reversed(v)) for k, v in row.items()}
+    scrambled["notes"] = row["notes"]
+    scrambled["encounters"].append({"day_from_index": 0, "setting": "emergency", "icd10cm": ["N18.9"]})
+    scrambled["labs"].append(lab(0, 1, 20, 0))
+    scrambled["vitals"].append({"day_from_index": 1, "weight_kg": 10})
+    scrambled["pros"].append(form(1, 0, 9))
+    projected = captured_documented_row(scrambled, types)
+    assert sorted(projected) == sorted(unknown)
+    np.testing.assert_allclose([projected[k] for k in unknown], list(unknown.values()), equal_nan=True)
+
+
+def test_hint_support_precedes_random_missingness():
+    table = np.array([[0., np.nan, 1., 1.], [0., np.nan, np.nan, 2.], [0., np.nan, 1., 3.],
+                      [1., 3., 1., 4.]], dtype=np.float32)
+    # A true presence pattern is informative. Only query patients show the
+    # first two features, one constant and one absent in context.
+    for seed in range(40):
+        masked, supported = rc._mask_documented(table, 3, np.random.default_rng(seed))
+        np.testing.assert_equal(masked[:, :2], table[:, :2])
+        assert set(supported).issubset({2, 3})
+        if np.array_equal(masked, table, equal_nan=True):
+            np.testing.assert_array_equal(supported, [2, 3])
+        assert np.isfinite(masked[:3, supported]).any(axis=0).all()
 
 
 def test_visible_documented_contract_matches_reference_when_reconstructable(cache):
@@ -1276,6 +1310,10 @@ def test_visible_documented_contract_matches_reference_when_reconstructable(cach
     table = store._captured_table(sel, kept, rows, store.documented_columns)
     valid = np.isfinite(table)
     assert valid.sum() > 100
+    for key in ("ldh_jump_60", "anc_cv_180", "platelet_nadir_180", "weight_change_180",
+                "pro_fatigue_slope", "lab_cadence_ratio"):
+        j = store.documented_columns.index(key)
+        np.testing.assert_array_equal(valid[:, j], np.isfinite(store.documented[sel, j]), err_msg=key)
     np.testing.assert_allclose(table[valid], store.documented[sel][valid], rtol=1e-6, atol=1e-6)
     for key in ("age", "male", "height_cm", "ecog", "insurance_tier", "medication_count", "disease_0"):
         assert not valid[:, store.documented_columns.index(key)].any()
@@ -1319,7 +1357,16 @@ def test_fused_capture_rebuilds_table_and_masks_role_hints(cache, tmp_path, monk
         assert torch.equal(mask.bool(), ~torch.isfinite(x))
         if ep.get("role_hints") is not None:
             assert not ep["role_hints"][:len(cols)][mask[:-1].bool().all(0)].any()
+        from oci.longitudinal.captured_documented import _POSITIVE_CODES
         for j, name in enumerate(cols):
+            if name in _POSITIVE_CODES.values():
+                for i, row in enumerate(ep["rows_ctx"] + ep["rows_q"]):
+                    if mask[i, j]:
+                        continue
+                    coded = any(_POSITIVE_CODES.get(code) == name for e in row["encounters"]
+                                for code in e.get("icd10cm", ()))
+                    assert x[i, j] == int(coded)
+                    covered.add("icd")
             if name in {"age", "ecog", "ses_barrier_score", "disease_0"}:
                 assert mask[:, j].all()
             if name in {"ldh", "albumin", "platelets", "pro_fatigue"}:
@@ -1344,7 +1391,7 @@ def test_fused_capture_rebuilds_table_and_masks_role_hints(cache, tmp_path, monk
             assert no_rows["rows_ctx"] is None and no_rows["rows_q"] is None
             for name in ("X_ctx", "X_q", "M_ctx", "M_q"):
                 torch.testing.assert_close(ep[name], no_rows[name], equal_nan=True)
-    assert {"note_count_180", "pro_count_180", "has_pro_modality", "ed_visits_90", "query_only"} <= covered
+    assert {"note_count_180", "pro_count_180", "has_pro_modality", "ed_visits_90", "query_only", "icd"} <= covered
 
 
 def test_capture_synchronizes_draws_and_acute_care():

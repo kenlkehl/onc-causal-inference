@@ -19,6 +19,7 @@ from .note_types import NOTE_TYPES
 
 _BY_COMPONENT = {component: name for name, component in _LAB_COLUMN.items()}
 _POSITIVE_CODES = {code: name for name, (_, _, code) in {**COMORBIDITIES, **BARRIERS}.items() if code}
+CODE_PRESENCE_COLUMNS = frozenset(_POSITIVE_CODES.values())
 _SEVERITY = {
     "fatigue": "pro_fatigue",
     "general_pain": "pro_pain_mean",
@@ -66,11 +67,14 @@ def _lab_values(labs: list[dict]) -> dict:
         values["log_ldh_ratio"] = math.log(values["ldh"] / 250.0)
     recent = [v for d, v in series["ldh"] if d >= -60]
     earlier = [v for d, v in series["ldh"] if -180 <= d < -60]
+    # These summaries have neutral values for sparse windows in the documented
+    # contract. A disabled feed is handled separately by the caller.
+    values.update(ldh_jump_60=0.0, anc_cv_180=0.0)
     if recent and earlier and min(recent) > 0 and min(earlier) > 0:
         values["ldh_jump_60"] = math.log(np.mean(recent)) - math.log(np.mean(earlier))
     platelets = [v for d, v in series["platelets"] if d >= -180]
-    if platelets:
-        values["platelet_nadir_180"] = min(platelets)
+    if "platelets" in values:
+        values["platelet_nadir_180"] = min(platelets, default=values["platelets"])
     counts = [v for d, v in series["anc"] if d >= -180]
     if len(counts) >= 2 and np.mean(counts) > 0:
         values["anc_cv_180"] = np.std(counts) / np.mean(counts)
@@ -89,9 +93,11 @@ def _pro_values(pros: list[dict], encounters: list[dict]) -> dict:
         "has_pro_modality": int(bool(forms)),
         "pro_dropoff_60d": sum(d >= -60 for d in days) - 0.5 * sum(-180 <= d < -60 for d in days),
         "pro_burst_14d": _burst(unique, 14),
-        "pro_completion_rate": min(2.0, len(unique) / (len(outpatient) + 4)),
+        "pro_fatigue_slope": 0.0,
         "pro_recency_days": -recent[-1] if recent else 180,
     }
+    if any(e["day_from_index"] >= -365 for e in encounters):
+        values["pro_completion_rate"] = min(2.0, len(unique) / (len(outpatient) + 4))
     if forms:
         scores = [{r["symptom"]: r["score"] for r in p["responses"] if r["attribute"] == "severity"}
                   for p in forms]
@@ -106,16 +112,30 @@ def _pro_values(pros: list[dict], encounters: list[dict]) -> dict:
     return values
 
 
-def captured_documented_row(row: dict, note_types: Sequence[int]) -> dict:
-    """Recompute visible record counts and measurements from sorted pre-index events."""
+def captured_documented_row(
+    row: dict, note_types: Sequence[int], *, unavailable_feeds: Sequence[str] = ()
+) -> dict:
+    """Recompute measurements from visible history. Counts describe retained events."""
+    def history(feed):
+        if feed in unavailable_feeds:
+            return []
+        return sorted((e for e in row[feed] if e["day_from_index"] < 0),
+                      key=lambda e: e["day_from_index"])
+
     out = _note_counts(row["notes"], note_types)
-    labs, vitals, encounters = row["labs"], row["vitals"], row["encounters"]
-    out.update(_lab_values(labs))
-    out.update(_pro_values(row["pros"], encounters))
+    labs, vitals, encounters = history("labs"), history("vitals"), history("encounters")
+    if "labs" not in unavailable_feeds:
+        out.update(_lab_values(labs))
+    out.update(_pro_values(history("pros"), encounters))
+    if "pros" in unavailable_feeds:
+        out.pop("pro_fatigue_slope")
+        out.pop("pro_completion_rate", None)
+    if "vitals" not in unavailable_feeds:
+        out["weight_change_180"] = 0.0
     if vitals:
         out["weight_kg"] = round(vitals[-1]["weight_kg"], 1)
         weights = [(v["day_from_index"], v["weight_kg"]) for v in vitals if v["day_from_index"] >= -180]
-        if weights and weights[0][0] < weights[-1][0] and weights[0][1] > 0:
+        if len(weights) >= 2 and weights[0][1] > 0:
             out["weight_change_180"] = 100 * (weights[-1][1] - weights[0][1]) / weights[0][1]
 
     out["ed_visits_90"] = sum(e["setting"] == "emergency" and e["day_from_index"] >= -90 for e in encounters)
@@ -134,7 +154,7 @@ def captured_documented_row(row: dict, note_types: Sequence[int]) -> dict:
 
     lab_days = days(labs)
     out["lab_burst_14d"] = _burst(lab_days, 14)
-    if lab_days:
+    if "labs" not in unavailable_feeds:
         recent = sum(d >= -30 for d in lab_days)
         earlier = sum(-180 <= d < -30 for d in lab_days)
         out["lab_cadence_ratio"] = (recent + 0.5) / (earlier / 5 + 0.5)
