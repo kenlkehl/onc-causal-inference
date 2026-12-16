@@ -83,10 +83,14 @@ def draw_parameters(rng, *, horizon=None, pattern=None, censoring=None, held_out
     if censoring not in ALL_CENSORING:
         raise ValueError(f"Unsupported censoring {censoring}")
     return dict(estimand="rmst", horizon_days=h, time_unit="days", time_origin="treatment_index",
-                endpoint="single_absorbing_event", version=1, pattern=pattern, change_day=change,
+                endpoint="single_absorbing_event", version=2, pattern=pattern, change_day=change,
                 shape=shape, scale_days=scale, early=early, late=late, drift=drift,
                 censoring=censoring, censor_scale_days=float(rng.uniform(550., 2500.)),
-                censor_arm=float(rng.choice([-1., 1.]) * rng.uniform(0.45, 1.4)))
+                censor_arm=float(rng.choice([-1., 1.]) * rng.uniform(0.45, 1.4)),
+                # For source studies with a constant but nonzero link-scale effect,
+                # mix true nulls and uniform log-hazard shifts, fixed before sampling patients.
+                homogeneous_log_hr=(0.0 if rng.random() < 0.5 else
+                                    float(rng.choice([-1., 1.]) * rng.uniform(0.15, 0.8))))
 
 
 def _rates(eta, effect, params):
@@ -134,8 +138,7 @@ def sample_followup(eta, effect, treatment, params, rng, *, censor_score=None):
 
     Under ``censoring='covariate'``, censoring depends on arm and ``censor_score`` (which
     callers on partial-modality benchmarks supply from strictly *observed* pretreatment
-    covariates so conditional independence ``C _|_ T | (A, X_obs)`` holds; defaults to
-    ``eta`` when all prognostic covariates are observed). Under ``censoring='informative'``
+    covariates so conditional independence ``C _|_ T | (A, X_obs)`` holds). Under ``censoring='informative'``
     (MNAR sensitivity), censoring always depends on the true latent prognostic score ``eta``.
     """
     a = np.asarray(treatment, dtype=float)
@@ -148,7 +151,9 @@ def sample_followup(eta, effect, treatment, params, rng, *, censor_score=None):
     elif mode in ("independent", "differential", "covariate", "informative"):
         log_rate = np.zeros(len(a), dtype=np.float64) if mode == "independent" else params["censor_arm"] * (a - 0.5)
         if mode == "covariate":
-            score = np.asarray(eta if censor_score is None else censor_score, dtype=np.float64)
+            score = np.asarray(censor_score, dtype=np.float64)
+            if score.shape != a.shape or not np.isfinite(score).all():
+                raise ValueError("Covariate censoring requires a finite observed score per patient")
             log_rate = log_rate + 0.9 * np.tanh(score)
         elif mode == "informative":
             log_rate = log_rate + 0.9 * np.tanh(np.asarray(eta, dtype=np.float64))
@@ -158,8 +163,26 @@ def sample_followup(eta, effect, treatment, params, rng, *, censor_score=None):
     return observe(t, c, params["horizon_days"])
 
 
+def observed_censor_score(x, missing=None, roles=None):
+    """Use displayed baseline values only, including any measurement error or missingness.
+
+    Pick up to four prognostic columns by structural role when available. The values of
+    other patients, the treatment and the outcome never enter a patient's score.
+    """
+    x = np.asarray(x)
+    if x.ndim != 2 or not x.shape[1]:
+        raise ValueError("Covariate censoring requires observed baseline columns")
+    idx = np.flatnonzero(np.isin(roles, [2, 3, 5]))[:4] if roles is not None else []
+    if not len(idx):
+        idx = np.arange(min(4, x.shape[1]))
+    display = x[:, idx].astype(np.float64)
+    if missing is not None:
+        display[np.asarray(missing)[:, idx] > 0] = np.nan
+    return np.where(np.isfinite(display), np.tanh(display), 0.).sum(axis=1) / np.sqrt(len(idx))
+
+
 def _recompute_rmst_roles(roles: np.ndarray, *, is_null_hte: bool) -> np.ndarray:
-    """Map source hazard/logit roles onto true RMST-scale causal roles.
+    """Map source roles to candidate structural roles for absolute RMST benefit.
 
     Role IDs follow ``oci.tabular_pfn.prior.ROLE_NAMES``:
     ``0=noise, 1=instrument, 2=prognostic, 3=confounder, 4=modifier, 5=dual_role``.
@@ -203,21 +226,27 @@ def simulate_study(study, rng, *, params=None, normalized=False, censor_score=No
     source_is_null = bool(meta.get("is_null_hte", False))
     # Fixed transformations avoid changing a patient's truth with the query mix.
     eta = 2.5 * np.tanh(score / 3.)
-    if source_is_null:
-        # Preserve genuine null-HTE RMST studies (exact zero contrast, tau_RMST == 0)
-        # instead of turning constant binary log-odds ATEs into heterogeneous RMST effects.
+    if not np.any(contrast):
         effect = np.zeros_like(eta)
+    elif source_is_null:
+        # A homogeneous link-scale treatment effect can modify absolute time gained.
+        # Preserve true zero contrasts above, including all explicit null programs.
+        effect = np.full_like(eta, float(params.get("homogeneous_log_hr", 0.0)))
     else:
         effect = 1.8 * np.tanh(contrast / 1.8)
     m0 = arm_mean(eta, 0., params)
     m1 = arm_mean(eta, effect, params)
+    if params["censoring"] == "covariate" and censor_score is None:
+        censor_score = observed_censor_score(study.get("X"), study.get("M"), study.get("roles"))
     y, event = sample_followup(eta, effect, study["t"], params, rng, censor_score=censor_score)
     unit = h if normalized else 1.
     cast = np.float32 if normalized else np.float64
     is_null_rmst = bool(np.std(m1 - m0) <= h * 1e-7)
+    params["effect_structure"] = ("zero" if not np.any(effect) else
+                                  "homogeneous" if np.ptp(effect) < 1e-7 else "heterogeneous")
     meta.update(outcome_type="rmst", horizon_days=h, scale="fraction_of_horizon" if normalized else "days",
                 rmst=params, source_is_null_hte=meta.get("is_null_hte"),
-                is_null_hte=is_null_rmst,
+                is_null_hte=is_null_rmst, ite_sd_days=float(np.std(m1 - m0)),
                 event_rate_realized=float(event.mean()))
     out = {**study, "y": (y / unit).astype(cast), "time": (y / unit).astype(cast),
            "event": event.astype(np.float32), "true_y0": (m0 / unit).astype(cast),
@@ -225,4 +254,7 @@ def simulate_study(study, rng, *, params=None, normalized=False, censor_score=No
     if "roles" in study and study["roles"] is not None:
         meta["source_roles_present"] = True
         out["roles"] = _recompute_rmst_roles(study["roles"], is_null_hte=is_null_rmst)
+        for code, name in enumerate(("n_inst", "n_prog", "n_conf", "n_mod", "n_dual"), 1):
+            meta[name] = int(np.sum(out["roles"] == code))
+        meta["n_active"] = int(np.sum(out["roles"] >= 2))
     return out

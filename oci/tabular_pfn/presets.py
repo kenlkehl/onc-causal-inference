@@ -92,9 +92,8 @@ PRESETS: dict[str, dict] = {
         "description": "Flagship multi-outcome SparseTabularCausalPFN supporting binary (50%), "
         "affine-invariant continuous (25%), and direct restricted mean survival time (RMST, 25%) "
         "outcomes, user-designated confounder/modifier candidate hints (50% partial/noisy hint "
-        "training), and gradient-calibrated CATE + ARD CATE supervision (matching ~0.3x "
-        "CATE-to-outcome gradient norm on the outcome head plus targeted gate/solver supervision, "
-        "with periodic gradient-balance probing at eval_every).",
+        "training), and primary plus auxiliary CATE supervision with gradient-balance "
+        "measurements at each evaluation.",
         "checkpoint": "final",
         "run": {**_ROUND01_RUN, "grad_probe_studies": 6},
         "prior": {

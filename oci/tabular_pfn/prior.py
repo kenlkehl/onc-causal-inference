@@ -3288,6 +3288,8 @@ def convert_study_outcome(
     study: dict[str, Any],
     outcome_type: str,
     rng: np.random.Generator,
+    *,
+    censor_score: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Reuse baseline covariates and assignment for a continuous, Cox or RMST study."""
     if outcome_type == "binary" or study.get("meta", {}).get("outcome_type") == outcome_type:
@@ -3296,7 +3298,7 @@ def convert_study_outcome(
     if outcome_type == "rmst":
         from causal_programs.rmst import simulate_study
 
-        return simulate_study(study, rng, normalized=True)
+        return simulate_study(study, rng, normalized=True, censor_score=censor_score)
 
     t = np.asarray(study["t"], dtype=np.float64)
     p0 = np.clip(np.asarray(study["true_y0"], dtype=np.float64), 1e-4, 1.0 - 1e-4)

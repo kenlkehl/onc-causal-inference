@@ -1475,8 +1475,8 @@ class SparseTabularCausalPFN(nn.Module):
             if otype == "binary":
                 y_stat = y_tok = y_raw
             elif otype == "rmst":
-                # Treatment-agnostic pooled KM for Round-1 univariate screening prevents
-                # arm-imputation confounding leakage before covariate adjustment.
+                # Pooled screening uses no arm-specific imputation. Censoring can
+                # still induce associations between predictors and this score.
                 y_stat = rmst_working_time(t_f, y_raw, ev_f, pooled=True)
                 y_tok = y_km_arm
                 surv_feats = torch.stack([ev_f, y_raw], dim=-1)
@@ -1756,7 +1756,7 @@ class SparseTabularCausalPFN(nn.Module):
                     y_bj = y_km_arm
                 y_tok = y_bj
                 rmst_extra_feats = torch.stack(
-                    [(y_raw >= 1.0 - 1e-6).float(), (y_bj - y_raw).clamp(0.0, 1.0)], dim=-1
+                    [(y_raw >= 1.0).float(), (y_bj - y_raw).clamp(0.0, 1.0)], dim=-1
                 )
                 out_fit, m_loo = _fit_ard_loo_cv_ridge(A_m, y_bj, lam_m, cv_temp, **self._loo_kwargs())
                 t_res = t_f - e_r_loo

@@ -3282,35 +3282,6 @@ class MMAIv23EpisodeStore:
         if n_tabular_cols > 0:
             M_ctx_t = (~torch.isfinite(X_ctx)).float()
             M_q_t = (~torch.isfinite(X_q)).float()
-            if prior is not None and float(getattr(prior, "role_hint_prob", 0.0)) > 0.0:
-                from oci.tabular_pfn.outcomes import sample_training_role_hints
-
-                col_roles = np.zeros(p_tot, dtype=np.int64)
-                c_set = set(int(x) for x in c_loc)
-                p_set = set(int(x) for x in p_loc)
-                m_set = set(int(x) for x in ht_locs)
-                for j_col, loc_id in enumerate(rev_loc_sorted):
-                    li = int(loc_id)
-                    is_c = li in c_set
-                    is_m = li in m_set
-                    if is_c and is_m:
-                        col_roles[j_col] = 5  # dual_role
-                    elif is_m:
-                        col_roles[j_col] = 4  # modifier
-                    elif is_c:
-                        col_roles[j_col] = 3  # confounder
-                    elif li in p_set:
-                        col_roles[j_col] = 2  # prognostic
-                rh_np = sample_training_role_hints(
-                    col_roles[:n_tabular_cols],
-                    np.random.default_rng([int(seed) & 0xFFFFFFFF, 0x56323348]),
-                    prob=float(prior.role_hint_prob),
-                )
-                if rh_np is not None:
-                    full_rh = np.zeros((p_tot, 2), dtype=np.float32)
-                    full_rh[:n_tabular_cols] = rh_np
-                    role_hints_t = torch.from_numpy(full_rh).to(dev)
-
         n_active_cont = int(np.sum(~valid_bin[np.unique(np.concatenate([c_loc, ht_locs]))]))
         otype = "binary"
         event_ctx_t = None
@@ -3338,6 +3309,7 @@ class MMAIv23EpisodeStore:
                     },
                     otype,
                     rng,
+                    censor_score=tl_all[:, 0] - np.log(12.),  # observed log1p(note count)
                 )
                 y_ctx_np = conv["y"][:eff_ctx]
                 t0_q_np = conv["true_y0"][eff_ctx:]
@@ -3353,6 +3325,40 @@ class MMAIv23EpisodeStore:
                     t1_q_np = t1_q_np - shift
                 if otype in ("survival", "rmst"):
                     event_ctx_t = torch.from_numpy(conv["event"][:eff_ctx]).to(dev)
+        if n_tabular_cols > 0:
+            if prior is not None and float(getattr(prior, "role_hint_prob", 0.0)) > 0.0:
+                from oci.tabular_pfn.outcomes import sample_training_role_hints
+
+                col_roles = np.zeros(p_tot, dtype=np.int64)
+                c_set = set(int(x) for x in c_loc)
+                p_set = set(int(x) for x in p_loc)
+                m_set = set(int(x) for x in ht_locs)
+                for j_col, loc_id in enumerate(rev_loc_sorted):
+                    li = int(loc_id)
+                    is_c = li in c_set
+                    is_m = li in m_set
+                    if is_c and is_m:
+                        col_roles[j_col] = 5  # dual_role
+                    elif is_m:
+                        col_roles[j_col] = 4  # modifier
+                    elif is_c:
+                        col_roles[j_col] = 3  # confounder
+                    elif li in p_set:
+                        col_roles[j_col] = 2  # prognostic
+                if otype == "rmst":
+                    from causal_programs.rmst import _recompute_rmst_roles
+
+                    col_roles = _recompute_rmst_roles(col_roles, is_null_hte=conv["meta"]["is_null_hte"])
+                rh_np = sample_training_role_hints(
+                    col_roles[:n_tabular_cols],
+                    np.random.default_rng([int(seed) & 0xFFFFFFFF, 0x56323348]),
+                    prob=float(prior.role_hint_prob),
+                )
+                if rh_np is not None:
+                    full_rh = np.zeros((p_tot, 2), dtype=np.float32)
+                    full_rh[:n_tabular_cols] = rh_np
+                    role_hints_t = torch.from_numpy(full_rh).to(dev)
+
         out = {
             "X_ctx": X_ctx,
             "X_q": X_q,
@@ -3372,7 +3378,8 @@ class MMAIv23EpisodeStore:
                 "thin_mode": thin_mode,
                 "thin_omitted": thin_omitted,
                 "scale": scale_mode,
-                **({"horizon_days": conv["meta"]["horizon_days"]} if otype == "rmst" else {}),
+                **({key: conv["meta"][key] for key in ("horizon_days", "rmst", "is_null_hte", "ite_sd_days")}
+                   if otype == "rmst" else {}),
                 "outcome_type": otype,
                 "n_ctx": eff_ctx,
                 "n_q": eff_q,

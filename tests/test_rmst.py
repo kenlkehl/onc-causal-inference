@@ -242,31 +242,34 @@ def test_tabular_cli_horizon_and_model_guard(tmp_path):
     predict_tabular(model, ctx, query, path, outcome_type="rmst", horizon_days=365.)
     frame = pq.read_table(path).to_pandas()
     assert (frame.horizon_days == 365).all()
+    assert (frame[["rmst_control_sd_days", "rmst_treated_sd_days"]] > 0.).all().all()
     assert frame.rmst_control_days.between(1., 365).all()
     np.testing.assert_allclose(frame.rmst_difference_days, frame.rmst_treated_days - frame.rmst_control_days)
 
 
-def test_rmst_conditional_working_time_unbiased_and_safe():
+def test_rmst_conditional_working_time_with_correct_ph_score_and_no_events():
     from oci.tabular_pfn.outcomes import rmst_conditional_working_time, rmst_support_summary
 
     rng = np.random.default_rng(2026)
-    n = 4000
+    n = 50000
     x = rng.normal(size=n)
     # Strong confounding + covariate-dependent censoring on a null-HTE RMST study
     e = 1.0 / (1.0 + np.exp(-1.1 * x))
     t = (rng.random(n) < e).astype(np.float64)
-    params = rmst.draw_parameters(rng, horizon=365.0, pattern="weibull", censoring="covariate", held_out=True)
+    # Fix the event and censoring distributions independently of the sampled patients.
+    params = rmst.draw_parameters(np.random.default_rng(901), horizon=365., pattern="weibull",
+                                  censoring="covariate", held_out=True)
+    params.update(scale_days=365., censor_scale_days=365., shape=1.2, censor_arm=.6)
     eta = 1.1 * x
     true_m0 = rmst.arm_mean(eta, 0.0, params) / 365.0
-    u_days, d = rmst.sample_followup(eta, np.zeros(n), t, params, rng, censor_score=eta)
+    u_days, d = rmst.sample_followup(eta, np.zeros(n), t, params, rng, censor_score=x)
     u = u_days / 365.0
 
     y_km = rmst_working_time(torch.from_numpy(t), torch.from_numpy(u), torch.from_numpy(d)).numpy()
     y_cond = rmst_conditional_working_time(
         torch.from_numpy(t), torch.from_numpy(u), torch.from_numpy(d), torch.from_numpy(eta)
     ).numpy()
-    # Conditional working time must lie in [u, 1] and satisfy E[Y_cond - m_A(X) | A] ~= 0
-    # under strong confounding + covariate-dependent censoring, where arm-marginal KM is biased.
+    # The supplied true PH score is an ideal case. Here arm-marginal KM is biased.
     assert np.all(y_cond >= u - 1e-5) and np.all(y_cond <= 1.0 + 1e-5)
     bias_cond = max(abs(float(np.mean(y_cond[t == a] - true_m0[t == a]))) for a in (0, 1))
     bias_km = max(abs(float(np.mean(y_km[t == a] - true_m0[t == a]))) for a in (0, 1))
@@ -294,16 +297,46 @@ def test_rmst_conditional_working_time_unbiased_and_safe():
     assert supp.shape == (4,) and torch.isfinite(supp).all() and (supp >= 0).all() and (supp <= 1).all()
 
 
+def test_misspecified_shared_risk_score_can_bias_subgroup_working_times():
+    from oci.tabular_pfn.outcomes import rmst_conditional_working_time
+
+    rng = np.random.default_rng(2026)
+    n = 100_000
+    x = rng.choice([-1., 1.], n)
+    t = (rng.random(n) < .5).astype(float)
+    p = rmst.draw_parameters(np.random.default_rng(901), horizon=365., pattern="delayed",
+                             censoring="covariate", held_out=True)
+    p.update(scale_days=365., censor_scale_days=200., change_day=90., drift=1., censor_arm=.6)
+    eta, effect = np.zeros(n), 1.5 * x
+    u, d = rmst.sample_followup(eta, effect, t, p, rng, censor_score=x)
+    y = 365 * rmst_conditional_working_time(*map(torch.from_numpy, (t, u / 365., d, eta))).numpy()
+    truth_treated = rmst.arm_mean(eta, effect, p)
+    subgroup = (t == 1) & (x == 1.)
+    assert np.mean(u[subgroup] >= 365.) < .01
+    # A common score that is correct for controls misses the delayed interaction.
+    assert np.mean((y - truth_treated)[subgroup]) > 60.
+
+
 def test_rmst_roles_recomputation_null_preservation_and_survival_conversion():
     rng = np.random.default_rng(101)
-    # Null-HTE source must remain null on RMST and demote any modifier roles
+    # The source flag describes a constant link-scale effect. Explicit zero draws stay zero.
     base_null = sample_tabular_study(5, 200, num_features=20, prior=PriorConfig(null_hte_prob=1.0))
     assert base_null["meta"]["is_null_hte"] is True
-    out_null = rmst.simulate_study(base_null, rng, normalized=True)
+    p = rmst.draw_parameters(rng, pattern="exponential", horizon=365)
+    out_null = rmst.simulate_study(base_null, rng, normalized=True, params=dict(p, homogeneous_log_hr=0.))
     assert out_null["meta"]["is_null_hte"] is True
     np.testing.assert_array_equal(out_null["true_ite"], 0.0)
     assert not np.isin(out_null["roles"], [4, 5]).any()
 
+    # A common hazard ratio allows different numbers of days gained.
+    assert out_null["meta"]["rmst"]["effect_structure"] == "zero"
+    out_hr = rmst.simulate_study(base_null, rng, params=dict(p, homogeneous_log_hr=-.5))
+    assert out_hr["meta"]["rmst"]["effect_structure"] == "homogeneous"
+    assert out_hr["meta"]["is_null_hte"] is False
+    assert out_hr["meta"]["ite_sd_days"] == pytest.approx(out_hr["true_ite"].std())
+    assert out_hr["true_ite"].min() > 0
+    assert out_hr["true_ite"].std() > .1
+    np.testing.assert_array_equal(out_hr["roles"][base_null["roles"] == 2], 4)
     # Non-null source upgrades prognostic (2->4) and confounder (3->5) roles because RMST is nonlinear in eta
     base_nonnull = sample_tabular_study(6, 200, num_features=20, prior=PriorConfig(null_hte_prob=0.0))
     assert base_nonnull["meta"]["is_null_hte"] is False
@@ -471,3 +504,47 @@ def test_equity_stratum_null_draw_scales_with_rmst_horizon():
     rows = score_frozen(_FrozenStub(), [spec], bundle)
     eq_rows = [r for r in rows if r["estimand"] == "equity_ses_low" and r["method"] == "m"]
     assert len(eq_rows) == 1 and eq_rows[0]["null_draw"] is True and eq_rows[0]["false_het_sd"] is not None
+
+
+def test_censoring_requires_a_recorded_score_and_ignores_missing_values():
+    rng = np.random.default_rng(8)
+    p = rmst.draw_parameters(rng, censoring="covariate")
+    with pytest.raises(ValueError, match="observed score"):
+        rmst.sample_followup(np.ones(2), np.zeros(2), np.ones(2), p, rng)
+    x = np.array([[1., 2., 3.], [4., 5., 6.]])
+    mask = np.array([[0, 1, 0], [0, 0, 0]])
+    score = rmst.observed_censor_score(x, mask, [0, 3, 2])
+    x[:, 0] = 19.
+    x[0, 1] = -4.
+    np.testing.assert_array_equal(score, rmst.observed_censor_score(x, mask, [0, 3, 2]))
+    x[1, 1] = -1.
+    assert score[1] != rmst.observed_censor_score(x, mask, [0, 3, 2])[1]
+
+
+def test_late_censoring_does_not_lose_tail_or_include_horizon_jump():
+    from oci.tabular_pfn.outcomes import rmst_conditional_working_time
+
+    # The last survivor has tiny marginal S(u), but no hazard increments after u.
+    u = torch.tensor([.2] * 100 + [.8])
+    d = torch.tensor([1.] * 100 + [0.])
+    eta = torch.tensor([-6.] * 100 + [6.])
+    y = rmst_conditional_working_time(torch.zeros_like(d), u, d, eta)
+    assert y[-1] == 1.
+    torch.testing.assert_close(y[:-1], u[:-1])
+    for grid in (1, 64):
+        y = rmst_conditional_working_time(
+            torch.zeros(2), torch.tensor([.45, 1.]), torch.tensor([0., 1.]), torch.zeros(2), n_grid=grid
+        )
+        torch.testing.assert_close(y, torch.ones(2))
+
+
+def test_cox_likelihood_respects_ties_and_large_score_shifts():
+    from scipy.special import logsumexp
+    from oci.evaluation.rmst import _cox_breslow_negloglik
+    u = np.array([.3, .1, .8, .1, .1])
+    d = np.array([1., 1., 0., 1., 0.])
+    z = np.array([-24., .1, -33., 23., -2.])
+    expected = sum(logsumexp(z[u >= u[i]]) - z[i] for i in np.flatnonzero(d))
+    for shift in (0., -1000., 1000.):
+        val = _cox_breslow_negloglik(z[:, None] + shift, u, d, np.ones(1))
+        assert val == pytest.approx(expected, abs=1e-9)

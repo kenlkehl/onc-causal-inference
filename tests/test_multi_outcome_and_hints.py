@@ -1084,6 +1084,11 @@ def test_presets_and_stage2_stage3_multi_outcome_training_smoke(tmp_path, rmst_o
         for line in (s2_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
+    for row in log_lines:
+        assert sum(row["n_" + k] for k in ("binary", "continuous", "rmst", "survival")) == 3
+        if rmst_only:
+            assert sum(row["n_rmst_" + k] for k in ("zero", "homogeneous", "heterogeneous")) == 3
+            assert row["mean_rmst_ite_sd_days"] >= 0.
     assert log_lines and "cate_loss_share" in log_lines[-1]
     assert np.isfinite(log_lines[-1]["cate_loss_share"])
     assert any(k.startswith("eval_by_outcome/") for k in log_lines[-1])

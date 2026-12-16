@@ -2412,7 +2412,7 @@ class MultimodalTabularPFN(nn.Module):
                     y_bj = y_km_arm
                 y_tok = y_bj
                 rmst_extra_feats = torch.stack(
-                    [(y_raw >= 1.0 - 1e-6).float(), (y_bj - y_raw).clamp(0.0, 1.0)], dim=-1
+                    [(y_raw >= 1.0).float(), (y_bj - y_raw).clamp(0.0, 1.0)], dim=-1
                 )
                 out_fit, m_loo = _fit_ard_loo_cv_ridge(A_m, y_bj, lam_m, cv_temp, **loo_kw)
                 t_res = t_f - e_r_loo
@@ -3401,7 +3401,7 @@ def _load_init_state(
                 src_t.ndim == 2
                 and dst_t.ndim == 2
                 and src_t.shape[1] == dst_t.shape[1]
-                and src_t.shape[0] < dst_t.shape[0]
+                and (src_t.shape[0], dst_t.shape[0]) == (3, 4)
             ):
                 up = dst_t.clone()
                 up[: src_t.shape[0]] = src_t.to(device=dst_t.device, dtype=dst_t.dtype)
@@ -3873,6 +3873,23 @@ def _harness_summary(records: list[dict]) -> dict:
     return summarize(score_cohorts(preds, truths), n_boot=1000)
 
 
+def _record_censor_score(rows):
+    """Baseline record volume in the observed modalities only."""
+    counts = [len(row["notes"]) if row.get("notes") is not None else 0 for row in rows]
+    return np.log1p(counts) - np.log(12.)
+
+
+def _rmst_record_hints(prov, conv, seed):
+    """Assign simulated hints on the same effect scale as the tabular sampler."""
+    if "extra_tabular_role_hints" not in prov or "extra_tabular_roles" not in prov:
+        return prov.get("extra_tabular_role_hints")
+    from causal_programs.rmst import _recompute_rmst_roles
+
+    roles = _recompute_rmst_roles(prov["extra_tabular_roles"], is_null_hte=conv["meta"]["is_null_hte"])
+    # The independent indicator for providing hints was sampled during record generation.
+    return sample_training_role_hints(roles, np.random.default_rng(seed), prob=1.0)
+
+
 @torch.inference_mode()
 def evaluate_multimodal_pfn(
     model: MultimodalTabularPFN,
@@ -4022,6 +4039,7 @@ def evaluate_multimodal_pfn(
                         },
                         ep_otype,
                         out_rng,
+                        censor_score=_record_censor_score(rows),
                     )
                     ep_t_ctx = torch.from_numpy(conv["t"][:context_size]).to(dev)
                     ep_y_ctx = torch.from_numpy(conv["y"][:context_size]).to(dev)
@@ -4067,6 +4085,7 @@ def evaluate_multimodal_pfn(
                         },
                         "rmst",
                         out_rng,
+                        censor_score=_record_censor_score(rows),
                     )
                     ep_otype = "rmst"
                     ep_t_ctx = torch.from_numpy(conv["t"][:context_size]).to(dev)
@@ -4095,6 +4114,8 @@ def evaluate_multimodal_pfn(
             et_all = prov.get("extra_tabular")
             et_m_all = prov.get("extra_tabular_M")
             et_rh = prov.get("extra_tabular_role_hints") if eval_role_hint_prob > 0.0 else None
+            if ep_otype == "rmst" and et_rh is not None and prov.get("outcome_type") != "rmst":
+                et_rh = _rmst_record_hints(prov, conv, [seed, int(step_meta), 0x48494E54])
             rec = _score_multimodal_pfn_episode(
                 model,
                 rows,
@@ -5723,6 +5744,7 @@ def train_multimodal_pfn(
                                 },
                                 "rmst",
                                 mm_out_rng,
+                                censor_score=_record_censor_score(rows),
                             )
                             mm_otype = "rmst"
                             mm_t_ctx = torch.from_numpy(conv["t"][:n_ctx_ep]).to(dev)
@@ -5778,6 +5800,7 @@ def train_multimodal_pfn(
                                 },
                                 mm_otype,
                                 mm_out_rng,
+                                censor_score=_record_censor_score(rows),
                             )
                             mm_t_ctx = torch.from_numpy(conv["t"][:n_ctx_ep]).to(dev)
                             mm_y_ctx = torch.from_numpy(conv["y"][:n_ctx_ep]).to(dev)
@@ -5825,6 +5848,8 @@ def train_multimodal_pfn(
                         if model.tabular_head.cfg.enable_role_hints
                         else None
                     )
+                    if mm_otype == "rmst" and mm_rh is not None and prov.get("outcome_type") != "rmst":
+                        mm_rh = _rmst_record_hints(prov, conv, [seed, step, micro_idx, 0x48494E54])
                     detach_head_now = bool(
                         detach_head_on_notes_only and mm_notes_only and not cur_head_frozen
                     )

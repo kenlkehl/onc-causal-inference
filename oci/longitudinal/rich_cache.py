@@ -1359,73 +1359,6 @@ class RichRecordsEpisodeStore:
         dgp = self._program_outcomes(sel, col_idx, lib_rng, tabular_sampler, record_programs, record_program_prob)
         if dgp is None:
             return None
-        if dgp.get("outcome_type", "binary") == "binary" and (
-            continuous_outcome_prob > 0.0 or survival_outcome_prob > 0.0
-        ):
-            from oci.tabular_pfn.prior import PriorConfig, convert_study_outcome, sample_outcome_type
-
-            out_rng = np.random.default_rng([int(seed) & 0xFFFFFFFF, 0x52494348])
-            otype = sample_outcome_type(
-                PriorConfig(
-                    continuous_outcome_prob=float(continuous_outcome_prob),
-                    survival_outcome_prob=float(survival_outcome_prob),
-                    survival_estimand=survival_estimand,
-                ),
-                out_rng,
-            )
-            if otype != "binary":
-                conv = convert_study_outcome(
-                    {
-                        "t": dgp["t"],
-                        "y": dgp["y"],
-                        "true_propensity": dgp["true_prop"],
-                        "true_y0": dgp["p0"],
-                        "true_y1": dgp["p1"],
-                        "true_ite": dgp["p1"] - dgp["p0"],
-                        "meta": {"is_null_hte": dgp["is_null_hte"]},
-                    },
-                    otype,
-                    out_rng,
-                )
-                dgp = {
-                    **dgp,
-                    "p0": conv["true_y0"].astype(np.float64),
-                    "p1": conv["true_y1"].astype(np.float64),
-                    "y": conv["y"].astype(np.float32),
-                    "event": conv.get("event"),
-                    "horizon_days": conv["meta"].get("horizon_days"),
-                    "is_null_hte": conv["meta"].get("is_null_hte", dgp["is_null_hte"]),
-                    "outcome_type": otype,
-                }
-        elif dgp.get("outcome_type") == "survival" and str(survival_estimand) == "rmst":
-            from oci.tabular_pfn.prior import convert_study_outcome
-
-            out_rng = np.random.default_rng([int(seed) & 0xFFFFFFFF, 0x52494348])
-            conv = convert_study_outcome(
-                {
-                    "t": dgp["t"],
-                    "y": dgp["y"],
-                    "event": dgp.get("event"),
-                    "true_propensity": dgp["true_prop"],
-                    "true_y0": dgp["p0"],
-                    "true_y1": dgp["p1"],
-                    "true_ite": dgp["p1"] - dgp["p0"],
-                    "meta": {"outcome_type": "survival", "is_null_hte": dgp["is_null_hte"]},
-                },
-                "rmst",
-                out_rng,
-            )
-            dgp = {
-                **dgp,
-                "p0": conv["true_y0"].astype(np.float64),
-                "p1": conv["true_y1"].astype(np.float64),
-                "y": conv["y"].astype(np.float32),
-                "event": conv.get("event"),
-                "horizon_days": conv["meta"].get("horizon_days"),
-                "is_null_hte": conv["meta"].get("is_null_hte", dgp["is_null_hte"]),
-                "outcome_type": "rmst",
-            }
-
         # 4. Capture is downstream of the DGP. A separate RNG also preserves paired draws.
         if obs_mode_override is not None:
             obs_mode = obs_mode_override
@@ -1454,6 +1387,81 @@ class RichRecordsEpisodeStore:
 
             capture = draw_capture(self, sel, kept, capture_rng)
             kept = capture.notes
+
+        # Keep the event law independent of capture. For covariate-dependent dropout
+        # only, use the number of notes that actually remain in the patient's record.
+        def censor_score():
+            counts = self.note_lengths[sel] if kept is None else np.asarray([len(k) for k in kept])
+            return np.log1p(counts) - np.log(32.)
+
+        if dgp.get("outcome_type", "binary") == "binary" and (
+            continuous_outcome_prob > 0.0 or survival_outcome_prob > 0.0
+        ):
+            from oci.tabular_pfn.prior import PriorConfig, convert_study_outcome, sample_outcome_type
+
+            out_rng = np.random.default_rng([int(seed) & 0xFFFFFFFF, 0x52494348])
+            otype = sample_outcome_type(
+                PriorConfig(
+                    continuous_outcome_prob=float(continuous_outcome_prob),
+                    survival_outcome_prob=float(survival_outcome_prob),
+                    survival_estimand=survival_estimand,
+                ),
+                out_rng,
+            )
+            if otype != "binary":
+                conv = convert_study_outcome(
+                    {
+                        "t": dgp["t"],
+                        "y": dgp["y"],
+                        "true_propensity": dgp["true_prop"],
+                        "true_y0": dgp["p0"],
+                        "true_y1": dgp["p1"],
+                        "true_ite": dgp["p1"] - dgp["p0"],
+                        "meta": {"is_null_hte": dgp["is_null_hte"]},
+                    },
+                    otype,
+                    out_rng,
+                    censor_score=censor_score() if otype == "rmst" else None,
+                )
+                dgp = {
+                    **dgp,
+                    "p0": conv["true_y0"].astype(np.float64),
+                    "p1": conv["true_y1"].astype(np.float64),
+                    "y": conv["y"].astype(np.float32),
+                    "event": conv.get("event"),
+                    "horizon_days": conv["meta"].get("horizon_days"),
+                    "is_null_hte": conv["meta"].get("is_null_hte", dgp["is_null_hte"]),
+                    "outcome_type": otype,
+                }
+        elif dgp.get("outcome_type") == "survival" and str(survival_estimand) == "rmst":
+            from oci.tabular_pfn.prior import convert_study_outcome
+
+            out_rng = np.random.default_rng([int(seed) & 0xFFFFFFFF, 0x52494348])
+            conv = convert_study_outcome(
+                {
+                    "t": dgp["t"],
+                    "y": dgp["y"],
+                    "event": dgp.get("event"),
+                    "true_propensity": dgp["true_prop"],
+                    "true_y0": dgp["p0"],
+                    "true_y1": dgp["p1"],
+                    "true_ite": dgp["p1"] - dgp["p0"],
+                    "meta": {"outcome_type": "survival", "is_null_hte": dgp["is_null_hte"]},
+                },
+                "rmst",
+                out_rng,
+                censor_score=censor_score(),
+            )
+            dgp = {
+                **dgp,
+                "p0": conv["true_y0"].astype(np.float64),
+                "p1": conv["true_y1"].astype(np.float64),
+                "y": conv["y"].astype(np.float32),
+                "event": conv.get("event"),
+                "horizon_days": conv["meta"].get("horizon_days"),
+                "is_null_hte": conv["meta"].get("is_null_hte", dgp["is_null_hte"]),
+                "outcome_type": "rmst",
+            }
 
         # 5. Expose only the selected structured records and/or documented extracts.
         revealed: list[str] = []
@@ -1513,6 +1521,8 @@ class RichRecordsEpisodeStore:
 
             refs = record_role_names(dgp["bound_program"], is_null_hte=dgp["is_null_hte"])
             t_refs, y_refs, e_refs = refs["t"], refs["y"], refs["tau"]
+            if dgp.get("outcome_type") == "rmst" and not dgp["is_null_hte"]:
+                e_refs = e_refs | y_refs
             for j_col, col_name in enumerate(revealed):
                 in_t = col_name in t_refs
                 in_y = col_name in y_refs
@@ -1634,7 +1644,8 @@ class RichRecordsEpisodeStore:
                     "program_label": dgp["program_label"],
                     "program_sha256": dgp["program_sha256"],
                     "bound_program_sha256": dgp["bound_program_sha256"],
-                    **({"horizon_days": dgp["horizon_days"]} if otype == "rmst" else {}),
+                    **({key: conv["meta"][key] for key in ("horizon_days", "rmst", "ite_sd_days")}
+                       if otype == "rmst" else {}),
                     "program_tag": dgp["program_tag"],
                     "program_columns": dgp["program_columns"],
                     "library_attempts": dgp["library_attempts"],

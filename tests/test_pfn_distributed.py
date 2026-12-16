@@ -143,7 +143,7 @@ def test_torchrun_matches_single_process(tmp_path):
             assert any(row.get("n_head_detached_micros", 0) for row in logs[1])
         for expected, actual in zip(*logs):
             assert (expected.get("event"), expected["step"]) == (actual.get("event"), actual["step"])
-            for key in ("loss", "mean_p", "mean_n_ctx", "mm_loss", "tab_loss", "valid_micros",
+            for key in ("loss", "mean_p", "mean_n_ctx", "n_binary", "n_rmst", "n_continuous", "mm_loss", "tab_loss", "valid_micros",
                         "mean_mm_n", "mean_tab_n", "n_head_detached_micros", "anchor_loss", "tabular_head_frozen", "tab_cate_rmse", "eval_cate_rmse"):
                 if expected.get(key) is not None:
                     assert actual[key] == pytest.approx(expected[key], abs=1e-5)
@@ -191,3 +191,9 @@ touch "$2/checkpoint.pt"
 
 if __name__ == "__main__":
     _worker(Path(sys.argv[1]), sys.argv[2])
+
+
+def test_resume_requires_a_saved_checkpoint(tmp_path):
+    with pytest.raises(FileNotFoundError, match="checkpoint.pt"):
+        run_tabular_training(tmp_path, 2, "cpu", resume=True)
+    assert not (tmp_path / "metrics.jsonl").exists()

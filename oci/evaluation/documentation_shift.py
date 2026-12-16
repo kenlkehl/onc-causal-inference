@@ -121,8 +121,5 @@ class DocumentationShiftMethod(MultimodalTabularPFNMethod):
                 "view_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                 "comparison_target": "original_full_information"}
 
-    def features(self, inputs: CohortInputs):
-        return super().features(documentation_view(inputs, self.view))
-
     def features_with_metadata(self, inputs: CohortInputs):
         return super().features_with_metadata(documentation_view(inputs, self.view))

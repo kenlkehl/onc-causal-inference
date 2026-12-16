@@ -801,6 +801,8 @@ def _write_draw(arm: str, generator: str, corpus_index: int, corpus: str, k: int
         for term in draw.outcome_interactions:
             y_names.update((term.a.name, term.b.name))
         mod_names = _draw_modifier_sources(draw.modifier) if draw.delta1 else set()
+        if outcome_type == "rmst" and (draw.delta0 or draw.delta1):
+            mod_names.update(y_names)
         conf_names = t_names & (y_names | mod_names)
         hints = build_blinded_role_hints(tabular_columns, conf_names, mod_names, hint_rng)
         hints_rel = f"{HINTS_DIR}/{dgp}.json"

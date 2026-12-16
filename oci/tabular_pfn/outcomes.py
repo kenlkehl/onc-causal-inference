@@ -575,6 +575,8 @@ def format_prediction_columns(
             "rmst_control_days": m0,
             "rmst_treated_days": m1,
             "rmst_difference_days": diff,
+            "rmst_control_sd_days": s0,
+            "rmst_treated_sd_days": s1,
             "propensity_score": pr,
         }
     if otype == "continuous":
@@ -601,8 +603,8 @@ def rmst_working_time(treatment, time, event, *, pooled: bool = False):
     """Context feature on [0,1] for initial screening and arm baseline centering.
 
     Uses Kaplan–Meier conditional remaining area for early censors. With ``pooled=True``,
-    imputes using the treatment-agnostic pooled KM curve so Round-1 univariate screening
-    cannot leak treatment-arm confounding into early-censored observations.
+    the first univariate screen uses a common curve without passing in the treatment.
+    Pooled imputation can still be biased under differential follow-up.
     Tied failures precede censoring. Carry the last survival step through 1.
     """
     if event is None:
@@ -641,12 +643,13 @@ def rmst_conditional_working_time(
 
         U_i + int_{U_i}^1 exp(-H_{0,a}(s) * exp(eta_i)) ds / exp(-H_{0,a}(U_i) * exp(eta_i))
 
-    via an exact arm-stratified Breslow baseline hazard ``H_{0,a}`` given out-of-fold prognostic
-    log-hazards ``eta``. Under conditionally independent censoring ``C _|_ T | (A, X)``
-    (confounding, differential arm dropout, and observed-covariate censoring) and arm-specific
-    non-PH hazard curves (delayed, waning, crossing), this target preserves
-    ``E[Y_bj | X, A] = m_A(X)`` while remaining bounded in ``[U_i, 1]`` with zero weight blow-up.
+    using estimated arm-specific Breslow baselines and working prognostic scores.
+    This is a feature, not an unbiased censoring adjustment. A misspecified risk model
+    or a lack of follow-up support can distort conditional residual life. Use the exact
+    step integral for small arms and midpoint quadrature for larger ones.
     """
+    if int(n_grid) < 1:
+        raise ValueError("n_grid must be positive")
     if event is None:
         raise ValueError("RMST requires event indicators")
     dev = time.device
@@ -655,8 +658,7 @@ def rmst_conditional_working_time(
     eta64 = eta.to(device=dev, dtype=torch.float64).clamp(-6.0, 6.0)
     work = t64.clone()
 
-    g = torch.linspace(0.0, 1.0, int(n_grid) + 1, device=dev, dtype=torch.float64)
-    dt = 1.0 / float(n_grid)
+    mid = (torch.arange(n_grid, device=dev, dtype=torch.float64) + 0.5) / n_grid
 
     for arm in (0, 1):
         mask = treatment == arm
@@ -665,7 +667,7 @@ def rmst_conditional_working_time(
         u_a = t64[mask]
         d_a = ev64[mask]
         eta_a = eta64[mask]
-        early_cens = (d_a < 0.5) & (u_a < 1.0 - 1e-7)
+        early_cens = (d_a < 0.5) & (u_a < 1.0)
         if not bool(early_cens.any().item()):
             continue
         if float(d_a.sum().item()) <= 0.0:
@@ -686,26 +688,25 @@ def rmst_conditional_working_time(
         risk_g = torch.flip(torch.cumsum(torch.flip(w_g, [0]), dim=0), [0])
         H_g = torch.cumsum((d_g / risk_g) * torch.exp(-shift), dim=0)
 
-        idx_grid = torch.searchsorted(uniq_t, g, right=True) - 1
-        H_grid = torch.where(idx_grid >= 0, H_g[idx_grid.clamp_min(0)], torch.zeros_like(g))
-        idx_u = torch.searchsorted(uniq_t, u_a, right=True) - 1
-        H_u = torch.where(idx_u >= 0, H_g[idx_u.clamp_min(0)], torch.zeros_like(u_a))
-
-        exp_eta_a = torch.exp(eta_a)
-        S_grid = torch.exp(-(exp_eta_a[:, None] * H_grid[None, :]).clamp_max(80.0))
-        S_u = torch.exp(-(exp_eta_a * H_u).clamp_max(80.0))
-
-        seg = 0.5 * (S_grid[:, :-1] + S_grid[:, 1:]) * dt
-        suffix = torch.zeros_like(S_grid)
-        suffix[:, :-1] = seg.flip(1).cumsum(1).flip(1)
-
-        k_next = torch.searchsorted(g, u_a, right=True).clamp(max=int(n_grid))
-        rem_w = (g[k_next] - u_a).clamp_min(0.0)
-        S_next = S_grid.gather(1, k_next[:, None]).squeeze(1)
-        tail = 0.5 * (S_u + S_next) * rem_w + suffix.gather(1, k_next[:, None]).squeeze(1)
-        cond_rem = torch.where(S_u > 1e-12, tail / S_u.clamp_min(1e-12), torch.zeros_like(tail))
-        imputed = torch.clamp(u_a + cond_rem, min=u_a, max=torch.ones_like(u_a))
-        work[mask] = torch.where(early_cens, imputed, u_a)
+        # Evaluate S(s | T > u) directly. Taking a ratio of marginal survival
+        # probabilities can turn late censors into failures when S(u) underflows.
+        u = u_a[early_cens, None]
+        w = torch.exp(eta_a[early_cens, None])
+        H_u = H_g[torch.searchsorted(uniq_t, u[:, 0].contiguous())][:, None]
+        if n_uniq <= n_grid:
+            right = torch.cat((uniq_t, uniq_t.new_ones(1)))
+            left = torch.cat((uniq_t.new_zeros(1), uniq_t))
+            width = (right - torch.maximum(u, left)).clamp_min(0.)
+            H = torch.cat((H_g.new_zeros(1), H_g))
+        else:
+            # Each midpoint falls strictly after u and before the horizon.
+            grid = u + (1. - u) * mid
+            idx = torch.searchsorted(uniq_t, grid, right=True) - 1
+            H = H_g[idx.clamp_min(0)]
+            width = (1. - u) / n_grid
+        rem = (width * torch.exp(-w * (H - H_u).clamp_min(0.))).sum(dim=1)
+        u_a[early_cens] = (u[:, 0] + rem).clamp(max=1.)
+        work[mask] = u_a
 
     return work.to(dtype=time.dtype)
 
@@ -724,8 +725,8 @@ def rmst_support_summary(
         if bool(mask.any().item()):
             u_a = t_f[mask]
             d_a = ev_f[mask]
-            cens_a = ((d_a < 0.5) & (u_a < 1.0 - 1e-6)).float().mean()
-            risk_a = (u_a >= 1.0 - 1e-6).float().mean()
+            cens_a = ((d_a < 0.5) & (u_a < 1.0)).float().mean()
+            risk_a = (u_a >= 1.0).float().mean()
         else:
             cens_a = t_f.new_zeros(())
             risk_a = t_f.new_zeros(())

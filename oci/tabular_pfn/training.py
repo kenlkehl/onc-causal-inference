@@ -219,7 +219,7 @@ def load_warm_start_weights(model: SparseTabularCausalPFN, state_dict: dict) -> 
                 src_t.ndim == 2
                 and dst_t.ndim == 2
                 and src_t.shape[1] == dst_t.shape[1]
-                and src_t.shape[0] < dst_t.shape[0]
+                and (src_t.shape[0], dst_t.shape[0]) == (3, 4)
             ):
                 up = dst_t.clone()
                 up[: src_t.shape[0]] = src_t.to(device=dst_t.device, dtype=dst_t.dtype)
@@ -943,7 +943,7 @@ def probe_gradient_balance(
     if p_cont > 0.0:
         active_otypes.append("continuous")
     if p_surv > 0.0:
-        active_otypes.append("survival")
+        active_otypes.append("rmst" if eval_prior.survival_estimand == "rmst" else "survival")
 
     named_params = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
     params = [p for _, p in named_params]
@@ -1230,7 +1230,7 @@ def run_tabular_training(
         "seed": seed,
     }
 
-    if resume and (run_dir / "checkpoint.pt").is_file():
+    if resume:
         saved = torch.load(run_dir / "checkpoint.pt", map_location="cpu", weights_only=False)
         cfg = TabularModelConfig(**saved["model"])
         prior = saved_prior_config(saved)
@@ -1343,6 +1343,12 @@ def run_tabular_training(
             optimizer.zero_grad(set_to_none=True)
             acc = {
                 "invalid_studies": 0,
+                # All ranks reduce an identical, fixed order of counters even
+                # if a rank happens to draw only one endpoint or no studies.
+                "n_binary": 0, "n_continuous": 0, "n_rmst": 0, "n_survival": 0,
+                "n_role_hints": 0,
+                "n_rmst_zero": 0, "n_rmst_homogeneous": 0, "n_rmst_heterogeneous": 0,
+                "n_rmst_null_hte": 0,
                 "loss": 0.0,
                 "outcome_loss": 0.0,
                 "cate_loss": 0.0,
@@ -1359,13 +1365,20 @@ def run_tabular_training(
                 "weighted_role": 0.0,
                 "cate_loss_share": 0.0,
             }
-            p_list, n_list = [], []
+            p_list, n_list, rmst_sd_days = [], [], []
 
             for ep in episodes:
                 n_ctx = len(ep["t"]) - query_size
                 otype = str(ep["meta"].get("outcome_type", "binary"))
                 p_list.append(ep["meta"]["p"])
                 n_list.append(n_ctx)
+                acc[f"n_{otype}"] += 1
+                acc["n_role_hints"] += int(model.cfg.enable_role_hints and ep.get("role_hints") is not None)
+                if otype == "rmst":
+                    meta = ep["meta"]
+                    acc["n_rmst_" + meta["rmst"]["effect_structure"]] += 1
+                    acc["n_rmst_null_hte"] += int(meta["is_null_hte"])
+                    rmst_sd_days.append(meta["ite_sd_days"])
                 X_ctx = torch.from_numpy(ep["X"][:n_ctx]).to(dev)
                 M_ctx = torch.from_numpy(ep["M"][:n_ctx]).to(dev)
                 t_ctx = torch.from_numpy(ep["t"][:n_ctx]).to(dev)
@@ -1427,7 +1440,9 @@ def run_tabular_training(
             del episodes
 
             group.sum_gradients(model.parameters(), dev)
-            metrics = group.metrics(dev, acc, {"mean_n_ctx": n_list, "mean_p": p_list})
+            metrics = group.metrics(dev, acc, {
+                "mean_n_ctx": n_list, "mean_p": p_list, "mean_rmst_ite_sd_days": rmst_sd_days,
+            })
             if metrics["invalid_studies"]:
                 raise FloatingPointError(f"Nonfinite training loss at step {step} in {metrics['invalid_studies']} studies")
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)

@@ -96,12 +96,13 @@ def test_documentation_shift_method_applies_view_in_features_with_metadata(monke
 
     def fake_parent_fwm(self, inputs):
         seen.append(inputs.patients.iloc[0].clinical_text)
-        return ("ok", None)
+        return ("ok", None, None, None, None, None, [], [])
 
     monkeypatch.setattr(MultimodalTabularPFNMethod, "features_with_metadata", fake_parent_fwm)
     method = DocumentationShiftMethod.__new__(DocumentationShiftMethod)
     method.view = "delayed_export"
     out = method.features_with_metadata(base)
-    assert out == ("ok", None)
-    assert len(seen) == 1
+    assert out[0] == "ok"
+    assert method.features(base) == ("ok", None, None, None)
+    assert len(seen) == 2
     assert "Visit -5" not in seen[0] and "Visit -60" in seen[0]

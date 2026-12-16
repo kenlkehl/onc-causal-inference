@@ -368,6 +368,9 @@ def test_stream_a_v23_multi_outcome_hints_and_evaluator(tmp_path, rmst):
             prior=prior,
         )
         seen.add(ep["meta"]["outcome_type"])
+        if ep["meta"]["outcome_type"] == "rmst":
+            assert ep["meta"]["ite_sd_days"] >= 0.
+            assert ep["meta"]["rmst"]["horizon_days"] == ep["meta"]["horizon_days"]
         assert ep["M_ctx"].shape == ep["X_ctx"].shape
         assert ep["M_q"].shape == ep["X_q"].shape
         if ep["role_hints"] is not None:
@@ -584,6 +587,9 @@ def test_stream_c_longitudinal_documented_role_hints_and_multi_outcome_eval(tmp_
             continue
         saw_ld = True
         assert ep["meta"]["obs_mode"] == "longitudinal_documented"
+        if ep["meta"]["outcome_type"] == "rmst":
+            assert ep["meta"]["ite_sd_days"] >= 0.
+            assert ep["meta"]["rmst"]["horizon_days"] == ep["meta"]["horizon_days"]
         assert ep["meta"]["n_tabular_cols"] > 0
         assert ep["rows_ctx"] is not None and ep["rows_q"] is not None
         assert ep["M_ctx"].shape == ep["X_ctx"].shape

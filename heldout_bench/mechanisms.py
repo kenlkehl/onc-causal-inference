@@ -945,12 +945,15 @@ class Draw:
             from causal_programs.rmst import sample_followup
 
             eta = self.outcome_linear_predictor(table)
-            censor_score = eta
-            if self.cell == "secondary_latent" and "latent_frailty" in table.columns:
-                lf = np.asarray(table["latent_frailty"], dtype=np.float64)
-                lf_sd = float(np.std(lf))
-                if np.isfinite(lf_sd) and lf_sd > 1e-8:
-                    censor_score = eta + 0.5 * (lf - float(np.mean(lf))) / lf_sd
+            censor_score = None
+            if self.outcome_params["censoring"] == "covariate":
+                # Only use information documented in the corresponding record view.
+                # A latent modifier or an incompletely documented term in eta cannot
+                # drive this censoring regime, even in the sensitivity cells.
+                cov = self.outcome_params.get("censor_covariate")
+                if cov is None:
+                    raise ValueError("Regenerate the RMST draw to specify an observed censoring covariate")
+                censor_score = np.nan_to_num(table[cov].to_numpy(dtype=np.float64) - 1.5, nan=0.)
             y, event = sample_followup(
                 eta,
                 self.tau(table),
@@ -1040,9 +1043,12 @@ def _strengthen_null_confounding(
     table: pd.DataFrame,
     treat_rate_target: float,
     min_bias: float,
-    recenter_fn,
+    target_mean: float,
 ) -> None:
-    """Enforce nontrivial confounding bias on non-binary null-HTE draws."""
+    """Increase confounding on non-binary null draws, preserving baseline centering."""
+    def recenter_fn():
+        draw.intercept += target_mean - float(draw.outcome_linear_predictor(table).mean())
+
     if abs(naive_bias(draw, table)) >= min_bias:
         return
     y_by_name = {t.name: t for t in draw.outcome_terms}
@@ -1334,7 +1340,7 @@ def build_draw(
                 table,
                 targets["treat_rate"],
                 NULL_MIN_BIAS * outcome_scale,
-                lambda: setattr(draw, "intercept", control_mean - float(np.mean(draw.outcome_linear_predictor(table)))),
+                control_mean,
             )
             achieved_sd = 0.0
         else:
@@ -1404,7 +1410,16 @@ def build_draw(
             from causal_programs.rmst import draw_parameters
 
             params = draw_parameters(rng, held_out=True, **(rmst_design or {}))
-            draw.outcome_params = {**params, "outcome_scale": params["horizon_days"]}
+            effect = draw.tau(table)
+            draw.outcome_params = {
+                **params, "outcome_scale": params["horizon_days"],
+                "effect_structure": ("zero" if not np.any(effect) else
+                                     "homogeneous" if np.ptp(effect) < 1e-7 else "heterogeneous"),
+            }
+            # Held-out treatment effects come from the independent draw above.
+            draw.outcome_params.pop("homogeneous_log_hr", None)
+            if params["censoring"] == "covariate":
+                draw.outcome_params["censor_covariate"] = "pro_fatigue" if generator == "pros_only" else "ecog"
             draw.targets = {"treat_rate": targets["treat_rate"], "horizon_days": params["horizon_days"]}
             if regime == "null":
                 _strengthen_null_confounding(
@@ -1412,7 +1427,7 @@ def build_draw(
                     table,
                     targets["treat_rate"],
                     NULL_MIN_BIAS * params["horizon_days"],
-                    lambda: setattr(draw, "intercept", -float(np.mean(draw.outcome_linear_predictor(table)))),
+                    0.0,
                 )
             out = draw.evaluate(table)
             draw.achieved = {
@@ -1429,7 +1444,7 @@ def build_draw(
                 table,
                 targets["treat_rate"],
                 0.15,
-                lambda: setattr(draw, "intercept", -float(np.mean(draw.outcome_linear_predictor(table)))),
+                0.0,
             )
         draw.targets = {"treat_rate": targets["treat_rate"]}
         out = draw.evaluate(table)

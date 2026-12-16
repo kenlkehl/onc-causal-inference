@@ -9,7 +9,6 @@ from .cate_metrics import CohortPrediction
 from .cate_baselines import ContextPreprocessor
 
 _FEATURE_CLIP = 10.0
-_LP_CLIP = 20.0
 _EXP_LAM_GRID = (0.1, 1.0, 10.0, 100.0)
 _COX_LAM_GRID = (0.3, 3.0, 30.0, 300.0)
 _MODELS = ("km", "exponential", "cox")
@@ -49,7 +48,7 @@ def _fit_exponential_arm(
     def _fit_one(lam: float, x_tr: np.ndarray, r_tr: np.ndarray, w_tr: np.ndarray):
         # sklearn minimizes (1 / (2 sum w)) sum w D + (alpha / 2) ||beta||^2;
         # dividing lam by total exposure makes the penalty O(1/N) and consistent.
-        sk_alpha = float(lam) / max(float(w_tr.sum()), 1.0)
+        sk_alpha = float(lam) / float(w_tr.sum())
         reg = PoissonRegressor(alpha=sk_alpha, max_iter=300, tol=1e-5)
         reg.fit(x_tr, r_tr, sample_weight=w_tr)
         return reg
@@ -78,21 +77,28 @@ def _fit_exponential_arm(
     return _fit_one(lam, x, rate_obs, exposure)
 
 
+def _cox_risk_sets(u: np.ndarray, d: np.ndarray):
+    """Prepare tied risk sets once. Evaluate at log scale even for separated arms."""
+    order = np.argsort(u, kind="stable")
+    times, starts, inv = np.unique(u[order], return_index=True, return_inverse=True)
+    deaths = np.bincount(inv, weights=d[order])
+    log_deaths = np.full(len(times), -np.inf)
+    np.log(deaths, out=log_deaths, where=deaths > 0)
+
+    def evaluate(eta):
+        log_risk = np.logaddexp.accumulate(eta[::-1])[::-1][starts]
+        # Cumulative baseline hazards in log space. No hazard before the first failure.
+        log_h0 = np.logaddexp.accumulate(log_deaths - log_risk)
+        nll = (log_risk[inv] - eta) @ d[order]
+        return nll, log_h0
+
+    return order, times, inv, evaluate
+
+
 def _cox_breslow_negloglik(x: np.ndarray, u: np.ndarray, d: np.ndarray, beta: np.ndarray) -> float:
     """Exact Breslow negative partial log-likelihood (unpenalized)."""
-    order = np.argsort(u, kind="mergesort")
-    u_s, d_s = u[order], d[order]
-    raw_eta = np.clip(x[order] @ beta, -_LP_CLIP, _LP_CLIP)
-    shift = float(np.max(raw_eta))
-    eta = raw_eta - shift
-    exp_eta = np.exp(eta)
-    uniq, inv = np.unique(u_s, return_inverse=True)
-    m = len(uniq)
-    d_k = np.bincount(inv, weights=d_s, minlength=m)
-    e_k = np.bincount(inv, weights=exp_eta, minlength=m)
-    risk_k = np.maximum(np.cumsum(e_k[::-1])[::-1], 1e-300)
-    ev = d_k > 0
-    return float(-np.sum(d_s * eta) + np.sum(d_k[ev] * np.log(risk_k[ev])))
+    order, _, _, evaluate = _cox_risk_sets(u, d)
+    return float(evaluate(x[order] @ beta)[0])
 
 
 def _fit_cox_l2(
@@ -103,28 +109,16 @@ def _fit_cox_l2(
     init: np.ndarray | None = None,
 ) -> np.ndarray:
     """Minimize exact Breslow Cox negative partial log-likelihood + 0.5 * lam * ||beta||^2."""
-    order = np.argsort(u, kind="mergesort")
-    x_s, u_s, d_s = x[order], u[order], d[order]
-    uniq, inv = np.unique(u_s, return_inverse=True)
-    m = len(uniq)
-    d_k = np.bincount(inv, weights=d_s, minlength=m)
-    ev = d_k > 0
+    order, _, inv, evaluate = _cox_risk_sets(u, d)
+    x_s, d_s = x[order], d[order]
     p = x_s.shape[1]
     b0 = np.zeros(p, dtype=np.float64) if init is None else np.asarray(init, dtype=np.float64).copy()
 
     def obj_and_grad(beta: np.ndarray):
-        raw_eta = np.clip(x_s @ beta, -_LP_CLIP, _LP_CLIP)
-        shift = float(np.max(raw_eta))
-        eta = raw_eta - shift
-        exp_eta = np.exp(eta)
-        e_k = np.bincount(inv, weights=exp_eta, minlength=m)
-        risk_k = np.maximum(np.cumsum(e_k[::-1])[::-1], 1e-300)
-        nll = (
-            float(-np.sum(d_s * eta) + np.sum(d_k[ev] * np.log(risk_k[ev])))
-            + 0.5 * lam * float(beta @ beta)
-        )
-        cum_h0 = np.cumsum(d_k / risk_k)
-        resid = exp_eta * cum_h0[inv] - d_s
+        eta = x_s @ beta
+        partial, log_h0 = evaluate(eta)
+        nll = partial + 0.5 * lam * float(beta @ beta)
+        resid = np.exp(eta + log_h0[inv]) - d_s
         grad = x_s.T @ resid + lam * beta
         return nll, grad
 
@@ -135,6 +129,8 @@ def _fit_cox_l2(
         jac=True,
         options={"maxiter": 200, "ftol": 1e-9},
     )
+    if not res.success or not np.isfinite(res.x).all():
+        raise RuntimeError(f"Cox regression did not converge (lambda={lam}): {res.message}")
     return np.asarray(res.x, dtype=np.float64)
 
 
@@ -174,29 +170,18 @@ def _predict_cox_rmst_arm(
     else:
         beta = _fit_cox_l2(x, u, d, 10.0)
 
-    order = np.argsort(u, kind="mergesort")
-    u_s, d_s = u[order], d[order]
-    eta_ctx = np.clip(x[order] @ beta, -_LP_CLIP, _LP_CLIP)
-    shift = float(np.median(eta_ctx))
-    exp_ctx = np.exp(eta_ctx - shift)
-    uniq, inv = np.unique(u_s, return_inverse=True)
-    m = len(uniq)
-    d_k = np.bincount(inv, weights=d_s, minlength=m)
-    e_k = np.bincount(inv, weights=exp_ctx, minlength=m)
-    risk_k = np.maximum(np.cumsum(e_k[::-1])[::-1], 1e-300)
-    ev = d_k > 0
-    ev_times = np.minimum(uniq[ev], h)
-    ev_cum_h0 = np.cumsum(d_k[ev] / risk_k[ev])
-    dt = np.diff(np.r_[0.0, ev_times, h])
-    h0_levels = np.r_[0.0, ev_cum_h0]
-
-    eta_q = np.clip(q @ beta, -_LP_CLIP, _LP_CLIP)
-    w_q = np.exp(eta_q - shift)
-    out = np.empty(len(w_q), dtype=np.float64)
+    order, times, inv, evaluate = _cox_risk_sets(u, d)
+    _, log_h0 = evaluate(x[order] @ beta)
+    # Only event times change the survival step. At h the remaining area is zero.
+    changes = (np.bincount(inv, weights=d[order]) > 0) & (times < h)
+    dt = np.diff(np.r_[0., times[changes], h])
+    log_levels = np.r_[-np.inf, log_h0[changes]]
+    eta_q = q @ beta
+    out = np.empty(len(eta_q), dtype=np.float64)
     chunk = 256
-    for start in range(0, len(w_q), chunk):
-        stop = min(start + chunk, len(w_q))
-        surv = np.exp(-np.outer(w_q[start:stop], h0_levels))
+    for start in range(0, len(eta_q), chunk):
+        stop = min(start + chunk, len(eta_q))
+        surv = np.exp(-np.exp(np.minimum(eta_q[start:stop, None] + log_levels, 40.)))
         out[start:stop] = surv @ dt
     return np.clip(out, 0.0, h)
 

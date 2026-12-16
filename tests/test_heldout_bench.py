@@ -866,3 +866,37 @@ def test_render_settings_validate_python_scales():
     for keys in (("unknown",), ("consult", "consult")):
         with pytest.raises(ValueError):
             RenderSettings(narrative_length_scale_type=tuple((key, 1.0) for key in keys))
+
+
+@pytest.mark.parametrize("seed", [0, 2, 8, 18, 42])
+def test_strengthening_null_draw_preserves_continuous_control_mean(corpus, seed):
+    draw = build_draw(
+        corpus.table, CONTEXTS["dlbcl"], dgp="d00", mechanism="V1", cell="primary",
+        regime="null", generator="notes_only", rng=np.random.default_rng(seed), outcome_type="continuous",
+    )
+    assert draw.achieved["control_mean"] == pytest.approx(draw.targets["control_mean"])
+    np.testing.assert_array_equal(draw.evaluate(corpus.table)["true_ite"], 0.)
+
+
+def test_rmst_covariate_censoring_uses_recorded_covariate(corpus, monkeypatch):
+    from causal_programs import rmst
+
+    table = corpus.table.copy()
+    draw = build_draw(
+        table, CONTEXTS["dlbcl"], dgp="d00", mechanism="V1", cell="primary", regime="benefit",
+        generator="notes_only", rng=np.random.default_rng(43), outcome_type="rmst",
+        rmst_design={"censoring": "covariate"},
+    )
+    scores = []
+    original = rmst.sample_followup
+
+    def capture(*args, **kwargs):
+        scores.append(kwargs["censor_score"].copy())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(rmst, "sample_followup", capture)
+    draw.sample(table, np.random.default_rng(1))
+    table["latent_frailty"] = 10.
+    draw.sample(table, np.random.default_rng(1))
+    np.testing.assert_array_equal(scores[0], scores[1])
+    assert np.std(scores[0]) > 0.

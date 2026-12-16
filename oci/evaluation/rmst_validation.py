@@ -98,10 +98,15 @@ def score_validation(source, input_root, output_root, *, references_only=False, 
     support = {}
     for spec in specs:
         inputs = reader.inputs(spec)
-        support[spec.cohort_id] = {
-            f"at_risk_{a}": int(np.sum((inputs.t_ctx == a) & (inputs.y_ctx >= spec.horizon_days)))
-            for a in (0, 1)
-        }
+        support[spec.cohort_id] = {}
+        for a in (0, 1):
+            arm = inputs.t_ctx == a
+            n_arm = int(arm.sum())
+            n_risk = int(np.sum(arm & (inputs.y_ctx >= spec.horizon_days)))
+            support[spec.cohort_id].update({
+                f"n_arm_{a}": n_arm, f"at_risk_{a}": n_risk,
+                f"at_risk_fraction_{a}": n_risk / n_arm if n_arm else None,
+            })
     reader.freeze()
     names = [m["name"] for m in entries]
     frozen = FrozenRun.load(store, names, specs)
@@ -126,7 +131,11 @@ def score_validation(source, input_root, output_root, *, references_only=False, 
         law = meta["rmst" if source == "tabular" else "outcome_params"]
         if law["horizon_days"] != spec.horizon_days or law["estimand"] != "rmst":
             raise ValueError("Mismatched RMST observation design")
-        support[spec.cohort_id].update(event_pattern=law["pattern"], censoring=law["censoring"])
+        support[spec.cohort_id].update(
+            event_pattern=law["pattern"], censoring=law["censoring"],
+            effect_structure=law.get("effect_structure"),
+            ite_sd_days=float(np.std(truth.truths[spec.cohort_id].true_ite)),
+        )
     rows = score_frozen(verified, specs, truth)
     with (output / "cohorts.jsonl").open("w") as handle:
         for row in rows:
