@@ -50,14 +50,13 @@ GENERATOR_DESCRIPTIONS = {
        "primary care notes before the oncology consultation, the consultation and "
        "oncology progress notes, nursing and social work notes, telephone encounters and patient portal "
        "messages, emergency notes, admission histories and physicals, daily inpatient progress notes, discharge "
-       "summaries, and pathology and imaging reports. Notes are composed like electronic health record notes: "
-       "written narrative, sections copied forward from earlier notes, and imported laboratory tables, vital "
-       "signs, and medication lists. The same patients and notes as the matching longitudinal corpus, without "
-       "the structured modalities.",
-    L: "Dated clinical notes plus four structured modalities within the last year before index: labs (CBC with "
-       "differential, BMP, CMP, LDH panels), encounters (outpatient, emergency, inpatient with ICD-10-CM and "
-       "CPT codes), vital signs, and PRO-CTCAE patient-reported symptom forms. Every number a note states "
-       "equals the structured value recorded that day.",
+       "summaries, and pathology and imaging reports. Narrative, copied sections and imported tables can "
+       "appear together in one note. These are the same patients and notes as the matching longitudinal "
+       "corpus, without the structured modalities.",
+    L: "Dated clinical notes with a variable history, note feed and writing style. Structured records "
+       "cover up to a year before treatment and include laboratory panels (CBC with differential, BMP, "
+       "CMP, LDH), encounters with ICD-10-CM and CPT codes, vital signs and PRO-CTCAE symptom forms. "
+       "Older primary care notes can extend beyond the window of linked structured data.",
     LN: "The same patients and records as the matching longitudinal corpus with the PRO-CTCAE modality removed.",
     P: "The same patients as the matching longitudinal corpus with only the PRO-CTCAE modality kept (no notes, "
        "labs, encounters, or vitals). Patients who completed no forms have an empty record.",
