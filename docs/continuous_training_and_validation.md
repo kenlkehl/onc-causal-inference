@@ -33,12 +33,15 @@ python -m heldout_bench.continuous \
   --output-root artifacts/heldout_continuous --jobs 3 --resume
 python -m oci.evaluation.continuous_validation score --references-only \
   --source multimodal --input-root artifacts/heldout_continuous \
-  --output-root artifacts/continuous_multimodal_references --jobs 3 --resume
+  --output-root artifacts/continuous_multimodal_references --jobs 3 --resume \
+  --feature-cache artifacts/validation_reference_features
 ```
 
 Rerun either command with `--resume` after an interruption. Label generation rechecks the source manifest, patient worlds, design and code, then verifies the files in each completed corpus. It repeats unfinished corpora without contacting a writer. Keep the hidden `.relabel-validation` directory beside the exported arm. Scoring checks its input and method settings, code and bootstrap size before reusing predictions. Choose a fresh destination when those inputs change.
 
 `--jobs` controls the number of simultaneous label workers or CPU reference fits. Workers can each hold a large patient table in memory. Reduce this value if memory is tight and limit BLAS and OpenMP to one thread per worker. PFN methods run one at a time.
+
+For the adjusted reference methods, both endpoint commands can use the same optional `--feature-cache` directory on a fast disk. It stores per-patient word and phrase counts, numeric observations and structured summaries from unsealed synthetic inputs. Each cohort selects its terms and numeric keys, fits TF-IDF, reduces the text dimensions and fits the tabular transformations using the context patients. The cache reuses fitted features only for identical records, structured inputs and ordered context and query IDs. Treatments and outcomes are read separately for each study. The PFNs read their original inputs. A cache can be rebuilt from the source exports.
 
 The [tabular](../benchmarks/continuous_tabular_methods.json) and [multimodal](../benchmarks/continuous_multimodal_methods.json) methods files specify arm means, cross-validated ridge regressions per arm and gradient-boosted trees per arm. Boosting is the designated comparator. All fit on the context. The adjusted multimodal comparators use structured summaries and text features learned on the same context. Once the specified checkpoints are available, omit `--references-only` and choose new output directories.
 

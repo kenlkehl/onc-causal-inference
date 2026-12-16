@@ -73,7 +73,8 @@ def patient_notes(frame) -> list[list[dict[str, Any]]]:
     return [[{"day_from_index": 0, "text": t}] for t in frame["clinical_text"].fillna("").astype(str)]
 
 
-def _structured_rows(frame, notes: list[list[dict[str, Any]]] | None = None) -> list[dict[str, Any]] | None:
+def _structured_rows(frame, notes: list[list[dict[str, Any]]] | None = None, *,
+                     include_empty: bool = False) -> list[dict[str, Any]] | None:
     if not all(s in frame for s in _STRUCTURED_MODALITIES):
         return None
     notes = patient_notes(frame) if notes is None else notes
@@ -82,7 +83,7 @@ def _structured_rows(frame, notes: list[list[dict[str, Any]]] | None = None) -> 
         row = {s: to_python(record.get(s)) if record.get(s) is not None else [] for s in _STRUCTURED_MODALITIES}
         row["notes"] = note_list
         rows.append(row)
-    if not any(row[s] for row in rows for s in _STRUCTURED_MODALITIES):
+    if not include_empty and not any(row[s] for row in rows for s in _STRUCTURED_MODALITIES):
         return None
     return rows
 
@@ -124,11 +125,32 @@ class TextStreamFeaturizer:
                 "min_df": self.min_df, "max_numeric_keys": self.max_numeric_keys,
                 "min_key_fraction": self.min_key_fraction, "structured": self.structured}
 
+    def _tfidf(self, frame, n_ctx):
+        texts = frame["clinical_text"].fillna("").astype(str).tolist()
+        vectorizer = TfidfVectorizer(
+            ngram_range=(1, 2),
+            min_df=min(self.min_df, max(1, n_ctx // 10)),
+            max_features=self.max_features,
+            sublinear_tf=True,
+        )
+        analyzer = vectorizer.build_analyzer()
+        # The TF-IDF block is left out only when no context note has a token
+        # (empty text, as in ``pros_only``); any other vectorizer failure is raised.
+        if any(analyzer(t) for t in texts[:n_ctx]):
+            return vectorizer.fit_transform(texts[:n_ctx]), vectorizer.transform(texts[n_ctx:])
+        return None
+
+    def _observed(self, frame):
+        notes = patient_notes(frame)
+        numbers = [note_numbers(n) for n in notes]
+        if self.structured:
+            return numbers, (modality_summary_matrix(frame, notes), modality_presence_matrix(frame, notes))
+        return numbers, ()
+
     def featurize(self, inputs: CohortInputs):
         n_ctx = inputs.n_ctx
         frame = inputs.patients
-        texts = frame["clinical_text"].fillna("").astype(str).tolist()
-        n_q = len(texts) - n_ctx
+        n_q = len(frame) - n_ctx
         blocks_ctx, blocks_q = [], []
 
         if inputs.tabular_cols:
@@ -144,18 +166,9 @@ class TextStreamFeaturizer:
                     blocks_ctx.append(X_tab_ctx.astype(np.float64))
                     blocks_q.append(X_tab_q.astype(np.float64))
 
-        vectorizer = TfidfVectorizer(
-            ngram_range=(1, 2),
-            min_df=min(self.min_df, max(1, n_ctx // 10)),
-            max_features=self.max_features,
-            sublinear_tf=True,
-        )
-        analyzer = vectorizer.build_analyzer()
-        # The TF-IDF block is left out only when no context note has a token
-        # (empty text, as in ``pros_only``); any other vectorizer failure is raised.
-        if any(analyzer(t) for t in texts[:n_ctx]):
-            tfidf_ctx = vectorizer.fit_transform(texts[:n_ctx])
-            tfidf_q = vectorizer.transform(texts[n_ctx:])
+        tfidf = self._tfidf(frame, n_ctx)
+        if tfidf is not None:
+            tfidf_ctx, tfidf_q = tfidf
             if tfidf_ctx.shape[1] >= 2 and n_ctx >= 2:
                 k = max(1, min(self.svd_dim, tfidf_ctx.shape[1] - 1, n_ctx - 1))
                 svd = TruncatedSVD(n_components=k, random_state=0)
@@ -165,8 +178,7 @@ class TextStreamFeaturizer:
                 blocks_ctx.append(tfidf_ctx.toarray())
                 blocks_q.append(tfidf_q.toarray())
 
-        notes = patient_notes(frame)
-        numbers = [note_numbers(n) for n in notes]
+        numbers, modalities = self._observed(frame)
         counts = Counter(key for row in numbers[:n_ctx] for key in row)
         keys = [key for key, c in counts.most_common() if c >= self.min_key_fraction * n_ctx][: self.max_numeric_keys]
         if keys:
@@ -174,15 +186,10 @@ class TextStreamFeaturizer:
             blocks_ctx.append(matrix[:n_ctx])
             blocks_q.append(matrix[n_ctx:])
 
-        if self.structured:
-            matrix = modality_summary_matrix(frame, notes)
+        for matrix in modalities:
             if matrix is not None:
                 blocks_ctx.append(matrix[:n_ctx])
                 blocks_q.append(matrix[n_ctx:])
-            pres = modality_presence_matrix(frame, notes)
-            if pres is not None:
-                blocks_ctx.append(pres[:n_ctx])
-                blocks_q.append(pres[n_ctx:])
         if not blocks_ctx:
             return np.zeros((n_ctx, 1), dtype=np.float64), np.zeros((n_q, 1), dtype=np.float64), None, None
         return np.hstack(blocks_ctx), np.hstack(blocks_q), None, None

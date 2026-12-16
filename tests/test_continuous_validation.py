@@ -259,7 +259,10 @@ def test_continuous_writer_free_pilot(tmp_path, monkeypatch):
         assert inputs.event_ctx is None and inputs.role_hint_spec is None
         assert inputs.tabular_cols and np.isfinite(inputs.y_ctx).all()
     dest = tmp_path / "scores"
-    report = cv.score_validation("multimodal", dst, dest, references_only=True, n_boot=10, arm="pilot")
+    features = tmp_path / "cache"
+    report = cv.score_validation("multimodal", dst, dest, references_only=True, n_boot=10,
+                                 arm="pilot", feature_cache=features)
+    assert len(list((features / "cohorts").glob("*.npz"))) == len(specs)
     assert set(report["all"]) == {"boosting_t", "ridge_t", "arm_mean"}
     reader.freeze()
     bundle = load_truths(dst, specs, frozen_digest="x", verified_digest="x", reader=reader)

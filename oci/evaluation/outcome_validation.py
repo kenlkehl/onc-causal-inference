@@ -141,7 +141,7 @@ def _sha(path):
 
 
 def score_validation(source, input_root, output_root, *, endpoint, references_only=False, methods_path=None,
-                     n_boot=1000, arm="validation", jobs=1, resume=False):
+                     n_boot=1000, arm="validation", jobs=1, resume=False, feature_cache=None):
     """Freeze all method predictions and verify the stored digest before loading oracle labels."""
     module = {"rmst": rmst, "continuous": continuous}[endpoint]
     if arm not in ("pilot", "validation") or source not in ("tabular", "multimodal"):
@@ -179,9 +179,18 @@ def score_validation(source, input_root, output_root, *, endpoint, references_on
     design_file = root / "design.json"
     assert_not_test_tier(design_file, allow_sealed=False)
 
+    if feature_cache is not None:
+        if source != "multimodal":
+            raise ValueError("Reference feature caching requires multimodal inputs")
+        feature_cache = Path(feature_cache).resolve()
+        assert_not_test_tier(feature_cache, allow_sealed=False)
+        if any(p.resolve() == feature_cache or p.resolve() in feature_cache.parents for p in (root, output)):
+            raise ValueError("Use a separate feature cache outside the validation inputs and outputs")
+
     def recipe():
         return dict(
             source=source, arm=arm, endpoint=endpoint, methods=entries, n_boot=n_boot,
+            cache_code_sha256=_sha(Path(__file__).with_name("reference_cache.py")) if feature_cache else None,
             input_hashes=reader.manifest_sha256(), eval_code_sha256=code_sha256(EVAL_CODE_FILES),
             method_code_sha256=code_sha256(METHOD_CODE_FILES, REPO_ROOT),
             tabular_reader_sha256=_sha(REPO_ROOT / "oci/rounds/tabular.py") if source == "tabular" else None,
@@ -213,11 +222,11 @@ def score_validation(source, input_root, output_root, *, endpoint, references_on
                 raise ValueError("Validation recipe changed while predicting")
 
         return _score(reader, specs, output, entries, endpoint, loader, oracle_dir, source,
-                      n_boot, jobs, expected, verify_recipe)
+                      n_boot, jobs, expected, verify_recipe, feature_cache)
 
 
 def _score(reader, specs, output, entries, endpoint, loader, oracle_dir, source,
-           n_boot, jobs, recipe, verify_recipe):
+           n_boot, jobs, recipe, verify_recipe, feature_cache):
     store = output / "predictions"
     log = SealedLog(sealed=False)
     # Load only one backbone at a time.
@@ -226,8 +235,20 @@ def _score(reader, specs, output, entries, endpoint, loader, oracle_dir, source,
         method_dir = store / entry["name"]
         if method_dir.exists() and not (method_dir / "identity.json").exists() and any(method_dir.iterdir()):
             raise ValueError(f"Missing identity for {entry['name']}")
-        predict_methods(reader, [method], store, log, entries={entry["name"]: entry},
+        inputs = reader
+        if feature_cache is not None and entry.get("role") == "baseline":
+            from .continuous import ContinuousReference
+            from .reference_cache import ReferenceReader
+            from .rmst import RMSTReference
+
+            if ((type(method) is ContinuousReference and method.model != "mean")
+                    or (type(method) is RMSTReference and method.adjusted)):
+                inputs = ReferenceReader(reader.root, reader.arms, cache=feature_cache,
+                                         code=[recipe["eval_code_sha256"], recipe["method_code_sha256"]])
+        predict_methods(inputs, [method], store, log, entries={entry["name"]: entry},
                         jobs=jobs if entry.get("role") == "baseline" else 1)
+        if inputs is not reader:
+            inputs.freeze()
         del method
     support = {}
     for spec in specs:
@@ -333,6 +354,7 @@ def main(endpoint):
     score.add_argument("--methods-path", type=Path)
     score.add_argument("--arm", choices=("pilot", "validation"), default="validation")
     score.add_argument("--n-boot", type=int, default=1000)
+    score.add_argument("--feature-cache", type=Path, help="Shared directory for unsealed multimodal reference features")
     score.add_argument("--jobs", type=int, default=1, help="Workers for CPU reference methods")
     score.add_argument("--resume", action="store_true", help="Verify and reuse completed predictions")
     opts = vars(parser.parse_args())
