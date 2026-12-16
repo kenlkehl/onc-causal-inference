@@ -1176,16 +1176,21 @@ MULTIMODAL_DEFAULTS: dict[str, Any] = {
     "paraphrase_bank": None, "rich_cache_dir": None, "rich_prob": 0.0, "rich_train_split": "train",
     "rich_min_context": 120, "rich_max_context": 4000, "rich_query_size": 128, "rich_within_cohort_prob": 0.65,
     "rich_note_presence_prob": 0.35, "rich_capture_prob": 0.0,
+    "rich_notes_only_prob": 0.40, "rich_longitudinal_prob": 0.40, "rich_longitudinal_documented_prob": 0.0,
 }
 
 
-def multimodal_preset(round_number: int) -> dict[str, Any]:
+def multimodal_preset(round_number: int, explicit: str | None = None) -> dict[str, Any]:
     """The Stage-3 preset whose Streams B and C a round's library feeds (same fallback rule)."""
 
     from oci.longitudinal.multimodal_pfn_presets import PRESETS
 
     intended = f"{MULTIMODAL_PRESET_PREFIX}{int(round_number):02d}"
-    if intended in PRESETS:
+    if explicit is not None:
+        if explicit not in PRESETS:
+            raise ProfileError(f"unknown multimodal preset {explicit!r}")
+        name, kind = explicit, "round" if explicit == intended else "explicit"
+    elif intended in PRESETS:
         name, kind = intended, "round"
     else:
         earlier = sorted(n for n in PRESETS if n.startswith(MULTIMODAL_PRESET_PREFIX)
@@ -1290,13 +1295,52 @@ def _prior_config(prior: Mapping[str, Any], library_path: str) -> Any:
     return PriorConfig(**values)
 
 
-def mixture_draw(task: tuple[str, dict[str, Any], int, int, dict[str, Any], bool]) -> dict[str, Any]:
+def _endpoint_draw(study: Mapping[str, Any], n_ctx: int) -> dict[str, Any]:
+    """Effect spread within this study on the endpoint's reporting scale."""
+    meta = study["meta"]
+    outcome = meta.get("outcome_type", "binary")
+    tau = np.asarray(study["true_ite"], dtype=np.float64)
+    record = {"outcome": outcome, "exact_zero": not np.any(tau)}
+    if outcome == "rmst":
+        if meta["scale"] == "fraction_of_horizon":
+            tau = tau * meta["horizon_days"]
+        elif meta["scale"] != "days":
+            raise ProfileError("Unknown RMST reporting scale")
+        record.update(horizon_days=meta["horizon_days"], effect_structure=meta["rmst"]["effect_structure"])
+    elif outcome == "continuous":
+        tau = tau / max(float(np.std(study["y"][:n_ctx], dtype=np.float64)), 1e-4)
+    record["ite_sd"] = float(meta["ite_sd_days"] if outcome == "rmst" else np.std(tau))
+    record["mean_effect"] = float(tau.mean())
+    return record
+
+
+def _endpoint_summary(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    units = {"binary": "risk difference", "continuous": "context SD", "rmst": "days", "survival": "log HR"}
+
+    def summarize(group):
+        return {"n": len(group), "exact_zero": sum(int(r["exact_zero"]) for r in group),
+                "ite_sd": _quantiles(r["ite_sd"] for r in group),
+                "mean_effect": _quantiles(r["mean_effect"] for r in group)}
+
+    result = {}
+    for outcome in sorted({r["outcome"] for r in records}):
+        selected = [r for r in records if r["outcome"] == outcome]
+        entry = {"unit": units[outcome], **summarize(selected)}
+        if outcome == "rmst":
+            for key in ("horizon_days", "effect_structure"):
+                entry[f"by_{key}"] = {str(value): summarize([r for r in selected if r[key] == value])
+                                     for value in sorted({r[key] for r in selected})}
+        result[outcome] = entry
+    return result
+
+
+def mixture_draw(task: tuple[str, dict[str, Any], int, int, dict[str, Any], int | None]) -> dict[str, Any]:
     """One whole-library study through the training prior (``sample_library_study``), with the
     program's structure for grammar and named draws (worker-safe)."""
 
     from oci.tabular_pfn.program_prior import sample_library_study
 
-    path, prior, seed, n_total, settings, realized = task
+    path, prior, seed, n_total, settings, n_ctx = task
     library = _worker_library(path)
     s = ProfileSettings.from_dict(settings)
     kind, obj, complexity = sample_with_regime(library.grammar, np.random.default_rng(int(seed)))
@@ -1306,7 +1350,12 @@ def mixture_draw(task: tuple[str, dict[str, Any], int, int, dict[str, Any], bool
     rec: dict[str, Any] = {"source": source, "family": str(meta.get("family")), "p": int(study["X"].shape[1]),
                            "p_program": meta.get("p_program"), "n_padding": int(meta.get("n_padding", 0)),
                            "replicated": (kind == "macro") == (source == "legacy")}
-    if not realized:
+    if n_ctx is None:
+        return rec
+    rec["endpoint"] = _endpoint_draw(study, n_ctx)
+    # Absolute risk thresholds in the binary adjustment policy have no
+    # meaning in the units of a continuous or time-to-event response.
+    if rec["endpoint"]["outcome"] != "binary":
         return rec
     if kind == "program":
         canon = cp.canonicalize(obj)
@@ -1347,7 +1396,7 @@ def profile_mixture(library_path: str, preset: Mapping[str, Any], s: ProfileSett
     settings = _jsonable(asdict(s))
     out: dict[str, Any] = {}
     t0 = time.perf_counter()
-    tasks = [(library_path, preset["prior"], int(s.mixture_seed) + i, int(s.mixture_rows), settings, False)
+    tasks = [(library_path, preset["prior"], int(s.mixture_seed) + i, int(s.mixture_rows), settings, None)
              for i in range(int(s.mixture_draws))]
     rows = _map(mixture_draw, tasks, jobs)
     n = len(rows)
@@ -1378,10 +1427,15 @@ def profile_mixture(library_path: str, preset: Mapping[str, Any], s: ProfileSett
     for n_ctx in sizes:
         t1 = time.perf_counter()
         tasks = [(library_path, preset["prior"], int(s.realized_seed) + int(s.realized_seed_step) * i, n_ctx + query,
-                  settings, True) for i in range(int(s.realized_draws))]
-        recs = _map(mixture_draw, tasks, jobs)
+                  settings, n_ctx) for i in range(int(s.realized_draws))]
+        draws = _map(mixture_draw, tasks, jobs)
+        recs = [r for r in draws if r["endpoint"]["outcome"] == "binary"]
         programs = [r for r in recs if r["source"] != "legacy"]
-        block: dict[str, Any] = {"n_ctx": n_ctx, "n_total": n_ctx + query, "all": realized_summary(recs)}
+        block: dict[str, Any] = {
+            "n_ctx": n_ctx, "n_total": n_ctx + query, "draws": len(draws),
+            "by_outcome": _endpoint_summary([r["endpoint"] for r in draws]),
+            "risk_difference_subset": "binary", "all": realized_summary(recs),
+        }
         block["by_source"] = {src: realized_summary([r for r in recs if r["source"] == src])
                               for src in sorted({r["source"] for r in recs})}
         block["by_family"] = _realized_groups(recs, lambda r: r["family"],
@@ -1393,7 +1447,7 @@ def profile_mixture(library_path: str, preset: Mapping[str, Any], s: ProfileSett
                              "note": "expression measures over grammar and named draws only"}
         grammar_draws = [r for r in programs if r["source"] == "grammar"]
         block["grammar_by_complexity"] = _strata(grammar_draws, lambda r: str(r.get("complexity")))
-        block["replication_mismatches"] = sum(1 for r in recs if not r["replicated"])
+        block["replication_mismatches"] = sum(1 for r in draws if not r["replicated"])
         block["runtime_s"] = time.perf_counter() - t1
         out["realized"][f"n_ctx={n_ctx}"] = block
     return out
@@ -1553,7 +1607,7 @@ def stream_b_library_prob(mm: Mapping[str, Any], library: Any) -> tuple[float, s
     such value (``default``), as ``scripts/train_programs_round.sh`` passes it with
     ``--stream-b-library-prob``."""
 
-    if mm.get("kind") == "round":
+    if mm.get("kind") in ("round", "explicit"):
         return float(mm.get("stream_b_library_prob") or 0.0), "multimodal_preset"
     value = (library.raw.get("stream_b") or {}).get("library_prob")
     if value is None:
@@ -1621,7 +1675,8 @@ def stream_c_episode(store: Any, seed: int, n_ctx: int, n_q: int, s: ProfileSett
                      within_cohort_prob: float, named_label: Callable[[Mapping[str, Any]], str | None] | None = None,
                      effective_rng: np.random.Generator | None = None,
                      note_presence_prob: float = 0.0, capture_prob: float = 0.0,
-                     notes_only_prob: float = 0.4, longitudinal_prob: float = 0.4) -> dict[str, Any]:
+                     notes_only_prob: float = 0.4, longitudinal_prob: float = 0.4,
+                     longitudinal_documented_prob: float = 0.0) -> dict[str, Any]:
     """One Stream-C training episode's patients and mechanism
     (:meth:`~oci.longitudinal.rich_cache.RichRecordsEpisodeStore.episode_mechanism`, the
     sampler wrapped in a recorder), and what happened; with ``effective_rng``, a bound
@@ -1633,7 +1688,8 @@ def stream_c_episode(store: Any, seed: int, n_ctx: int, n_q: int, s: ProfileSett
                                    record_programs=record_programs, record_program_prob=float(record_program_prob),
                                    within_cohort_prob=float(within_cohort_prob),
                                    note_presence_prob=float(note_presence_prob), capture_prob=capture_prob,
-                                   notes_only_prob=notes_only_prob, longitudinal_prob=longitudinal_prob, trace=trace)
+                                   notes_only_prob=notes_only_prob, longitudinal_prob=longitudinal_prob,
+                                   longitudinal_documented_prob=longitudinal_documented_prob, trace=trace)
     sel, dgp = mech["sel"], mech["dgp"]
     rec: dict[str, Any] = {
         "n_requested": int(n_ctx) + int(n_q), "n_patients": len(sel), "scope": str(mech["scope"]).split(":", 1)[0],
@@ -1799,7 +1855,10 @@ def profile_stream_c(library_path: str, library: Any, mm: Mapping[str, Any], s: 
         "context": {"min": int(mm["rich_min_context"]), "max": int(mm["rich_max_context"]),
                     "query": int(mm["rich_query_size"]), "within_cohort_prob": float(mm["rich_within_cohort_prob"]),
                     "note_presence_prob": _note_presence_prob(mm),
-                    "capture_prob": float(mm.get("rich_capture_prob", 0.0))},
+                    "capture_prob": float(mm.get("rich_capture_prob", 0.0)),
+                    "notes_only_prob": float(mm.get("rich_notes_only_prob", 0.4)),
+                    "longitudinal_prob": float(mm.get("rich_longitudinal_prob", 0.4)),
+                    "longitudinal_documented_prob": float(mm.get("rich_longitudinal_documented_prob", 0.0))},
         "record_programs": len(library_record_programs(library)),
         "record_program_prob": float(library.stream_c["record_program_prob"]),
     }
@@ -1824,9 +1883,9 @@ def profile_stream_c(library_path: str, library: Any, mm: Mapping[str, Any], s: 
     settings = _jsonable(asdict(s))
     n_q = int(mm["rich_query_size"])
     within = float(mm["rich_within_cohort_prob"])
-    observation = dict(note_presence_prob=_note_presence_prob(mm), capture_prob=float(mm.get("rich_capture_prob", 0.0)),
-                       notes_only_prob=float(mm.get("rich_notes_only_prob", 0.4)),
-                       longitudinal_prob=float(mm.get("rich_longitudinal_prob", 0.4)))
+    observation = {key: out["context"][key] for key in (
+        "note_presence_prob", "capture_prob", "notes_only_prob", "longitudinal_prob", "longitudinal_documented_prob"
+    )}
     tasks = [(library_path, str(cache_dir), split, sha, seed, n_ctx, n_q, within, observation, settings,
               k < int(s.stream_c_effective_episodes), k) for k, (seed, n_ctx) in enumerate(stream_c_sizes(mm, s))]
     episodes = _map(stream_c_task, tasks, jobs)
@@ -2928,6 +2987,15 @@ def profile_markdown(profile: Mapping[str, Any]) -> str:
                          f"{_fmt(r.get('padded'))} |")
         lines.append("")
         if mix.get("realized"):
+            if any(block.get("by_outcome") for block in mix["realized"].values()):
+                lines += ["Within-study treatment effect variation across complete simulated studies.", "",
+                          "| Context | Outcome | Unit | Studies | Exact zero | Median effect SD |",
+                          "|---|---|---|---:|---:|---:|"]
+                for key, block in mix["realized"].items():
+                    for outcome, row in block.get("by_outcome", {}).items():
+                        lines.append(f"| {key} | {outcome} | {row['unit']} | {row['n']} | {row['exact_zero']} | "
+                                     f"{_num(row['ite_sd']['p50'])} |")
+                lines += ["", "The following risk-difference summaries use only the binary studies.", ""]
             lines += ["| Context | Source | n | near-constant D | zero D | substantial crossover | B > thr | B < -thr |",
                       "|---|---|---:|---:|---:|---:|---:|---:|"]
             for key, block in mix["realized"].items():
@@ -3113,6 +3181,9 @@ def console_lines(profile: Mapping[str, Any]) -> list[str]:
                    f"p_le_10={_share_txt(p['p_le_10'])} replication_mismatches={p['replication_mismatches']}")
         for key, block in (mix.get("realized") or {}).items():
             a = block["all"]
+            for outcome, row in block.get("by_outcome", {}).items():
+                out.append(f"mixture {key} outcome={outcome} n={row['n']} unit={row['unit']} "
+                           f"exact_zero={row['exact_zero']} median_ite_sd={_num(row['ite_sd']['p50'])}")
             out.append(f"mixture realized {key} n={a['n']} near_const_d={_share_txt(a['near_const_d'])} "
                        f"zero_d={_share_txt(a['zero_d'])} substantial_crossover={_share_txt(a['substantial_crossover'])} "
                        f"const_propensity={_share_txt(a['const_propensity'])} bias_pos={_share_txt(a['bias_pos'])} "

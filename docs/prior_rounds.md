@@ -306,8 +306,11 @@ and the report lists every candidate's infeasible stages.
 `library profile` measures what a library's training draws contain (`oci/rounds/profile.py`):
 
 ```bash
-# The round's library under its training preset
+# The round's library under its numbered training presets
 python -m oci.rounds library profile --round N --jobs 8
+# The three-outcome Round 1 run and its matching multimodal preset
+python -m oci.rounds library profile --round 1 --preset SparseTabularCausalPFN \
+  --out artifacts/round_01_multi_outcome_profile --jobs 4
 # Drafts or candidates against the previous round's library (same settings and preset)
 python -m oci.rounds library profile --round N --against N-1 --library A=PATH --library B=PATH --jobs 8
 # The same comparison on one of the update policy's confirmation seed sets
@@ -315,6 +318,19 @@ python -m oci.rounds library profile --round N --against N-1 --library A=PATH --
 # Stream C on another rich cache than the multimodal preset's (not a freeze audit)
 python -m oci.rounds library profile --round N --rich-cache-dir DIR --jobs 8
 ```
+
+Using `--preset SparseTabularCausalPFN` selects `MultimodalTabularPFN` for Streams B and C.
+Use `--multimodal-preset NAME` to choose a specific multimodal recipe. Explicit choices appear in the
+profile with their names and hashes. Keep their output separate from the numbered round profiles.
+
+For a mixed-outcome preset, each context size has a `by_outcome` table. It reports the number
+of draws with exactly zero effect, mean effects, and the within-study standard deviation of true
+patient effects. Binary effects use risk differences, continuous effects use the context outcome
+standard deviation, and RMST effects use days. The RMST table also breaks out horizons and hazard
+effect structures. A common nonzero hazard ratio can give different patients different gains in days.
+The risk-difference thresholds for crossover and bias use only the binary draws. Streams B and C
+profile the binding of the source mechanism before conversion to a training outcome. The Stream C
+capture counts include episodes that combine the longitudinal feed and a structured table.
 
 Each library is loaded as training loads it (its declared plugins only) and measured in layers:
 

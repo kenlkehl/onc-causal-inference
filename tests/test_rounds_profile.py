@@ -377,6 +377,30 @@ def test_mixture_realized_layer_separates_sources(tmp_path):
     assert block["replication_mismatches"] == 0
 
 
+def test_multi_outcome_profile_separates_units_and_binary_policy(tmp_path):
+    lib = str(write_library(tmp_path / "lib.json"))
+    preset = pr.tabular_preset(1, explicit="SparseTabularCausalPFN")
+    block = pr.profile_mixture(lib, preset, replace(TINY, realized_draws=32), BUCKETS)["realized"]["n_ctx=80"]
+    counts = block["by_outcome"]
+    assert set(counts) == {"binary", "continuous", "rmst"}
+    assert counts["binary"]["n"] == block["all"]["n"] < block["draws"]
+    assert sum(row["n"] for row in counts.values()) == 32
+    assert counts["continuous"]["unit"] == "context SD"
+    assert counts["rmst"]["unit"] == "days"
+    assert sum(row["n"] for row in counts["rmst"]["by_effect_structure"].values()) == counts["rmst"]["n"]
+    preset["prior"].update(continuous_outcome_prob=0., survival_outcome_prob=1.)
+    block = pr.profile_mixture(lib, preset, replace(TINY, realized_draws=3), BUCKETS)["realized"]["n_ctx=80"]
+    assert block["all"]["n"] == 0 and block["by_outcome"]["rmst"]["n"] == 3
+    example = {"meta": {"outcome_type": "continuous"}, "y": np.array([0., 2., 1e9]),
+               "true_ite": np.array([1., 3., 2.])}
+    assert pr._endpoint_draw(example, 2)["mean_effect"] == 2.
+    example["meta"] = {"outcome_type": "rmst", "horizon_days": 180., "scale": "fraction_of_horizon",
+                       "ite_sd_days": 9., "rmst": {"effect_structure": "homogeneous"}}
+    example["true_ite"] = np.array([.1, .2])
+    days = pr._endpoint_draw(example, 2)
+    assert days["ite_sd"] == 9. and days["mean_effect"] == pytest.approx(27.) and not days["exact_zero"]
+
+
 def test_binding_failures_fall_back_after_every_attempt():
     latent = program([{"name": "u", "type": "continuous_gaussian", "role": "latent"}, gauss("x", "confounder")],
                      col("u"), col("x"), {"op": "const", "value": 0.0}, cell="secondary_latent")
@@ -527,6 +551,15 @@ def test_stream_c_thins_notes_at_the_presets_note_presence_probability(rich_cach
     sc = _stream_c(lib, rich_cache, small_mm(rich_note_presence_prob=0.0, rich_capture_prob=1.0,
                                              rich_longitudinal_prob=1., rich_notes_only_prob=0.))
     assert sc["context"]["capture_prob"] == 1 and sc["captured"]["k"] == sc["episodes"]
+    mm = pr.multimodal_preset(1, explicit="MultimodalTabularPFN")
+    assert mm["kind"] == "explicit" and not mm["definitive"]
+    assert mm["rich_longitudinal_documented_prob"] == mm["rich_longitudinal_prob"] == mm["rich_notes_only_prob"] == .25
+    assert mm["rich_cache_dir"] == "artifacts/rich_records_cache_mixed_rmst"
+    fused = small_mm(rich_note_presence_prob=0., rich_capture_prob=1., rich_longitudinal_prob=0.,
+                     rich_notes_only_prob=0., rich_longitudinal_documented_prob=1.)
+    sc = _stream_c(lib, rich_cache, fused)
+    assert sc["context"]["longitudinal_documented_prob"] == 1
+    assert sc["captured"]["k"] == sc["episodes"]
 
 
 def test_stream_c_record_share_follows_the_library_probability(rich_cache, tmp_path):

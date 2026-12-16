@@ -1188,12 +1188,14 @@ def test_split_balances_unequal_cohorts_and_preserves_large_single_studies():
         assert scope != "split" and len(np.unique(sel)) == 20128
 
 
-def test_capture_and_thinning_disjoint_and_head_frozen(cache, tmp_path):
+@pytest.mark.parametrize("fused", [False, True])
+def test_capture_and_thinning_disjoint_and_head_frozen(cache, tmp_path, fused):
     store = rc.RichRecordsEpisodeStore(cache, "train")
     entry = {"name": "rec", "weight": 1.0, "program": _record_program()}
     lib = load_library(_library(tmp_path / "lib.json", {"record_program_prob": 1.0, "record_programs": [entry]}),
                        use_cache=False)
-    opts = dict(note_presence_prob=0.35, capture_prob=0.65, notes_only_prob=0., longitudinal_prob=1.)
+    opts = dict(note_presence_prob=0.35, capture_prob=0.65, notes_only_prob=0.,
+                longitudinal_prob=float(not fused), longitudinal_documented_prob=float(fused))
     seen = set()
     for seed in range(12):
         ep = store.sample_episode(seed, 5, 1, "cpu", **_stream_c_kwargs(lib), **opts)

@@ -1149,6 +1149,27 @@ class RichRecordsEpisodeStore:
         return "access_collider" if u < float(note_presence_prob) else "none"
 
     @staticmethod
+    def _observation_cutoffs(notes_only_prob, longitudinal_prob, longitudinal_documented_prob):
+        cumulative = notes_only_prob + longitudinal_prob
+        combined = cumulative + longitudinal_documented_prob
+        if (not 0 <= notes_only_prob <= 1 or not 0 <= longitudinal_prob <= 1
+                or not 0 <= longitudinal_documented_prob <= 1 or combined > 1 + 1e-12):
+            raise ValueError("notes_only_prob, longitudinal_prob, and longitudinal_documented_prob "
+                             "must be probabilities summing to at most 1")
+        return notes_only_prob, cumulative, combined
+
+    @staticmethod
+    def _observation_mode(rng, cutoffs):
+        u = rng.random()
+        if u < cutoffs[0]:
+            return "notes_only"
+        if u < cutoffs[1]:
+            return "longitudinal"
+        if u < cutoffs[2]:
+            return "longitudinal_documented"
+        return "documented"
+
+    @staticmethod
     def _capture_rng(seed, thin, obs_mode, note_presence_prob, capture_prob):
         """Conditional draw gives disjoint marginal probabilities for thinning and capture."""
         if not (0 <= note_presence_prob <= 1 and 0 <= capture_prob <= 1
@@ -1163,7 +1184,8 @@ class RichRecordsEpisodeStore:
                           record_programs: Sequence[Mapping[str, Any]] = (), record_program_prob: float = 0.0,
                           within_cohort_prob: float = 0.65, note_presence_prob: float = 0.0,
                           capture_prob: float = 0.0, notes_only_prob: float = 0.40,
-                          longitudinal_prob: float = 0.40, trace: dict[str, Any] | None = None) -> dict[str, Any]:
+                          longitudinal_prob: float = 0.40, longitudinal_documented_prob: float = 0.0,
+                          trace: dict[str, Any] | None = None) -> dict[str, Any]:
         """The patients, scope, thinning decision, readable columns, and library mechanism that
         :meth:`sample_episode` draws for ``seed`` with these arguments (the same generators and
         calls: the thinning decision is the patient generator's next draw and decides only which
@@ -1178,8 +1200,8 @@ class RichRecordsEpisodeStore:
         dgp = self._program_outcomes(sel, col_idx, lib_rng, tabular_sampler, record_programs, record_program_prob,
                                      trace=trace)
         # Only unthinned studies can be captured. For those, the next draw is the observation mode.
-        eligible = thin == "none" and rng.random() < notes_only_prob + longitudinal_prob
-        mode = "longitudinal" if eligible else "documented"
+        cutoffs = self._observation_cutoffs(notes_only_prob, longitudinal_prob, longitudinal_documented_prob)
+        mode = self._observation_mode(rng, cutoffs) if thin == "none" else None
         captured = self._capture_rng(seed, thin, mode, note_presence_prob, capture_prob) is not None
         return {"sel": sel, "scope": scope, "col_idx": col_idx, "dgp": dgp, "thin_mode": thin,
                 "captured": captured,
@@ -1341,16 +1363,7 @@ class RichRecordsEpisodeStore:
         """
         if not 0 <= capture_prob <= 1:
             raise ValueError("capture_prob must be a probability")
-        if (
-            not 0.0 <= notes_only_prob <= 1.0
-            or not 0.0 <= longitudinal_prob <= 1.0
-            or not 0.0 <= longitudinal_documented_prob <= 1.0
-            or notes_only_prob + longitudinal_prob + longitudinal_documented_prob > 1.0 + 1e-12
-        ):
-            raise ValueError(
-                "notes_only_prob, longitudinal_prob, and longitudinal_documented_prob "
-                "must be probabilities summing to at most 1"
-            )
+        cutoffs = self._observation_cutoffs(notes_only_prob, longitudinal_prob, longitudinal_documented_prob)
         dev = torch.device(device)
         rng, lib_rng = self.episode_rngs(seed)
 
@@ -1397,22 +1410,14 @@ class RichRecordsEpisodeStore:
         if obs_mode_override is not None:
             obs_mode = obs_mode_override
         else:
-            u = float(rng.random())
-            if u < notes_only_prob:
-                obs_mode = "notes_only"
-            elif u < notes_only_prob + longitudinal_prob:
-                obs_mode = "longitudinal"
-            elif u < notes_only_prob + longitudinal_prob + longitudinal_documented_prob:
-                obs_mode = "longitudinal_documented"
-            else:
-                obs_mode = "documented"
+            obs_mode = self._observation_mode(rng, cutoffs)
         if obs_mode not in ALL_OBS_MODES:
             raise ValueError(f"obs_mode must be one of {ALL_OBS_MODES}")
         capture = None
         capture_rng = self._capture_rng(
             seed,
             thin_mode,
-            "longitudinal" if obs_mode == "longitudinal_documented" else obs_mode,
+            obs_mode,
             note_presence_prob,
             capture_prob,
         )

@@ -301,7 +301,10 @@ def library_profile(env: RoundsEnv, args: argparse.Namespace) -> dict[str, Any]:
         policy, policy_sha = prof.load_policy(policy_path)
         settings = _profile_settings(args, policy)
         preset = prof.tabular_preset(round_number, explicit=args.preset)
-        mm_preset = prof.multimodal_preset(round_number)
+        mm_name = getattr(args, "multimodal_preset", None)
+        if mm_name is None and args.preset == "SparseTabularCausalPFN":
+            mm_name = "MultimodalTabularPFN"
+        mm_preset = prof.multimodal_preset(round_number, explicit=mm_name)
     except prof.ProfileError as exc:
         raise RoundsError(str(exc)) from None
     cache_dir, cache_source = prof.stream_c_cache_dir(mm_preset, args.rich_cache_dir)
@@ -996,6 +999,8 @@ def build_parser() -> argparse.ArgumentParser:
                            "with --against every file is a candidate, the previous round's own file included)")
     prof.add_argument("--against", type=int, default=None, metavar="M",
                       help="also profile round M's library under the same settings and preset and compare")
+    prof.add_argument("--multimodal-preset", default=None, help="Streams B and C preset. SparseTabularCausalPFN "
+                      "selects MultimodalTabularPFN by default. Other tabular choices use the round preset.")
     prof.add_argument("--preset", default=None, help="tabular training preset (default: the round's, else a "
                                                      "labelled fallback that is not definitive)")
     prof.add_argument("--policy", default=None,
