@@ -153,6 +153,7 @@ METHOD_CODE_FILES = (
     "oci/models/lossless_tokenization.py",
     "oci/tabular_pfn/model.py",
     "oci/tabular_pfn/distributed.py",
+    "oci/tabular_pfn/intervals.py",
     "oci/tabular_pfn/outcomes.py",
     "oci/tabular_pfn/preprocessing.py",
     "oci/tabular_pfn/prior.py",

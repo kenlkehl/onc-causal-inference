@@ -87,6 +87,18 @@ The treatment effect can change over time. To estimate remaining time after
 early censoring, the model uses a Cox approximation as one input. For this
 one-year prediction, use `--outcome-type rmst --horizon-days 365`.
 
+[Patient-level intervals](docs/patient_intervals.md) estimate how much each
+arm prediction and their difference vary when the context patients are
+resampled. Add `--ci-resamples 1000` to either PFN prediction command.
+The [survival curve pilot](docs/survival_curve_pilot.md) also reports these
+intervals at user-selected times through five years. Model bias can lead to
+poor coverage even when the estimates look precise.
+
+The [joint training comparison](docs/joint_survival_comparison.md) tests
+how learning those curves affects binary and continuous prediction in the
+same model. It includes a worked example using one checkpoint for all three
+types of study.
+
 ### How do we know what transfers?
 
 Separately designed simulations test whether the model

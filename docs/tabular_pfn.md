@@ -186,6 +186,12 @@ python -m oci.tabular_pfn.cli predict \
 
 `TabularPreprocessor` automatically handles mixed numeric, binary, categorical, and 3-state EHR missingness (`not_documented` vs. `documented_unknown`) strictly fitted on context rows with zero query or oracle leakage.
 
+Add `--ci-resamples 1000 --ci-level 0.95 --ci-seed 42` to estimate
+[patient-level intervals](patient_intervals.md) for both arm means and
+the treatment effect. In cross-validation each draw uses only the context
+of the corresponding fold. The intervals measure context sampling
+variability with fixed model weights.
+
 ### Feature Role Report & CLI Reference
 
 Every column in `--role-report` (`.csv` or `.json`) reports:

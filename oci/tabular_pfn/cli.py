@@ -20,6 +20,9 @@ import pyarrow.parquet as pq
 import torch
 
 from .distributed import SINGLE_PROCESS, TrainingGroup, training_session
+from .intervals import (
+    BootstrapCI, add_ci_arguments, append_intervals, arm_support, ci_from_args, paired_intervals,
+)
 from .model import (
     CATE_LOSS_TYPES,
     LOO_MODES,
@@ -91,6 +94,19 @@ def _score_queries_batched(
     )
 
 
+def _check_split_ids(context, query, id_col):
+    """Prevent training/query overlap in the patient bootstrap when IDs are available."""
+    seen = set()
+    for table in (context, query):
+        if id_col not in table.column_names:
+            continue
+        for value in table[id_col].to_pylist():
+            key = str(value).strip()
+            if value is None or key.lower() in ("", "nan") or key in seen:
+                raise ValueError("Bootstrap needs unique, nonempty, disjoint context and query IDs")
+            seen.add(key)
+
+
 @torch.inference_mode()
 def predict_tabular(
     model: SparseTabularCausalPFN,
@@ -117,6 +133,7 @@ def predict_tabular(
     role_summary_top_k: int = 15,
     calibrate_roles: bool = True,
     seed: int = 42,
+    ci: BootstrapCI | None = None,
 ):
     """Estimate counterfactual arm outcomes, uncertainty SDs, propensities, CATEs, and roles.
 
@@ -130,6 +147,8 @@ def predict_tabular(
       2. Single cohort with ``--context-size K`` (random K context, N-K query split).
       3. Single cohort with ``--cv-folds K`` (K-fold out-of-fold zero-shot predictions for all N rows).
 
+    Pass ``ci=BootstrapCI(...)`` for paired, within-arm context resampling. In CV,
+    the original fold assignment stays fixed and only the training fold is resampled.
     Tables are preprocessed with ``TabularPreprocessor.for_model_config(model.cfg)``: a model
     trained with ``small_p_fixes`` keeps presence-only columns and one indicator per two-level
     categorical.
@@ -193,6 +212,69 @@ def predict_tabular(
         raise ValueError("--horizon-days requires --outcome-type rmst")
     need_roles = role_report_path is not None or print_roles
     report = None
+    if ci is not None and otype == "survival":
+        raise ValueError("Use an RMST or curve checkpoint for survival intervals")
+    if query_batch_size <= 0:
+        raise ValueError("Query batch size must be positive")
+    output = Path(output)
+    if output.exists():
+        raise FileExistsError(output)
+    intervals = {}
+
+    def score_split(context, query, fold):
+        def score(train, with_roles=False):
+            # Rare categories, column selection, masks and role hints can all
+            # change on a bootstrap draw. Always refit on the sampled context.
+            pre = TabularPreprocessor.for_model_config(model.cfg)
+            x, m = pre.fit_transform(train, feature_cols)
+            q, mq = pre.transform(query)
+            hints = build_role_hints_array(
+                pre.feature_names, hint_spec, source_columns=pre.source_columns, strict=False
+            )
+
+            def tensor(col):
+                values = np.asarray(train[col].to_pylist(), dtype=np.float32)
+                return torch.from_numpy(values).to(device)
+
+            mem, scale = model.condition(
+                torch.from_numpy(x).to(device),
+                tensor(treatment_col),
+                tensor(y_col),
+                M_ctx=torch.from_numpy(m).to(device),
+                outcome_type=otype,
+                event_ctx=tensor(ev_col) if ev_col is not None else None,
+                role_hints=hints,
+            )
+            scores = _score_queries_batched(model, q, mq, mem, scale, batch_size=query_batch_size)
+            roles = None
+            if with_roles:
+                roles = model.column_role_report(mem, pre.feature_names, calibrated=calibrate_roles)
+            return scores, roles
+
+        if ci is not None:
+            _check_split_ids(context, query, id_col)
+        scores, roles = score(context, need_roles)
+        if ci is None:
+            return scores, roles, {}
+        t = np.asarray(context[treatment_col].to_pylist(), dtype=np.float32)
+        unit = horizon_days if otype == "rmst" else 1.0
+
+        def means(pred):
+            return np.column_stack(pred[:2]).astype(float) * unit
+
+        def rescore(rows):
+            return means(score(context.take(rows))[0])
+
+        options = {}
+        if otype == "rmst":
+            # Follow-up is already divided by the selected horizon.
+            u = np.asarray(context[y_col].to_pylist())
+            options = dict(days=[horizon_days], at_risk=arm_support(t, u, 1.0))
+        bounds = paired_intervals(
+            t, means(scores), rescore, ci, outcome=otype, fold=fold, **options
+        )
+        return scores, roles, bounds
+
     if cv_folds is not None:
         if query_file is not None or context_size is not None:
             raise ValueError("Use --cv-folds without --queries or --context-size")
@@ -237,40 +319,15 @@ def predict_tabular(
             val_mask = fold_id == f
             tr_tbl = ctx_tbl.filter(pa.array(~val_mask))
             va_tbl = ctx_tbl.filter(pa.array(val_mask))
-            pre = TabularPreprocessor.for_model_config(model.cfg)
-            X_tr, M_tr = pre.fit_transform(tr_tbl, feature_cols)
-            X_va, M_va = pre.transform(va_tbl)
-            rh_tr = build_role_hints_array(
-                pre.feature_names, hint_spec, source_columns=pre.source_columns, strict=False
-            )
-            t_tr = np.asarray(tr_tbl[treatment_col].to_pylist(), dtype=np.float32)
-            y_tr = np.asarray(tr_tbl[y_col].to_pylist(), dtype=np.float32)
-            ev_tr = (
-                torch.from_numpy(np.asarray(tr_tbl[ev_col].to_pylist(), dtype=np.float32)).to(device)
-                if ev_col is not None
-                else None
-            )
-            mem, scale = model.condition(
-                torch.from_numpy(X_tr).to(device),
-                torch.from_numpy(t_tr).to(device),
-                torch.from_numpy(y_tr).to(device),
-                M_ctx=torch.from_numpy(M_tr).to(device),
-                outcome_type=otype,
-                event_ctx=ev_tr,
-                role_hints=rh_tr,
-            )
-            p0, p1, s0, s1, prop = _score_queries_batched(
-                model, X_va, M_va, mem, scale, batch_size=query_batch_size
-            )
-            p0_arr[val_mask] = p0
-            p1_arr[val_mask] = p1
-            s0_arr[val_mask] = s0
-            s1_arr[val_mask] = s1
-            prop_arr[val_mask] = prop
+            scores, fold_roles, bounds = score_split(tr_tbl, va_tbl, f)
+            for array, values in zip((p0_arr, p1_arr, s0_arr, s1_arr, prop_arr), scores, strict=True):
+                array[val_mask] = values
+            for name, values in bounds.items():
+                if name not in intervals:
+                    intervals[name] = np.empty(n_total, dtype=values.dtype)
+                intervals[name][val_mask] = values
             if need_roles:
-                for row in model.column_role_report(
-                    mem, pre.feature_names, calibrated=calibrate_roles
-                ):
+                for row in fold_roles:
                     fn = row["feature"]
                     if fn not in role_acc:
                         role_acc[fn] = {
@@ -325,42 +382,10 @@ def predict_tabular(
             if context_size is not None:
                 raise ValueError("Explicit --context and --queries already define the split")
 
-        pre = TabularPreprocessor.for_model_config(model.cfg)
-        X_ctx, M_ctx = pre.fit_transform(ctx_tbl, feature_cols)
-        X_q, M_q = pre.transform(q_tbl)
-        rh_ctx = build_role_hints_array(
-            pre.feature_names, hint_spec, source_columns=pre.source_columns, strict=False
-        )
-        t_ctx = np.asarray(ctx_tbl[treatment_col].to_pylist(), dtype=np.float32)
-        y_ctx = np.asarray(ctx_tbl[y_col].to_pylist(), dtype=np.float32)
-        ev_ctx = (
-            torch.from_numpy(np.asarray(ctx_tbl[ev_col].to_pylist(), dtype=np.float32)).to(device)
-            if ev_col is not None
-            else None
-        )
-
-        mem, scale = model.condition(
-            torch.from_numpy(X_ctx).to(device),
-            torch.from_numpy(t_ctx).to(device),
-            torch.from_numpy(y_ctx).to(device),
-            M_ctx=torch.from_numpy(M_ctx).to(device),
-            outcome_type=otype,
-            event_ctx=ev_ctx,
-            role_hints=rh_ctx,
-        )
-        p0_arr, p1_arr, s0_arr, s1_arr, prop_arr = _score_queries_batched(
-            model, X_q, M_q, mem, scale, batch_size=query_batch_size
-        )
-        if need_roles:
-            report = model.column_role_report(
-                mem, pre.feature_names, calibrated=calibrate_roles
-            )
+        scores, report, intervals = score_split(ctx_tbl, q_tbl, 0)
+        p0_arr, p1_arr, s0_arr, s1_arr, prop_arr = scores
 
     outside = (prop_arr < OVERLAP_MARGIN) | (prop_arr > 1.0 - OVERLAP_MARGIN)
-
-    output = Path(output)
-    if output.exists():
-        raise FileExistsError(output)
     output.parent.mkdir(parents=True, exist_ok=True)
     id_field = q_tbl.schema.field(id_col) if id_col in q_tbl.column_names else pa.field("patient_id", pa.int64())
     q_ids = q_tbl[id_col].to_pylist() if id_col in q_tbl.column_names else list(range(q_tbl.num_rows))
@@ -385,6 +410,8 @@ def predict_tabular(
         ],
         schema=schema,
     )
+    if ci is not None:
+        table = append_intervals(table, ci, intervals)
     with tempfile.TemporaryDirectory(dir=output.parent) as tmpdir:
         tmp_path = Path(tmpdir) / "predictions.parquet"
         pq.write_table(table, tmp_path)
@@ -674,6 +701,7 @@ def main(argv=None):
     p_eval.add_argument("--num-workers", type=int, default=0)
     p_eval.add_argument("--no-baselines", action="store_true")
 
+    add_ci_arguments(p_pred)
     p_pred.add_argument("--context", type=Path, required=True)
     p_pred.add_argument("--queries", type=Path, default=None)
     p_pred.add_argument("--context-size", type=int, default=None)
@@ -849,6 +877,7 @@ def _dispatch(args, preset, group: TrainingGroup):
             print_roles=args.print_roles,
             role_summary_top_k=args.role_summary_top_k,
             calibrate_roles=not args.uncalibrated_roles,
+            ci=ci_from_args(args),
             seed=args.seed,
         )
         print(f"Wrote tabular causal predictions for {n} patients to {args.output}")

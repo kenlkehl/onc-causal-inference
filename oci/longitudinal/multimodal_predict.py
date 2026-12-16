@@ -6,6 +6,7 @@ import os
 import tempfile
 import warnings
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -16,6 +17,7 @@ import pyarrow.parquet as pq
 
 from oci.evaluation.heldout_data import CohortInputs, CohortSpec
 from oci.evaluation.sealed_fm_methods import MODALITIES, MultimodalTabularPFNMethod
+from oci.tabular_pfn.intervals import BootstrapCI, append_intervals, arm_support, paired_intervals
 from oci.tabular_pfn.outcomes import (
     ORACLE_COLUMN_PREFIXES,
     format_prediction_columns,
@@ -191,6 +193,39 @@ def _read_inputs(
     return inputs, tables[1]["patient_id"]
 
 
+def _resampled_inputs(inputs: CohortInputs, index: np.ndarray) -> CohortInputs:
+    """Keep whole charts, tabular rows and labels aligned, including duplicates."""
+    rows = np.concatenate((index, np.arange(inputs.n_ctx, len(inputs.patients))))
+    ids = tuple(inputs.spec.context_ids[i] for i in index)
+    return replace(
+        inputs,
+        spec=replace(inputs.spec, context_ids=ids),
+        patients=inputs.patients.iloc[rows].reset_index(drop=True),
+        t_ctx=inputs.t_ctx[index],
+        y_ctx=inputs.y_ctx[index],
+        event_ctx=None if inputs.event_ctx is None else inputs.event_ctx[index],
+    )
+
+
+def _multimodal_intervals(method, inputs, pred, ci):
+    # Reuse frozen patient encodings. Refit cohort-level transformations and
+    # recompute structured hints and both arm predictions on every replicate.
+    def means(p):
+        return np.column_stack((p.mu0, p.mu1))
+
+    def predict(rows):
+        resampled, = method.predict(_resampled_inputs(inputs, rows))
+        return means(resampled)
+
+    opts = {}
+    if inputs.outcome_type == "rmst":
+        horizon = inputs.spec.horizon_days
+        opts = dict(days=[horizon], at_risk=arm_support(inputs.t_ctx, inputs.y_ctx, horizon))
+    return paired_intervals(
+        inputs.t_ctx, means(pred), predict, ci, outcome=inputs.outcome_type, **opts
+    )
+
+
 def predict_multimodal(
     run_dir,
     context,
@@ -213,6 +248,7 @@ def predict_multimodal(
     confounder_cols: Sequence[str] | None = None,
     modifier_cols: Sequence[str] | None = None,
     features_json: str | Path | None = None,
+    ci: BootstrapCI | None = None,
 ):
     """Score one cohort with the checkpoint's own feature settings, preserving query order.
 
@@ -227,6 +263,8 @@ def predict_multimodal(
     otype = normalize_outcome_type(outcome_type)
     if otype != "rmst" and horizon_days is not None:
         raise ValueError("--horizon-days requires --outcome-type rmst")
+    if ci is not None and otype == "survival":
+        raise ValueError("Use an RMST checkpoint for multimodal survival intervals")
     has_extra_opts = (
         otype != "binary"
         or treatment_col != "treatment_indicator"
@@ -266,7 +304,7 @@ def predict_multimodal(
         inference_batch_size=inference_batch_size,
         temporal_batch_size=temporal_batch_size,
     )
-    method.encodings.retain_patients = False
+    method.encodings.retain_patients = ci is not None
     if (
         temporal_batch_size
         and method.model.temporal_encoder is not None
@@ -277,7 +315,13 @@ def predict_multimodal(
             "Smaller temporal batches can change learned features and predictions in mixed precision.",
             stacklevel=2,
         )
-    pred, = method.predict(inputs)
+    try:
+        pred, = method.predict(inputs)
+        if ci is not None:
+            intervals = _multimodal_intervals(method, inputs, pred, ci)
+    finally:
+        if ci is not None:
+            method.encodings.cache.clear()
     prop = np.asarray(pred.prop, dtype=np.float32)
     if otype == "binary":
         columns = {
@@ -306,6 +350,8 @@ def predict_multimodal(
         **{name: pa.array(values, type=pa.float32()) for name, values in columns.items()},
         "outside_overlap": (prop < np.float32(0.05)) | (prop > np.float32(0.95)),
     })
+    if ci is not None:
+        table = append_intervals(table, ci, intervals)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
         tmp = Path(directory) / "predictions.parquet"

@@ -6,6 +6,8 @@ The experimental survival target is **expected days gained through a prespecifie
 
 **Does prediction assume proportional hazards?** The network directly predicts two restricted means at the requested horizon and subtracts them. It learns from simulations that include delayed effects, waning effects and crossing survival curves. A single difference in days cannot identify a curve shape or tell us when a benefit occurs. A Cox proportional hazards approximation enters one part of the input processing. When follow-up ends early, the model estimates remaining time using a shared prognostic score and a separate baseline curve in each arm. This can introduce error when a predictor’s effect changes with time or differs by arm. Simulations supply the exact restricted means used as training targets.
 
+The [tabular survival curve pilot](survival_curve_pilot.md) is a separate experiment. It predicts survival under each treatment over five years and integrates each curve through any requested landmark in that range. Its event likelihood uses recorded follow-up through censoring. The multi-outcome presets described here retain their direct RMST objective.
+
 ## Target and observations
 
 For treatment arm `a` and horizon `h`, the oracle computes

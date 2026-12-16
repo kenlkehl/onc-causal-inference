@@ -71,6 +71,7 @@ from synthetic_data.study_designs import DEFAULT_BANK, load_bank
 
 from oci.models.htr_number_summary import ChunkNumberSummary, HTR_NUMBER_FREQUENCIES
 from oci.tabular_pfn.distributed import SINGLE_PROCESS, TrainingGroup, training_session
+from oci.tabular_pfn.intervals import add_ci_arguments, ci_from_args
 from oci.tabular_pfn.model import (
     ZERO_INIT_TABULAR_PREFIXES,
     SparseTabularCausalPFN,
@@ -6350,6 +6351,7 @@ def _build_parser(train_defaults: dict | None = None) -> argparse.ArgumentParser
     ev.add_argument("--use-informative-presence-stream", action="store_true")
     ev.add_argument("--output", default=None, type=Path)
     pred = sub.add_parser("predict", help="Predict effects from a multimodal PFN checkpoint")
+    add_ci_arguments(pred)
     pred.add_argument("--run-dir", type=Path, required=True)
     pred.add_argument("--context", type=Path, required=True, help="Labeled context Parquet")
     pred.add_argument("--queries", type=Path, required=True, help="Pretreatment query Parquet")
@@ -6601,6 +6603,7 @@ def _dispatch(args: argparse.Namespace, preset: str | None, group: TrainingGroup
             confounder_cols=args.confounder_cols,
             modifier_cols=args.modifier_cols,
             features_json=args.features_json,
+            ci=ci_from_args(args),
         )
         print(f"Wrote predictions for {count} patients to {args.output}")
         return

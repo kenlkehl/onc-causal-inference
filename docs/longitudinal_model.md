@@ -250,6 +250,10 @@ python -m oci.longitudinal.multimodal_pfn predict \
   --output predictions.parquet --device cuda --low-memory --batch-size 128
 ```
 
+* Request [patient-level intervals](patient_intervals.md) with
+  `--ci-resamples 1000`. Resampling keeps each patient's entire chart together.
+  Frozen patient encodings stay in host memory. A narrow interval can miss
+  the true effect when the model is biased.
 * Supply one row per patient with a unique `patient_id`. The two files must
   have disjoint IDs. Use pretreatment event lists in the longitudinal format
   above. The supported columns are `notes`, `labs`, `encounters`, `vitals`
