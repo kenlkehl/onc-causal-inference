@@ -383,7 +383,8 @@ def test_multi_outcome_profile_separates_units_and_binary_policy(tmp_path):
     block = pr.profile_mixture(lib, preset, replace(TINY, realized_draws=32), BUCKETS)["realized"]["n_ctx=80"]
     counts = block["by_outcome"]
     assert set(counts) == {"binary", "continuous", "rmst"}
-    assert counts["binary"]["n"] == block["all"]["n"] < block["draws"]
+    assert counts["binary"]["n"] == block["observed_binary"] < block["draws"]
+    assert block["observed_binary"] + block["replayed_binary"] == block["all"]["n"] == 32
     assert sum(row["n"] for row in counts.values()) == 32
     assert counts["continuous"]["unit"] == "context SD"
     assert counts["rmst"]["unit"] == "days"
@@ -403,6 +404,17 @@ def test_multi_outcome_profile_separates_units_and_binary_policy(tmp_path):
     assert days["hazard_effect"] == "common constant HR"
     example["meta"]["rmst"]["early"] = 0.
     assert pr._endpoint_draw(example, 2)["hazard_effect"] == "common time-varying HR"
+
+
+def test_stream_b_profile_applies_tabular_sampling_and_names_binary_scope(tmp_path):
+    path = str(write_library(tmp_path / "lib.json"))
+    mm = pr.multimodal_preset(1, explicit="MultimodalTabularPFN")
+    assert mm["stream_b_tabular_prob"] == .60
+    for prob in (0., 1.):
+        result = pr.profile_stream_b(path, dict(mm, stream_b_tabular_prob=prob, paraphrase_bank=None),
+                                     replace(TINY, stream_b_episodes=2, stream_b_max_patients=60), library_prob=1.)
+        assert result["profile_scope"] == "binary_source_mechanisms"
+        assert result["extra_tabular"]["share"] == prob
 
 
 def test_binding_failures_fall_back_after_every_attempt():

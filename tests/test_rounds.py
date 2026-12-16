@@ -1021,6 +1021,21 @@ def test_round_gap_matches_only_binary_outcomes(tmp_path, metrics, expected):
     else:
         assert gap["fm_r01"]["in_prior_cate_rmse"] == expected
         assert gap["fm_r01"]["gap"] == pytest.approx(0.5 - expected)
+        assert gap["fm_r01"]["cohorts"] == 2 and gap["fm_r01"]["clusters"] == 1
+
+
+@pytest.mark.parametrize("part", ["prior", "run", "args"])
+@pytest.mark.parametrize("key", ["continuous_outcome_prob", "survival_outcome_prob"])
+def test_legacy_mixed_log_has_no_pooled_binary_gap(tmp_path, part, key):
+    from oci.rounds import report
+
+    settings = {"run": {"eval_context_size": 5000}}
+    settings.setdefault(part, {})[key] = .25
+    (tmp_path / "train_args.json").write_text(json.dumps(settings))
+    (tmp_path / "metrics.jsonl").write_text(json.dumps({"step": 10, "eval_cate_rmse": 8.3}))
+    spec = {"methods": [{"name": "mixed", "kwargs": {"run_dir": str(tmp_path)}}]}
+    stats = report._in_prior(spec, tmp_path)["mixed"]
+    assert stats["eval_context_size"] == 5000 and stats["binary_eval_cate_rmse"] is None
 
 
 def test_round_summary_slices_and_matched_in_prior_gap(tmp_path):

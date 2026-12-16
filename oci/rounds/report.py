@@ -177,33 +177,47 @@ def round_models(methods_spec: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     return out
 
 
-def _eval_context_size(run_dir: Path) -> int | None:
-    """The training-time evaluation context size from ``train_args.json`` (``run`` for the
-    tabular model, ``args`` for the multimodal one)."""
-
+def _monitor_settings(run_dir: Path) -> tuple[int | None, bool]:
+    """Return context size and whether a legacy pooled metric can mean binary RMSE."""
     path = run_dir / "train_args.json"
     if not path.is_file():
-        return None
+        return None, False
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
-        return None
+        return None, False
+    if not isinstance(record, Mapping):
+        return None, False
+    size = None
+    mixed = record.get("preset") in ("MultimodalTabularPFN", "SparseTabularCausalPFN")
     for part in ("run", "args"):
-        value = (record.get(part) or {}).get("eval_context_size") if isinstance(record, Mapping) else None
-        if isinstance(value, int) and not isinstance(value, bool):
-            return value
-    return None
+        cfg = record.get(part) or {}
+        if not isinstance(cfg, Mapping):
+            return None, False
+        value = cfg.get("eval_context_size")
+        if size is None and isinstance(value, int) and not isinstance(value, bool):
+            size = value
+    # Current logs give endpoint-specific values. Earlier pooled monitors
+    # are in incompatible units if any non-binary outcomes were enabled.
+    for cfg in (record, record.get("prior"), record.get("run"), record.get("args")):
+        if isinstance(cfg, Mapping):
+            for key in ("continuous_outcome_prob", "survival_outcome_prob", "rmst_outcome_prob"):
+                if cfg.get(key, 0) not in (None, 0, 0.):
+                    mixed = True
+    return size, not mixed
 
 
-def _binary_monitor_rmse(row: Mapping[str, Any]) -> float | None:
+def _binary_monitor_rmse(row: Mapping[str, Any], *, allow_pooled: bool = False) -> float | None:
     """Read tabular (flat), multimodal (nested), or binary-only logs."""
     if "eval_by_outcome_type" in row:
         by_type = row["eval_by_outcome_type"] or {}
         value = (by_type.get("binary") or {}).get("cate_rmse")
     elif "eval_norm_cate_rmse" in row or any(k.startswith("eval_by_outcome/") for k in row):
         value = row.get("eval_by_outcome/binary/cate_rmse")
-    else:
+    elif allow_pooled and not any(row.get(k) for k in ("n_continuous", "n_survival", "n_rmst")):
         value = row.get("eval_cate_rmse")
+    else:
+        return None
     if isinstance(value, (int, float)) and math.isfinite(value) and value >= 0:
         return float(value)
     return None
@@ -225,13 +239,14 @@ def _in_prior(methods_spec: Mapping[str, Any], repo_root: Path | None) -> dict[s
                 row = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if "eval_cate_rmse" in row:
+            if any(k in row for k in ("eval_cate_rmse", "eval_by_outcome/binary/cate_rmse", "eval_by_outcome_type")):
                 last = row
         if last is not None:
             out[entry["name"]] = {k: v for k, v in last.items()
                                   if k == "step" or (k.startswith("eval_") and isinstance(v, (int, float)))}
-            out[entry["name"]]["eval_context_size"] = _eval_context_size(path)
-            out[entry["name"]]["binary_eval_cate_rmse"] = _binary_monitor_rmse(last)
+            size, pooled = _monitor_settings(path)
+            out[entry["name"]]["eval_context_size"] = size
+            out[entry["name"]]["binary_eval_cate_rmse"] = _binary_monitor_rmse(last, allow_pooled=pooled)
             out[entry["name"]]["source"] = entry.get("source", "heldout")
     return out
 
@@ -358,13 +373,18 @@ def summarize_round(
         prior_rmse = metrics["binary_eval_cate_rmse"]
         if prior_rmse is None or size is None:
             continue
-        matched = [r["cate_rmse"] for r in rows if r["source"] == metrics["source"] and r["method"] == name
-                   and r.get("outcome_type", "binary") == "binary"
-                   and r.get("n_ctx") is not None and int(r["n_ctx"]) == int(size) and r.get("cate_rmse") is not None]
+        binary = [r for r in rows if r["source"] == metrics["source"] and r["method"] == name
+                  and r.get("outcome_type", "binary") == "binary" and r.get("cate_rmse") is not None]
+        matched = [r for r in binary if r.get("n_ctx") is not None and int(r["n_ctx"]) == int(size)]
+        clusters = {r["corpus_id"] for r in matched}
+        all_clusters = {r["corpus_id"] for r in binary}
+        coverage = {"cohorts": len(matched), "clusters": len(clusters),
+                    "clusters_without_matching_size": len(all_clusters - clusters)}
+        metrics["heldout_coverage"] = coverage
         if matched:
             # Training monitors have the same number of queries in every study.
-            held = math.sqrt(math.fsum(v * v for v in matched) / len(matched))
-            gap[name] = {"in_prior_cate_rmse": prior_rmse, "heldout_cate_rmse": held,
+            held = math.sqrt(math.fsum(r["cate_rmse"] ** 2 for r in matched) / len(matched))
+            gap[name] = {"in_prior_cate_rmse": prior_rmse, "heldout_cate_rmse": held, **coverage,
                          "gap": held - prior_rmse, "n_ctx": int(size), "outcome_type": "binary"}
     out = {"label": label, "round": methods_spec.get("round"), "primary_interval": PRIMARY_INTERVAL,
            "comparators": comparators, "endpoints": endpoints, "groups": groups, "in_prior": in_prior,
@@ -413,9 +433,12 @@ def _gap_table(gap: Mapping[str, Mapping[str, Any]], level: str) -> list[str]:
     if not gap:
         return []
     lines = [f"{level} In-prior versus held-out CATE RMSE", "", GAP_NOTE, "",
-             "| Model | Context size | In prior | Held out | Gap |", "|---|---:|---:|---:|---:|"]
+             "| Model | Context size | Cohorts | Clusters | Clusters without a match | In prior | Held out | Gap |",
+             "|---|---:|---:|---:|---:|---:|---:|---:|"]
     for name, value in gap.items():
-        lines.append(f"| {name} | {value.get('n_ctx', '—')} | {_fmt(value['in_prior_cate_rmse'])} | "
+        lines.append(f"| {name} | {value.get('n_ctx', '—')} | {value.get('cohorts', '—')} | "
+                     f"{value.get('clusters', '—')} | {value.get('clusters_without_matching_size', '—')} | "
+                     f"{_fmt(value['in_prior_cate_rmse'])} | "
                      f"{_fmt(value['heldout_cate_rmse'])} | {_fmt(value['gap'])} |")
     return lines + [""]
 

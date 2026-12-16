@@ -116,7 +116,9 @@ LAYERS = ("effective", "mixture", "realized", "stream_b", "stream_c")
 SOURCE_FILES = (
     "oci/rounds/profile.py", "oci/tabular_pfn/program_prior.py", "oci/tabular_pfn/prior.py",
     "oci/tabular_pfn/presets.py", "oci/longitudinal/multimodal_pfn_presets.py", "synthetic_data/longitudinal.py",
-    "oci/longitudinal/rich_cache.py",
+    "oci/longitudinal/rich_cache.py", "oci/longitudinal/record_capture.py",
+    "oci/longitudinal/captured_documented.py", "oci/tabular_pfn/outcomes.py",
+    "causal_programs/rmst.py", "causal_programs/continuous.py",
     "causal_programs/binding.py", "causal_programs/covariates.py", "causal_programs/expr.py",
     "causal_programs/grammar.py", "causal_programs/numeric.py", "causal_programs/plugins.py",
     "causal_programs/program.py", "causal_programs/schema.py",
@@ -1172,7 +1174,7 @@ def tabular_preset(round_number: int, explicit: str | None = None) -> dict[str, 
 #: Stage-3 ``train`` settings the Stream B and Stream C layers read, with ``train``'s defaults.
 MULTIMODAL_DEFAULTS: dict[str, Any] = {
     "min_context_size": 100, "context_size": 5000, "simulated_max_context": None,
-    "query_size": 64, "stream_b_library_prob": 0.0,
+    "query_size": 64, "stream_b_library_prob": 0.0, "stream_b_tabular_prob": 0.0,
     "paraphrase_bank": None, "rich_cache_dir": None, "rich_prob": 0.0, "rich_train_split": "train",
     "rich_min_context": 120, "rich_max_context": 4000, "rich_query_size": 128, "rich_within_cohort_prob": 0.65,
     "rich_note_presence_prob": 0.35, "rich_capture_prob": 0.0,
@@ -1435,11 +1437,27 @@ def profile_mixture(library_path: str, preset: Mapping[str, Any], s: ProfileSett
                   settings, n_ctx) for i in range(int(s.realized_draws))]
         draws = _map(mixture_draw, tasks, jobs)
         recs = [r for r in draws if r["endpoint"]["outcome"] == "binary"]
+        # Keep the observed endpoint mixture intact. For the binary policy,
+        # replay converted seeds through the same source sampler, disabling
+        # conversion only. A natively non-binary program remains ineligible.
+        prior = preset["prior"]
+        conversion_prob = sum(float(prior.get(k, 0.)) for k in ("continuous_outcome_prob", "survival_outcome_prob"))
+        observed_binary = len(recs)
+        replays = []
+        if 0. < conversion_prob < 1.:
+            binary_prior = dict(prior, continuous_outcome_prob=0., survival_outcome_prob=0.)
+            replay_tasks = [(path, binary_prior, *args) for (path, _, *args), draw in zip(tasks, draws, strict=True)
+                            if draw["endpoint"]["outcome"] != "binary"]
+            if replay_tasks:
+                replays = _map(mixture_draw, replay_tasks, jobs)
+                recs.extend(r for r in replays if r["endpoint"]["outcome"] == "binary")
         programs = [r for r in recs if r["source"] != "legacy"]
         block: dict[str, Any] = {
             "n_ctx": n_ctx, "n_total": n_ctx + query, "draws": len(draws),
             "by_outcome": _endpoint_summary([r["endpoint"] for r in draws]),
-            "risk_difference_subset": "binary", "all": realized_summary(recs),
+            "risk_difference_subset": "binary_sources" if replays else "binary",
+            "observed_binary": observed_binary, "replayed_binary": len(recs) - observed_binary,
+            "all": realized_summary(recs),
         }
         block["by_source"] = {src: realized_summary([r for r in recs if r["source"] == src])
                               for src in sorted({r["source"] for r in recs})}
@@ -1452,7 +1470,7 @@ def profile_mixture(library_path: str, preset: Mapping[str, Any], s: ProfileSett
                              "note": "expression measures over grammar and named draws only"}
         grammar_draws = [r for r in programs if r["source"] == "grammar"]
         block["grammar_by_complexity"] = _strata(grammar_draws, lambda r: str(r.get("complexity")))
-        block["replication_mismatches"] = sum(1 for r in draws if not r["replicated"])
+        block["replication_mismatches"] = sum(1 for r in (*draws, *replays) if not r["replicated"])
         block["runtime_s"] = time.perf_counter() - t1
         out["realized"][f"n_ctx={n_ctx}"] = block
     return out
@@ -1474,7 +1492,8 @@ class RecordingSampler:
 
 def stream_b_episode(sampler: Callable[[np.random.Generator], dict[str, Any]], design: Any, paraphrase_bank: Any,
                      seed: int, step: int, n_patients: int, s: ProfileSettings,
-                     named_label: Callable[[Mapping[str, Any]], str | None] | None = None) -> dict[str, Any]:
+                     named_label: Callable[[Mapping[str, Any]], str | None] | None = None,
+                     *, tabular_prob: float = 0.0) -> dict[str, Any]:
     """One Stream-B training episode with every episode drawing its mechanism from the library
     (``library_prob=1``; the episode's own generators are unchanged), and what happened.
     ``named_label`` (the library's :meth:`~oci.tabular_pfn.program_prior.Library.named_label`)
@@ -1483,9 +1502,11 @@ def stream_b_episode(sampler: Callable[[np.random.Generator], dict[str, Any]], d
     from synthetic_data.longitudinal import sample_informative_presence_episode
 
     recorder = RecordingSampler(sampler)
+    # First micro-step, using the same independent inclusion draw as training.
+    inc_tab = tabular_prob > 0 and np.random.default_rng([int(seed), int(step), 0, 0x544142]).random() < tabular_prob
     rows, prov = sample_informative_presence_episode(design, int(seed), int(step), int(n_patients),
                                                      paraphrase_bank=paraphrase_bank, micro_step=1, held_out=False,
-                                                     library=recorder, library_prob=1.0)
+                                                     library=recorder, library_prob=1.0, include_extra_tabular=inc_tab)
     bound = prov.get("mechanism_source") == "library"
     draws = []
     for i, program in enumerate(recorder.drawn):
@@ -1496,6 +1517,7 @@ def stream_b_episode(sampler: Callable[[np.random.Generator], dict[str, Any]], d
                       "union": st["union"], "p_program": st["p_program"], "nodes": st["nodes"],
                       "bound": bound and i == len(recorder.drawn) - 1})
     rec: dict[str, Any] = {"n_patients": int(n_patients), "attempts": len(recorder.drawn), "bound": bound,
+                           "extra_tabular": "extra_tabular" in prov,
                            "fallback": bool(prov.get("library_fallback", False)),
                            "modalities": len(prov.get("active_modalities") or []), "draws": draws}
     if bound:
@@ -1530,7 +1552,7 @@ def _stream_b_inputs(paraphrase_bank: str | None) -> tuple[list[Any] | None, Any
     return _WORKER_STREAM_B[key]
 
 
-def stream_b_task(task: tuple[str, int, int, int, str | None, dict[str, Any]]) -> dict[str, Any]:
+def stream_b_task(task: tuple[str, int, int, int, str | None, dict[str, Any], float]) -> dict[str, Any]:
     """Worker-safe :func:`stream_b_episode` on the training design bank (train split; the design
     is chosen as Stage-3 training chooses it) with the library's sampler."""
 
@@ -1538,14 +1560,14 @@ def stream_b_task(task: tuple[str, int, int, int, str | None, dict[str, Any]]) -
 
     from oci.tabular_pfn.program_prior import sample_library_program
 
-    path, seed, step, n_patients, paraphrase_bank, settings = task
+    path, seed, step, n_patients, paraphrase_bank, settings, tabular_prob = task
     library = _worker_library(path)
     designs, bank = _stream_b_inputs(paraphrase_bank)
     design = None
     if designs:
         design = designs[int(np.random.default_rng([int(seed), int(step), 1, _DESIGN_TAG]).integers(len(designs)))]
     rec = stream_b_episode(partial(sample_library_program, library), design, bank, seed, step, n_patients,
-                           ProfileSettings.from_dict(settings), library.named_label)
+                           ProfileSettings.from_dict(settings), library.named_label, tabular_prob=tabular_prob)
     rec["design"] = design is not None
     rec["paraphrase_bank"] = bank is not None
     return rec
@@ -1624,10 +1646,13 @@ def profile_stream_b(library_path: str, mm: Mapping[str, Any], s: ProfileSetting
                      jobs: int = 1) -> dict[str, Any]:
     t0 = time.perf_counter()
     settings = _jsonable(asdict(s))
-    tasks = [(library_path, int(s.seed), k + 1, n, mm.get("paraphrase_bank"), settings)
+    tab_prob = float(mm.get("stream_b_tabular_prob", 0.))
+    tasks = [(library_path, int(s.seed), k + 1, n, mm.get("paraphrase_bank"), settings, tab_prob)
              for k, n in enumerate(stream_b_sizes(mm, s))]
     episodes = _map(stream_b_task, tasks, jobs)
     out = stream_b_summary(episodes, library_prob=float(library_prob))
+    out.update(profile_scope="binary_source_mechanisms", stream_b_tabular_prob=tab_prob,
+               extra_tabular=share(sum(int(r["extra_tabular"]) for r in episodes), len(episodes)))
     out["runtime_s"] = time.perf_counter() - t0
     out["sizes"] = _quantiles(t[3] for t in tasks)
     return out
@@ -1854,6 +1879,7 @@ def profile_stream_c(library_path: str, library: Any, mm: Mapping[str, Any], s: 
     split = str(mm.get("rich_train_split") or "train")
     sha = rich_manifest_sha256(cache_dir)
     out: dict[str, Any] = {
+        "profile_scope": "binary_source_mechanisms",
         "cache": {"dir": None if cache_dir is None else str(cache_dir), "source": cache_source, "split": split,
                   "manifest_sha256": sha},
         "rich_prob": float(mm.get("rich_prob") or 0.0),
@@ -3005,13 +3031,19 @@ def profile_markdown(profile: Mapping[str, Any]) -> str:
                     for effect, stats in block.get("by_outcome", {}).get("rmst", {}).get("by_hazard_effect", {}).items()
                 ]
                 if hazard_rows:
-                    lines += ["", "A common hazard ratio applies to all patients. A constant hazard ratio holds "
-                              "over time. Patient benefit in days can vary even when both hold.", "",
+                    lines += ["", "These labels describe the simulated event process. A common hazard ratio "
+                              "applies across patients. A constant hazard ratio holds over time. The PFN predicts "
+                              "days gained directly, which can vary even when both hold.", "",
                               "| Context | Hazard ratio (HR) | Studies | Median within-study RMST effect SD (days) |",
                               "|---|---|---:|---:|"]
                     for key, effect, stats in hazard_rows:
                         lines.append(f"| {key} | {effect} | {stats['n']} | {_num(stats['ite_sd']['p50'])} |")
-                lines += ["", "The following risk-difference summaries use only the binary studies.", ""]
+                if any(b.get("replayed_binary") for b in mix["realized"].values()):
+                    lines += ["", "The risk-difference checks reuse the same study seeds. For converted outcomes "
+                              "they replay the binary source law. Counts in the endpoint table above reflect the "
+                              "training mixture.", ""]
+                else:
+                    lines += ["", "The risk-difference summaries use the binary studies.", ""]
             lines += ["| Context | Source | n | near-constant D | zero D | substantial crossover | B > thr | B < -thr |",
                       "|---|---|---:|---:|---:|---:|---:|---:|"]
             for key, block in mix["realized"].items():
@@ -3037,6 +3069,8 @@ def profile_markdown(profile: Mapping[str, Any]) -> str:
     if sb:
         by_union = ", ".join(f"{k}: {_fmt(v)}" for k, v in sb["draw_bound_by_union"].items())
         lines += [f"## Stream B (episodes = {sb['episodes']}, every episode drawing from the library)", "",
+                  "This check measures library binding and binary source mechanisms before outcome conversion.", "",
+                  f"- Episodes with structured covariates {_fmt(sb.get('extra_tabular'))}",
                   (f"- Bound {_fmt(sb['bound'])}; fallback {_fmt(sb['fallback'])}; draws {sb['draws']}, bound per "
                    f"draw {_fmt(sb['draw_bound'])}"),
                   f"- Bound per draw by distinct inputs: {by_union}",
@@ -3068,7 +3102,8 @@ def _stream_c_markdown(sc: Mapping[str, Any] | None) -> list[str]:
         return [f"## Stream C: not measured ({sc.get('missing_reason', 'no episodes')})", "",
                 f"- {where}; training probability {_pct(sc.get('rich_prob'))}%", ""]
     lines = [(f"## Stream C (episodes = {sc['episodes']} on {sc['split_patients']} patients in "
-              f"{sc['split_cohorts']} cohorts; {where})"), "",
+              f"{sc['split_cohorts']} cohorts, {where})"), "",
+             "This check measures library binding and binary source mechanisms before outcome conversion.", "",
              (f"- Bound {_fmt(sc['bound'])} (skipped {_fmt(sc['skipped'])}); attempts {sc['attempts']}; "
               f"failures {sc['failures'] or '-'}"),
              (f"- Record-program path {_fmt(sc['record_path'])} of episodes (record_program_prob "
@@ -3172,9 +3207,10 @@ def console_lines(profile: Mapping[str, Any]) -> list[str]:
 
     lib, preset, g = profile["library"], profile["preset"], profile["grammar"]
     code = profile["code"]
+    status = "yes" if preset["definitive"] else f"NO ({preset['kind']})"
     out = [(f"library profile label={profile['label']} round={profile['round']} sha256={lib['sha256']} "
             f"grammar_sha256={lib['grammar_sha256'][:16]} plugin_dirs={len(lib['plugins'])} "
-            f"preset={preset['name']} definitive={'yes' if preset['definitive'] else 'NO (fallback)'} "
+            f"preset={preset['name']} definitive={status} "
             f"commit={str(code.get('commit'))[:12]} sources_dirty={code.get('sources_dirty')} "
             f"source_sha256={code['source_sha256'][:16]}")]
     for name, keys in CONSOLE_GROUPS:
@@ -3207,7 +3243,8 @@ def console_lines(profile: Mapping[str, Any]) -> list[str]:
                        f"replication_mismatches={block['replication_mismatches']}")
     sb = profile.get("stream_b")
     if sb:
-        out.append(f"stream_b episodes={sb['episodes']} bound={_share_txt(sb['bound'])} "
+        out.append(f"stream_b episodes={sb['episodes']} scope=binary_source_mechanisms "
+                   f"extra_tabular={_share_txt(sb.get('extra_tabular'))} bound={_share_txt(sb['bound'])} "
                    f"fallback={_share_txt(sb['fallback'])} draws={sb['draws']} draw_bound={_share_txt(sb['draw_bound'])} "
                    f"first_draw_union_mean={_num(sb['first_draw_union_mean'])} "
                    f"bound_draw_union_mean={_num(sb['bound_draw_union_mean'])} "
@@ -3230,7 +3267,7 @@ def _stream_c_console(sc: Mapping[str, Any] | None) -> list[str]:
         return []
     cache = sc.get("cache") or {}
     head = (f"stream_c cache_sha256={str(cache.get('manifest_sha256') or '-')[:16]} source={cache.get('source')} "
-            f"split={cache.get('split')} rich_prob={_num(sc.get('rich_prob'))}")
+            f"split={cache.get('split')} rich_prob={_num(sc.get('rich_prob'))} scope=binary_source_mechanisms")
     if not sc.get("episodes"):
         return [f"{head} status=missing reason={sc.get('missing_reason', 'no_episodes')}"]
     eff = sc.get("effective") or {}
