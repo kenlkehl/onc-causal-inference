@@ -239,6 +239,7 @@ def test_continuous_writer_free_pilot(tmp_path, monkeypatch):
         keys = (entry["generator"], entry["corpus"])
         old, cur = paths.corpus_input(*keys), new.corpus_input(*keys)
         assert json.loads((cur / "corpus.json").read_text())["relabel_writer_calls"] == 0
+        assert "continuous response" in json.loads((cur / "context.json").read_text())["outcome"]
         oracle = new.corpus_oracle(*keys)
         saved = json.loads((oracle / "d00.json").read_text())
         table = pd.read_parquet(oracle / "world.parquet").drop(columns="is_query")
@@ -256,6 +257,7 @@ def test_continuous_writer_free_pilot(tmp_path, monkeypatch):
     for spec in specs:
         inputs = reader.inputs(spec)
         assert spec.outcome_type == "continuous" and spec.horizon_days is None
+        assert "continuous response" in inputs.question["outcome"]
         assert inputs.event_ctx is None and inputs.role_hint_spec is None
         assert inputs.tabular_cols and np.isfinite(inputs.y_ctx).all()
     dest = tmp_path / "scores"

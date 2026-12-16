@@ -563,12 +563,21 @@ class HeldoutInputReader:
             tab_slice = tab_df.loc[rows, list(tab_cols)].reset_index(drop=True)
             pat_out = pd.concat([pat_out, tab_slice], axis=1)
         rh_spec = self.role_hints(spec)
+        # A single chart collection can have draws with different estimands.
+        # Preserve the treatment question and bind the outcome to this draw.
+        question = dict(self.question(spec.arm, spec.generator, spec.corpus))
+        if spec.outcome_type == "rmst":
+            question["outcome"] = f"restricted mean event-free time through day {spec.horizon_days:g} (days)"
+        elif spec.outcome_type == "continuous":
+            question["outcome"] = "simulated continuous response in study-specific units"
+        elif spec.outcome_type == "survival":
+            question["outcome"] = "time to the simulated event (conditional log hazard ratio)"
         return CohortInputs(
             spec=spec,
             patients=pat_out,
             t_ctx=t,
             y_ctx=y,
-            question=self.question(spec.arm, spec.generator, spec.corpus),
+            question=question,
             outcome_type=spec.outcome_type,
             event_ctx=ev,
             tabular_cols=tab_cols,

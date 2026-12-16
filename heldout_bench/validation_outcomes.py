@@ -168,8 +168,15 @@ def _relabel_one(src, dst, final, gen, name, idx, context, grid, entropy, option
         # Move it aside, avoiding stale draws and half-written temp files.
         out.rename(out.with_name(f".interrupted-{name}-{uuid.uuid4().hex}"))
     out.mkdir(parents=True)
-    for f in ("patients.parquet", "context.json"):
-        shutil.copyfile(base / f, out / f)
+    shutil.copyfile(base / "patients.parquet", out / "patients.parquet")
+    # One question per corpus, potentially several RMST horizons per corpus.
+    # The source question names a binary event and its own fixed time window.
+    question = json.loads((base / "context.json").read_bytes())
+    question["outcome"] = (
+        "restricted mean event-free time in days at the horizon specified for each draw"
+        if endpoint == "rmst" else "simulated continuous response in study-specific units"
+    )
+    _atomic_write(out / "context.json", _json_bytes(question))
     oracle = dst.corpus_oracle(gen, name)
     oracle.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(world_file, oracle / "world.parquet")
@@ -211,7 +218,7 @@ def _relabel_one(src, dst, final, gen, name, idx, context, grid, entropy, option
     _atomic_write(out / "corpus.json", _json_bytes(summary))
     hashes = _hashes(out)
     for f, expected in inputs.items():
-        actual = _sha(base / f) if f in ("episodes.json", "corpus.json") else hashes[f]
+        actual = _sha(base / f) if f in ("episodes.json", "corpus.json", "context.json") else hashes[f]
         if actual != expected:
             raise ExportError(f"Input changed for {gen}/{name}/{f}")
     if hashes["oracle/world.parquet"] != summary["source_world_sha256"]:

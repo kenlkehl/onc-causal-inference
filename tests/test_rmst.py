@@ -200,9 +200,14 @@ def test_writer_free_relabel(tmp_path, monkeypatch):
         relabel(src, tmp_path / "forbidden", arm="pilot")
     reader = HeldoutInputReader(dst, ["pilot"])
     specs = reader.cohorts()
+    source = json.loads((paths.corpus_input("longitudinal", "cll_01") / "context.json").read_bytes())
+    question = reader.question("pilot", "longitudinal", "cll_01")
+    assert "horizon" in question["outcome"] and "within" in source["outcome"]
+    assert {**question, "outcome": source["outcome"]} == source
     for spec in specs:
         inputs = reader.inputs(spec)
         assert inputs.outcome_type == "rmst" and spec.horizon_days in rmst.HORIZONS
+        assert f"day {spec.horizon_days:g}" in inputs.question["outcome"]
         assert inputs.y_ctx.max() <= spec.horizon_days
         assert inputs.event_ctx is not None and inputs.role_hint_spec is None
         pred, = RMSTReference("km").predict(inputs)
