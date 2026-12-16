@@ -1047,6 +1047,13 @@ def _solve_intercept(draw: Draw, table: pd.DataFrame, target: float) -> None:
     draw.intercept = _root(gap)
 
 
+def _propensity_clip_fraction(propensity: np.ndarray, in_overlap: np.ndarray) -> float:
+    """Share at a probability bound outside deliberately deterministic strata."""
+    p = propensity[in_overlap]
+    lo, hi = PROPENSITY_CLIP
+    return float(np.mean((p <= lo) | (p >= hi))) if p.size else 0.0
+
+
 def _strengthen_null_confounding(
     draw: Draw,
     table: pd.DataFrame,
@@ -1070,15 +1077,33 @@ def _strengthen_null_confounding(
         y_term.out_center = t_term.out_center
         y_term.out_scale = t_term.out_scale
         y_term.coef = abs(y_term.coef) * np.sign(t_term.coef)
-    for _ in range(16):
-        recenter_fn()
+    # Interactions snapshot unit transforms. Recenter each product on the
+    # design population after aligning the main effects. A product can turn
+    # constant, in which case there is no interaction left to include.
+    draw.outcome_interactions = [
+        rebuilt for it in draw.outcome_interactions
+        if (rebuilt := make_interaction(table, draw.context_spec,
+                                        y_by_name[it.a.name], y_by_name[it.b.name], it.coef)) is not None
+    ]
+    recenter_fn()
+    # Limit amplification to 1.18**4 (<2). Do not sacrifice overlap to
+    # hit a confounding target, including when the initial draw clips >5%.
+    in_overlap = ~draw.positivity_mask(table)
+    max_clipped = max(.05, _propensity_clip_fraction(draw.propensity(table), in_overlap))
+    for _ in range(4):
         if abs(naive_bias(draw, table)) >= min_bias:
             break
+        before = draw.alpha, [(t.coef, y.coef) for t, y in shared]
         for t_term, y_term in shared:
             t_term.coef *= 1.18
             y_term.coef *= 1.18
         _solve_alpha(draw, table, treat_rate_target)
-    recenter_fn()
+        if _propensity_clip_fraction(draw.propensity(table), in_overlap) > max_clipped:
+            draw.alpha, old_coefs = before
+            for (t_term, y_term), (beta, gamma) in zip(shared, old_coefs, strict=True):
+                t_term.coef, y_term.coef = beta, gamma
+            break
+        recenter_fn()
 
 
 def naive_bias(draw: Draw, table: pd.DataFrame) -> float:
@@ -1368,13 +1393,9 @@ def build_draw(
             else:
                 achieved_sd = 0.0
         out = draw.evaluate(table)
-        y_total_sd = float(np.sqrt(np.var(out["true_y0"]) + noise_sd ** 2))
         draw.targets = {"treat_rate": targets["treat_rate"], "control_mean": control_mean}
-        draw.outcome_params = {
-            "control_mean": control_mean,
-            "outcome_scale": y_total_sd,
-            "noise_sd": noise_sd,
-        }
+        draw.outcome_params = {"control_mean": control_mean, "noise_sd": noise_sd}
+        sd0 = sd1 = noise_sd
         if continuous_design is not None:
             from causal_programs.continuous import NOISE, VARIANCE, noise_sd as conditional_sd
 
@@ -1382,13 +1403,21 @@ def build_draw(
             if noise not in NOISE or variance not in VARIANCE:
                 raise ValueError("Unknown continuous validation design")
             draw.outcome_params.update(noise=noise, variance=variance, unit=outcome_scale, version=1)
-            sd0 = conditional_sd(draw.outcome_params, (out["true_y0"] - control_mean) / outcome_scale, 0.)
-            y_total_sd = float(np.sqrt(np.var(out["true_y0"]) + np.mean(sd0 ** 2)))
-            draw.outcome_params["outcome_scale"] = y_total_sd
+            score = (out["true_y0"] - control_mean) / outcome_scale
+            sd0 = conditional_sd(draw.outcome_params, score, 0.)
+            sd1 = conditional_sd(draw.outcome_params, score, 1.)
+        # Marginal SD of factual outcomes before drawing treatment and noise.
+        # Observed treatment depends on X, so use each patient's propensity.
+        e, m0, m1 = out["true_prop"], out["true_y0"], out["true_y1"]
+        mean = np.mean((1 - e) * m0 + e * m1)
+        variance = (1 - e) * (sd0 ** 2 + (m0 - mean) ** 2) + e * (sd1 ** 2 + (m1 - mean) ** 2)
+        y_total_sd = float(np.sqrt(np.mean(variance)))
+        draw.outcome_params.update(population_outcome_sd=y_total_sd, outcome_scale=y_total_sd)
         draw.achieved = {
             "treat_rate": float(np.mean(out["true_prop"])),
             "control_mean": float(np.mean(out["true_y0"])),
             "outcome_scale": y_total_sd,
+            "population_outcome_sd": y_total_sd,
             "noise_sd": noise_sd,
             "ite_sd": float(np.std(out["true_ite"])),
             "ate": float(np.mean(out["true_ite"])),
@@ -1442,13 +1471,12 @@ def build_draw(
                 draw.outcome_params["censor_covariate"] = "pro_fatigue" if generator == "pros_only" else "ecog"
             draw.targets = {"treat_rate": targets["treat_rate"], "horizon_days": params["horizon_days"]}
             if regime == "null":
-                _strengthen_null_confounding(
-                    draw,
-                    table,
-                    targets["treat_rate"],
-                    NULL_MIN_BIAS * params["horizon_days"],
-                    0.0,
-                )
+                h = params["horizon_days"]
+                m0 = draw.risks(table)[0]
+                min_bias = min(NULL_MIN_BIAS * h, .15 * float(np.std(m0)),
+                               .25 * max(0., h - float(np.mean(m0))))
+                draw.targets["min_abs_naive_bias"] = min_bias
+                _strengthen_null_confounding(draw, table, targets["treat_rate"], min_bias, 0.0)
             out = draw.evaluate(table)
             draw.achieved = {
                 "treat_rate": float(np.mean(out["true_prop"])),
@@ -1456,6 +1484,7 @@ def build_draw(
                 "ate": float(np.mean(out["true_ite"])),
                 "naive_bias": naive_bias(draw, table),
                 "outcome_scale": params["horizon_days"],
+                "propensity_clip_fraction": _propensity_clip_fraction(out["true_prop"], out["true_in_overlap"]),
             }
             return draw
         if regime == "null":

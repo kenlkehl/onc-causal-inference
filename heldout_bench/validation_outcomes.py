@@ -21,7 +21,7 @@ import pyarrow.parquet as pq
 from . import registry
 from .contexts import CONTEXTS
 from .export import (
-    ExportError, _atomic_write, _draw_options, _json_bytes, _read_completed, _write_draw,
+    ExportError, _atomic_write, _corpus_question, _draw_options, _json_bytes, _read_completed, _write_draw,
     arm_paths, build_prestructured_tabular, code_tree_sha256, corpus_regimes, finalize_arm,
     sha256_bytes, verify_arm,
 )
@@ -179,14 +179,6 @@ def _relabel_one(src, dst, final, gen, name, idx, context, grid, entropy, option
         out.rename(out.with_name(f".interrupted-{name}-{uuid.uuid4().hex}"))
     out.mkdir(parents=True)
     shutil.copyfile(base / "patients.parquet", out / "patients.parquet")
-    # One question per corpus, potentially several RMST horizons per corpus.
-    # The source question names a binary event and its own fixed time window.
-    question = json.loads((base / "context.json").read_bytes())
-    question["outcome"] = (
-        "restricted mean event-free time in days at the horizon specified for each draw"
-        if endpoint == "rmst" else "simulated continuous response in study-specific units"
-    )
-    _atomic_write(out / "context.json", _json_bytes(question))
     oracle = dst.corpus_oracle(gen, name)
     oracle.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(world_file, oracle / "world.parquet")
@@ -217,6 +209,9 @@ def _relabel_one(src, dst, final, gen, name, idx, context, grid, entropy, option
             ids=ids, pool_ids=pool, entropy=entropy, paths=dst, n_simulated=n_simulated,
             outcome_type=endpoint, tabular_columns=tab_cols, include_role_hints=hints,
             **{f"{endpoint}_design": grid[k % len(grid)]}))
+    question = json.loads((base / "context.json").read_bytes())
+    question.pop("outcomes_by_draw", None)
+    _atomic_write(out / "context.json", _json_bytes(_corpus_question(question, draws)))
     _atomic_write(out / "episodes.json", _json_bytes(dict(generator=gen, corpus=name,
                                                         query_ids=query, draws=draws)))
     for key in ("supplement_draws", "program_draws"):

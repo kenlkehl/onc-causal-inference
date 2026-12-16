@@ -193,6 +193,10 @@ def generate_tabular(
     files: dict[str, dict[str, Any]] = {}
     listing: list[dict[str, Any]] = []
     skipped = 0
+    # Complete one factorial cycle for a matched-control bank. Spread the
+    # additional pairs evenly, retaining the original seeds and design cells.
+    base_count = len(specs) * int(draws)
+    extra = max(0, len(rmst_designs) - base_count) if paired_log_hr is not None else 0
     for spec_index, record in enumerate(sorted(specs, key=lambda r: r["spec_sha256"])):
         sha = record["spec_sha256"]
         short = sha[:16]
@@ -203,7 +207,8 @@ def generate_tabular(
         context = load_plugins(record) if load_plugins is not None else contextlib.nullcontext()
         with context:
             copies = 2 if paired_log_hr is not None else 1
-            for k in range(int(draws) * copies):
+            additions = range(spec_index, extra, len(specs))
+            for k in range((int(draws) + len(additions)) * copies):
                 draw = f"d{k:02d}"
                 base_draw = k // copies
                 seed = prior_round_seed(entropy, round_number, split, sha, base_draw)
@@ -213,7 +218,9 @@ def generate_tabular(
                     from causal_programs.rmst import draw_parameters, simulate_study
 
                     outcome_rng = np.random.default_rng([seed, 0x524D5354])
-                    design = rmst_designs[(spec_index * int(draws) + base_draw) % len(rmst_designs)]
+                    index = (spec_index * int(draws) + base_draw if base_draw < int(draws)
+                             else base_count + additions[base_draw - int(draws)])
+                    design = rmst_designs[index % len(rmst_designs)]
                     params = draw_parameters(outcome_rng, held_out=True, **design)
                     if paired_log_hr is not None:
                         # Pair covariates, assignment, baseline hazards, event shocks and censoring.

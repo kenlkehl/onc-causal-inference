@@ -566,6 +566,9 @@ class HeldoutInputReader:
         # A single chart collection can have draws with different estimands.
         # Preserve the treatment question and bind the outcome to this draw.
         question = dict(self.question(spec.arm, spec.generator, spec.corpus))
+        by_draw = question.pop("outcomes_by_draw", {})
+        if spec.dgp in by_draw:
+            question["outcome"] = by_draw[spec.dgp]
         if spec.outcome_type == "rmst":
             question["outcome"] = f"restricted mean event-free time through day {spec.horizon_days:g} (days)"
         elif spec.outcome_type == "continuous":

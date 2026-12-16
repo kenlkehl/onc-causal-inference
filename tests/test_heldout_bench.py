@@ -52,7 +52,7 @@ def _imports(path: Path) -> set[str]:
 
 def test_heldout_bench_never_imports_oci_or_synthetic_data():
     # causal_programs (the shared numpy-only program language) is the one first-party import allowed.
-    allowed = {"heldout_bench", "causal_programs", "numpy", "scipy", "pandas", "pyarrow", "sklearn", "__future__"}
+    allowed = {"heldout_bench", "causal_programs", "numpy", "scipy", "pandas", "pyarrow", "sklearn", "threadpoolctl", "__future__"}
     stdlib = set(sys.stdlib_module_names)
     for path in sorted(PACKAGE.glob("*.py")):
         extra = _imports(path) - allowed - stdlib
@@ -876,6 +876,80 @@ def test_strengthening_null_draw_preserves_continuous_control_mean(corpus, seed)
     )
     assert draw.achieved["control_mean"] == pytest.approx(draw.targets["control_mean"])
     np.testing.assert_array_equal(draw.evaluate(corpus.table)["true_ite"], 0.)
+
+
+def test_rmst_nulls_align_interactions_and_preserve_overlap(corpus, monkeypatch):
+    from heldout_bench import mechanisms as m
+
+    original = m._strengthen_null_confounding
+    before = {}
+
+    def record(draw, table, treat_rate_target, min_bias, target_mean):
+        out = draw.evaluate(table)
+        m0 = out["true_y0"]
+        assert min_bias <= .15 * np.std(m0)
+        assert min_bias <= .25 * (180 - np.mean(m0))
+        before["clip"] = m._propensity_clip_fraction(out["true_prop"], out["true_in_overlap"])
+        before["coefs"] = [t.coef for t in draw.treatment_terms]
+        # Exercise alignment and the amplification cap even with an unattainable target.
+        original(draw, table, treat_rate_target, 1e6, target_mean)
+
+    monkeypatch.setattr(m, "_strengthen_null_confounding", record)
+    checked = nonlinear = 0
+    for seed in range(15):
+        draw = build_draw(
+            corpus.table, CONTEXTS["dlbcl"], dgp="d00", mechanism="V1", cell="primary",
+            regime="null", generator="notes_only", rng=np.random.default_rng(seed), outcome_type="rmst",
+            rmst_design={"horizon": 180, "pattern": "exponential"},
+        )
+        assert draw.achieved["propensity_clip_fraction"] <= max(.05, before["clip"])
+        assert draw.achieved["treat_rate"] == pytest.approx(draw.targets["treat_rate"])
+        assert draw.achieved["ite_sd"] == 0.
+        assert all(abs(t.coef / c) < 2. for t, c in zip(draw.treatment_terms, before["coefs"], strict=True))
+        assert abs(draw.outcome_linear_predictor(corpus.table).mean()) < 1e-8
+        by_name = {t.name: t for t in draw.outcome_terms}
+        for it in draw.outcome_interactions:
+            expected = m.make_interaction(corpus.table, draw.context_spec, by_name[it.a.name], by_name[it.b.name], it.coef)
+            assert it == expected
+            checked += 1
+            nonlinear += it.a.shape != "linear" or it.b.shape != "linear"
+    assert checked and nonlinear
+
+
+def test_rmst_exported_hints_only_use_structural_modifiers(corpus):
+    from heldout_bench.export import _draw_roles
+
+    draw = build_draw(
+        corpus.table, CONTEXTS["dlbcl"], dgp="d00", mechanism="V1", cell="primary",
+        regime="benefit", generator="notes_only", rng=np.random.default_rng(43), outcome_type="rmst",
+    )
+    draw.delta0, draw.delta1 = -.5, 0.
+    assert np.std(draw.evaluate(corpus.table)["true_ite"]) > 0.
+    conf, modifiers = _draw_roles(draw)
+    assert conf and not modifiers
+    draw.delta1 = .2
+    assert _draw_roles(draw)[1] == {draw.modifier["source"]}
+
+
+@pytest.mark.parametrize("variance", ["constant", "prognosis", "arm_and_prognosis"])
+def test_continuous_population_scale_includes_both_arms(corpus, variance):
+    from causal_programs.continuous import noise_sd
+
+    draw = build_draw(
+        corpus.table, CONTEXTS["dlbcl"], dgp="d00", mechanism="V1", cell="primary",
+        regime="benefit", generator="notes_only", rng=np.random.default_rng(43), outcome_type="continuous",
+        continuous_design={"variance": variance, "noise": "gaussian"},
+    )
+    out = draw.evaluate(corpus.table)
+    params = draw.outcome_params
+    x = (out["true_y0"] - params["control_mean"]) / params["unit"]
+    p = out["true_prop"]
+    second = sum(w * (out[f"true_y{a}"] ** 2 + noise_sd(params, x, a) ** 2)
+                 for a, w in enumerate([1 - p, p]))
+    mean = (out["true_y0"] + p * out["true_ite"]).mean()
+    expected = np.sqrt(second.mean() - mean**2)
+    assert params["population_outcome_sd"] == pytest.approx(expected)
+    assert draw.achieved["outcome_scale"] == pytest.approx(expected)
 
 
 def test_rmst_covariate_censoring_uses_recorded_covariate(corpus, monkeypatch):

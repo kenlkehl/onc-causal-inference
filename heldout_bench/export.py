@@ -333,6 +333,18 @@ def _draw_modifier_sources(spec: Any) -> set[str]:
     return names
 
 
+def _draw_roles(draw) -> tuple[set[str], set[str]]:
+    """Columns shared with assignment and columns in the treatment coefficient."""
+    t_names = {t.name for t in draw.treatment_terms}
+    y_names = {t.name for t in draw.outcome_terms}
+    for term in draw.treatment_interactions:
+        t_names.update((term.a.name, term.b.name))
+    for term in draw.outcome_interactions:
+        y_names.update((term.a.name, term.b.name))
+    mod_names = _draw_modifier_sources(draw.modifier) if draw.delta1 else set()
+    return t_names & (y_names | mod_names), mod_names
+
+
 def build_blinded_role_hints(
     tabular_columns: list[str],
     confounder_names: set[str],
@@ -638,6 +650,27 @@ def _check_draw_options(path, summary, options):
         raise ExportError(f"{path} uses different outcome or feature options. Use a separate input root.")
 
 
+def _corpus_question(question: dict[str, str], draws: list[dict[str, Any]]) -> dict[str, Any]:
+    """Keep a shared treatment comparison and name the endpoint of every draw."""
+    labels = {
+        "binary": question["outcome"],
+        "continuous": "simulated continuous response in study-specific units",
+        "survival": "time to the simulated event (conditional log hazard ratio)",
+        "rmst": "restricted mean event-free time in days at the horizon specified for each draw",
+    }
+    endpoints = {d.get("outcome_type", "binary") for d in draws}
+    if not endpoints or endpoints == {"binary"}:
+        return question
+    if len(endpoints) == 1:
+        return {**question, "outcome": labels[next(iter(endpoints))]}
+    by_draw = {}
+    for d in draws:
+        kind = d.get("outcome_type", "binary")
+        by_draw[d["dgp"]] = (f"restricted mean event-free time through day {d['horizon_days']:g} (days)"
+                             if kind == "rmst" else labels[kind])
+    return {**question, "outcome": "outcome specified for each draw", "outcomes_by_draw": by_draw}
+
+
 def generate_corpus(
     arm: str,
     generator: str,
@@ -723,7 +756,7 @@ def generate_corpus(
     check_input_frame(list(frame.columns))
     patients = pa.Table.from_pylist(frame.to_dict("records"), schema=PATIENT_SCHEMA)
     _atomic_write(out_in / "patients.parquet", _parquet_bytes(patients))
-    _atomic_write(out_in / "context.json", _json_bytes(context.question()))
+    _atomic_write(out_in / "context.json", _json_bytes(_corpus_question(context.question(), draws_meta)))
     _atomic_write(out_in / "episodes.json", _json_bytes({"generator": generator, "corpus": corpus,
                                                          "query_ids": query_ids, "draws": draws_meta}))
     world = table.assign(is_query=table["patient_id"].isin(set(query_ids)))
@@ -782,14 +815,16 @@ def _write_draw(arm: str, generator: str, corpus_index: int, corpus: str, k: int
         assert tuple(labels.columns) == LABEL_COLUMNS
     _atomic_write(out_in / "labels" / f"{dgp}.parquet", _parquet_bytes(pa.Table.from_pandas(labels, preserve_index=False)))
     _atomic_write(out_or / f"{dgp}.parquet", _parquet_bytes(pa.Table.from_pandas(oracle, preserve_index=False)))
+    if outcome_type == "continuous" and continuous_design is not None:
+        # The scoring denominator uses one observed pool for all nested
+        # contexts. Keep the design-population SD separately for diagnostics.
+        score_sd = max(float(np.std(labels["outcome"].to_numpy())), 1e-4)
+        draw.outcome_params["outcome_scale"] = draw.achieved["outcome_scale"] = score_sd
     meta_record = {**draw.to_json(), "corpus": corpus, "arm": arm, "generator": generator}
     if outcome_type != "binary":
         meta_record["outcome_type"] = outcome_type
         if "outcome_scale" in draw.outcome_params:
             meta_record["outcome_scale"] = float(draw.outcome_params["outcome_scale"])
-        if continuous_design is not None:
-            # Use one factual reference-pool SD across context sizes for each draw.
-            meta_record["outcome_scale"] = max(float(np.std(labels["outcome"].to_numpy())), 1e-4)
     _atomic_write(out_or / f"{dgp}.json", _json_bytes(meta_record))
     entry: dict[str, Any] = {"dgp": dgp, "cohorts": cohorts}
     if outcome_type != "binary":
@@ -798,16 +833,7 @@ def _write_draw(arm: str, generator: str, corpus_index: int, corpus: str, k: int
         entry["horizon_days"] = draw.outcome_params["horizon_days"]
     if include_role_hints and tabular_columns:
         hint_rng = np.random.default_rng([int(entropy) & 0xFFFFFFFF, corpus_index, k, 0x48494E54])
-        t_names = {t.name for t in draw.treatment_terms}
-        y_names = {t.name for t in draw.outcome_terms}
-        for term in draw.treatment_interactions:
-            t_names.update((term.a.name, term.b.name))
-        for term in draw.outcome_interactions:
-            y_names.update((term.a.name, term.b.name))
-        mod_names = _draw_modifier_sources(draw.modifier) if draw.delta1 else set()
-        if outcome_type == "rmst" and (draw.delta0 or draw.delta1):
-            mod_names.update(y_names)
-        conf_names = t_names & (y_names | mod_names)
+        conf_names, mod_names = _draw_roles(draw)
         hints = build_blinded_role_hints(tabular_columns, conf_names, mod_names, hint_rng)
         hints_rel = f"{HINTS_DIR}/{dgp}.json"
         _atomic_write(out_in / hints_rel, _json_bytes(hints))
@@ -926,7 +952,7 @@ def derive_partial_modality_corpora(
         check_input_frame(list(der_rows[0].keys()) if der_rows else list(INPUT_COLUMNS))
         patients = pa.Table.from_pylist(der_rows, schema=PATIENT_SCHEMA)
         _atomic_write(out_in / "patients.parquet", _parquet_bytes(patients))
-        _atomic_write(out_in / "context.json", _json_bytes(context.question()))
+        _atomic_write(out_in / "context.json", _json_bytes(_corpus_question(context.question(), draws_meta)))
         _atomic_write(
             out_in / "episodes.json",
             _json_bytes({"generator": der_gen, "corpus": corpus, "query_ids": query_ids, "draws": draws_meta}),
@@ -1024,6 +1050,7 @@ def add_supplement_draws(
             pool_ids=pool_ids, entropy=entropy, paths=paths, n_simulated=n_simulated,
             outcome_type=cycle[k % len(cycle)], tabular_columns=tabular_columns,
             include_role_hints=options.get("include_role_hints", False)))
+    _atomic_write(out_in / "context.json", _json_bytes(_corpus_question(context.question(), episodes["draws"])))
     _atomic_write(out_in / "episodes.json", _json_bytes(episodes))
     summary = {**summary, "draws": len(episodes["draws"]),
                "supplement_draws": [f"d{first + j:02d}" for j in range(len(supplement))]}

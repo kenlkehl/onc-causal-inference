@@ -892,6 +892,10 @@ def test_heldout_bench_v2_multi_outcome_tabular_hints_blinding_and_reader(tmp_pa
     preds = []
     for sp in specs:
         inp = reader.inputs(sp)
+        q = reader.question(sp.arm, sp.generator, sp.corpus)
+        if sp.dgp in ("d00", "d01", "d02"):
+            assert q["outcomes_by_draw"][sp.dgp] == inp.question["outcome"]
+        assert "outcomes_by_draw" not in inp.question
         assert len(inp.tabular_cols) > 0
         # Verify ZERO forbidden prefixes leak into tabular_cols or hints
         assert not any(c.lower().startswith(FORBIDDEN_INPUT_PREFIXES) for c in inp.tabular_cols)

@@ -6237,7 +6237,7 @@ def _build_parser(train_defaults: dict | None = None) -> argparse.ArgumentParser
     tr.add_argument("--rich-within-cohort-prob", type=float, default=0.65)
     tr.add_argument("--rich-capture-prob", type=float, default=0.0,
                     help="Probability of partial chart capture with the tabular head frozen. Mutually exclusive "
-                         "with --rich-note-presence-prob. Applies to notes-only and longitudinal training.")
+                         "with --rich-note-presence-prob. Applies to notes_only, longitudinal and longitudinal_documented.")
     tr.add_argument("--rich-note-presence-prob", type=float, default=0.35)
     tr.add_argument("--use-informative-presence-stream", action="store_true")
     tr.add_argument(

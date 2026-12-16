@@ -100,6 +100,9 @@ class ColumnDoc:
 
 def _c(name: str, type_: str, heavy: bool, description: str, group: str, generators: tuple[str, ...],
        **kwargs: Any) -> ColumnDoc:
+    if group in ("note cadence", "longitudinal summaries", "observation presence", "PRO-CTCAE"):
+        description += (" Windows use available history, which can be as short as 60 days."
+                        " Omitted feeds contribute no events to counts.")
     return ColumnDoc(name, type_, heavy, description, group, generators, source=kwargs.pop("source", name),
                      **kwargs)
 
@@ -176,7 +179,7 @@ COMMON_COLUMNS: tuple[ColumnDoc, ...] = (
        "derived clinical", NOTES_GENERATORS),
     # Social and access items
     _c("insurance_tier", "ordinal", False,
-       "Insurance: 0 = commercial, 1 = Medicare, 2 = Medicaid or uninsured (social history).",
+       "Insurance: 0 = commercial, 1 = Medicare, 2 = Medicaid or uninsured (Social Work Screening or Nursing intake).",
        "social and access", NOTES_GENERATORS, encode="insurance", levels=INSURANCE_LEVELS),
     *(_binary_item(item, "social and access") for item in SES_BINARY),
     _c("ses_barrier_score", "count", False,

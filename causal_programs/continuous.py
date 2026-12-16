@@ -68,6 +68,27 @@ def sample_outcome(mu0, mu1, treatment, prognosis, params, rng):
     return np.where(treatment, mu1, mu0) + noise_sd(params, prognosis, treatment) * z
 
 
+def _converted_roles(study, effect):
+    """Structural roles for the continuous contrast, including transformed scores."""
+    source = np.asarray(study["roles"], dtype=np.int64)
+    # The full program records the original memberships separately for
+    # predictors that also appear in its treatment-effect equation.
+    baseline = np.asarray(study["meta"].get("baseline_roles", np.where(
+        source == 5, 3, np.where(source == 4, 0, source))), dtype=np.int64).copy()
+    if baseline.shape != source.shape or not np.isin(baseline, [0, 1, 2, 3]).all():
+        raise ValueError("Expected one baseline role (0–3) per source feature")
+    if effect in ("zero", "constant"):
+        return baseline
+    # Threshold reads the control score. The other nonlinear maps also
+    # read the risk difference, which can itself depend on prognosis.
+    modifies = np.isin(baseline, [2, 3])
+    if effect in ("source", "interaction"):
+        modifies |= np.isin(source, [4, 5])
+    assigned = np.isin(baseline, [1, 3])
+    baseline[modifies] = np.where(assigned[modifies], 5, 4)
+    return baseline
+
+
 def simulate_study(study, rng, *, design):
     """Keep an assigned program's patients and assignment. Map its risk surfaces to continuous means.
 
@@ -101,9 +122,24 @@ def simulate_study(study, rng, *, design):
     else:
         raise ValueError("Unknown continuous effect pattern")
     mu1 = mu0 + unit * contrast
-    law = dict(**design, version=1, location=origin, unit=unit, amplitude=amp, threshold=cut,
+    # Preserve the planned law and report what this study actually tests.
+    # Classification happens after generating the patient-specific means.
+    null_hte = bool(np.std(contrast) <= 1e-7)
+    realized = ("zero" if not np.any(contrast) else "constant" if null_hte else effect)
+    law = dict(design, requested_effect=effect, effect=realized, version=2,
+               location=origin, unit=unit, amplitude=amp, threshold=cut,
                noise_sd=unit * float(rng.uniform(.35, 1.1)))
     y = sample_outcome(mu0, mu1, study["t"], x, law, rng)
     meta = dict(study["meta"], outcome_type="continuous", continuous=law,
-                is_null_hte=bool(np.std(mu1 - mu0) <= unit * 1e-7))
-    return {**study, "meta": meta, "y": y, "true_y0": mu0, "true_y1": mu1, "true_ite": mu1 - mu0}
+                source_is_null_hte=study["meta"].get("is_null_hte"), is_null_hte=null_hte,
+                source_link=study["meta"].get("link"), link="identity", scale="continuous")
+    out = {**study, "meta": meta, "y": y, "true_y0": mu0, "true_y1": mu1, "true_ite": mu1 - mu0}
+    if study.get("roles") is not None:
+        # A structural null source contributes no coefficient. A threshold
+        # can be constant in a small sample while still reading prognosis.
+        structural = "zero" if effect == "source" and meta.get("regime") == "null" else effect
+        roles = out["roles"] = _converted_roles(study, structural)
+        for code, key in enumerate(("n_inst", "n_prog", "n_conf", "n_mod", "n_dual"), 1):
+            meta[key] = int(np.sum(roles == code))
+        meta["n_active"] = int(np.sum(roles >= 2))
+    return out

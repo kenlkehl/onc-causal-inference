@@ -55,6 +55,30 @@ def test_continuous_design_and_patient_level_invariance():
         continuous.designs(dict(cfg, noise=["gaussian"]))
 
 
+def test_converted_continuous_effect_metadata_and_structural_roles():
+    source = dict(t=np.arange(120) % 2, roles=np.arange(6), true_y0=np.linspace(.02, .78, 120),
+                  true_y1=np.linspace(.95, .1, 120),
+                  meta={"regime": "benefit", "baseline_roles": [0, 1, 2, 3, 0, 1]})
+
+    def convert(effect):
+        return continuous.simulate_study(source, np.random.default_rng(2), design={
+            "effect": effect, "variance": "constant", "noise": "gaussian"})
+
+    for effect in ("zero", "constant"):
+        np.testing.assert_array_equal(convert(effect)["roles"], [0, 1, 2, 3, 0, 1])
+    np.testing.assert_array_equal(convert("threshold")["roles"], [0, 1, 4, 5, 0, 1])
+    for effect in ("source", "interaction"):
+        np.testing.assert_array_equal(convert(effect)["roles"], [0, 1, 4, 5, 4, 5])
+    source["true_y1"] = source["true_y0"].copy()
+    source["meta"]["regime"] = "null"
+    out = convert("source")
+    law = out["meta"]["continuous"]
+    assert law["requested_effect"] == "source" and law["effect"] == "zero"
+    assert out["meta"]["is_null_hte"] and out["meta"]["n_mod"] == out["meta"]["n_dual"] == 0
+    np.testing.assert_array_equal(out["roles"], [0, 1, 2, 3, 0, 1])
+    np.testing.assert_array_equal(source["roles"], np.arange(6))
+
+
 @pytest.fixture
 def val_env(monkeypatch):
     root = Path(__file__).resolve().parents[1]
@@ -124,8 +148,10 @@ def test_continuous_tabular_export_and_score(tmp_path, val_env, monkeypatch):
         cv.score_validation("tabular", root, dest, references_only=True, n_boot=10)
     with monkeypatch.context() as patch:
         def fail(*args, **kwargs):
-            pytest.fail("completed run accessed oracle again")
+            pytest.fail("completed run loaded a model or cohort again")
         patch.setattr(runner, "load_tabular_truths", fail)
+        patch.setattr(runner, "build_method", fail)
+        patch.setattr(TabularCohortReader, "inputs", fail)
         assert cv.score_validation("tabular", root, dest, references_only=True, n_boot=10, resume=True) == result
     design = root / "design.json"
     original = design.read_bytes()
@@ -154,6 +180,15 @@ def test_continuous_tabular_export_and_score(tmp_path, val_env, monkeypatch):
             assert truth.outcome_scale == pytest.approx(z["y_pool"].std(dtype=np.float64))
     with pytest.raises(ValueError, match="rmst-only"):
         rv.score_validation("tabular", root, tmp_path / "rmst", references_only=True)
+    data = root / "tabular" / specs[0].file
+    old = data.read_bytes()
+    data.write_bytes(b"0" + old[1:])
+    with pytest.raises(ValueError, match="input changed"):
+        cv.score_validation("tabular", root, dest, references_only=True, n_boot=10, resume=True)
+    data.write_bytes(old)
+    (dest / "diagnostics.json").unlink()
+    with pytest.raises(ValueError, match="report or dependency missing"):
+        cv.score_validation("tabular", root, dest, references_only=True, n_boot=10, resume=True)
     (dest / "diagnostics.json").write_bytes(b"{}")
     with pytest.raises(ValueError, match="report changed"):
         cv.score_validation("tabular", root, dest, references_only=True, n_boot=10, resume=True)
@@ -164,10 +199,14 @@ def test_continuous_tabular_export_and_score(tmp_path, val_env, monkeypatch):
 def test_rmst_ph_matched_controls(tmp_path, val_env):
     root = tmp_path / "paired"
     cfg = continuous.DEFAULT_DESIGN.with_name("rmst_paired_validation.json")
-    rv.generate_validation(root, env=val_env, config_path=cfg)
+    # One assigned program with three planned draws needs three extra pairs
+    # to cover this small 3 x 2 x 1 cycle.
+    small = tmp_path / "small_design.json"
+    small.write_text(json.dumps(dict(json.loads(cfg.read_text()), censoring=["differential"])))
+    rv.generate_validation(root, env=val_env, config_path=small)
     reader = TabularCohortReader(root / "tabular")
     specs = sorted(reader.cohorts(), key=lambda s: s.draw)
-    assert len(specs) == 6
+    assert len(specs) == 12
     for a, b in zip(specs[::2], specs[1::2], strict=True):
         x, z = reader.inputs(a), reader.inputs(b)
         assert x.spec.horizon_days == z.spec.horizon_days
@@ -188,9 +227,27 @@ def test_rmst_ph_matched_controls(tmp_path, val_env):
         assert p["pair"] == q["pair"] and p["pattern"] == q["pattern"]
         assert p["effect_structure"] == "zero" and q["effect_structure"] == "homogeneous"
     output = tmp_path / "scores"
-    rv.score_validation("tabular", root, output, references_only=True, n_boot=5)
-    diag = json.loads((output / "diagnostics.json").read_text())["controlled_log_hr"]
-    assert diag["0.0"]["unadjusted_km"]["null_heterogeneity_cohorts"] == 3
+    cells = {(s.horizon_days, bundle.metadata[s.dgp_key]["rmst"]["pattern"]) for s in specs}
+    assert len(cells) == 6
+    result = rv.score_validation("tabular", root, output, references_only=True, n_boot=5)
+    assert all(set(group) == {"0.0", "-0.5"} for group in result.values())
+    report = json.loads((output / "diagnostics.json").read_text())
+    paired = report["paired_contrasts"]
+    zero = paired["all"]["reference:zero"]
+    assert zero["pairs"] == zero["matched_cohorts"] == 6 and zero["clusters"] == 1
+    assert zero["mean_predicted_delta_ate_days"] == 0
+    assert zero["mean_true_delta_ate_days"] > 0
+    assert zero["bias_days"] == pytest.approx(-zero["mean_true_delta_ate_days"])
+    assert report["all"]["unadjusted_km"]["collapsed_cohorts"] == 6
+    rows = [json.loads(line) for line in (output / "cohorts.jsonl").read_text().splitlines()]
+    for contrast in paired["contrasts"]:
+        group = [r for r in rows if r["method"] == contrast["method"] and r["pair"] == contrast["pair"]
+                 and r["estimand"] == "true_ite"]
+        null, active = sorted(group, key=lambda r: r["controlled_log_hr"], reverse=True)
+        assert contrast["predicted_delta_ate_days"] == pytest.approx(active["pred_mean"] - null["pred_mean"])
+        assert contrast["true_delta_ate_days"] == pytest.approx(active["true_ate"] - null["true_ate"])
+    diag = report["controlled_log_hr"]
+    assert diag["0.0"]["unadjusted_km"]["null_heterogeneity_cohorts"] == 6
     assert diag["0.0"]["reference:zero"]["mean_cate_rmse_days"] == 0
     assert diag["-0.5"]["reference:zero"]["mean_cate_rmse_days"] > 0
     assert diag["-0.5"]["reference:zero"]["null_heterogeneity_cohorts"] == 0
@@ -242,6 +299,11 @@ def test_continuous_writer_free_pilot(tmp_path, monkeypatch):
         assert "continuous response" in json.loads((cur / "context.json").read_text())["outcome"]
         oracle = new.corpus_oracle(*keys)
         saved = json.loads((oracle / "d00.json").read_text())
+        scale = float(np.std(pd.read_parquet(cur / "labels/d00.parquet")["outcome"].to_numpy()))
+        assert saved["outcome_scale"] == pytest.approx(scale)
+        for key in ("outcome_params", "achieved"):
+            assert saved[key]["outcome_scale"] == saved["outcome_scale"]
+            assert saved[key]["population_outcome_sd"] > 0
         table = pd.read_parquet(oracle / "world.parquet").drop(columns="is_query")
         index = next(i for i, _, name in registry.ARMS["pilot"].corpora() if name == keys[1])
         rng = registry.rng(registry.entropy_for("pilot"), "pilot", keys[0], index, "labels", 0)
@@ -262,6 +324,10 @@ def test_continuous_writer_free_pilot(tmp_path, monkeypatch):
         assert inputs.tabular_cols and np.isfinite(inputs.y_ctx).all()
     dest = tmp_path / "scores"
     features = tmp_path / "cache"
+    for overlap in (tmp_path, dst, dst / "cache", dest, dest / "cache"):
+        with pytest.raises(ValueError, match="separate feature cache"):
+            cv.score_validation("multimodal", dst, dest, references_only=True, n_boot=10,
+                                arm="pilot", feature_cache=overlap)
     report = cv.score_validation("multimodal", dst, dest, references_only=True, n_boot=10,
                                  arm="pilot", feature_cache=features)
     assert len(list((features / "cohorts").glob("*.npz"))) == len(specs)

@@ -70,6 +70,57 @@ def generate_validation(output_root, *, endpoint, round_number=1, config_path=No
     )
 
 
+def _paired_contrasts(rows, methods):
+    """Contrast matched treatment effects in days using the same world and query."""
+    pairs = {}
+    for r in rows:
+        if r.get("controlled_log_hr") is None or r["method"] not in methods:
+            continue
+        key = (r["method"], r["corpus_id"], r["pair"], r["n_ctx"])
+        cells = pairs.setdefault(key, {})
+        hr = r["controlled_log_hr"]
+        if hr in cells:
+            raise ValueError(f"Duplicate controlled RMST cohort for {key}")
+        cells[hr] = r
+    if not pairs:
+        return {}
+    contrasts = []
+    for (name, corpus, pair, n), cells in sorted(pairs.items()):
+        if len(cells) != 2 or 0. not in cells:
+            raise ValueError(f"Incomplete controlled RMST pair for {corpus}/{pair}/n{n}")
+        null = cells[0.]
+        active = next(row for hr, row in cells.items() if hr != 0.)
+        if any(active[k] != null[k] for k in ("horizon_days", "event_pattern", "censoring")):
+            raise ValueError("Mismatched controlled RMST observation designs")
+        truth = active["true_ate"] - null["true_ate"]
+        pred = active["pred_mean"] - null["pred_mean"]
+        contrasts.append(dict(
+            method=name, corpus_id=corpus, pair=pair, n_ctx=n, horizon_days=active["horizon_days"],
+            controlled_log_hr=active["controlled_log_hr"], true_delta_ate_days=truth,
+            predicted_delta_ate_days=pred, error_days=pred - truth,
+        ))
+
+    def describe(group):
+        result = {}
+        for name in methods:
+            selected = [r for r in group if r["method"] == name]
+            if not selected:
+                continue
+            errors = np.array([r["error_days"] for r in selected])
+            result[name] = dict(
+                matched_cohorts=len(selected), pairs=len({(r["corpus_id"], r["pair"]) for r in selected}),
+                clusters=len({r["corpus_id"] for r in selected}),
+                mean_true_delta_ate_days=float(np.mean([r["true_delta_ate_days"] for r in selected])),
+                mean_predicted_delta_ate_days=float(np.mean([r["predicted_delta_ate_days"] for r in selected])),
+                bias_days=float(np.mean(errors)), rmse_days=float(np.sqrt(np.mean(errors ** 2))),
+            )
+        return result
+
+    return dict(all=describe(contrasts), by_n_ctx={
+        str(n): describe([r for r in contrasts if r["n_ctx"] == n]) for n in sorted({r["n_ctx"] for r in contrasts})
+    }, contrasts=contrasts)
+
+
 def _diagnostics(rows, methods, endpoint):
     """Descriptive, equally weighted cohort summaries of primary draws.
 
@@ -106,6 +157,8 @@ def _diagnostics(rows, methods, endpoint):
                 mean_nrmse_heterogeneous=avg([r["cate_nrmse"] for r in hetero]),
                 mean_pearson_heterogeneous=avg([r["pearson"] for r in hetero]),
                 calibration_cohorts=len(slope),
+                collapsed_cohorts=sum(bool(r["collapsed"]) for r in hetero),
+                heterogeneous_cohorts=len(hetero),
                 median_calibration_slope=float(np.median(slope)) if slope else None,
                 null_heterogeneity_cohorts=len(false),
                 mean_false_heterogeneity_sd_normalized=avg([r["pred_sd"] / r["outcome_scale"] for r in false]),
@@ -119,7 +172,11 @@ def _diagnostics(rows, methods, endpoint):
         return result
 
     out = {"all": describe(primary)}
-    strata = ["effect", "noise", "variance"] if endpoint == "continuous" else [
+    if endpoint == "rmst":
+        paired = _paired_contrasts(primary, methods)
+        if paired:
+            out["paired_contrasts"] = paired
+    strata = ["effect", "requested_effect", "noise", "variance"] if endpoint == "continuous" else [
         "horizon_days", "effect_structure", "controlled_log_hr", "censoring", "event_pattern"
     ]
     for key in ["n_ctx", "generator", *strata]:
@@ -184,7 +241,8 @@ def score_validation(source, input_root, output_root, *, endpoint, references_on
             raise ValueError("Reference feature caching requires multimodal inputs")
         feature_cache = Path(feature_cache).resolve()
         assert_not_test_tier(feature_cache, allow_sealed=False)
-        if any(p.resolve() == feature_cache or p.resolve() in feature_cache.parents for p in (root, output)):
+        if any(feature_cache.is_relative_to(p.resolve()) or p.resolve().is_relative_to(feature_cache)
+               for p in (root, output)):
             raise ValueError("Use a separate feature cache outside the validation inputs and outputs")
 
     def recipe():
@@ -225,13 +283,74 @@ def score_validation(source, input_root, output_root, *, endpoint, references_on
                       n_boot, jobs, expected, verify_recipe, feature_cache)
 
 
+def _file_stamp(path):
+    s = path.stat()
+    return [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns]
+
+
+def _verify_finished_assets(frozen, record, reader, stamps):
+    """No model construction or cohort decoding on a completed resume."""
+    for name, identity in frozen.identities.items():
+        if identity.get("checkpoint_sha256"):
+            checkpoint = REPO_ROOT / identity["checkpoint"]
+            assert_not_test_tier(checkpoint, allow_sealed=False)
+            if _sha(checkpoint) != identity["checkpoint_sha256"]:
+                raise ValueError(f"{name}: checkpoint changed after validation")
+        if identity.get("backbone_sha256"):
+            from .sealed_fm_methods import backbone_sha256
+
+            path = REPO_ROOT / record["backbones"][name]
+            assert_not_test_tier(path, allow_sealed=False)
+            if backbone_sha256(path) != identity["backbone_sha256"]:
+                raise ValueError(f"{name}: backbone changed after validation")
+    # Rehash inputs whose filesystem identity changed. The manifest itself
+    # is checked on every invocation, even when every stamp still matches.
+    for rel, sha in record["input_files"].items():
+        path = reader.root / rel
+        if not path.resolve().is_relative_to(reader.root.resolve()):
+            raise ValueError("Validation input escaped the export")
+        if _file_stamp(path) != stamps.get(rel):
+            assert_not_test_tier(path, allow_sealed=False)
+            if _sha(path) != sha:
+                raise ValueError(f"Validation input changed after scoring: {rel}")
+
+
 def _score(reader, specs, output, entries, endpoint, loader, oracle_dir, source,
            n_boot, jobs, recipe, verify_recipe, feature_cache):
     store = output / "predictions"
+    names = [m["name"] for m in entries]
+    report_name = "by_noise.json" if endpoint == "continuous" else "by_horizon_days.json"
+    freeze = output / "frozen.json"
+    complete = output / "complete.json"
+
+    def checksums():
+        files = ["frozen.json", "cohorts.jsonl", "diagnostics.json", report_name]
+        files.extend(f"predictions/{name}/{f}" for name in names for f in ("identity.json", "frozen.json"))
+        return {name: _sha(output / name) for name in files}
+
+    if complete.is_file():
+        try:
+            done = json.loads(complete.read_text())
+            if checksums() != done["reports"]:
+                raise ValueError("Completed validation report changed")
+            record = json.loads(freeze.read_text())
+            verified = FrozenRun.load(store, names, specs)
+            if any(record.get(k) != v for k, v in recipe.items()) or verified.digest != record["digest"]:
+                raise ValueError("Completed validation predictions or recipe changed")
+            _verify_finished_assets(verified, record, reader, done["input_stamps"])
+            verify_recipe()
+            return json.loads((output / report_name).read_text())
+        except (FileNotFoundError, KeyError) as exc:
+            raise ValueError(f"Completed validation report or dependency missing: {exc}") from exc
+
     log = SealedLog(sealed=False)
+    backbones = {}
     # Load only one backbone at a time.
     for entry in entries:
         method = build_method(entry, repo_root=REPO_ROOT)
+        backbone = getattr(method, "backbone_path", None) or getattr(getattr(method, "model", None), "backbone_path", None)
+        if backbone is not None:
+            backbones[entry["name"]] = str(backbone)
         method_dir = store / entry["name"]
         if method_dir.exists() and not (method_dir / "identity.json").exists() and any(method_dir.iterdir()):
             raise ValueError(f"Missing identity for {entry['name']}")
@@ -265,13 +384,11 @@ def _score(reader, specs, output, entries, endpoint, loader, oracle_dir, source,
                 f"n_arm_{a}": n_arm, f"at_risk_{a}": n_risk,
                 f"at_risk_fraction_{a}": n_risk / n_arm if n_arm else None,
             })
-    reader.freeze()
-    names = [m["name"] for m in entries]
+    input_files = reader.freeze()
     frozen = FrozenRun.load(store, names, specs)
     digest = frozen.digest
     verify_recipe()
-    frozen_record = dict(recipe, digest=digest)
-    freeze = output / "frozen.json"
+    frozen_record = dict(recipe, digest=digest, input_files=input_files, backbones=backbones)
     if freeze.is_file():
         if json.loads(freeze.read_text()) != frozen_record:
             raise ValueError("Predictions differ from the saved freeze")
@@ -279,22 +396,13 @@ def _score(reader, specs, output, entries, endpoint, loader, oracle_dir, source,
         _save_json(freeze, frozen_record)
     del frozen
     verified = FrozenRun.load(store, names, specs)
-    report_name = "by_noise.json" if endpoint == "continuous" else "by_horizon_days.json"
-    complete = output / "complete.json"
-
-    def checksums():
-        return {name: _sha(output / name) for name in ("frozen.json", "cohorts.jsonl", "diagnostics.json", report_name)}
-
-    if complete.is_file():
-        if verified.digest != digest or checksums() != json.loads(complete.read_text()):
-            raise ValueError("Completed validation report changed")
-        return json.loads((output / report_name).read_text())
     truth = loader(oracle_dir, specs, frozen_digest=digest, verified_digest=verified.digest, reader=reader)
     for spec in specs:
         meta = truth.metadata[spec.dgp_key]
         law = meta[endpoint if source == "tabular" else "outcome_params"]
         if endpoint == "continuous":
             support[spec.cohort_id].update(noise=law["noise"], variance=law["variance"],
+                                           requested_effect=law.get("requested_effect"),
                                            effect=law.get("effect", meta.get("regime")))
             continue
         if law["horizon_days"] != spec.horizon_days or law["estimand"] != "rmst":
@@ -333,9 +441,17 @@ def _score(reader, specs, output, entries, endpoint, loader, oracle_dir, source,
                        and r["estimand"] == "true_ite"
                        and r.get("dgp_cell", "primary") == "primary"]
             if primary:
-                result[str(h)] = summarize(primary, n_boot=n_boot)
+                levels = {r["controlled_log_hr"] for r in primary if r["controlled_log_hr"] is not None}
+                if levels:
+                    result[str(h)] = {str(hr): summarize(
+                        [r for r in primary if r["controlled_log_hr"] == hr], n_boot=n_boot,
+                    ) for hr in sorted(levels)}
+                else:
+                    result[str(h)] = summarize(primary, n_boot=n_boot)
     _save_json(output / report_name, result)
-    _save_json(complete, checksums())
+    verify_recipe()
+    _save_json(complete, dict(reports=checksums(),
+                             input_stamps={rel: _file_stamp(reader.root / rel) for rel in input_files}))
     return result
 
 

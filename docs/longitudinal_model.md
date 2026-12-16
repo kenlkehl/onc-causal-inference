@@ -493,18 +493,23 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
        last-note-to-index gaps, and the backbone's SHA-256 (format `rich_records_cache_v2`;
        loading a cache of another format fails with the rebuild command). A tenth of the
        cohorts, chosen by a hash of the question ID (`--monitor-fraction`), or the cohorts named
-       by `--monitor-cohorts` form the `monitor` split and the rest `train`. It refuses a
-       non-empty output directory, writes no `manifest.json` when a split's retention fails the
-       preset's floor (`retention_failed.json` instead), and never opens the corpus's `oracle/`
-       directory or reads a column named like latent truth (`true_*`, `oracle_*`,
-       `ground_truth*`, `latent*`).
+       by `--monitor-cohorts` form the `monitor` split and the rest `train`. Use
+       `--resume` from the start to checkpoint each cohort and continue a matching partial
+       build. A fresh build requires an empty output directory. `--vocabulary-file` loads
+       split vocabularies from `oci.longitudinal.rich_cache_vocab`. `--staged-corpus` reads a
+       local copy after checking the manifest and the hashes of observed files. If a split
+       misses the retention floor, the builder writes `retention_failed.json` and withholds
+       `manifest.json`. It never opens the corpus's `oracle/` directory or reads a column
+       named like latent truth (`true_*`, `oracle_*`, `ground_truth*`, `latent*`).
      - *Patients:* a log-uniform context size in `--rich-min-context`..`--rich-max-context`
        (defaults 120 and 4,000) with `--rich-query-size` (128) query patients, from one cohort
        or one cancer (each half the time) with probability `--rich-within-cohort-prob`
-       (default 0.65), else from the whole split. Draw the proposed cohort or cancer
-       uniformly. If it cannot hold the request, draw from the whole split. Only the
-       split's size can shorten a study. Thus large studies less often use the disease
-       features specific to one cohort. The query count is at most a fifth of the episode.
+       (default 0.65), else from the whole split. Among pools large enough for the study,
+       selection weights are proportional to the inverse square root of pool size, capped
+       at four times the smallest weight. If no pool of the chosen type fits, sample the
+       whole split. Split-wide studies allocate equal quotas across cohorts, redistribute
+       shortages and shuffle patients before dividing context and query rows. Only the
+       split size can shorten a study. The query count is at most a fifth of the episode.
      - *Treatment and outcome* come from the prior library, which Stream C requires
        (`--prior-library`): a grammar or named program bound to the episode's documented
        columns (the contract's 70 columns, plus the cohort's 8 disease-feature columns when the
@@ -612,10 +617,11 @@ preset, and the run directory's `train_args.json` records them with the code
 hashes. A run started from a preset resumes only with that preset and the same
 settings; the device and worker counts may change. Like the tabular trainer,
 training first turns off PyTorch's cuDNN attention backend
-([tabular PFN training](tabular_pfn.md)). Four presets are defined:
+([tabular PFN training](tabular_pfn.md)). Five presets are available.
 
 | Preset | Recipe |
 |---|---|
+| `MultimodalTabularPFN` | Mixed binary, continuous and RMST training initialized from `artifacts/SparseTabularCausalPFN`. Stream B includes structured covariates with probability 0.60. Stream C uses `artifacts/rich_records_cache_mixed_rmst` and includes longitudinal records with documented covariates. |
 | `MultimodalTabularPFN_programs_round01` | Round 1 of the prior rounds on long records (run by `scripts/train_programs_round.sh`): the `MultimodalTabularPFN_2026-12-09` recipe initialized from `artifacts/prior_rounds/round_01/SparseTabularCausalPFN_programs_round01` (`final`), with `prior_library=benchmarks/prior_rounds/library/round_01.json` and `stream_b_library_prob=0.5`; the `multimodal_presence_chunks64_rich_2026-12-11` feature preset with `note_chunk_pooling` and `note_type_embedding`; Stream C from `artifacts/rich_records_cache_chunks64_2026-12-11` (`rich_prob=0.25`, splits `train` and `monitor`, contexts 120–20,000 with 128 queries, note thinning 0.35, observation modes 0.40/0.40/0.20, within-cohort 0.65, monitor 32 studies at 800); Stream A from `artifacts/mmai_v23_multimodal_cache_chunks64` (`v23_prob=0.125`, contexts 120–20,000) with `v23_note_day_shift`; Stream B at `multimodal_prob=0.25` (contexts 100–5,000, `simulated_max_context`); tabular replay with contexts 80–20,000. Note streams stay on the host (`host_note_stream`), every context patient's encoding gets gradients (`encoder_grad_patients` unset), and a 4-study monitor runs at 20,000 patients (`eval_large_context_size`, `eval_large_studies`) beside the 5,000-patient Stream-B monitor. Of the 8 micro-steps of a step, 1 is Stream A, 2 Stream C, 2 Stream B, and 3 tabular replay (during the frozen-head phase: 2, 3, 3, and none) |
 | `MultimodalTabularPFN_programs_round01_v23chunks64_2026-12-10` | The earlier round-1 recipe: the same initialization, library, and `stream_b_library_prob`, the `multimodal_presence_chunks64_2026-12-10` feature preset (64-token chunks under the 320-unit cap), and the chunked cache `artifacts/mmai_v23_multimodal_cache_chunks64`, without the rich corpus |
 | `MultimodalTabularPFN_2026-12-09` | Production recipe ([pre-registration Part A4](design_notes/pfn_sealed_preregistration_2026-12-09.md); `scripts/train_multimodal_tabular_pfn_2026-12-09.sh`): initialized from `SparseTabularCausalPFN_2026-12-09` (`final`), `multimodal_presence_2026-12-09`, `enable_presence_features=True`, `cross_modal_clock_dim=4`, exhaustive 31-subset informative-presence Stream B, Stream-A independent-sign confounding + note thinning/cadence, `select_best_checkpoint=False` |
