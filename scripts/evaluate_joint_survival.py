@@ -14,6 +14,7 @@ import torch
 from oci.tabular_pfn import training as tr
 from oci.tabular_pfn.distributed import training_session
 from oci.tabular_pfn.model import SparseTabularCausalPFN
+from oci.tabular_pfn.native_survival import MODES, CURVE_MODES
 from oci.tabular_pfn.outcomes import (
     evaluation_scale,
     normalize_rmst_followup,
@@ -28,15 +29,13 @@ from oci.tabular_pfn.survival_curve import (
     observed_nll,
 )
 from scripts.joint_survival import (
-    ARMS,
     QUERY,
     JointPFN,
-    linked_features,
-    linked_inputs,
     scalar_prediction,
 )
 from scripts.prepare_survival_curves import ROOT, atomic_json, digest, set_device
-from scripts.survival_curve_challenges import PANELS, cases
+from scripts.survival_curve_challenges import PANELS, cases, library_cases
+from scripts.survival_curve_data import limit_context
 from scripts.train_joint_survival import read_model
 
 # The pilot consumes selection slots 64–111, 128–252 and 400–449.
@@ -51,10 +50,14 @@ EXTRA = [
 MONITORS = {
     "main": range(64),
     "small": range(256, 288),
-    "extra": EXTRA,
-    "large": range(384, 392),
+    "extra": EXTRA[:-40],
+    "large": [*range(384, 392), *EXTRA[-40:]],
 }
-SIZES = {**{k: len(v) for k, v in MONITORS.items()}, **PANELS}
+SIZES = {
+    **{k: len(v) for k, v in MONITORS.items()},
+    **PANELS,
+    "randomized": PANELS["library"],
+}
 
 
 def load_fits(args):
@@ -66,8 +69,8 @@ def load_fits(args):
     versions = {"start": sha}
     common = None
     for rep in args.replicates:
-        history = None
-        for mode in ARMS:
+        history = initial_head = None
+        for mode in MODES:
             path = args.fits / f"rep{rep}" / mode / f"step{args.step}.pt"
             model, state = read_model(path, args.device, expect=mode)
             cfg = state["config"]
@@ -77,15 +80,17 @@ def load_fits(args):
                 or cfg["backbone_sha"] != sha
             ):
                 raise ValueError("Checkpoint identity mismatch")
-            train = {k: v for k, v in cfg.items() if k != "replicate"}
+            if initial_head is not None and cfg["initial_head_sha"] != initial_head:
+                raise ValueError("Unequal initialization")
+            initial_head = cfg["initial_head_sha"]
+            train = {
+                k: v
+                for k, v in cfg.items()
+                if k not in ("replicate", "initial_head_sha")
+            }
             if common is not None and train != common:
                 raise ValueError("Training configurations differ")
             common = train
-            if cfg["head_sha"] and any(
-                digest(args.heads / (k + ".pt")) != v
-                for k, v in cfg["head_sha"].items()
-            ):
-                raise ValueError("Different initial heads")
             if any(digest(ROOT / k) != h for k, h in cfg["files"].items()):
                 raise ValueError("Incompatible code or training data")
             draws = [row["draw"] for row in state["history"]]
@@ -123,7 +128,7 @@ def _points(net, ep, n, hints=None):
 
 def _scalar_at(net, data, h):
     c = data.checked()
-    t, d = normalize_rmst_followup(data.days, data.event, h)
+    t, d = normalize_rmst_followup(c.days, c.event, h)
     obs = {
         "X": np.vstack([c.x, c.query]),
         "M": np.vstack([c.missing, c.query_missing]),
@@ -164,7 +169,7 @@ def score_monitor(models, panel, index, prior):
             ep["M"][:n],
             ep["M"][n:],
         )
-        linked = linked_inputs(c)
+        info["risk"] = followup_support(c.checked(), np.asarray([h]))[0][:, 0].tolist()
     hints = sample_training_role_hints(
         ep["roles"], np.random.default_rng([seed, 0x4556414C]), prob=1.0
     )
@@ -172,9 +177,8 @@ def score_monitor(models, panel, index, prior):
         for label, hh in (("", None), ("hints_", hints)):
             if label and (panel != "main" or hints is None):
                 continue
-            if k == "rmst" and net.mode != "scalar":
-                raw = net.head(linked_features(net.backbone, linked, hh))
-                means = curve_values(raw)[1] if net.mode == "curve" else raw
+            if k == "rmst" and name != "start":
+                _, means = net.predict_means(c, hh)
                 pred = means[..., ENDS.index(h)].double().cpu().numpy() / h
             else:
                 pred = _points(net, ep, n, hh)
@@ -184,11 +188,10 @@ def score_monitor(models, panel, index, prior):
 
 @torch.inference_mode()
 def score_case(models, case):
-    data = case.data
     h = case.meta["cutoff"]
     k = ENDS.index(h)
-    linked = linked_inputs(data)
-    at_risk = followup_support(linked[0], np.asarray([h]))[0][:, 0]
+    data = limit_context(case.data, h).checked()
+    at_risk = followup_support(data, np.asarray([h]))[0][:, 0]
     out = {
         "truth": case.means[..., k],
         "s": case.survival[..., k],
@@ -198,30 +201,26 @@ def score_case(models, case):
     }
     for name, net in models.items():
         if name == "start":
-            # The original scalar comparator already exists in the frozen pilot.
+            # A frozen production prediction at exactly this cutoff. The
+            # single-horizon model cannot estimate a trajectory in one call.
+            out[name] = _scalar_at(net, data, h)
             continue
-        if net.mode == "scalar":
-            pred = _scalar_at(net, data, h)
-            if case.meta["panel"] == "timing":
-                out["early_" + name] = _scalar_at(net, data, 180)
+        raw = net(data).prediction
+        if net.mode in CURVE_MODES:
+            s, m = curve_values(raw)
+            out["s_" + name] = s[..., k].cpu().numpy()
+            out["s_landmarks_" + name] = s[..., list(LANDMARK_IDX)].cpu().numpy()
+            if case.factual is not None:
+                a, u, d = [torch.as_tensor(v, device=raw.device) for v in case.factual]
+                out["nll_" + name] = observed_nll(raw, a, u, d).cpu().numpy()
         else:
-            raw = net.head(linked_features(net.backbone, linked))
-            if net.mode == "curve":
-                s, m = curve_values(raw)
-                out["s_" + name] = s[..., k].cpu().numpy()
-                out["s_landmarks_" + name] = s[..., list(LANDMARK_IDX)].cpu().numpy()
-                if case.factual is not None:
-                    a, u, d = [
-                        torch.as_tensor(v, device=raw.device) for v in case.factual
-                    ]
-                    out["nll_" + name] = observed_nll(raw, a, u, d).cpu().numpy()
-            else:
-                m = raw
-            out["landmarks_" + name] = m[..., list(LANDMARK_IDX)].cpu().numpy()
-            pred = m[..., k].cpu().numpy()
-            if case.meta["panel"] == "timing":
-                out["early_" + name] = m[..., ENDS.index(180)].cpu().numpy()
-        out[name] = pred
+            m = raw
+        out[name] = m[..., k].cpu().numpy()
+        out["landmarks_" + name] = m[..., list(LANDMARK_IDX)].cpu().numpy()
+        if case.meta["panel"] == "timing":
+            # Only the cutoff=180 record is the primary early comparison.
+            # Later cutoffs independently test prefix invariance.
+            out["early_" + name] = m[..., ENDS.index(180)].cpu().numpy()
     return out
 
 
@@ -239,7 +238,8 @@ def _write(path, values, metadata):
 def evaluate(args, group):
     models, prior, versions = load_fits(args)
     run = {
-        "schema": "joint_evaluation_v1",
+        "schema": "native_survival_evaluation_v2",
+        "modes": list(MODES),
         "step": args.step,
         "initial_sha": versions["start"],
         "checkpoints": versions,
@@ -269,7 +269,11 @@ def evaluate(args, group):
             if panel in MONITORS:
                 data, meta = score_monitor(models, panel, i, prior)
             else:
-                block = list(cases(panel, i))
+                block = list(
+                    library_cases(i, randomized=True)
+                    if panel == "randomized"
+                    else cases(panel, i)
+                )
                 rows = [score_case(models, c) for c in block]
                 data = {k: np.stack([r[k] for r in rows]) for k in rows[0]}
                 meta = [c.meta for c in block]
@@ -299,11 +303,10 @@ def evaluate(args, group):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backbone", type=Path, required=True)
-    parser.add_argument("--heads", type=Path)
     parser.add_argument("--fits", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--replicates", type=int, nargs="+", default=[0])
-    parser.add_argument("--step", type=int, default=400)
+    parser.add_argument("--replicates", type=int, nargs="+", default=[3, 4, 5])
+    parser.add_argument("--step", type=int, default=200)
     parser.add_argument("--panels", nargs="+", choices=SIZES, default=list(SIZES))
     parser.add_argument("--limit", type=int)
     parser.add_argument("--device", default="cuda")

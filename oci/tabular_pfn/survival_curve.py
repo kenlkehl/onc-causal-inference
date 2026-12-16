@@ -53,13 +53,15 @@ ENDS = (
 )
 LANDMARKS = (180, 365, 730, 1095, 1460, 1825)
 LANDMARK_IDX = tuple(ENDS.index(day) for day in LANDMARKS)
-PILOT_SCHEMA = "tabular_curve_pilot_v1"
+PILOT_SCHEMA = "tabular_curve_pilot_v2"
 
 
 def as_days(values, unit: str) -> np.ndarray:
     """Convert source units. Calendar dates should first be differenced in days."""
     if unit not in DAYS_PER_UNIT:
-        raise ValueError(f"Unknown time unit {unit!r}. Choose from {tuple(DAYS_PER_UNIT)}")
+        raise ValueError(
+            f"Unknown time unit {unit!r}. Choose from {tuple(DAYS_PER_UNIT)}"
+        )
     result = np.asarray(values, dtype=float) * DAYS_PER_UNIT[unit]
     if not np.isfinite(result).all() or (result < 0).any():
         raise ValueError("Times must be finite and nonnegative")
@@ -82,7 +84,9 @@ def interval_data(days: Tensor, event: Tensor) -> tuple[Tensor, Tensor]:
     return exposure, failure
 
 
-def observed_nll(rates: Tensor, treatment: Tensor, days: Tensor, event: Tensor) -> Tensor:
+def observed_nll(
+    rates: Tensor, treatment: Tensor, days: Tensor, event: Tensor
+) -> Tensor:
     """Negative log likelihood per patient on the factual arm, in days.
 
     The event-time likelihood conditions on the recorded baseline and arm.
@@ -108,7 +112,9 @@ def _integral(z: Tensor) -> Tensor:
     )
 
 
-def curve_values(rates: Tensor, days: Sequence[float] | Tensor = ENDS) -> tuple[Tensor, Tensor]:
+def curve_values(
+    rates: Tensor, days: Sequence[float] | Tensor = ENDS
+) -> tuple[Tensor, Tensor]:
     """Survival probability and restricted mean in days at arbitrary times.
 
     Rates have shape (..., arms, intervals). The returned tensors replace
@@ -150,6 +156,8 @@ def curve_losses(
     event: Tensor,
     oracle_survival: Tensor,
     oracle_rmst: Tensor,
+    *,
+    support: Tensor | None = None,
 ) -> dict[str, Tensor]:
     """Score fresh query patients only. Oracle data are synthetic training labels."""
     s, m = curve_values(rates)
@@ -157,18 +165,38 @@ def curve_losses(
         raise ValueError("Oracle curves must cover both arms and all interval ends")
     return {
         "observed": observed_nll(rates, treatment, days, event).mean(),
-        "survival": F.mse_loss(s, oracle_survival),
-        **mean_losses(m, oracle_rmst),
+        "survival": _supported_error(s, oracle_survival, support).square().sum()
+        / _support_count(s, support),
+        **mean_losses(m, oracle_rmst, support=support),
     }
 
 
-def mean_losses(estimated: Tensor, truth: Tensor) -> dict[str, Tensor]:
+def _supported_error(predicted, truth, support):
+    if support is None:
+        return predicted - truth
+    if support.dtype != torch.bool or support.shape != predicted.shape[:-2] + (
+        predicted.shape[-1],
+    ):
+        raise ValueError("Expected a binary support mask per query and interval")
+    return torch.where(support.unsqueeze(-2), predicted - truth, 0.0)
+
+
+def _support_count(values, support):
+    return values.numel() if support is None else 2 * support.sum().clamp_min(1)
+
+
+def mean_losses(
+    estimated: Tensor, truth: Tensor, *, support: Tensor | None = None
+) -> dict[str, Tensor]:
     """RMST losses give equal weight to six prespecified clinical horizons."""
     idx = list(LANDMARK_IDX)
-    error = (estimated[..., idx] - truth[..., idx]) / estimated.new_tensor(LANDMARKS)
+    error = _supported_error(estimated, truth, support)[
+        ..., idx
+    ] / estimated.new_tensor(LANDMARKS)
+    count = _support_count(error, None if support is None else support[..., idx])
     return {
-        "arm_rmst": error.square().mean(),
-        "benefit": (error[..., 1, :] - error[..., 0, :]).square().mean(),
+        "arm_rmst": error.square().sum() / count,
+        "benefit": 2 * (error[..., 1, :] - error[..., 0, :]).square().sum() / count,
     }
 
 
@@ -194,8 +222,12 @@ class CurveInputs:
             or np.isinf(x).any()
             or np.isinf(q).any()
         ):
-            raise ValueError("Expected compatible nonempty context and query feature matrices")
-        a, t, d = (np.asarray(v, float) for v in (self.treatment, self.days, self.event))
+            raise ValueError(
+                "Expected compatible nonempty context and query feature matrices"
+            )
+        a, t, d = (
+            np.asarray(v, float) for v in (self.treatment, self.days, self.event)
+        )
         if any(v.shape != (len(x),) for v in (a, t, d)):
             raise ValueError("Expected aligned one-dimensional context labels")
         if not np.isin(a, (0.0, 1.0)).all() or len(np.unique(a)) != 2:
@@ -209,7 +241,11 @@ class CurveInputs:
                 raise ValueError("Invalid covariate missingness mask")
             return np.where(np.isnan(v), 1.0, m).astype(np.float32)
 
-        if not np.isin(d, (0.0, 1.0)).all() or not np.isfinite(t).all() or (t <= 0).any():
+        if (
+            not np.isin(d, (0.0, 1.0)).all()
+            or not np.isfinite(t).all()
+            or (t <= 0).any()
+        ):
             raise ValueError("Supply positive times and binary event indicators")
         d = np.where(t <= ENDS[-1], d, 0.0)
         m, mq = mask(x, self.missing), mask(q, self.query_missing)
@@ -231,38 +267,69 @@ def _standardize(x, q):
     z = np.where(ok, x - center, 0.0)
     sd = np.sqrt((z * z).sum(0) / den)
     inv = np.where(sd < 1e-7, 0.0, 1.0 / np.maximum(sd, 1e-7))
-    return (z * inv).clip(-5.0, 5.0), (np.where(np.isfinite(q), q - center, 0.0) * inv).clip(
-        -5.0, 5.0
-    )
+    return (z * inv).clip(-5.0, 5.0), (
+        np.where(np.isfinite(q), q - center, 0.0) * inv
+    ).clip(-5.0, 5.0)
 
 
-def _basis(c: CurveInputs, residual: np.ndarray):
-    """Context-only screening. Sorting uses observed risk and assignment scores."""
+def _basis(c: CurveInputs, residual: np.ndarray, role_hints=None, *, historical=False):
+    """Screen on observed risk and interaction scores from the first interval."""
+    from .outcomes import normalize_role_hints_tensor
+
     v, w = _standardize(c.x, c.query)
     m, mq = _standardize(c.missing.astype(float), c.query_missing.astype(float))
     z2, z2q = _standardize(v**2, w**2)
     x, q = np.column_stack((v, m, z2)), np.column_stack((w, mq, z2q))
     arm = c.treatment.astype(float) - c.treatment.mean(dtype=float)
-    t = np.column_stack(
-        (arm, residual.sum(1), residual, arm[:, None] * residual, arm * residual.sum(1))
-    )
+    if historical:
+        t = np.column_stack(
+            (
+                arm,
+                residual.sum(1),
+                residual,
+                arm[:, None] * residual,
+                arm * residual.sum(1),
+            )
+        )
+    else:
+        obs = residual[:, 0].copy()
+        for a in (0, 1):
+            selected = c.treatment == a
+            obs[selected] -= obs[selected].mean()
+        t = np.column_stack((obs, arm * obs))
     scale = np.linalg.norm(t, axis=0).clip(0.1)
     score = (np.abs(x.T @ t) / scale).max(1)
+    if role_hints is not None:
+        hints = normalize_role_hints_tensor(role_hints, v.shape[1], device="cpu")
+        score += np.tile(hints.detach().numpy().max(1), 3) * (score.max() + 1.0)
     idx = np.argsort(-score, kind="stable")[:32]
     return x[:, idx], q[:, idx]
 
 
-def _summaries(weights, exposure, failure, exits, widths):
+def _summaries(weights, exposure, failure, exits, widths, *, historical=False):
     """Aggregate events and person-time for each query's observed risk set."""
-    weights = weights / weights.mean(axis=1, keepdims=True).clip(1e-12)
+    if historical:
+        weights = weights / weights.mean(axis=1, keepdims=True).clip(1e-12)
     n = weights.shape[1]
     days = weights @ exposure
     events = weights @ failure
     active = weights @ (exposure > 0)
     censors = weights @ exits
-    effective_n = active**2 / ((weights**2) @ (exposure > 0)).clip(1e-8)
-    # Finite low-count rate feature. Zero exposure is separately identifiable.
-    overall = (events.sum(1, keepdims=True) + 1.0) / (days.sum(1, keepdims=True) / 365.0 + 1.0)
+    square = (weights**2) @ (exposure > 0)
+    if historical:
+        effective_n = active**2 / square.clip(1e-8)
+        overall = (events.sum(1, keepdims=True) + 1.0) / (
+            days.sum(1, keepdims=True) / 365.0 + 1.0
+        )
+    else:
+        multiplier = np.divide(
+            active, square, out=np.zeros_like(active), where=square > 0
+        )
+        days, events, active, censors = (
+            v * multiplier for v in (days, events, active, censors)
+        )
+        effective_n = active
+        overall = (events.cumsum(1) + 1.0) / (days.cumsum(1) / 365.0 + 1.0)
     rate = (events + 1.0) / (days / 365.0 + 1.0 / overall)
     return np.stack(
         (
@@ -278,23 +345,46 @@ def _summaries(weights, exposure, failure, exits, widths):
     )
 
 
-def _arm_features(x, q, days, events, exits, widths):
+def _arm_features(x, q, days, events, exits, widths, *, historical=False):
     """Marginal and query-local risk sets plus interval-specific ridge scores."""
-    k = min(5, x.shape[1])
+    k = min(5, x.shape[1]) if historical else x.shape[1]
     distances = ((q[:, None, :k] - x[None, :, :k]) ** 2).sum(-1)
     logw = -2.0 * distances / math.sqrt(k)
     weights = np.exp(logw - logw.max(axis=1, keepdims=True))
-    local = _summaries(weights, days, events, exits, widths)
-    overall = _summaries(np.ones((1, len(x))), days, events, exits, widths)
-    # One set of slopes per interval, with two regularization strengths.
-    z = x - x.mean(0)
-    zq = q - x.mean(0)
-    gram = z.T @ z
-    score = events - days * ((events.sum(0) + 0.5) / (days.sum(0) + 365.0 * 0.5))
-    cross = z.T @ score
+    local = _summaries(weights, days, events, exits, widths, historical=historical)
+    overall = _summaries(
+        np.ones((1, len(x))), days, events, exits, widths, historical=historical
+    )
     components = [np.broadcast_to(overall, local.shape), local]
-    for penalty in (4.0, 64.0):
-        fitted = zq @ np.linalg.solve(gram + penalty * np.eye(len(gram)), cross)
+    score = events - days * ((events.sum(0) + 0.5) / (days.sum(0) + 365.0 * 0.5))
+    penalties = (4.0, 64.0)
+    eye = np.eye(x.shape[1])
+    if historical:
+        z, zq = x - x.mean(0), q - x.mean(0)
+        gram, cross = z.T @ z, z.T @ score
+        slopes = [
+            zq @ np.linalg.solve(gram + penalty * eye, cross) for penalty in penalties
+        ]
+    else:
+        # Partial exposure weights for the risk-set mean and information.
+        # The individual score already includes its own exposure term.
+        slopes = np.zeros((len(penalties), len(q), len(widths)))
+        for k, width in enumerate(widths):
+            at_risk = days[:, k] > 0
+            if not at_risk.any():
+                continue
+            observed = x[at_risk]
+            exposure = days[at_risk, k] / width
+            center = np.average(observed, axis=0, weights=exposure)
+            z = observed - center
+            gram = z.T @ (z * exposure[:, None])
+            cross = z.T @ score[at_risk, k]
+            for i, penalty in enumerate(penalties):
+                ridge = penalty * len(observed) / 400.0
+                slopes[i, :, k] = (q - center) @ np.linalg.solve(
+                    gram + ridge * eye, cross
+                )
+    for fitted in slopes:
         components.append(
             np.stack((fitted * 5.0, np.cumsum(fitted, axis=1)), axis=-1).clip(-5.0, 5.0)
         )
@@ -302,11 +392,18 @@ def _arm_features(x, q, days, events, exits, widths):
 
 
 @torch.no_grad()
-def _shared_features(model: SparseTabularCausalPFN, c: CurveInputs, residual):
+def _shared_features(
+    model: SparseTabularCausalPFN,
+    c: CurveInputs,
+    signal,
+    *,
+    bootstrap_rows=None,
+    role_hints=None,
+):
     """Use the frozen mixed PFN's continuous channel for observed event residuals.
 
     The residual is observed failures minus the pooled rate times observed
-    exposure, summed over bins. It is not a completed time or an RMST target.
+    exposure in the first bin. Archived v1 weights use their original sum.
     Average both treatment codings so an arbitrary arm label cannot determine
     which direction of the contrast is preferred.
     """
@@ -315,16 +412,25 @@ def _shared_features(model: SparseTabularCausalPFN, c: CurveInputs, residual):
     def put(v):
         return torch.as_tensor(v, device=device, dtype=torch.float32)
 
-    signal = residual.sum(1)
     if np.std(signal) < 1e-6:
         features = np.zeros((len(c.query), 2, 3), dtype=np.float32)
         features[:, :, 2] = [1.0 - c.treatment.mean(), c.treatment.mean()]
         return features
-    x, m, q, mq, y, t = map(put, (c.x, c.missing, c.query, c.query_missing, signal, c.treatment))
+    x, m, q, mq, y, t = map(
+        put, (c.x, c.missing, c.query, c.query_missing, signal, c.treatment)
+    )
     result = []
     for reverse in (False, True):
         logits, propensity, scale, memory = model(
-            x, 1.0 - t if reverse else t, y, q, M_ctx=m, M_q=mq, outcome_type="continuous"
+            x,
+            1.0 - t if reverse else t,
+            y,
+            q,
+            M_ctx=m,
+            M_q=mq,
+            outcome_type="continuous",
+            bootstrap_rows=bootstrap_rows,
+            role_hints=role_hints,
         )
         mu, sd = model.risk_stats(logits, scale)
         prop = propensity.float().sigmoid()
@@ -338,34 +444,62 @@ def _shared_features(model: SparseTabularCausalPFN, c: CurveInputs, residual):
 N_INPUTS = 24
 
 
-def encode_study(model: SparseTabularCausalPFN, data: CurveInputs) -> np.ndarray:
+def fixed_channels(data: CurveInputs, role_hints=None, *, historical=False):
+    """Risk-set and calendar channels for the external-head diagnostic.
+
+    The frozen v1 specification is available only to replay archived weights.
+    New comparisons use the native PFN interval path.
+    """
+    c = data.checked()
+    exposure, failure = interval_data(torch.as_tensor(c.days), torch.as_tensor(c.event))
+    e, d = exposure.numpy().astype(float), failure.numpy().astype(float)
+    ends = np.asarray(ENDS)
+    before = c.days[:, None] <= ends if historical else c.days[:, None] < ends
+    exits = (before & (e > 0) & (c.event[:, None] == 0)).astype(float)
+    residual = d - e * (d.sum(0) / e.sum(0).clip(1e-8))
+    x, q = _basis(c, residual, role_hints, historical=historical)
+    widths = np.diff((0, *ENDS))
+    tim = np.stack((ends / 365.0, np.log(ends / 365.0), widths / 90.0), axis=-1)
+    sets = []
+    for a in (0, 1):
+        use = c.treatment == a
+        sets.append(
+            _arm_features(
+                x[use], q, e[use], d[use], exits[use], widths, historical=historical
+            )
+        )
+    static = np.stack(sets, axis=1)
+    calendar = np.broadcast_to(tim, (*static.shape[:-1], 3))
+    # Only the common first interval is available at *every* prediction time.
+    signal = residual.sum(1) if historical else residual[:, 0]
+    return c, np.concatenate([calendar, static], axis=-1).astype(np.float32), signal
+
+
+def encode_study(
+    model: SparseTabularCausalPFN,
+    data: CurveInputs,
+    *,
+    bootstrap_rows=None,
+    historical=False,
+    role_hints=None,
+) -> np.ndarray:
     """Return (queries, arms, intervals, features). All fitting is context-only."""
     if model.training:
         raise ValueError("The shared PFN must be in evaluation mode")
-    c = data.checked()
-    exposure, failure = interval_data(torch.as_tensor(c.days), torch.as_tensor(c.event))
-    e = exposure.numpy().astype(float)
-    d = failure.numpy().astype(float)
-    exits = ((c.days[:, None] <= np.asarray(ENDS)) & (e > 0) & (c.event[:, None] == 0)).astype(
-        float
+    c, fixed, signal = fixed_channels(data, role_hints, historical=historical)
+    shared = _shared_features(
+        model, c, signal, bootstrap_rows=bootstrap_rows, role_hints=role_hints
     )
-    residual = d - e * (d.sum(0) / e.sum(0).clip(1e-8))
-    x, q = _basis(c, residual)
-    widths = np.diff((0, *ENDS))
-    tim = np.stack(
-        (np.asarray(ENDS) / 365.0, np.log(np.asarray(ENDS) / 365.0), widths / 90.0), axis=-1
-    )
-    arm = []
-    for a in (0, 1):
-        use = c.treatment == a
-        arm.append(_arm_features(x[use], q, e[use], d[use], exits[use], widths))
-    enc = np.stack(arm, axis=1)
-    shared = _shared_features(model, c, residual)
-    shape = (*enc.shape[:-1], 3)
+    shape = (*fixed.shape[:-1], 3)
     result = np.concatenate(
-        (np.broadcast_to(tim, shape), enc, np.broadcast_to(shared[:, :, None, :], shape)), axis=-1
-    ).astype(np.float32)
-    if not np.isfinite(result).all() or result.shape != (len(q), 2, len(ENDS), N_INPUTS):
+        (fixed, np.broadcast_to(shared[:, :, None, :], shape)), axis=-1
+    )
+    if not np.isfinite(result).all() or result.shape != (
+        len(c.query),
+        2,
+        len(ENDS),
+        N_INPUTS,
+    ):
         raise FloatingPointError("Invalid encoded survival study")
     return result
 
@@ -378,13 +512,24 @@ class CurveHead(nn.Module):
     Direct mode is the matched RMST-only comparator with the same architecture.
     """
 
-    def __init__(self, *, direct: bool = False, width: int = 48):
+    def __init__(
+        self, *, direct: bool = False, width: int = 48, historical: bool = False
+    ):
         super().__init__()
         self.direct = direct
+        self.historical = historical
         self.width = width
-        self.project = nn.Sequential(nn.Linear(2 * N_INPUTS, width), nn.LayerNorm(width), nn.SiLU())
+        self.project = nn.Sequential(
+            nn.Linear(2 * N_INPUTS, width), nn.LayerNorm(width), nn.SiLU()
+        )
         self.temporal = nn.TransformerEncoderLayer(
-            width, 4, 2 * width, dropout=0.0, batch_first=True, activation="gelu", norm_first=True
+            width,
+            4,
+            2 * width,
+            dropout=0.0,
+            batch_first=True,
+            activation="gelu",
+            norm_first=True,
         )
         self.readout = nn.Sequential(
             nn.LayerNorm(width), nn.Linear(width, width), nn.SiLU(), nn.Linear(width, 1)
@@ -396,7 +541,18 @@ class CurveHead(nn.Module):
             raise ValueError("Expected two arms of interval features")
         pair = torch.cat((features, features.flip(-3)), dim=-1)
         flat = pair.reshape(-1, len(ENDS), 2 * N_INPUTS)
-        z = self.readout(self.temporal(self.project(flat))).float().reshape(features.shape[:-1])
+        mask = (
+            None
+            if self.historical
+            else torch.ones(
+                len(ENDS), len(ENDS), dtype=torch.bool, device=flat.device
+            ).triu(1)
+        )
+        z = (
+            self.readout(self.temporal(self.project(flat), src_mask=mask))
+            .float()
+            .reshape(features.shape[:-1])
+        )
         if self.direct:
             return self.horizons * torch.sigmoid(z)
         # Log rate per year. Each interval has its own value, with no PH tie.
@@ -420,7 +576,9 @@ class CurvePrediction:
         return self.restricted_mean[:, 1] - self.restricted_mean[:, 0]
 
 
-def followup_support(c: CurveInputs, horizons: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def followup_support(
+    c: CurveInputs, horizons: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
     """Arm-wide counts and a conservative flag beyond any observed follow-up.
 
     A learned curve can extrapolate even if the last observed time is an
@@ -456,7 +614,13 @@ class CurvePilotPFN(nn.Module):
         self.head = head.eval()
 
     @torch.inference_mode()
-    def predict_curve(self, data: CurveInputs, horizons: Sequence[float] = ENDS) -> CurvePrediction:
+    def predict_curve(
+        self,
+        data: CurveInputs,
+        horizons: Sequence[float] = ENDS,
+        *,
+        bootstrap_rows=None,
+    ) -> CurvePrediction:
         c = data.checked()
         times = np.asarray(horizons, dtype=float)
         if (
@@ -466,13 +630,24 @@ class CurvePilotPFN(nn.Module):
             or ((times < 0) | (times > ENDS[-1])).any()
         ):
             raise ValueError(f"Expected landmarks in [0, {ENDS[-1]}] days")
-        features = torch.from_numpy(encode_study(self.backbone, c)).to(self.head.horizons.device)
+        features = torch.from_numpy(
+            encode_study(
+                self.backbone,
+                c,
+                bootstrap_rows=bootstrap_rows,
+                historical=self.head.historical,
+            )
+        ).to(self.head.horizons.device)
         rates = self.head(features)
         t = rates.new_tensor(times)
         s, m = curve_values(rates, t)
         n, outside = followup_support(c, times)
         return CurvePrediction(
-            t, s, m, torch.as_tensor(n, device=t.device), torch.as_tensor(outside, device=t.device)
+            t,
+            s,
+            m,
+            torch.as_tensor(n, device=t.device),
+            torch.as_tensor(outside, device=t.device),
         )
 
     def forward(
@@ -511,5 +686,7 @@ class CurvePilotPFN(nn.Module):
         def array(v):
             return v.detach().cpu().numpy() if isinstance(v, Tensor) else v
 
-        data = CurveInputs(*map(array, (X_ctx, t_ctx, y_ctx, event_ctx, X_q, M_ctx, M_q)))
+        data = CurveInputs(
+            *map(array, (X_ctx, t_ctx, y_ctx, event_ctx, X_q, M_ctx, M_q))
+        )
         return self.predict_curve(data, ENDS if horizons is None else horizons)

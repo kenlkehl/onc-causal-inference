@@ -116,7 +116,12 @@ LAYERS = ("effective", "mixture", "realized", "stream_b", "stream_c")
 SOURCE_FILES = (
     "oci/rounds/profile.py", "oci/tabular_pfn/program_prior.py", "oci/tabular_pfn/prior.py",
     "oci/tabular_pfn/presets.py", "oci/longitudinal/multimodal_pfn_presets.py", "synthetic_data/longitudinal.py",
-    "oci/longitudinal/rich_cache.py", "oci/longitudinal/record_capture.py",
+    "synthetic_data/longitudinal_history.py", "synthetic_data/structured_data.py",
+    "synthetic_data/study_designs.py", "synthetic_data/paraphrase_bank.py", "synthetic_data/pro_ctcae.py",
+    "synthetic_data/rich_records/contract.py", "synthetic_data/rich_records/documented.py",
+    "synthetic_data/rich_records/vocab.py", "oci/longitudinal/events.py", "oci/longitudinal/note_types.py",
+    "oci/longitudinal/rich_cache.py", "oci/longitudinal/rich_cache_io.py", "oci/longitudinal/rich_cache_vocab.py",
+    "oci/longitudinal/record_capture.py",
     "oci/longitudinal/captured_documented.py", "oci/tabular_pfn/outcomes.py",
     "causal_programs/rmst.py", "causal_programs/continuous.py",
     "causal_programs/binding.py", "causal_programs/covariates.py", "causal_programs/expr.py",

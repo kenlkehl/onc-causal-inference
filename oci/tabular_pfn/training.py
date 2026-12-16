@@ -17,7 +17,7 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from oci.evaluation.cate_metrics import CohortPrediction, CohortTruth, score_cohorts, summarize
+from oci.evaluation.cate_metrics import CohortPrediction, CohortTruth, cohort_metrics, score_cohorts, summarize
 
 from .distributed import SINGLE_PROCESS, TrainingGroup
 from .model import (
@@ -28,7 +28,7 @@ from .model import (
 )
 from .outcomes import (
     SELECTION_METRIC, checkpoint_score, evaluation_scale, format_monitor_cate,
-    sample_training_role_hints, training_monitor_metrics,
+    format_monitor_correlation, pooled_monitor_correlations, sample_training_role_hints, training_monitor_metrics,
 )
 from .prior import DGP_FAMILIES, ROLE_TO_ID, PriorConfig, sample_tabular_study
 
@@ -155,7 +155,7 @@ def risk_difference_heterogeneity_metrics(
     predicted-CATE SD on risk-difference-null studies), ``rd_within_study_cate_pearson`` (mean
     within-study Pearson r over non-null studies, collapsed predictions scored 0), and
     ``rd_collapsed_studies``; with ``structural_null`` also ``null_hte_studies`` and
-    ``null_hte_rd_varying_studies``. Undefined means are NaN.
+    ``null_hte_rd_varying_studies``. Undefined correlations are None. Other empty means are NaN.
     """
 
     def pooled_rmse(rows: list[dict]) -> float:
@@ -174,7 +174,7 @@ def risk_difference_heterogeneity_metrics(
         "rd_null_cate_rmse": pooled_rmse(null_rows),
         "rd_non_null_cate_rmse": pooled_rmse(non_null_rows),
         "rd_null_false_het_sd": mean_or_nan([float(r["false_het_sd"]) for r in null_rows]),
-        "rd_within_study_cate_pearson": mean_or_nan([float(r["pearson"]) for r in non_null_rows]),
+        "rd_within_study_cate_pearson": mean_or_nan([float(r["pearson"]) for r in non_null_rows]) if non_null_rows else None,
         "rd_collapsed_studies": int(sum(bool(r["collapsed"]) for r in non_null_rows)),
     }
     if structural_null is not None:
@@ -263,14 +263,6 @@ def _prior_library_sha256(prior: PriorConfig) -> str | None:
 
     load_library(prior.library_path)  # validate before training starts
     return library_sha256(prior.library_path)
-
-
-def _spearman(x: np.ndarray, y: np.ndarray) -> float:
-    if len(x) < 2 or x.std() < 1e-9 or y.std() < 1e-9:
-        return 0.0
-    rx = np.argsort(np.argsort(x)).astype(np.float64)
-    ry = np.argsort(np.argsort(y)).astype(np.float64)
-    return float(np.corrcoef(rx, ry)[0, 1])
 
 
 def _auroc_binary(y_true: np.ndarray, y_score: np.ndarray) -> float:
@@ -640,10 +632,8 @@ def evaluate_tabular(
         pb = p_bucket(int(X.shape[1]))
         study_groups[cohort] = (fam, pb)
         structural_null[cohort] = bool(ep["meta"]["is_null_hte"])
-        if not ep["meta"]["is_null_hte"] and tcate_q.std() > 1e-8:
-            r_ep = float(np.corrcoef(cate_np, tcate_q)[0, 1]) if cate_np.std() > 1e-8 else 0.0
-            if not math.isfinite(r_ep):
-                r_ep = 0.0
+        r_ep = cohort_metrics(harness_preds[-1], harness_truths[cohort])["pearson"]
+        if not structural_null[cohort] and r_ep is not None:
             within_rs.append(r_ep)
             fam_wr.setdefault(fam, []).append(r_ep)
             pb_wr.setdefault(pb, []).append(r_ep)
@@ -726,6 +716,7 @@ def evaluate_tabular(
     e_a = np.concatenate(all_e)
     te_a = np.concatenate(all_te)
     arm_a = np.concatenate(all_arm_cate)
+    pooled_pearson, pooled_spearman = pooled_monitor_correlations(monitor_records)
 
     out = {
         "studies": studies,
@@ -736,9 +727,9 @@ def evaluate_tabular(
         "propensity_rmse": float(np.sqrt(np.mean((e_a - te_a) ** 2))),
         "ate_rmse": float(np.sqrt(np.mean(np.square(ate_errs)))),
         "ate_bias": float(np.mean(ate_errs)),
-        "cate_pearson": float(np.corrcoef(cate_a, tcate_a)[0, 1]) if cate_a.std() > 1e-8 else 0.0,
-        "cate_spearman": _spearman(cate_a, tcate_a),
-        "within_study_cate_pearson": float(np.mean(within_rs)) if within_rs else 0.0,
+        "cate_pearson": pooled_pearson,
+        "cate_spearman": pooled_spearman,
+        "within_study_cate_pearson": float(np.mean(within_rs)) if within_rs else None,
         "null_hte_cate_rmse": float(np.sqrt(np.mean(np.concatenate(null_cates)))) if null_cates else float("nan"),
         "non_null_cate_rmse": float(np.sqrt(np.mean(np.concatenate(non_null_cates)))) if non_null_cates else float("nan"),
         "role_signal_auroc": float(np.mean(role_aucs)) if role_aucs else float("nan"),
@@ -757,7 +748,7 @@ def evaluate_tabular(
             "studies": len(sq_list),
             "cate_rmse": float(np.sqrt(np.mean(np.concatenate(sq_list)))),
             "arm_mean_cate_rmse": float(np.sqrt(np.mean(np.concatenate(fam_arm_sq[fam_name])))),
-            "within_study_cate_pearson": float(np.mean(fam_wr[fam_name])) if fam_wr.get(fam_name) else 0.0,
+            "within_study_cate_pearson": float(np.mean(fam_wr[fam_name])) if fam_wr.get(fam_name) else None,
         }
         for fam_name, sq_list in sorted(fam_sq.items())
     }
@@ -766,7 +757,7 @@ def evaluate_tabular(
             "studies": len(pb_sq[name]),
             "cate_rmse": float(np.sqrt(np.mean(np.concatenate(pb_sq[name])))),
             "arm_mean_cate_rmse": float(np.sqrt(np.mean(np.concatenate(pb_arm_sq[name])))),
-            "within_study_cate_pearson": float(np.mean(pb_wr[name])) if pb_wr.get(name) else 0.0,
+            "within_study_cate_pearson": float(np.mean(pb_wr[name])) if pb_wr.get(name) else None,
             "role_signal_auroc": float(np.mean(pb_auc[name])) if pb_auc.get(name) else float("nan"),
         }
         for name, _ in P_BUCKETS
@@ -1221,6 +1212,7 @@ def run_tabular_training(
         "lr": lr,
         "weight_decay": weight_decay,
         "warmup_steps": warmup_steps,
+        "steps": steps,
         "seed": seed,
     }
 
@@ -1239,7 +1231,7 @@ def run_tabular_training(
                     f"sha256 {recorded}, now {current}); refusing to resume"
                 )
             settings["prior_library_sha256"] = current
-        for key in ("init_from", "init_from_step", "init_from_sha256"):
+        for key in ("init_from", "init_from_step", "init_from_sha256", "precision_changes"):
             if key in saved_settings:
                 settings[key] = saved_settings[key]
         start_step = int(saved["step"])
@@ -1563,7 +1555,7 @@ def run_tabular_training(
                             f"null={row['eval_null_hte_cate_rmse']:.4f}"
                         )
                     msg += (
-                        f" wr={row['eval_within_study_cate_pearson']:+.3f} "
+                        f" wr={format_monitor_correlation(row.get('eval_within_study_cate_pearson'))} "
                         f"roleAUC={row['eval_role_signal_auroc']:.3f} "
                         f"gE(c/i)={row['eval_confounder_prop_gate']:.2f}/{row['eval_instrument_prop_gate']:.2f}"
                     )

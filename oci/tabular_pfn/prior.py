@@ -440,6 +440,14 @@ def _inject_extraction_noise(
     return X_noisy
 
 
+def _baseline_membership(width: int, treatment, prognosis) -> list[int]:
+    """Capture assignment and baseline outcome terms before modifier labels obscure them."""
+    baseline = np.zeros(width, dtype=np.int64)
+    baseline[list(treatment)] = ROLE_TO_ID["instrument"]
+    baseline[list(prognosis)] += ROLE_TO_ID["prognostic"]
+    return baseline.tolist()
+
+
 def _inject_fragmented_extractions(
     X_core: np.ndarray,
     bin_core: np.ndarray,
@@ -447,6 +455,8 @@ def _inject_fragmented_extractions(
     p_target: int,
     prior: PriorConfig,
     rng: np.random.Generator,
+    *,
+    baseline_roles: list[int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
     """Simulate real Stage-1 LLM fragmented & synonymous extraction clusters.
 
@@ -544,6 +554,8 @@ def _inject_fragmented_extractions(
             extra_cols.append(dup)
             extra_bins.append(dup_bin)
             extra_roles.append(role_c)
+            if baseline_roles is not None:
+                baseline_roles.append(baseline_roles[c])
 
         # In 40% of fragmented clusters, also make the original column partial-coverage
         # so the model MUST pool across the fragmented synonym cluster rather than relying on 1 column!
@@ -568,6 +580,7 @@ def _inject_missingness_and_3state(
     prior: PriorConfig,
     rng: np.random.Generator,
     *,
+    baseline_roles: list[int] | None = None,
     allow_3state_cols: bool = True,
     protected: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, str]:
@@ -593,6 +606,9 @@ def _inject_missingness_and_3state(
     has_pre_nan = bool(pre_nan.any())
     M = pre_nan.astype(np.float32)
     roles_out = roles.copy()
+    if baseline_roles is not None:
+        # Newly padded columns are noise, proxies labelled as noise, or instruments.
+        baseline_roles.extend(roles[len(baseline_roles):].tolist())
     # Never leave pre-existing fragmented NaNs solely on active columns: whenever any
     # fragmented NaNs exist, always apply study-wide missingness across ALL columns.
     if (not has_pre_nan) and rng.random() >= prior.missing_study_prob:
@@ -668,6 +684,8 @@ def _inject_missingness_and_3state(
                 M[:, dst] = 0.0
                 # Under MNAR, missingness itself carries confounding/prognostic info from src
                 roles_out[dst] = roles_out[src] if is_mnar else ROLE_TO_ID["noise"]
+                if baseline_roles is not None:
+                    baseline_roles[dst] = baseline_roles[src] if is_mnar else ROLE_TO_ID["noise"]
 
     return X_obs, M, roles_out, miss_mode
 
@@ -750,6 +768,16 @@ def _assignment_roles(roles: np.ndarray, true_prop: np.ndarray) -> np.ndarray:
     if np.ptp(true_prop) == 0:
         return np.array([0, 0, 2, 2, 4, 4], dtype=np.int64)[roles]
     return roles
+
+
+def _structural_roles(roles, baseline, true_prop, coefficient):
+    """Recover assignment/prognosis membership when a modifier term collapses."""
+    baseline = _assignment_roles(np.asarray(baseline, dtype=np.int64), true_prop)
+    if baseline.shape != roles.shape or np.any(baseline > ROLE_TO_ID["confounder"]):
+        raise ValueError("Baseline roles must track every displayed feature")
+    if np.ptp(coefficient) == 0:
+        return baseline, baseline
+    return _assignment_roles(roles, true_prop), baseline
 
 
 def _pad_with_noise_proxies_and_instruments(
@@ -1036,9 +1064,12 @@ def _sample_sparse_oci(
             U @ rng.normal(0.0, 1.0, size=n_unmeasured).astype(np.float32)
         )
 
+    baseline = _baseline_membership(len(roles_core), t_drivers, y_drivers)
+    proxy_only = False
     # Optional proxy-only latent confounder (~15%): replace 1 confounder with 2-3 noisy proxies
     X_core_obs = X_core.copy()
     if len(conf_idx) >= 2 and (p - X_core.shape[1]) >= 4 and rng.random() < 0.15:
+        proxy_only = True
         drop_c = int(rng.choice(conf_idx))
         parent_z = _standardize_vec(X_core[:, drop_c])
         # Overwrite drop_c with its first noisy proxy and append 1-2 more correlated proxies
@@ -1052,6 +1083,7 @@ def _sample_sparse_oci(
             extra_px.append((zk > 0.0).astype(np.float32) if bin_core[drop_c] else zk)
             extra_bin.append(bool(bin_core[drop_c]))
             extra_roles.append(ROLE_TO_ID["confounder"])
+            baseline.append(baseline[drop_c])
         X_core_obs = np.concatenate([X_core_obs, np.stack(extra_px, axis=1)], axis=1)
         bin_core = np.concatenate([bin_core, np.asarray(extra_bin, dtype=bool)])
         roles_core = np.concatenate([roles_core, np.asarray(extra_roles, dtype=np.int64)])
@@ -1063,7 +1095,7 @@ def _sample_sparse_oci(
             X_core_obs, bin_core, np.arange(X_core_obs.shape[1]), rng
         )
     X_core_obs, bin_core, roles_core, n_frag_dups = _inject_fragmented_extractions(
-        X_core_obs, bin_core, roles_core, p, prior, rng
+        X_core_obs, bin_core, roles_core, p, prior, rng, baseline_roles=baseline
     )
 
     X_full, _, roles_full, t_signal = _pad_with_noise_proxies_and_instruments(
@@ -1073,10 +1105,10 @@ def _sample_sparse_oci(
         t_signal, y_base, ht_part, not is_null_hte, prior, rng
     )
     X_obs, M, roles_full, miss_mode = _inject_missingness_and_3state(
-        X_full, y_base, roles_full, prior, rng
+        X_full, y_base, roles_full, prior, rng, baseline_roles=baseline
     )
 
-    roles_full = _assignment_roles(roles_full, true_prop)
+    roles_full, baseline_full = _structural_roles(roles_full, baseline, true_prop, coefficient)
     perm = rng.permutation(X_obs.shape[1])
     return {
         "X": X_obs[:, perm],
@@ -1090,7 +1122,9 @@ def _sample_sparse_oci(
         "_conversion_effect": coefficient,
         "roles": roles_full[perm],
         "meta": {
+            "baseline_roles": baseline_full[perm].tolist(),
             "family": "sparse_oci",
+            "proxy_only": proxy_only,
             "p": int(X_obs.shape[1]),
             "n_active": int((roles_full >= 2).sum()),
             "n_mod": int((roles_full == ROLE_TO_ID["modifier"]).sum()),
@@ -1235,6 +1269,13 @@ def _sample_reequation_calc(
                 y_base += float(rng.uniform(-0.7, 0.7)) * E_mat[:, g_i]
                 y_active_g.append(g_i)
 
+    # A grouped predictor can expand to several dummy columns.
+    baseline = [
+        int(role in (ROLE_TO_ID["instrument"], ROLE_TO_ID["confounder"], ROLE_TO_ID["dual_role"]))
+        + 2 * int(g in y_active_g)
+        for g, (role, span) in enumerate(zip(group_roles, group_col_spans))
+        for _ in range(*span)
+    ]
     # Pairwise confounder x confounder propensity interactions
     t_conf_g = [g for g, r in enumerate(group_roles) if r in (ROLE_TO_ID["confounder"], ROLE_TO_ID["dual_role"])]
     if len(t_conf_g) >= 2 and rng.random() < 0.40:
@@ -1277,7 +1318,7 @@ def _sample_reequation_calc(
     if has_ext_noise:
         X_core = _inject_extraction_noise(X_core, bin_core, np.arange(X_core.shape[1]), rng)
     X_core, bin_core, roles_core, n_frag_dups = _inject_fragmented_extractions(
-        X_core, bin_core, roles_core, p, prior, rng
+        X_core, bin_core, roles_core, p, prior, rng, baseline_roles=baseline
     )
 
     X_full, _, roles_full, t_signal = _pad_with_noise_proxies_and_instruments(
@@ -1287,10 +1328,10 @@ def _sample_reequation_calc(
         t_signal, y_base, ht_part, not is_null_hte, prior, rng
     )
     X_obs, M, roles_full, miss_mode = _inject_missingness_and_3state(
-        X_full, y_base, roles_full, prior, rng
+        X_full, y_base, roles_full, prior, rng, baseline_roles=baseline
     )
 
-    roles_full = _assignment_roles(roles_full, true_prop)
+    roles_full, baseline_full = _structural_roles(roles_full, baseline, true_prop, coefficient)
     perm = rng.permutation(X_obs.shape[1])
     return {
         "X": X_obs[:, perm],
@@ -1304,6 +1345,7 @@ def _sample_reequation_calc(
         "_conversion_effect": coefficient,
         "roles": roles_full[perm],
         "meta": {
+            "baseline_roles": baseline_full[perm].tolist(),
             "family": "reequation_calc",
             "p": int(X_obs.shape[1]),
             "n_active": int((roles_full >= 2).sum()),
@@ -1486,6 +1528,8 @@ def _sample_nemotron_design(
     has_ext_noise = rng.random() < max(prior.extraction_noise_prob, 0.45)
     cols_obs = _inject_extraction_noise(cols, is_bin, np.where(is_bin)[0], rng) if has_ext_noise else cols
 
+    instruments = np.flatnonzero(roles_core == ROLE_TO_ID["instrument"])
+    baseline = _baseline_membership(n_cand, [*t_active, *instruments], y_active)
     # If target P < n_cand, keep all active + subsample unused design candidates so P matches
     if p < n_cand:
         act = np.where(roles_core != 0)[0]
@@ -1497,9 +1541,10 @@ def _sample_nemotron_design(
             cols_obs = cols_obs[:, keep]
             is_bin = is_bin[keep]
             roles_core = roles_core[keep]
+            baseline = [baseline[i] for i in keep]
 
     cols_obs, is_bin, roles_core, n_frag_dups = _inject_fragmented_extractions(
-        cols_obs, is_bin, roles_core, p, prior, rng
+        cols_obs, is_bin, roles_core, p, prior, rng, baseline_roles=baseline
     )
 
     X_full, _, roles_full, t_signal = _pad_with_noise_proxies_and_instruments(
@@ -1516,10 +1561,10 @@ def _sample_nemotron_design(
         t_signal, y_base, ht_part, not is_null_hte, prior, rng
     )
     X_obs, M, roles_full, miss_mode = _inject_missingness_and_3state(
-        X_full, y_base, roles_full, prior, rng
+        X_full, y_base, roles_full, prior, rng, baseline_roles=baseline
     )
 
-    roles_full = _assignment_roles(roles_full, true_prop)
+    roles_full, baseline_full = _structural_roles(roles_full, baseline, true_prop, coefficient)
     perm = rng.permutation(X_obs.shape[1])
     return {
         "X": X_obs[:, perm],
@@ -1533,6 +1578,7 @@ def _sample_nemotron_design(
         "_conversion_effect": coefficient,
         "roles": roles_full[perm],
         "meta": {
+            "baseline_roles": baseline_full[perm].tolist(),
             "family": "nemotron_design",
             "design_id": design["id"],
             "cancer": design["cancer"],
@@ -1686,6 +1732,7 @@ def _sample_tree_subgroup(
         else:
             ht_part = ht_rules
 
+    baseline = _baseline_membership(n_core, used_t, used_y)
     # Exact ground-truth causal role assignment from actual rule usage
     roles_core = np.zeros(n_core, dtype=np.int64)
     for j in range(n_core):
@@ -1715,7 +1762,7 @@ def _sample_tree_subgroup(
     if has_ext_noise:
         X_core = _inject_extraction_noise(X_core, bin_core, np.arange(n_core), rng)
     X_core, bin_core, roles_core, n_frag_dups = _inject_fragmented_extractions(
-        X_core, bin_core, roles_core, p, prior, rng
+        X_core, bin_core, roles_core, p, prior, rng, baseline_roles=baseline
     )
 
     X_full, _, roles_full, t_signal = _pad_with_noise_proxies_and_instruments(
@@ -1725,10 +1772,10 @@ def _sample_tree_subgroup(
         t_signal, y_base, ht_part, not is_null_hte, prior, rng
     )
     X_obs, M, roles_full, miss_mode = _inject_missingness_and_3state(
-        X_full, y_base, roles_full, prior, rng
+        X_full, y_base, roles_full, prior, rng, baseline_roles=baseline
     )
 
-    roles_full = _assignment_roles(roles_full, true_prop)
+    roles_full, baseline_full = _structural_roles(roles_full, baseline, true_prop, coefficient)
     perm = rng.permutation(X_obs.shape[1])
     return {
         "X": X_obs[:, perm],
@@ -1742,6 +1789,7 @@ def _sample_tree_subgroup(
         "_conversion_effect": coefficient,
         "roles": roles_full[perm],
         "meta": {
+            "baseline_roles": baseline_full[perm].tolist(),
             "family": "tree_subgroup",
             "p": int(X_obs.shape[1]),
             "n_active": int((roles_full >= 2).sum()),
@@ -1944,6 +1992,7 @@ def _sample_causal_scm(
         roles_core = np.concatenate([roles_core, np.asarray(coll_roles, dtype=np.int64)])
         n_colliders = len(coll_cols)
 
+    baseline = _baseline_membership(len(roles_core), t_parents, y_parents)
     n_unmeasured = 0
     if rng.random() < prior.unmeasured_conf_prob:
         n_unmeasured = int(rng.integers(1, 3))
@@ -1956,7 +2005,7 @@ def _sample_causal_scm(
     if has_ext_noise:
         X_core = _inject_extraction_noise(X_core, bin_core, np.arange(X_core.shape[1]), rng)
     X_core, bin_core, roles_core, n_frag_dups = _inject_fragmented_extractions(
-        X_core, bin_core, roles_core, p, prior, rng
+        X_core, bin_core, roles_core, p, prior, rng, baseline_roles=baseline
     )
 
     X_full, _, roles_full, t_signal = _pad_with_noise_proxies_and_instruments(
@@ -1973,10 +2022,10 @@ def _sample_causal_scm(
         t_signal, y_base, ht_part, not is_null_hte, prior, rng
     )
     X_obs, M, roles_full, miss_mode = _inject_missingness_and_3state(
-        X_full, y_base, roles_full, prior, rng
+        X_full, y_base, roles_full, prior, rng, baseline_roles=baseline
     )
 
-    roles_full = _assignment_roles(roles_full, true_prop)
+    roles_full, baseline_full = _structural_roles(roles_full, baseline, true_prop, coefficient)
     perm = rng.permutation(X_obs.shape[1])
     return {
         "X": X_obs[:, perm],
@@ -1990,6 +2039,7 @@ def _sample_causal_scm(
         "_conversion_effect": coefficient,
         "roles": roles_full[perm],
         "meta": {
+            "baseline_roles": baseline_full[perm].tolist(),
             "family": "causal_scm",
             "p": int(X_obs.shape[1]),
             "n_active": int((roles_full >= 2).sum()),
@@ -2287,10 +2337,11 @@ def _sample_interacting_clinical(
         X_core = _inject_extraction_noise(X_core, bin_core, np.arange(n_struct_cols), rng)
 
     # Fragmented synonym extraction only when ample noise padding remains so noise clusters stay balanced
+    baseline = _baseline_membership(len(roles_core), t_drivers, y_drivers)
     n_frag_dups = 0
     if (p - X_core.shape[1]) >= 24:
         X_core, bin_core, roles_core, n_frag_dups = _inject_fragmented_extractions(
-            X_core, bin_core, roles_core, p, prior, rng
+            X_core, bin_core, roles_core, p, prior, rng, baseline_roles=baseline
         )
 
     X_full, _, roles_full, t_signal = _pad_with_noise_proxies_and_instruments(
@@ -2300,10 +2351,10 @@ def _sample_interacting_clinical(
         t_signal, y_base, ht_part, not is_null_hte, prior, rng
     )
     X_obs, M, roles_full, miss_mode = _inject_missingness_and_3state(
-        X_full, y_base, roles_full, prior, rng
+        X_full, y_base, roles_full, prior, rng, baseline_roles=baseline
     )
 
-    roles_full = _assignment_roles(roles_full, true_prop)
+    roles_full, baseline_full = _structural_roles(roles_full, baseline, true_prop, coefficient)
     perm = rng.permutation(X_obs.shape[1])
     return {
         "X": X_obs[:, perm],
@@ -2317,6 +2368,7 @@ def _sample_interacting_clinical(
         "_conversion_effect": coefficient,
         "roles": roles_full[perm],
         "meta": {
+            "baseline_roles": baseline_full[perm].tolist(),
             "family": "interacting_clinical",
             "p": int(X_obs.shape[1]),
             "n_active": int((roles_full >= 2).sum()),
@@ -2621,10 +2673,11 @@ def _sample_universal_nonparametric(
     if has_ext_noise:
         X_core = _inject_extraction_noise(X_core, bin_core, np.arange(X_core.shape[1]), rng)
 
+    baseline = _baseline_membership(len(roles_core), t_drivers, y_drivers)
     n_frag_dups = 0
     if (p - X_core.shape[1]) >= 24:
         X_core, bin_core, roles_core, n_frag_dups = _inject_fragmented_extractions(
-            X_core, bin_core, roles_core, p, prior, rng
+            X_core, bin_core, roles_core, p, prior, rng, baseline_roles=baseline
         )
 
     X_full, _, roles_full, t_signal = _pad_with_noise_proxies_and_instruments(
@@ -2634,10 +2687,10 @@ def _sample_universal_nonparametric(
         t_signal, y_base, ht_part, not is_null_hte, prior, rng
     )
     X_obs, M, roles_full, miss_mode = _inject_missingness_and_3state(
-        X_full, y_base, roles_full, prior, rng
+        X_full, y_base, roles_full, prior, rng, baseline_roles=baseline
     )
 
-    roles_full = _assignment_roles(roles_full, true_prop)
+    roles_full, baseline_full = _structural_roles(roles_full, baseline, true_prop, coefficient)
     perm = rng.permutation(X_obs.shape[1])
     return {
         "X": X_obs[:, perm],
@@ -2651,6 +2704,7 @@ def _sample_universal_nonparametric(
         "_conversion_effect": coefficient,
         "roles": roles_full[perm],
         "meta": {
+            "baseline_roles": baseline_full[perm].tolist(),
             "family": "universal_nonparametric",
             "p": int(X_obs.shape[1]),
             "n_active": int((roles_full >= 2).sum()),
@@ -3204,6 +3258,7 @@ def _sample_informative_presence_ehr(
         bin_core = np.concatenate([bin_core, np.zeros(n_zero_cols, dtype=bool)])
         roles_core = np.concatenate([roles_core, np.zeros(n_zero_cols, dtype=np.int64)])
 
+    baseline = _baseline_membership(len(roles_core), used_t, used_y)
     blocks_mode = prior.presence_modality_blocks
     X_full, _, roles_full, t_signal = _pad_with_noise_proxies_and_instruments(
         X_core_obs, bin_core, roles_core, t_signal, p, prior, rng,
@@ -3222,10 +3277,10 @@ def _sample_informative_presence_ehr(
         t_signal, y_base, ht_part, not is_null_hte, prior, rng
     )
     X_obs, M, roles_full, miss_mode = _inject_missingness_and_3state(
-        X_full, y_base, roles_full, prior, rng, protected=protected
+        X_full, y_base, roles_full, prior, rng, baseline_roles=baseline, protected=protected
     )
 
-    roles_full = _assignment_roles(roles_full, true_prop)
+    roles_full, baseline_full = _structural_roles(roles_full, baseline, true_prop, coefficient)
     perm = rng.permutation(X_obs.shape[1])
     block_meta: dict[str, Any] = {}
     if blocks_mode:
@@ -3246,6 +3301,7 @@ def _sample_informative_presence_ehr(
         "_conversion_effect": coefficient,
         "roles": roles_full[perm],
         "meta": {
+            "baseline_roles": baseline_full[perm].tolist(),
             "family": "informative_presence_ehr",
             "p": int(X_obs.shape[1]),
             "n_active": int((roles_full >= 2).sum()),
@@ -3278,7 +3334,8 @@ def legacy_feature_count(rng: np.random.Generator, num_features: int | None, pri
 
 
 def sample_legacy_family(
-    family: str, n_total: int, p: int, prior: PriorConfig, rng: np.random.Generator
+    family: str, n_total: int, p: int, prior: PriorConfig, rng: np.random.Generator,
+    *, include_conversion_effect: bool = False,
 ) -> dict:
     """One study from legacy family ``family`` with ``p`` columns, drawing from ``rng``.
 
@@ -3288,7 +3345,8 @@ def sample_legacy_family(
         raise ValueError(f"Unknown DGP family {family!r}; expected one of {DGP_FAMILIES}")
     designs = _load_design_split(prior.design_bank_path, prior.design_split)
     chosen = family if (family != "nemotron_design" or designs) else "sparse_oci"
-    return _dispatch_family(chosen, n_total, p, prior, rng, designs)
+    return _dispatch_family(chosen, n_total, p, prior, rng, designs,
+                            include_conversion_effect=include_conversion_effect)
 
 
 def _solve_censor_intercept(
@@ -3474,6 +3532,7 @@ def _dispatch_family(
     prior: PriorConfig,
     rng: np.random.Generator,
     designs: list[dict[str, Any]],
+    *, include_conversion_effect: bool = False,
 ) -> dict:
     if chosen == "reequation_calc":
         study = _sample_reequation_calc(n_total, p, prior, rng)
@@ -3493,7 +3552,8 @@ def _dispatch_family(
         study = _sample_sparse_oci(n_total, p, prior, rng)
     otype = sample_outcome_type(prior, rng)
     study = convert_study_outcome(study, otype, rng)
-    study.pop("_conversion_effect", None)
+    if not include_conversion_effect:
+        study.pop("_conversion_effect", None)
     return study
 
 

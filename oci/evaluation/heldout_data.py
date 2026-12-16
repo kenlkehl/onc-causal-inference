@@ -567,9 +567,14 @@ class HeldoutInputReader:
         # Preserve the treatment question and bind the outcome to this draw.
         question = dict(self.question(spec.arm, spec.generator, spec.corpus))
         by_draw = question.pop("outcomes_by_draw", {})
+        if not isinstance(by_draw, dict):
+            raise HeldoutDataError(f"{spec.dgp_key}: expected an outcome label mapping")
         if spec.dgp in by_draw:
-            question["outcome"] = by_draw[spec.dgp]
-        if spec.outcome_type == "rmst":
+            label = by_draw[spec.dgp]
+            if not isinstance(label, str) or not label.strip():
+                raise HeldoutDataError(f"{spec.dgp_key}: invalid outcome label")
+            question["outcome"] = label
+        elif spec.outcome_type == "rmst":
             question["outcome"] = f"restricted mean event-free time through day {spec.horizon_days:g} (days)"
         elif spec.outcome_type == "continuous":
             question["outcome"] = "simulated continuous response in study-specific units"

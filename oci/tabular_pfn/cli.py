@@ -21,11 +21,15 @@ import torch
 
 from .distributed import SINGLE_PROCESS, TrainingGroup, training_session
 from .intervals import (
-    BootstrapCI, add_ci_arguments, append_intervals, arm_support, ci_from_args, paired_intervals,
+    BootstrapCI, add_ci_arguments, append_intervals, arm_support, ci_from_args, paired_intervals, patient_id_key,
 )
 from .model import (
+    ATTENTION_PRECISION_HELP,
+    ATTENTION_PRECISIONS,
     CATE_LOSS_TYPES,
     LOO_MODES,
+    RIDGE_PRECISION_HELP,
+    RIDGE_PRECISIONS,
     SparseTabularCausalPFN,
     TabularModelConfig,
     format_role_summary,
@@ -95,14 +99,14 @@ def _score_queries_batched(
 
 
 def _check_split_ids(context, query, id_col):
-    """Prevent training/query overlap in the patient bootstrap when IDs are available."""
+    """Fail closed if a patient-bootstrap split cannot be checked."""
     seen = set()
     for table in (context, query):
         if id_col not in table.column_names:
-            continue
+            raise ValueError(f"Bootstrap requires patient ID column {id_col!r} in both tables")
         for value in table[id_col].to_pylist():
-            key = str(value).strip()
-            if value is None or key.lower() in ("", "nan") or key in seen:
+            key = patient_id_key(value)
+            if key in seen:
                 raise ValueError("Bootstrap needs unique, nonempty, disjoint context and query IDs")
             seen.add(key)
 
@@ -156,6 +160,13 @@ def predict_tabular(
     model.eval()
     device = model.centers.device
     otype = normalize_outcome_type(outcome_type)
+    model.check_outcome_type(otype)
+    if otype not in ("survival", "rmst") and (time_col is not None or event_col is not None):
+        raise ValueError("--time-col and --event-col require a survival or RMST outcome")
+    outputs = format_prediction_columns(otype, *[np.zeros(1)] * 5)
+    if (id_col in {*outputs, "outside_overlap", "horizon_days", "cv_fold"}
+            or id_col.startswith(("ci_", "band_")) or "_ci_" in id_col):
+        raise ValueError(f"ID column {id_col!r} conflicts with a prediction or interval column")
     ctx_tbl = read_tabular_file(context_file)
     if otype in ("survival", "rmst"):
         y_col = time_col or (outcome_col if outcome_col != "outcome_indicator" else "event_time")
@@ -202,13 +213,7 @@ def predict_tabular(
             if c not in feature_cols and c not in exclude:
                 feature_cols.append(c)
 
-    if otype == "rmst":
-        from .outcomes import normalize_rmst_followup
-
-        u, d = normalize_rmst_followup(ctx_tbl[y_col], ctx_tbl[ev_col], horizon_days)
-        for col, values in ((y_col, u), (ev_col, d)):
-            ctx_tbl = ctx_tbl.set_column(ctx_tbl.column_names.index(col), col, pa.array(values))
-    elif horizon_days is not None:
+    if otype != "rmst" and horizon_days is not None:
         raise ValueError("--horizon-days requires --outcome-type rmst")
     need_roles = role_report_path is not None or print_roles
     report = None
@@ -222,10 +227,28 @@ def predict_tabular(
     intervals = {}
 
     def score_split(context, query, fold):
-        def score(train, with_roles=False):
+        if ci is not None:
+            _check_split_ids(context, query, id_col)
+            t = np.asarray(context[treatment_col].to_pylist())
+            ci.validate(t, fold)
+        options = {}
+        if otype == "rmst":
+            from .outcomes import normalize_rmst_followup
+
+            u, d = normalize_rmst_followup(context[y_col], context[ev_col], horizon_days)
+            if ci is not None:
+                raw_days = np.asarray(context[y_col].to_pylist(), dtype=np.float64)
+                options = dict(days=[horizon_days], at_risk=arm_support(t, raw_days, horizon_days))
+            for col, values in ((y_col, u), (ev_col, d)):
+                context = context.set_column(context.column_names.index(col), col, pa.array(values))
+        references = {}
+
+        def score(train, with_roles=False, rows=None):
             # Rare categories, column selection, masks and role hints can all
             # change on a bootstrap draw. Always refit on the sampled context.
-            pre = TabularPreprocessor.for_model_config(model.cfg)
+            pre = TabularPreprocessor.for_model_config(
+                model.cfg, reference_levels=references, bootstrap_rows=rows
+            )
             x, m = pre.fit_transform(train, feature_cols)
             q, mq = pre.transform(query)
             hints = build_role_hints_array(
@@ -244,6 +267,7 @@ def predict_tabular(
                 outcome_type=otype,
                 event_ctx=tensor(ev_col) if ev_col is not None else None,
                 role_hints=hints,
+                bootstrap_rows=rows,
             )
             scores = _score_queries_batched(model, q, mq, mem, scale, batch_size=query_batch_size)
             roles = None
@@ -251,25 +275,17 @@ def predict_tabular(
                 roles = model.column_role_report(mem, pre.feature_names, calibrated=calibrate_roles)
             return scores, roles
 
-        if ci is not None:
-            _check_split_ids(context, query, id_col)
         scores, roles = score(context, need_roles)
         if ci is None:
             return scores, roles, {}
-        t = np.asarray(context[treatment_col].to_pylist(), dtype=np.float32)
         unit = horizon_days if otype == "rmst" else 1.0
 
         def means(pred):
             return np.column_stack(pred[:2]).astype(float) * unit
 
         def rescore(rows):
-            return means(score(context.take(rows))[0])
+            return means(score(context.take(rows), rows=rows)[0])
 
-        options = {}
-        if otype == "rmst":
-            # Follow-up is already divided by the selected horizon.
-            u = np.asarray(context[y_col].to_pylist())
-            options = dict(days=[horizon_days], at_risk=arm_support(t, u, 1.0))
         bounds = paired_intervals(
             t, means(scores), rescore, ci, outcome=otype, fold=fold, **options
         )
@@ -282,22 +298,10 @@ def predict_tabular(
             raise ValueError("--cv-folds must be between 2 and N")
         n_total = ctx_tbl.num_rows
         t_all = np.asarray(ctx_tbl[treatment_col].to_pylist(), dtype=np.float32)
-        y_all = np.asarray(ctx_tbl[y_col].to_pylist(), dtype=np.float32)
-        ev_all = (
-            np.asarray(ctx_tbl[ev_col].to_pylist(), dtype=np.float32)
-            if ev_col is not None
-            else None
-        )
         rng = np.random.default_rng(seed)
-        # Stratified fold assignment by treatment arm (and outcome / event status)
+        # Never use the held-out patient's outcome or follow-up to choose context.
         fold_id = np.empty(n_total, dtype=np.int64)
-        if otype in ("survival", "rmst") and ev_all is not None:
-            strata = 2 * (t_all > 0.5).astype(int) + (ev_all > 0.5).astype(int)
-        elif otype == "continuous":
-            med = float(np.median(y_all))
-            strata = 2 * (t_all > 0.5).astype(int) + (y_all > med).astype(int)
-        else:
-            strata = (t_all > 0.5).astype(int)
+        strata = (t_all > 0.5).astype(int)
         # Continue the cycle across strata. Restarting it at zero can leave folds empty
         # even when K <= N (e.g. four groups of two observations and K = 4).
         offset = 0
@@ -306,6 +310,11 @@ def predict_tabular(
             rng.shuffle(idx_s)
             fold_id[idx_s] = (offset + np.arange(len(idx_s))) % cv_folds
             offset += len(idx_s)
+
+        if ci is not None:
+            _check_split_ids(ctx_tbl, ctx_tbl.slice(0, 0), id_col)
+            for fold in range(cv_folds):
+                ci.validate(t_all[fold_id != fold], fold)
 
         p0_arr = np.empty(n_total, dtype=np.float32)
         p1_arr = np.empty(n_total, dtype=np.float32)
@@ -410,6 +419,8 @@ def predict_tabular(
         ],
         schema=schema,
     )
+    if cv_folds is not None:
+        table = table.append_column("cv_fold", pa.array(fold_id))
     if ci is not None:
         table = append_intervals(table, ci, intervals)
     with tempfile.TemporaryDirectory(dir=output.parent) as tmpdir:
@@ -674,6 +685,14 @@ def main(argv=None):
             p_train.add_argument(flag, action=argparse.BooleanOptionalAction, default=value)
         elif key == "loo_mode":
             p_train.add_argument(flag, choices=LOO_MODES, default=value)
+        elif key == "attention_precision":
+            p_train.add_argument(
+                flag, choices=ATTENTION_PRECISIONS, default=value, help=ATTENTION_PRECISION_HELP
+            )
+        elif key == "ridge_precision":
+            p_train.add_argument(
+                flag, choices=RIDGE_PRECISIONS, default=value, help=RIDGE_PRECISION_HELP
+            )
         elif key == "cate_loss_type":
             p_train.add_argument(flag, choices=CATE_LOSS_TYPES, default=value)
         elif isinstance(value, str):
@@ -702,6 +721,14 @@ def main(argv=None):
     p_eval.add_argument("--no-baselines", action="store_true")
 
     add_ci_arguments(p_pred)
+    p_pred.add_argument(
+        "--ridge-precision", choices=RIDGE_PRECISIONS,
+        help=RIDGE_PRECISION_HELP + " Defaults to the checkpoint setting.",
+    )
+    p_pred.add_argument(
+        "--attention-precision", choices=ATTENTION_PRECISIONS,
+        help=ATTENTION_PRECISION_HELP + " Defaults to the checkpoint setting.",
+    )
     p_pred.add_argument("--context", type=Path, required=True)
     p_pred.add_argument("--queries", type=Path, default=None)
     p_pred.add_argument("--context-size", type=int, default=None)
@@ -855,6 +882,9 @@ def _dispatch(args, preset, group: TrainingGroup):
         print(json.dumps(metrics, indent=2))
     else:
         model, _ = load_tabular_run(args.run_dir, args.device, prefer_best=args.checkpoint == "best")
+        model.set_inference_precision(
+            ridge_precision=args.ridge_precision, attention_precision=args.attention_precision
+        )
         n = predict_tabular(
             model,
             args.context,

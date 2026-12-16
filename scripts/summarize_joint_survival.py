@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from oci.tabular_pfn.survival_curve import LANDMARKS
+from oci.tabular_pfn.native_survival import MODES, CURVE_MODES
 from scripts.evaluate_joint_survival import MONITORS
 from scripts.joint_survival import ARMS
 from scripts.prepare_survival_curves import atomic_json, digest
@@ -66,6 +67,8 @@ def relative_rmse(a, b):
     if a.shape != b.shape or a.ndim < 2 or not len(a):
         raise ValueError("Errors must be paired by study")
     n = len(a)
+    if n < 2:
+        return None
     ea, eb = (np.square(v.reshape(n, -1).astype(float)).mean(1) for v in (a, b))
     index = np.random.default_rng(51361).integers(n, size=(5000, n))
     denom = eb[index].mean(1)
@@ -78,16 +81,38 @@ def relative_rmse(a, b):
     ]
 
 
+def _paired_deltas(lhs, rhs, truth):
+    # A single fixed checkpoint can be paired to every fitted replicate.
+    # Repeating its *errors* here never increases the number of studies.
+    lhs, rhs = np.broadcast_arrays(lhs, rhs)
+    a, b = contrast(lhs, truth), contrast(rhs, truth)
+    pair = {
+        "cate": (a, b),
+        "centered_cate": (_center(a), _center(b)),
+        "arm": (lhs - truth[:, None], rhs - truth[:, None]),
+    }
+    return {
+        **{key: paired_rmse(*v) for key, v in pair.items()},
+        "relative_percent": {key: relative_rmse(*v) for key, v in pair.items()},
+        "cate_each_rep": [
+            _rms(x) - _rms(y)
+            for x, y in zip(a.swapaxes(0, 1), b.swapaxes(0, 1), strict=True)
+        ],
+    }
+
+
 def comparisons(rows, reps, *, unit=1, prefix="", native=False):
     if not rows:
         return {"n": 0}
     truth = _values(rows, "truth")
     scale = np.array([r.get("scale", 1) for r in rows], float)
     truth = truth / scale[:, None, None]
+    matched = prefix + MODES[0] + str(reps[0]) in rows[0]
     arm = {
-        k: _replicas(rows, k, reps, prefix) / scale[:, None, None, None] for k in ARMS
+        k: _replicas(rows, k, reps, prefix) / scale[:, None, None, None]
+        for k in (MODES if matched else ARMS)
     }
-    if native:
+    if native or matched:
         arm["start"] = (
             _values(rows, prefix + "start")[:, None] / scale[:, None, None, None]
         )
@@ -101,40 +126,45 @@ def comparisons(rows, reps, *, unit=1, prefix="", native=False):
         if native
         else "days"
     )
-    err = {k: contrast(v, truth) for k, v in arm.items()}
-    delta = {}
-    for k in ("direct", "scalar"):
-        delta[k] = {
-            "cate": paired_rmse(err["curve"], err[k]),
-            "centered_cate": paired_rmse(_center(err["curve"]), _center(err[k])),
-            "arm": paired_rmse(arm["curve"] - truth[:, None], arm[k] - truth[:, None]),
-            "relative_percent": {
-                "cate": relative_rmse(err["curve"], err[k]),
-                "centered_cate": relative_rmse(_center(err["curve"]), _center(err[k])),
-                "arm": relative_rmse(
-                    arm["curve"] - truth[:, None], arm[k] - truth[:, None]
-                ),
-            },
-            "cate_each_rep": [
-                _rms(a) - _rms(b)
-                for a, b in zip(
-                    err["curve"].swapaxes(0, 1), err[k].swapaxes(0, 1), strict=True
-                )
-            ],
-        }
-    return {
+    out = {
         "n": len(rows),
         "unit": units,
         "models": estimates,
-        "curve_minus": delta,
         "zero_rmse": _rms(_diff(truth)),
     }
+    if not matched:
+        out["curve_minus"] = {
+            k: _paired_deltas(arm["curve"], arm[k], truth) for k in ("direct", "scalar")
+        }
+        return out
+    # Decompose the changes in supervision, parameterization and likelihood.
+    pairs = [
+        *zip(MODES[1:], MODES[:-1]),
+        (MODES[2], MODES[0]),
+        *((k, "start") for k in MODES),
+    ]
+    out["contrasts"] = {
+        a + "_minus_" + b: _paired_deltas(arm[a], arm[b], truth) for a, b in pairs
+    }
+    return out
 
 
 def _survival(rows, reps, h):
     if not rows:
         return {"n": 0}
     q = comparisons(rows, reps, unit=h)
+    if "contrasts" in q:
+        for mode in CURVE_MODES:
+            delta = 100 * (
+                _replicas(rows, mode, reps, "s_") - _values(rows, "s")[:, None]
+            )
+            q["models"][mode].update(
+                survival_arm_rmse_pp=_rms(delta),
+                survival_cate_rmse_pp=_rms(_diff(delta)),
+                survival_cate_bias_pp=float(_diff(delta).mean()),
+                nll=float(_replicas(rows, mode, reps, "nll_").mean()),
+            )
+        return q
     predicted = _replicas(rows, "curve", reps, "s_")
     delta = 100 * (predicted - _values(rows, "s")[:, None])
     q.update(
@@ -191,15 +221,20 @@ def _control(rows, reps):
             "truth": tau.mean(0).tolist(),
             "truth_survival_pp": float(_diff(_values(block, "s")).mean() * 100),
         }
-        for mode in ARMS:
-            est = _diff(_replicas(block, mode, reps))
+        matched = MODES[0] + str(reps[0]) in block[0]
+        for mode in (*MODES, "start") if matched else ARMS:
+            est = _diff(
+                _values(block, "start")[:, None]
+                if mode == "start"
+                else _replicas(block, mode, reps)
+            )
             row = {
                 "benefit": est.mean((0, 1)).tolist(),
                 "rmse": _rms(est - tau[:, None]),
                 "gap": float(np.diff(est, axis=-1).mean()),
                 "mean_per_fit": est.mean((0, 2)).tolist(),
             }
-            if mode == "curve":
+            if mode == "curve" or mode in CURVE_MODES:
                 row["survival_pp"] = float(
                     _diff(_replicas(block, mode, reps, "s_")).mean() * 100
                 )
@@ -213,6 +248,13 @@ def _control(rows, reps):
                     }
                 )
             y[mode] = row
+        if matched and "early_" + MODES[0] + str(reps[0]) in block[0]:
+            y["early_truth"] = float(_diff(_values(block, "landmarks")[..., 0]).mean())
+            if h == 180:
+                y["start"]["early_days"] = float(np.mean(y["start"]["benefit"]))
+                y["start"]["early_negative_fraction"] = float(
+                    (_diff(_values(block, "start")).mean(1) < 0).mean()
+                )
         if "early_scalar" + str(reps[0]) in block[0]:
             y["early_truth"] = float(_diff(_values(block, "landmarks")[..., 0]).mean())
             si = 100 * _diff(_replicas(block, "curve", reps, "s_landmarks_")[..., 0])
@@ -227,7 +269,7 @@ def _control(rows, reps):
 def _shape(rows, reps):
     """Increments in RMST divided by interval length are average survivals."""
     result = {}
-    for name in ("curve", "direct"):
+    for name in MODES if MODES[0] + str(reps[0]) in rows[0] else ("curve", "direct"):
         m = _replicas(rows, name, reps, "landmarks_")
         inc = np.diff(m, axis=-1, prepend=0) / np.diff(LANDMARKS, prepend=0)
         wrong = ((inc < -1e-5) | (inc > 1 + 1e-5)).any(-1) | (
@@ -264,8 +306,10 @@ def summary(root):
             )
             for kind in ("binary", "continuous", "rmst")
         }
-    if "library" in groups:
-        lib = groups["library"]
+    for panel in ("library", "randomized"):
+        if panel not in groups:
+            continue
+        lib = groups[panel]
         scores = {}
         for h in (180, 365, 730, 1825):
             rows = [r for r in lib if r["cutoff"] == h]
@@ -273,6 +317,9 @@ def summary(root):
                 raise ValueError("Repeated library comparison seed")
             scores[str(h)] = {
                 "all": _survival(rows, reps, h),
+                "supported": _survival(
+                    [r for r in rows if r["risk"].min() > 0], reps, h
+                ),
                 "risk10": _survival(
                     [r for r in rows if r["risk"].min() >= 10], reps, h
                 ),
@@ -280,8 +327,29 @@ def summary(root):
                     [r for r in rows if r["risk"].min() == 0], reps, h
                 ),
             }
-        output["library"] = scores
-        output["incoherent"] = _shape([r for r in lib if r["cutoff"] == 1825], reps)
+            if cfg.get("schema") == "native_survival_evaluation_v2":
+                for hidden in (False, True):
+                    subset = [
+                        r
+                        for r in rows
+                        if r["hidden_common_cause"] == hidden and r["risk"].min() > 0
+                    ]
+                    scores[str(h)]["hidden" if hidden else "no_explicit_hidden"] = (
+                        _survival(subset, reps, h)
+                    )
+        output[panel] = scores
+        output["incoherent" if panel == "library" else "randomized_incoherent"] = (
+            _shape([r for r in lib if r["cutoff"] == 1825], reps)
+        )
+    if "library" in groups and "randomized" in groups:
+        for a, b in zip(groups["library"], groups["randomized"], strict=True):
+            if (a["seed"], a["cutoff"]) != (b["seed"], b["cutoff"]) or any(
+                not np.array_equal(a[key], b[key])
+                for key in ("truth", "s", "landmarks")
+            ):
+                raise ValueError(
+                    "Different target populations across assignment regimes"
+                )
     for panel in ("timing", "risk_groups"):
         if panel in groups:
             output[panel] = _control(groups[panel], reps)
@@ -295,11 +363,19 @@ def main():
     args = arg.parse_args()
     stats = summary(args.evaluation)
     atomic_json(args.output, stats)
-    for group, record in stats["native"]["regular"].items():
+
+    def show(name, record):
         if record["n"]:
-            print(group, record["n"], record["curve_minus"]["scalar"]["cate"])
+            if "contrasts" in record:
+                main = record["contrasts"][MODES[2] + "_minus_" + MODES[1]]
+            else:
+                main = record["curve_minus"]["scalar"]
+            print(name, record["n"], main["cate"])
+
+    for group, record in stats["native"]["regular"].items():
+        show(group, record)
     for h, record in stats.get("library", {}).items():
-        print(h, record["all"]["curve_minus"]["scalar"]["cate"])
+        show(h, record["supported"])
 
 
 if __name__ == "__main__":

@@ -786,6 +786,10 @@ def simulate(program: Mapping[str, Any], n: int, rng: np.random.Generator | int 
         "n_dual": int((roles == ROLE_CODES["dual"]).sum()),
         "n_inst": int((roles == ROLE_CODES["instrument"]).sum()),
         "n_latent": int(sum(1 for c in cols if c["role"] == "latent")),
+        "n_hidden_common_causes": sum(
+            1 for c in cols if c["role"] == "latent" and c["name"] in refs["treatment"]
+            and c["name"] in (refs["outcome"] | refs["effect"])
+        ),
         "is_null_hte": bool(_is_null_hte(prog, mech["s"]["effect"])),
         "link": prog["link"],
         "scale": {"logit": "logOR", "rd": "RD", "identity": "continuous", "cox": "logHR"}.get(

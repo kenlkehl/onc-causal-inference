@@ -17,7 +17,7 @@ import pyarrow.parquet as pq
 
 from oci.evaluation.heldout_data import CohortInputs, CohortSpec
 from oci.evaluation.sealed_fm_methods import MODALITIES, MultimodalTabularPFNMethod
-from oci.tabular_pfn.intervals import BootstrapCI, append_intervals, arm_support, paired_intervals
+from oci.tabular_pfn.intervals import BootstrapCI, append_intervals, arm_support, paired_intervals, patient_id_key
 from oci.tabular_pfn.outcomes import (
     ORACLE_COLUMN_PREFIXES,
     format_prediction_columns,
@@ -66,6 +66,8 @@ def _read_inputs(
     Labels (treatment, outcome, and survival event indicator) are read only from context.
     """
     otype = normalize_outcome_type(outcome_type)
+    if otype not in ("survival", "rmst") and (time_col is not None or event_col is not None):
+        raise ValueError("--time-col and --event-col require a survival or RMST outcome")
     if otype in ("survival", "rmst"):
         y_col = time_col or (outcome_col if outcome_col != "outcome_indicator" else "event_time")
         ev_col: str | None = event_col or "event_indicator"
@@ -113,7 +115,7 @@ def _read_inputs(
         if missing_q:
             raise ValueError(f"Query Parquet missing tabular column(s): {', '.join(missing_q)}")
 
-    tables, ids, frames = [], [], []
+    tables, ids, frames, comparison_ids = [], [], [], []
     context_fields = None
     for path, dataset, labels in ((context, ctx_ds, ctx_labels), (queries, q_ds, ())):
         fields = ("notes",) if notes_only else MODALITIES
@@ -127,6 +129,8 @@ def _read_inputs(
         missing_labels = [c for c in labels if c not in dataset.schema.names]
         if missing_labels:
             raise ValueError(f"{path} missing required label column(s): {', '.join(missing_labels)}")
+        if "patient_id" not in dataset.schema.names:
+            raise ValueError("Patient IDs must be present in both tables")
         read_cols = ["patient_id", *available, *tab_cols, *labels]
         table = dataset.to_table(columns=read_cols)
         if not len(table):
@@ -134,8 +138,9 @@ def _read_inputs(
         patient_ids = table["patient_id"].to_pylist()
         if any(pd.isna(pid) or not str(pid).strip() for pid in patient_ids):
             raise ValueError("Patient IDs must be present")
-        keys = tuple(map(str, patient_ids))
-        if len(set(keys)) != len(keys):
+        keys = tuple(str(pid).strip() for pid in patient_ids)
+        comparison_ids.append(set(map(patient_id_key, patient_ids)))
+        if len(comparison_ids[-1]) != len(keys):
             raise ValueError("Patient IDs must be unique within each cohort")
         ids.append(keys)
         tables.append(table)
@@ -145,7 +150,7 @@ def _read_inputs(
             if name not in frame:
                 frame[name] = None
         frames.append(frame)
-    if set(ids[0]).intersection(ids[1]):
+    if comparison_ids[0].intersection(comparison_ids[1]):
         raise ValueError("Context and query patient IDs must be disjoint")
 
     t = np.asarray(tables[0][treatment_col].to_numpy(zero_copy_only=False))
@@ -214,7 +219,7 @@ def _multimodal_intervals(method, inputs, pred, ci):
         return np.column_stack((p.mu0, p.mu1))
 
     def predict(rows):
-        resampled, = method.predict(_resampled_inputs(inputs, rows))
+        resampled, = method.predict_resample(_resampled_inputs(inputs, rows), rows)
         return means(resampled)
 
     opts = {}
@@ -238,6 +243,8 @@ def predict_multimodal(
     notes_only=False,
     inference_batch_size=None,
     temporal_batch_size=None,
+    ridge_precision: str | None = None,
+    attention_precision: str | None = None,
     outcome_type: str = "binary",
     treatment_col: str = "treatment_indicator",
     outcome_col: str = "outcome_indicator",
@@ -294,7 +301,10 @@ def predict_multimodal(
         )
     else:
         inputs, query_ids = _read_inputs(context, queries, notes_only)
+    if ci is not None:
+        ci.validate(inputs.t_ctx)
     method = MultimodalTabularPFNMethod(
+        requested_outcome=otype,
         name="multimodal",
         run_dir=str(Path(run_dir).resolve()),
         checkpoint="best" if use_best else "final",
@@ -304,6 +314,10 @@ def predict_multimodal(
         inference_batch_size=inference_batch_size,
         temporal_batch_size=temporal_batch_size,
     )
+    if ridge_precision is not None or attention_precision is not None:
+        method.model.tabular_head.set_inference_precision(
+            ridge_precision=ridge_precision, attention_precision=attention_precision,
+        )
     method.encodings.retain_patients = ci is not None
     if (
         temporal_batch_size
@@ -315,13 +329,12 @@ def predict_multimodal(
             "Smaller temporal batches can change learned features and predictions in mixed precision.",
             stacklevel=2,
         )
-    try:
+    if ci is None:
         pred, = method.predict(inputs)
-        if ci is not None:
+    else:
+        with method.bootstrap_context(inputs):
+            pred, = method.predict(inputs)
             intervals = _multimodal_intervals(method, inputs, pred, ci)
-    finally:
-        if ci is not None:
-            method.encodings.cache.clear()
     prop = np.asarray(pred.prop, dtype=np.float32)
     if otype == "binary":
         columns = {

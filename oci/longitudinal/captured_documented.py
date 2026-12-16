@@ -81,7 +81,7 @@ def _lab_values(labs: list[dict]) -> dict:
     return values
 
 
-def _pro_values(pros: list[dict], encounters: list[dict]) -> dict:
+def _pro_values(pros: list[dict], encounters: list[dict], *, outpatient_available: bool) -> dict:
     forms = [p for p in pros if -365 <= p["day_from_index"] < 0]
     days = [p["day_from_index"] for p in forms]
     unique = sorted(set(days))
@@ -96,7 +96,7 @@ def _pro_values(pros: list[dict], encounters: list[dict]) -> dict:
         "pro_fatigue_slope": 0.0,
         "pro_recency_days": -recent[-1] if recent else 180,
     }
-    if any(e["day_from_index"] >= -365 for e in encounters):
+    if outpatient_available:
         values["pro_completion_rate"] = min(2.0, len(unique) / (len(outpatient) + 4))
     if forms:
         scores = [{r["symptom"]: r["score"] for r in p["responses"] if r["attribute"] == "severity"}
@@ -126,10 +126,10 @@ def captured_documented_row(
     labs, vitals, encounters = history("labs"), history("vitals"), history("encounters")
     if "labs" not in unavailable_feeds:
         out.update(_lab_values(labs))
-    out.update(_pro_values(history("pros"), encounters))
-    if "pros" in unavailable_feeds:
-        out.pop("pro_fatigue_slope")
-        out.pop("pro_completion_rate", None)
+    if "pros" not in unavailable_feeds:
+        # A complete feed with zero encounters has a defined denominator of four.
+        available = not {"outpatient", "encounters"}.intersection(unavailable_feeds)
+        out.update(_pro_values(history("pros"), encounters, outpatient_available=available))
     if "vitals" not in unavailable_feeds:
         out["weight_change_180"] = 0.0
     if vitals:
@@ -138,7 +138,8 @@ def captured_documented_row(
         if len(weights) >= 2 and weights[0][1] > 0:
             out["weight_change_180"] = 100 * (weights[-1][1] - weights[0][1]) / weights[0][1]
 
-    out["ed_visits_90"] = sum(e["setting"] == "emergency" and e["day_from_index"] >= -90 for e in encounters)
+    if "encounters" not in unavailable_feeds:
+        out["ed_visits_90"] = sum(e["setting"] == "emergency" and e["day_from_index"] >= -90 for e in encounters)
     discharges = [e["day_from_index"] for e in encounters
                   if e["setting"] == "inpatient" and -365 <= e["day_from_index"] < 0]
     if discharges:
@@ -153,12 +154,13 @@ def captured_documented_row(
         return {e["day_from_index"] for e in events if -365 <= e["day_from_index"] < 0}
 
     lab_days = days(labs)
-    out["lab_burst_14d"] = _burst(lab_days, 14)
     if "labs" not in unavailable_feeds:
+        out["lab_burst_14d"] = _burst(lab_days, 14)
         recent = sum(d >= -30 for d in lab_days)
         earlier = sum(-180 <= d < -30 for d in lab_days)
         out["lab_cadence_ratio"] = (recent + 0.5) / (earlier / 5 + 0.5)
-    out["cross_modal_burst_7d"] = _burst(
-        [*lab_days, *days(vitals), *days(encounters), *days(row["notes"])], 7
-    )
+    if not {"labs", "vitals", "encounters"}.intersection(unavailable_feeds):
+        out["cross_modal_burst_7d"] = _burst(
+            [*lab_days, *days(vitals), *days(encounters), *days(row["notes"])], 7
+        )
     return out

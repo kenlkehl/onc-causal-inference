@@ -38,6 +38,8 @@ own training feature configuration.
 from __future__ import annotations
 
 import hashlib
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -183,7 +185,7 @@ def merge_sentence_batches(batches: list):
 
 
 def merge_number_batches(batches: list):
-    """Merge one-patient ``NumberMentionBatch`` objects (templates in order of first appearance)."""
+    """Merge one-patient ``NumberMentionBatch`` objects (templates in stable lexical order)."""
 
     import torch
 
@@ -194,7 +196,7 @@ def merge_number_batches(batches: list):
             return None
         raise ValueError("per-patient encodings disagree on number batches")
     ref = batches[0].unique_embs
-    table, keys, maps = _merge_tables(batches, "unique_templates", sort=False)
+    table, keys, maps = _merge_tables(batches, "unique_templates", sort=True)
     parts: dict[str, list] = {k: [] for k in ("flat", "values", "pids", "pos", "nidx")}
     for p, b in enumerate(batches):
         if len(b.flat_emb_idx):
@@ -302,7 +304,7 @@ def precomputed_to(pre, device, *, keep_note_stream: bool = False, host_embeddin
     return dataclasses.replace(pre, **out)
 
 
-def merge_precomputed(parts: list):
+def merge_precomputed(parts: list, *, include_note_stream: bool = True):
     """One cohort's ``PrecomputedCohortFeatures`` from per-patient ones, in row order."""
 
     from oci.longitudinal.multimodal_pfn import PrecomputedCohortFeatures
@@ -318,7 +320,7 @@ def merge_precomputed(parts: list):
         sb_all=merge_sentence_batches([p.sb_all for p in parts]),
         sb_latest=merge_sentence_batches([p.sb_latest for p in parts]),
         nb=merge_number_batches([p.nb for p in parts]),
-        note_stream=concat_note_streams([p.note_stream for p in parts]),
+        note_stream=concat_note_streams([p.note_stream for p in parts]) if include_note_stream else None,
         x_note_meta=_cat([p.x_note_meta for p in parts]),
         note_ngrams=None if ngrams[0] is None else [g for n in ngrams for g in n],
         x_presence=_cat([p.x_presence for p in parts]),
@@ -380,18 +382,21 @@ class PatientEncodingCache:
         )
         return precomputed_to(pre, "cpu")
 
-    def cohort(self, inputs: CohortInputs, rows: list[dict[str, Any]], *, host_embeddings: bool = False):
+    def cohort(self, inputs: CohortInputs, rows: list[dict[str, Any]], *, host_embeddings: bool = False,
+               cached_only: bool = False):
         if inputs.spec.corpus_key != self.corpus:
             self.corpus, self.cache = inputs.spec.corpus_key, {}
         parts = []
         for row in rows:
             pid = row["patient_id"]
             if pid not in self.cache:
+                if cached_only:
+                    raise ValueError("Unrecognized patient in the resampled cohort")
                 self.cache[pid] = self.encode_patient(row)
             parts.append(self.cache[pid])
         from oci.longitudinal.model import MAXSIM_BLOCK
 
-        merged = merge_precomputed(parts)
+        merged = merge_precomputed(parts, include_note_stream=not cached_only)
         # Protect standard sealed runs too, including explicit-feature baselines.
         # Keep small tables resident for the ordinary fast path.
         host_embeddings = host_embeddings or any(
@@ -460,6 +465,8 @@ def _extract_extra_tabular(
     inputs: CohortInputs,
     *,
     small_p_fixes: bool = False,
+    bootstrap_rows: np.ndarray | None = None,
+    reference_levels: dict[str, str] | None = None,
 ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None, list[str], list[str]]:
     """Preprocess user-provided patient-level tabular covariates strictly on context rows."""
     tab_cols = list(inputs.tabular_cols)
@@ -470,6 +477,8 @@ def _extract_extra_tabular(
     pre = TabularPreprocessor(
         keep_presence_only_columns=bool(small_p_fixes),
         drop_reference_level=bool(small_p_fixes),
+        bootstrap_rows=bootstrap_rows,
+        reference_levels={} if reference_levels is None else reference_levels,
     )
     pre.fit(inputs.context, tab_cols, allow_empty=True)
     if not pre.feature_names:
@@ -636,6 +645,7 @@ class SparseTabularCausalPFNMethod:
         return self.featurizer.features(inputs)
 
     def predict(self, inputs: CohortInputs) -> list[CohortPrediction]:
+        self.model.check_outcome_type(inputs.outcome_type)
         X_ctx, X_q, M_ctx, M_q, names, sources = self.featurizer.features_with_metadata(
             inputs, small_p_fixes=bool(self.model.cfg.small_p_fixes)
         )
@@ -691,6 +701,7 @@ def multimodal_pfn_predictor(
     inference_batch_size: int | None = None,
     outcome_type: str = "binary",
     role_hints: np.ndarray | None = None,
+    bootstrap_rows: np.ndarray | None = None,
 ):
     """A ``predict(X_ctx, t_ctx, y_ctx, X_q)`` function for ``MultimodalTabularPFN``."""
 
@@ -725,6 +736,8 @@ def multimodal_pfn_predictor(
         otype = default_otype if outcome_type is None else normalize_outcome_type(outcome_type)
         hints = default_hints if role_hints is None else role_hints
         extra_kw: dict[str, Any] = {}
+        if bootstrap_rows is not None:
+            extra_kw["bootstrap_rows"] = bootstrap_rows
         if otype != "binary" or event_ctx is not None:
             extra_kw["outcome_type"] = otype
             extra_kw["event_ctx"] = tensor(event_ctx)
@@ -776,6 +789,16 @@ def multimodal_pfn_predictor(
     return predict
 
 
+@dataclass
+class _BootstrapFeatures:
+    """Private to one prediction call with fixed queries and one validated context."""
+
+    inputs: CohortInputs
+    references: dict[str, str] = field(default_factory=dict)
+    learned: tuple | None = None
+    rows: np.ndarray | None = None
+
+
 class MultimodalTabularPFNMethod:
     """``MultimodalTabularPFN``: explicit multimodal features plus learned temporal columns."""
 
@@ -783,7 +806,8 @@ class MultimodalTabularPFNMethod:
 
     def __init__(self, name: str, run_dir: str, *, checkpoint: str = "final", crossfit_folds: int = 5,
                  device: str | None = None, backbone: str | None = None, deterministic: bool = True,
-                 inference_batch_size: int | None = None, temporal_batch_size: int | None = None):
+                 inference_batch_size: int | None = None, temporal_batch_size: int | None = None,
+                 requested_outcome: str | None = None):
         from oci.longitudinal.multimodal_pfn import load_multimodal_pfn_run
         from oci.tabular_pfn.model import checkpoint_format_version
 
@@ -809,7 +833,9 @@ class MultimodalTabularPFNMethod:
         self.model, saved = load_multimodal_pfn_run(
             run, self.device, prefer_best=checkpoint == "best",
             backbone_override=None if backbone is None else _resolve(backbone),
+            **({"requested_outcome": requested_outcome} if requested_outcome is not None else {}),
         )
+        self._bootstrap: _BootstrapFeatures | None = None
         self.uses_note_stream = multimodal_pfn_uses_note_stream(self.model)
         # Keep the checkpoint's temporal batches unless explicitly overridden.
         # Different padding shapes in mixed precision can change learned columns.
@@ -845,6 +871,36 @@ class MultimodalTabularPFNMethod:
     def identity(self) -> dict[str, Any]:
         return dict(self._identity)
 
+    @contextmanager
+    def bootstrap_context(self, inputs: CohortInputs):
+        """Reuse patient-only encodings. Refit every context-dependent map."""
+        if self.crossfit_folds or self._bootstrap is not None:
+            raise ValueError("Bootstrap needs a single context and fixed queries")
+        self._bootstrap = _BootstrapFeatures(inputs)
+        previous = self.encodings.retain_patients
+        self.encodings.retain_patients = True
+        self.encodings.cache.clear()
+        try:
+            yield
+        finally:
+            self._bootstrap = None
+            self.encodings.cache.clear()
+            self.encodings.retain_patients = previous
+
+    def predict_resample(self, inputs: CohortInputs, rows: np.ndarray):
+        cache = self._bootstrap
+        if cache is None or cache.learned is None:
+            raise ValueError("First score the original context and check note retention")
+        base = cache.inputs.spec
+        if (inputs.spec.query_ids != base.query_ids
+                or inputs.spec.context_ids != tuple(base.context_ids[i] for i in rows)):
+            raise ValueError("Resampled patient IDs do not match the validated cohort")
+        cache.rows = rows
+        try:
+            return self.predict(inputs)
+        finally:
+            cache.rows = None
+
     def features_with_metadata(self, inputs: CohortInputs):
         """Explicit features (plus optional pre-structured tabular cols), masks, names, and Z."""
 
@@ -853,23 +909,44 @@ class MultimodalTabularPFNMethod:
         from oci.longitudinal.multimodal_pfn import assemble_explicit_features_from_precomputed
 
         notes_only = is_notes_only(inputs)
-        rows = cohort_rows(inputs)
-        pre = self.encodings.cohort(inputs, rows, host_embeddings=self.inference_batch_size is not None)
+        cache = self._bootstrap
+        indices = cache.rows if cache is not None else None
+        cfg = self.model.feature_cfg
+        if indices is None:
+            if cache is not None and cache.inputs is not inputs:
+                raise ValueError("Bootstrap context changed")
+            rows = cohort_rows(inputs)
+        else:
+            # The original cohort passed the hard retention gate. Resampling
+            # changes counts, never the text or retained units for a patient.
+            cfg = replace(cfg, min_chunk_retention=0.0)
+            rows = [{"patient_id": pid} for pid in (*inputs.spec.context_ids, *inputs.spec.query_ids)]
+        pre = self.encodings.cohort(
+            inputs, rows, host_embeddings=self.inference_batch_size is not None, cached_only=indices is not None
+        )
         n, total = inputs.n_ctx, len(rows)
-        report = cohort_feature_report(pre, self.model.feature_cfg)
-        if report is not None:
-            self.reports[inputs.spec.cohort_id] = report
+        if indices is None:
+            report = cohort_feature_report(pre, cfg)
+            if report is not None:
+                self.reports[inputs.spec.cohort_id] = report
         X_ctx, X_q, exp_names = assemble_explicit_features_from_precomputed(
-            pre, 0, n, n, total, self.model.feature_cfg, include_struct=not notes_only
+            pre, 0, n, n, total, cfg, include_struct=not notes_only, bootstrap_rows=indices
         )
         note_stream = pre.note_stream
         del pre
-        Z_ctx, Z_q = multimodal_pfn_learned_columns(
-            self.model, rows, note_stream, n, total - n, notes_only=notes_only,
-            uses_note_stream=self.uses_note_stream,
-        )
+        if indices is None:
+            Z_ctx, Z_q = multimodal_pfn_learned_columns(
+                self.model, rows, note_stream, n, total - n, notes_only=notes_only,
+                uses_note_stream=self.uses_note_stream,
+            )
+            if cache is not None:
+                cache.learned = Z_ctx, Z_q
+        else:
+            z, Z_q = cache.learned
+            Z_ctx = None if z is None else z[torch.as_tensor(indices, device=z.device)]
         X_tab_c, X_tab_q, M_tab_c, M_tab_q, tab_names, tab_sources = _extract_extra_tabular(
-            inputs, small_p_fixes=bool(self.model.tabular_head.cfg.small_p_fixes)
+            inputs, small_p_fixes=bool(self.model.tabular_head.cfg.small_p_fixes),
+            bootstrap_rows=indices, reference_levels=cache.references if cache is not None else None,
         )
         M_ctx: np.ndarray | None = None
         M_q: np.ndarray | None = None
@@ -910,9 +987,11 @@ class MultimodalTabularPFNMethod:
             inference_batch_size=self.inference_batch_size,
             outcome_type=outcome_type,
             role_hints=role_hints,
+            bootstrap_rows=self._bootstrap.rows if self._bootstrap is not None else None,
         )
 
     def predict(self, inputs: CohortInputs) -> list[CohortPrediction]:
+        self.model.tabular_head.check_outcome_type(inputs.outcome_type)
         X_ctx, X_q, Z_ctx, Z_q, M_ctx, M_q, names, sources = self.features_with_metadata(inputs)
         hints = _resolve_inputs_role_hints(inputs, names, sources)
         if Z_ctx is None:

@@ -73,7 +73,7 @@ before treatment assignment.** The text comes in one of two forms:
 
 Date filtering does not catch plan statements or copied-forward text that names
 the intended treatment in notes dated before the index date, nor a wrong index
-date; see [Pretreatment text](../README.md#pretreatment-text).
+date; see [Pretreatment text](text_discovery.md#pretreatment-text).
 
 The cohort is split into five outer folds, stratified jointly by treatment and
 outcome. Stage 1 and Stage 2 use the same folds. For each outer fold, the

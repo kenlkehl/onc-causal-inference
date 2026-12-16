@@ -154,7 +154,12 @@ def _digest(ep: dict) -> str:
     h = hashlib.sha256()
     for key in ("roles", "M", "t", "y"):
         h.update(np.ascontiguousarray(ep[key]).tobytes())
-    h.update(json.dumps(ep["meta"], sort_keys=True, default=str).encode())
+    # The separate role vector for a zero treatment coefficient did not
+    # exist when these hashes were recorded. Keep every original field.
+    meta = dict(ep["meta"])
+    baseline = np.asarray(meta.pop("baseline_roles"))
+    assert baseline.shape == ep["roles"].shape
+    h.update(json.dumps(meta, sort_keys=True, default=str).encode())
     return h.hexdigest()[:16]
 
 

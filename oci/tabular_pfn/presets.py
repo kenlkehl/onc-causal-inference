@@ -182,6 +182,8 @@ HASH_OMIT_AT_DEFAULT = {
         "role_hint_prob": 0.0,
     },
     "model": {
+        "ridge_precision": "original",
+        "attention_precision": "auto",
         "small_p_fixes": False,
         "small_p_em_min_features": 8,
         "enable_multi_outcome": False,

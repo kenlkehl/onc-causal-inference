@@ -13,7 +13,8 @@ import numpy as np
 
 from causal_programs import rmst
 from oci.tabular_pfn.presets import get_preset
-from oci.tabular_pfn.prior import PriorConfig, sample_tabular_study
+from oci.tabular_pfn.prior import PriorConfig
+from oci.tabular_pfn.program_prior import load_library, sample_library_study
 from oci.tabular_pfn.survival_curve import ENDS, CurveInputs
 from oci.tabular_pfn.training import selection_episode_seeds
 
@@ -63,7 +64,9 @@ def oracle_curves(eta, effect, params, times=ENDS):
     if params["pattern"] == "weibull":
         cumulative = r1[..., None] * scale * (t / scale) ** params["shape"]
     else:
-        cumulative = r1[..., None] * np.minimum(cut, t) + r2[..., None] * np.maximum(t - cut, 0.0)
+        cumulative = r1[..., None] * np.minimum(cut, t) + r2[..., None] * np.maximum(
+            t - cut, 0.0
+        )
     integral = np.stack(
         [rmst.arm_mean(score, shift, {**params, "horizon_days": h}) for h in t], axis=-1
     )
@@ -106,21 +109,17 @@ class Episode:
 
 
 def _library_source(seed, n, p, held_out):
-    study = sample_tabular_study(seed, n, num_features=p, prior=_prior(held_out))
-    meta = study["meta"]
-
-    def score(v):
-        if meta.get("outcome_type", "binary") == "binary":
-            v = np.clip(np.asarray(v, dtype=float), 1e-5, 1.0 - 1e-5)
-            return np.log(v) - np.log1p(-v)
-        if meta["outcome_type"] != "survival":
-            raise ValueError("Unsupported study for deriving structural scores")
-        return np.asarray(v, dtype=float)
-
-    base = score(study["true_y0"])
-    shift = score(study["true_y1"]) - base
-    eta = 2.5 * np.tanh(base / 3.0)
-    beta = 1.8 * np.tanh(shift / 1.8)
+    prior = _prior(held_out)
+    study = sample_library_study(
+        seed,
+        n,
+        library=load_library(prior.library_path),
+        prior=prior,
+        num_features=p,
+        include_conversion_effect=True,
+    )
+    eta, beta = rmst.structural_scores(study)
+    study.pop("_conversion_effect", None)
     return study, eta, beta
 
 
@@ -144,7 +143,7 @@ def _subgroup_source(rng, n):
     return study, eta, beta[high]
 
 
-def make_episode(split: str, index: int) -> Episode:
+def make_episode(split: str, index: int, *, randomized: bool = False) -> Episode:
     """Sample a fixed 5-year law, then censor the observations separately."""
     seed = episode_seed(split, index)
     held = split != "train"
@@ -157,6 +156,12 @@ def make_episode(split: str, index: int) -> Episode:
     else:
         source, eta, beta = _library_source(seed, n, p, held)
     x, m, a = (np.asarray(source[k], np.float32) for k in ("X", "M", "t"))
+    if randomized:
+        # Pair assignment regimes on the exact population, time law and noise.
+        # This stream is used for the development comparison only.
+        if split != "selection":
+            raise ValueError("Randomized comparator is selection-only")
+        a = np.random.default_rng([seed, 1931]).integers(2, size=n).astype(np.float32)
     if len(np.unique(a[:context])) < 2:
         raise ValueError(f"One-arm context for episode {seed}")
     meta = source["meta"]
@@ -169,11 +174,10 @@ def make_episode(split: str, index: int) -> Episode:
     )
     params["scale_days"] = float(np.exp(rng.uniform(np.log(120.0), np.log(3800.0))))
     params["change_day"] = float(np.exp(rng.uniform(np.log(45.0), np.log(950.0))))
-    if meta.get("is_null_hte", False):
-        # Include both exact nulls and common nonzero treatment coefficients.
-        # The latter can still give very different absolute time gains.
-        beta = np.full(n, params["homogeneous_log_hr"])
-    structure = "zero" if not np.any(beta) else "constant" if np.ptp(beta) < 1e-7 else "varying"
+    beta = rmst.structural_effect(beta, meta, params)
+    structure = (
+        "zero" if not np.any(beta) else "constant" if np.ptp(beta) < 1e-7 else "varying"
+    )
     ref = np.where(m[:context] > 0, np.nan, x[:context])
     censor_score = rmst.observed_censor_score(x, m, source.get("roles"), reference=ref)
     u, d = rmst.sample_followup(eta, beta, a, params, rng, censor_score=censor_score)
@@ -187,16 +191,31 @@ def make_episode(split: str, index: int) -> Episode:
         "source": meta["source"],
         "family": meta["family"],
         "structure": structure,
+        "randomized": randomized,
+        "hidden_common_cause": bool(
+            meta.get("n_hidden_common_causes", 0)
+            or meta.get("n_unmeasured", 0)
+            or meta.get("proxy_only", False)
+        )
+        and bool(np.ptp(source["true_propensity"]) > 0),
         "pattern": law,
         "censoring": dropout,
         "cutoff": ENDS[-1],
         "law": params,
     }
     data = CurveInputs(
-        x[:context], a[:context], u[:context], d[:context], x[context:], m[:context], m[context:]
+        x[:context],
+        a[:context],
+        u[:context],
+        d[:context],
+        x[context:],
+        m[:context],
+        m[context:],
     )
     sample = Episode(data, a[context:], u[context:], d[context:], s, r, info)
     if not held:
-        cutoff = int(rng.choice([180, 365, 730, 1095, 1825], p=[0.05, 0.1, 0.15, 0.1, 0.6]))
+        cutoff = int(
+            rng.choice([180, 365, 730, 1095, 1825], p=[0.05, 0.1, 0.15, 0.1, 0.6])
+        )
         sample = sample.at_cutoff(cutoff)
     return sample

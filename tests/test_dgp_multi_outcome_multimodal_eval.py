@@ -278,7 +278,8 @@ def test_rounds_tabular_multi_outcome_and_role_hints_roundtrip(tmp_path):
     model_dir.mkdir()
     model = _tiny_tabular_model()
     opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
-    save_tabular_checkpoint(model_dir / "checkpoint.pt", model, opt, 1, {}, PriorConfig())
+    save_tabular_checkpoint(model_dir / "checkpoint.pt", model, opt, 1, {},
+                            PriorConfig(continuous_outcome_prob=.25, survival_outcome_prob=.25))
     method = TabularPFNRawMethod("pfn_raw", str(model_dir), crossfit_folds=2, device="cpu", deterministic=False)
 
     preds = []
@@ -896,6 +897,12 @@ def test_heldout_bench_v2_multi_outcome_tabular_hints_blinding_and_reader(tmp_pa
         if sp.dgp in ("d00", "d01", "d02"):
             assert q["outcomes_by_draw"][sp.dgp] == inp.question["outcome"]
         assert "outcomes_by_draw" not in inp.question
+        if sp.outcome_type != "binary":
+            with monkeypatch.context() as patch:
+                custom = {**q, "outcomes_by_draw": {sp.dgp: "explicit draw endpoint"}}
+                patch.setattr(reader, "question", lambda *args: custom)
+                assert reader.inputs(sp).question["outcome"] == "explicit draw endpoint"
+                assert "outcomes_by_draw" in custom
         assert len(inp.tabular_cols) > 0
         # Verify ZERO forbidden prefixes leak into tabular_cols or hints
         assert not any(c.lower().startswith(FORBIDDEN_INPUT_PREFIXES) for c in inp.tabular_cols)

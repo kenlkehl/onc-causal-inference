@@ -167,7 +167,9 @@ def _make_mm_checkpoint(tmp_path: Path, *, multi_outcome: bool = True, rmst: boo
     run_dir = tmp_path / "mm_run"
     run_dir.mkdir(parents=True, exist_ok=True)
     mm.save_multimodal_pfn_checkpoint(
-        run_dir / "checkpoint.pt", model, None, None, 5, {}, PriorConfig()
+        run_dir / "checkpoint.pt", model, None, None, 5, {},
+        PriorConfig(continuous_outcome_prob=.25, survival_outcome_prob=.25,
+                    survival_estimand="rmst" if rmst else "log_hr") if multi_outcome else PriorConfig(),
     )
     return run_dir, model, bpath
 
@@ -762,7 +764,10 @@ def test_tabular_cli_predict_continuous_survival_and_role_hints(tmp_path):
     model = SparseTabularCausalPFN(_small_multi_cfg()).eval()
     run_dir = tmp_path / "tab_run"
     run_dir.mkdir()
-    save_tabular_checkpoint(run_dir / "checkpoint.pt", model, None, 5, {}, PriorConfig())
+    save_tabular_checkpoint(
+        run_dir / "checkpoint.pt", model, None, 5, {},
+        PriorConfig(continuous_outcome_prob=.25, survival_outcome_prob=.25),
+    )
 
     coh = _simulate_survival_cohort(n_ctx=120, n_q=30, p=8, seed=99)
     ctx_df = pd.DataFrame(coh["X_ctx"], columns=[f"f{i}" for i in range(8)])

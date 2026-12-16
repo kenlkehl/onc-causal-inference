@@ -3296,6 +3296,7 @@ class MMAIv23EpisodeStore:
             or getattr(prior, "survival_outcome_prob", 0.0) > 0.0
         ):
             from oci.tabular_pfn.prior import convert_study_outcome, sample_outcome_type
+            from .record_capture import utilization_censor_score
 
             otype = sample_outcome_type(prior, rng)
             if otype != "binary":
@@ -3312,7 +3313,7 @@ class MMAIv23EpisodeStore:
                     },
                     otype,
                     rng,
-                    censor_score=tl_all[:, 0] - np.log(12.),  # observed log1p(note count)
+                    censor_score=utilization_censor_score(tl_all[:, 0], eff_ctx),
                 )
                 y_ctx_np = conv["y"][:eff_ctx]
                 t0_q_np = conv["true_y0"][eff_ctx:]
@@ -3450,13 +3451,12 @@ def evaluate_on_v23(
 
     sq_cate, sq_zero, sq_arm, sq_risk, sq_prop = [], [], [], [], []
     ate_errs, within_rs = [], []
-    all_pred_ite, all_true_ite = [], []
     by_mode: dict[str, dict[str, list]] = {}
     by_obs: dict[str, dict[str, list]] = {}
     monitor_records = []
     from oci.evaluation.cate_metrics import CohortPrediction, CohortTruth, score_cohorts, summarize
     from oci.tabular_pfn.outcomes import (
-        cox_arm_log_hazard_centers, evaluation_scale, monitor_study_score, training_monitor_metrics,
+        cox_arm_log_hazard_centers, evaluation_scale, monitor_study_score, pooled_monitor_correlations, training_monitor_metrics,
     )
 
     harness_preds: list = []
@@ -3567,8 +3567,6 @@ def evaluate_on_v23(
         sq_risk.append(((pred_np[:, 0] - true_y0) ** 2 + (pred_np[:, 1] - true_y1) ** 2) * 0.5)
         sq_prop.append((pred_prop - true_prop) ** 2)
         ate_errs.append(float(pred_ite.mean() - true_ite.mean()) ** 2)
-        all_pred_ite.append(pred_ite)
-        all_true_ite.append(true_ite)
         cohort = f"study_{i:05d}"
         oscale = norm_s
         harness_truths[cohort] = CohortTruth(
@@ -3597,13 +3595,7 @@ def evaluate_on_v23(
             if w_r is not None:
                 b["wr"].append(w_r)
 
-    p_all = np.concatenate(all_pred_ite)
-    t_all = np.concatenate(all_true_ite)
-    pool_r = (
-        float(np.corrcoef(p_all, t_all)[0, 1])
-        if float(p_all.std()) > 1e-5 and float(t_all.std()) > 1e-5
-        else 0.0
-    )
+    pool_r, _ = pooled_monitor_correlations(monitor_records)
 
     def _summarize_buckets(bmap):
         out = {}

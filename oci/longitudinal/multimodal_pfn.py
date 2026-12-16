@@ -73,6 +73,10 @@ from oci.models.htr_number_summary import ChunkNumberSummary, HTR_NUMBER_FREQUEN
 from oci.tabular_pfn.distributed import SINGLE_PROCESS, TrainingGroup, training_session
 from oci.tabular_pfn.intervals import add_ci_arguments, ci_from_args
 from oci.tabular_pfn.model import (
+    ATTENTION_PRECISION_HELP,
+    ATTENTION_PRECISIONS,
+    RIDGE_PRECISION_HELP,
+    RIDGE_PRECISIONS,
     ZERO_INIT_TABULAR_PREFIXES,
     SparseTabularCausalPFN,
     TabularMemory,
@@ -892,6 +896,7 @@ def assemble_explicit_features_from_precomputed(
     cfg: ExplicitFeatureConfig,
     *,
     include_struct: bool = True,
+    bootstrap_rows: np.ndarray | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, list[str]]:
     """Assemble strictly context-fitted explicit multimodal features ``(X_ctx, X_q, names)``.
 
@@ -947,7 +952,9 @@ def assemble_explicit_features_from_precomputed(
         q_sb = slice_sentence_batch(pre.sb_all, q_start, q_end)
         # The rich preset's long records score sentences in blocks (same values, bounded memory).
         block = MAXSIM_BLOCK if cfg.note_chunk_stream else 0
-        centroids, _, _ = _fit_sentence_concepts(ctx_sb, cfg.sent_km_k, maxsim_block=block)
+        centroids, _, _ = _fit_sentence_concepts(
+            ctx_sb, cfg.sent_km_k, maxsim_block=block, bootstrap_rows=bootstrap_rows
+        )
         if centroids is not None and len(centroids) > 0:
             s_c = _project_sentence_maxsim(ctx_sb, centroids, block=block)
             s_q = _project_sentence_maxsim(q_sb, centroids, block=block)
@@ -974,7 +981,7 @@ def assemble_explicit_features_from_precomputed(
         ctx_nb = slice_number_mention_batch(pre.nb, ctx_start, ctx_end)
         q_nb = slice_number_mention_batch(pre.nb, q_start, q_end)
         n_c, n_q = fit_and_project_num_km(
-            ctx_nb, q_nb, cfg.num_km_k, tau=cfg.num_km_tau,
+            ctx_nb, q_nb, cfg.num_km_k, tau=cfg.num_km_tau, bootstrap_rows=bootstrap_rows,
             **({"gather_chunks": True} if cfg.note_chunk_stream else {}),
         )
         ctx_parts.append(n_c)
@@ -2012,6 +2019,7 @@ class MultimodalTabularPFN(nn.Module):
         outcome_type: str = "binary",
         event_ctx: torch.Tensor | None = None,
         role_hints: torch.Tensor | np.ndarray | None = None,
+        bootstrap_rows: np.ndarray | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, ArmScale, TabularMemory]:
         """Exact differentiable ``SparseTabularCausalPFN`` forward preserving gradients into ``Z``.
 
@@ -2353,7 +2361,7 @@ class MultimodalTabularPFN(nn.Module):
             cv_temp = F.softplus(head.log_cv_temp.float()) + 0.1
 
             lam_e = head.log_lam_e.float().exp().clamp(0.05, lam_hi)
-            loo_kw = head._loo_kwargs()
+            loo_kw = head._loo_kwargs(bootstrap_rows, n_ctx=n_ctx, device=X_exp_ctx.device)
             prop_fit, e_loo = _fit_ard_loo_cv_ridge(A_e, t_f, lam_e, cv_temp, **loo_kw)
             e_loo = e_loo.clamp(0.02, 0.98)
 
@@ -2714,30 +2722,13 @@ class MultimodalTabularPFN(nn.Module):
                 context = head._assemble_context(
                     ctx_slots, t_f, y_tok, scale, surv_feats=surv_feats, rmst_feats=rmst_extra_feats
                 )
-                attn_memories = []
-                use_bf16 = context.is_cuda and torch.cuda.is_bf16_supported()
                 use_ckpt = (
                     self.training
                     and torch.is_grad_enabled()
                     and (head.training or context.requires_grad)
                     and ((v5 and n_ctx > 1200) or (v4 and n_ctx > 4000))
                 )
-                with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_bf16):
-                    for i, layer in enumerate(head.study_layers):
-                        if use_ckpt:
-                            context = checkpoint(layer.slot_mix, context, use_reentrant=False)
-                        else:
-                            context = layer.slot_mix(context)
-                        memory = layer.sample_norm(context).transpose(0, 1)
-                        attn_memories.append(memory)
-                        if i + 1 < len(head.study_layers):
-                            if use_ckpt:
-                                context = checkpoint(
-                                    layer.sample_mix, context, memory, use_reentrant=False
-                                )
-                            else:
-                                context = layer.sample_mix(context, memory)
-                mem.attn_memories = attn_memories
+                mem.attn_memories = head._context_attention(context, checkpoint_layers=use_ckpt)
 
             # 8. Differentiable query scoring
             Zl_qs, Zl2_qs, Ml_qs = _apply_learned_standardize_diff(
@@ -3474,6 +3465,7 @@ def load_multimodal_pfn_run(
     *,
     prefer_best: bool = False,
     backbone_override: str | Path | None = None,
+    requested_outcome: str | None = None,
 ) -> tuple[MultimodalTabularPFN, dict]:
     """Load a trained ``MultimodalTabularPFN`` checkpoint cleanly for evaluation or resuming."""
     run_dir = Path(run_dir)
@@ -3485,9 +3477,10 @@ def load_multimodal_pfn_run(
     bpath = str(backbone_override or saved.get("backbone_path") or "")
     if not bpath:
         raise FileNotFoundError(f"Checkpoint {ckpt_path} has no valid backbone_path")
-    backbone, tokenizer = _load_frozen_backbone(bpath, device)
-
     tab_head = SparseTabularCausalPFN.from_checkpoint(saved, device, multimodal=True)
+    if requested_outcome is not None:
+        tab_head.check_outcome_type(requested_outcome)
+    backbone, tokenizer = _load_frozen_backbone(bpath, device)
 
     raw_model_cfg = saved.get("multimodal_pfn")
     if raw_model_cfg is None:
@@ -3869,16 +3862,14 @@ def _harness_summary(records: list[dict]) -> dict:
     return summarize(score_cohorts(preds, truths), n_boot=1000)
 
 
-def _record_censor_score(rows):
-    """Patient-local utilization in visible modalities, including structured-only views."""
-    def score(row):
-        notes = row.get("notes")
-        if notes:
-            return np.log1p(len(notes)) - np.log(12.)
-        counts = sum(len(row.get(k) or ()) for k in ("encounters", "labs", "vitals", "pros"))
-        return np.log1p(counts) - np.log(24.) if counts else 0.
+def _record_censor_score(rows, n_ctx=None, active_modalities=None):
+    """Use the same visible modalities for all patients, including zero counts."""
+    from .record_capture import utilization_censor_score
 
-    return np.asarray([score(row) for row in rows])
+    n = len(rows) if n_ctx is None else n_ctx
+    active = {"notes", "encounters", "labs", "vitals", "pros"} if active_modalities is None else set(active_modalities)
+    counts = [len(r.get("notes") or ()) for r in rows] if "notes" in active else np.zeros(len(rows))
+    return utilization_censor_score(np.log1p(counts), n, rows=rows, feeds=active)
 
 
 @torch.inference_mode()
@@ -4031,7 +4022,7 @@ def evaluate_multimodal_pfn(
                         },
                         ep_otype,
                         out_rng,
-                        censor_score=_record_censor_score(rows),
+                        censor_score=_record_censor_score(rows, context_size, prov.get("active_modalities")),
                     )
                     ep_t_ctx = torch.from_numpy(conv["t"][:context_size]).to(dev)
                     ep_y_ctx = torch.from_numpy(conv["y"][:context_size]).to(dev)
@@ -4078,7 +4069,7 @@ def evaluate_multimodal_pfn(
                         },
                         "rmst",
                         out_rng,
-                        censor_score=_record_censor_score(rows),
+                        censor_score=_record_censor_score(rows, context_size, prov.get("active_modalities")),
                     )
                     ep_otype = "rmst"
                     ep_t_ctx = torch.from_numpy(conv["t"][:context_size]).to(dev)
@@ -4791,6 +4782,8 @@ def train_multimodal_pfn(
                 settings["paraphrase_bank_sha256"] = sha_p
 
     settings["world_size"] = group.size
+    if group.primary:
+        _record_effective_prior(run_dir, prior, eval_context_size, library_sha=library_sha)
     group.sync_model(model)
 
     # Optional MMAI v23 long-note pan-cancer episode store (strictly TinyOncBERT-disjoint train_unseen)
@@ -5723,7 +5716,7 @@ def train_multimodal_pfn(
                                 },
                                 "rmst",
                                 mm_out_rng,
-                                censor_score=_record_censor_score(rows),
+                                censor_score=_record_censor_score(rows, n_ctx_ep, prov.get("active_modalities")),
                             )
                             mm_otype = "rmst"
                             mm_t_ctx = torch.from_numpy(conv["t"][:n_ctx_ep]).to(dev)
@@ -5780,7 +5773,7 @@ def train_multimodal_pfn(
                                 },
                                 mm_otype,
                                 mm_out_rng,
-                                censor_score=_record_censor_score(rows),
+                                censor_score=_record_censor_score(rows, n_ctx_ep, prov.get("active_modalities")),
                             )
                             mm_t_ctx = torch.from_numpy(conv["t"][:n_ctx_ep]).to(dev)
                             mm_y_ctx = torch.from_numpy(conv["y"][:n_ctx_ep]).to(dev)
@@ -6352,6 +6345,14 @@ def _build_parser(train_defaults: dict | None = None) -> argparse.ArgumentParser
     ev.add_argument("--output", default=None, type=Path)
     pred = sub.add_parser("predict", help="Predict effects from a multimodal PFN checkpoint")
     add_ci_arguments(pred)
+    pred.add_argument(
+        "--ridge-precision", choices=RIDGE_PRECISIONS,
+        help=RIDGE_PRECISION_HELP + " Defaults to the checkpoint setting.",
+    )
+    pred.add_argument(
+        "--attention-precision", choices=ATTENTION_PRECISIONS,
+        help=ATTENTION_PRECISION_HELP + " Defaults to the checkpoint setting.",
+    )
     pred.add_argument("--run-dir", type=Path, required=True)
     pred.add_argument("--context", type=Path, required=True, help="Labeled context Parquet")
     pred.add_argument("--queries", type=Path, required=True, help="Pretreatment query Parquet")
@@ -6497,6 +6498,36 @@ def _input_hashes(args: argparse.Namespace) -> dict:
     return out
 
 
+def _record_effective_prior(
+    run_dir: Path, prior: PriorConfig, eval_context_size: int, *, library_sha: str | None = None
+) -> None:
+    """Bind the resolved initialization or resume prior to the monitor metadata."""
+    path = run_dir / TRAIN_ARGS_FILE
+    record = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {
+        "run": {"eval_context_size": eval_context_size},
+    }
+    effective = json.loads(json.dumps(asdict(prior), allow_nan=False))
+    if "prior" in record:
+        # The checkpoint settings already verify the library bytes. A resume
+        # may mount the same file elsewhere. Keep the original path for provenance.
+        saved = dict(record["prior"])
+        saved_path = saved.pop("library_path", None)
+        current_path = effective.pop("library_path", None)
+        same_library = (
+            library_sha == record.get("effective_prior_library_sha256")
+            and (library_sha is not None or saved_path == current_path)
+        )
+        if saved != effective or not same_library:
+            raise ValueError(f"{path} disagrees with the effective training prior")
+        return
+    record["prior"] = effective
+    if library_sha is not None:
+        record["effective_prior_library_sha256"] = library_sha
+    temp = path.with_suffix(".json.tmp")
+    temp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    temp.replace(path)
+
+
 def _record_or_check_train_args(args: argparse.Namespace, preset: str | None, *, world_size: int = 1) -> None:
     """Write ``RUN_DIR/train_args.json`` for a new run; on resume, check it.
 
@@ -6593,6 +6624,8 @@ def _dispatch(args: argparse.Namespace, preset: str | None, group: TrainingGroup
             backbone_path=args.backbone_path, use_best=args.use_best, notes_only=args.notes_only,
             inference_batch_size=(args.batch_size or 128) if args.low_memory else None,
             temporal_batch_size=args.temporal_batch_size,
+            ridge_precision=args.ridge_precision,
+            attention_precision=args.attention_precision,
             outcome_type=args.outcome_type,
             treatment_col=args.treatment_col,
             outcome_col=args.outcome_col,

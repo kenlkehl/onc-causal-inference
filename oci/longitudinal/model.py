@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import inspect
 import math
 
+import numpy as np
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -1176,7 +1177,8 @@ def _project_sentence_maxsim(sent_batch, centroids, *, block: int = 0):
 
 
 @torch.no_grad()
-def _fit_sentence_concepts(ctx_sent, max_dim, *, max_pool=4096, n_iter=10, maxsim_block=0):
+def _fit_sentence_concepts(ctx_sent, max_dim, *, max_pool=4096, n_iter=10, maxsim_block=0,
+                           bootstrap_rows=None):
     """Unsupervised, permutation-invariant spherical k-means prototypes on context sentences.
 
     ``maxsim_block`` is :func:`_project_sentence_maxsim`'s ``block``.
@@ -1189,17 +1191,38 @@ def _fit_sentence_concepts(ctx_sent, max_dim, *, max_pool=4096, n_iter=10, maxsi
     # the ordinary path for candidate ranking, including near ties.
     if len(pool) <= MAXSIM_BLOCK:
         pool = pool.to(dev)
+    # Each unique passage contributes once in the original cohort. On a
+    # resample use its occurrence count relative to the same distinct
+    # patients represented once. Copied text alone adds no extra weight.
+    weights = None
+    if bootstrap_rows is not None:
+        first = np.unique(bootstrap_rows, return_index=True)[1]
+        distinct = torch.zeros(ctx_sent.num_patients, device=dev, dtype=torch.bool)
+        distinct[torch.as_tensor(first, device=dev)] = True
+        values = ctx_sent.flat_idx
+        once = values[distinct[ctx_sent.patient_ids]]
+        weights = (torch.bincount(values, minlength=len(pool)).float()
+                   / torch.bincount(once, minlength=len(pool)).clamp_min(1)).to(pool.device)
+
+    def center(p, w):
+        mean = p.mean(dim=0, keepdim=True) if w is None else (w[None, :] @ p) / w.sum()
+        return F.normalize(mean, p=2, dim=-1)
+
     if len(pool) > max_pool:
-        mean_v = F.normalize(pool.mean(dim=0, keepdim=True), p=2, dim=-1)
+        mean_v = center(pool, weights)
         # A host-resident embedding table needs only one distance per unique
         # sentence on the accelerator until we know which rows to cluster.
         dist = (1.0 - (pool @ mean_v.T).squeeze(-1)).to(dev)
         top = torch.topk(dist, max_pool, largest=True).indices
         pool = pool[top.to(pool.device)]
+        if weights is not None:
+            weights = weights[top.to(weights.device)]
     pool = pool.to(dev)
+    if weights is not None:
+        weights = weights.to(dev)
 
     k = min(max_dim, len(pool))
-    mean_v = F.normalize(pool.mean(dim=0, keepdim=True), p=2, dim=-1)
+    mean_v = center(pool, weights)
     first_idx = int((1.0 - (pool @ mean_v.T).squeeze(-1)).argmax().item())
     centroids = torch.empty((k, pool.shape[1]), device=pool.device, dtype=torch.float32)
     centroids[0] = pool[first_idx]
@@ -1213,7 +1236,7 @@ def _fit_sentence_concepts(ctx_sent, max_dim, *, max_pool=4096, n_iter=10, maxsi
         sims = pool @ centroids.T
         labels = sims.argmax(dim=1)
         new_c = torch.zeros_like(centroids)
-        new_c.index_add_(0, labels, pool)
+        new_c.index_add_(0, labels, pool if weights is None else pool * weights[:, None])
         norms = new_c.norm(dim=1, keepdim=True)
         empty = norms[:, 0] < 1e-6
         if empty.any():

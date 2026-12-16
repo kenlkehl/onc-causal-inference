@@ -1126,6 +1126,15 @@ class RichRecordsEpisodeStore:
             disabled = [] if capture is None else [
                 name for name, rate in capture.feeds.items() if rate[i] <= 0
             ]
+            # A partial feed with no observed outpatient visits cannot tell us
+            # the true denominator. Never consult the unobserved full record.
+            if capture is not None and (
+                capture.days[i] < 365 or capture.feeds["encounters"][i] < 1
+            ) and not any(
+                e["setting"] == "outpatient" and -365 <= e["day_from_index"] < 0
+                for e in row["encounters"]
+            ):
+                disabled.append("outpatient")
             visible = captured_documented_row(row, self.note_parts[idx, 0], unavailable_feeds=disabled)
             table[i] = [visible.get(name, np.nan) for name in columns]
         return table
@@ -1481,11 +1490,26 @@ class RichRecordsEpisodeStore:
             capture = draw_capture(self, sel, kept, capture_rng)
             kept = capture.notes
 
-        # Keep the event law independent of capture. For covariate-dependent dropout
-        # only, use the number of notes that actually remain in the patient's record.
+        rows = None
+        want_long = obs_mode in ("longitudinal", "longitudinal_documented")
+        want_doc = obs_mode in ("documented", "longitudinal_documented")
+
+        if want_long and (include_structured_rows or capture is not None):
+            rows = self.structured_event_rows(sel, kept)
+            if capture is not None:
+                capture.structured(rows, capture_rng)
+
+        # The event law is independent of practice capture. Dropout may depend
+        # on observed utilization, standardized on the context patients only.
         def censor_score():
+            from .record_capture import utilization_censor_score
+
             counts = self.note_lengths[sel] if kept is None else np.asarray([len(k) for k in kept])
-            return np.log1p(counts) - np.log(32.)
+            visible = rows
+            if want_long and visible is None and np.ptp(counts[:eff_ctx]) == 0:
+                # The uncaptured summaries path usually avoids decoding individual events.
+                visible = self.structured_event_rows(sel, kept)
+            return utilization_censor_score(np.log1p(counts), eff_ctx, rows=visible)
 
         if dgp.get("outcome_type", "binary") == "binary" and (
             continuous_outcome_prob > 0.0 or survival_outcome_prob > 0.0
@@ -1564,14 +1588,6 @@ class RichRecordsEpisodeStore:
         # 5. Expose only the selected structured records and/or documented extracts.
         revealed: list[str] = []
         rows_ctx = rows_q = None
-        want_long = obs_mode in ("longitudinal", "longitudinal_documented")
-        want_doc = obs_mode in ("documented", "longitudinal_documented")
-
-        if want_long and (include_structured_rows or capture is not None):
-            rows = self.structured_event_rows(sel, kept)
-            if capture is not None:
-                capture.structured(rows, capture_rng)
-
         lead_parts: list[np.ndarray] = []
         if want_doc:
             names = [self.documented_columns[j] for j in col_idx]
@@ -1593,7 +1609,8 @@ class RichRecordsEpisodeStore:
                 # disease absence. Match the inference preprocessor before masking.
                 for j, name in enumerate(revealed):
                     if name in CODE_PRESENCE_COLUMNS:
-                        doc_lead[:, j] = np.isfinite(doc_lead[:, j])
+                        observed = capture.feeds["encounters"] > 0
+                        doc_lead[observed, j] = np.isfinite(doc_lead[observed, j])
             else:
                 doc_lead = self.documented[np.ix_(sel, col_idx[cols])].astype(np.float32)
             doc_lead, eligible = _mask_documented(doc_lead, eff_ctx, rng)
@@ -1784,12 +1801,11 @@ def evaluate_on_rich(model, store: RichRecordsEpisodeStore, *, studies: int, con
     head = getattr(model, "tabular_head", model)
     device = head.centers.device
     sq_cate, sq_zero, sq_arm, sq_prop, ate_errs, n_ctxs = [], [], [], [], [], []
-    p_all, t_all = [], []
     by_obs: dict[str, list] = {}
     monitor_records = []
     skipped = 0
     from oci.tabular_pfn.outcomes import (
-        cox_arm_log_hazard_centers, evaluation_scale, mean_monitor_correlation, training_monitor_metrics,
+        cox_arm_log_hazard_centers, evaluation_scale, mean_monitor_correlation, pooled_monitor_correlations, training_monitor_metrics,
     )
 
     for i in range(int(studies)):
@@ -1846,15 +1862,12 @@ def evaluate_on_rich(model, store: RichRecordsEpisodeStore, *, studies: int, con
         sq_arm.append((arm - true_ite) ** 2)
         sq_prop.append((pl.float().sigmoid().cpu().numpy() - ep["true_prop_q"].float().cpu().numpy()) ** 2)
         ate_errs.append(float(pred_ite.mean() - true_ite.mean()) ** 2)
-        p_all.append(pred_ite)
-        t_all.append(true_ite)
         by_obs.setdefault(ep["meta"]["obs_mode"], []).append(monitor_records[-1])
     if was_training:
         model.train()
     if not sq_cate:
         return {"split": store.split, "studies": 0, "skipped": skipped, "cate_rmse": None}
-    pa, ta = np.concatenate(p_all), np.concatenate(t_all)
-    pool_r = float(np.corrcoef(pa, ta)[0, 1]) if pa.std() > 1e-5 and ta.std() > 1e-5 else 0.0
+    pool_r, _ = pooled_monitor_correlations(monitor_records)
 
     def rmse(chunks):
         return float(np.sqrt(np.mean(np.concatenate(chunks))))

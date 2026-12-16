@@ -70,12 +70,13 @@ def test_breslow_late_event_preserved_with_integer_days_and_wide_risk_scores():
     {"modifier_cols": ["event_time"]},
     {"confounder_cols": ["outcome_indicator"], "outcome_type": "survival"},
     {"confounder_cols": ["patient_id"]},
-    {"feature_cols": ["days_to_event"], "time_col": "days_to_event"},
+    {"feature_cols": ["days_to_event"], "time_col": "days_to_event", "outcome_type": "survival"},
 ])
 def test_label_leakage_blocked_even_with_explicit_names(tmp_path, kwargs):
     path = tmp_path / "context.parquet"
-    pq.write_table(pa.table({"event_time": [2], "event_indicator": [1], "outcome_indicator": [0]}), path)
-    model = SimpleNamespace(centers=torch.zeros(1), eval=lambda: None)
+    pq.write_table(pa.table({"event_time": [2], "days_to_event": [2], "event_indicator": [1],
+                             "outcome_indicator": [0]}), path)
+    model = SimpleNamespace(centers=torch.zeros(1), eval=lambda: None, check_outcome_type=lambda kind: None)
     with pytest.raises(ValueError, match="ID/label"):
         predict_tabular(model, path, path, tmp_path / "out.parquet", **kwargs)
     if "feature_cols" in kwargs:

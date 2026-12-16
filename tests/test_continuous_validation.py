@@ -101,6 +101,51 @@ def _truth(root, reader, specs):
     return load_tabular_truths(root / "tabular_oracle", specs, frozen_digest="x", verified_digest="x", reader=reader)
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_validation_checks_nested_model_and_baseline_assets(tmp_path, wrapped):
+    from types import SimpleNamespace
+
+    from oci.evaluation import outcome_validation as runner
+    from oci.evaluation.sealed_fm_methods import backbone_sha256
+    from oci.evaluation.sealed_methods import BaselineSuite
+
+    directory = tmp_path / "encoder"
+    directory.mkdir()
+    weights = directory / "model.safetensors"
+    specification = tmp_path / "baselines.json"
+    checkpoint = tmp_path / "net.pt"
+    for p in (weights, specification, checkpoint):
+        p.write_bytes(b"{}")
+    feature = SimpleNamespace(backbone_path=directory,
+                              identity=lambda: dict(backbone_sha256=backbone_sha256(directory)))
+    method = BaselineSuite("test", feature, str(specification), {"baselines": []}, runner._sha(specification))
+    if wrapped:
+        # A wrapper may put its own checkpoint alongside the wrapped identity.
+        base = method
+        identity = dict(base=base.identity(), checkpoint=str(checkpoint),
+                        checkpoint_sha256=runner._sha(checkpoint))
+        method = SimpleNamespace(base=base, identity=lambda: identity)
+    assets = runner._method_assets(method, {"name": "test", "spec": str(specification)})
+    frozen = SimpleNamespace(identities={"test": method.identity()})
+    record = json.loads(json.dumps(dict(input_files={}, method_assets={"test": assets})))
+    assert len(assets) == 2 + int(wrapped)
+
+    def verify():
+        runner._verify_finished_assets(frozen, record, None, {})
+
+    verify()
+    for path, label in ((weights, "backbone"), (specification, "spec"), (checkpoint, "checkpoint")):
+        if label == "checkpoint" and not wrapped:
+            continue
+        path.write_bytes(b"[]")  # same byte count, different digest
+        with pytest.raises(ValueError, match=f"{label} changed"):
+            verify()
+        path.write_bytes(b"{}")
+    record["method_assets"]["test"].pop()
+    with pytest.raises(ValueError, match="incomplete validation assets"):
+        verify()
+
+
 def test_continuous_tabular_export_and_score(tmp_path, val_env, monkeypatch):
     from oci.tabular_pfn.model import SparseTabularCausalPFN
     from oci.tabular_pfn.prior import PriorConfig
@@ -113,7 +158,8 @@ def test_continuous_tabular_export_and_score(tmp_path, val_env, monkeypatch):
     specs = reader.cohorts()
     assert len(specs) == 3
     model = SparseTabularCausalPFN(_small_multi_cfg(enable_rmst=True))
-    save_tabular_checkpoint(root / "checkpoint.pt", model, None, 1, {}, PriorConfig(survival_estimand="rmst"))
+    save_tabular_checkpoint(root / "checkpoint.pt", model, None, 1, {},
+                            PriorConfig(survival_estimand="rmst", continuous_outcome_prob=.25))
     pfn = TabularPFNRawMethod("pfn", str(root), device="cpu", deterministic=False)
     for spec in specs:
         x = reader.inputs(spec)
@@ -160,8 +206,17 @@ def test_continuous_tabular_export_and_score(tmp_path, val_env, monkeypatch):
         cv.score_validation("tabular", root, dest, references_only=True, n_boot=10, resume=True)
     design.write_bytes(original)
     assert set(result) == {"all", *continuous.NOISE}
-    assert set(result["all"]) == {"boosting_t", "ridge_t", "ridge_r", "arm_mean"}
+    assert set(result["all"]) == {"boosting_t", "ridge_t", "ridge_r", "arm_mean", "reference:zero"}
+    for section in result.values():
+        assert list(section)[:3] == ["boosting_t", "ridge_r", "reference:zero"]
     diag = json.loads((dest / "diagnostics.json").read_text())
+    comparisons = diag["comparisons"]
+    assert comparisons["primary_comparator"] == "boosting_t"
+    assert comparisons["reported_references"] == ["boosting_t", "ridge_r", "reference:zero"]
+    for name, diff in comparisons["method_minus_reference"]["arm_mean"].items():
+        assert diff["mean"] == pytest.approx(
+            diag["all"]["arm_mean"]["mean_cate_nrmse"] - diag["all"][name]["mean_cate_nrmse"]
+        )
     assert diag["all"]["reference:zero"]["mean_nrmse_minus_zero"] == 0
     assert diag["all"]["arm_mean"]["median_calibration_slope"] is None
     assert diag["all"]["ridge_t"]["draws"] == 3 and diag["all"]["ridge_t"]["clusters"] == 1
@@ -331,7 +386,8 @@ def test_continuous_writer_free_pilot(tmp_path, monkeypatch):
     report = cv.score_validation("multimodal", dst, dest, references_only=True, n_boot=10,
                                  arm="pilot", feature_cache=features)
     assert len(list((features / "cohorts").glob("*.npz"))) == len(specs)
-    assert set(report["all"]) == {"boosting_t", "ridge_t", "ridge_r", "arm_mean"}
+    assert set(report["all"]) == {"boosting_t", "ridge_t", "ridge_r", "arm_mean", "reference:zero"}
+    assert list(report["all"])[:3] == ["boosting_t", "ridge_r", "reference:zero"]
     reader.freeze()
     bundle = load_truths(dst, specs, frozen_digest="x", verified_digest="x", reader=reader)
     for spec in specs:

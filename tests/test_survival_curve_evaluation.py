@@ -22,7 +22,7 @@ def test_same_prefix_opposite_tails():
     assert np.allclose(benefit.means[:, :, : j + 1], harm.means[:, :, : j + 1])
     assert benefit.means[1, 1, -1] - benefit.means[1, 0, -1] > 98
     assert harm.means[1, 1, -1] - harm.means[1, 0, -1] < -105
-    for e in examples[:3]:
+    for e in examples[:4]:
         t = e.means[1, 1] - e.means[1, 0]
         assert t[ENDS.index(180)] == pytest.approx(-10.184, abs=0.001)
         assert abs(t[ENDS.index(365)]) < 1.0e-7
@@ -96,6 +96,21 @@ def test_metrics_keep_the_study_and_centered_errors_separate():
     assert out["centered_skill"] == 0.0 and out["within_slope"] is None
     # Paired resampling of a homogeneous error shift must have zero width.
     assert paired_rmse(np.full((4, 2), 2.0), np.full((4, 2), 3.0)) == [-1.0, -1.0, -1.0]
+
+
+def test_null_studies_report_spurious_variation_but_do_not_control_slope():
+    truth = np.zeros((2, 8, 2))
+    truth[0, :, 1] = np.arange(8)
+    truth[1, :, 1] = 1.e-7 * np.arange(8)
+    pred = truth * .5
+    pred[1, :, 1] = 50 * np.arange(8)
+    metrics = compare_effects(pred, truth, 1.)
+    assert metrics["n_varying"] == 1
+    assert metrics["centered_skill"] == pytest.approx(.75)
+    assert metrics["within_slope"] == pytest.approx(2.)
+    assert metrics["constant_truth_false_sd"] > 100
+    assert compare_effects(pred[1:], truth[1:], 1.)["centered_skill"] is None
+    assert paired_rmse(pred[:1], truth[:1]) is None
 
 
 def test_violation_checks_cover_decreased_rmst_and_increasing_slope():

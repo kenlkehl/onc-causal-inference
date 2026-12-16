@@ -74,7 +74,7 @@ def test_constant_risk_difference_and_zero_effect_are_null():
     assert out["rd_null_cate_rmse"] == pytest.approx(expected_rmse)
     assert out["rd_null_false_het_sd"] == pytest.approx(np.mean([pred_rd.std(), 0.0]))
     assert math.isnan(out["rd_non_null_cate_rmse"])
-    assert math.isnan(out["rd_within_study_cate_pearson"])
+    assert out["rd_within_study_cate_pearson"] is None
     assert out["rd_collapsed_studies"] == 0
 
 
@@ -164,7 +164,7 @@ def test_evaluate_tabular_keeps_structural_keys_and_adds_risk_difference_keys(mo
     def pooled(ids):
         return float(np.sqrt(np.mean([rows[c]["cate_mse"] for c in ids])))
 
-    # Historical keys: unchanged meaning (structural grouping, collapsed predictions dropped).
+    # Structural grouping uses the common scaled thresholds for ranking.
     assert ev["null_hte_cate_rmse"] == pytest.approx(pooled([c for c in cohorts if structural[c]]), rel=1e-5)
     assert ev["non_null_cate_rmse"] == pytest.approx(pooled([c for c in cohorts if not structural[c]]), rel=1e-5)
     assert ev["cate_rmse"] == pytest.approx(pooled(cohorts), rel=1e-5)

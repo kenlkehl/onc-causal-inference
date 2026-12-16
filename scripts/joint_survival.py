@@ -20,10 +20,8 @@ from oci.tabular_pfn.outcomes import sample_training_role_hints
 from oci.tabular_pfn.survival_curve import (
     ENDS,
     CurveInputs,
-    _arm_features,
-    _basis,
     curve_values,
-    interval_data,
+    fixed_channels,
 )
 from scripts.pilot_survival_curves import objective
 from scripts.survival_curve_data import _library_source, oracle_curves
@@ -33,36 +31,9 @@ BATCH = 12
 QUERY = 128
 
 
-def linked_inputs(data):
-    """The pilot's 21 fixed channels and its observed residual, all on CPU.
-
-    Compute the three PFN channels inside the graph at the current weights.
-    This function cannot access the simulated interventional labels.
-    """
-    c = data.checked()
-    exposure, failure = interval_data(
-        torch.from_numpy(c.days), torch.from_numpy(c.event)
-    )
-    e, d = exposure.numpy().astype(float), failure.numpy().astype(float)
-    ends = np.array(ENDS)
-    exits = ((c.days[:, None] <= ends) & (e > 0) & (c.event[:, None] == 0)).astype(
-        float
-    )
-    residual = d - e * (d.sum(0) / e.sum(0).clip(1e-8))
-    x, q = _basis(c, residual)
-    widths = np.diff((0, *ENDS))
-    tim = np.stack((ends / 365.0, np.log(ends / 365.0), widths / 90.0), axis=-1)
-    sets = []
-    for a in (0, 1):
-        use = c.treatment == a
-        sets.append(_arm_features(x[use], q, e[use], d[use], exits[use], widths))
-    static = np.stack(sets, axis=1)
-    calendar = np.broadcast_to(tim, (*static.shape[:-1], 3))
-    return (
-        c,
-        np.concatenate([calendar, static], axis=-1).astype(np.float32),
-        residual.sum(1),
-    )
+def linked_inputs(data, role_hints=None):
+    """Shared with the frozen diagnostic so their interval inputs agree."""
+    return fixed_channels(data, role_hints)
 
 
 def shared_channels(backbone, c, signal, role_hints=None):
@@ -162,8 +133,7 @@ def generate(task, prior):
     law = rmst.draw_parameters(rng, horizon=ENDS[-1])
     law["scale_days"] = float(np.exp(rng.uniform(np.log(120.0), np.log(3800.0))))
     law["change_day"] = float(np.exp(rng.uniform(np.log(45.0), np.log(950.0))))
-    if ep["meta"].get("is_null_hte", False) and np.any(beta):
-        beta = np.full(n + QUERY, law["homogeneous_log_hr"])
+    beta = rmst.structural_effect(beta, ep["meta"], law)
     roles = rmst._recompute_rmst_roles(
         ep["roles"],
         constant_coefficient=np.ptp(beta) < 1e-7,
@@ -198,7 +168,7 @@ def generate(task, prior):
 
 
 def signature(ep):
-    """Audit the exact observed arrays, labels and hints across the three fits."""
+    """Audit the exact observed arrays, labels and hints across all fits."""
     h = hashlib.sha256()
     for k in (
         "X",
@@ -273,6 +243,15 @@ def study_loss(net, ep):
             "days": put(ep["days"][n:]),
             "survival": put(ep["survival"]),
             "rmst": put(ep["means"]),
+            "support": put(
+                np.asarray(ENDS)
+                <= min(
+                    ep["meta"]["horizon_days"],
+                    *(np.max(ep["days"][:n][ep["t"][:n] == a]) for a in (0, 1)),
+                )
+            )
+            .bool()
+            .expand(QUERY, -1),
         }
         loss, terms = objective(net.mode, raw, labels)
         return loss, terms["benefit"].detach()
@@ -314,7 +293,7 @@ class JointPFN(nn.Module):
         if self.head is None:
             raise ValueError("Scalar model requires a horizon")
         return self.head(
-            linked_features(self.backbone, linked_inputs(data), role_hints)
+            linked_features(self.backbone, linked_inputs(data, role_hints), role_hints)
         )
 
     def predict_means(self, data, role_hints=None):

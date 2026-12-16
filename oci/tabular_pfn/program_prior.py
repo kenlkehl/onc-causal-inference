@@ -663,6 +663,7 @@ def sample_library_study(
     library: Library,
     prior: PriorConfig,
     num_features: int | None = None,
+    include_conversion_effect: bool = False,
 ) -> dict:
     """One study from the library's hierarchy, in ``sample_tabular_study``'s format.
 
@@ -681,7 +682,8 @@ def sample_library_study(
     if kind == "macro":
         family = library.legacy_macros[obj]
         p = legacy_feature_count(rng, num_features, prior)
-        study = sample_legacy_family(family, n_total, p, prior, rng)
+        study = sample_legacy_family(family, n_total, p, prior, rng,
+                                     include_conversion_effect=include_conversion_effect)
         meta = dict(study["meta"])
         meta.update(source="legacy", macro=obj, library_sha256=library.sha256)
         meta.setdefault("p", int(study["X"].shape[1]))
@@ -703,7 +705,8 @@ def sample_library_study(
         from .prior import convert_study_outcome
 
         study = convert_study_outcome(study, "rmst", rng)
-    study.pop("_conversion_effect", None)
+    if not include_conversion_effect:
+        study.pop("_conversion_effect", None)
     return study
 
 

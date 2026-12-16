@@ -19,6 +19,27 @@ PROFILES = ("referral", "ambulatory", "fragmented", "limited_feeds")
 _FEEDS = ("labs", "vitals", "encounters", "pros")
 
 
+def utilization_censor_score(log_notes, n_ctx, *, rows=None, feeds=_FEEDS):
+    """Choose one visible utilization measure and fit its scale on context only.
+
+    A zero is an observed count. When context note counts are constant or notes
+    are disabled, use visible structured events for the entire study if supplied.
+    No variation in either measure gives neutral dropout scores.
+    """
+    values = np.asarray(log_notes, dtype=np.float64)
+    if values.ndim != 1 or not 0 < n_ctx <= values.size or not np.isfinite(values).all():
+        raise ValueError("Expected finite log note counts with a nonempty context")
+    if np.ptp(values[:n_ctx]) == 0 and rows is not None:
+        if len(rows) != len(values):
+            raise ValueError("Expected one visible record per patient")
+        keys = tuple(k for k in _FEEDS if k in feeds)
+        values = np.log1p([sum(len(r.get(k) or ()) for k in keys) for r in rows])
+    ref = values[:n_ctx]
+    if np.ptp(ref) == 0:
+        return np.zeros_like(values)
+    return (values - ref.mean()) / ref.std()
+
+
 @dataclass
 class Capture:
     profile: str

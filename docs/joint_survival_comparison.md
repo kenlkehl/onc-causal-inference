@@ -1,4 +1,11 @@
-# Joint comparison of the tabular survival models
+# Three-arm survival pilot with pretrained interval heads
+
+This report describes the experiment at revision `ee75d7c`. The temporal
+models received additional pretraining and a different observation model
+and loss from the scalar PFN. Its results cannot identify the effect of
+predicting curves or establish superiority of scalar RMST.
+The [four-arm experiment](matched_survival_comparison.md) isolates those
+changes and supplies the current training commands.
 
 The question is whether adding survival curves changes a shared model’s ability
 to estimate treatment effects for binary events, continuous measurements and
@@ -87,8 +94,8 @@ deviation, binary errors use risk differences and native survival errors are
 fractions of each study’s horizon.
 
 The survival library panel reuses the same 125 studies from the original
-pilot. For each of four horizons, every method sees follow-up limited at that
-horizon. The summary reports days gained, arm error, curve accuracy,
+pilot. The primary RMST comparison caps follow-up at each requested horizon.
+The separate early-harm diagnostic also tests longer observation windows. The summary reports days gained, arm error, curve accuracy,
 within-study correlation and calibration slope. It also separates studies
 with at least ten patients still at risk per arm from those where one arm has
 exhausted follow-up. Additional randomized two-group studies expose sign
@@ -133,14 +140,19 @@ direct (−0.46 to +1.23). Before joint training its two-year error had been
 matched direct head or the initial curve head. Both temporal heads
 received additional survival training before this comparison.
 
-**Early effects need a separate check.** In 24 randomized simulations with
+**Early effects need a separate check.** The archived main timing panel
+has cutoffs of 365, 730 and 1,825 days for this case. The day-180 observation
+window comes from a separate truncation check. In 24 randomized simulations with
 early harm followed by benefit, treatment cost 10.2 days of survival on
 average through day 180. With follow-up capped there, the curve estimated
 2.6 days lost. With two years of records, it estimated 2.2 days gained over
 the same first 180 days. The direction was correct in 42 of 48 study–fit
 pairs using the shorter records and 8 of 48 using the longer ones. The
 scalar model, which uses records through the requested horizon, estimated
-9.2 days lost and got the direction right in all 48 pairs. Everyone was
+9.2 days lost and got the direction right in all 48 pairs. Only the
+180-day observation window gives both models the same information in
+this comparison. The scalar estimator truncates later records at day 180
+by construction. Everyone was
 followed until failure or the administrative cutoff. This example tests
 timing separately from differential censoring.
 
@@ -156,49 +168,36 @@ continues to use scalar RMST. Performance from random initialization, over
 a full training run, with multimodal inputs and on real patient records
 remains open.
 
-## Reproduce the comparison
+## Recheck early harm with the archived fits
 
-Run in the project environment from the repository root. Use trusted local
-checkpoints. Repeating a training command continues compatible partial fits.
-The original training directory is read-only input to these commands.
+The following command uses the 24 timing simulations. It verifies that
+the first 180 days are identical across observation windows before evaluating
+either fit. Each reported count is out of 48 study–fit pairs.
+Set `R` to the original three-arm experiment directory.
 
 ```bash
-export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
-export PYTORCH_ALLOC_CONF=expandable_segments:True
-B=artifacts/profiling/structural_round_01_20261216/checkpoints/step1000.pt
-H=artifacts/survival_curve_pilot_20261216/models
-R=artifacts/joint_survival_reproduction
-torchrun --standalone --nproc-per-node=8 -m scripts.train_joint_survival \
-    --backbone "$B" --heads "$H" --out "$R/fits" --steps 400 --replicates 0 1
-torchrun --standalone --nproc-per-node=8 -m scripts.evaluate_joint_survival \
-    --backbone "$B" --heads "$H" --fits "$R/fits" --out "$R/evaluation" \
-    --step 400 --replicates 0 1
-python -m scripts.summarize_joint_survival "$R/evaluation" --output "$R/summary.json"
-python -m pytest -q tests/test_joint_survival.py
+python -m scripts.check_survival_timing --allow-historical \
+  --checkpoints "$R/fits/rep0/curve/step400.pt" "$R/fits/rep1/curve/step400.pt"
 ```
 
-Omitting `--heads` in both commands initializes two new, matched temporal
-heads. Use a fresh output directory. The shared PFN and optimizer still
-start from the checkpoint supplied via `--backbone`.
+The archived encoder combines event residuals across the whole observation
+window and allows attention to later intervals. Replaying these weights
+requires an explicit flag and the recorded encoder digest. For new
+training and evaluation, use the [matched protocol](matched_survival_comparison.md).
 
 ## Using one fitted curve checkpoint
 
-The checkpoint stores the shared model and its matching survival head.
-Load them together. For a patient profile, each call takes one labeled
-context cohort with its own endpoint. The same weights can serve all three
-types of study. The example assumes the tables have been prepared as in
-the [curve prediction guide](survival_curve_pilot.md).
+This example uses the archived model with its original settings. The current
+native curve checkpoints use the same loader without `allow_historical`.
+Each call takes a labeled context cohort for one endpoint.
 
 ```python
 from pathlib import Path
 from oci.tabular_pfn.cli import predict_tabular
-from oci.tabular_pfn.survival_curve import CurvePilotPFN
-from scripts.train_joint_survival import read_model
+from scripts.predict_survival_curves import load_curve_model
 
-path = Path("artifacts/joint_survival_reproduction/fits/rep0/curve/step400.pt")
-net, _ = read_model(path, "cuda", expect="curve")
-model = CurvePilotPFN(net.backbone, net.head).eval()
-
+path = Path("artifacts/joint_survival_20261216/fits/rep0/curve/step400.pt")
+model = load_curve_model(path, "cuda", allow_historical=True)
 for kind in ("binary", "continuous"):
     predict_tabular(
         model.backbone, f"{kind}_context.parquet", "queries.parquet",

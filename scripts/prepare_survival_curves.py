@@ -35,12 +35,22 @@ SOURCES = (
     "scripts/survival_curve_data.py",
     "oci/tabular_pfn/program_prior.py",
     "oci/tabular_pfn/model.py",
+    "oci/tabular_pfn/ridge.py",
     "oci/tabular_pfn/prior.py",
     "oci/tabular_pfn/presets.py",
     "causal_programs/rmst.py",
     ROUND01_LIBRARY,
 )
-ARRAYS = ("features", "treatment", "days", "event", "survival", "rmst", "at_risk")
+ARRAYS = (
+    "features",
+    "treatment",
+    "days",
+    "event",
+    "survival",
+    "rmst",
+    "at_risk",
+    "support",
+)
 
 
 def digest(path: Path):
@@ -68,7 +78,10 @@ def load_backbone(path: Path, device: str):
     # Input must be a trusted project checkpoint, including its optimizer metadata.
     ckpt = torch.load(path, map_location="cpu", weights_only=False)
     prior = ckpt["prior"]
-    if prior.get("survival_estimand") != "rmst" or prior.get("continuous_outcome_prob", 0.0) <= 0:
+    if (
+        prior.get("survival_estimand") != "rmst"
+        or prior.get("continuous_outcome_prob", 0.0) <= 0
+    ):
         raise ValueError("Expected a mixed binary, continuous and RMST checkpoint")
     model = SparseTabularCausalPFN.from_checkpoint(ckpt, device).eval()
     return model.requires_grad_(False)
@@ -98,6 +111,7 @@ def _encode(model, episode):
         episode.survival,
         episode.restricted,
         at_risk,
+        followup_support(episode.observed, np.asarray(ENDS))[0].min(0) > 0,
     )
 
 
@@ -153,7 +167,7 @@ def prepare(model, output: Path, backbone_sha256: str, split: str, n: int):
             rows.append(_encode(model, ep))
             metas.append(ep.meta)
         arrays = {
-            k: np.asarray(v, dtype=np.float32)
+            k: np.asarray(v, dtype=bool if k == "support" else np.float32)
             for k, v in zip(ARRAYS, zip(*rows, strict=True), strict=True)
         }
         if not all(np.isfinite(x).all() for x in arrays.values()):
@@ -163,9 +177,19 @@ def prepare(model, output: Path, backbone_sha256: str, split: str, n: int):
         with temp.open("wb") as fp:
             np.savez(fp, **arrays)
         temp.replace(path)
-        data["blocks"].append({"file": path.name, "sha256": digest(path), "studies": metas})
+        data["blocks"].append(
+            {"file": path.name, "sha256": digest(path), "studies": metas}
+        )
         atomic_json(manifest, data)
-        print(split, end, "of", n, "elapsed", round(time.monotonic() - start, 1), flush=True)
+        print(
+            split,
+            end,
+            "of",
+            n,
+            "elapsed",
+            round(time.monotonic() - start, 1),
+            flush=True,
+        )
     return data
 
 
@@ -196,7 +220,9 @@ def read_split(output: Path, split: str, count: int | None = None):
         raise ValueError("Invalid encoded shape")
     studies = [meta for b in data["blocks"] for meta in b["studies"]][:count]
     fingerprint = hashlib.sha256(
-        json.dumps([b["sha256"] for b in data["blocks"][: len(parts)]], sort_keys=True).encode()
+        json.dumps(
+            [b["sha256"] for b in data["blocks"][: len(parts)]], sort_keys=True
+        ).encode()
     ).hexdigest()
     return arrays, studies, {**cfg, "studies": count, "data_sha256": fingerprint}
 

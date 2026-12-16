@@ -1,4 +1,4 @@
-"""Approximate patient-level confidence intervals from paired context resampling.
+"""Patient-level sampling-variability intervals from paired context resampling.
 
 The unit is an independent context patient. The query and pretrained weights
 stay fixed. No knowledge of query outcomes or counterfactuals is needed.
@@ -9,6 +9,7 @@ bias, confounding, censoring assumptions, or extrapolation.
 from __future__ import annotations
 
 import argparse
+from decimal import Decimal, InvalidOperation
 import tempfile
 import warnings
 from collections.abc import Callable
@@ -42,7 +43,10 @@ class BootstrapCI:
                 stacklevel=2,
             )
 
-    def indices(self, treatment: np.ndarray, fold: int):
+    @staticmethod
+    def validate(treatment: np.ndarray, fold: int = 0):
+        if not isinstance(fold, (int, np.integer)) or isinstance(fold, (bool, np.bool_)) or fold < 0:
+            raise ValueError("Expected a nonnegative integer fold")
         t = np.asarray(treatment)
         if t.ndim != 1 or not np.isin(t, [0, 1]).all():
             raise ValueError(
@@ -53,12 +57,16 @@ class BootstrapCI:
             raise ValueError(
                 "Bootstrap requires at least two context patients per arm in every split"
             )
+        return arms
+
+    def indices(self, treatment: np.ndarray, fold: int):
+        arms = self.validate(treatment, fold)
         # Use a stream separate from cohort selection and fold assignment.
         rng = np.random.default_rng(
             np.random.SeedSequence(self.seed, spawn_key=(fold,))
         )
         for _ in range(self.resamples):
-            index = np.empty(len(t), dtype=np.int64)
+            index = np.empty(len(treatment), dtype=np.int64)
             for rows in arms:
                 index[rows] = rng.choice(rows, len(rows), replace=True)
             yield index
@@ -69,7 +77,7 @@ def add_ci_arguments(parser: argparse.ArgumentParser, *, curves: bool = False):
     group.add_argument(
         "--ci-resamples",
         type=int,
-        help="Enable approximate paired context bootstrap CIs (e.g. 1000)",
+        help="Estimate sampling variability by paired context resampling (e.g. 1000). No correction for bias or guarantee of causal coverage.",
     )
     group.add_argument(
         "--ci-level", type=float, help="Nominal confidence level (default 0.95)"
@@ -98,6 +106,25 @@ def ci_from_args(args) -> BootstrapCI | None:
     )
 
 
+def patient_id_key(value):
+    """Comparison key only. Keep the original Arrow identifier in the output."""
+    text = str(value).strip()
+    if value is None or not text or text.lower() in {"nan", "nat", "none", "<na>"}:
+        raise ValueError("Patient IDs must be present, unique and nonempty")
+    # Unify Arrow integer and floating-point IDs and mixed CSV/Parquet types.
+    # Text IDs with leading zeroes retain their spelling.
+    if not (isinstance(value, str) and len(text) > 1 and text[0] == "0" and text[1].isdigit()):
+        try:
+            number = Decimal(text)
+        except InvalidOperation:
+            pass
+        else:
+            if not number.is_finite():
+                raise ValueError("Patient IDs must be finite")
+            return number
+    return text
+
+
 def arm_support(treatment, followup, horizon):
     """Numbers observed and event-free immediately before a direct RMST horizon."""
     return np.array(
@@ -107,7 +134,7 @@ def arm_support(treatment, followup, horizon):
 
 def append_intervals(table: pa.Table, ci: BootstrapCI, columns: dict[str, np.ndarray]):
     """Retain prediction columns and encode unsupported bounds as actual nulls."""
-    method = "paired_stratified_context_percentile"
+    method = "patient_lopo_stratified_percentile_sampling_variability"
     for name, value, dtype in [
         ("ci_method", method, pa.string()),
         ("ci_level", ci.level, pa.float64()),
@@ -121,7 +148,7 @@ def append_intervals(table: pa.Table, ci: BootstrapCI, columns: dict[str, np.nda
         table = table.append_column(
             "band_method",
             pa.repeat(
-                pa.scalar("max_abs_standardized_supported_landmarks"), len(table)
+                pa.scalar("two_sided_standardized_percentile_extrema"), len(table)
             ),
         )
     for name, values in columns.items():
@@ -144,7 +171,12 @@ def _workspace(shape):
         yield np.empty(shape, dtype=np.float64)
     else:
         with tempfile.TemporaryFile() as f:
-            yield np.memmap(f, mode="w+", dtype=np.float64, shape=shape)
+            data = np.memmap(f, mode="w+", dtype=np.float64, shape=shape)
+            try:
+                yield data
+            finally:
+                # The contents are scratch space. No views escape this context.
+                data._mmap.close()
 
 
 def _limits(draws, original, support, low, high, ci):
@@ -156,13 +188,19 @@ def _limits(draws, original, support, low, high, ci):
     if ci.simultaneous:
         sd = draws.std(axis=0, ddof=1)
         good &= sd > 0
-        # One critical value per patient and estimand across supported times.
-        # Reuse the same bootstrap SE across draws, without an inner bootstrap.
-        scaled = np.abs(draws - original) / np.where(good, sd, 1.0)
-        maximum = np.where(good, scaled, 0.0).max(axis=-1)
-        critical = np.quantile(maximum, ci.level, axis=0)
-        radius = critical[:, None] * sd
-        bounds.update(band_lower=original - radius, band_upper=original + radius)
+        # Use the same two percentile tails for each point and the extrema
+        # over time. A draw's minimum (maximum) is at most (at least) each
+        # included coordinate, even for asymmetric or shifted distributions.
+        scaled = (draws - original) / np.where(good, sd, 1.0)
+        valid = good.any(axis=-1)
+        minimum = np.where(good, scaled, np.inf).min(axis=-1)
+        maximum = np.where(good, scaled, -np.inf).max(axis=-1)
+        lower = np.quantile(np.where(valid, minimum, 0.0), tail, axis=0)
+        upper = np.quantile(np.where(valid, maximum, 0.0), 1.0 - tail, axis=0)
+        bounds.update(
+            band_lower=np.minimum(lo, original + lower[:, None] * sd),
+            band_upper=np.maximum(hi, original + upper[:, None] * sd),
+        )
     return {k: np.where(good, np.clip(v, low, high), np.nan) for k, v in bounds.items()}
 
 
@@ -184,6 +222,7 @@ def paired_intervals(
     with survival probability and restricted mean days as the last axis.
     Every call must recondition the model on the indexed *context* only.
     """
+    ci.validate(treatment, fold)
     if outcome == "binary":
         specs = [(("risk_control", "risk_treated", "risk_difference"), 1.0, 1.0)]
     elif outcome == "continuous":
@@ -199,9 +238,8 @@ def paired_intervals(
         ):
             raise ValueError("Supply positive finite horizons in days")
         at_risk = np.asarray(at_risk)
-        if at_risk.shape != (2, len(days)) or not np.all(
-            np.isfinite(at_risk) & (at_risk >= 0)
-        ):
+        if (at_risk.shape != (2, len(days)) or at_risk.dtype.kind not in "ifu"
+                or not np.all(np.isfinite(at_risk) & (at_risk >= 0) & (at_risk == np.floor(at_risk)))):
             raise ValueError("Supply arm-specific at-risk counts for each horizon")
         if outcome == "curve":
             specs = [
@@ -235,12 +273,27 @@ def paired_intervals(
         raise ValueError(f"Expected finite arm predictions with shape {shape}")
     support = np.ones((2, h), bool) if at_risk is None else np.asarray(at_risk) > 0
     n = len(point)
-    output = {"ci_degenerate": np.zeros((n, h), dtype=bool)}
+    output = {
+        "ci_degenerate": np.zeros((n, h), dtype=bool),
+        "ci_context_size": np.full((n, h), len(treatment), dtype=np.int64),
+    }
     if outcome == "rmst":
         for i, arm in enumerate(("control", "treated")):
             output["ci_at_risk_" + arm] = np.full(n, at_risk[i, 0], dtype=np.int64)
-    # One model evaluation per draw serves every query, arm, and landmark.
-    with _workspace((ci.resamples, *shape)) as raw:
+    sides = ("ci_lower", "ci_upper") + (("band_lower", "band_upper") if ci.simultaneous else ())
+    for names, _, _ in specs:
+        for name in names:
+            for side in sides:
+                output[f"{name}_{side}"] = np.full((n, h), np.nan)
+    if not support.any():
+        return {key: values.ravel() for key, values in output.items()}
+
+    # Keep the replicates for a tile of patients together on disk. Each
+    # prediction still writes one contiguous slice per tile, once per draw.
+    block = min(n, max(1, _WORK_BYTES // (8 * ci.resamples * h * 2 * len(specs) * 5)))
+    tiles = (n + block - 1) // block
+    block = (n + tiles - 1) // tiles
+    with _workspace((tiles, ci.resamples, block, 2, h, len(specs))) as raw:
         for b, index in enumerate(ci.indices(treatment, fold)):
             try:
                 row = np.asarray(predict(index))
@@ -252,15 +305,17 @@ def paired_intervals(
                 raise ValueError(
                     f"Context bootstrap failed on draw {b + 1} of {ci.resamples}: {exc}"
                 ) from exc
-            raw[b] = row
+            values = row.reshape(n, 2, h, len(specs))
+            for tile, start in enumerate(range(0, n, block)):
+                part = values[start:start + block]
+                raw[tile, b, :len(part)] = part
 
-        draws = raw.reshape(ci.resamples, n, 2, h, len(specs))
         point = point.reshape(n, 2, h, len(specs))
-        block = max(1, _WORK_BYTES // (8 * ci.resamples * h * 5))
-        for start in range(0, n, block):
+        for tile, start in enumerate(range(0, n, block)):
             sl = slice(start, start + block)
+            draws = raw[tile, :, :min(block, n - start)]
             for j, (names, cap, multiplier) in enumerate(specs):
-                v, p = draws[:, sl, :, :, j], point[sl, :, :, j]
+                v, p = draws[:, :, :, :, j], point[sl, :, :, j]
                 for a, name in enumerate(names):
                     if a < 2:
                         samples, estimate = v[:, :, a], p[:, a]
@@ -278,7 +333,5 @@ def paired_intervals(
                     )
                     for suffix, values in bounds.items():
                         key = f"{name}_{suffix}"
-                        if key not in output:
-                            output[key] = np.empty((n, h))
                         output[key][sl] = values
     return {k: v.ravel() for k, v in output.items()}

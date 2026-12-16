@@ -37,7 +37,7 @@ from scripts.survival_curve_data import limit_context
 def scalar_pfn(model, data, horizon):
     """Usual direct RMST input, exposed to exactly the recorded follow-up."""
     c = data.checked()
-    u, d = normalize_rmst_followup(data.days, data.event, horizon)
+    u, d = normalize_rmst_followup(c.days, c.event, horizon)
     device = next(model.parameters()).device
 
     def put(v):

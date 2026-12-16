@@ -1,4 +1,8 @@
-# A two-treatment survival curve pilot for the tabular PFN
+# Frozen-backbone survival curve diagnostic
+
+For the shared PFN trained across all three outcomes, see the
+[matched survival experiment](matched_survival_comparison.md).
+This page describes the separate diagnostic head trained on fixed features.
 
 For each patient the model predicts two survival curves from treatment initiation.
 The comparison at a landmark has two useful units. Subtracting the survival
@@ -16,10 +20,9 @@ treatment assigned at baseline and right censoring. The estimates describe
 averages conditional on covariates. They do not reveal when a particular person
 would die under each treatment or which treatment that person should receive.
 
-This pilot holds the shared tabular model fixed while training a survival
-head. The [joint comparison](joint_survival_comparison.md) updates the shared
-model on binary, continuous and survival studies together and checks the
-effect on all three outcomes.
+The [three-arm pilot](joint_survival_comparison.md) used an earlier version
+of this head. Its weights require explicit historical replay and cannot
+substitute for a fresh fit on these features.
 
 ## Time scale and follow-up
 
@@ -39,8 +42,9 @@ may have different hazards in every interval.
 
 A request for days 47, 365 and 1,825 reads one pair of curves. Day 47 includes
 30 days of the first rate and 17 days of the second. Changing the list of
-landmarks leaves the predicted curve intact. A change in the cohort's available
-follow-up can legitimately change a prediction, including an early prediction.
+landmarks leaves the predicted curve intact. At a grid edge the current diagnostic uses follow-up only through that
+edge. For a fractional interval the estimated rate uses the containing
+interval, so it can depend on observations through the end of that interval.
 Observations past 1,825 days are censored there. The pilot rejects later
 landmarks. Extending that range calls for training examples and evaluation at
 the additional durations, along with an updated grid and checkpoint.
@@ -69,14 +73,19 @@ recipe, checkpoint and multimodal path unchanged.
 2. In each interval the encoder counts failures, observed person-time,
    patients still at risk and censoring. It computes arm-wide summaries,
    summaries weighted toward similar patients and two regularized regressions
-   on interval event residuals. Covariate screening uses only the context.
+   on interval event residuals. Screening uses baseline information and
+   the first interval. The kernel uses all selected columns. Local counts
+   are scaled to the effective number of patients still at risk, with
+   separate exposure-weighted regression fits for each risk set.
 3. For each context patient, subtract the expected event count under the
-   pooled interval rates from the number of observed events. The continuous
+   pooled rate in the first interval from the number of observed events
+   in that interval. The continuous
    channel of the frozen PFN takes this residual as its outcome. Its
    predicted mean, standard deviation and treatment probability enter the
    survival head. These features carry no survival uncertainty guarantee.
    Averaging over both treatment codings removes dependence on the arm labels.
-4. A transformer layer attends across a patient's intervals using both arms.
+4. A masked transformer layer attends to the current and previous intervals
+   for both arms.
    The readout evaluates each arm in turn with the same weights. There is
    no common hazard ratio across time and no imputed time after censoring.
    The pilot uses the original model's continuous channel on an experimental
@@ -116,9 +125,11 @@ by $h$ before squaring. The pilot uses the following fixed coefficients.
 | Restricted mean squared error | Both arms at six landmarks | 8 |
 | Treatment difference squared error | Difference between arm errors at the same six landmarks | 16 |
 
-The oracle terms still apply when synthetic follow-up stops early. Any
-resulting prediction after the cutoff reflects the simulator's range of
-possible futures. Real records supply only the factual event likelihood.
+The training loss uses oracle labels only through endpoints with observed
+support in both context arms. The overall development error includes
+extrapolation. Read the support-stratified results in the evaluation
+summary before interpreting a late prediction. Real records supply only
+the factual event likelihood.
 
 The factual term scores outcomes among people who received each treatment.
 When a confounder is hidden, the event distribution in that group can differ

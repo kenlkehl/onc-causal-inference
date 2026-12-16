@@ -20,7 +20,6 @@ import time
 
 import numpy as np
 from scipy.linalg import cho_solve, solve_triangular
-from scipy.stats import pearsonr, spearmanr
 import torch
 from transformers import (
     AutoConfig,
@@ -834,13 +833,6 @@ def _ridge_t_learner_cate(
     return preds[1] - preds[0]
 
 
-def _safe_corr(a, b, fn):
-    if len(a) < 2 or float(np.std(a)) < 1e-12 or float(np.std(b)) < 1e-12:
-        return None
-    val = float(fn(a, b)[0])
-    return val if math.isfinite(val) else None
-
-
 def _width_bucket(width):
     if width <= 20:
         return "3-20"
@@ -857,7 +849,8 @@ def _aggregate_eval(records):
     arm_errors = np.concatenate([r["arm_err"] for r in records])
     arm_mean_errs = np.concatenate([r["arm_mean_err"] for r in records])
     ate_errs = np.array([float(np.mean(r["pred_ite"]) - np.mean(r["true_ite"])) for r in records])
-    from oci.tabular_pfn.outcomes import mean_monitor_correlation
+    from oci.tabular_pfn.outcomes import mean_monitor_correlation, pooled_monitor_correlations
+    pearson, spearman = pooled_monitor_correlations(records)
     prop_errs = [r["prop_err"] for r in records if r["prop_err"] is not None]
     out = dict(
         studies=len(records),
@@ -866,8 +859,8 @@ def _aggregate_eval(records):
         cate_rmse=float(np.sqrt(np.mean((pred_ites - true_ites) ** 2))),
         ate_rmse=float(np.sqrt(np.mean(ate_errs**2))),
         ate_bias=float(np.mean(ate_errs)),
-        cate_pearson=_safe_corr(pred_ites, true_ites, pearsonr),
-        cate_spearman=_safe_corr(pred_ites, true_ites, spearmanr),
+        cate_pearson=pearson,
+        cate_spearman=spearman,
         mean_within_study_cate_pearson=mean_monitor_correlation(records),
         arm_mean_cate_rmse=float(np.sqrt(np.mean(arm_mean_errs**2))),
         zero_cate_rmse=float(np.sqrt(np.mean(true_ites**2))),

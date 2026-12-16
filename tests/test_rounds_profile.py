@@ -950,6 +950,47 @@ def test_a_changed_rich_cache_makes_a_profile_stale(tiny_profile, rich_cache, tm
     assert "oci/longitudinal/rich_cache.py" in pr.SOURCE_FILES
 
 
+def test_profile_hash_covers_stream_data_imports():
+    """Include lazy and relative imports in the practice and record generators."""
+    import ast
+    from importlib.util import resolve_name
+
+    hashed = set(pr.SOURCE_FILES)
+    assert "missing" not in pr.source_hashes().values()
+    required = {
+        "synthetic_data/longitudinal_history.py", "synthetic_data/rich_records/contract.py",
+        "synthetic_data/rich_records/documented.py", "synthetic_data/rich_records/vocab.py",
+        "oci/longitudinal/rich_cache_io.py", "oci/longitudinal/rich_cache_vocab.py",
+    }
+    assert required <= hashed
+    # The profiler simulates records and binds mechanisms. It does not call
+    # the LLM renderers or build neural/lexical feature matrices.
+    stream_sources = required | {
+        "oci/rounds/profile.py", "synthetic_data/longitudinal.py", "oci/longitudinal/rich_cache.py",
+        "oci/longitudinal/record_capture.py", "oci/longitudinal/captured_documented.py",
+    }
+    outside_profile = {
+        "synthetic_data.config", "synthetic_data.designed_history", "synthetic_data.dgp_terms",
+        "synthetic_data.generator", "synthetic_data.llm_client", "synthetic_data.prompts",
+        "synthetic_data.reequation", "synthetic_data.saved_dgp", "oci.longitudinal.mmai_v23",
+        "oci.longitudinal.multimodal_pfn", "oci.longitudinal.note_numbers",
+    }
+    for rel in sorted(stream_sources):
+        package = ".".join(Path(rel).parent.parts)
+        for node in ast.walk(ast.parse((pr.REPO_ROOT / rel).read_text())):
+            if isinstance(node, ast.ImportFrom):
+                base = resolve_name("." * node.level + (node.module or ""), package)
+                names = [base, *(f"{base}.{a.name}" for a in node.names)]
+            elif isinstance(node, ast.Import):
+                names = [a.name for a in node.names]
+            else:
+                continue
+            for name in names:
+                path = name.replace(".", "/") + ".py"
+                if name not in outside_profile and (pr.REPO_ROOT / path).is_file():
+                    assert path in hashed, (rel, name)
+
+
 def test_comparisons_refuse_profiles_on_different_rich_caches(tiny_profile):
     _, prof = tiny_profile
     other = json.loads(json.dumps(prof))

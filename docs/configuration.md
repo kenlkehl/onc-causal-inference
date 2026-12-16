@@ -100,7 +100,7 @@ names start with `true_`, `oracle_`, or `ground_truth` are treated as
 Optional. Without it, the patient text is the `columns.text` column of
 `dataset`. With it, OCI builds that column from a long-format notes table,
 keeping only notes dated before each patient's
-[index date](glossary.md#index-date); [Pretreatment text](../README.md#pretreatment-text)
+[index date](glossary.md#index-date); [Pretreatment text](text_discovery.md#pretreatment-text)
 explains why. `dataset` then holds one row per patient (identifier, index date,
 treatment, outcome, and any other columns) and no text column.
 

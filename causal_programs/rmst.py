@@ -185,8 +185,9 @@ def observed_censor_score(x, missing=None, roles=None, *, reference=None):
     counts = np.maximum(1, ok.sum(axis=0))
     center = np.where(ok, ref, 0.).sum(axis=0) / counts
     sd = np.sqrt((np.where(ok, ref - center, 0.) ** 2).sum(axis=0) / counts)
-    # A singleton cannot define its own reference distribution.
-    z = (display - np.where(sd > 1e-8, center, 0.)) / np.where(sd > 1e-8, sd, 1.)
+    # A constant or singly observed reference column has no identifiable scale.
+    # Center it as usual and do not inject its arbitrary units into censoring.
+    z = np.divide(display - center, sd, out=np.zeros_like(display), where=sd > 1e-8)
     return np.where(np.isfinite(display), np.tanh(z), 0.).sum(axis=1) / np.sqrt(len(idx))
 
 
@@ -212,18 +213,12 @@ def _recompute_rmst_roles(roles, *, constant_coefficient, baseline_roles=None):
     return out
 
 
-def simulate_study(study, rng, *, params=None, normalized=False, censor_score=None):
-    """Reuse pretreatment covariates, assignment and structural scores from a binary or Cox study.
-
-    The model consumes fractions of the horizon. Benchmark exports retain days.
-    """
+def structural_scores(study):
+    """Baseline and structural contrast before the survival law is applied."""
     meta = dict(study.get("meta", {}))
     src_otype = meta.get("outcome_type", "binary")
     if src_otype not in ("binary", "survival"):
         raise ValueError("An RMST draw requires a binary or survival source study")
-    params = draw_parameters(rng) if params is None else dict(params)
-    h = horizon_days(params["horizon_days"])
-
     if src_otype == "binary":
         def logit(p):
             p = np.clip(np.asarray(p, dtype=float), 1e-5, 1 - 1e-5)
@@ -238,21 +233,38 @@ def simulate_study(study, rng, *, params=None, normalized=False, censor_score=No
         contrast = np.asarray(study["_conversion_effect"], dtype=np.float64)
         if contrast.shape != score.shape or not np.isfinite(contrast).all():
             raise ValueError("Expected one finite source treatment coefficient per patient")
+    return 2.5 * np.tanh(score / 3.), 1.8 * np.tanh(contrast / 1.8)
+
+
+def structural_effect(contrast, meta, params):
+    """Preserve exact nulls and restore a common coefficient only when appropriate."""
     source_is_null = bool(meta.get("is_null_hte", False))
-    # Fixed transformations avoid changing a patient's truth with the query mix.
-    eta = 2.5 * np.tanh(score / 3.)
     if "controlled_log_hr" in params:
         if params["pattern"] not in ("exponential", "weibull") or not np.isfinite(params["controlled_log_hr"]):
             raise ValueError("A controlled log HR requires a finite value and a PH pattern")
-        effect = np.full_like(eta, float(params["controlled_log_hr"]))
+        effect = np.full_like(contrast, float(params["controlled_log_hr"]))
     elif not np.any(contrast):
-        effect = np.zeros_like(eta)
+        effect = np.zeros_like(contrast)
     elif source_is_null:
         # A homogeneous link-scale treatment effect can modify absolute time gained.
         # Preserve true zero contrasts above, including all explicit null programs.
-        effect = np.full_like(eta, float(params.get("homogeneous_log_hr", 0.0)))
+        effect = np.full_like(contrast, float(params.get("homogeneous_log_hr", 0.0)))
     else:
-        effect = 1.8 * np.tanh(contrast / 1.8)
+        effect = contrast
+    return effect
+
+
+def simulate_study(study, rng, *, params=None, normalized=False, censor_score=None):
+    """Reuse pretreatment covariates, assignment and structural scores from a binary or Cox study.
+
+    The model consumes fractions of the horizon. Benchmark exports retain days.
+    """
+    meta = dict(study.get("meta", {}))
+    eta, contrast = structural_scores(study)
+    params = draw_parameters(rng) if params is None else dict(params)
+    h = horizon_days(params["horizon_days"])
+
+    effect = structural_effect(contrast, meta, params)
     m0 = arm_mean(eta, 0., params)
     m1 = arm_mean(eta, effect, params)
     if params["censoring"] == "covariate" and censor_score is None:

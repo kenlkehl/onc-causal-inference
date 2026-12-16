@@ -22,7 +22,7 @@ Replaying the same seeds at context sizes 80, 1,260 and 20,000 produced 374 RMST
 | Smallest within-study SD of that covariate term | 0.055 | 0.118 |
 | Oracle arm targets clipped by the histogram, out of 95,744 | 0 | 0 |
 
-The role error affected the auxiliary labels often enough to warrant fresh weights and optimizer state. Neither complete collapse of covariate censoring nor tail clipping appeared in this sample. Both were possible with other inputs, so the implementation now centers and scales observed features for dropout and extends the tails of new RMST grids. The checkpoint records the grid setting. Older checkpoints retain the original grid.
+The role error affected the auxiliary labels often enough to warrant fresh weights and optimizer state. Neither complete collapse of covariate censoring nor tail clipping appeared in this sample. The tabular simulator centers and scales observed features for dropout. New RMST grids have wider tails. The checkpoint records the grid setting. Older checkpoints retain the original grid.
 
 ## Findings and fixes
 
@@ -53,7 +53,7 @@ These results benchmark the reference methods. The new PFN needs its own measure
 
 ### Many covariates and few patients
 
-The nine validation programs are too narrow to assess the regularization concern directly. A [separate synthetic stress test](../scripts/check_validation_regularization.py) crossed 50 and 200 context patients with 500 and 3,500 columns, six seeds per cell, 128 query patients and two treatment mechanisms. Four continuous covariates drive prognosis, treatment and response. All columns after the first five have 1.5% missingness. Each draw includes a zero-effect control and a varying-effect version. The same covariates, treatments and underlying random draws are reused. Survival times are exponential and dropout depends on treatment and a measured prognostic covariate.
+The nine validation programs are too narrow to assess the regularization concern directly. A [separate synthetic stress test](../scripts/check_validation_regularization.py) crossed 50 and 200 context patients with 500 and 3,500 columns, six seeds per cell, 128 query patients and one treatment-assignment mechanism crossed with two treatment-effect regimes. Four continuous covariates drive prognosis, treatment and response. All columns after the first five have 1.5% missingness. Each draw includes a zero-effect control and a varying-effect version. The same covariates, treatments and underlying random draws are reused. Survival times are exponential and dropout depends on treatment and a measured prognostic covariate.
 
 Each method used the same updated preprocessing and solver in both settings. The restricted penalty grids ended at 300 for Cox, 100 for exponential and 1,000 for ridge. The expanded grids reached 30,000 for survival and 100,000 for ridge. All 384 method fits returned finite predictions. Run `python -m scripts.check_validation_regularization` from the repository root to reproduce the per-study results.
 

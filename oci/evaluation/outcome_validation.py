@@ -11,7 +11,7 @@ import numpy as np
 
 from causal_programs import continuous, rmst
 from oci.rounds.tabular import generate_tabular, load_tabular_truths, TabularCohortReader
-from .cate_metrics import ZERO_REFERENCE, summarize
+from .cate_metrics import ZERO_REFERENCE, paired_difference, summarize
 from .heldout_data import HeldoutInputReader, load_truths
 from .sealed import (
     EVAL_CODE_FILES,
@@ -186,6 +186,30 @@ def _diagnostics(rows, methods, endpoint):
     return out
 
 
+def _continuous_summary(rows, declared, n_boot):
+    """Keep the declared comparison and fixed ridge and zero references visible together."""
+    aggregate = summarize(rows, n_boot=n_boot)
+    first = [declared, "ridge_r", ZERO_REFERENCE]
+    return {name: aggregate[name] for name in [*first, *aggregate] if name in aggregate}
+
+
+def _continuous_comparisons(rows, declared, methods, n_boot):
+    """Difference in normalized CATE errors on paired primary cohorts."""
+    present = {r["method"] for r in rows}
+    references = list(dict.fromkeys(
+        m for m in (declared, "ridge_r", ZERO_REFERENCE) if m in present
+    ))
+    return {
+        "primary_comparator": declared,
+        "reported_references": references,
+        "method_minus_reference": {
+            m: {r: paired_difference(rows, m, r, "cate_nrmse", n_boot=n_boot)
+                for r in references if r != m}
+            for m in methods if m in present
+        },
+    }
+
+
 def _save_json(path, value):
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n")
@@ -288,21 +312,82 @@ def _file_stamp(path):
     return [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns]
 
 
+def _asset_identities(identity, scope=()):
+    """Traverse the actual identity, including wrappers and feature pipelines."""
+    if isinstance(identity, dict):
+        for kind in ("checkpoint", "backbone", "spec"):
+            digest = identity.get(f"{kind}_sha256")
+            if digest is not None:
+                if not isinstance(digest, str) or len(digest) != 64:
+                    raise ValueError(f"Invalid {kind} digest in method identity")
+                yield scope, kind, digest, identity
+        for key, item in sorted(identity.items()):
+            yield from _asset_identities(item, (*scope, key))
+    elif isinstance(identity, (list, tuple)):
+        for i, item in enumerate(identity):
+            yield from _asset_identities(item, (*scope, i))
+
+
+def _method_assets(method, entry):
+    """Resolve paths while the underlying models are available. Store no weights."""
+    records = []
+    for scope, kind, digest, node in _asset_identities(method.identity()):
+        owner = method
+        for key in scope:
+            if isinstance(owner, dict):
+                owner = owner.get(key)
+            elif isinstance(key, int):
+                owner = owner[key] if isinstance(owner, (list, tuple)) else None
+            else:
+                owner = getattr(owner, key, None)
+        path = node.get(f"{kind}_path") or getattr(owner, f"{kind}_path", None)
+        if kind == "checkpoint":
+            path = node.get("checkpoint") or path or getattr(owner, "path", None)
+        elif kind == "spec":
+            path = path or (entry.get("spec") if not scope else None)
+        else:
+            for child in ("model", "featurizer"):
+                path = path or getattr(getattr(owner, child, None), "backbone_path", None)
+        if not path:
+            raise ValueError(f"{entry['name']}: missing path for {kind} in {scope}")
+        assert_not_test_tier(REPO_ROOT / path, allow_sealed=False)
+        records.append(dict(scope=list(scope), kind=kind, path=str(path), sha256=digest))
+    return records
+
+
+def _verify_method_assets(frozen, record):
+    """Require a path and a current matching hash for every frozen identity."""
+    assets = record["method_assets"]
+    if set(assets) != set(frozen.identities):
+        raise ValueError("Incomplete validation method asset manifest")
+    checked = {}
+    for name, identity in frozen.identities.items():
+        expected = list(_asset_identities(identity))
+        if len(assets[name]) != len(expected):
+            raise ValueError(f"{name}: incomplete validation assets")
+        for (scope, kind, digest, node), asset in zip(expected, assets[name], strict=True):
+            if (asset["scope"], asset["kind"], asset["sha256"]) != (list(scope), kind, digest):
+                raise ValueError(f"{name}: mismatched validation asset identity")
+            path = REPO_ROOT / asset["path"]
+            if kind == "checkpoint" and node.get("checkpoint") and path != REPO_ROOT / node["checkpoint"]:
+                raise ValueError(f"{name}: mismatched checkpoint path")
+            assert_not_test_tier(path, allow_sealed=False)
+            if (kind, path) not in checked:
+                if kind == "backbone":
+                    from .sealed_fm_methods import backbone_sha256
+
+                    if not path.is_dir():
+                        raise ValueError(f"{name}: missing backbone")
+                    checked[kind, path] = backbone_sha256(path)
+                else:
+                    checked[kind, path] = _sha(path)
+            if checked[kind, path] != digest:
+                raise ValueError(f"{name}: {kind} changed after validation")
+
+
 def _verify_finished_assets(frozen, record, reader, stamps):
     """No model construction or cohort decoding on a completed resume."""
-    for name, identity in frozen.identities.items():
-        if identity.get("checkpoint_sha256"):
-            checkpoint = REPO_ROOT / identity["checkpoint"]
-            assert_not_test_tier(checkpoint, allow_sealed=False)
-            if _sha(checkpoint) != identity["checkpoint_sha256"]:
-                raise ValueError(f"{name}: checkpoint changed after validation")
-        if identity.get("backbone_sha256"):
-            from .sealed_fm_methods import backbone_sha256
-
-            path = REPO_ROOT / record["backbones"][name]
-            assert_not_test_tier(path, allow_sealed=False)
-            if backbone_sha256(path) != identity["backbone_sha256"]:
-                raise ValueError(f"{name}: backbone changed after validation")
+    _verify_method_assets(frozen, record)
     # Rehash inputs whose filesystem identity changed. The manifest itself
     # is checked on every invocation, even when every stamp still matches.
     for rel, sha in record["input_files"].items():
@@ -344,13 +429,11 @@ def _score(reader, specs, output, entries, endpoint, loader, oracle_dir, source,
             raise ValueError(f"Completed validation report or dependency missing: {exc}") from exc
 
     log = SealedLog(sealed=False)
-    backbones = {}
+    method_assets = {}
     # Load only one backbone at a time.
     for entry in entries:
         method = build_method(entry, repo_root=REPO_ROOT)
-        backbone = getattr(method, "backbone_path", None) or getattr(getattr(method, "model", None), "backbone_path", None)
-        if backbone is not None:
-            backbones[entry["name"]] = str(backbone)
+        method_assets[entry["name"]] = _method_assets(method, entry)
         method_dir = store / entry["name"]
         if method_dir.exists() and not (method_dir / "identity.json").exists() and any(method_dir.iterdir()):
             raise ValueError(f"Missing identity for {entry['name']}")
@@ -388,7 +471,8 @@ def _score(reader, specs, output, entries, endpoint, loader, oracle_dir, source,
     frozen = FrozenRun.load(store, names, specs)
     digest = frozen.digest
     verify_recipe()
-    frozen_record = dict(recipe, digest=digest, input_files=input_files, backbones=backbones)
+    frozen_record = dict(recipe, digest=digest, input_files=input_files, method_assets=method_assets)
+    _verify_method_assets(frozen, frozen_record)
     if freeze.is_file():
         if json.loads(freeze.read_text()) != frozen_record:
             raise ValueError("Predictions differ from the saved freeze")
@@ -427,17 +511,21 @@ def _score(reader, specs, output, entries, endpoint, loader, oracle_dir, source,
                                             if slope is not None else None)
             handle.write(json.dumps(row, allow_nan=False) + "\n")
     temp.replace(output / "cohorts.jsonl")
-    _save_json(output / "diagnostics.json", _diagnostics(rows, names, endpoint))
+    # A baseline suite can emit multiple method labels under one store name.
+    labels = list(dict.fromkeys(p.method for p in verified.predictions))
+    diagnostics = _diagnostics(rows, labels, endpoint)
     if endpoint == "continuous":
-        primary = [r for r in rows if r["method"] in names and r["estimand"] == "true_ite"
+        primary = [r for r in rows if r["method"] in [*labels, ZERO_REFERENCE] and r["estimand"] == "true_ite"
                    and r.get("dgp_cell", "primary") == "primary"]
-        result = {"all": summarize(primary, n_boot=n_boot)}
+        declared = recipe.get("primary_comparator")
+        result = {"all": _continuous_summary(primary, declared, n_boot)}
         for noise in sorted({r["noise"] for r in primary}):
-            result[noise] = summarize([r for r in primary if r["noise"] == noise], n_boot=n_boot)
+            result[noise] = _continuous_summary([r for r in primary if r["noise"] == noise], declared, n_boot)
+        diagnostics["comparisons"] = _continuous_comparisons(primary, declared, labels, n_boot)
     else:
         result = {}
         for h in sorted({s.horizon_days for s in specs}):
-            primary = [r for r in rows if r["method"] in names and r["horizon_days"] == h
+            primary = [r for r in rows if r["method"] in labels and r["horizon_days"] == h
                        and r["estimand"] == "true_ite"
                        and r.get("dgp_cell", "primary") == "primary"]
             if primary:
@@ -448,6 +536,7 @@ def _score(reader, specs, output, entries, endpoint, loader, oracle_dir, source,
                     ) for hr in sorted(levels)}
                 else:
                     result[str(h)] = summarize(primary, n_boot=n_boot)
+    _save_json(output / "diagnostics.json", diagnostics)
     _save_json(output / report_name, result)
     verify_recipe()
     _save_json(complete, dict(reports=checksums(),
@@ -477,4 +566,10 @@ def main(endpoint):
     if opts.pop("command") == "generate-tabular":
         print(json.dumps(generate_validation(endpoint=endpoint, **opts)))
     else:
-        score_validation(endpoint=endpoint, **opts)
+        result = score_validation(endpoint=endpoint, **opts)
+        if endpoint == "continuous":
+            declared = json.loads((opts["output_root"] / "recipe.json").read_text())["primary_comparator"]
+            print("Mean normalized treatment-effect RMSE (lower is better)")
+            for label, row in result["all"].items():
+                status = " (declared primary)" if label == declared else ""
+                print(f"  {label}{status}  {row['cate_nrmse']['mean']:.4f}")

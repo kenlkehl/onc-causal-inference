@@ -86,7 +86,7 @@ true variables the selected variables recover
 - Python 3.9 or later. The lasso selectors use only the standard library, so
   they need no OCI environment (`uv sync`). The orthogonal-tests selector runs
   Stage 2's code, so it needs the OCI environment (Python 3.12 or 3.13, `uv
-  sync --frozen`; see [Installation](../README.md#installation)) and the
+  sync --frozen`; see [Installation](text_discovery.md#installation)) and the
   calculator started with that interpreter:
 
   ```bash

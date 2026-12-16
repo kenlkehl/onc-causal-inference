@@ -9,7 +9,7 @@ from scipy.integrate import quad
 from causal_programs import rmst
 from oci.tabular_pfn.model import SparseTabularCausalPFN
 from oci.tabular_pfn.outcomes import normalize_rmst_followup, rmst_working_time
-from oci.tabular_pfn.prior import PriorConfig, sample_tabular_study
+from oci.tabular_pfn.prior import DGP_FAMILIES, PriorConfig, sample_tabular_study
 from oci.tabular_pfn.presets import get_preset, cli_defaults
 from tests.test_multi_outcome_and_hints import _small_multi_cfg
 
@@ -148,7 +148,7 @@ def test_tabular_export_and_prediction_in_days(tmp_path, monkeypatch):
     specs = reader.cohorts()
     assert len(specs) == 3
     model = SparseTabularCausalPFN(_small_multi_cfg(enable_rmst=True))
-    save_tabular_checkpoint(tmp_path / "checkpoint.pt", model, None, 1, {}, PriorConfig(survival_estimand="rmst"))
+    save_tabular_checkpoint(tmp_path / "checkpoint.pt", model, None, 1, {}, PriorConfig(survival_outcome_prob=.25, survival_estimand="rmst"))
     method = TabularPFNRawMethod("pfn", str(tmp_path), device="cpu", deterministic=False)
     for spec in specs:
         inputs = reader.inputs(spec)
@@ -622,6 +622,27 @@ def test_censor_score_standardizes_clinical_scales_and_supports_independent_refe
     assert _record_censor_score([{}])[0] == 0.
 
 
+def test_utilization_censoring_uses_one_scale_and_context_only():
+    from oci.longitudinal.multimodal_pfn import _record_censor_score
+
+    rows = [dict(notes=[{}] * i, pros=[{}] * (5 - i), labs=[{}] * (500 * (i == 0)))
+            for i in range(5)]
+    for modalities, sign in ((["notes"], 1), (["notes", "labs"], 1), (["pros"], -1)):
+        values = _record_censor_score(rows, 4, modalities)
+        np.testing.assert_allclose(values[:4].mean(), 0, atol=1e-12)
+        np.testing.assert_allclose(values[:4].std(), 1)
+        assert (sign * np.diff(values) > 0).all()
+        assert np.tanh(values[:4]).std() > .5
+        # Appending an extreme query cannot change the scale or selected modality.
+        extra = [dict(notes=[{}] * 10000, pros=[])]
+        np.testing.assert_array_equal(values, _record_censor_score(rows + extra, 4, modalities)[:-1])
+
+    constant = [dict(r, notes=[]) for r in rows]
+    np.testing.assert_array_equal(_record_censor_score(constant, 4, ["notes"]), np.zeros(5))
+    np.testing.assert_array_equal(_record_censor_score(constant, 4, ["notes", "pros"]),
+                                  _record_censor_score(rows, 4, ["pros"]))
+
+
 def test_rmst_full_support_transform_and_legacy_grid():
     from oci.longitudinal.model import ArmScale
 
@@ -652,12 +673,40 @@ def test_censoring_requires_a_recorded_score_and_ignores_missing_values():
         rmst.sample_followup(np.ones(2), np.zeros(2), np.ones(2), p, rng)
     x = np.array([[1., 2., 3.], [4., 5., 6.]])
     mask = np.array([[0, 1, 0], [0, 0, 0]])
-    score = rmst.observed_censor_score(x, mask, [0, 3, 2])
+    ref = np.array([[2., 3., 2.], [7., 9., 10.]])
+    score = rmst.observed_censor_score(x, mask, [0, 3, 2], reference=ref)
     x[:, 0] = 19.
     x[0, 1] = -4.
-    np.testing.assert_array_equal(score, rmst.observed_censor_score(x, mask, [0, 3, 2]))
+    np.testing.assert_array_equal(score, rmst.observed_censor_score(x, mask, [0, 3, 2], reference=ref))
     x[1, 1] = -1.
-    assert score[1] != rmst.observed_censor_score(x, mask, [0, 3, 2])[1]
+    assert score[1] != rmst.observed_censor_score(x, mask, [0, 3, 2], reference=ref)[1]
+
+
+@pytest.mark.parametrize("family", DGP_FAMILIES)
+def test_legacy_generators_restore_baseline_after_controlled_effect(family):
+    prior = PriorConfig(null_hte_prob=0., fragmented_dup_prob=1., mnar_prob=1., missing_study_prob=1.)
+    restored = False
+    for seed in range(556, 576):
+        source = sample_tabular_study(seed, 90, num_features=82, prior=prior, family=family)
+        original = source["roles"]
+        base = np.asarray(source["meta"]["baseline_roles"])
+        assert base.shape == original.shape == (source["X"].shape[1],)
+        np.testing.assert_equal(base[original < 4], original[original < 4])
+        assert np.isin(base[original == 4], [0, 2]).all()
+        assert np.isin(base[original == 5], [1, 3]).all()
+        rng = np.random.default_rng(seed)
+        params = dict(rmst.draw_parameters(rng, pattern="exponential"), controlled_log_hr=-.45)
+        result = rmst.simulate_study(source, rng, params=params)
+        np.testing.assert_array_equal(result["roles"], base)
+        restored |= bool(((original == 4) & (base == 2)).any())
+    assert restored
+
+
+def test_constant_or_missing_baseline_does_not_shift_censoring():
+    x = np.column_stack([np.full(6, 713.), np.full(6, np.nan), np.full(6, -8.)])
+    x[0, 1] = 9.
+    np.testing.assert_array_equal(rmst.observed_censor_score(x), np.zeros(len(x)))
+    np.testing.assert_array_equal(rmst.observed_censor_score(x + 1., reference=x), np.zeros(len(x)))
 
 
 def test_late_censoring_does_not_lose_tail_or_include_horizon_jump():
@@ -675,6 +724,18 @@ def test_late_censoring_does_not_lose_tail_or_include_horizon_jump():
             torch.zeros(2), torch.tensor([.45, 1.]), torch.tensor([0., 1.]), torch.zeros(2), n_grid=grid
         )
         torch.testing.assert_close(y, torch.ones(2))
+
+
+def test_rmst_integral_does_not_switch_at_64_distinct_observations():
+    from oci.tabular_pfn.outcomes import rmst_conditional_working_time
+
+    for unique in (60, 80):
+        u = torch.linspace(.01, .99, unique, dtype=torch.float64)[torch.arange(95) % unique]
+        d = (torch.arange(95) % 2).double()
+        args = torch.zeros_like(d), u, d, torch.sin(3 * u)
+        torch.testing.assert_close(rmst_conditional_working_time(*args),
+                                   rmst_conditional_working_time(*args, n_grid=500),
+                                   atol=1e-14, rtol=1e-14)
 
 
 def test_cox_likelihood_respects_ties_and_large_score_shifts():

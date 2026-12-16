@@ -216,6 +216,6 @@ def test_relative_intervals_pair_the_same_studies():
 
 
 def test_learning_rate_tracks_the_original_step():
-    settings = {"warmup_steps": 800, "lr": 0.00025}
-    lr, head = rates(settings, 1000, 1, 0.0001)
+    settings = {"warmup_steps": 800, "lr": 0.00025, "steps": 45000}
+    lr, head = rates(settings, 1000, 1, 0.0001, 10)
     assert 0.000249 < lr < 0.00025 and head == 0.0001

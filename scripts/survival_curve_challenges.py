@@ -39,15 +39,15 @@ class Case:
     factual: tuple | None = None
 
 
-def _library(index):
-    ep = make_episode("selection", index)
+def library_cases(index, *, randomized=False):
+    ep = make_episode("selection", index, randomized=randomized)
     for cutoff in CUTOFFS:
         limited = ep.at_cutoff(cutoff)
         yield Case(
             limited.observed,
             ep.survival,
             ep.restricted,
-            {**limited.meta, "panel": "library"},
+            {**limited.meta, "panel": "randomized" if randomized else "library"},
             (730, 1825) if cutoff == 730 else (cutoff,),
             (limited.query_t, limited.query_days, limited.query_event),
         )
@@ -137,7 +137,7 @@ def _timing(index):
         "change_day": 88.19245719547816,
     }
     for name, beta in (("equal_year_one", 1.0), ("no_effect", 0.0)):
-        for cutoff in (365, 730, 1825):
+        for cutoff in CUTOFFS:
             yield _controlled(
                 seed, g, a, z, np.inf, law, [0.0, 0.0], [beta, beta], "timing", name, cutoff
             )
@@ -146,4 +146,4 @@ def _timing(index):
 def cases(panel: str, index: int):
     if panel not in PANELS or not 0 <= index < PANELS[panel]:
         raise ValueError("Outside the unsealed curve evaluation")
-    return {"library": _library, "risk_groups": _risk_groups, "timing": _timing}[panel](index)
+    return {"library": library_cases, "risk_groups": _risk_groups, "timing": _timing}[panel](index)

@@ -189,7 +189,7 @@ def _monitor_settings(run_dir: Path) -> tuple[int | None, bool]:
     if not isinstance(record, Mapping):
         return None, False
     size = None
-    mixed = record.get("preset") in ("MultimodalTabularPFN", "SparseTabularCausalPFN")
+    probabilities = {}
     for part in ("run", "args"):
         cfg = record.get(part) or {}
         if not isinstance(cfg, Mapping):
@@ -202,9 +202,14 @@ def _monitor_settings(run_dir: Path) -> tuple[int | None, bool]:
     for cfg in (record, record.get("prior"), record.get("run"), record.get("args")):
         if isinstance(cfg, Mapping):
             for key in ("continuous_outcome_prob", "survival_outcome_prob", "rmst_outcome_prob"):
-                if cfg.get(key, 0) not in (None, 0, 0.):
-                    mixed = True
-    return size, not mixed
+                if key in cfg:
+                    if cfg[key] != 0 or isinstance(cfg[key], bool):
+                        return size, False
+                    probabilities[key] = cfg[key]
+    # A custom preset name or an absent prior cannot certify that an old
+    # monitor never pooled different endpoint units.
+    binary_only = {"continuous_outcome_prob", "survival_outcome_prob"} <= probabilities.keys()
+    return size, binary_only
 
 
 def _binary_monitor_rmse(row: Mapping[str, Any], *, allow_pooled: bool = False) -> float | None:

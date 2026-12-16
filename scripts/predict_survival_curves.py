@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import os
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +19,10 @@ from oci.tabular_pfn.intervals import (
     append_intervals,
     ci_from_args,
     paired_intervals,
+    patient_id_key,
+)
+from oci.tabular_pfn.model import (
+    ATTENTION_PRECISION_HELP, ATTENTION_PRECISIONS, RIDGE_PRECISION_HELP, RIDGE_PRECISIONS,
 )
 from oci.tabular_pfn.outcomes import reserved_feature_columns
 from oci.tabular_pfn.preprocessing import TabularPreprocessor, read_tabular_file
@@ -51,7 +57,7 @@ def _ids(table, col):
     if (
         not ids
         or any(s is None or str(s).strip().lower() in ("", "nan") for s in raw)
-        or len(set(ids)) != len(ids)
+        or len(set(map(patient_id_key, raw))) != len(ids)
     ):
         raise ValueError("Use unique nonempty IDs for both tables")
     return ids
@@ -68,6 +74,7 @@ def from_tables(
     treatment_col="treatment_indicator",
     time_col="event_time",
     event_col="event_indicator",
+    reference_levels=None,
 ):
     """Explicit baseline features only, with encoding fit on context patients."""
     labels = {id_col, treatment_col, time_col, event_col}
@@ -96,19 +103,43 @@ def from_tables(
                 "Tables need unique column names and the same requested features"
             )
     ids = _ids(queries, id_col)
-    if set(ids).intersection(_ids(context, id_col)):
+    if set(map(patient_id_key, ids)).intersection(
+        map(patient_id_key, _ids(context, id_col))
+    ):
         raise ValueError("Context and query patient IDs must be disjoint")
     return ids, _encode(
-        cfg, context, queries, features, time_unit, treatment_col, time_col, event_col
+        cfg,
+        context,
+        queries,
+        features,
+        time_unit,
+        treatment_col,
+        time_col,
+        event_col,
+        reference_levels=reference_levels,
     )
 
 
 def _encode(
-    cfg, context, queries, features, time_unit, treatment_col, time_col, event_col
+    cfg,
+    context,
+    queries,
+    features,
+    time_unit,
+    treatment_col,
+    time_col,
+    event_col,
+    *,
+    bootstrap_rows=None,
+    reference_levels=None,
 ):
     # Original IDs are checked before sampling. Duplicated context rows are
     # intentional in bootstrap draws and are never checked as new patients.
-    pp = TabularPreprocessor.for_model_config(cfg)
+    pp = TabularPreprocessor.for_model_config(
+        cfg,
+        bootstrap_rows=bootstrap_rows,
+        reference_levels={} if reference_levels is None else reference_levels,
+    )
     x, m = pp.fit_transform(context, list(features))
     q, mq = pp.transform(queries)
     a = np.asarray(context[treatment_col].to_pylist(), dtype=float)
@@ -186,7 +217,7 @@ def curve_intervals(
             )
         else:
             sample = encode_sample(rows)
-        return values(model.predict_curve(sample, days))
+        return values(model.predict_curve(sample, days, bootstrap_rows=rows))
 
     return paired_intervals(
         c.treatment,
@@ -197,6 +228,61 @@ def curve_intervals(
         days=days,
         at_risk=numpy(pred.at_risk),
     )
+
+
+def load_curve_model(checkpoint, device, *, backbone=None, allow_historical=False):
+    """Load a self-contained native fit or an explicitly identified diagnostic head."""
+    import torch
+    import warnings
+    from oci.tabular_pfn.model import SparseTabularCausalPFN
+    from oci.tabular_pfn.native_survival import CURVE_MODES
+    from oci.tabular_pfn.survival_curve import CurveHead
+    from scripts.train_joint_survival import SCHEMA, read_model
+
+    saved = torch.load(checkpoint, weights_only=True, map_location="cpu")
+    cfg = saved.get("config", {})
+    if cfg.get("schema") in (SCHEMA, "joint_survival_experiment_v1"):
+        if backbone is not None and digest(backbone) != cfg["backbone_sha"]:
+            raise ValueError(
+                "The supplied backbone differs from this experiment's initialization"
+            )
+        if cfg["schema"] == SCHEMA:
+            if saved["mode"] not in CURVE_MODES:
+                raise ValueError("Direct RMST fits cannot predict survival curves")
+            del saved
+            return read_model(checkpoint, device, allow_historical=allow_historical)[0]
+        if not allow_historical:
+            raise ValueError(
+                "Archived joint v1 weights require explicit --allow-historical"
+            )
+        files = cfg["files"]
+        if (
+            saved["mode"] != "curve"
+            or cfg.get("ends") != list(ENDS)
+            or files.get("oci/tabular_pfn/survival_curve.py")
+            != "d97402550b5febf294e9a492ded99ad068254f976ee12d2947a883a0e5d1fa8e"
+            or files.get("oci/tabular_pfn/model.py")
+            != "d23903136a1a01da38d806ee289eecdaf143df90165e23d6e0199068cf25c237"
+        ):
+            raise ValueError(
+                "Unrecognized historical joint survival encoder or output format"
+            )
+        warnings.warn(
+            "Replaying archived joint v1 weights with known temporal and risk-set limitations"
+        )
+        head = CurveHead(historical=True)
+        head.load_state_dict(saved["head"], strict=True)
+        if head.horizons.tolist() != list(ENDS):
+            raise ValueError("Mismatched interval endpoints")
+        return CurvePilotPFN(
+            SparseTabularCausalPFN.from_checkpoint(saved, device), head.to(device)
+        ).eval()
+    if backbone is None:
+        raise ValueError("A frozen diagnostic head requires its original --backbone")
+    head, _ = load_head(
+        checkpoint, digest(backbone), device, allow_historical=allow_historical
+    )
+    return CurvePilotPFN(load_backbone(backbone, device), head).eval()
 
 
 def predict(args):
@@ -215,12 +301,24 @@ def predict(args):
     # time points or a time of zero after conversion to the model's units.
     days = days.astype(np.float32)
     if len(np.unique(days)) != len(days) or np.any(days <= 0):
-        raise ValueError("Use distinct positive landmarks at the model's time precision")
+        raise ValueError(
+            "Use distinct positive landmarks at the model's time precision"
+        )
     ci = ci_from_args(args)
-    head, _ = load_head(args.checkpoint, digest(args.backbone), args.device)
-    model = CurvePilotPFN(load_backbone(args.backbone, args.device), head).eval()
+    model = load_curve_model(
+        args.checkpoint,
+        args.device,
+        backbone=args.backbone,
+        allow_historical=getattr(args, "allow_historical", False),
+    )
+    if getattr(args, "ridge_precision", None) or getattr(args, "attention_precision", None):
+        model.backbone.set_inference_precision(
+            ridge_precision=getattr(args, "ridge_precision", None),
+            attention_precision=getattr(args, "attention_precision", None),
+        )
     context = _table(args.context, args.id_col)
     queries = _table(args.queries, args.id_col)
+    references = {}
     ids, data = from_tables(
         model.backbone.cfg,
         context,
@@ -231,7 +329,10 @@ def predict(args):
         treatment_col=args.treatment_col,
         time_col=args.time_col,
         event_col=args.event_col,
+        reference_levels=references,
     )
+    if ci is not None:
+        ci.validate(data.treatment)
     pred = model.predict_curve(data, days)
     table = as_table(ids, pred)
     if ci is not None:
@@ -246,15 +347,27 @@ def predict(args):
                 args.treatment_col,
                 args.time_col,
                 args.event_col,
+                bootstrap_rows=rows,
+                reference_levels=references,
             )
 
         bounds = curve_intervals(model, data, pred, ci, encode_sample=encode_sample)
         table = append_intervals(table, ci, bounds)
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    if args.output.suffix.lower() == ".csv":
-        pcsv.write_csv(table, args.output)
-    else:
-        pq.write_table(table, args.output)
+    with tempfile.TemporaryDirectory(dir=args.output.parent) as tmpdir:
+        tmp = Path(tmpdir) / args.output.name
+        if args.output.suffix.lower() == ".csv":
+            pcsv.write_csv(table, tmp)
+        else:
+            pq.write_table(table, tmp)
+        # Claim without clobbering a result from another concurrent invocation.
+        with args.output.open("xb"):
+            pass
+        try:
+            os.replace(tmp, args.output)
+        except Exception:
+            args.output.unlink(missing_ok=True)
+            raise
     print(
         "Research pilot. Rows",
         len(table),
@@ -270,7 +383,13 @@ def predict(args):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    for name in ("backbone", "checkpoint", "context", "queries", "output"):
+    p.add_argument("--backbone", type=Path, help="Required for a standalone pilot head")
+    p.add_argument(
+        "--allow-historical",
+        action="store_true",
+        help="Replay recognized archived experiments with their documented limitations",
+    )
+    for name in ("checkpoint", "context", "queries", "output"):
         p.add_argument("--" + name, type=Path, required=True)
     p.add_argument(
         "--features",
@@ -287,6 +406,14 @@ def main():
     p.add_argument("--landmark-unit", choices=tuple(DAYS_PER_UNIT), default="days")
     p.add_argument("--device", default="cpu")
     p.add_argument("--gpu-memory", type=float, default=0.12)
+    p.add_argument(
+        "--ridge-precision", choices=RIDGE_PRECISIONS,
+        help=RIDGE_PRECISION_HELP + " Defaults to the checkpoint setting.",
+    )
+    p.add_argument(
+        "--attention-precision", choices=ATTENTION_PRECISIONS,
+        help=ATTENTION_PRECISION_HELP + " Defaults to the checkpoint setting.",
+    )
     add_ci_arguments(p, curves=True)
     args = p.parse_args()
     set_device(args.device, args.gpu_memory)

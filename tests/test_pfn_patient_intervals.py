@@ -132,7 +132,7 @@ def test_curve_bands_use_supported_times_per_patient_and_keep_contrast_units():
     )
     diff = 100 * (draws[:, :, 1, :2, 0] - draws[:, :, 0, :2, 0])
     sd = diff.std(0, ddof=1)
-    z = np.quantile((np.abs(diff) / sd).max(-1), 0.9, axis=0)
+    z = np.quantile((diff / sd).max(-1), 0.95, axis=0)
     np.testing.assert_allclose(
         r["survival_difference_pp_band_upper"].reshape(2, 3)[:, :2], z[:, None] * sd
     )
@@ -287,6 +287,9 @@ def test_cv_never_bootstraps_the_held_out_patient(monkeypatch, small_net, tmp_pa
             ci=ci,
             seed=1,
         )
+    scored = pq.read_table(tmp_path / "pred0.parquet")
+    assert set(scored["cv_fold"].to_pylist()) == {0, 1, 2}
+    assert set(scored["ci_context_size"].to_pylist()) == {36}
     assert len(splits) == 2 * 3 * (ci.resamples + 1)
     for j in range(0, len(splits), 8):
         rows, query = splits[j]
@@ -299,20 +302,26 @@ def test_cv_never_bootstraps_the_held_out_patient(monkeypatch, small_net, tmp_pa
     )
 
 
-def test_curve_cli_off_grid_ids_units_and_missing_tail(
-    tmp_path, small_net, monkeypatch
-):
+def test_curve_cli_off_grid_ids_units_and_missing_tail(tmp_path, small_net):
+    from oci.tabular_pfn.prior import PriorConfig
+    from oci.tabular_pfn.training import save_tabular_checkpoint
+    from scripts import pilot_survival_curves as pilot
+
     ctx, qr = tmp_path / "c.parquet", tmp_path / "q.parquet"
     data = tables()
     pq.write_table(data.slice(0, 48), ctx)
     pq.write_table(data.slice(48).select(["patient_id", "x", "group"]), qr)
     torch.manual_seed(4)
     head = CurveHead().eval()
-    monkeypatch.setattr(curve, "load_head", lambda *args: (head, {}))
-    monkeypatch.setattr(curve, "load_backbone", lambda *args: small_net)
+    backbone, checkpoint = tmp_path / "mixed.pt", tmp_path / "head.pt"
+    prior = PriorConfig(continuous_outcome_prob=.25, survival_outcome_prob=.25, survival_estimand="rmst")
+    save_tabular_checkpoint(backbone, small_net, None, 1, {}, prior)
+    info = {"sources": {pilot.ENCODER: pilot.digest(pilot.ROOT / pilot.ENCODER)},
+            "backbone_sha256": pilot.digest(backbone)}
+    pilot._save(checkpoint, head, pilot.TrainingConfig(mode="curve"), info, info, [])
     args = argparse.Namespace(
-        backbone=ctx,
-        checkpoint=qr,
+        backbone=backbone,
+        checkpoint=checkpoint,
         device="cpu",
         context=ctx,
         queries=qr,
@@ -337,7 +346,7 @@ def test_curve_cli_off_grid_ids_units_and_missing_tail(
     assert first["survival_1_ci_lower"].null_count == 6
     assert first["rmst_difference_days_band_upper"].null_count == 18
     assert first["survival_difference_pp_ci_lower"].null_count == 18
-    assert first["band_method"].to_pylist()[0].startswith("max_abs")
+    assert first["band_method"].to_pylist()[0] == "two_sided_standardized_percentile_extrema"
     args.output = tmp_path / "partial.csv"
     args.landmarks = [47 / 7, 547.5 / 7]
     args.landmark_unit = "weeks"
@@ -437,6 +446,20 @@ def test_multimodal_reuses_encodings_with_patient_level_resampling(
         args += ["--horizon-days", "20"]
     seen = []
     old = fm.PatientEncodingCache.encode_patient
+    learned = fm.multimodal_pfn_learned_columns
+    serialized = fm.cohort_rows
+    count = {"temporal": 0, "serialize": 0, "retention": 0}
+    retention = mm.check_chunk_retention
+
+    def track(name, fun):
+        def wrapper(*a, **kw):
+            count[name] += 1
+            return fun(*a, **kw)
+        return wrapper
+
+    monkeypatch.setattr(fm, "multimodal_pfn_learned_columns", track("temporal", learned))
+    monkeypatch.setattr(fm, "cohort_rows", track("serialize", serialized))
+    monkeypatch.setattr(mm, "check_chunk_retention", track("retention", retention))
 
     def encode(self, row):
         seen.append(row["patient_id"])
@@ -465,6 +488,7 @@ def test_multimodal_reuses_encodings_with_patient_level_resampling(
     monkeypatch.setattr(fm.MultimodalTabularPFNMethod, "predict", check)
     with pytest.warns(UserWarning, match="each tail"):
         mm.main(args)
+    assert count == {"temporal": 1, "serialize": 1, "retention": 1}
     assert len(seen) == len(set(seen)) == len(data)
     assert calls[0] == 28 and len(calls) == 5 and max(calls[1:]) < 28
     tab = pq.read_table(out)

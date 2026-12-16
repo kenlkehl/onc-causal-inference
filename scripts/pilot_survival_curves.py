@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import math
 import time
+import warnings
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -28,8 +29,16 @@ from oci.tabular_pfn.survival_curve import (
     mean_losses,
     observed_nll,
 )
-from scripts.prepare_survival_curves import atomic_json, digest, read_split, set_device
+from scripts.prepare_survival_curves import (
+    ROOT,
+    atomic_json,
+    digest,
+    read_split,
+    set_device,
+)
 
+ENCODER = "oci/tabular_pfn/survival_curve.py"
+ARCHIVED_ENCODER = "6b7d1499a73eb604a3fa85631711153e740db7e13ab888e473a333c5bd7b4c35"
 WEIGHTS = {"observed": 1.0, "survival": 4.0, "arm_rmst": 8.0, "benefit": 16.0}
 MODES = ("curve", "direct", "observed", "curve_rmst", "risk_sets")
 LABELS = ("features", "treatment", "days", "event", "survival", "rmst")
@@ -45,7 +54,11 @@ class TrainingConfig:
     lr: float = 0.002
 
     def __post_init__(self):
-        if self.mode not in MODES or min(self.epochs, self.batch, self.width) < 1 or self.width % 4:
+        if (
+            self.mode not in MODES
+            or min(self.epochs, self.batch, self.width) < 1
+            or self.width % 4
+        ):
             raise ValueError("Invalid curve training configuration")
         if not 0 < self.lr < 1:
             raise ValueError("Invalid learning rate")
@@ -63,12 +76,16 @@ def objective(mode, pred, batch):
     # Each control reads only the fields it needs. In particular observed-only
     # training never reads a counterfactual label.
     if mode == "direct":
-        terms = mean_losses(pred, batch["rmst"])
+        terms = mean_losses(pred, batch["rmst"], support=batch.get("support"))
     elif mode == "curve_rmst":
-        terms = mean_losses(curve_values(pred)[1], batch["rmst"])
+        terms = mean_losses(
+            curve_values(pred)[1], batch["rmst"], support=batch.get("support")
+        )
     elif mode == "observed":
         terms = {
-            "observed": observed_nll(pred, batch["treatment"], batch["days"], batch["event"]).mean()
+            "observed": observed_nll(
+                pred, batch["treatment"], batch["days"], batch["event"]
+            ).mean()
         }
     elif mode in ("curve", "risk_sets"):
         terms = curve_losses(
@@ -78,6 +95,7 @@ def objective(mode, pred, batch):
             batch["event"],
             batch["survival"],
             batch["rmst"],
+            support=batch.get("support"),
         )
     else:
         raise ValueError("Unknown curve objective")
@@ -85,7 +103,10 @@ def objective(mode, pred, batch):
 
 
 def _tensor_data(arrays, device):
-    return {k: torch.from_numpy(arrays[k]).flatten(0, 1).to(device) for k in LABELS}
+    result = {k: torch.from_numpy(arrays[k]).flatten(0, 1).to(device) for k in LABELS}
+    support = torch.from_numpy(arrays["support"]).to(device)
+    result["support"] = support.repeat_interleave(arrays["features"].shape[1], dim=0)
+    return result
 
 
 @torch.inference_mode()
@@ -98,7 +119,9 @@ def development(head, mode, dev):
     out = {
         "rmse_days": tau.square().mean(0).sqrt().tolist(),
         "norm_rmse": float((tau / tau.new_tensor(LANDMARKS)).square().mean().sqrt()),
-        "arm_norm_rmse": float((err / err.new_tensor(LANDMARKS)).square().mean().sqrt()),
+        "arm_norm_rmse": float(
+            (err / err.new_tensor(LANDMARKS)).square().mean().sqrt()
+        ),
     }
     if s is not None:
         out["survival_rmse"] = float((s - dev["survival"]).square().mean().sqrt())
@@ -119,17 +142,45 @@ def _save(path, head, cfg, train_info, dev_info, history):
         "history": history,
         "weights": WEIGHTS,
         "training_sha256": digest(Path(__file__)),
+        "encoder_sha256": digest(ROOT / ENCODER),
         "state_dict": {k: v.detach().cpu() for k, v in head.state_dict().items()},
     }
     torch.save(state, temp)
     temp.replace(path)
 
 
-def load_head(path: Path, backbone_sha256: str, device: str, mode: str = "curve"):
+def load_head(
+    path: Path,
+    backbone_sha256: str,
+    device: str,
+    mode: str = "curve",
+    *,
+    allow_historical=False,
+):
     saved = torch.load(path, map_location="cpu", weights_only=True)
+    historical = saved.get("schema") == "tabular_curve_pilot_v1"
+    expected = ARCHIVED_ENCODER if historical else digest(ROOT / ENCODER)
+    if historical and not allow_historical:
+        raise ValueError(
+            "Archived feature definitions require explicit --allow-historical"
+        )
     if (
-        saved.get("schema") != PILOT_SCHEMA
-        or saved.get("ends") != list(ENDS)
+        not historical
+        and (
+            saved.get("schema") != PILOT_SCHEMA
+            or saved.get("encoder_sha256") != expected
+        )
+    ) or any(
+        saved.get(key, {}).get("sources", {}).get(ENCODER) != expected
+        for key in ("train", "dev")
+    ):
+        raise ValueError("Incompatible survival encoder SHA-256")
+    if historical:
+        warnings.warn(
+            "Replaying archived v1 features with known temporal and risk-set limitations"
+        )
+    if (
+        saved.get("ends") != list(ENDS)
         or saved.get("landmarks") != list(LANDMARKS)
         or saved.get("n_inputs") != N_INPUTS
         or saved.get("days_per_unit") != DAYS_PER_UNIT
@@ -139,7 +190,7 @@ def load_head(path: Path, backbone_sha256: str, device: str, mode: str = "curve"
     if saved["train"]["backbone_sha256"] != backbone_sha256:
         raise ValueError("This head requires its original frozen PFN")
     cfg = TrainingConfig(**saved["config"])
-    head = CurveHead(direct=mode == "direct", width=cfg.width)
+    head = CurveHead(direct=mode == "direct", width=cfg.width, historical=historical)
     head.load_state_dict(saved["state_dict"], strict=True)
     if not torch.equal(head.horizons, torch.tensor(ENDS, dtype=head.horizons.dtype)):
         raise ValueError("Checkpoint uses incompatible interval edges")
@@ -147,6 +198,11 @@ def load_head(path: Path, backbone_sha256: str, device: str, mode: str = "curve"
 
 
 def fit(cfg: TrainingConfig, train, dev, train_info, dev_info, directory: Path):
+    if any(
+        d.get("sources", {}).get(ENCODER) != digest(ROOT / ENCODER)
+        for d in (train_info, dev_info)
+    ):
+        raise ValueError("Feature cache and training use different survival encoders")
     if train_info["backbone_sha256"] != dev_info["backbone_sha256"]:
         raise ValueError("Training and development used different backbones")
     directory.mkdir(parents=True, exist_ok=True)
@@ -157,10 +213,24 @@ def fit(cfg: TrainingConfig, train, dev, train_info, dev_info, directory: Path):
     rng = torch.Generator().manual_seed(cfg.seed + 1)
     device = train["features"].device
     head = CurveHead(direct=cfg.mode == "direct", width=cfg.width).to(device)
-    opt = torch.optim.AdamW(head.parameters(), lr=cfg.lr, weight_decay=0.01)
+    opt = torch.optim.AdamW(
+        [
+            {
+                "params": [p for p in head.parameters() if p.ndim > 1],
+                "weight_decay": 0.01,
+            },
+            {
+                "params": [p for p in head.parameters() if p.ndim <= 1],
+                "weight_decay": 0.0,
+            },
+        ],
+        lr=cfg.lr,
+    )
     total = len(train["features"])
     steps = cfg.epochs * math.ceil(total / cfg.batch)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=0.05 * cfg.lr)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+        opt, T_max=steps, eta_min=0.05 * cfg.lr
+    )
     start = time.monotonic()
     history = []
     print(
@@ -183,7 +253,9 @@ def fit(cfg: TrainingConfig, train, dev, train_info, dev_info, directory: Path):
             pred = head(head_inputs(cfg.mode, batch["features"]))
             loss, terms = objective(cfg.mode, pred, batch)
             loss.backward()
-            norm = torch.nn.utils.clip_grad_norm_(head.parameters(), 1.0, error_if_nonfinite=True)
+            norm = torch.nn.utils.clip_grad_norm_(
+                head.parameters(), 1.0, error_if_nonfinite=True
+            )
             opt.step()
             sched.step()
             for k, v in {**terms, "loss": loss, "grad_norm": norm}.items():
@@ -203,9 +275,13 @@ def fit(cfg: TrainingConfig, train, dev, train_info, dev_info, directory: Path):
             round(time.monotonic() - start, 1),
             flush=True,
         )
-        atomic_json(directory / f"{cfg.mode}.json", {"config": asdict(cfg), "history": history})
+        atomic_json(
+            directory / f"{cfg.mode}.json", {"config": asdict(cfg), "history": history}
+        )
     _save(path, head, cfg, train_info, dev_info, history)
-    loaded, metadata = load_head(path, train_info["backbone_sha256"], str(device), cfg.mode)
+    loaded, metadata = load_head(
+        path, train_info["backbone_sha256"], str(device), cfg.mode
+    )
     for key, param in head.state_dict().items():
         if not torch.equal(param, loaded.state_dict()[key]):
             raise RuntimeError("Survival head round-trip failed")
@@ -223,7 +299,9 @@ def train_heads(args):
     dev = _tensor_data(arrays, args.device)
     for mode in args.modes:
         fit(
-            TrainingConfig(mode, args.seed, args.epochs, args.batch, args.width, args.lr),
+            TrainingConfig(
+                mode, args.seed, args.epochs, args.batch, args.width, args.lr
+            ),
             train,
             dev,
             train_info,

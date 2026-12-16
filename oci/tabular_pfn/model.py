@@ -17,7 +17,7 @@ Scales cleanly to P = 3,500+ candidate features and N = 10,000+ patients via:
      posterior uncertainty head.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 import warnings
 
@@ -34,6 +34,7 @@ from .outcomes import (
     breslow_cumulative_hazard,
     cox_working_weights,
     nelson_aalen_cumulative_hazard,
+    normalize_outcome_type,
     normalize_role_hints_tensor,
     outcome_type_id,
     rmst_conditional_working_time,
@@ -67,6 +68,16 @@ NUM_ROLES = len(ROLE_NAMES)
 
 
 LOO_MODES = ("clamp_legacy", "exact")
+ATTENTION_PRECISIONS = ("auto", "fp32")
+ATTENTION_PRECISION_HELP = (
+    "Study attention arithmetic. 'auto' uses BF16 on supported CUDA devices. "
+    "'fp32' disables BF16 autocast for the tabular study layers."
+)
+RIDGE_PRECISIONS = ("original", "mixed")
+RIDGE_PRECISION_HELP = (
+    "Ridge arithmetic for exact leave-one-out. 'mixed' uses guarded IEEE float32 "
+    "products and float64 factorizations. It can change predictions."
+)
 #: Checkpoint format of a model with any pre-registered numerical fix switched on.
 FIXED_FORMAT_VERSION = 2
 
@@ -130,8 +141,13 @@ class TabularModelConfig:
     cate_loss_normalize: bool = False
     cate_loss_type: str = "mse"  # "mse" | "rmse_mse" | "huber_mse"
     ard_cate_loss_weight: float = 0.0
+    # Preserve the original arithmetic on existing checkpoints and resumes.
+    ridge_precision: str = "original"
+    attention_precision: str = "auto"
 
     def __post_init__(self):
+        if self.rmst_full_support and not self.enable_rmst:
+            raise ValueError("rmst_full_support requires enable_rmst=True")
         if self.enable_rmst and not self.enable_multi_outcome:
             raise ValueError("RMST requires multi-outcome conditioning")
         if (
@@ -164,6 +180,12 @@ class TabularModelConfig:
             raise ValueError("use_v5_epistasis requires use_v4_interactions=True")
         if self.loo_mode not in LOO_MODES:
             raise ValueError(f"loo_mode must be one of {LOO_MODES}")
+        if self.attention_precision not in ATTENTION_PRECISIONS:
+            raise ValueError(f"attention_precision must be one of {ATTENTION_PRECISIONS}")
+        if self.ridge_precision not in RIDGE_PRECISIONS:
+            raise ValueError(f"ridge_precision must be one of {RIDGE_PRECISIONS}")
+        if self.ridge_precision == "mixed" and self.loo_mode != "exact":
+            raise ValueError("Mixed ridge precision requires loo_mode='exact'")
         if not 0.0 < self.loo_max_leverage <= 1.0:
             raise ValueError("loo_max_leverage must be in (0, 1]")
         if self.small_p_em_min_features < 0:
@@ -250,6 +272,10 @@ class TabularMemory:
     rmst_support: torch.Tensor | None = None
     role_hints: torch.Tensor | None = None
     last_ard_tau: torch.Tensor | None = None
+    # Only the experimental interval readout retains these differentiable states.
+    interval_context: torch.Tensor | None = None
+    interval_query: torch.Tensor | None = None
+    interval_arms: torch.Tensor | None = None
 
     def max_gate(self, kind: str) -> torch.Tensor:
         if kind == "er":
@@ -264,6 +290,31 @@ class TabularMemory:
             raise ValueError(f"Unknown gate kind {kind!r}")
         valid = [t for t in parts if t is not None]
         return torch.stack(valid, dim=-1).max(dim=-1).values
+
+
+@dataclass(frozen=True)
+class _PatientGroups:
+    """Distinct context patients in a resample, identified by original row index."""
+
+    first: torch.Tensor
+    inverse: torch.Tensor
+    sqrt_count: torch.Tensor
+
+    @classmethod
+    def from_rows(cls, rows, n, device):
+        ids = np.asarray(rows)
+        if ids.shape != (n,) or ids.dtype.kind not in "iu" or (ids < 0).any():
+            raise ValueError("Expected one nonnegative integer patient index per context row")
+        _, first, inverse, counts = np.unique(
+            ids, return_index=True, return_inverse=True, return_counts=True
+        )
+        if len(first) == n:
+            return None
+        return cls(
+            torch.as_tensor(first, dtype=torch.long, device=device),
+            torch.as_tensor(inverse, dtype=torch.long, device=device),
+            torch.as_tensor(np.sqrt(counts), dtype=torch.float64, device=device),
+        )
 
 
 def _exact_loo_residuals(A_ctx, y_ctx, lambdas, intercept_reg):
@@ -300,48 +351,82 @@ def _exact_loo_residuals(A_ctx, y_ctx, lambdas, intercept_reg):
 
 
 def _fit_ard_loo_cv_ridge(A_ctx, y_ctx, lambdas, cv_temp, *, intercept_reg=1e-4, loo_mode="clamp_legacy",
-                          max_leverage=None):
+                          max_leverage=None, patient_groups: _PatientGroups | None = None,
+                          ridge_precision="original"):
     """Differentiable closed-form batched LOO-CV Ridge via Cholesky with an fp64 retry.
 
     ``loo_mode="clamp_legacy"`` (format 1) computes the leverage in fp32 and
     clamps ``1 - h`` at 0.01, which understates LOO errors of weakly penalized
-    fits when ``D`` approaches or exceeds ``N``. ``loo_mode="exact"`` uses
-    :func:`_exact_loo_residuals` and leaves out of the penalty blend every
-    penalty whose largest leverage exceeds ``max_leverage`` (all penalties are
-    kept when none qualifies). The weights and Cholesky factor (used for query
-    predictions) are the same in both modes.
+    fits when ``D`` approaches or exceeds ``N``. ``loo_mode="exact"`` excludes
+    penalties whose largest leverage exceeds ``max_leverage``, keeping all
+    if none qualifies. The original solver replays previous checkpoints.
+    The mixed solver uses the same deletion and blend rules with guarded
+    IEEE float32 products and shared primal factorizations.
     """
-    d = A_ctx.shape[1]
-    k = len(lambdas)
-    G = A_ctx.T @ A_ctx  # (D, D)
-    rhs = (A_ctx.T @ y_ctx).unsqueeze(0).expand(k, -1).unsqueeze(-1)  # (K, D, 1)
+    mixed = ridge_precision == "mixed"
+    if ridge_precision not in RIDGE_PRECISIONS or (mixed and loo_mode != "exact"):
+        raise ValueError("Invalid ridge precision for this leave-one-out mode")
+    # The rest of the PFN sees the expanded draw. Its means, attention and
+    # risk sets therefore already include each original patient's frequency.
+    # A row-wise deletion would leave identical copies inside the ridge fit.
+    # Collapse *only* the linear solve to sqrt(m_i) times the design and
+    # response. Its ordinary LOO now deletes the whole patient, its leverage
+    # is m_i h_i, and each squared residual already has weight m_i.
+    original_dtype = A_ctx.dtype
+    n_rows = len(A_ctx)
+    if patient_groups is not None:
+        groups = patient_groups
+        if len(groups.inverse) != n_rows:
+            raise ValueError("Ridge patient groups do not match the resampled context")
+        dtype = original_dtype if mixed else torch.float64
+        root = groups.sqrt_count.to(dtype)
+        A_ctx = A_ctx[groups.first].to(dtype) * root[:, None]
+        y_ctx = y_ctx[groups.first].to(dtype) * root
+        lambdas = lambdas.to(dtype)
 
-    eye = torch.eye(d, device=A_ctx.device, dtype=A_ctx.dtype)
-    pen = lambdas[:, None, None] * eye[None]
-    pen[:, 0, 0] = intercept_reg
-    try:
-        chol = torch.linalg.cholesky(G.unsqueeze(0) + pen)  # (K, D, D)
-    except torch.linalg.LinAlgError:
-        # Nearly dependent columns can lose a small positive penalty to fp32
-        # roundoff. Rebuild the Gram matrix AND right-hand side from the design
-        # in fp64, preserving the penalty grid, intercept and autograd graph.
-        # A second failure or nonfinite input must still stop training.
-        if A_ctx.dtype != torch.float32 or not all(
-            bool(torch.isfinite(x).all()) for x in (A_ctx, y_ctx, lambdas)
-        ):
-            raise
-        fit64, y_loo64 = _fit_ard_loo_cv_ridge(
-            A_ctx.double(), y_ctx.double(), lambdas.double(), cv_temp,
-            intercept_reg=intercept_reg, loo_mode=loo_mode, max_leverage=max_leverage,
-        )
-        return RidgeFit(weights=fit64.weights.float(), chol=fit64.chol.float(),
-                        alpha=fit64.alpha.float()), y_loo64.float()
-    w = torch.cholesky_solve(rhs, chol).squeeze(-1)  # (K, D)
+    def result(fit, predictions):
+        restored = predictions if patient_groups is None else (predictions / root)[groups.inverse]
+        return RidgeFit(weights=fit.weights.to(original_dtype), chol=fit.chol.to(original_dtype),
+                        alpha=fit.alpha.to(original_dtype)), restored.to(original_dtype)
+
+    if mixed:
+        from .ridge import factors
+
+        chol, w, loo_resid, h64 = factors(A_ctx, y_ctx, lambdas, intercept_reg, max_leverage)
+    else:
+        # Original query solve for both checkpoint formats.
+        d = A_ctx.shape[1]
+        k = len(lambdas)
+        G = A_ctx.T @ A_ctx  # (D, D)
+        rhs = (A_ctx.T @ y_ctx).unsqueeze(0).expand(k, -1).unsqueeze(-1)  # (K, D, 1)
+
+        eye = torch.eye(d, device=A_ctx.device, dtype=A_ctx.dtype)
+        pen = lambdas[:, None, None] * eye[None]
+        pen[:, 0, 0] = intercept_reg
+        try:
+            chol = torch.linalg.cholesky(G.unsqueeze(0) + pen)  # (K, D, D)
+        except torch.linalg.LinAlgError:
+            # Nearly dependent columns can lose a small positive penalty to fp32
+            # roundoff. Rebuild the Gram matrix AND right-hand side from the design
+            # in fp64, preserving the penalty grid, intercept and autograd graph.
+            # A second failure or nonfinite input must still stop training.
+            if A_ctx.dtype != torch.float32 or not all(
+                bool(torch.isfinite(x).all()) for x in (A_ctx, y_ctx, lambdas)
+            ):
+                raise
+            fit64, y_loo64 = _fit_ard_loo_cv_ridge(
+                A_ctx.double(), y_ctx.double(), lambdas.double(), cv_temp,
+                intercept_reg=intercept_reg, loo_mode=loo_mode, max_leverage=max_leverage,
+            )
+            return RidgeFit(weights=fit64.weights.float(), chol=fit64.chol.float(),
+                            alpha=fit64.alpha.float()), y_loo64.float()
+        w = torch.cholesky_solve(rhs, chol).squeeze(-1)  # (K, D)
+        if loo_mode == "exact":
+            resid64, h64 = _exact_loo_residuals(A_ctx, y_ctx, lambdas, intercept_reg)
+            loo_resid = resid64.to(A_ctx.dtype)
 
     if loo_mode == "exact":
-        resid64, h64 = _exact_loo_residuals(A_ctx, y_ctx, lambdas, intercept_reg)
-        loo_resid = resid64.to(A_ctx.dtype)
-        loo_mse = loo_resid.square().mean(dim=1)  # (K,)
+        loo_mse = loo_resid.square().sum(dim=1) / n_rows  # (K,)
         y_loo_k = y_ctx.unsqueeze(0) - loo_resid
         keep = torch.ones_like(loo_mse, dtype=torch.bool)
         if max_leverage is not None:
@@ -355,7 +440,7 @@ def _fit_ard_loo_cv_ridge(A_ctx, y_ctx, lambdas, cv_temp, *, intercept_reg=1e-4,
         alpha = F.softmax(torch.where(keep, logits, torch.full_like(logits, float("-inf"))), dim=0)
         w_blend = (alpha[:, None] * w).sum(dim=0)
         y_loo = (alpha[:, None] * y_loo_k).sum(dim=0)
-        return RidgeFit(weights=w_blend, chol=chol, alpha=alpha), y_loo
+        return result(RidgeFit(weights=w_blend, chol=chol, alpha=alpha), y_loo)
     V = torch.linalg.solve_triangular(
         chol, A_ctx.T.unsqueeze(0).expand(k, -1, -1), upper=False
     )  # (K, D, N)
@@ -363,14 +448,14 @@ def _fit_ard_loo_cv_ridge(A_ctx, y_ctx, lambdas, cv_temp, *, intercept_reg=1e-4,
     y_hat = (A_ctx @ w.T).T  # (K, N)
     denom = (1.0 - h).clamp_min(1e-2)
     loo_resid = (y_ctx.unsqueeze(0) - y_hat) / denom
-    loo_mse = loo_resid.square().mean(dim=1)  # (K,)
+    loo_mse = loo_resid.square().sum(dim=1) / n_rows  # (K,)
     y_loo_k = y_ctx.unsqueeze(0) - loo_resid
 
     scale = loo_mse.detach().std(unbiased=False).clamp_min(1e-5)
     alpha = F.softmax(-cv_temp * (loo_mse - loo_mse.min()) / scale, dim=0)
     w_blend = (alpha[:, None] * w).sum(dim=0)
     y_loo = (alpha[:, None] * y_loo_k).sum(dim=0)
-    return RidgeFit(weights=w_blend, chol=chol, alpha=alpha), y_loo
+    return result(RidgeFit(weights=w_blend, chol=chol, alpha=alpha), y_loo)
 
 
 @torch.no_grad()
@@ -961,6 +1046,10 @@ class _CorrBiasedColumnLayer(nn.Module):
         return h + self.ff(self.norm2(h))
 
 
+# One FP32 study tile is at most 256 MiB before the feed-forward expansion.
+_ATTENTION_TILE = 64 * 1024**2
+
+
 class _TabularTwoWayLayer(nn.Module):
     """Lightweight two-way TabPFN layer: feature-slot attention + sample cross-attention."""
 
@@ -999,6 +1088,7 @@ class SparseTabularCausalPFN(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.trained_survival_estimand: str | None = None
+        self.trained_outcomes: frozenset[str] | None = None
         c_dim = cfg.col_dim
         s_dim = cfg.study_width
         v3 = bool(cfg.use_v3_solver_basis)
@@ -1174,10 +1264,39 @@ class SparseTabularCausalPFN(nn.Module):
         tid = torch.tensor(outcome_type_id(scale.outcome_type), device=device, dtype=torch.long)
         return self.outcome_type_embed(tid).to(dtype=dtype)
 
-    def _loo_kwargs(self) -> dict:
+    def set_inference_precision(
+        self, *, ridge_precision: str | None = None, attention_precision: str | None = None
+    ) -> None:
+        """Set arithmetic before conditioning. The persistent checkpoint stays unchanged."""
+        changes = {
+            name: value for name, value in (
+                ("ridge_precision", ridge_precision), ("attention_precision", attention_precision)
+            ) if value is not None and value != getattr(self.cfg, name)
+        }
+        if changes:
+            cfg = replace(self.cfg, **changes)
+            warnings.warn(
+                f"Overriding checkpoint arithmetic {changes}. Predictions can change.",
+                stacklevel=2,
+            )
+            self.cfg = cfg
+
+    def _use_bf16(self, device: torch.device) -> bool:
+        return (
+            self.cfg.attention_precision == "auto"
+            and device.type == "cuda"
+            and torch.cuda.is_bf16_supported()
+        )
+
+    def _loo_kwargs(self, bootstrap_rows=None, *, n_ctx=None, device=None) -> dict:
+        options = {}
         if self.cfg.loo_mode == "exact":
-            return {"loo_mode": "exact", "max_leverage": float(self.cfg.loo_max_leverage)}
-        return {}
+            options.update(loo_mode="exact", max_leverage=float(self.cfg.loo_max_leverage))
+            if self.cfg.ridge_precision != "original":
+                options["ridge_precision"] = self.cfg.ridge_precision
+        if bootstrap_rows is not None:
+            options["patient_groups"] = _PatientGroups.from_rows(bootstrap_rows, n_ctx, device)
+        return options
 
     @staticmethod
     def _empirical_corr(X_sel: torch.Tensor) -> torch.Tensor:
@@ -1331,6 +1450,41 @@ class SparseTabularCausalPFN(nn.Module):
                 out[2 * n + start:2 * n + end].copy_(self._assemble_propensity_queries(slots, scale))
         return out
 
+    def _context_attention(self, context, *, checkpoint_layers):
+        """Build one memory per layer, with bounded FP32 feed-forward workspaces.
+
+        Split slot attention over patients and patient attention over slots.
+        Neither split partitions the keys in a softmax. Checkpoint the pieces
+        independently so recomputing a layer in backward keeps the same bound.
+        """
+        def run(fn, *args):
+            if checkpoint_layers:
+                return checkpoint(fn, *args, use_reentrant=False)
+            return fn(*args)
+
+        n, slots, width = context.shape
+        tiled = self.cfg.attention_precision == "fp32" and context.numel() > _ATTENTION_TILE
+        rows = max(1, _ATTENTION_TILE // (slots * width))
+        columns = max(1, _ATTENTION_TILE // (n * width))
+        memories = []
+        use_bf16 = self._use_bf16(context.device)
+        with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_bf16):
+            for i, layer in enumerate(self.study_layers):
+                if tiled:
+                    context = torch.cat([run(layer.slot_mix, part) for part in context.split(rows)])
+                else:
+                    context = run(layer.slot_mix, context)
+                memory = layer.sample_norm(context).transpose(0, 1)
+                memories.append(memory)
+                if i + 1 == len(self.study_layers):
+                    break
+                if tiled:
+                    parts = zip(context.split(columns, 1), memory.split(columns), strict=True)
+                    context = torch.cat([run(layer.sample_mix, x, m) for x, m in parts], dim=1)
+                else:
+                    context = run(layer.sample_mix, context, memory)
+        return memories
+
     def _stream_study(self, ctx, queries, batch_size):
         """Run one layer at a time, alternating independent patient and slot blocks.
 
@@ -1341,7 +1495,7 @@ class SparseTabularCausalPFN(nn.Module):
         dev = self.centers.device
         n = len(ctx)
         state = torch.cat((ctx, queries))
-        use_bf16 = dev.type == "cuda" and torch.cuda.is_bf16_supported()
+        use_bf16 = self._use_bf16(dev)
         with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_bf16):
             for i, layer in enumerate(self.study_layers):
                 for rows in state.split(batch_size):
@@ -1372,10 +1526,13 @@ class SparseTabularCausalPFN(nn.Module):
             slots = self._build_patient_slots(X, X2, M, mem, X_sat=X_sat, M_c=M_c)
             arm_pooled = self._attend_queries(self._assemble_arm_queries(slots, scale), mem.attn_memories)
             prop_pooled = self._attend_queries(self._assemble_propensity_queries(slots, scale), mem.attn_memories)
+            if mem.interval_context is not None:
+                mem.interval_query = slots
+                mem.interval_arms = arm_pooled.reshape(n_q, 2, -1)
         return self.head(arm_pooled).reshape(n_q, 2, -1), self.propensity_head(prop_pooled).squeeze(-1)
 
     def _attend_queries(self, queries, attn_memories):
-        use_bf16 = queries.is_cuda and torch.cuda.is_bf16_supported()
+        use_bf16 = self._use_bf16(queries.device)
         with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_bf16):
             for layer, memory in zip(self.study_layers, attn_memories, strict=True):
                 queries = layer.slot_mix(queries)
@@ -1438,12 +1595,31 @@ class SparseTabularCausalPFN(nn.Module):
         # Raw weights and legacy checkpoints may carry no training prior. The
         # size of the embedding alone cannot tell us which endpoint was trained.
         prior = saved.get("prior")
-        if isinstance(prior, dict) and prior.get("survival_outcome_prob", 0.0) > 0:
-            head.trained_survival_estimand = prior.get("survival_estimand")
+        if isinstance(prior, dict):
+            # Absent legacy probabilities are unknown. Explicit zeros are
+            # informative even when all embedding tensors are present.
+            continuous = prior.get("continuous_outcome_prob")
+            survival = prior.get("survival_outcome_prob")
+            if continuous is not None or survival is not None:
+                trained = set(OUTCOME_TYPES)
+                if continuous == 0:
+                    trained.discard("continuous")
+                if survival == 0:
+                    trained.difference_update(("survival", "rmst"))
+                elif survival is not None and survival > 0:
+                    target = prior.get("survival_estimand") or "log_hr"
+                    if target not in ("log_hr", "rmst"):
+                        raise ValueError(f"Unknown survival estimand {target!r} in checkpoint")
+                    head.trained_survival_estimand = target
+                    trained.discard("survival" if target == "rmst" else "rmst")
+                if (continuous or 0.0) + (survival or 0.0) >= 1:
+                    trained.discard("binary")
+                head.trained_outcomes = frozenset(trained)
         return head
 
     def check_outcome_type(self, otype: str) -> None:
-        """Check a canonical endpoint against the loaded checkpoint before predicting."""
+        """Check the requested endpoint, including aliases, before preprocessing."""
+        otype = normalize_outcome_type(otype)
         if otype == "survival" and self.trained_survival_estimand == "rmst":
             raise ValueError(
                 "This checkpoint was trained for RMST. The survival, tte, time_to_event and "
@@ -1458,6 +1634,11 @@ class SparseTabularCausalPFN(nn.Module):
                 )
             if not self.cfg.enable_rmst:
                 raise ValueError("RMST requires an RMST checkpoint")
+        if self.trained_outcomes is not None and otype not in self.trained_outcomes:
+            raise ValueError(
+                f"The checkpoint's training prior assigned zero probability to {otype}. "
+                "Use a checkpoint trained for this endpoint."
+            )
         if otype != "binary" and not self.cfg.enable_multi_outcome:
             warnings.warn(
                 f"Requested {otype} with multi-outcome conditioning disabled. "
@@ -1477,6 +1658,8 @@ class SparseTabularCausalPFN(nn.Module):
         outcome_type: str = "binary",
         event_ctx: torch.Tensor | None = None,
         role_hints: torch.Tensor | np.ndarray | None = None,
+        bootstrap_rows: np.ndarray | None = None,
+        interval_conditioning: bool = False,
     ) -> tuple[TabularMemory, ArmScale]:
         """Condition on observational context table ``(X_ctx, t_ctx, y_ctx)`` (zero oracle info).
 
@@ -1492,6 +1675,8 @@ class SparseTabularCausalPFN(nn.Module):
                 t_ctx, y_ctx, outcome_type=outcome_type, event=event_ctx
             )
             self.check_outcome_type(otype)
+            if interval_conditioning and (otype != "rmst" or inference_batch_size is not None):
+                raise ValueError("Interval conditioning needs an on-device RMST context")
             n_ctx, p = X_ctx.shape
             y_km_arm = y_raw
             if otype == "rmst":
@@ -1729,7 +1914,8 @@ class SparseTabularCausalPFN(nn.Module):
             cv_temp = F.softplus(self.log_cv_temp.float()) + 0.1
 
             lam_e = self.log_lam_e.float().exp().clamp(0.05, lam_hi)
-            prop_fit, e_loo = _fit_ard_loo_cv_ridge(A_e, t_f, lam_e, cv_temp, **self._loo_kwargs())
+            loo_kw = self._loo_kwargs(bootstrap_rows, n_ctx=n_ctx, device=X_ctx.device)
+            prop_fit, e_loo = _fit_ard_loo_cv_ridge(A_e, t_f, lam_e, cv_temp, **loo_kw)
             e_loo = e_loo.clamp(0.02, 0.98)
 
             if self.cfg.decouple_rlearner_propensity:
@@ -1749,7 +1935,7 @@ class SparseTabularCausalPFN(nn.Module):
                         [ones, X_nuis * g_er_lin[None, :], X2_nuis * g_er_nl[None, :]], dim=1
                     )
                 lam_er = self.log_lam_er.float().exp().clamp(0.05, lam_hi)
-                r_prop_fit, e_r_loo = _fit_ard_loo_cv_ridge(A_er, t_f, lam_er, cv_temp, **self._loo_kwargs())
+                r_prop_fit, e_r_loo = _fit_ard_loo_cv_ridge(A_er, t_f, lam_er, cv_temp, **loo_kw)
                 e_r_loo = e_r_loo.clamp(0.02, 0.98)
             else:
                 g_er_lin, g_er_nl = g_e_lin, g_e_nl
@@ -1762,7 +1948,7 @@ class SparseTabularCausalPFN(nn.Module):
                 sqrt_w1, y_m_w, _ = cox_working_weights(ev_f, H_na)
                 A_m_w = sqrt_w1.unsqueeze(-1) * A_m
                 out_fit, m_loo_w = _fit_ard_loo_cv_ridge(
-                    A_m_w, y_m_w, lam_m, cv_temp, **self._loo_kwargs()
+                    A_m_w, y_m_w, lam_m, cv_temp, **loo_kw
                 )
                 m_loo_raw = (m_loo_w / sqrt_w1).clamp(-4.0, 4.0)
                 cox_m_mean = m_loo_raw.mean().detach()
@@ -1774,12 +1960,14 @@ class SparseTabularCausalPFN(nn.Module):
             elif otype == "rmst":
                 # Covariate-adjusted, arm-stratified Cox/Breslow conditional remaining RMST
                 # using LOO-CV prognostic log-hazards on the screened nuisance basis A_m.
-                if float(ev_f.sum().item()) >= 1.0:
+                # The native interval model uses a KM summary at the first
+                # boundary only. Its time-varying input is observed risk sets.
+                if not interval_conditioning and float(ev_f.sum().item()) >= 1.0:
                     H_na_r = nelson_aalen_cumulative_hazard(y_raw, ev_f)
                     sqrt_w1, y_m_w, _ = cox_working_weights(ev_f, H_na_r)
                     A_m_w = sqrt_w1.unsqueeze(-1) * A_m.detach()
                     _, eta_loo_w = _fit_ard_loo_cv_ridge(
-                        A_m_w, y_m_w, lam_m.detach(), cv_temp.detach(), **self._loo_kwargs()
+                        A_m_w, y_m_w, lam_m.detach(), cv_temp.detach(), **loo_kw
                     )
                     eta_loo = (eta_loo_w / sqrt_w1).clamp(-4.0, 4.0)
                     eta_loo = eta_loo - eta_loo.mean()
@@ -1790,11 +1978,11 @@ class SparseTabularCausalPFN(nn.Module):
                 rmst_extra_feats = torch.stack(
                     [(y_raw >= 1.0).float(), (y_bj - y_raw).clamp(0.0, 1.0)], dim=-1
                 )
-                out_fit, m_loo = _fit_ard_loo_cv_ridge(A_m, y_bj, lam_m, cv_temp, **self._loo_kwargs())
+                out_fit, m_loo = _fit_ard_loo_cv_ridge(A_m, y_bj, lam_m, cv_temp, **loo_kw)
                 t_res = t_f - e_r_loo
                 y_res = y_bj - m_loo
             else:
-                out_fit, m_loo = _fit_ard_loo_cv_ridge(A_m, y_stat, lam_m, cv_temp, **self._loo_kwargs())
+                out_fit, m_loo = _fit_ard_loo_cv_ridge(A_m, y_stat, lam_m, cv_temp, **loo_kw)
                 t_res = t_f - e_r_loo
                 y_res = y_stat - m_loo
 
@@ -1954,7 +2142,7 @@ class SparseTabularCausalPFN(nn.Module):
             B_ctx = t_res.unsqueeze(-1) * A_tau
             lam_tau = self.log_lam_tau.float().exp().clamp(0.05, lam_hi)
             cate_fit, _ = _fit_ard_loo_cv_ridge(
-                B_ctx, y_res, lam_tau, cv_temp, intercept_reg=0.05, **self._loo_kwargs()
+                B_ctx, y_res, lam_tau, cv_temp, intercept_reg=0.05, **loo_kw
             )
 
             # 7. Select top attn_slots columns across (e_r, m, tau) gates for residual Two-Way TabPFN
@@ -2059,28 +2247,13 @@ class SparseTabularCausalPFN(nn.Module):
                 return tmp_mem, scale
 
             ctx_slots = self._build_patient_slots(X_s, X2_s, M_s, tmp_mem, X_sat=X_sat, M_c=M_c)
+            if interval_conditioning:
+                tmp_mem.interval_context = ctx_slots
             context = self._assemble_context(
                 ctx_slots, t_f, y_tok, scale, surv_feats=surv_feats, rmst_feats=rmst_extra_feats
             )
-            attn_memories = []
-            use_bf16 = context.is_cuda and torch.cuda.is_bf16_supported()
             use_ckpt = self.training and ((v5 and n_ctx > 1200) or (v4 and n_ctx > 4000))
-            with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_bf16):
-                for i, layer in enumerate(self.study_layers):
-                    if use_ckpt:
-                        context = checkpoint(layer.slot_mix, context, use_reentrant=False)
-                    else:
-                        context = layer.slot_mix(context)
-                    memory = layer.sample_norm(context).transpose(0, 1)  # (S, N_ctx, D)
-                    attn_memories.append(memory)
-                    if i + 1 < len(self.study_layers):
-                        if use_ckpt:
-                            context = checkpoint(
-                                layer.sample_mix, context, memory, use_reentrant=False
-                            )
-                        else:
-                            context = layer.sample_mix(context, memory)
-            tmp_mem.attn_memories = attn_memories
+            tmp_mem.attn_memories = self._context_attention(context, checkpoint_layers=use_ckpt)
             return tmp_mem, scale
 
     def _query_solver_stats(
@@ -2285,6 +2458,7 @@ class SparseTabularCausalPFN(nn.Module):
         outcome_type: str = "binary",
         event_ctx: torch.Tensor | None = None,
         role_hints: torch.Tensor | np.ndarray | None = None,
+        bootstrap_rows: np.ndarray | None = None,
     ):
         mem, scale = self.condition(
             X_ctx,
@@ -2294,6 +2468,7 @@ class SparseTabularCausalPFN(nn.Module):
             outcome_type=outcome_type,
             event_ctx=event_ctx,
             role_hints=role_hints,
+            bootstrap_rows=bootstrap_rows,
         )
         outcome_logits, prop_logits = self.query(X_q, mem, scale, M_q=M_q)
         return outcome_logits, prop_logits, scale, mem

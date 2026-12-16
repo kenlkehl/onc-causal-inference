@@ -1,4 +1,4 @@
-"""Matched full-network training experiment. Supports torchrun and recovery.
+"""Matched native survival experiment. Supports torchrun and recovery.
 
 All arms load one trusted mixed PFN including its original AdamW state. Files
 in the output tree are experimental and cannot replace a production run.
@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
+import warnings
 import math
 import time
 from pathlib import Path
@@ -18,18 +20,17 @@ import torch.distributed as dist
 from oci.tabular_pfn import training as tr
 from oci.tabular_pfn.distributed import training_session
 from oci.tabular_pfn.model import SparseTabularCausalPFN
-from oci.tabular_pfn.survival_curve import ENDS, CurveHead
+from oci.tabular_pfn.native_survival import MODES, NativeSurvivalPFN
+from oci.tabular_pfn.survival_curve import ENDS
 from scripts.joint_survival import (
-    ARMS,
     BATCH,
     QUERY,
-    JointPFN,
     generate,
     schedule,
     signature,
     study_loss,
 )
-from scripts.pilot_survival_curves import WEIGHTS, load_head
+from scripts.native_survival_objective import MEASUREMENTS, OBJECTIVE, accumulate
 from scripts.prepare_survival_curves import (
     ROOT,
     SOURCES,
@@ -38,9 +39,13 @@ from scripts.prepare_survival_curves import (
     set_device,
 )
 
-SCHEMA = "joint_survival_experiment_v1"
+SCHEMA = "native_survival_experiment_v2"
 FILES = (
     *SOURCES,
+    "oci/tabular_pfn/native_survival.py",
+    "scripts/native_survival_objective.py",
+    "causal_programs/program.py",
+    "causal_programs/covariates.py",
     "oci/tabular_pfn/training.py",
     "oci/tabular_pfn/outcomes.py",
     "oci/tabular_pfn/distributed.py",
@@ -62,16 +67,23 @@ def config(args):
         "batch": BATCH,
         "head_lr": args.head_lr,
         "backbone_sha": digest(args.backbone),
-        "head_sha": {k: digest(args.heads / (k + ".pt")) for k in ARMS[1:]}
-        if args.heads
-        else {},
-        "objective": WEIGHTS,
+        "schedule_steps": args.schedule_steps,
+        "objective": OBJECTIVE,
         "ends": list(ENDS),
         "files": {k: digest(ROOT / k) for k in FILES},
     }
 
 
-def initial(backbone_path, sha, heads, mode, device):
+def head_groups(head, weight_decay):
+    # GRU biases, linear biases and LayerNorm parameters are one-dimensional.
+    params = list(head.parameters())
+    return [
+        {"params": [p for p in params if p.ndim > 1], "weight_decay": weight_decay},
+        {"params": [p for p in params if p.ndim <= 1], "weight_decay": 0.0},
+    ]
+
+
+def initial(backbone_path, mode, device, replicate, schedule_steps):
     # Use a fresh CPU file mapping each time. Optimizer.load_state_dict can
     # alias storage on CPU. No updates from another arm are allowed here.
     state = torch.load(backbone_path, map_location="cpu", mmap=True, weights_only=False)
@@ -88,37 +100,50 @@ def initial(backbone_path, sha, heads, mode, device):
         raise ValueError(
             "This comparison requires the mixed Round 1 preset and optimizer"
         )
+    recorded = settings.get("steps")
+    if (
+        recorded is not None
+        and schedule_steps is not None
+        and recorded != schedule_steps
+    ):
+        raise ValueError("Requested schedule differs from the production checkpoint")
+    steps = recorded if recorded is not None else schedule_steps
+    if steps is None or int(steps) <= int(state["step"]):
+        raise ValueError(
+            "Supply --schedule-steps from the original run for a legacy checkpoint"
+        )
+    settings = {**settings, "steps": int(steps)}
     backbone = SparseTabularCausalPFN.from_checkpoint(state, device)
-    head = None
-    if mode != "scalar":
-        if heads is None:
-            torch.manual_seed(18861)
-            head = CurveHead(direct=mode == "direct").to(device)
-        else:
-            head, _ = load_head(heads / (mode + ".pt"), sha, device, mode)
-    net = JointPFN(backbone, mode, head)
+    # Every rank constructs the identical new head on CPU. No pretrained
+    # curve head, extra studies or optimizer state can enter one arm alone.
+    torch.manual_seed(18861 + replicate)
+    net = NativeSurvivalPFN(backbone, mode)
     optimizer = torch.optim.AdamW(backbone.parameters())
     optimizer.load_state_dict(state["optimizer"])
-    if head is not None:
-        optimizer.add_param_group({"params": head.parameters(), "weight_decay": 0.01})
+    for pg in head_groups(net.head, settings["weight_decay"]):
+        optimizer.add_param_group(pg)
     return net, optimizer, state["prior"], settings, int(state["step"])
 
 
-def rates(settings, origin, step, head_lr):
+def rates(settings, origin, step, head_lr, pilot_steps):
     elapsed = origin + step
     warmup = settings["warmup_steps"]
     if elapsed <= warmup:
         lr = settings["lr"] * elapsed / warmup
     else:
-        fraction = min(1.0, (elapsed - warmup) / max(45000 - warmup, 1))
+        fraction = min(1.0, (elapsed - warmup) / max(settings["steps"] - warmup, 1))
         lr = settings["lr"] * (0.05 + 0.475 * (1.0 + math.cos(math.pi * fraction)))
-    # Fine-tune the already trained head at a fixed rate. No monitor tuning.
-    return lr, head_lr
+    ramp = max(1, round(pilot_steps * 0.1))
+    phase = (step - ramp) / max(pilot_steps - ramp, 1)
+    gain = (
+        step / ramp if step <= ramp else 0.1 + 0.45 * (1.0 + math.cos(math.pi * phase))
+    )
+    return lr, head_lr * gain
 
 
 def local_tasks(tasks, group):
-    # Rank assignment independent of fitted arm. Both temporal heads
-    # evaluate two orientations and may recompute on long sequences.
+    # Survival studies measure component gradients on the same forward graph.
+    # Rank assignment is independent of the arm's loss.
     cost = [
         (2100 + n) * (3 if k == "rmst" and n > 1400 else 2 if k == "rmst" else 1)
         for k, _, n, _ in tasks
@@ -146,34 +171,64 @@ def global_hash(records, group, device):
     return hashlib.sha256(local[:, 1:].byte().cpu().numpy().tobytes()).hexdigest()
 
 
-def _norm(module):
-    grads = [p.grad.detach().norm() for p in module.parameters() if p.grad is not None]
-    return float(torch.stack(grads).norm()) if grads else 0.0
+def head_digest(head):
+    sha = hashlib.sha256()
+    for key, tensor in head.state_dict().items():
+        sha.update(key.encode())
+        sha.update(tensor.detach().cpu().contiguous().numpy().tobytes())
+    return sha.hexdigest()
 
 
-def read_model(path, device, *, expect=None):
-    saved = torch.load(path, map_location="cpu", mmap=True, weights_only=False)
-    if saved["config"]["schema"] != SCHEMA or saved["config"]["ends"] != list(ENDS):
-        raise ValueError("Incompatible joint experiment")
+# The December 16 native pilot predates the precision options. Allow only its
+# complete file manifest paired with the tested backward-compatible model.
+# New training, resume, and evaluation still require the exact source tree.
+_DEC16_SOURCE_SHA = "03b4f60d99ede0192e5a94e49928394fb648a2e34f17d404c3356b838389624a"
+_COMPATIBLE_MODEL_SHA = "bab3d50b0960cb4271186ad7e6fb388fa80b3cf402e921f425dd9e5b8655d266"
+
+
+def read_model(path, device, *, expect=None, allow_historical=False):
+    saved = torch.load(path, map_location="cpu", mmap=True, weights_only=True)
+    cfg = saved.get("config", {})
+    if cfg.get("schema") != SCHEMA or cfg.get("ends") != list(ENDS):
+        raise ValueError("Incompatible native survival experiment")
     mode = saved["mode"]
     if expect is not None and mode != expect:
         raise ValueError("Unexpected arm")
-    backbone = SparseTabularCausalPFN.from_checkpoint(saved, device)
-    head = None
-    if mode != "scalar":
-        head = CurveHead(direct=mode == "direct").to(device)
-        head.load_state_dict(saved["head"], strict=True)
-        if head.horizons.tolist() != list(ENDS):
-            raise ValueError("Unexpected interval endpoints")
-    return JointPFN(backbone, mode, head).eval(), saved
+    files = cfg["files"]
+    old = (
+        allow_historical
+        and "ridge_precision" not in saved.get("model", {})
+        and "attention_precision" not in saved.get("model", {})
+        and hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest() == _DEC16_SOURCE_SHA
+        and digest(ROOT / "oci/tabular_pfn/model.py") == _COMPATIBLE_MODEL_SHA
+    )
+    if old:
+        warnings.warn("Replaying the December 16 native pilot with its original arithmetic")
+    for name in (
+        "oci/tabular_pfn/native_survival.py",
+        "oci/tabular_pfn/survival_curve.py",
+        "oci/tabular_pfn/model.py",
+        "oci/tabular_pfn/ridge.py",
+        "oci/tabular_pfn/outcomes.py",
+        "oci/longitudinal/model.py",
+    ):
+        if old and name in ("oci/tabular_pfn/model.py", "oci/tabular_pfn/ridge.py"):
+            continue
+        if files.get(name) != digest(ROOT / name):
+            raise ValueError(f"Incompatible prediction code for {name}")
+    net = NativeSurvivalPFN(SparseTabularCausalPFN.from_checkpoint(saved, device), mode)
+    net.head.load_state_dict(saved["head"], strict=True)
+    return net.eval(), saved
 
 
 def train(args, settings, group, mode, replicate):
     started = time.monotonic()
     device = torch.device(args.device)
     net, opt, prior, run, origin = initial(
-        args.backbone, settings["backbone_sha"], args.heads, mode, device
+        args.backbone, mode, device, replicate, args.schedule_steps
     )
+    if origin + args.steps > run["steps"]:
+        raise ValueError("Pilot extends beyond the original training schedule")
     dest = args.out / f"rep{replicate}" / mode
     dest.mkdir(exist_ok=True, parents=True)
     cfg = {
@@ -181,6 +236,8 @@ def train(args, settings, group, mode, replicate):
         "replicate": replicate,
         "world_size": group.size,
         "origin": origin,
+        "schedule_steps": run["steps"],
+        "initial_head_sha": head_digest(net.head),
     }
     path = dest / "latest.pt"
     history = []
@@ -211,9 +268,9 @@ def train(args, settings, group, mode, replicate):
         len(history) + 1, min(args.stop_after or args.steps, args.steps) + 1
     ):
         start = time.monotonic()
-        lr = rates(run, origin, step, args.head_lr)
-        for pg, value in zip(opt.param_groups, lr):
-            pg["lr"] = value
+        lr, head_lr = rates(run, origin, step, args.head_lr, args.steps)
+        for i, pg in enumerate(opt.param_groups):
+            pg["lr"] = lr if i == 0 else head_lr
         opt.zero_grad(set_to_none=True)
         tasks = schedule(step, replicate, args.max_context)
         owned = local_tasks(tasks, group)
@@ -223,28 +280,33 @@ def train(args, settings, group, mode, replicate):
             "continuous": 0.0,
             "rmst": 0.0,
             "hints": 0,
-            "survival_grad": 0.0,
+            **{k: 0.0 for k in MEASUREMENTS},
         }
-        # First survival observation on its rank has an isolated, measurable
-        # gradient. Do not measure a sum of unrelated endpoint gradients.
-        for idx, j in enumerate(sorted(owned, key=lambda i: tasks[i][0] != "rmst")):
+        for j in sorted(owned, key=lambda i: tasks[i][0] != "rmst"):
             ep = generate(tasks[j], prior)
             records[j] = signature(ep)
-            loss, _ = study_loss(net, ep)
-            if not torch.isfinite(loss):
-                raise FloatingPointError(f"Nonfinite loss at {mode} {step} {j}")
-            (loss / BATCH).backward()
             kind = tasks[j][0]
-            acc[kind] += float(loss.detach()) / (6 if kind == "binary" else 3)
+            if kind == "rmst":
+                value, stats = accumulate(net, ep)
+                for key in MEASUREMENTS:
+                    acc[key] += stats[key] / 3
+            else:
+                loss, _ = study_loss(net, ep)
+                if not torch.isfinite(loss):
+                    raise FloatingPointError(f"Nonfinite loss at {mode} {step} {j}")
+                (loss / BATCH).backward()
+                value = float(loss.detach())
+                del loss
+            acc[kind] += value / (6 if kind == "binary" else 3)
             acc["hints"] += int(ep.get("role_hints") is not None)
-            if idx == 0 and kind == "rmst" and (step <= 3 or step % 25 == 0):
-                acc["survival_grad"] += _norm(net.backbone) * BATCH
-            del loss, ep
+            del ep
         sample_digest = global_hash(records, group, device)
         group.sum_gradients(net.parameters(), device)
         total = group.metrics(device, acc, {})
-        if (step <= 3 or step % 25 == 0) and not total["survival_grad"] > 0:
-            raise RuntimeError("Survival pathway has no backbone gradient")
+        if not math.isclose(
+            total["survival_grad"], OBJECTIVE["backbone_norm"], rel_tol=1e-5
+        ):
+            raise RuntimeError("Survival gradient normalization failed")
         grad = torch.nn.utils.clip_grad_norm_(
             net.backbone.parameters(), 1.0, error_if_nonfinite=True
         )
@@ -263,7 +325,8 @@ def train(args, settings, group, mode, replicate):
             "step": step,
             "seconds": time.monotonic() - start,
             "draw": sample_digest,
-            "lr": lr[0],
+            "lr": lr,
+            "head_lr": head_lr,
             "grad": float(grad),
             "head_grad": float(hg),
         }
@@ -332,25 +395,27 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--backbone", type=Path, required=True)
     p.add_argument(
-        "--heads",
-        type=Path,
-        help="directory with paired direct.pt and curve.pt. Omit for a cold head start",
+        "--schedule-steps", type=int, help="Original LR schedule for legacy checkpoints"
     )
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--device", default="cuda")
-    p.add_argument("--steps", type=int, default=400)
-    p.add_argument("--replicates", type=int, nargs="+", default=[0])
-    p.add_argument(
-        "--modes", nargs="+", choices=ARMS, default=["curve", "direct", "scalar"]
-    )
+    p.add_argument("--steps", type=int, default=200)
+    p.add_argument("--replicates", type=int, nargs="+", default=[3, 4, 5])
+    p.add_argument("--modes", nargs="+", choices=MODES, default=list(MODES))
     p.add_argument("--save-every", type=int, default=25)
     p.add_argument("--max-context", type=int, default=3200)
-    p.add_argument("--head-lr", type=float, default=0.00025)
+    p.add_argument("--head-lr", type=float, default=0.001)
     p.add_argument("--stop-after", type=int)
     p.add_argument("--gpu-memory", type=float, default=0.94)
     args = p.parse_args()
     if min(args.steps, args.save_every, args.head_lr, args.stop_after or 1) <= 0:
         p.error("Expected positive training parameters")
+    if (
+        len(set(args.replicates)) != len(args.replicates)
+        or len(set(args.modes)) != len(args.modes)
+        or not math.isfinite(args.head_lr)
+    ):
+        p.error("Use unique replicates, unique modes and a finite head LR")
     tr.disable_cudnn_attention()
     with training_session(args.device) as group:
         set_device(args.device, args.gpu_memory)

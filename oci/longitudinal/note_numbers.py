@@ -1369,6 +1369,8 @@ def _project_mentions_to_matrix(
 def apply_context_robust_scaling(
     X_ctx: torch.Tensor,
     X_q: torch.Tensor,
+    *,
+    bootstrap_rows=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Strictly context-fitted outlier winsorization and heavy-tail ``log1p`` preserving ``NaN``s."""
     k = X_ctx.shape[1]
@@ -1376,10 +1378,14 @@ def apply_context_robust_scaling(
         return X_ctx, X_q
     Xc = X_ctx.clone()
     Xq = X_q.clone()
+    distinct = None
+    if bootstrap_rows is not None:
+        first = np.unique(bootstrap_rows, return_index=True)[1]
+        distinct = torch.as_tensor(first, dtype=torch.long, device=X_ctx.device)
     for c in range(k):
         col_c = Xc[:, c]
         fin_c = torch.isfinite(col_c)
-        n_fin = int(fin_c.sum().item())
+        n_fin = int((fin_c if distinct is None else fin_c[distinct]).sum().item())
         if n_fin < 2:
             Xc[:, c] = float("nan")
             Xq[:, c] = float("nan")
@@ -1423,6 +1429,7 @@ def fit_and_project_num_km(
     n_iter: int = 12,
     return_labels: bool = False,
     gather_chunks: bool = False,
+    bootstrap_rows=None,
 ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, list[str]]:
     """Fit context-only ``NumKM`` centroids and project context & query to explicit float32 + NaN.
 
@@ -1502,7 +1509,7 @@ def fit_and_project_num_km(
     X_ctx = X_ctx[:, col_order]
     X_q = X_q[:, col_order]
 
-    X_ctx, X_q = apply_context_robust_scaling(X_ctx, X_q)
+    X_ctx, X_q = apply_context_robust_scaling(X_ctx, X_q, bootstrap_rows=bootstrap_rows)
 
     if k_eff < num_km_k:
         pad_c = torch.full((n_ctx, num_km_k - k_eff), float("nan"), device=dev, dtype=torch.float32)

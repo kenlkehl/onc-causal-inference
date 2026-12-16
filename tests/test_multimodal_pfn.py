@@ -400,6 +400,9 @@ def test_train_resume_and_evaluate_multimodal_pfn_end_to_end(tmp_path):
         resume=False,
     )
     assert res1["step"] == 2
+    args_record = json.loads((run_dir / "train_args.json").read_text())
+    assert args_record["prior"]["continuous_outcome_prob"] == prior.continuous_outcome_prob
+    assert args_record["prior"]["survival_outcome_prob"] == prior.survival_outcome_prob
     assert (run_dir / "checkpoint.pt").is_file()
     assert (run_dir / "best_checkpoint.pt").is_file()
     lines = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text().splitlines()]

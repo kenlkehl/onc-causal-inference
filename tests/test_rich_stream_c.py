@@ -1135,6 +1135,45 @@ def test_anchor_pool_gathers_only_selected_rows_even_with_tied_counts():
     assert torch.equal(w, weights[reference])
 
 
+def test_censoring_after_heavy_capture_uses_only_visible_counts(cache, tmp_path, monkeypatch):
+    from oci.longitudinal import record_capture
+    from oci.tabular_pfn import prior
+
+    entry = {"name": "rec", "weight": 1.0, "program": _record_program()}
+    lib = load_library(_library(tmp_path / "lib.json", {"record_program_prob": 1.0, "record_programs": [entry]}),
+                       use_cache=False)
+    store = rc.RichRecordsEpisodeStore(cache, "train")
+    kw = _stream_c_kwargs(lib, obs_mode_override="longitudinal", survival_outcome_prob=1.0, survival_estimand="rmst")
+    scores = []
+    convert = prior.convert_study_outcome
+
+    def check(*args, **kwargs):
+        scores.append(kwargs["censor_score"])
+        return convert(*args, **kwargs)
+
+    monkeypatch.setattr(prior, "convert_study_outcome", check)
+    counts = [0, 1, 2, 3, 4, 0]
+
+    def partial(store, sel, kept, rng):
+        n = len(sel)
+        assert all(k <= store.note_lengths[p] for k, p in zip(counts, sel, strict=True))
+        feeds = {name: np.ones(n) for name in rc.STRUCTURED_KEYS}
+        return record_capture.Capture("limited_feeds", np.full(n, 365), [list(range(k)) for k in counts], feeds)
+
+    monkeypatch.setattr(record_capture, "draw_capture", partial)
+    ep = store.sample_episode(3, 5, 1, "cpu", capture_prob=1, **kw)
+    assert ep["meta"]["outcome_type"] == "rmst"
+    v = np.log1p(counts)
+    np.testing.assert_allclose(scores[-1], (v - v[:5].mean()) / v[:5].std())
+    assert np.tanh(scores[-1][:5]).std() > .5
+
+    counts[:] = [0] * 6
+    ep = store.sample_episode(3, 5, 1, "cpu", capture_prob=1, **kw)
+    v = np.log1p([sum(len(row[k]) for k in rc.STRUCTURED_KEYS) for row in ep["rows_ctx"] + ep["rows_q"]])
+    assert v[:5].std() > 0
+    np.testing.assert_allclose(scores[-1], (v - v[:5].mean()) / v[:5].std())
+
+
 def test_capture_is_downstream_and_rebuilds_every_channel(cache, tmp_path):
     from oci.longitudinal.record_capture import PROFILES
 
@@ -1264,15 +1303,20 @@ def test_visible_documented_counts_and_measurements():
     assert empty["note_count_180"] == empty["pro_count_180"] == empty["has_pro_modality"] == 0
     assert empty["cross_modal_burst_7d"] == 0
     for name in ("platelets", "weight_kg", "platelet_nadir_180", "pro_fatigue",
-                 "days_since_discharge", "diabetes", "pro_completion_rate"):
+                 "days_since_discharge", "diabetes"):
         assert name not in empty
+    assert empty["pro_completion_rate"] == 0
     assert empty["lab_cadence_ratio"] == 1.0
     sparse = ("ldh_jump_60", "anc_cv_180", "pro_fatigue_slope", "weight_change_180")
     assert all(empty[name] == 0.0 for name in sparse)
     disabled = captured_documented_row(row, types, unavailable_feeds=("pros", "vitals", "labs"))
-    assert not set((*sparse, "lab_cadence_ratio", "pro_completion_rate")).intersection(disabled)
+    assert not set((*sparse, "lab_cadence_ratio", "pro_completion_rate", "lab_burst_14d", "pro_count_180",
+                    "pro_recency_days", "pro_burst_14d", "has_pro_modality", "cross_modal_burst_7d")).intersection(disabled)
     no_denominator = captured_documented_row(row, types, unavailable_feeds=("encounters",))
     assert no_denominator["pro_count_180"] > 0 and "pro_completion_rate" not in no_denominator
+    assert "ed_visits_90" not in no_denominator
+    no_ambulatory = captured_documented_row(row, types, unavailable_feeds=("outpatient",))
+    assert "pro_completion_rate" not in no_ambulatory and "ed_visits_90" in no_ambulatory
     old = captured_documented_row(dict(row, labs=[lab(-205, 220, 400, 3)]), types)
     assert old["platelet_nadir_180"] == 220
 
@@ -1311,12 +1355,40 @@ def test_visible_documented_contract_matches_reference_when_reconstructable(cach
     valid = np.isfinite(table)
     assert valid.sum() > 100
     for key in ("ldh_jump_60", "anc_cv_180", "platelet_nadir_180", "weight_change_180",
-                "pro_fatigue_slope", "lab_cadence_ratio"):
+                "pro_fatigue_slope", "lab_cadence_ratio", "pro_completion_rate"):
         j = store.documented_columns.index(key)
         np.testing.assert_array_equal(valid[:, j], np.isfinite(store.documented[sel, j]), err_msg=key)
     np.testing.assert_allclose(table[valid], store.documented[sel][valid], rtol=1e-6, atol=1e-6)
     for key in ("age", "male", "height_cm", "ecog", "insurance_tier", "medication_count", "disease_0"):
         assert not valid[:, store.documented_columns.index(key)].any()
+
+
+def test_captured_denominator_distinguishes_loss_from_zero_visits(cache):
+    from oci.longitudinal.record_capture import Capture
+
+    store = rc.RichRecordsEpisodeStore(cache, "train")
+    sel = np.arange(5)
+    rows = [dict(notes=[], labs=[], vitals=[], encounters=[], pros=[{
+        "day_from_index": -6, "responses": [{"symptom": "fatigue", "attribute": "severity", "score": 2}],
+    }]) for _ in sel]
+    rows[1]["encounters"] = [{"day_from_index": -8, "setting": "emergency"}]
+    rows[2]["encounters"] = [{"day_from_index": -8, "setting": "outpatient"}]
+    feeds = {name: np.ones(len(sel)) for name in rc.STRUCTURED_KEYS}
+    feeds["encounters"][1:3] = .5
+    feeds["pros"][3] = 0
+    feeds["encounters"][4] = 0
+    kept = [[] for _ in sel]
+    capture = Capture("limited_feeds", np.full(len(sel), 365), kept, feeds)
+    table = store._captured_table(sel, kept, rows,
+                                  ["pro_completion_rate", "ed_visits_90", "pro_count_180", "pro_recency_days"],
+                                  capture=capture)
+    np.testing.assert_allclose(table, [
+        [.25, 0, 1, 6],           # full coverage and genuinely zero encounters
+        [np.nan, 1, 1, 6],       # one ED visit does not establish outpatient availability
+        [.20, 0, 1, 6],          # one documented outpatient visit
+        [np.nan, 0, np.nan, np.nan],
+        [np.nan, np.nan, 1, 6],
+    ], equal_nan=True)
 
 
 def test_fused_capture_rebuilds_table_and_masks_role_hints(cache, tmp_path, monkeypatch):
@@ -1369,7 +1441,8 @@ def test_fused_capture_rebuilds_table_and_masks_role_hints(cache, tmp_path, monk
                     covered.add("icd")
             if name in {"age", "ecog", "ses_barrier_score", "disease_0"}:
                 assert mask[:, j].all()
-            if name in {"ldh", "albumin", "platelets", "pro_fatigue"}:
+            if name in {"ldh", "albumin", "platelets", "pro_fatigue", "pro_count_180",
+                        "has_pro_modality", "pro_recency_days", "pro_completion_rate", "lab_burst_14d"}:
                 assert mask[:-1, j].all()
                 if name == "ldh" and not mask[-1, j]:
                     covered.add("query_only")

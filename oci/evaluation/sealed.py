@@ -152,6 +152,7 @@ METHOD_CODE_FILES = (
     "oci/models/htr_number_summary.py",
     "oci/models/lossless_tokenization.py",
     "oci/tabular_pfn/model.py",
+    "oci/tabular_pfn/ridge.py",
     "oci/tabular_pfn/distributed.py",
     "oci/tabular_pfn/intervals.py",
     "oci/tabular_pfn/outcomes.py",

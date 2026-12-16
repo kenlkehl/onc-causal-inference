@@ -184,6 +184,7 @@ class _StubMultimodalPFN:
 def test_multimodal_pfn_predictor_splits_explicit_and_learned_columns():
     method = object.__new__(fm.MultimodalTabularPFNMethod)
     method.model = _StubMultimodalPFN()
+    method._bootstrap = None  # This test bypasses the constructor and uses the point predictor.
     rng = np.random.default_rng(0)
     Xc, Xq = rng.normal(size=(30, 7)), rng.normal(size=(5, 7))
     out = method._predictor(4)(Xc, np.r_[np.zeros(15), np.ones(15)], np.zeros(30), Xq)

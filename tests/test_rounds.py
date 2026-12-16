@@ -1038,6 +1038,42 @@ def test_legacy_mixed_log_has_no_pooled_binary_gap(tmp_path, part, key):
     assert stats["eval_context_size"] == 5000 and stats["binary_eval_cate_rmse"] is None
 
 
+def test_monitor_uses_custom_multimodal_prior_only_after_resolution(tmp_path):
+    from oci.longitudinal.multimodal_pfn import _record_effective_prior
+    from oci.rounds import report
+    from oci.tabular_pfn.prior import PriorConfig
+
+    path = tmp_path / "train_args.json"
+    original = {"preset": "custom", "args": {"eval_context_size": 83}}
+    path.write_text(json.dumps(original))
+    assert report._monitor_settings(tmp_path) == (83, False)
+    prior = PriorConfig(continuous_outcome_prob=.25, survival_outcome_prob=.5, survival_estimand="rmst")
+    _record_effective_prior(tmp_path, prior, 83)
+    assert report._monitor_settings(tmp_path) == (83, False)
+    saved = json.loads(path.read_text())
+    assert saved["prior"]["survival_outcome_prob"] == .5
+    assert saved["args"] == original["args"] and saved["preset"] == "custom"
+    _record_effective_prior(tmp_path, prior, 83)
+    with pytest.raises(ValueError, match="effective training prior"):
+        _record_effective_prior(tmp_path, PriorConfig(), 83)
+
+
+def test_multimodal_effective_prior_allows_only_identical_relocated_library(tmp_path):
+    from oci.longitudinal.multimodal_pfn import _record_effective_prior
+    from oci.tabular_pfn.prior import PriorConfig
+
+    original = PriorConfig(library_path="/original/library.json")
+    moved = PriorConfig(library_path="/another/mount/library.json")
+    _record_effective_prior(tmp_path, original, 800, library_sha="a" * 64)
+    record = tmp_path / "train_args.json"
+    initial = record.read_bytes()
+    _record_effective_prior(tmp_path, moved, 800, library_sha="a" * 64)
+    assert record.read_bytes() == initial
+    for changed in ("b" * 64, None):
+        with pytest.raises(ValueError, match="effective training prior"):
+            _record_effective_prior(tmp_path, moved, 800, library_sha=changed)
+
+
 def test_round_summary_slices_and_matched_in_prior_gap(tmp_path):
     from oci.rounds import report
 
@@ -1046,7 +1082,10 @@ def test_round_summary_slices_and_matched_in_prior_gap(tmp_path):
         run = tmp_path / name
         run.mkdir()
         (run / "metrics.jsonl").write_text(json.dumps({"step": 10, "eval_cate_rmse": 0.3}) + "\n")
-        (run / "train_args.json").write_text(json.dumps({"args": {"eval_context_size": size}}))
+        (run / "train_args.json").write_text(json.dumps({
+            "args": {"eval_context_size": size},
+            "prior": {"continuous_outcome_prob": 0, "survival_outcome_prob": 0},
+        }))
         runs[name] = run
     spec = {"round": 1, "comparators": {"heldout": "causal_forest_explicit"},
             "methods": [{"name": "fm_r01", "source": "heldout", "fm": "mm", "round": 1,

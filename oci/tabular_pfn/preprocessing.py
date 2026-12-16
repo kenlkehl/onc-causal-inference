@@ -83,6 +83,10 @@ class TabularPreprocessor:
     feature_names: list[str] = field(default_factory=list)
     source_columns: list[str] = field(default_factory=list)
     _fitted: bool = False
+    # Resampled contexts retain the coding of two-level categorical variables.
+    # Counts used to decide if a category has enough support are patient counts.
+    reference_levels: dict[str, str] = field(default_factory=dict)
+    bootstrap_rows: np.ndarray | None = field(default=None, repr=False)
 
     @staticmethod
     def _num_rows(table) -> int:
@@ -133,6 +137,13 @@ class TabularPreprocessor:
         self.feature_names = []
         self.source_columns = []
         n_rows = self._num_rows(table)
+        if self.bootstrap_rows is None:
+            self.reference_levels.clear()
+            distinct = None
+        else:
+            if np.shape(self.bootstrap_rows) != (n_rows,):
+                raise ValueError("Patient indices must match the number of context rows")
+            distinct = np.unique(self.bootstrap_rows, return_index=True)[1]
         for col in feature_cols:
             raw = self._col_values(table, col)
             parsed_num = []
@@ -182,7 +193,8 @@ class TabularPreprocessor:
             else:
                 counts: dict[str, int] = {}
                 unknown_count = 0
-                for v in raw:
+                values = raw if distinct is None else [raw[i] for i in distinct]
+                for v in values:
                     if v is None:
                         continue
                     s = str(v).strip()
@@ -198,12 +210,14 @@ class TabularPreprocessor:
                     for cat, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
                     if cnt >= self.min_category_count
                 ][: self.max_categories_per_col]
-                if not kept and not (0 < unknown_count < n_rows):
+                if self.drop_reference_level:
+                    if distinct is None and len(kept) == 2 and len(counts) == 2:
+                        self.reference_levels[col] = kept[0]
+                    if col in self.reference_levels:
+                        kept = [v for v in kept if v != self.reference_levels[col]]
+                add_unk = 0 < unknown_count < len(values)
+                if not kept and not add_unk:
                     continue
-                if self.drop_reference_level and len(kept) == 2 and len(counts) == 2:
-                    # Two complementary indicators: keep the less frequent category only.
-                    kept = kept[1:]
-                add_unk = 0 < unknown_count < n_rows
                 self.specs.append(
                     _ColumnSpec(
                         source_name=col,
@@ -219,7 +233,12 @@ class TabularPreprocessor:
                     self.feature_names.append(f"{col}__documented_unknown")
                     self.source_columns.append(col)
         if not self.feature_names and not allow_empty:
-            raise ValueError("No non-constant candidate features survived preprocessing")
+            if self.bootstrap_rows is None:
+                raise ValueError("No non-constant candidate features survived preprocessing")
+            # Some valid small draws have no variation at all. Give the PFN a
+            # constant, inactive column, without drawing again or using a query.
+            self.feature_names.append("__constant_context__")
+            self.source_columns.append("__constant_context__")
         self._fitted = True
         return self
 
@@ -228,7 +247,8 @@ class TabularPreprocessor:
             raise RuntimeError("TabularPreprocessor must be fit() before transform()")
         n_rows = self._num_rows(table)
         if not self.specs:
-            return np.zeros((n_rows, 0), dtype=np.float32), np.zeros((n_rows, 0), dtype=np.float32)
+            x = np.zeros((n_rows, len(self.feature_names)), dtype=np.float32)
+            return x, np.zeros_like(x)
         n_out = len(self.feature_names)
         X = np.zeros((n_rows, n_out), dtype=np.float32)
         M = np.zeros((n_rows, n_out), dtype=np.float32)

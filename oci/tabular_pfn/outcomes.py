@@ -88,6 +88,28 @@ def monitor_study_score(record: Mapping[str, Any]) -> dict:
     )
 
 
+def pooled_monitor_correlations(records) -> tuple[float | None, float | None]:
+    """Pool patients in context-scale units using the cohort scoring rules.
+
+    This diagnostic includes between-study variation. A completely constant
+    target gives no ranking information. A flat prediction against varying
+    truth receives zero. The evaluation harness also handles rank ties.
+    """
+    if not records:
+        return None, None
+    scaled = {}
+    for key in ("pred_ite", "true_ite"):
+        pieces = []
+        for record in records:
+            scale = float(record.get("outcome_scale", 1.))
+            if not np.isfinite(scale) or scale <= 0.:
+                raise ValueError("Monitor outcome scale must be finite and positive")
+            pieces.append(np.asarray(record[key], dtype=np.float64) / scale)
+        scaled[key] = np.concatenate(pieces)
+    metrics = monitor_study_score(scaled)
+    return metrics["pearson"], metrics["spearman"]
+
+
 def mean_monitor_correlation(records) -> float | None:
     values = [s["pearson"] for r in records if not (s := monitor_study_score(r))["null_cohort"]]
     return float(np.mean(values)) if values else None
@@ -808,7 +830,8 @@ def rmst_conditional_working_time(
     using estimated arm-specific Breslow baselines and working prognostic scores.
     This is a feature, not an unbiased censoring adjustment. A misspecified risk model
     or a lack of follow-up support can distort conditional residual life. Use the exact
-    step integral for small arms and midpoint quadrature for larger ones.
+    step integral through max(256, n_grid) rows per arm and midpoint quadrature
+    for larger ones. Ties cannot change the integration rule at fixed arm size.
     """
     if int(n_grid) < 1:
         raise ValueError("n_grid must be positive")
@@ -855,7 +878,9 @@ def rmst_conditional_working_time(
         u = u_a[early_cens, None]
         w = torch.exp(eta_a[early_cens, None])
         H_u = H_g[torch.searchsorted(uniq_t, u[:, 0].contiguous())][:, None]
-        if n_uniq <= n_grid:
+        # Use the original arm size (fixed across stratified bootstrap
+        # samples). Resampling changes the number of distinct event times.
+        if len(u_a) <= max(n_grid, 256):
             right = torch.cat((uniq_t, uniq_t.new_ones(1)))
             left = torch.cat((uniq_t.new_zeros(1), uniq_t))
             width = (right - torch.maximum(u, left)).clamp_min(0.)

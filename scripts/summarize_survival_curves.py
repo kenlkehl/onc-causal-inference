@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
+from oci.evaluation.cate_metrics import COLLAPSE_TOL, NULL_TOL
 from oci.tabular_pfn.survival_curve import ENDS, LANDMARK_IDX, LANDMARKS
 from scripts.evaluate_survival_curves import read_record
 from scripts.prepare_survival_curves import atomic_json, digest
@@ -34,9 +35,12 @@ def compare_effects(pred, truth, horizon):
     tau = _contrast(truth)
     x, y = _center(dhat), _center(tau)
     px, py = x.std(1), y.std(1)
-    eps = horizon * 1.0e-7
-    valid = py > eps
-    r = np.divide((x * y).mean(1), px * py, out=np.zeros(len(y)), where=(px > eps) & valid)
+    eps = horizon * COLLAPSE_TOL
+    valid = py > horizon * NULL_TOL
+    r = np.divide(
+        (x * y).mean(1), px * py, out=np.zeros(len(y)), where=(px >= eps) & valid
+    )
+    u, v = x[valid], y[valid]
     error = dhat - tau
     return {
         "arm_rmse_days": _rms(pred - truth),
@@ -44,11 +48,15 @@ def compare_effects(pred, truth, horizon):
         "ate_rmse_days": _rms(error.mean(1)),
         "bias_days": float(error.mean()),
         "centered_rmse_days": _rms(x - y),
-        "centered_skill": float(1 - ((x - y) ** 2).sum() / (y**2).sum()) if valid.any() else None,
+        "centered_skill": float(1 - ((u - v) ** 2).sum() / (v**2).sum())
+        if valid.any()
+        else None,
         "within_r": float(r[valid].mean()) if valid.any() else None,
-        "within_slope": float((x * y).sum() / (x * x).sum()) if (px > eps).any() else None,
+        "within_slope": float((u * v).sum() / (u * u).sum())
+        if (px[valid] >= eps).any()
+        else None,
         "n_varying": int(valid.sum()),
-        "n_flat": int((valid & (px <= eps)).sum()),
+        "n_flat": int((valid & (px < eps)).sum()),
         "constant_truth_false_sd": _rms(px[~valid]) if (~valid).any() else None,
         "pred_sd": _rms(x),
         "truth_sd": _rms(y),
@@ -64,6 +72,8 @@ def paired_rmse(x, y):
     if x.ndim < 2 or x.shape != y.shape or not len(x):
         raise ValueError("Need matching error arrays paired by study")
     n = len(x)
+    if n < 2:
+        return None
     i = np.random.default_rng(51361).integers(n, size=(5000, n))
 
     def rms(v):
@@ -134,7 +144,9 @@ def _panel(path, records, panel, count):
             if panel != m["panel"]:
                 raise ValueError("Inconsistent evaluation panel")
             key = (
-                (m["cutoff"],) if panel == "library" else (m["pattern"], m["cutoff"], m["dropout"])
+                (m["cutoff"],)
+                if panel == "library"
+                else (m["pattern"], m["cutoff"], m["dropout"])
             )
             group = by_key.setdefault(key, ([], []))
             group[0].append({k: v[j] for k, v in arrays.items()})
@@ -178,7 +190,11 @@ def library_summary(panel, modes):
     retained = a["risk"][:, :, -1].min(1) >= 10
     effect = a["m_truth"][:, :, 1, :] - a["m_truth"][:, :, 0, :]
     group = {}
-    subgroups = {"all": np.ones(len(meta), bool), "at_least_10": retained, "under_10": ~retained}
+    subgroups = {
+        "all": np.ones(len(meta), bool),
+        "at_least_10": retained,
+        "under_10": ~retained,
+    }
     for field in ("structure", "censoring", "pattern"):
         values = np.array([m[field] for m in meta])
         for name in sorted(set(values)):
@@ -200,15 +216,21 @@ def library_summary(panel, modes):
         "followup_groups": group,
         "full": {h: _horizon(a, h, 1825, modes)[0] for h in LANDMARKS},
         "coherence_violation": {mode: _coherence(a["m_" + mode]) for mode in modes},
-        "nll": {mode: float(a["nll_" + mode].mean()) for mode in modes if "nll_" + mode in a},
+        "nll": {
+            mode: float(a["nll_" + mode].mean()) for mode in modes if "nll_" + mode in a
+        },
         "seeds": [m["seed"] for m in meta],
     }
     for name, horizons in (("first_two_years", CUTOFFS[:3]), ("matched_all", CUTOFFS)):
         pooled = {
-            mode: np.stack([err[h][mode] / h for h in horizons], axis=-1) for mode in err[180]
+            mode: np.stack([err[h][mode] / h for h in horizons], axis=-1)
+            for mode in err[180]
         }
         out[name] = {
-            mode: {"normalized_rmse": _rms(r), "curve_minus": paired_rmse(pooled["curve"], r)}
+            mode: {
+                "normalized_rmse": _rms(r),
+                "curve_minus": paired_rmse(pooled["curve"], r),
+            }
             for mode, r in pooled.items()
         }
     return out
@@ -229,7 +251,9 @@ def controlled_summary(panel, modes):
                 "horizon": h,
                 "cutoff": cutoff,
                 "n": len(meta),
-                "high_treated_empty_at_cutoff": int(sum(m["n_high_reach"] == 0 for m in meta)),
+                "high_treated_empty_at_cutoff": int(
+                    sum(m["n_high_reach"] == 0 for m in meta)
+                ),
             }
             for name, pred in {"truth": truth, **arms}.items():
                 tau = _contrast(pred)
@@ -250,7 +274,9 @@ def controlled_summary(panel, modes):
         good = panel[("late_benefit", 730, None)][0]
         bad = panel[("late_harm", 730, None)][0]
         for name in modes:
-            np.testing.assert_allclose(good["m_" + name], bad["m_" + name], atol=0.002, rtol=0.0)
+            np.testing.assert_allclose(
+                good["m_" + name], bad["m_" + name], atol=0.002, rtol=0.0
+            )
     return rows
 
 
@@ -269,7 +295,9 @@ def summarize(path, *, limit=None):
         "limit": limit,
     }
     for name, n in PANELS.items():
-        panel = _panel(path, data["records"], name, n if limit is None else min(limit, n))
+        panel = _panel(
+            path, data["records"], name, n if limit is None else min(limit, n)
+        )
         fn = library_summary if name == "library" else controlled_summary
         stats[name] = fn(panel, modes)
     return stats
