@@ -46,13 +46,12 @@ import numpy as np
 from oci.evaluation.cate_metrics import CohortPrediction
 from oci.evaluation.heldout_data import CohortInputs
 from oci.evaluation.pfn_inference import pfn_cohort_prediction, tabular_pfn_predictor
+from oci.longitudinal.rich_cache_io import BACKBONE_FILES as BACKBONE_FILES, backbone_sha256 as _encoder_digest
 from oci.evaluation.sealed_featurizers import to_python
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_FEATURE_PRESET = "multimodal_presence_2026-12-09"
 DEFAULT_BACKBONE = "artifacts/tinyoncbert_6l_384d"
-#: Backbone files whose bytes define the encoder.
-BACKBONE_FILES = ("config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json")
 MODALITIES = ("notes", "labs", "encounters", "vitals", "pros")
 
 
@@ -72,13 +71,7 @@ def sha256_file(path: str | Path, chunk: int = 1 << 24) -> str:
 def backbone_sha256(path: str | Path) -> str:
     """One digest over the encoder's configuration, weights, and tokenizer files."""
 
-    path = _resolve(path)
-    digest = hashlib.sha256()
-    for name in BACKBONE_FILES:
-        file = path / name
-        if file.is_file():
-            digest.update(name.encode() + b"\0" + sha256_file(file).encode() + b"\0")
-    return digest.hexdigest()
+    return _encoder_digest(_resolve(path))
 
 
 def _device(device: str | None) -> str:

@@ -1,30 +1,94 @@
 """Bounded-memory output and optional cohort checkpoints for the Stream C encoder."""
 from __future__ import annotations
 
+from array import array
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from inspect import signature
 import hashlib
 import io
 import json
 import os
+import tempfile
 from functools import wraps
 from pathlib import Path
 
 import numpy as np
 
 
+BACKBONE_FILES = (
+    "config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json",
+    "vocab.txt", "vocab.json", "tokenizer.model", "sentencepiece.bpe.model", "spiece.model",
+    "merges.txt", "special_tokens_map.json", "added_tokens.json",
+)
+
+
+def file_sha256(path):
+    with Path(path).open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def backbone_sha256(path):
+    """Bind both fast and slow tokenizer inputs to the encoder identity."""
+    digest = hashlib.sha256()
+    for name in BACKBONE_FILES:
+        file = Path(path) / name
+        if file.is_file():
+            digest.update(name.encode() + b"\0" + file_sha256(file).encode() + b"\0")
+    return digest.hexdigest()
+
+
+def monitor_ids(value):
+    """An empty CLI option leaves the monitor split to the hash rule."""
+    return [c.strip() for c in value.split(",") if c.strip()] or None
+
+
 def exclusive_build(fn):
-    """Prevent competing encoders from appending to a resumable build."""
+    """Lock the output (second parameter) before either fresh or resumed writes."""
+    params = signature(fn)
+    output = list(params.parameters)[1]
+
     @wraps(fn)
-    def run(corpus_dir, output_dir, *args, **kwargs):
-        if not kwargs.get("resume"):
-            return fn(corpus_dir, output_dir, *args, **kwargs)
+    def run(*args, **kwargs):
         import fcntl
-        out = Path(output_dir)
+        out = Path(params.bind(*args, **kwargs).arguments[output]).resolve()
+        if not out.name:
+            raise ValueError("Use a dedicated cache or vocabulary output path")
         out.parent.mkdir(parents=True, exist_ok=True)
         with out.with_name("." + out.name + ".lock").open("a") as handle:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return fn(corpus_dir, output_dir, *args, **kwargs)
+            return fn(*args, **kwargs)
     return run
+
+
+@contextmanager
+def atomic_output(path):
+    """Publish a complete file from a unique temporary path on the same filesystem."""
+    with tempfile.NamedTemporaryFile(prefix="." + path.name + ".", dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+    try:
+        yield tmp
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def split_checksums(directory):
+    files = [p for p in directory.iterdir()
+             if p.is_file() and p.name != "_completed.json" and not p.name.startswith(".")]
+    return {p.name: {"size": p.stat().st_size, "sha256": file_sha256(p)} for p in files}
+
+
+def verify_completed_split(directory, done):
+    files = done.get("files", {})
+    if not files:
+        raise ValueError(f"Missing checksums for completed split {directory.name}")
+    for name, record in files.items():
+        path = directory / name
+        if (path.name != name or not path.is_file() or path.is_symlink() or
+                path.stat().st_size != record["size"] or file_sha256(path) != record["sha256"]):
+            raise ValueError(f"Damaged completed split {directory.name}: missing or changed {name}. "
+                             "Move the affected split directory aside before resuming.")
 
 
 def verify_shards(corpus, qid, manifest, kind):
@@ -43,9 +107,8 @@ def verify_shards(corpus, qid, manifest, kind):
 
 
 def atomic_json(path, data):
-    tmp = path.with_name(path.name + ".writing")
-    tmp.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    with atomic_output(path) as tmp:
+        tmp.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
 class ArrayWriter:
@@ -81,6 +144,9 @@ class ArrayWriter:
         else:
             self._fh = self.tmp.open("wb")
             self._fh.write(self._header(0))
+
+    def close(self):
+        self._fh.close()
 
     def _header(self, n):
         header = io.BytesIO()
@@ -151,6 +217,12 @@ class CohortJournal:
                     raise ValueError(f"Cache cohort mismatch in {part}")
                 self.rows = json.loads(str(chunk["rows"]))
             self.done += 1
+        # A gap invalidates all later offsets. Otherwise another interruption
+        # immediately after filling that gap would accept an obsolete tail.
+        for part in self.root.glob("cohort-*.npz"):
+            index = part.stem.removeprefix("cohort-")
+            if index.isdecimal() and int(index) >= self.done:
+                part.unlink()
 
     def __enter__(self):
         self.executor = ThreadPoolExecutor(3)
@@ -159,7 +231,7 @@ class CohortJournal:
     def __exit__(self, *exc):
         self.executor.shutdown(wait=True)
         for w in self._writers:
-            w._fh.close()
+            w.close()
 
     def writer(self, path, dtype, width=None):
         rows = int(self.rows[path.name]) if self.done else 0
@@ -175,7 +247,15 @@ class CohortJournal:
             with np.load(self._path(i), allow_pickle=False) as chunk:
                 records.append(json.loads(str(chunk["record"])))
                 for key, data in lists.items():
-                    data.extend(chunk[key].tolist())
+                    values = chunk[key]
+                    if isinstance(data, array):
+                        data.frombytes(np.asarray(values, dtype=data.typecode).tobytes())
+                    elif values.ndim > 1:
+                        # Keep row views into contiguous NumPy chunks. Expanding
+                        # every float in the two feature matrices costs gigabytes.
+                        data.extend(values)
+                    else:
+                        data.extend(values.tolist())
                 documented.append(chunk["documented"])
 
     def checkpoint(self, writers, record, lists, starts, doc):

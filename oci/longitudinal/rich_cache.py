@@ -61,7 +61,8 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
+from array import array
+from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -70,7 +71,18 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .rich_cache_io import ArrayWriter as _ArrayWriter, CohortJournal, atomic_json, exclusive_build, verify_shards
+from .rich_cache_io import (
+    BACKBONE_FILES as BACKBONE_FILES,
+    ArrayWriter as _ArrayWriter,
+    CohortJournal,
+    atomic_json,
+    backbone_sha256,
+    exclusive_build,
+    monitor_ids,
+    split_checksums,
+    verify_completed_split,
+    verify_shards,
+)
 from .events import (
     CROSS_MODAL_PRESENCE_SIZE,
     NOTE_CADENCE_SIZE,
@@ -175,26 +187,6 @@ def structured_row_bytes(row: Mapping[str, Any], where: str) -> bytes:
     events = {k: list(row.get(k) or ()) for k in STRUCTURED_KEYS}
     _check_event_keys(events, where)
     return json.dumps(events, sort_keys=True, separators=(",", ":")).encode("utf-8")
-
-
-#: Backbone files whose bytes define the encoder (as ``sealed_fm_methods.BACKBONE_FILES``).
-BACKBONE_FILES = ("config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json")
-
-
-def backbone_sha256(path: str | Path) -> str:
-    """One digest over the encoder's configuration, weights, and tokenizer files (the
-    digest ``oci.evaluation.sealed_fm_methods.backbone_sha256`` records)."""
-    path = Path(path)
-    digest = hashlib.sha256()
-    for name in BACKBONE_FILES:
-        file = path / name
-        if file.is_file():
-            inner = hashlib.sha256()
-            with file.open("rb") as fh:
-                for block in iter(lambda: fh.read(1 << 24), b""):
-                    inner.update(block)
-            digest.update(name.encode() + b"\0" + inner.hexdigest().encode() + b"\0")
-    return digest.hexdigest()
 
 
 def _cohort_split(cohort: str, monitor_fraction: float, monitor_cohorts: Sequence[str] | None) -> str:
@@ -333,6 +325,9 @@ def prepare_rich_cache(
         cohorts = cohorts[: int(limit_cohorts)]
     out.mkdir(parents=True, exist_ok=True)
     dev = torch.device(device)
+    # Match encode_cohort_notes_and_numbers. Output arrays are always FP16.
+    bf16 = dev.type == "cuda" and torch.cuda.is_bf16_supported()
+    encoding = {"device_type": dev.type, "precision": "bfloat16" if bf16 else "float32"}
     t0 = time.monotonic()
     backbone_dir = Path(backbone_path)
     encoder_hash = backbone_sha256(backbone_dir) if backbone_dir.is_dir() else None
@@ -344,7 +339,7 @@ def prepare_rich_cache(
     if resume:
         if encoder_hash is None or not (backbone_dir / "model.safetensors").is_file():
             raise ValueError("Resumable builds require a local encoder with model.safetensors")
-        recipe = dict(format=RICH_CACHE_FORMAT, resume_version=1, encoder=encoder_hash,
+        recipe = dict(format=RICH_CACHE_FORMAT, resume_version=2, encoder=encoder_hash, encoding=encoding,
                       corpus=source_hash, feature_preset=feature_preset, features=asdict(cfg),
                       monitor_fraction=monitor_fraction, monitor_cohorts=sorted(monitor_cohorts or []),
                       monitor_explicit=monitor_cohorts is not None, limit_cohorts=limit_cohorts,
@@ -353,7 +348,7 @@ def prepare_rich_cache(
         record = out / "_build.json"
         if record.exists():
             if json.loads(record.read_text()) != json.loads(json.dumps(recipe)):
-                raise ValueError("Cannot resume with a different corpus, encoder, split or feature configuration")
+                raise ValueError("Cannot resume with a different corpus, encoder, device, precision, split, feature configuration or recipe version")
         else:
             atomic_json(record, recipe)
     backbone, tokenizer = _load_frozen_backbone(backbone_path, dev)
@@ -374,9 +369,9 @@ def prepare_rich_cache(
         sp.mkdir(parents=True, exist_ok=True)
         if resume and (sp / "_completed.json").is_file():
             done = json.loads((sp / "_completed.json").read_text())
-            for filename, size in done["sizes"].items():
-                if (sp / filename).stat().st_size != size:
-                    raise ValueError(f"Damaged completed split {split} in {filename}")
+            verify_completed_split(sp, done)
+            if [r["cohort"] for r in done["cohorts"]] != [c["cohort"] for c in members]:
+                raise ValueError(f"Completed split {split} lists the wrong cohorts")
             cohort_records.extend(done["cohorts"])
             split_info[split] = done["summary"]
             continue
@@ -389,8 +384,15 @@ def prepare_rich_cache(
             vocab = load_vocabulary(vocabulary_file, split, corpus, member_ids, lexical_vocab)
         term_id = {t: i for i, t in enumerate(vocab)}
         (sp / "lexical_vocab.json").write_text(json.dumps(vocab), encoding="utf-8")
-        with (CohortJournal(sp, members) if resume else nullcontext()) as journal:
-            writer = journal.writer if journal else _ArrayWriter
+        with ExitStack() as resources:
+            journal = resources.enter_context(CohortJournal(sp, members)) if resume else None
+
+            def writer(*args):
+                if journal:
+                    return journal.writer(*args)
+                stream = _ArrayWriter(*args)
+                resources.callback(stream.close)
+                return stream
             w = {
                 "sent_embs": writer(sp / "sent_embs.fp16.npy", np.float16, hidden),
                 "sent_note_local": writer(sp / "sent_note_local.int16.npy", np.int16),
@@ -410,7 +412,7 @@ def prepare_rich_cache(
                 "xm_setting": writer(sp / "xm_setting.int8.npy", np.int8),
                 "struct": writer(sp / "struct_rows.uint8.npy", np.uint8),
             }
-            sent_off, note_off, num_off, lex_ptr, xm_off, struct_off = [0], [0], [0], [0], [0], [0]
+            sent_off, note_off, num_off, lex_ptr, xm_off, struct_off = (array("q", [0]) for _ in range(6))
             x_struct, x_presence, documented, unit_counts, gaps, cohort_index = [], [], [], [], [], []
             patient_ids: list[str] = []
             lists = dict(sent_off=sent_off, note_off=note_off, num_off=num_off, lex_ptr=lex_ptr,
@@ -545,8 +547,8 @@ def prepare_rich_cache(
         np.save(sp / "lex_note_indptr.int64.npy", np.asarray(lex_ptr, dtype=np.int64))
         np.save(sp / "xm_offsets.int64.npy", np.asarray(xm_off, dtype=np.int64))
         np.save(sp / "struct_row_offsets.int64.npy", np.asarray(struct_off, dtype=np.int64))
-        np.save(sp / "x_struct.fp32.npy", np.stack(x_struct).astype(np.float32))
-        np.save(sp / "x_presence.fp32.npy", np.stack(x_presence).astype(np.float32))
+        np.save(sp / "x_struct.fp32.npy", np.stack(x_struct, dtype=np.float32))
+        np.save(sp / "x_presence.fp32.npy", np.stack(x_presence, dtype=np.float32))
         np.save(sp / "documented.fp64.npy", np.concatenate(documented, axis=0))
         uc = np.asarray(unit_counts, dtype=np.int32).reshape(-1, 2)
         np.save(sp / "unit_counts.int32.npy", uc)
@@ -579,7 +581,7 @@ def prepare_rich_cache(
         if journal:
             atomic_json(sp / "_completed.json", {
                 "cohorts": cohort_records[-len(members):], "summary": split_info[split],
-                "sizes": {p.name: p.stat().st_size for p in sp.iterdir() if p.is_file()},
+                "files": split_checksums(sp),
             })
     manifest = {
         "format": RICH_CACHE_FORMAT,
@@ -593,6 +595,7 @@ def prepare_rich_cache(
         "note_types": list(NOTE_TYPES),
         "backbone_path": str(backbone_dir),
         "backbone_sha256": encoder_hash,
+        "encoding": encoding,
         "hidden_size": hidden,
         "note_chunk_tokens": int(cfg.note_chunk_tokens),
         "max_sentences_per_patient": int(cfg.max_sentences),
@@ -1903,7 +1906,7 @@ def _build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--feature-preset", default=DEFAULT_FEATURE_PRESET)
     pr.add_argument("--monitor-fraction", type=float, default=0.10,
                     help="share of cohorts (by a hash of the question id) in the monitor split")
-    pr.add_argument("--monitor-cohorts", default=None,
+    pr.add_argument("--monitor-cohorts", type=monitor_ids, default=None,
                     help="comma-separated question ids forming the monitor split (instead of --monitor-fraction)")
     pr.add_argument("--resume", action="store_true", help="Checkpoint each cohort and resume a matching partial build")
     pr.add_argument("--batch-patients", type=int, default=64)
@@ -1921,8 +1924,7 @@ def main(argv: list[str] | None = None) -> None:
         manifest = prepare_rich_cache(
             args.corpus, args.output_dir, backbone_path=args.backbone_path, device=args.device,
             feature_preset=args.feature_preset, monitor_fraction=args.monitor_fraction,
-            monitor_cohorts=[c.strip() for c in args.monitor_cohorts.split(",") if c.strip()]
-            if args.monitor_cohorts else None,
+            monitor_cohorts=args.monitor_cohorts,
             batch_patients=args.batch_patients, lexical_vocab=args.lexical_vocab,
             vocabulary_file=args.vocabulary_file, limit_cohorts=args.limit_cohorts, resume=args.resume,
             staged_corpus=args.staged_corpus,

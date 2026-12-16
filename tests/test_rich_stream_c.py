@@ -1498,6 +1498,106 @@ def test_streaming_cache_detects_short_prefix(tmp_path):
         ArrayWriter(path, np.float16, 3, restored_rows=5)
 
 
+def test_cache_recipe_and_completed_split_integrity(corpus, tiny_bert, tmp_path):
+    _, src = corpus
+    out = tmp_path / "cache"
+    kwargs = dict(backbone_path=tiny_bert, device="cpu", resume=True, batch_patients=4,
+                  monitor_cohorts=[COHORTS[1]], lexical_vocab=125)
+    result = rc.prepare_rich_cache(src, out, **kwargs)
+    record = out / "_build.json"
+    recipe = json.loads(record.read_text())
+    assert result["encoding"] == recipe["encoding"] == {"device_type": "cpu", "precision": "float32"}
+    (out / "manifest.json").unlink()
+    record.write_text(json.dumps(dict(recipe, encoding={"device_type": "cuda", "precision": "bfloat16"})))
+    with pytest.raises(ValueError, match="precision"):
+        rc.prepare_rich_cache(src, out, **kwargs)
+    record.write_text(json.dumps(recipe))
+    path = out / "monitor" / "x_struct.fp32.npy"
+    data = path.read_bytes()
+    path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    with pytest.raises(ValueError, match="Damaged completed split monitor"):
+        rc.prepare_rich_cache(src, out, **kwargs)
+    path.unlink()
+    with pytest.raises(ValueError, match="missing or changed"):
+        rc.prepare_rich_cache(src, out, **kwargs)
+    path.write_bytes(data)
+    restored = rc.prepare_rich_cache(src, out, **kwargs)
+    assert restored["splits"] == result["splits"] and restored["cohorts"] == result["cohorts"]
+
+
+def test_backbone_digest_includes_slow_tokenizers(tmp_path):
+    from oci.evaluation.sealed_fm_methods import backbone_sha256
+
+    before = rc.backbone_sha256(tmp_path)
+    for name in ("vocab.txt", "tokenizer.model", "merges.txt", "special_tokens_map.json"):
+        (tmp_path / name).write_bytes(b"token data")
+        current = rc.backbone_sha256(tmp_path)
+        assert current != before
+        assert current == backbone_sha256(tmp_path)
+        before = current
+
+
+def test_cache_and_vocab_lock_aliases_and_empty_monitor(tmp_path, monkeypatch):
+    from oci.longitudinal.rich_cache_io import exclusive_build, monitor_ids
+    from oci.longitudinal.rich_cache_vocab import prepare
+
+    path = tmp_path / "cache"
+    path.mkdir()
+    monkeypatch.chdir(path)
+    assert monitor_ids("") is monitor_ids(" , ") is None
+    assert monitor_ids("a, b,") == ["a", "b"]
+
+    @exclusive_build
+    def check(corpus, output):
+        for resume in (False, True):
+            with pytest.raises(BlockingIOError):
+                rc.prepare_rich_cache(corpus_dir=corpus, output_dir=".", backbone_path=tmp_path, resume=resume)
+        with pytest.raises(BlockingIOError):
+            prepare(corpus=corpus, output=output)
+
+    check(tmp_path, path)
+
+
+def test_cache_prunes_journal_gap_and_restores_numpy_rows(tmp_path):
+    from oci.longitudinal.rich_cache_io import CohortJournal
+
+    members = [{"cohort": name} for name in ("a", "b", "c")]
+    orig = np.arange(12, dtype=np.float32).reshape(3, 4)
+    with CohortJournal(tmp_path, members) as first:
+        for member in members:
+            first.checkpoint({}, member, {"x_struct": orig}, {"x_struct": 0}, orig)
+    first._path(1).unlink()
+    with CohortJournal(tmp_path, members) as restored:
+        assert restored.done == 1 and not restored._path(2).exists()
+        values = []
+        restored.restore([], {"x_struct": values}, [])
+        assert all(isinstance(v, np.ndarray) and v.dtype == np.float32 for v in values)
+        np.testing.assert_array_equal(np.stack(values), orig)
+        restored.checkpoint({}, members[1], {"x_struct": orig}, {"x_struct": 0}, orig)
+    assert CohortJournal(tmp_path, members).done == 2
+
+
+def test_fresh_build_closes_array_handles_on_failure(corpus, tiny_bert, tmp_path, monkeypatch):
+    _, src = corpus
+    handles = []
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("simulated encoder failure")
+
+    cls = rc._ArrayWriter
+
+    def track(*args, **kwargs):
+        stream = cls(*args, **kwargs)
+        handles.append(stream._fh)
+        return stream
+
+    monkeypatch.setattr(rc, "_ArrayWriter", track)
+    monkeypatch.setattr(rc, "encode_cohort_notes_and_numbers", fail)
+    with pytest.raises(RuntimeError, match="simulated encoder failure"):
+        rc.prepare_rich_cache(src, tmp_path / "fresh", backbone_path=tiny_bert, device="cpu", lexical_vocab=25)
+    assert handles and all(f.closed for f in handles)
+
+
 def test_resume_after_empty_partial_file(tmp_path):
     from oci.longitudinal.rich_cache_io import ArrayWriter
     target = tmp_path / "num.npy"

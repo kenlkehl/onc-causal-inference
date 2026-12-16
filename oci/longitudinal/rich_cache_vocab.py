@@ -16,7 +16,7 @@ from multiprocessing import get_context
 from pathlib import Path
 import time
 
-from .rich_cache_io import verify_shards
+from .rich_cache_io import atomic_output, exclusive_build, file_sha256, monitor_ids, verify_shards
 from .rich_cache import DEFAULT_LEXICAL_VOCAB, _cohort_split, _corpus_cohorts, _note_ngram_counts
 
 
@@ -25,15 +25,9 @@ def vocab_identity(corpus: Path, cohorts: list[str], max_terms: int) -> dict:
                 manifest_sha256=hashlib.sha256((corpus / "manifest.json").read_bytes()).hexdigest())
 
 
-def _checksum(path: Path) -> str:
-    with path.open("rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
-
-
 def _save(path, data):
-    tmp = path.with_suffix(".partial")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    tmp.replace(path)
+    with atomic_output(path) as tmp:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
 
 def _count_cohort(job):
@@ -47,7 +41,7 @@ def _count_cohort(job):
     sidecar = root / f"{key}.json"
     if sidecar.exists() and counts.exists():
         rec = json.loads(sidecar.read_text())
-        if rec["identity"] == identity and rec["sha256"] == _checksum(counts):
+        if rec["identity"] == identity and rec["sha256"] == file_sha256(counts):
             return counts
     manifest = json.loads((corpus / "manifest.json").read_text())
     parts = verify_shards(corpus, qid, manifest, "records")
@@ -60,12 +54,11 @@ def _count_cohort(job):
                 for cnt in _note_ngram_counts(patient["notes"] or ()):
                     terms.update(cnt)
                 df.update(terms)
-    tmp = counts.with_suffix(".writing")
     table = pa.table({"term": pa.array(df.keys(), type=pa.string()),
                       "df": pa.array(df.values(), type=pa.int64())})
-    pq.write_table(table, tmp, compression="zstd")
-    tmp.replace(counts)
-    _save(sidecar, dict(identity=identity, sha256=_checksum(counts)))
+    with atomic_output(counts) as tmp:
+        pq.write_table(table, tmp, compression="zstd")
+    _save(sidecar, dict(identity=identity, sha256=file_sha256(counts)))
     return counts
 
 
@@ -89,6 +82,7 @@ def load_vocabulary(path, split, corpus, cohorts, max_terms):
     return vocab
 
 
+@exclusive_build
 def prepare(corpus: Path, output: Path, *, workers=1, monitor_fraction=.1, monitor_cohorts=None,
             max_terms=DEFAULT_LEXICAL_VOCAB):
     if workers < 1 or max_terms < 0 or not (0 <= monitor_fraction <= 1):
@@ -129,6 +123,6 @@ if __name__ == "__main__":
     p.add_argument("--output", required=True, type=Path)
     p.add_argument("--workers", default=1, type=int)
     p.add_argument("--monitor-fraction", default=.1, type=float)
-    p.add_argument("--monitor-cohorts", type=lambda s: [c.strip() for c in s.split(",") if c.strip()])
+    p.add_argument("--monitor-cohorts", type=monitor_ids)
     p.add_argument("--max-terms", default=DEFAULT_LEXICAL_VOCAB, type=int)
     prepare(**vars(p.parse_args()))
