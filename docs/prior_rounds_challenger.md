@@ -237,7 +237,7 @@ and predict the query patients. Each program adds a few independent draws per co
 
 | column | type | heavy_tailed | generators | description |
 |---|---|---|---|---|
-| `insurance_tier` | ordinal | no | notes_only, longitudinal, longitudinal_no_pros | Insurance: 0 = commercial, 1 = Medicare, 2 = Medicaid or uninsured (social history). |
+| `insurance_tier` | ordinal | no | notes_only, longitudinal, longitudinal_no_pros | Insurance: 0 = commercial, 1 = Medicare, 2 = Medicaid or uninsured (Social Work Screening or Nursing intake). |
 | `transport_barrier` | binary | no | notes_only, longitudinal, longitudinal_no_pros | 1 = has transportation barriers to clinic appointments; 0 = documented as absent (no transportation barriers to clinic appointments). |
 | `financial_distress` | binary | no | notes_only, longitudinal, longitudinal_no_pros | 1 = reports financial distress and difficulty affording copays; 0 = documented as absent (no financial distress or difficulty affording care). |
 | `outside_fragmented_care` | binary | no | notes_only, longitudinal, longitudinal_no_pros | 1 = receives fragmented care at an outside hospital with incomplete records; 0 = documented as absent (receives all oncology care within this health system without outside hospital records). |
@@ -247,50 +247,50 @@ and predict the query patients. Each program adds a few independent draws per co
 
 | column | type | heavy_tailed | generators | description |
 |---|---|---|---|---|
-| `note_count_180` | count | yes | notes_only, longitudinal, longitudinal_no_pros | Number of dated notes of every type (clinic, emergency, inpatient, nursing, social work, telephone, portal, pathology, and imaging) on days -180 to -1. |
-| `note_burst_14d` | count | yes | notes_only, longitudinal, longitudinal_no_pros | Largest number of dated notes falling within any 15-day window [d, d + 14] before index. |
-| `phone_contact_count_180` | count | yes | notes_only, longitudinal, longitudinal_no_pros | Telephone encounters and patient portal messages on days -180 to -1. |
-| `triage_call_count_90` | count | yes | notes_only, longitudinal, longitudinal_no_pros | Symptom-triage telephone calls (the patient calling about a symptom) on days -90 to -1. |
-| `portal_message_count_180` | count | yes | notes_only, longitudinal, longitudinal_no_pros | Patient portal messages on days -180 to -1. |
-| `nursing_contact_count_180` | count | yes | notes_only, longitudinal, longitudinal_no_pros | Oncology nursing notes (intake, distress screening, nurse visits) on days -180 to -1. |
-| `social_work_note_count_180` | count | yes | notes_only, longitudinal, longitudinal_no_pros | Social work notes (psychosocial assessment, barrier follow-up, resource referral) on days -180 to -1. |
-| `days_since_triage_call` | count | yes | notes_only, longitudinal, longitudinal_no_pros | Days from the most recent symptom-triage telephone call on days -180 to -1 to index; 180 when there is none. |
+| `note_count_180` | count | yes | notes_only, longitudinal, longitudinal_no_pros | Number of dated notes of every type (clinic, emergency, inpatient, nursing, social work, telephone, portal, pathology, and imaging) on days -180 to -1. Windows use available history, which can be as short as 60 days. Omitted feeds contribute no events to counts. |
+| `note_burst_14d` | count | yes | notes_only, longitudinal, longitudinal_no_pros | Largest number of dated notes falling within any 15-day window [d, d + 14] before index. Windows use available history, which can be as short as 60 days. Omitted feeds contribute no events to counts. |
+| `phone_contact_count_180` | count | yes | notes_only, longitudinal, longitudinal_no_pros | Telephone encounters and patient portal messages on days -180 to -1. Windows use available history, which can be as short as 60 days. Omitted feeds contribute no events to counts. |
+| `triage_call_count_90` | count | yes | notes_only, longitudinal, longitudinal_no_pros | Symptom-triage telephone calls (the patient calling about a symptom) on days -90 to -1. Windows use available history, which can be as short as 60 days. Omitted feeds contribute no events to counts. |
+| `portal_message_count_180` | count | yes | notes_only, longitudinal, longitudinal_no_pros | Patient portal messages on days -180 to -1. Windows use available history, which can be as short as 60 days. Omitted feeds contribute no events to counts. |
+| `nursing_contact_count_180` | count | yes | notes_only, longitudinal, longitudinal_no_pros | Oncology nursing notes (intake, distress screening, nurse visits) on days -180 to -1. Windows use available history, which can be as short as 60 days. Omitted feeds contribute no events to counts. |
+| `social_work_note_count_180` | count | yes | notes_only, longitudinal, longitudinal_no_pros | Social work notes (psychosocial assessment, barrier follow-up, resource referral) on days -180 to -1. Windows use available history, which can be as short as 60 days. Omitted feeds contribute no events to counts. |
+| `days_since_triage_call` | count | yes | notes_only, longitudinal, longitudinal_no_pros | Days from the most recent symptom-triage telephone call on days -180 to -1 to index; 180 when there is none. Windows use available history, which can be as short as 60 days. Omitted feeds contribute no events to counts. |
 
 ### Longitudinal summaries
 
 | column | type | heavy_tailed | generators | description |
 |---|---|---|---|---|
-| `crcl_slope_180` | continuous | no | longitudinal, longitudinal_no_pros | Least-squares slope of Cockcroft-Gault creatinine clearance (each creatinine result on days -180 to -1 with that day's vital-signs weight) in mL/min per 30 days; 0 with fewer than two such days. |
-| `ed_visits_90` | count | yes | longitudinal, longitudinal_no_pros | Emergency-department encounters on days -90 to -1 (encounter modality). |
-| `weight_change_180` | continuous | no | longitudinal, longitudinal_no_pros | Percent change from the first to the last vital-signs weight on days -180 to -1; 0 with fewer than two weights. |
-| `ldh_jump_60` | continuous | no | longitudinal, longitudinal_no_pros | log(mean LDH on days -60 to -1) - log(mean LDH on days -180 to -61); 0 when either window has no LDH result. |
-| `platelet_nadir_180` | continuous | yes | longitudinal, longitudinal_no_pros | Lowest platelet count (k/uL) on days -180 to -1 (the latest value when there is none). |
-| `anc_cv_180` | continuous | yes | longitudinal, longitudinal_no_pros | Coefficient of variation (SD / mean) of absolute neutrophil counts on days -180 to -1; 0 with fewer than two results. |
-| `days_since_discharge` | count | yes | longitudinal, longitudinal_no_pros | Days from the most recent inpatient discharge to index (encounter modality); missing (NaN) when the record has no inpatient stay. |
+| `crcl_slope_180` | continuous | no | longitudinal, longitudinal_no_pros | Least-squares slope of Cockcroft-Gault creatinine clearance (each creatinine result on days -180 to -1 with that day's vital-signs weight) in mL/min per 30 days; 0 with fewer than two such days. Windows use available history, which can be as short as 60 days. Omitted feeds contribute no events to counts. |
+| `ed_visits_90` | count | yes | longitudinal, longitudinal_no_pros | Emergency-department encounters on days -90 to -1 (encounter modality). Windows use available history, which can be as short as 60 days. Omitted feeds contribute no events to counts. |
+| `weight_change_180` | continuous | no | longitudinal, longitudinal_no_pros | Percent change from the first to the last vital-signs weight on days -180 to -1; 0 with fewer than two weights. Windows use available history, which can be as short as 60 days. Omitted feeds contribute no events to counts. |
+| `ldh_jump_60` | continuous | no | longitudinal, longitudinal_no_pros | log(mean LDH on days -60 to -1) - log(mean LDH on days -180 to -61); 0 when either window has no LDH result. Windows use available history, which can be as short as 60 days. Omitted feeds contribute no events to counts. |
+| `platelet_nadir_180` | continuous | yes | longitudinal, longitudinal_no_pros | Lowest platelet count (k/uL) on days -180 to -1 (the latest value when there is none). Windows use available history, which can be as short as 60 days. Omitted feeds contribute no events to counts. |
+| `anc_cv_180` | continuous | yes | longitudinal, longitudinal_no_pros | Coefficient of variation (SD / mean) of absolute neutrophil counts on days -180 to -1; 0 with fewer than two results. Windows use available history, which can be as short as 60 days. Omitted feeds contribute no events to counts. |
+| `days_since_discharge` | count | yes | longitudinal, longitudinal_no_pros | Days from the most recent inpatient discharge to index (encounter modality); missing (NaN) when the record has no inpatient stay. Windows use available history, which can be as short as 60 days. Omitted feeds contribute no events to counts. |
 
 ### Observation presence
 
 | column | type | heavy_tailed | generators | description |
 |---|---|---|---|---|
-| `lab_burst_14d` | count | yes | longitudinal, longitudinal_no_pros | Largest number of distinct lab-draw days within any 15-day window (daily inpatient panels form bursts). |
-| `lab_cadence_ratio` | continuous | yes | longitudinal, longitudinal_no_pros | (lab days on days -30 to -1 + 0.5) / (lab days on days -180 to -31 / 5 + 0.5): recent lab cadence relative to the five months before. |
-| `cross_modal_burst_7d` | count | yes | longitudinal, longitudinal_no_pros | Largest number of events within any 8-day window [d, d + 7], counting each modality's distinct days of labs, vital signs, encounters, and notes (PRO forms excluded). |
+| `lab_burst_14d` | count | yes | longitudinal, longitudinal_no_pros | Largest number of distinct lab-draw days within any 15-day window (daily inpatient panels form bursts). Windows use available history, which can be as short as 60 days. Omitted feeds contribute no events to counts. |
+| `lab_cadence_ratio` | continuous | yes | longitudinal, longitudinal_no_pros | (lab days on days -30 to -1 + 0.5) / (lab days on days -180 to -31 / 5 + 0.5): recent lab cadence relative to the five months before. Windows use available history, which can be as short as 60 days. Omitted feeds contribute no events to counts. |
+| `cross_modal_burst_7d` | count | yes | longitudinal, longitudinal_no_pros | Largest number of events within any 8-day window [d, d + 7], counting each modality's distinct days of labs, vital signs, encounters, and notes (PRO forms excluded). Windows use available history, which can be as short as 60 days. Omitted feeds contribute no events to counts. |
 
 ### PRO-CTCAE
 
 | column | type | heavy_tailed | generators | description |
 |---|---|---|---|---|
-| `pro_fatigue` | ordinal | no | longitudinal, pros_only | Fatigue severity 0-4 on the most recent PRO-CTCAE form; missing (NaN) when the patient completed no form. |
-| `pro_pain_mean` | continuous | no | longitudinal, pros_only | Mean general-pain severity (0-4) over all PRO-CTCAE forms; missing (NaN) without forms. |
-| `pro_dyspnea_mean` | continuous | no | longitudinal, pros_only | Mean shortness-of-breath severity (0-4) over all forms; missing (NaN) without forms. |
-| `pro_appetite_mean` | continuous | no | longitudinal, pros_only | Mean decreased-appetite severity (0-4) over all forms; missing (NaN) without forms. |
-| `pro_fatigue_slope` | continuous | no | longitudinal, pros_only | Least-squares slope of fatigue severity over form days, in points per 30 days; 0 with fewer than two forms on different days. |
-| `pro_dropoff_60d` | continuous | no | longitudinal, pros_only | PRO forms on days -60 to -1 minus half the forms on days -180 to -61 (negative = recent drop-off). |
-| `pro_burst_14d` | count | yes | longitudinal, pros_only | Largest number of PRO form days within any 15-day window. |
-| `pro_completion_rate` | continuous | no | longitudinal | Distinct PRO form days / (distinct outpatient-encounter days + 4), capped at 2 (needs the encounter modality). |
-| `has_pro_modality` | binary | no | longitudinal, pros_only | 1 when the patient completed any PRO-CTCAE form. |
-| `pro_count_180` | count | yes | longitudinal, pros_only | Distinct PRO form days on days -180 to -1. |
-| `pro_recency_days` | count | yes | longitudinal, pros_only | Days from the most recent PRO form on days -180 to -1 to index; 180 when there is none. |
+| `pro_fatigue` | ordinal | no | longitudinal, pros_only | Fatigue severity 0-4 on the most recent PRO-CTCAE form; missing (NaN) when the patient completed no form. Windows use available history, which can be as short as 60 days. Omitted feeds contribute no events to counts. |
+| `pro_pain_mean` | continuous | no | longitudinal, pros_only | Mean general-pain severity (0-4) over all PRO-CTCAE forms; missing (NaN) without forms. Windows use available history, which can be as short as 60 days. Omitted feeds contribute no events to counts. |
+| `pro_dyspnea_mean` | continuous | no | longitudinal, pros_only | Mean shortness-of-breath severity (0-4) over all forms; missing (NaN) without forms. Windows use available history, which can be as short as 60 days. Omitted feeds contribute no events to counts. |
+| `pro_appetite_mean` | continuous | no | longitudinal, pros_only | Mean decreased-appetite severity (0-4) over all forms; missing (NaN) without forms. Windows use available history, which can be as short as 60 days. Omitted feeds contribute no events to counts. |
+| `pro_fatigue_slope` | continuous | no | longitudinal, pros_only | Least-squares slope of fatigue severity over form days, in points per 30 days; 0 with fewer than two forms on different days. Windows use available history, which can be as short as 60 days. Omitted feeds contribute no events to counts. |
+| `pro_dropoff_60d` | continuous | no | longitudinal, pros_only | PRO forms on days -60 to -1 minus half the forms on days -180 to -61 (negative = recent drop-off). Windows use available history, which can be as short as 60 days. Omitted feeds contribute no events to counts. |
+| `pro_burst_14d` | count | yes | longitudinal, pros_only | Largest number of PRO form days within any 15-day window. Windows use available history, which can be as short as 60 days. Omitted feeds contribute no events to counts. |
+| `pro_completion_rate` | continuous | no | longitudinal | Distinct PRO form days / (distinct outpatient-encounter days + 4), capped at 2 (needs the encounter modality). Windows use available history, which can be as short as 60 days. Omitted feeds contribute no events to counts. |
+| `has_pro_modality` | binary | no | longitudinal, pros_only | 1 when the patient completed any PRO-CTCAE form. Windows use available history, which can be as short as 60 days. Omitted feeds contribute no events to counts. |
+| `pro_count_180` | count | yes | longitudinal, pros_only | Distinct PRO form days on days -180 to -1. Windows use available history, which can be as short as 60 days. Omitted feeds contribute no events to counts. |
+| `pro_recency_days` | count | yes | longitudinal, pros_only | Days from the most recent PRO form on days -180 to -1 to index; 180 when there is none. Windows use available history, which can be as short as 60 days. Omitted feeds contribute no events to counts. |
 
 ## Disease-feature columns (per context)
 
