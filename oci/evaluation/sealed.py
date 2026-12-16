@@ -140,6 +140,8 @@ METHOD_CODE_FILES = (
     "oci/longitudinal/note_types.py",
     "oci/longitudinal/record_capture.py",
     "oci/longitudinal/rich_cache.py",
+    "oci/longitudinal/rich_cache_io.py",
+    "oci/longitudinal/rich_cache_vocab.py",
     "oci/longitudinal/training.py",
     "oci/models/causal_forest_head.py",
     "oci/models/elastic_net_nuisance.py",

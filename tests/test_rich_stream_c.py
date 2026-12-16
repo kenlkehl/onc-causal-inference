@@ -1239,3 +1239,109 @@ def test_rich_prefetch_projects_in_order_on_caller():
 
         with mm._rich_prefetch(iter(range(3)), prepare, enabled=enabled) as fetch:
             assert [fetch(i) for i in range(3)] == [(0, caller), None, (2, caller)]
+
+
+def test_reusable_stream_c_vocabulary_preserves_patient_frequency_and_split(corpus, tmp_path):
+    from oci.longitudinal.rich_cache_vocab import load_vocabulary, prepare
+
+    _, src = corpus
+    path = tmp_path / "vocabulary.json"
+    prepare(src, path, monitor_cohorts=[COHORTS[1]], max_terms=125)
+    expected = path.read_bytes()
+    prepare(src, path, monitor_cohorts=[COHORTS[1]], max_terms=125)
+    assert path.read_bytes() == expected
+    for split, names in [("train", [q for q in COHORTS if q != COHORTS[1]]), ("monitor", [COHORTS[1]])]:
+        assert load_vocabulary(path, split, src, names, 125) == rc._split_lexical_vocab(src, names, 125)
+    with pytest.raises(ValueError, match="different corpus"):
+        load_vocabulary(path, "train", src, [COHORTS[1]], 125)
+    with pytest.raises(ValueError, match="vocabulary cap"):
+        load_vocabulary(path, "monitor", src, [COHORTS[1]], 126)
+    data = json.loads(path.read_text())
+    data["splits"]["train"]["vocabulary"][0] += "edited"
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="Damaged vocabulary"):
+        load_vocabulary(path, "train", src, [q for q in COHORTS if q != COHORTS[1]], 125)
+
+
+def test_cohort_checkpoint_restart_matches_clean_build(corpus, tiny_bert, tmp_path):
+    from oci.longitudinal.rich_cache_vocab import prepare
+
+    _, src = corpus
+    vocab = tmp_path / "vocab.json"
+    prepare(src, vocab, monitor_cohorts=[], max_terms=250)
+    args = dict(backbone_path=tiny_bert, device="cpu", monitor_cohorts=[], batch_patients=4, lexical_vocab=250)
+    clean = tmp_path / "clean"
+    direct = rc.prepare_rich_cache(src, clean, **args)
+    dst = tmp_path / "resume"
+
+    def interrupt(msg):
+        if COHORTS[0] in msg:
+            raise InterruptedError("after cohort")
+
+    args.update(vocabulary_file=vocab, resume=True)
+    with pytest.raises(InterruptedError):
+        rc.prepare_rich_cache(src, dst, **args, log=interrupt)
+    assert not (dst / "manifest.json").exists()
+    with pytest.raises(ValueError, match="Cannot resume"):
+        rc.prepare_rich_cache(src, dst, **dict(args, monitor_fraction=0.02))
+    # A failed second cohort might have appended arbitrary bytes.
+    for part in (dst / "train").glob("*.part"):
+        with part.open("ab") as f:
+            f.write(b"discard me")
+    messages = []
+    resumed = rc.prepare_rich_cache(src, dst, **args, log=messages.append)
+    assert any("restored 1/2" in line for line in messages)
+    assert resumed["splits"] == direct["splits"] and resumed["cohorts"] == direct["cohorts"]
+    for path in (clean / "train").iterdir():
+        other = dst / "train" / path.name
+        if path.suffix == ".npy":
+            np.testing.assert_array_equal(np.load(path), np.load(other), strict=True)
+        else:
+            assert path.read_bytes() == other.read_bytes()
+    with pytest.raises(FileExistsError):
+        rc.prepare_rich_cache(src, dst, **args)
+
+
+def test_streaming_cache_detects_short_prefix(tmp_path):
+    from oci.longitudinal.rich_cache_io import ArrayWriter
+    path = tmp_path / "nums.npy"
+    writer = ArrayWriter(path, np.float16, 3)
+    writer.append(np.ones((4, 3)))
+    writer.finalize()
+    with pytest.raises(ValueError, match="Truncated cache"):
+        ArrayWriter(path, np.float16, 3, restored_rows=5)
+
+
+def test_resume_after_empty_partial_file(tmp_path):
+    from oci.longitudinal.rich_cache_io import ArrayWriter
+    target = tmp_path / "num.npy"
+    (tmp_path / "_num.npy.part").touch()
+    writer = ArrayWriter(target, np.int16, restored_rows=0)
+    writer.append(np.arange(11))
+    writer.finalize()
+    np.testing.assert_array_equal(np.load(target), np.arange(11))
+
+
+def test_staging_requires_exact_observed_shards(corpus, tiny_bert, tmp_path):
+    _, src = corpus
+    staged = tmp_path / "local"
+    staged.mkdir()
+    (staged / "manifest.json").write_text("{}")
+    opts = dict(staged_corpus=staged, backbone_path=tiny_bert, device="cpu", resume=True)
+    target = tmp_path / "cache"
+    with pytest.raises(ValueError, match="different manifest"):
+        rc.prepare_rich_cache(src, target, **opts)
+    shutil.copyfile(src / "manifest.json", staged / "manifest.json")
+    for qid in COHORTS:
+        for kind in ("records", "documented"):
+            rel = Path("cohorts") / qid / kind
+            shutil.copytree(src / rel, staged / rel)
+    broken = next((staged / "cohorts" / COHORTS[0] / "documented").glob("part-*.parquet"))
+    broken.write_bytes(b"broken")
+    with pytest.raises(ValueError, match="Wrong digest"):
+        rc.prepare_rich_cache(src, target, **opts)
+    assert not (target / "manifest.json").exists()
+    shutil.copyfile(src / broken.relative_to(staged), broken)
+    res = rc.prepare_rich_cache(src, target, **opts)
+    assert res["corpus_dir"] == str(src)
+    assert res["splits"]

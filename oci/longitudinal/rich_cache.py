@@ -59,6 +59,7 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -67,6 +68,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from .rich_cache_io import ArrayWriter as _ArrayWriter, CohortJournal, atomic_json, exclusive_build, verify_shards
 from .events import (
     CROSS_MODAL_PRESENCE_SIZE,
     NOTE_CADENCE_SIZE,
@@ -215,6 +217,11 @@ def _corpus_cohorts(corpus: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]
     cohorts = list(manifest.get("cohorts") or [])
     if not cohorts:
         raise ValueError(f"{corpus}/manifest.json lists no cohorts")
+    qids = [c["cohort"] for c in cohorts]
+    if any(not isinstance(q, str) or Path(q).name != q or q in ("", ".", "..") for q in qids):
+        raise ValueError("Expected a simple cohort name")
+    if len(set(qids)) != len(qids):
+        raise ValueError("Duplicate cohort")
     return manifest, cohorts
 
 
@@ -222,45 +229,6 @@ def _check_columns(names: Sequence[str], where: str) -> None:
     bad = [n for n in names if str(n).lower().startswith(FORBIDDEN_PREFIXES)]
     if bad:
         raise ValueError(f"{where}: latent-truth columns {bad[:5]} may not enter the rich cache")
-
-
-class _ArrayWriter:
-    """Appends rows of one array to a raw file; ``finalize`` turns it into a ``.npy`` file."""
-
-    def __init__(self, path: Path, dtype, width: int | None = None):
-        self.path = path
-        self.tmp = path.with_name("_" + path.name + ".bin")
-        self.dtype = np.dtype(dtype)
-        self.width = width
-        self.rows = 0
-        self._fh = self.tmp.open("wb")
-
-    def append(self, arr) -> None:
-        a = np.ascontiguousarray(np.asarray(arr, dtype=self.dtype))
-        if self.width is not None:
-            a = a.reshape(-1, self.width)
-        else:
-            a = a.reshape(-1)
-        if len(a):
-            self._fh.write(a.tobytes())
-        self.rows += len(a)
-
-    def finalize(self) -> None:
-        self._fh.close()
-        shape = (self.rows,) if self.width is None else (self.rows, self.width)
-        mm = np.lib.format.open_memmap(self.path, mode="w+", dtype=self.dtype, shape=shape)
-        row_bytes = self.dtype.itemsize * (1 if self.width is None else self.width)
-        chunk = max(1, (64 << 20) // max(row_bytes, 1))
-        with self.tmp.open("rb") as fh:
-            cursor = 0
-            while cursor < self.rows:
-                take = min(chunk, self.rows - cursor)
-                raw = np.frombuffer(fh.read(take * row_bytes), dtype=self.dtype)
-                mm[cursor : cursor + take] = raw.reshape((take,) + shape[1:])
-                cursor += take
-        mm.flush()
-        del mm
-        self.tmp.unlink()
 
 
 def _note_ngram_counts(notes: Sequence[Any]) -> list[Counter]:
@@ -313,6 +281,7 @@ def _skeleton_row(kinds: np.ndarray, days: np.ndarray, settings: np.ndarray, not
 
 
 @torch.no_grad()
+@exclusive_build
 def prepare_rich_cache(
     corpus_dir: str | Path,
     output_dir: str | Path,
@@ -324,6 +293,9 @@ def prepare_rich_cache(
     monitor_cohorts: Sequence[str] | None = None,
     batch_patients: int = 64,
     lexical_vocab: int = DEFAULT_LEXICAL_VOCAB,
+    vocabulary_file: str | Path | None = None,
+    staged_corpus: str | Path | None = None,
+    resume: bool = False,
     limit_cohorts: int | None = None,
     log=print,
 ) -> dict[str, Any]:
@@ -331,15 +303,24 @@ def prepare_rich_cache(
 
     Cohorts go to the ``monitor`` split with probability ``monitor_fraction`` by a hash of
     their question id (or exactly ``monitor_cohorts``), the rest to ``train``. Refuses a
-    non-empty ``output_dir``. Fails closed, writing no ``manifest.json``, when a split's unit
-    retention is below the preset's ``min_chunk_retention``. Returns the manifest.
+    non-empty ``output_dir`` unless ``resume`` is set and its manifest, backbone,
+    split and feature settings match a previously interrupted build. A staged
+    copy supplies the same inputs via a faster local path, verified against
+    the source manifest. The cache has no ``manifest.json`` if unit retention is below the preset's ``min_chunk_retention``. Returns the manifest.
     """
     from .multimodal_pfn import EXPLICIT_FEATURE_PRESETS, _load_frozen_backbone
 
-    corpus = Path(corpus_dir)
+    source = Path(corpus_dir)
+    corpus = source if staged_corpus is None else Path(staged_corpus)
+    if staged_corpus is not None and (corpus / "manifest.json").read_bytes() != (source / "manifest.json").read_bytes():
+        raise ValueError("Staged corpus has a different manifest from its source")
     out = Path(output_dir)
-    if out.exists() and any(out.iterdir()):
-        raise FileExistsError(f"{out} exists and is not empty; choose a new directory")
+    if out.exists() and any(out.iterdir()) and (
+        not resume or not (out / "_build.json").is_file() or (out / "manifest.json").exists()
+    ):
+        raise FileExistsError(f"{out} exists and is not empty. Use --resume only with a partial resumable build.")
+    if batch_patients < 1 or lexical_vocab < 0 or not (0 <= monitor_fraction <= 1):
+        raise ValueError("Invalid batch size, vocabulary size or monitor fraction")
     cfg = EXPLICIT_FEATURE_PRESETS[feature_preset]
     if cfg.note_chunk_tokens <= 0 or not cfg.use_balanced_sentences:
         raise ValueError(f"feature preset {feature_preset} has no lossless note chunks (note_chunk_tokens = 0)")
@@ -351,6 +332,28 @@ def prepare_rich_cache(
     out.mkdir(parents=True, exist_ok=True)
     dev = torch.device(device)
     t0 = time.monotonic()
+    backbone_dir = Path(backbone_path)
+    encoder_hash = backbone_sha256(backbone_dir) if backbone_dir.is_dir() else None
+    source_hash = _sha256_bytes((corpus / "manifest.json").read_bytes())
+    if resume or staged_corpus is not None:
+        for c in cohorts:
+            for kind in ("records", "documented"):
+                verify_shards(corpus, c["cohort"], corpus_manifest, kind)
+    if resume:
+        if encoder_hash is None or not (backbone_dir / "model.safetensors").is_file():
+            raise ValueError("Resumable builds require a local encoder with model.safetensors")
+        recipe = dict(format=RICH_CACHE_FORMAT, resume_version=1, encoder=encoder_hash,
+                      corpus=source_hash, feature_preset=feature_preset, features=asdict(cfg),
+                      monitor_fraction=monitor_fraction, monitor_cohorts=sorted(monitor_cohorts or []),
+                      monitor_explicit=monitor_cohorts is not None, limit_cohorts=limit_cohorts,
+                      batch_patients=batch_patients, lexical_vocab=lexical_vocab,
+                      vocabulary_sha256=_sha256_bytes(Path(vocabulary_file).read_bytes()) if vocabulary_file else None)
+        record = out / "_build.json"
+        if record.exists():
+            if json.loads(record.read_text()) != json.loads(json.dumps(recipe)):
+                raise ValueError("Cannot resume with a different corpus, encoder, split or feature configuration")
+        else:
+            atomic_json(record, recipe)
     backbone, tokenizer = _load_frozen_backbone(backbone_path, dev)
     hidden = int(backbone.config.hidden_size)
     doc_cols = documented_column_names()
@@ -367,146 +370,173 @@ def prepare_rich_cache(
             continue
         sp = out / split
         sp.mkdir(parents=True, exist_ok=True)
-        vocab = _split_lexical_vocab(corpus, [str(c["cohort"]) for c in members], lexical_vocab)
+        if resume and (sp / "_completed.json").is_file():
+            done = json.loads((sp / "_completed.json").read_text())
+            for filename, size in done["sizes"].items():
+                if (sp / filename).stat().st_size != size:
+                    raise ValueError(f"Damaged completed split {split} in {filename}")
+            cohort_records.extend(done["cohorts"])
+            split_info[split] = done["summary"]
+            continue
+        member_ids = [str(c["cohort"]) for c in members]
+        if vocabulary_file is None:
+            vocab = _split_lexical_vocab(corpus, member_ids, lexical_vocab)
+        else:
+            from .rich_cache_vocab import load_vocabulary
+
+            vocab = load_vocabulary(vocabulary_file, split, corpus, member_ids, lexical_vocab)
         term_id = {t: i for i, t in enumerate(vocab)}
         (sp / "lexical_vocab.json").write_text(json.dumps(vocab), encoding="utf-8")
-        w = {
-            "sent_embs": _ArrayWriter(sp / "sent_embs.fp16.npy", np.float16, hidden),
-            "sent_note_local": _ArrayWriter(sp / "sent_note_local.int16.npy", np.int16),
-            "sent_key": _ArrayWriter(sp / "sent_text_key.uint64.npy", np.uint64),
-            "note_embs": _ArrayWriter(sp / "note_embs.fp16.npy", np.float16, hidden),
-            "note_days": _ArrayWriter(sp / "note_days.fp32.npy", np.float32),
-            "note_parts": _ArrayWriter(sp / "note_timeline_parts.int32.npy", np.int32, 3),
-            "num_embs": _ArrayWriter(sp / "num_embs.fp16.npy", np.float16, hidden),
-            "num_vals": _ArrayWriter(sp / "num_vals.fp32.npy", np.float32),
-            "num_pos": _ArrayWriter(sp / "num_pos.fp16.npy", np.float16),
-            "num_note_local": _ArrayWriter(sp / "num_note_local.int16.npy", np.int16),
-            "num_key": _ArrayWriter(sp / "num_anchor_key.uint64.npy", np.uint64),
-            "lex_indices": _ArrayWriter(sp / "lex_note_indices.int32.npy", np.int32),
-            "lex_counts": _ArrayWriter(sp / "lex_note_counts.uint16.npy", np.uint16),
-            "xm_kind": _ArrayWriter(sp / "xm_kind.int8.npy", np.int8),
-            "xm_day": _ArrayWriter(sp / "xm_day.fp32.npy", np.float32),
-            "xm_setting": _ArrayWriter(sp / "xm_setting.int8.npy", np.int8),
-            "struct": _ArrayWriter(sp / "struct_rows.uint8.npy", np.uint8),
-        }
-        sent_off, note_off, num_off, lex_ptr, xm_off, struct_off = [0], [0], [0], [0], [0], [0]
-        x_struct, x_presence, documented, unit_counts, gaps, cohort_index = [], [], [], [], [], []
-        patient_ids: list[str] = []
-        for c in members:
-            qid = str(c["cohort"])
-            cdir = corpus / "cohorts" / qid
-            rec = _read_parts(cdir / "records")
-            _check_columns(rec.column_names, f"{qid} records")
-            doc = _read_parts(cdir / "documented").to_pandas()
-            _check_columns(list(doc.columns), f"{qid} documented")
-            missing = sorted(set(contract_names) - set(doc.columns))
-            if missing:
-                raise ValueError(f"{qid}: documented table lacks contract columns {missing[:5]}")
-            features = list(c.get("disease_features") or [])[:DISEASE_SLOTS]
-            doc = doc.set_index("patient_id")
-            pids = rec.column("patient_id").to_pylist()
-            if set(pids) != set(doc.index.tolist()):
-                raise ValueError(f"{qid}: records and documented table list different patients")
-            doc_mat = np.full((len(pids), len(doc_cols)), np.nan, dtype=np.float64)
-            doc_mat[:, : len(contract_names)] = doc.loc[pids, contract_names].to_numpy(dtype=np.float64)
-            for k, name in enumerate(features):
-                doc_mat[:, len(contract_names) + k] = doc.loc[pids, name].to_numpy(dtype=np.float64)
-            c_idx = len(cohort_records)
-            cohort_records.append({
-                "cohort": qid, "cancer": str(c.get("cancer") or ""), "split": split,
-                "patients": len(pids), "disease_features": features,
-            })
-            for start in range(0, len(pids), int(batch_patients)):
-                rows = rec.slice(start, int(batch_patients)).to_pylist()
-                counts_out: list[tuple[int, int]] = []
-                chunk_texts: list[str] = []
-                _, _, nb, ns = encode_cohort_notes_and_numbers(
-                    rows, backbone, tokenizer, dev,
-                    need_sent=False, need_latest_sent=False, need_num=True, need_note_stream=True,
-                    balanced_sentences=True, max_sentences=cfg.max_sentences, batch_size=cfg.sent_batch_size,
-                    max_length=cfg.sent_max_length, note_chunk_tokens=cfg.note_chunk_tokens,
-                    need_chunk_stream=True, need_note_types=True, unit_counts_out=counts_out,
-                    chunk_texts_out=chunk_texts,
-                )
-                n_base = np.zeros(len(rows) + 1, dtype=np.int64)
-                n_base[1:] = np.cumsum(ns.note_lengths)
-                c_gn = ns.chunk_note_idx.numpy()
-                c_embs = ns.chunk_embs.to("cpu", torch.float16).numpy()
-                if len(chunk_texts) != len(c_gn):
-                    raise RuntimeError(f"{qid}: {len(chunk_texts)} unit texts for {len(c_gn)} units")
-                c_keys = np.fromiter((text_key(t) for t in chunk_texts), dtype=np.uint64, count=len(chunk_texts))
-                n_embs = ns.note_embs.to("cpu", torch.float32).numpy().astype(np.float16)
-                types = ns.note_type_ids.numpy()
-                if len(nb.flat_emb_idx):
-                    m_pid = nb.patient_ids.cpu().numpy()
-                    m_nidx = nb.note_idx.cpu().numpy()
-                    order = np.argsort(n_base[m_pid] + m_nidx, kind="stable")
-                    m_pid, m_nidx = m_pid[order], m_nidx[order]
-                    order_t = torch.from_numpy(order).to(nb.flat_emb_idx.device)
-                    m_emb = nb.unique_embs[nb.flat_emb_idx[order_t]].to("cpu", torch.float16).numpy()
-                    m_val = nb.values.cpu().numpy()[order]
-                    m_pos = nb.note_pos.cpu().numpy()[order]
-                    if len(nb.unique_templates) != len(nb.unique_embs):
-                        raise RuntimeError(f"{qid}: numeric anchors without their templates")
-                    anchor_key = np.fromiter((text_key(t) for t in nb.unique_templates), dtype=np.uint64,
-                                             count=len(nb.unique_templates))
-                    m_key = anchor_key[nb.flat_emb_idx.cpu().numpy()[order]]
-                else:
-                    m_pid = m_nidx = np.empty(0, dtype=np.int64)
-                    m_emb = np.empty((0, hidden), dtype=np.float16)
-                    m_val = m_pos = np.empty(0, dtype=np.float32)
-                    m_key = np.empty(0, dtype=np.uint64)
-                c_lo = np.searchsorted(c_gn, n_base, side="left")
-                m_lo = np.searchsorted(m_pid, np.arange(len(rows) + 1), side="left")
-                for i, row in enumerate(rows):
-                    a, b = int(n_base[i]), int(n_base[i + 1])
-                    valid = [n for n in (row.get("notes") or ()) if note_text(n)]
-                    if len(valid) != b - a:
-                        raise RuntimeError(f"{qid}/{row['patient_id']}: note count mismatch")
-                    ca, cb = int(c_lo[i]), int(c_lo[i + 1])
-                    w["sent_embs"].append(c_embs[ca:cb])
-                    w["sent_note_local"].append(c_gn[ca:cb] - a)
-                    w["sent_key"].append(c_keys[ca:cb])
-                    sent_off.append(sent_off[-1] + (cb - ca))
-                    w["note_embs"].append(n_embs[a:b])
-                    days = list(ns.note_days[i])
-                    w["note_days"].append(np.asarray(days, dtype=np.float32))
-                    w["note_parts"].append(np.asarray(
-                        [[int(types[a + j]), note_words(valid[j]), round(days[j])] for j in range(b - a)],
-                        dtype=np.int32,
-                    ).reshape(-1, 3))
-                    note_off.append(note_off[-1] + (b - a))
-                    ma, mb = int(m_lo[i]), int(m_lo[i + 1])
-                    w["num_embs"].append(m_emb[ma:mb])
-                    w["num_vals"].append(m_val[ma:mb])
-                    w["num_pos"].append(m_pos[ma:mb])
-                    w["num_note_local"].append(m_nidx[ma:mb])
-                    w["num_key"].append(m_key[ma:mb])
-                    num_off.append(num_off[-1] + (mb - ma))
-                    for cnt in _note_ngram_counts(valid):
-                        ids = sorted(term_id[t] for t in cnt if t in term_id)
-                        vocab_terms = [vocab[j] for j in ids]
-                        w["lex_indices"].append(np.asarray(ids, dtype=np.int32))
-                        w["lex_counts"].append(np.minimum(np.asarray([cnt[t] for t in vocab_terms], dtype=np.int64), 65535))
-                        lex_ptr.append(lex_ptr[-1] + len(ids))
-                    kinds, xdays, settings = _presence_skeleton(row)
-                    w["xm_kind"].append(kinds)
-                    w["xm_day"].append(xdays)
-                    w["xm_setting"].append(settings)
-                    xm_off.append(xm_off[-1] + len(kinds))
-                    blob = structured_row_bytes(row, f"{qid}/{row['patient_id']}")
-                    w["struct"].append(np.frombuffer(blob, dtype=np.uint8))
-                    struct_off.append(struct_off[-1] + len(blob))
-                    x_struct.append(np.asarray(patient_summary_vector(row), dtype=np.float32))
-                    x_presence.append(np.asarray(patient_presence_vector(row), dtype=np.float32))
-                    gaps.append(float(-max(days)) if days else float("nan"))
-                    patient_ids.append(f"{qid}:{row['patient_id']}")
-                    cohort_index.append(c_idx)
-                documented.append(doc_mat[start : start + len(rows)])
-                unit_counts.extend(counts_out)
-            log(f"[rich_cache] {split}: {qid} ({len(pids)} patients, {time.monotonic() - t0:.0f}s)")
-        for wr in w.values():
-            wr.finalize()
+        with (CohortJournal(sp, members) if resume else nullcontext()) as journal:
+            writer = journal.writer if journal else _ArrayWriter
+            w = {
+                "sent_embs": writer(sp / "sent_embs.fp16.npy", np.float16, hidden),
+                "sent_note_local": writer(sp / "sent_note_local.int16.npy", np.int16),
+                "sent_key": writer(sp / "sent_text_key.uint64.npy", np.uint64),
+                "note_embs": writer(sp / "note_embs.fp16.npy", np.float16, hidden),
+                "note_days": writer(sp / "note_days.fp32.npy", np.float32),
+                "note_parts": writer(sp / "note_timeline_parts.int32.npy", np.int32, 3),
+                "num_embs": writer(sp / "num_embs.fp16.npy", np.float16, hidden),
+                "num_vals": writer(sp / "num_vals.fp32.npy", np.float32),
+                "num_pos": writer(sp / "num_pos.fp16.npy", np.float16),
+                "num_note_local": writer(sp / "num_note_local.int16.npy", np.int16),
+                "num_key": writer(sp / "num_anchor_key.uint64.npy", np.uint64),
+                "lex_indices": writer(sp / "lex_note_indices.int32.npy", np.int32),
+                "lex_counts": writer(sp / "lex_note_counts.uint16.npy", np.uint16),
+                "xm_kind": writer(sp / "xm_kind.int8.npy", np.int8),
+                "xm_day": writer(sp / "xm_day.fp32.npy", np.float32),
+                "xm_setting": writer(sp / "xm_setting.int8.npy", np.int8),
+                "struct": writer(sp / "struct_rows.uint8.npy", np.uint8),
+            }
+            sent_off, note_off, num_off, lex_ptr, xm_off, struct_off = [0], [0], [0], [0], [0], [0]
+            x_struct, x_presence, documented, unit_counts, gaps, cohort_index = [], [], [], [], [], []
+            patient_ids: list[str] = []
+            lists = dict(sent_off=sent_off, note_off=note_off, num_off=num_off, lex_ptr=lex_ptr,
+                         xm_off=xm_off, struct_off=struct_off, x_struct=x_struct, x_presence=x_presence,
+                         unit_counts=unit_counts, gaps=gaps, cohort_index=cohort_index, patient_ids=patient_ids)
+            if journal:
+                journal.restore(cohort_records, lists, documented)
+                log(f"[rich_cache] {split}: restored {journal.done}/{len(members)} cohorts")
+            for c in members[journal.done if journal else 0:]:
+                starts = {key: len(values) for key, values in lists.items()}
+                qid = str(c["cohort"])
+                cdir = corpus / "cohorts" / qid
+                rec = _read_parts(cdir / "records")
+                _check_columns(rec.column_names, f"{qid} records")
+                doc = _read_parts(cdir / "documented").to_pandas()
+                _check_columns(list(doc.columns), f"{qid} documented")
+                missing = sorted(set(contract_names) - set(doc.columns))
+                if missing:
+                    raise ValueError(f"{qid}: documented table lacks contract columns {missing[:5]}")
+                features = list(c.get("disease_features") or [])[:DISEASE_SLOTS]
+                doc = doc.set_index("patient_id")
+                pids = rec.column("patient_id").to_pylist()
+                if len(set(pids)) != len(pids) or not doc.index.is_unique:
+                    raise ValueError(f"{qid}: duplicate patient id")
+                if set(pids) != set(doc.index.tolist()):
+                    raise ValueError(f"{qid}: records and documented table list different patients")
+                doc_mat = np.full((len(pids), len(doc_cols)), np.nan, dtype=np.float64)
+                doc_mat[:, : len(contract_names)] = doc.loc[pids, contract_names].to_numpy(dtype=np.float64)
+                for k, name in enumerate(features):
+                    doc_mat[:, len(contract_names) + k] = doc.loc[pids, name].to_numpy(dtype=np.float64)
+                c_idx = len(cohort_records)
+                cohort_records.append({
+                    "cohort": qid, "cancer": str(c.get("cancer") or ""), "split": split,
+                    "patients": len(pids), "disease_features": features,
+                })
+                for start in range(0, len(pids), int(batch_patients)):
+                    rows = rec.slice(start, int(batch_patients)).to_pylist()
+                    counts_out: list[tuple[int, int]] = []
+                    chunk_texts: list[str] = []
+                    _, _, nb, ns = encode_cohort_notes_and_numbers(
+                        rows, backbone, tokenizer, dev,
+                        need_sent=False, need_latest_sent=False, need_num=True, need_note_stream=True,
+                        balanced_sentences=True, max_sentences=cfg.max_sentences, batch_size=cfg.sent_batch_size,
+                        max_length=cfg.sent_max_length, note_chunk_tokens=cfg.note_chunk_tokens,
+                        need_chunk_stream=True, need_note_types=True, unit_counts_out=counts_out,
+                        chunk_texts_out=chunk_texts,
+                    )
+                    n_base = np.zeros(len(rows) + 1, dtype=np.int64)
+                    n_base[1:] = np.cumsum(ns.note_lengths)
+                    c_gn = ns.chunk_note_idx.numpy()
+                    c_embs = ns.chunk_embs.to("cpu", torch.float16).numpy()
+                    if len(chunk_texts) != len(c_gn):
+                        raise RuntimeError(f"{qid}: {len(chunk_texts)} unit texts for {len(c_gn)} units")
+                    c_keys = np.fromiter((text_key(t) for t in chunk_texts), dtype=np.uint64, count=len(chunk_texts))
+                    n_embs = ns.note_embs.to("cpu", torch.float32).numpy().astype(np.float16)
+                    types = ns.note_type_ids.numpy()
+                    if len(nb.flat_emb_idx):
+                        m_pid = nb.patient_ids.cpu().numpy()
+                        m_nidx = nb.note_idx.cpu().numpy()
+                        order = np.argsort(n_base[m_pid] + m_nidx, kind="stable")
+                        m_pid, m_nidx = m_pid[order], m_nidx[order]
+                        order_t = torch.from_numpy(order).to(nb.flat_emb_idx.device)
+                        m_emb = nb.unique_embs[nb.flat_emb_idx[order_t]].to("cpu", torch.float16).numpy()
+                        m_val = nb.values.cpu().numpy()[order]
+                        m_pos = nb.note_pos.cpu().numpy()[order]
+                        if len(nb.unique_templates) != len(nb.unique_embs):
+                            raise RuntimeError(f"{qid}: numeric anchors without their templates")
+                        anchor_key = np.fromiter((text_key(t) for t in nb.unique_templates), dtype=np.uint64,
+                                                 count=len(nb.unique_templates))
+                        m_key = anchor_key[nb.flat_emb_idx.cpu().numpy()[order]]
+                    else:
+                        m_pid = m_nidx = np.empty(0, dtype=np.int64)
+                        m_emb = np.empty((0, hidden), dtype=np.float16)
+                        m_val = m_pos = np.empty(0, dtype=np.float32)
+                        m_key = np.empty(0, dtype=np.uint64)
+                    c_lo = np.searchsorted(c_gn, n_base, side="left")
+                    m_lo = np.searchsorted(m_pid, np.arange(len(rows) + 1), side="left")
+                    for i, row in enumerate(rows):
+                        a, b = int(n_base[i]), int(n_base[i + 1])
+                        valid = [n for n in (row.get("notes") or ()) if note_text(n)]
+                        if len(valid) != b - a:
+                            raise RuntimeError(f"{qid}/{row['patient_id']}: note count mismatch")
+                        ca, cb = int(c_lo[i]), int(c_lo[i + 1])
+                        w["sent_embs"].append(c_embs[ca:cb])
+                        w["sent_note_local"].append(c_gn[ca:cb] - a)
+                        w["sent_key"].append(c_keys[ca:cb])
+                        sent_off.append(sent_off[-1] + (cb - ca))
+                        w["note_embs"].append(n_embs[a:b])
+                        days = list(ns.note_days[i])
+                        w["note_days"].append(np.asarray(days, dtype=np.float32))
+                        w["note_parts"].append(np.asarray(
+                            [[int(types[a + j]), note_words(valid[j]), round(days[j])] for j in range(b - a)],
+                            dtype=np.int32,
+                        ).reshape(-1, 3))
+                        note_off.append(note_off[-1] + (b - a))
+                        ma, mb = int(m_lo[i]), int(m_lo[i + 1])
+                        w["num_embs"].append(m_emb[ma:mb])
+                        w["num_vals"].append(m_val[ma:mb])
+                        w["num_pos"].append(m_pos[ma:mb])
+                        w["num_note_local"].append(m_nidx[ma:mb])
+                        w["num_key"].append(m_key[ma:mb])
+                        num_off.append(num_off[-1] + (mb - ma))
+                        for cnt in _note_ngram_counts(valid):
+                            ids = sorted(term_id[t] for t in cnt if t in term_id)
+                            vocab_terms = [vocab[j] for j in ids]
+                            w["lex_indices"].append(np.asarray(ids, dtype=np.int32))
+                            w["lex_counts"].append(np.minimum(np.asarray([cnt[t] for t in vocab_terms], dtype=np.int64), 65535))
+                            lex_ptr.append(lex_ptr[-1] + len(ids))
+                        kinds, xdays, settings = _presence_skeleton(row)
+                        w["xm_kind"].append(kinds)
+                        w["xm_day"].append(xdays)
+                        w["xm_setting"].append(settings)
+                        xm_off.append(xm_off[-1] + len(kinds))
+                        blob = structured_row_bytes(row, f"{qid}/{row['patient_id']}")
+                        w["struct"].append(np.frombuffer(blob, dtype=np.uint8))
+                        struct_off.append(struct_off[-1] + len(blob))
+                        x_struct.append(np.asarray(patient_summary_vector(row), dtype=np.float32))
+                        x_presence.append(np.asarray(patient_presence_vector(row), dtype=np.float32))
+                        gaps.append(float(-max(days)) if days else float("nan"))
+                        patient_ids.append(f"{qid}:{row['patient_id']}")
+                        cohort_index.append(c_idx)
+                    documented.append(doc_mat[start : start + len(rows)])
+                    unit_counts.extend(counts_out)
+                if journal:
+                    journal.checkpoint(w, cohort_records[-1], lists, starts, doc_mat)
+                log(f"[rich_cache] {split}: {qid} ({len(pids)} patients, {time.monotonic() - t0:.0f}s)")
+            for wr in w.values():
+                wr.finalize()
         np.save(sp / "sent_offsets.int64.npy", np.asarray(sent_off, dtype=np.int64))
         np.save(sp / "note_offsets.int64.npy", np.asarray(note_off, dtype=np.int64))
         np.save(sp / "num_offsets.int64.npy", np.asarray(num_off, dtype=np.int64))
@@ -544,11 +574,15 @@ def prepare_rich_cache(
             (out / "retention_failed.json").write_text(json.dumps(split_info, indent=2) + "\n", encoding="utf-8")
             raise
 
-    backbone_dir = Path(backbone_path)
+        if journal:
+            atomic_json(sp / "_completed.json", {
+                "cohorts": cohort_records[-len(members):], "summary": split_info[split],
+                "sizes": {p.name: p.stat().st_size for p in sp.iterdir() if p.is_file()},
+            })
     manifest = {
         "format": RICH_CACHE_FORMAT,
-        "corpus_dir": str(corpus),
-        "corpus_manifest_sha256": _sha256_bytes((corpus / "manifest.json").read_bytes()),
+        "corpus_dir": str(source),
+        "corpus_manifest_sha256": source_hash,
         "corpus_code_sha256": corpus_manifest.get("code_sha256"),
         "contract_version": corpus_manifest.get("contract_version"),
         "feature_preset": feature_preset,
@@ -556,7 +590,7 @@ def prepare_rich_cache(
         "note_type_vocab": NOTE_TYPE_VOCAB,
         "note_types": list(NOTE_TYPES),
         "backbone_path": str(backbone_dir),
-        "backbone_sha256": backbone_sha256(backbone_dir) if backbone_dir.is_dir() else None,
+        "backbone_sha256": encoder_hash,
         "hidden_size": hidden,
         "note_chunk_tokens": int(cfg.note_chunk_tokens),
         "max_sentences_per_patient": int(cfg.max_sentences),
@@ -570,7 +604,7 @@ def prepare_rich_cache(
         "splits": split_info,
         "elapsed_s": round(time.monotonic() - t0, 2),
     }
-    (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    atomic_json(out / "manifest.json", manifest)
     return manifest
 
 
@@ -1796,6 +1830,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="cmd", required=True)
     pr = sub.add_parser("prepare", help="Encode a rich_records_v1 corpus into a Stream-C cache")
     pr.add_argument("--corpus", required=True, type=Path, help="rich_records_v1 corpus directory")
+    pr.add_argument("--staged-corpus", type=Path, help="Local copy with matching manifest and observed-file hashes")
     pr.add_argument("--output-dir", required=True, type=Path, help="new, empty output directory")
     pr.add_argument("--backbone-path", type=Path,
                     default=Path(__file__).resolve().parents[2] / "artifacts" / "tinyoncbert_6l_384d")
@@ -1805,8 +1840,10 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="share of cohorts (by a hash of the question id) in the monitor split")
     pr.add_argument("--monitor-cohorts", default=None,
                     help="comma-separated question ids forming the monitor split (instead of --monitor-fraction)")
+    pr.add_argument("--resume", action="store_true", help="Checkpoint each cohort and resume a matching partial build")
     pr.add_argument("--batch-patients", type=int, default=64)
     pr.add_argument("--lexical-vocab", type=int, default=DEFAULT_LEXICAL_VOCAB)
+    pr.add_argument("--vocabulary-file", type=Path, help="Precomputed split vocabularies from rich_cache_vocab")
     pr.add_argument("--limit-cohorts", type=int, default=None)
     rp = sub.add_parser("report", help="Print a cache's split sizes and unit retention")
     rp.add_argument("--cache-dir", required=True, type=Path)
@@ -1821,7 +1858,9 @@ def main(argv: list[str] | None = None) -> None:
             feature_preset=args.feature_preset, monitor_fraction=args.monitor_fraction,
             monitor_cohorts=[c.strip() for c in args.monitor_cohorts.split(",") if c.strip()]
             if args.monitor_cohorts else None,
-            batch_patients=args.batch_patients, lexical_vocab=args.lexical_vocab, limit_cohorts=args.limit_cohorts,
+            batch_patients=args.batch_patients, lexical_vocab=args.lexical_vocab,
+            vocabulary_file=args.vocabulary_file, limit_cohorts=args.limit_cohorts, resume=args.resume,
+            staged_corpus=args.staged_corpus,
             log=lambda msg: print(msg, file=sys.stderr, flush=True),
         )
         print(json.dumps({"splits": manifest["splits"], "elapsed_s": manifest["elapsed_s"]}, indent=2))

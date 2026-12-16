@@ -57,9 +57,6 @@ scripts/generate_stream_c.sh pilot
 python scripts/report_stream_c_pilot.py artifacts/rich_records/mixed_pilot
 # After checking the pilot and allocating production capacity
 scripts/generate_stream_c.sh production
-python -m oci.longitudinal.rich_cache prepare \
-  --corpus artifacts/rich_records/mixed_production \
-  --output-dir artifacts/rich_records_cache_chunks64_2026-12-11 --device cuda
 ```
 
 The pilot uses a separate seed, three questions and 40 patients per question by
@@ -277,6 +274,42 @@ the same patient mix and QC version on both machine types. Measure cost per
 retained chart as well as completion tokens per dollar, including model
 startup, interruptions, retries and idle time. The original G4 pilot predates
 the Gemma parser correction, so it gives a provisional threshold.
+
+## Building the Stream C cache
+
+A single cache supplies binary, continuous and restricted mean survival time
+studies. The encoder consumes baseline records and documented variables only.
+The training sampler supplies the outcomes. The cache keeps the train and
+monitor cohorts separate, including their lexical vocabularies.
+
+The CPU pass is optional. It can run ahead of the GPU encoder and resume
+individual counts in the adjacent `.counts` directory.
+
+```bash
+python -m oci.longitudinal.rich_cache_vocab \
+  --corpus artifacts/rich_records/mixed_production \
+  --output artifacts/mixed_vocabulary.json --workers 5
+python -m oci.longitudinal.rich_cache prepare \
+  --corpus artifacts/rich_records/mixed_production \
+  --output-dir artifacts/rich_records_cache_mixed_rmst \
+  --vocabulary-file artifacts/mixed_vocabulary.json \
+  --feature-preset multimodal_presence --batch-patients 24 --device cuda --resume
+python -m oci.longitudinal.rich_cache report \
+  --cache-dir artifacts/rich_records_cache_mixed_rmst
+```
+
+For a single pass through the commands without the CPU preparation step,
+omit `--vocabulary-file`. For faster reads from a shared drive,
+`--staged-corpus DIR` can point to a local copy containing only the manifest
+and each cohort's `records/` and `documented/` shards. The builder verifies
+their hashes against the original manifest.
+
+Run a single encoder per output directory. If it stops, repeat the same
+`prepare` command. The builder resumes after the last completed cohort and
+discards partial rows from the interrupted cohort. It checks the source,
+encoder, feature settings, vocabulary, batch size and split before appending.
+Only a completed cache that meets the note retention threshold has a root
+`manifest.json`. A completed cache is read-only to the builder.
 
 ## Training
 
