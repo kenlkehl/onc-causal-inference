@@ -41,10 +41,11 @@ arm (``arm:``), and draw source (``draw:``: ``program`` or ``designed``), plus t
 draws' mechanism families (``mech:``, as in :mod:`oci.evaluation.sealed_report`).
 Secondary cells (``cell:``) and the SES-barrier equity strata (``equity:``) are summarized
 on their own, never pooled with primary cells. The in-prior versus held-out gap compares a
-model's last training-time ``eval_cate_rmse`` (its run's ``metrics.jsonl``) with its
-held-out ``cate_rmse`` at exactly the evaluation context size
-(``eval_context_size`` in its ``train_args.json``), and is omitted when no held-out cohort
-has that size. Designer and challenger feedback (:func:`feedback_markdown`) holds only the
+model's last training-time binary CATE RMSE (its run's ``metrics.jsonl``) with its
+held-out binary CATE RMSE at exactly the evaluation context size
+(``eval_context_size`` in its ``train_args.json``). Both sides use the square root of
+the mean cohort MSE. The gap requires binary results on both sides.
+Designer and challenger feedback (:func:`feedback_markdown`) holds only the
 source, tag, DL-bucket, P-bucket, and context-size aggregates, never spec contents, hashes,
 or cohort identifiers.
 
@@ -72,6 +73,7 @@ JSON (``oci_prior_feedback_v1``, checked by :func:`validate_feedback`), the inpu
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -193,6 +195,20 @@ def _eval_context_size(run_dir: Path) -> int | None:
     return None
 
 
+def _binary_monitor_rmse(row: Mapping[str, Any]) -> float | None:
+    """Read tabular (flat), multimodal (nested), or binary-only logs."""
+    if "eval_by_outcome_type" in row:
+        by_type = row["eval_by_outcome_type"] or {}
+        value = (by_type.get("binary") or {}).get("cate_rmse")
+    elif "eval_norm_cate_rmse" in row or any(k.startswith("eval_by_outcome/") for k in row):
+        value = row.get("eval_by_outcome/binary/cate_rmse")
+    else:
+        value = row.get("eval_cate_rmse")
+    if isinstance(value, (int, float)) and math.isfinite(value) and value >= 0:
+        return float(value)
+    return None
+
+
 def _in_prior(methods_spec: Mapping[str, Any], repo_root: Path | None) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for entry in methods_spec.get("methods", []):
@@ -215,6 +231,7 @@ def _in_prior(methods_spec: Mapping[str, Any], repo_root: Path | None) -> dict[s
             out[entry["name"]] = {k: v for k, v in last.items()
                                   if k == "step" or (k.startswith("eval_") and isinstance(v, (int, float)))}
             out[entry["name"]]["eval_context_size"] = _eval_context_size(path)
+            out[entry["name"]]["binary_eval_cate_rmse"] = _binary_monitor_rmse(last)
             out[entry["name"]]["source"] = entry.get("source", "heldout")
     return out
 
@@ -338,14 +355,17 @@ def summarize_round(
     gap: dict[str, Any] = {}
     for name, metrics in in_prior.items():
         size = metrics.get("eval_context_size")
-        if "eval_cate_rmse" not in metrics or size is None:
+        prior_rmse = metrics["binary_eval_cate_rmse"]
+        if prior_rmse is None or size is None:
             continue
         matched = [r["cate_rmse"] for r in rows if r["source"] == metrics["source"] and r["method"] == name
+                   and r.get("outcome_type", "binary") == "binary"
                    and r.get("n_ctx") is not None and int(r["n_ctx"]) == int(size) and r.get("cate_rmse") is not None]
-        held = sum(matched) / len(matched) if matched else None
-        if held is not None:
-            gap[name] = {"in_prior_cate_rmse": metrics["eval_cate_rmse"], "heldout_cate_rmse": held,
-                         "gap": held - float(metrics["eval_cate_rmse"]), "n_ctx": int(size)}
+        if matched:
+            # Training monitors have the same number of queries in every study.
+            held = math.sqrt(math.fsum(v * v for v in matched) / len(matched))
+            gap[name] = {"in_prior_cate_rmse": prior_rmse, "heldout_cate_rmse": held,
+                         "gap": held - prior_rmse, "n_ctx": int(size), "outcome_type": "binary"}
     out = {"label": label, "round": methods_spec.get("round"), "primary_interval": PRIMARY_INTERVAL,
            "comparators": comparators, "endpoints": endpoints, "groups": groups, "in_prior": in_prior,
            "in_prior_gap": gap}
@@ -384,9 +404,9 @@ def _endpoint_table(tests: Mapping[str, Mapping[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-GAP_NOTE = ("In prior: the run's last training-time evaluation at its evaluation context size. Held out: "
-            "this split's cohorts of that context size only. P differs between the two (the in-prior "
-            "evaluation draws P from the training prior).")
+GAP_NOTE = ("The gap compares the last training monitor with held-out cohorts at the same context size. "
+            "Both sides use binary risk differences and take the square root of the mean cohort MSE, "
+            "weighting cohorts equally. The number of features (P) can differ between cohorts.")
 
 
 def _gap_table(gap: Mapping[str, Mapping[str, Any]], level: str) -> list[str]:

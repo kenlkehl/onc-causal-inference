@@ -194,8 +194,12 @@ bounds of 2,000, 5,000, 10,000 and 20,000. For example, `n:5000` covers 2,001 th
 5,000 patients so each world contributes at most one size per draw), and in the user and unsealed reports by
 generator, heldout_bench arm, draw source (program or designed), the designed draws' mechanism
 families, secondary cells, and SES-barrier equity strata (secondary cells and equity strata are
-never pooled with primary cells). The in-prior gap compares a model's last training-time
-evaluation with held-out CATE RMSE at exactly the run's `eval_context_size`. The feature count can differ. The designer and challenger feedback holds the tag, DL,
+never pooled with primary cells). The in-prior gap compares the last binary CATE monitor
+with binary held-out cohorts at exactly the run's `eval_context_size`. For this diagnostic,
+take the square root of the mean of the cohort MSEs on each side. This gives each study
+equal weight and keeps the gap in risk-difference units. A missing binary monitor or
+missing matched cohorts leaves the gap undefined. The feature count can differ.
+The designer and challenger feedback holds the tag, DL,
 P, and context-size aggregates only.
 
 **Designer feedback.** `report --audience designer` labels its two sections. The unsealed test

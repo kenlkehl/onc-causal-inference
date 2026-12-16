@@ -998,6 +998,31 @@ def _report_records():
     return out
 
 
+@pytest.mark.parametrize("metrics, expected", [
+    ({"eval_by_outcome/binary/cate_rmse": 0.13, "eval_by_outcome/rmst/cate_rmse": 0.04}, 0.13),
+    ({"eval_by_outcome_type": {"binary": {"cate_rmse": 0.18}, "continuous": {"cate_rmse": 9}}}, 0.18),
+    ({"eval_by_outcome_type": {"rmst": {"cate_rmse": 0.04}}}, None),
+    ({"eval_by_outcome/continuous/cate_rmse": 5}, None),
+    ({"eval_by_outcome/binary/cate_rmse": float("nan")}, None),
+])
+def test_round_gap_matches_only_binary_outcomes(tmp_path, metrics, expected):
+    from oci.rounds import report
+
+    latest = {"step": 10, "eval_cate_rmse": 5.1, "eval_norm_cate_rmse": 0.24, **metrics}
+    (tmp_path / "metrics.jsonl").write_text(json.dumps({"eval_cate_rmse": 0.5}) + "\n" + json.dumps(latest))
+    (tmp_path / "train_args.json").write_text(json.dumps({"run": {"eval_context_size": 800}}))
+    spec = {"round": 1, "methods": [{"name": "fm_r01", "source": "heldout", "fm": "mm", "round": 1,
+                                    "kwargs": {"run_dir": str(tmp_path)}}]}
+    rows = [dict(_report_records()[0], cohort_id=str(i), n_ctx=800, cate_rmse=v, outcome_type=kind)
+            for i, (v, kind) in enumerate([(0.1, "binary"), (0.7, "binary"), (8.0, "continuous")])]
+    gap = report.summarize_round(rows, spec, n_boot=5, repo_root=tmp_path)["in_prior_gap"]
+    if expected is None:
+        assert not gap
+    else:
+        assert gap["fm_r01"]["in_prior_cate_rmse"] == expected
+        assert gap["fm_r01"]["gap"] == pytest.approx(0.5 - expected)
+
+
 def test_round_summary_slices_and_matched_in_prior_gap(tmp_path):
     from oci.rounds import report
 
@@ -1027,9 +1052,11 @@ def test_round_summary_slices_and_matched_in_prior_gap(tmp_path):
     exact = report.summarize_round(extra, spec, n_boot=20, repo_root=tmp_path)
     assert exact["in_prior_gap"]["fm_r00"]["heldout_cate_rmse"] == 0.1
     assert set(gap) == {"fm_r01"} and gap["fm_r01"]["n_ctx"] == 800
-    assert gap["fm_r01"]["heldout_cate_rmse"] == groups["heldout:n:800"]["fm_r01"]["cate_rmse"]["mean"]
+    errors = [r["cate_rmse"] for r in _report_records() if r["method"] == "fm_r01" and r["n_ctx"] == 800
+              and report.is_primary(r)]
+    assert gap["fm_r01"]["heldout_cate_rmse"] == pytest.approx(math.sqrt(np.mean(np.square(errors))))
     text = report.markdown_round(summary, title="t")
-    assert "P differs between the two" in text and "heldout:equity:equity_ses_low" in text
+    assert "binary risk differences" in text and "heldout:equity:equity_ses_low" in text
     feedback = report.feedback_markdown(1, [("val", summary)], spec, audience="challenger")
     assert "heldout:n:800" in feedback and "heldout:tag:interaction" in feedback
     for hidden in ("gen:", "arm:", "draw:", "mech:", "cell:", "equity:", "In-prior"):
