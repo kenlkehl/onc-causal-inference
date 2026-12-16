@@ -6455,7 +6455,8 @@ def _code_provenance() -> dict:
         + [REPO_ROOT / "oci" / "evaluation" / f"{m}.py" for m in ("sealed_fm_methods", "heldout_data", "cate_metrics", "tiers")]
         + [*(REPO_ROOT / "causal_programs").glob("*.py")]
         + [REPO_ROOT / "synthetic_data" / f"{m}.py" for m in ("longitudinal", "longitudinal_history")]
-        + [REPO_ROOT / "synthetic_data" / "rich_records" / "contract.py"]
+        + [REPO_ROOT / "synthetic_data" / "rich_records" / f"{m}.py"
+           for m in ("contract", "documented", "vocab")]
     )
     digest = hashlib.sha256()
     for path in files:

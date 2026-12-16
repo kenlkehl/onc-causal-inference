@@ -318,10 +318,10 @@ class OracleCovariateFeaturizer:
                 [extract_note_timeline_and_cadence_features(n) for n in notes], dtype=np.float64
             )
             parts.append(pd.DataFrame(note_meta, columns=[f"note_meta_{i}" for i in range(note_meta.shape[1])]))
-        summary = modality_summary_matrix(inputs.patients, notes)
+        summary = modality_summary_matrix(inputs.patients, notes, n_ctx=inputs.n_ctx)
         if summary is not None:
             parts.append(pd.DataFrame(summary, columns=[f"modality_summary_{i}" for i in range(summary.shape[1])]))
-        presence = modality_presence_matrix(inputs.patients, notes)
+        presence = modality_presence_matrix(inputs.patients, notes, n_ctx=inputs.n_ctx)
         if presence is not None:
             parts.append(pd.DataFrame(presence, columns=[f"modality_presence_{i}" for i in range(presence.shape[1])]))
         if not parts:

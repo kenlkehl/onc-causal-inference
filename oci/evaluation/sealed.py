@@ -131,6 +131,7 @@ METHOD_CODE_FILES = (
     "oci/inference/stage2_diagnostics.py",
     "oci/inference/stage2_documented_unknown.py",
     "oci/inference/stage2_sensitivity.py",
+    "oci/longitudinal/captured_documented.py",
     "oci/longitudinal/events.py",
     "oci/longitudinal/mmai_v23.py",
     "oci/longitudinal/model.py",
@@ -156,6 +157,9 @@ METHOD_CODE_FILES = (
     "oci/tabular_pfn/prior.py",
     "oci/tabular_pfn/program_prior.py",
     "oci/tabular_pfn/training.py",
+    "synthetic_data/rich_records/contract.py",
+    "synthetic_data/rich_records/documented.py",
+    "synthetic_data/rich_records/vocab.py",
 )
 _FLOAT_TEXT = re.compile(r"\d\.\d|\d[eE][-+]\d|\b(?:nan|inf|infinity)\b", re.IGNORECASE)
 _RUN_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
@@ -433,6 +437,19 @@ def freeze_method(method_dir: Path, name: str, identity: Mapping[str, Any], spec
     return record
 
 
+def _frozen_record(path: Path, name: str, expected_sha: str | None = None) -> dict:
+    record = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(record, dict)
+        or record.get("method") != name
+        or not isinstance(record.get("identity"), dict)
+        or record.get("identity_sha256") != _identity_sha(record["identity"])
+        or (expected_sha is not None and record["identity_sha256"] != expected_sha)
+    ):
+        raise SealedRunError(f"{name}: inconsistent frozen method identity")
+    return record
+
+
 @dataclass(frozen=True)
 class FrozenRun:
     """Every method's frozen predictions, re-verified against the files on disk."""
@@ -468,7 +485,7 @@ class FrozenRun:
             frozen_path = method_dir / "frozen.json"
             if not frozen_path.is_file():
                 raise SealedRunError(f"method {name} has not been predicted and frozen")
-            record = json.loads(frozen_path.read_text(encoding="utf-8"))
+            record = _frozen_record(frozen_path, name)
             if set(record["cohort_files"]) != expected:
                 raise SealedRunError(f"{name}: frozen cohorts differ from the export's cohorts")
             lines = []
@@ -577,9 +594,20 @@ def _predict_one(method: Method, reader: HeldoutInputReader, spec: CohortSpec, m
 _WORKER: dict[str, Any] = {}
 
 
+def _limit_worker_threads() -> None:
+    # Spawned processes may have loaded BLAS during imports. Limit both
+    # loaded libraries and those imported later by the selected method.
+    from threadpoolctl import threadpool_limits
+
+    for key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ[key] = "1"
+    threadpool_limits(limits=1)
+
+
 def _worker_init(reader_factory: str, reader_kwargs: Mapping[str, Any], entry: Mapping[str, Any]) -> None:
     import importlib
 
+    _limit_worker_threads()
     from oci.evaluation.sealed_methods import build_method
 
     module, _, attr = reader_factory.partition(":")
@@ -593,6 +621,7 @@ def _worker_task(spec: CohortSpec, method_dir: str) -> str:
 
 
 def _fit_worker_init(baseline_spec: Mapping[str, Any]) -> None:
+    _limit_worker_threads()
     from oci.evaluation.cate_baselines import build_baselines
 
     _WORKER["baselines"] = build_baselines(baseline_spec)
@@ -737,8 +766,8 @@ def predict_methods(
                     "use a new output directory"
                 )
         if frozen_path.is_file():
+            records[method.name] = _frozen_record(frozen_path, method.name, identity_sha)
             log.emit("method already frozen", method=method.name)
-            records[method.name] = json.loads(frozen_path.read_text(encoding="utf-8"))
             continue
         method_dir.mkdir(parents=True, exist_ok=True)
         identity_path.write_text(json.dumps(identity, indent=2, sort_keys=True), encoding="utf-8")

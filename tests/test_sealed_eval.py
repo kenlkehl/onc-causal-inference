@@ -373,6 +373,33 @@ def test_frozen_predictions_detect_tampering(tmp_path):
         sealed.predict_methods(reader, [FakeMethod("good", slope=0.2)], store, log)
 
 
+@pytest.mark.parametrize("mutate", ["hash", "identity", "method", "missing_sidecar"])
+def test_frozen_identity_checked_before_skipping_predictions(tmp_path, mutate):
+    write_export(tmp_path, tmp_path, "validation", corpora=1)
+    reader = HeldoutInputReader(tmp_path, ["validation"])
+    store = tmp_path / "store"
+    log = sealed.SealedLog(sealed=False, stream=io.StringIO())
+    sealed.predict_methods(reader, [FakeMethod("good")], store, log)
+    frozen = store / "good" / "frozen.json"
+    record = json.loads(frozen.read_text())
+    method = FakeMethod("good")
+    if mutate == "hash":
+        record["identity_sha256"] = "0" * 64
+    elif mutate == "identity":
+        record["identity"]["injected"] = True
+    elif mutate == "method":
+        record["method"] = "other"
+    else:
+        (store / "good" / "identity.json").unlink()
+        method = FakeMethod("good", slope=0.2)
+    frozen.write_text(json.dumps(record))
+    with pytest.raises(sealed.SealedRunError, match="frozen method identity"):
+        sealed.predict_methods(reader, [method], store, log)
+    if mutate != "missing_sidecar":
+        with pytest.raises(sealed.SealedRunError, match="frozen method identity"):
+            sealed.FrozenRun.load(store, ["good"], reader.cohorts())
+
+
 def test_parallel_prediction_matches_serial(tmp_path):
     write_export(tmp_path, tmp_path, "validation", corpora=2, draws=1)
     methods = _methods_file(tmp_path / "methods.json", [("good", 0.1, "model", None, None)])

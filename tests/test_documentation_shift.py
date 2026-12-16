@@ -80,6 +80,28 @@ def test_packet_keeps_the_draw_and_redaction_keeps_the_paragraph():
         _clock([{"day_from_index": 0}])
 
 
+def test_shift_excludes_unprojected_scalar_inputs_and_role_hints():
+    spec = CohortSpec("validation", "longitudinal", "demo", "a", 1, ("a",), ("b",))
+    frame = pd.DataFrame({"patient_id": ["a", "b"], "ecog": [4, 3], "albumin": [3.1, 3.4]})
+    inputs = CohortInputs(spec, frame, np.array([1]), np.array([0]),
+                          tabular_cols=("ecog", "albumin"), role_hint_spec=object())
+    assert documentation_view(inputs, "reference") is inputs
+    for view in VIEWS[1:]:
+        projected = documentation_view(inputs, view)
+        assert not projected.tabular_cols and projected.role_hint_spec is None
+        assert not set(inputs.tabular_cols).intersection(projected.patients)
+    assert inputs.patients.ecog.tolist() == [4, 3]
+
+
+def test_redaction_carries_only_last_prior_score_and_removes_empty_heading():
+    from oci.evaluation.documentation_shift import _incomplete
+    notes = [{"text": "HPI: ECOG 1. ECOG 2.\nAssessment: Transportation unavailable.\nScan stable."},
+             {"text": "ONCOLOGY PROGRESS NOTE\nECOG 4\nPain better."}]
+    first, second = _incomplete(notes)
+    assert first["text"] == "Scan stable."
+    assert second["text"].endswith("Pain better.\nECOG 2")
+
+
 def test_documentation_shift_method_applies_view_in_features_with_metadata(monkeypatch):
     from oci.evaluation.documentation_shift import DocumentationShiftMethod
     from oci.evaluation.sealed_fm_methods import MultimodalTabularPFNMethod

@@ -45,7 +45,23 @@ def test_cached_tfidf_matches_sklearn_with_ties_and_unseen_terms(cap):
         cache._tfidf(counts, np.array([0, 8, 1]), 2, 2, cap)
 
 
-def test_prepared_features_keep_query_terms_out_of_context():
+@pytest.mark.parametrize("cap", [257, 20_000])
+def test_cached_tfidf_matches_float_vectorizer_at_dense_frequency_ties(cap):
+    # More than 20,000 tied features and a lexically earlier query-only term.
+    words = [f"token{j:05d}" for j in np.random.default_rng(2).permutation(10500)]
+    texts = ["aaaa bbbb", " ".join(words), " ".join(words), " ".join(words[::3])]
+    rows = np.array([1, 2, 3, 0])
+    v = TfidfVectorizer(ngram_range=(1, 2), min_df=2, max_features=cap, sublinear_tf=True)
+    expected = v.fit_transform(texts[1:3]), v.transform([texts[3], texts[0]])
+    actual = cache._tfidf(cache._count_text(texts), rows, 2, 2, cap)
+    for want, got in zip(expected, actual, strict=True):
+        assert want.shape[1] == cap
+        for key in ("shape", "indices", "indptr", "data"):
+            np.testing.assert_array_equal(getattr(want, key), getattr(got, key))
+
+
+@pytest.mark.parametrize("empty_context", [False, True])
+def test_prepared_features_keep_query_terms_out_of_context(empty_context):
     rng = np.random.default_rng(7)
     rows = rng.permutation(31)
     texts = [f"office visit day {i} ANC 3.5 blood test {i % 5}" for i in range(len(rows))]
@@ -57,7 +73,7 @@ def test_prepared_features_keep_query_terms_out_of_context():
             "labs": [[] for _ in rows],
             "vitals": [[] for _ in rows],
             "pros": [[] for _ in rows],
-            "encounters": [[{"day_from_index": -4}] if i % 2 else [] for i in rows],
+            "encounters": [[{"day_from_index": -4}] if i % 2 and not empty_context else [] for i in rows],
             "age": rng.normal(60, 10, size=len(rows)),
         }
     )
@@ -82,6 +98,7 @@ def test_prepared_features_keep_query_terms_out_of_context():
     ctx = compare()
     frame.loc[rows[24:], "clinical_text"] = "aa " * 200
     frame.loc[rows[24:], "age"] = 300.0
+    frame.at[rows[-1], "encounters"] = [{"day_from_index": -1}]
     np.testing.assert_array_equal(compare(), ctx)
 
 

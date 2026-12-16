@@ -60,11 +60,11 @@ def _incomplete(notes):
             if header and not _STATUS.search(header[1]):
                 title, line = header[1], line[header.end():]
             kept = [s for s in re.split(r"(?<=[.!?;])\s+", line) if not _STATUS.search(s)]
-            if title or kept:
+            if any(s.strip() for s in kept):
                 lines.append(" ".join(filter(None, [title, *kept])))
         if previous and note_type_index(note) == NOTE_TYPE_TO_ID["oncology_progress"]:
             lines.append(previous)
-        if match := _SCORE.search(text):
+        for match in _SCORE.finditer(text):
             previous = match.group().strip()
         if text := "\n".join(lines).strip():
             yield {**note, "text": text}
@@ -100,11 +100,9 @@ def documentation_view(inputs: CohortInputs, view: str) -> CohortInputs:
             row[key] = _clock(row[key])
         row["clinical_text"] = "\n\n<new_note>\n\n".join(n["text"] for n in row["notes"])
     pat_df = pd.DataFrame(rows, columns=INPUT_COLUMNS)
-    if inputs.tabular_cols:
-        extra = [c for c in inputs.tabular_cols if c in inputs.patients.columns and c not in pat_df.columns]
-        if extra:
-            pat_df = pd.concat([pat_df, inputs.patients[extra].reset_index(drop=True)], axis=1)
-    return replace(inputs, patients=pat_df)
+    # The scalar sidecar has no per-value timestamps or source events. It
+    # cannot follow the view's delays, truncations or redactions.
+    return replace(inputs, patients=pat_df, tabular_cols=(), role_hint_spec=None)
 
 
 class DocumentationShiftMethod(MultimodalTabularPFNMethod):
@@ -123,3 +121,10 @@ class DocumentationShiftMethod(MultimodalTabularPFNMethod):
 
     def features_with_metadata(self, inputs: CohortInputs):
         return super().features_with_metadata(documentation_view(inputs, self.view))
+
+    def predict(self, inputs: CohortInputs):
+        # The parent resolves hints after feature extraction using its original
+        # inputs. A dropped sidecar name may collide with an extracted feature.
+        if self.view != "reference":
+            inputs = replace(inputs, role_hint_spec=None)
+        return super().predict(inputs)

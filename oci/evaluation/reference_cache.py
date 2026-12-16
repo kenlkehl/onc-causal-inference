@@ -97,6 +97,8 @@ def _tfidf(counts, rows, n_ctx, min_df, max_features):
     df = np.bincount(ctx.indices, minlength=ctx.shape[1])
     keep = np.flatnonzero(df >= min_df)
     if len(keep) > max_features:
+        # TfidfVectorizer builds its count CSR in float64. NumPy's default
+        # tie ordering at this limit can differ for integer arrays.
         tf = np.bincount(ctx.indices, weights=ctx.data, minlength=ctx.shape[1])
         keep = np.sort(keep[(-tf[keep]).argsort()[:max_features]])
     if not len(keep):
@@ -160,10 +162,10 @@ class _ObservedFeaturizer(TextStreamFeaturizer):
         counts = csr_matrix((d["counts"], d["indices"], d["indptr"]), shape=tuple(d["shape"]))
         return _tfidf(counts, self.rows, n_ctx, min(self.min_df, max(1, n_ctx // 10)), self.max_features)
 
-    def _observed(self, frame):
+    def _observed(self, frame, n_ctx):
         numbers = [self.observed["numbers"][i] for i in self.rows]
         present = self.observed["present"]
-        if len(present) and present[self.rows].any():
+        if len(present) and present[self.rows[:n_ctx]].any():
             return numbers, (self.observed["summary"][self.rows], self.observed["presence"][self.rows])
         return numbers, ()
 

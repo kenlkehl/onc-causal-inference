@@ -15,7 +15,7 @@ recorded identities use them:
   (missing values stay NaN, so the baselines' context-only preprocessing adds
   missingness indicators);
 * the structured modality summary of ``oci.longitudinal.events``
-  (``patient_summary_vector``) when the rows carry structured modalities.
+  (``patient_summary_vector``) when the context rows carry structured modalities.
 
 Every fitted piece (vocabulary, SVD, key selection) uses the cohort's context
 rows only.
@@ -74,7 +74,7 @@ def patient_notes(frame) -> list[list[dict[str, Any]]]:
 
 
 def _structured_rows(frame, notes: list[list[dict[str, Any]]] | None = None, *,
-                     include_empty: bool = False) -> list[dict[str, Any]] | None:
+                     include_empty: bool = False, n_ctx: int | None = None) -> list[dict[str, Any]] | None:
     if not all(s in frame for s in _STRUCTURED_MODALITIES):
         return None
     notes = patient_notes(frame) if notes is None else notes
@@ -83,15 +83,16 @@ def _structured_rows(frame, notes: list[list[dict[str, Any]]] | None = None, *,
         row = {s: to_python(record.get(s)) if record.get(s) is not None else [] for s in _STRUCTURED_MODALITIES}
         row["notes"] = note_list
         rows.append(row)
-    if not include_empty and not any(row[s] for row in rows for s in _STRUCTURED_MODALITIES):
+    if not include_empty and not any(row[s] for row in rows[:n_ctx] for s in _STRUCTURED_MODALITIES):
         return None
     return rows
 
 
-def modality_summary_matrix(frame, notes: list[list[dict[str, Any]]] | None = None) -> np.ndarray | None:
-    """``patient_summary_vector`` of every row, or ``None`` when no row has structured modalities."""
+def modality_summary_matrix(frame, notes: list[list[dict[str, Any]]] | None = None, *,
+                             n_ctx: int | None = None) -> np.ndarray | None:
+    """``patient_summary_vector`` of every row, or ``None`` when no context row has structured modalities."""
 
-    rows = _structured_rows(frame, notes)
+    rows = _structured_rows(frame, notes, n_ctx=n_ctx)
     if rows is None:
         return None
     from oci.longitudinal.events import patient_summary_vector
@@ -99,10 +100,11 @@ def modality_summary_matrix(frame, notes: list[list[dict[str, Any]]] | None = No
     return np.asarray([patient_summary_vector(r) for r in rows], dtype=np.float64)
 
 
-def modality_presence_matrix(frame, notes: list[list[dict[str, Any]]] | None = None) -> np.ndarray | None:
-    """``patient_presence_vector`` of every row, or ``None`` when no row has structured modalities."""
+def modality_presence_matrix(frame, notes: list[list[dict[str, Any]]] | None = None, *,
+                             n_ctx: int | None = None) -> np.ndarray | None:
+    """``patient_presence_vector`` of every row, or ``None`` when no context row has structured modalities."""
 
-    rows = _structured_rows(frame, notes)
+    rows = _structured_rows(frame, notes, n_ctx=n_ctx)
     if rows is None:
         return None
     from oci.longitudinal.events import patient_presence_vector
@@ -140,11 +142,12 @@ class TextStreamFeaturizer:
             return vectorizer.fit_transform(texts[:n_ctx]), vectorizer.transform(texts[n_ctx:])
         return None
 
-    def _observed(self, frame):
+    def _observed(self, frame, n_ctx):
         notes = patient_notes(frame)
         numbers = [note_numbers(n) for n in notes]
         if self.structured:
-            return numbers, (modality_summary_matrix(frame, notes), modality_presence_matrix(frame, notes))
+            return numbers, (modality_summary_matrix(frame, notes, n_ctx=n_ctx),
+                             modality_presence_matrix(frame, notes, n_ctx=n_ctx))
         return numbers, ()
 
     def featurize(self, inputs: CohortInputs):
@@ -178,7 +181,7 @@ class TextStreamFeaturizer:
                 blocks_ctx.append(tfidf_ctx.toarray())
                 blocks_q.append(tfidf_q.toarray())
 
-        numbers, modalities = self._observed(frame)
+        numbers, modalities = self._observed(frame, n_ctx)
         counts = Counter(key for row in numbers[:n_ctx] for key in row)
         keys = [key for key, c in counts.most_common() if c >= self.min_key_fraction * n_ctx][: self.max_numeric_keys]
         if keys:

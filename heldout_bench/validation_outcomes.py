@@ -8,6 +8,7 @@ import hashlib
 import importlib
 import json
 import multiprocessing
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -25,6 +26,14 @@ from .export import (
     sha256_bytes, verify_arm,
 )
 from .schema import SEALED_MARKER, TABULAR_SIDECAR_FILE
+
+
+def _limit_worker_threads():
+    from threadpoolctl import threadpool_limits
+
+    for key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ[key] = "1"
+    threadpool_limits(limits=1)
 
 
 def _sha(path):
@@ -133,7 +142,8 @@ def relabel(source_root, output_root, *, endpoint, designs, arm, config_path, n_
                 _relabel_one(*task)
         elif todo:
             # Only paths, configuration and fixed seeds cross the process boundary.
-            with ProcessPoolExecutor(max_workers=jobs, mp_context=multiprocessing.get_context("spawn")) as pool:
+            with ProcessPoolExecutor(max_workers=jobs, mp_context=multiprocessing.get_context("spawn"),
+                                     initializer=_limit_worker_threads) as pool:
                 for future in as_completed([pool.submit(_relabel_one, *task) for task in todo]):
                     future.result()
         if (code_tree_sha256() != recipe["code_sha256"] or _sha(law) != recipe["law_sha256"]

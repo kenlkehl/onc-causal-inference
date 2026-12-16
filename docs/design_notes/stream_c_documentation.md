@@ -378,7 +378,11 @@ python -m oci.evaluation.sealed run --tier validation --run-kind documentation_s
 All four methods use the same final multimodal checkpoint, context labels, patient
 order and queries. Each has an isolated feature cache. The reference passes the
 original inputs. The remaining methods apply deterministic export rules that
-training does not use.
+training does not use. Only the reference retains any supplemental scalar
+table and its role hints. Those values lack event-level timestamps and
+provenance. Each other view uses the events and text that survive its
+projection. When a scalar table is present, the comparison therefore also
+measures loss of that information.
 
 | View | Intervention |
 |---|---|
