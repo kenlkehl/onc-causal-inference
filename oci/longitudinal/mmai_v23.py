@@ -3455,7 +3455,6 @@ def evaluate_on_v23(
     by_mode: dict[str, dict[str, list]] = {}
     by_obs: dict[str, dict[str, list]] = {}
     monitor_records = []
-    by_otype_wr: dict[str, list[float]] = {}
     from oci.evaluation.cate_metrics import CohortPrediction, CohortTruth, score_cohorts, summarize
     from oci.tabular_pfn.outcomes import cox_arm_log_hazard_centers, evaluation_scale, training_monitor_metrics
 
@@ -3592,7 +3591,6 @@ def evaluate_on_v23(
                 r_val = 0.0
             within_rs.append(r_val)
             w_r = r_val
-            by_otype_wr.setdefault(ep_otype, []).append(r_val)
 
         for bucket_map, key in ((by_mode, ep["meta"]["dgp_mode"]), (by_obs, ep["meta"]["obs_mode"])):
             b = bucket_map.setdefault(key, {"sq": [], "zero": [], "wr": [], "prop": []})
@@ -3649,8 +3647,8 @@ def evaluate_on_v23(
         "harness": summarize(score_cohorts(harness_preds, harness_truths), n_boot=1000),
     }
     out_eval.update(training_monitor_metrics(monitor_records))
-    for ot, metrics in out_eval.get("by_outcome_type", {}).items():
-        metrics["within_r"] = float(np.mean(by_otype_wr[ot])) if by_otype_wr.get(ot) else 0.0
+    for metrics in out_eval.get("by_outcome_type", {}).values():
+        metrics["within_r"] = metrics["within_study_cate_pearson"]
     return out_eval
 
 

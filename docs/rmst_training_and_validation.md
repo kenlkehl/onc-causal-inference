@@ -54,6 +54,18 @@ and `eval_by_rmst_horizon_days/`. Some checkpoints retain only normalized monito
 values and endpoint summaries. The validation commands report errors in days from
 the original exported labels.
 
+For each endpoint and horizon, `varying_effect_studies` counts studies that can
+support a within-study correlation. The shared evaluation rules use a true effect
+SD above 0.0001 in the endpoint's normalized units. Mean correlation gives equal
+weight to each such study. A nearly constant prediction scores zero when the
+true effect varies. When no studies qualify, correlation and pooled heterogeneity
+skill are undefined. Their values are null in the nested summaries and the
+numeric training log omits those keys. `constant_effect_studies` counts the
+remaining studies. On these controls, `false_het_sd_days` measures the mean
+within-study spread in predicted benefit. Smaller values indicate less spurious
+variation. Earlier log files can show zero for a group with no qualifying studies.
+Top-level tabular correlations retain the structural grouping for comparability.
+
 ## Generate validation labels
 
 Use a fresh destination for each command. The tabular command reads only already assigned round 1 validation programs through the rounds environment, including `OCI_HELDOUT_ORACLE_ROOT`. It uses an independent validation seed and leaves the ledger and binary bank unchanged.

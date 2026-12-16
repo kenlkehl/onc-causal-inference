@@ -43,6 +43,7 @@ from oci.tabular_pfn.outcomes import (
 from oci.tabular_pfn.presets import get_preset as get_tab_preset
 from oci.tabular_pfn.prior import PriorConfig, sample_tabular_study
 from oci.tabular_pfn.training import (
+    flatten_eval_metrics,
     load_warm_start_weights,
     parameter_group_name,
     probe_gradient_balance,
@@ -1031,6 +1032,39 @@ def test_predict_multimodal_validation_errors(tmp_path):
 # ---------------------------------------------------------------------------
 # 5. Stage-2 & Stage-3 Multi-Outcome Training Smoke Tests + Preset Checks
 # ---------------------------------------------------------------------------
+
+
+def test_monitor_distinguishes_constant_truth_from_collapsed_predictions():
+    def rec(kind, truth, pred, scale=1., horizon=None):
+        return dict(outcome_type=kind, outcome_scale=scale, horizon_days=horizon,
+                    pred_ite=np.asarray(pred) * scale, true_ite=np.asarray(truth) * scale,
+                    arm_mean_err=-np.asarray(truth) * scale)
+
+    records = [
+        rec("rmst", [0.1, 0.1], [-0.1, 0.1], horizon=180),
+        rec("rmst", [-0.1, 0.1], [0., 0.], horizon=365),
+        rec("rmst", [-0.1, 0.1], [-0.1, 0.1], horizon=365),
+        rec("continuous", [0., 0.0001], [-1., 1.], scale=1000.),
+        rec("binary", [-0.2, 0.2], [0., 0.]),
+    ]
+    m = training_monitor_metrics(records)
+    rmst = m["by_outcome_type"]["rmst"]
+    assert rmst["varying_effect_studies"] == 2 and rmst["constant_effect_studies"] == 1
+    assert rmst["collapsed_studies"] == 1
+    assert rmst["within_study_cate_pearson"] == pytest.approx(0.5)
+    assert rmst["pooled_het_skill"] == pytest.approx(0.5)
+    assert rmst["false_het_sd_days"] == pytest.approx(18.)
+    null = m["by_rmst_horizon_days"]["180"]
+    assert null["varying_effect_studies"] == 0
+    assert null["within_study_cate_pearson"] is None
+    assert null["pooled_het_skill"] is None
+    assert m["by_rmst_horizon_days"]["365"]["false_het_sd_days"] is None
+    assert m["by_outcome_type"]["continuous"]["within_study_cate_pearson"] is None
+    flat = flatten_eval_metrics(m)
+    assert flat["eval_by_outcome/continuous/varying_effect_studies"] == 0
+    assert "eval_by_outcome/continuous/within_study_cate_pearson" not in flat
+    assert flat["eval_by_outcome/binary/within_study_cate_pearson"] == 0.
+    assert flat["eval_by_rmst_horizon_days/180/false_het_sd_days"] == pytest.approx(18.)
 
 
 def test_monitor_normalizes_comparators_and_uses_each_rmst_horizon():

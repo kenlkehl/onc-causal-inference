@@ -539,7 +539,6 @@ def evaluate_tabular(
     pb_arm_sq: dict[str, list[np.ndarray]] = {}
     pb_auc: dict[str, list[float]] = {}
     monitor_records = []
-    otype_wr: dict[str, list[float]] = {}
     hinted_norm_sq: list[np.ndarray] = []
     unhinted_matched_norm_sq: list[np.ndarray] = []
     want_hint_diag = bool(float(eval_prior.role_hint_prob) > 0.0)
@@ -594,11 +593,6 @@ def evaluate_tabular(
 
         norm_s = evaluation_scale(otype, y_ctx)
         norm_sq_i = ((cate_np - tcate_q) / max(norm_s, 1e-4)) ** 2
-        if not ep["meta"]["is_null_hte"] and tcate_q.std() > 1e-8:
-            r_ep_o = float(np.corrcoef(cate_np, tcate_q)[0, 1]) if cate_np.std() > 1e-8 else 0.0
-            if not math.isfinite(r_ep_o):
-                r_ep_o = 0.0
-            otype_wr.setdefault(otype, []).append(r_ep_o)
         if want_hint_diag and idx_ep <= 8:
             rh_eval = sample_training_role_hints(
                 roles,
@@ -784,8 +778,6 @@ def evaluate_tabular(
                 errors = [(pred - r["true_ite"]) / r["outcome_scale"]
                           for pred, r in zip(predictions, monitor_records, strict=True)]
                 out[f"norm_{name}_cate_rmse"] = float(np.sqrt(np.mean(np.concatenate(errors) ** 2)))
-    for ot, metrics in out.get("by_outcome_type", {}).items():
-        metrics["within_study_cate_pearson"] = float(np.mean(otype_wr[ot])) if otype_wr.get(ot) else 0.0
     if hinted_norm_sq:
         out["hinted_norm_cate_rmse"] = float(np.sqrt(np.mean(np.concatenate(hinted_norm_sq))))
         out["unhinted_matched_norm_cate_rmse"] = float(

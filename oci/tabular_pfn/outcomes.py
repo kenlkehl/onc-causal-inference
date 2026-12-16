@@ -82,8 +82,14 @@ def training_monitor_metrics(records: Sequence[Mapping[str, Any]]) -> dict[str, 
     use days and are scored separately. Preserve the binary-only log format.
     """
     groups: dict[str, list] = {}
+    by_horizon: dict[float, list] = {}
     for record in records:
         groups.setdefault(record["outcome_type"], []).append(record)
+        if record["outcome_type"] == "rmst":
+            h = record.get("horizon_days")
+            if h is None or not np.isfinite(h) or h <= 0:
+                raise ValueError("RMST monitor requires horizon_days for every study")
+            by_horizon.setdefault(float(h), []).append(record)
     if not groups or groups.keys() == {"binary"}:
         return {}
 
@@ -98,6 +104,38 @@ def training_monitor_metrics(records: Sequence[Mapping[str, Any]]) -> dict[str, 
             "norm_arm_mean_cate_rmse": rms([r["arm_mean_err"] / r["outcome_scale"] for r in rows]),
             "norm_ate_rmse": float(np.sqrt(np.mean([np.mean(e) ** 2 for e in errors]))),
         }
+
+    def heterogeneity(rows):
+        # Use the measured contrast and the same scale-aware null/collapse
+        # thresholds as validation. A null truth has no rank to recover, but
+        # a flat prediction for a varying truth must still score zero.
+        from oci.evaluation.cate_metrics import (
+            CohortPrediction, CohortTruth, aggregate_pooled_skill, cohort_metrics,
+        )
+
+        scores = [
+            cohort_metrics(
+                CohortPrediction(str(i), "pfn", r["pred_ite"]),
+                CohortTruth(str(i), r["true_ite"], outcome_type=r["outcome_type"],
+                            outcome_scale=r["outcome_scale"]),
+            )
+            for i, r in enumerate(rows)
+        ]
+        corrs = [s["pearson"] for s in scores if not s["null_cohort"]]
+        stats = {
+            "varying_effect_studies": len(corrs),
+            "constant_effect_studies": len(scores) - len(corrs),
+            "collapsed_studies": sum(int(s["collapsed"]) for s in scores),
+            "within_study_cate_pearson": float(np.mean(corrs)) if corrs else None,
+            "pooled_het_skill": aggregate_pooled_skill(scores, n_boot=0)["mean"],
+        }
+        if rows[0]["outcome_type"] == "rmst":
+            false_sd = [
+                s["false_het_sd"] * r["horizon_days"]
+                for s, r in zip(scores, rows, strict=True) if s["null_cohort"]
+            ]
+            stats["false_het_sd_days"] = float(np.mean(false_sd)) if false_sd else None
+        return stats
 
     def days(rows):
         return {
@@ -114,19 +152,16 @@ def training_monitor_metrics(records: Sequence[Mapping[str, Any]]) -> dict[str, 
             "studies": len(rows),
             "cate_rmse": rms([r["pred_ite"] - r["true_ite"] for r in rows]),
             **normalized(rows),
+            **heterogeneity(rows),
         }
         for kind, rows in sorted(groups.items())
     }
     result = {**normalized(records), "by_outcome_type": by_type}
     if "rmst" in groups:
-        by_horizon: dict[float, list] = {}
-        for r in groups["rmst"]:
-            h = r.get("horizon_days")
-            if h is None or not np.isfinite(h) or h <= 0:
-                raise ValueError("RMST monitor requires horizon_days for every study")
-            by_horizon.setdefault(float(h), []).append(r)
         by_type["rmst"].update(days(groups["rmst"]))
-        result["by_rmst_horizon_days"] = {f"{h:g}": days(v) for h, v in sorted(by_horizon.items())}
+        result["by_rmst_horizon_days"] = {
+            f"{h:g}": {**days(v), **heterogeneity(v)} for h, v in sorted(by_horizon.items())
+        }
     return result
 
 

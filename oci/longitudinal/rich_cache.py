@@ -1722,7 +1722,6 @@ def evaluate_on_rich(model, store: RichRecordsEpisodeStore, *, studies: int, con
     p_all, t_all = [], []
     by_obs: dict[str, list] = {}
     monitor_records = []
-    by_otype_wr: dict[str, list[float]] = {}
     skipped = 0
     from oci.tabular_pfn.outcomes import cox_arm_log_hazard_centers, evaluation_scale, training_monitor_metrics
 
@@ -1787,7 +1786,6 @@ def evaluate_on_rich(model, store: RichRecordsEpisodeStore, *, studies: int, con
             if not math.isfinite(r):
                 r = 0.0
             within_rs.append(r)
-            by_otype_wr.setdefault(ep_otype, []).append(r)
         by_obs.setdefault(ep["meta"]["obs_mode"], []).append(err)
     if was_training:
         model.train()
@@ -1816,8 +1814,8 @@ def evaluate_on_rich(model, store: RichRecordsEpisodeStore, *, studies: int, con
         "eval_seed": int(seed),
     }
     out_eval.update(training_monitor_metrics(monitor_records))
-    for ot, metrics in out_eval.get("by_outcome_type", {}).items():
-        metrics["within_r"] = float(np.mean(by_otype_wr[ot])) if by_otype_wr.get(ot) else 0.0
+    for metrics in out_eval.get("by_outcome_type", {}).values():
+        metrics["within_r"] = metrics["within_study_cate_pearson"]
     return out_eval
 
 

@@ -4169,6 +4169,7 @@ def evaluate_multimodal_pfn(
     result.update(training_monitor_metrics(records))
     for ot, metrics in result.get("by_outcome_type", {}).items():
         metrics.update(_aggregate_eval(by_outcome_type[ot]))
+        metrics["mean_within_study_cate_pearson"] = metrics["within_study_cate_pearson"]
     if designs:
         result["by_width"] = {k: _aggregate_eval(v) for k, v in sorted(by_width.items())}
         result["by_generalization"] = {k: _aggregate_eval(v) for k, v in sorted(by_gen.items())}
