@@ -388,6 +388,7 @@ def test_multi_outcome_profile_separates_units_and_binary_policy(tmp_path):
     assert counts["continuous"]["unit"] == "context SD"
     assert counts["rmst"]["unit"] == "days"
     assert sum(row["n"] for row in counts["rmst"]["by_effect_structure"].values()) == counts["rmst"]["n"]
+    assert sum(row["n"] for row in counts["rmst"]["by_hazard_effect"].values()) == counts["rmst"]["n"]
     preset["prior"].update(continuous_outcome_prob=0., survival_outcome_prob=1.)
     block = pr.profile_mixture(lib, preset, replace(TINY, realized_draws=3), BUCKETS)["realized"]["n_ctx=80"]
     assert block["all"]["n"] == 0 and block["by_outcome"]["rmst"]["n"] == 3
@@ -395,10 +396,13 @@ def test_multi_outcome_profile_separates_units_and_binary_policy(tmp_path):
                "true_ite": np.array([1., 3., 2.])}
     assert pr._endpoint_draw(example, 2)["mean_effect"] == 2.
     example["meta"] = {"outcome_type": "rmst", "horizon_days": 180., "scale": "fraction_of_horizon",
-                       "ite_sd_days": 9., "rmst": {"effect_structure": "homogeneous"}}
+                       "ite_sd_days": 9., "rmst": {"effect_structure": "homogeneous", "early": 1., "late": 1.}}
     example["true_ite"] = np.array([.1, .2])
     days = pr._endpoint_draw(example, 2)
     assert days["ite_sd"] == 9. and days["mean_effect"] == pytest.approx(27.) and not days["exact_zero"]
+    assert days["hazard_effect"] == "common constant HR"
+    example["meta"]["rmst"]["early"] = 0.
+    assert pr._endpoint_draw(example, 2)["hazard_effect"] == "common time-varying HR"
 
 
 def test_binding_failures_fall_back_after_every_attempt():

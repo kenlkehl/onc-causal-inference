@@ -65,13 +65,85 @@ def outcome_type_id(outcome_type: str | None) -> int:
 
 
 def evaluation_scale(outcome_type: str, y_ctx: np.ndarray) -> float:
-    """Express continuous errors in context SDs, retain risk differences and log HRs.
+    """Express continuous errors in context SDs. Keep risk differences, RMST fractions and log HRs.
 
     Do not use the histogram Jacobian or other training weights to score a checkpoint.
     """
     if normalize_outcome_type(outcome_type) == "continuous":
         return max(float(np.std(y_ctx, dtype=np.float64)), 1e-4)
     return 1.0
+
+
+def training_monitor_metrics(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Comparable errors for the PFN, a zero effect and an unadjusted arm contrast.
+
+    The training generators supply RMST as fractions of each study's horizon.
+    Convert each query error to days before pooling. Validation exports already
+    use days and are scored separately. Preserve the binary-only log format.
+    """
+    groups: dict[str, list] = {}
+    for record in records:
+        groups.setdefault(record["outcome_type"], []).append(record)
+    if not groups or groups.keys() == {"binary"}:
+        return {}
+
+    def rms(errors):
+        return float(np.sqrt(np.mean(np.concatenate(errors) ** 2)))
+
+    def normalized(rows):
+        errors = [(r["pred_ite"] - r["true_ite"]) / r["outcome_scale"] for r in rows]
+        return {
+            "norm_cate_rmse": rms(errors),
+            "norm_zero_cate_rmse": rms([r["true_ite"] / r["outcome_scale"] for r in rows]),
+            "norm_arm_mean_cate_rmse": rms([r["arm_mean_err"] / r["outcome_scale"] for r in rows]),
+            "norm_ate_rmse": float(np.sqrt(np.mean([np.mean(e) ** 2 for e in errors]))),
+        }
+
+    def days(rows):
+        return {
+            "studies": len(rows),
+            "cate_rmse_days": rms([(r["pred_ite"] - r["true_ite"]) * r["horizon_days"] for r in rows]),
+            "zero_cate_rmse_days": rms([r["true_ite"] * r["horizon_days"] for r in rows]),
+            "arm_mean_cate_rmse_days": rms([r["arm_mean_err"] * r["horizon_days"] for r in rows]),
+            "mean_true_ite_sd_days": float(np.mean([np.std(r["true_ite"]) * r["horizon_days"] for r in rows])),
+            "mean_pred_ite_sd_days": float(np.mean([np.std(r["pred_ite"]) * r["horizon_days"] for r in rows])),
+        }
+
+    by_type = {
+        kind: {
+            "studies": len(rows),
+            "cate_rmse": rms([r["pred_ite"] - r["true_ite"] for r in rows]),
+            **normalized(rows),
+        }
+        for kind, rows in sorted(groups.items())
+    }
+    result = {**normalized(records), "by_outcome_type": by_type}
+    if "rmst" in groups:
+        by_horizon: dict[float, list] = {}
+        for r in groups["rmst"]:
+            h = r.get("horizon_days")
+            if h is None or not np.isfinite(h) or h <= 0:
+                raise ValueError("RMST monitor requires horizon_days for every study")
+            by_horizon.setdefault(float(h), []).append(r)
+        by_type["rmst"].update(days(groups["rmst"]))
+        result["by_rmst_horizon_days"] = {f"{h:g}": days(v) for h, v in sorted(by_horizon.items())}
+    return result
+
+
+def format_monitor_cate(metrics: Mapping[str, Any] | None, label: str) -> str:
+    """Display the CATE RMSE on the same scale as checkpoint selection."""
+    if not metrics or metrics.get("cate_rmse") is None:
+        return f"{label.rstrip('_')}=off"
+    if "norm_cate_rmse" not in metrics:
+        return f"{label}cate={metrics['cate_rmse']:.4f}"
+    text = f"{label}norm_cate={metrics['norm_cate_rmse']:.4f}"
+    if "norm_zero_cate_rmse" in metrics:
+        text += (f" (zero={metrics['norm_zero_cate_rmse']:.4f} "
+                 f"arm={metrics['norm_arm_mean_cate_rmse']:.4f})")
+    rmst = metrics.get("by_outcome_type", {}).get("rmst", {})
+    if "cate_rmse_days" in rmst:
+        text += f" rmst_rmse_days={rmst['cate_rmse_days']:.2f}"
+    return text
 
 
 def validate_context_outcome(

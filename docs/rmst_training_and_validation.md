@@ -36,6 +36,24 @@ The calibration head receives each arm’s early censoring rate and fraction at 
 
 A **training checkpoint** saves learned parameters, optimizer state and progress for a run. The round 1 binary checkpoint remains a reference for binary performance. The multi-outcome presets include an RMST outcome embedding and require a fresh training run and output directory. A preset or a file of oracle labels contains no trained weights. Start with fresh optimizer state when training is authorized. The two method lists expect `checkpoint.pt` in the corresponding preset-named run directories.
 
+### Reading training monitors
+
+For a mixed run, compare `norm_cate_rmse` with `norm_zero_cate_rmse` and
+`norm_arm_mean_cate_rmse` on the same studies. These pool squared errors after expressing
+binary effects as risk differences, continuous effects in context outcome standard deviations
+and RMST effects as fractions of each horizon. The raw pooled `cate_rmse` field combines
+different units and serves only for log compatibility. Use the endpoint summaries for
+clinical interpretation.
+
+For RMST, `cate_rmse_days` converts each study's error to days before pooling.
+`mean_true_ite_sd_days` and `mean_pred_ite_sd_days` average the within-study standard
+deviations of true and predicted benefit across query patients. Look at each horizon
+in `by_rmst_horizon_days` because longer horizons can contribute larger absolute errors.
+In tabular training logs the corresponding keys start with `eval_by_outcome/rmst/`
+and `eval_by_rmst_horizon_days/`. Some checkpoints retain only normalized monitor
+values and endpoint summaries. The validation commands report errors in days from
+the original exported labels.
+
 ## Generate validation labels
 
 Use a fresh destination for each command. The tabular command reads only already assigned round 1 validation programs through the rounds environment, including `OCI_HELDOUT_ORACLE_ROOT`. It uses an independent validation seed and leaves the ledger and binary bank unchanged.

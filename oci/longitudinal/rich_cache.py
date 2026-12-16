@@ -1721,10 +1721,10 @@ def evaluate_on_rich(model, store: RichRecordsEpisodeStore, *, studies: int, con
     sq_cate, sq_zero, sq_arm, sq_prop, ate_errs, within_rs, n_ctxs = [], [], [], [], [], [], []
     p_all, t_all = [], []
     by_obs: dict[str, list] = {}
-    by_otype_norm_sq: dict[str, list[np.ndarray]] = {}
+    monitor_records = []
     by_otype_wr: dict[str, list[float]] = {}
     skipped = 0
-    from oci.tabular_pfn.outcomes import cox_arm_log_hazard_centers, evaluation_scale
+    from oci.tabular_pfn.outcomes import cox_arm_log_hazard_centers, evaluation_scale, training_monitor_metrics
 
     for i in range(int(studies)):
         ep = store.sample_episode(2 * (int(seed) + i) + 1, context_size, query_size, device, **dict(episode_kwargs))
@@ -1766,11 +1766,15 @@ def evaluate_on_rich(model, store: RichRecordsEpisodeStore, *, studies: int, con
             arm_c, _, _ = cox_arm_log_hazard_centers(ep["y_ctx"], ep_ev, ep["t_ctx"])
             arm = float((arm_c[1] - arm_c[0]).item())
         else:
-            arm = (float(y_np[t_np > 0.5].mean()) if (t_np > 0.5).any() else 0.5) - (
-                float(y_np[t_np <= 0.5].mean()) if (t_np <= 0.5).any() else 0.5)
+            fallback = float(y_np.mean()) if ep_otype == "continuous" else 0.5
+            arm = (float(y_np[t_np > 0.5].mean()) if (t_np > 0.5).any() else fallback) - (
+                float(y_np[t_np <= 0.5].mean()) if (t_np <= 0.5).any() else fallback)
         err = (pred_ite - true_ite) ** 2
         norm_s = evaluation_scale(ep_otype, y_np)
-        by_otype_norm_sq.setdefault(ep_otype, []).append(((pred_ite - true_ite) / max(norm_s, 1e-4)) ** 2)
+        monitor_records.append(dict(
+            outcome_type=ep_otype, outcome_scale=norm_s, pred_ite=pred_ite, true_ite=true_ite,
+            arm_mean_err=arm - true_ite, horizon_days=ep["meta"].get("horizon_days"),
+        ))
         sq_cate.append(err)
         sq_zero.append(true_ite ** 2)
         sq_arm.append((arm - true_ite) ** 2)
@@ -1811,17 +1815,9 @@ def evaluate_on_rich(model, store: RichRecordsEpisodeStore, *, studies: int, con
         "by_obs_mode": {k: rmse(v) for k, v in sorted(by_obs.items())},
         "eval_seed": int(seed),
     }
-    if len(by_otype_norm_sq) > 1 or any(k != "binary" for k in by_otype_norm_sq):
-        all_norm_sq = [arr for sq_list in by_otype_norm_sq.values() for arr in sq_list]
-        out_eval["norm_cate_rmse"] = rmse(all_norm_sq)
-        out_eval["by_outcome_type"] = {
-            ot: {
-                "studies": len(sq_list),
-                "norm_cate_rmse": rmse(sq_list),
-                "within_r": float(np.mean(by_otype_wr[ot])) if by_otype_wr.get(ot) else 0.0,
-            }
-            for ot, sq_list in sorted(by_otype_norm_sq.items())
-        }
+    out_eval.update(training_monitor_metrics(monitor_records))
+    for ot, metrics in out_eval.get("by_outcome_type", {}).items():
+        metrics["within_r"] = float(np.mean(by_otype_wr[ot])) if by_otype_wr.get(ot) else 0.0
     return out_eval
 
 

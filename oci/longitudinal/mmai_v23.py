@@ -3454,10 +3454,10 @@ def evaluate_on_v23(
     all_pred_ite, all_true_ite = [], []
     by_mode: dict[str, dict[str, list]] = {}
     by_obs: dict[str, dict[str, list]] = {}
-    by_otype_norm_sq: dict[str, list[np.ndarray]] = {}
+    monitor_records = []
     by_otype_wr: dict[str, list[float]] = {}
     from oci.evaluation.cate_metrics import CohortPrediction, CohortTruth, score_cohorts, summarize
-    from oci.tabular_pfn.outcomes import cox_arm_log_hazard_centers, evaluation_scale
+    from oci.tabular_pfn.outcomes import cox_arm_log_hazard_centers, evaluation_scale, training_monitor_metrics
 
     harness_preds: list = []
     harness_truths: dict = {}
@@ -3550,13 +3550,17 @@ def evaluate_on_v23(
             arm_c, _, _ = cox_arm_log_hazard_centers(ep["y_ctx"], ep_ev, ep["t_ctx"])
             arm_ite = float((arm_c[1] - arm_c[0]).item())
         else:
-            p1_bar = float(y_np[t_np > 0.5].mean()) if (t_np > 0.5).any() else 0.5
-            p0_bar = float(y_np[t_np <= 0.5].mean()) if (t_np <= 0.5).any() else 0.5
+            fallback = float(y_np.mean()) if ep_otype == "continuous" else 0.5
+            p1_bar = float(y_np[t_np > 0.5].mean()) if (t_np > 0.5).any() else fallback
+            p0_bar = float(y_np[t_np <= 0.5].mean()) if (t_np <= 0.5).any() else fallback
             arm_ite = p1_bar - p0_bar
 
         err_c = (pred_ite - true_ite) ** 2
         norm_s = evaluation_scale(ep_otype, y_np)
-        by_otype_norm_sq.setdefault(ep_otype, []).append(((pred_ite - true_ite) / max(norm_s, 1e-4)) ** 2)
+        monitor_records.append(dict(
+            outcome_type=ep_otype, outcome_scale=norm_s, pred_ite=pred_ite, true_ite=true_ite,
+            arm_mean_err=arm_ite - true_ite, horizon_days=ep["meta"].get("horizon_days"),
+        ))
         sq_cate.append(err_c)
         sq_zero.append(true_ite ** 2)
         sq_arm.append((arm_ite - true_ite) ** 2)
@@ -3644,17 +3648,9 @@ def evaluate_on_v23(
         "eval_seed": int(seed),
         "harness": summarize(score_cohorts(harness_preds, harness_truths), n_boot=1000),
     }
-    if len(by_otype_norm_sq) > 1 or any(k != "binary" for k in by_otype_norm_sq):
-        all_norm_sq = [arr for sq_list in by_otype_norm_sq.values() for arr in sq_list]
-        out_eval["norm_cate_rmse"] = float(np.sqrt(np.mean(np.concatenate(all_norm_sq))))
-        out_eval["by_outcome_type"] = {
-            ot: {
-                "studies": len(sq_list),
-                "norm_cate_rmse": float(np.sqrt(np.mean(np.concatenate(sq_list)))),
-                "within_r": float(np.mean(by_otype_wr[ot])) if by_otype_wr.get(ot) else 0.0,
-            }
-            for ot, sq_list in sorted(by_otype_norm_sq.items())
-        }
+    out_eval.update(training_monitor_metrics(monitor_records))
+    for ot, metrics in out_eval.get("by_outcome_type", {}).items():
+        metrics["within_r"] = float(np.mean(by_otype_wr[ot])) if by_otype_wr.get(ot) else 0.0
     return out_eval
 
 

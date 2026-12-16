@@ -1306,7 +1306,12 @@ def _endpoint_draw(study: Mapping[str, Any], n_ctx: int) -> dict[str, Any]:
             tau = tau * meta["horizon_days"]
         elif meta["scale"] != "days":
             raise ProfileError("Unknown RMST reporting scale")
-        record.update(horizon_days=meta["horizon_days"], effect_structure=meta["rmst"]["effect_structure"])
+        law = meta["rmst"]
+        structure = law["effect_structure"]
+        across_patients = "common" if structure == "homogeneous" else "patient-specific"
+        over_time = "constant" if law["early"] == law["late"] else "time-varying"
+        hazard_effect = "no treatment effect" if structure == "zero" else f"{across_patients} {over_time} HR"
+        record.update(horizon_days=meta["horizon_days"], effect_structure=structure, hazard_effect=hazard_effect)
     elif outcome == "continuous":
         tau = tau / max(float(np.std(study["y"][:n_ctx], dtype=np.float64)), 1e-4)
     record["ite_sd"] = float(meta["ite_sd_days"] if outcome == "rmst" else np.std(tau))
@@ -1327,7 +1332,7 @@ def _endpoint_summary(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         selected = [r for r in records if r["outcome"] == outcome]
         entry = {"unit": units[outcome], **summarize(selected)}
         if outcome == "rmst":
-            for key in ("horizon_days", "effect_structure"):
+            for key in ("horizon_days", "effect_structure", "hazard_effect"):
                 entry[f"by_{key}"] = {str(value): summarize([r for r in selected if r[key] == value])
                                      for value in sorted({r[key] for r in selected})}
         result[outcome] = entry
@@ -2995,6 +3000,17 @@ def profile_markdown(profile: Mapping[str, Any]) -> str:
                     for outcome, row in block.get("by_outcome", {}).items():
                         lines.append(f"| {key} | {outcome} | {row['unit']} | {row['n']} | {row['exact_zero']} | "
                                      f"{_num(row['ite_sd']['p50'])} |")
+                hazard_rows = [
+                    (key, effect, stats) for key, block in mix["realized"].items()
+                    for effect, stats in block.get("by_outcome", {}).get("rmst", {}).get("by_hazard_effect", {}).items()
+                ]
+                if hazard_rows:
+                    lines += ["", "A common hazard ratio applies to all patients. A constant hazard ratio holds "
+                              "over time. Patient benefit in days can vary even when both hold.", "",
+                              "| Context | Hazard ratio (HR) | Studies | Median within-study RMST effect SD (days) |",
+                              "|---|---|---:|---:|"]
+                    for key, effect, stats in hazard_rows:
+                        lines.append(f"| {key} | {effect} | {stats['n']} | {_num(stats['ite_sd']['p50'])} |")
                 lines += ["", "The following risk-difference summaries use only the binary studies.", ""]
             lines += ["| Context | Source | n | near-constant D | zero D | substantial crossover | B > thr | B < -thr |",
                       "|---|---|---:|---:|---:|---:|---:|---:|"]

@@ -31,11 +31,13 @@ from oci.tabular_pfn.outcomes import (
     breslow_baseline_curve,
     breslow_cumulative_hazard,
     build_role_hints_array,
+    format_monitor_cate,
     format_prediction_columns,
     merge_role_hint_specs,
     normalize_outcome_type,
     parse_role_hints_json,
     predict_survival_at_horizons,
+    training_monitor_metrics,
     validate_context_outcome,
 )
 from oci.tabular_pfn.presets import get_preset as get_tab_preset
@@ -1031,6 +1033,33 @@ def test_predict_multimodal_validation_errors(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+def test_monitor_normalizes_comparators_and_uses_each_rmst_horizon():
+    def rec(kind, scale=1., horizon=None):
+        return dict(outcome_type=kind, outcome_scale=scale, horizon_days=horizon,
+                    pred_ite=np.array([0., 0.4]) * scale, true_ite=np.array([0.1, 0.3]) * scale,
+                    arm_mean_err=np.array([0.2, 0.]) * scale)
+
+    assert training_monitor_metrics([rec("binary")]) == {}
+    metrics = training_monitor_metrics([rec("binary"), rec("continuous", 100.),
+                                        rec("rmst", horizon=180), rec("rmst", horizon=730)])
+    assert metrics["norm_cate_rmse"] == pytest.approx(0.1)
+    assert metrics["norm_zero_cate_rmse"] == pytest.approx(np.sqrt(0.05))
+    assert metrics["norm_arm_mean_cate_rmse"] == pytest.approx(np.sqrt(0.02))
+    assert metrics["norm_ate_rmse"] == pytest.approx(0.)
+    assert metrics["by_outcome_type"]["continuous"]["cate_rmse"] == pytest.approx(10.)
+    rmst = metrics["by_outcome_type"]["rmst"]
+    assert rmst["cate_rmse_days"] == pytest.approx(np.sqrt((18**2 + 73**2) / 2))
+    assert rmst["mean_true_ite_sd_days"] == pytest.approx(45.5)
+    assert rmst["mean_pred_ite_sd_days"] == pytest.approx(91.)
+    assert metrics["by_rmst_horizon_days"]["180"]["cate_rmse_days"] == pytest.approx(18.)
+    assert metrics["by_rmst_horizon_days"]["730"]["cate_rmse_days"] == pytest.approx(73.)
+    text = format_monitor_cate(dict(metrics, cate_rmse=8.5), "long_")
+    assert "long_norm_cate=0.1000" in text and "rmst_rmse_days=" in text
+    assert "8.5000" not in text
+    with pytest.raises(ValueError, match="horizon_days"):
+        training_monitor_metrics([rec("rmst")])
+
+
 @pytest.mark.parametrize("rmst_only", [False, True])
 def test_presets_and_stage2_stage3_multi_outcome_training_smoke(tmp_path, rmst_only):
     # Both flagship presets resolve cleanly
@@ -1092,6 +1121,13 @@ def test_presets_and_stage2_stage3_multi_outcome_training_smoke(tmp_path, rmst_o
     assert log_lines and "cate_loss_share" in log_lines[-1]
     assert np.isfinite(log_lines[-1]["cate_loss_share"])
     assert any(k.startswith("eval_by_outcome/") for k in log_lines[-1])
+    assert np.isfinite(log_lines[-1]["eval_norm_arm_mean_cate_rmse"])
+    assert np.isfinite(log_lines[-1]["eval_norm_screened_ridge_r_cate_rmse"])
+    assert np.isfinite(log_lines[-1]["eval_norm_dense_ridge_r_cate_rmse"])
+    if rmst_only:
+        assert log_lines[-1]["eval_by_outcome/rmst/cate_rmse_days"] >= 0
+        assert sum(v for k, v in log_lines[-1].items()
+                   if k.startswith("eval_by_rmst_horizon_days/") and k.endswith("/studies")) == 3
     assert "eval_grad/ratio_cate_to_outcome" in log_lines[-1]
     assert "eval_grad/ratio_cate_total_to_outcome" in log_lines[-1]
     assert "eval_grad/gates_and_solvers/ratio_cate_total_to_outcome" in log_lines[-1]

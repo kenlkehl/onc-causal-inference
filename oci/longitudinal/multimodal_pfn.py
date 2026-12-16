@@ -91,6 +91,8 @@ from oci.tabular_pfn.model import (
 from oci.tabular_pfn.outcomes import (
     breslow_cumulative_hazard,
     evaluation_scale,
+    format_monitor_cate,
+    training_monitor_metrics,
     cox_working_weights,
     nelson_aalen_cumulative_hazard,
     normalize_role_hints_tensor,
@@ -4133,6 +4135,9 @@ def evaluate_multimodal_pfn(
                 extra_tabular_M_q=et_m_all[context_size:] if et_m_all is not None else None,
                 role_hints=et_rh,
             )
+            if ep_otype == "rmst":
+                source = prov if prov.get("outcome_type") == "rmst" else conv["meta"]
+                rec["horizon_days"] = source["horizon_days"]
             del rows
             records.append(rec)
             by_outcome_type.setdefault(ep_otype, []).append(rec)
@@ -4161,29 +4166,9 @@ def evaluate_multimodal_pfn(
     result["eval_seed"] = int(seed)
     result["eval_purpose"] = purpose or "development"
     result["harness"] = _harness_summary(records)
-    if len(by_outcome_type) > 1 or "binary" not in by_outcome_type:
-        norm_sq = np.concatenate(
-            [((r["pred_ite"] - r["true_ite"]) / max(float(r.get("outcome_scale", 1.0)), 1e-4)) ** 2 for r in records]
-        )
-        result["norm_cate_rmse"] = float(np.sqrt(np.mean(norm_sq)))
-        result["by_outcome_type"] = {
-            ot: {
-                **_aggregate_eval(vals),
-                "norm_cate_rmse": float(
-                    np.sqrt(
-                        np.mean(
-                            np.concatenate(
-                                [
-                                    ((r["pred_ite"] - r["true_ite"]) / max(float(r.get("outcome_scale", 1.0)), 1e-4)) ** 2
-                                    for r in vals
-                                ]
-                            )
-                        )
-                    )
-                ),
-            }
-            for ot, vals in sorted(by_outcome_type.items())
-        }
+    result.update(training_monitor_metrics(records))
+    for ot, metrics in result.get("by_outcome_type", {}).items():
+        metrics.update(_aggregate_eval(by_outcome_type[ot]))
     if designs:
         result["by_width"] = {k: _aggregate_eval(v) for k, v in sorted(by_width.items())}
         result["by_generalization"] = {k: _aggregate_eval(v) for k, v in sorted(by_gen.items())}
@@ -5112,10 +5097,8 @@ def train_multimodal_pfn(
             "prop_rmse": ev.get("prop_rmse"),
             "ate_rmse": ev.get("ate_rmse"),
         }
-        if "norm_cate_rmse" in ev:
-            out["norm_cate_rmse"] = ev["norm_cate_rmse"]
-        if "by_outcome_type" in ev:
-            out["by_outcome_type"] = ev["by_outcome_type"]
+        out.update({k: v for k, v in ev.items()
+                    if k.startswith("norm_") or k in ("by_outcome_type", "by_rmst_horizon_days")})
         return out
 
     def _run_dual_eval(cur_step: int, elapsed_s: float) -> dict:
@@ -5254,8 +5237,8 @@ def train_multimodal_pfn(
         }
         for label, metrics in (("eval", long_ev), ("tab", tab_ev), ("v23", v23_ev), ("rich", rich_ev)):
             if metrics and "norm_cate_rmse" in metrics:
-                ev_rec[f"{label}_norm_cate_rmse"] = metrics["norm_cate_rmse"]
-                ev_rec[f"{label}_by_outcome_type"] = metrics["by_outcome_type"]
+                ev_rec.update({f"{label}_{k}": v for k, v in metrics.items()
+                               if k.startswith("norm_") or k in ("by_outcome_type", "by_rmst_horizon_days")})
         if rich_ev is not None:
             ev_rec.update({
                 "rich_cate_rmse": rich_ev["cate_rmse"],
@@ -5271,7 +5254,7 @@ def train_multimodal_pfn(
         with metrics_path.open("a", encoding="utf-8") as mf:
             mf.write(json.dumps(ev_rec) + "\n")
         v23_str = (
-            f" | v23_cate={ev_rec['v23_cate_rmse']:.4f} "
+            f" | {format_monitor_cate(v23_ev, 'v23_')} "
             f"v23_wr={ev_rec['v23_within_r'] or 0.0:+.3f} "
             f"v23_prop={ev_rec['v23_prop_rmse'] or 0.0:.4f}"
             if v23_ev is not None
@@ -5279,16 +5262,17 @@ def train_multimodal_pfn(
         )
         if rich_ev is not None and rich_ev.get("cate_rmse") is not None:
             v23_str += (
-                f" | rich_cate={rich_ev['cate_rmse']:.4f} "
+                f" | {format_monitor_cate(rich_ev, 'rich_')} "
                 f"rich_wr={rich_ev.get('within_r') or 0.0:+.3f}"
             )
         if large_ev is not None:
-            v23_str += (f" | eval_large_cate={large_ev['cate_rmse']}"
+            v23_str += (f" | {format_monitor_cate(large_ev, 'eval_large_')}"
                         f" eval_large_mean_n_ctx={large_ev['mean_n_ctx']}")
         long_str = (
-            f"long_cate={ev_rec['eval_cate_rmse']:.4f} "
+            f"{format_monitor_cate(long_ev, 'long_')} "
             f"within_r={ev_rec['eval_within_r'] or 0.0:+.3f} "
-            f"ate={ev_rec['eval_ate_rmse']:.4f} "
+            f"{'norm_ate' if 'norm_ate_rmse' in long_ev else 'ate'}="
+            f"{long_ev.get('norm_ate_rmse', long_ev['ate_rmse']):.4f} "
             f"prop={ev_rec['eval_prop_rmse'] or 0.0:.4f} | "
             if long_ev is not None
             else "long=off | "
@@ -5296,7 +5280,7 @@ def train_multimodal_pfn(
         print(
             f"[multimodal_pfn eval step={cur_step}] "
             f"{long_str}"
-            f"tab_cate={ev_rec['tab_cate_rmse'] or 0.0:.4f} "
+            f"{format_monitor_cate(tab_ev, 'tab_')} "
             f"tab_wr={ev_rec['tab_within_r'] or 0.0:+.3f} "
             f"role_auc={ev_rec['tab_role_auroc'] or 0.0:.4f}"
             f"{v23_str} "

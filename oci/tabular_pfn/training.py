@@ -26,7 +26,7 @@ from .model import (
     TabularModelConfig,
     checkpoint_format_version,
 )
-from .outcomes import evaluation_scale, sample_training_role_hints
+from .outcomes import evaluation_scale, format_monitor_cate, sample_training_role_hints, training_monitor_metrics
 from .prior import DGP_FAMILIES, ROLE_TO_ID, PriorConfig, sample_tabular_study
 
 #: Small-P monitor (runs when the prior has a program library): studies per evaluation and the
@@ -121,6 +121,7 @@ def flatten_eval_metrics(ev: dict, prefix: str = "eval_") -> dict:
         ("by_family", "by_family"),
         ("by_p_bucket", "by_p"),
         ("by_outcome_type", "by_outcome"),
+        ("by_rmst_horizon_days", "by_rmst_horizon_days"),
     ):
         for name, metrics in (ev.get(group) or {}).items():
             for k, v in metrics.items():
@@ -537,8 +538,7 @@ def evaluate_tabular(
     pb_wr: dict[str, list[float]] = {}
     pb_arm_sq: dict[str, list[np.ndarray]] = {}
     pb_auc: dict[str, list[float]] = {}
-    otype_norm_sq: dict[str, list[np.ndarray]] = {}
-    otype_raw_sq: dict[str, list[np.ndarray]] = {}
+    monitor_records = []
     otype_wr: dict[str, list[float]] = {}
     hinted_norm_sq: list[np.ndarray] = []
     unhinted_matched_norm_sq: list[np.ndarray] = []
@@ -594,8 +594,6 @@ def evaluate_tabular(
 
         norm_s = evaluation_scale(otype, y_ctx)
         norm_sq_i = ((cate_np - tcate_q) / max(norm_s, 1e-4)) ** 2
-        otype_norm_sq.setdefault(otype, []).append(norm_sq_i)
-        otype_raw_sq.setdefault(otype, []).append((cate_np - tcate_q) ** 2)
         if not ep["meta"]["is_null_hte"] and tcate_q.std() > 1e-8:
             r_ep_o = float(np.corrcoef(cate_np, tcate_q)[0, 1]) if cate_np.std() > 1e-8 else 0.0
             if not math.isfinite(r_ep_o):
@@ -689,6 +687,10 @@ def evaluate_tabular(
             y1_bar = float(y_ctx[t_ctx > 0.5].mean()) if (t_ctx > 0.5).any() else float(y_ctx.mean())
             arm_diff = y1_bar - y0_bar
         arm_ep = np.full_like(tcate_q, arm_diff)
+        monitor_records.append(dict(
+            outcome_type=otype, outcome_scale=norm_s, pred_ite=cate_np, true_ite=tcate_q,
+            arm_mean_err=arm_ep - tcate_q, horizon_days=ep["meta"].get("horizon_days"),
+        ))
         all_arm_cate.append(arm_ep)
         fam_arm_sq.setdefault(fam, []).append((arm_ep - tcate_q) ** 2)
         pb_arm_sq.setdefault(pb, []).append((arm_ep - tcate_q) ** 2)
@@ -775,18 +777,15 @@ def evaluate_tabular(
         for name, _ in P_BUCKETS
         if name in pb_sq
     }
-    all_norm_sq = [arr for sq_list in otype_norm_sq.values() for arr in sq_list]
-    if len(otype_norm_sq) > 1 or any(k != "binary" for k in otype_norm_sq):
-        out["norm_cate_rmse"] = float(np.sqrt(np.mean(np.concatenate(all_norm_sq))))
-        out["by_outcome_type"] = {
-            ot: {
-                "studies": len(sq_list),
-                "cate_rmse": float(np.sqrt(np.mean(np.concatenate(otype_raw_sq[ot])))),
-                "norm_cate_rmse": float(np.sqrt(np.mean(np.concatenate(sq_list)))),
-                "within_study_cate_pearson": float(np.mean(otype_wr[ot])) if otype_wr.get(ot) else 0.0,
-            }
-            for ot, sq_list in sorted(otype_norm_sq.items())
-        }
+    out.update(training_monitor_metrics(monitor_records))
+    if "norm_cate_rmse" in out:
+        for name, predictions in (("screened_ridge_r", all_screen_cate), ("dense_ridge_r", all_ridge_cate)):
+            if len(predictions) == len(monitor_records):
+                errors = [(pred - r["true_ite"]) / r["outcome_scale"]
+                          for pred, r in zip(predictions, monitor_records, strict=True)]
+                out[f"norm_{name}_cate_rmse"] = float(np.sqrt(np.mean(np.concatenate(errors) ** 2)))
+    for ot, metrics in out.get("by_outcome_type", {}).items():
+        metrics["within_study_cate_pearson"] = float(np.mean(otype_wr[ot])) if otype_wr.get(ot) else 0.0
     if hinted_norm_sq:
         out["hinted_norm_cate_rmse"] = float(np.sqrt(np.mean(np.concatenate(hinted_norm_sq))))
         out["unhinted_matched_norm_cate_rmse"] = float(
@@ -1542,23 +1541,26 @@ def run_tabular_training(
                     f"N={row['mean_n_ctx']:.0f} P={row['mean_p']:.0f}"
                 )
                 if "eval_large_cate_rmse" in row:
-                    msg += (
-                        f" | N={eval_large_context_size} cate={row['eval_large_cate_rmse']:.4f} "
-                        f"(arm={row['eval_large_arm_mean_cate_rmse']:.4f})"
-                    )
+                    msg += f" | N={eval_large_context_size} " + format_monitor_cate(ev_large, "")
+                    if "norm_cate_rmse" not in ev_large:
+                        msg += f" (arm={ev_large['arm_mean_cate_rmse']:.4f})"
                 if "eval_smallp_cate_rmse" in row:
-                    msg += (
-                        f" | SMALL-P cate={row['eval_smallp_cate_rmse']:.4f} "
-                        f"(arm={row['eval_smallp_arm_mean_cate_rmse']:.4f}) "
-                        f"roleAUC={row['eval_smallp_role_signal_auroc']:.3f}"
-                    )
+                    msg += " | SMALL-P " + format_monitor_cate(ev_small, "")
+                    if "norm_cate_rmse" not in ev_small:
+                        msg += f" (arm={ev_small['arm_mean_cate_rmse']:.4f})"
+                    msg += f" roleAUC={row['eval_smallp_role_signal_auroc']:.3f}"
                 if "eval_cate_rmse" in row:
+                    msg += " | EVAL " + format_monitor_cate(ev, "")
+                    if "norm_screened_ridge_r_cate_rmse" in ev:
+                        msg += f" norm_scrR={ev['norm_screened_ridge_r_cate_rmse']:.4f}"
+                    if "norm_cate_rmse" not in ev:
+                        msg += (
+                            f" (arm={row['eval_arm_mean_cate_rmse']:.4f} "
+                            f"scrR={row.get('eval_screened_ridge_r_cate_rmse', float('nan')):.4f}) "
+                            f"null={row['eval_null_hte_cate_rmse']:.4f}"
+                        )
                     msg += (
-                        f" | EVAL cate={row['eval_cate_rmse']:.4f} "
-                        f"(arm={row['eval_arm_mean_cate_rmse']:.4f} "
-                        f"scrR={row.get('eval_screened_ridge_r_cate_rmse', float('nan')):.4f}) "
-                        f"wr={row['eval_within_study_cate_pearson']:+.3f} "
-                        f"null={row['eval_null_hte_cate_rmse']:.4f} "
+                        f" wr={row['eval_within_study_cate_pearson']:+.3f} "
                         f"roleAUC={row['eval_role_signal_auroc']:.3f} "
                         f"gE(c/i)={row['eval_confounder_prop_gate']:.2f}/{row['eval_instrument_prop_gate']:.2f}"
                     )

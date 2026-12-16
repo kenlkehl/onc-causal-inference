@@ -393,6 +393,9 @@ def test_stream_a_v23_multi_outcome_hints_and_evaluator(tmp_path, rmst):
     )
     assert "norm_cate_rmse" in ev and np.isfinite(ev["norm_cate_rmse"])
     assert "by_outcome_type" in ev and len(ev["by_outcome_type"]) >= 2
+    assert np.isfinite(ev["norm_zero_cate_rmse"])
+    if rmst:
+        assert np.isfinite(ev["by_outcome_type"]["rmst"]["cate_rmse_days"])
 
 
 # ---------------------------------------------------------------------------
@@ -446,7 +449,7 @@ def test_stream_b_extra_tabular_hints_native_library_and_multimodal_forward(tmp_
     # MultimodalTabularPFN.forward auto-pads (p_extra, 2) role_hints and handles all 3 outcomes
     bert_dir = _make_tiny_bert(tmp_path)
     backbone, tok = mm._load_frozen_backbone(bert_dir, torch.device("cpu"))
-    tab_head = _tiny_tabular_model()
+    tab_head = _tiny_tabular_model(rmst=True)
     mcfg = mm.MultimodalPFNConfig(
         learned_temporal_dim=8,
         event_width=32,
@@ -514,6 +517,13 @@ def test_stream_b_extra_tabular_hints_native_library_and_multimodal_forward(tmp_
     )
     assert "by_outcome_type" in ev and "norm_cate_rmse" in ev
     assert np.isfinite(ev["norm_cate_rmse"])
+    rmst_monitor = mm.evaluate_multimodal_pfn(
+        model, seed=7, studies=2, context_size=24, query_size=8, bank=bank,
+        use_informative_presence_stream=True, stream_b_tabular_prob=1.0,
+        prior=PriorConfig(survival_outcome_prob=1., survival_estimand="rmst"),
+    )
+    assert rmst_monitor["by_outcome_type"]["rmst"]["studies"] == 2
+    assert sum(v["studies"] for v in rmst_monitor["by_rmst_horizon_days"].values()) == 2
 
     # Preset parses cleanly with new flags
     args, preset = mm.parse_train_args(
@@ -644,6 +654,9 @@ def test_stream_c_longitudinal_documented_role_hints_and_multi_outcome_eval(tmp_
     assert ev["studies"] > 0
     assert "norm_cate_rmse" in ev and np.isfinite(ev["norm_cate_rmse"])
     assert "by_outcome_type" in ev
+    assert np.isfinite(ev["norm_arm_mean_cate_rmse"])
+    if rmst:
+        assert np.isfinite(ev["by_outcome_type"]["rmst"]["cate_rmse_days"])
 
 
 # ---------------------------------------------------------------------------
