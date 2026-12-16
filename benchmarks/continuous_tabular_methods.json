@@ -21,6 +21,15 @@
       "role": "baseline"
     },
     {
+      "name": "ridge_r",
+      "kind": "python",
+      "factory": "oci.evaluation.continuous:ContinuousReference",
+      "kwargs": {
+        "model": "ridge_r"
+      },
+      "role": "baseline"
+    },
+    {
       "name": "boosting_t",
       "kind": "python",
       "factory": "oci.evaluation.continuous:ContinuousReference",

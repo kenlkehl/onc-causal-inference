@@ -1,16 +1,19 @@
 """Point comparators for right-censored RMST validation in days."""
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
+from sklearn.exceptions import ConvergenceWarning
 from scipy.optimize import minimize
 
 from causal_programs.rmst import horizon_days
 from .cate_metrics import CohortPrediction
-from .cate_baselines import ContextPreprocessor
+from .reference_features import feature_identity, raw_matrices, reference_matrices
 
 _FEATURE_CLIP = 10.0
-_EXP_LAM_GRID = (0.1, 1.0, 10.0, 100.0)
-_COX_LAM_GRID = (0.3, 3.0, 30.0, 300.0)
+_EXP_LAM_GRID = (0.1, 1.0, 10.0, 100.0, 1_000., 10_000., 30_000.)
+_COX_LAM_GRID = (0.3, 3.0, 30.0, 300.0, 3_000., 30_000.)
 _MODELS = ("km", "exponential", "cox")
 
 
@@ -36,6 +39,49 @@ def _stratified_folds(event: np.ndarray, k: int = 3) -> np.ndarray:
     return folds
 
 
+def _tune_and_refit(d, grid, fit, loss, *, alpha, default, model):
+    """Rank penalties on identical folds, then refit in score order.
+
+    A failed fold invalidates that penalty. Do not compare a partial loss
+    with a full CV loss or return an unconverged final fit.
+    """
+    all_rows = np.ones(len(d), dtype=bool)
+    if alpha is not None:
+        return fit(all_rows, float(alpha), None)
+    failures = (RuntimeError, ConvergenceWarning, FloatingPointError, np.linalg.LinAlgError)
+    if len(d) >= 24 and int(d.sum()) >= 6:
+        folds = _stratified_folds(d, k=3)
+        starts = [None] * 3
+        scores = []
+        for lam in reversed(grid):
+            total = 0.
+            for f in range(3):
+                train = folds != f
+                try:
+                    candidate = fit(train, lam, starts[f])
+                    part = loss(train, candidate)
+                except failures:
+                    break
+                if not np.isfinite(part):
+                    break
+                starts[f] = candidate
+                total += part
+            else:
+                scores.append((total, lam))
+        candidates = [lam for _, lam in sorted(scores, key=lambda pair: pair[0])]
+        if not candidates:
+            raise RuntimeError(f"{model} cross-validation failed for every penalty")
+    else:
+        candidates = [default, *(lam for lam in grid if lam > default)]
+    last = None
+    for lam in candidates:
+        try:
+            return fit(all_rows, lam, None)
+        except failures as exc:
+            last = exc
+    raise RuntimeError(f"{model} refit failed for every eligible penalty") from last
+
+
 def _fit_exponential_arm(
     x: np.ndarray, u: np.ndarray, d: np.ndarray, h: float, alpha: float | None
 ):
@@ -45,36 +91,22 @@ def _fit_exponential_arm(
     exposure = np.maximum(u / h, 1e-12)
     rate_obs = d / exposure
 
-    def _fit_one(lam: float, x_tr: np.ndarray, r_tr: np.ndarray, w_tr: np.ndarray):
-        # sklearn minimizes (1 / (2 sum w)) sum w D + (alpha / 2) ||beta||^2;
-        # dividing lam by total exposure makes the penalty O(1/N) and consistent.
-        sk_alpha = float(lam) / float(w_tr.sum())
-        reg = PoissonRegressor(alpha=sk_alpha, max_iter=300, tol=1e-5)
-        reg.fit(x_tr, r_tr, sample_weight=w_tr)
+    def fit(train, lam, init):
+        # sklearn scales its data term by the total exposure.
+        reg = PoissonRegressor(alpha=lam / float(exposure[train].sum()), max_iter=300, tol=1e-5)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", ConvergenceWarning)
+            reg.fit(x[train], rate_obs[train], sample_weight=exposure[train])
+        if not np.isfinite(reg.intercept_) or not np.isfinite(reg.coef_).all():
+            raise RuntimeError("Non-finite exponential regression")
         return reg
 
-    if alpha is not None:
-        lam = float(alpha)
-    elif len(u) >= 24 and int(d.sum()) >= 6:
-        folds = _stratified_folds(d, k=3)
-        best_lam, best_loss = _EXP_LAM_GRID[1], np.inf
-        for lam_c in _EXP_LAM_GRID:
-            loss = 0.0
-            valid = True
-            for f in range(3):
-                tr, va = folds != f, folds == f
-                if not d[tr].sum() or not va.any():
-                    valid = False
-                    break
-                reg = _fit_one(lam_c, x[tr], rate_obs[tr], exposure[tr])
-                pred_r = np.clip(reg.predict(x[va]), 1e-12, 1e6)
-                loss += float(np.sum(exposure[va] * pred_r - d[va] * np.log(pred_r)))
-            if valid and np.isfinite(loss) and loss < best_loss:
-                best_loss, best_lam = loss, lam_c
-        lam = best_lam
-    else:
-        lam = 5.0
-    return _fit_one(lam, x, rate_obs, exposure)
+    def loss(train, reg):
+        pred = np.clip(reg.predict(x[~train]), 1e-12, 1e6)
+        return float(np.sum(exposure[~train] * pred - d[~train] * np.log(pred)))
+
+    return _tune_and_refit(d, _EXP_LAM_GRID, fit, loss, alpha=alpha,
+                           default=max(5., x.shape[1]), model="Exponential")
 
 
 def _cox_risk_sets(u: np.ndarray, d: np.ndarray):
@@ -150,32 +182,16 @@ def _predict_cox_rmst_arm(
     alpha: float | None,
 ) -> np.ndarray:
     """CV-tuned L2-penalized arm-stratified Cox/Breslow conditional RMST on [0, h]."""
-    if alpha is not None:
-        beta = _fit_cox_l2(x, u, d, float(alpha))
-    elif len(u) >= 24 and int(d.sum()) >= 6:
-        folds = _stratified_folds(d, k=3)
-        best_lam, best_cv = _COX_LAM_GRID[1], np.inf
-        prev_betas: list[np.ndarray | None] = [None, None, None]
-        for lam_c in reversed(_COX_LAM_GRID):
-            cv_nll = 0.0
-            valid = True
-            for f in range(3):
-                tr = folds != f
-                if not d[tr].sum():
-                    valid = False
-                    break
-                bf = _fit_cox_l2(x[tr], u[tr], d[tr], lam_c, init=prev_betas[f])
-                prev_betas[f] = bf
-                # Verweij & van Houwelingen (1993) cross-validated partial likelihood deviance.
-                cv_nll += (
-                    _cox_breslow_negloglik(x, u, d, bf)
-                    - _cox_breslow_negloglik(x[tr], u[tr], d[tr], bf)
-                )
-            if valid and np.isfinite(cv_nll) and cv_nll < best_cv:
-                best_cv, best_lam = cv_nll, lam_c
-        beta = _fit_cox_l2(x, u, d, best_lam)
-    else:
-        beta = _fit_cox_l2(x, u, d, 10.0)
+    def fit(train, lam, init):
+        return _fit_cox_l2(x[train], u[train], d[train], lam, init=init)
+
+    def loss(train, beta):
+        # Verweij & van Houwelingen cross-validated partial likelihood.
+        return (_cox_breslow_negloglik(x, u, d, beta)
+                - _cox_breslow_negloglik(x[train], u[train], d[train], beta))
+
+    beta = _tune_and_refit(d, _COX_LAM_GRID, fit, loss, alpha=alpha,
+                           default=max(10., x.shape[1]), model="Cox")
 
     order, times, inv, evaluate = _cox_risk_sets(u, d)
     _, log_h0 = evaluate(x[order] @ beta)
@@ -209,11 +225,13 @@ class RMSTReference:
     def identity(self):
         return {
             "kind": "rmst_reference",
-            "version": 2,
+            "version": 3,
             "model": self.model,
             "adjusted": self.adjusted,
             "alpha": "cv" if self.alpha is None else self.alpha,
-            "features": "raw_tabular_or_text_stream" if self.adjusted else "treatment_only",
+            "features": feature_identity(_FEATURE_CLIP) if self.adjusted else "treatment_only",
+            "lambda_grid": list(_COX_LAM_GRID if self.model == "cox" else _EXP_LAM_GRID)
+                           if self.adjusted and self.alpha is None else None,
         }
 
     def predict(self, inputs):
@@ -232,15 +250,7 @@ class RMSTReference:
         ):
             raise ValueError("Expected horizon-truncated follow-up with treatment and event flags")
         if self.adjusted:
-            if hasattr(inputs, "X_ctx"):
-                x, q = inputs.X_ctx, inputs.X_q
-            else:
-                from .sealed_featurizers import TextStreamFeaturizer
-
-                x, q, _, _ = TextStreamFeaturizer().featurize(inputs)
-            pre = ContextPreprocessor().fit(x)
-            x = np.clip(np.asarray(pre.transform(x), dtype=np.float64), -_FEATURE_CLIP, _FEATURE_CLIP)
-            q = np.clip(np.asarray(pre.transform(q), dtype=np.float64), -_FEATURE_CLIP, _FEATURE_CLIP)
+            x, q = reference_matrices(*raw_matrices(inputs), _FEATURE_CLIP)
         arms = []
         for arm in (0, 1):
             keep = t == arm

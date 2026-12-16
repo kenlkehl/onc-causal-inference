@@ -123,6 +123,7 @@ METHOD_CODE_FILES = (
     "oci/evaluation/continuous.py",
     "oci/evaluation/documentation_shift.py",
     "oci/evaluation/pfn_inference.py",
+    "oci/evaluation/reference_features.py",
     "oci/evaluation/rmst.py",
     "oci/evaluation/sealed_ceiling.py",
     "oci/evaluation/sealed_featurizers.py",

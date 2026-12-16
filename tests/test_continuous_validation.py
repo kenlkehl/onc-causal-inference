@@ -134,7 +134,7 @@ def test_continuous_tabular_export_and_score(tmp_path, val_env, monkeypatch):
         cv.score_validation("tabular", root, dest, references_only=True, n_boot=10, resume=True)
     design.write_bytes(original)
     assert set(result) == {"all", *continuous.NOISE}
-    assert set(result["all"]) == {"boosting_t", "ridge_t", "arm_mean"}
+    assert set(result["all"]) == {"boosting_t", "ridge_t", "ridge_r", "arm_mean"}
     diag = json.loads((dest / "diagnostics.json").read_text())
     assert diag["all"]["reference:zero"]["mean_nrmse_minus_zero"] == 0
     assert diag["all"]["arm_mean"]["median_calibration_slope"] is None
@@ -265,7 +265,7 @@ def test_continuous_writer_free_pilot(tmp_path, monkeypatch):
     report = cv.score_validation("multimodal", dst, dest, references_only=True, n_boot=10,
                                  arm="pilot", feature_cache=features)
     assert len(list((features / "cohorts").glob("*.npz"))) == len(specs)
-    assert set(report["all"]) == {"boosting_t", "ridge_t", "arm_mean"}
+    assert set(report["all"]) == {"boosting_t", "ridge_t", "ridge_r", "arm_mean"}
     reader.freeze()
     bundle = load_truths(dst, specs, frozen_digest="x", verified_digest="x", reader=reader)
     for spec in specs:
