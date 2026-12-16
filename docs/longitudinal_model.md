@@ -531,19 +531,19 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
        chunk text once (by its key), and each distinct context `[MASK]` anchor once with a
        `log1p(count)` weight, so boilerplate and copied sections repeated across notes do not
        fill the centroid pool. The MaxSim and NumKM projections read every unit.
-     - *Practice and patient capture:* the current Round 1 preset applies
-       [partial observation](design_notes/stream_c_documentation.md) after the
-       mechanism draw in 65% of eligible training episodes. It affects notes-only
-       and longitudinal records. Reference monitoring keeps this extra step off.
-     - *Observation mode:* `notes_only` (`--rich-notes-only-prob`, 0.40), `longitudinal`
-       (`--rich-longitudinal-prob`, 0.40: the structured summary and presence columns as
-       well), or `documented` (the rest: 30–70% of the program's columns and 5 to 39 others,
-       revealed as extracted variables, half the time with up to 30% MCAR missingness). The
-       learned temporal columns come from the note stream, as in Stream A; in `longitudinal`
-       episodes the temporal encoder also reads each patient's structured events and retained
-       note days (`rows_ctx`, `rows_q`), as the sealed evaluator gives it a `longitudinal`
-       corpus's rows. `notes_only` micro-steps detach the tabular head under
-       `--detach-head-on-notes-only`.
+     - The `MultimodalTabularPFN` preset samples four equally likely views.
+       `notes_only` provides the note stream. `longitudinal` adds structured events,
+       summaries and presence features. `documented` combines the notes with a table
+       of extracted variables. `longitudinal_documented` includes all three.
+       The table draws a 30–70% share of active program columns, rounded to at
+       least one when available, plus 5 to 39 other columns when available.
+       Half of the tables receive up to 30% random missingness per column.
+       `--detach-head-on-notes-only` freezes the tabular head on notes-only examples.
+     - The preset applies [partial capture](design_notes/stream_c_documentation.md#training)
+       after drawing the mechanism in 15% of studies in each view except `documented`.
+       In `longitudinal_documented`, the table is reconstructed from the retained
+       chart. Unrecoverable values are masked, and columns missing throughout the
+       context receive no role hints. The reference monitor omits partial capture.
      - *Monitoring* (`--rich-eval-split`, default `monitor`; `--rich-eval-studies`,
        `--rich-eval-context`) uses the `rich_records` selection seeds of
        `benchmarks/pfn_tiers.json` (at most its `max_studies`, 256) and logs CATE RMSE, the

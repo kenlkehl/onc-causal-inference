@@ -313,21 +313,22 @@ Only a completed cache that meets the note retention threshold has a root
 
 ## Training
 
-The reference chart's documented values determine the potential risks and the
-treatment and outcome draws. This remains a simulator of causal effects based on
-documented information. The latent state can affect those risks through that
-information. A separate random stream then changes which evidence reaches the PFN.
-It leaves the selected patients, mechanism, treatment, outcome and simulated
-query risks fixed. Two mutually exclusive experiments vary what the model sees.
+The reference chart's documented values determine treatment assignment and the
+two potential outcome means. The multi-outcome preset gives each of four views
+equal probability. A study can show notes alone, notes and longitudinal events,
+notes and a table of extracted variables, or all three together. Two mutually
+exclusive experiments vary what the model sees.
 
 * In 35% of studies the trainer thins notes before assigning the causal program.
   It excludes columns computed from note cadence and cross-modal counts.
-* In 15% of notes-only and longitudinal studies the trainer masks parts of the
-  record after assigning the causal program. The resulting full-chart effect
-  can be unidentifiable from the retained evidence. These studies train the
-  encoder with the tabular head frozen. Set `--rich-capture-prob 0` to omit
-  this robustness experiment. The explicitly documented view and monitoring
-  studies use their own observation rules.
+* In 15% of studies within each of the notes-only, longitudinal and combined
+  longitudinal-plus-table views, the trainer simulates partial capture after
+  assigning the causal program. A separate random stream preserves the patients,
+  treatment, event law and query targets. Censoring that depends on observed
+  covariates can change with the visible note count. The full-chart effect can
+  be unidentifiable from the retained evidence. These studies train the encoder
+  with the tabular head frozen. The notes-plus-table view without longitudinal
+  events and the reference monitor omit this capture experiment.
 
 With training workers enabled, one background thread decodes the next study,
 filters feeds and computes structured summaries. GPU projection runs in the
@@ -343,8 +344,22 @@ encounters and linked laboratory and vital-sign days. Lab panels from a single
 day stay together.
 
 Every text channel uses the retained notes. The summaries, presence features,
-inter-event gaps and temporal inputs use only the visible events. Study-level
-metrics record how often capture varied, the fraction of single-cohort studies,
+inter-event gaps and temporal inputs use only the visible events.
+
+For a practice with partial capture, the combined view builds its table from
+the same retained events and note metadata for both context and query patients.
+Counts describe the visible record. A patient with no visible PRO forms has a
+count of zero and a missing fatigue score. A new laboratory result supersedes
+an older one only when the practice received it. A diagnosis code can document
+a condition, while an absent code leaves that condition unknown. Fields such
+as ECOG, medication count, disease-specific indicators and telephone triage
+reason cannot be recovered from these cached events and note types. The
+trainer masks those fields and withholds role hints for any column with no
+observed context values. It applies the usual random column missingness to
+the reconstructed table. These transformations take place when sampling a
+study, so the source charts and embedding cache remain reusable.
+
+Study-level metrics record how often capture varied, the fraction of single-cohort studies,
 the fraction whose program used a disease slot in any role, the proportion of
 notes retained and the proportion of patients with no notes. A slot used by a
 program may be prognostic or affect treatment alone.

@@ -36,11 +36,13 @@ library program, either a grammar or named tabular program bound to the episode'
 documented columns (``causal_programs.bind_to_records``) or a record program of the
 library's ``stream_c.record_programs`` (``simulate_on_records``); optional note thinning
 (MCAR or access-collider), after which every note channel is rebuilt from the retained
-notes; and one of three observation modes: ``notes_only`` (the columns of the evaluation's
+notes; and one of four observation modes: ``notes_only`` (the columns of the evaluation's
 ``notes_only`` corpora), ``longitudinal`` (the structured summary and presence columns as
-well, as the ``longitudinal`` corpora give them), or ``documented`` (a revealed subset of
-documented columns, as extracted variables). The learned temporal columns come from the note
-stream, and in ``longitudinal`` episodes also from the structured events (the episode's
+well, as the ``longitudinal`` corpora give them), ``documented`` (a revealed subset of
+documented columns, as extracted variables), or ``longitudinal_documented`` (both).
+With partial capture, the combined view reconstructs the table from visible events and note
+types. The learned temporal columns come from the note stream. Both longitudinal views also
+use the structured events (the episode's
 ``rows_ctx`` and ``rows_q``). :meth:`RichRecordsEpisodeStore.episode_mechanism` draws only an
 episode's patients and mechanism, with the same generators and calls as ``sample_episode`` (the
 library profiler's Stream C layer, ``oci.rounds.profile``, measures training draws with it).
@@ -1080,6 +1082,23 @@ class RichRecordsEpisodeStore:
             out.append(row)
         return out
 
+    def _captured_table(
+        self,
+        sel: np.ndarray,
+        kept: Sequence[Sequence[int]],
+        rows: Sequence[dict],
+        columns: Sequence[str],
+    ) -> np.ndarray:
+        """Project the selected columns without consulting the full-chart table."""
+        from .captured_documented import captured_documented_row
+
+        table = np.full((len(sel), len(columns)), np.nan, dtype=np.float32)
+        for i, (patient, local, row) in enumerate(zip(sel, kept, rows, strict=True)):
+            idx = self.note_offsets[patient] + np.asarray(local, dtype=np.int64)
+            visible = captured_documented_row(row, self.note_parts[idx, 0])
+            table[i] = [visible.get(name, np.nan) for name in columns]
+        return table
+
     # -- patients and their columns --
 
     @staticmethod
@@ -1344,6 +1363,8 @@ class RichRecordsEpisodeStore:
 
         Chart capture simulates partial observation of a fixed full-chart effect.
         The training loop freezes the tabular head on every such study.
+        A fused study uses the same captured events for the tabular, summary and
+        temporal inputs. Unrecoverable fields are missing in both context and query.
 
         ``tabular_sampler`` (``rng -> tabular program``, for example
         ``partial(sample_library_program, library)``) and ``record_programs`` (the library's
@@ -1508,6 +1529,11 @@ class RichRecordsEpisodeStore:
         want_long = obs_mode in ("longitudinal", "longitudinal_documented")
         want_doc = obs_mode in ("documented", "longitudinal_documented")
 
+        if want_long and (include_structured_rows or capture is not None):
+            rows = self.structured_event_rows(sel, kept)
+            if capture is not None:
+                capture.structured(rows, capture_rng)
+
         lead_parts: list[np.ndarray] = []
         if want_doc:
             names = [self.documented_columns[j] for j in col_idx]
@@ -1521,11 +1547,10 @@ class RichRecordsEpisodeStore:
             rev_in = rng.choice(inactive, size=n_in, replace=False).tolist() if n_in else []
             cols = sorted(rev_act + rev_in)
             revealed = [names[i] for i in cols]
-            doc_lead = (
-                self.documented[np.ix_(sel, col_idx[cols])].astype(np.float32)
-                if cols
-                else np.zeros((n_tot, 0), np.float32)
-            )
+            if capture is not None:
+                doc_lead = self._captured_table(sel, kept, rows, revealed)
+            else:
+                doc_lead = self.documented[np.ix_(sel, col_idx[cols])].astype(np.float32)
             if doc_lead.shape[1] and rng.random() < 0.5:
                 miss_p = rng.uniform(0.0, 0.30, size=doc_lead.shape[1]).astype(np.float32)
                 doc_lead = doc_lead.copy()
@@ -1533,13 +1558,10 @@ class RichRecordsEpisodeStore:
             lead_parts.append(doc_lead)
 
         if want_long:
-            if include_structured_rows or capture is not None:
-                rows = self.structured_event_rows(sel, kept)
             if capture is None:
                 xs, xp = self.structured_rows(sel, kept)
             else:
                 # Never reuse summaries of the unfiltered chart for a partial feed.
-                capture.structured(rows, capture_rng)
                 xs = np.asarray([patient_summary_vector(row) for row in rows], dtype=np.float32)
                 xp = np.asarray([patient_presence_vector(row) for row in rows], dtype=np.float32)
             lead_parts.append(np.concatenate([xs, xp], axis=1) if include_presence else xs)
@@ -1621,14 +1643,19 @@ class RichRecordsEpisodeStore:
             if n_tabular_cols > 0 and role_hint_prob > 0.0:
                 from oci.tabular_pfn.outcomes import sample_training_role_hints
 
+                # Neither true nor distractor hints can name a column missing
+                # throughout the captured context. Query rows never select hints.
+                eligible = np.arange(n_tabular_cols)
+                if capture is not None:
+                    eligible = np.flatnonzero(np.isfinite(lead[:eff_ctx, :n_tabular_cols]).any(axis=0))
                 rh_np = sample_training_role_hints(
-                    revealed_roles,
+                    revealed_roles[eligible],
                     np.random.default_rng([int(seed) & 0xFFFFFFFF, 0x52494348, 2]),
                     prob=float(role_hint_prob),
                 )
                 if rh_np is not None:
                     full_rh = np.zeros((int(X_ctx.shape[1]), 2), dtype=np.float32)
-                    full_rh[:n_tabular_cols] = rh_np
+                    full_rh[eligible] = rh_np
                     role_hints_t = torch.from_numpy(full_rh).to(dev)
 
             ns_ctx = ns_q = None

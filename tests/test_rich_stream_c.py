@@ -1210,6 +1210,143 @@ def test_capture_and_thinning_disjoint_and_head_frozen(cache, tmp_path, fused):
         store.episode_mechanism(3, 5, 1, note_presence_prob=0.4, capture_prob=0.7)
 
 
+def test_visible_documented_counts_and_measurements():
+    from oci.longitudinal.captured_documented import captured_documented_row
+
+    def lab(day, platelets, ldh, anc):
+        return {"day_from_index": day, "results": [
+            {"component": name, "value": value}
+            for name, value in (("platelets", platelets), ("ldh", ldh), ("neutrophils_abs", anc))
+        ]}
+
+    def form(day, fatigue, pain):
+        return {"day_from_index": day, "responses": [
+            {"symptom": "fatigue", "attribute": "severity", "score": fatigue},
+            {"symptom": "fatigue", "attribute": "interference", "score": 0},
+            {"symptom": "general_pain", "attribute": "severity", "score": pain},
+        ]}
+
+    row = {
+        "notes": [{"day_from_index": d} for d in [-366, -181, -180, -20, -15, -10, -9]],
+        "encounters": [
+            {"day_from_index": -370, "setting": "inpatient"},
+            {"day_from_index": -91, "setting": "emergency"},
+            {"day_from_index": -90, "setting": "emergency", "icd10cm": ["E11.9", "Z59.82"]},
+            {"day_from_index": -20, "setting": "inpatient"},
+            {"day_from_index": -10, "setting": "outpatient"},
+        ],
+        "labs": [lab(-181, 20, 100, 9), lab(-61, 45, 150, 2), lab(-10, 95, 300, 4)],
+        "vitals": [{"day_from_index": d, "weight_kg": w} for d, w in ((-181, 55), (-100, 70), (-10, 63))],
+        "pros": [form(-370, 4, 4), form(-70, 1, 2), form(-10, 3, 0)],
+    }
+    kinds = ["portal", "social_work", "portal", "nursing", "telephone", "social_work", "nursing"]
+    types = [nt.NOTE_TYPES.index(t) for t in kinds]
+    got = captured_documented_row(row, types)
+    expected = {
+        "note_count_180": 5, "note_burst_14d": 4, "phone_contact_count_180": 2, "portal_message_count_180": 1,
+        "nursing_contact_count_180": 2, "social_work_note_count_180": 1, "ed_visits_90": 1, "days_since_discharge": 20,
+        "diabetes": 1, "transport_barrier": 1, "weight_kg": 63, "weight_change_180": -10, "platelets": 95, "platelet_band": 1,
+        "platelet_nadir_180": 45, "anc": 4, "anc_cv_180": 1 / 3, "ldh": 300, "log_ldh_ratio": np.log(1.2),
+        "ldh_jump_60": np.log(2), "lab_burst_14d": 1, "lab_cadence_ratio": 1.5 / 0.7, "cross_modal_burst_7d": 6,
+        "pro_count_180": 2, "pro_fatigue": 3, "pro_fatigue_slope": 1, "pro_pain_mean": 1, "pro_recency_days": 10,
+        "has_pro_modality": 1, "pro_dropoff_60d": 0.5, "pro_completion_rate": 0.4, "pro_burst_14d": 1,
+    }
+    for name, value in expected.items():
+        assert got[name] == pytest.approx(value), name
+    for name in ("ecog", "age", "triage_call_count_90", "days_since_triage_call", "ckd", "pro_dyspnea_mean",
+                 "crcl", "calvert_term", "creatinine", "disease_0"):
+        assert np.isnan(got.get(name, np.nan)), name
+    # Unclassified notes affect totals but cannot establish type-specific counts.
+    types[-1] = -1
+    unknown = captured_documented_row(row, types)
+    assert unknown["note_count_180"] == 5 and "nursing_contact_count_180" not in unknown
+    empty = captured_documented_row({key: [] for key in row}, [])
+    assert empty["note_count_180"] == empty["pro_count_180"] == empty["has_pro_modality"] == 0
+    assert empty["cross_modal_burst_7d"] == 0
+    for name in ("platelets", "weight_kg", "ldh_jump_60", "pro_fatigue", "pro_fatigue_slope",
+                 "days_since_discharge", "diabetes", "lab_cadence_ratio"):
+        assert name not in empty
+
+
+def test_visible_documented_contract_matches_reference_when_reconstructable(cache):
+    store = rc.RichRecordsEpisodeStore(cache, "train")
+    sel = np.arange(6)
+    kept = [list(range(store.note_lengths[i])) for i in sel]
+    rows = store.structured_event_rows(sel, kept)
+    table = store._captured_table(sel, kept, rows, store.documented_columns)
+    valid = np.isfinite(table)
+    assert valid.sum() > 100
+    np.testing.assert_allclose(table[valid], store.documented[sel][valid], rtol=1e-6, atol=1e-6)
+    for key in ("age", "male", "height_cm", "ecog", "insurance_tier", "medication_count", "disease_0"):
+        assert not valid[:, store.documented_columns.index(key)].any()
+
+
+def test_fused_capture_rebuilds_table_and_masks_role_hints(cache, tmp_path, monkeypatch):
+    from oci.longitudinal import record_capture
+
+    entry = {"name": "rec", "weight": 1.0, "program": _record_program()}
+    lib = load_library(_library(tmp_path / "lib.json", {"record_program_prob": 1.0, "record_programs": [entry]}),
+                       use_cache=False)
+    store = rc.RichRecordsEpisodeStore(cache, "train")
+    kw = _stream_c_kwargs(lib, obs_mode_override="longitudinal_documented", role_hint_prob=1.0,
+                          survival_outcome_prob=1.0, survival_estimand="rmst")
+
+    def partial(store, sel, kept, rng):
+        # A single retained note per patient. Labs and PROs survive in the query only.
+        n = len(sel)
+        feeds = {name: np.ones(n) for name in rc.STRUCTURED_KEYS}
+        for name in ("labs", "pros"):
+            feeds[name][:-1] = 0
+        notes = [[int(store.note_lengths[p]) - 1] for p in sel]
+        return record_capture.Capture("limited_feeds", np.full(n, 365), notes, feeds)
+
+    monkeypatch.setattr(record_capture, "draw_capture", partial)
+    covered = set()
+    for seed in range(24):
+        ref = store.sample_episode(seed, 5, 1, "cpu", **kw)
+        ep = store.sample_episode(seed, 5, 1, "cpu", capture_prob=1, **kw)
+        assert ep["meta"]["outcome_type"] == "rmst"
+        assert ep["meta"]["revealed_columns"] == ref["meta"]["revealed_columns"]
+        for k in ("sel", "t_ctx", "true_y0_q", "true_y1_q", "true_prop_q"):
+            np.testing.assert_array_equal(ep[k], ref[k])
+        cols = ep["meta"]["revealed_columns"]
+        raw = store.documented[np.ix_(ref["sel"], [store.documented_columns.index(k) for k in cols])]
+        reference = torch.cat((ref["X_ctx"], ref["X_q"]))[:, :len(cols)].numpy()
+        valid = np.isfinite(reference)
+        np.testing.assert_array_equal(reference[valid], raw[valid].astype(np.float32))
+        x = torch.cat((ep["X_ctx"], ep["X_q"]))[:, :len(cols)]
+        mask = torch.cat((ep["M_ctx"], ep["M_q"]))[:, :len(cols)]
+        assert torch.equal(mask.bool(), ~torch.isfinite(x))
+        if ep.get("role_hints") is not None:
+            assert not ep["role_hints"][:len(cols)][mask[:-1].bool().all(0)].any()
+        for j, name in enumerate(cols):
+            if name in {"age", "ecog", "ses_barrier_score", "disease_0"}:
+                assert mask[:, j].all()
+            if name in {"ldh", "albumin", "platelets", "pro_fatigue"}:
+                assert mask[:-1, j].all()
+                if name == "ldh" and not mask[-1, j]:
+                    covered.add("query_only")
+            if name in {"note_count_180", "pro_count_180", "has_pro_modality", "ed_visits_90"}:
+                for i, row in enumerate(ep["rows_ctx"] + ep["rows_q"]):
+                    if mask[i, j]:
+                        continue
+                    expected = {
+                        "note_count_180": sum(n["day_from_index"] >= -180 for n in row["notes"]),
+                        "pro_count_180": len({p["day_from_index"] for p in row["pros"] if p["day_from_index"] >= -180}),
+                        "has_pro_modality": int(bool(row["pros"])),
+                        "ed_visits_90": sum(e["setting"] == "emergency" and e["day_from_index"] >= -90
+                                           for e in row["encounters"]),
+                    }
+                    assert x[i, j] == expected[name]
+                    covered.add(name)
+        if seed == 0:
+            no_rows = store.sample_episode(seed, 5, 1, "cpu", capture_prob=1, include_structured_rows=False, **kw)
+            assert no_rows["rows_ctx"] is None and no_rows["rows_q"] is None
+            for name in ("X_ctx", "X_q", "M_ctx", "M_q"):
+                torch.testing.assert_close(ep[name], no_rows[name], equal_nan=True)
+    assert {"note_count_180", "pro_count_180", "has_pro_modality", "ed_visits_90", "query_only"} <= covered
+
+
 def test_capture_synchronizes_draws_and_acute_care():
     from oci.longitudinal.record_capture import Capture
 
