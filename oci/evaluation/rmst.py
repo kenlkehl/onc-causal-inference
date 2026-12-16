@@ -111,6 +111,9 @@ def _fit_cox_l2(
     """Minimize exact Breslow Cox negative partial log-likelihood + 0.5 * lam * ||beta||^2."""
     order, _, inv, evaluate = _cox_risk_sets(u, d)
     x_s, d_s = x[order], d[order]
+    # Optimize per failure to keep gradient tolerances comparable from tens to
+    # thousands of events. Scale the penalty too, preserving the minimizer.
+    scale = max(float(d_s.sum()), 1.)
     p = x_s.shape[1]
     b0 = np.zeros(p, dtype=np.float64) if init is None else np.asarray(init, dtype=np.float64).copy()
 
@@ -120,16 +123,20 @@ def _fit_cox_l2(
         nll = partial + 0.5 * lam * float(beta @ beta)
         resid = np.exp(eta + log_h0[inv]) - d_s
         grad = x_s.T @ resid + lam * beta
-        return nll, grad
+        return nll / scale, grad / scale
 
-    res = minimize(
-        obj_and_grad,
-        b0,
-        method="L-BFGS-B",
-        jac=True,
-        options={"maxiter": 200, "ftol": 1e-9},
-    )
-    if not res.success or not np.isfinite(res.x).all():
+    def solve(start):
+        return minimize(
+            obj_and_grad, start, method="L-BFGS-B", jac=True,
+            options={"maxiter": 500, "maxls": 60, "ftol": 1e-10, "gtol": 1e-7},
+        )
+
+    res = solve(b0)
+    if not res.success and init is not None:
+        # Nearby penalties can leave the warm start too close for a further
+        # representable decrease in the objective on a large risk set.
+        res = solve(np.zeros_like(b0))
+    if not res.success or not np.isfinite(res.x).all() or not np.isfinite(res.fun):
         raise RuntimeError(f"Cox regression did not converge (lambda={lam}): {res.message}")
     return np.asarray(res.x, dtype=np.float64)
 

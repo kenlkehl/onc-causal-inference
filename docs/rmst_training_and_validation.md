@@ -30,7 +30,7 @@ For the training prior, programs with exactly equal arm means keep a zero effect
 
 The model sees follow-up as a fraction of the horizon, event status and whether follow-up reached the horizon. It uses a pooled Kaplan–Meier summary when screening columns. A ridge model then produces working log-hazard scores using one Cox update with a leave-one-out ridge calculation. The two arms share the score and have separate Breslow baseline curves. For early censoring the model uses the area under the fitted conditional survival curve after the censoring time to estimate the remaining time. Screening, tuning and baseline estimation use the context. The procedure does not cross-fit the full pipeline.
 
-The resulting time is an input feature. Conditional independence of event and censoring times alone cannot guarantee accurate imputation. A shared risk score may miss time-varying effects or treatment interactions. In a [randomized synthetic example](../tests/test_rmst.py) with 100,000 patients, a delayed interaction started at day 90. A score correct for controls missed the interaction. Only 0.02% of one treated subgroup reached day 365 and mean imputed time exceeded the subgroup truth by 89 days. This example measures the working feature before PFN training.
+The resulting time is an input feature. Conditional independence of event and censoring times alone cannot guarantee accurate imputation. A shared risk score may miss time-varying effects or treatment interactions. In a [randomized synthetic example](../tests/test_rmst.py) with 100,000 patients, a delayed interaction started at day 90. A score correct for controls missed the interaction. Only 0.02% of one treated subgroup reached day 365 and mean imputed time exceeded the subgroup truth by 89 days. This example measures the working feature before PFN training. For background, see [Modeling restricted mean survival time under general censoring mechanisms](https://pmc.ncbi.nlm.nih.gov/articles/PMC5565738/).
 
 The calibration head receives each arm’s early censoring rate and fraction at risk at the horizon. The network learns the two oracle means and their contrast in fractions of the horizon. The auxiliary treatment-effect loss also uses the oracle contrast. The output reports both arm means, their difference and arm-level distribution standard deviations in days. The standard deviations describe model spread and have no coverage guarantee. The day count sets the scale. There is no separate calendar-duration token or constraint that predictions across horizons form one survival curve.
 
@@ -71,6 +71,16 @@ Once trained weights are available, omit `--references-only` and choose new outp
 With trained weights, the tabular and multimodal prediction commands accept `--outcome-type rmst --horizon-days 365 --time-col event_time --event-col event_indicator` for follow-up in days. The output columns include `rmst_control_days`, `rmst_treated_days`, `rmst_difference_days`, `rmst_control_sd_days`, `rmst_treated_sd_days` and `horizon_days`.
 
 ## Interpreting Round 1
+
+The Round 1 unsealed reference run used the version 2 observation laws and the three configured reference methods. The table gives mean within-cohort CATE RMSE in days. Each cohort has 200 query patients. Contexts range from 50 to 20,000 patients.
+
+| Horizon | Cohorts | Arm Kaplan–Meier | Arm exponential regression | Arm Cox regression |
+|---|---:|---:|---:|---:|
+| 180 days | 81 | 14.33 | 12.38 | 12.22 |
+| 365 days | 81 | 53.27 | 39.57 | 40.45 |
+| 730 days | 81 | 116.04 | 86.16 | 82.61 |
+
+The tabular manifest SHA-256 was `c89a0d865d3367bf1748cb14f1633759b7d0567de0ab21a2fb5b23b2914fe159`. The frozen prediction digest was `a314f272df47b4ad1b4f7845863fe5510235e1dddd401c7d1b3de2aee8963aa4`. One cohort had no follow-up through its horizon in at least one arm. The 27 draws included three exact zeros and 24 varying hazard effects. None had a common nonzero hazard ratio.
 
 The 81 tabular cohorts per horizon share nine underlying programs. Each horizon samples different event and censoring settings, so differences between horizons cannot be attributed to follow-up duration alone. Treat predictions beyond observed support as extrapolations. Compare each method against the other methods on the same validation manifest and design version.
 
