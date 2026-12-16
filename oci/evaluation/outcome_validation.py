@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 from pathlib import Path
@@ -128,8 +129,19 @@ def _diagnostics(rows, methods, endpoint):
     return out
 
 
+def _save_json(path, value):
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n")
+    tmp.replace(path)
+
+
+def _sha(path):
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
 def score_validation(source, input_root, output_root, *, endpoint, references_only=False, methods_path=None,
-                     n_boot=1000, arm="validation"):
+                     n_boot=1000, arm="validation", jobs=1, resume=False):
     """Freeze all method predictions and verify the stored digest before loading oracle labels."""
     module = {"rmst": rmst, "continuous": continuous}[endpoint]
     if arm not in ("pilot", "validation") or source not in ("tabular", "multimodal"):
@@ -144,24 +156,78 @@ def score_validation(source, input_root, output_root, *, endpoint, references_on
             raise ValueError("Expected tabular validation")
         loader, oracle_dir = load_tabular_truths, root / "tabular_oracle"
     else:
-        reader = HeldoutInputReader(root, [arm])
+        reader = HeldoutInputReader(root, [arm], cache_one_corpus=True)
         loader, oracle_dir = load_truths, root
     specs = reader.cohorts()
     if not specs or any(s.outcome_type != endpoint for s in specs):
         raise ValueError(f"Expected a {endpoint}-only validation export")
     methods_path = Path(methods_path or module.DEFAULT_DESIGN.with_name(f"{endpoint}_{source}_methods.json"))
     assert_not_test_tier(methods_path, allow_sealed=False)
-    config = json.loads(methods_path.read_text())
+    methods_bytes = methods_path.read_bytes()
+    config = json.loads(methods_bytes)
     entries = [m for m in config["methods"] if not references_only or m.get("role") == "baseline"]
     if not entries or len({e["name"] for e in entries}) != len(entries):
         raise ValueError("Expected distinct validation methods")
-    output.mkdir(parents=True, exist_ok=False)
+    if not isinstance(jobs, int) or jobs < 1:
+        raise ValueError("The number of jobs must be positive")
+    if not isinstance(n_boot, int) or n_boot < 1:
+        raise ValueError("The number of bootstrap samples must be positive")
+    for entry in entries:
+        name = entry["name"]
+        if not name or name in (".", "..") or Path(name).name != name:
+            raise ValueError("Invalid method name")
+    design_file = root / "design.json"
+    assert_not_test_tier(design_file, allow_sealed=False)
+
+    def recipe():
+        return dict(
+            source=source, arm=arm, endpoint=endpoint, methods=entries, n_boot=n_boot,
+            input_hashes=reader.manifest_sha256(), eval_code_sha256=code_sha256(EVAL_CODE_FILES),
+            method_code_sha256=code_sha256(METHOD_CODE_FILES, REPO_ROOT),
+            tabular_reader_sha256=_sha(REPO_ROOT / "oci/rounds/tabular.py") if source == "tabular" else None,
+            runner_sha256=_sha(Path(__file__)), primary_comparator=config.get("primary_comparator"),
+            methods_sha256=hashlib.sha256(methods_bytes).hexdigest(),
+            design_sha256=_sha(design_file) if design_file.is_file() else None,
+        )
+
+    expected = recipe()
+    manifest = root / ("tabular" if source == "tabular" else arm) / "manifest.json"
+    if list(expected["input_hashes"].values()) != [_sha(manifest)]:
+        raise ValueError("The input manifest changed while reading")
+
+    output.mkdir(parents=True, exist_ok=resume)
+    with (output / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        saved = output / "recipe.json"
+        if saved.exists():
+            if not resume or json.loads(saved.read_text()) != expected:
+                raise ValueError("Resume requires the same validation inputs, design, methods, code and bootstrap size")
+        elif any(p.name not in {".lock", "recipe.json.tmp"} for p in output.iterdir()):
+            raise ValueError("Cannot resume an output directory without a validation recipe")
+        else:
+            _save_json(saved, expected)
+
+        def verify_recipe():
+            if (recipe() != expected or methods_path.read_bytes() != methods_bytes
+                    or list(expected["input_hashes"].values()) != [_sha(manifest)]):
+                raise ValueError("Validation recipe changed while predicting")
+
+        return _score(reader, specs, output, entries, endpoint, loader, oracle_dir, source,
+                      n_boot, jobs, expected, verify_recipe)
+
+
+def _score(reader, specs, output, entries, endpoint, loader, oracle_dir, source,
+           n_boot, jobs, recipe, verify_recipe):
     store = output / "predictions"
     log = SealedLog(sealed=False)
     # Load only one backbone at a time.
     for entry in entries:
         method = build_method(entry, repo_root=REPO_ROOT)
-        predict_methods(reader, [method], store, log)
+        method_dir = store / entry["name"]
+        if method_dir.exists() and not (method_dir / "identity.json").exists() and any(method_dir.iterdir()):
+            raise ValueError(f"Missing identity for {entry['name']}")
+        predict_methods(reader, [method], store, log, entries={entry["name"]: entry},
+                        jobs=jobs if entry.get("role") == "baseline" else 1)
         del method
     support = {}
     for spec in specs:
@@ -182,22 +248,26 @@ def score_validation(source, input_root, output_root, *, endpoint, references_on
     names = [m["name"] for m in entries]
     frozen = FrozenRun.load(store, names, specs)
     digest = frozen.digest
-    frozen_record = dict(
-        methods=entries,
-        digest=digest,
-        input_hashes=reader.manifest_sha256(),
-        eval_code_sha256=code_sha256(EVAL_CODE_FILES),
-        method_code_sha256=code_sha256(METHOD_CODE_FILES, REPO_ROOT),
-        endpoint=endpoint, primary_comparator=config.get("primary_comparator"),
-        runner_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-        methods_sha256=hashlib.sha256(methods_path.read_bytes()).hexdigest(),
-    )
-    design_file = root / "design.json"
-    if design_file.is_file():
-        frozen_record["design_sha256"] = hashlib.sha256(design_file.read_bytes()).hexdigest()
-    (output / "frozen.json").write_text(json.dumps(frozen_record, indent=2) + "\n")
+    verify_recipe()
+    frozen_record = dict(recipe, digest=digest)
+    freeze = output / "frozen.json"
+    if freeze.is_file():
+        if json.loads(freeze.read_text()) != frozen_record:
+            raise ValueError("Predictions differ from the saved freeze")
+    else:
+        _save_json(freeze, frozen_record)
     del frozen
     verified = FrozenRun.load(store, names, specs)
+    report_name = "by_noise.json" if endpoint == "continuous" else "by_horizon_days.json"
+    complete = output / "complete.json"
+
+    def checksums():
+        return {name: _sha(output / name) for name in ("frozen.json", "cohorts.jsonl", "diagnostics.json", report_name)}
+
+    if complete.is_file():
+        if verified.digest != digest or checksums() != json.loads(complete.read_text()):
+            raise ValueError("Completed validation report changed")
+        return json.loads((output / report_name).read_text())
     truth = loader(oracle_dir, specs, frozen_digest=digest, verified_digest=verified.digest, reader=reader)
     for spec in specs:
         meta = truth.metadata[spec.dgp_key]
@@ -215,7 +285,8 @@ def score_validation(source, input_root, output_root, *, endpoint, references_on
             ite_sd_days=float(np.std(truth.truths[spec.cohort_id].true_ite)),
         )
     rows = score_frozen(verified, specs, truth)
-    with (output / "cohorts.jsonl").open("w") as handle:
+    temp = output / "cohorts.jsonl.tmp"
+    with temp.open("w") as handle:
         for row in rows:
             row.update(support[row["cohort_id"]])
             # Regress true CATE on the prediction, with an intercept, within each
@@ -226,24 +297,24 @@ def score_validation(source, input_root, output_root, *, endpoint, references_on
             row["calibration_intercept"] = (row["true_ate"] - slope * row["pred_mean"]
                                             if slope is not None else None)
             handle.write(json.dumps(row, allow_nan=False) + "\n")
-    diagnostics = _diagnostics(rows, names, endpoint)
-    (output / "diagnostics.json").write_text(json.dumps(diagnostics, indent=2, allow_nan=False) + "\n")
+    temp.replace(output / "cohorts.jsonl")
+    _save_json(output / "diagnostics.json", _diagnostics(rows, names, endpoint))
     if endpoint == "continuous":
         primary = [r for r in rows if r["method"] in names and r["estimand"] == "true_ite"
                    and r.get("dgp_cell", "primary") == "primary"]
         result = {"all": summarize(primary, n_boot=n_boot)}
         for noise in sorted({r["noise"] for r in primary}):
             result[noise] = summarize([r for r in primary if r["noise"] == noise], n_boot=n_boot)
-        (output / "by_noise.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
-        return result
-    result = {}
-    for h in sorted({s.horizon_days for s in specs}):
-        primary = [r for r in rows if r["method"] in names and r["horizon_days"] == h
-                   and r["estimand"] == "true_ite"
-                   and r.get("dgp_cell", "primary") == "primary"]
-        if primary:
-            result[str(h)] = summarize(primary, n_boot=n_boot)
-    (output / "by_horizon_days.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+    else:
+        result = {}
+        for h in sorted({s.horizon_days for s in specs}):
+            primary = [r for r in rows if r["method"] in names and r["horizon_days"] == h
+                       and r["estimand"] == "true_ite"
+                       and r.get("dgp_cell", "primary") == "primary"]
+            if primary:
+                result[str(h)] = summarize(primary, n_boot=n_boot)
+    _save_json(output / report_name, result)
+    _save_json(complete, checksums())
     return result
 
 
@@ -262,6 +333,8 @@ def main(endpoint):
     score.add_argument("--methods-path", type=Path)
     score.add_argument("--arm", choices=("pilot", "validation"), default="validation")
     score.add_argument("--n-boot", type=int, default=1000)
+    score.add_argument("--jobs", type=int, default=1, help="Workers for CPU reference methods")
+    score.add_argument("--resume", action="store_true", help="Verify and reuse completed predictions")
     opts = vars(parser.parse_args())
     if opts.pop("command") == "generate-tabular":
         print(json.dumps(generate_validation(endpoint=endpoint, **opts)))

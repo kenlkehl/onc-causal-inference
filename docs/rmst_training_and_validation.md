@@ -50,7 +50,7 @@ The multimodal command requires a finalized validation manifest and the matching
 ```bash
 python -m heldout_bench.rmst \
   --source-root artifacts/heldout_2026-12-09 \
-  --output-root artifacts/heldout_rmst
+  --output-root artifacts/heldout_rmst --jobs 3 --resume
 ```
 
 ## Score validation
@@ -63,8 +63,12 @@ python -m oci.evaluation.rmst_validation score --references-only \
   --output-root artifacts/round_01_validation_references/rmst
 python -m oci.evaluation.rmst_validation score --references-only \
   --source multimodal --input-root artifacts/heldout_rmst \
-  --output-root artifacts/rmst_multimodal_references
+  --output-root artifacts/rmst_multimodal_references --jobs 3 --resume
 ```
+
+Rerun either command with `--resume` after an interruption. Label generation rechecks the source manifest, patient worlds, design and code, then verifies the files in each completed corpus. It repeats unfinished corpora without contacting a writer. Keep the hidden `.relabel-validation` directory beside the exported arm. Scoring checks its input and method settings, code and bootstrap size before reusing predictions. Choose a fresh destination when those inputs change.
+
+`--jobs` controls the number of simultaneous label workers or CPU reference fits. Workers can each hold a large patient table in memory. Reduce this value if memory is tight and limit BLAS and OpenMP to one thread per worker. PFN methods run one at a time.
 
 Once trained weights are available, omit `--references-only` and choose new output roots. The runner freezes and checks prediction digests before reading oracle labels. `by_horizon_days.json` summarizes the configured methods on primary draws. Inspect `cate_rmse`, `ate_bias` and `risk_rmse` in days alongside rank correlation. `risk_rmse` combines the two arm-mean errors. `cohorts.jsonl` also includes diagnostic references, event pattern, hazard effect structure, query-effect standard deviation in days, censoring and arm-specific counts and fractions reaching the horizon. Zero and oracle-constant references are diagnostics. The oracle constant uses hidden truth.
 

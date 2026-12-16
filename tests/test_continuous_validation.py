@@ -77,7 +77,7 @@ def _truth(root, reader, specs):
     return load_tabular_truths(root / "tabular_oracle", specs, frozen_digest="x", verified_digest="x", reader=reader)
 
 
-def test_continuous_tabular_export_and_score(tmp_path, val_env):
+def test_continuous_tabular_export_and_score(tmp_path, val_env, monkeypatch):
     from oci.tabular_pfn.model import SparseTabularCausalPFN
     from oci.tabular_pfn.prior import PriorConfig
     from oci.tabular_pfn.training import save_tabular_checkpoint
@@ -99,7 +99,40 @@ def test_continuous_tabular_export_and_score(tmp_path, val_env):
         assert np.isfinite(pred.cate).all() and np.std(x.y_ctx) > 0
         np.testing.assert_allclose(pred.cate, pred.mu1 - pred.mu0, atol=3e-5)
     dest = tmp_path / "scores"
-    result = cv.score_validation("tabular", root, dest, references_only=True, n_boot=10)
+    from oci.evaluation import outcome_validation as runner
+    calls = []
+
+    def interrupted(reader, methods, *args, **kwargs):
+        if calls:
+            raise RuntimeError("simulated interruption")
+        calls.append(methods[0].name)
+        return runner_predict(reader, methods, *args, **kwargs)
+
+    runner_predict = runner.predict_methods
+    with monkeypatch.context() as patch:
+        patch.setattr(runner, "predict_methods", interrupted)
+        with pytest.raises(RuntimeError, match="simulated interruption"):
+            cv.score_validation("tabular", root, dest, references_only=True, n_boot=10)
+        assert not (dest / "frozen.json").exists() and not (dest / "cohorts.jsonl").exists()
+        with pytest.raises(ValueError, match="same validation"):
+            cv.score_validation("tabular", root, dest, references_only=True, n_boot=11, resume=True)
+    first_freeze = dest / "predictions" / calls[0] / "frozen.json"
+    timestamp = first_freeze.stat().st_mtime_ns
+    result = cv.score_validation("tabular", root, dest, references_only=True, n_boot=10, resume=True)
+    assert first_freeze.stat().st_mtime_ns == timestamp
+    with pytest.raises(FileExistsError):
+        cv.score_validation("tabular", root, dest, references_only=True, n_boot=10)
+    with monkeypatch.context() as patch:
+        def fail(*args, **kwargs):
+            pytest.fail("completed run accessed oracle again")
+        patch.setattr(runner, "load_tabular_truths", fail)
+        assert cv.score_validation("tabular", root, dest, references_only=True, n_boot=10, resume=True) == result
+    design = root / "design.json"
+    original = design.read_bytes()
+    design.write_bytes(original + b" ")
+    with pytest.raises(ValueError, match="same validation"):
+        cv.score_validation("tabular", root, dest, references_only=True, n_boot=10, resume=True)
+    design.write_bytes(original)
     assert set(result) == {"all", *continuous.NOISE}
     assert set(result["all"]) == {"boosting_t", "ridge_t", "arm_mean"}
     diag = json.loads((dest / "diagnostics.json").read_text())
@@ -121,6 +154,9 @@ def test_continuous_tabular_export_and_score(tmp_path, val_env):
             assert truth.outcome_scale == pytest.approx(z["y_pool"].std(dtype=np.float64))
     with pytest.raises(ValueError, match="rmst-only"):
         rv.score_validation("tabular", root, tmp_path / "rmst", references_only=True)
+    (dest / "diagnostics.json").write_bytes(b"{}")
+    with pytest.raises(ValueError, match="report changed"):
+        cv.score_validation("tabular", root, dest, references_only=True, n_boot=10, resume=True)
     with pytest.raises(ValueError, match="assigned"):
         cv.generate_validation(tmp_path / "next", round_number=2, env=val_env)
 
@@ -162,7 +198,7 @@ def test_rmst_ph_matched_controls(tmp_path, val_env):
 
 def test_continuous_writer_free_pilot(tmp_path, monkeypatch):
     import pandas as pd
-    from heldout_bench import registry
+    from heldout_bench import registry, validation_outcomes
     from heldout_bench.mechanisms import Draw
     from heldout_bench.continuous import relabel
     from heldout_bench.export import arm_paths, finalize_arm, verify_arm
@@ -176,7 +212,24 @@ def test_continuous_writer_free_pilot(tmp_path, monkeypatch):
     _generate("pilot", "longitudinal", paths, registry.entropy_for("pilot"), paths.request_cache)
     finalize_arm(paths)
     initial = (paths.input_dir / "manifest.json").read_bytes()
-    result = relabel(src, dst, arm="pilot", n_simulated=500)
+    def stop(*args, **kwargs):
+        raise RuntimeError("simulated interruption")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(validation_outcomes, "_write_draw", stop)
+        with pytest.raises(RuntimeError, match="simulated interruption"):
+            relabel(src, dst, arm="pilot", n_simulated=500)
+        assert not list((dst / "pilot").rglob("corpus.json"))
+        assert not (dst / "pilot" / "manifest.json").exists()
+        with pytest.raises(RuntimeError, match="projection size"):
+            relabel(src, dst, arm="pilot", n_simulated=501, resume=True)
+    result = relabel(src, dst, arm="pilot", n_simulated=500, resume=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(validation_outcomes, "_write_draw", stop)
+        assert result == relabel(src, dst, arm="pilot", n_simulated=500, resume=True)
+        with pytest.raises(RuntimeError, match="fresh"):
+            relabel(src, dst, arm="pilot", n_simulated=500)
+
     assert result["cohorts"] and initial == (paths.input_dir / "manifest.json").read_bytes()
     new = arm_paths("pilot", dst)
     verify_arm(new)
@@ -217,6 +270,9 @@ def test_continuous_writer_free_pilot(tmp_path, monkeypatch):
         np.testing.assert_allclose(t.true_y1 - t.true_y0, t.true_ite)
     with pytest.raises(RuntimeError, match="unsealed"):
         relabel(src, tmp_path / "blocked", arm="test_iid")
+    (oracle / "d00.json").write_bytes(b"{}")
+    with pytest.raises(RuntimeError, match="Damaged"):
+        relabel(src, dst, arm="pilot", n_simulated=500, resume=True)
     (src / "SEALED").touch()
     with pytest.raises(RuntimeError, match="unsealed"):
         relabel(src, tmp_path / "blocked", arm="pilot")

@@ -214,6 +214,7 @@ class HeldoutInputReader:
         allow_sealed: bool = False,
         include_prefixes: Sequence[str] = (),
         include_standard: bool = True,
+        cache_one_corpus: bool = False,
     ) -> None:
         """``include_standard`` keeps the designed draws (every name that is not a
         program draw); ``include_prefixes`` adds the program draws whose names start
@@ -224,6 +225,7 @@ class HeldoutInputReader:
         self.allow_sealed = bool(allow_sealed)
         self.include_prefixes = tuple(str(p) for p in include_prefixes)
         self.include_standard = bool(include_standard)
+        self.cache_one_corpus = bool(cache_one_corpus)
         self.hashes: dict[str, str] = {}
         self._frozen = False
         self._manifests: dict[str, dict[str, Any]] = {}
@@ -247,6 +249,8 @@ class HeldoutInputReader:
         """``(factory, kwargs)`` that rebuild this reader in a worker process."""
 
         kwargs: dict[str, Any] = {"root": str(self.root), "arms": list(self.arms), "allow_sealed": self.allow_sealed}
+        if self.cache_one_corpus:
+            kwargs["cache_one_corpus"] = True
         if self.include_prefixes or not self.include_standard:
             kwargs.update(include_prefixes=list(self.include_prefixes), include_standard=self.include_standard)
         return ("oci.evaluation.heldout_data:HeldoutInputReader", kwargs)
@@ -268,6 +272,9 @@ class HeldoutInputReader:
         """Close the reader; oracle data may load only after this."""
 
         self._frozen = True
+        if self.cache_one_corpus:
+            self._patients.clear()
+            self._tabular.clear()
         return dict(self.hashes)
 
     def _read_raw(self, path: Path) -> bytes:
@@ -437,6 +444,8 @@ class HeldoutInputReader:
     def patients(self, arm: str, generator: str, corpus: str) -> pd.DataFrame:
         key = f"{arm}/{generator}/{corpus}"
         if key not in self._patients:
+            if self.cache_one_corpus:
+                self._patients.clear()
             data = self._read_checked(arm, f"{generator}/{corpus}/patients.parquet")
             frame = pd.read_parquet(io.BytesIO(data))
             _check_columns(frame.columns, f"{key}/patients.parquet")
@@ -457,6 +466,8 @@ class HeldoutInputReader:
         """Optional pre-structured baseline patient table (``tabular.parquet``), manifest-checked."""
         key = f"{arm}/{generator}/{corpus}"
         if key not in self._tabular:
+            if self.cache_one_corpus:
+                self._tabular.clear()
             rel = f"{generator}/{corpus}/{TABULAR_SIDECAR_FILE}"
             if rel not in self._manifests[arm].get("files", {}):
                 self._tabular[key] = (None, ())

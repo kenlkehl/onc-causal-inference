@@ -18,9 +18,10 @@ def designs(config, index=0, *, generator_code=0):
         raise ExportError(str(exc)) from exc
 
 
-def relabel(source_root, output_root, *, arm="validation", config_path=DEFAULT_DESIGN, n_simulated=200_000):
+def relabel(source_root, output_root, *, arm="validation", config_path=DEFAULT_DESIGN, n_simulated=200_000,
+            jobs=1, resume=False):
     return _relabel(source_root, output_root, endpoint="continuous", designs=designs, arm=arm,
-                    config_path=config_path, n_simulated=n_simulated)
+                    config_path=config_path, n_simulated=n_simulated, jobs=jobs, resume=resume)
 
 
 if __name__ == "__main__":
@@ -29,4 +30,6 @@ if __name__ == "__main__":
     parser.add_argument("--output-root", required=True)
     parser.add_argument("--arm", choices=("pilot", "validation"), default="validation")
     parser.add_argument("--config-path", default=DEFAULT_DESIGN, type=Path)
+    parser.add_argument("--jobs", type=int, default=1, help="Concurrent patient worlds")
+    parser.add_argument("--resume", action="store_true", help="Verify and reuse completed corpora")
     print(json.dumps(relabel(**vars(parser.parse_args()))))

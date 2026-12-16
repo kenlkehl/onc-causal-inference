@@ -30,11 +30,15 @@ The following commands require the completed validation manifest and its matchin
 ```bash
 python -m heldout_bench.continuous \
   --source-root artifacts/heldout_2026-12-09 \
-  --output-root artifacts/heldout_continuous
+  --output-root artifacts/heldout_continuous --jobs 3 --resume
 python -m oci.evaluation.continuous_validation score --references-only \
   --source multimodal --input-root artifacts/heldout_continuous \
-  --output-root artifacts/continuous_multimodal_references
+  --output-root artifacts/continuous_multimodal_references --jobs 3 --resume
 ```
+
+Rerun either command with `--resume` after an interruption. Label generation rechecks the source manifest, patient worlds, design and code, then verifies the files in each completed corpus. It repeats unfinished corpora without contacting a writer. Keep the hidden `.relabel-validation` directory beside the exported arm. Scoring checks its input and method settings, code and bootstrap size before reusing predictions. Choose a fresh destination when those inputs change.
+
+`--jobs` controls the number of simultaneous label workers or CPU reference fits. Workers can each hold a large patient table in memory. Reduce this value if memory is tight and limit BLAS and OpenMP to one thread per worker. PFN methods run one at a time.
 
 The [tabular](../benchmarks/continuous_tabular_methods.json) and [multimodal](../benchmarks/continuous_multimodal_methods.json) methods files specify arm means, cross-validated ridge regressions per arm and gradient-boosted trees per arm. Boosting is the designated comparator. All fit on the context. The adjusted multimodal comparators use structured summaries and text features learned on the same context. Once the specified checkpoints are available, omit `--references-only` and choose new output directories.
 
