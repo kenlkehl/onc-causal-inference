@@ -998,6 +998,7 @@ class SparseTabularCausalPFN(nn.Module):
     def __init__(self, cfg: TabularModelConfig = TabularModelConfig()):
         super().__init__()
         self.cfg = cfg
+        self.trained_survival_estimand: str | None = None
         c_dim = cfg.col_dim
         s_dim = cfg.study_width
         v3 = bool(cfg.use_v3_solver_basis)
@@ -1428,6 +1429,43 @@ class SparseTabularCausalPFN(nn.Module):
         stats = torch.stack([z_rob / 5.0, abs_z / 5.0, torch.log1p(abs_z), corr_ab], dim=-1)
         return stats * p_valid.unsqueeze(-1)
 
+    @classmethod
+    def from_checkpoint(cls, saved: dict, device, *, multimodal: bool = False):
+        """Restore the head and the time-to-event target recorded in its training prior."""
+        config, weights = ("tabular_model", "tabular_weights") if multimodal else ("model", "weights")
+        head = cls(TabularModelConfig(**saved[config])).to(device)
+        head.load_state_dict(saved[weights], strict=True)
+        # Raw weights and legacy checkpoints may carry no training prior. The
+        # size of the embedding alone cannot tell us which endpoint was trained.
+        prior = saved.get("prior")
+        if isinstance(prior, dict) and prior.get("survival_outcome_prob", 0.0) > 0:
+            head.trained_survival_estimand = prior.get("survival_estimand")
+        return head
+
+    def check_outcome_type(self, otype: str) -> None:
+        """Check a canonical endpoint against the loaded checkpoint before predicting."""
+        if otype == "survival" and self.trained_survival_estimand == "rmst":
+            raise ValueError(
+                "This checkpoint was trained for RMST. The survival, tte, time_to_event and "
+                "cox options request log hazard ratios. Use --outcome-type rmst with "
+                "--horizon-days or supply a checkpoint trained for log hazard ratios."
+            )
+        if otype == "rmst":
+            if self.trained_survival_estimand == "log_hr":
+                raise ValueError(
+                    "This checkpoint was trained for log hazard ratios. "
+                    "RMST requires an RMST checkpoint."
+                )
+            if not self.cfg.enable_rmst:
+                raise ValueError("RMST requires an RMST checkpoint")
+        if otype != "binary" and not self.cfg.enable_multi_outcome:
+            warnings.warn(
+                f"Requested {otype} with multi-outcome conditioning disabled. "
+                "A binary checkpoint has no trained endpoint-specific embeddings. "
+                "Use a checkpoint trained for this outcome before interpreting the predictions.",
+                stacklevel=3,
+            )
+
     def condition(
         self,
         X_ctx: torch.Tensor,
@@ -1453,15 +1491,7 @@ class SparseTabularCausalPFN(nn.Module):
             otype, t_f, y_raw, ev_f = validate_context_outcome(
                 t_ctx, y_ctx, outcome_type=outcome_type, event=event_ctx
             )
-            if otype == "rmst" and not self.cfg.enable_rmst:
-                raise ValueError("RMST requires an RMST checkpoint")
-            if otype != "binary" and not self.cfg.enable_multi_outcome:
-                warnings.warn(
-                    f"Requested {otype} with multi-outcome conditioning disabled. "
-                    "A binary checkpoint has no trained endpoint-specific embeddings. "
-                    "Use a checkpoint trained for this outcome before interpreting the predictions.",
-                    stacklevel=2,
-                )
+            self.check_outcome_type(otype)
             n_ctx, p = X_ctx.shape
             y_km_arm = y_raw
             if otype == "rmst":

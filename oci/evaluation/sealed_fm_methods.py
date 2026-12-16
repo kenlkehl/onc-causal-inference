@@ -501,14 +501,13 @@ def load_tabular_pfn(run_dir: str | Path, checkpoint: str, device: str):
 
     import torch
 
-    from oci.tabular_pfn.model import SparseTabularCausalPFN, TabularModelConfig
+    from oci.tabular_pfn.model import SparseTabularCausalPFN
 
     if checkpoint not in ("final", "best"):
         raise ValueError("checkpoint must be 'final' (checkpoint.pt) or 'best' (best_checkpoint.pt)")
     path = _resolve(run_dir) / ("checkpoint.pt" if checkpoint == "final" else "best_checkpoint.pt")
     saved = torch.load(path, map_location="cpu", weights_only=False)
-    model = SparseTabularCausalPFN(TabularModelConfig(**saved["model"])).to(device)
-    model.load_state_dict(saved["weights"], strict=True)
+    model = SparseTabularCausalPFN.from_checkpoint(saved, device)
     model.eval()
     return model, saved, path
 

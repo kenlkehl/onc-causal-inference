@@ -228,6 +228,10 @@ def test_writer_free_relabel(tmp_path, monkeypatch):
 
 
 def test_tabular_cli_horizon_and_model_guard(tmp_path):
+    from dataclasses import asdict
+    from oci.tabular_pfn.training import load_tabular_run
+    from oci.evaluation.sealed_fm_methods import load_tabular_pfn
+
     import pyarrow as pa
     import pyarrow.parquet as pq
     from oci.tabular_pfn.cli import predict_tabular
@@ -242,6 +246,19 @@ def test_tabular_cli_horizon_and_model_guard(tmp_path):
     pq.write_table(pa.table({col: val[:7] for col, val in data.items()}), query)
     model = SparseTabularCausalPFN(_small_multi_cfg(enable_rmst=True))
     path = tmp_path / "pred.parquet"
+    saved = {
+        "model": asdict(model.cfg),
+        "weights": model.state_dict(),
+        "prior": {"survival_outcome_prob": 0.25, "survival_estimand": "rmst"},
+    }
+    torch.save(saved, tmp_path / "checkpoint.pt")
+    model, _ = load_tabular_run(tmp_path)
+    evaluation_head, _, _ = load_tabular_pfn(tmp_path, "final", "cpu")
+    for restored in (model, evaluation_head):
+        for alias in ("survival", "time_to_event", "time-to-event", "tte", "cox"):
+            with pytest.raises(ValueError, match="--outcome-type rmst.*--horizon-days"):
+                predict_tabular(restored, ctx, query, path, outcome_type=alias)
+            assert not path.exists()
     with pytest.raises(ValueError, match="horizon"):
         predict_tabular(model, ctx, query, path, outcome_type="rmst")
     predict_tabular(model, ctx, query, path, outcome_type="rmst", horizon_days=365.)
@@ -250,6 +267,44 @@ def test_tabular_cli_horizon_and_model_guard(tmp_path):
     assert (frame[["rmst_control_sd_days", "rmst_treated_sd_days"]] > 0.).all().all()
     assert frame.rmst_control_days.between(1., 365).all()
     np.testing.assert_allclose(frame.rmst_difference_days, frame.rmst_treated_days - frame.rmst_control_days)
+
+
+def test_checkpoint_uses_recorded_estimand_even_with_both_embeddings(tmp_path):
+    from dataclasses import asdict
+    from oci.tabular_pfn.training import load_tabular_run
+
+    model = SparseTabularCausalPFN(_small_multi_cfg(enable_rmst=True))
+    saved = {"model": asdict(model.cfg), "weights": model.state_dict()}
+    # Legacy weight files do not identify a trained estimand.
+    torch.save(saved, tmp_path / "checkpoint.pt")
+    legacy, _ = load_tabular_run(tmp_path)
+    legacy.check_outcome_type("survival")
+    legacy.check_outcome_type("rmst")
+    saved["prior"] = {"survival_outcome_prob": 0.25, "survival_estimand": "log_hr"}
+    torch.save(saved, tmp_path / "best_checkpoint.pt")
+    loaded, _ = load_tabular_run(tmp_path, prefer_best=True)
+    for name in ("binary", "continuous", "survival"):
+        loaded.check_outcome_type(name)
+    with pytest.raises(ValueError, match="trained for log hazard ratios"):
+        loaded.check_outcome_type("rmst")
+
+
+def test_multimodal_checkpoint_rejects_untrained_log_hr_on_both_paths(tmp_path):
+    from oci.longitudinal import multimodal_pfn as mm
+    from tests.test_multi_outcome_and_hints import _make_mm_checkpoint
+
+    run, model, _ = _make_mm_checkpoint(tmp_path, rmst=True)
+    prior = PriorConfig(survival_outcome_prob=0.25, survival_estimand="rmst")
+    mm.save_multimodal_pfn_checkpoint(run / "checkpoint.pt", model, None, None, 5, {}, prior)
+    restored, _ = mm.load_multimodal_pfn_run(run)
+    x, z = torch.randn(20, 4), torch.randn(20, 4)
+    arm, time = torch.arange(20) % 2, torch.ones(20)
+    args = {"outcome_type": "tte", "event_ctx": torch.ones_like(time)}
+    with pytest.raises(ValueError, match="trained for RMST"):
+        restored.tabular_head.condition(x, arm, time, **args)
+    with pytest.raises(ValueError, match="trained for RMST"):
+        restored._condition_and_query_hybrid(x, z, arm, time, x[:2], z[:2], **args)
+    restored.tabular_head.check_outcome_type("rmst")
 
 
 def test_rmst_conditional_working_time_with_correct_ph_score_and_no_events():

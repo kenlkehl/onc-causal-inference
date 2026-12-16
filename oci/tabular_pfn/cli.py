@@ -690,7 +690,10 @@ def main(argv=None):
     p_pred.add_argument(
         "--outcome-type",
         default="binary",
-        help="Outcome type: binary, continuous, rmst or survival (aliases: time_to_event, tte, cox).",
+        help=(
+            "Choose binary, continuous or rmst (requires --horizon-days for the mixed preset). "
+            "The survival option and aliases time_to_event, tte and cox request log hazard ratios."
+        ),
     )
     p_pred.add_argument("--horizon-days", type=float, help="Pre-specified RMST horizon in days")
     p_pred.add_argument("--time-col", default=None, help="Follow-up time column for survival outcomes (default: event_time).")

@@ -2036,17 +2036,7 @@ class MultimodalTabularPFN(nn.Module):
             otype, t_f, y_raw, ev_f = validate_context_outcome(
                 t_ctx, y_ctx, outcome_type=outcome_type, event=event_ctx
             )
-            if otype == "rmst" and not cfg.enable_rmst:
-                raise ValueError("RMST requires an RMST checkpoint")
-            if otype != "binary" and not cfg.enable_multi_outcome:
-                import warnings
-
-                warnings.warn(
-                    f"Requested {otype} with multi-outcome conditioning disabled. "
-                    "A binary checkpoint has no trained endpoint-specific embeddings. "
-                    "Use a checkpoint trained for this outcome before interpreting the predictions.",
-                    stacklevel=2,
-                )
+            head.check_outcome_type(otype)
             n_ctx, p_exp = X_exp_ctx.shape
             d_l = Z_ctx.shape[1]
             p = p_exp + d_l
@@ -3496,9 +3486,7 @@ def load_multimodal_pfn_run(
         raise FileNotFoundError(f"Checkpoint {ckpt_path} has no valid backbone_path")
     backbone, tokenizer = _load_frozen_backbone(bpath, device)
 
-    tab_cfg = TabularModelConfig(**saved["tabular_model"])
-    tab_head = SparseTabularCausalPFN(tab_cfg).to(device)
-    tab_head.load_state_dict(saved["tabular_weights"], strict=True)
+    tab_head = SparseTabularCausalPFN.from_checkpoint(saved, device, multimodal=True)
 
     raw_model_cfg = saved.get("multimodal_pfn")
     if raw_model_cfg is None:
@@ -6378,7 +6366,10 @@ def _build_parser(train_defaults: dict | None = None) -> argparse.ArgumentParser
     pred.add_argument(
         "--outcome-type",
         default="binary",
-        help="Outcome type: binary, continuous, rmst or survival (aliases: time_to_event, tte, cox).",
+        help=(
+            "Choose binary, continuous or rmst (requires --horizon-days for the mixed preset). "
+            "The survival option and aliases time_to_event, tte and cox request log hazard ratios."
+        ),
     )
     pred.add_argument("--treatment-col", default="treatment_indicator")
     pred.add_argument("--outcome-col", default="outcome_indicator")

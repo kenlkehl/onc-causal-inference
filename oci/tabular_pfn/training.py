@@ -465,9 +465,7 @@ def load_tabular_run(
     if not prefer_best or not ckpt_path.is_file():
         ckpt_path = run_dir / "checkpoint.pt"
     saved = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    cfg = TabularModelConfig(**saved["model"])
-    model = SparseTabularCausalPFN(cfg).to(device)
-    model.load_state_dict(saved["weights"], strict=True)
+    model = SparseTabularCausalPFN.from_checkpoint(saved, device)
     model.eval()
     return model, saved
 

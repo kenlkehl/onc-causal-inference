@@ -21,6 +21,15 @@ Positive benefit favors treatment. The oracle conditions on the simulator's full
 
 For the training prior, programs with exactly equal arm means keep a zero effect. For source studies marked as having a homogeneous effect with a nonzero contrast, a fair coin chooses between an exact zero and a common nonzero log-hazard shift with random sign and magnitude from 0.15 to 0.80. Under exponential and Weibull hazards this gives a constant hazard ratio. Under piecewise laws the same shift applies across patients within each time segment, with the specified temporal pattern. Baseline prognosis can change the number of days gained even when all patients have the same hazard ratio. Each draw measures heterogeneity and the null flag in days. Variable roles describe the equations. A prognostic variable earns a modifier label only if it also enters the treatment coefficient. For a common coefficient, overlapping predictors retain their assignment and prognostic roles.
 
+“Common” describes variation across patients. “Proportional” describes constancy over time for a given patient. In a Round 1 prior check, 96 of 374 simulated survival studies had zero treatment effect. The 278 remaining studies split as follows.
+
+| Hazard ratio between treatments | Constant over time | Varies over time |
+|---|---:|---:|
+| Common across patients | 12 | 25 |
+| Varies across patients | 99 | 142 |
+
+For example, if treatment has no effect before day 120 and halves every patient's hazard thereafter, its hazard ratio is common across patients and varies over time. A common ratio still allows patients to have different baseline hazards. The counts come from the [audit sample](audit_response_2026-12-16.md#checks-on-the-round-1-prior) at three context sizes.
+
 Covariate-dependent dropout uses up to four observed baseline features after centering and scaling, with missing measurements contributing zero. Synthetic training calibrates the scores when constructing the study. Tabular validation calibrates them on 1,024 independent patients from the same program and aligns columns by name. Record-based training uses visible utilization and can use structured event counts when notes are absent.
 
 [The validation design](../benchmarks/rmst_validation.json) crosses 180, 365 and 730 days with the five event patterns and five follow-up processes. These cover complete observation to the horizon, staggered administrative cutoff, independent dropout, arm-dependent dropout and dropout depending on arm and recorded baseline features. Each three-draw block covers all horizons. A complete cycle covers 75 combinations. Shorter schedules sample a subset. Draws at different horizons generally represent different studies.
@@ -117,7 +126,7 @@ For the adjusted reference methods, both endpoint commands can use the same opti
 
 Once trained weights are available, omit `--references-only` and choose new output roots. The runner freezes and checks prediction digests before reading oracle labels. `by_horizon_days.json` summarizes the configured methods on primary draws. Inspect `cate_rmse`, `ate_bias` and `risk_rmse` in days alongside rank correlation. `risk_rmse` combines the two arm-mean errors. `cohorts.jsonl` also includes diagnostic references, event pattern, hazard effect structure, query-effect standard deviation in days, censoring and arm-specific counts and fractions reaching the horizon. Zero and oracle-constant references are diagnostics. The oracle constant uses hidden truth.
 
-With trained weights, the tabular and multimodal prediction commands accept `--outcome-type rmst --horizon-days 365 --time-col event_time --event-col event_indicator` for follow-up in days. The output columns include `rmst_control_days`, `rmst_treated_days`, `rmst_difference_days`, `rmst_control_sd_days`, `rmst_treated_sd_days` and `horizon_days`.
+With trained weights, the tabular and multimodal prediction commands accept `--outcome-type rmst --horizon-days 365 --time-col event_time --event-col event_indicator` for follow-up in days. The `survival` option and its aliases `time_to_event`, `tte` and `cox` select a separate log hazard ratio estimator. The mixed preset trains its time-to-event examples on RMST only. The checkpoint loaders check the recorded training target when available and reject a mismatch. Raw weights without that metadata cannot provide this check. The RMST output columns include `rmst_control_days`, `rmst_treated_days`, `rmst_difference_days`, `rmst_control_sd_days`, `rmst_treated_sd_days` and `horizon_days`.
 
 ## Interpreting Round 1
 

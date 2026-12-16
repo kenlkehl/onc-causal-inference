@@ -83,6 +83,9 @@ time-to-event studies, the model estimates [restricted mean survival time
 (RMST)](docs/rmst_training_and_validation.md) under each treatment. At a
 one-year horizon, a prediction of 290 days under B and 270 under A means an
 estimated gain of 20 days in the first year for patients with this profile.
+The treatment effect can change over time. To estimate remaining time after
+early censoring, the model uses a Cox approximation as one input. For this
+one-year prediction, use `--outcome-type rmst --horizon-days 365`.
 
 ### How do we know what transfers?
 
