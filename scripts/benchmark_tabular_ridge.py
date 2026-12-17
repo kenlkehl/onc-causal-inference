@@ -147,12 +147,15 @@ def _measure(net, data, n, kind, train, precision, attention):
                 raise ValueError("Nonfinite training loss")
             del loss, pairs, mem, scale, out, prop
             torch.cuda.synchronize()
+            with_query = torch.cuda.max_memory_allocated()
             torch.cuda.reset_peak_memory_stats()
             start = time.perf_counter()
             torch.autograd.backward(*zip(*vjp, strict=True))
             torch.cuda.synchronize()
             backward = time.perf_counter() - start
             peak = max(peak, torch.cuda.max_memory_allocated())
+        else:
+            with_query = torch.cuda.max_memory_allocated()
     if not torch.isfinite(preds).all():
         raise ValueError("Nonfinite prediction")
     grad = torch.cat([p.grad.flatten() for p in net.parameters() if p.grad is not None]) if train else None
@@ -164,6 +167,7 @@ def _measure(net, data, n, kind, train, precision, attention):
         "backward": backward,
         "peak_GiB": peak / 2**30,
         "forward_peak_GiB": forward_peak / 2**30,
+        "including_query_peak_GiB": max(peak, with_query) / 2**30,
         **{k: sum(a.elapsed_time(b) for a, b in pairs) / 1000 for k, pairs in events.items()},
     }
     return metrics, preds.detach(), None if grad is None else grad.cpu()
@@ -263,12 +267,19 @@ def main():
     prior = tr.saved_prior_config(state)
     if prior.library_path and tr._prior_library_sha256(prior) != state["prior_library_sha256"]:
         raise ValueError("Expected the checkpoint's own library")
-    use_bf16 = args.attention_precision == "auto" and torch.cuda.is_bf16_supported()
+    dtypes = {}
+    for mode in args.modes:
+        use_bf16 = torch.cuda.is_bf16_supported() and (
+            args.attention_precision == "auto"
+            or (args.attention_precision == "fp32_eval" and mode == "train")
+        )
+        dtypes[mode] = "bf16" if use_bf16 else "fp32"
     report = dict(
         torch=torch.__version__, gpu=torch.cuda.get_device_name(), step=state["step"],
         checkpoint_sha256=_sha(args.checkpoint), model_sha256=_sha(tabular.__file__),
         solver_sha256=_sha(ridge.__file__), benchmark_sha256=_sha(__file__),
-        attention_precision=args.attention_precision, dtype="bf16" if use_bf16 else "fp32",
+        attention_precision=args.attention_precision, mode_dtypes=dtypes,
+        dtype=next(iter(dtypes.values())) if len(set(dtypes.values())) == 1 else "by_mode",
         checkpoint_ridge=net.cfg.ridge_precision, checkpoint_attention=net.cfg.attention_precision,
         warmups=args.warmup, repeats=args.repeats, cells=[],
     )

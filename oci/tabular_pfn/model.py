@@ -68,10 +68,11 @@ NUM_ROLES = len(ROLE_NAMES)
 
 
 LOO_MODES = ("clamp_legacy", "exact")
-ATTENTION_PRECISIONS = ("auto", "fp32")
+ATTENTION_PRECISIONS = ("auto", "fp32", "fp32_eval")
 ATTENTION_PRECISION_HELP = (
     "Study attention arithmetic. 'auto' uses BF16 on supported CUDA devices. "
-    "'fp32' disables BF16 autocast for the tabular study layers."
+    "'fp32' keeps the study layers in FP32. 'fp32_eval' uses auto during training "
+    "and FP32 for evaluation and prediction."
 )
 RIDGE_PRECISIONS = ("original", "mixed")
 RIDGE_PRECISION_HELP = (
@@ -1277,9 +1278,15 @@ class SparseTabularCausalPFN(nn.Module):
             )
             self.cfg = cfg
 
+    def _fp32_attention(self) -> bool:
+        policy = self.cfg.attention_precision
+        return policy == "fp32" or (
+            policy == "fp32_eval" and (not self.training or torch.is_inference_mode_enabled())
+        )
+
     def _use_bf16(self, device: torch.device) -> bool:
         return (
-            self.cfg.attention_precision == "auto"
+            not self._fp32_attention()
             and device.type == "cuda"
             and torch.cuda.is_bf16_supported()
         )
@@ -1446,6 +1453,9 @@ class SparseTabularCausalPFN(nn.Module):
                 out[2 * n + start:2 * n + end].copy_(self._assemble_propensity_queries(slots, scale))
         return out
 
+    def _tile_attention(self, tensor):
+        return self._fp32_attention() and tensor.numel() > _ATTENTION_TILE
+
     def _context_attention(self, context, *, checkpoint_layers):
         """Build one memory per layer, with bounded FP32 feed-forward workspaces.
 
@@ -1459,7 +1469,7 @@ class SparseTabularCausalPFN(nn.Module):
             return fn(*args)
 
         n, slots, width = context.shape
-        tiled = self.cfg.attention_precision == "fp32" and context.numel() > _ATTENTION_TILE
+        tiled = self._tile_attention(context)
         rows = max(1, _ATTENTION_TILE // (slots * width))
         columns = max(1, _ATTENTION_TILE // (n * width))
         memories = []
@@ -1520,8 +1530,17 @@ class SparseTabularCausalPFN(nn.Module):
             arm_pooled, prop_pooled = pooled[:2 * n_q], pooled[2 * n_q:]
         else:
             slots = self._build_patient_slots(X, X2, M, mem, X_sat=X_sat, M_c=M_c)
-            arm_pooled = self._attend_queries(self._assemble_arm_queries(slots, scale), mem.attn_memories)
-            prop_pooled = self._attend_queries(self._assemble_propensity_queries(slots, scale), mem.attn_memories)
+            memories = mem.attn_memories
+            if memories and self._tile_attention(memories[0]) and 3 * slots.numel() <= _ATTENTION_TILE:
+                # Query rows only attend to context. Share key/value projections
+                # across the two treatments and propensity when the rows fit.
+                q = torch.cat((self._assemble_arm_queries(slots, scale),
+                               self._assemble_propensity_queries(slots, scale)))
+                pooled = self._attend_queries(q, memories)
+                arm_pooled, prop_pooled = pooled[:2 * n_q], pooled[2 * n_q:]
+            else:
+                arm_pooled = self._attend_queries(self._assemble_arm_queries(slots, scale), memories)
+                prop_pooled = self._attend_queries(self._assemble_propensity_queries(slots, scale), memories)
         return self.head(arm_pooled).reshape(n_q, 2, -1), self.propensity_head(prop_pooled).squeeze(-1)
 
     def _attend_queries(self, queries, attn_memories):
@@ -1529,7 +1548,23 @@ class SparseTabularCausalPFN(nn.Module):
         with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_bf16):
             for layer, memory in zip(self.study_layers, attn_memories, strict=True):
                 queries = layer.slot_mix(queries)
-                queries = layer.sample_mix(queries, memory)
+                if not self._tile_attention(memory):
+                    queries = layer.sample_mix(queries, memory)
+                    continue
+
+                # A small query can still retain projected keys and values
+                # for every context patient in every layer until backward.
+                # Recompute those projections one slot block at a time.
+                _, n, width = memory.shape
+                columns = max(1, _ATTENTION_TILE // (n * width))
+                parts = zip(queries.split(columns, 1), memory.split(columns), strict=True)
+                blocks = []
+                for q, m in parts:
+                    if torch.is_grad_enabled():
+                        blocks.append(checkpoint(layer.sample_mix, q, m, use_reentrant=False))
+                    else:
+                        blocks.append(layer.sample_mix(q, m))
+                queries = torch.cat(blocks, dim=1)
         return queries[:, -1, :].float()
 
     @staticmethod

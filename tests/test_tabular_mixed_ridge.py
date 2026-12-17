@@ -302,11 +302,86 @@ def test_fp32_attention_blocking_respects_axes_and_gradient():
             torch.testing.assert_close(x, y, atol=5e-5, rtol=1e-4)
 
 
-def test_fork_preserves_optimizer_history_and_resume(tmp_path):
+@pytest.mark.parametrize("patients", [3, 12])
+def test_fp32_bounded_queries_preserve_treatment_and_propensity_gradients(patients):
+    from types import SimpleNamespace
+
+    torch.manual_seed(7112)
+    net = tabular.SparseTabularCausalPFN(_tiny(attention_precision="fp32")).train()
+    context = torch.randn(41, 9, 32, requires_grad=True)
+    slots = torch.randn(patients, 8, 32, requires_grad=True)
+    scale = tabular.ArmScale.from_context(torch.arange(41) % 2, (torch.arange(41) // 3) % 2)
+    probe = torch.randn(patients, 35)
+    state = (context, slots, *net.study_layers.parameters(), *net.outcome_token.parameters())
+    # Three patients fit as one joint arm + propensity query. Twelve use two passes.
+    cap = 41 * 2 * 32
+
+    def run(tiled):
+        with (
+            patch.object(tabular, "_ATTENTION_TILE", cap if tiled else 10**6),
+            patch.object(net, "_build_patient_slots", return_value=slots),
+            patch.object(net, "_attend_queries", wraps=net._attend_queries) as attend,
+            patch.object(tabular, "checkpoint", wraps=tabular.checkpoint) as recompute,
+        ):
+            mem = SimpleNamespace(
+                host_context=None,
+                attn_memories=net._context_attention(context, checkpoint_layers=False),
+            )
+            y, prop = net._query_attention(slots, None, None, mem, None, None, scale)
+            v = torch.cat((y.flatten(1), prop[:, None]), dim=1)
+            assert attend.call_count == (1 if tiled and patients == 3 else 2)
+            if tiled and torch.is_grad_enabled():
+                assert recompute.call_count == 5 * len(net.study_layers) * attend.call_count
+                for call in recompute.call_args_list:
+                    assert call.args[2].numel() <= cap
+                    assert call.args[2].shape[1] == len(context)
+            else:
+                recompute.assert_not_called()
+            if not torch.is_grad_enabled():
+                return v
+            return v.detach(), torch.autograd.grad((v * probe).sum(), state)
+
+    ref, ref_grad = run(False)
+    got, gradients = run(True)
+    torch.testing.assert_close(got, ref, rtol=1e-5, atol=4e-6)
+    for actual, expected in zip(gradients, ref_grad, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=1e-4, atol=5e-5)
+    with torch.inference_mode():
+        net.eval()
+        torch.testing.assert_close(run(True), run(False), rtol=1e-5, atol=4e-6)
+
+
+def test_fp32_eval_selects_attention_math_and_workspace_together():
+    net = tabular.SparseTabularCausalPFN(_tiny(attention_precision="fp32_eval"))
+    tensor = torch.zeros((1, 2, 3))
+    device = torch.device("cuda")
+    with (
+        patch.object(tabular, "_ATTENTION_TILE", 1),
+        patch.object(torch.cuda, "is_bf16_supported", return_value=True),
+    ):
+        for _ in range(2):
+            net.train()
+            assert net._use_bf16(device)
+            assert not net._tile_attention(tensor)
+            with torch.inference_mode():
+                assert not net._use_bf16(device)
+                assert net._tile_attention(tensor)
+            assert net._use_bf16(device)
+            net.eval()
+            assert not net._use_bf16(device)
+            assert net._tile_attention(tensor)
+        net.train()
+        assert not net._use_bf16(torch.device("cpu"))
+        with patch.object(torch.cuda, "is_bf16_supported", return_value=False):
+            assert not net._use_bf16(device)
+
+
+@pytest.mark.parametrize("attention", ["fp32", "fp32_eval"])
+def test_fork_preserves_optimizer_history_and_resume(tmp_path, attention):
     import json
 
     from oci.tabular_pfn.prior import PriorConfig
-    from oci.tabular_pfn.training import file_sha256, run_tabular_training
+    from oci.tabular_pfn.training import file_sha256, load_tabular_run, run_tabular_training
     from scripts.fork_tabular_precision import fork
 
     source, dest = tmp_path / "origin", tmp_path / "continuation"
@@ -322,7 +397,7 @@ def test_fork_preserves_optimizer_history_and_resume(tmp_path):
     }))
     original = file_sha256(source / "checkpoint.pt")
     old = torch.load(source / "checkpoint.pt", map_location="cpu", weights_only=False)
-    options = dict(ridge_precision="mixed", attention_precision="fp32")
+    options = dict(ridge_precision="mixed", attention_precision=attention)
     info = fork(source, dest, **options)
     assert info["source_sha256"]["checkpoint.pt"] == original
     assert info["after_step"] == 2 and info["new"] == options
@@ -337,7 +412,11 @@ def test_fork_preserves_optimizer_history_and_resume(tmp_path):
     continued = torch.load(dest / "checkpoint.pt", map_location="cpu", weights_only=False)
     assert continued["step"] == 3
     assert continued["settings"]["precision_changes"] == [info]
-    assert continued["model"]["attention_precision"] == "fp32"
+    assert continued["model"]["attention_precision"] == attention
+    net, _ = load_tabular_run(dest)
+    assert not net.training and net._fp32_attention()
+    assert net.cfg.ridge_precision == "mixed"
+    assert net.train()._fp32_attention() == (attention == "fp32")
     assert max(s["step"] for s in continued["optimizer"]["state"].values()) == 3
     assert (dest / "metrics.jsonl").read_bytes().startswith((source / "metrics.jsonl").read_bytes())
     assert file_sha256(source / "checkpoint.pt") == original

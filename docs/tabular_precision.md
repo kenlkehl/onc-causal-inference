@@ -10,23 +10,42 @@ same shapes under all these settings.
 | Option | Choices | Scope |
 | --- | --- | --- |
 | `--ridge-precision` | `original`, `mixed` | Cross-validated ridge fits in the tabular head, including the head used by the multimodal model |
-| `--attention-precision` | `auto`, `fp32` | Tabular study layers, both context and query attention, including streamed prediction |
+| `--attention-precision` | `auto`, `fp32`, `fp32_eval` | Tabular study layers, both context and query attention, including streamed prediction |
 
-The `auto` policy uses BF16 autocast where supported on CUDA. The `fp32`
-policy keeps the study layers in single precision and partitions large
-workspaces across independent patients or feature slots. Every sample
-attention calculation still sees all context patients. These options leave
-the text and longitudinal encoders’ precision settings alone.
+Choose the attention policy to match the use of the model.
+
+| Policy | Training | Evaluation and prediction |
+| --- | --- | --- |
+| `auto` | BF16 on supported CUDA devices | Same as training |
+| `fp32_eval` | BF16 on supported CUDA devices | FP32 |
+| `fp32` | FP32 | FP32 |
+
+The BF16 path uses autocast for the tabular study layers. Devices without
+BF16 support use FP32. For `fp32_eval`, both `model.eval()` and PyTorch
+inference mode select FP32. The evaluation and prediction commands set
+evaluation mode. A frozen multimodal head in evaluation mode also uses FP32.
+Switching back to `model.train()` outside inference mode restores training
+arithmetic. The policy leaves the optimizer and model parameter storage intact.
+
+The explicit FP32 path partitions large workspaces across independent
+patients or feature slots. Every sample
+attention calculation still sees all context patients. For large contexts,
+the model also shares the context projections across treatment and
+propensity queries when they fit together. During training it recomputes
+one block of projections at a time in the backward pass. Otherwise two
+copies of all projected keys and values can exceed a GPU’s memory even
+for a small batch of queries. The text and longitudinal encoders keep
+their own precision settings.
 
 ## Use the settings
 
-For new training with the mixed solver and FP32 attention, use a fresh
-directory. On one GPU replace the torchrun prefix with `python -m`.
+For mixed ridge, BF16 training attention and FP32 evaluation and prediction,
+use a fresh directory. On one GPU replace the torchrun prefix with `python -m`.
 
 ```bash
 torchrun --standalone --nproc-per-node=8 -m oci.tabular_pfn.cli train \
-  --run-dir artifacts/fp32-study --preset SparseTabularCausalPFN \
-  --device cuda --ridge-precision mixed --attention-precision fp32
+  --run-dir artifacts/mixed-study --preset SparseTabularCausalPFN \
+  --device cuda --ridge-precision mixed --attention-precision fp32_eval
 ```
 
 To continue an existing exact-LOO run under different arithmetic, use a
@@ -36,7 +55,7 @@ Include the best checkpoint when one exists.
 
 ```bash
 python -m scripts.fork_tabular_precision --source "$SNAPSHOT" --out "$NEW_RUN" \
-  --ridge-precision mixed --attention-precision fp32
+  --ridge-precision mixed --attention-precision fp32_eval
 torchrun --standalone --nproc-per-node=8 -m oci.tabular_pfn.cli resume \
   --run-dir "$NEW_RUN" --preset SparseTabularCausalPFN --device cuda
 ```
@@ -87,7 +106,9 @@ Use a trusted mixed-endpoint checkpoint and an unused output path. The
 benchmark draws synthetic studies. It compares the two solvers at a fixed
 attention setting, with warmup and alternating measurement order. It also
 reports the difference from the original checkpoint’s inference settings
-when attention changes. These are two different comparisons.
+when attention changes. These are two different comparisons. Select
+`--attention-precision fp32_eval` to test both paths in one invocation.
+The JSON field `mode_dtypes` records the attention precision per mode.
 
 ```bash
 OCI_RIDGE_STRESS=cuda python -m pytest -q tests/test_tabular_mixed_ridge.py
@@ -99,6 +120,8 @@ python -m scripts.benchmark_tabular_ridge --checkpoint "$CHECKPOINT" \
 The training timing covers the forward and backward passes of `condition()`.
 The query loss supplies the backward gradients. Its own calculation, data
 generation, optimizer update and multi-GPU synchronization are outside the
-timed region. A separate end-to-end training comparison is needed to estimate
-elapsed time and cost. The model and solver both participate in the sealed
+timed region. `peak_GiB` measures allocated GPU memory in those timed
+regions. `including_query_peak_GiB` also captures the intervening query
+and loss calculation. A separate end-to-end training comparison is
+needed to estimate elapsed time and cost. The model and solver both participate in the sealed
 method hash. Freeze the implementation before opening an evaluation.
