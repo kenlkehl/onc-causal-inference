@@ -3388,6 +3388,17 @@ def convert_study_outcome(
     if outcome_type == "binary" or study.get("meta", {}).get("outcome_type") == outcome_type:
         return study
 
+    if study.get("_unified") is not None:
+        from causal_programs.unified import render
+
+        # Record episodes choose the endpoint after selecting the visible feeds.
+        # Reuse the structural draw, including assignment, without inverting binary risks.
+        mechanism = study["_unified"]
+        if not np.array_equal(study["t"], mechanism.t):
+            raise ValueError("record rows differ from the unified treatment draw")
+        native = render(mechanism, outcome_type, censor_score=censor_score)
+        return {**study, **native, "meta": {**study.get("meta", {}), **native["meta"]}}
+
     if outcome_type == "rmst":
         from causal_programs.rmst import simulate_study
 

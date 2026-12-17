@@ -158,6 +158,14 @@ PRESETS: dict[str, dict] = {
 }
 
 
+PRESETS["SparseTabularCausalPFN_unified"] = copy.deepcopy(PRESETS["SparseTabularCausalPFN"])
+PRESETS["SparseTabularCausalPFN_unified"].update(
+    description="Unified study prior with native binary, continuous and direct RMST endpoints."
+)
+PRESETS["SparseTabularCausalPFN_unified"]["prior"]["library_path"] = "benchmarks/prior_rounds/library/unified_v1.json"
+PRESETS["SparseTabularCausalPFN_unified"]["model"].update(ridge_precision="mixed", attention_precision="fp32_eval")
+
+
 def get_preset(name: str) -> dict:
     """A deep copy of preset ``name``, with every config field resolved."""
 

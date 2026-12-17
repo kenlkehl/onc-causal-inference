@@ -506,9 +506,11 @@ def _library_record(library_path: str | None) -> dict:
     if library_path is None:
         return {}
     from .program_prior import library_sha256, load_library, resolve_library_path
+    from .unified_prior import UnifiedPrior, generator_hashes
 
     lib = load_library(library_path)
     return {
+        **({"unified_generator_sha256": generator_hashes()} if isinstance(lib, UnifiedPrior) else {}),
         "prior_library_sha256": library_sha256(library_path),
         "prior_library": {"path": library_path, "resolved": str(resolve_library_path(library_path)),
                           "round": lib.round, "name": lib.name},
@@ -672,7 +674,7 @@ def main(argv=None):
         dest="library_path",
         type=str,
         default=None,
-        help="Program library (prior_library_v1 JSON, e.g. benchmarks/prior_rounds/library/round_01.json; "
+        help="Study distribution (unified_prior_v1 or prior_library_v1 JSON, e.g. benchmarks/prior_rounds/library/unified_v1.json; "
         "relative paths resolve against the current directory, then the repository root). Studies come "
         "from the library's hierarchy (PriorConfig.library_path); its SHA-256 is recorded and pinned on resume.",
     )

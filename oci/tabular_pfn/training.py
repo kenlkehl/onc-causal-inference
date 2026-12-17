@@ -1279,6 +1279,16 @@ def run_tabular_training(
         raise ValueError(f"grad_probe_studies must be in [0, {GRAD_PROBE_MAX_STUDIES}] within the selection tier")
     if grad_probe_studies and eval_studies > GRAD_PROBE_SEED_OFFSET:
         raise ValueError("The main evaluation would overlap the gradient probe selection seeds")
+    if prior.library_path is not None:
+        from .program_prior import load_library
+        from .unified_prior import UnifiedPrior, generator_hashes, validate_endpoints
+
+        if isinstance(load_library(prior.library_path), UnifiedPrior):
+            validate_endpoints(prior)
+            hashes = generator_hashes()
+            if resume and saved_settings.get("unified_generator_sha256") != hashes:
+                raise ValueError("unified generator code changed since the run started; refusing to resume")
+            settings["unified_generator_sha256"] = hashes
     if (prior.continuous_outcome_prob or prior.survival_outcome_prob) and not model.cfg.enable_multi_outcome:
         raise ValueError("Nonbinary training requires enable_multi_outcome=True")
     if prior.survival_outcome_prob and prior.survival_estimand == "rmst" and not model.cfg.enable_rmst:
@@ -1358,6 +1368,10 @@ def run_tabular_training(
                 "cate_loss_share": 0.0,
             }
             p_list, n_list, rmst_sd_days = [], [], []
+            # Every rank participates, even when it draws no studies of a particular type.
+            for axis in ("propensity", "baseline", "effect"):
+                for counter in ("targeted", "retried", "missed"):
+                    acc[f"n_signal_{axis}_{counter}"] = 0
 
             for ep in episodes:
                 n_ctx = len(ep["t"]) - query_size
@@ -1365,6 +1379,10 @@ def run_tabular_training(
                 p_list.append(ep["meta"]["p"])
                 n_list.append(n_ctx)
                 acc[f"n_{otype}"] += 1
+                for axis, diagnostic in ep["meta"].get("signals", {}).items():
+                    acc[f"n_signal_{axis}_targeted"] += int(diagnostic["floor"] > 0)
+                    acc[f"n_signal_{axis}_retried"] += int(diagnostic["attempts"] > 1)
+                    acc[f"n_signal_{axis}_missed"] += int(diagnostic["missed"])
                 acc["n_role_hints"] += int(model.cfg.enable_role_hints and ep.get("role_hints") is not None)
                 if otype == "rmst":
                     meta = ep["meta"]

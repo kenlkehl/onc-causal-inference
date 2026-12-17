@@ -1,0 +1,184 @@
+"""Profile realized study diversity before spending a training budget."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from collections import Counter, defaultdict
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+
+from causal_programs import unified
+
+from . import unified_prior
+from .presets import get_preset
+from .prior import PriorConfig, sample_tabular_study
+from .program_prior import load_library
+
+PRESET = "SparseTabularCausalPFN_unified"
+
+
+def _quantiles(values):
+    return (
+        dict(zip(("p10", "p50", "p90"), np.quantile(values, [0.1, 0.5, 0.9]).tolist()))
+        if values
+        else {}
+    )
+
+
+def _describe(rows):
+    one_unit = len({m["outcome_type"] for m in rows}) == 1
+    signals = {}
+    for axis in ("propensity", "baseline", "effect"):
+        values = [m["signals"][axis] for m in rows]
+        targeted = [v for v in values if v["floor"] > 0]
+        signals[axis] = {
+            "bands": dict(Counter(v["band"] for v in values)),
+            "targeted": len(targeted),
+            "retried": sum(v["attempts"] > 1 for v in values),
+            "missed": sum(v["missed"] for v in values),
+            "targeted_values": {
+                metric: _quantiles(
+                    [v["value"] for v in targeted if v["metric"] == metric]
+                )
+                for metric in sorted({v["metric"] for v in targeted})
+            }
+            if one_unit or axis == "propensity"
+            else None,
+        }
+    return {
+        "studies": len(rows),
+        "exact_zero": sum(m["effect_structure"] == "zero" for m in rows),
+        "sign_change": sum(m["sign_change"] for m in rows),
+        "randomized": sum(m["randomized"] for m in rows),
+        "assignment_and_outcome_shared": sum(
+            m["n_conf"] + m["n_dual"] > 0 for m in rows
+        ),
+        "realized_constant": sum(m["effect_sd"] < 1e-7 for m in rows),
+        "collapsed_support": sum(
+            m["requested_structure"] != m["effect_structure"] for m in rows
+        ),
+        "treatment_scales": dict(Counter(m["treatment_scale"] for m in rows)),
+        "structures": dict(Counter(m["effect_structure"] for m in rows)),
+        "active_columns": _quantiles([m["n_active"] for m in rows]),
+        "varying_effect_sd": _quantiles(
+            [
+                m["effect_sd"] / m.get("noise_unit", 1.0)
+                for m in rows
+                if not m["structural_constant"]
+            ]
+        )
+        if one_unit
+        else None,
+        "signals": signals,
+    }
+
+
+def profile(prior, *, studies, patients, seed, single_draws):
+    """Ordinary study mix plus a separate probe conditional on one complete binary variable."""
+    lib = load_library(prior.library_path)
+    if not isinstance(lib, unified.UnifiedPrior):
+        raise TypeError("expected unified_prior_v1")
+    if studies < 1 or patients < 4 or single_draws < 0:
+        raise ValueError("invalid audit dimensions")
+    cells = defaultdict(list)
+    operators = Counter()
+    for i in range(studies):
+        ep = sample_tabular_study(seed + 2 * i, patients, prior=prior)
+        m = ep["meta"]
+        for group in m["operators"].values():
+            operators.update(group)
+        width = "1-5" if m["p"] <= 5 else "6-19" if m["p"] <= 19 else "20+"
+        for key in (
+            "all",
+            width,
+            m["outcome_type"],
+            m["outcome_type"] + "/" + width,
+            m["outcome_type"] + "/" + m["treatment_scale"],
+            "observation/" + m["missingness"],
+        ):
+            cells[key].append(m)
+    single = []
+    signatures = Counter()
+    directions = Counter()
+    binary = replace(prior, continuous_outcome_prob=0.0, survival_outcome_prob=0.0)
+    for i in range(single_draws):
+        ep = sample_tabular_study(
+            seed + 2 * (studies + i), patients, num_features=1, prior=binary
+        )
+        x = ep["X"][:, 0]
+        if (
+            not ep["meta"]["single_binary"]
+            or not np.isfinite(x).all()
+            or np.ptp(x) == 0
+        ):
+            continue
+        single.append(ep["meta"])
+        a, b = [float(ep["true_ite"][x == level].mean()) for level in (0, 1)]
+        # Count repeated treatment surfaces to 0.1 percentage point. The deliberate
+        # zero has its own count and does not mask collapse among active effects.
+        if ep["meta"]["effect_structure"] != "zero":
+            signatures[round(a, 3), round(b, 3)] += 1
+            directions[
+                "higher" if b > a + 0.001 else "lower" if b < a - 0.001 else "similar"
+            ] += 1
+    cells["single_complete_binary"] = single
+    return {
+        "schema": "unified_profile_v1",
+        "prior": lib.name,
+        "prior_sha256": lib.sha256,
+        "code_sha256": unified_prior.generator_hashes(),
+        "seed": seed,
+        "patients": patients,
+        "studies": studies,
+        "single_draws": single_draws,
+        "endpoint_probabilities": {
+            "continuous": prior.continuous_outcome_prob,
+            "rmst": prior.survival_outcome_prob,
+        },
+        "operators": dict(operators),
+        "cells": {k: _describe(v) for k, v in cells.items()},
+        "single_nonzero": {
+            "studies": sum(signatures.values()),
+            "distinct_pairs": len(signatures),
+            "largest_repeat": max(signatures.values(), default=0),
+            "contrast_direction": dict(directions),
+        },
+    }
+
+
+def main():
+    args = argparse.ArgumentParser(description=__doc__)
+    args.add_argument("--prior", default=get_preset(PRESET)["prior"]["library_path"])
+    args.add_argument("--studies", type=int, default=2000)
+    args.add_argument("--single-draws", type=int, default=4000)
+    args.add_argument("--patients", type=int, default=256)
+    args.add_argument("--seed", type=int, default=73819001)
+    args.add_argument("--out", type=Path, required=True)
+    a = args.parse_args()
+    prior = PriorConfig(**{**get_preset(PRESET)["prior"], "library_path": a.prior})
+    result = profile(
+        prior,
+        studies=a.studies,
+        patients=a.patients,
+        seed=a.seed,
+        single_draws=a.single_draws,
+    )
+    encoded = json.dumps(result, indent=2, allow_nan=False)
+    with a.out.open("x") as fp:
+        fp.write(encoded + "\n")
+    print(
+        json.dumps(
+            {
+                "signals": result["cells"]["all"]["signals"],
+                "single_nonzero": result["single_nonzero"],
+            },
+            indent=2,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()

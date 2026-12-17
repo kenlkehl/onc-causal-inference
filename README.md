@@ -213,6 +213,13 @@ directories for new models.
 
 ### Start with the tabular model
 
+The [unified study generator](docs/unified_prior.md) is an experimental
+training option. It draws assignment, prognosis and treatment effects for
+each new study, measures their actual variation, and works with synthetic
+tables or cached records. Its [CPU audit and matched comparison](docs/unified_prior.md#compare-candidates)
+can be run before committing GPU time. The examples below reproduce the
+Round 1 configuration.
+
 The [Round 1 library](benchmarks/prior_rounds/library/round_01.json)
 specifies how often to draw different kinds of studies. A *grammar* supplies
 rules for composing simulations. A *program* is one set of rules for how a
@@ -306,6 +313,12 @@ patient received. Agreement with those outcomes alone cannot establish
 the accuracy of patient-level treatment contrasts.
 
 ### Develop the foundation-model priors in rounds
+
+For the [unified prior](docs/unified_prior.md), each candidate changes a
+versioned distribution of mechanisms. The comparison holds the training
+budget fixed and tests whether the resulting model improves on independently
+specified patient groups, including groups with identical average benefit
+and different individual benefits.
 
 At the start of a [training round](docs/prior_rounds.md), the team freezes
 the library. Independent authors then create new studies to test how well

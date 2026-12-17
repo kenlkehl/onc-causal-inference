@@ -124,6 +124,7 @@ SOURCE_FILES = (
     "oci/longitudinal/record_capture.py",
     "oci/longitudinal/captured_documented.py", "oci/tabular_pfn/outcomes.py",
     "causal_programs/rmst.py", "causal_programs/continuous.py",
+    "causal_programs/unified.py", "oci/tabular_pfn/unified_prior.py",
     "causal_programs/binding.py", "causal_programs/covariates.py", "causal_programs/expr.py",
     "causal_programs/grammar.py", "causal_programs/numeric.py", "causal_programs/plugins.py",
     "causal_programs/program.py", "causal_programs/schema.py",
@@ -2896,6 +2897,10 @@ def profile_library(library_path: str | Path, *, round_number: int, label: str, 
         library = load_library(path, use_cache=False)
     except LibraryError as exc:
         raise ProfileError(f"the training prior rejects {path.name}: {exc}") from None
+    from causal_programs.unified import UnifiedPrior
+
+    if isinstance(library, UnifiedPrior):
+        raise ProfileError("For a unified prior, use python -m oci.tabular_pfn.unified_audit --prior PATH --out FILE")
     preset = dict(preset or tabular_preset(round_number))
     mm_preset = dict(mm_preset or multimodal_preset(round_number))
     s = settings if "effective" not in skip else replace(settings, effective_draws=0, stream_c_effective_episodes=0)

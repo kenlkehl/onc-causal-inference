@@ -1293,6 +1293,15 @@ class RichRecordsEpisodeStore:
             if int(obs.sum()) < min_obs or np.unique(vals[obs]).size < 2:
                 continue
             columns[name] = dict(self.column_specs[name])
+        from causal_programs.unified import UnifiedPrior, record_study
+
+        if isinstance(tabular_sampler, UnifiedPrior):
+            if trace is not None:
+                trace.update(use_record=False, record_fallback=False, bindable_columns=len(columns),
+                             attempts=1, reason=None if columns else "no_columns", failures=Counter())
+            if not columns:
+                return None
+            return record_study(tabular_sampler, {name: table[name] for name in columns}, lib_rng)
         use_record = bool(record_programs) and lib_rng.random() < float(record_program_prob)
         failures: Counter = Counter()
         # Record programs read their columns as they are: only those whose every column is
@@ -1530,6 +1539,7 @@ class RichRecordsEpisodeStore:
                         "y": dgp["y"],
                         "true_propensity": dgp["true_prop"],
                         "_conversion_effect": dgp.get("_conversion_effect"),
+                        "_unified": dgp.get("_unified"),
                         "true_y0": dgp["p0"],
                         "true_y1": dgp["p1"],
                         "true_ite": dgp["p1"] - dgp["p0"],
@@ -1632,15 +1642,17 @@ class RichRecordsEpisodeStore:
         )
         n_tabular_cols = len(revealed)
 
-        # Compute exact 6-class roles on leading revealed pre-structured columns from bound_program AST.
+        # Structural roles on leading revealed pre-structured columns.
         revealed_roles = np.zeros(n_tabular_cols, dtype=np.int64)
-        if n_tabular_cols > 0 and dgp.get("bound_program") is not None:
+        refs = dgp.get("role_names")
+        if n_tabular_cols > 0 and refs is None and dgp.get("bound_program") is not None:
             from causal_programs.program import record_role_names
 
             constant = dgp["is_null_hte"]
             if dgp.get("outcome_type") == "rmst":
                 constant = dgp["rmst"]["effect_structure"] != "heterogeneous"
             refs = record_role_names(dgp["bound_program"], is_null_hte=constant)
+        if n_tabular_cols > 0 and refs is not None:
             t_refs, y_refs, e_refs = refs["t"], refs["y"], refs["tau"]
             for j_col, col_name in enumerate(revealed):
                 in_t = col_name in t_refs

@@ -1,0 +1,38 @@
+{
+  "schema": "unified_prior_v1",
+  "name": "unified_v1",
+  "round": 1,
+  "widths": [[1, 1, 0.04], [2, 5, 0.12], [6, 19, 0.16], [20, 199, 0.28], [200, 3500, 0.40]],
+  "pool_size": [2, 40],
+  "support_mean": 4.5,
+  "share_probability": 0.6,
+  "randomized_probability": 0.15,
+  "flat_baseline_probability": 0.05,
+  "binary_margin": [0.001, 0.17],
+  "missing_probability": 0.65,
+  "proxy_probability": 0.45,
+  "operators": {
+    "linear": 0.25, "hinge": 0.12, "threshold": 0.10, "product": 0.15,
+    "tree": 0.12, "network": 0.13, "fourier": 0.13
+  },
+  "effects": {"zero": 0.15, "constant": 0.25, "varying": 0.45, "reversal": 0.15},
+  "binary_scales": {"rd": 0.30, "rr": 0.30, "odds": 0.40},
+  "binary_magnitude": [0.005, 0.16],
+  "continuous_magnitude": [0.04, 1.2],
+  "log_hazard_magnitude": [0.05, 0.95],
+  "propensity_range": [0.12, 0.88],
+  "assignment_strength": [0.2, 2.1],
+  "strengths": {"weak": 0.18, "regular": 0.57, "strong": 0.25},
+  "signal_floors": {
+    "propensity": [0.06, 0.15],
+    "binary_baseline": [0.05, 0.12],
+    "binary_effect": [0.015, 0.045],
+    "continuous_baseline": [0.4, 1.0],
+    "continuous_effect": [0.15, 0.5],
+    "rmst_baseline": [0.04, 0.10],
+    "rmst_effect": [0.012, 0.04]
+  },
+  "max_attempts": 6,
+  "rmst_patterns": {"exponential": 0.2, "weibull": 0.2, "delayed": 0.2, "waning": 0.2, "crossing": 0.2},
+  "censoring": {"complete": 0.2, "administrative": 0.2, "independent": 0.2, "differential": 0.2, "covariate": 0.2}
+}

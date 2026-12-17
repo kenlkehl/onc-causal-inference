@@ -599,6 +599,25 @@ def _stream_c_kwargs(lib, **kw):
     return out
 
 
+@pytest.mark.parametrize("outcome", ["binary", "continuous", "rmst"])
+def test_unified_record_endpoints_reuse_the_documented_population(cache, outcome):
+    from oci.tabular_pfn.program_prior import record_sampler
+
+    lib = load_library("benchmarks/prior_rounds/library/unified_v1.json")
+    store = rc.RichRecordsEpisodeStore(cache, "train")
+    kwargs = {"tabular_sampler": record_sampler(lib), "sent_km_k": 4, "role_hint_prob": 1.,
+              "continuous_outcome_prob": float(outcome == "continuous"),
+              "survival_outcome_prob": float(outcome == "rmst"), "survival_estimand": "rmst"}
+    ep = store.sample_episode(10, 5, 1, "cpu", obs_mode_override="documented", **kwargs)
+    hidden = store.sample_episode(10, 5, 1, "cpu", obs_mode_override="notes_only", **kwargs)
+    assert ep["meta"]["program_kind"] == "unified"
+    assert ep["meta"]["outcome_type"] == outcome
+    assert set(ep["meta"]["program_columns"]) <= set(store.documented_columns)
+    assert ("event_ctx" in ep) == (outcome == "rmst")
+    for key in ("t_ctx", "true_y0_q", "true_y1_q"):
+        torch.testing.assert_close(ep[key], hidden[key])
+
+
 def test_stream_c_episodes_take_library_mechanisms_over_documented_columns(cache, tmp_path):
     entry = {"name": "rec1", "weight": 1.0, "program": _record_program()}
     lib = load_library(_library(tmp_path / "lib.json", {"record_program_prob": 1.0, "record_programs": [entry]}),

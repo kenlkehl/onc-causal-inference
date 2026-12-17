@@ -3562,9 +3562,9 @@ def _get_worker_library_sampler(ref):
     key = (str(ref[0]), str(ref[1]))
     sampler = _WORKER_LIBRARY_SAMPLERS.get(key)
     if sampler is None:
-        from oci.tabular_pfn.program_prior import sample_library_program
+        from oci.tabular_pfn.program_prior import record_sampler
 
-        sampler = partial(sample_library_program, _load_checked_library(*key))
+        sampler = record_sampler(_load_checked_library(*key))
         _WORKER_LIBRARY_SAMPLERS[key] = sampler
     return sampler
 
@@ -4028,6 +4028,7 @@ def evaluate_multimodal_pfn(
                             "t": t_all,
                             "y": y_all,
                             "_conversion_effect": prov.get("_conversion_effect"),
+                            "_unified": prov.get("_unified"),
                             "true_y0": y0_all,
                             "true_y1": y1_all,
                             "true_ite": y1_all - y0_all,
@@ -4590,8 +4591,17 @@ def train_multimodal_pfn(
 
         load_rich_manifest(rich_cache_dir)
         rich_manifest_sha = _file_sha256(Path(rich_cache_dir) / "manifest.json")
-    if stream_b_library_prob > 0.0:
-        _load_checked_library(library_path, library_sha)  # fail before training starts
+    from causal_programs.unified import UnifiedPrior
+
+    loaded_prior = _load_checked_library(library_path, library_sha) if library_path is not None else None
+    unified_prior = loaded_prior if isinstance(loaded_prior, UnifiedPrior) else None
+    if unified_prior:
+        from oci.tabular_pfn.unified_prior import generator_hashes, validate_endpoints
+
+        validate_endpoints(prior)
+        unified_hashes = generator_hashes()
+    else:
+        unified_hashes = None
     prior = _prior_with_library(prior, library_path)
     stream_b_library_ref = (
         (str(library_path), library_sha) if (library_path is not None and stream_b_library_prob > 0.0) else None
@@ -4631,6 +4641,7 @@ def train_multimodal_pfn(
             "v23_include_note_cadence": bool(settings.get("v23_include_note_cadence", False)),
             "v23_note_presence_prob": float(settings.get("v23_note_presence_prob", 0.0)),
             "prior_library_sha256": settings.get("prior_library_sha256"),
+            "unified_generator_sha256": settings.get("unified_generator_sha256"),
             "stream_b_library_prob": float(settings.get("stream_b_library_prob", 0.0)),
             "init_from_sha256": settings.get("init_info", {}).get("init_from_sha256"),
             "rich_prob": float(settings.get("rich_prob", 0.0)),
@@ -4651,6 +4662,7 @@ def train_multimodal_pfn(
             "v23_include_note_cadence": bool(v23_include_note_cadence) if v23_cache_dir is not None else False,
             "v23_note_presence_prob": float(v23_note_presence_prob) if v23_cache_dir is not None else 0.0,
             "prior_library_sha256": library_sha,
+            "unified_generator_sha256": unified_hashes,
             "stream_b_library_prob": float(stream_b_library_prob),
             "init_from_sha256": init_src_sha,
             "rich_prob": float(rich_prob) if rich_cache_dir is not None else 0.0,
@@ -4753,6 +4765,7 @@ def train_multimodal_pfn(
             "v23_unmeasured_conf_sign": v23_unmeasured_conf_sign,
             "prior_library": str(library_path) if library_path is not None else None,
             "prior_library_sha256": library_sha,
+            **({"unified_generator_sha256": unified_hashes} if unified_prior else {}),
             "stream_b_library_prob": float(stream_b_library_prob),
             "selection_metric": SELECTION_METRIC,
             "best_eval_cate_rmse": best_eval_cate,
@@ -4922,11 +4935,9 @@ def train_multimodal_pfn(
         if model.tabular_head.cfg.enable_role_hints and prior.role_hint_prob > 0.0:
             rich_episode_kwargs["role_hint_prob"] = float(prior.role_hint_prob)
         if library_path is not None:
-            from functools import partial
-
             from oci.tabular_pfn.program_prior import (
                 library_record_programs,
-                sample_library_program,
+                record_sampler,
             )
 
             rich_lib = _load_checked_library(library_path, library_sha)
@@ -4941,9 +4952,9 @@ def train_multimodal_pfn(
                     f"library record programs read columns the rich cache does not document: {unreadable}"
                 )
             rich_episode_kwargs.update(
-                tabular_sampler=partial(sample_library_program, rich_lib),
+                tabular_sampler=record_sampler(rich_lib),
                 record_programs=rich_records,
-                record_program_prob=float(rich_lib.stream_c["record_program_prob"]),
+                record_program_prob=0.0 if unified_prior else float(rich_lib.stream_c["record_program_prob"]),
             )
         if rich_prob > 0.0:
             rich_train_store = RichRecordsEpisodeStore(rich_cache_dir, split=rich_train_split)
@@ -5475,7 +5486,7 @@ def train_multimodal_pfn(
                             ),
                         )
                 else:
-                    p_ep = _sample_log_uniform_int(
+                    p_ep = None if unified_prior else _sample_log_uniform_int(
                         ep_rng, tabular_min_features, tabular_max_features
                     )
                     # Even seeds strictly reserved for training in oci.tabular_pfn!
@@ -5558,6 +5569,7 @@ def train_multimodal_pfn(
                         notes_only_prob=v23_notes_only_prob,
                         numeric_factor_boost=v23_numeric_factor_boost,
                         prior=prior,
+                        unified_prior=unified_prior,
                         unmeasured_conf_sign=v23_unmeasured_conf_sign,
                         **_v23_rich_kwargs(model.feature_cfg, v23_shift_gaps, host_note_stream=host_note_stream),
                     )
@@ -5802,6 +5814,7 @@ def train_multimodal_pfn(
                                         "outcome_type": "binary",
                                         "is_null_hte": bool(prov.get("is_null_hte", False)),
                                     },
+                                    "_unified": prov.get("_unified"),
                                 },
                                 mm_otype,
                                 mm_out_rng,
@@ -6142,7 +6155,7 @@ def _build_parser(train_defaults: dict | None = None) -> argparse.ArgumentParser
         "--prior-library",
         default=None,
         type=Path,
-        help="Prior library file (prior_library_v1) for tabular replay and Stream-B library programs; "
+        help="Prior file (unified_prior_v1 or prior_library_v1) for tabular replay and record mechanisms; "
         "its SHA-256 is recorded and a resume with a changed file is refused.",
     )
     tr.add_argument(

@@ -1174,7 +1174,10 @@ def sample_informative_presence_episode(
         prov["library_fallback"] = True
 
     if include_conversion_effect:
-        prov["_conversion_effect"] = mechanism["_conversion_effect"]
+        if "_unified" in mechanism:
+            prov["_unified"] = mechanism["_unified"]
+        else:
+            prov["_conversion_effect"] = mechanism["_conversion_effect"]
     if include_extra_tabular:
         # Build realistic pre-structured patient-level tabular covariates (active clinical subset +
         # noise/stage distractors + realistic MCAR/MAR missingness) using a dedicated RNG stream so
@@ -1464,7 +1467,9 @@ _LIBRARY_MAX_ORDINAL_LEVELS = 7
 
 def _library_program_sampler(library):
     """``rng -> program`` from a callable or a ``causal_programs.Grammar``."""
-    if callable(library):
+    from causal_programs.unified import UnifiedPrior
+
+    if isinstance(library, UnifiedPrior) or callable(library):
         return library
     from causal_programs.grammar import Grammar, sample_program
 
@@ -1528,7 +1533,15 @@ def _library_presence_mechanism(sampler, clin_dicts, pres_dicts, lib_rng: np.ran
     from causal_programs.binding import BindingError, bind_to_records, record_requires
     from causal_programs.program import simulate_on_records
 
+    from causal_programs.unified import UnifiedPrior, record_study
+
     records, columns = library_record_columns(clin_dicts, pres_dicts)
+    if isinstance(sampler, UnifiedPrior):
+        # Even an intercept-only episode follows the same prior. Never switch
+        # equations because a chart has too few observed fields.
+        draw = record_study(sampler, records or {"constant": np.zeros(len(clin_dicts))}, lib_rng)
+        return {**draw, "t_obs": draw["t"], "y_obs": draw["y"], "presence_role_mode": "unified",
+                "program_reads_presence": any(k.startswith("pres.") for k in draw["program_columns"])}
     if not columns:
         return None
     for attempt in range(1, _LIBRARY_BIND_ATTEMPTS + 1):

@@ -2394,6 +2394,176 @@ def _add_unmeasured_confounder(t_signal, y_base, rng, prior, n_tot, *, sign_mode
     return t_signal, y_base
 
 
+def _legacy_v23_mechanism(F_std, valid_bin, pres_loc_start, rng, seed, prior, numeric_factor_boost,
+                          dgp_mode, unmeasured_conf_sign):
+    """Reproduce the original v23 equations for archived runs and the independent monitor."""
+    n_tot = len(F_std)
+    n_avail = F_std.shape[1]
+
+    # 3. Choose causal DGP regime & draw active real clinical + optional presence factors
+    if dgp_mode is None:
+        mode = str(rng.choice(V23_DGP_MODES, p=[0.35, 0.22, 0.18, 0.25]))
+    else:
+        mode = str(dgp_mode)
+    is_null_hte = mode == "null_hte"
+
+    perm = rng.permutation(n_avail)
+    # Promote note-cadence features on presence episodes so they participate across roles
+    if n_avail > pres_loc_start:
+        pres_locs = np.arange(pres_loc_start, n_avail, dtype=np.int64)
+        n_promote = min(len(pres_locs), int(rng.integers(1, min(3, len(pres_locs)) + 1)))
+        picked_p = rng.choice(pres_locs, size=n_promote, replace=False)
+        picked_p_set = set(picked_p.tolist())
+        rest_p = np.asarray([int(i) for i in perm if int(i) not in picked_p_set], dtype=np.int64)
+        perm = np.concatenate([picked_p, rest_p], axis=0)
+    # Optional boost so continuous note-grounded clinical measurements (age, Hgb, Cr, tumor cm,
+    # ECOG, longitudinal deltas) regularly serve as confounders & modifiers!
+    elif numeric_factor_boost > 0.0 and rng.random() < numeric_factor_boost:
+        cont_locs = np.flatnonzero(~valid_bin)
+        if len(cont_locs) > 0:
+            n_front = min(len(cont_locs), int(rng.integers(1, min(4, len(cont_locs)) + 1)))
+            picked_cont = rng.choice(cont_locs, size=n_front, replace=False)
+            picked_set = set(picked_cont.tolist())
+            rest = np.asarray([int(i) for i in perm if int(i) not in picked_set], dtype=np.int64)
+            perm = np.concatenate([picked_cont, rest], axis=0)
+
+    if mode == "dense_nonlinear":
+        n_conf = min(int(rng.integers(8, min(24, max(9, n_avail // 2)) + 1)), max(2, n_avail - 2))
+        rem = n_avail - n_conf
+        n_prog = min(int(rng.integers(2, min(10, max(3, rem // 2)) + 1)), max(0, rem - 1))
+        rem -= n_prog
+        n_mod = min(int(rng.integers(4, min(16, max(5, rem)) + 1)), max(1, rem)) if rem > 0 else 0
+        n_dual = min(int(rng.integers(1, min(6, n_conf) + 1)), n_conf)
+    else:
+        n_conf = min(int(rng.integers(2, min(10, max(3, n_avail // 2)) + 1)), max(1, n_avail - 1))
+        rem = n_avail - n_conf
+        n_prog = min(int(rng.integers(1, min(6, max(2, rem // 2)) + 1)), max(0, rem))
+        rem -= n_prog
+        if is_null_hte:
+            n_mod, n_dual = 0, 0
+        elif mode == "epistatic_subgroup":
+            n_mod = min(int(rng.integers(2, min(7, max(3, rem)) + 1)), max(0, rem))
+            n_dual = min(int(rng.integers(0, min(3, n_conf) + 1)), n_conf)
+            if n_mod + n_dual < 2 and n_conf >= 2:
+                n_dual = min(2, n_conf)
+        else:
+            n_mod = min(int(rng.integers(1, min(6, max(2, rem)) + 1)), max(0, rem))
+            n_dual = min(int(rng.integers(0, min(3, n_conf) + 1)), n_conf)
+            if n_mod + n_dual == 0:
+                n_dual = 1
+
+    c_loc = perm[:n_conf]
+    p_loc = perm[n_conf : n_conf + n_prog]
+    m_loc = perm[n_conf + n_prog : n_conf + n_prog + n_mod]
+    d_loc = c_loc[:n_dual] if n_dual > 0 else np.empty(0, dtype=np.int64)
+
+    mech = str(rng.choice(["linear", "linear", "threshold", "quadratic", "hinge", "saturating"]))
+
+    def _xf(loc_idx: np.ndarray) -> np.ndarray:
+        if len(loc_idx) == 0:
+            return np.empty((n_tot, 0), dtype=np.float32)
+        cols_out = []
+        for li in loc_idx:
+            m_i = "linear" if valid_bin[li] else (mech if rng.random() < 0.65 else "linear")
+            cols_out.append(_apply_nonlinear(F_std[:, li], m_i, rng))
+        return np.stack(cols_out, axis=1)
+
+    # Build treatment propensity & baseline outcome equations
+    t_signal = np.zeros(n_tot, dtype=np.float32)
+    y_base = np.zeros(n_tot, dtype=np.float32)
+    ht_part = np.zeros(n_tot, dtype=np.float32)
+
+    y_locs = np.unique(np.concatenate([c_loc, p_loc]))
+    if len(m_loc) > 0 and mode != "epistatic_subgroup" and rng.random() < 0.45:
+        y_locs = np.unique(np.concatenate([y_locs, m_loc]))
+
+    if mode == "dense_nonlinear":
+        if len(c_loc):
+            t_lin = _standardize_vec(
+                F_std[:, c_loc] @ rng.normal(0.0, 1.0 / math.sqrt(len(c_loc)), size=len(c_loc)).astype(np.float32)
+            )
+            t_nl = _rbf_kernel_surface(F_std[:, c_loc], rng)
+            wt = float(rng.uniform(0.35, 0.75))
+            t_signal = _standardize_vec((1.0 - wt) * t_lin + wt * t_nl)
+        if len(y_locs):
+            y_lin = _standardize_vec(
+                F_std[:, y_locs] @ rng.normal(0.0, 1.0 / math.sqrt(len(y_locs)), size=len(y_locs)).astype(np.float32)
+            )
+            y_nl = _rbf_kernel_surface(F_std[:, y_locs], rng)
+            wy = float(rng.uniform(0.35, 0.75))
+            y_base = _standardize_vec((1.0 - wy) * y_lin + wy * y_nl)
+    else:
+        if len(c_loc):
+            phi_t = _xf(c_loc)
+            t_signal += phi_t @ rng.normal(0.0, 1.0 / math.sqrt(len(c_loc)), size=len(c_loc)).astype(np.float32)
+            if len(c_loc) >= 2 and rng.random() < 0.45:
+                for _ in range(int(rng.integers(1, min(4, len(c_loc)) + 1))):
+                    a, b = rng.choice(len(c_loc), size=2, replace=False)
+                    t_signal += float(rng.normal(0.0, 0.50)) * _standardize_vec(phi_t[:, a] * phi_t[:, b])
+        if len(y_locs):
+            phi_y = _xf(y_locs)
+            y_base += phi_y @ rng.normal(0.0, 1.0 / math.sqrt(len(y_locs)), size=len(y_locs)).astype(np.float32)
+            if len(y_locs) >= 2 and rng.random() < 0.55:
+                for _ in range(int(rng.integers(1, min(5, len(y_locs)) + 1))):
+                    a, b = rng.choice(len(y_locs), size=2, replace=False)
+                    y_base += float(rng.normal(0.0, 0.50)) * _standardize_vec(phi_y[:, a] * phi_y[:, b])
+
+    # Build HTE equation
+    ht_locs = np.unique(np.concatenate([m_loc, d_loc])) if not is_null_hte else np.empty(0, dtype=np.int64)
+    interaction_modifiers = set()
+    if not is_null_hte and len(ht_locs) > 0:
+        if mode == "epistatic_subgroup":
+            if len(ht_locs) >= 2 and rng.random() < 0.55:
+                # Strictly pure orthogonal M1 x M2 crossover epistasis (zero 1D slope!)
+                n_pairs = int(rng.integers(2, min(6, len(ht_locs) * (len(ht_locs) - 1) // 2 + 1) + 1))
+                for _ in range(n_pairs):
+                    a, b = rng.choice(ht_locs, size=2, replace=False)
+                    term = _orthogonalize_interaction(F_std[:, int(a)], F_std[:, int(b)])
+                    if float(term.std()) > 1e-4:
+                        ht_part += float(rng.normal(0.0, 1.0)) * term
+            else:
+                # Depth 2-3 biomarker / clinical conjunction subgroup rules
+                ht_rules, _ = _eval_rule_ensemble(
+                    F_std, ht_locs, int(rng.integers(2, 6)), rng, min_depth=2, max_depth=3
+                )
+                ht_part = ht_rules
+            if float(ht_part.std()) < 1e-4:
+                ht_part = F_std[:, int(ht_locs[0])]
+        elif mode == "dense_nonlinear":
+            ht_lin = _standardize_vec(
+                F_std[:, ht_locs] @ rng.normal(0.0, 1.0 / math.sqrt(len(ht_locs)), size=len(ht_locs)).astype(np.float32)
+            )
+            ht_nl = _rbf_kernel_surface(F_std[:, ht_locs], rng)
+            wh = float(rng.uniform(0.45, 0.85))
+            ht_part = _standardize_vec((1.0 - wh) * ht_lin + wh * ht_nl)
+        else:
+            phi_h = _xf(ht_locs)
+            ht_part += phi_h @ rng.normal(0.0, 1.0 / math.sqrt(len(ht_locs)), size=len(ht_locs)).astype(np.float32)
+            if len(ht_locs) >= 2 and rng.random() < 0.45:
+                for _ in range(int(rng.integers(1, min(3, len(ht_locs)) + 1))):
+                    a, b = rng.choice(len(ht_locs), size=2, replace=False)
+                    ht_part += float(rng.normal(0.0, 0.65)) * _standardize_vec(phi_h[:, a] * phi_h[:, b])
+            if len(c_loc) >= 1 and rng.random() < 0.45:
+                phi_c = _xf(c_loc)
+                for _ in range(int(rng.integers(1, min(3, len(c_loc)) + 1))):
+                    ci = int(rng.integers(0, len(c_loc)))
+                    mi = int(rng.integers(0, len(ht_locs)))
+                    interaction_modifiers.add(int(c_loc[ci]))
+                    ht_part += float(rng.normal(0.0, 0.70)) * _standardize_vec(phi_c[:, ci] * phi_h[:, mi])
+
+    # Optional unmeasured confounding (20%)
+    t_signal, y_base = _add_unmeasured_confounder(
+        t_signal, y_base, rng, prior, n_tot, sign_mode=unmeasured_conf_sign, sign_seed=seed
+    )
+
+    t_obs, y_obs, true_prop, true_y0, true_y1, true_ite, scale_mode, coefficient = _finalize_outcomes(
+        t_signal, y_base, ht_part, not is_null_hte, prior, rng
+    )
+
+    return (t_obs, y_obs, true_prop, true_y0, true_y1, true_ite, scale_mode, coefficient, mode,
+            is_null_hte, c_loc, p_loc, ht_locs, y_locs, interaction_modifiers)
+
+
 class MMAIv23EpisodeStore:
     """Memory-mapped MMAI v23 long-note cache + on-the-fly causal study re-equater."""
 
@@ -2849,6 +3019,7 @@ class MMAIv23EpisodeStore:
         notes_only_prob: float = 0.55,
         numeric_factor_boost: float = 0.0,
         dgp_mode: str | None = None,
+        unified_prior=None,
         prior: PriorConfig = PriorConfig(),
         unmeasured_conf_sign: str = "same",
         include_chunk_stream: bool = False,
@@ -3018,167 +3189,29 @@ class MMAIv23EpisodeStore:
                 F_std = np.concatenate([F_std, pres_std], axis=1)
                 valid_bin = np.concatenate([valid_bin, np.zeros(len(p_keep), dtype=bool)])
 
-        n_avail = F_std.shape[1]
+        # The training draw uses only episode-eligible factors. Clinical measurements
+        # and cadence are already in F_std, before revealing a structured subset.
+        unified = None
+        if unified_prior is not None:
+            from causal_programs.unified import draw_mechanism, render
 
-        # 3. Choose causal DGP regime & draw active real clinical + optional presence factors
-        if dgp_mode is None:
-            mode = str(rng.choice(V23_DGP_MODES, p=[0.35, 0.22, 0.18, 0.25]))
+            mech_seed = int(np.random.default_rng([int(seed), 0x413233]).integers(0, 2**63))
+            unified = draw_mechanism(unified_prior, mech_seed, F_std)
+            study = render(unified, "binary")
+            mode, scale_mode = "unified", study["meta"]["treatment_scale"]
+            is_null_hte = study["meta"]["structural_constant"]
+            t_obs, y_obs, true_prop = study["t"], study["y"], study["true_propensity"]
+            true_y0, true_y1, true_ite = study["true_y0"], study["true_y1"], study["true_ite"]
+            c_loc = np.flatnonzero(np.isin(unified.roles, [3, 5]))
+            p_loc = np.flatnonzero(np.isin(unified.roles, [1, 2]))
+            ht_locs = np.flatnonzero(unified.roles >= 4)
+            coefficient = None
         else:
-            mode = str(dgp_mode)
-        is_null_hte = mode == "null_hte"
-
-        perm = rng.permutation(n_avail)
-        # Promote note-cadence features on presence episodes so they participate across roles
-        if n_avail > pres_loc_start:
-            pres_locs = np.arange(pres_loc_start, n_avail, dtype=np.int64)
-            n_promote = min(len(pres_locs), int(rng.integers(1, min(3, len(pres_locs)) + 1)))
-            picked_p = rng.choice(pres_locs, size=n_promote, replace=False)
-            picked_p_set = set(picked_p.tolist())
-            rest_p = np.asarray([int(i) for i in perm if int(i) not in picked_p_set], dtype=np.int64)
-            perm = np.concatenate([picked_p, rest_p], axis=0)
-        # Optional boost so continuous note-grounded clinical measurements (age, Hgb, Cr, tumor cm,
-        # ECOG, longitudinal deltas) regularly serve as confounders & modifiers!
-        elif numeric_factor_boost > 0.0 and rng.random() < numeric_factor_boost:
-            cont_locs = np.flatnonzero(~valid_bin)
-            if len(cont_locs) > 0:
-                n_front = min(len(cont_locs), int(rng.integers(1, min(4, len(cont_locs)) + 1)))
-                picked_cont = rng.choice(cont_locs, size=n_front, replace=False)
-                picked_set = set(picked_cont.tolist())
-                rest = np.asarray([int(i) for i in perm if int(i) not in picked_set], dtype=np.int64)
-                perm = np.concatenate([picked_cont, rest], axis=0)
-
-        if mode == "dense_nonlinear":
-            n_conf = min(int(rng.integers(8, min(24, max(9, n_avail // 2)) + 1)), max(2, n_avail - 2))
-            rem = n_avail - n_conf
-            n_prog = min(int(rng.integers(2, min(10, max(3, rem // 2)) + 1)), max(0, rem - 1))
-            rem -= n_prog
-            n_mod = min(int(rng.integers(4, min(16, max(5, rem)) + 1)), max(1, rem)) if rem > 0 else 0
-            n_dual = min(int(rng.integers(1, min(6, n_conf) + 1)), n_conf)
-        else:
-            n_conf = min(int(rng.integers(2, min(10, max(3, n_avail // 2)) + 1)), max(1, n_avail - 1))
-            rem = n_avail - n_conf
-            n_prog = min(int(rng.integers(1, min(6, max(2, rem // 2)) + 1)), max(0, rem))
-            rem -= n_prog
-            if is_null_hte:
-                n_mod, n_dual = 0, 0
-            elif mode == "epistatic_subgroup":
-                n_mod = min(int(rng.integers(2, min(7, max(3, rem)) + 1)), max(0, rem))
-                n_dual = min(int(rng.integers(0, min(3, n_conf) + 1)), n_conf)
-                if n_mod + n_dual < 2 and n_conf >= 2:
-                    n_dual = min(2, n_conf)
-            else:
-                n_mod = min(int(rng.integers(1, min(6, max(2, rem)) + 1)), max(0, rem))
-                n_dual = min(int(rng.integers(0, min(3, n_conf) + 1)), n_conf)
-                if n_mod + n_dual == 0:
-                    n_dual = 1
-
-        c_loc = perm[:n_conf]
-        p_loc = perm[n_conf : n_conf + n_prog]
-        m_loc = perm[n_conf + n_prog : n_conf + n_prog + n_mod]
-        d_loc = c_loc[:n_dual] if n_dual > 0 else np.empty(0, dtype=np.int64)
-
-        mech = str(rng.choice(["linear", "linear", "threshold", "quadratic", "hinge", "saturating"]))
-
-        def _xf(loc_idx: np.ndarray) -> np.ndarray:
-            if len(loc_idx) == 0:
-                return np.empty((n_tot, 0), dtype=np.float32)
-            cols_out = []
-            for li in loc_idx:
-                m_i = "linear" if valid_bin[li] else (mech if rng.random() < 0.65 else "linear")
-                cols_out.append(_apply_nonlinear(F_std[:, li], m_i, rng))
-            return np.stack(cols_out, axis=1)
-
-        # Build treatment propensity & baseline outcome equations
-        t_signal = np.zeros(n_tot, dtype=np.float32)
-        y_base = np.zeros(n_tot, dtype=np.float32)
-        ht_part = np.zeros(n_tot, dtype=np.float32)
-
-        y_locs = np.unique(np.concatenate([c_loc, p_loc]))
-        if len(m_loc) > 0 and mode != "epistatic_subgroup" and rng.random() < 0.45:
-            y_locs = np.unique(np.concatenate([y_locs, m_loc]))
-
-        if mode == "dense_nonlinear":
-            if len(c_loc):
-                t_lin = _standardize_vec(
-                    F_std[:, c_loc] @ rng.normal(0.0, 1.0 / math.sqrt(len(c_loc)), size=len(c_loc)).astype(np.float32)
-                )
-                t_nl = _rbf_kernel_surface(F_std[:, c_loc], rng)
-                wt = float(rng.uniform(0.35, 0.75))
-                t_signal = _standardize_vec((1.0 - wt) * t_lin + wt * t_nl)
-            if len(y_locs):
-                y_lin = _standardize_vec(
-                    F_std[:, y_locs] @ rng.normal(0.0, 1.0 / math.sqrt(len(y_locs)), size=len(y_locs)).astype(np.float32)
-                )
-                y_nl = _rbf_kernel_surface(F_std[:, y_locs], rng)
-                wy = float(rng.uniform(0.35, 0.75))
-                y_base = _standardize_vec((1.0 - wy) * y_lin + wy * y_nl)
-        else:
-            if len(c_loc):
-                phi_t = _xf(c_loc)
-                t_signal += phi_t @ rng.normal(0.0, 1.0 / math.sqrt(len(c_loc)), size=len(c_loc)).astype(np.float32)
-                if len(c_loc) >= 2 and rng.random() < 0.45:
-                    for _ in range(int(rng.integers(1, min(4, len(c_loc)) + 1))):
-                        a, b = rng.choice(len(c_loc), size=2, replace=False)
-                        t_signal += float(rng.normal(0.0, 0.50)) * _standardize_vec(phi_t[:, a] * phi_t[:, b])
-            if len(y_locs):
-                phi_y = _xf(y_locs)
-                y_base += phi_y @ rng.normal(0.0, 1.0 / math.sqrt(len(y_locs)), size=len(y_locs)).astype(np.float32)
-                if len(y_locs) >= 2 and rng.random() < 0.55:
-                    for _ in range(int(rng.integers(1, min(5, len(y_locs)) + 1))):
-                        a, b = rng.choice(len(y_locs), size=2, replace=False)
-                        y_base += float(rng.normal(0.0, 0.50)) * _standardize_vec(phi_y[:, a] * phi_y[:, b])
-
-        # Build HTE equation
-        ht_locs = np.unique(np.concatenate([m_loc, d_loc])) if not is_null_hte else np.empty(0, dtype=np.int64)
-        interaction_modifiers = set()
-        if not is_null_hte and len(ht_locs) > 0:
-            if mode == "epistatic_subgroup":
-                if len(ht_locs) >= 2 and rng.random() < 0.55:
-                    # Strictly pure orthogonal M1 x M2 crossover epistasis (zero 1D slope!)
-                    n_pairs = int(rng.integers(2, min(6, len(ht_locs) * (len(ht_locs) - 1) // 2 + 1) + 1))
-                    for _ in range(n_pairs):
-                        a, b = rng.choice(ht_locs, size=2, replace=False)
-                        term = _orthogonalize_interaction(F_std[:, int(a)], F_std[:, int(b)])
-                        if float(term.std()) > 1e-4:
-                            ht_part += float(rng.normal(0.0, 1.0)) * term
-                else:
-                    # Depth 2-3 biomarker / clinical conjunction subgroup rules
-                    ht_rules, _ = _eval_rule_ensemble(
-                        F_std, ht_locs, int(rng.integers(2, 6)), rng, min_depth=2, max_depth=3
-                    )
-                    ht_part = ht_rules
-                if float(ht_part.std()) < 1e-4:
-                    ht_part = F_std[:, int(ht_locs[0])]
-            elif mode == "dense_nonlinear":
-                ht_lin = _standardize_vec(
-                    F_std[:, ht_locs] @ rng.normal(0.0, 1.0 / math.sqrt(len(ht_locs)), size=len(ht_locs)).astype(np.float32)
-                )
-                ht_nl = _rbf_kernel_surface(F_std[:, ht_locs], rng)
-                wh = float(rng.uniform(0.45, 0.85))
-                ht_part = _standardize_vec((1.0 - wh) * ht_lin + wh * ht_nl)
-            else:
-                phi_h = _xf(ht_locs)
-                ht_part += phi_h @ rng.normal(0.0, 1.0 / math.sqrt(len(ht_locs)), size=len(ht_locs)).astype(np.float32)
-                if len(ht_locs) >= 2 and rng.random() < 0.45:
-                    for _ in range(int(rng.integers(1, min(3, len(ht_locs)) + 1))):
-                        a, b = rng.choice(len(ht_locs), size=2, replace=False)
-                        ht_part += float(rng.normal(0.0, 0.65)) * _standardize_vec(phi_h[:, a] * phi_h[:, b])
-                if len(c_loc) >= 1 and rng.random() < 0.45:
-                    phi_c = _xf(c_loc)
-                    for _ in range(int(rng.integers(1, min(3, len(c_loc)) + 1))):
-                        ci = int(rng.integers(0, len(c_loc)))
-                        mi = int(rng.integers(0, len(ht_locs)))
-                        interaction_modifiers.add(int(c_loc[ci]))
-                        ht_part += float(rng.normal(0.0, 0.70)) * _standardize_vec(phi_c[:, ci] * phi_h[:, mi])
-
-        # Optional unmeasured confounding (20%)
-        t_signal, y_base = _add_unmeasured_confounder(
-            t_signal, y_base, rng, prior, n_tot, sign_mode=unmeasured_conf_sign, sign_seed=seed
-        )
-
-        t_obs, y_obs, true_prop, true_y0, true_y1, true_ite, scale_mode, coefficient = _finalize_outcomes(
-            t_signal, y_base, ht_part, not is_null_hte, prior, rng
-        )
+            (t_obs, y_obs, true_prop, true_y0, true_y1, true_ite, scale_mode, coefficient, mode,
+             is_null_hte, c_loc, p_loc, ht_locs, y_locs, interaction_modifiers) = _legacy_v23_mechanism(
+                F_std, valid_bin, pres_loc_start, rng, seed, prior, numeric_factor_boost,
+                dgp_mode, unmeasured_conf_sign,
+            )
 
         # 4. Compute strictly context-only GPU SentKM + optional NumKM + optional LexSVD
         # (thinned episodes project compact arrays holding only the retained notes' entries)
@@ -3309,6 +3342,7 @@ class MMAIv23EpisodeStore:
                         "true_y1": true_y1,
                         "true_ite": true_ite,
                         "_conversion_effect": coefficient,
+                        "_unified": unified,
                         "meta": {"is_null_hte": is_null_hte},
                     },
                     otype,
@@ -3334,21 +3368,24 @@ class MMAIv23EpisodeStore:
                 from oci.tabular_pfn.outcomes import sample_training_role_hints
 
                 col_roles = np.zeros(p_tot, dtype=np.int64)
-                c_set = set(map(int, c_loc)) if np.ptp(true_prop) > 0 else set()
-                p_set = set(map(int, y_locs))
-                m_set = (set(map(int, ht_locs)) | interaction_modifiers) if np.ptp(coefficient) > 0 else set()
-                for j_col, loc_id in enumerate(rev_loc_sorted):
-                    li = int(loc_id)
-                    is_c = li in c_set
-                    is_m = li in m_set
-                    if is_c and is_m:
-                        col_roles[j_col] = 5  # dual_role
-                    elif is_m:
-                        col_roles[j_col] = 4  # modifier
-                    elif is_c:
-                        col_roles[j_col] = 3  # confounder
-                    elif li in p_set:
-                        col_roles[j_col] = 2  # prognostic
+                if unified is not None:
+                    col_roles[:n_tabular_cols] = unified.roles[rev_loc_sorted]
+                else:
+                    c_set = set(map(int, c_loc)) if np.ptp(true_prop) > 0 else set()
+                    p_set = set(map(int, y_locs))
+                    m_set = (set(map(int, ht_locs)) | interaction_modifiers) if np.ptp(coefficient) > 0 else set()
+                    for j_col, loc_id in enumerate(rev_loc_sorted):
+                        li = int(loc_id)
+                        is_c = li in c_set
+                        is_m = li in m_set
+                        if is_c and is_m:
+                            col_roles[j_col] = 5  # dual_role
+                        elif is_m:
+                            col_roles[j_col] = 4  # modifier
+                        elif is_c:
+                            col_roles[j_col] = 3  # confounder
+                        elif li in p_set:
+                            col_roles[j_col] = 2  # prognostic
                 rh_np = sample_training_role_hints(
                     col_roles[:n_tabular_cols],
                     np.random.default_rng([int(seed) & 0xFFFFFFFF, 0x56323348]),

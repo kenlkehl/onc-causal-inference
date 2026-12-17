@@ -391,6 +391,15 @@ def test_prepare_cache_sample_episode_and_query_blind_sent_km(tmp_path):
     store = MMAIv23EpisodeStore(cache_dir, split="train_unseen")
     assert all(pid.startswith("PAT_UNSEEN_") for pid in store.patient_ids)
 
+    from oci.tabular_pfn.program_prior import load_library
+
+    prior = PriorConfig(survival_outcome_prob=1., survival_estimand="rmst", role_hint_prob=1.)
+    unified = load_library("benchmarks/prior_rounds/library/unified_v1.json")
+    ep = store.sample_episode(123, 24, 6, "cpu", sent_km_k=4, notes_only_prob=0.,
+                              prior=prior, unified_prior=unified)
+    assert ep["meta"]["dgp_mode"] == "unified" and ep["meta"]["outcome_type"] == "rmst"
+    assert ep["event_ctx"].numel() == 24 and torch.isfinite(ep["true_y1_q"]).all()
+
     # Verify strict zero query leakage in project_cached_sent_km
     ctx_idx = np.arange(0, 20, dtype=np.int64)
     q_idx = np.arange(20, 28, dtype=np.int64)

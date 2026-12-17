@@ -402,6 +402,7 @@ def test_archived_preset_hashes_are_unchanged():
     assert set(PRESETS) == set(PRESET_HASHES) | {
         "SparseTabularCausalPFN",
         "SparseTabularCausalPFN_programs_round01",
+        "SparseTabularCausalPFN_unified",
     }
 
 

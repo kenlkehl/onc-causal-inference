@@ -1,4 +1,7 @@
-"""Hierarchical program-library prior for SparseTabularCausalPFN.
+"""Frozen training distributions for SparseTabularCausalPFN.
+
+The ``unified_prior_v1`` schema uses :mod:`causal_programs.unified` for every
+study. The grammar, macro and padding options below apply to program libraries.
 
 A *library* (JSON, schema ``prior_library_v1``, normally
 ``benchmarks/prior_rounds/library/round_NN.json``) freezes one round's training prior::
@@ -71,6 +74,8 @@ import numpy as np
 import causal_programs as cp
 from causal_programs.covariates import generate_columns
 from causal_programs.schema import COLUMN_TYPES
+from causal_programs.unified import SCHEMA as UNIFIED_SCHEMA
+from causal_programs.unified import UnifiedPrior
 
 from .prior import (
     DGP_FAMILIES,
@@ -90,7 +95,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SMALL_P_MONITOR_FAMILY = "small_p_monitor"
 _TOP_KEYS = {"schema", "round", "name", "grammar", "padding", "small_p", "stream_b", "stream_c", "notes",
              "description", "plugins"}
-_LIBRARY_CACHE: dict[str, Library] = {}
+_LIBRARY_CACHE: dict[str, Library | UnifiedPrior] = {}
 
 __all__ = [
     "LEGACY_PREFIX",
@@ -103,6 +108,7 @@ __all__ = [
     "library_record_programs",
     "library_small_p_fractions",
     "load_library",
+    "record_sampler",
     "program_feature_count",
     "resolve_library_path",
     "sample_library_program",
@@ -456,13 +462,15 @@ def _parse_stream_c(raw: Any) -> dict[str, Any]:
     return {"record_program_prob": prob, "record_programs": out}
 
 
-def library_record_programs(library: Library) -> list[dict[str, Any]]:
+def library_record_programs(library: Library | UnifiedPrior) -> list[dict[str, Any]]:
     """The library's Stream-C record programs (``name``, ``weight``, ``program``, ``program_sha256``)."""
+    if isinstance(library, UnifiedPrior):
+        return []
     return [dict(e) for e in library.stream_c.get("record_programs") or []]
 
 
-def load_library(path: str | Path, *, use_cache: bool = True) -> Library:
-    """Load and validate a ``prior_library_v1`` file (cached per resolved path, size, and mtime).
+def load_library(path: str | Path, *, use_cache: bool = True) -> Library | UnifiedPrior:
+    """Load a frozen unified or program-library prior (cached per resolved path, size, and mtime).
 
     Every external macro must be ``legacy:<family>`` for a family in
     :data:`~oci.tabular_pfn.prior.DGP_FAMILIES`; named programs must be distinct tabular
@@ -478,7 +486,14 @@ def load_library(path: str | Path, *, use_cache: bool = True) -> Library:
         raw = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise LibraryError(f"{resolved}: not valid JSON: {exc}") from exc
-    lib = _parse_library(raw, resolved, hashlib.sha256(data).hexdigest())
+    sha = hashlib.sha256(data).hexdigest()
+    if isinstance(raw, dict) and raw.get("schema") == UNIFIED_SCHEMA:
+        try:
+            lib = UnifiedPrior.parse(raw, resolved, sha)
+        except ValueError as exc:
+            raise LibraryError(f"{resolved}: {exc}") from exc
+    else:
+        lib = _parse_library(raw, resolved, sha)
     if use_cache:
         _LIBRARY_CACHE[key] = lib
     return lib
@@ -660,7 +675,7 @@ def sample_library_study(
     seed: int,
     n_total: int,
     *,
-    library: Library,
+    library: Library | UnifiedPrior,
     prior: PriorConfig,
     num_features: int | None = None,
     include_conversion_effect: bool = False,
@@ -677,6 +692,11 @@ def sample_library_study(
     ``library_sha256``, ``program_sha256`` (program studies), ``p``, and ``is_null_hte``.
     The same seed, size, library, and config give identical output.
     """
+    if isinstance(library, UnifiedPrior):
+        from .unified_prior import sample_unified_study
+
+        return sample_unified_study(seed, n_total, library=library, prior=prior, num_features=num_features,
+                                    include_conversion_effect=include_conversion_effect)
     rng = np.random.default_rng(seed)
     kind, obj = cp.sample(library.grammar, rng)
     if kind == "macro":
@@ -710,9 +730,18 @@ def sample_library_study(
     return study
 
 
+def record_sampler(library: Library | UnifiedPrior):
+    """Record adapters use a unified prior directly or a legacy program callable."""
+    from functools import partial
+
+    return library if isinstance(library, UnifiedPrior) else partial(sample_library_program, library)
+
+
 def sample_library_program(library: Library, rng: np.random.Generator, *, max_tries: int = 50) -> dict:
     """A grammar or named program from the library's top-level distribution conditioned on
     not being a legacy macro (rejection sampling with :func:`causal_programs.sample`)."""
+    if isinstance(library, UnifiedPrior):
+        raise LibraryError("unified priors generate studies directly, use record_sampler for records")
     for _ in range(int(max_tries)):
         kind, obj = cp.sample(library.grammar, rng)
         if kind == "program":
@@ -720,13 +749,18 @@ def sample_library_program(library: Library, rng: np.random.Generator, *, max_tr
     raise LibraryError(f"no program drawn in {max_tries} tries; the library's program mass is too small")
 
 
-def sample_small_p_monitor_study(seed: int, n_total: int, *, library: Library, max_p: int = 5,
+def sample_small_p_monitor_study(seed: int, n_total: int, *, library: Library | UnifiedPrior, max_p: int = 5,
                                  max_tries: int = 500, prior: PriorConfig | None = None) -> dict:
     """A small-P monitor study: a named program with at most ``max_p`` columns (half of the
     draws, uniformly over such programs) or a grammar program with at most ``max_p`` columns
     (rejection sampled), simulated without padding. ``meta["family"]`` is ``"named:<macro>"``
     or ``"program"``; ``meta["monitor"]`` is ``"small_p"``."""
     rng = np.random.default_rng(seed)
+    if isinstance(library, UnifiedPrior):
+        p = int(rng.integers(1, max_p + 1))
+        study = sample_library_study(seed, n_total, library=library, prior=prior or PriorConfig(), num_features=p)
+        study["meta"]["monitor"] = "small_p"
+        return study
     small_named = sorted(n for n, prog in library.named_programs.items() if program_feature_count(prog) <= max_p)
     if small_named and rng.random() < 0.5:
         label = small_named[int(rng.integers(len(small_named)))]
@@ -781,7 +815,7 @@ def library_small_p_fractions(
         "n": int(n),
         "p_le_5": float(np.mean(ps <= 5)),
         "p_le_10": float(np.mean(ps <= 10)),
-        "targets": dict(library.small_p),
+        "targets": {} if isinstance(library, UnifiedPrior) else dict(library.small_p),
         "p_quantiles": {f"p{q}": float(np.percentile(ps, q)) for q in (5, 10, 25, 50, 75, 90, 95)},
         "source_fractions": {k: v / float(n) for k, v in sorted(sources.items())},
     }
