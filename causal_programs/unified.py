@@ -13,9 +13,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from scipy.special import expit, logit
 
 from . import rmst
+from .numeric import expit
 
 SCHEMA = "unified_prior_v1"
 _WEIGHTS = {
@@ -82,8 +82,20 @@ class UnifiedPrior:
             *_INTERVALS,
             *_PROBS,
         }
+        # Unmodified v1 manifests predate sparse draws. An absent control
+        # means the original unrestricted support distribution.
+        if "needle_probability" in raw or "needle_min_width" in raw:
+            expected.update(("needle_probability", "needle_min_width"))
         if set(raw) != expected or raw["schema"] != SCHEMA:
             raise ValueError(f"invalid {SCHEMA} keys {sorted(set(raw) ^ expected)}")
+        needle = raw.get("needle_probability", 0.0)
+        minimum = raw.get("needle_min_width", 20)
+        if not (
+            _number(needle) and 0 <= needle <= 1 and _integer(minimum) and minimum >= 3
+        ):
+            raise ValueError(
+                "needle_probability must be in [0, 1] and needle_min_width an integer >=3"
+            )
         if not (
             _integer(raw["round"])
             and isinstance(raw["name"], str)
@@ -267,9 +279,14 @@ def _support(eligible, shared, prior, rng):
     return order[:k]
 
 
+def _logit(p):
+    return np.log(p) - np.log1p(-p)
+
+
 def _mean_logistic(score, mean):
     """A cohort intercept, calibrated on pretreatment inputs alone."""
-    lo, hi = logit(mean) - score.max(), logit(mean) - score.min()
+    intercept = _logit(mean)
+    lo, hi = intercept - score.max(), intercept - score.min()
     for _ in range(32):
         mid = (lo + hi) / 2
         if expit(score + mid).mean() < mean:
@@ -296,7 +313,7 @@ def binary_arms(p0, deviation, mean_effect, scale):
         raw = p0 * np.exp(v - v.max())
         p1 = raw * (target / raw.mean())
     elif scale == "odds":
-        p1 = _mean_logistic(logit(p0) + v, target)
+        p1 = _mean_logistic(_logit(p0) + v, target)
     else:
         raise ValueError(f"unknown treatment scale {scale}")
     if not np.all((0 < p1) & (p1 < 1)):
@@ -351,12 +368,22 @@ def _gain(attempt, band):
     return 1.0 + 0.5 * attempt
 
 
-def draw_mechanism(prior, seed, x, *, effect=None):
+def draw_mechanism(prior, seed, x, *, effect=None, table_width=None):
     """Shared structural equations. The support pool is independent of extra distractors."""
     z = _inputs(x)
     eligible = np.flatnonzero(z.std(0) > 1e-7)
+    width = x.shape[1] if table_width is None else table_width
+    needle_eligible = width >= prior.raw.get("needle_min_width", 20)
+    sparse_rng = _rng(seed, 32)
+    needle = needle_eligible and sparse_rng.random() < prior.raw.get(
+        "needle_probability", 0.0
+    )
+    if needle:
+        count = min(len(eligible), int(sparse_rng.integers(1, 3)))
+        eligible = sparse_rng.choice(eligible, size=count, replace=False)
     design = _rng(seed, 10)
     randomized = design.random() < prior.raw["randomized_probability"]
+    randomized_draw = randomized
     prevalence = design.uniform(*prior.raw["propensity_range"])
     strength = design.uniform(*prior.raw["assignment_strength"])
     kind = prior.choose("effects", _rng(seed, 11)) if effect is None else effect
@@ -406,6 +433,11 @@ def draw_mechanism(prior, seed, x, *, effect=None):
         "assignment_strength": 0.0 if randomized else float(strength),
         "effect_structure": kind,
         "requested_structure": requested,
+        "randomized_draw": bool(randomized_draw),
+        "needle_eligible": bool(needle_eligible),
+        "needle": bool(needle),
+        "eligible_columns": len(eligible),
+        "structural_columns": int((roles > 0).sum()),
         "operators": {"t": t_ops, "y": y_ops, "tau": e_ops},
         "support": {
             key: np.flatnonzero(mask).tolist()
@@ -456,7 +488,7 @@ def _binary(m, p0, scale, attempt, band):
         if not m.meta["structural_constant"]:
             info["requested_mean_rd"] = None
             if scale == "odds":
-                p1 = expit(logit(p0) + shift)
+                p1 = expit(_logit(p0) + shift)
             elif scale == "rr":
                 p1 = p0 * np.exp(shift)
             else:

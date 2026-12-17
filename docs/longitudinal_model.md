@@ -671,7 +671,14 @@ With multiple GPUs the trainer assigns the most expensive studies first to the
 rank with the least estimated work. Context length and stream determine the cost
 estimate. The original micro-step index determines each study's random draws.
 
-**Program-library training (prior rounds).** These `multimodal_pfn train` options connect Stage 3
+**Training with the shared study generator.** The `MultimodalTabularPFN` preset uses
+the [unified prior](unified_prior.md) on eligible inputs from each of the three
+streams and tabular replay. All Stream B studies use the informative presence
+stream and shared mechanism sampler. To transfer a learned tabular distribution
+use `--prior-library` with a frozen copy of `teaching/trained_prior.json`.
+The tabular policy stays fixed during multimodal training.
+
+**Historical program-library replay.** These `multimodal_pfn train` options connect Stage 3
 to a prior round's program library ([prior rounds](prior_rounds.md)):
 
 - `--prior-library PATH` gives tabular replay and the in-loop tabular monitor a `PriorConfig`

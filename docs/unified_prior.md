@@ -1,8 +1,8 @@
 # A shared study generator for the causal PFN
 
-The experimental presets are `SparseTabularCausalPFN_unified` and
-`MultimodalTabularPFN_unified`. Both read the
-[unified prior](../benchmarks/prior_rounds/library/unified_v1.json).
+The `SparseTabularCausalPFN` and `MultimodalTabularPFN` training presets
+both read the [unified prior](../benchmarks/prior_rounds/library/unified_v2.json).
+The two names ending in `_unified` use the same starting distribution.
 A prior specifies how likely different data-generating mechanisms are during
 training. These probabilities are design choices for experiments. They do
 not estimate how common the mechanisms are in oncology.
@@ -65,6 +65,31 @@ To hold the original causal variables and factual data fixed while changing
 width, use `sample_unified_study(..., num_features=1, extra_features=31)`.
 Changing `num_features` alone changes the eligible pool.
 
+### Sparse signals in wide studies
+
+At a base width of at least `needle_min_width` (20), a study has probability
+`needle_probability` (0.25) of restricting the shared pool to one or two
+random, nonconstant inputs. When both sizes are possible they are equally
+likely. The remaining measurements, proxies, missingness and table width
+stay intact. For records, width means the number of inputs supplied by the
+record adapter. Appended distractors in a paired experiment never change
+eligibility. The starting tabular distribution therefore deliberately makes
+0.68 × 0.25 = 17% of all studies sparse this way.
+
+Distinguish the selected pool from the union of predictors actually used by
+the assignment, prognosis and treatment equations. A randomization or null
+draw can leave part or all of the pool unused. Ordinary studies can also
+use only one or two predictors. The counts include instruments and exclude
+columns used solely for censoring. Divide `n_needle` and
+`n_wide_one_or_two` separately by `n_needle_eligible` after summing over
+steps. The population audit gives the same breakdown by study type.
+
+For example, with seed 73819001, 2,000 studies and 128 patients per study,
+1,401 tables were eligible. The sampler restricted 359 of them (25.6%),
+with one structural predictor in 204 and two in 155. Overall, 572 eligible
+studies (40.8%) used one or two predictors. To tune this behavior, copy
+the starting JSON, edit the two controls and supply `--prior-library PATH`.
+
 ## Keeping meaningful signal
 
 The simulator checks **patient-level oracle variation** before sampling
@@ -107,6 +132,94 @@ Look at `meta.signals` on a generated episode and
 `n_signal_{propensity,baseline,effect}_{targeted,retried,missed}` in tabular
 training metrics. Sum counts across steps before computing miss rates.
 
+## Online teaching
+
+The [teaching policy](../oci/tabular_pfn/teaching.py) learns a distribution
+of training studies during a single tabular run. Add `--outer-loop` to load
+the [default schedule](../benchmarks/prior_rounds/outer_policy.json), or
+pass `--outer-loop PATH` for a custom JSON schedule. Omit the flag for
+fixed sampling. Use fresh output directories.
+
+```bash
+python -m oci.tabular_pfn.cli train --preset SparseTabularCausalPFN \
+  --outer-loop --run-dir artifacts/tabular-adaptive --device cuda
+
+# After an interruption, the checkpoint supplies the policy and its schedule.
+python -m oci.tabular_pfn.cli resume --preset SparseTabularCausalPFN \
+  --run-dir artifacts/tabular-adaptive --device cuda
+```
+
+The student is the PFN. The teacher chooses study characteristics. The
+teacher gets credit for improving the student on difficult examples.
+For example, more training on true nulls might help the student stop
+inventing patient differences in wide tables. The most useful training
+cases can look different from the cases where the student makes mistakes.
+
+1. **Draw one batch.** Independently for each study, use the original
+   distribution with probability 0.20. Otherwise draw from the current
+   policy. The policy controls sparsity in wide studies, randomization,
+   missingness, treatment effect structure, binary effect scale, survival
+   pattern and censoring. Endpoint proportions, widths, operator weights
+   and signal safeguards stay fixed.
+2. **Measure the student.** Every fourth optimizer step, generate three
+   fresh [feedback studies](../oci/tabular_pfn/policy_feedback.py) per
+   active endpoint, each with 384 context patients and 128 queries. They
+   use separate equations and seeds. Score the queries before and after
+   the real optimizer step, keeping the patients, labels, censoring and
+   case weights identical. Oracle labels enter scoring only. None of
+   these studies count as validation or test data.
+3. **Emphasize current errors.** For one study let D be the query error in
+   the predicted arm difference. Loss L is mean squared D plus the population
+   variance of D and 0.25 times mean squared error across both arm means.
+   This explicitly penalizes spurious heterogeneity. Within each endpoint
+   split half the weight equally and the rest in proportion to L before
+   the update plus 0.0001. Reward is the weighted mean of
+   `log((L_before + 0.0001) / (L_after + 0.0001))`, averaged equally
+   across endpoints. Unchanged errors earn zero even on the hardest cases.
+4. **Update every 1,000 steps.** The global batch is one action. For a
+   category with probability p, its logit score is the observed count
+   minus p times the number of eligible policy draws. Exclude frozen draws
+   and inapplicable choices, such as a binary link in an RMST study.
+   Multiply the score by reward minus a moving average of earlier rewards.
+   The mean over 250 probes estimates a one-step policy gradient
+   (REINFORCE). The policy needs no gradients through the simulator.
+5. **Limit drift.** Skip an axis if any enabled category has fewer than
+   24 visits. Scale each gradient by its estimated standard error, remove
+   the first unit of magnitude and cap the remainder at two. Start with a
+   logit step size of 0.08. Reserve half of each original probability
+   as a floor, keep disabled categories off and halve the step until the
+   sum of new-to-current categorical KL divergences is at most 0.005.
+
+The teacher learns the immediate value of a batch conditional on the
+current PFN and optimizer. Long-delayed gains, interactions among choices
+and changes in difficulty over training may be missed. The uncertainty
+scaling is a noise heuristic because consecutive updates share a training
+trajectory. A positive reward does not establish generalization. The
+feedback generator itself encodes assumptions, including a limited range
+of table widths and survival mechanisms.
+
+### Recover and inspect a run
+
+The checkpoint carries the schedule, policy, moving baseline and partial
+round observations. Resume checks the starting prior, generator and
+teacher code hashes and training settings. All ranks share one policy.
+Workers defer prefetch across an update. Monitoring continues to use
+the fixed starting prior.
+
+* `metrics.jsonl` records the policy round, active policy hash, number
+  of original draws, and reward at probe steps.
+* `teaching/update_NNN.json` gives per-probe losses, weights, choices
+  aggregated by category, gradients and the proposed distribution.
+* `teaching/prior_NNN.json` is the distribution after update NNN.
+  `current.json` is ready for the next step. The final proposal may
+  never have supplied a training example.
+* `teaching/trained_prior.json` contains the adaptive component used at
+  the checkpoint step. To test that distribution on records, copy this
+  snapshot to a stable path and pass it to multimodal training with
+  `--prior-library PATH`. The multimodal preset uses the fixed starting
+  prior by default. It does not run the tabular teacher or mix in replay
+  of the original distribution when using a snapshot.
+
 ## Compare candidates
 
 Run the population audit on a candidate file. The second draw set conditions
@@ -119,18 +232,22 @@ python -m oci.tabular_pfn.unified_audit \
   --out profile.json
 ```
 
-Reproduce one pair of CPU pilots. This trains two small networks for 100
-updates each, saves at step 50, resumes, and evaluates both. Use fresh
-output paths. Each pilot directory holds local checkpoints.
+Check the adaptive policy against a fixed control with the same starting
+prior, model, seed and optimizer budget. This trains two small CPU networks
+for 100 updates each, saves at step 50, resumes and evaluates both.
+The pilot compresses the schedule to 25 steps per round, probes every step,
+uses 96 context patients, 32 queries and at most 64 columns for feedback,
+and requires three visits. The adaptive run pays for extra forward passes.
 
 ```bash
 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
 python -m oci.tabular_pfn.unified_challenge \
-  --pilot-dir pilot-42 --training-seed 42 --context 200 --query 64 \
+  --adaptive-pilot --pilot-dir pilot-42 --training-seed 42 --context 200 --query 64 \
   --blocks 16 --seed 31103257 --out comparison-42.json
 ```
 
-The default reference is the Round 1 prior. To test a new candidate, copy
+For a comparison of two fixed priors omit `--adaptive-pilot`. The default
+reference in that mode is the Round 1 prior. To test a new candidate, copy
 the JSON to a new version, give it a new name and round, and adjust specific
 parameters. Supply `--prior` to the audit and `--reference-prior` and
 `--candidate-prior` to the pilot. The input files and generator sources are
@@ -138,7 +255,7 @@ hashed. Training resumes require the same prior and generator sources.
 Use a new run directory when changing them.
 
 For two existing tabular runs, substitute `--reference RUN_A --candidate RUN_B`
-for `--pilot-dir` and omit `--training-seed`. The comparison checks the
+for `--pilot-dir` and omit `--training-seed` and `--adaptive-pilot`. The comparison checks the
 architecture, step count, initialization source, training seed, learning
 schedule and study sizes. Keep endpoint proportions and role-hint policy
 fixed for comparisons of the mechanism generator.
@@ -162,7 +279,7 @@ with a regression through the origin. Paired intervals resample whole
 patient blocks and condition on the trained models and the challenge laws.
 They exclude uncertainty across training runs or new mechanism families.
 
-For hill climbing, change a small number of parameters per round. Predeclare
+For a decision about using the teacher in production, predeclare
 a primary improvement and acceptable losses on other endpoints and width
 groups. Repeat with multiple training seeds, then check promising candidates
 on independently authored, unsealed validation mechanisms. Repeated pilots
@@ -170,7 +287,53 @@ become development data. Keep the final reserve separate. The two commands
 above neither use the sealed benchmark nor update the Round 1 ledger. The
 grammar-specific optimizer remains available for its original schema.
 
-## Initial measurements
+### Fixed versus adaptive CPU pilot
+
+Three matched pairs used training seeds 42, 117 and 231. Use the
+`--adaptive-pilot` command above with `--context 128 --query 48 --blocks 24
+--seed 50551`, each training seed and fresh paths. The table averages
+patient-level treatment-effect RMSE across the three runs per method.
+The constant comparator gives each patient the adaptive model's mean
+predicted effect for that study. Binary error is in risk units, continuous
+error in native units and RMST error in fractions of the horizon.
+
+| Endpoint | Fixed | Adaptive | Constant | Adaptive, one column | Constant, one column | Adaptive, 31 distractors | Constant, 31 distractors |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Binary | 0.1542 | 0.1520 | 0.1172 | 0.1025 | 0.1060 | 0.1883 | 0.1275 |
+| Continuous | 0.1220 | 0.1207 | 0.1163 | 0.0962 | 0.1074 | 0.1407 | 0.1246 |
+| RMST | 0.1536 | 0.1512 | 0.1211 | 0.1047 | 0.1115 | 0.1858 | 0.1301 |
+
+Adaptive sampling reduced error in seven of nine endpoint-by-seed
+comparisons. Binary and RMST error increased slightly at seed 231.
+With only one column, the adaptive model beat its constant comparator
+on average for each endpoint. Adding 31 distractors to the same patients
+reversed that result for all three. The small change from adaptation
+leaves most of this problem unresolved.
+
+The last active policy's sparse-draw probability was 25.0%, 26.5% and
+23.8% across seeds. The teacher has little evidence in these short runs
+that increasing sparse draws immediately improves the student's performance.
+These experiments check implementation and sensitivity to training seed.
+They use tiny models, four short rounds (three proposals used for training)
+and a narrow synthetic challenge. The 24 challenge blocks share trained
+weights. A full training decision needs a longer matched comparison.
+
+### Historical replay
+
+`--historical-families` selects the archived family equations.
+`--preset SparseTabularCausalPFN_programs_round01` reproduces the named
+Round 1 recipe. A `prior_library_v1` file selects the archived grammar
+and template sampler. These paths are isolated in `historical_families.py`
+and `historical_programs.py`. The low-level `PriorConfig()` record retains
+the original defaults for archived checkpoints. In Python, use
+`PriorConfig(**get_preset("SparseTabularCausalPFN")["prior"])` for the
+current joint recipe. The default study sampler uses the unified prior.
+
+## Initial measurements with the fixed v1 prior
+
+These results use [unified_v1.json](../benchmarks/prior_rounds/library/unified_v1.json)
+without forced sparse draws. To repeat them, specify that file with
+`--prior` for the audit and `--candidate-prior` for the fixed pilot.
 
 On 6,000 studies of 256 patients, the exact-zero fractions were 13.2% at
 1–5 columns, 14.1% at 6–19 and 14.6% at 20 or more. Among 823 complete

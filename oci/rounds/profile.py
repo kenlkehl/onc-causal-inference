@@ -125,6 +125,7 @@ SOURCE_FILES = (
     "oci/longitudinal/captured_documented.py", "oci/tabular_pfn/outcomes.py",
     "causal_programs/rmst.py", "causal_programs/continuous.py",
     "causal_programs/unified.py", "oci/tabular_pfn/unified_prior.py",
+    "oci/tabular_pfn/historical_families.py", "oci/tabular_pfn/historical_programs.py",
     "causal_programs/binding.py", "causal_programs/covariates.py", "causal_programs/expr.py",
     "causal_programs/grammar.py", "causal_programs/numeric.py", "causal_programs/plugins.py",
     "causal_programs/program.py", "causal_programs/schema.py",

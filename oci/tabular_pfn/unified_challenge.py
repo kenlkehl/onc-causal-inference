@@ -199,6 +199,15 @@ def compare(reference, candidate, *, seed, blocks, context, query, device):
             "prior": saved.get("prior_library_sha256"),
         }
         settings = saved["settings"]
+        if teacher := settings.get("teacher"):
+            from .teaching import policy_payload
+
+            identities[tag]["teacher"] = {
+                "config": teacher["config"],
+                "code_sha256": teacher["code_sha256"],
+                "rounds": teacher["rounds"],
+                "last_used": policy_payload(teacher["last_used"]).sha256,
+            }
         identities[tag]["generator_sha256"] = settings.get("unified_generator_sha256")
         identities[tag]["training_seed"] = settings.get("seed")
         budget = (
@@ -274,12 +283,17 @@ def compare(reference, candidate, *, seed, blocks, context, query, device):
     }
 
 
-def train_pilot(root, seed, reference_prior, candidate_prior):
-    """A reproducible CPU wiring check. Only the two prior files differ."""
+def train_pilot(root, seed, reference_prior, candidate_prior, *, adaptive=False):
+    """A CPU wiring check for fixed prior comparisons or online teaching."""
+    from dataclasses import asdict, replace
+
+    from causal_programs.unified import UnifiedPrior
+
     from .model import TabularModelConfig
     from .presets import ROUND01_LIBRARY, get_preset
     from .prior import PriorConfig
     from .program_prior import load_library
+    from .teaching import DEFAULT_CONFIG, TeachingConfig
     from .training import run_tabular_training
 
     preset = get_preset("SparseTabularCausalPFN_unified")
@@ -299,9 +313,10 @@ def train_pilot(root, seed, reference_prior, candidate_prior):
             "epi_pair_k": 6,
         }
     )
+    candidate = candidate_prior or preset["prior"]["library_path"]
     distributions = {
-        "reference": reference_prior or ROUND01_LIBRARY,
-        "candidate": candidate_prior or preset["prior"]["library_path"],
+        "reference": reference_prior or (candidate if adaptive else ROUND01_LIBRARY),
+        "candidate": candidate,
     }
     for path in distributions.values():
         load_library(path)
@@ -309,7 +324,23 @@ def train_pilot(root, seed, reference_prior, candidate_prior):
     runs = {}
     for tag, path in distributions.items():
         runs[tag] = root / tag
-        prior = PriorConfig(**{**preset["prior"], "library_path": str(path)})
+        recipe = preset["prior"]
+        if not isinstance(load_library(path), UnifiedPrior):
+            # Preserve the exact historical family weights and measurement settings.
+            replay = get_preset("SparseTabularCausalPFN_programs_round01")["prior"]
+            recipe = {
+                **replay,
+                **{
+                    key: recipe[key]
+                    for key in (
+                        "continuous_outcome_prob",
+                        "survival_outcome_prob",
+                        "survival_estimand",
+                        "role_hint_prob",
+                    )
+                },
+            }
+        prior = PriorConfig(**{**recipe, "library_path": str(path)})
         options = {
             "run_dir": runs[tag],
             "steps": 100,
@@ -325,7 +356,20 @@ def train_pilot(root, seed, reference_prior, candidate_prior):
             "save_every": 100,
             "seed": seed,
         }
+        if adaptive and tag == "candidate":
+            options["outer_loop"] = asdict(
+                replace(
+                    TeachingConfig.load(DEFAULT_CONFIG),
+                    round_steps=25,
+                    probe_every=1,
+                    min_visits=3,
+                    context=96,
+                    queries=32,
+                    max_width=64,
+                )
+            )
         run_tabular_training(**options, stop_at_step=50)
+        options.pop("outer_loop", None)
         run_tabular_training(**options, resume=True)
     return runs
 
@@ -340,6 +384,11 @@ def main():
         help="Train two tiny CPU models in a new directory first",
     )
     parser.add_argument("--training-seed", type=int, default=42)
+    parser.add_argument(
+        "--adaptive-pilot",
+        action="store_true",
+        help="Compare fixed and adaptive sampling of the same unified prior on CPU.",
+    )
     parser.add_argument("--reference-prior", type=Path)
     parser.add_argument("--candidate-prior", type=Path)
     parser.add_argument("--out", type=Path, required=True)
@@ -353,12 +402,17 @@ def main():
     if path.exists():
         parser.error("choose a fresh output file")
     pilot = options.pop("pilot_dir")
+    adaptive = options.pop("adaptive_pilot")
     seed = options.pop("training_seed")
     ref, cand = options.pop("reference_prior"), options.pop("candidate_prior")
+    if adaptive and (pilot is None or ref):
+        parser.error(
+            "--adaptive-pilot requires --pilot-dir and shares --candidate-prior across both runs"
+        )
     if pilot is not None:
         if options["candidate"] or options["reference"]:
             parser.error("supply either --pilot-dir or existing model directories")
-        options.update(train_pilot(pilot, seed, ref, cand))
+        options.update(train_pilot(pilot, seed, ref, cand, adaptive=adaptive))
     elif ref or cand or not options["candidate"] or not options["reference"]:
         parser.error(
             "provide --candidate and --reference, or --pilot-dir with optional prior paths"

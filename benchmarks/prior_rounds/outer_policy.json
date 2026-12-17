@@ -1,0 +1,16 @@
+{
+  "round_steps": 1000,
+  "probe_every": 4,
+  "context": 384,
+  "queries": 128,
+  "max_width": 256,
+  "cases_per_endpoint": 3,
+  "hard_fraction": 0.5,
+  "replay_probability": 0.2,
+  "seed": 904517,
+  "learning_rate": 0.08,
+  "kl_limit": 0.005,
+  "anchor_fraction": 0.5,
+  "min_visits": 24,
+  "min_signal": 1.0
+}

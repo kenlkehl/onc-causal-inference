@@ -30,7 +30,7 @@ from .outcomes import (
     SELECTION_METRIC, checkpoint_score, evaluation_scale, format_monitor_cate,
     format_monitor_correlation, pooled_monitor_correlations, sample_training_role_hints, training_monitor_metrics,
 )
-from .prior import DGP_FAMILIES, ROLE_TO_ID, PriorConfig, sample_tabular_study
+from .prior import DEFAULT_PRIOR, DGP_FAMILIES, ROLE_TO_ID, PriorConfig, sample_tabular_study
 
 #: Small-P monitor (runs when the prior has a program library): studies per evaluation and the
 #: offset of its seeds inside the tier registry's ``selection`` purpose (the main monitor uses
@@ -76,7 +76,7 @@ def _episode_pool(num_workers: int) -> ProcessPoolExecutor:
 
 
 def _sample_episode_worker(args):
-    seed, n_ctx, n_q, num_features, prior_dict, family = args
+    seed, n_ctx, n_q, num_features, prior_dict, family, *policy = args
     prior = PriorConfig(**prior_dict)
     if family is not None and family not in DGP_FAMILIES:
         from .program_prior import (
@@ -91,9 +91,15 @@ def _sample_episode_worker(args):
             seed, n_ctx + n_q, library=load_library(prior.library_path), max_p=SMALL_P_MONITOR_MAX_P,
             prior=prior,
         )
-    episode = sample_tabular_study(
-        seed, n_ctx + n_q, num_features=num_features, prior=prior, family=family
-    )
+    if policy:
+        from .unified_prior import sample_unified_study
+
+        episode = sample_unified_study(seed, n_ctx + n_q, num_features=num_features, prior=prior, library=policy[0])
+        episode["meta"]["anchor_replay"] = policy[1]
+    else:
+        episode = sample_tabular_study(
+            seed, n_ctx + n_q, num_features=num_features, prior=prior, family=family
+        )
     # Preserve the global draw identity when distributing studies across ranks.
     if prior.role_hint_prob > 0.0 and prior.design_split == "train":
         episode["role_hints"] = sample_training_role_hints(
@@ -470,7 +476,7 @@ def evaluate_tabular(
     context_size: int = 800,
     query_size: int = 128,
     num_features: int | None = None,
-    prior: PriorConfig = PriorConfig(),
+    prior: PriorConfig = DEFAULT_PRIOR,
     family: str | None = None,
     seed: int = 100_001,
     compute_baselines: bool = True,
@@ -904,7 +910,7 @@ def probe_gradient_balance(
     context_size: int = 400,
     query_size: int = 64,
     num_features: int | None = 128,
-    prior: PriorConfig = PriorConfig(),
+    prior: PriorConfig = DEFAULT_PRIOR,
     seed: int = 900_001,
 ) -> dict:
     """Measure per-component weighted gradient norms and CATE-outcome alignment without mutating weights.
@@ -1142,7 +1148,7 @@ def run_tabular_training(
     device: str = "cuda",
     *,
     cfg: TabularModelConfig = TabularModelConfig(),
-    prior: PriorConfig = PriorConfig(),
+    prior: PriorConfig = DEFAULT_PRIOR,
     min_context_size: int = 80,
     context_size: int = 3000,
     query_size: int = 64,
@@ -1164,6 +1170,7 @@ def run_tabular_training(
     seed: int = 42,
     resume: bool = False,
     init_from: str | Path | None = None,
+    outer_loop: dict | None = None,
     group: TrainingGroup = SINGLE_PROCESS,
 ) -> Path:
     """Train or resume SparseTabularCausalPFN on high-P sparse synthetic causal studies.
@@ -1175,8 +1182,10 @@ def run_tabular_training(
     checkpoint settings record the source path, step, and SHA-256. With
     ``prior.library_path`` set, the library file's SHA-256 is recorded in every checkpoint and
     a resume refuses a library whose bytes changed; evaluations then also run the small-P
-    monitor (:data:`SMALL_P_MONITOR_STUDIES` named and grammar programs with P <= 5 on
-    ``selection`` seeds), logged as ``eval_smallp_*`` keys. Every evaluation logs its
+    monitor (:data:`SMALL_P_MONITOR_STUDIES` studies with P <= 5 on
+    ``selection`` seeds), logged as ``eval_smallp_*`` keys. Pass a teaching schedule in
+    ``outer_loop`` to learn the unified sampling probabilities. The checkpoint restores
+    the schedule and the in-progress round. Every evaluation logs its
     ``by_family`` and ``by_p_bucket`` metrics (:func:`flatten_eval_metrics`). With
     ``eval_large_context_size`` and ``eval_large_studies`` both positive, every evaluation also
     runs ``eval_large_studies`` studies at that context size (``eval_num_features`` columns,
@@ -1301,6 +1310,26 @@ def run_tabular_training(
     # Strictly enforce train split for Nemotron oncology designs during training
     prior = replace(prior, design_split="train")
     prior_dict = asdict(prior)
+    # The evaluation prior stays fixed. Only training workers see the learned distribution.
+    teacher = None
+    restored = saved_settings.get("teacher") if resume else None
+    if outer_loop is not None or restored is not None:
+        from .teaching import Teacher, TeachingConfig
+
+        if resume and restored is None:
+            raise ValueError("cannot enable a teaching policy on resume of a fixed-prior run")
+        if prior.library_path is None:
+            raise ValueError("outer loop requires a unified prior")
+        if restored is not None:
+            for key in (
+                "seed", "grad_accum_steps", "context_size", "min_context_size",
+                "query_size", "steps", "lr", "warmup_steps", "weight_decay",
+            ):
+                if settings[key] != saved_settings[key]:
+                    raise ValueError(f"outer-loop resume changed {key}")
+        schedule = TeachingConfig(**(outer_loop if outer_loop is not None else restored["config"]))
+        teacher = Teacher(schedule, load_library(prior.library_path), prior, group, dev, run_dir, restored)
+        settings["teacher"] = teacher.state
     # One draw per global episode, even on resume or after changing world size.
     rng = np.random.default_rng(seed)
     rng.bit_generator.advance(start_step * grad_accum_steps)
@@ -1318,7 +1347,10 @@ def run_tabular_training(
         studies = _tabular_studies(
             rng, seed, step_num, grad_accum_steps, min_context_size, context_size, group
         )
-        return [(ep_seed, n_ctx, query_size, None, prior_dict, None) for ep_seed, n_ctx in studies]
+        return [
+            (ep_seed, n_ctx, query_size, None, prior_dict, None, *(teacher.sample(ep_seed) if teacher else ()))
+            for ep_seed, n_ctx in studies
+        ]
 
     t_start = time.time()
     try:
@@ -1334,17 +1366,25 @@ def run_tabular_training(
 
             if pool is not None:
                 episodes = [f.result() for f in pending_futures]
-                if step < end_step:
+                if step < end_step and not (teacher and teacher.boundary(step)):
                     pending_futures = [pool.submit(_sample_episode_worker, t) for t in _make_tasks(step + 1)]
                 else:
                     pending_futures = None
             else:
                 episodes = [_sample_episode_worker(t) for t in _make_tasks(step)]
 
+            probe = None
+            policy_round = teacher.state["rounds"] if teacher else None
+            if teacher and teacher.probing(step):
+                probe = teacher.before(model, step, episodes)
             model.train()
             optimizer.zero_grad(set_to_none=True)
             acc = {
                 "invalid_studies": 0,
+                "n_needle_eligible": 0,
+                "n_anchor_replay": 0,
+                "n_needle": 0,
+                "n_wide_one_or_two": 0,
                 # All ranks reduce an identical, fixed order of counters even
                 # if a rank happens to draw only one endpoint or no studies.
                 "n_binary": 0, "n_continuous": 0, "n_rmst": 0, "n_survival": 0,
@@ -1379,6 +1419,11 @@ def run_tabular_training(
                 p_list.append(ep["meta"]["p"])
                 n_list.append(n_ctx)
                 acc[f"n_{otype}"] += 1
+                acc["n_anchor_replay"] += int(ep["meta"].get("anchor_replay", False))
+                if ep["meta"].get("needle_eligible"):
+                    acc["n_needle_eligible"] += 1
+                    acc["n_needle"] += int(ep["meta"]["needle"])
+                    acc["n_wide_one_or_two"] += int(1 <= ep["meta"]["structural_columns"] <= 2)
                 for axis, diagnostic in ep["meta"].get("signals", {}).items():
                     acc[f"n_signal_{axis}_targeted"] += int(diagnostic["floor"] > 0)
                     acc[f"n_signal_{axis}_retried"] += int(diagnostic["attempts"] > 1)
@@ -1458,9 +1503,20 @@ def run_tabular_training(
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
             optimizer.step()
 
+            if teacher:
+                teacher.state["last_used"] = teacher.prior.raw
+                metrics["teacher_round"] = policy_round
+                metrics["training_prior_sha256"] = teacher.prior.sha256
+                if probe is not None:
+                    metrics.update(teacher.after(model, step, probe))
+                # Defer one prefetch at a boundary. Every rank must draw the
+                # next step from the updated policy, including after resume.
+                if pool is not None and step < end_step and teacher.boundary(step):
+                    pending_futures = [pool.submit(_sample_episode_worker, t) for t in _make_tasks(step + 1)]
             need_eval = eval_every > 0 and (step % eval_every == 0 or step == steps)
             need_save = save_every > 0 and (step % save_every == 0 or step == steps)
             need_save |= (recovery_every > 0 and step % recovery_every == 0) or step == stop_at_step
+            need_save |= bool(teacher and (teacher.boundary(step) or step == steps))
             if not group.primary:
                 if need_eval or step % 250 == 0:
                     _release_host_memory()
@@ -1590,6 +1646,8 @@ def run_tabular_training(
                 save_tabular_checkpoint(
                     run_dir / "checkpoint.pt", model, optimizer, step, settings, prior
                 )
+                if teacher:
+                    teacher.export_trained_prior()
             if need_eval or need_save:
                 group.barrier()
     finally:

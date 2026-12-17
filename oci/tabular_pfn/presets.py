@@ -2,9 +2,8 @@
 
 Recipe names identify the model class and the outcome mixture, prior round or training date.
 
-* ``SparseTabularCausalPFN``: current flagship multi-outcome recipe extending
-  ``SparseTabularCausalPFN_programs_round01`` with binary (50%), affine-invariant continuous (25%),
-  and direct restricted mean survival time (RMST, 25%) outcomes from the round-1 program library,
+* ``SparseTabularCausalPFN``: shared study generator with binary (50%), affine-invariant continuous (25%),
+  and direct restricted mean survival time (RMST, 25%) outcomes,
   partial/noisy confounder & modifier role-hint training (50%), gradient-calibrated scale-normalized
   ``rmse_mse`` CATE supervision (``cate_loss_weight=0.85``) plus direct ARD CATE supervision on
   gates/solvers (``ard_cate_loss_weight=0.35``), and periodic gradient-balance probing
@@ -42,7 +41,7 @@ import json
 from dataclasses import asdict
 
 from .model import TabularModelConfig
-from .prior import PriorConfig
+from .prior import UNIFIED_LIBRARY, PriorConfig
 
 #: Keys of a preset's ``run`` part that a resumed run must keep unchanged.
 RUN_KEYS = (
@@ -89,7 +88,7 @@ ROUND01_LIBRARY = "benchmarks/prior_rounds/library/round_01.json"
 
 PRESETS: dict[str, dict] = {
     "SparseTabularCausalPFN": {
-        "description": "Flagship multi-outcome SparseTabularCausalPFN supporting binary (50%), "
+        "description": "Unified study prior supporting binary (50%), "
         "affine-invariant continuous (25%), and direct restricted mean survival time (RMST, 25%) "
         "outcomes, user-designated confounder/modifier candidate hints (50% partial/noisy hint "
         "training), and primary plus auxiliary CATE supervision with gradient-balance "
@@ -97,8 +96,7 @@ PRESETS: dict[str, dict] = {
         "checkpoint": "final",
         "run": {**_ROUND01_RUN, "grad_probe_studies": 6},
         "prior": {
-            **_PRIOR_8_FAMILY,
-            "library_path": ROUND01_LIBRARY,
+            "library_path": UNIFIED_LIBRARY,
             "continuous_outcome_prob": 0.25,
             "survival_outcome_prob": 0.25,
             "survival_estimand": "rmst",
@@ -118,6 +116,8 @@ PRESETS: dict[str, dict] = {
             "cate_loss_type": "rmse_mse",
             "cate_loss_weight": 0.85,
             "ard_cate_loss_weight": 0.35,
+            "ridge_precision": "mixed",
+            "attention_precision": "fp32_eval",
         },
     },
     "SparseTabularCausalPFN_programs_round01": {
@@ -159,11 +159,6 @@ PRESETS: dict[str, dict] = {
 
 
 PRESETS["SparseTabularCausalPFN_unified"] = copy.deepcopy(PRESETS["SparseTabularCausalPFN"])
-PRESETS["SparseTabularCausalPFN_unified"].update(
-    description="Unified study prior with native binary, continuous and direct RMST endpoints."
-)
-PRESETS["SparseTabularCausalPFN_unified"]["prior"]["library_path"] = "benchmarks/prior_rounds/library/unified_v1.json"
-PRESETS["SparseTabularCausalPFN_unified"]["model"].update(ridge_precision="mixed", attention_precision="fp32_eval")
 
 
 def get_preset(name: str) -> dict:

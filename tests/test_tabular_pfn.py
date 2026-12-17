@@ -271,10 +271,6 @@ def test_cli_train_resume_evaluate_and_predict(tmp_path):
             "60",
             "--query-size",
             "16",
-            "--min-features",
-            "20",
-            "--max-features",
-            "40",
             "--col-dim",
             "32",
             "--study-width",
@@ -676,7 +672,7 @@ def test_v3_five_family_prior_basis_decoupling_and_invariance():
     ]
     common = [
         "--min-context-size", "40", "--context-size", "50", "--query-size", "12",
-        "--min-features", "20", "--max-features", "30",
+        "--historical-families", "--min-features", "20", "--max-features", "30",
         "--grad-accum-steps", "1", "--eval-every", "0", "--save-every", "1", "--device", "cpu",
     ]
     with tempfile.TemporaryDirectory() as td:
@@ -847,7 +843,7 @@ def test_v4_six_family_interacting_prior_pairwise_ard_and_invariance():
             [
                 "train", "--run-dir", str(v4_dir), "--steps", "1",
                 "--min-context-size", "40", "--context-size", "50", "--query-size", "12",
-                "--min-features", "20", "--max-features", "35",
+                "--historical-families", "--min-features", "20", "--max-features", "35",
                 "--family-weights", "0.20,0.12,0.18,0.18,0.16,0.16",
                 "--col-dim", "32", "--study-width", "32", "--study-layers", "1",
                 "--col-attn-layers", "1", "--heads", "4", "--top-k-nuis", "16",
@@ -1017,7 +1013,7 @@ def test_v5_universal_prior_all_pairs_epistasis_and_invariance():
             [
                 "train", "--run-dir", str(v5_dir), "--steps", "1",
                 "--min-context-size", "40", "--context-size", "50", "--query-size", "12",
-                "--min-features", "20", "--max-features", "35",
+                "--historical-families", "--min-features", "20", "--max-features", "35",
                 "--family-weights", "0.16,0.10,0.16,0.16,0.14,0.14,0.14",
                 "--dense-conf-prob", "0.30",
                 "--col-dim", "32", "--study-width", "32", "--study-layers", "1",

@@ -63,6 +63,14 @@ def _describe(rows):
         "treatment_scales": dict(Counter(m["treatment_scale"] for m in rows)),
         "structures": dict(Counter(m["effect_structure"] for m in rows)),
         "active_columns": _quantiles([m["n_active"] for m in rows]),
+        "needle_eligible": sum(m["needle_eligible"] for m in rows),
+        "needle_draws": sum(m["needle"] for m in rows),
+        "needle_structural_columns": dict(
+            Counter(m["structural_columns"] for m in rows if m["needle"])
+        ),
+        "realized_one_or_two": sum(
+            m["needle_eligible"] and 1 <= m["structural_columns"] <= 2 for m in rows
+        ),
         "varying_effect_sd": _quantiles(
             [
                 m["effect_sd"] / m.get("noise_unit", 1.0)
@@ -88,6 +96,8 @@ def profile(prior, *, studies, patients, seed, single_draws):
     for i in range(studies):
         ep = sample_tabular_study(seed + 2 * i, patients, prior=prior)
         m = ep["meta"]
+        if m["needle_eligible"]:
+            cells["wide/needle" if m["needle"] else "wide/ordinary"].append(m)
         for group in m["operators"].values():
             operators.update(group)
         width = "1-5" if m["p"] <= 5 else "6-19" if m["p"] <= 19 else "20+"
@@ -172,6 +182,15 @@ def main():
     print(
         json.dumps(
             {
+                "needle": {
+                    k: result["cells"]["all"][k]
+                    for k in (
+                        "needle_eligible",
+                        "needle_draws",
+                        "needle_structural_columns",
+                        "realized_one_or_two",
+                    )
+                },
                 "signals": result["cells"]["all"]["signals"],
                 "single_nonzero": result["single_nonzero"],
             },

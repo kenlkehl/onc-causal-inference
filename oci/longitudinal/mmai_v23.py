@@ -59,11 +59,6 @@ from transformers import AutoModel, AutoTokenizer
 
 from oci.tabular_pfn.prior import (
     PriorConfig,
-    _apply_nonlinear,
-    _eval_rule_ensemble,
-    _finalize_outcomes,
-    _orthogonalize_interaction,
-    _rbf_kernel_surface,
     _standardize_vec,
 )
 
@@ -2397,6 +2392,14 @@ def _add_unmeasured_confounder(t_signal, y_base, rng, prior, n_tot, *, sign_mode
 def _legacy_v23_mechanism(F_std, valid_bin, pres_loc_start, rng, seed, prior, numeric_factor_boost,
                           dgp_mode, unmeasured_conf_sign):
     """Reproduce the original v23 equations for archived runs and the independent monitor."""
+    from oci.tabular_pfn.historical_families import (
+        _apply_nonlinear,
+        _eval_rule_ensemble,
+        _finalize_outcomes,
+        _orthogonalize_interaction,
+        _rbf_kernel_surface,
+    )
+
     n_tot = len(F_std)
     n_avail = F_std.shape[1]
 

@@ -15,7 +15,18 @@ Unlike vanilla TabPFN / CausalPFN architectures whose $O(N P^2)$ attention and d
 4. **Residual Two-Way TabPFN Study Layers & 129-Bin Sinh Posterior Head**:
    Two-way alternating feature-slot and context-sample attention layers (`2L/128W/16S` v1 → `8L/320W/40S` v4 → **`8L/320W/64S` v5** with detached dense-confounder slot boost and automatic gradient checkpointing above `N_ctx = 1,200`) refine arbitrary higher-order interactions and calibrate arm-specific risk means, epistemic SDs, and propensity logits.
 
-## Synthetic 8-Family Universal & Informative-Presence Causal Prior (`oci/tabular_pfn/prior.py`)
+## Training study distribution
+
+The default training recipe uses the [unified generator](unified_prior.md)
+for binary, continuous and restricted mean survival time outcomes.
+The [online teacher](unified_prior.md#online-teaching) can adjust the
+distribution during training. The two replay sections below describe
+archived controls. See [Usage](#usage) for the active recipe.
+
+## Historical replay of the eight families
+
+Use `--historical-families` or a dated preset to select these equations
+in `oci/tabular_pfn/historical_families.py`.
 
 Training draws log-uniform $N_{\text{ctx}} \in [80, 8{,}000]$ and $P \in [20, 3{,}500]$ from a de-aliased 8-family mixture prior with real Stage-1 LLM extraction pathologies, rich higher-order interactions, dense polygenic/multi-biomarker regimes, and exhaustive informative/non-informative presence dynamics (`SparseTabularCausalPFN_2026-12-09` default weights `(0.14, 0.08, 0.14, 0.14, 0.12, 0.12, 0.12, 0.14)`):
 
@@ -29,9 +40,9 @@ Training draws log-uniform $N_{\text{ctx}} \in [80, 8{,}000]$ and $P \in [20, 3{
 8. **`informative_presence_ehr` (14%, added `2026-12-09`):** Exhaustive EHR missingness, burstiness, dropout, and SES/access-collider prior spanning `1–5` observed modality blocks (including single-modality PRO-only tables), pairing MCAR spacing with `Burden → Density/Burst ← Access` colliders and informative presence/dropout patterns whose associations with $T$, $Y_0$, and $\tau(x)$ cover diverse nonlinear shapes (`linear`, `quadratic`, `tanh`, `hinge`, `step`, `band`) and pairwise interactions/conjunctions with clinical covariates. With `presence_modality_blocks` (`--presence-modality-blocks`, set by the `SparseTabularCausalPFN_2026-12-09` preset), each study samples `1–5` of the five modalities (`notes`, `labs`, `vitals`, `encounters`, `pros`; about 4% of the family's studies are PRO-only) and only those blocks have columns: `1–4` clinical and `1–3` within-modality presence columns per block (no acute-burst column on PROs), `0–2` cross-modal burst columns when two or more blocks are present, and SES/access proxies only when notes or encounters are present. Every causal term comes from a present block (the family adds no block-less padding instruments). Absent blocks appear only as optional all-zero columns, and presence/count and absent-block columns are never masked: a zero count is an observed zero. Clinical, SES/access, and padding columns keep their missingness. `meta` records `modality_blocks`, `presence_kinds`, and per-column `column_groups`. With the setting off (the `PriorConfig` default), every study holds every column group whatever its block count, and the study-wide missingness can mask any column.
 - **De-Aliased High-Missingness & Fragmented Stage-1 Synonym Clusters (applied across all 8 families, `55%`):** Splits both active and noise features into 2–6 synonymous opposite-polarity, coarsened, and partial-coverage (`NaN`-masked) columns alongside heavy-tailed EHR missingness up to `95%` so the model pools across fragmented Stage-1 extractions with zero missingness-rate shortcut.
 
-## Program-library prior and small feature counts (`oci/tabular_pfn/program_prior.py`)
+## Historical replay of program libraries and small feature counts
 
-With `PriorConfig.library_path` (`--prior-library PATH`), training studies come from a frozen
+With `--prior-library PATH` pointing to a `prior_library_v1` file, studies come from a frozen
 *program library* instead of the family mixture above. A library is a JSON file (schema
 `prior_library_v1`, normally `benchmarks/prior_rounds/library/round_NN.json`, with a rationale
 `round_NN.md` beside it) that holds a hierarchical, simplicity-weighted grammar over causal
@@ -119,16 +130,14 @@ vary).
 
 ## Usage
 
-### Train on 1× H200 or RTX A6000
-```bash
-# Current production recipe: SparseTabularCausalPFN_2026-12-09
-# (8-family prior with informative_presence_ehr, exact fp64 LOO ridges, zeroed binary X^2;
-# rerun to resume; evaluates final checkpoint.pt at step 45,000 directly)
-PYTHON=/path/to/python ./scripts/train_sparse_tabular_causal_pfn_2026-12-09.sh
+### Train the tabular model
 
-# Any preset directly (explicit flags override the preset and are recorded in train_args.json)
-python -m oci.tabular_pfn.cli train --run-dir RUN_DIR --preset SparseTabularCausalPFN_2026-12-09 --num-workers 12
+```bash
+python -m oci.tabular_pfn.cli train --run-dir RUN_DIR --preset SparseTabularCausalPFN --num-workers 12 --device cuda
 ```
+
+Use `--outer-loop` for adaptive sampling. File and code hashes, training
+settings and any overrides are recorded in the run directory.
 
 Training (`run_tabular_training`, and `train_multimodal_pfn` for Stage-3 models) first turns off
 PyTorch's cuDNN scaled-dot-product-attention backend (`disable_cudnn_attention`). With PyTorch 2.15
@@ -166,8 +175,9 @@ format 1. Named recipes live in `oci/tabular_pfn/presets.py`:
 
 | Preset | Recipe |
 |---|---|
+| `SparseTabularCausalPFN` | Unified study distribution, 50% binary, 25% continuous, 25% RMST, 45,000 steps, mixed ridge, FP32 evaluation and 50% role hints |
 | `SparseTabularCausalPFN_programs_round01` | The `SparseTabularCausalPFN_2026-12-09` model settings with `small_p_fixes=True` and its run settings except context sizes: `context_size` 20,000 (log-uniform from 80, so each episode's context-row attention costs up to 6.25 times an 8,000-row one) and a 20,000-row monitor (`eval_large_context_size` 20,000, `eval_large_studies` 8), trained on the round-1 program library (`benchmarks/prior_rounds/library/round_01.json`; legacy macros use the 2026-12-09 prior settings). Run directory `artifacts/prior_rounds/round_01/SparseTabularCausalPFN_programs_round01` (`scripts/train_programs_round.sh`). Evaluates final `checkpoint.pt` directly |
-| `SparseTabularCausalPFN_2026-12-09` | Production 8-family prior (`informative_presence_ehr` added, `presence_modality_blocks=True`), exact fp64 LOO ridge (`loo_max_leverage=0.98`), `zero_x2_binary=True`, 45,000 steps, seed 42 ([pre-registration](design_notes/pfn_sealed_preregistration_2026-12-09.md)). Evaluates final `checkpoint.pt` directly |
+| `SparseTabularCausalPFN_2026-12-09` | Archived 8-family prior (`informative_presence_ehr` added, `presence_modality_blocks=True`), exact fp64 LOO ridge (`loo_max_leverage=0.98`), `zero_x2_binary=True`, 45,000 steps, seed 42 ([pre-registration](design_notes/pfn_sealed_preregistration_2026-12-09.md)). Evaluates final `checkpoint.pt` directly |
 | `SparseTabularCausalPFN_2026-12-08` | Archived 7-family recipe with exact fp64 LOO ridge and `zero_x2_binary=True` |
 | `SparseTabularCausalPFN_2026-11-29` | Archived 7-family recipe, 45,000 steps, seed 42, legacy clamped LOO numerics |
 

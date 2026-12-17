@@ -21,7 +21,13 @@ import torch
 
 from .distributed import SINGLE_PROCESS, TrainingGroup, training_session
 from .intervals import (
-    BootstrapCI, add_ci_arguments, append_intervals, arm_support, ci_from_args, paired_intervals, patient_id_key,
+    BootstrapCI,
+    add_ci_arguments,
+    append_intervals,
+    arm_support,
+    ci_from_args,
+    paired_intervals,
+    patient_id_key,
 )
 from .model import (
     ATTENTION_PRECISION_HELP,
@@ -45,8 +51,16 @@ from .outcomes import (
     validate_context_outcome,
 )
 from .preprocessing import TabularPreprocessor, read_tabular_file
-from .presets import PRESETS, RUN_KEY_DEFAULTS, RUN_KEYS, cli_defaults, get_preset, preset_sha256
-from .prior import DGP_FAMILIES, ROLE_NAMES, PriorConfig
+from .presets import (
+    PRESETS,
+    RUN_KEY_DEFAULTS,
+    RUN_KEYS,
+    cli_defaults,
+    get_preset,
+    preset_sha256,
+)
+from .prior import DGP_FAMILIES, ROLE_NAMES, UNIFIED_LIBRARY, PriorConfig
+from .teaching import DEFAULT_CONFIG, TeachingConfig
 from .training import (
     evaluate_tabular,
     file_sha256,
@@ -527,6 +541,7 @@ def _write_train_args(args, cfg: TabularModelConfig, prior: PriorConfig, preset:
 
     record = {
         "preset": None if preset is None else preset["name"],
+        **({"outer_loop": args.outer_loop} if getattr(args, "outer_loop", None) is not None else {}),
         "run": _run_args(args),
         "prior": json.loads(json.dumps(asdict(prior))),
         "model": asdict(cfg),
@@ -640,43 +655,47 @@ def main(argv=None):
         p.add_argument("--weight-decay", type=float, default=1e-2)
         p.add_argument("--warmup-steps", type=int, default=100)
         p.add_argument("--num-workers", type=int, default=0)
+        p.add_argument("--outer-loop", nargs="?", const=DEFAULT_CONFIG, metavar="JSON",
+                       help="Learn the unified training distribution online. Resume restores the saved policy.")
 
     # Prior & model config args on train
-    p_train.add_argument("--min-features", type=int, default=20)
-    p_train.add_argument("--max-features", type=int, default=2000)
-    p_train.add_argument("--null-hte-prob", type=float, default=0.25)
-    p_train.add_argument("--instrument-prob", type=float, default=0.70)
-    p_train.add_argument("--unmeasured-conf-prob", type=float, default=0.25)
-    p_train.add_argument("--extraction-noise-prob", type=float, default=0.35)
-    p_train.add_argument("--fragmented-dup-prob", type=float, default=0.55)
-    p_train.add_argument("--collider-prob", type=float, default=0.45)
-    p_train.add_argument("--dense-conf-prob", type=float, default=0.15)
-    p_train.add_argument("--mnar-prob", type=float, default=0.50)
-    p_train.add_argument("--rd-scale-prob", type=float, default=0.25)
-    p_train.add_argument("--rct-prob", type=float, default=0.08)
-    p_train.add_argument("--max-treatment-logit-std", type=float, default=3.0)
-    p_train.add_argument(
+    replay = p_train.add_argument_group("Historical replay only (family and round-01 controls)")
+    replay.add_argument("--min-features", type=int, default=20)
+    replay.add_argument("--max-features", type=int, default=2000)
+    replay.add_argument("--null-hte-prob", type=float, default=0.25)
+    replay.add_argument("--instrument-prob", type=float, default=0.70)
+    replay.add_argument("--unmeasured-conf-prob", type=float, default=0.25)
+    replay.add_argument("--extraction-noise-prob", type=float, default=0.35)
+    replay.add_argument("--fragmented-dup-prob", type=float, default=0.55)
+    replay.add_argument("--collider-prob", type=float, default=0.45)
+    replay.add_argument("--dense-conf-prob", type=float, default=0.15)
+    replay.add_argument("--mnar-prob", type=float, default=0.50)
+    replay.add_argument("--rd-scale-prob", type=float, default=0.25)
+    replay.add_argument("--rct-prob", type=float, default=0.08)
+    replay.add_argument("--max-treatment-logit-std", type=float, default=3.0)
+    replay.add_argument(
         "--family-weights",
         type=str,
         default=None,
         help="Optional comma-separated DGP family weights matching DGP_FAMILIES.",
     )
-    p_train.add_argument("--design-bank", type=str, default=None)
-    p_train.add_argument(
+    replay.add_argument("--design-bank", type=str, default=None)
+    replay.add_argument(
         "--presence-modality-blocks",
         action=argparse.BooleanOptionalAction,
         default=False,
         help="informative_presence_ehr: the sampled modality blocks decide which columns exist, and "
         "presence/count and absent-block columns are never masked (PriorConfig.presence_modality_blocks).",
     )
-    p_train.add_argument(
+    source = p_train.add_mutually_exclusive_group()
+    source.add_argument("--historical-families", action="store_const", const=None, dest="library_path",
+                        default=argparse.SUPPRESS, help="Replay the historical hand-coded family mixture.")
+    source.add_argument(
         "--prior-library",
         dest="library_path",
         type=str,
-        default=None,
-        help="Study distribution (unified_prior_v1 or prior_library_v1 JSON, e.g. benchmarks/prior_rounds/library/unified_v1.json; "
-        "relative paths resolve against the current directory, then the repository root). Studies come "
-        "from the library's hierarchy (PriorConfig.library_path); its SHA-256 is recorded and pinned on resume.",
+        default=UNIFIED_LIBRARY,
+        help="Unified study distribution JSON. Explicit prior_library_v1 files select historical replay.",
     )
     p_train.add_argument(
         "--init-from",
@@ -687,7 +706,7 @@ def main(argv=None):
         "the architecture must be shape-compatible.",
     )
     p_train.add_argument("--continuous-outcome-prob", type=float, default=0.0)
-    p_train.add_argument("--survival-estimand", choices=("log_hr", "rmst"), default="log_hr")
+    p_train.add_argument("--survival-estimand", choices=("log_hr", "rmst"), default="rmst")
     p_train.add_argument("--survival-outcome-prob", type=float, default=0.0)
     p_train.add_argument("--role-hint-prob", type=float, default=0.0)
     defaults = TabularModelConfig()
@@ -775,9 +794,18 @@ def main(argv=None):
     if preset is not None and argv[0] in ("train", "resume"):
         (p_train if argv[0] == "train" else p_resume).set_defaults(**cli_defaults(preset, command=argv[0]))
     args = parser.parse_args(argv)
+    if args.command == "train" and args.library_path:
+        from .program_prior import UnifiedPrior, load_library
+
+        replay_flags = {flag for action in replay._group_actions for flag in action.option_strings}
+        given = replay_flags.intersection(arg.split("=", 1)[0] for arg in argv)
+        if given and isinstance(load_library(args.library_path), UnifiedPrior):
+            parser.error(f"{sorted(given)} only affect historical replay. Configure the unified prior with --prior-library.")
     if args.command in ("train", "resume") and args.steps is None:
         parser.error("--steps is required without --preset")
     if args.command in ("train", "resume"):
+        if args.outer_loop is not None:
+            args.outer_loop = asdict(TeachingConfig.load(args.outer_loop))
         with training_session(args.device) as group:
             return _dispatch(args, preset, group)
     return _dispatch(args, preset, SINGLE_PROCESS)
@@ -854,6 +882,7 @@ def _dispatch(args, preset, group: TrainingGroup):
             seed=args.seed,
             resume=(args.command == "resume"),
             init_from=getattr(args, "init_from", None),
+            outer_loop=args.outer_loop,
         )
     elif args.command == "evaluate":
         model, saved = load_tabular_run(

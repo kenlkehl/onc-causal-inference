@@ -4599,6 +4599,8 @@ def train_multimodal_pfn(
         from oci.tabular_pfn.unified_prior import generator_hashes, validate_endpoints
 
         validate_endpoints(prior)
+        if multimodal_prob > 0 and (not use_informative_presence_stream or stream_b_library_prob != 1.0):
+            raise ValueError("Unified training requires the informative presence stream with stream_b_library_prob=1")
         unified_hashes = generator_hashes()
     else:
         unified_hashes = None

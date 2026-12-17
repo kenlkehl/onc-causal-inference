@@ -23,12 +23,19 @@ from .prior import _realize_column_types, sample_outcome_type
 
 def generator_hashes():
     """Identify the common engine, outcome laws and tabular adapter alongside the prior bytes."""
-    from causal_programs import unified
+    from causal_programs import numeric, unified
 
     from . import prior
 
     paths = [
-        Path(p) for p in (__file__, unified.__file__, rmst.__file__, prior.__file__)
+        Path(p)
+        for p in (
+            __file__,
+            unified.__file__,
+            numeric.__file__,
+            rmst.__file__,
+            prior.__file__,
+        )
     ]
     return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
 
@@ -104,7 +111,9 @@ def sample_unified_study(
     if obs.random() < library.raw["missing_probability"]:
         missing = str(obs.choice(["mcar", "access"]))
     core, binary = _measure(factors, strength, k, _rng(seed, 5), _rng(seed, 6), missing)
-    mechanism = draw_mechanism(library, seed, core, effect=effect)
+    mechanism = draw_mechanism(
+        library, seed, core, effect=effect, table_width=p - extra_features
+    )
     endpoint = sample_outcome_type(prior, _rng(seed, 7))
     censor = (
         rmst.observed_censor_score(core, roles=mechanism.roles)

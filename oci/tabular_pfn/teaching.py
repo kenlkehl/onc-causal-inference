@@ -1,0 +1,364 @@
+"""Online, constrained score-function learning of the tabular study distribution.
+
+One action is the entire optimizer batch. The local reward is improvement
+on independent teaching examples after the student's real AdamW update.
+The learner conditions on the current student and optimizer state. It does
+not differentiate the trajectory back to earlier rounds.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+import numpy as np
+
+from causal_programs.unified import UnifiedPrior
+
+from . import policy_feedback
+
+DEFAULT_CONFIG = "benchmarks/prior_rounds/outer_policy.json"
+CATEGORICAL = ("effects", "binary_scales", "rmst_patterns", "censoring")
+BERNOULLI = ("needle_probability", "missing_probability", "randomized_probability")
+
+
+@dataclass(frozen=True)
+class TeachingConfig:
+    round_steps: int
+    probe_every: int
+    context: int
+    queries: int
+    max_width: int
+    cases_per_endpoint: int
+    hard_fraction: float
+    seed: int
+    learning_rate: float
+    kl_limit: float
+    anchor_fraction: float
+    min_visits: int
+    min_signal: float
+    replay_probability: float = 0.2
+
+    def __post_init__(self):
+        for name in (
+            "round_steps",
+            "probe_every",
+            "context",
+            "queries",
+            "max_width",
+            "cases_per_endpoint",
+            "min_visits",
+            "seed",
+        ):
+            value = getattr(self, name)
+            if type(value) is not int or value < (0 if name == "seed" else 1):
+                raise ValueError(f"invalid {name}")
+        if self.context < 8 or self.queries < 2 or self.cases_per_endpoint < 2:
+            raise ValueError(
+                "need >=8 context patients, >=2 queries and >=2 cases per endpoint"
+            )
+        if (
+            self.round_steps % self.probe_every
+            or self.round_steps // self.probe_every < 2
+        ):
+            raise ValueError(
+                "round_steps must cover at least two complete probe intervals"
+            )
+        for name in (
+            "hard_fraction",
+            "learning_rate",
+            "kl_limit",
+            "anchor_fraction",
+            "min_signal",
+            "replay_probability",
+        ):
+            v = getattr(self, name)
+            if type(v) not in (int, float) or not math.isfinite(v) or v < 0:
+                raise ValueError(f"invalid {name}")
+        if (
+            not 0 < self.anchor_fraction <= 1
+            or self.hard_fraction > 1
+            or self.replay_probability >= 1
+            or not self.kl_limit
+            or not self.learning_rate
+        ):
+            raise ValueError("invalid mixture fraction, learning rate or KL limit")
+
+    @classmethod
+    def load(cls, path):
+        from .program_prior import resolve_library_path
+
+        return cls(**json.loads(resolve_library_path(path).read_text()))
+
+
+def _bytes(raw):
+    return (json.dumps(raw, sort_keys=True, allow_nan=False, indent=2) + "\n").encode()
+
+
+def _atomic(path, raw):
+    path.parent.mkdir(exist_ok=True, parents=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_bytes(_bytes(raw))
+    os.replace(tmp, path)
+
+
+def probabilities(raw):
+    result = {key: dict(raw[key]) for key in CATEGORICAL}
+    for key in BERNOULLI:
+        p = raw[key]
+        result[key] = {"off": 1.0 - p, "on": p}
+    return result
+
+
+def choices(meta):
+    """Only genuine random decisions. Never use the *realized* effect to score a draw."""
+    selected = {
+        "effects": meta["requested_structure"],
+        "missing_probability": "on" if meta["missingness"] != "complete" else "off",
+        "randomized_probability": "on" if meta["randomized_draw"] else "off",
+    }
+    if meta["needle_eligible"]:
+        selected["needle_probability"] = "on" if meta["needle"] else "off"
+    if meta["outcome_type"] == "binary":
+        selected["binary_scales"] = meta["treatment_scale"]
+    if meta["outcome_type"] == "rmst":
+        selected["rmst_patterns"] = meta["rmst"]["pattern"]
+        selected["censoring"] = meta["rmst"]["censoring"]
+    return selected
+
+
+def reward(before, after, hard_fraction):
+    """Bounded adversary over cases *within* an endpoint. Freeze weights before the update."""
+    difficulty = before + 1e-4
+    weights = (1.0 - hard_fraction) / before.shape[
+        1
+    ] + hard_fraction * difficulty / difficulty.sum(axis=1, keepdims=True)
+    change = np.log(difficulty) - np.log(after + 1e-4)
+    return (weights * change).sum(axis=1), weights
+
+
+def _kl(new, old):
+    mask = new > 0
+    return float((new[mask] * np.log(new[mask] / old[mask])).sum())
+
+
+def improve(raw, anchor, observations, config):
+    """REINFORCE with a past-only baseline and conservative, simultaneous logit steps.
+
+    The score for a categorical batch is count minus expected count.
+    Keep zero-probability categories off. Shrink noisy gradients and
+    backtrack until both the joint KL budget and anchor floors hold.
+    """
+    current, initial = probabilities(raw), probabilities(anchor)
+    report = {}
+    moves = {}
+    for key, probs in current.items():
+        p = np.array(list(probs.values()))
+        counts = np.asarray(
+            [[o["counts"][key][name] for name in probs] for o in observations], float
+        )
+        scores = counts - counts.sum(1, keepdims=True) * p
+        samples = scores * np.array([o["advantage"] for o in observations])[:, None]
+        gradient = samples.mean(0)
+        error = samples.std(0, ddof=1) / math.sqrt(len(samples))
+        z = gradient / np.maximum(error, 1e-12)
+        direction = np.sign(z) * np.clip(abs(z) - config.min_signal, 0.0, 2.0)
+        visits = counts.sum(0)
+        if (visits[p > 0] < config.min_visits).any():
+            direction[:] = 0.0
+        moves[key] = direction
+        report[key] = {
+            "labels": list(probs),
+            "counts": visits.astype(int).tolist(),
+            "gradient": gradient.tolist(),
+            "step_standard_error": error.tolist(),
+            "direction": direction.tolist(),
+        }
+    for attempt in range(32):
+        eta = config.learning_rate * 0.5**attempt
+        proposal = dict(raw)
+        kl = 0.0
+        for key, probs in current.items():
+            p = np.array(list(probs.values()))
+            base = np.array([initial[key][label] for label in probs])
+            change = eta * moves[key]
+            if np.ptp(change) == 0:
+                continue
+            # Reserve at least the anchor fraction of each initial probability.
+            # Project the free mass so a category on its floor can recover.
+            scaled = p * np.exp(change - change.max())
+            floor = config.anchor_fraction * base
+            free = np.maximum(scaled / scaled.sum() - floor, 0.0)
+            q = floor + (1.0 - config.anchor_fraction) * free / max(free.sum(), 1e-15)
+            kl += _kl(q, p)
+            proposal[key] = (
+                dict(zip(probs, q.tolist())) if key in CATEGORICAL else float(q[1])
+            )
+        if kl <= config.kl_limit:
+            return proposal, {"kl": kl, "step_size": eta, "axes": report}
+    return dict(raw), {"kl": 0.0, "step_size": 0.0, "axes": report}
+
+
+def policy_payload(raw):
+    return UnifiedPrior.parse(
+        raw, Path("<checkpoint>"), hashlib.sha256(_bytes(raw)).hexdigest()
+    )
+
+
+class Teacher:
+    def __init__(self, config, library, prior, group, device, run_dir, saved=None):
+        if (
+            not isinstance(library, UnifiedPrior)
+            or "needle_probability" not in library.raw
+        ):
+            raise ValueError(
+                "outer loop requires a unified prior with needle_probability"
+            )
+        self.config = config
+        self.group, self.device, self.directory = (
+            group,
+            device,
+            Path(run_dir) / "teaching",
+        )
+        self.anchor = library.raw
+        self.original = policy_payload(self.anchor)
+        self.endpoints = [
+            key
+            for key, prob in (
+                (
+                    "binary",
+                    1 - prior.continuous_outcome_prob - prior.survival_outcome_prob,
+                ),
+                ("continuous", prior.continuous_outcome_prob),
+                ("rmst", prior.survival_outcome_prob),
+            )
+            if prob > 1e-10
+        ]
+        identity = {
+            "config": asdict(config),
+            "initial_sha256": library.sha256,
+            "code_sha256": {
+                p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in (Path(__file__), Path(policy_feedback.__file__))
+            },
+        }
+        if saved is None:
+            self.state = {
+                **identity,
+                "current": library.raw,
+                "rounds": 0,
+                "observations": [],
+                "baseline": 0.0,
+            }
+        else:
+            if any(saved.get(k) != v for k, v in identity.items()):
+                raise ValueError(
+                    "outer-loop policy settings or code changed since checkpoint"
+                )
+            self.state = saved
+        self._refresh()
+        if saved is not None:
+            self.export_trained_prior()
+
+    def sample(self, seed):
+        # Keep exact joint coverage of the initial mix. This independent coin
+        # is keyed to the episode so sharding and prefetch cannot affect it.
+        replay = (
+            np.random.default_rng([int(seed), 0x5245504C]).random()
+            < self.config.replay_probability
+        )
+        return (self.original if replay else self.prior, bool(replay))
+
+    def export_trained_prior(self):
+        if self.group.primary:
+            _atomic(self.directory / "trained_prior.json", self.state["last_used"])
+
+    def _refresh(self):
+        self.prior = policy_payload(self.state["current"])
+        self.probs = probabilities(self.prior.raw)
+        if self.group.primary:
+            _atomic(self.directory / "current.json", self.prior.raw)
+
+    def probing(self, step):
+        return step % self.config.probe_every == 0
+
+    def boundary(self, step):
+        return step % self.config.round_steps == 0
+
+    def losses(self, model, step):
+        return policy_feedback.feedback_losses(
+            model, self.config, step, self.endpoints, self.device, self.group
+        )
+
+    def before(self, model, step, episodes):
+        counts = {(axis, name): 0 for axis, p in self.probs.items() for name in p}
+        for ep in episodes:
+            if ep["meta"]["anchor_replay"]:
+                continue
+            for key, label in choices(ep["meta"]).items():
+                counts[key, label] += 1
+        totals = self.group.metrics(self.device, counts, {})
+        batch = {
+            k: {name: totals[k, name] for name in p} for k, p in self.probs.items()
+        }
+        return self.losses(model, step), batch
+
+    def after(self, model, step, probe):
+        before, batch = probe
+        after = self.losses(model, step)
+        gains, weights = reward(before, after, self.config.hard_fraction)
+        value = float(gains.mean())
+        baseline = self.state["baseline"]
+        self.state["observations"].append(
+            {
+                "step": step,
+                "counts": batch,
+                "reward": value,
+                "advantage": value - baseline,
+                "before": before.tolist(),
+                "after": after.tolist(),
+                "weights": weights.tolist(),
+            }
+        )
+        self.state["baseline"] = 0.95 * baseline + 0.05 * value
+        metrics = {
+            "teacher_reward": value,
+            **{f"teacher_{k}_reward": float(v) for k, v in zip(self.endpoints, gains)},
+        }
+        if self.boundary(step):
+            current = self.prior.raw
+            updated, report = improve(
+                current, self.anchor, self.state["observations"], self.config
+            )
+            index = self.state["rounds"] + 1
+            updated["round"] = self.anchor["round"] + index
+            updated["name"] = f"{self.anchor['name']}_update_{index:03d}"
+            next_prior = policy_payload(updated)
+            metrics["teacher_kl"] = report["kl"]
+            if self.group.primary:
+                _atomic(
+                    self.directory / f"update_{index:03d}.json",
+                    {
+                        "round": index,
+                        "step": step,
+                        "endpoints": self.endpoints,
+                        "prior": current,
+                        "next": updated,
+                        "config": asdict(self.config),
+                        "initial_sha256": self.state["initial_sha256"],
+                        "code_sha256": self.state["code_sha256"],
+                        "observations": self.state["observations"],
+                        **report,
+                    },
+                )
+                _atomic(self.directory / f"prior_{index:03d}.json", next_prior.raw)
+                self.group.log(
+                    f"[teacher {index}] {len(self.state['observations'])} probes, KL={report['kl']:.6f}"
+                )
+            self.state.update(current=updated, rounds=index, observations=[])
+            self._refresh()
+        return metrics

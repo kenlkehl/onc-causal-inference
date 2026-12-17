@@ -28,7 +28,7 @@ the model and check its estimates.
 
 ### What happens in one training study?
 
-1. **Simulate a study.** A program describes how patient characteristics
+1. **Simulate a study.** The simulator draws equations for how patient characteristics
    influence treatment choice and outcomes. Disease severity might influence
    both, making it a *confounder*. A biomarker might change the benefit of B
    relative to A, making it an *effect modifier*.
@@ -213,26 +213,24 @@ directories for new models.
 
 ### Start with the tabular model
 
-The [unified study generator](docs/unified_prior.md) is an experimental
-training option. It draws assignment, prognosis and treatment effects for
-each new study, measures their actual variation, and works with synthetic
-tables or cached records. Its [CPU audit and matched comparison](docs/unified_prior.md#compare-candidates)
-can be run before committing GPU time. The examples below reproduce the
-Round 1 configuration.
-
-The [Round 1 library](benchmarks/prior_rounds/library/round_01.json)
-specifies how often to draw different kinds of studies. A *grammar* supplies
-rules for composing simulations. A *program* is one set of rules for how a
-population, treatment and outcome arise. The library mixes programs sampled
-from the grammar with named examples for small tables and other families
-of simulations. You can inspect the [program language](docs/prior_rounds.md#the-program-language)
-with `python -m causal_programs catalog`.
+The [unified study generator](docs/unified_prior.md) draws equations for
+assignment, prognosis and treatment effects and measures the variation they
+produce. It works on simulated tables and cached records. Its
+[starting distribution](benchmarks/prior_rounds/library/unified_v2.json)
+sets the chances of each design choice. For example, in 25% of tables with
+at least 20 columns, it deliberately restricts all three equations to a
+shared pool of one or two columns. The model has to find them among many
+irrelevant or correlated measurements. A [CPU audit and matched comparison](docs/unified_prior.md#compare-candidates)
+can check a proposed training distribution before a GPU run.
 
 ```bash
 python -m oci.tabular_pfn.cli train \
   --preset SparseTabularCausalPFN --run-dir artifacts/SparseTabularCausalPFN \
   --device cuda
 ```
+
+Add `--outer-loop` to the tabular training command to adapt the study
+distribution during training. The command above keeps it fixed for a control run.
 
 Each of 45,000 updates uses 12 studies. Each study has 80 to 20,000 context
 patients and 128 query patients. Alongside the two arm outcomes and their
@@ -279,9 +277,8 @@ python -m oci.longitudinal.multimodal_pfn train \
 
 ## Evaluate the causal foundation models
 
-To check the tabular checkpoint, generate eight small studies with the
-simulator and [program library](benchmarks/prior_rounds/library/round_01.json)
-used for training. This example uses fresh development seeds.
+To check the tabular checkpoint, generate eight small studies from its
+starting distribution. This example uses fresh development seeds.
 
 ```bash
 python -m oci.tabular_pfn.cli evaluate \
@@ -312,22 +309,21 @@ With real records, we observe only the outcome under the treatment each
 patient received. Agreement with those outcomes alone cannot establish
 the accuracy of patient-level treatment contrasts.
 
-### Develop the foundation-model priors in rounds
+### Adapt the training distribution
 
-For the [unified prior](docs/unified_prior.md), each candidate changes a
-versioned distribution of mechanisms. The comparison holds the training
-budget fixed and tests whether the resulting model improves on independently
-specified patient groups, including groups with identical average benefit
-and different individual benefits.
+The experimental [outer loop](docs/unified_prior.md#online-teaching)
+asks which studies help the model improve on its current weaknesses.
+For example, a model might invent large differences in benefit when only
+one of hundreds of measurements matters. The loop measures progress on fresh
+synthetic studies before and after a training step. It gives more weight to
+examples the model finds difficult and increases the frequency of training
+choices associated with improvement. Every 1,000 updates it adjusts the
+sampling probabilities. Each study retains a 20% chance of coming from the
+unchanged starting distribution.
 
-At the start of a [training round](docs/prior_rounds.md), the team freezes
-the library. Independent authors then create new studies to test how well
-the models generalize. The team can inspect validation results throughout
-the round. Once the round’s test results are released, those findings can
-guide the next training distribution. A separate reserve stays sealed for
-the final assessment. The
-[update procedure](docs/prior_rounds.md#library-optimize) compares candidate
-libraries with a reference on fresh simulations before adoption.
+These feedback studies are part of training. Independently authored
+validation studies and sealed tests stay outside the loop. Compare the
+adaptive and fixed runs at equal training budgets and check all three endpoints.
 
 ## Further reading
 

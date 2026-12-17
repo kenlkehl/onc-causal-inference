@@ -51,6 +51,7 @@ echo "Using STEPS=${STEPS} NUM_WORKERS=${NUM_WORKERS} DEVICE=${DEVICE}"
   --min-context-size 80 \
   --context-size 8000 \
   --query-size 128 \
+  --historical-families \
   --min-features 20 \
   --max-features 3500 \
   --family-weights 0.30,0.15,0.20,0.18,0.17 \
