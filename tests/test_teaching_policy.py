@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from oci.tabular_pfn.cli import main
-from oci.tabular_pfn.policy_feedback import feedback_study
+from oci.tabular_pfn.policy_feedback import CASES, feedback_study, study_scores
 from oci.tabular_pfn.presets import get_preset
 from oci.tabular_pfn.prior import PriorConfig, sample_tabular_study
 from oci.tabular_pfn.program_prior import library_small_p_fractions, load_library
@@ -18,6 +18,7 @@ from oci.tabular_pfn.teaching import (
     TeachingConfig,
     choices,
     improve,
+    panel_reward,
     policy_payload,
     probabilities,
     reward,
@@ -103,6 +104,9 @@ def test_invalid_settings_and_boundaries():
         {"hard_fraction": 1.1},
         {"anchor_fraction": 0.0},
         {"replay_probability": 1.0},
+        {"panel_blocks": 7},
+        {"queries": 2},
+        {"max_width": 1},
         {"learning_rate": float("nan")},
     ):
         with pytest.raises(ValueError):
@@ -125,9 +129,95 @@ def test_adversary_is_frozen_and_requires_progress():
         a, b = (feedback_study(CONFIG, 410, endpoint) for _ in range(2))
         for k in ("x", "means", "y", "event", "t"):
             np.testing.assert_array_equal(a[k], b[k])
-        assert not np.array_equal(a["x"], feedback_study(CONFIG, 411, endpoint)["x"])
+        again = feedback_study(
+            CONFIG, 410 + CONFIG.panel_blocks * CONFIG.probe_every, endpoint
+        )
+        np.testing.assert_array_equal(a["x"], again["x"])
+        assert not np.array_equal(
+            a["x"], feedback_study(CONFIG, 410 + CONFIG.probe_every, endpoint)["x"]
+        )
         if endpoint != "continuous":
             assert (a["means"] >= 0).all() and (a["means"] <= 1).all()
+
+
+@pytest.mark.parametrize("endpoint", ["binary", "continuous", "rmst"])
+def test_matched_panel_balance_and_realized_contrasts(endpoint):
+    cfg = replace(CONFIG, context=48, queries=16, max_width=48, panel_blocks=8)
+    for block in range(cfg.panel_blocks):
+        step = (block + 1) * cfg.probe_every
+        randomized = []
+        for i in range(0, len(CASES), 2):
+            law, _ = CASES[i]
+            base, wide = [feedback_study(cfg, step, endpoint, j) for j in (i, i + 1)]
+            assert wide["x"].shape[1] > base["x"].shape[1]
+            for x in base["x"].T:
+                assert any(np.array_equal(x, c) for c in wide["x"].T)
+            for key in ("t", "y", "event", "means", "kind", "propensity"):
+                np.testing.assert_array_equal(base[key], wide[key])
+            p = base["propensity"][cfg.context :]
+            randomized.append(base["randomized"])
+            assert (p.std() < 1e-8) == base["randomized"]
+            a, b = base["means"][cfg.context :].T
+            assert a.std() >= 0.03
+            if endpoint != "continuous":
+                assert (base["means"] >= 0).all() and (base["means"] <= 1).all()
+            tau = b - a
+            if law == "zero":
+                np.testing.assert_array_equal(tau, 0.0)
+            elif law == "constant":
+                assert tau.std() < 1e-8 and abs(tau.mean()) > 0.01
+            else:
+                assert tau.std() >= 0.01
+                if law == "reversal":
+                    assert tau.min() < 0 < tau.max()
+        assert sum(randomized[:2]) == sum(randomized[2:]) == 1
+
+
+def test_study_gain_is_centered_and_rewards_correct_differences():
+    mu = np.array([[0.2, 0.4], [0.8, 0.6]])
+    p = np.array([0.2, 0.8])
+    flat = np.array([[0.2, 0.2], [0.8, 0.8]])
+    good = study_scores(mu, mu, p, p)
+    assert good["gain_vs_constant"] == pytest.approx(0.04)
+    assert study_scores(flat, mu, p, p)["gain_vs_constant"] == pytest.approx(0.0)
+    assert study_scores(mu, flat, p, p)["gain_vs_constant"] == pytest.approx(-0.04)
+    assert study_scores(mu[:, ::-1], mu, p, p)["gain_vs_constant"] < 0
+    wrong_mean = study_scores(mu + [0.0, 0.1], mu, p, p)
+    assert wrong_mean["gain_vs_constant"] == pytest.approx(good["gain_vs_constant"])
+    assert wrong_mean["mean_effect_mse"] == pytest.approx(0.01)
+    collapsed = study_scores(np.full_like(mu, 0.5), mu, np.full_like(p, 0.5), p)
+    assert collapsed["propensity_mse"] > 0 and collapsed["baseline_mse"] > 0
+
+
+def test_separate_teacher_credit_and_frozen_weights():
+    before = {
+        key: np.full((3, len(CASES)), 0.02)
+        for key in (
+            "baseline_mse",
+            "propensity_mse",
+            "mean_effect_mse",
+            "centered_cate_mse",
+            "predicted_variance",
+            "true_variance",
+        )
+    }
+    before["true_variance"][:, :4] = 0.0
+    after = {k: v.copy() for k, v in before.items()}
+    after["centered_cate_mse"][0, 4:] *= 0.5
+    after["predicted_variance"][0, :4] *= 2.0
+    after["propensity_mse"][1] *= 0.5
+    components, weights = panel_reward(before, after, 0.5)
+    assert components["heterogeneity"][0] > 0 > components["false_heterogeneity"][0]
+    assert components["propensity"][1] > 0
+    np.testing.assert_array_equal(components["baseline"], 0.0)
+    np.testing.assert_array_equal(components["mean_effect"], 0.0)
+    np.testing.assert_array_equal(weights["heterogeneity"][:, :4], 0.0)
+    np.testing.assert_array_equal(weights["false_heterogeneity"][:, 4:], 0.0)
+    for weight in weights.values():
+        np.testing.assert_allclose(weight.sum(1), 1.0)
+    after["true_variance"][:] = 0.0
+    with pytest.raises(ValueError, match="targets changed"):
+        panel_reward(before, after, 0.5)
 
 
 def test_reinforce_assigns_credit_and_respects_kl_visits_and_floors():
@@ -191,7 +281,7 @@ def test_adaptive_resume_prefetch_and_snapshot(tmp_path):
             context=48,
             queries=12,
             max_width=12,
-            cases_per_endpoint=2,
+            panel_blocks=8,
             min_signal=0.0,
             min_visits=1,
         )
@@ -222,10 +312,25 @@ def test_adaptive_resume_prefetch_and_snapshot(tmp_path):
     ).read_bytes()
     rows = [json.loads(r) for r in (run / "metrics.jsonl").read_text().splitlines()]
     assert [r["teacher_round"] for r in rows] == [0] * 3 + [1] * 3
+    for row in rows:
+        assert len(row["study_norm_gain_vs_constant"]) == 4
+        assert row["norm_gain_vs_constant"] == pytest.approx(
+            np.mean(list(row["study_norm_gain_vs_constant"].values()))
+        )
+        assert "teacher/rmst/padded_gain_vs_constant" in row
     assert 0 < sum(r["n_anchor_replay"] for r in rows) < 24
     for i in (1, 2):
         log = json.loads((teach / f"update_{i:03d}.json").read_text())
         for obs in log["observations"]:
+            scores = obs["after"]
+            assert np.shape(scores["gain_vs_constant"]) == (3, 8)
+            np.testing.assert_allclose(
+                scores["gain_vs_constant"],
+                np.subtract(scores["constant_mse"], scores["cate_mse"]),
+            )
+            assert obs["reward"] == pytest.approx(
+                np.mean(list(obs["component_rewards"].values()))
+            )
             row = rows[obs["step"] - 1]
             assert row["training_prior_sha256"] == policy_payload(log["prior"]).sha256
             assert sum(obs["counts"]["effects"].values()) == 4 - row["n_anchor_replay"]

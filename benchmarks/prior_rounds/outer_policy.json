@@ -4,7 +4,7 @@
   "context": 384,
   "queries": 128,
   "max_width": 256,
-  "cases_per_endpoint": 3,
+  "panel_blocks": 32,
   "hard_fraction": 0.5,
   "replay_probability": 0.2,
   "seed": 904517,

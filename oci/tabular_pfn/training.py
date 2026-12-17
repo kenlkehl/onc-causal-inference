@@ -27,7 +27,7 @@ from .model import (
     checkpoint_format_version,
 )
 from .outcomes import (
-    SELECTION_METRIC, checkpoint_score, evaluation_scale, format_monitor_cate,
+    SELECTION_METRIC, checkpoint_score, evaluation_scale, format_monitor_cate, gain_vs_constant,
     format_monitor_correlation, pooled_monitor_correlations, sample_training_role_hints, training_monitor_metrics,
 )
 from .prior import DEFAULT_PRIOR, DGP_FAMILIES, ROLE_TO_ID, PriorConfig, sample_tabular_study
@@ -101,6 +101,7 @@ def _sample_episode_worker(args):
             seed, n_ctx + n_q, num_features=num_features, prior=prior, family=family
         )
     # Preserve the global draw identity when distributing studies across ranks.
+    episode["episode_seed"] = seed
     if prior.role_hint_prob > 0.0 and prior.design_split == "train":
         episode["role_hints"] = sample_training_role_hints(
             episode["roles"], np.random.default_rng([int(seed), 0x48494E54]), prob=prior.role_hint_prob
@@ -538,6 +539,7 @@ def evaluate_tabular(
     pb_arm_sq: dict[str, list[np.ndarray]] = {}
     pb_auc: dict[str, list[float]] = {}
     monitor_records = []
+    study_diagnostics = []
     hinted_norm_sq: list[np.ndarray] = []
     unhinted_matched_norm_sq: list[np.ndarray] = []
     want_hint_diag = bool(float(eval_prior.role_hint_prob) > 0.0)
@@ -638,7 +640,22 @@ def evaluate_tabular(
         pb = p_bucket(int(X.shape[1]))
         study_groups[cohort] = (fam, pb)
         structural_null[cohort] = bool(ep["meta"]["is_null_hte"])
-        r_ep = cohort_metrics(harness_preds[-1], harness_truths[cohort])["pearson"]
+        study_score = cohort_metrics(harness_preds[-1], harness_truths[cohort])
+        r_ep = study_score["pearson"]
+        baseline_mse = float(np.mean((p0_np - t0_q)**2))
+        propensity_mse = float(np.mean((e_np - te_q)**2))
+        baseline_gain = gain_vs_constant(p0_np, t0_q)
+        propensity_gain = gain_vs_constant(e_np, te_q)
+        study_diagnostics.append({
+            "seed": int(episode_seeds[idx_ep - 1]), "endpoint": otype, "width": X.shape[1],
+            "outcome_scale": norm_s, "baseline_mse": baseline_mse, "propensity_mse": propensity_mse,
+            "baseline_gain_vs_constant": baseline_gain, "propensity_gain_vs_constant": propensity_gain,
+            "cate_mse": study_score["cate_mse"],
+            "constant_mse": study_score["true_sd"]**2 + study_score["ate_bias"]**2,
+            "gain_vs_constant": study_score["true_sd"]**2 - study_score["centered_rmse"]**2,
+            "true_sd": study_score["true_sd"], "pred_sd": study_score["pred_sd"],
+            "null_cohort": study_score["null_cohort"],
+        })
         if not structural_null[cohort] and r_ep is not None:
             within_rs.append(r_ep)
             fam_wr.setdefault(fam, []).append(r_ep)
@@ -680,6 +697,8 @@ def evaluate_tabular(
         arm_ep = np.full_like(tcate_q, arm_diff)
         monitor_records.append(dict(
             outcome_type=otype, outcome_scale=norm_s, pred_ite=cate_np, true_ite=tcate_q,
+            baseline_mse=baseline_mse, propensity_mse=propensity_mse,
+            baseline_gain=baseline_gain, propensity_gain=propensity_gain,
             arm_mean_err=arm_ep - tcate_q, horizon_days=ep["meta"].get("horizon_days"),
         ))
         all_arm_cate.append(arm_ep)
@@ -770,6 +789,7 @@ def evaluate_tabular(
         if name in pb_sq
     }
     out.update(training_monitor_metrics(monitor_records))
+    out["study_diagnostics"] = study_diagnostics
     if "norm_cate_rmse" in out:
         for name, predictions in (("screened_ridge_r", all_screen_cate), ("dense_ridge_r", all_ridge_cate)):
             if len(predictions) == len(monitor_records):
@@ -836,6 +856,10 @@ def large_context_monitor_seeds(studies: int) -> list[int]:
     return seeds[LARGE_CONTEXT_MONITOR_SEED_OFFSET:]
 
 
+def _episode_seed(seed, step, count, index):
+    return seed * 100_000 + (step * count + index) * 2
+
+
 def _tabular_studies(
     rng: np.random.Generator,
     seed: int,
@@ -849,7 +873,7 @@ def _tabular_studies(
     studies = []
     costs = []
     for i in range(count):
-        ep_seed = seed * 100_000 + (step * count + i) * 2
+        ep_seed = _episode_seed(seed, step, count, i)
         log_n = rng.uniform(math.log(min_context_size), math.log(context_size))
         n = int(round(math.exp(log_n)))
         studies.append((int(ep_seed), n))
@@ -1327,7 +1351,10 @@ def run_tabular_training(
             ):
                 if settings[key] != saved_settings[key]:
                     raise ValueError(f"outer-loop resume changed {key}")
-        schedule = TeachingConfig(**(outer_loop if outer_loop is not None else restored["config"]))
+        schedule_args = outer_loop if outer_loop is not None else restored["config"]
+        if "cases_per_endpoint" in schedule_args:
+            raise ValueError("The saved teacher predates balanced panels. Use the matching code to resume it.")
+        schedule = TeachingConfig(**schedule_args)
         teacher = Teacher(schedule, load_library(prior.library_path), prior, group, dev, run_dir, restored)
         settings["teacher"] = teacher.state
     # One draw per global episode, even on resume or after changing world size.
@@ -1408,6 +1435,9 @@ def run_tabular_training(
                 "cate_loss_share": 0.0,
             }
             p_list, n_list, rmst_sd_days = [], [], []
+            # One entry per global draw, irrespective of rank assignment.
+            study_seeds = [_episode_seed(seed, step, grad_accum_steps, i) for i in range(grad_accum_steps)]
+            acc.update(dict.fromkeys(study_seeds, 0.0))
             # Every rank participates, even when it draws no studies of a particular type.
             for axis in ("propensity", "baseline", "effect"):
                 for counter in ("targeted", "retried", "missed"):
@@ -1485,6 +1515,8 @@ def run_tabular_training(
                 )
                 if torch.isfinite(loss):
                     (loss / grad_accum_steps).backward()
+                    units = evaluation_scale(otype, ep["y"][:n_ctx])
+                    acc[ep["episode_seed"]] = float(comps.pop("gain_vs_constant_raw").item()) / units**2
                     acc["loss"] += float(loss.item()) / grad_accum_steps
                     for k, v in comps.items():
                         acc[k] = acc.get(k, 0.0) + float(v.item()) / grad_accum_steps
@@ -1500,6 +1532,9 @@ def run_tabular_training(
             })
             if metrics["invalid_studies"]:
                 raise FloatingPointError(f"Nonfinite training loss at step {step} in {metrics['invalid_studies']} studies")
+            gains = {str(s): metrics.pop(s) for s in study_seeds}
+            metrics["study_norm_gain_vs_constant"] = gains
+            metrics["norm_gain_vs_constant"] = sum(gains.values()) / grad_accum_steps
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
             optimizer.step()
 
@@ -1545,6 +1580,7 @@ def run_tabular_training(
                     episode_seeds=selection_episode_seeds(eval_studies),
                 )
                 row.update(flatten_eval_metrics(ev, "eval_"))
+                row["eval_study_diagnostics"] = ev["study_diagnostics"]
                 if prior.library_path is not None:
                     ev_small = evaluate_tabular(
                         model,
@@ -1559,6 +1595,7 @@ def run_tabular_training(
                         episode_seeds=small_p_monitor_seeds(SMALL_P_MONITOR_STUDIES),
                     )
                     row.update(flatten_eval_metrics(ev_small, "eval_smallp_"))
+                    row["eval_smallp_study_diagnostics"] = ev_small["study_diagnostics"]
                 if eval_large_studies > 0:
                     ev_large = evaluate_tabular(
                         model,
@@ -1572,6 +1609,7 @@ def run_tabular_training(
                         episode_seeds=large_context_monitor_seeds(eval_large_studies),
                     )
                     row.update(flatten_eval_metrics(ev_large, "eval_large_"))
+                    row["eval_large_study_diagnostics"] = ev_large["study_diagnostics"]
                 if grad_probe_studies > 0:
                     gp = probe_gradient_balance(
                         model,

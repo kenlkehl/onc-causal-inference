@@ -161,21 +161,19 @@ cases can look different from the cases where the student makes mistakes.
    missingness, treatment effect structure, binary effect scale, survival
    pattern and censoring. Endpoint proportions, widths, operator weights
    and signal safeguards stay fixed.
-2. **Measure the student.** Every fourth optimizer step, generate three
-   fresh [feedback studies](../oci/tabular_pfn/policy_feedback.py) per
-   active endpoint, each with 384 context patients and 128 queries. They
-   use separate equations and seeds. Score the queries before and after
-   the real optimizer step, keeping the patients, labels, censoring and
-   case weights identical. Oracle labels enter scoring only. None of
-   these studies count as validation or test data.
-3. **Emphasize current errors.** For one study let D be the query error in
-   the predicted arm difference. Loss L is mean squared D plus the population
-   variance of D and 0.25 times mean squared error across both arm means.
-   This explicitly penalizes spurious heterogeneity. Within each endpoint
-   split half the weight equally and the rest in proportion to L before
-   the update plus 0.0001. Reward is the weighted mean of
-   `log((L_before + 0.0001) / (L_after + 0.0001))`, averaged equally
-   across endpoints. Unchanged errors earn zero even on the hardest cases.
+2. **Measure the student.** Every fourth optimizer step, select the next
+   block of the [fixed feedback panel](../oci/tabular_pfn/policy_feedback.py).
+   Score its 24 studies before and after the optimizer step, keeping patients,
+   factual labels, censoring and case weights identical. Only the ordinary
+   training batch supplies gradients. The feedback studies use separate
+   equations and seeds. They are training data and stay separate from
+   validation and test data.
+3. **Emphasize current errors.** Within each endpoint and objective, split
+   half the weight equally among applicable cases and the rest in proportion
+   to their loss L before the update plus 0.0001. Reward is the weighted
+   mean of `log((L_before + 0.0001) / (L_after + 0.0001))`. Average
+   the five objective rewards equally, then average across active endpoints.
+   Unchanged errors earn zero even on the hardest cases.
 4. **Update every 1,000 steps.** The global batch is one action. For a
    category with probability p, its logit score is the observed count
    minus p times the number of eligible policy draws. Exclude frozen draws
@@ -196,7 +194,50 @@ and changes in difficulty over training may be missed. The uncertainty
 scaling is a noise heuristic because consecutive updates share a training
 trajectory. A positive reward does not establish generalization. The
 feedback generator itself encodes assumptions, including a limited range
-of table widths and survival mechanisms.
+of table widths and survival mechanisms. Repeated exposure to fixed cases
+can also favor choices specific to those cases.
+
+### What the feedback panel measures
+
+Each of 32 blocks contains four base studies per active endpoint. The four
+laws give zero effect, a constant nonzero effect, varying benefit and an
+effect that reverses direction. Each pair of flat and varying studies
+includes both randomized and observational assignment. The design crosses
+assignment with effect law over successive blocks. A narrow table has
+one, two, four or eight columns. Its paired copy has 32 or 256 columns
+after padding and shuffling. Both copies share the context patients,
+query patients, treatment, outcomes, censoring and true targets.
+
+There are 384 context patients and 128 queries per study. The generator
+checks the actual variation of untreated outcomes, observational propensities
+and treatment effects before admitting each case. Constant effects are
+defined on the predicted scale, including absolute risk difference and
+RMST difference as a fraction of the horizon. The 768 cases in the joint
+recipe include 384 pairs. A probe visits one block and the panel repeats
+every 128 optimizer steps. The probe interval and block count are configurable.
+
+| Objective | Loss on query patients | Eligible studies |
+|---|---|---|
+| Untreated outcome | Mean squared error of the untreated arm mean | All |
+| Treatment assignment | Mean squared error of the predicted propensity against the true probability | All |
+| Genuine heterogeneity | Variance of the error in predicted treatment effect | Varying and reversing |
+| False heterogeneity | Variance of the predicted treatment effect | Zero and constant nonzero |
+| Average benefit | Squared error in the average predicted effect | All |
+
+For the last three scores, variation and average benefit are evaluated
+separately. A constant prediction can get the mean right while missing
+every difference between patients. A prediction with the correct spread
+but the wrong patient ordering incurs a large centered error.
+
+**Gain over a constant prediction** is the MSE from giving every patient
+the model's own average predicted effect for that study, minus the MSE
+from its individual predictions. The mean bias cancels. Equivalently,
+gain equals the variance of the true effect minus the variance of the
+prediction error. Positive values favor individual predictions. Zero is
+a tie, and negative values favor the constant. On a true null the gain
+is the negative variance of the predictions. No ratio by a near-zero
+true variance is needed. The raw difference of observed treatment-arm
+means remains a separate comparator.
 
 ### Recover and inspect a run
 
@@ -206,10 +247,29 @@ teacher code hashes and training settings. All ranks share one policy.
 Workers defer prefetch across an update. Monitoring continues to use
 the fixed starting prior.
 
+Use `panel_blocks` in custom schedules, with a positive multiple of eight.
+The eight cases per endpoint belong to the panel design. A checkpoint
+whose schedule specifies `cases_per_endpoint` requires its original
+teacher code to resume because it carries a different reward history.
+
 * `metrics.jsonl` records the policy round, active policy hash, number
-  of original draws, and reward at probe steps.
+  of original draws, and reward at probe steps. The `teacher/<endpoint>/`
+  keys include each objective's loss and reward and mean gain over the
+  constant for narrow and padded studies. Compare the same block across
+  cycles to hold the case mix fixed.
+* Each tabular training step records `study_norm_gain_vs_constant` by
+  episode seed and its average `norm_gain_vs_constant`. Continuous errors
+  are measured in context standard deviations, binary in risk units and
+  RMST in fractions of the horizon. Gains are differences of squared errors.
+  The ordinary monitors report per-study diagnostics in `eval_study_diagnostics`,
+  `eval_smallp_study_diagnostics` and `eval_large_study_diagnostics`.
+  These rows use native units and include gains over flat predictions
+  for prognosis and propensity too. The student loss and checkpoint
+  selection rule are unchanged.
 * `teaching/update_NNN.json` gives per-probe losses, weights, choices
-  aggregated by category, gradients and the proposed distribution.
+  aggregated by category, gradients and the proposed distribution. Each
+  probe records its block and before/after score matrices. Rows follow
+  `endpoints` and columns follow `cases` (law and padding flag).
 * `teaching/prior_NNN.json` is the distribution after update NNN.
   `current.json` is ready for the next step. The final proposal may
   never have supplied a training example.
@@ -299,24 +359,32 @@ error in native units and RMST error in fractions of the horizon.
 
 | Endpoint | Fixed | Adaptive | Constant | Adaptive, one column | Constant, one column | Adaptive, 31 distractors | Constant, 31 distractors |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Binary | 0.1542 | 0.1520 | 0.1172 | 0.1025 | 0.1060 | 0.1883 | 0.1275 |
-| Continuous | 0.1220 | 0.1207 | 0.1163 | 0.0962 | 0.1074 | 0.1407 | 0.1246 |
-| RMST | 0.1536 | 0.1512 | 0.1211 | 0.1047 | 0.1115 | 0.1858 | 0.1301 |
+| Binary | 0.1542 | 0.1545 | 0.1175 | 0.1030 | 0.1063 | 0.1921 | 0.1278 |
+| Continuous | 0.1220 | 0.1221 | 0.1170 | 0.0972 | 0.1082 | 0.1424 | 0.1252 |
+| RMST | 0.1536 | 0.1533 | 0.1213 | 0.1053 | 0.1118 | 0.1889 | 0.1301 |
 
-Adaptive sampling reduced error in seven of nine endpoint-by-seed
-comparisons. Binary and RMST error increased slightly at seed 231.
-With only one column, the adaptive model beat its constant comparator
-on average for each endpoint. Adding 31 distractors to the same patients
-reversed that result for all three. The small change from adaptation
-leaves most of this problem unresolved.
+Fixed and adaptive sampling had similar errors. With one column, the
+adaptive model beat its constant comparator on average for each endpoint.
+Adding 31 distractors to the same patients reversed that result for all
+three. For binary studies with a flat true effect, the average within-study
+SD of predicted effects rose from 1.2 to 13.7 percentage points.
 
-The last active policy's sparse-draw probability was 25.0%, 26.5% and
-23.8% across seeds. The teacher has little evidence in these short runs
-that increasing sparse draws immediately improves the student's performance.
-These experiments check implementation and sensitivity to training seed.
-They use tiny models, four short rounds (three proposals used for training)
-and a narrow synthetic challenge. The 24 challenge blocks share trained
-weights. A full training decision needs a longer matched comparison.
+Each pilot used 300 training studies over 100 optimizer steps. Only the
+first three of four proposed updates could affect training. Of 900 study
+draws across three adaptive runs, 225 preceded the first update and
+120 subsequent draws used the original distribution for replay. Replaying
+the remaining 555 draws with identical patient counts and seeds under
+both policies produced changes to only eight studies. The changes involved
+the binary scale twice, treatment effect structure three times, sparse
+support once and missingness twice. The last active sparse-draw probability
+was 25.2%, 21.9% and 24.1% across the three seeds.
+
+This pilot verifies the feedback calculation and shows that distraction
+remains a problem. It gives little evidence about adaptive sampling at
+production scale. The panel adds 48 forward passes per probe. With probing
+at every step, these tiny CPU runs spent about 4.6 times as long in training
+as the fixed controls. The production schedule probes every fourth step
+and distributes the panel across GPUs. Its overhead remains unmeasured.
 
 ### Historical replay
 

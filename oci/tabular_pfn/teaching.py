@@ -33,7 +33,7 @@ class TeachingConfig:
     context: int
     queries: int
     max_width: int
-    cases_per_endpoint: int
+    panel_blocks: int
     hard_fraction: float
     seed: int
     learning_rate: float
@@ -50,16 +50,21 @@ class TeachingConfig:
             "context",
             "queries",
             "max_width",
-            "cases_per_endpoint",
+            "panel_blocks",
             "min_visits",
             "seed",
         ):
             value = getattr(self, name)
             if type(value) is not int or value < (0 if name == "seed" else 1):
                 raise ValueError(f"invalid {name}")
-        if self.context < 8 or self.queries < 2 or self.cases_per_endpoint < 2:
+        if (
+            self.context < 8
+            or self.queries < 8
+            or self.max_width < 2
+            or self.panel_blocks % 8
+        ):
             raise ValueError(
-                "need >=8 context patients, >=2 queries and >=2 cases per endpoint"
+                "need >=8 context patients and queries, max_width >=2 and panel_blocks a multiple of eight"
             )
         if (
             self.round_steps % self.probe_every
@@ -134,11 +139,39 @@ def choices(meta):
 def reward(before, after, hard_fraction):
     """Bounded adversary over cases *within* an endpoint. Freeze weights before the update."""
     difficulty = before + 1e-4
-    weights = (1.0 - hard_fraction) / before.shape[
-        1
-    ] + hard_fraction * difficulty / difficulty.sum(axis=1, keepdims=True)
+    uniform = (1.0 - hard_fraction) / before.shape[1]
+    weights = uniform + hard_fraction * difficulty / difficulty.sum(
+        axis=1, keepdims=True
+    )
     change = np.log(difficulty) - np.log(after + 1e-4)
     return (weights * change).sum(axis=1), weights
+
+
+def panel_reward(before, after, hard_fraction):
+    """Keep equal budgets for endpoints and skills. Adapt only within each skill."""
+    cases = policy_feedback.CASES
+    varying = np.array([law in ("varying", "reversal") for law, _ in cases])
+    if not np.array_equal(before["true_variance"], after["true_variance"]):
+        raise ValueError("feedback targets changed during update")
+    if not np.all((before["true_variance"] > 1e-8) == varying):
+        raise ValueError("feedback cases do not match their intended effect variation")
+    objectives = {
+        "baseline": ("baseline_mse", slice(None)),
+        "propensity": ("propensity_mse", slice(None)),
+        "heterogeneity": ("centered_cate_mse", varying),
+        "false_heterogeneity": ("predicted_variance", ~varying),
+        "mean_effect": ("mean_effect_mse", slice(None)),
+    }
+    gains, weights = {}, {}
+    for name, (metric, subset) in objectives.items():
+        gain, weight = reward(
+            before[metric][:, subset], after[metric][:, subset], hard_fraction
+        )
+        gains[name] = gain
+        full = np.zeros_like(before[metric])
+        full[:, subset] = weight
+        weights[name] = full
+    return gains, weights
 
 
 def _kl(new, old):
@@ -310,7 +343,8 @@ class Teacher:
     def after(self, model, step, probe):
         before, batch = probe
         after = self.losses(model, step)
-        gains, weights = reward(before, after, self.config.hard_fraction)
+        components, weights = panel_reward(before, after, self.config.hard_fraction)
+        gains = np.mean(list(components.values()), axis=0)
         value = float(gains.mean())
         baseline = self.state["baseline"]
         self.state["observations"].append(
@@ -319,16 +353,51 @@ class Teacher:
                 "counts": batch,
                 "reward": value,
                 "advantage": value - baseline,
-                "before": before.tolist(),
-                "after": after.tolist(),
-                "weights": weights.tolist(),
+                "block": policy_feedback.panel_block(self.config, step),
+                "before": {k: v.tolist() for k, v in before.items()},
+                "after": {k: v.tolist() for k, v in after.items()},
+                "weights": {k: v.tolist() for k, v in weights.items()},
+                "component_rewards": {k: v.tolist() for k, v in components.items()},
             }
         )
         self.state["baseline"] = 0.95 * baseline + 0.05 * value
         metrics = {
             "teacher_reward": value,
             **{f"teacher_{k}_reward": float(v) for k, v in zip(self.endpoints, gains)},
+            **{
+                f"teacher_{name}_reward": float(v.mean())
+                for name, v in components.items()
+            },
         }
+        varying = before["true_variance"] > 1e-8
+        for i, endpoint in enumerate(self.endpoints):
+            prefix = f"teacher/{endpoint}/"
+            metrics.update(
+                {
+                    prefix + name + "_reward": float(v[i])
+                    for name, v in components.items()
+                }
+            )
+            for k in (
+                "baseline_mse",
+                "propensity_mse",
+                "mean_effect_mse",
+                "cate_mse",
+                "constant_mse",
+                "arm_mse",
+            ):
+                metrics[prefix + k] = float(after[k][i].mean())
+            metrics[prefix + "heterogeneity_mse"] = float(
+                after["centered_cate_mse"][i, varying[i]].mean()
+            )
+            metrics[prefix + "false_heterogeneity_mse"] = float(
+                after["predicted_variance"][i, ~varying[i]].mean()
+            )
+            for padded, label in ((False, "narrow"), (True, "padded")):
+                mask = np.array([pad == padded for _, pad in policy_feedback.CASES])
+                metrics[prefix + label + "_gain_vs_constant"] = float(
+                    after["gain_vs_constant"][i, mask].mean()
+                )
         if self.boundary(step):
             current = self.prior.raw
             updated, report = improve(
@@ -346,6 +415,7 @@ class Teacher:
                         "round": index,
                         "step": step,
                         "endpoints": self.endpoints,
+                        "cases": policy_feedback.CASES,
                         "prior": current,
                         "next": updated,
                         "config": asdict(self.config),

@@ -128,6 +128,19 @@ def checkpoint_score(metrics: Mapping[str, Any], version: str | None) -> float:
     return float(metrics["macro_relative_cate_rmse"])
 
 
+def gain_vs_constant(predicted, truth) -> float:
+    """MSE saved by using individual predictions instead of their own mean.
+
+    The mean bias cancels. Computing the difference of variances avoids
+    subtracting two large MSEs when only the within-study signal matters.
+    """
+    predicted = np.asarray(predicted, dtype=np.float64)
+    truth = np.asarray(truth, dtype=np.float64)
+    if predicted.shape != truth.shape:
+        raise ValueError("predictions and truth must have matching shapes")
+    return float(truth.var() - (predicted - truth).var())
+
+
 def training_monitor_metrics(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Comparable errors for the PFN, a zero effect and an unadjusted arm contrast.
 
@@ -170,8 +183,16 @@ def training_monitor_metrics(records: Sequence[Mapping[str, Any]]) -> dict[str, 
 
     def normalized(rows):
         errors = [(r["pred_ite"] - r["true_ite"]) / r["outcome_scale"] for r in rows]
+        constant = [
+            (np.mean(r["pred_ite"], dtype=np.float64) - np.asarray(r["true_ite"], dtype=np.float64))
+            / r["outcome_scale"] for r in rows
+        ]
         return {
             "norm_cate_rmse": rms(errors),
+            "norm_constant_cate_rmse": rms(constant),
+            "norm_gain_vs_constant": float(np.mean([
+                gain_vs_constant(r["pred_ite"], r["true_ite"]) / r["outcome_scale"]**2 for r in rows
+            ])),
             "norm_zero_cate_rmse": rms([r["true_ite"] / r["outcome_scale"] for r in rows]),
             "norm_arm_mean_cate_rmse": rms([r["arm_mean_err"] / r["outcome_scale"] for r in rows]),
             "norm_ate_rmse": float(np.sqrt(np.mean([np.mean(e) ** 2 for e in errors]))),
@@ -193,6 +214,20 @@ def training_monitor_metrics(records: Sequence[Mapping[str, Any]]) -> dict[str, 
             "pooled_het_skill": aggregate_pooled_skill(scores, n_boot=0)["mean"],
         }
         false_sd = [s["false_het_sd"] for s in scores if s["null_cohort"]]
+        varying = [s for s in scores if not s["null_cohort"]]
+        stats["norm_varying_centered_rmse"] = (
+            float(np.sqrt(np.mean([s["centered_nrmse"]**2 for s in varying]))) if varying else None
+        )
+        if all("baseline_mse" in r and "propensity_mse" in r for r in rows):
+            stats["norm_baseline_rmse"] = float(np.sqrt(np.mean([
+                r["baseline_mse"] / r["outcome_scale"]**2 for r in rows
+            ])))
+            stats["propensity_rmse"] = float(np.sqrt(np.mean([r["propensity_mse"] for r in rows])))
+        if all("baseline_gain" in r and "propensity_gain" in r for r in rows):
+            stats["norm_baseline_gain_vs_constant"] = float(np.mean([
+                r["baseline_gain"] / r["outcome_scale"]**2 for r in rows
+            ]))
+            stats["propensity_gain_vs_constant"] = float(np.mean([r["propensity_gain"] for r in rows]))
         stats["false_het_sd"] = float(np.mean(false_sd)) if false_sd else None
         normalized_sd = [s["false_het_sd"] / s["outcome_scale"] for s in scores if s["null_cohort"]]
         stats["norm_false_het_sd"] = float(np.mean(normalized_sd)) if normalized_sd else None

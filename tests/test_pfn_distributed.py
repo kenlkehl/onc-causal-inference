@@ -143,6 +143,11 @@ def test_torchrun_matches_single_process(tmp_path):
             assert any(row.get("n_head_detached_micros", 0) for row in logs[1])
         for expected, actual in zip(*logs):
             assert (expected.get("event"), expected["step"]) == (actual.get("event"), actual["step"])
+            if stage == "tab":
+                gains = actual["study_norm_gain_vs_constant"]
+                assert len(gains) == 3
+                assert gains == pytest.approx(expected["study_norm_gain_vs_constant"], abs=1e-5)
+                assert actual["norm_gain_vs_constant"] == pytest.approx(sum(gains.values()) / 3)
             for key in ("loss", "mean_p", "mean_n_ctx", "n_binary", "n_rmst", "n_continuous", "mm_loss", "tab_loss", "valid_micros",
                         "mean_mm_n", "mean_tab_n", "n_head_detached_micros", "anchor_loss", "tabular_head_frozen", "tab_cate_rmse", "eval_cate_rmse"):
                 if expected.get(key) is not None:

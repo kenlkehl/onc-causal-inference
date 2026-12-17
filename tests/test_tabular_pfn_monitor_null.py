@@ -174,6 +174,21 @@ def test_evaluate_tabular_keeps_structural_keys_and_adds_risk_difference_keys(mo
     # Additive keys: risk-difference grouping.
     assert ev["null_hte_studies"] == 4
     assert ev["rd_null_studies"] == 2  # constant risk difference and zero effect
+    scores = ev["study_diagnostics"]
+    assert [s["seed"] for s in scores] == list(kinds)
+    assert sum(s["null_cohort"] for s in scores) == 2
+    for s in scores:
+        assert s["gain_vs_constant"] == pytest.approx(s["constant_mse"] - s["cate_mse"])
+    assert ev["norm_gain_vs_constant"] == pytest.approx(np.mean([s["gain_vs_constant"] for s in scores]))
+    assert ev["norm_constant_cate_rmse"]**2 == pytest.approx(np.mean([s["constant_mse"] for s in scores]))
+    assert ev["by_outcome_type"]["binary"]["propensity_rmse"] == pytest.approx(ev["propensity_rmse"])
+    assert ev["by_outcome_type"]["binary"]["norm_baseline_rmse"] > 0.
+    assert ev["by_outcome_type"]["binary"]["norm_baseline_gain_vs_constant"] == pytest.approx(
+        np.mean([s["baseline_gain_vs_constant"] for s in scores])
+    )
+    assert ev["by_outcome_type"]["binary"]["propensity_gain_vs_constant"] == pytest.approx(
+        np.mean([s["propensity_gain_vs_constant"] for s in scores])
+    )
     assert ev["null_hte_rd_varying_studies"] == 2  # the two constant log odds ratio studies
     rd_null = [c for c in cohorts if rows[c]["null_cohort"]]
     rd_varying = [c for c in cohorts if not rows[c]["null_cohort"]]

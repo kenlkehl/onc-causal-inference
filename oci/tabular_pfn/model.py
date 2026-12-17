@@ -2711,6 +2711,11 @@ class SparseTabularCausalPFN(nn.Module):
             "ard_cate_loss": ard_cate_loss.detach(),
             "outcome_kl": outcome_kl,
             "cate_mse_raw": cate_mse_raw.detach(),
+            # Replacing all query predictions by their own mean leaves
+            # the mean error unchanged. Only centered squared error changes.
+            "gain_vs_constant_raw": (
+                true_ite.detach().var(unbiased=False) - diff.detach().var(unbiased=False)
+            ),
             "cate_rmse_norm": cate_rmse_norm,
             "weighted_outcome": w_out.detach(),
             "weighted_cate": w_cate.detach(),

@@ -314,16 +314,22 @@ the accuracy of patient-level treatment contrasts.
 The experimental [outer loop](docs/unified_prior.md#online-teaching)
 asks which studies help the model improve on its current weaknesses.
 For example, a model might invent large differences in benefit when only
-one of hundreds of measurements matters. The loop measures progress on fresh
-synthetic studies before and after a training step. It gives more weight to
-examples the model finds difficult and increases the frequency of training
-choices associated with improvement. Every 1,000 updates it adjusts the
-sampling probabilities. Each study retains a 20% chance of coming from the
-unchanged starting distribution.
+one of hundreds of measurements matters. Every fourth step, the loop uses
+a fixed panel of synthetic examples to measure performance before and after
+the model learns from its regular training batch.
+Each case has a paired copy with irrelevant columns added to the same patients.
+The teacher scores untreated outcomes, treatment assignment, average benefit,
+real differences in benefit and spurious differences separately. It gives
+harder cases more weight within each score. Every 1,000 updates it adjusts
+the sampling probabilities. Each study retains a 20% chance of coming from
+the unchanged starting distribution.
 
 These feedback studies are part of training. Independently authored
 validation studies and sealed tests stay outside the loop. Compare the
 adaptive and fixed runs at equal training budgets and check all three endpoints.
+In the [short CPU comparison](docs/unified_prior.md#fixed-versus-adaptive-cpu-pilot)
+the two approaches had similar errors. Extra columns still caused the model
+to predict differences in benefit that the simulator had never assigned.
 
 ## Further reading
 
