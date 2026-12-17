@@ -272,10 +272,6 @@ class TabularMemory:
     rmst_support: torch.Tensor | None = None
     role_hints: torch.Tensor | None = None
     last_ard_tau: torch.Tensor | None = None
-    # Only the experimental interval readout retains these differentiable states.
-    interval_context: torch.Tensor | None = None
-    interval_query: torch.Tensor | None = None
-    interval_arms: torch.Tensor | None = None
 
     def max_gate(self, kind: str) -> torch.Tensor:
         if kind == "er":
@@ -1526,9 +1522,6 @@ class SparseTabularCausalPFN(nn.Module):
             slots = self._build_patient_slots(X, X2, M, mem, X_sat=X_sat, M_c=M_c)
             arm_pooled = self._attend_queries(self._assemble_arm_queries(slots, scale), mem.attn_memories)
             prop_pooled = self._attend_queries(self._assemble_propensity_queries(slots, scale), mem.attn_memories)
-            if mem.interval_context is not None:
-                mem.interval_query = slots
-                mem.interval_arms = arm_pooled.reshape(n_q, 2, -1)
         return self.head(arm_pooled).reshape(n_q, 2, -1), self.propensity_head(prop_pooled).squeeze(-1)
 
     def _attend_queries(self, queries, attn_memories):
@@ -1659,7 +1652,6 @@ class SparseTabularCausalPFN(nn.Module):
         event_ctx: torch.Tensor | None = None,
         role_hints: torch.Tensor | np.ndarray | None = None,
         bootstrap_rows: np.ndarray | None = None,
-        interval_conditioning: bool = False,
     ) -> tuple[TabularMemory, ArmScale]:
         """Condition on observational context table ``(X_ctx, t_ctx, y_ctx)`` (zero oracle info).
 
@@ -1675,8 +1667,6 @@ class SparseTabularCausalPFN(nn.Module):
                 t_ctx, y_ctx, outcome_type=outcome_type, event=event_ctx
             )
             self.check_outcome_type(otype)
-            if interval_conditioning and (otype != "rmst" or inference_batch_size is not None):
-                raise ValueError("Interval conditioning needs an on-device RMST context")
             n_ctx, p = X_ctx.shape
             y_km_arm = y_raw
             if otype == "rmst":
@@ -1960,9 +1950,7 @@ class SparseTabularCausalPFN(nn.Module):
             elif otype == "rmst":
                 # Covariate-adjusted, arm-stratified Cox/Breslow conditional remaining RMST
                 # using LOO-CV prognostic log-hazards on the screened nuisance basis A_m.
-                # The native interval model uses a KM summary at the first
-                # boundary only. Its time-varying input is observed risk sets.
-                if not interval_conditioning and float(ev_f.sum().item()) >= 1.0:
+                if float(ev_f.sum().item()) >= 1.0:
                     H_na_r = nelson_aalen_cumulative_hazard(y_raw, ev_f)
                     sqrt_w1, y_m_w, _ = cox_working_weights(ev_f, H_na_r)
                     A_m_w = sqrt_w1.unsqueeze(-1) * A_m.detach()
@@ -2247,8 +2235,6 @@ class SparseTabularCausalPFN(nn.Module):
                 return tmp_mem, scale
 
             ctx_slots = self._build_patient_slots(X_s, X2_s, M_s, tmp_mem, X_sat=X_sat, M_c=M_c)
-            if interval_conditioning:
-                tmp_mem.interval_context = ctx_slots
             context = self._assemble_context(
                 ctx_slots, t_f, y_tok, scale, surv_feats=surv_feats, rmst_feats=rmst_extra_feats
             )

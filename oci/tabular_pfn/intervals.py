@@ -27,7 +27,6 @@ class BootstrapCI:
     resamples: int = 1000
     level: float = 0.95
     seed: int = 42
-    simultaneous: bool = False
 
     def __post_init__(self):
         if type(self.resamples) is not int or self.resamples < 2:
@@ -72,7 +71,7 @@ class BootstrapCI:
             yield index
 
 
-def add_ci_arguments(parser: argparse.ArgumentParser, *, curves: bool = False):
+def add_ci_arguments(parser: argparse.ArgumentParser):
     group = parser.add_argument_group("Patient-level uncertainty")
     group.add_argument(
         "--ci-resamples",
@@ -83,12 +82,6 @@ def add_ci_arguments(parser: argparse.ArgumentParser, *, curves: bool = False):
         "--ci-level", type=float, help="Nominal confidence level (default 0.95)"
     )
     group.add_argument("--ci-seed", type=int, help="Bootstrap RNG seed (default 42)")
-    if curves:
-        group.add_argument(
-            "--ci-simultaneous",
-            action="store_true",
-            help="Also compute approximate bands over the requested supported landmarks per curve",
-        )
 
 
 def ci_from_args(args) -> BootstrapCI | None:
@@ -96,13 +89,12 @@ def ci_from_args(args) -> BootstrapCI | None:
     n = getattr(args, "ci_resamples", None)
     level = getattr(args, "ci_level", None)
     seed = getattr(args, "ci_seed", None)
-    simultaneous = getattr(args, "ci_simultaneous", False)
     if n is None:
-        if level is not None or seed is not None or simultaneous:
+        if level is not None or seed is not None:
             raise ValueError("Specify --ci-resamples to enable interval estimation")
         return None
     return BootstrapCI(
-        n, 0.95 if level is None else level, 42 if seed is None else seed, simultaneous
+        n, 0.95 if level is None else level, 42 if seed is None else seed
     )
 
 
@@ -144,13 +136,6 @@ def append_intervals(table: pa.Table, ci: BootstrapCI, columns: dict[str, np.nda
         table = table.append_column(
             name, pa.repeat(pa.scalar(value, type=dtype), len(table))
         )
-    if ci.simultaneous:
-        table = table.append_column(
-            "band_method",
-            pa.repeat(
-                pa.scalar("two_sided_standardized_percentile_extrema"), len(table)
-            ),
-        )
     for name, values in columns.items():
         a = values.ravel()
         if a.dtype.kind == "f":
@@ -179,31 +164,6 @@ def _workspace(shape):
                 data._mmap.close()
 
 
-def _limits(draws, original, support, low, high, ci):
-    """One estimate at a time, with shape (replicates, patients, landmarks)."""
-    tail = (1.0 - ci.level) / 2.0
-    lo, hi = np.quantile(draws, [tail, 1.0 - tail], axis=0)
-    good = np.broadcast_to(support, lo.shape) & (hi > lo)
-    bounds = {"ci_lower": lo, "ci_upper": hi}
-    if ci.simultaneous:
-        sd = draws.std(axis=0, ddof=1)
-        good &= sd > 0
-        # Use the same two percentile tails for each point and the extrema
-        # over time. A draw's minimum (maximum) is at most (at least) each
-        # included coordinate, even for asymmetric or shifted distributions.
-        scaled = (draws - original) / np.where(good, sd, 1.0)
-        valid = good.any(axis=-1)
-        minimum = np.where(good, scaled, np.inf).min(axis=-1)
-        maximum = np.where(good, scaled, -np.inf).max(axis=-1)
-        lower = np.quantile(np.where(valid, minimum, 0.0), tail, axis=0)
-        upper = np.quantile(np.where(valid, maximum, 0.0), 1.0 - tail, axis=0)
-        bounds.update(
-            band_lower=np.minimum(lo, original + lower[:, None] * sd),
-            band_upper=np.maximum(hi, original + upper[:, None] * sd),
-        )
-    return {k: np.where(good, np.clip(v, low, high), np.nan) for k, v in bounds.items()}
-
-
 def paired_intervals(
     treatment: np.ndarray,
     point: np.ndarray,
@@ -215,85 +175,64 @@ def paired_intervals(
     at_risk: np.ndarray | None = None,
     fold: int = 0,
 ) -> dict[str, np.ndarray]:
-    """Return a vector per column in query-major, then landmark order.
+    """Estimate paired arm and treatment-effect intervals for each query patient.
 
-    For scalar endpoints, point and predict(indices) are (patients, 2) arm
-    means in natural units. For curves they are (patients, 2, times, 2)
-    with survival probability and restricted mean days as the last axis.
-    Every call must recondition the model on the indexed *context* only.
+    Both point and predict(indices) supply (patients, 2) arm means in natural
+    units. Each draw reconditions on the indexed context patients alone.
     """
     ci.validate(treatment, fold)
+    support = np.ones(2, dtype=bool)
     if outcome == "binary":
-        specs = [(("risk_control", "risk_treated", "risk_difference"), 1.0, 1.0)]
+        names = ("risk_control", "risk_treated", "risk_difference")
+        cap = 1.0
     elif outcome == "continuous":
-        specs = [
-            (("outcome_control", "outcome_treated", "treatment_effect"), None, 1.0)
-        ]
-    elif outcome in ("curve", "rmst"):
+        names = ("outcome_control", "outcome_treated", "treatment_effect")
+        cap = None
+    elif outcome == "rmst":
         days = np.asarray(days, float)
-        if (
-            days.ndim != 1
-            or not len(days)
-            or not np.all(np.isfinite(days) & (days > 0))
-        ):
-            raise ValueError("Supply positive finite horizons in days")
+        if days.shape != (1,) or not np.isfinite(days[0]) or days[0] <= 0:
+            raise ValueError("Direct RMST takes a single positive finite horizon in days")
         at_risk = np.asarray(at_risk)
-        if (at_risk.shape != (2, len(days)) or at_risk.dtype.kind not in "ifu"
-                or not np.all(np.isfinite(at_risk) & (at_risk >= 0) & (at_risk == np.floor(at_risk)))):
-            raise ValueError("Supply arm-specific at-risk counts for each horizon")
-        if outcome == "curve":
-            specs = [
-                (("survival_0", "survival_1", "survival_difference_pp"), 1.0, 100.0),
-                (("rmst_0_days", "rmst_1_days", "rmst_difference_days"), days, 1.0),
-            ]
-        else:
-            if len(days) != 1:
-                raise ValueError("Direct RMST takes a single horizon")
-            specs = [
-                (
-                    ("rmst_control_days", "rmst_treated_days", "rmst_difference_days"),
-                    days,
-                    1.0,
-                )
-            ]
+        if (
+            at_risk.shape != (2, 1)
+            or at_risk.dtype.kind not in "ifu"
+            or not np.all(np.isfinite(at_risk) & (at_risk >= 0) & (at_risk == np.floor(at_risk)))
+        ):
+            raise ValueError("Supply arm-specific at-risk counts for the RMST horizon")
+        support = at_risk[:, 0] > 0
+        names = ("rmst_control_days", "rmst_treated_days", "rmst_difference_days")
+        cap = days[0]
     else:
         raise ValueError(f"Patient-level bootstrap unavailable for {outcome!r}")
-    if ci.simultaneous and outcome != "curve":
-        raise ValueError("Simultaneous bands require a survival curve")
-    if outcome in ("binary", "continuous") and (
-        days is not None or at_risk is not None
-    ):
-        raise ValueError("Follow-up is only meaningful for RMST and survival curves")
+    if outcome != "rmst" and (days is not None or at_risk is not None):
+        raise ValueError("Follow-up is only meaningful for RMST")
     point = np.asarray(point, float)
     if point.ndim == 0:
         raise ValueError("Expected an array of treatment-specific means")
-    h = len(days) if outcome == "curve" else 1
-    shape = (len(point), 2, h, len(specs)) if outcome == "curve" else (len(point), 2)
-    if point.shape != shape or not len(point) or not np.isfinite(point).all():
-        raise ValueError(f"Expected finite arm predictions with shape {shape}")
-    support = np.ones((2, h), bool) if at_risk is None else np.asarray(at_risk) > 0
     n = len(point)
+    shape = (n, 2)
+    if point.shape != shape or not n or not np.isfinite(point).all():
+        raise ValueError(f"Expected finite arm predictions with shape {shape}")
     output = {
-        "ci_degenerate": np.zeros((n, h), dtype=bool),
-        "ci_context_size": np.full((n, h), len(treatment), dtype=np.int64),
+        "ci_degenerate": np.zeros(n, dtype=bool),
+        "ci_context_size": np.full(n, len(treatment), dtype=np.int64),
     }
     if outcome == "rmst":
         for i, arm in enumerate(("control", "treated")):
             output["ci_at_risk_" + arm] = np.full(n, at_risk[i, 0], dtype=np.int64)
-    sides = ("ci_lower", "ci_upper") + (("band_lower", "band_upper") if ci.simultaneous else ())
-    for names, _, _ in specs:
-        for name in names:
-            for side in sides:
-                output[f"{name}_{side}"] = np.full((n, h), np.nan)
+    for name in names:
+        for side in ("lower", "upper"):
+            output[f"{name}_ci_{side}"] = np.full(n, np.nan)
     if not support.any():
-        return {key: values.ravel() for key, values in output.items()}
+        return output
 
     # Keep the replicates for a tile of patients together on disk. Each
     # prediction still writes one contiguous slice per tile, once per draw.
-    block = min(n, max(1, _WORK_BYTES // (8 * ci.resamples * h * 2 * len(specs) * 5)))
+    block = min(n, max(1, _WORK_BYTES // (8 * ci.resamples * 2 * 5)))
     tiles = (n + block - 1) // block
     block = (n + tiles - 1) // tiles
-    with _workspace((tiles, ci.resamples, block, 2, h, len(specs))) as raw:
+    tail = (1.0 - ci.level) / 2.0
+    with _workspace((tiles, ci.resamples, block, 2)) as raw:
         for b, index in enumerate(ci.indices(treatment, fold)):
             try:
                 row = np.asarray(predict(index))
@@ -305,33 +244,29 @@ def paired_intervals(
                 raise ValueError(
                     f"Context bootstrap failed on draw {b + 1} of {ci.resamples}: {exc}"
                 ) from exc
-            values = row.reshape(n, 2, h, len(specs))
             for tile, start in enumerate(range(0, n, block)):
-                part = values[start:start + block]
+                part = row[start:start + block]
                 raw[tile, b, :len(part)] = part
 
-        point = point.reshape(n, 2, h, len(specs))
         for tile, start in enumerate(range(0, n, block)):
             sl = slice(start, start + block)
             draws = raw[tile, :, :min(block, n - start)]
-            for j, (names, cap, multiplier) in enumerate(specs):
-                v, p = draws[:, :, :, :, j], point[sl, :, :, j]
-                for a, name in enumerate(names):
-                    if a < 2:
-                        samples, estimate = v[:, :, a], p[:, a]
-                        available = support[a]
-                        low, high = (-np.inf, np.inf) if cap is None else (0.0, cap)
-                    else:
-                        samples = multiplier * (v[:, :, 1] - v[:, :, 0])
-                        estimate = multiplier * (p[:, 1] - p[:, 0])
-                        available = support.all(axis=0)
-                        high = np.inf if cap is None else cap * multiplier
-                        low = -high
-                    bounds = _limits(samples, estimate, available, low, high, ci)
-                    output["ci_degenerate"][sl] |= available & np.isnan(
-                        bounds["ci_lower"]
-                    )
-                    for suffix, values in bounds.items():
-                        key = f"{name}_{suffix}"
-                        output[key][sl] = values
-    return {k: v.ravel() for k, v in output.items()}
+            for a, name in enumerate(names):
+                if a < 2:
+                    if not support[a]:
+                        continue
+                    samples = draws[:, :, a]
+                else:
+                    if not support.all():
+                        continue
+                    # Use the two arm predictions from the same resample.
+                    samples = draws[:, :, 1] - draws[:, :, 0]
+                lo, hi = np.quantile(samples, [tail, 1.0 - tail], axis=0)
+                if cap is not None:
+                    low = 0.0 if a < 2 else -cap
+                    lo, hi = np.clip(lo, low, cap), np.clip(hi, low, cap)
+                good = hi > lo
+                output["ci_degenerate"][sl] |= ~good
+                output[f"{name}_ci_lower"][sl] = np.where(good, lo, np.nan)
+                output[f"{name}_ci_upper"][sl] = np.where(good, hi, np.nan)
+    return output

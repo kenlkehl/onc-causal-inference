@@ -92,23 +92,6 @@ def test_grouped_penalty_does_not_reward_predicting_duplicate_white_noise():
     assert 0.5 < corrected / base < 2.0
 
 
-def test_skewed_draws_single_and_multiple_landmark_nesting():
-    cfg = iv.BootstrapCI(400, simultaneous=True)
-    skew = np.tile(np.r_[np.linspace(0, 0.1, 95), [-1.0] * 5], 4)
-    for cols in (1, 3):
-        draws = np.stack([np.roll(skew, j * 13) for j in range(cols)], axis=1)[
-            :, None, :
-        ]
-        out = iv._limits(
-            draws, np.zeros((1, cols)), np.ones(cols, bool), -1.0, 1.0, cfg
-        )
-        assert (out["band_lower"] <= out["ci_lower"]).all()
-        assert (out["band_upper"] >= out["ci_upper"]).all()
-        if cols == 1:
-            for side in ("lower", "upper"):
-                np.testing.assert_allclose(out["band_" + side], out["ci_" + side])
-
-
 def test_unsupported_horizon_skips_draws_and_validates_metadata():
     cfg = iv.BootstrapCI(400)
     k = dict(

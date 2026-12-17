@@ -72,9 +72,8 @@ restricted means directly. If a patient is still alive when observation
 ends before the horizon, the model estimates the remaining time as an
 input feature. This step uses a Cox approximation and can introduce bias
 when prognostic effects change over time or differ by arm.
-The [survival guide](docs/rmst_training_and_validation.md) explains the
-assumptions and the [curve pilot](docs/matched_survival_comparison.md) explores
-survival probabilities at multiple landmarks.
+The [RMST guide](docs/rmst_training_and_validation.md) explains how to
+choose a horizon and check follow-up under each treatment.
 
 A causal interpretation depends on the study design. Define eligibility,
 the treatment decision and the start of follow-up consistently. Check
@@ -324,7 +323,7 @@ libraries with a reference on fresh simulations before adoption.
 | What do the model and training settings control? | [Tabular architecture](docs/tabular_pfn.md) · [Tabular preset](oci/tabular_pfn/presets.py) · [Multimodal architecture](docs/longitudinal_model.md) |
 | How are synthetic notes produced and encoded? | [Record generation](docs/synthetic_data.md#rich-multi-note-training-records) · [Note writers](docs/note_writer_servers.md) · [Stream C cache](docs/design_notes/stream_c_documentation.md#building-the-stream-c-cache) |
 | How are predictions tested? | [Evaluation protocol](docs/pfn_evaluation.md) · [Continuous outcomes](docs/continuous_training_and_validation.md) · [RMST](docs/rmst_training_and_validation.md) |
-| How reliable are the estimates? | [Patient intervals and coverage](docs/patient_intervals.md) · [Joint survival comparison](docs/matched_survival_comparison.md) · [Survival curve diagnostics](docs/survival_curve_pilot.md) |
+| How reliable are the estimates? | [Patient intervals and coverage](docs/patient_intervals.md) |
 | How are new studies kept separate from training? | [Challenger guide](docs/prior_rounds_challenger.md) · [Rounds protocol](docs/design_notes/prior_rounds_protocol.md) |
 
 The repository also includes a separate [text discovery workflow](docs/text_discovery.md)

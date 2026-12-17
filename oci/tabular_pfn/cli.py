@@ -218,7 +218,7 @@ def predict_tabular(
     need_roles = role_report_path is not None or print_roles
     report = None
     if ci is not None and otype == "survival":
-        raise ValueError("Use an RMST or curve checkpoint for survival intervals")
+        raise ValueError("Use an RMST checkpoint for survival intervals")
     if query_batch_size <= 0:
         raise ValueError("Query batch size must be positive")
     output = Path(output)

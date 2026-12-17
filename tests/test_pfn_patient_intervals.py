@@ -16,8 +16,6 @@ from oci.longitudinal import multimodal_pfn as mm
 from oci.tabular_pfn import intervals as iv
 from oci.tabular_pfn.cli import predict_tabular
 from oci.tabular_pfn.model import SparseTabularCausalPFN
-from oci.tabular_pfn.survival_curve import CurveHead
-from scripts import predict_survival_curves as curve
 from tests.test_multi_outcome_and_hints import _make_mm_checkpoint, _small_multi_cfg
 from tests.test_sealed_fm_methods import _rows
 
@@ -40,9 +38,9 @@ def tiny_ci(**kwargs):
 
 def test_normalized_args_and_reproducible_arm_sampling():
     p = argparse.ArgumentParser()
-    iv.add_ci_arguments(p, curves=True)
+    iv.add_ci_arguments(p)
     assert iv.ci_from_args(p.parse_args([])) is None
-    for option in ("--ci-level 0.9", "--ci-seed 1", "--ci-simultaneous"):
+    for option in ("--ci-level 0.9", "--ci-seed 1"):
         with pytest.raises(ValueError, match="--ci-resamples"):
             iv.ci_from_args(p.parse_args(option.split()))
     for invalid in (
@@ -54,9 +52,9 @@ def test_normalized_args_and_reproducible_arm_sampling():
         with pytest.raises(ValueError):
             iv.BootstrapCI(**invalid)
     cfg = iv.ci_from_args(
-        p.parse_args(["--ci-resamples", "400", "--ci-seed", "0", "--ci-simultaneous"])
+        p.parse_args(["--ci-resamples", "400", "--ci-seed", "0"])
     )
-    assert cfg == iv.BootstrapCI(400, seed=0, simultaneous=True)
+    assert cfg == iv.BootstrapCI(400, seed=0)
     t = np.tile([0, 1], 10)
     idx = np.stack(list(cfg.indices(t, 0)))
     assert np.unique(idx[0]).size < len(t)
@@ -109,47 +107,33 @@ def test_nonvarying_bounds_and_failed_resamples_are_explicit():
     assert tab["ci_level"][0].as_py() == 0.95
 
 
-def test_curve_bands_use_supported_times_per_patient_and_keep_contrast_units():
-    ci = iv.BootstrapCI(200, 0.90, seed=43, simultaneous=True)
-    t = np.tile([0, 1], 5)
-    days = np.array([47.0, 162.0, 730.0])
-    shape = (2, 2, 3, 2)
-    rng = np.random.default_rng(420)
-    point = np.ones(shape) * np.array([0.5, 20.0])
-    draws = point + rng.uniform(-1, 1, (200, *shape)) * np.array([0.12, 4.0])
-    # A very unstable unsupported landmark must not inflate the contrast band.
-    draws[:90, :, :, 2, 0] = 0.98
-    iterator = iter(draws)
-    support = np.array([[5, 3, 0], [5, 4, 1]])
-    r = iv.paired_intervals(
-        t,
-        point,
-        lambda i: next(iterator),
-        ci,
-        outcome="curve",
-        days=days,
-        at_risk=support,
-    )
-    diff = 100 * (draws[:, :, 1, :2, 0] - draws[:, :, 0, :2, 0])
-    sd = diff.std(0, ddof=1)
-    z = np.quantile((diff / sd).max(-1), 0.95, axis=0)
-    np.testing.assert_allclose(
-        r["survival_difference_pp_band_upper"].reshape(2, 3)[:, :2], z[:, None] * sd
-    )
-    np.testing.assert_allclose(
-        r["survival_difference_pp_ci_lower"].reshape(2, 3)[:, :2],
-        np.quantile(diff, 0.05, axis=0),
-    )
-    for k in (
-        "survival_0",
-        "rmst_0_days",
-        "survival_difference_pp",
-        "rmst_difference_days",
-    ):
-        assert np.isnan(r[k + "_ci_upper"][2::3]).all()
-        assert np.isnan(r[k + "_band_lower"][2::3]).all()
-    assert np.isfinite(r["survival_1_ci_lower"]).all()
-    assert not r["ci_degenerate"].any()
+def test_rmst_intervals_use_one_horizon_and_the_observed_arm_support(monkeypatch):
+    t = np.tile([0, 1], 8)
+    ci = iv.BootstrapCI(200, 0.90, seed=43)
+    point = np.array([[12.0, 20.0], [20.0, 19.0], [10.0, 15.0]])
+    draws = point + np.random.default_rng(420).uniform(-4, 4, (ci.resamples, *point.shape))
+    monkeypatch.setattr(iv, "_WORK_BYTES", 8 * ci.resamples * 2 * 5 * 2)
+
+    def intervals(days, support):
+        rows = iter(draws)
+        return iv.paired_intervals(
+            t, point, lambda i: next(rows), ci, outcome="rmst", days=days, at_risk=support
+        )
+
+    with pytest.raises(ValueError, match="single"):
+        intervals([30.0, 60.0], [[3, 1], [5, 0]])
+    two = intervals([30.0], [[3], [5]])
+    one = intervals([30.0], [[0], [5]])
+    assert not one["ci_degenerate"].any()
+    expected = np.quantile(draws[:, :, 1] - draws[:, :, 0], [0.05, 0.95], axis=0)
+    for side, quantile in zip(("lower", "upper"), expected, strict=True):
+        key = "rmst_difference_days_ci_" + side
+        np.testing.assert_allclose(two[key], quantile)
+        assert np.isnan(one[key]).all()
+        assert np.isnan(one["rmst_control_days_ci_" + side]).all()
+        treated = "rmst_treated_days_ci_" + side
+        assert np.isfinite(one[treated]).all()
+        np.testing.assert_array_equal(one[treated], two[treated])
 
 
 def tables(n=54):
@@ -300,93 +284,6 @@ def test_cv_never_bootstraps_the_held_out_patient(monkeypatch, small_net, tmp_pa
         a.equals(b)
         and a["patient_id"].to_pylist() == tables()["patient_id"].to_pylist()
     )
-
-
-def test_curve_cli_off_grid_ids_units_and_missing_tail(tmp_path, small_net):
-    from oci.tabular_pfn.prior import PriorConfig
-    from oci.tabular_pfn.training import save_tabular_checkpoint
-    from scripts import pilot_survival_curves as pilot
-
-    ctx, qr = tmp_path / "c.parquet", tmp_path / "q.parquet"
-    data = tables()
-    pq.write_table(data.slice(0, 48), ctx)
-    pq.write_table(data.slice(48).select(["patient_id", "x", "group"]), qr)
-    torch.manual_seed(4)
-    head = CurveHead().eval()
-    backbone, checkpoint = tmp_path / "mixed.pt", tmp_path / "head.pt"
-    prior = PriorConfig(continuous_outcome_prob=.25, survival_outcome_prob=.25, survival_estimand="rmst")
-    save_tabular_checkpoint(backbone, small_net, None, 1, {}, prior)
-    info = {"sources": {pilot.ENCODER: pilot.digest(pilot.ROOT / pilot.ENCODER)},
-            "backbone_sha256": pilot.digest(backbone)}
-    pilot._save(checkpoint, head, pilot.TrainingConfig(mode="curve"), info, info, [])
-    args = argparse.Namespace(
-        backbone=backbone,
-        checkpoint=checkpoint,
-        device="cpu",
-        context=ctx,
-        queries=qr,
-        features=["x", "group"],
-        time_unit="days",
-        landmarks=[47, 365, 547.5, 1825],
-        landmark_unit="days",
-        id_col="patient_id",
-        treatment_col="treatment_indicator",
-        time_col="event_time",
-        event_col="event_indicator",
-        output=tmp_path / "out.parquet",
-        ci_resamples=7,
-        ci_seed=3,
-        ci_simultaneous=True,
-    )
-    with pytest.warns(UserWarning, match="each tail"):
-        first = curve.predict(args)
-    assert len(first) == 24
-    assert first["horizon_days"].to_pylist() == args.landmarks * 6
-    assert first["survival_0_ci_lower"].null_count == 18
-    assert first["survival_1_ci_lower"].null_count == 6
-    assert first["rmst_difference_days_band_upper"].null_count == 18
-    assert first["survival_difference_pp_ci_lower"].null_count == 18
-    assert first["band_method"].to_pylist()[0] == "two_sided_standardized_percentile_extrema"
-    args.output = tmp_path / "partial.csv"
-    args.landmarks = [47 / 7, 547.5 / 7]
-    args.landmark_unit = "weeks"
-    args.ci_simultaneous = False
-    with pytest.warns(UserWarning, match="each tail"):
-        second = curve.predict(args)
-    assert "band_method" not in second.column_names
-    for col in (
-        "survival_0_ci_lower",
-        "survival_1_ci_upper",
-        "survival_difference_pp_ci_lower",
-        "rmst_1_days_ci_upper",
-    ):
-        np.testing.assert_allclose(
-            first[col].to_numpy()[::2],
-            second[col].to_numpy(),
-            equal_nan=True,
-            rtol=2e-5,
-            atol=3e-5,
-        )
-    assert "rmst_difference_days_ci_lower" in args.output.read_text().splitlines()[0]
-    # Truncate follow-up exactly at month 1. 365/12 rounds down in float32.
-    raw = data.slice(0, 48)
-    u = np.minimum(raw["event_time"].to_numpy(), 365 / 12)
-    raw = raw.set_column(5, "event_time", pa.array(u))
-    raw = raw.set_column(6, "event_indicator", pa.array((u < 365 / 12).astype(int)))
-    pq.write_table(raw, ctx)
-    args.output = tmp_path / "months.parquet"
-    args.landmarks = [1, 1.01]
-    args.landmark_unit = "months"
-    with pytest.warns(UserWarning, match="each tail"):
-        months = curve.predict(args)
-    assert (months["at_risk_0"].to_numpy()[::2] > 0).all()
-    assert (months["at_risk_1"].to_numpy()[::2] > 0).all()
-    actual = months["survival_difference_pp_ci_lower"].to_numpy()
-    assert np.isfinite(actual[::2]).all() and np.isnan(actual[1::2]).all()
-    args.output = tmp_path / "duplicates.parquet"
-    args.landmarks = [1, 1.0000000001]
-    with pytest.raises(ValueError, match="distinct positive landmarks"):
-        curve.predict(args)
 
 
 @pytest.mark.parametrize(
