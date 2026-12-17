@@ -120,6 +120,14 @@ def _project(a, inverse):
     return torch.cat(parts, dim=1).double()
 
 
+def retained_penalties(h, max_leverage):
+    """Use the whole grid if the leverage limit would exclude every penalty."""
+    if max_leverage is None:
+        return torch.ones(len(h), dtype=torch.bool, device=h.device)
+    keep = h.detach().amax(dim=1) <= max_leverage
+    return keep | ~keep.any()
+
+
 def _mixed(a, y, grid, intercept_reg, max_leverage):
     d = a.shape[1]
     gram, rhs = _gram(a, y)
@@ -155,20 +163,20 @@ def _mixed(a, y, grid, intercept_reg, max_leverage):
     # A small change in h near interpolation can alter the retained grid
     # or amplify residuals. Also guard non-default cutoffs below 0.96.
     mx = h.detach().amax(dim=1)
-    near = (mx > 0.96) | ~torch.isfinite(mx)
+    finite = torch.isfinite(mx)
+    near = mx > 0.96
     if max_leverage is not None:
         near |= (mx - max_leverage).abs() < 1e-3
-    if rebuild:
-        with torch.no_grad():
-            # In an almost rank-one design the whole CV curve can be
-            # indistinguishable at the precision of the projected leverages.
-            # Small differences there get amplified by CV standardization.
-            mse = ((y.double() - pred.T) / (1 - h)).square().mean(1)
-            near |= mse.std(unbiased=False) < 1e-3 * mse.mean()
-    if bool(near.any()):
+    if bool(near.any() | ~finite.all()):
+        # Replacing infinities by index_copy still backpropagates zero times
+        # infinity through the discarded projection. Drop that graph entirely.
+        if not bool(finite.all()):
+            return _full(a, y, grid, intercept_reg)
         idx = torch.where(near)[0]
         if rebuild:
             precise = _full_leverage(ad, chol.index_select(0, idx))
+        elif len(idx) == len(grid):
+            return _full(a, y, grid, intercept_reg)
         else:
             ad = a.double()
             selected = torch.linalg.cholesky(ad.T @ ad + penalty.index_select(0, idx))
@@ -177,7 +185,27 @@ def _mixed(a, y, grid, intercept_reg, max_leverage):
             chol = chol.index_copy(0, idx, selected)
             w = w.index_copy(0, idx, precise_w)
             pred = pred.index_copy(1, idx, ad @ precise_w.T)
-        h = h.index_copy(0, idx, precise)
+        h = precise if len(idx) == len(grid) else h.index_copy(0, idx, precise)
+    if rebuild:
+        # Assess flatness *after* resolving borderline leverages. Only the
+        # retained errors set the CV scale. An excluded, nearly interpolating
+        # fit can otherwise swamp the spread or make the statistic nonfinite.
+        with torch.no_grad():
+            keep = retained_penalties(h, max_leverage)
+            denom = (1 - h).masked_fill(~keep[:, None], 1.0)
+            mse = ((y.double() - pred.T) / denom).square().mean(1)
+            # Masked moments avoid a device synchronization to size mse[keep].
+            count = keep.sum()
+            mean = mse.masked_fill(~keep, 0).sum() / count
+            variance = (mse - mean).square().masked_fill(~keep, 0).sum() / count
+            flat = ~torch.isfinite(variance) | (variance < 1e-6 * mean.square())
+            retry = torch.where(keep & ~near & flat & (count > 1))[0]
+        if len(retry):
+            if len(retry) == len(grid):
+                h = _full_leverage(ad, chol)
+            else:
+                precise = _full_leverage(ad, chol.index_select(0, retry))
+                h = h.index_copy(0, retry, precise)
     residual = (y.double() - pred.T) / (1.0 - h)
     return chol, w, residual, h
 

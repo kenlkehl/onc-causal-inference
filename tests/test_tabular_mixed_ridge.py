@@ -126,6 +126,76 @@ def test_rechecks_only_penalties_close_to_interpolation():
     assert torch.equal(h.amax(1) <= 0.98, exact.amax(1) <= 0.98)
 
 
+def test_flat_retained_grid_with_excluded_interpolation_outlier():
+    gen = torch.Generator().manual_seed(11)
+    n, d = 2500, 120
+    u = torch.randn(n, 1, generator=gen)
+    a = torch.cat((torch.ones_like(u), 2 * u + 1e-3 * torch.randn(n, d - 1, generator=gen)), 1)
+    a[0, 1] += 25
+    y = torch.randn(n, generator=gen)
+    y -= y.mean()
+    y -= u[:, 0] * ((u[:, 0] @ y) / u[:, 0].square().sum())
+    y[0] = 5
+    grid = torch.tensor([0.05, 1000, 2000, 4000, 8000, 12000, 20000, 30000, 50000])
+    residual, ref = tabular._exact_loo_residuals(a, y, grid, 1e-4)
+    keep = ref.amax(1) <= 0.98
+    mse = residual.square().mean(1)
+    assert not keep[0] and keep[1:].all()
+    assert mse.std(unbiased=False) > 1e-3 * mse.mean()
+    assert mse[keep].std(unbiased=False) < 1e-3 * mse[keep].mean()
+    # A projected leverage rounded to 1 must not poison the guard either.
+    project = ridge._project
+
+    def rounded(*args):
+        h = project(*args)
+        h[0, 0] = 1
+        return h
+
+    for fn in (project, rounded):
+        with patch.object(ridge, "_project", fn):
+            _, _, _, h = ridge.factors(a, y, grid, 1e-4, 0.98)
+            fit, _ = tabular._fit_ard_loo_cv_ridge(
+                a, y, grid, 4.0, loo_mode="exact", max_leverage=0.98, ridge_precision="mixed"
+            )
+        torch.testing.assert_close(h, ref, atol=1e-12, rtol=0)
+        # Reference uses double throughout CV, including the reduction. The
+        # original float32 path rounds LOPO residuals before standardization.
+        expected = torch.zeros_like(mse)
+        expected[keep] = (-4 * (mse[keep] - mse[keep].min()) / mse[keep].std(unbiased=False)).softmax(0)
+        torch.testing.assert_close(fit.alpha.double(), expected, atol=1e-6, rtol=0)
+
+
+def test_nonfinite_projection_discards_entire_backward_graph():
+    a, y, grid, _ = _inputs(120, 31)
+    a.requires_grad_()
+    y.requires_grad_()
+
+    def overflow(x, inv):
+        bad = (x[0, 0] * float("inf")).square()
+        return torch.cat((bad.expand(1, len(x)), ridge._tile(x, inv[1:].float().contiguous()).double()))
+
+    with patch.object(ridge, "_project", overflow):
+        got = ridge.factors(a, y, grid, 1e-4, 0.98)
+    ref = ridge._full(a, y, grid, 1e-4)
+    for x, r in zip(got, ref, strict=True):
+        torch.testing.assert_close(x, r, atol=0, rtol=0)
+    def gradients(result):
+        return torch.autograd.grad(sum(t.square().mean() for t in result), (a, y))
+
+    for actual, expected in zip(gradients(got), gradients(ref), strict=True):
+        assert torch.isfinite(actual).all()
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+def test_wide_query_keeps_well_scaled_float32_solve_and_guards_small_pivots():
+    a, y, grid, _ = _inputs(80, 160)
+    for scale, expect_double in [(0.01, False), (1.0, True)]:
+        x = a.clone()
+        x[:, 1:] *= scale
+        chol, _, _, _ = ridge.factors(x, y, grid, 1e-4, 0.98)
+        assert chol.dtype == (torch.float64 if expect_double else torch.float32)
+
+
 def test_custom_leverage_cutoff_and_all_excluded():
     a, y, grid, _ = _inputs(160, 23)
     _, exact = tabular._exact_loo_residuals(a, y, grid, 1e-4)
@@ -278,6 +348,23 @@ def test_legacy_checkpoints_and_nondefault_recipe_identity():
         _tiny(ridge_precision="invalid")
 
 
+@pytest.mark.parametrize("early_stop", [False, True])
+def test_section_events_stop_at_end_of_checkpointed_forward(early_stop):
+    from scripts.benchmark_tabular_ridge import _sections
+
+    net = tabular.SparseTabularCausalPFN(_tiny()).train()
+    x = torch.randn(41, 9, 32, requires_grad=True)
+    with patch.object(torch.cuda, "Event") as event:
+        with torch.utils.checkpoint.set_checkpoint_early_stop(early_stop), _sections() as events:
+            memories = net._context_attention(x, checkpoint_layers=True)
+        before = {k: list(v) for k, v in events.items()}
+        assert {k: len(v) for k, v in before.items()} == {"slot": 2, "sample": 1}
+        calls = event.call_count
+        torch.stack(memories).square().mean().backward()
+        assert x.grad is not None
+        assert event.call_count == calls and events == before
+
+
 def test_fp32_attention_blocking_respects_axes_and_gradient():
     torch.manual_seed(125)
     net = tabular.SparseTabularCausalPFN(_tiny(attention_precision="fp32")).train()
@@ -302,8 +389,11 @@ def test_fp32_attention_blocking_respects_axes_and_gradient():
             torch.testing.assert_close(x, y, atol=5e-5, rtol=1e-4)
 
 
-@pytest.mark.parametrize("patients", [3, 12])
-def test_fp32_bounded_queries_preserve_treatment_and_propensity_gradients(patients):
+@pytest.mark.parametrize(
+    "patients,cap,joint",
+    [(3, 2624, True), (3, 2500, False), (12, 2624, False), (50, 12000, False)],
+)
+def test_fp32_bounded_queries_preserve_treatment_and_propensity_gradients(patients, cap, joint):
     from types import SimpleNamespace
 
     torch.manual_seed(7112)
@@ -313,30 +403,47 @@ def test_fp32_bounded_queries_preserve_treatment_and_propensity_gradients(patien
     scale = tabular.ArmScale.from_context(torch.arange(41) % 2, (torch.arange(41) // 3) % 2)
     probe = torch.randn(patients, 35)
     state = (context, slots, *net.study_layers.parameters(), *net.outcome_token.parameters())
-    # Three patients fit as one joint arm + propensity query. Twelve use two passes.
-    cap = 41 * 2 * 32
+    # 3 x 3 x 8 x 32 features fit in 2500 elements until the outcome slot
+    # is counted. The 50-patient case tiles queries even when the context fits.
+    def reference(q, memories, **kwargs):
+        for layer, memory in zip(net.study_layers, memories, strict=True):
+            q = layer.sample_mix(layer.slot_mix(q), memory)
+        return q[:, -1].float()
 
     def run(tiled):
-        with (
-            patch.object(tabular, "_ATTENTION_TILE", cap if tiled else 10**6),
-            patch.object(net, "_build_patient_slots", return_value=slots),
-            patch.object(net, "_attend_queries", wraps=net._attend_queries) as attend,
-            patch.object(tabular, "checkpoint", wraps=tabular.checkpoint) as recompute,
-        ):
+        cap_used = cap if tiled else 10**6
+        with patch.object(tabular, "_ATTENTION_TILE", cap_used):
             mem = SimpleNamespace(
                 host_context=None,
                 attn_memories=net._context_attention(context, checkpoint_layers=False),
             )
+        first, last = net.study_layers
+        with (
+            patch.object(tabular, "_ATTENTION_TILE", cap_used),
+            patch.object(net, "_build_patient_slots", return_value=slots),
+            patch.object(net, "_attend_queries", wraps=net._attend_queries if tiled else reference) as attend,
+            patch.object(first, "slot_mix", wraps=first.slot_mix) as slots_0,
+            patch.object(last, "slot_mix", wraps=last.slot_mix) as slots_1,
+            patch.object(first, "sample_mix", wraps=first.sample_mix) as samples_0,
+            patch.object(last, "sample_mix", wraps=last.sample_mix) as samples_1,
+            patch.object(tabular, "checkpoint", wraps=tabular.checkpoint) as recompute,
+        ):
             y, prop = net._query_attention(slots, None, None, mem, None, None, scale)
             v = torch.cat((y.flatten(1), prop[:, None]), dim=1)
-            assert attend.call_count == (1 if tiled and patients == 3 else 2)
-            if tiled and torch.is_grad_enabled():
-                assert recompute.call_count == 5 * len(net.study_layers) * attend.call_count
-                for call in recompute.call_args_list:
-                    assert call.args[2].numel() <= cap
-                    assert call.args[2].shape[1] == len(context)
-            else:
-                recompute.assert_not_called()
+            assert attend.call_count == (1 if tiled and joint else 2)
+            assert recompute.called == (tiled and torch.is_grad_enabled())
+            for mix in (slots_0, slots_1):
+                assert sum(len(c.args[0]) for c in mix.call_args_list) == 3 * patients
+                assert all(c.args[0].numel() <= cap_used for c in mix.call_args_list)
+                assert all(c.args[0].shape[1] == 9 for c in mix.call_args_list)
+            for mix in (samples_0, samples_1):
+                assert mix.called
+                for call in mix.call_args_list:
+                    q, keys = call.args
+                    assert max(q.numel(), keys.numel()) <= cap_used
+                    assert keys.shape[1] == len(context)
+                    if tiled and mix is samples_1:
+                        assert q.shape[1] == keys.shape[0] == 1
             if not torch.is_grad_enabled():
                 return v
             return v.detach(), torch.autograd.grad((v * probe).sum(), state)
@@ -349,6 +456,54 @@ def test_fp32_bounded_queries_preserve_treatment_and_propensity_gradients(patien
     with torch.inference_mode():
         net.eval()
         torch.testing.assert_close(run(True), run(False), rtol=1e-5, atol=4e-6)
+
+
+def test_continuous_readout_large_offset_retains_small_spread_and_gradient():
+    torch.manual_seed(619)
+    net = tabular.SparseTabularCausalPFN(_tiny())
+    t = torch.arange(64) % 2
+    y = (torch.arange(64) % 7 - 3) * 0.015625 + 32768.
+    scale = tabular.ArmScale.from_context(t, y, outcome_type="continuous")
+    logits = torch.randn(20, 2, len(net.centers), requires_grad=True)
+    mean, sd = net.risk_stats(logits, scale)
+    weights = logits.double().softmax(-1)
+    grid = scale.center.double()[:, None] + scale.grid_scale.double() * net.centers.double()
+    ref = (grid * weights).sum(-1)
+    ref_sd = ((grid - ref[..., None]).square() * weights).sum(-1).sqrt()
+    torch.testing.assert_close(mean, ref.float(), rtol=0, atol=0)
+    torch.testing.assert_close(sd, ref_sd.float(), rtol=1e-6, atol=1e-8)
+    actual_grad, = torch.autograd.grad((mean + sd).sum(), logits)
+    ref_grad, = torch.autograd.grad((ref + ref_sd).sum(), logits)
+    torch.testing.assert_close(actual_grad, ref_grad, rtol=1e-5, atol=1e-8)
+
+
+def test_fp32_bounds_math_scores_even_when_queries_and_keys_fit_separately():
+    torch.manual_seed(3112)
+    net = tabular.SparseTabularCausalPFN(_tiny(attention_precision="fp32"))
+    layer = net.study_layers[0]
+    context = torch.randn(50, 4, 32, requires_grad=True)
+    queries = torch.randn(9, 4, 32, requires_grad=True)
+    probe = torch.randn(9, 32)
+
+    def run():
+        memory = net._context_attention(context, checkpoint_layers=False)
+        out = net._attend_queries(queries, memory)
+        return out.detach(), torch.autograd.grad((out * probe).sum(), (context, queries))
+
+    ref, ref_grad = run()
+    with (
+        patch.object(tabular, "_SCORE_TILE", 3 * 4 * 50 * 4),
+        patch.object(layer, "sample_mix", wraps=layer.sample_mix) as mix,
+    ):
+        result, grad = run()
+        # Both context self-attention and the query pass should be bounded,
+        # including any recomputations in backward.
+        calls = mix.call_args_list
+        assert [len(call.args[0]) for call in calls[:20]] == [3] * 16 + [2, 3, 3, 3]
+        assert all(len(call.args[0]) <= 3 and call.args[1].shape == (4, 50, 32) for call in calls)
+    torch.testing.assert_close(result, ref, rtol=1e-5, atol=4e-6)
+    for actual, expected in zip(grad, ref_grad, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=1e-4, atol=5e-6)
 
 
 def test_fp32_eval_selects_attention_math_and_workspace_together():
@@ -392,11 +547,12 @@ def test_fork_preserves_optimizer_history_and_resume(tmp_path, attention):
     train = dict(steps=4, device="cpu", min_context_size=80, context_size=84,
                  query_size=12, grad_accum_steps=2, eval_every=0, seed=42)
     run_tabular_training(source, **train, cfg=cfg, prior=prior, stop_at_step=2)
+    old = torch.load(source / "checkpoint.pt", map_location="cpu", weights_only=False)
     (source / "train_args.json").write_text(json.dumps({
-        "model": dataclasses.asdict(cfg), "prior": dataclasses.asdict(prior), "run": train,
+        "model": dataclasses.asdict(cfg), "prior": dataclasses.asdict(prior),
+        "run": {**old["settings"], **train},
     }))
     original = file_sha256(source / "checkpoint.pt")
-    old = torch.load(source / "checkpoint.pt", map_location="cpu", weights_only=False)
     options = dict(ridge_precision="mixed", attention_precision=attention)
     info = fork(source, dest, **options)
     assert info["source_sha256"]["checkpoint.pt"] == original
@@ -425,3 +581,48 @@ def test_fork_preserves_optimizer_history_and_resume(tmp_path, attention):
     with pytest.raises(ValueError, match="one metric row"):
         fork(source, tmp_path / "bad", **options)
     assert not (tmp_path / "bad").exists()
+
+
+def test_precision_fork_checks_schedule_best_and_legacy_library(tmp_path):
+    import json
+
+    from oci.tabular_pfn.presets import RUN_KEYS
+    from scripts.fork_tabular_precision import fork
+
+    source, dest = tmp_path / "source", tmp_path / "dest"
+    source.mkdir()
+    model = tabular.SparseTabularCausalPFN(_tiny())
+    run = {k: i + 10 for i, k in enumerate(RUN_KEYS)}
+    sha = "ab" * 32
+    state = {
+        "format_version": 2, "step": 2, "settings": {**run, "prior_library_sha256": sha},
+        "prior": {"library_path": "immutable.json"}, "model": dataclasses.asdict(model.cfg),
+        "weights": model.state_dict(), "optimizer": {"state": {1: {}}},
+    }
+    record = {"prior": state["prior"], "model": state["model"], "run": run, "prior_library_sha256": sha}
+    options = {"ridge_precision": "mixed", "attention_precision": "fp32_eval"}
+    torch.save(state, source / "checkpoint.pt")
+    (source / "metrics.jsonl").write_text('{"step":1}\n{"step":2}\n')
+    args = source / "train_args.json"
+    for key in RUN_KEYS:
+        args.write_text(json.dumps(dict(record, run={**run, key: run[key] + 1})))
+        with pytest.raises(ValueError, match=key):
+            fork(source, dest, **options)
+        assert not dest.exists()
+    args.write_text(json.dumps(dict(record, prior_library_sha256=None)))
+    with pytest.raises(ValueError, match="consistent"):
+        fork(source, dest, **options)
+    args.write_text(json.dumps(record))
+    torch.save(dict(state, prior_library_sha256="ff" * 32), source / "checkpoint.pt")
+    with pytest.raises(ValueError, match="consistent"):
+        fork(source, dest, **options)
+    torch.save(state, source / "checkpoint.pt")
+    best = source / "best_checkpoint.pt"
+    for invalid in (0, 1.5, 3, None):
+        torch.save(dict(state, step=invalid), best)
+        with pytest.raises(ValueError, match="best_checkpoint.pt step"):
+            fork(source, dest, **options)
+        assert not dest.exists()
+    torch.save(dict(state, step=1), best)
+    fork(source, dest, **options)
+    assert (dest / best.name).read_bytes() == best.read_bytes()

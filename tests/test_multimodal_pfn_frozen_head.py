@@ -11,7 +11,9 @@ Covers:
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pyarrow as pa
@@ -759,6 +761,57 @@ def test_two_phase_scheduler_delay_warmup_and_resume():
         opt_r2.step()
         sched_r2.step()
     assert resumed_tab_lrs == pytest.approx(tab_lrs[3:])
+
+
+@pytest.mark.parametrize("permanent", [False, True])
+def test_frozen_head_attention_follows_parent_phase(monkeypatch, permanent):
+    torch.manual_seed(9011)
+    head = SparseTabularCausalPFN(replace(_tiny_tabular_pfn_config(), attention_precision="fp32_eval"))
+    model = MultimodalTabularPFN(
+        torch.nn.Identity(), SimpleNamespace(pad_token="pad"), head,
+        MultimodalPFNConfig(learned_temporal_dim=8, event_width=32, event_layers=1,
+                            event_heads=4, freeze_tabular_head=permanent),
+    )
+    observed = []
+    original = head._fp32_attention
+
+    def observe(**kwargs):
+        fp32 = original(**kwargs)
+        observed.append(fp32)
+        return fp32
+
+    monkeypatch.setattr(head, "_fp32_attention", observe)
+    x = torch.randn(32, 12)
+    z = torch.randn(32, 8, requires_grad=True)
+    t, y = torch.arange(24) % 2, (torch.arange(24) // 3) % 2
+
+    def check(fp32):
+        observed.clear()
+        model.forward_tabular(x[:24], t, y, x[24:])
+        assert observed and all(v == fp32 for v in observed)
+        observed.clear()
+        ol, pl, *_ = model._condition_and_query_hybrid(x[:24], z[:24], t, y, x[24:], z[24:])
+        assert observed and all(v == fp32 for v in observed)
+        if torch.is_grad_enabled():
+            grad, = torch.autograd.grad(ol.square().mean() + pl.square().mean(), z)
+            assert torch.isfinite(grad).all() and grad.abs().sum() > 0
+
+    model.train()
+    if not permanent:
+        _set_tabular_head_trainable(model, False)
+    assert not head.training
+    check(False)
+    if not permanent:
+        _set_tabular_head_trainable(model, True)
+        check(False)
+        with _temporary_freeze_tabular_head(model, True):
+            assert not head.training
+            check(False)
+        assert head.training
+    with torch.inference_mode():
+        check(True)
+    model.eval()
+    check(True)
 
 
 def test_temporary_freeze_tabular_head_preserves_existing_grads_and_routes_to_temporal(tmp_path):

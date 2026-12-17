@@ -272,6 +272,18 @@ def predict_multimodal(
         raise ValueError("--horizon-days requires --outcome-type rmst")
     if ci is not None and otype == "survival":
         raise ValueError("Use an RMST checkpoint for multimodal survival intervals")
+    # Reject incompatible endpoints before reading either cohort.
+    method = MultimodalTabularPFNMethod(
+        requested_outcome=otype,
+        name="multimodal",
+        run_dir=str(Path(run_dir).resolve()),
+        checkpoint="best" if use_best else "final",
+        crossfit_folds=0,
+        device=device,
+        backbone=str(Path(backbone_path).resolve()) if backbone_path else None,
+        inference_batch_size=inference_batch_size,
+        temporal_batch_size=temporal_batch_size,
+    )
     has_extra_opts = (
         otype != "binary"
         or treatment_col != "treatment_indicator"
@@ -303,17 +315,6 @@ def predict_multimodal(
         inputs, query_ids = _read_inputs(context, queries, notes_only)
     if ci is not None:
         ci.validate(inputs.t_ctx)
-    method = MultimodalTabularPFNMethod(
-        requested_outcome=otype,
-        name="multimodal",
-        run_dir=str(Path(run_dir).resolve()),
-        checkpoint="best" if use_best else "final",
-        crossfit_folds=0,
-        device=device,
-        backbone=str(Path(backbone_path).resolve()) if backbone_path else None,
-        inference_batch_size=inference_batch_size,
-        temporal_batch_size=temporal_batch_size,
-    )
     if ridge_precision is not None or attention_precision is not None:
         method.model.tabular_head.set_inference_precision(
             ridge_precision=ridge_precision, attention_precision=attention_precision,

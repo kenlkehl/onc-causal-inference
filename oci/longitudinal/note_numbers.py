@@ -1891,8 +1891,6 @@ def project_dedup_tfidf_from_dense(
     hi_df = max(lo_df, math.floor(max_df_frac * n_ctx))
     cand = (df >= lo_df) & (df <= hi_df)
     if not bool(cand.any()):
-        cand = df >= 1.0
-    if not bool(cand.any()):
         return (
             torch.zeros((n_ctx, max_cols), device=dev, dtype=torch.float32),
             torch.zeros((n_q, max_cols), device=dev, dtype=torch.float32),
@@ -1928,16 +1926,23 @@ def extract_dedup_tfidf_features(
     cand_vocab: int = 1500,
     min_df_frac: float = 0.02,
     max_df_frac: float = 0.95,
+    bootstrap_rows: np.ndarray | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, list[str]]:
     """Build strictly context-fitted, correlation-deduplicated unhashed 1-2gram TF-IDF features.
 
     Avoids hash collisions (preserving crisp single-column clinical modifiers like
     ``"brain metastases"`` and ``"first-line"``) while stripping collinear pronoun/synonym
     duplicates (e.g., ``male`` / ``he`` / ``mr`` / ``year-old male``) strictly on context.
+    A term needs support from two distinct context patients. During a
+    bootstrap, document frequencies, IDF and correlations retain draw weights.
     """
     dev = torch.device(device)
     n_ctx = len(ctx_ngrams)
     n_q = len(q_ngrams)
+    if bootstrap_rows is not None:
+        ids = np.asarray(bootstrap_rows)
+        if ids.shape != (n_ctx,) or ids.dtype.kind not in "iu" or (ids < 0).any():
+            raise ValueError("Expected one nonnegative integer patient index per context row")
     if max_cols <= 0 or n_ctx < 2:
         return (
             torch.empty((n_ctx, 0), device=dev, dtype=torch.float32),
@@ -1956,9 +1961,13 @@ def extract_dedup_tfidf_features(
 
     lo_df = max(2, int(math.ceil(min_df_frac * n_ctx)))
     hi_df = max(lo_df, int(math.floor(max_df_frac * n_ctx)))
-    eligible = [t for t, d in df_cnt.items() if lo_df <= d <= hi_df]
-    if not eligible:
-        eligible = [t for t, d in df_cnt.items() if d >= 1]
+    distinct_df = df_cnt
+    if bootstrap_rows is not None:
+        distinct_df = Counter()
+        for i in np.unique(ids, return_index=True)[1]:
+            if ctx_ngrams[i]:
+                distinct_df.update(ctx_ngrams[i].keys())
+    eligible = [t for t, d in df_cnt.items() if lo_df <= d <= hi_df and distinct_df[t] >= 2]
     if not eligible:
         return (
             torch.zeros((n_ctx, max_cols), device=dev, dtype=torch.float32),

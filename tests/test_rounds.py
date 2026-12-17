@@ -1048,7 +1048,7 @@ def test_monitor_uses_custom_multimodal_prior_only_after_resolution(tmp_path):
     path.write_text(json.dumps(original))
     assert report._monitor_settings(tmp_path) == (83, False)
     prior = PriorConfig(continuous_outcome_prob=.25, survival_outcome_prob=.5, survival_estimand="rmst")
-    _record_effective_prior(tmp_path, prior, 83)
+    _record_effective_prior(tmp_path, prior, 83, resumed=False, cli_record=original)
     assert report._monitor_settings(tmp_path) == (83, False)
     saved = json.loads(path.read_text())
     assert saved["prior"]["survival_outcome_prob"] == .5

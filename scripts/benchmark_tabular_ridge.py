@@ -67,30 +67,36 @@ def _detach_tree(value, pairs):
 
 @contextmanager
 def _sections():
-    # CUDA events measure work on the same stream. Stop collecting events
-    # before the gradient-checkpointed layers are recomputed in backward.
+    # A checkpoint retains its bound method even after the class patch is
+    # undone. Only the original condition() forward pass owns these events.
     events = {}
     active = set()
+    collecting = True
 
     def timed(f, key):
         def call(*args, **kwargs):
-            if key in active:
+            if not collecting or key in active:
                 return f(*args, **kwargs)
             active.add(key)
-            start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
-            start.record()
-            ret = f(*args, **kwargs)
-            end.record()
-            events.setdefault(key, []).append((start, end))
-            active.remove(key)
-            return ret
+            try:
+                start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+                start.record()
+                ret = f(*args, **kwargs)
+                end.record()
+                events.setdefault(key, []).append((start, end))
+                return ret
+            finally:
+                active.remove(key)
         return call
 
     layer = tabular._TabularTwoWayLayer
     with patch.object(tabular, "_fit_ard_loo_cv_ridge", timed(tabular._fit_ard_loo_cv_ridge, "ridge")), \
         patch.object(layer, "slot_mix", timed(layer.slot_mix, "slot")), \
         patch.object(layer, "sample_mix", timed(layer.sample_mix, "sample")):
-        yield events
+        try:
+            yield events
+        finally:
+            collecting = False
 
 
 def _query(net, data, n, mem, scale):

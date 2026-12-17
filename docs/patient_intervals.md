@@ -129,7 +129,10 @@ cross-validation. Leaving out only one copy lets that patient's own outcome
 predict itself. The change applies to the internal ridge fits. The overall
 screening and prediction pipeline still learns from the sampled cohort.
 Categorical support and text feature selection distinguish unique patients
-from repeated draws of the same patient.
+from repeated draws of the same patient. Each TF-IDF term must occur in at
+least two distinct context patients. Draw frequencies still determine the
+document frequency thresholds, inverse document weights and correlations.
+If no term qualifies, the corresponding columns are zero.
 
 The pointwise limits are the empirical lower and upper tail quantiles of the
 replicate estimates. For a nominal 95% level, these are 2.5% and 97.5%.

@@ -347,6 +347,16 @@ def test_train_resume_and_evaluate_multimodal_pfn_end_to_end(tmp_path):
     )
 
     run_dir = tmp_path / "multimodal_run"
+    run_dir.mkdir()
+    (run_dir / "train_args.json").write_text(json.dumps({
+        "run": {"eval_context_size": 999}, "prior": {"survival_outcome_prob": .8},
+        "effective_prior_library_sha256": "a" * 64,
+    }))
+    old = {"checkpoint.pt": b"old state", "best_checkpoint.pt": b"old best",
+           "metrics.jsonl": b'{"step": 999}\n'}
+    for name, data in old.items():
+        (run_dir / name).write_bytes(data)
+    old["train_args.json"] = (run_dir / "train_args.json").read_bytes()
     mm_cfg = MultimodalPFNConfig(
         learned_temporal_dim=6,
         event_width=32,
@@ -400,12 +410,17 @@ def test_train_resume_and_evaluate_multimodal_pfn_end_to_end(tmp_path):
         resume=False,
     )
     assert res1["step"] == 2
+    archive, = (run_dir / "previous_runs").iterdir()
+    assert {p.name: p.read_bytes() for p in archive.iterdir()} == old
     args_record = json.loads((run_dir / "train_args.json").read_text())
+    assert args_record["run"]["eval_context_size"] == 24
+    assert "effective_prior_library_sha256" not in args_record
     assert args_record["prior"]["continuous_outcome_prob"] == prior.continuous_outcome_prob
     assert args_record["prior"]["survival_outcome_prob"] == prior.survival_outcome_prob
     assert (run_dir / "checkpoint.pt").is_file()
     assert (run_dir / "best_checkpoint.pt").is_file()
     lines = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text().splitlines()]
+    assert all(r["step"] <= 2 for r in lines)
     assert any(r["event"] == "eval" and r["step"] == 0 for r in lines)
     assert any(r["event"] == "train" and r["step"] == 2 for r in lines)
     assert any(r["event"] == "eval" and r["step"] == 2 for r in lines)
@@ -447,6 +462,9 @@ def test_train_resume_and_evaluate_multimodal_pfn_end_to_end(tmp_path):
         resume=True,
     )
     assert res2["step"] == 3
+    assert list((run_dir / "previous_runs").iterdir()) == [archive]
+    resumed = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text().splitlines()]
+    assert resumed[:len(lines)] == lines and resumed[-1]["step"] == 3
     loaded_model, loaded_meta = load_multimodal_pfn_run(run_dir, device="cpu", prefer_best=False)
     assert loaded_meta["step"] == 3
 

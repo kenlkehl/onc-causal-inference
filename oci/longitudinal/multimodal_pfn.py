@@ -1011,6 +1011,7 @@ def assemble_explicit_features_from_precomputed(
             max_cols=cfg.lex_tfidf_dim,
             max_corr=cfg.lex_tfidf_max_corr,
             cand_vocab=cfg.lex_tfidf_cand_vocab,
+            bootstrap_rows=bootstrap_rows,
         )
         ctx_parts.append(tf_c)
         q_parts.append(tf_q)
@@ -2000,6 +2001,7 @@ class MultimodalTabularPFN(nn.Module):
             outcome_type=outcome_type,
             event_ctx=event_ctx,
             role_hints=role_hints,
+            _attention_training=self.training,
         )
 
     def _condition_and_query_hybrid(
@@ -2728,7 +2730,9 @@ class MultimodalTabularPFN(nn.Module):
                     and (head.training or context.requires_grad)
                     and ((v5 and n_ctx > 1200) or (v4 and n_ctx > 4000))
                 )
-                mem.attn_memories = head._context_attention(context, checkpoint_layers=use_ckpt)
+                mem.attn_memories = head._context_attention(
+                    context, checkpoint_layers=use_ckpt, training=self.training,
+                )
 
             # 8. Differentiable query scoring
             Zl_qs, Zl2_qs, Ml_qs = _apply_learned_standardize_diff(
@@ -2910,7 +2914,9 @@ class MultimodalTabularPFN(nn.Module):
             prop_feats = torch.stack([e_prob, e_logit, h_e.sqrt(), log_n], dim=-1)
             base_prop_logit = e_logit + head.prop_cal(prop_feats).squeeze(-1)
 
-            attn_logits, attn_prop = head._query_attention(Xq_s, Xq2_s, Mq_s, mem, Xq_sat, Mq_c, scale)
+            attn_logits, attn_prop = head._query_attention(
+                Xq_s, Xq2_s, Mq_s, mem, Xq_sat, Mq_c, scale, training=self.training,
+            )
 
             outcome_logits = solver_bin_logits + head.attn_residual_scale.float() * attn_logits
             prop_logits = base_prop_logit + head.prop_residual_scale.float() * attn_prop
@@ -3003,7 +3009,7 @@ class MultimodalTabularPFN(nn.Module):
         if t_ctx is None or y_ctx is None:
             t_ctx, y_ctx = binary_observations(context_rows, device)
         if self.temporal_encoder is None:
-            return self.tabular_head(
+            return self.forward_tabular(
                 X_exp_ctx,
                 t_ctx,
                 y_ctx,
@@ -3109,7 +3115,7 @@ class MultimodalTabularPFN(nn.Module):
         has_rows = rows_ctx is not None and rows_q is not None
         has_notes = enc is not None and enc.has_note_numeric and note_stream_ctx is not None and note_stream_q is not None
         if enc is None or not (has_rows or has_notes):
-            return self.tabular_head(
+            return self.forward_tabular(
                 X_exp_ctx,
                 t_ctx,
                 y_ctx,
@@ -3862,6 +3868,17 @@ def _harness_summary(records: list[dict]) -> dict:
     return summarize(score_cohorts(preds, truths), n_boot=1000)
 
 
+def _stream_b_visibility(kind, prov, notes_only_prob, seed, step, micro_idx):
+    """Choose the same visible feeds for outcome generation and prediction."""
+    if kind == "multimodal_presence":
+        return bool(prov.get("notes_only", False)), prov.get("active_modalities")
+    if notes_only_prob > 0.0:
+        rng = np.random.default_rng([seed, step, micro_idx, 104729])
+        if rng.random() < notes_only_prob:
+            return True, ("notes",)
+    return False, prov.get("active_modalities")
+
+
 def _record_censor_score(rows, n_ctx=None, active_modalities=None):
     """Use the same visible modalities for all patients, including zero counts."""
     from .record_capture import utilization_censor_score
@@ -4380,11 +4397,14 @@ def train_multimodal_pfn(
     eval_large_context_size: int = 0,
     eval_large_studies: int = 0,
     group: TrainingGroup = SINGLE_PROCESS,
+    _cli_record: dict | None = None,
 ) -> dict:
     """Train ``MultimodalTabularPFN`` on Stream-B multimodal episodes, optional MMAI v23 (Stream A),
     optional rich-records (Stream C) episodes, and tabular replay.
 
-    Resumable.
+    A fresh start in a directory containing results archives the previous
+    checkpoints, metrics and metadata under ``previous_runs/``. A resume
+    keeps the existing history and verifies the prior.
 
     By default ``select_best_checkpoint=False``: periodic in-domain evaluations are logged as
     diagnostics only, no ``best_checkpoint.pt`` is selected or written, and the final checkpoint
@@ -4595,7 +4615,8 @@ def train_multimodal_pfn(
         "init_from_head": init_from_head if init_src is not None else None,
     }
 
-    if resume and ckpt_path.is_file():
+    resuming = resume and ckpt_path.is_file()
+    if resuming:
         model, saved = load_multimodal_pfn_run(
             run_dir, device=str(dev), prefer_best=False, backbone_override=backbone_path
         )
@@ -4768,6 +4789,11 @@ def train_multimodal_pfn(
         ):
             if value != default:
                 settings[key] = value
+        # All ranks may need the previous checkpoint as a warm-start input.
+        # Wait until they have loaded it before moving any old outputs.
+        group.barrier()
+        if group.primary:
+            _archive_previous_outputs(run_dir)
         if bank is not None and group.primary:
             sha = _write_gzip_json(run_dir / DESIGN_BANK_FILENAME, bank)
             settings["design_bank_file"] = DESIGN_BANK_FILENAME
@@ -4783,7 +4809,10 @@ def train_multimodal_pfn(
 
     settings["world_size"] = group.size
     if group.primary:
-        _record_effective_prior(run_dir, prior, eval_context_size, library_sha=library_sha)
+        _record_effective_prior(
+            run_dir, prior, eval_context_size, library_sha=library_sha,
+            resumed=resuming, cli_record=_cli_record,
+        )
     group.sync_model(model)
 
     # Optional MMAI v23 long-note pan-cancer episode store (strictly TinyOncBERT-disjoint train_unseen)
@@ -5684,6 +5713,9 @@ def train_multimodal_pfn(
                     rows = payload
                     ctx_rows = rows[:n_ctx_ep]
                     q_rows = rows[n_ctx_ep:]
+                    mm_notes_only, visible_feeds = _stream_b_visibility(
+                        kind, prov, multimodal_notes_only_prob, seed, step, micro_idx,
+                    )
                     mm_otype = str(prov.get("outcome_type", "binary"))
                     mm_t_ctx: torch.Tensor | None = None
                     mm_y_ctx: torch.Tensor | None = None
@@ -5716,7 +5748,7 @@ def train_multimodal_pfn(
                                 },
                                 "rmst",
                                 mm_out_rng,
-                                censor_score=_record_censor_score(rows, n_ctx_ep, prov.get("active_modalities")),
+                                censor_score=_record_censor_score(rows, n_ctx_ep, visible_feeds),
                             )
                             mm_otype = "rmst"
                             mm_t_ctx = torch.from_numpy(conv["t"][:n_ctx_ep]).to(dev)
@@ -5773,7 +5805,7 @@ def train_multimodal_pfn(
                                 },
                                 mm_otype,
                                 mm_out_rng,
-                                censor_score=_record_censor_score(rows, n_ctx_ep, prov.get("active_modalities")),
+                                censor_score=_record_censor_score(rows, n_ctx_ep, visible_feeds),
                             )
                             mm_t_ctx = torch.from_numpy(conv["t"][:n_ctx_ep]).to(dev)
                             mm_y_ctx = torch.from_numpy(conv["y"][:n_ctx_ep]).to(dev)
@@ -5807,13 +5839,6 @@ def train_multimodal_pfn(
                                 device=dev,
                                 dtype=torch.float32,
                             )
-                    if kind == "multimodal_presence":
-                        mm_notes_only = bool(prov.get("notes_only", False))
-                    else:
-                        mm_notes_only = False
-                        if multimodal_notes_only_prob > 0.0:
-                            drop_rng = np.random.default_rng([seed, step, micro_idx, 104729])
-                            mm_notes_only = bool(drop_rng.random() < multimodal_notes_only_prob)
                     mm_et_all = prov.get("extra_tabular")
                     mm_et_m_all = prov.get("extra_tabular_M")
                     mm_rh = (
@@ -6498,14 +6523,45 @@ def _input_hashes(args: argparse.Namespace) -> dict:
     return out
 
 
+_TRAIN_OUTPUTS = ("checkpoint.pt", "best_checkpoint.pt", "metrics.jsonl")
+
+
+def _archive_previous_outputs(run_dir: Path) -> None:
+    """Keep fresh metrics and checkpoint selection separate from an older run."""
+    import shutil
+    import tempfile
+
+    outputs = [run_dir / name for name in _TRAIN_OUTPUTS if (run_dir / name).is_file()]
+    if not outputs:
+        return
+    parent = run_dir / "previous_runs"
+    parent.mkdir(exist_ok=True)
+    archive = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=parent))
+    # Banks can also be inputs to the new run. Leave the originals available.
+    for name in (TRAIN_ARGS_FILE, DESIGN_BANK_FILENAME, PARAPHRASE_BANK_FILENAME):
+        if (run_dir / name).is_file():
+            shutil.copy2(run_dir / name, archive / name)
+    for path in outputs:
+        if path.is_symlink():
+            # Moving a relative link changes its target. Save the actual
+            # bytes and leave the caller's source checkpoint untouched.
+            shutil.copy2(path, archive / path.name)
+            path.unlink()
+        else:
+            path.rename(archive / path.name)
+    print(f"[multimodal_pfn] Saved previous run in {archive}", file=sys.stderr, flush=True)
+
+
 def _record_effective_prior(
-    run_dir: Path, prior: PriorConfig, eval_context_size: int, *, library_sha: str | None = None
+    run_dir: Path, prior: PriorConfig, eval_context_size: int, *,
+    library_sha: str | None = None, resumed: bool = True, cli_record: dict | None = None,
 ) -> None:
     """Bind the resolved initialization or resume prior to the monitor metadata."""
     path = run_dir / TRAIN_ARGS_FILE
-    record = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {
-        "run": {"eval_context_size": eval_context_size},
-    }
+    if resumed and path.exists():
+        record = json.loads(path.read_text(encoding="utf-8"))
+    else:
+        record = dict(cli_record) if cli_record is not None else {"run": {"eval_context_size": eval_context_size}}
     effective = json.loads(json.dumps(asdict(prior), allow_nan=False))
     if "prior" in record:
         # The checkpoint settings already verify the library bytes. A resume
@@ -6523,13 +6579,15 @@ def _record_effective_prior(
     record["prior"] = effective
     if library_sha is not None:
         record["effective_prior_library_sha256"] = library_sha
+    else:
+        record.pop("effective_prior_library_sha256", None)
     temp = path.with_suffix(".json.tmp")
     temp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     temp.replace(path)
 
 
-def _record_or_check_train_args(args: argparse.Namespace, preset: str | None, *, world_size: int = 1) -> None:
-    """Write ``RUN_DIR/train_args.json`` for a new run; on resume, check it.
+def _record_or_check_train_args(args: argparse.Namespace, preset: str | None, *, world_size: int = 1) -> dict | None:
+    """Prepare fresh CLI metadata or verify an existing run on resume.
 
     A run started from a preset resumes only with that preset and the same
     training settings (machine settings may change). Any run resumes only with
@@ -6579,7 +6637,11 @@ def _record_or_check_train_args(args: argparse.Namespace, preset: str | None, *,
             k: {"preset": base[k], "used": v} for k, v in settings.items() if base[k] != v
         }
     args.run_dir.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    # Keep an existing record with its outputs until initialization succeeds.
+    # The trainer writes the complete fresh record with its resolved prior.
+    if not any((args.run_dir / name).is_file() for name in _TRAIN_OUTPUTS):
+        path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    return record
 
 
 def model_config_from_args(args: argparse.Namespace) -> MultimodalPFNConfig:
@@ -6641,8 +6703,9 @@ def _dispatch(args: argparse.Namespace, preset: str | None, group: TrainingGroup
         print(f"Wrote predictions for {count} patients to {args.output}")
         return
     if args.cmd == "train":
+        cli_record = None
         if group.primary:
-            _record_or_check_train_args(args, preset, world_size=group.size)
+            cli_record = _record_or_check_train_args(args, preset, world_size=group.size)
         model_cfg = model_config_from_args(args)
         feat_cfg = EXPLICIT_FEATURE_PRESETS[args.feature_preset]
         if args.num_km_tau is not None:
@@ -6651,6 +6714,7 @@ def _dispatch(args: argparse.Namespace, preset: str | None, group: TrainingGroup
             feat_cfg = replace(feat_cfg, lex_tfidf_max_corr=float(args.lex_tfidf_max_corr))
         summary = train_multimodal_pfn(
             group=group,
+            _cli_record=cli_record,
             run_dir=args.run_dir,
             tabular_init_dir=args.tabular_init_dir,
             backbone_path=args.backbone_path,

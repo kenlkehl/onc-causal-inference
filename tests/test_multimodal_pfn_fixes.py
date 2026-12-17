@@ -244,6 +244,34 @@ def test_archived_2026_12_03_preset_matches_checkpoint():
         assert asdict(feat)[key] == value, key
 
 
+def test_cli_fresh_run_keeps_old_metadata_with_its_results(tmp_path):
+    from oci.tabular_pfn.prior import PriorConfig
+
+    args, preset = multimodal_pfn.parse_train_args([
+        "train", "--run-dir", str(tmp_path), "--preset", "MultimodalTabularPFN_2026-12-09",
+        "--steps", "7", "--no-resume", "--device", "cpu",
+    ])
+    path = tmp_path / multimodal_pfn.TRAIN_ARGS_FILE
+    path.write_text('{"preset":"previous"}')
+    best = tmp_path / "best_checkpoint.pt"
+    source = tmp_path / "pinned.pt"
+    source.write_bytes(b"old")
+    best.symlink_to(source.name)
+    meta = multimodal_pfn._record_or_check_train_args(args, preset)
+    assert json.loads(path.read_text()) == {"preset": "previous"}
+    assert best.exists()
+    multimodal_pfn._archive_previous_outputs(tmp_path)
+    multimodal_pfn._record_effective_prior(
+        tmp_path, PriorConfig(), args.eval_context_size, resumed=False, cli_record=meta,
+    )
+    saved, = (tmp_path / "previous_runs").iterdir()
+    assert json.loads((saved / path.name).read_text()) == {"preset": "previous"}
+    assert (saved / best.name).read_bytes() == source.read_bytes() == b"old"
+    assert not best.exists() and not best.is_symlink()
+    current = json.loads(path.read_text())
+    assert current["preset"] == preset and current["args"]["steps"] == 7 and "prior" in current
+
+
 def test_cli_records_the_preset_and_refuses_another_on_resume(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(multimodal_pfn, "train_multimodal_pfn", lambda **kw: calls.append(kw) or {"ok": True})

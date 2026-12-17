@@ -40,6 +40,55 @@ randomly and reallocate any shortfall to questions with spare capacity.
 A final shuffle mixes questions before separating context and query patients.
 These sampling probabilities are design choices for training.
 
+### How often a chart is seen
+
+The sampler draws without replacement within a study and splits that draw
+into context and query patients. Later studies can draw the same baseline
+chart again. Each study draws a mechanism and assigns its own treatments
+and outcomes. Note thinning and record capture can also change the visible
+history. An individual chart can therefore have several study-specific
+labels over the course of training.
+
+With the round-one mixed-writer cache and the default seed, the
+`MultimodalTabularPFN` schedule requests 3,250 Stream C studies. The
+194,887 training charts appear about 66 times each on average, with a
+median of 54 and a 5th to 95th percentile range of 34 to 140. These
+counts include both roles. The number of patient appearances overstates
+the number of independent patient histories.
+
+In a replay of the sampling plan with the round-one library, 364,626 of
+372,039 queries (98.0%) involved a chart used as context in an earlier
+optimizer step. Of these 372,039 queries, 218,065 (58.6%) had been queries
+before. Only 37 repeated both FP32 oracle arm means for the same chart
+and endpoint exactly. The replay measures opportunities for reuse before
+optimization.
+
+The previous study's treatment benefit ranking also carried little signal.
+For each chart queried again under the same endpoint, compare its current
+oracle treatment-effect rank with its most recent one from an earlier
+step. Use standardized midranks within each study's query set. Exclude
+pairs if either study's treatment-effect SD is at most a millionth of the
+largest absolute arm mean in that set. The pooled correlations were 0.004
+for binary (33,018 pairs), −0.012 for continuous (4,918) and −0.001 for
+RMST (7,773). These descriptive correlations test a simple lookup strategy.
+They cannot measure how well a trained model recognizes baseline facts.
+
+The monitor holds out nine entire questions. No patient identifiers or
+complete sequences of cached note chunks matched across the training and
+monitor splits of this cache. The monitor still shares writers and
+templates with training. Its vocabulary shortlist uses unlabeled text
+across its split, which includes query charts. The subsequent frequency
+filter, IDF and correlation pruning use the context. Live prediction fits
+the vocabulary from context alone. Use the independent held-out cohorts
+to assess transfer to a different documentation process.
+
+Repetition can reward recognizing a chart or a writer's phrasing. Evaluate
+on separate patients and cohorts. To isolate the contribution of chart
+familiarity, compare performance on previously seen and new charts with
+the same mechanism, cohort size and writer distribution. Then vary the
+writer while holding the clinical facts fixed. Group uncertainty estimates
+by source cohort when comparing repeated draws.
+
 ## Rendering
 
 The [December 13 pilot report](stream_c_pilot_2026-12-13.md) records the original
@@ -280,7 +329,12 @@ the Gemma parser correction, so it gives a provisional threshold.
 A single cache supplies binary, continuous and restricted mean survival time
 studies. The encoder consumes baseline records and documented variables only.
 The training sampler supplies the outcomes. The cache keeps the train and
-monitor cohorts separate, including their lexical vocabularies.
+monitor cohorts separate, including their lexical vocabularies. Each split
+shortlists 50,000 candidate terms from all its charts under the default
+recipe. Thus the internal monitor's shortlist reflects the text of query
+patients too. Within a study the frequency filters, inverse document weights
+and correlation screen use context alone. Standalone prediction and held-out
+scoring build the vocabulary from the study context itself.
 
 The CPU pass is optional. It can run ahead of the GPU encoder and resume
 individual counts in the adjacent `.counts` directory.

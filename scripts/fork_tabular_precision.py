@@ -23,7 +23,7 @@ from oci.tabular_pfn.model import (
     TabularModelConfig,
     checkpoint_format_version,
 )
-from oci.tabular_pfn.presets import get_preset, preset_sha256
+from oci.tabular_pfn.presets import RUN_KEYS, RUN_KEY_DEFAULTS, get_preset, preset_sha256
 from oci.tabular_pfn.training import file_sha256
 
 
@@ -44,18 +44,21 @@ def fork(source, dest, *, ridge_precision, attention_precision):
     step, settings = state["step"], state["settings"]
     if not (state.get("optimizer") or {}).get("state"):
         raise ValueError("A populated optimizer is required")
-    if not 0 < step < record["run"]["steps"]:
+    run = record["run"]
+    if type(step) is not int or not 0 < step < run["steps"]:
         raise ValueError("Expected a checkpoint from an unfinished training run")
-    for k in ("seed", "grad_accum_steps", "steps"):
-        if k in settings and settings[k] != record["run"][k]:
+    for k in RUN_KEYS:
+        if k in settings and settings[k] != run.get(k, RUN_KEY_DEFAULTS.get(k)):
             raise ValueError(f"Checkpoint schedule differs from train_args.json ({k})")
     orig = TabularModelConfig(**state["model"])
+    library_hash = state.get("prior_library_sha256", settings.get("prior_library_sha256"))
     if (
         state.get("format_version") != 2
         or orig.loo_mode != "exact"
         or orig != TabularModelConfig(**record["model"])
         or json.loads(json.dumps(state["prior"])) != record["prior"]
-        or state.get("prior_library_sha256") != record.get("prior_library_sha256")
+        or library_hash != record.get("prior_library_sha256")
+        or settings.get("prior_library_sha256", library_hash) != library_hash
     ):
         raise ValueError("Expected consistent exact-ridge format-2 settings")
     changes = {"attention_precision": attention_precision, "ridge_precision": ridge_precision}
@@ -110,6 +113,13 @@ def fork(source, dest, *, ridge_precision, attention_precision):
             shutil.copyfile(source / "best_checkpoint.pt", work / "best_checkpoint.pt")
             if file_sha256(work / "best_checkpoint.pt") != hashes["best_checkpoint.pt"]:
                 raise ValueError("Invalid best checkpoint copy")
+            # The best model may have been selected before a precision change.
+            # It must still belong to the completed portion of this run.
+            best_step = torch.load(
+                work / "best_checkpoint.pt", map_location="cpu", weights_only=False,
+            ).get("step")
+            if type(best_step) is not int or not 0 < best_step <= step:
+                raise ValueError("Invalid best_checkpoint.pt step for this recovery snapshot")
         if any(file_sha256(source / name) != hashes[name] for name in names):
             raise ValueError("Source changed during copy. Use a stable recovery snapshot.")
         # Reserve the final name exclusively even if a competing run appeared.

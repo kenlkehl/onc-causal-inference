@@ -43,6 +43,7 @@ from .outcomes import (
     validate_context_outcome,
 )
 from .prior import ROLE_NAMES
+from .ridge import retained_penalties
 
 CHECKPOINT_FORMAT_VERSION = 1
 CATE_LOSS_TYPES = ("mse", "rmse_mse", "huber_mse")
@@ -425,12 +426,7 @@ def _fit_ard_loo_cv_ridge(A_ctx, y_ctx, lambdas, cv_temp, *, intercept_reg=1e-4,
     if loo_mode == "exact":
         loo_mse = loo_resid.square().sum(dim=1) / n_rows  # (K,)
         y_loo_k = y_ctx.unsqueeze(0) - loo_resid
-        keep = torch.ones_like(loo_mse, dtype=torch.bool)
-        if max_leverage is not None:
-            max_h = h64.detach().amax(dim=1)
-            keep = max_h <= max_leverage
-            if not bool(keep.any()):
-                keep = torch.ones_like(keep)
+        keep = retained_penalties(h64, max_leverage)
         kept = loo_mse.detach()[keep]
         scale = kept.std(unbiased=False).clamp_min(1e-5)
         logits = -cv_temp * (loo_mse - kept.min()) / scale
@@ -1045,6 +1041,29 @@ class _CorrBiasedColumnLayer(nn.Module):
 
 # One FP32 study tile is at most 256 MiB before the feed-forward expansion.
 _ATTENTION_TILE = 64 * 1024**2
+# Fallback attention kernels may materialize one score per head and patient pair.
+_SCORE_TILE = 64 * 1024**2
+
+
+def _sample_query_rows(q, memory, heads):
+    """Keep a single K/V projection per tile when CUDA can fuse the softmax."""
+    slots, n, _ = memory.shape
+    limit = max(1, _SCORE_TILE // (n * heads * slots))
+    if len(q) <= limit or not q.is_cuda:
+        return limit
+    can_fuse = getattr(torch.backends.cuda, "can_use_efficient_attention", None)
+    if can_fuse is not None:
+        # Views with the projected head shapes. No mask, dropout or causal
+        # restriction is used by _TabularTwoWayLayer.sample_mix.
+        query = q.transpose(0, 1).unflatten(-1, (heads, -1)).transpose(1, 2)
+        keys = memory.unflatten(-1, (heads, -1)).transpose(1, 2)
+        try:
+            params = torch.backends.cuda.SDPAParams(query, keys, keys, None, 0.0, False, False)
+        except TypeError:  # Older PyTorch versions omit the GQA argument.
+            params = torch.backends.cuda.SDPAParams(query, keys, keys, None, 0.0, False)
+        if can_fuse(params):
+            return len(q)
+    return limit
 
 
 class _TabularTwoWayLayer(nn.Module):
@@ -1278,15 +1297,19 @@ class SparseTabularCausalPFN(nn.Module):
             )
             self.cfg = cfg
 
-    def _fp32_attention(self) -> bool:
+    def _fp32_attention(self, *, training: bool | None = None) -> bool:
+        # A frozen multimodal head stays in eval mode even while the encoder
+        # trains through it. The parent supplies its phase for that forward.
+        if training is None:
+            training = self.training
         policy = self.cfg.attention_precision
         return policy == "fp32" or (
-            policy == "fp32_eval" and (not self.training or torch.is_inference_mode_enabled())
+            policy == "fp32_eval" and (not training or torch.is_inference_mode_enabled())
         )
 
-    def _use_bf16(self, device: torch.device) -> bool:
+    def _use_bf16(self, device: torch.device, *, training: bool | None = None) -> bool:
         return (
-            not self._fp32_attention()
+            not self._fp32_attention(training=training)
             and device.type == "cuda"
             and torch.cuda.is_bf16_supported()
         )
@@ -1453,10 +1476,10 @@ class SparseTabularCausalPFN(nn.Module):
                 out[2 * n + start:2 * n + end].copy_(self._assemble_propensity_queries(slots, scale))
         return out
 
-    def _tile_attention(self, tensor):
-        return self._fp32_attention() and tensor.numel() > _ATTENTION_TILE
+    def _tile_attention(self, tensor, *, training=None):
+        return self._fp32_attention(training=training) and tensor.numel() > _ATTENTION_TILE
 
-    def _context_attention(self, context, *, checkpoint_layers):
+    def _context_attention(self, context, *, checkpoint_layers, training=None):
         """Build one memory per layer, with bounded FP32 feed-forward workspaces.
 
         Split slot attention over patients and patient attention over slots.
@@ -1468,12 +1491,12 @@ class SparseTabularCausalPFN(nn.Module):
                 return checkpoint(fn, *args, use_reentrant=False)
             return fn(*args)
 
-        n, slots, width = context.shape
-        tiled = self._tile_attention(context)
+        _, slots, width = context.shape
+        tiled = self._tile_attention(context, training=training)
         rows = max(1, _ATTENTION_TILE // (slots * width))
-        columns = max(1, _ATTENTION_TILE // (n * width))
         memories = []
-        use_bf16 = self._use_bf16(context.device)
+        use_bf16 = self._use_bf16(context.device, training=training)
+        fp32 = self._fp32_attention(training=training)
         with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_bf16):
             for i, layer in enumerate(self.study_layers):
                 if tiled:
@@ -1484,11 +1507,9 @@ class SparseTabularCausalPFN(nn.Module):
                 memories.append(memory)
                 if i + 1 == len(self.study_layers):
                     break
-                if tiled:
-                    parts = zip(context.split(columns, 1), memory.split(columns), strict=True)
-                    context = torch.cat([run(layer.sample_mix, x, m) for x, m in parts], dim=1)
-                else:
-                    context = run(layer.sample_mix, context, memory)
+                context = self._mix_samples(
+                    layer, context, memory, fp32=fp32, checkpoint_layers=checkpoint_layers,
+                )
         return memories
 
     def _stream_study(self, ctx, queries, batch_size):
@@ -1521,7 +1542,7 @@ class SparseTabularCausalPFN(nn.Module):
                         rows.copy_(layer.sample_mix(rows.contiguous().to(dev), memory))
         return state[n:, -1].contiguous().to(dev)
 
-    def _query_attention(self, X, X2, M, mem, X_sat, M_c, scale):
+    def _query_attention(self, X, X2, M, mem, X_sat, M_c, scale, *, training=None):
         n_q = len(X)
         if mem.host_context is not None:
             ctx, size = mem.host_context
@@ -1531,41 +1552,78 @@ class SparseTabularCausalPFN(nn.Module):
         else:
             slots = self._build_patient_slots(X, X2, M, mem, X_sat=X_sat, M_c=M_c)
             memories = mem.attn_memories
-            if memories and self._tile_attention(memories[0]) and 3 * slots.numel() <= _ATTENTION_TILE:
+            combined_size = 3 * n_q * (slots.shape[1] + 1) * slots.shape[2]
+            if (
+                memories and self._tile_attention(memories[0], training=training)
+                and combined_size <= _ATTENTION_TILE
+            ):
                 # Query rows only attend to context. Share key/value projections
                 # across the two treatments and propensity when the rows fit.
                 q = torch.cat((self._assemble_arm_queries(slots, scale),
                                self._assemble_propensity_queries(slots, scale)))
-                pooled = self._attend_queries(q, memories)
+                pooled = self._attend_queries(q, memories, training=training)
                 arm_pooled, prop_pooled = pooled[:2 * n_q], pooled[2 * n_q:]
             else:
-                arm_pooled = self._attend_queries(self._assemble_arm_queries(slots, scale), memories)
-                prop_pooled = self._attend_queries(self._assemble_propensity_queries(slots, scale), memories)
+                arm_pooled = self._attend_queries(
+                    self._assemble_arm_queries(slots, scale), memories, training=training,
+                )
+                prop_pooled = self._attend_queries(
+                    self._assemble_propensity_queries(slots, scale), memories, training=training,
+                )
         return self.head(arm_pooled).reshape(n_q, 2, -1), self.propensity_head(prop_pooled).squeeze(-1)
 
-    def _attend_queries(self, queries, attn_memories):
-        use_bf16 = self._use_bf16(queries.device)
+    def _attend_queries(self, queries, attn_memories, *, training=None):
+        """Run independent query rows through every layer against the full context."""
+        use_bf16 = self._use_bf16(queries.device, training=training)
+        fp32 = self._fp32_attention(training=training)
+        tiled = self._tile_attention(queries, training=training)
+        _, slots, width = queries.shape
+        rows = max(1, _ATTENTION_TILE // (slots * width))
+        batches = queries.split(rows) if tiled else (queries,)
+        pooled = []
         with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_bf16):
-            for layer, memory in zip(self.study_layers, attn_memories, strict=True):
-                queries = layer.slot_mix(queries)
-                if not self._tile_attention(memory):
-                    queries = layer.sample_mix(queries, memory)
-                    continue
-
-                # A small query can still retain projected keys and values
-                # for every context patient in every layer until backward.
-                # Recompute those projections one slot block at a time.
-                _, n, width = memory.shape
-                columns = max(1, _ATTENTION_TILE // (n * width))
-                parts = zip(queries.split(columns, 1), memory.split(columns), strict=True)
-                blocks = []
-                for q, m in parts:
-                    if torch.is_grad_enabled():
-                        blocks.append(checkpoint(layer.sample_mix, q, m, use_reentrant=False))
+            for batch in batches:
+                layers = zip(self.study_layers, attn_memories, strict=True)
+                for i, (layer, memory) in enumerate(layers):
+                    if tiled and torch.is_grad_enabled():
+                        batch = checkpoint(layer.slot_mix, batch, use_reentrant=False)
                     else:
-                        blocks.append(layer.sample_mix(q, m))
-                queries = torch.cat(blocks, dim=1)
-        return queries[:, -1, :].float()
+                        batch = layer.slot_mix(batch)
+                    # Only slot_mix couples slots. At the last cross-attention
+                    # the outcome token has already received all slot inputs.
+                    if i + 1 == len(self.study_layers):
+                        batch, memory = batch[:, -1:], memory[-1:]
+                    batch = self._mix_samples(
+                        layer, batch, memory, fp32=fp32, checkpoint_layers=tiled,
+                    )
+                pooled.append(batch[:, -1].float())
+        return torch.cat(pooled) if tiled else pooled[0]
+
+    @staticmethod
+    def _mix_samples(layer, queries, memory, *, fp32, checkpoint_layers):
+        # Even if Q and K fit separately, their pairwise scores may not.
+        # Keep every context row in the same softmax for each query.
+        slots, n, width = memory.shape
+        large = fp32 and (
+            memory.numel() > _ATTENTION_TILE
+            or len(queries) * slots * n * layer.heads > _SCORE_TILE
+        )
+
+        def mix(q, m):
+            if (checkpoint_layers or large) and torch.is_grad_enabled():
+                return checkpoint(layer.sample_mix, q, m, use_reentrant=False)
+            return layer.sample_mix(q, m)
+
+        if not large:
+            return mix(queries, memory)
+        columns = max(1, _ATTENTION_TILE // (n * width))
+        parts = zip(queries.split(columns, 1), memory.split(columns), strict=True)
+        blocks = []
+        for q, m in parts:
+            limit = _sample_query_rows(q, m, layer.heads)
+            rows = [mix(x, m) for x in q.split(limit)]
+            blocks.append(torch.cat(rows) if len(rows) > 1 else rows[0])
+        return torch.cat(blocks, dim=1) if len(blocks) > 1 else blocks[0]
 
     @staticmethod
     @torch.no_grad()
@@ -1687,6 +1745,7 @@ class SparseTabularCausalPFN(nn.Module):
         event_ctx: torch.Tensor | None = None,
         role_hints: torch.Tensor | np.ndarray | None = None,
         bootstrap_rows: np.ndarray | None = None,
+        _attention_training: bool | None = None,
     ) -> tuple[TabularMemory, ArmScale]:
         """Condition on observational context table ``(X_ctx, t_ctx, y_ctx)`` (zero oracle info).
 
@@ -2273,8 +2332,16 @@ class SparseTabularCausalPFN(nn.Module):
             context = self._assemble_context(
                 ctx_slots, t_f, y_tok, scale, surv_feats=surv_feats, rmst_feats=rmst_extra_feats
             )
-            use_ckpt = self.training and ((v5 and n_ctx > 1200) or (v4 and n_ctx > 4000))
-            tmp_mem.attn_memories = self._context_attention(context, checkpoint_layers=use_ckpt)
+            training = self.training if _attention_training is None else _attention_training
+            use_ckpt = (
+                training
+                and torch.is_grad_enabled()
+                and (self.training or context.requires_grad)
+                and ((v5 and n_ctx > 1200) or (v4 and n_ctx > 4000))
+            )
+            tmp_mem.attn_memories = self._context_attention(
+                context, checkpoint_layers=use_ckpt, training=training,
+            )
             return tmp_mem, scale
 
     def _query_solver_stats(
@@ -2419,6 +2486,7 @@ class SparseTabularCausalPFN(nn.Module):
         scale: ArmScale,
         *,
         M_q: torch.Tensor | None = None,
+        _attention_training: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Predict arm outcome histogram logits ``(N_q, 2, bins)`` and propensity logits ``(N_q,)``."""
         device_type = X_q.device.type
@@ -2461,7 +2529,9 @@ class SparseTabularCausalPFN(nn.Module):
             prop_feats = torch.stack([e_prob, e_logit, h_e.sqrt(), log_n], dim=-1)
             base_prop_logit = e_logit + self.prop_cal(prop_feats).squeeze(-1)
 
-            attn_logits, attn_prop = self._query_attention(X_s, X2_s, M_s, mem, X_sat, M_c, scale)
+            attn_logits, attn_prop = self._query_attention(
+                X_s, X2_s, M_s, mem, X_sat, M_c, scale, training=_attention_training,
+            )
 
             outcome_logits = solver_bin_logits + self.attn_residual_scale.float() * attn_logits
             prop_logits = base_prop_logit + self.prop_residual_scale.float() * attn_prop
@@ -2480,6 +2550,7 @@ class SparseTabularCausalPFN(nn.Module):
         event_ctx: torch.Tensor | None = None,
         role_hints: torch.Tensor | np.ndarray | None = None,
         bootstrap_rows: np.ndarray | None = None,
+        _attention_training: bool | None = None,
     ):
         mem, scale = self.condition(
             X_ctx,
@@ -2490,12 +2561,25 @@ class SparseTabularCausalPFN(nn.Module):
             event_ctx=event_ctx,
             role_hints=role_hints,
             bootstrap_rows=bootstrap_rows,
+            _attention_training=_attention_training,
         )
-        outcome_logits, prop_logits = self.query(X_q, mem, scale, M_q=M_q)
+        outcome_logits, prop_logits = self.query(
+            X_q, mem, scale, M_q=M_q, _attention_training=_attention_training,
+        )
         return outcome_logits, prop_logits, scale, mem
 
     def risk_stats(self, logits: torch.Tensor, scale: ArmScale):
         probs = logits.float().softmax(dim=-1)
+        if scale.outcome_type == "continuous":
+            # A nearly constant response can have a large absolute level.
+            # Average on the centered grid so rounding the probability sum
+            # cannot amplify that level into an apparent treatment contrast.
+            centers = self.centers.float()
+            offset = (probs * centers).sum(dim=-1)
+            var = (probs * (centers - offset[..., None]).square()).sum(dim=-1)
+            center = scale.rate if scale.center is None else scale.center
+            unit = 1.0 if scale.grid_scale is None else scale.grid_scale
+            return center + unit * offset, unit * var.sqrt()
         values = scale.bin_values(self.centers).float()
         mean = (probs * values).sum(dim=-1)
         var = (probs * (values - mean[..., None]).square()).sum(dim=-1).clamp_min(0.0)

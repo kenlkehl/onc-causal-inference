@@ -40,7 +40,9 @@ from .outcomes import (
     format_prediction_columns,
     merge_role_hint_specs,
     normalize_outcome_type,
+    normalize_rmst_followup,
     reserved_feature_columns,
+    validate_context_outcome,
 )
 from .preprocessing import TabularPreprocessor, read_tabular_file
 from .presets import PRESETS, RUN_KEY_DEFAULTS, RUN_KEYS, cli_defaults, get_preset, preset_sha256
@@ -165,7 +167,7 @@ def predict_tabular(
         raise ValueError("--time-col and --event-col require a survival or RMST outcome")
     outputs = format_prediction_columns(otype, *[np.zeros(1)] * 5)
     if (id_col in {*outputs, "outside_overlap", "horizon_days", "cv_fold"}
-            or id_col.startswith(("ci_", "band_")) or "_ci_" in id_col):
+            or id_col.startswith("ci_") or "_ci_" in id_col):
         raise ValueError(f"ID column {id_col!r} conflicts with a prediction or interval column")
     ctx_tbl = read_tabular_file(context_file)
     if otype in ("survival", "rmst"):
@@ -233,8 +235,6 @@ def predict_tabular(
             ci.validate(t, fold)
         options = {}
         if otype == "rmst":
-            from .outcomes import normalize_rmst_followup
-
             u, d = normalize_rmst_followup(context[y_col], context[ev_col], horizon_days)
             if ci is not None:
                 raw_days = np.asarray(context[y_col].to_pylist(), dtype=np.float64)
@@ -315,6 +315,16 @@ def predict_tabular(
             _check_split_ids(ctx_tbl, ctx_tbl.slice(0, 0), id_col)
             for fold in range(cv_folds):
                 ci.validate(t_all[fold_id != fold], fold)
+
+        # Every row will be a context observation in at least one fold.
+        # Validate labels once, independently of fold assignment and fitting.
+        y_all = ctx_tbl[y_col].to_pylist()
+        ev_all = ctx_tbl[ev_col].to_pylist() if ev_col is not None else None
+        if otype == "rmst":
+            y_all, ev_all = normalize_rmst_followup(y_all, ev_all, horizon_days)
+        _, _, _, events = validate_context_outcome(t_all, y_all, outcome_type=otype, event=ev_all)
+        if otype == "survival" and len(np.unique(fold_id[events.numpy() == 1])) < 2:
+            raise ValueError("Every survival training fold must contain at least one observed event")
 
         p0_arr = np.empty(n_total, dtype=np.float32)
         p1_arr = np.empty(n_total, dtype=np.float32)

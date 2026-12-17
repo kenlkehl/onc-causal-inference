@@ -23,13 +23,20 @@ Choose the attention policy to match the use of the model.
 The BF16 path uses autocast for the tabular study layers. Devices without
 BF16 support use FP32. For `fp32_eval`, both `model.eval()` and PyTorch
 inference mode select FP32. The evaluation and prediction commands set
-evaluation mode. A frozen multimodal head in evaluation mode also uses FP32.
-Switching back to `model.train()` outside inference mode restores training
-arithmetic. The policy leaves the optimizer and model parameter storage intact.
+evaluation mode. In Python, call `model.eval()` before scoring. Calling
+`torch.no_grad()` alone leaves a model in its current phase.
 
-The explicit FP32 path partitions large workspaces across independent
-patients or feature slots. Every sample
-attention calculation still sees all context patients. For large contexts,
+During multimodal training, the parent model sets the arithmetic for the
+whole forward pass. A frozen tabular head stays in evaluation mode with its
+weights fixed. Gradients can still pass through it to the temporal encoder.
+With `fp32_eval`, the study layers use BF16 on supported GPUs throughout
+training, including the initial freeze and notes-only microsteps. Calling
+`eval()` on the parent switches every path to FP32 study attention.
+
+The explicit FP32 path partitions large context and query workspaces across
+independent patients or feature slots. Every sample attention calculation
+still sees all context patients. In the last layer each query mixes all
+slots, then only the outcome token needs cross-attention. For large contexts,
 the model also shares the context projections across treatment and
 propensity queries when they fit together. During training it recomputes
 one block of projections at a time in the backward pass. Otherwise two
@@ -51,7 +58,10 @@ torchrun --standalone --nproc-per-node=8 -m oci.tabular_pfn.cli train \
 To continue an existing exact-LOO run under different arithmetic, use a
 trusted, stationary recovery snapshot. It must include `train_args.json`,
 `checkpoint.pt` and `metrics.jsonl` ending at the same completed step.
-Include the best checkpoint when one exists.
+Include the best checkpoint when one exists. Its step must be positive
+and no later than the recovery step. The copier checks the recorded
+schedule, including context sizes and optimizer settings, and the prior
+library hash. Older checkpoints can store that hash in `settings`.
 
 ```bash
 python -m scripts.fork_tabular_precision --source "$SNAPSHOT" --out "$NEW_RUN" \
@@ -72,7 +82,10 @@ Both tabular and multimodal `predict` accept the options. Omitting them
 replays the checkpoint settings. An explicit override warns about changed
 predictions. Score both treatment means and their difference on representative
 data before changing inference settings. For RMST, multiply an error in
-fractions of the horizon by the horizon in days.
+fractions of the horizon by the horizon in days. For continuous outcomes
+the model computes the mean and SD on the centered histogram grid first.
+Adding the baseline only once limits rounding error for outcomes with
+little variation around a large absolute level.
 
 ## How the mixed solver works
 
@@ -90,12 +103,17 @@ formula. It does not promise bitwise agreement across arithmetic modes.
 * A failed factorization or extreme scale triggers a full double solve.
   Large variance inflation triggers a rebuild of both sufficient statistics.
   The solver recomputes leverage in double for penalties close to interpolation
-  or a selection boundary, and for particularly flat, ill-conditioned fits.
+  or a selection boundary. If the design required a rebuild, the solver
+  checks the spread of the cross-validation errors on the retained grid.
+  A flat curve triggers a double-precision leverage calculation for the
+  remaining approximate fits on that grid. A nonfinite leverage projection
+  triggers a new double solve, including its gradient path.
   Nonfinite inputs and failures of the double solve propagate as errors.
 * When features outnumber patients, or counts are equal, the dual solve
   forms the patient Gram matrix once in double precision. A rank-one update
   handles the intercept, including unequal weights in patient resamples.
   This gives the residual and the diagonal of the residual operator directly.
+  A separate query solve uses FP32 when its pivots and scale permit it.
 * A relaxed matrix multiplication policy, including TF32, disables the
   optimized FP32 path. The solver does not change global matmul settings.
   Risk-set sums and survival working times retain their double precision.
@@ -118,6 +136,8 @@ python -m scripts.benchmark_tabular_ridge --checkpoint "$CHECKPOINT" \
 ```
 
 The training timing covers the forward and backward passes of `condition()`.
+The reported fractions for ridge and attention count only forward events.
+Activation recomputation contributes to the elapsed backward time.
 The query loss supplies the backward gradients. Its own calculation, data
 generation, optimizer update and multi-GPU synchronization are outside the
 timed region. `peak_GiB` measures allocated GPU memory in those timed

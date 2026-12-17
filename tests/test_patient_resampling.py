@@ -1,6 +1,8 @@
 """Regression checks for the December patient-interval review."""
 
+from collections import Counter
 from dataclasses import asdict
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -9,7 +11,10 @@ import pyarrow.parquet as pq
 import pytest
 import torch
 
-from oci.longitudinal.note_numbers import apply_context_robust_scaling
+from oci.longitudinal.note_numbers import (
+    apply_context_robust_scaling,
+    extract_dedup_tfidf_features,
+)
 from oci.tabular_pfn import intervals as iv
 from oci.tabular_pfn.cli import predict_tabular
 from oci.tabular_pfn.model import (
@@ -56,6 +61,68 @@ def test_whole_patient_deletion_matches_brute_force(d):
     torch.testing.assert_close(fit.weights, alpha @ torch.stack(full))
     torch.testing.assert_close(pred, alpha @ per_penalty)
     assert _PatientGroups.from_rows(np.arange(8), 8, a.device) is None
+
+
+@pytest.mark.parametrize("precision", ["original", "mixed"])
+@pytest.mark.parametrize("hybrid", [False, True])
+@torch.inference_mode()
+def test_rmst_patient_resampling_matches_refitting_every_ridge(precision, hybrid):
+    """Check the full prediction including the weighted censoring working fit."""
+    from oci.longitudinal import multimodal_pfn as mm
+    from oci.tabular_pfn import model as tab
+
+    torch.manual_seed(84201)
+    head = SparseTabularCausalPFN(_small_multi_cfg(
+        enable_rmst=True, ridge_precision=precision, loo_max_leverage=1.0,
+    )).eval()
+    model = mm.MultimodalTabularPFN(
+        torch.nn.Identity(), SimpleNamespace(pad_token="pad"), head,
+        mm.MultimodalPFNConfig(learned_temporal_dim=3, event_width=32, event_layers=1, event_heads=4),
+    ).eval()
+    ids = torch.tensor([5, 0, 8, 7, 9, 2, 4, 3, 10, 5, 1, 6, 5, 2, 1, 9, 10, 3, 10, 10])
+    x, q = torch.randn(12, 9)[ids], torch.randn(4, 9)
+    t = ids % 2
+    time = torch.tensor([.2, .3, .2, 1., .9, .7, .7, .8, .5, 1., .35, 1.])[ids]
+    event = ((ids % 3 != 0) & (time < 1.)).float()
+    kw = {"outcome_type": "rmst", "event_ctx": event, "bootstrap_rows": ids.numpy()}
+
+    def predict():
+        if hybrid:
+            ol, prop, scale, _ = model._condition_and_query_hybrid(
+                x[:, :-3], x[:, -3:], t, time, q[:, :-3], q[:, -3:], **kw,
+            )
+        else:
+            ol, prop, scale, _ = head(x, t, time, q, **kw)
+        mu = head.risks(ol, scale)
+        return mu, mu.diff(dim=1), prop.sigmoid()
+
+    def brute(a, y, grid, temperature, *, intercept_reg=1e-4, **kwargs):
+        assert kwargs.get("patient_groups") is not None
+        assert kwargs["max_leverage"] == 1.0  # all penalties participate
+        a, y = a.double(), y.double()
+        penalty = torch.diag_embed(grid.double()[:, None].expand(-1, a.shape[1]))
+        penalty[:, 0, 0] = intercept_reg
+
+        def solve(X, target):
+            return torch.linalg.solve(X.T @ X + penalty, X.T @ target)
+
+        # Retain the expanded sample weights throughout. Remove all copies
+        # of one patient at a time, including in the Cox working regression.
+        held = torch.empty(len(grid), len(ids), dtype=torch.float64)
+        for patient in ids.unique():
+            keep = ids != patient
+            held[:, ~keep] = solve(a[keep], y[keep]) @ a[~keep].T
+        mse = (held - y).square().mean(1)
+        alpha = (-temperature * (mse - mse.min()) / mse.std(unbiased=False).clamp_min(1e-5)).softmax(0)
+        fit = tab.RidgeFit(weights=(alpha @ solve(a, y)).float(),
+                           chol=torch.linalg.cholesky(a.T @ a + penalty).float(), alpha=alpha.float())
+        return fit, (alpha @ held).float()
+
+    actual = predict()
+    with patch.object(mm if hybrid else tab, "_fit_ard_loo_cv_ridge", side_effect=brute) as solve:
+        expected = predict()
+    assert solve.call_count == 5  # two propensities, working hazard, outcome and CATE
+    torch.testing.assert_close(actual, expected, atol=3e-5, rtol=1e-4)
 
 
 def test_grouped_penalty_does_not_reward_predicting_duplicate_white_noise():
@@ -177,6 +244,40 @@ def test_preflight_ids_support_no_fold_leakage_and_constant_small_draws(tmp_path
     assert out["rmst_difference_days_ci_lower"].null_count == 1
 
 
+@pytest.mark.parametrize(
+    "outcome,label,bad,reason",
+    [("binary", "outcome_indicator", 2., "Binary outcome"),
+     ("continuous", "outcome_indicator", np.nan, "finite"),
+     ("rmst", "event_time", 0., "positive follow-up"),
+     ("rmst", "event_indicator", 2, "binary event")],
+)
+def test_outcomes_invalid_only_in_first_validation_fold_fail_before_scoring(tmp_path, outcome, label, bad, reason):
+    seed = 7381
+    # The first shuffled control belongs to the first held-out fold.
+    idx = np.random.default_rng(seed).permutation(np.arange(0, 16, 2))[0]
+    data = {
+        "band_id": np.arange(16), "treatment_indicator": np.arange(16) % 2,
+        "outcome_indicator": (np.arange(16) // 2 % 2).astype(float),
+        "event_time": np.full(16, 180.), "event_indicator": np.arange(16) // 3 % 2,
+        "x": np.arange(16) / 10.,
+    }
+    data[label][idx] = bad
+    c = tmp_path / "cohort.parquet"
+    pq.write_table(pa.table(data), c)
+    m = SparseTabularCausalPFN(_small_multi_cfg(enable_rmst=True)).eval()
+    with pytest.warns(UserWarning, match="tail"):
+        ci = iv.BootstrapCI(8)
+    with (
+        patch.object(m, "condition", side_effect=AssertionError("premature scoring")),
+        pytest.raises(ValueError, match=reason),
+    ):
+        predict_tabular(
+            m, c, None, tmp_path / "out", cv_folds=2, ci=ci, id_col="band_id",
+            seed=seed, outcome_type=outcome, horizon_days=180. if outcome == "rmst" else None,
+        )
+    assert not (tmp_path / "out").exists()
+
+
 def test_resampled_distinct_support_and_stable_coding():
     original = pa.table({"grade": ["A"] * 6 + ["B"] * 5})
     base = TabularPreprocessor(drop_reference_level=True)
@@ -199,3 +300,65 @@ def test_resampled_distinct_support_and_stable_coding():
         bootstrap_rows=np.array([0, 0, 1]),
     )
     assert x.isnan().all() and q.isnan().all()
+
+
+def test_resampled_tfidf_counts_distinct_patients_and_weights_idf():
+    from oci.longitudinal.multimodal_pfn import (
+        ExplicitFeatureConfig,
+        PrecomputedCohortFeatures,
+        assemble_explicit_features_from_precomputed,
+    )
+
+    ids = np.array([0, 0, 0, 1, 2, 3, 4, 5])
+    patients = [Counter(alpha=1, singleton=6), Counter(alpha=1, beta=1), Counter(beta=1),
+                Counter(), Counter(), Counter()]
+    queries = [Counter(alpha=1, beta=1, singleton=4), Counter(singleton=1)]
+    n = len(ids)
+    pre = PrecomputedCohortFeatures(
+        x_struct=torch.empty(n + 2, 0), x_nadir_peak=None, code_raw=None, lex_raw=None,
+        sb_all=None, sb_latest=None, note_ngrams=[patients[i] for i in ids] + queries,
+    )
+    cfg = ExplicitFeatureConfig(sent_km_k=0, num_km_k=0, lex_svd_dim=0, lex_tfidf_dim=3)
+    x, q, names = assemble_explicit_features_from_precomputed(
+        pre, 0, n, n, n + 2, cfg, include_struct=False, bootstrap_rows=ids,
+    )
+    assert set(names) == {"tfidf:alpha", "tfidf:beta", "tfidf_pad_0"}
+    assert not q[1].any()
+    torch.testing.assert_close(x[3], q[0])
+    # Two distinct patients per term, but four vs two draws for IDF.
+    ratio = q[0, names.index("tfidf:alpha")] / q[0, names.index("tfidf:beta")]
+    assert ratio.item() == pytest.approx((1 + np.log(9 / 5)) / (1 + np.log(9 / 3)))
+
+
+def test_tfidf_empty_vocabulary_never_falls_back_to_singleton_terms():
+    for ids in (None, np.array([8, 8, 8, 3])):
+        ctx = [Counter(a=1), Counter(b=1)] if ids is None else [Counter(a=1)] * 3 + [Counter(b=1)]
+        c, q, names = extract_dedup_tfidf_features(
+            ctx, [Counter(a=2)], "cpu", max_cols=2, bootstrap_rows=ids,
+        )
+        assert not c.any() and not q.any()
+        assert names == ["tfidf_pad_0", "tfidf_pad_1"]
+    for invalid in ([0], [-1, 0], [0.1, 1.0]):
+        with pytest.raises(ValueError, match="index per context"):
+            extract_dedup_tfidf_features([Counter(), Counter()], [], "cpu", bootstrap_rows=invalid)
+
+
+def test_cached_tfidf_also_rejects_singletons_and_query_support():
+    from oci.longitudinal.note_numbers import project_dedup_tfidf_from_dense
+    from oci.longitudinal.rich_cache import tfidf_from_term_counts
+
+    # Term 0 appears repeatedly in one context chart and in both queries.
+    # Only a second context patient could qualify it.
+    ctx = torch.tensor([[5., 0.], [0., 1.], [0., 0.]])
+    query = torch.tensor([[1., 0.], [1., 1.]])
+
+    def triples(x):
+        rows, cols = x.nonzero(as_tuple=True)
+        return rows.numpy(), cols.numpy(), x[rows, cols].numpy()
+
+    for c, q in (
+        project_dedup_tfidf_from_dense(ctx, query, max_cols=4),
+        tfidf_from_term_counts(triples(ctx), triples(query), 3, 2, np.arange(2), "cpu", max_cols=4),
+    ):
+        assert c.shape == (3, 4) and q.shape == (2, 4)
+        assert not c.any() and not q.any()

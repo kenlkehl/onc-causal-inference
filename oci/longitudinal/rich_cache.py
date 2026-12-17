@@ -693,8 +693,6 @@ def tfidf_from_term_counts(
     hi_df = max(lo_df, math.floor(max_df_frac * n_ctx))
     elig = np.flatnonzero((df >= lo_df) & (df <= hi_df))
     if not len(elig):
-        elig = np.flatnonzero(df >= 1)
-    if not len(elig):
         return (torch.zeros((n_ctx, max_cols), device=device), torch.zeros((n_q, max_cols), device=device))
     order = np.lexsort((alpha_rank[elig], -tf_tot[elig]))
     vocab_ids = elig[order][: max(int(cand_vocab), int(max_cols))]

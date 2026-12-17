@@ -289,8 +289,9 @@ def test_checkpoint_uses_recorded_estimand_even_with_both_embeddings(tmp_path):
         loaded.check_outcome_type("rmst")
 
 
-def test_multimodal_checkpoint_rejects_untrained_log_hr_on_both_paths(tmp_path):
+def test_multimodal_checkpoint_rejects_untrained_log_hr_on_both_paths(tmp_path, monkeypatch):
     from oci.longitudinal import multimodal_pfn as mm
+    from oci.longitudinal import multimodal_predict as predict
     from tests.test_multi_outcome_and_hints import _make_mm_checkpoint
 
     run, model, _ = _make_mm_checkpoint(tmp_path, rmst=True)
@@ -305,6 +306,31 @@ def test_multimodal_checkpoint_rejects_untrained_log_hr_on_both_paths(tmp_path):
     with pytest.raises(ValueError, match="trained for RMST"):
         restored._condition_and_query_hybrid(x, z, arm, time, x[:2], z[:2], **args)
     restored.tabular_head.check_outcome_type("rmst")
+    monkeypatch.setattr(predict, "_read_inputs", lambda *a, **kw: pytest.fail("premature Parquet read"))
+    monkeypatch.setattr(mm, "_load_frozen_backbone", lambda *a: pytest.fail("premature backbone load"))
+    with pytest.raises(ValueError, match="trained for RMST"):
+        predict.predict_multimodal(
+            run, "context", "queries", tmp_path / "out", device="cpu", outcome_type="tte",
+        )
+
+
+def test_stream_b_notes_only_excludes_hidden_events_from_censoring():
+    from oci.longitudinal.multimodal_pfn import (
+        _record_censor_score,
+        _stream_b_visibility,
+    )
+
+    rows = [{"notes": [{}], "labs": [{}] * i} for i in range(6)]
+    for prob in (0., .4, 1.):
+        notes_only, feeds = _stream_b_visibility("multimodal", {}, prob, 17, 10, 4)
+        assert notes_only == (np.random.default_rng([17, 10, 4, 104729]).random() < prob)
+        score = _record_censor_score(rows, 4, feeds)
+        if notes_only:
+            np.testing.assert_array_equal(score, np.zeros(len(rows)))
+        else:
+            assert score[:4].std() == pytest.approx(1)
+    prov = {"notes_only": False, "active_modalities": ["labs"]}
+    assert _stream_b_visibility("multimodal_presence", prov, 1., 17, 10, 4) == (False, ["labs"])
 
 
 def test_rmst_conditional_working_time_with_correct_ph_score_and_no_events():
