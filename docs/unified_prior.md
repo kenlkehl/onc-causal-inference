@@ -1,7 +1,7 @@
 # A shared study generator for the causal PFN
 
 The `SparseTabularCausalPFN` and `MultimodalTabularPFN` training presets
-both read the [unified prior](../benchmarks/prior_rounds/library/unified_v2.json).
+both read the [unified prior](../benchmarks/prior_rounds/library/unified_v3.json).
 The two names ending in `_unified` use the same starting distribution.
 A prior specifies how likely different data-generating mechanisms are during
 training. These probabilities are design choices for experiments. They do
@@ -90,6 +90,50 @@ with one structural predictor in 204 and two in 155. Overall, 572 eligible
 studies (40.8%) used one or two predictors. To tune this behavior, copy
 the starting JSON, edit the two controls and supply `--prior-library PATH`.
 
+## Treatment rates and untreated event risks
+
+The probability of receiving treatment and the probability of an event
+without treatment are distinct quantities. The generator independently
+chooses a study-wide mean for treatment assignment across all endpoints
+and a baseline risk regime for binary outcomes. The probabilities below
+are controlled by `rate_tails` in the prior and stay fixed during teaching.
+
+| Draw | Treatment probability, averaged over patients | Untreated binary event probability, averaged over patients |
+|---|---|---|
+| Ordinary, 80% | Uniform from 12% to 88% | Random logistic intercept, slope and risk margin |
+| Low, 10% | 1% to 12% | 1% to 12% |
+| High, 10% | 88% to 99% | 88% to 99% |
+
+For each low or high draw, the rarer probability is log-uniform over
+`minority_range`. For example, a draw of 0.03 corresponds to a study mean
+of 3% or 97%. The intercept is calibrated on pretreatment variables.
+Patients can have probabilities outside the range of the study means.
+Randomized studies use one assignment probability for all patients.
+
+For treatment, the lower bound on the rarer probability rises to at
+least `min_expected_arm / N` (default 8 divided by the total patient count).
+If this leaves no interval the study uses ordinary assignment and records
+`size_limited`. This safeguards the expected count for the tail draw
+across the full cohort. Realized counts can be smaller, especially within
+subgroups or the context subset. Observed labels never trigger resampling.
+Rare outcomes can include arms with no events.
+
+For a binary risk tail the generator limits the risk margin to half the
+rarer probability. It refits the intercept at every signal-strength retry
+to preserve the targeted untreated mean. This leaves room for variation
+even in studies with very high or low baseline risk. Impossible absolute
+effects can still require contraction of the treatment function.
+
+The audit's `rates` section distinguishes study means from patient
+probabilities and reports the observed smaller treatment arm. See
+`cells.propensity/low`, `cells.propensity/high` and the corresponding
+`binary_baseline` entries for signal strength and missed floors.
+The episode metadata include `target_prevalence`, `propensity_band` and,
+for binary outcomes, `binary_baseline_band` and `target_baseline_risk`.
+An ordinary binary draw has no target mean. The v1 and v2 JSON files omit
+`rate_tails` and reproduce the original draws. Checkpoint resumption also
+requires the original generator source hashes.
+
 ## Keeping meaningful signal
 
 The simulator checks **patient-level oracle variation** before sampling
@@ -108,6 +152,14 @@ on their respective axes.
 | Continuous treatment effect in noise units | 0.150 | 0.500 |
 | SD of untreated RMST as a fraction of the horizon | 0.040 | 0.100 |
 | RMST treatment effect as a fraction of the horizon | 0.012 | 0.040 |
+
+The table gives ordinary floors. On a treatment tail, multiply the
+propensity floor by the rarer treatment probability divided by the upper
+end of `minority_range`. On a binary risk tail, use the analogous untreated
+outcome factor for the baseline and effect floors. For example, at 3% risk
+with a 12% upper end, the regular untreated risk SD floor is 0.0125.
+This reduces pressure to create extreme coefficients to clear an absolute
+threshold. The effective floor and any scale adjustment are in `meta.signals`.
 
 The treatment check uses the SD of the absolute-scale patient contrasts for
 a varying coefficient and the magnitude of the mean contrast for a constant
@@ -349,9 +401,11 @@ grammar-specific optimizer remains available for its original schema.
 
 ### Fixed versus adaptive CPU pilot
 
-Three matched pairs used training seeds 42, 117 and 231. Use the
+Three matched pairs used the [v2 prior](../benchmarks/prior_rounds/library/unified_v2.json)
+and training seeds 42, 117 and 231. Use the
 `--adaptive-pilot` command above with `--context 128 --query 48 --blocks 24
---seed 50551`, each training seed and fresh paths. The table averages
+--seed 50551`, specify v2 via `--candidate-prior` and use each training seed
+with fresh paths. The table averages
 patient-level treatment-effect RMSE across the three runs per method.
 The constant comparator gives each patient the adaptive model's mean
 predicted effect for that study. Binary error is in risk units, continuous

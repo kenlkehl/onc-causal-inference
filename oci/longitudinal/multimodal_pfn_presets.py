@@ -273,7 +273,7 @@ PRESETS["MultimodalTabularPFN"] = {
         "rich_longitudinal_prob": 0.25,
         "rich_longitudinal_documented_prob": 0.25,
         "stream_b_tabular_prob": 0.60,
-        "prior_library": "benchmarks/prior_rounds/library/unified_v2.json",
+        "prior_library": "benchmarks/prior_rounds/library/unified_v3.json",
         "stream_b_library_prob": 1.0,
     },
 }

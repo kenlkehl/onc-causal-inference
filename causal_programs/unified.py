@@ -86,6 +86,9 @@ class UnifiedPrior:
         # means the original unrestricted support distribution.
         if "needle_probability" in raw or "needle_min_width" in raw:
             expected.update(("needle_probability", "needle_min_width"))
+        if "rate_tails" in raw:
+            expected.add("rate_tails")
+            _validate_rate_tails(raw["rate_tails"])
         if set(raw) != expected or raw["schema"] != SCHEMA:
             raise ValueError(f"invalid {SCHEMA} keys {sorted(set(raw) ^ expected)}")
         needle = raw.get("needle_probability", 0.0)
@@ -186,6 +189,51 @@ class UnifiedPrior:
 
 def _rng(seed, slot):
     return np.random.default_rng([int(seed), slot])
+
+
+def _validate_rate_tails(config):
+    probs = ("propensity_probability", "binary_baseline_probability")
+    if not isinstance(config, dict) or set(config) != {
+        *probs,
+        "minority_range",
+        "min_expected_arm",
+    }:
+        raise ValueError("invalid rate_tails settings")
+    if any(not _number(config[k]) or not 0 <= config[k] <= 1 for k in probs):
+        raise ValueError("rate_tails probabilities must be in [0, 1]")
+    interval = config["minority_range"]
+    if not (
+        isinstance(interval, list)
+        and len(interval) == 2
+        and all(map(_number, interval))
+        and 0.001 <= interval[0] < interval[1] < 0.5
+    ):
+        raise ValueError("rate_tails minority_range requires 0.001 <= low < high < 0.5")
+    if not _integer(config["min_expected_arm"]):
+        raise ValueError("rate_tails min_expected_arm must be a positive integer")
+
+
+def _tail_target(prior, seed, axis, n):
+    """Sample a marginal probability before observing treatments or outcomes.
+
+    Separate streams keep the two tails independent of each other, the effect
+    mechanism and ordinary draws. Return the relative scale for signal floors.
+    """
+    config = prior.raw.get("rate_tails")
+    if not config:
+        return None, "ordinary", 1.0
+    rng = _rng(seed, {"propensity": 33, "binary_baseline": 34}[axis])
+    if rng.random() >= config[axis + "_probability"]:
+        return None, "ordinary", 1.0
+    low, high = config["minority_range"]
+    if axis == "propensity":
+        low = max(low, config["min_expected_arm"] / n)
+        if low >= high:
+            return None, "size_limited", 1.0
+    rate = float(np.exp(rng.uniform(np.log(low), np.log(high))))
+    if rng.random() < 0.5:
+        return rate, "low", rate / high
+    return 1.0 - rate, "high", rate / high
 
 
 def _log_integer(rng, lo, hi):
@@ -333,7 +381,18 @@ class Mechanism:
     meta: dict
 
 
-def _calibrate(prior, seed, slot, key, draw, *, constant=False, exempt=False, unit=1.0):
+def _calibrate(
+    prior,
+    seed,
+    slot,
+    key,
+    draw,
+    *,
+    constant=False,
+    exempt=False,
+    unit=1.0,
+    floor_scale=1.0,
+):
     """Calibrate on oracle vectors before drawing any facts, never on sampled outcomes.
 
     Keep the study, operator support, endpoint and scale even if the requested
@@ -343,6 +402,9 @@ def _calibrate(prior, seed, slot, key, draw, *, constant=False, exempt=False, un
     floor = dict(zip(("regular", "strong"), prior.raw["signal_floors"][key])).get(
         band, 0.0
     )
+    # Fixed absolute floors would force extreme slopes for rare treatment
+    # or events. Express the tail floor relative to the rarer category.
+    floor *= floor_scale
     best = None
     for attempt in range(prior.raw["max_attempts"]):
         values, payload = draw(attempt, band)
@@ -352,7 +414,7 @@ def _calibrate(prior, seed, slot, key, draw, *, constant=False, exempt=False, un
         if signal >= floor:
             break
     value, payload = best
-    return payload, {
+    info = {
         "band": band,
         "floor": floor,
         "value": value,
@@ -360,6 +422,9 @@ def _calibrate(prior, seed, slot, key, draw, *, constant=False, exempt=False, un
         "missed": value < floor,
         "metric": "absolute_mean" if constant else "sd",
     }
+    if floor_scale != 1.0:
+        info["floor_scale"] = floor_scale
+    return payload, info
 
 
 def _gain(attempt, band):
@@ -385,6 +450,9 @@ def draw_mechanism(prior, seed, x, *, effect=None, table_width=None):
     randomized = design.random() < prior.raw["randomized_probability"]
     randomized_draw = randomized
     prevalence = design.uniform(*prior.raw["propensity_range"])
+    target, rate_band, floor_scale = _tail_target(prior, seed, "propensity", len(x))
+    if target is not None:
+        prevalence = target
     strength = design.uniform(*prior.raw["assignment_strength"])
     kind = prior.choose("effects", _rng(seed, 11)) if effect is None else effect
     if kind not in _WEIGHTS["effects"]:
@@ -413,7 +481,13 @@ def draw_mechanism(prior, seed, x, *, effect=None, table_width=None):
         return prob, (prob, gain)
 
     (propensity, strength), prop_info = _calibrate(
-        prior, seed, 19, "propensity", assign, exempt=randomized
+        prior,
+        seed,
+        19,
+        "propensity",
+        assign,
+        exempt=randomized,
+        floor_scale=floor_scale,
     )
     t = (_rng(seed, 18).random(len(x)) < propensity).astype(np.float32)
     flags = np.zeros((3, x.shape[1]), dtype=bool)
@@ -450,6 +524,8 @@ def draw_mechanism(prior, seed, x, *, effect=None, table_width=None):
         "n_mod": int((roles == 4).sum()),
         "n_dual": int((roles == 5).sum()),
     }
+    if "rate_tails" in prior.raw:
+        meta["propensity_band"] = rate_band
     return Mechanism(int(seed), prior, prognostic, modifier, t, propensity, roles, meta)
 
 
@@ -514,13 +590,26 @@ def render(m, outcome_type, *, binary_scale=None, censor_score=None):
     rng, noise = _rng(m.seed, 20), _rng(m.seed, 21)
     out = {"t": m.t, "true_propensity": m.propensity.astype(np.float32), "meta": meta}
     unit = 1.0
+    risk_target, floor_scale = None, 1.0
     if outcome_type == "binary":
         scale = binary_scale or prior.choose("binary_scales", _rng(m.seed, 22))
         meta.update(treatment_scale=scale, scale="probability")
         intercept, slope = rng.uniform(-2.3, 2.3), rng.uniform(0.2, 1.35)
         # A random risk range leaves headroom for either treatment direction.
         # Draw it independently of effect size, link and modifier support.
-        margin = rng.uniform(*prior.raw["binary_margin"])
+        risk_target, rate_band, floor_scale = _tail_target(
+            prior, m.seed, "binary_baseline", n
+        )
+        if "rate_tails" in prior.raw:
+            meta.update(
+                binary_baseline_band=rate_band, target_baseline_risk=risk_target
+            )
+        low, high = prior.raw["binary_margin"]
+        if risk_target is not None:
+            # Leave room on both sides of the target for patient variation.
+            high = min(high, 0.5 * min(risk_target, 1.0 - risk_target))
+            low = min(low, high)
+        margin = rng.uniform(low, high)
         meta["risk_margin"] = float(margin)
     elif outcome_type == "continuous":
         unit = np.exp(rng.uniform(-1.6, 2.8))
@@ -555,7 +644,12 @@ def render(m, outcome_type, *, binary_scale=None, censor_score=None):
         gain = _gain(attempt, band)
         eta = min(1.45, slope * gain) * m.baseline
         if outcome_type == "binary":
-            p0 = margin + (1.0 - 2.0 * margin) * expit(intercept / max(1.0, gain) + eta)
+            span = 1.0 - 2.0 * margin
+            if risk_target is None:
+                p0 = margin + span * expit(intercept / max(1.0, gain) + eta)
+            else:
+                # Refit the intercept after each slope retry, using only X.
+                p0 = margin + span * _mean_logistic(eta, (risk_target - margin) / span)
         elif outcome_type == "continuous":
             p0 = (intercept + slope * gain * m.baseline) * unit
         else:
@@ -570,6 +664,7 @@ def render(m, outcome_type, *, binary_scale=None, censor_score=None):
         control,
         unit=unit,
         exempt=meta["flat_baseline"],
+        floor_scale=floor_scale,
     )
 
     def contrast(attempt, band):
@@ -597,6 +692,7 @@ def render(m, outcome_type, *, binary_scale=None, censor_score=None):
         unit=unit,
         constant=meta["structural_constant"],
         exempt=meta["effect_structure"] == "zero",
+        floor_scale=floor_scale,
     )
     meta["signals"] = {
         "propensity": meta.pop("assignment_signal"),

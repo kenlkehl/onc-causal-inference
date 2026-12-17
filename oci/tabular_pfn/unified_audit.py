@@ -28,6 +28,39 @@ def _quantiles(values):
     )
 
 
+def _rate_summary(rows):
+    """Keep marginal rates distinct from extreme probabilities within a study."""
+    if not rows:
+        return {"studies": 0}
+    means = np.array([r["mean"] for r in rows])
+    return {
+        "studies": len(rows),
+        "draws": dict(Counter(r["band"] for r in rows)),
+        "study_means": {
+            **_quantiles(means.tolist()),
+            "minimum": float(means.min()),
+            "maximum": float(means.max()),
+            "below_05": int((means < 0.05).sum()),
+            "below_10": int((means < 0.10).sum()),
+            "above_90": int((means > 0.90).sum()),
+            "above_95": int((means > 0.95).sum()),
+        },
+        "patients": {
+            k: sum(r[k] for r in rows) for k in ("total", "below_05", "above_95")
+        },
+    }
+
+
+def _rates(band, probabilities):
+    return {
+        "band": band,
+        "mean": float(np.mean(probabilities, dtype=np.float64)),
+        "total": len(probabilities),
+        "below_05": int((probabilities < 0.05).sum()),
+        "above_95": int((probabilities > 0.95).sum()),
+    }
+
+
 def _describe(rows):
     one_unit = len({m["outcome_type"] for m in rows}) == 1
     signals = {}
@@ -93,9 +126,19 @@ def profile(prior, *, studies, patients, seed, single_draws):
         raise ValueError("invalid audit dimensions")
     cells = defaultdict(list)
     operators = Counter()
+    assignment_rates, untreated_rates, smaller_arms = [], [], []
     for i in range(studies):
         ep = sample_tabular_study(seed + 2 * i, patients, prior=prior)
         m = ep["meta"]
+        assignment = m.get("propensity_band", "ordinary")
+        cells["propensity/" + assignment].append(m)
+        assignment_rates.append(_rates(assignment, ep["true_propensity"]))
+        treated = int(ep["t"].sum())
+        smaller_arms.append(min(treated, len(ep["t"]) - treated))
+        if m["outcome_type"] == "binary":
+            baseline = m.get("binary_baseline_band", "ordinary")
+            cells["binary_baseline/" + baseline].append(m)
+            untreated_rates.append(_rates(baseline, ep["true_y0"]))
         if m["needle_eligible"]:
             cells["wide/needle" if m["needle"] else "wide/ordinary"].append(m)
         for group in m["operators"].values():
@@ -149,6 +192,16 @@ def profile(prior, *, studies, patients, seed, single_draws):
             "rmst": prior.survival_outcome_prob,
         },
         "operators": dict(operators),
+        "rates": {
+            "treatment": _rate_summary(assignment_rates),
+            "binary_untreated": _rate_summary(untreated_rates),
+            "observed_smaller_arm": {
+                **_quantiles(smaller_arms),
+                "minimum": min(smaller_arms),
+                "empty": smaller_arms.count(0),
+                "below_10": sum(n < 10 for n in smaller_arms),
+            },
+        },
         "cells": {k: _describe(v) for k, v in cells.items()},
         "single_nonzero": {
             "studies": sum(signatures.values()),

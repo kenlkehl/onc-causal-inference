@@ -7,7 +7,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from causal_programs.unified import binary_arms, draw_mechanism, render
+from causal_programs.unified import UnifiedPrior, binary_arms, draw_mechanism, render
 from oci.tabular_pfn.presets import get_preset
 from oci.tabular_pfn.prior import (
     PriorConfig,
@@ -29,6 +29,98 @@ LIB = load_library(PRIOR.library_path)
 BINARY = replace(PRIOR, continuous_outcome_prob=0.0, survival_outcome_prob=0.0)
 CONTINUOUS = replace(BINARY, continuous_outcome_prob=1.0)
 RMST = replace(BINARY, survival_outcome_prob=1.0)
+
+
+def _tail_prior(**changes):
+    config = {**LIB.raw["rate_tails"], **changes}
+    return UnifiedPrior.parse({**LIB.raw, "rate_tails": config}, LIB.path, "test")
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"minority_range": [0, 0.12]},
+        {"minority_range": [0.1, 0.05]},
+        {"minority_range": [0.1, 0.5]},
+        {"min_expected_arm": 0},
+        {"binary_baseline_probability": 1.1},
+        {"propensity_probability": -0.1},
+        {"unknown": 1},
+    ],
+)
+def test_invalid_rate_tails(bad):
+    with pytest.raises(ValueError, match="rate_tails"):
+        _tail_prior(**bad)
+
+
+def test_rate_tails_independent_and_legacy_replay():
+    old = load_library(LIB.path.with_name("unified_v2.json"))
+    x = np.random.default_rng(18).normal(size=(512, 8))
+    disabled = _tail_prior(propensity_probability=0, binary_baseline_probability=0)
+    assignment = _tail_prior(propensity_probability=1, binary_baseline_probability=0)
+    outcomes = _tail_prior(propensity_probability=0, binary_baseline_probability=1)
+    for seed in range(10):
+        ref, same, tx, risk = [
+            render(draw_mechanism(lib, seed, x), "binary")
+            for lib in (old, disabled, assignment, outcomes)
+        ]
+        for key in ("t", "y", "true_propensity", "true_y0", "true_y1", "true_ite"):
+            np.testing.assert_array_equal(same[key], ref[key])
+        for key in ("true_y0", "true_y1", "true_ite"):
+            np.testing.assert_array_equal(tx[key], ref[key])
+        for key in ("t", "true_propensity"):
+            np.testing.assert_array_equal(risk[key], ref[key])
+        assert "propensity_band" not in ref["meta"]
+        assert "binary_baseline_band" not in ref["meta"]
+
+
+def test_tail_targets_survive_retries_and_do_not_select_on_labels():
+    both = _tail_prior(propensity_probability=1, binary_baseline_probability=1)
+    x = np.random.default_rng(17).normal(size=(1024, 5))
+    pairs = set()
+    retries = Counter()
+    for seed in range(48):
+        m = draw_mechanism(both, seed, x)
+        e = render(m, "binary")
+        info = e["meta"]
+        pairs.add((info["propensity_band"], info["binary_baseline_band"]))
+        for key, band, target in (
+            ("true_propensity", "propensity_band", "target_prevalence"),
+            ("true_y0", "binary_baseline_band", "target_baseline_risk"),
+        ):
+            rate = info[target]
+            assert 0.01 <= min(rate, 1 - rate) <= 0.12
+            assert info[band] == ("low" if rate < 0.5 else "high")
+            assert np.mean(e[key]) == pytest.approx(rate, abs=2e-7)
+        assert np.all((e["true_y1"] > 0) & (e["true_y1"] < 1))
+        for axis, signal in info["signals"].items():
+            retries[axis] += signal["attempts"] > 1
+            assert signal["missed"] == (signal["value"] < signal["floor"])
+        # The treatment labels follow the original independent Bernoulli draw.
+        u = np.random.default_rng([seed, 18]).random(len(x))
+        np.testing.assert_array_equal(m.t, u < m.propensity)
+        if info["randomized"]:
+            assert np.ptp(m.propensity) == 0
+    assert len(pairs) == 4
+    assert retries["baseline"] and retries["propensity"]
+
+
+def test_small_sample_tail_budget_and_audit():
+    forced = _tail_prior(propensity_probability=1)
+    for n in (48, 128):
+        m = draw_mechanism(forced, 27, np.arange(n)[:, None])
+        if n == 48:
+            assert m.meta["propensity_band"] == "size_limited"
+            assert 0.12 <= m.propensity.mean() <= 0.88
+        else:
+            assert min(m.propensity.sum(), (1 - m.propensity).sum()) >= 8
+    audit = profile(BINARY, studies=40, patients=256, seed=42, single_draws=0)
+    for key in ("treatment", "binary_untreated"):
+        rates = audit["rates"][key]
+        assert rates["patients"]["total"] == 40 * 256
+        assert sum(rates["draws"].values()) == 40
+        assert rates["draws"]["low"] > 0 and rates["draws"]["high"] > 0
+    assert audit["rates"]["observed_smaller_arm"]["empty"] == 0
 
 
 def test_schema_and_provenance(tmp_path):

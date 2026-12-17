@@ -6,7 +6,7 @@ from typing import Any
 import numpy as np
 from scipy.special import ndtri
 
-UNIFIED_LIBRARY = "benchmarks/prior_rounds/library/unified_v2.json"
+UNIFIED_LIBRARY = "benchmarks/prior_rounds/library/unified_v3.json"
 
 ROLE_NAMES = (
     "noise",
