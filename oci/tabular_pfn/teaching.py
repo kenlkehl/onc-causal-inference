@@ -1,9 +1,8 @@
 """Online, constrained score-function learning of the tabular study distribution.
 
-One action is the entire optimizer batch. The local reward is improvement
-on independent teaching examples after the student's real AdamW update.
-The learner conditions on the current student and optimizer state. It does
-not differentiate the trajectory back to earlier rounds.
+Each window aggregates actions from several optimizer steps. The local
+reward measures progress on a fixed panel across those steps. Momentum and
+interactions between studies limit the attribution to individual actions.
 """
 
 from __future__ import annotations
@@ -138,12 +137,14 @@ def choices(meta):
 
 def reward(before, after, hard_fraction):
     """Bounded adversary over cases *within* an endpoint. Freeze weights before the update."""
-    difficulty = before + 1e-4
-    uniform = (1.0 - hard_fraction) / before.shape[1]
-    weights = uniform + hard_fraction * difficulty / difficulty.sum(
-        axis=1, keepdims=True
-    )
-    change = np.log(difficulty) - np.log(after + 1e-4)
+    difficulty = np.asarray(before, float)
+    total = difficulty.sum(axis=1, keepdims=True)
+    uniform = np.full_like(difficulty, 1.0 / before.shape[1])
+    hard = np.divide(difficulty, total, out=uniform.copy(), where=total > 0)
+    weights = (1.0 - hard_fraction) * uniform + hard_fraction * hard
+    # Normalize absolute progress once per endpoint, never by a nearly
+    # zero case loss. The caller supplies errors in common skill units.
+    change = np.tanh((difficulty - after) / (1.0 + difficulty.mean(1, keepdims=True)))
     return (weights * change).sum(axis=1), weights
 
 
@@ -164,8 +165,15 @@ def panel_reward(before, after, hard_fraction):
     }
     gains, weights = {}, {}
     for name, (metric, subset) in objectives.items():
+        # The true varying-effect variance sets one scale for both halves
+        # of the heterogeneity objective. No extra credit for approaching zero.
+        scale = before["true_variance"][:, varying].mean(axis=1, keepdims=True)
+        if name in ("baseline", "propensity"):
+            scale = 0.25
         gain, weight = reward(
-            before[metric][:, subset], after[metric][:, subset], hard_fraction
+            before[metric][:, subset] / scale,
+            after[metric][:, subset] / scale,
+            hard_fraction,
         )
         gains[name] = gain
         full = np.zeros_like(before[metric])
@@ -180,7 +188,7 @@ def _kl(new, old):
 
 
 def improve(raw, anchor, observations, config):
-    """REINFORCE with a past-only baseline and conservative, simultaneous logit steps.
+    """Window-level REINFORCE with a leave-one-out baseline and a KL budget.
 
     The score for a categorical batch is count minus expected count.
     Keep zero-probability categories off. Shrink noisy gradients and
@@ -195,13 +203,43 @@ def improve(raw, anchor, observations, config):
             [[o["counts"][key][name] for name in probs] for o in observations], float
         )
         scores = counts - counts.sum(1, keepdims=True) * p
-        samples = scores * np.array([o["advantage"] for o in observations])[:, None]
+        if "endpoint_counts" in observations[0]:
+            # Compare windows within this round and credit the outcome that
+            # generated each action. Leave the current window out of its baseline.
+            samples = np.zeros_like(scores)
+            for endpoint in observations[0]["endpoint_counts"]:
+                c = np.array(
+                    [
+                        [o["endpoint_counts"][endpoint][key][name] for name in probs]
+                        for o in observations
+                    ],
+                    float,
+                )
+                values = np.array(
+                    [o["endpoint_rewards"][endpoint] for o in observations]
+                )
+                baseline = (values.sum() - values) / (len(values) - 1)
+                samples += (c - c.sum(1, keepdims=True) * p) * (values - baseline)[
+                    :, None
+                ]
+        else:
+            samples = scores * np.array([o["advantage"] for o in observations])[:, None]
         gradient = samples.mean(0)
         error = samples.std(0, ddof=1) / math.sqrt(len(samples))
-        z = gradient / np.maximum(error, 1e-12)
-        direction = np.sign(z) * np.clip(abs(z) - config.min_signal, 0.0, 2.0)
+        # On the active simplex, diag(p) - p p' maps the natural
+        # direction g/p to g when the score sums to zero. Shrink the whole
+        # axis together so differences between categories are preserved.
+        active = p > 0
+        inv = np.divide(1.0, p, out=np.zeros_like(p), where=active)
+        magnitude = math.sqrt(float((gradient**2) @ inv))
+        noise = math.sqrt(float((error**2) @ inv))
+        ratio = magnitude / max(noise, 1e-12)
+        direction = gradient * inv
+        direction *= np.clip(ratio - config.min_signal, 0.0, 2.0) / max(
+            magnitude, 1e-12
+        )
         visits = counts.sum(0)
-        if (visits[p > 0] < config.min_visits).any():
+        if (visits[active] < config.min_visits).any():
             direction[:] = 0.0
         moves[key] = direction
         report[key] = {
@@ -209,6 +247,7 @@ def improve(raw, anchor, observations, config):
             "counts": visits.astype(int).tolist(),
             "gradient": gradient.tolist(),
             "step_standard_error": error.tolist(),
+            "axis_signal_to_noise": ratio,
             "direction": direction.tolist(),
         }
     for attempt in range(32):
@@ -223,7 +262,9 @@ def improve(raw, anchor, observations, config):
                 continue
             # Reserve at least the anchor fraction of each initial probability.
             # Project the free mass so a category on its floor can recover.
-            scaled = p * np.exp(change - change.max())
+            scaled = np.zeros_like(p)
+            active = p > 0
+            scaled[active] = p[active] * np.exp(change[active] - change[active].max())
             floor = config.anchor_fraction * base
             free = np.maximum(scaled / scaled.sum() - floor, 0.0)
             q = floor + (1.0 - config.anchor_fraction) * free / max(free.sum(), 1e-15)
@@ -285,7 +326,7 @@ class Teacher:
                 "current": library.raw,
                 "rounds": 0,
                 "observations": [],
-                "baseline": 0.0,
+                "window": None,
             }
         else:
             if any(saved.get(k) != v for k, v in identity.items()):
@@ -328,31 +369,56 @@ class Teacher:
         )
 
     def before(self, model, step, episodes):
-        counts = {(axis, name): 0 for axis, p in self.probs.items() for name in p}
+        # A checkpoint inside a window carries its frozen panel and all prior actions.
+        if (step - 1) % self.config.probe_every == 0:
+            self.state["window"] = {
+                "start": step,
+                "before": {k: v.tolist() for k, v in self.losses(model, step).items()},
+                "actions": {
+                    e: {axis: dict.fromkeys(p, 0) for axis, p in self.probs.items()}
+                    for e in self.endpoints
+                },
+            }
+        window = self.state["window"]
+        if not window or step - window["start"] >= self.config.probe_every:
+            raise ValueError("missing teacher window on resume")
+        counts = {
+            (e, axis, name): 0
+            for e in self.endpoints
+            for axis, p in self.probs.items()
+            for name in p
+        }
         for ep in episodes:
             if ep["meta"]["anchor_replay"]:
                 continue
             for key, label in choices(ep["meta"]).items():
-                counts[key, label] += 1
+                counts[ep["meta"]["outcome_type"], key, label] += 1
         totals = self.group.metrics(self.device, counts, {})
-        batch = {
-            k: {name: totals[k, name] for name in p} for k, p in self.probs.items()
-        }
-        return self.losses(model, step), batch
+        for (e, axis, name), n in totals.items():
+            window["actions"][e][axis][name] += n
+        if not self.probing(step):
+            return None
+        return window
 
     def after(self, model, step, probe):
-        before, batch = probe
+        before = {k: np.asarray(v) for k, v in probe["before"].items()}
+        batch = {
+            k: {name: sum(d[k][name] for d in probe["actions"].values()) for name in p}
+            for k, p in self.probs.items()
+        }
         after = self.losses(model, step)
         components, weights = panel_reward(before, after, self.config.hard_fraction)
         gains = np.mean(list(components.values()), axis=0)
         value = float(gains.mean())
-        baseline = self.state["baseline"]
+        self.state["window"] = None
         self.state["observations"].append(
             {
                 "step": step,
                 "counts": batch,
                 "reward": value,
-                "advantage": value - baseline,
+                "window_start": probe["start"],
+                "endpoint_counts": probe["actions"],
+                "endpoint_rewards": dict(zip(self.endpoints, gains.tolist())),
                 "block": policy_feedback.panel_block(self.config, step),
                 "before": {k: v.tolist() for k, v in before.items()},
                 "after": {k: v.tolist() for k, v in after.items()},
@@ -360,7 +426,6 @@ class Teacher:
                 "component_rewards": {k: v.tolist() for k, v in components.items()},
             }
         )
-        self.state["baseline"] = 0.95 * baseline + 0.05 * value
         metrics = {
             "teacher_reward": value,
             **{f"teacher_{k}_reward": float(v) for k, v in zip(self.endpoints, gains)},

@@ -17,23 +17,14 @@ Architecture overview
   ``StructuredTemporalEncoder`` (labs, vitals, encounters, PROs, and note-numeric
   ``EventTransformer`` modality encoders + presence-enriched ``_SummaryProjector`` + 4-d cross-modal
   inter-event clock ``CrossModalTimeline`` + cross-modal presence summary). A warm-started
-  ``SparseTabularCausalPFN`` head is lightly co-adapted jointly with the temporal encoder on a
-  3-way mixture of:
-    1. Long-note pan-cancer MMAI v23 episodes (``TinyOncBERT``-disjoint ``train_unseen`` split;
-       notes-only and hybrid modes with MCAR and informative/access-collider note thinning).
-    2. Longitudinal multimodal episodes across exhaustive modality subsets of
-       ``{notes, labs, vitals, encounters, pros}`` (including single-modality PROs-only / labs-only
-       and no-PROs), bursty/dropout/access-collider presence dynamics, and diverse nonlinear &
-       interacting causal equations.
-    3. Pure-tabular replay episodes (``oci.tabular_pfn.prior.sample_tabular_study`` matching
-       the initial tabular checkpoint's exact ``PriorConfig`` on ``design_split == "train"``),
-       plus an L2-SP anchor toward the pretrained tabular weights.
-
-  With a prior library (``prior_library``, a ``prior_library_v1`` file), tabular replay draws
-  from it (``PriorConfig.library_path``) and a ``stream_b_library_prob`` fraction of the
-  longitudinal episodes take their treatment and outcome from library programs bound to the
-  episode's modality-identifiable features. ``init_from`` warm-starts every weight (tabular
-  head and temporal encoder) from an earlier Stage-3 checkpoint with a fresh optimizer.
+  ``SparseTabularCausalPFN`` head learns alongside the temporal encoder.
+  The mixed preset draws binary, continuous and direct RMST studies.
+  Stage 3 combines tabular replay with Stream A (cached MMAI v23 notes),
+  Stream B (simulated longitudinal care and informative measurement) and
+  Stream C (cached rich records). The unified prior supplies structural
+  mechanisms to all four paths. The warmup freezes the tabular head and
+  subsequent updates use an L2-SP penalty toward the initial weights.
+  Historical presets retain their own sampling and checkpoint settings.
 """
 
 from __future__ import annotations
@@ -3597,6 +3588,8 @@ def _mixed_episode_worker(job):
             held_out=held_out,
             library=library,
             library_prob=library_prob if library is not None else 0.0,
+            n_ctx=rest[5] if len(rest) > 5 else None,
+            endpoint=rest[6] if len(rest) > 6 else "binary",
             include_conversion_effect=True,
             include_extra_tabular=include_extra_tabular,
             role_hint_prob=role_hint_prob,
@@ -3605,7 +3598,7 @@ def _mixed_episode_worker(job):
     if kind == "tabular":
         _, seed, n_ctx, n_q, num_features, prior_dict = job
         prior = PriorConfig(**prior_dict)
-        ep = sample_tabular_study(seed, n_ctx + n_q, num_features=num_features, prior=prior)
+        ep = sample_tabular_study(seed, n_ctx + n_q, n_ctx=n_ctx, num_features=num_features, prior=prior)
         return "tabular", ep, {"n_ctx": n_ctx, "n_q": n_q, "p": int(ep["X"].shape[1])}
     raise ValueError(f"Unknown mixed episode kind: {kind!r}")
 
@@ -3879,6 +3872,26 @@ def _stream_b_visibility(kind, prov, notes_only_prob, seed, step, micro_idx):
     return False, prov.get("active_modalities")
 
 
+def _stream_b_hints(prov, n_ctx, probability, outcome, converted=None):
+    """Build hints on the converted role scale and only from usable context columns."""
+    from oci.tabular_pfn.outcomes import sample_training_role_hints
+    if not probability or "extra_tabular_roles" not in prov:
+        return None
+    roles = prov["extra_tabular_roles"]
+    meta = converted["meta"] if converted is not None else prov
+    homogeneous = (meta.get("rmst", {}).get("effect_structure") in ("zero", "homogeneous")
+                   if outcome == "rmst" else meta.get("is_structural_constant", False))
+    if homogeneous:
+        roles = prov["extra_tabular_baseline_roles"]
+    return sample_training_role_hints(roles, np.random.default_rng(prov["role_hint_seed"]),
+                                      prob=probability, context=prov["extra_tabular"][:n_ctx])
+
+
+def _stream_b_endpoint(prior, seed):
+    from oci.tabular_pfn.prior import sample_outcome_type
+    return sample_outcome_type(prior, np.random.default_rng(seed)) if prior else "binary"
+
+
 def _record_censor_score(rows, n_ctx=None, active_modalities=None):
     """Use the same visible modalities for all patients, including zero counts."""
     from .record_capture import utilization_censor_score
@@ -3906,6 +3919,8 @@ def evaluate_multimodal_pfn(
     use_informative_presence_stream: bool = False,
     prior: PriorConfig | None = None,
     stream_b_tabular_prob: float = 0.0,
+    unified_prior=None,
+    _legacy_presence=False,
 ) -> dict:
     """Evaluate ``MultimodalTabularPFN`` on held-out longitudinal studies.
 
@@ -3948,6 +3963,13 @@ def evaluate_multimodal_pfn(
     eval_tab_prob = float(stream_b_tabular_prob) if use_informative_presence_stream else 0.0
     dev = model.centers.device
 
+    if not _legacy_presence and unified_prior is None and prior and prior.library_path:
+        from oci.tabular_pfn.program_prior import load_library, UnifiedPrior
+        candidate = load_library(prior.library_path)
+        if isinstance(candidate, UnifiedPrior):
+            unified_prior = candidate
+    ref = (str(unified_prior.path), unified_prior.sha256) if unified_prior is not None else None
+
     def _eval_jobs():
         for step in range(1, studies + 1):
             design = _select_episode_design(seed, step, True, designs)
@@ -3956,7 +3978,7 @@ def evaluate_multimodal_pfn(
                     eval_tab_prob > 0.0
                     and float(np.random.default_rng([seed, step, 0x544142]).random()) < eval_tab_prob
                 )
-                if inc_tab or eval_role_hint_prob > 0.0:
+                if ref or inc_tab or eval_role_hint_prob > 0.0:
                     job = (
                         "multimodal_presence",
                         design,
@@ -3966,10 +3988,12 @@ def evaluate_multimodal_pfn(
                         0,
                         pbank_str,
                         True,
-                        None,
-                        0.0,
+                        ref,
+                        float(ref is not None),
                         inc_tab,
                         eval_role_hint_prob,
+                        context_size,
+                        _stream_b_endpoint(prior, [seed, step, 524287]),
                     )
                 else:
                     job = (
@@ -4009,6 +4033,7 @@ def evaluate_multimodal_pfn(
     ) as prefetcher:
         for done_idx in range(1, studies + 1):
             step_meta, _, rows, prov = prefetcher.next_item()
+            conv = None
             ep_otype = str(prov.get("outcome_type", "binary"))
             ep_t_ctx = ep_y_ctx = ep_ev_ctx = None
             truth_override = None
@@ -4115,7 +4140,7 @@ def evaluate_multimodal_pfn(
 
             et_all = prov.get("extra_tabular")
             et_m_all = prov.get("extra_tabular_M")
-            et_rh = prov.get("extra_tabular_role_hints") if eval_role_hint_prob > 0.0 else None
+            et_rh = _stream_b_hints(prov, context_size, eval_role_hint_prob, ep_otype, conv)
             rec = _score_multimodal_pfn_episode(
                 model,
                 rows,
@@ -4186,6 +4211,14 @@ def evaluate_multimodal_pfn(
         }
     if was_training:
         model.train()
+    if ref and use_informative_presence_stream:
+        result["mechanism_source"] = unified_prior.name
+        result["legacy_presence"] = evaluate_multimodal_pfn(
+            model, seed=seed, studies=studies, context_size=context_size, query_size=query_size,
+            bank=bank, precision=precision, num_workers=num_workers, max_inflight=max_inflight,
+            paraphrase_bank_path=paraphrase_bank_path, purpose=purpose, use_informative_presence_stream=True,
+            prior=prior, stream_b_tabular_prob=stream_b_tabular_prob, _legacy_presence=True,
+        )
     return result
 
 
@@ -5105,6 +5138,7 @@ def train_multimodal_pfn(
                 notes_only_prob=v23_notes_only_prob,
                 prior=prior,
                 unmeasured_conf_sign=v23_unmeasured_conf_sign,
+                precision=precision, unified_prior=unified_prior,
                 **_v23_rich_kwargs(model.feature_cfg, v23_shift_gaps, host_note_stream=host_note_stream),
             )
             source = "v23"
@@ -5160,6 +5194,7 @@ def train_multimodal_pfn(
                 max_inflight=eval_inflight,
                 paraphrase_bank_path=pbank_local,
                 use_informative_presence_stream=use_informative_presence_stream,
+                **({"unified_prior": unified_prior} if unified_prior is not None else {}),
                 **eval_mm_extra,
             )
             _release_host_memory()
@@ -5207,6 +5242,7 @@ def train_multimodal_pfn(
                 notes_only_prob=v23_notes_only_prob,
                 prior=prior,
                 unmeasured_conf_sign=v23_unmeasured_conf_sign,
+                precision=precision, unified_prior=unified_prior,
                 **_v23_rich_kwargs(model.feature_cfg, v23_shift_gaps, host_note_stream=host_note_stream),
             )
             _release_host_memory()
@@ -5453,8 +5489,10 @@ def train_multimodal_pfn(
                                 float(stream_b_library_prob),
                                 inc_tab,
                                 sb_rh_prob,
+                                n_ctx_ep,
+                                _stream_b_endpoint(prior, [seed, step, micro_idx, 524287]),
                             )
-                            if (inc_tab or sb_rh_prob > 0.0)
+                            if (stream_b_library_ref or inc_tab or sb_rh_prob > 0.0)
                             else (
                                 "multimodal_presence",
                                 design,
@@ -5730,6 +5768,7 @@ def train_multimodal_pfn(
                     mm_notes_only, visible_feeds = _stream_b_visibility(
                         kind, prov, multimodal_notes_only_prob, seed, step, micro_idx,
                     )
+                    conv = None
                     mm_otype = str(prov.get("outcome_type", "binary"))
                     mm_t_ctx: torch.Tensor | None = None
                     mm_y_ctx: torch.Tensor | None = None
@@ -5857,7 +5896,7 @@ def train_multimodal_pfn(
                     mm_et_all = prov.get("extra_tabular")
                     mm_et_m_all = prov.get("extra_tabular_M")
                     mm_rh = (
-                        prov.get("extra_tabular_role_hints")
+                        _stream_b_hints(prov, n_ctx_ep, prior.role_hint_prob, mm_otype, conv)
                         if model.tabular_head.cfg.enable_role_hints
                         else None
                     )
@@ -6846,6 +6885,8 @@ def _dispatch(args: argparse.Namespace, preset: str | None, group: TrainingGroup
             saved_prior = PriorConfig(**{k: v for k, v in saved["prior"].items() if k in valid_prior_fields})
         saved_settings = saved.get("settings") if isinstance(saved.get("settings"), dict) else {}
         saved_tab_prob = float(saved_settings.get("stream_b_tabular_prob", 0.0) or 0.0)
+        if saved_settings.get("prior_library"):
+            saved_prior = replace(saved_prior or PriorConfig(), library_path=saved_settings["prior_library"])
         res = evaluate_multimodal_pfn(
             model,
             seed=42 if args.seed is None else args.seed,

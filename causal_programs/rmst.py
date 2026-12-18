@@ -254,6 +254,14 @@ def structural_effect(contrast, meta, params):
     return effect
 
 
+def followup_fraction(time, event, horizon):
+    """Preserve lack of support when a censor just before the horizon rounds up."""
+    t = np.asarray(time, dtype=np.float64)
+    fraction = np.clip(t / horizon, 1e-7, 1.).astype(np.float32)
+    early = (np.asarray(event) == 0) & (t < horizon)
+    return np.where(early, np.minimum(fraction, np.nextafter(np.float32(1), np.float32(0))), fraction)
+
+
 def simulate_study(study, rng, *, params=None, normalized=False, censor_score=None):
     """Reuse pretreatment covariates, assignment and structural scores from a binary or Cox study.
 
@@ -279,7 +287,10 @@ def simulate_study(study, rng, *, params=None, normalized=False, censor_score=No
                 rmst=params, source_is_null_hte=meta.get("is_null_hte"),
                 is_null_hte=is_null_rmst, ite_sd_days=float(np.std(m1 - m0)),
                 event_rate_realized=float(event.mean()))
-    out = {**study, "y": (y / unit).astype(cast), "time": (y / unit).astype(cast),
+    meta["is_constant_cate"] = is_null_rmst
+    meta["is_structural_constant"] = params["effect_structure"] != "heterogeneous"
+    observed = followup_fraction(y, event, h) if normalized else y.astype(cast)
+    out = {**study, "y": observed, "time": observed.copy(),
            "event": event.astype(np.float32), "true_y0": (m0 / unit).astype(cast),
            "true_y1": (m1 / unit).astype(cast), "true_ite": ((m1 - m0) / unit).astype(cast), "meta": meta}
     if "roles" in study and study["roles"] is not None:

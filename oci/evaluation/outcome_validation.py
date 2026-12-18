@@ -525,7 +525,7 @@ def _score(reader, specs, output, entries, endpoint, loader, oracle_dir, source,
     else:
         result = {}
         for h in sorted({s.horizon_days for s in specs}):
-            primary = [r for r in rows if r["method"] in labels and r["horizon_days"] == h
+            primary = [r for r in rows if r["method"] in [*labels, ZERO_REFERENCE] and r["horizon_days"] == h
                        and r["estimand"] == "true_ite"
                        and r.get("dgp_cell", "primary") == "primary"]
             if primary:

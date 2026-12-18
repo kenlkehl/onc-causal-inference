@@ -1,7 +1,8 @@
 """Independent, unsealed paired challenges for candidate tabular checkpoints.
 
-The challenge does not import any training simulator or open any cohort. Each
-repetition is one cluster across duplicated patients, endpoints and widths.
+The panel draws its own covariates and structural equations, using shared
+RMST integration and sampling utilities. One seed defines a cluster across
+patients, endpoints, assignment regimes and widths.
 """
 
 from __future__ import annotations
@@ -94,6 +95,115 @@ def matched_studies(seed, context, query, *, widths=(1, 32), randomized=False, s
                 }
 
 
+def clinical_studies(
+    seed, context, query, *, randomized=False, sign=1, widths=(8, 32, 512, 2000)
+):
+    """Independent multi-parent panel. Match every patient across distractor counts."""
+    from scipy.special import expit
+    from causal_programs import rmst
+
+    if min(widths) < 8:
+        raise ValueError("clinical stress cases need at least eight columns")
+    rng = np.random.default_rng([seed, 0xC11])
+    n = context + query
+    x = rng.normal(size=(n, 8))
+    group = np.arange(n) % 2
+    rng.shuffle(group[:context])
+    rng.shuffle(group[context:])
+    x[:, 0] = group
+    x[:, 4] = np.log1p(rng.poisson(np.exp(0.5 * x[:, 1])))
+    x[:, 5] = np.tanh(x[:, 2] * x[:, 3])
+    x[:, 6] = x[:, 1] + rng.normal(0, 0.3, n)
+    risk = 0.6 * x[:, 1] + 0.45 * x[:, 4] - 0.55 * x[:, 5] + 0.35 * x[:, 3]
+    conf = x[:, 1] - x[:, 4] + 0.5 * x[:, 7]
+    treatment = expit(
+        (0.0 if randomized else conf) + np.full(n, (-2.8, 0.0, 2.8)[seed % 3])
+    )
+    t = (rng.random(n) < treatment).astype(np.float32)
+    interaction = (2.0 * group - 1.0) * np.where(x[:, 2] > -0.3, 1.0, -0.4)
+    tables = []
+    for p in widths:
+        extra = np.random.default_rng([seed, p, 0xC12])
+        noise = extra.standard_t(5, (n, p - 8))
+        values = np.column_stack([x, noise]).astype(np.float32)
+        mask = np.random.default_rng([seed, 0xC13]).random((8, n)).T < expit(
+            -2.0 + 0.7 * x[:, 1:2]
+        )
+        values[:, :8][mask] = np.nan
+        noise[extra.random(noise.shape) < expit(-2.0 + 0.7 * x[:, 1:2])] = np.nan
+        values[:, 8:] = noise
+        tables.append((p, values[:, extra.permutation(p)].copy()))
+    for law in ("zero", "constant", "varying", "reversal"):
+        contrast = sign * np.broadcast_to(
+            {
+                "zero": 0.0,
+                "constant": 1.0,
+                "varying": 1.0 + 0.75 * interaction,
+                "reversal": interaction,
+            }[law],
+            (n,),
+        )
+        for endpoint in ("binary", "continuous", "rmst"):
+            event = None
+            if endpoint == "binary":
+                y0 = expit(risk + (-2.2, 0.0, 2.2)[(seed // 3) % 3])
+                y1 = expit(np.log(y0 / (1 - y0)) + 0.55 * contrast)
+                y = rng.random(n) < np.where(t, y1, y0)
+            elif endpoint == "continuous":
+                y0 = risk
+                y1 = risk + 0.45 * contrast
+                y = np.where(t, y1, y0) + rng.exponential(size=n) - 1.0
+            else:
+                params = rmst.draw_parameters(
+                    rng,
+                    pattern=rmst.PATTERNS[seed % 5],
+                    censoring=rmst.CENSORING[seed // 5 % 5],
+                )
+                eta = np.tanh(risk)
+                h = params["horizon_days"]
+                y0 = rmst.arm_mean(eta, 0.0, params) / h
+                y1 = rmst.arm_mean(eta, -0.6 * contrast, params) / h
+                ft, event = rmst.sample_followup(
+                    eta, -0.6 * contrast, t, params, rng, censor_score=x[:, 4]
+                )
+                event = event.astype(np.float32)
+                y = rmst.followup_fraction(ft, event, h)
+            for p, values in tables:
+                yield dict(
+                    seed=seed,
+                    endpoint=endpoint,
+                    law=law,
+                    randomized=randomized,
+                    width=p,
+                    group=group,
+                    X=values,
+                    t=t,
+                    y=y.astype(np.float32),
+                    event=event,
+                    true_y0=y0,
+                    true_ite=y1 - y0,
+                )
+
+
+def promotion_checks(summary, *, full_scale):
+    """The microbenchmark and short pilots cannot authorize promotion."""
+    failures = (
+        [] if full_scale else ["incomplete matched training or evaluation budget"]
+    )
+    for endpoint in ("binary", "continuous", "rmst"):
+        for width in (8, 32, 512, 2000):
+            key = f"{endpoint}/p{width}"
+            cell = summary.get(key)
+            if not cell or not (
+                0
+                <= cell["candidate"]["cate_rmse"]
+                <= cell["reference"]["cate_rmse"]
+                < np.inf
+            ):
+                failures.append(key)
+    return {"eligible": not failures, "failures": failures}
+
+
 @torch.inference_mode()
 def _score(model, study, n, device):
     def tensor(a):
@@ -106,8 +216,8 @@ def _score(model, study, n, device):
         tensor(study["t"][:n]),
         tensor(study["y"][:n]),
         x[n:],
-        M_ctx=torch.zeros_like(x[:n]),
-        M_q=torch.zeros_like(x[n:]),
+        M_ctx=torch.isnan(x[:n]).float(),
+        M_q=torch.isnan(x[n:]).float(),
         outcome_type=study["endpoint"],
         event_ctx=None if evt is None else tensor(evt[:n]),
     )
@@ -134,7 +244,8 @@ def _score(model, study, n, device):
         "predicted_gap": float(gap),
         "true_gap": float(target),
         "rank_correct": float(gap * target > 0) if abs(target) > 1e-6 else None,
-        "null_sd": float(pred.std()) if abs(target) <= 1e-6 else None,
+        # A zero difference between two subgroup averages can hide individual variation.
+        "null_sd": float(pred.std()) if truth.std() <= 1e-7 else None,
     }
 
 
@@ -184,11 +295,19 @@ def _paired(rows, seed):
     }
 
 
-def compare(reference, candidate, *, seed, blocks, context, query, device):
+def compare(
+    reference, candidate, *, seed, blocks, context, query, device, clinical=False
+):
     from .training import file_sha256, load_tabular_run
 
     if blocks < 1:
         raise ValueError("need positive number of blocks")
+    from .presets import get_preset
+    from .model import TabularModelConfig
+    from dataclasses import asdict
+
+    preset = get_preset("SparseTabularCausalPFN")
+    full = clinical and blocks >= 25 and context >= 1000 and query >= 128
     models, identities = {}, {}
     for tag, path in (("reference", reference), ("candidate", candidate)):
         model, saved = load_tabular_run(path, device)
@@ -210,6 +329,7 @@ def compare(reference, candidate, *, seed, blocks, context, query, device):
             }
         identities[tag]["generator_sha256"] = settings.get("unified_generator_sha256")
         identities[tag]["training_seed"] = settings.get("seed")
+        identities[tag]["all_steps_cuda"] = settings.get("all_steps_cuda", False)
         budget = (
             saved["step"],
             saved["model"],
@@ -235,11 +355,45 @@ def compare(reference, candidate, *, seed, blocks, context, query, device):
             raise ValueError(
                 "match the training budget, initialization, seed and architecture"
             )
+        required = preset["prior"]
+        full &= (
+            saved["step"] == preset["run"]["steps"]
+            and saved["model"] == asdict(TabularModelConfig(**preset["model"]))
+            and not settings.get("teacher")
+            and not settings.get("init_from_sha256")
+            and settings.get("all_steps_cuda", False)
+            and all(
+                saved["prior"].get(k) == required[k]
+                for k in (
+                    "continuous_outcome_prob",
+                    "survival_outcome_prob",
+                    "survival_estimand",
+                    "role_hint_prob",
+                )
+            )
+            and all(
+                settings.get(k) == v
+                for k, v in preset["run"].items()
+                if k
+                in (
+                    "steps",
+                    "grad_accum_steps",
+                    "context_size",
+                    "min_context_size",
+                    "query_size",
+                )
+            )
+            and saved.get("prior_library_sha256") is not None
+        )
         del saved
+    from .unified_prior import generator_hashes
+
+    full &= identities["candidate"]["generator_sha256"] == generator_hashes()
+    full &= identities["candidate"]["prior"] != identities["reference"]["prior"]
     rows = []
     for i in range(blocks):
         for randomized in (False, True):
-            for study in matched_studies(
+            for study in (clinical_studies if clinical else matched_studies)(
                 seed + i,
                 context,
                 query,
@@ -263,7 +417,14 @@ def compare(reference, candidate, *, seed, blocks, context, query, device):
         selection = [r for r in rows if r["endpoint"] == endpoint]
         for label, group in [
             ("all", selection),
-            ("one_column", [r for r in selection if r["width"] == 1]),
+            *(
+                [
+                    (f"p{w}", [r for r in selection if r["width"] == w])
+                    for w in (8, 32, 512, 2000)
+                ]
+                if clinical
+                else [("one_column", [r for r in selection if r["width"] == 1])]
+            ),
             ("padded", [r for r in selection if r["width"] > 1]),
         ]:
             summary[endpoint + "/" + label] = {
@@ -271,7 +432,8 @@ def compare(reference, candidate, *, seed, blocks, context, query, device):
                 **_paired(group, seed),
             }
     return {
-        "schema": "unified_challenge_v1",
+        "schema": "clinical_panel_v1" if clinical else "unified_challenge_v1",
+        "promotion": promotion_checks(summary, full_scale=full),
         "runs": identities,
         "seed": seed,
         "blocks": blocks,
@@ -296,7 +458,7 @@ def train_pilot(root, seed, reference_prior, candidate_prior, *, adaptive=False)
     from .teaching import DEFAULT_CONFIG, TeachingConfig
     from .training import run_tabular_training
 
-    preset = get_preset("SparseTabularCausalPFN_unified")
+    preset = get_preset("SparseTabularCausalPFN")
     config = TabularModelConfig(
         **{
             **preset["model"],
@@ -361,7 +523,7 @@ def train_pilot(root, seed, reference_prior, candidate_prior, *, adaptive=False)
                 replace(
                     TeachingConfig.load(DEFAULT_CONFIG),
                     round_steps=25,
-                    probe_every=1,
+                    probe_every=5,
                     min_visits=3,
                     context=96,
                     queries=32,
@@ -394,6 +556,11 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--context", type=int, default=800)
     parser.add_argument("--query", type=int, default=128)
+    parser.add_argument(
+        "--clinical",
+        action="store_true",
+        help="Independent multi-parent panel, P=8..2000",
+    )
     parser.add_argument("--blocks", type=int, default=20)
     parser.add_argument("--seed", type=int, default=21079291)
     parser.add_argument("--device", default="cpu")

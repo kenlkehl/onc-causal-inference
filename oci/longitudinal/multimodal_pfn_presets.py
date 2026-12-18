@@ -258,7 +258,7 @@ PRESETS["MultimodalTabularPFN_programs_round01"] = {
 
 PRESETS["MultimodalTabularPFN"] = {
     "description": (
-        "Flagship multi-outcome (binary, continuous, direct restricted mean survival time), "
+        "Experimental fixed unified multi-outcome (binary, continuous, direct restricted mean survival time), "
         "pre-structured tabular-fused multimodal, and role-hint-aware MultimodalTabularPFN "
         "initialized from SparseTabularCausalPFN, inheriting its normalized CATE loss balance, "
         "multi-outcome RMST prior mixture, and role-hint conditioning across Streams A, B, C "
@@ -273,19 +273,14 @@ PRESETS["MultimodalTabularPFN"] = {
         "rich_longitudinal_prob": 0.25,
         "rich_longitudinal_documented_prob": 0.25,
         "stream_b_tabular_prob": 0.60,
-        "prior_library": "benchmarks/prior_rounds/library/unified_v3.json",
+        "prior_library": "benchmarks/prior_rounds/library/unified_v4.json",
         "stream_b_library_prob": 1.0,
     },
 }
 
 
-PRESETS["MultimodalTabularPFN_unified"] = {
-    "description": "Unified study mechanisms on v23, informative presence, rich records and tabular replay.",
-    "train": {
-        **PRESETS["MultimodalTabularPFN"]["train"],
-        "tabular_init_dir": "artifacts/SparseTabularCausalPFN_unified",
-    },
-}
+# Compatibility spelling. Both names now initialize from the canonical tabular run.
+PRESETS["MultimodalTabularPFN_unified"] = PRESETS["MultimodalTabularPFN"]
 
 
 def get_preset(name: str) -> dict:
@@ -294,7 +289,7 @@ def get_preset(name: str) -> dict:
     if name not in PRESETS:
         raise KeyError(f"unknown preset {name!r}; choose from {sorted(PRESETS)}")
     preset = copy.deepcopy(PRESETS[name])
-    preset["name"] = name
+    preset["name"] = name.removesuffix("_unified")
     bad = sorted(set(preset["train"]) & set(MACHINE_KEYS))
     if bad:
         raise ValueError(f"preset {name!r} sets machine settings {bad}")

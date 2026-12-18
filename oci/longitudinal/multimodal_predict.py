@@ -225,7 +225,7 @@ def _multimodal_intervals(method, inputs, pred, ci):
     opts = {}
     if inputs.outcome_type == "rmst":
         horizon = inputs.spec.horizon_days
-        opts = dict(days=[horizon], at_risk=arm_support(inputs.t_ctx, inputs.y_ctx, horizon))
+        opts = dict(days=[horizon], followup=inputs.y_ctx, at_risk=arm_support(inputs.t_ctx, inputs.y_ctx, horizon))
     return paired_intervals(
         inputs.t_ctx, means(pred), predict, ci, outcome=inputs.outcome_type, **opts
     )
@@ -322,6 +322,8 @@ def predict_multimodal(
     method.encodings.retain_patients = ci is not None
     if (
         temporal_batch_size
+        and str(method.device).startswith("cuda")
+        and method.temporal_precision in ("auto", "bf16")
         and method.model.temporal_encoder is not None
         and (not notes_only or method.uses_note_stream)
         and temporal_batch_size < method.model.model_cfg.temporal_chunk_size

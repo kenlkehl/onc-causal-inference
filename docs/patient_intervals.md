@@ -101,9 +101,12 @@ difference in days through the specified horizon.
   at risk in each arm appear in `ci_at_risk_control`
   and `ci_at_risk_treated`. Check these even when the bounds are present.
   Cohort-wide counts cannot establish support for the query profile.
-  Support is assessed on the original cohort. When just one of 400 people
-  in an arm remains at risk, about 37% of the resamples omit that person.
-  The model then extrapolates in those draws. Treat such limits with caution.
+  The bootstrap checks each resample too. It drops unsupported draws
+  separately for each arm. The difference requires both arms in the same draw.
+  If the excluded fraction reaches one percentile tail (2.5% for a 95%
+  interval), the affected bounds stay empty and `ci_degenerate` is true.
+  For example, if one of 400 patients remains at risk, about 37% of
+  resamples will omit that patient.
 * If both bootstrap percentiles coincide for a supported estimate, its bounds
   stay empty and `ci_degenerate` is true for that row. The other estimates
   keep their own bounds. Each split needs at least two context patients

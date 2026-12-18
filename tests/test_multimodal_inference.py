@@ -219,7 +219,8 @@ def test_repeated_occurrences_trigger_chunking(monkeypatch):
     torch.testing.assert_close(numbers.fit_and_project_num_km(nb, nb, 2), expected_num, equal_nan=True)
 
 
-def test_overlap_uses_exported_precision_and_inactive_encoder_does_not_warn(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("device","uses_notes"), [("cuda", False), ("cpu", True)])
+def test_overlap_uses_exported_precision_and_inactive_encoder_does_not_warn(tmp_path, monkeypatch, device, uses_notes):
     from types import SimpleNamespace
     import warnings
     from oci.longitudinal import multimodal_predict as predict
@@ -228,7 +229,8 @@ def test_overlap_uses_exported_precision_and_inactive_encoder_does_not_warn(tmp_
     result = SimpleNamespace(prop=props, mu0=props, mu1=props, cate=props, mu0_sd=props, mu1_sd=props)
     method = SimpleNamespace(model=SimpleNamespace(temporal_encoder=object(),
                                                    model_cfg=SimpleNamespace(temporal_chunk_size=10)),
-                             uses_note_stream=False, encodings=SimpleNamespace(),
+                             device=device, temporal_precision="auto",
+                             uses_note_stream=uses_notes, encodings=SimpleNamespace(),
                              predict=lambda data: [result])
     monkeypatch.setattr(predict, "MultimodalTabularPFNMethod", lambda **kw: method)
     monkeypatch.setattr(predict, "_read_inputs", lambda *args: (object(), pa.array(range(4))))

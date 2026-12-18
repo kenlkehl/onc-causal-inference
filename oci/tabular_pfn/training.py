@@ -88,17 +88,17 @@ def _sample_episode_worker(args):
         if family != SMALL_P_MONITOR_FAMILY or prior.library_path is None:
             raise ValueError(f"unknown episode family {family!r}")
         return sample_small_p_monitor_study(
-            seed, n_ctx + n_q, library=load_library(prior.library_path), max_p=SMALL_P_MONITOR_MAX_P,
+            seed, n_ctx + n_q, library=load_library(prior.library_path), max_p=SMALL_P_MONITOR_MAX_P, n_ctx=n_ctx,
             prior=prior,
         )
     if policy:
         from .unified_prior import sample_unified_study
 
-        episode = sample_unified_study(seed, n_ctx + n_q, num_features=num_features, prior=prior, library=policy[0])
+        episode = sample_unified_study(seed, n_ctx + n_q, n_ctx=n_ctx, num_features=num_features, prior=prior, library=policy[0])
         episode["meta"]["anchor_replay"] = policy[1]
     else:
         episode = sample_tabular_study(
-            seed, n_ctx + n_q, num_features=num_features, prior=prior, family=family
+            seed, n_ctx + n_q, n_ctx=n_ctx, num_features=num_features, prior=prior, family=family
         )
     # Preserve the global draw identity when distributing studies across ranks.
     episode["episode_seed"] = seed
@@ -1048,7 +1048,7 @@ def probe_gradient_balance(
                 else:
                     ep_prior = replace(eval_prior, continuous_outcome_prob=0.0, survival_outcome_prob=1.0)
                 st = sample_tabular_study(
-                    ep_seed, context_size + query_size, num_features=num_features, prior=ep_prior
+                    ep_seed, context_size + query_size, n_ctx=context_size, num_features=num_features, prior=ep_prior
                 )
                 otype = str(st.get("meta", {}).get("outcome_type", "binary"))
                 X_ctx = torch.from_numpy(st["X"][:context_size]).to(device)
@@ -1330,6 +1330,9 @@ def run_tabular_training(
         raise ValueError("Training with role hints requires enable_role_hints=True")
     group.sync_model(model)
     settings["world_size"] = group.size
+    settings["all_steps_cuda"] = torch.device(device).type == "cuda" and (
+        not resume or saved_settings.get("all_steps_cuda", False)
+    )
     settings["study_assignment"] = "largest_first" if group.size > 1 else "sequential"
     # Strictly enforce train split for Nemotron oncology designs during training
     prior = replace(prior, design_split="train")
@@ -1402,7 +1405,7 @@ def run_tabular_training(
 
             probe = None
             policy_round = teacher.state["rounds"] if teacher else None
-            if teacher and teacher.probing(step):
+            if teacher:
                 probe = teacher.before(model, step, episodes)
             model.train()
             optimizer.zero_grad(set_to_none=True)

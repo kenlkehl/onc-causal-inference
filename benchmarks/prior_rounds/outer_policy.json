@@ -1,9 +1,9 @@
 {
-  "round_steps": 1000,
-  "probe_every": 4,
-  "context": 384,
+  "round_steps": 1024,
+  "probe_every": 32,
+  "context": 20000,
   "queries": 128,
-  "max_width": 256,
+  "max_width": 3500,
   "panel_blocks": 32,
   "hard_fraction": 0.5,
   "replay_probability": 0.2,

@@ -334,12 +334,14 @@ def test_legacy_checkpoints_and_nondefault_recipe_identity():
     assert tabular.checkpoint_format_version(net.cfg) == 2
     default = get_preset("SparseTabularCausalPFN")
     old = get_preset("SparseTabularCausalPFN")
-    for key, setting in (("ridge_precision", "mixed"), ("attention_precision", "fp32")):
+    for key, setting in (("ridge_precision", "original"), ("attention_precision", "fp32")):
         del old["model"][key]
         changed = get_preset("SparseTabularCausalPFN")
         changed["model"][key] = setting
         assert preset_sha256(default) != preset_sha256(changed)
-    assert preset_sha256(default) == preset_sha256(old)
+    assert preset_sha256(default) != preset_sha256(old)
+    old["model"].update(ridge_precision="original", attention_precision="auto")
+    assert preset_sha256(default) != preset_sha256(old)
     with pytest.raises(ValueError, match="exact"):
         tabular.TabularModelConfig(ridge_precision="mixed")
     with pytest.raises(ValueError, match="attention_precision"):
@@ -360,7 +362,9 @@ def test_section_events_stop_at_end_of_checkpointed_forward(early_stop):
         before = {k: list(v) for k, v in events.items()}
         assert {k: len(v) for k, v in before.items()} == {"slot": 2, "sample": 1}
         calls = event.call_count
-        torch.stack(memories).square().mean().backward()
+        assert memories[-1].shape == (1,41,32)
+        assert memories[-1].untyped_storage().nbytes() == memories[-1].numel()*memories[-1].element_size()
+        sum(m.square().mean() for m in memories).backward()
         assert x.grad is not None
         assert event.call_count == calls and events == before
 
@@ -369,13 +373,13 @@ def test_fp32_attention_blocking_respects_axes_and_gradient():
     torch.manual_seed(125)
     net = tabular.SparseTabularCausalPFN(_tiny(attention_precision="fp32")).train()
     context = torch.randn(41, 9, 32, requires_grad=True)
-    probe = torch.randn(2, 9, 41, 32)
+    probe = torch.randn(10, 41, 32)
     state = (context, *net.study_layers.parameters())
 
     def run(tiled):
         cap = 41 * 2 * 32 if tiled else 10**6
         with patch.object(tabular, "_ATTENTION_TILE", cap):
-            v = torch.stack(net._context_attention(context, checkpoint_layers=tiled))
+            v = torch.cat(net._context_attention(context, checkpoint_layers=tiled))
             gradients = torch.autograd.grad((v * probe).sum(), state, allow_unused=True)
         return v.detach(), gradients
 
@@ -407,7 +411,8 @@ def test_fp32_bounded_queries_preserve_treatment_and_propensity_gradients(patien
     # is counted. The 50-patient case tiles queries even when the context fits.
     def reference(q, memories, **kwargs):
         for layer, memory in zip(net.study_layers, memories, strict=True):
-            q = layer.sample_mix(layer.slot_mix(q), memory)
+            q = layer.slot_mix(q)
+            q = layer.sample_mix(q[:, -len(memory):], memory)
         return q[:, -1].float()
 
     def run(tiled):

@@ -15,6 +15,7 @@ from causal_programs.unified import (
     _rng,
     _unit,
     draw_mechanism,
+    collider_parents,
     render,
 )
 
@@ -25,7 +26,7 @@ def generator_hashes():
     """Identify the common engine, outcome laws and tabular adapter alongside the prior bytes."""
     from causal_programs import numeric, unified
 
-    from . import prior
+    from . import prior, program_prior
 
     paths = [
         Path(p)
@@ -35,6 +36,7 @@ def generator_hashes():
             numeric.__file__,
             rmst.__file__,
             prior.__file__,
+            program_prior.__file__,
         )
     ]
     return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
@@ -43,7 +45,7 @@ def generator_hashes():
 def validate_endpoints(prior):
     if prior.survival_outcome_prob > 0 and prior.survival_estimand != "rmst":
         raise ValueError(
-            "unified_prior_v1 requires survival_estimand='rmst' for time-to-event outcomes"
+            "unified prior requires survival_estimand='rmst' for time-to-event outcomes"
         )
 
 
@@ -61,7 +63,7 @@ def _population(seed, n):
     return factors, float(selection), rng.uniform(0.12, 0.84)
 
 
-def _measure(factors, strength, p, rng, mask_rng, missing, parents=None):
+def _measure(factors, strength, p, rng):
     n, rank = factors.shape
     loadings = rng.normal(size=(rank, p)).astype(np.float32)
     loadings /= np.linalg.norm(loadings, axis=0).clip(min=1e-8)
@@ -69,19 +71,84 @@ def _measure(factors, strength, p, rng, mask_rng, missing, parents=None):
     latent += np.sqrt(np.float32(1.0 - strength**2)) * rng.standard_normal(
         (n, p), dtype=np.float32
     )
-    if parents is not None:
-        rho = rng.uniform(0.55, 0.95, parents.shape[1]).astype(np.float32)
-        latent[:, : len(rho)] = parents * rho + latent[:, : len(rho)] * np.sqrt(
-            1.0 - rho**2
-        )
-    x, binary = _realize_column_types(latent, rng)
-    if missing != "complete":
-        # Documentation depends on access to care, before assignment and outcomes.
-        rate = mask_rng.uniform(0.03, 0.48, p).astype(np.float32)
-        if missing == "access":
-            rate = expit(np.log(rate / (1.0 - rate)) + factors[:, :1])
-        x[mask_rng.random(x.shape, dtype=np.float32) < rate] = np.nan
-    return x, binary
+    return _realize_column_types(latent, rng)
+
+
+def _mask(values, access, rng, missing, heavy, n_ctx):
+    if missing == "complete":
+        return np.zeros(values.shape, bool)
+    rate = rng.uniform(
+        *((0.55, 0.95) if heavy else (0.03, 0.48)), size=values.shape[1]
+    ).astype(np.float32)
+    if missing != "mcar":
+        logit = np.log(rate / (1.0 - rate)) + access
+        if missing == "mnar":
+            logit += _unit(values).astype(np.float32) * rng.uniform(
+                -1.7, 1.7, values.shape[1]
+            )
+        rate = expit(logit)
+    mask = rng.random(values.shape, dtype=np.float32) < rate
+    # Enforce minimal observation support without looking at treatments or labels.
+    for j in np.flatnonzero((~mask[:n_ctx]).sum(0) < 2):
+        mask[rng.choice(n_ctx, min(2, n_ctx), replace=False), j] = False
+    return mask
+
+
+def _clinical_columns(x, core, mask, roles, seed, options, meta):
+    """Populate reserved distractor columns with independent measurement processes."""
+    rng = _rng(seed, 68)
+    active = np.flatnonzero(roles)
+    n, width = x.shape
+    j = 0
+
+    def reserve(name, count, probability):
+        nonlocal j
+        if j + count > width or rng.random() >= probability:
+            return None
+        meta[name] = list(range(j, j + count))
+        j += count
+        return x[:, j - count : j]
+
+    cols = reserve("collider", 1, float(meta["collider_parents"]))
+    if cols is not None:
+        left, right = collider_parents(seed, n)
+        cols[:, 0] = left + right + rng.normal(0, 0.3, n)
+    if not len(active):
+        return j
+    parent = int(rng.choice(active))
+    z = _unit(core[:, parent])
+    cols = reserve("presence", 5, options.get("presence", 0))
+    if cols is not None:
+        access = rng.normal(size=n)
+        visits = rng.poisson(np.exp(np.clip(0.5 + 0.8 * z + 0.7 * access, -3, 3)))
+        burst = rng.poisson(visits * expit(z + access))
+        dropout = rng.random(n) < expit(-1 + z - access)
+        absent = rng.random(n) < 0.2
+        cols[:] = np.column_stack((access, visits, burst, dropout, visits > 0))
+        cols[absent | (visits == 0), 1:] = 0.0
+    cols = reserve("fragment", 3, options.get("fragment", 0))
+    if cols is not None:
+        cols[:] = np.column_stack((z, -z, z > 0.25)) + rng.normal(0, 0.07, (n, 3))
+        missing = rng.random(cols.shape) < 0.45
+        for c in np.flatnonzero((~missing[: meta["n_ctx"]]).sum(0) < 2):
+            missing[:2, c] = False
+        cols[missing] = np.nan
+    if mask.any():
+        cols = reserve("unknown", 1, options.get("unknown", 0))
+        if cols is not None:
+            # Together with M distinguish observed, explicitly unknown and absent.
+            source = int(rng.choice(np.flatnonzero(mask.any(0))))
+            meta["unknown_parent"] = source
+            cols[:, 0] = mask[:, source] & (rng.random(n) < 0.45)
+    cols = reserve("similarity", 4, options.get("similarity", 0))
+    if cols is not None:
+        emb = rng.normal(size=(n, 3, 8))
+        emb[:, :, 0] += z[:, None]
+        emb /= np.maximum(np.linalg.norm(emb, axis=2, keepdims=True), 1e-10)
+        refs = rng.normal(size=(8, 4))
+        refs /= np.linalg.norm(refs, axis=0)
+        cols[:] = (emb @ refs).max(axis=1)
+    return j
 
 
 def sample_unified_study(
@@ -92,6 +159,7 @@ def sample_unified_study(
     prior,
     num_features=None,
     extra_features=0,
+    n_ctx=None,
     effect=None,
     binary_scale=None,
     include_conversion_effect=False,
@@ -104,19 +172,52 @@ def sample_unified_study(
             "need at least one feature, two patients and nonnegative extra_features"
         )
     k = min(p, _log_integer(_rng(seed, 3), *library.raw["pool_size"]))
+    n_ctx = n_total if n_ctx is None else int(n_ctx)
+    if not 1 <= n_ctx <= n_total:
+        raise ValueError("invalid context length")
+    options = library.raw.get("clinical", {})
+    if p >= 15 and _rng(seed, 61).random() < options.get("dense", 0):
+        k = min(p, max(k, int(_rng(seed, 71).integers(15, 41))))
     p += int(extra_features)
     factors, selection, strength = _population(seed, n_total)
     obs = _rng(seed, 4)
     missing = "complete"
     if obs.random() < library.raw["missing_probability"]:
-        missing = str(obs.choice(["mcar", "access"]))
-    core, binary = _measure(factors, strength, k, _rng(seed, 5), _rng(seed, 6), missing)
+        missing = (
+            "mnar"
+            if obs.random() < options.get("mnar", 0)
+            else str(obs.choice(["mcar", "access"]))
+        )
+    heavy = missing != "complete" and obs.random() < options.get("heavy", 0)
+    core, binary = _measure(factors, strength, k, _rng(seed, 5))
+    dag = k >= 2 and obs.random() < options.get("dag", 0)
+    if dag:
+        core[:, 1] += np.sin(_unit(core[:, 0])) * 0.9
+        binary[1] = False
+    categories = k >= 5 and obs.random() < options.get("one_hot", 0)
+    if categories:
+        stage = np.digitize(_unit(core[:, -1]), [-0.8, 0, 0.8])
+        core[:, -4:] = np.eye(4)[stage]
+        binary[-4:] = True
+    mask = _mask(core, factors[:, :1], _rng(seed, 6), missing, heavy, n_ctx)
     mechanism = draw_mechanism(
-        library, seed, core, effect=effect, table_width=p - extra_features
+        library,
+        seed,
+        core,
+        n_ctx=n_ctx,
+        effect=effect,
+        table_width=p - extra_features,
+        mask=mask,
     )
+    observed = core.copy()
+    extraction = obs.random() < options.get("extraction", 0)
+    if extraction:
+        ix = obs.random(core.shape) < obs.uniform(0.02, 0.17)
+        observed[ix] = core[obs.permutation(n_total)][ix]
+    observed[mask] = np.nan
     endpoint = sample_outcome_type(prior, _rng(seed, 7))
     censor = (
-        rmst.observed_censor_score(core, roles=mechanism.roles)
+        rmst.observed_censor_score(observed, roles=mechanism.roles)
         if endpoint == "rmst"
         else None
     )
@@ -129,28 +230,42 @@ def sample_unified_study(
     # independent of the number of distractors, including at N=20k and P=3500.
     dest = _rng(seed, 8).permutation(p)
     x = np.empty((n_total, p), dtype=np.float32)
-    x[:, dest[:k]] = core
+    x[:, dest[:k]] = observed
     roles = np.zeros(p, dtype=np.int64)
     roles[dest[:k]] = mechanism.roles
     pad, pad_mask = _rng(seed, 30), _rng(seed, 31)
-    parents = None
-    if p > k and pad.random() < library.raw["proxy_probability"]:
-        idx = pad.integers(k, size=int(pad.integers(1, min(8, p - k) + 1)))
-        values = core[:, idx]
-        ok = np.isfinite(values)
-        mean = np.where(ok, values, 0.0).sum(0) / np.maximum(ok.sum(0), 1)
-        parents = _unit(np.where(ok, values, mean))
-    for start in range(k, p, 128):
+    meta = episode["meta"]
+    reserved = np.empty((n_total, min(p - k, 14)), dtype=np.float32)
+    used = _clinical_columns(reserved, core, mask, mechanism.roles, seed, options, meta)
+    x[:, dest[k : k + used]] = reserved[:, :used]
+    for name in ("collider", "presence", "fragment", "unknown", "similarity"):
+        if name in meta:
+            meta[name] = dest[k + np.asarray(meta[name])].tolist()
+    if "unknown_parent" in meta:
+        meta["unknown_parent"] = int(dest[meta["unknown_parent"]])
+    active = np.flatnonzero(mechanism.roles)
+    count = 0
+    if len(active) and p > k + used and pad.random() < library.raw["proxy_probability"]:
+        count = int(pad.integers(1, min(8, p - k - used) + 1))
+        idx = pad.choice(active, size=count)
+        values = _unit(core[:, idx])
+        rho = pad.uniform(0.65, 0.95, count)
+        # Orthogonalize the measurement error to keep the intended correlation
+        # even in small cohorts or when the parent is a rare indicator.
+        error = _unit(pad.normal(size=values.shape))
+        error = _unit(error - values * (error * values).mean(axis=0))
+        proxies = values * rho + error * np.sqrt(1.0 - rho**2)
+        pmask = _mask(proxies, factors[:, :1], pad_mask, missing, False, n_ctx)
+        cols = dest[k + used : k + used + count]
+        meta["proxy_parents"] = list(zip(cols.tolist(), dest[idx].tolist()))
+        meta["proxy_correlations"] = (_unit(proxies) * values).mean(0).tolist()
+        proxies[pmask] = np.nan
+        x[:, cols] = proxies
+    for start in range(k + used + count, p, 128):
         cols = dest[start : start + 128]
-        x[:, cols] = _measure(
-            factors,
-            strength,
-            len(cols),
-            pad,
-            pad_mask,
-            missing,
-            parents if start == k else None,
-        )[0]
+        block = _measure(factors, strength, len(cols), pad)[0]
+        block[_mask(block, factors[:, :1], pad_mask, missing, heavy, n_ctx)] = np.nan
+        x[:, cols] = block
     episode.update(X=x, M=np.isnan(x).astype(np.float32), roles=roles)
     meta = episode["meta"]
     support = {key: dest[indices].tolist() for key, indices in meta["support"].items()}
@@ -161,6 +276,14 @@ def sample_unified_study(
         selection=selection,
         missingness=missing,
         single_binary=bool(p == 1 and binary[0]),
-        n_proxy=0 if parents is None else parents.shape[1],
+        n_proxy=count,
+        heavy_missingness=bool(heavy),
+        extraction=bool(extraction),
+        one_hot=dest[k - 4 : k].tolist() if categories else [],
+        dag=bool(dag),
+        permutation_sensitivity={
+            key: {str(dest[int(i)]): value for i, value in data.items()}
+            for key, data in meta["permutation_sensitivity"].items()
+        },
     )
     return episode

@@ -3199,8 +3199,12 @@ class MMAIv23EpisodeStore:
             from causal_programs.unified import draw_mechanism, render
 
             mech_seed = int(np.random.default_rng([int(seed), 0x413233]).integers(0, 2**63))
-            unified = draw_mechanism(unified_prior, mech_seed, F_std)
-            study = render(unified, "binary")
+            from oci.tabular_pfn.prior import sample_outcome_type
+            from .record_capture import utilization_censor_score
+            unified = draw_mechanism(unified_prior, mech_seed, F_std, n_ctx=eff_ctx)
+            native_type = sample_outcome_type(prior, np.random.default_rng([int(seed), 0x413234])) if prior else "binary"
+            study = render(unified, native_type, censor_score=utilization_censor_score(tl_all[:, 0], eff_ctx)
+                           if native_type == "rmst" else None)
             mode, scale_mode = "unified", study["meta"]["treatment_scale"]
             is_null_hte = study["meta"]["structural_constant"]
             t_obs, y_obs, true_prop = study["t"], study["y"], study["true_propensity"]
@@ -3334,9 +3338,9 @@ class MMAIv23EpisodeStore:
             from oci.tabular_pfn.prior import convert_study_outcome, sample_outcome_type
             from .record_capture import utilization_censor_score
 
-            otype = sample_outcome_type(prior, rng)
+            otype = native_type if unified is not None else sample_outcome_type(prior, rng)
             if otype != "binary":
-                conv = convert_study_outcome(
+                conv = study if unified is not None else convert_study_outcome(
                     {
                         "t": t_obs,
                         "y": y_obs,
@@ -3376,7 +3380,7 @@ class MMAIv23EpisodeStore:
                 else:
                     c_set = set(map(int, c_loc)) if np.ptp(true_prop) > 0 else set()
                     p_set = set(map(int, y_locs))
-                    m_set = (set(map(int, ht_locs)) | interaction_modifiers) if np.ptp(coefficient) > 0 else set()
+                    m_set = (set(map(int, ht_locs)) | interaction_modifiers) if (conv["meta"]["rmst"]["effect_structure"] == "heterogeneous" if otype == "rmst" else np.ptp(coefficient) > 1e-6) else set()
                     for j_col, loc_id in enumerate(rev_loc_sorted):
                         li = int(loc_id)
                         is_c = li in c_set
@@ -3392,7 +3396,7 @@ class MMAIv23EpisodeStore:
                 rh_np = sample_training_role_hints(
                     col_roles[:n_tabular_cols],
                     np.random.default_rng([int(seed) & 0xFFFFFFFF, 0x56323348]),
-                    prob=float(prior.role_hint_prob),
+                    prob=float(prior.role_hint_prob), context=X_struct_np[:eff_ctx],
                 )
                 if rh_np is not None:
                     full_rh = np.zeros((p_tot, 2), dtype=np.float32)
@@ -3448,6 +3452,8 @@ def evaluate_on_v23(
     tabular_head,
     store: MMAIv23EpisodeStore,
     *,
+    precision: str = "fp32",
+    unified_prior=None,
     studies: int = 32,
     context_size: int = 800,
     query_size: int = 128,
@@ -3522,7 +3528,7 @@ def evaluate_on_v23(
             note_presence_prob=note_presence_prob,
             notes_only_prob=notes_only_prob,
             numeric_factor_boost=numeric_factor_boost,
-            prior=prior,
+            prior=prior, unified_prior=unified_prior,
             unmeasured_conf_sign=unmeasured_conf_sign,
             include_chunk_stream=bool(include_chunk_stream and use_note_stream),
             note_type_vocab=note_type_vocab,
@@ -3542,7 +3548,7 @@ def evaluate_on_v23(
                 ep["note_stream_q"],
                 ep["t_ctx"],
                 ep["y_ctx"],
-                M_exp_ctx=ep_mc,
+                precision=precision, M_exp_ctx=ep_mc,
                 M_exp_q=ep_mq,
                 outcome_type=ep_otype,
                 event_ctx=ep_ev,
@@ -3740,6 +3746,8 @@ def _build_parser() -> argparse.ArgumentParser:
     ev = sub.add_parser("evaluate", help="Evaluate a SparseTabularCausalPFN or MultimodalTabularPFN on v23 val/test")
     ev.add_argument("--cache-dir", required=True, type=Path)
     ev.add_argument("--split", default="validation")
+    ev.add_argument("--precision", choices=("auto","bf16","fp32"), default=None)
+    ev.add_argument("--prior-library", type=Path)
     ev.add_argument("--tabular-run-dir", default=None, type=Path)
     ev.add_argument("--multimodal-run-dir", default=None, type=Path)
     ev.add_argument("--backbone-path", default=DEFAULT_BACKBONE_PATH, type=Path)
@@ -3875,6 +3883,14 @@ def main(argv: list[str] | None = None) -> None:
             valid = {f.name for f in fields(PriorConfig)}
             return PriorConfig(**{k: v for k, v in raw.items() if k in valid})
 
+        def _source(saved):
+            from oci.tabular_pfn.program_prior import load_library, UnifiedPrior
+            settings = saved.get("settings", {})
+            path = args.prior_library or settings.get("prior_library") or (saved.get("prior") or {}).get("library_path")
+            lib = load_library(path) if path else None
+            return dict(precision=args.precision or settings.get("precision","fp32"),
+                        unified_prior=lib if isinstance(lib, UnifiedPrior) else None)
+
         if args.tabular_run_dir is not None:
             tab_m, tab_s = load_tabular_run(args.tabular_run_dir, device=args.device, prefer_best=False)
             res_t = evaluate_on_v23(
@@ -3892,7 +3908,7 @@ def main(argv: list[str] | None = None) -> None:
                 numeric_factor_boost=args.numeric_factor_boost,
                 seed=_v23_eval_seed(args.seed),
                 notes_only_prob=args.notes_only_prob,
-                prior=_saved_prior(tab_s),
+                prior=_saved_prior(tab_s), **_source(tab_s),
             )
             res_t["checkpoint_step"] = int(tab_s.get("step", -1))
             results["SparseTabularCausalPFN"] = res_t
@@ -3925,7 +3941,7 @@ def main(argv: list[str] | None = None) -> None:
                 include_note_cadence=bool(mm_m.feature_cfg.include_presence_features),
                 seed=_v23_eval_seed(args.seed),
                 notes_only_prob=args.notes_only_prob,
-                prior=_saved_prior(mm_s),
+                prior=_saved_prior(mm_s), **_source(mm_s),
                 **_v23_rich_kwargs(mm_m.feature_cfg, None),
             )
             res_b["checkpoint_step"] = int(mm_s.get("step", -1))

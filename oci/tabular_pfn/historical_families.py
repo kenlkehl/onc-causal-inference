@@ -878,7 +878,7 @@ def _sample_sparse_oci(
             zk = rho_k * parent_z + math.sqrt(1.0 - rho_k * rho_k) * rng.standard_normal(n_total).astype(np.float32)
             extra_px.append((zk > 0.0).astype(np.float32) if bin_core[drop_c] else zk)
             extra_bin.append(bool(bin_core[drop_c]))
-            extra_roles.append(ROLE_TO_ID["confounder"])
+            extra_roles.append(roles_core[drop_c])
             baseline.append(baseline[drop_c])
         X_core_obs = np.concatenate([X_core_obs, np.stack(extra_px, axis=1)], axis=1)
         bin_core = np.concatenate([bin_core, np.asarray(extra_bin, dtype=bool)])
@@ -1246,7 +1246,11 @@ def _sample_nemotron_design(
     # Cap overly dense active sets so high-P sparsity holds
     active_ids = np.where(roles_core >= 2)[0]
     if len(active_ids) > prior.max_active:
-        drop = rng.choice(active_ids, size=len(active_ids) - prior.max_active, replace=False)
+        candidates = active_ids
+        mods = active_ids[roles_core[active_ids] >= 4]
+        if len(mods) and not is_null_hte and prior.max_active:
+            candidates = active_ids[active_ids != rng.choice(mods)]
+        drop = rng.choice(candidates, size=len(active_ids) - prior.max_active, replace=False)
         roles_core[drop] = 0
 
     X_std = (cols - cols.mean(axis=0, keepdims=True)) / np.maximum(

@@ -672,7 +672,7 @@ def multimodal_pfn_uses_note_stream(model) -> bool:
 
 
 def multimodal_pfn_learned_columns(model, rows, note_stream, n_ctx: int, n_query: int, *, notes_only: bool,
-                                   uses_note_stream: bool):
+                                   uses_note_stream: bool, precision: str = "fp32"):
     """Learned temporal columns for context and query rows (``None, None`` when the model has none)."""
 
     import torch
@@ -683,7 +683,7 @@ def multimodal_pfn_learned_columns(model, rows, note_stream, n_ctx: int, n_query
     if enc is None or (notes_only and not uses_note_stream):
         return None, None
     total = n_ctx + n_query
-    with torch.inference_mode(), _autocast(model.centers.device, "auto"):
+    with torch.inference_mode(), _autocast(model.centers.device, precision):
         # Keep padding and temporal chunk boundaries in context independent of queries.
         def encode(start, end):
             stream = note_stream.slice_patients(start, end) if note_stream is not None else None
@@ -835,6 +835,7 @@ class MultimodalTabularPFNMethod:
             backbone_override=None if backbone is None else _resolve(backbone),
             **({"requested_outcome": requested_outcome} if requested_outcome is not None else {}),
         )
+        self.temporal_precision = saved.get("settings", {}).get("precision", "fp32")
         self._bootstrap: _BootstrapFeatures | None = None
         self.uses_note_stream = multimodal_pfn_uses_note_stream(self.model)
         # Keep the checkpoint's temporal batches unless explicitly overridden.
@@ -937,7 +938,7 @@ class MultimodalTabularPFNMethod:
         if indices is None:
             Z_ctx, Z_q = multimodal_pfn_learned_columns(
                 self.model, rows, note_stream, n, total - n, notes_only=notes_only,
-                uses_note_stream=self.uses_note_stream,
+                uses_note_stream=self.uses_note_stream, precision=self.temporal_precision,
             )
             if cache is not None:
                 cache.learned = Z_ctx, Z_q

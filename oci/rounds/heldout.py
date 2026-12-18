@@ -449,14 +449,19 @@ def submit(env: RoundsEnv, round_number: int | None, *, kind: str, tag: str, fil
         with _grammar_for(env, round_number) as (grammar, grammar_sha, grammar_label):
             scope = None if reserve else round_number
             limits, novelty_sha = state.thresholds(env, scope, grammar, grammar_sha, program)
-            if kind == "tabular":
+            from . import unified
+            if isinstance(grammar, unified.UnifiedPrior):
+                result = unified.score(spec, limits, kind, p)
+                axis = "full" if kind == "tabular" else "mechanism"
+                threshold = float(limits[axis][f"p{float(program['novelty']['dl_quantile']):g}"])
+            elif kind == "tabular":
                 result = cp.description_length(spec, grammar)
                 threshold = float(limits["full"][f"p{float(program['novelty']['dl_quantile']):g}"])
             else:
                 result = cp.mechanism_description_length(pruned_record_program(spec), grammar,
                                                          column_levels=column_levels)
                 threshold = float(limits["mechanism"][f"p{float(program['novelty']['dl_quantile']):g}"])
-            named = {m.sha256 for m in grammar.macros if m.sha256}
+            named = {m.sha256 for m in getattr(grammar, "macros", ()) if m.sha256}
         known = state.known_spec_hashes(env)
         if sha in named or sha in known:
             accepted, reason = False, "duplicate"

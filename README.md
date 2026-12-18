@@ -216,15 +216,16 @@ directories for new models.
 The [unified study generator](docs/unified_prior.md) draws equations for
 assignment, prognosis and treatment effects and measures the variation they
 produce. It works on simulated tables and cached records. Its
-[starting distribution](benchmarks/prior_rounds/library/unified_v3.json)
+[starting distribution](benchmarks/prior_rounds/library/unified_v4.json)
 sets the chances of each design choice. For example, in 25% of tables with
 at least 20 columns, it deliberately restricts all three equations to a
 shared pool of one or two columns. The model has to find them among many
 irrelevant or correlated measurements. The generator independently
 includes studies with rare or common treatment use and studies with
 [low or high untreated event risks](docs/unified_prior.md#treatment-rates-and-untreated-event-risks).
-A [CPU audit and matched comparison](docs/unified_prior.md#compare-candidates)
-can check a proposed training distribution before a GPU run.
+The fixed generator is experimental. [Promotion](docs/unified_prior.md#compare-candidates)
+requires a matched full-scale comparison with the reference on all three
+outcomes, including studies with 2,000 columns.
 
 ```bash
 python -m oci.tabular_pfn.cli train \
@@ -232,8 +233,8 @@ python -m oci.tabular_pfn.cli train \
   --device cuda
 ```
 
-Add `--outer-loop` to the tabular training command to adapt the study
-distribution during training. The command above keeps it fixed for a control run.
+This command keeps the study distribution fixed throughout training.
+The optional teacher is reserved for experiments.
 
 Each of 45,000 updates uses 12 studies. Each study has 80 to 20,000 context
 patients and 128 query patients. Alongside the two arm outcomes and their
@@ -317,14 +318,13 @@ the accuracy of patient-level treatment contrasts.
 The experimental [outer loop](docs/unified_prior.md#online-teaching)
 asks which studies help the model improve on its current weaknesses.
 For example, a model might invent large differences in benefit when only
-one of hundreds of measurements matters. Every fourth step, the loop uses
-a fixed panel of synthetic examples to measure performance before and after
-the model learns from its regular training batch.
+one of hundreds of measurements matters. The loop measures performance on the same panel of synthetic
+examples at the start and end of each 32-step window.
 Each case has a paired copy with irrelevant columns added to the same patients.
 The teacher scores untreated outcomes, treatment assignment, average benefit,
 real differences in benefit and spurious differences separately. It gives
-harder cases more weight within each score. Every 1,000 updates it adjusts
-the sampling probabilities. Each study retains a 20% chance of coming from
+harder cases more weight within each score. Every 1,024 updates it can
+adjust the sampling probabilities. Each study retains a 20% chance of coming from
 the unchanged starting distribution.
 
 These feedback studies are part of training. Independently authored

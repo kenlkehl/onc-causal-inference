@@ -1,11 +1,15 @@
 # Longitudinal causal model
 
-The model estimates the study-defined binary outcome risk for the same patient under
-control and treatment, along with predictive uncertainty and propensity scores. It
-conditions all estimates on an observational cohort from the same study. Training
-episodes supply the known risks under both arms (and treatment propensities) for query
-patients. Inference takes observed treatment and outcome for context patients and only
-pretreatment (or index-day) histories for query patients.
+The [Stage 3 multimodal PFN](#predict-with-a-stage-3-multimodal-pfn) estimates
+two outcomes for each patient, one under each treatment. A study specifies
+a binary event, a continuous measurement or days alive through a chosen
+horizon (restricted mean survival time, RMST). Predictions condition on the
+observed treatments and outcomes of patients in the same study. Query patients
+contribute pretreatment histories. Synthetic training supplies both true arm means.
+
+The first sections describe the separate binary longitudinal encoder and its
+`oci.longitudinal.cli` interface. For the joint model, see [prediction](#predict-with-a-stage-3-multimodal-pfn)
+and [Stage 3 training](#explicit-multimodal-composition-explicitmultimodalfeaturizer-and-stage-3-pre-training-multimodaltabularpfn).
 
 ## Patient and study encoders
 
@@ -245,7 +249,7 @@ Use this command with a trained `MultimodalTabularPFN` run directory containing
 
 ```bash
 python -m oci.longitudinal.multimodal_pfn predict \
-  --run-dir artifacts/prior_rounds/round_01/MultimodalTabularPFN_programs_round01 \
+  --run-dir artifacts/MultimodalTabularPFN \
   --context labeled_patients.parquet --queries new_patients.parquet \
   --output predictions.parquet --device cuda --low-memory --batch-size 128
 ```
@@ -259,14 +263,16 @@ python -m oci.longitudinal.multimodal_pfn predict \
   above. The supported columns are `notes`, `labs`, `encounters`, `vitals`
   and `pros`. Missing modalities are treated as empty. Each file needs at
   least one modality. Pass `--notes-only` to use the notes-only model path.
-* The context file needs binary `treatment_indicator` and `outcome_indicator`
-  and both treatment groups. The reader ignores any query labels.
-* The new Parquet file preserves query order and IDs and includes
-  `risk_control`, `risk_treated`, `risk_difference` (treated minus control),
-  `risk_control_sd`, `risk_treated_sd`, `propensity_score` and `outside_overlap`.
-  The flag indicates a predicted probability of treatment below 0.05 or above
-  0.95. The SDs describe each arm separately. The command skips cross-fitting
-  and produces patient predictions only. Choose a new output path each time.
+* The context needs binary `treatment_indicator` and both treatment groups.
+  The reader ignores query labels. For binary studies, use a binary
+  `outcome_indicator`. For continuous studies, pass `--outcome-type continuous`
+  and specify the measurement with `--outcome-col`. For time to event,
+  pass `--outcome-type rmst --horizon-days 365` for a one-year target.
+  Supply `event_time` in days and `event_indicator` (one for the event).
+* The output preserves query order and IDs. It reports each arm mean and
+  the treated minus control difference in probability, measurement units
+  or days. It also reports the estimated treatment probability. Inspect
+  overlap and follow-up support before interpreting a patient contrast.
 
 ### GPU memory and numerical agreement
 
@@ -413,26 +419,18 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
      presence/burstiness/cadence stats fed into each `_SummaryProjector`, 16-d cross-modal presence
      concatenated before `out_proj` (`--enable-presence-features`), and a true 4-d cross-modal
      inter-event clock (`--cross-modal-clock-dim 4` in `CrossModalTimeline`).
-   - Initializes from Stage-2 `SparseTabularCausalPFN_2026-12-09` (`checkpoint.pt` final) and
-     trains in two self-contained phases over `1,500` steps (`grad_accum_steps = 8`):
-     - **Phase 3a (steps `1..250`, frozen-head annealed warmup):** Holds `tabular_head` frozen
-       (`--tabular-freeze-steps 250`, `tabular_lr = 0.0`, `0%` tabular replay) while waking up
-       the from-scratch 5-modality encoder via annealed `aux_z_loss` (`0.35 → 0.0`) and smooth
-       affine ARD gate floor (`0.20 → 0.0`). The trainer backpropagates first through
-       the full prediction head and then through the learned-column-only head. It adds
-       their gradients at the temporal columns and backpropagates once through the
-       encoder. The profiler measures this connected warmup step on synthetic charts,
-       including notes with unusually many measurements.
-     - **Phase 3b (steps `251..1500`, selective gentle head co-adaptation):** Gently unfreezes
-       `tabular_head` (`--tabular-lr 2e-5`, L2-SP `--anchor-weight 2e-4`) on a 3-way mixture
-       (`50%` 8-family tabular replay / `25%` Stream-A `mmai/v23` / `25%` Stream-B informative-presence
-       longitudinal simulator across all **31 non-empty modality subsets** of `{notes, labs, vitals,
-       encounters, pros}` including PROs-only, labs-only, no-PROs, and notes-only, with nonlinear
-       and interacting burst/dropout/collider equations), detaching `tabular_head` on noisy
-       `notes_only` micro-steps (`--detach-head-on-notes-only`). Stream-B training episodes seed
-       their patients with even seeds; monitoring episodes (`sample_informative_presence_episode(...,
-       held_out=True)`) draw odd patient seeds from `np.random.SeedSequence`, following the
-       even-training/odd-evaluation rule of `oci/evaluation/tiers.py`.
+   - The mixed preset initializes from the final `SparseTabularCausalPFN`.
+     Steps 1–250 train the temporal encoder with the tabular head frozen.
+     Steps 251–1,500 adapt both components with an L2 penalty on movement of
+     tabular weights. A typical eight-study update uses three tabular replays,
+     one Stream A v23 study, two Stream B longitudinal studies and two
+     Stream C rich-record studies.
+   - The [fixed prior](unified_prior.md) draws a study endpoint and structural
+     mechanism on available predictors. Stream B includes extra structured
+     columns with probability 0.60. Unmeasured labs have a missing flag. The
+     simulator may draw latent lab values from comparable patients for its
+     own equations. Role hints exclude columns with no context variation.
+     Monitoring tracks the unified draw and a separate presence-based control.
    - **Stream-A `mmai/v23` cache (`artifacts/mmai_v23_multimodal_cache`, `oci/longitudinal/mmai_v23.py`):**
      Strictly patient-disjoint from `TinyOncBERT`'s `notes_read = 564,224` cutoff (`37,421`
      `train_unseen` / `8,422` `validation` / `8,296` reserved `test` patients), using
@@ -621,7 +619,8 @@ preset, and the run directory's `train_args.json` records them with the code
 hashes. A run started from a preset resumes only with that preset and the same
 settings; the device and worker counts may change. Like the tabular trainer,
 training first turns off PyTorch's cuDNN attention backend
-([tabular PFN training](tabular_pfn.md)). Five presets are available.
+([tabular PFN training](tabular_pfn.md)). The compatibility name
+`MultimodalTabularPFN_unified` resolves to `MultimodalTabularPFN`.
 
 | Preset | Recipe |
 |---|---|

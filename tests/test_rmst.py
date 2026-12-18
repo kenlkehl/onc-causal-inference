@@ -161,7 +161,7 @@ def test_tabular_export_and_prediction_in_days(tmp_path, monkeypatch):
     from oci.evaluation.rmst_validation import score_validation
 
     report = score_validation("tabular", tmp_path, tmp_path / "scores", references_only=True, n_boot=20)
-    assert report and all(set(r) == {"cox_rmst_t", "exponential_t", "unadjusted_km"} for r in report.values())
+    assert report and all(set(r) == {"cox_rmst_t", "exponential_t", "unadjusted_km", "reference:zero"} for r in report.values())
     frozen_meta = json.loads((tmp_path / "scores/frozen.json").read_text())
     assert frozen_meta["eval_code_sha256"] and frozen_meta["method_code_sha256"] and frozen_meta["design_sha256"]
     row = json.loads((tmp_path / "scores/cohorts.jsonl").read_text().splitlines()[0])
@@ -215,7 +215,7 @@ def test_writer_free_relabel(tmp_path, monkeypatch):
     from oci.evaluation.rmst_validation import score_validation
 
     report = score_validation("multimodal", dst, tmp_path / "scores", references_only=True, n_boot=20, arm="pilot")
-    assert report and all(set(r) == {"cox_rmst_t", "exponential_t", "unadjusted_km"} for r in report.values())
+    assert report and all(set(r) == {"cox_rmst_t", "exponential_t", "unadjusted_km", "reference:zero"} for r in report.values())
     row = json.loads((tmp_path / "scores/cohorts.jsonl").read_text().splitlines()[0])
     assert row["censoring"] in rmst.CENSORING and row["event_pattern"] in rmst.PATTERNS
     assert row["at_risk_0"] >= 0 and row["at_risk_1"] >= 0

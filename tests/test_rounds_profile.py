@@ -524,6 +524,17 @@ def test_stream_c_context_sizes_are_drawn_as_training_draws_them():
         assert len({seed for seed, _ in sizes}) == len(sizes)
 
 
+def test_stream_c_profiles_unified_without_bound_program(rich_cache):
+    from oci.tabular_pfn.prior import UNIFIED_LIBRARY
+
+    lib = load_library(UNIFIED_LIBRARY)
+    result = _stream_c(lib.path, rich_cache, small_mm(rich_prob=0.25),
+                       replace(TINY, stream_c_episodes=8))
+    assert result["status"] == "measured"
+    assert result["source"]["unified"]["k"] == result["bound"]["k"] > 0
+    assert result["effective"]["inert"] == 0 and result["effective"]["checks"] > 0
+
+
 def test_stream_c_counts_binding_and_record_fallbacks(rich_cache, tmp_path):
     from oci.longitudinal.rich_cache import RichRecordsEpisodeStore
 

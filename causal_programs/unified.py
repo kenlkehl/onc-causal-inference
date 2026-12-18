@@ -17,7 +17,23 @@ import numpy as np
 from . import rmst
 from .numeric import expit
 
-SCHEMA = "unified_prior_v1"
+SCHEMA = "unified_prior_v2"
+CLINICAL = (
+    "dense",
+    "unmeasured",
+    "collider",
+    "presence",
+    "mnar",
+    "heavy",
+    "mask_effect",
+    "unknown",
+    "extraction",
+    "fragment",
+    "one_hot",
+    "epistasis",
+    "dag",
+    "similarity",
+)
 _WEIGHTS = {
     "operators": (
         "linear",
@@ -89,7 +105,25 @@ class UnifiedPrior:
         if "rate_tails" in raw:
             expected.add("rate_tails")
             _validate_rate_tails(raw["rate_tails"])
-        if set(raw) != expected or raw["schema"] != SCHEMA:
+        if raw.get("schema") == SCHEMA:
+            expected |= {
+                "clinical",
+                "rate_tails",
+                "needle_probability",
+                "needle_min_width",
+            }
+            clinical = raw.get("clinical", {})
+            if (
+                not isinstance(clinical, dict)
+                or set(clinical) != set(CLINICAL)
+                or any(not _number(p) or not 0 <= p <= 1 for p in clinical.values())
+            ):
+                raise ValueError(
+                    "clinical requires explicit probabilities for every component"
+                )
+            if "min_expected_events" not in raw.get("rate_tails", {}):
+                raise ValueError("rate_tails needs min_expected_events")
+        if set(raw) != expected or raw["schema"] not in (SCHEMA, "unified_prior_v1"):
             raise ValueError(f"invalid {SCHEMA} keys {sorted(set(raw) ^ expected)}")
         needle = raw.get("needle_probability", 0.0)
         minimum = raw.get("needle_min_width", 20)
@@ -193,7 +227,7 @@ def _rng(seed, slot):
 
 def _validate_rate_tails(config):
     probs = ("propensity_probability", "binary_baseline_probability")
-    if not isinstance(config, dict) or set(config) != {
+    if not isinstance(config, dict) or set(config) - {"min_expected_events"} != {
         *probs,
         "minority_range",
         "min_expected_arm",
@@ -209,6 +243,8 @@ def _validate_rate_tails(config):
         and 0.001 <= interval[0] < interval[1] < 0.5
     ):
         raise ValueError("rate_tails minority_range requires 0.001 <= low < high < 0.5")
+    if not _integer(config.get("min_expected_events", 1)):
+        raise ValueError("rate_tails min_expected_events must be a positive integer")
     if not _integer(config["min_expected_arm"]):
         raise ValueError("rate_tails min_expected_arm must be a positive integer")
 
@@ -226,10 +262,14 @@ def _tail_target(prior, seed, axis, n):
     if rng.random() >= config[axis + "_probability"]:
         return None, "ordinary", 1.0
     low, high = config["minority_range"]
-    if axis == "propensity":
-        low = max(low, config["min_expected_arm"] / n)
-        if low >= high:
-            return None, "size_limited", 1.0
+    budget = (
+        config["min_expected_arm"]
+        if axis == "propensity"
+        else config.get("min_expected_events", 4)
+    )
+    low = max(low, budget / n)
+    if low >= high:
+        return None, "size_limited", 1.0
     rate = float(np.exp(rng.uniform(np.log(low), np.log(high))))
     if rng.random() < 0.5:
         return rate, "low", rate / high
@@ -254,66 +294,139 @@ def _inputs(x):
     return np.clip(z, -5.0, 5.0)
 
 
+def _knot(x, rng):
+    levels = np.unique(x)
+    if len(levels) == 1:
+        return float(levels[0])
+    q = np.quantile(x, rng.uniform(0.2, 0.8))
+    i = np.clip(np.searchsorted(levels, q), 1, len(levels) - 1)
+    return (levels[i - 1] + levels[i]) / 2
+
+
 def _term(kind, x, rng):
+    """Freeze term parameters including knots for real column permutation checks."""
     d = x.shape[1]
     w = rng.normal(size=d) / np.sqrt(d)
     if kind == "linear":
-        return x @ w
+        return lambda a: a @ w
     if kind == "hinge":
-        knot = rng.uniform(-1.0, 1.0, d)
-        return np.maximum(x - knot, 0.0) @ w
+        knot = np.array([_knot(c, rng) for c in x.T])
+        return lambda a: np.maximum(a - knot, 0.0) @ w
     if kind == "threshold":
-        return (x @ w > rng.uniform(-0.7, 0.7)).astype(float)
+        knot = _knot(x @ w, rng)
+        return lambda a: (a @ w > knot).astype(float)
     if kind == "product":
-        return np.prod(x, axis=1)
+        return lambda a: np.prod(a, axis=1)
     if kind == "tree":
-        # Depth-two tree with random leaves. A split can reuse a variable.
         a, b, c = np.resize(rng.permutation(d), 3)
-        left, right, root = rng.uniform(-0.65, 0.65, 3)
+        root = _knot(x[:, a], rng)
+        branch = x[:, a] > root
+        if not branch.any() or branch.all():
+            return lambda z: z @ w
+        left = _knot(x[branch, b], rng)
+        right = _knot(x[~branch, c], rng)
         l, r, s, t = rng.normal(size=4)
-        return np.where(
-            x[:, a] > root,
-            np.where(x[:, b] > left, l, r),
-            np.where(x[:, c] > right, s, t),
+        return lambda z: np.where(
+            z[:, a] > root,
+            np.where(z[:, b] > left, l, r),
+            np.where(z[:, c] > right, s, t),
         )
-    projection = x @ (rng.normal(size=(d, 12)) / np.sqrt(d))
+    if kind in ("conjunction", "epistasis"):
+        cut = np.array([_knot(c, rng) for c in x.T])
+        if kind == "conjunction":
+            return lambda a: (a > cut).all(1).astype(float)
+        design = np.column_stack((np.ones(len(x)), x))
+        projection = np.linalg.lstsq(design, x.prod(1), rcond=None)[0]
+        return lambda a: a.prod(1) - projection[0] - a @ projection[1:]
+    projection = rng.normal(size=(d, 12)) / np.sqrt(d)
     if kind == "network":
-        basis = np.tanh(projection + rng.normal(size=12))
-    else:
-        # Random Fourier features approximate a draw with an RBF kernel.
-        basis = np.cos(
-            projection * rng.uniform(0.35, 2.0) + rng.uniform(0, 2 * np.pi, 12)
-        )
-    return basis @ rng.normal(size=12)
+        bias, weights = rng.normal(size=(2, 12))
+        return lambda a: np.tanh(a @ projection + bias) @ weights
+    freq, bias, weights = (
+        rng.uniform(0.35, 2.0),
+        rng.uniform(0, 2 * np.pi, 12),
+        rng.normal(size=12),
+    )
+    return lambda a: np.cos((a @ projection) * freq + bias) @ weights
 
 
-def _function(z, support, prior, rng):
-    """Partition a random support into terms. Discard splits with no realized variation."""
+def _function(z, support, prior, rng, *, interaction=False):
+    """Require realized sensitivity for each labelled input, with knots and scaling fixed."""
     if not len(support):
-        return np.zeros(len(z)), []
+        return np.zeros(len(z)), [], {}
     indices = list(rng.permutation(support))
     y = np.zeros(len(z))
-    terms = []
+    terms, changes = [], {}
     while indices:
         kind = prior.choose("operators", rng)
         limit = 3 if kind == "tree" else 4 if kind == "product" else 6
         size = min(
             len(indices), int(rng.integers(2 if kind == "product" else 1, limit + 1))
         )
+        if interaction and not terms and len(indices) >= 2:
+            kind = rng.choice(["conjunction", "epistasis"])
+            size = min(len(indices), int(rng.integers(2, 4)))
         cols, indices = indices[:size], indices[size:]
         if kind == "product" and size == 1:
             kind = "linear"
         x = z[:, cols]
-        v = _term(kind, x, rng)
-        if v.std() < 1e-8:
+        weight = rng.choice([-1.0, 1.0]) * rng.uniform(0.2, 1.5)
+        for attempt in range(3):
+            if attempt == 2:
+                kind = "linear"
+            law = _term(kind, x, rng)
+            v = law(x)
+            if v.std() < 1e-8:
+                continue
+            tests = {}
+            shuffled = x.copy()
+            for j, col in enumerate(cols):
+                shuffled[:, j] = np.roll(x[:, j], 1)
+                change = (law(shuffled) - v) * (weight / v.std())
+                shuffled[:, j] = x[:, j]
+                if np.max(abs(change)) <= 1e-5:
+                    break
+                tests[int(col)] = change
+            if len(tests) == size:
+                break
+        else:
+            # Leave no inert labels even on a degenerate or highly discrete input.
             kind = "linear"
-            v = _term(kind, x, rng)
-        terms.append(kind)
-        y += rng.choice([-1.0, 1.0]) * rng.uniform(0.2, 1.5) * _unit(v)
-    if y.std() < 1e-8:
-        y = z[:, support] @ rng.normal(size=len(support))
-        terms = ["linear"]
-    return np.clip(_unit(y), -3.0, 3.0), terms
+            v = x.sum(1)
+            tests = {
+                int(c): weight * (np.roll(z[:, c], 1) - z[:, c]) / max(v.std(), 1e-10)
+                for c in cols
+            }
+        y += weight * _unit(v)
+        terms.append(str(kind))
+        changes.update(tests)
+    std = max(y.std(), 1e-10)
+    raw = (y - y.mean()) / std
+    # Smooth bounding avoids creating flat regions at the extremes.
+    bounded = 3 * np.tanh(raw / 3)
+    sensitivity = {
+        str(c): float(np.max(abs(3 * np.tanh((raw + v / std) / 3) - bounded)))
+        for c, v in changes.items()
+    }
+    if y.std() < 1e-8 or min(sensitivity.values()) <= 1e-6:
+        return _linear_fallback(z, support, rng)
+    return bounded, terms, sensitivity
+
+
+def _linear_fallback(z, support, rng):
+    x = z[:, support]
+    weights = rng.choice([-1.0, 1.0], len(support)) * rng.uniform(
+        0.3, 1.0, len(support)
+    )
+    v = x @ weights
+    sd = max(v.std(), 1e-10)
+    raw = _unit(v)
+    y = 3 * np.tanh(raw / 3)
+    sensitivity = {}
+    for c, col, w in zip(support, x.T, weights):
+        shifted = raw + (np.roll(col, 1) - col) * w / sd
+        sensitivity[str(c)] = float(np.max(abs(3 * np.tanh(shifted / 3) - y)))
+    return y, ["linear"], sensitivity
 
 
 def _support(eligible, shared, prior, rng):
@@ -331,13 +444,14 @@ def _logit(p):
     return np.log(p) - np.log1p(-p)
 
 
-def _mean_logistic(score, mean):
+def _mean_logistic(score, mean, n_ctx=None):
     """A cohort intercept, calibrated on pretreatment inputs alone."""
+    context = score[:n_ctx]
     intercept = _logit(mean)
     lo, hi = intercept - score.max(), intercept - score.min()
     for _ in range(32):
         mid = (lo + hi) / 2
-        if expit(score + mid).mean() < mean:
+        if expit(context + mid).mean() < mean:
             lo = mid
         else:
             hi = mid
@@ -405,7 +519,7 @@ def _calibrate(
     # Fixed absolute floors would force extreme slopes for rare treatment
     # or events. Express the tail floor relative to the rarer category.
     floor *= floor_scale
-    best = None
+    best = previous = None
     for attempt in range(prior.raw["max_attempts"]):
         values, payload = draw(attempt, band)
         signal = float((abs(values.mean()) if constant else values.std()) / unit)
@@ -413,6 +527,16 @@ def _calibrate(
             best = signal, payload
         if signal >= floor:
             break
+        # The same deterministic score at the same cap cannot improve.
+        if key == "propensity" and payload[1] >= prior.raw["assignment_strength"][1]:
+            break
+        if (
+            key in ("binary_baseline", "rmst_baseline")
+            and attempt
+            and np.array_equal(previous, values)
+        ):
+            break
+        previous = values
     value, payload = best
     info = {
         "band": band,
@@ -433,8 +557,17 @@ def _gain(attempt, band):
     return 1.0 + 0.5 * attempt
 
 
-def draw_mechanism(prior, seed, x, *, effect=None, table_width=None):
+def collider_parents(seed, n):
+    return _rng(seed, 67).standard_normal((2, n))
+
+
+def draw_mechanism(
+    prior, seed, x, *, effect=None, table_width=None, n_ctx=None, mask=None
+):
     """Shared structural equations. The support pool is independent of extra distractors."""
+    n_ctx = len(x) if n_ctx is None else int(n_ctx)
+    if not 1 <= n_ctx <= len(x):
+        raise ValueError("n_ctx must fit the sampled cohort")
     z = _inputs(x)
     eligible = np.flatnonzero(z.std(0) > 1e-7)
     width = x.shape[1] if table_width is None else table_width
@@ -443,6 +576,12 @@ def draw_mechanism(prior, seed, x, *, effect=None, table_width=None):
     needle = needle_eligible and sparse_rng.random() < prior.raw.get(
         "needle_probability", 0.0
     )
+    clinical = prior.raw.get("clinical", {})
+    dense = (
+        not needle
+        and len(eligible) >= 15
+        and _rng(seed, 61).random() < clinical.get("dense", 0)
+    )
     if needle:
         count = min(len(eligible), int(sparse_rng.integers(1, 3)))
         eligible = sparse_rng.choice(eligible, size=count, replace=False)
@@ -450,7 +589,7 @@ def draw_mechanism(prior, seed, x, *, effect=None, table_width=None):
     randomized = design.random() < prior.raw["randomized_probability"]
     randomized_draw = randomized
     prevalence = design.uniform(*prior.raw["propensity_range"])
-    target, rate_band, floor_scale = _tail_target(prior, seed, "propensity", len(x))
+    target, rate_band, floor_scale = _tail_target(prior, seed, "propensity", n_ctx)
     if target is not None:
         prevalence = target
     strength = design.uniform(*prior.raw["assignment_strength"])
@@ -471,13 +610,70 @@ def draw_mechanism(prior, seed, x, *, effect=None, table_width=None):
         if kind in ("varying", "reversal")
         else []
     )
-    prognostic, y_ops = _function(z, y_idx, prior, _rng(seed, 15))
-    assignment, t_ops = _function(z, t_idx, prior, _rng(seed, 16))
-    modifier, e_ops = _function(z, e_idx, prior, _rng(seed, 17))
+    if needle and len(eligible):
+        # Let a single parent act on just one equation. Preserve the sampled
+        # modifier law and never add assignment effects in randomized studies.
+        a, b = int(eligible[0]), int(eligible[-1])
+        y_idx = [] if flat or sparse_rng.random() < 0.25 else [a]
+        t_idx = (
+            []
+            if randomized or sparse_rng.random() < 0.2
+            else [b if sparse_rng.random() < 0.5 else a]
+        )
+        if len(e_idx):
+            e_idx = [b]
+        elif not len(t_idx) and not len(y_idx):
+            if not randomized:
+                t_idx = [a]
+            elif not flat:
+                y_idx = [a]
+    if dense and not randomized and not flat:
+        count = _rng(seed, 62).integers(15, len(eligible) + 1)
+        y_idx = t_idx = _rng(seed, 63).choice(eligible, count, replace=False)
+    interaction = _rng(seed, 64).random() < clinical.get("epistasis", 0)
+    if interaction and not needle and len(e_idx) and len(eligible) >= 2:
+        e_idx = _rng(seed, 65).choice(eligible, min(3, len(eligible)), replace=False)
+    prognostic, y_ops, dy = _function(z, y_idx, prior, _rng(seed, 15))
+    assignment, t_ops, dt = _function(z, t_idx, prior, _rng(seed, 16))
+    modifier, e_ops, de = _function(
+        z, e_idx, prior, _rng(seed, 17), interaction=interaction
+    )
+    # These latent causes are never passed to the network. A shared cause
+    # induces residual confounding. Separate causes can meet at a measured collider.
+    hidden = _rng(seed, 66)
+    unmeasured = (
+        not randomized and not flat and hidden.random() < clinical.get("unmeasured", 0)
+    )
+    collider = (
+        not randomized and not flat and hidden.random() < clinical.get("collider", 0)
+    )
+    if unmeasured:
+        parent = hidden.standard_normal(len(x))
+        assignment += hidden.uniform(0.35, 1.0) * parent
+        prognostic += hidden.choice([-1, 1]) * hidden.uniform(0.35, 1.0) * parent
+    if collider:
+        left, right = collider_parents(seed, len(x))
+        assignment += 0.8 * left
+        prognostic += 0.8 * right
+    missing_effect = False
+    if mask is not None and hidden.random() < clinical.get("mask_effect", 0):
+        for score, columns in ((assignment, t_idx), (prognostic, y_idx)):
+            available = [j for j in columns if 0 < mask[:, j].mean() < 1]
+            if available:
+                missing_effect = True
+                score += (
+                    hidden.choice([-1, 1])
+                    * hidden.uniform(0.2, 0.7)
+                    * _unit(mask[:, hidden.choice(available)])
+                )
+    # Smoothly bound log risks before sampling the survival law.
+    if unmeasured or collider or missing_effect:
+        prognostic = 3 * np.tanh(prognostic / 3)
+        assignment = 3 * np.tanh(assignment / 3)
 
     def assign(attempt, band):
         gain = min(strength * _gain(attempt, band), prior.raw["assignment_strength"][1])
-        prob = _mean_logistic(assignment * gain, prevalence)
+        prob = _mean_logistic(assignment * gain, prevalence, n_ctx)
         return prob, (prob, gain)
 
     (propensity, strength), prop_info = _calibrate(
@@ -496,6 +692,7 @@ def draw_mechanism(prior, seed, x, *, effect=None, table_width=None):
     a, b, c = flags
     roles = np.select([a & c, c, a & b, b, a], [5, 4, 3, 2, 1], 0).astype(np.int64)
     meta = {
+        "n_ctx": n_ctx,
         "family": "unified",
         "source": "unified",
         "macro": None,
@@ -518,7 +715,12 @@ def draw_mechanism(prior, seed, x, *, effect=None, table_width=None):
             for key, mask in zip(("t", "y", "tau"), flags)
         },
         "structural_constant": not len(e_idx),
-        "flat_baseline": not len(y_idx),
+        "flat_baseline": not len(y_idx) and not unmeasured and not collider,
+        "permutation_sensitivity": {"t": dt, "y": dy, "tau": de},
+        "unmeasured": bool(unmeasured),
+        "collider_parents": bool(collider),
+        "mask_effect": missing_effect,
+        "dense": bool(dense and not randomized and not flat),
         "n_active": int((roles >= 2).sum()),
         "n_conf": int((roles == 3).sum()),
         "n_mod": int((roles == 4).sum()),
@@ -552,33 +754,43 @@ def _effect(m, attempt, band, magnitude):
 
 
 def _binary(m, p0, scale, attempt, band):
+    """Use the same feasible amplitude for either sign on the chosen link."""
     base, delta = _effect(m, attempt, band, m.prior.raw["binary_magnitude"])
-    info = {"requested_mean_rd": float(base), "effect_multiplier": 1.0}
+    constant = m.meta["structural_constant"]
+    info = {
+        "requested_mean_rd": float(base) if constant else None,
+        "effect_multiplier": 1.0,
+    }
     if m.meta["effect_structure"] == "zero":
         return p0.copy(), info
-    # Contract the entire function, never individual rows. Variable effects
-    # are generated directly on the link to preserve their sign structure.
-    for i in range(32):
-        factor = 0.75**i
-        shift = delta * factor * {"rd": 1.0, "rr": 2.0, "odds": 5.0}[scale]
-        if not m.meta["structural_constant"]:
-            info["requested_mean_rd"] = None
-            if scale == "odds":
-                p1 = expit(_logit(p0) + shift)
-            elif scale == "rr":
-                p1 = p0 * np.exp(shift)
-            else:
-                p1 = p0 + shift
-            if not np.all((p1 > 0) & (p1 < 1)):
-                continue
+    # Both signs must fit, including where a reversal has its largest excursion.
+    eps = 1e-7
+    room = np.minimum(p0 - eps, 1 - eps - p0)
+    if scale in ("rd", "rr"):
+        # On the relative risk scale, RR = 1 + delta. The common multiplier
+        # retains the original effect support, including exact zero crossings.
+        change = base + delta
+        if scale == "rr":
+            change = p0 * (base / p0.mean() if constant else 2 * delta)
+        factor = min(1.0, float(np.min(room / np.maximum(abs(change), 1e-20))))
+        p1 = p0 + factor * change
+    elif scale == "odds":
+        eta = _logit(p0)
+        bound = _logit(1.0 - eps) - abs(eta)
+        if constant:
+            extent = bound.min()
+            capacity = min(
+                abs((expit(eta + sign * extent) - p0).mean()) for sign in [-1.0, 1.0]
+            )
+            factor = min(1.0, capacity / max(abs(base), 1e-20))
+            p1 = binary_arms(p0, 0.0, base * factor, scale)
         else:
-            try:
-                p1 = binary_arms(p0, shift, base * factor, scale)
-            except ValueError:
-                continue
-        info["effect_multiplier"] = float(factor)
-        return p1, info
-    raise ValueError("cannot produce valid risks for this treatment law")
+            factor = min(1.0, float(np.min(bound / np.maximum(abs(5 * delta), 1e-20))))
+            p1 = expit(eta + 5 * factor * delta)
+    else:
+        raise ValueError("unknown binary scale")
+    info["effect_multiplier"] = float(factor)
+    return p1, info
 
 
 def render(m, outcome_type, *, binary_scale=None, censor_score=None):
@@ -598,7 +810,7 @@ def render(m, outcome_type, *, binary_scale=None, censor_score=None):
         # A random risk range leaves headroom for either treatment direction.
         # Draw it independently of effect size, link and modifier support.
         risk_target, rate_band, floor_scale = _tail_target(
-            prior, m.seed, "binary_baseline", n
+            prior, m.seed, "binary_baseline", meta["n_ctx"]
         )
         if "rate_tails" in prior.raw:
             meta.update(
@@ -609,7 +821,7 @@ def render(m, outcome_type, *, binary_scale=None, censor_score=None):
             # Leave room on both sides of the target for patient variation.
             high = min(high, 0.5 * min(risk_target, 1.0 - risk_target))
             low = min(low, high)
-        margin = rng.uniform(low, high)
+        margin = max(1e-6, rng.uniform(low, high))
         meta["risk_margin"] = float(margin)
     elif outcome_type == "continuous":
         unit = np.exp(rng.uniform(-1.6, 2.8))
@@ -646,15 +858,26 @@ def render(m, outcome_type, *, binary_scale=None, censor_score=None):
         if outcome_type == "binary":
             span = 1.0 - 2.0 * margin
             if risk_target is None:
-                p0 = margin + span * expit(intercept / max(1.0, gain) + eta)
+                p0 = margin + span * expit(intercept + eta)
             else:
                 # Refit the intercept after each slope retry, using only X.
-                p0 = margin + span * _mean_logistic(eta, (risk_target - margin) / span)
+                p0 = margin + span * _mean_logistic(
+                    eta, (risk_target - margin) / span, meta["n_ctx"]
+                )
         elif outcome_type == "continuous":
             p0 = (intercept + slope * gain * m.baseline) * unit
         else:
             p0 = rmst.arm_mean(eta, 0.0, params) / h
         return p0, (p0, eta)
+
+    baseline_scale = floor_scale
+    if risk_target is not None:
+        # A balanced two-level score with bounded slope cannot span the
+        # whole rare-class mean. Budget only 75% of the remaining distance
+        # to the risk margin. Keep the weak/regular/strong ordering intact.
+        available = min(risk_target, 1.0 - risk_target) - margin
+        strong = prior.raw["signal_floors"]["binary_baseline"][1]
+        baseline_scale = min(floor_scale, 0.75 * available / max(strong, 1e-12))
 
     (p0, eta), baseline_info = _calibrate(
         prior,
@@ -664,7 +887,7 @@ def render(m, outcome_type, *, binary_scale=None, censor_score=None):
         control,
         unit=unit,
         exempt=meta["flat_baseline"],
-        floor_scale=floor_scale,
+        floor_scale=baseline_scale,
     )
 
     def contrast(attempt, band):
@@ -678,7 +901,9 @@ def render(m, outcome_type, *, binary_scale=None, censor_score=None):
             base, delta = _effect(m, attempt, band, prior.raw["log_hazard_magnitude"])
             effect = base + delta
             # Keep both event rates inside the numerical limits of the RMST engine.
-            effect *= min(1.0, (5.99 - abs(eta).max()) / max(1e-10, abs(effect).max()))
+            mult = max(abs(params["early"]), abs(params["late"]), 1.0)
+            room = np.maximum(5.99 - abs(eta), 0.0) / mult
+            effect *= min(1.0, float(np.min(room / np.maximum(abs(effect), 1e-12))))
             p1 = rmst.arm_mean(eta, effect, params) / h
             payload = effect
         return p1 - p0, (p1, payload)
@@ -720,7 +945,7 @@ def render(m, outcome_type, *, binary_scale=None, censor_score=None):
         follow, event = rmst.sample_followup(
             eta, effect, m.t, params, noise, censor_score=censor_score
         )
-        y = follow / h
+        y = rmst.followup_fraction(follow, event, h)
         out.update(event=event.astype(np.float32), time=y.astype(np.float32))
         meta.update(
             source_is_null_hte=meta["structural_constant"],
@@ -730,6 +955,9 @@ def render(m, outcome_type, *, binary_scale=None, censor_score=None):
         )
     diff = p1 - p0
     meta.update(
+        is_structural_constant=meta["structural_constant"],
+        is_constant_cate=bool(diff.std() <= 1e-7),
+        is_null_hte=bool(diff.std() <= 1e-7),
         mean_effect=float(diff.mean()),
         effect_sd=float(diff.std()),
         sign_change=bool(diff.min() < -1e-7 and diff.max() > 1e-7),
@@ -743,28 +971,50 @@ def render(m, outcome_type, *, binary_scale=None, censor_score=None):
     return out
 
 
-def record_study(prior, records, rng):
+def record_study(
+    prior,
+    records,
+    rng,
+    *,
+    n_ctx=None,
+    defer=False,
+    endpoint="binary",
+    censor_score=None,
+    latent=None,
+):
     """Bind scores to documented columns. Preserve the draw until the endpoint is chosen."""
     names = sorted(records)
     if not names:
         raise ValueError("a record study needs at least one documented column")
     seed = int(rng.integers(0, 2**63))
     x = np.column_stack([records[k] for k in names])
-    m = draw_mechanism(prior, seed, x)
-    episode = render(m, "binary")
+    # Missing measurements represent latent variation. Sample within
+    # severity strata when available, without using treatment or outcome.
+    mask = ~np.isfinite(x)
+    donor = _rng(seed, 72)
+    for j in np.flatnonzero(mask.any(0)):
+        obs = np.flatnonzero(~mask[:, j])
+        miss = np.flatnonzero(mask[:, j])
+        if not len(obs):
+            x[:, j] = 0.0
+        elif latent is None:
+            x[miss, j] = donor.choice(x[obs, j], size=len(miss))
+        else:
+            rank = obs[np.argsort(latent[obs])]
+            pos = np.searchsorted(latent[rank], latent[miss])
+            delta = donor.integers(
+                -max(1, len(rank) // 8), max(2, len(rank) // 8 + 1), len(miss)
+            )
+            x[miss, j] = x[rank[np.clip(pos + delta, 0, len(rank) - 1)], j]
+    m = draw_mechanism(prior, seed, x, n_ctx=n_ctx, mask=mask)
     refs = {key: [names[j] for j in cols] for key, cols in m.meta["support"].items()}
     reads = sorted(set().union(*refs.values()))
     digest = hashlib.sha256(
         json.dumps([prior.sha256, seed, names, refs], sort_keys=True).encode()
     ).hexdigest()
-    return {
-        "true_prop": episode["true_propensity"],
-        "p0": episode["true_y0"],
-        "p1": episode["true_y1"],
-        "t": episode["t"],
-        "y": episode["y"],
-        "event": None,
-        "outcome_type": "binary",
+    result = {
+        "true_prop": m.propensity.astype(np.float32),
+        "t": m.t,
         "_unified": m,
         "is_null_hte": m.meta["structural_constant"],
         "program_kind": "unified",
@@ -775,4 +1025,23 @@ def record_study(prior, records, rng):
         "program_columns": reads,
         "library_attempts": 1,
         "role_names": refs,
+    }
+
+    return result if defer else render_record(result, endpoint, censor_score)
+
+
+def render_record(result, endpoint, censor_score=None):
+    episode = render(result["_unified"], endpoint, censor_score=censor_score)
+    return {
+        **result,
+        "p0": episode["true_y0"],
+        "p1": episode["true_y1"],
+        "y": episode["y"],
+        "event": episode.get("event"),
+        "outcome_type": endpoint,
+        **{
+            k: episode["meta"][k]
+            for k in ("rmst", "horizon_days", "ite_sd_days", "is_null_hte")
+            if k in episode["meta"]
+        },
     }

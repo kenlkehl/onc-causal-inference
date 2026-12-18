@@ -136,8 +136,11 @@ vary).
 python -m oci.tabular_pfn.cli train --run-dir RUN_DIR --preset SparseTabularCausalPFN --num-workers 12 --device cuda
 ```
 
-Use `--outer-loop` for adaptive sampling. File and code hashes, training
-settings and any overrides are recorded in the run directory.
+The default is the experimental fixed [v4 distribution](unified_prior.md).
+Training records the generator and library hashes, numerical policy and overrides.
+`SparseTabularCausalPFN_unified` is a compatibility spelling for the same preset.
+Resuming requires the same generator and library. Use a fresh run directory
+when either changes.
 
 Training (`run_tabular_training`, and `train_multimodal_pfn` for Stage-3 models) first turns off
 PyTorch's cuDNN scaled-dot-product-attention backend (`disable_cudnn_attention`). With PyTorch 2.15
@@ -212,7 +215,17 @@ Every column in `--role-report` (`.csv` or `.json`) reports:
 Key CLI flags across subcommands (`python -m oci.tabular_pfn.cli {train,resume,evaluate,predict}`):
 - `predict`: `--cv-folds K` (stratified out-of-fold predictions for all $N$ patients + fold-averaged role report), `--context-size K` or `--queries FILE`, `--role-report PATH.{csv,json}`, `--print-roles` (print summary without writing a file), `--role-summary-top-k 15` (`0` disables stdout table), `--uncalibrated-roles` (disable EM sparsity calibration), `--query-batch-size 512`, `--checkpoint {final,best}`.
 - `evaluate`: `--num-features P`, `--family {all,sparse_oci,reequation_calc,nemotron_design,tree_subgroup,causal_scm,interacting_clinical,universal_nonparametric,informative_presence_ehr}` (always locks `nemotron_design` to the 1,000 `split == "held_out"` designs), `--no-baselines`, `--checkpoint {final,best}`. `evaluate` and `predict` load the final `checkpoint.pt` unless `--checkpoint best` asks for `best_checkpoint.pt` (used when present), as does `load_tabular_run` unless `prefer_best=True`. The prior is the run's saved `PriorConfig`; `--min-features`, `--max-features`, `--null-hte-prob`, and `--design-bank` override it. Without `--seed`, episodes use the tier registry's `validation_final` seeds (`benchmarks/pfn_tiers.json`); `--seed S` uses the development seeds `2*(S+i)+1` (always odd, so never a training episode). The output adds `episode_seeds` and a `harness` block scored by `oci/evaluation/cate_metrics.py` (equal study weights, cluster-bootstrap intervals) for the model, an arm-mean baseline, and the ridge R-learners. The training monitor scores the registry's `selection` seeds. See [Evaluating the causal foundation models](pfn_evaluation.md).
-- `train` flags: `--use-v5-epistasis`, `--epi-pair-k 32`, `--pair-top-k 20`, `--top-k-nuis 160`, `--top-k-cate 128`, `--attn-slots 64`, `--dense-conf-prob 0.30`, `--presence-modality-blocks` (prior; `--no-` form too). Numerical settings: `--loo-mode {clamp_legacy,exact}`, `--loo-max-leverage`, `--zero-x2-binary`, `--small-p-fixes`, `--small-p-em-min-features`. Program library and warm start: `--prior-library PATH`, `--init-from RUN_DIR_OR_CHECKPOINT`. Every boolean model flag also has a `--no-` form. `--preset NAME` supplies the defaults of the training, prior, and model flags (explicit flags override it; `--steps` is then optional). Every `train` writes `RUN_DIR/train_args.json`: the resolved training settings, prior, and model config, the preset and any flag that differs from it, the SHA-256 of the `oci/tabular_pfn` sources, and the git commit.
+- `train` reads `--preset`, with explicit flags taking precedence. The mixed
+  preset uses `--continuous-outcome-prob 0.25`, `--survival-outcome-prob 0.25`,
+  `--survival-estimand rmst`, `--role-hint-prob 0.5`, `--ridge-precision mixed`
+  and `--attention-precision fp32_eval`. The remaining studies have binary outcomes.
+  `--prior-library PATH` selects the study distribution. `--outer-loop` enables
+  the experimental teacher. `--historical-families` selects archived replay.
+  Family weights and historical missingness and support overrides apply to
+  replay. Unified runs read those design choices from the library.
+  `--init-from` loads starting weights with a fresh optimizer.
+  Run `python -m oci.tabular_pfn.cli train --help` for network dimensions,
+  numerical options and machine settings. Each run writes `train_args.json`.
 - `resume`: `--run-dir DIR --steps TOTAL_STEPS` resumes optimizer state, model config, and saved prior. A run trained with `--preset` resumes only with the same `--preset` (which then supplies `--steps` and the other training settings) and refuses training settings that differ from `train_args.json`, and a library whose SHA-256 differs from the recorded one.
 
 ## Proof-of-Concept Stress-Test Benchmark (`P = 50, 500, 2,000`)

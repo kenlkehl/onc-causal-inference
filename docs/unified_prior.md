@@ -1,411 +1,212 @@
-# A shared study generator for the causal PFN
+# The study distribution for the causal PFN
 
-The `SparseTabularCausalPFN` and `MultimodalTabularPFN` training presets
-both read the [unified prior](../benchmarks/prior_rounds/library/unified_v3.json).
-The two names ending in `_unified` use the same starting distribution.
-A prior specifies how likely different data-generating mechanisms are during
-training. These probabilities are design choices for experiments. They do
-not estimate how common the mechanisms are in oncology.
+A study is one prediction problem. The model sees context patients with their
+observed treatments and outcomes, then predicts both arm means for new
+patients. The simulator knows the two true means and can score the difference
+directly. A *prior* is the distribution of these problems during training.
 
-The training mix is 50% binary, 25% continuous and 25% direct restricted
-mean survival time (RMST). Each study has a single endpoint. The tabular
-preset uses mixed-precision ridge, BF16 training attention when available
-and FP32 attention for evaluation and prediction.
+`SparseTabularCausalPFN` and `MultimodalTabularPFN` use the same experimental
+[fixed distribution](../benchmarks/prior_rounds/library/unified_v4.json).
+The suffix `_unified` is a compatibility alias. The default draws 50% binary,
+25% continuous and 25% direct restricted mean survival time (RMST) studies.
+These probabilities describe training design. The full-scale
+[comparison](#compare-candidates) remains a prerequisite for promotion.
 
 ## What changes from one study to the next
 
-1. **Patients and measurements.** The tabular adapter draws correlated
-   factors, sometimes selects patients from a larger source population, and
-   generates binary, ordinal, continuous, skewed, heavy-tailed and count columns.
-   Measurements may be complete, randomly missing, or missing more often at
-   some levels of an access factor. The tabular equations use measured inputs
-   with a mean fill for missing values. The model receives missingness masks.
-   Additional columns can include noisy proxies.
-2. **Treatment and prognosis.** Each equation samples its own variables.
-   A shared variable can affect both treatment and outcome. About 15% of
-   studies randomize treatment and 5% deliberately have flat baseline risk.
-   Otherwise assignment depends on a function of pretreatment inputs with
-   an intercept calibrated to a sampled prevalence.
-3. **Effect structure.** A separate draw chooses zero effect (15%), a constant
-   coefficient (25%), varying magnitude in one direction (45%) or a reversal
-   across patients (15%). Each function can combine linear terms, hinges,
-   thresholds, products, trees, neural networks and random Fourier features.
-   Functions can be simple even in very wide tables. These weights describe
-   a structural coefficient. When early and late effects differ, survival
-   time gained can reverse sign even with a common coefficient.
-4. **Outcomes and observation.** Binary treatment effects operate on risk
-   difference, log risk ratio or log odds ratio, with respective probabilities
-   30%, 30% and 40%. Impossible risk changes are contracted jointly across
-   patients. Continuous studies use an additive mean shift with normal,
-   skewed or heavy-tailed errors and optional variation in the noise scale.
-   Survival studies draw exponential, Weibull, delayed, waning or crossing
-   event laws and a separate observation process. The model receives follow-up
-   through 180, 365 or 730 days, scaled to the horizon, and an event indicator.
-   The two targets are expected restricted times under each treatment.
-   A contrast of 0.05 at a 730-day horizon is 36.5 days.
+1. **Patients and measurements.** The generator draws correlated patient
+   factors, sometimes with selective enrollment. Tabular features can be
+   binary, continuous, ordinal, count, skewed, heavy-tailed or grouped into
+   one-hot indicators. Dependence can include nonlinear parent-child effects.
+2. **Structural roles.** Three equations describe treatment assignment,
+   prognosis and the treatment coefficient. Their inputs can overlap.
+   The generator combines linear terms, hinges, thresholds, trees, products,
+   small nonlinear networks and Fourier terms. Some studies include conjunctions
+   and interactions with linear main effects removed. Knots use the realized
+   inputs. A cyclic permutation checks that each labeled input affects its
+   equation with other inputs and coefficients held fixed.
+3. **Clinical complications.** Hidden common causes can affect treatment
+   and prognosis together, including when an observed variable predicts
+   assignment alone. Other studies observe a collider of two distinct
+   latent causes. Additional measurements include utilization, bursts,
+   dropout, access, noisy proxies, partially observed alternative encodings
+   and similarity scores. A structural noise label can still carry
+   statistical information about a parent.
+4. **Observation.** A latent value can influence its own chance of being
+   observed. A missingness indicator can itself enter assignment or prognosis.
+   The causal equations and proxy parents use the underlying values. The model
+   receives measured values and masks, which can include recording error,
+   heavy missingness and explicit unknown status. The tabular sampler protects
+   two observed context rows per masked column when possible. This does not
+   guarantee meaningful variation.
+5. **Outcomes.** Binary studies use risk differences (30%), risk ratios
+   (30%) or odds ratios (40%). Continuous studies vary the measurement scale,
+   residual distribution and variance. Survival studies include exponential,
+   Weibull, delayed, waning and crossing hazard effects, with complete,
+   administrative, independent, treatment-dependent or covariate-dependent
+   follow-up. Training targets the area under each survival curve up to the
+   study horizon as a fraction of that horizon. Prediction reports days.
 
-The same [mechanism engine](../causal_programs/unified.py) supplies the three
-multimodal training streams and tabular replay. Stream A supplies eligible
-v23 measurements and optionally note cadence. Stream B supplies documented
-clinical and presence features. Stream C supplies eligible documented fields
-from cached charts. For these streams the patient records provide the population
-and measurement process. Feature extraction and practice capture can hide
-part of a cause from the model. An oracle contrast given the full record can
-therefore be more specific than the contrast identifiable from the visible
-inputs. The record adapters reuse the original structural scores for each
-endpoint. They never need to recover a hazard or a continuous response by
-inverting a fitted binary risk.
-
-The tabular sampler draws 4% of studies with one column, 12% with 2–5,
-16% with 6–19, 28% with 20–199 and 40% with 200–3,500. A pool of 2–40
-candidate columns is limited by the available width. The size of that pool
-changes which relationships are possible. Width, assignment design, treatment
-structure, measurement regime and endpoint use separate random streams.
-To hold the original causal variables and factual data fixed while changing
-width, use `sample_unified_study(..., num_features=1, extra_features=31)`.
-Changing `num_features` alone changes the eligible pool.
+Treatment coefficients are exactly zero in 15% of draws, constant nonzero
+in 25%, varying in one direction in 45% and sign-changing in 15%. A record
+with no usable predictor may require a constant equation. The modifier label
+refers to the coefficient on the selected structural scale. A constant odds
+ratio can produce a larger risk difference in a patient at higher baseline
+risk. A constant hazard ratio can also produce different gains in days.
+`is_structural_constant` describes the coefficient. `is_constant_cate` and
+`is_null_hte` describe variation of the arm difference on the prediction scale.
 
 ### Sparse signals in wide studies
 
-At a base width of at least `needle_min_width` (20), a study has probability
-`needle_probability` (0.25) of restricting the shared pool to one or two
-random, nonconstant inputs. When both sizes are possible they are equally
-likely. The remaining measurements, proxies, missingness and table width
-stay intact. For records, width means the number of inputs supplied by the
-record adapter. Appended distractors in a paired experiment never change
-eligibility. The starting tabular distribution therefore deliberately makes
-0.68 × 0.25 = 17% of all studies sparse this way.
+| Candidate columns | Probability |
+|---|---:|
+| 1 | 4% |
+| 2–5 | 12% |
+| 6–19 | 16% |
+| 20–199 | 28% |
+| 200–3,500 | 40% |
 
-Distinguish the selected pool from the union of predictors actually used by
-the assignment, prognosis and treatment equations. A randomization or null
-draw can leave part or all of the pool unused. Ordinary studies can also
-use only one or two predictors. The counts include instruments and exclude
-columns used solely for censoring. Divide `n_needle` and
-`n_wide_one_or_two` separately by `n_needle_eligible` after summing over
-steps. The population audit gives the same breakdown by study type.
+In 25% of eligible tables (at least 20 columns), the generator limits the
+three equations to one or two potential parents. Assignment, prognosis and
+modification can use different subsets. Other studies can have 15–40 shared
+confounders when enough columns are available. These are conditional sampling
+rules. Realized counts depend on randomization, baseline variation and width.
 
-For example, with seed 73819001, 2,000 studies and 128 patients per study,
-1,401 tables were eligible. The sampler restricted 359 of them (25.6%),
-with one structural predictor in 204 and two in 155. Overall, 572 eligible
-studies (40.8%) used one or two predictors. To tune this behavior, copy
-the starting JSON, edit the two controls and supply `--prior-library PATH`.
+The record adapters use the same structural equations on available record
+columns. Cached records cannot reveal a missing lab's true value. The record
+generator samples donors, using severity strata where available, while the
+network still sees a missing measurement. This is a modeling assumption.
 
 ## Treatment rates and untreated event risks
 
-The probability of receiving treatment and the probability of an event
-without treatment are distinct quantities. The generator independently
-chooses a study-wide mean for treatment assignment across all endpoints
-and a baseline risk regime for binary outcomes. The probabilities below
-are controlled by `rate_tails` in the prior and stay fixed during teaching.
+Treatment prevalence and untreated binary risk each have a 20% chance of
+a tail draw. The rarer class has a log-uniform target between 1% and 12%,
+subject to at least eight expected patients in the smaller treatment arm
+and four expected events or non-events under control. These constraints use
+only the context count. For an 80-patient context the minima are 10% and 5%.
+An infeasible tail request falls back to an ordinary draw.
 
-| Draw | Treatment probability, averaged over patients | Untreated binary event probability, averaged over patients |
-|---|---|---|
-| Ordinary, 80% | Uniform from 12% to 88% | Random logistic intercept, slope and risk margin |
-| Low, 10% | 1% to 12% | 1% to 12% |
-| High, 10% | 88% to 99% | 88% to 99% |
-
-For each low or high draw, the rarer probability is log-uniform over
-`minority_range`. For example, a draw of 0.03 corresponds to a study mean
-of 3% or 97%. The intercept is calibrated on pretreatment variables.
-Patients can have probabilities outside the range of the study means.
-Randomized studies use one assignment probability for all patients.
-
-For treatment, the lower bound on the rarer probability rises to at
-least `min_expected_arm / N` (default 8 divided by the total patient count).
-If this leaves no interval the study uses ordinary assignment and records
-`size_limited`. This safeguards the expected count for the tail draw
-across the full cohort. Realized counts can be smaller, especially within
-subgroups or the context subset. Observed labels never trigger resampling.
-Rare outcomes can include arms with no events.
-
-For a binary risk tail the generator limits the risk margin to half the
-rarer probability. It refits the intercept at every signal-strength retry
-to preserve the targeted untreated mean. This leaves room for variation
-even in studies with very high or low baseline risk. Impossible absolute
-effects can still require contraction of the treatment function.
-
-The audit's `rates` section distinguishes study means from patient
-probabilities and reports the observed smaller treatment arm. See
-`cells.propensity/low`, `cells.propensity/high` and the corresponding
-`binary_baseline` entries for signal strength and missed floors.
-The episode metadata include `target_prevalence`, `propensity_band` and,
-for binary outcomes, `binary_baseline_band` and `target_baseline_risk`.
-An ordinary binary draw has no target mean. The v1 and v2 JSON files omit
-`rate_tails` and reproduce the original draws. Checkpoint resumption also
-requires the original generator source hashes.
+The intercept fits the target mean on context predictors. No treatment or
+outcome labels are redrawn to meet a quota. Inspect actual overlap in each
+study. Both arms must fit inside the probability range even after conversion
+to float32. Risk-difference and risk-ratio draws share one feasible multiplier
+for either sign throughout a study. Reversing direction around the same
+untreated risk reverses the absolute probability change. An odds-ratio
+contrast is symmetric on its link scale.
 
 ## Keeping meaningful signal
 
-The simulator checks **patient-level oracle variation** before sampling
-factual outcomes. It draws the strength of assignment, baseline prognosis
-and treatment effect independently. Each gets a weak (18%), regular (57%)
-or strong (25%) draw. Weak draws attenuate the coefficient and have no floor.
-Deliberate randomization, flat baseline and exact zero effects are exempt
-on their respective axes.
+Randomization, flat prognosis and true null effects are deliberate controls.
+For the other equations the generator independently requests weak (18%),
+regular (57%) or strong (25%) variation. It measures the standard deviation
+of oracle quantities, or the absolute mean effect for a constant coefficient.
+Continuous signals use noise units and survival signals use fractions of
+the horizon. Tail targets scale with the rarer class. For binary baseline
+risk the strong target also respects the probability remaining above the
+safety margin.
 
-| Quantity | Regular floor | Strong floor |
-|---|---:|---:|
-| SD of treatment probabilities | 0.060 | 0.150 |
-| SD of untreated binary risks | 0.050 | 0.120 |
-| Binary treatment effect | 0.015 | 0.045 |
-| SD of untreated continuous means in noise units | 0.400 | 1.000 |
-| Continuous treatment effect in noise units | 0.150 | 0.500 |
-| SD of untreated RMST as a fraction of the horizon | 0.040 | 0.100 |
-| RMST treatment effect as a fraction of the horizon | 0.012 | 0.040 |
+The generator can increase strength up to six attempts while holding parents
+and mechanism type fixed. It retains the strongest draw if the target is
+unreachable and records the miss. Use the audit to check both requested and
+realized diversity, including empty arms, constant outcomes, arm risks,
+contrast contraction, signed effects and inactive roles.
 
-The table gives ordinary floors. On a treatment tail, multiply the
-propensity floor by the rarer treatment probability divided by the upper
-end of `minority_range`. On a binary risk tail, use the analogous untreated
-outcome factor for the baseline and effect floors. For example, at 3% risk
-with a 12% upper end, the regular untreated risk SD floor is 0.0125.
-This reduces pressure to create extreme coefficients to clear an absolute
-threshold. The effective floor and any scale adjustment are in `meta.signals`.
-
-The treatment check uses the SD of the absolute-scale patient contrasts for
-a varying coefficient and the magnitude of the mean contrast for a constant
-coefficient. For example, a constant odds ratio can yield different risk
-differences across patients. A predictor that changes only baseline risk
-keeps its prognostic or confounder role. An effect modifier changes the
-coefficient on the chosen treatment scale. CATE supervision and the reported
-variation use the absolute scale in either case.
-
-The generator tries up to six strength settings while keeping patients,
-variable support, endpoint, structural category and treatment scale fixed.
-It accepts the first setting that reaches the target, otherwise keeps the
-largest achieved signal and flags the miss. This preserves rare predictors
-and other difficult designs. The floors are soft. Very high propensities,
-rare exposures and bounded risks can still make learning difficult.
-The simulation uses the study's pretreatment covariate distribution,
-including query covariates, to standardize functions and set intercepts.
-Changing the enrolled population can change the resulting equations.
-Observed treatment and outcome labels never choose the signal strength.
-
-Look at `meta.signals` on a generated episode and
-`n_signal_{propensity,baseline,effect}_{targeted,retried,missed}` in tabular
-training metrics. Sum counts across steps before computing miss rates.
+```bash
+python -m oci.tabular_pfn.unified_audit --studies 2000 --patients 80 \
+  --queries 128 --single-draws 4000 --out /tmp/unified-profile.json
+```
 
 ## Online teaching
 
-The [teaching policy](../oci/tabular_pfn/teaching.py) learns a distribution
-of training studies during a single tabular run. Add `--outer-loop` to load
-the [default schedule](../benchmarks/prior_rounds/outer_policy.json), or
-pass `--outer-loop PATH` for a custom JSON schedule. Omit the flag for
-fixed sampling. Use fresh output directories.
-
-```bash
-python -m oci.tabular_pfn.cli train --preset SparseTabularCausalPFN \
-  --outer-loop --run-dir artifacts/tabular-adaptive --device cuda
-
-# After an interruption, the checkpoint supplies the policy and its schedule.
-python -m oci.tabular_pfn.cli resume --preset SparseTabularCausalPFN \
-  --run-dir artifacts/tabular-adaptive --device cuda
-```
-
-The student is the PFN. The teacher chooses study characteristics. The
-teacher gets credit for improving the student on difficult examples.
-For example, more training on true nulls might help the student stop
-inventing patient differences in wide tables. The most useful training
-cases can look different from the cases where the student makes mistakes.
-
-1. **Draw one batch.** Independently for each study, use the original
-   distribution with probability 0.20. Otherwise draw from the current
-   policy. The policy controls sparsity in wide studies, randomization,
-   missingness, treatment effect structure, binary effect scale, survival
-   pattern and censoring. Endpoint proportions, widths, operator weights
-   and signal safeguards stay fixed.
-2. **Measure the student.** Every fourth optimizer step, select the next
-   block of the [fixed feedback panel](../oci/tabular_pfn/policy_feedback.py).
-   Score its 24 studies before and after the optimizer step, keeping patients,
-   factual labels, censoring and case weights identical. Only the ordinary
-   training batch supplies gradients. The feedback studies use separate
-   equations and seeds. They are training data and stay separate from
-   validation and test data.
-3. **Emphasize current errors.** Within each endpoint and objective, split
-   half the weight equally among applicable cases and the rest in proportion
-   to their loss L before the update plus 0.0001. Reward is the weighted
-   mean of `log((L_before + 0.0001) / (L_after + 0.0001))`. Average
-   the five objective rewards equally, then average across active endpoints.
-   Unchanged errors earn zero even on the hardest cases.
-4. **Update every 1,000 steps.** The global batch is one action. For a
-   category with probability p, its logit score is the observed count
-   minus p times the number of eligible policy draws. Exclude frozen draws
-   and inapplicable choices, such as a binary link in an RMST study.
-   Multiply the score by reward minus a moving average of earlier rewards.
-   The mean over 250 probes estimates a one-step policy gradient
-   (REINFORCE). The policy needs no gradients through the simulator.
-5. **Limit drift.** Skip an axis if any enabled category has fewer than
-   24 visits. Scale each gradient by its estimated standard error, remove
-   the first unit of magnitude and cap the remainder at two. Start with a
-   logit step size of 0.08. Reserve half of each original probability
-   as a floor, keep disabled categories off and halve the step until the
-   sum of new-to-current categorical KL divergences is at most 0.005.
-
-The teacher learns the immediate value of a batch conditional on the
-current PFN and optimizer. Long-delayed gains, interactions among choices
-and changes in difficulty over training may be missed. The uncertainty
-scaling is a noise heuristic because consecutive updates share a training
-trajectory. A positive reward does not establish generalization. The
-feedback generator itself encodes assumptions, including a limited range
-of table widths and survival mechanisms. Repeated exposure to fixed cases
-can also favor choices specific to those cases.
+The teacher is off by default. `--outer-loop` enables an experiment with
+[these settings](../benchmarks/prior_rounds/outer_policy.json). The teacher
+can change the probabilities of sparse support, randomization, missingness,
+coefficient structure, binary scale, survival pattern and censoring.
+The endpoint mix, patient counts, operator set and clinical options stay fixed.
+Each training study retains a 20% chance of direct sampling from the original
+distribution.
 
 ### What the feedback panel measures
 
-Each of 32 blocks contains four base studies per active endpoint. The four
-laws give zero effect, a constant nonzero effect, varying benefit and an
-effect that reverses direction. Each pair of flat and varying studies
-includes both randomized and observational assignment. The design crosses
-assignment with effect law over successive blocks. A narrow table has
-one, two, four or eight columns. Its paired copy has 32 or 256 columns
-after padding and shuffling. Both copies share the context patients,
-query patients, treatment, outcomes, censoring and true targets.
+Each 32-step window begins and ends with predictions on the same feedback
+block. The teacher records all sampled actions in between, excluding direct
+replay. Each endpoint has zero, constant, varying and reversing examples.
+Narrow and padded copies share patients, labels and masking of the original
+features. Added distractors use the same missingness probability. Blocks
+vary assignment, event prevalence, feature distribution and outcome law.
+The default panel covers 80, 384, 1,000, 5,000 and 20,000 context patients.
+Padded cases can reach 3,500 columns. A roughly two-million-cell cap keeps
+the two largest dimensions from occurring together. The feedback panel
+is training data.
 
-There are 384 context patients and 128 queries per study. The generator
-checks the actual variation of untreated outcomes, observational propensities
-and treatment effects before admitting each case. Constant effects are
-defined on the predicted scale, including absolute risk difference and
-RMST difference as a fraction of the horizon. The 768 cases in the joint
-recipe include 384 pairs. A probe visits one block and the panel repeats
-every 128 optimizer steps. The probe interval and block count are configurable.
+The teacher measures changes in baseline, propensity, mean effect, variation
+around the mean and spurious variation under constant benefit. It gives
+difficult cases more weight using the starting predictions. True nonconstant
+effect variance supplies a common scale for both variation scores. Each
+endpoint's reward is compared with its other windows in the same 1,024-step
+round. Action counts are centered on their expected counts, with separate
+rewards for the endpoints that generated those actions.
 
-| Objective | Loss on query patients | Eligible studies |
-|---|---|---|
-| Untreated outcome | Mean squared error of the untreated arm mean | All |
-| Treatment assignment | Mean squared error of the predicted propensity against the true probability | All |
-| Genuine heterogeneity | Variance of the error in predicted treatment effect | Varying and reversing |
-| False heterogeneity | Variance of the predicted treatment effect | Zero and constant nonzero |
-| Average benefit | Squared error in the average predicted effect | All |
-
-For the last three scores, variation and average benefit are evaluated
-separately. A constant prediction can get the mean right while missing
-every difference between patients. A prediction with the correct spread
-but the wrong patient ordering incurs a large centered error.
-
-**Gain over a constant prediction** is the MSE from giving every patient
-the model's own average predicted effect for that study, minus the MSE
-from its individual predictions. The mean bias cancels. Equivalently,
-gain equals the variance of the true effect minus the variance of the
-prediction error. Positive values favor individual predictions. Zero is
-a tie, and negative values favor the constant. On a true null the gain
-is the negative variance of the predictions. No ratio by a near-zero
-true variance is needed. The raw difference of observed treatment-arm
-means remains a separate comparator.
+Every 32 windows the policy proposes a joint update. The categorical
+gradient accounts for the current sampling probabilities, with a single
+signal-to-noise check per axis. The update respects minimum
+visit counts, a summed KL limit of 0.005 and a floor of half each initial
+probability. Optimizer momentum and correlated studies can still blur credit
+assignment. Changing the distribution can also alter calibration. A better
+teacher reward alone cannot establish a better patient predictor.
 
 ### Recover and inspect a run
 
-The checkpoint carries the schedule, policy, moving baseline and partial
-round observations. Resume checks the starting prior, generator and
-teacher code hashes and training settings. All ranks share one policy.
-Workers defer prefetch across an update. Monitoring continues to use
-the fixed starting prior.
-
-Use `panel_blocks` in custom schedules, with a positive multiple of eight.
-The eight cases per endpoint belong to the panel design. A checkpoint
-whose schedule specifies `cases_per_endpoint` requires its original
-teacher code to resume because it carries a different reward history.
-
-* `metrics.jsonl` records the policy round, active policy hash, number
-  of original draws, and reward at probe steps. The `teacher/<endpoint>/`
-  keys include each objective's loss and reward and mean gain over the
-  constant for narrow and padded studies. Compare the same block across
-  cycles to hold the case mix fixed.
-* Each tabular training step records `study_norm_gain_vs_constant` by
-  episode seed and its average `norm_gain_vs_constant`. Continuous errors
-  are measured in context standard deviations, binary in risk units and
-  RMST in fractions of the horizon. Gains are differences of squared errors.
-  The ordinary monitors report per-study diagnostics in `eval_study_diagnostics`,
-  `eval_smallp_study_diagnostics` and `eval_large_study_diagnostics`.
-  These rows use native units and include gains over flat predictions
-  for prognosis and propensity too. The student loss and checkpoint
-  selection rule are unchanged.
-* `teaching/update_NNN.json` gives per-probe losses, weights, choices
-  aggregated by category, gradients and the proposed distribution. Each
-  probe records its block and before/after score matrices. Rows follow
-  `endpoints` and columns follow `cases` (law and padding flag).
-* `teaching/prior_NNN.json` is the distribution after update NNN.
-  `current.json` is ready for the next step. The final proposal may
-  never have supplied a training example.
-* `teaching/trained_prior.json` contains the adaptive component used at
-  the checkpoint step. To test that distribution on records, copy this
-  snapshot to a stable path and pass it to multimodal training with
-  `--prior-library PATH`. The multimodal preset uses the fixed starting
-  prior by default. It does not run the tabular teacher or mix in replay
-  of the original distribution when using a snapshot.
+The checkpoint includes the current sampling probabilities, any partial
+window, baseline panel scores, action counts and policy code hashes. Resume
+requires matching generator and policy code. Inspect `teaching/update_NNN.json`
+for the per-window data and `teaching/trained_prior.json` for the last
+distribution actually used. A snapshot alone omits the training trajectory
+and the replay mixture.
 
 ## Compare candidates
 
-Run the population audit on a candidate file. The second draw set conditions
-on width one and a binary outcome, then retains complete binary predictors.
-Its counts have a different denominator from the ordinary mix.
+Use the same model, optimizer schedule, seed and endpoint mixture for both
+arms. For the reference control use the mixed tabular preset with
+`--prior-library benchmarks/prior_rounds/library/round_01.json`. Use a separate
+fresh run directory for the fixed unified candidate. The narrow one-variable
+panel remains useful for debugging. The larger panel uses its own structural
+equations, shared RMST sampling utilities and matched patients with 8, 32,
+512 and 2,000 columns.
 
 ```bash
-python -m oci.tabular_pfn.unified_audit \
-  --studies 6000 --patients 256 --single-draws 6000 --seed 73819001 \
-  --out profile.json
+python -m oci.tabular_pfn.unified_challenge --clinical \
+  --reference REFERENCE_RUN --candidate CANDIDATE_RUN --device cuda \
+  --context 1000 --query 128 --blocks 25 --out /tmp/clinical-panel.json
 ```
 
-Check the adaptive policy against a fixed control with the same starting
-prior, model, seed and optimizer budget. This trains two small CPU networks
-for 100 updates each, saves at step 50, resumes and evaluates both.
-The pilot compresses the schedule to 25 steps per round, probes every step,
-uses 96 context patients, 32 queries and at most 64 columns for feedback,
-and requires three visits. The adaptive run pays for extra forward passes.
+The promotion screen requires complete fixed 45,000-step GPU runs trained
+from scratch, the full mixed architecture and budgets, and no higher CATE
+RMSE in each of the twelve endpoint-by-width comparisons. Report paired
+intervals by seed as well. Passing this screen is a comparison on synthetic
+data. It cannot establish calibration on clinical records.
 
-```bash
-OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
-python -m oci.tabular_pfn.unified_challenge \
-  --adaptive-pilot --pilot-dir pilot-42 --training-seed 42 --context 200 --query 64 \
-  --blocks 16 --seed 31103257 --out comparison-42.json
-```
+### Rolling rounds
 
-For a comparison of two fixed priors omit `--adaptive-pilot`. The default
-reference in that mode is the Round 1 prior. To test a new candidate, copy
-the JSON to a new version, give it a new name and round, and adjust specific
-parameters. Supply `--prior` to the audit and `--reference-prior` and
-`--candidate-prior` to the pilot. The input files and generator sources are
-hashed. Training resumes require the same prior and generator sources.
-Use a new run directory when changing them.
+Use `python -m oci.rounds library profile --round 1 --library benchmarks/prior_rounds/library/unified_v4.json`
+for an exploratory profile. The versioned draft and a registered round library
+are separate. A unified freeze requires the matching library in the round
+workspace, current tabular and record profiles, and a verified
+`library optimize --matched-report PATH` decision. Repeat the flag to
+compare candidates. The first control is the historical Round 1 library.
+Subsequent controls use the preceding frozen distribution.
 
-For two existing tabular runs, substitute `--reference RUN_A --candidate RUN_B`
-for `--pilot-dir` and omit `--training-seed` and `--adaptive-pilot`. The comparison checks the
-architecture, step count, initialization source, training seed, learning
-schedule and study sizes. Keep endpoint proportions and role-hint policy
-fixed for comparisons of the mechanism generator.
-
-The [development challenge](../oci/tabular_pfn/unified_challenge.py)
-has its own equations. Two equally represented patient groups have untreated
-means of 0.20 and 0.60. In a positive binary study, constant risk difference
-gives benefits of 0.10 and 0.10, constant relative risk gives 0.05 and 0.15,
-and constant odds ratio gives approximately 0.090 and 0.110. Benefits can
-also favor the lower-risk group, occur exclusively in the higher-risk group,
-or reverse direction. Each nonzero law shares a mean contrast of +0.10
-or −0.10 within a block. Every block includes an exact zero, randomized
-and confounded assignment, and identical cases with 31 extra noise columns.
-Continuous outcomes add noise. Survival outcomes mix very early events with
-survival beyond the horizon and use arm-dependent censoring.
-
-Compare CATE RMSE to zero effect and to giving everyone the model's own
-mean predicted effect. Check group ranking, false variation on constant
-contrasts, and calibration of the predicted high-minus-low group contrast
-with a regression through the origin. Paired intervals resample whole
-patient blocks and condition on the trained models and the challenge laws.
-They exclude uncertainty across training runs or new mechanism families.
-
-For a decision about using the teacher in production, predeclare
-a primary improvement and acceptable losses on other endpoints and width
-groups. Repeat with multiple training seeds, then check promising candidates
-on independently authored, unsealed validation mechanisms. Repeated pilots
-become development data. Keep the final reserve separate. The two commands
-above neither use the sealed benchmark nor update the Round 1 ledger. The
-grammar-specific optimizer remains available for its original schema.
+Unified rounds use a separate empirical novelty rule. It scores the rarity
+of parent counts, overlapping support and, for tables, width against seeded
+draws. This descriptive score cannot distinguish every nonlinear equation
+with the same inputs. Its units and thresholds belong to the frozen rule.
+The historical grammar uses its own description-length thresholds.
 
 ### Fixed versus adaptive CPU pilot
 
 Three matched pairs used the [v2 prior](../benchmarks/prior_rounds/library/unified_v2.json)
-and training seeds 42, 117 and 231. Use the
-`--adaptive-pilot` command above with `--context 128 --query 48 --blocks 24
---seed 50551`, specify v2 via `--candidate-prior` and use each training seed
-with fresh paths. The table averages
+and training seeds 42, 117 and 231 before the v4 clinical mechanisms
+and the window-based teacher. These are historical results. The table averages
 patient-level treatment-effect RMSE across the three runs per method.
 The constant comparator gives each patient the adaptive model's mean
 predicted effect for that study. Binary error is in risk units, continuous
@@ -437,13 +238,12 @@ This pilot verifies the feedback calculation and shows that distraction
 remains a problem. It gives little evidence about adaptive sampling at
 production scale. The panel adds 48 forward passes per probe. With probing
 at every step, these tiny CPU runs spent about 4.6 times as long in training
-as the fixed controls. The production schedule probes every fourth step
-and distributes the panel across GPUs. Its overhead remains unmeasured.
+as the fixed controls. The cost of the 32-step schedule on GPUs remains unmeasured.
 
 ### Historical replay
 
 `--historical-families` selects the archived family equations.
-`--preset SparseTabularCausalPFN_programs_round01` reproduces the named
+`--preset SparseTabularCausalPFN_programs_round01` selects the named
 Round 1 recipe. A `prior_library_v1` file selects the archived grammar
 and template sampler. These paths are isolated in `historical_families.py`
 and `historical_programs.py`. The low-level `PriorConfig()` record retains

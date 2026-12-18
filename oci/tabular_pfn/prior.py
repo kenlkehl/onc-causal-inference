@@ -6,7 +6,7 @@ from typing import Any
 import numpy as np
 from scipy.special import ndtri
 
-UNIFIED_LIBRARY = "benchmarks/prior_rounds/library/unified_v3.json"
+UNIFIED_LIBRARY = "benchmarks/prior_rounds/library/unified_v4.json"
 
 ROLE_NAMES = (
     "noise",
@@ -117,7 +117,7 @@ def _realize_column_types(
     X = Z.astype(np.float32, copy=True)
     is_binary = np.zeros(p, dtype=bool)
 
-    # 40% binary, 14% ordinal (0..4), 22% Gaussian, 12% skewed log-normal,
+    # 40% binary, 14% ordinal (0..3), 22% Gaussian, 12% skewed log-normal,
     # 6% heavy-tailed Student-t (lab outliers), 6% zero-inflated counts (ED/hosp visits)
     u = rng.random(p)
     bin_cols = np.where(u < 0.40)[0]
@@ -212,8 +212,21 @@ def convert_study_outcome(
         mechanism = study["_unified"]
         if not np.array_equal(study["t"], mechanism.t):
             raise ValueError("record rows differ from the unified treatment draw")
+        if outcome_type == "rmst" and censor_score is None:
+            from causal_programs.rmst import observed_censor_score
+            censor_score = observed_censor_score(study.get("X"), study.get("M"), study.get("roles"))
         native = render(mechanism, outcome_type, censor_score=censor_score)
-        return {**study, **native, "meta": {**study.get("meta", {}), **native["meta"]}}
+        prev = study.get("meta", {})
+        meta = {k: v for k, v in prev.items() if k not in {
+            "risk_margin", "binary_baseline_band", "target_baseline_risk", "effect_multiplier",
+            "requested_mean_rd", "rmst", "horizon_days", "event_rate_realized", "ite_sd_days",
+            "noise_unit", "noise", "heteroskedastic", "source_is_null_hte", "effect_sign",
+        }}
+        meta.update(native["meta"])
+        for key in ("support", "permutation_sensitivity"):
+            if key in prev:
+                meta[key] = prev[key]
+        return {**{k: v for k, v in study.items() if k not in ("time", "event")}, **native, "meta": meta}
 
     if outcome_type == "rmst":
         from causal_programs.rmst import simulate_study
@@ -239,13 +252,21 @@ def convert_study_outcome(
     tau_mean = float(tau_lat.mean())
     tau_c = tau_lat - tau_mean
     tau_sd = float(tau_c.std())
+    if is_null or tau_sd <= 1e-6:
+        from causal_programs.rmst import _recompute_rmst_roles
+        meta.update(is_null_hte=True, is_constant_cate=True, is_structural_constant=True)
+        if study.get("roles") is not None:
+            roles = _recompute_rmst_roles(study["roles"], constant_coefficient=True,
+                                          baseline_roles=meta.get("baseline_roles"))
+            study = {**study, "roles": roles}
+            for i, name in enumerate(("n_inst", "n_prog", "n_conf", "n_mod", "n_dual"), 1):
+                meta[name] = int((roles == i).sum())
+            meta["n_active"] = int((roles >= 2).sum())
 
     if outcome_type == "continuous":
         y0_strength = float(rng.uniform(0.5, 1.8)) if lp0_sd > 1e-6 else 0.0
         if is_null or tau_sd <= 1e-6:
             ate_u = float(np.clip(tau_mean, -1.2, 1.2))
-            if abs(ate_u) < 1e-6 and not (tau_mean == 0.0 and tau_sd == 0.0):
-                ate_u = float(rng.uniform(-0.8, 0.8))
             tau_u = np.full(n, ate_u, dtype=np.float64)
         else:
             ate_u = float(np.clip(tau_mean, -1.0, 1.0)) * float(rng.uniform(0.5, 1.2))
@@ -362,30 +383,31 @@ def sample_tabular_study(
     num_features: int | None = None,
     prior: PriorConfig = DEFAULT_PRIOR,
     family: str | None = None,
+    n_ctx: int | None = None,
 ) -> dict:
     """Sample a unified study, or explicitly replay a historical family or library.
 
-    Returns a dictionary containing:
+    Pass the context count separately when the cohort includes query patients.
+    The endpoint determines the units of the factual and oracle outcomes.
       - ``X``: ``(N, P)`` float32 array with ``np.nan`` for missing values
       - ``M``: ``(N, P)`` float32 missingness indicator (1.0 where missing, else 0.0)
       - ``t``: ``(N,)`` float32 binary treatment indicator
-      - ``y``: ``(N,)`` float32 binary outcome indicator
+      - ``y``: ``(N,)`` float32 factual outcome or normalized follow-up
       - ``true_propensity``: ``(N,)`` float32 true treatment probability
-      - ``true_y0``: ``(N,)`` float32 true control outcome probability
-      - ``true_y1``: ``(N,)`` float32 true treated outcome probability
+      - ``true_y0``: ``(N,)`` float32 control mean (risk, continuous mean or RMST fraction)
+      - ``true_y1``: ``(N,)`` float32 treated mean on the same scale
       - ``true_ite``: ``(N,)`` float32 true ``y1 - y0``
       - ``roles``: ``(P,)`` int64 ground-truth role IDs (``ROLE_NAMES``)
       - ``meta``: dict of study-level metadata (``family, p, n_active, is_null_hte, ...``)
 
-    With ``prior.library_path`` set and no ``family``, the study comes from the program
-    library instead (:func:`oci.tabular_pfn.program_prior.sample_library_study`; small P
-    allowed). An explicit ``family`` always runs that legacy family sampler.
+    The library selects the generator. An explicit ``family`` runs that
+    historical family sampler.
     """
     if prior.library_path is not None and family is None:
         from .program_prior import load_library, sample_library_study
 
         return sample_library_study(
-            seed, n_total, library=load_library(prior.library_path), prior=prior,
+            seed, n_total, library=load_library(prior.library_path), prior=prior, n_ctx=n_ctx,
             num_features=num_features,
         )
 

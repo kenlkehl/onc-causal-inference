@@ -86,7 +86,7 @@ def load_library(path: str | Path, *, use_cache: bool = True) -> Library | Unifi
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise LibraryError(f"{resolved}: not valid JSON: {exc}") from exc
     sha = hashlib.sha256(data).hexdigest()
-    if isinstance(raw, dict) and raw.get("schema") == UNIFIED_SCHEMA:
+    if isinstance(raw, dict) and raw.get("schema") in (UNIFIED_SCHEMA, "unified_prior_v1"):
         try:
             lib = UnifiedPrior.parse(raw, resolved, sha)
         except ValueError as exc:
@@ -118,7 +118,7 @@ def sample_library_program(library, rng, *, max_tries=50):
 
 
 def sample_library_study(
-    seed, n_total, *, library, prior, num_features=None, include_conversion_effect=False
+    seed, n_total, *, library, prior, num_features=None, include_conversion_effect=False, n_ctx=None
 ):
     if isinstance(library, UnifiedPrior):
         from .unified_prior import sample_unified_study as sample
@@ -131,16 +131,17 @@ def sample_library_study(
         prior=prior,
         num_features=num_features,
         include_conversion_effect=include_conversion_effect,
+        **({"n_ctx": n_ctx} if isinstance(library, UnifiedPrior) else {}),
     )
 
 
 def sample_small_p_monitor_study(
-    seed, n_total, *, library, max_p=5, max_tries=500, prior=None
+    seed, n_total, *, library, max_p=5, max_tries=500, prior=None, n_ctx=None
 ):
     if isinstance(library, UnifiedPrior):
         p = int(np.random.default_rng(seed).integers(1, max_p + 1))
         study = sample_library_study(
-            seed, n_total, library=library, prior=prior or PriorConfig(), num_features=p
+            seed, n_total, library=library, prior=prior or PriorConfig(), num_features=p, n_ctx=n_ctx
         )
         study["meta"]["monitor"] = "small_p"
         return study

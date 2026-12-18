@@ -17,7 +17,7 @@ from .presets import get_preset
 from .prior import PriorConfig, sample_tabular_study
 from .program_prior import load_library
 
-PRESET = "SparseTabularCausalPFN_unified"
+PRESET = "SparseTabularCausalPFN"
 
 
 def _quantiles(values):
@@ -108,7 +108,7 @@ def _describe(rows):
             [
                 m["effect_sd"] / m.get("noise_unit", 1.0)
                 for m in rows
-                if not m["structural_constant"]
+                if not m["is_constant_cate"]
             ]
         )
         if one_unit
@@ -117,28 +117,46 @@ def _describe(rows):
     }
 
 
-def profile(prior, *, studies, patients, seed, single_draws):
+def profile(prior, *, studies, patients, seed, single_draws, queries=0):
     """Ordinary study mix plus a separate probe conditional on one complete binary variable."""
     lib = load_library(prior.library_path)
     if not isinstance(lib, unified.UnifiedPrior):
-        raise TypeError("expected unified_prior_v1")
+        raise TypeError("expected a unified prior")
     if studies < 1 or patients < 4 or single_draws < 0:
         raise ValueError("invalid audit dimensions")
     cells = defaultdict(list)
     operators = Counter()
+    if queries < 0:
+        raise ValueError("queries must be nonnegative")
     assignment_rates, untreated_rates, smaller_arms = [], [], []
+    treated_rates, factors, sensitivity = [], [], []
+    signs = defaultdict(list)
+    constant_binary = 0
     for i in range(studies):
-        ep = sample_tabular_study(seed + 2 * i, patients, prior=prior)
+        ep = sample_tabular_study(
+            seed + 2 * i, patients + queries, n_ctx=patients, prior=prior
+        )
         m = ep["meta"]
+        for key, columns in m["support"].items():
+            sensitivity.extend(
+                m["permutation_sensitivity"][key][str(j)] for j in columns
+            )
         assignment = m.get("propensity_band", "ordinary")
         cells["propensity/" + assignment].append(m)
-        assignment_rates.append(_rates(assignment, ep["true_propensity"]))
-        treated = int(ep["t"].sum())
-        smaller_arms.append(min(treated, len(ep["t"]) - treated))
+        assignment_rates.append(_rates(assignment, ep["true_propensity"][:patients]))
+        treated = int(ep["t"][:patients].sum())
+        smaller_arms.append(min(treated, patients - treated))
         if m["outcome_type"] == "binary":
             baseline = m.get("binary_baseline_band", "ordinary")
             cells["binary_baseline/" + baseline].append(m)
-            untreated_rates.append(_rates(baseline, ep["true_y0"]))
+            untreated_rates.append(_rates(baseline, ep["true_y0"][:patients]))
+            treated_rates.append(_rates(baseline, ep["true_y1"][:patients]))
+            factors.append(m["effect_multiplier"])
+            constant_binary += int(np.ptp(ep["y"][:patients]) == 0)
+            ate = m["mean_effect"]
+            signs[f"{baseline}/{m['treatment_scale']}/{np.sign(ate):+.0f}"].append(
+                abs(ate)
+            )
         if m["needle_eligible"]:
             cells["wide/needle" if m["needle"] else "wide/ordinary"].append(m)
         for group in m["operators"].values():
@@ -185,6 +203,12 @@ def profile(prior, *, studies, patients, seed, single_draws):
         "code_sha256": unified_prior.generator_hashes(),
         "seed": seed,
         "patients": patients,
+        "queries": queries,
+        "permutation": {
+            "checks": len(sensitivity),
+            "inert": sum(v <= 1e-6 for v in sensitivity),
+            "minimum": min(sensitivity, default=None),
+        },
         "studies": studies,
         "single_draws": single_draws,
         "endpoint_probabilities": {
@@ -195,6 +219,12 @@ def profile(prior, *, studies, patients, seed, single_draws):
         "rates": {
             "treatment": _rate_summary(assignment_rates),
             "binary_untreated": _rate_summary(untreated_rates),
+            "binary_treated": _rate_summary(treated_rates),
+            "constant_binary_contexts": constant_binary,
+            "contraction": _quantiles(factors),
+            "absolute_ate_by_sign": {
+                k: {"n": len(v), **_quantiles(v)} for k, v in signs.items()
+            },
             "observed_smaller_arm": {
                 **_quantiles(smaller_arms),
                 "minimum": min(smaller_arms),
@@ -217,7 +247,8 @@ def main():
     args.add_argument("--prior", default=get_preset(PRESET)["prior"]["library_path"])
     args.add_argument("--studies", type=int, default=2000)
     args.add_argument("--single-draws", type=int, default=4000)
-    args.add_argument("--patients", type=int, default=256)
+    args.add_argument("--patients", type=int, default=80, help="Context patients")
+    args.add_argument("--queries", type=int, default=128)
     args.add_argument("--seed", type=int, default=73819001)
     args.add_argument("--out", type=Path, required=True)
     a = args.parse_args()
@@ -226,6 +257,7 @@ def main():
         prior,
         studies=a.studies,
         patients=a.patients,
+        queries=a.queries,
         seed=a.seed,
         single_draws=a.single_draws,
     )

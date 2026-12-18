@@ -56,9 +56,13 @@ def test_invalid_rate_tails(bad):
 def test_rate_tails_independent_and_legacy_replay():
     old = load_library(LIB.path.with_name("unified_v2.json"))
     x = np.random.default_rng(18).normal(size=(512, 8))
-    disabled = _tail_prior(propensity_probability=0, binary_baseline_probability=0)
-    assignment = _tail_prior(propensity_probability=1, binary_baseline_probability=0)
-    outcomes = _tail_prior(propensity_probability=0, binary_baseline_probability=1)
+    # Isolate the change in rate tails. The v4 manifest also changes the clinical population.
+    v3 = load_library(LIB.path.with_name("unified_v3.json"))
+    def tail(**overrides):
+        return UnifiedPrior.parse({**v3.raw, "rate_tails": {**v3.raw["rate_tails"], **overrides}}, v3.path, "test")
+    disabled = tail(propensity_probability=0, binary_baseline_probability=0)
+    assignment = tail(propensity_probability=1, binary_baseline_probability=0)
+    outcomes = tail(propensity_probability=0, binary_baseline_probability=1)
     for seed in range(10):
         ref, same, tx, risk = [
             render(draw_mechanism(lib, seed, x), "binary")

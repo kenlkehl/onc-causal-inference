@@ -173,6 +173,7 @@ def paired_intervals(
     outcome: str,
     days: np.ndarray | None = None,
     at_risk: np.ndarray | None = None,
+    followup: np.ndarray | None = None,
     fold: int = 0,
 ) -> dict[str, np.ndarray]:
     """Estimate paired arm and treatment-effect intervals for each query patient.
@@ -223,6 +224,14 @@ def paired_intervals(
     for name in names:
         for side in ("lower", "upper"):
             output[f"{name}_ci_{side}"] = np.full(n, np.nan)
+    valid = np.ones((ci.resamples, 2), dtype=bool)
+    if outcome == "rmst" and support.any() and followup is None:
+        raise ValueError("RMST bootstrap requires per-patient follow-up to assess resampled support")
+    if followup is not None:
+        followup = np.asarray(followup, float)
+        if (outcome != "rmst" or followup.shape != treatment.shape or not np.isfinite(followup).all()
+                or not np.array_equal(arm_support(treatment, followup, cap), at_risk)):
+            raise ValueError("Expected aligned RMST follow-up matching arm support")
     if not support.any():
         return output
 
@@ -234,6 +243,10 @@ def paired_intervals(
     tail = (1.0 - ci.level) / 2.0
     with _workspace((tiles, ci.resamples, block, 2)) as raw:
         for b, index in enumerate(ci.indices(treatment, fold)):
+            if followup is not None:
+                valid[b] = arm_support(treatment[index], followup[index], cap)[:, 0] > 0
+                if not valid[b].any():
+                    continue
             try:
                 row = np.asarray(predict(index))
                 if row.shape != shape or not np.isfinite(row).all():
@@ -261,6 +274,13 @@ def paired_intervals(
                         continue
                     # Use the two arm predictions from the same resample.
                     samples = draws[:, :, 1] - draws[:, :, 0]
+                if followup is not None:
+                    keep = valid[:, a] if a < 2 else valid.all(1)
+                    # Withhold limits if unsupported draws could fill a whole percentile tail.
+                    if not keep.any() or (~keep).mean() >= tail - 1e-12:
+                        output["ci_degenerate"][sl] = True
+                        continue
+                    samples = samples[keep]
                 lo, hi = np.quantile(samples, [tail, 1.0 - tail], axis=0)
                 if cap is not None:
                     low = 0.0 if a < 2 else -cap

@@ -1,6 +1,8 @@
 """High-dimensional Sparse Tabular CausalPFN (``SparseTabularCausalPFN``).
 
-Scales cleanly to P = 3,500+ candidate features and N = 10,000+ patients via:
+Study inputs can contain thousands of candidate features and patients.
+The mixed preset estimates arm risks, continuous means or restricted mean
+survival time as a fraction of the chosen horizon. Its architecture includes
   1. Strictly context-only standardization & O(N * P) observational per-column
      sufficient statistics (separating confounders, prognostics, modifiers,
      pure instruments, and collinear duplicates).
@@ -13,8 +15,8 @@ Scales cleanly to P = 3,500+ candidate features and N = 10,000+ patients via:
   4. Round-2 ALL-P adjusted Robinson interaction scan -> promotes subtle effect
      modifiers masked by strong confounders -> top-K_cate correlation-biased
      attention -> closed-form differentiable ARD LOO-CV Robinson R-learner.
-  5. Residual two-way TabPFN study layers over top gated slots + 129-bin sinh
-     posterior uncertainty head.
+  5. Residual two-way study layers over gated slots and arm-specific
+     distribution heads, with separate context encoding for censoring.
 """
 
 from dataclasses import dataclass, replace
@@ -138,6 +140,7 @@ class TabularModelConfig:
     # All default to off/legacy so archived binary checkpoints load with strict=True unchanged.
     enable_multi_outcome: bool = False
     enable_rmst: bool = False
+    rare_rate_anchors: bool = False  # preserve historical checkpoint arithmetic
     rmst_full_support: bool = False  # preserve the grid of existing checkpoints
     enable_role_hints: bool = False
     cate_loss_normalize: bool = False
@@ -1061,7 +1064,10 @@ def _sample_query_rows(q, memory, heads):
             params = torch.backends.cuda.SDPAParams(query, keys, keys, None, 0.0, False, False)
         except TypeError:  # Older PyTorch versions omit the GQA argument.
             params = torch.backends.cuda.SDPAParams(query, keys, keys, None, 0.0, False)
-        if can_fuse(params):
+        if (torch.backends.cuda.mem_efficient_sdp_enabled() and can_fuse(params)) or (
+            torch.backends.cuda.flash_sdp_enabled()
+            and getattr(torch.backends.cuda, "can_use_flash_attention", lambda _: False)(params)
+        ):
             return len(q)
     return limit
 
@@ -1098,7 +1104,7 @@ class _TabularTwoWayLayer(nn.Module):
 
 
 class SparseTabularCausalPFN(nn.Module):
-    """High-dimensional sparse tabular causal foundation model (scales to P = 2,000+)."""
+    """Predict two conditional arm means with optional role hints and multi-outcome training."""
 
     def __init__(self, cfg: TabularModelConfig = TabularModelConfig()):
         super().__init__()
@@ -1503,10 +1509,12 @@ class SparseTabularCausalPFN(nn.Module):
                     context = torch.cat([run(layer.slot_mix, part) for part in context.split(rows)])
                 else:
                     context = run(layer.slot_mix, context)
+                if i + 1 == len(self.study_layers):
+                    # Normalize just the outcome token. Slicing after layer norm retains the full storage.
+                    memories.append(layer.sample_norm(context[:, -1:]).transpose(0, 1))
+                    break
                 memory = layer.sample_norm(context).transpose(0, 1)
                 memories.append(memory)
-                if i + 1 == len(self.study_layers):
-                    break
                 context = self._mix_samples(
                     layer, context, memory, fp32=fp32, checkpoint_layers=checkpoint_layers,
                 )
@@ -1767,7 +1775,7 @@ class SparseTabularCausalPFN(nn.Module):
                 y_km_arm = rmst_working_time(t_f, y_raw, ev_f)
             scale = ArmScale.from_context(t_f, y_km_arm, outcome_type=otype, event=ev_f,
                                           rmst_full_support=self.cfg.rmst_full_support)
-            rh = normalize_role_hints_tensor(role_hints, p, device=X_ctx.device)
+            rh = normalize_role_hints_tensor(role_hints, p, device=X_ctx.device) if self.cfg.enable_role_hints else None
 
             H_na: torch.Tensor | None = None
             surv_feats: torch.Tensor | None = None
@@ -2000,7 +2008,7 @@ class SparseTabularCausalPFN(nn.Module):
             lam_e = self.log_lam_e.float().exp().clamp(0.05, lam_hi)
             loo_kw = self._loo_kwargs(bootstrap_rows, n_ctx=n_ctx, device=X_ctx.device)
             prop_fit, e_loo = _fit_ard_loo_cv_ridge(A_e, t_f, lam_e, cv_temp, **loo_kw)
-            e_loo = e_loo.clamp(0.02, 0.98)
+            e_loo = e_loo.clamp(*((.001, .999) if self.cfg.rare_rate_anchors else (.02, .98)))
 
             if self.cfg.decouple_rlearner_propensity:
                 if v3:
@@ -2020,7 +2028,7 @@ class SparseTabularCausalPFN(nn.Module):
                     )
                 lam_er = self.log_lam_er.float().exp().clamp(0.05, lam_hi)
                 r_prop_fit, e_r_loo = _fit_ard_loo_cv_ridge(A_er, t_f, lam_er, cv_temp, **loo_kw)
-                e_r_loo = e_r_loo.clamp(0.02, 0.98)
+                e_r_loo = e_r_loo.clamp(*((.001, .999) if self.cfg.rare_rate_anchors else (.02, .98)))
             else:
                 g_er_lin, g_er_nl = g_e_lin, g_e_nl
                 g_er_sat, g_er_miss = g_e_sat, g_e_miss
@@ -2440,7 +2448,7 @@ class SparseTabularCausalPFN(nn.Module):
         e_q, h_e = _predict_ridge(mem.propensity_fit, A_e_q)
         m_q, h_m = _predict_ridge(mem.outcome_fit, A_m_q)
         tau_q, h_tau = _predict_ridge(mem.cate_fit, A_t_q)
-        e_prob = e_q.clamp(0.01, 0.99)
+        e_prob = e_q.clamp(*((.001, .999) if self.cfg.rare_rate_anchors else (.01, .99)))
         if self.cfg.decouple_rlearner_propensity:
             if v3:
                 er_parts_q = [
@@ -2458,12 +2466,12 @@ class SparseTabularCausalPFN(nn.Module):
                     [ones_q, X_n * mem.g_er_lin[None, :], X2_n * mem.g_er_nl[None, :]], dim=1
                 )
             e_r_q, _ = _predict_ridge(mem.rlearner_prop_fit, A_er_q)
-            e_r_prob = e_r_q.clamp(0.01, 0.99)
+            e_r_prob = e_r_q.clamp(*((.001, .999) if self.cfg.rare_rate_anchors else (.01, .99)))
         else:
             e_r_prob = e_prob
         if mem.outcome_type == "binary":
-            y0_raw = (m_q - e_r_prob * tau_q).clamp(0.01, 0.99)
-            y1_raw = (m_q + (1.0 - e_r_prob) * tau_q).clamp(0.01, 0.99)
+            y0_raw = (m_q - e_r_prob * tau_q).clamp(*((.001, .999) if self.cfg.rare_rate_anchors else (.01, .99)))
+            y1_raw = (m_q + (1.0 - e_r_prob) * tau_q).clamp(*((.001, .999) if self.cfg.rare_rate_anchors else (.01, .99)))
         elif mem.outcome_type == "rmst":
             y0_raw = (m_q - e_r_prob * tau_q).clamp(1e-3, 1.0 - 1e-3)
             y1_raw = (m_q + (1.0 - e_r_prob) * tau_q).clamp(1e-3, 1.0 - 1e-3)
@@ -2586,7 +2594,7 @@ class SparseTabularCausalPFN(nn.Module):
         return mean, var.sqrt()
 
     def predict_stats(self, logits: torch.Tensor, scale: ArmScale):
-        """Return ``(mean (N_q, 2), sd (N_q, 2))`` in target units (risk / continuous / log-hazard)."""
+        """Return ``(mean (N_q, 2), sd (N_q, 2))`` in model units (risk, continuous mean, RMST fraction or legacy log hazard)."""
         return self.risk_stats(logits, scale)
 
     def risks(self, logits: torch.Tensor, scale: ArmScale):
@@ -2690,7 +2698,7 @@ class SparseTabularCausalPFN(nn.Module):
             per_col = F.cross_entropy(r_logits, r_tgt, reduction="none")
             noise_loss = per_col[is_noise].mean() if bool(is_noise.any().item()) else logits.new_zeros(())
             sig_loss = per_col[~is_noise].mean() if bool((~is_noise).any().item()) else logits.new_zeros(())
-            role_loss = 0.5 * (noise_loss + sig_loss)
+            role_loss = (0.5 * (noise_loss + sig_loss) if is_noise.any() and (~is_noise).any() else per_col.mean())
             # Direct supervision for Round-1 nuisance screener (keeps confounders/prognostics/modifiers,
             # filters noise & pure instruments!) and Round-2 modifier screener (modifiers + dual_role).
             if nuis_screen_logits is not None:

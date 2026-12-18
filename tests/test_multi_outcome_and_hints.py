@@ -731,13 +731,20 @@ def test_role_hints_guaranteed_screening_and_legacy_warm_start(tmp_path):
     hints[[47, 53], 0] = 1.0  # confounders
     hints[[51, 58], 1] = 1.0  # modifiers
     with torch.inference_mode():
-        mem, sc = m_legacy.condition(X_c, t_c, y_c, role_hints=hints)
+        ignored, _ = m_legacy.condition(X_c, t_c, y_c, role_hints=hints)
+        plain, _ = m_legacy.condition(X_c, t_c, y_c)
+        assert ignored.role_hints is None
+        torch.testing.assert_close(ignored.nuis_idx, plain.nuis_idx)
+        torch.testing.assert_close(ignored.cate_idx, plain.cate_idx)
+    enabled = SparseTabularCausalPFN(replace(legacy_cfg, enable_role_hints=True)).eval()
+    with torch.inference_mode():
+        mem, sc = enabled.condition(X_c, t_c, y_c, role_hints=hints)
     nuis_set = set(mem.nuis_idx.tolist())
     cate_set = set(mem.cate_idx.tolist())
     assert {47, 53}.issubset(nuis_set)
     assert {51, 58}.issubset(cate_set)
 
-    report = {r["feature"]: r for r in m_legacy.column_role_report(mem)}
+    report = {r["feature"]: r for r in enabled.column_role_report(mem)}
     assert report["x_47"]["hinted_confounder"] is True and report["x_47"]["hinted_modifier"] is False
     assert report["x_51"]["hinted_modifier"] is True and report["x_51"]["hinted_confounder"] is False
 

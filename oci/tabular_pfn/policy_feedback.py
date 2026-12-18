@@ -19,14 +19,28 @@ def panel_block(config, step):
     return ((step - 1) // config.probe_every) % config.panel_blocks
 
 
+def panel_context(config, block):
+    """Deterministic coverage of study sizes. Small pilot caps remain effective."""
+    sizes = [80] * 6 + [384] * 10 + [1000] * 8 + [5000] * 6 + [20000] * 2
+    # Shuffle independently of the systematic link and treatment pattern cycles.
+    rng = np.random.default_rng([config.seed, 0x53495A45])
+    return min(config.context, int(rng.permutation(sizes)[block % len(sizes)]))
+
+
 def _draw_pair(config, block, endpoint, law, attempt):
     """Sample a base study. Both widths use exactly this random stream."""
     rng = np.random.default_rng(
         [config.seed, 0x46454544, block, LAWS.index(law), attempt]
     )
-    n = config.context + config.queries
+    n = panel_context(config, block) + config.queries
     width = min((1, 2, 4, 8)[(block + LAWS.index(law)) % 4], config.max_width - 1)
     x = rng.standard_normal((n, width)).astype(np.float32)
+    if block % 4 == 1:
+        x = (rng.standard_t(4, x.shape) / np.sqrt(2)).astype(np.float32)
+    elif block % 4 == 2:
+        x = (rng.poisson(2.0, x.shape) - 2.0).astype(np.float32)
+    elif block % 4 == 3:
+        x = (rng.exponential(1.0, x.shape) - 1.0).astype(np.float32)
     active = rng.permutation(width)[: int(rng.choice([1, 1, 2, 4, 7]))]
     if rng.random() < 0.5:
         x[:, active[0]] = (x[:, active[0]] > rng.uniform(-0.7, 0.7)).astype(
@@ -46,6 +60,11 @@ def _draw_pair(config, block, endpoint, law, attempt):
     # Alternate every four blocks so each law is crossed with each base width.
     randomized = (block // 4 + LAWS.index(law)) % 2 == 0
     prop = expit(rng.uniform(-0.8, 0.8) + (0.0 if randomized else 1.0) * policy)
+    tail = (block // 2 + LAWS.index(law)) % 4
+    if tail in (1, 3):
+        # A bounded rare/common arm with treatment assignment variation.
+        small = 0.06 if randomized else 0.008 + 0.19 * expit(1.8 * policy)
+        prop = np.broadcast_to(small if tail == 1 else 1.0 - small, (n,)).copy()
     t = (rng.random(n) < prop).astype(np.float32)
     modifier = np.tanh(projection())
     kind = "subgroup" if law == "varying" and rng.random() < 0.5 else law
@@ -62,18 +81,48 @@ def _draw_pair(config, block, endpoint, law, attempt):
         }[kind]
     )
     event = None
+    link, pattern, censoring = None, None, None
     if endpoint == "binary":
         baseline = rng.uniform(-1.0, 1.0) + prognosis
-        if law in ("zero", "constant") or rng.random() < 0.5:
-            y0 = 0.18 + 0.64 * ndtr(baseline)
-            y1 = y0 + 0.11 * delta
+        link = (
+            ("rd", "rr", "odds", "probit")[block % 4]
+            if law in ("varying", "reversal")
+            else "rd"
+        )
+        region = (block // 4 + LAWS.index(law)) % 4
+        y0 = 0.18 + 0.64 * ndtr(baseline)
+        if region in (1, 3):
+            rare = 0.035 + 0.16 * expit(2 * baseline - 1.0)
+            y0 = rare if region == 1 else 1.0 - rare
+        if link == "rd":
+            y1 = y0 + (0.021 if region in (1, 3) else 0.10) * delta
+        elif link == "rr":
+            room = np.min((1.0 - y0) / y0)
+            y1 = y0 * (1.0 + min(0.22, 0.60 * room) * delta)
+        elif link == "odds":
+            y1 = expit(np.log(y0 / (1 - y0)) + 0.75 * delta)
         else:
-            y0, y1 = ndtr(baseline), ndtr(baseline + 0.45 * delta)
+            from scipy.special import ndtri
+
+            y1 = ndtr(ndtri(y0) + 0.45 * delta)
         y = rng.random(n) < np.where(t, y1, y0)
     elif endpoint == "continuous":
         y0 = prognosis
         y1 = y0 + 0.6 * delta
         y = np.where(t, y1, y0) + rng.standard_t(5, n) * 0.7
+    elif endpoint == "rmst" and law in ("varying", "reversal"):
+        from causal_programs import rmst
+
+        pattern = rmst.PATTERNS[block % 5]
+        censoring = rmst.CENSORING[(block // 5 + LAWS.index(law)) % 5]
+        params = rmst.draw_parameters(rng, pattern=pattern, censoring=censoring)
+        h = params["horizon_days"]
+        eta = 2 * np.tanh(prognosis / 2)
+        y0 = rmst.arm_mean(eta, 0.0, params) / h
+        y1 = rmst.arm_mean(eta, delta, params) / h
+        follow, event = rmst.sample_followup(eta, delta, t, params, rng, censor_score=a)
+        y = rmst.followup_fraction(follow, event, h)
+        event = event.astype(np.float32)
     elif endpoint == "rmst":
         # Set the contrast on the restricted-mean scale. A constant shift
         # in log odds of long survival could still vary in restricted time.
@@ -98,6 +147,9 @@ def _draw_pair(config, block, endpoint, law, attempt):
         "event": event,
         "propensity": prop,
         "kind": kind,
+        "link": link,
+        "pattern": pattern,
+        "censoring": censoring,
         "randomized": randomized,
         "means": np.stack([y0, y1], axis=1),
     }
@@ -106,14 +158,15 @@ def _draw_pair(config, block, endpoint, law, attempt):
 def feedback_study(config, step, endpoint, case=0):
     block = panel_block(config, step)
     law, padded = CASES[case]
-    q = slice(config.context, None)
+    n_ctx = panel_context(config, block)
+    q = slice(n_ctx, None)
     for attempt in range(64):
         d = _draw_pair(config, block, endpoint, law, attempt)
         control, treated = d["means"][q].T
         tau = treated - control
         # Check realized targets, independently of any predictions or factual outcomes.
-        if control.std() < 0.03 or (
-            not d["randomized"] and d["propensity"][q].std() < 0.05
+        if control.std() < 0.015 or (
+            not d["randomized"] and d["propensity"][q].std() < 0.015
         ):
             continue
         if law in ("varying", "reversal") and tau.std() < 0.01:
@@ -123,15 +176,25 @@ def feedback_study(config, step, endpoint, case=0):
         break
     else:
         raise ValueError(f"cannot realize {law} feedback for {endpoint} block {block}")
+    # A paired mask on all columns. The exact same active observations
+    # appear in each member of the pair, independent of padding width.
+    masks = np.random.default_rng([config.seed, 0x4D41534B, block, case // 2])
+    missing = (
+        masks.uniform(0.1, 0.65) if (block // 16 + block // 2 + case // 4) % 2 else 0.0
+    )
+    d["x"][masks.random(d["x"].shape) < missing] = np.nan
     if padded:
         rng = np.random.default_rng([config.seed, 0x504144, block, case // 2])
-        width = min(
-            config.max_width, (32, config.max_width)[(block // 8 + case // 2) % 2]
-        )
         n, p = d["x"].shape
+        # Stress large N and large P separately. Limit each paired study to
+        # about two million cells to control feedback cost.
+        width = min(
+            config.max_width,
+            max(p + 1, 2_000_000 // n),
+            (32, config.max_width)[(block // 8 + case // 2) % 2],
+        )
         noise = rng.standard_normal((n, width - p)).astype(np.float32)
-        if rng.random() < 0.5:
-            noise[rng.random(noise.shape) < rng.uniform(0.1, 0.45)] = np.nan
+        noise[masks.random(noise.shape) < missing] = np.nan
         d["x"] = np.column_stack((d["x"], noise))[:, rng.permutation(width)].copy()
     return d
 
@@ -180,7 +243,7 @@ def feedback_losses(model, config, step, endpoints, device, group):
     model.eval()
     jobs = [(endpoint, case) for endpoint in endpoints for case in range(len(CASES))]
     losses = dict.fromkeys(((i, k) for i in range(len(jobs)) for k in SCORES), 0.0)
-    n = config.context
+    n = panel_context(config, panel_block(config, step))
     try:
         for index, (endpoint, case) in enumerate(jobs):
             if index % group.size != group.rank:

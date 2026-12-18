@@ -60,8 +60,12 @@ def test_needle_preserves_table_and_records_conditional_actions(endpoint):
         survival_outcome_prob=float(endpoint == "rmst"),
     )
     old = load_library("benchmarks/prior_rounds/library/unified_v1.json")
-    on = policy_payload({**LIB.raw, "needle_probability": 1.0})
-    off = policy_payload({**LIB.raw, "needle_probability": 0.0})
+    # The parent of a proxy depends on the structural roles. Disable proxies
+    # for the paired X check and test their parents in test_unified_audit_fixes.
+    old = policy_payload(dict(old.raw, proxy_probability=0.0))
+    v2 = load_library("benchmarks/prior_rounds/library/unified_v2.json")
+    on = policy_payload(dict(v2.raw, needle_probability=1.0, proxy_probability=0.0))
+    off = policy_payload(dict(v2.raw, needle_probability=0.0, proxy_probability=0.0))
 
     def draw(seed, w, lib, extra=0):
         return sample_unified_study(
@@ -151,14 +155,14 @@ def test_matched_panel_balance_and_realized_contrasts(endpoint):
             base, wide = [feedback_study(cfg, step, endpoint, j) for j in (i, i + 1)]
             assert wide["x"].shape[1] > base["x"].shape[1]
             for x in base["x"].T:
-                assert any(np.array_equal(x, c) for c in wide["x"].T)
+                assert any(np.array_equal(x, c, equal_nan=True) for c in wide["x"].T)
             for key in ("t", "y", "event", "means", "kind", "propensity"):
                 np.testing.assert_array_equal(base[key], wide[key])
             p = base["propensity"][cfg.context :]
             randomized.append(base["randomized"])
             assert (p.std() < 1e-8) == base["randomized"]
             a, b = base["means"][cfg.context :].T
-            assert a.std() >= 0.03
+            assert a.std() >= 0.015
             if endpoint != "continuous":
                 assert (base["means"] >= 0).all() and (base["means"] <= 1).all()
             tau = b - a

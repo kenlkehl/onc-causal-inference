@@ -158,7 +158,7 @@ class TabularPreprocessor:
                 if is_unk:
                     unknown_count += 1
             if all_numeric:
-                arr = np.asarray(parsed_num, dtype=np.float32)
+                arr = np.asarray(parsed_num, dtype=np.float64)
                 finite = arr[np.isfinite(arr)]
                 if (
                     self.keep_presence_only_columns

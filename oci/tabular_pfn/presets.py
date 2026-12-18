@@ -88,7 +88,7 @@ ROUND01_LIBRARY = "benchmarks/prior_rounds/library/round_01.json"
 
 PRESETS: dict[str, dict] = {
     "SparseTabularCausalPFN": {
-        "description": "Unified study prior supporting binary (50%), "
+        "description": "Experimental fixed unified study prior supporting binary (50%), "
         "affine-invariant continuous (25%), and direct restricted mean survival time (RMST, 25%) "
         "outcomes, user-designated confounder/modifier candidate hints (50% partial/noisy hint "
         "training), and primary plus auxiliary CATE supervision with gradient-balance "
@@ -116,6 +116,7 @@ PRESETS: dict[str, dict] = {
             "cate_loss_type": "rmse_mse",
             "cate_loss_weight": 0.85,
             "ard_cate_loss_weight": 0.35,
+            "rare_rate_anchors": True,
             "ridge_precision": "mixed",
             "attention_precision": "fp32_eval",
         },
@@ -158,7 +159,8 @@ PRESETS: dict[str, dict] = {
 }
 
 
-PRESETS["SparseTabularCausalPFN_unified"] = copy.deepcopy(PRESETS["SparseTabularCausalPFN"])
+# Backward-compatible CLI spelling. Resolve both names to one configuration and hash.
+PRESETS["SparseTabularCausalPFN_unified"] = PRESETS["SparseTabularCausalPFN"]
 
 
 def get_preset(name: str) -> dict:
@@ -167,7 +169,7 @@ def get_preset(name: str) -> dict:
     if name not in PRESETS:
         raise KeyError(f"unknown preset {name!r}; choose from {sorted(PRESETS)}")
     preset = copy.deepcopy(PRESETS[name])
-    preset["name"] = name
+    preset["name"] = name.removesuffix("_unified")
     preset["prior"] = _jsonable(asdict(PriorConfig(**{**preset["prior"], "design_split": "train"})))
     preset["model"] = asdict(TabularModelConfig(**preset["model"]))
     return preset
@@ -185,6 +187,7 @@ HASH_OMIT_AT_DEFAULT = {
         "role_hint_prob": 0.0,
     },
     "model": {
+        "rare_rate_anchors": False,
         "ridge_precision": "original",
         "attention_precision": "auto",
         "small_p_fixes": False,
@@ -200,11 +203,22 @@ HASH_OMIT_AT_DEFAULT = {
 }
 
 
+def effective_unified_fields(data):
+    keys = {"library_path", "continuous_outcome_prob", "survival_outcome_prob", "survival_estimand", "role_hint_prob"}
+    return {k: v for k, v in data.items() if k in keys}
+
+
 def preset_sha256(preset: dict) -> str:
     """SHA-256 of a resolved preset's canonical JSON (fields of :data:`HASH_OMIT_AT_DEFAULT`
     that hold their defaults are left out)."""
 
     body = copy.deepcopy(_jsonable(preset))
+    library = body.get("prior", {}).get("library_path")
+    if library and library != ROUND01_LIBRARY:
+        from .program_prior import UnifiedPrior, load_library
+
+        if library == UNIFIED_LIBRARY or isinstance(load_library(library), UnifiedPrior):
+            body["prior"] = effective_unified_fields(body["prior"])
     for part, omit in HASH_OMIT_AT_DEFAULT.items():
         section = body.get(part)
         if isinstance(section, dict):

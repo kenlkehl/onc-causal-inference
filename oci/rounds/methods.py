@@ -120,7 +120,9 @@ def _run_record(env: RoundsEnv, run_dir: str | Path) -> dict[str, Any]:
     provenance = {key: settings.get(key) for key in ("prior_library_sha256", "init_from_sha256")}
     step = settings.get("init_from_step")
     provenance["init_from_step"] = int(step) if isinstance(step, int) and not isinstance(step, bool) else None
+    unified = settings.get("unified_generator_sha256")
     return {"run_dir": repo_relative(path, env.repo_root), "checkpoint_sha256": sha256_file(checkpoint),
+            **({"engine": unified, "adaptive": bool(settings.get("teacher"))} if unified else {}),
             **{k: (v if v is None or isinstance(v, int) else str(v)) for k, v in provenance.items()}}
 
 
@@ -163,6 +165,9 @@ def register(env: RoundsEnv, round_number: int, *, tabular: str | Path, multimod
     current_tab = _run_record(env, tabular)
     current_mm = None if multimodal is None else _run_record(env, multimodal)
     for label, record in (("tabular", current_tab), ("multimodal", current_mm)):
+        if record is not None and "unified_identity" in frozen:
+            if record.get("adaptive") or record.get("engine") != frozen["unified_identity"]["engine"]:
+                raise RoundsError(f"{label} must use the fixed unified engine frozen for this round")
         if record is not None and record.get("prior_library_sha256") != frozen["library_sha256"]:
             recorded = record.get("prior_library_sha256")
             raise RoundsError(

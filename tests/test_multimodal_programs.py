@@ -483,7 +483,10 @@ def test_training_jobs_carry_the_library(tmp_path, monkeypatch):
     mm_jobs = [job for _, job in captured if job[0] == "multimodal_presence"]
     assert tab_jobs and mm_jobs
     assert all(job[5]["library_path"] == str(lib_path.resolve()) for job in tab_jobs)
-    assert all(job[7:] == (False, (str(lib_path.resolve()), sha), 0.5) for job in mm_jobs)
+    # The job carries the clinical input switches, the actual context
+    # count (six further query patients) and the preselected endpoint.
+    assert all(job[7:] == (False, (str(lib_path.resolve()), sha), 0.5,
+                           False, 0.0, job[4] - 6, "binary") for job in mm_jobs)
     with pytest.raises(ValueError, match="requires prior_library"):
         train_multimodal_pfn(**_common_kwargs(tmp_path / "run2", tab_dir, b_dir, use_informative_presence_stream=True,
                                               stream_b_library_prob=0.5))

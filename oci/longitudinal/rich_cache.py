@@ -1255,7 +1255,7 @@ class RichRecordsEpisodeStore:
         thin = self.thin_mode(rng, note_presence_prob)
         col_idx = self.episode_columns(sel, thinned=thin != "none")
         dgp = self._program_outcomes(sel, col_idx, lib_rng, tabular_sampler, record_programs, record_program_prob,
-                                     trace=trace)
+                                     trace=trace, n_ctx=min(n_ctx,len(sel)-1))
         # Only unthinned studies can be captured. For those, the next draw is the observation mode.
         cutoffs = self._observation_cutoffs(notes_only_prob, longitudinal_prob, longitudinal_documented_prob)
         mode = self._observation_mode(rng, cutoffs) if thin == "none" else None
@@ -1268,7 +1268,7 @@ class RichRecordsEpisodeStore:
 
     def _program_outcomes(self, sel: np.ndarray, col_idx: np.ndarray, lib_rng: np.random.Generator,
                           tabular_sampler, record_programs: Sequence[Mapping[str, Any]],
-                          record_program_prob: float, trace: dict[str, Any] | None = None) -> dict[str, Any] | None:
+                          record_program_prob: float, trace: dict[str, Any] | None = None, *, n_ctx=None, defer=False) -> dict[str, Any] | None:
         """Treatment and outcome from a library program over the episode's documented columns
         (None when nothing binds within the attempts). ``trace``, when given, receives the
         path (``use_record``; ``record_fallback`` when the record path was drawn but no record
@@ -1301,7 +1301,7 @@ class RichRecordsEpisodeStore:
                              attempts=1, reason=None if columns else "no_columns", failures=Counter())
             if not columns:
                 return None
-            return record_study(tabular_sampler, {name: table[name] for name in columns}, lib_rng)
+            return record_study(tabular_sampler, {name: table[name] for name in columns}, lib_rng, n_ctx=n_ctx, defer=defer)
         use_record = bool(record_programs) and lib_rng.random() < float(record_program_prob)
         failures: Counter = Counter()
         # Record programs read their columns as they are: only those whose every column is
@@ -1404,7 +1404,7 @@ class RichRecordsEpisodeStore:
         capture_prob: float = 0.0,
         continuous_outcome_prob: float = 0.0,
         survival_outcome_prob: float = 0.0,
-        survival_estimand: str = "log_hr",
+        survival_estimand: str = "rmst",
         longitudinal_documented_prob: float = 0.0,
         role_hint_prob: float = 0.0,
     ) -> Callable[[], dict[str, Any]] | None:
@@ -1473,7 +1473,7 @@ class RichRecordsEpisodeStore:
         col_idx = self.episode_columns(sel, thinned=thin_mode != "none")
 
         # 3. Treatment and outcome from a library program over the documented columns
-        dgp = self._program_outcomes(sel, col_idx, lib_rng, tabular_sampler, record_programs, record_program_prob)
+        dgp = self._program_outcomes(sel, col_idx, lib_rng, tabular_sampler, record_programs, record_program_prob, n_ctx=eff_ctx, defer=True)
         if dgp is None:
             return None
         # 4. Capture is downstream of the DGP. A separate RNG also preserves paired draws.
@@ -1518,7 +1518,14 @@ class RichRecordsEpisodeStore:
                 visible = self.structured_event_rows(sel, kept)
             return utilization_censor_score(np.log1p(counts), eff_ctx, rows=visible)
 
-        if dgp.get("outcome_type", "binary") == "binary" and (
+        if dgp.get("_unified") is not None:
+            from causal_programs.unified import render_record
+            from oci.tabular_pfn.prior import PriorConfig, sample_outcome_type
+            otype = sample_outcome_type(PriorConfig(continuous_outcome_prob=continuous_outcome_prob,
+                survival_outcome_prob=survival_outcome_prob, survival_estimand=survival_estimand),
+                np.random.default_rng([int(seed) & 0xFFFFFFFF, 0x52494348]))
+            dgp = render_record(dgp, otype, censor_score() if otype == "rmst" else None)
+        elif dgp.get("outcome_type", "binary") == "binary" and (
             continuous_outcome_prob > 0.0 or survival_outcome_prob > 0.0
         ):
             from oci.tabular_pfn.prior import PriorConfig, convert_study_outcome, sample_outcome_type

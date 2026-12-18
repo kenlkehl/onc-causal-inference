@@ -137,9 +137,11 @@ def library_check(env: RoundsEnv, round_number: int, *, quantile_samples: int | 
     program, _ = load_program(env.program_path)
     _, sha, path = state.read_library(env, round_number)
     frozen = state.last_event(env, "library_frozen", round_number)
+    from . import unified
     with state.library_grammar(env, round_number, frozen=False) as (grammar, _):
         log.emit("library ok", path=repo_relative(path, env.repo_root), sha256=sha,
-                 grammar_sha256=cp.grammar_sha256(grammar), regimes=len(grammar.regimes), macros=len(grammar.macros),
+                 grammar_sha256=unified.digest(grammar) if isinstance(grammar, unified.UnifiedPrior) else cp.grammar_sha256(grammar),
+                 regimes=len(getattr(grammar,"regimes",())), macros=len(getattr(grammar,"macros",())),
                  frozen="-" if frozen is None else ("matches" if frozen["library_sha256"] == sha else "CHANGED"))
         settings = json.loads(json.dumps(program))
         if quantile_samples:
@@ -150,7 +152,7 @@ def library_check(env: RoundsEnv, round_number: int, *, quantile_samples: int | 
         log.emit(f"dl_{measure}_bits", samples=limits["samples"],
                  **{k: f"{float(v):.1f}" for k, v in sorted(values.items(), key=lambda kv: float(kv[0][1:]))})
     library = training_library(path)
-    log.emit("training prior ok", plugin_ops=len(library.plugin_ops))
+    log.emit("training prior ok", plugin_ops=len(getattr(library,"plugin_ops",())))
     _emit_profile_status(env, round_number, path, log)
     if small_p_draws <= 0:
         return
@@ -159,6 +161,8 @@ def library_check(env: RoundsEnv, round_number: int, *, quantile_samples: int | 
     from oci.tabular_pfn.program_prior import library_small_p_fractions
 
     preset = f"SparseTabularCausalPFN_programs_round{int(round_number):02d}"
+    if isinstance(library, unified.UnifiedPrior):
+        preset = "SparseTabularCausalPFN"
     prior = (PriorConfig(**{**PRESETS[preset]["prior"], "library_path": str(path)}) if preset in PRESETS
              else PriorConfig(library_path=str(path)))
     fractions = library_small_p_fractions(library, prior, n=int(small_p_draws),
@@ -181,6 +185,12 @@ def _emit_profile_status(env: RoundsEnv, round_number: int, path: Path, log: Sea
     from oci.rounds import profile as prof
 
     saved = profile_dir(env, round_number) / f"{round_label(round_number)}.json"
+    from . import unified
+    lib = training_library(path)
+    if isinstance(lib, unified.UnifiedPrior):
+        problems = unified.check_profile(json.loads(saved.read_text()),lib) if saved.exists() else ["missing"]
+        log.emit("profile",status=", ".join(problems) or "current")
+        return
     if not saved.is_file():
         log.emit("profile", status="missing", path=repo_relative(saved, env.repo_root))
         return
@@ -313,6 +323,26 @@ def library_profile(env: RoundsEnv, args: argparse.Namespace) -> dict[str, Any]:
     out_dir = Path(args.out) if args.out else profile_dir(env, round_number)
     settings_json = prof._jsonable(asdict(settings))
     targets = _profile_inputs(env, round_number, args.library or ())
+    from . import unified
+    if any(isinstance(training_library(path), unified.UnifiedPrior) for _,path in targets):
+        if args.preset not in (None, "SparseTabularCausalPFN", "SparseTabularCausalPFN_unified") or getattr(
+            args, "multimodal_preset", None
+        ) not in (None, "MultimodalTabularPFN", "MultimodalTabularPFN_unified"):
+            raise RoundsError("Unified profiles use the mixed tabular and multimodal presets")
+        if args.against is not None:
+            _,_,base = state.read_library(env,int(args.against))
+            targets = [(f"baseline_{round_label(int(args.against))}",base)] + targets
+        profiles = []
+        for label,path in targets:
+            library = training_library(path)
+            if not isinstance(library, unified.UnifiedPrior):
+                raise RoundsError("Use the matched outcome panel to compare different generator families")
+            result = unified.profile(library,label,settings,library.round,policy_sha, skip=skip,
+                                     rich_cache_dir=args.rich_cache_dir, jobs=args.jobs)
+            unified.save(result, out_dir)
+            profiles.append(result)
+        return {"profiles": profiles, "comparison": unified.compare_profiles(profiles, out_dir)}
+
     if args.against is not None:
         _, _, base_path = state.read_library(env, int(args.against))
         base_label = f"baseline_{round_label(int(args.against))}"
@@ -393,6 +423,28 @@ def profile_readiness(env: RoundsEnv, round_number: int, path: Path, sha: str) -
 
     from oci.rounds import profile as prof
 
+    from . import unified
+    library = training_library(path)
+    if isinstance(library, unified.UnifiedPrior):
+        profile_file = profile_dir(env, round_number) / f"{round_label(round_number)}.json"
+        if not profile_file.exists():
+            return ["missing unified profile"]
+        saved = json.loads(profile_file.read_text())
+        problems = unified.check_profile(saved, library)
+        policy, policy_sha = prof.load_policy(env.repo_root / prof.POLICY_PATH)
+        from dataclasses import asdict
+        expected = prof.ProfileSettings().with_policy(policy)
+        if (policy is None or saved.get("policy_sha256") != policy_sha or
+            saved["settings"] != json.loads(json.dumps(asdict(expected)))):
+            problems.append("unified profile requires default policy settings")
+        ref = (unified.ROUND_ONE_CONTROL if round_number == 1 else
+               state.frozen_library(env, round_number-1)["library_sha256"])
+        if problems:
+            return problems
+        result = unified.optimize(candidates_dir(env,round_number), [], ref, verify=True)
+        if result["winner"] != sha:
+            problems.append("library is not a verified matched winner")
+        return problems
     folder = profile_dir(env, round_number)
     problems: list[str] = []
     try:
@@ -458,7 +510,9 @@ def library_freeze(env: RoundsEnv, round_number: int, log: SealedLog) -> dict[st
     git = env.git_state()
     if git.get("dirty") is not False:
         raise RoundsError("the working tree is not clean; commit before freezing the library")
-    if round_number > 1:
+    from . import unified
+    is_unified = isinstance(training_library(path), unified.UnifiedPrior)
+    if round_number > 1 or is_unified:
         problems = profile_readiness(env, round_number, path, sha)
         if problems:
             raise RoundsError(
@@ -466,9 +520,8 @@ def library_freeze(env: RoundsEnv, round_number: int, log: SealedLog) -> dict[st
                 f"`python -m oci.rounds library profile --round {int(round_number)} --against "
                 f"{int(round_number) - 1}` on the committed library first")
     env.require_sealed_root()
-    training_library(path)
     with state.library_grammar(env, round_number, frozen=False) as (grammar, _):
-        grammar_sha = cp.grammar_sha256(grammar)
+        grammar_sha = unified.digest(grammar) if isinstance(grammar, unified.UnifiedPrior) else cp.grammar_sha256(grammar)
         _, novelty_sha = state.thresholds(env, round_number, grammar, sha, program)
     import hashlib
 
@@ -478,9 +531,12 @@ def library_freeze(env: RoundsEnv, round_number: int, log: SealedLog) -> dict[st
     policy_sha = hashlib.sha256(policy_path.read_bytes()).hexdigest() if policy_path.is_file() else None
     entry = state.log_event(env, "library_frozen", round_number, library_sha256=sha, grammar_sha256=grammar_sha,
                             novelty_sha256=novelty_sha, program_sha256=program_sha,
+                            **({"unified_identity": unified.identity(grammar)} if isinstance(grammar, unified.UnifiedPrior) else {}),
                             update_policy_sha256=policy_sha,
                             library_path=repo_relative(path, env.repo_root), commit=git.get("commit"),
-                            **(_optimizer_freeze_record(env, round_number) if round_number > 1 else {}))
+                            **(({"matched_decision_sha256": sha256_bytes((candidates_dir(env,round_number)/"unified_decision.json").read_bytes())}
+                               if isinstance(grammar,unified.UnifiedPrior) else _optimizer_freeze_record(env, round_number))
+                               if round_number > 1 or is_unified else {}))
     log.emit("library frozen", round=int(round_number), library_sha256=sha, grammar_sha256=grammar_sha,
              novelty_sha256=novelty_sha)
     return entry
@@ -845,6 +901,18 @@ def library_optimize(env: RoundsEnv, args: argparse.Namespace) -> dict[str, Any]
 
     n = int(args.round)
     folder = candidates_dir(env, n)
+    from . import unified
+    paths = getattr(args,"matched_report",None)
+    lib_path = env.library_path(n)
+    if (paths or (folder/"unified_decision.json").exists()
+            or lib_path.is_file() and isinstance(training_library(lib_path), unified.UnifiedPrior)):
+        if n < 2:
+            ref = unified.ROUND_ONE_CONTROL
+        else:
+            ref = state.frozen_library(env,n-1)["library_sha256"]
+        if not args.verify and state.last_event(env,"library_frozen",n):
+            raise RoundsError("cannot optimize an already frozen round")
+        return unified.optimize(folder,paths,ref,verify=args.verify,fresh=args.fresh)
     inputs = folder / "inputs"
     if args.verify:
         if not (folder / "decision.json").is_file():
@@ -1039,6 +1107,7 @@ def build_parser() -> argparse.ArgumentParser:
     opt = lsub.add_parser("optimize", help="deterministic library update for round N >= 2 (export the inputs, run "
                                            "the worker; the console prints aggregates, hashes, and paths)")
     opt.add_argument("--round", type=int, required=True)
+    opt.add_argument("--matched-report", type=Path, action="append", help="Repeat for matched unified clinical panels")
     opt.add_argument("--jobs", type=int, default=1, help="profile worker processes (the decision does not depend "
                                                          "on it)")
     opt.add_argument("--verify", action="store_true", help="recompute the saved run read-only (and check the round's "

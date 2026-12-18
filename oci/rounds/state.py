@@ -216,9 +216,17 @@ def read_library(env: RoundsEnv, round_number: int) -> tuple[dict[str, Any], str
         library = json.loads(raw.decode("utf-8"))
     except json.JSONDecodeError as exc:
         raise RoundsError(f"{path.name} is not JSON: {exc}") from None
-    if library.get("schema") != LIBRARY_SCHEMA:
+    from .unified import is_unified, UnifiedPrior
+    if not isinstance(library, dict):
+        raise RoundsError(f"{path.name} must be a JSON object")
+    if is_unified(library):
+        try:
+            UnifiedPrior.parse(library, path, sha256_bytes(raw))
+        except (TypeError, ValueError) as exc:
+            raise RoundsError(f"invalid unified library: {exc}") from exc
+    elif library.get("schema") != LIBRARY_SCHEMA:
         raise RoundsError(f"{path.name}: schema must be {LIBRARY_SCHEMA!r}")
-    if not isinstance(library.get("grammar"), Mapping):
+    elif not isinstance(library.get("grammar"), Mapping):
         raise RoundsError(f"{path.name}: the library has no grammar")
     if "round" in library and library["round"] != int(round_number):
         raise RoundsError(f"{path.name} is the library of round {library['round']}")
@@ -272,6 +280,13 @@ def library_grammar(env: RoundsEnv, round_number: int, *, frozen: bool = True) -
         entry = frozen_library(env, round_number)
         if entry["library_sha256"] != sha:
             raise RoundsError(f"the {round_label(round_number)} library changed after it was frozen")
+    from .unified import UnifiedPrior, digest, is_unified
+    if is_unified(library):
+        prior = UnifiedPrior.parse(library, path, sha)
+        if frozen and entry.get("grammar_sha256") != digest(prior):
+            raise RoundsError("unified generator or novelty rule changed after freeze")
+        yield prior, sha
+        return
     with plugins_loaded(library_plugin_dirs(library, path)):
         try:
             grammar = cp.Grammar.from_json(library["grammar"])
@@ -308,6 +323,9 @@ def compute_thresholds(grammar: Any, program: Mapping[str, Any], grammar_label: 
     novelty = program["novelty"]
     pcts = sorted({float(novelty["dl_quantile"]), *map(float, novelty["dl_buckets"])})
     n, seed = int(novelty["quantile_samples"]), int(novelty["quantile_seed"])
+    from . import unified
+    if isinstance(grammar, unified.UnifiedPrior):
+        return dict(unified.thresholds(grammar,program,grammar_label), schema_version=NOVELTY_SCHEMA)
     full = cp.dl_quantiles(grammar, seed, n=n, percentiles=pcts)
     rng = np.random.default_rng(seed)
     bits = []
@@ -336,6 +354,9 @@ def thresholds(env: RoundsEnv, round_number: int | None, grammar: Any, grammar_s
         same = (data.get("grammar") == grammar_sha and data.get("samples") == program["novelty"]["quantile_samples"]
                 and data.get("seed") == program["novelty"]["quantile_seed"]
                 and data.get("dl_quantile") == float(program["novelty"]["dl_quantile"]))
+        from . import unified
+        if isinstance(grammar, unified.UnifiedPrior):
+            same = same and data.get("identity") == unified.digest(grammar)
         if same:
             return data, sha256_bytes(raw)
     data = compute_thresholds(grammar, program, grammar_sha)

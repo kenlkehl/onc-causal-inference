@@ -724,12 +724,25 @@ def sample_training_role_hints(
     *,
     prob: float = 0.50,
     noisy_fraction: float = 0.40,
+    context: np.ndarray | None = None,
 ) -> np.ndarray | None:
     """Sample realistic partial and optionally noisy ``(P, 2)`` user role hints from true roles.
 
     Role codes follow ``oci.tabular_pfn.prior.ROLE_NAMES``:
     ``0=noise, 1=instrument, 2=prognostic, 3=confounder, 4=modifier, 5=dual_role``.
     """
+    if context is not None:
+        x = np.asarray(context)
+        if x.ndim != 2 or x.shape[1] != len(roles):
+            raise ValueError("Expected one role per context column")
+        finite = np.isfinite(x)
+        keep = np.where(finite, x, -np.inf).max(0) > np.where(finite, x, np.inf).min(0)
+        partial = sample_training_role_hints(np.asarray(roles)[keep], rng, prob=prob, noisy_fraction=noisy_fraction)
+        if partial is None:
+            return None
+        full = np.zeros((len(roles), 2), dtype=np.float32)
+        full[keep] = partial
+        return full
     if prob <= 0.0 or len(roles) == 0 or float(rng.random()) >= prob:
         return None
     p = len(roles)
@@ -751,7 +764,7 @@ def sample_training_role_hints(
     # Inject misspecified clinical hints (noise, pure instruments, or role-swapped columns)
     # so the model learns to exploit helpful hints without blindly trusting bad ones.
     if float(rng.random()) < noisy_fraction:
-        distractor_conf = np.flatnonzero((roles == 0) | (roles == 1) | (roles == 2))
+        distractor_conf = np.flatnonzero(~np.isin(roles, [3, 5]))
         if len(distractor_conf) > 0:
             n_fp = int(rng.integers(1, min(4, len(distractor_conf)) + 1))
             hints[rng.choice(distractor_conf, size=n_fp, replace=False), 0] = 1.0
@@ -965,5 +978,6 @@ def normalize_rmst_followup(time, event, horizon):
     d = np.asarray(event, dtype=np.float64)
     if u.shape != d.shape or not np.isfinite(u).all() or not (u > 0).all() or not np.isin(d, [0, 1]).all():
         raise ValueError("RMST requires aligned positive follow-up days and binary event indicators")
-    frac = np.clip(u / h, np.float64(1e-7), np.float64(1.0)).astype(np.float32)
+    from causal_programs.rmst import followup_fraction
+    frac = followup_fraction(u, d, h)
     return frac, (d * (u <= h)).astype(np.float32)

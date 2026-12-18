@@ -103,12 +103,17 @@ def _pro_values(pros: list[dict], encounters: list[dict], *, outpatient_availabl
                   for p in forms]
         for symptom, name in _SEVERITY.items():
             series = [s.get(symptom, np.nan) for s in scores]
+            valid = np.isfinite(series)
+            if not valid.any():
+                continue
+            observed = np.asarray(series)[valid]
             if symptom == "fatigue":
-                values[name] = series[-1]
-                if len(unique) >= 2:
-                    values["pro_fatigue_slope"] = _slope(days, series) * 30
+                values[name] = observed[-1]
+                when = np.asarray(days)[valid]
+                if np.ptp(when) > 0:
+                    values["pro_fatigue_slope"] = _slope(when, observed) * 30
             else:
-                values[name] = np.mean(series)
+                values[name] = observed.mean()
     return values
 
 

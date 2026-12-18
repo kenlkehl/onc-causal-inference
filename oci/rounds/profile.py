@@ -125,6 +125,7 @@ SOURCE_FILES = (
     "oci/longitudinal/captured_documented.py", "oci/tabular_pfn/outcomes.py",
     "causal_programs/rmst.py", "causal_programs/continuous.py",
     "causal_programs/unified.py", "oci/tabular_pfn/unified_prior.py",
+    "oci/rounds/unified.py", "oci/tabular_pfn/unified_audit.py", "oci/tabular_pfn/unified_challenge.py",
     "oci/tabular_pfn/historical_families.py", "oci/tabular_pfn/historical_programs.py",
     "causal_programs/binding.py", "causal_programs/covariates.py", "causal_programs/expr.py",
     "causal_programs/grammar.py", "causal_programs/numeric.py", "causal_programs/plugins.py",
@@ -1719,9 +1720,11 @@ def stream_c_episode(store: Any, seed: int, n_ctx: int, n_q: int, s: ProfileSett
     sampler wrapped in a recorder), and what happened; with ``effective_rng``, a bound
     episode's effective inputs (:func:`record_mechanism_sensitivity`)."""
 
-    recorder = RecordingSampler(sampler) if sampler is not None else None
+    from causal_programs.unified import UnifiedPrior
+    native = isinstance(sampler, UnifiedPrior)
+    recorder = RecordingSampler(sampler) if sampler is not None and not native else None
     trace: dict[str, Any] = {}
-    mech = store.episode_mechanism(int(seed), int(n_ctx), int(n_q), tabular_sampler=recorder,
+    mech = store.episode_mechanism(int(seed), int(n_ctx), int(n_q), tabular_sampler=sampler if native else recorder,
                                    record_programs=record_programs, record_program_prob=float(record_program_prob),
                                    within_cohort_prob=float(within_cohort_prob),
                                    note_presence_prob=float(note_presence_prob), capture_prob=capture_prob,
@@ -1743,6 +1746,15 @@ def stream_c_episode(store: Any, seed: int, n_ctx: int, n_q: int, s: ProfileSett
     if dgp is None:
         return rec
     kind = str(dgp["program_kind"])
+    if kind == "unified":
+        m = dgp["_unified"].meta
+        rec.update(kind=kind, source=kind, reads=len(dgp["program_columns"]),
+                   program_sha256=dgp["program_sha256"], bound_sha256=dgp["bound_program_sha256"],
+                   structure=json.dumps(dgp["role_names"], sort_keys=True),
+                   is_null_hte=bool(dgp["is_null_hte"]), permutation=m["permutation_sensitivity"])
+        rec.update(realized_behavior(dgp["true_prop"], dgp["p0"], dgp["p1"], s))
+        rec["_bias_thr"] = s.bias_threshold
+        return rec
     canon = cp.canonicalize(dgp["bound_program"])
     if kind == "record":
         source = "record"
@@ -1788,22 +1800,17 @@ def stream_c_task(task: tuple[str, str, str, str | None, int, int, int, float, d
     """Worker-safe :func:`stream_c_episode` with the library's sampler and ``stream_c`` record
     programs, as Stage-3 training passes them (``multimodal_pfn.train``)."""
 
-    from functools import partial
-
-    from oci.tabular_pfn.program_prior import (
-        library_record_programs,
-        sample_library_program,
-    )
+    from oci.tabular_pfn.program_prior import library_record_programs, record_sampler
 
     path, cache_dir, split, manifest_sha, seed, n_ctx, n_q, within, observation, settings, effective, k = task
     library = _worker_library(path)
     store = _stream_c_store(cache_dir, split, manifest_sha)
     s = ProfileSettings.from_dict(settings)
     eff_rng = np.random.default_rng([int(s.seed), _STREAM_C_EFFECTIVE_TAG, int(k)]) if effective else None
-    return stream_c_episode(store, seed, n_ctx, n_q, s, sampler=partial(sample_library_program, library),
+    return stream_c_episode(store, seed, n_ctx, n_q, s, sampler=record_sampler(library),
                             record_programs=library_record_programs(library),
-                            record_program_prob=float(library.stream_c["record_program_prob"]),
-                            within_cohort_prob=within, named_label=library.named_label, effective_rng=eff_rng,
+                            record_program_prob=float(getattr(library, "stream_c", {}).get("record_program_prob", 0)),
+                            within_cohort_prob=within, named_label=getattr(library, "named_label", None), effective_rng=eff_rng,
                             **observation)
 
 
@@ -1898,7 +1905,7 @@ def profile_stream_c(library_path: str, library: Any, mm: Mapping[str, Any], s: 
                     "longitudinal_prob": float(mm.get("rich_longitudinal_prob", 0.4)),
                     "longitudinal_documented_prob": float(mm.get("rich_longitudinal_documented_prob", 0.0))},
         "record_programs": len(library_record_programs(library)),
-        "record_program_prob": float(library.stream_c["record_program_prob"]),
+        "record_program_prob": float(getattr(library, "stream_c", {}).get("record_program_prob", 0)),
     }
 
     def missing(reason: str, **extra: Any) -> dict[str, Any]:
@@ -1928,6 +1935,10 @@ def profile_stream_c(library_path: str, library: Any, mm: Mapping[str, Any], s: 
               k < int(s.stream_c_effective_episodes), k) for k, (seed, n_ctx) in enumerate(stream_c_sizes(mm, s))]
     episodes = _map(stream_c_task, tasks, jobs)
     out.update(stream_c_summary(episodes, rich_prob=out["rich_prob"], record_program_prob=out["record_program_prob"]))
+    if any(e.get("kind") == "unified" for e in episodes):
+        out["source"] = out["kind"] = {"unified": share(sum(e["bound"] for e in episodes), len(episodes))}
+        values = [v for e in episodes for axis in e.get("permutation", {}).values() for v in axis.values()]
+        out["effective"] = {"checks": len(values), "inert": sum(v <= 1e-6 for v in values)}
     out["status"] = "measured"
     out["split_patients"] = int(store.num_patients)
     out["split_cohorts"] = len(store.cohort_to_indices)
@@ -2901,7 +2912,9 @@ def profile_library(library_path: str | Path, *, round_number: int, label: str, 
     from causal_programs.unified import UnifiedPrior
 
     if isinstance(library, UnifiedPrior):
-        raise ProfileError("For a unified prior, use python -m oci.tabular_pfn.unified_audit --prior PATH --out FILE")
+        from . import unified
+        return unified.profile(library, label, settings, round_number, policy_sha256, skip=skip,
+                               rich_cache_dir=rich_cache_dir, jobs=jobs)
     preset = dict(preset or tabular_preset(round_number))
     mm_preset = dict(mm_preset or multimodal_preset(round_number))
     s = settings if "effective" not in skip else replace(settings, effective_draws=0, stream_c_effective_episodes=0)

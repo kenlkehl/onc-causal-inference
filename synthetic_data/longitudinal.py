@@ -1005,6 +1005,8 @@ def sample_informative_presence_episode(
     include_extra_tabular: bool = False,
     role_hint_prob: float = 0.0,
     include_conversion_effect: bool = False,
+    n_ctx: int | None = None,
+    endpoint: str = "binary",
 ) -> tuple[list[dict], dict]:
     """Generate one fast multimodal episode with exhaustive modality subsets, bursts, dropout,
     and nonlinear/interacting presence/SES/clinical causal equations.
@@ -1098,11 +1100,14 @@ def sample_informative_presence_episode(
     M_raw = np.zeros((n_patients, len(all_keys)), dtype=np.float32)
     for i, (cd, pd) in enumerate(zip(clin_dicts, pres_dicts)):
         for j, k in enumerate(clin_keys):
-            M_raw[i, j] = float(cd.get(k, 0.0))
+            M_raw[i, j] = float(cd.get(k, np.nan))
         for j, k in enumerate(pres_keys):
             M_raw[i, n_c_raw + j] = float(pd.get(k, 0.0))
 
-    col_sd = M_raw.std(axis=0)
+    # Keep missing clinical entries out of the measured table. The
+    # historical presence equations use their original zero-filled inputs.
+    legacy_values = np.nan_to_num(M_raw)
+    col_sd = legacy_values.std(axis=0)
     keep_clin = [j for j in range(n_c_raw) if col_sd[j] > 1e-5]
     keep_pres = [j for j in range(n_c_raw, len(all_keys)) if col_sd[j] > 1e-5]
     if not keep_clin and not keep_pres:
@@ -1113,11 +1118,20 @@ def sample_informative_presence_episode(
     else:
         Z_mat = np.zeros_like(M_raw)
         for j in (*keep_clin, *keep_pres):
-            Z_mat[:, j] = _std_vec(M_raw[:, j])
+            Z_mat[:, j] = _std_vec(legacy_values[:, j])
 
     mechanism = None
     if use_library:
-        mechanism = _library_presence_mechanism(sampler, clin_dicts, pres_dicts, lib_rng)
+        censor_score = None
+        if endpoint == "rmst":
+            from oci.longitudinal.record_capture import utilization_censor_score
+            counts = [len(r.get("notes") or ()) for r in raw_records_list]
+            censor_score = utilization_censor_score(np.log1p(counts) if "notes" in active_set else np.zeros(n_patients),
+                                                    n_ctx or n_patients, rows=raw_records_list, feeds=active_set)
+        mechanism = _library_presence_mechanism(
+            sampler, clin_dicts, pres_dicts, lib_rng, n_ctx=n_ctx, endpoint=endpoint, censor_score=censor_score,
+            latent=np.asarray([d["latent_frailty"] for d in latents_list]),
+        )
         if mechanism is None:
             library_fallback = True
     if mechanism is None:
@@ -1166,6 +1180,7 @@ def sample_informative_presence_episode(
     }
     if otype != "binary":
         prov["outcome_type"] = otype
+        prov.update({k:mechanism[k] for k in ("rmst","ite_sd_days","horizon_days") if k in mechanism})
     if "program_sha256" in mechanism:
         for key in ("bound_program_sha256", "program_tag", "program_columns", "program_reads_presence",
                     "library_attempts"):
@@ -1249,44 +1264,11 @@ def sample_informative_presence_episode(
         prov["extra_tabular"] = X_tab
         prov["extra_tabular_M"] = M_tab
         prov["extra_tabular_roles"] = tab_roles
-        if float(role_hint_prob) > 0.0:
-            rh = _sample_role_hints_local(tab_roles, tab_rng, prob=float(role_hint_prob))
-            if rh is not None:
-                prov["extra_tabular_role_hints"] = rh.astype(np.float32)
+        prov["extra_tabular_baseline_roles"] = np.array(
+            [3 if j in t_set and j in y_set else 1 if j in t_set else 2 if j in y_set else 0
+             for j in sel_cols] + [0] * (n_noise_num + 3), dtype=np.int64)
+        prov["role_hint_seed"] = [int(seed),int(step),int(micro_step),0x48494E54]
     return rows, prov
-
-
-def _sample_role_hints_local(
-    roles: np.ndarray,
-    rng: np.random.Generator,
-    *,
-    prob: float = 0.50,
-    noisy_fraction: float = 0.40,
-) -> np.ndarray | None:
-    """Pure-NumPy partial/noisy role hint sampler matching ``oci.tabular_pfn.outcomes``."""
-    if prob <= 0.0 or len(roles) == 0 or float(rng.random()) >= prob:
-        return None
-    p = len(roles)
-    hints = np.zeros((p, 2), dtype=np.float32)
-    true_conf = np.flatnonzero((roles == 3) | (roles == 5))
-    true_mod = np.flatnonzero((roles == 4) | (roles == 5))
-    keep_rate = float(rng.uniform(0.25, 0.85))
-    if len(true_conf) > 0:
-        k_c = max(1, int(round(keep_rate * len(true_conf))))
-        hints[rng.choice(true_conf, size=min(k_c, len(true_conf)), replace=False), 0] = 1.0
-    if len(true_mod) > 0:
-        k_m = max(1, int(round(keep_rate * len(true_mod))))
-        hints[rng.choice(true_mod, size=min(k_m, len(true_mod)), replace=False), 1] = 1.0
-    if float(rng.random()) < noisy_fraction:
-        distractor_conf = np.flatnonzero((roles == 0) | (roles == 1) | (roles == 2))
-        if len(distractor_conf) > 0:
-            n_fp = int(rng.integers(1, min(4, len(distractor_conf)) + 1))
-            hints[rng.choice(distractor_conf, size=n_fp, replace=False), 0] = 1.0
-        distractor_mod = np.flatnonzero((roles == 0) | (roles == 1) | (roles == 2) | (roles == 3))
-        if len(distractor_mod) > 0:
-            n_fp = int(rng.integers(1, min(3, len(distractor_mod)) + 1))
-            hints[rng.choice(distractor_mod, size=n_fp, replace=False), 1] = 1.0
-    return hints if float(hints.sum()) > 0.0 else None
 
 
 def _builtin_presence_mechanism(
@@ -1523,7 +1505,7 @@ def library_record_columns(
     return records, columns
 
 
-def _library_presence_mechanism(sampler, clin_dicts, pres_dicts, lib_rng: np.random.Generator) -> dict | None:
+def _library_presence_mechanism(sampler, clin_dicts, pres_dicts, lib_rng: np.random.Generator, **options) -> dict | None:
     """Draw a library program, bind it to the episode's record columns, and simulate T and Y.
 
     Programs that cannot be bound (``BindingError``: too few compatible columns, latent
@@ -1539,8 +1521,8 @@ def _library_presence_mechanism(sampler, clin_dicts, pres_dicts, lib_rng: np.ran
     if isinstance(sampler, UnifiedPrior):
         # Even an intercept-only episode follows the same prior. Never switch
         # equations because a chart has too few observed fields.
-        draw = record_study(sampler, records or {"constant": np.zeros(len(clin_dicts))}, lib_rng)
-        return {**draw, "t_obs": draw["t"], "y_obs": draw["y"], "presence_role_mode": "unified",
+        draw = record_study(sampler, records or {"constant": np.zeros(len(clin_dicts))}, lib_rng, **options)
+        return {**draw, "event_obs": draw["event"], "t_obs": draw["t"], "y_obs": draw["y"], "presence_role_mode": "unified",
                 "program_reads_presence": any(k.startswith("pres.") for k in draw["program_columns"])}
     if not columns:
         return None

@@ -252,7 +252,7 @@ def predict_tabular(
             u, d = normalize_rmst_followup(context[y_col], context[ev_col], horizon_days)
             if ci is not None:
                 raw_days = np.asarray(context[y_col].to_pylist(), dtype=np.float64)
-                options = dict(days=[horizon_days], at_risk=arm_support(t, raw_days, horizon_days))
+                options = dict(days=[horizon_days], followup=raw_days, at_risk=arm_support(t, raw_days, horizon_days))
             for col, values in ((y_col, u), (ev_col, d)):
                 context = context.set_column(context.column_names.index(col), col, pa.array(values))
         references = {}
@@ -366,7 +366,7 @@ def predict_tabular(
                         role_acc[fn] = {
                             k: v
                             for k, v in row.items()
-                            if isinstance(v, (int, float)) and not isinstance(v, bool)
+                            if isinstance(v, (int, float, np.bool_))
                         }
                         role_counts[fn] = 1
                     else:
@@ -380,7 +380,7 @@ def predict_tabular(
             report = []
             for fn, sums in role_acc.items():
                 cnt = role_counts[fn]
-                avg = {k: float(v / cnt) for k, v in sums.items()}
+                avg = {k: bool(v) if isinstance(v, (bool, np.bool_)) else float(v / cnt) for k, v in sums.items()}
                 p_sig = float(1.0 - avg.get("p_noise", 1.0))
                 avg["p_signal"] = p_sig
                 avg["p_any_confounder"] = float(
@@ -549,6 +549,9 @@ def _write_train_args(args, cfg: TabularModelConfig, prior: PriorConfig, preset:
         **_library_record(prior.library_path),
         **_code_provenance(),
     }
+    if "unified_generator_sha256" in record:
+        from .presets import effective_unified_fields
+        record["prior"] = effective_unified_fields(record["prior"])
     init_from = getattr(args, "init_from", None)
     if init_from is not None:
         init_path = resolve_init_checkpoint(init_from)
@@ -899,6 +902,10 @@ def _dispatch(args, preset, group: TrainingGroup):
             )
             if value is not None
         }
+        if overrides and prior.library_path:
+            from .program_prior import UnifiedPrior, load_library
+            if isinstance(load_library(prior.library_path), UnifiedPrior):
+                raise ValueError(f"Replay-only flags cannot override unified evaluation: {sorted(overrides)}")
         prior = replace(prior, **overrides, design_split="held_out")
         if args.seed is None:
             from oci.evaluation.tiers import TierRegistry

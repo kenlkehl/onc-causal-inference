@@ -117,13 +117,14 @@ def test_rmst_intervals_use_one_horizon_and_the_observed_arm_support(monkeypatch
     def intervals(days, support):
         rows = iter(draws)
         return iv.paired_intervals(
-            t, point, lambda i: next(rows), ci, outcome="rmst", days=days, at_risk=support
+            t, point, lambda i: next(rows), ci, outcome="rmst", days=days, at_risk=support,
+            followup=np.where((t == 0) & (support[0][0] == 0), 5., 30.)
         )
 
     with pytest.raises(ValueError, match="single"):
         intervals([30.0, 60.0], [[3, 1], [5, 0]])
-    two = intervals([30.0], [[3], [5]])
-    one = intervals([30.0], [[0], [5]])
+    two = intervals([30.0], [[8], [8]])
+    one = intervals([30.0], [[0], [8]])
     assert not one["ci_degenerate"].any()
     expected = np.quantile(draws[:, :, 1] - draws[:, :, 0], [0.05, 0.95], axis=0)
     for side, quantile in zip(("lower", "upper"), expected, strict=True):

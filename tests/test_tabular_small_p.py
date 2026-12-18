@@ -374,4 +374,5 @@ def test_training_evaluation_logs_family_p_bucket_and_small_p_monitor_metrics(tm
     assert any(k.startswith("eval_by_family/") and k.endswith("/cate_rmse") for k in row)
     assert any(k.startswith("eval_by_p/") for k in row)
     assert np.isfinite(row["eval_smallp_cate_rmse"]) and "eval_smallp_by_p/p_le_5/cate_rmse" in row
-    assert all(isinstance(v, (int, float)) for k, v in row.items() if k.startswith("eval_"))
+    assert all(isinstance(v, (int, float)) for k, v in row.items() if k.startswith("eval_") and not k.endswith("_study_diagnostics"))
+    assert len(row["eval_study_diagnostics"]) == 6
