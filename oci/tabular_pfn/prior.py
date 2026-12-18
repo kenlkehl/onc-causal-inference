@@ -213,8 +213,11 @@ def convert_study_outcome(
         if not np.array_equal(study["t"], mechanism.t):
             raise ValueError("record rows differ from the unified treatment draw")
         if outcome_type == "rmst" and censor_score is None:
-            from causal_programs.rmst import observed_censor_score
-            censor_score = observed_censor_score(study.get("X"), study.get("M"), study.get("roles"))
+            if study.get("X") is not None:
+                from causal_programs.rmst import observed_censor_score
+                censor_score = observed_censor_score(study["X"], study.get("M"), study.get("roles"))
+            else:
+                censor_score = study.get("_censor_score")
         native = render(mechanism, outcome_type, censor_score=censor_score)
         prev = study.get("meta", {})
         meta = {k: v for k, v in prev.items() if k not in {

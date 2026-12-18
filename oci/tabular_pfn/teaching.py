@@ -148,7 +148,7 @@ def reward(before, after, hard_fraction):
     return (weights * change).sum(axis=1), weights
 
 
-def panel_reward(before, after, hard_fraction):
+def panel_reward(before, after, hard_fraction, endpoints=None):
     """Keep equal budgets for endpoints and skills. Adapt only within each skill."""
     cases = policy_feedback.CASES
     varying = np.array([law in ("varying", "reversal") for law, _ in cases])
@@ -170,6 +170,10 @@ def panel_reward(before, after, hard_fraction):
         scale = before["true_variance"][:, varying].mean(axis=1, keepdims=True)
         if name in ("baseline", "propensity"):
             scale = 0.25
+            if name == "baseline" and endpoints is not None:
+                scale = np.array(
+                    [1.0 if e == "continuous" else 0.25 for e in endpoints]
+                )[:, None]
         gain, weight = reward(
             before[metric][:, subset] / scale,
             after[metric][:, subset] / scale,
@@ -195,6 +199,17 @@ def improve(raw, anchor, observations, config):
     backtrack until both the joint KL budget and anchor floors hold.
     """
     current, initial = probabilities(raw), probabilities(anchor)
+    sizes = np.array(
+        [
+            policy_feedback.panel_context(config, o["block"]) if "block" in o else 0
+            for o in observations
+        ]
+    )
+    peers = sizes[:, None] == sizes[None, :]
+    np.fill_diagonal(peers, False)
+    # For tiny pilot rounds without a matching peer, fall back to the other windows.
+    peers[~peers.any(axis=1)] = True
+    np.fill_diagonal(peers, False)
     report = {}
     moves = {}
     for key, probs in current.items():
@@ -218,7 +233,7 @@ def improve(raw, anchor, observations, config):
                 values = np.array(
                     [o["endpoint_rewards"][endpoint] for o in observations]
                 )
-                baseline = (values.sum() - values) / (len(values) - 1)
+                baseline = (peers @ values) / peers.sum(axis=1)
                 samples += (c - c.sum(1, keepdims=True) * p) * (values - baseline)[
                     :, None
                 ]
@@ -348,7 +363,7 @@ class Teacher:
         return (self.original if replay else self.prior, bool(replay))
 
     def export_trained_prior(self):
-        if self.group.primary:
+        if self.group.primary and "last_used" in self.state:
             _atomic(self.directory / "trained_prior.json", self.state["last_used"])
 
     def _refresh(self):
@@ -407,7 +422,9 @@ class Teacher:
             for k, p in self.probs.items()
         }
         after = self.losses(model, step)
-        components, weights = panel_reward(before, after, self.config.hard_fraction)
+        components, weights = panel_reward(
+            before, after, self.config.hard_fraction, self.endpoints
+        )
         gains = np.mean(list(components.values()), axis=0)
         value = float(gains.mean())
         self.state["window"] = None

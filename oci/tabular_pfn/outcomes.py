@@ -737,6 +737,7 @@ def sample_training_role_hints(
             raise ValueError("Expected one role per context column")
         finite = np.isfinite(x)
         keep = np.where(finite, x, -np.inf).max(0) > np.where(finite, x, np.inf).min(0)
+        keep &= np.asarray(roles) >= 0
         partial = sample_training_role_hints(np.asarray(roles)[keep], rng, prob=prob, noisy_fraction=noisy_fraction)
         if partial is None:
             return None

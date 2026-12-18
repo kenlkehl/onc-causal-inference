@@ -123,7 +123,7 @@ def test_library_stream_b_retains_active_clinical_confounders():
     design = load_bank(DEFAULT_BANK)["designs"][0]
     _, info = sample_informative_presence_episode(
         design, 21, 2, 40, library=partial(sample_library_program, load_library(ROUND01_LIBRARY)),
-        library_prob=1.0, include_extra_tabular=True, role_hint_prob=1.0,
+        library_prob=1.0, include_extra_tabular=True,
     )
     assert info["mechanism_source"] == "library"
     assert ROLE_TO_ID["confounder"] in info["extra_tabular_roles"]

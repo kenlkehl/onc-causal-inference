@@ -185,6 +185,19 @@ def clinical_studies(
                 )
 
 
+def _fingerprint(data):
+    return hashlib.sha256(
+        json.dumps(data, sort_keys=True, allow_nan=False).encode()
+    ).hexdigest()
+
+
+def measurement_hash(prior):
+    # Library content is separately fingerprinted so paths may differ across machines.
+    return _fingerprint(
+        {key: value for key, value in prior.items() if key != "library_path"}
+    )
+
+
 def promotion_checks(summary, *, full_scale):
     """The microbenchmark and short pilots cannot authorize promotion."""
     failures = (
@@ -194,13 +207,11 @@ def promotion_checks(summary, *, full_scale):
         for width in (8, 32, 512, 2000):
             key = f"{endpoint}/p{width}"
             cell = summary.get(key)
-            if not cell or not (
-                0
-                <= cell["candidate"]["cate_rmse"]
-                <= cell["reference"]["cate_rmse"]
-                < np.inf
-            ):
-                failures.append(key)
+            for metric in ("cate_rmse", "arm_rmse", "false_heterogeneity_sd"):
+                a = (cell or {}).get("candidate", {}).get(metric)
+                b = (cell or {}).get("reference", {}).get(metric)
+                if a is None or b is None or not 0 <= a <= b < np.inf:
+                    failures.append(f"{key}/{metric}")
     return {"eligible": not failures, "failures": failures}
 
 
@@ -279,7 +290,7 @@ def _paired(rows, seed):
         clusters.setdefault(row["seed"], []).append(
             [row[m]["cate_mse"] for m in ("reference", "candidate")]
         )
-    pairs = np.array([np.mean(block, axis=0) for block in clusters.values()])
+    pairs = np.array([np.mean(clusters[k], axis=0) for k in sorted(clusters)])
     delta = float(np.diff(np.sqrt(pairs.mean(0)))[0])
     bounds = None
     if len(pairs) >= 10:
@@ -349,6 +360,9 @@ def compare(
                 )
             ],
         )
+        identities[tag]["training_sha256"] = _fingerprint(budget)
+        identities[tag]["model_sha256"] = _fingerprint(saved["model"])
+        identities[tag]["measurement_sha256"] = measurement_hash(saved["prior"])
         if tag == "reference":
             benchmark = budget
         elif budget != benchmark:
@@ -356,6 +370,10 @@ def compare(
                 "match the training budget, initialization, seed and architecture"
             )
         required = preset["prior"]
+        if not settings.get("unified_generator_sha256"):
+            full &= measurement_hash(saved["prior"]) == measurement_hash(
+                get_preset("SparseTabularCausalPFN_round01_control")["prior"]
+            )
         full &= (
             saved["step"] == preset["run"]["steps"]
             and saved["model"] == asdict(TabularModelConfig(**preset["model"]))
@@ -489,19 +507,7 @@ def train_pilot(root, seed, reference_prior, candidate_prior, *, adaptive=False)
         recipe = preset["prior"]
         if not isinstance(load_library(path), UnifiedPrior):
             # Preserve the exact historical family weights and measurement settings.
-            replay = get_preset("SparseTabularCausalPFN_programs_round01")["prior"]
-            recipe = {
-                **replay,
-                **{
-                    key: recipe[key]
-                    for key in (
-                        "continuous_outcome_prob",
-                        "survival_outcome_prob",
-                        "survival_estimand",
-                        "role_hint_prob",
-                    )
-                },
-            }
+            recipe = get_preset("SparseTabularCausalPFN_round01_control")["prior"]
         prior = PriorConfig(**{**recipe, "library_path": str(path)})
         options = {
             "run_dir": runs[tag],

@@ -3569,13 +3569,12 @@ def _mixed_episode_worker(job):
     if kind == "multimodal_presence":
         from synthetic_data.longitudinal import sample_informative_presence_episode
 
-        # (kind, design, seed, step, size, micro_step, paraphrase_ref[, held_out[, library_ref, library_prob[, include_extra_tabular, role_hint_prob]]])
+        # (kind, design, seed, step, size, micro_step, paraphrase_ref[, held_out[, library_ref, library_prob[, include_extra_tabular, n_ctx, endpoint]]])
         _, design, seed, step, size, micro_step, pbank_ref, *rest = job
         held_out = bool(rest[0]) if rest else False
         library_ref = rest[1] if len(rest) > 1 else None
         library_prob = float(rest[2]) if len(rest) > 2 else 0.0
         include_extra_tabular = bool(rest[3]) if len(rest) > 3 else False
-        role_hint_prob = float(rest[4]) if len(rest) > 4 else 0.0
         p_bank = _get_worker_paraphrase_bank(pbank_ref)
         library = _get_worker_library_sampler(library_ref) if library_prob > 0.0 else None
         rows, prov = sample_informative_presence_episode(
@@ -3588,11 +3587,10 @@ def _mixed_episode_worker(job):
             held_out=held_out,
             library=library,
             library_prob=library_prob if library is not None else 0.0,
-            n_ctx=rest[5] if len(rest) > 5 else None,
-            endpoint=rest[6] if len(rest) > 6 else "binary",
+            n_ctx=rest[4] if len(rest) > 4 else None,
+            endpoint=rest[5] if len(rest) > 5 else "binary",
             include_conversion_effect=True,
             include_extra_tabular=include_extra_tabular,
-            role_hint_prob=role_hint_prob,
         )
         return "multimodal_presence", rows, prov
     if kind == "tabular":
@@ -3920,6 +3918,7 @@ def evaluate_multimodal_pfn(
     prior: PriorConfig | None = None,
     stream_b_tabular_prob: float = 0.0,
     unified_prior=None,
+    include_legacy_presence: bool = True,
     _legacy_presence=False,
 ) -> dict:
     """Evaluate ``MultimodalTabularPFN`` on held-out longitudinal studies.
@@ -3991,7 +3990,6 @@ def evaluate_multimodal_pfn(
                         ref,
                         float(ref is not None),
                         inc_tab,
-                        eval_role_hint_prob,
                         context_size,
                         _stream_b_endpoint(prior, [seed, step, 524287]),
                     )
@@ -4213,6 +4211,8 @@ def evaluate_multimodal_pfn(
         model.train()
     if ref and use_informative_presence_stream:
         result["mechanism_source"] = unified_prior.name
+        if not include_legacy_presence:
+            return result
         result["legacy_presence"] = evaluate_multimodal_pfn(
             model, seed=seed, studies=studies, context_size=context_size, query_size=query_size,
             bank=bank, precision=precision, num_workers=num_workers, max_inflight=max_inflight,
@@ -4444,13 +4444,14 @@ def train_multimodal_pfn(
     diagnostics only, no ``best_checkpoint.pt`` is selected or written, and the final checkpoint
     (``checkpoint.pt`` at ``steps``) is evaluated directly.
 
-    ``prior_library`` (a ``prior_library_v1`` file) makes tabular replay and the in-loop
+    ``prior_library`` (unified v1/v2 or historical program library) makes tabular replay and the in-loop
     tabular monitor draw from that library (``PriorConfig.library_path``); without it, a
     library already recorded in the tabular init checkpoint's prior is kept. With
     ``stream_b_library_prob > 0`` (which needs ``use_informative_presence_stream`` and a
     library), that fraction of Stream-B training episodes take their treatment and outcome
     from library programs (``sample_informative_presence_episode(library=...)``); the
-    held-out Stream-B monitor keeps the built-in equations. The library's file SHA-256 is
+    unified Stream-B monitor uses the configured prior. Standalone evaluation also
+    reports the built-in presence equations as a separate control. The library's file SHA-256 is
     recorded, and a resume with a different library file is refused.
 
     ``init_from`` (a Stage-3 run directory or checkpoint file) warm-starts every weight, the
@@ -4856,6 +4857,7 @@ def train_multimodal_pfn(
                 settings["paraphrase_bank_sha256"] = sha_p
 
     settings["world_size"] = group.size
+    settings["precision"] = precision
     if group.primary:
         _record_effective_prior(
             run_dir, prior, eval_context_size, library_sha=library_sha,
@@ -5194,7 +5196,7 @@ def train_multimodal_pfn(
                 max_inflight=eval_inflight,
                 paraphrase_bank_path=pbank_local,
                 use_informative_presence_stream=use_informative_presence_stream,
-                **({"unified_prior": unified_prior} if unified_prior is not None else {}),
+                **({"unified_prior": unified_prior, "include_legacy_presence": False} if unified_prior is not None else {}),
                 **eval_mm_extra,
             )
             _release_host_memory()
@@ -5282,6 +5284,7 @@ def train_multimodal_pfn(
             "event": "eval",
             "elapsed_s": round(elapsed_s, 2),
             "eval_time_s": round(time.monotonic() - t_ev, 2),
+            "eval_mechanism_source": long_get("mechanism_source"),
             "eval_cate_rmse": long_get("cate_rmse"),
             "eval_within_r": long_get("mean_within_study_cate_pearson"),
             "eval_pool_r": long_get("cate_pearson"),
@@ -5488,7 +5491,6 @@ def train_multimodal_pfn(
                                 stream_b_library_ref,
                                 float(stream_b_library_prob),
                                 inc_tab,
-                                sb_rh_prob,
                                 n_ctx_ep,
                                 _stream_b_endpoint(prior, [seed, step, micro_idx, 524287]),
                             )
@@ -5975,14 +5977,15 @@ def train_multimodal_pfn(
                         t1_q_np = t1_q_np - ctx_shift
                     oracle = torch.from_numpy(np.stack([t0_q_np, t1_q_np], axis=1)).to(dev)
                     true_prop = torch.from_numpy(ep["true_propensity"][n_ctx_ep:]).to(dev)
-                    true_roles = torch.from_numpy(ep["roles"]).to(dev)
+                    true_roles = torch.from_numpy(ep.get("role_targets", ep["roles"])).to(dev)
                     tab_rh = None
                     if model.tabular_head.cfg.enable_role_hints and prior.role_hint_prob > 0.0:
                         hint_rng = np.random.default_rng(
                             [seed, step, micro_idx, 0x48494E54]
                         )
                         rh_np = sample_training_role_hints(
-                            ep["roles"], hint_rng, prob=prior.role_hint_prob
+                            ep.get("role_targets", ep["roles"]), hint_rng, prob=prior.role_hint_prob,
+                            context=ep["X"][:n_ctx_ep],
                         )
                         if rh_np is not None:
                             tab_rh = torch.from_numpy(rh_np).to(dev)
@@ -6196,7 +6199,7 @@ def _build_parser(train_defaults: dict | None = None) -> argparse.ArgumentParser
         "--prior-library",
         default=None,
         type=Path,
-        help="Prior file (unified_prior_v1 or prior_library_v1) for tabular replay and record mechanisms; "
+        help="Prior file (unified_prior_v1, unified_prior_v2 or prior_library_v1) for tabular replay and record mechanisms; "
         "its SHA-256 is recorded and a resume with a changed file is refused.",
     )
     tr.add_argument(

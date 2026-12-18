@@ -159,6 +159,14 @@ PRESETS: dict[str, dict] = {
 }
 
 
+# Match the active architecture, training budget and endpoints, preserving
+# the archived control's covariates and family mixture.
+PRESETS["SparseTabularCausalPFN_round01_control"] = {
+    **copy.deepcopy(PRESETS["SparseTabularCausalPFN"]),
+    "description": "Mixed-outcome matched reference with the original Round 1 measurement settings.",
+    "prior": {**_PRIOR_8_FAMILY, **PRESETS["SparseTabularCausalPFN"]["prior"], "library_path": ROUND01_LIBRARY},
+}
+
 # Backward-compatible CLI spelling. Resolve both names to one configuration and hash.
 PRESETS["SparseTabularCausalPFN_unified"] = PRESETS["SparseTabularCausalPFN"]
 

@@ -1003,7 +1003,6 @@ def sample_informative_presence_episode(
     library=None,
     library_prob: float = 0.0,
     include_extra_tabular: bool = False,
-    role_hint_prob: float = 0.0,
     include_conversion_effect: bool = False,
     n_ctx: int | None = None,
     endpoint: str = "binary",

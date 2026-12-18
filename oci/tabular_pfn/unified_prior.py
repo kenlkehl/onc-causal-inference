@@ -94,7 +94,42 @@ def _mask(values, access, rng, missing, heavy, n_ctx):
     return mask
 
 
-def _clinical_columns(x, core, mask, roles, seed, options, meta):
+def _clinical_inputs(core, mask, width, factors, seed, options, missing, heavy, n_ctx):
+    """Create pre-treatment utilization and recording states before structural draws."""
+    n, k = core.shape
+    rng = _rng(seed, 73)
+    active = np.flatnonzero(core.std(0, dtype=np.float64) > 1e-7)
+    extra, parents = [], {}
+    if len(active) and width - k >= 5 and rng.random() < options.get("presence", 0.0):
+        severity = int(rng.choice(active))
+        parents.update(access=k, severity=severity)
+        z = _unit(core[:, severity])
+        access = rng.normal(size=n)
+        visits = rng.poisson(np.exp(np.clip(0.5 + 0.8 * z + 0.7 * access, -3, 3)))
+        visits[rng.random(n) < 0.2] = 0
+        burst = rng.poisson(visits * expit(z + access))
+        dropout = (visits > 0) & (rng.random(n) < expit(-1 + z - access))
+        extra.extend([access, visits, burst, dropout, visits > 0])
+    sources = active[mask[:, active].any(0)]
+    if (
+        len(sources)
+        and width > k + len(extra)
+        and rng.random() < options.get("unknown", 0.0)
+    ):
+        parent = int(rng.choice(sources))
+        unknown = mask[:, parent] & (rng.random(n) < 0.45)
+        if unknown.any() and not unknown.all():
+            parents.update(unknown_parent=parent, unknown=k + len(extra))
+            extra.append(unknown)
+    if extra:
+        values = np.column_stack(extra).astype(np.float32)
+        flags = _mask(values, factors[:, :1], _rng(seed, 74), missing, heavy, n_ctx)
+        core = np.column_stack((core, values))
+        mask = np.column_stack((mask, flags))
+    return core, mask, parents
+
+
+def _clinical_columns(x, core, roles, seed, options, meta):
     """Populate reserved distractor columns with independent measurement processes."""
     rng = _rng(seed, 68)
     active = np.flatnonzero(roles)
@@ -117,29 +152,10 @@ def _clinical_columns(x, core, mask, roles, seed, options, meta):
         return j
     parent = int(rng.choice(active))
     z = _unit(core[:, parent])
-    cols = reserve("presence", 5, options.get("presence", 0))
-    if cols is not None:
-        access = rng.normal(size=n)
-        visits = rng.poisson(np.exp(np.clip(0.5 + 0.8 * z + 0.7 * access, -3, 3)))
-        burst = rng.poisson(visits * expit(z + access))
-        dropout = rng.random(n) < expit(-1 + z - access)
-        absent = rng.random(n) < 0.2
-        cols[:] = np.column_stack((access, visits, burst, dropout, visits > 0))
-        cols[absent | (visits == 0), 1:] = 0.0
     cols = reserve("fragment", 3, options.get("fragment", 0))
     if cols is not None:
         cols[:] = np.column_stack((z, -z, z > 0.25)) + rng.normal(0, 0.07, (n, 3))
-        missing = rng.random(cols.shape) < 0.45
-        for c in np.flatnonzero((~missing[: meta["n_ctx"]]).sum(0) < 2):
-            missing[:2, c] = False
-        cols[missing] = np.nan
-    if mask.any():
-        cols = reserve("unknown", 1, options.get("unknown", 0))
-        if cols is not None:
-            # Together with M distinguish observed, explicitly unknown and absent.
-            source = int(rng.choice(np.flatnonzero(mask.any(0))))
-            meta["unknown_parent"] = source
-            cols[:, 0] = mask[:, source] & (rng.random(n) < 0.45)
+        meta["fragment_parent"] = parent
     cols = reserve("similarity", 4, options.get("similarity", 0))
     if cols is not None:
         emb = rng.normal(size=(n, 3, 8))
@@ -200,6 +216,11 @@ def sample_unified_study(
         core[:, -4:] = np.eye(4)[stage]
         binary[-4:] = True
     mask = _mask(core, factors[:, :1], _rng(seed, 6), missing, heavy, n_ctx)
+    original_k = k
+    core, mask, inputs = _clinical_inputs(
+        core, mask, p - extra_features, factors, seed, options, missing, heavy, n_ctx
+    )
+    k = core.shape[1]
     mechanism = draw_mechanism(
         library,
         seed,
@@ -208,6 +229,7 @@ def sample_unified_study(
         effect=effect,
         table_width=p - extra_features,
         mask=mask,
+        clinical_inputs=inputs,
     )
     observed = core.copy()
     extraction = obs.random() < options.get("extraction", 0)
@@ -235,14 +257,28 @@ def sample_unified_study(
     roles[dest[:k]] = mechanism.roles
     pad, pad_mask = _rng(seed, 30), _rng(seed, 31)
     meta = episode["meta"]
-    reserved = np.empty((n_total, min(p - k, 14)), dtype=np.float32)
-    used = _clinical_columns(reserved, core, mask, mechanism.roles, seed, options, meta)
-    x[:, dest[k : k + used]] = reserved[:, :used]
-    for name in ("collider", "presence", "fragment", "unknown", "similarity"):
+    if "access" in inputs:
+        i = inputs["access"]
+        meta.update(
+            presence=dest[i : i + 5].tolist(),
+            severity_parent=int(dest[inputs["severity"]]),
+        )
+    if "unknown" in inputs:
+        meta.update(
+            unknown=[int(dest[inputs["unknown"]])],
+            unknown_parent=int(dest[inputs["unknown_parent"]]),
+        )
+    reserved = np.empty((n_total, min(p - k, 8)), dtype=np.float32)
+    used = _clinical_columns(reserved, core, mechanism.roles, seed, options, meta)
+    if used:
+        block = reserved[:, :used]
+        block[_mask(block, factors[:, :1], pad_mask, missing, heavy, n_ctx)] = np.nan
+        x[:, dest[k : k + used]] = block
+    for name in ("collider", "fragment", "similarity"):
         if name in meta:
             meta[name] = dest[k + np.asarray(meta[name])].tolist()
-    if "unknown_parent" in meta:
-        meta["unknown_parent"] = int(dest[meta["unknown_parent"]])
+    if "fragment_parent" in meta:
+        meta["fragment_parent"] = int(dest[meta["fragment_parent"]])
     active = np.flatnonzero(mechanism.roles)
     count = 0
     if len(active) and p > k + used and pad.random() < library.raw["proxy_probability"]:
@@ -255,7 +291,7 @@ def sample_unified_study(
         error = _unit(pad.normal(size=values.shape))
         error = _unit(error - values * (error * values).mean(axis=0))
         proxies = values * rho + error * np.sqrt(1.0 - rho**2)
-        pmask = _mask(proxies, factors[:, :1], pad_mask, missing, False, n_ctx)
+        pmask = _mask(proxies, factors[:, :1], pad_mask, missing, heavy, n_ctx)
         cols = dest[k + used : k + used + count]
         meta["proxy_parents"] = list(zip(cols.tolist(), dest[idx].tolist()))
         meta["proxy_correlations"] = (_unit(proxies) * values).mean(0).tolist()
@@ -266,7 +302,16 @@ def sample_unified_study(
         block = _measure(factors, strength, len(cols), pad)[0]
         block[_mask(block, factors[:, :1], pad_mask, missing, heavy, n_ctx)] = np.nan
         x[:, cols] = block
-    episode.update(X=x, M=np.isnan(x).astype(np.float32), roles=roles)
+    # Copies can substitute for a poorly measured cause without being a
+    # structural parent. Keep them out of both screening and role losses.
+    role_targets = roles.copy()
+    for key in ("fragment", "similarity"):
+        role_targets[meta.get(key, [])] = -1
+    if count:
+        role_targets[[c for c, _ in meta["proxy_parents"]]] = -1
+    episode.update(
+        X=x, M=np.isnan(x).astype(np.float32), roles=roles, role_targets=role_targets
+    )
     meta = episode["meta"]
     support = {key: dest[indices].tolist() for key, indices in meta["support"].items()}
     meta.update(
@@ -279,7 +324,7 @@ def sample_unified_study(
         n_proxy=count,
         heavy_missingness=bool(heavy),
         extraction=bool(extraction),
-        one_hot=dest[k - 4 : k].tolist() if categories else [],
+        one_hot=dest[original_k - 4 : original_k].tolist() if categories else [],
         dag=bool(dag),
         permutation_sensitivity={
             key: {str(dest[int(i)]): value for i, value in data.items()}

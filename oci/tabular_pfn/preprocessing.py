@@ -53,13 +53,14 @@ class _ColumnSpec:
     kind: str  # "numeric" | "categorical" | "presence"
     categories: tuple[str, ...] = ()
     add_unknown_flag: bool = False
+    center: float = 0.0
 
 
 @dataclass
 class TabularPreprocessor:
     """Fit on context rows only; expand mixed/3-state columns into numeric ``(X, M)``.
 
-    Numeric columns stay as they are (NaN and ``M = 1`` where missing), with a
+    Numeric columns with large offsets are centered using the context mean (NaN and ``M = 1`` where missing), with a
     ``<col>__documented_unknown`` indicator when some (not all) values are documented as
     unknown; categorical columns become one indicator per kept category (at most
     ``max_categories_per_col`` categories seen at least ``min_category_count`` times).
@@ -183,7 +184,12 @@ class TabularPreprocessor:
                         continue
                 add_unk = 0 < unknown_count < n_rows
                 self.specs.append(
-                    _ColumnSpec(source_name=col, kind="numeric", add_unknown_flag=add_unk)
+                    _ColumnSpec(
+                        source_name=col, kind="numeric", add_unknown_flag=add_unk,
+                        # Avoid destroying small differences on the first float32 cast.
+                        # Preserve natural zeros for ordinary numeric and binary inputs.
+                        center=float(np.mean(finite)) if abs(np.mean(finite)) > 1000 * np.std(finite) else 0.0,
+                    )
                 )
                 self.feature_names.append(col)
                 self.source_columns.append(col)
@@ -274,7 +280,7 @@ class TabularPreprocessor:
                         X[i, col_pos] = np.nan
                         M[i, col_pos] = 1.0
                     else:
-                        X[i, col_pos] = float(val)
+                        X[i, col_pos] = float(val) - spec.center
                     if is_unk:
                         unk[i] = 1.0
                 col_pos += 1

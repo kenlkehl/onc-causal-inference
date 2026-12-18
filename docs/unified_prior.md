@@ -30,8 +30,12 @@ These probabilities describe training design. The full-scale
    assignment alone. Other studies observe a collider of two distinct
    latent causes. Additional measurements include utilization, bursts,
    dropout, access, noisy proxies, partially observed alternative encodings
-   and similarity scores. A structural noise label can still carry
-   statistical information about a parent.
+   and similarity scores. Utilization depends on severity and access.
+   Access can affect treatment and severity can affect prognosis. Documented
+   unknowns derive from missing measurements. Structural role labels describe
+   direct parents. Proxies, fragments and similarity scores can help recover a
+   parent, so the role classifier, screeners and hint sampler omit their labels.
+   Every measurement type uses the study's observation regime.
 4. **Observation.** A latent value can influence its own chance of being
    observed. A missingness indicator can itself enter assignment or prognosis.
    The causal equations and proxy parents use the underlying values. The model
@@ -143,8 +147,11 @@ The teacher measures changes in baseline, propensity, mean effect, variation
 around the mean and spurious variation under constant benefit. It gives
 difficult cases more weight using the starting predictions. True nonconstant
 effect variance supplies a common scale for both variation scores. Each
-endpoint's reward is compared with its other windows in the same 1,024-step
-round. Action counts are centered on their expected counts, with separate
+endpoint's reward is compared with other windows of the same context size
+in its 1,024-step round. When no match exists, the other windows supply the
+baseline. Continuous baseline error uses a unit scale and bounded outcomes
+use 0.25. Padded columns follow the same distribution and masking process
+as their narrow counterparts. The training context limit caps the panel. Action counts are centered on their expected counts, with separate
 rewards for the endpoints that generated those actions.
 
 Every 32 windows the policy proposes a joint update. The categorical
@@ -167,10 +174,16 @@ and the replay mixture.
 ## Compare candidates
 
 Use the same model, optimizer schedule, seed and endpoint mixture for both
-arms. For the reference control use the mixed tabular preset with
-`--prior-library benchmarks/prior_rounds/library/round_01.json`. Use a separate
-fresh run directory for the fixed unified candidate. The narrow one-variable
-panel remains useful for debugging. The larger panel uses its own structural
+arms. The matched control preserves the historical family weights, modality
+blocks, missingness and width settings while using the current mixed-outcome
+architecture and training schedule. Train both from scratch in separate directories.
+
+```bash
+python -m oci.tabular_pfn.cli train --preset SparseTabularCausalPFN_round01_control --run-dir REFERENCE_RUN
+python -m oci.tabular_pfn.cli train --preset SparseTabularCausalPFN --run-dir CANDIDATE_RUN
+```
+
+The narrow one-variable panel remains useful for debugging. The larger panel uses its own structural
 equations, shared RMST sampling utilities and matched patients with 8, 32,
 512 and 2,000 columns.
 
@@ -181,9 +194,11 @@ python -m oci.tabular_pfn.unified_challenge --clinical \
 ```
 
 The promotion screen requires complete fixed 45,000-step GPU runs trained
-from scratch, the full mixed architecture and budgets, and no higher CATE
-RMSE in each of the twelve endpoint-by-width comparisons. Report paired
-intervals by seed as well. Passing this screen is a comparison on synthetic
+from scratch with matching seeds, architecture and budgets. In each of the
+twelve endpoint-by-width comparisons the candidate must have no higher CATE
+RMSE, arm RMSE or mean predicted effect SD on studies with constant patient
+benefit. Report the gap calibration slopes and paired intervals by seed as
+descriptive diagnostics. The screen uses point estimates. Passing this screen is a comparison on synthetic
 data. It cannot establish calibration on clinical records.
 
 ### Rolling rounds
@@ -196,10 +211,14 @@ workspace, current tabular and record profiles, and a verified
 compare candidates. The first control is the historical Round 1 library.
 Subsequent controls use the preceding frozen distribution.
 
-Unified rounds use a separate empirical novelty rule. It scores the rarity
-of parent counts, overlapping support and, for tables, width against seeded
-draws. This descriptive score cannot distinguish every nonlinear equation
-with the same inputs. Its units and thresholds belong to the frozen rule.
+Unified rounds calibrate `unified_structural_complexity_v2` on seeded draws.
+The score adds log₂(1 + unique parents) across the study and log₂(1 + parents)
+plus log₂(1 + distinct nonlinear operator families) for each active equation.
+A fixed synthetic input panel probes submitted expressions for sensitivity to
+each parent and to removing operators. Padding, dead terms and constants
+earn no credit. Live plugins and unrepresented operator classes are flagged
+as outside support. The finite probe can miss rare branches. Both tabular
+and record programs use the same rule and frozen thresholds.
 The historical grammar uses its own description-length thresholds.
 
 ### Fixed versus adaptive CPU pilot

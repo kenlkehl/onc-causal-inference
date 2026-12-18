@@ -296,7 +296,6 @@ def test_record_worker_uses_native_scores_with_no_oracle_in_patient_rows():
             (str(LIB.path), LIB.sha256),
             1.0,
             True,
-            1.0,
         )
     )
     assert prov["presence_role_mode"] == "unified" and "library_fallback" not in prov

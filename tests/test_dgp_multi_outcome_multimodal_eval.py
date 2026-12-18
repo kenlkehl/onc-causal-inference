@@ -413,17 +413,16 @@ def test_stream_b_extra_tabular_hints_native_library_and_multimodal_forward(tmp_
     assert "extra_tabular" not in prov0
     assert "extra_tabular_role_hints" not in prov0
 
-    # Opt-in pre-structured tabular + role hints
+    # Hint sampling happens downstream after context and endpoint selection.
     rows1, prov1 = sample_informative_presence_episode(
-        design, 11, 1, 24, held_out=False, include_extra_tabular=True, role_hint_prob=1.0
+        design, 11, 1, 24, held_out=False, include_extra_tabular=True
     )
     assert len(rows1) == len(rows0) == 24
     assert [r["outcome_indicator"] for r in rows1] == [r["outcome_indicator"] for r in rows0]
     assert prov1["extra_tabular"].shape[0] == 24
     assert prov1["extra_tabular_M"].shape == prov1["extra_tabular"].shape
     assert prov1["extra_tabular_roles"].shape == (prov1["extra_tabular"].shape[1],)
-    if prov1.get("extra_tabular_role_hints") is not None:
-        assert prov1["extra_tabular_role_hints"].shape == (prov1["extra_tabular"].shape[1], 2)
+    assert "extra_tabular_role_hints" not in prov1
 
     # Native continuous and survival library programs preserve float y and event_indicator
     grammar = cp.Grammar.from_json(MULTI_GRAMMAR_PATH)

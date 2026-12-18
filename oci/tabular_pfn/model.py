@@ -92,6 +92,7 @@ def checkpoint_format_version(cfg: "TabularModelConfig") -> int:
 
     legacy = (
         cfg.loo_mode == "clamp_legacy"
+        and not cfg.rare_rate_anchors
         and not cfg.zero_x2_binary
         and not cfg.small_p_fixes
         and not cfg.enable_multi_outcome
@@ -2690,10 +2691,13 @@ class SparseTabularCausalPFN(nn.Module):
 
         role_loss = logits.new_zeros(())
         w_role = logits.new_zeros(())
-        if role_logits is not None and true_roles is not None and self.cfg.role_loss_weight > 0:
+        if (role_logits is not None and true_roles is not None
+                and self.cfg.role_loss_weight > 0 and (true_roles >= 0).any()):
+            # Measurement substitutes have no unambiguous structural class.
+            valid = true_roles >= 0
             # Upweight rare non-noise roles cleanly so 99% noise doesn't collapse role logits to noise
-            r_logits = role_logits.float()
-            r_tgt = true_roles.long()
+            r_logits = role_logits[valid].float()
+            r_tgt = true_roles[valid].long()
             is_noise = r_tgt == 0
             per_col = F.cross_entropy(r_logits, r_tgt, reduction="none")
             noise_loss = per_col[is_noise].mean() if bool(is_noise.any().item()) else logits.new_zeros(())
@@ -2702,10 +2706,10 @@ class SparseTabularCausalPFN(nn.Module):
             # Direct supervision for Round-1 nuisance screener (keeps confounders/prognostics/modifiers,
             # filters noise & pure instruments!) and Round-2 modifier screener (modifiers + dual_role).
             if nuis_screen_logits is not None:
-                role_loss = role_loss + 0.35 * _balanced_bce(nuis_screen_logits, r_tgt >= 2)
+                role_loss = role_loss + 0.35 * _balanced_bce(nuis_screen_logits[valid], r_tgt >= 2)
             if mod_screen_logits is not None:
                 is_mod = (r_tgt == 4) | (r_tgt == 5)
-                role_loss = role_loss + 0.35 * _balanced_bce(mod_screen_logits, is_mod)
+                role_loss = role_loss + 0.35 * _balanced_bce(mod_screen_logits[valid], is_mod)
             w_role = self.cfg.role_loss_weight * role_loss
             total = total + w_role
 

@@ -1,6 +1,6 @@
 # Sparse Tabular CausalPFN (`oci.tabular_pfn`)
 
-`oci.tabular_pfn` implements `SparseTabularCausalPFN`, a zero-shot tabular causal foundation model designed specifically for high-dimensional, noisy, sparse-signal (and dense) candidate tables such as those produced by OCI's all-evidence Stage-2 workflow (scaling cleanly to $P = 3{,}500+$ candidate columns and $N = 10{,}000+$ patients).
+`oci.tabular_pfn` implements `SparseTabularCausalPFN`, a zero-shot causal foundation model for tabular studies with binary, continuous or restricted mean survival time outcomes. The production preset samples 80 to 20,000 context patients and 1 to 3,500 columns per study.
 
 ## Architecture Overview
 
@@ -119,8 +119,9 @@ differ are refused with the mismatched tensors listed, and `train_args.json` rec
 feature-count buckets (`by_p/<bucket>/<metric>` for P ≤ 5, 6–20, 21–200, and > 200), and an
 `eval_smallp_*` monitor scores 32 studies with P ≤ 5 on the tier registry's `selection` seeds.
 `null_hte_cate_rmse`, `non_null_cate_rmse`, and `within_study_cate_pearson` group studies by the
-prior's structural `is_null_hte` flag (a constant effect on the link scale, so a constant log odds
-ratio counts as null although its risk differences vary). The `rd_*` keys group them on the
+structural flag `is_structural_constant` (historical fallback `is_null_hte`). A constant log odds
+ratio counts as structurally constant even when risk differences vary. Unified `is_null_hte` describes
+realized constancy on the prediction scale. For binary outcomes the `rd_*` keys group studies on the
 risk-difference scale as `oci.evaluation.cate_metrics` does (null when the query true-ITE SD is at
 most `NULL_TOL`; a collapsed prediction on a non-null study scores a correlation of 0):
 `rd_null_studies`, `rd_null_cate_rmse`, `rd_non_null_cate_rmse`, `rd_null_false_het_sd`,
@@ -214,7 +215,7 @@ Every column in `--role-report` (`.csv` or `.json`) reports:
 
 Key CLI flags across subcommands (`python -m oci.tabular_pfn.cli {train,resume,evaluate,predict}`):
 - `predict`: `--cv-folds K` (stratified out-of-fold predictions for all $N$ patients + fold-averaged role report), `--context-size K` or `--queries FILE`, `--role-report PATH.{csv,json}`, `--print-roles` (print summary without writing a file), `--role-summary-top-k 15` (`0` disables stdout table), `--uncalibrated-roles` (disable EM sparsity calibration), `--query-batch-size 512`, `--checkpoint {final,best}`.
-- `evaluate`: `--num-features P`, `--family {all,sparse_oci,reequation_calc,nemotron_design,tree_subgroup,causal_scm,interacting_clinical,universal_nonparametric,informative_presence_ehr}` (always locks `nemotron_design` to the 1,000 `split == "held_out"` designs), `--no-baselines`, `--checkpoint {final,best}`. `evaluate` and `predict` load the final `checkpoint.pt` unless `--checkpoint best` asks for `best_checkpoint.pt` (used when present), as does `load_tabular_run` unless `prefer_best=True`. The prior is the run's saved `PriorConfig`; `--min-features`, `--max-features`, `--null-hte-prob`, and `--design-bank` override it. Without `--seed`, episodes use the tier registry's `validation_final` seeds (`benchmarks/pfn_tiers.json`); `--seed S` uses the development seeds `2*(S+i)+1` (always odd, so never a training episode). The output adds `episode_seeds` and a `harness` block scored by `oci/evaluation/cate_metrics.py` (equal study weights, cluster-bootstrap intervals) for the model, an arm-mean baseline, and the ridge R-learners. The training monitor scores the registry's `selection` seeds. See [Evaluating the causal foundation models](pfn_evaluation.md).
+- `evaluate`: `--num-features P`, `--family {all,sparse_oci,reequation_calc,nemotron_design,tree_subgroup,causal_scm,interacting_clinical,universal_nonparametric,informative_presence_ehr}` (always locks `nemotron_design` to the 1,000 `split == "held_out"` designs), `--no-baselines`, `--checkpoint {final,best}`. `evaluate` and `predict` load the final `checkpoint.pt` unless `--checkpoint best` asks for `best_checkpoint.pt` (used when present), as does `load_tabular_run` unless `prefer_best=True`. The prior comes from the checkpoint. Historical replay accepts `--min-features`, `--max-features`, `--null-hte-prob` and `--design-bank`. Unified evaluation raises `ValueError` for these overrides. Use `--num-features` for a fixed width. Without `--seed`, episodes use the tier registry's `validation_final` seeds (`benchmarks/pfn_tiers.json`); `--seed S` uses the development seeds `2*(S+i)+1` (always odd, so never a training episode). The output adds `episode_seeds` and a `harness` block scored by `oci/evaluation/cate_metrics.py` (equal study weights, cluster-bootstrap intervals) for the model, an arm-mean baseline, and the ridge R-learners. The training monitor scores the registry's `selection` seeds. See [Evaluating the causal foundation models](pfn_evaluation.md).
 - `train` reads `--preset`, with explicit flags taking precedence. The mixed
   preset uses `--continuous-outcome-prob 0.25`, `--survival-outcome-prob 0.25`,
   `--survival-estimand rmst`, `--role-hint-prob 0.5`, `--ridge-precision mixed`

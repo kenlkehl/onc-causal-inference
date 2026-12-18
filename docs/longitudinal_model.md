@@ -430,7 +430,8 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
      columns with probability 0.60. Unmeasured labs have a missing flag. The
      simulator may draw latent lab values from comparable patients for its
      own equations. Role hints exclude columns with no context variation.
-     Monitoring tracks the unified draw and a separate presence-based control.
+     In-loop monitoring scores the unified draw and logs its source. Standalone
+     evaluation also reports the built-in presence control under `legacy_presence`.
    - **Stream-A `mmai/v23` cache (`artifacts/mmai_v23_multimodal_cache`, `oci/longitudinal/mmai_v23.py`):**
      Strictly patient-disjoint from `TinyOncBERT`'s `notes_read = 564,224` cutoff (`37,421`
      `train_unseen` / `8,422` `validation` / `8,296` reserved `test` patients), using
@@ -512,21 +513,14 @@ frozen `TinyOncBERT` (`artifacts/tinyoncbert_6l_384d`) and `SparseTabularCausalP
        whole split. Split-wide studies allocate equal quotas across cohorts, redistribute
        shortages and shuffle patients before dividing context and query rows. Only the
        split size can shorten a study. The query count is at most a fifth of the episode.
-     - *Treatment and outcome* come from the prior library, which Stream C requires
-       (`--prior-library`): a grammar or named program bound to the episode's documented
-       columns (the contract's 70 columns, plus the cohort's 8 disease-feature columns when the
-       episode holds one cohort; `causal_programs.binding.bind_to_records` with each column's
-       contract type, columns seen in under 10% of patients left out, up to 8 draws), or, in a
-       fraction `stream_c.record_program_prob` of episodes, one of the library's
-       `stream_c.record_programs`, which read the documented columns by name
-       (`causal_programs.simulate_on_records`). Only record programs whose every column is
-       bindable in the episode (observed in at least 10% of its patients and not constant) are
-       drawn, by their renormalized weights; when none is, the episode takes a bound tabular
-       program instead (`record_unreadable`). Training refuses a library whose record programs
-       read a column the cache does not document. Legacy macros are never drawn
-       (`sample_library_program`, as in Stream B), and an episode in which no program binds
-       within the 8 draws is skipped (`rich_skipped` in `metrics.jsonl`). The library choice
-       uses its own random stream (`[seed, 4513]`).
+     - *Treatment and outcome* use the configured `--prior-library`. The unified
+       generator draws the structural scores on the episode's documented
+       record variables and reuses the treatment draw for the selected
+       endpoint. Unmeasured values may be filled by a donor for simulation.
+       The model receives the measurements and missingness in the visible
+       feeds. RMST censoring uses observed utilization. Historical replay with
+       `prior_library_v1` binds grammar and named programs or draws an eligible
+       `stream_c.record_programs` entry by its weight.
      - *Note thinning* (`--rich-note-presence-prob P`, 0.35 in the preset): a fraction `P` of
        episodes thin notes, 3/8 of them MCAR and 5/8 by an access collider of severity and SES
        barriers; every note channel (note stream, chunk stream, SentKM, NumKM with recomputed

@@ -231,14 +231,36 @@ def test_reinforce_assigns_credit_and_respects_kl_visits_and_floors():
         counts = {k: dict.fromkeys(p, 0) for k, p in probabilities(raw).items()}
         is_needle = i % 4 == 0
         counts["needle_probability"]["on" if is_needle else "off"] += 1
-        observations.append({"counts": counts, "advantage": 0.5 if is_needle else -0.5})
+        empty = {k: dict.fromkeys(p, 0) for k, p in probabilities(raw).items()}
+        observations.append(
+            dict(
+                counts=counts,
+                block=i % 32,
+                endpoint_counts={"binary": counts, "rmst": empty},
+                endpoint_rewards={
+                    "binary": 0.5 if is_needle else -0.5,
+                    "rmst": (-1.0) ** i,
+                },
+            )
+        )
     assert improve(raw, raw, observations[:20], CONFIG)[0] == raw
     increased, report = improve(raw, raw, observations, CONFIG)
     assert 0 < report["kl"] <= CONFIG.kl_limit
     assert increased["needle_probability"] > raw["needle_probability"]
     assert {k for k in raw if raw[k] != increased[k]} == {"needle_probability"}
     for o in observations:
-        o["advantage"] *= -1
+        o["endpoint_rewards"]["binary"] += 0.25
+        o["endpoint_rewards"]["rmst"] *= -1
+    # Adding an endpoint intercept cancels in LOO. A reward with no actions
+    # cannot change the gradient of an unrelated endpoint.
+    assert improve(raw, raw, observations, CONFIG)[0] == increased
+    info = report["axes"]["needle_probability"]
+    p = np.array(list(probabilities(raw)["needle_probability"].values()))
+    natural = p * np.asarray(info["direction"])
+    grad = np.asarray(info["gradient"])
+    np.testing.assert_allclose(natural / natural[1], grad / grad[1])
+    for o in observations:
+        o["endpoint_rewards"]["binary"] *= -1
     current = raw
     for _ in range(10):
         current, report = improve(current, raw, observations, CONFIG)
@@ -249,11 +271,33 @@ def test_reinforce_assigns_credit_and_respects_kl_visits_and_floors():
         <= current["needle_probability"]
         < raw["needle_probability"]
     )
+    floor = {
+        **raw,
+        "needle_probability": CONFIG.anchor_fraction * raw["needle_probability"],
+    }
+    for o in observations:
+        o["endpoint_rewards"]["binary"] *= -1
+        o["counts"]["randomized_probability"].update(o["counts"]["needle_probability"])
+    tight = replace(CONFIG, learning_rate=4.0, kl_limit=1e-4)
+    moved, info = improve(floor, raw, observations, tight)
+    assert moved["needle_probability"] > floor["needle_probability"]
+    assert moved["randomized_probability"] > floor["randomized_probability"]
+    assert 0 < info["step_size"] < tight.learning_rate
+    kl = 0.0
+    for k, prob in probabilities(moved).items():
+        for label, v in prob.items():
+            if v:
+                kl += v * np.log(v / probabilities(floor)[k][label])
+    assert kl == pytest.approx(info["kl"])
+    assert kl <= tight.kl_limit
     frozen = policy_payload({**raw, "needle_probability": 0.0}).raw
+    for o in observations:
+        o["counts"]["randomized_probability"] = dict(off=0, on=0)
     assert improve(frozen, frozen, observations, CONFIG)[0] == frozen
 
 
-def test_adaptive_resume_prefetch_and_snapshot(tmp_path):
+@pytest.mark.parametrize("probe_every", [1, 2])
+def test_adaptive_resume_prefetch_and_snapshot(tmp_path, probe_every):
     path = tmp_path / "tiny.json"
     path.write_text(json.dumps({**LIB.raw, "widths": [[20, 32, 1.0]]}))
     cfg = _small_multi_cfg(
@@ -280,9 +324,9 @@ def test_adaptive_resume_prefetch_and_snapshot(tmp_path):
     policy = asdict(
         replace(
             CONFIG,
-            round_steps=3,
-            probe_every=1,
-            context=48,
+            round_steps=3 * probe_every,
+            probe_every=probe_every,
+            context=90,
             queries=12,
             max_width=12,
             panel_blocks=8,
@@ -291,7 +335,12 @@ def test_adaptive_resume_prefetch_and_snapshot(tmp_path):
         )
     )
     run = tmp_path / "resumed"
-    run_tabular_training(run_dir=run, outer_loop=policy, stop_at_step=2, **args)
+    run_tabular_training(
+        run_dir=run,
+        outer_loop=policy,
+        stop_at_step=(2 if probe_every == 1 else 1),
+        **args,
+    )
     with pytest.raises(ValueError, match="policy settings"):
         run_tabular_training(
             run_dir=run, outer_loop={**policy, "seed": 88}, resume=True, **args
@@ -306,24 +355,34 @@ def test_adaptive_resume_prefetch_and_snapshot(tmp_path):
     a, b = map(checkpoint, (run, full))
     state = a["settings"]["teacher"]
     assert state == b["settings"]["teacher"]
-    assert state["rounds"] == 2 and not state["observations"]
+    assert state["config"]["context"] == args["context_size"]
+    assert state["rounds"] == 2 // probe_every and not state["observations"]
     for k, v in a["weights"].items():
         torch.testing.assert_close(v, b["weights"][k], rtol=0, atol=0)
     teach = run / "teaching"
     assert json.loads((teach / "current.json").read_text()) == state["current"]
-    assert (teach / "trained_prior.json").read_bytes() == (
-        teach / "prior_001.json"
-    ).read_bytes()
+    last = (
+        path
+        if state["rounds"] == 1
+        else teach / f"prior_{state['rounds'] - 1:03d}.json"
+    )
+    assert json.loads((teach / "trained_prior.json").read_text()) == json.loads(
+        last.read_text()
+    )
     rows = [json.loads(r) for r in (run / "metrics.jsonl").read_text().splitlines()]
-    assert [r["teacher_round"] for r in rows] == [0] * 3 + [1] * 3
+    assert [r["teacher_round"] for r in rows] == [
+        i // (3 * probe_every) for i in range(6)
+    ]
     for row in rows:
         assert len(row["study_norm_gain_vs_constant"]) == 4
         assert row["norm_gain_vs_constant"] == pytest.approx(
             np.mean(list(row["study_norm_gain_vs_constant"].values()))
         )
-        assert "teacher/rmst/padded_gain_vs_constant" in row
+        assert ("teacher/rmst/padded_gain_vs_constant" in row) == (
+            row["step"] % probe_every == 0
+        )
     assert 0 < sum(r["n_anchor_replay"] for r in rows) < 24
-    for i in (1, 2):
+    for i in range(1, state["rounds"] + 1):
         log = json.loads((teach / f"update_{i:03d}.json").read_text())
         for obs in log["observations"]:
             scores = obs["after"]
@@ -337,7 +396,10 @@ def test_adaptive_resume_prefetch_and_snapshot(tmp_path):
             )
             row = rows[obs["step"] - 1]
             assert row["training_prior_sha256"] == policy_payload(log["prior"]).sha256
-            assert sum(obs["counts"]["effects"].values()) == 4 - row["n_anchor_replay"]
+            assert sum(obs["counts"]["effects"].values()) == sum(
+                4 - r["n_anchor_replay"]
+                for r in rows[obs["window_start"] - 1 : obs["step"]]
+            )
             assert row["n_needle_eligible"] == 4
     assert (
         rows[-1]["training_prior_sha256"]

@@ -47,7 +47,7 @@ from oci.rounds.tabular import (
 #: Rounds modules whose SHA-256 enters a round's sealed ledger entry with the methods' code.
 ROUNDS_CODE_FILES = tuple(f"oci/rounds/{name}" for name in (
     "config.py", "evaluation.py", "heldout.py", "methods.py", "prereg.py", "provenance.py", "report.py", "state.py",
-    "tabular.py",
+    "tabular.py", "unified.py",
 ))
 TIER = {"val": "round_val", "test": "round_test", RESERVE: "round_reserve"}
 

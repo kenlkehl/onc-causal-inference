@@ -1,6 +1,6 @@
 """Public profile and empirical novelty score for unified, fixed-distribution rounds.
 
-The score is surprisal of the structural support sizes, not grammar DL. No
+The score counts active inputs and nonlinear operator families. No
 query to validation, test or reserve outcomes enters this adapter.
 """
 
@@ -18,7 +18,7 @@ import numpy as np
 from causal_programs.unified import UnifiedPrior as UnifiedPrior
 from .config import RoundsError, sha256_file
 
-RULE = "unified_support_surprisal_v1"
+RULE = "unified_structural_complexity_v2"
 # The historical control stays pinned even in a new workspace that stages a unified round 1.
 ROUND_ONE_CONTROL = "05f1c06688673f7a88b85d6049b63684f76f434d8f785ee730edc51bfd9ea599"
 
@@ -44,49 +44,123 @@ def digest(library):
     ).hexdigest()
 
 
-def _bucket(n):
-    # Exact 0,1 and log-spaced counts thereafter.
-    return int(n).bit_length()
-
-
-def _signature(sets, width=None):
-    sig = [_bucket(len(c)) for c in sets]
-    sig.extend(
-        [_bucket(len(set.union(*sets))), _bucket(len(sets[0] & (sets[1] | sets[2])))]
-    )
-    if width is not None:
-        sig.append(_bucket(width))
-    return sig
-
-
 @dataclass(frozen=True)
 class Novelty:
     bits: float
     out_of_support: bool = False
 
 
-def _bits(signature, counts, n):
-    # Product of smoothed marginals. Keep unseen combinations finite so
-    # a single rare bin cannot trigger automatic out-of-support acceptance.
-    return -sum(
-        math.log2((axis.get(str(v), 0) + 0.5) / (n + 16.5))
-        for v, axis in zip(signature, counts, strict=True)
+def _complexity(sets, operators):
+    # Shared units on generated mechanisms and submitted programs. Each
+    # non-linear family counts once per equation. Repeating a transform or
+    # appending unused columns cannot raise the score.
+    return math.log2(1 + len(set.union(*sets))) + sum(
+        math.log2(1 + len(inputs)) + math.log2(1 + len(set(ops) - {"linear"}))
+        for inputs, ops in zip(sets, operators, strict=True)
+        if inputs
     )
+
+
+_FAMILIES = {
+    "add": "linear",
+    "wsum": "linear",
+    "linear": "linear",
+    "col": "linear",
+    "missing": "linear",
+    "const": "linear",
+    "mul": "product",
+    "tanh": "network",
+    "if": "tree",
+    "and": "tree",
+    "or": "tree",
+    "gt": "tree",
+    "lt": "tree",
+    "step": "threshold",
+    "hinge_pos": "hinge",
+    "hinge_neg": "hinge",
+}
+
+
+def _probe(expr, types):
+    """Detect live references and operators on a deterministic public input panel."""
+    from causal_programs.expr import evaluate, iter_refs
+    from copy import deepcopy
+
+    expr = deepcopy(expr)
+    n = 512
+    nodes = []
+
+    def walk(node):
+        nodes.append(node)
+        for key in ("arg", "cond", "then", "else"):
+            if key in node:
+                walk(node[key])
+        for arg in node.get("args", []):
+            walk(arg)
+        for term in node.get("terms", []):
+            walk(term["e"])
+
+    walk(expr)
+    columns = {}
+    refs = set(iter_refs(expr))
+    for name in sorted({name for _, name in refs}):
+        seed = int.from_bytes(hashlib.sha256(name.encode()).digest()[:8], "big")
+        rng = np.random.default_rng(seed)
+        levels = [
+            int(node["level"])
+            for node in nodes
+            if node.get("name") == name and "level" in node
+        ]
+        if levels or types.get(name) in ("binary", "categorical", "ordinal"):
+            k = max(
+                2, max(levels, default=0) + 1, 4 if types.get(name) == "ordinal" else 0
+            )
+            x = rng.integers(k, size=n).astype(float)
+        else:
+            x = rng.standard_normal(n)
+        if ("missing", name) in refs:
+            x[rng.random(n) < 0.2] = np.nan
+        columns[name] = x
+    original = evaluate(expr, columns, n=n)
+
+    def changed(data):
+        return np.max(np.abs(evaluate(expr, data, n=n) - original)) > 1e-6
+
+    active = {k for k, v in columns.items() if changed({**columns, k: np.roll(v, 1)})}
+    ops = set()
+    for node in nodes:
+        op = node["op"]
+        family = _FAMILIES.get(op, op)
+        if family in ("linear", "tree") and op != "if":
+            continue
+        if not any(name in active for _, name in iter_refs(node)):
+            continue
+        # Ablate the subexpression in its full equation. Ignore dead branches,
+        # including transformations multiplied by zero on a live column.
+        old = node.copy()
+        node.clear()
+        node.update(op="const", value=0.0)
+        if changed(columns):
+            ops.add(family)
+        node.clear()
+        node.update(old)
+    return active, ops
 
 
 def score(spec, limits, kind, width):
     if limits.get("rule") != RULE:
         raise RoundsError("novelty rule differs from frozen unified rule")
-    from causal_programs.expr import iter_refs
-
-    sets = [
-        {name for _, name in iter_refs(spec[k])}
-        for k in ("treatment", "outcome", "effect")
-    ]
-    full = kind == "tabular"
-    signature = _signature(sets, width if full else None)
-    measure = "full" if full else "mechanism"
-    return Novelty(_bits(signature, limits[measure]["counts"], limits["samples"]))
+    types = {c["name"]: c["type"] for c in spec.get("columns", [])}
+    sets, operators = zip(
+        *(_probe(spec[k], types) for k in ("treatment", "outcome", "effect"))
+    )
+    active = set.union(*sets)
+    outside = bool(active) and (
+        spec.get("link", "logit") not in ("logit", "rd", "identity", "cox")
+        or bool(set.union(*operators) - set(limits["families"]))
+        or any(types.get(name) == "bimodal" for name in active)
+    )
+    return Novelty(_complexity(sets, operators), outside)
 
 
 def thresholds(library, program, label):
@@ -98,29 +172,29 @@ def thresholds(library, program, label):
     percentiles = sorted(
         {float(novelty["dl_quantile"]), *map(float, novelty["dl_buckets"])}
     )
-    signatures = []
+    values = []
     for i in range(n):
         draw = sample_unified_study(
             seed + i, 128, n_ctx=96, library=library, prior=PriorConfig()
         )
         m = draw["meta"]
-        signatures.append(
-            _signature([set(m["support"][k]) for k in ("t", "y", "tau")], m["p"])
+        keys = ("t", "y", "tau")
+        values.append(
+            _complexity(
+                [set(m["support"][k]) for k in keys], [m["operators"][k] for k in keys]
+            )
         )
     result = dict(
         rule=RULE,
+        families=sorted(k for k, v in library.raw["operators"].items() if v > 0),
         identity=digest(library),
         grammar=label,
         seed=seed,
         samples=n,
         dl_quantile=float(novelty["dl_quantile"]),
     )
-    for name, length in (("full", 6), ("mechanism", 5)):
-        cols = list(zip(*signatures))[:length]
-        counts = [dict(Counter(map(str, c))) for c in cols]
-        values = [_bits(row[:length], counts, n) for row in signatures]
+    for name in ("full", "mechanism"):
         result[name] = {
-            "counts": counts,
             "n": n,
             "min": min(values),
             "max": max(values),
@@ -132,7 +206,9 @@ def thresholds(library, program, label):
 
 def _presence(library, settings, mm):
     from oci.longitudinal.multimodal_pfn import _mixed_episode_worker
-    from .profile import stream_b_sizes
+    from .profile import stream_b_sizes, _stream_b_inputs, _DESIGN_TAG
+
+    designs, bank = _stream_b_inputs(mm.get("paraphrase_bank"))
 
     outcomes, values, n_extra = Counter(), [], 0
     for step, size in enumerate(stream_b_sizes(mm, settings), 1):
@@ -141,20 +217,21 @@ def _presence(library, settings, mm):
         endpoint = str(
             rng.choice(["binary", "continuous", "rmst"], p=[0.5, 0.25, 0.25])
         )
+        design_rng = np.random.default_rng([settings.seed, step, 1, _DESIGN_TAG])
+        design = designs[int(design_rng.integers(len(designs)))] if designs else None
         _, rows, prov = _mixed_episode_worker(
             (
                 "multimodal_presence",
-                None,
+                design,
                 settings.seed,
                 step,
                 size,
                 1,
-                None,
+                bank,
                 False,
                 (str(library.path), library.sha256),
                 1.0,
                 include,
-                0.0,
                 size - mm["query_size"],
                 endpoint,
             )
@@ -169,6 +246,8 @@ def _presence(library, settings, mm):
         outcomes[endpoint] += 1
     return dict(
         episodes=sum(outcomes.values()),
+        design_bank=bool(designs),
+        paraphrase_bank=bank is not None,
         endpoints=dict(outcomes),
         extra_tabular=n_extra,
         checks=len(values),
@@ -194,6 +273,7 @@ def profile(
 
     preset = get_preset("SparseTabularCausalPFN")
     prior = PriorConfig(**{**preset["prior"], "library_path": str(library.path)})
+    round_number = library.round
     result = audit(
         prior,
         studies=settings.mixture_draws,
@@ -234,6 +314,15 @@ def profile(
 
 
 def check_profile(result, library):
+    if not isinstance(result, dict) or result.get("schema") != "unified_profile_v1":
+        return ["legacy or invalid unified profile"]
+    try:
+        return _check_profile(result, library)
+    except (KeyError, ValueError, TypeError, AttributeError, OSError) as exc:
+        return [f"invalid unified profile ({exc})"]
+
+
+def _check_profile(result, library):
     from oci.tabular_pfn.presets import get_preset, preset_sha256
     from . import profile as prof
 
@@ -313,6 +402,9 @@ def decision(paths, reference):
     from oci.tabular_pfn import unified_challenge
     from oci.tabular_pfn.unified_prior import generator_hashes
 
+    from oci.tabular_pfn.presets import get_preset
+
+    preset = get_preset("SparseTabularCausalPFN")
     reports, design = [], None
     for path in paths:
         doc = json.loads(Path(path).read_text())
@@ -325,6 +417,29 @@ def decision(paths, reference):
             raise RoundsError(
                 "expected a current clinical panel against the preceding fixed prior"
             )
+        reference_run, candidate = doc["runs"]["reference"], doc["runs"]["candidate"]
+        if (
+            type(reference_run.get("training_seed")) is not int
+            or not reference_run.get("training_sha256")
+            or any(
+                reference_run.get(k) != candidate.get(k)
+                for k in ("training_seed", "model_sha256", "training_sha256")
+            )
+            or candidate.get("model_sha256")
+            != unified_challenge._fingerprint(preset["model"])
+            or candidate["prior"] == reference
+            or (
+                reference != ROUND_ONE_CONTROL
+                and reference_run.get("generator_sha256") != generator_hashes()
+            )
+        ):
+            raise RoundsError("mismatched training seed, budget, generator or model")
+        if reference == ROUND_ONE_CONTROL:
+            control = get_preset("SparseTabularCausalPFN_round01_control")
+            if reference_run.get(
+                "measurement_sha256"
+            ) != unified_challenge.measurement_hash(control["prior"]):
+                raise RoundsError("wrong historical measurement settings")
         current = (
             doc["seed"],
             doc["blocks"],
@@ -342,7 +457,7 @@ def decision(paths, reference):
             or any(
                 run.get("teacher")
                 or not run.get("all_steps_cuda")
-                or run["step"] != 45000
+                or run["step"] != preset["run"]["steps"]
                 for run in doc["runs"].values()
             )
         ):
@@ -368,15 +483,43 @@ def decision(paths, reference):
                 }
                 if len(pairs) != len(rows) or pairs != expected:
                     raise RoundsError("incomplete matched panel")
+                cell = summary[key]
                 for tag in ("reference", "candidate"):
-                    value = math.sqrt(
-                        float(np.mean([r[tag]["cate_mse"] for r in rows]))
-                    )
-                    if (
-                        not math.isfinite(value)
-                        or value != summary[key][tag]["cate_rmse"]
-                    ):
-                        raise RoundsError("inconsistent panel summary")
+                    for row in rows:
+                        data = row[tag]
+                        if any(
+                            not math.isfinite(data[k]) or data[k] < 0
+                            for k in ("cate_mse", "arm_mse")
+                        ):
+                            raise RoundsError("invalid study loss")
+                        if (
+                            row["law"] == "zero"
+                            or (row["law"] == "constant" and endpoint == "continuous")
+                        ) and data["null_sd"] is None:
+                            raise RoundsError("missing null prediction spread")
+                        if (
+                            data["null_sd"] is not None
+                            and not 0 <= data["null_sd"] < math.inf
+                        ):
+                            raise RoundsError("invalid null prediction spread")
+                    for metric, value in unified_challenge._summary(rows, tag).items():
+                        stated = cell[tag][metric]
+                        if value is None and stated is None:
+                            continue
+                        if (
+                            value is None
+                            or stated is None
+                            or not math.isfinite(value)
+                            or not math.isclose(
+                                value, stated, rel_tol=1e-9, abs_tol=1e-12
+                            )
+                        ):
+                            raise RoundsError("inconsistent panel summary")
+                for metric, value in unified_challenge._paired(
+                    rows, doc["seed"]
+                ).items():
+                    if not np.allclose(value, cell[metric], rtol=1e-9, atol=1e-12):
+                        raise RoundsError("inconsistent panel interval")
                 ratios.append(
                     summary[key]["candidate"]["cate_rmse"]
                     / max(1e-12, summary[key]["reference"]["cate_rmse"])
@@ -411,8 +554,11 @@ def optimize(folder, paths, reference, *, verify=False, fresh=False):
     if verify:
         if not dst.exists():
             raise RoundsError("no unified decision")
-        saved = json.loads(dst.read_text())
-        paths = [row["path"] for row in saved["reports"]]
+        try:
+            saved = json.loads(dst.read_text())
+            paths = [row["path"] for row in saved["reports"]]
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            raise RoundsError(f"invalid unified decision: {exc}") from exc
     if not paths:
         raise RoundsError(
             "unified optimization requires --matched-report from unified_challenge --clinical"

@@ -188,7 +188,10 @@ def _emit_profile_status(env: RoundsEnv, round_number: int, path: Path, log: Sea
     from . import unified
     lib = training_library(path)
     if isinstance(lib, unified.UnifiedPrior):
-        problems = unified.check_profile(json.loads(saved.read_text()),lib) if saved.exists() else ["missing"]
+        try:
+            problems = unified.check_profile(json.loads(saved.read_text()), lib) if saved.exists() else ["missing"]
+        except (OSError, ValueError, RoundsError, prof.ProfileError) as exc:
+            problems = [f"unreadable unified profile ({exc})"]
         log.emit("profile",status=", ".join(problems) or "current")
         return
     if not saved.is_file():
@@ -324,14 +327,24 @@ def library_profile(env: RoundsEnv, args: argparse.Namespace) -> dict[str, Any]:
     settings_json = prof._jsonable(asdict(settings))
     targets = _profile_inputs(env, round_number, args.library or ())
     from . import unified
-    if any(isinstance(training_library(path), unified.UnifiedPrior) for _,path in targets):
+    if args.against is not None:
+        _, _, base_path = state.read_library(env, int(args.against))
+        base_label = f"baseline_{round_label(int(args.against))}"
+        if args.library:
+            # Explicit candidates are all kept, the previous library under its own label included.
+            if base_label in {lab for lab, _ in targets}:
+                raise RoundsError(f"profile label {base_label!r} is reserved for the --against library")
+            targets = [(base_label, base_path.resolve())] + targets
+        else:
+            targets = [(base_label, base_path.resolve())] + [t for t in targets if t[1] != base_path.resolve()]
+    families = {isinstance(training_library(path), unified.UnifiedPrior) for _, path in targets}
+    if len(families) > 1:
+        raise RoundsError("Use the matched outcome panel to compare different generator families")
+    if True in families:
         if args.preset not in (None, "SparseTabularCausalPFN", "SparseTabularCausalPFN_unified") or getattr(
             args, "multimodal_preset", None
         ) not in (None, "MultimodalTabularPFN", "MultimodalTabularPFN_unified"):
             raise RoundsError("Unified profiles use the mixed tabular and multimodal presets")
-        if args.against is not None:
-            _,_,base = state.read_library(env,int(args.against))
-            targets = [(f"baseline_{round_label(int(args.against))}",base)] + targets
         profiles = []
         for label,path in targets:
             library = training_library(path)
@@ -343,16 +356,6 @@ def library_profile(env: RoundsEnv, args: argparse.Namespace) -> dict[str, Any]:
             profiles.append(result)
         return {"profiles": profiles, "comparison": unified.compare_profiles(profiles, out_dir)}
 
-    if args.against is not None:
-        _, _, base_path = state.read_library(env, int(args.against))
-        base_label = f"baseline_{round_label(int(args.against))}"
-        if args.library:
-            # Explicit candidates are all kept, the previous library under its own label included.
-            if base_label in {lab for lab, _ in targets}:
-                raise RoundsError(f"profile label {base_label!r} is reserved for the --against library")
-            targets = [(base_label, base_path.resolve())] + targets
-        else:
-            targets = [(base_label, base_path.resolve())] + [t for t in targets if t[1] != base_path.resolve()]
     results: list[dict[str, Any]] = []
     computed: dict[Path, dict[str, Any]] = {}
     for label, path in targets:
@@ -429,22 +432,25 @@ def profile_readiness(env: RoundsEnv, round_number: int, path: Path, sha: str) -
         profile_file = profile_dir(env, round_number) / f"{round_label(round_number)}.json"
         if not profile_file.exists():
             return ["missing unified profile"]
-        saved = json.loads(profile_file.read_text())
-        problems = unified.check_profile(saved, library)
-        policy, policy_sha = prof.load_policy(env.repo_root / prof.POLICY_PATH)
-        from dataclasses import asdict
-        expected = prof.ProfileSettings().with_policy(policy)
-        if (policy is None or saved.get("policy_sha256") != policy_sha or
-            saved["settings"] != json.loads(json.dumps(asdict(expected)))):
-            problems.append("unified profile requires default policy settings")
-        ref = (unified.ROUND_ONE_CONTROL if round_number == 1 else
-               state.frozen_library(env, round_number-1)["library_sha256"])
-        if problems:
+        try:
+            saved = json.loads(profile_file.read_text())
+            problems = unified.check_profile(saved, library)
+            if problems:
+                return problems
+            policy, policy_sha = prof.load_policy(env.repo_root / prof.POLICY_PATH)
+            from dataclasses import asdict
+            expected = prof.ProfileSettings().with_policy(policy)
+            if (policy is None or saved.get("policy_sha256") != policy_sha or
+                saved.get("settings") != json.loads(json.dumps(asdict(expected)))):
+                return ["unified profile requires default policy settings"]
+            ref = (unified.ROUND_ONE_CONTROL if round_number == 1 else
+                   state.frozen_library(env, round_number-1)["library_sha256"])
+            result = unified.optimize(candidates_dir(env, round_number), [], ref, verify=True)
+            if result["winner"] != sha:
+                problems.append("library is not a verified matched winner")
             return problems
-        result = unified.optimize(candidates_dir(env,round_number), [], ref, verify=True)
-        if result["winner"] != sha:
-            problems.append("library is not a verified matched winner")
-        return problems
+        except (OSError, ValueError, RoundsError, prof.ProfileError, TypeError, KeyError) as exc:
+            return [f"unified profile or matched decision unavailable ({exc})"]
     folder = profile_dir(env, round_number)
     problems: list[str] = []
     try:
@@ -515,6 +521,11 @@ def library_freeze(env: RoundsEnv, round_number: int, log: SealedLog) -> dict[st
     if round_number > 1 or is_unified:
         problems = profile_readiness(env, round_number, path, sha)
         if problems:
+            if is_unified:
+                raise RoundsError(
+                    f"the {round_label(round_number)} library is not audited: {'; '.join(problems)}. "
+                    f"Run library profile --round {round_number} and verify library optimize "
+                    f"--round {round_number} --matched-report REPORT on the committed library.")
             raise RoundsError(
                 f"the {round_label(round_number)} library is not audited: {'; '.join(problems)}; run "
                 f"`python -m oci.rounds library profile --round {int(round_number)} --against "
@@ -904,7 +915,7 @@ def library_optimize(env: RoundsEnv, args: argparse.Namespace) -> dict[str, Any]
     from . import unified
     paths = getattr(args,"matched_report",None)
     lib_path = env.library_path(n)
-    if (paths or (folder/"unified_decision.json").exists()
+    if (paths or (not args.fresh and (folder/"unified_decision.json").exists())
             or lib_path.is_file() and isinstance(training_library(lib_path), unified.UnifiedPrior)):
         if n < 2:
             ref = unified.ROUND_ONE_CONTROL

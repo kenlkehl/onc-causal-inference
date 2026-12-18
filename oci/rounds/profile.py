@@ -2913,7 +2913,7 @@ def profile_library(library_path: str | Path, *, round_number: int, label: str, 
 
     if isinstance(library, UnifiedPrior):
         from . import unified
-        return unified.profile(library, label, settings, round_number, policy_sha256, skip=skip,
+        return unified.profile(library, label, settings, library.round, policy_sha256, skip=skip,
                                rich_cache_dir=rich_cache_dir, jobs=jobs)
     preset = dict(preset or tabular_preset(round_number))
     mm_preset = dict(mm_preset or multimodal_preset(round_number))

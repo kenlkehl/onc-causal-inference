@@ -390,13 +390,9 @@ def _function(z, support, prior, rng, *, interaction=False):
             if len(tests) == size:
                 break
         else:
-            # Leave no inert labels even on a degenerate or highly discrete input.
-            kind = "linear"
-            v = x.sum(1)
-            tests = {
-                int(c): weight * (np.roll(z[:, c], 1) - z[:, c]) / max(v.std(), 1e-10)
-                for c in cols
-            }
+            # Equal-weight sums of one-hot or complementary indicators can be
+            # constant. Rebuild the full score with unequal random weights.
+            return _linear_fallback(z, support, rng)
         y += weight * _unit(v)
         terms.append(str(kind))
         changes.update(tests)
@@ -562,7 +558,15 @@ def collider_parents(seed, n):
 
 
 def draw_mechanism(
-    prior, seed, x, *, effect=None, table_width=None, n_ctx=None, mask=None
+    prior,
+    seed,
+    x,
+    *,
+    effect=None,
+    table_width=None,
+    n_ctx=None,
+    mask=None,
+    clinical_inputs=None,
 ):
     """Shared structural equations. The support pool is independent of extra distractors."""
     n_ctx = len(x) if n_ctx is None else int(n_ctx)
@@ -633,6 +637,25 @@ def draw_mechanism(
     interaction = _rng(seed, 64).random() < clinical.get("epistasis", 0)
     if interaction and not needle and len(e_idx) and len(eligible) >= 2:
         e_idx = _rng(seed, 65).choice(eligible, min(3, len(eligible)), replace=False)
+    if clinical_inputs and not needle:
+        # Preserve deliberate randomization and flat prognoses. Where possible
+        # force severity -> utilization <- access, with access affecting T.
+        inputs = clinical_inputs
+
+        def include(idx, *names):
+            added = [
+                inputs[name]
+                for name in names
+                if name in inputs and inputs[name] in eligible
+            ]
+            return np.union1d(idx, added).astype(int)
+
+        if not randomized:
+            t_idx = include(t_idx, "access")
+            if flat:
+                t_idx = include(t_idx, "unknown")
+        if not flat:
+            y_idx = include(y_idx, "severity", "unknown", "unknown_parent")
     prognostic, y_ops, dy = _function(z, y_idx, prior, _rng(seed, 15))
     assignment, t_ops, dt = _function(z, t_idx, prior, _rng(seed, 16))
     modifier, e_ops, de = _function(
@@ -645,7 +668,11 @@ def draw_mechanism(
         not randomized and not flat and hidden.random() < clinical.get("unmeasured", 0)
     )
     collider = (
-        not randomized and not flat and hidden.random() < clinical.get("collider", 0)
+        table_width is not None
+        and table_width > x.shape[1]
+        and not randomized
+        and not flat
+        and hidden.random() < clinical.get("collider", 0)
     )
     if unmeasured:
         parent = hidden.standard_normal(len(x))
@@ -670,6 +697,10 @@ def draw_mechanism(
     if unmeasured or collider or missing_effect:
         prognostic = 3 * np.tanh(prognostic / 3)
         assignment = 3 * np.tanh(assignment / 3)
+
+    # Sparse studies can drop the final treatment parent. Keep the initial
+    # policy action separate from the assignment that the cohort experiences.
+    randomized = randomized or (not len(t_idx) and not unmeasured and not collider)
 
     def assign(attempt, band):
         gain = min(strength * _gain(attempt, band), prior.raw["assignment_strength"][1])
@@ -1016,6 +1047,9 @@ def record_study(
         "true_prop": m.propensity.astype(np.float32),
         "t": m.t,
         "_unified": m,
+        # Keep the observed driver for later endpoint conversion on records
+        # without a materialized numeric X. Explicit visible feeds take priority.
+        "_censor_score": rmst.observed_censor_score(x, mask, m.roles),
         "is_null_hte": m.meta["structural_constant"],
         "program_kind": "unified",
         "program_label": prior.name,
@@ -1031,6 +1065,8 @@ def record_study(
 
 
 def render_record(result, endpoint, censor_score=None):
+    if censor_score is None:
+        censor_score = result.get("_censor_score")
     episode = render(result["_unified"], endpoint, censor_score=censor_score)
     return {
         **result,

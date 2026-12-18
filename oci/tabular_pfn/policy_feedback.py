@@ -27,25 +27,58 @@ def panel_context(config, block):
     return min(config.context, int(rng.permutation(sizes)[block % len(sizes)]))
 
 
+def _features(rng, block, shape):
+    family = block % 4
+    if family == 1:
+        x = rng.standard_t(4, shape) / np.sqrt(2)
+    elif family == 2:
+        x = rng.poisson(2.0, shape) - 2.0
+    elif family == 3:
+        x = rng.exponential(1.0, shape) - 1.0
+    else:
+        x = rng.standard_normal(shape)
+    return x.astype(np.float32)
+
+
+def _width(config, block, case):
+    return min((1, 2, 4, 8)[(block + case // 2) % 4], config.max_width - 1)
+
+
+def _padded_width(config, block, case):
+    n = panel_context(config, block) + config.queries
+    return min(
+        config.max_width,
+        max(_width(config, block, case) + 1, 2_000_000 // n),
+        (32, config.max_width)[(block // 8 + case // 2) % 2],
+    )
+
+
+def _job_ranks(config, block, jobs, size):
+    # All jobs in a block share N. Assign wide jobs first, then fill the gaps.
+    widths = [
+        (_padded_width if CASES[c][1] else _width)(config, block, c) for _, c in jobs
+    ]
+    ranks = [0] * len(jobs)
+    load = [0] * size
+    for i in sorted(range(len(jobs)), key=widths.__getitem__, reverse=True):
+        rank = min(range(size), key=load.__getitem__)
+        ranks[i] = rank
+        load[rank] += widths[i] + 8
+    return ranks
+
+
 def _draw_pair(config, block, endpoint, law, attempt):
     """Sample a base study. Both widths use exactly this random stream."""
     rng = np.random.default_rng(
         [config.seed, 0x46454544, block, LAWS.index(law), attempt]
     )
     n = panel_context(config, block) + config.queries
-    width = min((1, 2, 4, 8)[(block + LAWS.index(law)) % 4], config.max_width - 1)
-    x = rng.standard_normal((n, width)).astype(np.float32)
-    if block % 4 == 1:
-        x = (rng.standard_t(4, x.shape) / np.sqrt(2)).astype(np.float32)
-    elif block % 4 == 2:
-        x = (rng.poisson(2.0, x.shape) - 2.0).astype(np.float32)
-    elif block % 4 == 3:
-        x = (rng.exponential(1.0, x.shape) - 1.0).astype(np.float32)
+    width = _width(config, block, 2 * LAWS.index(law))
+    x = _features(rng, block, (n, width))
     active = rng.permutation(width)[: int(rng.choice([1, 1, 2, 4, 7]))]
-    if rng.random() < 0.5:
-        x[:, active[0]] = (x[:, active[0]] > rng.uniform(-0.7, 0.7)).astype(
-            np.float32
-        ) * 2 - 1
+    binary_cut = rng.uniform(-0.7, 0.7) if rng.random() < 0.5 else None
+    if binary_cut is not None:
+        x[:, active[0]] = (x[:, active[0]] > binary_cut).astype(np.float32) * 2 - 1
     a, b, c = x[:, np.resize(active, 3)].astype(float).T
 
     def projection():
@@ -133,15 +166,27 @@ def _draw_pair(config, block, endpoint, law, attempt):
         time = np.where(
             rng.random(n) < np.where(t, s1, s0), 1.5, early * rng.uniform(0.4, 1.6, n)
         )
-        drop = rng.exponential(
-            np.exp(0.4 + rng.choice([-0.5, 0.5]) * (t - 0.5) + 0.25 * np.tanh(a))
-        )
+        from causal_programs import rmst
+
+        censoring = rmst.CENSORING[(block // 5 + LAWS.index(law)) % len(rmst.CENSORING)]
+        scale = 0.4
+        if censoring == "differential":
+            scale += rng.choice([-0.7, 0.7]) * (t - 0.5)
+        elif censoring == "covariate":
+            scale += 0.7 * np.tanh(a)
+        if censoring == "complete":
+            drop = np.inf
+        elif censoring == "administrative":
+            drop = rng.uniform(0.5, 1.5, n)
+        else:
+            drop = rng.exponential(np.exp(scale), n)
         event = ((time <= 1.0) & (time <= drop)).astype(np.float32)
-        y = np.minimum(1.0, np.minimum(time, drop))
+        y = rmst.followup_fraction(np.minimum(time, drop), event, 1.0)
     else:
         raise ValueError("unknown policy feedback endpoint")
     return {
         "x": x,
+        "binary_cut": binary_cut,
         "t": t,
         "y": y.astype(np.float32),
         "event": event,
@@ -162,6 +207,8 @@ def feedback_study(config, step, endpoint, case=0):
     q = slice(n_ctx, None)
     for attempt in range(64):
         d = _draw_pair(config, block, endpoint, law, attempt)
+        if not np.ptp(d["t"][:n_ctx]):
+            continue
         control, treated = d["means"][q].T
         tau = treated - control
         # Check realized targets, independently of any predictions or factual outcomes.
@@ -188,12 +235,11 @@ def feedback_study(config, step, endpoint, case=0):
         n, p = d["x"].shape
         # Stress large N and large P separately. Limit each paired study to
         # about two million cells to control feedback cost.
-        width = min(
-            config.max_width,
-            max(p + 1, 2_000_000 // n),
-            (32, config.max_width)[(block // 8 + case // 2) % 2],
-        )
-        noise = rng.standard_normal((n, width - p)).astype(np.float32)
+        width = _padded_width(config, block, case)
+        noise = _features(rng, block, (n, width - p))
+        if d["binary_cut"] is not None:
+            count = max(1, round((width - p) / p))
+            noise[:, :count] = 2 * (noise[:, :count] > d["binary_cut"]) - 1
         noise[masks.random(noise.shape) < missing] = np.nan
         d["x"] = np.column_stack((d["x"], noise))[:, rng.permutation(width)].copy()
     return d
@@ -242,11 +288,12 @@ def feedback_losses(model, config, step, endpoints, device, group):
     was_training = model.training
     model.eval()
     jobs = [(endpoint, case) for endpoint in endpoints for case in range(len(CASES))]
+    ranks = _job_ranks(config, panel_block(config, step), jobs, group.size)
     losses = dict.fromkeys(((i, k) for i in range(len(jobs)) for k in SCORES), 0.0)
     n = panel_context(config, panel_block(config, step))
     try:
         for index, (endpoint, case) in enumerate(jobs):
-            if index % group.size != group.rank:
+            if ranks[index] != group.rank:
                 continue
             data = feedback_study(config, step, endpoint, case)
             x = torch.from_numpy(data["x"]).to(device)
@@ -263,6 +310,7 @@ def feedback_losses(model, config, step, endpoints, device, group):
                 M_ctx=mask[:n],
                 M_q=mask[n:],
                 outcome_type=endpoint,
+                **({"inference_batch_size": 512} if n > 2048 else {}),
                 event_ctx=context("event") if data["event"] is not None else None,
             )
             mu = model.risk_stats(logits, scale)[0].float()

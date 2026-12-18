@@ -103,7 +103,7 @@ CLAUDE_HOME_KEEP = frozenset({"shell-snapshots"})
 DESIGNER_FEEDBACK_SUFFIX = "_designer.md"
 #: The round's ``library optimize`` files copied into the designer's clone (its decision with the
 #: review list, and the proposal); inputs, profiles, and staged libraries stay out.
-OPTIMIZER_FILES = ("decision.json", "proposal/{label}.md", "proposal/{label}.json")
+OPTIMIZER_FILES = ("decision.json", "unified_decision.json", "proposal/{label}.md", "proposal/{label}.json")
 #: The optimizer's run directories under ``artifacts/prior_rounds/`` (denied to the designer's shell).
 OPTIMIZER_CANDIDATES = "library_candidates"
 #: Repository paths the designer may not edit (file tools refused; read-only and shell-write-denied in the clone).

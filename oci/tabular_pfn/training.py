@@ -104,7 +104,8 @@ def _sample_episode_worker(args):
     episode["episode_seed"] = seed
     if prior.role_hint_prob > 0.0 and prior.design_split == "train":
         episode["role_hints"] = sample_training_role_hints(
-            episode["roles"], np.random.default_rng([int(seed), 0x48494E54]), prob=prior.role_hint_prob
+            episode.get("role_targets", episode["roles"]), np.random.default_rng([int(seed), 0x48494E54]), prob=prior.role_hint_prob,
+            context=episode["X"][:n_ctx],
         )
     return episode
 
@@ -150,7 +151,7 @@ def risk_difference_heterogeneity_metrics(
     per study). A study is null on the risk-difference scale when its query true-ITE SD is at most
     ``cate_metrics.NULL_TOL`` (the rows' ``null_cohort``), and a prediction whose SD is below
     ``cate_metrics.COLLAPSE_TOL`` on a non-null study scores a correlation of zero (``collapsed``),
-    exactly as in the sealed and round evaluations. The prior's structural ``is_null_hte`` flag
+    exactly as in the sealed and round evaluations. The prior's structural constant-effect flag
     instead means a constant effect on the link scale (a constant log odds ratio, for example), whose
     risk differences still vary with baseline risk (and, on the ``rd`` link, with clipping); the
     historical ``null_hte_cate_rmse``, ``non_null_cate_rmse``, and ``within_study_cate_pearson``
@@ -492,7 +493,7 @@ def evaluate_tabular(
     pooled keys and adds ``harness``: per-method cohort-level summaries from
     ``oci.evaluation.cate_metrics`` (each study is one bootstrap cluster). The historical
     ``null_hte_cate_rmse``, ``non_null_cate_rmse``, and ``within_study_cate_pearson`` group
-    studies by the prior's structural ``is_null_hte`` flag (a constant effect on the link scale);
+    studies by the prior's structural constant-effect flag (a constant effect on the link scale);
     the ``rd_*`` keys of :func:`risk_difference_heterogeneity_metrics` (top level, and
     ``rd_within_study_cate_pearson`` per family and P bucket) group them by the query true-ITE SD
     on the risk-difference scale, as the harness does.
@@ -551,7 +552,7 @@ def evaluate_tabular(
         M = ep["M"]
         t = ep["t"]
         y = ep["y"]
-        roles = ep["roles"]
+        roles = ep.get("role_targets", ep["roles"])
         otype = str(ep["meta"].get("outcome_type", "binary"))
         X_ctx, M_ctx, t_ctx, y_ctx = X[:context_size], M[:context_size], t[:context_size], y[:context_size]
         X_q, M_q = X[context_size:], M[context_size:]
@@ -598,7 +599,7 @@ def evaluate_tabular(
             rh_eval = sample_training_role_hints(
                 roles,
                 np.random.default_rng([int(episode_seeds[idx_ep - 1]), 0x4556414C]),
-                prob=1.0,
+                prob=1.0, context=X_ctx,
             )
             if rh_eval is not None:
                 ol_h, _, sc_h, _ = model(
@@ -639,7 +640,7 @@ def evaluate_tabular(
         fam = str(ep["meta"].get("family", "sparse_oci"))
         pb = p_bucket(int(X.shape[1]))
         study_groups[cohort] = (fam, pb)
-        structural_null[cohort] = bool(ep["meta"]["is_null_hte"])
+        structural_null[cohort] = bool(ep["meta"].get("is_structural_constant", ep["meta"].get("is_null_hte", False)))
         study_score = cohort_metrics(harness_preds[-1], harness_truths[cohort])
         r_ep = study_score["pearson"]
         baseline_mse = float(np.mean((p0_np - t0_q)**2))
@@ -664,7 +665,7 @@ def evaluate_tabular(
         err_sq = (cate_np - tcate_q) ** 2
         fam_sq.setdefault(fam, []).append(err_sq)
         pb_sq.setdefault(pb, []).append(err_sq)
-        if ep["meta"]["is_null_hte"]:
+        if structural_null[cohort]:
             null_cates.append(err_sq)
         else:
             non_null_cates.append(err_sq)
@@ -672,7 +673,8 @@ def evaluate_tabular(
         # Role detection AUROC & instrument suppression diagnostic
         role_probs = F.softmax(mem.role_logits.float(), dim=-1).cpu().numpy()
         p_signal = 1.0 - role_probs[:, 0]
-        auc_s = _auroc_binary((roles != 0).astype(np.float64), p_signal)
+        labeled = roles >= 0
+        auc_s = _auroc_binary((roles[labeled] != 0).astype(np.float64), p_signal[labeled])
         if math.isfinite(auc_s):
             role_aucs.append(auc_s)
             pb_auc.setdefault(pb, []).append(auc_s)
@@ -1065,9 +1067,9 @@ def probe_gradient_balance(
                 rh = None
                 if float(eval_prior.role_hint_prob) > 0.0:
                     rh = sample_training_role_hints(
-                        st["roles"],
+                        st.get("role_targets", st["roles"]),
                         np.random.default_rng([ep_seed, 0x47524144]),
-                        prob=float(eval_prior.role_hint_prob),
+                        prob=float(eval_prior.role_hint_prob), context=st["X"][:context_size],
                     )
                 ol, pl, sc, mem = model(
                     X_ctx,
@@ -1095,7 +1097,7 @@ def probe_gradient_balance(
                     [torch.from_numpy(t0).to(device), torch.from_numpy(t1).to(device)], dim=1
                 ).float()
                 true_prop = torch.from_numpy(st["true_propensity"][context_size:]).to(device).float()
-                true_roles = torch.from_numpy(st["roles"]).to(device).long()
+                true_roles = torch.from_numpy(st.get("role_targets", st["roles"])).to(device).long()
                 _, parts = model.loss_components(
                     ol,
                     pl,
@@ -1358,6 +1360,7 @@ def run_tabular_training(
         if "cases_per_endpoint" in schedule_args:
             raise ValueError("The saved teacher predates balanced panels. Use the matching code to resume it.")
         schedule = TeachingConfig(**schedule_args)
+        schedule = replace(schedule, context=min(schedule.context, context_size))
         teacher = Teacher(schedule, load_library(prior.library_path), prior, group, dev, run_dir, restored)
         settings["teacher"] = teacher.state
     # One draw per global episode, even on resume or after changing world size.
@@ -1489,7 +1492,7 @@ def run_tabular_training(
                     t1_q_np = t1_q_np - ctx_shift
                 oracle = torch.from_numpy(np.stack([t0_q_np, t1_q_np], axis=1)).to(dev)
                 t_prop = torch.from_numpy(ep["true_propensity"][n_ctx:]).to(dev)
-                roles = torch.from_numpy(ep["roles"]).to(dev)
+                roles = torch.from_numpy(ep.get("role_targets", ep["roles"])).to(dev)
 
                 rh = ep.get("role_hints") if model.cfg.enable_role_hints else None
 

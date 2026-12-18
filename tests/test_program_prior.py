@@ -403,6 +403,7 @@ def test_archived_preset_hashes_are_unchanged():
         "SparseTabularCausalPFN",
         "SparseTabularCausalPFN_programs_round01",
         "SparseTabularCausalPFN_unified",
+        "SparseTabularCausalPFN_round01_control",
     }
 
 
