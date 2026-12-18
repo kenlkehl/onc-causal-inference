@@ -1,0 +1,22 @@
+{
+  "counts": 12861420,
+  "queries": 372039,
+  "scopes": {
+    "cohort": 1075,
+    "cancer": 1057,
+    "split": 1118
+  },
+  "prior": 365097,
+  "prior_frac": 0.98134066589793,
+  "mean": 65.99424281763278,
+  "centiles": [
+    18.0,
+    37.0,
+    54.0,
+    98.0,
+    194.0
+  ],
+  "n": 194887,
+  "cohorts": 71,
+  "unique_binary_hits": 25
+}
