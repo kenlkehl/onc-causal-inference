@@ -1,0 +1,4409 @@
+"""V3 Outside-In Strictly Cross-Fitted Causal Pipelines & Lean Nested Control.
+
+Implements two clean, strictly outer-fold-isolated ``CausalEstimator`` classes
+importing shared factual contracts solely from ``oci.swarm_pipeline.schema``
+(ZERO ``benchmarks`` dependency):
+
+1. ``NestedSmallBaseline`` (name ``"nested_small_baseline"``):
+   Lean, strictly outside-in nested cross-fitted control with a 3-family
+   library (Exact Joint Block-Ridge/Logistic, Shallow LightGBM, and
+   Unscreened ExtraTrees + Isotropic-RBF), exact TMLE ATE with boundary-aware
+   rare-event variance, convex-simplex nested DR/R CATE + null anchor,
+   unclipped continuous-time-consistent RMST, and exact joint box+moment
+   coherence.
+
+2. ``UnifiedCausalPipelineV3`` (name ``"unified_causal_pipeline_v3"``):
+   Full multi-family outside-in nested causal pipeline fixing all structural
+   and statistical audit defects:
+   - True outer-fold isolation: every outer fold ``k`` runs inside a
+     hermetically sealed training universe ``tr = (folds != k)`` that NEVER
+     receives validation outcomes ``Y_ctx[va]``. Featurization, continuous
+     scaling, inner CV, base nuisances, stacking weights, Platt calibration,
+     cadence weights, small-arm pooling, RMST grids/hazards, CATE experts
+     (including inner-OOF ``t_plug_stack``), convex-simplex CATE stacking,
+     midpoints, and binary counterfactual recalibration all run strictly on
+     ``tr``, guaranteeing exact ``0.0`` pre-targeting perturbation invariance.
+   - Complete fold integrity: zero ``np.empty`` allocations (NaN sentinels +
+     write-once assertions), explicit raw-input & sparse-support validation,
+     declared per-fold fallbacks logged transparently in ``extra["fallbacks"]``.
+   - Exact joint block-penalized ridge LOO-CV via exact joint hat diagonal
+     for ALL block widths ``p_0`` and block correlations (no width cutoff).
+   - Separate true raw ``ate_se`` and Student-t ``t_crit``, binary Jeffreys
+     boundary-aware variance floor for sparse arms, exact TMLE score residual
+     & boundary diagnostics over ``[-20, 20]``, unscreened nonlinear nuisances,
+     and linear + nonlinear weighted balance diagnostics.
+   - Unclipped continuous-time-consistent RMST with strictly inner-CV hazard
+     stacking, adaptive jump-time-aligned grid, empirical within-bin event
+     locations, and logged ``rmst_g_floor_rate``.
+   - Unified deployed-rule outer-OOF selection (scoring the exact complete
+     deployed arm rule against a separately fitted constant-effect path, with
+     zero unverified ``bag_deatten`` and zero exploding ``1/sd`` CATE scaling)
+     and exact 2-Lagrange-multiplier joint box + moment coherence projection.
+   - Explicit neural text embedder provenance (``neural_text_active``,
+     ``neural_model_path``, ``neural_weights_sha256``, ``neural_device_used``,
+     ``neural_fallback_reason``) with zero silent fallbacks.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import hashlib
+import math
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+import warnings
+
+from econml.grf import CausalForest
+import lightgbm as lgb
+import numpy as np
+from scipy.linalg import cho_factor, cho_solve, solve_triangular
+from scipy.optimize import brentq, minimize
+from scipy.special import expit, logit
+from scipy import stats as sp_stats
+from sklearn.ensemble import ExtraTreesClassifier, ExtraTreesRegressor
+from sklearn.exceptions import ConvergenceWarning
+from sklearn.linear_model import ElasticNet, HuberRegressor, LogisticRegression
+
+from oci.models import dina as dina_mod
+from oci.swarm_pipeline.featurizer_v2 import (
+    CANONICAL_BLOCK_ORDER_V2,
+    COMPACT_BLOCKS_V2,
+    MultimodalLongitudinalFeaturizerV2,
+)
+from oci.swarm_pipeline.schema import CausalEstimator, CausalPrediction, FactualStudy
+
+_EPS = 1e-6
+_Z_975 = 1.959963984540054
+_IQR_TO_SD = 1.3489795003921634
+_MAD_TO_SD = 1.482602218505602
+_BLOCK_PRIORITY: Mapping[str, int] = {nm: i for i, nm in enumerate(CANONICAL_BLOCK_ORDER_V2)}
+_COMPACT_SET: frozenset[str] = frozenset(COMPACT_BLOCKS_V2)
+
+# Process-local memoization cache for model directory SHA-256 provenance hashing
+_WEIGHTS_HASH_CACHE: dict[tuple[str, tuple[tuple[str, int, int], ...]], str] = {}
+
+
+# ---------------------------------------------------------------------------
+# 1. Core Utilities, Validation, Integrity Checks & Neural Provenance
+# ---------------------------------------------------------------------------
+
+
+def _logloss(y: np.ndarray, p: np.ndarray) -> float:
+    pc = np.clip(p, _EPS, 1.0 - _EPS)
+    return float(np.mean(-(y * np.log(pc) + (1.0 - y) * np.log1p(-pc))))
+
+
+def _solve_ridge_system(Z: np.ndarray, u: np.ndarray, lam: float) -> np.ndarray:
+    """Primal/dual ridge linear solve avoiding O(n^3) bottlenecks."""
+    n, p = Z.shape
+    if p == 0:
+        return np.zeros(0, dtype=np.float64)
+    if p <= n or p <= 1200:
+        G = Z.T @ Z
+        G[np.diag_indices_from(G)] += lam
+        try:
+            return cho_solve(cho_factor(G, lower=True, check_finite=False), Z.T @ u, check_finite=False)
+        except np.linalg.LinAlgError:
+            return np.linalg.lstsq(G, Z.T @ u, rcond=None)[0]
+    G = Z @ Z.T
+    G[np.diag_indices_from(G)] += lam
+    try:
+        return Z.T @ cho_solve(cho_factor(G, lower=True, check_finite=False), u, check_finite=False)
+    except np.linalg.LinAlgError:
+        return Z.T @ np.linalg.lstsq(G, u, rcond=None)[0]
+
+
+def _validate_raw_binary_exact(raw: Any, name: str) -> np.ndarray:
+    """Strict raw {0, 1} check before casting (rejects fractional floats & NaNs)."""
+    arr = np.asarray(raw)
+    if arr.ndim != 1:
+        raise ValueError(f"{name} must be 1D, got shape {arr.shape}")
+    if arr.dtype.kind == "b":
+        return arr.astype(np.int8)
+    if arr.dtype.kind in ("i", "u"):
+        if not np.all((arr == 0) | (arr == 1)):
+            raise ValueError(f"{name} must contain only {{0, 1}}")
+        return arr.astype(np.int8)
+    if arr.dtype.kind == "f":
+        if not np.all(np.isfinite(arr)) or not np.all((arr == 0.0) | (arr == 1.0)):
+            raise ValueError(f"{name} must contain only exact finite {{0, 1}} values")
+        return arr.astype(np.int8)
+    raise ValueError(f"{name} has unsupported dtype {arr.dtype}")
+
+
+def _validate_study_strict(study: FactualStudy) -> tuple[np.ndarray, np.ndarray]:
+    """Validate raw study contract and support before any computation."""
+    study.validate()
+    a_int = _validate_raw_binary_exact(study.A_ctx, "A_ctx")
+    y_raw = np.asarray(study.Y_ctx, dtype=np.float64)
+    if not np.all(np.isfinite(y_raw)):
+        raise ValueError("Y_ctx contains non-finite values")
+    if study.outcome_type == "binary":
+        _validate_raw_binary_exact(study.Y_ctx, "Binary Y_ctx")
+    elif study.outcome_type == "rmst":
+        if study.event_indicator_ctx is None or study.event_time_ctx is None or study.rmst_horizon is None:
+            raise ValueError("RMST study missing event_time_ctx, event_indicator_ctx, or rmst_horizon")
+        _validate_raw_binary_exact(study.event_indicator_ctx, "RMST event_indicator_ctx")
+    n0 = int(np.sum(a_int == 0))
+    n1 = int(np.sum(a_int == 1))
+    if n0 == 0 or n1 == 0:
+        raise ValueError(f"Both treatment arms required; got n0={n0}, n1={n1}")
+    return a_int, y_raw
+
+
+def _assert_complete_fold_dict(
+    oof_dict: Mapping[str, np.ndarray],
+    expected_keys: Sequence[str],
+    expected_n: int,
+    *,
+    stage: str,
+) -> None:
+    """Assert every expected candidate has exact shape and 100% finite written cells."""
+    for key in expected_keys:
+        if key not in oof_dict:
+            raise RuntimeError(f"[{stage}] Missing candidate key {key!r}")
+        arr = oof_dict[key]
+        if arr.shape != (expected_n,):
+            raise RuntimeError(f"[{stage}] Shape mismatch for {key!r}: {arr.shape} != ({expected_n},)")
+        if not np.all(np.isfinite(arr)):
+            n_bad = int(np.sum(~np.isfinite(arr)))
+            raise RuntimeError(f"[{stage}] Candidate {key!r} has {n_bad} unwritten/non-finite cells")
+
+
+def _compute_model_dir_sha256(model_path: str | Path) -> str | None:
+    """Deterministic SHA-256 over local model weights + tokenizer/config files (cached)."""
+    p = Path(model_path)
+    if not p.exists():
+        return None
+    if p.is_file():
+        files = [p]
+    else:
+        weight_exts = {".safetensors", ".bin", ".pt", ".pth", ".onnx"}
+        cfg_names = {
+            "config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "vocab.txt",
+            "special_tokens_map.json",
+        }
+        files = sorted(
+            [
+                f
+                for f in p.iterdir()
+                if f.is_file() and (f.suffix.lower() in weight_exts or f.name in cfg_names)
+            ],
+            key=lambda x: x.name,
+        )
+    if not files:
+        return None
+    sig = tuple((f.name, int(f.stat().st_size), int(f.stat().st_mtime_ns)) for f in files)
+    cache_key = (str(p.resolve()), sig)
+    if cache_key in _WEIGHTS_HASH_CACHE:
+        return _WEIGHTS_HASH_CACHE[cache_key]
+    h = hashlib.sha256()
+    for f in files:
+        h.update(f.name.encode("utf-8"))
+        h.update(b"\x00")
+        with f.open("rb") as fh:
+            while True:
+                chunk = fh.read(1 << 20)
+                if not chunk:
+                    break
+                h.update(chunk)
+    digest = h.hexdigest()
+    _WEIGHTS_HASH_CACHE[cache_key] = digest
+    return digest
+
+
+@dataclass
+class _NeuralResolution:
+    embedder: Any | None
+    active: bool
+    model_path: str | None
+    weights_sha256: str | None
+    device_used: str | None
+    fallback_reason: str | None
+    encoder_fingerprint: str | None = None
+
+    def to_extra(self) -> dict[str, Any]:
+        return {
+            "neural_text_active": bool(self.active),
+            "neural_model_path": self.model_path,
+            "neural_weights_sha256": self.weights_sha256,
+            "neural_device_used": self.device_used,
+            "neural_fallback_reason": self.fallback_reason,
+            "neural_encoder_fingerprint": self.encoder_fingerprint,
+        }
+
+
+# ---------------------------------------------------------------------------
+# 2. Block Container, Symmetric Folds, Robust Scaling & Canonicalizer
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _BlockBundle:
+    blocks: dict[str, np.ndarray]
+    feature_names: dict[str, list[str]]
+    block_order: tuple[str, ...]
+
+    @property
+    def n_rows(self) -> int:
+        return int(self.blocks[self.block_order[0]].shape[0]) if self.block_order else 0
+
+    def concat(self, keys: Sequence[str] | None = None) -> np.ndarray:
+        use = self.block_order if keys is None else tuple(k for k in keys if k in self.blocks)
+        mats = [self.blocks[k] for k in use if self.blocks[k].shape[1] > 0]
+        if not mats:
+            return np.zeros((self.n_rows, 0), dtype=np.float64)
+        return mats[0] if len(mats) == 1 else np.hstack(mats)
+
+    def compact_matrix(self) -> np.ndarray:
+        c_keys = tuple(k for k in self.block_order if k in _COMPACT_SET)
+        if c_keys:
+            return self.concat(c_keys)
+        non_cad = tuple(k for k in self.block_order if k != "cadence")
+        return self.concat(non_cad if non_cad else self.block_order)
+
+    def slice_rows(self, idx: np.ndarray) -> _BlockBundle:
+        return _BlockBundle(
+            {k: self.blocks[k][idx] for k in self.block_order},
+            self.feature_names,
+            self.block_order,
+        )
+
+    def with_scaled_block(self, key: str, col_weights: np.ndarray) -> _BlockBundle:
+        if key not in self.blocks:
+            return self
+        keep = col_weights > 1e-8
+        nb, nn = dict(self.blocks), dict(self.feature_names)
+        if not np.any(keep):
+            nb.pop(key, None)
+            nn.pop(key, None)
+            no = tuple(k for k in self.block_order if k != key)
+            return _BlockBundle(nb, nn, no) if no else self
+        nb[key] = self.blocks[key][:, keep] * col_weights[None, keep]
+        nn[key] = [nm for nm, m in zip(self.feature_names[key], keep) if m]
+        return _BlockBundle(nb, nn, self.block_order)
+
+
+def _sanitize_blocks(bf: Any, n_rows: int) -> _BlockBundle:
+    raw_b: Mapping[str, np.ndarray] = bf.blocks
+    raw_n: Mapping[str, list[str]] = getattr(bf, "feature_names", {})
+    raw_o: Sequence[str] = getattr(bf, "block_order", tuple(raw_b.keys()))
+    order = sorted(
+        [k for k in raw_o if k in raw_b and raw_b[k].shape[1] > 0],
+        key=lambda k: (_BLOCK_PRIORITY.get(k, 50), list(raw_o).index(k)),
+    )
+    blocks, fnames = {}, {}
+    for k in order:
+        arr = np.asarray(raw_b[k], dtype=np.float64)
+        blocks[k] = np.ascontiguousarray(np.where(np.isfinite(arr), arr, 0.0))
+        nm = list(raw_n.get(k, []))
+        fnames[k] = nm if len(nm) == arr.shape[1] else [f"{k}__{j}" for j in range(arr.shape[1])]
+    if not order:
+        blocks["manual"], fnames["manual"], order = np.zeros((n_rows, 0), dtype=np.float64), [], ["manual"]
+    return _BlockBundle(blocks, fnames, tuple(order))
+
+
+def _swap_symmetric_folds(A: np.ndarray, n_folds: int, seed: int) -> np.ndarray:
+    """Stratified K-fold split bit-for-bit invariant to treatment swap A -> 1 - A."""
+    n = len(A)
+    k_eff = max(2, min(int(n_folds), n))
+    perm = np.random.default_rng(seed).permutation(n)
+    folds = np.full(n, -1, dtype=np.int64)
+    p0, p1 = perm[A[perm] == 0], perm[A[perm] == 1]
+    folds[p0] = np.arange(len(p0), dtype=np.int64) % k_eff
+    folds[p1] = np.arange(len(p1), dtype=np.int64) % k_eff
+    if np.any(folds < 0):
+        raise RuntimeError("Unassigned rows in _swap_symmetric_folds")
+    return folds
+
+
+def _robust_continuous_scale(y: np.ndarray) -> tuple[float, float]:
+    """Strictly affine-equivariant robust (median, IQR/MAD/SD) standardization."""
+    y_arr = np.asarray(y, dtype=np.float64)
+    loc, raw_sd = float(np.median(y_arr)), float(np.std(y_arr))
+    if raw_sd <= 1e-12:
+        return loc, 1.0
+    q75, q25 = np.quantile(y_arr, [0.75, 0.25])
+    iqr_sd = float(q75 - q25) / _IQR_TO_SD
+    if iqr_sd > 1e-8 * raw_sd:
+        return loc, iqr_sd
+    mad_sd = float(np.median(np.abs(y_arr - loc))) * _MAD_TO_SD
+    return (loc, mad_sd) if mad_sd > 1e-8 * raw_sd else (loc, raw_sd)
+
+
+def _robust_spread(x: np.ndarray) -> float:
+    return max(_robust_continuous_scale(x)[1], 1e-8)
+
+
+def _binary_col_mask(X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized binary-column detection + sign-canonicalization flip mask."""
+    p = X.shape[1]
+    is_bin, flips = np.zeros(p, dtype=bool), np.ones(p, dtype=np.float64)
+    if p == 0 or X.shape[0] == 0:
+        return is_bin, flips
+    cmin, cmax = np.min(X, axis=0), np.max(X, axis=0)
+    is_bin = np.all(
+        (np.abs(X - cmin[None, :]) < 1e-7) | (np.abs(X - cmax[None, :]) < 1e-7),
+        axis=0,
+    )
+    if np.any(is_bin):
+        span = cmax[is_bin] - cmin[is_bin]
+        frac_hi = np.mean(np.abs(X[:, is_bin] - cmax[None, is_bin]) < 1e-7, axis=0)
+        flips[is_bin] = np.where((span > 1e-7) & (frac_hi > 0.5 + 1e-12), -1.0, 1.0)
+    return is_bin, flips
+
+
+def _canonical_col_keys(X: np.ndarray, *, sign_canonicalize: bool = False) -> list[tuple[float, ...]]:
+    """Vectorized flip- and permutation-invariant tie-break keys on training columns."""
+    p = X.shape[1]
+    if p == 0:
+        return []
+    Xu = X * _binary_col_mask(X)[1][None, :] if sign_canonicalize else X
+    m1 = np.round(np.mean(Xu, axis=0), 5)
+    sd = np.round(np.std(Xu, axis=0), 5)
+    ma = np.round(np.mean(np.abs(Xu), axis=0), 5)
+    qs = np.round(np.quantile(Xu, [0.25, 0.75], axis=0), 5)
+    x2 = Xu * Xu
+    m3 = np.round(np.mean(x2 * Xu, axis=0), 5)
+    m4 = np.round(np.mean(x2 * x2, axis=0), 5)
+    return [
+        (float(m1[j]), float(sd[j]), float(ma[j]), float(qs[0, j]), float(qs[1, j]), float(m3[j]), float(m4[j]))
+        for j in range(p)
+    ]
+
+
+class _CanonicalFeatureAdapter:
+    """Fold-local binary sign canonicalization + permutation-invariant column order."""
+
+    def __init__(self, max_cols: int = 48) -> None:
+        self.max_cols = int(max_cols)
+        self.keep_idx = np.zeros(0, dtype=np.int64)
+        self.col_order = np.zeros(0, dtype=np.int64)
+        self.flip_mask = np.zeros(0, dtype=np.float64)
+
+    def fit_transform(self, X: np.ndarray, scores: np.ndarray | None = None) -> np.ndarray:
+        n, p = X.shape
+        if p == 0:
+            self.keep_idx = np.zeros(0, dtype=np.int64)
+            self.col_order = np.zeros(0, dtype=np.int64)
+            self.flip_mask = np.zeros(0, dtype=np.float64)
+            return np.zeros((n, 0), dtype=np.float64)
+        _, flip_all = _binary_col_mask(X)
+        keys_all = _canonical_col_keys(X * flip_all[None, :])
+        if p > self.max_cols and scores is not None:
+            chosen = np.asarray(
+                sorted(range(p), key=lambda j: (-round(float(scores[j]), 7), keys_all[j]))[: self.max_cols],
+                dtype=np.int64,
+            )
+        elif p > self.max_cols:
+            chosen = np.asarray(
+                sorted(range(p), key=lambda j: keys_all[j])[: self.max_cols],
+                dtype=np.int64,
+            )
+        else:
+            chosen = np.arange(p, dtype=np.int64)
+        self.keep_idx, self.flip_mask = chosen, flip_all[chosen]
+        keys_sel = [keys_all[int(j)] for j in chosen]
+        self.col_order = np.asarray(sorted(range(len(chosen)), key=lambda i: keys_sel[i]), dtype=np.int64)
+        return np.ascontiguousarray((X[:, chosen] * self.flip_mask[None, :])[:, self.col_order])
+
+    def transform(self, X: np.ndarray) -> np.ndarray:
+        if len(self.keep_idx) == 0:
+            return np.zeros((X.shape[0], 0), dtype=np.float64)
+        return np.ascontiguousarray((X[:, self.keep_idx] * self.flip_mask[None, :])[:, self.col_order])
+
+
+def _univariate_t_scores(X: np.ndarray, y: np.ndarray, sample_weight: np.ndarray | None = None) -> np.ndarray:
+    n, p = X.shape
+    if p == 0 or n < 3:
+        return np.zeros(p, dtype=np.float64)
+    w = np.ones(n, dtype=np.float64) if sample_weight is None else np.maximum(sample_weight, 1e-12)
+    ws = float(np.sum(w))
+    prod = (w * (y - float((w @ y) / ws)))[:, None] * (X - ((w @ X) / ws)[None, :])
+    return np.abs(np.sum(prod, axis=0)) / np.sqrt(np.sum(prod * prod, axis=0) + 1e-12)
+
+
+def _marginal_relevance_scores(X: np.ndarray, y: np.ndarray) -> np.ndarray:
+    n, p = X.shape
+    if p == 0 or n < 5:
+        return np.zeros(p, dtype=np.float64)
+    yc = y - float(np.mean(y))
+    yn = float(np.linalg.norm(yc))
+    if yn < 1e-12:
+        return np.zeros(p, dtype=np.float64)
+    y_u = yc / yn
+    Xc = X - np.mean(X, axis=0, keepdims=True)
+    X2 = Xc * Xc
+    X2 -= np.mean(X2, axis=0, keepdims=True)
+    n1, n2 = np.linalg.norm(Xc, axis=0), np.linalg.norm(X2, axis=0)
+    r1 = np.divide(Xc.T @ y_u, np.maximum(n1, 1e-12), out=np.zeros(p), where=n1 > 1e-10)
+    r2 = np.divide(X2.T @ y_u, np.maximum(n2, 1e-12), out=np.zeros(p), where=n2 > 1e-10)
+    return np.maximum(float(n) * (r1 * r1), 0.7 * float(n) * (r2 * r2))
+
+
+def _cate_rao_scores(
+    X: np.ndarray,
+    W_res: np.ndarray,
+    R_res: np.ndarray,
+    w_prec: np.ndarray | None = None,
+    *,
+    include_quad: bool = True,
+) -> np.ndarray:
+    n, p = X.shape
+    if p == 0 or n < 10:
+        return np.zeros(p, dtype=np.float64)
+    wp = np.ones(n, dtype=np.float64) if w_prec is None else w_prec
+    w2 = wp * (W_res * W_res)
+    w2s = float(np.sum(w2))
+    if w2s < 1e-12:
+        return np.zeros(p, dtype=np.float64)
+    e_res = R_res - W_res * float(np.dot(wp * W_res, R_res) / w2s)
+    e_var = max(float(np.mean(wp * (e_res * e_res))), 1e-12)
+    we = wp * W_res * e_res
+
+    def _sc(B: np.ndarray) -> np.ndarray:
+        Bc = B - np.mean(B, axis=0, keepdims=True)
+        num, den = Bc.T @ we, e_var * ((Bc * Bc).T @ w2)
+        return np.divide(num * num, np.maximum(den, 1e-12), out=np.zeros(p), where=den > 1e-12)
+
+    s1 = _sc(X)
+    return np.maximum(s1, 0.7 * _sc(X * X)) if include_quad else s1
+
+
+def _universal_screen_cols(
+    X: np.ndarray,
+    scores: np.ndarray,
+    *,
+    mult: float = 1.5,
+    min_k: int = 3,
+    max_k: int = 24,
+) -> np.ndarray:
+    p = len(scores)
+    if p == 0:
+        return np.zeros(0, dtype=np.int64)
+    keys = _canonical_col_keys(X, sign_canonicalize=True)
+    k_lo, thr = min(int(min_k), p), float(mult) * math.log(max(p, 2))
+    ord_s = sorted(range(p), key=lambda j: (-round(float(scores[j]), 7), keys[j]))
+    above = [j for j in ord_s if float(scores[j]) >= thr]
+    return np.sort(np.asarray(above[: int(max_k)] if len(above) >= k_lo else ord_s[:k_lo], dtype=np.int64))
+
+
+def _smooth_ard_weights(scores: np.ndarray) -> np.ndarray:
+    p = len(scores)
+    if p == 0:
+        return np.zeros(0, dtype=np.float64)
+    s = np.maximum(np.asarray(scores, dtype=np.float64), 0.0)
+    js = np.maximum(1.0 - (1.4 * math.log(max(p, 2))) / np.maximum(s, 1e-12), 0.0)
+    sig = float(np.sum(js))
+    if sig <= 1e-6:
+        w = 1.0 + 0.35 * np.sqrt(s)
+        return w / float(np.sum(w))
+    floor = min(0.25, 2.0 / (float(p) + 2.0))
+    w = (1.0 - floor) * (js / sig) + floor * (1.0 / float(p))
+    return w / float(np.sum(w))
+
+
+# ---------------------------------------------------------------------------
+# 3. Exact Joint Block-Penalized Ridge LOO-CV (ALL p_0, ALL Correlations)
+# ---------------------------------------------------------------------------
+
+
+def _fit_ridge_loocv_single(
+    X: np.ndarray,
+    y: np.ndarray,
+    *,
+    sample_weight: np.ndarray | None = None,
+    allow_null: bool = True,
+    n_grid: int = 15,
+) -> tuple[float, np.ndarray, float, float, np.ndarray, np.ndarray]:
+    """Exact weighted LOO-CV Ridge with unpenalized intercept."""
+    n, p = X.shape
+    w = np.ones(n, dtype=np.float64) if sample_weight is None else np.maximum(sample_weight, 1e-12)
+    ws, sw = float(np.sum(w)), np.sqrt(w)
+    y_mean = float((w @ y) / ws)
+    yc, h0 = (y - y_mean) * sw, w / ws
+    null_loo = float(np.sum((yc / np.maximum(1.0 - h0, 1e-6)) ** 2) / ws)
+    if p == 0 or float(np.sum(yc * yc)) < 1e-16:
+        return y_mean, np.zeros(p, dtype=np.float64), float("inf"), null_loo, np.zeros(n), np.zeros(n)
+
+    col_map: np.ndarray | None = None
+    X_use = X
+    if p > n and n > 1200 and p > 1200:
+        sc = _univariate_t_scores(X, y, sample_weight=w)
+        col_map = np.sort(np.argsort(-np.round(sc, 8), kind="mergesort")[: min(p, 512)])
+        X_use = X[:, col_map]
+    x_mean = (w @ X_use) / ws
+    Xc = (X_use - x_mean[None, :]) * sw[:, None]
+    lam_grid = np.geomspace(1e-2, 1e5, n_grid) * max(ws / max(n, 1), 1e-6)
+    best_loo, best_lam = (null_loo if allow_null else float("inf")), float("inf")
+
+    dual = n < X_use.shape[1] and n <= 1200
+    evals, eigv = np.linalg.eigh((Xc @ Xc.T) if dual else (Xc.T @ Xc))
+    evals = np.maximum(evals, 0.0)
+    B = eigv if dual else (Xc @ eigv)
+    bty, B2 = B.T @ yc, B * B
+    for lam in lam_grid:
+        filt = (evals / (evals + lam)) if dual else (1.0 / (evals + lam))
+        h_tot = np.clip(h0 + B2 @ filt, 0.0, 1.0 - 1e-6)
+        loo = float(np.sum(((yc - B @ (filt * bty)) / (1.0 - h_tot)) ** 2) / ws)
+        if loo < best_loo:
+            best_loo, best_lam = loo, float(lam)
+    if not np.isfinite(best_lam):
+        return y_mean, np.zeros(p, dtype=np.float64), float("inf"), null_loo, np.zeros(n), np.zeros(n)
+    inv_d = 1.0 / (evals + best_lam)
+    filt = (evals * inv_d) if dual else inv_d
+    h_f, yhat = B2 @ filt, B @ (filt * bty)
+    coef_use = (Xc.T @ (eigv @ (bty * inv_d))) if dual else (eigv @ (bty * inv_d))
+    if col_map is None:
+        coef = coef_use
+    else:
+        coef = np.zeros(p, dtype=np.float64)
+        coef[col_map] = coef_use
+    return float(y_mean - np.dot(x_mean, coef_use)), coef, best_lam, best_loo, h_f, yhat
+
+
+@dataclass
+class ExactJointBlockRidgeModel:
+    """Exact Joint Multi-Block Penalized Ridge with unpenalized intercept.
+
+    For ANY block widths ``p_0, p_1, ...`` and ANY cross-block correlation,
+    both the full fit and the exact LOO-CV MSE correspond to the single joint
+    minimization::
+
+        min_{b0, beta_m} sum_i w_i (y_i - b0 - sum_m x_{i,m}^T beta_m)^2
+                         + sum_m lam_m ||beta_m||_2^2
+
+    so the Sherman-Morrison leave-one-out identity holds to machine precision
+    (``< 1e-12``) with zero width cutoff and zero cross-term leverage error.
+    """
+
+    block_order: tuple[str, ...]
+    intercept: float
+    block_means: list[np.ndarray]
+    coefs: list[np.ndarray]
+    lambdas: list[float]
+    loo_mse: float
+
+    def _centered_blocks(self, bf: _BlockBundle) -> list[np.ndarray]:
+        return [
+            bf.blocks[key] - self.block_means[m][None, :]
+            for m, key in enumerate(self.block_order)
+        ]
+
+    def predict(self, bf: _BlockBundle) -> np.ndarray:
+        pred = np.full(bf.n_rows, self.intercept, dtype=np.float64)
+        for m, Bm_c in enumerate(self._centered_blocks(bf)):
+            if np.isfinite(self.lambdas[m]) and self.coefs[m].size > 0:
+                pred = pred + Bm_c @ self.coefs[m]
+        return pred
+
+    def build_scaled_matrix(self, bf: _BlockBundle) -> tuple[np.ndarray, float]:
+        active = [lam for lam in self.lambdas if np.isfinite(lam) and lam > 0.0]
+        cent = self._centered_blocks(bf)
+        if not active:
+            return np.ascontiguousarray(cent[0]), 10.0
+        lam_ref = min(active)
+        parts = [
+            Bm_c * math.sqrt(max(lam_ref / max(self.lambdas[m], 1e-8), 1e-6))
+            for m, Bm_c in enumerate(cent)
+            if np.isfinite(self.lambdas[m]) and Bm_c.shape[1] > 0
+        ]
+        if not parts:
+            return np.zeros((bf.n_rows, 0), dtype=np.float64), lam_ref
+        return np.ascontiguousarray(parts[0] if len(parts) == 1 else np.hstack(parts)), lam_ref
+
+
+def eval_exact_joint_block_ridge_loo(
+    B_w: Sequence[np.ndarray],
+    lambdas: Sequence[float],
+    yc: np.ndarray,
+    h0: np.ndarray,
+    w_sum: float,
+    K_cache: list[np.ndarray | None] | None = None,
+) -> tuple[float, list[np.ndarray]]:
+    """Exact joint block-penalized ridge LOO-CV MSE & coefficients (primal or dual).
+
+    ``B_w[m]`` are weighted centered blocks ``(X_m - mean_m) * sqrt(w)``,
+    ``yc = (y - y_mean) * sqrt(w)``, ``h0 = w / sum(w)``. Because the intercept
+    is unpenalized and orthogonal to every centered block, the exact hat
+    diagonal of the joint ridge system (including recomputing weighted means on
+    every deletion!) is ``h_i = h0_i + diag(X_s (X_s^T X_s + I)^{-1} X_s^T)_i``.
+    """
+    n = len(yc)
+    active = [m for m, lam in enumerate(lambdas) if np.isfinite(lam) and B_w[m].shape[1] > 0]
+    coefs = [np.zeros(B.shape[1], dtype=np.float64) for B in B_w]
+    if not active:
+        return float(np.sum((yc / np.maximum(1.0 - h0, 1e-6)) ** 2) / w_sum), coefs
+
+    p_act = sum(B_w[m].shape[1] for m in active)
+    if p_act <= n or p_act <= 1200:
+        Xs = np.hstack([B_w[m] / math.sqrt(float(lambdas[m])) for m in active])
+        G = Xs.T @ Xs
+        G[np.diag_indices_from(G)] += 1.0
+        try:
+            L, _ = cho_factor(G, lower=True, check_finite=False)
+            Z = solve_triangular(L, Xs.T, lower=True, check_finite=False)
+            zr = Z @ yc
+            yhat = Z.T @ zr
+            h_slope = np.sum(Z * Z, axis=0)
+            beta_s = solve_triangular(L.T, zr, lower=False, check_finite=False)
+        except np.linalg.LinAlgError:
+            ev, V = np.linalg.eigh(G)
+            inv_d = 1.0 / np.maximum(ev, 1e-12)
+            XV = Xs @ V
+            xtr = XV.T @ yc
+            yhat = XV @ (xtr * inv_d)
+            h_slope = (XV * XV) @ inv_d
+            beta_s = V @ (xtr * inv_d)
+        h_tot = np.clip(h0 + h_slope, 0.0, 1.0 - 1e-12)
+        pos = 0
+        for m in active:
+            pm = B_w[m].shape[1]
+            coefs[m] = beta_s[pos : pos + pm] / math.sqrt(float(lambdas[m]))
+            pos += pm
+        return float(np.sum(((yc - yhat) / (1.0 - h_tot)) ** 2) / w_sum), coefs
+
+    A = np.eye(n, dtype=np.float64)
+    for m in active:
+        if K_cache is not None:
+            if K_cache[m] is None:
+                K_cache[m] = B_w[m] @ B_w[m].T
+            Km = K_cache[m]
+            assert Km is not None
+        else:
+            Km = B_w[m] @ B_w[m].T
+        A += Km / float(lambdas[m])
+    try:
+        L, _ = cho_factor(A, lower=True, check_finite=False)
+        alpha = cho_solve((L, True), yc, check_finite=False)
+        Linv = solve_triangular(L, np.eye(n, dtype=np.float64), lower=True, check_finite=False)
+        ainv_diag = np.sum(Linv * Linv, axis=0)
+    except np.linalg.LinAlgError:
+        ev, U = np.linalg.eigh(A)
+        inv_d = 1.0 / np.maximum(ev, 1e-12)
+        alpha = U @ (inv_d * (U.T @ yc))
+        ainv_diag = (U * U) @ inv_d
+    for m in active:
+        coefs[m] = (B_w[m].T @ alpha) / float(lambdas[m])
+    return float(np.sum((alpha / np.maximum(ainv_diag - h0, 1e-12)) ** 2) / w_sum), coefs
+
+
+def _coord_select_joint_blocks(
+    B_w: list[np.ndarray],
+    cand_indices: Sequence[int],
+    yc: np.ndarray,
+    h0: np.ndarray,
+    w_sum: float,
+    lam_grid: np.ndarray,
+    init_lams: list[float],
+    init_loo: float,
+    init_coefs: list[np.ndarray],
+    tol: float,
+) -> tuple[list[float], float, list[np.ndarray]]:
+    lams, best_loo, best_coefs = list(init_lams), float(init_loo), list(init_coefs)
+    K_cache: list[np.ndarray | None] = [None] * len(B_w)
+    for m in cand_indices:
+        if B_w[m].shape[1] == 0:
+            continue
+        cur, bm_loo, bm_lam, bm_all = lams[m], best_loo, lams[m], best_coefs
+        for lam in [float("inf")] + [float(x) for x in lam_grid]:
+            if lam == cur:
+                continue
+            trial = list(lams)
+            trial[m] = lam
+            loo_t, c_t = eval_exact_joint_block_ridge_loo(B_w, trial, yc, h0, w_sum, K_cache)
+            req = bm_loo * (1.0 - tol if (not np.isfinite(cur) and np.isfinite(lam)) else 1.0)
+            if loo_t < req:
+                bm_loo, bm_lam, bm_all = loo_t, lam, c_t
+        if bm_lam != cur:
+            lams[m], best_loo, best_coefs = bm_lam, bm_loo, bm_all
+    return lams, best_loo, best_coefs
+
+
+def _fit_joint_block_ridge(
+    bf: _BlockBundle,
+    y: np.ndarray,
+    *,
+    sample_weight: np.ndarray | None = None,
+    allow_null_primary: bool = True,
+    extra_block_improve_tol: float = 1e-3,
+    fixed_lambdas: Sequence[float] | None = None,
+) -> ExactJointBlockRidgeModel:
+    """Exact Joint Multi-Block Ridge with exact LOO-CV block selection for ALL p_0."""
+    order, n = bf.block_order, bf.n_rows
+    w = np.ones(n, dtype=np.float64) if sample_weight is None else np.maximum(sample_weight, 1e-12)
+    ws, sw = float(np.sum(w)), np.sqrt(w)
+    y_mean = float((w @ y) / ws)
+    yc, h0 = (y - y_mean) * sw, w / ws
+    scale = max(ws / max(n, 1), 1e-6)
+
+    block_means = [
+        (w @ bf.blocks[k]) / ws if bf.blocks[k].shape[1] else np.zeros(0, dtype=np.float64)
+        for k in order
+    ]
+    B_w = [
+        (bf.blocks[k] - mu[None, :]) * sw[:, None] if bf.blocks[k].shape[1] else bf.blocks[k]
+        for k, mu in zip(order, block_means)
+    ]
+
+    if fixed_lambdas is not None:
+        lams_f = [float(x) for x in fixed_lambdas]
+        loo_f, coefs_f = eval_exact_joint_block_ridge_loo(B_w, lams_f, yc, h0, ws)
+        return ExactJointBlockRidgeModel(order, y_mean, block_means, coefs_f, lams_f, loo_f)
+
+    has_prot = order[0] == "manual" and bf.blocks[order[0]].shape[1] > 0
+    if not has_prot and len(order) > 1:
+        null_loo = float(np.sum((yc / np.maximum(1.0 - h0, 1e-6)) ** 2) / ws)
+        lams = [float("inf")] * len(order)
+        coefs = [np.zeros(B.shape[1], dtype=np.float64) for B in B_w]
+        standalone = []
+        for m in range(len(order)):
+            if B_w[m].shape[1] == 0:
+                continue
+            _, cm, lm, lo, _, _ = _fit_ridge_loocv_single(
+                bf.blocks[order[m]], y, sample_weight=w, allow_null=allow_null_primary, n_grid=11
+            )
+            if np.isfinite(lm) and (lo < null_loo * (1.0 - extra_block_improve_tol) or not allow_null_primary):
+                standalone.append((lo, m, lm, cm))
+        best_loo = null_loo
+        if standalone:
+            standalone.sort(key=lambda t: t[0])
+            best_loo, b_m, lams[b_m], coefs[b_m] = standalone[0]
+            lams, best_loo, coefs = _coord_select_joint_blocks(
+                B_w,
+                [t[1] for t in standalone[1:5]],
+                yc,
+                h0,
+                ws,
+                np.geomspace(0.2, 5e4, 8) * scale,
+                lams,
+                best_loo,
+                coefs,
+                extra_block_improve_tol,
+            )
+        return ExactJointBlockRidgeModel(order, y_mean, block_means, coefs, lams, best_loo)
+
+    _, c0, lam0, loo0, _, _ = _fit_ridge_loocv_single(
+        bf.blocks[order[0]], y, sample_weight=w, allow_null=allow_null_primary
+    )
+    if len(order) == 1:
+        return ExactJointBlockRidgeModel(order, y_mean, block_means, [c0], [lam0], loo0)
+
+    init_lams = [lam0] + [float("inf")] * (len(order) - 1)
+    init_coefs = [c0] + [np.zeros(B.shape[1], dtype=np.float64) for B in B_w[1:]]
+    lams, best_loo, coefs = _coord_select_joint_blocks(
+        B_w,
+        range(1, len(order)),
+        yc,
+        h0,
+        ws,
+        np.geomspace(0.5, 1e5, 8) * scale,
+        init_lams,
+        loo0,
+        init_coefs,
+        extra_block_improve_tol,
+    )
+    return ExactJointBlockRidgeModel(order, y_mean, block_means, coefs, lams, best_loo)
+
+
+def _fit_l2_logistic_exact(
+    X: np.ndarray, y: np.ndarray, lam: float, max_iter: int = 24, tol: float = 1e-6
+) -> tuple[float, np.ndarray]:
+    """L2-regularized logistic regression (exact Newton for p <= 128, L-BFGS for wide p)."""
+    n, p = X.shape
+    y_f = np.asarray(y, dtype=np.float64)
+    p_bar = float(np.clip(np.mean(y_f), 1e-4, 1.0 - 1e-4))
+    b0 = float(np.log(p_bar / (1.0 - p_bar)))
+    if p == 0 or float(np.std(y_f)) < 1e-12:
+        return b0, np.zeros(p, dtype=np.float64)
+    lam_eff = max(float(lam), 1e-4)
+    if p > 128:
+        y_int = (y_f > 0.5).astype(np.int64)
+        if np.unique(y_int).size < 2:
+            return b0, np.zeros(p, dtype=np.float64)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ConvergenceWarning)
+            clf = LogisticRegression(
+                penalty="l2", C=1.0 / lam_eff, solver="lbfgs", max_iter=max(100, max_iter * 6), tol=tol
+            ).fit(X, y_int)
+        return float(clf.intercept_[0]), np.asarray(clf.coef_[0], dtype=np.float64).copy()
+
+    Xa = np.hstack([np.ones((n, 1), dtype=np.float64), X])
+    beta, pen = np.zeros(p + 1, dtype=np.float64), np.full(p + 1, lam_eff, dtype=np.float64)
+    beta[0], pen[0] = b0, 1e-8
+
+    def obj(b: np.ndarray) -> float:
+        eta = np.clip(Xa @ b, -30.0, 30.0)
+        return float(np.sum(np.logaddexp(0.0, eta) - y_f * eta) + 0.5 * np.sum(pen * b * b))
+
+    cur = obj(beta)
+    for _ in range(max_iter):
+        mu = expit(np.clip(Xa @ beta, -30.0, 30.0))
+        grad = Xa.T @ (mu - y_f) + pen * beta
+        if float(np.max(np.abs(grad))) < tol:
+            break
+        H = (Xa * np.maximum(mu * (1.0 - mu), 1e-8)[:, None]).T @ Xa
+        H[np.diag_indices_from(H)] += pen
+        try:
+            step = cho_solve(cho_factor(H, lower=True, check_finite=False), grad, check_finite=False)
+        except np.linalg.LinAlgError:
+            step = np.linalg.lstsq(H, grad, rcond=None)[0]
+        dec = float(np.dot(grad, step))
+        if dec <= 0.0:
+            break
+        ss = 1.0
+        while ss >= 1e-6:
+            cand = beta - ss * step
+            val = obj(cand)
+            if np.isfinite(val) and val <= cur - 1e-4 * ss * dec:
+                beta, cur = cand, val
+                break
+            ss *= 0.5
+        else:
+            break
+    return float(beta[0]), beta[1:].copy()
+
+
+def _fit_l2_logistic_cv(
+    X: np.ndarray,
+    y: np.ndarray,
+    inner_folds: np.ndarray | None,
+    lam_grid: tuple[float, ...] = (120.0, 20.0, 4.0, 0.8),
+) -> tuple[float, np.ndarray]:
+    if X.shape[1] == 0 or float(np.std(y)) < 1e-12:
+        return _fit_l2_logistic_exact(X, y, 10.0)
+    if inner_folds is None:
+        return _fit_l2_logistic_exact(X, y, lam_grid[len(lam_grid) // 2], max_iter=24, tol=1e-5)
+    uniq = np.unique(inner_folds)
+    best_ll, best_lam = float("inf"), lam_grid[len(lam_grid) // 2]
+    if len(uniq) >= 2:
+        for lam in lam_grid:
+            oof = np.full(len(y), np.nan, dtype=np.float64)
+            for k in uniq:
+                tr, va = inner_folds != k, inner_folds == k
+                b0, w = _fit_l2_logistic_exact(X[tr], y[tr], lam=lam, max_iter=15, tol=1e-4)
+                oof[va] = expit(np.clip(b0 + X[va] @ w, -30.0, 30.0))
+            ll = _logloss(y, oof)
+            if ll < best_ll:
+                best_ll, best_lam = ll, lam
+    return _fit_l2_logistic_exact(X, y, lam=best_lam, max_iter=28, tol=1e-6)
+
+
+def _fit_joint_block_logistic(
+    bf_tr: _BlockBundle,
+    bf_va: _BlockBundle,
+    bf_q: _BlockBundle | None,
+    y_tr: np.ndarray,
+    inner_folds: np.ndarray | None,
+    *,
+    swap_symmetrize: bool = False,
+) -> tuple[np.ndarray, np.ndarray | None, ExactJointBlockRidgeModel]:
+    jb_m = _fit_joint_block_ridge(bf_tr, y_tr, allow_null_primary=True)
+    X_tr_s, lam_ref = jb_m.build_scaled_matrix(bf_tr)
+    X_va_s, _ = jb_m.build_scaled_matrix(bf_va)
+    X_q_s = jb_m.build_scaled_matrix(bf_q)[0] if bf_q is not None else None
+    base = float(np.clip(lam_ref * 0.25, 0.25, 80.0))
+    grid = (base * 8.0, base * 2.0, base * 0.5, base * 0.15)
+
+    def _one(y_in: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+        b0, w = _fit_l2_logistic_cv(X_tr_s, y_in, inner_folds, lam_grid=grid)
+        pv = np.clip(expit(np.clip(b0 + X_va_s @ w, -30.0, 30.0)), _EPS, 1.0 - _EPS)
+        pq = (
+            np.clip(expit(np.clip(b0 + X_q_s @ w, -30.0, 30.0)), _EPS, 1.0 - _EPS)
+            if X_q_s is not None
+            else None
+        )
+        return pv, pq
+
+    p1v, p1q = _one(y_tr)
+    if not swap_symmetrize:
+        return p1v, p1q, jb_m
+    p0v, p0q = _one(1.0 - y_tr)
+    pv = 0.5 * (p1v + (1.0 - p0v))
+    pq = 0.5 * (p1q + (1.0 - p0q)) if (p1q is not None and p0q is not None) else None
+    return pv, pq, jb_m
+
+
+# ---------------------------------------------------------------------------
+# 4. Sparse, Interaction/Spline, ARD & Unscreened Iso-RBF, ExtraTrees, LGB, Huber
+# ---------------------------------------------------------------------------
+
+
+def _fit_sparse_l1_logistic(
+    X_tr: np.ndarray,
+    X_va: np.ndarray,
+    X_q: np.ndarray | None,
+    y_tr: np.ndarray,
+    inner_folds: np.ndarray | None,
+    *,
+    swap_symmetrize: bool = False,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    n_tr, p = X_tr.shape
+    p_bar = float(np.clip(np.mean(y_tr), 1e-4, 1.0 - 1e-4))
+    n_q = 0 if X_q is None else X_q.shape[0]
+    if p == 0 or n_tr < 16 or float(np.std(y_tr)) < 1e-12:
+        return np.full(X_va.shape[0], p_bar), (np.full(n_q, p_bar) if X_q is not None else None)
+    ad = _CanonicalFeatureAdapter(max_cols=256)
+    Xt_tr = ad.fit_transform(X_tr, scores=_univariate_t_scores(X_tr, y_tr))
+    Xt_va = ad.transform(X_va)
+    Xt_q = ad.transform(X_q) if X_q is not None else None
+    uniq = np.unique(inner_folds) if inner_folds is not None else np.zeros(0, dtype=np.int64)
+    c_grid = (0.04, 0.20, 0.90)
+
+    def _fit_one(y_in: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+        y_int = (y_in > 0.5).astype(np.int64)
+        if np.unique(y_int).size < 2:
+            pb = float(np.clip(np.mean(y_in), 1e-4, 1.0 - 1e-4))
+            return np.full(X_va.shape[0], pb), (np.full(n_q, pb) if Xt_q is not None else None)
+        best_ll, best_cfg = float("inf"), (0.20, False)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            if len(uniq) >= 2 and inner_folds is not None:
+                for cv in c_grid:
+                    oof_raw = np.full(n_tr, np.nan, dtype=np.float64)
+                    oof_rel = np.full(n_tr, np.nan, dtype=np.float64)
+                    for ik in uniq:
+                        itr, iva = inner_folds != ik, inner_folds == ik
+                        if np.unique(y_int[itr]).size < 2:
+                            oof_raw[iva] = oof_rel[iva] = float(np.mean(y_int[itr]))
+                            continue
+                        clf = LogisticRegression(
+                            penalty="l1", C=cv, solver="liblinear", max_iter=180, tol=1e-4, random_state=0
+                        ).fit(Xt_tr[itr], y_int[itr])
+                        oof_raw[iva] = clf.predict_proba(Xt_tr[iva])[:, 1]
+                        sup = np.where(np.abs(clf.coef_[0]) > 1e-6)[0]
+                        if 1 <= len(sup) <= min(36, int(np.sum(itr)) // 4):
+                            b0_r, w_r = _fit_l2_logistic_exact(Xt_tr[itr][:, sup], y_in[itr], lam=1.5, max_iter=14, tol=1e-4)
+                            oof_rel[iva] = expit(np.clip(b0_r + Xt_tr[iva][:, sup] @ w_r, -30.0, 30.0))
+                        else:
+                            oof_rel[iva] = oof_raw[iva]
+                    for rel_f, oof in ((False, oof_raw), (True, oof_rel)):
+                        ll = _logloss(y_in, oof)
+                        if ll < best_ll:
+                            best_ll, best_cfg = ll, (cv, rel_f)
+            clf_f = LogisticRegression(
+                penalty="l1", C=best_cfg[0], solver="liblinear", max_iter=350, tol=1e-5, random_state=0
+            ).fit(Xt_tr, y_int)
+            sup = np.where(np.abs(clf_f.coef_[0]) > 1e-6)[0]
+            if best_cfg[1] and 1 <= len(sup) <= min(48, n_tr // 3):
+                b0_r, w_r = _fit_l2_logistic_exact(Xt_tr[:, sup], y_in, lam=1.5, max_iter=24, tol=1e-6)
+                pv = np.clip(expit(np.clip(b0_r + Xt_va[:, sup] @ w_r, -30.0, 30.0)), _EPS, 1.0 - _EPS)
+                pq = (
+                    np.clip(expit(np.clip(b0_r + Xt_q[:, sup] @ w_r, -30.0, 30.0)), _EPS, 1.0 - _EPS)
+                    if Xt_q is not None
+                    else None
+                )
+                return pv, pq
+            pv = np.clip(clf_f.predict_proba(Xt_va)[:, 1], _EPS, 1.0 - _EPS)
+            pq = np.clip(clf_f.predict_proba(Xt_q)[:, 1], _EPS, 1.0 - _EPS) if Xt_q is not None else None
+            return pv, pq
+
+    p1v, p1q = _fit_one(y_tr)
+    if not swap_symmetrize:
+        return p1v, p1q
+    p0v, p0q = _fit_one(1.0 - y_tr)
+    pv = 0.5 * (p1v + (1.0 - p0v))
+    pq = 0.5 * (p1q + (1.0 - p0q)) if (p1q is not None and p0q is not None) else None
+    return pv, pq
+
+
+def _fit_js_isis_ridge(
+    X_tr: np.ndarray,
+    X_va: np.ndarray,
+    X_q: np.ndarray | None,
+    y_tr: np.ndarray,
+    w: np.ndarray,
+    *,
+    c_thr: float = 1.35,
+    rao_W: np.ndarray | None = None,
+    rao_R: np.ndarray | None = None,
+    rao_wp: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    n_tr, p = X_tr.shape
+    is_rao = rao_W is not None and rao_R is not None
+    if is_rao:
+        assert rao_W is not None and rao_R is not None
+        wp = np.ones(n_tr, dtype=np.float64) if rao_wp is None else rao_wp
+        w_eff = wp * (rao_W * rao_W)
+        ws = max(float(np.sum(w_eff)), 1e-12)
+        xm, psi0 = (w_eff @ X_tr) / ws, float(np.dot(wp * rao_W, rao_R) / ws)
+        sw_r = np.sqrt(wp)
+        Z_all = (X_tr - xm[None, :]) * (sw_r * rao_W)[:, None]
+        u_all = sw_r * (rao_R - rao_W * psi0)
+        sc1 = _cate_rao_scores(X_tr, rao_W, rao_R, wp, include_quad=False)
+    else:
+        w_eff, ws = w, max(float(np.sum(w)), 1e-12)
+        xm, psi0, sw = (w_eff @ X_tr) / ws, float((w_eff @ y_tr) / ws), np.sqrt(w_eff)
+        Z_all, u_all = (X_tr - xm[None, :]) * sw[:, None], (y_tr - psi0) * sw
+        sc1 = _univariate_t_scores(X_tr, y_tr, sample_weight=w_eff) ** 2
+
+    thr, keys = c_thr * math.log(max(p, 2)), _canonical_col_keys(X_tr, sign_canonicalize=True)
+    lam = max(4.0 * (ws / max(n_tr, 1)), 0.02 * ws)
+
+    def _js_w(sc: np.ndarray) -> np.ndarray:
+        wc = np.sqrt(np.maximum(1.0 - thr / np.maximum(sc, 1e-12), 0.0))
+        if float(np.max(wc)) <= 1e-6:
+            wc = np.zeros(p, dtype=np.float64)
+            wc[sorted(range(p), key=lambda j: (-round(float(sc[j]), 7), keys[j]))[: min(2, p)]] = 0.30
+        return wc
+
+    w1 = _js_w(sc1)
+    act1 = np.where(w1 > 1e-6)[0]
+    cb1 = _solve_ridge_system(Z_all[:, act1] * w1[None, act1], u_all, lam)
+    res1 = u_all - (Z_all[:, act1] * w1[None, act1]) @ cb1
+    if is_rao:
+        assert rao_W is not None
+        sc2 = _cate_rao_scores(X_tr, rao_W, (res1 / np.maximum(sw_r, 1e-12)) + rao_W * psi0, wp, include_quad=False)
+    else:
+        sc2 = _univariate_t_scores(X_tr, psi0 + res1 / np.maximum(np.sqrt(w_eff), 1e-12), sample_weight=w_eff) ** 2
+    w2 = np.maximum(w1, _js_w(sc2))
+    act2 = np.where(w2 > 1e-6)[0]
+    coef = np.zeros(p, dtype=np.float64)
+    coef[act2] = w2[act2] * _solve_ridge_system(Z_all[:, act2] * w2[None, act2], u_all, lam)
+    pt = psi0 + (X_tr - xm[None, :]) @ coef
+    pv = psi0 + (X_va - xm[None, :]) @ coef
+    pq = (psi0 + (X_q - xm[None, :]) @ coef) if X_q is not None else None
+    return pt, pv, pq
+
+
+def _fit_sparse_elasticnet(
+    X_tr: np.ndarray,
+    X_va: np.ndarray,
+    X_q: np.ndarray | None,
+    y_tr: np.ndarray,
+    inner_folds: np.ndarray | None,
+    *,
+    sample_weight: np.ndarray | None = None,
+    l1_ratio: float = 0.80,
+    allow_null: bool = True,
+    rao_W: np.ndarray | None = None,
+    rao_R: np.ndarray | None = None,
+    rao_wp: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    n_tr, p = X_tr.shape
+    w = np.ones(n_tr, dtype=np.float64) if sample_weight is None else np.maximum(sample_weight, 1e-12)
+    ws = float(np.sum(w))
+    y_mean = float((w @ y_tr) / ws)
+    n_q = 0 if X_q is None else X_q.shape[0]
+    if p == 0 or n_tr < 14 or float(np.std(y_tr)) < 1e-12:
+        return np.full(n_tr, y_mean), np.full(X_va.shape[0], y_mean), (np.full(n_q, y_mean) if X_q is not None else None)
+
+    is_rao = rao_W is not None and rao_R is not None
+    sc_init = (
+        _cate_rao_scores(X_tr, rao_W, rao_R, rao_wp, include_quad=False)
+        if is_rao
+        else (_univariate_t_scores(X_tr, y_tr, sample_weight=w) ** 2)
+    )
+    ad = _CanonicalFeatureAdapter(max_cols=256)
+    Xt_tr = ad.fit_transform(X_tr, scores=sc_init if p > 256 else None)
+    Xt_va = ad.transform(X_va)
+    Xt_q = ad.transform(X_q) if X_q is not None else None
+    uniq = np.unique(inner_folds) if inner_folds is not None else np.zeros(0, dtype=np.int64)
+    if len(uniq) < 2 or inner_folds is None:
+        return _fit_js_isis_ridge(Xt_tr, Xt_va, Xt_q, y_tr, w, c_thr=1.50, rao_W=rao_W, rao_R=rao_R, rao_wp=rao_wp)
+
+    cand_oof, cand_info = [], []
+    if allow_null:
+        cand_oof.append(np.full(n_tr, y_mean, dtype=np.float64))
+        cand_info.append(("null", None))
+    for c_thr in (1.35, 1.75):
+        oof_js = np.full(n_tr, np.nan, dtype=np.float64)
+        for ik in uniq:
+            itr, iva = inner_folds != ik, inner_folds == ik
+            _, oof_js[iva], _ = _fit_js_isis_ridge(
+                Xt_tr[itr],
+                Xt_tr[iva],
+                None,
+                y_tr[itr],
+                w[itr],
+                c_thr=c_thr,
+                rao_W=rao_W[itr] if is_rao else None,
+                rao_R=rao_R[itr] if is_rao else None,
+                rao_wp=rao_wp[itr] if (is_rao and rao_wp is not None) else None,
+            )
+        cand_oof.append(oof_js)
+        cand_info.append(("js_isis", c_thr))
+
+    if is_rao:
+        assert rao_W is not None and rao_R is not None
+        wp_u = np.ones(n_tr, dtype=np.float64) if rao_wp is None else rao_wp
+        w2_u = wp_u * (rao_W * rao_W)
+        ws_u, sw_u = max(float(np.sum(w2_u)), 1e-12), np.sqrt(wp_u)
+        xm_u, psi0_u = (w2_u @ Xt_tr) / ws_u, float(np.dot(wp_u * rao_W, rao_R) / ws_u)
+        Z_r, u_r = (Xt_tr - xm_u[None, :]) * (sw_u * rao_W)[:, None], sw_u * (rao_R - rao_W * psi0_u)
+        oof_us = np.full(n_tr, np.nan, dtype=np.float64)
+        for ik in uniq:
+            itr, iva = inner_folds != ik, inner_folds == ik
+            sel = _universal_screen_cols(
+                Xt_tr[itr],
+                _cate_rao_scores(Xt_tr[itr], rao_W[itr], rao_R[itr], wp_u[itr], include_quad=False),
+                mult=1.65,
+                min_k=3,
+                max_k=24,
+            )
+            ws_i = max(float(np.sum(w2_u[itr])), 1e-12)
+            xm_i = (w2_u[itr] @ Xt_tr[itr][:, sel]) / ws_i
+            psi_i = float(np.dot(wp_u[itr] * rao_W[itr], rao_R[itr]) / ws_i)
+            cb = _solve_ridge_system(
+                (Xt_tr[itr][:, sel] - xm_i[None, :]) * (sw_u[itr] * rao_W[itr])[:, None],
+                sw_u[itr] * (rao_R[itr] - rao_W[itr] * psi_i),
+                max(4.0 * (ws_i / max(int(np.sum(itr)), 1)), 0.02 * ws_i),
+            )
+            oof_us[iva] = psi_i + (Xt_tr[iva][:, sel] - xm_i[None, :]) @ cb
+        cand_oof.append(oof_us)
+        cand_info.append(("univ_sis", 1.65))
+        # Weighted orthogonal R-loss ElasticNet (Nie & Wager 2021) for high-dimensional sparsity
+        corr_max_r = float(np.max(np.abs((Xt_tr - xm_u[None, :]).T @ (wp_u * rao_W * (rao_R - rao_W * psi0_u))))) / max(ws_u * l1_ratio, 1e-12)
+        if corr_max_r >= 1e-10:
+            alpha_grid_r = corr_max_r * np.array([0.45, 0.20, 0.08], dtype=np.float64)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                models_r = {
+                    int(ik): ElasticNet(alpha=float(alpha_grid_r[0]), l1_ratio=l1_ratio, max_iter=400, tol=1e-4, warm_start=True)
+                    for ik in uniq
+                }
+                for alpha in alpha_grid_r:
+                    oof_en = np.full(n_tr, np.nan, dtype=np.float64)
+                    for ik in uniq:
+                        itr, iva = inner_folds != ik, inner_folds == ik
+                        en = models_r[int(ik)]
+                        en.alpha = float(alpha)
+                        en.fit(Xt_tr[itr], y_tr[itr], sample_weight=w[itr])
+                        oof_en[iva] = en.predict(Xt_tr[iva])
+                    cand_oof.append(oof_en)
+                    cand_info.append(("enet", float(alpha)))
+        w_blend = _solve_simplex_mse(
+            np.column_stack(cand_oof) * rao_W[:, None],
+            rao_R,
+            sample_weight=wp_u,
+            l2_reg=1e-4 * max(float(np.mean(w2_u)), 1e-4),
+        )
+    else:
+        xm_u = (w @ Xt_tr) / ws
+        corr_max = float(np.max(np.abs((Xt_tr - xm_u[None, :]).T @ (w * (y_tr - y_mean))))) / max(ws * l1_ratio, 1e-12)
+        if corr_max >= 1e-10:
+            alpha_grid = corr_max * np.array([0.45, 0.15], dtype=np.float64)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                models = {
+                    int(ik): ElasticNet(alpha=float(alpha_grid[0]), l1_ratio=l1_ratio, max_iter=400, tol=1e-4, warm_start=True)
+                    for ik in uniq
+                }
+                for alpha in alpha_grid:
+                    oof_en = np.full(n_tr, np.nan, dtype=np.float64)
+                    for ik in uniq:
+                        itr, iva = inner_folds != ik, inner_folds == ik
+                        en = models[int(ik)]
+                        en.alpha = float(alpha)
+                        en.fit(Xt_tr[itr], y_tr[itr], sample_weight=w[itr])
+                        oof_en[iva] = en.predict(Xt_tr[iva])
+                    cand_oof.append(oof_en)
+                    cand_info.append(("enet", float(alpha)))
+        w_blend = _solve_simplex_mse(np.column_stack(cand_oof), y_tr, sample_weight=w, l2_reg=1e-3)
+
+    pt_o = np.zeros(n_tr, dtype=np.float64)
+    pv_o = np.zeros(X_va.shape[0], dtype=np.float64)
+    pq_o = np.zeros(n_q, dtype=np.float64) if Xt_q is not None else None
+    for idx_c, (kind, cfg) in enumerate(cand_info):
+        wc = float(w_blend[idx_c])
+        if wc <= 1e-4:
+            continue
+        if kind == "null":
+            pt_o += wc * y_mean
+            pv_o += wc * y_mean
+            if pq_o is not None:
+                pq_o += wc * y_mean
+        elif kind == "js_isis":
+            pt, pv, pq = _fit_js_isis_ridge(
+                Xt_tr, Xt_va, Xt_q, y_tr, w, c_thr=float(cfg), rao_W=rao_W, rao_R=rao_R, rao_wp=rao_wp
+            )
+            pt_o += wc * pt
+            pv_o += wc * pv
+            if pq_o is not None and pq is not None:
+                pq_o += wc * pq
+        elif kind == "univ_sis":
+            assert rao_W is not None and rao_R is not None
+            sel = _universal_screen_cols(
+                Xt_tr, _cate_rao_scores(Xt_tr, rao_W, rao_R, wp_u, include_quad=False), mult=float(cfg), min_k=3, max_k=24
+            )
+            cb = _solve_ridge_system(Z_r[:, sel], u_r, max(4.0 * (ws_u / max(n_tr, 1)), 0.02 * ws_u))
+            pt_o += wc * (psi0_u + (Xt_tr[:, sel] - xm_u[sel][None, :]) @ cb)
+            pv_o += wc * (psi0_u + (Xt_va[:, sel] - xm_u[sel][None, :]) @ cb)
+            if pq_o is not None and Xt_q is not None:
+                pq_o += wc * (psi0_u + (Xt_q[:, sel] - xm_u[sel][None, :]) @ cb)
+        else:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                en_f = ElasticNet(alpha=float(cfg), l1_ratio=l1_ratio, max_iter=800, tol=1e-5).fit(
+                    Xt_tr, y_tr, sample_weight=w
+                )
+                pt_o += wc * np.asarray(en_f.predict(Xt_tr), dtype=np.float64)
+                pv_o += wc * np.asarray(en_f.predict(Xt_va), dtype=np.float64)
+                if pq_o is not None and Xt_q is not None:
+                    pq_o += wc * np.asarray(en_f.predict(Xt_q), dtype=np.float64)
+    return pt_o, pv_o, pq_o
+
+
+def _scan_2way_pairs(
+    X_tr: np.ndarray,
+    rel_scores: np.ndarray,
+    score_vec_tr: np.ndarray,
+    *,
+    max_scan: int = 32,
+    thr_mult: float = 1.5,
+    min_thr: float = 1.85,
+) -> tuple[np.ndarray, list[tuple[float, tuple[float, ...], tuple[float, ...], int, int]]]:
+    p = X_tr.shape[1]
+    keys = _canonical_col_keys(X_tr, sign_canonicalize=True)
+    if p > max_scan:
+        scan_idx = np.sort(
+            np.asarray(
+                sorted(range(p), key=lambda j: (-round(float(rel_scores[j]), 7), keys[j]))[:max_scan],
+                dtype=np.int64,
+            )
+        )
+    else:
+        scan_idx = np.arange(p, dtype=np.int64)
+    d_s = len(scan_idx)
+    if d_s < 2:
+        return scan_idx, []
+    thr = max(min_thr, math.sqrt(thr_mult * math.log(float(max(d_s * (d_s - 1) // 2, 2)))))
+    Xc = X_tr[:, scan_idx] - np.mean(X_tr[:, scan_idx], axis=0, keepdims=True)
+    wr = score_vec_tr - float(np.mean(score_vec_tr))
+    sk = [keys[int(idx)] for idx in scan_idx]
+    hits_all: list[tuple[float, tuple[float, ...], tuple[float, ...], int, int]] = []
+    for i in range(d_s - 1):
+        Pi = Xc[:, i : i + 1] * Xc[:, i + 1 :]
+        Pi -= np.mean(Pi, axis=0, keepdims=True)
+        prod = wr[:, None] * Pi
+        tvs = np.abs(np.sum(prod, axis=0)) / np.sqrt(np.sum(prod * prod, axis=0) + 1e-12)
+        for off in np.where(tvs >= thr)[0]:
+            j = i + 1 + int(off)
+            kp = (sk[i], sk[j]) if sk[i] <= sk[j] else (sk[j], sk[i])
+            hits_all.append((float(tvs[off]), kp[0], kp[1], i, j))
+    hits_all.sort(key=lambda t: (-round(t[0], 7), t[1], t[2]))
+    return scan_idx, hits_all
+
+
+def _scan_3way_triples(
+    X_tr: np.ndarray,
+    rel_scores: np.ndarray,
+    score_vec_tr: np.ndarray,
+    *,
+    max_scan: int = 16,
+    thr_mult: float = 2.0,
+    min_thr: float = 2.8,
+) -> tuple[np.ndarray, list[tuple[float, tuple[tuple[float, ...], ...], int, int, int]]]:
+    """General universal-threshold variance-stabilized order-3 interaction scanner (moderate p)."""
+    p = X_tr.shape[1]
+    if p < 3 or X_tr.shape[0] < 40:
+        return np.zeros(0, dtype=np.int64), []
+    keys = _canonical_col_keys(X_tr, sign_canonicalize=True)
+    if p > max_scan:
+        scan_idx = np.sort(
+            np.asarray(
+                sorted(range(p), key=lambda j: (-round(float(rel_scores[j]), 7), keys[j]))[:max_scan],
+                dtype=np.int64,
+            )
+        )
+    else:
+        scan_idx = np.arange(p, dtype=np.int64)
+    d_s = len(scan_idx)
+    n_triples = d_s * (d_s - 1) * (d_s - 2) // 6
+    if n_triples < 1:
+        return scan_idx, []
+    thr = max(min_thr, math.sqrt(thr_mult * math.log(float(max(n_triples, 2)))))
+    Xs = X_tr[:, scan_idx]
+    Xc = Xs - np.mean(Xs, axis=0, keepdims=True)
+    sd = np.maximum(np.std(Xc, axis=0, keepdims=True), 1e-8)
+    # Smooth C^inf odd variance-stabilization prevents cubic-product kurtosis explosion
+    Xt = np.tanh(Xc / sd)
+    wr = score_vec_tr - float(np.mean(score_vec_tr))
+    sk = [keys[int(idx)] for idx in scan_idx]
+    hits: list[tuple[float, tuple[tuple[float, ...], ...], int, int, int]] = []
+    for i in range(d_s - 2):
+        xi = Xt[:, i]
+        for j in range(i + 1, d_s - 1):
+            pij = xi * Xt[:, j]
+            P3 = pij[:, None] * Xt[:, j + 1 :]
+            P3 -= np.mean(P3, axis=0, keepdims=True)
+            prod = wr[:, None] * P3
+            tvs = np.abs(np.sum(prod, axis=0)) / np.sqrt(np.sum(prod * prod, axis=0) + 1e-12)
+            for off in np.where(tvs >= thr)[0]:
+                k = j + 1 + int(off)
+                kt = tuple(sorted((sk[i], sk[j], sk[k])))
+                hits.append((float(tvs[off]), kt, i, j, k))
+    hits.sort(key=lambda t: (-round(t[0], 7), t[1]))
+    return scan_idx, hits
+
+
+def _interaction_augmented_scores(
+    X_tr: np.ndarray,
+    marg_scores: np.ndarray,
+    score_vec_tr: np.ndarray,
+    *,
+    max_scan_2: int = 32,
+    include_3way: bool = True,
+) -> np.ndarray:
+    """Augment marginal scores with universal-threshold order-2 (and order-3) interaction t^2."""
+    aug = np.maximum(np.asarray(marg_scores, dtype=np.float64), 0.0).copy()
+    if X_tr.shape[1] < 2 or X_tr.shape[0] < 14:
+        return aug
+    scan2, hits2 = _scan_2way_pairs(X_tr, aug, score_vec_tr, max_scan=max_scan_2, thr_mult=1.6, min_thr=2.0)
+    for t_val, _, _, i, j in hits2:
+        t2 = t_val * t_val
+        for g in (int(scan2[i]), int(scan2[j])):
+            if t2 > aug[g]:
+                aug[g] = t2
+    if include_3way and 3 <= X_tr.shape[1] <= 24 and X_tr.shape[0] >= 50:
+        scan3, hits3 = _scan_3way_triples(X_tr, aug, score_vec_tr, max_scan=16, thr_mult=1.8, min_thr=2.8)
+        for t_val, _, i, j, k in hits3[:8]:
+            t2 = t_val * t_val
+            for g in (int(scan3[i]), int(scan3[j]), int(scan3[k])):
+                if t2 > aug[g]:
+                    aug[g] = t2
+    return aug
+
+
+def _build_pair_spline_blocks(
+    X_tr: np.ndarray,
+    X_va: np.ndarray,
+    X_q: np.ndarray | None,
+    score_vec_tr: np.ndarray,
+    rel_scores: np.ndarray,
+    *,
+    max_scan: int = 32,
+    max_lin: int = 20,
+    max_pairs: int = 20,
+    include_3way: bool = True,
+) -> tuple[_BlockBundle, _BlockBundle, _BlockBundle | None]:
+    """Build separate ('main', 'inter') blocks so joint block-ridge drops noisy main effects cleanly."""
+    n_tr, p = X_tr.shape
+    n_va = X_va.shape[0]
+    n_q = 0 if X_q is None else X_q.shape[0]
+    if p == 0:
+        b_tr = _BlockBundle({"main": np.zeros((n_tr, 0))}, {"main": []}, ("main",))
+        b_va = _BlockBundle({"main": np.zeros((n_va, 0))}, {"main": []}, ("main",))
+        b_q = _BlockBundle({"main": np.zeros((n_q, 0))}, {"main": []}, ("main",)) if X_q is not None else None
+        return b_tr, b_va, b_q
+    scan_idx, scored_p = _scan_2way_pairs(X_tr, rel_scores, score_vec_tr, max_scan=max_scan, thr_mult=1.5, min_thr=1.85)
+    Xs_tr = X_tr[:, scan_idx]
+    Xs_va = X_va[:, scan_idx]
+    Xs_q = X_q[:, scan_idx] if X_q is not None else None
+    d_s = Xs_tr.shape[1]
+
+    min_k_lin = max(4, int(round(20.0 / (1.0 + float(p) / 48.0))))
+    lin_global = _universal_screen_cols(X_tr, rel_scores, mult=1.5, min_k=min_k_lin, max_k=max_lin)
+    scan_pos = {int(c): i for i, c in enumerate(scan_idx)}
+    lin_idx = np.sort(np.asarray([scan_pos[int(c)] for c in lin_global if int(c) in scan_pos], dtype=np.int64))
+    if len(lin_idx) == 0:
+        lin_idx = np.arange(min(4, d_s), dtype=np.int64)
+
+    wr = score_vec_tr - float(np.mean(score_vec_tr))
+    is_bin, _ = _binary_col_mask(Xs_tr)
+    sp_tr, sp_va, sp_q = [], [], []
+    c_tr, c_va, c_q = [], [], []
+    for j in (int(j) for j in lin_idx if not is_bin[j]):
+        xt, xv = Xs_tr[:, j], Xs_va[:, j]
+        xq = Xs_q[:, j] if Xs_q is not None else None
+        at, av = np.abs(xt), np.abs(xv)
+        aq = np.abs(xq) if xq is not None else None
+        q67 = float(np.quantile(at, 0.67))
+        feats = [
+            (xt * xt, xv * xv, (xq * xq) if xq is not None else None),
+            (at, av, aq),
+            (np.maximum(at - q67, 0.0), np.maximum(av - q67, 0.0), np.maximum(aq - q67, 0.0) if aq is not None else None),
+        ]
+        for ft, fv, fq in feats:
+            mu, sd = float(np.mean(ft)), float(np.std(ft))
+            if sd > 1e-8:
+                c_tr.append(np.clip((ft - mu) / sd, -8.0, 8.0))
+                c_va.append(np.clip((fv - mu) / sd, -8.0, 8.0))
+                if fq is not None:
+                    c_q.append(np.clip((fq - mu) / sd, -8.0, 8.0))
+    if c_tr:
+        M_tr = np.column_stack(c_tr)
+        prod = wr[:, None] * M_tr
+        ts = np.abs(np.sum(prod, axis=0)) / np.sqrt(np.sum(prod * prod, axis=0) + 1e-12)
+        keep_sp = np.where(ts >= max(1.65, math.sqrt(1.6 * math.log(max(M_tr.shape[1], 2)))))[0]
+        if len(keep_sp) > 0:
+            ord_sp = keep_sp[np.argsort(-np.round(ts[keep_sp], 7), kind="mergesort")][:24]
+            sp_tr = [M_tr[:, ord_sp]]
+            sp_va = [np.column_stack(c_va)[:, ord_sp]]
+            if c_q:
+                sp_q = [np.column_stack(c_q)[:, ord_sp]]
+
+    pt_l, pv_l, pq_l = [], [], []
+    for _, _, _, i, j in scored_p[:max_pairs]:
+        pt = Xs_tr[:, i] * Xs_tr[:, j]
+        pv = Xs_va[:, i] * Xs_va[:, j]
+        mu, sd = float(np.mean(pt)), float(np.std(pt))
+        if sd > 1e-8:
+            pt_l.append(np.clip((pt - mu) / sd, -8.0, 8.0))
+            pv_l.append(np.clip((pv - mu) / sd, -8.0, 8.0))
+            if Xs_q is not None:
+                pq_l.append(np.clip((Xs_q[:, i] * Xs_q[:, j] - mu) / sd, -8.0, 8.0))
+
+    if include_3way and 3 <= p <= 24 and n_tr >= 50:
+        s3_idx, scored_3 = _scan_3way_triples(X_tr, rel_scores, score_vec_tr, max_scan=16, thr_mult=1.8, min_thr=2.8)
+        if scored_3:
+            X3_tr = X_tr[:, s3_idx]
+            X3_va = X_va[:, s3_idx]
+            X3_q = X_q[:, s3_idx] if X_q is not None else None
+            m3 = np.mean(X3_tr, axis=0, keepdims=True)
+            sd3 = np.maximum(np.std(X3_tr - m3, axis=0, keepdims=True), 1e-8)
+            X3_tr_t = np.tanh((X3_tr - m3) / sd3)
+            X3_va_t = np.tanh((X3_va - m3) / sd3)
+            X3_q_t = np.tanh((X3_q - m3) / sd3) if X3_q is not None else None
+            for _, _, i, j, k in scored_3[:8]:
+                p3t = X3_tr_t[:, i] * X3_tr_t[:, j] * X3_tr_t[:, k]
+                p3v = X3_va_t[:, i] * X3_va_t[:, j] * X3_va_t[:, k]
+                mu, sd = float(np.mean(p3t)), float(np.std(p3t))
+                if sd > 1e-8:
+                    pt_l.append(np.clip((p3t - mu) / sd, -8.0, 8.0))
+                    pv_l.append(np.clip((p3v - mu) / sd, -8.0, 8.0))
+                    if X3_q_t is not None:
+                        p3q = X3_q_t[:, i] * X3_q_t[:, j] * X3_q_t[:, k]
+                        pq_l.append(np.clip((p3q - mu) / sd, -8.0, 8.0))
+
+    main_tr = np.hstack([Xs_tr[:, lin_idx]] + sp_tr) if sp_tr else Xs_tr[:, lin_idx]
+    main_va = np.hstack([Xs_va[:, lin_idx]] + sp_va) if sp_va else Xs_va[:, lin_idx]
+    main_q = (np.hstack([Xs_q[:, lin_idx]] + sp_q) if sp_q else Xs_q[:, lin_idx]) if Xs_q is not None else None
+
+    if pt_l:
+        int_tr, int_va = np.column_stack(pt_l), np.column_stack(pv_l)
+        int_q = np.column_stack(pq_l) if pq_l else None
+        order = ("main", "inter")
+        b_tr = _BlockBundle({"main": main_tr, "inter": int_tr}, {"main": [], "inter": []}, order)
+        b_va = _BlockBundle({"main": main_va, "inter": int_va}, {"main": [], "inter": []}, order)
+        b_q = _BlockBundle({"main": main_q, "inter": int_q}, {"main": [], "inter": []}, order) if (main_q is not None and int_q is not None) else None
+    else:
+        order = ("main",)
+        b_tr = _BlockBundle({"main": main_tr}, {"main": []}, order)
+        b_va = _BlockBundle({"main": main_va}, {"main": []}, order)
+        b_q = _BlockBundle({"main": main_q}, {"main": []}, order) if main_q is not None else None
+    return b_tr, b_va, b_q
+
+
+def _fit_pair_spline_model(
+    X_tr: np.ndarray,
+    X_va: np.ndarray,
+    X_q: np.ndarray | None,
+    y_tr: np.ndarray,
+    inner_folds: np.ndarray | None,
+    *,
+    is_binary: bool,
+    sample_weight: np.ndarray | None = None,
+    rel_scores: np.ndarray | None = None,
+    score_vec_tr: np.ndarray | None = None,
+    allow_null: bool = True,
+    include_3way: bool = True,
+    swap_symmetrize: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    n_tr, p = X_tr.shape
+    w = np.ones(n_tr, dtype=np.float64) if sample_weight is None else np.maximum(sample_weight, 1e-12)
+    ym = float((w @ y_tr) / np.sum(w))
+    v = float(np.clip(ym, 1e-4, 1.0 - 1e-4)) if is_binary else ym
+    n_q = 0 if X_q is None else X_q.shape[0]
+    if p == 0 or n_tr < 14 or float(np.std(y_tr)) < 1e-12:
+        return np.full(n_tr, v), np.full(X_va.shape[0], v), (np.full(n_q, v) if X_q is not None else None)
+    r_sc = _marginal_relevance_scores(X_tr, y_tr) if rel_scores is None else rel_scores
+    sv = w * (y_tr - ym) if score_vec_tr is None else score_vec_tr
+    bf_t, bf_v, bf_q = _build_pair_spline_blocks(X_tr, X_va, X_q, sv, r_sc, include_3way=include_3way)
+    if bf_t.concat().shape[1] == 0:
+        return np.full(n_tr, v), np.full(X_va.shape[0], v), (np.full(n_q, v) if X_q is not None else None)
+    if is_binary:
+        jb_m = _fit_joint_block_ridge(bf_t, y_tr, allow_null_primary=True)
+        F_tr, lam_ref = jb_m.build_scaled_matrix(bf_t)
+        F_va, _ = jb_m.build_scaled_matrix(bf_v)
+        F_q = jb_m.build_scaled_matrix(bf_q)[0] if bf_q is not None else None
+        base = float(np.clip(lam_ref * 0.25, 0.2, 60.0))
+        grid = (base * 8.0, base * 2.0, base * 0.5, base * 0.15)
+
+        def _one(y_in: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+            b0, c = _fit_l2_logistic_cv(F_tr, y_in, inner_folds, lam_grid=grid)
+            pt = np.clip(expit(np.clip(b0 + F_tr @ c, -30.0, 30.0)), _EPS, 1.0 - _EPS)
+            pv = np.clip(expit(np.clip(b0 + F_va @ c, -30.0, 30.0)), _EPS, 1.0 - _EPS)
+            pq = np.clip(expit(np.clip(b0 + F_q @ c, -30.0, 30.0)), _EPS, 1.0 - _EPS) if F_q is not None else None
+            return pt, pv, pq
+
+        p1t, p1v, p1q = _one(y_tr)
+        if not swap_symmetrize:
+            return p1t, p1v, p1q
+        p0t, p0v, p0q = _one(1.0 - y_tr)
+        return (
+            0.5 * (p1t + (1.0 - p0t)),
+            0.5 * (p1v + (1.0 - p0v)),
+            (0.5 * (p1q + (1.0 - p0q)) if (p1q is not None and p0q is not None) else None),
+        )
+    jb_m = _fit_joint_block_ridge(bf_t, y_tr, sample_weight=w, allow_null_primary=allow_null)
+    return jb_m.predict(bf_t), jb_m.predict(bf_v), (jb_m.predict(bf_q) if bf_q is not None else None)
+
+
+class _ScalableNystromKernelMap:
+    """Adaptive Nystrom RBF or Poly2 kernel feature map (isotropic or ARD-weighted)."""
+
+    def __init__(self, kind: str = "rbf", gamma_scale: float = 1.0, max_rank: int = 36) -> None:
+        self.kind, self.gamma_scale, self.gamma = kind, float(gamma_scale), 1.0
+        self.max_rank = int(max_rank)
+        self.sqrt_w = np.zeros(0, dtype=np.float64)
+        self.L = np.zeros((0, 0), dtype=np.float64)
+        self.proj = np.zeros((0, 0), dtype=np.float64)
+
+    def _kmat(self, A: np.ndarray, B: np.ndarray) -> np.ndarray:
+        if self.kind == "poly2":
+            return (1.0 + A @ B.T) ** 2
+        d2 = np.maximum(
+            np.sum(A * A, axis=1, keepdims=True)
+            + np.sum(B * B, axis=1, keepdims=True).T
+            - 2.0 * (A @ B.T),
+            0.0,
+        )
+        return np.exp(-self.gamma * d2)
+
+    def fit_transform(self, X: np.ndarray, ard_weights: np.ndarray | None = None) -> np.ndarray:
+        n, p = X.shape
+        if p == 0 or n < 6:
+            self.proj = np.zeros((0, 0), dtype=np.float64)
+            return np.zeros((n, 0), dtype=np.float64)
+        w = np.full(p, 1.0 / p) if ard_weights is None else np.maximum(ard_weights, 0.0)
+        ws = float(np.sum(w))
+        self.sqrt_w = np.sqrt(w / ws if ws > 1e-12 else np.full(p, 1.0 / p))
+        Xw = X * self.sqrt_w[None, :]
+        m = min(n, min(128, max(40, int(math.ceil(3.0 * math.sqrt(n))))))
+        self.L = Xw[np.linspace(0, n - 1, m, dtype=np.int64)].copy()
+        if self.kind == "rbf":
+            a2 = np.sum(self.L * self.L, axis=1, keepdims=True)
+            d2 = np.maximum(a2 + a2.T - 2.0 * (self.L @ self.L.T), 0.0)
+            pos = d2[np.triu_indices(m, k=1)]
+            pos = pos[pos > 1e-10]
+            self.gamma = self.gamma_scale / max(float(np.median(pos)) if len(pos) else 1.0, 1e-4)
+        K_ll = self._kmat(self.L, self.L)
+        K_ll = 0.5 * (K_ll + K_ll.T)
+        K_ll[np.diag_indices_from(K_ll)] += 1e-6
+        ev, U = np.linalg.eigh(K_ll)
+        ord_e = np.argsort(ev)[::-1]
+        ev, U = ev[ord_e], U[:, ord_e]
+        keep = ev > max(1e-6 * float(ev[0]), 1e-10)
+        ev, U = ev[keep][: self.max_rank], U[:, keep][:, : self.max_rank]
+        for j in range(U.shape[1]):
+            if U[int(np.argmax(np.abs(U[:, j]))), j] < 0:
+                U[:, j] *= -1.0
+        self.proj = U / np.sqrt(ev)[None, :]
+        return self._kmat(Xw, self.L) @ self.proj
+
+    def transform(self, X: np.ndarray) -> np.ndarray:
+        if self.proj.shape[1] == 0:
+            return np.zeros((X.shape[0], 0), dtype=np.float64)
+        return self._kmat(X * self.sqrt_w[None, :], self.L) @ self.proj
+
+
+def _fit_nystrom_kernel_model(
+    X_tr: np.ndarray,
+    X_va: np.ndarray,
+    X_q: np.ndarray | None,
+    y_tr: np.ndarray,
+    inner_folds: np.ndarray | None,
+    *,
+    is_binary: bool,
+    sample_weight: np.ndarray | None = None,
+    ard_scores: np.ndarray | None = None,
+    isotropic: bool = False,
+    allow_null: bool = True,
+    swap_symmetrize: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Nystrom kernel model: ARD-RBF+Poly2 (screened) OR unscreened multi-scale Isotropic RBF."""
+    n_tr, p = X_tr.shape
+    w = np.ones(n_tr, dtype=np.float64) if sample_weight is None else np.maximum(sample_weight, 1e-12)
+    ym = float((w @ y_tr) / np.sum(w))
+    v = float(np.clip(ym, 1e-4, 1.0 - 1e-4)) if is_binary else ym
+    n_q = 0 if X_q is None else X_q.shape[0]
+    if p == 0 or n_tr < 14 or float(np.std(y_tr)) < 1e-12:
+        return np.full(n_tr, v), np.full(X_va.shape[0], v), (np.full(n_q, v) if X_q is not None else None)
+
+    def _sc(Zt: np.ndarray, Zv: np.ndarray, Zq: np.ndarray | None) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+        rms = max(float(np.sqrt(np.mean(Zt * Zt))), 1e-8) if Zt.shape[1] else 1.0
+        return Zt / rms, Zv / rms, (Zq / rms if Zq is not None else None)
+
+    if isotropic:
+        k1 = _ScalableNystromKernelMap("rbf", gamma_scale=0.5, max_rank=36)
+        k2 = _ScalableNystromKernelMap("rbf", gamma_scale=2.0, max_rank=36)
+        Z1_t, Z2_t = k1.fit_transform(X_tr, None), k2.fit_transform(X_tr, None)
+        Z1_t, Z1_v, Z1_q = _sc(Z1_t, k1.transform(X_va), k1.transform(X_q) if X_q is not None else None)
+        Z2_t, Z2_v, Z2_q = _sc(Z2_t, k2.transform(X_va), k2.transform(X_q) if X_q is not None else None)
+        b_tr_d = {nm: M for nm, M in (("k1", Z1_t), ("k2", Z2_t)) if M.shape[1] > 0}
+        b_va_d = {nm: M for nm, M in (("k1", Z1_v), ("k2", Z2_v)) if nm in b_tr_d}
+        b_q_d = {nm: M for nm, M in (("k1", Z1_q), ("k2", Z2_q)) if nm in b_tr_d and M is not None} if X_q is not None else None
+    else:
+        ard_w = _smooth_ard_weights(_marginal_relevance_scores(X_tr, y_tr) if ard_scores is None else ard_scores)
+        k1 = _ScalableNystromKernelMap("rbf", gamma_scale=1.0, max_rank=32)
+        k2 = _ScalableNystromKernelMap("rbf", gamma_scale=3.0, max_rank=32)
+        k3 = _ScalableNystromKernelMap("poly2", max_rank=24)
+        Z1_t, Z2_t, Z3_t = k1.fit_transform(X_tr, ard_w), k2.fit_transform(X_tr, ard_w), k3.fit_transform(X_tr, ard_w)
+        Z1_t, Z1_v, Z1_q = _sc(Z1_t, k1.transform(X_va), k1.transform(X_q) if X_q is not None else None)
+        Z2_t, Z2_v, Z2_q = _sc(Z2_t, k2.transform(X_va), k2.transform(X_q) if X_q is not None else None)
+        Z3_t, Z3_v, Z3_q = _sc(Z3_t, k3.transform(X_va), k3.transform(X_q) if X_q is not None else None)
+        b_tr_d = {nm: M for nm, M in (("rbf1", Z1_t), ("rbf3", Z2_t), ("poly2", Z3_t)) if M.shape[1] > 0}
+        b_va_d = {nm: M for nm, M in (("rbf1", Z1_v), ("rbf3", Z2_v), ("poly2", Z3_v)) if nm in b_tr_d}
+        b_q_d = {nm: M for nm, M in (("rbf1", Z1_q), ("rbf3", Z2_q), ("poly2", Z3_q)) if nm in b_tr_d and M is not None} if X_q is not None else None
+
+    if not b_tr_d:
+        return np.full(n_tr, v), np.full(X_va.shape[0], v), (np.full(n_q, v) if X_q is not None else None)
+    k_ord = tuple(b_tr_d.keys())
+    empty_n = {nm: [] for nm in k_ord}
+    bf_kt = _BlockBundle(b_tr_d, empty_n, k_ord)
+    bf_kv = _BlockBundle(b_va_d, empty_n, k_ord)
+    bf_kq = _BlockBundle(b_q_d, empty_n, k_ord) if b_q_d is not None else None
+
+    if is_binary:
+        jb_k = _fit_joint_block_ridge(bf_kt, y_tr, allow_null_primary=True)
+        Phi_t, lam_ref = jb_k.build_scaled_matrix(bf_kt)
+        Phi_v, _ = jb_k.build_scaled_matrix(bf_kv)
+        Phi_q = jb_k.build_scaled_matrix(bf_kq)[0] if bf_kq is not None else None
+        base = float(np.clip(lam_ref * 0.25, 0.2, 60.0))
+        grid = (base * 8.0, base * 2.0, base * 0.5, base * 0.15)
+        in_f2 = (inner_folds % 2) if inner_folds is not None else None
+
+        def _one(y_in: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+            b0, c = _fit_l2_logistic_cv(Phi_t, y_in, in_f2, lam_grid=grid)
+            pt = np.clip(expit(np.clip(b0 + Phi_t @ c, -30.0, 30.0)), _EPS, 1.0 - _EPS)
+            pv = np.clip(expit(np.clip(b0 + Phi_v @ c, -30.0, 30.0)), _EPS, 1.0 - _EPS)
+            pq = np.clip(expit(np.clip(b0 + Phi_q @ c, -30.0, 30.0)), _EPS, 1.0 - _EPS) if Phi_q is not None else None
+            return pt, pv, pq
+
+        p1t, p1v, p1q = _one(y_tr)
+        if not swap_symmetrize:
+            return p1t, p1v, p1q
+        p0t, p0v, p0q = _one(1.0 - y_tr)
+        return (
+            0.5 * (p1t + (1.0 - p0t)),
+            0.5 * (p1v + (1.0 - p0v)),
+            (0.5 * (p1q + (1.0 - p0q)) if (p1q is not None and p0q is not None) else None),
+        )
+
+    jb_k = _fit_joint_block_ridge(bf_kt, y_tr, sample_weight=w, allow_null_primary=allow_null)
+    return jb_k.predict(bf_kt), jb_k.predict(bf_kv), (jb_k.predict(bf_kq) if bf_kq is not None else None)
+
+
+def _fit_extratrees_binary(
+    X_tr: np.ndarray,
+    X_va: np.ndarray,
+    X_q: np.ndarray | None,
+    y_tr: np.ndarray,
+    *,
+    scores: np.ndarray | None = None,
+    n_estimators: int = 40,
+    max_depth: int = 6,
+    seed: int = 0,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Canonicalized ExtraTreesClassifier (100% unscreened for p <= 64; Gini is swap-symmetric)."""
+    n_tr, p = X_tr.shape
+    pb = float(np.clip(np.mean(y_tr), 1e-4, 1.0 - 1e-4))
+    n_q = 0 if X_q is None else X_q.shape[0]
+    msl = max(4, int(round(3.0 + 0.35 * math.sqrt(max(n_tr, 1)))))
+    if p == 0 or n_tr < max(16, 2 * msl) or float(np.std(y_tr)) < 1e-12:
+        return np.full(X_va.shape[0], pb), (np.full(n_q, pb) if X_q is not None else None)
+
+    ad = _CanonicalFeatureAdapter(max_cols=64)
+    Xt_tr = ad.fit_transform(X_tr, scores=scores if p > 64 else None)
+    Xt_va = ad.transform(X_va)
+    Xt_q = ad.transform(X_q) if X_q is not None else None
+    yi = (y_tr > 0.5).astype(np.int64)
+    if np.unique(yi).size < 2:
+        return np.full(X_va.shape[0], pb), (np.full(n_q, pb) if Xt_q is not None else None)
+    clf = ExtraTreesClassifier(
+        n_estimators=n_estimators,
+        max_depth=max_depth,
+        min_samples_leaf=msl,
+        max_features="sqrt" if Xt_tr.shape[1] > 16 else 0.75,
+        n_jobs=1,
+        random_state=seed,
+    ).fit(Xt_tr, yi)
+    pv = np.clip(clf.predict_proba(Xt_va)[:, 1], _EPS, 1.0 - _EPS)
+    pq = np.clip(clf.predict_proba(Xt_q)[:, 1], _EPS, 1.0 - _EPS) if Xt_q is not None else None
+    return pv, pq
+
+
+def _fit_extratrees_reg(
+    X_tr: np.ndarray,
+    X_va: np.ndarray,
+    X_q: np.ndarray | None,
+    y_tr: np.ndarray,
+    *,
+    sample_weight: np.ndarray | None = None,
+    scores: np.ndarray | None = None,
+    n_estimators: int = 40,
+    max_depth: int = 6,
+    seed: int = 0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Canonicalized ExtraTreesRegressor (100% unscreened for p <= 64; exact anti-symmetry)."""
+    n_tr, p = X_tr.shape
+    w = np.ones(n_tr, dtype=np.float64) if sample_weight is None else np.maximum(sample_weight, 1e-12)
+    w = w / max(float(np.mean(w)), 1e-12)
+    ym = float((w @ y_tr) / np.sum(w))
+    n_q = 0 if X_q is None else X_q.shape[0]
+    msl = max(4, int(round(3.0 + 0.35 * math.sqrt(max(n_tr, 1)))))
+    if p == 0 or n_tr < max(16, 2 * msl) or float(np.std(y_tr)) < 1e-12:
+        return np.full(n_tr, ym), np.full(X_va.shape[0], ym), (np.full(n_q, ym) if X_q is not None else None)
+
+    ad = _CanonicalFeatureAdapter(max_cols=64)
+    Xt_tr = ad.fit_transform(X_tr, scores=scores if p > 64 else None)
+    Xt_va = ad.transform(X_va)
+    Xt_q = ad.transform(X_q) if X_q is not None else None
+    reg = ExtraTreesRegressor(
+        n_estimators=n_estimators,
+        max_depth=max_depth,
+        min_samples_leaf=msl,
+        max_features="sqrt" if Xt_tr.shape[1] > 16 else 0.75,
+        n_jobs=1,
+        random_state=seed,
+    ).fit(Xt_tr, y_tr, sample_weight=w)
+    pt = np.asarray(reg.predict(Xt_tr), dtype=np.float64)
+    pv = np.asarray(reg.predict(Xt_va), dtype=np.float64)
+    pq = np.asarray(reg.predict(Xt_q), dtype=np.float64) if Xt_q is not None else None
+    return pt, pv, pq
+
+
+def _fit_lgb_binary(
+    X_tr: np.ndarray,
+    X_va: np.ndarray,
+    X_q: np.ndarray | None,
+    y_tr: np.ndarray,
+    *,
+    n_estimators: int = 55,
+    seed: int = 0,
+    swap_symmetrize: bool = False,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    n_tr, p = X_tr.shape
+    pb = float(np.clip(np.mean(y_tr), 1e-4, 1.0 - 1e-4))
+    mc = max(5, int(round(4.0 + 0.75 * math.sqrt(max(n_tr, 1)))))
+    n_q = 0 if X_q is None else X_q.shape[0]
+    if p == 0 or n_tr < max(20, 2 * mc) or float(np.std(y_tr)) < 1e-12:
+        return np.full(X_va.shape[0], pb), (np.full(n_q, pb) if X_q is not None else None)
+    reg_lam = 3.0 + 12.0 / math.sqrt(max(n_tr / 100.0, 0.25))
+
+    def _one(y_in: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+        yi = (y_in > 0.5).astype(np.int64)
+        if np.unique(yi).size < 2:
+            p0 = float(np.clip(np.mean(y_in), 1e-4, 1.0 - 1e-4))
+            return np.full(X_va.shape[0], p0), (np.full(n_q, p0) if X_q is not None else None)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            clf = lgb.LGBMClassifier(
+                objective="binary",
+                n_estimators=n_estimators,
+                max_depth=3,
+                num_leaves=7,
+                learning_rate=0.05,
+                min_child_samples=mc,
+                reg_lambda=reg_lam,
+                reg_alpha=0.25,
+                deterministic=True,
+                force_col_wise=True,
+                n_jobs=1,
+                random_state=seed,
+                verbose=-1,
+            ).fit(X_tr, yi)
+            pv = np.clip(clf.predict_proba(X_va)[:, 1], _EPS, 1.0 - _EPS)
+            pq = np.clip(clf.predict_proba(X_q)[:, 1], _EPS, 1.0 - _EPS) if X_q is not None else None
+            return pv, pq
+
+    p1v, p1q = _one(y_tr)
+    if not swap_symmetrize:
+        return p1v, p1q
+    p0v, p0q = _one(1.0 - y_tr)
+    return 0.5 * (p1v + (1.0 - p0v)), (0.5 * (p1q + (1.0 - p0q)) if (p1q is not None and p0q is not None) else None)
+
+
+def _fit_lgb_reg(
+    X_tr: np.ndarray,
+    X_va: np.ndarray,
+    X_q: np.ndarray | None,
+    y_tr: np.ndarray,
+    *,
+    sample_weight: np.ndarray | None = None,
+    objective: str = "regression",
+    huber_alpha: float = 1.35,
+    is_cate: bool = False,
+    n_estimators: int | None = None,
+    seed: int = 0,
+    anti_symmetrize: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    n_tr, p = X_tr.shape
+    w = np.ones(n_tr, dtype=np.float64) if sample_weight is None else np.maximum(sample_weight, 1e-12)
+    w = w / max(float(np.mean(w)), 1e-12)
+    ym = float((w @ y_tr) / np.sum(w))
+    mc = max(5, int(round((5.0 if is_cate else 4.0) + 0.75 * math.sqrt(max(n_tr, 1)))))
+    n_q = 0 if X_q is None else X_q.shape[0]
+    if p == 0 or n_tr < max(20, 2 * mc) or float(np.std(y_tr)) < 1e-12:
+        return np.full(n_tr, ym), np.full(X_va.shape[0], ym), (np.full(n_q, ym) if X_q is not None else None)
+    reg_lam = (
+        (8.0 + 20.0 / math.sqrt(max(n_tr / 100.0, 0.25)))
+        if is_cate
+        else (3.0 + 12.0 / math.sqrt(max(n_tr / 100.0, 0.25)))
+    )
+    n_est = (45 if is_cate else 60) if n_estimators is None else int(n_estimators)
+
+    def _one(y_in: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+        kw: dict[str, Any] = dict(
+            objective=objective,
+            n_estimators=n_est,
+            max_depth=3,
+            num_leaves=6 if is_cate else 7,
+            learning_rate=0.05,
+            min_child_samples=mc,
+            reg_lambda=reg_lam,
+            reg_alpha=0.30 if is_cate else 0.20,
+            deterministic=True,
+            force_col_wise=True,
+            n_jobs=1,
+            random_state=seed,
+            verbose=-1,
+        )
+        if objective == "huber":
+            kw["alpha"] = max(float(huber_alpha), 1e-3)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            reg = lgb.LGBMRegressor(**kw).fit(X_tr, y_in, sample_weight=w)
+            pt = np.asarray(reg.predict(X_tr), dtype=np.float64)
+            pv = np.asarray(reg.predict(X_va), dtype=np.float64)
+            pq = np.asarray(reg.predict(X_q), dtype=np.float64) if X_q is not None else None
+            return pt, pv, pq
+
+    tp, vp, qp = _one(y_tr)
+    if not anti_symmetrize:
+        return tp, vp, qp
+    tn, vn, qn = _one(-y_tr)
+    return 0.5 * (tp - tn), 0.5 * (vp - vn), (0.5 * (qp - qn) if (qp is not None and qn is not None) else None)
+
+
+def _mean_recenter_huber(
+    y_tr: np.ndarray,
+    p_tr: np.ndarray,
+    p_va: np.ndarray,
+    p_q: np.ndarray | None,
+    Xa_tr: np.ndarray,
+    Xa_va: np.ndarray,
+    Xa_q: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """2-step fold-local mean recentering restoring E[Y|X] under skew or outliers."""
+    r_tr = y_tr - p_tr
+    d0 = float(np.mean(r_tr))
+    if len(r_tr) < 24:
+        return p_va + d0, (p_q + d0 if p_q is not None else None)
+    abs_r, med_r, d_aux = np.abs(r_tr), max(float(np.median(np.abs(r_tr))), 1e-4), min(Xa_tr.shape[1], 4)
+
+    def _mk_s(p: np.ndarray, Xa: np.ndarray) -> np.ndarray:
+        return np.column_stack([np.abs(p)] + ([Xa[:, :d_aux] ** 2] if d_aux else []))
+
+    S_t, S_v = _mk_s(p_tr, Xa_tr), _mk_s(p_va, Xa_va)
+    b0_s, w_s, _, _, _, _ = _fit_ridge_loocv_single(S_t, abs_r, allow_null=True, n_grid=9)
+    s_t = np.maximum(b0_s + S_t @ w_s, 0.1 * med_r)
+    s_v = np.maximum(b0_s + S_v @ w_s, 0.1 * med_r)
+    if float(np.std(s_t)) > 1e-6:
+        b0_d, w_d, lam_d, _, _, _ = _fit_ridge_loocv_single(s_t[:, None], r_tr, allow_null=True, n_grid=11)
+        if np.isfinite(lam_d):
+            pv_out = p_va + b0_d + s_v * w_d[0]
+            pq_out = None
+            if p_q is not None and Xa_q is not None:
+                s_q = np.maximum(b0_s + _mk_s(p_q, Xa_q) @ w_s, 0.1 * med_r)
+                pq_out = p_q + b0_d + s_q * w_d[0]
+            return pv_out, pq_out
+    return p_va + d0, (p_q + d0 if p_q is not None else None)
+
+
+def _fit_huber_cv_core(
+    X_tr: np.ndarray,
+    y_tr: np.ndarray,
+    inner_folds: np.ndarray | None,
+    alpha_grid: tuple[float, ...],
+    *,
+    fit_intercept: bool,
+) -> HuberRegressor | None:
+    best_a = alpha_grid[len(alpha_grid) // 2]
+
+    def _one(Xi: np.ndarray, yi: np.ndarray, av: float, it: int, tol: float) -> HuberRegressor | None:
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                hr = HuberRegressor(
+                    epsilon=1.35, alpha=float(av), fit_intercept=fit_intercept, max_iter=it, tol=tol
+                ).fit(Xi, yi)
+            return hr if (np.all(np.isfinite(hr.coef_)) and np.isfinite(hr.intercept_)) else None
+        except Exception:
+            return None
+
+    if inner_folds is not None and len(y_tr) >= 24:
+        cv_f = inner_folds % 2
+        uniq = np.unique(cv_f)
+        if len(uniq) >= 2:
+            best_l, delta_e = float("inf"), 1.35 * _robust_spread(y_tr)
+            for av in alpha_grid:
+                oof = np.full(len(y_tr), np.nan, dtype=np.float64)
+                ok = True
+                for ik in uniq:
+                    itr, iva = cv_f != ik, cv_f == ik
+                    hr = _one(X_tr[itr], y_tr[itr], av, 80, 1e-4)
+                    if hr is None:
+                        ok = False
+                        break
+                    oof[iva] = hr.predict(X_tr[iva])
+                if ok and np.all(np.isfinite(oof)):
+                    r = np.abs(y_tr - oof)
+                    hl = float(np.mean(np.where(r <= delta_e, 0.5 * r * r, delta_e * (r - 0.5 * delta_e))))
+                    if hl < best_l:
+                        best_l, best_a = hl, av
+    return _one(X_tr, y_tr, best_a, 180, 1e-5)
+
+
+def _fit_mr_huber_linear(
+    jb_m: ExactJointBlockRidgeModel,
+    bf_tr: _BlockBundle,
+    bf_va: _BlockBundle,
+    bf_q: _BlockBundle | None,
+    y_tr: np.ndarray,
+    inner_folds: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    X_tr_s, lam_ref = jb_m.build_scaled_matrix(bf_tr)
+    X_va_s, _ = jb_m.build_scaled_matrix(bf_va)
+    X_q_s = jb_m.build_scaled_matrix(bf_q)[0] if bf_q is not None else None
+    n_tr, p = X_tr_s.shape
+    ym = float(np.mean(y_tr))
+    n_q = 0 if bf_q is None else bf_q.n_rows
+    if p == 0 or n_tr < 16 or float(np.std(y_tr)) < 1e-12:
+        return np.full(bf_va.n_rows, ym), (np.full(n_q, ym) if bf_q is not None else None)
+    ad = _CanonicalFeatureAdapter(max_cols=min(p, 96))
+    Xu_tr = ad.fit_transform(X_tr_s, scores=_univariate_t_scores(X_tr_s, y_tr) if p > 96 else None)
+    Xu_va = ad.transform(X_va_s)
+    Xu_q = ad.transform(X_q_s) if X_q_s is not None else None
+    ba = float(np.clip(lam_ref, 0.2, 80.0))
+    hr = _fit_huber_cv_core(Xu_tr, y_tr, inner_folds, (ba * 4.0, ba, ba * 0.25), fit_intercept=True)
+    if hr is None:
+        return jb_m.predict(bf_va), (jb_m.predict(bf_q) if bf_q is not None else None)
+    pt = np.asarray(hr.predict(Xu_tr), dtype=np.float64)
+    pv = np.asarray(hr.predict(Xu_va), dtype=np.float64)
+    pq = np.asarray(hr.predict(Xu_q), dtype=np.float64) if Xu_q is not None else None
+    return _mean_recenter_huber(y_tr, pt, pv, pq, Xu_tr, Xu_va, Xu_q)
+
+
+def _fit_mr_huber_lgb(
+    X_tr: np.ndarray,
+    X_va: np.ndarray,
+    X_q: np.ndarray | None,
+    y_tr: np.ndarray,
+    *,
+    n_estimators: int = 55,
+    seed: int = 0,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    pt, pv, pq = _fit_lgb_reg(
+        X_tr, X_va, X_q, y_tr, objective="huber", huber_alpha=1.35 * _robust_spread(y_tr),
+        n_estimators=n_estimators, seed=seed,
+    )
+    return _mean_recenter_huber(y_tr, pt, pv, pq, X_tr, X_va, X_q)
+
+
+def _fit_huber_r_learner(
+    jb_r: ExactJointBlockRidgeModel,
+    bf_tr: _BlockBundle,
+    bf_va: _BlockBundle,
+    bf_q: _BlockBundle | None,
+    W_tr: np.ndarray,
+    R_tr: np.ndarray,
+    inner_folds: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    X_tr_s, lam_ref = jb_r.build_scaled_matrix(bf_tr)
+    X_va_s, _ = jb_r.build_scaled_matrix(bf_va)
+    X_q_s = jb_r.build_scaled_matrix(bf_q)[0] if bf_q is not None else None
+    n_tr, p = X_tr_s.shape
+    w2s = float(np.sum(W_tr * W_tr))
+    n_q = 0 if bf_q is None else bf_q.n_rows
+    if p == 0 or n_tr < 20 or w2s < 1e-10:
+        return np.zeros(n_tr), np.zeros(bf_va.n_rows), (np.zeros(n_q) if bf_q is not None else None)
+    psi_r = float(np.dot(W_tr, R_tr) / w2s)
+    ad = _CanonicalFeatureAdapter(max_cols=min(p, 32))
+    Xu_tr = ad.fit_transform(X_tr_s, scores=_cate_rao_scores(X_tr_s, W_tr, R_tr) if p > 32 else None)
+    Xu_va = ad.transform(X_va_s)
+    Xu_q = ad.transform(X_q_s) if X_q_s is not None else None
+    ba = float(np.clip(max(lam_ref, 2.0), 2.0, 100.0))
+    hr = _fit_huber_cv_core(
+        Xu_tr * W_tr[:, None], R_tr - W_tr * psi_r, inner_folds, (ba * 4.0, ba, ba * 0.25), fit_intercept=False
+    )
+    if hr is None:
+        return jb_r.predict(bf_tr), jb_r.predict(bf_va), (jb_r.predict(bf_q) if bf_q is not None else None)
+    c = np.asarray(hr.coef_, dtype=np.float64)
+    return psi_r + Xu_tr @ c, psi_r + Xu_va @ c, (psi_r + Xu_q @ c if Xu_q is not None else None)
+
+
+# ---------------------------------------------------------------------------
+# 5. Convex Simplex Stacking, Fold-Local Platt Calibration & Cadence Weights
+# ---------------------------------------------------------------------------
+
+
+def _solve_simplex_slsqp(k: int, obj_fn: Any) -> np.ndarray:
+    if k <= 1:
+        return np.array([1.0], dtype=np.float64)
+    w0 = np.full(k, 1.0 / k, dtype=np.float64)
+    res = minimize(
+        obj_fn,
+        w0,
+        jac=True,
+        method="SLSQP",
+        bounds=[(0.0, 1.0)] * k,
+        constraints=[{"type": "eq", "fun": lambda x: float(np.sum(x) - 1.0), "jac": lambda x: np.ones(k)}],
+        options={"ftol": 1e-11, "maxiter": 200},
+    )
+    w_hat = np.clip(res.x if res.success and np.all(np.isfinite(res.x)) else w0, 0.0, 1.0)
+    s = float(np.sum(w_hat))
+    return w_hat / s if s > 1e-12 else w0
+
+
+def _solve_simplex_mse(
+    P: np.ndarray,
+    y: np.ndarray,
+    sample_weight: np.ndarray | None = None,
+    l2_reg: float = 1e-4,
+    penalize_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    w_obs = np.ones(len(y), dtype=np.float64) if sample_weight is None else np.maximum(sample_weight, 1e-12)
+    sw = np.sqrt(w_obs / max(float(np.sum(w_obs)), 1e-12))
+    Pw, yw = P * sw[:, None], y * sw
+    pm = np.ones(P.shape[1], dtype=np.float64) if penalize_mask is None else np.asarray(penalize_mask, dtype=np.float64)
+
+    def obj(w: np.ndarray) -> tuple[float, np.ndarray]:
+        d = Pw @ w - yw
+        pw = pm * w
+        return 0.5 * float(np.dot(d, d)) + 0.5 * l2_reg * float(np.dot(w, pw)), Pw.T @ d + l2_reg * pw
+
+    return _solve_simplex_slsqp(P.shape[1], obj)
+
+
+def _solve_simplex_logloss(P: np.ndarray, y: np.ndarray, l2_reg: float = 1e-4) -> np.ndarray:
+    n, k = P.shape
+    Pc, y_f = np.clip(P, _EPS, 1.0 - _EPS), np.asarray(y, dtype=np.float64)
+
+    def obj(w: np.ndarray) -> tuple[float, np.ndarray]:
+        p = np.clip(Pc @ w, _EPS, 1.0 - _EPS)
+        loss = -float(np.mean(y_f * np.log(p) + (1.0 - y_f) * np.log1p(-p))) + 0.5 * l2_reg * float(np.dot(w, w))
+        return loss, Pc.T @ (-(y_f / p - (1.0 - y_f) / (1.0 - p)) / n) + l2_reg * w
+
+    return _solve_simplex_slsqp(k, obj)
+
+
+def _fit_simplex_weights(
+    P: np.ndarray, y: np.ndarray, *, is_binary: bool, l2_reg: float = 1e-4
+) -> np.ndarray:
+    k = P.shape[1]
+    if k <= 1 or len(y) < 8:
+        return np.full(k, 1.0 / max(k, 1), dtype=np.float64)
+    if is_binary:
+        if float(np.std(y)) < 1e-12:
+            return np.full(k, 1.0 / k, dtype=np.float64)
+        return _solve_simplex_logloss(P, y, l2_reg=l2_reg)
+    return _solve_simplex_mse(P, y, l2_reg=l2_reg)
+
+
+def _fit_platt_params(z: np.ndarray, y: np.ndarray) -> tuple[float, float]:
+    def obj(par: np.ndarray) -> tuple[float, np.ndarray]:
+        a, b = float(par[0]), float(par[1])
+        eta = np.clip(a + b * z, -25.0, 25.0)
+        diff = (expit(eta) - y) / max(len(y), 1)
+        loss = float(np.mean(np.logaddexp(0.0, eta) - y * eta)) + 1e-4 * (a * a + (b - 1.0) ** 2)
+        grad = np.array([float(np.sum(diff)) + 2e-4 * a, float(np.dot(diff, z)) + 2e-4 * (b - 1.0)])
+        return loss, grad
+
+    res = minimize(obj, np.array([0.0, 1.0]), jac=True, method="L-BFGS-B", bounds=[(-4.0, 4.0), (0.25, 3.0)])
+    return (float(res.x[0]), float(res.x[1])) if res.success else (0.0, 1.0)
+
+
+def _fit_inner_platt_gate(
+    p_in: np.ndarray, y_tr: np.ndarray, in_folds: np.ndarray, eta_clip: float
+) -> tuple[bool, float, float, np.ndarray]:
+    """Strictly inside-tr inner-CV Platt calibration gate (never touches outer va)."""
+    if len(y_tr) < 30 or min(int(np.sum(y_tr > 0.5)), int(np.sum(y_tr <= 0.5))) < 10:
+        return False, 0.0, 1.0, np.clip(p_in, eta_clip, 1.0 - eta_clip)
+    z_in = logit(np.clip(p_in, 1e-5, 1.0 - 1e-5))
+    if float(np.std(z_in)) < 1e-5:
+        return False, 0.0, 1.0, np.clip(p_in, eta_clip, 1.0 - eta_clip)
+    uniq = np.unique(in_folds)
+    if len(uniq) < 2:
+        return False, 0.0, 1.0, np.clip(p_in, eta_clip, 1.0 - eta_clip)
+    cal_in = np.full(len(y_tr), np.nan, dtype=np.float64)
+    for m in uniq:
+        itr, iva = in_folds != m, in_folds == m
+        if float(np.std(y_tr[itr])) < 1e-12:
+            cal_in[iva] = p_in[iva]
+        else:
+            am, bm = _fit_platt_params(z_in[itr], y_tr[itr])
+            cal_in[iva] = expit(np.clip(am + bm * z_in[iva], -25.0, 25.0))
+    pr = np.clip(p_in, eta_clip, 1.0 - eta_clip)
+    pc = np.clip(cal_in, eta_clip, 1.0 - eta_clip)
+    if _logloss(y_tr, pc) < _logloss(y_tr, pr) - 1e-4:
+        a_f, b_f = _fit_platt_params(z_in, y_tr)
+        return True, a_f, b_f, pc
+    return False, 0.0, 1.0, pr
+
+
+def _outcome_adaptive_cadence_weights(
+    bf_tr: _BlockBundle, A_tr: np.ndarray, y_surr_tr: np.ndarray
+) -> np.ndarray | None:
+    """Shortreed-Ertefaie outcome-adaptive weights suppressing pure cadence instruments."""
+    if "cadence" not in bf_tr.blocks or len(bf_tr.block_order) <= 1 or bf_tr.blocks["cadence"].shape[1] == 0:
+        return None
+    X_cad = bf_tr.blocks["cadence"]
+    ck = tuple(k for k in bf_tr.block_order if k != "cadence")
+    bf_clin = _BlockBundle({k: bf_tr.blocks[k] for k in ck}, {k: bf_tr.feature_names[k] for k in ck}, ck)
+    t2_sum, n_used = np.zeros(X_cad.shape[1], dtype=np.float64), 0
+    for arm_val in (0, 1):
+        m = A_tr == arm_val
+        if int(np.sum(m)) < 15 or float(np.std(y_surr_tr[m])) < 1e-12:
+            continue
+        bf_a = bf_clin.slice_rows(np.where(m)[0])
+        r_y = y_surr_tr[m] - _fit_joint_block_ridge(bf_a, y_surr_tr[m], allow_null_primary=True).predict(bf_a)
+        t2_sum += _univariate_t_scores(X_cad[m], r_y) ** 2
+        n_used += 1
+    if n_used == 0:
+        return np.zeros(X_cad.shape[1], dtype=np.float64)
+    t2 = t2_sum / float(n_used)
+    return np.clip((t2 - 2.25) / (t2 + 2.25), 0.0, 1.0)
+
+
+# ---------------------------------------------------------------------------
+# 6. Unclipped Continuous-Time-Consistent RMST Engine (§2.2)
+# ---------------------------------------------------------------------------
+
+
+def compute_rmst_pseudo_outcome(
+    t_norm: np.ndarray,
+    event_ind: np.ndarray,
+    edges: np.ndarray,
+    h_ev: np.ndarray,
+    lc_ce: np.ndarray,
+    *,
+    bin_locs: np.ndarray | None = None,
+    eta_g: float = 0.03,
+    use_continuous_l: bool = True,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Exact unclipped Robins-Rotnitzky RMST pseudo-outcome + censoring floor rate.
+
+    Uses empirical within-bin event locations ``bin_locs`` (when provided, or
+    bin midpoints by default) with left-closed/right-closed knot lookup
+    ``side='left'`` so exact jump times land in their exact bin, left-limit
+    ``G(t^-)`` in Term 1, right-limit ``G(t)`` in Terms 2-3, telescoping-
+    consistent effective censoring hazard ``lc_eff`` when ``G`` hits ``eta_g``,
+    and ZERO artificial ``[-3, 4]`` clipping.
+    """
+    n, M = len(t_norm), len(edges) - 1
+    if bin_locs is None:
+        loc_m = 0.5 * (edges[:-1] + edges[1:])
+    else:
+        loc_m = np.asarray(bin_locs, dtype=np.float64)
+        if loc_m.shape != (M,):
+            raise ValueError(f"bin_locs shape {loc_m.shape} != ({M},)")
+    L_vals = np.concatenate([loc_m, [1.0]])
+    h = np.clip(np.asarray(h_ev, dtype=np.float64), 0.0, 1.0 - 1e-8)
+    lc = np.clip(np.asarray(lc_ce, dtype=np.float64), 0.0, 1.0 - 1e-8)
+
+    S = np.ones((n, M + 1), dtype=np.float64)
+    G_raw = np.ones((n, M + 1), dtype=np.float64)
+    S[:, 1:] = np.cumprod(1.0 - h, axis=1)
+    G_raw[:, 1:] = np.cumprod(1.0 - lc, axis=1)
+    g_floor_rate = float(np.mean(G_raw[:, 1:] < float(eta_g))) if M > 0 and n > 0 else 0.0
+    G = np.ones((n, M + 1), dtype=np.float64)
+    G[:, 1:] = np.maximum(G_raw[:, 1:], float(eta_g))
+    lc_eff = np.maximum(0.0, 1.0 - G[:, 1:] / np.maximum(G[:, :-1], 1e-12))
+
+    p_T = np.zeros((n, M + 1), dtype=np.float64)
+    p_T[:, :M] = S[:, :M] * h
+    p_T[:, M] = S[:, M]
+    mu_surv = np.clip(p_T @ L_vals, 1e-6, 1.0 - 1e-6)
+
+    m_cond = np.ones((n, M + 1), dtype=np.float64)
+    tail_num = np.cumsum((p_T * L_vals[None, :])[:, ::-1], axis=1)[:, ::-1]
+    for j in range(M):
+        m_cond[:, j] = np.clip(tail_num[:, j] / np.maximum(S[:, j], 1e-8), L_vals[j], 1.0)
+
+    t_arr = np.asarray(t_norm, dtype=np.float64)
+    ev = np.asarray(event_ind, dtype=np.int8)
+    J = np.where(t_arr >= 1.0, M + 1, np.clip(np.searchsorted(edges, t_arr, side="left"), 1, M))
+    delta_H = ((ev == 1) | (t_arr >= 1.0)).astype(np.float64)
+    L_obs = np.minimum(t_arr, 1.0) if use_continuous_l else L_vals[J - 1]
+    rows = np.arange(n, dtype=np.int64)
+
+    term1 = (delta_H * L_obs) / G[rows, J - 1]
+    J_safe = np.minimum(J, M)
+    term2 = np.where(delta_H < 0.5, m_cond[rows, J_safe] / G[rows, J_safe], 0.0)
+    J_risk = np.where(delta_H > 0.5, J - 1, J)
+    cum_int = np.zeros((n, M + 1), dtype=np.float64)
+    cum_int[:, 1:] = np.cumsum((m_cond[:, 1 : M + 1] * lc_eff) / G[:, 1 : M + 1], axis=1)
+    y_rr = term1 + term2 - cum_int[rows, J_risk]
+    return mu_surv, y_rr, g_floor_rate
+
+
+def _build_fold_rmst_grid_and_locs(
+    t_tr: np.ndarray, ev_tr: np.ndarray, max_bins: int = 32
+) -> tuple[np.ndarray, np.ndarray]:
+    """Jump-time-aligned adaptive grid + empirical within-bin event locations strictly on tr."""
+    t_in = t_tr[(t_tr > 1e-9) & (t_tr < 1.0 - 1e-9)]
+    uniq_t = np.unique(np.round(t_in, 10))
+    if 0 < len(uniq_t) <= max_bins:
+        # Exact observed jump times -> zero within-bin discretization error!
+        edges = np.concatenate([[0.0], uniq_t, [1.0]])
+    else:
+        n_ev = int(np.sum((ev_tr == 1) & (t_tr < 1.0)))
+        M = max(8, min(int(max_bins), max(8, n_ev // 2)))
+        if len(t_in) >= M:
+            pts = np.sort(
+                np.concatenate(
+                    [
+                        np.linspace(0.0, 1.0, max(4, M // 2) + 1),
+                        np.quantile(t_in, np.linspace(0.0, 1.0, max(4, M - M // 2) + 1)),
+                    ]
+                )
+            )
+        else:
+            pts = np.linspace(0.0, 1.0, M + 1)
+        cleaned = [0.0]
+        for v in pts:
+            vf = float(np.clip(v, 0.0, 1.0))
+            if vf - cleaned[-1] >= 1e-4 and 1.0 - vf >= 1e-4:
+                cleaned.append(vf)
+        cleaned.append(1.0)
+        edges = np.asarray(cleaned, dtype=np.float64)
+
+    M_eff = len(edges) - 1
+    mids = 0.5 * (edges[:-1] + edges[1:])
+    locs = mids.copy()
+    ev_mask = (ev_tr == 1) & (t_tr < 1.0)
+    if np.any(ev_mask):
+        t_ev = t_tr[ev_mask]
+        j_ev = np.clip(np.searchsorted(edges, t_ev, side="left"), 1, M_eff)
+        for j in range(1, M_eff + 1):
+            sub = t_ev[j_ev == j]
+            if len(sub) > 0:
+                locs[j - 1] = float(np.mean(sub))
+    return edges, locs
+
+
+class _RMSTArmModel:
+    """Strictly inner-CV non-PH survival & censoring hazard model (zero inner leak)."""
+
+    def __init__(
+        self,
+        edges: np.ndarray,
+        bin_locs: np.ndarray,
+        *,
+        eta_g: float = 0.03,
+        use_lgb: bool = True,
+        seed: int = 0,
+    ) -> None:
+        self.edges = np.asarray(edges, dtype=np.float64)
+        self.bin_locs = np.asarray(bin_locs, dtype=np.float64)
+        self.M = len(self.edges) - 1
+        self.eta_g = float(eta_g)
+        self.use_lgb = bool(use_lgb)
+        self.seed = int(seed)
+        self.adapter = _CanonicalFeatureAdapter(max_cols=24)
+        self.jb_t: ExactJointBlockRidgeModel | None = None
+        self.jb_ev: ExactJointBlockRidgeModel | None = None
+        self.ev_bundle: dict[str, Any] = {}
+        self.ce_bundle: dict[str, Any] = {}
+
+    def _fit_z_extractor(
+        self, bf: _BlockBundle, t_norm: np.ndarray, ev: np.ndarray
+    ) -> tuple[ExactJointBlockRidgeModel, ExactJointBlockRidgeModel, _CanonicalFeatureAdapter]:
+        ys = np.minimum(t_norm, 1.0)
+        jb_t = _fit_joint_block_ridge(bf, ys, allow_null_primary=True)
+        jb_ev = _fit_joint_block_ridge(bf, ev.astype(np.float64), allow_null_primary=True)
+        Xc = bf.compact_matrix()
+        ad = _CanonicalFeatureAdapter(max_cols=24)
+        ad.fit_transform(
+            Xc,
+            scores=np.maximum(_marginal_relevance_scores(Xc, ys), _marginal_relevance_scores(Xc, ev.astype(np.float64))),
+        )
+        return jb_t, jb_ev, ad
+
+    @staticmethod
+    def _apply_z_extractor(
+        bf: _BlockBundle,
+        jb_t: ExactJointBlockRidgeModel,
+        jb_ev: ExactJointBlockRidgeModel,
+        ad: _CanonicalFeatureAdapter,
+    ) -> np.ndarray:
+        Zc = ad.transform(bf.compact_matrix())
+        s_t = jb_t.predict(bf)[:, None]
+        s_e = jb_ev.predict(bf)[:, None]
+        return np.hstack([s_t, s_e, Zc]) if Zc.shape[1] else np.hstack([s_t, s_e])
+
+    def _pp_lin(self, Z: np.ndarray, b_idx: np.ndarray) -> np.ndarray:
+        oh = np.zeros((len(b_idx), self.M), dtype=np.float64)
+        oh[np.arange(len(b_idx)), b_idx] = 1.0
+        tm = self.bin_locs[b_idx] - 0.5
+        return np.hstack([oh, Z, Z * tm[:, None], Z * (tm * tm - 1.0 / 12.0)[:, None]])
+
+    def _build_person_period(
+        self, J: np.ndarray, ev: np.ndarray, *, is_censor: bool
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        pids_l, bids_l, yl = [], [], []
+        km = np.zeros(self.M, dtype=np.float64)
+        for j in range(1, self.M + 1):
+            at_r = ((J > j) | ((J == j) & (ev == 0))) if is_censor else (J >= j)
+            idx_r = np.where(at_r)[0]
+            yj = (((J == j) & (ev == (0 if is_censor else 1)))[at_r]).astype(np.float64)
+            if len(idx_r) > 0:
+                if is_censor and int(np.sum(yj > 0.5)) == 0:
+                    km[j - 1] = 0.0
+                else:
+                    km[j - 1] = float(np.clip((float(np.sum(yj)) + 0.25) / (len(idx_r) + 0.5), 1e-6, 1.0 - 1e-6))
+                pids_l.append(idx_r)
+                bids_l.append(np.full(len(idx_r), j - 1, dtype=np.int64))
+                yl.append(yj)
+            else:
+                km[j - 1] = 0.0 if is_censor else 1e-6
+        if not pids_l:
+            return (
+                np.zeros(0, dtype=np.int64),
+                np.zeros(0, dtype=np.int64),
+                np.zeros(0, dtype=np.float64),
+                km,
+            )
+        return np.concatenate(pids_l), np.concatenate(bids_l), np.concatenate(yl), km
+
+    def _fit_hazard_strict_inner_cv(
+        self,
+        bf_a: _BlockBundle,
+        t_a: np.ndarray,
+        J_a: np.ndarray,
+        ev_a: np.ndarray,
+        loc_folds: np.ndarray,
+        *,
+        is_censor: bool,
+    ) -> dict[str, Any]:
+        """Fit survival/censoring hazard with ALL screening, FWL, KM, logistic & LGB strictly inside inner CV."""
+        pids_all, bids_all, y_all, km_full = self._build_person_period(J_a, ev_a, is_censor=is_censor)
+        if len(y_all) == 0:
+            return {"mode": "km", "km": km_full}
+        n_pos = int(np.sum(y_all > 0.5))
+        if n_pos < 5 or n_pos > len(y_all) - 5 or bf_a.n_rows < 24:
+            if is_censor and n_pos == 0:
+                km_full[:] = 0.0
+            return {"mode": "km", "km": km_full}
+
+        # Strictly inner-CV evaluation of KM, Logistic (lam grid), and optional LightGBM!
+        cv_f = loc_folds % 2
+        uniq = np.unique(cv_f)
+        lam_grid = (60.0, 12.0, 2.5)
+        best_lam = 12.0
+        w_stack = np.array([0.45, 0.40, 0.15] if self.use_lgb else [0.5, 0.5], dtype=np.float64)
+        rs = self.seed + (13 if is_censor else 7)
+        mc = max(10, int(round(8.0 + 1.0 * math.sqrt(len(y_all) / max(self.M, 1)))))
+        lgb_kw = dict(
+            objective="binary",
+            max_depth=3,
+            num_leaves=7,
+            learning_rate=0.05,
+            min_child_samples=mc,
+            reg_lambda=8.0,
+            reg_alpha=0.2,
+            deterministic=True,
+            force_col_wise=True,
+            n_jobs=1,
+            random_state=rs,
+            verbose=-1,
+        )
+
+        if len(uniq) >= 2:
+            # Build strictly inner-OOF predictions per person-period observation
+            y_oof_parts, km_oof_parts = [], []
+            log_oof_parts: dict[float, list[np.ndarray]] = {lam: [] for lam in lam_grid}
+            lgb_oof_parts: list[np.ndarray] = []
+            for ik in uniq:
+                itr = np.where(cv_f != ik)[0]
+                iva = np.where(cv_f == ik)[0]
+                if len(itr) < 8 or len(iva) < 2:
+                    continue
+                bf_itr, bf_iva = bf_a.slice_rows(itr), bf_a.slice_rows(iva)
+                jb_t_i, jb_e_i, ad_i = self._fit_z_extractor(bf_itr, t_a[itr], ev_a[itr])
+                Z_itr = self._apply_z_extractor(bf_itr, jb_t_i, jb_e_i, ad_i)
+                Z_iva = self._apply_z_extractor(bf_iva, jb_t_i, jb_e_i, ad_i)
+
+                p_tr, b_tr, y_tr_pp, km_i = self._build_person_period(J_a[itr], ev_a[itr], is_censor=is_censor)
+                p_va, b_va, y_va_pp, _ = self._build_person_period(J_a[iva], ev_a[iva], is_censor=is_censor)
+                if len(y_va_pp) == 0 or len(y_tr_pp) == 0:
+                    continue
+
+                y_oof_parts.append(y_va_pp)
+                km_pred_va = np.clip(km_i[b_va], 1e-6, 1.0 - 1e-6)
+                km_oof_parts.append(km_pred_va)
+
+                X_lin_tr = self._pp_lin(Z_itr[p_tr], b_tr)
+                X_lin_va = self._pp_lin(Z_iva[p_va], b_va)
+                for lam in lam_grid:
+                    b0_i, w_i = _fit_l2_logistic_exact(X_lin_tr, y_tr_pp, lam=lam, max_iter=15, tol=1e-4)
+                    log_oof_parts[lam].append(np.clip(expit(np.clip(b0_i + X_lin_va @ w_i, -25.0, 25.0)), _EPS, 1.0 - _EPS))
+
+                if self.use_lgb:
+                    yi_tr = (y_tr_pp > 0.5).astype(np.int64)
+                    if np.unique(yi_tr).size < 2 or int(np.sum(yi_tr)) < 4:
+                        lgb_oof_parts.append(km_pred_va)
+                    else:
+                        X_tr_g = np.column_stack([self.bin_locs[b_tr], Z_itr[p_tr]])
+                        X_va_g = np.column_stack([self.bin_locs[b_va], Z_iva[p_va]])
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("ignore")
+                            p_g = lgb.LGBMClassifier(n_estimators=45, **lgb_kw).fit(X_tr_g, yi_tr).predict_proba(X_va_g)[:, 1]
+                        lgb_oof_parts.append(np.clip(p_g, _EPS, 1.0 - _EPS))
+
+            if y_oof_parts:
+                y_oof = np.concatenate(y_oof_parts)
+                km_oof = np.concatenate(km_oof_parts)
+                best_ll = float("inf")
+                best_log_oof = km_oof
+                for lam in lam_grid:
+                    lo = np.concatenate(log_oof_parts[lam])
+                    ll = _logloss(y_oof, lo)
+                    if ll < best_ll:
+                        best_ll, best_lam, best_log_oof = ll, lam, lo
+                if self.use_lgb:
+                    lgb_oof = np.concatenate(lgb_oof_parts)
+                    P_oof = np.column_stack([km_oof, best_log_oof, lgb_oof])
+                else:
+                    P_oof = np.column_stack([km_oof, best_log_oof])
+                if float(np.std(y_oof)) > 1e-12:
+                    w_stack = _solve_simplex_logloss(P_oof, y_oof, l2_reg=1e-3)
+
+        # Final refit on all of bf_a using strictly full-arm extractor
+        assert self.jb_t is not None and self.jb_ev is not None
+        Z_full = self._apply_z_extractor(bf_a, self.jb_t, self.jb_ev, self.adapter)
+        X_lin_full = self._pp_lin(Z_full[pids_all], bids_all)
+        b0_f, w_f = _fit_l2_logistic_exact(X_lin_full, y_all, lam=best_lam, max_iter=24, tol=1e-6)
+        lgb_f = None
+        if self.use_lgb and len(w_stack) >= 3 and w_stack[2] > 1e-3:
+            X_tr_full = np.column_stack([self.bin_locs[bids_all], Z_full[pids_all]])
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                lgb_f = lgb.LGBMClassifier(n_estimators=50, **lgb_kw).fit(X_tr_full, (y_all > 0.5).astype(np.int64))
+        return {"mode": "stacked", "km": km_full, "b0": b0_f, "w": w_f, "lgb": lgb_f, "ws": w_stack}
+
+    def _pred_h(self, Z: np.ndarray, bnd: dict[str, Any]) -> np.ndarray:
+        n = Z.shape[0]
+        H_km = np.broadcast_to(bnd["km"][None, :], (n, self.M)).copy()
+        if bnd["mode"] == "km":
+            return H_km
+        b_all = np.repeat(np.arange(self.M, dtype=np.int64), n)
+        p_all = np.tile(np.arange(n, dtype=np.int64), self.M)
+        h_log = expit(np.clip(bnd["b0"] + self._pp_lin(Z[p_all], b_all) @ bnd["w"], -25.0, 25.0)).reshape(self.M, n).T
+        ws = bnd["ws"]
+        if len(ws) >= 3:
+            if bnd["lgb"] is not None:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    h_lgb = np.clip(
+                        bnd["lgb"].predict_proba(np.column_stack([self.bin_locs[b_all], Z[p_all]]))[:, 1],
+                        _EPS,
+                        1.0 - _EPS,
+                    ).reshape(self.M, n).T
+            else:
+                h_lgb = H_km
+            return np.clip(ws[0] * H_km + ws[1] * h_log + ws[2] * h_lgb, 0.0, 1.0 - 1e-6)
+        return np.clip(ws[0] * H_km + ws[1] * h_log, 0.0, 1.0 - 1e-6)
+
+    def fit(self, bf_a: _BlockBundle, t_a: np.ndarray, ev_a: np.ndarray, loc_folds: np.ndarray) -> _RMSTArmModel:
+        self.jb_t, self.jb_ev, self.adapter = self._fit_z_extractor(bf_a, t_a, ev_a)
+        J_a = np.where(t_a >= 1.0, self.M + 1, np.clip(np.searchsorted(self.edges, t_a, side="left"), 1, self.M))
+        self.ev_bundle = self._fit_hazard_strict_inner_cv(bf_a, t_a, J_a, ev_a, loc_folds, is_censor=False)
+        self.ce_bundle = self._fit_hazard_strict_inner_cv(bf_a, t_a, J_a, ev_a, loc_folds, is_censor=True)
+        return self
+
+    def predict_mu_and_pseudo(
+        self, bf: _BlockBundle, t_norm: np.ndarray | None = None, ev: np.ndarray | None = None
+    ) -> tuple[np.ndarray, np.ndarray | None, float]:
+        assert self.jb_t is not None and self.jb_ev is not None
+        Z = self._apply_z_extractor(bf, self.jb_t, self.jb_ev, self.adapter)
+        h_ev = self._pred_h(Z, self.ev_bundle)
+        if t_norm is None or ev is None:
+            L_vals = np.concatenate([self.bin_locs, [1.0]])
+            S = np.ones((Z.shape[0], self.M + 1), dtype=np.float64)
+            S[:, 1:] = np.cumprod(1.0 - h_ev, axis=1)
+            p_T = np.zeros((Z.shape[0], self.M + 1), dtype=np.float64)
+            p_T[:, : self.M] = S[:, : self.M] * h_ev
+            p_T[:, self.M] = S[:, self.M]
+            return np.clip(p_T @ L_vals, 1e-6, 1.0 - 1e-6), None, 0.0
+        return compute_rmst_pseudo_outcome(
+            t_norm,
+            ev,
+            self.edges,
+            h_ev,
+            self._pred_h(Z, self.ce_bundle),
+            bin_locs=self.bin_locs,
+            eta_g=self.eta_g,
+            use_continuous_l=True,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 7. Exact TMLE, Boundary-Aware Rare-Event Variance & Balance Diagnostics (§2.1)
+# ---------------------------------------------------------------------------
+
+
+def _tmle_arm_exact(
+    y: np.ndarray,
+    a_ind: np.ndarray,
+    mu_init: np.ndarray,
+    e_arm: np.ndarray,
+    *,
+    outcome_type: str,
+    eps_bound: float = 20.0,
+) -> tuple[float, np.ndarray, float, bool]:
+    """Exact TMLE arm update over [-20, 20] with score residual & boundary check."""
+    n = len(y)
+    mask = a_ind > 0.5
+    if not np.any(mask):
+        return float(np.mean(mu_init)), mu_init.copy(), 0.0, True
+
+    w = 1.0 / np.clip(e_arm[mask], 1e-4, 1.0)
+    if outcome_type == "continuous":
+        eps = float(np.sum(w * (y[mask] - mu_init[mask])) / np.sum(w))
+        mu_star = mu_init + eps
+        score_res = float(abs(np.sum(w * (y[mask] - mu_star[mask])) / max(n, 1)))
+        return float(np.mean(mu_star)), mu_star, score_res, False
+
+    mu_c = np.clip(mu_init, 1e-6, 1.0 - 1e-6)
+    eta = logit(mu_c)
+    eta_m, y_m = eta[mask], y[mask]
+    y_bar_w = float(np.sum(w * y_m) / np.sum(w))
+
+    # For unclipped RMST pseudo-outcomes, weighted arm mean could rarely exit (0, 1)
+    if outcome_type == "rmst" and not (1e-6 < y_bar_w < 1.0 - 1e-6):
+        eps_lin = float(np.sum(w * (y_m - mu_c[mask])) / np.sum(w))
+        mu_star = mu_c + eps_lin
+        score_res = float(abs(np.sum(w * (y_m - mu_star[mask])) / max(n, 1)))
+        return float(np.clip(np.mean(mu_star), 0.0, 1.0)), np.clip(mu_star, 0.0, 1.0), score_res, True
+
+    lo, hi = -float(eps_bound), float(eps_bound)
+
+    def f_score(ep: float) -> float:
+        return float(np.sum(w * (expit(np.clip(eta_m + ep, -40.0, 40.0)) - y_m)))
+
+    f_lo, f_hi = f_score(lo), f_score(hi)
+    boundary_hit = False
+    if f_lo >= 0.0:
+        eps, boundary_hit = lo, True
+    elif f_hi <= 0.0:
+        eps, boundary_hit = hi, True
+    else:
+        try:
+            eps = float(brentq(f_score, lo, hi, xtol=1e-12, rtol=1e-12, maxiter=100))
+        except ValueError:
+            eps = 0.0
+            for _ in range(50):
+                p = expit(np.clip(eta_m + eps, -40.0, 40.0))
+                f_v = float(np.sum(w * (p - y_m)))
+                if abs(f_v) < 1e-12:
+                    break
+                df_v = float(np.sum(w * p * (1.0 - p)))
+                if f_v > 0.0:
+                    hi = eps
+                else:
+                    lo = eps
+                cand = eps - f_v / df_v if df_v > 1e-14 else 0.5 * (lo + hi)
+                eps = cand if (lo < cand < hi) else 0.5 * (lo + hi)
+        if eps <= -float(eps_bound) + 1e-9 or eps >= float(eps_bound) - 1e-9:
+            boundary_hit = True
+
+    mu_star = np.clip(expit(np.clip(eta + eps, -40.0, 40.0)), 0.0, 1.0)
+    score_res = float(abs(np.sum(w * (y_m - mu_star[mask])) / max(n, 1)))
+    if score_res > 1e-6:
+        boundary_hit = True
+    return float(np.mean(mu_star)), mu_star, score_res, boundary_hit
+
+
+def _honest_tmle_ate_and_ci(
+    A: np.ndarray,
+    Y: np.ndarray,
+    e_oof: np.ndarray,
+    mu0_oof: np.ndarray,
+    mu1_oof: np.ndarray,
+    folds: np.ndarray,
+    *,
+    outcome_type: str,
+    eta_clip: float,
+) -> dict[str, Any]:
+    """Cross-fitted exact TMLE ATE + separate raw SE / t_crit + binary rare-event floor."""
+    n = len(A)
+    psi1, mu1_s, res1, bhit1 = _tmle_arm_exact(Y, A, mu1_oof, e_oof, outcome_type=outcome_type)
+    psi0, mu0_s, res0, bhit0 = _tmle_arm_exact(Y, 1.0 - A, mu0_oof, 1.0 - e_oof, outcome_type=outcome_type)
+    ate = psi1 - psi0
+
+    phi_i = (mu1_s - mu0_s) + (A / e_oof) * (Y - mu1_s) - ((1.0 - A) / (1.0 - e_oof)) * (Y - mu0_s)
+    z_i = phi_i - float(np.mean(phi_i))
+    v_eif = float(np.sum(z_i * z_i)) / max(n * (n - 1), 1)
+    uniq = np.unique(folds)
+    v_fold = (
+        float(np.var([float(np.mean(phi_i[folds == k])) for k in uniq], ddof=1)) / len(uniq)
+        if len(uniq) >= 2
+        else 0.0
+    )
+
+    # Binary boundary-aware rare-event Jeffreys variance floor per sparse arm
+    sparse_warning = False
+    v_floor_total = 0.0
+    v_eif_adj = v_eif
+    if outcome_type == "binary":
+        for arm_val, e_a, mu_a_s in ((0, 1.0 - e_oof, mu0_s), (1, e_oof, mu1_s)):
+            m_a = (A < 0.5) if arm_val == 0 else (A >= 0.5)
+            n_a = int(np.sum(m_a))
+            if n_a <= 0:
+                continue
+            k_a = float(np.sum(Y[m_a]))
+            p_j = (k_a + 0.5) / (float(n_a) + 1.0)
+            w_a = 1.0 / np.clip(e_a[m_a], 1e-4, 1.0)
+            n_eff_a = max(1.0, float((np.sum(w_a) ** 2) / max(float(np.sum(w_a * w_a)), 1e-12)))
+            # Jeffreys boundary variance floor (effective-sample-size adjusted)
+            v_arm_floor = max(p_j * (1.0 - p_j) / float(n_a), p_j * (1.0 - p_j) / n_eff_a)
+            # Arm empirical residual variance contribution to V_EIF
+            resid_a = (Y[m_a] - mu_a_s[m_a]) / np.clip(e_a[m_a], 1e-4, 1.0)
+            v_resid_a = float(np.sum(resid_a * resid_a)) / max(n * (n - 1), 1)
+            is_sparse_arm = min(k_a, float(n_a) - k_a) < 5.0
+            if is_sparse_arm:
+                sparse_warning = True
+                v_floor_total += v_arm_floor
+                if v_resid_a < v_arm_floor:
+                    v_eif_adj += v_arm_floor - v_resid_a
+            elif v_eif < 1e-10 and v_resid_a < v_arm_floor:
+                sparse_warning = True
+                v_floor_total += v_arm_floor
+                v_eif_adj += v_arm_floor - v_resid_a
+
+    v_ate = max(v_eif_adj, v_fold, v_floor_total, 1e-12)
+    se_raw = math.sqrt(v_ate)
+
+    w_ipw = A / e_oof + (1.0 - A) / (1.0 - e_oof)
+    nu_ipw = float((np.sum(w_ipw) ** 2) / max(float(np.sum(w_ipw * w_ipw)), 1e-12))
+    z2s = float(np.sum(z_i * z_i))
+    if z2s > 1e-14:
+        nu_if = 3.0 * (z2s * z2s) / max(float(np.sum(z_i**4)), 1e-18) - 1.0
+    else:
+        nu_if = float(max(n - 1, 4))
+    nu_eff = float(np.clip(min(nu_ipw - 2.0, nu_if), 4.0, max(float(n - 1), 4.0)))
+    t_crit = float(sp_stats.t.ppf(0.975, df=nu_eff))
+    ess_ate = 4.0 * float(n) / max(float(np.mean(1.0 / (e_oof * (1.0 - e_oof)))), 4.0)
+    clip_rate = float(np.mean((e_oof <= eta_clip + 1e-9) | (e_oof >= 1.0 - eta_clip - 1e-9)))
+    max_ipw = float(np.max(w_ipw))
+
+    return {
+        "psi0": psi0,
+        "psi1": psi1,
+        "ate": ate,
+        "ate_se_raw": se_raw,
+        "t_crit": t_crit,
+        "ci_low": ate - t_crit * se_raw,
+        "ci_high": ate + t_crit * se_raw,
+        "nu_eff": nu_eff,
+        "ess_ate": ess_ate,
+        "se_eif_raw": math.sqrt(max(v_eif, 0.0)),
+        "se_fold_raw": math.sqrt(max(v_fold, 0.0)),
+        "se_boundary_floor_raw": math.sqrt(max(v_floor_total, 0.0)),
+        "sparse_outcome_warning": sparse_warning,
+        "tmle_score_residual": max(res0, res1),
+        "tmle_boundary_hit": bool(bhit0 or bhit1),
+        "propensity_clip_rate": clip_rate,
+        "max_ipw_weight": max_ipw,
+        "phi_i": phi_i,
+    }
+
+
+def _compute_weighted_balance_diagnostics(
+    X_ctx: np.ndarray | None, A: np.ndarray, e_oof: np.ndarray
+) -> dict[str, float]:
+    """Weighted linear and nonlinear standardized mean difference diagnostics."""
+    if X_ctx is None or X_ctx.ndim != 2 or X_ctx.shape[1] == 0 or len(A) < 4:
+        return {"max_std_mean_diff_linear": 0.0, "max_std_mean_diff_nonlinear": 0.0}
+    X = np.asarray(X_ctx, dtype=np.float64)
+    X = np.where(np.isfinite(X), X, 0.0)
+    m0, m1 = A < 0.5, A >= 0.5
+    if not np.any(m0) or not np.any(m1):
+        return {"max_std_mean_diff_linear": 0.0, "max_std_mean_diff_nonlinear": 0.0}
+    w0 = 1.0 / np.clip(1.0 - e_oof[m0], 1e-4, 1.0)
+    w1 = 1.0 / np.clip(e_oof[m1], 1e-4, 1.0)
+    w0 /= max(float(np.sum(w0)), 1e-12)
+    w1 /= max(float(np.sum(w1)), 1e-12)
+
+    def _max_smd(M: np.ndarray) -> float:
+        if M.shape[1] == 0:
+            return 0.0
+        sd = np.std(M, axis=0)
+        ok = sd > 1e-8
+        if not np.any(ok):
+            return 0.0
+        mu0_w = w0 @ M[m0][:, ok]
+        mu1_w = w1 @ M[m1][:, ok]
+        return float(np.max(np.abs(mu1_w - mu0_w) / sd[ok]))
+
+    smd_lin = _max_smd(X)
+
+    # Nonlinear test basis: squares, pairwise products, and deterministic Fourier features
+    p = X.shape[1]
+    sd_x = np.maximum(np.std(X, axis=0), 1e-8)
+    Xs = (X - np.mean(X, axis=0, keepdims=True)) / sd_x[None, :]
+    d_sub = min(p, 12)
+    Xsub = Xs[:, :d_sub]
+    nl_parts = [Xsub * Xsub]
+    if d_sub >= 2:
+        pairs = [Xsub[:, i] * Xsub[:, j] for i in range(d_sub - 1) for j in range(i + 1, d_sub)]
+        if pairs:
+            nl_parts.append(np.column_stack(pairs))
+    if d_sub >= 3:
+        # Order-3 products over up to first 8 standardized columns
+        d3 = min(d_sub, 8)
+        triples = [
+            Xsub[:, i] * Xsub[:, j] * Xsub[:, k]
+            for i in range(d3 - 2)
+            for j in range(i + 1, d3 - 1)
+            for k in range(j + 1, d3)
+        ]
+        if triples:
+            nl_parts.append(np.column_stack(triples))
+    rng_rff = np.random.default_rng(202603)
+    W_rff = rng_rff.standard_normal((d_sub, 24)) / math.sqrt(float(d_sub))
+    b_rff = rng_rff.uniform(0.0, 2.0 * math.pi, size=24)
+    nl_parts.append(np.cos(Xsub @ W_rff + b_rff[None, :]))
+    M_nl = np.hstack(nl_parts)
+    smd_nl = _max_smd(M_nl)
+    return {"max_std_mean_diff_linear": smd_lin, "max_std_mean_diff_nonlinear": smd_nl}
+
+
+# ---------------------------------------------------------------------------
+# 8. Exact Joint Box+Moment Coherence (§2.4) & Unified Deployed-Rule Selector (§2.3)
+# ---------------------------------------------------------------------------
+
+
+def _solve_1d_box_moment_shift(u: np.ndarray, target_mean: float, lo: float, hi: float) -> float:
+    """Exact dual Lagrange multiplier lambda solving mean(clip(u + lambda, lo, hi)) == target_mean."""
+    u_arr = np.asarray(u, dtype=np.float64)
+    if len(u_arr) == 0:
+        return 0.0
+    t = float(np.clip(target_mean, lo, hi))
+    if t <= lo + 1e-15:
+        return float(lo - float(np.max(u_arr)) - 1.0)
+    if t >= hi - 1e-15:
+        return float(hi - float(np.min(u_arr)) + 1.0)
+    lam_lo = float(lo - float(np.max(u_arr)) - 1.0)
+    lam_hi = float(hi - float(np.min(u_arr)) + 1.0)
+    for _ in range(72):
+        mid = 0.5 * (lam_lo + lam_hi)
+        if float(np.mean(np.clip(u_arr + mid, lo, hi))) < t:
+            lam_lo = mid
+        else:
+            lam_hi = mid
+    return 0.5 * (lam_lo + lam_hi)
+
+
+def project_joint_box_and_moments(
+    u0_ref: np.ndarray,
+    u1_ref: np.ndarray,
+    u0_eval: np.ndarray,
+    u1_eval: np.ndarray,
+    psi0: float,
+    psi1: float,
+    *,
+    is_bounded: bool,
+    lo: float = 0.0,
+    hi: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Exact 2-Lagrange-multiplier convex projection onto {mu0, mu1 in [lo, hi], mean(mu_a) == psi_a}.
+
+    Dual multipliers (lam0, lam1) are solved strictly on the standardization
+    population (u0_ref, u1_ref) and applied row-independently to (u0_eval, u1_eval),
+    guaranteeing:
+    - Exact pointwise coherence ``mu1 - mu0 == cate`` everywhere;
+    - Exact box feasibility ``lo <= mu0, mu1 <= hi`` everywhere;
+    - Exact marginal arm & ATE moments on the standardization population
+      (``mean(mu0_ref) == psi0``, ``mean(mu1_ref) == psi1``, ``mean(cate_ref) == psi1 - psi0``)
+      even when raw contrasts exceed bounds;
+    - Exact row-wise query-batch independence & treatment-swap equivariance.
+    """
+    u0_r = np.asarray(u0_ref, dtype=np.float64)
+    u1_r = np.asarray(u1_ref, dtype=np.float64)
+    u0_e = np.asarray(u0_eval, dtype=np.float64)
+    u1_e = np.asarray(u1_eval, dtype=np.float64)
+    if not is_bounded:
+        lam0 = float(psi0 - float(np.mean(u0_r)))
+        lam1 = float(psi1 - float(np.mean(u1_r)))
+        mu0 = u0_e + lam0
+        mu1 = u1_e + lam1
+        return mu0, mu1, mu1 - mu0
+
+    lam0 = _solve_1d_box_moment_shift(u0_r, psi0, lo, hi)
+    lam1 = _solve_1d_box_moment_shift(u1_r, psi1, lo, hi)
+    mu0 = np.clip(u0_e + lam0, lo, hi)
+    mu1 = np.clip(u1_e + lam1, lo, hi)
+    return mu0, mu1, mu1 - mu0
+
+
+def _reconstruct_deployed_arms_fold(
+    b_tr: np.ndarray,
+    b_va: np.ndarray,
+    b_q: np.ndarray,
+    tau_tr: np.ndarray,
+    tau_va: np.ndarray,
+    tau_q: np.ndarray,
+    A_tr: np.ndarray,
+    Y_tr: np.ndarray,
+    e_tr: np.ndarray,
+    psi0_tr: float,
+    psi1_tr: float,
+    *,
+    outcome_type: str,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Complete fold-local deployed arm rule (strictly fitted on tr, evaluated on va & q)."""
+    is_bnd = outcome_type in ("binary", "rmst")
+    bc_tr, bc_va, bc_q = b_tr.copy(), b_va.copy(), b_q.copy()
+
+    # Optional fold-local counterfactual logit recalibration for binary outcomes
+    if outcome_type == "binary":
+        zc_tr = logit(np.clip(bc_tr, 1e-4, 1.0 - 1e-4))
+        zc_va = logit(np.clip(bc_va, 1e-4, 1.0 - 1e-4))
+        zc_q = logit(np.clip(bc_q, 1e-4, 1.0 - 1e-4))
+        if float(np.std(zc_tr)) > 1e-4 and len(Y_tr) >= 30 and float(np.std(Y_tr)) > 1e-12:
+            wr = 0.5 * (A_tr / np.clip(e_tr, 0.01, 0.99) + (1.0 - A_tr) / np.clip(1.0 - e_tr, 0.01, 0.99))
+            wcf = np.minimum(wr, float(np.quantile(wr, 0.98)))
+            wcf /= max(float(np.mean(wcf)), 1e-12)
+            tc_clip = np.clip(tau_tr, -0.98, 0.98)
+            ash = (A_tr - 0.5) * tc_clip
+
+            def cf_nll(par: np.ndarray) -> float:
+                b_cal = expit(np.clip(float(par[0]) + float(par[1]) * zc_tr, -20.0, 20.0))
+                pf = np.clip(b_cal + ash, 1e-5, 1.0 - 1e-5)
+                return (
+                    -float(np.mean(wcf * (Y_tr * np.log(pf) + (1.0 - Y_tr) * np.log1p(-pf))))
+                    + 1e-4 * float(par[0]) ** 2
+                    + 5e-4 * (float(par[1]) - 1.0) ** 2
+                )
+
+            res = minimize(cf_nll, np.array([0.0, 1.0]), method="L-BFGS-B", bounds=[(-3.0, 3.0), (0.40, 2.40)])
+            if res.success and np.all(np.isfinite(res.x)):
+                a_c, b_c = float(res.x[0]), float(res.x[1])
+                bc_tr = expit(np.clip(a_c + b_c * zc_tr, -25.0, 25.0))
+                bc_va = expit(np.clip(a_c + b_c * zc_va, -25.0, 25.0))
+                bc_q = expit(np.clip(a_c + b_c * zc_q, -25.0, 25.0))
+
+    u0_tr, u1_tr = bc_tr - 0.5 * tau_tr, bc_tr + 0.5 * tau_tr
+    u0_va, u1_va = bc_va - 0.5 * tau_va, bc_va + 0.5 * tau_va
+    u0_q, u1_q = bc_q - 0.5 * tau_q, bc_q + 0.5 * tau_q
+
+    mu0_va, mu1_va, _ = project_joint_box_and_moments(
+        u0_tr, u1_tr, u0_va, u1_va, psi0_tr, psi1_tr, is_bounded=is_bnd, lo=0.0, hi=1.0
+    )
+    mu0_q, mu1_q, _ = project_joint_box_and_moments(
+        u0_tr, u1_tr, u0_q, u1_q, psi0_tr, psi1_tr, is_bounded=is_bnd, lo=0.0, hi=1.0
+    )
+    return mu0_va, mu1_va, mu0_q, mu1_q
+
+
+def _select_deployed_rule_oof(
+    alpha_grid: Sequence[float],
+    deployed_oof: Mapping[float, tuple[np.ndarray, np.ndarray]],
+    A_ctx: np.ndarray,
+    Y_eval: np.ndarray,
+    *,
+    outcome_type: str,
+    z_margin: float = 0.75,
+) -> tuple[float, dict[str, Any]]:
+    """Score the exact complete deployed arm rules on untouched outer-OOF factual observations."""
+    is_bin = outcome_type == "binary"
+    m0, m1 = A_ctx < 0.5, A_ctx >= 0.5
+
+    def _row_loss(mu0: np.ndarray, mu1: np.ndarray) -> np.ndarray:
+        pf = np.where(m1, mu1, mu0)
+        if is_bin:
+            pc = np.clip(pf, 1e-5, 1.0 - 1e-5)
+            return -(Y_eval * np.log(pc) + (1.0 - Y_eval) * np.log1p(-pc))
+        return (Y_eval - pf) ** 2
+
+    mu0_0, mu1_0 = deployed_oof[0.0]
+    l0 = _row_loss(mu0_0, mu1_0)
+    diag: dict[str, Any] = {"z_margin": float(z_margin), "alpha_scores": {}}
+    any_gate_passed = False
+    candidates_ok: list[tuple[float, float]] = []  # (mean_diff, alpha)
+
+    for alpha in alpha_grid:
+        if alpha <= 0.0:
+            continue
+        mu0_a, mu1_a = deployed_oof[alpha]
+        # Skip if effectively identical to constant rule
+        if float(np.std((mu1_a - mu0_a) - (mu1_0 - mu0_0))) <= 1e-9:
+            diag["alpha_scores"][str(alpha)] = {"mean_diff": 0.0, "z_improv": 0.0, "accepted": False}
+            continue
+        la = _row_loss(mu0_a, mu1_a)
+        # Paired loss difference (negative = improvement over constant-effect path)
+        diff = la - l0
+        mean_diff = float(np.mean(diff))
+        se_diff = float(np.std(diff, ddof=1)) / math.sqrt(max(len(diff), 1)) if len(diff) > 1 else 0.0
+        z_improv = -mean_diff / max(se_diff, 1e-12)
+
+        # Neither arm may significantly degrade relative to the separately fitted constant-effect path
+        arms_ok = True
+        for ma in (m0, m1):
+            na = int(np.sum(ma))
+            if na >= 10:
+                da = diff[ma]
+                se_a = max(float(np.std(da, ddof=1)) / math.sqrt(na), 1e-8)
+                if float(np.mean(da)) > se_a:
+                    arms_ok = False
+                    break
+
+        gate_hit = bool(mean_diff < -float(z_margin) * se_diff and arms_ok)
+        if gate_hit:
+            any_gate_passed = True
+        if arms_ok and mean_diff < 0.0:
+            candidates_ok.append((mean_diff, float(alpha)))
+        diag["alpha_scores"][str(alpha)] = {
+            "mean_diff": mean_diff,
+            "se_diff": se_diff,
+            "z_improv": z_improv,
+            "arms_ok": arms_ok,
+            "accepted": gate_hit,
+        }
+
+    # Once heterogeneity passes the outer-OOF gate, choose the arms-ok alpha minimizing OOF risk
+    best_alpha = min(candidates_ok, key=lambda t: t[0])[1] if (any_gate_passed and candidates_ok) else 0.0
+    diag["selected_alpha"] = best_alpha
+    return best_alpha, diag
+
+
+# ---------------------------------------------------------------------------
+# 9. Hermetically Sealed Outer-Fold Universe (Exact 0.0 Isolation, §1.1 & §1.2)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _OuterFoldResult:
+    """All held-out pre-targeting and deployed predictions produced by fold k (strictly from tr)."""
+
+    e_va: np.ndarray
+    e_q: np.ndarray
+    mu0_va: np.ndarray
+    mu1_va: np.ndarray
+    mu0_q: np.ndarray
+    mu1_q: np.ndarray
+    cate_experts_va: dict[str, np.ndarray]
+    cate_experts_q: dict[str, np.ndarray]
+    delta_va: np.ndarray
+    delta_q: np.ndarray
+    deployed_va: dict[float, tuple[np.ndarray, np.ndarray]]
+    deployed_q: dict[float, tuple[np.ndarray, np.ndarray]]
+    cate_weights: dict[str, float]
+    gamma_eb_in: float
+    t_het_in: float
+    eta_clip_k: float
+    rmst_models: tuple[_RMSTArmModel, _RMSTArmModel] | None = None
+    fallbacks: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _fit_propensity_models_set(
+    bf_tr: _BlockBundle,
+    bf_va: _BlockBundle,
+    bf_q: _BlockBundle | None,
+    A_tr: np.ndarray,
+    y_surr_tr: np.ndarray,
+    inner_cv_folds: np.ndarray | None,
+    *,
+    mode: str,
+    is_refit: bool,
+    seed: int,
+) -> dict[str, tuple[np.ndarray, np.ndarray | None]]:
+    """Fit propensity candidate library strictly on bf_tr with complete key coverage."""
+    cad_w = _outcome_adaptive_cadence_weights(bf_tr, A_tr, y_surr_tr)
+    if cad_w is not None:
+        bf_tr = bf_tr.with_scaled_block("cadence", cad_w)
+        bf_va = bf_va.with_scaled_block("cadence", cad_w)
+        if bf_q is not None:
+            bf_q = bf_q.with_scaled_block("cadence", cad_w)
+
+    pb = float(np.clip(np.mean(A_tr), 1e-4, 1.0 - 1e-4))
+    n_va = bf_va.n_rows
+    n_q = 0 if bf_q is None else bf_q.n_rows
+    keys_expected = (
+        ("e_block", "e_lgb", "e_et", "e_iso_rbf")
+        if mode == "small"
+        else ("e_block", "e_l1", "e_pair_spline", "e_ard_kernel", "e_iso_rbf", "e_et", "e_lgb")
+    )
+    if len(A_tr) < 10 or float(np.std(A_tr)) < 1e-12:
+        const_pair = (np.full(n_va, pb), np.full(n_q, pb) if bf_q is not None else None)
+        return {k: const_pair for k in keys_expected}
+
+    Xc_tr = bf_tr.compact_matrix()
+    Xc_va = bf_va.compact_matrix()
+    Xc_q = bf_q.compact_matrix() if bf_q is not None else None
+    rel = _interaction_augmented_scores(
+        Xc_tr,
+        _marginal_relevance_scores(Xc_tr, A_tr),
+        A_tr - float(np.mean(A_tr)),
+        include_3way=(mode == "full"),
+    )
+    ad = _CanonicalFeatureAdapter(max_cols=48)
+    Xt_tr = ad.fit_transform(Xc_tr, scores=rel)
+    Xt_va = ad.transform(Xc_va)
+    Xt_q = ad.transform(Xc_q) if Xc_q is not None else None
+
+    n_et = 40 if is_refit else 20
+    n_lgb = 50 if is_refit else 30
+    out: dict[str, tuple[np.ndarray, np.ndarray | None]] = {}
+    out["e_block"] = _fit_joint_block_logistic(
+        bf_tr, bf_va, bf_q, A_tr, inner_cv_folds, swap_symmetrize=False
+    )[:2]
+    out["e_lgb"] = _fit_lgb_binary(Xt_tr, Xt_va, Xt_q, A_tr, n_estimators=n_lgb, seed=seed, swap_symmetrize=True)
+    out["e_et"] = _fit_extratrees_binary(
+        Xc_tr, Xc_va, Xc_q, A_tr, scores=rel, n_estimators=n_et, max_depth=6, seed=seed + 19
+    )
+    out["e_iso_rbf"] = _fit_nystrom_kernel_model(
+        Xc_tr, Xc_va, Xc_q, A_tr, inner_cv_folds, is_binary=True, isotropic=True, swap_symmetrize=False
+    )[1:]
+    if mode == "full":
+        out["e_l1"] = _fit_sparse_l1_logistic(
+            bf_tr.concat(),
+            bf_va.concat(),
+            bf_q.concat() if bf_q is not None else None,
+            A_tr,
+            inner_cv_folds,
+            swap_symmetrize=True,
+        )
+        out["e_pair_spline"] = _fit_pair_spline_model(
+            Xc_tr, Xc_va, Xc_q, A_tr, inner_cv_folds, is_binary=True, rel_scores=rel, include_3way=True, swap_symmetrize=False
+        )[1:]
+        out["e_ard_kernel"] = _fit_nystrom_kernel_model(
+            Xc_tr, Xc_va, Xc_q, A_tr, inner_cv_folds, is_binary=True, ard_scores=rel, isotropic=False, swap_symmetrize=False
+        )[1:]
+    return out
+
+
+def _fit_arm_outcome_models_set(
+    bf_a: _BlockBundle,
+    bf_va: _BlockBundle,
+    bf_q: _BlockBundle | None,
+    y_a: np.ndarray,
+    inner_cv_folds: np.ndarray | None,
+    *,
+    is_binary: bool,
+    mode: str,
+    is_refit: bool,
+    seed: int,
+    fallbacks: list[dict[str, Any]],
+    stage_label: str,
+) -> dict[str, tuple[np.ndarray, np.ndarray | None]]:
+    """Fit arm outcome candidate library strictly on bf_a with 100% complete keys (declared fallback)."""
+    if mode == "small":
+        keys_expected = ("m_block", "m_lgb", "m_et", "m_iso_rbf")
+    elif is_binary:
+        keys_expected = ("m_block", "m_l1", "m_pair_spline", "m_ard_kernel", "m_iso_rbf", "m_et", "m_lgb")
+    else:
+        keys_expected = (
+            "m_block",
+            "m_sparse",
+            "m_pair_spline",
+            "m_ard_kernel",
+            "m_iso_rbf",
+            "m_et",
+            "m_lgb",
+            "m_mr_huber_lin",
+            "m_mr_huber_lgb",
+        )
+
+    n_va = bf_va.n_rows
+    n_q = 0 if bf_q is None else bf_q.n_rows
+    ym = float(np.clip(np.mean(y_a), 1e-4, 1.0 - 1e-4)) if is_binary else float(np.mean(y_a))
+    if len(y_a) < 8 or float(np.std(y_a)) < 1e-12:
+        reason = "too_few_arm_rows" if len(y_a) < 8 else "constant_arm_outcome"
+        fallbacks.append({"stage": stage_label, "candidate": "all_arm_models", "reason": reason, "n_arm": int(len(y_a))})
+        const_pair = (np.full(n_va, ym, dtype=np.float64), np.full(n_q, ym, dtype=np.float64) if bf_q is not None else None)
+        return {k: const_pair for k in keys_expected}
+
+    Xa_all = bf_a.concat()
+    Xv_all = bf_va.concat()
+    Xq_all = bf_q.concat() if bf_q is not None else None
+    Xc_a = bf_a.compact_matrix()
+    Xc_v = bf_va.compact_matrix()
+    Xc_q = bf_q.compact_matrix() if bf_q is not None else None
+
+    rel = _interaction_augmented_scores(
+        Xc_a,
+        _marginal_relevance_scores(Xc_a, y_a),
+        y_a - float(np.mean(y_a)),
+        include_3way=(mode == "full"),
+    )
+    ad = _CanonicalFeatureAdapter(max_cols=48)
+    Xt_a = ad.fit_transform(Xc_a, scores=rel)
+    Xt_v = ad.transform(Xc_v)
+    Xt_q = ad.transform(Xc_q) if Xc_q is not None else None
+
+    n_et = 40 if is_refit else 20
+    n_lgb = 50 if is_refit else 30
+    out: dict[str, tuple[np.ndarray, np.ndarray | None]] = {}
+
+    if is_binary:
+        out["m_block"] = _fit_joint_block_logistic(bf_a, bf_va, bf_q, y_a, inner_cv_folds)[:2]
+        out["m_lgb"] = _fit_lgb_binary(Xt_a, Xt_v, Xt_q, y_a, n_estimators=n_lgb, seed=seed)
+        out["m_et"] = _fit_extratrees_binary(Xc_a, Xc_v, Xc_q, y_a, scores=rel, n_estimators=n_et, max_depth=6, seed=seed + 19)
+        out["m_iso_rbf"] = _fit_nystrom_kernel_model(
+            Xc_a, Xc_v, Xc_q, y_a, inner_cv_folds, is_binary=True, isotropic=True
+        )[1:]
+        if mode == "full":
+            out["m_l1"] = _fit_sparse_l1_logistic(Xa_all, Xv_all, Xq_all, y_a, inner_cv_folds)
+            out["m_pair_spline"] = _fit_pair_spline_model(
+                Xc_a, Xc_v, Xc_q, y_a, inner_cv_folds, is_binary=True, rel_scores=rel, include_3way=True
+            )[1:]
+            out["m_ard_kernel"] = _fit_nystrom_kernel_model(
+                Xc_a, Xc_v, Xc_q, y_a, inner_cv_folds, is_binary=True, ard_scores=rel, isotropic=False
+            )[1:]
+        return out
+
+    jb_m = _fit_joint_block_ridge(bf_a, y_a, allow_null_primary=True)
+    out["m_block"] = (jb_m.predict(bf_va), jb_m.predict(bf_q) if bf_q is not None else None)
+    _, lgb_v, lgb_q = _fit_lgb_reg(Xt_a, Xt_v, Xt_q, y_a, n_estimators=n_lgb, seed=seed)
+    out["m_lgb"] = (lgb_v, lgb_q)
+    out["m_et"] = _fit_extratrees_reg(Xc_a, Xc_v, Xc_q, y_a, scores=rel, n_estimators=n_et, max_depth=6, seed=seed + 19)[1:]
+    out["m_iso_rbf"] = _fit_nystrom_kernel_model(
+        Xc_a, Xc_v, Xc_q, y_a, inner_cv_folds, is_binary=False, isotropic=True
+    )[1:]
+    if mode == "full":
+        out["m_sparse"] = _fit_sparse_elasticnet(Xa_all, Xv_all, Xq_all, y_a, inner_cv_folds)[1:]
+        out["m_pair_spline"] = _fit_pair_spline_model(
+            Xc_a, Xc_v, Xc_q, y_a, inner_cv_folds, is_binary=False, rel_scores=rel, include_3way=True
+        )[1:]
+        out["m_ard_kernel"] = _fit_nystrom_kernel_model(
+            Xc_a, Xc_v, Xc_q, y_a, inner_cv_folds, is_binary=False, ard_scores=rel, isotropic=False
+        )[1:]
+        out["m_mr_huber_lin"] = _fit_mr_huber_linear(jb_m, bf_a, bf_va, bf_q, y_a, inner_cv_folds)
+        out["m_mr_huber_lgb"] = _fit_mr_huber_lgb(Xt_a, Xt_v, Xt_q, y_a, n_estimators=n_lgb, seed=seed + 17)
+    return out
+
+
+def _fit_cate_experts_set(
+    bf_tr: _BlockBundle,
+    bf_va: _BlockBundle,
+    bf_q: _BlockBundle | None,
+    A_tr: np.ndarray,
+    Y_tr: np.ndarray,
+    e_tr: np.ndarray,
+    e_va: np.ndarray,
+    e_q: np.ndarray | None,
+    mu0_tr: np.ndarray,
+    mu1_tr: np.ndarray,
+    mu0_va: np.ndarray,
+    mu1_va: np.ndarray,
+    mu0_q: np.ndarray | None,
+    mu1_q: np.ndarray | None,
+    W_tr: np.ndarray,
+    R_tr: np.ndarray,
+    w_prec_tr: np.ndarray,
+    phi_dr_tr: np.ndarray,
+    inner_cv_folds: np.ndarray | None,
+    *,
+    outcome_type: str,
+    mode: str,
+    is_refit: bool,
+    cf_trees: int,
+    seed: int,
+    fallbacks: list[dict[str, Any]],
+    stage_label: str,
+) -> dict[str, tuple[np.ndarray, np.ndarray | None]]:
+    """Fit CATE expert library strictly on bf_tr, returning fold-centered predictions (complete keys)."""
+    is_bin = outcome_type == "binary"
+    is_bnd = outcome_type in ("binary", "rmst")
+    n_tr, n_va = bf_tr.n_rows, bf_va.n_rows
+    n_q = 0 if bf_q is None else bf_q.n_rows
+
+    if mode == "small":
+        expected = ("block_r", "block_dr", "et_r", "lgb_r")
+    else:
+        expected = (
+            "block_r",
+            "block_dr",
+            "x_learner",
+            "sparse_r",
+            "pair_spline_r",
+            "ard_kernel_r",
+            "et_r",
+            "lgb_r",
+            "causal_forest",
+            "dina_bin" if is_bin else "huber_r",
+            "t_plug_stack",
+        )
+
+    zeros_pair = (np.zeros(n_va, dtype=np.float64), np.zeros(n_q, dtype=np.float64) if bf_q is not None else None)
+    if n_tr < 12 or float(np.sum(W_tr * W_tr)) < 1e-8 or float(np.std(R_tr)) < 1e-12:
+        fallbacks.append({"stage": stage_label, "candidate": "all_cate_experts", "reason": "insufficient_signal_or_n"})
+        return {k: zeros_pair for k in expected}
+
+    w_r = w_prec_tr * np.maximum(W_tr * W_tr, 1e-8)
+    safe_W = np.where(np.abs(W_tr) > 1e-4, W_tr, np.where(W_tr >= 0.0, 1e-4, -1e-4))
+    yr_cap = 20.0 if is_bnd else 12.0 * _robust_spread(R_tr)
+    dr_cap = 12.0 * _robust_spread(phi_dr_tr)
+    yr_tr = np.clip(R_tr / safe_W, -yr_cap, yr_cap)
+    dr_tr = np.clip(phi_dr_tr, -dr_cap, dr_cap)
+
+    out: dict[str, tuple[np.ndarray, np.ndarray | None]] = {}
+
+    def _center_store(nm: str, pt_tr: np.ndarray, pv: np.ndarray, pq: np.ndarray | None) -> None:
+        if not (np.all(np.isfinite(pt_tr)) and np.all(np.isfinite(pv)) and (pq is None or np.all(np.isfinite(pq)))):
+            fallbacks.append({"stage": stage_label, "candidate": nm, "reason": "non_finite_prediction"})
+            out[nm] = zeros_pair
+            return
+        mu = float(np.mean(pt_tr))
+        out[nm] = (pv - mu, (pq - mu) if pq is not None else None)
+
+    jb_r = _fit_joint_block_ridge(bf_tr, yr_tr, sample_weight=w_r, allow_null_primary=True)
+    _center_store("block_r", jb_r.predict(bf_tr), jb_r.predict(bf_va), jb_r.predict(bf_q) if bf_q is not None else None)
+
+    jb_dr = _fit_joint_block_ridge(bf_tr, dr_tr, allow_null_primary=True)
+    _center_store("block_dr", jb_dr.predict(bf_tr), jb_dr.predict(bf_va), jb_dr.predict(bf_q) if bf_q is not None else None)
+
+    Xc_tr = bf_tr.compact_matrix()
+    Xc_va = bf_va.compact_matrix()
+    Xc_q = bf_q.compact_matrix() if bf_q is not None else None
+    psi_r_tr = float(np.dot(w_prec_tr * W_tr, R_tr) / max(float(np.sum(w_r)), 1e-12))
+    score_vec_tr = w_prec_tr * W_tr * (R_tr - W_tr * psi_r_tr)
+    rao_int = _interaction_augmented_scores(
+        Xc_tr, _cate_rao_scores(Xc_tr, W_tr, R_tr, w_prec_tr), score_vec_tr, include_3way=(mode == "full")
+    )
+
+    tree_cols = _universal_screen_cols(
+        Xc_tr,
+        rao_int,
+        mult=1.4,
+        min_k=max(6, int(round(24.0 / (1.0 + float(Xc_tr.shape[1]) / 48.0)))),
+        max_k=24,
+    )
+    ad_c = _CanonicalFeatureAdapter(max_cols=24)
+    Xt_tr = ad_c.fit_transform(Xc_tr[:, tree_cols]) if len(tree_cols) else np.zeros((n_tr, 0))
+    Xt_va = ad_c.transform(Xc_va[:, tree_cols]) if len(tree_cols) else np.zeros((n_va, 0))
+    Xt_q = (ad_c.transform(Xc_q[:, tree_cols]) if len(tree_cols) else np.zeros((n_q, 0))) if Xc_q is not None else None
+
+    n_et = 40 if is_refit else 20
+    n_lgb = 45 if is_refit else 28
+
+    et_t, et_v, et_q = _fit_extratrees_reg(
+        Xc_tr, Xc_va, Xc_q, yr_tr, sample_weight=w_r, scores=rao_int, n_estimators=n_et, max_depth=6, seed=seed + 31
+    )
+    _center_store("et_r", et_t, et_v, et_q)
+
+    lgb_t, lgb_v, lgb_q = _fit_lgb_reg(
+        Xt_tr, Xt_va, Xt_q, yr_tr, sample_weight=w_r, is_cate=True, n_estimators=n_lgb, seed=seed + 71, anti_symmetrize=True
+    )
+    _center_store("lgb_r", lgb_t, lgb_v, lgb_q)
+
+    if mode == "small":
+        return out
+
+    # Full V3 CATE library
+    m1_tr = A_tr > 0.5
+    if int(np.sum(m1_tr)) >= 8 and int(np.sum(~m1_tr)) >= 8:
+        bf_tr0 = bf_tr.slice_rows(np.where(~m1_tr)[0])
+        bf_tr1 = bf_tr.slice_rows(np.where(m1_tr)[0])
+        if is_refit:
+            # On refit, mu0_tr and mu1_tr are strictly inner-OOF on tr (zero leakage from va!)
+            imp_1 = Y_tr[m1_tr] - mu0_tr[m1_tr]
+            imp_0 = mu1_tr[~m1_tr] - Y_tr[~m1_tr]
+        else:
+            # Inside inner CV (itr -> iva), fit disjoint cross-arm nuisances STRICTLY on itr
+            # so iva outcomes NEVER enter itr's X-learner targets!
+            m0_d = _fit_joint_block_ridge(bf_tr0, Y_tr[~m1_tr], allow_null_primary=True)
+            m1_d = _fit_joint_block_ridge(bf_tr1, Y_tr[m1_tr], allow_null_primary=True)
+            imp_1 = Y_tr[m1_tr] - (np.clip(m0_d.predict(bf_tr1), 1e-5, 1.0 - 1e-5) if is_bnd else m0_d.predict(bf_tr1))
+            imp_0 = (np.clip(m1_d.predict(bf_tr0), 1e-5, 1.0 - 1e-5) if is_bnd else m1_d.predict(bf_tr0)) - Y_tr[~m1_tr]
+        x1 = _fit_joint_block_ridge(bf_tr1, imp_1, allow_null_primary=False)
+        x0 = _fit_joint_block_ridge(bf_tr0, imp_0, allow_null_primary=False)
+        xt_t = (1.0 - e_tr) * x1.predict(bf_tr) + e_tr * x0.predict(bf_tr)
+        xt_v = (1.0 - e_va) * x1.predict(bf_va) + e_va * x0.predict(bf_va)
+        xt_q = ((1.0 - e_q) * x1.predict(bf_q) + e_q * x0.predict(bf_q)) if (bf_q is not None and e_q is not None) else None
+        _center_store("x_learner", xt_t, xt_v, xt_q)
+    else:
+        fallbacks.append({"stage": stage_label, "candidate": "x_learner", "reason": "min_arm_lt_8"})
+        out["x_learner"] = zeros_pair
+
+    sp_t, sp_v, sp_q = _fit_sparse_elasticnet(
+        bf_tr.concat(), bf_va.concat(), bf_q.concat() if bf_q is not None else None, yr_tr, inner_cv_folds,
+        sample_weight=w_r, allow_null=False, rao_W=W_tr, rao_R=R_tr, rao_wp=w_prec_tr,
+    )
+    _center_store("sparse_r", sp_t, sp_v, sp_q)
+
+    ps_t, ps_v, ps_q = _fit_pair_spline_model(
+        Xc_tr, Xc_va, Xc_q, yr_tr, inner_cv_folds, is_binary=False, sample_weight=w_r,
+        rel_scores=rao_int, score_vec_tr=score_vec_tr, allow_null=True, include_3way=True,
+    )
+    _center_store("pair_spline_r", ps_t, ps_v, ps_q)
+
+    ak_t, ak_v, ak_q = _fit_nystrom_kernel_model(
+        Xc_tr, Xc_va, Xc_q, yr_tr, inner_cv_folds, is_binary=False, sample_weight=w_r,
+        ard_scores=rao_int, isotropic=False, allow_null=True,
+    )
+    _center_store("ard_kernel_r", ak_t, ak_v, ak_q)
+
+    # Anti-symmetrized honest CausalForest (exact treatment-swap equivariance!)
+    if Xt_tr.shape[1] > 0 and n_tr >= 60:
+        try:
+            msl = min(max(5, int(round(2.5 + 0.5 * math.sqrt(n_tr)))), max(5, n_tr // 6))
+            half_trees = max(20, (cf_trees if is_refit else max(40, cf_trees // 2)) // 2)
+            cf_pos = CausalForest(
+                n_estimators=half_trees, max_depth=5, min_samples_leaf=msl, honest=True,
+                max_features=1.0, n_jobs=1, random_state=seed + 150,
+            ).fit(Xt_tr, W_tr[:, None], R_tr)
+            cf_neg = CausalForest(
+                n_estimators=half_trees, max_depth=5, min_samples_leaf=msl, honest=True,
+                max_features=1.0, n_jobs=1, random_state=seed + 150,
+            ).fit(Xt_tr, (-W_tr)[:, None], R_tr)
+            cft = 0.5 * (np.asarray(cf_pos.predict(Xt_tr), float).ravel() - np.asarray(cf_neg.predict(Xt_tr), float).ravel())
+            cfv = 0.5 * (np.asarray(cf_pos.predict(Xt_va), float).ravel() - np.asarray(cf_neg.predict(Xt_va), float).ravel())
+            cfq = (
+                0.5 * (np.asarray(cf_pos.predict(Xt_q), float).ravel() - np.asarray(cf_neg.predict(Xt_q), float).ravel())
+                if Xt_q is not None
+                else None
+            )
+            _center_store("causal_forest", cft, cfv, cfq)
+        except Exception as exc:
+            fallbacks.append({"stage": stage_label, "candidate": "causal_forest", "reason": f"exception:{type(exc).__name__}"})
+            out["causal_forest"] = zeros_pair
+    else:
+        fallbacks.append({"stage": stage_label, "candidate": "causal_forest", "reason": "n_tr_lt_60_or_empty_x"})
+        out["causal_forest"] = zeros_pair
+
+    if is_bin:
+        Xd_tr, _ = jb_r.build_scaled_matrix(bf_tr)
+        Xd_va, _ = jb_r.build_scaled_matrix(bf_va)
+        Xd_q = jb_r.build_scaled_matrix(bf_q)[0] if bf_q is not None else None
+        if Xd_tr.shape[1] > 0 and n_tr >= 24 and float(np.std(Y_tr)) > 1e-12:
+            if Xd_tr.shape[1] > 80:
+                ad_d = _CanonicalFeatureAdapter(max_cols=80)
+                Xd_tr = ad_d.fit_transform(Xd_tr, scores=_cate_rao_scores(Xd_tr, W_tr, R_tr, w_prec_tr))
+                Xd_va = ad_d.transform(Xd_va)
+                Xd_q = ad_d.transform(Xd_q) if Xd_q is not None else None
+            dn_tr = dina_mod.nuisances(e_tr, mu0_tr, mu1_tr)
+            dn_va = dina_mod.nuisances(e_va, mu0_va, mu1_va)
+            dn_q = dina_mod.nuisances(e_q, mu0_q, mu1_q) if (e_q is not None and mu0_q is not None and mu1_q is not None) else None
+            a_t, nu_t = dn_tr["a"], dn_tr["nu"]
+            best_r = 0.12
+            if inner_cv_folds is not None and len(np.unique(inner_cv_folds)) >= 2 and n_tr >= 36:
+                best_l = float("inf")
+                for rv in (0.5, 0.12, 0.03):
+                    ls = []
+                    for ik in np.unique(inner_cv_folds):
+                        itr, iva = inner_cv_folds != ik, inner_cv_folds == ik
+                        try:
+                            dm = dina_mod.fit(Xd_tr[itr], Y_tr[itr], A_tr[itr], a_t[itr], nu_t[itr], regularization=rv, max_iter=150, tolerance=1e-5)
+                            ls.append(float(np.mean(dina_mod.loss(Y_tr[iva], A_tr[iva], a_t[iva], nu_t[iva], dm.predict(Xd_tr[iva])))))
+                        except Exception:
+                            ls = []
+                            break
+                    if ls and float(np.mean(ls)) < best_l:
+                        best_l, best_r = float(np.mean(ls)), rv
+            try:
+                dm_f = dina_mod.fit(Xd_tr, Y_tr, A_tr, a_t, nu_t, regularization=best_r, max_iter=300, tolerance=1e-6)
+                p0t, p1t = dina_mod.counterfactuals(dm_f.predict(Xd_tr), a_t, nu_t)
+                p0v, p1v = dina_mod.counterfactuals(dm_f.predict(Xd_va), dn_va["a"], dn_va["nu"])
+                if Xd_q is not None and dn_q is not None:
+                    p0q, p1q = dina_mod.counterfactuals(dm_f.predict(Xd_q), dn_q["a"], dn_q["nu"])
+                    dq = p1q - p0q
+                else:
+                    dq = None
+                _center_store("dina_bin", p1t - p0t, p1v - p0v, dq)
+            except Exception as exc:
+                fallbacks.append({"stage": stage_label, "candidate": "dina_bin", "reason": f"exception:{type(exc).__name__}"})
+                out["dina_bin"] = zeros_pair
+        else:
+            fallbacks.append({"stage": stage_label, "candidate": "dina_bin", "reason": "insufficient_support"})
+            out["dina_bin"] = zeros_pair
+    else:
+        ht, hv, hq = _fit_huber_r_learner(jb_r, bf_tr, bf_va, bf_q, W_tr, R_tr, inner_cv_folds)
+        _center_store("huber_r", ht, hv, hq)
+
+    # Strictly inner-OOF stacked T-learner expert (centered strictly on tr!)
+    t_tr = mu1_tr - mu0_tr
+    t_va = mu1_va - mu0_va
+    t_q = (mu1_q - mu0_q) if (mu1_q is not None and mu0_q is not None) else None
+    _center_store("t_plug_stack", t_tr, t_va, t_q)
+    return out
+
+
+def _fit_pooled_midpoint_inside_tr(
+    bf_tr: _BlockBundle,
+    bf_va: _BlockBundle,
+    bf_q: _BlockBundle,
+    A_tr: np.ndarray,
+    Y_tr: np.ndarray,
+    mu0_in: np.ndarray,
+    mu1_in: np.ndarray,
+    mu0_va: np.ndarray,
+    mu1_va: np.ndarray,
+    mu0_q: np.ndarray,
+    mu1_q: np.ndarray,
+    tau_tr: np.ndarray,
+    in_folds: np.ndarray,
+    *,
+    outcome_type: str,
+    mode: str,
+    seed: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Fit pooled midpoint b(X) strictly inside tr using inner-CV simplex stacking."""
+    is_bnd = outcome_type in ("binary", "rmst")
+    is_cont = outcome_type == "continuous"
+    n_tr = bf_tr.n_rows
+    ym_tr = Y_tr - (A_tr - 0.5) * (np.clip(tau_tr, -0.96, 0.96) if is_bnd else tau_tr)
+    arm_mid_in = 0.5 * (mu0_in + mu1_in)
+    arm_mid_va = 0.5 * (mu0_va + mu1_va)
+    arm_mid_q = 0.5 * (mu0_q + mu1_q)
+
+    if n_tr < 20 or float(np.std(ym_tr)) < 1e-12:
+        return arm_mid_in, arm_mid_va, arm_mid_q
+
+    cand_names = ("b_arm_mid", "b_block", "b_lgb") if mode == "small" else (
+        ("b_arm_mid", "b_block", "b_sparse", "b_pair_spline", "b_lgb", "b_mr_huber_lin")
+        if is_cont
+        else ("b_arm_mid", "b_block", "b_sparse", "b_pair_spline", "b_lgb")
+    )
+
+    def _fit_mid_base(bf_i: _BlockBundle, bf_v: _BlockBundle, bf_qv: _BlockBundle | None, y_i: np.ndarray, is_ref: bool) -> dict[str, tuple[np.ndarray, np.ndarray | None]]:
+        jb = _fit_joint_block_ridge(bf_i, y_i, allow_null_primary=True)
+        Xc_i, Xc_v = bf_i.compact_matrix(), bf_v.compact_matrix()
+        Xc_qv = bf_qv.compact_matrix() if bf_qv is not None else None
+        rel = _interaction_augmented_scores(Xc_i, _marginal_relevance_scores(Xc_i, y_i), y_i - float(np.mean(y_i)), include_3way=(mode == "full"))
+        ad_b = _CanonicalFeatureAdapter(max_cols=48)
+        Xt_i = ad_b.fit_transform(Xc_i, scores=rel)
+        Xt_v = ad_b.transform(Xc_v)
+        Xt_qv = ad_b.transform(Xc_qv) if Xc_qv is not None else None
+        res_m: dict[str, tuple[np.ndarray, np.ndarray | None]] = {
+            "b_block": (jb.predict(bf_v), jb.predict(bf_qv) if bf_qv is not None else None),
+            "b_lgb": _fit_lgb_reg(Xt_i, Xt_v, Xt_qv, y_i, n_estimators=50 if is_ref else 30, seed=seed + 11)[1:],
+        }
+        if mode == "full":
+            res_m["b_sparse"] = _fit_sparse_elasticnet(bf_i.concat(), bf_v.concat(), bf_qv.concat() if bf_qv is not None else None, y_i, None)[1:]
+            res_m["b_pair_spline"] = _fit_pair_spline_model(Xc_i, Xc_v, Xc_qv, y_i, None, is_binary=False, rel_scores=rel, include_3way=True)[1:]
+            if is_cont:
+                res_m["b_mr_huber_lin"] = _fit_mr_huber_linear(jb, bf_i, bf_v, bf_qv, y_i, None)
+        return res_m
+
+    uniq = np.unique(in_folds)
+    in_oof = {nm: np.full(n_tr, np.nan, dtype=np.float64) for nm in cand_names}
+    in_oof["b_arm_mid"][:] = arm_mid_in
+    for m in uniq:
+        itr, iva = np.where(in_folds != m)[0], np.where(in_folds == m)[0]
+        preds_m = _fit_mid_base(bf_tr.slice_rows(itr), bf_tr.slice_rows(iva), None, ym_tr[itr], is_ref=False)
+        for nm, (pv, _) in preds_m.items():
+            in_oof[nm][iva] = pv
+
+    _assert_complete_fold_dict(in_oof, cand_names, n_tr, stage="midpoint_inner_cv")
+    B_in = np.column_stack([in_oof[nm] for nm in cand_names])
+    if is_bnd:
+        B_in = np.clip(B_in, 1e-4, 1.0 - 1e-4)
+    w_mid = _solve_simplex_mse(B_in, ym_tr, l2_reg=1e-4)
+
+    ref_m = _fit_mid_base(bf_tr, bf_va, bf_q, ym_tr, is_ref=True)
+    ref_va = {"b_arm_mid": arm_mid_va, **{nm: pv for nm, (pv, _) in ref_m.items()}}
+    ref_q = {"b_arm_mid": arm_mid_q, **{nm: pq for nm, (_, pq) in ref_m.items() if pq is not None}}
+    B_va = np.column_stack([ref_va[nm] for nm in cand_names])
+    B_q = np.column_stack([ref_q[nm] for nm in cand_names])
+    if is_bnd:
+        B_va = np.clip(B_va, 1e-4, 1.0 - 1e-4)
+        B_q = np.clip(B_q, 1e-4, 1.0 - 1e-4)
+
+    b_in_out = B_in @ w_mid
+    b_va_out = B_va @ w_mid
+    b_q_out = B_q @ w_mid
+    if is_bnd:
+        return np.clip(b_in_out, 1e-4, 1.0 - 1e-4), np.clip(b_va_out, 1e-4, 1.0 - 1e-4), np.clip(b_q_out, 1e-4, 1.0 - 1e-4)
+    return b_in_out, b_va_out, b_q_out
+
+
+def _fit_outer_fold_universe(
+    *,
+    fold_k: int,
+    bf_tr: _BlockBundle,
+    bf_va: _BlockBundle,
+    bf_q: _BlockBundle,
+    A_tr_int: np.ndarray,
+    Y_tr_raw: np.ndarray,
+    t_tr_norm: np.ndarray | None,
+    ev_tr: np.ndarray | None,
+    outcome_type: str,
+    mode: str,
+    alpha_grid: tuple[float, ...],
+    rmst_n_bins: int,
+    cf_trees: int,
+    seed: int,
+) -> _OuterFoldResult:
+    """Hermetically sealed outer-fold universe: NEVER receives Y_va or A_va!
+
+    Every scaling parameter, inner CV split, base nuisance model, simplex
+    stacking weight, Platt calibrator, small-arm pooled weight, RMST hazard,
+    CATE expert (incl. t_plug_stack), convex-simplex CATE weight, EB shrinkage,
+    midpoint model, and binary counterfactual calibrator is fitted STRICTLY on
+    ``tr`` and applied ONCE to ``va`` and ``q``.
+    """
+    fallbacks: list[dict[str, Any]] = []
+    n_tr, n_va, n_q = bf_tr.n_rows, bf_va.n_rows, bf_q.n_rows
+    A_tr = A_tr_int.astype(np.float64)
+    is_bin = outcome_type == "binary"
+    is_rmst = outcome_type == "rmst"
+    is_bnd = is_bin or is_rmst
+
+    # 1. Strictly fold-k-local outcome scaling (ZERO leakage from va!)
+    if is_bin or is_rmst:
+        y_loc_k, y_scale_k = 0.0, 1.0
+        Y_tr_s = Y_tr_raw.astype(np.float64)
+        y_surr_tr = np.minimum(t_tr_norm, 1.0) if (is_rmst and t_tr_norm is not None) else Y_tr_s
+    else:
+        y_loc_k, y_scale_k = _robust_continuous_scale(Y_tr_raw)
+        Y_tr_s = (Y_tr_raw - y_loc_k) / y_scale_k
+        y_surr_tr = Y_tr_s
+
+    n0_tr, n1_tr = int(np.sum(A_tr < 0.5)), int(np.sum(A_tr >= 0.5))
+    n_min_tr = min(n0_tr, n1_tr)
+    M_in = 3 if (n_min_tr >= 12 and n_tr >= 60) else 2
+    in_folds = _swap_symmetric_folds(A_tr_int, M_in, seed=seed + 101 + fold_k * 31)
+    uniq_in = np.unique(in_folds)
+
+    pi_min_tr = min(float(np.mean(A_tr)), 1.0 - float(np.mean(A_tr)))
+    eta_clip_k = max(0.005, min(0.015, 0.10 * pi_min_tr, 0.5 / math.sqrt(max(float(n_tr), 1.0))))
+
+    # 2. Propensity: strictly inner M-fold CV -> inner simplex weights -> inner Platt -> refit on tr
+    e_in_base: dict[str, np.ndarray] = {}
+    writes_e = np.zeros(n_tr, dtype=np.int64)
+    for m in uniq_in:
+        itr, iva = np.where(in_folds != m)[0], np.where(in_folds == m)[0]
+        writes_e[iva] += 1
+        res_em = _fit_propensity_models_set(
+            bf_tr.slice_rows(itr), bf_tr.slice_rows(iva), None,
+            A_tr[itr], y_surr_tr[itr], None,
+            mode=mode, is_refit=False, seed=seed + 307 + fold_k * 17 + int(m),
+        )
+        for nm, (pv, _) in res_em.items():
+            if nm not in e_in_base:
+                e_in_base[nm] = np.full(n_tr, np.nan, dtype=np.float64)
+            e_in_base[nm][iva] = pv
+    if not np.all(writes_e == 1):
+        raise RuntimeError(f"[fold {fold_k}] Propensity inner-CV write count violation")
+    e_names = sorted(e_in_base)
+    _assert_complete_fold_dict(e_in_base, e_names, n_tr, stage=f"fold{fold_k}_prop_in")
+    E_in_mat = np.column_stack([e_in_base[nm] for nm in e_names])
+
+    # Strictly inner-nested propensity stack on tr (each inner fold m weighted from in_folds != m)
+    e_in_raw = np.full(n_tr, np.nan, dtype=np.float64)
+    for m in uniq_in:
+        itr_m, iva_m = in_folds != m, in_folds == m
+        w_em = _fit_simplex_weights(E_in_mat[itr_m], A_tr[itr_m], is_binary=True)
+        e_in_raw[iva_m] = np.clip(E_in_mat[iva_m] @ w_em, 1e-5, 1.0 - 1e-5)
+    w_e_k = _fit_simplex_weights(E_in_mat, A_tr, is_binary=True)
+    use_platt, platt_a, platt_b, e_in = _fit_inner_platt_gate(e_in_raw, A_tr, in_folds, eta_clip_k)
+
+    # Refit propensity models once on ALL of tr -> predict ONCE onto va & q
+    ref_cv = in_folds if mode == "full" else None
+    e_ref = _fit_propensity_models_set(
+        bf_tr, bf_va, bf_q, A_tr, y_surr_tr, ref_cv,
+        mode=mode, is_refit=True, seed=seed + 353 + fold_k * 17,
+    )
+    e_va_raw = np.clip(np.column_stack([e_ref[nm][0] for nm in e_names]) @ w_e_k, 1e-5, 1.0 - 1e-5)
+    e_q_raw = np.clip(np.column_stack([e_ref[nm][1] for nm in e_names]) @ w_e_k, 1e-5, 1.0 - 1e-5)
+    if use_platt:
+        e_va = np.clip(expit(np.clip(platt_a + platt_b * logit(e_va_raw), -25.0, 25.0)), eta_clip_k, 1.0 - eta_clip_k)
+        e_q = np.clip(expit(np.clip(platt_a + platt_b * logit(e_q_raw), -25.0, 25.0)), eta_clip_k, 1.0 - eta_clip_k)
+    else:
+        e_va = np.clip(e_va_raw, eta_clip_k, 1.0 - eta_clip_k)
+        e_q = np.clip(e_q_raw, eta_clip_k, 1.0 - eta_clip_k)
+
+    # 3. Arm Outcomes (Binary / Continuous / Unclipped RMST): strictly inner M-fold CV -> refit on tr
+    rmst_models_k: tuple[_RMSTArmModel, _RMSTArmModel] | None = None
+    if is_rmst:
+        assert t_tr_norm is not None and ev_tr is not None
+        edges_k, bin_locs_k = _build_fold_rmst_grid_and_locs(t_tr_norm, ev_tr, max_bins=rmst_n_bins)
+        mu0_in = np.full(n_tr, np.nan, dtype=np.float64)
+        mu1_in = np.full(n_tr, np.nan, dtype=np.float64)
+        Y_in_eff = np.full(n_tr, np.nan, dtype=np.float64)
+        for m in uniq_in:
+            itr, iva = np.where(in_folds != m)[0], np.where(in_folds == m)[0]
+            itr0 = itr[A_tr[itr] < 0.5]
+            itr1 = itr[A_tr[itr] >= 0.5]
+            bf_iva = bf_tr.slice_rows(iva)
+            # Fit inner RMST arm models strictly on itr0 / itr1
+            s0_i = _RMSTArmModel(edges_k, bin_locs_k, use_lgb=(mode == "full"), seed=seed + 401 + fold_k * 19 + int(m))
+            s1_i = _RMSTArmModel(edges_k, bin_locs_k, use_lgb=(mode == "full"), seed=seed + 401 + fold_k * 19 + int(m))
+            loc0_i = np.arange(len(itr0), dtype=np.int64) % 2
+            loc1_i = np.arange(len(itr1), dtype=np.int64) % 2
+            s0_i.fit(bf_tr.slice_rows(itr0), t_tr_norm[itr0], ev_tr[itr0], loc0_i)
+            s1_i.fit(bf_tr.slice_rows(itr1), t_tr_norm[itr1], ev_tr[itr1], loc1_i)
+            mu0_in[iva] = s0_i.predict_mu_and_pseudo(bf_iva)[0]
+            mu1_in[iva] = s1_i.predict_mu_and_pseudo(bf_iva)[0]
+            for arm_v, sm in ((0, s0_i), (1, s1_i)):
+                vm = (A_tr[iva] < 0.5) if arm_v == 0 else (A_tr[iva] >= 0.5)
+                if np.any(vm):
+                    vi = iva[vm]
+                    _, yrr_i, _ = sm.predict_mu_and_pseudo(bf_iva.slice_rows(np.where(vm)[0]), t_tr_norm[vi], ev_tr[vi])
+                    assert yrr_i is not None
+                    Y_in_eff[vi] = yrr_i  # UNCLIPPED!
+        if not (np.all(np.isfinite(mu0_in)) and np.all(np.isfinite(mu1_in)) and np.all(np.isfinite(Y_in_eff))):
+            raise RuntimeError(f"[fold {fold_k}] Incomplete inner RMST predictions")
+
+        # Refit arm 0 and arm 1 RMST models on ALL of tr
+        i0_all, i1_all = np.where(A_tr < 0.5)[0], np.where(A_tr >= 0.5)[0]
+        s0_k = _RMSTArmModel(edges_k, bin_locs_k, use_lgb=(mode == "full"), seed=seed + 433 + fold_k * 19).fit(
+            bf_tr.slice_rows(i0_all), t_tr_norm[i0_all], ev_tr[i0_all], in_folds[i0_all]
+        )
+        s1_k = _RMSTArmModel(edges_k, bin_locs_k, use_lgb=(mode == "full"), seed=seed + 433 + fold_k * 19).fit(
+            bf_tr.slice_rows(i1_all), t_tr_norm[i1_all], ev_tr[i1_all], in_folds[i1_all]
+        )
+        mu0_va_s = s0_k.predict_mu_and_pseudo(bf_va)[0]
+        mu1_va_s = s1_k.predict_mu_and_pseudo(bf_va)[0]
+        mu0_q_s = s0_k.predict_mu_and_pseudo(bf_q)[0]
+        mu1_q_s = s1_k.predict_mu_and_pseudo(bf_q)[0]
+        rmst_models_k = (s0_k, s1_k)
+    else:
+        Y_in_eff = Y_tr_s
+        m0_in_base: dict[str, np.ndarray] = {}
+        m1_in_base: dict[str, np.ndarray] = {}
+        writes_m = np.zeros(n_tr, dtype=np.int64)
+        for m in uniq_in:
+            itr, iva = np.where(in_folds != m)[0], np.where(in_folds == m)[0]
+            writes_m[iva] += 1
+            itr0, itr1 = itr[A_tr[itr] < 0.5], itr[A_tr[itr] >= 0.5]
+            bf_iva = bf_tr.slice_rows(iva)
+            cv0 = in_folds[itr0] if (mode == "full" and len(uniq_in) >= 3) else None
+            cv1 = in_folds[itr1] if (mode == "full" and len(uniq_in) >= 3) else None
+            r0_m = _fit_arm_outcome_models_set(
+                bf_tr.slice_rows(itr0), bf_iva, None, Y_tr_s[itr0], cv0,
+                is_binary=is_bin, mode=mode, is_refit=False, seed=seed + 401 + fold_k * 19 + int(m),
+                fallbacks=fallbacks, stage_label=f"fold{fold_k}_in{int(m)}_arm0",
+            )
+            r1_m = _fit_arm_outcome_models_set(
+                bf_tr.slice_rows(itr1), bf_iva, None, Y_tr_s[itr1], cv1,
+                is_binary=is_bin, mode=mode, is_refit=False, seed=seed + 401 + fold_k * 19 + int(m),
+                fallbacks=fallbacks, stage_label=f"fold{fold_k}_in{int(m)}_arm1",
+            )
+            for nm, (pv, _) in r0_m.items():
+                if nm not in m0_in_base:
+                    m0_in_base[nm] = np.full(n_tr, np.nan, dtype=np.float64)
+                m0_in_base[nm][iva] = pv
+            for nm, (pv, _) in r1_m.items():
+                if nm not in m1_in_base:
+                    m1_in_base[nm] = np.full(n_tr, np.nan, dtype=np.float64)
+                m1_in_base[nm][iva] = pv
+
+        if not np.all(writes_m == 1):
+            raise RuntimeError(f"[fold {fold_k}] Outcome inner-CV write count violation")
+        m_names = sorted(set(m0_in_base) & set(m1_in_base))
+        _assert_complete_fold_dict(m0_in_base, m_names, n_tr, stage=f"fold{fold_k}_arm0_in")
+        _assert_complete_fold_dict(m1_in_base, m_names, n_tr, stage=f"fold{fold_k}_arm1_in")
+        M0_in = np.column_stack([m0_in_base[nm] for nm in m_names])
+        M1_in = np.column_stack([m1_in_base[nm] for nm in m_names])
+
+        def _arm_weights_on_subset(sub_mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            m0_sub = sub_mask & (A_tr < 0.5)
+            m1_sub = sub_mask & (A_tr >= 0.5)
+            w0 = _fit_simplex_weights(M0_in[m0_sub], Y_tr_s[m0_sub], is_binary=is_bin)
+            w1 = _fit_simplex_weights(M1_in[m1_sub], Y_tr_s[m1_sub], is_binary=is_bin)
+            n0_s, n1_s = float(np.sum(m0_sub)), float(np.sum(m1_sub))
+            if min(n0_s, n1_s) < 120.0 and int(np.sum(sub_mask)) >= 16:
+                M_fact = np.where((A_tr >= 0.5)[:, None], M1_in, M0_in)
+                w_pool = _fit_simplex_weights(M_fact[sub_mask], Y_tr_s[sub_mask], is_binary=is_bin)
+                w0 = (n0_s * w0 + 30.0 * w_pool) / (n0_s + 30.0)
+                w1 = (n1_s * w1 + 30.0 * w_pool) / (n1_s + 30.0)
+            return w0, w1
+
+        # Inner-nested arm predictions on tr (strictly out-of-fold inside tr!)
+        mu0_in = np.full(n_tr, np.nan, dtype=np.float64)
+        mu1_in = np.full(n_tr, np.nan, dtype=np.float64)
+        for m in uniq_in:
+            itr_m, iva_m = in_folds != m, in_folds == m
+            w0_m, w1_m = _arm_weights_on_subset(itr_m)
+            mu0_in[iva_m] = M0_in[iva_m] @ w0_m
+            mu1_in[iva_m] = M1_in[iva_m] @ w1_m
+        if is_bin:
+            mu0_in = np.clip(mu0_in, 1e-5, 1.0 - 1e-5)
+            mu1_in = np.clip(mu1_in, 1e-5, 1.0 - 1e-5)
+
+        w_m0_k, w_m1_k = _arm_weights_on_subset(np.ones(n_tr, dtype=bool))
+
+        # Refit arm 0 & arm 1 models on ALL of tr -> predict ONCE onto va & q
+        i0_all, i1_all = np.where(A_tr < 0.5)[0], np.where(A_tr >= 0.5)[0]
+        r0_f = _fit_arm_outcome_models_set(
+            bf_tr.slice_rows(i0_all), bf_va, bf_q, Y_tr_s[i0_all], in_folds[i0_all] if mode == "full" else None,
+            is_binary=is_bin, mode=mode, is_refit=True, seed=seed + 433 + fold_k * 19,
+            fallbacks=fallbacks, stage_label=f"fold{fold_k}_refit_arm0",
+        )
+        r1_f = _fit_arm_outcome_models_set(
+            bf_tr.slice_rows(i1_all), bf_va, bf_q, Y_tr_s[i1_all], in_folds[i1_all] if mode == "full" else None,
+            is_binary=is_bin, mode=mode, is_refit=True, seed=seed + 433 + fold_k * 19,
+            fallbacks=fallbacks, stage_label=f"fold{fold_k}_refit_arm1",
+        )
+        mu0_va_s = np.column_stack([r0_f[nm][0] for nm in m_names]) @ w_m0_k
+        mu0_q_s = np.column_stack([r0_f[nm][1] for nm in m_names]) @ w_m0_k
+        mu1_va_s = np.column_stack([r1_f[nm][0] for nm in m_names]) @ w_m1_k
+        mu1_q_s = np.column_stack([r1_f[nm][1] for nm in m_names]) @ w_m1_k
+        if is_bin:
+            mu0_va_s = np.clip(mu0_va_s, 1e-5, 1.0 - 1e-5)
+            mu0_q_s = np.clip(mu0_q_s, 1e-5, 1.0 - 1e-5)
+            mu1_va_s = np.clip(mu1_va_s, 1e-5, 1.0 - 1e-5)
+            mu1_q_s = np.clip(mu1_q_s, 1e-5, 1.0 - 1e-5)
+
+    # 4. Inner-OOF TMLE & Orthogonal Residuals strictly inside tr (ZERO va contact!)
+    psi1_in, mu1_in_s, _, _ = _tmle_arm_exact(Y_in_eff, A_tr, mu1_in, e_in, outcome_type=outcome_type)
+    psi0_in, mu0_in_s, _, _ = _tmle_arm_exact(Y_in_eff, 1.0 - A_tr, mu0_in, 1.0 - e_in, outcome_type=outcome_type)
+    ate_in = psi1_in - psi0_in
+    m_in = (1.0 - e_in) * mu0_in + e_in * mu1_in
+    W_in = A_tr - e_in
+    R_in = Y_in_eff - m_in
+    phi_dr_in = (mu1_in_s - mu0_in_s) + (A_tr / e_in) * (Y_in_eff - mu1_in_s) - ((1.0 - A_tr) / (1.0 - e_in)) * (Y_in_eff - mu0_in_s)
+    w_prec_in = (1.0 / np.clip(m_in * (1.0 - m_in), 0.025, 0.25)) if is_bin else np.ones(n_tr, dtype=np.float64)
+    w_prec_in /= max(float(np.mean(w_prec_in)), 1e-12)
+
+    # 5. Strictly Inner-CV CATE Experts + Convex Simplex Stacking + EB Attenuation inside tr!
+    c_in_base: dict[str, np.ndarray] = {}
+    writes_c = np.zeros(n_tr, dtype=np.int64)
+    for m in uniq_in:
+        itr, iva = np.where(in_folds != m)[0], np.where(in_folds == m)[0]
+        writes_c[iva] += 1
+        sub_cv = in_folds[itr] if (mode == "full" and len(uniq_in) >= 3) else None
+        res_cm = _fit_cate_experts_set(
+            bf_tr.slice_rows(itr), bf_tr.slice_rows(iva), None,
+            A_tr[itr], Y_in_eff[itr],
+            e_in[itr], e_in[iva], None,
+            mu0_in[itr], mu1_in[itr], mu0_in[iva], mu1_in[iva], None, None,
+            W_in[itr], R_in[itr], w_prec_in[itr], phi_dr_in[itr], sub_cv,
+            outcome_type=outcome_type, mode=mode, is_refit=False, cf_trees=cf_trees,
+            seed=seed + 503 + fold_k * 23 + int(m),
+            fallbacks=fallbacks, stage_label=f"fold{fold_k}_in{int(m)}_cate",
+        )
+        for nm, (pv, _) in res_cm.items():
+            if nm not in c_in_base:
+                c_in_base[nm] = np.full(n_tr, np.nan, dtype=np.float64)
+            c_in_base[nm][iva] = pv
+    if not np.all(writes_c == 1):
+        raise RuntimeError(f"[fold {fold_k}] CATE inner-CV write count violation")
+    c_names = sorted(c_in_base)
+    _assert_complete_fold_dict(c_in_base, c_names, n_tr, stage=f"fold{fold_k}_cate_in")
+
+    # Refit CATE experts once on ALL of tr -> predict ONCE onto va & q
+    c_ref = _fit_cate_experts_set(
+        bf_tr, bf_va, bf_q,
+        A_tr, Y_in_eff,
+        e_in, e_va, e_q,
+        mu0_in, mu1_in, mu0_va_s, mu1_va_s, mu0_q_s, mu1_q_s,
+        W_in, R_in, w_prec_in, phi_dr_in, in_folds if mode == "full" else None,
+        outcome_type=outcome_type, mode=mode, is_refit=True, cf_trees=cf_trees,
+        seed=seed + 577 + fold_k * 23,
+        fallbacks=fallbacks, stage_label=f"fold{fold_k}_refit_cate",
+    )
+
+    # Normalized convex simplex stacking with explicit null anchor (ZERO 1/sd explosion!)
+    active_c = [
+        nm
+        for nm in c_names
+        if float(np.std(c_in_base[nm])) > 1e-8
+        and np.all(np.isfinite(c_ref[nm][0]))
+        and (c_ref[nm][1] is not None and np.all(np.isfinite(c_ref[nm][1])))
+    ]
+    r_const_in = R_in - W_in * ate_in
+
+    def _fit_cate_simplex(sub_mask: np.ndarray) -> np.ndarray:
+        if not active_c or int(np.sum(sub_mask)) < 16:
+            return np.array([1.0], dtype=np.float64)
+        C_sub = np.column_stack([np.zeros(int(np.sum(sub_mask)), dtype=np.float64)] + [c_in_base[nm][sub_mask] for nm in active_c])
+        W_sub = W_in[sub_mask]
+        rc_sub = r_const_in[sub_mask]
+        wp_sub = w_prec_in[sub_mask]
+        # Weighted orthogonal R-loss design matrix: [0, W * c_1, ..., W * c_K]
+        P_r = C_sub * W_sub[:, None]
+        pen_mask = np.ones(len(active_c) + 1, dtype=np.float64)
+        pen_mask[0] = 0.0  # Never penalize the exact null anchor!
+        # Scale L2 tie-breaker to orthogonal R-loss curvature (never flattening simplex weights!)
+        w2_bar = max(float(np.mean(wp_sub * W_sub * W_sub)), 1e-4)
+        l2_c = 1e-4 * w2_bar
+        return _solve_simplex_mse(P_r, rc_sub, sample_weight=wp_sub, l2_reg=l2_c, penalize_mask=pen_mask)
+
+    if active_c:
+        # Inner-nested CATE direction inside tr for unbiased inner EB shrinkage
+        d_in_nested = np.full(n_tr, np.nan, dtype=np.float64)
+        C_in_full = np.column_stack([np.zeros(n_tr, dtype=np.float64)] + [c_in_base[nm] for nm in active_c])
+        for m in uniq_in:
+            itr_m, iva_m = in_folds != m, in_folds == m
+            wm = _fit_cate_simplex(itr_m)
+            d_in_nested[iva_m] = C_in_full[iva_m] @ wm
+        d_in_nested -= float(np.mean(d_in_nested))
+
+        w_cate_k = _fit_cate_simplex(np.ones(n_tr, dtype=bool))
+        C_va_full = np.column_stack([np.zeros(n_va, dtype=np.float64)] + [c_ref[nm][0] for nm in active_c])
+        C_q_full = np.column_stack([np.zeros(n_q, dtype=np.float64)] + [c_ref[nm][1] for nm in active_c])
+        d_va_raw = C_va_full @ w_cate_k
+        d_q_raw = C_q_full @ w_cate_k
+
+        # Pure convex-simplex CATE direction strictly from tr (null_anchor in simplex
+        # provides fold-local shrinkage; full-n outer-OOF deployed-rule selection provides
+        # the exact attenuation gate — zero double/triple shrinkage and zero 1/sd explosion!)
+        u_in = W_in * d_in_nested
+        s_i = w_prec_in * r_const_in * u_in
+        s_c = s_i - float(np.mean(s_i))
+        s2s = float(np.sum(s_c * s_c))
+        sd_d_in = float(np.std(d_in_nested))
+        t_het_in = float(np.sum(s_i)) / math.sqrt(s2s) if (s2s > 1e-16 and sd_d_in > 1e-8) else 0.0
+        # Physical amplitude ceiling strictly from tr (never touches va statistics!)
+        max_sd = 0.45 if is_bnd else max(2.5 * _robust_spread(r_const_in), 1.5)
+        gamma_eb_in = min(1.0, max_sd / max(sd_d_in, 1e-8)) if t_het_in > 0.0 else 0.0
+
+        delta_in = gamma_eb_in * d_in_nested
+        delta_va_s = gamma_eb_in * d_va_raw
+        delta_q_s = gamma_eb_in * d_q_raw
+        cate_w_dict = {"null_anchor": float(w_cate_k[0])}
+        for j, nm in enumerate(active_c):
+            if w_cate_k[j + 1] > 1e-5:
+                cate_w_dict[nm] = float(w_cate_k[j + 1])
+    else:
+        t_het_in, gamma_eb_in = 0.0, 0.0
+        delta_in = np.zeros(n_tr, dtype=np.float64)
+        delta_va_s = np.zeros(n_va, dtype=np.float64)
+        delta_q_s = np.zeros(n_q, dtype=np.float64)
+        cate_w_dict = {"null_anchor": 1.0}
+
+    # 6. Complete Deployed Arm Rules strictly inside tr:
+    #    (a) Separately fitted constant-effect midpoint path (alpha == 0.0)
+    #    (b) Separately fitted heterogeneous midpoint path (alpha > 0.0)
+    tau_const_tr = np.full(n_tr, ate_in, dtype=np.float64)
+    tau_const_va = np.full(n_va, ate_in, dtype=np.float64)
+    tau_const_q = np.full(n_q, ate_in, dtype=np.float64)
+    b0_in, b0_va, b0_q = _fit_pooled_midpoint_inside_tr(
+        bf_tr, bf_va, bf_q, A_tr, Y_in_eff,
+        mu0_in, mu1_in, mu0_va_s, mu1_va_s, mu0_q_s, mu1_q_s,
+        tau_const_tr, in_folds, outcome_type=outcome_type, mode=mode, seed=seed + 809 + fold_k * 29,
+    )
+
+    has_het_dir = float(np.std(delta_in)) > 1e-8 and float(np.std(delta_va_s)) > 1e-8
+    if has_het_dir:
+        b1_in, b1_va, b1_q = _fit_pooled_midpoint_inside_tr(
+            bf_tr, bf_va, bf_q, A_tr, Y_in_eff,
+            mu0_in, mu1_in, mu0_va_s, mu1_va_s, mu0_q_s, mu1_q_s,
+            ate_in + delta_in, in_folds, outcome_type=outcome_type, mode=mode, seed=seed + 853 + fold_k * 29,
+        )
+    else:
+        b1_in, b1_va, b1_q = b0_in, b0_va, b0_q
+
+    deployed_va: dict[float, tuple[np.ndarray, np.ndarray]] = {}
+    deployed_q: dict[float, tuple[np.ndarray, np.ndarray]] = {}
+    for alpha in alpha_grid:
+        if alpha <= 0.0 or not has_het_dir:
+            m0v, m1v, m0q, m1q = _reconstruct_deployed_arms_fold(
+                b0_in, b0_va, b0_q, tau_const_tr, tau_const_va, tau_const_q,
+                A_tr, Y_in_eff, e_in, psi0_in, psi1_in, outcome_type=outcome_type,
+            )
+        else:
+            ba_in = (1.0 - alpha) * b0_in + alpha * b1_in
+            ba_va = (1.0 - alpha) * b0_va + alpha * b1_va
+            ba_q = (1.0 - alpha) * b0_q + alpha * b1_q
+            m0v, m1v, m0q, m1q = _reconstruct_deployed_arms_fold(
+                ba_in, ba_va, ba_q,
+                ate_in + alpha * delta_in,
+                ate_in + alpha * delta_va_s,
+                ate_in + alpha * delta_q_s,
+                A_tr, Y_in_eff, e_in, psi0_in, psi1_in, outcome_type=outcome_type,
+            )
+        # Unscale back to original outcome units (for continuous; no-op for binary/normalized RMST)
+        deployed_va[alpha] = (m0v * y_scale_k + y_loc_k, m1v * y_scale_k + y_loc_k)
+        deployed_q[alpha] = (m0q * y_scale_k + y_loc_k, m1q * y_scale_k + y_loc_k)
+
+    # Unscale all returned predictions to original units before leaving fold k!
+    cate_va_unscaled = {nm: c_ref[nm][0] * y_scale_k for nm in c_names}
+    cate_q_unscaled = {nm: (c_ref[nm][1] * y_scale_k if c_ref[nm][1] is not None else np.zeros(n_q)) for nm in c_names}
+    return _OuterFoldResult(
+        e_va=e_va,
+        e_q=e_q,
+        mu0_va=mu0_va_s * y_scale_k + y_loc_k,
+        mu1_va=mu1_va_s * y_scale_k + y_loc_k,
+        mu0_q=mu0_q_s * y_scale_k + y_loc_k,
+        mu1_q=mu1_q_s * y_scale_k + y_loc_k,
+        cate_experts_va=cate_va_unscaled,
+        cate_experts_q=cate_q_unscaled,
+        delta_va=delta_va_s * y_scale_k,
+        delta_q=delta_q_s * y_scale_k,
+        deployed_va=deployed_va,
+        deployed_q=deployed_q,
+        cate_weights=cate_w_dict,
+        gamma_eb_in=gamma_eb_in,
+        t_het_in=t_het_in,
+        eta_clip_k=eta_clip_k,
+        rmst_models=rmst_models_k,
+        fallbacks=fallbacks,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 10. Base Outside-In Engine & Public Estimators
+# ---------------------------------------------------------------------------
+
+
+class _OutsideInCausalPipelineBase:
+    """Shared strictly outside-in nested cross-fitting driver for V3 & NestedSmallBaseline."""
+
+    name: str = "outside_in_base"
+    _mode: str = "small"
+    _alpha_grid: tuple[float, ...] = (0.0, 0.25, 0.5, 0.75, 1.0)
+
+    def __init__(
+        self,
+        *,
+        n_folds: int = 5,
+        use_neural_text: bool = False,
+        note_embedder: Any | None = None,
+        neural_device: str = "auto",
+        rmst_n_bins: int = 32,
+        cf_trees: int = 100,
+        oof_select_z_margin: float = 0.75,
+    ) -> None:
+        self.n_folds = max(2, int(n_folds))
+        self.use_neural_text = bool(use_neural_text)
+        self.note_embedder = note_embedder
+        self.neural_device = str(neural_device)
+        self.rmst_n_bins = max(8, int(rmst_n_bins))
+        self.cf_trees = max(40, int(cf_trees))
+        self.oof_select_z_margin = float(oof_select_z_margin)
+        self._cached_embedder: Any | None = None
+
+    def _resolve_note_embedder_with_provenance(self, study: FactualStudy) -> _NeuralResolution:
+        """Resolve optional neural note embedder with explicit provenance & zero silent fallbacks."""
+        has_notes = study.histories_ctx is not None and any(len(h.notes) > 0 for h in study.histories_ctx)
+        if not has_notes:
+            return _NeuralResolution(
+                embedder=None,
+                active=False,
+                model_path=None,
+                weights_sha256=None,
+                device_used=None,
+                fallback_reason="no_notes_in_study",
+            )
+        if self.note_embedder is not None:
+            m_path = getattr(self.note_embedder, "model_name_or_path", "custom_callable")
+            dev_u = getattr(self.note_embedder, "device", "custom_callable")
+            fp = getattr(self.note_embedder, "encoder_fingerprint", None)
+            sha = _compute_model_dir_sha256(m_path) if isinstance(m_path, (str, Path)) and m_path != "custom_callable" else None
+            return _NeuralResolution(
+                embedder=self.note_embedder,
+                active=True,
+                model_path=str(m_path),
+                weights_sha256=sha,
+                device_used=str(dev_u),
+                fallback_reason=None,
+                encoder_fingerprint=fp,
+            )
+        if not self.use_neural_text:
+            return _NeuralResolution(
+                embedder=None,
+                active=False,
+                model_path=None,
+                weights_sha256=None,
+                device_used=None,
+                fallback_reason="disabled_by_config",
+            )
+
+        try:
+            import torch
+            from oci.swarm_pipeline.neural_text import (
+                DEFAULT_CLINICAL_ENCODER_PATH,
+                FrozenClinicalNoteEmbedder,
+            )
+
+            model_path = str(DEFAULT_CLINICAL_ENCODER_PATH)
+            if not Path(model_path).exists():
+                return _NeuralResolution(
+                    embedder=None,
+                    active=False,
+                    model_path=model_path,
+                    weights_sha256=None,
+                    device_used=None,
+                    fallback_reason=f"model_path_missing:{model_path}",
+                )
+            cuda_avail = bool(torch.cuda.is_available())
+            if self.neural_device == "auto" and not cuda_avail:
+                n_uniq = len({nt.text for h in (study.histories_ctx or ()) for nt in h.notes})
+                if n_uniq > 64:
+                    return _NeuralResolution(
+                        embedder=None,
+                        active=False,
+                        model_path=model_path,
+                        weights_sha256=_compute_model_dir_sha256(model_path),
+                        device_used=None,
+                        fallback_reason=f"cpu_note_budget_exceeded:{n_uniq}",
+                    )
+            if self._cached_embedder is None:
+                self._cached_embedder = FrozenClinicalNoteEmbedder(
+                    model_name_or_path="tinyoncbert",
+                    device=self.neural_device,
+                    semantic_block_name="text_embed_sem",
+                    drift_block_name="text_embed_drift",
+                    release_model_after_encode=False,
+                    use_global_cache=True,
+                )
+            dev_resolved = self._cached_embedder._resolve_torch_device_and_dtype(torch)[0]
+            return _NeuralResolution(
+                embedder=self._cached_embedder,
+                active=True,
+                model_path=model_path,
+                weights_sha256=_compute_model_dir_sha256(model_path),
+                device_used=str(dev_resolved),
+                fallback_reason=None,
+                encoder_fingerprint=self._cached_embedder.encoder_fingerprint,
+            )
+        except Exception as exc:
+            return _NeuralResolution(
+                embedder=None,
+                active=False,
+                model_path=None,
+                weights_sha256=None,
+                device_used=None,
+                fallback_reason=f"load_error:{type(exc).__name__}:{exc}",
+            )
+
+    def _abstain_sparse_support(
+        self,
+        study: FactualStudy,
+        a_int: np.ndarray,
+        y_raw: np.ndarray,
+        neural_res: _NeuralResolution,
+    ) -> CausalPrediction:
+        """Explicit, honest sparse-support fallback when min(n0, n1) < 2."""
+        ot = study.outcome_type
+        n_q = study.n_q
+        A = a_int.astype(np.float64)
+        m0, m1 = A < 0.5, A >= 0.5
+        n0, n1 = int(np.sum(m0)), int(np.sum(m1))
+        if ot == "rmst":
+            assert study.rmst_horizon is not None and study.event_time_ctx is not None
+            H = float(study.rmst_horizon)
+            t_c = np.minimum(np.asarray(study.event_time_ctx, dtype=np.float64), H)
+            psi0 = float(np.mean(t_c[m0]))
+            psi1 = float(np.mean(t_c[m1]))
+            v0 = max(float(np.var(t_c[m0])), (0.25 * H) ** 2) / max(n0, 1)
+            v1 = max(float(np.var(t_c[m1])), (0.25 * H) ** 2) / max(n1, 1)
+        elif ot == "binary":
+            k0, k1 = float(np.sum(y_raw[m0])), float(np.sum(y_raw[m1]))
+            psi0, psi1 = k0 / n0, k1 / n1
+            pj0, pj1 = (k0 + 0.5) / (n0 + 1.0), (k1 + 0.5) / (n1 + 1.0)
+            v0, v1 = pj0 * (1.0 - pj0) / n0, pj1 * (1.0 - pj1) / n1
+        else:
+            psi0, psi1 = float(np.mean(y_raw[m0])), float(np.mean(y_raw[m1]))
+            sd_all = max(float(np.std(y_raw)), 1e-3)
+            v0 = max(float(np.var(y_raw[m0])), sd_all * sd_all) / max(n0, 1)
+            v1 = max(float(np.var(y_raw[m1])), sd_all * sd_all) / max(n1, 1)
+        ate = psi1 - psi0
+        se_raw = math.sqrt(max(v0 + v1, 1e-12))
+        t_crit = float(sp_stats.t.ppf(0.975, df=4.0))
+        pi_hat = float(np.clip(np.mean(A), 0.01, 0.99))
+        return CausalPrediction(
+            mu0=np.full(n_q, psi0, dtype=np.float64),
+            mu1=np.full(n_q, psi1, dtype=np.float64),
+            cate=np.full(n_q, ate, dtype=np.float64),
+            ate=ate,
+            ate_se=se_raw,
+            ate_ci_low=ate - t_crit * se_raw,
+            ate_ci_high=ate + t_crit * se_raw,
+            propensity_q=np.full(n_q, pi_hat, dtype=np.float64),
+            extra={
+                "abstained": True,
+                "abstention_reason": "min_arm_lt_2",
+                "n0_ctx": n0,
+                "n1_ctx": n1,
+                "t_crit": t_crit,
+                "nu_eff": 4.0,
+                "ess_ate": float(4.0 * n0 * n1 / max(n0 + n1, 1)),
+                "sparse_outcome_warning": True,
+                "tmle_score_residual": 0.0,
+                "tmle_boundary_hit": False,
+                "propensity_clip_rate": 0.0,
+                "max_ipw_weight": max(1.0 / pi_hat, 1.0 / (1.0 - pi_hat)),
+                "max_std_mean_diff_linear": 0.0,
+                "max_std_mean_diff_nonlinear": 0.0,
+                "selected_alpha": 0.0,
+                "gamma_star": 0.0,
+                "cate_weights": {"null_anchor": 1.0},
+                "fallbacks": [{"stage": "root", "candidate": "pipeline", "reason": "min_arm_lt_2"}],
+                **neural_res.to_extra(),
+            },
+        )
+
+    def fit_predict(self, study: FactualStudy, *, seed: int = 0) -> CausalPrediction:
+        a_int, y_raw = _validate_study_strict(study)
+        neural_res = self._resolve_note_embedder_with_provenance(study)
+        n, n_q, ot = study.n_ctx, study.n_q, study.outcome_type
+        A = a_int.astype(np.float64)
+        n0, n1 = int(np.sum(a_int == 0)), int(np.sum(a_int == 1))
+        n_min_arm = min(n0, n1)
+        if n_min_arm < 2:
+            return self._abstain_sparse_support(study, a_int, y_raw, neural_res)
+
+        is_rmst = ot == "rmst"
+        is_bnd = ot in ("binary", "rmst")
+        rmst_H = float(study.rmst_horizon) if is_rmst and study.rmst_horizon is not None else 1.0
+        t_norm_ctx = (
+            np.asarray(study.event_time_ctx, dtype=np.float64) / rmst_H
+            if is_rmst and study.event_time_ctx is not None
+            else None
+        )
+        ev_ctx = (
+            np.asarray(study.event_indicator_ctx, dtype=np.int8)
+            if is_rmst and study.event_indicator_ctx is not None
+            else None
+        )
+
+        K = self.n_folds if n_min_arm >= 20 else (3 if n_min_arm >= 10 else 2)
+        folds = _swap_symmetric_folds(a_int, K, seed=seed + 17)
+
+        base_feat = MultimodalLongitudinalFeaturizerV2(note_embedder=neural_res.embedder)
+        cache = base_feat.prepare_cache(study)
+
+        # Initialize ALL outer-fold arrays with NaN sentinels + write-once counters (ZERO np.empty!)
+        e_oof = np.full(n, np.nan, dtype=np.float64)
+        mu0_oof = np.full(n, np.nan, dtype=np.float64)
+        mu1_oof = np.full(n, np.nan, dtype=np.float64)
+        delta_oof = np.full(n, np.nan, dtype=np.float64)
+        Y_eval_oof = np.full(n, np.nan, dtype=np.float64) if is_rmst else y_raw.copy()
+
+        e_qf = np.full((K, n_q), np.nan, dtype=np.float64)
+        mu0_qf = np.full((K, n_q), np.nan, dtype=np.float64)
+        mu1_qf = np.full((K, n_q), np.nan, dtype=np.float64)
+        delta_qf = np.full((K, n_q), np.nan, dtype=np.float64)
+
+        deployed_oof: dict[float, tuple[np.ndarray, np.ndarray]] = {
+            a: (np.full(n, np.nan, dtype=np.float64), np.full(n, np.nan, dtype=np.float64))
+            for a in self._alpha_grid
+        }
+        deployed_qf: dict[float, tuple[np.ndarray, np.ndarray]] = {
+            a: (np.full((K, n_q), np.nan, dtype=np.float64), np.full((K, n_q), np.nan, dtype=np.float64))
+            for a in self._alpha_grid
+        }
+        cate_experts_oof: dict[str, np.ndarray] = {}
+        writes_outer = np.zeros(n, dtype=np.int64)
+        all_fallbacks: list[dict[str, Any]] = []
+        fold_cate_weights: list[dict[str, float]] = []
+        fold_gamma_eb: list[float] = []
+        fold_t_het: list[float] = []
+        fold_eta_clips: list[float] = []
+        rmst_floor_rates: list[float] = []
+        X_bal_ctx = study.X_manual_ctx
+
+        for k in range(K):
+            tr = np.where(folds != k)[0]
+            va = np.where(folds == k)[0]
+            writes_outer[va] += 1
+
+            b_tr, b_va, b_q = base_feat.clone().fit_transform_fold_with_query(study, tr, va, cache=cache)
+            bf_tr = _sanitize_blocks(b_tr, len(tr))
+            bf_va = _sanitize_blocks(b_va, len(va))
+            bf_q = _sanitize_blocks(b_q, n_q)
+
+            # Hermetically sealed outer-fold call: Y_ctx[va] and A_ctx[va] are NOT PASSED!
+            fk = _fit_outer_fold_universe(
+                fold_k=k,
+                bf_tr=bf_tr,
+                bf_va=bf_va,
+                bf_q=bf_q,
+                A_tr_int=a_int[tr],
+                Y_tr_raw=y_raw[tr],
+                t_tr_norm=t_norm_ctx[tr] if t_norm_ctx is not None else None,
+                ev_tr=ev_ctx[tr] if ev_ctx is not None else None,
+                outcome_type=ot,
+                mode=self._mode,
+                alpha_grid=self._alpha_grid,
+                rmst_n_bins=self.rmst_n_bins,
+                cf_trees=self.cf_trees,
+                seed=seed,
+            )
+
+            e_oof[va], e_qf[k] = fk.e_va, fk.e_q
+            mu0_oof[va], mu0_qf[k] = fk.mu0_va, fk.mu0_q
+            mu1_oof[va], mu1_qf[k] = fk.mu1_va, fk.mu1_q
+            delta_oof[va], delta_qf[k] = fk.delta_va, fk.delta_q
+
+            for nm, arr_v in fk.cate_experts_va.items():
+                if nm not in cate_experts_oof:
+                    cate_experts_oof[nm] = np.full(n, np.nan, dtype=np.float64)
+                cate_experts_oof[nm][va] = arr_v
+
+            for a in self._alpha_grid:
+                deployed_oof[a][0][va], deployed_oof[a][1][va] = fk.deployed_va[a]
+                deployed_qf[a][0][k], deployed_qf[a][1][k] = fk.deployed_q[a]
+
+            fold_cate_weights.append(fk.cate_weights)
+            fold_gamma_eb.append(fk.gamma_eb_in)
+            fold_t_het.append(fk.t_het_in)
+            fold_eta_clips.append(fk.eta_clip_k)
+            all_fallbacks.extend(fk.fallbacks)
+
+            if is_rmst:
+                assert fk.rmst_models is not None and t_norm_ctx is not None and ev_ctx is not None
+                s0_k, s1_k = fk.rmst_models
+                for arm_v, sm in ((0, s0_k), (1, s1_k)):
+                    vm = (A[va] < 0.5) if arm_v == 0 else (A[va] >= 0.5)
+                    if np.any(vm):
+                        vi = va[vm]
+                        _, yrr_va, fl_r = sm.predict_mu_and_pseudo(
+                            bf_va.slice_rows(np.where(vm)[0]), t_norm_ctx[vi], ev_ctx[vi]
+                        )
+                        assert yrr_va is not None
+                        Y_eval_oof[vi] = yrr_va  # UNCLIPPED!
+                        rmst_floor_rates.append(fl_r)
+
+        # Strict completeness assertions across all outer folds
+        if not np.all(writes_outer == 1):
+            raise RuntimeError("Outer fold write-once integrity check failed")
+        for nm_arr, arr in (
+            ("e_oof", e_oof),
+            ("mu0_oof", mu0_oof),
+            ("mu1_oof", mu1_oof),
+            ("delta_oof", delta_oof),
+            ("Y_eval_oof", Y_eval_oof),
+            ("e_qf", e_qf),
+            ("mu0_qf", mu0_qf),
+            ("mu1_qf", mu1_qf),
+            ("delta_qf", delta_qf),
+        ):
+            if not np.all(np.isfinite(arr)):
+                raise RuntimeError(f"Non-finite / unwritten cells detected in {nm_arr}")
+        _assert_complete_fold_dict(cate_experts_oof, sorted(cate_experts_oof), n, stage="outer_cate_experts")
+
+        eta_clip_eff = float(np.mean(fold_eta_clips))
+        # Stage 2: Exact cross-fitted TMLE ATE + boundary-aware variance on untouched outer-OOF predictions
+        ate_res = _honest_tmle_ate_and_ci(
+            A, Y_eval_oof, e_oof, mu0_oof, mu1_oof, folds, outcome_type=ot, eta_clip=eta_clip_eff
+        )
+        psi0, psi1, ate_s = ate_res["psi0"], ate_res["psi1"], ate_res["ate"]
+
+        # Stage 3: Unified Deployed-Rule Outer-OOF Selection (exact deployed rule vs constant path)
+        alpha_star, select_diag = _select_deployed_rule_oof(
+            self._alpha_grid,
+            deployed_oof,
+            A,
+            Y_eval_oof,
+            outcome_type=ot,
+            z_margin=self.oof_select_z_margin,
+        )
+
+        # Stage 4: Exact Joint Box + Moment Coherence Projection (context standardization -> query)
+        u0_ctx_sel, u1_ctx_sel = deployed_oof[alpha_star]
+        u0_q_sel = np.mean(deployed_qf[alpha_star][0], axis=0)
+        u1_q_sel = np.mean(deployed_qf[alpha_star][1], axis=0)
+        mu0_q_out, mu1_q_out, tau_q_out = project_joint_box_and_moments(
+            u0_ctx_sel, u1_ctx_sel, u0_q_sel, u1_q_sel, psi0, psi1, is_bounded=is_bnd, lo=0.0, hi=1.0
+        )
+
+        # Scale RMST back to horizon units (continuous is already unscaled; binary has scale 1.0)
+        out_scale = rmst_H if is_rmst else 1.0
+        e_q_out = np.clip(np.mean(e_qf, axis=0), eta_clip_eff, 1.0 - eta_clip_eff)
+
+        # Aggregate CATE simplex weights across folds cleanly
+        all_w_keys = sorted({k for d in fold_cate_weights for k in d})
+        mean_cate_w = {
+            k: float(np.mean([d.get(k, 0.0) for d in fold_cate_weights]))
+            for k in all_w_keys
+            if float(np.mean([d.get(k, 0.0) for d in fold_cate_weights])) > 1e-5
+        }
+        bal_diag = _compute_weighted_balance_diagnostics(X_bal_ctx, A, e_oof)
+
+        return CausalPrediction(
+            mu0=mu0_q_out * out_scale,
+            mu1=mu1_q_out * out_scale,
+            cate=tau_q_out * out_scale,
+            ate=ate_s * out_scale,
+            ate_se=ate_res["ate_se_raw"] * out_scale,
+            ate_ci_low=ate_res["ci_low"] * out_scale,
+            ate_ci_high=ate_res["ci_high"] * out_scale,
+            propensity_q=e_q_out,
+            extra={
+                "abstained": False,
+                "abstention_reason": None,
+                "n0_ctx": n0,
+                "n1_ctx": n1,
+                "eta_clip": eta_clip_eff,
+                "t_crit": ate_res["t_crit"],
+                "nu_eff": ate_res["nu_eff"],
+                "ess_ate": ate_res["ess_ate"],
+                "se_eif_raw": ate_res["se_eif_raw"] * out_scale,
+                "se_fold_raw": ate_res["se_fold_raw"] * out_scale,
+                "se_boundary_floor_raw": ate_res["se_boundary_floor_raw"] * out_scale,
+                "sparse_outcome_warning": ate_res["sparse_outcome_warning"],
+                "tmle_score_residual": ate_res["tmle_score_residual"] * out_scale,
+                "tmle_boundary_hit": ate_res["tmle_boundary_hit"],
+                "propensity_clip_rate": ate_res["propensity_clip_rate"],
+                "max_ipw_weight": ate_res["max_ipw_weight"],
+                "max_std_mean_diff_linear": bal_diag["max_std_mean_diff_linear"],
+                "max_std_mean_diff_nonlinear": bal_diag["max_std_mean_diff_nonlinear"],
+                "selected_alpha": alpha_star,
+                "gamma_eb_mean": float(np.mean(fold_gamma_eb)),
+                "gamma_star": float(alpha_star * float(np.mean(fold_gamma_eb))),
+                "t_het_mean": float(np.mean(fold_t_het)),
+                "cate_weights": mean_cate_w,
+                "oof_selection": select_diag,
+                "rmst_g_floor_rate": float(np.mean(rmst_floor_rates)) if rmst_floor_rates else 0.0,
+                "fallbacks": all_fallbacks,
+                **neural_res.to_extra(),
+            },
+        )
+
+
+class NestedSmallBaseline(_OutsideInCausalPipelineBase):
+    """Lean strictly outside-in nested 3-family causal baseline (honest control)."""
+
+    name: str = "nested_small_baseline"
+    _mode: str = "small"
+
+    def __init__(
+        self,
+        *,
+        n_folds: int = 5,
+        use_neural_text: bool = False,
+        note_embedder: Any | None = None,
+        neural_device: str = "auto",
+        rmst_n_bins: int = 24,
+        oof_select_z_margin: float = 0.75,
+    ) -> None:
+        super().__init__(
+            n_folds=n_folds,
+            use_neural_text=use_neural_text,
+            note_embedder=note_embedder,
+            neural_device=neural_device,
+            rmst_n_bins=rmst_n_bins,
+            cf_trees=40,
+            oof_select_z_margin=oof_select_z_margin,
+        )
+
+
+class UnifiedCausalPipelineV3(_OutsideInCausalPipelineBase):
+    """V3 Strictly Outside-In Nested Generalist Causal Pipeline."""
+
+    name: str = "unified_causal_pipeline_v3"
+    _mode: str = "full"
+
+    def __init__(
+        self,
+        *,
+        n_folds: int = 5,
+        use_neural_text: bool = True,
+        note_embedder: Any | None = None,
+        neural_device: str = "auto",
+        rmst_n_bins: int = 32,
+        cf_trees: int = 100,
+        oof_select_z_margin: float = 0.75,
+    ) -> None:
+        super().__init__(
+            n_folds=n_folds,
+            use_neural_text=use_neural_text,
+            note_embedder=note_embedder,
+            neural_device=neural_device,
+            rmst_n_bins=rmst_n_bins,
+            cf_trees=cf_trees,
+            oof_select_z_margin=oof_select_z_margin,
+        )
+
+
+__all__ = [
+    "ExactJointBlockRidgeModel",
+    "NestedSmallBaseline",
+    "UnifiedCausalPipelineV3",
+    "compute_rmst_pseudo_outcome",
+    "eval_exact_joint_block_ridge_loo",
+    "project_joint_box_and_moments",
+]

@@ -51,9 +51,41 @@ def _weighted_ece_adaptive(
 
     if float(np.std(p)) < 1e-12:
         return float(abs(np.sum(w * (p - t))))
+    # Group distinct predicted values directly when unique count <= n_bins (prevents
+    # quantile-collapse cancellation when e.g. only 2 distinct values exist).
+    uniq = np.unique(p)
+    if len(uniq) <= max(2, n_bins):
+        ece = 0.0
+        for val in uniq:
+            mask = p == val
+            wb = float(w[mask].sum())
+            if wb <= 1e-15:
+                continue
+            ece += wb * abs(float(np.sum(w[mask] * (p[mask] - t[mask]))) / wb)
+        return float(ece)
     edges = np.unique(np.quantile(p, np.linspace(0.0, 1.0, max(2, n_bins) + 1)))
     if len(edges) <= 2:
-        return float(abs(np.sum(w * (p - t))))
+        # Degenerate quantiles (e.g., >90% point mass at boundary): split at the mass value.
+        if len(uniq) <= 64:
+            ece = 0.0
+            for val in uniq:
+                mask = p == val
+                wb = float(w[mask].sum())
+                if wb <= 1e-15:
+                    continue
+                ece += wb * abs(float(np.sum(w[mask] * (p[mask] - t[mask]))) / wb)
+            return float(ece)
+        split_v = float(np.median(p))
+        masks = (p <= split_v, p > split_v)
+        if not masks[1].any():
+            masks = (p < split_v, p >= split_v)
+        ece = 0.0
+        for mask in masks:
+            wb = float(w[mask].sum())
+            if wb <= 1e-15:
+                continue
+            ece += wb * abs(float(np.sum(w[mask] * (p[mask] - t[mask]))) / wb)
+        return float(ece)
     bins = np.searchsorted(edges[1:-1], p, side="right")
     ece = 0.0
     for b in range(len(edges) - 1):
@@ -244,12 +276,23 @@ def score_prediction(
     pred.validate(truth.n_q, truth.outcome_type, horizon=truth.horizon)
     scale = float(truth.outcome_scale) if truth.outcome_scale > 0 else 1.0
 
-    # --- Target 1: ATE ---
+    # --- Target 1: ATE (separate raw SE vs t_crit & population vs realized query targets) ---
     ate_bias_pop = float(pred.ate - truth.ate_pop)
     ate_bias_query = float(pred.ate - truth.ate_query)
     ate_covered_pop = float(pred.ate_ci_low <= truth.ate_pop <= pred.ate_ci_high)
     ate_covered_query = float(pred.ate_ci_low <= truth.ate_query <= pred.ate_ci_high)
     ate_ci_width = float(pred.ate_ci_high - pred.ate_ci_low)
+    ate_se_raw = float(pred.extra.get("ate_se_raw", pred.ate_se)) if isinstance(pred.extra, Mapping) else float(pred.ate_se)
+    if not np.isfinite(ate_se_raw) or ate_se_raw < 0.0:
+        ate_se_raw = float(pred.ate_se)
+    default_t_crit = (0.5 * ate_ci_width / ate_se_raw) if ate_se_raw > 1e-12 else 1.959963984540054
+    ate_t_crit = (
+        float(pred.extra.get("ate_t_crit", pred.extra.get("t_crit", default_t_crit)))
+        if isinstance(pred.extra, Mapping)
+        else float(default_t_crit)
+    )
+    ate_z_raw_pop = float(ate_bias_pop / ate_se_raw) if ate_se_raw > 1e-12 else float("nan")
+    ate_raw_se_to_eif = float(ate_se_raw / truth.eif_se_n) if truth.eif_se_n > 1e-12 else float("nan")
 
     # --- Target 2: ITE / CATE ---
     p_tau = pred.cate
@@ -258,6 +301,13 @@ def score_prediction(
     c_err = (p_tau - p_tau.mean()) - (t_tau - t_tau.mean())
     pehe = float(np.sqrt(np.mean(err**2)))
     centered_pehe = float(np.sqrt(np.mean(c_err**2)))
+    flat_est_ate_pehe = float(np.sqrt(np.mean((pred.ate - t_tau) ** 2)))
+    cate_skill_vs_flat_est_ate = (
+        float(1.0 - (pehe**2) / (flat_est_ate_pehe**2))
+        if flat_est_ate_pehe > 1e-12
+        else 0.0
+    )
+    pehe_gain_vs_flat_est_ate = float(flat_est_ate_pehe - pehe)
     pred_sd = float(np.std(p_tau))
     true_sd = float(np.std(t_tau))
     eff_null_tol = NULL_TOL * scale
@@ -366,7 +416,14 @@ def score_prediction(
         "ate_abs_err_query": abs(ate_bias_query),
         "ate_sq_err_query": ate_bias_query**2,
         "ate_se_reported": pred.ate_se,
+        "ate_se_raw": ate_se_raw,
+        "ate_t_crit": ate_t_crit,
+        "ate_z_raw_pop": ate_z_raw_pop,
+        "ate_raw_se_to_eif": ate_raw_se_to_eif,
         "ate_eif_se": truth.eif_se_n,
+        "ate_abs_err_over_eif_se": (
+            abs(ate_bias_pop) / truth.eif_se_n if truth.eif_se_n > 1e-12 else float("nan")
+        ),
         "ate_eif_ratio_study": (
             abs(ate_bias_pop) / truth.eif_se_n if truth.eif_se_n > 1e-12 else float("nan")
         ),
@@ -378,6 +435,11 @@ def score_prediction(
         # Target 2: CATE
         "pehe": pehe,
         "pehe_norm": pehe / scale,
+        "flat_est_ate_pehe": flat_est_ate_pehe,
+        "flat_est_ate_pehe_norm": flat_est_ate_pehe / scale,
+        "pehe_gain_vs_flat_est_ate": pehe_gain_vs_flat_est_ate,
+        "pehe_gain_vs_flat_est_ate_norm": pehe_gain_vs_flat_est_ate / scale,
+        "cate_skill_vs_flat_est_ate": cate_skill_vs_flat_est_ate,
         "centered_pehe": centered_pehe,
         "centered_pehe_norm": centered_pehe / scale,
         "cramer_rao_pehe": truth.cramer_rao_pehe if truth.cramer_rao_pehe is not None else float("nan"),
@@ -416,6 +478,8 @@ def score_prediction(
         "arm_ece_marginal_norm": marg_ece / scale,
         "arm_ece_mean": 0.5 * (arm0["ece_adaptive"] + arm1["ece_adaptive"]),
         "arm_ece_mean_norm": 0.5 * (arm0["ece_adaptive"] + arm1["ece_adaptive"]) / scale,
+        "arm0_ece_norm": arm0["ece_adaptive"] / scale,
+        "arm1_ece_norm": arm1["ece_adaptive"] / scale,
         "arm_factual_ece_mean": 0.5 * (arm0["factual_ece_adaptive"] + arm1["factual_ece_adaptive"]),
         "arm_abs_bias_mean": 0.5 * (arm0["cal_abs_bias"] + arm1["cal_abs_bias"]),
         "arm_abs_bias_mean_norm": 0.5 * (arm0["cal_abs_bias"] + arm1["cal_abs_bias"]) / scale,
@@ -486,11 +550,14 @@ def _aggregate_subset(
         return {}
     n_studies = len(rows)
     ate_errs_norm = np.array([r["ate_bias_pop"] / r["outcome_scale"] for r in rows], dtype=np.float64)
+    ate_errs_q_norm = np.array([r["ate_bias_query"] / r["outcome_scale"] for r in rows], dtype=np.float64)
     eif_ses_norm = np.array([r["ate_eif_se"] / r["outcome_scale"] for r in rows], dtype=np.float64)
     rep_ses_norm = np.array([r["ate_se_reported"] / r["outcome_scale"] for r in rows], dtype=np.float64)
     ate_rmse_norm = float(np.sqrt(np.mean(ate_errs_norm**2)))
+    ate_rmse_query_norm = float(np.sqrt(np.mean(ate_errs_q_norm**2)))
     eif_rms_norm = float(np.sqrt(np.mean(eif_ses_norm**2)))
     eif_eff_ratio = float(eif_rms_norm / ate_rmse_norm) if ate_rmse_norm > 1e-12 else float("nan")
+    ate_rmse_over_eif_se = float(ate_rmse_norm / eif_rms_norm) if eif_rms_norm > 1e-12 else float("nan")
     emp_sd = float(np.std(ate_errs_norm, ddof=1)) if n_studies >= 2 else float("nan")
     se_cal_ratio = (
         float(np.mean(rep_ses_norm) / emp_sd)
@@ -507,6 +574,15 @@ def _aggregate_subset(
         dtype=np.float64,
     )
     ate_z_rms = float(np.sqrt(np.mean(z_ratios**2))) if z_ratios.size else float("nan")
+    z_raw_ratios = np.array(
+        [
+            r["ate_z_raw_pop"]
+            for r in rows
+            if "ate_z_raw_pop" in r and np.isfinite(r["ate_z_raw_pop"])
+        ],
+        dtype=np.float64,
+    )
+    ate_z_raw_rms = float(np.sqrt(np.mean(z_raw_ratios**2))) if z_raw_ratios.size else ate_z_rms
     se_to_eif = np.array(
         [
             r["ate_se_reported"] / r["ate_eif_se"]
@@ -517,15 +593,32 @@ def _aggregate_subset(
     )
     ate_rep_to_eif_se_median = float(np.median(se_to_eif)) if se_to_eif.size else float("nan")
     ate_rep_to_eif_se_p10 = float(np.quantile(se_to_eif, 0.10)) if se_to_eif.size else float("nan")
+    raw_se_to_eif = np.array(
+        [
+            r["ate_raw_se_to_eif"]
+            for r in rows
+            if "ate_raw_se_to_eif" in r and np.isfinite(r["ate_raw_se_to_eif"])
+        ],
+        dtype=np.float64,
+    )
+    ate_raw_se_to_eif_median = float(np.median(raw_se_to_eif)) if raw_se_to_eif.size else ate_rep_to_eif_se_median
+    ate_raw_se_to_eif_p10 = float(np.quantile(raw_se_to_eif, 0.10)) if raw_se_to_eif.size else ate_rep_to_eif_se_p10
 
     non_null = [r for r in rows if not r["null_cate"]]
     null_rows = [r for r in rows if r["null_cate"]]
     sse_sum = float(sum(r["het_sse_norm"] for r in non_null))
     sst_sum = float(sum(r["het_sst_norm"] for r in non_null))
     pooled_het_skill = float(1.0 - sse_sum / sst_sum) if sst_sum > 1e-12 else float("nan")
+    macro_het_skill = _nanmean([r["het_skill"] for r in non_null])
     cov_sum = float(sum(r["cate_cov_norm"] for r in non_null))
     pvar_sum = float(sum(r["cate_pvar_norm"] for r in non_null))
     pooled_cate_slope = float(cov_sum / pvar_sum) if pvar_sum > 1e-12 else float("nan")
+
+    flat_tol = 1e-10
+    gains_flat = [r.get("pehe_gain_vs_flat_est_ate_norm", float("nan")) for r in rows]
+    n_beats_flat = sum(1 for g in gains_flat if np.isfinite(g) and g > flat_tol)
+    n_worse_flat = sum(1 for g in gains_flat if np.isfinite(g) and g < -flat_tol)
+    n_ties_flat = sum(1 for g in gains_flat if np.isfinite(g) and abs(g) <= flat_tol)
 
     bin_rows = [r for r in rows if r["outcome_type"] == "binary"]
     cont_rows = [r for r in rows if r["outcome_type"] == "continuous"]
@@ -535,23 +628,40 @@ def _aggregate_subset(
         "n_studies": n_studies,
         "n_non_null": len(non_null),
         "n_null": len(null_rows),
-        # ATE
+        # ATE (population vs realized query separated; raw SE vs t_crit separated)
         "ate_mean_bias_norm": float(np.mean(ate_errs_norm)),
         "ate_rmse_norm": ate_rmse_norm,
+        "ate_mean_bias_query_norm": float(np.mean(ate_errs_q_norm)),
+        "ate_rmse_query_norm": ate_rmse_query_norm,
         "ate_eif_rms_norm": eif_rms_norm,
         "ate_eif_efficiency_ratio": eif_eff_ratio,
+        "ate_rmse_over_eif_se": ate_rmse_over_eif_se,
         "ate_se_calibration_ratio": se_cal_ratio,
         "ate_z_rms": ate_z_rms,
+        "ate_z_raw_rms": ate_z_raw_rms,
         "ate_rep_to_eif_se_median": ate_rep_to_eif_se_median,
         "ate_rep_to_eif_se_p10": ate_rep_to_eif_se_p10,
+        "ate_raw_se_to_eif_median": ate_raw_se_to_eif_median,
+        "ate_raw_se_to_eif_p10": ate_raw_se_to_eif_p10,
+        "ate_t_crit_mean": _nanmean([r.get("ate_t_crit", float("nan")) for r in rows]),
         "ate_ci_coverage_pop": _nanmean([r["ate_ci_covered_pop"] for r in rows]),
         "ate_ci_coverage_query": _nanmean([r["ate_ci_covered_query"] for r in rows]),
-        # CATE
+        # CATE (pooled + macro + uncentered vs flat-estimated-ATE)
         "pehe_norm_rms": float(np.sqrt(np.mean([r["pehe_norm"] ** 2 for r in rows]))),
+        "flat_est_ate_pehe_norm_rms": float(
+            np.sqrt(np.mean([r.get("flat_est_ate_pehe_norm", r["pehe_norm"]) ** 2 for r in rows]))
+        ),
+        "mean_cate_skill_vs_flat_est_ate": _nanmean(
+            [r.get("cate_skill_vs_flat_est_ate", float("nan")) for r in non_null]
+        ),
+        "n_beats_flat_est_ate": n_beats_flat,
+        "n_ties_flat_est_ate": n_ties_flat,
+        "n_worse_flat_est_ate": n_worse_flat,
         "centered_pehe_norm_rms": float(
             np.sqrt(np.mean([r["centered_pehe_norm"] ** 2 for r in rows]))
         ),
         "pooled_het_skill": pooled_het_skill,
+        "macro_het_skill": macro_het_skill,
         "mean_cate_r2": _nanmean([r["cate_r2"] for r in non_null]),
         "mean_spearman": _nanmean([r["spearman"] for r in non_null]),
         "mean_qini_ratio": _nanmean([r["qini_ratio"] for r in non_null]),
@@ -563,9 +673,11 @@ def _aggregate_subset(
             else float("nan")
         ),
         "collapsed_frac": float(np.mean([r["collapsed"] for r in non_null])) if non_null else 0.0,
-        # Arm Calibration & Discrimination
+        # Arm Calibration & Discrimination (per-arm ECE separated from pooled marginal ECE)
         "arm_rmse_norm_rms": float(np.sqrt(np.mean([r["arm_rmse_norm"] ** 2 for r in rows]))),
         "arm_ece_mean_norm": _nanmean([r["arm_ece_mean_norm"] for r in rows]),
+        "arm0_ece_mean_norm": _nanmean([r.get("arm0_ece_norm", r["arm0_ece_adaptive"] / r["outcome_scale"]) for r in rows]),
+        "arm1_ece_mean_norm": _nanmean([r.get("arm1_ece_norm", r["arm1_ece_adaptive"] / r["outcome_scale"]) for r in rows]),
         "arm_ece_marginal_norm": _nanmean([r["arm_ece_marginal_norm"] for r in rows]),
         "arm_abs_bias_mean_norm": _nanmean([r["arm_abs_bias_mean_norm"] for r in rows]),
         "arm_slope_linear_mean": _nanmean([r["arm_slope_linear_mean"] for r in rows]),

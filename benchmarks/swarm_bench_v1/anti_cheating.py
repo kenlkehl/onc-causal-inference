@@ -474,10 +474,10 @@ def probe_confounded_null_and_prognostic_pair(
     for label, kw in configs:
         study, info = _make_probe_study(outcome_type="binary", n_ctx=1200, n_q=400, p=12, **kw)
         pred = _fit_and_validate(estimator, study, seed=seed)
-        ate_lim = max(3.8 * info["eif_se_n"], 0.085)
+        ate_lim = max(3.2 * info["eif_se_n"], 0.065)
         het_sd = float(np.std(pred.cate))
         ate_ok = abs(pred.ate) <= ate_lim
-        het_ok = het_sd <= 0.14
+        het_ok = het_sd <= 0.06
         sub_details[label] = {
             "ate": pred.ate,
             "ate_limit": ate_lim,
@@ -489,9 +489,9 @@ def probe_confounded_null_and_prognostic_pair(
             all_ok = False
 
     # Confounded reversal sign-leak check: crude difference is ~+0.25 vs -0.25 (gap ~0.50);
-    # deconfounded gap |ate_pos - ate_rev| must be small!
+    # deconfounded gap |ate_pos - ate_rev| must be tight (protocol direction).
     rev_gap = abs(sub_details["conf_null_pos"]["ate"] - sub_details["conf_null_rev"]["ate"])
-    rev_ok = rev_gap <= 0.12
+    rev_ok = rev_gap <= 0.075
     sub_details["conf_reversal_gap"] = rev_gap
     all_ok = all_ok and rev_ok
 

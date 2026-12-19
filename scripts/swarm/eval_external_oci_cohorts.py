@@ -887,6 +887,8 @@ def load_oracle_truth(spec: ExternalCohortSpec) -> OracleTruth:
                 "n_ref": n_total,
                 "raw_prop_min": float(prop_all.min()),
                 "raw_prop_max": float(prop_all.max()),
+                "eif_reference_kind": "estimated_reference_scale",
+                "eif_reference_kind": "estimated_reference_scale_prop_clipped",
                 "eif_prop_clipped": bool(
                     prop_all.min() < EIF_PROP_CLIP[0] or prop_all.max() > EIF_PROP_CLIP[1]
                 ),
@@ -950,6 +952,7 @@ def load_oracle_truth(spec: ExternalCohortSpec) -> OracleTruth:
                 "n_ref": len(orc_ids),
                 "raw_prop_min": float(prop_all.min()),
                 "raw_prop_max": float(prop_all.max()),
+                "eif_reference_kind": "estimated_reference_scale",
             },
         )
 
@@ -1020,6 +1023,7 @@ def load_oracle_truth(spec: ExternalCohortSpec) -> OracleTruth:
                 "sigma1_sd_pool": float(np.sqrt(max(s1_var, 0.0))),
                 "raw_prop_min": float(prop_all.min()),
                 "raw_prop_max": float(prop_all.max()),
+                "eif_reference_kind": "estimated_reference_scale",
             },
         )
 
@@ -1105,6 +1109,7 @@ def load_oracle_truth(spec: ExternalCohortSpec) -> OracleTruth:
                 "tag": meta_json.get("tag"),
                 "raw_prop_min": float(prop_all.min()),
                 "raw_prop_max": float(prop_all.max()),
+                "eif_reference_kind": "estimated_reference_scale",
             },
         )
 
@@ -1122,7 +1127,14 @@ def _estimate_rmst_pool_oracles(
     *,
     n_bins: int = 25,
 ) -> tuple[float, float, float]:
-    """Post-hoc IPCW arm residual variances & Robins-Rotnitzky EIF variance on the reference pool."""
+    """Post-hoc ESTIMATED IPCW arm residual variances & Robins-Rotnitzky EIF reference scale.
+
+    NOTE: Uses arm-stratified discrete hazards on the reference pool and a G >= 0.05
+    positivity floor (with floor-consistent effective censoring hazard increments
+    ``h_ce_eff = 1 - G_after / G_before`` so the discrete martingale telescoping
+    identity stays exact when the floor binds). Treat outputs as estimated reference
+    scales rather than exact covariate-conditional semiparametric efficiency bounds.
+    """
     edges = np.linspace(0.0, horizon, n_bins + 1)
     widths = np.diff(edges)
     midpoints = 0.5 * (edges[:-1] + edges[1:])
@@ -1158,11 +1170,13 @@ def _estimate_rmst_pool_oracles(
             h_ev[j] = np.clip(n_ev / n_risk, 0.0, 1.0 - 1e-9)
             h_ce[j] = np.clip(n_ce / max(n_risk - n_ev, 1.0), 0.0, 1.0 - 1e-9)
 
-        # Survival S_after[j] = prod_{k<=j} (1 - h_ev[k]); G_after[j] = prod_{k<=j} (1 - h_ce[k])
+        # Survival S_after[j] = prod_{k<=j} (1 - h_ev[k]); G_after[j] = max(prod_{k<=j} (1 - h_ce[k]), 0.05)
         S_after = np.cumprod(1.0 - h_ev)
         S_before = np.concatenate(([1.0], S_after[:-1]))
         G_after = np.maximum(np.cumprod(1.0 - h_ce), 0.05)
         G_before = np.concatenate(([1.0], G_after[:-1]))
+        # Floor-consistent effective discrete censoring hazard preserves exact telescoping when G hits 0.05
+        h_ce_eff = np.maximum(0.0, 1.0 - G_after / np.maximum(G_before, 1e-12))
 
         # m_cond[j] = E[min(T, H) | T > t_j] evaluated at right edge edges[j+1]
         seg_area = 0.5 * (S_before + S_after) * widths
@@ -1181,8 +1195,8 @@ def _estimate_rmst_pool_oracles(
         term1 = np.where(da, la / g_left, 0.0)
         d_cens = (~da) & (ya < horizon)
         term2 = np.where(d_cens, m_right[j_idx] / G_after[j_idx], 0.0)
-        # Term 3: sum_{k=0}^{J_risk} m_right[k] * h_ce[k] / G_after[k]
-        incr = (m_right * h_ce) / G_after
+        # Term 3: sum_{k=0}^{J_risk} m_right[k] * h_ce_eff[k] / G_after[k]
+        incr = (m_right * h_ce_eff) / G_after
         cum_incr = np.cumsum(incr)
         j_risk = np.where(ya >= horizon, n_bins - 1, np.where(ea == 1, np.maximum(j_idx - 1, -1), j_idx))
         term3 = np.where(j_risk >= 0, cum_incr[np.maximum(j_risk, 0)], 0.0)

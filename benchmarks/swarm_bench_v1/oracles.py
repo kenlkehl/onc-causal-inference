@@ -65,11 +65,16 @@ def exact_cramer_rao_cate_pehe(
     sigma1_sq_ref: np.ndarray,
     n_ctx: int,
 ) -> float | None:
-    """Asymptotic Cramer-Rao PEHE floor for an oracle knowing the active CATE basis phi(X).
+    """Asymptotic semiparametric Cramer-Rao PEHE floor for a linear OUTCOME-SCALE contrast.
 
-    Under known nuisances (e, mu_0) and linear contrast tau(X) = theta^T phi(X):
-        I_tau = E[w(X) phi(X) phi(X)^T],   w(x) = 1 / (sigma1^2/e + sigma0^2/(1-e))
-        PEHE_CR(n) = sqrt(tr(Sigma_phi I_tau^{-1}) / n).
+    Applies when the true contrast is linear on the outcome scale,
+    ``tau(X) = theta^T phi(X)``, with an **unknown/unconstrained** baseline
+    nuisance ``mu_0(X)`` (yielding two-arm inverse-variance information weight
+    ``w(x) = 1 / (sigma1^2/e + sigma0^2/(1-e))``; if ``mu_0`` were known, the
+    treated-arm information weight would instead be ``e / sigma1^2``).
+
+    For binary outcomes whose contrast is linear on the **logit** scale rather
+    than the risk-difference scale, use ``exact_logit_cramer_rao_cate_pehe()``.
     """
     phi = np.asarray(phi_ref, dtype=np.float64)
     if phi.ndim == 1:
@@ -89,6 +94,63 @@ def exact_cramer_rao_cate_pehe(
     except np.linalg.LinAlgError:
         return None
     tr_val = float(np.trace(sigma_phi @ inv_info))
+    if not np.isfinite(tr_val) or tr_val < 0.0:
+        return None
+    return float(np.sqrt(tr_val / float(n_ctx)))
+
+
+def exact_logit_cramer_rao_cate_pehe(
+    phi_base_ref: np.ndarray,
+    phi_tau_ref: np.ndarray,
+    prop_ref: np.ndarray,
+    mu0_ref: np.ndarray,
+    mu1_ref: np.ndarray,
+    n_ctx: int,
+) -> float | None:
+    """Exact asymptotic parametric Cramer-Rao risk-difference PEHE for logit-scale models.
+
+    For the correctly specified joint logistic model
+        logit(mu_0(X)) = beta^T phi_base(X),
+        logit(mu_1(X)) = beta^T phi_base(X) + theta^T phi_tau(X),
+    computes the exact joint Fisher information matrix I_{beta, theta} under
+    Bernoulli sampling with propensity e(X) and propagates I^{-1}/n through the
+    exact risk-difference Jacobian
+        J(X) = [(v1(X) - v0(X)) phi_base(X),  v1(X) phi_tau(X)],
+    where v_a(X) = mu_a(X)(1 - mu_a(X)).
+
+    Returns ``sqrt(tr(E[J(X) J(X)^T] I_{beta,theta}^{-1}) / n_ctx)``.
+    This is a parametric oracle lower bound for the specified logit basis, NOT a
+    universal bound across misspecified linear risk-difference projections.
+    """
+    pb = np.asarray(phi_base_ref, dtype=np.float64)
+    pt = np.asarray(phi_tau_ref, dtype=np.float64)
+    if pb.ndim == 1:
+        pb = pb[:, None]
+    if pt.ndim == 1:
+        pt = pt[:, None]
+    n_ref = pb.shape[0]
+    if pt.shape[0] != n_ref or n_ref == 0:
+        raise ValueError("phi_base_ref and phi_tau_ref must have matching nonzero row counts")
+    e = np.clip(np.asarray(prop_ref, dtype=np.float64).reshape(-1), 1e-9, 1.0 - 1e-9)
+    m0 = np.clip(np.asarray(mu0_ref, dtype=np.float64).reshape(-1), 1e-9, 1.0 - 1e-9)
+    m1 = np.clip(np.asarray(mu1_ref, dtype=np.float64).reshape(-1), 1e-9, 1.0 - 1e-9)
+    v0 = m0 * (1.0 - m0)
+    v1 = m1 * (1.0 - m1)
+
+    w_bb = (1.0 - e) * v0 + e * v1
+    w_bt = e * v1
+    I_bb = ((pb * w_bb[:, None]).T @ pb) / float(n_ref)
+    I_bt = ((pb * w_bt[:, None]).T @ pt) / float(n_ref)
+    I_tt = ((pt * w_bt[:, None]).T @ pt) / float(n_ref)
+    I_joint = np.block([[I_bb, I_bt], [I_bt.T, I_tt]])
+
+    J = np.hstack([pb * (v1 - v0)[:, None], pt * v1[:, None]])
+    S_J = (J.T @ J) / float(n_ref)
+    try:
+        inv_I = np.linalg.inv(I_joint)
+    except np.linalg.LinAlgError:
+        return None
+    tr_val = float(np.trace(S_J @ inv_I))
     if not np.isfinite(tr_val) or tr_val < 0.0:
         return None
     return float(np.sqrt(tr_val / float(n_ctx)))

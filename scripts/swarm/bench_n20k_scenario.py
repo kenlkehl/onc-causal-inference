@@ -35,8 +35,8 @@ from benchmarks.swarm_bench_v1.baselines import CrossFitDRRidgeBaseline
 from benchmarks.swarm_bench_v1.metrics import score_prediction
 from benchmarks.swarm_bench_v1.oracles import (
     binary_arm_oracles,
-    exact_cramer_rao_cate_pehe,
     exact_eif_ate_bounds,
+    exact_logit_cramer_rao_cate_pehe,
 )
 from benchmarks.swarm_bench_v1.schema import FactualStudy, OracleTruth
 import oci.swarm_pipeline.unified_v2 as u2_mod
@@ -140,12 +140,15 @@ def build_scenario(
         ev_ref["mu0"], ev_ref["mu1"], ev_ref["prop"],
         ev_ref["sigma0_sq"], ev_ref["sigma1_sq"], n_ctx,
     )
-    pehe_cr_oracle = exact_cramer_rao_cate_pehe(
-        ev_ref["phi_oracle"], ev_ref["prop"], ev_ref["sigma0_sq"], ev_ref["sigma1_sq"], n_ctx,
+    # Exact joint logistic Fisher-information Cramer-Rao PEHE propagated through the
+    # risk-difference Jacobian (parametric logit-oracle bound, NOT a linear-RD projection).
+    phi_base_oracle = np.column_stack([np.ones(n_ref), X_ref[:, :5]])
+    pehe_cr_oracle = exact_logit_cramer_rao_cate_pehe(
+        phi_base_oracle, ev_ref["phi_oracle"], ev_ref["prop"], ev_ref["mu0"], ev_ref["mu1"], n_ctx,
     )
     phi_full = np.column_stack([np.ones(n_ref), X_ref])
-    pehe_cr_full = exact_cramer_rao_cate_pehe(
-        phi_full, ev_ref["prop"], ev_ref["sigma0_sq"], ev_ref["sigma1_sq"], n_ctx,
+    pehe_cr_full = exact_logit_cramer_rao_cate_pehe(
+        phi_full, phi_full, ev_ref["prop"], ev_ref["mu0"], ev_ref["mu1"], n_ctx,
     )
     true_tau_sd = float(np.std(ev_ref["cate"]))
     var_tau = true_tau_sd * true_tau_sd
