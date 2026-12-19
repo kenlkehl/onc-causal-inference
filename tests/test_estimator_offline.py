@@ -86,9 +86,10 @@ def examples(d, k):
     return c, q
 
 
-def test_clean_interpreter_on_three_endpoints(tmp_path):
+@pytest.mark.parametrize("reader", ["learned_history", "learned_history_large"])
+def test_clean_interpreter_on_three_endpoints(tmp_path, reader):
     z = tmp_path / "test.zip"
-    export(z)
+    export(z, Path(__file__).resolve().parents[1] / "research_models" / reader)
     with ZipFile(z) as archive:
         archive.extractall(tmp_path)
     root = tmp_path / "learned_study"
