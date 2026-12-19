@@ -57,6 +57,10 @@ def studies(name, i):
         from .reader_ablation import studies as ablated
 
         yield from ablated(i)
+    elif name == "hints":
+        from .hints_panel import studies as clues
+
+        yield from clues(i)
     elif name == "trajectory":
         from .trajectory_panel import studies as series
 

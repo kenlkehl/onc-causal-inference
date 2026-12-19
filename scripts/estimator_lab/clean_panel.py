@@ -73,6 +73,10 @@ def detailed(i):
         "scale80_words_logcosh",
         "plain96_words_logcosh",
     ]
+    yield from probes(i, raw, names, values, fields)
+
+
+def probes(i, raw, names, values, fields):
     for view in fields:
         x = np.column_stack([values[k] for k in view.split("+")]).astype(float)
         finite = np.isfinite(raw)
