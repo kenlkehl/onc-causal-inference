@@ -21,6 +21,23 @@ CONDITIONS = ("text", "indirect")
 PRIMARY = "0e6df58eedc4e9ae72459f8945466d3f94b308990a03326c5d85a49a4eb43fdf"
 
 
+def masked_source(root, corpus, design, i):
+    """Reproduce each matched benchmark input, including its decimal supplement."""
+    key, rows = records(root, i)
+    if key != "melanoma_q03":
+        return load_notes(root, corpus, i, remove_from=design)
+    from .chart_decimals import numeric_terms, read_records, scrub
+
+    terms, numeric = numeric_terms(
+        json.loads((design / key / "cohort.json").read_text())["disease_features"]
+    )
+    if not numeric:
+        raise ValueError("expected the numeric writer instructions")
+    lookup = json.loads((root / "train" / "patient_ids.json").read_text())
+    data = {j: scrub(group, terms)[0] for j, group in read_records(corpus, key, lookup, rows)}
+    return key, rows, [data[j] for j in rows]
+
+
 def read_source(a, i, condition):
     from oci.note_learning.reader import vocabulary
     from oci.note_learning.records import Histories, encode_histories
@@ -36,9 +53,10 @@ def read_source(a, i, condition):
         return
     if condition == "indirect" and a.design is None:
         raise ValueError("need original benchmark source for the masking condition")
-    k, idx, items = load_notes(
-        a.root, a.corpus, i, remove_from=a.design if condition == "indirect" else None
-    )
+    if condition == "indirect":
+        k, idx, items = masked_source(a.root, a.corpus, a.design, i)
+    else:
+        k, idx, items = load_notes(a.root, a.corpus, i)
     if k != key or len(items) != N + Q:
         raise ValueError("different histories")
     np.testing.assert_array_equal(idx, rows)
