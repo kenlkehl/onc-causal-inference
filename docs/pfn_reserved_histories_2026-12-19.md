@@ -1,0 +1,70 @@
+# Can a change in the chart reader improve treatment estimates in new patients?
+
+December 19, 2026 · Prospective evaluation plan · Synthetic records
+
+The target is the conditional mean under each treatment given the simulated pretreatment state. The individual contrast is the difference between these two means. The target average is the mean contrast among the new patients in a study. Incomplete observations can hide features of this state. Errors can therefore reflect the information lost from a record as well as statistical or computational limits.
+
+## Patients and independence
+
+Reserve 5,120 additional people per population in the ovarian, kidney and melanoma cancer cohorts. These are the three large families with enough remaining records for the comparison. Use the unsealed synthetic training corpus. Each person has a pre-index note history and a separately stored series of recorded measurements. Remove the standardized summary line before tokenization. The makeup and writing styles of these populations are familiar. These patients are distinct from the large and compact readers’ auxiliary populations and from the matched study rows previously sampled in each cohort. Reusing a family may preserve disease wording and documentation conventions. The [external-cohort experiment](pfn_estimator_transport_2026-12-19.md) addresses a different part of this problem.
+
+The [patient selector](../scripts/estimator_lab/reader_holdout.py) orders eligible individuals using a predetermined random seed. Use 4,096 people as context and the remaining 1,024 for all query metrics. Reuse the same individuals so all comparisons are paired. Any study-specific learning of representations must use context patients only. The representations are frozen before generating treatments or outcomes.
+
+## What varies
+
+The [simulator](../scripts/estimator_lab/reader_trials.py) chooses separate factors for prognosis and for assignment, with a nonlinear shared factor. Missing measurements take the neutral rank. Ranks, centering, variability checks and the placement of cut points use only the context rows. Draw four versions of each of the following cases for every population.
+
+| Case | Variation in the conditional treatment difference |
+|---|---|
+| Zero | Exactly zero for all patients |
+| Common | The same nonzero additive difference for all patients |
+| Link | A shared odds multiplier on the binary risk or horizon-normalized RMST, or a shared ratio of positive conditional means for continuous outcomes |
+| Single | A function of an oncology finding specific to this cancer |
+| Rare | A shift affecting a subgroup defined by two measurements |
+| Pair | A product of a patient characteristic and a trajectory variable |
+| Triple | A product of centered step scores from three domains, including a cancer finding |
+| Boundary | A smooth decision boundary involving three quantities |
+| Hierarchy | Additive terms, two-way and three-way interactions sharing factors |
+| Many | A sum of six components of order one through three |
+
+A common coefficient on a relative scale generally implies different absolute benefits at different levels of baseline risk. These cases are analyzed separately from both additive constants and explicit modifiers. The highest order in the designed functions is three. Transforming an entire score through a nonlinear response link can create higher-order associations on the observed scale. Correlation and imbalance can give a product lower-order signals.
+
+Within each case, vary the direction and magnitude of the effect, the baseline level, the extent of risk variation and the prevalence of treatment. Each nonzero case has two draws from a smaller range and two from a larger range per site. Include two policies with the same target marginal treatment frequencies and common random draws. One is randomized. The other depends on pretreatment characteristics and has conditional probabilities between .035 and .965. Realized treatment counts need not match. Within each pair the oracle outcomes for the query patients stay identical.
+
+Binary outcomes use Bernoulli draws. Continuous outcomes vary in units, location and noise, with conditional heteroscedasticity and either normal or heavy-tailed errors. Survival uses two successive hazard intervals, with the change point between 22% and 72% of the horizon. The ratio of late to early hazards varies with the patient and can differ between arms. Solve for the overall rate giving the requested integrated survival time. Simulate the event and censoring times separately. Censoring is either independent or depends on patient state and treatment. Conditional independence given the complete state does not guarantee it for an incomplete chart. Use horizons of 180, 365, 730 and 1,825 days. Store only the observed follow-up and event status in the treatment estimator.
+
+There are 720 study conditions across three populations, ten cases, four draws, two policies and three endpoints. These are repeated simulations on 15,360 people. They provide three clinical populations and 120 distinct sets of mechanism draws. The 720 conditions cannot be treated as independent clinical samples.
+
+## Model choice and comparison
+
+Select candidates using the six exploratory development populations and historical training diagnostics. Keep the previously selected hybrid treatment estimator fixed in the primary representation comparison. Include the following references.
+
+* The mean in each observed arm, adjusted for censoring by the existing unadjusted estimator for RMST.
+* A set of eight routine structured measurements.
+* The larger learned note reader.
+* The learned temporal reader applied to recorded series.
+* The two readers together.
+* Both readers and the eight routine measurements.
+* A comparison with all documented variables in shuffled order. This is a privileged reference for the effect of incomplete observation. It supplies no mechanism or variable roles.
+
+Identify the selected text-only candidate and combined-input candidate before scoring, including the exact feature sources and checksums. If no replacement is justified for a modality, retain its reference as the primary method. Report secondary analyses as exploratory. Any changes after unblinding require separate verification.
+
+## How to judge performance
+
+Report patient contrast RMSE first, separately by endpoint. Compare the average effect RMSE and the error of each arm against the same oracle. Include arm-specific bias, calibration in groups, slope, accuracy of within-study variation and spurious variation on exactly constant effects. Use percentage points of binary risk, noise standard deviations, and percentage points of the RMST horizon. Report paired differences, results by mechanism and assignment, and the range obtained by omitting one population at a time. Do not present a narrow patient-level error bar as uncertainty about transfer to another cancer.
+
+For a replacement recommendation, expect lower overall patient contrast error on at least two endpoints with no clear reversal on the third, agreement across populations, no consequential deterioration in the mean or either arm, and no emerging instability under null effects. Treat tradeoffs as such. The measurements do not validate real-world treatment choice.
+
+### Follow-up and reproducibility
+
+On a small program test with stand-in covariates, an arm lost follow-up before the requested horizon. The prediction code declined to extrapolate. Apply that support check uniformly before fitting any method. An arm is supported if the follow-up reaches the horizon or estimated survival reaches zero before it. Retain the count and condition of every unsupported case. Exclude it for every method when averaging errors. Report policy comparisons also on the intersection of studies supported under both policies. The support test does not guarantee precise or conditionally unbiased survival predictions.
+
+The [evaluation driver](../scripts/estimator_lab/reader_eval.py) reads complete feature matrices, verifies row order, and stores hashes of the matrices, scoring code, treatment weights, cohort definitions and underlying records. With the experiment directory prepared, a first invocation without a hash records the entire protocol before any simulation. Independent workers can run disjoint pairs of site and repeat indices with the same hash. The report checks every expected condition, the equality of the oracle surfaces across policies, and the decomposition of squared errors into variation and squared mean errors.
+
+~~~bash
+model_plan=reader_plan.json
+results=lab/reader_work/evaluation
+digest=$(python -m scripts.estimator_lab.reader_eval "$model_plan" "$results")
+python -m scripts.estimator_lab.reader_eval "$model_plan" "$results" --frozen "$digest"
+python -m scripts.estimator_lab.reader_eval "$model_plan" "$results" --frozen "$digest" --report "$results/summary"
+~~~
