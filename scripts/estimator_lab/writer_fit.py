@@ -26,7 +26,11 @@ def inspect(a):
         print(
             key,
             [
-                (w, int((writers[rows[:4096]] == w).sum()), int((writers[rows[4096:]] == w).sum()))
+                (
+                    w,
+                    int((writers[rows[:4096]] == w).sum()),
+                    int((writers[rows[4096:]] == w).sum()),
+                )
                 for w in distribution.WRITERS
             ],
         )
@@ -43,9 +47,9 @@ if __name__ == "__main__":
     p.add_argument("--device", default="cuda")
     p.add_argument("--partition", type=int, default=571903)
     p.add_argument("--epochs", type=int, default=21)
+    p.add_argument("--seed", type=int, default=3413703)
     p.set_defaults(
         initial=None,
-        seed=3413703,
         lr=0.00145,
         boost=2.0,
         tiles=6144,
