@@ -43,9 +43,11 @@ import hashlib
 import importlib
 import json
 import math
+import os
 from pathlib import Path
 import time
 from typing import Any, Literal, Mapping, Sequence
+from urllib.parse import parse_qsl
 
 import numpy as np
 import pyarrow.parquet as pq
@@ -77,6 +79,7 @@ SourceKind = Literal[
     "example_multimodal",
     "heldout_val",
     "continuous_val",
+    "rmst_val",
 ]
 
 FORBIDDEN_PATH_TOKENS: tuple[str, ...] = (
@@ -84,6 +87,7 @@ FORBIDDEN_PATH_TOKENS: tuple[str, ...] = (
     "test_iid",
     "test_shift",
     "tier2_locked",
+    "tier2b_locked",
 )
 
 FORBIDDEN_FACTUAL_COL_PREFIXES: tuple[str, ...] = (
@@ -375,8 +379,88 @@ def get_external_cohort_specs(
         ),
     ]
 
+    # --- Source 6: External OCI Right-Censored RMST Validation (6 RMST tabular cohorts) ---
+    rmst_specs: list[ExternalCohortSpec] = [
+        ExternalCohortSpec(
+            study_id="oci_rmst_crossing_neg_365",
+            source="rmst_val",
+            regime="T3_rmst_nonph_crossing",
+            outcome_type="rmst",
+            modality="tabular_only",
+            n_ctx=int(n_ctx_val),
+            n_q=200,
+            path=artifacts_root / "round_01_rmst_validation_v2",
+            description="OCI RMST v2 03043640/d00 (p=9, 26% miss, H=365d, crossing, admin cens 26%, neg ATE)",
+            extra={"program": "030436400067728f", "draw": "d00", "horizon_days": 365.0},
+        ),
+        ExternalCohortSpec(
+            study_id="oci_rmst_weibull_diff_180",
+            source="rmst_val",
+            regime="T3_rmst_differential_cens",
+            outcome_type="rmst",
+            modality="tabular_only",
+            n_ctx=int(n_ctx_val),
+            n_q=200,
+            path=artifacts_root / "round_01_rmst_validation_v2",
+            description="OCI RMST v2 03043640/d01 (p=9, 26% miss, H=180d, weibull, diff cens 45%, pos ATE)",
+            extra={"program": "030436400067728f", "draw": "d01", "horizon_days": 180.0},
+        ),
+        ExternalCohortSpec(
+            study_id="oci_rmst_interact_diff_365",
+            source="rmst_val",
+            regime="T3_rmst_interaction",
+            outcome_type="rmst",
+            modality="tabular_only",
+            n_ctx=int(n_ctx_val),
+            n_q=200,
+            path=artifacts_root / "round_01_rmst_validation_v2",
+            description="OCI RMST v2 37797b51/d00 (p=9, H=365d, weibull interaction, diff cens 50%, pos ATE)",
+            extra={"program": "37797b51a66e93b8", "draw": "d00", "horizon_days": 365.0},
+        ),
+        ExternalCohortSpec(
+            study_id="oci_rmst_delayed_indep_365",
+            source="rmst_val",
+            regime="T3_rmst_delayed_effect",
+            outcome_type="rmst",
+            modality="tabular_only",
+            n_ctx=int(n_ctx_val),
+            n_q=200,
+            path=artifacts_root / "round_01_rmst_validation_v2",
+            description="OCI RMST v2 bf53ca53/d01 (p=11, H=365d, delayed rare-subgroup, indep cens 45%)",
+            extra={"program": "bf53ca53a1a7c26d", "draw": "d01", "horizon_days": 365.0},
+        ),
+        ExternalCohortSpec(
+            study_id="oci_rmst_crossing_cov_730",
+            source="rmst_val",
+            regime="T3_rmst_nonph_crossing",
+            outcome_type="rmst",
+            modality="tabular_only",
+            n_ctx=int(n_ctx_val),
+            n_q=200,
+            path=artifacts_root / "round_01_rmst_validation_v2",
+            description="OCI RMST v2 ba46cce2/d02 (p=3, H=730d, crossing, cov-dep cens 33%, neg ATE)",
+            extra={"program": "ba46cce2e0aab334", "draw": "d02", "horizon_days": 730.0},
+        ),
+        ExternalCohortSpec(
+            study_id="oci_rmst_null_cov_730",
+            source="rmst_val",
+            regime="T3_rmst_null",
+            outcome_type="rmst",
+            modality="tabular_only",
+            n_ctx=int(n_ctx_val),
+            n_q=200,
+            path=artifacts_root / "round_01_rmst_validation_v2",
+            description="OCI RMST v2 48a28052/d01 (p=2, H=730d, waning, cov-dep cens 38%, exact null)",
+            extra={"program": "48a28052e40dca90", "draw": "d01", "horizon_days": 730.0},
+        ),
+    ]
+
     if profile == "standard":
         return all_specs
+    if profile == "rmst_external":
+        return rmst_specs
+    if profile == "standard_plus_rmst":
+        return [*all_specs, *rmst_specs]
     if profile == "quick":
         quick_ids = {
             "oci_llm_cervix_q04_v029",
@@ -385,7 +469,9 @@ def get_external_cohort_specs(
             "oci_cont_hetero_pos",
         }
         return [s for s in all_specs if s.study_id in quick_ids]
-    raise ValueError(f"Unknown profile {profile!r}; expected 'quick' or 'standard'.")
+    raise ValueError(
+        f"Unknown profile {profile!r}; expected 'quick', 'standard', 'rmst_external', or 'standard_plus_rmst'."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -707,6 +793,38 @@ def load_factual_study(spec: ExternalCohortSpec) -> FactualStudy:
         study.validate()
         return study
 
+    if spec.source == "rmst_val":
+        prog = str(spec.extra["program"])
+        draw = str(spec.extra["draw"])
+        horizon = float(spec.extra["horizon_days"])
+        start, stop = _select_continuous_cohort_slice(spec.path, prog, draw, spec.n_ctx)
+        tab_path = assert_safe_visible_path(spec.path / "tabular" / prog / f"{draw}.npz")
+        data = np.load(tab_path, allow_pickle=False)
+        X_ctx = np.asarray(data["X_pool"][start:stop], dtype=np.float64)
+        A_ctx = np.asarray(np.rint(data["t_pool"][start:stop]), dtype=np.int64)
+        T_obs_ctx = np.maximum(np.asarray(data["y_pool"][start:stop], dtype=np.float64), 0.0)
+        E_ctx = np.asarray(np.rint(data["event_pool"][start:stop]), dtype=np.int8)
+        X_q = np.asarray(data["X_query"], dtype=np.float64)
+        p = int(X_ctx.shape[1])
+        study = FactualStudy(
+            study_id=spec.study_id,
+            outcome_type="rmst",
+            modality="tabular_only",
+            A_ctx=A_ctx,
+            Y_ctx=T_obs_ctx,
+            n_q=int(X_q.shape[0]),
+            X_manual_ctx=X_ctx,
+            X_manual_q=X_q,
+            manual_feature_names=tuple(f"x_{j}" for j in range(p)),
+            event_ctx=E_ctx,
+            horizon=horizon,
+            event_time_ctx=T_obs_ctx,
+            event_indicator_ctx=E_ctx,
+            rmst_horizon=horizon,
+        )
+        study.validate()
+        return study
+
     raise ValueError(f"Unsupported source kind: {spec.source!r}")
 
 
@@ -905,7 +1023,186 @@ def load_oracle_truth(spec: ExternalCohortSpec) -> OracleTruth:
             },
         )
 
+    if spec.source == "rmst_val":
+        prog = str(spec.extra["program"])
+        draw = str(spec.extra["draw"])
+        horizon = float(spec.extra["horizon_days"])
+        start, stop = _select_continuous_cohort_slice(spec.path, prog, draw, spec.n_ctx)
+        tab_path = assert_safe_visible_path(spec.path / "tabular" / prog / f"{draw}.npz")
+        orc_path = assert_safe_visible_path(spec.path / "tabular_oracle" / prog / f"{draw}.npz")
+        meta_path = assert_safe_visible_path(spec.path / "tabular_oracle" / prog / f"{draw}.json")
+        tab = np.load(tab_path, allow_pickle=False)
+        orc = np.load(orc_path, allow_pickle=False)
+        meta_json = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+
+        n_pool = int(tab["t_pool"].shape[0])
+        t_pool = np.asarray(np.rint(tab["t_pool"]), dtype=np.int64)
+        y_pool = np.maximum(np.asarray(tab["y_pool"], dtype=np.float64), 0.0)
+        e_pool = np.asarray(np.rint(tab["event_pool"]), dtype=np.int8)
+        censor_rate_ctx = float(1.0 - np.mean((y_pool[start:stop] >= horizon) | (e_pool[start:stop] == 1)))
+
+        mu0_all = np.asarray(orc["true_y0"], dtype=np.float64)
+        mu1_all = np.asarray(orc["true_y1"], dtype=np.float64)
+        cate_all = np.asarray(orc["true_ite"], dtype=np.float64)
+        prop_all = np.asarray(orc["true_propensity"], dtype=np.float64)
+
+        # Estimate exact IPCW uncensored arm residual variances & censoring-adjusted
+        # discrete Robins-Rotnitzky EIF variance on the 20,000-patient reference pool.
+        s0_var, s1_var, rr_eif_var = _estimate_rmst_pool_oracles(
+            t_pool,
+            y_pool,
+            e_pool,
+            mu0_all[:n_pool],
+            mu1_all[:n_pool],
+            np.clip(prop_all[:n_pool], EIF_PROP_CLIP[0], EIF_PROP_CLIP[1]),
+            horizon,
+        )
+        s0_all = np.full(len(mu0_all), s0_var, dtype=np.float64)
+        s1_all = np.full(len(mu1_all), s1_var, dtype=np.float64)
+        prop_eif = np.clip(prop_all, EIF_PROP_CLIP[0], EIF_PROP_CLIP[1])
+        unc_bounds = exact_eif_ate_bounds(mu0_all, mu1_all, prop_eif, s0_all, s1_all, spec.n_ctx)
+        eif_var_pop = max(float(unc_bounds["eif_var_pop"]), float(rr_eif_var))
+        eif_se_n = float(math.sqrt(max(eif_var_pop, 0.0) / float(spec.n_ctx)))
+
+        mu0_q = mu0_all[n_pool:]
+        mu1_q = mu1_all[n_pool:]
+        cate_q = cate_all[n_pool:]
+        prop_q = prop_all[n_pool:]
+        is_null = bool(float(np.std(cate_all)) <= 1e-4 * horizon)
+        return OracleTruth(
+            study_id=spec.study_id,
+            tier="tier3_external_oci",
+            regime=spec.regime,
+            outcome_type="rmst",
+            modality="tabular_only",
+            n_ctx=spec.n_ctx,
+            n_q=len(mu0_q),
+            mu0_q=mu0_q,
+            mu1_q=mu1_q,
+            cate_q=cate_q,
+            prop_q=prop_q,
+            sigma0_sq_q=s0_all[n_pool:],
+            sigma1_sq_q=s1_all[n_pool:],
+            ate_pop=unc_bounds["ate_pop"],
+            ate_query=float(np.mean(cate_q)),
+            eif_var_pop=eif_var_pop,
+            eif_se_n=eif_se_n,
+            kappa_ess=unc_bounds["kappa_ess"],
+            ess_n=unc_bounds["ess_n"],
+            outcome_scale=horizon,
+            horizon=horizon,
+            censor_rate_ctx=censor_rate_ctx,
+            is_null_cate=is_null,
+            is_exact_zero_effect=bool(is_null and abs(unc_bounds["ate_pop"]) <= 1e-4 * horizon),
+            metadata={
+                "source": spec.source,
+                "program": prog,
+                "draw": draw,
+                "horizon_days": horizon,
+                "n_ref": len(mu0_all),
+                "censor_rate_ctx": censor_rate_ctx,
+                "rmst_meta": meta_json.get("rmst", {}),
+                "tag": meta_json.get("tag"),
+                "raw_prop_min": float(prop_all.min()),
+                "raw_prop_max": float(prop_all.max()),
+            },
+        )
+
     raise ValueError(f"Unsupported source kind: {spec.source!r}")
+
+
+def _estimate_rmst_pool_oracles(
+    t_pool: np.ndarray,
+    y_pool: np.ndarray,
+    e_pool: np.ndarray,
+    mu0_pool: np.ndarray,
+    mu1_pool: np.ndarray,
+    prop_pool: np.ndarray,
+    horizon: float,
+    *,
+    n_bins: int = 25,
+) -> tuple[float, float, float]:
+    """Post-hoc IPCW arm residual variances & Robins-Rotnitzky EIF variance on the reference pool."""
+    edges = np.linspace(0.0, horizon, n_bins + 1)
+    widths = np.diff(edges)
+    midpoints = 0.5 * (edges[:-1] + edges[1:])
+    L_obs = np.minimum(y_pool, horizon)
+    delta_H = (y_pool >= horizon) | (e_pool == 1)
+
+    y_rr = np.zeros(len(t_pool), dtype=np.float64)
+    arm_vars: list[float] = []
+
+    for arm, mu_arm in ((0, mu0_pool), (1, mu1_pool)):
+        mask = t_pool == arm
+        if not np.any(mask):
+            arm_vars.append(0.0)
+            continue
+        ya = y_pool[mask]
+        ea = e_pool[mask]
+        la = L_obs[mask]
+        da = delta_H[mask]
+        mua = mu_arm[mask]
+
+        # Arm-stratified discrete-time event & censoring hazards on the 20k reference pool.
+        h_ev = np.zeros(n_bins, dtype=np.float64)
+        h_ce = np.zeros(n_bins, dtype=np.float64)
+        for j in range(n_bins):
+            lo, hi = edges[j], edges[j + 1]
+            at_risk = ya >= lo
+            n_risk = float(np.sum(at_risk))
+            if n_risk <= 0.0:
+                break
+            in_bin = (ya >= lo) & (ya < hi)
+            n_ev = float(np.sum(in_bin & (ea == 1)))
+            n_ce = float(np.sum(in_bin & (ea == 0)))
+            h_ev[j] = np.clip(n_ev / n_risk, 0.0, 1.0 - 1e-9)
+            h_ce[j] = np.clip(n_ce / max(n_risk - n_ev, 1.0), 0.0, 1.0 - 1e-9)
+
+        # Survival S_after[j] = prod_{k<=j} (1 - h_ev[k]); G_after[j] = prod_{k<=j} (1 - h_ce[k])
+        S_after = np.cumprod(1.0 - h_ev)
+        S_before = np.concatenate(([1.0], S_after[:-1]))
+        G_after = np.maximum(np.cumprod(1.0 - h_ce), 0.05)
+        G_before = np.concatenate(([1.0], G_after[:-1]))
+
+        # m_cond[j] = E[min(T, H) | T > t_j] evaluated at right edge edges[j+1]
+        seg_area = 0.5 * (S_before + S_after) * widths
+        rem_area = np.cumsum(seg_area[::-1])[::-1]
+        m_right = np.empty(n_bins, dtype=np.float64)
+        for j in range(n_bins):
+            if j == n_bins - 1:
+                m_right[j] = horizon
+            else:
+                m_right[j] = edges[j + 1] + rem_area[j + 1] / max(S_after[j], 1e-6)
+
+        # Map each patient's observed time into discrete bin index J_i in [0, n_bins-1]
+        j_idx = np.clip(np.searchsorted(edges[1:], ya, side="right"), 0, n_bins - 1)
+        # Strict left-limit G(J-1) in Term 1, right-limit G(J) in Terms 2-3 (Thm 4.1)
+        g_left = np.where(ya >= horizon, G_after[-1], G_before[j_idx])
+        term1 = np.where(da, la / g_left, 0.0)
+        d_cens = (~da) & (ya < horizon)
+        term2 = np.where(d_cens, m_right[j_idx] / G_after[j_idx], 0.0)
+        # Term 3: sum_{k=0}^{J_risk} m_right[k] * h_ce[k] / G_after[k]
+        incr = (m_right * h_ce) / G_after
+        cum_incr = np.cumsum(incr)
+        j_risk = np.where(ya >= horizon, n_bins - 1, np.where(ea == 1, np.maximum(j_idx - 1, -1), j_idx))
+        term3 = np.where(j_risk >= 0, cum_incr[np.maximum(j_risk, 0)], 0.0)
+        y_rr[mask] = term1 + term2 - term3
+
+        # IPCW uncensored arm residual variance
+        w_ipcw = np.where(da, 1.0 / g_left, 0.0)
+        w_sum = float(np.sum(w_ipcw))
+        if w_sum > 1e-12:
+            arm_vars.append(float(np.sum(w_ipcw * (la - mua) ** 2) / w_sum))
+        else:
+            arm_vars.append(float(np.mean((la - mua) ** 2)))
+
+    psi_pop = float(np.mean(mu1_pool - mu0_pool))
+    eif_i = (
+        (mu1_pool - mu0_pool - psi_pop)
+        + np.where(t_pool == 1, (y_rr - mu1_pool) / prop_pool, 0.0)
+        - np.where(t_pool == 0, (y_rr - mu0_pool) / (1.0 - prop_pool), 0.0)
+    )
+    return arm_vars[0], arm_vars[1], float(np.var(eif_i))
 
 
 # ---------------------------------------------------------------------------
@@ -958,7 +1255,7 @@ def evaluate_external_oci_suite(
             t0 = time.perf_counter()
             pred = est.fit_predict(study, seed=seed)
             dt = float(time.perf_counter() - t0)
-            pred.validate(study.n_q, study.outcome_type)
+            pred.validate(study.n_q, study.outcome_type, horizon=study.rmst_horizon)
             digest = pred.digest(study.study_id, est.name)
             combined_hash.update(f"{study.study_id}:{digest}\n".encode())
             preds.append((study.study_id, pred, digest, dt))
@@ -1004,6 +1301,7 @@ def evaluate_external_oci_suite(
         "tier": "tier3_external_oci",
         "profile": profile if cohort_ids is None else f"custom({len(specs)})",
         "seed": seed,
+        "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", ""),
         "n_studies": len(specs),
         "factual_load_sec": load_sec,
         "total_runtime_sec": float(time.perf_counter() - t_suite_start),
@@ -1028,11 +1326,14 @@ def evaluate_external_oci_suite(
 
 def format_comparison_table(suite_result: Mapping[str, Any]) -> str:
     """Format a compact side-by-side Tier 3 leaderboard across all evaluated estimators."""
+    has_rmst = any(c.get("outcome_type") == "rmst" for c in suite_result.get("cohorts", ()))
+    rmst_hdr = " RMST R² |" if has_rmst else ""
+    rmst_sep = "---:|" if has_rmst else ""
     lines = [
         f"## Tier 3 External Visible OCI Leaderboard ({suite_result['profile']}, n={suite_result['n_studies']}, factual_load={suite_result['factual_load_sec']:.1f}s)",
         "",
-        "| Method | ATE EIF / Cov | CATE HetSkill / R² / Sp | Qini / AUTOC | CATE Slp / NullSD | Bin ExBrier / AUROC / LogitSlp | Cont R² | aECE / mECE | Coh (max) | Time | Freeze SHA |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+        f"| Method | ATE EIF / Cov | CATE HetSkill / R² / Sp | Qini / AUTOC | CATE Slp / NullSD | Bin ExBrier / AUROC / LogitSlp | Cont R² |{rmst_hdr} aECE / mECE | Coh (max) | Time | Freeze SHA |",
+        f"|---|---:|---:|---:|---:|---:|---:|{rmst_sep}---:|---:|---:|---|",
     ]
 
     def _f(d: Mapping[str, Any], k: str, fmt: str = ".3f") -> str:
@@ -1043,6 +1344,7 @@ def format_comparison_table(suite_result: Mapping[str, Any]) -> str:
 
     for method, mres in suite_result["results"].items():
         ov = mres["summary"].get(method, {}).get("overall", {})
+        rmst_cell = f" {_f(ov, 'rmst_r2_ratio_mean')} |" if has_rmst else ""
         lines.append(
             f"| `{method}` "
             f"| {_f(ov, 'ate_eif_efficiency_ratio')} / {_f(ov, 'ate_ci_coverage_pop', '.1%')} "
@@ -1051,7 +1353,7 @@ def format_comparison_table(suite_result: Mapping[str, Any]) -> str:
             f"| {_f(ov, 'pooled_cate_cal_slope')} / {_f(ov, 'null_false_het_sd_norm_rms', '.4f')} "
             f"| {_f(ov, 'binary_excess_brier_mean', '.4f')} / {_f(ov, 'binary_auroc_ratio_mean')} / {_f(ov, 'binary_slope_logit_mean')} "
             f"| {_f(ov, 'continuous_r2_ratio_mean')} "
-            f"| {_f(ov, 'arm_ece_mean_norm', '.4f')} / {_f(ov, 'arm_ece_marginal_norm', '.4f')} "
+            f"|{rmst_cell} {_f(ov, 'arm_ece_mean_norm', '.4f')} / {_f(ov, 'arm_ece_marginal_norm', '.4f')} "
             f"| {_f(ov, 'coherence_arm_cate_max', '.1e')} "
             f"| {mres['total_runtime_sec']:.1f}s "
             f"| `{mres['combined_predictions_sha256'][:12]}` |"
@@ -1059,20 +1361,60 @@ def format_comparison_table(suite_result: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _coerce_kwarg(raw: str) -> Any:
+    low = raw.strip().lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if low == "none":
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        pass
+    try:
+        return float(raw)
+    except ValueError:
+        return raw
+
+
 def _load_estimator_from_spec(spec_str: str) -> CausalEstimator:
+    """Load estimator from 'module.path:ClassName' or 'module.path:ClassName?k=v&k2=v2'."""
     if ":" not in spec_str:
         raise ValueError(f"Estimator spec must be 'module.path:ClassName', got {spec_str!r}")
-    mod_name, cls_name = spec_str.split(":", 1)
+    base, _, query = spec_str.partition("?")
+    mod_name, cls_name = base.split(":", 1)
+    kwargs = {k: _coerce_kwarg(v) for k, v in parse_qsl(query, keep_blank_values=True)} if query else {}
     mod = importlib.import_module(mod_name)
     obj = getattr(mod, cls_name)
-    return obj() if callable(obj) else obj
+    if callable(obj):
+        return obj(**kwargs)
+    if kwargs:
+        raise ValueError(f"Cannot pass kwargs {kwargs} to non-callable estimator {spec_str!r}")
+    return obj
+
+
+def _configure_gpu_device(gpu_device: str | None) -> None:
+    """Configure CUDA_VISIBLE_DEVICES before any estimator imports torch."""
+    if gpu_device is None:
+        return
+    val = str(gpu_device).strip()
+    if val.lower() in ("", "cpu", "none", "off"):
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    else:
+        os.environ["CUDA_VISIBLE_DEVICES"] = val
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Tier 3 External Visible OCI Cohort Validation Harness (zero fm_heldout access)."
     )
-    parser.add_argument("--profile", choices=("quick", "standard"), default="standard")
+    parser.add_argument(
+        "--profile",
+        choices=("quick", "standard", "rmst_external", "standard_plus_rmst"),
+        default="standard",
+    )
     parser.add_argument(
         "--cohort-ids",
         nargs="+",
@@ -1086,6 +1428,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Context size for multi-size official validation cohorts (e.g. 400, 800, 2000).",
     )
     parser.add_argument(
+        "--gpu-device",
+        default=None,
+        help="Optional CUDA device selector set BEFORE importing estimators (e.g. '1' for GPU 1, 'cpu' for CPU-only).",
+    )
+    parser.add_argument(
         "--methods",
         nargs="*",
         choices=sorted(BASELINE_REGISTRY.keys()),
@@ -1096,7 +1443,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--estimators",
         nargs="*",
         default=None,
-        help="Custom estimator specs 'module.path:ClassName' to evaluate.",
+        help="Custom estimator specs 'module.path:ClassName' (optional '?k=v' kwargs).",
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--json-out", type=Path, default=None)
@@ -1106,6 +1453,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Print the curated Tier 3 external cohort roster and exit.",
     )
     args = parser.parse_args(argv)
+    _configure_gpu_device(args.gpu_device)
 
     if args.list_cohorts:
         specs = get_external_cohort_specs(args.profile, n_ctx_val=args.n_ctx_val)

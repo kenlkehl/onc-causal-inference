@@ -20,6 +20,7 @@ def test_blinding_path_guard_and_manifest_existence() -> None:
         Path("/tmp/foo/test_iid/bar"),
         Path("/tmp/foo/test_shift/bar"),
         Path("/tmp/tier2_locked.py"),
+        Path("/tmp/tier2b_locked.py"),
     ):
         with pytest.raises(RuntimeError, match="Blinding violation"):
             ext.assert_safe_visible_path(forbidden)
@@ -41,6 +42,20 @@ def test_blinding_path_guard_and_manifest_existence() -> None:
     for s in specs:
         ext.assert_safe_visible_path(s.path)
         assert s.path.exists(), f"Missing visible external OCI path for {s.study_id}: {s.path}"
+
+    rmst_specs = ext.get_external_cohort_specs("rmst_external")
+    assert len(rmst_specs) == 6
+    assert {s.source for s in rmst_specs} == {"rmst_val"}
+    assert {s.outcome_type for s in rmst_specs} == {"rmst"}
+    assert {float(s.extra["horizon_days"]) for s in rmst_specs} == {180.0, 365.0, 730.0}
+    for s in rmst_specs:
+        ext.assert_safe_visible_path(s.path)
+        assert (s.path / "tabular" / s.extra["program"] / f"{s.extra['draw']}.npz").exists()
+
+    combined = ext.get_external_cohort_specs("standard_plus_rmst")
+    assert len(combined) == 22
+    assert [s.study_id for s in combined[:16]] == [s.study_id for s in specs]
+    assert [s.study_id for s in combined[16:]] == [s.study_id for s in rmst_specs]
 
 
 def test_stage1_factual_loader_never_reads_oracle_columns(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -159,3 +174,71 @@ def test_smoke_arm_mean_and_crossfit_dr_ridge_across_modalities() -> None:
 
     tbl = ext.format_comparison_table(suite)
     assert "arm_mean" in tbl and "crossfit_dr_ridge" in tbl
+
+
+def test_rmst_external_blinding_and_end_to_end_smoke(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Stage 1 never touches tabular_oracle/ for RMST and baselines score cleanly."""
+    real_np_load = np.load
+    stage = {"in_stage1": True}
+
+    def guarded_np_load(file, *args, **kwargs):
+        if stage["in_stage1"]:
+            assert "tabular_oracle" not in str(file), f"Oracle npz opened in Stage 1: {file}"
+        return real_np_load(file, *args, **kwargs)
+
+    monkeypatch.setattr(np, "load", guarded_np_load)
+
+    rmst_specs = ext.get_external_cohort_specs("rmst_external")
+    for s in rmst_specs:
+        study = ext.load_factual_study(s)
+        study.validate()
+        assert study.outcome_type == "rmst"
+        assert study.rmst_horizon == float(s.extra["horizon_days"])
+        assert study.event_time_ctx is not None and float(study.event_time_ctx.min()) >= 0.0
+        assert study.event_indicator_ctx is not None and set(
+            np.unique(study.event_indicator_ctx)
+        ).issubset({0, 1})
+
+    stage["in_stage1"] = False
+    suite = ext.evaluate_external_oci_suite(
+        [get_baseline("arm_mean"), get_baseline("crossfit_dr_ridge")],
+        profile="rmst_external",
+        seed=0,
+    )
+    assert suite["n_studies"] == 6
+    for method in ("arm_mean", "crossfit_dr_ridge"):
+        mres = suite["results"][method]
+        assert len(mres["combined_predictions_sha256"]) == 64
+        ov = mres["summary"][method]["overall"]
+        assert math.isfinite(ov["ate_eif_efficiency_ratio"])
+        assert math.isfinite(ov["rmst_r2_ratio_mean"])
+        assert math.isfinite(ov["null_false_het_sd_norm_rms"])
+        assert ov["coherence_arm_cate_max"] < 1e-11
+        md = format_markdown_report(mres)
+        assert "Arms (RMST)" in md
+
+    am_r2 = suite["results"]["arm_mean"]["summary"]["arm_mean"]["overall"]["rmst_r2_ratio_mean"]
+    dr_r2 = suite["results"]["crossfit_dr_ridge"]["summary"]["crossfit_dr_ridge"]["overall"][
+        "rmst_r2_ratio_mean"
+    ]
+    assert dr_r2 > am_r2 + 0.3
+    tbl = ext.format_comparison_table(suite)
+    assert "RMST R²" in tbl
+
+
+def test_gpu_device_and_estimator_kwarg_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    ext._configure_gpu_device(None)
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == "0"
+    ext._configure_gpu_device("1")
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == "1"
+    ext._configure_gpu_device("cpu")
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == ""
+
+    est = ext._load_estimator_from_spec(
+        "benchmarks.swarm_bench_v1.baselines:CrossFitDRRidgeBaseline?n_folds=3"
+    )
+    assert est.n_folds == 3
+
