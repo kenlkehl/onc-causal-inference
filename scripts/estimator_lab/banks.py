@@ -38,6 +38,19 @@ def studies(name, i):
     if name in ("small", "hard", "wide"):
         for spec in designs(i, name):
             yield from panel(**spec)
+    elif name == "novel":
+        from .novelty import studies as assess
+
+        yield from assess(
+            i,
+            (
+                "denoise64_words_logcosh",
+                "denoise64_words_logcosh+phrase_contrast_24",
+                "denoise64_words_logcosh+phrase_contrast_24+table",
+                "table",
+                "recorded",
+            ),
+        )
     elif name.startswith("notes_"):
         from .notes_panel import studies as records
 

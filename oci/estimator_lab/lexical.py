@@ -50,11 +50,24 @@ class LexicalEncoder(nn.Module):
             x = np.concatenate([self.vocab.transform(a) for a in records[start : start + batch]])
             # Match the compressed training inputs.
             t = torch.as_tensor(x.astype(np.float16), device=self.center.device)
-            result.append(self(t).cpu().numpy())
+            # A one-row matrix-vector kernel can round differently from a
+            # matrix-matrix kernel. Keep the inference shape fixed even
+            # for a final singleton near a learned threshold.
+            z = self.forward_batch(t, batch=batch)
+            result.append(z.cpu().numpy())
         z = np.vstack(result)
         if not np.isfinite(z).all():
             raise ValueError("invalid embeddings")
         return z
+
+    @torch.inference_mode()
+    def forward_batch(self, t, *, batch=128):
+        if self.training or t.ndim != 2 or len(t) > batch or len(t) < 1:
+            raise ValueError("expected a nonempty inference batch")
+        size = len(t)
+        if size < batch:
+            t = torch.nn.functional.pad(t, (0, 0, 0, batch - size))
+        return self(t)[:size]
 
     def save(self, path):
         # Plain tensors enable weights_only loading. The normalization and

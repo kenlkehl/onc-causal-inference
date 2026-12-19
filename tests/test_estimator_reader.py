@@ -1,0 +1,121 @@
+"""Clinical reader and artifact tests use a new, unnamed cue and fake weights."""
+
+import numpy as np
+import pytest
+import torch
+
+from oci.estimator_lab import adaptive
+from oci.estimator_lab.api import Estimator
+from oci.estimator_lab.lexical import LexicalEncoder
+from oci.estimator_lab.opposition import Opposition
+from oci.estimator_lab.orient import Orientation
+from oci.estimator_lab.phrases import Background
+from oci.estimator_lab.study import Study
+from oci.estimator_lab.tokens import Vocabulary, tokenize
+from scripts.estimator_lab.bundle import pack
+
+
+def patient(t):
+    return [{"day_from_index": -3, "text": t}]
+
+
+def test_unmentioned_opposing_findings_shrink_to_the_context_mean():
+    x = np.zeros((100, 2))
+    x[:15, 0] = 1
+    x[15:, 1] = 1
+    y = Opposition.learn(np.array([4, 5]), x, np.ones(2), np.ones(2), width=1)
+    assert y.paired[0]
+    assert y.project(np.zeros((1, 2)))[0, 0] == 0.0
+    out = y.project(x)
+    assert np.mean(out) == pytest.approx(0.0, abs=1.0e-7)
+    assert out[0] * out[-1] < 0
+
+
+def build(tmp_path):
+    torch.manual_seed(100)
+    terms = np.unique(tokenize(patient("Signal detected. Signal absent."))[0][0])
+    vocab = Vocabulary(terms, np.array([], np.int32), 0)
+    h = LexicalEncoder(vocab, 4, 8).eval()
+    h.save(tmp_path / "encoder.pt")
+    t = Orientation(np.zeros(4), np.eye(4))
+    t.save(tmp_path / "proj.npz")
+    n = 120
+    a = np.arange(n) % 2
+    s = Study(np.ones((n, 1)), a, a, np.ones((3, 1)), "binary")
+    p = len(adaptive.candidates(s).features)
+    w = len(adaptive.NAMES)
+    np.savez(
+        tmp_path / "fake.npz",
+        format="arm_mixer_v2",
+        names=np.asarray(adaptive.NAMES),
+        center=np.zeros(p),
+        sd=np.ones(p),
+        count=1,
+        layers0=1,
+        W0_0=np.zeros((p, 4 * w)),
+        b0_0=np.zeros(4 * w),
+    )
+    bg = Background.learn([patient("previously unrelated terms")] * 25)
+    bg.save(tmp_path / "ref.npz")
+    return pack(
+        tmp_path / "saved",
+        tmp_path / "fake.npz",
+        [tmp_path / "encoder.pt"],
+        tmp_path / "proj.npz",
+        tmp_path / "ref.npz",
+        3,
+    )
+
+
+def test_raw_inference_no_hidden_labels(tmp_path):
+    reader = build(tmp_path)
+    records = [patient("Signal detected." if i % 3 == 0 else "Signal absent.") for i in range(150)]
+    records[8] = None
+    q = [patient("Signal absent."), patient("Signal detected."), []]
+    a = np.arange(len(records)) % 2
+    inputs = {
+        "treatment": a,
+        "y": (a + np.arange(len(records)) // 2) % 2,
+        "endpoint": "binary",
+        "notes": records,
+        "query_notes": q,
+    }
+    result = reader.predict(**inputs, diagnostics=True)
+    assert (
+        result["local_columns"] > 0
+        and result["missing_histories"] == result["missing_query_histories"] == 1
+    )
+    assert result["cate"].shape == (len(q),)
+    one = reader.predict(**{**inputs, "query_notes": q[:1]})
+    np.testing.assert_allclose(one["cate"], result["cate"][:1], atol=1.0e-6)
+    s, _ = reader.study(**inputs, x=np.ones((len(a), 3)), query_x=np.ones((len(q), 3)), embedded=2)
+    np.testing.assert_array_equal(s.x[:, -2:], np.ones((len(a), 2)))
+    assert s.embedded == 2
+    with pytest.raises(ValueError, match="pretreatment"):
+        reader.predict(**{**inputs, "query_notes": [[{"text": "later", "day_from_index": 5}]]})
+    with pytest.raises(ValueError, match="sources differ"):
+        reader.predict(**inputs, x=np.ones((len(a), 1)))
+    with pytest.raises(TypeError):
+        reader.predict(**inputs, true_cate=np.ones(len(q)))
+    table = Estimator.load(tmp_path / "saved", with_text=False)
+    assert table.reader is None
+    with pytest.raises(ValueError, match="no text encoder"):
+        table.predict(**inputs)
+    (tmp_path / "saved" / "directions.npz").write_bytes(b"incomplete")
+    with pytest.raises(ValueError, match="damaged"):
+        Estimator.load(tmp_path / "saved")
+
+
+def test_horizon_support(tmp_path):
+    reader = build(tmp_path)
+    a = np.arange(30) % 2
+    with pytest.raises(ValueError, match="horizon"):
+        reader.predict(
+            x=a[:, None],
+            query_x=[[1]],
+            treatment=a,
+            y=np.ones(30),
+            endpoint="rmst",
+            event=np.zeros(30),
+            horizon=730,
+        )

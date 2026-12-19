@@ -153,6 +153,19 @@ def studies(name, i):
                 ],
             )
         )
+    elif name == "notes_more":
+        encoders = [
+            "balance80_words_logcosh",
+            "balance96_words_logcosh",
+            "events64_words_logcosh",
+            "events96_events_logcosh",
+            "raw96_tasks_logcosh",
+            "raw128_tasks_logcosh",
+            "single96_words_logcosh",
+            "assisted96_tasks_logcosh",
+            "fused_logcosh",
+        ]
+        values = learned(key, raw, cols, [(encoder, False, False) for encoder in encoders])
     else:
         raise ValueError("use the separate assessment protocol after freezing weights")
 
