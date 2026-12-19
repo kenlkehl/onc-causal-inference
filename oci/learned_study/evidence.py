@@ -63,7 +63,7 @@ def moments(x, a, y, tags):
 
 
 @torch.no_grad()
-def prepare(study, *, budget=DEFAULT, device="cpu"):
+def prepare(study, *, budget=DEFAULT, device="cpu", refine=False):
     if min(study.a.sum(), len(study.a) - study.a.sum()) < 5:
         raise Unsupported("need at least five factual observations per arm")
     bounded = study.outcome != "continuous"
@@ -87,7 +87,7 @@ def prepare(study, *, budget=DEFAULT, device="cpu"):
 
     a = tensor(study.a)
     response = tensor((y - c) / s)
-    full, meta = library(tensor(raw), tensor(b.missing), a, response, budget)
+    full, meta = library(tensor(raw), tensor(b.missing), a, response, budget, refine=refine)
     ctx = moments(full[:n], a, response, meta)
     # The raw outcome level and units should not encode prior information
     # about a continuous response. Endpoints with a known range can use it.

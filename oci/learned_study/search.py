@@ -128,7 +128,7 @@ DEFAULT = Budget()
 
 
 @torch.no_grad()
-def library(x, missing, a, y, budget=DEFAULT):
+def library(x, missing, a, y, budget=DEFAULT, *, refine=False):
     """Form the same ordered set of coordinates for context and query.
 
     Output term types are main effects, curved and missingness effects,
@@ -139,7 +139,12 @@ def library(x, missing, a, y, budget=DEFAULT):
     if x.ndim != 2 or x.shape[0] != missing.shape[0] or n >= len(x) or len(y) != n:
         raise ValueError("inconsistent design")
     x = normalized(x, n)
-    probes = contrasts(x[:n], a, y)
+    if refine:
+        from .rescreen import adjusted
+
+        probes = adjusted(x[:n], missing[:n], a, y, cells=budget.cells)
+    else:
+        probes = contrasts(x[:n], a, y)
     broad = normalized(torch.tanh(1.4 * x), n, clip=2.5)
     m = normalized(missing, n)
     # Curvature and coarse threshold effects compete for a separate budget.

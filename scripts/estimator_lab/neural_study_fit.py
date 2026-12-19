@@ -86,8 +86,22 @@ def train(a):
     a.out.mkdir(exist_ok=False, parents=True)
     begin = time.monotonic()
     data, valid, plan = read(a.root, a.parts, a.shards, a.valid, device)
-    cfg = Architecture(a.steps, a.width, a.damping)
-    net = Learner(cfg).to(device)
+    if a.components:
+        from oci.learned_study import posterior
+
+        cfg = posterior.Architecture(
+            components=a.components,
+            steps=a.steps,
+            width=a.width,
+            refine=bool(plan.get("refine", False)),
+            truncate=a.truncate,
+        )
+        net = posterior.Components(cfg).to(device)
+    else:
+        if a.truncate:
+            raise ValueError("gradient truncation only applies to the component model")
+        cfg = Architecture(a.steps, a.width, a.damping, refine=bool(plan.get("refine", False)))
+        net = Learner(cfg).to(device)
     opt = torch.optim.AdamW(net.parameters(), a.rate, weight_decay=0.006)
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=a.epochs, eta_min=a.rate * 0.1)
     weights = torch.tensor(a.loss, dtype=torch.float32, device=device)
@@ -172,4 +186,6 @@ if __name__ == "__main__":
     p.add_argument("--damping", type=float, default=0.85)
     p.add_argument("--rate", type=float, default=0.002)
     p.add_argument("--memory", type=float, default=0.20)
+    p.add_argument("--components", type=int, default=0)
+    p.add_argument("--truncate", action="store_true")
     train(p.parse_args())

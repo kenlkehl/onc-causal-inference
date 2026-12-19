@@ -20,6 +20,7 @@ class Architecture:
     steps: int = 5
     width: int = 48
     damping: float = 0.85
+    refine: bool = False
 
     def __post_init__(self):
         if self.steps < 1 or self.width < 4 or not 0 < self.damping <= 1:
@@ -241,7 +242,7 @@ class Learner(nn.Module):
     @torch.no_grad()
     def predict(self, study):
         device = next(self.parameters()).device
-        obs = prepare(study, device=device)
+        obs = prepare(study, device=device, refine=self.config.refine)
         y = self.respond(obs)
         if not torch.isfinite(y).all():
             raise ValueError("nonfinite response")
@@ -262,6 +263,11 @@ class Learner(nn.Module):
 def load(path, *, device="cpu"):
     data = torch.load(path, map_location="cpu", weights_only=True)
     with torch.random.fork_rng(devices=[]):
-        net = Learner(Architecture(**data["architecture"]))
+        if "components" in data["architecture"]:
+            from . import posterior
+
+            net = posterior.Components(posterior.Architecture(**data["architecture"]))
+        else:
+            net = Learner(Architecture(**data["architecture"]))
         net.load_state_dict(data["weights"])
     return net.eval().to(device)

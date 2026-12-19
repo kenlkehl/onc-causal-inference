@@ -13,7 +13,7 @@ from pathlib import Path
 
 import torch
 
-from oci.learned_study import evidence, search
+from oci.learned_study import evidence, rescreen, search
 
 from . import training_data
 from .confirm_models import digest
@@ -25,7 +25,8 @@ def stack(items):
 
 def plan(a):
     return {
-        "version": 1,
+        "version": 2,
+        "refine": a.refine,
         "parts": a.parts,
         "rows": a.rows,
         "query": a.query,
@@ -33,7 +34,8 @@ def plan(a):
         "max_width": a.max_width,
         "budget": asdict(search.DEFAULT),
         "implementation": {
-            key.__name__: digest(Path(key.__file__)) for key in (evidence, search, training_data)
+            key.__name__: digest(Path(key.__file__))
+            for key in (evidence, search, rescreen, training_data)
         },
     }
 
@@ -43,7 +45,7 @@ def example(a, index):
     if trial.context.x.shape[1] > a.max_width:
         return None
     try:
-        fit = evidence.prepare(trial.context, device=a.device)
+        fit = evidence.prepare(trial.context, device=a.device, refine=a.refine)
     except evidence.Unsupported:
         return None
     label = evidence.randomized(fit, trial.assigned, trial.response)
@@ -129,4 +131,5 @@ if __name__ == "__main__":
     p.add_argument("--max-width", type=int, default=128)
     p.add_argument("--query", type=int, default=1024)
     p.add_argument("--device", default="cuda")
+    p.add_argument("--refine", action="store_true")
     generate(p.parse_args())

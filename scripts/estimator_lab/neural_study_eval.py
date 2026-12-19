@@ -4,12 +4,13 @@ import argparse
 import json
 import time
 from dataclasses import asdict
+from hashlib import sha256
 from pathlib import Path
 
 import torch
 
 from oci.estimator_lab import network as regression
-from oci.learned_study import evidence, network, search
+from oci.learned_study import evidence, network, posterior, rescreen, search
 
 from . import banks, clean_panel, neural_panel
 from .confirm_models import digest
@@ -43,11 +44,11 @@ def trials(a, i):
             yield ex, folder
 
 
-def get_inputs(study, cache, device):
+def get_inputs(study, cache, device, refine):
     if cache is not None and cache.exists():
         row = torch.load(cache, map_location=device, weights_only=True)
         return evidence.Evidence(**row)
-    fit = evidence.prepare(study, device=device)
+    fit = evidence.prepare(study, device=device, refine=refine)
     if cache is not None:
         cache.parent.mkdir(exist_ok=True, parents=True)
         tmp = cache.with_suffix(".partial")
@@ -60,10 +61,13 @@ def get_inputs(study, cache, device):
 
 
 def contract(a):
-    code = [Path(p.__file__) for p in (network, evidence, search)] + [Path(__file__)]
+    code = [Path(p.__file__) for p in (network, evidence, posterior, rescreen, search)] + [
+        Path(__file__)
+    ]
     weights = {t: digest(a.models / t / a.select) for t in a.variants}
     return {
         "models": weights,
+        "refine": a.refine,
         "reader": a.readers if a.panel == "charts" else None,
         "group": a.group,
         "regression": digest(a.regression),
@@ -82,7 +86,18 @@ def compare(a):
     fixed = regression.load(a.regression)
     _, est, dig = banks.strategy(True)
     cfg = contract(a)
-    key = cfg["version"]["search.py"] + cfg["version"]["evidence.py"]
+    if any(net.config.refine for net in neural.values()) and not a.refine:
+        raise ValueError("a model was trained on the expanded screen, specify --refine")
+    key = sha256(
+        json.dumps(
+            [
+                a.refine,
+                cfg["budget"],
+                *[cfg["version"][k + ".py"] for k in ["search", "rescreen", "evidence"]],
+            ],
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
     a.out.mkdir(parents=True, exist_ok=True)
     for i in a.indices:
         name = a.out / f"{i}.json"
@@ -102,7 +117,7 @@ def compare(a):
             wt = regression.channel_weights(bank.features, fixed)
             preds = {"ensemble": regression.combine(ex.study, bank, wt)}
             cached = a.cache / key / (sha + ".pt") if a.cache else None
-            inputs = get_inputs(ex.study, cached, a.device)
+            inputs = get_inputs(ex.study, cached, a.device, a.refine)
             for t, net in neural.items():
                 preds[t] = net.respond(inputs).double().cpu().numpy()
             metrics = {t: score(y, ex) for t, y in preds.items()}
@@ -167,6 +182,7 @@ if __name__ == "__main__":
     p.add_argument("--regression", type=Path, default=Path("lab/release/regression.npz"))
     p.add_argument("--fit-reference", action="store_true")
     p.add_argument("--report", type=Path)
+    p.add_argument("--refine", action="store_true")
     a = p.parse_args()
     if a.report:
         report(a)
