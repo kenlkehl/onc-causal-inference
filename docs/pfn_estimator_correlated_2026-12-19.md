@@ -73,6 +73,33 @@ The treatment learner sees only the clinical representation on each side of the 
 
 With the correlated directions, the kidney × performance, timing and three-way scenarios respectively showed 1%, 9% and −1% gain in binary studies, 19%, 17% and −0.5% for continuous endpoints, and 28%, 41% and 2% for RMST. An informative representation helps even if the clinical features are unnamed. It does not remove the difficulty of discovering weak interactions from factual outcomes. The differences in mechanisms and scales across a few cases do not support a general ranking of endpoints.
 
+## Does the learned reader need the writer's exact phrases?
+
+The [wording stress test](pfn_estimator_local_terms_2026-12-19.md) uses the same histories twice. Both conditions omit the repeated summary of the synthetic facts. The second condition deletes sentences that match the wording requested from the writer about eight disease findings. The deletion uses the generation instructions. Neither reader receives the instructions. Losing a sentence can mean losing the only report of a finding.
+
+We compared the learned reader with the hybrid reference on the same six cancer populations. Each supplied 4,096 context patients and 512 other patients. Five mechanisms per endpoint and population give 30 paired cases per row. The gain is the reduction in squared error of **centered** treatment differences relative to giving everyone a common effect. The next three errors are for individual treatment differences, average treatment differences and the two arm means. The last column gives the root mean square of the average prediction errors within arm and predicted outcome decile. Ties stay together. These calibration errors compare with the known conditional means in the simulation.
+
+| Endpoint | Text | Reader | Gain | CATE | Average | Arm means | Calibration |
+|---|---|---|---:|---:|---:|---:|---:|
+| Binary | Usual | Learned | 18.3% | 7.47 | 2.33 | 12.98 | 2.60 |
+| | | Hybrid | 35.2% | 6.68 | 2.15 | 9.48 | 2.23 |
+| | Indirect | Learned | 8.2% | 7.88 | 2.33 | 14.56 | 2.82 |
+| | | Hybrid | 11.6% | 7.71 | 2.24 | 13.21 | 2.59 |
+| Continuous | Usual | Learned | 28.9% | .26 | .09 | .61 | .10 |
+| | | Hybrid | 52.8% | .21 | .07 | .38 | .08 |
+| | Indirect | Learned | 16.6% | .28 | .09 | .70 | .12 |
+| | | Hybrid | 17.3% | .28 | .08 | .60 | .10 |
+| RMST | Usual | Learned | 34.2% | 8.40 | 2.07 | 11.49 | 2.46 |
+| | | Hybrid | 43.3% | 7.74 | 1.70 | 8.58 | 2.48 |
+| | Indirect | Learned | 23.5% | 9.03 | 2.11 | 12.78 | 2.66 |
+| | | Hybrid | 20.7% | 9.13 | 1.88 | 11.66 | 2.61 |
+
+The hybrid does much better with the usual wording. When that wording is removed, the hybrid's advantage in personalization shrinks or disappears. It still estimates absolute arm means and average effects more accurately. The four populations we put aside when choosing the dictionary show the same general pattern. With indirect clues the learned and hybrid gains are 9.9% and 12.2% in binary studies, 18.6% and 18.1% in continuous studies and 23.8% and 21.1% in RMST studies. A small difference between two methods on four populations is weak evidence for their relative ranking.
+
+**Three-way interactions remain difficult.** Under the usual wording, the learned reader's gains on the three-way term were −1.0%, 0.0% and 3.5% for binary, continuous and RMST. The corresponding results for the two-way kidney function and performance status term were 25%, 41% and 46%. This is a difference between specific mechanisms. They differ in signal strength, measurement quality and frequency as well as interaction order.
+
+The results support pursuing a learned representation while retaining the hybrid as a useful comparator. The two readers differ in many ways. This comparison cannot isolate the contribution of any individual rule, nor can it establish performance on notes written outside this simulator. It used the BF16 development feature cache. The [separate portable check](pfn_estimator_learned_inference_2026-12-19.md) describes the FP32 implementation.
+
 ## Reproduction
 
 Prepare the [within-study reader](pfn_estimator_within_study_2026-12-19.md), its [frozen note states](pfn_estimator_dated_2026-12-19.md) and [additional measurements](pfn_estimator_additional_2026-12-19.md). Use fresh directories for each experiment.
@@ -87,9 +114,9 @@ python -m scripts.estimator_lab.measurement_probe lab/probe {0..5} \
 python -m scripts.estimator_lab.input_signal lab/first_terms {0..5}
 base=lab/neural/dirTight
 python -m scripts.estimator_lab.neural_panel "$base/values" "$base/scores" {0..5} \
-    --views learned_fusion --reference
+    --groups develop indirect --views learned_fusion --reference
 python -m scripts.estimator_lab.neural_panel "$base/values" "$base/scores" {0..5} \
-    --views learned_fusion --reference --report "$base/results"
+    --groups develop indirect --views learned_fusion --reference --report "$base/results"
 ~~~
 
 The other dictionary fits use 48, 64 or 96 proposed directions and the default penalty of .19. Only 91 directions were active for the last fit.
