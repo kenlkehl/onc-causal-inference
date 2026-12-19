@@ -51,7 +51,7 @@ def diagnostics(d):
     return [round(float(x), 5) for x in torch.stack([v.mean() for v in d.split(16)]).cpu()]
 
 
-def run(a):
+def run(a, *, loader=observations):
     if a.lr <= 0 or min(a.tiles, a.batch, a.length, a.epochs, a.log, a.patience) < 1:
         raise ValueError("invalid training configuration")
     start = time.monotonic()
@@ -61,7 +61,7 @@ def run(a):
     cuda = device.type == "cuda"
     if cuda:
         torch.cuda.set_per_process_memory_fraction(0.40)
-    info, data, tr, va, y, site = observations(a)
+    info, data, tr, va, y, site = loader(a)
     if a.initial:
         prev = torch.load(a.initial, map_location="cpu", weights_only=True)
         spec = Architecture(**prev["config"])
