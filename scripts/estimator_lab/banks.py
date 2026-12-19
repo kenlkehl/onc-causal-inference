@@ -54,6 +54,10 @@ def studies(name, i):
         from .mixed_panel import augmented
 
         yield from augmented(i)
+    elif name == "serial":
+        from .assay_panel import studies as serial
+
+        yield from serial(i)
     elif name == "lexical":
         from .lexical_panel import studies as additional
 

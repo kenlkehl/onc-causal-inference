@@ -274,3 +274,25 @@ def test_more_local_vocabulary_is_learned_without_outcomes(tmp_path):
     assert variant.reader.read(context[:100], query)[2]["factor_columns"] == 0
     with pytest.raises(ValueError, match="encoder"):
         Estimator.load(tmp_path / "saved", with_text=False).with_local_vocabulary()
+
+
+def test_unknown_temporal_measurement_and_missing_reports(tmp_path):
+    build(tmp_path)
+
+    def notes(i):
+        return [
+            {"day_from_index": t - 6, "text": f"The marker lurvix was {i + t * (i % 5)} today."}
+            for t in range(6)
+        ]
+
+    histories = [notes(i) for i in range(125)]
+    model = Estimator.load(tmp_path / "saved").with_quantities()
+    x, y, d = model.reader.read(histories[:120], [*histories[-2:], None])
+    k = d["numeric_columns"]
+    assert k >= 1 and np.isnan(y[-1]).all()
+    assert np.isfinite(x[:, -k:]).any()
+    left, one, _ = model.reader.read(histories[:120], [histories[-1]])
+    np.testing.assert_allclose(x, left)
+    np.testing.assert_allclose(one, y[1:2])
+    with pytest.raises(ValueError, match="reader"):
+        Estimator.load(tmp_path / "saved", with_text=False).with_quantities()

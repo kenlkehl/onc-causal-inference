@@ -95,6 +95,8 @@ def study(a):
         order_repeats=getattr(a, "order_repeats", None),
     )
     model = Estimator.load(a.model, device=a.device, with_text="notes" in data)
+    if getattr(a, "learn_numbers", False):
+        model = model.with_quantities()
     if getattr(a, "local_vocabulary", False):
         model = model.with_local_vocabulary()
     if getattr(a, "word_factors", False):
@@ -161,6 +163,7 @@ def study(a):
                 "timing_columns",
                 "semantic_columns",
                 "factor_columns",
+                "numeric_columns",
                 "missing_histories",
                 "missing_query_histories",
             )
@@ -211,6 +214,11 @@ if __name__ == "__main__":
     )
     p.add_argument(
         "--report-encoder", type=Path, help="optional local sentence model for matching new wording"
+    )
+    p.add_argument(
+        "--learn-numbers",
+        action="store_true",
+        help="discover repeated numerical measurements and trajectories in dated notes",
     )
     p.add_argument(
         "--local-vocabulary",

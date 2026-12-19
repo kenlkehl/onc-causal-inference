@@ -63,6 +63,7 @@ class TextReader:
     report_fragments: bool = False
     document_context: bool = False
     more_terms: bool = False
+    numbers: bool = False
 
     def _neural(self, records, present):
         x = np.full((len(records), self.transform.matrix.shape[1]), np.nan)
@@ -170,7 +171,22 @@ class TextReader:
             c = np.column_stack([c, u])
             q = np.column_stack([q, v])
             factors += extra
+        numeric = 0
+        if self.numbers and len(a) >= 48:
+            from .quantities import Quantities
+
+            basis, observed = Quantities.fit([context[j] for j in a], phrases=True)
+            numeric = observed.shape[1]
+            if numeric:
+                measured = np.full((len(c), numeric), np.nan)
+                new_measured = np.full((len(q), numeric), np.nan)
+                measured[a] = observed
+                if len(b):
+                    new_measured[b] = basis.transform([query[j] for j in b])
+                c = np.column_stack([c, measured])
+                q = np.column_stack([q, new_measured])
         stats = {
+            "numeric_columns": numeric,
             "factor_columns": factors,
             "timing_columns": timing,
             "missing_histories": len(c) - len(a),
@@ -226,6 +242,17 @@ class Estimator:
         if not isinstance(groups, int) or groups < 0:
             raise ValueError("invalid topic count")
         return cls(model, TextReader(enc, transform, background, size, visit_groups=groups))
+
+    def with_quantities(self):
+        """Add reproducible levels, changes and curvature learned in the study.
+
+        Requires dated records. Estimates reliability from alternating
+        dates in the context histories, without a list of measurement names
+        or knowledge of the treatment or endpoints.
+        """
+        if self.reader is None:
+            raise ValueError("need a text reader")
+        return replace(self, reader=replace(self.reader, numbers=True))
 
     def with_local_vocabulary(self):
         """Measure patterns in the words left unexplained by the current reader.
