@@ -82,7 +82,7 @@ def test_standalone_results_keep_null_laws(tmp_path):
 
 
 def test_comparing_input_views_reverses_paired_intervals():
-    result = dict(view="adapted", reference_view="indirect", against="selected")
+    result = {"view": "adapted", "reference_view": "indirect", "against": "selected"}
     for k in scorecard.PAIR:
         result.update({k: -2, k + "_lo": -3.2, k + "_hi": 0.1})
     data = pd.DataFrame([result, {**result, "reference_view": "adapted", "against": "common"}])

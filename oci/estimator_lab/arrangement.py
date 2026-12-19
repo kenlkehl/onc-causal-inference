@@ -31,7 +31,7 @@ def prepare(data, ids):
         raise ValueError("stable context identifiers are required for order averaging")
     permutation = order(ids)
     updated = data.copy()
-    for key in ("x", "notes", "streams", "treatment", "y", "event"):
+    for key in ("x", "notes", "streams", "series", "treatment", "y", "event"):
         values = data.get(key)
         if values is None:
             continue

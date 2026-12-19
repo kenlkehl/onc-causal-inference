@@ -373,6 +373,8 @@ class Estimator:
         query_notes=None,
         streams=None,
         query_streams=None,
+        series=None,
+        query_series=None,
         summaries=("last",),
         event=None,
         horizon=None,
@@ -388,20 +390,27 @@ class Estimator:
         optional embedding_rank uses only this trailing block. For
         repeated measurements, supply one dict with "days" and "values"
         per patient. Common temporal directions are learned on the context
-        alone. Use None for a missing stream.
+        alone. Use None for a missing stream. For asynchronous scalar series,
+        supply a mapping of keys to sequences of (day, value) pairs per patient.
         """
         if any(
             (a is None) != (b is None)
-            for a, b in [(x, query_x), (notes, query_notes), (streams, query_streams)]
+            for a, b in [
+                (x, query_x),
+                (notes, query_notes),
+                (streams, query_streams),
+                (series, query_series),
+            ]
         ):
             raise ValueError("context and query sources differ")
-        if x is None and notes is None and streams is None:
+        if x is None and notes is None and streams is None and series is None:
             raise ValueError("supply a table, dated histories or repeated measurements")
         n = len(treatment)
         info = {}
         if x is None:
             x = np.empty((n, 0))
-            query_x = np.empty((len(query_notes if notes is not None else query_streams), 0))
+            source = next(v for v in (query_notes, query_streams, query_series) if v is not None)
+            query_x = np.empty((len(source), 0))
         x = np.asarray(x, dtype=float)
         query_x = np.asarray(query_x, dtype=float)
         if x.ndim != 2 or len(x) != n or query_x.ndim != 2 or x.shape[1] != query_x.shape[1]:
@@ -439,6 +448,17 @@ class Estimator:
                 missing_streams=sum(t is None for t in streams),
                 missing_query_streams=sum(t is None for t in query_streams),
             )
+        if series is not None:
+            from .irregular import Irregular
+
+            if len(series) != n or len(query_series) != len(query_x):
+                raise ValueError("unaligned asynchronous measurements")
+            fitted, left = Irregular.fit(series)
+            right = fitted.read(query_series)
+            cut = x.shape[1] - embedded
+            x = np.column_stack([x[:, :cut], left, x[:, cut:]])
+            query_x = np.column_stack([query_x[:, :cut], right, query_x[:, cut:]])
+            info.update(series_channels=len(fitted.channels), series_columns=left.shape[1])
         s = Study(x, treatment, y, query_x, endpoint, event, horizon, embedded)
         return s, info
 

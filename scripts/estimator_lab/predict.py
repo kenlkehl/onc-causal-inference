@@ -15,7 +15,7 @@ from oci.estimator_lab.api import Estimator
 def read(path, *, context, survival):
     seen = set()
     records = []
-    allowed = {"id", "x", "notes", "streams"}
+    allowed = {"id", "x", "notes", "streams", "series"}
     required = {"id"}
     if context:
         required.update({"treatment", "y"})
@@ -69,7 +69,7 @@ def prepare(context, query, endpoint, *, horizon=None, embedded=0, order_repeats
         inputs.update(context_ids=[v["id"] for v in c], order_repeats=order_repeats)
     if survival:
         inputs.update(event=[v["event"] for v in c], horizon=horizon)
-    for key in ("x", "notes", "streams"):
+    for key in ("x", "notes", "streams", "series"):
         present = [key in v for v in c + q]
         if any(present) and not all(present):
             raise ValueError(f"supply {key} consistently or omit it from all rows")
@@ -78,7 +78,7 @@ def prepare(context, query, endpoint, *, horizon=None, embedded=0, order_repeats
                 raise ValueError("different table widths")
             inputs[key] = [v[key] for v in c]
             inputs["query_" + key] = [v[key] for v in q]
-    if not set(inputs).intersection({"x", "notes", "streams"}):
+    if not set(inputs).intersection({"x", "notes", "streams", "series"}):
         raise ValueError("no measurements")
     return inputs, [v["id"] for v in q]
 
@@ -177,6 +177,8 @@ def study(a):
             k: prediction[k]
             for k in ("temporal_columns", "missing_streams", "missing_query_streams")
         }
+    if "series" in data:
+        summary["series"] = {k: prediction[k] for k in ("series_channels", "series_columns")}
     encoded = json.dumps(summary, allow_nan=False, indent=2) + "\n"
     # Never clobber an existing file or print patient values to stdout.
     fd = os.open(a.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
