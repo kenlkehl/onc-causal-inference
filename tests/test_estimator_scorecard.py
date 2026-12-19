@@ -79,3 +79,16 @@ def test_standalone_results_keep_null_laws(tmp_path):
     assert "src=" not in html and "fetch(" not in html
     with pytest.raises(FileExistsError):
         scorecard.build(payload, code, path)
+
+
+def test_comparing_input_views_reverses_paired_intervals():
+    result = dict(view="adapted", reference_view="indirect", against="selected")
+    for k in scorecard.PAIR:
+        result.update({k: -2, k + "_lo": -3.2, k + "_hi": 0.1})
+    data = pd.DataFrame([result, {**result, "reference_view": "adapted", "against": "common"}])
+    both = scorecard.paired_views(data)
+    assert len(both) == 3
+    assert both.iloc[2].view == "indirect"
+    assert both.iloc[2].reference_view == "adapted"
+    for k in scorecard.PAIR:
+        assert tuple(both.iloc[2][s] for s in (k, k + "_lo", k + "_hi")) == (2, -0.1, 3.2)

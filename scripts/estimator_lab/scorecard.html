@@ -32,7 +32,7 @@
 <h2>How much does personalization help?</h2>
 <div class="twins"><div>
 <p id="gain" class="metric"></p>
-<p>Subtract each study’s average benefit from the predictions and from the true benefits. Compare the remaining squared error with assigning everyone the same benefit. A score of 100% is perfect. A negative score means the patient adjustments increased error.</p>
+<p>Within each study, center the predicted benefits around their mean and the true benefits around theirs. Compare the remaining squared error with assigning everyone the same benefit. A score of 100% is perfect. A negative score means the patient adjustments increased error.</p>
 <p class="hint">This score gives more influence to studies with larger differences in true benefit. It includes the cost of varying predictions in studies with a constant effect.</p>
 </div>
 <div><h3>How widely does benefit vary?</h3><div id="dispersion"></div><p id="caution" class="small sub"></p></div></div>
@@ -49,7 +49,7 @@
 <div class="twins">
 <div id="plot"></div>
 <div><div id="calnumbers"></div><p class="hint">An ideal slope is 1. A smaller positive slope suggests that the predictions vary too much. Slopes use all patients after centering within studies. Even a perfect slope can hide a biased average.</p>
-<p class="hint">Opposite errors across studies can cancel in a plot. The table includes the size of each group’s uncentered errors across studies and intervals for its signed error.</p>
+<p class="hint">Opposite errors across studies can cancel in a plot. The table always shows uncentered values. Signed error is the prediction minus the truth. RMS is the root mean squared error of the group means across studies.</p>
 <details><summary>Inspect the ten groups</summary><div id="deciles" class="scroll"></div></details></div>
 </div>
 </section>
@@ -66,7 +66,7 @@
 const $ = id => document.getElementById(id)
 const data = JSON.parse($('source').textContent)
 const modes = {
-  chart:{text:'Full notes', 'table+text':'Routine measurements and notes',table:'Eight routine measurements',neural:'Neural text features only', short:'One quarter of the notes', 'table+short':'Routine measurements and partial notes',semantic:'Notes with sentence embeddings','table+semantic':'Measurements and semantic text features',recorded:'All documented variables (privileged reference)'},
+  chart:{text:'Full notes', 'table+text':'Routine measurements and notes',table:'Eight routine measurements',neural:'Neural text features only', short:'One quarter of the notes', 'table+short':'Routine measurements and partial notes',semantic:'Notes with sentence embeddings','table+semantic':'Measurements and semantic text features',vocabulary:'Notes with local vocabulary',indirect:'Notes without requested phrases',adapted:'Remaining notes with local vocabulary',recorded:'All documented variables (privileged reference)'},
   external:{typed:'Original table columns',encoded:'Dense vectors with optional table columns'}
 }
 const names={initial:'Earlier mixture', transformer:'Reference PFN', separate:'Separate boosted models',ridge_r:'Ridge residual learner',sparse_constant:'Sparse constant effect',sparse_soft:'Sparse pair search',common:'Common treatment coefficient',unadjusted:'Group averages',conservative:'Conservative interactions',orthogonal:'Residual regression',unrestricted:'Mixture without extra shrinkage'}
@@ -109,13 +109,22 @@ function redraw(){
  const {total:t,laws,regime,paired,curve}=active(),p=curve[0].populations
  const description=f==='chart' ? 'The model sees 4,096 patients and scores 512 new patients per cohort. The synthetic notes share a writing process with training. The fixed findings summary has been removed.' : 'Each population contributes 384 new patients. Study sizes range from 1,280 to 20,000. Underlying variables can be binary, ordinal or continuous.'
  const warning=v==='recorded'?' This privileged reference includes facts unavailable in ordinary notes.':v==='encoded'?' Some vector representations lose information.':''
- $('context').textContent=description+warning
+ const reading={
+   text:'The reader learns features from words, their context and dates. It has no list of findings to extract.',
+   neural:'This isolates the self-supervised text encoder.',
+   vocabulary:'An additional reader discovers word patterns in this cohort without treatment or outcome labels.',
+   indirect:'Sentences matching the requested wording for a disease finding have been removed.',
+   adapted:'The reader learns a local vocabulary after removing sentences matching the requested wording for disease findings.',
+   'table+text':'The model receives the eight routine measurements alongside features learned from the notes.',
+   semantic:'Sentence embeddings help group expressions with similar meanings.',
+   short:'The reader sees only about a quarter of each patient’s notes.'}
+ $('context').textContent=description+warning+(reading[v]?' '+reading[v]:'')
  $('unit').textContent='Root mean squared errors in '+unit[ot]+'. Lower is better.'
  const kpis=[['Individual effect',t.cate,'Difference for each patient'],['Average effect',t.avg,'Difference for each study'],['Outcome on 0',t.cerr,'Mean response to treatment 0'],['Outcome on 1',t.terr,'Mean response to treatment 1']]
  $('overview').replaceChildren(...kpis.map(([k,n,cap])=>{const box=make('article');box.append(make('b',k),make('strong',fmt(n)),make('span',cap));return box}))
  const expected=f==='chart'?96:240
  $('agent').textContent=t.cases+' of '+expected+' cases scored across '+p+' populations. The study comparisons reuse patients. The effect is treatment 1 minus treatment 0.'
- $('gain').replaceChildren(make('b',pct(t.gain),t.gain<0?'alert':'square'),make('span',' of variation recovered by personalizing the effect.'))
+ $('gain').replaceChildren(make('b',pct(t.gain),t.gain<0?'alert':'square'),make('span',' reduction in squared error from personalizing the effect within studies.'))
  const disp=$('dispersion')
  disp.replaceChildren()
  for(const [label,val,color] of [['True',t.sd,'#132f3b'],['Predicted',t.pred,'#076655']]){

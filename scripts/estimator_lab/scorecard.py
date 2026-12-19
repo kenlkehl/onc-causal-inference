@@ -33,6 +33,17 @@ REQUIRED = {
 PAIR = ["cate_delta", "ate_delta", "arm_delta", "cal_delta", "gain_delta"]
 
 
+def paired_views(contrasts):
+    """Let readers ask a paired input question from either input setting."""
+    reverse = contrasts[contrasts.against == "selected"].copy()
+    reverse["view"], reverse["reference_view"] = reverse.reference_view, reverse.view
+    for k in PAIR:
+        lo, hi = k + "_lo", k + "_hi"
+        reverse[k] = -reverse[k]
+        reverse[lo], reverse[hi] = -reverse[hi], -reverse[lo]
+    return pd.concat((contrasts, reverse), ignore_index=True)
+
+
 def tables(root, expected):
     experiment = (root / "experiment.txt").read_text().strip()
     if (
@@ -50,7 +61,7 @@ def tables(root, expected):
             )
 
         base = read("all").query("method=='selected'").copy()
-        contrasts = read("paired")
+        contrasts = paired_views(read("paired"))
         laws = read("law")
         by_arms = read("obs")
         curves = read("decile")
