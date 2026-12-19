@@ -98,6 +98,26 @@ The following errors in the **average** treatment effect show the cost of making
 
 There is a cost in each direction. On randomized data all three average errors were 1.25 points to two decimal places. The adaptation rule does not solve unmeasured confounding in general.
 
+### Can the general study estimator make use of these measurements?
+
+The selected [general treatment estimator](../research_models/study_effects/README.md) is also trained to handle problems outside the anonymous-word experiment. We compared it with the specialized adjustment above on the same 36 populations and five laws. There are 180 paired cases per row. The general method receives either the leading principal components or the inferred categorical measurements. The adaptive adjustment uses those categorical measurements and an additional model of how often the clinician sees a hidden condition. This last assumption is particularly favorable here.
+
+The simulation target for these comparisons is the effect conditional on the record. For each outcome, entries give the percent of within-study effect variance recovered and RMSEs for patient effect, average effect, arm means, and grouped arm calibration. Both arms contribute equally. Binary units are percentage points, continuous units are noise standard deviations and survival units are a percent of the restriction horizon.
+
+| Outcome | Method | Variation recovered | Patient | Average | Arms | Calibration |
+|---|---|---:|---:|---:|---:|---:|
+| Binary | General, principal components | 62.5% | 6.61 | 3.66 | 5.66 | 2.52 |
+| | General, categorical | 92.5% | 3.44 | 2.40 | 2.82 | 1.84 |
+| | Adaptive | 95.3% | 2.68 | 1.83 | 2.17 | 1.39 |
+| Continuous | General, principal components | 64.0% | .251 | .142 | .217 | .087 |
+| | General, categorical | 95.2% | .115 | .087 | .083 | .056 |
+| | Adaptive | 97.3% | .076 | .050 | .064 | .035 |
+| RMST | General, principal components | 62.1% | 4.82 | 2.63 | 4.19 | 1.90 |
+| | General, categorical | 91.3% | 2.60 | 1.74 | 2.21 | 1.41 |
+| | Adaptive | 92.8% | 2.19 | 1.30 | 1.69 | 1.07 |
+
+In this table the clinician used the underlying condition for treatment selection. With randomized treatment the improvement in personalization from concentrating the signal persisted. For example in binary studies it went from 62.8% to 93.0%, and the two average errors were 1.29 and 1.23 points. This separates some of the difficulty with high-order signals from that of correcting confounding. All estimates in this section concern the development setup with many redundant clues. A high score can coexist with poor performance on natural language, noisy weak effects, or dependent observations.
+
 ### How well the frozen method transferred
 
 On the 24 new populations, the average squared correlation with the best possible record-based estimate was .968 with unequal prevalence and wording, .952 with correlated states, .813 with overlapping clues, and .788 with both correlation and overlap. **A word that could describe several different traits caused the largest loss.** A given study can contain multiple such words.
@@ -128,6 +148,18 @@ python -m scripts.estimator_lab.posterior_check 0
 python -m scripts.estimator_lab.posterior_report lab/post_early
 python -m scripts.estimator_lab.shift_clues 0
 python -m scripts.estimator_lab.shift_report lab/check_shift
+~~~
+
+Run the additional general estimator comparison with the selected regression weights from the [training recipe](pfn_estimator_rebuild_2026-12-19.md). Use the output filename below so the score keys agree.
+
+~~~bash
+name=robust_16384_6144_or100_0_0
+for i in 0 1; do
+    python -m scripts.estimator_lab.banks "$i" --panel hints --broad --blocks 36
+done
+python -m scripts.estimator_lab.banks --panel hints --broad --blocks 36 \
+    --weights "lab/$name.npz" --out lab/hints_bfull
+python -m scripts.estimator_lab.posterior_report lab/post_full --fitted lab/hints_bfull --method "$name"
 ~~~
 
 The clinical terminology, diagnostic labels and gold patient effects are all outside the fitting code. For the anonymous-word test a reader sees only histories. The estimator sees its learned features, observed treatments, factual responses and the required outcome and follow-up information. The transfer study design and estimator were recorded on the research branch by commit `6f8e918`.
