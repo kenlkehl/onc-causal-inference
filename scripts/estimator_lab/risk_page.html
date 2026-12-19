@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Can a trial tell who benefits?</title>
+<style>
+:root{--ink:#142c38;--sub:#425b63;--edge:#d7e0df;--paper:#f5f7f6;--ochre:#a34b18;--blue:#244e97;--green:#006859}
+*{box-sizing:border-box}body{color:var(--ink);margin:0;background:var(--paper);font:16px/1.55 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{width:min(1090px,95%);margin:0 auto;padding:30px 14px 42px}a{color:var(--green)}header{max-width:900px;margin-bottom:22px}
+h1,h2,h3,p{margin:0}h1{font:600 clamp(29px,4vw,46px)/1.17 Georgia,serif;letter-spacing:-.7px;margin:7px 0 12px}h2{font-size:22px;line-height:1.3}h3{font-size:16px}
+header p{font-size:17px;max-width:870px;color:var(--sub)}.eyebrow{font-size:12px;letter-spacing:2px;text-transform:uppercase;font-weight:750;color:var(--green)}
+form,section{background:white;border:1px solid var(--edge);border-radius:12px;margin-top:16px;padding:22px 26px}
+form{display:grid;grid-template-columns:repeat(4,1fr) auto;gap:16px;align-items:end}
+label{font-weight:650;font-size:14px}select,button{display:block;appearance:auto;border:1px solid #9aaeb1;border-radius:6px;margin-top:6px;padding:0 10px;color:var(--ink);background:white;font:inherit;font-weight:500;height:42px;width:100%;cursor:pointer}
+button{color:var(--green);font-size:14px;padding:0 16px;font-weight:650}
+:focus-visible{outline:3px solid #a00b47;outline-offset:3px}
+#situation{grid-column:1/-1;font-size:15px;color:var(--sub);margin-top:3px}
+.controls{display:flex;gap:22px;align-items:baseline;flex-wrap:wrap}
+.head{display:grid;gap:4px}.head p,small,footer,p.note{color:var(--sub);font-size:14px}
+.legend{display:flex;flex-wrap:wrap;gap:5px 18px;margin:19px 0 8px}
+.legend span{font-size:14px;font-weight:650;line-height:22px}
+.legend span:before{content:"";background:currentColor;width:12px;height:12px;border-radius:3px;display:inline-block;margin-right:7px;vertical-align:-1px}
+.max{color:#526973}.bound{color:var(--blue)}.prior{color:var(--green)}
+.chart{display:grid;gap:0;margin:8px 0}.group{display:grid;grid-template-columns:152px 1fr 154px;gap:11px;padding:14px 0;border-top:1px solid var(--edge)}
+.values,.lines{display:grid;grid-template-rows:repeat(3,22px);gap:5px}
+.lines{background:repeating-linear-gradient(to right,#e6edef 0,#e6edef 1px,transparent 1px,transparent 25%);border-right:1px solid #e6edef}
+.value{text-align:right;font-size:14px;font-weight:630;align-self:center}
+.track{display:flex;align-items:center;position:relative}.bar{height:10px;border-radius:0 2px 2px 0;background:currentColor;position:absolute;opacity:.31}
+.band{height:16px;background:currentColor;position:absolute;border-radius:2px}.bar.max{opacity:.84;height:6px}
+.axis{margin:0 165px 8px 163px;display:flex;justify-content:space-between;font-size:12px;color:var(--sub)}
+.negative{color:var(--ochre)}.foot{border-top:1px solid var(--edge);padding-top:12px;color:var(--sub);font-size:14px}.cards{display:grid;grid-template-columns:repeat(3,1fr);gap:20px}
+.cards p{font-size:14px;line-height:1.55;margin-top:5px;color:var(--sub)}.caption{align-self:center}.caption strong{display:block;font-size:16px}
+table{border-collapse:collapse;font-size:14px;width:100%;margin:14px 0 9px}th,td{padding:10px;text-align:right;border-bottom:1px solid var(--edge)}
+th{font-weight:650}th:first-child{text-align:left}tr.sel{background:#ebf4f2}tbody td{font-weight:580;color:var(--green)}.scroll{overflow:auto}
+footer{margin:21px 6px}header em{font-style:normal;font-weight:650;color:var(--green)}#negative{margin-top:6px;color:var(--ochre)}
+@media(max-width:800px){main{padding:18px 3px}form{grid-template-columns:1fr 1fr;gap:10px}form button{height:32px;width:95px}section,form{padding:18px 15px}
+.group{grid-template-columns:1fr 124px;gap:3px}.caption{grid-column:1/-1;display:flex;gap:10px;align-items:baseline}.caption strong{font-size:15px}
+.axis{margin:0 125px 8px 0}.value{font-size:13px}.cards{grid-template-columns:1fr;gap:14px}td,th{padding:8px 5px;font-size:13px;white-space:nowrap}}
+</style>
+<main>
+<header><div class="eyebrow">Methods lab &nbsp; / &nbsp; A mathematical trial</div>
+<h1>Can a trial tell who benefits?</h1>
+<p>Half the patients benefit and half are harmed by the same amount. <em>The average treatment effect is zero.</em> Change the study size or the strength of the effect and see what happens when patient characteristics are measured imperfectly.</p></header>
+<form id="controls">
+<label>Trial participants<select id="n"><option value="1280">1,280</option><option value="4096">4,096</option><option value="10000">10,000</option><option value="20000" selected>20,000</option></select></label>
+<label>Candidate features<select id="p"><option>64</option><option selected>500</option></select></label>
+<label>Features acting together<select id="order"><option value="1">One</option><option value="2">Two</option><option value="3" selected>Three</option></select></label>
+<label>Effect on event risk<select id="delta"><option value="3">±3 points</option><option value="5" selected>±5 points</option><option value="8">±8 points</option><option value="12">±12 points</option><option value="16">±16 points</option></select></label>
+<button type="button" id="reset">Reset</button><p id="situation" aria-live="polite"></p>
+</form>
+<section><div class="head">
+<h2>How much of the variation in benefit is recoverable?</h2>
+<p>Percentage reduction in squared error over predicting no effect for everyone. Longer bars are better. The dark part shows the interval between lower and upper bounds.</p></div>
+<div class="legend"><span class="max">Known patient rule</span><span class="bound">Best with order and magnitude given</span><span class="prior">One model across many possibilities</span></div>
+<div id="chart" aria-live="polite"></div>
+<div class="axis"><span>0%</span><span>25%</span><span>50%</span><span>75%</span><span>100%</span></div>
+<p class="foot">Error is the probability that each recorded binary characteristic is wrong. The smaller caption gives the apparent effect for groups defined by the recorded characteristics.</p>
+<p id="negative" class="note"></p>
+</section>
+<section class="cards">
+<div><h3 class="max">Known patient rule</h3><p>Even someone who knows the entire mechanism cannot undo a mistake in a new patient’s record. This limit remains with infinitely many trial participants.</p></div>
+<div><h3 class="bound">Order and magnitude given</h3><p>The learner knows how many features interact, the effect magnitude and the error rate. It has to find the responsible features and the direction of benefit.</p></div>
+<div><h3 class="prior">One model</h3><p>The same predictor allows an exact null, one to three relevant features, several magnitudes and three possible recording error rates. It gets one treatment and outcome per person.</p></div>
+</section>
+<section><div class="head"><h2>What does enrolling more people buy?</h2>
+<p>Gain for the model that allows many possibilities. The highlighted row matches the selected trial.</p></div>
+<div class="scroll"><table><thead><tr><th scope="col">Patients</th><th scope="col">Perfect records</th><th scope="col">5% errors</th><th scope="col">10% errors</th></tr></thead><tbody id="rows"></tbody></table></div>
+<p class="note">These ranges bound averages over possible trials. They are not confidence intervals for a patient or a particular trial.</p></section>
+<footer>Each patient has independent, equally common binary characteristics. The relevant product changes sign when one of its factors changes. Treatment is assigned by a fair coin, risk is centered on 50%, and recording errors are independent. More clinical structure can make this easier or harder. These numbers are hypothetical. <a href="pfn_estimator_sign_recovery_2026-12-19.md">Read the derivation</a></footer>
+</main>
+<script>
+const data=DATA_HERE;
+const el=id=>document.getElementById(id);
+const num=x=>Number(x).toLocaleString('en-US');
+const fmt=x=>{const a=Math.abs(x);if(a>0&&a<.001)return x.toExponential(1).replace('-','−');return x.toFixed(a>=10?1:a>=1?2:3).replace('-','−')};
+const pair=(l,h)=>fmt(l)==fmt(h)?'≈'+fmt(l)+'%':(l>=0&&h<.001?'&lt;0.001%':fmt(l)+(l<0?' to ':'–')+fmt(h)+'%');
+function track(c,l,h){
+ const lo=Math.max(l,0), hi=Math.max(h,0);
+ return '<div class="track"><span class="bar '+c+'" style="width:'+lo+'%"></span>'+
+ (c=='max'||h<=0?'':'<span class="band '+c+'" style="left:'+lo+'%;width:'+Math.max(.2,hi-lo)+'%;max-width:'+(100-lo)+'%"></span>')+'</div>';
+}
+function render(){
+ const p=+el('p').value,k=+el('order').value,d=+el('delta').value,n=+el('n').value;
+ const get=(size,e)=>data[[p,size,k,d,e].join('.')];
+ const many=k==1?p:(k==2?p*(p-1)/2:p*(p-1)*(p-2)/6);
+ el('situation').textContent='There are '+num(many)+' possible '+['','individual features','pairs','triples'][k]+'. A correct rule gives a '+d+' percentage point change in risk in either direction.';
+ const errors=[0,5,10];
+ el('chart').innerHTML=errors.map(e=>{
+  const [max,l,h,a,b]=get(n,e), title=e?e+'% errors':'Perfect records';
+  return '<div class="group"><div class="caption"><strong>'+title+'</strong><small>±'+Number((d*(1-e/50)**k).toFixed(3))+' points</small></div>'+
+  '<div class="lines" aria-hidden="true">'+track('max',max,max)+track('bound',l,h)+track('prior',a,b)+'</div>'+
+  '<div class="values"><div class="value max">'+fmt(max)+'%</div><div class="value bound">'+pair(l,h)+'</div><div class="value '+(a<0?'negative':'prior')+'">'+pair(a,b)+'</div></div></div>';
+ }).join('');
+ el('rows').innerHTML=[1280,4096,10000,20000].map(size=>'<tr'+(size===n?' class="sel"':'')+'><th scope="row">'+num(size)+'</th>'+errors.map(e=>{let v=get(size,e);return '<td'+(v[3]<0?' class="negative"':'')+'>'+pair(v[3],v[4])+'</td>'}).join('')+'</tr>').join('');
+ el('negative').textContent=errors.some(e=>get(n,e)[3]<0)?'A negative gain means the model does worse than predicting no effect. Negative values are listed to the right of the bars.':'';
+}
+el('controls').addEventListener('change',render);
+el('reset').onclick=()=>{el('controls').reset();render()};
+render();
+</script></html>
