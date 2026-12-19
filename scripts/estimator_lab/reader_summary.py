@@ -6,7 +6,7 @@ from itertools import product
 import numpy as np
 import pandas as pd
 
-from . import metrics
+from . import metrics, reader_outputs
 from . import reader_trials as sim
 
 
@@ -24,7 +24,12 @@ def score_frame(a, protocol, path_for):
     for i, r, law, policy, endpoint in product(
         range(len(sites)), range(sim.REPEATS), sim.LAWS, sim.POLICIES, sim.ENDPOINTS
     ):
-        data = json.loads(path_for(a, i, r, law, policy, endpoint).read_text())
+        path = path_for(a, i, r, law, policy, endpoint)
+        data = json.loads(path.read_text())
+        if protocol.get("forecasts"):
+            reader_outputs.verify(path, data["scores"], data.get("forecasts", {}))
+        elif data.get("forecasts"):
+            raise ValueError("unexpected prediction archive")
         spec = data["spec"]
         label = spec["labels"]
         key = (

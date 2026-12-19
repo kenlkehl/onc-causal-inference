@@ -20,7 +20,7 @@ from .confirm_models import digest
 from .development import Example
 
 
-def selection(folder, base, plan):
+def selection(folder, base, plan, *, group_device=None):
     models, hashes = projection_check.variants(folder, base)
     names = [str(x) for x in models["reference"]["names"]]
     if len(set(names)) != len(names) or set(names) & (
@@ -44,10 +44,17 @@ def selection(folder, base, plan):
             ]
         },
     }
+    if group_device:
+        from . import shape_blend
+
+        if set(meta["methods"]) & set(shape_blend.NAMES):
+            raise ValueError("conflicting predictor names")
+        meta["group_comparison"] = shape_blend.protocol(group_device)
+        meta["methods"].extend(shape_blend.NAMES)
     return models, meta
 
 
-def predict(study, models):
+def predict(study, models, *, group_device=None):
     """Identical bank, ordering and support requirement to network.predict."""
     ref = models["reference"]
     names, build = network.predictors(ref["format"])
@@ -70,11 +77,19 @@ def predict(study, models):
         weights.fill(0.0)
         weights[:, j] = 1.0
         predictions[name] = network.combine(study, bank, weights)
+    if group_device:
+        from . import shape_blend
+
+        predictions.update(
+            shape_blend.predict(
+                study, bank, ref, predictions["reference"], device=group_device
+            )
+        )
     return predictions
 
 
-def results(study, models, target, unit):
-    output = predict(study, models)
+def results(study, models, target, unit, *, group_device=None):
+    output = predict(study, models, group_device=group_device)
     comparison = Example(study, target, unit, {})
     return {k: metrics.score(v, comparison) for k, v in output.items()}
 

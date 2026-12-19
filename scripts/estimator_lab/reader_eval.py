@@ -15,7 +15,7 @@ from oci.estimator_lab import network
 from oci.estimator_lab.pseudo import km_influence
 from oci.estimator_lab.study import Study
 
-from . import extra_panel, metrics, reader_holdout
+from . import extra_panel, metrics, reader_holdout, reader_outputs
 from . import reader_trials as sim
 from .confirm_models import digest
 from .development import Example
@@ -95,6 +95,9 @@ def prepared(a):
         Path(__file__).with_name("reader_summary.py"),
         Path(sim.__file__),
         Path(reader_holdout.__file__),
+        Path(reader_outputs.__file__),
+        Path(__file__).with_name("reader_diagnostics.py"),
+        Path(__file__).with_name("calibration_bins.py"),
         Path(metrics.__file__),
         Path(extra_panel.__file__),
         Path(__file__).with_name("notes_panel.py"),
@@ -111,7 +114,8 @@ def prepared(a):
         "q": QUERY,
         "groups": list(NAMES),
         "plan": draft,
-        "version": "reader-reserved-1",
+        "version": "reader-reserved-2",
+        "forecasts": bool(getattr(a, "retain_predictions", False)),
         "meta": digest(a.root / "manifest.json"),
         "table": digest(a.root / "train/documented.fp64.npy"),
         "scenarios": list(sim.LAWS),
@@ -120,11 +124,14 @@ def prepared(a):
         "outcomes": list(sim.ENDPOINTS),
         "routine": list(BASIC),
     }
+    group_device = getattr(a, "group_device", None)
+    if group_device and not getattr(a, "compare_weights", None):
+        raise ValueError("group comparison requires the reference prediction bank")
     if getattr(a, "compare_weights", None):
         from .reader_weights import selection
 
         a.secondary_models, common["secondary"] = selection(
-            a.compare_weights, a.model, draft
+            a.compare_weights, a.model, draft, group_device=group_device
         )
     results = []
     stamps = {}
@@ -246,6 +253,14 @@ def study_id(case):
 
 
 def run(a, samples, secondary=None):
+    retain = getattr(a, "retain_predictions", False)
+    group_device = (secondary or {}).get("group_comparison", {}).get("device")
+    if group_device:
+        import torch
+
+        torch.set_num_threads(1)
+        if group_device == "cuda":
+            torch.cuda.set_per_process_memory_fraction(0.125)
     if secondary:
         from . import reader_weights
     start = time.monotonic()
@@ -275,12 +290,18 @@ def run(a, samples, secondary=None):
                                 "supported": supported(case),
                             },
                         }
+                        archives = {}
                         if path.is_file():
                             doc = json.loads(path.read_text())
                             if doc["spec"] != spec:
                                 raise ValueError("stale predictions")
                             scores = doc["scores"]
                             extra = doc.get("secondary", {})
+                            archives = doc.get("forecasts", {})
+                            if retain:
+                                reader_outputs.verify(path, scores, archives)
+                            elif archives:
+                                raise ValueError("unexpected prediction archive")
                         else:
                             scores = {}
                             extra = {}
@@ -308,17 +329,34 @@ def run(a, samples, secondary=None):
                         for name, x in methods.items():
                             if name in scores:
                                 continue
-                            if secondary and name in secondary["readers"]:
-                                study = observed(x, case, endpoint)
-                                extra[name] = reader_weights.results(
-                                    study, a.secondary_models, case.target, case.unit
+                            study = observed(x, case, endpoint)
+                            compared = secondary and name in secondary["readers"]
+                            if compared:
+                                arm_means = reader_weights.predict(
+                                    study, a.secondary_models, group_device=group_device
                                 )
-                                scores[name] = extra[name]["reference"]
                             else:
-                                scores[name] = estimate(
-                                    x, case, endpoint, model, name == "means"
+                                mu = (
+                                    extra_panel.means(study)
+                                    if name == "means"
+                                    else extra_panel.predict(study, model)
                                 )
+                                arm_means = {"reference": mu}
+                            if retain:
+                                archives[name] = reader_outputs.save(
+                                    path, name, arm_means, len(study.query)
+                                )
+                            # Only the scoring stage has access to query labels or means.
+                            ex = Example(study, case.target, case.unit, {})
+                            values = {
+                                k: metrics.score(v, ex) for k, v in arm_means.items()
+                            }
+                            scores[name] = values["reference"]
+                            if compared:
+                                extra[name] = values
                             block = {"spec": spec, "scores": scores}
+                            if retain:
+                                block["forecasts"] = archives
                             if secondary:
                                 block["secondary"] = extra
                             write(path, block)
@@ -348,6 +386,10 @@ def main(a):
             from . import reader_weights
 
             reader_weights.report(a, protocol, path_for)
+        if protocol["forecasts"]:
+            from . import reader_diagnostics
+
+            reader_diagnostics.audit(a, protocol, samples)
     else:
         if len(set(a.indices)) != len(a.indices) or len(set(a.repeats)) != len(
             a.repeats
@@ -385,6 +427,16 @@ if __name__ == "__main__":
         "--compare-weights",
         type=Path,
         help="optional secondary comparison of frozen combination rules",
+    )
+    p.add_argument(
+        "--group-device",
+        choices=("cpu", "cuda"),
+        help="include the secondary comparison of curvature and mean alignment",
+    )
+    p.add_argument(
+        "--retain-predictions",
+        action="store_true",
+        help="archive only the two-arm query forecasts for further audit",
     )
     p.add_argument("--frozen")
     p.add_argument("--report", type=Path)
