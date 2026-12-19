@@ -86,18 +86,19 @@ def train(a):
     a.out.mkdir(exist_ok=False, parents=True)
     begin = time.monotonic()
     data, valid, plan = read(a.root, a.parts, a.shards, a.valid, device)
-    if a.joint:
-        if a.components:
-            raise ValueError("choose one joint solve or component updates")
-        from oci.learned_study import coupling
+    if sum([a.joint, a.paired, bool(a.components)]) > 1:
+        raise ValueError("select one architecture")
+    if a.joint or a.paired:
+        from oci.learned_study import coupling, mixture
 
-        cfg = coupling.Architecture(
+        family = mixture if a.paired else coupling
+        cfg = family.Architecture(
             steps=a.steps,
             width=a.width,
             refine=bool(plan.get("refine", False)),
             truncate=a.truncate,
         )
-        net = coupling.Joint(cfg).to(device)
+        net = (mixture.Paired(cfg) if a.paired else coupling.Joint(cfg)).to(device)
     elif a.components:
         from oci.learned_study import posterior
 
@@ -209,5 +210,6 @@ if __name__ == "__main__":
     p.add_argument("--components", type=int, default=0)
     p.add_argument("--initial", type=Path)
     p.add_argument("--joint", action="store_true")
+    p.add_argument("--paired", action="store_true")
     p.add_argument("--truncate", action="store_true")
     train(p.parse_args())

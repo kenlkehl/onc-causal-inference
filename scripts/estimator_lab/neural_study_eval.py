@@ -10,7 +10,15 @@ from pathlib import Path
 import torch
 
 from oci.estimator_lab import network as regression
-from oci.learned_study import coupling, evidence, network, posterior, rescreen, search
+from oci.learned_study import (
+    coupling,
+    evidence,
+    mixture,
+    network,
+    posterior,
+    rescreen,
+    search,
+)
 
 from . import banks, clean_panel, neural_panel
 from .confirm_models import digest
@@ -62,7 +70,8 @@ def get_inputs(study, cache, device, refine):
 
 def contract(a):
     code = [
-        Path(p.__file__) for p in (network, evidence, coupling, posterior, rescreen, search)
+        Path(p.__file__)
+        for p in (network, evidence, coupling, mixture, posterior, rescreen, search)
     ] + [Path(__file__)]
     weights = {t: digest(a.models / t / a.select) for t in a.variants}
     return {

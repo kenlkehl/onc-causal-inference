@@ -266,7 +266,11 @@ class Learner(nn.Module):
 def load(path, *, device="cpu"):
     data = torch.load(path, map_location="cpu", weights_only=True)
     with torch.random.fork_rng(devices=[]):
-        if data["architecture"].get("joint_system"):
+        if data["architecture"].get("paired_mixture"):
+            from . import mixture
+
+            net = mixture.Paired(mixture.Architecture(**data["architecture"]))
+        elif data["architecture"].get("joint_system"):
             from . import coupling
 
             net = coupling.Joint(coupling.Architecture(**data["architecture"]))
