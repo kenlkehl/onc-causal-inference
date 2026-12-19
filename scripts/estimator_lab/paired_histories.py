@@ -25,7 +25,12 @@ def pair(folder, series, site, name, token, expected):
     history, ids = Histories.load(folder / site / name, token, site)
     # The series cache follows the index file, while tokenized patients
     # can be in another order. Reindex numeric observations onto text rows.
-    rows = np.argsort(ids)
+    order = np.argsort(ids)
+    if len(np.unique(expected)) != len(expected) or not np.array_equal(
+        ids[order], np.sort(expected)
+    ):
+        raise ValueError("misaligned note histories")
+    rows = order[np.argsort(np.argsort(expected))]
     if not np.array_equal(ids[rows], expected):
         raise ValueError("misaligned note histories")
     time = Records.load(

@@ -43,6 +43,18 @@ Add 160 local measurements to the same [64 shared axes](pfn_estimator_correlated
 
 The neural network improved its validation objective considerably over the raw anchors. At 160 local coordinates it brought little benefit over ordinary smoothing. Its largest weakness, like the simpler reader's, is the loss of information about the cancer-specific findings when the writer's prescribed sentences are deleted. The procedure that deletes those sentences can also remove evidence that no remaining text contains.
 
+### Did the treatment estimates improve?
+
+The comparison uses the breast and liver development charts, 4,096 context patients, 512 query patients, and five effect mechanisms per endpoint in each population. Both readers use 64 shared measurements. The table compares 160 local measurements with and without the learned attention network. Each pair compares **smoothing / attention**. Percentages measure the reduction in squared error of differences between patients relative to a constant treatment effect. ATE and arm errors are root mean squares on the usual scale for each endpoint.
+
+| Outcome | Gain, usual wording | Gain, indirect clues | ATE error, usual | Arm error, usual |
+|---|---:|---:|---:|---:|
+| Binary | 23.0 / 23.7% | 3.9 / 7.2% | 2.23 / 2.17 | 11.92 / 11.48 |
+| Continuous | 33.8 / 32.9% | 8.2 / 12.4% | .07 / .07 | .53 / .53 |
+| RMST | 37.1 / 41.1% | 22.0 / 24.2% | 1.59 / 1.52 | 10.52 / 10.23 |
+
+Attention helped some individual scores on the two populations. Its largest gains with indirect clues were about four percentage points, much smaller than the loss from changing the wording. Other learned readers in the same development set obtained comparable results with fewer input columns. These ten studies per endpoint reuse patients, so they do not resolve small differences between approaches.
+
 ## Reproduction
 
 Prepare the [factual panels and local measurements](pfn_estimator_additional_2026-12-19.md), including the population-specific trials, and the [shared projection](pfn_estimator_correlated_2026-12-19.md). Run from the artifact directory with this repository on the Python path.

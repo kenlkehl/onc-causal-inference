@@ -55,3 +55,24 @@ To obtain this expression, fix the first pair and form the sample covariance of 
 Train both encoders from scratch. The [text encoder](pfn_estimator_sequence_2026-12-19.md) consumes learned subword IDs, note boundaries and dates. The [numeric encoder](pfn_estimator_series_2026-12-19.md) consumes dates and numeric measurements keyed by type and unit. Each encoder computes 128 hidden features and a linear mapping to 64 paired features. Use the same unsupervised criterion with $\lambda=.05$ for model selection on 8,494 other people in the auxiliary cohorts. The 72,203 training patients and 4,248 additional reference patients are disjoint from that selection set. The two readers use fresh weights. They share a vocabulary and the data layout with supervised comparisons.
 
 The criterion learns from same-person associations, including timing and formatting habits. It does not establish that the measurements fully capture prognostic differences, that they are causally relevant or that comparing patients conditional on them removes confounding.
+
+### Choosing coordinates without trial labels
+
+A joint rotation of both learned embeddings leaves the matching score unchanged. The treatment model can be sensitive to the chosen coordinates because it looks for simple interactions among them. The [frozen reader](../scripts/estimator_lab/paired_read.py) therefore also tries an ordering learned from the per-channel states of the time network, before that network combines measurements from different channels.
+
+Use only the training patients to estimate this transformation. Center the hidden vectors within disease cohorts. Whiten one view and calculate its cross-covariances with all varying per-channel outputs from the numeric stream. Approximate these association vectors by sparse combinations of 48 unit directions. The [dictionary fit](../oci/note_learning/correlated.py) is the same for both modalities. It uses a penalty of .23. The transformation for text then operates on a new patient's text vector alone. Reading that patient's numeric measurements is optional.
+
+The evaluation includes the raw 64-dimensional vectors, these 48-dimensional projections and a concatenation of the two projections. We will compare treatment estimates from the projected notes and from the concatenation on six development cancers. We keep the treatment estimator fixed at its supervised weights throughout. Only the reader here is free of treatment labels.
+
+## Reproduction
+
+Prepare the tokenized [histories](pfn_estimator_sequence_2026-12-19.md) and the two partitions of [time-series data](pfn_estimator_series_2026-12-19.md). Neither randomized trial files nor a supervised checkpoint are inputs to the following first two commands. Clinical targets are used by the subsequent diagnostics only.
+
+~~~bash
+python -u -m scripts.estimator_lab.paired_fit lab/paired_views/contrast
+python -u -m scripts.estimator_lab.paired_read lab/paired_views/contrast/best.pt lab/neural/pairedRecords {0..5} --bf16
+python -u -m scripts.estimator_lab.neural_information lab/neural/pairedRecords_probe {0..5} --models pairedRecords --groups develop indirect --views learned_raw learned_numeric learned_text learned_series learned_fusion
+python -u -m scripts.estimator_lab.measurement_probe lab/measurement_probe/pairedRecords {0..5} --readers pairedRecords/learned_raw pairedRecords/learned_text pairedRecords/learned_series pairedRecords/learned_fusion
+~~~
+
+Use a fresh experimental artifact directory. Each file pairs the clinical record ID with its two histories. The loaders verify identity even when the text cache and the measurement table are in different orders.

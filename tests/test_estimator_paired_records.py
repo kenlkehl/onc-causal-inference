@@ -81,3 +81,45 @@ def test_train_gradients_and_single_person_inference():
         a, b = model(single, (series[0][:3], series[1][:3], 1))
         torch.testing.assert_close(a, f[:1], atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(b, g[:1], atol=1e-5, rtol=1e-5)
+
+
+def test_pair_links_different_record_orders(tmp_path):
+    from oci.trajectory_learning.observations import Records
+    from scripts.estimator_lab.paired_histories import pair
+
+    name = "example"
+    text = tmp_path / "indirect" / name
+    numeric = tmp_path / "develop" / "example.npz"
+    text.mkdir(parents=True)
+    numeric.parent.mkdir(parents=True)
+    ids = np.array([44, 78, 11, 63])
+    expected = np.array([11, 63, 78, 44])
+    np.savez(
+        text / "records.npz",
+        split="indirect",
+        sha="test",
+        tokens=np.arange(5),
+        notes=np.arange(5),
+        days=-np.arange(4),
+        patients=ids,
+    )
+    ids.astype("<u2").tofile(text / "tokens.bin")
+    record = Records.from_series([{"k": [(-2.0, int(val))]} for val in expected])
+    record.save(numeric, expected, "other")
+    history, time, perm = pair(tmp_path, tmp_path, "indirect", name, "test", expected)
+    np.testing.assert_array_equal(history.tokens[perm], expected)
+    np.testing.assert_array_equal(history.tokens[time.row], time.value)
+    with pytest.raises(ValueError):
+        pair(tmp_path, tmp_path, "indirect", name, "test", np.array([11, 63, 63, 44]))
+
+
+def test_recovery_of_repeated_views_with_independent_noise():
+    from scripts.estimator_lab.paired_read import axes
+
+    rng = np.random.default_rng(591)
+    z = rng.normal(size=(2000, 4))
+    x = np.column_stack([z @ rng.normal(size=(4, 8)), rng.normal(size=(len(z), 4))])
+    targets = np.tile(z, (1, 10)) + 0.4 * rng.normal(size=(len(z), 40))
+    projection, _ = axes(x, targets, np.arange(len(z)) % 6, rank=4)
+    y = projection.transform(x)
+    assert np.abs(np.corrcoef(z.T, y.T)[:4, 4:]).max(1).min() > 0.90
