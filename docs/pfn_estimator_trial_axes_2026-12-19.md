@@ -55,6 +55,18 @@ What about information about patient-specific benefit? The table reports a diagn
 
 Adding the local directions has a much bigger effect than rotating a fixed set of axes on this measure. The advantage over the existing reader is selective. With the prescribed phrases present, the existing reader wins all three comparisons.
 
+## What happened to the treatment predictions?
+
+We evaluated ten scenarios per endpoint on the first two cancers. There were five underlying laws per cancer. The numbers give the observed percentage reduction in centered treatment-effect error relative to assigning the same effect to every patient. All use the same downstream model. The neural readers combine 48 trial-oriented and 64 locally learned directions. The original reader contains 204 coordinates.
+
+| Model | Usual binary / continuous / RMST | Prescribed wording removed |
+|---|---:|---:|
+| Ordinary outcome training | 7.8 / 8.0 / 5.4 | 0.4 / 2.5 / 4.9 |
+| Within-arm training | 8.1 / 9.1 / 6.3 | 2.0 / 4.4 / 5.5 |
+| Original | 41.1 / 47.7 / 43.0 | 10.0 / 14.7 / 19.7 |
+
+These pilots did not translate the information scores into comparable predictions of treatment differences. The same-arm model had lower per-arm errors than the ordinary model. For binary outcomes with the usual wording, arm RMSE fell from 15.86 to 13.32 percentage points. The original scored 9.24. Average treatment-effect RMSE was 2.38, 2.40 and 1.97 percentage points respectively. With the prescribed wording removed, the three arm errors were 17.24, 15.20 and 13.98. The corresponding average effect errors were 2.48, 2.35 and 2.12.
+
 ## Reproduction
 
 Use the files from the [trial reader](pfn_estimator_trial_reader_2026-12-19.md) and [local vocabulary](pfn_estimator_context_reader_2026-12-19.md). To compare the two checkpoints use the same additional observations.

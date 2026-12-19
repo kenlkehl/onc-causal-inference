@@ -47,6 +47,34 @@ As a control, rescale each log count by the inverse square root of its reference
 
 A 360-update test used four bile duct cohorts and evaluated on a colon cohort. Training moved the gain for the midpoint from 0.02060 to 0.03232. For the half difference it moved from −0.00131 to −0.00066. The zero benchmark was still better for differences. In a separate test on a held esophageal cohort with a reference vocabulary, a 600-update fit gave 0.03155 for the midpoint and −0.00053 for the half difference. Training can succeed at a combined objective by learning primarily about baseline risk. We need to measure the two components separately.
 
+### More patients per training example
+
+Two matched runs used the same four fitting cohorts with 10,632 distinct usable records, and the same 4,096 esophageal patients to sample validation episodes. Each held score averages four sampled groups that can overlap. A training step sampled a cohort and either 384 or 1,350 distinct patients. The two models each trained for 500 steps using all leave-one-out predictions. The larger run also saw more records per step and used more computation.
+
+| Group size | Midpoint gain | Half-difference gain |
+|---:|---:|---:|
+| 384 | .03754 | −.000641 |
+| 1,350 | .06372 | .000328 |
+
+This supports a sample-size concern. It gives only weak evidence for learning treatment variation in the auxiliary setting. The effect component remained small in both conditions.
+
+### Full fitting panel
+
+We used 23,181 patients from 16 cohorts for learning, an independent group for scaling, and 6,094 patients across five pancreatic cohorts for selecting the best checkpoint. These are the same populations for both learning objectives. After selection we applied each reader to breast and liver charts with 4,096 context and 512 query patients per cohort. All six alternatives below include 48 shared, [trial-oriented directions](pfn_estimator_trial_axes_2026-12-19.md) and 128 locally fitted directions.
+
+The first two columns report mean out-of-context $R^2$ for clinical measurements in the normal wording condition. The final columns report estimated effect information in percent for binary, continuous and RMST endpoints. These are diagnostics. Neither the information scores nor the clinical labels enter the model fits.
+
+| Method | Cancer-specific R² | General R² | Usual wording | Prescribed wording removed |
+|---|---:|---:|---:|---:|
+| [Similarity alignment](pfn_estimator_similarity_2026-12-19.md) | .008 | .680 | 10.2 / 11.2 / 14.3 | 9.8 / 11.1 / 13.6 |
+| Alignment with identities | .122 | .711 | 12.2 / 13.3 / 16.5 | 11.7 / 12.6 / 15.4 |
+| Held-out prediction | .094 | .691 | 11.3 / 13.1 / 15.1 | 9.5 / 11.5 / 13.7 |
+| Held-out prediction with identities | .420 | .714 | 23.3 / 25.7 / 26.1 | 11.3 / 12.1 / 14.0 |
+| Held-out prediction with reference | .297 | .683 | 25.9 / 28.8 / 29.8 | 10.6 / 12.1 / 13.9 |
+| Empirical reference | .513 | .637 | 28.3 / 31.3 / 31.7 | 16.4 / 18.3 / 19.0 |
+
+Learning identities helped on common measurements. Learning every weight through the auxiliary prediction loss cost some useful local information relative to empirical weighting. These goals need not agree when a feature is rare across training populations. The [incremental learning experiment](pfn_estimator_additional_2026-12-19.md) investigates this tradeoff.
+
 ## Reproduction
 
 Use the [study language preparation](pfn_estimator_similarity_2026-12-19.md), the independent set of 1,536 randomized tasks and empty output directories.

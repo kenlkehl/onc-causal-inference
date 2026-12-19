@@ -34,6 +34,7 @@ class Group:
     units: torch.Tensor
     active: torch.Tensor
     labels: torch.Tensor
+    ids: np.ndarray | None = None
 
     def score(self, model, ix):
         w = model(self.profile, self.units, self.active)
@@ -115,7 +116,7 @@ def load(a):
         stats = Statistics.fit(raw, units, reference)
         retained = torch.as_tensor(keep, device=a.device)
         x = stats.apply(raw).to(torch.float16).index_select(0, retained).contiguous()
-        panel = Group(x, stats.profile, units, stats.active, targets.to(a.device))
+        panel = Group(x, stats.profile, units, stats.active, targets.to(a.device), selected)
         print("loaded", key, len(x), round(time.monotonic() - start, 1), flush=True)
         (train if i in a.fit else validation).append(panel)
         del raw, stats

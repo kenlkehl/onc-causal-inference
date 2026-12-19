@@ -65,6 +65,8 @@ On two development populations, measurements shared across different cancers wer
 
 The mean includes more characteristics than the selected rows. It excludes the eight disease-specific measurements in each cohort. Those remained very difficult to recover, with near-zero average $R^2$ for both neural models. Restricting the loss to variation within cohorts helped the general patient measurements. It gave the learner little reason to preserve a finding that never affected an auxiliary response. See the [second trial experiment](pfn_estimator_trial_axes_2026-12-19.md) for a test of adding locally learned measurements.
 
+For comparison we applied the frozen treatment estimator to all 128 unrotated coordinates of each reader. On ten usual-wording problems per endpoint in the same breast and liver patients, personalization gain was 0.0%, 0.7% and 0.7% after ordinary training and 0.4%, −0.04% and 1.6% after within-arm training for binary, continuous and RMST. Better prediction of generic patient characteristics does not by itself establish good estimation of patient benefit.
+
 ## Reproduction
 
 Use the [sequence pilot inputs](pfn_estimator_sequence_2026-12-19.md) and run these commands in the same working directory.

@@ -23,6 +23,8 @@ def run(a):
         folder = a.out / group
         folder.mkdir(exist_ok=True, parents=True)
         samples = split(a.root, group)
+        if any(k < 0 or k >= len(samples) for k in a.indices):
+            raise ValueError("invalid index for this population")
         for i in a.indices:
             key, order = samples[i]
             dest = folder / (key + ".npz")
@@ -48,11 +50,14 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("model", type=Path)
     p.add_argument("out", type=Path)
-    p.add_argument("indices", type=int, nargs="+", choices=range(6))
+    p.add_argument("indices", type=int, nargs="+", choices=range(21))
     p.add_argument("--root", type=Path, default=Path("lab/rich_arrays"))
     p.add_argument("--data", type=Path, default=Path("lab/chart_tasks"))
     p.add_argument(
-        "--groups", nargs="+", choices=["develop", "indirect"], default=["develop", "indirect"]
+        "--groups",
+        nargs="+",
+        choices=["develop", "indirect", "auxiliary"],
+        default=["develop", "indirect"],
     )
     p.add_argument("--device", default="cpu")
     run(p.parse_args())

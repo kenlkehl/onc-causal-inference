@@ -28,7 +28,14 @@ class StudySpace:
         if active.sum() <= rank:
             raise ValueError("too few complete records")
         read = FittedLanguage.fit(model, x[active], units, reference)
-        measurements = read.transform(x[active])
+        return cls.from_measurements(read, x[active], rank=rank, seed=seed)
+
+    @classmethod
+    @torch.no_grad()
+    def from_measurements(cls, read, x, *, rank=128, seed=66503):
+        if rank < 1 or rank >= len(x) or not ((x[:, :, 0] > 0).any(1)).all():
+            raise ValueError("need complete and sufficient training histories")
+        measurements = read.transform(x)
         center = measurements.mean(0)
         values = measurements - center
         which = [x.device.index or 0] if x.device.type == "cuda" else []

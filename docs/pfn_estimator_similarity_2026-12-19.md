@@ -42,6 +42,12 @@ The inputs impose broad statistical assumptions. Two expressions with the same p
 
 Train with the same 1,536 additional randomized tasks used to estimate cross-trial directions. Each mini-batch samples a training population uniformly and then 192 distinct patients. Normalize endpoints on a separate 5% of the training population, excluded from all fitting batches. The vocabulary and histogram of mentions can use their **unlabelled** records. Use up to 4,096 patients per auxiliary cohort. Train on the 16 cohorts of bile duct, colon, esophageal cancer and myeloma. The five pancreatic cohorts select the checkpoint by average alignment. The global tokenizer has seen some of these patients' text. The six development cancers used for assessment remain entirely outside this fitting process. The transfer test measures the alignment objective, retention of shared and specific measurements, and actual treatment predictions separately.
 
+## Results on the first two development cancers
+
+The checkpoint with no term identities raised mean held pancreatic alignment from .235 to .430. Allowing embeddings of the learned subwords raised it to .511. Both variants concentrated on information shared across diseases. With the ordinary histories, the version with identities combined with the shared temporal directions had mean held-patient $R^2$ of .711 for general measurements but .122 for cancer-specific measurements. The corresponding results after deletion of prescribed phrases were .707 and −.018.
+
+The [prediction experiment](pfn_estimator_end_to_end_2026-12-19.md) reports the matched comparison with directly optimizing held response accuracy. A separate [study of incremental information](pfn_estimator_additional_2026-12-19.md) uses the same patient populations.
+
 ## Reproduction
 
 Prepare dated records and the second randomized task panel using the [sequence](pfn_estimator_sequence_2026-12-19.md) and [trial orientation](pfn_estimator_trial_axes_2026-12-19.md) instructions. Run the commands in this order with an unused output directory. Here the shared branch is the sequence model trained on within-arm variation.
