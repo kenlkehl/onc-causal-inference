@@ -42,6 +42,14 @@ def studies(name, i):
         from .mixed_panel import studies as mixed
 
         yield from mixed(i)
+    elif name == "within":
+        from .weighted_panel import studies as within
+
+        yield from within(i, method="within")
+    elif name == "weighted":
+        from .weighted_panel import studies as weighted
+
+        yield from weighted(i)
     elif name == "augmented":
         from .mixed_panel import augmented
 

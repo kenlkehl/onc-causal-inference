@@ -57,7 +57,7 @@ def fingerprint(directory):
 def run(a):
     start = time.monotonic()
     a.out.mkdir(exist_ok=True, parents=True)
-    api = Estimator.load(a.model).with_word_factors()
+    api = Estimator.load(a.model).with_word_factors(method="frequency")
     digest = fingerprint(a.model)
     _, _, _, groups = cohorts(a.root)
     ids = json.loads((a.root / "train" / "patient_ids.json").read_text())

@@ -75,7 +75,7 @@ def test_optional_unsupervised_factors_raw_notes(tmp_path):
     n = 512
     source = histories(40001, n, 0.74, q=8, themes=4, clues=10, width=96)
     reader = build(tmp_path)
-    experimental = reader.with_word_factors()
+    experimental = reader.with_word_factors(method="frequency")
     c, q = source.notes[:n], source.notes[n:]
     c[0] = None
     q[1] = []
@@ -83,6 +83,19 @@ def test_optional_unsupervised_factors_raw_notes(tmp_path):
     a0, b0, base = reader.reader.read(c, q)
     d = info["factor_columns"]
     assert d >= 2 and base["factor_columns"] == 0
+    extra = reader.with_word_factors()
+    ca, cu, meta = extra.reader.read(c, q)
+    assert meta["factor_columns"] > 0 and np.isnan(cu[1]).all()
+    np.testing.assert_allclose(extra.reader.read(c, q[:1])[1], cu[:1], atol=1.0e-6)
+    enhanced = reader.with_word_factors(method="enriched")
+    ca, cu, meta = enhanced.reader.read(c, q)
+    k = meta["factor_columns"]
+    assert k > 0
+    np.testing.assert_allclose(ca[:, :-k], a0)
+    np.testing.assert_allclose(cu[:, :-k], b0)
+    assert np.isnan(ca[0]).all() and np.isnan(cu[1]).all()
+    np.testing.assert_allclose(enhanced.reader.read(c, q[:1])[1], cu[:1], atol=1.0e-6)
+    assert np.isnan(enhanced.reader.read(c, [None])[1]).all()
     expected = WordFactors.fit(c, method="categorical")
     np.testing.assert_allclose(a[:, -d:], expected.transform(c))
     np.testing.assert_allclose(b[:, -d:], expected.transform(q))

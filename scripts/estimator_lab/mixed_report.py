@@ -30,7 +30,7 @@ def scores(root, panel, tag, method):
                 d["view"] = "default"
             elif panel == "augmented":
                 d["view"] = "augmented"
-            d["version"] = "mixed" if panel == "mixed" else "ordinary"
+            d.setdefault("version", "mixed" if panel == "mixed" else "ordinary")
             score = item["scores"][method]
             validate(score)
             yield {**d, **score}
@@ -44,7 +44,11 @@ def diagnostic(root, model):
                 raise ValueError("different reader")
         records = added(i)
         a, b, _ = features(i, root)
-        for view, x in [("default", a), ("factors", b)]:
+        with np.load(root.parent / "weighted" / (name + ".npz")) as items:
+            w = items["combined"]
+        with np.load(root.parent / "within" / (name + ".npz")) as items:
+            c = items["combined"]
+        for view, x in [("default", a), ("augmented", b), ("weighted", w), ("within", c)]:
             yield {
                 "block": i,
                 "cohort": name,
@@ -61,19 +65,20 @@ def run(a):
     df = pd.DataFrame(
         [
             row
-            for panel in ["clean", "augmented", "mixed"]
+            for panel in ["clean", "augmented", "mixed", "weighted", "within"]
             for row in scores(a.root, panel, a.tag, a.method)
         ]
     )
     df["unsupported"] = ~df.ok
     pairs = []
     for (version, endpoint), g in df.groupby(["version", "ot"]):
-        x = paired(g[g.view == "augmented"], g[g.view == "default"], views=True)
-        if x["pairs"] * 2 != len(g) or x["pairs"] != len(DEVELOP) * (
-            6 if version == "mixed" else 5
-        ):
-            raise ValueError("incomplete pairing")
-        pairs.append(dict(version=version, ot=endpoint, **x))
+        for view in ("augmented", "weighted", "within"):
+            x = paired(g[g.view == view], g[g.view == "default"], views=True)
+            if x["pairs"] * 4 != len(g) or x["pairs"] != len(DEVELOP) * (
+                6 if version == "mixed" else 5
+            ):
+                raise ValueError("incomplete pairing")
+            pairs.append(dict(version=version, ot=endpoint, view=view, **x))
     report = pd.DataFrame(diagnostic(a.root / "mixed_words", a.bundle))
     a.out.mkdir(exist_ok=False, parents=True)
     df.to_csv(a.out / "cases.csv", index=False)

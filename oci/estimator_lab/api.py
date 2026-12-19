@@ -57,7 +57,7 @@ class TextReader:
     local_width: int = 0
     statements: object = None
     visit_groups: int = 0
-    word_factors: bool = False
+    word_factors: str | None = None
 
     def _neural(self, records, present):
         x = np.full((len(records), self.transform.matrix.shape[1]), np.nan)
@@ -110,15 +110,32 @@ class TextReader:
             q = np.column_stack([q, tq])
         factors = 0
         if self.word_factors and len(a) >= 16:
-            from .incidence import WordFactors
+            valid = [context[j] for j in a]
+            if self.word_factors == "enriched":
+                from .enrichment import Enriched
 
-            words = WordFactors.fit(context, method="categorical", allow_empty=True)
+                words = Enriched.fit(valid, self.background)
+            elif self.word_factors == "context":
+                from .inventory import WordInventory
+
+                words = WordInventory.fit(valid)
+            elif self.word_factors == "frequency":
+                from .incidence import WordFactors
+
+                words = WordFactors.fit(valid, method="categorical", allow_empty=True)
+            else:
+                raise ValueError("unknown factor vocabulary")
             if words is not None:
-                scores = words.transform(context)
+                scores = words.transform(valid)
                 factors = scores.shape[1]
                 if factors:
-                    c = np.column_stack([c, scores])
-                    q = np.column_stack([q, words.transform(query)])
+                    aux_c = np.full((len(c), factors), np.nan)
+                    aux_q = np.full((len(q), factors), np.nan)
+                    aux_c[a] = scores
+                    if len(b):
+                        aux_q[b] = words.transform([query[j] for j in b])
+                    c = np.column_stack([c, aux_c])
+                    q = np.column_stack([q, aux_q])
         stats = {
             "factor_columns": factors,
             "timing_columns": timing,
@@ -176,16 +193,23 @@ class Estimator:
             raise ValueError("invalid topic count")
         return cls(model, TextReader(enc, transform, background, size, visit_groups=groups))
 
-    def with_word_factors(self):
+    def with_word_factors(self, *, method="context"):
         """Add up to 32 unnamed measurements from context word co-occurrence.
 
         Uses no labels. This experimental path assumes groups of noisy
         observations can point to a common two-state characteristic. It
         leaves other text, table and time measurements in the model.
+        The default uses a regularized context correlation matrix.
+        For controlled comparisons, "frequency" uses common words and
+        "enriched" favors unusual terms relative to an outside reference.
         """
         if self.reader is None:
             raise ValueError("this bundle has no text encoder")
-        return replace(self, reader=replace(self.reader, word_factors=True))
+        if method not in ("context", "frequency", "enriched"):
+            raise ValueError("unknown word factorization")
+        if method == "enriched" and self.reader.background is None:
+            raise ValueError("no reference population for vocabulary weighting")
+        return replace(self, reader=replace(self.reader, word_factors=method))
 
     def with_language_model(
         self, directory, *, device="cpu", batch=96, threshold=None, expanded=False, grouped=False
