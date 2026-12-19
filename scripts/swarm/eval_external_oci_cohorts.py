@@ -1222,6 +1222,13 @@ def evaluate_external_oci_suite(
     """Evaluate one or more estimators on visible external OCI cohorts with strict blinding."""
     if not estimators:
         raise ValueError("Must supply at least one estimator")
+    seen_names: set[str] = set()
+    for est in estimators:
+        if est.name in seen_names:
+            raise ValueError(
+                f"Duplicate estimator name {est.name!r}; pass '?_name=<unique_alias>' on --estimators"
+            )
+        seen_names.add(est.name)
 
     specs = get_external_cohort_specs(
         profile,
@@ -1380,19 +1387,24 @@ def _coerce_kwarg(raw: str) -> Any:
 
 
 def _load_estimator_from_spec(spec_str: str) -> CausalEstimator:
-    """Load estimator from 'module.path:ClassName' or 'module.path:ClassName?k=v&k2=v2'."""
+    """Load estimator from 'module.path:ClassName' or 'module.path:ClassName?k=v&_name=alias'."""
     if ":" not in spec_str:
         raise ValueError(f"Estimator spec must be 'module.path:ClassName', got {spec_str!r}")
     base, _, query = spec_str.partition("?")
     mod_name, cls_name = base.split(":", 1)
     kwargs = {k: _coerce_kwarg(v) for k, v in parse_qsl(query, keep_blank_values=True)} if query else {}
+    alias = kwargs.pop("_name", None)
     mod = importlib.import_module(mod_name)
     obj = getattr(mod, cls_name)
     if callable(obj):
-        return obj(**kwargs)
-    if kwargs:
+        est = obj(**kwargs)
+    elif kwargs:
         raise ValueError(f"Cannot pass kwargs {kwargs} to non-callable estimator {spec_str!r}")
-    return obj
+    else:
+        est = obj
+    if alias is not None:
+        est.name = str(alias)
+    return est
 
 
 def _configure_gpu_device(gpu_device: str | None) -> None:

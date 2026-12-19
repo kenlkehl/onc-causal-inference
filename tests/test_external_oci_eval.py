@@ -238,7 +238,15 @@ def test_gpu_device_and_estimator_kwarg_helpers(monkeypatch: pytest.MonkeyPatch)
     assert os.environ["CUDA_VISIBLE_DEVICES"] == ""
 
     est = ext._load_estimator_from_spec(
-        "benchmarks.swarm_bench_v1.baselines:CrossFitDRRidgeBaseline?n_folds=3"
+        "benchmarks.swarm_bench_v1.baselines:CrossFitDRRidgeBaseline?n_folds=3&_name=dr_3fold"
     )
     assert est.n_folds == 3
+    assert est.name == "dr_3fold"
+
+    with pytest.raises(ValueError, match="Duplicate estimator name"):
+        ext.evaluate_external_oci_suite(
+            [get_baseline("arm_mean"), get_baseline("arm_mean")],
+            profile="rmst_external",
+            cohort_ids=["oci_rmst_null_cov_730"],
+        )
 
