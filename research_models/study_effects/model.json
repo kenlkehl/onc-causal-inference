@@ -1,0 +1,19 @@
+{
+  "reader": {
+    "background": "reference.npz",
+    "encoders": [
+      "text_0.pt"
+    ],
+    "local_width": 24,
+    "orientation": "directions.npz",
+    "visit_groups": 12
+  },
+  "regression": "regression.npz",
+  "sha256": {
+    "directions.npz": "8a5eb6d239adbf91bb9ce3ecd413f4fab3ff53a0e055021d836bddd042ec4764",
+    "reference.npz": "457db449e0458e6e9b460fefc92d65718282e2bacbc409279e55c1eaf05fb8a0",
+    "regression.npz": "7ebceb89c071a2d8c696c8f1a874d084c7f185c784337a6bb74052e3e62c9137",
+    "text_0.pt": "35f1d391dd85ec41b37118e797399916d2405eaf508704c7151211cadbda4f23"
+  },
+  "version": 1
+}
