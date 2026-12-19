@@ -53,3 +53,43 @@ python -m scripts.estimator_lab.extra_panel lab/extra_tests --bundle lab/release
 ~~~
 
 New extractions on other hardware can legitimately have different hashes. In a fresh directory first omit `--frozen` to create a new manifest, inspect its contents and use its own identifier for both commands.
+
+## Findings on the eight additional cohorts
+
+The learned reader kept much of the information about the study average. **It missed almost all the variation in binary and survival benefit that depended on two or three features together.** Supplying the original recorded variables helped substantially with those interactions. Keeping more local vocabulary features helped little here. The [apparent improvement in development](pfn_estimator_local_measurements_2026-12-19.md) did not consistently carry over.
+
+Each row aggregates 80 scenarios. Gain measures the percentage reduction in squared error after centering each study's predicted and true effects. The remaining columns show root mean squared errors. Arm error compares both patient predictions with their conditional means. The last two columns compare predictions with truth within up to ten equal-count groups of predictions for each arm, keeping ties together. A constant prediction has one group and an easier calibration task.
+
+| Endpoint | Representation | Gain | CATE | ATE | Arm error | Control calibration | Treated calibration |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Binary | Arm means | 0% | 10.39 | 3.08 | 7.39 | 2.40 | 2.29 |
+| | Primary | 8.0% | 9.95 | 2.90 | 7.12 | 2.96 | 2.81 |
+| | Wider | 7.8% | 9.98 | 2.96 | 7.14 | 3.00 | 2.86 |
+| | Hybrid | 14.2% | 9.69 | 3.05 | 6.92 | 3.17 | 3.12 |
+| | Recorded | 29.5% | 8.86 | 3.03 | 6.27 | 3.69 | 3.60 |
+| Continuous | Arm means | 0% | .60 | .10 | .43 | .068 | .066 |
+| | Primary | 23.6% | .53 | .08 | .38 | .113 | .112 |
+| | Wider | 27.7% | .51 | .07 | .38 | 0.121 | 0.118 |
+| | Hybrid | 42.7% | .46 | .09 | .33 | .123 | .115 |
+| | Recorded | 72.8% | .32 | .09 | .22 | 0.109 | 0.099 |
+| RMST | Arm means | 0% | 10.29 | 2.70 | 7.25 | 1.71 | 1.95 |
+| | Primary | 13.8% | 9.58 | 2.61 | 6.89 | 2.53 | 2.70 |
+| | Wider | 13.8% | 9.62 | 2.75 | 6.93 | 2.47 | 2.85 |
+| | Hybrid | 13.0% | 9.67 | 2.78 | 6.82 | 2.69 | 2.93 |
+| | Recorded | 33.1% | 8.52 | 2.58 | 5.98 | 2.85 | 3.21 |
+
+The average effect result is modest. The primary reader beat the hybrid on that metric in 5 of 8 cohorts for binary, 3 of 8 for continuous and 4 of 8 for RMST. Under random allocation its ATE errors were 2.76, .072 and 2.55 respectively. With confounding those errors were 3.03, .085 and 2.66. Good calibration in the large does not imply calibration of individual estimates. For example, the primary reader's binary arm calibration slopes were .77 and .90, which suggests predictions spread too far apart, especially in the control arm.
+
+### When did personalization work?
+
+Each percentage below measures gain on 16 scenarios. Within each cell the order is **primary learned reader / hybrid / recorded variables**.
+
+| Endpoint | One feature | Two together | Three together |
+|---|---:|---:|---:|
+| Binary | 32 / 32 / 51 | 0.02 / 16 / 21 | 0.14 / 1.6 / 24 |
+| Continuous | 64 / 59 / 89 | 11 / 47 / 73 | 10 / 35 / 63 |
+| RMST | 52 / 48 / 75 | 0.74 / 0.72 / 13 | 1.6 / 2.7 / 24 |
+
+For binary triples the true within-study effect SD was 14.30 percentage points. The primary reader's predictions varied by only 0.10 percentage points. When there really was no binary effect the prediction SD was 0.11. This is strong shrinkage even in the presence of substantial heterogeneity. Simply rescaling the outputs would also amplify variation where none exists.
+
+Leaving one cohort out at a time gave aggregate primary gains of 4.4–9.1%, 20.1–26.8% and 10.5–15.3%. The corresponding hybrid ranges were 8.8–16.2%, 30.6–46.6% and 8.4–15.1%. These are sensitivity ranges for the same small panel. Both representations and the downstream estimator can fail here. The gap to the recorded table includes missing or distorted evidence in the text, ambiguity in the representation and difficulty learning an interaction from the context.
