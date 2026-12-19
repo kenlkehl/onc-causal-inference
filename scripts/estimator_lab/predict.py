@@ -97,8 +97,19 @@ def study(a):
     model = Estimator.load(a.model, device=a.device, with_text="notes" in data)
     if getattr(a, "word_factors", False):
         model = model.with_word_factors()
+    fragments = getattr(a, "report_fragments", False)
+    surrounding = getattr(a, "report_context", False)
     if getattr(a, "report_factors", False):
-        model = model.with_report_factors(getattr(a, "report_encoder", None), device=a.device)
+        model = model.with_report_factors(
+            getattr(a, "report_encoder", None),
+            device=a.device,
+            fragments=fragments,
+            document_context=surrounding,
+        )
+    elif surrounding:
+        raise ValueError("--report-context requires --report-factors and --report-encoder")
+    elif fragments:
+        raise ValueError("--report-fragments requires --report-factors")
     elif getattr(a, "report_encoder", None) is not None:
         raise ValueError("--report-encoder requires --report-factors")
     grouped = getattr(a, "group_phrases", False)
@@ -177,6 +188,16 @@ if __name__ == "__main__":
         "--report-factors",
         action="store_true",
         help="learn indirect measurements from patterns of recurring statements",
+    )
+    p.add_argument(
+        "--report-context",
+        action="store_true",
+        help="use statements in the same document to assess a new wording",
+    )
+    p.add_argument(
+        "--report-fragments",
+        action="store_true",
+        help="look for recurring phrases inside longer statements",
     )
     p.add_argument(
         "--report-encoder", type=Path, help="optional local sentence model for matching new wording"

@@ -75,7 +75,15 @@ def pooled(x, p, r, coeff):
 
 
 def conditioned(
-    x, *, level=1.0, regularization=0.25, seed=7719, limit=32, cutoff=1.2, estimator="categorical"
+    x,
+    *,
+    level=1.0,
+    regularization=0.25,
+    seed=7719,
+    limit=32,
+    cutoff=1.2,
+    estimator="categorical",
+    recover_dense=False,
 ):
     x = _array(x)
     n, m = x.shape
@@ -98,7 +106,17 @@ def conditioned(
     noise = max(1.0e-8, float(np.linalg.eigvalsh(w[:, None] * d * w[None, :])[-1]))
     value, v = np.linalg.eigh(w[:, None] * r * w[None, :])
     rank = min(limit, int((value > 1.1 * noise).sum()))
-    coeff = sparse_axes(v[:, ::-1][:, :rank]) * w[:, None] / sd[:, None]
+    vectors = v[:, ::-1][:, :rank]
+    active = sparse_axes(vectors)
+    # The median loading estimates noise only if most indicators
+    # are unrelated to a given factor. In a small homogeneous vocabulary
+    # all indicators can carry the very same signal. Retain a strongly
+    # separated leading component if sparsity eliminated every loading.
+    if recover_dense and rank and not active.shape[1] and value[-1] > 2.0 * noise and m >= 3:
+        candidate = vectors[:, :1]
+        if (np.abs(candidate) > 0.30 * np.abs(candidate).max()).sum() >= 3:
+            active = candidate
+    coeff = active * w[:, None] / sd[:, None]
     scale = ((x - p) @ coeff).std(0).clip(1.0e-9)
     if estimator == "categorical":
         coeff, bias = refine(x, coeff, scale, p)

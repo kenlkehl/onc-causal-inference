@@ -76,3 +76,17 @@ def test_remove_whole_sentence_containing_either_form():
         assert "incidental" in original["text"]
     with pytest.raises(ValueError):
         phrases([{"definition": "unknown"}])
+
+
+def test_diagnostic_probe_cannot_fit_on_query_outcomes():
+    from scipy import sparse
+
+    from scripts.estimator_lab.remaining_probe import N, measure
+
+    gen = np.random.default_rng(712)
+    x = gen.integers(2, size=(N + 32, 24)).astype(float)
+    y = x[:, [2, 5]]
+    z, _ = measure(sparse.csr_matrix(x), y[:N])
+    assert z.shape == (32, 2) and (np.mean((z - y[N:]) ** 2) < 0.01)
+    with pytest.raises(ValueError, match="only context"):
+        measure(sparse.csr_matrix(x), y)

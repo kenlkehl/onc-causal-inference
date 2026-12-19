@@ -86,6 +86,17 @@ def features(source, whole, keys):
         if name != "default":
             for key in keys:
                 soft = source[key]
+                if whole:
+                    # Transfer can change familiar reports too. Fit the
+                    # outcome model on the identical context in every version.
+                    np.testing.assert_allclose(soft[:N], exact[:N], atol=1.0e-7, rtol=1.0e-6)
+                    for kind, part in (("usual", usual), ("changed", changed)):
+                        parts[key + "_" + kind] = (
+                            soft[part]
+                            if name == "factors"
+                            else np.column_stack([h[part], soft[part]])
+                        )
+                    continue
                 np.testing.assert_allclose(soft[: N + q], exact[: N + q], atol=1.0e-7, rtol=1.0e-6)
                 parts[key] = (
                     soft[changed]
@@ -124,6 +135,12 @@ def run(a):
     model_id = fingerprint(a.reader)
     folder = "report_whole" if a.whole else "report_plain"
     keys = [] if a.whole else ["small", "large"]
+    if a.neighbors:
+        if not a.whole or len(set(a.neighbors)) != len(a.neighbors):
+            raise ValueError(
+                "specify distinct embedding sizes and full charts for document transfer"
+            )
+        keys = [size + suffix for size in a.neighbors for suffix in ("_solo", "_docs")]
     out = []
     start = time.monotonic()
     for i in a.indices:
@@ -133,6 +150,12 @@ def run(a):
             if str(src["digest"]) != model_id:
                 raise ValueError("different reader")
             data = {k: src[k] for k in src.files}
+        for size in a.neighbors:
+            path = a.language / ("values8" if size == "large" else "values") / f"{i}.npz"
+            with np.load(path) as f:
+                np.testing.assert_allclose(f["exact"], data["phrases"], atol=1.0e-7, rtol=1.0e-6)
+                data[size + "_solo"] = f["b32_t0.55_s0"]
+                data[size + "_docs"] = f["b32_t0.55_s4"]
         for j, (ex, labels) in enumerate(studies(i, data, a.whole, keys)):
             bank = predictions(ex, root, 84, digest, method)
             if weights is not None:
@@ -178,6 +201,8 @@ if __name__ == "__main__":
     p.add_argument("--whole", action="store_true")
     p.add_argument("--root", type=Path, default=Path("lab"))
     p.add_argument("--cache", type=Path, default=Path("lab/banks2"))
+    p.add_argument("--neighbors", nargs="+", choices=["small", "large"], default=[])
+    p.add_argument("--language", type=Path, default=Path("lab/narrative_language"))
     p.add_argument("--model", type=Path)
     p.add_argument("--out", type=Path)
     args = p.parse_args()

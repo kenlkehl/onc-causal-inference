@@ -60,6 +60,8 @@ class TextReader:
     word_factors: str | None = None
     report_encoder: object = None
     report_alternatives: bool = True
+    report_fragments: bool = False
+    document_context: bool = False
 
     def _neural(self, records, present):
         x = np.full((len(records), self.transform.matrix.shape[1]), np.nan)
@@ -124,7 +126,16 @@ class TextReader:
             elif self.word_factors == "statements":
                 from .phrase_groups import PhraseGroups
 
-                words = PhraseGroups.fit(
+                method = PhraseGroups
+                if self.document_context:
+                    from .neighbors import DocumentFactors
+
+                    method = DocumentFactors
+                elif self.report_fragments:
+                    from .spans import FragmentFactors
+
+                    method = FragmentFactors
+                words = method.fit(
                     valid, encoder=self.report_encoder, restrict=self.report_alternatives
                 )
             elif self.word_factors == "frequency":
@@ -134,7 +145,7 @@ class TextReader:
             else:
                 raise ValueError("unknown factor vocabulary")
             if words is not None:
-                scores = words.transform(valid)
+                scores = words.fitted if self.document_context else words.transform(valid)
                 factors = scores.shape[1]
                 if factors:
                     aux_c = np.full((len(c), factors), np.nan)
@@ -221,16 +232,31 @@ class Estimator:
             raise ValueError("no reference population for vocabulary weighting")
         return replace(self, reader=replace(self.reader, word_factors=method))
 
-    def with_report_factors(self, directory=None, *, device="cpu", batch=64, alternatives=True):
+    def with_report_factors(
+        self,
+        directory=None,
+        *,
+        device="cpu",
+        batch=64,
+        alternatives=True,
+        fragments=False,
+        document_context=False,
+    ):
         """Add factors learned from reports that tend to appear together.
 
         An optional, locally installed sentence embedding model can provide
         soft matches to unseen wording. Learning the associations uses
         the context histories alone. Use alternatives=False to allow phrases
         with no recurring alternative. Choose either report or word factors.
+        Set fragments=True to search within clauses for recurring pieces.
+        This assumes some repeated words retain their meaning in isolation.
+        Alternatively, document_context=True uses a local language encoder
+        and within-note associations for new wording in query patients.
         """
         if self.reader is None:
             raise ValueError("this bundle has no text encoder")
+        if document_context and (fragments or directory is None):
+            raise ValueError("document transfer requires a report encoder and whole statements")
         if self.reader.word_factors not in (None, "statements"):
             raise ValueError("select either word or report factors")
         encoder = None
@@ -248,6 +274,8 @@ class Estimator:
                 word_factors="statements",
                 report_encoder=encoder,
                 report_alternatives=alternatives,
+                report_fragments=fragments,
+                document_context=document_context,
             ),
         )
 
