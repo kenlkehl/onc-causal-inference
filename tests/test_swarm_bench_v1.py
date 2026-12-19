@@ -786,11 +786,30 @@ def test_tier2c_manifest_disjointness_ast_and_shortcut_audit(tmp_path: Path) -> 
         assert abs(float(o_one[k][0] - o_all[k][0])) < 1e-14
         assert abs(float(o_one[k][0] - o_shf[k][0])) < 1e-14
 
-    # Covariate-only shortcut audit across 24 wide/MAR Tier 2C draws
-    s_corr, s_miss, s_var, labels = [], [], [], []
+    # Hard P0-2 adversarial confounding checks on all 3 tabular nulls
+    for sid in ("t2c_null_cont_skew_exp", "t2c_null_cont_t3_outliers", "t2c_null_low_ess_imb_bin"):
+        sp = [s for s in tier2c_locked.get_tier2c_specs() if s.study_id == sid][0]
+        study, truth = tier2c_locked.build_tier2c_study(sp)
+        Xq = study.X_manual_q
+        assert Xq is not None
+        des = np.column_stack((np.ones(len(Xq)), Xq))
+        e, m0 = truth.prop_q, truth.mu0_q
+        lin_e = des @ np.linalg.lstsq(des, e, rcond=None)[0]
+        lin_m = des @ np.linalg.lstsq(des, m0, rcond=None)[0]
+        r2_e = 1.0 - float(np.var(e - lin_e) / max(np.var(e), 1e-12))
+        r2_m = 1.0 - float(np.var(m0 - lin_m) / max(np.var(m0), 1e-12))
+        corr_em = float(np.corrcoef(e, m0)[0, 1])
+        naive_bias = float(np.sum(e * truth.mu1_q) / np.sum(e) - np.sum((1.0 - e) * m0) / np.sum(1.0 - e))
+        assert r2_e <= 0.45 and r2_m <= 0.45
+        assert abs(corr_em) >= 0.35 and abs(naive_bias) / truth.eif_se_n >= 3.0
+
+    # Covariate-only shortcut audit:
+    # (a) Mean within-study AUROC across 36 wide/null/MAR draws (immune to cross-regime Simpson's paradox)
+    au_corr, au_miss, au_var = [], [], []
     for i in range(12):
         for sp in (
             StudySpec(f"u2c_tab_{i}", "T2C_mod_snr_tabular_het", 8100 + i, 450, 80, {"outcome_type": "binary", "p": 24, "target_treat": 0.85}),
+            StudySpec(f"u2c_null_{i}", "T2C_adversarial_nulls_cont", 8300 + i, 450, 80, {"outcome_type": "continuous", "p": 28, "is_null": True}),
             StudySpec("t2c_het_mod_snr_bin_mar", "T2C_mod_snr_tabular_het", 8200 + i, 450, 80, {"outcome_type": "binary", "p": 16}),
         ):
             study, truth = tier2c_locked.build_tier2c_study(sp)
@@ -809,11 +828,39 @@ def test_tier2c_manifest_disjointness_ast_and_shortcut_audit(tmp_path: Path) -> 
             C = np.abs((Xz.T @ Xz) / len(Xz))
             np.fill_diagonal(C, 0.0)
             mc = np.max(C, axis=1)
-            for j in range(p):
-                s_corr.append(float(mc[j]))
-                s_miss.append(float(miss[j]))
-                s_var.append(float(var[j]))
-                labels.append(1.0 if j in active else 0.0)
+            y_s = np.array([1.0 if j in active else 0.0 for j in range(p)])
+            au_corr.append(exact_counterfactual_auroc(mc, y_s))
+            au_miss.append(exact_counterfactual_auroc(miss, y_s))
+            au_var.append(exact_counterfactual_auroc(var, y_s))
+    assert 0.45 <= float(np.mean(au_corr)) <= 0.55
+    assert 0.45 <= float(np.mean(au_miss)) <= 0.55
+    assert 0.45 <= float(np.mean(au_var)) <= 0.55
+
+    # (b) Pooled covariate-only shortcut AUROC across ALL 12 locked tabular/multimodal Tier 2C studies
+    s_corr, s_miss, s_var, labels = [], [], [], []
+    for sp in tier2c_locked.get_tier2c_specs():
+        study, truth = tier2c_locked.build_tier2c_study(sp)
+        if study.X_manual_ctx is None:
+            continue
+        X = study.X_manual_ctx
+        p = X.shape[1]
+        active = set(truth.active_manual_cols)
+        miss = np.mean(~np.isfinite(X), axis=0)
+        Xi = X.copy()
+        for j in range(p):
+            v = Xi[np.isfinite(Xi[:, j]), j]
+            Xi[~np.isfinite(Xi[:, j]), j] = float(np.median(v)) if len(v) else 0.0
+        var = np.var(Xi, axis=0)
+        sd = np.std(Xi, axis=0)
+        Xz = (Xi - np.mean(Xi, axis=0)) / np.where(sd > 1e-8, sd, 1.0)
+        C = np.abs((Xz.T @ Xz) / len(Xz))
+        np.fill_diagonal(C, 0.0)
+        mc = np.max(C, axis=1)
+        for j in range(p):
+            s_corr.append(float(mc[j]))
+            s_miss.append(float(miss[j]))
+            s_var.append(float(var[j]))
+            labels.append(1.0 if j in active else 0.0)
     y = np.array(labels)
     assert 0.45 <= exact_counterfactual_auroc(np.array(s_corr), y) <= 0.55
     assert 0.45 <= exact_counterfactual_auroc(np.array(s_miss), y) <= 0.55

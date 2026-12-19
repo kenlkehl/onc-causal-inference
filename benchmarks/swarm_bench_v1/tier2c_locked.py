@@ -578,13 +578,40 @@ def _study_tabular_core(spec: StudySpec) -> tuple[FactualStudy, OracleTruth]:
     wt_r = rng_law.standard_normal(10)
 
     a0, a1 = int(c_idx[0]), int(c_idx[1])
-    prop_fn = lambda Z: Z[:, c_idx] @ w_t + 0.55 * _orth_product(Z_ref, Z, (a0, a1))
-    base_fn = lambda Z: Z[:, y_idx] @ w_y + 0.50 * _rff_surface(Z[:, y_idx], omega, bias_r, wt_r)
-
     if is_null:
+        # Hard P0-2 adversarial null: dominant SHARED nonlinear confounding surface across
+        # both propensity & baseline outcome (low linear R^2 <= 0.40, strong aligned corr(e, m0) >= 0.45,
+        # large unadjusted bias >= 4*EIF_SE, zero accidental linear sign cancellation).
+        a2, a3, a4 = int(c_idx[2]), int(c_idx[3]), int(c_idx[4])
+        omega_nl = rng_law.standard_normal((5, 16)) * 0.85
+        bias_nl = rng_law.uniform(0.0, 2.0 * np.pi, size=16)
+        wt_nl = rng_law.standard_normal(16)
+        # Residualize RFF against linear Z[:, c_idx] on Z_ref so shared surface is genuinely nonlinear!
+        rff_ref_raw = _rff_surface(Z_ref[:, c_idx], omega_nl, bias_nl, wt_nl)
+        des_ref = np.column_stack((np.ones(len(Z_ref)), Z_ref[:, c_idx]))
+        beta_rff = np.linalg.lstsq(des_ref, rff_ref_raw, rcond=None)[0]
+
+        def _shared_nl_raw(Z: np.ndarray) -> np.ndarray:
+            des = np.column_stack((np.ones(len(Z)), Z[:, c_idx]))
+            rff_orth = _rff_surface(Z[:, c_idx], omega_nl, bias_nl, wt_nl) - des @ beta_rff
+            quad_c = (Z[:, a0] ** 2 - 1.0) - (Z[:, a2] ** 2 - 1.0)
+            return (
+                0.85 * _orth_product(Z_ref, Z, (a0, a1))
+                + 0.75 * _orth_product(Z_ref, Z, (a1, a2))
+                + 0.65 * _orth_product(Z_ref, Z, (a3, a4))
+                + 0.55 * quad_c
+                + 0.90 * rff_orth
+            )
+
+        nl_norm = FrozenScoreNormalizer.fit(_shared_nl_raw(Z_ref))
+        lin_norm = FrozenScoreNormalizer.fit(Z_ref[:, c_idx] @ w_t)
+        prop_fn = lambda Z: 0.48 * lin_norm.transform(Z[:, c_idx] @ w_t) + 1.05 * nl_norm.transform(_shared_nl_raw(Z)) + 0.25 * _orth_product(Z_ref, Z, (a0, a3))
+        base_fn = lambda Z: 0.48 * lin_norm.transform(Z[:, c_idx] @ w_t) + 1.05 * nl_norm.transform(_shared_nl_raw(Z)) + 0.30 * np.sin(1.4 * Z[:, y_idx[5]])
         cate_fn = lambda Z: np.zeros(len(Z))
         ate_shift, cate_sd = 0.0, 0.0
     else:
+        prop_fn = lambda Z: Z[:, c_idx] @ w_t + 0.55 * _orth_product(Z_ref, Z, (a0, a1))
+        base_fn = lambda Z: Z[:, y_idx] @ w_y + 0.50 * _rff_surface(Z[:, y_idx], omega, bias_r, wt_r)
         cate_fn = lambda Z: 0.70 * (Z[:, m_idx] @ w_m) + 0.55 * _orth_product(Z_ref, Z, (int(m_idx[0]), int(m_idx[1])))
         ate_shift = float(spec.params.get("ate_shift", 0.14 if outcome_type == "binary" else 0.35))
         cate_sd = float(spec.params.get("cate_sd_target", 0.52 if outcome_type == "binary" else 0.55))
@@ -737,7 +764,7 @@ def _study_mar_binary_tabular(spec: StudySpec) -> tuple[FactualStudy, OracleTrut
     rng_out = np.random.default_rng([42005, spec.seed, spec.n_ctx])
     rng_vis = np.random.default_rng([42006, spec.seed])
 
-    mspec = _build_block_mar_spec(p, block_size=4, rho=0.65, rng=rng_law)
+    mspec = _build_block_mar_spec(p, block_size=4, rho=0.82, rng=rng_law)
     X_ref_full, _ = _sample_block_mar(mspec, N_REF_TAB, rng_ref, apply_mar=False)
     X_ctx_full, X_ctx_obs = _sample_block_mar(mspec, spec.n_ctx, rng_ctx, apply_mar=True, target_miss_overall=0.25)
     X_q_full, X_q_obs = _sample_block_mar(mspec, spec.n_q, rng_q, apply_mar=True, target_miss_overall=0.25)
