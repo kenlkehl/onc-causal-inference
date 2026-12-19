@@ -19,7 +19,7 @@ def demo(seed=65):
 
 
 def model():
-    with torch.random.fork_rng():
+    with torch.random.fork_rng(devices=[]):
         torch.manual_seed(981)
         return network.Learner(network.Architecture(4, 12))
 

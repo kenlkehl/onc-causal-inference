@@ -31,6 +31,8 @@ class Budget:
 
 def normalized(x, n, clip=4.0):
     """Training-only moments, regardless of which queries are requested."""
+    if not x.size(1):
+        return x
     mean = x[:n].mean(0)
     scale = x[:n].std(0, correction=0)
     raw = ((x - mean) / scale.clamp_min(1.0e-6)).clamp(-clip, clip)
