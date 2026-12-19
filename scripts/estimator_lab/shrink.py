@@ -61,7 +61,8 @@ def compare(x, info, w, g, c, grid, *, residual=False, overlap=False, wide=False
         risk.append(quadratic - 2.0 * linear)
     loss = np.array(risk).T
     n = info[:, 1]
-    minority = n * np.minimum(info[:, 4], 1.0 - info[:, 4])
+    # Restore integer arm counts before splitting studies at 125.
+    minority = np.rint(n * np.minimum(info[:, 4], 1.0 - info[:, 4]))
     groups = {"all": np.ones(len(x), bool), "limited": minority < 125, "ample": minority >= 125}
     for k, tag in enumerate(["binary", "continuous", "rmst"]):
         groups[tag] = info[:, 0] == k

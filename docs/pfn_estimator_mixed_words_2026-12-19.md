@@ -69,6 +69,38 @@ For the original records we reuse the same observational response scenarios as i
 
 The [evaluator](../scripts/estimator_lab/mixed_panel.py) computes the mean treatment response conditional on documented clinical findings and the information contained in the additional words. For the new signs the required expectations are products of their conditional means. The simulator's true conditional means appear only in the scorer. The estimator receives observed records and factual responses. In particular, it does not receive a switch indicating a law involving new signs. Every comparison uses the same patients, observations and fitted study model.
 
+## Did the new measurements change the treatment predictions?
+
+In the histories with extra words we have six populations and six laws each. Center each effect on its study average and compare with assigning a single benefit. Positive gain is the percent of that squared error avoided. Other columns are root mean square errors across these same 36 applications, including the null and constant cases. Arms and calibration pool both treatments. Binary units are percentage points, continuous units are noise standard deviations and RMST units are percent of the horizon.
+
+| Outcome | Reader | Gain | Patient effect | Average effect | Arms | Calibration |
+|---|---|---:|---:|---:|---:|---:|
+| Binary | Primary | 1.94% | 8.89 | 2.42 | 6.12 | 2.07 |
+| | Frequency | 1.91% | 8.88 | 2.37 | 6.11 | 2.00 |
+| | Weighted | 56.50% | 6.00 | 1.87 | 4.60 | 2.16 |
+| | Context | 67.65% | 5.28 | 1.94 | 4.38 | 2.20 |
+| Continuous | Primary | 2.47% | .436 | .093 | .283 | .071 |
+| | Frequency | 2.48% | .437 | .093 | .283 | .070 |
+| | Weighted | 84.62% | .185 | .074 | .140 | .055 |
+| | Context | 91.98% | .144 | .076 | .125 | .054 |
+| RMST | Primary | 0.28% | 6.89 | 1.85 | 4.85 | 1.81 |
+| | Frequency | 0.19% | 6.89 | 1.86 | 4.85 | 1.83 |
+| | Weighted | 54.45% | 4.71 | 1.45 | 3.75 | 1.94 |
+| | Context | 65.93% | 4.15 | 1.49 | 3.62 | 2.01 |
+
+For the context reader the personalization scores depend on what kinds of evidence must be combined.
+
+| Law | Binary | Continuous | RMST |
+|---|---:|---:|---:|
+| One dispersed measurement | 98.0% | 99.1% | 97.4% |
+| Three dispersed measurements | 64.6% | 97.3% | 69.4% |
+| Two dispersed and one documented | 50.8% | 86.7% | 46.0% |
+| Overlapping terms | 36.8% | 76.6% | 23.0% |
+
+These large effects occur in a deliberately favorable setting. The words are unusual, occur together repeatedly and obey stable rules. The methods were developed on related synthetic examples. The scores fall when a known and an unfamiliar feature need to interact. The improved arm predictions also came with **worse** grouped calibration for binary outcomes and survival. When the context reader was added to ordinary histories without implanted words, the geometric mean ratio for patient, average and both arm errors versus the primary reader was 1.001 for binary, 1.006 for continuous and 1.000 for RMST. We found little advantage on those histories.
+
+There are only six independent populations. The shared experimental layout contributes more to agreement across cohorts than is likely across real clinical sites. A clinical study should always test whether the measurement persists when the writer, vocabulary, documentation intensity or observation pattern changes.
+
 ## Reproduction
 
 Use the local configuration for [learning from notes](pfn_estimator_note_reader_2026-12-18.md), the same unsealed development corpus and a fitted bundle. All patient files stay local. Existing caches are not overwritten. Use separate fresh output directories.

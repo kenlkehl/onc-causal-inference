@@ -45,6 +45,20 @@ For the latter four cohorts the extension improved 31 of 32 measurements. Averag
 
 The primary and expanded diagnostic use the same standardized ridge probe with penalty $0.002 n$ on the unnormalized Gram matrix, evaluated relative to the context mean. The supervised word search picks the number of terms and whether to use counts by a split within the context. Its output is clipped to the probability range. The comparison does not isolate the effect of dimensionality.
 
+## Did better measurement translate into treatment predictions?
+
+The gains were much smaller for prediction. Across all six development cohorts there are 30 response scenarios per outcome. Each row below shows the percentage reduction in within-study squared treatment effect error over assigning a common benefit. Calibration is the root mean squared discrepancy in predicted groups, pooling the two arms. Binary units are percentage points, continuous units are multiples of noise standard deviation and restricted mean units are percent of the horizon.
+
+| Outcome | Usual text | Usual with extension | Indirect clues | Indirect with extension | Calibration on indirect clues, before and after |
+|---|---:|---:|---:|---:|---:|
+| Binary | 35.19% | 34.81% | 11.59% | 9.07% | 2.59 to 2.67 |
+| Continuous | 52.81% | 51.80% | 17.30% | 18.58% | .099 to .100 |
+| RMST | 43.34% | 43.22% | 20.74% | 22.10% | 2.61 to 2.71 |
+
+Among the four development cancers held back when selecting the extension, indirect-clue personalization changed from 12.17% to 8.75% for binary outcomes, 18.11% to 18.90% for continuous outcomes and 21.07% to 22.53% for RMST. Average effect errors changed little. The arm mean error on this subset fell from 12.81 to 12.74 points, .584 to .570 units and 11.43 to 11.28 percent of the horizon respectively.
+
+These results show why decoding an individual measurement with supervised probes is a separate question from discovering treatment effect modification. A probe can use thousands of direct examples of that measurement. The study supplies a single, noisy response per patient, driven by several latent features. Extra terms increase the search space. This is why the extension remains optional in the [transfer test](pfn_estimator_confirmation_2026-12-18.md).
+
 ## Reproduction
 
 The [feature inputs](pfn_estimator_feature_learning_2026-12-18.md) and [main reader](pfn_estimator_note_reader_2026-12-18.md) setup create the auxiliary vocabulary, `lab/clean`, `lab/text` and the study weights. Supply the folder containing the writers' cohort specifications via `SHEETS`. These commands use the unsealed synthetic development data only. The supplied bundle contributes just the primary reader to the sentence removal step.

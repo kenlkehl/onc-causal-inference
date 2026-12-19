@@ -1,7 +1,9 @@
+import numpy as np
 import pandas as pd
 import pytest
 
 from scripts.estimator_lab.development_choice import compare
+from scripts.estimator_lab.shrink import compare as compare_shrinkage
 
 
 def test_ratios_compare_same_population_and_weight_outcomes_equally():
@@ -33,3 +35,19 @@ def test_ratios_compare_same_population_and_weight_outcomes_equally():
     f.loc[1, "avg"] = 0.0
     with pytest.raises(ValueError):
         compare(f)
+
+
+def test_shrinkage_reports_the_integer_size_of_the_smaller_arm():
+    n = np.full(5, 277)
+    counts = np.array([124, 125, 126, 152, 153])
+    info = np.column_stack([n * 0, n, n * 0, n * 0, counts / n])
+    result = compare_shrinkage(
+        np.zeros((5, 120)),
+        info,
+        np.zeros((5, 4, 14)),
+        np.zeros((5, 2, 2, 28, 28)),
+        np.zeros((5, 2, 2, 28)),
+        [0.0, 1.0],
+    )
+    assert result["limited"]["n"] == 2
+    assert result["ample"]["n"] == 3

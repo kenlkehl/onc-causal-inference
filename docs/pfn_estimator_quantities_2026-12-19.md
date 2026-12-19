@@ -36,6 +36,45 @@ The phrase-based reader above was developed on these two populations. On **12 mo
 
 These are averages over diagnostic $R^2$. They do not address renamed tests or a change in units. The model was allowed to see the same test words repeatedly in both groups. The diagnostic labels never participate in estimating treatment effects.
 
+## What happened in complete histories?
+
+First add the optional features to the existing fictionally rendered oncology notes. On 413 shared quantities in the six cohorts, average diagnostic $R^2$ rose from .635 to .641. On the 48 disease-specific quantities it went from .891 to .890. This is modest. The optional features alone scored .346 and −.002 respectively.
+
+For a stronger test, insert the serial test documents into the full pretreatment histories of the same six development cohorts, with the fixed findings summaries removed. There are 4,096 patients with observations and 512 new patients in each. Move the numbers in the new patients' phrases. The software chooses 68 extra columns in each study. The combined representation gives diagnostic $R^2$ of .931 for level, .901 for change and .867 for curvature. The primary text representation alone scores slightly below zero on all three.
+
+### Did discovery help with treatment effects?
+
+Each population supplies seven [response laws](../scripts/estimator_lab/assay.py). Two have no individual variation in effect. The others depend on one level, one change, one reversal, a product of two measurements or a product of three. Prognosis and treatment allocation also depend on the new measurements. A patient supplies one observed response. The model sees no labels for which tests matter. Only the comparison labeled **reference** receives the 36 human-specified summaries used to create these studies. It still has to learn how they affect treatment and response.
+
+For each outcome, pool errors across all 42 applications, including the nulls. Personalization measures the percent reduction in centered effect error relative to giving everyone the true study average. Report root mean square errors for each patient's effect, the average effect, the two arm means pooled and within-arm calibration groups. Binary units are percentage points, continuous units are multiples of the noise standard deviation and RMST units are percent of the study horizon.
+
+| Outcome | Features | Personalization | Patient effect | Average effect | Arms | Calibration |
+|---|---|---:|---:|---:|---:|---:|
+| Binary | Primary text | −0.01% | 12.70 | 6.68 | 10.81 | 3.72 |
+| | Text plus learned quantities | 68.52% | 6.74 | 2.96 | 5.72 | 2.43 |
+| | Learned quantities alone | 72.60% | 6.43 | 3.06 | 5.38 | 2.53 |
+| | Reference | 78.29% | 5.93 | 3.13 | 4.81 | 2.44 |
+| Continuous | Primary text | 0.00% | .647 | .356 | .544 | .197 |
+| | Text plus learned quantities | 79.58% | .263 | .097 | .210 | .067 |
+| | Learned quantities alone | 80.36% | .260 | .102 | .207 | .069 |
+| | Reference | 85.78% | .240 | .127 | .176 | .079 |
+| RMST | Primary text | −0.03% | 10.17 | 5.53 | 8.50 | 3.11 |
+| | Text plus learned quantities | 68.31% | 5.41 | 2.49 | 4.43 | 2.01 |
+| | Learned quantities alone | 70.27% | 5.29 | 2.52 | 4.26 | 2.02 |
+| | Reference | 79.30% | 4.56 | 2.39 | 3.77 | 1.89 |
+
+### A failure hidden by the pooled result
+
+| Outcome | Two measurements, combined reader | Three, combined reader | Three, learned quantities alone | Three, reference |
+|---|---:|---:|---:|---:|
+| Binary | 51.65% | −0.64% | 29.48% | 43.25% |
+| Continuous | 73.88% | 47.11% | 52.54% | 72.30% |
+| RMST | 34.38% | 0.03% | 0.51% | 28.24% |
+
+Each cell is personalization over just six populations. For the three-way binary effect the true within-study standard deviation was 8.16 points. The combined model predicted 0.47 points. Isolating the learned quantities helped, even though they were already present in the combined input. The extra search burden can hide a useful interaction. Discarding the rest of the chart in general would risk losing information about treatment assignment or prognosis. In this particular test the other chart content is irrelevant by design.
+
+This is strong evidence that a model can learn useful representations of a new, repeatedly named quantity in these documents. It gives little guidance about equivocal statements, changing units, test abbreviations or an examiner documenting the same measurement under several names. It also shows how far measurement quality alone can be from treatment effect quality.
+
 ## Reproduction
 
 Use the [development histories](pfn_estimator_feature_learning_2026-12-18.md) only. Set `MODEL` to the supplied bundle directory and use a fresh workspace. The first three commands require only generated assay panels. The next two commands measure the effect of the optional features on existing notes. The final commands insert panels into full oncology histories and assess treatment prediction.
