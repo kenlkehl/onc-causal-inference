@@ -37,3 +37,44 @@ done
 ~~~
 
 Use the [reader panel](../scripts/estimator_lab/reader_panel.py) with the recorded, foreground, pretreatment and width-15 directories. The view names are `view_record_pfn`, `view_record_masked`, `view_unlabeled_phrase`, `view_local`, `view_large` and `view_pfn`. Here width-15 refers to the directory `width15`, with a projection penalty of 0.15 and 80 outputs.
+
+## Treatment prediction results
+
+**The measurement objective taught the reader to recover some laboratory values. The objective involving observed treatment and response taught it a more useful set of patient characteristics.** Supplying exact amounts to the measurement-trained reader reduced arm error in both arms for all six populations and all three outcomes. Its additional ability to predict differences in treatment benefit was small.
+
+The following comparison holds the local phrase features fixed and uses no historical trial labels to learn those features. The PFN rows use the same 21,396 historical people. The treatment-supervised reader also benefits from the historical procedure that created its teaching signals. The two comparisons therefore address the availability of exact values and the effect of changing the entire supervision and projection procedure.
+
+| Outcome | PFN teaching signals | Exact amounts | CATE | ATE | Arms | Grouped calibration | Variation recovered |
+|---|---|---|---:|---:|---:|---:|---:|
+| Binary | Pre-index measurements | No | 8.06 | 2.54 | 16.54 | 3.32 | 4.9% |
+| | Pre-index measurements | Yes | 8.03 | 2.46 | 15.30 | 3.09 | 5.1% |
+| | Factual trial responses | Yes | 7.38 | 2.12 | 11.81 | 2.62 | 18.8% |
+| Continuous | Pre-index measurements | No | .302 | .102 | .795 | .135 | 6.6% |
+| | Pre-index measurements | Yes | .300 | .097 | .716 | .128 | 6.9% |
+| | Factual trial responses | Yes | .248 | .067 | .536 | .097 | 33.8% |
+| Restricted time | Pre-index measurements | No | 10.08 | 2.71 | 14.86 | 3.33 | 6.5% |
+| | Pre-index measurements | Yes | 9.98 | 2.48 | 13.77 | 3.35 | 7.3% |
+| | Factual trial responses | Yes | 8.22 | 1.80 | 10.48 | 2.77 | 36.2% |
+
+Each row uses 30 development studies. Units are percentage points of binary risk, noise standard deviations or percentage points of the restricted time horizon. All four errors are root mean squares. The two arm columns pool treatments. For the same local phrases, trial supervision reduced CATE error, ATE error and each arm's error versus measurement supervision with exact amounts in every population for all three outcomes. Supplying the trial-trained local representation alongside the measurement-trained PFN improved recovery of variation to 9.3%, 12.1% and 12.5%, respectively.
+
+There is evidence that this difference comes in part from *what* the encoder measures. In order of the three teaching conditions above, mean diagnostic R² for hemoglobin was .54, .89 and .88. For weight change it was .19, .29 and .76, and for performance status .53, .53 and .91. These are regression diagnostics given the variable identities. The treatment estimator has to discover relevant information without those identities.
+
+Adding the measurement-trained PFN to the existing 144 text coordinates changed CATE errors from 7.00 to 7.05, .228 to .229 and 7.56 to 7.63. With the trial-trained PFN the same comparisons ended at 6.78, .223 and 7.32. This gives little reason to append the measurement-trained branch to the current reader. It leaves open whether a more diverse pretreatment objective could cover the same clinical information.
+
+## Does the benefit of historical outcomes come from the reader or the projection?
+
+The two training strategies above change both the neural reader and how its 128 internal features become 80 measurements. To distinguish these contributions, freeze both neural networks. Fit the measurement projection to the trial-trained reader and fit the trial projection to the measurement-trained reader. Both use the original historical patient splits. Check that the original readers and their native projections reproduce the features before scoring either new combination. No outcome from any of the six development studies can inform these maps.
+
+Compare all four combinations at width 144 with fixed local phrases. Add a comparison in which each combination augments the existing 144 text measurements. If changing the axes alone closes the gap, historical treatment studies would be useful mainly for orienting a frozen network. If changing the neural representation remains necessary after swapping axes, training the representation itself on relevant prediction tasks deserves priority. The study is exploratory and compares two entire projection procedures, including their regularization and objective functions.
+
+~~~bash
+w=lab/reader_work
+python -m scripts.estimator_lab.swap_projection "$cache" "$w/cross_plan"
+views=(view_trial_measurement+view_unlabeled_phrase view_measurement_trial+view_unlabeled_phrase
+       view_large+view_trial_measurement view_large+view_measurement_trial)
+python -m scripts.estimator_lab.reader_panel "$w/cross_plan/dev" {0..5} \
+   --paths "$w"/{recorded/develop,foreground/develop,cross_plan/values/develop} --views "${views[@]}"
+python -m scripts.estimator_lab.reader_panel "$w/cross_plan/dev" {0..5} \
+   --views "${views[@]}" --report "$w/cross_plan/summary"
+~~~

@@ -154,3 +154,24 @@ key=$("${run[@]}")
 ~~~
 
 This comparison uses protocol `6982decc8cd3ff250908dd40815a791f8f3496e6ff9b848370e2537fc0c7797b`.
+
+## Results of separating the average correction
+
+All 672 planned studies passed the minimal support check. Each of seven censoring conditions includes 24 parameter draws at 1,250 and 5,000 patients under both assignments. The findings below concern the 96 cases of weak follow-up support. Scores are in percentage points of the RMST horizon.
+
+| Regression | Weight limit and adjustment | CATE | ATE | Arms | Grouped calibration | Variation recovered |
+|---|---|---:|---:|---:|---:|---:|
+| Curved | 20 | 5.97 | 2.55 | 6.74 | 3.28 | 65.8% |
+| | 5 | 4.94 | 2.68 | 5.75 | 2.99 | 79.8% |
+| | 5 plus arm mean | 4.88 | 2.57 | 5.75 | 2.99 | 79.8% |
+| | 5 plus sensitivity | 4.93 | 2.54 | 5.75 | 2.95 | 79.2% |
+| | 5 plus shrunk sensitivity | 4.93 | 2.59 | 5.74 | 2.96 | 79.4% |
+| Narrow | 20 | 5.20 | 2.52 | 6.02 | 3.09 | 75.8% |
+| | 5 | 4.92 | 2.67 | 5.72 | 2.99 | 80.0% |
+| | 5 plus arm mean | 4.85 | 2.56 | 5.71 | 2.98 | 80.1% |
+| | 5 plus sensitivity | 4.90 | 2.54 | 5.71 | 2.94 | 79.4% |
+| | 5 plus shrunk sensitivity | 4.90 | 2.58 | 5.70 | 2.95 | 79.7% |
+
+**The main advantage came from limiting the influence of long follow-up when fitting patient differences.** Adding the arm mean largely recovered the original accuracy of the average effect. In the curved regression it reduced average-effect RMSE from 2.50 to 2.39 under randomization and from 2.85 to 2.73 under selection. For each regression, omitting one parameter draw at a time preserved the advantage of this correction over the higher weight limit for patient effects, arm outcomes and calibration in all 24 comparisons. For the average effect, 23 omissions out of 24 favored this correction over the lower limit alone, and 23 favored the original higher limit over this correction.
+
+Estimating a more detailed sensitivity offered little additional benefit. None of the changes fixed censoring that depended on an unmeasured common cause. The curved regression's ATE error remained 6.31 points under every option in that condition. The narrow and curved regressions isolate the behavior of the working response. They do not establish how the full hybrid estimator will react to that change.
