@@ -67,6 +67,66 @@ For an additional challenge, insert all the statements in each patient's otherwi
 
 The 192 statements formed 48 clean groups with four alternatives each. Most other statements had no alternative. I restricted the covariance calculation to statements with at least one apparent alternative in the context. The neural, lexical and document timing features continue to use the entire history. This retained 668 statements, including 476 from the original charts. The squared correlation with the best record-based estimates increased from .002 to .987. Requiring three alternatives counting the statement itself gave the same result on this cohort. I chose two, the weaker requirement, for the additional checks. This is model development on the first cohort. The use of recurring alternative reports is a substantive assumption.
 
+The same measurement comparison over all six development cohorts gave .986 to .999 with the alternative restriction, .003 to .007 from the default reader alone, and essentially zero for the restricted reader when we rewrote every observation. The lower numbers concern the eight circumstances inserted into the history. The default reader was developed to extract evidence in the underlying oncology history. It can be useful for other tasks in the same chart.
+
+### What if the chart contains hundreds of unrelated sentences?
+
+The [separate fragment experiment](pfn_estimator_fragments_2026-12-19.md) tests wording around a recurring observation. A different problem arises if an entirely new description appears beside hundreds of other statements. A language model can match enough of them by accident to distort even a good measurement.
+
+Among the six oncology cohorts the median patient had 721 to 818 distinct short statements. We used all of them. The clinical history was fixed for each pair of query patients, and we changed how the inserted observations were described. Across these tests the **context scores** use the exact recurring statements. For a **new patient**, we allow soft matches for unfamiliar statements, using the frozen language model. The procedure is deliberately asymmetric. It is much cheaper than embedding every statement from the training study. This creates an additional risk of a shift in measurement between context and query.
+
+We tried four restrictions on a match. Only the eight nearest proposals compete for a new statement. A statement can be unrelated to every proposal. If a question already has a literal answer, the soft procedure cannot add an alternative to that group. For the remaining questions total presence is capped at one. The categorical grouping is estimated from context, and can be wrong. On the first development cohort, even the answer restriction and group cap alone improved the familiar score from .816 to .976 at the ordinary similarity setting.
+
+We also tested whether neighboring statements in the same document helped. Let $D$ be the number of documents in the context, $C_j$ the number containing phrase $j$, and $C_{jk}$ the number containing both phrases. Store this affinity for distinct phrases and zero for identical ones.
+
+$$
+ B_{jk}=\operatorname{clip}\left(\log\frac{12+C_{jk}}{12+C_j C_k/D},-\log 6,\log 6\right).
+$$
+
+For a new clause $s$ the initial match score for a proposed phrase $j$ is $32(\cos(s,j)-0.55)$ in the centered embedding space. Include an unmatched option with score zero. A softmax gives probabilities $p_{sj}$, with literal reports treated as certain. For each proposed match, add a correction
+
+$$
+ \operatorname{clip}\left(\frac{4 \sum_{r\ne s}\sum_k p_{rk}B_{kj}}{\sqrt{\max(1,\sum_{r\ne s}\sum_k p_{rk})}},-4,4\right).
+$$
+
+Only statements $r$ in the same note contribute. A clause cannot reinforce its own guesses. We then recompute soft assignments once. This heuristic can learn a writing convention as easily as a clinical association. We chose the numbers governing this update after checking a range on the ovarian development cases. The other cohorts share the same set of inserted statements. All six remain development data.
+
+### What transferred?
+
+The six-cohort average of squared correlations with the conditional state is below. All methods use the same discovered report groups. The encoder names refer to the Qwen3 Embedding family. The first two columns are the comparison to the best prediction from those reports alone. The last column compares with the underlying simulated state on the new phrasing. The average information about that state in the observed reports was about .646.
+
+| New patient matching method | Usual | Changed | Changed, against underlying state |
+|---|---:|---:|---:|
+| Literal matches | .993 | .000 | .000 |
+| 0.6B, statement alone | .958 | .335 | .220 |
+| 0.6B, with neighbors | .967 | .448 | .294 |
+| 8B, statement alone | .974 | .665 | .437 |
+| 8B, with neighbors | .977 | .758 | .496 |
+
+The 8B encoder with neighbors did preserve orientation after the change. Its mean signed correlation with the conditional state was .864. This is a result for a particular set of written statements and surrounding notes. Changing the terminology of the questions, creating a new report format, or removing repeated observations could have different consequences.
+
+## Did better measurement lead to better treatment predictions?
+
+The treatment scenarios include zero and constant effects, a single modifier, products of two or three modifiers, and a combination with shared prognosis. The scoring target is the arm mean conditional on all relevant recorded observations. A patient's actual state can remain uncertain. The model receives context features, assigned treatments and factual responses only. We score the same 512 query patients under the two writing conditions. The results are the percentage reduction in squared error for within-study differences in patient benefit, relative to giving everyone one effect.
+
+| Development data and measured features | Binary | Continuous | RMST |
+|---|---:|---:|---:|
+| Vignettes only, familiar statements | 69.2 | 90.0 | 66.4 |
+| Vignettes only, changed, literal matches | 0 | 0 | 0 |
+| Vignettes only, changed, 0.6B | 26.6 | 31.2 | 27.0 |
+| Vignettes only, changed, 8B | 50.4 | 61.6 | 49.2 |
+| Whole charts, familiar, literal matches | 60.7 | 89.9 | 66.4 |
+| Whole charts, changed, literal matches | −.05 | −.01 | −.06 |
+| Whole charts, changed, 0.6B with neighbors | 26.8 | 27.1 | 25.0 |
+| Whole charts, changed, 8B, statement alone | 35.5 | 43.9 | 36.5 |
+| Whole charts, changed, 8B with neighbors | 41.9 | 55.4 | 44.9 |
+
+The first four rows use only the discovered measurements in 144 studies per endpoint over twelve populations with both randomized and observational assignments. The last five use the same type of measurements in 36 studies per endpoint over six different populations with observational assignment. Their absolute numbers are not a paired comparison of the effect of longer notes. Within each panel, comparisons across wording and matching use identical treatments, outcomes and target patients.
+
+In the whole-chart test with changed wording, the larger encoder with neighbors gave average-effect RMSEs of 2.50 percentage points for binary outcomes, .10 noise units for continuous outcomes and 1.75 percentage points of the RMST horizon. Using the default chart features alone gave 3.56, .17 and 3.02. Combining those default features with the discovered measurements yielded 2.54, .11 and 1.84 and personalization gains of 37.2%, 54.3% and 42.7%. In this test the mechanism uses only the inserted observations. Extra text can be a distraction.
+
+These exercises show the value of organizing repeated descriptions and interpreting a change of wording. Finding naturally occurring clinical measurements remains an open question. The [learned reader comparison](pfn_estimator_new_patients_2026-12-19.md) supplies no inventory of recurring questions or written descriptions of the target features.
+
 ## Reproduction
 
 For use, see the [prediction guide](../scripts/estimator_lab/README.md). The main prediction option `--report-factors` looks for recurring alternatives and retains ordinary text features. `--report-encoder PATH` adds matching in language space and can be expensive on long histories. The separate `--word-factors` approach can group positive mentions even if no explicit alternatives are recorded. Both can learn aspects of documentation that have no connection to disease. These are optional development variants. The [independent comparison](pfn_estimator_confirmation_2026-12-18.md) uses its own declared information sets.
@@ -82,11 +142,27 @@ python -m scripts.estimator_lab.writing_dev lab/prose/adjust.csv 3 4 5 0
 python -m scripts.estimator_lab.writing_pairs lab/prose/paired.csv {6..17} --models small
 python -m scripts.estimator_lab.writing_pairs lab/prose/bridge.csv {6..17} --models small --styles 1 .97 --only --link
 python -m scripts.estimator_lab.writing_pairs lab/prose/smaller.csv {6..17} --models small --n 1280 --link --only
-python -m scripts.estimator_lab.report_inputs lab/release lab/report_whole 3 0 4 1 5 2 --whole --all-statements
+python -m scripts.estimator_lab.report_inputs research_models/study_effects lab/report_whole 3 0 4 1 5 2 --whole --all-statements
 python -m scripts.estimator_lab.report_inventory 3 0 4 1 5 2
 python -m scripts.estimator_lab.reports_local 3
 python -m scripts.estimator_lab.report_replay 3 0 4 1 5 2
-python -m pytest -q tests/test_estimator_phrase_groups.py tests/test_estimator_narratives.py tests/test_estimator_reader.py
+python -m scripts.estimator_lab.writing_pairs lab/prose/large.csv {6..17} --models large --styles .5 .88 1 --only --link
+python -m scripts.estimator_lab.report_inputs research_models/study_effects lab/report_plain {6..17} --encoders small large
+python -m scripts.estimator_lab.narrative_language 3 0 4 1 5 2
+python -m scripts.estimator_lab.narrative_neighbors 3 0 4 1 5 2
+p=lab/narrative_language
+python -m scripts.estimator_lab.narrative_language 3 0 4 1 5 2 --encoder "$QWEN"
+python -m scripts.estimator_lab.narrative_language 3 0 4 1 5 2 --encoder "$QWEN8" --mode large
+python -m scripts.estimator_lab.background_language "$p/quick.csv" 3
+python -m scripts.estimator_lab.language_context "$p/ctx_first.csv" 3 --cutoffs .55 .45 .65
+python -m scripts.estimator_lab.language_context "$p/small.csv" 3 0 4 1 5 2 --strength 0 4 --features "$p/values"
+python -m scripts.estimator_lab.language_context "$p/large.csv" 3 0 4 1 5 2 --strength 0 4 --mode large --features "$p/values8"
+w=research_models/study_effects/regression.npz
+python -m scripts.estimator_lab.report_panel research_models/study_effects {6..17} --model "$w" --out lab/report_final
+python -m scripts.estimator_lab.report_panel research_models/study_effects {0..5} --whole --root lab/alternatives --model "$w" --out lab/whole_final
+python -m scripts.estimator_lab.report_panel research_models/study_effects {0..5} --whole --root lab/alternatives --model "$w" --out lab/whole_context --neighbors small
+python -m scripts.estimator_lab.report_panel research_models/study_effects {0..5} --whole --root lab/alternatives --model "$w" --out lab/whole_big --neighbors large
+python -m pytest -q tests/test_estimator_phrase_groups.py tests/test_estimator_narratives.py tests/test_estimator_neighbors.py tests/test_estimator_reader.py
 ~~~
 
 The replay step verifies that the context vocabulary reproduces the full reader output before selecting alternatives. The patient-level matrices, vocabulary and sentence vectors are private to the experiment.

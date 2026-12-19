@@ -4,6 +4,8 @@ This is a research model on the estimator lab branch. It takes a cohort with tre
 
 The model has a learned text encoder, a study-specific vocabulary, statistical outcome and treatment regressions, interaction searches, and a neural network that learns to combine the estimates across studies. Regression and feature discovery run when a study is supplied. That step can take appreciable CPU time. No gradient update, cloud service or external language model is required for ordinary prediction.
 
+Two [research bundles](../../research_models) accept the same files. The command detects the model from its manifest. The default below uses a hybrid reader with a shared encoder, study-specific word patterns and visit timing. To use the [learned reader](../../research_models/learned_history/README.md), set `model=research_models/learned_history` instead. It uses a full-note neural network and a local vocabulary whose usefulness is learned across studies. Both use the same treatment regressions. Additional reader options further down this page apply to the hybrid bundle.
+
 ## Run a complete example
 
 Use the repository environment from the checkout root. Python 3.12 or 3.13 and the dependencies in [pyproject.toml](../../pyproject.toml) are required. The optional plots use matplotlib. The command below creates a new directory, with input files for 4,096 fictional study patients and 16 new patients. Use a fresh directory to repeat it.

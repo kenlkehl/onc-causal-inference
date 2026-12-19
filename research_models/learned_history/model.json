@@ -1,0 +1,13 @@
+{
+  "format": "learned_history_v1",
+  "local_rank": 64,
+  "power": 2.0,
+  "sha256": {
+    "basis.npz": "53be0eb10f75645b098dfdb75524fbd99bf402345b35d14619afad56f0a4cb41",
+    "reference.npz": "58de9ac01026545aa5b4d74789c15c50b238de86d301439ac3e788b05cf0dd2e",
+    "regression.npz": "7ebceb89c071a2d8c696c8f1a874d084c7f185c784337a6bb74052e3e62c9137",
+    "sequence.pt": "816015f0adb95d0b90ed12673fab20d634a5fb3a60d7a6fa819953f96dd3f8c5",
+    "tokenizer.json": "ae56bd8be1f89b5d195017784ef51b13f826e9dc2819042f8dd9c4d17cc55d71",
+    "utility.pt": "766b5813e58fdddde2c5f35b14073f6ae4c1aa455a079eb13c1669c32f92d20d"
+  }
+}

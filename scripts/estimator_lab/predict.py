@@ -94,7 +94,27 @@ def study(a):
         embedded=a.embedded,
         order_repeats=getattr(a, "order_repeats", None),
     )
-    model = Estimator.load(a.model, device=a.device, with_text="notes" in data)
+    spec = json.loads((Path(a.model) / "model.json").read_text())
+    learned = spec.get("format") == "learned_history_v1"
+    if learned:
+        from oci.note_learning.inference import load
+
+        extras = (
+            "learn_numbers",
+            "local_vocabulary",
+            "word_factors",
+            "report_context",
+            "report_fragments",
+            "report_factors",
+            "report_encoder",
+            "group_phrases",
+            "language_model",
+        )
+        if any(getattr(a, k, None) for k in extras):
+            raise ValueError("additional text modes require the hybrid study_effects reader")
+        model = load(a.model, device=a.device)
+    else:
+        model = Estimator.load(a.model, device=a.device, with_text="notes" in data)
     if getattr(a, "learn_numbers", False):
         model = model.with_quantities()
     if getattr(a, "local_vocabulary", False):
@@ -159,15 +179,22 @@ def study(a):
     if "embedding" in prediction:
         summary["embedding"] = prediction["embedding"]
     if "notes" in data:
-        summary["text"] = {
-            name: prediction[name]
-            for name in (
+        text_fields = (
+            ("reader", "shared_columns", "local_contexts", "local_status", "local_method")
+            if learned
+            else (
                 "neural_columns",
-                "local_columns",
                 "timing_columns",
                 "semantic_columns",
                 "factor_columns",
                 "numeric_columns",
+            )
+        )
+        summary["text"] = {
+            name: prediction[name]
+            for name in (
+                *text_fields,
+                "local_columns",
                 "missing_histories",
                 "missing_query_histories",
             )
