@@ -19,7 +19,7 @@ class StudySpace:
 
     @classmethod
     @torch.no_grad()
-    def fit(cls, model, x, units, *, rank=128, seed=66503):
+    def fit(cls, model, x, units, *, rank=128, seed=66503, reference=None):
         if rank < 1 or rank >= len(x):
             raise ValueError("rank must be smaller than the number of context patients")
         if units.min() < 0 or units.max() >= model.config.vocab:
@@ -27,7 +27,7 @@ class StudySpace:
         active = (x[:, :, 0] > 0).any(1)
         if active.sum() <= rank:
             raise ValueError("too few complete records")
-        read = FittedLanguage.fit(model, x[active], units)
+        read = FittedLanguage.fit(model, x[active], units, reference)
         measurements = read.transform(x[active])
         center = measurements.mean(0)
         values = measurements - center

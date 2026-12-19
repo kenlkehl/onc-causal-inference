@@ -22,7 +22,24 @@ def run(a):
     model = Similarity(SimilarityConfig(**file["info"]["config"]))
     model.load_state_dict(file["weights"], strict=True)
     model.to(device).eval()
-    version = hashlib.sha256(a.weights.read_bytes() + str(a.rank).encode()).hexdigest()
+    if model.config.novelty != (a.background is not None):
+        raise ValueError("supply exactly the required background")
+    if a.empirical:
+        if not model.config.novelty:
+            raise ValueError("missing language reference")
+        with torch.no_grad():
+            model.block[-1].weight.zero_()
+            model.block[-1].bias.copy_(torch.tensor([0.0, 1.0, 0.0, 0.0], device=device))
+    if model.config.novelty:
+        from .population_prior import load as read_reference
+
+        meta = file["info"]
+        prior, version = read_reference(a.background, meta["controls"]["fit"], meta["tokenizer"])
+        if version != meta["background_sha"]:
+            raise ValueError("wrong language reference")
+    version = hashlib.sha256(
+        a.weights.read_bytes() + str(a.rank).encode() + (b"empirical" if a.empirical else b"")
+    ).hexdigest()
     for group in a.groups:
         cohorts = split(a.root, group)
         out = a.out / group
@@ -56,7 +73,10 @@ def run(a):
                         raise ValueError("changed reader settings")
                     np.testing.assert_array_equal(f["rows"], rows)
                 continue
-            fit = StudySpace.fit(model, values[:4096], parts, rank=a.rank)
+            ref = None
+            if model.config.novelty:
+                ref = torch.as_tensor(prior.stats(parts.cpu().numpy()), device=device)
+            fit = StudySpace.fit(model, values[:4096], parts, rank=a.rank, reference=ref)
             features = fit.apply(values).cpu().numpy()
             plain = fit.apply(values, rotated=False).cpu().numpy()
             data = {"learned_similarity": features, "learned_plain": plain}
@@ -81,6 +101,8 @@ if __name__ == "__main__":
     p.add_argument("--rank", type=int, default=128)
     p.add_argument("--shared", type=Path)
     p.add_argument("--device", default="cuda")
+    p.add_argument("--background", type=Path)
+    p.add_argument("--empirical", action="store_true")
     p.add_argument(
         "--groups", nargs="+", choices=["develop", "indirect"], default=["develop", "indirect"]
     )

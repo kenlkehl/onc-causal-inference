@@ -61,6 +61,7 @@ class SimilarityConfig:
     dim: int = 48
     identity: bool = False
     dropout: float = 0.1
+    novelty: bool = False
 
     def __post_init__(self):
         if self.vocab < 3 or self.dim < 4 or not 0 <= self.dropout < 1:
@@ -79,7 +80,7 @@ class Similarity(nn.Module):
             self.tokens = nn.Embedding(c.vocab, d, padding_idx=0)
             extra = d
         self.block = nn.Sequential(
-            nn.Linear(2 * BINS + 1 + extra, d),
+            nn.Linear(2 * BINS + 1 + extra + 3 * int(c.novelty), d),
             nn.SiLU(),
             nn.Dropout(c.dropout),
             nn.Linear(d, d),
@@ -91,13 +92,14 @@ class Similarity(nn.Module):
             self.block[-1].bias.copy_(torch.tensor([0.0, 1.0, 0.0, 0.0]))
 
     def forward(self, profile, units, active):
+        base = profile[:, -1] if self.config.novelty else 0.0
         if self.config.identity:
             words = self.tokens(units)
             emb = words.sum(1) / units.ne(0).sum(1, keepdim=True).clamp_min(1).sqrt()
             profile = torch.cat((profile, emb), 1)
         u = self.block(profile).float()
         s = F.normalize(u[:, 1:], dim=1, eps=1.0e-5)
-        log_weight = u[:, 0].clamp(-10.0, 10.0)
+        log_weight = u[:, 0].clamp(-10.0, 10.0) + base
         # Work in log space. A term constant in context cannot supply
         # information. Always use the same weights on new patients.
         offset = log_weight.masked_fill(~active, -1.0e5).logsumexp(0)
@@ -128,7 +130,7 @@ class Statistics:
     active: torch.Tensor
 
     @classmethod
-    def fit(cls, train, units):
+    def fit(cls, train, units, reference=None):
         if (
             train.ndim != 3
             or train.size(2) != 2
@@ -152,6 +154,19 @@ class Statistics:
         shape = histogram(x[:, :, 0], torch.ones_like(hit), 4.0)
         time = histogram(x[:, :, 1], hit, 2.5)
         profile = torch.cat([shape, time, length], 1)
+        if reference is not None:
+            if (
+                reference.shape != (len(units), 2)
+                or not torch.isfinite(reference).all()
+                or reference.min() < 0
+            ):
+                raise ValueError("invalid background statistics")
+            mean, spread = reference.unbind(-1)
+            logvar = (spread + 0.01).log()
+            contrast = (variance[:, 0] + 0.001).log() - logvar
+            profile = torch.cat(
+                [profile, mean[:, None], logvar[:, None], contrast[:, None]], dim=-1
+            )
         return cls(mu, loc, scale, profile, active)
 
     def apply(self, raw):
@@ -168,10 +183,12 @@ class FittedLanguage:
 
     @classmethod
     @torch.no_grad()
-    def fit(cls, model, train, units):
+    def fit(cls, model, train, units, reference=None):
         if model.training:
             raise ValueError("need a frozen language model")
-        stats = Statistics.fit(train, units)
+        if model.config.novelty != (reference is not None):
+            raise ValueError("the reference must match this fitted network")
+        stats = Statistics.fit(train, units, reference)
         w = model(stats.profile, units, stats.active)
         return cls(stats, w)
 

@@ -72,6 +72,7 @@ def load(a):
     validation = []
     seen = []
     token = None
+    background_sha = None
     start = time.monotonic()
     for i in sources:
         key, eligible = aux[i]
@@ -102,7 +103,16 @@ def load(a):
         targets = trial_targets(torch.from_numpy(assignment[loc]), torch.from_numpy(y[loc]), yref)
         # Histories from normalization patients contribute to the
         # within-site vocabulary, but their labels never enter a batch.
-        stats = Statistics.fit(raw, units)
+        reference = None
+        if a.background is not None:
+            from .population_prior import load as read_reference
+
+            baseline, version = read_reference(a.background, a.fit, token, index=i)
+            if background_sha is not None and background_sha != version:
+                raise ValueError("background changed")
+            background_sha = version
+            reference = torch.as_tensor(baseline.stats(units.cpu().numpy()), device=a.device)
+        stats = Statistics.fit(raw, units, reference)
         retained = torch.as_tensor(keep, device=a.device)
         x = stats.apply(raw).to(torch.float16).index_select(0, retained).contiguous()
         panel = Group(x, stats.profile, units, stats.active, targets.to(a.device))
@@ -123,6 +133,7 @@ def load(a):
         "training": sum(len(s.x) for s in train),
         "valid": sum(len(s.x) for s in validation),
         "reference": len(norm),
+        "background_sha": background_sha,
     }
     return train, validation, spec
 
@@ -162,7 +173,9 @@ def run(a):
     start = time.monotonic()
     tr, va, spec = load(a)
     a.out.mkdir(parents=True, exist_ok=False)
-    model = Similarity(SimilarityConfig(spec["vocab"], a.dim, a.identity, a.dropout)).to(a.device)
+    model = Similarity(
+        SimilarityConfig(spec["vocab"], a.dim, a.identity, a.dropout, a.background is not None)
+    ).to(a.device)
     print("design", spec, "parameters", sum(p.numel() for p in model.parameters()), flush=True)
     optimizer = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=0.025, fused=cuda)
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, a.steps, eta_min=a.lr * 0.1)
@@ -222,6 +235,7 @@ if __name__ == "__main__":
     p.add_argument("--fit", nargs="+", type=int, default=list(range(16)))
     p.add_argument("--hold", nargs="+", type=int, default=list(range(16, 21)))
     p.add_argument("--identity", action="store_true")
+    p.add_argument("--background", type=Path)
     p.add_argument("--dropout", type=float, default=0.1)
     p.add_argument("--lr", type=float, default=0.002)
     for k, v in {
