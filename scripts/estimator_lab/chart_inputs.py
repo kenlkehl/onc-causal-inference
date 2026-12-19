@@ -19,6 +19,27 @@ from .chart_check import N, records, rng
 from .coverage import remove_summary
 from .text_inputs import read_records
 
+# Fixed Qwen3-Embedding-0.6B snapshot used in the predeclared comparison.
+LANGUAGE = {
+    "config.json": "b5bf1f51fc45be473a54718cef92448d90a1be001bf9b9a44b8c7f10a19feaa9",
+    "tokenizer_config.json": "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0",
+    "model.safetensors": "0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd",
+    "tokenizer.json": "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a",
+    "merges.txt": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
+    "vocab.json": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
+}
+
+
+def language_settings(a):
+    files = {}
+    for name in LANGUAGE:
+        with (a.encoder / name).open("rb") as f:
+            files[name] = hashlib.file_digest(f, "sha256").hexdigest()
+    return {"sha256": files, "batch": a.batch, "threshold": a.threshold, "expanded": a.expanded}
+
+
+DEFAULT_LANGUAGE = {"sha256": LANGUAGE, "batch": 96, "threshold": 0.34, "expanded": False}
+
 
 def load_notes(root, corpus, i, short=False):
     key, ids = records(root, i)
@@ -50,6 +71,9 @@ def build(a):
         torch.cuda.set_per_process_memory_fraction(0.18)
     model = Estimator.load(a.bundle, device="cpu")
     digest = hashlib.sha256((a.bundle / "model.json").read_bytes()).hexdigest()
+    language = language_settings(a) if a.encoder else None
+    if any(i >= 0 for i in a.groups) and a.encoder and language != DEFAULT_LANGUAGE:
+        raise ValueError("unregistered language settings")
     if a.encoder:
         model = model.with_language_model(
             a.encoder, device=a.device, batch=a.batch, threshold=a.threshold, expanded=a.expanded
@@ -88,6 +112,7 @@ def build(a):
             "mode": label,
             "short": a.short,
             "language_model": bool(a.encoder),
+            "language_settings": language,
             "expanded": a.expanded,
             "threshold": a.threshold,
         }

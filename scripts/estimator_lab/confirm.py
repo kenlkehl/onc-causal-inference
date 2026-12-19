@@ -15,6 +15,7 @@ from collections import Counter
 from pathlib import Path
 
 from . import chart_check, external
+from .chart_inputs import DEFAULT_LANGUAGE
 from .confirm_models import (
     BASE,
     Previous,
@@ -44,6 +45,8 @@ def implementation():
             "confirm_models",
             "external",
             "metrics",
+            "development",
+            "notes_panel",
             "history",
             "text_inputs",
             "coverage",
@@ -73,6 +76,7 @@ def configuration(a):
         "source": implementation(),
         "clinical": list(CLINICAL),
         "views": list(VIEWS),
+        "language": DEFAULT_LANGUAGE,
         "external": external.BLOCKS,
         "check": list(CHECK),
     }
@@ -102,6 +106,8 @@ def verify_features(src, key, conf, views):
             or info["sha256"] != digest(root / (name + ".npz"))
         ):
             raise ValueError("a chart representation changed")
+        if name == "semantic" and info.get("language_settings") != conf["language"]:
+            raise ValueError("different language checkpoint or reading settings")
         if info["language_model"] != (name == "semantic") or info["short"] != (name == "short"):
             raise ValueError("wrong measurement condition")
 
