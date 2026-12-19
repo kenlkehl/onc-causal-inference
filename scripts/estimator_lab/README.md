@@ -1,0 +1,84 @@
+# Predict two potential outcome means from an observed study
+
+This is a research model on the estimator lab branch. It takes a cohort with treatments and observed outcomes and predicts for new patients in the same study. It can use just dated notes. Adding structured variables and repeated vector measurements is optional. It needs no clinical concept list or disease-specific prompt.
+
+The model has a learned text encoder, a study-specific vocabulary, statistical outcome and treatment regressions, interaction searches, and a neural network that learns to combine the estimates across studies. Regression and feature discovery run when a study is supplied. That step can take appreciable CPU time. No gradient update, cloud service or external language model is required for ordinary prediction.
+
+## Run a complete example
+
+Use the repository environment from the checkout root. Python 3.12 or 3.13 and the dependencies in [pyproject.toml](../../pyproject.toml) are required. The optional plots use matplotlib. The command below creates a new directory, with input files for 4,096 fictional study patients and 16 new patients. Use a fresh directory to repeat it.
+
+~~~bash
+export OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1
+model=research_models/study_effects
+run=artifacts/text_study_example
+
+python -m scripts.estimator_lab.example "$run"
+python -m scripts.estimator_lab.predict "$model" \
+  "$run/context.jsonl" "$run/query.jsonl" "$run/predictions.json" \
+  --endpoint binary
+python -m scripts.estimator_lab.example "$run" --check "$run/predictions.json"
+~~~
+
+The example deliberately repeats simple phrases. Three findings together influence the benefit. Another variable influences both treatment choice and prognosis. The last command reads the known answer for the demonstration after prediction. The predictor has access only to the two input files and the fitted model. Example results illustrate the interface. Use the separate transfer study for performance assessment.
+
+## Prepare a study
+
+Use JSON Lines with a different string identifier on each row. An identifier cannot occur in both files. The order of query patients is preserved in the output. Each person supplies only the information available at a common treatment decision. For a note on the decision date, check that the text was available **before** treatment. The software rejects positive offsets and cannot detect future facts recorded at an earlier date.
+
+A short example of one row from an observational study follows.
+
+~~~json
+{"id":"A14","treatment":1,"y":0,"x":[62,null,1],"notes":[{"day_from_index":-12,"text":"The focus is round. The measured size is stable."}]}
+~~~
+
+A new patient supplies measurements without an outcome or treatment.
+
+~~~json
+{"id":"B22","x":[58,4.1,0],"notes":[{"day_from_index":-6,"text":"Scan shows a narrow signal. Focus is oval."}]}
+~~~
+
+Supply at least one of the following on **every** row in both files.
+
+* `notes` contains an array of objects, each with `day_from_index` and `text`. A negative day denotes how far before the decision the document was available. Use `null` or an empty array for a missing history. The reader learns generic patterns from earlier histories and discovers additional vocabulary and documentation types in this study. It needs nonempty context histories to fit. No LLM request leaves the machine.
+* `x` contains numeric table values in the same positions, scales and coding for every patient. Use `null` for missing values. Omit the field entirely for a text-only study. When the last D columns represent one dense embedding, supply `--embedded D` to try separating hidden directions and to enable additional projections. This option uses the supplied embedding dimensions. Text learned by the internal reader is handled separately.
+* `streams` contains a single record, for example `{"days":[-18,-3],"values":[[0.6,-0.2],[0.4,0.1]]}`. Each vector must have the same width and meaning across patients and visits. Use `null` for a missing stream. The model needs multiple context patients with repeated observations. It fits a common transformation on context only. Choose from `--summaries last mean change` for this input. The default is the last observation. Change needs at least two distinct dates. See [the timing experiment](../../docs/pfn_estimator_temporal_2026-12-18.md) for assumptions.
+
+Supply treatment as the number 0 or 1 for each context patient. A minimum of five patients per arm is a software condition. Useful precision can require thousands, and larger samples cannot compensate for absent overlap or omitted clinical information.
+
+| Endpoint | Context responses | Meaning of the two estimates |
+|---|---|---|
+| `--endpoint binary` | `y` is 0 or 1 | Probability of the event |
+| `--endpoint continuous` | `y` is a finite number | Expected value in its original units |
+| `--endpoint rmst --horizon 730` | `y` is observed follow-up, `event` is 1 for the event and 0 for censoring | Expected time free of the event up to 730 time units |
+
+The survival horizon must be positive and in the same time units as follow-up. The estimator truncates later follow-up at the horizon. It can decline to report results when the horizon lacks support. Its censoring correction uses working models and regularized inverse weights. The resulting prediction is a restricted mean. It cannot be read as a hazard ratio or a survival curve.
+
+## Interpret the file
+
+Each patient receives `mu0`, `mu1` and `cate = mu1 - mu0`. The separate `ate` is the mean difference for the **query patients**. A positive number always means a higher expected outcome on treatment 1. Whether that is beneficial depends on the outcome. A binary estimate of 0.04 is four percentage points. The file contains point predictions. It has no uncertainty guarantee for an individual patient.
+
+The output includes arm sizes and counts of learned features and missing histories. It is created with private permissions and will not replace an existing file. Both inputs and outputs can be sensitive. Keep them in an appropriate local research environment. Use trusted weights. The loader checks component digests against the local manifest, which provides a consistency check for the files.
+
+The optional sentence reader uses a locally installed [Qwen3-Embedding-0.6B](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B) directory via `--language-model PATH`. It replaces study-specific word contrasts with semantic neighborhoods. It retains the numerical, neural and timing inputs. Use `--device cuda` for CUDA inference if available. The model loads locally with downloads and remote code disabled. The default path runs on CPU.
+
+## Use Python
+
+~~~python
+from oci.estimator_lab.api import Estimator
+
+model = Estimator.load("research_models/study_effects")
+result = model.predict(
+    treatment=assignment, y=observed_response, endpoint="binary",
+    notes=context_histories, query_notes=new_histories,
+    diagnostics=True,
+)
+~~~
+
+Each history is a list of dated note dictionaries. Numeric and repeated inputs use `x` and `query_x`, or `streams` and `query_streams`. For survival also pass `event` and `horizon`. The caller is responsible for patient identity and for separating the context and query in this lower-level interface. Score a batch of new patients in a single call to share the context fit.
+
+## What permits a causal interpretation?
+
+The treatment versions, decision time, outcome and follow-up definition must be coherent. Comparing the two estimates causally requires exchangeability after measuring baseline characteristics, treatment support and consistency, with additional follow-up assumptions for survival. These conditions can fail even if a predictor fits the observed outcomes extremely well. The [measurement example](../../docs/pfn_estimator_measurement_2026-12-18.md) illustrates this with exact probabilities.
+
+The model was developed with synthetic histories and observational simulations. It is experimental and has no clinical validation. For the training design see [factual-response learning](../../docs/pfn_estimator_training_2026-12-18.md) and [learning from notes](../../docs/pfn_estimator_note_reader_2026-12-18.md).
