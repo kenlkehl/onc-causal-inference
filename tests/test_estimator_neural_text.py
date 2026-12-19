@@ -47,6 +47,13 @@ def test_views_never_share_a_note_or_patient():
 
 def test_every_input_token_is_used_once_and_no_future_data():
     t, _docs, data, m = small()
+    subset = data.subset([3, 0, 1])
+    np.testing.assert_array_equal(np.diff(subset.patient), [1, 0, 1])
+    np.testing.assert_array_equal(
+        subset.tokens, np.r_[data.tokens[data.ptr[-2] :], data.tokens[: data.ptr[1]]]
+    )
+    with pytest.raises(ValueError):
+        data.subset([1, 1])
     j, k, patient = data.windows(12)
     w, days = data.take(j, k, 12)
     np.testing.assert_array_equal(w[w != 0], data.tokens)

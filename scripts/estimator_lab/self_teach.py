@@ -21,6 +21,22 @@ def populations(a):
     root = a.data
     digest = hashlib.sha256((root / "tokenizer.json").read_bytes()).hexdigest()
     vocab = read_tokenizer(root / "tokenizer.json").get_vocab_size()
+    if a.adapt is not None:
+        if a.parent is None or a.subset or a.pilot:
+            raise ValueError("need an auxiliary reader as starting weights")
+        key, ix = split(a.root, a.group)[a.adapt]
+        dataset, rows = Histories.load(root / a.group / key, digest, a.group)
+        order = np.argsort(rows)
+        tr = order[np.searchsorted(rows[order], ix[:4096])]
+        np.testing.assert_array_equal(rows[tr], ix[:4096])
+        part = dataset.subset(tr)
+        elig = np.random.default_rng(78302).permutation(np.flatnonzero(np.diff(part.patient) >= 2))
+        held = max(round(0.08 * len(elig)), a.batch)
+        if held + a.batch > len(elig):
+            raise ValueError("not enough training notes")
+        return digest, vocab, [(key, part, elig[held:], elig[:held])]
+    if a.parent is not None:
+        raise ValueError("use --adapt for context-specific study updates")
     expected = split(a.root, "auxiliary")
     if a.subset:
         expected = [v for v in expected if v[0] in a.subset]
@@ -131,10 +147,18 @@ def run(a):
     sha, vocab, samples = populations(a)
     settings = Settings(vocab, a.dim, a.width, a.layers, a.heads, a.length, a.dropout)
     module = SelfSupervision(settings).to(device)
+    parent = None
+    if a.parent is not None:
+        weights = torch.load(a.parent, map_location="cpu", weights_only=True)
+        if weights["tokenizer"] != sha or weights["settings"] != dataclasses.asdict(settings):
+            raise ValueError("different vocabulary or architecture")
+        module.reader.load_state_dict(weights["reader"], strict=True)
+        parent = hashlib.sha256(a.parent.read_bytes()).hexdigest()
     counts = [(name, len(train), len(valid)) for name, _, train, valid in samples]
     directions = sum(p.numel() for p in module.reader.parameters())
     meta = {
         "vocab": sha,
+        "parent": parent,
         "train": sum(m for _, m, n in counts),
         "held": sum(n for _, m, n in counts),
         "settings": dataclasses.asdict(settings),
@@ -238,6 +262,9 @@ if __name__ == "__main__":
     p.add_argument("--device", default="cuda")
     p.add_argument("--eager", action="store_true")
     p.add_argument("--subset", nargs="+")
+    p.add_argument("--parent", type=Path)
+    p.add_argument("--group", choices=("develop", "indirect"), default="develop")
+    p.add_argument("--adapt", type=int, choices=range(6))
     p.add_argument("--validate-start", action="store_true")
     for key, default in {
         "seed": 41127,

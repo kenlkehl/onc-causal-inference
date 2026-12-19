@@ -22,6 +22,7 @@ from .confirm_models import digest
 from .history import DEVELOP
 from .metrics import fingerprint, score, summary
 from .remainder_panel import remainder
+from .score_information import explained, gram_matrix
 
 REFERENCE = {"develop": "large+pairs+visits", "indirect": "remaining"}
 
@@ -36,7 +37,10 @@ def inputs(i, group, path, extra=None):
         np.testing.assert_array_equal(f["rows"], original["rows"])
         if str(f["group"]) != group:
             raise ValueError("wrong reading condition")
-        for k in ("pooled", "projected"):
+        keys = [k for k in f.files if k in ("pooled", "projected") or k.startswith("learned_")]
+        if not keys:
+            raise ValueError("empty learned representation")
+        for k in keys:
             x = f[k]
             if len(x) != len(y) or not np.isfinite(x).all():
                 raise ValueError("unexpected neural features")
@@ -77,6 +81,7 @@ def evaluate(i, group, a):
                 raise ValueError("unexpected model")
             continue
         rows = []
+        gram = None
         for ex in studies(i, reader=lambda j: data, views=(view,)):
             # When a comparator has already run, reuse its exact checked
             # predictions and the original case hash.
@@ -89,9 +94,14 @@ def evaluate(i, group, a):
             if not all(bank.support):
                 raise ValueError("unsupported outcome")
             ests = network.combine(ex.study, bank, network.channel_weights(bank.features, model))
+            if gram is None:
+                gram = gram_matrix(ex.study.x, ex.study.query)
+            signal = explained(gram, (ex.target[:, 1] - ex.target[:, 0]) / ex.unit)
             rows.append(
                 {
                     **ex.labels,
+                    "variation": signal["variation"],
+                    "information": signal["improvement"],
                     "group": group,
                     "method": name,
                     "sha": fingerprint(ex),
@@ -142,7 +152,15 @@ def analyze(a):
     f.to_csv(a.report / "cases.csv", index=False)
     d.to_csv(a.report / "probes.csv", index=False)
     for name, add in (("all", []), ("cancer", ["cohort"]), ("law", ["law"])):
-        summary(f, ["ot", "group", "method", *add]).to_csv(a.report / (name + ".csv"), index=False)
+        keys = ["ot", "group", "method", *add]
+        table = summary(f, keys)
+        availability = f.groupby(keys, as_index=False)[["variation", "information"]].sum()
+        availability["readable_gain"] = (
+            100
+            * availability["information"]
+            / availability.variation.where(availability.variation > 1.0e-10)
+        )
+        table.merge(availability, on=keys).to_csv(a.report / (name + ".csv"), index=False)
     d.groupby(["group", "method", "generic"])[["r2", "corr"]].mean().to_csv(
         a.report / "overall.csv"
     )

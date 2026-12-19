@@ -50,6 +50,32 @@ class Histories:
             raise ValueError("patient identifiers disagree")
         return cohort, ids
 
+    def subset(self, indices):
+        """Materialize just these histories, preserving their input order."""
+        ix = np.asarray(indices)
+        if (
+            ix.dtype.kind not in "iu"
+            or ix.ndim != 1
+            or len(ix) == 0
+            or np.any(ix < 0)
+            or np.any(ix >= self.n)
+            or len(np.unique(ix)) != len(ix)
+        ):
+            raise ValueError("expected unique patient positions")
+        counts = np.diff(self.patient)[ix]
+        docs = np.concatenate([np.arange(self.patient[i], self.patient[i + 1]) for i in ix])
+        words = np.concatenate(
+            [self.tokens[self.ptr[self.patient[i]] : self.ptr[self.patient[i + 1]]] for i in ix]
+        )
+        rows = Histories(
+            words,
+            np.r_[0, np.diff(self.ptr)[docs].cumsum()],
+            self.dates[docs],
+            np.r_[0, counts.cumsum()],
+        )
+        rows.validate()
+        return rows
+
     def sample(self, rng, ix, count):
         """Split once at the *note* level. Never put a note in both parts."""
         ix = np.asarray(ix)

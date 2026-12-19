@@ -40,6 +40,24 @@ Before examining treatment results, compare two four-cohort fits with identical 
 
 The [development study](../scripts/estimator_lab/neural_panel.py) has five treatment laws per population, three endpoints, 4,096 context patients and 512 new patients. Evaluate all methods using patient and mean effect errors, arm errors, within-arm calibration and the gain from personalization. Check false signals on studies with no effect. Supervised decoders for specific documented findings are evaluation diagnostics only. The six development cancers have influenced research decisions and have no role as confirmatory evidence. The frozen comparison committed at `cf0a805` is a separate experiment.
 
+## First results
+
+The two encoders trained on four cohorts used 3,631 patients for fitting and 368 disjoint patients for self-supervision checks. The selected checkpoints were both at step 3,200. Their patient matching accuracies were 77.8% and 77.7%. Random guessing among the 64 choices would achieve 1.56%. Matching success was a poor guide to the information relevant for treatment effects.
+
+The first two development cohorts are breast and liver cancer. The table gives mean predictive R² for separate probes of documented disease-specific findings and shared fields. The final three columns give the estimated percentage reduction in centered effect error for a [hypothetical population linear readout](pfn_estimator_information_2026-12-19.md). The table uses the 128 coordinates before the final projection. All readers receive the same text after removal of the writer's summary.
+
+| Reader | Disease findings | Shared fields | Binary | Continuous | RMST |
+|---|---:|---:|---:|---:|---:|
+| Random parameters | −.015 | .205 | 1.5% | 1.7% | 3.2% |
+| Patient matching | −.010 | .299 | 2.9% | 2.7% | 5.0% |
+| Reconstruction | −.005 | .348 | 3.2% | 2.4% | 5.0% |
+| Reconstruction plus context updates | −.004 | .356 | 3.5% | 2.9% | 5.4% |
+| Existing reader | .781 | .642 | 34.0% | 37.5% | 37.7% |
+
+For context updates, start with the reconstruction encoder, initialize fresh training heads and take 700 steps on the same objectives within each study. Restrict this step to the 4,096 study patients, reserving 328 for validation. Neither clinical labels nor assignments enter this step. The updated model transfers very little additional disease-specific information. Using the projected features instead of the pooled features also failed to narrow the gap. These results concern a small model on a restricted set of pretraining cohorts. The supervised probes and population calculations are evaluation tools only.
+
+Two follow-ups use [whole-history unsupervised learning](pfn_estimator_context_reader_2026-12-19.md) and [training across factual endpoints](pfn_estimator_trial_reader_2026-12-19.md).
+
 ## Reproduction
 
 Use the local synthetic data layout in [the training recipe](pfn_estimator_rebuild_2026-12-19.md) and a new output directory. Set `DESIGN` to the per-cohort writer-instruction directory for the indirect condition only. Preprocessing requires the `tokenizers` package. The CUDA training example uses BF16 on a single GPU and leaves the inference weights in FP32. No external text model is called.
@@ -54,6 +72,14 @@ python -m scripts.estimator_lab.raw_histories --group indirect --design "$DESIGN
 args=(--steps 3200 --interval 400 --validation 8 --validate-start --subset bile_duct_q01 bile_duct_q03 bile_duct_q04 colon_q01)
 python -m scripts.estimator_lab.self_teach lab/neural/few "${args[@]}"
 python -m scripts.estimator_lab.self_teach lab/neural/reconstruct "${args[@]}" --matching .1 --terms 4 --language .25
+for i in 0 1; do
+  loc=lab/neural/adapted/develop$i
+  python -m scripts.estimator_lab.self_teach "$loc" --steps 700 --warmup 90 --interval 175 \
+    --lr .00045 --validation 5 --validate-start --group develop --adapt "$i" \
+    --parent lab/neural/reconstruct/best.pt --matching .10 --language .25 --terms 4
+  python -m scripts.estimator_lab.neural_read "$loc/best.pt" lab/neural/adapted/values "$i" \
+    --groups develop --bf16 --notes
+done
 for run in few reconstruct random; do
   conf=()
   net=$run
@@ -62,4 +88,8 @@ for run in few reconstruct random; do
   python -m scripts.estimator_lab.neural_panel lab/neural/$run/values lab/neural/$run/scores {0..5} --reference
   python -m scripts.estimator_lab.neural_panel lab/neural/$run/values lab/neural/$run/scores {0..5} --reference --report lab/neural/$run/report
 done
+python -m scripts.estimator_lab.neural_information lab/neural/pilot_info 0 1 \
+    --models few reconstruct random --groups develop
+python -m scripts.estimator_lab.neural_information lab/neural/adapt_info 0 1 \
+    --models adapted --groups develop
 ~~~
