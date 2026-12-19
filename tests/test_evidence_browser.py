@@ -59,3 +59,36 @@ def test_report_is_local_and_data_is_quoted():
     assert "<script src=" not in raw
     assert "fetch(" not in raw
     assert 'href="https:' not in raw
+
+
+def test_mixed_scores_require_every_rule_and_method(tmp_path):
+    def stub(directory, methods):
+        directory.mkdir(parents=True)
+        table = [
+            dict(row(method, ot), cases="30", budget=budget, visibility=choice)
+            for method, budget in methods
+            for choice in ("uniform", "selected", "short")
+            for ot in evidence.OUTCOMES
+        ]
+        with (directory / "overall.csv").open("w") as f:
+            writer = csv.DictWriter(f, fieldnames=table[0].keys())
+            writer.writeheader()
+            writer.writerows(table)
+
+    stub(
+        tmp_path / "sensitivity",
+        [
+            ("direct", 0),
+            ("historical", 0),
+            ("mixture", 1024),
+            ("projected", 32),
+            ("projected", 1024),
+        ],
+    )
+    stub(tmp_path / "calibrated_reader" / "summary", [("projected_mixed", 1024)])
+    panel = evidence.unknown_rule(tmp_path)
+    assert panel["data"]["visibility=short"]["continuous"]["both"]["cases"] == 30
+    bad = tmp_path / "calibrated_reader" / "summary" / "overall.csv"
+    bad.write_text("\n".join(bad.read_text().splitlines()[:-1]) + "\n")
+    with pytest.raises(ValueError):
+        evidence.unknown_rule(tmp_path)

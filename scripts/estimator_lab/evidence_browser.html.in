@@ -138,6 +138,8 @@ const units={binary:"percentage points of risk",continuous:"noise standard devia
 const labels={
   all:"All supported studies",random:"Random assignment",randomized:"Random assignment",selected:"Treatment selection",observed:"Treatment selection",
   recent:"Only the last 90 days",lag:"The last 14 days are missing",fragment:"Random 20% of notes",
+  uniform:"Equal mixture",volume:"Depends on visit volume",short:"Short notes preferred",
+  level:"Late values",change:"Early to late change",bend:"Bend in the middle",fluctuation:"Variation between visits",joint:"Change × fluctuation",
   zero:"Zero effect",null:"Zero effect",common:"Constant absolute effect",constant:"Constant absolute effect",
   link:"Common relative effect",single:"One oncology finding",rare:"Rare subgroup",pair:"Patient × trajectory",
   triple:"Three-way product",boundary:"Smooth decision boundary",hierarchy:"Main effects and interactions",many:"Six components",

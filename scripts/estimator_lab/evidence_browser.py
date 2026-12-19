@@ -205,6 +205,91 @@ def external(root):
     }
 
 
+def pathways(root):
+    methods = {
+        "means": "Study arm means",
+        "text": "Note reader",
+        "pfn": "Notes + PFN with amounts",
+        "lines": "Notes + levels and slopes from text",
+        "curves": "Notes + curves from text",
+        "series": "Notes + dated measurements",
+        "recorded": "Notes + curves from dated measurements",
+        "combined": "Notes + both measurement readers",
+    }
+    data = tables(
+        [(root / "pathway/summary", lambda r: r["method"])],
+        [("overall", ""), ("law", "law"), ("policy", "policy"), ("cohort", "cohort")],
+        methods,
+    )
+    data = {("law=joint" if k == "law=pair" else k): v for k, v in data.items()}
+    return {
+        "title": "New trajectories",
+        "heading": "What if a different pattern of change matters?",
+        "text": "On the six development populations, a separate simulator draws the causes of treatment and outcome directly from repeated measurements. No reader knows which ones. The curves estimate level, trend, bend and scatter from each series. The text version learns measurement types from historical note and measurement pairs. Each study has 4,096 labeled patients and 512 new ones.",
+        "methods": methods,
+        "base": "pfn",
+        "focus": "curves",
+        "data": data,
+        "source": "pfn_unseen_trajectories_2026-12-19.md",
+    }
+
+
+def unknown_rule(root):
+    methods = {
+        "direct": "Use the available notes",
+        "historical": "Historical adjustment",
+        "mixture": "Local calibration",
+        "both": "Both adjustments",
+        "known": "Known recording rule",
+    }
+    store = {}
+    labels = {"uniform": "uniform", "selected": "volume", "short": "short"}
+    for source in ("sensitivity/overall.csv", "calibrated_reader/summary/overall.csv"):
+        for r in rows(root / source):
+            if r["visibility"] not in labels:
+                continue
+            if source.startswith("sensitivity"):
+                if r["method"] == "projected" and r["budget"] == "1024":
+                    tag = "known"
+                elif r["method"] in ("direct", "historical", "mixture"):
+                    tag = r["method"]
+                else:
+                    continue
+            elif r["method"] == "projected_mixed":
+                tag = "both"
+            else:
+                continue
+            cell = store.setdefault(
+                "visibility=" + labels[r["visibility"]], {}
+            ).setdefault(r["ot"], {})
+            if tag in cell:
+                raise ValueError("duplicate rule")
+            cell[tag] = summary(r)
+    if set(store) != {"visibility=" + name for name in labels.values()}:
+        raise ValueError("missing recording rules")
+    for cases in store.values():
+        if set(cases) != set(OUTCOMES):
+            raise ValueError("missing recording outcome")
+        for block in cases.values():
+            if (
+                set(block) != set(methods)
+                or len({r["sd"] for r in block.values()}) != 1
+                or {r["cases"] for r in block.values()} != {30}
+            ):
+                raise ValueError("unmatched mixed comparison")
+    return {
+        "title": "Unknown coverage",
+        "heading": "What if a different set of notes is missing for each patient?",
+        "text": "The recording rule varies among new patients. A classifier estimates which of four familiar rules best describes each chart. Favoring short notes is an unseen fifth rule. Local calibration uses 1,024 paired histories per site. The final reference knows which rule applied and can recreate it for calibration.",
+        "methods": methods,
+        "data": store,
+        "base": "direct",
+        "focus": "both",
+        "start": "visibility=short",
+        "source": "pfn_incomplete_histories_2026-12-19.md",
+    }
+
+
 def incomplete(root):
     methods = {
         "full": "Complete histories",
@@ -213,6 +298,7 @@ def incomplete(root):
         "ridge": "Calibrate using 1,024 pairs",
         "aggregate": "Historical adjustment",
         "notes": "Historical adjustment with attention",
+        "local": "Attention and local calibration",
     }
     store = {}
     for folder, selected in [
@@ -226,6 +312,7 @@ def incomplete(root):
             },
         ),
         ("coverage_cases", {"aggregate": "aggregate", "notes": "notes"}),
+        ("calibrated_reader", {"projected": "local"}),
     ]:
         for r in rows(root / folder / "summary/overall.csv"):
             if (
@@ -251,10 +338,10 @@ def incomplete(root):
     return {
         "title": "Missing notes",
         "heading": "What if fewer notes reach the new clinic?",
-        "text": "The six development sites provide 3,072 labeled patients and 512 new patients each. Full histories give a reference for information loss. Calibration uses 1,024 additional source patients with two versions of the same chart and no labels. Historical adjustments use other cohorts, with no paired records required at the new site.",
+        "text": "The six development sites provide 3,072 labeled patients and 512 new patients each. Full histories give a reference for information loss. Calibration uses 1,024 additional source patients with two versions of the same chart and no labels. Historical adjustments alone use other cohorts. The last row combines the attention adjustment and local calibration.",
         "methods": methods,
         "base": "direct",
-        "focus": "notes",
+        "focus": "local",
         "data": store,
         "start": "visibility=lag",
         "source": "pfn_incomplete_histories_2026-12-19.md",
@@ -352,7 +439,7 @@ def main(a):
         studies.append(external(a.root))
     studies.append(development(a.root, full=not a.partial))
     if not a.partial:
-        studies.append(incomplete(a.root))
+        studies.extend((pathways(a.root), incomplete(a.root), unknown_rule(a.root)))
     a.output.write_text(render(studies), encoding="utf-8")
 
 
