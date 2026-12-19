@@ -216,3 +216,40 @@ driver=(python -m scripts.estimator_lab.reader_panel "$work/dev" {0..5})
 The frozen six-layer encoder matches the repository's local TinyOncBERT checkpoint byte for byte. Its weights have SHA-256 `2c05dbfec432ab9ff4f9be76815e109cb9d885ee59c0391094b62f5ecc539f36`. The saved training configuration names the training split of `ksg-dfci/mmai-synthetic-1226/patients/all_synthetic_notes.parquet`, two million sentences and 250,000 windows, with Qwen3-Embedding-0.6B as the teacher. The [backbone objective](../oci/longitudinal/tinyoncbert.py) includes masked language modeling, alignment to the teacher, preservation of sentence similarities and a negation task.
 
 The checkpoint dates to November 22. The mixed Gemma and Nemotron corpus for these experiments was generated in December. This supports treating the rendered notes as new to the checkpoint. It does not establish that every underlying simulated patient, source template or repeated phrase was absent from the earlier corpus. The split checks on the paired readers are stronger than the provenance check on the frozen language model. Holding that model fixed across the amount and zeroed channels controls for shared pretraining in their paired comparison.
+
+## Do changes over time carry the extra information?
+
+The comparison with zeroed amounts tests whether exact quantities have incremental value. It cannot tell us whether that value comes from the amount itself or how it changes. The following test is motivated by the timing result above. It uses the same development people.
+
+Keep both trained readers, the original 144 text measurements, the PFN's 80 directions and all text and dates fixed. In the numerical input channel only, apply [one of three interventions](../oci/representation_lab/number_order.py) using the previously trained [context classifier](pfn_cross_record_learning_2026-12-19.md). Retain only class predictions of at least 80% confidence for this purpose. An unrecognized mention passes through unchanged. Each inferred channel within each person is handled separately.
+
+1. **Reverse** the order of recorded amounts if there are multiple dates. This preserves each person's multiset of numbers within each inferred type. Mentions are sorted by day with ties in their original order. Dates and words stay in the same places.
+2. **Flatten** each such sequence to its mean, weighting by mentions. This preserves the average but eliminates within-person variation among those values.
+3. **Rescale** positive sequences, including single values, preserving ratios. Set the mean log amount for each patient to the mean of those log averages among the context patients. Require at least 20 eligible context patients per class. Leave sequences with any nonpositive value alone.
+
+Run the same perturbation on the context and query charts. Refit the treatment estimator and the diagnostic regressions for each condition. Thus a reversible recoding can remain usable. In particular, a regression can learn the sign of a backwards trend. This comparison measures information available to the estimator after refitting, not what happens to one patient's benefit prediction at the time of an edit. Compare the timing interaction and recovery of weight change first. Check laboratory and performance status, the other study mechanisms and spurious benefit under zero effect. Use 30 conditions per outcome with the same projection and treatment fitting choices as the explicit amount comparison.
+
+This experiment can change how compatible the amount and the remaining text are. An amount may be duplicated outside the edited positions. Some numerical mentions carry information through their frequency or the timing of measurements. Clinical labels, hypothetical changes to actual health and interventions on care cannot be inferred from this exercise.
+
+Of 22,042,406 numbers, the classifier recognized 9,456,560 across the six development cohorts. These belonged to 746,478 patient and measurement combinations, including 743,217 with multiple dates. Reversal changed 8,064,420 numbers, flattening changed 9,327,238 and rescaling changed 9,456,560.
+
+| Numerical path appended to the note reader | Weight change | Triage calls | Creatinine | Hemoglobin | Timing interaction |
+|---|---:|---:|---:|---:|---:|
+| None | .668 | .916 | .810 | .907 | .625 |
+| Zeroed during training and reading | .662 | .933 | .822 | .907 | .628 |
+| Unchanged | .779 | .929 | .875 | .916 | .732 |
+| Reversed | .700 | .929 | .868 | .907 | .659 |
+| Flattened | .670 | .931 | .874 | .908 | .633 |
+| Rescaled | .807 | .933 | .822 | .917 | .764 |
+
+The entries are mean diagnostic R² values. For the final column the diagnostic fits each of the two factors individually with all coordinates and then applies the known function. The timing result mainly depends on retaining changes within a patient. Removing the variation eliminated nearly all the advantage for weight change but preserved the gain on creatinine. Putting patients on a common relative scale improved recovery of weight change at the expense of creatinine. The estimator still has to determine which of these signals matters from the available study alone.
+
+~~~bash
+w=lab/reader_work
+out="$w/order"
+python -m scripts.estimator_lab.order_read "$cache" "$out/data"
+program=(python -m scripts.estimator_lab.reader_panel "$out/dev" {0..5})
+views=(view_large+view_{reverse,flat,relative})
+"${program[@]}" --paths "$w/recorded/develop" "$out/data" --views "${views[@]}"
+"${program[@]}" --views "${views[@]}" --report "$out/summary"
+~~~

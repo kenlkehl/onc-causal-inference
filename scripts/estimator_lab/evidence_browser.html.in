@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>From patient records to treatment effects</title>
+<style>
+:root{--ink:#102f38;--teal:#00685d;--water:#dbede6;--blue:#2b5386;--pale:#e4edf6;--soft:#486169;--line:#cbd9d9;--paper:#fff;--bg:#f3f6f3;--rust:#994214}
+*{box-sizing:border-box}
+html{font:16px/1.5 system-ui,sans-serif;color:var(--ink);background:var(--bg);font-variant-numeric:tabular-nums}
+body,h1,h2,h3,p{margin:0}
+main{margin:auto;width:min(1100px,95%);padding:26px 8px}
+a{color:var(--teal);text-underline-offset:3px}
+p{max-width:92ch;color:var(--soft);text-wrap:pretty}
+h1{font:normal clamp(32px,5vw,50px)/1.14 Georgia,serif;letter-spacing:-1px;margin:7px 0}
+h2{font-size:1.28rem;line-height:1.25;margin:0 0 .48rem}
+h3{font-size:1.04rem;line-height:1.35}
+header p{font-size:1.02rem}
+.kicker{font-weight:730;text-transform:uppercase;letter-spacing:1.8px;color:var(--teal);font-size:.74rem}
+nav,.row,.legend{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}
+nav{margin:20px 0 14px}
+section,.results{border:1px solid var(--line);border-radius:12px;background:var(--paper);padding:clamp(14px,2.45vw,26px);margin-bottom:14px}
+button,select{font:inherit;color:var(--ink);background:white;border:1px solid #829b9c;border-radius:7px;padding:.52rem .77rem;max-width:100%;cursor:pointer}
+button{font-weight:600;font-size:.92rem}
+button:hover,select:hover{border-color:var(--teal)}
+button[aria-pressed=true]{background:var(--teal);color:white;border-color:var(--teal)}
+:focus-visible{outline:3px solid #ce680e;outline-offset:3px}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:16px 0 0}
+label{display:flex;flex-direction:column;gap:5px;min-width:0;color:var(--soft);font-size:.87rem;font-weight:600}
+select{font-size:.97rem;font-weight:550;width:100%;text-overflow:ellipsis}
+.top{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:12px}
+#methods{font-size:.86rem}
+#count{font-size:.85rem;margin-top:14px;color:var(--ink);font-weight:530}
+.legend{gap:16px;color:var(--soft);font-size:.89rem;margin:10px 0 18px}
+.legend span:before{content:"";display:inline-block;width:12px;height:12px;border-radius:2px;margin-right:6px;background:var(--blue);vertical-align:-.05em}
+.legend span+span:before{background:var(--teal)}
+.compare{display:grid;grid-template-columns:220px minmax(120px,1fr) 88px;align-items:center;gap:18px;padding:11px 0;border-top:1px solid #dbe4e5}
+.compare b{font-size:.93rem;font-weight:580}
+.compare small{display:block;font-size:.82rem;color:var(--soft)}
+.track{display:grid;grid-template-columns:minmax(0,1fr) 70px;gap:3px 4px;align-items:center;text-align:right;font-size:.86rem}
+.bar{border-radius:0 3px 3px 0;background:var(--blue);height:12px}
+.bar.second{background:var(--teal)}
+.change{text-align:right;font-size:.92rem;font-weight:680}
+.better{color:var(--teal)}.worse{color:var(--rust)}
+.summary{font-size:1rem;color:var(--ink);margin:3px 0 12px}
+.aside{background:#f3f6f6;border-radius:8px;padding:14px;margin-top:12px;font-size:.91rem}
+.aside strong{color:var(--ink)}
+.note,caption{font-size:.87rem;color:var(--soft);text-align:left}
+.scroll{width:100%;overflow:auto;margin-top:10px;padding-bottom:5px}
+table{border-collapse:collapse;width:100%;font-size:.86rem}
+th,td{text-align:right;padding:.56rem;border-bottom:1px solid #dce5e5;white-space:nowrap}
+th{font-weight:600} th:first-child{text-align:left;white-space:normal;min-width:170px}
+thead th{background:#eaf0f0;vertical-align:bottom;font-size:.83rem}tbody th{font-weight:500}
+tr.ref{background:var(--pale)}tr.sel{background:var(--water)}
+td.sep,th.sep{border-left:1px solid var(--line)}
+details{padding-top:12px}summary{cursor:pointer;color:var(--teal);font-weight:580}
+details p{margin:.6rem 0;font-size:.92rem}
+#profile .row{gap:14px;margin-top:14px}#profile label{min-width:200px;flex:1}
+#decilePlot{max-width:850px;margin:0 auto}svg{display:block;width:100%;height:auto;font:13px system-ui,sans-serif}
+#plotMessage{font-size:.9rem}
+footer{font-size:.88rem;display:flex;flex-wrap:wrap;justify-content:space-between;gap:10px;align-items:baseline;margin-top:14px}
+[hidden]{display:none!important}
+@media(max-width:740px){main{width:98%;padding:16px 7px}.grid{grid-template-columns:1fr;gap:9px}section,.results{padding:14px}.top{display:block}.top a{display:inline-block;margin:.4rem 0}.compare{grid-template-columns:1fr 63px;gap:5px}.compare>div:first-child{grid-column:1/-1}.compare small{display:inline;margin-left:.5em}.note{font-size:.83rem}nav{gap:5px}button{padding:.5rem .65rem;font-size:.84rem}tbody th{max-width:190px}th:first-child{min-width:135px}header{padding:0 6px}}
+@media print{body,html{background:white;font-size:12px}.scroll{overflow:visible}section,.results{break-inside:avoid}th,td{padding:3px}.bar{print-color-adjust:exact}nav button[aria-pressed=false],footer button{display:none}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div class="kicker">Synthetic oncology studies &nbsp; / &nbsp; Research results</div>
+<h1>From patient records to treatment effects</h1>
+<p>Compare how well each model predicts an outcome under each treatment, the average difference, and how much the difference varies from person to person.</p>
+</header>
+<noscript>This local comparison needs JavaScript. The accompanying reports contain the main tables.</noscript>
+<nav id="panels" aria-label="Study comparison"></nav>
+<section>
+<div class="top"><h2 id="heading"></h2><a id="methods">Read the study design</a></div>
+<p id="design"></p>
+<div class="grid">
+<label>Outcome<select id="outcome"><option value="binary">Binary event</option><option value="continuous">Continuous measurement</option><option value="rmst">Restricted mean survival time</option></select></label>
+<label>Population or mechanism<select id="subset"></select></label>
+<label>Reference<select id="base"></select></label>
+<label>Comparison<select id="focus"></select></label>
+</div>
+<p id="count"></p>
+</section>
+<div class="results" aria-live="polite" aria-atomic="true">
+<h2>How large are the prediction errors?</h2>
+<p id="summary" class="summary"></p>
+<div class="legend"><span id="bl"></span><span id="fl"></span></div>
+<div id="bars"></div>
+<p class="note">Shorter bars indicate smaller errors. Each pair starts at zero and has its own scale. Percent changes use the unrounded reference as the denominator.</p>
+<div id="explained" class="aside"></div>
+</div>
+<section>
+<h2>All methods on the same patients</h2>
+<p class="note" id="unit"></p>
+<div class="scroll" role="region" aria-label="Model errors" tabindex="0">
+<table><thead><tr><th scope="col">Inputs or model</th><th scope="col">CATE</th><th scope="col">ATE</th><th scope="col">Gain</th><th class="sep" scope="col">Arm 0</th><th scope="col">Arm 1</th><th class="sep" scope="col">Cal. 0</th><th scope="col">Cal. 1</th></tr></thead><tbody id="table"></tbody></table>
+</div>
+<p class="note">Gain measures recovery of variation. Higher is better. A dash means there was too little true variation to define it.</p>
+<details><summary>How to interpret the measures</summary>
+<p><b>Reader</b> means a model that turns pretreatment records into measurements. The PFN (prior-data fitted network) label refers to a reader adapted from the earlier foundation model. The treatment estimator is held fixed for the comparisons of readers. It learns from the factual observations in each new study.</p>
+<p><b>Patient effect (CATE)</b> is the expected outcome under treatment 1 minus the expected outcome under treatment 0 for someone with that baseline state. We know these means in a simulation. A person's two possible outcomes cannot both be observed in a clinical trial.</p>
+<p><b>Average effect (ATE)</b> averages those differences across the new patients in one study. Positive and negative errors can cancel. The average can be accurate even if individual differences are poorly estimated.</p>
+<p><b>Gain</b> compares the centered squared error with predicting no variation between patients. We first subtract each study's average effect separately from its true and predicted effects. A gain of 30% means 30% less squared error on those centered effects than a constant prediction would give. A negative value means more error. Large effects count more in this ratio.</p>
+<p><b>Arm error</b> measures recovery of each patient's expected outcome if given that treatment. <b>Grouped calibration</b> compares mean predictions with mean simulated truth in groups defined by predicted value within each arm and study, keeping ties together. It can look good even for a model that misses important differences between patients.</p>
+<p>Every supported study contributes equally. Errors use the square root of the average squared error. For CATE, the squared error equals the squared error in the average effect plus the squared error in the centered effects. Averaging is done before taking square roots. Patient samples are reused across scenarios.</p>
+</details>
+</section>
+<section id="profile" hidden>
+<h2>Do larger predictions correspond to larger effects?</h2>
+<p>Across all supported reserved studies for this outcome, group patients by predicted value within each study. Compare predictions and simulated means in each tenth of the ranking. This panel always uses all mechanisms and sites, independent of the filter above.</p>
+<div class="row">
+<label>Reader<select id="profileMethod"></select></label>
+<label>Quantity<select id="profileTarget"><option value="d">Treatment difference</option><option value="c">Outcome under treatment 0</option><option value="t">Outcome under treatment 1</option></select></label>
+</div>
+<div class="legend"><span>Predicted</span><span>Simulated mean</span></div>
+<div id="decilePlot"></div>
+<p id="plotMessage"></p>
+<details><summary>See decile values and calibration gaps</summary>
+<div class="scroll" tabindex="0" role="region" aria-label="Decile values"><table>
+<thead><tr><th scope="col">Rank group</th><th scope="col">Predicted</th><th scope="col">Simulated mean</th><th scope="col">RMS gap</th></tr></thead><tbody id="decileTable"></tbody>
+</table></div>
+<p>Points show averages of study-specific group means. Opposite errors across studies can cancel. The root mean squared gap describes the size of the individual study discrepancies. Tied values share their occupied rank range in this display.</p>
+</details>
+</section>
+<footer><p>Unsealed synthetic data only. These comparisons do not validate a treatment recommendation.</p><button type="button" id="export">Save this table as CSV</button></footer>
+</main>
+<script id="data" type="application/json">__PAYLOAD__</script>
+<script>
+"use strict";
+const get=id=>document.getElementById(id);
+const studies=JSON.parse(get("data").textContent);
+const units={binary:"percentage points of risk",continuous:"noise standard deviations",rmst:"percentage points of the time horizon"};
+const labels={
+  all:"All supported studies",random:"Random assignment",randomized:"Random assignment",selected:"Treatment selection",observed:"Treatment selection",
+  recent:"Only the last 90 days",lag:"The last 14 days are missing",fragment:"Random 20% of notes",
+  zero:"Zero effect",null:"Zero effect",common:"Constant absolute effect",constant:"Constant absolute effect",
+  link:"Common relative effect",single:"One oncology finding",rare:"Rare subgroup",pair:"Patient × trajectory",
+  triple:"Three-way product",boundary:"Smooth decision boundary",hierarchy:"Main effects and interactions",many:"Six components",
+  new:"One oncology finding",labs:"Lab × performance status",timing:"Triage calls × weight change",mixed:"Three-way product",
+  step1:"Step · one factor",step2:"Step · two factors",step3:"Step · three factors",
+  surface1:"Smooth · one factor",surface2:"Smooth · two factors",surface3:"Smooth · three factors",
+};
+const groupNames={cohort:"Cohort",family:"Cancer",assignment:"Policy",policy:"Policy",law:"Effect",visibility:"Records"};
+const fields=["cate","avg","gain","cerr","terr","ccal","tcal"];
+const titles=[
+  ["cate","Patient effect","CATE error"],
+  ["avg","Average effect","ATE error"],
+  ["within","Variation in effect","Error after centering"],
+  ["cerr","Expected outcome","Treatment 0"],
+  ["terr","Expected outcome","Treatment 1"],
+  ["ccal","Grouped calibration","Treatment 0"],
+  ["tcal","Grouped calibration","Treatment 1"]
+];
+let study,active=0;
+const current=()=>study.data[get("subset").value][get("outcome").value];
+function el(tag,text,style){
+ const x=document.createElement(tag);
+ if(text!==undefined)x.textContent=text;
+ if(style)x.className=style;
+ return x;
+}
+function number(n,digits,sign=false){
+ if(n==null)return "—";
+ const places=digits??(get("outcome").value==="continuous"?3:2);
+ if(Math.abs(n)<.5*10**(-places))n=0;
+ return (sign&&n>0?"+":"")+n.toFixed(places).replace("-","−");
+}
+function fmt(k,n){return k==="gain"?(n==null?"—":number(n,1)+"%"):number(n)}
+function options(id,pairs,key){
+ const x=get(id);
+ x.replaceChildren();
+ for(const [k,label] of Object.entries(pairs)){
+   const opt=el("option",label);opt.value=k;x.append(opt);
+ }
+ x.value=key;
+}
+function describe(k){
+ if(k==="all")return labels.all;
+ const [group,value]=k.split("=");
+ const clean=value.replace(/_q0?(\d+)$/," · $1").replaceAll("_"," ");
+ return groupNames[group]+" · "+(labels[value]??clean.charAt(0).toUpperCase()+clean.slice(1));
+}
+function change(a,b){
+ if(a<=1.e-7)return "—";
+ return number(100*(b/a-1),1,true)+"%";
+}
+function choose(i){
+ active=i;study=studies[i];
+ [...get("panels").children].forEach((b,j)=>b.setAttribute("aria-pressed",i===j?"true":"false"));
+ get("methods").setAttribute("href",study.source);
+ get("heading").textContent=study.heading;
+ get("design").textContent=study.text;
+ options("subset",Object.fromEntries(Object.keys(study.data).map(k=>[k,describe(k)])),study.start??"all");
+ options("base",study.methods,study.base);
+ options("focus",study.methods,study.focus);
+ get("profile").hidden=!study.profiles;
+ if(study.profiles){
+   const names=Object.fromEntries(Object.entries(study.methods).filter(([k])=>study.profiles[k]));
+   options("profileMethod",names,names[study.focus]?study.focus:"both");
+ }
+ render();
+}
+function render(){
+ const t=get("outcome").value,unit=units[t];
+ const key=get("base").value,k2=get("focus").value;
+ const data=current(),a=data[key],b=data[k2];
+ get("bl").textContent=study.methods[key];get("fl").textContent=study.methods[k2];
+ get("count").textContent=a.cases+" paired study conditions · Errors in "+unit+(t==="rmst"?". At 730 days, one point equals 7.3 days.":"");
+ get("unit").textContent="Root mean squared errors in "+unit+". Calibration uses groups formed separately within each treatment.";
+ const digits=t==="continuous"?4:3;
+ const phrase=(label,x,y)=>number(x,digits)===number(y,digits)?label+" is "+number(x,digits)+" for both at this precision.":label+" changes from "+number(x,digits)+" to "+number(y,digits)+".";
+ get("summary").textContent=phrase("Patient effect error",a.cate,b.cate)+" "+phrase("Average effect error",a.avg,b.avg);
+ get("bars").replaceChildren();
+ for(const [k,title,note] of titles){
+   const r=el("div",undefined,"compare"),name=el("div"),plot=el("div",undefined,"track");
+   name.append(el("b",title),el("small",note));
+   const max=Math.max(a[k],b[k],1.e-9);
+   for(const [v,c] of [[a[k],"bar"],[b[k],"bar second"]]){
+     const bar=el("div",undefined,c);
+     bar.style.width=(100*v/max)+"%";bar.setAttribute("aria-hidden","true");
+     plot.append(bar,el("span",number(v,digits)));
+   }
+   const pct=change(a[k],b[k]);
+   r.append(name,plot,el("div",pct,"change "+(pct.startsWith("−")?"better":pct.startsWith("+")?"worse":"")));
+   get("bars").append(r);
+ }
+ const intro=a.gain==null?"With essentially constant effects, gauge false personalization by the predicted spread.":"Variation explained relative to a constant prediction is "+fmt("gain",a.gain)+" for the reference and "+fmt("gain",b.gain)+" for the comparison.";
+ get("explained").replaceChildren(el("strong",intro),document.createTextNode(" Across these studies, the true within-study spread is "+number(a.sd)+". The two predictions have spreads of "+number(a.pred)+" and "+number(b.pred)+". Spread alone cannot establish that the right patients were identified."));
+ const table=get("table");table.replaceChildren();
+ for(const [k,label] of Object.entries(study.methods)){
+   const tr=el("tr",undefined,k===key?"ref":k===k2?"sel":"");
+   const th=el("th",label);th.scope="row";tr.append(th);
+   for(const field of fields)tr.append(el("td",fmt(field,data[k][field]),["cerr","ccal"].includes(field)?"sep":""));
+   table.append(tr);
+ }
+ drawProfile();
+}
+function svg(tag,attrs,text){
+ const n=document.createElementNS("http://www.w3.org/2000/svg",tag);
+ for(const [k,v] of Object.entries(attrs))n.setAttribute(k,v);
+ if(text!=null)n.textContent=text;
+ return n;
+}
+function drawProfile(){
+ if(!study.profiles)return;
+ const t=get("outcome").value;
+ const deciles=study.profiles[get("profileMethod").value][t][get("profileTarget").value];
+ const vals=deciles.flatMap(d=>d.slice(0,2));
+ const lower=Math.min(...vals),upper=Math.max(...vals);
+ const margin=Math.max((upper-lower)*.12,t==="continuous" ? .002 : .02);
+ const lo=lower-margin,hi=upper+margin;
+ const w=window.innerWidth<580?376:780,l=64,r=w-18;
+ const x=j=>l+j*(r-l)/9,y=v=>18+190*(hi-v)/(hi-lo);
+ const g=svg("svg",{viewBox:"0 0 "+w+" 265",role:"img","aria-label":"Mean predictions and simulated means by decile. Exact values in the table below."});
+ for(let j=0;j<=4;j++){
+   const level=lo+(hi-lo)*j/4;
+   g.append(svg("line",{x1:l-6,x2:r+4,y1:y(level),y2:y(level),stroke:"#cbd9d9"}));
+   g.append(svg("text",{x:l-11,y:y(level)+5,fill:"#486169","text-anchor":"end"},number(level)));
+ }
+ get("decileTable").replaceChildren();
+ deciles.forEach(([pred,actual,,,rms],j)=>{
+   g.append(svg("text",{x:x(j),y:230,fill:"#486169","text-anchor":"middle"},j+1));
+   const tr=el("tr"),th=el("th",j+1);th.scope="row";
+   tr.append(th,el("td",number(pred)),el("td",number(actual)),el("td",number(rms)));get("decileTable").append(tr);
+ });
+ g.append(svg("text",{x:(l+r)/2,y:255,fill:"#486169","text-anchor":"middle"},"Lowest to highest predicted value"));
+ for(const [k,color] of [[0,"#2b5386"],[1,"#00685d"]]){
+   const points=deciles.map((a,j)=>x(j)+","+y(a[k])).join(" ");
+   g.append(svg("polyline",{points,fill:"none",stroke:color,"stroke-width":2.4,"stroke-dasharray":k?"none":"6 4"}));
+   deciles.forEach((v,j)=>{
+     const c=svg("circle",{cx:x(j),cy:y(v[k]),r:k?3.6:4.7,fill:k?color:"white",stroke:color,"stroke-width":1.6});
+     c.append(svg("title",{},(k?"Mean":"Prediction")+" in group "+(j+1)+" = "+number(v[k])));g.append(c);
+   });
+ }
+ get("decilePlot").replaceChildren(g);
+ const diff=k=>number(deciles[9][k]-deciles[0][k]);
+ get("plotMessage").textContent="The predicted gap between the highest and lowest groups is "+diff(0)+". The simulated gap is "+diff(1)+" "+units[t]+".";
+}
+get("export").onclick=()=>{
+ const t=get("outcome").value,data=current(),keys=Object.keys(data[get("base").value]);
+ const rows=[["study","outcome","filter","units","method",...keys],...Object.entries(study.methods).map(([k,n])=>[study.title,t,describe(get("subset").value),units[t],n,...keys.map(f=>data[k][f])])];
+ const csv=rows.map(r=>r.map(cell=>'"'+String(cell??"").replaceAll('"','""')+'"').join(",")).join("\r\n");
+ const a=el("a");a.href=URL.createObjectURL(new Blob([csv],{type:"text/csv;charset=utf-8;"}));
+ a.download="reader-study-"+(active+1)+"-"+t+".csv";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000);
+};
+studies.forEach((p,i)=>{const b=el("button",p.title);b.type="button";b.onclick=()=>choose(i);get("panels").append(b)});
+get("focus").onchange=()=>{
+ if(study.profiles?.[get("focus").value])get("profileMethod").value=get("focus").value;
+ render();
+};
+for(const id of ["base","outcome","subset"])get(id).onchange=render;
+for(const id of ["profileMethod","profileTarget"])get(id).onchange=drawProfile;
+window.addEventListener("resize",drawProfile);
+choose(0);
+</script>
+</body>
+</html>

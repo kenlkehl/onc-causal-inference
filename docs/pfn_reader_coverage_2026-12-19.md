@@ -45,3 +45,17 @@ fit=(python -m scripts.estimator_lab.partial_compare "${inputs[@]}" "$w/coverage
 "${fit[@]}" --indices {0..5}
 "${fit[@]}" --report "$w/coverage_cases/summary"
 ~~~
+
+## Recovery of the complete reading in development
+
+For the 3,072 prediction patients, compare the corrected coordinates with those of the original neural reader given the full history. The new sites and patients never supplied labels to these correction networks. Errors below are root mean squared discrepancies over the 80 shared coordinates for people with at least one retained note. The complete reference is the original reader, including any errors in what it measured.
+
+| Available history | Notes | Empty charts | Original | Aggregate adjustment | Adjustment with note attention |
+|---|---:|---:|---:|---:|---:|
+| Full | 127,154 | 0 | 0 | .060 | .050 |
+| Last 90 days | 59,745 | 0 | 1.235 | .482 | .453 |
+| Older than 14 days | 114,036 | 0 | .382 | .308 | .294 |
+| Independent 20% sample | 25,355 | 8 | 1.376 | .703 | .645 |
+| Prefer short notes | 37,767 | 1 | 1.403 | .852 | .818 |
+
+Most of the recovery came from adjusting the existing summary for the visible dates and counts. Attention to the notes helped further in all four incomplete settings. The rule favoring shorter notes was the hardest to correct despite retaining more visits than uniform thinning. A change of .050 on intact charts measures the cost of applying the same learned rule unconditionally.

@@ -72,3 +72,25 @@ A delay affecting only about one note in ten produced the largest deterioration 
 ~~~bash
 python -m scripts.estimator_lab.visibility_probe lab/reader_work/support/probes
 ~~~
+
+## How much did the pairing help treatment prediction?
+
+**The paired calibration restored much of the agreement between predicted and actual arm means. Substantial differences between patients remained hidden.** The contrast is easiest to see for a binary outcome with only 90 days of notes. Average arm calibration error was 2.43 points with complete notes. Applying that model directly to shorter histories produced an error of 11.31 points. Pairing brought it down to 2.92 points. Yet the share of variation in benefit recovered was just 6.8%, compared with 20.5% under full observation.
+
+Each entry below gives **patient effect error / average effect error / pooled arm error / grouped calibration error**. All four are root mean squared errors. Binary units are percentage points of risk. Continuous units are standard deviations of the observational noise. Survival uses percentage points of the restricted time horizon. Each outcome has 30 paired study settings. The table compares direct application to partial charts, refitting on similar charts, and the paired projection. All methods include new patients with no retained notes.
+
+| Outcome and history | Direct application | Refit on similar charts | Paired projection |
+|---|---|---|---|
+| Binary, recent | 8.21 / 2.51 / 19.26 / 11.31 | 8.18 / 2.47 / 14.94 / 3.37 | 7.86 / 2.06 / 13.78 / 2.92 |
+| Binary, delayed | 7.75 / 2.11 / 11.96 / 2.83 | 7.87 / 2.18 / 11.85 / 2.53 | 7.63 / 2.06 / 11.74 / 2.52 |
+| Binary, fragments | 8.44 / 2.65 / 21.15 / 11.24 | 8.36 / 2.91 / 17.69 / 4.58 | 8.01 / 2.08 / 16.36 / 3.01 |
+| Continuous, recent | .298 / .085 / 1.030 / .658 | .301 / .099 / .688 / .126 | .282 / .069 / .667 / .115 |
+| Continuous, delayed | .264 / .076 / .550 / .128 | .272 / .083 / .539 / .096 | .257 / .069 / .538 / .091 |
+| Continuous, fragments | .313 / .090 / 1.105 / .631 | .314 / .109 / .834 / .161 | .294 / .070 / .813 / .116 |
+| Restricted time, recent | 10.99 / 4.59 / 18.94 / 12.44 | 10.12 / 2.84 / 13.30 / 3.56 | 9.44 / 1.85 / 12.46 / 2.73 |
+| Restricted time, delayed | 8.74 / 2.11 / 10.62 / 2.98 | 8.82 / 2.26 / 10.49 / 2.70 | 8.53 / 1.87 / 10.41 / 2.60 |
+| Restricted time, fragments | 11.62 / 4.73 / 19.95 / 11.71 | 10.67 / 3.66 / 15.65 / 4.12 | 9.89 / 1.88 / 14.79 / 2.70 |
+
+The paired projection reduced patient-effect error relative to both comparison methods in all nine conditions, including after dropping any one cancer cohort. The average-effect error was close to that obtained with full histories (2.07, .069 and 1.88, respectively). The recovered share of patient-to-patient variation after thinning to 20% was just 3.0%, 5.8% and 6.5% versus 20.5%, 41.9% and 44.3% originally.
+
+These results rely on generating the paired records by the same rule responsible for new patients' missing records. The distribution of patients contributing pairs resembles the distribution of prediction patients. A referral center, for example, might see paired records only for a distinctive subset. The comparison provides no evidence that calibration would transfer unchanged in that case.

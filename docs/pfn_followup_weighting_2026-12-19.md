@@ -116,3 +116,41 @@ We ran all 672 settings. Each row below includes 96 settings with the same under
 **The calibration can detect observed dependence.** At 5,000 context patients it used an average coefficient of .050 for arm and time alone, .868 for a measured factor, .932 for the pair and .890 for a change in direction. When dependence came from the hidden common cause the average was only .076. A low coefficient can reflect either little dependence or an inability to see it. The hidden case shows why a good fit to observed censoring alone cannot validate the survival estimates.
 
 **A censoring model can be accurate and still produce unstable patient predictions.** With poor support, minimum follow-up probabilities at the horizon averaged about .009 and the chosen coefficient averaged .982 at 5,000 patients. Limiting weights reduced CATE error and increased ATE error. The narrower regression gave 5.68 / 2.45 with calibration and 5.54 / 2.80 with a limit. More conservative function estimation protected against some of the large errors in the curved model while preserving average effects. Neither strategy fixes lack of support. In applications these cases warrant reporting the estimated follow-up support in each arm and reassessing the horizon.
+
+## Can a small correction preserve average effects when weights are limited?
+
+The preceding experiment suggests letting the flexible regression use a less variable response and estimating the contribution of unusually long observed follow-up separately. This is a new exploratory test using the same simulation families and **24 new parameter draws**, numbered 200 through 223. The earlier settings were 0 through 23. Hold all other features of the design fixed. Fit the censoring model with calibration for both weight limits.
+
+Let $Z_{20}$ and $Z_5$ be the two working responses with maximum weights 20 and 5. Write $D=Z_{20}-Z_5$. A short follow-up can influence both estimates in exactly the same way. An event well into a period when very few people remain can have much larger influence on the first. Regressing $D$ on many factors could fit those rare observations arbitrarily closely. Instead compare three simple additions to the predictions from $Z_5$.
+
+**Mean adjustment.** Add the within-treatment mean of $D$ to the corresponding arm predictions. This is appropriate if the expected change is the same for all patients in that arm. When treatment is selected and the adjustment varies with patient state, the adjustment can represent a different mix of patients.
+
+**Adjustment proportional to sensitivity.** For fixed fitted models and within a treatment and covariate profile, denote true event and censoring survival by $S,G$, true event hazard by $h$, fitted event hazard by $h_*$, and fitted remaining restricted time given survival by $R_*$. Let $w_j$ denote the effective inverse follow-up weight for limit $j$. Under conditional independence of the two times, the expected contribution of the risk set is $S G$, and the event intensity in that set is $h$. Subtracting the two working-response formulas gives
+
+$$
+E[D\mid X,A]=\int_0^1 S(t) G(t) R_*(t) [w_{20}(t)-w_5(t)] [h_*(t)-h(t)]\,dt .
+$$
+
+Time has been divided by the horizon. For a working local alternative $h=(1-b)h_*$, the derivative of this expression at $b=0$ is
+
+$$
+v(X,A)=\int_0^1 S_*(t) G(t) R_*(t) [w_{20}(t)-w_5(t)] h_*(t)\,dt .
+$$
+
+Approximate $G$ with its estimate. The [calculation](../oci/representation_lab/weight_tail.py) interpolates the capped cumulative hazards at the bin boundaries in exactly the same way as the response calculation. It uses ten quadrature points per interval. [An independent test](../tests/test_weight_tail.py) integrates over the possible observations under two nearby event processes and checks the numerical derivative.
+
+For each treatment separately, use cross-fitted estimates to form $B=\sum_i D_i$ and $K=\sum_i v_i$. The working estimate of the coefficient is $B/K$. The patient-specific addition is the coefficient times the new patient's estimated sensitivity under that treatment. The true error may have different signs at different times and across different people. This approximation applies only to the difference in weighting, with no restriction that treatment hazards have a constant ratio.
+
+**Shrunk adjustment.** Multiply $B/K$ by $K^2/(K^2+\sum_i D_i^2)$. This is a heuristic reduction in influence when the squared total sensitivity is small relative to the estimated noise. That noise proxy omits dependence from model fitting. In both sensitivity adjustments set the coefficient to zero if $K$ is negligible, limit it to the range −1 to 1 after shrinkage, and bound the adjusted predictions to the feasible time interval.
+
+The main comparisons are the shrunk and mean adjustments against the two unchanged regressions, particularly under weak follow-up. Check CATE, ATE and arm prediction together, including the less flexible regression, the randomized studies and the deliberately unmeasured censoring factor. Keep support failures in the report. This procedure does not obtain information beyond the observed follow-up.
+
+~~~bash
+out=lab/reader_work/support_slope
+run=(python -m scripts.estimator_lab.support_slope "$out")
+key=$("${run[@]}")
+"${run[@]}" --frozen "$key" --reps {200..223}
+"${run[@]}" --frozen "$key" --report "$out/summary"
+~~~
+
+This comparison uses protocol `6982decc8cd3ff250908dd40815a791f8f3496e6ff9b848370e2537fc0c7797b`.
