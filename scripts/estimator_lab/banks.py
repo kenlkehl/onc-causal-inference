@@ -54,6 +54,10 @@ def studies(name, i):
         from .mixed_panel import augmented
 
         yield from augmented(i)
+    elif name == "dose":
+        from .dose import studies as nested_context
+
+        yield from nested_context(i)
     elif name == "dense500":
         from .dense500 import studies as wide_vectors
 
