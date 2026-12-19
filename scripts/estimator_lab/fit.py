@@ -125,6 +125,7 @@ def train(
     limited_count=0,
     supported_only=False,
     shrinkage="free",
+    projection=None,
 ):
     torch.set_num_threads(1)
     mode, names, digest = configuration(broad)
@@ -157,8 +158,17 @@ def train(
     center = x[~flags].mean(0)
     sd = np.maximum(x[~flags].std(0), 1.0e-4)
     z = torch.tensor(np.clip((x - center) / sd, -4.0, 4.0), dtype=torch.float32)
-    g = torch.tensor(data["gram"], dtype=torch.float32)
-    c = torch.tensor(data["rhs"], dtype=torch.float32)
+    gram, rhs = data["gram"], data["rhs"]
+    extra_loss = {}
+    if projection is not None:
+        from dataclasses import asdict
+
+        from oci.representation_lab.calibration import moments
+
+        gram, rhs = moments(gram, rhs, projection)
+        extra_loss["projection_loss"] = asdict(projection)
+    g = torch.tensor(gram, dtype=torch.float32)
+    c = torch.tensor(rhs, dtype=torch.float32)
     weights = torch.tensor(loss, dtype=g.dtype).reshape(2, 2)
     info = data["info"]
     params = {
@@ -172,6 +182,8 @@ def train(
         "limited_count": limited_count,
         "shrinkage": np.asarray(shrinkage),
     }
+    if extra_loss:
+        params["projection_loss"] = json.dumps(extra_loss["projection_loss"], sort_keys=True)
     records = []
     with torch.no_grad():
         wf = torch.eye(len(names))[:, None, None, :].expand(-1, len(valid), 4, -1)
@@ -190,6 +202,7 @@ def train(
             "unsupported": unsupported,
             "assigned_fraction": float(info[:, -3].mean()),
             "objective": loss,
+            **extra_loss,
             "input_sha256": hashlib.sha256(
                 b"".join(arr.tobytes() for arr in data.values())
             ).hexdigest(),
@@ -260,7 +273,13 @@ if __name__ == "__main__":
     p.add_argument("--limited-count", type=int, default=0)
     p.add_argument("--supported-only", action="store_true")
     p.add_argument("--shrinkage", choices=information.RULES, default="free")
+    p.add_argument("--projection", choices=("directions", "variation"))
     a = p.parse_args()
+    penalty = None
+    if a.projection:
+        from oci.representation_lab.calibration import Penalty
+
+        penalty = Penalty(mode=a.projection)
     train(
         a.root,
         a.out,
@@ -273,4 +292,5 @@ if __name__ == "__main__":
         limited_count=a.limited_count,
         supported_only=a.supported_only,
         shrinkage=a.shrinkage,
+        projection=penalty,
     )

@@ -59,3 +59,40 @@ id=$(python -m scripts.estimator_lab.balance_study "$dest")
 python -m scripts.estimator_lab.balance_study "$dest" --frozen "$id" --indices {0..5}
 python -m scripts.estimator_lab.balance_study "$dest" --frozen "$id" --report "$dest/summary"
 ~~~
+
+## Results
+
+The balancing method reduced its own measure of imbalance. For binary outcomes with both readers, the weighted distance to the target covariates fell from .046 to .026. The effective sample fractions remained near 96%. ATE error under selected treatment fell by just .036 percentage points. The difference was small but in the favorable direction after leaving out any cancer. Under random treatment there was little left to correct. The extra variability raised error slightly.
+
+Each entry below is ATE RMSE across 96 designs. The population is the **context patients**. Binary and RMST errors are percentage points, continuous errors are in units of outcome noise. Both readers means the larger text and time series readers. The structured comparison supplies all 70 measurements, with no variable roles.
+
+| Endpoint | Representation | Assignment | Raw | Regression | Inverse | Balance | Tilt |
+|---|---|---|---:|---:|---:|---:|---:|
+| Binary | Both | Selected | 5.30 | 4.05 | 4.16 | 4.13 | 4.13 |
+| | All 70 | Selected | 5.30 | 3.87 | 4.01 | 3.92 | 3.93 |
+| Continuous | Both | Selected | .223 | .153 | .159 | .157 | .157 |
+| | All 70 | Selected | .223 | .144 | .151 | .148 | .148 |
+| RMST | Both | Selected | 5.09 | 3.73 | 3.87 | 3.81 | 3.79 |
+| | All 70 | Selected | 5.13 | 3.55 | 3.79 | 3.72 | 3.71 |
+
+The raw RMST calculation uses a working response corrected for follow-up. Its dependence on available measurements explains why the first column can change between readers. With random assignment, the inverse and balance errors for both readers were 2.16 and 2.19 for binary, .051 and .053 for continuous, and 1.75 and 1.75 for RMST.
+
+### Which measurement was missing from the balancing target?
+
+In these fits the preliminary regressions and weight features used single variables and pairs. We grouped studies by the number of variables acting **together on treatment choice and prognosis**, independently of what made benefit vary. With three, large systematic errors persisted even giving the estimator every variable. The model could balance its selected features and entirely miss an important product.
+
+| Endpoint | Common factor size | Designs | ATE error, both | ATE error, all 70 | Imbalance component, both | Imbalance component, all 70 |
+|---|---:|---:|---:|---:|---:|---:|
+| Binary | 1 | 25 | 2.89 | 2.78 | 1.51 | .80 |
+| | 2 | 37 | 3.78 | 3.29 | 2.35 | 1.75 |
+| | 3 | 34 | 5.14 | 5.09 | 5.06 | 5.07 |
+| Continuous | 1 | 25 | .075 | .053 | .062 | .032 |
+| | 2 | 37 | .108 | .080 | .090 | .060 |
+| | 3 | 34 | .230 | .230 | .211 | .211 |
+| RMST | 1 | 25 | 2.15 | 1.98 | 1.46 | .77 |
+| | 2 | 37 | 2.58 | 2.09 | 2.29 | 1.77 |
+| | 3 | 34 | 5.51 | 5.61 | 5.05 | 5.06 |
+
+The last two columns give the root mean square of the residual imbalance term in the decomposition. For the three-variable binary case with both readers the noise component was 2.27 points. The imbalance component averaged +3.42 points when oriented in the expected confounding direction. In the 96 randomized binary cases overall its oriented mean was −.02 points. The shared factor's sign is available only to the evaluator.
+
+This reveals a limitation of the **pair-based adjustment experiment**. The reference hybrid also searches some triples and uses additional regressions. On the original external query patients with three-variable common causes, the hybrid's selected-treatment binary ATE error was 3.67 with both readers and 2.72 with all measurements. Those are different target patients. A fair treatment estimator comparison needs the same query population and support conditions, with no mechanisms available to any fitting step.

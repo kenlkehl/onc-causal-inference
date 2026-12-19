@@ -44,6 +44,26 @@ The sum of the incremental agreement statistics in 8,494 other patients was 181.
 
 For the main development comparison, keep the 144 text features, 64 temporal features and treatment estimator fixed in size. Compare the earlier temporal reader, this channel-based reader and its text-conditioned version. Report all three endpoints and arm calibration. These studies were previously inspected for reader development. They can suggest an experiment on additional patients.
 
+## Results
+
+A reader that looks for useful *additional* information in each measurement channel made better predictions than choosing channels without reference to the notes. It gave up accuracy on some of the main tasks compared with the existing neural temporal reader. I would retain the temporal reader for the new-patient study.
+
+Each row includes the same 144 text features with 64 temporal features. The task uses five mechanisms per cancer in six cancers and 4,096 study patients with 512 query patients each. Errors are root mean squared, using percentage points of risk and of the RMST horizon or units of outcome noise. Calibration uses groups of similar predictions in each arm.
+
+| Endpoint | Temporal features | CATE | ATE | Arm error | Calibration 0 / 1 |
+|---|---|---:|---:|---:|---:|
+| Binary | Neural | 6.74 | 2.01 | 9.57 | 2.24 / 2.07 |
+| | Channel fits | 7.00 | 2.02 | 10.12 | 2.29 / 2.12 |
+| | Channel fits conditional on text | 6.91 | 1.97 | 9.84 | 2.18 / 2.08 |
+| Continuous | Neural | .222 | .063 | .425 | .079 / .071 |
+| | Channel fits | .223 | .061 | .443 | .078 / .075 |
+| | Channel fits conditional on text | .219 | .057 | .429 | .073 / .070 |
+| RMST | Neural | 7.30 | 1.70 | 8.49 | 2.36 / 2.39 |
+| | Channel fits | 7.48 | 1.64 | 8.89 | 2.30 / 2.26 |
+| | Channel fits conditional on text | 7.44 | 1.65 | 8.75 | 2.28 / 2.26 |
+
+The higher binary and RMST CATE and arm errors for the text-conditioned version persisted after leaving out each cancer in turn. The smaller continuous CATE error did not. Relative to the neural temporal reader, the text-conditioned version had consistently lower ATE error for binary and continuous endpoints and better pooled arm calibration for continuous and RMST. This tradeoff deserves renewed attention if a study's focus shifts toward average effects.
+
 ### Reproduction
 
 Use the [historical text and numeric records](pfn_estimator_series_2026-12-19.md) and the independent historical trials in the research artifact directory.

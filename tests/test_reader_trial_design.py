@@ -192,3 +192,45 @@ def test_protocol_enforces_exact_pairing_in_scoring(tmp_path, monkeypatch):
     reader_eval.write(path, {"spec": spec, "scores": scores})
     with pytest.raises(ValueError):
         reader_summary.score_frame(conf, protocol, reader_eval.path_for)
+
+
+def test_exposing_secondary_combinations_keeps_the_primary_and_target_blindness(
+    monkeypatch,
+):
+    from pathlib import Path
+
+    from oci.estimator_lab import network
+    from scripts.estimator_lab import reader_eval, reader_weights
+
+    monkeypatch.setattr(reader_eval, "CONTEXT", 256)
+    ref = network.load(
+        Path(__file__).resolve().parents[1]
+        / "research_models/learned_history_large/regression.npz"
+    )
+    x = columns(298)
+    item = trials.observe(
+        trials.mechanism(trials.ranks(x, 256), 256, 0, "zero", 0), "binary", "random"
+    )
+    descriptors = x[:, 1:5]
+    observation = reader_eval.observed(descriptors, item, "binary")
+    original = reader_eval.estimate(descriptors, item, "binary", ref, False)
+    models = {"reference": ref, "second": ref}
+    scores = reader_weights.results(observation, models, item.target, item.unit)
+    assert scores["reference"] == original
+    assert scores["second"] == original
+    assert set(ref["names"]) <= set(scores)
+    assert len(scores) == len(ref["names"]) + 4
+    meta = {"methods": list(scores), "readers": ["both", "large"]}
+    reader_weights.verify({"both": original}, {"both": scores}, meta)
+    with pytest.raises(ValueError, match="missing secondary"):
+        reader_weights.verify({"both": original}, {}, meta)
+    with pytest.raises(ValueError, match="different study target"):
+        bad = {**scores, "second": {**scores["second"], "dvar": 2.0}}
+        reader_weights.verify({"both": original}, {"both": bad}, meta)
+    before = reader_weights.predict(observation, models)
+    item.target[:] = 0.333
+    after = reader_weights.predict(
+        reader_eval.observed(descriptors, item, "binary"), models
+    )
+    for k in before:
+        np.testing.assert_array_equal(before[k], after[k])

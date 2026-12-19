@@ -120,6 +120,12 @@ def prepared(a):
         "outcomes": list(sim.ENDPOINTS),
         "routine": list(BASIC),
     }
+    if getattr(a, "compare_weights", None):
+        from .reader_weights import selection
+
+        a.secondary_models, common["secondary"] = selection(
+            a.compare_weights, a.model, draft
+        )
     results = []
     stamps = {}
     for key, rows in reader_holdout.select(a.root):
@@ -189,9 +195,9 @@ def supported(case):
     return True
 
 
-def estimate(x, case, endpoint, model, unadjusted):
+def observed(x, case, endpoint):
     # Copy only the study inputs into the frozen estimator's interface.
-    study = Study(
+    return Study(
         x[:CONTEXT],
         case.treatment,
         case.response,
@@ -200,6 +206,10 @@ def estimate(x, case, endpoint, model, unadjusted):
         case.event,
         case.horizon,
     )
+
+
+def estimate(x, case, endpoint, model, unadjusted):
+    study = observed(x, case, endpoint)
     mu = extra_panel.means(study) if unadjusted else extra_panel.predict(study, model)
     # All inference has completed before the reference surfaces enter scoring.
     example = Example(study, case.target, case.unit, {})
@@ -235,7 +245,9 @@ def study_id(case):
     return hasher.hexdigest()
 
 
-def run(a, samples):
+def run(a, samples, secondary=None):
+    if secondary:
+        from . import reader_weights
     start = time.monotonic()
     model = network.load(a.model)
     names = json.loads((a.root / "manifest.json").read_text())["documented_columns"]
@@ -268,8 +280,14 @@ def run(a, samples):
                             if doc["spec"] != spec:
                                 raise ValueError("stale predictions")
                             scores = doc["scores"]
+                            extra = doc.get("secondary", {})
                         else:
                             scores = {}
+                            extra = {}
+                        if secondary:
+                            reader_weights.verify(scores, extra, secondary)
+                        elif extra:
+                            raise ValueError("unexpected secondary scores")
                         if not spec["labels"]["supported"]:
                             if scores:
                                 raise ValueError("cannot report extrapolated outcomes")
@@ -290,10 +308,20 @@ def run(a, samples):
                         for name, x in methods.items():
                             if name in scores:
                                 continue
-                            scores[name] = estimate(
-                                x, case, endpoint, model, name == "means"
-                            )
-                            write(path, {"spec": spec, "scores": scores})
+                            if secondary and name in secondary["readers"]:
+                                study = observed(x, case, endpoint)
+                                extra[name] = reader_weights.results(
+                                    study, a.secondary_models, case.target, case.unit
+                                )
+                                scores[name] = extra[name]["reference"]
+                            else:
+                                scores[name] = estimate(
+                                    x, case, endpoint, model, name == "means"
+                                )
+                            block = {"spec": spec, "scores": scores}
+                            if secondary:
+                                block["secondary"] = extra
+                            write(path, block)
                             finished += 1
                         print(
                             i,
@@ -316,12 +344,16 @@ def main(a):
         from .reader_summary import report
 
         report(a, protocol, path_for)
+        if "secondary" in protocol:
+            from . import reader_weights
+
+            reader_weights.report(a, protocol, path_for)
     else:
         if len(set(a.indices)) != len(a.indices) or len(set(a.repeats)) != len(
             a.repeats
         ):
             raise ValueError("duplicate cases")
-        run(a, samples)
+        run(a, samples, protocol.get("secondary"))
 
 
 if __name__ == "__main__":
@@ -348,6 +380,11 @@ if __name__ == "__main__":
         type=int,
         choices=range(sim.REPEATS),
         default=list(range(sim.REPEATS)),
+    )
+    p.add_argument(
+        "--compare-weights",
+        type=Path,
+        help="optional secondary comparison of frozen combination rules",
     )
     p.add_argument("--frozen")
     p.add_argument("--report", type=Path)

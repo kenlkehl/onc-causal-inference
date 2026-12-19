@@ -68,3 +68,11 @@ digest=$(python -m scripts.estimator_lab.reader_eval "$model_plan" "$results")
 python -m scripts.estimator_lab.reader_eval "$model_plan" "$results" --frozen "$digest"
 python -m scripts.estimator_lab.reader_eval "$model_plan" "$results" --frozen "$digest" --report "$results/summary"
 ~~~
+
+## Separate test of the treatment combination rule
+
+The [secondary comparison](../scripts/estimator_lab/reader_weights.py) reuses the individual regressions computed in each treatment study. It evaluates each of the 14 component models, their equal-weight combination, the reference network with its final binary shrinkage disabled, and the two [training loss variants](pfn_residual_calibration_2026-12-19.md). The reference combines the same component predictions with the same support, weighting and clipping as the primary study. A [test on artificial matrices](../tests/test_reader_trial_design.py) confirms exact equality of the primary scores with and without the secondary analysis. Another test changes query targets after constructing the study and checks that all predicted values remain fixed.
+
+Use the reference text, reference multimodal and full documented representations, and the two primary choices if different. Hold the representations fixed within each comparison. Contrast the reference network with equal weighting, the joint regression with the conservative prior and the orthogonal learner. Check whether either training change improves calibration and whether removing the final shrinkage induces excessive personalization in binary studies with constant effects. An individual component that wins in hindsight provides a diagnostic. Its performance should not be used to recast it as a prespecified comparator.
+
+To include this analysis, supply `--compare-weights lab/reader_work/calibration` at protocol creation, in every worker and when producing the report. The directory holds the separately trained loss variants. The protocol records the model hashes, methods, reader names and implementation digests before the first assigned outcomes. Secondary output goes into the `combination` subdirectory, separately from the primary tables.
