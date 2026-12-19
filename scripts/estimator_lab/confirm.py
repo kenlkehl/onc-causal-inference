@@ -29,7 +29,18 @@ from .metrics import fingerprint, score
 
 PROGRAMS = ("study", "previous", "classical", "transformer")
 CLINICAL = ("table", "text", "table+text")
-VIEWS = (*CLINICAL, "neural", "short", "table+short", "recorded", "semantic", "table+semantic")
+VIEWS = (
+    *CLINICAL,
+    "neural",
+    "short",
+    "table+short",
+    "recorded",
+    "semantic",
+    "table+semantic",
+    "vocabulary",
+    "indirect",
+    "adapted",
+)
 
 
 def implementation():
@@ -40,6 +51,7 @@ def implementation():
         directory / (name + ".py")
         for name in (
             "chart_inputs",
+            "residual_notes",
             "chart_check",
             "confirm",
             "confirm_models",
@@ -98,11 +110,17 @@ def expected_blocks(family, method):
 
 def verify_features(src, key, conf, views):
     names = {t for v in views for t in v.split("+")} - {"table", "recorded", "neural"}
+    if "adapted" in names:
+        names.remove("adapted")
+        names.add("indirect")
+    if "neural" in {t for v in views for t in v.split("+")}:
+        names.add("text")
     for name in names:
         root = src / key
         info = json.loads((root / (name + ".json")).read_text())
         if (
             info["bundle_sha256"] != conf["study"]
+            or info.get("auxiliary") != (name if name in ("vocabulary", "indirect") else None)
             or info["mode"] != name
             or info["sha256"] != digest(root / (name + ".npz"))
         ):

@@ -39,6 +39,10 @@ COMPARISONS = (
     ("semantic", "text"),
     ("table+semantic", "table+text"),
     ("table+text", "recorded"),
+    ("vocabulary", "text"),
+    ("indirect", "text"),
+    ("adapted", "indirect"),
+    ("adapted", "vocabulary"),
 )
 COLS = ["dmse", "dave", "cmse", "tmse", "ccalsq", "tcalsq", "dcmse", "dvar", "dpvar", "dbias"]
 

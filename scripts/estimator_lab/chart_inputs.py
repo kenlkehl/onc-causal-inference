@@ -41,12 +41,23 @@ def language_settings(a):
 DEFAULT_LANGUAGE = {"sha256": LANGUAGE, "batch": 96, "threshold": 0.34, "expanded": False}
 
 
-def load_notes(root, corpus, i, short=False):
+def load_notes(root, corpus, i, short=False, *, remove_from=None):
     key, ids = records(root, i)
     lookup = json.loads((root / "train" / "patient_ids.json").read_text())
     notes = {}
+    if remove_from is not None:
+        from .residual_notes import phrases, scrub
+
+        if short:
+            raise ValueError("use separate stress tests")
+        terms = phrases(
+            json.loads((remove_from / key / "cohort.json").read_text())["disease_features"]
+        )
     for j, group in read_records(corpus, key, lookup, ids):
-        items = remove_summary(group)
+        if remove_from is None:
+            items = remove_summary(group)
+        else:
+            items = scrub(group, terms)[0]
         if short:
             order = rng(i, 5153, j).permutation(len(items))
             items = [items[q] for q in np.sort(order[: max(1, round(len(order) / 4))])]
@@ -61,6 +72,14 @@ def encode(model, histories, name):
     out = {name: x}
     if name == "text":
         out["neural"] = x[:, :neural]
+    if name == "indirect":
+        # The neutral representation occupies the initial columns. Using
+        # the same pass keeps its values identical in the paired estimate.
+        c = stats["factor_columns"]
+        if c <= 0 or c >= x.shape[1]:
+            raise ValueError("missing supplemental coordinates")
+        out["adapted"] = x
+        out["indirect"] = x[:, :-c]
     return out, stats
 
 
@@ -78,16 +97,32 @@ def build(a):
         model = model.with_language_model(
             a.encoder, device=a.device, batch=a.batch, threshold=a.threshold, expanded=a.expanded
         )
+    if a.auxiliary:
+        if a.short or a.encoder or a.label:
+            raise ValueError("unexpected supplemental reader settings")
+        model = model.with_local_vocabulary()
+    if any(i >= 0 for i in a.groups) and (a.label or a.check or (a.short and a.encoder)):
+        raise ValueError("use registered names and one observation condition")
     for i in a.groups:
         start = time.monotonic()
         if i >= 0 and not a.frozen:
             raise ValueError("use a negative index for software tests")
         if i >= 0 and digest != a.frozen:
             raise ValueError("expected the frozen bundle")
-        key, ids, histories = load_notes(a.root, a.corpus, i, short=a.short)
+        key, ids, histories = load_notes(
+            a.root,
+            a.corpus,
+            i,
+            short=a.short,
+            remove_from=a.design if a.auxiliary == "indirect" else None,
+        )
         out = a.out / key
         out.mkdir(parents=True, exist_ok=True)
-        label = a.label or ("semantic" if a.encoder else ("short" if a.short else "text"))
+        label = (
+            a.auxiliary
+            or a.label
+            or ("semantic" if a.encoder else ("short" if a.short else "text"))
+        )
         file = out / (label + ".npz")
         if file.exists():
             raise FileExistsError(file)
@@ -97,10 +132,13 @@ def build(a):
             if i >= 0:
                 raise ValueError("dry run only")
             once = model.reader.read(histories[:N], histories[N : N + 1])
-            gap = np.max(abs(data[label][N] - once[1][0]))
+            original = data.get("adapted", data[label])
+            gap = np.nanmax(abs(original[N] - once[1][0]))
             print(key, "singleton maximum difference", gap, flush=True)
-            np.testing.assert_allclose(once[0], data[label][:N], atol=1.0e-6)
-            np.testing.assert_allclose(once[1][0], data[label][N], atol=1.0e-6)
+            np.testing.assert_allclose(once[0], original[:N], atol=1.0e-6)
+            np.testing.assert_allclose(
+                once[1][0], original[N], atol=2.0e-5 if a.auxiliary else 1e-6
+            )
         tmp = file.with_suffix(".tmp")
         with tmp.open("wb") as f:
             np.savez_compressed(f, rows=ids, **data)
@@ -110,6 +148,7 @@ def build(a):
             "bundle_sha256": digest,
             "stats": stats,
             "mode": label,
+            "auxiliary": a.auxiliary,
             "short": a.short,
             "language_model": bool(a.encoder),
             "language_settings": language,
@@ -133,6 +172,8 @@ if __name__ == "__main__":
     p.add_argument("--expanded", action="store_true")
     p.add_argument("--device", default="cpu")
     p.add_argument("--batch", type=int, default=96)
+    p.add_argument("--auxiliary", choices=("vocabulary", "indirect"))
+    p.add_argument("--design", type=Path, default=Path("lab/text"))
     p.add_argument("--label")
     p.add_argument("--short", action="store_true")
     p.add_argument("--check", action="store_true")

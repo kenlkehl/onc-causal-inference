@@ -77,3 +77,21 @@ Resample complete study populations 4,000 times. Report percentile intervals for
 ### Extra development check of the synthetic documentation
 
 The [sentence removal experiment](../scripts/estimator_lab/residual_notes.py) uses the six development cohorts. It discards sentences matching either wording requested for a disease finding, after removing each fixed findings summary. The model sees only the remaining note text and dates, with or without the routine table. Matching uses the writer's instruction sheet during preparation of the stress test. None of these strings, the counts of deleted material or their positions accompany the model inputs. The intervention can remove other content or leave indirect clues to what was deleted. It tests dependence on this particular writing specification. It does not assess transfer to real patient records.
+
+## Prespecified supplement on spontaneous language
+
+December 19, 2026 · Added before any scoring of the six reserved cancer cohorts or 48 independent populations
+
+This is a secondary test prompted by a weakness identified on the development cases. A synthetic writer can repeat the exact phrase requested to express a finding. The writer's instructions may consequently make a feature far easier to discover than it would be in everyday clinical documentation. [The lexical experiment](pfn_estimator_local_terms_2026-12-19.md) describes the choice of 64 additional coordinates using two development cohorts. The primary estimators, populations and conditions above stay fixed.
+
+For every chart study, score the selected model in three additional conditions. Each uses the same context patients, treatment assignments and responses, query patients, targets and horizon as the text-only condition.
+
+| Condition | Input |
+|---|---|
+| `vocabulary` | All notes after removing the summary, plus the context vocabulary extension |
+| `indirect` | Notes after also removing sentences that express either prescribed wording, using the primary text reader |
+| `adapted` | The same shortened content as `indirect`, plus the context vocabulary extension |
+
+The stress test uses the writer's instruction sheet only to construct the modified documents. Each reader receives text and dates. The extension is fitted on the 4,096 context patients in that condition. The columns for `indirect` are the initial columns of `adapted`. Nothing from another condition enters that fit. In particular, no access to the removed content is required to learn from indirect clues.
+
+Compare `vocabulary` with `text` and `adapted` with `indirect` for the incremental value of discovery. Compare `indirect` with `text` and `adapted` with `vocabulary` for reliance on exact wording. Use the same paired analysis described above. Also report the diagnostic recoverability of each finding from the representation. Fit probes only after locking the clinical predictions. Count 864 additional applications of the selected study estimator, with six independent cancer clusters as before. Keep these results separate from the main comparisons.
