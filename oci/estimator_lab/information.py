@@ -29,7 +29,7 @@ def diagnostics(x):
     return shape, bar
 
 
-def attenuation(features, scale=1.0, power=4.0, *, residual=False, overlap=False):
+def attenuation(features, scale=1.0, power=4.0, *, residual=False, overlap=False, wide=False):
     """Keep common effects, change only patient-level deviations.
 
     A value of zero for scale disables the regularizer. The limiting
@@ -55,6 +55,14 @@ def attenuation(features, scale=1.0, power=4.0, *, residual=False, overlap=False
         # Cross-fitted propensity error overstates the residual variance.
         rate = features[..., 6]
         fraction = 4.0 * rate * (1.0 - rate) * np.clip(1.0 - features[..., 16], 0.0, 1.0)
+        scale = scale * np.sqrt(np.clip(1.0 - fraction, 0.0, 1.0))
+    if wide:
+        # Restrict to studies with more columns than estimated treatment
+        # information. This heuristic estimates a scale, not a rank or test.
+        rate = features[..., 6]
+        count = np.exp(features[..., 7]) * (1.0 - rate)
+        effective = count * np.clip(1.0 - features[..., 16], 0.08, 1.0)
+        fraction = effective / np.exp(features[..., 4])
         scale = scale * np.sqrt(np.clip(1.0 - fraction, 0.0, 1.0))
     evidence = (z / bar[..., None]) ** power
     penalty = np.asarray(scale**power)[..., None]

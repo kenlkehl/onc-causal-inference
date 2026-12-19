@@ -19,7 +19,7 @@ from oci.estimator_lab.network import channel_weights, load
 from .fit import load as data_blocks
 
 
-def apply_scale(model, scale, *, residual=False, overlap=False):
+def apply_scale(model, scale, *, residual=False, overlap=False, wide=False):
     if (
         str(model["format"]) != "arm_mixer_v2"
         or str(model.get("shrinkage", "free")) not in ("informed", "free")
@@ -39,10 +39,11 @@ def apply_scale(model, scale, *, residual=False, overlap=False):
         "evidence_scale": np.asarray(scale, dtype=np.float64),
         "residual_check": np.asarray(residual),
         **({"overlap_adjustment": np.asarray(True)} if overlap else {}),
+        **({"wide_only": np.asarray(True)} if wide else {}),
     }
 
 
-def compare(x, info, w, g, c, grid, *, residual=False, overlap=False):
+def compare(x, info, w, g, c, grid, *, residual=False, overlap=False, wide=False):
     # Deviation from study mean eliminates all intercept coordinates.
     k = w.shape[-1]
     g = g[:, 1, 0, k:, k:] - g[:, 1, 1, k:, k:]
@@ -50,7 +51,9 @@ def compare(x, info, w, g, c, grid, *, residual=False, overlap=False):
     g = (g + g.transpose(0, 2, 1)) / 2.0
     risk = []
     for scale in grid:
-        mult = information.attenuation(x, scale=scale, residual=residual, overlap=overlap)
+        mult = information.attenuation(
+            x, scale=scale, residual=residual, overlap=overlap, wide=wide
+        )
         u = w[:, 3] * mult
         u[:, 2] += 1.0 - u.sum(1)
         quadratic = np.einsum("bi,bij,bj->b", u, g, u)
@@ -121,6 +124,7 @@ def run(a):
             scale_grid,
             residual=a.residual,
             overlap=a.overlap,
+            wide=a.wide,
         )
         for tag, values in results.items():
             print(
@@ -138,6 +142,7 @@ def run(a):
                     "results": results,
                     "residual": a.residual,
                     "overlap": a.overlap,
+                    "wide": a.wide,
                 },
                 indent=2,
                 allow_nan=False,
@@ -146,13 +151,13 @@ def run(a):
         )
     for weight in a.scales + a.by_endpoint:
         suffix = "_".join(str(round(k * 100)) for k in np.atleast_1d(weight))
-        label = ("o" if a.overlap else "") + ("r" if a.residual else "s")
+        label = ("w" if a.wide else "") + ("o" if a.overlap else "") + ("r" if a.residual else "s")
         out = a.file.with_name(a.file.stem + f"_{label}{suffix}.npz")
         if out.exists():
             raise FileExistsError(out)
         np.savez_compressed(
             out,
-            **apply_scale(model, weight, residual=a.residual, overlap=a.overlap),
+            **apply_scale(model, weight, residual=a.residual, overlap=a.overlap, wide=a.wide),
             parent_sha256=original,
         )
         print(out, hashlib.sha256(out.read_bytes()).hexdigest(), flush=True)
@@ -167,5 +172,6 @@ if __name__ == "__main__":
     p.add_argument("--report", type=Path)
     p.add_argument("--residual", action="store_true")
     p.add_argument("--overlap", action="store_true")
+    p.add_argument("--wide", action="store_true")
     p.add_argument("--by-endpoint", action="append", type=float, nargs=3, default=[])
     run(p.parse_args())

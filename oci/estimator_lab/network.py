@@ -38,6 +38,7 @@ def channel_weights(features, model):
             model["evidence_scale"],
             residual=bool(model.get("residual_check", False)),
             overlap=bool(model.get("overlap_adjustment", False)),
+            wide=bool(model.get("wide_only", False)),
         )
     else:
         separate = None

@@ -97,6 +97,14 @@ def run(a):
             if child in models:
                 raise ValueError("duplicate model")
             models[child] = apply_scale(base, [scale, 0.0, 0.0], residual=True, overlap=overlap)
+    if getattr(a, "wide", False):
+        from .shrink import apply_scale
+
+        name, base = next(iter(models.items()))
+        child = name + "_wor100_0_0"
+        if child in models:
+            raise ValueError("duplicate model")
+        models[child] = apply_scale(base, [1.0, 0.0, 0.0], residual=True, overlap=True, wide=True)
     if not 0 <= a.start < a.end or not 0 <= a.extra_start <= a.extra_end:
         raise ValueError("invalid ranges")
     primary = data(a.broad, a.end, broad=True)
@@ -118,6 +126,11 @@ if __name__ == "__main__":
     p.add_argument("--broad", type=Path, default=Path("lab/broad"))
     p.add_argument("--support", type=Path, default=Path("lab/support"))
     p.add_argument("--start", type=int, default=8192)
+    p.add_argument(
+        "--wide",
+        action="store_true",
+        help="test extra binary shrinkage only if treatment information is below width",
+    )
     p.add_argument("--end", type=int, default=12288)
     p.add_argument("--extra-start", type=int, default=2048)
     p.add_argument("--extra-end", type=int, default=4096)
