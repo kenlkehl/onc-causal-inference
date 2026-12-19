@@ -377,13 +377,15 @@ class Estimator:
         event=None,
         horizon=None,
         embedded=0,
+        embedding_rank=None,
     ):
         """Construct exactly the features that will enter the fitted regression.
 
         Use a 2D table for each group of patients when structured columns
         are available. Text alone requires only notes for both groups. The
         optional embedded count refers to trailing features of the supplied
-        table, and is independent of text learned by this reader. For
+        table, and is independent of text learned by this reader. The
+        optional embedding_rank uses only this trailing block. For
         repeated measurements, supply one dict with "days" and "values"
         per patient. Common temporal directions are learned on the context
         alone. Use None for a missing stream.
@@ -406,12 +408,18 @@ class Estimator:
             raise ValueError("unaligned tables")
         if not isinstance(embedded, (int, np.integer)) or not 0 <= embedded <= x.shape[1]:
             raise ValueError("invalid trailing embedding")
+        if embedding_rank is not None:
+            from .embedding import reduce_embedding
+
+            x, query_x, embedded, report = reduce_embedding(x, query_x, embedded, embedding_rank)
+            info["embedding"] = report
         if notes is not None:
             if self.reader is None:
                 raise ValueError("this bundle has no text encoder")
             if len(notes) != n or len(query_notes) != len(query_x):
                 raise ValueError("unaligned histories")
-            context, query, info = self.reader.read(notes, query_notes)
+            context, query, reading = self.reader.read(notes, query_notes)
+            info.update(reading)
             cut = x.shape[1] - embedded
             x = np.column_stack([x[:, :cut], context, x[:, cut:]])
             query_x = np.column_stack([query_x[:, :cut], query, query_x[:, cut:]])

@@ -54,6 +54,10 @@ def studies(name, i):
         from .mixed_panel import augmented
 
         yield from augmented(i)
+    elif name == "dense500":
+        from .dense500 import studies as wide_vectors
+
+        yield from wide_vectors(i)
     elif name == "serial":
         from .assay_panel import studies as serial
 

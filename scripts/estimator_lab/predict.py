@@ -121,6 +121,8 @@ def study(a):
         raise ValueError("--group-phrases requires --language-model")
     if a.language_model:
         model = model.with_language_model(a.language_model, device=a.device, grouped=grouped)
+    if getattr(a, "embedding_rank", None) is not None:
+        data["embedding_rank"] = "auto" if a.embedding_rank == "auto" else int(a.embedding_rank)
     if "streams" in data:
         data["summaries"] = getattr(a, "summaries", ("last",))
     prediction = model.predict(**data, diagnostics=True)
@@ -154,6 +156,8 @@ def study(a):
                 "order_ate_sd",
             )
         }
+    if "embedding" in prediction:
+        summary["embedding"] = prediction["embedding"]
     if "notes" in data:
         summary["text"] = {
             name: prediction[name]
@@ -190,6 +194,9 @@ if __name__ == "__main__":
     p.add_argument("--endpoint", required=True, choices=["binary", "continuous", "rmst"])
     p.add_argument("--horizon", type=float)
     p.add_argument("--embedded", type=int, default=0)
+    p.add_argument(
+        "--embedding-rank", help="optional trailing block rank (auto or a positive integer)"
+    )
     p.add_argument("--device", default="cpu")
     p.add_argument(
         "--order-repeats", type=int, help="average over 2 to 128 shuffles using stable context IDs"
