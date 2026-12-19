@@ -43,6 +43,8 @@ These ceilings are the squared correlations, from projecting the centered truth 
 The two additional readers raised the gain on the binary histories alone from 4.14% to 4.47% and reduced it from 20.75% to 20.21% on the single multimodal study. On the continuous histories the corresponding changes were 93.25% to 93.43% and 94.36% to 97.53%. With just the note bodies and dates in the three studies per endpoint that include notes, gains were 2.6% for binary and 61.0% for continuous. Some of the clinical information can live outside the narrative. Keeping access to all available channels is important.
 
 
+A [separate post-prediction analysis](pfn_estimator_information_2026-12-19.md) estimates how much variation in conditional benefit a population linear function could extract from the same patient vectors. This helps distinguish loss of information in the text reader from difficulty learning which direction matters in a small study.
+
 ## Reproduction
 
 This optional comparison requires the separate local commit above. From the research checkout root, make a local copy of exactly the four development files. The program checks each file against the expected digest. The inference and other evaluation commands do not require this separate checkout.
