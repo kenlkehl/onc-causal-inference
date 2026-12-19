@@ -216,11 +216,15 @@ directories for new models.
 The [unified study generator](docs/unified_prior.md) draws equations for
 assignment, prognosis and treatment effects and measures the variation they
 produce. It works on simulated tables and cached records. Its
-[starting distribution](benchmarks/prior_rounds/library/unified_v4.json)
+[starting distribution](benchmarks/prior_rounds/library/unified_v5.json)
 sets the chances of each design choice. For example, in 25% of tables with
 at least 20 columns, it deliberately restricts all three equations to a
 shared pool of one or two columns. The model has to find them among many
-irrelevant or correlated measurements. The generator independently
+irrelevant or correlated measurements. In other studies the generator
+reserves predictors that affect treatment benefit only in combination.
+It also generates fully measured confounding under both effective and
+ineffective treatments. The [coverage checks](docs/unified_prior.md#checking-realized-coverage)
+count which combinations actually occur. The generator independently
 includes studies with rare or common treatment use and studies with
 [low or high untreated event risks](docs/unified_prior.md#treatment-rates-and-untreated-event-risks).
 The fixed generator is experimental. [Promotion](docs/unified_prior.md#compare-candidates)

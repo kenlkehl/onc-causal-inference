@@ -6,7 +6,7 @@ patients. The simulator knows the two true means and can score the difference
 directly. A *prior* is the distribution of these problems during training.
 
 `SparseTabularCausalPFN` and `MultimodalTabularPFN` use the same experimental
-[fixed distribution](../benchmarks/prior_rounds/library/unified_v4.json).
+[fixed distribution](../benchmarks/prior_rounds/library/unified_v5.json).
 The suffix `_unified` is a compatibility alias. The default draws 50% binary,
 25% continuous and 25% direct restricted mean survival time (RMST) studies.
 These probabilities describe training design. The full-scale
@@ -14,8 +14,12 @@ These probabilities describe training design. The full-scale
 
 ## What changes from one study to the next
 
-1. **Patients and measurements.** The generator draws correlated patient
-   factors, sometimes with selective enrollment. Tabular features can be
+1. **Patients and measurements.** In 70% of tabular studies the generator draws
+   correlated patient factors, sometimes with selective enrollment. In the
+   remaining 30% it draws the core and distractor columns independently,
+   choosing evenly between balanced binary, variable-prevalence binary and
+   normal measurements. Proxies and clinical measurement processes can add
+   dependencies to either population. Tabular features can be
    binary, continuous, ordinal, count, skewed, heavy-tailed or grouped into
    one-hot indicators. Dependence can include nonlinear parent-child effects.
 2. **Structural roles.** Three equations describe treatment assignment,
@@ -52,7 +56,10 @@ These probabilities describe training design. The full-scale
    study horizon as a fraction of that horizon. Prediction reports days.
 
 Treatment coefficients are exactly zero in 15% of draws, constant nonzero
-in 25%, varying in one direction in 45% and sign-changing in 15%. A record
+in 25%, varying in one direction in 35% and sign-changing in 25%. In 70%
+of sign-changing draws the crossing falls between observed levels near
+a random 20th–80th percentile. The other 30% use the 30–70% portion
+of the observed range, which allows rare subgroups. A record
 with no usable predictor may require a constant equation. The modifier label
 refers to the coefficient on the selected structural scale. A constant odds
 ratio can produce a larger risk difference in a patient at higher baseline
@@ -75,6 +82,40 @@ three equations to one or two potential parents. Assignment, prognosis and
 modification can use different subsets. Other studies can have 15–40 shared
 confounders when enough columns are available. These are conditional sampling
 rules. Realized counts depend on randomization, baseline variation and width.
+
+### Checking realized coverage
+
+The v5 library proposes reserving one, two or three inputs for the
+treatment coefficient with probabilities 10%, 28% and 9%. These choices
+are mutually exclusive. The remaining 53% use ordinary support selection.
+Reservation requires at least one other eligible column, and preserves
+the narrow signal, dense and forced utilization designs. The generator
+reserves the inputs before choosing the baseline and assignment parents
+even for constant and zero controls. The reserved variables only enter
+a varying treatment coefficient. Pairs and triples enter jointly as a
+product, sometimes after removing the linear projection on the inputs.
+Directly disjoint roles still allow statistical association.
+
+For complete observational designs with a varying prognosis, the same
+eligibility rules allow a separate 60% draw for a measured adjustment
+set. Assignment and prognosis share one or more columns, and each gets
+its own function. These draws exclude hidden common causes, collider
+augmentation and tabular extraction errors. The treatment coefficient
+can be null, constant or heterogeneous. No observed treatment or outcome
+is used to accept or reject studies.
+
+The audit reports joint counts under `cells.*.realized_coverage`, including
+separate modifiers, pairs with substantial effects in both directions and
+measured nulls with positive or negative baseline imbalances. For the
+latter, expected crude bias is computed from the covariance of true
+untreated risk and assignment probability divided by the product of
+the marginal arm probabilities. The diagnostic margins are 0.03 risk
+difference, 0.2 noise SDs or 0.03 of the RMST horizon.
+
+To reproduce the [matched analysis](pfn_v5_mechanism_review_2026-12-18.md)
+on the same 12,000 seed and context-size draws, run
+`PYTHONPATH=. python scripts/compare_pfn_prior_coverage.py > /tmp/coverage.jsonl`.
+The comparison emits study-level summaries and does not load a checkpoint.
 
 The record adapters use the same structural equations on available record
 columns. Cached records cannot reveal a missing lab's true value. The record
@@ -185,7 +226,17 @@ python -m oci.tabular_pfn.cli train --preset SparseTabularCausalPFN --run-dir CA
 
 The narrow one-variable panel remains useful for debugging. The larger panel uses its own structural
 equations, shared RMST sampling utilities and matched patients with 8, 32,
-512 and 2,000 columns.
+512 and 2,000 columns. Multiple binary columns share the subgroup
+indicator's margins and masking law. Each seed varies the risk and
+assignment equations and draws a main, threshold, smooth or pair
+modifier. Within an endpoint and seed, the treatment laws share factual
+random draws and the same baseline and follow-up parameters. Treatment
+strengths vary across seeds. Binary studies use a risk difference, risk
+ratio or odds ratio. Their parameters guarantee feasible risks without
+adjusting the entire cohort to its most extreme patient. The raw rows
+include the modifier form, binary link and strength of one unit of
+contrast. A constant coefficient on a relative scale can imply different
+absolute benefits for different patients.
 
 ```bash
 python -m oci.tabular_pfn.unified_challenge --clinical \
@@ -203,7 +254,7 @@ data. It cannot establish calibration on clinical records.
 
 ### Rolling rounds
 
-Use `python -m oci.rounds library profile --round 1 --library benchmarks/prior_rounds/library/unified_v4.json`
+Use `python -m oci.rounds library profile --round 1 --library benchmarks/prior_rounds/library/unified_v5.json`
 for an exploratory profile. The versioned draft and a registered round library
 are separate. A unified freeze requires the matching library in the round
 workspace, current tabular and record profiles, and a verified

@@ -100,31 +100,74 @@ def clinical_studies(
 ):
     """Independent multi-parent panel. Match every patient across distractor counts."""
     from scipy.special import expit
+
     from causal_programs import rmst
 
     if min(widths) < 8:
         raise ValueError("clinical stress cases need at least eight columns")
+    if sign not in (-1, 1):
+        raise ValueError("expected a sign of +/-1")
     rng = np.random.default_rng([seed, 0xC11])
     n = context + query
     x = rng.normal(size=(n, 8))
-    group = np.arange(n) % 2
-    rng.shuffle(group[:context])
-    rng.shuffle(group[context:])
-    x[:, 0] = group
+
+    def indicator(source):
+        values = np.arange(n) % 2
+        source.shuffle(values[:context])
+        source.shuffle(values[context:])
+        return values
+
+    # All three binary columns share the same margins and masking law.
+    # At least one is a distractor even in the narrow paired-interaction case.
+    group = indicator(rng)
+    x[:, 0], x[:, 6], x[:, 7] = group, indicator(rng), indicator(rng)
     x[:, 4] = np.log1p(rng.poisson(np.exp(0.5 * x[:, 1])))
     x[:, 5] = np.tanh(x[:, 2] * x[:, 3])
-    x[:, 6] = x[:, 1] + rng.normal(0, 0.3, n)
-    risk = 0.6 * x[:, 1] + 0.45 * x[:, 4] - 0.55 * x[:, 5] + 0.35 * x[:, 3]
-    conf = x[:, 1] - x[:, 4] + 0.5 * x[:, 7]
+    # Independent development laws, with the same parameters and patients
+    # for the randomized and observational versions of a seed.
+    law_rng = np.random.default_rng([seed, 0xC14])
+    weights = law_rng.uniform(0.25, 0.85, 4) * law_rng.choice([-1, 1], 4)
+    basis = np.stack([x[:, 1], x[:, 4], x[:, 5], x[:, 3]], axis=1)
+    if law_rng.integers(2):
+        basis[:, 3] = np.maximum(0.0, x[:, 3] - law_rng.uniform(-0.6, 0.6))
+    risk = basis @ weights
+    conf = basis[:, [0, 1, 3]] @ (
+        law_rng.uniform(0.4, 1.3, 3) * law_rng.choice([-1, 1], 3)
+    )
     treatment = expit(
         (0.0 if randomized else conf) + np.full(n, (-2.8, 0.0, 2.8)[seed % 3])
     )
     t = (rng.random(n) < treatment).astype(np.float32)
-    interaction = (2.0 * group - 1.0) * np.where(x[:, 2] > -0.3, 1.0, -0.4)
+    form = str(law_rng.choice(["pair", "threshold", "smooth", "main"]))
+    factor = {
+        "pair": 2 * x[:, 6] - 1,
+        "threshold": np.where(
+            x[:, 2] > law_rng.uniform(-0.8, 0.8), 1.0, -law_rng.uniform(0.2, 1.0)
+        ),
+        "smooth": np.tanh(law_rng.uniform(0.6, 2.0) * x[:, 3]),
+        "main": 1.0,
+    }[form]
+    interaction = (2.0 * group - 1.0) * factor
+    # Choose population parameters before looking at realized baseline risks.
+    # |contrast| <= 1.75 for all four laws. The RD and RR bounds below
+    # guarantee feasible arms for either sign, even with an extreme patient.
+    binary_link = str(law_rng.choice(["rd", "rr", "odds"]))
+    strength = {
+        "binary": {
+            "rd": law_rng.uniform(0.025, 0.10),
+            "rr": law_rng.uniform(0.04, 0.18),
+            "odds": law_rng.uniform(0.18, 0.95),
+        }[binary_link],
+        "continuous": law_rng.uniform(0.15, 0.75),
+        "rmst": law_rng.uniform(0.20, 1.00),
+    }
+    logit = risk + (-2.2, 0.0, 2.2)[(seed // 3) % 3]
     tables = []
     for p in widths:
         extra = np.random.default_rng([seed, p, 0xC12])
         noise = extra.standard_t(5, (n, p - 8))
+        for j in range(0, p - 8, 4):
+            noise[:, j] = indicator(extra)
         values = np.column_stack([x, noise]).astype(np.float32)
         mask = np.random.default_rng([seed, 0xC13]).random((8, n)).T < expit(
             -2.0 + 0.7 * x[:, 1:2]
@@ -133,7 +176,10 @@ def clinical_studies(
         noise[extra.random(noise.shape) < expit(-2.0 + 0.7 * x[:, 1:2])] = np.nan
         values[:, 8:] = noise
         tables.append((p, values[:, extra.permutation(p)].copy()))
+    # Pair the factual noise and RMST nuisance parameters across treatment
+    # laws. Only the treatment contrast changes within a given endpoint.
     for law in ("zero", "constant", "varying", "reversal"):
+        rng = np.random.default_rng([seed, 0xC15])
         contrast = sign * np.broadcast_to(
             {
                 "zero": 0.0,
@@ -145,13 +191,21 @@ def clinical_studies(
         )
         for endpoint in ("binary", "continuous", "rmst"):
             event = None
+            delta = strength[endpoint] * contrast
             if endpoint == "binary":
-                y0 = expit(risk + (-2.2, 0.0, 2.2)[(seed // 3) % 3])
-                y1 = expit(np.log(y0 / (1 - y0)) + 0.55 * contrast)
+                if binary_link == "rd":
+                    y0 = 0.18 + 0.64 * expit(logit)
+                    y1 = y0 + delta
+                elif binary_link == "rr":
+                    y0 = 0.75 * expit(logit)
+                    y1 = y0 * (1 + delta)
+                else:
+                    y0 = expit(logit)
+                    y1 = expit(logit + delta)
                 y = rng.random(n) < np.where(t, y1, y0)
             elif endpoint == "continuous":
                 y0 = risk
-                y1 = risk + 0.45 * contrast
+                y1 = risk + delta
                 y = np.where(t, y1, y0) + rng.exponential(size=n) - 1.0
             else:
                 params = rmst.draw_parameters(
@@ -162,27 +216,30 @@ def clinical_studies(
                 eta = np.tanh(risk)
                 h = params["horizon_days"]
                 y0 = rmst.arm_mean(eta, 0.0, params) / h
-                y1 = rmst.arm_mean(eta, -0.6 * contrast, params) / h
+                y1 = rmst.arm_mean(eta, -delta, params) / h
                 ft, event = rmst.sample_followup(
-                    eta, -0.6 * contrast, t, params, rng, censor_score=x[:, 4]
+                    eta, -delta, t, params, rng, censor_score=x[:, 4]
                 )
                 event = event.astype(np.float32)
                 y = rmst.followup_fraction(ft, event, h)
             for p, values in tables:
-                yield dict(
-                    seed=seed,
-                    endpoint=endpoint,
-                    law=law,
-                    randomized=randomized,
-                    width=p,
-                    group=group,
-                    X=values,
-                    t=t,
-                    y=y.astype(np.float32),
-                    event=event,
-                    true_y0=y0,
-                    true_ite=y1 - y0,
-                )
+                yield {
+                    "seed": seed,
+                    "endpoint": endpoint,
+                    "law": law,
+                    "modifier_form": form,
+                    "binary_link": binary_link if endpoint == "binary" else None,
+                    "contrast_unit": strength[endpoint],
+                    "randomized": randomized,
+                    "width": p,
+                    "group": group,
+                    "X": values,
+                    "t": t,
+                    "y": y.astype(np.float32),
+                    "event": event,
+                    "true_y0": y0,
+                    "true_ite": y1 - y0,
+                }
 
 
 def _fingerprint(data):
@@ -313,9 +370,10 @@ def compare(
 
     if blocks < 1:
         raise ValueError("need positive number of blocks")
-    from .presets import get_preset
-    from .model import TabularModelConfig
     from dataclasses import asdict
+
+    from .model import TabularModelConfig
+    from .presets import get_preset
 
     preset = get_preset("SparseTabularCausalPFN")
     full = clinical and blocks >= 25 and context >= 1000 and query >= 128
@@ -420,6 +478,18 @@ def compare(
             ):
                 rows.append(
                     {
+                        **(
+                            {
+                                k: study[k]
+                                for k in (
+                                    "modifier_form",
+                                    "binary_link",
+                                    "contrast_unit",
+                                )
+                            }
+                            if clinical
+                            else {}
+                        ),
                         **{
                             k: study[k]
                             for k in ("seed", "endpoint", "law", "width", "randomized")

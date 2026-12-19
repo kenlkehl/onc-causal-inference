@@ -14,9 +14,10 @@ from causal_programs.unified import (
     _log_integer,
     _rng,
     _unit,
-    draw_mechanism,
     collider_parents,
+    draw_mechanism,
     render,
+    reserved_count,
 )
 
 from .prior import _realize_column_types, sample_outcome_type
@@ -63,8 +64,21 @@ def _population(seed, n):
     return factors, float(selection), rng.uniform(0.12, 0.84)
 
 
-def _measure(factors, strength, p, rng):
+def _measure(factors, strength, p, rng, family="factor"):
     n, rank = factors.shape
+    # Draw parents and distractors from the same family. None of these
+    # column types identifies the number, location or role of the parents.
+    if family == "independent_binary":
+        rate = rng.uniform(0.20, 0.80, p)
+        return (rng.random((n, p), dtype=np.float32) < rate).astype(
+            np.float32
+        ), np.ones(p, bool)
+    if family == "independent_balanced":
+        return rng.integers(0, 2, (n, p), dtype=np.int8).astype(np.float32), np.ones(
+            p, bool
+        )
+    if family == "independent_normal":
+        return rng.standard_normal((n, p), dtype=np.float32), np.zeros(p, bool)
     loadings = rng.normal(size=(rank, p)).astype(np.float32)
     loadings /= np.linalg.norm(loadings, axis=0).clip(min=1e-8)
     latent = (factors @ loadings) * np.float32(strength)
@@ -192,6 +206,18 @@ def sample_unified_study(
     if not 1 <= n_ctx <= n_total:
         raise ValueError("invalid context length")
     options = library.raw.get("clinical", {})
+    coverage = library.raw.get("coverage", {})
+    family = "factor"
+    if coverage:
+        # Use the native width, never the optional padded width, for feasibility.
+        k = min(p, max(k, reserved_count(library, seed) + 1))
+        population = _rng(seed, 86)
+        if population.random() < coverage["independent_columns"]:
+            family = str(
+                population.choice(
+                    ["independent_binary", "independent_balanced", "independent_normal"]
+                )
+            )
     if p >= 15 and _rng(seed, 61).random() < options.get("dense", 0):
         k = min(p, max(k, int(_rng(seed, 71).integers(15, 41))))
     p += int(extra_features)
@@ -205,12 +231,14 @@ def sample_unified_study(
             else str(obs.choice(["mcar", "access"]))
         )
     heavy = missing != "complete" and obs.random() < options.get("heavy", 0)
-    core, binary = _measure(factors, strength, k, _rng(seed, 5))
-    dag = k >= 2 and obs.random() < options.get("dag", 0)
+    core, binary = _measure(factors, strength, k, _rng(seed, 5), family)
+    dag = family == "factor" and k >= 2 and obs.random() < options.get("dag", 0)
     if dag:
         core[:, 1] += np.sin(_unit(core[:, 0])) * 0.9
         binary[1] = False
-    categories = k >= 5 and obs.random() < options.get("one_hot", 0)
+    categories = (
+        family == "factor" and k >= 5 and obs.random() < options.get("one_hot", 0)
+    )
     if categories:
         stage = np.digitize(_unit(core[:, -1]), [-0.8, 0, 0.8])
         core[:, -4:] = np.eye(4)[stage]
@@ -232,7 +260,9 @@ def sample_unified_study(
         clinical_inputs=inputs,
     )
     observed = core.copy()
-    extraction = obs.random() < options.get("extraction", 0)
+    extraction = obs.random() < options.get("extraction", 0) and not mechanism.meta.get(
+        "shared_adjustment"
+    )
     if extraction:
         ix = obs.random(core.shape) < obs.uniform(0.02, 0.17)
         observed[ix] = core[obs.permutation(n_total)][ix]
@@ -299,7 +329,7 @@ def sample_unified_study(
         x[:, cols] = proxies
     for start in range(k + used + count, p, 128):
         cols = dest[start : start + 128]
-        block = _measure(factors, strength, len(cols), pad)[0]
+        block = _measure(factors, strength, len(cols), pad, family)[0]
         block[_mask(block, factors[:, :1], pad_mask, missing, heavy, n_ctx)] = np.nan
         x[:, cols] = block
     # Copies can substitute for a poorly measured cause without being a
@@ -313,6 +343,8 @@ def sample_unified_study(
         X=x, M=np.isnan(x).astype(np.float32), roles=roles, role_targets=role_targets
     )
     meta = episode["meta"]
+    if coverage:
+        meta["column_family"] = family
     support = {key: dest[indices].tolist() for key, indices in meta["support"].items()}
     meta.update(
         p=p,

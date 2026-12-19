@@ -61,6 +61,56 @@ def _rates(band, probabilities):
     }
 
 
+def realized_coverage(ep):
+    """Joint events in the generated data, rather than counts of proposed operators.
+
+    The margins are diagnostic cutoffs in probability, noise SD and horizon
+    fractions. Nothing in this function influences sampling or retries.
+    """
+    m = ep["meta"]
+    t, y, h = (set(m["support"][k]) for k in ("t", "y", "tau"))
+    endpoint = m["outcome_type"]
+    unit = m["noise_unit"] if endpoint == "continuous" else 1.0
+    margin = 0.2 if endpoint == "continuous" else 0.03
+    effect = ep["true_ite"].astype(float) / unit
+    two_sided = min(np.mean(effect > margin), np.mean(effect < -margin)) >= 0.1
+    separate = bool(h) and not h.intersection(t | y)
+    # A two-way product plus a main effect isn't a three-way interaction.
+    joint = separate and m["operators"]["tau"] in (["product"], ["epistasis"])
+    pair = joint and len(h) == 2
+    complete = m["missingness"] == "complete" and not m["extraction"]
+    n = m["n_ctx"]
+    quiet = False
+    if pair and complete and n >= 1000:
+        # Small marginal correlations are a descriptive check only. Skip
+        # degenerate columns instead of crediting undefined correlations.
+        x = np.column_stack((ep["X"][:n, sorted(h)], ep["t"][:n], ep["y"][:n]))
+        if (np.ptp(x, axis=0) > 0).all():
+            quiet = bool(np.max(np.abs(np.corrcoef(x.T)[:2, 2:])) < 0.10)
+    # Expected crude difference under a null effect, conditional on context X.
+    # No sampling noise from the realized treatment or outcome draws.
+    e = ep["true_propensity"][:n].astype(float)
+    base = ep["true_y0"][:n].astype(float) / unit
+    gap = np.mean((base - base.mean()) * (e - e.mean())) / max(
+        e.mean() * (1 - e.mean()), 1e-12
+    )
+    measured = complete and not m["unmeasured"] and not m["collider_parents"]
+    confounded_null = measured and bool(t & y) and m["effect_structure"] == "zero"
+    return {
+        "separate_main": separate and len(h) == 1,
+        "separate_pair": pair,
+        "separate_triple": joint and len(h) == 3,
+        "separate_pair_complete": pair and complete,
+        "low_marginal_pair": quiet,
+        "separate_pair_two_sided": pair and bool(two_sided),
+        "two_sided": bool(two_sided),
+        "measured_confounding_null": confounded_null,
+        "measured_null_positive_gap": confounded_null and bool(gap > margin),
+        "measured_null_negative_gap": confounded_null and bool(gap < -margin),
+        "measured_shared_support": measured and bool(t) and t == y,
+    }
+
+
 def _describe(rows):
     one_unit = len({m["outcome_type"] for m in rows}) == 1
     signals = {}
@@ -83,6 +133,12 @@ def _describe(rows):
         }
     return {
         "studies": len(rows),
+        "realized_coverage": {
+            k: sum(m["coverage_counts"][k] for m in rows)
+            for k in rows[0]["coverage_counts"]
+        }
+        if rows
+        else {},
         "exact_zero": sum(m["effect_structure"] == "zero" for m in rows),
         "sign_change": sum(m["sign_change"] for m in rows),
         "randomized": sum(m["randomized"] for m in rows),
@@ -136,7 +192,7 @@ def profile(prior, *, studies, patients, seed, single_draws, queries=0):
         ep = sample_tabular_study(
             seed + 2 * i, patients + queries, n_ctx=patients, prior=prior
         )
-        m = ep["meta"]
+        m = dict(ep["meta"], coverage_counts=realized_coverage(ep))
         for key, columns in m["support"].items():
             sensitivity.extend(
                 m["permutation_sensitivity"][key][str(j)] for j in columns
@@ -162,6 +218,10 @@ def profile(prior, *, studies, patients, seed, single_draws, queries=0):
         for group in m["operators"].values():
             operators.update(group)
         width = "1-5" if m["p"] <= 5 else "6-19" if m["p"] <= 19 else "20+"
+        cells["population/" + m.get("column_family", "factor")].append(m)
+        if m["p"] >= 200:
+            cells["200+"].append(m)
+            cells[m["outcome_type"] + "/200+"].append(m)
         for key in (
             "all",
             width,
@@ -186,7 +246,7 @@ def profile(prior, *, studies, patients, seed, single_draws, queries=0):
             or np.ptp(x) == 0
         ):
             continue
-        single.append(ep["meta"])
+        single.append(dict(ep["meta"], coverage_counts=realized_coverage(ep)))
         a, b = [float(ep["true_ite"][x == level].mean()) for level in (0, 1)]
         # Count repeated treatment surfaces to 0.1 percentage point. The deliberate
         # zero has its own count and does not mask collapse among active effects.

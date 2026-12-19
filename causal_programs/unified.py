@@ -66,6 +66,14 @@ _PROBS = (
     "randomized_probability",
     "flat_baseline_probability",
 )
+_COVERAGE = {
+    "independent_columns",
+    "shared_adjustment",
+    "separate_main",
+    "separate_pair",
+    "separate_triple",
+    "quantile_crossing",
+}
 
 
 def _number(x):
@@ -106,6 +114,19 @@ class UnifiedPrior:
             expected.add("rate_tails")
             _validate_rate_tails(raw["rate_tails"])
         if raw.get("schema") == SCHEMA:
+            if "coverage" in raw:
+                expected.add("coverage")
+                coverage = raw["coverage"]
+                if (
+                    not isinstance(coverage, dict)
+                    or set(coverage) != _COVERAGE
+                    or any(not _number(p) or not 0 <= p <= 1 for p in coverage.values())
+                    or sum(p for k, p in coverage.items() if k.startswith("separate_"))
+                    > 1
+                ):
+                    raise ValueError(
+                        "invalid coverage probabilities or disjoint support mass"
+                    )
             expected |= {
                 "clinical",
                 "rate_tails",
@@ -350,7 +371,7 @@ def _term(kind, x, rng):
     return lambda a: np.cos((a @ projection) * freq + bias) @ weights
 
 
-def _function(z, support, prior, rng, *, interaction=False):
+def _function(z, support, prior, rng, *, interaction=False, joint=False):
     """Require realized sensitivity for each labelled input, with knots and scaling fixed."""
     if not len(support):
         return np.zeros(len(z)), [], {}
@@ -363,7 +384,12 @@ def _function(z, support, prior, rng, *, interaction=False):
         size = min(
             len(indices), int(rng.integers(2 if kind == "product" else 1, limit + 1))
         )
-        if interaction and not terms and len(indices) >= 2:
+        if joint:
+            # Use every reserved input together. The ordinary interaction path
+            # can also draw a conjunction or combine several smaller terms.
+            kind = rng.choice(["product", "epistasis"])
+            size = len(indices)
+        elif interaction and not terms and len(indices) >= 2:
             kind = rng.choice(["conjunction", "epistasis"])
             size = min(len(indices), int(rng.integers(2, 4)))
         cols, indices = indices[:size], indices[size:]
@@ -557,6 +583,19 @@ def collider_parents(seed, n):
     return _rng(seed, 67).standard_normal((2, n))
 
 
+def reserved_count(prior, seed):
+    """Propose support before drawing the effect family, even on constant controls."""
+    cfg = prior.raw.get("coverage")
+    if not cfg:
+        return 0
+    u = _rng(seed, 80).random()
+    for k, name in enumerate(("separate_main", "separate_pair", "separate_triple"), 1):
+        u -= cfg[name]
+        if u < 0:
+            return k
+    return 0
+
+
 def draw_mechanism(
     prior,
     seed,
@@ -607,8 +646,31 @@ def draw_mechanism(
         if kind in ("varying", "reversal"):
             kind = "constant"
     flat = _rng(seed, 28).random() < prior.raw["flat_baseline_probability"]
-    y_idx = [] if flat else _support(eligible, [], prior, _rng(seed, 12))
-    t_idx = _support(eligible, y_idx, prior, _rng(seed, 13)) if not randomized else []
+    coverage = prior.raw.get("coverage", {})
+    requested_count = reserved_count(prior, seed)
+    reserved = []
+    parents = eligible
+    # Keep the sparse, dense and forced measurement designs intact. Reserve
+    # columns first so larger supports cannot crowd out the pure interaction.
+    flexible = not (needle or dense or clinical_inputs)
+    if flexible and requested_count and len(eligible) > requested_count:
+        order = _rng(seed, 81).permutation(eligible)
+        reserved, parents = order[:requested_count], order[requested_count:]
+    y_idx = [] if flat else _support(parents, [], prior, _rng(seed, 12))
+    t_idx = _support(parents, y_idx, prior, _rng(seed, 13)) if not randomized else []
+    shared_adjustment = (
+        flexible
+        and not randomized
+        and not flat
+        and (mask is None or not np.any(mask))
+        and _rng(seed, 82).random() < coverage.get("shared_adjustment", 0)
+    )
+    if shared_adjustment:
+        # A simple adjustment set across ALL effect families. Assignment
+        # and prognosis still draw their own operators, signs and strengths.
+        rng = _rng(seed, 83)
+        count = min(len(parents), int(rng.geometric(0.65)))
+        t_idx = y_idx = rng.choice(parents, count, replace=False)
     e_idx = (
         _support(eligible, np.union1d(y_idx, t_idx).astype(int), prior, _rng(seed, 14))
         if kind in ("varying", "reversal")
@@ -637,6 +699,8 @@ def draw_mechanism(
     interaction = _rng(seed, 64).random() < clinical.get("epistasis", 0)
     if interaction and not needle and len(e_idx) and len(eligible) >= 2:
         e_idx = _rng(seed, 65).choice(eligible, min(3, len(eligible)), replace=False)
+    if len(reserved) and len(e_idx):
+        e_idx = reserved
     if clinical_inputs and not needle:
         # Preserve deliberate randomization and flat prognoses. Where possible
         # force severity -> utilization <- access, with access affecting T.
@@ -659,17 +723,26 @@ def draw_mechanism(
     prognostic, y_ops, dy = _function(z, y_idx, prior, _rng(seed, 15))
     assignment, t_ops, dt = _function(z, t_idx, prior, _rng(seed, 16))
     modifier, e_ops, de = _function(
-        z, e_idx, prior, _rng(seed, 17), interaction=interaction
+        z,
+        e_idx,
+        prior,
+        _rng(seed, 17),
+        interaction=interaction,
+        joint=len(reserved) >= 2,
     )
     # These latent causes are never passed to the network. A shared cause
     # induces residual confounding. Separate causes can meet at a measured collider.
     hidden = _rng(seed, 66)
     unmeasured = (
-        not randomized and not flat and hidden.random() < clinical.get("unmeasured", 0)
+        not shared_adjustment
+        and not randomized
+        and not flat
+        and hidden.random() < clinical.get("unmeasured", 0)
     )
     collider = (
         table_width is not None
         and table_width > x.shape[1]
+        and not shared_adjustment
         and not randomized
         and not flat
         and hidden.random() < clinical.get("collider", 0)
@@ -757,6 +830,16 @@ def draw_mechanism(
         "n_mod": int((roles == 4).sum()),
         "n_dual": int((roles == 5).sum()),
     }
+    if coverage:
+        meta.update(
+            proposed_reservation=requested_count,
+            reserved_modifiers=len(reserved) if len(e_idx) else 0,
+            shared_adjustment=bool(shared_adjustment),
+            quantile_crossing=bool(
+                kind == "reversal"
+                and _rng(seed, 84).random() < coverage["quantile_crossing"]
+            ),
+        )
     if "rate_tails" in prior.raw:
         meta["propensity_band"] = rate_band
     return Mechanism(int(seed), prior, prognostic, modifier, t, propensity, roles, meta)
@@ -774,6 +857,10 @@ def _effect(m, attempt, band, magnitude):
     if kind == "reversal":
         # Put the zero of the link contrast strictly inside the realized support.
         cut = rng.uniform(0.3, 0.7) * np.ptp(m.modifier) + m.modifier.min()
+        if m.meta.get("quantile_crossing"):
+            # Split between actual levels, including binary and tied scores.
+            # Use one fixed cut across amplitude retries.
+            cut = _knot(m.modifier, _rng(m.seed, 85))
         return 0.0, sign * amplitude * (m.modifier - cut)
     if kind == "varying":
         # Use a positive multiplicative response. An unconstrained additive

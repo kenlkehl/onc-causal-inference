@@ -2214,10 +2214,9 @@ class SparseTabularCausalPFN(nn.Module):
                     cate_p_in = torch.cat(
                         [h2a + h2b, ((h2a - h2b).square() + 1e-6).sqrt(), cate_p_stats], dim=-1
                     )
-                    g_ptau = (
-                        torch.sigmoid(self.cate_pair_gate_head(cate_p_in)).squeeze(-1).clamp(1e-3, 1.0)
-                        * cate_pair_valid
-                    )
+                    g_ptau = self._context_pair_multiplier(
+                        cate_p_in, X_s, M_s, t_f, t_res, y_res, P_cate, cate_pair_a, cate_pair_b
+                    ) * cate_pair_valid
                     tau_parts.append(P_cate * g_ptau[None, :])
                 A_tau = torch.cat(tau_parts, dim=1)
             else:
@@ -2488,6 +2487,21 @@ class SparseTabularCausalPFN(nn.Module):
             y1_raw = (m_q + (1.0 - e_r_prob) * tau_q).clamp(-5.5, 5.5)
         return X_s, X2_s, M_s, X_sat, M_c, y0_raw, y1_raw, m_q, e_prob, e_r_prob, tau_q, h_m, h_tau, h_e
 
+    def _pair_multiplier(self, inputs, width):
+        return torch.sigmoid(self.cate_pair_gate_head(inputs)).squeeze(-1).clamp(1e-3, 1.0)
+
+    def _context_pair_multiplier(self, inputs, x, mask, treatment, t_res, y_res, pairs, a, b):
+        return self._pair_multiplier(inputs, x.shape[1])
+
+    def _arm_histogram(self, base_delta, delta_shift, sigma, scale):
+        center_delta = (base_delta + delta_shift).clamp(self.centers[0], self.centers[-1])
+        return -0.5 * (
+            (self.centers[None, None, :] - center_delta[..., None]) / sigma[..., None]
+        ).square()
+
+    def _final_arm_logits(self, logits, scale, base_delta, delta_shift):
+        return logits
+
     def query(
         self,
         X_q: torch.Tensor,
@@ -2528,11 +2542,8 @@ class SparseTabularCausalPFN(nn.Module):
                 base_delta = torch.stack([y0_raw, y1_raw], dim=1) - scale.base_token_offsets()[None, :]
             else:
                 base_delta = scale.to_grid_offsets(torch.stack([y0_raw, y1_raw], dim=1))
-            center_delta = (base_delta + delta_shift).clamp(self.centers[0], self.centers[-1])
             sigma = F.softplus(log_sigma + 0.5) + 0.15
-            solver_bin_logits = -0.5 * (
-                (self.centers[None, None, :] - center_delta[..., None]) / sigma[..., None]
-            ).square()
+            solver_bin_logits = self._arm_histogram(base_delta, delta_shift, sigma, scale)
 
             e_logit = e_prob.logit()
             prop_feats = torch.stack([e_prob, e_logit, h_e.sqrt(), log_n], dim=-1)
@@ -2543,6 +2554,7 @@ class SparseTabularCausalPFN(nn.Module):
             )
 
             outcome_logits = solver_bin_logits + self.attn_residual_scale.float() * attn_logits
+            outcome_logits = self._final_arm_logits(outcome_logits, scale, base_delta, delta_shift)
             prop_logits = base_prop_logit + self.prop_residual_scale.float() * attn_prop
             return outcome_logits, prop_logits
 
@@ -2602,6 +2614,12 @@ class SparseTabularCausalPFN(nn.Module):
         mean, _ = self.risk_stats(logits, scale)
         return mean
 
+    def _arm_targets(self, oracle, scale):
+        delta = scale.to_grid_offsets(oracle).clamp(self.centers[0], self.centers[-1])
+        nearest = (self.centers - delta[..., None]).abs().argmin(dim=-1)
+        sigma = self.bin_widths[nearest].unsqueeze(-1)
+        return (-0.5 * ((self.centers - delta[..., None]) / sigma).square()).softmax(dim=-1)
+
     def loss_components(
         self,
         outcome_logits: torch.Tensor,
@@ -2620,10 +2638,7 @@ class SparseTabularCausalPFN(nn.Module):
         """Histogram NLL + (scale-normalized) CATE loss + optional ARD CATE + propensity + role loss."""
         logits = outcome_logits.float()
         oracle = oracle_risks.float()
-        delta = scale.to_grid_offsets(oracle).clamp(self.centers[0], self.centers[-1])
-        nearest = (self.centers - delta[..., None]).abs().argmin(dim=-1)
-        sigma = self.bin_widths[nearest].unsqueeze(-1)
-        targets = (-0.5 * ((self.centers - delta[..., None]) / sigma).square()).softmax(dim=-1)
+        targets = self._arm_targets(oracle, scale)
         outcome_loss = -(targets * F.log_softmax(logits, dim=-1)).sum(dim=-1).mean()
         target_entropy = -(targets * targets.clamp_min(1e-12).log()).sum(dim=-1).mean().detach()
         outcome_kl = (outcome_loss.detach() - target_entropy).clamp_min(0.0)
