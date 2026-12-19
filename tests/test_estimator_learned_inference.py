@@ -15,7 +15,7 @@ from scripts.estimator_lab.confirm_models import digest
 from scripts.estimator_lab.history_bundle import build
 
 
-def make(tmp):
+def make(tmp, local_method="rotation"):
     from tokenizers import Tokenizer, models
 
     torch.manual_seed(256)
@@ -58,7 +58,7 @@ def make(tmp):
         Path(__file__).resolve().parents[1] / "research_models/study_effects/regression.npz"
     )
     folder = tmp / "reader"
-    build(folder, sources, rank=5)
+    build(folder, sources, rank=5, local_method=local_method)
     return folder
 
 
@@ -72,8 +72,9 @@ def chart(i):
     ]
 
 
-def test_context_and_query_alignment(tmp_path):
-    path = make(tmp_path)
+@pytest.mark.parametrize("method", ["rotation", "volume"])
+def test_context_and_query_alignment(tmp_path, method):
+    path = make(tmp_path, method)
     state = torch.get_rng_state()
     model = load(path)
     torch.testing.assert_close(torch.get_rng_state(), state)
@@ -81,6 +82,7 @@ def test_context_and_query_alignment(tmp_path):
     docs[1] = None
     q = [chart(81), [], None, chart(99)]
     a, b, s = model.reader.read(docs, q)
+    assert s["local_method"] == method
     assert s["local_status"] == "active" and s["missing_histories"] == 1
     assert s["missing_query_histories"] == 2 and s["local_columns"] == 5
     assert np.isnan(a[1]).all() and np.isnan(b[1:3]).all()

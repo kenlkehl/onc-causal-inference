@@ -24,6 +24,7 @@ from .reference import Reference
 from .segments import Segments
 from .study_space import StudySpace
 from .usage import LocalStudy, Usage
+from .volume import Coordinates
 
 ARTIFACTS = frozenset(
     ("tokenizer.json", "sequence.pt", "utility.pt", "reference.npz", "basis.npz", "regression.npz")
@@ -33,13 +34,24 @@ ARTIFACTS = frozenset(
 @dataclass(frozen=True)
 class LocalMap:
     tokenizer: Segments
-    projection: StudySpace
+    projection: StudySpace | Coordinates
+
+    @property
+    def width(self):
+        if isinstance(self.projection, Coordinates):
+            return len(self.projection.indices)
+        return self.projection.aligned.shape[1]
+
+    def local_values(self, x):
+        if isinstance(self.projection, Coordinates):
+            return self.projection.apply(x, smooth=True)
+        return self.projection.apply(x)
 
     @torch.no_grad()
     def transform(self, histories):
         x = Measurement.transform(self.tokenizer, histories).values()
         ten = torch.as_tensor(x, device=self.projection.center.device)
-        return self.projection.apply(ten).cpu().numpy()
+        return self.local_values(ten).cpu().numpy()
 
 
 @dataclass(frozen=True)
@@ -52,12 +64,14 @@ class LearnedReader:
     rank: int = 64
     power: float = 2.0
     max_adaptation: int = 4096
+    local_method: str = "rotation"
 
     def __post_init__(self):
         self.basis.validate()
         if (
             not isinstance(self.rank, (int, np.integer))
             or not isinstance(self.max_adaptation, (int, np.integer))
+            or self.local_method not in ("volume", "rotation")
             or self.rank < 1
             or self.max_adaptation < 4
             or not np.isfinite(self.power)
@@ -119,18 +133,26 @@ class LearnedReader:
         back = torch.as_tensor(self.reference.stats(u), device=self.device)
         stats = LocalStudy.context(x, torch.as_tensor(u, device=self.device), back)
         try:
-            space = stats.project(
-                self.prior, x, rank=min(len(rows) - 1, self.rank), power=self.power
-            )
+            rank = min(len(rows) - 1, self.rank)
+            if self.local_method == "volume":
+                # Each selected vocabulary measurement yields one smoothed
+                # coordinate, even for an unusually small local vocabulary.
+                space = Coordinates.fit(stats, self.prior, x, rank=rank, power=self.power)
+            else:
+                space = stats.project(self.prior, x, rank=rank, power=self.power)
         except ValueError as e:
             # An uninformative distribution may have no learned positive
             # evidence. Never replace missing features with query statistics.
-            if str(e) not in {"no positively aligned measurements", "no variable directions"}:
+            if str(e) not in {
+                "no positively aligned measurements",
+                "no variable directions",
+                "no variable measurements",
+            }:
                 raise
             return FittedReader(self, None, len(rows), str(e)), base
         local = LocalMap(tokens, space)
         f = FittedReader(self, local, len(rows), "active")
-        z = space.apply(x).cpu().numpy()
+        z = local.local_values(x).cpu().numpy()
         if full:
             return f, np.column_stack([base, z])
         extra = np.full((docs.n, z.shape[1]), np.nan)
@@ -167,7 +189,8 @@ class FittedReader:
             "reader": "learned_history",
             "local_contexts": self.n,
             "shared_columns": len(self.reader.basis.singular),
-            "local_columns": 0 if self.local is None else self.local.projection.aligned.shape[1],
+            "local_columns": 0 if self.local is None else self.local.width,
+            "local_method": self.reader.local_method,
             "local_status": self.status,
         }
 
@@ -227,5 +250,6 @@ def load(directory, *, device="cpu", max_adaptation=4096):
         rank=spec["local_rank"],
         power=spec["power"],
         max_adaptation=max_adaptation,
+        local_method=spec.get("local_method", "rotation"),
     )
     return Estimator(network.load(files["regression.npz"]), reader)

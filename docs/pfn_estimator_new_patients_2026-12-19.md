@@ -10,7 +10,7 @@ Use eight more synthetic training cohorts. These particular patients are disjoin
 |---|---:|---:|
 | breast_q03, breast_q05, liver_q03, lung_q04, lung_q05, rectum_q01, rectum_q05, testis_q01 | 1,200 | 288 |
 
-Use the same pre-index notes in each comparison. Remove the repeated structured summary from all charts. The primary and alternative learned readers will be selected on the existing development data and identified before scoring. The original reader and a separate comparison using the recorded table receive the same treatment estimator. A fifth comparator assigns everyone the two marginal estimates for the arms. It uses arm means for complete outcomes and arm-specific Kaplan–Meier areas for RMST. The covariates of the structured comparator are supplied in random column order without roles, clinical names or signed effects. It can have information absent from text.
+Use the same pre-index notes in each comparison. Remove the repeated structured summary from all charts. We chose the two learned readers below on other development data. The original reader and a separate comparison using the recorded table receive the same treatment estimator. A fifth comparator assigns everyone the two marginal estimates for the arms. It uses arm means for complete outcomes and arm-specific Kaplan–Meier areas for RMST. The covariates of the structured comparator are supplied in random column order without roles, clinical names or signed effects. It can have information absent from text.
 
 ### Patient outcomes
 
@@ -27,3 +27,14 @@ We evaluate patient effect RMSE, average effect RMSE for the query population, c
 ## Separation of roles
 
 [Extraction](../scripts/estimator_lab/extra_histories.py) verifies row separation, produces encoded histories and stores the original reader's outputs. It does not open the recorded clinical variables. [Scoring](../scripts/estimator_lab/extra_panel.py) first freezes the complete input features, model identity and evaluation code. Only after that does the [simulator](../scripts/estimator_lab/extra_studies.py) create treatments and outcomes. The estimator receives a factual Study object. Protocol digests detect changes and support reproducibility. They do not create a blinded data enclave.
+
+## Reader selection
+
+The primary [portable reader](pfn_estimator_learned_inference_2026-12-19.md) combines 64 [correlated directions](pfn_estimator_correlated_2026-12-19.md) shared across studies with 64 local coordinates learned from the context histories. I chose this version because it has already improved both patient effect estimates and average effects in two development cohorts. The alternative keeps the shared model and replaces local compression with up to 160 smoothed [vocabulary measurements](../oci/note_learning/volume.py). Its appeal is the retention of signals in individual local coordinates. Its larger dimension makes this a comparison of complete readers. Either method can learn to rely on a writer's shortcuts.
+
+Both use the same trained weights and FP32 predictions. Each fits its local representation to the 1,200 patients before transforming the other 288. The following SHA-256 values identify the manifests used in the [feature export](../scripts/estimator_lab/extra_views.py). Each manifest includes the digest of every trained file.
+
+- Primary `0e6df58eedc4e9ae72459f8945466d3f94b308990a03326c5d85a49a4eb43fdf`
+- Alternative `a00c833f0f889a6b60922e96475f487398e313bca80a99589562a8bf4b7fc7e8`
+
+The outcome generation and reporting protocol remains fixed for both. We make no switches between the two after seeing their performance on these patients.

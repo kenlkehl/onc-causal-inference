@@ -10,7 +10,7 @@ from oci.note_learning.inference import ARTIFACTS, load
 from .confirm_models import digest
 
 
-def build(out, files, *, power=2.0, rank=64):
+def build(out, files, *, power=2.0, rank=64, local_method="rotation"):
     if set(files) != ARTIFACTS:
         raise ValueError("incomplete release")
     out.mkdir(parents=True, exist_ok=False)
@@ -22,6 +22,8 @@ def build(out, files, *, power=2.0, rank=64):
         "power": power,
         "sha256": {name: digest(out / name) for name in sorted(files)},
     }
+    if local_method != "rotation":
+        identity["local_method"] = local_method
     key = out / "model.json"
     key.write_text(json.dumps(identity, sort_keys=True, indent=2, allow_nan=False) + "\n")
     load(out)
@@ -39,6 +41,7 @@ if __name__ == "__main__":
     p.add_argument("--reference", type=Path, default=Path("lab/similarity/other/all.npz"))
     p.add_argument("--rank", type=int, default=64)
     p.add_argument("--power", type=float, default=2.0)
+    p.add_argument("--local-method", choices=["rotation", "volume"], default="rotation")
     a = p.parse_args()
     sources = {name: getattr(a, Path(name).stem) for name in ARTIFACTS}
-    print(build(a.out, sources, power=a.power, rank=a.rank))
+    print(build(a.out, sources, power=a.power, rank=a.rank, local_method=a.local_method))
