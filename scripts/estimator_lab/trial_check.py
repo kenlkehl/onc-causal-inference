@@ -1,4 +1,4 @@
-"""Score frozen estimators on independent, completely followed randomized patients.
+"""Score frozen estimators on independent randomized patients.
 
 These are checks of group means, calibration and paired differences in
 squared error. They neither identify individual counterfactual outcomes nor
@@ -75,7 +75,17 @@ def population(pred, delta, span, alternative, bins):
 
 
 def evaluate(
-    pred, treatment, y, probability, *, endpoint, reference=None, horizon=None, event=None, bins=5
+    pred,
+    treatment,
+    y,
+    probability,
+    *,
+    endpoint,
+    reference=None,
+    horizon=None,
+    event=None,
+    bins=5,
+    censoring_bounds=False,
 ):
     """No training, model selection or probability estimation happens here."""
     pred = np.asarray(pred, dtype=float)
@@ -93,6 +103,8 @@ def evaluate(
         raise ValueError("require complete observed outcomes")
     if reference is not None:
         reference = np.asarray(reference, dtype=float)
+    if censoring_bounds and endpoint != "rmst":
+        raise ValueError("censoring bounds require RMST")
     unit = None
     if endpoint == "rmst":
         event = np.asarray(event)
@@ -105,7 +117,7 @@ def evaluate(
             or np.any(y < 0)
         ):
             raise ValueError("invalid horizon, time or event indicator")
-        if np.any((event == 0) & (y < horizon)):
+        if not censoring_bounds and np.any((event == 0) & (y < horizon)):
             raise ValueError(
                 "incomplete restricted survival time, do not drop or impute censored patients"
             )
@@ -134,6 +146,10 @@ def evaluate(
         u = np.maximum((unit - pred[:, 1]) / p, pred[:, 0] / (1.0 - p))
         v = np.minimum(-pred[:, 1] / p, (pred[:, 0] - unit) / (1.0 - p))
         spans = [unit / (1.0 - p), unit / p, u - v]
+    if censoring_bounds:
+        from .trial_ranges import ranges
+
+        return ranges(pred, a, y, event, p, unit, reference, bins, spans)
     out = {
         "n": n,
         "counts": np.bincount(a.astype(int), minlength=2).tolist(),
@@ -204,6 +220,7 @@ def analyze(a):
         event=values("event") if "event" in fields else None,
         bins=a.bins,
         reference=ref,
+        censoring_bounds=getattr(a, "censoring_bounds", False),
     )
     text = json.dumps(report, allow_nan=False, indent=2) + "\n"
     fd = os.open(a.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -219,6 +236,11 @@ if __name__ == "__main__":
     p.add_argument("out", type=Path)
     p.add_argument("--reference", type=Path)
     p.add_argument("--bins", type=int, default=5)
+    p.add_argument(
+        "--censoring-bounds",
+        action="store_true",
+        help="For RMST, enclose all possible completions of early right-censoring, with simultaneous uncertainty bands.",
+    )
     p.add_argument(
         "--independent-randomization",
         action="store_true",

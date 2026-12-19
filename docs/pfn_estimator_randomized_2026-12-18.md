@@ -6,7 +6,7 @@ The [validation tool](../scripts/estimator_lab/trial_check.py) is independent of
 
 * Use a new patient sample. Freeze the models, target population, prediction time, outcome, treatment definitions, comparisons and analysis before using these assignments or outcomes. Neither model may have trained or selected thresholds on these evaluation patients. The file checks cannot establish this.
 * Supply the **known probability of assignment to treatment 1** under independent Bernoulli randomization. This includes individual probabilities strictly between zero and one. Treatment means assigned treatment. The calculation does not cover cluster randomization, fixed arm totals, response-adaptive designs, or observational propensity scores.
-* Require complete outcome ascertainment. For restricted mean survival time (RMST), each patient's restricted time must be known through the chosen horizon or the earlier event. A censoring time shorter than the horizon makes this calculation unavailable. Dropping those rows can bias the assessment.
+* The point estimate requires complete outcome ascertainment. For restricted mean survival time (RMST), each patient's restricted time must be known through the chosen horizon or the earlier event. A censoring time shorter than the horizon makes this calculation unavailable. Dropping those rows can bias the assessment. With incomplete follow-up use the [range of possible results](pfn_estimator_followup_2026-12-19.md) and include every patient.
 * The randomized population may differ from the observational cohort where the estimates will be used. Examine eligibility, availability of the same baseline information and treatment versions separately. The assessment checks the population being scored.
 
 ## Worked example

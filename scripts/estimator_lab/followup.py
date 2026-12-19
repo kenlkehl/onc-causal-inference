@@ -21,7 +21,7 @@ def lifetime(early, late, water, cut=0.5):
     return np.minimum(water / early, cut) + np.maximum(water - early * cut, 0.0) / late
 
 
-def design(i, n=4096, q=512):
+def design(i, n=4096, q=512, *, both_means=False):
     rng = np.random.default_rng([637392, i])
     m = n + q
     x = rng.standard_normal((m, 32))
@@ -53,7 +53,7 @@ def design(i, n=4096, q=512):
         study = Study(x[:n], a, time_unit * np.minimum(c, T), x[n:], "rmst", T <= c, time_unit)
         yield (
             Example(study, mu[n:] * time_unit, time_unit, {"seed": i, "law": which, "ot": "rmst"}),
-            mu[idx],
+            mu[:n] if both_means else mu[idx],
             shared[:n],
         )
 

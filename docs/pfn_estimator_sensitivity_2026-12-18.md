@@ -2,7 +2,7 @@
 
 A frozen model predicts two expected outcomes per person. We want to know whether its average benefit is plausible, how well each arm is calibrated, and whether differences between patients improve prediction. One treatment and one response per person are available. A censored patient may have only a lower bound on the response.
 
-The [sensitivity calculation](../scripts/estimator_lab/sensitivity_check.py) asks how strong an assumption about treatment choice is needed to support any of those conclusions. It uses a new set of patients. It fits no estimator. The separate [randomized trial check](pfn_estimator_randomized_2026-12-18.md) works with known independent assignment probabilities and complete follow-up.
+The [sensitivity calculation](../scripts/estimator_lab/sensitivity_check.py) asks how strong an assumption about treatment choice is needed to support any of those conclusions. It uses a new set of patients. It fits no estimator. The separate [randomized trial check](pfn_estimator_randomized_2026-12-18.md) uses known independent assignment probabilities. It also provides [bounds under incomplete survival follow-up](pfn_estimator_followup_2026-12-19.md).
 
 ## Assumptions and limits
 
