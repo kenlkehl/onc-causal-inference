@@ -210,3 +210,9 @@ driver=(python -m scripts.estimator_lab.reader_panel "$work/dev" {0..5})
   "$work/recorded/develop" --views "${views[@]}"
 "${driver[@]}" --views learned_fusion "${views[@]}" --report "$work/width15/added"
 ~~~
+
+## Backbone provenance
+
+The frozen six-layer encoder matches the repository's local TinyOncBERT checkpoint byte for byte. Its weights have SHA-256 `2c05dbfec432ab9ff4f9be76815e109cb9d885ee59c0391094b62f5ecc539f36`. The saved training configuration names the training split of `ksg-dfci/mmai-synthetic-1226/patients/all_synthetic_notes.parquet`, two million sentences and 250,000 windows, with Qwen3-Embedding-0.6B as the teacher. The [backbone objective](../oci/longitudinal/tinyoncbert.py) includes masked language modeling, alignment to the teacher, preservation of sentence similarities and a negation task.
+
+The checkpoint dates to November 22. The mixed Gemma and Nemotron corpus for these experiments was generated in December. This supports treating the rendered notes as new to the checkpoint. It does not establish that every underlying simulated patient, source template or repeated phrase was absent from the earlier corpus. The split checks on the paired readers are stronger than the provenance check on the frozen language model. Holding that model fixed across the amount and zeroed channels controls for shared pretraining in their paired comparison.
