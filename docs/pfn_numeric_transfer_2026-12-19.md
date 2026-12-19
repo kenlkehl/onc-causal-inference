@@ -1,0 +1,155 @@
+# How well did the PFN read the numbers in a medical history?
+
+December 19, 2026 · Six synthetic development populations
+
+**Keep the number and the language around it together.** The older PFN had two ways of using an amount. Its neural encoder could learn which numbers to attend to. Its clustering step compressed repeated numbers into one value per feature. The second approach frequently put different measurements into the same feature. A new reader learned to recognize many measurements from the text alone by comparing notes and dated records in a separate historical population. It improved prediction of expected outcomes, but it also raised average treatment-effect error.
+
+## What went into the test
+
+The [protocol](pfn_representation_study_2026-12-19.md) uses the same 4,096 study and 512 query patients per cancer population. Remove the standard summary from each note and keep dates relative to the treatment index. This comparison does not supply source note types. The old [PFN preprocessing](../scripts/estimator_lab/pfn_values.py) uses its frozen six-layer TinyOncBERT with 384-dimensional states. It reads chunks of up to 64 tokens, with a maximum of 2,048 chunks per patient. For numeric mentions it keeps the amount plus the vector at a masked position in the surrounding text. We saved the contextual vectors in half precision. These results concern the PFN's **reading components** connected to the frozen hybrid treatment estimator. They do not measure the full multimodal PFN.
+
+There were 27,648 histories with 1,149,238 notes. The cap affected 60 patients. We retained 10,797,901 of 10,827,439 chunks (99.73%) and detected 22,042,406 numerical mentions. The small loss in aggregate can still be extensive for a particular long record.
+
+## Why a feature can have the wrong meaning
+
+For each cohort the PFN builds 128 clusters of masked contexts using only the study patients. It uses up to 8,192 distinct anchors, weighted by log support, and 12 spherical k-means iterations. Each mention goes to the nearest cluster if cosine similarity is at least 0.70. This accepted 99.92% of mentions. Within each patient and cluster the score is cosine similarity plus 0.15 times the relative note position. Highest score wins, with near ties averaged. This does not guarantee the latest reading. The PFN orders clusters by coverage and fits its robust scaling on study patients.
+
+An empty feature, two readings of the same test on different dates and a collision between two tests are different events. The [audit](../scripts/estimator_lab/numeric_overlap.py) checks both missingness and competition. It also tests that the reconstructed choices agree with the original projection given the same fitted centroids. The table uses **only the 3,072 query patients**.
+
+| Question | Count | Fraction |
+|---|---:|---:|
+| Did a slot receive a number? | 278,860 / 393,216 | 70.9% |
+| Did a filled slot have multiple distinct values? | 222,466 / 278,860 | 79.8% |
+| Did a filled slot have different values on the same date? | 78,890 / 278,860 | 28.3% |
+| Did the winner come from an earlier date than another eligible mention? | 48,617 / 278,860 | 17.4% |
+| Did a slot with a verified measurement include two distinct verified measurement types? | 44,925 / 160,918 | 27.9% |
+
+**Verification** requires a separate classifier trained on other people to identify the measurement from its masked context with at least 80% confidence. The same patient, date and amount must then occur in exactly one of the 38 candidate channels in the separate dated record, and the channel must agree with the classifier. The dated record enters this diagnostic only. A repeated test on the same patient cannot satisfy the two-type criterion by itself. A matching date and value can sometimes be a coincidence. Slots without a verified event are unclassified. Of **all** filled slots, 16.1% had at least two verified types. Across the six populations the fraction of slots with a verified event that contained more than one type ranged from 27.5% to 28.7% among query patients and from 27.4% to 28.7% in the context sample.
+
+For example, absolute lymphocyte and neutrophil counts competed in 9,521 slots, chloride and CO₂ in 8,871, and creatinine and glucose in 6,947. These counts can overlap. A measurement can also appear in multiple slots. Across 82,937 query patient–measurement combinations with verified eligible mentions, a mention of that measurement won at least one slot 87.0% of the time. The latest eligible day survived in 68.9%. We credit all winners in a tie.
+
+An independent re-fit of the original GPU clustering changed 2 of 3,538,944 entries versus the stored matrix across all patients. The diagnostic replay using another fit differed in 2 entries versus the archive, with a maximum absolute change of 88. The two fresh fits differed in 4. No missingness changed. We compared with absolute tolerance 0.0001 and relative tolerance 0.00001. The centroid routine uses parallel floating-point sums and the winner is a discrete choice. The empirical differences are rare but can matter for individual values. We kept the original stored matrix for evaluating predictions.
+
+## Learning the identity of a measurement
+
+We trained the [cross-record reader](pfn_cross_record_learning_2026-12-19.md) to classify the masked context using the coincidence of patient, date and amount between two historical inputs. This required neither a curated list of names in the text nor any treatment labels. On the six development populations we counted **unique** patient, day, amount and channel combinations before selecting the most confident reading per day. Each comparison is limited to the channels available to this classifier. These figures measure agreement with another simulated source of the same event.
+
+| Type | Channels | Predicted events | In dated record | Exact matches | Matches / predictions | Matches / dated events |
+|---|---:|---:|---:|---:|---:|---:|
+| Labs | 20 | 6,120,916 | 7,110,514 | 6,116,231 | 99.92% | 86.02% |
+| Vitals | 7 | 2,862,225 | 2,872,359 | 2,862,221 | 99.9999% | 99.65% |
+| Patient reports | 11 | 0 | 1,677,247 | 0 | Undefined | 0% |
+
+These histories often repeat laboratory results verbatim. The notes do not offer the same access to patient reports. The [separate transfer check](pfn_cohort_transfer_results_2026-12-19.md) examines what information about reports was actually available.
+
+## Did better measurement help treatment predictions?
+
+The treatment estimator learned from observed treatment and response only. The references are the learned neural text representation with local vocabulary and that representation plus the separate dated series. The other rows add features derived from **the same notes**. The classifier contributes a time-weighted level and a change for each of 38 channels. The sparse columns count toward the displayed widths even if an individual study has no observations for a particular measurement.
+
+Entries are RMSE for **CATE / ATE / arm outcomes**. Lower is better. Binary and RMST units are percentage points of risk and of the follow-up horizon. Continuous uses units of outcome noise. There are five study mechanisms in each of six cohorts per endpoint. All comparisons use the same patients and treatment draws.
+
+| Inputs | Width | Binary | Continuous | RMST |
+|---|---:|---:|---:|---:|
+| PFN numeric clusters alone | 128 | 8.33 / 2.84 / 17.16 | .310 / .111 / .851 | 10.22 / 3.20 / 15.53 |
+| Text reference | 144 | 7.00 / 2.00 / 10.22 | .228 / .063 / .464 | 7.56 / 1.64 / 9.09 |
+| Add cluster presence | 272 | 7.38 / 2.06 / 10.41 | .246 / .068 / .470 | 8.00 / 1.85 / 9.26 |
+| Add cluster values | 272 | 7.26 / 2.37 / 10.34 | .236 / .075 / .465 | 7.76 / 2.21 / 9.15 |
+| Add identified levels and changes | 220 | 7.04 / 2.29 / 9.75 | .225 / .068 / .431 | 7.45 / 1.96 / 8.63 |
+| Add separate dated series | 208 | 6.74 / 2.01 / 9.57 | .222 / .063 / .425 | 7.30 / 1.70 / 8.49 |
+
+Adding identified measurements improved arm prediction error in five of six cancers for binary outcomes and six of six for the other two endpoints. ATE error rose in the pooled comparison for every endpoint and in every leave-one-cancer-out version of that comparison. Grouping and feature width both changed. These results cannot isolate the effect of the collisions. They argue for testing the value channel within a model of fixed width.
+
+## The neural path
+
+The [matched comparison](../oci/representation_lab/readers.py) uses the PFN's within-note pooling, eight numerical attention queries and two-layer temporal transformer. One version receives the exact amounts. Another receives zero in the numerical input channel, with mention locations, text vectors and dates intact. A third neural network learns soft groups of numerical mentions and calculates weighted amounts, spread and changes over time. It pools chunk vectors for the remaining information. This changes the architecture.
+
+All three use the same 21,396 historical records from 21 other cohorts. We took every fourth block of 64 records in each cohort. Of these people, 18,160 were used for fitting, 2,155 for choosing the epoch and 1,081 for reference. The 96 historical supervision directions were estimated ahead of time on the full historical training panel. This provides extra supervision beyond the subsample. None of the development patients contributed. In each case a separate historical panel of randomized trials determines an 80-feature projection. The 64 features from vocabulary learned locally in the study remain identical. We used a common sparsity penalty of 0.15 to retain all 80 directions. Larger penalties left some unused in at least one reader.
+
+For a separate diagnostic we fitted regressions in the 4,096 context patients to reconstruct creatinine and performance status. Those are the two factors in the simulated lab interaction. Applying the known interaction formula to those reconstructions in new patients gave mean R² of .34 with zeroed values, .83 with exact values and .86 using the time-weighted neural summaries. The original larger reader gave .85. The diagnostic knows which variables and function to reconstruct. The treatment model never receives that information.
+
+### Did one reader simply have more examples?
+
+We [retrained the convolutional reader](../scripts/estimator_lab/shared_patients.py) on the same people as the PFN. This held fixed the row order, historical targets, batch size of 48, 24-epoch budget, learning rates and split for selecting a checkpoint. The networks have different sizes, optimizers use weight decay .05 and .04, and the PFN starts from a pretrained contextual encoder. Identical patient exposure during this phase does not imply identical total training resources. We [reduced the outputs](../scripts/estimator_lab/reader_complements.py) from each architecture and three combinations to the same 80 shared directions using the same historical people and sparsity penalty. The vocabulary component is fixed throughout.
+
+Each entry is a diagnostic R² on the query patients, averaged equally across populations. The timing example combines triage call frequency and weight change. The triple combines a cancer-specific measurement, note count and hemoglobin. In every column the evaluator has to be told which factors to reconstruct.
+
+| Reader | Lab and performance status | Timing | One cancer-specific factor | Triple |
+|---|---:|---:|---:|---:|
+| PFN with zeroed amounts | .344 | .154 | .423 | .387 |
+| PFN with amounts | .828 | .681 | .424 | .591 |
+| Learned weighted summaries | .858 | .598 | .437 | .388 |
+| Convolutional reader | .814 | .532 | .437 | .570 |
+| Convolution and PFN with zeroed amounts | .778 | .530 | .433 | .550 |
+| Convolution and PFN with amounts | .856 | .698 | .437 | .586 |
+| Convolution and weighted summaries | .865 | .605 | .432 | .568 |
+| Convolution trained on the larger sample, same projection sample | .851 | .618 | .636 | .590 |
+
+Having explicit measurements helped the PFN recover the timing interaction. Increasing the number of histories used to train the convolutional reader helped considerably on the cancer-specific factor. Neither observation establishes how well a new study can learn the effect of these variables from its outcomes.
+
+### Adding the historical reader to the existing one
+
+In an exploratory secondary analysis we kept every text feature of the larger convolutional reader and appended 80 more. The PFN and weighted summaries here were both trained on the 18,160-person sample, with penalty .20 in the historical projection. The full convolutional reader uses the larger sample. These variants increase width to 224. The control that zeros the numbers needs a lower penalty to deliver the full 80 directions. We keep those experiments separate.
+
+| Endpoint | Features | CATE | ATE | Arm error | Calibration 0 / 1 | Gain |
+|---|---|---:|---:|---:|---:|---:|
+| Binary | Original | 7.00 | 2.00 | 10.22 | 2.30 / 2.15 | 27.0% |
+| | With weighted summaries | 6.93 | 1.96 | 10.19 | 2.26 / 2.06 | 28.4% |
+| | With PFN | 6.74 | 1.97 | 9.82 | 2.23 / 2.06 | 32.5% |
+| Continuous | Original | .228 | .063 | .464 | .082 / .079 | 44.6% |
+| | With weighted summaries | .225 | .058 | .459 | .083 / .077 | 45.5% |
+| | With PFN | .222 | .060 | .442 | .082 / .077 | 47.4% |
+| RMST | Original | 7.56 | 1.64 | 9.09 | 2.35 / 2.37 | 46.0% |
+| | With weighted summaries | 7.43 | 1.57 | 9.03 | 2.38 / 2.28 | 47.6% |
+| | With PFN | 7.32 | 1.66 | 8.74 | 2.34 / 2.33 | 49.5% |
+
+CATE and arm error fell with the added PFN features on all three endpoints after leaving out any one cancer. The number of cancers with lower CATE error was four, five and six respectively. **The effect depended on what made treatment work.** In cases driven by call frequency and weight change, binary personalization gain increased from 8.9% to 30.8%, continuous from 40.4% to 49.1%, and RMST from 44.1% to 58.6%. In the three-way cases the new gains were −0.7%, 3.9% and 5.8%. On RMST studies with exactly zero effect the standard deviation of the predicted benefit increased from 0.25 to 0.43 percentage points, and CATE error increased from 0.52 to 0.67. A separate new-patient assessment has to cover other mechanisms.
+
+## Reproduction
+
+Start with the indexed histories and existing auxiliary trial panel. Place the original model and tokenizer in a local directory named lab/tinyoriginal. Prepare the development records and the indicated historical subsample. Keep the export code fixed while building a cache. It stores a digest of its own source.
+
+~~~bash
+work=lab/reader_work
+for split in develop auxiliary; do
+    names=$(find "lab/raw_notes/$split" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort)
+    if [ "$split" = auxiliary ]; then parts=4; else parts=1; fi
+    python -m scripts.estimator_lab.pfn_values "lab/raw_notes/$split" "$CACHE" "$split" $names --parts "$parts"
+done
+python -m scripts.estimator_lab.pfn_numkm "$CACHE" "$work/numkm" {0..5}
+python -m scripts.estimator_lab.match_fit "$CACHE" "$work/matched"
+python -m scripts.estimator_lab.match_read "$CACHE" "$work/matched" {0..5} --audit
+python -m scripts.estimator_lab.numeric_overlap "$CACHE" "$work/slot_verified" {0..5}
+for kind in pfn masked moments; do
+    python -m scripts.estimator_lab.pfn_learn "$CACHE" "$work/$kind" "$kind" --bf16
+    python -m scripts.estimator_lab.pfn_read "$CACHE" "$work/$kind" {0..5}
+done
+python -m scripts.estimator_lab.pfn_width "$work/width15" masked pfn moments --penalty .15
+~~~
+
+Use the [scoring driver](../scripts/estimator_lab/reader_panel.py) and the common 64 local features for the matched neural comparisons. Use the [collision tests](../tests/test_numeric_overlap.py) to check the handling of time, ties, distinct verified measurements and empty slots. The full-scale quantity experiment is [described separately](pfn_quantity_learning_2026-12-19.md).
+
+For the comparison at fixed training size, run the following additional steps. Use a new results directory when changing a reader that already has stored scores. The scoring script rejects mismatched inputs.
+
+~~~bash
+dest="$work/small_cnn"
+python -m scripts.estimator_lab.shared_patients "$dest"
+python -m scripts.estimator_lab.reader_complements "$dest"
+v=(view_{masked,pfn,moments,subcnn,fullcnn,with_masked,with_pfn,with_moments}+view_local)
+driver=(python -m scripts.estimator_lab.reader_panel "$work/comparison" {0..5})
+src=("$work/width15"/{pfn,masked,moments}/values/develop "$dest/values/develop" "$work/recorded/develop")
+"${driver[@]}" --paths "${src[@]}" --views "${v[@]}" --probes
+"${driver[@]}" --views "${v[@]}" --probes --report "$dest/probes"
+"${driver[@]}" --paths "${src[@]}" --views "${v[@]}"
+"${driver[@]}" --views "${v[@]}" --report "$dest/summary"
+~~~
+
+For the exploratory additions use the .20 projection and preserve the convolutional reference.
+
+~~~bash
+python -m scripts.estimator_lab.pfn_width "$work/width80" pfn moments --penalty .20
+python -m scripts.estimator_lab.reader_panel "$work/append" {0..5} \
+  --paths lab/neural/dirPaired/values/develop "$work/width80"/{pfn,moments}/values/develop \
+  --views learned_fusion learned_fusion+view_{pfn,moments}
+python -m scripts.estimator_lab.reader_panel "$work/append" {0..5} \
+  --views learned_fusion learned_fusion+view_{pfn,moments} --report "$work/append/summary"
+~~~

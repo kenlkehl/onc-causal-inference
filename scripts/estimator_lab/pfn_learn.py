@@ -11,7 +11,7 @@ import torch
 
 from oci.learned_axes.reader import held_risk, loss
 from oci.note_learning.relative import packs
-from oci.representation_lab import readers
+from oci.representation_lab import mapped, readers
 from oci.representation_lab.streams import Store, read_shards
 
 from .confirm_models import digest
@@ -38,6 +38,8 @@ def population(a):
             raise ValueError("unpaired task observations")
     a_pos = np.argsort(ids)
     stores = []
+    use_map = getattr(a, "mapped", False)
+    shards = mapped.panels if use_map else read_shards
     source = {}
     for j, (key, expected) in enumerate(groups):
         if j >= a.sites:
@@ -46,7 +48,7 @@ def population(a):
         with np.load(a.raw / "auxiliary" / key / "records.npz") as f:
             rows = f["patients"]
         np.testing.assert_array_equal(np.sort(rows), expected)
-        stores.extend(read_shards(folder, rows, "auxiliary", stride=a.stride))
+        stores.extend(shards(folder, rows, "auxiliary", stride=a.stride))
         with np.load(folder / "000000.npz") as f:
             source[key] = json.loads(str(f["identity"]))
         if (
@@ -61,7 +63,7 @@ def population(a):
         != 1
     ):
         raise ValueError("inconsistent embedding models")
-    study = Store.concatenate(stores)
+    study = mapped.stack(stores) if use_map else Store.concatenate(stores)
     index = a_pos[np.searchsorted(ids[a_pos], study.rows)]
     np.testing.assert_array_equal(ids[index], study.rows)
     ref = np.isin(index, r)
@@ -148,6 +150,7 @@ def fit(a):
             for f in (
                 Path(__file__),
                 Path(readers.__file__),
+                Path(mapped.__file__),
                 Path(readers.__file__).with_name("streams.py"),
             )
         },
@@ -231,6 +234,11 @@ def arguments(p):
     p.add_argument("--device", default="cuda")
     p.add_argument("--targets", type=int, default=96)
     p.add_argument("--sites", type=int, choices=range(1, 22), default=21)
+    p.add_argument(
+        "--mapped",
+        action="store_true",
+        help="map uncompressed float16 embeddings directly from the local cache",
+    )
     p.add_argument("--stride", type=int, default=4)
 
 

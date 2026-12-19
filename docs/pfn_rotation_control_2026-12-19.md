@@ -1,0 +1,66 @@
+# Can the study find a signal that survives in a text embedding?
+
+December 19, 2026 · Representation experiments
+
+One measurement may be spread across several numbers in the vector representing a patient. A diagnostic regression trained to recover that measurement can use all of them. A treatment study never gets the same instruction. It has to learn **which** measurements matter and how they act together from treatment assignments and noisy individual outcomes.
+
+## A control that preserves every bit of information in principle
+
+Take the same 80 text features produced by the shared neural reader. Keep the final 64 features learned from local language unchanged. Compare the original representation with [three independently rotated copies](../scripts/estimator_lab/scramble_axes.py) of the 80, using the same rotations for every site, applied to study and query patients alike. Every pairwise Euclidean distance and inner product is unchanged, up to rounding. There is an exact linear inverse. The [tests](../tests/test_scramble_axes.py) check that property. Fit the same estimator in each new study on all 144 columns. This study treats the columns as potentially meaningful measurements. It does not label them as an arbitrary dense block for blind separation.
+
+For a simple example suppose the original $X_j$ are independent standard normal variables. Write $Z=XQ$ for an orthogonal matrix $Q$. For distinct $j,k$ and distinct $a,b$,
+
+$$
+\mathrm{Corr}(X_j X_k,Z_a Z_b)=Q_{ja}Q_{kb}+Q_{jb}Q_{ka}.
+$$
+
+Expand the products and use independence. Only the two matching permutations survive. The three-factor result for distinct indices on both sides is a sum of six products. In a diffuse rotation a typical coefficient in $Q$ is of order $1/\sqrt{p}$. A fixed product then contributes very little, even though the original interaction can be recovered exactly by taking the right linear combinations first.
+
+This observation suggests two different ways of improving a system. Historical evidence may help organize the features into useful directions. Alternatively a study estimator might learn to search more general functions of the data. For a finite study the more general search also has a greater risk of fitting noise. Actual clinical features have different distributions, correlations and missingness. The rotation intervention tests sensitivity empirically, without assuming normality of text embeddings.
+
+## Can language organize the features?
+
+Hold the output width at 80 shared and 64 local features. Use the enrolled patients from the same six development populations throughout. Separate three choices.
+
+* **How the shared encoder is trained.** One encoder learns from simulated randomized trials. One learns to predict [separate pretreatment records](pfn_cross_record_learning_2026-12-19.md) with no treatment or outcome supervision. One starts at the trial-trained checkpoint and fine-tunes using both objectives.
+* **How its measurements are oriented.** Fit a sparse basis using either associations with a separate 1,536-trial panel or associations with anonymous token frequencies. The latter uses the square root of the token fraction and up to 3,072 terms ranked by excess association above within-cohort permutation noise. Projection fitting uses 80,697 auxiliary people, including the reader's earlier validation sample. This excludes the 4,248 reference people used for scaling. It uses neither the development patients nor their scores. We try the same decreasing sequence of penalties until all three readers produce 80 directions. The first successful penalty is 0.15 in both modes.
+* **How local language enters.** Keep the standard 64 features from a model that used historical trial responses. In separate conditions use [64 vocabulary features](pfn_unlabeled_words_2026-12-19.md) learned locally by normalizing word counts relative to the background corpus. Only the combination of pretreatment training, word orientation and this unsupervised local representation removes trial responses from the entire representation stage. The treatment estimator itself still has the same previously fitted weights.
+
+The [historical archive](../scripts/estimator_lab/reader_archive.py) stores raw patient feature vectors in a checked row order. The [projection code](../scripts/estimator_lab/align_readers.py) consumes only those features and the indicated source of associations. These changes of basis can alter the subspace as well as its orientation. Only the rotation intervention is guaranteed to keep all information.
+
+### What the diagnostic can read
+
+Each entry is the mean R² among query patients, measuring how well separate regressions trained with context labels can reconstruct known quantities. The lab interaction involves creatinine and performance status. The final column uses a cancer-specific finding, volume of documentation and hemoglobin. We apply the same interaction function to the reconstructed measurements. The clinical variables and corresponding functions are used only for this diagnostic.
+
+| Training | Orientation | Local words | Common measurements | Cancer-specific findings | Lab pair | Three factors |
+|---|---|---|---:|---:|---:|---:|
+| Trials | Trials | Standard | .78 | .69 | .85 | .60 |
+| Trials | Words | Standard | .71 | .67 | .59 | .55 |
+| Paired records | Trials | Standard | .56 | .63 | .33 | .50 |
+| Paired records | Words | Standard | .54 | .63 | .32 | .47 |
+| Both | Trials | Standard | .77 | .69 | .85 | .59 |
+| Both | Words | Standard | .70 | .67 | .61 | .54 |
+| Trials | Words | Unsupervised | .70 | .51 | .58 | .37 |
+| Paired records | Words | Unsupervised | .51 | .44 | .26 | .43 |
+
+Richer clinical supervision in the original reader had a substantial advantage for the lab pair. Associations with word frequency alone poorly identified the corresponding directions. This pattern can differ in [other embedding geometries](pfn_estimator_anchor_budget_2026-12-19.md).
+
+## Reproduction
+
+Use the stored features from the [reader study](pfn_representation_study_2026-12-19.md), the larger reader and the [two readers trained using paired histories](pfn_cross_record_learning_2026-12-19.md).
+
+~~~bash
+w=lab/reader_work
+python -m scripts.estimator_lab.scramble_axes "$w/rotation"
+python -m scripts.estimator_lab.reader_archive lab/neural/parallel/best.pt "$w/fixed_text/parallel.npz"
+for name in no_trials joint_targets; do
+    python -m scripts.estimator_lab.reader_archive "$w/$name/best.pt" "$w/fixed_text/$name.npz"
+done
+for mode in trial lexical; do
+    python -m scripts.estimator_lab.align_readers fit "$mode" "$w/aligned"
+    python -m scripts.estimator_lab.align_readers export "$mode" "$w/aligned"
+done
+python -m scripts.estimator_lab.reader_panel "$w/dev" {0..5} \
+  --paths "$w"/{recorded,rotation}/develop lab/neural/dirPaired/values/develop \
+  --views learned_fusion view_rotate{1,2,3}+view_local
+~~~

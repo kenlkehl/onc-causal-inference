@@ -14,6 +14,7 @@ from oci.note_learning.full_text import Architecture, FullReader, SequenceStore
 from oci.note_learning.records import Histories
 from oci.representation_lab import quantity
 
+from . import reader_archive
 from .confirm_models import digest
 from .event_train import groups, trials
 from .quantity_fit import options, population, window
@@ -47,6 +48,7 @@ def check(a):
         "checkpoint": digest(checkpoint),
         "network": meta["starting"],
         "second": digest(a.other),
+        "text_panel": digest(a.text_panel) if a.text_panel else None,
         "code": digest(Path(__file__)),
         "count": a.count,
         "penalty": a.penalty,
@@ -58,6 +60,8 @@ def historical(a, encoder):
     spec, _, obs, _, ids, _, _, _, _ = groups(a)
     if digest(a.other) == spec["trials"]:
         raise ValueError("projection overlaps training trials")
+    if a.text_panel:
+        return reader_archive.read(a.text_panel, a.net, a.data, a.root)
     f = pool(
         encoder, EventStore(obs, a.device), mixed=torch.device(a.device).type == "cuda"
     )
@@ -158,6 +162,7 @@ def run(a):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     options(parser)
+    parser.add_argument("--text-panel", type=Path)
     parser.add_argument("indices", nargs="*", type=int)
     parser.add_argument(
         "--group", choices=["develop", "indirect", "extra"], default="develop"
