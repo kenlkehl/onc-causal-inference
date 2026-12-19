@@ -10,11 +10,16 @@ from .hint_power import EXPERIMENTS, REPEATS, SCALES, SHAPES
 from .metrics import summary
 
 
-def read(root):
+def read(root, pooled=None):
     frames = []
     for index in range(EXPERIMENTS):
         for n in (4096, 20000):
             df = pd.read_csv(root / f"{index:02}_{n}.csv")
+            methods = {"constant", "hard", "soft", "adaptive"}
+            if pooled is not None:
+                alt = pd.read_csv(pooled / f"{index:02}_{n}.csv")
+                df = pd.concat([df, alt], ignore_index=True)
+                methods.update(["pool_50", "pool_90", "pool_99"])
             if not (df.n == n).all() or not (df.population == index).all():
                 raise ValueError("inconsistent populations")
             if not np.isfinite(df.select_dtypes(include="number")).all().all():
@@ -24,7 +29,7 @@ def read(root):
             expected = {(j, "constant", 0.0) for j in range(REPEATS)} | {
                 (j, order, h) for j in range(REPEATS) for order in SHAPES for h in SCALES if h > 0
             }
-            if set(df.method) != {"constant", "hard", "soft", "adaptive"}:
+            if set(df.method) != methods:
                 raise ValueError("missing comparator")
             for method, g in df.groupby("method"):
                 want = (
@@ -70,7 +75,7 @@ def aggregate(df, keys):
 
 
 def run(a):
-    df = read(a.root)
+    df = read(a.root, a.pooled)
     a.out.mkdir(exist_ok=False, parents=True)
     keys = ["n", "order", "h", "method"]
     main = df.query("method!='adaptive'")
@@ -88,4 +93,5 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("out", type=Path)
     p.add_argument("--root", type=Path, default=Path("lab/hint_power"))
+    p.add_argument("--pooled", type=Path)
     run(p.parse_args())

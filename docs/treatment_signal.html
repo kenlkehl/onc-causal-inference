@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>How much of the treatment effect can the chart reveal?</title>
+<style>
+:root{--ink:#102f3d;--soft:#485e6a;--jade:#006c60;--ochre:#995009;--line:#c6d6d5;--wash:#d8eee6}
+*{box-sizing:border-box}body{margin:0;background:#f8faf9;color:var(--ink);font:16px/1.48 system-ui,sans-serif;font-variant-numeric:tabular-nums}main{max-width:1150px;margin:auto;padding:38px 26px}header{padding-bottom:1.6rem;border-bottom:1px solid var(--ink)}.kicker{color:var(--jade);text-transform:uppercase;letter-spacing:.12em;font-weight:700;font-size:.77rem}h1,h2{font:normal 2.5rem/1.1 Georgia,serif;margin:.55em 0 .38em;letter-spacing:-.02em}h1{font-size:clamp(2.25rem,4.8vw,4.15rem);max-width:16em;margin-top:.29em}h2{font-size:1.72rem}p{max-width:75ch;margin:.55em 0;color:var(--soft)}header p{font-size:1.12rem}
+section{display:grid;grid-template-columns:minmax(225px,27%) 1fr;gap:4%;align-items:start}
+button,select,input{font:inherit;color:inherit;accent-color:var(--jade)}button,select{background:white;border:1px solid #76918f;padding:.48rem .7rem;border-radius:6px;cursor:pointer}button:hover{color:var(--jade);border-color:var(--jade);background:#edf7f5}button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #cf772c;outline-offset:2px}form{padding:1.2rem 0}label{display:block;font-weight:600;font-size:.89rem}output{float:right;color:var(--jade);font-size:1.03rem}input{width:100%;margin:12px 0 18px}select{width:100%;margin:.62rem 0 1.1rem}
+.actions{display:flex;flex-wrap:wrap;gap:.45rem;margin:.2rem 0 1rem;font-size:.84rem}article{padding:1.4rem 0;min-width:0}.answers{display:grid;grid-template-columns:1fr 1fr 1.1fr;gap:1rem;margin-bottom:1.4rem}.answers div{border-top:3px solid var(--ink);padding-top:.45rem}.answers div:first-child{border-top-color:var(--ochre)}.answers div:last-child{border-top-color:var(--jade)}.answers strong{display:block;font-weight:600;letter-spacing:-.04em;font-size:clamp(1rem,2.5vw,1.77rem);line-height:1.35}.answers small{display:block;min-height:3.3em}.answers div:last-child strong{color:var(--jade)}.answers div:first-child strong{color:var(--ochre)}
+figure{margin:0;background:white;border:1px solid var(--line);border-radius:10px;padding:1rem}figcaption{font-weight:600}svg{display:block;width:100%;height:auto}svg text{font-size:13px;fill:var(--soft)}.legend{display:flex;flex-wrap:wrap;gap:.5rem 1.1rem;font-size:.81rem;color:var(--soft)}.legend span:before{content:"";display:inline-block;vertical-align:middle;width:1.55em;height:.6em;margin-right:.4rem}.band:before{background:var(--wash);border-bottom:2px solid var(--jade)}.limit:before{border-top:2px dashed var(--ochre)}.n:before{border-left:2px solid #122e42;width:.1em!important}.fine{font-size:.88rem;color:var(--soft)}#reading{margin-top:1.1rem;font-size:1.04rem;line-height:1.55;color:var(--ink)}
+footer{margin-top:1.1rem;border-top:1px solid var(--line);padding:1rem 0}a{color:var(--jade)}
+@media(max-width:800px){main{padding:25px 16px}section{display:flex;flex-direction:column}form,article{width:100%;padding:.55rem 0}form{display:grid;grid-template-columns:1fr 1fr;column-gap:1.3rem}form h2,.actions,form p{grid-column:1/-1}figure{padding:.55rem}.answers{gap:.55rem}.answers small{min-height:4.8em}.answers strong{font-size:clamp(.92rem,3.55vw,1.45rem)}svg text{font-size:16px}.actions{margin:0}output{font-size:.94rem}}@media(max-width:475px){svg text{font-size:19px}form{column-gap:.9rem}label{font-size:.82rem}select{font-size:.86rem}.answers small{font-size:.73rem}button{font-size:.77rem}}
+</style>
+</head>
+<body>
+<main>
+<header><div class="kicker">Oncology causal inference &nbsp;/&nbsp; Methods lab</div>
+<h1>How much can the chart reveal about treatment benefit?</h1>
+<p>Suppose treatment helps some patients and harms others by the same amount. The true rule involves one unknown combination of patient characteristics. Even a perfect reader has to contend with missing information and limited study size.</p></header>
+<noscript>Enable JavaScript to explore this mathematical example.</noscript>
+<section>
+<form id="settings">
+<h2>Design a study</h2>
+<div><label for="n">Patients <output id="nLabel"></output></label><input type="range" min="500" max="100000" step="500" value="20000" id="n"></div>
+<div><label for="h">Risk difference <output id="hLabel"></output></label><input type="range" min="0.5" max="15" step="0.5" value="2.5" id="h"></div>
+<div><label for="k">Possible traits <output id="kLabel"></output></label><input type="range" min="3" max="500" step="1" value="12" id="k"></div>
+<div><label for="d">Traits in the rule</label><select id="d"><option value="1">One</option><option value="2">Two</option><option value="3" selected>Three</option></select></div>
+<div><label for="c">Clues per trait <output id="cLabel"></output></label><input type="range" min="1" max="16" value="10" id="c"></div>
+<div><label for="p">Clue accuracy <output id="pLabel"></output></label><input type="range" min="51" max="100" value="67" id="p"></div>
+<div class="actions"><button type="button" id="strong">Stronger clues and effect</button><button type="button" id="large">500 traits</button><button type="button" id="reset">Reset</button></div>
+<p class="fine">Risk differences are in percentage points (pp). Each clue is a noisy indication of one binary trait. The ideal reader knows which clues belong together and how reliable they are.</p>
+</form>
+<article>
+<div class="answers" aria-live="polite">
+<div><small>Underlying variation available in the record</small><strong id="Q"></strong></div>
+<div><small>Fraction of available variation recoverable</small><strong id="U"></strong></div>
+<div><small>Fraction of underlying variation recoverable</small><strong id="T"></strong></div></div>
+<figure>
+<figcaption>Underlying treatment effect variation recoverable by an ideal estimator</figcaption>
+<svg viewBox="0 0 660 345" role="img" aria-label="The possible fraction recovered as sample size increases" id="curve"></svg>
+<div class="legend"><span class="limit">Record ceiling</span><span class="band">Mathematical bounds</span><span class="n">Selected study size</span></div></figure>
+<p id="reading"></p>
+<p class="fine">The band brackets the best possible average performance under this model. Its width measures how far apart the mathematical bounds are. It has no confidence level. Actual algorithms can perform much worse.</p>
+</article>
+</section>
+<footer><h2>What the calculation assumes</h2>
+<p>A single binary outcome is observed under a randomly assigned treatment. Patients have independent, equally prevalent binary traits. The clues about a trait are independent given its value. The correct combination of traits is uniformly selected once per study. Changing any one of the relevant traits reverses the treatment effect. Neither arm has prognostic variation outside that rule.</p>
+<p>The estimator knows the study design, effect size, interaction order and measurement process. It must learn the identity of the relevant traits and which way the effect goes. Recovery is the expected reduction in squared error relative to giving everyone the true average benefit of zero.</p>
+<p class="fine">This mathematical example illustrates statistical limits. Clinical trial planning requires study-specific assumptions and analysis. All calculations run locally. <a href="pfn_estimator_signal_2026-12-19.md">Assumptions and proof</a></p>
+</footer>
+</main>
+<script>
+"use strict";
+function choose(k,d){
+  let count = 1;
+  for (let i = 1; i <= d; ++i) count *= (k - i + 1) / i;
+  return Math.round(count);
+}
+function experiment(k,d,c,p,h){
+  const M=choose(k,d), atoms=[];
+  for (let j=0;j<=Math.floor(c/2);++j){
+    function mass(b){return choose(c,b)*Math.pow(p,b)*Math.pow(1-p,c-b)}
+    const x=p===1?1:Math.tanh((c-2*j)*Math.atanh(2*p-1));
+    atoms.push([x,mass(j)+(j===c-j?0:mass(c-j))]);
+  }
+  let terms=[[1,1]];
+  for(let i=0;i<d;++i)terms=terms.flatMap(([x,r])=>atoms.map(([z,w])=>[x*z,r*w]));
+  const avg=f=>terms.reduce((a,[x,r])=>a+r*f(x),0);
+  const Q=Math.min(1,avg(x=>x*x)), aff=Math.min(1,avg(x=>Math.sqrt(1-h*h*x*x)));
+  const tGrid=Array.from({length:96},(_,j)=>1+.01*Math.pow(6000,j/95)).map(t=>{
+    const l=Math.log(avg(x=>.5*(Math.pow(1+h*x,t)+Math.pow(1-h*x,t))));
+    return [l/t,(1-t)*Math.log(M)/t];
+  });
+  function bounds(n){
+    const a=h*h*Q;
+    const linear=n*a/(M+(n-1)*a);
+    const lower=Math.max(linear,1-Math.pow(aff,n)-(M-1)*Math.pow((1+aff)/2,n));
+    const difference=-Math.expm1(n*(Math.log1p(-a)-Math.log1p(a)));
+    const signed=.5*(n*Math.log1p(a)+Math.log(difference)-Math.log(2*M));
+    const cap=Math.min(0,signed,...tGrid.map(([l,b])=>l*n+b));
+    return [lower,Math.max(lower,Math.exp(cap))];
+  }
+  return {M,Q,bounds};
+}
+
+const read=id=>document.getElementById(id);
+const label=(id,value)=>{read(id).textContent=value};
+function pct(value,up){
+  const v=1000*Math.max(0,Math.min(1,value));
+  return ((up?Math.ceil(v):Math.floor(v))/10).toFixed(1)+"%";
+}
+const compact=(lo,hi)=>pct(lo,false).slice(0,-1)+"–"+pct(hi,true);
+function plot(n,model){
+  const {Q,bounds}=model;
+  const x=v=>64+570*Math.log(v/500)/Math.log(200);
+  const y=u=>285-258*u;
+  const samples=Array.from({length:151},(_,i)=>500*Math.pow(200,i/150));
+  const band=samples.map(v=>[x(v),...bounds(v).map(b=>y(b*Q))]);
+  let s="";
+  for(const tick of [0,.25,.5,.75,1]){
+    const at=y(tick);
+    s+='<path stroke="#d6e3e2" d="M64 '+at+'h570"/><text text-anchor="end" x="54" y="'+(at+5)+'">'+(tick*100)+'%</text>';
+  }
+  for(const val of [500,2000,10000,50000,100000]){
+    s+='<text text-anchor="middle" x="'+x(val)+'" y="309">'+(val<1000?val:val/1000+"k")+'</text>';
+  }
+  const path=(points,j)=>points.map(r=>r[0].toFixed(2)+","+r[j].toFixed(2)).join(" ");
+  const rev=band.slice().reverse();
+  const point=bounds(n).map(z=>y(z*Q));
+  s+='<text text-anchor="middle" x="350" y="338">Patients (log scale)</text>';
+  s+='<polygon points="'+path(band,1)+" "+path(rev,2)+'" fill="#d8eee6"/>';
+  for(const j of [1,2])s+='<polyline fill="none" stroke="#006c60" stroke-width="2" points="'+path(band,j)+'"/>';
+  s+='<path d="M64 '+y(Q)+'h570" stroke="#995009" stroke-dasharray="6 4" stroke-width="2"/>';
+  s+='<path d="M'+x(n)+' 27v258" stroke="#102f3d" stroke-width="1.5"/>';
+  for(const v of point)s+='<circle cx="'+x(n)+'" cy="'+v+'" r="4" fill="#102f3d"/>';
+  read("curve").innerHTML=s;
+}
+function update(){
+  const [n,k,d,c,p,h]=["n","k","d","c","p","h"].map(id=>Number(read(id).value));
+  const model=experiment(k,d,c,p/100,h/100);
+  const {M,Q,bounds}=model;
+  const [lo,hi]=bounds(n);
+  label("nLabel",n.toLocaleString("en-US"));label("kLabel",k);label("cLabel",c);
+  label("pLabel",p+"%");label("hLabel","±"+h+" pp");
+  label("Q",(100*Q).toFixed(1)+"%");label("U",compact(lo,hi));label("T",compact(Q*lo,Q*hi));
+  const arms=(50-h/2).toFixed(2)+"% and "+(50+h/2).toFixed(2)+"%";
+  label("reading","The two outcome risks are "+arms+". Which treatment has the higher risk depends on the patient. There "+(M===1?"is one possible combination":"are "+M.toLocaleString("en-US")+" possible combinations")+" of traits, each with two directions of effect. Even with unlimited data, the record reveals at most "+pct(Q,true)+" of the underlying variation.");
+  plot(n,model);
+}
+const form=read("settings");
+form.addEventListener("input",update);
+read("reset").onclick=()=>{form.reset();update()};
+read("strong").onclick=()=>{form.reset();read("p").value=74;read("h").value=5;update()};
+read("large").onclick=()=>{read("k").value=500;update()};
+update();
+</script>
+</body>
+</html>

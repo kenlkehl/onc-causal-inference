@@ -51,3 +51,40 @@ def test_reliability_from_independent_clues():
     assert np.sum(x**2 * a) == pytest.approx(q)
     with pytest.raises(ValueError):
         bracket(20000, 12, 3, 10, 0.0, 0.01)
+
+
+def test_browser_and_research_calculations_agree():
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    if not shutil.which("node"):
+        pytest.skip("optional JavaScript runtime")
+    page = Path(__file__).resolve().parents[1] / "docs" / "treatment_signal.html"
+    pure = page.read_text().split("<script>")[1].split("const read=")[0]
+    cases = [
+        (k, d, 10, p, h, n)
+        for k, d, p, h, n in product(
+            (12, 32, 500),
+            (1, 2, 3),
+            (0.67, 0.74, 0.82, 1.0),
+            (0.01, 0.025, 0.05, 0.10),
+            (4096, 20000),
+        )
+    ]
+    code = (
+        pure
+        + "\nconst values="
+        + json.dumps(cases)
+        + """
+    console.log(JSON.stringify(values.map(([k,d,c,p,h,n])=>{
+        const study=experiment(k,d,c,p,h)
+        return [study.Q,...study.bounds(n)]
+    })))"""
+    )
+    values = json.loads(subprocess.check_output(["node", "-"], input=code, text=True))
+    for case, v in zip(cases, values, strict=True):
+        k, d, c, p, h, n = case
+        b = bracket(n, k, d, c, 2 * p - 1, h)
+        np.testing.assert_allclose(v, [b["observable"], b["lower"], b["upper"]], atol=2.0e-9)

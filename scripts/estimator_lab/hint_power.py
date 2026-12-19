@@ -77,19 +77,24 @@ def samples(records, n, seed, repeats=REPEATS):
     return info, np.column_stack(arms), np.column_stack(responses).astype(float), targets, states
 
 
-def evaluate(prepared, q, a, y, info):
+def evaluate(prepared, q, a, y, *, pooled=False):
     # Estimators only use the learned posterior, assignments and factual observations.
-    for method, pred in fit(prepared, q, a, y).items():
-        for j in range(len(info)):
+    if pooled:
+        from .sparse_pool import fit as run
+    else:
+        run = fit
+    for method, pred in run(prepared, q, a, y).items():
+        for j in range(a.shape[1]):
             yield j, method, pred[:, j, :]
-    for j, item in enumerate(info):
-        if item["rep"] == 0:
-            study = Study(prepared.values, a[:, j], y[:, j], q, "binary")
-            out, _ = predict(study, prepared=prepared)
-            yield j, "adaptive", out["adaptive"]
+    if pooled:
+        return
+    for j in range(min(a.shape[1], 1 + len(SHAPES) * (len(SCALES) - 1))):
+        study = Study(prepared.values, a[:, j], y[:, j], q, "binary")
+        out, _ = predict(study, prepared=prepared)
+        yield j, "adaptive", out["adaptive"]
 
 
-def study(i, n, repeats=REPEATS, q=1024):
+def study(i, n, repeats=REPEATS, q=1024, *, pooled=False):
     seed = 42900 + i if i >= 0 else 87000 - i
     rng = np.random.default_rng([seed, 1901])
     k = int(rng.integers(9, 17))
@@ -104,7 +109,7 @@ def study(i, n, repeats=REPEATS, q=1024):
         x = np.zeros((len(x), 1))
     prepared = Observations.from_means(x[:n])
     info, a, y, targets, states = samples(records, n, seed, repeats)
-    for j, method, out in evaluate(prepared, x[n:], a, y, info):
+    for j, method, out in evaluate(prepared, x[n:], a, y, pooled=pooled):
         truth = targets[j]
         tau = truth[:, 1] - truth[:, 0]
         pred = out[:, 1] - out[:, 0]
@@ -134,7 +139,10 @@ if __name__ == "__main__":
     p.add_argument("index", type=int)
     p.add_argument("--parts", type=int, default=1)
     p.add_argument("--root", type=Path, default=Path("lab/hint_power"))
+    p.add_argument("--pooled", action="store_true")
     args = p.parse_args()
+    if args.pooled and args.root == Path("lab/hint_power"):
+        p.error("specify a distinct --root for --pooled")
     args.root.mkdir(exist_ok=True, parents=True)
     start = time.monotonic()
     for i in range(args.index, EXPERIMENTS, args.parts):
@@ -144,7 +152,7 @@ if __name__ == "__main__":
             path = args.root / f"{i:02}_{n}.csv"
             if path.exists():
                 continue
-            df = pd.DataFrame(study(i, n))
+            df = pd.DataFrame(study(i, n, pooled=args.pooled))
             if not np.isfinite(df.select_dtypes(include="number")).all().all():
                 raise ArithmeticError("invalid measurement")
             df.to_csv(path.with_suffix(".tmp"), index=False)
