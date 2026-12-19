@@ -103,6 +103,10 @@ result = model.predict(
 
 Each history is a list of dated note dictionaries. Numeric and repeated inputs use `x` and `query_x`, or `streams` and `query_streams`. For survival also pass `event` and `horizon`. The caller is responsible for patient identity and for separating the context and query in this lower-level interface. Score a batch of new patients in a single call to share the context fit.
 
+### Using a pretrained reader for dated measurements
+
+For the 90 measurement channels in the [learned time-series model](../../research_models/learned_series/README.md), add `--series-model research_models/learned_series`. This option uses the original dates and units, keeps the reader weights fixed and reports how many observations could be used. It also works jointly with `research_models/learned_history` for clinical notes.
+
 ## What permits a causal interpretation?
 
 The treatment versions, decision time, outcome and follow-up definition must be coherent. Comparing the two estimates causally requires exchangeability after measuring baseline characteristics, treatment support and consistency, with additional follow-up assumptions for survival. These conditions can fail even if a predictor fits the observed outcomes extremely well. The [measurement example](../../docs/pfn_estimator_measurement_2026-12-18.md) illustrates this with exact probabilities.

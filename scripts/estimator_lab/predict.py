@@ -145,6 +145,12 @@ def study(a):
         data["embedding_rank"] = "auto" if a.embedding_rank == "auto" else int(a.embedding_rank)
     if "streams" in data:
         data["summaries"] = getattr(a, "summaries", ("last",))
+    if getattr(a, "series_model", None) is not None:
+        from oci.trajectory_learning.inference import attach
+
+        if "series" not in data:
+            raise ValueError("--series-model requires a series field in all records")
+        model = attach(model, a.series_model, device=a.device)
     prediction = model.predict(**data, diagnostics=True)
     fields = ("mu0", "mu1", "cate")
     if "order_repeats" in prediction:
@@ -205,7 +211,9 @@ def study(a):
             for k in ("temporal_columns", "missing_streams", "missing_query_streams")
         }
     if "series" in data:
-        summary["series"] = {k: prediction[k] for k in ("series_channels", "series_columns")}
+        summary["series"] = {
+            key: value for key, value in prediction.items() if key.startswith("series_")
+        }
     encoded = json.dumps(summary, allow_nan=False, indent=2) + "\n"
     # Never clobber an existing file or print patient values to stdout.
     fd = os.open(a.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -227,6 +235,9 @@ if __name__ == "__main__":
         "--embedding-rank", help="optional trailing block rank (auto or a positive integer)"
     )
     p.add_argument("--device", default="cpu")
+    p.add_argument(
+        "--series-model", type=Path, help="learned reader for named series in known units"
+    )
     p.add_argument(
         "--order-repeats", type=int, help="average over 2 to 128 shuffles using stable context IDs"
     )
