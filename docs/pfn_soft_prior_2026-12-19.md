@@ -49,3 +49,47 @@ dest=lab/reader_work/guided
 python -m scripts.estimator_lab.guided_panel "$dest" {0..5}
 python -m scripts.estimator_lab.guided_panel "$dest" {0..5} --report
 ~~~
+
+## Development results
+
+For each endpoint there were 30 studies, six per effect pattern. RMSE below is in percentage points of binary probability, noise standard deviations, or percentage points of the restricted time horizon. ATE error is the RMSE for the average effect in each query sample. The arm error pools the two conditional means. The final two columns show grouped calibration error separately in the control and treatment arms.
+
+| Outcome | Rule | Patient effect | Average effect | Arm error | Control calibration | Treatment calibration |
+|---|---|---:|---:|---:|---:|---:|
+| Binary | Reference | 7.000 | 1.998 | 10.224 | 2.302 | 2.146 |
+| | Mixture | 7.007 | 1.998 | 10.226 | 2.304 | 2.148 |
+| | Halfway | 6.987 | 1.998 | 10.222 | 2.310 | 2.142 |
+| Continuous | Reference | .228 | .063 | .464 | .082 | .079 |
+| | Mixture | .226 | .064 | .463 | .082 | .080 |
+| | Halfway | .223 | .064 | .463 | .083 | .081 |
+| RMST | Reference | 7.559 | 1.636 | 9.092 | 2.354 | 2.365 |
+| | Mixture | 7.817 | 1.669 | 9.151 | 2.348 | 2.468 |
+| | Halfway | 7.587 | 1.652 | 9.100 | 2.341 | 2.417 |
+
+**An interaction search can help with some interactions and displace useful information elsewhere.** Compare the reduction in within-study mean squared error relative to predicting the true study mean for everyone. A negative value means the variation introduced by the model made predictions worse.
+
+| Endpoint | One finding, reference → mixture | Three factors, reference → mixture | Three factors with guided prior alone |
+|---|---:|---:|---:|
+| Binary | 45.0% → 43.4% | −0.8% → −1.0% | −0.9% |
+| Continuous | 52.6% → 40.3% | 4.0% → 18.5% | 21.9% |
+| RMST | 54.3% → 41.9% | 7.1% → 11.8% | 12.2% |
+
+In the six null studies per endpoint, the reference and mixture had the same spread of predicted differences to three decimals, .334, .008 and .246 respectively. The continuous result suggests that some recoverable information remained in the features. It does not establish a general advantage. The guided rule alone reached 46.2% gain over all continuous cases and the uniform rule reached 42.8%, against 44.6% for the existing estimator. Neither consistently improved the other endpoints.
+
+## Follow-up using just one forecast direction
+
+Suppose a one-product search predicts a pattern $s$ of benefit across patients. Even a strong result offers limited evidence against effects in other directions. Let $t$ be the reference contrast, center both forecasts on the context anchors, and use mean products on those patients for inner products. The part of $t$ that shares this direction is $P_s t = s \langle s,t\rangle/\langle s,s\rangle$. Changing only that part gives
+
+$$
+ t' = t+\lambda (s-P_s t).
+$$
+
+For any reference vector orthogonal to $s$, the projection of $t'$ onto that vector equals the projection of $t$. This is the smallest squared change achieving that shift in the coefficient on $s$. For example, if $t$ is a sum of a good prognostic interaction and a weak estimate of a distinct treatment interaction, this lets the method update its estimate of the second without dropping the first. The property holds on the reference patients before the final bounded-outcome correction. It cannot guarantee benefit if the direction is wrong or the population shifts.
+
+The [directional estimator](../oci/representation_lab/directional.py) uses the conditional three-factor forecast for $s$. Let $\lambda$ be the above positive evidence weight times the conditional probability of order three in the product model. This is the primary follow-up. Include the same weight with full replacement, the corresponding projection using the forecast across all orders, and adding only the component of $s$ orthogonal to $t$. A constant $s$ makes no directional change. [Tests](../tests/test_directional_products.py) cover orthogonality, behavior with constant data, unchanged reference predictions and independence from other queries. The [paired driver](../scripts/estimator_lab/directional_panel.py) reconstructs the exact studies and verifies both reference and mixture scores against the earlier run.
+
+~~~bash
+dest=lab/reader_work/directional
+python -m scripts.estimator_lab.directional_panel "$dest" {0..5}
+python -m scripts.estimator_lab.directional_panel "$dest" {0..5} --report
+~~~

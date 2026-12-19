@@ -18,6 +18,25 @@ Expand the products and use independence. Only the two matching permutations sur
 
 This observation suggests two different ways of improving a system. Historical evidence may help organize the features into useful directions. Alternatively a study estimator might learn to search more general functions of the data. For a finite study the more general search also has a greater risk of fitting noise. Actual clinical features have different distributions, correlations and missingness. The rotation intervention tests sensitivity empirically, without assuming normality of text embeddings.
 
+### What changed in the treatment study?
+
+In each of the three rotations, every population showed higher individual-effect error and higher arm error for each endpoint. The table gives the range of the three aggregate scores. For the original representation, simply moving the first 80 columns to the end reproduced the aggregate RMSE to three decimal places, with small differences in individual studies.
+
+| Outcome | Coordinates | Effect RMSE | Average effect RMSE | Arm RMSE | Personalization gain |
+|---|---|---:|---:|---:|---:|
+| Binary | Learned | 7.00 | 2.00 | 10.22 | 27.0% |
+| | Rotated | 7.80–7.87 | 2.37–2.46 | 12.66–13.14 | 9.4–10.5% |
+| Continuous | Learned | .228 | .063 | .464 | 44.6% |
+| | Rotated | .290–.293 | .084–.093 | .540–.562 | 10.3–11.3% |
+| RMST | Learned | 7.56 | 1.64 | 9.09 | 46.0% |
+| | Rotated | 9.60–9.65 | 2.16–2.34 | 11.05–11.35 | 12.5–13.9% |
+
+Calibration by arm also worsened. In the binary experiments, the two errors moved from 2.30 and 2.15 percentage points to ranges of 2.90–3.03 and 2.63–2.85. Continuous errors use the outcome noise scale. RMST errors use percentage points of the horizon. Gain measures the reduction in within-study effect MSE relative to the true average effect.
+
+The evaluator could still recover the lab-by-performance interaction if told the targets and allowed to use the whole embedding. Its R² changed from .849 to .848. Using only the strongest individual coordinate for each component reduced this from .674 to .093–.112. A similar diagnostic using one coordinate per component of the timing interaction went from .542 to between −.015 and .021.
+
+These results establish a dependence of this treatment algorithm on how interactions are represented. They leave open whether it can recover the directions if it explicitly treats a block of inputs as a dense embedding. A [separate test](../scripts/estimator_lab/blind_rotation.py) uses the first rotation with that option enabled. It places the local vocabulary first and labels only the final 80 as a dense block. The existing procedure whitens these columns, attempts independent component analysis and retains a dense representation for additional models. This changes the estimator too. The orientation learned from trial responses stays hidden.
+
 ## Can language organize the features?
 
 Hold the output width at 80 shared and 64 local features. Use the enrolled patients from the same six development populations throughout. Separate three choices.
@@ -63,4 +82,13 @@ done
 python -m scripts.estimator_lab.reader_panel "$w/dev" {0..5} \
   --paths "$w"/{recorded,rotation}/develop lab/neural/dirPaired/values/develop \
   --views learned_fusion view_rotate{1,2,3}+view_local
+~~~
+
+For the column order and dense representation checks use the completed development records. Each marked study is paired with the three original rotation studies and the original aligned reader.
+
+~~~bash
+python -m scripts.estimator_lab.reader_panel "$w/dev" {0..5} --paths "$w/recorded/develop" \
+  --views view_local+view_shared
+python -m scripts.estimator_lab.blind_rotation "$w/marked" {0..5}
+python -m scripts.estimator_lab.blind_rotation "$w/marked" {0..5} --report
 ~~~

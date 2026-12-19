@@ -55,3 +55,25 @@ The [scoring program](../scripts/estimator_lab/projection_check.py) checks that 
 ~~~bash
 python -m scripts.estimator_lab.projection_check "$dest" --report "$dest/summary"
 ~~~
+
+## Did it change the estimates?
+
+The three fits all scored 4,392 development conditions. All supported estimation. Several use different representations of the same people. Giving each collection equal weight within an endpoint limits the contribution of a large set of repeated conditions. With seven collections for binary and four each for continuous and RMST, we get the following RMSE values. Calibration is the error between predicted and true means grouped by the predictions in each arm.
+
+| Outcome | Loss | CATE | ATE | Arm 0 | Arm 1 | Calibration 0 | Calibration 1 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Binary | Reference | 6.245 | 2.958 | 6.541 | 6.756 | 2.887 | 2.908 |
+| | Directions | 6.249 | 2.950 | 6.543 | 6.753 | 2.889 | 2.898 |
+| | Variation | 6.237 | 2.972 | 6.541 | 6.752 | 2.889 | 2.903 |
+| Continuous | Reference | .3016 | .1590 | .3509 | .3591 | .1265 | .1236 |
+| | Directions | .3011 | .1599 | .3510 | .3590 | .1263 | .1233 |
+| | Variation | .3031 | .1616 | .3514 | .3595 | .1275 | .1244 |
+| RMST | Reference | 6.042 | 3.099 | 6.148 | 6.729 | 2.672 | 2.963 |
+| | Directions | 6.013 | 3.064 | 6.145 | 6.716 | 2.650 | 2.922 |
+| | Variation | 6.039 | 3.104 | 6.144 | 6.722 | 2.658 | 2.952 |
+
+Binary uses percentage points of risk, continuous uses standard deviations of the outcome noise and RMST uses percentage points of the time horizon. Extra digits show the small scale of the changes. The simulation does not determine their clinical importance.
+
+**The effect was small.** The new projected loss lowered CATE error and calibration error in both arms across each of the four RMST collections. The largest fall in CATE error among those four was .054 percentage points. Average error rose in one. Results for the other endpoints were mixed. For example, in the binary size study average effect error increased by .061 points and in the binary serial study it dropped by .094. Giving each of the 2,472 binary cases equal weight puts the reference ahead of both new losses on CATE and ATE. For the 960 continuous cases and 960 RMST cases the direction of the CATE changes remains the same as in the table.
+
+Under exactly constant differences, the standard deviation of the predicted effects with the reference and projected loss respectively was .677 and .692 for binary, .055 and .054 for continuous, 1.087 and 1.108 for RMST. These pool variances equally across collections with constant cases. There is no evidence of a large correction for over- or under-personalization. Keep the original model for the [primary comparison](pfn_reserved_histories_2026-12-19.md) and recheck these losses using the same reader and prediction bank on fresh records.

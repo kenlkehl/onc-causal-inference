@@ -67,6 +67,24 @@ All three use the same 21,396 historical records from 21 other cohorts. We took 
 
 For a separate diagnostic we fitted regressions in the 4,096 context patients to reconstruct creatinine and performance status. Those are the two factors in the simulated lab interaction. Applying the known interaction formula to those reconstructions in new patients gave mean R² of .34 with zeroed values, .83 with exact values and .86 using the time-weighted neural summaries. The original larger reader gave .85. The diagnostic knows which variables and function to reconstruct. The treatment model never receives that information.
 
+### Effect of providing the amounts
+
+The following comparison keeps all 144 columns, the fixed vocabulary representation and the same number of shared features. Averaging within outcome over 30 studies gives these errors.
+
+| Outcome | Reader | CATE | ATE | Arm 0 | Arm 1 | Calibration 0 / 1 | Gain |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Binary | PFN without amounts | 7.81 | 2.35 | 15.94 | 15.73 | 3.08 / 2.75 | 10.1% |
+| | PFN with amounts | 7.04 | 2.06 | 11.67 | 11.21 | 2.65 / 2.38 | 26.5% |
+| | Weighted summaries | 7.08 | 2.27 | 12.36 | 11.80 | 2.70 / 2.36 | 27.0% |
+| Continuous | PFN without amounts | .285 | .091 | .762 | .748 | .131 / .120 | 15.8% |
+| | PFN with amounts | .241 | .067 | .533 | .508 | .107 / .098 | 38.0% |
+| | Weighted summaries | .249 | .088 | .569 | .544 | .107 / .095 | 37.5% |
+| RMST | PFN without amounts | 9.42 | 2.45 | 14.26 | 14.11 | 2.95 / 2.99 | 17.9% |
+| | PFN with amounts | 7.81 | 1.76 | 10.05 | 10.32 | 2.75 / 2.69 | 42.5% |
+| | Weighted summaries | 7.99 | 1.99 | 10.64 | 10.83 | 2.58 / 2.45 | 40.5% |
+
+**Using the actual amount had practical consequences for this reader.** Individual-effect error and pooled arm error were lower in each of the six populations on each endpoint with the explicit amounts. Mean effect error was lower in five of six binary cases and all six for the other endpoints, comparing results aggregated by population. The masked reader still saw the text embeddings. This comparison identifies the value of the explicit numeric input over whatever information those embeddings retained. It does not imply a particular strength of number handling in other language models.
+
 ### Did one reader simply have more examples?
 
 We [retrained the convolutional reader](../scripts/estimator_lab/shared_patients.py) on the same people as the PFN. This held fixed the row order, historical targets, batch size of 48, 24-epoch budget, learning rates and split for selecting a checkpoint. The networks have different sizes, optimizers use weight decay .05 and .04, and the PFN starts from a pretrained contextual encoder. Identical patient exposure during this phase does not imply identical total training resources. We [reduced the outputs](../scripts/estimator_lab/reader_complements.py) from each architecture and three combinations to the same 80 shared directions using the same historical people and sparsity penalty. The vocabulary component is fixed throughout.

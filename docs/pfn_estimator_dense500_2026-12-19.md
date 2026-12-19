@@ -36,3 +36,32 @@ python -m scripts.estimator_lab.banks 0 --broad --panel dense500 --blocks 32 --p
 python -m scripts.estimator_lab.banks --broad --panel dense500 --blocks 32 --weights "$MODEL/regression.npz" --out lab/dense500_bfull
 python -m scripts.estimator_lab.dense500 regression
 ~~~
+
+## Results on the 32 populations
+
+The rank selection rule retained 16 or 17 of 500 dimensions in populations with 16 concentrated directions, and 40 to 42 in those with 40. Those retained directions explained 21% and 41% of the original variance on average. The criterion can locate a high-variance subspace without identifying the true variables within it.
+
+The following results include the low-variance modifier challenge. There are 192 conditions per endpoint and representation. Errors for the patient contrast, its average and each arm are in percentage points of risk, outcome noise standard deviations and percentage points of the RMST horizon respectively. Arm error pools both arms. Calibration compares the predicted and true means in groups defined by predicted value, within study and treatment arm.
+
+| Endpoint | Input | Patient effect | Average effect | Arm error | Calibration 0 / 1 | Gain |
+|---|---|---:|---:|---:|---:|---:|
+| Binary | Measured | 3.61 | 1.42 | 3.07 | 1.53 / 1.52 | 87.1% |
+| | Rotated and compressed | 7.27 | 2.10 | 5.81 | 2.07 / 2.09 | 43.1% |
+| Continuous | Measured | .114 | .057 | .092 | .041 / .039 | 95.5% |
+| | Rotated and compressed | .335 | .093 | .260 | .084 / .082 | 51.5% |
+| RMST | Measured | 2.80 | 1.17 | 2.50 | 1.18 / 1.17 | 87.4% |
+| | Rotated and compressed | 5.69 | 1.72 | 4.59 | 1.69 / 1.68 | 42.7% |
+
+**There were two different failures.** First, the algorithm effectively lost the modifier outside the concentrated subspace. It recovered essentially none of this variation in either type of rotated population. When the same coordinates were directly presented, the gains in that challenge ranged from 86% to 97% depending on source type and endpoint. A high-variance compression rule is risky when a real clinical factor might be a small component of an embedding.
+
+Second, the density of the original measurements mattered even for modifiers in the high-variance subspace. Each entry below gives the gain for one-, two- and three-variable effects after rotation and compression. In each case we generated the effect from products of signs. A sign-like measurement is a noisy binary measurement. The other source is a continuous normal variable. Each cell pools 16 synthetic populations.
+
+| Outcome | Sign-like, one / two / three | Normal, one / two / three |
+|---|---:|---:|
+| Binary | 93.0% / 96.7% / 93.6% | 46.5% / 20.1% / −.2% |
+| Continuous | 97.1% / 99.8% / 99.7% | 61.3% / 40.1% / 12.8% |
+| RMST | 94.1% / 97.5% / 90.3% | 41.0% / 16.6% / −.1% |
+
+The estimator can use approximate independent component analysis to locate non-Gaussian factors. On an ideal whitened Gaussian vector, every orthogonal rotation has the same joint distribution. No search based only on that distribution can identify which set of axes generated the measurements. A fact about this experiment complicates the argument. The original measurements had **different variances**. Principal components can contain information about their directions before whitening. The probability of identifying them depends on the separation of their variances, sampling noise and the presence of other correlated features. Empirical whitening and a rotation for independent component analysis can discard useful orientation information. We will test that possibility with the original principal components as separate coordinates.
+
+The high scores on directly presented triples also reflect how the signal was generated. The estimator includes sign products, these variables are fully observed and the variation is substantial. In the rotated normal binary triples the true within-study standard deviation was 11.01 points and the predictions varied by .41 points. The same patient-level function with a smaller effect, correlated factors or a different link could behave differently.
