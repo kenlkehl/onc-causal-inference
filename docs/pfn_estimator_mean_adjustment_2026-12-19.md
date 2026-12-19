@@ -46,3 +46,20 @@ for part in 0 1; do
 done
 python -m scripts.estimator_lab.offset_check --bundle "$bundle" --frozen "$id"
 ~~~
+
+## Result on the 444 additional simulations
+
+**The halfway correction helped on continuous outcomes. There was no clear improvement for binary outcomes.** These were 12 new draws of the same 37 study designs, with 27 binary and ten continuous designs per draw. They test sampling variation within the original collection. We kept the frozen model for the other comparisons.
+
+| Outcome | Adjustment | ATE | CATE | Arm outcomes | Arm calibration |
+|---|---|---:|---:|---:|---:|
+| Binary | None | 2.623 | 7.839 | 7.256 | 2.966 |
+| | Half | 2.626 | 7.840 | 7.275 | 3.011 |
+| | Full | 3.161 | 8.035 | 7.372 | 3.238 |
+| Continuous | None | .0479 | .1657 | .1635 | .0560 |
+| | Half | .0420 | .1641 | .1630 | .0544 |
+| | Full | .0482 | .1658 | .1637 | .0565 |
+
+The changes in ATE RMSE for the halfway correction were +.003 percentage points for binary and −.0059 context standard deviations for continuous. The paired resampling ranges were [−.129, +.166] and [−.0099, −.0022]. Calibration error in the binary studies increased slightly. The halfway correction changed within-study gain by about .001 percentage points for binary and zero for continuous. A study-wide shift can help the average without improving the ranking of patients.
+
+The result warrants a continuous-outcome comparison on new study designs. It provides no basis for a universal adjustment. The run used identifier `0d1e4c0ccd0a2bfd0bd508eed4e903d3a7dd34efdb49eb5463f71ff25c4283fe`.

@@ -82,3 +82,35 @@ For each study and treatment arm, group the predictions into up to ten bins, kee
 For both readers the slopes of the true arm means against predictions, after centering within study, were 1.05 / 1.03 for binary, 1.01 / .99 for continuous and 1.07 / 1.08 for RMST. Slopes near one can coexist with substantial error for individuals. A constant model can also have little grouped calibration error by putting everyone in one bin. For instance the binary arm means alone had grouped errors of 2.57 / 2.21 and estimated no patient variation in benefit.
 
 Use the [prespecified protocol and commands](pfn_estimator_transport_2026-12-19.md) with comparison identifier `b6f90f2baf7287ec3b41711c3cc896381c621c573e8d4e54aac4efa63070aeb2`. This study evaluates simulated prediction, and does not validate a clinical decision rule.
+
+## Why did the dates and recorded measurements help?
+
+I explored this question after seeing the results. A chart may say that a patient is exhausted without recording which questionnaires they completed or how their answers changed over several months.
+
+Twenty of the 72 varying-effect designs used at least one questionnaire measurement to determine benefit. All of those measurements described the presence, timing or completion of forms, or the slope of fatigue over time. No design in this subgroup used symptom severity alone. A measurement had to be observed for every person in the context and vary sufficiently. This favored some types of inputs over others.
+
+Twelve of those 20 designs used three modifiers, compared with 12 of the other 52. To compare groups with similar complexity, I gave both groups the same proportions of one-, two- and three-variable surfaces and steps as in the questionnaire group. I averaged squared errors and variances with those weights before taking the ratio. The table shows personalization gain.
+
+| Outcome | Questionnaire involved, text | Questionnaire involved, both | Other designs, text | Other designs, both |
+|---|---:|---:|---:|---:|
+| Binary | −0.7% | 8.8% | 6.9% | 11.3% |
+| Continuous | 0.1% | 20.9% | 32.5% | 34.4% |
+| RMST | −0.5% | 10.6% | 19.6% | 22.2% |
+
+The difference persisted. Some cells are extremely small. Only one questionnaire design had a one-variable step. Differences in effect magnitude, other features, site and how much information appears in text can still matter. This exercise cannot identify the effect of adding a particular field.
+
+### What if a questionnaire also influences treatment choice?
+
+Each simulated study had a factor in common between baseline prognosis and the probability of treatment. In 29 of 96 designs it involved at least one questionnaire measurement. For each design I compared the signed ATE error between selected and randomized treatment. The query patients and their true arm means were identical. I reversed the sign of this change when the common factor influenced selection and risk in opposite directions. A positive number is the direction we would expect from incomplete adjustment for that factor.
+
+| Common factor involved a questionnaire | Unadjusted arms | Text | Dated series | Both | All 70 measurements |
+|---|---:|---:|---:|---:|---:|
+| Binary | 3.24 | 2.88 | 1.23 | 1.02 | 0.64 |
+| Continuous | .140 | .126 | .060 | .044 | .019 |
+| RMST | 3.44 | 2.89 | 1.34 | 0.98 | 0.87 |
+
+Even when both readers were used, all three mean shifts stayed positive on dropping any one family. In the other 67 designs the respective shifts for both readers were 1.35, .043 and 1.39. Observed rates of treatment, overlap and sample noise also changed. These shifts suggest residual confounding and quantify sensitivity to the assignment mechanism under this simulation. They are not estimates of the bias in any particular clinical study.
+
+A separate check on six development cancers found that a supervised diagnostic using text features alone could predict pain levels fairly well (mean held-patient R² .725) and scarcely predicted the date of the last questionnaire (.016). Including the temporal reader raised these to .928 and .950. Fatigue slope was still difficult (−.130 and .208). That check uses labels solely to test what information the readers retained. Symptoms may be predictable through correlated findings even if the questionnaire itself never appears in text.
+
+Run `python -m scripts.estimator_lab.transport_sources lab/transport/source` on the completed transfer scores for the subgroup tables. The [scoring code](../scripts/estimator_lab/transport_sources.py) has no part in feature learning or treatment estimation. The development diagnostics come from [the reader comparison](pfn_representation_study_2026-12-19.md).

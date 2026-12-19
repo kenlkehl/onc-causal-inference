@@ -55,3 +55,35 @@ python -m scripts.estimator_lab.budget_test lab/limited/predictions {0..11} --re
 ~~~
 
 The `pieces` map uses the original vocabulary. The number in the other labels is the number of revealed prior trial responses for each historical person. The reference comparison verifies the study fingerprint including the observations and evaluation targets. Metrics use the [same definitions](../scripts/estimator_lab/metrics.py) across comparisons.
+
+## Results with the same patient embeddings
+
+The choice of training information made a large difference. Predicting word frequency patterns in the historical charts gave the model useful directions even when we supplied no responses to this step. The neural encoder underneath had already learned from historical outcomes. These results do not tell us how well an entirely unsupervised system would work.
+
+This table uses the 500-dimensional representation with 436 independent noise directions. It reports the reduction in squared error of differences between patients compared with assigning a common effect. Each entry pools 120 scenarios on the same people with 20,480 context patients. The simulated patients and all clinical predictors were held fixed across the five maps.
+
+| Information used for the map | Binary | Continuous | RMST |
+|---|---:|---:|---:|
+| One historical trial per person | 0.0% | 1.5% | 1.1% |
+| Eight | 5.4% | 6.5% | 6.5% |
+| 64 | 13.3% | 13.6% | 15.1% |
+| Word frequencies alone | 25.2% | 27.3% | 28.5% |
+| 3,072 | 29.8% | 32.3% | 33.8% |
+
+Increasing the number of new patients by itself did little when the map had learned from only one prior trial per person. In the binary studies, going from 4,096 to 20,480 context patients raised the gain from −1.0% to 0.0% with that map. With a map learned from words the gain rose from 16.5% to 25.2%. With the full supervision it rose from 19.3% to 29.8%. Varying the style of the embedding also mattered. With no added noise in the 500-dimensional embedding, the one-trial map reached 7.8% at 20,480 patients.
+
+The word-based map also improved error in the overall effect and both arm means over the one-trial map. It rarely matched full supervision. The next table uses the same noisy 500-dimensional embeddings at 20,480. Errors are root mean squares in binary risk points, units of continuous noise or percentage points of the survival horizon.
+
+| Outcome | Map | CATE | ATE | Arm outcomes | Calibration in arms 0 / 1 |
+|---|---|---:|---:|---:|---:|
+| Binary | One trial | 6.15 | 2.15 | 5.41 | 1.36 / 1.61 |
+| | Words | 5.25 | 1.65 | 4.45 | 1.19 / 1.25 |
+| | 3,072 trials | 5.04 | 1.44 | 4.15 | 1.07 / 1.11 |
+| Continuous | One trial | .275 | .088 | .238 | .044 / .056 |
+| | Words | .234 | .067 | .194 | .043 / .048 |
+| | 3,072 trials | .223 | .053 | .179 | .036 / .040 |
+| RMST | One trial | 6.10 | 2.09 | 5.31 | 1.10 / 1.41 |
+| | Words | 5.12 | 1.57 | 4.32 | 1.00 / 1.15 |
+| | 3,072 trials | 4.87 | 1.31 | 3.99 | .86 / .98 |
+
+Three-way effects remained difficult. With words, gains in these cases were 2.5%, 6.4% and 2.2%, respectively. With the full trial bank the corresponding gains were 8.3%, 14.2% and 8.7%. These are simulations in overlapping populations. The word map assumes paired historical text and embeddings of the same patients from the same encoder. It cannot reliably invert an arbitrary new representation for which neither is available.
