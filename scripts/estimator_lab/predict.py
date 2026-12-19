@@ -86,6 +86,8 @@ def study(a):
         raise FileExistsError(a.out)
     data, ids = prepare(a.context, a.query, a.endpoint, horizon=a.horizon, embedded=a.embedded)
     model = Estimator.load(a.model, device=a.device, with_text="notes" in data)
+    if getattr(a, "word_factors", False):
+        model = model.with_word_factors()
     grouped = getattr(a, "group_phrases", False)
     if grouped and not a.language_model:
         raise ValueError("--group-phrases requires --language-model")
@@ -113,6 +115,7 @@ def study(a):
                 "local_columns",
                 "timing_columns",
                 "semantic_columns",
+                "factor_columns",
                 "missing_histories",
                 "missing_query_histories",
             )
@@ -142,6 +145,11 @@ if __name__ == "__main__":
     p.add_argument("--device", default="cpu")
     p.add_argument("--summaries", nargs="+", choices=["last", "mean", "change"], default=["last"])
     p.add_argument("--language-model", type=Path)
+    p.add_argument(
+        "--word-factors",
+        action="store_true",
+        help="also learn groups of noisy word indicators from this study",
+    )
     p.add_argument(
         "--group-phrases",
         action="store_true",

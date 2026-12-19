@@ -57,6 +57,7 @@ class TextReader:
     local_width: int = 0
     statements: object = None
     visit_groups: int = 0
+    word_factors: bool = False
 
     def _neural(self, records, present):
         x = np.full((len(records), self.transform.matrix.shape[1]), np.nan)
@@ -107,7 +108,19 @@ class TextReader:
             tq[b] = temporal.transform([query[j] for j in b])
             c = np.column_stack([c, tc])
             q = np.column_stack([q, tq])
+        factors = 0
+        if self.word_factors and len(a) >= 16:
+            from .incidence import WordFactors
+
+            words = WordFactors.fit(context, method="categorical", allow_empty=True)
+            if words is not None:
+                scores = words.transform(context)
+                factors = scores.shape[1]
+                if factors:
+                    c = np.column_stack([c, scores])
+                    q = np.column_stack([q, words.transform(query)])
         stats = {
+            "factor_columns": factors,
             "timing_columns": timing,
             "missing_histories": len(c) - len(a),
             "missing_query_histories": len(q) - len(b),
@@ -162,6 +175,17 @@ class Estimator:
         if not isinstance(groups, int) or groups < 0:
             raise ValueError("invalid topic count")
         return cls(model, TextReader(enc, transform, background, size, visit_groups=groups))
+
+    def with_word_factors(self):
+        """Add up to 32 unnamed measurements from context word co-occurrence.
+
+        Uses no labels. This experimental path assumes groups of noisy
+        observations can point to a common two-state characteristic. It
+        leaves other text, table and time measurements in the model.
+        """
+        if self.reader is None:
+            raise ValueError("this bundle has no text encoder")
+        return replace(self, reader=replace(self.reader, word_factors=True))
 
     def with_language_model(
         self, directory, *, device="cpu", batch=96, threshold=None, expanded=False, grouped=False

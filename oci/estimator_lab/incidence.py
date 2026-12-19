@@ -205,7 +205,7 @@ def _texts(records):
         yield " ".join(parts)
 
 
-def vocabulary(records, *, max_words=768):
+def vocabulary(records, *, max_words=768, allow_empty=False):
     from sklearn.feature_extraction.text import CountVectorizer
 
     if not 4 <= max_words <= 4096:
@@ -223,7 +223,14 @@ def vocabulary(records, *, max_words=768):
     ok = np.array([bool(t) for t in texts])
     if ok.sum() < 16:
         raise ValueError("need at least 16 observed histories")
-    x = scan.fit_transform([u for u in texts if u])
+    try:
+        x = scan.fit_transform([u for u in texts if u])
+    except ValueError as exc:
+        if allow_empty and str(exc).lower().startswith(
+            ("empty vocabulary", "after pruning, no terms remain")
+        ):
+            return None, None, ok
+        raise
     return scan, x, ok
 
 
@@ -239,8 +246,10 @@ class WordFactors:
     model: Incidence
 
     @classmethod
-    def fit(cls, records, *, max_words=768, **options):
-        scan, x, _ = vocabulary(records, max_words=max_words)
+    def fit(cls, records, *, max_words=768, allow_empty=False, **options):
+        scan, x, _ = vocabulary(records, max_words=max_words, allow_empty=allow_empty)
+        if scan is None:
+            return None
         return cls(scan, Incidence.fit(x, **options))
 
     def transform(self, records):

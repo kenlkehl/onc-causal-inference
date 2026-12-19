@@ -38,6 +38,14 @@ def studies(name, i):
     if name in ("small", "hard", "wide"):
         for spec in designs(i, name):
             yield from panel(**spec)
+    elif name == "mixed":
+        from .mixed_panel import studies as mixed
+
+        yield from mixed(i)
+    elif name == "augmented":
+        from .mixed_panel import augmented
+
+        yield from augmented(i)
     elif name == "clean":
         from .clean_panel import studies as clean
 

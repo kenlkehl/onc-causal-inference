@@ -68,6 +68,35 @@ def build(tmp_path):
     )
 
 
+def test_optional_unsupervised_factors_raw_notes(tmp_path):
+    from oci.estimator_lab.incidence import WordFactors
+    from scripts.estimator_lab.hints import histories
+
+    n = 512
+    source = histories(40001, n, 0.74, q=8, themes=4, clues=10, width=96)
+    reader = build(tmp_path)
+    experimental = reader.with_word_factors()
+    c, q = source.notes[:n], source.notes[n:]
+    c[0] = None
+    q[1] = []
+    a, b, info = experimental.reader.read(c, q)
+    a0, b0, base = reader.reader.read(c, q)
+    d = info["factor_columns"]
+    assert d >= 2 and base["factor_columns"] == 0
+    expected = WordFactors.fit(c, method="categorical")
+    np.testing.assert_allclose(a[:, -d:], expected.transform(c))
+    np.testing.assert_allclose(b[:, -d:], expected.transform(q))
+    np.testing.assert_allclose(a[:, :-d], a0)
+    np.testing.assert_allclose(b[:, :-d], b0)
+    assert np.isnan(a[0]).all() and np.isnan(b[1]).all()
+    once = experimental.reader.read(c, q[:1])
+    np.testing.assert_allclose(once[1][0], b[0], atol=1.0e-6)
+    assert WordFactors.fit([patient("No change.")] * 64, allow_empty=True) is None
+    table = Estimator.load(tmp_path / "saved", with_text=False)
+    with pytest.raises(ValueError, match="text encoder"):
+        table.with_word_factors()
+
+
 def test_raw_inference_no_hidden_labels(tmp_path):
     reader = build(tmp_path)
     records = [patient("Signal detected." if i % 3 == 0 else "Signal absent.") for i in range(150)]

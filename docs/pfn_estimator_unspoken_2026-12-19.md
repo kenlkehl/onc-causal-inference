@@ -69,3 +69,65 @@ The [transfer experiment](../scripts/estimator_lab/shift_clues.py) uses 24 new p
 There are seven to nine underlying signs. The evaluator integrates over **all** states to calculate conditional response means. Neither these integrations nor the number of states are passed to the reader or estimator. Baseline response, treatment preference and treatment interactions use independent random tables. The response laws are a null, a constant, a subgroup requiring a combination of findings, and a sum of varying one-, two- and three-way functions. Continuous noise is skewed and heteroscedastic. Survival follows a mixture of two exponential distributions. Censoring is independent within treatment arm. The response models, observation mechanisms and evaluation criteria are fixed before scoring positive blocks, with negative block numbers reserved for software checks.
 
 Compare direct, corrected and adaptive regressions across both decision mechanisms. Report both arm means, average effect and patient effect errors separately. Patient targets condition on all contents of the record. Resample populations as units, keeping the four observation conditions and all laws together. Selection on these new results would invalidate their role as transfer evidence.
+
+## What the model actually learned
+
+The shuffled vocabulary was sufficient to recover the separate clinical states in many of the simulated populations. For each state an evaluator matched one learned coordinate to that state on context patients, then measured the squared correlation on different people. A state with no matching coordinate scores zero. No mapping from coordinate to clinical state is used to predict treatment responses.
+
+| Typical probability one clue points in the correct direction | State information retained by the record | State recovered by one principal component | State recovered by one learned factor | Correlation squared with the optimal estimate from the record |
+|---|---:|---:|---:|---:|
+| 67% | .587 | .046 | .560 | .944 |
+| 74% | .827 | .279 | .820 | .989 |
+| 82% | .965 | .386 | .964 | .998 |
+
+The first numerical column is the mean squared true conditional state mean. It is the population ceiling for squared correlation estimated on these finite query samples. The component comparison measures how concentrated the signal is in one coordinate. A combination of principal components can retain more information than its single best coordinate.
+
+### Estimating effects in the first experiment
+
+These effects are large. In the pure three-way binary cases the true benefit given the record had a within-study standard deviation of 11.26 percentage points. When the simulated clinician knew the hidden state, the adaptive estimator recovered **94.2%** of that variation. Its RMSEs were 3.09 points for individual effects, 1.49 for average effects and 2.43 for arm probabilities. See the [smaller effects and theoretical limits](pfn_estimator_signal_2026-12-19.md) before extrapolating these results.
+
+Across all five treatment laws including the nulls, the estimand makes an important difference. For the same binary predictions, the RMSE for patient benefit was **2.68 points** against the effect given the record and **6.93 points** against the effect given the hidden state. In the latter comparison the model recovered 63.4% of the variation. Parts of the patient's condition were invisible to the model.
+
+The following errors in the **average** treatment effect show the cost of making the wrong assumption about treatment selection. Each entry is an RMSE in percentage points across 180 binary studies sharing 36 populations.
+
+| How the clinician selects treatment | Fit using the recorded information | Fit assuming the clinician knows the state | Adaptive fit |
+|---|---:|---:|---:|
+| Clinician uses the record | **1.27** | 2.57 | 1.48 |
+| Equal mixture | 1.86 | 1.69 | **1.42** |
+| Clinician uses the underlying state | 2.80 | **1.51** | 1.83 |
+
+There is a cost in each direction. On randomized data all three average errors were 1.25 points to two decimal places. The adaptation rule does not solve unmeasured confounding in general.
+
+### How well the frozen method transferred
+
+On the 24 new populations, the average squared correlation with the best possible record-based estimate was .968 with unequal prevalence and wording, .952 with correlated states, .813 with overlapping clues, and .788 with both correlation and overlap. **A word that could describe several different traits caused the largest loss.** A given study can contain multiple such words.
+
+The new treatment rules are more complex. The following results include zero and constant effects and average over all four observation conditions. The simulated decision depends on hidden information. Patient targets condition on the available record. Each row summarizes 384 studies on 24 distinct populations. Errors are RMSEs. Binary values are in percentage points, continuous values in study noise units and RMST values in percent of follow-up.
+
+| Outcome | CATE | ATE | Arm 0 | Arm 1 | Calibration by predicted group, arm 0 / 1 | Variation recovered |
+|---|---:|---:|---:|---:|---:|---:|
+| Binary | 4.76 | 1.92 | 4.54 | 4.42 | 2.04 / 2.00 | 49.6% |
+| Continuous | .163 | .050 | .177 | .174 | .061 / .055 | 71.8% |
+| RMST | 3.20 | 1.43 | 2.88 | 2.77 | 1.55 / 1.49 | 20.2% |
+
+If clinicians used only information in the record, the three gains were 49.0%, 71.2% and 20.0%. For binary nulls in the hidden-information setting the model produced 0.50 points of false within-study variation. When both measurement challenges were present, gains were 42.4%, 60.9% and 16.6%. Substantial unexplained heterogeneity remained despite accurate measurement of many individual traits.
+
+The adaptive fit reduced binary ATE RMSE from 2.30 to 1.92 points relative to a fit using only the reports under the hidden-information design. Relative RMSEs for CATE, ATE, control and treated means were .965, .832, .991 and .984. Their geometric mean was .941, with a descriptive paired 95% bootstrap interval of .918–.961 over populations. In the visible-information design the corresponding average ratio was .969 (.953–.985). Some of that improvement can reflect regularization or misspecification of the direct regression. The result cannot establish that the model distinguished the true decision process.
+
+These are results for a **specialized estimator** using sparse products of estimated state means. A real record may lack informative repetition, use changing reporting practices or refer to a continuous process rather than a binary state. The [two-report study](pfn_estimator_two_reports_2026-12-18.md) illustrates failures from dependent reports. None of the numerical transfer claims here concern a hospital population.
+
+## Reproduction
+
+Run from the repository root with a new lab output directory. Each program accepts a partition number and a total number of parts where specified. Running partition zero with the default of one processes every population.
+
+~~~bash
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+mkdir -p lab
+python -m scripts.estimator_lab.hints_panel lab/clue_readout.csv
+python -m scripts.estimator_lab.posterior_check 0
+python -m scripts.estimator_lab.posterior_report lab/post_early
+python -m scripts.estimator_lab.shift_clues 0
+python -m scripts.estimator_lab.shift_report lab/check_shift
+~~~
+
+The clinical terminology, diagnostic labels and gold patient effects are all outside the fitting code. For the anonymous-word test a reader sees only histories. The estimator sees its learned features, observed treatments, factual responses and the required outcome and follow-up information. The transfer study design and estimator were recorded on the research branch by commit `6f8e918`.
