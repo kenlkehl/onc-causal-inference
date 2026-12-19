@@ -40,7 +40,9 @@ def relevance(keys, quality):
     return score
 
 
-def compile_clauses(records, n, keys, quality, *, size=2048, minimum=8, other=30):
+def compile_clauses(
+    records, n, keys, quality, *, size=2048, minimum=8, other=30, allow_empty=False
+):
     """Context frequencies fix the vocabulary and priorities for new text.
 
     Return context vocabulary, plus the union of independently selected
@@ -61,6 +63,8 @@ def compile_clauses(records, n, keys, quality, *, size=2048, minimum=8, other=30
 
     context = sorted((v for v in vocab if rank[v] > 0.0), key=lambda v: (-priority(v), v))[:size]
     if not context:
+        if allow_empty:
+            return [], csr_matrix((len(records), 0), dtype=np.float32), 0, np.empty(0)
         raise ValueError("no recurring terms")
     candidates = {v: i for i, v in enumerate(context)}
     known = set(context)

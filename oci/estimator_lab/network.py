@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 
+from . import information
 from .experts import NAMES, predict_all
 
 
@@ -29,6 +30,13 @@ def load(path):
 
 def channel_weights(features, model):
     """Average independently fitted gates. There are four sets of convex weights."""
+    if "evidence_scale" in model:
+        if str(model.get("shrinkage", "free")) not in {"informed", "free"}:
+            raise ValueError("cannot apply shrinkage twice")
+        separate = information.attenuation(features, float(model["evidence_scale"]))
+    else:
+        separate = None
+    features, multiplier = information.transform(features, str(model.get("shrinkage", "free")))
     z = np.clip((features - model["center"]) / model["sd"], -4.0, 4.0)
     if z.shape != (len(model["center"]),) or not np.isfinite(z).all():
         raise ValueError("wrong context statistics")
@@ -42,7 +50,9 @@ def channel_weights(features, model):
         a = a.reshape(4, len(model["names"]))
         a = np.exp(a - a.max(axis=1, keepdims=True))
         pred.append(a / a.sum(axis=1, keepdims=True))
-    return np.mean(pred, axis=0)
+    return information.apply(
+        np.mean(pred, axis=0), separate if separate is not None else multiplier
+    )
 
 
 def combine(study, bank, weights):

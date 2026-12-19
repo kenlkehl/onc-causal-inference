@@ -9,6 +9,7 @@ import numpy as np
 import torch
 from torch import nn
 
+from oci.estimator_lab import information
 from oci.estimator_lab.network import channel_weights, predictors
 
 
@@ -56,11 +57,22 @@ def score(w, g, c):
     return torch.einsum("bdj,bdkj->bdk", w, torch.einsum("bdklj,bdl->bdkj", g, w) - 2.0 * c)
 
 
-def gate(z, net):
-    return net(z).view(len(z), 4, -1).softmax(-1)
+def gate(z, net, multiplier=None):
+    w = net(z).view(len(z), 4, -1).softmax(-1)
+    if multiplier is None:
+        return w
+    changed = w[:, 3] * multiplier
+    removed = (w[:, 3] - changed).sum(-1)
+    # Redistribute to the common response model at index 2.
+    returned = torch.nn.functional.pad(removed[:, None], (2, w.shape[2] - 3))
+    return torch.cat((w[:, :3], (changed + returned)[:, None]), dim=1)
 
 
-def fit(features, g, c, train, valid, weights, seed, hidden, epochs):
+def subset(values, rows):
+    return None if values is None else values[rows]
+
+
+def fit(features, g, c, train, valid, weights, seed, hidden, epochs, multiplier=None):
     torch.manual_seed(seed)
     pieces = []
     p = features.shape[1]
@@ -77,7 +89,7 @@ def fit(features, g, c, train, valid, weights, seed, hidden, epochs):
         order = train[torch.randperm(len(train))]
         model.train()
         for batch in order.split(96):
-            w = gate(features[batch], model)
+            w = gate(features[batch], model, subset(multiplier, batch))
             val = score(w, g[batch], c[batch])
             loss = (val * weights).sum((1, 2)).mean()
             optimizer.zero_grad()
@@ -86,7 +98,7 @@ def fit(features, g, c, train, valid, weights, seed, hidden, epochs):
             optimizer.step()
         model.eval()
         with torch.no_grad():
-            w = gate(features[valid], model)
+            w = gate(features[valid], model, subset(multiplier, valid))
             vals = score(w, g[valid], c[valid])
             avg = float((vals.mean(0) * weights).sum())
         history.append(avg)
@@ -112,6 +124,7 @@ def train(
     limited_root=None,
     limited_count=0,
     supported_only=False,
+    shrinkage="free",
 ):
     torch.set_num_threads(1)
     mode, names, digest = configuration(broad)
@@ -138,7 +151,9 @@ def train(
         raise ValueError("expected four finite nonnegative loss weights with a positive total")
     train = torch.from_numpy(np.flatnonzero(~flags))
     valid = torch.from_numpy(np.flatnonzero(flags))
-    x = data["features"]
+    raw = data["features"]
+    x, scale = information.transform(raw, shrinkage)
+    multiplier = None if scale is None else torch.as_tensor(scale, dtype=torch.float32)
     center = x[~flags].mean(0)
     sd = np.maximum(x[~flags].std(0), 1.0e-4)
     z = torch.tensor(np.clip((x - center) / sd, -4.0, 4.0), dtype=torch.float32)
@@ -155,6 +170,7 @@ def train(
         "episodes": len(flags),
         "limited_digest": extra_digest,
         "limited_count": limited_count,
+        "shrinkage": np.asarray(shrinkage),
     }
     records = []
     with torch.no_grad():
@@ -166,6 +182,7 @@ def train(
             "limited": limited_count,
             "limited_digest": extra_digest,
             "supported_only": supported_only,
+            "shrinkage": shrinkage,
             "version": mode,
             "digest": digest,
             "train": len(train),
@@ -197,9 +214,11 @@ def train(
     for shape in architectures:
         for seed in range(seeds):
             j = len(records)
-            model, ep, hist = fit(z, g, c, train, valid, weights, 6080247 + 100 * j, shape, epochs)
+            model, ep, hist = fit(
+                z, g, c, train, valid, weights, 6080247 + 100 * j, shape, epochs, multiplier
+            )
             with torch.no_grad():
-                w = gate(z[valid], model)
+                w = gate(z[valid], model, subset(multiplier, valid))
                 records.append({"hidden": shape, "epoch": ep, "validation_loss": hist})
                 all_weights.append(w)
                 layers = [layer for layer in model if isinstance(layer, nn.Linear)]
@@ -218,7 +237,7 @@ def train(
     report["channel_weights"] = w.mean(0).tolist()
     for k in range(min(100, len(valid))):
         np.testing.assert_allclose(
-            channel_weights(x[valid[k]], params), w[k].numpy(), atol=2.0e-6, rtol=1.0e-5
+            channel_weights(raw[valid[k]], params), w[k].numpy(), atol=2.0e-6, rtol=1.0e-5
         )
     out.parent.mkdir(exist_ok=True, parents=True)
     if out.exists():
@@ -240,6 +259,7 @@ if __name__ == "__main__":
     p.add_argument("--limited-root", type=Path)
     p.add_argument("--limited-count", type=int, default=0)
     p.add_argument("--supported-only", action="store_true")
+    p.add_argument("--shrinkage", choices=information.RULES, default="free")
     a = p.parse_args()
     train(
         a.root,
@@ -252,4 +272,5 @@ if __name__ == "__main__":
         limited_root=a.limited_root,
         limited_count=a.limited_count,
         supported_only=a.supported_only,
+        shrinkage=a.shrinkage,
     )

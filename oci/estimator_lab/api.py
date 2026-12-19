@@ -7,7 +7,7 @@ sign of the reported effect. No simulator or benchmark is imported here.
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -55,6 +55,7 @@ class TextReader:
     transform: Orientation
     background: object = None
     local_width: int = 0
+    statements: object = None
 
     def _neural(self, records, present):
         x = np.full((len(records), self.transform.matrix.shape[1]), np.nan)
@@ -74,24 +75,32 @@ class TextReader:
             raise ValueError("supply at least one nonempty context history")
         c = self._neural(context, a)
         q = self._neural(query, b)
-        fitted = None
+        columns = pairs = 0
         if self.local_width and len(a) >= 10:
             valid = [context[j] for j in a]
-            fitted = Opposition.fit(valid, self.background, width=self.local_width)
-            if len(fitted.paired):
-                cl = np.full((len(c), len(fitted.paired)), np.nan)
-                ql = np.full((len(q), len(fitted.paired)), np.nan)
-                cl[a] = fitted.transform(valid)
-                if len(b):
-                    ql[b] = fitted.transform([query[j] for j in b])
+            new = [query[j] for j in b]
+            if self.statements is not None:
+                left, right = self.statements.project(valid, new, self.background, self.local_width)
+            else:
+                fitted = Opposition.fit(valid, self.background, width=self.local_width)
+                pairs = int(fitted.paired.sum())
+                left = fitted.transform(valid)
+                right = fitted.transform(new) if new else np.empty((0, left.shape[1]))
+            columns = left.shape[1]
+            if columns:
+                cl = np.full((len(c), columns), np.nan)
+                ql = np.full((len(q), columns), np.nan)
+                cl[a] = left
+                ql[b] = right
                 c = np.column_stack([c, cl])
                 q = np.column_stack([q, ql])
         stats = {
             "missing_histories": len(c) - len(a),
             "missing_query_histories": len(q) - len(b),
             "neural_columns": self.transform.matrix.shape[1],
-            "local_columns": 0 if fitted is None else len(fitted.paired),
-            "opposing_pairs": 0 if fitted is None else int(fitted.paired.sum()),
+            "local_columns": columns,
+            "opposing_pairs": pairs,
+            "semantic_columns": columns if self.statements is not None else 0,
         }
         return c, q, stats
 
@@ -136,6 +145,26 @@ class Estimator:
             raise ValueError("invalid local width")
         background = Background.load(artifact(cfg["background"])) if size else None
         return cls(model, TextReader(enc, transform, background, size))
+
+    def with_language_model(
+        self, directory, *, device="cpu", batch=96, threshold=0.34, expanded=False
+    ):
+        """Optionally replace the local word pairs with Qwen3 sentence features.
+
+        Supply an existing directory containing the Qwen3-Embedding-0.6B
+        checkpoint. The default text path requires no external model.
+        """
+        if self.reader is None or not self.reader.local_width:
+            raise ValueError("this bundle has no local vocabulary")
+        from .language import StatementReader
+
+        path = Path(directory)
+        if not path.is_dir():
+            raise ValueError("supply a local checkpoint directory")
+        extra = StatementReader.load(
+            path, device=device, batch=batch, threshold=threshold, expanded=expanded
+        )
+        return replace(self, reader=replace(self.reader, statements=extra))
 
     def study(
         self,

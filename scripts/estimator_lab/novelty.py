@@ -59,7 +59,13 @@ def observe(ot, rng, base, delta, a):
 
 
 def studies(
-    i, views, root=Path("lab/rich_arrays"), features=Path("lab/history"), source=Path("lab/local")
+    i,
+    views,
+    root=Path("lab/rich_arrays"),
+    features=Path("lab/history"),
+    source=Path("lab/local"),
+    *,
+    inputs=None,
 ):
     """The local reader only needs patient histories in this cohort."""
     meta, _, _, groups = cohorts(root)
@@ -75,7 +81,7 @@ def studies(
     if flags.shape[1] < 4:
         raise ValueError("need enough disease findings")
     output = {}
-    cache = {}
+    cache = {} if inputs is None else inputs(key, rows)
     for name in views:
         blocks = []
         for token in name.split("+"):

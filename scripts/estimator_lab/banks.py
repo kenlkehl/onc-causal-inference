@@ -38,6 +38,14 @@ def studies(name, i):
     if name in ("small", "hard", "wide"):
         for spec in designs(i, name):
             yield from panel(**spec)
+    elif name == "cancel":
+        from .challenge import nuisance
+
+        yield from nuisance(i)
+    elif name == "rewritten":
+        from .paraphrase_panel import rewritten
+
+        yield from rewritten(i)
     elif name == "novel":
         from .novelty import studies as assess
 
