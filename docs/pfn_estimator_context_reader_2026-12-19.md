@@ -43,6 +43,10 @@ Two development populations, breast and liver cancer, informed the design. Here 
 
 The linear methods did better than their neural counterparts in this pilot. Giving the model new units of language on its own offered little improvement. Knowing which directions varied much more in this study made a large difference in the presence of repeated, prescribed wording. The background adjustment helped the disease findings more than generic measurements. The existing reader uses 204 coordinates and has access to timing. Its comparison includes the difference in dimensionality and inputs.
 
+### What remains after prescribed statements are removed?
+
+Repeating the strongest study vocabulary and background adjustment after removal gives 13.2%, 14.5% and 13.6% for the population linear readout with binary, continuous and restricted mean outcomes. The corresponding estimates with the denoising model are 9.3%, 10.6% and 9.7%. The supervised diagnostic on disease-specific findings drops from .613 to .208 with the linear method, versus .781 to .088 with the existing reader. On the other hand, the original representation retained much more about shared fields, with .642 versus .361. These differences motivate [combining the new and transferred representations](pfn_estimator_joint_reader_2026-12-19.md). Neither comparison by itself demonstrates better causal estimation.
+
 ## Reproduction
 
 Run [preprocessing](pfn_estimator_neural_reader_2026-12-19.md) on the same separate populations first. This example uses the first two development cohorts. Select a new output name when changing the indices or the input condition.
