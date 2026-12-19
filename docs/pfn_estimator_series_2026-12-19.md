@@ -27,6 +27,32 @@ For diagnosis only, a linear fit gets access to individual hidden measurements i
 
 A [second diagnostic](../scripts/estimator_lab/measurement_probe.py) gives the evaluator the individual factors of each effect. On mixed three-way effects, allowing the scorer one coordinate per factor improved reconstruction from .113 to .340 with both modalities. Allowing a linear combination for each improved it from .402 to .579. The analogous timing results were .445 to .667 and .460 to .707. There was little change for a new cancer-specific finding. A learner that has to discover *which* factors matter from assigned treatments and noisy outcomes may achieve much less.
 
+## Results on patient benefit, average benefit and calibration
+
+**Adding dated numeric observations improved patient-effect error and arm-mean error in all six cancer cohorts on all three endpoints.** Average-effect error improved in five of six cohorts for each endpoint. These are exploratory comparisons on previously used development populations. The added reader supplies information and increases the number of features from 128 to 192. A [separate control](pfn_estimator_modalities_2026-12-19.md) gives the compact text model the same number of additional inputs using simple recent observations.
+
+Each cohort has 4,096 context and 512 query patients. The 30 studies per endpoint consist of five mechanisms in each of six cohorts. The study estimator, people and observed treatment responses stay fixed across readers. Gain is the relative reduction in squared error for within-study patient differences compared to constant benefit. The remaining entries are root mean squared errors. Binary errors use percentage points, continuous errors use reference noise units, and RMST errors use percent of the time horizon. Arm error compares both patient-specific expected outcomes to truth. The last two columns compare predicted and true means in groups of similar predictions in each arm.
+
+| Endpoint | Inputs | Gain | CATE | ATE | Arms | Control calibration | Treated calibration |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Binary | Numbers | 2.2% | 8.08 | 2.22 | 13.57 | 2.80 | 2.50 |
+| | Notes | 18.3% | 7.47 | 2.33 | 12.98 | 2.69 | 2.51 |
+| | Both | 26.0% | 7.06 | 2.05 | 10.28 | 2.28 | 2.04 |
+| Continuous | Numbers | 5.2% | .298 | .084 | .663 | .124 | .108 |
+| | Notes | 28.9% | .264 | .089 | .605 | .109 | .093 |
+| | Both | 37.9% | .240 | .062 | .468 | .085 | .069 |
+| RMST | Numbers | 11.6% | 9.68 | 2.14 | 12.23 | 2.71 | 2.80 |
+| | Notes | 34.2% | 8.40 | 2.07 | 11.49 | 2.52 | 2.40 |
+| | Both | 40.8% | 7.92 | 1.74 | 9.25 | 2.44 | 2.43 |
+
+With both inputs the control and treated calibration slopes were 1.03 and 1.03 for binary outcomes, 1.02 and 1.02 for continuous and 1.05 and 1.03 for RMST. These are pooled within-study slopes. Group calibration improved on average on the binary and continuous endpoints. For RMST it improved on control but worsened slightly on treatment. The estimation of absolute risk and the estimation of the effect of treatment are different tasks.
+
+### When did both sources help?
+
+Timing was the clearest case. In the six studies per endpoint where visit timing enters the effect, adding the time series increased gain from 2.6% to 31.5% on binary outcomes, 23.2% to 47.7% on continuous outcomes and 37.4% to 56.7% on RMST. When the effect depended on a disease-specific finding the additional gain was less than 1.1 points on any endpoint. In the mixed three-way studies, gain changed from −1.0% to −0.7%, 0.0% to 2.2%, and 3.5% to 7.6%. Even with much better measurements the study still needs enough information to identify the combination.
+
+When sentences containing the requested disease-specific wording were removed by the evaluator, notes plus numbers gave gains of 15.6%, 23.4% and 29.8%. With notes alone those gains were 8.2%, 16.6% and 23.5%. The numerical record stays intact in this comparison. In practice a missing portion of a chart might affect both modalities at once.
+
 ## Reproduction
 
 Use the auxiliary tokenizer, preprocessed training records and independent randomized trial files from the [parallel trial experiment](pfn_estimator_parallel_2026-12-19.md). Use the same compact text features in both arms of the input comparison.

@@ -61,6 +61,58 @@ The two clean representations retained 64 dimensions. Fitting them separately pr
 
 The treatment comparison uses a fixed [five-update neural estimator](pfn_estimator_iterations_2026-12-19.md). It has no knowledge of the encoding condition, original measurements, prior trials or simulated mechanisms. Each context size has the same 3,072 query patients and 12 different study designs, crossing outcomes, assignment and effect orders as in the [sample size comparison](pfn_estimator_population_2026-12-19.md). A supplementary independent component analysis applies whitening and 24 symmetric updates to the 64 rotated features using only the new study's context. The estimator always receives the resulting columns directly. There is one common group of patients reused across all these studies.
 
+## Results on the treatment task
+
+**The learned map recovered almost all of the performance lost to recoding. Substantial error remains relative to having the original clinical measurements.** At 20,480 context patients, binary personalization gain was 30.1% with the encoder's shared features, 15.4% after an unknown rotation and 30.3% with the historical map after expansion to 500 dimensions. The whole procedure uses one observed response per participant in each of a very large number of historical trials. [A separate comparison](pfn_estimator_anchor_budget_2026-12-19.md) varies the number of responses revealed to the map.
+
+Here gain is percentage reduction in squared error for **within-study variation** in benefit, compared with a common benefit. Center both estimates and truth separately within each study. Each cell uses 120 cases, including null and constant effects. The 12 designs share patients. Differences of a few points should be treated cautiously.
+
+| Representation | Binary | Continuous | RMST |
+|---|---:|---:|---:|
+| | **4,096 patients** | | |
+| Shared | 18.3 | 28.8 | 27.4 |
+| Rotated | 5.2 | 12.5 | 9.3 |
+| Independent components on rotation | 5.7 | 14.7 | 10.7 |
+| Historical map on expansion | 18.4 | 29.3 | 28.1 |
+| Historical map with extra noise dimensions | 19.3 | 28.7 | 27.2 |
+| Historical map on noisy nonlinear input | 19.8 | 28.1 | 26.2 |
+| Direct clinical measurements | 47.3 | 62.9 | 60.5 |
+| | **20,480 patients** | | |
+| Shared | 30.1 | 32.1 | 33.9 |
+| Rotated | 15.4 | 19.2 | 18.7 |
+| Independent components on rotation | 20.0 | 24.8 | 24.1 |
+| Historical map on expansion | 30.3 | 32.7 | 34.3 |
+| Historical map with extra noise dimensions | 29.8 | 32.3 | 33.8 |
+| Historical map on noisy nonlinear input | 29.1 | 31.6 | 33.1 |
+| Direct clinical measurements | 64.8 | 67.9 | 68.4 |
+
+The largest absolute difference in a per-case metric stored before taking square roots or ratios was below $3\times 10^{-11}$ between the historical map on the original 64 columns and the map on their 500-dimensional linear expansion. The extra noise and nonlinear tests have **no such guarantee**. They each use a single distortion, shared between the historical and new patients. Transfer across independently changing encoders is a different problem.
+
+### Absolute errors and calibration
+
+Use 20,480 context patients. CATE and ATE are errors in patient benefit and average benefit respectively. Arm error compares both predicted means to the generating means, with equal weight. The last two columns compare predicted and actual conditional means within up to ten groups of similar predictions per arm. All are root mean squared errors. Units are percentage points for binary, reference noise units for continuous and percentage points of the horizon for RMST.
+
+| Endpoint | Representation | CATE | ATE | Arms | Control calibration | Treated calibration |
+|---|---|---:|---:|---:|---:|---:|
+| Binary | Rotated | 5.54 | 1.60 | 4.60 | 1.16 | 1.18 |
+| | Historical map on expansion | 5.02 | 1.42 | 4.13 | 1.06 | 1.09 |
+| | Historical map on noisy nonlinear input | 5.07 | 1.46 | 4.18 | 1.05 | 1.11 |
+| | Direct | 3.54 | .90 | 2.56 | 1.05 | 1.06 |
+| Continuous | Rotated | .243 | .059 | .193 | .042 | .044 |
+| | Historical map on expansion | .221 | .051 | .178 | .035 | .039 |
+| | Historical map on noisy nonlinear input | .224 | .054 | .180 | .035 | .039 |
+| | Direct | .159 | .056 | .103 | .041 | .046 |
+| RMST | Rotated | 5.39 | 1.45 | 4.40 | .99 | 1.07 |
+| | Historical map on expansion | 4.85 | 1.29 | 3.97 | .84 | .96 |
+| | Historical map on noisy nonlinear input | 4.89 | 1.32 | 4.03 | .84 | .96 |
+| | Direct | 3.29 | .56 | 2.26 | .78 | .82 |
+
+For the expansion, the within-study calibration slopes of the two predicted means were 1.08 and 1.08 (binary), 1.09 and 1.09 (continuous), and 1.09 and 1.07 (RMST). Patient risk predictions were slightly compressed in these studies. A small calibration error in groups does not guarantee accuracy for individuals.
+
+### The interaction itself is still difficult
+
+Restrict the comparison to three-way mechanisms. In 24 binary cases, gain was −2.6% at 4,096 context patients and +9.2% at 20,480 for the historical map on linearly expanded input. With the direct measurements it was +14.3% and +34.8%. In the large studies the same two representations gave 14.5% and 46.8% on continuous outcomes, and 8.9% and 39.6% on RMST. Independent component analysis on the rotated features recovered 0.4%, 5.7% and 3.6% respectively. Preserving the geometry of a trained representation can help without recovering what the original notes or encoder omitted.
+
 ## Reproduction
 
 With the [pooled panel](pfn_estimator_population_2026-12-19.md), auxiliary note states, 3,072 [parallel trial outcomes](pfn_estimator_parallel_2026-12-19.md) and initial learned regression available, run
