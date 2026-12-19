@@ -155,3 +155,28 @@ python -m scripts.estimator_lab.history_sensitivity "$w"/{visits,coverage,covera
 ### Are historical reader training and local calibration complementary?
 
 The [historical adjustment](pfn_reader_coverage_2026-12-19.md) retained more variation on several conditions, especially for continuous outcomes, despite its larger calibration error. Keep the same 1,024 unlabeled histories available for pairing. Change the input to the local correction to the adjusted history and its corresponding two forecasts. The target stays the unadjusted prediction on the complete record. Evaluate a constant shift, an affine fit, and the projection with residual features. For unknown recording rules use the same probabilities as before. The complete-history component takes the original forecast. The partial components take the adjusted one. This keeps both readings of a new history restricted to the notes actually present.
+
+### Result when both adjustments are available
+
+Training the reader on incomplete histories and then fitting a local correction consistently improved both individual benefit and arm error on these simulations. The final projection gave lower CATE error and arm error than either method alone in all 54 comparisons formed by dropping one population at a time (three recording patterns × three outcomes × six omissions). Against the mixture correction alone, grouped calibration improved in 27 of 54, and ATE error in 30 of 54. These overlapping comparisons check sensitivity to which populations were included. They are not independent replications.
+
+| Outcome and setting | CATE | ATE | Arms | Calibration | Variation recovered |
+|---|---:|---:|---:|---:|---:|
+| Binary, equal mixture | 7.54 | 2.06 | 12.65 | 2.61 | 14.7% |
+| Binary, visit-dependent | 7.53 | 2.06 | 12.62 | 2.58 | 15.0% |
+| Binary, short preferred | 8.07 | 2.15 | 18.31 | 4.93 | 1.9% |
+| Continuous, equal mixture | .256 | .069 | .603 | .107 | 29.3% |
+| Continuous, visit-dependent | .257 | .070 | .603 | .106 | 29.3% |
+| Continuous, short preferred | .295 | .071 | .924 | .273 | 5.1% |
+| Restricted time, equal mixture | 8.57 | 1.86 | 11.31 | 2.58 | 30.6% |
+| Restricted time, visit-dependent | 8.60 | 1.89 | 11.36 | 2.67 | 30.1% |
+| Restricted time, short preferred | 10.09 | 2.22 | 16.70 | 4.94 | 3.9% |
+
+All entries use the estimated recording rule. Calibration and ATE errors change little between this method and the original local correction. Even with both interventions, the information left in a selection of mostly short notes supports very weak personalization. These comparisons assume the 1,024 pairs can be made reliably and represent the cases for which the method will be used.
+
+~~~bash
+w=lab/reader_work
+run=(python -m scripts.estimator_lab.paired_adapter "$w"/{visits,coverage,coverage_read,calibrated_reader})
+"${run[@]}" --indices {0..5}
+"${run[@]}" --report "$w/calibrated_reader/summary"
+~~~

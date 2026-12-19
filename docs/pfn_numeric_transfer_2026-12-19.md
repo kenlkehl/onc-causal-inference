@@ -253,3 +253,20 @@ views=(view_large+view_{reverse,flat,relative})
 "${program[@]}" --paths "$w/recorded/develop" "$out/data" --views "${views[@]}"
 "${program[@]}" --views "${views[@]}" --report "$out/summary"
 ~~~
+
+### What happened to treatment prediction?
+
+The benefit of keeping the numerical sequence was concentrated in the mechanism involving weight change and triage calls. The table gives CATE error, first for that interaction alone and then pooled over the five mechanisms. Each row includes the original 144 text coordinates. Units are percentage points for binary risk, noise standard deviations for the continuous endpoint and percentage points of the follow-up horizon for restricted time.
+
+| Numerical path | Timing, binary | Timing, continuous | Timing, restricted time | All, binary | All, continuous | All, restricted time |
+|---|---:|---:|---:|---:|---:|---:|
+| None | 8.64 | .265 | 8.85 | 7.00 | .228 | 7.56 |
+| Zeroed | 8.65 | .263 | 8.81 | 7.04 | .228 | 7.59 |
+| Unchanged | 7.58 | .247 | 7.65 | 6.78 | .223 | 7.32 |
+| Reversed | 8.55 | .262 | 8.86 | 6.93 | .227 | 7.62 |
+| Flattened | 8.54 | .263 | 8.84 | 6.96 | .227 | 7.60 |
+| Relative scale | 7.39 | .243 | 7.49 | 6.75 | .224 | 7.30 |
+
+In the timing setting, the untouched sequence beat the reversed sequence in four, five and six of the six cancer populations respectively. The corresponding counts against the flattened sequence were the same. Absolute levels alone were insufficient for this task. Reversing the measurements also makes the numbers disagree with surrounding language about changes, and this test involves one particular change over time.
+
+The same advantage did **not** extend to every setting. For the lab mechanism, binary CATE errors were 7.86 with no extra features, 7.98 with unchanged numbers and 8.05 with rescaling. Under zero effect the restricted-time CATE error rose from .52 to .70 with either unchanged or rescaled numbers. Across all five mechanisms, rescaling versus unchanged numbers barely moved average-effect errors (1.98 vs 2.00, .062 vs .060, 1.62 vs 1.65). Corresponding arm errors fell from 9.82 to 9.67, .443 to .437 and 8.74 to 8.65. The minor differences between those two versions give little reason to discard absolute levels or introduce the additional dependence on a trained measurement classifier.

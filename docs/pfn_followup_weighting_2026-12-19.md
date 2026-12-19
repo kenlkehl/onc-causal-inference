@@ -175,3 +175,19 @@ All 672 planned studies passed the minimal support check. Each of seven censorin
 **The main advantage came from limiting the influence of long follow-up when fitting patient differences.** Adding the arm mean largely recovered the original accuracy of the average effect. In the curved regression it reduced average-effect RMSE from 2.50 to 2.39 under randomization and from 2.85 to 2.73 under selection. For each regression, omitting one parameter draw at a time preserved the advantage of this correction over the higher weight limit for patient effects, arm outcomes and calibration in all 24 comparisons. For the average effect, 23 omissions out of 24 favored this correction over the lower limit alone, and 23 favored the original higher limit over this correction.
 
 Estimating a more detailed sensitivity offered little additional benefit. None of the changes fixed censoring that depended on an unmeasured common cause. The curved regression's ATE error remained 6.31 points under every option in that condition. The narrow and curved regressions isolate the behavior of the working response. They do not establish how the full hybrid estimator will react to that change.
+
+## Will the change transfer to the full hybrid?
+
+Hold the treatment regressions and trained combination rule fixed. Change the working response supplied to every component and its corresponding two follow-up diagnostics. Compare the original model, calibrated follow-up with the original weight limit of 20, calibrated follow-up with the lower limit of 5 and the latter plus the within-arm mean difference in working responses. Clip the last adjustment to the feasible range. The **mean correction versus the original** is the primary comparison. In this experiment an identical program can behave differently under different working responses because those responses enter both the statistical fits and the choice of weights.
+
+Use 24 new parameter draws numbered 400 to 423 in the same seven censoring settings (672 studies). Score all supported studies. Check the weak-support cases first, the unobserved common cause as a failure condition, and the results with no censoring for equality. Repeat on the [six clinical transfer populations](pfn_cohort_transfer_results_2026-12-19.md) with both the large note reader and the separately encoded series supplied. Keep the same assignments and require reproduction of the original scores. Clinical comparisons use 192 studies, each evaluated on internal and external patients. These are exploratory analyses and the primary [reserved study](pfn_reserved_histories_2026-12-19.md) keeps its original prediction code.
+
+~~~bash
+out=lab/reader_work/hybrid_followup
+run=(python -m scripts.estimator_lab.hybrid_followup "$out")
+key=$("${run[@]}")
+"${run[@]}" --frozen "$key"
+"${run[@]}" --frozen "$key" --report "$out/summary"
+~~~
+
+The [experimental driver](../scripts/estimator_lab/hybrid_followup.py) substitutes the working response inside a single process for one fit at a time. Run disjoint parts in separate processes. The [tests](../tests/test_hybrid_followup.py) check the equivalence with the original predictor, restoration on failure, the correction for each arm and the rejection of unsupported follow-up.

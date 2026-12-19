@@ -99,3 +99,22 @@ Add `--group-device cuda --retain-predictions` alongside `--compare-weights lab/
 * Plot average predicted and true means in deciles defined within study by predicted value, separately for each treatment and the difference. Treat ties as having uniformly distributed rank in their occupied range. The headline calibration error continues to keep ties intact in each group. Report the true gap between the highest and lowest predicted benefit deciles. Compare this to the predicted gap.
 * Compute the error that could be removed by using a single nonnegative multiplier for all centered predictions of an endpoint. The best multiplier in hindsight is positive covariance divided by prediction variance, or zero for nonpositive covariance. This is a diagnostic on these simulations. No scoring target is used to calibrate a forecast.
 * Report the mean loss from choosing the arm with the higher predicted outcome compared with choosing the arm with the higher true conditional mean. Split exact ties equally. Also compare with the best *single* arm in hindsight for each query population. The best single arm has access to the true sign of the mean difference, making it a strong benchmark. No treatment burden, toxicity or utility weights are included. These figures describe the simulation only.
+
+## Independence check before estimating treatment effects
+
+I checked the [patient inventory and exact text matches](../scripts/estimator_lab/history_overlap.py) in the local corpus. Each identifier was unique across the 194,887 eligible records. Each of the 186,494 selected patients occurred in one split and once in that split. All cached dates preceded the index. No two complete histories had identical token sequences after removing metadata and note boundaries.
+
+| Use | Patients | Notes with at least 64 tokens | Of those notes, exact matches in the historical sample |
+|---|---:|---:|---:|
+| Historical training | 84,945 | 3,694,042 | Reference |
+| Development | 27,648 | 1,089,136 | 18 |
+| Earlier check | 27,648 | 1,068,689 | 12 |
+| Additional populations | 11,904 | 523,560 | 15 |
+| Cohort transfer | 18,989 | 781,241 | 7 |
+| Reserved comparison | 15,360 | 587,047 | 10 |
+
+Each match involved a different patient. None had every long note matched. An individual note can be generic enough to repeat verbatim. These checks cannot rule out near duplicates, shared simulation conventions or exposure to similar material in [language model pretraining](pfn_numeric_transfer_2026-12-19.md#backbone-provenance). They also do not cover every possible use of this corpus outside these experiments. Only totals are released.
+
+~~~bash
+python -m scripts.estimator_lab.history_overlap lab/reader_work/overlap
+~~~
