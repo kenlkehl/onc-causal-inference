@@ -55,6 +55,19 @@ These are **information diagnostics** for breast and liver histories. They estim
 
 For the additional-association reader with co-occurrence inputs, the mean held-patient $R^2$ for eight cancer-specific findings with the usual wording increased from .506 at power 1 to .630 at power 2 and .658 at power 4. Recovery of general measurements moved from .668 to .641 to .613. The increase in concentration therefore comes with a cost. After deleting prescribed wording the power-1 model had disease-specific $R^2$ of only .044. The information gain in that condition can reflect general measurements and remaining textual clues. Deletion itself changes the documentation. It is an artificial perturbation.
 
+## Do the treatment predictions improve?
+
+On the same two populations there were five studies per endpoint per cancer, with 4,096 context patients and 512 others. Patients repeat across mechanisms. We used the same locked study model in every case. The table shows the percentage reduction in **squared error of the centered patient effects**, compared with assigning everyone a constant effect. It differs from the preceding diagnostic. Larger is better.
+
+| Reader | Usual wording, binary / continuous / RMST | Prescribed wording removed, binary / continuous / RMST |
+|---|---:|---:|
+| Frequency and time distributions | 8.1 / 7.9 / 5.8 | 1.8 / 3.6 / 5.7 |
+| Include co-occurrence distributions | 24.6 / 23.1 / 24.4 | 1.6 / 2.8 / 5.2 |
+| Include co-occurrence, square weights | 22.2 / 23.1 / 19.8 | 0.4 / 1.2 / 3.3 |
+| Existing reader | 41.1 / 47.8 / 43.0 | 10.0 / 14.7 / 19.7 |
+
+The squared-weight version shows why evaluating only the available information can mislead. With usual wording its binary individual effect RMSE was 6.60 percentage points, versus 5.74 for the existing reader. The error in the average treatment effect was 2.27 versus 1.97 points, and the arm-mean RMSE was 12.36 versus 9.24. Predicted effects varied by 2.87 points compared with 7.02 for the simulated effects. The single new measurement yielded a 67% personalization gain. The kidney and performance status interaction yielded 1.5%, the timing interaction 0.1%, and the three-way interaction −1.6%. This is a failure to recover most interaction effects. See [the next experiment](pfn_estimator_correlated_2026-12-19.md) for a way to isolate lost information from difficulty combining the right measurements.
+
 ## Reproduction
 
 Prepare the [unlabeled study vocabulary](pfn_estimator_similarity_2026-12-19.md), [reference table and extra trial tasks](pfn_estimator_end_to_end_2026-12-19.md), [chart moments](pfn_estimator_trial_reader_2026-12-19.md) for all auxiliary groups, and [shared directions](pfn_estimator_trial_axes_2026-12-19.md). Use new output directories.

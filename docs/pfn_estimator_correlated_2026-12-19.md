@@ -1,0 +1,77 @@
+# Can learned clinical characteristics be correlated?
+
+An encoder might express a single finding as a combination of many numbers. Patient characteristics that tend to occur together create another difficulty. If we force the learned coordinates to be uncorrelated, we can spread a real measurement across coordinates even when all its information survives.
+
+This experiment starts with a [learned neural reader](pfn_estimator_within_study_2026-12-19.md). The reader sees ordered subwords in dated notes. We reuse the **same** trained reader to compare two ways of orienting its outputs. The study estimator has no clinical feature names or labels in either version. All data here are synthetic development data.
+
+## A diagnostic with privileged information
+
+After the representation is complete, an independent [measurement test](../scripts/estimator_lab/measurement_probe.py) gets the recorded clinical measurements of the 4,096 context patients. It chooses the single most correlated coordinate for each component and fits a slope and intercept. On the 512 other patients it then applies the known combination of those measurements. An alternative uses all coordinates to reconstruct each measurement by ridge regression. We evaluate both against the simulated modifier signal, before applying endpoint-specific risks. Neither test can be used as the estimator. They require labels and knowledge of the mechanism, and the results never become patient features or training inputs.
+
+Suppose $U_1,\ldots,U_k$ are independent centered unit-variance measurements observed through separate, independent noisy channels. Let $m_j=E(U_j\mid X_j)$. The best mean-square predictor of their product is $\prod_j m_j$. Its fraction of variance explained is
+
+$$
+E[(\prod_j m_j)^2]=\prod_j E[m_j^2]=\prod_j R_j^2 .
+$$
+
+Even 80% recovery of each component leaves about 51% of a three-way product. This identity illustrates the cost of losing information. It need not hold for correlated clinical variables, an imperfect probe or a saturating nonlinear interaction. A second cost arises if a new study has to find all the constituent directions before combining them.
+
+## Learning directions without the clinical labels
+
+[Whiten](../oci/note_learning/directions.py) the patient vectors within auxiliary studies. This makes the geometry of the fitting problem simple. The directions learned in this space are allowed to be correlated. For a trial with fair random assignment, let $Z$ denote the standardized vector, $Y$ the factual response and $A$ the treatment. For each trial, form two empirical association profiles across patients,
+
+$$
+E[ZY],\qquad E[Z(2A-1)Y].
+$$
+
+They correspond to the midpoint and half the treatment difference on the trial scale, up to standardization. We subtract group means and use disjoint reference patients for centering the outcomes. A constant response difference has no oriented signal. If one underlying measurement affects many independently generated responses, their profiles can repeatedly point in the same direction. The model never sees either counterfactual, the simulator's equation, an indicator of which variables are used, or the clinical measurements.
+
+Across the 1,536 additional trials there are 3,072 profiles. Divide each by the larger of its length and $2.5\sqrt{p/n}$ to limit the influence of nearly empty trials relative to signal-rich ones. Here $p$ is the dimension after whitening and $n$ is the number of auxiliary patients contributing associations. Under a standardized independence null $\sqrt{p/n}$ is a rough noise scale. It is a choice of weight, with no use as a significance cutoff.
+
+Stack the profiles as rows of $M$. Fit a [sparse dictionary](../oci/note_learning/correlated.py)
+
+$$
+\min_{B,D}\ \tfrac12\lVert M-BD\rVert_F^2+\lambda\sum_{i,j}|B_{ij}|,\qquad \lVert D_{j,:}\rVert_2=1 .
+$$
+
+A row of $D$ is a possible clinical direction. The coefficient matrix $B$ lets one trial draw on several directions. We start from the [orthogonal estimate](pfn_estimator_trial_axes_2026-12-19.md), alternate proximal steps on the coefficients with exact unit-vector updates, and discard directions receiving zero total coefficient. This optimization need not reach a global optimum. Correlated traits, confounding in the notes and limited auxiliary diversity can yield several equivalent explanations. A new patient only needs the fitted projection and the [local language branch](pfn_estimator_additional_2026-12-19.md).
+
+## Does the change help?
+
+We selected a more strongly regularized fit from four exploratory versions on breast and liver histories. It retained 64 of 80 proposed directions using $\lambda=.35$. The orthogonal comparator has 48. At fixed capacity of 48, allowing correlation also improved the single-coordinate measurements in the first two populations. All variants have an additional 64 local directions.
+
+Each entry is $R^2$ of the privileged diagnostic. The three columns describe the kidney function × performance status signal, triage calls × weight change, and a cancer-specific measurement × note count × hemoglobin. The interactions are passed through a smooth saturation function. The repeated structured summary was omitted throughout.
+
+| Histories and probe | Kidney × performance | Timing | Three-way |
+|---|---:|---:|---:|
+| First two, one coordinate per component, orthogonal | .16 | −.09 | .08 |
+| First two, one per component, 48 correlated directions | .56 | .19 | .12 |
+| First two, one per component, selected correlated fit | .66 | .39 | .12 |
+| First two, all coordinates, selected correlated fit | .72 | .39 | .45 |
+| Four additional populations, one per component, selected correlated fit | .51 | .48 | .11 |
+| Four additional populations, all coordinates, selected correlated fit | .60 | .50 | .38 |
+
+A gain in the privileged diagnostic does not show treatment-effect recovery. Orienting the representation makes certain interactions easier to search for. A new study can still have weak signal or inadequate overlap, and the three-way result leaves much to improve.
+
+The study-specific branch also loses some measurements during compression. In a [separate diagnostic](../scripts/estimator_lab/input_signal.py), a single learned vocabulary unit in the testicular cancer cohort captured .999 of the variance in the local component of the three-way term. After combining measurement channels the best unit captured .943. After compressing the full vocabulary the best single local coordinate captured only .029. On rectal cancer histories the respective values were 1.000, .972 and .892. These examples use the context labels only to quantify what survived at each stage. The same vocabulary unit need not be selected before and after a transformation.
+
+## Reproduction
+
+Prepare the [within-study reader](pfn_estimator_within_study_2026-12-19.md), its [frozen note states](pfn_estimator_dated_2026-12-19.md) and [additional measurements](pfn_estimator_additional_2026-12-19.md). Use fresh directories for each experiment.
+
+~~~bash
+base=lab/neural/relative
+python -m scripts.estimator_lab.trial_summary "$base/best.pt" lab/events/relative "$base/summary.npz"
+python -m scripts.estimator_lab.correlated_traits "$base/summary.npz" "$base/values" \
+    lab/neural/dirTight {0..5} --count 80 --penalty .35
+python -m scripts.estimator_lab.measurement_probe lab/probe {0..5} \
+    --readers dirTight/learned_fusion p2additive/learned_fusion
+python -m scripts.estimator_lab.input_signal lab/first_terms {0..5}
+base=lab/neural/dirTight
+python -m scripts.estimator_lab.neural_panel "$base/values" "$base/scores" {0..5} \
+    --views learned_fusion --reference
+python -m scripts.estimator_lab.neural_panel "$base/values" "$base/scores" {0..5} \
+    --views learned_fusion --reference --report "$base/results"
+~~~
+
+The other dictionary fits use 48, 64 or 96 proposed directions and the default penalty of .19. Only 91 directions were active for the last fit.
