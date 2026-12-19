@@ -95,6 +95,8 @@ def study(a):
         order_repeats=getattr(a, "order_repeats", None),
     )
     model = Estimator.load(a.model, device=a.device, with_text="notes" in data)
+    if getattr(a, "local_vocabulary", False):
+        model = model.with_local_vocabulary()
     if getattr(a, "word_factors", False):
         model = model.with_word_factors()
     fragments = getattr(a, "report_fragments", False)
@@ -201,6 +203,11 @@ if __name__ == "__main__":
     )
     p.add_argument(
         "--report-encoder", type=Path, help="optional local sentence model for matching new wording"
+    )
+    p.add_argument(
+        "--local-vocabulary",
+        action="store_true",
+        help="add unnamed measurements from variation in local vocabulary",
     )
     group.add_argument(
         "--word-factors",

@@ -62,6 +62,7 @@ class TextReader:
     report_alternatives: bool = True
     report_fragments: bool = False
     document_context: bool = False
+    more_terms: bool = False
 
     def _neural(self, records, present):
         x = np.full((len(records), self.transform.matrix.shape[1]), np.nan)
@@ -155,6 +156,20 @@ class TextReader:
                         aux_q[b] = words.transform([query[j] for j in b])
                     c = np.column_stack([c, aux_c])
                     q = np.column_stack([q, aux_q])
+        if self.more_terms and len(a) >= 128:
+            from .lexical_axes import supplement
+
+            valid = [context[j] for j in a]
+            new = [query[j] for j in b]
+            local_c, local_q = supplement(valid, new, self.background, c[a], q[b])
+            extra = local_c.shape[1]
+            u = np.full((len(c), extra), np.nan)
+            v = np.full((len(q), extra), np.nan)
+            u[a] = local_c
+            v[b] = local_q
+            c = np.column_stack([c, u])
+            q = np.column_stack([q, v])
+            factors += extra
         stats = {
             "factor_columns": factors,
             "timing_columns": timing,
@@ -211,6 +226,17 @@ class Estimator:
         if not isinstance(groups, int) or groups < 0:
             raise ValueError("invalid topic count")
         return cls(model, TextReader(enc, transform, background, size, visit_groups=groups))
+
+    def with_local_vocabulary(self):
+        """Measure patterns in the words left unexplained by the current reader.
+
+        Use when at least 128 context patients have notes. The transformation
+        learns from context records and a separate reference vocabulary.
+        It does not see names of clinical features, treatments or outcomes.
+        """
+        if self.reader is None or self.reader.background is None:
+            raise ValueError("need text encoder and word frequencies")
+        return replace(self, reader=replace(self.reader, more_terms=True))
 
     def with_word_factors(self, *, method="context"):
         """Add up to 32 unnamed measurements from context word co-occurrence.

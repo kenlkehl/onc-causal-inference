@@ -226,3 +226,36 @@ def test_horizon_support(tmp_path):
             event=np.zeros(30),
             horizon=730,
         )
+
+
+def test_more_local_vocabulary_is_learned_without_outcomes(tmp_path):
+    build(tmp_path)
+    default = Estimator.load(tmp_path / "saved")
+    variant = default.with_local_vocabulary()
+    context = [
+        patient(f"Signal {a}. Other {b}. Hx {c}.")
+        for a in ("detected", "absent")
+        for b in ("never", "frequent")
+        for c in ("pending", "available")
+        for _ in range(24)
+    ]
+    query = [
+        patient("Signal detected. Other frequent. Hx available."),
+        patient("Unknown writer. A new vocabulary."),
+        None,
+    ]
+    x, y, info = variant.reader.read(context, query)
+    x0, y0, _ = default.reader.read(context, query)
+    n = info["factor_columns"]
+    assert 0 < n <= 64
+    np.testing.assert_allclose(x[:, :-n], x0)
+    np.testing.assert_allclose(y[:, :-n], y0)
+    assert np.isfinite(y[:-1]).all() and np.isnan(y[-1]).all()
+    one = variant.reader.read(context, query[:1])
+    np.testing.assert_allclose(one[0], x)
+    np.testing.assert_allclose(one[1], y[:1], atol=2e-5)
+    missing = variant.reader.read(context, [None])
+    assert np.isnan(missing[1]).all()
+    assert variant.reader.read(context[:100], query)[2]["factor_columns"] == 0
+    with pytest.raises(ValueError, match="encoder"):
+        Estimator.load(tmp_path / "saved", with_text=False).with_local_vocabulary()

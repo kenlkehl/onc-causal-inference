@@ -54,6 +54,10 @@ def studies(name, i):
         from .mixed_panel import augmented
 
         yield from augmented(i)
+    elif name == "lexical":
+        from .lexical_panel import studies as additional
+
+        yield from additional(i)
     elif name == "remainder":
         from .remainder_panel import studies as remainder
 
