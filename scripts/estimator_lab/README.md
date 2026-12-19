@@ -82,3 +82,7 @@ Each history is a list of dated note dictionaries. Numeric and repeated inputs u
 The treatment versions, decision time, outcome and follow-up definition must be coherent. Comparing the two estimates causally requires exchangeability after measuring baseline characteristics, treatment support and consistency, with additional follow-up assumptions for survival. These conditions can fail even if a predictor fits the observed outcomes extremely well. The [measurement example](../../docs/pfn_estimator_measurement_2026-12-18.md) illustrates this with exact probabilities.
 
 The model was developed with synthetic histories and observational simulations. It is experimental and has no clinical validation. For the training design see [factual-response learning](../../docs/pfn_estimator_training_2026-12-18.md) and [learning from notes](../../docs/pfn_estimator_note_reader_2026-12-18.md).
+
+## Check a separate randomized sample
+
+When an independent trial is available, [validate the predictions with one observed outcome per participant](../../docs/pfn_estimator_randomized_2026-12-18.md). The check estimates the benefit of personalization over a constant effect, two arm calibration curves, and the error of the average effect. It requires known randomization probabilities under independent assignment and complete ascertainment of the endpoint.

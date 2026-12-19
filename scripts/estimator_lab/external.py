@@ -95,7 +95,10 @@ def representations(fields, i, corrupt):
         spans[[1, 4]] = [32, 33]
     other = source.permutation(np.setdiff1d(np.arange(p), spans))
     table = x[:, other].copy()
-    basis = np.linalg.qr(source.standard_normal((32, 32)))[0]
+    # A positive R diagonal removes the implementation-dependent sign
+    # convention of QR. The resulting orthogonal basis is Haar distributed.
+    basis, tri = np.linalg.qr(source.standard_normal((32, 32)))
+    basis *= np.where(np.diag(tri) < 0.0, -1.0, 1.0)
     vector = x[:, spans] @ basis
     if corrupt:
         # Same true study, different information available at prediction.

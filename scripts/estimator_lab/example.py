@@ -52,11 +52,28 @@ def examples(n=4096, seed=9463):
     return patients, new, truth
 
 
-def write(out):
+def randomized(n=4096, seed=113704):
+    """New patients in a separate recognition exercise. Complete follow-up."""
+    rng = np.random.default_rng(seed)
+    for j, z in enumerate(rng.choice([-1, 1], size=(n, 4))):
+        key = f"random-{j}"
+        a = int(rng.random() < 0.5)
+        yield (
+            {"id": key, "notes": history(z)},
+            {"id": key, "treatment": a, "probability": 0.5, "y": int(rng.random() < risks(z)[a])},
+        )
+
+
+def write(out, *, trial=False):
     out.mkdir(parents=True, exist_ok=False)
     c, q, g = examples()
     for name, items in [("context", c), ("query", q)]:
         (out / (name + ".jsonl")).write_text("".join(json.dumps(v) + "\n" for v in items))
+    if trial:
+        with (out / "trial.jsonl").open("x") as qf, (out / "responses.jsonl").open("x") as yf:
+            for patient, response in randomized():
+                qf.write(json.dumps(patient) + "\n")
+                yf.write(json.dumps(response) + "\n")
     # The check is separate from both files read by prediction.
     (out / "check.json").write_text(json.dumps(g, indent=2) + "\n")
 
@@ -80,9 +97,15 @@ def compare(directory, path):
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("directory", type=Path)
-    p.add_argument("--check", type=Path)
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--check", type=Path)
+    group.add_argument(
+        "--trial",
+        action="store_true",
+        help="Also write a separately randomized study with complete follow-up.",
+    )
     a = p.parse_args()
     if a.check:
         compare(a.directory, a.check)
     else:
-        write(a.directory)
+        write(a.directory, trial=a.trial)

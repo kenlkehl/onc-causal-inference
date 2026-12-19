@@ -105,3 +105,12 @@ def test_exact_null_on_reworded_development_charts(outcome):
         d[:, 1] = 0.45
         alternative, _, _, _, _ = observe(outcome, rng, x, d, a)
         assert np.ptp(alternative[:, 1] - alternative[:, 0]) > 1.0e-6 or outcome == "continuous"
+
+
+def test_rotation_condition_preserves_gram_matrix_and_mixes_the_hidden_block():
+    from scripts.estimator_lab.external import covariates, representations
+
+    fields = covariates(-15, 64, 48, "ordinal")
+    visible, encoded = list(representations(fields, -15, False))
+    np.testing.assert_allclose(visible[1] @ visible[1].T, encoded[1] @ encoded[1].T, atol=1.0e-12)
+    assert np.unique(encoded[1][:, -32:]).size > 100
