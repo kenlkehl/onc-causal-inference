@@ -1,0 +1,278 @@
+{
+  "n_studies": 22,
+  "regimes": [
+    "T2_cont_student_hetero",
+    "T2_homog_probit",
+    "T2_long_nadir_burst_collider",
+    "T2_mar_vis_oracle",
+    "T2_multimodal_rescue_zxh",
+    "T2_near_positivity_cloglog",
+    "T2_product_conf_null",
+    "T2_prog_tree3_null",
+    "T2_pure_epistasis_xor",
+    "T2_rare_imbalanced_cloglog",
+    "T2_rff_rational",
+    "T2_text_lexicon_b_negation"
+  ],
+  "schema_version": "swarm_bench_v1",
+  "specs": [
+    {
+      "n_ctx": 1500,
+      "n_q": 800,
+      "params": {
+        "p": 32,
+        "prop_sign": 1.0
+      },
+      "regime": "T2_product_conf_null",
+      "seed": 9001,
+      "study_id": "t2_prod_conf_null_pos"
+    },
+    {
+      "n_ctx": 1500,
+      "n_q": 800,
+      "params": {
+        "p": 32,
+        "prop_sign": -1.0
+      },
+      "regime": "T2_product_conf_null",
+      "seed": 9001,
+      "study_id": "t2_prod_conf_null_rev"
+    },
+    {
+      "n_ctx": 1500,
+      "n_q": 800,
+      "params": {
+        "p": 32
+      },
+      "regime": "T2_prog_tree3_null",
+      "seed": 9002,
+      "study_id": "t2_prog_tree3_null"
+    },
+    {
+      "n_ctx": 1500,
+      "n_q": 800,
+      "params": {
+        "p": 32,
+        "sign": 1.0
+      },
+      "regime": "T2_homog_probit",
+      "seed": 9003,
+      "study_id": "t2_homog_probit_pos"
+    },
+    {
+      "n_ctx": 1500,
+      "n_q": 800,
+      "params": {
+        "p": 32,
+        "sign": -1.0
+      },
+      "regime": "T2_homog_probit",
+      "seed": 9004,
+      "study_id": "t2_homog_probit_neg"
+    },
+    {
+      "n_ctx": 1500,
+      "n_q": 800,
+      "params": {
+        "p": 40,
+        "three_way": false
+      },
+      "regime": "T2_pure_epistasis_xor",
+      "seed": 9010,
+      "study_id": "t2_xor2_bin"
+    },
+    {
+      "n_ctx": 1500,
+      "n_q": 800,
+      "params": {
+        "outcome_type": "continuous",
+        "p": 40,
+        "three_way": false
+      },
+      "regime": "T2_pure_epistasis_xor",
+      "seed": 9011,
+      "study_id": "t2_xor2_cont"
+    },
+    {
+      "n_ctx": 4000,
+      "n_q": 800,
+      "params": {
+        "p": 32,
+        "three_way": true
+      },
+      "regime": "T2_pure_epistasis_xor",
+      "seed": 9012,
+      "study_id": "t2_xor3_bin"
+    },
+    {
+      "n_ctx": 500,
+      "n_q": 800,
+      "params": {
+        "p": 40
+      },
+      "regime": "T2_rff_rational",
+      "seed": 9020,
+      "study_id": "t2_rff_rat_n500"
+    },
+    {
+      "n_ctx": 1500,
+      "n_q": 800,
+      "params": {
+        "p": 40
+      },
+      "regime": "T2_rff_rational",
+      "seed": 9020,
+      "study_id": "t2_rff_rat_n1500"
+    },
+    {
+      "n_ctx": 4000,
+      "n_q": 800,
+      "params": {
+        "p": 40
+      },
+      "regime": "T2_rff_rational",
+      "seed": 9020,
+      "study_id": "t2_rff_rat_n4000"
+    },
+    {
+      "n_ctx": 1500,
+      "n_q": 800,
+      "params": {
+        "p": 32
+      },
+      "regime": "T2_near_positivity_cloglog",
+      "seed": 9030,
+      "study_id": "t2_near_pos_cloglog"
+    },
+    {
+      "n_ctx": 1500,
+      "n_q": 800,
+      "params": {
+        "p": 32
+      },
+      "regime": "T2_rare_imbalanced_cloglog",
+      "seed": 9031,
+      "study_id": "t2_rare_imb_cloglog"
+    },
+    {
+      "n_ctx": 1500,
+      "n_q": 800,
+      "params": {
+        "noise_family": "student_t4",
+        "p": 40
+      },
+      "regime": "T2_cont_student_hetero",
+      "seed": 9040,
+      "study_id": "t2_cont_t4_hetero"
+    },
+    {
+      "n_ctx": 1500,
+      "n_q": 800,
+      "params": {
+        "noise_family": "skew_exp",
+        "p": 40
+      },
+      "regime": "T2_cont_student_hetero",
+      "seed": 9041,
+      "study_id": "t2_cont_skew_hetero"
+    },
+    {
+      "n_ctx": 1000,
+      "n_q": 500,
+      "params": {
+        "outcome_type": "binary"
+      },
+      "regime": "T2_long_nadir_burst_collider",
+      "seed": 9050,
+      "study_id": "t2_long_nadir_bin"
+    },
+    {
+      "n_ctx": 1000,
+      "n_q": 500,
+      "params": {
+        "outcome_type": "continuous"
+      },
+      "regime": "T2_long_nadir_burst_collider",
+      "seed": 9051,
+      "study_id": "t2_long_nadir_cont"
+    },
+    {
+      "n_ctx": 1000,
+      "n_q": 500,
+      "params": {
+        "outcome_type": "binary"
+      },
+      "regime": "T2_text_lexicon_b_negation",
+      "seed": 9052,
+      "study_id": "t2_text_lexb_bin"
+    },
+    {
+      "n_ctx": 1000,
+      "n_q": 500,
+      "params": {
+        "outcome_type": "binary"
+      },
+      "regime": "T2_multimodal_rescue_zxh",
+      "seed": 9053,
+      "study_id": "t2_mm_rescue_bin"
+    },
+    {
+      "n_ctx": 1000,
+      "n_q": 500,
+      "params": {
+        "outcome_type": "continuous"
+      },
+      "regime": "T2_multimodal_rescue_zxh",
+      "seed": 9054,
+      "study_id": "t2_mm_rescue_cont"
+    },
+    {
+      "n_ctx": 1500,
+      "n_q": 800,
+      "params": {
+        "outcome_type": "binary",
+        "p": 12
+      },
+      "regime": "T2_mar_vis_oracle",
+      "seed": 9060,
+      "study_id": "t2_vis_oracle_bin"
+    },
+    {
+      "n_ctx": 1500,
+      "n_q": 800,
+      "params": {
+        "outcome_type": "continuous",
+        "p": 12
+      },
+      "regime": "T2_mar_vis_oracle",
+      "seed": 9061,
+      "study_id": "t2_vis_oracle_cont"
+    }
+  ],
+  "study_ids": [
+    "t2_prod_conf_null_pos",
+    "t2_prod_conf_null_rev",
+    "t2_prog_tree3_null",
+    "t2_homog_probit_pos",
+    "t2_homog_probit_neg",
+    "t2_xor2_bin",
+    "t2_xor2_cont",
+    "t2_xor3_bin",
+    "t2_rff_rat_n500",
+    "t2_rff_rat_n1500",
+    "t2_rff_rat_n4000",
+    "t2_near_pos_cloglog",
+    "t2_rare_imb_cloglog",
+    "t2_cont_t4_hetero",
+    "t2_cont_skew_hetero",
+    "t2_long_nadir_bin",
+    "t2_long_nadir_cont",
+    "t2_text_lexb_bin",
+    "t2_mm_rescue_bin",
+    "t2_mm_rescue_cont",
+    "t2_vis_oracle_bin",
+    "t2_vis_oracle_cont"
+  ],
+  "tier": "tier2_locked",
+  "tier2_locked_sha256": "674973ea6c8f76e7284cd4d8dd59e8029d6e6c410eed1fb2ad4b9741fea3337a"
+}

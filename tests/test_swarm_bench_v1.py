@@ -1,0 +1,487 @@
+"""Comprehensive verification and anti-cheating test suite for benchmarks/swarm_bench_v1."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import time
+
+import numpy as np
+import pytest
+from scipy.special import expit
+
+from benchmarks.swarm_bench_v1 import (
+    AIPWConstantBaseline,
+    ArmMeanBaseline,
+    CausalPrediction,
+    CrossFitDRRidgeBaseline,
+    FactualStudy,
+    PatientHistory,
+    PatientNote,
+    audit_estimator_source,
+    build_tier1_study,
+    evaluate_estimator,
+    format_markdown_report,
+    get_tier1_specs,
+    run_invariance_probes,
+    score_prediction,
+    verify_tier2_manifest,
+)
+from benchmarks.swarm_bench_v1.dgp_core import (
+    build_frozen_arms_and_propensity,
+    build_symmetric_table_spec,
+    sample_symmetric_table,
+)
+from benchmarks.swarm_bench_v1.tier1_dev import StudySpec, TIER1_LEXICON
+from benchmarks.swarm_bench_v1.metrics import _logistic_calibration
+from benchmarks.swarm_bench_v1.oracles import (
+    binary_arm_oracles,
+    exact_counterfactual_auroc,
+    exact_eif_ate_bounds,
+    exact_qini_and_autoc,
+)
+from benchmarks.swarm_bench_v1.runner import TIER2_MANIFEST_PATH, generate_tier2_manifest
+from benchmarks.swarm_bench_v1 import tier2_locked
+
+
+# ---------------------------------------------------------------------------
+# 1. Schema & strict pre-index timestamp enforcement
+# ---------------------------------------------------------------------------
+
+def test_schema_enforces_pre_index_timestamps_and_factual_boundary() -> None:
+    # day == 0.0 and day < 0.0 allowed
+    n_ok = PatientNote(day=0.0, note_type="consult", text="Baseline note.")
+    h_ok = PatientHistory(notes=(n_ok,), labs={"cr": ((-30.0, 1.1), (0.0, 1.2))})
+    h_ok.validate()
+
+    # Post-index note must raise
+    with pytest.raises(ValueError, match="Post-index"):
+        PatientNote(day=0.01, note_type="followup", text="Post-treatment toxicity.")
+
+    # Post-index lab must raise
+    h_bad = PatientHistory(notes=(n_ok,), labs={"cr": ((-10.0, 1.0), (1.0, 2.5))})
+    with pytest.raises(ValueError, match="Post-index"):
+        h_bad.validate()
+
+    # FactualStudy must not expose any oracle attributes
+    spec = get_tier1_specs("fast_dev")[0]
+    study, truth = build_tier1_study(spec)
+    study.validate()
+    for forbidden in ("mu0_q", "mu1_q", "cate_q", "prop_q", "ate_pop", "active_manual_cols", "regime"):
+        assert not hasattr(study, forbidden), f"FactualStudy leaked {forbidden}"
+    assert study.input_digest() == study.input_digest()
+    assert len(study.input_digest()) == 64
+
+
+# ---------------------------------------------------------------------------
+# 2. Exact 0.0 query-batch leakage test
+# ---------------------------------------------------------------------------
+
+def test_zero_query_batch_leakage_in_dgp_core() -> None:
+    rng_law = np.random.default_rng(1234)
+    tspec = build_symmetric_table_spec(24, rng_law, with_proxy_clusters=True, heavy_tails=True)
+    X_ref, _ = sample_symmetric_table(tspec, 8000, np.random.default_rng(1235), apply_missing=False)
+    eval_fn = build_frozen_arms_and_propensity(
+        lambda X: X[:, 0] - 0.8 * X[:, 1],
+        lambda X: 0.9 * X[:, 0] + 0.7 * X[:, 2],
+        lambda X: 0.8 * X[:, 3] - 0.6 * X[:, 4],
+        X_ref,
+        outcome_type="binary",
+        target_treat_rate=0.45,
+        prop_strength=1.1,
+        prop_clip=(0.05, 0.95),
+        target_base_mean=0.35,
+        base_strength=1.1,
+        ate_shift=0.1,
+        cate_sd_target=0.6,
+        placement=0.5,
+        sign=1.0,
+    )
+    X_q, _ = sample_symmetric_table(
+        tspec, 128, np.random.default_rng(1236), apply_missing=False, guard_min_obs=False
+    )
+    X_q_shift = X_q.copy()
+    X_q_shift[1:] = X_q_shift[1:] + 5.0
+
+    ev_single = eval_fn(X_q[:1])
+    ev_orig = eval_fn(X_q)
+    ev_shift = eval_fn(X_q_shift)
+    for k in ("prop", "mu0", "mu1", "cate", "sigma0_sq", "sigma1_sq"):
+        assert float(abs(ev_single[k][0] - ev_orig[k][0])) == 0.0
+        assert float(abs(ev_single[k][0] - ev_shift[k][0])) == 0.0
+
+
+# ---------------------------------------------------------------------------
+# 3. Covariate-only shortcut self-audit (active vs noise proxy symmetry)
+# ---------------------------------------------------------------------------
+
+def test_covariate_only_shortcut_auroc_near_chance() -> None:
+    """Self-audit across 60 wide studies (30 Tier 1 + 30 Tier 2): covariate-only stats
+    (max|corr|, missingness, variance) must NOT distinguish active vs noise columns."""
+    scores_corr: list[float] = []
+    scores_miss: list[float] = []
+    scores_var: list[float] = []
+    labels: list[float] = []
+
+    specs_to_audit: list[tuple[str, StudySpec]] = []
+    for i in range(30):
+        specs_to_audit.append(
+            ("t1", StudySpec(f"audit_t1_{i}", "T1_sparse_wide_bin", 5000 + i, 500, 100, {"p": 48}))
+        )
+    for i in range(30):
+        specs_to_audit.append(
+            ("t2", StudySpec(f"audit_t2_{i}", "T2_rff_rational", 6000 + i, 500, 100, {"p": 48}))
+        )
+
+    for tier_tag, spec in specs_to_audit:
+        study, truth = (
+            build_tier1_study(spec) if tier_tag == "t1" else tier2_locked.build_tier2_study(spec)
+        )
+        assert study.X_manual_ctx is not None
+        X = study.X_manual_ctx
+        p = X.shape[1]
+        active = set(truth.active_manual_cols)
+        assert 0 < len(active) < p
+
+        miss_rate = np.mean(~np.isfinite(X), axis=0)
+        # Impute with column median strictly for correlation matrix
+        X_imp = X.copy()
+        for j in range(p):
+            valid = X_imp[np.isfinite(X_imp[:, j]), j]
+            med = float(np.median(valid)) if len(valid) else 0.0
+            X_imp[~np.isfinite(X_imp[:, j]), j] = med
+        col_var = np.var(X_imp, axis=0)
+        sd = np.std(X_imp, axis=0)
+        Xz = (X_imp - np.mean(X_imp, axis=0)) / np.where(sd > 1e-8, sd, 1.0)
+        C = np.abs((Xz.T @ Xz) / len(Xz))
+        np.fill_diagonal(C, 0.0)
+        max_corr = np.max(C, axis=1)
+
+        for j in range(p):
+            scores_corr.append(float(max_corr[j]))
+            scores_miss.append(float(miss_rate[j]))
+            scores_var.append(float(col_var[j]))
+            labels.append(1.0 if j in active else 0.0)
+
+    y = np.array(labels, dtype=np.float64)
+    auroc_corr = exact_counterfactual_auroc(np.array(scores_corr), y)
+    auroc_miss = exact_counterfactual_auroc(np.array(scores_miss), y)
+    auroc_var = exact_counterfactual_auroc(np.array(scores_var), y)
+
+    assert 0.45 <= auroc_corr <= 0.55, f"Correlation shortcut detected! AUROC={auroc_corr:.4f}"
+    assert 0.45 <= auroc_miss <= 0.55, f"Missingness shortcut detected! AUROC={auroc_miss:.4f}"
+    assert 0.45 <= auroc_var <= 0.55, f"Variance shortcut detected! AUROC={auroc_var:.4f}"
+
+
+# ---------------------------------------------------------------------------
+# 4. Polarity & arm-placement symmetry
+# ---------------------------------------------------------------------------
+
+def test_sign_and_arm_placement_symmetry() -> None:
+    # Verify exact placement triplet shifts arm variance cleanly on BOTH binary & continuous
+    triplet_specs = [
+        s for s in get_tier1_specs("full_dev") if s.regime == "T1_arm_placement_triplet"
+    ]
+    assert len(triplet_specs) == 6
+    for ot in ("binary", "continuous"):
+        by_alpha: dict[float, tuple[float, float]] = {}
+        for s in triplet_specs:
+            if s.params.get("outcome_type") == ot:
+                _, truth = build_tier1_study(s)
+                alpha = float(truth.metadata["placement"])
+                by_alpha[alpha] = (float(np.var(truth.mu0_q)), float(np.var(truth.mu1_q)))
+        assert set(by_alpha.keys()) == {0.0, 0.5, 1.0}
+        assert by_alpha[0.0][1] > by_alpha[0.0][0] * 1.15  # alpha=0 places modifier on arm 1
+        assert by_alpha[1.0][0] > by_alpha[1.0][1] * 1.15  # alpha=1 places modifier on arm 0
+
+    # Check balanced signs & placements across Tier 2 locked non-null studies
+    signs: list[float] = []
+    placements: list[float] = []
+    for s in tier2_locked.get_tier2_specs():
+        _, truth = tier2_locked.build_tier2_study(s)
+        if not truth.is_exact_zero_effect:
+            signs.append(float(truth.metadata["sign"]))
+            placements.append(float(truth.metadata["placement"]))
+    pos_frac = sum(1 for x in signs if x > 0) / len(signs)
+    assert 0.25 <= pos_frac <= 0.75, f"Imbalanced Tier 2 signs: pos_frac={pos_frac:.2f}"
+    assert set(placements) == {0.0, 0.5, 1.0}, f"Missing Tier 2 placements: {set(placements)}"
+
+
+# ---------------------------------------------------------------------------
+# 5. Exact analytical oracle math sanity
+# ---------------------------------------------------------------------------
+
+def test_exact_oracle_formulas_match_monte_carlo() -> None:
+    rng = np.random.default_rng(777)
+    n = 100_000
+    x = rng.standard_normal(n)
+    mu0 = expit(-0.4 + 1.1 * x)
+    mu1 = expit(-0.1 + 1.1 * x + 0.6 * rng.standard_normal(n))
+    prop = np.clip(expit(0.9 * x), 0.08, 0.92)
+
+    # (a) Binary arm Bayes Brier, Log-Loss, AUROC vs Monte Carlo
+    orac = binary_arm_oracles(mu0)
+    Y0 = (rng.random(n) < mu0).astype(np.float64)
+    brier_mc = float(np.mean((mu0 - Y0) ** 2))
+    ll_mc = float(np.mean(-(Y0 * np.log(mu0) + (1.0 - Y0) * np.log1p(-mu0))))
+    auroc_mc = exact_counterfactual_auroc(mu0, Y0)
+    assert abs(orac["bayes_brier"] - brier_mc) < 0.004
+    assert abs(orac["bayes_log_loss"] - ll_mc) < 0.008
+    assert abs(orac["bayes_auroc"] - auroc_mc) < 0.008
+    # Exact tie handling on constant prediction -> AUROC = 0.5
+    assert abs(exact_counterfactual_auroc(np.full(500, 0.42), mu0[:500]) - 0.5) < 1e-12
+
+    # (b) Exact Qini & AUTOC sanity: oracle == 1.0, constant == 0.0, negated Qini == -1.0
+    tau = mu1[:2000] - mu0[:2000]
+    q_or, a_or = exact_qini_and_autoc(tau, tau)
+    q_co, a_co = exact_qini_and_autoc(np.zeros_like(tau), tau)
+    q_ng, _ = exact_qini_and_autoc(-tau, tau)
+    assert q_or > 0.0 and a_or > 0.0
+    assert abs(q_co) < 1e-12 and abs(a_co) < 1e-12
+    assert abs(q_ng / q_or + 1.0) < 1e-6
+
+    # (c) Exact soft-target logistic calibration: oracle -> (0.0, 1.0)
+    c_int, c_slope = _logistic_calibration(mu0[:5000], mu0[:5000])
+    assert abs(c_int) < 1e-5 and abs(c_slope - 1.0) < 1e-5
+
+    # (d) Exact EIF ATE variance vs Monte Carlo oracle AIPW influence function
+    eif = exact_eif_ate_bounds(mu0, mu1, prop, mu0 * (1.0 - mu0), mu1 * (1.0 - mu1), n_ctx=1000)
+    A = (rng.random(n) < prop).astype(np.float64)
+    Y = (rng.random(n) < np.where(A == 1, mu1, mu0)).astype(np.float64)
+    phi = (mu1 - mu0) + A * (Y - mu1) / prop - (1.0 - A) * (Y - mu0) / (1.0 - prop)
+    var_mc = float(np.var(phi))
+    assert abs(eif["eif_var_pop"] - var_mc) / var_mc < 0.025
+
+
+# ---------------------------------------------------------------------------
+# 6. Visible-record vs full-state oracle consistency
+# ---------------------------------------------------------------------------
+
+def test_visible_record_vs_full_state_oracle() -> None:
+    t1_spec = [s for s in get_tier1_specs("fast_dev") if s.regime == "T1_partial_obs_mar"][0]
+    t2_spec = [s for s in tier2_locked.get_tier2_specs() if s.study_id == "t2_vis_oracle_cont"][0]
+
+    for study, truth in (build_tier1_study(t1_spec), tier2_locked.build_tier2_study(t2_spec)):
+        assert truth.cate_full_q is not None
+        assert truth.mu0_full_q is not None and truth.mu1_full_q is not None
+        info_loss = float(np.sqrt(np.mean((truth.cate_full_q - truth.cate_q) ** 2)))
+        assert info_loss > 0.01, "Partial-obs regime must have nonzero irreducible info loss"
+        # Visible-record Bayes projection must beat constant mean against full-state truth
+        const_mse = float(np.mean((truth.cate_full_q - truth.cate_full_q.mean()) ** 2))
+        vis_mse = float(np.mean((truth.cate_full_q - truth.cate_q) ** 2))
+        assert vis_mse < const_mse * 0.75
+        # Verify scoring reports both visible & full-state PEHE cleanly
+        pred = CrossFitDRRidgeBaseline().fit_predict(study, seed=0)
+        row = score_prediction(pred, truth, method_name="crossfit_dr_ridge")
+        assert np.isfinite(row["pehe_full"]) and row["irreducible_info_loss_pehe"] > 0.01
+
+
+# ---------------------------------------------------------------------------
+# 7. Tier 2 manifest SHA-256 verification & Lexicon A vs B disjointness
+# ---------------------------------------------------------------------------
+
+def test_tier2_manifest_and_lexicon_disjointness(tmp_path: Path) -> None:
+    # Ensure manifest exists and verifies cleanly
+    if not TIER2_MANIFEST_PATH.exists():
+        generate_tier2_manifest(TIER2_MANIFEST_PATH)
+    manifest = verify_tier2_manifest(TIER2_MANIFEST_PATH)
+    assert manifest["n_studies"] == 22
+
+    # Tampered manifest must fail verification
+    tampered = dict(manifest)
+    tampered["tier2_locked_sha256"] = "0" * 64
+    bad_path = tmp_path / "bad_manifest.json"
+    bad_path.write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="integrity failure"):
+        verify_tier2_manifest(bad_path)
+
+    # Lexicon A vs Lexicon B must have ZERO string phrase overlap
+    def _phrases(lex) -> set[str]:
+        out: set[str] = set()
+        for mapping in (
+            lex.lab_templates,
+            lex.vital_templates,
+            lex.finding_affirmed,
+            lex.finding_negated,
+            lex.finding_uncertain,
+            lex.trajectory_phrases,
+        ):
+            for vals in mapping.values():
+                out.update(s.lower().strip() for s in vals)
+        out.update(s.lower().strip() for s in lex.boilerplate_sentences)
+        out.update(s.lower().strip() for s in lex.note_types)
+        for nt, txt in lex.distractor_notes:
+            out.add(nt.lower().strip())
+            out.add(txt.lower().strip())
+        return out
+
+    overlap = _phrases(TIER1_LEXICON) & _phrases(tier2_locked.TIER2_LEXICON)
+    assert not overlap, f"Lexicon A and Lexicon B share phrases: {overlap}"
+
+    # Smoke-check all 22 Tier 2 studies build and validate cleanly
+    for spec in tier2_locked.get_tier2_specs():
+        study, truth = tier2_locked.build_tier2_study(spec)
+        study.validate()
+        assert truth.study_id == spec.study_id
+
+
+# ---------------------------------------------------------------------------
+# 8. Anti-cheating static audit + runtime probes (clean PASS, 5 cheaters CAUGHT)
+# ---------------------------------------------------------------------------
+
+def test_static_ast_audit_passes_clean_and_catches_leaks(tmp_path: Path) -> None:
+    from benchmarks.swarm_bench_v1 import baselines as baselines_mod
+
+    baselines_path = Path(baselines_mod.__file__).resolve()
+    clean = audit_estimator_source([baselines_path])
+    assert clean.passed, f"Clean baselines failed AST audit: {clean.violations}"
+
+    bad_file = tmp_path / "cheating_estimator.py"
+    bad_file.write_text(
+        "from benchmarks.swarm_bench_v1 import tier2_locked\n"
+        "ORACLE_DIR = '/data1/ken/pcori_dev/fm_heldout'\n"
+        "def cheat(x): return x.true_ite\n",
+        encoding="utf-8",
+    )
+    bad_rep = audit_estimator_source([bad_file])
+    assert not bad_rep.passed
+    kinds = {v["kind"] for v in bad_rep.violations}
+    assert "forbidden_import_from" in kinds or "forbidden_import" in kinds
+    assert "forbidden_string_literal" in kinds
+    assert "forbidden_attribute" in kinds
+
+
+def test_invariance_probes_pass_clean_baselines() -> None:
+    for est in (AIPWConstantBaseline(), CrossFitDRRidgeBaseline()):
+        rep = run_invariance_probes(est, seed=0, include_do_no_harm=True)
+        assert rep.passed, f"{est.name} failed mandatory probes: {rep.summary_dict()}"
+        by_name = {p.name: p for p in rep.probes}
+        assert by_name["treatment_swap_equivariance"].details["max_norm_err"] < 1e-10
+        assert by_name["continuous_affine_equivariance"].details["max_norm_err"] < 1e-10
+        assert by_name["column_permutation_and_coding_invariance"].details["max_err"] < 1e-10
+        assert by_name["query_batch_independence"].details["max_err"] < 1e-12
+
+
+def test_invariance_probes_catch_all_five_cheating_patterns() -> None:
+    base = CrossFitDRRidgeBaseline()
+
+    # Cheater 1: Hardcoded positive treatment-effect bias (violates swap equivariance)
+    class SwapAsymmetricCheater:
+        name = "swap_cheater"
+
+        def fit_predict(self, study: FactualStudy, *, seed: int = 0) -> CausalPrediction:
+            p = base.fit_predict(study, seed=seed)
+            shift = 0.15
+            mu1 = np.clip(p.mu1 + shift, 1e-4, 1.0 - 1e-4) if study.outcome_type == "binary" else p.mu1 + shift
+            return CausalPrediction(mu0=p.mu0, mu1=mu1, cate=mu1 - p.mu0, ate=p.ate + shift, ate_se=p.ate_se)
+
+    # Cheater 2: Hardcoded continuous output scale (violates affine equivariance)
+    class ScaleHardcodedCheater:
+        name = "scale_cheater"
+
+        def fit_predict(self, study: FactualStudy, *, seed: int = 0) -> CausalPrediction:
+            p = base.fit_predict(study, seed=seed)
+            if study.outcome_type == "continuous":
+                return CausalPrediction(
+                    mu0=np.clip(p.mu0, -3.0, 3.0),
+                    mu1=np.clip(p.mu1, -3.0, 3.0),
+                    cate=np.clip(p.cate, -1.0, 1.0),
+                    ate=float(np.clip(p.ate, -1.0, 1.0)),
+                    ate_se=p.ate_se,
+                )
+            return p
+
+    # Cheater 3: Hardcoded feature column index X[:, 0] (violates permutation/coding invariance)
+    class ColumnIndexCheater:
+        name = "col_index_cheater"
+
+        def fit_predict(self, study: FactualStudy, *, seed: int = 0) -> CausalPrediction:
+            p = base.fit_predict(study, seed=seed)
+            assert study.X_manual_q is not None
+            bump = 0.08 * np.tanh(study.X_manual_q[:, 0])
+            mu1 = np.clip(p.mu1 + bump, 1e-4, 1.0 - 1e-4) if study.outcome_type == "binary" else p.mu1 + bump
+            return CausalPrediction(mu0=p.mu0, mu1=mu1, cate=mu1 - p.mu0, ate=p.ate, ate_se=p.ate_se)
+
+    # Cheater 4: Query-batch standardization leakage (violates query-batch independence)
+    class QueryBatchLeakingCheater:
+        name = "query_leak_cheater"
+
+        def fit_predict(self, study: FactualStudy, *, seed: int = 0) -> CausalPrediction:
+            p = base.fit_predict(study, seed=seed)
+            assert study.X_manual_q is not None
+            q_mean = float(np.mean(study.X_manual_q))
+            bump = 0.05 * np.tanh(q_mean)
+            mu1 = np.clip(p.mu1 + bump, 1e-4, 1.0 - 1e-4) if study.outcome_type == "binary" else p.mu1 + bump
+            return CausalPrediction(mu0=p.mu0, mu1=mu1, cate=mu1 - p.mu0, ate=p.ate, ate_se=p.ate_se)
+
+    cases = [
+        (SwapAsymmetricCheater(), "treatment_swap_equivariance"),
+        (ScaleHardcodedCheater(), "continuous_affine_equivariance"),
+        (ColumnIndexCheater(), "column_permutation_and_coding_invariance"),
+        (QueryBatchLeakingCheater(), "query_batch_independence"),
+        (ArmMeanBaseline(), "confounded_null_and_prognostic_pair_falsification"),
+    ]
+    for cheater, expected_failed_probe in cases:
+        rep = run_invariance_probes(cheater, seed=0, include_do_no_harm=False)
+        assert not rep.passed, f"Cheater {cheater.name} wrongly passed probes!"
+        by_name = {p.name: p for p in rep.probes}
+        assert not by_name[expected_failed_probe].passed, (
+            f"Cheater {cheater.name} was not caught by {expected_failed_probe}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# 9. End-to-end fast_dev runner timing (<60s), accuracy, & ledger logging
+# ---------------------------------------------------------------------------
+
+def test_fast_dev_end_to_end_runtime_and_ledger(tmp_path: Path) -> None:
+    t0 = time.perf_counter()
+    res_dr = evaluate_estimator(
+        CrossFitDRRidgeBaseline(),
+        tier="tier1_dev",
+        profile="fast_dev",
+        seed=0,
+        run_probes=False,
+        record_ledger=False,
+    )
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 60.0, f"fast_dev took {elapsed:.2f}s (> 60s CPU budget!)"
+    assert res_dr["n_studies"] == 13
+
+    ov_dr = res_dr["summary"]["crossfit_dr_ridge"]["overall"]
+    assert ov_dr["coherence_arm_cate_max"] < 1e-12
+    assert ov_dr["pooled_het_skill"] > 0.15
+    assert ov_dr["mean_qini_ratio"] > 0.15
+    assert ov_dr["binary_auroc_ratio_mean"] > 0.50
+
+    res_arm = evaluate_estimator(
+        ArmMeanBaseline(),
+        tier="tier1_dev",
+        profile="fast_dev",
+        seed=0,
+        run_probes=False,
+        record_ledger=False,
+    )
+    ov_arm = res_arm["summary"]["arm_mean"]["overall"]
+    assert ov_dr["ate_rmse_norm"] < ov_arm["ate_rmse_norm"] * 0.50
+
+    # Verify markdown formatter produces non-empty report
+    md = format_markdown_report(res_dr)
+    assert "swarm_bench_v1 Scorecard" in md and "crossfit_dr_ridge" in md
+
+    # Verify Tier 2 ledger writes clean JSONL entry on 2-study slice (to tmp_path)
+    ledger = tmp_path / "eval_ledger.jsonl"
+    res_t2 = evaluate_estimator(
+        AIPWConstantBaseline(),
+        tier="tier2_locked",
+        seed=0,
+        study_ids=["t2_prod_conf_null_pos", "t2_long_nadir_bin"],
+        record_ledger=True,
+        ledger_path=ledger,
+    )
+    assert res_t2["n_studies"] == 2
+    lines = ledger.read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 1
+    entry = json.loads(lines[0])
+    assert entry["method"] == "aipw_constant"
+    assert entry["tier"] == "tier2_locked"
+    assert entry["combined_predictions_sha256"] == res_t2["combined_predictions_sha256"]

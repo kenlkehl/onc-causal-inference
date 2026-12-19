@@ -1,0 +1,186 @@
+"""Exact analytical theoretical oracle benchmarks for swarm_bench_v1.
+
+Computes exact semiparametric EIF variance/SE for ATE, exact Rao-Blackwellized
+Bayes proper scoring rules (Brier, log-loss, AUROC, R^2) for arm predictions,
+exact tie-averaged Oracle Qini and AUTOC (RATE), and parametric Cramer-Rao
+CATE PEHE lower bounds.
+"""
+from __future__ import annotations
+
+import numpy as np
+
+
+def binary_entropy(p: np.ndarray) -> np.ndarray:
+    """Exact Bernoulli entropy H_b(p) = -p log p - (1-p) log(1-p) in nats."""
+    p = np.clip(np.asarray(p, dtype=np.float64), 0.0, 1.0)
+    out = np.zeros_like(p)
+    mask = (p > 0.0) & (p < 1.0)
+    pm = p[mask]
+    out[mask] = -(pm * np.log(pm) + (1.0 - pm) * np.log1p(-pm))
+    return out
+
+
+def exact_eif_ate_bounds(
+    mu0: np.ndarray,
+    mu1: np.ndarray,
+    prop: np.ndarray,
+    sigma0_sq: np.ndarray,
+    sigma1_sq: np.ndarray,
+    n_ctx: int,
+) -> dict[str, float]:
+    """Exact semiparametric efficiency bound V* and overlap ESS on reference population.
+
+    V* = E[sigma1^2(X)/e(X) + sigma0^2(X)/(1-e(X)) + (tau(X) - psi)^2]
+    SE*(n) = sqrt(V* / n)
+    kappa_ESS = E[1 / (4 e(X) (1 - e(X)))] >= 1.
+    """
+    mu0 = np.asarray(mu0, dtype=np.float64)
+    mu1 = np.asarray(mu1, dtype=np.float64)
+    e = np.clip(np.asarray(prop, dtype=np.float64), 1e-9, 1.0 - 1e-9)
+    s0 = np.asarray(sigma0_sq, dtype=np.float64)
+    s1 = np.asarray(sigma1_sq, dtype=np.float64)
+    tau = mu1 - mu0
+    psi = float(np.mean(tau))
+    v_star = float(np.mean(s1 / e + s0 / (1.0 - e) + (tau - psi) ** 2))
+    se_n = float(np.sqrt(max(v_star, 0.0) / float(n_ctx)))
+    kappa = float(np.mean(1.0 / (4.0 * e * (1.0 - e))))
+    return {
+        "ate_pop": psi,
+        "eif_var_pop": v_star,
+        "eif_se_n": se_n,
+        "kappa_ess": kappa,
+        "ess_n": float(n_ctx) / kappa,
+    }
+
+
+def exact_cramer_rao_cate_pehe(
+    phi_ref: np.ndarray,
+    prop_ref: np.ndarray,
+    sigma0_sq_ref: np.ndarray,
+    sigma1_sq_ref: np.ndarray,
+    n_ctx: int,
+) -> float | None:
+    """Asymptotic Cramer-Rao PEHE floor for an oracle knowing the active CATE basis phi(X).
+
+    Under known nuisances (e, mu_0) and linear contrast tau(X) = theta^T phi(X):
+        I_tau = E[w(X) phi(X) phi(X)^T],   w(x) = 1 / (sigma1^2/e + sigma0^2/(1-e))
+        PEHE_CR(n) = sqrt(tr(Sigma_phi I_tau^{-1}) / n).
+    """
+    phi = np.asarray(phi_ref, dtype=np.float64)
+    if phi.ndim == 1:
+        phi = phi[:, None]
+    if phi.shape[1] == 0:
+        return 0.0
+    e = np.clip(np.asarray(prop_ref, dtype=np.float64), 1e-9, 1.0 - 1e-9)
+    denom = np.asarray(sigma1_sq_ref, dtype=np.float64) / e + np.asarray(
+        sigma0_sq_ref, dtype=np.float64
+    ) / (1.0 - e)
+    w = 1.0 / np.maximum(denom, 1e-12)
+    n_ref = float(phi.shape[0])
+    sigma_phi = (phi.T @ phi) / n_ref
+    info = ((phi * w[:, None]).T @ phi) / n_ref
+    try:
+        inv_info = np.linalg.inv(info)
+    except np.linalg.LinAlgError:
+        return None
+    tr_val = float(np.trace(sigma_phi @ inv_info))
+    if not np.isfinite(tr_val) or tr_val < 0.0:
+        return None
+    return float(np.sqrt(tr_val / float(n_ctx)))
+
+
+def exact_counterfactual_auroc(score: np.ndarray, true_prob: np.ndarray) -> float:
+    """Exact O(n log n) Rao-Blackwellized AUROC against true probabilities p_i = P(Y=1|X_i).
+
+    Computes P(s(X) > s(X') | Y=1, Y'=0) + 0.5 P(s(X) = s(X') | Y=1, Y'=0)
+    over independent draws from the query distribution. Matches sklearn roc_auc_score
+    bit-for-bit when true_prob in {0, 1}, and equals 0.5 exactly for constant scores.
+    """
+    s = np.asarray(score, dtype=np.float64).reshape(-1)
+    p = np.clip(np.asarray(true_prob, dtype=np.float64).reshape(-1), 0.0, 1.0)
+    pos_total = float(p.sum())
+    neg_total = float((1.0 - p).sum())
+    denom = pos_total * neg_total
+    if denom <= 1e-15:
+        return float("nan")
+
+    order = np.argsort(s, kind="mergesort")
+    s_sorted = s[order]
+    p_sorted = p[order]
+    q_sorted = 1.0 - p_sorted
+
+    # Group exact ties so constant/tied scores receive exact midpoint rank weight.
+    change = np.empty(len(s_sorted), dtype=bool)
+    change[0] = True
+    if len(s_sorted) > 1:
+        change[1:] = s_sorted[1:] != s_sorted[:-1]
+    starts = np.flatnonzero(change)
+    pos_grp = np.add.reduceat(p_sorted, starts)
+    neg_grp = np.add.reduceat(q_sorted, starts)
+
+    cum_neg_before = np.concatenate(([0.0], np.cumsum(neg_grp)[:-1]))
+    num = float(np.sum(pos_grp * (cum_neg_before + 0.5 * neg_grp)))
+    return float(np.clip(num / denom, 0.0, 1.0))
+
+
+def exact_qini_and_autoc(score: np.ndarray, true_cate: np.ndarray) -> tuple[float, float]:
+    """Exact tie-averaged Oracle Qini coefficient and AUTOC (RATE).
+
+    Tied score groups receive their exact group-average true CATE (the exact
+    expectation under uniform random tie-breaking), ensuring constant scores
+    yield Qini = 0.0 and AUTOC = 0.0 exactly.
+    """
+    s = np.asarray(score, dtype=np.float64).reshape(-1)
+    tau = np.asarray(true_cate, dtype=np.float64).reshape(-1)
+    n = len(tau)
+    if n < 2:
+        return 0.0, 0.0
+
+    # Sort descending by score.
+    order = np.argsort(-s, kind="mergesort")
+    s_desc = s[order]
+    tau_desc = tau[order]
+
+    change = np.empty(n, dtype=bool)
+    change[0] = True
+    change[1:] = s_desc[1:] != s_desc[:-1]
+    starts = np.flatnonzero(change)
+    ends = np.append(starts[1:], n)
+    counts = ends - starts
+    grp_means = np.add.reduceat(tau_desc, starts) / counts
+    tau_tie_avg = np.repeat(grp_means, counts)
+
+    mean_tau = float(np.mean(tau))
+    centered = tau_tie_avg - mean_tau
+    cum_centered = np.cumsum(centered)
+    k = np.arange(1, n + 1, dtype=np.float64)
+    uplift = cum_centered / float(n)
+    toc = cum_centered / k
+    qini = float(np.mean(uplift))
+    autoc = float(np.mean(toc))
+    return qini, autoc
+
+
+def binary_arm_oracles(true_prob: np.ndarray) -> dict[str, float]:
+    """Exact Bayes Brier, Bayes Log-Loss, and Bayes AUROC for one binary arm."""
+    p = np.clip(np.asarray(true_prob, dtype=np.float64), 0.0, 1.0)
+    return {
+        "bayes_brier": float(np.mean(p * (1.0 - p))),
+        "bayes_log_loss": float(np.mean(binary_entropy(p))),
+        "bayes_auroc": exact_counterfactual_auroc(p, p),
+        "var_mu": float(np.var(p)),
+    }
+
+
+def continuous_arm_oracles(true_mean: np.ndarray, sigma_sq: np.ndarray) -> dict[str, float]:
+    """Exact Bayes MSE and Oracle maximum R^2 for one continuous arm."""
+    mu = np.asarray(true_mean, dtype=np.float64)
+    var_mu = float(np.var(mu))
+    bayes_mse = float(np.mean(np.asarray(sigma_sq, dtype=np.float64)))
+    total_var = var_mu + bayes_mse
+    r2_max = float(var_mu / total_var) if total_var > 1e-15 else 0.0
+    return {
+        "bayes_mse": bayes_mse,
+        "var_mu": var_mu,
+        "oracle_r2_max": r2_max,
+    }

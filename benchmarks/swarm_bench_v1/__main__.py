@@ -1,0 +1,7 @@
+"""Allow `python -m benchmarks.swarm_bench_v1 ...` as an alias for `.runner`."""
+from __future__ import annotations
+
+from .runner import main
+
+if __name__ == "__main__":
+    raise SystemExit(main())
