@@ -53,6 +53,30 @@ The additional comparisons use $\sqrt{B}$ to temper the evidence, try the new va
 
 The evidence calculation is exact in the stated Gaussian working model. Cross-fitted residuals are dependent and binary variance and censoring need not obey that model. With estimated nuisance functions the conditional expectation of $r(u-r\tau)$ is $(\hat e-e)[(\hat m-m)-(\hat e-e)\tau]$ when the validation row is independent of nuisance fitting. Both errors can matter under residual confounding. This is a development experiment. The six history examples already contributed to the diagnosis that motivated it.
 
+## Results of the working evidence approach
+
+Using the evidence for any heterogeneity to replace an existing predictor can make individual predictions worse. The three binary history studies improved in aggregate, while both pooled endpoints and the continuous histories suffered. This approach should not replace the existing predictor by default.
+
+| Data | Fit | Patient effect RMSE | Average effect RMSE | Arm RMSE | Arm calibration | Personalization |
+|---|---|---:|---:|---:|---:|---:|
+| 27 binary | Frozen | 8.09 | 3.68 | 7.07 | 3.58 | 40.8% |
+| 27 binary | Source mixture | 8.21 | 3.63 | 7.10 | 3.59 | 38.0% |
+| 27 binary | Tempered mixture | 8.07 | 3.64 | 7.06 | 3.59 | 40.9% |
+| 3 binary with histories | Frozen | 14.40 | 6.23 | 9.05 | 5.08 | 9.7% |
+| 3 binary with histories | Source mixture | 13.37 | 6.00 | 8.65 | 5.03 | 23.5% |
+| 3 binary with histories | Tempered mixture | 13.63 | 6.08 | 8.75 | 5.05 | 20.4% |
+| 10 continuous | Frozen | .148 | .040 | .177 | .049 | 88.7% |
+| 10 continuous | Source mixture | .256 | .041 | .206 | .055 | 64.4% |
+| 10 continuous | Tempered mixture | .256 | .041 | .206 | .055 | 64.4% |
+| 3 continuous with histories | Frozen | .131 | .043 | .251 | .049 | 93.6% |
+| 3 continuous with histories | Source mixture | .337 | .044 | .295 | .065 | 53.2% |
+| 3 continuous with histories | Tempered mixture | .336 | .044 | .295 | .065 | 53.2% |
+
+The three history studies per endpoint are subsets and include one study with structured data. Units are percentage points for binary outcomes and context outcome standard deviations for continuous. Arm error and calibration pool both treatment arms. Personalization is the reduction in mean squared treatment effect error around the within-study mean, compared with assigning a constant.
+
+In the binary trajectory study, the mixture increased personalization from 2.7% to 22.7%. An unwhitened dense fit blending a single channel of all measurements reached 26.7%. In the binary negation study the mixture moved it only from 5.6% to 6.6%. There was little improvement in mean effect bias in either. None of these choices came close to the information measured by the diagnostic.
+
+The continuous outcomes expose the problem with the decision rule. On the three continuous history cases, the log evidence of the mixture versus a constant was large and positive. That drives the weight towards one. These are precisely the studies for which the existing nonlinear model was already very successful. Greater evidence for variation does not on its own favor a linear predictor over a nonlinear one. The next comparison uses [held-out factual outcomes](pfn_estimator_factual_choice_2026-12-19.md) to estimate their *relative* performance.
 ## Reproduction
 
 Generate the [factual input arrays](pfn_estimator_information_2026-12-19.md) first.
