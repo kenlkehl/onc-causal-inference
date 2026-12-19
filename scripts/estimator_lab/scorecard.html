@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>Learning treatment effects · Synthetic evaluation</title>
+<style>
+:root{--ink:#132f3b;--dull:#455f69;--teal:#076655;--ochre:#994300;--line:#cbd8d7;--pale:#ebf4f1}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);background:#f5f6f2;font:16px/1.52 system-ui,sans-serif;font-variant-numeric:tabular-nums}main{max-width:1200px;margin:0 auto;padding:36px 30px 50px}p{margin:6px 0 12px}header{display:flex;gap:35px;align-items:center;justify-content:space-between}h1,h2,h3{font-weight:620;line-height:1.2;letter-spacing:-.025em;margin:8px 0 12px}h1{font-size:clamp(2rem,4vw,3.3rem);font-family:Georgia,serif;font-weight:500}h2{font-size:1.39rem}h3{font-size:1.13rem}.kicker{font-size:.74rem;color:var(--teal);font-weight:730;letter-spacing:.12em;text-transform:uppercase}.badge{font-size:.92rem;background:#fff1dc;color:#713300;max-width:275px;padding:14px 18px;border-radius:10px}.sub{color:var(--dull)}.small{font-size:.87rem}.controls,.cards,.twins{display:grid;gap:13px}.controls{grid-template-columns:1.12fr .84fr 1.5fr;margin:21px 0 13px}label{display:block;font-size:.87rem;font-weight:680}select{display:block;font:inherit;font-size:.96rem;font-weight:500;width:100%;background:white;color:var(--ink);padding:10px 8px;margin-top:5px;border-radius:7px;border:1px solid #7e979b;min-height:44px}select:focus-visible,summary:focus-visible{outline:3px solid var(--ochre);outline-offset:3px}.cards{grid-template-columns:repeat(4,1fr)}article,section{background:white;border:1px solid var(--line);border-radius:12px}article{padding:16px 19px}section{padding:21px 24px;margin:16px 0}article strong{font-weight:620;font-size:clamp(1.8rem,3vw,2.5rem);display:block;line-height:1.4;color:var(--teal)}article span{display:block;font-size:.88rem;color:var(--dull)}article b{font-size:.96rem}#context{padding:14px 18px;background:var(--pale);color:#134e49;border-radius:8px}#unit{margin:18px 0 8px;font-weight:600}.twins{grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:30px;align-items:start}.legend{font-size:.85rem;margin-bottom:12px}.square{color:var(--teal);font-weight:670}.alert{color:var(--ochre)}.scroll{max-width:100%;overflow:auto}table{width:100%;border-collapse:collapse;font-size:.9rem}td,th{padding:10px 9px;text-align:right;border-bottom:1px solid #dbe3e1;vertical-align:middle;white-space:nowrap}th{font-weight:650;background:#f0f5f4}td:first-child,th:first-child{text-align:left}td:first-child{white-space:normal}tr:hover{background:#f5faf8}summary{cursor:pointer;font-weight:600;margin:10px 0}.hint{font-size:.86rem;color:var(--dull);margin:12px 0 4px}.grid{stroke:#dce4e2;stroke-width:1}svg{width:100%;height:auto;display:block}svg text{font-family:system-ui,sans-serif;fill:var(--dull);font-size:14px}.row{display:flex;gap:12px;flex-wrap:wrap}.row label{flex:1 1 200px}.metric{padding:13px 14px;border-left:3px solid var(--teal);background:var(--pale)}.metric b{font-size:1.36rem}.tabletitle{margin-top:20px}footer{font-size:.8rem;color:var(--dull);overflow-wrap:anywhere}a{color:var(--teal)}.range{display:block;font-size:.8rem;color:var(--dull)}.status{font-size:.89rem;margin:10px 0;color:var(--dull)}
+@media(max-width:920px){.controls{grid-template-columns:1.2fr 1fr}.controls label:last-child{grid-column:1/-1}.twins{grid-template-columns:1fr;gap:10px}.cards{grid-template-columns:1fr 1fr}header{display:block}.badge{max-width:none}}
+@media(max-width:570px){main{padding:19px 11px}section{padding:16px 12px}article{padding:12px}.controls{display:block}.controls label{margin-bottom:10px}.cards{gap:7px}.cards b{font-size:.86rem}article span{font-size:.8rem}td,th{font-size:.84rem;padding:8px 6px}svg text{font-size:16px}header p{font-size:.94rem}}
+@media print{body{background:white}main{max-width:none;padding:0}section,article{break-inside:avoid}.scroll{overflow:visible}table,td,th{font-size:9pt}}
+</style>
+</head>
+<body><main>
+<header><div><div class="kicker">Oncology · treatment effect research</div>
+<h1>Who benefits from treatment?</h1>
+<p>One frozen model estimates each patient’s expected outcome with either treatment.<br>Explore its performance in simulated studies with known answers.</p></div>
+<div class="badge"><b>Research only</b><br>All patients and outcomes are synthetic. Clinical performance remains unknown.</div></header>
+<noscript>This local interactive report needs JavaScript. The accompanying Markdown report also gives the key results.</noscript>
+<div class="controls">
+<label>Study population<select id="cohort"><option value="chart">Six new cancer cohorts</option><option value="external">48 new simulated populations</option></select></label>
+<label>Outcome<select id="endpoint"><option value="binary">Binary event</option><option value="continuous">Continuous outcome</option><option value="rmst">Restricted survival time</option></select></label>
+<label>Patient information<select id="view"></select></label></div>
+<div id="context"></div>
+<div id="unit"></div>
+<div class="cards" aria-live="polite" id="overview"></div>
+<div class="status" id="agent"></div>
+<section>
+<h2>How much does personalization help?</h2>
+<div class="twins"><div>
+<p id="gain" class="metric"></p>
+<p>Subtract each study’s average benefit from the predictions and from the true benefits. Compare the remaining squared error with assigning everyone the same benefit. A score of 100% is perfect. A negative score means the patient adjustments increased error.</p>
+<p class="hint">This score gives more influence to studies with larger differences in true benefit. It includes the cost of varying predictions in studies with a constant effect.</p>
+</div>
+<div><h3>How widely does benefit vary?</h3><div id="dispersion"></div><p id="caution" class="small sub"></p></div></div>
+<h3 class="tabletitle">What changes across treatment rules?</h3><div id="bylaw" class="scroll"></div>
+<p class="hint">The last two columns show within-study standard deviations. At a true constant effect the model can still introduce false variation. A dash means the ratio is undefined. The two assignment rows summarize the same studies a second way.</p>
+</section>
+<section>
+<h2>Do the predicted values match the outcomes?</h2>
+<p>Rank the patients in each study by the chosen prediction. Each point averages one tenth of those patients. The closer it lies to the diagonal, the closer the average prediction is to the truth.</p>
+<div class="row">
+<label>Prediction<select id="target"><option value="c">Expected outcome on treatment 0</option><option value="t">Expected outcome on treatment 1</option><option value="d">Effect of 1 versus 0</option></select></label>
+<label>Display<select id="relative"><option value="center">Differences from each study mean</option><option value="absolute">Levels across studies</option></select></label>
+</div>
+<div class="twins">
+<div id="plot"></div>
+<div><div id="calnumbers"></div><p class="hint">An ideal slope is 1. A smaller positive slope suggests that the predictions vary too much. Slopes use all patients after centering within studies. Even a perfect slope can hide a biased average.</p>
+<p class="hint">Opposite errors across studies can cancel in a plot. The table includes the size of each group’s uncentered errors across studies and intervals for its signed error.</p>
+<details><summary>Inspect the ten groups</summary><div id="deciles" class="scroll"></div></details></div>
+</div>
+</section>
+<section>
+<h2>How does it compare on the same patients?</h2><p>Each entry subtracts a comparator’s root mean squared error from the selected model’s error. <b>Negative values favor the selected model.</b> Model comparisons hold the inputs fixed. Input comparisons hold the model fixed.</p>
+<div class="scroll" id="comparisons"></div>
+<p class="hint">The ranges are 95% percentile intervals from 4,000 paired resamples of whole populations. Some comparisons cover fewer populations, including the transformer at smaller study sizes. With just six cancer cohorts these intervals are especially uncertain. They describe variation among simulated studies, not confidence in an individual prediction.</p>
+</section>
+<footer><p>See the <a href="pfn_estimator_confirmation_2026-12-18.md">evaluation protocol</a> for assumptions, measurement choices and exclusions. This page contains aggregate results only and runs offline.</p>Experiment <code>@EXPERIMENT@</code></footer>
+</main>
+<script type="application/json" id="source"><!--DATA--></script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id)
+const data = JSON.parse($('source').textContent)
+const modes = {
+  chart:{text:'Full notes', 'table+text':'Routine measurements and notes',table:'Eight routine measurements',neural:'Neural text features only', short:'One quarter of the notes', 'table+short':'Routine measurements and partial notes',semantic:'Notes with sentence embeddings','table+semantic':'Measurements and semantic text features',recorded:'All documented variables (privileged reference)'},
+  external:{typed:'Original table columns',encoded:'Dense vectors with optional table columns'}
+}
+const names={initial:'Earlier mixture', transformer:'Reference PFN', separate:'Separate boosted models',ridge_r:'Ridge residual learner',sparse_constant:'Sparse constant effect',sparse_soft:'Sparse pair search',common:'Common treatment coefficient',unadjusted:'Group averages',conservative:'Conservative interactions',orthogonal:'Residual regression',unrestricted:'Mixture without extra shrinkage'}
+const rules={null:'Zero effect',constant:'Common effect',one:'One characteristic',two:'Two-way interaction',three:'Three-way interaction', recognized:'Shared measurement',new:'A new disease finding',pair:'Pair of findings',cross:'Three factors across sources',joint:'Three disease findings',longitudinal:'Utilization and age'}
+const unit = {binary:'percentage points of risk',continuous:'units of outcome noise',rmst:'percentage points of the time horizon'}
+function fmt(v,p){
+  if(!Number.isFinite(v)) return '—'
+  const digits=p??($('endpoint').value==='continuous'?3:2)
+  return (Math.abs(v)<.5*10**(-digits)?0:v).toLocaleString('en-US',{minimumFractionDigits:digits,maximumFractionDigits:digits}).replace('-','−')
+}
+function pct(v){return Number.isFinite(v)?fmt(v,1)+'%':'—'}
+function make(tag,text,cls){
+  const el=document.createElement(tag)
+  if(text!=null) el.textContent=text
+  if(cls) el.className=cls
+  return el
+}
+function drawTable(id,head,rows){
+ const table=make('table'), title=table.createTHead().insertRow()
+ for(const v of head)title.append(make('th',v))
+ const body=table.createTBody()
+ for(const row of rows){
+    const tr=body.insertRow()
+    for(const value of row){
+        const td=tr.insertCell()
+        if(Array.isArray(value))td.append(make('span',value[0]),make('span',value[1],'range'))
+        else td.textContent=value
+    }
+ }
+ $(id).replaceChildren(table)
+}
+function active(){return data[$('cohort').value+'|'+$('endpoint').value+'|'+$('view').value]}
+function loadOptions(){
+  const family=$('cohort').value
+  $('view').replaceChildren(...Object.entries(modes[family]).map(([value,label])=>new Option(label,value)))
+  redraw()
+}
+function redraw(){
+ const f=$('cohort').value,v=$('view').value,ot=$('endpoint').value
+ const {total:t,laws,regime,paired,curve}=active(),p=curve[0].populations
+ const description=f==='chart' ? 'The model sees 4,096 patients and scores 512 new patients per cohort. The synthetic notes share a writing process with training. The fixed findings summary has been removed.' : 'Each population contributes 384 new patients. Study sizes range from 1,280 to 20,000. Underlying variables can be binary, ordinal or continuous.'
+ const warning=v==='recorded'?' This privileged reference includes facts unavailable in ordinary notes.':v==='encoded'?' Some vector representations lose information.':''
+ $('context').textContent=description+warning
+ $('unit').textContent='Root mean squared errors in '+unit[ot]+'. Lower is better.'
+ const kpis=[['Individual effect',t.cate,'Difference for each patient'],['Average effect',t.avg,'Difference for each study'],['Outcome on 0',t.cerr,'Mean response to treatment 0'],['Outcome on 1',t.terr,'Mean response to treatment 1']]
+ $('overview').replaceChildren(...kpis.map(([k,n,cap])=>{const box=make('article');box.append(make('b',k),make('strong',fmt(n)),make('span',cap));return box}))
+ const expected=f==='chart'?96:240
+ $('agent').textContent=t.cases+' of '+expected+' cases scored across '+p+' populations. The study comparisons reuse patients. The effect is treatment 1 minus treatment 0.'
+ $('gain').replaceChildren(make('b',pct(t.gain),t.gain<0?'alert':'square'),make('span',' of variation recovered by personalizing the effect.'))
+ const disp=$('dispersion')
+ disp.replaceChildren()
+ for(const [label,val,color] of [['True',t.sd,'#132f3b'],['Predicted',t.pred,'#076655']]){
+    const line=make('p',label+'   '+fmt(val),'small')
+    const bar=make('div')
+    bar.style.cssText='height:12px;border-radius:3px;margin-top:5px;background:'+color+';width:'+100*val/Math.max(.0000001,t.pred,t.sd)+'%'
+    line.append(bar)
+    disp.append(line)
+ }
+ $('caution').textContent='Signed bias of the average effect is '+fmt(t.bias)+'. Individual benefits can have the correct spread yet be assigned to the wrong patients.'
+ const detail=(m,l)=>[l,m.cases,fmt(m.cate),fmt(m.avg),fmt(m.arm),pct(m.gain),fmt(m.sd),fmt(m.pred)]
+ drawTable('bylaw',['Study design','Cases','Individual','Average','Arms','Gain','True SD','Predicted SD'],[...Object.keys(rules).flatMap(l=>laws.filter(m=>m.law===l).map(m=>detail(m,rules[l]))),...regime.map(m=>detail(m,m.obs?'Observational':'Randomized'))])
+ const diff=(m,k)=>[fmt(m[k+'_delta']),Number.isFinite(m[k+'_delta_lo'])?'['+fmt(m[k+'_delta_lo'])+', '+fmt(m[k+'_delta_hi'])+']':'']
+ const sort=paired.slice().sort((a,b)=>(a.against==='selected'?0:1)-(b.against==='selected'?0:1))
+ drawTable('comparisons',['Comparator','Cases','Individual','Average','Arms','Calibration'],sort.map(m=>[
+  [m.against==='selected'?modes[f][m.reference_view]:names[m.against]||m.against,m.against==='selected'?'Different inputs':'Same inputs'],
+  [m.pairs,m.populations+' populations'],diff(m,'cate'),diff(m,'ate'),diff(m,'arm'),diff(m,'cal')]))
+ calibration()
+}
+function calibration(){
+ const cur=active(), t=cur.total, what=$('target').value, center=$('relative').value==='center'
+ const x=center?'pred_relative':'pred',y=center?'truth_relative':'truth'
+ const z=cur.curve.filter(r=>r.component===what).sort((a,b)=>a.decile-b.decile)
+ const all=z.flatMap(r=>[r[x],r[y]])
+ const lo0=Math.min(...all),hi0=Math.max(...all),width=Math.max(hi0-lo0,.01)
+ const lo=lo0-width*.11,hi=hi0+width*.11
+ const diag=what==='d',slope=t[diag?'slope':what+'slope']
+ const n=$('calnumbers')
+ n.replaceChildren(make('h3','Calibration for this prediction','tabletitle'))
+ const items=[['Within-study slope',fmt(slope,2)],['Mean signed error',fmt(t[diag?'bias':what+'bias'])],['Error of the study means',fmt(t[diag?'avg':what+'level'])]]
+ if(!diag)items.push(['Grouped calibration error',fmt(t[what+'cal'])])
+ const box=make('div')
+ box.id='measure'
+ n.append(box)
+ drawTable('measure',['Measure','Value'],items)
+ drawTable('deciles',['Tenth','Predicted','True','Signed error','RMS'],z.map(r=>[r.decile,fmt(r.pred),fmt(r.truth),[fmt(r.gap),'['+fmt(r.gap_lo)+', '+fmt(r.gap_hi)+']'],fmt(r.rms)]))
+ const L=90,B=400,S=354
+ const X=u=>L+S*(u-lo)/(hi-lo),Y=u=>B-S*(u-lo)/(hi-lo)
+ const svg=document.createElementNS('http://www.w3.org/2000/svg','svg')
+ svg.setAttribute('viewBox','0 0 498 477')
+ svg.setAttribute('role','img')
+ svg.setAttribute('aria-label','Calibration of ten ranked groups. Details are in the ten groups table.')
+ const tag=(name,attributes,text,root=svg)=>{
+    const el=document.createElementNS(svg.namespaceURI,name)
+    for(const [k,v] of Object.entries(attributes))el.setAttribute(k,v)
+    if(text!=null)el.textContent=text
+    root.append(el);return el
+ }
+ const text=(u,v,s,attr={})=>tag('text',{x:u,y:v,'text-anchor':'middle',...attr},s)
+ for(let i=0;i<5;i++){
+    const v=lo+i*(hi-lo)/4
+    tag('line',{x1:L,y1:Y(v),x2:L+S,y2:Y(v),class:'grid'})
+    tag('line',{x1:X(v),y1:B,x2:X(v),y2:B-S,class:'grid'})
+    const places=$('endpoint').value==='continuous'?2:1
+    text(L-11,Y(v)+4,fmt(v,places),{'text-anchor':'end'})
+    text(X(v),B+23,fmt(v,places))
+ }
+ tag('line',{x1:L,y1:B,x2:L+S,y2:B-S,stroke:'#637783','stroke-dasharray':'6 4','stroke-width':2})
+ tag('polyline',{points:z.map(r=>X(r[x])+','+Y(r[y])).join(' '),fill:'none',stroke:'#066654','stroke-width':2})
+ for(const r of z){
+   const c=tag('circle',{cx:X(r[x]),cy:Y(r[y]),r:5,fill:'#076655',stroke:'white','stroke-width':1.4})
+   tag('title',{},'Tenth '+r.decile+' · Predicted '+fmt(r[x])+' · True '+fmt(r[y]),c)
+ }
+ text(L+S/2,B+55,center?'Predicted deviation':'Predicted value')
+ text(19,B-S/2,center?'True deviation':'True value',{transform:'rotate(-90 19 '+(B-S/2)+')'})
+ text(L,23,'●  Model',{'text-anchor':'start',style:'fill:#076655;font-weight:600'})
+ text(L+S,23,'Dashed line = perfect calibration',{'text-anchor':'end'})
+ $('plot').replaceChildren(svg)
+}
+$('cohort').onchange=loadOptions
+$('view').onchange=$('endpoint').onchange=redraw
+$('target').onchange=$('relative').onchange=calibration
+loadOptions()
+</script>
+</body>
+</html>
