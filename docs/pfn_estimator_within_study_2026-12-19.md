@@ -45,6 +45,26 @@ This is a pretraining method for independent, equiprobable assignments and obser
 * For validation, center the two predicted outputs within the entire validation subset of each cohort, including across batches. The centered midpoint and difference losses use the same unbiased working targets as the first sequence experiment, with the $n-1$ correction. Weight each cohort in proportion to its size. Use a quarter weight on the difference term. The loss scale changes from the first experiment so compare on common transfer tasks.
 * An [exhaustive test](../tests/test_estimator_relative.py) enumerates the 32 assignments for five individuals, computes observed outcomes for each, and checks the equality for both the loss and its gradient. Other tests verify invariance to adding offsets, and that batching drops no patient or mixes cohorts.
 
+## What the objective changed in the pilot
+
+On the original 15 auxiliary populations with 384 tasks, the best validation score occurred at the end of the 14 epochs. Across the held patients, the midpoint and contrast **within-cohort** scores were −.10797 and −.02983. Any cohort-specific constants get zero.
+
+On two development populations, measurements shared across different cancers were more accessible from the frozen model. Each number below is an average held-patient linear $R^2$ for a separate measurement probe. We show results after deleting the prescribed wording in addition to the findings summary. The measurement names and values are only available to this diagnostic. The two randomized trial models use the same architecture, patients and pretraining studies. They differ in objective, batch formation, contrast weighting and epoch selection. This is a comparison of two training recipes.
+
+| Measurement | Ordinary response training | Same-arm comparisons | Existing reader |
+|---|---:|---:|---:|
+| Age | .63 | .81 | .66 |
+| Creatinine | .72 | .85 | .90 |
+| Performance status | .71 | .82 | .82 |
+| Count of frailty indicators | .76 | .91 | .70 |
+| Hemoglobin | .22 | .39 | .96 |
+| Total notes in 180 days | .87 | .91 | .94 |
+| Triage calls in 90 days | .86 | .88 | .88 |
+| Weight change in 180 days | .21 | .53 | .79 |
+| Mean over all available shared measurements | .480 | .585 | .642 |
+
+The mean includes more characteristics than the selected rows. It excludes the eight disease-specific measurements in each cohort. Those remained very difficult to recover, with near-zero average $R^2$ for both neural models. Restricting the loss to variation within cohorts helped the general patient measurements. It gave the learner little reason to preserve a finding that never affected an auxiliary response. See the [second trial experiment](pfn_estimator_trial_axes_2026-12-19.md) for a test of adding locally learned measurements.
+
 ## Reproduction
 
 Use the [sequence pilot inputs](pfn_estimator_sequence_2026-12-19.md) and run these commands in the same working directory.

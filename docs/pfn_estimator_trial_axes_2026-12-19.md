@@ -34,6 +34,27 @@ There are clear failure cases. If all the trials have only pure interactions of 
 
 The number 48 is a capacity choice. It may remove important but infrequent signals. A rotation preserves the linear span, so an unconstrained linear readout has no inherent population advantage after the rotation. A useful difference should appear in how concentrated each trait is on one coordinate, and ultimately in the treatment predictions with real sample sizes. We compare properties on the two development cancers first. We use the same predictor and same patients, assignments and observed responses for each representation.
 
+## Did the orientation work?
+
+On the first two development cancers we measured how well one coordinate correlates with a shared clinical measurement. The winning coordinate for each measurement was chosen in the context. Its absolute correlation was evaluated on new patients. With the within-arm training objective and the usual inputs, the mean absolute correlation rose from .436 to .596 after rotation. The mean $R^2$ of a probe using the full 48-dimensional subspace remained .592. With the prescribed phrases removed the corresponding correlations were .434 and .593, with mean $R^2$ .589. This is the distinction between concentrating the signal and retaining more information.
+
+What about information about patient-specific benefit? The table reports a diagnostic estimate of population linear recovery, in percent. All estimates pool the two development populations, five mechanisms and a fixed set of query patients. A linear predictor that had access to the population covariances would be much better informed than an actual fitted treatment model. Actual performance can also exceed this linear benchmark by using nonlinear features.
+
+| Wording | Input | Binary | Continuous | RMST |
+|---|---|---:|---:|---:|
+| Usual | Ordinary response training, 48 axes | 8.0 | 10.4 | 11.1 |
+| | Same-arm training, 48 axes | 8.8 | 10.2 | 13.1 |
+| | Ordinary plus 64 local directions | 27.1 | 31.0 | 29.1 |
+| | Same-arm plus 64 local directions | 28.3 | 31.7 | 31.6 |
+| | Existing reader | 34.0 | 37.5 | 37.7 |
+| Prescribed phrases removed | Ordinary response training, 48 axes | 8.3 | 10.7 | 11.3 |
+| | Same-arm training, 48 axes | 8.7 | 10.3 | 12.9 |
+| | Ordinary plus 64 local directions | 15.4 | 18.1 | 16.9 |
+| | Same-arm plus 64 local directions | 16.0 | 18.0 | 18.3 |
+| | Existing reader | 9.8 | 10.9 | 14.6 |
+
+Adding the local directions has a much bigger effect than rotating a fixed set of axes on this measure. The advantage over the existing reader is selective. With the prescribed phrases present, the existing reader wins all three comparisons.
+
 ## Reproduction
 
 Use the files from the [trial reader](pfn_estimator_trial_reader_2026-12-19.md) and [local vocabulary](pfn_estimator_context_reader_2026-12-19.md). To compare the two checkpoints use the same additional observations.

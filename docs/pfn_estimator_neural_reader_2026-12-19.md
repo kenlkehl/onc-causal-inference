@@ -58,6 +58,36 @@ For context updates, start with the reconstruction encoder, initialize fresh tra
 
 Two follow-ups use [whole-history unsupervised learning](pfn_estimator_context_reader_2026-12-19.md) and [training across factual endpoints](pfn_estimator_trial_reader_2026-12-19.md).
 
+## What happens to actual treatment estimates?
+
+We fixed the [treatment model](../research_models/study_effects/README.md) and changed only how it saw the notes. Each reader supplied the 128 pooled coordinates to the same regressions. The existing reader supplies 204 coordinates. This is a comparison of the methods as configured. It does not isolate a single architectural change.
+
+There are two patient populations, five response models per population and three types of endpoint, with 4,096 factual histories and 512 new patients per study. The outcome laws include no effect, modification by an unfamiliar cancer characteristic, two laboratory or activity interactions, and a three-way interaction. The same context patients, assignments, observed responses and evaluation patients appear in every comparison. They are synthetic. Repetition across cases limits independent evidence.
+
+Gain measures how much squared error in **within-study variation** is removed relative to giving each patient the same benefit. Zero means that different predictions for different people offered no improvement on this criterion. The next four columns are RMSEs in patient effects, mean effects, the two arm means and grouped calibration across the two arms. Binary units are percentage points, continuous units are noise standard deviations, and survival units are percent of the horizon.
+
+| Endpoint | Representation | Gain | Patient | Average | Arms | Calibration |
+|---|---|---:|---:|---:|---:|---:|
+| Binary | Random weights | −1.0% | 7.65 | 2.94 | 19.18 | 4.61 |
+| | Patient matching | −8.9% | 7.73 | 2.45 | 18.00 | 3.01 |
+| | Reconstruction | 0.0% | 7.45 | 2.48 | 17.84 | 3.23 |
+| | Reconstruction and context updates | −0.8% | 7.43 | 2.35 | 17.80 | 2.95 |
+| | Existing | 41.1% | 5.74 | 1.97 | 9.24 | 2.13 |
+| Continuous | Random weights | −1.7% | .271 | .104 | .936 | .200 |
+| | Patient matching | 0.1% | .267 | .098 | .878 | .133 |
+| | Reconstruction | 0.1% | .267 | .099 | .872 | .149 |
+| | Reconstruction and context updates | 0.1% | .267 | .097 | .871 | .148 |
+| | Existing | 47.7% | .187 | .054 | .372 | .071 |
+| RMST | Random weights | −1.3% | 9.58 | 4.13 | 17.29 | 4.10 |
+| | Patient matching | 1.3% | 8.77 | 2.03 | 16.03 | 3.08 |
+| | Reconstruction | 2.2% | 8.77 | 2.19 | 15.96 | 2.77 |
+| | Reconstruction and context updates | 1.9% | 8.74 | 2.02 | 15.90 | 2.74 |
+| | Existing | 43.0% | 6.69 | 1.64 | 8.29 | 2.36 |
+
+The untrained network is useful as a reminder that the text and dates themselves determine some of the information in the outputs. Even the unsuccessful training methods improved some population mean and arm results, particularly in survival. In contrast, the large improvement in the patient-matching task did not turn into useful treatment personalization. For binary outcomes the patient-matching gain was 0.3% in breast and −17.6% in liver. Using the second, projected representation in place of the pooled one did not rescue the results. Gains were between −2.0% and 1.6% across all outcomes and all four neural alternatives.
+
+The reference benefits from a strong match between how it reads repeated language and how the simulation writes notes. [Removing prescribed wording](pfn_estimator_joint_reader_2026-12-19.md) stresses that dependence. The [complete sequence experiment](pfn_estimator_sequence_2026-12-19.md) also tests a more direct training signal than recognizing or reconstructing text.
+
 ## Reproduction
 
 Use the local synthetic data layout in [the training recipe](pfn_estimator_rebuild_2026-12-19.md) and a new output directory. Set `DESIGN` to the per-cohort writer-instruction directory for the indirect condition only. Preprocessing requires the `tokenizers` package. The CUDA training example uses BF16 on a single GPU and leaves the inference weights in FP32. No external text model is called.
@@ -84,9 +114,12 @@ for run in few reconstruct random; do
   conf=()
   net=$run
   if [[ "$run" == random ]]; then net=few; conf=(--random 4917); fi
-  python -m scripts.estimator_lab.neural_read lab/neural/$net/best.pt lab/neural/$run/values {0..5} --bf16 --notes "${conf[@]}"
-  python -m scripts.estimator_lab.neural_panel lab/neural/$run/values lab/neural/$run/scores {0..5} --reference
-  python -m scripts.estimator_lab.neural_panel lab/neural/$run/values lab/neural/$run/scores {0..5} --reference --report lab/neural/$run/report
+  python -m scripts.estimator_lab.neural_read lab/neural/$net/best.pt lab/neural/$run/values 0 1 --bf16 --notes --groups develop "${conf[@]}"
+done
+for run in few reconstruct random adapted; do
+  input=lab/neural/$run
+  python -m scripts.estimator_lab.neural_panel "$input/values" "$input/scores" 0 1 --groups develop --reference
+  python -m scripts.estimator_lab.neural_panel "$input/values" "$input/scores" 0 1 --groups develop --reference --report "$input/first"
 done
 python -m scripts.estimator_lab.neural_information lab/neural/pilot_info 0 1 \
     --models few reconstruct random --groups develop

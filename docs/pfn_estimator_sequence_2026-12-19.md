@@ -25,6 +25,14 @@ This selection is a test of learning on new **patients** in the same trials. It 
 
 The initial 15-cohort pilot uses 19,964 auxiliary patients to train, 2,349 for validation and 1,175 to normalize the endpoints. Assignment of patients to partitions is the same for every trial. The first development cohorts are breast and liver. We compare histories excluding the generated findings summary and a second version also excluding explicitly prescribed phrases. These deletions are experimental controls that are applied before tokenization. Treat both populations as development data.
 
+## Pilot results
+
+The auxiliary validation criterion continued improving through epoch 14, the last epoch of the pilot. The midpoint score was −.09279 and the difference score was −.08761. A constant estimate per trial already achieves −.06339 for the difference. These numbers do not establish transfer.
+
+On breast and liver histories the linear probes recovered a mean $R^2$ of .483 for shared measurements and −.002 for disease-specific measurements. After deletion of the prescribed phrases the corresponding results were .480 and −.004. The estimated fraction of within-study effect variance recoverable linearly was 5.2%, 6.7% and 8.5% for binary, continuous and RMST with the ordinary inputs. After the additional deletions the estimates were 5.1%, 6.5% and 8.3%. The small change with the language intervention is also consistent with the model failing to learn cancer-specific concepts in the first place.
+
+A [within-study loss](pfn_estimator_within_study_2026-12-19.md) helps with some of the general characteristics. A second experiment [orients these features across new trials](pfn_estimator_trial_axes_2026-12-19.md) to try to make the information easier to use.
+
 ## Reproduction
 
 Follow the [sequence data recipe](pfn_estimator_neural_reader_2026-12-19.md) and prepare the [trial observations](pfn_estimator_trial_reader_2026-12-19.md). Use an empty output directory.
