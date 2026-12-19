@@ -34,7 +34,10 @@ def channel_weights(features, model):
         if str(model.get("shrinkage", "free")) not in {"informed", "free"}:
             raise ValueError("cannot apply shrinkage twice")
         separate = information.attenuation(
-            features, model["evidence_scale"], residual=bool(model.get("residual_check", False))
+            features,
+            model["evidence_scale"],
+            residual=bool(model.get("residual_check", False)),
+            overlap=bool(model.get("overlap_adjustment", False)),
         )
     else:
         separate = None

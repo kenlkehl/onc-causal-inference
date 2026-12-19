@@ -106,3 +106,22 @@ def test_scorer_does_not_disclose_hidden_state():
     assert len(blocks) == 36 and all(external.setup(i)[0] <= 5000 for i in blocks)
     assert len(confirm.expected_blocks("chart", "study")) == 6
     assert "oci/estimator_lab/network.py" in confirm.implementation()
+
+
+def test_overlap_penalty_uses_only_observed_arm_information():
+    z = np.zeros((4, 120))
+    z[:, 0] = 1.0
+    z[:, 4] = np.log(64.0)
+    z[:, 6] = [0.5, 0.05, 0.5, 0.5]
+    z[:, 7] = np.log(512.0 * z[:, 6])
+    z[:, 16] = [0.0, 0.0, 0.81, -0.20]
+    z[:, 76:90] = 0.20
+    original = information.attenuation(z, 1.0)
+    value = information.attenuation(z, 1.0, overlap=True)
+    np.testing.assert_allclose(value[[0, 3]], 1.0)
+    assert np.all(value >= original)
+    assert 0.0 < value[1, 4] < 1.0
+    # .05 * .95 is .19 times the randomized variance at .5.
+    assert value[1, 4] == pytest.approx(value[2, 4])
+    for i in range(len(z)):
+        np.testing.assert_allclose(information.attenuation(z[i], 1.0, overlap=True), value[i])

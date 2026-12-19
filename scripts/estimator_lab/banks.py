@@ -42,6 +42,21 @@ def studies(name, i):
         from .clean_panel import studies as clean
 
         yield from clean(i)
+    elif name == "fused":
+        from .clean_panel import studies as clean
+
+        yield from clean(
+            i,
+            views=(
+                "standard+pairs+visits",
+                "fused_logcosh+pairs+visits",
+                "fused_logcosh+pairs+visits+table",
+            ),
+        )
+    elif name == "ablation":
+        from .reader_ablation import studies as ablated
+
+        yield from ablated(i)
     elif name == "trajectory":
         from .trajectory_panel import studies as series
 
@@ -50,6 +65,19 @@ def studies(name, i):
         from .challenge import nuisance
 
         yield from nuisance(i)
+    elif name == "dialog":
+        from .paraphrase_panel import rewritten
+
+        yield from rewritten(
+            i,
+            views=("denoise64+wide", "denoise64+set", "denoise64+bigset", "denoise64+graph"),
+            extras={
+                "biggerZ": {"direction_24_34": "wide"},
+                "sg1": {"set24_t56_m55": "set"},
+                "sg8": {"set24_t56_m55": "bigset"},
+                "d3": {"d24_t50_m50": "graph"},
+            },
+        )
     elif name == "rewritten":
         from .paraphrase_panel import rewritten
 

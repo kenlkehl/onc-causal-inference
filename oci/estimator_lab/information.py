@@ -29,7 +29,7 @@ def diagnostics(x):
     return shape, bar
 
 
-def attenuation(features, scale=1.0, power=4.0, *, residual=False):
+def attenuation(features, scale=1.0, power=4.0, *, residual=False, overlap=False):
     """Keep common effects, change only patient-level deviations.
 
     A value of zero for scale disables the regularizer. The limiting
@@ -49,6 +49,13 @@ def attenuation(features, scale=1.0, power=4.0, *, residual=False):
         if not np.isin(flags, [0, 1]).all() or not np.all(flags.sum(-1) == 1):
             raise ValueError("expected endpoint indicators")
         scale = flags @ scale
+    if overlap:
+        # Normalized deficit relative to a balanced randomized design.
+        # In population, 1 - 4 E[e(X)(1-e(X))] = E[(2e(X)-1)^2].
+        # Cross-fitted propensity error overstates the residual variance.
+        rate = features[..., 6]
+        fraction = 4.0 * rate * (1.0 - rate) * np.clip(1.0 - features[..., 16], 0.0, 1.0)
+        scale = scale * np.sqrt(np.clip(1.0 - fraction, 0.0, 1.0))
     evidence = (z / bar[..., None]) ** power
     penalty = np.asarray(scale**power)[..., None]
     q = np.divide(evidence, penalty + evidence, out=np.ones_like(evidence), where=penalty > 0)

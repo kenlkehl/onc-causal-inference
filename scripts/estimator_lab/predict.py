@@ -86,8 +86,11 @@ def study(a):
         raise FileExistsError(a.out)
     data, ids = prepare(a.context, a.query, a.endpoint, horizon=a.horizon, embedded=a.embedded)
     model = Estimator.load(a.model, device=a.device, with_text="notes" in data)
+    grouped = getattr(a, "group_phrases", False)
+    if grouped and not a.language_model:
+        raise ValueError("--group-phrases requires --language-model")
     if a.language_model:
-        model = model.with_language_model(a.language_model, device=a.device)
+        model = model.with_language_model(a.language_model, device=a.device, grouped=grouped)
     if "streams" in data:
         data["summaries"] = getattr(a, "summaries", ("last",))
     prediction = model.predict(**data, diagnostics=True)
@@ -139,4 +142,9 @@ if __name__ == "__main__":
     p.add_argument("--device", default="cpu")
     p.add_argument("--summaries", nargs="+", choices=["last", "mean", "change"], default=["last"])
     p.add_argument("--language-model", type=Path)
+    p.add_argument(
+        "--group-phrases",
+        action="store_true",
+        help="use the experimental context phrase groups with a sentence encoder",
+    )
     study(p.parse_args())

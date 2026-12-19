@@ -67,3 +67,11 @@ def test_semantic_trajectories_depend_only_on_context():
     assert model.project(c, [], base, 3)[1].shape == (0, 2)
     nothing = model.project([history("A")] * 100, q, base, 3)
     assert nothing[1].shape == (len(q), 0)
+
+    model = StatementReader(fake_encoder, model.cues, 0.56, True)
+    a, b = model.project(c, q, base, 3)
+    d, e = model.project(c, q[1:2], base, 3)
+    assert b.shape[0] == 3 and 0 < b.shape[1] <= 3
+    np.testing.assert_array_equal(a, d)
+    np.testing.assert_allclose(b[1], e[0])
+    assert model.project(c, [], base, 3)[1].shape == (0, b.shape[1])

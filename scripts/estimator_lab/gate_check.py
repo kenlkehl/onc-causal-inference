@@ -85,6 +85,18 @@ def run(a):
     models = {file.stem: load_fit(file, upto=a.start, limited=a.extra_start) for file in a.models}
     if len(models) != len(a.models) or len(models) < 2:
         raise ValueError("need distinct models")
+    # Generate these variants from the verified parent rather than trust
+    # that files with a matching suffix share the same model weights.
+    if getattr(a, "binary_variants", False):
+        from .shrink import apply_scale
+
+        name, base = next(iter(models.items()))
+        for scale, overlap in ((1.0, False), (1.0, True), (0.80, True)):
+            prefix = "or" if overlap else "r"
+            child = f"{name}_{prefix}{round(scale * 100)}_0_0"
+            if child in models:
+                raise ValueError("duplicate model")
+            models[child] = apply_scale(base, [scale, 0.0, 0.0], residual=True, overlap=overlap)
     if not 0 <= a.start < a.end or not 0 <= a.extra_start <= a.extra_end:
         raise ValueError("invalid ranges")
     primary = data(a.broad, a.end, broad=True)
@@ -109,4 +121,9 @@ if __name__ == "__main__":
     p.add_argument("--end", type=int, default=12288)
     p.add_argument("--extra-start", type=int, default=2048)
     p.add_argument("--extra-end", type=int, default=4096)
+    p.add_argument(
+        "--binary-variants",
+        action="store_true",
+        help="also test prespecified attenuation of the first fitted model",
+    )
     run(p.parse_args())

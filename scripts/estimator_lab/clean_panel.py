@@ -107,8 +107,10 @@ def studies(
         "large+pairs+visits",
         "large+pairs+visits+table",
     ),
+    *,
+    reader=inputs,
 ):
-    raw, names, values = inputs(i)
+    raw, names, values = reader(i)
 
     def g(col):
         return normalize(raw[:, names.index(col)])

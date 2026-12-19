@@ -164,12 +164,16 @@ class Estimator:
         return cls(model, TextReader(enc, transform, background, size, visit_groups=groups))
 
     def with_language_model(
-        self, directory, *, device="cpu", batch=96, threshold=0.34, expanded=False
+        self, directory, *, device="cpu", batch=96, threshold=None, expanded=False, grouped=False
     ):
         """Optionally replace the local word pairs with Qwen3 sentence features.
 
         Supply an existing directory containing the Qwen3-Embedding-0.6B
         checkpoint. The default text path requires no external model.
+        Set grouped=True to learn sets of alternative phrasings from
+        co-occurrence patterns within the context. This option uses a
+        similarity threshold of 0.56 by default, versus 0.34 for individual
+        sentence prototypes.
         """
         if self.reader is None or not self.reader.local_width:
             raise ValueError("this bundle has no local vocabulary")
@@ -179,7 +183,12 @@ class Estimator:
         if not path.is_dir():
             raise ValueError("supply a local checkpoint directory")
         extra = StatementReader.load(
-            path, device=device, batch=batch, threshold=threshold, expanded=expanded
+            path,
+            device=device,
+            batch=batch,
+            threshold=threshold,
+            expanded=expanded,
+            grouped=grouped,
         )
         return replace(self, reader=replace(self.reader, statements=extra))
 

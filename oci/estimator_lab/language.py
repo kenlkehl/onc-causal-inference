@@ -86,15 +86,20 @@ class StatementReader:
     embed: object
     cues: tuple
     threshold: float = 0.34
+    grouped: bool = False
 
     @classmethod
-    def load(cls, path, *, device="cpu", batch=96, threshold=0.34, expanded=False):
+    def load(cls, path, *, device="cpu", batch=96, threshold=None, expanded=False, grouped=False):
+        if threshold is None:
+            threshold = 0.56 if grouped else 0.34
+        if not 0 <= threshold < 1:
+            raise ValueError("invalid similarity threshold")
         from .meaning import anchors, polarity
 
         encoder = SentenceEncoder(path, device=device, batch_size=batch)
         z = encoder(anchors(expanded=expanded))
         cue = tuple(v.astype(np.float32) for v in polarity(z, expanded=expanded))
-        return cls(encoder, cue, threshold)
+        return cls(encoder, cue, threshold, grouped)
 
     def project(self, context, query, background, width):
         from .clauses import clauses, compile_clauses
@@ -112,15 +117,27 @@ class StatementReader:
             return np.empty((n, 0)), np.empty((len(query), 0))
         # No query text is encoded before the context dictionary is fitted.
         z = self.embed(text[:k])
-        model = Neighborhood.fit(
-            x[:n, :k],
-            z,
-            w[:k],
-            method="direction",
-            polarity=self.cues,
-            width=width,
-            threshold=self.threshold,
-        )
+        if self.grouped:
+            from .group_words import StatementGroups
+
+            model = StatementGroups.fit(
+                x[:n, :k],
+                z,
+                w[:k],
+                self.cues,
+                width=width,
+                threshold=self.threshold,
+            )
+        else:
+            model = Neighborhood.fit(
+                x[:n, :k],
+                z,
+                w[:k],
+                method="direction",
+                polarity=self.cues,
+                width=width,
+                threshold=self.threshold,
+            )
         a = model.transform(x[:n, :k], z)
         if not query:
             return a, np.empty((0, a.shape[1]))

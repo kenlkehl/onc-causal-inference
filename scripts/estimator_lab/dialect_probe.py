@@ -19,13 +19,25 @@ def profile(a):
     for t in a.thresholds:
         for mix in a.mix:
             tag = f"d{a.width}_t{round(100 * t)}_m{round(100 * mix)}"
-            yield tag, {"width": a.width, "threshold": t, "mix": mix}
+            if a.groups:
+                yield (
+                    tag.replace("d", "set", 1),
+                    {"width": a.width, "threshold": t, "fraction": mix, "strength": a.strength},
+                )
+            else:
+                yield tag, {"width": a.width, "threshold": t, "mix": mix}
 
 
 def run(a):
     a.out.mkdir(exist_ok=False, parents=True)
     start = time.monotonic()
-    cues = tuple(v.astype(np.float32) for v in polarity(np.load(a.source / "polarity.npy")))
+    from oci.estimator_lab.group_words import StatementGroups
+
+    method = StatementGroups if a.groups else Dialect
+    cue_file = "polarity2.npy" if a.expanded else "polarity.npy"
+    cues = tuple(
+        v.astype(np.float32) for v in polarity(np.load(a.source / cue_file), expanded=a.expanded)
+    )
     n = 4096
     scores = []
     for key in SELECTED:
@@ -36,7 +48,7 @@ def run(a):
                 raise ValueError("unrecognized orders")
             features = {}
             for tag, kwargs in profile(a):
-                fit = Dialect.fit(x[:n, :k], z[:k], quality[:k], cues, **kwargs)
+                fit = method.fit(x[:n, :k], z[:k], quality[:k], cues, **kwargs)
                 features[tag] = np.vstack(
                     [fit.transform(x[:n, :k], z[:k]), fit.transform(x[n:], z)]
                 ).astype(np.float32)
@@ -63,4 +75,7 @@ if __name__ == "__main__":
     p.add_argument("--mix", type=float, nargs="+", default=[0.0, 0.4, 1.0])
     p.add_argument("--thresholds", type=float, nargs="+", default=[0.26, 0.36])
     p.add_argument("--styles", nargs="+", default=["new_site", "varied", "single"])
+    p.add_argument("--groups", action="store_true")
+    p.add_argument("--expanded", action="store_true")
+    p.add_argument("--strength", type=float, default=4.0)
     run(p.parse_args())

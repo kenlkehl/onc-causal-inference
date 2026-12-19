@@ -62,6 +62,8 @@ The output includes arm sizes and counts of learned features and missing histori
 
 The optional sentence reader uses a locally installed [Qwen3-Embedding-0.6B](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B) directory via `--language-model PATH`. It replaces study-specific word contrasts with semantic neighborhoods. It retains the numerical, neural and timing inputs. Use `--device cuda` for CUDA inference if available. The model loads locally with downloads and remote code disabled. The default path runs on CPU.
 
+Add `--group-phrases` to the sentence option to learn [groups of alternative descriptions](../../docs/pfn_estimator_synonyms_2026-12-18.md) in the context cohort. Use a local Qwen3 embedding model. In Python use `model.with_language_model(path, grouped=True)`. The procedure has no list of findings to recover.
+
 ## Use Python
 
 ~~~python
@@ -86,3 +88,5 @@ The model was developed with synthetic histories and observational simulations. 
 ## Check a separate randomized sample
 
 When an independent trial is available, [validate the predictions with one observed outcome per participant](../../docs/pfn_estimator_randomized_2026-12-18.md). The check estimates the benefit of personalization over a constant effect, two arm calibration curves, and the error of the average effect. It requires known randomization probabilities under independent assignment and complete ascertainment of the endpoint.
+
+When follow-up is incomplete or treatment choice may depend on information absent from the predictions, a separate [sensitivity analysis](../../docs/pfn_estimator_sensitivity_2026-12-18.md) can bound the same scores under explicit assumptions. The nominal treatment probabilities must be fixed independently. The procedure cannot verify the assumptions.
