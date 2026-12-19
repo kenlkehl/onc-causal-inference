@@ -1,0 +1,162 @@
+{
+  "code": {
+    "__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "adaptive.py": "e3ee7ed5a3f610549d5aa016e877e82b2c581bd9818bb3ed17e5cfa398c91198",
+    "adjustment.py": "2c915979be62692cee7e4165ac50949efb8fe0e4dddcc3458e1151eee0c80cc7",
+    "agreement.py": "075956bc66d3c840c2eb755e4c5b2d02d3798bd701d5b311222092dc3a8dd8d8",
+    "api.py": "7d18c8d962de797ddff4f446a4765e9e5d084d721879b58bc539f5dbe03a6d58",
+    "arrangement.py": "126e7387bc6f67064bbc48c4ba3449e0cb605112d49042e506df0b1d7da8cd65",
+    "basis.py": "505a9eb48c38ae0f12423ee332a52e67616a43a0bcb7cd2d7835259b47688ab3",
+    "candidates.py": "1622a7528bc324339ef7517b2016e53091632042f6ce791f529886bef5a164e2",
+    "censor.py": "61b3f4d502d7b4c2da9554f32231b476d5fa630c7294fb488700410b13123c43",
+    "clauses.py": "ab6a1f85e0d529397f8c32ee47ad926da48df5a57a61dfa5c9bf45bef7b42e19",
+    "dialect.py": "d9a276c0c5964818cfaadbc9343c5f29368f523fc08a2b20c425a0c59cb00db0",
+    "embedding.py": "852d5f77506f56415fa255ea456ba2a70110dc9f9d25ed7ba796e75ee317efc9",
+    "encoder.py": "a1e7dbb6969dd8bc5ef2fb1f695c16741e82e200c5ad0ccd11195713093e1ca0",
+    "enrichment.py": "e6d9ed746e00de57a3344f7c9443bca330b150ad3b9edf6c9e8911cbfb8ebe9b",
+    "events.py": "c0e2cee3173d247ea1a68a0a10a0b8715977a805755777f5d9aea2fd43b7a0b6",
+    "experts.py": "79092eaa66d741d63d1d0d0bc80f1bc0723931fb4308908371016407ebf6b147",
+    "extra_histories.py": "6ca75ee7abe975c343dc5025ac1e7d02061b139b1836c3985b4f1c91f015f058",
+    "extra_panel.py": "15939ba4d97c35fc97d2a2ab7a29edcad4e4d275848198ec1e6b466c9dd60aa5",
+    "extra_studies.py": "4f57d07a472bc924f5732099940a3a7d4104e5ba1e3a88bf27bbe7b0fe8ba886",
+    "group_words.py": "6747eddc1b35aeae0543b08c826d92bfb0ffaf4bf7fe37054a869301da48ff1d",
+    "incidence.py": "8e1a2da98c9ecfdfd1e795555bc2bb2e8661447b0b7980879fd634b2deb08559",
+    "information.py": "62ea1a116360f872dcf21d0d6ee3a95dcd548588c76fb5ae45bed30dd875d51a",
+    "interaction.py": "1fd6b58c1f3a2fb59825dc76c62fa35a6ed816121e0b9ada5c5dbaaf4975caba",
+    "inventory.py": "090925ff071a701cd98e7f78b0e609ad1add00920548254f1a4b5d96cf521f9c",
+    "irregular.py": "574c75d0aede80cde8dbbfe71a0e9a099fe03716a49268ac187174db3d4b236f",
+    "joint.py": "4aabd61d198c10a1655fa7a63f7585ae488fa3ce640f4ba6b6f63b7031995b98",
+    "language.py": "99e509de87de47c2f5b39dea6ea2aac2d899d6c6826b104cc45e630c5ebd29fb",
+    "language_bridge.py": "a795d1050c5d7040ffc9344ce1bdeca4d7e1a1bfeae2bf9dbf3acc5c74852aad",
+    "lexical.py": "5973e5a317d01ac7ff54847fa0ab58aaf674e59b83e2756402dff87074e063f3",
+    "lexical_axes.py": "eff491c6001a0dd923b89bed8650bfecc4131d7f1b2fc17f051e9aeb43166e7c",
+    "meaning.py": "cf99e63e69a032b225aa9a9b1840f125322eac335cdd8749132fdd8b23272935",
+    "metrics.py": "b4c3f54c2217bbd75ce94696112ea9c592a066ff3475be0a0d396b6e475228fa",
+    "neighbors.py": "fd72e401bd1c6978e93379fc3562c8ea2c013b047043f47f5600cf909bf22ec9",
+    "network.py": "87da10c95cd89cf156571a4f8014e7542ca5ffdde82d56f6e4bf7dcb9d277a1d",
+    "opposition.py": "29cedea46e0693c14ae364af7a62aa2fb017bae7d8c7a6691e77066a6d72af9d",
+    "orient.py": "21debc41b4d9edab774eebd09fdcbf046c7a05a54efbc1f7cdd5dd3ff8ae78e5",
+    "orthogonal.py": "dc5c7ace00dcebaa4fea6d016ff7a181b1644c833071fc355e29be957f63f7dc",
+    "packed.py": "6e80299e6e81a8e2bd39fe7960f527a2dd066f81e6ba65f7edd677b9ea85ba4d",
+    "phrase_groups.py": "30a342b270eccdd06c8beb5eb9e0ba87f86740229e8b93b33fd0c3ef4b9f2675",
+    "phrases.py": "8db53d63f765060546b4c785c5aa77c1dc565587238135d931155acebb800a27",
+    "posterior.py": "10c58fbf61f9f071dd2a29a9f97dad4664fe45e2369691bcb3de840c012ada43",
+    "projections.py": "dd01eade680ac191210b2a411f2c4fac273f1e6f54c548a0b13b7c8f0b195764",
+    "pseudo.py": "ad17b30d6557de115b7cd688b8c5cbded83a4beaed0e10792846788c59a41e47",
+    "pursuit.py": "4ac75ccb9dcac507c9873685e095b076127a44752b42b03c44fb905adcb8f1d0",
+    "quantities.py": "aeb9c9779f1942e94b6aeee8a5d05f0592e13ab84f86dad2d90480c986ec586f",
+    "quantize.py": "9e34ef68e0265dc5edafce45e6e0975478f12883868e1cfdaba801ad4d113ad5",
+    "semantic.py": "2ec2507264b3c857a1074e12384c9214a890c755873f6d8f1a8cda1d95a97012",
+    "sentence_spectrum.py": "e63705a5512d41d460571549d6b48011ac7c6fa2405e35e4e8a6e55efb2c9256",
+    "shared_language.py": "06ffd8a268035680ba4881b1e41a9b5267f0157d8102cb823d7a23d39fbfb1e5",
+    "signs.py": "2ba1da2904163dd66a490efef734ca86ebf297294faee9122a7122fe5df99453",
+    "spans.py": "e7004a5556c0840bac95ce77aa7155398e1710eecbc1a1f315441c2386cc5471",
+    "sparse.py": "878a13cf13da3154107acbfa89092e5484b41ce1de8c8f422b1eea83c5ef0fff",
+    "study.py": "c72b1cebe7271be36aa7a41ba3864ada991d4c0e60a8331f929dcfa0359ad0f1",
+    "temporal.py": "b8a41f8369d1d677942fca447473235815595c91b56fc868889848a14a328649",
+    "tokens.py": "f2a3e0b5726734734418b7568a23b70794aded9b9d479a56a4e9e3fd89e3238b",
+    "visit_topics.py": "631dc31d9ad54108dd0cd5ebc7ce7d716a2fe90093fad5bb0c30c4c80c942138"
+  },
+  "groups": [
+    {
+      "cohort": "breast_q03",
+      "dims": {
+        "alternative": 224,
+        "primary": 128,
+        "reference": 204
+      },
+      "learned": "45dab823a7147fb318896735dc17c92e3f6817dccff8f609bca04e3e8e4d53bb",
+      "standard": "4452c50c1e7204c7c2bd995e52bbb021404cc17ee2dcf19b3d4c68d8782346d0",
+      "tokenizer": "ae56bd8be1f89b5d195017784ef51b13f826e9dc2819042f8dd9c4d17cc55d71",
+      "version": "{\"alternative\": \"a00c833f0f889a6b60922e96475f487398e313bca80a99589562a8bf4b7fc7e8\", \"code\": {\"__init__.py\": \"a086dbc37e318d5d717b125cdc4b88c9cce960ad5cb8f526d924119fd3a8ed80\", \"cohort.py\": \"759a73017702d759c71a41edb203d93fd1670024a03a04b53992f36777154c1d\", \"correlated.py\": \"43c62fe07b443a2ff4ab54ad88561b140ef6b7120110211db053e2f2d6b586d8\", \"directions.py\": \"e9db739783f29fb0bf503e3d2d8027539e775a17245048926049ff48a5b6cd01\", \"distribution.py\": \"bf7ad25b4d1cfbae1d9b7bc4f06f3d62ad422b3ad403203eb27a702d3ba76531\", \"events.py\": \"992bf9dd820fe230cd9c5535a7d9d16d632b33cad2e2ff8438de2de162399b93\", \"extra_views.py\": \"4c8e0bbc0d8105881569a7e67dcb7c4f9c05641c606bac6bc2c1ec9f69d7fe1c\", \"full_text.py\": \"57ded396fcf3459b7cbf5e1b38009daa67645da1f2d9f2dbd7be36177985a3a5\", \"inference.py\": \"7864f5ac5c78256b300845a14f75051bdfbc8f3ef0f124546ecb3f0243e81d16\", \"measurement.py\": \"7b2966f8b8a604d9f2ee8b300bbf7d32bb75711930c24c8dc50e7ac935e98455\", \"neural.py\": \"6697ede80676e767757d44b942e54f8f57beb8ac655754de89f913c156893077\", \"pretrained.py\": \"07d850de7ad60cf3208dc82becb68c4fa6bac6908f9024c52d438013a4d51f10\", \"reader.py\": \"887c380fd009ddc128d0ad31646574f40c4de62bea7fd5c0ec0aa110aa91ee78\", \"records.py\": \"ef91fd368f8ca308bc86142289fc720dea6a27ed27588f7fbe353e2f59cf4dca\", \"reference.py\": \"eac922a6b3161834d1619d0045e38cde57952edb3843cf816ed5d01f9f40a787\", \"relative.py\": \"570df02514f2e57680f5dc9dbfe377cfc39355e48f8935f63620b682c93cee0f\", \"response.py\": \"cd019886383e001cf73054708e7b783d0b63e1250b0a0d501eafd06e73f28fdf\", \"segments.py\": \"e6228eb7e78810736540a968c53f6afcecf12defe4bd3bf6ac7965b4429876b4\", \"similarity.py\": \"6d041f4a837895ba22b8926345e39e2a75ea2a6b38b86c0356040cd5571b3173\", \"study_space.py\": \"2f5e982194ec3c8b8b815a354dde0ebaabadc3527efa89fb932ae622656d4bec\", \"transfer.py\": \"0b6a54529a54f0c77a148aecfeb020c8fab82d0f5c2e8d4d9674dde84f9ad948\", \"usage.py\": \"c7192239efc771beb2cd5642f46cd6bb9ff9e3d4eddc720c7856550a54a5b500\", \"utility.py\": \"8f0aa4eeb6f110401f75dec8d2bee6c17a5a403435d534ec8c42c946924661bf\", \"volume.py\": \"9ae70b0564cbce2729d568f6814db05425d15db1a8987c618dc52464350eb285\"}, \"primary\": \"0e6df58eedc4e9ae72459f8945466d3f94b308990a03326c5d85a49a4eb43fdf\"}"
+    },
+    {
+      "cohort": "breast_q05",
+      "dims": {
+        "alternative": 224,
+        "primary": 128,
+        "reference": 204
+      },
+      "learned": "429cd7fd9dc72617ac74c0f818078c93761c834272fc86e0e60188eb4f33510f",
+      "standard": "c37b5a448c6fdc0dbdcbbe66ce9ce2cd3e048b7e014c3bc32cee4dbcf62037a7",
+      "tokenizer": "ae56bd8be1f89b5d195017784ef51b13f826e9dc2819042f8dd9c4d17cc55d71",
+      "version": "{\"alternative\": \"a00c833f0f889a6b60922e96475f487398e313bca80a99589562a8bf4b7fc7e8\", \"code\": {\"__init__.py\": \"a086dbc37e318d5d717b125cdc4b88c9cce960ad5cb8f526d924119fd3a8ed80\", \"cohort.py\": \"759a73017702d759c71a41edb203d93fd1670024a03a04b53992f36777154c1d\", \"correlated.py\": \"43c62fe07b443a2ff4ab54ad88561b140ef6b7120110211db053e2f2d6b586d8\", \"directions.py\": \"e9db739783f29fb0bf503e3d2d8027539e775a17245048926049ff48a5b6cd01\", \"distribution.py\": \"bf7ad25b4d1cfbae1d9b7bc4f06f3d62ad422b3ad403203eb27a702d3ba76531\", \"events.py\": \"992bf9dd820fe230cd9c5535a7d9d16d632b33cad2e2ff8438de2de162399b93\", \"extra_views.py\": \"4c8e0bbc0d8105881569a7e67dcb7c4f9c05641c606bac6bc2c1ec9f69d7fe1c\", \"full_text.py\": \"57ded396fcf3459b7cbf5e1b38009daa67645da1f2d9f2dbd7be36177985a3a5\", \"inference.py\": \"7864f5ac5c78256b300845a14f75051bdfbc8f3ef0f124546ecb3f0243e81d16\", \"measurement.py\": \"7b2966f8b8a604d9f2ee8b300bbf7d32bb75711930c24c8dc50e7ac935e98455\", \"neural.py\": \"6697ede80676e767757d44b942e54f8f57beb8ac655754de89f913c156893077\", \"pretrained.py\": \"07d850de7ad60cf3208dc82becb68c4fa6bac6908f9024c52d438013a4d51f10\", \"reader.py\": \"887c380fd009ddc128d0ad31646574f40c4de62bea7fd5c0ec0aa110aa91ee78\", \"records.py\": \"ef91fd368f8ca308bc86142289fc720dea6a27ed27588f7fbe353e2f59cf4dca\", \"reference.py\": \"eac922a6b3161834d1619d0045e38cde57952edb3843cf816ed5d01f9f40a787\", \"relative.py\": \"570df02514f2e57680f5dc9dbfe377cfc39355e48f8935f63620b682c93cee0f\", \"response.py\": \"cd019886383e001cf73054708e7b783d0b63e1250b0a0d501eafd06e73f28fdf\", \"segments.py\": \"e6228eb7e78810736540a968c53f6afcecf12defe4bd3bf6ac7965b4429876b4\", \"similarity.py\": \"6d041f4a837895ba22b8926345e39e2a75ea2a6b38b86c0356040cd5571b3173\", \"study_space.py\": \"2f5e982194ec3c8b8b815a354dde0ebaabadc3527efa89fb932ae622656d4bec\", \"transfer.py\": \"0b6a54529a54f0c77a148aecfeb020c8fab82d0f5c2e8d4d9674dde84f9ad948\", \"usage.py\": \"c7192239efc771beb2cd5642f46cd6bb9ff9e3d4eddc720c7856550a54a5b500\", \"utility.py\": \"8f0aa4eeb6f110401f75dec8d2bee6c17a5a403435d534ec8c42c946924661bf\", \"volume.py\": \"9ae70b0564cbce2729d568f6814db05425d15db1a8987c618dc52464350eb285\"}, \"primary\": \"0e6df58eedc4e9ae72459f8945466d3f94b308990a03326c5d85a49a4eb43fdf\"}"
+    },
+    {
+      "cohort": "liver_q03",
+      "dims": {
+        "alternative": 224,
+        "primary": 128,
+        "reference": 204
+      },
+      "learned": "32c9ff53c7d3d31b581237334e2f30b56295e088e42d8f6afdd53534debbc7aa",
+      "standard": "6477f4153fa04c9baf83484ce8ad2a59d6aa4c3eb59f4b3342bd329f02217c57",
+      "tokenizer": "ae56bd8be1f89b5d195017784ef51b13f826e9dc2819042f8dd9c4d17cc55d71",
+      "version": "{\"alternative\": \"a00c833f0f889a6b60922e96475f487398e313bca80a99589562a8bf4b7fc7e8\", \"code\": {\"__init__.py\": \"a086dbc37e318d5d717b125cdc4b88c9cce960ad5cb8f526d924119fd3a8ed80\", \"cohort.py\": \"759a73017702d759c71a41edb203d93fd1670024a03a04b53992f36777154c1d\", \"correlated.py\": \"43c62fe07b443a2ff4ab54ad88561b140ef6b7120110211db053e2f2d6b586d8\", \"directions.py\": \"e9db739783f29fb0bf503e3d2d8027539e775a17245048926049ff48a5b6cd01\", \"distribution.py\": \"bf7ad25b4d1cfbae1d9b7bc4f06f3d62ad422b3ad403203eb27a702d3ba76531\", \"events.py\": \"992bf9dd820fe230cd9c5535a7d9d16d632b33cad2e2ff8438de2de162399b93\", \"extra_views.py\": \"4c8e0bbc0d8105881569a7e67dcb7c4f9c05641c606bac6bc2c1ec9f69d7fe1c\", \"full_text.py\": \"57ded396fcf3459b7cbf5e1b38009daa67645da1f2d9f2dbd7be36177985a3a5\", \"inference.py\": \"7864f5ac5c78256b300845a14f75051bdfbc8f3ef0f124546ecb3f0243e81d16\", \"measurement.py\": \"7b2966f8b8a604d9f2ee8b300bbf7d32bb75711930c24c8dc50e7ac935e98455\", \"neural.py\": \"6697ede80676e767757d44b942e54f8f57beb8ac655754de89f913c156893077\", \"pretrained.py\": \"07d850de7ad60cf3208dc82becb68c4fa6bac6908f9024c52d438013a4d51f10\", \"reader.py\": \"887c380fd009ddc128d0ad31646574f40c4de62bea7fd5c0ec0aa110aa91ee78\", \"records.py\": \"ef91fd368f8ca308bc86142289fc720dea6a27ed27588f7fbe353e2f59cf4dca\", \"reference.py\": \"eac922a6b3161834d1619d0045e38cde57952edb3843cf816ed5d01f9f40a787\", \"relative.py\": \"570df02514f2e57680f5dc9dbfe377cfc39355e48f8935f63620b682c93cee0f\", \"response.py\": \"cd019886383e001cf73054708e7b783d0b63e1250b0a0d501eafd06e73f28fdf\", \"segments.py\": \"e6228eb7e78810736540a968c53f6afcecf12defe4bd3bf6ac7965b4429876b4\", \"similarity.py\": \"6d041f4a837895ba22b8926345e39e2a75ea2a6b38b86c0356040cd5571b3173\", \"study_space.py\": \"2f5e982194ec3c8b8b815a354dde0ebaabadc3527efa89fb932ae622656d4bec\", \"transfer.py\": \"0b6a54529a54f0c77a148aecfeb020c8fab82d0f5c2e8d4d9674dde84f9ad948\", \"usage.py\": \"c7192239efc771beb2cd5642f46cd6bb9ff9e3d4eddc720c7856550a54a5b500\", \"utility.py\": \"8f0aa4eeb6f110401f75dec8d2bee6c17a5a403435d534ec8c42c946924661bf\", \"volume.py\": \"9ae70b0564cbce2729d568f6814db05425d15db1a8987c618dc52464350eb285\"}, \"primary\": \"0e6df58eedc4e9ae72459f8945466d3f94b308990a03326c5d85a49a4eb43fdf\"}"
+    },
+    {
+      "cohort": "lung_q04",
+      "dims": {
+        "alternative": 224,
+        "primary": 128,
+        "reference": 204
+      },
+      "learned": "30ef0ba1313ce23278cbd25edb8945dcff933536418df90be57994e8c15d52c6",
+      "standard": "93e1027cb55646def0636a47fddbf3958f31864378eebfa2d686c3b6c7681b09",
+      "tokenizer": "ae56bd8be1f89b5d195017784ef51b13f826e9dc2819042f8dd9c4d17cc55d71",
+      "version": "{\"alternative\": \"a00c833f0f889a6b60922e96475f487398e313bca80a99589562a8bf4b7fc7e8\", \"code\": {\"__init__.py\": \"a086dbc37e318d5d717b125cdc4b88c9cce960ad5cb8f526d924119fd3a8ed80\", \"cohort.py\": \"759a73017702d759c71a41edb203d93fd1670024a03a04b53992f36777154c1d\", \"correlated.py\": \"43c62fe07b443a2ff4ab54ad88561b140ef6b7120110211db053e2f2d6b586d8\", \"directions.py\": \"e9db739783f29fb0bf503e3d2d8027539e775a17245048926049ff48a5b6cd01\", \"distribution.py\": \"bf7ad25b4d1cfbae1d9b7bc4f06f3d62ad422b3ad403203eb27a702d3ba76531\", \"events.py\": \"992bf9dd820fe230cd9c5535a7d9d16d632b33cad2e2ff8438de2de162399b93\", \"extra_views.py\": \"4c8e0bbc0d8105881569a7e67dcb7c4f9c05641c606bac6bc2c1ec9f69d7fe1c\", \"full_text.py\": \"57ded396fcf3459b7cbf5e1b38009daa67645da1f2d9f2dbd7be36177985a3a5\", \"inference.py\": \"7864f5ac5c78256b300845a14f75051bdfbc8f3ef0f124546ecb3f0243e81d16\", \"measurement.py\": \"7b2966f8b8a604d9f2ee8b300bbf7d32bb75711930c24c8dc50e7ac935e98455\", \"neural.py\": \"6697ede80676e767757d44b942e54f8f57beb8ac655754de89f913c156893077\", \"pretrained.py\": \"07d850de7ad60cf3208dc82becb68c4fa6bac6908f9024c52d438013a4d51f10\", \"reader.py\": \"887c380fd009ddc128d0ad31646574f40c4de62bea7fd5c0ec0aa110aa91ee78\", \"records.py\": \"ef91fd368f8ca308bc86142289fc720dea6a27ed27588f7fbe353e2f59cf4dca\", \"reference.py\": \"eac922a6b3161834d1619d0045e38cde57952edb3843cf816ed5d01f9f40a787\", \"relative.py\": \"570df02514f2e57680f5dc9dbfe377cfc39355e48f8935f63620b682c93cee0f\", \"response.py\": \"cd019886383e001cf73054708e7b783d0b63e1250b0a0d501eafd06e73f28fdf\", \"segments.py\": \"e6228eb7e78810736540a968c53f6afcecf12defe4bd3bf6ac7965b4429876b4\", \"similarity.py\": \"6d041f4a837895ba22b8926345e39e2a75ea2a6b38b86c0356040cd5571b3173\", \"study_space.py\": \"2f5e982194ec3c8b8b815a354dde0ebaabadc3527efa89fb932ae622656d4bec\", \"transfer.py\": \"0b6a54529a54f0c77a148aecfeb020c8fab82d0f5c2e8d4d9674dde84f9ad948\", \"usage.py\": \"c7192239efc771beb2cd5642f46cd6bb9ff9e3d4eddc720c7856550a54a5b500\", \"utility.py\": \"8f0aa4eeb6f110401f75dec8d2bee6c17a5a403435d534ec8c42c946924661bf\", \"volume.py\": \"9ae70b0564cbce2729d568f6814db05425d15db1a8987c618dc52464350eb285\"}, \"primary\": \"0e6df58eedc4e9ae72459f8945466d3f94b308990a03326c5d85a49a4eb43fdf\"}"
+    },
+    {
+      "cohort": "lung_q05",
+      "dims": {
+        "alternative": 224,
+        "primary": 128,
+        "reference": 204
+      },
+      "learned": "47ac6a880198082ce8ffcccd2aa40436a9ed7e40e5ad35e9ea663e7496b80405",
+      "standard": "e42b7017ff05ac5e5309c2d845a46fda5dd73d929ee93bda303dea0459df66c3",
+      "tokenizer": "ae56bd8be1f89b5d195017784ef51b13f826e9dc2819042f8dd9c4d17cc55d71",
+      "version": "{\"alternative\": \"a00c833f0f889a6b60922e96475f487398e313bca80a99589562a8bf4b7fc7e8\", \"code\": {\"__init__.py\": \"a086dbc37e318d5d717b125cdc4b88c9cce960ad5cb8f526d924119fd3a8ed80\", \"cohort.py\": \"759a73017702d759c71a41edb203d93fd1670024a03a04b53992f36777154c1d\", \"correlated.py\": \"43c62fe07b443a2ff4ab54ad88561b140ef6b7120110211db053e2f2d6b586d8\", \"directions.py\": \"e9db739783f29fb0bf503e3d2d8027539e775a17245048926049ff48a5b6cd01\", \"distribution.py\": \"bf7ad25b4d1cfbae1d9b7bc4f06f3d62ad422b3ad403203eb27a702d3ba76531\", \"events.py\": \"992bf9dd820fe230cd9c5535a7d9d16d632b33cad2e2ff8438de2de162399b93\", \"extra_views.py\": \"4c8e0bbc0d8105881569a7e67dcb7c4f9c05641c606bac6bc2c1ec9f69d7fe1c\", \"full_text.py\": \"57ded396fcf3459b7cbf5e1b38009daa67645da1f2d9f2dbd7be36177985a3a5\", \"inference.py\": \"7864f5ac5c78256b300845a14f75051bdfbc8f3ef0f124546ecb3f0243e81d16\", \"measurement.py\": \"7b2966f8b8a604d9f2ee8b300bbf7d32bb75711930c24c8dc50e7ac935e98455\", \"neural.py\": \"6697ede80676e767757d44b942e54f8f57beb8ac655754de89f913c156893077\", \"pretrained.py\": \"07d850de7ad60cf3208dc82becb68c4fa6bac6908f9024c52d438013a4d51f10\", \"reader.py\": \"887c380fd009ddc128d0ad31646574f40c4de62bea7fd5c0ec0aa110aa91ee78\", \"records.py\": \"ef91fd368f8ca308bc86142289fc720dea6a27ed27588f7fbe353e2f59cf4dca\", \"reference.py\": \"eac922a6b3161834d1619d0045e38cde57952edb3843cf816ed5d01f9f40a787\", \"relative.py\": \"570df02514f2e57680f5dc9dbfe377cfc39355e48f8935f63620b682c93cee0f\", \"response.py\": \"cd019886383e001cf73054708e7b783d0b63e1250b0a0d501eafd06e73f28fdf\", \"segments.py\": \"e6228eb7e78810736540a968c53f6afcecf12defe4bd3bf6ac7965b4429876b4\", \"similarity.py\": \"6d041f4a837895ba22b8926345e39e2a75ea2a6b38b86c0356040cd5571b3173\", \"study_space.py\": \"2f5e982194ec3c8b8b815a354dde0ebaabadc3527efa89fb932ae622656d4bec\", \"transfer.py\": \"0b6a54529a54f0c77a148aecfeb020c8fab82d0f5c2e8d4d9674dde84f9ad948\", \"usage.py\": \"c7192239efc771beb2cd5642f46cd6bb9ff9e3d4eddc720c7856550a54a5b500\", \"utility.py\": \"8f0aa4eeb6f110401f75dec8d2bee6c17a5a403435d534ec8c42c946924661bf\", \"volume.py\": \"9ae70b0564cbce2729d568f6814db05425d15db1a8987c618dc52464350eb285\"}, \"primary\": \"0e6df58eedc4e9ae72459f8945466d3f94b308990a03326c5d85a49a4eb43fdf\"}"
+    },
+    {
+      "cohort": "rectum_q01",
+      "dims": {
+        "alternative": 224,
+        "primary": 128,
+        "reference": 204
+      },
+      "learned": "77126ed8ee62e39d62b99906a8aec7b31755bb72286417e3d63cd847cc9e7f85",
+      "standard": "e786cf14c0160d2d933029c19cde341e09fd1a7be6dc7f7eb433e933be1daf77",
+      "tokenizer": "ae56bd8be1f89b5d195017784ef51b13f826e9dc2819042f8dd9c4d17cc55d71",
+      "version": "{\"alternative\": \"a00c833f0f889a6b60922e96475f487398e313bca80a99589562a8bf4b7fc7e8\", \"code\": {\"__init__.py\": \"a086dbc37e318d5d717b125cdc4b88c9cce960ad5cb8f526d924119fd3a8ed80\", \"cohort.py\": \"759a73017702d759c71a41edb203d93fd1670024a03a04b53992f36777154c1d\", \"correlated.py\": \"43c62fe07b443a2ff4ab54ad88561b140ef6b7120110211db053e2f2d6b586d8\", \"directions.py\": \"e9db739783f29fb0bf503e3d2d8027539e775a17245048926049ff48a5b6cd01\", \"distribution.py\": \"bf7ad25b4d1cfbae1d9b7bc4f06f3d62ad422b3ad403203eb27a702d3ba76531\", \"events.py\": \"992bf9dd820fe230cd9c5535a7d9d16d632b33cad2e2ff8438de2de162399b93\", \"extra_views.py\": \"4c8e0bbc0d8105881569a7e67dcb7c4f9c05641c606bac6bc2c1ec9f69d7fe1c\", \"full_text.py\": \"57ded396fcf3459b7cbf5e1b38009daa67645da1f2d9f2dbd7be36177985a3a5\", \"inference.py\": \"7864f5ac5c78256b300845a14f75051bdfbc8f3ef0f124546ecb3f0243e81d16\", \"measurement.py\": \"7b2966f8b8a604d9f2ee8b300bbf7d32bb75711930c24c8dc50e7ac935e98455\", \"neural.py\": \"6697ede80676e767757d44b942e54f8f57beb8ac655754de89f913c156893077\", \"pretrained.py\": \"07d850de7ad60cf3208dc82becb68c4fa6bac6908f9024c52d438013a4d51f10\", \"reader.py\": \"887c380fd009ddc128d0ad31646574f40c4de62bea7fd5c0ec0aa110aa91ee78\", \"records.py\": \"ef91fd368f8ca308bc86142289fc720dea6a27ed27588f7fbe353e2f59cf4dca\", \"reference.py\": \"eac922a6b3161834d1619d0045e38cde57952edb3843cf816ed5d01f9f40a787\", \"relative.py\": \"570df02514f2e57680f5dc9dbfe377cfc39355e48f8935f63620b682c93cee0f\", \"response.py\": \"cd019886383e001cf73054708e7b783d0b63e1250b0a0d501eafd06e73f28fdf\", \"segments.py\": \"e6228eb7e78810736540a968c53f6afcecf12defe4bd3bf6ac7965b4429876b4\", \"similarity.py\": \"6d041f4a837895ba22b8926345e39e2a75ea2a6b38b86c0356040cd5571b3173\", \"study_space.py\": \"2f5e982194ec3c8b8b815a354dde0ebaabadc3527efa89fb932ae622656d4bec\", \"transfer.py\": \"0b6a54529a54f0c77a148aecfeb020c8fab82d0f5c2e8d4d9674dde84f9ad948\", \"usage.py\": \"c7192239efc771beb2cd5642f46cd6bb9ff9e3d4eddc720c7856550a54a5b500\", \"utility.py\": \"8f0aa4eeb6f110401f75dec8d2bee6c17a5a403435d534ec8c42c946924661bf\", \"volume.py\": \"9ae70b0564cbce2729d568f6814db05425d15db1a8987c618dc52464350eb285\"}, \"primary\": \"0e6df58eedc4e9ae72459f8945466d3f94b308990a03326c5d85a49a4eb43fdf\"}"
+    },
+    {
+      "cohort": "rectum_q05",
+      "dims": {
+        "alternative": 224,
+        "primary": 128,
+        "reference": 204
+      },
+      "learned": "7c98c5de728ae035f569a54fe06d0afa918fedadf5cdb95e18df66d14dfdb1ad",
+      "standard": "53ba511c417bd85d720b9e85b33bcb461f601962f727860fdc82930528054cd3",
+      "tokenizer": "ae56bd8be1f89b5d195017784ef51b13f826e9dc2819042f8dd9c4d17cc55d71",
+      "version": "{\"alternative\": \"a00c833f0f889a6b60922e96475f487398e313bca80a99589562a8bf4b7fc7e8\", \"code\": {\"__init__.py\": \"a086dbc37e318d5d717b125cdc4b88c9cce960ad5cb8f526d924119fd3a8ed80\", \"cohort.py\": \"759a73017702d759c71a41edb203d93fd1670024a03a04b53992f36777154c1d\", \"correlated.py\": \"43c62fe07b443a2ff4ab54ad88561b140ef6b7120110211db053e2f2d6b586d8\", \"directions.py\": \"e9db739783f29fb0bf503e3d2d8027539e775a17245048926049ff48a5b6cd01\", \"distribution.py\": \"bf7ad25b4d1cfbae1d9b7bc4f06f3d62ad422b3ad403203eb27a702d3ba76531\", \"events.py\": \"992bf9dd820fe230cd9c5535a7d9d16d632b33cad2e2ff8438de2de162399b93\", \"extra_views.py\": \"4c8e0bbc0d8105881569a7e67dcb7c4f9c05641c606bac6bc2c1ec9f69d7fe1c\", \"full_text.py\": \"57ded396fcf3459b7cbf5e1b38009daa67645da1f2d9f2dbd7be36177985a3a5\", \"inference.py\": \"7864f5ac5c78256b300845a14f75051bdfbc8f3ef0f124546ecb3f0243e81d16\", \"measurement.py\": \"7b2966f8b8a604d9f2ee8b300bbf7d32bb75711930c24c8dc50e7ac935e98455\", \"neural.py\": \"6697ede80676e767757d44b942e54f8f57beb8ac655754de89f913c156893077\", \"pretrained.py\": \"07d850de7ad60cf3208dc82becb68c4fa6bac6908f9024c52d438013a4d51f10\", \"reader.py\": \"887c380fd009ddc128d0ad31646574f40c4de62bea7fd5c0ec0aa110aa91ee78\", \"records.py\": \"ef91fd368f8ca308bc86142289fc720dea6a27ed27588f7fbe353e2f59cf4dca\", \"reference.py\": \"eac922a6b3161834d1619d0045e38cde57952edb3843cf816ed5d01f9f40a787\", \"relative.py\": \"570df02514f2e57680f5dc9dbfe377cfc39355e48f8935f63620b682c93cee0f\", \"response.py\": \"cd019886383e001cf73054708e7b783d0b63e1250b0a0d501eafd06e73f28fdf\", \"segments.py\": \"e6228eb7e78810736540a968c53f6afcecf12defe4bd3bf6ac7965b4429876b4\", \"similarity.py\": \"6d041f4a837895ba22b8926345e39e2a75ea2a6b38b86c0356040cd5571b3173\", \"study_space.py\": \"2f5e982194ec3c8b8b815a354dde0ebaabadc3527efa89fb932ae622656d4bec\", \"transfer.py\": \"0b6a54529a54f0c77a148aecfeb020c8fab82d0f5c2e8d4d9674dde84f9ad948\", \"usage.py\": \"c7192239efc771beb2cd5642f46cd6bb9ff9e3d4eddc720c7856550a54a5b500\", \"utility.py\": \"8f0aa4eeb6f110401f75dec8d2bee6c17a5a403435d534ec8c42c946924661bf\", \"volume.py\": \"9ae70b0564cbce2729d568f6814db05425d15db1a8987c618dc52464350eb285\"}, \"primary\": \"0e6df58eedc4e9ae72459f8945466d3f94b308990a03326c5d85a49a4eb43fdf\"}"
+    },
+    {
+      "cohort": "testis_q01",
+      "dims": {
+        "alternative": 224,
+        "primary": 128,
+        "reference": 204
+      },
+      "learned": "137fb36aaff86eea14303b0d38f5f54ba2f217b71e6737c7bdfd78680d42ebd9",
+      "standard": "a87524ddc2b55e04c4867c5bb265d9945036378fd158e9879f4ab838ec08948f",
+      "tokenizer": "ae56bd8be1f89b5d195017784ef51b13f826e9dc2819042f8dd9c4d17cc55d71",
+      "version": "{\"alternative\": \"a00c833f0f889a6b60922e96475f487398e313bca80a99589562a8bf4b7fc7e8\", \"code\": {\"__init__.py\": \"a086dbc37e318d5d717b125cdc4b88c9cce960ad5cb8f526d924119fd3a8ed80\", \"cohort.py\": \"759a73017702d759c71a41edb203d93fd1670024a03a04b53992f36777154c1d\", \"correlated.py\": \"43c62fe07b443a2ff4ab54ad88561b140ef6b7120110211db053e2f2d6b586d8\", \"directions.py\": \"e9db739783f29fb0bf503e3d2d8027539e775a17245048926049ff48a5b6cd01\", \"distribution.py\": \"bf7ad25b4d1cfbae1d9b7bc4f06f3d62ad422b3ad403203eb27a702d3ba76531\", \"events.py\": \"992bf9dd820fe230cd9c5535a7d9d16d632b33cad2e2ff8438de2de162399b93\", \"extra_views.py\": \"4c8e0bbc0d8105881569a7e67dcb7c4f9c05641c606bac6bc2c1ec9f69d7fe1c\", \"full_text.py\": \"57ded396fcf3459b7cbf5e1b38009daa67645da1f2d9f2dbd7be36177985a3a5\", \"inference.py\": \"7864f5ac5c78256b300845a14f75051bdfbc8f3ef0f124546ecb3f0243e81d16\", \"measurement.py\": \"7b2966f8b8a604d9f2ee8b300bbf7d32bb75711930c24c8dc50e7ac935e98455\", \"neural.py\": \"6697ede80676e767757d44b942e54f8f57beb8ac655754de89f913c156893077\", \"pretrained.py\": \"07d850de7ad60cf3208dc82becb68c4fa6bac6908f9024c52d438013a4d51f10\", \"reader.py\": \"887c380fd009ddc128d0ad31646574f40c4de62bea7fd5c0ec0aa110aa91ee78\", \"records.py\": \"ef91fd368f8ca308bc86142289fc720dea6a27ed27588f7fbe353e2f59cf4dca\", \"reference.py\": \"eac922a6b3161834d1619d0045e38cde57952edb3843cf816ed5d01f9f40a787\", \"relative.py\": \"570df02514f2e57680f5dc9dbfe377cfc39355e48f8935f63620b682c93cee0f\", \"response.py\": \"cd019886383e001cf73054708e7b783d0b63e1250b0a0d501eafd06e73f28fdf\", \"segments.py\": \"e6228eb7e78810736540a968c53f6afcecf12defe4bd3bf6ac7965b4429876b4\", \"similarity.py\": \"6d041f4a837895ba22b8926345e39e2a75ea2a6b38b86c0356040cd5571b3173\", \"study_space.py\": \"2f5e982194ec3c8b8b815a354dde0ebaabadc3527efa89fb932ae622656d4bec\", \"transfer.py\": \"0b6a54529a54f0c77a148aecfeb020c8fab82d0f5c2e8d4d9674dde84f9ad948\", \"usage.py\": \"c7192239efc771beb2cd5642f46cd6bb9ff9e3d4eddc720c7856550a54a5b500\", \"utility.py\": \"8f0aa4eeb6f110401f75dec8d2bee6c17a5a403435d534ec8c42c946924661bf\", \"volume.py\": \"9ae70b0564cbce2729d568f6814db05425d15db1a8987c618dc52464350eb285\"}, \"primary\": \"0e6df58eedc4e9ae72459f8945466d3f94b308990a03326c5d85a49a4eb43fdf\"}"
+    }
+  ],
+  "model": "7ebceb89c071a2d8c696c8f1a874d084c7f185c784337a6bb74052e3e62c9137",
+  "n": 1200,
+  "q": 288,
+  "reader": "478033eeda9c709c5431057750caf9856525d5eb255b477e83fa7f34aa834aac"
+}

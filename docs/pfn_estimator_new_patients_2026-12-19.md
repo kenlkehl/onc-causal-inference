@@ -38,3 +38,18 @@ Both use the same trained weights and FP32 predictions. Each fits its local repr
 - Alternative `a00c833f0f889a6b60922e96475f487398e313bca80a99589562a8bf4b7fc7e8`
 
 The outcome generation and reporting protocol remains fixed for both. We make no switches between the two after seeing their performance on these patients.
+
+## Frozen inputs
+
+On December 19, before drawing treatments or outcomes on this panel, the [input and code manifest](pfn_estimator_new_patients_lock_2026-12-19.json) gave protocol identifier `57d2dd93bb3b88c40a8f104c495ead53f074b33991a39c2d9d130ab1e9330888`. It contains only file digests, model identifiers, counts, cohort labels and dimensions. The learned readers supply 128 and 224 columns. The hybrid supplies 204.
+
+To rerun with these exact feature files and the fixed joint predictor, put the manifest at `lab/extra_tests/protocol.json` and run the following from the artifact directory.
+
+~~~bash
+id=57d2dd93bb3b88c40a8f104c495ead53f074b33991a39c2d9d130ab1e9330888
+python -m scripts.estimator_lab.extra_panel lab/extra_tests --bundle lab/release --frozen "$id"
+python -m scripts.estimator_lab.extra_panel lab/extra_tests --bundle lab/release --frozen "$id" \
+    --report lab/extra_results
+~~~
+
+New extractions on other hardware can legitimately have different hashes. In a fresh directory first omit `--frozen` to create a new manifest, inspect its contents and use its own identifier for both commands.
