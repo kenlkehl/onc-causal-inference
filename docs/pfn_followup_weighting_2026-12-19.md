@@ -98,3 +98,21 @@ In the 48 studies with a constant true effect, the more careful weighting largel
 On notes and series, changing the weights reduced the curved method's patient-effect error by 0.31 to 0.80 points in every leave-one-population-pair-out analysis. The comparison with the existing hybrid ranged from a 0.11 improvement to a 0.07 deterioration. For the average effect the hybrid retained an advantage in each omission. In randomized studies the calibrated method did better than the hybrid for the average (1.47 vs 1.62), but in studies with treatment selection its error was greater (3.37 vs 3.00). On the measured fields the calibrated method improved CATE, ATE, arm error and grouped calibration versus the hybrid in each omission. Its spurious spread was slightly greater.
 
 A simpler explanation fits much of the improvement. Even when the simulator used covariates to determine loss, the selected coefficient averaged only .058 using the learned representations and .131 using the measured fields. The marginal fit gave almost identical performance. The next test therefore asks whether this approach preserves genuine dependence under stronger censoring.
+
+## Results under controlled changes in follow-up
+
+We ran all 672 settings. Each row below includes 96 settings with the same underlying people and event processes. Each cell gives **CATE / ATE** root mean squared error as percentage points of the horizon, using the curved regression. The first column of errors uses the arm-specific Kaplan–Meier response. The other four differ only in how they compute the censoring weights for the augmented response.
+
+| Loss mechanism | Kaplan–Meier | Original | Calibrated | Limit of five | Marginal |
+|---|---|---|---|---|---|
+| None | 4.49 / 1.68 | 4.49 / 1.68 | 4.49 / 1.68 | 4.49 / 1.68 | 4.49 / 1.68 |
+| Arm and time | 4.64 / 1.79 | 4.60 / 1.79 | 4.58 / 1.77 | 4.56 / 1.75 | 4.58 / 1.77 |
+| Measured factor | 5.99 / 4.19 | 4.93 / 1.86 | 4.62 / 1.82 | 4.63 / 1.84 | 4.64 / 1.92 |
+| Measured pair | 6.85 / 5.01 | 5.09 / 1.90 | 4.99 / 1.86 | 4.80 / 1.86 | 4.79 / 1.99 |
+| Changes direction | 5.52 / 3.55 | 4.79 / 1.84 | 4.59 / 1.82 | 4.65 / 1.79 | 4.60 / 1.85 |
+| Poor support | 11.74 / 9.03 | 7.49 / 2.40 | 7.20 / 2.42 | 5.65 / 2.80 | 5.92 / 3.84 |
+| Hidden common factor | 7.15 / 5.66 | 7.83 / 6.44 | 7.76 / 6.45 | 7.79 / 6.44 | 7.79 / 6.45 |
+
+**The calibration can detect observed dependence.** At 5,000 context patients it used an average coefficient of .050 for arm and time alone, .868 for a measured factor, .932 for the pair and .890 for a change in direction. When dependence came from the hidden common cause the average was only .076. A low coefficient can reflect either little dependence or an inability to see it. The hidden case shows why a good fit to observed censoring alone cannot validate the survival estimates.
+
+**A censoring model can be accurate and still produce unstable patient predictions.** With poor support, minimum follow-up probabilities at the horizon averaged about .009 and the chosen coefficient averaged .982 at 5,000 patients. Limiting weights reduced CATE error and increased ATE error. The narrower regression gave 5.68 / 2.45 with calibration and 5.54 / 2.80 with a limit. More conservative function estimation protected against some of the large errors in the curved model while preserving average effects. Neither strategy fixes lack of support. In applications these cases warrant reporting the estimated follow-up support in each arm and reassessing the horizon.

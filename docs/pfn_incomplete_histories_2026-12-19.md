@@ -52,3 +52,23 @@ python -m scripts.estimator_lab.visibility "$w/visible" {0..5}
 python -m scripts.estimator_lab.visibility_eval "$w/support" --indices {0..5}
 python -m scripts.estimator_lab.visibility_eval "$w/support" --report "$w/support/summary"
 ~~~
+
+## What is still measured when the history changes?
+
+We applied the [diagnostic](../scripts/estimator_lab/visibility_probe.py) to all 27,648 histories. They contained 1,149,238 notes, a mean of 41.6 per patient. Recent records kept 47.0% of notes, delayed records kept 89.6% and random fragments kept 19.9%. The last scheme left 75 people with no notes, including eight of the 3,072 query patients across all cohorts.
+
+Fit a separate ridge regression to recover each documented measurement from the resulting coordinates, using up to 4,096 source records and scoring on observed values among the 512 new patients. Compare training that regression on the original inputs with fitting it on similarly coarsened records. No such measurement labels enter the treatment procedure. Values are mean out-of-sample R² across cohorts relative to predicting the source mean. Negative entries mean that the attempted reconstruction did worse than the constant.
+
+| Variable | Full | Recent, unadapted | Recent, refit | Delayed, unadapted | Delayed, refit | Fragments, unadapted | Fragments, refit |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Creatinine | .81 | .25 | .70 | .78 | .79 | −.06 | .57 |
+| Hemoglobin | .91 | −.04 | .81 | .70 | .72 | −.28 | .54 |
+| Performance status | .95 | .45 | .85 | −1.28 | .57 | −.44 | .52 |
+| Notes in 180 days | .94 | −1.88 | .81 | .88 | .93 | −.84 | .64 |
+| Weight change | .67 | .26 | .47 | .62 | .62 | .09 | .28 |
+
+A delay affecting only about one note in ten produced the largest deterioration in reading performance status. Two problems coexist. Deleting observations removes information, and the remaining data can give the same learned feature a different meaning. An otherwise identical diagnostic learned on similarly delayed inputs recovered some of that information. The [historical-only approach](pfn_reader_coverage_2026-12-19.md) tests a way to adapt without paired charts at the new site.
+
+~~~bash
+python -m scripts.estimator_lab.visibility_probe lab/reader_work/support/probes
+~~~

@@ -30,3 +30,22 @@ python -m scripts.estimator_lab.update_transfer "$out" --frozen "$key" --report 
 ~~~
 
 Local GPU evaluation lock `2cef68b703416e6a832e0f14f9e4ab4a80d5843e730a21a316648f81516f3d68`.
+
+## Results in the new populations
+
+With the estimated features, changing the direction of the predicted benefit made a small, consistent improvement. Changing the average level to agree with balancing weights usually made things worse. With the original measurements there was more to gain from both interventions. This difference matters because a usable model must work with the data it actually receives.
+
+The first three columns compare the percentage of true variation in benefit recovered, calculated as one minus the ratio of mean squared centered error to mean true within-study variance. A constant prediction has a value of zero. The last three compare root mean squared error in the average effect. Binary and survival errors are in percentage points of risk and percentage points of the time horizon, respectively. Continuous errors are in standardized units. Each row uses the same 192 external studies for every method.
+
+| Inputs | Endpoint | Reference % | Direction % | Combined % | ATE reference | ATE half shift | ATE full shift |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Notes and series | Binary | 19.40 | 19.78 | 19.78 | 2.62 | 2.74 | 3.10 |
+| Notes and series | Continuous | 36.75 | 37.31 | 37.31 | .081 | .085 | .102 |
+| Notes and series | Restricted time | 27.92 | 28.54 | 28.54 | 2.41 | 2.42 | 2.65 |
+| Measured fields | Binary | 25.24 | 28.49 | 28.49 | 2.30 | 2.31 | 2.58 |
+| Measured fields | Continuous | 40.99 | 44.03 | 44.03 | .071 | .064 | .070 |
+| Measured fields | Restricted time | 33.96 | 38.37 | 38.37 | 2.03 | 1.93 | 2.03 |
+
+Moving both arm levels by a constant preserves centered effects unless a bound is reached. Agreement of the two percentage columns is therefore expected. Dropping each population in turn left a gain for the direction method on every endpoint in both representations. With the two learned readers it was always under 0.8 percentage points. The half shift increased ATE error in every omission for binary and continuous outcomes with those readers. It decreased it in every omission for continuous outcomes and restricted time with measured fields.
+
+For the learned readers alone, direction changed overall CATE error from 7.46 to 7.45, .265 to .264 and 7.03 to 7.00. Combined errors were 7.49, .265 and 7.01. Pooled arm error changed by less than .01 in each of the corresponding comparisons. These changes provide little reason to make the full combined procedure the default. The [trial precision experiment](pfn_randomized_audit_2026-12-19.md) examines how hard they would be to verify.

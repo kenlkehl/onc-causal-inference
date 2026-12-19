@@ -60,3 +60,23 @@ python -m scripts.estimator_lab.trial_precision lab/reader_work/random_audit
 ## What would be needed for real records?
 
 Keep the audit predictions fixed before accessing the test assignments or outcomes. Prespecify the population, common groups, contrasts, time horizon and a practically important error reduction. Check precision at that scale. A randomized external trial can be restricted to patients supported by both training studies if the target population is redefined explicitly. With an observational test cohort, the randomization argument is unavailable. One would need credible adjustment for assignment, overlap, correct timing, and a separate analysis of sensitivity to unmeasured confounding. For censored survival data one also needs identifiable follow-up, a valid way to score censored observations and an analysis of the added uncertainty. A test assuming complete follow-up cannot verify a censoring correction.
+
+## Results on a test trial of about 500 patients
+
+Each model comparison used either 499 or 500 patients from the new population. Five populations had 500 patients and one had 499. The numbers below are the percentage of simulated trials that identified the direction of the error difference **for that particular case**, whether favorable or unfavorable to the hybrid. Both the notes and time series were available. These proportions describe how reliably we could select a model given the observed outcomes. For example, a value of 71% does not mean that the hybrid was the better model in 71% of cases.
+
+| Comparison with using the two study arm means | Binary | Continuous | Restricted time |
+|---|---:|---:|---:|
+| Outcome under control | 77.6% | 88.0% | 84.9% |
+| Outcome under treatment | 76.8% | 87.2% | 84.8% |
+| Patient treatment effect | 70.6% | 78.2% | 76.1% |
+| Average treatment effect in these patients | 68.2% | 71.3% | 71.7% |
+| Variation in effect across patients | 60.1% | 69.9% | 66.8% |
+
+Mean squared errors favored the hybrid on all five measures for all endpoints when averaged over scenarios. The last row is particularly revealing. In a binary study, getting the average effect right can make an individualized predictor look successful. It is harder to show that the deviations from that average are real. Even restricting to mechanisms with built-in variation, the chance of selecting the better predictor of those deviations was only 62.9%, 76.0% and 72.0%, respectively. Across all binary cases the median absolute difference for personalization was just 0.08 times the standard deviation of the estimated difference.
+
+Closer comparisons were also difficult. For binary outcomes the 50% blend versus the original hybrid was ordered correctly 66.2% of the time for CATE and 59.4% for variation alone. Only 1.6% and 1.0% of those comparisons had a true difference at least 1.96 times the theoretical standard deviation. That threshold describes signal size. It is not a test rejection rate.
+
+As a check, across all nondegenerate comparisons the median ratio of the empirical to the theoretical standard deviation was 0.997. The analogous median for the square root of the second moment bound was 1.007. The numbers are consistent with noise in the outcomes being sufficient to explain the weak discrimination.
+
+A useful next step for a real trial is to calculate the anticipated standard error for **the actual pair of candidate forecasts** and ask whether a difference worth acting on could be resolved. A trial that can distinguish arm forecasts may have little sensitivity to a change in personalization. An inconclusive head-to-head result in that setting cannot establish equivalence.
