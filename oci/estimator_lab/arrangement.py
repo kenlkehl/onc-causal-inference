@@ -98,6 +98,11 @@ def average(s, model, repeats, *, diagnostics=False):
         spread = (q - p).std(0, ddof=1)
         result.update(
             order_repeats=repeats,
+            order_mu0_sd=p.std(0, ddof=1),
+            order_mu1_sd=q.std(0, ddof=1),
+            order_cate_sd=spread,
+            order_cate_min=(q - p).min(0),
+            order_cate_max=(q - p).max(0),
             tied_context_columns=tied,
             order_cate_rms_sd=float(np.sqrt(np.mean(spread**2))),
             order_cate_max_sd=float(spread.max()),

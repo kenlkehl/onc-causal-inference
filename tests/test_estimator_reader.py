@@ -204,7 +204,22 @@ def test_full_order_average_preserves_predictand_and_ignores_input_order(tmp_pat
     one = fit(rng.permutation(n), rng.permutation(6), q[:1])
     assert standard["tied_context_columns"] == 0 and standard["order_repeats"] == 3
     assert standard["order_cate_max_sd"] >= standard["order_cate_rms_sd"] >= 0
-    for key in ("mu0", "mu1", "cate"):
+    np.testing.assert_allclose(
+        np.mean(standard["order_cate_sd"] ** 2), standard["order_cate_rms_sd"] ** 2
+    )
+    np.testing.assert_allclose(np.max(standard["order_cate_sd"]), standard["order_cate_max_sd"])
+    assert (standard["order_cate_min"] <= standard["cate"] + 1.0e-9).all()
+    assert (standard["order_cate_max"] >= standard["cate"] - 1.0e-9).all()
+    for key in (
+        "mu0",
+        "mu1",
+        "cate",
+        "order_mu0_sd",
+        "order_mu1_sd",
+        "order_cate_sd",
+        "order_cate_min",
+        "order_cate_max",
+    ):
         np.testing.assert_allclose(standard[key], reverse[key], rtol=1.0e-10, atol=1.0e-10)
         np.testing.assert_allclose(one[key], standard[key][:1], atol=1.0e-8)
     np.testing.assert_allclose(standard["mu1"] - standard["mu0"], standard["cate"])

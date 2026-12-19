@@ -57,6 +57,15 @@ def run(a):
                 support=support,
                 tied=tied,
                 variation=float(tau.var(0).mean() * factor**2),
+                order_sd=float(np.mean(tau.std(0, ddof=1)) * factor),
+                any_reversal=float(np.mean((tau.min(0) < 0) & (tau.max(0) > 0))),
+                large_reversal=float(
+                    np.mean(
+                        (tau.min(0) * factor < (-0.05 if unit == 1 else -1.0))
+                        & (tau.max(0) * factor > (0.05 if unit == 1 else 1.0))
+                    )
+                ),
+                range_p95=float(np.quantile(differences, 0.95) * factor),
                 arm_variation=float(vals.var(0).mean() * factor**2),
                 mean_variation=float(tau.mean(1).var() * factor**2),
                 largest=float(differences.max() * factor),
@@ -80,6 +89,8 @@ def run(a):
         g = f.groupby(cols)
         variability = np.sqrt(g[["variation", "mean_variation", "arm_variation"]].mean())
         variability["max_range"] = g.largest.max()
+        for k in ["order_sd", "range_p95", "any_reversal", "large_reversal"]:
+            variability[k] = g[k].mean()
         variability["unsupported"] = g.support.apply(lambda x: int((~x).sum()))
         values = summary(f, keys=cols)
         values.merge(variability.reset_index(), on=cols, validate="one_to_one").to_csv(

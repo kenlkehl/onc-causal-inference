@@ -123,6 +123,14 @@ def study(a):
         data["summaries"] = getattr(a, "summaries", ("last",))
     prediction = model.predict(**data, diagnostics=True)
     fields = ("mu0", "mu1", "cate")
+    if "order_repeats" in prediction:
+        fields += (
+            "order_mu0_sd",
+            "order_mu1_sd",
+            "order_cate_sd",
+            "order_cate_min",
+            "order_cate_max",
+        )
     observations = [
         {"id": key, **{k: float(prediction[k][i]) for k in fields}} for i, key in enumerate(ids)
     ]
