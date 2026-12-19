@@ -48,11 +48,81 @@ def views(notes, events, raw, cols):
     }
 
 
+def measurements(key, raw, cols, root=Path("lab/rich_arrays"), features=Path("lab/history")):
+    _, _, _, groups = cohorts(root)
+    rows = groups[key]
+    text = np.load(features / "text_proxy.npy", mmap_mode="r")[rows].copy()
+    history = np.load(features / "history_proxy.npy", mmap_mode="r")[rows].copy()
+    basic = [cols.index(k) for k in BASIC]
+    augmented = history.copy()
+    augmented[:, basic] = raw[:, basic]
+    return {
+        "measured_text": (text, 0),
+        "measured_history": (history, 0),
+        "measured_combined": (augmented, 0),
+    }
+
+
+def learned(key, raw, cols, encoders, root=Path("lab/rich_arrays"), features=Path("lab/history")):
+    _, _, _, groups = cohorts(root)
+    rows = groups[key]
+    out = {}
+    for name, combined, distributed in encoders:
+        z = np.load(features / (name + ".npy"), mmap_mode="r")[rows].astype(float)
+        if not np.isfinite(z).all():
+            raise ValueError("nonfinite features")
+        x = np.column_stack([raw[:, [cols.index(k) for k in BASIC]], z]) if combined else z
+        label = name + ("_plus" if combined else "") + ("" if distributed else "_axis")
+        out[label] = (x, z.shape[1] if distributed else 0)
+    return out
+
+
 def studies(name, i):
-    if name != "notes_develop":
+    key, notes, events, raw, cols = load(i, "notes_develop")
+    if name == "notes_develop":
+        values = views(notes, events, raw, cols)
+    elif name == "notes_proxies":
+        values = measurements(key, raw, cols)
+    elif name in {"notes_neural", "notes_blend", "notes_tokens"}:
+        encoders = {
+            "notes_neural": ("ssl", "aux"),
+            "notes_blend": ("joint", "lex_joint"),
+            "notes_tokens": ("lex_ssl", "lex_aux"),
+        }[name]
+        values = learned(key, raw, cols, [(encoder, False, True) for encoder in encoders])
+    elif name in {"notes_discovery", "notes_direction", "notes_pure"}:
+        encoders = {
+            "notes_discovery": (
+                "lex_aux",
+                "lex_aux_tasks_logcosh",
+                "lex_aux_words_logcosh",
+                "lex_ssl_words_logcosh",
+            ),
+            "notes_direction": (
+                "lex_aux_tasks_fourth",
+                "lex_aux_tasks_polar",
+                "lex_aux_words_fourth",
+                "lex_aux_words_polar",
+            ),
+            "notes_pure": ("lex_ssl", "lex_ssl_words_fourth", "lex_ssl_words_polar"),
+        }[name]
+        values = learned(key, raw, cols, [(encoder, False, False) for encoder in encoders])
+    elif name == "notes_richer":
+        encoders = ("raw64_tasks_logcosh", "raw64_words_logcosh", "pure64ssl_words_logcosh")
+        values = learned(key, raw, cols, [(encoder, False, False) for encoder in encoders])
+    elif name == "notes_sparse":
+        encoders = ("single64_words_logcosh", "raw64_tasks_fourth", "pure64ssl_words_fourth")
+        values = learned(key, raw, cols, [(encoder, False, False) for encoder in encoders])
+    elif name == "notes_repeat":
+        encoders = (
+            "repeat_0.12_64_logcosh",
+            "repeat_1.2_64_logcosh",
+            "repeat_0.12_96_logcosh",
+            "repeat_1.2_96_logcosh",
+        )
+        values = learned(key, raw, cols, [(encoder, False, False) for encoder in encoders])
+    else:
         raise ValueError("use the separate assessment protocol after freezing weights")
-    key, notes, events, raw, cols = load(i, name)
-    values = views(notes, events, raw, cols)
 
     def r(k):
         return raw[:, cols.index(k)]
