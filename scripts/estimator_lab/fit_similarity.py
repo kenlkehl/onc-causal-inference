@@ -43,13 +43,32 @@ class Group:
         return align(v, self.labels.index_select(0, ix))
 
 
+def local_targets(assignment, responses, patients, held):
+    """One group at a time. Labels from a new trial retain their own scale."""
+    if len(np.intersect1d(patients, held)) or len(held) < 2 or not len(patients):
+        raise ValueError("overlapping or empty normalization partition")
+    ref = torch.from_numpy(responses[held])
+    keep = ref.std(0, correction=0) > 1.0e-7
+    if not keep.any():
+        raise ValueError("no variable normalization responses")
+    return trial_targets(
+        torch.from_numpy(assignment[patients])[:, keep],
+        torch.from_numpy(responses[patients])[:, keep],
+        ref[:, keep],
+    )
+
+
 def load(a):
     aux = split(a.root, "auxiliary")
     allowed = np.sort(np.concatenate([v for k, v in aux]))
     with np.load(a.trials, allow_pickle=False) as f:
-        if set(f.files) != {"identity", "treatment", "response"} or str(f["identity"]) != digest(
-            allowed
-        ):
+        local = "populations" in f.files
+        labels = {"identity", "treatment", "response"}
+        if local:
+            labels.add("populations")
+            if not np.array_equal(f["populations"], [digest(rows) for _, rows in aux]):
+                raise ValueError("local response cohorts differ")
+        if set(f.files) != labels or str(f["identity"]) != digest(allowed):
             raise ValueError("trial identity mismatch")
         assignment = f["treatment"]
         y = f["response"]
@@ -62,13 +81,18 @@ def load(a):
         or assignment.shape != y.shape
     ):
         raise ValueError("overlapping or invalid populations")
-    # Independent normalization rows, from training cohorts only.
+    # Pooled studies share normalization rows from training cohorts only.
+    # Independent population-specific studies need disjoint reference
+    # rows in every population, including each validation population.
     rng = np.random.default_rng(189224)
     rows = np.concatenate(
-        [rng.permutation(aux[i][1])[: round(0.05 * len(aux[i][1]))] for i in a.fit]
+        [
+            rng.permutation(aux[i][1])[: round(0.05 * len(aux[i][1]))]
+            for i in (sources if local else a.fit)
+        ]
     )
     norm = np.searchsorted(allowed, rows)
-    yref = torch.from_numpy(y[norm])
+    yref = None if local else torch.from_numpy(y[norm])
     train = []
     validation = []
     seen = []
@@ -101,7 +125,13 @@ def load(a):
         np.testing.assert_array_equal(selected, allowed[np.searchsorted(allowed, selected)])
         seen.append(selected)
         loc = np.searchsorted(allowed, selected)
-        targets = trial_targets(torch.from_numpy(assignment[loc]), torch.from_numpy(y[loc]), yref)
+        if local:
+            which = norm[np.isin(allowed[norm], eligible)]
+            targets = local_targets(assignment, y, loc, which)
+        else:
+            targets = trial_targets(
+                torch.from_numpy(assignment[loc]), torch.from_numpy(y[loc]), yref
+            )
         # Histories from normalization patients contribute to the
         # within-site vocabulary, but their labels never enter a batch.
         reference = None
@@ -136,6 +166,8 @@ def load(a):
         "reference": len(norm),
         "background_sha": background_sha,
     }
+    if local:
+        spec["within_population_tasks"] = [s.labels.shape[1] // 2 for s in train + validation]
     return train, validation, spec
 
 

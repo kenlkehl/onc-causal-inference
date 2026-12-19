@@ -55,6 +55,24 @@ A gain in the privileged diagnostic does not show treatment-effect recovery. Ori
 
 The study-specific branch also loses some measurements during compression. In a [separate diagnostic](../scripts/estimator_lab/input_signal.py), a single learned vocabulary unit in the testicular cancer cohort captured .999 of the variance in the local component of the three-way term. After combining measurement channels the best unit captured .943. After compressing the full vocabulary the best single local coordinate captured only .029. On rectal cancer histories the respective values were 1.000, .972 and .892. These examples use the context labels only to quantify what survived at each stage. The same vocabulary unit need not be selected before and after a transformation.
 
+## Treatment predictions on the first two populations
+
+The treatment learner sees only the clinical representation on each side of the split and factual treatment and responses in the context. For the same ten development studies per endpoint, the table gives the reduction in squared error of centered patient effects and three RMSEs. The panel includes two null studies per endpoint. Binary errors are percentage points. Continuous errors are in reference noise units. RMST errors are percentages of each study horizon.
+
+| Endpoint | Reader | Personalization gain | CATE | Average effect | Arm means |
+|---|---|---:|---:|---:|---:|
+| Binary | Orthogonal | 22.2% | 6.60 | 2.27 | 12.36 |
+| | Correlated | 25.3% | 6.47 | 2.24 | 12.02 |
+| | Hybrid reference | 41.1% | 5.74 | 1.97 | 9.24 |
+| Continuous | Orthogonal | 23.1% | .24 | .09 | .56 |
+| | Correlated | 34.6% | .22 | .08 | .55 |
+| | Hybrid reference | 47.8% | .19 | .05 | .37 |
+| RMST | Orthogonal | 19.8% | 7.94 | 2.00 | 11.11 |
+| | Correlated | 39.1% | 6.93 | 1.78 | 10.64 |
+| | Hybrid reference | 43.0% | 6.69 | 1.64 | 8.29 |
+
+With the correlated directions, the kidney × performance, timing and three-way scenarios respectively showed 1%, 9% and −1% gain in binary studies, 19%, 17% and −0.5% for continuous endpoints, and 28%, 41% and 2% for RMST. An informative representation helps even if the clinical features are unnamed. It does not remove the difficulty of discovering weak interactions from factual outcomes. The differences in mechanisms and scales across a few cases do not support a general ranking of endpoints.
+
 ## Reproduction
 
 Prepare the [within-study reader](pfn_estimator_within_study_2026-12-19.md), its [frozen note states](pfn_estimator_dated_2026-12-19.md) and [additional measurements](pfn_estimator_additional_2026-12-19.md). Use fresh directories for each experiment.

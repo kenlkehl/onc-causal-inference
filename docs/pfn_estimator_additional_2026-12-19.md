@@ -68,6 +68,23 @@ On the same two populations there were five studies per endpoint per cancer, wit
 
 The squared-weight version shows why evaluating only the available information can mislead. With usual wording its binary individual effect RMSE was 6.60 percentage points, versus 5.74 for the existing reader. The error in the average treatment effect was 2.27 versus 1.97 points, and the arm-mean RMSE was 12.36 versus 9.24. Predicted effects varied by 2.87 points compared with 7.02 for the simulated effects. The single new measurement yielded a 67% personalization gain. The kidney and performance status interaction yielded 1.5%, the timing interaction 0.1%, and the three-way interaction −1.6%. This is a failure to recover most interaction effects. See [the next experiment](pfn_estimator_correlated_2026-12-19.md) for a way to isolate lost information from difficulty combining the right measurements.
 
+## Independently drawn trials in each auxiliary cohort
+
+The [additional training experiment](../scripts/estimator_lab/population_trials.py) draws 1,024 distinct tasks per auxiliary cohort. The same trial number in two cohorts has a different mechanism. This changes which features receive supervision, because a finding observed only in one cancer can be common within its own cohort. All patients in each trial still contribute just one assigned treatment and one response.
+
+We standardize responses with a separate random 5% sample from that population. A task with no response variation among normalization patients is discarded, leaving 1,017 to 1,024 tasks per site. There were 23,181 histories in 16 training cohorts after sampling and 5,787 in five validation cohorts. The resulting measurement model with squared weights and the [correlated shared directions](pfn_estimator_correlated_2026-12-19.md) reached mean clinical probe $R^2$ of .667 on disease-specific measurements and .633 on general measurements over the six development cohorts. The linear treatment-effect diagnostic was 25.3% for binary, 24.6% for continuous and 27.0% for RMST, still below the existing reader's 31.5%, 33.4% and 33.5%. The marginal-association version retained only 11.1%, 10.8% and 14.1%. These are development scores.
+
+~~~bash
+python -m scripts.estimator_lab.population_trials lab/chart_tasks/local.npz
+python -m scripts.estimator_lab.utility_data lab/utility_local --trials lab/chart_tasks/local.npz
+python -m scripts.estimator_lab.utility_train lab/neural/regional --data lab/utility_local
+python -m scripts.estimator_lab.utility_train lab/neural/regionalMarginal --data lab/utility_local --target marginal
+python -m scripts.estimator_lab.utility_read {0..5} --groups develop \
+    --models regional regionalMarginal --shared lab/neural/dirTight/values --prefix p2 --power 2
+python -m scripts.estimator_lab.neural_information lab/neural/regionalp2Diag {0..5} \
+    --groups develop --models p2regional p2regionalMarginal --views learned_local learned_fusion
+~~~
+
 ## Reproduction
 
 Prepare the [unlabeled study vocabulary](pfn_estimator_similarity_2026-12-19.md), [reference table and extra trial tasks](pfn_estimator_end_to_end_2026-12-19.md), [chart moments](pfn_estimator_trial_reader_2026-12-19.md) for all auxiliary groups, and [shared directions](pfn_estimator_trial_axes_2026-12-19.md). Use new output directories.
