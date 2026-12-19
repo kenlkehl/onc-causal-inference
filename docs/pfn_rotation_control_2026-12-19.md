@@ -106,3 +106,35 @@ python -m scripts.estimator_lab.reader_panel "$w/dev" {0..5} --paths "$w/recorde
 python -m scripts.estimator_lab.blind_rotation "$w/marked" {0..5}
 python -m scripts.estimator_lab.blind_rotation "$w/marked" {0..5} --report
 ~~~
+
+## Do the coordinates change the treatment estimates?
+
+Hold the local 64 measurements fixed at the standard version. Each cell below compares the same shared encoder with two projections of its patient vectors, first oriented by recurring words and then by observed responses in the separate historical trials. Each cell contains *word-based result → trial-based result*. The 30 conditions per endpoint share the same six development populations.
+
+| Encoder supervision | Outcome | CATE error | ATE error | Arm error | Grouped arm error | Personalization gain |
+|---|---|---:|---:|---:|---:|---:|
+| Trials | Binary | 7.79 → 7.12 | 2.29 → 2.13 | 12.18 → 10.91 | 2.61 → 2.41 | 9.9 → 25.1% |
+| | Continuous | .278 → .233 | .080 → .065 | .535 → .474 | .094 → .081 | 17.7 → 42.2% |
+| | RMST | 9.01 → 7.77 | 2.14 → 1.81 | 10.80 → 9.57 | 2.56 → 2.45 | 23.9 → 43.3% |
+| Paired records alone | Binary | 7.91 → 7.88 | 2.58 → 2.49 | 13.93 → 13.30 | 2.96 → 2.78 | 9.4 → 9.3% |
+| | Continuous | .293 → .290 | .101 → .097 | .635 → .610 | .122 → .113 | 12.1 → 13.8% |
+| | RMST | 9.66 → 9.38 | 2.63 → 2.36 | 12.48 → 11.99 | 2.97 → 2.75 | 14.2 → 18.1% |
+| Both | Binary | 7.68 → 6.97 | 2.26 → 2.02 | 11.82 → 10.06 | 2.56 → 2.14 | 12.6 → 27.8% |
+| | Continuous | .273 → .230 | .080 → .065 | .516 → .456 | .091 → .082 | 20.8 → 43.6% |
+| | RMST | 9.00 → 7.68 | 2.05 → 1.68 | 10.50 → 9.02 | 2.59 → 2.32 | 23.7 → 44.3% |
+
+Both arm columns pool squared errors for the two treatments before taking the square root. The grouped column first averages predictions and targets in groups defined by predicted arm outcome. The trial-based projection lowered pooled arm error in every population for each encoder and endpoint. With either trial-trained encoder, it also lowered CATE error in all six populations and all three endpoints. With the encoder trained on paired records alone, it lowered CATE error in four, five and six populations respectively. The last encoder has weaker representations of important features. A different orientation can only help to the extent that those features survive in the underlying vector.
+
+This experiment also checks a nuisance explanation. Reversing the order of the shared and standard local columns changed none of the overall errors at the precision shown. Using a new projection on the trial-trained encoder is less effective than its original clinical projection on several outcomes. The role of orientation is clearer than the case for replacing the current projection. These comparisons can involve both information loss in a lower dimensional projection and changes of coordinates within that projection. The pure rotation experiment above holds information content fixed.
+
+A [follow-up](pfn_trial_exposure_2026-12-19.md) tests how far the response budget for the projection can be reduced. To reproduce the comparisons use the standard and paired record exports described above, plus the [local phrase exports](pfn_unlabeled_words_2026-12-19.md).
+
+~~~bash
+w=lab/reader_work
+panel=(python -m scripts.estimator_lab.reader_panel "$w/dev" {0..5})
+methods=(view_{base,cold,multi}_{lexical,trial}+view_local
+         view_{base,cold}_lexical+view_unlabeled_phrase view_local+view_shared)
+"${panel[@]}" --paths "$w"/{recorded,foreground,aligned/trial/values,aligned/lexical/values}/develop \
+    --views "${methods[@]}"
+"${panel[@]}" --views learned_fusion "${methods[@]}" --report "$w/aligned/all"
+~~~

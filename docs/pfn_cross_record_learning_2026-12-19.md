@@ -25,3 +25,42 @@ python -m scripts.estimator_lab.cross_fit targets lab/reader_work/reconstruct.np
 python -m scripts.estimator_lab.cross_fit train lab/reader_work/no_trials
 python -m scripts.estimator_lab.cross_read lab/reader_work/no_trials
 ~~~
+
+## How much of the task can be done without auxiliary trials?
+
+One version pairs the inferred levels and slopes from the [numeric tagger](../scripts/estimator_lab/match_read.py) with a set of 64 [local phrase features](pfn_unlabeled_words_2026-12-19.md). A second adds the convolutional model trained to predict summaries of historical observations, with directions chosen by associations with historical words. Neither uses treatment or response labels in fitting the representation. The treatment estimator still learns from observed studies. Other arms add components whose training *did* involve auxiliary studies. In particular, the standard local features in the reference use a [weighting function](../oci/note_learning/utility.py) learned on trial responses.
+
+These are 90 development settings using the same 27,648 people. Gain is the reduction in squared error for patient differences after centering on the study mean, relative to a constant effect. The three error columns are RMSE for CATE, ATE and the two arms pooled. Binary errors are percentage points, continuous errors are in noise units and restricted-time errors are percentages of the horizon.
+
+| Outcome | Features learned from text | CATE | ATE | Arms | Gain |
+|---|---|---:|---:|---:|---:|
+| Binary | Local phrases and inferred numbers | 8.11 | 2.75 | 12.48 | 5.6% |
+| | Add the paired convolutional model | 8.02 | 2.62 | 12.44 | 6.8% |
+| | Standard local features and inferred numbers | 7.93 | 2.73 | 12.12 | 10.0% |
+| | Shared trial features and local phrases | 7.27 | 2.01 | 10.69 | 20.9% |
+| | Shared trial features and standard local features | 7.00 | 2.00 | 10.22 | 27.0% |
+| Continuous | Local phrases and inferred numbers | .300 | .102 | .560 | 8.1% |
+| | Add the paired convolutional model | .296 | .096 | .557 | 8.9% |
+| | Standard local features and inferred numbers | .292 | .101 | .550 | 12.9% |
+| | Shared trial features and local phrases | .238 | .064 | .482 | 39.4% |
+| | Shared trial features and standard local features | .228 | .063 | .464 | 44.6% |
+| RMST | Local phrases and inferred numbers | 10.00 | 2.73 | 11.40 | 8.1% |
+| | Add the paired convolutional model | 9.57 | 2.46 | 11.21 | 15.2% |
+| | Standard local features and inferred numbers | 9.75 | 2.71 | 11.15 | 13.0% |
+| | Shared trial features and local phrases | 7.97 | 1.65 | 9.44 | 39.7% |
+| | Shared trial features and standard local features | 7.56 | 1.64 | 9.09 | 46.0% |
+
+The inexpensive record matching learned useful measurements. In a separate supervised diagnostic its combination with local phrases gave mean held-patient R² of .97 for creatinine and .81 for weight change, versus .81 and .67 for the trial-trained reference. Yet for performance status and triage calls it gave .52 and .58, versus .95 and .92. These other characteristics matter when two measurements interact. The diagnostic that uses one output coordinate per parent of the performance-by-laboratory interaction reached .099 versus .674. Strong extraction of individual numeric facts did not ensure accurate treatment effects.
+
+Replacing the standard local features while keeping the trial-trained shared features also raised the two grouped calibration errors for binary outcomes, from 2.30 and 2.15 to 2.48 and 2.20 percentage points. The standard and unsupervised local methods differ in their operations as well as their supervision. The comparisons identify a useful combination of components. They cannot attribute the entire difference to auxiliary trial labels alone. A [separate experiment](pfn_measurement_supervision_2026-12-19.md) changes the supervision of the PFN number reader itself.
+
+~~~bash
+w=lab/reader_work
+views=(view_unlabeled_phrase+view_readings+view_changes
+       view_cold_lexical+view_unlabeled_phrase+view_readings+view_changes
+       view_local+view_readings+view_changes view_shared+view_unlabeled_phrase)
+reader=(python -m scripts.estimator_lab.reader_panel "$w/dev" {0..5})
+"${reader[@]}" --paths "$w"/{recorded,foreground,matched/values,aligned/lexical/values}/develop \
+    --views "${views[@]}"
+"${reader[@]}" --views learned_fusion "${views[@]}" --report "$w/unlabeled_extract/summary"
+~~~

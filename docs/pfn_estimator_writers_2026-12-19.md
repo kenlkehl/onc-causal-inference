@@ -37,3 +37,31 @@ python -m scripts.estimator_lab.writer_eval "$CORPUS" lab/writers/comparison {0.
 ~~~
 
 Use `individual.csv` for each historical reader, context writer and query writer. In `overall.csv` the label `context` means historical training on the same writer as the study context. The label `other` means historical training on the other writer. A `different` shift means the query writer differs from the context writer.
+
+## What changed when the reader or writing source changed?
+
+We repeated all three fits with a different training seed and again with a different matched draw of historical patients. All nine neural fits selected epoch 21, the last epoch offered. The first two repeats share patients. All three use the same downstream test studies. The results therefore describe instability in the learned representation. They are not three independent tests of generalization.
+
+Across the three fits and three neural readers, changing the writer between treatment-study and query patients resulted in relatively small differences on the ordinary development histories. Binary errors are percentage points. Continuous errors use the noise standard deviation. RMST errors are percentage points of the time horizon.
+
+| Endpoint | CATE, same → changed | ATE, same → changed | Pooled arm RMSE, same → changed | Grouped calibration, same → changed |
+|---|---:|---:|---:|---:|
+| Binary | 7.99 → 8.00 | 2.47 → 2.48 | 14.02 → 14.06 | 3.80 → 3.88 |
+| Continuous | .284 → .284 | .087 → .085 | .657 → .663 | .155 → .163 |
+| RMST | 9.22 → 9.29 | 2.37 → 2.44 | 12.44 → 12.45 | 3.60 → 3.60 |
+
+The next comparison holds the reader's training size fixed, comparing one writer matched to the context versus a mixture. It averages over both possible context writers and both query writers. Each entry gives arm RMSE for the matched single writer followed by the mixed reader.
+
+| Historical sample | Training seed | Binary | Continuous | RMST |
+|---|---:|---:|---:|---:|
+| 571903 | 3413703 | 13.55 → 16.20 | .623 → .779 | 11.92 → 14.41 |
+| 571903 | 21195061 | 13.36 → 15.65 | .631 → .740 | 11.90 → 13.90 |
+| 1942257 | 3413703 | 13.57 → 13.11 | .635 → .618 | 12.03 → 11.66 |
+
+The direction of the difference **reversed on a new draw** of historical patients. In that run the two binary CATE errors were 8.00 versus 7.94, continuous .281 versus .277, and RMST 9.03 versus 9.14. There is no consistent case for restricting the training corpus to one generator on this evidence.
+
+### Where the difference arose
+
+A [diagnostic](../scripts/estimator_lab/writer_retention.py) fits a separate regression to predict known measurements, scoring it on other patients. For 180-day weight change the historical training targets themselves contained a recoverable signal in all three mixed-reader experiments (R² .866, .866 and .860). In the six downstream populations the hidden vectors before projection yielded .167, .242 and .607. After projection those numbers were .176, .260 and .597. The corresponding single-writer projections ranged from .574 to .706. Recomputing in FP32 had little effect on the measurement scores. Recoverability of this specific signal in the learned hidden vector, separate from the average over all 70 common fields, tracked the difference in arm performance. That association does not prove which part of training caused the loss.
+
+For the repeats use the indicated `--seed` and `--partition` in the fit command and pass the same partition to the export. Set `--base` consistently in the export and assessment commands. Run the measurement checks with `python -m scripts.estimator_lab.writer_retention "$CORPUS" measurements base_1 base_2 base_3` using the three output directories. The two generators share source material and instructions. A small writer difference here provides weak assurance about transfer to human-written charts.

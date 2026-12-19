@@ -54,3 +54,25 @@ python -m scripts.estimator_lab.reader_panel "$w/dev" {0..5} \
 python -m scripts.estimator_lab.reader_panel "$w/dev" {0..5} \
   --views learned_fusion "${views[@]}" --report "$r/summary"
 ~~~
+
+## How much did orientation recover?
+
+All the test representations provide 144 coordinates. In the scrambled reader, 44 of the 80 shared features were oriented toward measurements that were distinct and predictable enough to meet the selection threshold. The rest complete the space. No information about the simulated disease mechanisms went into fitting these directions.
+
+| Endpoint | Orientation | Patient effect | Average effect | Arm prediction | Grouped calibration | Variation captured |
+|---|---|---:|---:|---:|---:|---:|
+| Binary | Scrambled | 7.84 | 2.41 | 13.14 | 2.88 | 9.7% |
+| | Recovered from records | 7.47 | 2.22 | 11.17 | 2.44 | 17.4% |
+| | Reference | 7.00 | 2.00 | 10.22 | 2.23 | 27.0% |
+| Continuous | Scrambled | .293 | .093 | .562 | .116 | 10.3% |
+| | Recovered from records | .266 | .075 | .497 | .090 | 24.3% |
+| | Reference | .228 | .063 | .464 | .081 | 44.6% |
+| RMST | Scrambled | 9.60 | 2.34 | 11.35 | 3.05 | 13.9% |
+| | Recovered from records | 8.87 | 1.86 | 10.05 | 2.61 | 25.3% |
+| | Reference | 7.56 | 1.64 | 9.09 | 2.36 | 46.0% |
+
+Errors are root mean squares in percentage points for binary risk, noise standard deviations for continuous outcomes or percentage points of the restricted horizon. Variation captured is the percentage reduction in squared error after removing the mean effect in each study, compared with a constant within each study.
+
+The recovery step improved individual treatment effects, pooled arm predictions and grouped calibration in all six populations on each endpoint. The original orientation was still better on individual effects and arm predictions in every population. Predicting common fields with a separately fitted multivariate model remained essentially unchanged (mean test R² .78). The main benefit was making these factors easier to find from treatment data. With just one coordinate per parent of a time-dependent interaction, the recovered representation achieved R² .18 on the interaction, while the original achieved .54. Allowing the diagnostic to combine many coordinates gave .63 in both.
+
+Using all 128 hidden features to find the 80 directions yielded 15.0%, 24.1% and 25.3% personalization gain, respectively. Removing all trial supervision from the reader and local branch yielded only 4.7%, 6.6% and 7.0%. Replacing the local branch alone in that last condition with its standard version raised the gains to 9.5%, 11.8% and 12.0%. The choice of axes can help expose useful information, but improvements in the underlying measurement remain necessary.
