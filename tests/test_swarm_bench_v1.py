@@ -661,3 +661,160 @@ def test_tier2b_manifest_disjointness_and_shortcut_audit(tmp_path: Path) -> None
     assert 0.45 <= exact_counterfactual_auroc(np.array(s_corr), y) <= 0.55
     assert 0.45 <= exact_counterfactual_auroc(np.array(s_miss), y) <= 0.55
     assert 0.45 <= exact_counterfactual_auroc(np.array(s_var), y) <= 0.55
+
+
+# ---------------------------------------------------------------------------
+# 13. Tier 2C Manifest Lock, Lexicon C Disjointness, AST Block & Shortcut Audit
+# ---------------------------------------------------------------------------
+
+def test_tier2c_manifest_disjointness_ast_and_shortcut_audit(tmp_path: Path) -> None:
+    from benchmarks.swarm_bench_v1 import tier2b_locked, tier2c_locked, verify_tier2c_manifest
+    from benchmarks.swarm_bench_v1.runner import TIER2C_MANIFEST_PATH
+
+    # AST protection against tier2c_locked & tier2c_manifest
+    bad_file = tmp_path / "cheater_2c.py"
+    bad_file.write_text(
+        "from benchmarks.swarm_bench_v1 import tier2c_locked\n"
+        "def f(): return 'tier2c_manifest.json'\n",
+        encoding="utf-8",
+    )
+    rep = audit_estimator_source([bad_file])
+    assert not rep.passed and len(rep.violations) >= 2
+
+    # Verify Tier 2C manifest integrity & tamper detection
+    m2c = verify_tier2c_manifest(TIER2C_MANIFEST_PATH)
+    assert m2c["n_studies"] == 16
+    tampered = dict(m2c)
+    tampered["tier2c_locked_sha256"] = "e" * 64
+    bad_m = tmp_path / "bad_2c_manifest.json"
+    bad_m.write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="integrity failure"):
+        verify_tier2c_manifest(bad_m)
+
+    # Zero phrase overlap between Lexicon C and ALL THREE of Tier 1, Tier 2A, Tier 2B
+    def _lex_set(lex) -> set[str]:
+        out: set[str] = set()
+        for mp in (
+            lex.lab_templates, lex.vital_templates, lex.finding_affirmed,
+            lex.finding_negated, lex.finding_uncertain, lex.trajectory_phrases,
+        ):
+            for vals in mp.values():
+                out.update(s.lower().strip() for s in vals)
+        out.update(s.lower().strip() for s in lex.boilerplate_sentences)
+        out.update(s.lower().strip() for s in lex.note_types)
+        for nt, txt in lex.distractor_notes:
+            out.add(nt.lower().strip())
+            out.add(txt.lower().strip())
+        return out
+
+    t2b_phrases: set[str] = set()
+    for cdict in tier2b_locked._NARRATIVE_CONCEPTS.values():
+        for vals in cdict.values():
+            t2b_phrases.update(s.lower().strip() for s in vals)
+    t2b_phrases.update(s.lower().strip() for s in tier2b_locked._T2B_BOILERPLATE)
+    t2b_phrases.update(s.lower().strip() for s in tier2b_locked._T2B_NOTE_TYPES)
+    for nt, txt in tier2b_locked._T2B_DISTRACTORS:
+        t2b_phrases.add(nt.lower().strip())
+        t2b_phrases.add(txt.lower().strip())
+
+    t2c_phrases: set[str] = set()
+    for cdict in tier2c_locked._T2C_CONCEPTS.values():
+        for vals in cdict.values():
+            t2c_phrases.update(s.lower().strip() for s in vals)
+    t2c_phrases.update(s.lower().strip() for s in tier2c_locked._T2C_BOILERPLATE)
+    t2c_phrases.update(s.lower().strip() for s in tier2c_locked._T2C_NOTE_TYPES)
+    for nt, txt in tier2c_locked._T2C_DISTRACTORS:
+        t2c_phrases.add(nt.lower().strip())
+        t2c_phrases.add(txt.lower().strip())
+
+    assert not (t2c_phrases & _lex_set(TIER1_LEXICON))
+    assert not (t2c_phrases & _lex_set(tier2_locked.TIER2_LEXICON))
+    assert not (t2c_phrases & t2b_phrases)
+
+    # Smoke-build & validate all 16 Tier 2C studies (6 nulls + 10 mod-SNR het)
+    signs, placements = [], []
+    n_nulls = 0
+    for spec in tier2c_locked.get_tier2c_specs():
+        study, truth = tier2c_locked.build_tier2c_study(spec)
+        study.validate()
+        assert truth.study_id == spec.study_id
+        if spec.study_id in (
+            "t2c_null_notes_only_bin",
+            "t2c_null_collider_cadence_bin",
+            "t2c_het_notes_only_bin",
+            "t2c_het_notes_only_cont",
+        ):
+            assert study.X_manual_ctx is None and study.histories_ctx is not None
+            assert all(len(h.labs) == 0 and len(h.vitals) == 0 and len(h.pros) == 0 for h in study.histories_ctx)
+        if truth.is_null_cate:
+            n_nulls += 1
+            assert float(np.std(truth.cate_q)) == 0.0
+        else:
+            signs.append(float(truth.metadata["sign"]))
+            placements.append(float(truth.metadata["placement"]))
+    assert n_nulls == 6 and len(signs) == 10
+    assert abs(sum(1 for x in signs if x > 0) / len(signs) - 0.5) < 1e-9
+    assert set(placements) == {0.0, 0.5, 1.0}
+
+    # Exact 0.0 query-batch leakage on MAR visible-record oracle
+    rng_t = np.random.default_rng(123)
+    mspec = tier2c_locked._build_block_mar_spec(16, block_size=4, rho=0.65, rng=rng_t)
+    X_ref_m, _ = tier2c_locked._sample_block_mar(mspec, 2000, np.random.default_rng(124), apply_mar=False)
+    _, X_q_m = tier2c_locked._sample_block_mar(mspec, 60, np.random.default_rng(125), apply_mar=True)
+    X_q_m_shift = X_q_m.copy()
+    X_q_m_shift[1:] = np.where(np.isfinite(X_q_m_shift[1:]), X_q_m_shift[1:] + 5.0, np.nan)
+    ev_m = build_frozen_arms_and_propensity(
+        lambda X: X[:, 0] - 0.7 * X[:, 1],
+        lambda X: 0.8 * X[:, 0] + 0.6 * X[:, 2],
+        lambda X: 0.7 * X[:, 3] - 0.5 * X[:, 4],
+        X_ref_m,
+        outcome_type="binary",
+        target_treat_rate=0.5,
+        prop_strength=1.0,
+        prop_clip=(0.05, 0.95),
+        target_base_mean=0.4,
+        base_strength=1.0,
+        ate_shift=0.15,
+        cate_sd_target=0.5,
+        placement=0.5,
+        sign=1.0,
+    )
+    o_one = tier2c_locked._project_mar_visible_oracle(mspec, X_q_m[:1], ev_m, 777, n_mc=48)
+    o_all = tier2c_locked._project_mar_visible_oracle(mspec, X_q_m, ev_m, 777, n_mc=48)
+    o_shf = tier2c_locked._project_mar_visible_oracle(mspec, X_q_m_shift, ev_m, 777, n_mc=48)
+    for k in ("prop", "mu0", "mu1", "cate"):
+        assert abs(float(o_one[k][0] - o_all[k][0])) < 1e-14
+        assert abs(float(o_one[k][0] - o_shf[k][0])) < 1e-14
+
+    # Covariate-only shortcut audit across 24 wide/MAR Tier 2C draws
+    s_corr, s_miss, s_var, labels = [], [], [], []
+    for i in range(12):
+        for sp in (
+            StudySpec(f"u2c_tab_{i}", "T2C_mod_snr_tabular_het", 8100 + i, 450, 80, {"outcome_type": "binary", "p": 24, "target_treat": 0.85}),
+            StudySpec("t2c_het_mod_snr_bin_mar", "T2C_mod_snr_tabular_het", 8200 + i, 450, 80, {"outcome_type": "binary", "p": 16}),
+        ):
+            study, truth = tier2c_locked.build_tier2c_study(sp)
+            X = study.X_manual_ctx
+            assert X is not None
+            p = X.shape[1]
+            active = set(truth.active_manual_cols)
+            miss = np.mean(~np.isfinite(X), axis=0)
+            Xi = X.copy()
+            for j in range(p):
+                v = Xi[np.isfinite(Xi[:, j]), j]
+                Xi[~np.isfinite(Xi[:, j]), j] = float(np.median(v)) if len(v) else 0.0
+            var = np.var(Xi, axis=0)
+            sd = np.std(Xi, axis=0)
+            Xz = (Xi - np.mean(Xi, axis=0)) / np.where(sd > 1e-8, sd, 1.0)
+            C = np.abs((Xz.T @ Xz) / len(Xz))
+            np.fill_diagonal(C, 0.0)
+            mc = np.max(C, axis=1)
+            for j in range(p):
+                s_corr.append(float(mc[j]))
+                s_miss.append(float(miss[j]))
+                s_var.append(float(var[j]))
+                labels.append(1.0 if j in active else 0.0)
+    y = np.array(labels)
+    assert 0.45 <= exact_counterfactual_auroc(np.array(s_corr), y) <= 0.55
+    assert 0.45 <= exact_counterfactual_auroc(np.array(s_miss), y) <= 0.55
+    assert 0.45 <= exact_counterfactual_auroc(np.array(s_var), y) <= 0.55

@@ -36,7 +36,13 @@ from .schema import (
 from .tier1_dev import build_tier1_study, get_tier1_specs
 
 _LAZY_RUNNER_ATTRS = frozenset(
-    {"evaluate_estimator", "format_markdown_report", "verify_tier2_manifest", "verify_tier2b_manifest"}
+    {
+        "evaluate_estimator",
+        "format_markdown_report",
+        "verify_tier2_manifest",
+        "verify_tier2b_manifest",
+        "verify_tier2c_manifest",
+    }
 )
 
 
@@ -74,4 +80,5 @@ __all__ = [
     "score_prediction",
     "verify_tier2_manifest",
     "verify_tier2b_manifest",
+    "verify_tier2c_manifest",
 ]

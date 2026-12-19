@@ -1,0 +1,250 @@
+{
+  "n_studies": 16,
+  "regimes": [
+    "T2C_adversarial_nulls_bin_rmst",
+    "T2C_adversarial_nulls_cont",
+    "T2C_mod_snr_notes_multimodal_het",
+    "T2C_mod_snr_rmst_het",
+    "T2C_mod_snr_tabular_het"
+  ],
+  "schema_version": "swarm_bench_v1",
+  "specs": [
+    {
+      "n_ctx": 1000,
+      "n_q": 500,
+      "params": {
+        "is_null": true,
+        "noise_family": "skew_exp",
+        "outcome_type": "continuous",
+        "p": 28,
+        "prop_strength": 1.25
+      },
+      "regime": "T2C_adversarial_nulls_cont",
+      "seed": 9701,
+      "study_id": "t2c_null_cont_skew_exp"
+    },
+    {
+      "n_ctx": 1000,
+      "n_q": 500,
+      "params": {
+        "is_null": true,
+        "outcome_type": "continuous",
+        "outlier_mode": "t3_spikes",
+        "p": 28,
+        "prop_strength": 1.25
+      },
+      "regime": "T2C_adversarial_nulls_cont",
+      "seed": 9702,
+      "study_id": "t2c_null_cont_t3_outliers"
+    },
+    {
+      "n_ctx": 900,
+      "n_q": 450,
+      "params": {
+        "is_null": true,
+        "outcome_type": "binary"
+      },
+      "regime": "T2C_adversarial_nulls_bin_rmst",
+      "seed": 9703,
+      "study_id": "t2c_null_notes_only_bin"
+    },
+    {
+      "n_ctx": 800,
+      "n_q": 500,
+      "params": {
+        "binary_link": "cloglog",
+        "is_null": true,
+        "outcome_type": "binary",
+        "p": 24,
+        "prop_strength": 1.55,
+        "target_treat": 0.15
+      },
+      "regime": "T2C_adversarial_nulls_bin_rmst",
+      "seed": 9704,
+      "study_id": "t2c_null_low_ess_imb_bin"
+    },
+    {
+      "n_ctx": 1000,
+      "n_q": 500,
+      "params": {
+        "is_null": true,
+        "outcome_type": "binary"
+      },
+      "regime": "T2C_adversarial_nulls_bin_rmst",
+      "seed": 9705,
+      "study_id": "t2c_null_collider_cadence_bin"
+    },
+    {
+      "n_ctx": 900,
+      "n_q": 500,
+      "params": {
+        "horizon": 365.0,
+        "is_null": true,
+        "outcome_type": "rmst",
+        "p": 20
+      },
+      "regime": "T2C_adversarial_nulls_bin_rmst",
+      "seed": 9706,
+      "study_id": "t2c_null_rmst_nonph_inf"
+    },
+    {
+      "n_ctx": 1000,
+      "n_q": 600,
+      "params": {
+        "outcome_type": "binary",
+        "p": 16,
+        "placement": 0.5,
+        "sign": 1.0
+      },
+      "regime": "T2C_mod_snr_tabular_het",
+      "seed": 9711,
+      "study_id": "t2c_het_mod_snr_bin_mar"
+    },
+    {
+      "n_ctx": 1200,
+      "n_q": 600,
+      "params": {
+        "binary_link": "probit",
+        "cate_sd_target": 0.4,
+        "outcome_type": "binary",
+        "p": 24,
+        "placement": 1.0,
+        "prop_strength": 1.15,
+        "sign": -1.0,
+        "target_treat": 0.85
+      },
+      "regime": "T2C_mod_snr_tabular_het",
+      "seed": 9712,
+      "study_id": "t2c_het_imb85_bin"
+    },
+    {
+      "n_ctx": 1000,
+      "n_q": 600,
+      "params": {
+        "cate_sd_target": 0.54,
+        "outcome_type": "continuous",
+        "outlier_mode": "t3_spikes",
+        "p": 24,
+        "placement": 0.0,
+        "sign": 1.0
+      },
+      "regime": "T2C_mod_snr_tabular_het",
+      "seed": 9713,
+      "study_id": "t2c_het_cont_t3_outliers"
+    },
+    {
+      "n_ctx": 1000,
+      "n_q": 600,
+      "params": {
+        "cate_sd_target": 0.56,
+        "outcome_type": "continuous",
+        "outlier_mode": "lognorm_spikes",
+        "p": 24,
+        "placement": 0.5,
+        "sign": -1.0
+      },
+      "regime": "T2C_mod_snr_tabular_het",
+      "seed": 9714,
+      "study_id": "t2c_het_cont_lognorm_outliers"
+    },
+    {
+      "n_ctx": 1000,
+      "n_q": 500,
+      "params": {
+        "outcome_type": "binary",
+        "placement": 0.5,
+        "sign": 1.0
+      },
+      "regime": "T2C_mod_snr_notes_multimodal_het",
+      "seed": 9721,
+      "study_id": "t2c_het_notes_only_bin"
+    },
+    {
+      "n_ctx": 1000,
+      "n_q": 500,
+      "params": {
+        "outcome_type": "continuous",
+        "placement": 0.0,
+        "sign": -1.0
+      },
+      "regime": "T2C_mod_snr_notes_multimodal_het",
+      "seed": 9722,
+      "study_id": "t2c_het_notes_only_cont"
+    },
+    {
+      "n_ctx": 1000,
+      "n_q": 500,
+      "params": {
+        "d_z": 10,
+        "outcome_type": "binary",
+        "placement": 1.0,
+        "sign": -1.0
+      },
+      "regime": "T2C_mod_snr_notes_multimodal_het",
+      "seed": 9723,
+      "study_id": "t2c_het_multimodal_zxh_bin"
+    },
+    {
+      "n_ctx": 900,
+      "n_q": 500,
+      "params": {
+        "horizon": 365.0,
+        "outcome_type": "rmst",
+        "p": 20,
+        "placement": 0.5,
+        "sign": 1.0
+      },
+      "regime": "T2C_mod_snr_rmst_het",
+      "seed": 9731,
+      "study_id": "t2c_het_rmst_weibull_diff35"
+    },
+    {
+      "n_ctx": 1000,
+      "n_q": 500,
+      "params": {
+        "horizon": 730.0,
+        "outcome_type": "rmst",
+        "p": 20,
+        "placement": 0.0,
+        "sign": -1.0
+      },
+      "regime": "T2C_mod_snr_rmst_het",
+      "seed": 9732,
+      "study_id": "t2c_het_rmst_nonph_crossing_730"
+    },
+    {
+      "n_ctx": 900,
+      "n_q": 500,
+      "params": {
+        "horizon": 180.0,
+        "outcome_type": "rmst",
+        "p": 20,
+        "placement": 1.0,
+        "sign": 1.0
+      },
+      "regime": "T2C_mod_snr_rmst_het",
+      "seed": 9733,
+      "study_id": "t2c_het_rmst_delayed_180"
+    }
+  ],
+  "study_ids": [
+    "t2c_null_cont_skew_exp",
+    "t2c_null_cont_t3_outliers",
+    "t2c_null_notes_only_bin",
+    "t2c_null_low_ess_imb_bin",
+    "t2c_null_collider_cadence_bin",
+    "t2c_null_rmst_nonph_inf",
+    "t2c_het_mod_snr_bin_mar",
+    "t2c_het_imb85_bin",
+    "t2c_het_cont_t3_outliers",
+    "t2c_het_cont_lognorm_outliers",
+    "t2c_het_notes_only_bin",
+    "t2c_het_notes_only_cont",
+    "t2c_het_multimodal_zxh_bin",
+    "t2c_het_rmst_weibull_diff35",
+    "t2c_het_rmst_nonph_crossing_730",
+    "t2c_het_rmst_delayed_180"
+  ],
+  "tier": "tier2c_locked",
+  "tier2c_locked_sha256": "d7c53d649241f2f2b752962c44d29fa6d04dcf468e879c63334e341a5434474c"
+}

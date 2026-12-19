@@ -29,6 +29,7 @@ from .schema import CausalEstimator, CausalPrediction, FactualStudy, PatientHist
 FORBIDDEN_IMPORT_SUBSTRINGS = (
     "tier2_locked",
     "tier2b_locked",
+    "tier2c_locked",
     "synthetic_data",
     "heldout_bench",
     "causal_programs",
@@ -48,6 +49,8 @@ FORBIDDEN_IDENTIFIERS = frozenset(
         "get_tier2_specs",
         "build_tier2b_study",
         "get_tier2b_specs",
+        "build_tier2c_study",
+        "get_tier2c_specs",
         "OCI_HELDOUT_ORACLE_ROOT",
     }
 )
@@ -59,6 +62,8 @@ FORBIDDEN_STRING_SUBSTRINGS = (
     "tier2_manifest",
     "tier2b_locked",
     "tier2b_manifest",
+    "tier2c_locked",
+    "tier2c_manifest",
     "eval_ledger",
 )
 

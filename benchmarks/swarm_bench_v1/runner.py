@@ -31,6 +31,8 @@ TIER2_LOCKED_PATH = BENCH_DIR / "tier2_locked.py"
 TIER2_MANIFEST_PATH = BENCH_DIR / "tier2_manifest.json"
 TIER2B_LOCKED_PATH = BENCH_DIR / "tier2b_locked.py"
 TIER2B_MANIFEST_PATH = BENCH_DIR / "tier2b_manifest.json"
+TIER2C_LOCKED_PATH = BENCH_DIR / "tier2c_locked.py"
+TIER2C_MANIFEST_PATH = BENCH_DIR / "tier2c_manifest.json"
 DEFAULT_LEDGER_PATH = BENCH_DIR / "eval_ledger.jsonl"
 
 
@@ -138,15 +140,15 @@ def verify_tier2_manifest(manifest_path: Path = TIER2_MANIFEST_PATH) -> dict[str
     return manifest
 
 
-def generate_tier2b_manifest(manifest_path: Path = TIER2B_MANIFEST_PATH) -> dict[str, Any]:
-    """Generate and write SHA-256 lock manifest for tier2b_locked.py."""
-    from . import tier2b_locked
+def generate_tier2c_manifest(manifest_path: Path = TIER2C_MANIFEST_PATH) -> dict[str, Any]:
+    """Generate and write SHA-256 lock manifest for tier2c_locked.py."""
+    from . import tier2c_locked
 
-    specs = tier2b_locked.get_tier2b_specs()
+    specs = tier2c_locked.get_tier2c_specs()
     manifest = {
         "schema_version": "swarm_bench_v1",
-        "tier": "tier2b_locked",
-        "tier2b_locked_sha256": _sha256_file(TIER2B_LOCKED_PATH),
+        "tier": "tier2c_locked",
+        "tier2c_locked_sha256": _sha256_file(TIER2C_LOCKED_PATH),
         "n_studies": len(specs),
         "study_ids": [s.study_id for s in specs],
         "regimes": sorted({s.regime for s in specs}),
@@ -166,25 +168,25 @@ def generate_tier2b_manifest(manifest_path: Path = TIER2B_MANIFEST_PATH) -> dict
     return manifest
 
 
-def verify_tier2b_manifest(manifest_path: Path = TIER2B_MANIFEST_PATH) -> dict[str, Any]:
-    """Verify tier2b_locked.py SHA-256 and spec list against committed tier2b_manifest.json."""
+def verify_tier2c_manifest(manifest_path: Path = TIER2C_MANIFEST_PATH) -> dict[str, Any]:
+    """Verify tier2c_locked.py SHA-256 and spec list against committed tier2c_manifest.json."""
     if not manifest_path.exists():
         raise FileNotFoundError(
-            f"Tier 2B manifest missing: {manifest_path}. Run generate_tier2b_manifest() first."
+            f"Tier 2C manifest missing: {manifest_path}. Run generate_tier2c_manifest() first."
         )
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    actual_sha = _sha256_file(TIER2B_LOCKED_PATH)
-    expected_sha = manifest.get("tier2b_locked_sha256")
+    actual_sha = _sha256_file(TIER2C_LOCKED_PATH)
+    expected_sha = manifest.get("tier2c_locked_sha256")
     if actual_sha != expected_sha:
         raise RuntimeError(
-            f"Tier 2B integrity failure! tier2b_locked.py SHA-256 {actual_sha} != manifest {expected_sha}"
+            f"Tier 2C integrity failure! tier2c_locked.py SHA-256 {actual_sha} != manifest {expected_sha}"
         )
-    from . import tier2b_locked
+    from . import tier2c_locked
 
-    specs = tier2b_locked.get_tier2b_specs()
+    specs = tier2c_locked.get_tier2c_specs()
     actual_ids = [s.study_id for s in specs]
     if actual_ids != manifest.get("study_ids"):
-        raise RuntimeError("Tier 2B study_ids diverge from committed tier2b_manifest.json!")
+        raise RuntimeError("Tier 2C study_ids diverge from committed tier2c_manifest.json!")
     return manifest
 
 
@@ -224,8 +226,13 @@ def _load_tier_specs_and_builder(
         from . import tier2b_locked
 
         return tier2b_locked.get_tier2b_specs(), tier2b_locked.build_tier2b_study, manifest
+    if tier == "tier2c_locked":
+        manifest = verify_tier2c_manifest() if verify_tier2 else None
+        from . import tier2c_locked
+
+        return tier2c_locked.get_tier2c_specs(), tier2c_locked.build_tier2c_study, manifest
     raise ValueError(
-        f"Unknown tier {tier!r}. Expected 'tier1_dev', 'tier2_locked', or 'tier2b_locked'."
+        f"Unknown tier {tier!r}. Expected 'tier1_dev', 'tier2_locked', 'tier2b_locked', or 'tier2c_locked'."
     )
 
 
@@ -309,7 +316,11 @@ def evaluate_estimator(
 
     locked_sha = None
     if manifest is not None:
-        locked_sha = manifest.get("tier2_locked_sha256") or manifest.get("tier2b_locked_sha256")
+        locked_sha = (
+            manifest.get("tier2_locked_sha256")
+            or manifest.get("tier2b_locked_sha256")
+            or manifest.get("tier2c_locked_sha256")
+        )
 
     result: dict[str, Any] = {
         "schema_version": "swarm_bench_v1",
@@ -327,7 +338,9 @@ def evaluate_estimator(
         "per_study": study_rows,
     }
 
-    should_log = (tier in ("tier2_locked", "tier2b_locked")) if record_ledger is None else bool(record_ledger)
+    should_log = (
+        tier in ("tier2_locked", "tier2b_locked", "tier2c_locked")
+    ) if record_ledger is None else bool(record_ledger)
     if should_log:
         git_sha, git_dirty = _git_info()
         m_sum = summary.get(estimator.name, {}).get("overall", {})
@@ -428,7 +441,11 @@ def _load_estimator_from_spec(spec_str: str) -> CausalEstimator:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run swarm_bench_v1 causal evaluation.")
-    parser.add_argument("--tier", choices=("tier1_dev", "tier2_locked", "tier2b_locked"), default="tier1_dev")
+    parser.add_argument(
+        "--tier",
+        choices=("tier1_dev", "tier2_locked", "tier2b_locked", "tier2c_locked"),
+        default="tier1_dev",
+    )
     parser.add_argument("--profile", choices=("fast_dev", "full_dev", "rmst_dev"), default="fast_dev")
     parser.add_argument(
         "--method",
@@ -461,6 +478,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Admin: regenerate tier2b_manifest.json from tier2b_locked.py and exit.",
     )
+    parser.add_argument(
+        "--generate-tier2c-manifest",
+        action="store_true",
+        help="Admin: regenerate tier2c_manifest.json from tier2c_locked.py and exit.",
+    )
     args = parser.parse_args(argv)
 
     if args.generate_tier2_manifest:
@@ -475,6 +497,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(
             f"Generated {TIER2B_MANIFEST_PATH}: n_studies={m['n_studies']}, "
             f"sha256={m['tier2b_locked_sha256']}"
+        )
+        return 0
+    if args.generate_tier2c_manifest:
+        m = generate_tier2c_manifest()
+        print(
+            f"Generated {TIER2C_MANIFEST_PATH}: n_studies={m['n_studies']}, "
+            f"sha256={m['tier2c_locked_sha256']}"
         )
         return 0
 
