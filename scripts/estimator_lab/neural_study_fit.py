@@ -17,7 +17,7 @@ from .confirm_models import digest
 def read(root, parts, shards, valid, device):
     """Validation always consists of the first few shards in each part."""
     cfg = json.loads((root / "setup_0.json").read_text())
-    if cfg["parts"] != parts or not 0 < valid < shards:
+    if cfg["parts"] != parts or not 0 < valid < shards or valid != cfg.get("valid", valid):
         raise ValueError("invalid training plan")
     grouped = [[], []]
     for i in range(parts):
@@ -86,7 +86,19 @@ def train(a):
     a.out.mkdir(exist_ok=False, parents=True)
     begin = time.monotonic()
     data, valid, plan = read(a.root, a.parts, a.shards, a.valid, device)
-    if a.components:
+    if a.joint:
+        if a.components:
+            raise ValueError("choose one joint solve or component updates")
+        from oci.learned_study import coupling
+
+        cfg = coupling.Architecture(
+            steps=a.steps,
+            width=a.width,
+            refine=bool(plan.get("refine", False)),
+            truncate=a.truncate,
+        )
+        net = coupling.Joint(cfg).to(device)
+    elif a.components:
         from oci.learned_study import posterior
 
         cfg = posterior.Architecture(
@@ -102,6 +114,13 @@ def train(a):
             raise ValueError("gradient truncation only applies to the component model")
         cfg = Architecture(a.steps, a.width, a.damping, refine=bool(plan.get("refine", False)))
         net = Learner(cfg).to(device)
+    if a.initial:
+        from oci.learned_study.network import load
+
+        other = load(a.initial)
+        if other.config != cfg:
+            raise ValueError("incompatible starting model")
+        net.load_state_dict(other.state_dict())
     opt = torch.optim.AdamW(net.parameters(), a.rate, weight_decay=0.006)
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=a.epochs, eta_min=a.rate * 0.1)
     weights = torch.tensor(a.loss, dtype=torch.float32, device=device)
@@ -113,6 +132,7 @@ def train(a):
         "config": asdict(cfg),
         "training": settings,
         "trainer": digest(Path(__file__)),
+        "initial": digest(a.initial) if a.initial else None,
     }
     (a.out / "training.json").write_text(json.dumps(source, sort_keys=True, indent=2) + "\n")
     metrics = a.out / "metrics.jsonl"
@@ -187,5 +207,7 @@ if __name__ == "__main__":
     p.add_argument("--rate", type=float, default=0.002)
     p.add_argument("--memory", type=float, default=0.20)
     p.add_argument("--components", type=int, default=0)
+    p.add_argument("--initial", type=Path)
+    p.add_argument("--joint", action="store_true")
     p.add_argument("--truncate", action="store_true")
     train(p.parse_args())

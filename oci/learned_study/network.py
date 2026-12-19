@@ -203,6 +203,9 @@ class Learner(nn.Module):
             b = b + step * update
             gb = gb + step * move
 
+        return self.finish(c, b, gb, n, v, g, u, mu, raw, pool, global_features)
+
+    def finish(self, c, b, gb, n, v, g, u, mu, raw, pool, global_features):
         # Context variables are centered on the mixture of the two arms.
         # Correct each arm mean for its observed covariate composition.
         level = c["level"] - dot(b, mu)
@@ -263,7 +266,11 @@ class Learner(nn.Module):
 def load(path, *, device="cpu"):
     data = torch.load(path, map_location="cpu", weights_only=True)
     with torch.random.fork_rng(devices=[]):
-        if "components" in data["architecture"]:
+        if data["architecture"].get("joint_system"):
+            from . import coupling
+
+            net = coupling.Joint(coupling.Architecture(**data["architecture"]))
+        elif "components" in data["architecture"]:
             from . import posterior
 
             net = posterior.Components(posterior.Architecture(**data["architecture"]))

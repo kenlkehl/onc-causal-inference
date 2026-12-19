@@ -40,9 +40,13 @@ def plan(a):
     }
 
 
-def example(a, index):
-    trial = training_data.make_episode(index, query=a.query)
-    if trial.context.x.shape[1] > a.max_width:
+def example(a, index, source=None, *, held=False):
+    trial = (
+        training_data.make_episode(index, query=a.query)
+        if source is None
+        else source.draw(index, held=held)
+    )
+    if trial is None or trial.context.x.shape[1] > a.max_width:
         return None
     try:
         fit = evidence.prepare(trial.context, device=a.device, refine=a.refine)
@@ -63,6 +67,17 @@ def generate(a):
     ):
         raise ValueError("invalid generation plan")
     cfg = plan(a)
+    source = None
+    if a.histories is not None:
+        from .history_contexts import QUERY
+        from .history_episodes import Source
+
+        if a.query != QUERY or not 0 < a.valid < a.shards or a.max_width < 128:
+            raise ValueError(
+                "history episodes require 1024 responses, width 128 and a validation split"
+            )
+        source = Source(a.histories, a.root)
+        cfg.update(history=source.meta, valid=a.valid)
     a.path.mkdir(exist_ok=True, parents=True)
     meta = a.path / f"setup_{a.part}.json"
     if meta.exists():
@@ -88,7 +103,7 @@ def generate(a):
         while len(data) < a.rows:
             if base - offset > 100 * a.rows * a.parts:
                 raise ValueError("too few supported contexts")
-            out = example(a, base)
+            out = example(a, base, source, held=block < a.valid)
             base += a.parts
             if out is not None:
                 data.append(out)
@@ -131,5 +146,8 @@ if __name__ == "__main__":
     p.add_argument("--max-width", type=int, default=128)
     p.add_argument("--query", type=int, default=1024)
     p.add_argument("--device", default="cuda")
+    p.add_argument("--histories", type=Path)
+    p.add_argument("--root", type=Path, default=Path("lab/rich_arrays"))
+    p.add_argument("--valid", type=int, default=4)
     p.add_argument("--refine", action="store_true")
     generate(p.parse_args())
