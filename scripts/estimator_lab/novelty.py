@@ -49,6 +49,10 @@ def observe(ot, rng, base, delta, a):
     else:
         h = unit = float(rng.choice([270, 730, 1825]))
         k = rng.uniform(0.8, 1.7, size=(1, 2))
+        # Equal scales alone do not give equal restricted means when the
+        # two Weibull shapes differ. Keep the null exactly treatment-free.
+        if not np.any(delta):
+            k[0, 1] = k[0, 0]
         scale = np.exp(np.clip(-0.64 * response + 0.85 * delta, -4.0, 3.0))
         truth = h * scale * gamma(1.0 / k) * gammainc(1.0 / k, (1.0 / scale) ** k) / k
         t = scale[index] * rng.exponential(size=n) ** (1.0 / k.ravel()[a.astype(int)])

@@ -38,6 +38,14 @@ def studies(name, i):
     if name in ("small", "hard", "wide"):
         for spec in designs(i, name):
             yield from panel(**spec)
+    elif name == "clean":
+        from .clean_panel import studies as clean
+
+        yield from clean(i)
+    elif name == "trajectory":
+        from .trajectory_panel import studies as series
+
+        yield from series(i)
     elif name == "cancel":
         from .challenge import nuisance
 
@@ -75,7 +83,9 @@ def predictions(ex, out, triples, digest, method=predict_all):
         with warnings.catch_warnings():
             warnings.simplefilter("error", RuntimeWarning)
             bank = method(ex.study, triples=triples)
-        tmp = file.with_suffix(".tmp")
+        import os
+
+        tmp = file.with_suffix(f".{os.getpid()}.tmp")
         with tmp.open("wb") as f:
             np.savez_compressed(
                 f,
@@ -101,13 +111,15 @@ def predictions(ex, out, triples, digest, method=predict_all):
         )
 
 
-def run(bankdir, name, part, parts, blocks, triples=84, broad=False):
+def run(bankdir, name, part, parts, blocks, triples=84, broad=False, only=None):
     start = time.monotonic()
     _, method, digest = strategy(broad)
     for i in np.random.default_rng(58188).permutation(blocks)[part::parts]:
         folder = bankdir / name / str(i)
         folder.mkdir(exist_ok=True, parents=True)
         for j, ex in enumerate(studies(name, int(i))):
+            if only and (ex.labels["ot"], ex.labels["law"]) != tuple(only):
+                continue
             predictions(ex, folder, triples, digest, method)
             if (j + 1) % 12 == 0:
                 print(name, i, j + 1, round(time.monotonic() - start, 2), flush=True)
@@ -164,12 +176,15 @@ if __name__ == "__main__":
     p.add_argument("--out", type=Path)
     p.add_argument("--triples", type=int, default=84)
     p.add_argument("--weights", nargs="*", default=[])
+    p.add_argument("--only", nargs=2, metavar=("OUTCOME", "LAW"))
     a = p.parse_args()
     if a.root is None:
         a.root = Path("lab/banks2" if a.broad else "lab/banks")
     if a.part is None:
+        if a.only:
+            p.error("--only applies to generation")
         if a.out is None:
             p.error("provide output directory")
         report(a.root, a.panel, a.blocks, a.triples, a.out, a.weights, a.broad)
     else:
-        run(a.root, a.panel, a.part, a.parts, a.blocks, a.triples, a.broad)
+        run(a.root, a.panel, a.part, a.parts, a.blocks, a.triples, a.broad, a.only)

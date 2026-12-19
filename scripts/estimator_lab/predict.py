@@ -15,7 +15,7 @@ from oci.estimator_lab.api import Estimator
 def read(path, *, context, survival):
     seen = set()
     records = []
-    allowed = {"id", "x", "notes"}
+    allowed = {"id", "x", "notes", "streams"}
     required = {"id"}
     if context:
         required.update({"treatment", "y"})
@@ -40,6 +40,11 @@ def read(path, *, context, survival):
                 )
             ):
                 raise ValueError(f"expected dated notes in row {i}")
+            values = row.get("streams")
+            if values is not None and (
+                not isinstance(values, dict) or set(values) != {"days", "values"}
+            ):
+                raise ValueError(f"expected dates and vectors in row {i}")
             records.append(row)
     if not records:
         raise ValueError("empty input")
@@ -62,7 +67,7 @@ def prepare(context, query, endpoint, *, horizon=None, embedded=0):
     }
     if survival:
         inputs.update(event=[v["event"] for v in c], horizon=horizon)
-    for key in ("x", "notes"):
+    for key in ("x", "notes", "streams"):
         present = [key in v for v in c + q]
         if any(present) and not all(present):
             raise ValueError(f"supply {key} consistently or omit it from all rows")
@@ -71,7 +76,7 @@ def prepare(context, query, endpoint, *, horizon=None, embedded=0):
                 raise ValueError("different table widths")
             inputs[key] = [v[key] for v in c]
             inputs["query_" + key] = [v[key] for v in q]
-    if "x" not in inputs and "notes" not in inputs:
+    if not set(inputs).intersection({"x", "notes", "streams"}):
         raise ValueError("no measurements")
     return inputs, [v["id"] for v in q]
 
@@ -83,6 +88,8 @@ def study(a):
     model = Estimator.load(a.model, device=a.device, with_text="notes" in data)
     if a.language_model:
         model = model.with_language_model(a.language_model, device=a.device)
+    if "streams" in data:
+        data["summaries"] = getattr(a, "summaries", ("last",))
     prediction = model.predict(**data, diagnostics=True)
     fields = ("mu0", "mu1", "cate")
     observations = [
@@ -101,10 +108,16 @@ def study(a):
             for name in (
                 "neural_columns",
                 "local_columns",
+                "timing_columns",
                 "semantic_columns",
                 "missing_histories",
                 "missing_query_histories",
             )
+        }
+    if "streams" in data:
+        summary["temporal"] = {
+            k: prediction[k]
+            for k in ("temporal_columns", "missing_streams", "missing_query_streams")
         }
     encoded = json.dumps(summary, allow_nan=False, indent=2) + "\n"
     # Never clobber an existing file or print patient values to stdout.
@@ -124,5 +137,6 @@ if __name__ == "__main__":
     p.add_argument("--horizon", type=float)
     p.add_argument("--embedded", type=int, default=0)
     p.add_argument("--device", default="cpu")
+    p.add_argument("--summaries", nargs="+", choices=["last", "mean", "change"], default=["last"])
     p.add_argument("--language-model", type=Path)
     study(p.parse_args())

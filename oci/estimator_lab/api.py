@@ -56,6 +56,7 @@ class TextReader:
     background: object = None
     local_width: int = 0
     statements: object = None
+    visit_groups: int = 0
 
     def _neural(self, records, present):
         x = np.full((len(records), self.transform.matrix.shape[1]), np.nan)
@@ -94,7 +95,20 @@ class TextReader:
                 ql[b] = right
                 c = np.column_stack([c, cl])
                 q = np.column_stack([q, ql])
+        timing = 0
+        if self.visit_groups and len(a) >= 10:
+            from .visit_topics import VisitTopics
+
+            temporal, context_times = VisitTopics.fit([context[j] for j in a], k=self.visit_groups)
+            timing = context_times.shape[1]
+            tc = np.full((len(c), timing), np.nan)
+            tq = np.full((len(q), timing), np.nan)
+            tc[a] = context_times
+            tq[b] = temporal.transform([query[j] for j in b])
+            c = np.column_stack([c, tc])
+            q = np.column_stack([q, tq])
         stats = {
+            "timing_columns": timing,
             "missing_histories": len(c) - len(a),
             "missing_query_histories": len(q) - len(b),
             "neural_columns": self.transform.matrix.shape[1],
@@ -144,7 +158,10 @@ class Estimator:
         if not isinstance(size, int) or size < 0:
             raise ValueError("invalid local width")
         background = Background.load(artifact(cfg["background"])) if size else None
-        return cls(model, TextReader(enc, transform, background, size))
+        groups = cfg.get("visit_groups", 0)
+        if not isinstance(groups, int) or groups < 0:
+            raise ValueError("invalid topic count")
+        return cls(model, TextReader(enc, transform, background, size, visit_groups=groups))
 
     def with_language_model(
         self, directory, *, device="cpu", batch=96, threshold=0.34, expanded=False
@@ -176,6 +193,9 @@ class Estimator:
         query_x=None,
         notes=None,
         query_notes=None,
+        streams=None,
+        query_streams=None,
+        summaries=("last",),
         event=None,
         horizon=None,
         embedded=0,
@@ -185,17 +205,23 @@ class Estimator:
         Use a 2D table for each group of patients when structured columns
         are available. Text alone requires only notes for both groups. The
         optional embedded count refers to trailing features of the supplied
-        table, and is independent of text learned by this reader.
+        table, and is independent of text learned by this reader. For
+        repeated measurements, supply one dict with "days" and "values"
+        per patient. Common temporal directions are learned on the context
+        alone. Use None for a missing stream.
         """
-        if (x is None) != (query_x is None) or (notes is None) != (query_notes is None):
+        if any(
+            (a is None) != (b is None)
+            for a, b in [(x, query_x), (notes, query_notes), (streams, query_streams)]
+        ):
             raise ValueError("context and query sources differ")
-        if x is None and notes is None:
-            raise ValueError("supply a table, histories, or both")
+        if x is None and notes is None and streams is None:
+            raise ValueError("supply a table, dated histories or repeated measurements")
         n = len(treatment)
         info = {}
         if x is None:
             x = np.empty((n, 0))
-            query_x = np.empty((len(query_notes), 0))
+            query_x = np.empty((len(query_notes if notes is not None else query_streams), 0))
         x = np.asarray(x, dtype=float)
         query_x = np.asarray(query_x, dtype=float)
         if x.ndim != 2 or len(x) != n or query_x.ndim != 2 or x.shape[1] != query_x.shape[1]:
@@ -211,6 +237,22 @@ class Estimator:
             cut = x.shape[1] - embedded
             x = np.column_stack([x[:, :cut], context, x[:, cut:]])
             query_x = np.column_stack([query_x[:, :cut], query, query_x[:, cut:]])
+        if streams is not None:
+            from .temporal import Trajectory
+
+            if len(streams) != n or len(query_streams) != len(query_x):
+                raise ValueError("unaligned temporal measurements")
+            time = Trajectory.fit(streams)
+            left = time.read(streams, summaries=summaries)
+            right = time.read(query_streams, summaries=summaries)
+            cut = x.shape[1] - embedded
+            x = np.column_stack([x[:, :cut], left, x[:, cut:]])
+            query_x = np.column_stack([query_x[:, :cut], right, query_x[:, cut:]])
+            info.update(
+                temporal_columns=left.shape[1],
+                missing_streams=sum(t is None for t in streams),
+                missing_query_streams=sum(t is None for t in query_streams),
+            )
         s = Study(x, treatment, y, query_x, endpoint, event, horizon, embedded)
         return s, info
 

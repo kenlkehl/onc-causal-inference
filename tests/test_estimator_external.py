@@ -88,3 +88,20 @@ def test_chart_laws_on_fake_observations():
             alternative = examples[k + j + 3]
             np.testing.assert_equal(factual[-2], alternative[-2])
             assert factual[0]["obs"] == 0 and alternative[0]["obs"] == 1
+
+
+@pytest.mark.parametrize("outcome", ["binary", "continuous", "rmst"])
+def test_exact_null_on_reworded_development_charts(outcome):
+    from scripts.estimator_lab.novelty import observe
+
+    for i in range(12):
+        rng = np.random.default_rng(599 + i)
+        a = rng.random(100) < 0.5
+        x = rng.normal(size=130)
+        d = np.zeros((len(x), 2))
+        mu, _, _, _, _ = observe(outcome, rng, x, d, a)
+        np.testing.assert_array_equal(mu[:, 1], mu[:, 0])
+        assert np.ptp(mu[:, 0]) > 1.0e-6
+        d[:, 1] = 0.45
+        alternative, _, _, _, _ = observe(outcome, rng, x, d, a)
+        assert np.ptp(alternative[:, 1] - alternative[:, 0]) > 1.0e-6 or outcome == "continuous"

@@ -64,6 +64,7 @@ def build(tmp_path):
         tmp_path / "proj.npz",
         tmp_path / "ref.npz",
         3,
+        visit_groups=2,
     )
 
 
@@ -83,6 +84,7 @@ def test_raw_inference_no_hidden_labels(tmp_path):
     result = reader.predict(**inputs, diagnostics=True)
     assert (
         result["local_columns"] > 0
+        and result["timing_columns"] == 12
         and result["missing_histories"] == result["missing_query_histories"] == 1
     )
     assert result["cate"].shape == (len(q),)
