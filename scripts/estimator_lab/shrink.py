@@ -19,19 +19,29 @@ from oci.estimator_lab.network import channel_weights, load
 from .fit import load as data_blocks
 
 
-def apply_scale(model, scale):
+def apply_scale(model, scale, *, residual=False):
     if (
         str(model["format"]) != "arm_mixer_v2"
         or str(model.get("shrinkage", "free")) not in ("informed", "free")
         or "evidence_scale" in model
     ):
         raise ValueError("expected an unregularized or information-augmented v2 model")
-    if not np.isfinite(scale) or not 0 <= scale <= 4:
+    scale = np.asarray(scale)
+    if (
+        scale.shape not in [(), (3,)]
+        or not np.isfinite(scale).all()
+        or scale.min() < 0
+        or scale.max() > 4
+    ):
         raise ValueError("invalid scale")
-    return {**model, "evidence_scale": np.asarray(scale, dtype=np.float64)}
+    return {
+        **model,
+        "evidence_scale": np.asarray(scale, dtype=np.float64),
+        "residual_check": np.asarray(residual),
+    }
 
 
-def compare(x, info, w, g, c, grid):
+def compare(x, info, w, g, c, grid, *, residual=False):
     # Deviation from study mean eliminates all intercept coordinates.
     k = w.shape[-1]
     g = g[:, 1, 0, k:, k:] - g[:, 1, 1, k:, k:]
@@ -39,7 +49,7 @@ def compare(x, info, w, g, c, grid):
     g = (g + g.transpose(0, 2, 1)) / 2.0
     risk = []
     for scale in grid:
-        mult = information.attenuation(x, scale=scale)
+        mult = information.attenuation(x, scale=scale, residual=residual)
         u = w[:, 3] * mult
         u[:, 2] += 1.0 - u.sum(1)
         quadratic = np.einsum("bi,bij,bj->b", u, g, u)
@@ -101,7 +111,9 @@ def run(a):
         data = inputs(a.file, a.primary, a.supplement)
         z = data["features"]
         w = np.stack([channel_weights(row, model) for row in z])
-        results = compare(z, data["info"], w, data["gram"], data["rhs"], scale_grid)
+        results = compare(
+            z, data["info"], w, data["gram"], data["rhs"], scale_grid, residual=a.residual
+        )
         for tag, values in results.items():
             print(
                 tag,
@@ -112,17 +124,21 @@ def run(a):
             )
         a.report.write_text(
             json.dumps(
-                {"grid": scale_grid, "model": original, "results": results},
+                {"grid": scale_grid, "model": original, "results": results, "residual": a.residual},
                 indent=2,
                 allow_nan=False,
             )
             + "\n"
         )
-    for weight in a.scales:
-        out = a.file.with_name(a.file.stem + f"_s{round(weight * 100)}.npz")
+    for weight in a.scales + a.by_endpoint:
+        suffix = "_".join(str(round(k * 100)) for k in np.atleast_1d(weight))
+        label = "r" if a.residual else "s"
+        out = a.file.with_name(a.file.stem + f"_{label}{suffix}.npz")
         if out.exists():
             raise FileExistsError(out)
-        np.savez_compressed(out, **apply_scale(model, weight), parent_sha256=original)
+        np.savez_compressed(
+            out, **apply_scale(model, weight, residual=a.residual), parent_sha256=original
+        )
         print(out, hashlib.sha256(out.read_bytes()).hexdigest(), flush=True)
 
 
@@ -133,4 +149,6 @@ if __name__ == "__main__":
     p.add_argument("--supplement", type=Path, default=Path("lab/support"))
     p.add_argument("--scales", nargs="+", type=float, default=[])
     p.add_argument("--report", type=Path)
+    p.add_argument("--residual", action="store_true")
+    p.add_argument("--by-endpoint", action="append", type=float, nargs=3, default=[])
     run(p.parse_args())

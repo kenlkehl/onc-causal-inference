@@ -1,0 +1,115 @@
+"""Apply an exported reader to actual note strings on the reserved split.
+
+No outcome, assignment or documented measurement file is opened here. The
+clinical identifiers are only for alignment, split control and reproducible
+subsampling. Do not version the resulting patient matrices.
+"""
+
+import argparse
+import hashlib
+import json
+import time
+from pathlib import Path
+
+import numpy as np
+
+from oci.estimator_lab.api import Estimator
+
+from .chart_check import N, records, rng
+from .coverage import remove_summary
+from .text_inputs import read_records
+
+
+def load_notes(root, corpus, i, short=False):
+    key, ids = records(root, i)
+    lookup = json.loads((root / "train" / "patient_ids.json").read_text())
+    notes = {}
+    for j, group in read_records(corpus, key, lookup, ids):
+        items = remove_summary(group)
+        if short:
+            order = rng(i, 5153, j).permutation(len(items))
+            items = [items[q] for q in np.sort(order[: max(1, round(len(order) / 4))])]
+        notes[j] = items
+    return key, ids, [notes[j] for j in ids]
+
+
+def encode(model, histories, name):
+    ctx, qry, stats = model.reader.read(histories[:N], histories[N:])
+    x = np.vstack([ctx, qry])
+    neural = stats["neural_columns"]
+    out = {name: x}
+    if name == "text":
+        out["neural"] = x[:, :neural]
+    return out, stats
+
+
+def build(a):
+    if a.device.startswith("cuda"):
+        import torch
+
+        torch.cuda.set_per_process_memory_fraction(0.18)
+    model = Estimator.load(a.bundle, device="cpu")
+    digest = hashlib.sha256((a.bundle / "model.json").read_bytes()).hexdigest()
+    if a.encoder:
+        model = model.with_language_model(
+            a.encoder, device=a.device, batch=a.batch, threshold=a.threshold, expanded=a.expanded
+        )
+    for i in a.groups:
+        start = time.monotonic()
+        if i >= 0 and not a.frozen:
+            raise ValueError("use a negative index for software tests")
+        if i >= 0 and digest != a.frozen:
+            raise ValueError("expected the frozen bundle")
+        key, ids, histories = load_notes(a.root, a.corpus, i, short=a.short)
+        out = a.out / key
+        out.mkdir(parents=True, exist_ok=True)
+        label = a.label or ("semantic" if a.encoder else ("short" if a.short else "text"))
+        file = out / (label + ".npz")
+        if file.exists():
+            raise FileExistsError(file)
+        print(key, len(histories), label, "read", round(time.monotonic() - start, 1), flush=True)
+        data, stats = encode(model, histories, label)
+        if a.check:
+            if i >= 0:
+                raise ValueError("dry run only")
+            once = model.reader.read(histories[:N], histories[N : N + 1])
+            gap = np.max(abs(data[label][N] - once[1][0]))
+            print(key, "singleton maximum difference", gap, flush=True)
+            np.testing.assert_allclose(once[0], data[label][:N], atol=1.0e-6)
+            np.testing.assert_allclose(once[1][0], data[label][N], atol=1.0e-6)
+        tmp = file.with_suffix(".tmp")
+        with tmp.open("wb") as f:
+            np.savez_compressed(f, rows=ids, **data)
+        tmp.replace(file)
+        info = {
+            "sha256": hashlib.sha256(file.read_bytes()).hexdigest(),
+            "bundle_sha256": digest,
+            "stats": stats,
+            "mode": label,
+            "short": a.short,
+            "language_model": bool(a.encoder),
+            "expanded": a.expanded,
+            "threshold": a.threshold,
+        }
+        file.with_suffix(".json").write_text(json.dumps(info, sort_keys=True) + "\n")
+        print(key, label, stats, round(time.monotonic() - start, 1), flush=True)
+        del histories
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("bundle", type=Path)
+    p.add_argument("groups", type=int, nargs="+")
+    p.add_argument("--root", type=Path, default=Path("lab/rich_arrays"))
+    p.add_argument("--corpus", type=Path, default=Path("lab/text"))
+    p.add_argument("--out", type=Path, default=Path("lab/confirm_features"))
+    p.add_argument("--encoder", type=Path)
+    p.add_argument("--threshold", type=float, default=0.34)
+    p.add_argument("--expanded", action="store_true")
+    p.add_argument("--device", default="cpu")
+    p.add_argument("--batch", type=int, default=96)
+    p.add_argument("--label")
+    p.add_argument("--short", action="store_true")
+    p.add_argument("--check", action="store_true")
+    p.add_argument("--frozen")
+    build(p.parse_args())

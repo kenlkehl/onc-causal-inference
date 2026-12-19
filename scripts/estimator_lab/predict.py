@@ -1,0 +1,128 @@
+"""Run an experimental two-arm study from JSON Lines, with local weights.
+
+Read only pretreatment measurements for the new patients. Protect both
+the inputs and the predictions as sensitive data when using real records.
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+
+from oci.estimator_lab.api import Estimator
+
+
+def read(path, *, context, survival):
+    seen = set()
+    records = []
+    allowed = {"id", "x", "notes"}
+    required = {"id"}
+    if context:
+        required.update({"treatment", "y"})
+        if survival:
+            required.add("event")
+    with path.open() as f:
+        for i, line in enumerate(f, 1):
+            row = json.loads(line)
+            if not isinstance(row, dict) or not required <= row.keys() <= required | allowed:
+                raise ValueError(f"unexpected or missing fields in row {i}")
+            key = row["id"]
+            if not isinstance(key, str) or not key.strip() or key in seen:
+                raise ValueError(f"need a unique nonempty string ID in row {i}")
+            seen.add(key)
+            if "x" in row and (not isinstance(row["x"], list) or not row["x"]):
+                raise ValueError(f"expected a nonempty list of table entries in row {i}")
+            history = row.get("notes")
+            if history is not None and (
+                not isinstance(history, list)
+                or any(
+                    not isinstance(n, dict) or set(n) != {"day_from_index", "text"} for n in history
+                )
+            ):
+                raise ValueError(f"expected dated notes in row {i}")
+            records.append(row)
+    if not records:
+        raise ValueError("empty input")
+    return records, seen
+
+
+def prepare(context, query, endpoint, *, horizon=None, embedded=0):
+    survival = endpoint == "rmst"
+    c, known = read(context, context=True, survival=survival)
+    q, new = read(query, context=False, survival=survival)
+    if not known.isdisjoint(new):
+        raise ValueError("overlapping patient IDs")
+    if survival != (horizon is not None):
+        raise ValueError("specify a horizon for survival only")
+    inputs = {
+        "treatment": [v["treatment"] for v in c],
+        "y": [v["y"] for v in c],
+        "endpoint": endpoint,
+        "embedded": embedded,
+    }
+    if survival:
+        inputs.update(event=[v["event"] for v in c], horizon=horizon)
+    for key in ("x", "notes"):
+        present = [key in v for v in c + q]
+        if any(present) and not all(present):
+            raise ValueError(f"supply {key} consistently or omit it from all rows")
+        if all(present):
+            if key == "x" and len({len(v["x"]) for v in c + q}) > 1:
+                raise ValueError("different table widths")
+            inputs[key] = [v[key] for v in c]
+            inputs["query_" + key] = [v[key] for v in q]
+    if "x" not in inputs and "notes" not in inputs:
+        raise ValueError("no measurements")
+    return inputs, [v["id"] for v in q]
+
+
+def study(a):
+    if a.out.exists():
+        raise FileExistsError(a.out)
+    data, ids = prepare(a.context, a.query, a.endpoint, horizon=a.horizon, embedded=a.embedded)
+    model = Estimator.load(a.model, device=a.device, with_text="notes" in data)
+    if a.language_model:
+        model = model.with_language_model(a.language_model, device=a.device)
+    prediction = model.predict(**data, diagnostics=True)
+    fields = ("mu0", "mu1", "cate")
+    observations = [
+        {"id": key, **{k: float(prediction[k][i]) for k in fields}} for i, key in enumerate(ids)
+    ]
+    summary = {
+        "endpoint": a.endpoint,
+        "horizon": a.horizon,
+        "context_by_arm": prediction["context_by_arm"],
+        "ate": prediction["ate"],
+        "patients": observations,
+    }
+    if "notes" in data:
+        summary["text"] = {
+            name: prediction[name]
+            for name in (
+                "neural_columns",
+                "local_columns",
+                "semantic_columns",
+                "missing_histories",
+                "missing_query_histories",
+            )
+        }
+    encoded = json.dumps(summary, allow_nan=False, indent=2) + "\n"
+    # Never clobber an existing file or print patient values to stdout.
+    fd = os.open(a.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as out:
+        out.write(encoded)
+    print(f"Saved predictions for {len(ids)} patients.")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("model", type=Path)
+    p.add_argument("context", type=Path)
+    p.add_argument("query", type=Path)
+    p.add_argument("out", type=Path)
+    p.add_argument("--endpoint", required=True, choices=["binary", "continuous", "rmst"])
+    p.add_argument("--horizon", type=float)
+    p.add_argument("--embedded", type=int, default=0)
+    p.add_argument("--device", default="cpu")
+    p.add_argument("--language-model", type=Path)
+    study(p.parse_args())

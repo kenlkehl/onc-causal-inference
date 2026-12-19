@@ -29,21 +29,37 @@ def diagnostics(x):
     return shape, bar
 
 
-def attenuation(features, scale=1.0, power=4.0):
+def attenuation(features, scale=1.0, power=4.0, *, residual=False):
     """Keep common effects, change only patient-level deviations.
 
     A value of zero for scale disables the regularizer. The limiting
     common response can still vary on an absolute risk difference scale.
     """
-    if not np.isfinite(scale) or scale < 0 or not 0 < power <= 8:
+    scale = np.asarray(scale, dtype=float)
+    if (
+        scale.shape not in [(), (3,)]
+        or not np.isfinite(scale).all()
+        or np.any(scale < 0)
+        or not 0 < power <= 8
+    ):
         raise ValueError("invalid shrinkage")
     z, bar = diagnostics(features)
-    multiplier = np.ones_like(z)
-    if scale == 0:
-        return multiplier
+    if scale.shape == (3,):
+        flags = features[..., :3]
+        if not np.isin(flags, [0, 1]).all() or not np.all(flags.sum(-1) == 1):
+            raise ValueError("expected endpoint indicators")
+        scale = flags @ scale
     evidence = (z / bar[..., None]) ** power
+    penalty = np.asarray(scale**power)[..., None]
+    q = np.divide(evidence, penalty + evidence, out=np.ones_like(evidence), where=penalty > 0)
+    if residual:
+        # Large dispersion in the residual learner can be a second
+        # reason to preserve variation. This does not test agreement
+        # of the signs and provides no guarantee of a true effect.
+        q = 1.0 - (1.0 - q) * (1.0 - q[..., 8:9])
+    multiplier = np.ones_like(z)
     idx = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13]
-    multiplier[..., idx] = (evidence / (scale**power + evidence))[..., idx]
+    multiplier[..., idx] = q[..., idx]
     return multiplier
 
 
