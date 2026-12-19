@@ -63,6 +63,25 @@ Use twelve new draws of all 37 studies with no tuning between draws. The [replic
 
 Estimate the paired changes on the same patients and resample complete repetitions with replacement 4,000 times. Recalculate root errors and ratios after aggregation in each draw. The 2.5th and 97.5th percentiles reflect Monte Carlo variability only. With twelve repetitions the limits are approximate. There are 444 simulated studies under this plan, including 72 with histories. No estimator is trained across these studies.
 
+## What happened on the 444 new studies?
+
+**The primary blend made little difference overall.** When the study included histories it could make some predictions worse. Retain the frozen estimator. These are findings about the estimator and historical chart processing in this public comparison. The newer text and numeric readers have a [separate evaluation](pfn_estimator_transport_2026-12-19.md).
+
+Each entry gives the original estimate followed by the blend on identical patients. Errors are RMSE in percentage points of risk or units of the context outcome SD. Gain is the percent reduction in within-study treatment effect MSE relative to a constant effect.
+
+| Outcome and inputs | Studies | CATE | ATE | Arm mean | Arm calibration | Gain |
+|---|---:|---:|---:|---:|---:|---:|
+| Binary, all | 324 | 7.708 / 7.682 | 2.730 / 2.730 | 7.458 / 7.451 | 3.093 / 3.079 | 36.98 / 37.44 |
+| Binary, with histories | 36 | 11.394 / 11.390 | 2.665 / 2.666 | 9.170 / 9.169 | 3.651 / 3.698 | 32.33 / 32.38 |
+| Continuous, all | 120 | .159 / .159 | .051 / .051 | .152 / .152 | .050 / .050 | 86.83 / 86.82 |
+| Continuous, with histories | 36 | .174 / .181 | .049 / .049 | .181 / .183 | .055 / .057 | 86.13 / 84.87 |
+
+Across the twelve repetitions, the blend lowered overall binary CATE error in nine. Its aggregate change was −0.025 points with a paired resampling range of −0.078 to +0.036. The overall continuous change was less than .0001 SD with a range of −.0031 to +.0034. These are the 2.5th and 97.5th percentiles of 4,000 paired bootstrap draws of whole repetitions. They address only simulation variability for these 37 study designs, with just twelve independent repetitions. Error on either arm can move in a different direction from error in benefit.
+
+In the smaller group with histories, binary arm calibration error went up in all twelve repetitions. The aggregate increase was .046 points. Continuous CATE error went up .0071 SD. Six designs contributed to this subset. This is a warning against choosing a method from the aggregate alone.
+
+Taking only the alternative gave binary and continuous CATE errors of 8.61 points and .251 SD. Allowing unconstrained slopes gave .154 SD on continuous responses in the exploratory joint fit, with higher binary error of 7.78 points. These extra comparisons do not establish a general selection rule.
+
 ## Reproduction
 
 Use the same frozen bundle and [factual input arrays](pfn_estimator_information_2026-12-19.md).
