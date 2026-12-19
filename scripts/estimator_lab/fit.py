@@ -9,20 +9,30 @@ import numpy as np
 import torch
 from torch import nn
 
-from oci.estimator_lab.experts import NAMES
-from oci.estimator_lab.network import channel_weights
-
-from .factual import fingerprint
+from oci.estimator_lab.network import channel_weights, predictors
 
 
-def load(root, max_examples):
+def configuration(broad):
+    if broad:
+        from .broad_factual import fingerprint
+
+        mode = "arm_mixer_v2"
+    else:
+        from .factual import fingerprint
+
+        mode = "arm_mixer_v1"
+    names, _ = predictors(mode)
+    return mode, names, fingerprint()
+
+
+def load(root, max_examples, broad=False):
     blocks = []
-    expected = fingerprint()
+    _, names, expected = configuration(broad)
     for path in sorted(root.glob("block_*.npz")):
         if int(path.stem.split("_")[1]) >= max_examples:
             continue
         with np.load(path, allow_pickle=False) as d:
-            if str(d["digest"]) != expected or tuple(d["names"]) != NAMES:
+            if str(d["digest"]) != expected or tuple(d["names"]) != names:
                 raise ValueError("training code or prediction order mismatch")
             blocks.append({k: d[k] for k in ("index", "features", "gram", "rhs", "info")})
     if not blocks:
@@ -34,14 +44,14 @@ def load(root, max_examples):
 
 
 def score(w, g, c):
-    w = w.reshape(-1, 2, 2 * len(NAMES))
+    w = w.reshape(-1, 2, 2 * w.shape[-1])
     # Midpoint and contrast errors, separately for individual and average.
     # Unknown label-only constants cancel in comparisons and optimization.
     return torch.einsum("bdj,bdkj->bdk", w, torch.einsum("bdklj,bdl->bdkj", g, w) - 2.0 * c)
 
 
 def gate(z, net):
-    return net(z).view(-1, 4, len(NAMES)).softmax(-1)
+    return net(z).view(len(z), 4, -1).softmax(-1)
 
 
 def fit(features, g, c, train, valid, weights, seed, hidden, epochs):
@@ -51,7 +61,7 @@ def fit(features, g, c, train, valid, weights, seed, hidden, epochs):
     for k in hidden:
         pieces.extend([nn.Linear(p, k), nn.Tanh(), nn.Dropout(0.15)])
         p = k
-    pieces.append(nn.Linear(p, 4 * len(NAMES)))
+    pieces.append(nn.Linear(p, 2 * g.shape[-1]))
     model = nn.Sequential(*pieces)
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.008, weight_decay=0.04)
     best = float("inf")
@@ -92,9 +102,13 @@ def train(
     epochs=125,
     loss=(1.0, 0.45, 1.0, 0.8),
     architectures=((), (24,), (40, 20)),
+    broad=False,
 ):
     torch.set_num_threads(1)
-    data = load(root, n)
+    mode, names, digest = configuration(broad)
+    data = load(root, n, broad)
+    if len(loss) != 4 or min(loss) < 0 or not np.isfinite(loss).all() or sum(loss) == 0:
+        raise ValueError("expected four finite nonnegative loss weights with a positive total")
     flags = np.random.default_rng(7102).random(n) < 0.18
     train = torch.from_numpy(np.flatnonzero(~flags))
     valid = torch.from_numpy(np.flatnonzero(flags))
@@ -107,19 +121,21 @@ def train(
     weights = torch.tensor(loss, dtype=g.dtype).reshape(2, 2)
     info = data["info"]
     params = {
-        "names": np.asarray(NAMES),
-        "format": "arm_mixer_v1",
-        "digest": fingerprint(),
+        "names": np.asarray(names),
+        "format": mode,
+        "digest": digest,
         "center": center,
         "sd": sd,
         "episodes": n,
     }
     records = []
     with torch.no_grad():
-        wf = torch.eye(len(NAMES))[:, None, None, :].expand(-1, len(valid), 4, -1)
+        wf = torch.eye(len(names))[:, None, None, :].expand(-1, len(valid), 4, -1)
         ref = score(wf[3], g[valid], c[valid])
         report = {
             "samples": n,
+            "version": mode,
+            "digest": digest,
             "train": len(train),
             "validation": len(valid),
             "unsupported": int(np.sum(info[:, -1] == 0)),
@@ -143,7 +159,7 @@ def train(
             return val
 
         report["experts"] = [
-            show(name, score(wf[k], g[valid], c[valid])) for k, name in enumerate(NAMES)
+            show(name, score(wf[k], g[valid], c[valid])) for k, name in enumerate(names)
         ]
     all_weights = []
     for shape in architectures:
@@ -188,5 +204,6 @@ if __name__ == "__main__":
     p.add_argument("--seeds", type=int, default=3)
     p.add_argument("--epochs", type=int, default=125)
     p.add_argument("--loss", type=float, nargs=4, default=[1.0, 0.45, 1.0, 0.8])
+    p.add_argument("--broad", action="store_true")
     a = p.parse_args()
-    train(a.root, a.out, a.count, a.seeds, a.epochs, a.loss)
+    train(a.root, a.out, a.count, a.seeds, a.epochs, a.loss, broad=a.broad)

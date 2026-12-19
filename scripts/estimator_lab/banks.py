@@ -12,13 +12,26 @@ from pathlib import Path
 
 import numpy as np
 
-from oci.estimator_lab.experts import NAMES, Predictions, predict_all
+from oci.estimator_lab.experts import Predictions, predict_all
 from oci.estimator_lab.network import channel_weights, combine, load
 
 from .development import designs, panel
-from .factual import fingerprint as implementation
 from .metrics import fingerprint, score
 from .public import examples
+
+
+def strategy(broad):
+    if broad:
+        from oci.estimator_lab.adaptive import NAMES as names
+        from oci.estimator_lab.adaptive import candidates as method
+
+        from .broad_factual import fingerprint as digest
+    else:
+        from oci.estimator_lab.experts import NAMES as names
+        from oci.estimator_lab.experts import predict_all as method
+
+        from .factual import fingerprint as digest
+    return names, method, digest()
 
 
 def studies(name, i):
@@ -33,14 +46,14 @@ def studies(name, i):
         yield from examples(name, i)
 
 
-def predictions(ex, out, triples, digest):
+def predictions(ex, out, triples, digest, method=predict_all):
     # Store each study separately for interruption recovery.
     key = fingerprint(ex)
     file = out / (key + ".npz")
     if not file.exists():
         with warnings.catch_warnings():
             warnings.simplefilter("error", RuntimeWarning)
-            bank = predict_all(ex.study, triples=triples)
+            bank = method(ex.study, triples=triples)
         tmp = file.with_suffix(".tmp")
         with tmp.open("wb") as f:
             np.savez_compressed(
@@ -67,22 +80,31 @@ def predictions(ex, out, triples, digest):
         )
 
 
-def run(bankdir, name, part, parts, blocks, triples=84):
+def run(bankdir, name, part, parts, blocks, triples=84, broad=False):
     start = time.monotonic()
-    digest = implementation()
+    _, method, digest = strategy(broad)
     for i in np.random.default_rng(58188).permutation(blocks)[part::parts]:
         folder = bankdir / name / str(i)
         folder.mkdir(exist_ok=True, parents=True)
         for j, ex in enumerate(studies(name, int(i))):
-            predictions(ex, folder, triples, digest)
+            predictions(ex, folder, triples, digest, method)
             if (j + 1) % 12 == 0:
                 print(name, i, j + 1, round(time.monotonic() - start, 2), flush=True)
         print("done", name, i, round(time.monotonic() - start, 2), flush=True)
 
 
-def report(bankdir, name, blocks, triples, out, paths):
+def report(bankdir, name, blocks, triples, out, paths, broad=False):
     networks = {Path(path).stem: load(path) for path in paths}
-    digest = implementation()
+    names, method, digest = strategy(broad)
+    if (
+        len(networks) != len(paths)
+        or set(networks).intersection(names)
+        or any(
+            str(model["digest"]) != digest or tuple(model["names"]) != names
+            for model in networks.values()
+        )
+    ):
+        raise ValueError("duplicate, incompatible or stale weights")
     out.mkdir(exist_ok=True, parents=True)
     for i in range(blocks):
         folder = bankdir / name / str(i)
@@ -94,10 +116,10 @@ def report(bankdir, name, blocks, triples, out, paths):
             for ex in studies(name, i):
                 if not (folder / (fingerprint(ex) + ".npz")).exists():
                     raise ValueError("missing study")
-                bank = predictions(ex, folder, triples, digest)
+                bank = predictions(ex, folder, triples, digest, method)
                 w = {k: channel_weights(bank.features, model) for k, model in networks.items()}
                 outputs = {k: combine(ex.study, bank, wt) for k, wt in w.items()}
-                outputs.update({k: bank.output[:, :, b] for b, k in enumerate(NAMES)})
+                outputs.update({k: bank.output[:, :, b] for b, k in enumerate(names)})
                 result = {k: score(pred, ex) for k, pred in outputs.items()}
                 row = {
                     "labels": ex.labels,
@@ -115,15 +137,18 @@ if __name__ == "__main__":
     p.add_argument("part", type=int, nargs="?")
     p.add_argument("--parts", type=int, default=2)
     p.add_argument("--blocks", type=int, default=24)
-    p.add_argument("--root", type=Path, default=Path("lab/banks"))
+    p.add_argument("--root", type=Path)
+    p.add_argument("--broad", action="store_true")
     p.add_argument("--panel", default="clinical")
     p.add_argument("--out", type=Path)
     p.add_argument("--triples", type=int, default=84)
     p.add_argument("--weights", nargs="*", default=[])
     a = p.parse_args()
+    if a.root is None:
+        a.root = Path("lab/banks2" if a.broad else "lab/banks")
     if a.part is None:
         if a.out is None:
             p.error("provide output directory")
-        report(a.root, a.panel, a.blocks, a.triples, a.out, a.weights)
+        report(a.root, a.panel, a.blocks, a.triples, a.out, a.weights, a.broad)
     else:
-        run(a.root, a.panel, a.part, a.parts, a.blocks, a.triples)
+        run(a.root, a.panel, a.part, a.parts, a.blocks, a.triples, a.broad)

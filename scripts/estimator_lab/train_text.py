@@ -31,7 +31,7 @@ def blocks(root, lex, training):
 
 
 @torch.no_grad()
-def inputs(net, rows, args):
+def inputs(net, rows, args, *, number_mask=False):
     device = net.center.device
     extra = args.ssl > 0 or args.reconstruct > 0
     channels = 3 if extra else 1
@@ -59,9 +59,12 @@ def inputs(net, rows, args):
     sd = (ss / n - mean.square()).clamp_min(1.0e-4).sqrt()
     net.center.copy_(mean)
     net.scale.copy_(sd)
+    if number_mask:
+        offset = len(net.vocab.words) + net.vocab.recent
+        present = (out[:, :, offset:-4:5] > 0).contiguous()
     for t in out.split(512):
         t.copy_(net.standardize(t))
-    return out
+    return (out, present) if number_mask else out
 
 
 def train(opts):

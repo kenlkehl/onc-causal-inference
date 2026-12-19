@@ -121,6 +121,38 @@ def studies(name, i):
             "repeat_1.2_96_logcosh",
         )
         values = learned(key, raw, cols, [(encoder, False, False) for encoder in encoders])
+    elif name == "notes_mix":
+        encoders = (
+            "raw64_tasks_mixture",
+            "raw64_words_mixture",
+            "lex_aux_tasks_mixture",
+            "pure64ssl_words_mixture",
+        )
+        values = learned(key, raw, cols, [(encoder, False, False) for encoder in encoders])
+    elif name == "notes_denoise":
+        encoders = (
+            "denoise64_words_logcosh",
+            "denoise64_words_fourth",
+            "plain96_words_logcosh",
+            "plain96_words_fourth",
+        )
+        values = learned(key, raw, cols, [(encoder, False, False) for encoder in encoders])
+    elif name == "notes_next":
+        values = {
+            k: v for k, v in views(notes, events, raw, cols).items() if k in {"table", "documented"}
+        }
+        values.update(
+            learned(
+                key,
+                raw,
+                cols,
+                [
+                    (e, f, False)
+                    for e in ("raw64_tasks_fourth", "denoise64_words_logcosh")
+                    for f in (False, True)
+                ],
+            )
+        )
     else:
         raise ValueError("use the separate assessment protocol after freezing weights")
 
