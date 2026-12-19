@@ -1,0 +1,29 @@
+# Additional clinical-text comparison on new synthetic patients
+
+**Question.** Can a learned reader find information about individual treatment benefit in a cancer population it has never trained on? Clinical features, the intervention and outcome of the new patients, and the data-generating formula are unavailable to the reader. A downstream estimator uses the representations, observed treatment and one observed outcome in the context. The [comparator](../research_models/study_effects/README.md) also uses dates and content of the supplied histories.
+
+## Design fixed before generating outcomes
+
+Use eight more synthetic training cohorts. These particular patients are disjoint from the other development panels, reader training, the [frozen comparison](pfn_estimator_confirmation_2026-12-18.md) and the project's sealed evaluation. The cancers occur in development and the writers and chart generator are familiar. This comparison tests new patients and new treatment mechanisms within those constraints.
+
+| Cohorts | Context patients per cohort | New patients per cohort |
+|---|---:|---:|
+| breast_q03, breast_q05, liver_q03, lung_q04, lung_q05, rectum_q01, rectum_q05, testis_q01 | 1,200 | 288 |
+
+Use the same pre-index notes in each comparison. Remove the repeated structured summary from all charts. The primary and alternative learned readers will be selected on the existing development data and identified before scoring. The original reader and a separate comparison using the recorded table receive the same treatment estimator. A fifth comparator assigns everyone the two marginal estimates for the arms. It uses arm means for complete outcomes and arm-specific Kaplan–Meier areas for RMST. The covariates of the structured comparator are supplied in random column order without roles, clinical names or signed effects. It can have information absent from text.
+
+### Patient outcomes
+
+Each cohort supplies 30 synthetic scenarios. Within a scenario all methods see the same observational sample. For each of five effect laws, generate binary, continuous and survival endpoints with either randomized or confounded treatment assignment. The paired assignment experiments share both true conditional means, treatment uniforms and outcome random draws. The same context and query patients recur, so the 240 scenarios give eight patient groups across five cancers. We report paired results and variation across cohorts. Treating all 240 scenarios as independent replications would overstate precision.
+
+- Draw a bounded nonlinear baseline from general and local measurements, with varying average risk, scale and coefficients. The treatment difference is either zero, constant and nonzero, a single measurement, a product of two measurements or a product of three. Components can be thresholds or saturating curves. Single terms alternate between common and cancer-specific measurements. The products allow correlation among factors and can have marginal signals.
+- Define the two target means directly on the outcome scale as the baseline plus or minus half the difference. The effect and baseline have a joint range constraint to keep probabilities and restricted means feasible. This construction bounds the interaction order of each additive term on the clinical scale. The constant effect remains constant even when baseline risk varies.
+- Use a Bernoulli draw for binary outcomes. For continuous outcomes apply a common shift and scale to both means and add heavy-tailed, heteroskedastic noise. Report continuous errors in units of the study's reference noise multiplier.
+- For survival vary the horizon from one to five years. The event time is a mixture. Early failures have mean 0.08 of the horizon. In the late group 70% survive through the horizon, and otherwise fail at an average of 0.8 of it. That group's expected restricted fraction is 0.94. If a patient's target fraction is $m$, the mixing probability for the late group is $(m-0.08)/0.86$. This yields exactly $m$ with no shared hazard assumption. Arm-specific beta concentrations vary the shapes. Independent arm-specific exponential censoring allows differential follow-up while retaining support. The estimator sees time, event status and horizon. Results use percentage points of the horizon.
+- In randomized scenarios one treatment probability is drawn per study. In observational scenarios a nonlinear selection process uses recorded variables including risk predictors. The propensity has bounds of 0.055 and 0.945. Even within those bounds a learned reader can miss relevant information. Residual confounding remains possible.
+
+We evaluate patient effect RMSE, average effect RMSE for the query population, conditional arm RMSE and calibration of each arm. The personalization gain is the reduction in the sum of centered effect errors relative to assigning the same effect to everyone. A useful gain can coexist with bias in the cohort average. A zero or constant effect has no variation to explain. We instead examine the spread of predicted effects in those scenarios. The evaluation targets condition on the simulator's recorded measurements. Losing information when writing the notes contributes to error even with a perfect reader.
+
+## Separation of roles
+
+[Extraction](../scripts/estimator_lab/extra_histories.py) verifies row separation, produces encoded histories and stores the original reader's outputs. It does not open the recorded clinical variables. [Scoring](../scripts/estimator_lab/extra_panel.py) first freezes the complete input features, model identity and evaluation code. Only after that does the [simulator](../scripts/estimator_lab/extra_studies.py) create treatments and outcomes. The estimator receives a factual Study object. Protocol digests detect changes and support reproducibility. They do not create a blinded data enclave.
