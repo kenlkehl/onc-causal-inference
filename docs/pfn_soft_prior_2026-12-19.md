@@ -93,3 +93,23 @@ dest=lab/reader_work/directional
 python -m scripts.estimator_lab.directional_panel "$dest" {0..5}
 python -m scripts.estimator_lab.directional_panel "$dest" {0..5} --report
 ~~~
+
+## Directional results
+
+All 90 development trials used the same patient observations, learned chart representation and reference fit. Errors below use percentage points for binary outcomes, multiples of the noise scale for continuous outcomes and percentage of the horizon for RMST. Gain measures the reduction in mean squared error around each study's mean effect. Grouped calibration measures the root mean squared difference between predicted and true arm means within groups formed using only predictions.
+
+| Outcome | Updated direction | CATE error | Average error | Gain | Arm error | Control calibration | Treated calibration |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Binary | None | 7.001 | 1.998 | 27.0% | 10.224 | 2.302 | 2.146 |
+| | Three factors | 7.001 | 1.998 | 27.0% | 10.224 | 2.305 | 2.146 |
+| | All orders | 6.978 | 2.001 | 27.5% | 10.221 | 2.291 | 2.142 |
+| Continuous | None | .228 | .063 | 44.6% | .464 | .082 | .079 |
+| | Three factors | .222 | .064 | 47.6% | .463 | .082 | .079 |
+| | All orders | .217 | .062 | 49.8% | .462 | .082 | .079 |
+| RMST | None | 7.559 | 1.636 | 46.0% | 9.092 | 2.354 | 2.365 |
+| | Three factors | 7.487 | 1.640 | 47.0% | 9.081 | 2.328 | 2.383 |
+| | All orders | 7.474 | 1.647 | 47.3% | 9.079 | 2.296 | 2.362 |
+
+Restricting the change to a single three-factor direction raised the gain for the mixed three-factor effects from 4.0% to 19.2% on continuous outcomes and 7.1% to 12.4% on RMST. It preserved the original gain for the single finding within 0.04 percentage points on each endpoint. The corresponding binary result stayed near −0.8%. The average weight assigned to a three-factor correction in those binary studies was .002, compared with .148 and .173 on continuous and RMST studies.
+
+Updating along the forecast across all orders had the lowest aggregate CATE error. It improved continuous and RMST error in five of six populations each. Leaving out any one population preserved both changes. Binary error improved in three of six and the change ranged from −.042 to +.030 percentage points when leaving out each population. There is little evidence yet that the approach solves the binary cases, improves estimation of the study mean or consistently improves calibration. Test it in the [separate transfer analysis](pfn_adjustment_transfer_2026-12-19.md).

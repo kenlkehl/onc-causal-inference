@@ -1,0 +1,32 @@
+# Can the estimator use the information in each representation?
+
+December 19, 2026 · Exploratory analysis on previously simulated development populations
+
+A treatment-effect forecast can fail by estimating the wrong average effect, by missing differences between patients, or by introducing spurious differences. An arm forecast can also be poorly calibrated in both groups in a way that cancels in their difference. This comparison tests two ways to change the estimator while leaving all readings of the chart fixed.
+
+## What each variation changes
+
+The [reference](../oci/estimator_lab/network.py) combines 14 regression and adjustment methods. All alternatives are computed from the same factual study as the reference. None receives the randomization flag, site or disease, list of causal features, simulator parameters, counterfactuals or query outcomes. The same query shuffle hides population membership from the estimator.
+
+* **Direction** changes the estimated differences along the direction suggested by the [all-orders product search](pfn_soft_prior_2026-12-19.md). It protects variation orthogonal to that direction and approximately preserves the level of each treatment arm. The primary endpoint for this intervention is error in the centered treatment effect.
+* **Joint half** moves the average of each predicted treatment outcome across the context patients halfway to a [separate balancing estimate](pfn_common_factor_search_2026-12-19.md). Fit the balance features and nuisance regressions on other folds. Candidate inputs include one-, two- and three-factor terms that predict both observed treatment and observed response. Apply the same shift to the query patients, respecting the bounds. The primary endpoint is error in the average effect. An improvement in the study population need not carry over to a different patient mix.
+* **Combined** applies direction then joint half. Also include updates restricted to three factors for the contrast, a half shift using the older adjustment, and a full shift using the new adjustment. These distinguish the consequences of changing the search from those of changing the degree of shrinkage.
+
+The [implementation](../scripts/estimator_lab/study_updates.py) uses the context subjects for the calibration step, without requiring the case mix of the prediction batch to resemble the training study. A weighted estimate can have residual confounding and can also be noisy. The factor of one half is a heuristic for sharing that risk across estimators.
+
+## Design
+
+Repeat the [population transfer comparison](pfn_cohort_transfer_results_2026-12-19.md). Two views use the same people, treatment assignments and observed outcomes. One contains the learned note reader and the time-series measurements. The other contains the original 70 documented fields with permuted columns. The second tests whether the procedure is adequate given access to the relevant measurements. It makes no claim that those measurements are recoverable from every chart.
+
+Use all six populations, two repetitions, eight mechanisms, two treatment policies and three outcomes. For each of the resulting 576 studies predict both an internal sample and a second population with the same underlying mechanism. Count the study as the unit of scoring and retain the paired design. Report the external query as the main result. Check the internal sample, each population and changes on omission of each population. Report arm errors, grouped calibration, overall and centered treatment-effect error, error in the mean difference, and spurious spread under no effect. Study counts do not imply 576 independent populations.
+
+The [driver](../scripts/estimator_lab/update_transfer.py) checks every score of the unmodified reference against the original archive. The original design and all new estimators are identified by checksums. Saved forecasts contain only the estimated conditional means. The case labels used in the tables are stored separately. This analysis informs the choice of candidates for a later check on [reserved patients](pfn_reserved_histories_2026-12-19.md). These six cohorts have already been used for diagnosis.
+
+~~~bash
+out=lab/reader_work/updates
+key=$(python -m scripts.estimator_lab.update_transfer "$out")
+python -m scripts.estimator_lab.update_transfer "$out" --frozen "$key" --indices {0..5}
+python -m scripts.estimator_lab.update_transfer "$out" --frozen "$key" --report "$out/summary"
+~~~
+
+Local GPU evaluation lock `2cef68b703416e6a832e0f14f9e4ab4a80d5843e730a21a316648f81516f3d68`.

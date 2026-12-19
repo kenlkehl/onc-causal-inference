@@ -50,3 +50,35 @@ key=$(python -m scripts.estimator_lab.joint_factors "$out")
 python -m scripts.estimator_lab.joint_factors "$out" --frozen "$key" --indices {0..5}
 python -m scripts.estimator_lab.joint_factors "$out" --frozen "$key" --report "$out/summary"
 ~~~
+
+## What changed
+
+**Search for joint drivers of treatment and prognosis when constructing the adjustment.** The same 96 designs per endpoint were observed under two policies. With selection into treatment, changing both the regression and the balance features had the lowest average-effect error in all six comparisons below. This finding applies to estimation of the mean for the **study subjects**. It does not establish that shifting patient predictions or transporting the study mean to another cohort works.
+
+The entries are root mean squared errors. Binary and RMST results are percentage points of risk and of horizon respectively. Continuous outcomes are in units of the simulated noise scale. Both means the neural text representation and separate dated series. Documented means the 70 underlying measurements in permuted order. The input view is fixed along each row.
+
+| Outcome | Measurements | Pair | More balance features | Refit | Refit and balance | Arm mean error, pair → both changes |
+|---|---|---:|---:|---:|---:|---:|
+| Binary | Both | 4.13 | 3.74 | 3.73 | 3.66 | 2.38 → 2.16 |
+| | Documented | 3.92 | 2.93 | 2.81 | 2.76 | 2.29 → 1.79 |
+| Continuous | Both | .157 | .135 | .134 | .132 | .084 → .072 |
+| | Documented | .148 | .099 | .086 | .084 | .079 → .049 |
+| RMST | Both | 3.81 | 3.33 | 3.38 | 3.28 | 2.13 → 1.88 |
+| | Documented | 3.72 | 2.65 | 2.45 | 2.41 | 2.10 → 1.54 |
+
+When omitting each of the six cancer families in turn, the average-effect error fell by .37–.54 points for binary outcomes with both learned inputs and 1.00–1.33 points for the documented fields. Improvement held under every omission for continuous and RMST outcomes too. These are sensitivity checks on six populations.
+
+The most informative cases had three variables influencing treatment and prognosis **together**. There were 34 such designs. Decompose the error as in the [previous analysis](pfn_balance_error_2026-12-19.md). These are root mean squares of the total and its components. The two components can be correlated.
+
+| Outcome | Measurements | Average effect error | Imbalance component | Residual noise component |
+|---|---|---:|---:|---:|
+| Binary | Both | 5.14 → 4.11 | 5.06 → 4.08 | 2.27 → 2.37 |
+| | Documented | 5.09 → 2.74 | 5.07 → 2.52 | 2.25 → 2.34 |
+| Continuous | Both | .230 → .182 | .211 → .165 | .055 → .054 |
+| | Documented | .230 → .116 | .211 → .100 | .055 → .055 |
+| RMST | Both | 5.51 → 4.53 | 5.05 → 3.98 | 1.61 → 1.60 |
+| | Documented | 5.61 → 3.29 | 5.06 → 2.47 | 1.77 → 1.85 |
+
+Residual confounding remains substantial even with all documented measurements. Its reduction was larger with those measurements. Error under randomization increased slightly on binary outcomes with both learned inputs (2.19 → 2.21) and with documented measurements (2.22 → 2.26). The mean ratio of effective to actual sample size across the randomized cases fell from .987 to .986. Average-effect error fell by at most .003 on continuous outcomes and .010 on RMST. Searching for shared factors can transfer noise when none exist.
+
+The existing hybrid already includes some three-way searches. A [separate comparison](pfn_adjustment_transfer_2026-12-19.md) uses that full estimator and the external query population as reference.
