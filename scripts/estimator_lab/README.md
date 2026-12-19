@@ -60,6 +60,14 @@ Each patient receives `mu0`, `mu1` and `cate = mu1 - mu0`. The separate `ate` is
 
 The output includes arm sizes and counts of learned features and missing histories. It is created with private permissions and will not replace an existing file. Both inputs and outputs can be sensitive. Keep them in an appropriate local research environment. Use trusted weights. The loader checks component digests against the local manifest, which provides a consistency check for the files.
 
+### Reordering the same data
+
+Some fits split patients into folds and search over subsets of measurements. Changing the file order can change an estimate. To make repeated analyses comparable, use the same complete context and stable arbitrary identifiers. Add `--order-repeats 4` for a more expensive check, or call `model.predict(..., context_ids=ids, order_repeats=4, diagnostics=True)`. This sorts the context by a digest of the identifier before feature learning. The identifier is excluded from predictors. The procedure then sorts columns by their context values within each modality, makes four independent shuffles of rows and columns using fixed seeds and averages both arm predictions. It leaves the query order unchanged. If two columns agree for all context patients but disagree in a query patient, their tie can still matter. The diagnostics include the number of ties and the RMS and maximum standard deviations of patient effects over these orders. These describe algorithmic variability. Sampling error and uncertainty about confounding require separate analyses.
+
+For any fixed patient and target, the average of the squared errors over shuffles equals the squared error of the averaged prediction plus the variance across shuffles (using the number of shuffles as denominator). This identity holds for each arm, the difference and its study average. Averaging can remove some variability across orders even when every shuffle shares the same bias. The default uses a single fit in the supplied order.
+
+### Optional text readers
+
 The default learns features from anonymous language patterns, numbers and note dates. No vocabulary of clinical traits is required. The following experimental options address different measurement problems.
 
 * With a local sentence model, add `--group-phrases` for alternative ways of saying the same thing. The model learns which phrases may indicate different states of one measurement from context co-occurrence. See the [wording study](../../docs/pfn_estimator_synonyms_2026-12-18.md).

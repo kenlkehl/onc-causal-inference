@@ -177,6 +177,42 @@ def test_optional_report_factors_context_only(tmp_path):
         base.with_report_factors(tmp_path / "missing")
 
 
+def test_full_order_average_preserves_predictand_and_ignores_input_order(tmp_path):
+    model = build(tmp_path)
+    rng = np.random.default_rng(981763)
+    n = 124
+    x = rng.normal(size=(n, 6))
+    q = rng.normal(size=(10, 6))
+    ids = [f"patient-{j}" for j in range(n)]
+    y = rng.binomial(1, 0.47, n)
+    a = rng.binomial(1, 0.48, n)
+
+    def fit(ix, k, z, repeats=3):
+        return model.predict(
+            treatment=a[ix],
+            y=y[ix],
+            x=x[ix][:, k],
+            query_x=z[:, k],
+            endpoint="binary",
+            order_repeats=repeats,
+            context_ids=[ids[j] for j in ix],
+            diagnostics=True,
+        )
+
+    standard = fit(np.arange(n), np.arange(6), q)
+    reverse = fit(rng.permutation(n), rng.permutation(6), q)
+    one = fit(rng.permutation(n), rng.permutation(6), q[:1])
+    assert standard["tied_context_columns"] == 0 and standard["order_repeats"] == 3
+    assert standard["order_cate_max_sd"] >= standard["order_cate_rms_sd"] >= 0
+    for key in ("mu0", "mu1", "cate"):
+        np.testing.assert_allclose(standard[key], reverse[key], rtol=1.0e-10, atol=1.0e-10)
+        np.testing.assert_allclose(one[key], standard[key][:1], atol=1.0e-8)
+    np.testing.assert_allclose(standard["mu1"] - standard["mu0"], standard["cate"])
+    np.testing.assert_allclose(standard["ate"], standard["cate"].mean())
+    with pytest.raises(ValueError, match="2 to"):
+        fit(np.arange(n), np.arange(6), q, 1)
+
+
 def test_horizon_support(tmp_path):
     reader = build(tmp_path)
     a = np.arange(30) % 2

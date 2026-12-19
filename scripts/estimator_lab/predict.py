@@ -51,7 +51,7 @@ def read(path, *, context, survival):
     return records, seen
 
 
-def prepare(context, query, endpoint, *, horizon=None, embedded=0):
+def prepare(context, query, endpoint, *, horizon=None, embedded=0, order_repeats=None):
     survival = endpoint == "rmst"
     c, known = read(context, context=True, survival=survival)
     q, new = read(query, context=False, survival=survival)
@@ -65,6 +65,8 @@ def prepare(context, query, endpoint, *, horizon=None, embedded=0):
         "endpoint": endpoint,
         "embedded": embedded,
     }
+    if order_repeats is not None:
+        inputs.update(context_ids=[v["id"] for v in c], order_repeats=order_repeats)
     if survival:
         inputs.update(event=[v["event"] for v in c], horizon=horizon)
     for key in ("x", "notes", "streams"):
@@ -84,7 +86,14 @@ def prepare(context, query, endpoint, *, horizon=None, embedded=0):
 def study(a):
     if a.out.exists():
         raise FileExistsError(a.out)
-    data, ids = prepare(a.context, a.query, a.endpoint, horizon=a.horizon, embedded=a.embedded)
+    data, ids = prepare(
+        a.context,
+        a.query,
+        a.endpoint,
+        horizon=a.horizon,
+        embedded=a.embedded,
+        order_repeats=getattr(a, "order_repeats", None),
+    )
     model = Estimator.load(a.model, device=a.device, with_text="notes" in data)
     if getattr(a, "word_factors", False):
         model = model.with_word_factors()
@@ -111,6 +120,17 @@ def study(a):
         "ate": prediction["ate"],
         "patients": observations,
     }
+    if "order_repeats" in prediction:
+        summary["order_sensitivity"] = {
+            key: prediction[key]
+            for key in (
+                "order_repeats",
+                "tied_context_columns",
+                "order_cate_rms_sd",
+                "order_cate_max_sd",
+                "order_ate_sd",
+            )
+        }
     if "notes" in data:
         summary["text"] = {
             name: prediction[name]
@@ -147,6 +167,9 @@ if __name__ == "__main__":
     p.add_argument("--horizon", type=float)
     p.add_argument("--embedded", type=int, default=0)
     p.add_argument("--device", default="cpu")
+    p.add_argument(
+        "--order-repeats", type=int, help="average over 2 to 128 shuffles using stable context IDs"
+    )
     p.add_argument("--summaries", nargs="+", choices=["last", "mean", "change"], default=["last"])
     p.add_argument("--language-model", type=Path)
     group = p.add_mutually_exclusive_group()

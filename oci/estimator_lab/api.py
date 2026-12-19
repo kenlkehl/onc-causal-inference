@@ -353,7 +353,7 @@ class Estimator:
         s = Study(x, treatment, y, query_x, endpoint, event, horizon, embedded)
         return s, info
 
-    def predict(self, *, diagnostics=False, **inputs):
+    def predict(self, *, diagnostics=False, order_repeats=None, context_ids=None, **inputs):
         """Return conditional means under 0 and 1, their difference, and its mean.
 
         The result targets the supplied query cohort. A larger estimate may
@@ -361,8 +361,17 @@ class Estimator:
         interpretation requires exchangeability, overlap and consistency,
         plus assumptions about censoring for restricted survival time.
         """
-        s, info = self.study(**inputs)
-        pred = network.predict(s, self.model, diagnostics=diagnostics)
+        if order_repeats is not None:
+            from .arrangement import average, prepare
+
+            inputs = prepare(inputs, context_ids)
+            s, info = self.study(**inputs)
+            pred = average(s, self.model, order_repeats, diagnostics=diagnostics)
+        else:
+            if context_ids is not None:
+                raise ValueError("context_ids is used only with order_repeats")
+            s, info = self.study(**inputs)
+            pred = network.predict(s, self.model, diagnostics=diagnostics)
         if diagnostics:
             pred.update(info)
             pred["context_by_arm"] = [int(np.sum(s.a == v)) for v in (0, 1)]
