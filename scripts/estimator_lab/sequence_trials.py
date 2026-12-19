@@ -21,6 +21,7 @@ from oci.note_learning.full_text import (
     batches,
 )
 from oci.note_learning.records import Histories
+from oci.note_learning.relative import packs, paired_arms, variation, within_risk
 from oci.note_learning.response import labels, objective
 
 from .raw_histories import read_tokenizer, split
@@ -98,17 +99,25 @@ def population(a):
         "valid_sha": digest(rows[va]),
         "ref_sha": digest(rows[r]),
     }
-    return info, data, tr, va, y
+    site = np.repeat(np.arange(len(docs)), [d.n for d in docs])
+    return info, data, tr, va, y, a_all[j], site
 
 
-def epoch(a, model, store, sizes, order, target, optimizer=None, limit=None):
+def epoch(
+    a, model, store, sizes, order, target, assigned, site, optimizer=None, limit=None, seed=0
+):
     train = optimizer is not None
     model.train(train)
     sums = torch.zeros(2, device=store.device)
     start = time.monotonic()
     total = 0
     tokens = 0
-    for j, ix in enumerate(batches(order, sizes, patients=a.batch, tiles=a.tiles)):
+    if train and a.relative:
+        chunks = packs(order, site, a.batch, seed=seed)
+    else:
+        chunks = batches(order, sizes, patients=a.batch, tiles=a.tiles)
+    held, seen = [], []
+    for j, ix in enumerate(chunks):
         if limit and j >= limit:
             break
         b = store.pack(ix, a.length)
@@ -119,9 +128,16 @@ def epoch(a, model, store, sizes, order, target, optimizer=None, limit=None):
                 store.device.type, dtype=torch.bfloat16, enabled=store.device.type == "cuda"
             ):
                 output = model(b, limit=a.tiles)
-            cost, parts = objective(
-                output, target.index_select(0, torch.as_tensor(ix, device=store.device)), a.effect
-            )
+            loc = torch.as_tensor(ix, device=store.device)
+            z = target.index_select(0, loc)
+            if train and a.relative:
+                cost = paired_arms(output, z, assigned.index_select(0, loc))
+                parts = variation(output.detach(), z)
+            else:
+                cost, parts = objective(output, z, a.effect)
+            if not train:
+                held.append(output)
+                seen.append(ix)
             if train:
                 cost.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -146,6 +162,20 @@ def epoch(a, model, store, sizes, order, target, optimizer=None, limit=None):
                 flush=True,
             )
     values = (sums / total).cpu().numpy()
+    if not train:
+        rows = np.concatenate(seen)
+        selected = site[rows]
+        if not a.pilot or np.unique(selected, return_counts=True)[1].min() > 1:
+            dev = within_risk(
+                torch.cat(held),
+                target.index_select(0, torch.as_tensor(rows, device=store.device)),
+                selected,
+            )
+            print("within", *np.round(dev.cpu().numpy(), 6), flush=True)
+            if a.relative:
+                values = dev.cpu().numpy()
+        elif a.relative:
+            raise ValueError("pilot needs at least two held patients in each included group")
     if not np.isfinite(values).all():
         raise FloatingPointError("nonfinite epoch")
     return values
@@ -180,7 +210,10 @@ def run(a):
         torch.cuda.set_per_process_memory_fraction(0.40)
         if not torch.cuda.is_bf16_supported():
             raise ValueError("need bfloat16 training")
-    info, data, tr, va, y = population(a)
+    info, data, tr, va, y, treatment, site = population(a)
+    assigned = torch.as_tensor(treatment, device=device)
+    if a.relative and a.effect != 0.25:
+        raise ValueError("paired randomization objective implies a contrast weight of 1/4")
     print("loaded", info, round(time.monotonic() - start, 1), flush=True)
     a.out.mkdir(exist_ok=False, parents=True)
     config = Architecture(info["vocab"], a.dim, a.width, a.dropout)
@@ -207,11 +240,31 @@ def run(a):
     )
     for i in range(a.epochs + 1):
         if i > 0:
-            losses = epoch(a, model, store, sizes, rng.permutation(tr), target, opt, limit=a.pilot)
+            losses = epoch(
+                a,
+                model,
+                store,
+                sizes,
+                rng.permutation(tr),
+                target,
+                assigned,
+                site,
+                opt,
+                limit=a.pilot,
+                seed=a.seed + i,
+            )
             print("train", i, *np.round(losses, 6), flush=True)
             schedule.step()
         valid = epoch(
-            a, model, store, sizes, va, target, limit=(a.pilot // 4 + 1 if a.pilot else None)
+            a,
+            model,
+            store,
+            sizes,
+            va,
+            target,
+            assigned,
+            site,
+            limit=(a.pilot // 4 + 1 if a.pilot else None),
         )
         risk = valid[0] + a.effect * valid[1]
         print(
@@ -237,6 +290,11 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("out", type=Path)
     p.add_argument("--indices", nargs="+", type=int)
+    p.add_argument(
+        "--relative",
+        action="store_true",
+        help="use randomized same-arm pairs, requires --effect 0.25",
+    )
     p.add_argument("--data", type=Path, default=Path("lab/raw_notes"))
     p.add_argument("--trials", type=Path, default=Path("lab/chart_tasks/facts.npz"))
     p.add_argument("--root", type=Path, default=Path("lab/rich_arrays"))
