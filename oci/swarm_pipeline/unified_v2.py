@@ -1679,7 +1679,7 @@ def _lofo_stack_and_gate_cate(
     cands_oof: dict[str, np.ndarray], cands_q_folds: dict[str, np.ndarray],
     cands_tr_folds: dict[str, list[np.ndarray]], W_res: np.ndarray, R_res: np.ndarray,
     w_prec: np.ndarray, phi_dr: np.ndarray, ate_s: float, ess_ate: float,
-    folds: np.ndarray, *, is_bounded: bool,
+    folds: np.ndarray, *, is_bounded: bool, gate_calibration: str = "v2",
 ) -> dict[str, Any]:
     """TRUE nested LOFO-CV CATE stacking + Multiplicity-Protected Leverage-ESS Gate (eqs. 1.6-1.8)."""
     del phi_dr  # Pure orthogonal R-loss inside LOFO avoids IPW variance perturbations
@@ -1746,7 +1746,13 @@ def _lofo_stack_and_gate_cate(
     m_gate = max(m_eff, math.sqrt(float(K_lib)))
 
     u_hon = W_res * d_hon
-    s_i = w_prec * r_const * u_hon
+    if gate_calibration == "v2.1" and not is_bounded:
+        med_r = float(np.median(r_const))
+        mad_s = max(_MAD_TO_SD * float(np.median(np.abs(r_const - med_r))), 1e-6)
+        r_gate = np.clip(r_const, -3.0 * mad_s, 3.0 * mad_s)
+    else:
+        r_gate = r_const
+    s_i = w_prec * r_gate * u_hon
     s_c = s_i - float(np.mean(s_i))
     s2s, wu2s, bag_deatten = float(np.sum(s_c * s_c)), float(np.sum(w_prec * u_hon * u_hon)), 1.0
     if s2s <= 1e-16 or wu2s <= 1e-12 or float(np.std(d_hon)) <= 1e-8:
@@ -1755,7 +1761,8 @@ def _lofo_stack_and_gate_cate(
         t_het = float(np.sum(s_i)) / math.sqrt(s2s)
         u2s = float(np.sum(u_hon * u_hon))
         nu_het = max(4.0, min((u2s * u2s) / max(float(np.sum(u_hon**4)), 1e-18), ess_ate))
-        c_mult = (nu_het / (nu_het - 2.0)) * (1.0 + 2.0 * math.log(1.0 + m_gate))
+        c_log = 0.5 if gate_calibration == "v2.1" else 2.0
+        c_mult = (nu_het / (nu_het - 2.0)) * (1.0 + c_log * math.log(1.0 + m_gate))
         if t_het > 0.0 and (t_het * t_het) > c_mult:
             js_shrink = float(np.clip(1.0 - c_mult / (t_het * t_het), 0.0, 1.0))
             max_sd = 0.45 if is_bounded else max(2.5 * _robust_spread(r_const), 1.5)
@@ -1903,10 +1910,15 @@ class UnifiedCausalPipelineV2:
     def __init__(
         self, *, n_folds: int = 5, use_neural_text: bool = True, note_embedder: Any | None = None,
         neural_device: str = "auto", rmst_n_bins: int = 20, cf_trees: int = 120,
+        gate_calibration: str = "v2", include_t_learner: bool = False,
     ) -> None:
+        if gate_calibration not in ("v2", "v2.1"):
+            raise ValueError(f"Unsupported gate_calibration={gate_calibration!r}; expected 'v2' or 'v2.1'.")
         self.n_folds, self.use_neural_text = max(2, int(n_folds)), bool(use_neural_text)
         self.note_embedder, self.neural_device = note_embedder, str(neural_device)
         self.rmst_n_bins, self.cf_trees = max(8, int(rmst_n_bins)), max(40, int(cf_trees))
+        self.gate_calibration = str(gate_calibration)
+        self.include_t_learner = bool(include_t_learner)
         self._cached_embedder: Any | None = None
 
     def _resolve_note_embedder(self, study: FactualStudy) -> Any | None:
@@ -2093,6 +2105,8 @@ class UnifiedCausalPipelineV2:
                         pass
             else:
                 _reg("huber_r", k, va, *_fit_huber_r_learner(fwl_r, bf_tr, bf_va, bf_q, W_tr, R_tr, in_f))
+            if self.include_t_learner:
+                _reg("t_plug_stack", k, va, mu1_oof[tr] - mu0_oof[tr], mu1_oof[va] - mu0_oof[va], mu1_qf[k] - mu0_qf[k])
         return c_oof, c_qf, c_tf
 
     def _fit_pooled_midpoint(
@@ -2244,7 +2258,10 @@ class UnifiedCausalPipelineV2:
         c_oof, c_qf, c_tf = self._fit_cate_experts(A, Y_s, e_co, e_qf, mu0_oof, mu1_oof, mu0_qf, mu1_qf, m_co, ate_res["phi_i"], disjoint_preds, fold_blocks, outcome_type=ot, seed=seed)
         wp_c = (1.0 / np.clip(m_co * (1.0 - m_co), 0.025, 0.25)) if is_bin else np.ones(n)
         wp_c /= max(float(np.mean(wp_c)), 1e-12)
-        cate_res = _lofo_stack_and_gate_cate(c_oof, c_qf, c_tf, A - e_co, Y_s - m_co, wp_c, ate_res["phi_i"], ate_s, ess_ate, folds, is_bounded=is_bnd)
+        cate_res = _lofo_stack_and_gate_cate(
+            c_oof, c_qf, c_tf, A - e_co, Y_s - m_co, wp_c, ate_res["phi_i"], ate_s, ess_ate,
+            folds, is_bounded=is_bnd, gate_calibration=self.gate_calibration,
+        )
         gamma_eb, d_lofo, d_q = cate_res["gamma_eb"], cate_res["delta_lofo"], cate_res["delta_q"]
 
         b_oof, b_q = self._fit_pooled_midpoint(A, Y_s, mu0_oof, mu1_oof, mu0_q, mu1_q, ate_s, gamma_eb, cate_res["delta_tr_folds"], d_lofo, fold_blocks, folds, outcome_type=ot, seed=seed)
@@ -2263,5 +2280,41 @@ class UnifiedCausalPipelineV2:
                 "t_het": cate_res["t_het"], "m_gate": cate_res["m_gate"], "nu_het": cate_res["nu_het"],
                 "gamma_eb": gamma_eb, "gamma_star": gamma_star, "bag_deatten": cate_res["bag_deatten"],
                 "cate_weights": cate_res["weights"], "neural_text_active": embedder is not None,
+                **({"gate_calibration": self.gate_calibration} if self.gate_calibration != "v2" else {}),
+                **({"include_t_learner": True} if self.include_t_learner else {}),
             },
+        )
+
+
+class UnifiedCausalPipelineV21(UnifiedCausalPipelineV2):
+    """V2.1 Specificity-Power Calibrated Pipeline (nested-LOFO c_0 + MAD-winsorized continuous gate)."""
+
+    name: str = "unified_causal_pipeline_v2_1"
+
+    def __init__(
+        self, *, n_folds: int = 5, use_neural_text: bool = True, note_embedder: Any | None = None,
+        neural_device: str = "auto", rmst_n_bins: int = 20, cf_trees: int = 120,
+        gate_calibration: str = "v2.1", include_t_learner: bool = False,
+    ) -> None:
+        super().__init__(
+            n_folds=n_folds, use_neural_text=use_neural_text, note_embedder=note_embedder,
+            neural_device=neural_device, rmst_n_bins=rmst_n_bins, cf_trees=cf_trees,
+            gate_calibration=gate_calibration, include_t_learner=include_t_learner,
+        )
+
+
+class UnifiedCausalPipelineV22(UnifiedCausalPipelineV21):
+    """V2.2 Pipeline: V2.1 gate calibration + zero-extra-compute fold-centered stacked T-learner expert."""
+
+    name: str = "unified_causal_pipeline_v2_2"
+
+    def __init__(
+        self, *, n_folds: int = 5, use_neural_text: bool = True, note_embedder: Any | None = None,
+        neural_device: str = "auto", rmst_n_bins: int = 20, cf_trees: int = 120,
+        gate_calibration: str = "v2.1", include_t_learner: bool = True,
+    ) -> None:
+        super().__init__(
+            n_folds=n_folds, use_neural_text=use_neural_text, note_embedder=note_embedder,
+            neural_device=neural_device, rmst_n_bins=rmst_n_bins, cf_trees=cf_trees,
+            gate_calibration=gate_calibration, include_t_learner=include_t_learner,
         )
