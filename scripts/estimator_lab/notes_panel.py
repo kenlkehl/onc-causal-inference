@@ -1,0 +1,126 @@
+"""New factual studies on histories from Stream C training cancers only.
+
+No component fits the transformation on a scored disease family. The
+recorded covariates supply the counterfactual scoring definition. A model
+receives only the measurements for its specified view.
+"""
+
+from pathlib import Path
+
+import numpy as np
+from scipy.special import expit
+
+from oci.estimator_lab.study import ENDPOINTS, Study
+
+from .development import Example
+from .history import CHECK, DEVELOP, cohorts
+
+# Fixed across patients, populations and mechanisms, including those in which
+# several (or all) of these variables play no role.
+BASIC = ("age", "male", "ecog", "creatinine", "hemoglobin", "albumin", "platelets", "diabetes")
+VIEWS = ("table", "text", "history", "combined", "documented")
+LAWS = ("null", "constant", "response", "selection", "temporal")
+
+
+def load(i, split, root=Path("lab/rich_arrays"), features=Path("lab/history")):
+    if split not in ("notes_develop", "notes_check"):
+        raise ValueError("unrecognized partition")
+    meta, _, _, groups = cohorts(root)
+    check = split == "notes_check"
+    key = (CHECK if check else DEVELOP)[i]
+    rows = groups[key]
+    notes = np.load(features / "note_projection.npy", mmap_mode="r")[rows].copy()
+    events = np.load(features / "event_projection.npy", mmap_mode="r")[rows].copy()
+    recorded = np.load(root / "train" / "documented.fp64.npy", mmap_mode="r")[rows, :70].copy()
+    cols = meta["documented_columns"][:70]
+    return key, notes, events, recorded, cols
+
+
+def views(notes, events, raw, cols):
+    table = raw[:, [cols.index(k) for k in BASIC]]
+    fusion = (notes + events) / 2.0
+    return {
+        "table": (table, 0),
+        "text": (notes, 32),
+        "history": (fusion, 32),
+        "combined": (np.column_stack([table, fusion]), 32),
+        "documented": (raw, 0),
+    }
+
+
+def studies(name, i):
+    if name != "notes_develop":
+        raise ValueError("use the separate assessment protocol after freezing weights")
+    key, notes, events, raw, cols = load(i, name)
+    values = views(notes, events, raw, cols)
+
+    def r(k):
+        return raw[:, cols.index(k)]
+
+    n = 4096
+    q = 512
+
+    def centered(x):
+        return np.clip((x - x.mean()) / max(x.std(), 1.0e-5), -2.5, 2.5)
+
+    age = centered(r("age"))
+    f = centered(np.log1p(r("frailty_count")))
+    kidney = centered(np.log(r("creatinine").clip(0.1)))
+    call = centered(np.log1p(r("triage_call_count_90")))
+    trend = centered(r("weight_change_180"))
+    social = centered(r("ses_barrier_score"))
+    perf = centered(r("ecog"))
+    alb = centered(r("albumin"))
+    risk = 0.46 * perf - 0.45 * alb + 0.41 * f - 0.29 * trend + 0.37 * call
+    selection = 0.35 * age + 0.44 * perf - 0.4 * alb + 0.45 * social + 0.6 * call - 0.55 * trend
+    for j, law in enumerate(LAWS):
+        rng = np.random.default_rng([72552, i, j])
+        patients = rng.permutation(len(notes))[: n + q]
+        c, k = patients[:n], patients[n:]
+        signal = 2 * np.tanh(0.47 * centered(perf * kidney))
+        obs = law != "response"
+        contrast = 0.0 * risk
+        if law == "constant":
+            contrast += rng.choice([-1, 1]) * rng.uniform(0.4, 1.1)
+        if law in ("response", "selection"):
+            contrast += 0.17 + signal * rng.uniform(0.6, 1.25)
+        if law == "temporal":
+            contrast += 0.28 + 0.95 * np.tanh(trend * call * social)
+        a = rng.random(n) < expit(rng.uniform(-0.8, 0.8) + (selection[c] if obs else 0.0))
+        wi = range(n), a.astype(int)
+        eta = risk[:, None] + rng.uniform(-1.2, 1.2)
+        delta = contrast[:, None] * (np.arange(2) - rng.uniform(0.0, 1.0))
+        for endpoint in ENDPOINTS:
+            event = horizon = None
+            unit = 1.0
+            if endpoint == "binary":
+                arms = expit(eta + delta)
+                y = rng.random(n) < arms[c][wi]
+            elif endpoint == "continuous":
+                unit = rng.uniform(1.0, 4.0)
+                arms = 12.0 + unit * (eta + 0.6 * delta)
+                y = arms[c][wi] + unit * rng.normal(size=n)
+            else:
+                unit = horizon = 730.0
+                scale = np.exp(-0.6 * eta + delta)
+                arms = horizon * scale * (-np.expm1(-1.0 / scale))
+                time = rng.exponential(scale=scale[c][wi])
+                stop = np.minimum(1.0, rng.exponential(scale=np.where(a, 1.9, 3.2)))
+                y = horizon * np.minimum(time, stop)
+                event = time <= stop
+            if not np.isfinite(arms).all():
+                raise ValueError("missing generator values")
+            for view, (x, embedded) in values.items():
+                info = {
+                    "ot": endpoint,
+                    "law": law,
+                    "obs": int(obs),
+                    "view": view,
+                    "seed": i,
+                    "cohort": key,
+                    "n": n,
+                    "p": x.shape[1],
+                }
+                yield Example(
+                    Study(x[c], a, y, x[k], endpoint, event, horizon, embedded), arms[k], unit, info
+                )

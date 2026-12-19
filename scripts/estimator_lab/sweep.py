@@ -30,6 +30,14 @@ def candidate(study, version):
         from oci.estimator_lab.projections import variants as project
 
         return project(study)
+    if version == "pursuit":
+        from oci.estimator_lab.pursuit import variants as pursue
+
+        return pursue(study)
+    if version == "joint":
+        from oci.estimator_lab.joint import variants as joint
+
+        return joint(study)
     raise ValueError(version)
 
 
@@ -67,7 +75,7 @@ def run(index, parts, blocks, out, size, version, ot):
         count = 0
         with tmp.open("w") as dest:
             for design in designs(i, size):
-                if version == "direction" and design["view"] == "raw":
+                if version in ("direction", "pursuit") and design["view"] == "raw":
                     continue
                 for ex in panel(**design, ot=ot):
                     result = evaluate(ex, lambda s: candidate(s, version))

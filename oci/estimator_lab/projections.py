@@ -83,7 +83,7 @@ def moments(x, s, test, degree=3):
     return values
 
 
-def folds(study, block, degree=3, folds=3):
+def folds(study, block, degree=3, folds=3, mapping=moments):
     """Fit a direction per order for treatment, outcome and their association."""
     n = study.n
     held_pred = np.zeros((n, 3 * degree))
@@ -103,7 +103,7 @@ def folds(study, block, degree=3, folds=3):
         s = np.clip(s, -4.0, 4.0)
         s = (s - s.mean(0)) / len(tr)
         test = np.vstack([block[va], block[n:]])
-        value = np.column_stack(moments(block[tr], s, test, degree))
+        value = np.column_stack(mapping(block[tr], s, test, degree))
         held_pred[va] = value[: len(va)]
         predicted.append(value[len(va) :])
     return np.vstack([held_pred, np.mean(predicted, axis=0)])

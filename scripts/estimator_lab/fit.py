@@ -1,0 +1,192 @@
+"""Fit four sets of mixture weights from randomized factual outcome statistics."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch import nn
+
+from oci.estimator_lab.experts import NAMES
+from oci.estimator_lab.network import channel_weights
+
+from .factual import fingerprint
+
+
+def load(root, max_examples):
+    blocks = []
+    expected = fingerprint()
+    for path in sorted(root.glob("block_*.npz")):
+        if int(path.stem.split("_")[1]) >= max_examples:
+            continue
+        with np.load(path, allow_pickle=False) as d:
+            if str(d["digest"]) != expected or tuple(d["names"]) != NAMES:
+                raise ValueError("training code or prediction order mismatch")
+            blocks.append({k: d[k] for k in ("index", "features", "gram", "rhs", "info")})
+    if not blocks:
+        raise ValueError("no episodes")
+    data = {k: np.concatenate([b[k] for b in blocks]) for k in blocks[0]}
+    if not np.array_equal(data["index"], np.arange(max_examples)):
+        raise ValueError("need all requested examples, in order")
+    return data
+
+
+def score(w, g, c):
+    w = w.reshape(-1, 2, 2 * len(NAMES))
+    # Midpoint and contrast errors, separately for individual and average.
+    # Unknown label-only constants cancel in comparisons and optimization.
+    return torch.einsum("bdj,bdkj->bdk", w, torch.einsum("bdklj,bdl->bdkj", g, w) - 2.0 * c)
+
+
+def gate(z, net):
+    return net(z).view(-1, 4, len(NAMES)).softmax(-1)
+
+
+def fit(features, g, c, train, valid, weights, seed, hidden, epochs):
+    torch.manual_seed(seed)
+    pieces = []
+    p = features.shape[1]
+    for k in hidden:
+        pieces.extend([nn.Linear(p, k), nn.Tanh(), nn.Dropout(0.15)])
+        p = k
+    pieces.append(nn.Linear(p, 4 * len(NAMES)))
+    model = nn.Sequential(*pieces)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.008, weight_decay=0.04)
+    best = float("inf")
+    winner = None
+    history = []
+    for epoch in range(epochs):
+        order = train[torch.randperm(len(train))]
+        model.train()
+        for batch in order.split(96):
+            w = gate(features[batch], model)
+            val = score(w, g[batch], c[batch])
+            loss = (val * weights).sum((1, 2)).mean()
+            optimizer.zero_grad()
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), 0.1)
+            optimizer.step()
+        model.eval()
+        with torch.no_grad():
+            w = gate(features[valid], model)
+            vals = score(w, g[valid], c[valid])
+            avg = float((vals.mean(0) * weights).sum())
+        history.append(avg)
+        if avg < best:
+            best = avg
+            best_epoch = epoch
+            winner = {k: v.detach().clone() for k, v in model.state_dict().items()}
+        elif epoch - best_epoch >= 20:
+            break
+    model.load_state_dict(winner)
+    return model, best_epoch, history
+
+
+def train(
+    root,
+    out,
+    n,
+    seeds=3,
+    epochs=125,
+    loss=(1.0, 0.45, 1.0, 0.8),
+    architectures=((), (24,), (40, 20)),
+):
+    torch.set_num_threads(1)
+    data = load(root, n)
+    flags = np.random.default_rng(7102).random(n) < 0.18
+    train = torch.from_numpy(np.flatnonzero(~flags))
+    valid = torch.from_numpy(np.flatnonzero(flags))
+    x = data["features"]
+    center = x[~flags].mean(0)
+    sd = np.maximum(x[~flags].std(0), 1.0e-4)
+    z = torch.tensor(np.clip((x - center) / sd, -4.0, 4.0), dtype=torch.float32)
+    g = torch.tensor(data["gram"], dtype=torch.float32)
+    c = torch.tensor(data["rhs"], dtype=torch.float32)
+    weights = torch.tensor(loss, dtype=g.dtype).reshape(2, 2)
+    info = data["info"]
+    params = {
+        "names": np.asarray(NAMES),
+        "format": "arm_mixer_v1",
+        "digest": fingerprint(),
+        "center": center,
+        "sd": sd,
+        "episodes": n,
+    }
+    records = []
+    with torch.no_grad():
+        wf = torch.eye(len(NAMES))[:, None, None, :].expand(-1, len(valid), 4, -1)
+        ref = score(wf[3], g[valid], c[valid])
+        report = {
+            "samples": n,
+            "train": len(train),
+            "validation": len(valid),
+            "unsupported": int(np.sum(info[:, -1] == 0)),
+            "assigned_fraction": float(info[:, -3].mean()),
+            "objective": loss,
+            "input_sha256": hashlib.sha256(
+                b"".join(arr.tobytes() for arr in data.values())
+            ).hexdigest(),
+        }
+
+        def show(name, s):
+            change = (s - ref).numpy()
+            weighted = (change * np.array(loss).reshape(2, 2)).sum((1, 2))
+            val = {
+                "method": name,
+                "loss": float(weighted.mean()),
+                "se": float(weighted.std() / np.sqrt(len(weighted))),
+                "mean": change.mean(0).tolist(),
+            }
+            print(name, np.round([val["loss"], val["se"]], 5), np.round(change.mean(0).ravel(), 4))
+            return val
+
+        report["experts"] = [
+            show(name, score(wf[k], g[valid], c[valid])) for k, name in enumerate(NAMES)
+        ]
+    all_weights = []
+    for shape in architectures:
+        for seed in range(seeds):
+            j = len(records)
+            model, ep, hist = fit(z, g, c, train, valid, weights, 6080247 + 100 * j, shape, epochs)
+            with torch.no_grad():
+                w = gate(z[valid], model)
+                records.append({"hidden": shape, "epoch": ep, "validation_loss": hist})
+                all_weights.append(w)
+                layers = [layer for layer in model if isinstance(layer, nn.Linear)]
+                params[f"layers{j}"] = len(layers)
+                for i, layer in enumerate(layers):
+                    params[f"W{j}_{i}"] = layer.weight.T.numpy()
+                    params[f"b{j}_{i}"] = layer.bias.numpy()
+    params["count"] = len(records)
+    all_weights = torch.stack(all_weights)
+    report["families"] = []
+    for shape, indices in zip(architectures, all_weights.split(seeds), strict=True):
+        report["families"].append(show(str(shape), score(indices.mean(0), g[valid], c[valid])))
+    w = all_weights.mean(0)
+    report["total"] = show("mixture", score(w, g[valid], c[valid]))
+    report["fits"] = records
+    report["channel_weights"] = w.mean(0).tolist()
+    for k in range(min(100, len(valid))):
+        np.testing.assert_allclose(
+            channel_weights(x[valid[k]], params), w[k].numpy(), atol=2.0e-6, rtol=1.0e-5
+        )
+    out.parent.mkdir(exist_ok=True, parents=True)
+    if out.exists():
+        raise FileExistsError(out)
+    np.savez_compressed(out, **params)
+    report["weight_sha256"] = hashlib.sha256(out.read_bytes()).hexdigest()
+    out.with_suffix(".json").write_text(json.dumps(report, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("root", type=Path)
+    p.add_argument("out", type=Path)
+    p.add_argument("--count", type=int, required=True)
+    p.add_argument("--seeds", type=int, default=3)
+    p.add_argument("--epochs", type=int, default=125)
+    p.add_argument("--loss", type=float, nargs=4, default=[1.0, 0.45, 1.0, 0.8])
+    a = p.parse_args()
+    train(a.root, a.out, a.count, a.seeds, a.epochs, a.loss)

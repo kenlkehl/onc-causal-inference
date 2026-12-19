@@ -160,3 +160,96 @@ def test_metrics():
         score(huge, ex)
     val = calibration(np.full(6, 0.3), np.array([0.0, 0.0, 1.0, 1.0, 0.0, 1.0]))
     assert val["calsq"] == pytest.approx(0.04)
+
+
+def test_no_simulator_or_oracle_field_in_cross_study_fit():
+    from dataclasses import fields
+
+    from scripts.estimator_lab.training_data import make_episode
+
+    e = make_episode(16, query=23)
+    assert {v.name for v in fields(e)} == {"context", "assigned", "response"}
+    assert e.assigned.shape == e.response.shape == (23,)
+    assert not np.shares_memory(e.response, e.context.y)
+    assert np.isin(e.assigned, [0.0, 1.0]).all()
+
+
+def test_factual_objective_unbiased_up_to_constants():
+    import torch
+
+    from oci.estimator_lab.experts import NAMES, Predictions
+    from scripts.estimator_lab.factual import moments
+    from scripts.estimator_lab.fit import score as loss
+
+    # Enumerate every assignment of three new patients. Compare a candidate
+    # against a reference, including both average and individual errors.
+    rng = np.random.default_rng(2571)
+    q = 3
+    a = np.arange(10) % 2
+    s = Study(np.zeros((10, 1)), a, a, np.zeros((q, 1)), "binary")
+    targets = rng.uniform(0.05, 0.95, (q, 2))
+    pred = Predictions(
+        np.zeros(3),
+        rng.uniform(size=(q, 2, len(NAMES))),
+        rng.uniform(size=(5, 2, len(NAMES))),
+        (),
+        (),
+    )
+    wc = rng.dirichlet(np.ones(len(NAMES)), size=(2, 4))
+    fits = np.einsum("nci,bci->bnc", pred.design(), wc)
+    mid = fits[:, :, :2].sum(2) - targets.mean(axis=1)
+    contrast = fits[:, :, 2:].sum(2) - (targets[:, 1] - targets[:, 0])
+    gold = (
+        np.array([[np.mean(d * d, axis=1), d.mean(axis=1) ** 2] for d in (mid, contrast)]) / 0.4**2
+    )
+    values = []
+    for assign in itertools.product((0, 1), repeat=q):
+        obs = targets[np.arange(q), assign]
+        g, c = moments(pred, s, np.array(assign), obs)
+        v = loss(torch.tensor(wc), torch.tensor(np.stack([g, g])), torch.tensor(np.stack([c, c])))
+        values.append((v[0] - v[1]).numpy())
+    np.testing.assert_allclose(np.mean(values, axis=0), gold[:, :, 0] - gold[:, :, 1], atol=1e-9)
+
+
+def test_cross_study_features_are_query_independent():
+    from dataclasses import replace
+
+    from oci.estimator_lab.experts import predict_all
+
+    for endpoint in ("binary", "rmst"):
+        s = next(panel(775, 540, 2, q=16, kind="normal", ot=endpoint)).study
+        g = predict_all(s)
+        h = predict_all(replace(s, query=s.query[:1]))
+        np.testing.assert_allclose(h.features, g.features, atol=2e-6)
+        np.testing.assert_allclose(h.output, g.output[:1], rtol=1.0e-5, atol=1.0e-5)
+        np.testing.assert_allclose(h.anchors, g.anchors, rtol=1.0e-5, atol=1.0e-5)
+
+
+def test_time_aggregation_rejects_future_notes():
+    from scripts.estimator_lab.history import summaries
+
+    emb = np.arange(16.0).reshape(4, 4)
+    time = np.array([-55.0, 0.0, -4.0, -3.0])
+    a = np.array([0, 2, 4])
+    parts = np.zeros((4, 3), dtype=int)
+    z = summaries(emb, time, parts, a, 1)
+    np.testing.assert_allclose(z[:, :4], np.vstack([emb[:2].mean(0), emb[2:].mean(0)]))
+    time[-1] = 1.0
+    with pytest.raises(ValueError):
+        summaries(emb, time, parts, a, 1)
+
+
+def test_view_learning_excludes_assessment_families():
+    from scripts.estimator_lab.history import canonical
+
+    rng = np.random.default_rng(960)
+    x, y = rng.normal(size=(2, 100, 8))
+    keep = np.arange(100) < 40
+    a, b, params = canonical(x, y, keep, 4)
+    x[~keep] += 50.0
+    y[~keep] *= -5.0
+    c, d, modified = canonical(x, y, keep, 4)
+    for k in params:
+        np.testing.assert_array_equal(params[k], modified[k])
+    np.testing.assert_allclose(a[keep], c[keep])
+    np.testing.assert_allclose(b[keep], d[keep])
