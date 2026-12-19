@@ -21,7 +21,7 @@ import numpy as np
 from scipy.optimize import brentq
 from scipy.special import expit, ndtr, ndtri
 
-from .oracles import exact_cramer_rao_cate_pehe, exact_eif_ate_bounds
+from .oracles import exact_cramer_rao_cate_pehe, exact_eif_ate_bounds, weibull_rmst_oracles
 from .schema import (
     FactualStudy,
     ModalityType,
@@ -453,6 +453,157 @@ def build_frozen_arms_and_propensity(
     return evaluate_cont
 
 
+def build_frozen_rmst_arms_and_propensity(
+    prop_raw_fn: Callable[[np.ndarray], np.ndarray],
+    base_raw_fn: Callable[[np.ndarray], np.ndarray],
+    cate_raw_fn: Callable[[np.ndarray], np.ndarray],
+    Z_ref: np.ndarray,
+    *,
+    horizon: float = 365.0,
+    target_treat_rate: float = 0.50,
+    prop_strength: float = 1.0,
+    prop_clip: tuple[float, float] = (0.05, 0.95),
+    target_median_ratio: float = 0.90,
+    base_strength: float = 0.65,
+    ate_shift: float = 0.15,
+    cate_sd_target: float = 0.45,
+    placement: float = 0.5,
+    sign: float = 1.0,
+    shape_t: float = 1.25,
+    censor_raw_fn: Callable[[np.ndarray], np.ndarray] | None = None,
+    censor_strength: float = 0.0,
+    censor_arm_shift: float = 0.0,
+    target_censor_rate: float = 0.30,
+    shape_c: float = 1.10,
+    n_grid: int = 240,
+) -> Callable[[np.ndarray], dict[str, np.ndarray]]:
+    """Freeze a right-censored Weibull survival/RMST causal law on Z_ref (zero query leakage).
+
+    Models conditional event time ``T(a) ~ Weibull(scale_t(Z, a), shape_t)`` and
+    conditional right-censoring ``C(a) ~ Weibull(scale_c(Z, a), shape_c)`` with
+    exact vectorized Robins-Rotnitzky EIF variance and uncensored Bayes variance.
+    """
+    H = float(horizon)
+    p_ref_raw = prop_raw_fn(Z_ref)
+    b_ref_raw = base_raw_fn(Z_ref)
+    c_ref_raw = cate_raw_fn(Z_ref)
+
+    p_norm = FrozenScoreNormalizer.fit(p_ref_raw)
+    b_norm = FrozenScoreNormalizer.fit(b_ref_raw)
+    c_norm = FrozenScoreNormalizer.fit(c_ref_raw)
+
+    p_ref_z = np.clip(p_norm.transform(p_ref_raw), -4.0, 4.0) if prop_strength > 0 else np.zeros(len(Z_ref))
+    b_ref_z = np.clip(b_norm.transform(b_ref_raw), -3.5, 3.5) if base_strength > 0 else np.zeros(len(Z_ref))
+    has_het = cate_sd_target > 0.0 and float(np.std(c_ref_raw)) > 1e-8
+    c_ref_z = np.clip(c_norm.transform(c_ref_raw), -3.0, 3.0) if has_het else np.zeros(len(Z_ref))
+
+    if censor_raw_fn is not None and censor_strength > 0.0:
+        cen_ref_raw = censor_raw_fn(Z_ref)
+        cen_norm: FrozenScoreNormalizer | None = FrozenScoreNormalizer.fit(cen_ref_raw)
+        cen_ref_z = np.clip(cen_norm.transform(cen_ref_raw), -3.0, 3.0)
+    else:
+        cen_norm = None
+        cen_ref_z = np.zeros(len(Z_ref))
+
+    alpha_t = solve_intercept_for_mean(
+        lambda a: float(np.mean(np.clip(expit(a + prop_strength * p_ref_z), prop_clip[0], prop_clip[1]))),
+        target_treat_rate,
+    )
+
+    # Calibrate baseline log-scale so median survival under arm 0 matches target_median_ratio * H
+    # For Weibull(scale, shape): median = scale * (ln 2)^(1/shape)
+    tau_ref_lin = sign * (ate_shift + cate_sd_target * c_ref_z)
+    base_log_scale = float(np.log(max(target_median_ratio * H, 1e-3) / (np.log(2.0) ** (1.0 / shape_t))))
+
+    # Calibrate censoring log-scale on Z_ref so pre-horizon censoring rate ~ target_censor_rate
+    # while preserving positivity G_a(H | Z) >= 0.15 across the population.
+    if target_censor_rate <= 1e-6:
+        censor_log_scale = None
+    else:
+        sub = slice(0, min(len(Z_ref), 3000))
+        st0_sub = np.exp(np.clip(base_log_scale + base_strength * b_ref_z[sub] - placement * tau_ref_lin[sub], -8.0, 12.0))
+        st1_sub = np.exp(np.clip(base_log_scale + base_strength * b_ref_z[sub] + (1.0 - placement) * tau_ref_lin[sub], -8.0, 12.0))
+        e_sub = np.clip(expit(alpha_t + prop_strength * p_ref_z[sub]), prop_clip[0], prop_clip[1])
+        cz_sub = cen_ref_z[sub]
+        u_cal = np.linspace(0.0, H, 81)
+        du_cal = np.diff(u_cal)
+
+        def _mean_pre_h_censor_prob(log_sc: float) -> float:
+            # P(C < min(T, H)) = integral_0^H S_T(u) * f_C(u) du
+            out_p = 0.0
+            for arm_w, st_a, a_shift in (
+                (1.0 - e_sub, st0_sub, -0.5 * censor_arm_shift),
+                (e_sub, st1_sub, 0.5 * censor_arm_shift),
+            ):
+                sc_a = np.exp(np.clip(log_sc + censor_strength * cz_sub + a_shift, np.log(0.42 * H), 14.0))
+                S_a = np.exp(-np.clip((u_cal[None, :] / st_a[:, None]) ** shape_t, 0.0, 500.0))
+                G_a = np.exp(-np.clip((u_cal[None, :] / sc_a[:, None]) ** shape_c, 0.0, 40.0))
+                dG = np.maximum(0.0, G_a[:, :-1] - G_a[:, 1:])
+                S_mid = 0.5 * (S_a[:, :-1] + S_a[:, 1:])
+                p_cens = np.sum(S_mid * dG, axis=1)
+                out_p += float(np.mean(arm_w * p_cens))
+            return out_p
+
+        # Note: larger log_sc -> LESS censoring (monotone decreasing in log_sc)
+        censor_log_scale = solve_intercept_for_mean(
+            lambda x: -_mean_pre_h_censor_prob(x),
+            -float(np.clip(target_censor_rate, 0.02, 0.65)),
+            lo=float(np.log(0.45 * H)),
+            hi=float(np.log(40.0 * H)),
+        )
+
+    # Lower bound on scale_c guarantees G(H | Z) >= exp(-(H / sc)^shape_c) >= 0.14 (Assumption A4!)
+    min_sc = float(H / (1.95 ** (1.0 / shape_c)))
+
+    def evaluate_rmst(Z: np.ndarray) -> dict[str, np.ndarray]:
+        n_z = len(Z)
+        pz = np.clip(p_norm.transform(prop_raw_fn(Z)), -4.0, 4.0) if prop_strength > 0 else np.zeros(n_z)
+        bz = np.clip(b_norm.transform(base_raw_fn(Z)), -3.5, 3.5) if base_strength > 0 else np.zeros(n_z)
+        cz = np.clip(c_norm.transform(cate_raw_fn(Z)), -3.0, 3.0) if has_het else np.zeros(n_z)
+        cenz = (
+            np.clip(cen_norm.transform(censor_raw_fn(Z)), -3.0, 3.0)
+            if (cen_norm is not None and censor_raw_fn is not None and censor_strength > 0.0)
+            else np.zeros(n_z)
+        )
+        e = np.clip(expit(alpha_t + prop_strength * pz), prop_clip[0], prop_clip[1])
+        tau_lin = sign * (ate_shift + cate_sd_target * cz)
+        st0 = np.exp(np.clip(base_log_scale + base_strength * bz - placement * tau_lin, -8.0, 12.0))
+        st1 = np.exp(np.clip(base_log_scale + base_strength * bz + (1.0 - placement) * tau_lin, -8.0, 12.0))
+        if censor_log_scale is None:
+            sc0 = None
+            sc1 = None
+        else:
+            sc0 = np.maximum(
+                min_sc,
+                np.exp(np.clip(censor_log_scale + censor_strength * cenz - 0.5 * censor_arm_shift, -8.0, 14.0)),
+            )
+            sc1 = np.maximum(
+                min_sc,
+                np.exp(np.clip(censor_log_scale + censor_strength * cenz + 0.5 * censor_arm_shift, -8.0, 14.0)),
+            )
+        or0 = weibull_rmst_oracles(st0, shape_t, sc0, shape_c, H, n_grid=n_grid)
+        or1 = weibull_rmst_oracles(st1, shape_t, sc1, shape_c, H, n_grid=n_grid)
+        return {
+            "prop": e,
+            "mu0": or0["mu"],
+            "mu1": or1["mu"],
+            "cate": or1["mu"] - or0["mu"],
+            "sigma0_sq": or0["var_unc"],
+            "sigma1_sq": or1["var_unc"],
+            "eif_sigma0_sq": or0["var_eif"],
+            "eif_sigma1_sq": or1["var_eif"],
+            "scale_t0": st0,
+            "scale_t1": st1,
+            "shape_t": np.full(n_z, shape_t, dtype=np.float64),
+            "scale_c0": np.full(n_z, np.inf, dtype=np.float64) if sc0 is None else sc0,
+            "scale_c1": np.full(n_z, np.inf, dtype=np.float64) if sc1 is None else sc1,
+            "shape_c": np.full(n_z, shape_c, dtype=np.float64),
+            "horizon": np.array([H], dtype=np.float64),
+        }
+
+    return evaluate_rmst
+
+
 # ---------------------------------------------------------------------------
 # Pre-Index Longitudinal & Clinical Note Renderer (Parameterized by Lexicon)
 # ---------------------------------------------------------------------------
@@ -782,6 +933,33 @@ def draw_factual_outcomes(
     return A, Y
 
 
+def draw_factual_rmst_outcomes(
+    eval_dict: dict[str, np.ndarray],
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """Sample observed (A, event_time=min(T,C), event_indicator=1{T<=C}, pre_h_censor_rate)."""
+    n = len(eval_dict["prop"])
+    H = float(eval_dict["horizon"][0])
+    A = (rng.random(n) < eval_dict["prop"]).astype(np.int8)
+    st = np.where(A == 1, eval_dict["scale_t1"], eval_dict["scale_t0"])
+    kt = eval_dict["shape_t"]
+    sc = np.where(A == 1, eval_dict["scale_c1"], eval_dict["scale_c0"])
+    kc = eval_dict["shape_c"]
+
+    u_t = np.clip(rng.random(n), 1e-12, 1.0 - 1e-12)
+    T = st * ((-np.log(u_t)) ** (1.0 / kt))
+    if np.all(np.isfinite(sc)):
+        u_c = np.clip(rng.random(n), 1e-12, 1.0 - 1e-12)
+        C = sc * ((-np.log(u_c)) ** (1.0 / kc))
+    else:
+        C = np.full(n, np.inf, dtype=np.float64)
+
+    obs_time = np.minimum(T, C).astype(np.float64)
+    event_ind = (T <= C).astype(np.int8)
+    censor_rate_pre_h = float(np.mean((C < T) & (C < H)))
+    return A, obs_time, event_ind, censor_rate_pre_h
+
+
 def assemble_study_and_truth(
     *,
     study_id: str,
@@ -812,9 +990,18 @@ def assemble_study_and_truth(
     metadata: Mapping[str, Any] | None = None,
 ) -> tuple[FactualStudy, OracleTruth]:
     """Package frozen factual inputs and separate evaluator-only OracleTruth."""
-    A_ctx, Y_ctx = draw_factual_outcomes(
-        eval_ctx, outcome_type, rng_outcome, noise_family=noise_family
-    )
+    event_ind_ctx: np.ndarray | None = None
+    rmst_h: float | None = None
+    censor_rate: float | None = None
+    if outcome_type == "rmst":
+        A_ctx, Y_ctx, event_ind_ctx, censor_rate = draw_factual_rmst_outcomes(eval_ctx, rng_outcome)
+        rmst_h = float(eval_ctx["horizon"][0])
+        if outcome_scale == 1.0:
+            outcome_scale = rmst_h
+    else:
+        A_ctx, Y_ctx = draw_factual_outcomes(
+            eval_ctx, outcome_type, rng_outcome, noise_family=noise_family
+        )
     eif = exact_eif_ate_bounds(
         eval_ref["mu0"],
         eval_ref["mu1"],
@@ -822,13 +1009,15 @@ def assemble_study_and_truth(
         eval_ref["sigma0_sq"],
         eval_ref["sigma1_sq"],
         n_ctx,
+        eif_sigma0_sq=eval_ref.get("eif_sigma0_sq"),
+        eif_sigma1_sq=eval_ref.get("eif_sigma1_sq"),
     )
     cr_pehe = (
         exact_cramer_rao_cate_pehe(
             phi_ref,
             eval_ref["prop"],
-            eval_ref["sigma0_sq"],
-            eval_ref["sigma1_sq"],
+            eval_ref.get("eif_sigma0_sq", eval_ref["sigma0_sq"]),
+            eval_ref.get("eif_sigma1_sq", eval_ref["sigma1_sq"]),
             n_ctx,
         )
         if phi_ref is not None
@@ -846,6 +1035,11 @@ def assemble_study_and_truth(
         manual_feature_names=manual_feature_names,
         histories_ctx=histories_ctx,
         histories_q=histories_q,
+        event_ctx=event_ind_ctx,
+        horizon=rmst_h,
+        event_time_ctx=Y_ctx if outcome_type == "rmst" else None,
+        event_indicator_ctx=event_ind_ctx,
+        rmst_horizon=rmst_h,
     )
     truth = OracleTruth(
         study_id=study_id,
@@ -868,6 +1062,8 @@ def assemble_study_and_truth(
         kappa_ess=eif["kappa_ess"],
         ess_n=eif["ess_n"],
         outcome_scale=float(outcome_scale),
+        horizon=rmst_h,
+        censor_rate_ctx=censor_rate,
         is_null_cate=bool(is_null_cate),
         is_exact_zero_effect=bool(is_exact_zero_effect),
         cramer_rao_pehe=cr_pehe,

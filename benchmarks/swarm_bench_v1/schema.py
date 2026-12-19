@@ -13,7 +13,7 @@ from typing import Any, Literal, Mapping, Protocol
 
 import numpy as np
 
-OutcomeType = Literal["binary", "continuous"]
+OutcomeType = Literal["binary", "continuous", "rmst"]
 ModalityType = Literal["tabular_only", "longitudinal_text_only", "multimodal"]
 
 
@@ -81,6 +81,25 @@ class FactualStudy:
     histories_q: tuple[PatientHistory, ...] | None = None
     event_ctx: np.ndarray | None = None
     horizon: float | None = None
+    event_time_ctx: np.ndarray | None = None
+    event_indicator_ctx: np.ndarray | None = None
+    rmst_horizon: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.outcome_type == "rmst":
+            # Sync canonical RMST aliases cleanly (backwards-compatible with event_ctx / horizon)
+            t_obs = self.event_time_ctx if self.event_time_ctx is not None else self.Y_ctx
+            object.__setattr__(self, "event_time_ctx", np.asarray(t_obs, dtype=np.float64))
+            ev = self.event_indicator_ctx if self.event_indicator_ctx is not None else self.event_ctx
+            if ev is not None:
+                ev_arr = np.asarray(ev, dtype=np.int8)
+                object.__setattr__(self, "event_indicator_ctx", ev_arr)
+                object.__setattr__(self, "event_ctx", ev_arr)
+            hz = self.rmst_horizon if self.rmst_horizon is not None else self.horizon
+            if hz is not None:
+                hz_f = float(hz)
+                object.__setattr__(self, "rmst_horizon", hz_f)
+                object.__setattr__(self, "horizon", hz_f)
 
     @property
     def n_ctx(self) -> int:
@@ -91,7 +110,7 @@ class FactualStudy:
         return 0 if self.X_manual_ctx is None else int(self.X_manual_ctx.shape[1])
 
     def validate(self) -> None:
-        if self.outcome_type not in ("binary", "continuous"):
+        if self.outcome_type not in ("binary", "continuous", "rmst"):
             raise ValueError(f"Unsupported outcome_type: {self.outcome_type!r}")
         if self.modality not in ("tabular_only", "longitudinal_text_only", "multimodal"):
             raise ValueError(f"Unsupported modality: {self.modality!r}")
@@ -106,6 +125,19 @@ class FactualStudy:
             raise ValueError("Y_ctx must contain only finite values")
         if self.outcome_type == "binary" and not set(np.unique(self.Y_ctx)).issubset({0.0, 1.0}):
             raise ValueError("Binary Y_ctx must contain only {0, 1}")
+        if self.outcome_type == "rmst":
+            if self.rmst_horizon is None or not np.isfinite(self.rmst_horizon) or self.rmst_horizon <= 0.0:
+                raise ValueError(f"RMST study requires finite positive rmst_horizon, got {self.rmst_horizon}")
+            if self.event_time_ctx is None or self.event_time_ctx.ndim != 1 or self.event_time_ctx.shape[0] != n:
+                raise ValueError("RMST study requires 1D event_time_ctx of length n_ctx")
+            if not np.all(np.isfinite(self.event_time_ctx)) or float(np.min(self.event_time_ctx)) < 0.0:
+                raise ValueError("RMST event_time_ctx must be finite and >= 0")
+            if self.event_indicator_ctx is None or self.event_indicator_ctx.ndim != 1 or self.event_indicator_ctx.shape[0] != n:
+                raise ValueError("RMST study requires 1D event_indicator_ctx of length n_ctx")
+            if not np.all(np.isfinite(self.event_indicator_ctx)) or not set(
+                np.unique(self.event_indicator_ctx)
+            ).issubset({0, 1}):
+                raise ValueError("RMST event_indicator_ctx must contain only {0, 1}")
         if self.n_q < 1:
             raise ValueError("n_q must be >= 1")
         if self.X_manual_ctx is not None or self.X_manual_q is not None:
@@ -146,6 +178,11 @@ class FactualStudy:
                 for pat in hs:
                     for n_item in pat.notes:
                         h.update(f"{n_item.day:.3f}|{n_item.note_type}|{n_item.text}\n".encode())
+        if self.outcome_type == "rmst":
+            assert self.event_time_ctx is not None and self.event_indicator_ctx is not None
+            h.update(f"|rmst_H={self.rmst_horizon:.17g}".encode())
+            h.update(np.ascontiguousarray(self.event_time_ctx, dtype="<f8").tobytes())
+            h.update(np.ascontiguousarray(self.event_indicator_ctx, dtype="<i1").tobytes())
         return h.hexdigest()
 
 
@@ -184,7 +221,13 @@ class CausalPrediction:
                 self, "propensity_q", np.asarray(self.propensity_q, dtype=np.float64).reshape(-1)
             )
 
-    def validate(self, n_q: int, outcome_type: OutcomeType) -> None:
+    def validate(
+        self,
+        n_q: int,
+        outcome_type: OutcomeType,
+        *,
+        horizon: float | None = None,
+    ) -> None:
         for name in ("mu0", "mu1", "cate"):
             arr = getattr(self, name)
             if arr.shape != (n_q,):
@@ -205,6 +248,15 @@ class CausalPrediction:
                 if arr.min() < -1e-6 or arr.max() > 1.0 + 1e-6:
                     raise ValueError(
                         f"Binary {name} out of [0, 1] range: [{arr.min():.6f}, {arr.max():.6f}]"
+                    )
+        elif outcome_type == "rmst":
+            for name in ("mu0", "mu1"):
+                arr = getattr(self, name)
+                hi = float("inf") if horizon is None else float(horizon) * (1.0 + 1e-6)
+                lo = -1e-6 if horizon is None else -1e-6 * float(horizon)
+                if arr.min() < lo or arr.max() > hi:
+                    raise ValueError(
+                        f"RMST {name} out of [0, {horizon}] range: [{arr.min():.6f}, {arr.max():.6f}]"
                     )
         if self.propensity_q is not None:
             if self.propensity_q.shape != (n_q,) or not np.all(np.isfinite(self.propensity_q)):
@@ -253,6 +305,8 @@ class OracleTruth:
     kappa_ess: float
     ess_n: float
     outcome_scale: float = 1.0
+    horizon: float | None = None
+    censor_rate_ctx: float | None = None
     is_null_cate: bool = False
     is_exact_zero_effect: bool = False
     cramer_rao_pehe: float | None = None

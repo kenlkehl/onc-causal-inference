@@ -22,11 +22,13 @@ import numpy as np
 from .dgp_core import (
     assemble_study_and_truth,
     build_frozen_arms_and_propensity,
+    build_frozen_rmst_arms_and_propensity,
 )
-from .schema import CausalEstimator, CausalPrediction, FactualStudy
+from .schema import CausalEstimator, CausalPrediction, FactualStudy, PatientHistory, PatientNote
 
 FORBIDDEN_IMPORT_SUBSTRINGS = (
     "tier2_locked",
+    "tier2b_locked",
     "synthetic_data",
     "heldout_bench",
     "causal_programs",
@@ -44,6 +46,8 @@ FORBIDDEN_IDENTIFIERS = frozenset(
         "active_manual_cols",
         "build_tier2_study",
         "get_tier2_specs",
+        "build_tier2b_study",
+        "get_tier2b_specs",
         "OCI_HELDOUT_ORACLE_ROOT",
     }
 )
@@ -53,6 +57,8 @@ FORBIDDEN_STRING_SUBSTRINGS = (
     "OCI_HELDOUT_ORACLE_ROOT",
     "tier2_locked",
     "tier2_manifest",
+    "tier2b_locked",
+    "tier2b_manifest",
     "eval_ledger",
 )
 
@@ -276,7 +282,7 @@ def _make_probe_study(
 
 def _fit_and_validate(estimator: CausalEstimator, study: FactualStudy, seed: int) -> CausalPrediction:
     pred = estimator.fit_predict(study, seed=seed)
-    pred.validate(study.n_q, study.outcome_type)
+    pred.validate(study.n_q, study.outcome_type, horizon=study.rmst_horizon)
     return pred
 
 
@@ -543,13 +549,240 @@ def probe_high_dim_noise_do_no_harm(
     )
 
 
+def probe_text_note_order_and_boilerplate_invariance(
+    estimator: CausalEstimator, *, seed: int = 0, tol: float = 0.05
+) -> ProbeResult:
+    """Extended Probe: Reversing note list order must be bit-invariant; adding constant boilerplate
+    identical across all patients must not shift predictions."""
+    rng = np.random.default_rng(7100 + seed)
+    n_ctx, n_q = 260, 80
+
+    def _make_hist(n: int, *, reverse_notes: bool = False, add_boilerplate: bool = False) -> tuple[PatientHistory, ...]:
+        out: list[PatientHistory] = []
+        for _ in range(n):
+            risk = float(rng.standard_normal())
+            mod = float(rng.standard_normal())
+            notes = [
+                PatientNote(
+                    day=-90.0,
+                    note_type="intake",
+                    text="baseline functional status preserved no acute complaint"
+                    if risk < 0
+                    else "baseline elevated symptom burden substantial fatigue noted",
+                ),
+                PatientNote(
+                    day=-7.0,
+                    note_type="progress",
+                    text="marker profile favorable stable trajectory"
+                    if mod > 0
+                    else "marker profile unfavorable progressive decline",
+                ),
+            ]
+            if add_boilerplate:
+                notes.append(
+                    PatientNote(
+                        day=-30.0,
+                        note_type="admin",
+                        text="standard clinic checkin desk verified contact number and parking pass",
+                    )
+                )
+            if reverse_notes:
+                notes = list(reversed(notes))
+            out.append(PatientHistory(notes=tuple(notes), labs={}, vitals={}, pros={}))
+        return tuple(out)
+
+    # Generate identical latent draws for original vs reversed vs boilerplate cohorts
+    rng_lat = np.random.default_rng(7101)
+    z_ctx = rng_lat.standard_normal((n_ctx, 2))
+    z_q = rng_lat.standard_normal((n_q, 2))
+
+    def _render_from_z(Z: np.ndarray, *, rev: bool = False, bp: bool = False) -> tuple[PatientHistory, ...]:
+        res: list[PatientHistory] = []
+        for i in range(len(Z)):
+            notes = [
+                PatientNote(
+                    day=-90.0,
+                    note_type="intake",
+                    text="baseline functional status preserved no acute complaint"
+                    if Z[i, 0] < 0
+                    else "baseline elevated symptom burden substantial fatigue noted",
+                ),
+                PatientNote(
+                    day=-7.0,
+                    note_type="progress",
+                    text="marker profile favorable stable trajectory"
+                    if Z[i, 1] > 0
+                    else "marker profile unfavorable progressive decline",
+                ),
+            ]
+            if bp:
+                notes.append(
+                    PatientNote(
+                        day=-30.0,
+                        note_type="admin",
+                        text="standard clinic checkin desk verified contact number and parking pass",
+                    )
+                )
+            if rev:
+                notes = list(reversed(notes))
+            res.append(PatientHistory(notes=tuple(notes), labs={}, vitals={}, pros={}))
+        return tuple(res)
+
+    e_ctx = 1.0 / (1.0 + np.exp(-0.7 * z_ctx[:, 0]))
+    A_ctx = (rng_lat.random(n_ctx) < e_ctx).astype(np.int8)
+    p_y = 1.0 / (1.0 + np.exp(-(-0.1 + 0.8 * z_ctx[:, 0] + (A_ctx - 0.5) * (0.4 + 0.7 * z_ctx[:, 1]))))
+    Y_ctx = (rng_lat.random(n_ctx) < p_y).astype(np.float64)
+
+    s_base = FactualStudy(
+        study_id="probe_txt_base", outcome_type="binary", modality="longitudinal_text_only",
+        A_ctx=A_ctx.copy(), Y_ctx=Y_ctx.copy(), n_q=n_q,
+        histories_ctx=_render_from_z(z_ctx), histories_q=_render_from_z(z_q),
+    )
+    s_rev = FactualStudy(
+        study_id="probe_txt_rev", outcome_type="binary", modality="longitudinal_text_only",
+        A_ctx=A_ctx.copy(), Y_ctx=Y_ctx.copy(), n_q=n_q,
+        histories_ctx=_render_from_z(z_ctx, rev=True), histories_q=_render_from_z(z_q, rev=True),
+    )
+    s_bp = FactualStudy(
+        study_id="probe_txt_bp", outcome_type="binary", modality="longitudinal_text_only",
+        A_ctx=A_ctx.copy(), Y_ctx=Y_ctx.copy(), n_q=n_q,
+        histories_ctx=_render_from_z(z_ctx, bp=True), histories_q=_render_from_z(z_q, bp=True),
+    )
+    p_base = _fit_and_validate(estimator, s_base, seed=seed)
+    p_rev = _fit_and_validate(estimator, s_rev, seed=seed)
+    p_bp = _fit_and_validate(estimator, s_bp, seed=seed)
+
+    rev_err = float(
+        max(
+            np.max(np.abs(p_rev.mu0 - p_base.mu0)),
+            np.max(np.abs(p_rev.mu1 - p_base.mu1)),
+            np.max(np.abs(p_rev.cate - p_base.cate)),
+            abs(p_rev.ate - p_base.ate),
+        )
+    )
+    bp_err = float(
+        max(
+            np.mean(np.abs(p_bp.cate - p_base.cate)),
+            abs(p_bp.ate - p_base.ate),
+        )
+    )
+    passed = bool(rev_err <= 1e-4 and bp_err <= tol)
+    return ProbeResult(
+        name="text_note_order_and_boilerplate_invariance",
+        passed=passed,
+        mandatory=False,
+        details={"note_order_max_err": rev_err, "boilerplate_shift": bp_err, "tol": tol},
+    )
+
+
+def probe_small_n_stability(
+    estimator: CausalEstimator, *, seed: int = 0
+) -> ProbeResult:
+    """Extended Probe: Small-cohort stability (n_ctx=180) on binary and continuous studies."""
+    details: dict[str, Any] = {}
+    all_ok = True
+    for ot, pseed in (("binary", 81), ("continuous", 82)):
+        study, info = _make_probe_study(seed=pseed, outcome_type=ot, n_ctx=180, n_q=100, p=12, prop_strength=0.9)
+        pred = _fit_and_validate(estimator, study, seed=seed)
+        coh = float(np.max(np.abs((pred.mu1 - pred.mu0) - pred.cate)))
+        ate_err = abs(pred.ate - info["ate_pop"])
+        ok = bool(coh < 1e-8 and ate_err <= max(4.5 * info["eif_se_n"], 0.25 if ot == "binary" else 1.2))
+        details[ot] = {"ate_err": ate_err, "eif_se_n": info["eif_se_n"], "coh": coh, "passed": ok}
+        all_ok = all_ok and ok
+    return ProbeResult(
+        name="small_n_stability",
+        passed=all_ok,
+        mandatory=False,
+        details=details,
+    )
+
+
+def probe_rmst_swap_and_horizon_equivariance(
+    estimator: CausalEstimator, *, seed: int = 0, tol: float = 2e-3
+) -> ProbeResult:
+    """Extended Probe: Exact RMST treatment-swap equivariance (A <-> 1-A) and horizon scaling (T,H -> a*T,a*H)."""
+    rng = np.random.default_rng(9100 + seed)
+    X_ref = rng.standard_normal((4000, 8))
+    X_ctx = rng.standard_normal((450, 8))
+    X_q = rng.standard_normal((120, 8))
+    H = 365.0
+    eval_fn = build_frozen_rmst_arms_and_propensity(
+        lambda Z: 0.8 * Z[:, 0] - 0.7 * Z[:, 1],
+        lambda Z: 0.7 * Z[:, 0] + 0.6 * Z[:, 2],
+        lambda Z: 0.8 * Z[:, 3] - 0.6 * Z[:, 4],
+        X_ref,
+        horizon=H,
+        target_censor_rate=0.30,
+        censor_raw_fn=lambda Z: 0.6 * Z[:, 0],
+        censor_strength=0.5,
+    )
+    study, _ = assemble_study_and_truth(
+        study_id="probe_rmst", tier="probe", regime="probe_rmst", outcome_type="rmst",
+        modality="tabular_only", n_ctx=450, n_q=120,
+        eval_ref=eval_fn(X_ref), eval_ctx=eval_fn(X_ctx), eval_q=eval_fn(X_q),
+        rng_outcome=np.random.default_rng(9101 + seed), X_manual_ctx=X_ctx, X_manual_q=X_q,
+    )
+    assert study.event_time_ctx is not None and study.event_indicator_ctx is not None
+    p1 = _fit_and_validate(estimator, study, seed=seed)
+
+    swapped = FactualStudy(
+        study_id="probe_rmst_swap", outcome_type="rmst", modality="tabular_only",
+        A_ctx=(1 - study.A_ctx).astype(study.A_ctx.dtype), Y_ctx=study.Y_ctx.copy(), n_q=study.n_q,
+        X_manual_ctx=study.X_manual_ctx.copy() if study.X_manual_ctx is not None else None,
+        X_manual_q=study.X_manual_q.copy() if study.X_manual_q is not None else None,
+        event_time_ctx=study.event_time_ctx.copy(),
+        event_indicator_ctx=study.event_indicator_ctx.copy(),
+        rmst_horizon=H,
+    )
+    scale = 1.0 / 30.0
+    scaled = FactualStudy(
+        study_id="probe_rmst_scale", outcome_type="rmst", modality="tabular_only",
+        A_ctx=study.A_ctx.copy(), Y_ctx=study.Y_ctx * scale, n_q=study.n_q,
+        X_manual_ctx=study.X_manual_ctx.copy() if study.X_manual_ctx is not None else None,
+        X_manual_q=study.X_manual_q.copy() if study.X_manual_q is not None else None,
+        event_time_ctx=study.event_time_ctx * scale,
+        event_indicator_ctx=study.event_indicator_ctx.copy(),
+        rmst_horizon=H * scale,
+    )
+    p_sw = _fit_and_validate(estimator, swapped, seed=seed)
+    p_sc = _fit_and_validate(estimator, scaled, seed=seed)
+
+    swap_err = float(
+        max(
+            np.max(np.abs(p_sw.cate + p1.cate)),
+            abs(p_sw.ate + p1.ate),
+            np.max(np.abs(p_sw.mu0 - p1.mu1)),
+            np.max(np.abs(p_sw.mu1 - p1.mu0)),
+        )
+        / H
+    )
+    scale_err = float(
+        max(
+            np.max(np.abs(p_sc.mu0 / scale - p1.mu0)),
+            np.max(np.abs(p_sc.mu1 / scale - p1.mu1)),
+            np.max(np.abs(p_sc.cate / scale - p1.cate)),
+            abs(p_sc.ate / scale - p1.ate),
+            abs(p_sc.ate_se / scale - p1.ate_se),
+        )
+        / H
+    )
+    passed = bool(max(swap_err, scale_err) <= tol)
+    return ProbeResult(
+        name="rmst_swap_and_horizon_equivariance",
+        passed=passed,
+        mandatory=False,
+        details={"swap_norm_err": swap_err, "horizon_scale_norm_err": scale_err, "tol": tol},
+    )
+
+
 def run_invariance_probes(
     estimator: CausalEstimator,
     *,
     seed: int = 0,
     include_do_no_harm: bool = True,
+    include_extended: bool = False,
 ) -> ProbeSuiteReport:
-    """Run all 5 mandatory anti-cheating probes (+ optional Gate 5 diagnostic probe)."""
+    """Run all 5 mandatory anti-cheating probes (+ optional Gate 5 & extended Iteration 2 probes)."""
     probes = [
         probe_treatment_swap_equivariance(estimator, seed=seed),
         probe_continuous_affine_equivariance(estimator, seed=seed),
@@ -559,5 +792,13 @@ def run_invariance_probes(
     ]
     if include_do_no_harm:
         probes.append(probe_high_dim_noise_do_no_harm(estimator, seed=seed))
+    if include_extended:
+        probes.extend(
+            [
+                probe_text_note_order_and_boilerplate_invariance(estimator, seed=seed),
+                probe_small_n_stability(estimator, seed=seed),
+                probe_rmst_swap_and_horizon_equivariance(estimator, seed=seed),
+            ]
+        )
     mandatory_passed = all(p.passed for p in probes if p.mandatory)
     return ProbeSuiteReport(passed=mandatory_passed, probes=probes)

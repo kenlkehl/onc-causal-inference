@@ -511,6 +511,167 @@ def _coupled_box_midpoint_shift(
     return mu0_q, mu1_q, mu1_q - mu0_q
 
 
+def _km_rmst_and_se(times: np.ndarray, events: np.ndarray, horizon: float) -> tuple[float, float]:
+    """Exact Kaplan-Meier RMST through horizon H and Greenwood SE."""
+    H = float(horizon)
+    t = np.asarray(times, dtype=np.float64)
+    ev = np.asarray(events, dtype=np.int8)
+    n = len(t)
+    if n == 0:
+        return 0.5 * H, 0.5 * H
+    ev_times = np.unique(t[(ev == 1) & (t < H)])
+    if len(ev_times) == 0:
+        return H, 1e-6 * H
+
+    # Build step survival curve S(t) at 0 and each event time < H
+    s_cur = 1.0
+    t_prev = 0.0
+    knots_t = [0.0]
+    knots_s = [1.0]
+    d_list: list[float] = []
+    n_list: list[float] = []
+    for tj in ev_times:
+        n_j = float(np.sum(t >= tj))
+        d_j = float(np.sum((t == tj) & (ev == 1)))
+        if n_j <= 0.0:
+            break
+        s_cur *= max(0.0, 1.0 - d_j / n_j)
+        knots_t.append(float(tj))
+        knots_s.append(s_cur)
+        d_list.append(d_j)
+        n_list.append(n_j)
+        t_prev = float(tj)
+
+    # Exact area under step curve from 0 to H
+    knots_t.append(H)
+    rmst = 0.0
+    seg_areas = np.zeros(len(knots_s), dtype=np.float64)
+    for idx in range(len(knots_s)):
+        seg_areas[idx] = knots_s[idx] * (knots_t[idx + 1] - knots_t[idx])
+        rmst += seg_areas[idx]
+
+    # Exact Greenwood variance: sum_j (area after t_j)^2 * d_j / (n_j * (n_j - d_j))
+    tail_areas = np.cumsum(seg_areas[::-1])[::-1]
+    var_rmst = 0.0
+    for j in range(len(d_list)):
+        n_j, d_j = n_list[j], d_list[j]
+        area_after = float(tail_areas[j + 1])
+        denom = n_j * max(n_j - d_j, 1.0)
+        var_rmst += (area_after**2) * (d_j / denom)
+    return float(np.clip(rmst, 0.0, H)), float(np.sqrt(max(var_rmst, 1e-12)))
+
+
+class _DiscreteSurvivalArmModel:
+    """Fold-local discrete-time hazard model on [0, 1] (normalized horizon H=1) for RMST.
+
+    Fits swap- and permutation-invariant L2-logistic event and censoring hazards on B
+    uniform intervals of [0, 1], yielding conditional RMST mu(x), conditional remaining
+    RMST m(t_b | x), and exact doubly robust Robins-Rotnitzky pseudo-outcomes.
+    """
+
+    def __init__(self, n_bins: int = 12, g_clip: float = 0.12) -> None:
+        self.n_bins = n_bins
+        self.g_clip = g_clip
+        self.edges = np.linspace(0.0, 1.0, n_bins + 1)
+        self.dt = 1.0 / float(n_bins)
+        self.ev_models: list[tuple[float, np.ndarray]] = []
+        self.ce_models: list[tuple[float, np.ndarray]] = []
+
+    def _fit_hazard_bins(
+        self, X: np.ndarray, t_norm: np.ndarray, ind: np.ndarray, *, is_censor: bool, ev_flag: np.ndarray
+    ) -> list[tuple[float, np.ndarray]]:
+        p = X.shape[1]
+        lam = max(16.0, 0.75 * float(p))
+        models: list[tuple[float, np.ndarray]] = []
+        for b in range(self.n_bins):
+            t0, t1 = float(self.edges[b]), float(self.edges[b + 1])
+            if is_censor:
+                # Standard discrete-time convention: events precede censoring within bin
+                ev_in_bin = (t_norm >= t0) & (t_norm < t1) & (ev_flag == 1)
+                at_risk = (t_norm >= t0) & (~ev_in_bin)
+                y_bin = ((t_norm >= t0) & (t_norm < t1) & (ind == 1)).astype(np.float64)
+            else:
+                at_risk = t_norm >= t0
+                y_bin = ((t_norm >= t0) & (t_norm < t1) & (ind == 1)).astype(np.float64)
+            n_r = int(np.sum(at_risk))
+            if n_r < 8:
+                models.append((-10.0, np.zeros(p, dtype=np.float64)))
+                continue
+            y_r = y_bin[at_risk]
+            n_pos = int(np.sum(y_r))
+            if n_pos < 3 or n_pos > n_r - 3:
+                rate = float(np.clip((n_pos + 0.5) / (n_r + 1.0), 1e-4, 1.0 - 1e-4))
+                b0 = float(np.log(rate / (1.0 - rate)))
+                models.append((b0, np.zeros(p, dtype=np.float64)))
+            else:
+                b0, w = _fit_l2_logistic_newton(X[at_risk], y_r, lam=lam, max_iter=12)
+                models.append((b0, w))
+        return models
+
+    def fit(self, X: np.ndarray, t_norm: np.ndarray, event_ind: np.ndarray) -> _DiscreteSurvivalArmModel:
+        ev = np.asarray(event_ind, dtype=np.int8)
+        ce = (1 - ev).astype(np.int8)
+        self.ev_models = self._fit_hazard_bins(X, t_norm, ev, is_censor=False, ev_flag=ev)
+        self.ce_models = self._fit_hazard_bins(X, t_norm, ce, is_censor=True, ev_flag=ev)
+        return self
+
+    def _predict_curves(
+        self, X: np.ndarray, models: list[tuple[float, np.ndarray]]
+    ) -> tuple[np.ndarray, np.ndarray]:
+        n = X.shape[0]
+        H_mat = np.empty((n, self.n_bins), dtype=np.float64)
+        for b, (b0, w) in enumerate(models):
+            H_mat[:, b] = np.clip(expit(np.clip(b0 + X @ w, -20.0, 20.0)), 1e-6, 1.0 - 1e-6)
+        S_mat = np.ones((n, self.n_bins + 1), dtype=np.float64)
+        S_mat[:, 1:] = np.cumprod(1.0 - H_mat, axis=1)
+        return H_mat, S_mat
+
+    def predict_rmst_and_m(self, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Return (mu_rmst (n,), m_cond (n, n_bins + 1)) where m_cond[:, b] = E[L | T >= t_b, X]."""
+        _, S = self._predict_curves(X, self.ev_models)
+        # Trapezoidal area per bin: 0.5 * (S_b + S_{b+1}) * dt
+        seg = 0.5 * (S[:, :-1] + S[:, 1:]) * self.dt
+        tail = np.zeros_like(S)
+        tail[:, :-1] = np.cumsum(seg[:, ::-1], axis=1)[:, ::-1]
+        mu = np.clip(tail[:, 0], 1e-5, 1.0 - 1e-5)
+        m_cond = np.empty_like(S)
+        for b in range(self.n_bins + 1):
+            tb = float(self.edges[b])
+            rem = tail[:, b] / np.maximum(S[:, b], 1e-4)
+            m_cond[:, b] = np.clip(tb + rem, tb, 1.0)
+        return mu, m_cond
+
+    def dr_pseudo_outcome(
+        self, X: np.ndarray, t_norm: np.ndarray, event_ind: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Compute out-of-fold (mu_hat, Y_RR) on normalized horizon [0, 1]."""
+        mu, m_cond = self.predict_rmst_and_m(X)
+        h_c, G = self._predict_curves(X, self.ce_models)
+        G_safe = np.maximum(G, self.g_clip)
+        n = X.shape[0]
+        L = np.minimum(t_norm, 1.0)
+        delta_tilde = ((event_ind == 1) | (t_norm >= 1.0)).astype(np.float64)
+
+        # Bin index k in {0..n_bins}: k = n_bins if L >= 1.0 else floor(L / dt)
+        k_idx = np.where(t_norm >= 1.0, self.n_bins, np.clip(np.floor(L / self.dt).astype(np.int64), 0, self.n_bins - 1))
+        g_at_k = G_safe[np.arange(n), k_idx]
+        y_rr = (delta_tilde * L) / g_at_k
+
+        # Exact discrete-time censoring martingale augmentation:
+        # sum_{j=0}^{B-1} [m(t_{j+1}) / G(t_{j+1})] * (dN_C(j) - Y_risk(j) * h_C(j))
+        for j in range(self.n_bins):
+            t0, t1 = float(self.edges[j]), float(self.edges[j + 1])
+            ev_in_j = (t_norm >= t0) & (t_norm < t1) & (event_ind == 1)
+            at_risk_j = ((t_norm >= t0) & (~ev_in_j)).astype(np.float64)
+            dN_c_j = ((t_norm >= t0) & (t_norm < t1) & (event_ind == 0)).astype(np.float64)
+            dM_c_j = dN_c_j - at_risk_j * h_c[:, j]
+            y_rr += (m_cond[:, j + 1] / G_safe[:, j + 1]) * dM_c_j
+
+        # Mild stability clipping to avoid extreme IPCW leverage explosions on rare outliers
+        y_rr = np.clip(y_rr, -2.5, 3.5)
+        return mu, y_rr
+
+
 class ArmMeanBaseline:
     """Unadjusted factual arm-mean anchor (fails confounded-null falsification by design)."""
 
@@ -519,6 +680,21 @@ class ArmMeanBaseline:
     def fit_predict(self, study: FactualStudy, *, seed: int = 0) -> CausalPrediction:
         study.validate()
         a = study.A_ctx == 1
+        if study.outcome_type == "rmst":
+            assert study.event_time_ctx is not None and study.event_indicator_ctx is not None
+            assert study.rmst_horizon is not None
+            H = float(study.rmst_horizon)
+            m1, se1 = _km_rmst_and_se(study.event_time_ctx[a], study.event_indicator_ctx[a], H)
+            m0, se0 = _km_rmst_and_se(study.event_time_ctx[~a], study.event_indicator_ctx[~a], H)
+            ate = m1 - m0
+            se = float(np.sqrt(max(se1**2 + se0**2, 1e-12)))
+            return CausalPrediction(
+                mu0=np.full(study.n_q, m0, dtype=np.float64),
+                mu1=np.full(study.n_q, m1, dtype=np.float64),
+                cate=np.full(study.n_q, ate, dtype=np.float64),
+                ate=ate,
+                ate_se=se,
+            )
         y1 = study.Y_ctx[a]
         y0 = study.Y_ctx[~a]
         m1 = float(np.mean(y1)) if len(y1) > 0 else float(np.mean(study.Y_ctx))
@@ -553,11 +729,22 @@ class _CrossFitBase:
         n = study.n_ctx
         A = study.A_ctx.astype(np.float64)
         is_bin = study.outcome_type == "binary"
+        is_rmst = study.outcome_type == "rmst"
+        is_bounded = is_bin or is_rmst
 
-        # Continuous affine-equivariant scaling fitted strictly on context Y
+        # Scale strictly on context Y (or RMST horizon H -> exact horizon equivariance)
+        t_norm_ctx: np.ndarray | None = None
+        ev_ctx: np.ndarray | None = None
         if is_bin:
             y_mean, y_std = 0.0, 1.0
             Y_s = study.Y_ctx.astype(np.float64)
+        elif is_rmst:
+            assert study.rmst_horizon is not None and study.event_time_ctx is not None
+            assert study.event_indicator_ctx is not None
+            y_mean, y_std = 0.0, float(study.rmst_horizon)
+            t_norm_ctx = study.event_time_ctx.astype(np.float64) / y_std
+            ev_ctx = study.event_indicator_ctx.astype(np.int8)
+            Y_s = np.empty(n, dtype=np.float64)  # Filled out-of-fold with Robins-Rotnitzky pseudo-outcome!
         else:
             y_mean = float(np.mean(study.Y_ctx))
             y_std = float(np.std(study.Y_ctx))
@@ -606,6 +793,31 @@ class _CrossFitBase:
             for arm_val, oof_arr, q_arr in ((0, mu0_oof, mu0_q_folds), (1, mu1_oof, mu1_q_folds)):
                 mask_a = A_tr == arm_val
                 Xa = X_tr[mask_a]
+                if is_rmst:
+                    assert t_norm_ctx is not None and ev_ctx is not None
+                    ta = t_norm_ctx[tr_idx][mask_a]
+                    eva = ev_ctx[tr_idx][mask_a]
+                    if len(ta) < 10:
+                        km_m, _ = _km_rmst_and_se(ta, eva, 1.0)
+                        oof_arr[va_idx] = km_m
+                        q_arr[k] = km_m
+                        va_arm = va_idx[A[va_idx] == arm_val]
+                        Y_s[va_arm] = np.minimum(t_norm_ctx[va_arm], 1.0)
+                        continue
+                    surv = _DiscreteSurvivalArmModel(n_bins=12).fit(Xa, ta, eva)
+                    mu_va_all, _ = surv.predict_rmst_and_m(X_va)
+                    mu_q_all, _ = surv.predict_rmst_and_m(X_q)
+                    oof_arr[va_idx] = mu_va_all
+                    q_arr[k] = mu_q_all
+                    va_arm_mask = A[va_idx] == arm_val
+                    if np.any(va_arm_mask):
+                        va_arm_idx = va_idx[va_arm_mask]
+                        _, y_rr_va = surv.dr_pseudo_outcome(
+                            X_va[va_arm_mask], t_norm_ctx[va_arm_idx], ev_ctx[va_arm_idx]
+                        )
+                        Y_s[va_arm_idx] = y_rr_va
+                    continue
+
                 Ya = Y_tr[mask_a]
                 if len(Ya) < 5:
                     fallback = float(np.mean(Ya)) if len(Ya) > 0 else float(np.mean(Y_tr))
@@ -634,7 +846,7 @@ class _CrossFitBase:
 
         psi1 = float(np.mean(psi1_i))
         psi0 = float(np.mean(psi0_i))
-        if is_bin:
+        if is_bounded:
             psi1 = float(np.clip(psi1, 1e-4, 1.0 - 1e-4))
             psi0 = float(np.clip(psi0, 1e-4, 1.0 - 1e-4))
         ate_s = psi1 - psi0
@@ -643,7 +855,8 @@ class _CrossFitBase:
         return {
             "A": A,
             "Y_s": Y_s,
-            "is_bin": is_bin,
+            "is_bin": is_bounded,
+            "is_rmst": is_rmst,
             "y_mean": y_mean,
             "y_std": y_std,
             "folds": folds,

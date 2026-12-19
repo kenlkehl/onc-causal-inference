@@ -21,6 +21,7 @@ from .dgp_core import (
     FrozenScoreNormalizer,
     assemble_study_and_truth,
     build_frozen_arms_and_propensity,
+    build_frozen_rmst_arms_and_propensity,
     build_symmetric_table_spec,
     sample_symmetric_table,
     simulate_longitudinal_cohort,
@@ -578,8 +579,160 @@ def _longitudinal_or_multimodal_study(spec: StudySpec) -> tuple[FactualStudy, Or
     )
 
 
+def _rmst_study(spec: StudySpec) -> tuple[FactualStudy, OracleTruth]:
+    """Tier 1 Dev right-censored survival/RMST studies (tabular or longitudinal)."""
+    is_long = spec.regime == "T1_rmst_longitudinal"
+    horizon = float(spec.params.get("horizon", 365.0))
+    rng_law = np.random.default_rng([10401, spec.seed])
+    rng_ref = np.random.default_rng([10402, spec.seed])
+    rng_ctx = np.random.default_rng([10403, spec.seed, spec.n_ctx])
+    rng_q = np.random.default_rng([10404, spec.seed])
+    rng_out = np.random.default_rng([10405, spec.seed, spec.n_ctx])
+
+    X_ctx_obs: np.ndarray | None = None
+    X_q_obs: np.ndarray | None = None
+    names: tuple[str, ...] = ()
+    hist_ctx: Any = None
+    hist_q: Any = None
+    active_exposed: tuple[int, ...] = ()
+
+    if is_long:
+        _, obs_ref = simulate_longitudinal_cohort(N_REF_LONG, rng_ref, TIER1_LEXICON, render_notes=False)
+        hist_ctx, obs_ctx = simulate_longitudinal_cohort(spec.n_ctx, rng_ctx, TIER1_LEXICON, render_notes=True)
+        hist_q, obs_q = simulate_longitudinal_cohort(spec.n_q, rng_q, TIER1_LEXICON, render_notes=True)
+        keys = [
+            "cr_last", "cr_slope", "hgb_last", "hgb_slope", "alb_last", "ldh_last",
+            "wt_change", "ecog_last", "finding_brain_mets", "finding_biomarker_pos",
+        ]
+        F_ref_raw = np.column_stack([obs_ref[k] for k in keys])
+        F_ctx_raw = np.column_stack([obs_ctx[k] for k in keys])
+        F_q_raw = np.column_stack([obs_q[k] for k in keys])
+        Z_ref = _std_cols(F_ref_raw, F_ref_raw)
+        Z_ctx = _std_cols(F_ref_raw, F_ctx_raw)
+        Z_q = _std_cols(F_ref_raw, F_q_raw)
+        p = len(keys)
+    else:
+        p = int(spec.params.get("p", 24))
+        table_spec = build_symmetric_table_spec(p, rng_law, with_proxy_clusters=True, heavy_tails=False)
+        X_ref_raw, _ = sample_symmetric_table(table_spec, N_REF_TAB, rng_ref, apply_missing=False)
+        X_ctx_raw, X_ctx_obs = sample_symmetric_table(table_spec, spec.n_ctx, rng_ctx, apply_missing=False)
+        X_q_raw, X_q_obs = sample_symmetric_table(
+            table_spec, spec.n_q, rng_q, apply_missing=False, guard_min_obs=False
+        )
+        Z_ref = _std_cols(X_ref_raw, X_ref_raw)
+        Z_ctx = _std_cols(X_ref_raw, X_ctx_raw)
+        Z_q = _std_cols(X_ref_raw, X_q_raw)
+        names = tuple(f"x_{j:03d}" for j in range(p))
+
+    pool = rng_law.permutation(p)
+    c_idx = pool[:4]
+    y_idx = pool[:5]
+    m_idx = pool[2:5] if rng_law.random() < 0.5 else pool[5:8]
+    w_t = rng_law.choice([-1.0, 1.0], 4) * rng_law.uniform(0.45, 0.95, 4)
+    w_y = rng_law.choice([-1.0, 1.0], 5) * rng_law.uniform(0.40, 0.90, 5)
+    w_m = rng_law.choice([-1.0, 1.0], 3) * rng_law.uniform(0.50, 0.95, 3)
+
+    sign = float(spec.params.get("sign", rng_law.choice([-1.0, 1.0])))
+    placement = float(spec.params.get("placement", rng_law.choice([0.0, 0.5, 1.0])))
+    prop_strength = float(spec.params.get("prop_strength", 1.1))
+    target_treat = float(spec.params.get("target_treat", rng_law.uniform(0.38, 0.62)))
+    target_censor = float(spec.params.get("target_censor_rate", 0.30))
+    censor_strength = float(spec.params.get("censor_strength", 0.0))
+    censor_arm_shift = float(spec.params.get("censor_arm_shift", 0.0))
+    shape_t = float(spec.params.get("shape_t", 1.25))
+    ate_shift = float(spec.params.get("ate_shift", 0.16))
+    cate_sd = float(spec.params.get("cate_sd", 0.48))
+    is_null = False
+    is_zero = False
+
+    def prop_fn(Z: np.ndarray) -> np.ndarray:
+        return Z[:, c_idx] @ w_t
+
+    def base_fn(Z: np.ndarray) -> np.ndarray:
+        return Z[:, y_idx] @ w_y
+
+    def cate_fn(Z: np.ndarray) -> np.ndarray:
+        return Z[:, m_idx] @ w_m
+
+    def censor_fn(Z: np.ndarray) -> np.ndarray:
+        return 0.7 * Z[:, c_idx[0]] - 0.6 * Z[:, y_idx[1]]
+
+    if spec.regime == "T1_rmst_conf_null":
+        is_null = True
+        is_zero = True
+        ate_shift = 0.0
+        cate_sd = 0.0
+        prop_strength = 1.4
+        censor_strength = 0.55
+        cate_fn = lambda Z: np.zeros(len(Z))
+    elif spec.regime == "T1_rmst_nonlinear":
+        knot = float(np.median(Z_ref[:, m_idx[0]]))
+        cate_fn = lambda Z: (
+            0.7 * np.maximum(0.0, Z[:, m_idx[0]] - knot)
+            + 0.7 * (Z[:, m_idx[0]] * Z[:, m_idx[1]])
+            + 0.5 * np.tanh(Z[:, m_idx[2]])
+        )
+    elif is_long:
+        prop_fn = lambda Z: 0.7 * Z[:, 0] + 0.6 * Z[:, 1] - 0.5 * Z[:, 3] + 0.6 * Z[:, 7]
+        base_fn = lambda Z: 0.7 * Z[:, 2] + 0.6 * Z[:, 4] - 0.5 * Z[:, 5] + 0.6 * Z[:, 8]
+        cate_fn = lambda Z: 0.7 * Z[:, 1] - 0.6 * Z[:, 3] + 0.7 * Z[:, 9]
+        censor_fn = lambda Z: 0.6 * Z[:, 0] + 0.5 * Z[:, 7]
+
+    eval_fn = build_frozen_rmst_arms_and_propensity(
+        prop_fn,
+        base_fn,
+        cate_fn,
+        Z_ref,
+        horizon=horizon,
+        target_treat_rate=target_treat,
+        prop_strength=prop_strength,
+        prop_clip=(0.05, 0.95),
+        target_median_ratio=float(spec.params.get("target_median_ratio", 0.90)),
+        base_strength=0.65,
+        ate_shift=ate_shift,
+        cate_sd_target=cate_sd,
+        placement=placement,
+        sign=sign,
+        shape_t=shape_t,
+        censor_raw_fn=censor_fn if censor_strength > 0.0 else None,
+        censor_strength=censor_strength,
+        censor_arm_shift=censor_arm_shift,
+        target_censor_rate=target_censor,
+        shape_c=1.10,
+    )
+    if not is_long:
+        active = set(c_idx.tolist()) | set(y_idx.tolist()) | (set() if is_null else set(m_idx.tolist()))
+        active_exposed = tuple(sorted(int(table_spec.inv_perm[j]) for j in active))
+
+    return assemble_study_and_truth(
+        study_id=spec.study_id,
+        tier="tier1_dev",
+        regime=spec.regime,
+        outcome_type="rmst",
+        modality="longitudinal_text_only" if is_long else "tabular_only",
+        n_ctx=spec.n_ctx,
+        n_q=spec.n_q,
+        eval_ref=eval_fn(Z_ref),
+        eval_ctx=eval_fn(Z_ctx),
+        eval_q=eval_fn(Z_q),
+        rng_outcome=rng_out,
+        X_manual_ctx=X_ctx_obs,
+        X_manual_q=X_q_obs,
+        manual_feature_names=names,
+        histories_ctx=hist_ctx,
+        histories_q=hist_q,
+        outcome_scale=horizon,
+        is_null_cate=is_null,
+        is_exact_zero_effect=is_zero,
+        active_manual_cols=active_exposed,
+        metadata={"sign": sign, "placement": placement, "horizon": horizon, "target_censor": target_censor},
+    )
+
+
 def build_tier1_study(spec: StudySpec) -> tuple[FactualStudy, OracleTruth]:
     """Materialize a single Tier 1 study + separate OracleTruth."""
+    if spec.regime.startswith("T1_rmst_"):
+        return _rmst_study(spec)
     if spec.regime == "T1_partial_obs_mar":
         return _partial_obs_mar_study(spec)
     if spec.regime in (
@@ -597,6 +750,8 @@ def get_tier1_specs(profile: str = "fast_dev") -> list[StudySpec]:
     Profiles:
       - ``fast_dev``: 13 diverse studies (<60s total CPU runtime per estimator).
       - ``full_dev``: 37 studies across all regimes and n in {500, 1500, 4000}.
+      - ``rmst_dev``: 6 right-censored survival/RMST dev studies (null, non-informative,
+        informative censoring, nonlinear, imbalanced, longitudinal).
     """
     if profile == "fast_dev":
         n_q = 600
@@ -649,5 +804,15 @@ def get_tier1_specs(profile: str = "fast_dev") -> list[StudySpec]:
         specs.append(StudySpec("t1_partial_bin", "T1_partial_obs_mar", 2070, 1500, n_q, {"p": 12, "outcome_type": "binary"}))
         specs.append(StudySpec("t1_partial_cont", "T1_partial_obs_mar", 2071, 1500, n_q, {"p": 12, "outcome_type": "continuous"}))
         return specs
+
+    if profile == "rmst_dev":
+        return [
+            StudySpec("t1_rmst_null", "T1_rmst_conf_null", 3001, 1000, 500, {"p": 24, "horizon": 365.0, "target_censor_rate": 0.30}),
+            StudySpec("t1_rmst_noninf", "T1_rmst_linear", 3002, 1200, 500, {"p": 24, "horizon": 365.0, "target_censor_rate": 0.30, "censor_strength": 0.0}),
+            StudySpec("t1_rmst_inf_cens", "T1_rmst_linear", 3003, 1200, 500, {"p": 24, "horizon": 365.0, "target_censor_rate": 0.35, "censor_strength": 0.80, "censor_arm_shift": 0.45}),
+            StudySpec("t1_rmst_nl_int", "T1_rmst_nonlinear", 3004, 1500, 500, {"p": 24, "horizon": 12.0, "target_censor_rate": 0.25, "censor_strength": 0.50}),
+            StudySpec("t1_rmst_imb", "T1_rmst_linear", 3005, 1200, 500, {"p": 24, "horizon": 365.0, "target_treat": 0.20, "prop_strength": 1.3, "target_censor_rate": 0.30, "censor_strength": 0.50}),
+            StudySpec("t1_rmst_long", "T1_rmst_longitudinal", 3006, 800, 400, {"horizon": 365.0, "target_censor_rate": 0.30, "censor_strength": 0.60}),
+        ]
 
     raise ValueError(f"Unknown Tier 1 profile: {profile!r}")

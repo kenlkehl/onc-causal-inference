@@ -485,3 +485,179 @@ def test_fast_dev_end_to_end_runtime_and_ledger(tmp_path: Path) -> None:
     assert entry["method"] == "aipw_constant"
     assert entry["tier"] == "tier2_locked"
     assert entry["combined_predictions_sha256"] == res_t2["combined_predictions_sha256"]
+
+
+# ---------------------------------------------------------------------------
+# 10. Right-Censored Survival / RMST Support, Robins-Rotnitzky EIF & Equivariance
+# ---------------------------------------------------------------------------
+
+def test_rmst_oracles_baselines_and_equivariance() -> None:
+    from benchmarks.swarm_bench_v1.anti_cheating import probe_rmst_swap_and_horizon_equivariance
+    from benchmarks.swarm_bench_v1.oracles import weibull_rmst_oracles
+    from scripts.swarm.theory_scripts.compute_ate_cate_bounds import rmst_conditional_eif_variance
+
+    # Exact match with theorist's closed-form Exponential Robins-Rotnitzky EIF variance
+    H = 365.0
+    le = np.log(2.0) / 365.0
+    lc = 0.0018
+    mu_th, var_unc_th, var_eif_th = rmst_conditional_eif_variance(le, lc, horizon=H, n_grid=2000)
+    res = weibull_rmst_oracles(np.array([1.0 / le]), 1.0, np.array([1.0 / lc]), 1.0, H, n_grid=300)
+    assert abs(mu_th - res["mu"][0]) / H < 1e-4
+    assert abs(var_unc_th - res["var_unc"][0]) / var_unc_th < 5e-4
+    assert abs(var_eif_th - res["var_eif"][0]) / var_eif_th < 1e-3
+
+    # End-to-end Tier 1 rmst_dev evaluation (6 studies)
+    res_dr = evaluate_estimator(
+        CrossFitDRRidgeBaseline(),
+        tier="tier1_dev",
+        profile="rmst_dev",
+        seed=0,
+        run_probes=False,
+        record_ledger=False,
+    )
+    assert res_dr["n_studies"] == 6
+    ov = res_dr["summary"]["crossfit_dr_ridge"]["overall"]
+    assert ov["coherence_arm_cate_max"] < 1e-10
+    assert ov["rmst_r2_ratio_mean"] > 0.50
+    assert ov["pooled_het_skill"] > 0.15
+    assert np.isfinite(ov["ate_z_rms"]) and np.isfinite(ov["ate_rep_to_eif_se_median"])
+    assert "Arms (RMST)" in format_markdown_report(res_dr)
+
+    # Prediction outside [0, H] must raise
+    bad_pred = CausalPrediction(
+        mu0=np.array([-5.0, 10.0]),
+        mu1=np.array([10.0, 400.0]),
+        cate=np.array([15.0, 390.0]),
+        ate=200.0,
+        ate_se=5.0,
+    )
+    with pytest.raises(ValueError, match="RMST"):
+        bad_pred.validate(2, "rmst", horizon=365.0)
+
+    # Exact RMST treatment-swap & horizon-scale equivariance
+    pr = probe_rmst_swap_and_horizon_equivariance(CrossFitDRRidgeBaseline(), seed=0)
+    assert pr.passed, f"RMST equivariance failed: {pr.details}"
+    assert pr.details["swap_norm_err"] < 1e-10
+    assert pr.details["horizon_scale_norm_err"] < 1e-10
+
+
+# ---------------------------------------------------------------------------
+# 11. Extended Probes & Tier 2B AST Protection
+# ---------------------------------------------------------------------------
+
+def test_extended_probes_and_tier2b_ast_protection(tmp_path: Path) -> None:
+    from benchmarks.swarm_bench_v1.anti_cheating import (
+        probe_small_n_stability,
+        probe_text_note_order_and_boilerplate_invariance,
+    )
+
+    bad_file = tmp_path / "cheater_2b.py"
+    bad_file.write_text(
+        "from benchmarks.swarm_bench_v1 import tier2b_locked\n"
+        "def f(): return 'tier2b_manifest.json'\n",
+        encoding="utf-8",
+    )
+    rep = audit_estimator_source([bad_file])
+    assert not rep.passed and len(rep.violations) >= 2
+
+    est = CrossFitDRRidgeBaseline()
+    r_txt = probe_text_note_order_and_boilerplate_invariance(est, seed=0)
+    assert r_txt.passed, f"Text invariance probe failed: {r_txt.details}"
+    r_sm = probe_small_n_stability(est, seed=0)
+    assert r_sm.passed, f"Small-n probe failed: {r_sm.details}"
+
+
+# ---------------------------------------------------------------------------
+# 12. Tier 2B Manifest Lock, Disjointness, All 23 Studies, & Shortcut Audit
+# ---------------------------------------------------------------------------
+
+def test_tier2b_manifest_disjointness_and_shortcut_audit(tmp_path: Path) -> None:
+    from benchmarks.swarm_bench_v1 import tier2b_locked, verify_tier2b_manifest
+    from benchmarks.swarm_bench_v1.runner import TIER2B_MANIFEST_PATH
+
+    # Verify Tier 2B manifest integrity & tamper detection
+    m2b = verify_tier2b_manifest(TIER2B_MANIFEST_PATH)
+    assert m2b["n_studies"] == 23
+    tampered = dict(m2b)
+    tampered["tier2b_locked_sha256"] = "f" * 64
+    bad_m = tmp_path / "bad_2b_manifest.json"
+    bad_m.write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="integrity failure"):
+        verify_tier2b_manifest(bad_m)
+
+    # Zero phrase overlap between Tier 2B narrative prose and BOTH Tier 1 & Tier 2A lexicons
+    def _lex_set(lex) -> set[str]:
+        out: set[str] = set()
+        for mp in (
+            lex.lab_templates, lex.vital_templates, lex.finding_affirmed,
+            lex.finding_negated, lex.finding_uncertain, lex.trajectory_phrases,
+        ):
+            for vals in mp.values():
+                out.update(s.lower().strip() for s in vals)
+        out.update(s.lower().strip() for s in lex.boilerplate_sentences)
+        out.update(s.lower().strip() for s in lex.note_types)
+        for nt, txt in lex.distractor_notes:
+            out.add(nt.lower().strip())
+            out.add(txt.lower().strip())
+        return out
+
+    t2b_phrases: set[str] = set()
+    for cdict in tier2b_locked._NARRATIVE_CONCEPTS.values():
+        for vals in cdict.values():
+            t2b_phrases.update(s.lower().strip() for s in vals)
+    t2b_phrases.update(s.lower().strip() for s in tier2b_locked._T2B_BOILERPLATE)
+    t2b_phrases.update(s.lower().strip() for s in tier2b_locked._T2B_NOTE_TYPES)
+    for nt, txt in tier2b_locked._T2B_DISTRACTORS:
+        t2b_phrases.add(nt.lower().strip())
+        t2b_phrases.add(txt.lower().strip())
+    assert not (t2b_phrases & _lex_set(TIER1_LEXICON))
+    assert not (t2b_phrases & _lex_set(tier2_locked.TIER2_LEXICON))
+
+    # Smoke-build & validate all 23 Tier 2B studies + verify pure notes-only & sign/placement balance
+    signs, placements = [], []
+    for spec in tier2b_locked.get_tier2b_specs():
+        study, truth = tier2b_locked.build_tier2b_study(spec)
+        study.validate()
+        assert truth.study_id == spec.study_id
+        if spec.study_id in ("t2b_paraphrase_notes_bin", "t2b_paraphrase_notes_cont", "t2b_null_notes_only_bin"):
+            assert study.X_manual_ctx is None and study.histories_ctx is not None
+            assert all(len(h.labs) == 0 and len(h.vitals) == 0 and len(h.pros) == 0 for h in study.histories_ctx)
+        if not truth.is_exact_zero_effect:
+            signs.append(float(truth.metadata["sign"]))
+            placements.append(float(truth.metadata["placement"]))
+    pos_frac = sum(1 for x in signs if x > 0) / len(signs)
+    assert 0.25 <= pos_frac <= 0.75
+    assert set(placements) == {0.0, 0.5, 1.0}
+
+    # Covariate-only shortcut audit across 24 wide/MNAR Tier 2B studies
+    s_corr, s_miss, s_var, labels = [], [], [], []
+    for i in range(12):
+        for sp in (
+            StudySpec(f"u2b_tab_{i}", "T2B_realistic_low_snr_het", 7300 + i, 450, 80, {"p": 32, "outcome_type": "binary"}),
+            StudySpec(f"u2b_mnar_{i}", "T2B_categorical_ordinal_mnar", 7400 + i, 450, 80, {"p": 24, "outcome_type": "binary"}),
+        ):
+            study, truth = tier2b_locked.build_tier2b_study(sp)
+            X = study.X_manual_ctx
+            assert X is not None
+            p = X.shape[1]
+            active = set(truth.active_manual_cols)
+            miss = np.mean(~np.isfinite(X), axis=0)
+            Xi = X.copy()
+            for j in range(p):
+                v = Xi[np.isfinite(Xi[:, j]), j]
+                Xi[~np.isfinite(Xi[:, j]), j] = float(np.median(v)) if len(v) else 0.0
+            var = np.var(Xi, axis=0)
+            sd = np.std(Xi, axis=0)
+            Xz = (Xi - np.mean(Xi, axis=0)) / np.where(sd > 1e-8, sd, 1.0)
+            C = np.abs((Xz.T @ Xz) / len(Xz))
+            np.fill_diagonal(C, 0.0)
+            mc = np.max(C, axis=1)
+            for j in range(p):
+                s_corr.append(float(mc[j]))
+                s_miss.append(float(miss[j]))
+                s_var.append(float(var[j]))
+                labels.append(1.0 if j in active else 0.0)
+    y = np.array(labels)
+    assert 0.45 <= exact_counterfactual_auroc(np.array(s_corr), y) <= 0.55
+    assert 0.45 <= exact_counterfactual_auroc(np.array(s_miss), y) <= 0.55
+    assert 0.45 <= exact_counterfactual_auroc(np.array(s_var), y) <= 0.55

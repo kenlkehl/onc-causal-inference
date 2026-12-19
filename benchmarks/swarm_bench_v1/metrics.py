@@ -241,7 +241,7 @@ def score_prediction(
     prediction_digest: str | None = None,
 ) -> dict[str, Any]:
     """Score one frozen ``CausalPrediction`` against ``OracleTruth`` across all 3 targets."""
-    pred.validate(truth.n_q, truth.outcome_type)
+    pred.validate(truth.n_q, truth.outcome_type, horizon=truth.horizon)
     scale = float(truth.outcome_scale) if truth.outcome_scale > 0 else 1.0
 
     # --- Target 1: ATE ---
@@ -497,6 +497,26 @@ def _aggregate_subset(
         if np.isfinite(emp_sd) and emp_sd > 1e-12
         else float("nan")
     )
+    # Scale-invariant standardized ATE z-RMS and reported-to-EIF SE ratios (separates bias vs SE truncation)
+    z_ratios = np.array(
+        [
+            r["ate_bias_pop"] / r["ate_se_reported"]
+            for r in rows
+            if np.isfinite(r["ate_se_reported"]) and r["ate_se_reported"] > 1e-12
+        ],
+        dtype=np.float64,
+    )
+    ate_z_rms = float(np.sqrt(np.mean(z_ratios**2))) if z_ratios.size else float("nan")
+    se_to_eif = np.array(
+        [
+            r["ate_se_reported"] / r["ate_eif_se"]
+            for r in rows
+            if np.isfinite(r["ate_eif_se"]) and r["ate_eif_se"] > 1e-12
+        ],
+        dtype=np.float64,
+    )
+    ate_rep_to_eif_se_median = float(np.median(se_to_eif)) if se_to_eif.size else float("nan")
+    ate_rep_to_eif_se_p10 = float(np.quantile(se_to_eif, 0.10)) if se_to_eif.size else float("nan")
 
     non_null = [r for r in rows if not r["null_cate"]]
     null_rows = [r for r in rows if r["null_cate"]]
@@ -509,6 +529,7 @@ def _aggregate_subset(
 
     bin_rows = [r for r in rows if r["outcome_type"] == "binary"]
     cont_rows = [r for r in rows if r["outcome_type"] == "continuous"]
+    rmst_rows = [r for r in rows if r["outcome_type"] == "rmst"]
 
     out: dict[str, Any] = {
         "n_studies": n_studies,
@@ -520,6 +541,9 @@ def _aggregate_subset(
         "ate_eif_rms_norm": eif_rms_norm,
         "ate_eif_efficiency_ratio": eif_eff_ratio,
         "ate_se_calibration_ratio": se_cal_ratio,
+        "ate_z_rms": ate_z_rms,
+        "ate_rep_to_eif_se_median": ate_rep_to_eif_se_median,
+        "ate_rep_to_eif_se_p10": ate_rep_to_eif_se_p10,
         "ate_ci_coverage_pop": _nanmean([r["ate_ci_covered_pop"] for r in rows]),
         "ate_ci_coverage_query": _nanmean([r["ate_ci_covered_query"] for r in rows]),
         # CATE
@@ -557,6 +581,12 @@ def _aggregate_subset(
         out["binary_slope_logit_mean"] = _nanmean([r["arm_slope_logit_mean"] for r in bin_rows])
     if cont_rows:
         out["continuous_r2_ratio_mean"] = _nanmean([r["arm_r2_ratio_mean"] for r in cont_rows])
+    if rmst_rows:
+        out["rmst_r2_ratio_mean"] = _nanmean([r["arm_r2_ratio_mean"] for r in rmst_rows])
+        out["rmst_rmse_norm_rms"] = float(np.sqrt(np.mean([r["arm_rmse_norm"] ** 2 for r in rmst_rows])))
+        out["rmst_ece_mean_norm"] = _nanmean([r["arm_ece_mean_norm"] for r in rmst_rows])
+        out["rmst_ece_marginal_norm"] = _nanmean([r["arm_ece_marginal_norm"] for r in rmst_rows])
+        out["rmst_slope_linear_mean"] = _nanmean([r["arm_slope_linear_mean"] for r in rmst_rows])
 
     # Study-level bootstrap CI for pooled_het_skill when >= 4 non-null studies
     if n_boot > 0 and len(non_null) >= 4:
