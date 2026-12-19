@@ -88,6 +88,10 @@ def study(a):
     model = Estimator.load(a.model, device=a.device, with_text="notes" in data)
     if getattr(a, "word_factors", False):
         model = model.with_word_factors()
+    if getattr(a, "report_factors", False):
+        model = model.with_report_factors(getattr(a, "report_encoder", None), device=a.device)
+    elif getattr(a, "report_encoder", None) is not None:
+        raise ValueError("--report-encoder requires --report-factors")
     grouped = getattr(a, "group_phrases", False)
     if grouped and not a.language_model:
         raise ValueError("--group-phrases requires --language-model")
@@ -145,7 +149,16 @@ if __name__ == "__main__":
     p.add_argument("--device", default="cpu")
     p.add_argument("--summaries", nargs="+", choices=["last", "mean", "change"], default=["last"])
     p.add_argument("--language-model", type=Path)
+    group = p.add_mutually_exclusive_group()
+    group.add_argument(
+        "--report-factors",
+        action="store_true",
+        help="learn indirect measurements from patterns of recurring statements",
+    )
     p.add_argument(
+        "--report-encoder", type=Path, help="optional local sentence model for matching new wording"
+    )
+    group.add_argument(
         "--word-factors",
         action="store_true",
         help="also learn groups of noisy word indicators from this study",

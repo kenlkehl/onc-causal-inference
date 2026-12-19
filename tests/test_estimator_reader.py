@@ -150,6 +150,33 @@ def test_raw_inference_no_hidden_labels(tmp_path):
         Estimator.load(tmp_path / "saved")
 
 
+def test_optional_report_factors_context_only(tmp_path):
+    from oci.estimator_lab.phrase_groups import PhraseGroups
+    from scripts.estimator_lab.oblique import simulate
+
+    records = simulate(2, 860, 6, style=0.77)
+    base = build(tmp_path)
+    probe = base.with_report_factors()
+    c, q = records.context, records.usual
+    a, b, meta = probe.reader.read(c, q)
+    d = meta["factor_columns"]
+    assert 1 <= d <= 32
+    expected = PhraseGroups.fit(c, restrict=True)
+    np.testing.assert_allclose(a[:, -d:], expected.transform(c))
+    np.testing.assert_allclose(b[:, -d:], expected.transform(q))
+    # Out-of-sample language never changes the vocabulary or weights.
+    aa, bb, _ = probe.reader.read(c, [q[0], None, records.changed[2]])
+    np.testing.assert_allclose(aa, a)
+    np.testing.assert_allclose(bb[0], b[0], atol=1.0e-6)
+    assert np.isnan(bb[1]).all()
+    with pytest.raises(ValueError, match="either word or report"):
+        probe.with_word_factors()
+    with pytest.raises(ValueError, match="either word or report"):
+        base.with_word_factors().with_report_factors()
+    with pytest.raises(ValueError, match="checkpoint"):
+        base.with_report_factors(tmp_path / "missing")
+
+
 def test_horizon_support(tmp_path):
     reader = build(tmp_path)
     a = np.arange(30) % 2

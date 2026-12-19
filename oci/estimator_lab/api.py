@@ -58,6 +58,8 @@ class TextReader:
     statements: object = None
     visit_groups: int = 0
     word_factors: str | None = None
+    report_encoder: object = None
+    report_alternatives: bool = True
 
     def _neural(self, records, present):
         x = np.full((len(records), self.transform.matrix.shape[1]), np.nan)
@@ -119,6 +121,12 @@ class TextReader:
                 from .inventory import WordInventory
 
                 words = WordInventory.fit(valid)
+            elif self.word_factors == "statements":
+                from .phrase_groups import PhraseGroups
+
+                words = PhraseGroups.fit(
+                    valid, encoder=self.report_encoder, restrict=self.report_alternatives
+                )
             elif self.word_factors == "frequency":
                 from .incidence import WordFactors
 
@@ -205,11 +213,43 @@ class Estimator:
         """
         if self.reader is None:
             raise ValueError("this bundle has no text encoder")
+        if self.reader.word_factors == "statements":
+            raise ValueError("select either word or report factors")
         if method not in ("context", "frequency", "enriched"):
             raise ValueError("unknown word factorization")
         if method == "enriched" and self.reader.background is None:
             raise ValueError("no reference population for vocabulary weighting")
         return replace(self, reader=replace(self.reader, word_factors=method))
+
+    def with_report_factors(self, directory=None, *, device="cpu", batch=64, alternatives=True):
+        """Add factors learned from reports that tend to appear together.
+
+        An optional, locally installed sentence embedding model can provide
+        soft matches to unseen wording. Learning the associations uses
+        the context histories alone. Use alternatives=False to allow phrases
+        with no recurring alternative. Choose either report or word factors.
+        """
+        if self.reader is None:
+            raise ValueError("this bundle has no text encoder")
+        if self.reader.word_factors not in (None, "statements"):
+            raise ValueError("select either word or report factors")
+        encoder = None
+        if directory is not None:
+            from .language import SentenceEncoder
+
+            path = Path(directory)
+            if not path.is_dir():
+                raise ValueError("supply a local checkpoint directory")
+            encoder = SentenceEncoder(path, device=device, batch_size=batch)
+        return replace(
+            self,
+            reader=replace(
+                self.reader,
+                word_factors="statements",
+                report_encoder=encoder,
+                report_alternatives=alternatives,
+            ),
+        )
 
     def with_language_model(
         self, directory, *, device="cpu", batch=96, threshold=None, expanded=False, grouped=False
