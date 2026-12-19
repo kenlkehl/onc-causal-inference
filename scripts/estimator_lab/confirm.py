@@ -14,7 +14,7 @@ import warnings
 from collections import Counter
 from pathlib import Path
 
-from . import chart_check, external
+from . import calibration_bins, chart_check, external
 from .chart_inputs import DEFAULT_LANGUAGE
 from .confirm_models import (
     BASE,
@@ -45,6 +45,7 @@ def implementation():
             "confirm_models",
             "external",
             "metrics",
+            "calibration_bins",
             "development",
             "notes_panel",
             "history",
@@ -140,6 +141,9 @@ def evaluate(fn, ex):
         "sha": fingerprint(ex),
         "scored": bool(values),
         "scores": {name: score(v, ex) for name, v in values.items()},
+        "selected_curve": calibration_bins.profiles(values["selected"], ex)
+        if "selected" in values
+        else None,
         "warnings": dict(issues),
         "seconds": elapsed,
     }

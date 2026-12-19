@@ -54,6 +54,10 @@ def studies(name, i):
         from .mixed_panel import augmented
 
         yield from augmented(i)
+    elif name == "remainder":
+        from .remainder_panel import studies as remainder
+
+        yield from remainder(i)
     elif name == "clean":
         from .clean_panel import studies as clean
 
