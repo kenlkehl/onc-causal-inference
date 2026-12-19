@@ -37,3 +37,31 @@ The [scoring pass](../scripts/estimator_lab/transfer_information.py) includes th
 ~~~bash
 python -m scripts.estimator_lab.transfer_information lab/reader_work/information
 ~~~
+
+## Results
+
+**Three-factor effects had a similar median amount of information in the factual responses as single-factor effects. Much less of it lined up with any one product in the search.** Combining text and dated measurements gave the following results. The first five numeric columns are medians taken separately over the 48 conditions of each order. The last column is the achieved reduction in centered mean squared effect error from the original hybrid.
+
+| Factors in the effect | Distance K, nats | Signal S | Best squared correlation | Best component | Largest noise score | Actual personalization gain |
+|---|---:|---:|---:|---:|---:|---:|
+| One | 5.08 | 3.19 | .73 | 2.84 | 5.14 | 42.9% |
+| Two | 5.30 | 3.24 | .40 | 1.99 | 5.16 | 16.0% |
+| Three | 5.37 | 3.33 | .24 | 1.63 | 5.20 | 1.7% |
+
+In the three-factor cases the median signed correlation on external patients was .48. Providing all 70 documented measurements raised the best squared correlation in context to .39, the external correlation to .60, and the gain to 4.7%. A smaller candidate set also reduced the median largest noise score to 4.45. The ideal component exceeded the noise comparison in 1 of 48 conditions with the two readers and 4 of 48 with the documented measurements.
+
+The treatment model can learn shorter patterns without paying the noise cost of selecting among all triples. It also uses priors, alternative regressions and combinations of features. Strong positive gain for one-factor studies is compatible with a median score below the highest noise value in the **entire** search. The best component can depend on any number of measurements up to three, regardless of how the effect was generated.
+
+### Variation across studies matters
+
+For three-factor step functions the median distance to a constant benefit was 11.59 nats. For three-factor smooth surfaces it was 2.31. More flexibility in the search can help only if observations contain enough information to use that flexibility. The 48 conditions with exactly constant differences all had distances below $10^{-12}$.
+
+Here are all 144 varying-effect studies with the combined reader. Classify them by comparing $S$ and the strongest component with the noise maximum in each study. These exploratory strata use knowledge of the answers. They are unavailable to a deployed model.
+
+| Signal relative to the noise comparison | Conditions | Median K | Median best component | Actual personalization gain |
+|---|---:|---:|---:|---:|
+| Below even with the correct direction | 108 | 3.25 | 1.57 | 1.1% |
+| Above with correct direction, below with the best available product | 22 | 22.97 | 4.48 | 19.2% |
+| Above with the best available product | 14 | 35.01 | 6.23 | 47.5% |
+
+Contexts ranged from 1,306 to 3,307 patients. Across the 72 designs with varying benefit, median K was 5.39 under random assignment at different treatment rates, 5.09 under selection, and 6.67 in a hypothetical repeat with balanced assignment. These numbers describe how far the factual response distributions are from the closest constant alternative conditional on known covariates. They do not include the additional difficulty of estimating confounders or predicting from a partial chart. It would be premature to use these as a sample size calculation for clinical applications.

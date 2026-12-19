@@ -104,6 +104,19 @@ Each entry is a diagnostic R² on the query patients, averaged equally across po
 
 Having explicit measurements helped the PFN recover the timing interaction. Increasing the number of histories used to train the convolutional reader helped considerably on the cancer-specific factor. Neither observation establishes how well a new study can learn the effect of these variables from its outcomes.
 
+The treatment results show why the information checks alone cannot decide which reader to use. Each triple is the RMSE for **CATE / ATE / arm outcomes** on the same 90 studies. The arm column here pools both arms before taking the square root. A joint projection compresses both neural vectors to the same 80 shared coordinates.
+
+| Reader | Binary | Continuous | RMST |
+|---|---:|---:|---:|
+| Convolutional | 7.28 / 1.99 / 11.27 | .243 / .068 / .522 | 8.04 / 1.78 / 10.08 |
+| PFN with amounts | 7.04 / 2.06 / 11.44 | .241 / .067 / .521 | 7.81 / 1.76 / 10.19 |
+| Joint projection with zeroed PFN | 7.33 / 2.06 / 11.64 | .244 / .067 / .538 | 7.99 / 1.74 / 10.31 |
+| Joint projection with PFN amounts | 7.19 / 2.12 / 11.14 | .235 / .063 / .485 | 7.75 / 1.81 / 9.69 |
+| Joint projection with weighted summaries | 7.05 / 2.00 / 10.71 | .237 / .064 / .493 | 7.85 / 1.67 / 9.61 |
+| Convolution trained on the larger sample, same projection sample | 6.98 / 2.06 / 10.25 | .231 / .066 / .464 | 7.60 / 1.73 / 9.13 |
+
+At equal exposure to the historical response tasks, the PFN reader had lower patient-effect error than convolution alone on each endpoint. Arm errors were close, and the convolutional reader had better grouped calibration in **both arms on all three outcomes**. Increasing the training set size for convolution improved both CATE and arm prediction more than adding the PFN inside the same width. The cleanest way to investigate the relative benefits at larger scale is to also train the PFN on the full panel.
+
 ### Adding the historical reader to the existing one
 
 In an exploratory secondary analysis we kept every text feature of the larger convolutional reader and appended 80 more. The PFN and weighted summaries here were both trained on the 18,160-person sample, with penalty .20 in the historical projection. The full convolutional reader uses the larger sample. These variants increase width to 224. The control that zeros the numbers needs a lower penalty to deliver the full 80 directions. We keep those experiments separate.
@@ -170,4 +183,30 @@ python -m scripts.estimator_lab.reader_panel "$work/append" {0..5} \
   --views learned_fusion learned_fusion+view_{pfn,moments}
 python -m scripts.estimator_lab.reader_panel "$work/append" {0..5} \
   --views learned_fusion learned_fusion+view_{pfn,moments} --report "$work/append/summary"
+~~~
+
+## Does the extra text encoder help because it sees exact amounts?
+
+A second comparison appends the trained PFN output to the same 144 features as before. Use the same penalty (.15) for every projection. Hold the width at 224 for the two additions. The version with amounts zeroed still sees the masked context embeddings and the rest of the history. The difference tests the availability of exact amounts during both training and prediction.
+
+| Outcome | Additional reader | CATE | ATE | Arm error | Calibration 0 / 1 | Gain | Gain for change over time |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Binary | No addition | 7.00 | 2.00 | 10.22 | 2.30 / 2.15 | 27.0% | 8.9% |
+| | Zeroed | 7.04 | 2.00 | 10.31 | 2.30 / 2.10 | 26.1% | 8.6% |
+| | Exact | 6.78 | 2.00 | 9.82 | 2.21 / 2.04 | 32.0% | 30.6% |
+| Continuous | No addition | .228 | .063 | .464 | .082 / .079 | 44.6% | 40.4% |
+| | Zeroed | .228 | .063 | .465 | .082 / .077 | 44.3% | 41.2% |
+| | Exact | .223 | .060 | .443 | .085 / .078 | 46.8% | 48.6% |
+| RMST | No addition | 7.56 | 1.64 | 9.09 | 2.35 / 2.36 | 46.0% | 44.1% |
+| | Zeroed | 7.59 | 1.69 | 9.12 | 2.32 / 2.31 | 45.6% | 44.7% |
+| | Exact | 7.32 | 1.65 | 8.74 | 2.32 / 2.33 | 49.5% | 59.2% |
+
+Using the amounts lowered error in **each arm for every cohort and endpoint**. It lowered CATE error relative to the zeroed version in four, five and six cohorts respectively. The pooled CATE improvement held on omitting any one cohort. Gains in the average effect and calibration were less consistent. With no effect, the RMST prediction spread rose from .28 with zeroed values to .44 with exact values. The binary spread rose from .32 to .36. The continuous spread fell from .007 to .005. There are just six such populations per endpoint. The [separate cohort experiment](pfn_numeric_transfer_cohorts_2026-12-19.md) checks transfer under different mechanisms.
+
+~~~bash
+views=(view_large+view_{masked,pfn,moments})
+driver=(python -m scripts.estimator_lab.reader_panel "$work/dev" {0..5})
+"${driver[@]}" --paths "$work"/width15/{masked,pfn,moments}/values/develop \
+  "$work/recorded/develop" --views "${views[@]}"
+"${driver[@]}" --views learned_fusion "${views[@]}" --report "$work/width15/added"
 ~~~

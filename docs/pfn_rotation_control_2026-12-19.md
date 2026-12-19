@@ -37,6 +37,20 @@ The evaluator could still recover the lab-by-performance interaction if told the
 
 These results establish a dependence of this treatment algorithm on how interactions are represented. They leave open whether it can recover the directions if it explicitly treats a block of inputs as a dense embedding. A [separate test](../scripts/estimator_lab/blind_rotation.py) uses the first rotation with that option enabled. It places the local vocabulary first and labels only the final 80 as a dense block. The existing procedure whitens these columns, attempts independent component analysis and retains a dense representation for additional models. This changes the estimator too. The orientation learned from trial responses stays hidden.
 
+### What happens when the estimator knows the input is a dense embedding?
+
+The estimator saw the 80-dimensional dense block alongside the same 64 local measurements. The particular coordinates it had before the rotation were hidden. Marking the block lets it attempt source recovery. Here are the results for the first rotation. Each triple contains the RMSE for **CATE / ATE / arm outcomes**.
+
+| Outcome | Original | Rotated | Rotated and marked as dense |
+|---|---:|---:|---:|
+| Binary | 7.00 / 2.00 / 10.22 | 7.84 / 2.41 / 13.14 | 7.94 / 2.69 / 11.28 |
+| Continuous | .228 / .063 / .464 | .293 / .093 / .562 | .289 / .110 / .485 |
+| RMST | 7.56 / 1.64 / 9.09 | 9.60 / 2.34 / 11.35 | 9.55 / 2.61 / 10.29 |
+
+Telling the estimator which block to process recovered some of the arm accuracy. Average effect error rose on all endpoints. All six populations still had higher error for each of the three measures on all outcomes than the corresponding original representation.
+
+The algorithm finds directions with departures from a normal distribution. Such directions need not correspond to a useful clinical quantity. In two populations all three rotations yielded virtually identical fitted sources after matching their signs and order to those fitted on the original data. Another population showed mean absolute agreement of .89 to .90 and one matched correlation as low as .23. All 80 dimensions were retained in every run. Blind source separation can be numerically sensitive, even with the same initialization in patient space.
+
 ## Can language organize the features?
 
 Hold the output width at 80 shared and 64 local features. Use the enrolled patients from the same six development populations throughout. Separate three choices.
