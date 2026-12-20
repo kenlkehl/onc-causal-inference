@@ -58,3 +58,23 @@ forms=(--views view_day_{pfn,masked,pfn_hidden,masked_hidden,separate}+view_unla
 "${fit[@]}" {0..5} "${inputs[@]}" "${forms[@]}"
 "${fit[@]}" {0..5} "${forms[@]}" --report "$d/summary"
 ~~~
+
+## Can these features help predict differences that depend on the course over time?
+
+The [temporal experiment](pfn_unseen_trajectories_2026-12-19.md) defines treatment studies from the raw course of changing measurements. The readers only see the notes. We repeat its 252 conditions and preserve the original treatment model, the observed responses and the 144 features of the historical text reader. We add each new set of numeric features in turn.
+
+* The two hidden-date readers and separate trends use 128 features.
+* The [paired-record readers](pfn_cross_record_learning_2026-12-19.md) provide 128 predictions of summaries of actual recorded histories. They were trained on about four times as many historical patients.
+* The [trial readers](pfn_numeric_scale_2026-12-19.md) used the larger population and provide 80 coordinates each.
+
+Within each of the three learning tasks we can compare giving the neural network the actual numerical amounts against hiding them. The direct comparison between different learning tasks also changes sample size, targets or feature width. The common 144 features include a separate reader trained with historical outcomes. This comparison measures the value of **adding** a different way to read the numbers.
+
+Use the development study conditions without any selection based on measurement accuracy, including changes over time, interactions and common effects. Verify patient ordering and the identity of each simulated study against the original run. The [paired comparison](../scripts/estimator_lab/temporal_sources.py) builds the tables on the common supported observations. The diagnostic of individual measurement recovery is separate from treatment fitting.
+
+~~~bash
+dest=lab/reader_work/temporal_sources
+run=(python -m scripts.estimator_lab.temporal_sources "$dest")
+key=$("${run[@]}")
+"${run[@]}" --frozen "$key" --indices {0..5}
+"${run[@]}" --frozen "$key" --report
+~~~
