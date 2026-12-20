@@ -945,7 +945,77 @@ def reserved(folder, plan, labels):
     }
 
 
-def render(sections):
+def reading_limits(root):
+    """Read only aggregate entries of the independent sign experiment."""
+    bucket = root / "sign_value"
+    values = {}
+    for row in rows(bucket / "bounds.csv"):
+        s = "_".join(row[k] for k in ("n", "p", "degree", "strength"))
+        item = {
+            k: float(row[k]) for k in ("error", "retained", "lower", "upper", "fixed")
+        }
+        item["candidates"] = int(row["candidates"])
+        if (
+            not all(math.isfinite(v) for v in item.values())
+            or not -1.0e-8
+            <= item["lower"]
+            <= item["upper"] + 1.0e-8
+            <= item["retained"] + 2.0e-8
+            <= 1.0 + 3.0e-8
+            or item["fixed"] > item["upper"] + 1.0e-8
+            or item["candidates"] != math.comb(int(row["p"]), int(row["degree"]))
+            or not math.isclose(
+                item["retained"],
+                (1.0 - 2.0 * item["error"]) ** (2 * int(row["degree"])),
+                abs_tol=1.0e-8,
+            )
+        ):
+            raise ValueError("invalid theoretical limit")
+        values.setdefault(s, []).append(item)
+    if set(values) != {
+        f"{n}_{p}_{k}_{a}"
+        for n in ("4096", "20000")
+        for p in ("32", "500")
+        for k in ("1", "2", "3")
+        for a in ("0.025", "0.05", "0.1")
+    }:
+        raise ValueError("incomplete theoretical grid")
+    rates = [0.15, 0.10, 0.05, 0.025, 0.0]
+    for v in values.values():
+        v.sort(key=lambda x: -x["error"])
+        if [x["error"] for x in v] != rates:
+            raise ValueError("unexpected error rates")
+    flagged = 0
+    for row in rows(bucket / "flagged.csv"):
+        s = "_".join(row[k] for k in ("n", "p", "degree", "strength"))
+        rate = float(row["error"])
+        if s not in values or rate not in rates:
+            raise ValueError("unmatched guess flags")
+        item = values[s][rates.index(rate)]
+        gain = float(row["fixed"])
+        if (
+            row["p"] != "500"
+            or row["strength"] != "0.05"
+            or "flagged" in item
+            or not math.isfinite(gain)
+            or not math.isclose(
+                float(row["retained"]), math.sqrt(item["retained"]), abs_tol=1.0e-8
+            )
+            or gain > math.sqrt(item["retained"]) + 1.0e-8
+            or (
+                not item["error"]
+                and not math.isclose(item["fixed"], gain, abs_tol=1.0e-8)
+            )
+        ):
+            raise ValueError("unmatched guess flags")
+        item["flagged"] = gain
+        flagged += 1
+    if flagged != 30:
+        raise ValueError("incomplete flag experiment")
+    return values
+
+
+def render(sections, limits=None):
     if not sections:
         raise ValueError("need a comparison")
     text = TEMPLATE.read_text(encoding="utf-8")
@@ -954,7 +1024,10 @@ def render(sections):
     value = json.dumps(
         sections, ensure_ascii=True, allow_nan=False, separators=(",", ":")
     ).replace("<", "\\u003c")
-    return text.replace("__PAYLOAD__", value)
+    model = json.dumps(limits, allow_nan=False, separators=(",", ":")).replace(
+        "<", "\\u003c"
+    )
+    return text.replace("__LIMITS__", model).replace("__PAYLOAD__", value)
 
 
 def main(a):
@@ -985,7 +1058,9 @@ def main(a):
                 unknown_rule(a.root),
             )
         )
-    a.output.write_text(render(studies), encoding="utf-8")
+    a.output.write_text(
+        render(studies, None if a.partial else reading_limits(a.root)), encoding="utf-8"
+    )
 
 
 if __name__ == "__main__":

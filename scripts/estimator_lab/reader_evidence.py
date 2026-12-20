@@ -27,6 +27,7 @@ DASHBOARD = {
     "evaluation/summary/profiles": "deciles",
     "transport/summary": "overall assignment law family",
     "transport_paths/summary": "setting policy balanced",
+    "sign_value": "bounds flagged",
     "width15/added": BASIC,
     "dev6": BASIC,
     "whole/summary": BASIC,
@@ -186,6 +187,8 @@ SENSITIVE = {
     "tokens",
 }
 README = """# Synthetic reader study results
+
+The sign_value tables are probability calculations on hypothetical binary experiments. Bounds assumes hard signs, flagged retains information on which signs were guesses. The output uses fractions. See pfn_noisy_interactions_2026-12-20.md for the derivation and assumptions.
 
 The study_mix tables use the two kidney and melanoma samples on common follow-up support. Families contains mean squared errors on each independent draw. Changes transfers a fraction of the study mix to make a method comparison least favorable on one draw (opt), then evaluates the same weights on the other draw (check). The tie column is the smallest reallocation that removes a reduction in error. Empty tie means no family can reverse it.
 
