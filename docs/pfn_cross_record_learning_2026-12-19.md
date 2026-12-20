@@ -64,3 +64,40 @@ reader=(python -m scripts.estimator_lab.reader_panel "$w/dev" {0..5})
     --views "${views[@]}"
 "${reader[@]}" --views learned_fusion "${views[@]}" --report "$w/unlabeled_extract/summary"
 ~~~
+
+## Can the PFN learn to read numbers without any treatment studies?
+
+The [full numeric reader](pfn_numeric_scale_2026-12-19.md) trained on repeated randomized questions. This is a different experiment. The paired records in its training set come from before the treatment of interest. **The reader learns by predicting each person's structured history from that person's text.** The treatment estimator will see only the notes in the study where we measure treatment performance. The estimator itself is the same previously trained model in every arm. Its training across studies includes simulated outcomes.
+
+Use the same historical patients, dates and cleaned text as in the main comparison. The [paired objective](../oci/representation_lab/cross_records.py) produces 128 numbers per person. These are summaries of common measurement channels selected for coverage and nonredundancy, then adjusted to reduce shortcuts based on visit frequency. The channel identifiers must be stable across the historical populations to define the tasks. We do not provide any channel identifiers, units, dates of individual structured tests or hand-specified vocabulary to the PFN. The PFN receives the text and its timestamps. Predicting these historical summaries does not require them to have a causal interpretation.
+
+Train two readers from scratch on the same 72,203 auxiliary patients, select their epochs on the other 8,494 and omit the 4,248 reference patients. Both use the frozen TinyOncBERT, the PFN's within-note attention and temporal transformer, and a linear map from 128 patient features to the 128 tasks. The loss compares differences between people in each historical population. In one reader the contextualized numeric mentions carry their measured amounts. In the control they carry zeroes, throughout training and use. The original prose remains available. We retain all 128 predicted features, in the same order, and compare with each reader's 128 internal coordinates. The [new driver](../scripts/estimator_lab/paired_numbers.py) checks patient and target provenance and rejects added historical trial information. The [tests](../tests/test_paired_numbers.py) include changing the input partition or supplying an incompatible model.
+
+We ask two questions on the six development populations.
+
+1. What can each reader do with just the additional 64 [local language features](pfn_unlabeled_words_2026-12-19.md) learned without any prior trials? Compare the two 128-dimensional predictions and the two hidden layers at equal width.
+2. Does the amount pathway improve a stronger combination of local language, [co-occurrence](pfn_context_language_2026-12-20.md) and timing features? Include the version with the [32 trajectories](pfn_unseen_trajectories_2026-12-19.md) discovered entirely from the context notes.
+
+Use the existing treatment model and the same 30 development cases per endpoint. The primary contrast is between using the exact amounts and masking those amounts, in each case with the same local vocabulary. Check timing, laboratory interactions, treatment variation involving three factors, the cancer-specific marker and zero effects. These are exploratory comparisons heavily conditioned on the style and content of the synthetic records.
+
+~~~bash
+w=lab/reader_work
+d="$w/paired_numbers"
+cache=/path/to/numeric_cache
+python -m scripts.estimator_lab.cross_fit targets "$d/reconstruct.npz"
+python -m scripts.estimator_lab.paired_numbers "$d" prepare
+for mode in pfn masked; do
+    python -m scripts.estimator_lab.pfn_learn "$cache" "$d/$mode" "$mode" \
+      --stride 1 --mapped --bf16 --targets 128 --labels "$d/targets.npz"
+done
+python -m scripts.estimator_lab.paired_numbers "$d" apply --cache "$cache"
+linked=(python -m scripts.estimator_lab.reader_panel "$d/development")
+docs=(--paths "$d/values/develop" "$w/foreground/develop" "$w/language/graph/develop" "$w/anonymous/values/develop" "$w/tree/values/develop")
+units=view_unlabeled_phrase+view_clock+view_graph_grouped
+forms=(--views view_linked_{pfn,masked,pfn_hidden,masked_hidden}+view_unlabeled_phrase
+       "$units" "$units"+view_linked_{pfn,masked} "$units"+view_cut+view_linked_pfn)
+"${linked[@]}" {0..5} "${docs[@]}" "${forms[@]}"
+"${linked[@]}" {0..5} "${forms[@]}" --report "$d/summary"
+~~~
+
+In a reproducibility check, regenerating the 128 tasks from scratch yielded identical patient rows, task definitions and target values to the earlier training file. The implementation file's fingerprint differed and was refreshed by rebuilding these data. The new input file for both readers has SHA-256 `c3854e98592e1f5e42a94c9fbca626530b83c6e73c710fda1504bd75e4e61756`.

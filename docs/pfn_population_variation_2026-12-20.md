@@ -102,3 +102,123 @@ Eight draws contribute to each of the two trial groups. Within a draw the same p
 The 5,000-patient subset was much harder. Gains averaged only 3.1% with distinct variance patterns, and 3.9% even with original measurements. Increasing the effect to plus or minus ten points at 20,000 patients raised gains to 73.0% with distinct profiles and 16.4% with tied profiles. The 3,840 scored combinations reuse treatment responses and include identical controls.
 
 These results identify two separate sample-size questions. More historical patients can help resolve differences between feature directions. More treatment observations can distinguish real effect modification from the many apparent interactions that arise by chance. With tied variance patterns the best historical coordinate had an average sign agreement of 87.0%. Multiplying three estimated signs can turn even moderate measurement error into a poor prediction. A follow-up can use information in a whole group of indistinguishable axes to ask if any direction **inside** it modifies treatment.
+
+## What happened with patient histories?
+
+**The population information was insufficient to recover the directions used by the learned reader.** Even among the historical patients kept out of fitting, diagonalization increased the variance criterion from .156 to 2.113. Permuting the population labels in training gave a final value of .004 on that same criterion. This shows reproducible shifts with population. They did not identify the axes most useful for treatment estimation.
+
+Here are the results from the same six development populations with 30 conditions per endpoint. The first two rows per outcome use the original trial-based projection and the first fixed random rotation. The next rows attempt to recover useful directions from that rotation using the actual cohort assignments, partial whitening or randomly shuffled assignments. All keep the local 64 features. Entries are RMSE for the treatment difference, its study mean, individual outcomes in each arm pooled, and agreement of predicted and true arm means in groups. The final column is the reduction in centered squared effect error compared with a constant prediction.
+
+| Endpoint | Shared representation | CATE | ATE | Arm error | Grouped error | Variation recovered |
+|---|---|---:|---:|---:|---:|---:|
+| Binary | Original | 7.00 | 2.00 | 10.22 | 2.23 | 27.0% |
+| | Rotated | 7.84 | 2.41 | 13.14 | 2.88 | 9.7% |
+| | Population | 7.88 | 2.57 | 13.59 | 4.09 | 10.1% |
+| | Partial whitening | 7.85 | 2.59 | 13.47 | 3.68 | 10.8% |
+| | Shuffled | 7.99 | 2.69 | 13.76 | 4.07 | 8.2% |
+| Continuous | Original | .228 | .063 | .464 | .081 | 44.6% |
+| | Rotated | .293 | .093 | .562 | .116 | 10.3% |
+| | Population | .295 | .101 | .584 | .149 | 11.0% |
+| | Partial whitening | .294 | .098 | .578 | .136 | 11.0% |
+| | Shuffled | .298 | .106 | .578 | .163 | 10.1% |
+| RMST | Original | 7.56 | 1.64 | 9.09 | 2.36 | 46.0% |
+| | Rotated | 9.60 | 2.34 | 11.35 | 3.05 | 13.9% |
+| | Population | 9.74 | 2.78 | 11.73 | 3.77 | 13.6% |
+| | Partial whitening | 9.70 | 2.57 | 11.67 | 3.47 | 13.2% |
+| | Shuffled | 9.93 | 3.03 | 11.79 | 3.96 | 11.3% |
+
+Units are percentage points for binary risk and fraction of the restriction horizon, and standard deviations of noise for continuous outcomes. Starting from the shared encoder's hidden layer without the original projection yielded 9.5%, 11.1% and 13.3% of variation recovered. Without any trial supervision of the encoder or local word selection these figures were 4.8%, 6.4% and 6.1%.
+
+The informative measurements remained distributed over the coordinates. For the laboratory interaction, a diagnostic with the advantage of knowing which variables were relevant reconstructed the effect from all features with R² of .849 originally, .848 after rotation and .847 after using population information. Restricting each factor to one coordinate gave .674, .099 and .039. For the timing interaction the corresponding single-coordinate results were .542, .021 and −.050. The mathematical result requires simultaneous diagonalization of the population covariances in the relevant coordinates. Chart features can shift together, and even isolated shifts can reflect documentation practices. The data give no assurance that this assumption is appropriate for a clinical reader.
+
+## Can a change to a phrase identify a feature?
+
+A different source of variation is the reader's reaction to a change in its input. Suppose the representation of a patient is $z=Ax$ for an unknown invertible map $A$. If a single intervention changes only the $j$th characteristic, the change in representation is a scalar multiple of column $j$ of $A$. This can be true even with correlated characteristics or a completely Gaussian distribution of patients.
+
+Write $D$ for the second moment of changes in the unobserved features. With isolated changes, $D$ is diagonal, regardless of how often each feature occurs or how it is associated with the others. With every feature perturbed and some nonzero changes to each, whitening the observable changes by $(ADA^T)^{-1/2}$ makes the columns of $A$ orthogonal up to their length. Let $v$ be the resulting normalized change. The maximum of $\sum_i v_i^4$ is one, attained when only one element is nonzero. Rotating to maximize the average of this objective identifies the axes up to sign and permutation at a global optimum in this idealized setting. The argument applies to the span of the responses if the features occupy a smaller linear space.
+
+The important assumption is isolation. Deleting text can erase multiple details or make the remaining prose incoherent. Learned embeddings can also be nonlinear or highly sensitive to patterns of formatting. Even a stable direction can represent documentation rather than a meaningful trait. We evaluate both the orientation objective and its value to the treatment estimator.
+
+### Empirical test
+
+The [experiment](../scripts/estimator_lab/perturb_reader.py) uses 128 training and 32 other patients per historical cohort. The 21 groups contribute 2,688 and 672 people respectively. Only the existing encoders, dates and text enter the transformation.
+
+* In one condition, set the tokens in eight consecutive positions to padding, maintaining all other positions. Partition each note into such spans, leaving its final span shorter when needed. Skip an empty span or a change that would remove the entire note.
+* In a second, remove one entire note from a chart containing two or more, preserving the dates and content of the others.
+* For comparison, calculate the difference from another person in the same auxiliary population, matched to the same number of phrase changes per person.
+
+Take the 32 largest changes per patient for each of the two deletion strategies, or all changes if fewer exist. For the 80 coordinates that were deliberately rotated, calculate magnitudes **after** this rotation. The two further tests start with the unprojected 128 hidden units of the main reader and a reader trained entirely on pretreatment records. Append the same 64 local features to each version, with unlabeled local words for the last reader.
+
+The [implementation](../oci/representation_lab/evidence_direction.py) recomputes the affected part of a convolution, updates the contributions of that note and then computes the new patient vector. It needs the equivalent of twice the convolution's radius in each direction at the boundary. [Checks](../tests/test_evidence_direction.py) compare every change to full recomputation on test records, including short notes and spans at tile edges. They also check a planted oblique mixture and predictions after rotating the features.
+
+For whitening, limit the length of each change to the training 90th percentile, leave its direction unchanged and shrink the estimate of its uncentered second moment 5% toward a multiple of the identity. Compare with skipping the whitening step on the scrambled reader. Divide each whitened change by the square root of its squared length plus a floor squared. The floor is .3 times the median whitened length. Apply 60 orthogonal updates. Each update maximizes the linearization of the sum of fourth powers using the orthogonal polar factor of its gradient. Convexity in the matrix entries guarantees a nondecreasing objective, though the orthogonality constraint means the algorithm can miss the global optimum.
+
+~~~bash
+w=lab/reader_work
+d=$w/edits
+score=(python -m scripts.estimator_lab.reader_panel "$d/develop")
+inputs=(--paths "$d/values/develop" "$w/recorded/develop" "$w/foreground/develop" "$w/no_trials/values/develop" lab/neural/parallel/values/develop)
+views=(--views view_edit_rotated_{span,note,patient,orthogonal}+view_local view_edit_full_{span,note}+view_local view_edit_unlabeled_{span,note}+view_unlabeled_phrase learned_sequence+view_local view_latent+view_unlabeled_phrase)
+for stage in parallel no_trials fit; do
+  python -m scripts.estimator_lab.perturb_reader "$d" "$stage"
+done
+"${score[@]}" {0..5} "${inputs[@]}" "${views[@]}"
+"${score[@]}" {0..5} "${views[@]}" --report "$d/summary"
+~~~
+
+An independent set of 672 people from the same historical populations yielded these scores for concentrating changes. Each score is the mean sum of fourth powers. The values in the first column use the specified scaling before fitting an orientation. The second uses the same normalization after the final rotation. Compare within rows since whitening changes the criterion.
+
+| Reader | Source of change | Before | After |
+|---|---|---:|---:|
+| Rotated features | Span | .029 | .363 |
+| | Whole note | .028 | .296 |
+| | Different person | .031 | .044 |
+| | Span without whitening | .029 | .516 |
+| Hidden layer | Span | .018 | .368 |
+| | Whole note | .018 | .302 |
+| Pretreatment supervision | Span | .018 | .310 |
+| | Whole note | .015 | .191 |
+
+## A change to a single number
+
+The phrase experiment can affect an entire concept, a date, a unit or the grammar of a sentence. The [numeric branch](pfn_numeric_transfer_2026-12-19.md) of the PFN gives us a more specific experiment. Keep the context vector, date, note and position of every number fixed. Ask which hidden patient features respond to a **small change to one of the amounts**.
+
+For a frozen reader $h$ and a nonzero numeric mention $v_i$, consider the derivative
+
+$$
+g_i=(1+|v_i|)\frac{\partial h}{\partial v_i}.
+$$
+
+This is the derivative with respect to the signed $\log(1+|v_i|)$, the scale on which the PFN reads a number. A change of one in a large platelet count and a change of one in a small lab result can have very different significance. This scaling compares changes more like a proportion when numbers are large. It does not solve the problem of mixed units or irrelevant numerical references.
+
+We can compute these vectors efficiently. Every patient-level output in the minibatch can depend on many mentions, but only on mentions for that person. The derivative of a **sum** of one output feature across patients with respect to any mention is exactly the derivative for the relevant patient. The [gradient code](../oci/representation_lab/number_direction.py) evaluates this sum for all 128 outputs in blocks of eight, using one forward pass. It never differentiates through a treatment or an outcome. The implementation omits zeroes and values at the magnitude limit from this diagnostic because its sign and clipping operations can have uninformative derivatives there. Ordinary prediction still includes them. The [tests](../tests/test_number_direction.py) compare against finite differences and confirm that other patients' predictions remain fixed.
+
+Use the same 2,688 and 672 auxiliary patients as for phrases. Keep the 32 largest derivative norms per person in the representation being studied. We do not label the measurement each change belongs to. The [comparison](../scripts/estimator_lab/value_derivatives.py) has three parts.
+
+1. Take the 80 feature projection of the [historical trial reader](pfn_numeric_scale_2026-12-19.md), apply the first fixed random rotation, and try to recover a useful set of axes. For each original axis we can also measure the greatest squared cosine with any recovered one. This comparison of axes occurs after fitting. The rotation, its inverse and the original axes are unavailable to the fitter.
+2. Repeat from the 128-dimensional state of the same neural encoder without any trial projection. Compare against the identical raw hidden units. All these treatment estimates include the original 64 local word features.
+3. Repeat with a [PFN trained to recover pretreatment records](pfn_cross_record_learning_2026-12-19.md#can-the-pfn-learn-to-read-numbers-without-any-treatment-studies). Use local features learned from words alone. This comparison includes no prior treatment outcomes when training or orienting the reader.
+
+Use the same concentration criterion as for the phrase study with and without whitening. In all cases the patient-level input to the treatment estimator is the ordinary history embedding expressed in a new coordinate system. The estimates require no gradients from the treatment studies. High concentration can result even if a model is sensitive to the wrong numbers. The responses of a treatment estimator in new patients address a different question.
+
+~~~bash
+w=lab/reader_work
+d=$w/differences
+cache=/path/to/numeric_cache
+for tag in trial paired; do
+    python -m scripts.estimator_lab.value_derivatives "$cache" "$d" "$tag"
+    location="$d/$tag"
+    trial=(python -m scripts.estimator_lab.reader_panel "$location/develop" {0..5})
+    if [[ "$tag" == trial ]]; then
+        views=(view_diff_{rotate,changes,spin,hidden,features,turn}+view_local)
+    else
+        views=(view_diff_{history,history_turn}+view_unlabeled_phrase)
+    fi
+    "${trial[@]}" --paths "$location/values/develop" "$w"/{recorded,foreground}/develop --views "${views[@]}"
+    "${trial[@]}" --views "${views[@]}" --report "$location/summary"
+done
+~~~
+
+Of the 3,153,392 numeric mentions in these historical patients, 3,143,406 were eligible for the gradient calculation. In a GPU check using 24 histories and 21,261 mentions, taking eight outputs at a time gave a root mean squared change in the derivative of about 0.00000012 compared with differentiating one output at a time. The typical size, measured by root mean square, was .130.
+
+For the reader trained on simulated trials, scrambling the 80 coordinates left a mean best squared cosine of .093 with their previous directions. Rotating on the basis of how the reader responds to an amount recovered **.697** of this axis alignment measure. Whitening the gradients first gave .575. The mean sum of fourth powers on independent histories went from .029 to .375 and .029 to .144 respectively. These are averages over axes or changes. They say nothing by themselves about which direction matters for a particular patient's outcome.
