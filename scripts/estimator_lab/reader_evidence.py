@@ -63,6 +63,8 @@ EXTRA = {
     "variance_lab/summary": "axes agreement contrast performance",
     "ambiguity/summary": "overall matches original paired",
     "oriented/summary": "overall law draw",
+    "risk_formula/summary": "conditions overall law panel cohort strength detailed sample sample_law assignment omit",
+    "risk_clinical/summary": "conditions overall law panel cohort strength detailed sample sample_law assignment omit",
     "language": "diagnostics",
     "language/summary": BASIC,
     "environment/summary": BASIC,
