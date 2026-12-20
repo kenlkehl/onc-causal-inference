@@ -61,6 +61,7 @@ from scipy.special import expit, logit
 from scipy import stats as sp_stats
 from sklearn.ensemble import ExtraTreesClassifier, ExtraTreesRegressor
 from sklearn.exceptions import ConvergenceWarning
+from sklearn.isotonic import IsotonicRegression
 from sklearn.linear_model import ElasticNet, HuberRegressor, LogisticRegression
 
 from oci.models import dina as dina_mod
@@ -3000,6 +3001,7 @@ class _OuterFoldResult:
     eta_clip_k: float
     rmst_models: tuple[_RMSTArmModel, _RMSTArmModel] | None = None
     fallbacks: list[dict[str, Any]] = field(default_factory=list)
+    midpoint_recal: dict[str, Any] = field(default_factory=dict)
 
 
 def _fit_propensity_models_set(
@@ -3426,6 +3428,76 @@ def _fit_cate_experts_set(
     return out
 
 
+def _fit_inner_cv_monotone_recalibrator(
+    x_in: np.ndarray,
+    y_in: np.ndarray,
+    in_folds: np.ndarray,
+    *,
+    min_rows: int = 60,
+) -> tuple[Callable[[np.ndarray], np.ndarray], dict[str, Any]]:
+    """V3.1 strictly inside-tr inner-CV-gated continuous recalibration map g(x).
+
+    Candidates (all mean-proper squared-error fits of ``E[y | x]``):
+    ``identity`` (g(x) = x), ``linear`` (OLS slope/intercept), and ``isotonic``
+    (monotone non-decreasing PAVA fit with linear interpolation and flat
+    clipping outside the training range). Each candidate is scored by honest
+    inner-CV squared error on ``in_folds`` (calibrator fitted on ``in_folds != m``
+    and evaluated on ``in_folds == m``); the minimiser of inner-CV MSE is refit on
+    all rows. Because ``E[y | g*(x)]`` with ``g*(x) = E[y | x]`` removes the
+    calibration term of the calibration-refinement MSE decomposition, the map
+    targets reliability-curve miscalibration (attenuated OR monotone S-shaped)
+    without touching the ranking information of ``x``.
+    """
+    x = np.asarray(x_in, dtype=np.float64)
+    y = np.asarray(y_in, dtype=np.float64)
+    uniq = np.unique(in_folds)
+    diag: dict[str, Any] = {"chosen": "identity", "cv_mse": {}}
+
+    def _ident(z: np.ndarray) -> np.ndarray:
+        return np.asarray(z, dtype=np.float64).copy()
+
+    if len(x) < int(min_rows) or len(uniq) < 2 or float(np.std(x)) < 1e-10 or float(np.std(y)) < 1e-12:
+        diag["reason"] = "insufficient_rows_or_signal"
+        return _ident, diag
+
+    def _fit_lin(xf: np.ndarray, yf: np.ndarray) -> Callable[[np.ndarray], np.ndarray]:
+        vx = float(np.var(xf))
+        if vx < 1e-14:
+            c = float(np.mean(yf))
+            return lambda z: np.full(len(z), c, dtype=np.float64)
+        sl = float(np.mean((xf - np.mean(xf)) * (yf - np.mean(yf)))) / vx
+        ic = float(np.mean(yf)) - sl * float(np.mean(xf))
+        return lambda z: ic + sl * np.asarray(z, dtype=np.float64)
+
+    def _fit_iso(xf: np.ndarray, yf: np.ndarray) -> Callable[[np.ndarray], np.ndarray]:
+        iso = IsotonicRegression(increasing=True, out_of_bounds="clip").fit(xf, yf)
+        return lambda z: np.asarray(iso.predict(np.asarray(z, dtype=np.float64)), dtype=np.float64)
+
+    fitters: dict[str, Callable[[np.ndarray, np.ndarray], Callable[[np.ndarray], np.ndarray]]] = {
+        "identity": lambda xf, yf: _ident,
+        "linear": _fit_lin,
+        "isotonic": _fit_iso,
+    }
+    sq_err: dict[str, np.ndarray] = {}
+    for nm, fit_fn in fitters.items():
+        oof = np.full(len(x), np.nan, dtype=np.float64)
+        for m in uniq:
+            itr, iva = in_folds != m, in_folds == m
+            if int(np.sum(itr)) < 10:
+                oof[iva] = x[iva]
+                continue
+            oof[iva] = fit_fn(x[itr], y[itr])(x[iva])
+        if not np.all(np.isfinite(oof)):
+            continue
+        sq_err[nm] = (y - oof) ** 2
+        diag["cv_mse"][nm] = float(np.mean(sq_err[nm]))
+    best = min(sq_err, key=lambda k: (float(np.mean(sq_err[k])), k != "identity"))
+    diag["chosen"] = best
+    if best == "identity":
+        return _ident, diag
+    return fitters[best](x, y), diag
+
+
 def _fit_pooled_midpoint_inside_tr(
     bf_tr: _BlockBundle,
     bf_va: _BlockBundle,
@@ -3444,6 +3516,10 @@ def _fit_pooled_midpoint_inside_tr(
     outcome_type: str,
     mode: str,
     seed: int,
+    continuous_recal: bool = False,
+    recal_diag: dict[str, Any] | None = None,
+    recal_map: Callable[[np.ndarray], np.ndarray] | None = None,
+    recal_map_out: list[Callable[[np.ndarray], np.ndarray]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Fit pooled midpoint b(X) strictly inside tr using inner-CV simplex stacking."""
     is_bnd = outcome_type in ("binary", "rmst")
@@ -3510,6 +3586,20 @@ def _fit_pooled_midpoint_inside_tr(
     b_in_out = B_in @ w_mid
     b_va_out = B_va @ w_mid
     b_q_out = B_q @ w_mid
+    if continuous_recal and is_cont:
+        # V3.1: strictly inside-tr inner-CV-gated monotone/linear reliability recalibration
+        # of the continuous pooled midpoint (fitted on inner-OOF b_in vs ym_tr ONLY). When a
+        # map is supplied (heterogeneous path), the SAME map fitted on the constant-effect path
+        # is reused so the outer-OOF CATE gate compares paths sharing one calibration map.
+        if recal_map is None:
+            g_map, g_diag = _fit_inner_cv_monotone_recalibrator(b_in_out, ym_tr, in_folds)
+            if recal_map_out is not None:
+                recal_map_out.append(g_map)
+        else:
+            g_map, g_diag = recal_map, {"chosen": "shared_const_path_map"}
+        b_in_out, b_va_out, b_q_out = g_map(b_in_out), g_map(b_va_out), g_map(b_q_out)
+        if recal_diag is not None:
+            recal_diag.update(g_diag)
     if is_bnd:
         return np.clip(b_in_out, 1e-4, 1.0 - 1e-4), np.clip(b_va_out, 1e-4, 1.0 - 1e-4), np.clip(b_q_out, 1e-4, 1.0 - 1e-4)
     return b_in_out, b_va_out, b_q_out
@@ -3531,6 +3621,7 @@ def _fit_outer_fold_universe(
     rmst_n_bins: int,
     cf_trees: int,
     seed: int,
+    continuous_midpoint_recal: bool = False,
 ) -> _OuterFoldResult:
     """Hermetically sealed outer-fold universe: NEVER receives Y_va or A_va!
 
@@ -3868,10 +3959,14 @@ def _fit_outer_fold_universe(
     tau_const_tr = np.full(n_tr, ate_in, dtype=np.float64)
     tau_const_va = np.full(n_va, ate_in, dtype=np.float64)
     tau_const_q = np.full(n_q, ate_in, dtype=np.float64)
+    recal_diag_0: dict[str, Any] = {}
+    recal_diag_1: dict[str, Any] = {}
+    recal_maps: list[Callable[[np.ndarray], np.ndarray]] = []
     b0_in, b0_va, b0_q = _fit_pooled_midpoint_inside_tr(
         bf_tr, bf_va, bf_q, A_tr, Y_in_eff,
         mu0_in, mu1_in, mu0_va_s, mu1_va_s, mu0_q_s, mu1_q_s,
         tau_const_tr, in_folds, outcome_type=outcome_type, mode=mode, seed=seed + 809 + fold_k * 29,
+        continuous_recal=continuous_midpoint_recal, recal_diag=recal_diag_0, recal_map_out=recal_maps,
     )
 
     has_het_dir = float(np.std(delta_in)) > 1e-8 and float(np.std(delta_va_s)) > 1e-8
@@ -3880,6 +3975,8 @@ def _fit_outer_fold_universe(
             bf_tr, bf_va, bf_q, A_tr, Y_in_eff,
             mu0_in, mu1_in, mu0_va_s, mu1_va_s, mu0_q_s, mu1_q_s,
             ate_in + delta_in, in_folds, outcome_type=outcome_type, mode=mode, seed=seed + 853 + fold_k * 29,
+            continuous_recal=continuous_midpoint_recal, recal_diag=recal_diag_1,
+            recal_map=recal_maps[0] if recal_maps else None,
         )
     else:
         b1_in, b1_va, b1_q = b0_in, b0_va, b0_q
@@ -3929,6 +4026,9 @@ def _fit_outer_fold_universe(
         eta_clip_k=eta_clip_k,
         rmst_models=rmst_models_k,
         fallbacks=fallbacks,
+        midpoint_recal=(
+            {"const_path": recal_diag_0, "het_path": recal_diag_1} if continuous_midpoint_recal else {}
+        ),
     )
 
 
@@ -3943,6 +4043,12 @@ class _OutsideInCausalPipelineBase:
     name: str = "outside_in_base"
     _mode: str = "small"
     _alpha_grid: tuple[float, ...] = (0.0, 0.25, 0.5, 0.75, 1.0)
+    # V3.1 switches (default OFF -> NestedSmallBaseline / V3 are bit-for-bit identical to 1d0a2da)
+    _continuous_midpoint_recal: bool = False
+
+    def _oof_gate_margin(self, n_ctx: int) -> float:
+        """Outer-OOF deployed-rule gate margin (V3: fixed ``oof_select_z_margin``)."""
+        return self.oof_select_z_margin
 
     def __init__(
         self,
@@ -4183,6 +4289,7 @@ class _OutsideInCausalPipelineBase:
         fold_t_het: list[float] = []
         fold_eta_clips: list[float] = []
         rmst_floor_rates: list[float] = []
+        fold_midpoint_recal: list[dict[str, Any]] = []
         X_bal_ctx = study.X_manual_ctx
 
         for k in range(K):
@@ -4211,6 +4318,7 @@ class _OutsideInCausalPipelineBase:
                 rmst_n_bins=self.rmst_n_bins,
                 cf_trees=self.cf_trees,
                 seed=seed,
+                continuous_midpoint_recal=self._continuous_midpoint_recal,
             )
 
             e_oof[va], e_qf[k] = fk.e_va, fk.e_q
@@ -4232,6 +4340,7 @@ class _OutsideInCausalPipelineBase:
             fold_t_het.append(fk.t_het_in)
             fold_eta_clips.append(fk.eta_clip_k)
             all_fallbacks.extend(fk.fallbacks)
+            fold_midpoint_recal.append(fk.midpoint_recal)
 
             if is_rmst:
                 assert fk.rmst_models is not None and t_norm_ctx is not None and ev_ctx is not None
@@ -4273,13 +4382,14 @@ class _OutsideInCausalPipelineBase:
         psi0, psi1, ate_s = ate_res["psi0"], ate_res["psi1"], ate_res["ate"]
 
         # Stage 3: Unified Deployed-Rule Outer-OOF Selection (exact deployed rule vs constant path)
+        gate_margin = self._oof_gate_margin(n)
         alpha_star, select_diag = _select_deployed_rule_oof(
             self._alpha_grid,
             deployed_oof,
             A,
             Y_eval_oof,
             outcome_type=ot,
-            z_margin=self.oof_select_z_margin,
+            z_margin=gate_margin,
         )
 
         # Stage 4: Exact Joint Box + Moment Coherence Projection (context standardization -> query)
@@ -4302,6 +4412,10 @@ class _OutsideInCausalPipelineBase:
             if float(np.mean([d.get(k, 0.0) for d in fold_cate_weights])) > 1e-5
         }
         bal_diag = _compute_weighted_balance_diagnostics(X_bal_ctx, A, e_oof)
+        v31_extra: dict[str, Any] = {}
+        if self._continuous_midpoint_recal:
+            v31_extra["midpoint_recalibration"] = fold_midpoint_recal
+            v31_extra["oof_gate_margin"] = float(gate_margin)
 
         return CausalPrediction(
             mu0=mu0_q_out * out_scale,
@@ -4339,6 +4453,7 @@ class _OutsideInCausalPipelineBase:
                 "oof_selection": select_diag,
                 "rmst_g_floor_rate": float(np.mean(rmst_floor_rates)) if rmst_floor_rates else 0.0,
                 "fallbacks": all_fallbacks,
+                **v31_extra,
                 **neural_res.to_extra(),
             },
         )
@@ -4399,10 +4514,68 @@ class UnifiedCausalPipelineV3(_OutsideInCausalPipelineBase):
         )
 
 
+class UnifiedCausalPipelineV31(UnifiedCausalPipelineV3):
+    """V3.1: V3 + two principled, strictly fold-local statistical cleanups.
+
+    1. Continuous pooled-midpoint reliability recalibration (Wart 1): inside every
+       outer fold, the continuous midpoint ``b(X)`` (which sets the deployed arm
+       levels ``mu_a = b +/- tau / 2``) is passed through an inner-CV-gated
+       ``{identity, linear, isotonic}`` calibration map fitted ONLY on the inner-OOF
+       midpoint vs pseudo-midpoint outcomes of ``tr`` (exact ``0.0`` outer-fold
+       isolation preserved; CATE ``mu1 - mu0`` is untouched).
+    2. Multiplicity-adjusted outer-OOF CATE gate (Wart 2): the heterogeneous
+       deployed rule replaces the constant-effect rule only if some grid point's
+       paired outer-OOF loss improvement ``d_i = L(0)_i - L(alpha)_i`` exceeds a
+       one-sided Student-t critical value at family-wise level ``oof_gate_level``
+       with Bonferroni correction over the ``m`` non-zero grid points
+       (``t_{1 - level / m, n - 1}``; ``~2.24`` for ``m = 4``), instead of the loose
+       fixed ``z = 0.75`` margin (``~23%`` per-test null false-open rate).
+    """
+
+    name: str = "unified_causal_pipeline_v3_1"
+    _mode: str = "full"
+    _continuous_midpoint_recal: bool = True
+
+    def __init__(
+        self,
+        *,
+        n_folds: int = 5,
+        use_neural_text: bool = True,
+        note_embedder: Any | None = None,
+        neural_device: str = "auto",
+        rmst_n_bins: int = 32,
+        cf_trees: int = 100,
+        oof_select_z_margin: float | None = None,
+        oof_gate_level: float = 0.05,
+    ) -> None:
+        super().__init__(
+            n_folds=n_folds,
+            use_neural_text=use_neural_text,
+            note_embedder=note_embedder,
+            neural_device=neural_device,
+            rmst_n_bins=rmst_n_bins,
+            cf_trees=cf_trees,
+            oof_select_z_margin=0.0 if oof_select_z_margin is None else float(oof_select_z_margin),
+        )
+        if not (0.0 < float(oof_gate_level) < 0.5):
+            raise ValueError(f"oof_gate_level must lie in (0, 0.5), got {oof_gate_level}")
+        self.oof_gate_level = float(oof_gate_level)
+        self._fixed_z_margin = None if oof_select_z_margin is None else float(oof_select_z_margin)
+
+    def _oof_gate_margin(self, n_ctx: int) -> float:
+        """One-sided Bonferroni Student-t margin over the non-zero alpha grid (or fixed override)."""
+        if self._fixed_z_margin is not None:
+            return self._fixed_z_margin
+        m_grid = max(1, sum(1 for a in self._alpha_grid if a > 0.0))
+        df = max(float(n_ctx) - 1.0, 1.0)
+        return float(sp_stats.t.ppf(1.0 - self.oof_gate_level / float(m_grid), df=df))
+
+
 __all__ = [
     "ExactJointBlockRidgeModel",
     "NestedSmallBaseline",
     "UnifiedCausalPipelineV3",
+    "UnifiedCausalPipelineV31",
     "compute_rmst_pseudo_outcome",
     "eval_exact_joint_block_ridge_loo",
     "project_joint_box_and_moments",
