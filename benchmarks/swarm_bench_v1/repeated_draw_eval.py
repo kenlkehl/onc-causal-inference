@@ -34,7 +34,7 @@ from oci.swarm_pipeline.schema import (
     PatientNote,
 )
 from .dgp_core import FrozenScoreNormalizer, solve_intercept_for_mean
-from .metrics import score_prediction
+from .metrics import clopper_pearson_ci, score_prediction
 from .oracles import exact_eif_ate_bounds, weibull_rmst_oracles
 from .schema import OracleTruth
 
@@ -1028,17 +1028,67 @@ def get_repeated_draw_laws() -> list[RepeatedDrawLaw]:
 # ---------------------------------------------------------------------------
 
 def summarize_repeated_law(rows: Sequence[Mapping[str, Any]], law: RepeatedDrawLaw) -> dict[str, Any]:
-    """Compute within-law repeated-draw frequentist metrics & Monte Carlo SEs."""
-    R = len(rows)
-    if R == 0:
+    """Compute within-law repeated-draw frequentist metrics, Clopper-Pearson CIs, and failure/abstention rates."""
+    R_total = len(rows)
+    if R_total == 0:
         return {}
+    failed_rows = [r for r in rows if bool(r.get("failed", False))]
+    abstained_rows = [
+        r for r in rows if (not bool(r.get("failed", False))) and bool(r.get("abstained", False))
+    ]
+    valid_rows = [
+        r for r in rows if (not bool(r.get("failed", False))) and (not bool(r.get("abstained", False)))
+    ]
+    n_failed = len(failed_rows)
+    n_abstained = len(abstained_rows)
+    R = len(valid_rows)
+    abstention_rate = float(n_abstained / R_total)
+    failure_rate = float(n_failed / R_total)
+    if R == 0:
+        return {
+            "law_id": law.law_id,
+            "identification_stratum": law.identification_stratum,
+            "outcome_type": law.outcome_type,
+            "modality": law.modality,
+            "is_null_cate": law.is_null_cate,
+            "n_draws_total": R_total,
+            "n_draws": 0,
+            "n_scored": 0,
+            "n_abstained": n_abstained,
+            "n_failed": n_failed,
+            "abstention_rate": abstention_rate,
+            "failure_rate": failure_rate,
+            "ate_cov95_pop": float("nan"),
+            "cov95_pop_ate": float("nan"),
+            "cov95_ci_low": float("nan"),
+            "cov95_ci_high": float("nan"),
+            "ate_cov95_pop_mc_se": float("nan"),
+            "ate_cov95_query": float("nan"),
+            "descriptive_query_ate_hit": float("nan"),
+        }
+
+    rows = valid_rows
     errs = np.array([r["ate_bias_pop"] for r in rows], dtype=np.float64)
     scale = float(rows[0]["outcome_scale"])
     covs = np.array([r["ate_ci_covered_pop"] for r in rows], dtype=np.float64)
     cov_q = np.array([r["ate_ci_covered_query"] for r in rows], dtype=np.float64)
     rep_ses = np.array([r["ate_se_reported"] for r in rows], dtype=np.float64)
-    raw_ses = np.array([r.get("ate_se_raw", r["ate_se_reported"]) for r in rows], dtype=np.float64)
-    t_crits = np.array([r.get("ate_t_crit", 1.959963984540054) for r in rows], dtype=np.float64)
+    has_raw_key = any("ate_se_raw" in r for r in rows)
+    raw_ses_list = [
+        float(r["ate_se_raw"]) if "ate_se_raw" in r else float(r["ate_se_reported"])
+        for r in rows
+    ]
+    raw_ses_fin = np.array([x for x in raw_ses_list if np.isfinite(x)], dtype=np.float64)
+    raw_se_mean = (
+        float(np.mean(raw_ses_fin))
+        if raw_ses_fin.size
+        else (float("nan") if has_raw_key else float(np.mean(rep_ses)))
+    )
+    t_crits_fin = np.array(
+        [float(r.get("ate_t_crit", 1.959963984540054)) for r in rows if np.isfinite(float(r.get("ate_t_crit", 1.959963984540054)))],
+        dtype=np.float64,
+    )
+    t_crit_mean = float(np.mean(t_crits_fin)) if t_crits_fin.size else float("nan")
     widths = np.array([r["ate_ci_width"] for r in rows], dtype=np.float64)
     eif_se = float(rows[0]["ate_eif_se"])
 
@@ -1046,11 +1096,14 @@ def summarize_repeated_law(rows: Sequence[Mapping[str, Any]], law: RepeatedDrawL
     emp_sd = float(np.std(errs, ddof=1)) if R >= 2 else float("nan")
     bias_mc_se = float(emp_sd / math.sqrt(R)) if R >= 2 else float("nan")
     rmse = float(np.sqrt(np.mean(errs**2)))
-    cov_rate = float(np.mean(covs))
+    k_cov = int(round(float(np.sum(covs))))
+    cov_rate = float(k_cov / R)
     cov_mc_se = float(math.sqrt(max(cov_rate * (1.0 - cov_rate), 0.0) / R))
+    cov_ci_low, cov_ci_high = clopper_pearson_ci(k_cov, R)
+    desc_query_hit = float(np.mean(cov_q))
 
     pred_sds = np.array([r["pred_cate_sd"] for r in rows], dtype=np.float64)
-    gate_open_rate = float(np.mean(pred_sds > 1e-6 * scale))
+    nonflat_cate_rate = float(np.mean(pred_sds > 1e-6 * scale))
     pehes = np.array([r["pehe"] for r in rows], dtype=np.float64)
     flat_pehes = np.array([r.get("flat_est_ate_pehe", r["pehe"]) for r in rows], dtype=np.float64)
     gains = flat_pehes - pehes
@@ -1062,7 +1115,13 @@ def summarize_repeated_law(rows: Sequence[Mapping[str, Any]], law: RepeatedDrawL
         "outcome_type": law.outcome_type,
         "modality": law.modality,
         "is_null_cate": law.is_null_cate,
+        "n_draws_total": R_total,
         "n_draws": R,
+        "n_scored": R,
+        "n_abstained": n_abstained,
+        "n_failed": n_failed,
+        "abstention_rate": abstention_rate,
+        "failure_rate": failure_rate,
         "outcome_scale": scale,
         "ate_eif_se": eif_se,
         "ate_bias_mean": mean_bias,
@@ -1070,15 +1129,24 @@ def summarize_repeated_law(rows: Sequence[Mapping[str, Any]], law: RepeatedDrawL
         "ate_emp_sd": emp_sd,
         "ate_rmse": rmse,
         "ate_rmse_over_eif_se": float(rmse / eif_se) if eif_se > 1e-12 else float("nan"),
-        "ate_raw_se_mean": float(np.mean(raw_ses)),
+        "ate_raw_se_mean": raw_se_mean,
         "ate_rep_se_mean": float(np.mean(rep_ses)),
-        "ate_t_crit_mean": float(np.mean(t_crits)),
-        "ate_raw_se_over_emp_sd": float(np.mean(raw_ses) / emp_sd) if (np.isfinite(emp_sd) and emp_sd > 1e-12) else float("nan"),
+        "ate_t_crit_mean": t_crit_mean,
+        "ate_raw_se_over_emp_sd": (
+            float(raw_se_mean / emp_sd)
+            if (np.isfinite(raw_se_mean) and np.isfinite(emp_sd) and emp_sd > 1e-12)
+            else float("nan")
+        ),
         "ate_ci_width_mean": float(np.mean(widths)),
         "ate_cov95_pop": cov_rate,
+        "cov95_pop_ate": cov_rate,
+        "cov95_ci_low": cov_ci_low,
+        "cov95_ci_high": cov_ci_high,
         "ate_cov95_pop_mc_se": cov_mc_se,
-        "ate_cov95_query": float(np.mean(cov_q)),
-        "gate_open_rate": gate_open_rate,
+        "ate_cov95_query": desc_query_hit,
+        "descriptive_query_ate_hit": desc_query_hit,
+        "gate_open_rate": nonflat_cate_rate,
+        "nonflat_cate_rate": nonflat_cate_rate,
         "pehe_mean": float(np.mean(pehes)),
         "flat_est_ate_pehe_mean": float(np.mean(flat_pehes)),
         "pehe_gain_vs_flat_mean": float(np.mean(gains)),
@@ -1096,6 +1164,13 @@ def summarize_repeated_law(rows: Sequence[Mapping[str, Any]], law: RepeatedDrawL
         "arm1_ece_norm_mean": float(np.mean([r.get("arm1_ece_norm", r["arm1_ece_adaptive"] / scale) for r in rows])),
         "coherence_max": float(max(r["coherence_arm_cate_max_err"] for r in rows)),
     }
+    alpha_vals = [
+        float(r["selected_alpha"])
+        for r in rows
+        if "selected_alpha" in r and r["selected_alpha"] is not None and np.isfinite(float(r["selected_alpha"]))
+    ]
+    if alpha_vals:
+        out["alpha_open_rate"] = float(np.mean([a > 1e-12 for a in alpha_vals]))
     if any("tmle_boundary_hit" in r for r in rows):
         out["tmle_boundary_hit_rate"] = float(np.mean([bool(r.get("tmle_boundary_hit", False)) for r in rows]))
     if any("rmst_g_floor_rate" in r for r in rows):
@@ -1131,6 +1206,7 @@ def run_repeated_draw_comparison(
     laws: Sequence[RepeatedDrawLaw] | None = None,
     reps_override: int | Mapping[str, int] | None = None,
     seed: int = 0,
+    catch_failures: bool = False,
 ) -> dict[str, Any]:
     """Run all estimators on IDENTICAL repeated draws per fixed law, stratified by identification."""
     t0 = time.perf_counter()
@@ -1148,21 +1224,54 @@ def run_repeated_draw_comparison(
             R = law.default_reps
 
         # Pre-draw R identical (study, truth) pairs ONCE so every estimator sees identical draws!
-        draws = [law.sample_draw(d_idx) for d_idx in range(R)]
+        draws = [(d_idx, *law.sample_draw(d_idx)) for d_idx in range(R)]
         per_law_summary[law.law_id] = {}
         per_law_draws[law.law_id] = {}
 
         for est in estimators:
             rows: list[dict[str, Any]] = []
-            for study, truth in draws:
+            for d_idx, study, truth in draws:
                 study.validate()
+                digest = study.input_digest()
                 ts = time.perf_counter()
-                pred: CausalPrediction = est.fit_predict(study, seed=seed)
-                dt = time.perf_counter() - ts
-                row = score_prediction(pred, truth, method_name=est.name)
+                try:
+                    pred: CausalPrediction = est.fit_predict(study, seed=seed)
+                    dt = time.perf_counter() - ts
+                    row = score_prediction(pred, truth, method_name=est.name)
+                except Exception as exc:
+                    if not catch_failures:
+                        raise
+                    dt = time.perf_counter() - ts
+                    rows.append(
+                        {
+                            "method": est.name,
+                            "law_id": law.law_id,
+                            "draw_idx": int(d_idx),
+                            "study_id": study.study_id,
+                            "input_digest": digest,
+                            "outcome_scale": float(truth.outcome_scale),
+                            "failed": True,
+                            "abstained": False,
+                            "status": "failed",
+                            "error": f"{type(exc).__name__}: {exc}",
+                            "runtime_sec": float(dt),
+                        }
+                    )
+                    continue
+                row["law_id"] = law.law_id
+                row["draw_idx"] = int(d_idx)
+                row["input_digest"] = digest
                 row["runtime_sec"] = float(dt)
                 if isinstance(pred.extra, Mapping):
-                    for k in ("tmle_boundary_hit", "tmle_score_residual", "rmst_g_floor_rate", "neural_text_active", "neural_fallback_reason"):
+                    for k in (
+                        "abstained",
+                        "selected_alpha",
+                        "tmle_boundary_hit",
+                        "tmle_score_residual",
+                        "rmst_g_floor_rate",
+                        "neural_text_active",
+                        "neural_fallback_reason",
+                    ):
                         if k in pred.extra:
                             row[k] = pred.extra[k]
                 rows.append(row)
@@ -1201,12 +1310,34 @@ def run_repeated_draw_comparison(
     }
 
 
+def _row_pair_key(law_id: str, row: Mapping[str, Any]) -> tuple[Any, ...]:
+    """Canonical inner-join pairing key for a per-draw evaluation row."""
+    has_idx = "draw_idx" in row and row["draw_idx"] is not None
+    has_dig = "input_digest" in row and row["input_digest"] is not None
+    if has_idx and has_dig:
+        return ("idx_digest", str(law_id), int(row["draw_idx"]), str(row["input_digest"]))
+    if "study_id" in row and has_dig:
+        return ("sid_digest", str(law_id), str(row["study_id"]), str(row["input_digest"]))
+    if "study_id" in row:
+        return ("sid", str(law_id), str(row["study_id"]))
+    raise ValueError(
+        f"Cannot strictly pair rows for {law_id!r} without (draw_idx, input_digest) or study_id"
+    )
+
+
 def paired_method_comparison(
     result: Mapping[str, Any],
     method_a: str,
     method_b: str,
 ) -> dict[str, dict[str, Any]]:
-    """Compute paired same-draw differences (method_a - method_b) with MC SE and win/tie/loss."""
+    """Compute paired same-draw differences (method_a - method_b) via strict key inner join.
+
+    Never relies on positional ``zip`` or silent min-length truncation: pairs rows
+    strictly on ``(law_id, draw_idx, input_digest)`` (or ``(law_id, study_id, input_digest)``
+    / ``(law_id, study_id)`` for legacy rows) and raises on duplicate keys or mismatched
+    digests for the same ``draw_idx``. Failed/abstained draws are excluded from conditional
+    diffs and counted explicitly.
+    """
     out: dict[str, dict[str, Any]] = {}
     per_law = result["per_draw_rows"]
     for law_id, method_map in per_law.items():
@@ -1214,22 +1345,92 @@ def paired_method_comparison(
             continue
         rows_a = method_map[method_a]
         rows_b = method_map[method_b]
-        R = min(len(rows_a), len(rows_b))
-        if R == 0:
+
+        map_a: dict[tuple[Any, ...], Mapping[str, Any]] = {}
+        idx_dig_a: dict[int, str] = {}
+        for r in rows_a:
+            k = _row_pair_key(law_id, r)
+            if k in map_a:
+                raise ValueError(f"Duplicate pair key {k} in {method_a} for {law_id}")
+            map_a[k] = r
+            if "draw_idx" in r and "input_digest" in r and r["draw_idx"] is not None and r["input_digest"] is not None:
+                idx_dig_a[int(r["draw_idx"])] = str(r["input_digest"])
+
+        map_b: dict[tuple[Any, ...], Mapping[str, Any]] = {}
+        for r in rows_b:
+            k = _row_pair_key(law_id, r)
+            if k in map_b:
+                raise ValueError(f"Duplicate pair key {k} in {method_b} for {law_id}")
+            if "draw_idx" in r and "input_digest" in r and r["draw_idx"] is not None and r["input_digest"] is not None:
+                d_i = int(r["draw_idx"])
+                dig_b = str(r["input_digest"])
+                if d_i in idx_dig_a and idx_dig_a[d_i] != dig_b:
+                    raise ValueError(
+                        f"Input digest mismatch on {law_id} draw_idx={d_i}: "
+                        f"{method_a}={idx_dig_a[d_i]} vs {method_b}={dig_b}"
+                    )
+            map_b[k] = r
+
+        matched_keys = sorted(set(map_a.keys()) & set(map_b.keys()))
+        n_paired_total = len(matched_keys)
+        n_unmatched_a = len(map_a) - n_paired_total
+        n_unmatched_b = len(map_b) - n_paired_total
+        if n_paired_total == 0:
             continue
-        scale = float(rows_a[0]["outcome_scale"])
-        pehe_diff = np.array([rows_a[i]["pehe"] - rows_b[i]["pehe"] for i in range(R)], dtype=np.float64)
+
+        valid_pairs: list[tuple[Mapping[str, Any], Mapping[str, Any]]] = []
+        n_excl_a = 0
+        n_excl_b = 0
+        for k in matched_keys:
+            ra, rb = map_a[k], map_b[k]
+            bad_a = bool(ra.get("failed", False)) or bool(ra.get("abstained", False))
+            bad_b = bool(rb.get("failed", False)) or bool(rb.get("abstained", False))
+            if bad_a:
+                n_excl_a += 1
+            if bad_b:
+                n_excl_b += 1
+            if not bad_a and not bad_b:
+                valid_pairs.append((ra, rb))
+
+        R = len(valid_pairs)
+        if R == 0:
+            out[law_id] = {
+                "n_draws": 0,
+                "n_paired_total": n_paired_total,
+                "n_unmatched_a": n_unmatched_a,
+                "n_unmatched_b": n_unmatched_b,
+                "n_excluded_abstained_or_failed_a": n_excl_a,
+                "n_excluded_abstained_or_failed_b": n_excl_b,
+                "pehe_diff_mean": float("nan"),
+                "pehe_diff_mc_se": float("nan"),
+                "pehe_a_wins": 0,
+                "pehe_ties": 0,
+                "pehe_b_wins": 0,
+                "abs_ate_err_diff_mean": float("nan"),
+                "abs_ate_err_diff_mc_se": float("nan"),
+                "cov95_diff_mean": float("nan"),
+                "cov95_diff_mc_se": float("nan"),
+            }
+            continue
+
+        scale = float(valid_pairs[0][0]["outcome_scale"])
+        pehe_diff = np.array([ra["pehe"] - rb["pehe"] for ra, rb in valid_pairs], dtype=np.float64)
         abs_ate_diff = np.array(
-            [abs(rows_a[i]["ate_bias_pop"]) - abs(rows_b[i]["ate_bias_pop"]) for i in range(R)],
+            [abs(ra["ate_bias_pop"]) - abs(rb["ate_bias_pop"]) for ra, rb in valid_pairs],
             dtype=np.float64,
         )
         cov_diff = np.array(
-            [float(rows_a[i]["ate_ci_covered_pop"]) - float(rows_b[i]["ate_ci_covered_pop"]) for i in range(R)],
+            [float(ra["ate_ci_covered_pop"]) - float(rb["ate_ci_covered_pop"]) for ra, rb in valid_pairs],
             dtype=np.float64,
         )
         tol = 1e-10 * scale
         out[law_id] = {
             "n_draws": R,
+            "n_paired_total": n_paired_total,
+            "n_unmatched_a": n_unmatched_a,
+            "n_unmatched_b": n_unmatched_b,
+            "n_excluded_abstained_or_failed_a": n_excl_a,
+            "n_excluded_abstained_or_failed_b": n_excl_b,
             "pehe_diff_mean": float(np.mean(pehe_diff)),
             "pehe_diff_mc_se": float(np.std(pehe_diff, ddof=1) / math.sqrt(R)) if R >= 2 else float("nan"),
             "pehe_a_wins": int(np.sum(pehe_diff < -tol)),

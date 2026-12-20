@@ -12,10 +12,12 @@ import pytest
 from scipy.special import expit
 from sklearn.linear_model import LogisticRegression
 
+from benchmarks.swarm_bench_v1.anti_cheating import audit_estimator_source
 from benchmarks.swarm_bench_v1.baselines import AIPWConstantBaseline, CrossFitDRRidgeBaseline
 from benchmarks.swarm_bench_v1.metrics import (
     _weighted_ece_adaptive,
     aggregate_results,
+    clopper_pearson_ci,
     score_prediction,
 )
 from benchmarks.swarm_bench_v1.oracles import (
@@ -30,6 +32,7 @@ from benchmarks.swarm_bench_v1.repeated_draw_eval import (
     get_repeated_draw_laws,
     paired_method_comparison,
     run_repeated_draw_comparison,
+    summarize_repeated_law,
 )
 from benchmarks.swarm_bench_v1.schema import (
     CausalPrediction as BenchCausalPrediction,
@@ -549,3 +552,171 @@ def test_repeated_draw_comparison_end_to_end_smoke() -> None:
         assert prow["n_draws"] == 2
         assert prow["pehe_a_wins"] + prow["pehe_ties"] + prow["pehe_b_wins"] == 2
         assert np.isfinite(prow["pehe_diff_mean"]) and np.isfinite(prow["pehe_diff_mc_se"])
+
+
+# ---------------------------------------------------------------------------
+# 4. Follow-Up Audit §6 Scoring, Pairing, Anti-Cheating & n20k Oracle Fixes
+# ---------------------------------------------------------------------------
+
+
+def test_clopper_pearson_ci_and_legacy_v22_raw_se_reconstruction() -> None:
+    """Clopper-Pearson CIs are non-degenerate at 0/10 & 10/10; V2.2 raw SE is reconstructed cleanly."""
+    from scipy.stats import t as t_dist
+
+    lo0, hi0 = clopper_pearson_ci(0, 10)
+    lo10, hi10 = clopper_pearson_ci(10, 10)
+    assert lo0 == 0.0 and abs(hi0 - (1.0 - 0.025 ** (1.0 / 10.0))) < 1e-12
+    assert hi10 == 1.0 and abs(lo10 - (0.025 ** (1.0 / 10.0))) < 1e-12
+
+    n_q = 40
+    mu0 = np.full(n_q, 0.3)
+    mu1 = np.full(n_q, 0.4)
+    truth = OracleTruth(
+        study_id="v22_rec",
+        tier="test",
+        regime="test",
+        outcome_type="binary",
+        modality="tabular_only",
+        n_ctx=200,
+        n_q=n_q,
+        mu0_q=mu0,
+        mu1_q=mu1,
+        cate_q=mu1 - mu0,
+        prop_q=np.full(n_q, 0.5),
+        sigma0_sq_q=mu0 * (1.0 - mu0),
+        sigma1_sq_q=mu1 * (1.0 - mu1),
+        ate_pop=0.1,
+        ate_query=0.1,
+        eif_var_pop=0.8,
+        eif_se_n=math.sqrt(0.8 / 200.0),
+        kappa_ess=1.0,
+        ess_n=200.0,
+        outcome_scale=1.0,
+    )
+    # Legacy V2.2 convention: nu_eff=10.0 -> t_crit > 1.96, ate_se=(t_crit/Z_975)*se_raw, no ate_se_raw key
+    nu_eff = 10.0
+    t_crit = float(t_dist.ppf(0.975, df=nu_eff))
+    se_raw_true = 0.05
+    z975 = 1.959963984540054
+    pred_v22 = CausalPrediction(
+        ate=0.12,
+        ate_se=(t_crit / z975) * se_raw_true,
+        ate_ci_low=0.12 - t_crit * se_raw_true,
+        ate_ci_high=0.12 + t_crit * se_raw_true,
+        cate=np.full(n_q, 0.12),
+        mu0=np.full(n_q, 0.30),
+        mu1=np.full(n_q, 0.42),
+        extra={"nu_eff": nu_eff},
+    )
+    r_v22 = score_prediction(pred_v22, truth, method_name="v22_legacy")
+    assert r_v22["ate_se_raw_source"] == "reconstructed_from_nu_eff"
+    assert abs(r_v22["ate_se_raw"] - se_raw_true) < 1e-12
+    assert abs(r_v22["ate_t_crit"] - t_crit) < 1e-12
+    assert r_v22["cov95_pop_ate"] == 1.0
+    assert r_v22["descriptive_query_ate_hit"] == 1.0
+
+    # Non-Wald / undocumented inflation without nu_eff or ate_se_raw must NOT masquerade as raw SE
+    pred_unk = CausalPrediction(
+        ate=0.12,
+        ate_se=0.07,
+        ate_ci_low=0.12 - 0.25,
+        ate_ci_high=0.12 + 0.25,
+        cate=np.full(n_q, 0.12),
+        mu0=np.full(n_q, 0.30),
+        mu1=np.full(n_q, 0.42),
+        extra={},
+    )
+    r_unk = score_prediction(pred_unk, truth, method_name="unknown_ci")
+    assert r_unk["ate_se_raw_source"] == "unavailable"
+    assert math.isnan(r_unk["ate_se_raw"])
+
+    # Abstained prediction separated strictly in aggregate_results
+    pred_abs = CausalPrediction(
+        ate=0.0,
+        ate_se=0.40,
+        ate_ci_low=-0.8,
+        ate_ci_high=0.8,
+        cate=np.zeros(n_q),
+        mu0=np.full(n_q, 0.5),
+        mu1=np.full(n_q, 0.5),
+        extra={"abstained": True},
+    )
+    r_abs = score_prediction(pred_abs, truth, method_name="v22_legacy")
+    assert r_abs["abstained"] is True and math.isnan(r_abs["ate_se_raw"])
+
+    agg = aggregate_results([r_v22, r_abs])["v22_legacy"]["overall"]
+    assert agg["n_total"] == 2 and agg["n_scored"] == 1 and agg["n_abstained"] == 1
+    assert agg["abstention_rate"] == 0.5 and agg["failure_rate"] == 0.0
+    assert agg["cov95_pop_ate"] == 1.0
+    assert 0.0 < agg["cov95_ci_low"] < 0.05 and agg["cov95_ci_high"] == 1.0
+
+
+def test_paired_method_comparison_strict_key_inner_join_and_abstention_accounting() -> None:
+    """paired_method_comparison must inner-join on (draw_idx, input_digest), never positional zip."""
+    law = get_repeated_draw_laws()[0]
+    row_a0 = {"draw_idx": 0, "study_id": "s0", "input_digest": "dig0", "outcome_scale": 1.0, "pehe": 0.10, "ate_bias_pop": 0.02, "ate_ci_covered_pop": 1.0, "abstained": False, "failed": False}
+    row_a1 = {"draw_idx": 1, "study_id": "s1", "input_digest": "dig1", "outcome_scale": 1.0, "pehe": 0.30, "ate_bias_pop": 0.04, "ate_ci_covered_pop": 0.0, "abstained": False, "failed": False}
+    row_a2 = {"draw_idx": 2, "study_id": "s2", "input_digest": "dig2", "outcome_scale": 1.0, "pehe": 0.50, "ate_bias_pop": 0.05, "ate_ci_covered_pop": 1.0, "abstained": True, "failed": False}
+
+    # Reversed order + missing draw 0 in method B: positional zip would wrongly pair a0 with b2!
+    row_b2 = {"draw_idx": 2, "study_id": "s2", "input_digest": "dig2", "outcome_scale": 1.0, "pehe": 0.20, "ate_bias_pop": 0.01, "ate_ci_covered_pop": 1.0, "abstained": False, "failed": False}
+    row_b1 = {"draw_idx": 1, "study_id": "s1", "input_digest": "dig1", "outcome_scale": 1.0, "pehe": 0.25, "ate_bias_pop": 0.01, "ate_ci_covered_pop": 1.0, "abstained": False, "failed": False}
+
+    res = {"per_draw_rows": {law.law_id: {"A": [row_a0, row_a1, row_a2], "B": [row_b2, row_b1]}}}
+    paired = paired_method_comparison(res, "A", "B")[law.law_id]
+    assert paired["n_paired_total"] == 2
+    assert paired["n_unmatched_a"] == 1 and paired["n_unmatched_b"] == 0
+    assert paired["n_excluded_abstained_or_failed_a"] == 1
+    assert paired["n_draws"] == 1
+    assert abs(paired["pehe_diff_mean"] - (0.30 - 0.25)) < 1e-12
+
+    # Mismatched input_digest on same draw_idx must raise ValueError immediately
+    bad_b1 = dict(row_b1, input_digest="WRONG_DIGEST")
+    with pytest.raises(ValueError, match="Input digest mismatch"):
+        paired_method_comparison({"per_draw_rows": {law.law_id: {"A": [row_a1], "B": [bad_b1]}}}, "A", "B")
+
+    # summarize_repeated_law separates abstention_rate, failure_rate, and Clopper-Pearson CI
+    full_row_ok = {
+        "ate_bias_pop": 0.01, "ate_ci_covered_pop": 1.0, "ate_ci_covered_query": 1.0,
+        "ate_se_reported": 0.05, "ate_se_raw": 0.05, "ate_t_crit": 1.96, "ate_ci_width": 0.196,
+        "ate_eif_se": 0.05, "outcome_scale": 1.0, "pred_cate_sd": 0.0, "selected_alpha": 0.0,
+        "pehe": 0.02, "flat_est_ate_pehe": 0.02, "cate_skill_vs_flat_est_ate": 0.0,
+        "arm0_ece_adaptive": 0.01, "arm1_ece_adaptive": 0.01, "coherence_arm_cate_max_err": 0.0,
+        "arm_excess_brier_mean": 0.001, "arm_auroc_ratio_mean": 0.9, "arm_r2_ratio_mean": 0.9,
+        "abstained": False, "failed": False,
+    }
+    full_row_abs = dict(full_row_ok, abstained=True)
+    full_row_fail = {"failed": True, "abstained": False, "outcome_scale": 1.0}
+    sm = summarize_repeated_law([full_row_ok, full_row_abs, full_row_fail], law)
+    assert sm["n_draws_total"] == 3 and sm["n_draws"] == 1
+    assert abs(sm["abstention_rate"] - 1.0 / 3.0) < 1e-12
+    assert abs(sm["failure_rate"] - 1.0 / 3.0) < 1e-12
+    assert sm["cov95_ci_low"] > 0.0 and sm["cov95_ci_high"] == 1.0
+    assert sm["alpha_open_rate"] == 0.0 and sm["nonflat_cate_rate"] == 0.0
+
+
+def test_anti_cheating_blocks_numeric_note_eval_modules(tmp_path: Path) -> None:
+    """anti_cheating static AST scanner must block numeric_notes_eval & numeric_notes_transfer_eval."""
+    bad1 = tmp_path / "cheat_num.py"
+    bad1.write_text("from benchmarks.swarm_bench_v1.numeric_notes_eval import get_numeric_note_laws\n", encoding="utf-8")
+    rep1 = audit_estimator_source([bad1])
+    assert not rep1.passed
+
+    bad2 = tmp_path / "cheat_txf.py"
+    bad2.write_text("x = 'numeric_notes_transfer_eval'\n", encoding="utf-8")
+    rep2 = audit_estimator_source([bad2])
+    assert not rep2.passed
+
+
+def test_bench_n20k_nonlinear_scenario_uses_exact_generating_basis_and_drops_r_heuristic() -> None:
+    """Astra §6 fix: nonlinear_p20_single_mod reports exact generating-basis CR bound & relabels raw-linear."""
+    from scripts.swarm.bench_n20k_scenario import SCENARIOS, build_scenario
+
+    nl_spec = [s for s in SCENARIOS if s.scenario_id == "nonlinear_p20_single_mod"][0]
+    _, _, ceilings = build_scenario(nl_spec, n_ctx=20_000, n_q=500, n_ref=20_000)
+    assert "cramer_rao_r_oracle" not in ceilings
+    assert ceilings["cramer_rao_pehe_full_linear"] is None
+    assert ceilings["spec_diagnostic_raw_linear_is_lower_bound"] is False
+    assert ceilings["cramer_rao_pehe_full_generating"] > ceilings["cramer_rao_pehe_oracle"]
+    # Misspecified linear-RD approximation floor must be clearly positive (~0.075)
+    assert ceilings["spec_diagnostic_raw_linear_approx_rmse"] > 0.05

@@ -10,7 +10,9 @@ Tests strictly unmodified ``UnifiedCausalPipelineV2(use_neural_text=False)`` vs
    + 14 noise cols (p = 20).
 
 Computes exact theoretical oracle ceilings on N_ref = 100,000 (EIF ATE SE,
-oracle-support & full-linear Cramer-Rao CATE PEHE/R^2/r ceilings, Bayes Brier/KL/AUROC),
+oracle-support & full-generating-basis Cramer-Rao CATE PEHE/R^2 bounds,
+clearly separated raw-linear specification diagnostic for nonlinear scenarios,
+and Bayes Brier/KL/AUROC),
 scores frozen predictions via ``benchmarks.swarm_bench_v1.metrics.score_prediction``,
 and records isolated per-run peak RSS RAM and per-stage wall-clock timings.
 """
@@ -98,6 +100,7 @@ def _eval_dgp(X: np.ndarray, *, nonlinear_modifier: bool) -> dict[str, np.ndarra
     if not nonlinear_modifier:
         mod_term = xm
         phi_oracle = np.column_stack([np.ones(len(X)), xm])
+        phi_full_generating = np.column_stack([np.ones(len(X)), X])
     else:
         # Smooth threshold + quadratic single-modifier contrast, unit-variance standardized
         raw_t = np.tanh(1.8 * (xm - 0.3))
@@ -107,6 +110,8 @@ def _eval_dgp(X: np.ndarray, *, nonlinear_modifier: bool) -> dict[str, np.ndarra
         # Standardize cleanly with analytical/fixed constants matching N(0,1)
         mod_term = (raw - (-0.1846)) / 0.8736
         phi_oracle = np.column_stack([np.ones(len(X)), raw_t, raw_q])
+        # Exact full-width generating basis containing all p raw features plus nonlinear modifier terms
+        phi_full_generating = np.column_stack([np.ones(len(X)), X, raw_t, raw_q])
 
     # ATE ~ +7pp, SD(tau) ~ 9.2pp
     eta1 = eta0 + 0.34 + 0.48 * mod_term
@@ -121,6 +126,7 @@ def _eval_dgp(X: np.ndarray, *, nonlinear_modifier: bool) -> dict[str, np.ndarra
         "sigma0_sq": mu0 * (1.0 - mu0),
         "sigma1_sq": mu1 * (1.0 - mu1),
         "phi_oracle": phi_oracle,
+        "phi_full_generating": phi_full_generating,
     }
 
 
@@ -141,15 +147,27 @@ def build_scenario(
         ev_ref["sigma0_sq"], ev_ref["sigma1_sq"], n_ctx,
     )
     # Exact joint logistic Fisher-information Cramer-Rao PEHE propagated through the
-    # risk-difference Jacobian (parametric logit-oracle bound, NOT a linear-RD projection).
+    # risk-difference Jacobian (parametric logit-oracle bound for the correctly specified
+    # generating family, NOT a misspecified linear-RD projection).
     phi_base_oracle = np.column_stack([np.ones(n_ref), X_ref[:, :5]])
     pehe_cr_oracle = exact_logit_cramer_rao_cate_pehe(
         phi_base_oracle, ev_ref["phi_oracle"], ev_ref["prop"], ev_ref["mu0"], ev_ref["mu1"], n_ctx,
     )
-    phi_full = np.column_stack([np.ones(n_ref), X_ref])
-    pehe_cr_full = exact_logit_cramer_rao_cate_pehe(
-        phi_full, phi_full, ev_ref["prop"], ev_ref["mu0"], ev_ref["mu1"], n_ctx,
+    phi_raw_linear = np.column_stack([np.ones(n_ref), X_ref])
+    phi_full_gen = ev_ref["phi_full_generating"]
+    pehe_cr_full_generating = exact_logit_cramer_rao_cate_pehe(
+        phi_full_gen, phi_full_gen, ev_ref["prop"], ev_ref["mu0"], ev_ref["mu1"], n_ctx,
     )
+    # Specification diagnostic on the raw linear basis [1, X]:
+    # On linear scenarios this equals pehe_cr_full_generating; on nonlinear scenarios it is
+    # MISSPECIFIED and explicitly NOT a lower bound (its irreducible linear-RD projection error
+    # is reported separately as spec_diagnostic_raw_linear_approx_rmse).
+    spec_diag_raw_lin_fisher_rmse = exact_logit_cramer_rao_cate_pehe(
+        phi_raw_linear, phi_raw_linear, ev_ref["prop"], ev_ref["mu0"], ev_ref["mu1"], n_ctx,
+    )
+    coef_lin_rd, _, _, _ = np.linalg.lstsq(phi_raw_linear, ev_ref["cate"], rcond=None)
+    spec_diag_raw_lin_approx_rmse = float(np.sqrt(np.mean((ev_ref["cate"] - phi_raw_linear @ coef_lin_rd) ** 2)))
+    pehe_cr_full_linear = pehe_cr_full_generating if not spec.nonlinear_modifier else None
     true_tau_sd = float(np.std(ev_ref["cate"]))
     var_tau = true_tau_sd * true_tau_sd
 
@@ -205,11 +223,17 @@ def build_scenario(
     orac0 = binary_arm_oracles(ev_q["mu0"])
     orac1 = binary_arm_oracles(ev_q["mu1"])
     r2_cr_oracle = float(1.0 - (pehe_cr_oracle**2) / var_tau) if pehe_cr_oracle is not None else float("nan")
-    r2_cr_full = float(1.0 - (pehe_cr_full**2) / var_tau) if pehe_cr_full is not None else float("nan")
+    r2_cr_full_gen = (
+        float(1.0 - (pehe_cr_full_generating**2) / var_tau)
+        if pehe_cr_full_generating is not None
+        else float("nan")
+    )
+    r2_cr_full_lin = r2_cr_full_gen if not spec.nonlinear_modifier else None
     ceilings = {
         "n_ctx": n_ctx,
         "n_q": n_q,
         "p": spec.p,
+        "nonlinear_modifier": spec.nonlinear_modifier,
         "prop_q05_q95": [float(np.quantile(ev_ref["prop"], 0.05)), float(np.quantile(ev_ref["prop"], 0.95))],
         "ess_fraction": float(eif["ess_n"] / n_ctx),
         "ess_n": float(eif["ess_n"]),
@@ -218,11 +242,18 @@ def build_scenario(
         "ate_pop": float(eif["ate_pop"]),
         "eif_se_n": float(eif["eif_se_n"]),
         "true_cate_sd": true_tau_sd,
+        # Exact parametric Cramer-Rao PEHE & R^2 bounds for the correctly specified generating family
         "cramer_rao_pehe_oracle": pehe_cr_oracle,
         "cramer_rao_r2_oracle": r2_cr_oracle,
-        "cramer_rao_r_oracle": float(math.sqrt(max(r2_cr_oracle, 0.0))),
-        "cramer_rao_pehe_full_linear": pehe_cr_full,
-        "cramer_rao_r2_full_linear": r2_cr_full,
+        "cramer_rao_pehe_full_generating": pehe_cr_full_generating,
+        "cramer_rao_r2_full_generating": r2_cr_full_gen,
+        # Populated ONLY when raw linear [1, X] is correctly specified; None on nonlinear scenarios
+        "cramer_rao_pehe_full_linear": pehe_cr_full_linear,
+        "cramer_rao_r2_full_linear": r2_cr_full_lin,
+        # Misspecified raw-linear specification diagnostic (explicitly NOT a lower bound when nonlinear)
+        "spec_diagnostic_raw_linear_is_lower_bound": bool(not spec.nonlinear_modifier),
+        "spec_diagnostic_raw_linear_fisher_var_rmse": spec_diag_raw_lin_fisher_rmse,
+        "spec_diagnostic_raw_linear_approx_rmse": spec_diag_raw_lin_approx_rmse,
         "bayes_brier_mean": 0.5 * (orac0["bayes_brier"] + orac1["bayes_brier"]),
         "bayes_auroc_mean": 0.5 * (orac0["bayes_auroc"] + orac1["bayes_auroc"]),
     }

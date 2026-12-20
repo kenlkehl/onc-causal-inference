@@ -10,7 +10,7 @@ from typing import Any
 
 import numpy as np
 from scipy.special import expit, logit
-from scipy.stats import rankdata
+from scipy.stats import beta as beta_dist, rankdata, t as t_dist
 
 from .oracles import (
     binary_arm_oracles,
@@ -22,6 +22,89 @@ from .schema import CausalPrediction, OracleTruth
 
 COLLAPSE_TOL = 1e-6
 NULL_TOL = 1e-4
+_Z_975 = 1.959963984540054
+
+
+def clopper_pearson_ci(k: int, n: int, alpha: float = 0.05) -> tuple[float, float]:
+    """Exact Clopper-Pearson two-sided (1 - alpha) binomial confidence interval."""
+    n_int = int(n)
+    if n_int <= 0:
+        return float("nan"), float("nan")
+    k_int = int(k)
+    if k_int < 0 or k_int > n_int:
+        raise ValueError(f"Clopper-Pearson count k={k_int} out of bounds for n={n_int}")
+    lo = 0.0 if k_int == 0 else float(beta_dist.ppf(alpha / 2.0, k_int, n_int - k_int + 1))
+    hi = 1.0 if k_int == n_int else float(beta_dist.ppf(1.0 - alpha / 2.0, k_int + 1, n_int - k_int))
+    return lo, hi
+
+
+def _resolve_ate_raw_se_and_t_crit(
+    pred: CausalPrediction,
+    ate_ci_width: float,
+) -> tuple[float, float, str]:
+    """Resolve uninflated raw ATE SE and critical factor without mislabeling t-inflated SEs.
+
+    Returns ``(ate_se_raw, ate_t_crit, source)`` where ``ate_se_raw`` is ``nan``
+    whenever an uninflated SE cannot be verified or reconstructed (for example,
+    on abstained partial-ID bounds or non-Wald CIs without ``ate_se_raw`` / ``nu_eff``).
+    """
+    extra = pred.extra if isinstance(pred.extra, Mapping) else {}
+    half_width = 0.5 * ate_ci_width
+    abstained = bool(extra.get("abstained", False))
+
+    # 1. Explicit ate_se_raw provided by estimator (V3, V3.1, V3.2, V3.3, SmallB).
+    if "ate_se_raw" in extra and extra["ate_se_raw"] is not None:
+        raw_val = float(extra["ate_se_raw"])
+        if np.isfinite(raw_val) and raw_val >= 0.0:
+            t_crit = float("nan")
+            for k in ("ate_t_crit", "t_crit"):
+                if k in extra and extra[k] is not None:
+                    cand = float(extra[k])
+                    if np.isfinite(cand) and cand > 0.0:
+                        t_crit = cand
+                        break
+            if not np.isfinite(t_crit) and "nu_eff" in extra and extra["nu_eff"] is not None:
+                nu = float(extra["nu_eff"])
+                if np.isfinite(nu) and nu > 0.0:
+                    t_crit = float(t_dist.ppf(0.975, df=nu))
+            if not np.isfinite(t_crit):
+                t_crit = (half_width / raw_val) if raw_val > 1e-12 else _Z_975
+            return raw_val, t_crit, "explicit"
+
+    if abstained:
+        return float("nan"), float("nan"), "abstained_unavailable"
+
+    # 2. Legacy t-inflated estimators exposing nu_eff or t_crit (e.g., V2 / V2.1 / V2.2).
+    t_crit_rec = float("nan")
+    for k in ("ate_t_crit", "t_crit"):
+        if k in extra and extra[k] is not None:
+            cand = float(extra[k])
+            if np.isfinite(cand) and cand > 0.0:
+                t_crit_rec = cand
+                break
+    if not np.isfinite(t_crit_rec) and "nu_eff" in extra and extra["nu_eff"] is not None:
+        nu = float(extra["nu_eff"])
+        if np.isfinite(nu) and nu > 0.0:
+            t_crit_rec = float(t_dist.ppf(0.975, df=nu))
+
+    if np.isfinite(t_crit_rec) and t_crit_rec > 0.0:
+        tol = 1e-4 * max(1.0, abs(ate_ci_width), abs(pred.ate_se) * t_crit_rec)
+        # V2.2 convention: ate_se = (t_crit / Z_975) * se_raw and half_width = t_crit * se_raw = Z_975 * ate_se
+        if abs(half_width - _Z_975 * pred.ate_se) <= tol:
+            se_raw = float(pred.ate_se * (_Z_975 / t_crit_rec))
+            return se_raw, t_crit_rec, "reconstructed_from_nu_eff"
+        # Alternative convention: ate_se is already raw and half_width = t_crit * ate_se
+        if abs(half_width - t_crit_rec * pred.ate_se) <= tol:
+            return float(pred.ate_se), t_crit_rec, "reported_matches_t_crit"
+        return float("nan"), t_crit_rec, "unavailable_non_wald"
+
+    # 3. Standard normal Wald CI (e.g., baselines returning ate +/- Z_975 * ate_se).
+    if pred.ate_se >= 0.0 and np.isfinite(pred.ate_se):
+        tol_w = 1e-3 * max(1e-6, abs(ate_ci_width), abs(pred.ate_se) * _Z_975)
+        if abs(half_width - _Z_975 * pred.ate_se) <= tol_w:
+            return float(pred.ate_se), _Z_975, "wald_reported"
+
+    return float("nan"), float("nan"), "unavailable"
 
 
 def _safe_corr(x: np.ndarray, y: np.ndarray, *, rank: bool = False) -> float:
@@ -276,23 +359,31 @@ def score_prediction(
     pred.validate(truth.n_q, truth.outcome_type, horizon=truth.horizon)
     scale = float(truth.outcome_scale) if truth.outcome_scale > 0 else 1.0
 
-    # --- Target 1: ATE (separate raw SE vs t_crit & population vs realized query targets) ---
+    # --- Target 1: ATE (separate raw SE vs t_crit & population vs descriptive query hit) ---
     ate_bias_pop = float(pred.ate - truth.ate_pop)
     ate_bias_query = float(pred.ate - truth.ate_query)
     ate_covered_pop = float(pred.ate_ci_low <= truth.ate_pop <= pred.ate_ci_high)
     ate_covered_query = float(pred.ate_ci_low <= truth.ate_query <= pred.ate_ci_high)
     ate_ci_width = float(pred.ate_ci_high - pred.ate_ci_low)
-    ate_se_raw = float(pred.extra.get("ate_se_raw", pred.ate_se)) if isinstance(pred.extra, Mapping) else float(pred.ate_se)
-    if not np.isfinite(ate_se_raw) or ate_se_raw < 0.0:
-        ate_se_raw = float(pred.ate_se)
-    default_t_crit = (0.5 * ate_ci_width / ate_se_raw) if ate_se_raw > 1e-12 else 1.959963984540054
-    ate_t_crit = (
-        float(pred.extra.get("ate_t_crit", pred.extra.get("t_crit", default_t_crit)))
-        if isinstance(pred.extra, Mapping)
-        else float(default_t_crit)
+    ate_se_raw, ate_t_crit, ate_se_raw_source = _resolve_ate_raw_se_and_t_crit(pred, ate_ci_width)
+    ate_z_raw_pop = (
+        float(ate_bias_pop / ate_se_raw)
+        if np.isfinite(ate_se_raw) and ate_se_raw > 1e-12
+        else float("nan")
     )
-    ate_z_raw_pop = float(ate_bias_pop / ate_se_raw) if ate_se_raw > 1e-12 else float("nan")
-    ate_raw_se_to_eif = float(ate_se_raw / truth.eif_se_n) if truth.eif_se_n > 1e-12 else float("nan")
+    ate_raw_se_to_eif = (
+        float(ate_se_raw / truth.eif_se_n)
+        if np.isfinite(ate_se_raw) and truth.eif_se_n > 1e-12
+        else float("nan")
+    )
+    abstained = bool(pred.extra.get("abstained", False)) if isinstance(pred.extra, Mapping) else False
+    selected_alpha = (
+        float(pred.extra["selected_alpha"])
+        if isinstance(pred.extra, Mapping)
+        and "selected_alpha" in pred.extra
+        and pred.extra["selected_alpha"] is not None
+        else float("nan")
+    )
 
     # --- Target 2: ITE / CATE ---
     p_tau = pred.cate
@@ -405,6 +496,9 @@ def score_prediction(
         "n_q": truth.n_q,
         "outcome_scale": scale,
         "prediction_digest": prediction_digest or pred.digest(truth.study_id, method_name),
+        "abstained": abstained,
+        "failed": False,
+        "status": "abstained" if abstained else "scored",
         # Target 1: ATE
         "ate_pred": pred.ate,
         "ate_true_pop": truth.ate_pop,
@@ -417,6 +511,7 @@ def score_prediction(
         "ate_sq_err_query": ate_bias_query**2,
         "ate_se_reported": pred.ate_se,
         "ate_se_raw": ate_se_raw,
+        "ate_se_raw_source": ate_se_raw_source,
         "ate_t_crit": ate_t_crit,
         "ate_z_raw_pop": ate_z_raw_pop,
         "ate_raw_se_to_eif": ate_raw_se_to_eif,
@@ -428,7 +523,9 @@ def score_prediction(
             abs(ate_bias_pop) / truth.eif_se_n if truth.eif_se_n > 1e-12 else float("nan")
         ),
         "ate_ci_covered_pop": ate_covered_pop,
+        "cov95_pop_ate": ate_covered_pop,
         "ate_ci_covered_query": ate_covered_query,
+        "descriptive_query_ate_hit": ate_covered_query,
         "ate_ci_width": ate_ci_width,
         "kappa_ess": truth.kappa_ess,
         "ess_n": truth.ess_n,
@@ -488,6 +585,8 @@ def score_prediction(
         "coherence_arm_cate_max_err": coherence_arm_cate_max,
         "coherence_ate_cate_abs_err": coherence_ate_cate_abs,
     }
+    if np.isfinite(selected_alpha):
+        row["selected_alpha"] = selected_alpha
     for prefix, arm_dict in (("arm0", arm0), ("arm1", arm1)):
         for k, v in arm_dict.items():
             row[f"{prefix}_{k}"] = v
@@ -548,7 +647,37 @@ def _aggregate_subset(
 ) -> dict[str, Any]:
     if not rows:
         return {}
-    n_studies = len(rows)
+    n_total = len(rows)
+    failed_rows = [r for r in rows if bool(r.get("failed", False))]
+    abstained_rows = [
+        r for r in rows if (not bool(r.get("failed", False))) and bool(r.get("abstained", False))
+    ]
+    valid_rows = [
+        r for r in rows if (not bool(r.get("failed", False))) and (not bool(r.get("abstained", False)))
+    ]
+    n_failed = len(failed_rows)
+    n_abstained = len(abstained_rows)
+    n_studies = len(valid_rows)
+    abstention_rate = float(n_abstained / n_total)
+    failure_rate = float(n_failed / n_total)
+    if n_studies == 0:
+        return {
+            "n_total": n_total,
+            "n_studies": 0,
+            "n_scored": 0,
+            "n_abstained": n_abstained,
+            "n_failed": n_failed,
+            "abstention_rate": abstention_rate,
+            "failure_rate": failure_rate,
+            "ate_ci_coverage_pop": float("nan"),
+            "cov95_pop_ate": float("nan"),
+            "cov95_ci_low": float("nan"),
+            "cov95_ci_high": float("nan"),
+            "ate_ci_coverage_query": float("nan"),
+            "descriptive_query_ate_hit": float("nan"),
+        }
+
+    rows = valid_rows
     ate_errs_norm = np.array([r["ate_bias_pop"] / r["outcome_scale"] for r in rows], dtype=np.float64)
     ate_errs_q_norm = np.array([r["ate_bias_query"] / r["outcome_scale"] for r in rows], dtype=np.float64)
     eif_ses_norm = np.array([r["ate_eif_se"] / r["outcome_scale"] for r in rows], dtype=np.float64)
@@ -574,6 +703,7 @@ def _aggregate_subset(
         dtype=np.float64,
     )
     ate_z_rms = float(np.sqrt(np.mean(z_ratios**2))) if z_ratios.size else float("nan")
+    has_raw_key = any("ate_z_raw_pop" in r for r in rows)
     z_raw_ratios = np.array(
         [
             r["ate_z_raw_pop"]
@@ -582,7 +712,11 @@ def _aggregate_subset(
         ],
         dtype=np.float64,
     )
-    ate_z_raw_rms = float(np.sqrt(np.mean(z_raw_ratios**2))) if z_raw_ratios.size else ate_z_rms
+    ate_z_raw_rms = (
+        float(np.sqrt(np.mean(z_raw_ratios**2)))
+        if z_raw_ratios.size
+        else (float("nan") if has_raw_key else ate_z_rms)
+    )
     se_to_eif = np.array(
         [
             r["ate_se_reported"] / r["ate_eif_se"]
@@ -593,6 +727,7 @@ def _aggregate_subset(
     )
     ate_rep_to_eif_se_median = float(np.median(se_to_eif)) if se_to_eif.size else float("nan")
     ate_rep_to_eif_se_p10 = float(np.quantile(se_to_eif, 0.10)) if se_to_eif.size else float("nan")
+    has_raw_se_key = any("ate_raw_se_to_eif" in r for r in rows)
     raw_se_to_eif = np.array(
         [
             r["ate_raw_se_to_eif"]
@@ -601,8 +736,21 @@ def _aggregate_subset(
         ],
         dtype=np.float64,
     )
-    ate_raw_se_to_eif_median = float(np.median(raw_se_to_eif)) if raw_se_to_eif.size else ate_rep_to_eif_se_median
-    ate_raw_se_to_eif_p10 = float(np.quantile(raw_se_to_eif, 0.10)) if raw_se_to_eif.size else ate_rep_to_eif_se_p10
+    ate_raw_se_to_eif_median = (
+        float(np.median(raw_se_to_eif))
+        if raw_se_to_eif.size
+        else (float("nan") if has_raw_se_key else ate_rep_to_eif_se_median)
+    )
+    ate_raw_se_to_eif_p10 = (
+        float(np.quantile(raw_se_to_eif, 0.10))
+        if raw_se_to_eif.size
+        else (float("nan") if has_raw_se_key else ate_rep_to_eif_se_p10)
+    )
+
+    k_cov_pop = int(round(sum(float(r["ate_ci_covered_pop"]) for r in rows)))
+    cov_pop_rate = float(k_cov_pop / n_studies)
+    cov95_ci_low, cov95_ci_high = clopper_pearson_ci(k_cov_pop, n_studies)
+    desc_query_hit = _nanmean([r["ate_ci_covered_query"] for r in rows])
 
     non_null = [r for r in rows if not r["null_cate"]]
     null_rows = [r for r in rows if r["null_cate"]]
@@ -625,10 +773,16 @@ def _aggregate_subset(
     rmst_rows = [r for r in rows if r["outcome_type"] == "rmst"]
 
     out: dict[str, Any] = {
+        "n_total": n_total,
         "n_studies": n_studies,
+        "n_scored": n_studies,
+        "n_abstained": n_abstained,
+        "n_failed": n_failed,
+        "abstention_rate": abstention_rate,
+        "failure_rate": failure_rate,
         "n_non_null": len(non_null),
         "n_null": len(null_rows),
-        # ATE (population vs realized query separated; raw SE vs t_crit separated)
+        # ATE (population vs descriptive query hit separated; raw SE vs t_crit separated)
         "ate_mean_bias_norm": float(np.mean(ate_errs_norm)),
         "ate_rmse_norm": ate_rmse_norm,
         "ate_mean_bias_query_norm": float(np.mean(ate_errs_q_norm)),
@@ -644,8 +798,12 @@ def _aggregate_subset(
         "ate_raw_se_to_eif_median": ate_raw_se_to_eif_median,
         "ate_raw_se_to_eif_p10": ate_raw_se_to_eif_p10,
         "ate_t_crit_mean": _nanmean([r.get("ate_t_crit", float("nan")) for r in rows]),
-        "ate_ci_coverage_pop": _nanmean([r["ate_ci_covered_pop"] for r in rows]),
-        "ate_ci_coverage_query": _nanmean([r["ate_ci_covered_query"] for r in rows]),
+        "ate_ci_coverage_pop": cov_pop_rate,
+        "cov95_pop_ate": cov_pop_rate,
+        "cov95_ci_low": cov95_ci_low,
+        "cov95_ci_high": cov95_ci_high,
+        "ate_ci_coverage_query": desc_query_hit,
+        "descriptive_query_ate_hit": desc_query_hit,
         # CATE (pooled + macro + uncentered vs flat-estimated-ATE)
         "pehe_norm_rms": float(np.sqrt(np.mean([r["pehe_norm"] ** 2 for r in rows]))),
         "flat_est_ate_pehe_norm_rms": float(
