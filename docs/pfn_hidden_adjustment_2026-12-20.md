@@ -93,3 +93,50 @@ For $d=480$ and balanced treatment, this is approximately 12% at 5,000 patients 
 * Bound the resulting risks and restricted times. Bounding, moving to different query patients, or an imperfect initial fit can change an arm average. In particular, a model already adjusted for correlations with the weak measurements through other features need not have absorbed the proposed shift. A shared, unmeasured interaction affecting both assignment and outcome can still look like a treatment effect. Neither the regression nor the working posterior protects against that failure.
 
 [Estimator tests](../tests/test_residual_block.py) check the sign of the mean correction, a sample with no true residual variation, invariance to rotations within the residual block, recovery of mixed interactions, time units and query isolation. [Study tests](../tests/test_mixed_vectors.py) verify the nested patients, paired potential means, exact reuse of earlier estimates, RMST scoring and invariance to removing oracle information.
+
+## Results
+
+**Keeping the weak directions substantially improved adjustment for a single hidden confounder. It failed when the confounder was an interaction.** The table shows errors under selective treatment assignment. Every entry is the root mean squared error of the study's average treatment effect. There are 24 comparisons per cell, representing 12 populations at two nested sizes. Binary errors are percentage points, continuous errors are in simulation noise units and survival errors are percent of the restriction horizon.
+
+| Cause of confounding | Endpoint | Core | Joint | Selection slope, Core → Joint |
+|---|---|---:|---:|---:|
+| One weak measurement | Binary | 7.81 | 1.71 | .96 → .14 |
+| | Continuous | .378 | .068 | .96 → .14 |
+| | RMST | 5.13 | .83 | .93 → .12 |
+| Interaction of weak and strong measurements | Binary | 5.95 | 5.95 | .85 → .85 |
+| | Continuous | .294 | .294 | .92 → .92 |
+| | RMST | 4.10 | 4.13 | .86 → .86 |
+
+In the second case, **treatment has zero benefit for everyone**. A working model can miss the difference between two groups of treated patients who differ jointly on a strong and a weak characteristic. Adjustment for either measurement separately can leave the whole difference in outcomes attributed to treatment.
+
+A useful distinction is what the interaction search was asking. It looked for interactions that **change the difference between treatments**. Adjustment here needs an interaction that **changes both treatment selection and background risk**. It need not change response to treatment at all. We investigate this in a [separate comparison](pfn_interaction_adjustment_2026-12-20.md).
+
+### Did the estimator learn individual differences?
+
+Here we keep selective assignment and let an interaction change treatment benefit. The three-factor term involves two leading measurements and one weak measurement. The centered gain measures improvement in predicting deviations around the average, compared with predicting no deviation. The table uses 24 study conditions per row and gives CATE error over the 768 query patients in each.
+
+| Endpoint | Interaction | Core CATE error | Joint CATE error | Core gain | Joint gain |
+|---|---|---:|---:|---:|---:|
+| Binary | Two factors | 10.30 | 8.84 | −0.1% | 2.2% |
+| | Three | 9.63 | 7.14 | −0.2% | 5.8% |
+| Continuous | Two | .425 | .341 | 0.1% | 18.4% |
+| | Three | .474 | .330 | −0.1% | 22.5% |
+| RMST | Two | 7.35 | 6.33 | −0.1% | 2.2% |
+| | Three | 7.22 | 5.52 | −0.2% | 4.8% |
+
+Most of the binary and RMST improvement came from correcting the **mean**. When both policies were pooled, the joint procedure's gains for three factors were −2.9%, 10.6% and −7.9% with 5,000 people. They rose to 12.5%, 35.8% and 15.1% with 20,000. Effect functions and scales differ between the two- and three-factor cases. Their relative performance does not measure the cost of adding one more factor. With an interaction involving two weak measurements, centered gains were negative across all three endpoints under selection.
+
+### Both arms and possible harm
+
+Here the three entries in each cell are binary, continuous and RMST errors. Each comparison spans nine mechanisms in twelve populations with 5,000 and 20,000 patients, giving 216 conditions per endpoint and policy.
+
+| Assignment | Method | CATE | ATE | Both arm means | Grouped calibration |
+|---|---|---|---|---|---|
+| Selective | Core | 8.75 / .405 / 6.40 | 5.59 / .255 / 4.02 | 9.20 / .426 / 6.84 | 3.32 / .147 / 2.45 |
+| | Joint | 6.95 / .287 / 5.13 | 2.52 / .112 / 1.83 | 6.99 / .292 / 5.23 | 2.24 / .097 / 1.70 |
+| Randomized | Core | 6.81 / .315 / 5.06 | 1.10 / .027 / .83 | 8.76 / .406 / 6.52 | 1.76 / .069 / 1.35 |
+| | Joint | 6.58 / .265 / 4.94 | 1.11 / .027 / .82 | 7.71 / .301 / 5.82 | 1.81 / .078 / 1.39 |
+
+Under selection in the single confounder case, binary arm errors fell from 10.71 and 10.74 to 6.39 and 6.33. Under the confounded interaction both stayed near 11. Across both policies combined, leaving out any one population preserved the pooled improvements on all four errors for all endpoints.
+
+The aggregate improvement comes with costs. In randomized studies the grouped arm errors rose slightly. With selective assignment under the simple null with no hidden confounder, the standard deviation of predicted binary effects increased from .77 to 1.27 points. The joint procedure can add spurious variation even if weak directions are present in the embedding. These results support retaining weak information when studying confounding. They give limited reassurance about the ability to personalize treatment across unfamiliar mechanisms.
