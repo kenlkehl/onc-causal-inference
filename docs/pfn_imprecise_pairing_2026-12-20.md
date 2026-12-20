@@ -106,3 +106,53 @@ key=$("${run[@]}")
 "${run[@]}" --frozen "$key" --indices {0..5}
 "${run[@]}" --frozen "$key" --report
 ~~~
+
+## What the reader learned
+
+When the training dates and values were perturbed, the ordinary exact-match classifier reported **zero** linked measurements at the specified threshold. The window restored almost all the coverage of the clean fit. The correction for accidental matches raised precision by 8.3 percentage points over the unadjusted window, at a cost of 3.0 points of coverage.
+
+| Historical supervision | Reported readings | Matches to the original record | Precision | Coverage of 13,712,414 recorded readings |
+|---|---:|---:|---:|---:|
+| Complete | 8,995,135 | 8,986,446 | 99.90% | 65.54% |
+| Exact | 0 | 0 | Undefined | 0% |
+| Sparse | 5,183,544 | 4,763,600 | 91.90% | 34.74% |
+| Window | 9,962,454 | 8,991,726 | 90.26% | 65.57% |
+| Excess | 8,703,601 | 8,577,359 | 98.55% | 62.55% |
+
+The table below gives root mean squared error for each prediction target and the grouped calibration error of the two arms pooled equally. Binary numbers are percentage points, continuous numbers are noise standard deviations and RMST numbers are percentages of the horizon. The 84 simulations per endpoint cover six cancer populations, seven mechanisms and two assignment policies. Exact and text alone gave identical errors.
+
+| Outcome | Historical supervision | Individual effect | Average effect | Arm predictions | Arm calibration |
+|---|---|---:|---:|---:|---:|
+| Binary | Text alone | 7.370 | 2.948 | 10.574 | 2.685 |
+| | Complete | 6.418 | 2.302 | 8.818 | 2.508 |
+| | Sparse | 7.040 | 2.669 | 9.711 | 2.539 |
+| | Window | 6.401 | 2.266 | 8.800 | 2.496 |
+| | Excess | 6.467 | 2.442 | 8.895 | 2.535 |
+| Continuous | Text alone | .443 | .217 | .884 | .189 |
+| | Complete | .338 | .109 | .648 | .135 |
+| | Sparse | .387 | .164 | .783 | .162 |
+| | Window | .339 | .108 | .648 | .133 |
+| | Excess | .344 | .120 | .663 | .136 |
+| RMST | Text alone | 7.198 | 3.033 | 10.571 | 2.513 |
+| | Complete | 5.904 | 1.918 | 8.398 | 2.352 |
+| | Sparse | 6.499 | 2.481 | 9.678 | 2.407 |
+| | Window | 5.912 | 1.887 | 8.433 | 2.343 |
+| | Excess | 6.014 | 1.955 | 8.539 | 2.293 |
+
+**The plain window worked well for treatment prediction.** It beat the text reference on all 18 population-by-endpoint comparisons for individual effects, average effects and arm error, and on 16 for arm calibration. The gap from clean supervision was small and of mixed sign for all four metrics. Excess had lower individual-effect error than Window on 5 of 18 comparisons and higher average-effect error on all 18. The correction also changed which measurements were reported, so this comparison cannot identify the separate effects of precision and coverage.
+
+These simulations use the same written dates, values, abbreviations and units in the text at deployment. The window was wide enough to cover the simulated perturbations in the linked record. A change in the language of the notes, systematic shifts beyond the window or selective missingness could matter much more.
+
+### Holding the measurement inventory fixed
+
+The conclusion survived retraining on exactly the same 38 categories. Coverage in this comparison uses 11,660,120 entries in that smaller inventory. The plain window recovered 77.1% with precision 90.2%. Correcting for accidental matches recovered 73.5% with precision 98.5%. Exact matching at the original decision threshold still produced no results. Lowering the threshold in the sparse control recovered 41.9% at precision 92.4%.
+
+| Method | Binary CATE / ATE | Continuous CATE / ATE | RMST CATE / ATE |
+|---|---|---|---|
+| Window | 6.40 / 2.26 | .339 / .108 | 5.91 / 1.91 |
+| Excess | 6.47 / 2.43 | .344 / .119 | 6.02 / 2.00 |
+| Sparse | 7.02 / 2.66 | .377 / .156 | 6.45 / 2.43 |
+
+The window again improved all 18 individual, all 18 average and all 18 arm comparisons against text alone. Relative to the window, the accidental-match correction worsened average-effect error in every comparison, arm error in 17 and individual-effect error in 15. This makes the extra categories an unlikely explanation for its disadvantage. It leaves open the relative importance of the training loss, the decision threshold and which informative series are lost.
+
+I would compare matching strategies on downstream performance as well as extraction accuracy, with an explicit accounting of which measurements remain visible. The window is a strong baseline for this pattern of label noise. Transfer to a new data source remains an open question.
