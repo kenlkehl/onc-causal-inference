@@ -79,6 +79,7 @@ EXTRA = {
     "sequence/summary": "overall cohort family law policy size omit agreement",
     "probability/summary": "overall cohort family law policy size omit agreement measurement measurement_by_cohort calibration",
     "event_rates/summary": "overall exposure law realized population paired zero",
+    "selection_null/summary": "partition components nuisance",
     "local_stability/summary": "concentration coverage overall cohort law agreement rare",
     "reader_choice/summary": "weights setting policy law site pilots balanced",
     "jitter/summary": "overall cohort family law policy size omit events counts",
@@ -188,6 +189,8 @@ SENSITIVE = {
     "tokens",
 }
 README = """# Synthetic reader study results
+
+The selection_null tables describe the decomposition of false continuous treatment effects in the group_clinical panel. Rows describe a full simulated study, a method within a study or a group of patients. See pfn_spurious_effects_2026-12-20.md for measures and interpretation.
 
 The sign_value tables are probability calculations on hypothetical binary experiments. The bounds file assumes hard signs. The flagged file retains information on which signs were guesses. The output uses fractions. See pfn_noisy_interactions_2026-12-20.md for the derivation and assumptions.
 
