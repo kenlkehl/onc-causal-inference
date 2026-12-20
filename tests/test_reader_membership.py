@@ -61,14 +61,20 @@ def test_sensitivity_keeps_older_patients_separate(tmp_path):
     from itertools import product
 
     from scripts.estimator_lab import evidence_browser as page
-    from scripts.estimator_lab import metrics
+    from scripts.estimator_lab import metrics, reader_order, study_mix
     from scripts.estimator_lab.reader_replication import summarize as repeated
     from scripts.estimator_lab.replicate_draw import two
 
-    labels = {"large": "Text", "both": "Both", "numeric": "Numeric"}
+    labels = {
+        "large": "Text",
+        "both": "Both",
+        "full": "Text with quantities",
+        "all": "Both with quantities",
+    }
     methods = [*labels, "means", "routine", "both_routine", "documented"]
-    plan = {"methods": labels, "text": "large", "combined": "both"}
-    root = tmp_path / "summary"
+    plan = {"methods": labels, "text": "full", "combined": "all"}
+    root = tmp_path / "evaluation/summary"
+    ranking = []
     truth = np.array([[0.2, 0.4], [0.4, 0.7], [0.5, 0.9]])
     detail = []
     items = []
@@ -106,6 +112,8 @@ def test_sensitivity_keeps_older_patients_separate(tmp_path):
                 )
                 curve[key] = np.tile(np.array([np.mean(x), np.mean(y)]), (10, 1))
                 again.append({**facts, "method": name, "channel": key, **rows[key]})
+            for entry in reader_order.checked(pred, truth, scores, 1.0, ot):
+                ranking.append({**facts, "method": name, **entry})
             detail.append({**facts, "method": name, **scores})
             items.append(
                 (
@@ -129,12 +137,49 @@ def test_sensitivity_keeps_older_patients_separate(tmp_path):
     profile[profile["set"] == "new_patients"].assign(set="all").to_csv(
         direct / "deciles.csv", index=False
     )
-    repeat = tmp_path / "replicate/summary/eligible"
+    repeat = root.parent / "replicate/summary/eligible"
     repeat.mkdir(parents=True)
     repeated(reader_summary.eligible(pd.DataFrame(again)), []).to_csv(
         repeat / "overall.csv", index=False
     )
+    # Mirror the real bundle layout. Rank diagnostics include only new
+    # people. Assign identical illustrative losses to all mechanism families.
+    order_root = root / "eligible/order"
+    order_root.mkdir()
+    reader_order.table(reader_summary.eligible(pd.DataFrame(ranking)), []).to_csv(
+        order_root / "overall.csv", index=False
+    )
+    pairs = [
+        ("both", "all"),
+        ("large", "full"),
+        ("full", "all"),
+        ("documented", "all"),
+    ]
+    by_family = [
+        {
+            "ot": ot,
+            "policy": "both",
+            "metric": metric,
+            "law": law,
+            "method": method,
+            "cases": 4,
+            "first": 0.1,
+            "second": 0.1,
+        }
+        for ot, metric, law, method in product(
+            page.OUTCOMES,
+            study_mix.CHANNELS,
+            study_mix.LAWS,
+            (*labels, "documented"),
+        )
+    ]
+    (tmp_path / "study_mix").mkdir()
+    study_mix.write(
+        tmp_path / "study_mix/changes.csv", list(study_mix.compare(pairs, by_family))
+    )
     result = page.reserved(root, plan, labels)
+    assert len(result["mix"]) == len(pairs)
+    assert result["ranking"]["large"]["binary"]["d"]["error"] == pytest.approx(10)
     assert result["data"]["all"]["binary"]["large"]["cate"] == 10
     assert result["data"]["additional=ovarian"]["binary"]["both"]["cate"] == 30
     assert result["data"]["additional=three"]["rmst"]["large"]["cases"] == 6
