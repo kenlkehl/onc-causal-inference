@@ -76,8 +76,20 @@ _EPS = 1e-6
 _Z_975 = 1.959963984540054
 _IQR_TO_SD = 1.3489795003921634
 _MAD_TO_SD = 1.482602218505602
-_BLOCK_PRIORITY: Mapping[str, int] = {nm: i for i, nm in enumerate(CANONICAL_BLOCK_ORDER_V2)}
-_COMPACT_SET: frozenset[str] = frozenset(COMPACT_BLOCKS_V2)
+_V3_BLOCK_ORDER: tuple[str, ...] = (
+    "manual",
+    "longitudinal_ts",
+    "text_numeric",
+    "text_num_neural",
+    "text_embed_sem",
+    "text_embed_drift",
+    "text_svd",
+    "text_temporal",
+    "text_lexical",
+    "cadence",
+)
+_BLOCK_PRIORITY: Mapping[str, int] = {nm: i for i, nm in enumerate(_V3_BLOCK_ORDER)}
+_COMPACT_SET: frozenset[str] = frozenset(COMPACT_BLOCKS_V2) | frozenset({"text_num_neural"})
 
 # Process-local memoization cache for model directory SHA-256 provenance hashing
 _WEIGHTS_HASH_CACHE: dict[tuple[str, tuple[tuple[str, int, int], ...]], str] = {}
@@ -304,6 +316,60 @@ def _sanitize_blocks(bf: Any, n_rows: int) -> _BlockBundle:
     if not order:
         blocks["manual"], fnames["manual"], order = np.zeros((n_rows, 0), dtype=np.float64), [], ["manual"]
     return _BlockBundle(blocks, fnames, tuple(order))
+
+
+def _attach_fold_num_km_to_bundles(
+    bf_tr: _BlockBundle,
+    bf_va: _BlockBundle,
+    bf_q: _BlockBundle,
+    fn_res: Any,
+) -> tuple[_BlockBundle, _BlockBundle, _BlockBundle]:
+    """Attach fold-local NumKM value block and cadence additions without mutating inputs."""
+    has_val = fn_res.Z_tr.shape[1] > 0
+    has_cad = fn_res.cad_tr.shape[1] > 0
+    if not has_val and not has_cad:
+        return bf_tr, bf_va, bf_q
+
+    def _one(bf: _BlockBundle, Z_val: np.ndarray, Z_cad: np.ndarray) -> _BlockBundle:
+        nb = dict(bf.blocks)
+        nn = {k: list(v) for k, v in bf.feature_names.items()}
+        order_list = list(bf.block_order)
+        if has_val:
+            nb["text_num_neural"] = np.ascontiguousarray(
+                np.where(np.isfinite(Z_val), Z_val, 0.0), dtype=np.float64
+            )
+            nn["text_num_neural"] = list(fn_res.val_names)
+            if "text_num_neural" not in order_list:
+                order_list.append("text_num_neural")
+        if has_cad:
+            cad_clean = np.ascontiguousarray(
+                np.where(np.isfinite(Z_cad), Z_cad, 0.0), dtype=np.float64
+            )
+            if "cadence" in nb and nb["cadence"].shape[1] > 0:
+                nb["cadence"] = np.ascontiguousarray(
+                    np.hstack([nb["cadence"], cad_clean]), dtype=np.float64
+                )
+                nn["cadence"] = list(nn.get("cadence", [])) + list(fn_res.cad_names)
+            else:
+                nb["cadence"] = cad_clean
+                nn["cadence"] = list(fn_res.cad_names)
+                if "cadence" not in order_list:
+                    order_list.append("cadence")
+        sorted_order = tuple(
+            sorted(
+                [k for k in order_list if k in nb and nb[k].shape[1] > 0],
+                key=lambda k: (_BLOCK_PRIORITY.get(k, 50), order_list.index(k)),
+            )
+        )
+        if not sorted_order:
+            return bf
+        return _BlockBundle(nb, nn, sorted_order)
+
+    return (
+        _one(bf_tr, fn_res.Z_tr, fn_res.cad_tr),
+        _one(bf_va, fn_res.Z_va, fn_res.cad_va),
+        _one(bf_q, fn_res.Z_q, fn_res.cad_q),
+    )
 
 
 def _swap_symmetric_folds(A: np.ndarray, n_folds: int, seed: int) -> np.ndarray:
@@ -2243,11 +2309,19 @@ def compute_rmst_pseudo_outcome(
 
 
 def _build_fold_rmst_grid_and_locs(
-    t_tr: np.ndarray, ev_tr: np.ndarray, max_bins: int = 32
+    t_tr: np.ndarray,
+    ev_tr: np.ndarray,
+    max_bins: int = 32,
+    *,
+    exact_unrounded_edges: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Jump-time-aligned adaptive grid + empirical within-bin event locations strictly on tr."""
-    t_in = t_tr[(t_tr > 1e-9) & (t_tr < 1.0 - 1e-9)]
-    uniq_t = np.unique(np.round(t_in, 10))
+    if exact_unrounded_edges:
+        t_in = t_tr[(t_tr > 0.0) & (t_tr < 1.0)]
+        uniq_t = np.unique(t_in)
+    else:
+        t_in = t_tr[(t_tr > 1e-9) & (t_tr < 1.0 - 1e-9)]
+        uniq_t = np.unique(np.round(t_in, 10))
     if 0 < len(uniq_t) <= max_bins:
         # Exact observed jump times -> zero within-bin discretization error!
         edges = np.concatenate([[0.0], uniq_t, [1.0]])
@@ -2556,6 +2630,7 @@ def _tmle_arm_exact(
     *,
     outcome_type: str,
     eps_bound: float = 20.0,
+    post_clip_residual: bool = False,
 ) -> tuple[float, np.ndarray, float, bool]:
     """Exact TMLE arm update over [-20, 20] with score residual & boundary check."""
     n = len(y)
@@ -2579,6 +2654,10 @@ def _tmle_arm_exact(
     if outcome_type == "rmst" and not (1e-6 < y_bar_w < 1.0 - 1e-6):
         eps_lin = float(np.sum(w * (y_m - mu_c[mask])) / np.sum(w))
         mu_star = mu_c + eps_lin
+        if post_clip_residual:
+            mu_clipped = np.clip(mu_star, 0.0, 1.0)
+            score_res = float(abs(np.sum(w * (y_m - mu_clipped[mask])) / max(n, 1)))
+            return float(np.mean(mu_clipped)), mu_clipped, score_res, True
         score_res = float(abs(np.sum(w * (y_m - mu_star[mask])) / max(n, 1)))
         return float(np.clip(np.mean(mu_star), 0.0, 1.0)), np.clip(mu_star, 0.0, 1.0), score_res, True
 
@@ -2630,11 +2709,16 @@ def _honest_tmle_ate_and_ci(
     *,
     outcome_type: str,
     eta_clip: float,
+    post_clip_residual: bool = False,
 ) -> dict[str, Any]:
     """Cross-fitted exact TMLE ATE + separate raw SE / t_crit + binary rare-event floor."""
     n = len(A)
-    psi1, mu1_s, res1, bhit1 = _tmle_arm_exact(Y, A, mu1_oof, e_oof, outcome_type=outcome_type)
-    psi0, mu0_s, res0, bhit0 = _tmle_arm_exact(Y, 1.0 - A, mu0_oof, 1.0 - e_oof, outcome_type=outcome_type)
+    psi1, mu1_s, res1, bhit1 = _tmle_arm_exact(
+        Y, A, mu1_oof, e_oof, outcome_type=outcome_type, post_clip_residual=post_clip_residual
+    )
+    psi0, mu0_s, res0, bhit0 = _tmle_arm_exact(
+        Y, 1.0 - A, mu0_oof, 1.0 - e_oof, outcome_type=outcome_type, post_clip_residual=post_clip_residual
+    )
     ate = psi1 - psi0
 
     phi_i = (mu1_s - mu0_s) + (A / e_oof) * (Y - mu1_s) - ((1.0 - A) / (1.0 - e_oof)) * (Y - mu0_s)
@@ -2709,6 +2793,7 @@ def _honest_tmle_ate_and_ci(
         "sparse_outcome_warning": sparse_warning,
         "tmle_score_residual": max(res0, res1),
         "tmle_boundary_hit": bool(bhit0 or bhit1),
+        "tmle_boundary_infeasible": bool((bhit0 or bhit1) and max(res0, res1) > 1e-6),
         "propensity_clip_rate": clip_rate,
         "max_ipw_weight": max_ipw,
         "phi_i": phi_i,
@@ -2911,6 +2996,7 @@ def _select_deployed_rule_oof(
     *,
     outcome_type: str,
     z_margin: float = 0.75,
+    require_candidate_accepted: bool = False,
 ) -> tuple[float, dict[str, Any]]:
     """Score the exact complete deployed arm rules on untouched outer-OOF factual observations."""
     is_bin = outcome_type == "binary"
@@ -2958,7 +3044,10 @@ def _select_deployed_rule_oof(
         gate_hit = bool(mean_diff < -float(z_margin) * se_diff and arms_ok)
         if gate_hit:
             any_gate_passed = True
-        if arms_ok and mean_diff < 0.0:
+        if require_candidate_accepted:
+            if gate_hit:
+                candidates_ok.append((mean_diff, float(alpha)))
+        elif arms_ok and mean_diff < 0.0:
             candidates_ok.append((mean_diff, float(alpha)))
         diag["alpha_scores"][str(alpha)] = {
             "mean_diff": mean_diff,
@@ -3434,6 +3523,7 @@ def _fit_inner_cv_monotone_recalibrator(
     in_folds: np.ndarray,
     *,
     min_rows: int = 60,
+    nonneg_linear_slope: bool = False,
 ) -> tuple[Callable[[np.ndarray], np.ndarray], dict[str, Any]]:
     """V3.1 strictly inside-tr inner-CV-gated continuous recalibration map g(x).
 
@@ -3466,6 +3556,8 @@ def _fit_inner_cv_monotone_recalibrator(
             c = float(np.mean(yf))
             return lambda z: np.full(len(z), c, dtype=np.float64)
         sl = float(np.mean((xf - np.mean(xf)) * (yf - np.mean(yf)))) / vx
+        if nonneg_linear_slope:
+            sl = max(0.0, sl)
         ic = float(np.mean(yf)) - sl * float(np.mean(xf))
         return lambda z: ic + sl * np.asarray(z, dtype=np.float64)
 
@@ -3517,6 +3609,7 @@ def _fit_pooled_midpoint_inside_tr(
     mode: str,
     seed: int,
     continuous_recal: bool = False,
+    nonneg_linear_slope: bool = False,
     recal_diag: dict[str, Any] | None = None,
     recal_map: Callable[[np.ndarray], np.ndarray] | None = None,
     recal_map_out: list[Callable[[np.ndarray], np.ndarray]] | None = None,
@@ -3592,7 +3685,9 @@ def _fit_pooled_midpoint_inside_tr(
         # map is supplied (heterogeneous path), the SAME map fitted on the constant-effect path
         # is reused so the outer-OOF CATE gate compares paths sharing one calibration map.
         if recal_map is None:
-            g_map, g_diag = _fit_inner_cv_monotone_recalibrator(b_in_out, ym_tr, in_folds)
+            g_map, g_diag = _fit_inner_cv_monotone_recalibrator(
+                b_in_out, ym_tr, in_folds, nonneg_linear_slope=nonneg_linear_slope
+            )
             if recal_map_out is not None:
                 recal_map_out.append(g_map)
         else:
@@ -3622,6 +3717,9 @@ def _fit_outer_fold_universe(
     cf_trees: int,
     seed: int,
     continuous_midpoint_recal: bool = False,
+    exact_unrounded_rmst_edges: bool = False,
+    nonneg_linear_recal: bool = False,
+    tr_only_het_activation: bool = False,
 ) -> _OuterFoldResult:
     """Hermetically sealed outer-fold universe: NEVER receives Y_va or A_va!
 
@@ -3706,7 +3804,9 @@ def _fit_outer_fold_universe(
     rmst_models_k: tuple[_RMSTArmModel, _RMSTArmModel] | None = None
     if is_rmst:
         assert t_tr_norm is not None and ev_tr is not None
-        edges_k, bin_locs_k = _build_fold_rmst_grid_and_locs(t_tr_norm, ev_tr, max_bins=rmst_n_bins)
+        edges_k, bin_locs_k = _build_fold_rmst_grid_and_locs(
+            t_tr_norm, ev_tr, max_bins=rmst_n_bins, exact_unrounded_edges=exact_unrounded_rmst_edges
+        )
         mu0_in = np.full(n_tr, np.nan, dtype=np.float64)
         mu1_in = np.full(n_tr, np.nan, dtype=np.float64)
         Y_in_eff = np.full(n_tr, np.nan, dtype=np.float64)
@@ -3966,17 +4066,21 @@ def _fit_outer_fold_universe(
         bf_tr, bf_va, bf_q, A_tr, Y_in_eff,
         mu0_in, mu1_in, mu0_va_s, mu1_va_s, mu0_q_s, mu1_q_s,
         tau_const_tr, in_folds, outcome_type=outcome_type, mode=mode, seed=seed + 809 + fold_k * 29,
-        continuous_recal=continuous_midpoint_recal, recal_diag=recal_diag_0, recal_map_out=recal_maps,
+        continuous_recal=continuous_midpoint_recal, nonneg_linear_slope=nonneg_linear_recal,
+        recal_diag=recal_diag_0, recal_map_out=recal_maps,
     )
 
-    has_het_dir = float(np.std(delta_in)) > 1e-8 and float(np.std(delta_va_s)) > 1e-8
+    if tr_only_het_activation:
+        has_het_dir = float(np.std(delta_in)) > 1e-8
+    else:
+        has_het_dir = float(np.std(delta_in)) > 1e-8 and float(np.std(delta_va_s)) > 1e-8
     if has_het_dir:
         b1_in, b1_va, b1_q = _fit_pooled_midpoint_inside_tr(
             bf_tr, bf_va, bf_q, A_tr, Y_in_eff,
             mu0_in, mu1_in, mu0_va_s, mu1_va_s, mu0_q_s, mu1_q_s,
             ate_in + delta_in, in_folds, outcome_type=outcome_type, mode=mode, seed=seed + 853 + fold_k * 29,
-            continuous_recal=continuous_midpoint_recal, recal_diag=recal_diag_1,
-            recal_map=recal_maps[0] if recal_maps else None,
+            continuous_recal=continuous_midpoint_recal, nonneg_linear_slope=nonneg_linear_recal,
+            recal_diag=recal_diag_1, recal_map=recal_maps[0] if recal_maps else None,
         )
     else:
         b1_in, b1_va, b1_q = b0_in, b0_va, b0_q
@@ -4045,10 +4149,33 @@ class _OutsideInCausalPipelineBase:
     _alpha_grid: tuple[float, ...] = (0.0, 0.25, 0.5, 0.75, 1.0)
     # V3.1 switches (default OFF -> NestedSmallBaseline / V3 are bit-for-bit identical to 1d0a2da)
     _continuous_midpoint_recal: bool = False
+    # V3.2 hardening switches (default OFF -> SmallB / V3 / V3.1 are bit-for-bit identical to 7609efd)
+    _v32_hardened: bool = False
 
     def _oof_gate_margin(self, n_ctx: int) -> float:
         """Outer-OOF deployed-rule gate margin (V3: fixed ``oof_select_z_margin``)."""
         return self.oof_select_z_margin
+
+    def _prepare_neural_numeric_cache(self, study: FactualStudy) -> Any | None:
+        """Opt-in Stage 1 neural numeric cache (None on SmallB / V3 / V3.1)."""
+        return None
+
+    def _v32_extra_fields(
+        self,
+        num_cache: Any | None,
+        fold_clusters: Sequence[int],
+        fold_coverages: Sequence[float],
+        fold_cols: Sequence[int],
+        gate_margin: float,
+        *,
+        abstained: bool = False,
+        abstention_reason: str | None = None,
+        alpha_open: bool = False,
+        cate_nonflat_after_proj: bool = False,
+        tmle_boundary_infeasible: bool = False,
+    ) -> dict[str, Any]:
+        """Opt-in V3.2 provenance fields (empty on SmallB / V3 / V3.1)."""
+        return {}
 
     def __init__(
         self,
@@ -4170,8 +4297,10 @@ class _OutsideInCausalPipelineBase:
         a_int: np.ndarray,
         y_raw: np.ndarray,
         neural_res: _NeuralResolution,
+        *,
+        reason: str = "min_arm_lt_2",
     ) -> CausalPrediction:
-        """Explicit, honest sparse-support fallback when min(n0, n1) < 2."""
+        """Explicit, honest sparse-support fallback when arm support cannot sustain cross-fitting."""
         ot = study.outcome_type
         n_q = study.n_q
         A = a_int.astype(np.float64)
@@ -4210,7 +4339,7 @@ class _OutsideInCausalPipelineBase:
             propensity_q=np.full(n_q, pi_hat, dtype=np.float64),
             extra={
                 "abstained": True,
-                "abstention_reason": "min_arm_lt_2",
+                "abstention_reason": reason,
                 "n0_ctx": n0,
                 "n1_ctx": n1,
                 "t_crit": t_crit,
@@ -4226,7 +4355,71 @@ class _OutsideInCausalPipelineBase:
                 "selected_alpha": 0.0,
                 "gamma_star": 0.0,
                 "cate_weights": {"null_anchor": 1.0},
-                "fallbacks": [{"stage": "root", "candidate": "pipeline", "reason": "min_arm_lt_2"}],
+                "fallbacks": [{"stage": "root", "candidate": "pipeline", "reason": reason}],
+                **self._v32_extra_fields(
+                    None,
+                    (),
+                    (),
+                    (),
+                    self._oof_gate_margin(study.n_ctx),
+                    abstained=True,
+                    abstention_reason=reason,
+                ),
+                **neural_res.to_extra(),
+            },
+        )
+
+    def _abstain_insufficient_followup(
+        self,
+        study: FactualStudy,
+        a_int: np.ndarray,
+        neural_res: _NeuralResolution,
+    ) -> CausalPrediction:
+        """Honest V3.2 abstention when RMST follow-up ends before horizon H with unresolved censoring."""
+        assert study.rmst_horizon is not None
+        H = float(study.rmst_horizon)
+        n_q = study.n_q
+        A = a_int.astype(np.float64)
+        n0, n1 = int(np.sum(a_int == 0)), int(np.sum(a_int == 1))
+        pi_hat = float(np.clip(np.mean(A), 0.01, 0.99))
+        reason = "insufficient_followup_support"
+        return CausalPrediction(
+            mu0=np.full(n_q, 0.5 * H, dtype=np.float64),
+            mu1=np.full(n_q, 0.5 * H, dtype=np.float64),
+            cate=np.zeros(n_q, dtype=np.float64),
+            ate=0.0,
+            ate_se=H,
+            ate_ci_low=-H,
+            ate_ci_high=H,
+            propensity_q=np.full(n_q, pi_hat, dtype=np.float64),
+            extra={
+                "abstained": True,
+                "abstention_reason": reason,
+                "n0_ctx": n0,
+                "n1_ctx": n1,
+                "t_crit": 1.0,
+                "nu_eff": 4.0,
+                "ess_ate": float(4.0 * n0 * n1 / max(n0 + n1, 1)),
+                "sparse_outcome_warning": True,
+                "tmle_score_residual": 0.0,
+                "tmle_boundary_hit": False,
+                "propensity_clip_rate": 0.0,
+                "max_ipw_weight": max(1.0 / pi_hat, 1.0 / (1.0 - pi_hat)),
+                "max_std_mean_diff_linear": 0.0,
+                "max_std_mean_diff_nonlinear": 0.0,
+                "selected_alpha": 0.0,
+                "gamma_star": 0.0,
+                "cate_weights": {"null_anchor": 1.0},
+                "fallbacks": [{"stage": "root", "candidate": "rmst_support", "reason": reason}],
+                **self._v32_extra_fields(
+                    None,
+                    (),
+                    (),
+                    (),
+                    self._oof_gate_margin(study.n_ctx),
+                    abstained=True,
+                    abstention_reason=reason,
+                ),
                 **neural_res.to_extra(),
             },
         )
@@ -4256,10 +4449,30 @@ class _OutsideInCausalPipelineBase:
         )
 
         K = self.n_folds if n_min_arm >= 20 else (3 if n_min_arm >= 10 else 2)
+        if self._v32_hardened:
+            if n_min_arm < max(4, 2 * K):
+                return self._abstain_sparse_support(
+                    study, a_int, y_raw, neural_res, reason="insufficient_arm_support_for_cv"
+                )
+            if is_rmst:
+                assert t_norm_ctx is not None and ev_ctx is not None
+                for arm_v in (0, 1):
+                    ma = a_int == arm_v
+                    if float(np.max(t_norm_ctx[ma])) < 1.0 - 1e-12 and bool(np.any(ev_ctx[ma] == 0)):
+                        return self._abstain_insufficient_followup(study, a_int, neural_res)
+
         folds = _swap_symmetric_folds(a_int, K, seed=seed + 17)
 
+        if self._v32_hardened and bool(getattr(self, "use_neural_numeric", False)):
+            from oci.swarm_pipeline.neural_numeric import canonicalize_study_notes_units
+
+            study_feat = canonicalize_study_notes_units(study)
+        else:
+            study_feat = study
+
         base_feat = MultimodalLongitudinalFeaturizerV2(note_embedder=neural_res.embedder)
-        cache = base_feat.prepare_cache(study)
+        cache = base_feat.prepare_cache(study_feat)
+        num_cache = self._prepare_neural_numeric_cache(study_feat)
 
         # Initialize ALL outer-fold arrays with NaN sentinels + write-once counters (ZERO np.empty!)
         e_oof = np.full(n, np.nan, dtype=np.float64)
@@ -4290,6 +4503,9 @@ class _OutsideInCausalPipelineBase:
         fold_eta_clips: list[float] = []
         rmst_floor_rates: list[float] = []
         fold_midpoint_recal: list[dict[str, Any]] = []
+        fold_num_clusters: list[int] = []
+        fold_num_covs: list[float] = []
+        fold_num_cols: list[int] = []
         X_bal_ctx = study.X_manual_ctx
 
         for k in range(K):
@@ -4297,10 +4513,27 @@ class _OutsideInCausalPipelineBase:
             va = np.where(folds == k)[0]
             writes_outer[va] += 1
 
-            b_tr, b_va, b_q = base_feat.clone().fit_transform_fold_with_query(study, tr, va, cache=cache)
+            b_tr, b_va, b_q = base_feat.clone().fit_transform_fold_with_query(study_feat, tr, va, cache=cache)
             bf_tr = _sanitize_blocks(b_tr, len(tr))
             bf_va = _sanitize_blocks(b_va, len(va))
             bf_q = _sanitize_blocks(b_q, n_q)
+
+            if num_cache is not None and num_cache.active:
+                from oci.swarm_pipeline.neural_numeric import fit_transform_fold_num_km
+
+                fn_res = fit_transform_fold_num_km(
+                    num_cache.ctx,
+                    num_cache.query,
+                    tr,
+                    va,
+                    max_clusters=int(getattr(self, "num_km_max_clusters", 32)),
+                    sim_threshold=float(getattr(self, "num_km_sim_threshold", 0.70)),
+                    lexical_num_tr=bf_tr.blocks.get("text_numeric"),
+                )
+                bf_tr, bf_va, bf_q = _attach_fold_num_km_to_bundles(bf_tr, bf_va, bf_q, fn_res)
+                fold_num_clusters.append(int(fn_res.n_clusters_kept))
+                fold_num_covs.append(float(fn_res.mean_coverage))
+                fold_num_cols.append(int(fn_res.Z_tr.shape[1]))
 
             # Hermetically sealed outer-fold call: Y_ctx[va] and A_ctx[va] are NOT PASSED!
             fk = _fit_outer_fold_universe(
@@ -4319,6 +4552,9 @@ class _OutsideInCausalPipelineBase:
                 cf_trees=self.cf_trees,
                 seed=seed,
                 continuous_midpoint_recal=self._continuous_midpoint_recal,
+                exact_unrounded_rmst_edges=self._v32_hardened,
+                nonneg_linear_recal=self._v32_hardened,
+                tr_only_het_activation=self._v32_hardened,
             )
 
             e_oof[va], e_qf[k] = fk.e_va, fk.e_q
@@ -4377,7 +4613,15 @@ class _OutsideInCausalPipelineBase:
         eta_clip_eff = float(np.mean(fold_eta_clips))
         # Stage 2: Exact cross-fitted TMLE ATE + boundary-aware variance on untouched outer-OOF predictions
         ate_res = _honest_tmle_ate_and_ci(
-            A, Y_eval_oof, e_oof, mu0_oof, mu1_oof, folds, outcome_type=ot, eta_clip=eta_clip_eff
+            A,
+            Y_eval_oof,
+            e_oof,
+            mu0_oof,
+            mu1_oof,
+            folds,
+            outcome_type=ot,
+            eta_clip=eta_clip_eff,
+            post_clip_residual=self._v32_hardened,
         )
         psi0, psi1, ate_s = ate_res["psi0"], ate_res["psi1"], ate_res["ate"]
 
@@ -4390,6 +4634,7 @@ class _OutsideInCausalPipelineBase:
             Y_eval_oof,
             outcome_type=ot,
             z_margin=gate_margin,
+            require_candidate_accepted=self._v32_hardened,
         )
 
         # Stage 4: Exact Joint Box + Moment Coherence Projection (context standardization -> query)
@@ -4454,6 +4699,16 @@ class _OutsideInCausalPipelineBase:
                 "rmst_g_floor_rate": float(np.mean(rmst_floor_rates)) if rmst_floor_rates else 0.0,
                 "fallbacks": all_fallbacks,
                 **v31_extra,
+                **self._v32_extra_fields(
+                    num_cache,
+                    fold_num_clusters,
+                    fold_num_covs,
+                    fold_num_cols,
+                    gate_margin,
+                    alpha_open=bool(alpha_star > 0.0),
+                    cate_nonflat_after_proj=bool(float(np.std(tau_q_out)) > 1e-8),
+                    tmle_boundary_infeasible=bool(ate_res["tmle_boundary_infeasible"]),
+                ),
                 **neural_res.to_extra(),
             },
         )
@@ -4571,11 +4826,189 @@ class UnifiedCausalPipelineV31(UnifiedCausalPipelineV3):
         return float(sp_stats.t.ppf(1.0 - self.oof_gate_level / float(m_grid), df=df))
 
 
+class UnifiedCausalPipelineV32(UnifiedCausalPipelineV31):
+    """V3.2: V3.1 + label-free [MASK]-anchored NumKM numeric-text encoder & 1-ray CATE gate.
+
+    1. Label-free Stage 1 + strictly fold-local Stage 2 ``NumKM`` (``neural_numeric.py``):
+       extracts pre-index numeric mentions from unstructured clinical notes, encodes unique
+       ``[MASK]``-replaced templates via frozen ``TinyOncBERT`` (``local_files_only=True``,
+       fixed padding ``max_length=96``, separate context vs query encoding), fits
+       deterministic ``log1p(count)``-weighted spherical k-means strictly on ``tr``, emits
+       value-only ``text_num_neural`` features (``last`` + longitudinal ``mean/delta/min/max``
+       when repeated across visits, ``|r| > 0.98`` dedup against lexical ``text_numeric`` on
+       ``tr``), and isolates cluster missingness & mention counts into ``cadence``.
+    2. Single-ray one-sided Student-t CATE gate (``cate_gate_bonferroni=1`` -> ``t_{0.95, n-1}``
+       ≈ 1.65 along the correlated 1D ray ``alpha in {0.25, 0.50, 0.75, 1.0}``; pass
+       ``cate_gate_bonferroni=4`` to match V3.1's exact gate for isolated ablation).
+    """
+
+    name: str = "unified_causal_pipeline_v3_2"
+    _mode: str = "full"
+    _continuous_midpoint_recal: bool = True
+    _v32_hardened: bool = True
+
+    def __init__(
+        self,
+        *,
+        n_folds: int = 5,
+        use_neural_text: bool = True,
+        note_embedder: Any | None = None,
+        neural_device: str = "auto",
+        rmst_n_bins: int = 32,
+        cf_trees: int = 100,
+        oof_select_z_margin: float | None = None,
+        oof_gate_level: float = 0.05,
+        use_neural_numeric: bool = True,
+        num_km_max_clusters: int = 32,
+        num_km_sim_threshold: float = 0.70,
+        cate_gate_bonferroni: int = 1,
+        numeric_embedder: Any | None = None,
+    ) -> None:
+        super().__init__(
+            n_folds=n_folds,
+            use_neural_text=use_neural_text,
+            note_embedder=note_embedder,
+            neural_device=neural_device,
+            rmst_n_bins=rmst_n_bins,
+            cf_trees=cf_trees,
+            oof_select_z_margin=oof_select_z_margin,
+            oof_gate_level=oof_gate_level,
+        )
+        if int(num_km_max_clusters) < 1:
+            raise ValueError(f"num_km_max_clusters must be >= 1, got {num_km_max_clusters}")
+        if not (-1.0 <= float(num_km_sim_threshold) <= 1.0):
+            raise ValueError(f"num_km_sim_threshold must lie in [-1, 1], got {num_km_sim_threshold}")
+        if int(cate_gate_bonferroni) < 1:
+            raise ValueError(f"cate_gate_bonferroni must be >= 1, got {cate_gate_bonferroni}")
+        self.use_neural_numeric = bool(use_neural_numeric)
+        self.num_km_max_clusters = int(num_km_max_clusters)
+        self.num_km_sim_threshold = float(num_km_sim_threshold)
+        self.cate_gate_bonferroni = int(cate_gate_bonferroni)
+        self.numeric_embedder = numeric_embedder
+        self._cached_numeric_encoder: Any | None = None
+
+    def _oof_gate_margin(self, n_ctx: int) -> float:
+        """One-sided Student-t margin with configurable Bonferroni factor (default 1 = 1D ray)."""
+        if self._fixed_z_margin is not None:
+            return self._fixed_z_margin
+        m_eff = max(1, int(self.cate_gate_bonferroni))
+        df = max(float(n_ctx) - 1.0, 1.0)
+        return float(sp_stats.t.ppf(1.0 - self.oof_gate_level / float(m_eff), df=df))
+
+    def _prepare_neural_numeric_cache(self, study: FactualStudy) -> Any | None:
+        from oci.swarm_pipeline.neural_numeric import (
+            EncodedMentionSet,
+            NeuralNumericMentionEncoder,
+            NumericStudyCache,
+        )
+
+        if not self.use_neural_numeric:
+            empty_ctx = EncodedMentionSet(
+                unique_anchors=(),
+                unique_embs=np.zeros((0, 0), dtype=np.float64),
+                patient_ids=np.zeros(0, dtype=np.int64),
+                anchor_ids=np.zeros(0, dtype=np.int64),
+                values=np.zeros(0, dtype=np.float64),
+                note_days=np.zeros(0, dtype=np.float64),
+                note_pos=np.zeros(0, dtype=np.float64),
+                n_patients=study.n_ctx,
+                embed_dim=0,
+                n_unique_templates=0,
+            )
+            empty_q = EncodedMentionSet(
+                unique_anchors=(),
+                unique_embs=np.zeros((0, 0), dtype=np.float64),
+                patient_ids=np.zeros(0, dtype=np.int64),
+                anchor_ids=np.zeros(0, dtype=np.int64),
+                values=np.zeros(0, dtype=np.float64),
+                note_days=np.zeros(0, dtype=np.float64),
+                note_pos=np.zeros(0, dtype=np.float64),
+                n_patients=study.n_q,
+                embed_dim=0,
+                n_unique_templates=0,
+            )
+            return NumericStudyCache(
+                ctx=empty_ctx,
+                query=empty_q,
+                active=False,
+                model_path=None,
+                weights_sha256=None,
+                device_used=None,
+                fallback_reason="disabled_by_config",
+            )
+        if self.numeric_embedder is not None:
+            enc = self.numeric_embedder
+        else:
+            if self._cached_numeric_encoder is None:
+                self._cached_numeric_encoder = NeuralNumericMentionEncoder(
+                    device=self.neural_device,
+                    use_global_cache=True,
+                )
+            enc = self._cached_numeric_encoder
+        return enc.prepare_study_cache(study)
+
+    def _v32_extra_fields(
+        self,
+        num_cache: Any | None,
+        fold_clusters: Sequence[int],
+        fold_coverages: Sequence[float],
+        fold_cols: Sequence[int],
+        gate_margin: float,
+        *,
+        abstained: bool = False,
+        abstention_reason: str | None = None,
+        alpha_open: bool = False,
+        cate_nonflat_after_proj: bool = False,
+        tmle_boundary_infeasible: bool = False,
+    ) -> dict[str, Any]:
+        if abstained or num_cache is None:
+            reason = (
+                f"abstained_{abstention_reason or 'min_arm_lt_2'}"
+                if abstained
+                else ("disabled_by_config" if not self.use_neural_numeric else "not_initialized")
+            )
+            return {
+                "neural_numeric_active": False,
+                "neural_numeric_model": None,
+                "neural_numeric_weights_sha256": None,
+                "neural_numeric_device": None,
+                "neural_numeric_fallback_reason": reason,
+                "n_num_km_clusters_mean": 0.0,
+                "n_unique_masked_templates": 0,
+                "num_km_mean_coverage": 0.0,
+                "n_text_num_neural_cols_mean": 0.0,
+                "n_folds_using_neural_numeric": 0,
+                "cate_gate_bonferroni": int(self.cate_gate_bonferroni),
+                "cate_gate_z_eff": float(gate_margin),
+                "alpha_open": False,
+                "cate_nonflat_after_proj": False,
+                "tmle_boundary_infeasible": False,
+            }
+        return {
+            "neural_numeric_active": bool(num_cache.active),
+            "neural_numeric_model": num_cache.model_path,
+            "neural_numeric_weights_sha256": num_cache.weights_sha256,
+            "neural_numeric_device": num_cache.device_used,
+            "neural_numeric_fallback_reason": num_cache.fallback_reason,
+            "n_num_km_clusters_mean": float(np.mean(fold_clusters)) if fold_clusters else 0.0,
+            "n_unique_masked_templates": int(num_cache.ctx.n_unique_templates),
+            "num_km_mean_coverage": float(np.mean(fold_coverages)) if fold_coverages else 0.0,
+            "n_text_num_neural_cols_mean": float(np.mean(fold_cols)) if fold_cols else 0.0,
+            "n_folds_using_neural_numeric": int(sum(1 for c in fold_cols if c > 0)),
+            "cate_gate_bonferroni": int(self.cate_gate_bonferroni),
+            "cate_gate_z_eff": float(gate_margin),
+            "alpha_open": bool(alpha_open),
+            "cate_nonflat_after_proj": bool(cate_nonflat_after_proj),
+            "tmle_boundary_infeasible": bool(tmle_boundary_infeasible),
+        }
+
+
 __all__ = [
     "ExactJointBlockRidgeModel",
     "NestedSmallBaseline",
     "UnifiedCausalPipelineV3",
     "UnifiedCausalPipelineV31",
+    "UnifiedCausalPipelineV32",
     "compute_rmst_pseudo_outcome",
     "eval_exact_joint_block_ridge_loo",
     "project_joint_box_and_moments",

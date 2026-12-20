@@ -1,0 +1,2094 @@
+"""Label-free [MASK]-anchored contextual numeric-text extraction & fold-local NumKM.
+
+Extracts numeric clinical measurements from unstructured pre-index notes (``day <= 0``)
+without ANY domain-specific lab regexes, causal supervision, or query/validation leakage:
+
+1. **Stage 1 — Strictly Row-Independent Mention Parsing, SI Unit Normalization & [MASK]-Anchor Encoding:**
+   - Parses numeric spans using the general identifier-safe pattern (ignoring clinical
+     alphanumeric codes such as ``R05.9``, ``T2N0M0``, ``BRCA1``; excluding ISO/US/month
+     calendar dates, standalone years ``1900..2099`` unless followed by a physical unit,
+     hyphenated multi-digit IDs, phone numbers, ``[Day N]`` headers, clause-leading list
+     bullets, inline parenthetical/labeled reference ranges ``(150,000-400,000)``, and
+     7+ digit uncomma'd MRNs ``>= 1_000_000`` without units).
+   - Supports leading ASCII ``-`` and Unicode ``\\u2212`` minus without misparsing ranges
+     (``12.0-16.0``) or hyphenated labels (``grade-3``), leading decimals (``.7``),
+     scientific notation (``1.2e-3``), thousands commas (``150,000``), and scientific
+     multiplier + SI physical unit suffixes (``135 x10^3/uL``, ``135 K/uL``,
+     ``135,000 cells/uL``, ``42mm``, ``4.2cm``, ``2000 U/L``).
+   - Normalizes recognized physical SI units into canonical base units with a domain-agnostic
+     ``unit_family`` tag and replaces ``<number><unit>`` with ``[MASK]`` so equivalent units
+     produce identical semantic templates and identical canonical scalar values.
+   - Encodes unique masked templates with fixed padding (``max_length=96``), ``eval()``,
+     ``torch.no_grad()``, immutable cache keying by ``(weights_sha256, tokenizer_sha256,
+     resolved_dtype, preprocessing_version, masked_template)``, and separate context vs
+     query template encoding.
+
+2. **Stage 2 — Strictly Fold-Local NumKM Concept Discovery & Longitudinal Aggregation:**
+   - Fits deterministic ``log1p(count)``-weighted spherical k-means STRICTLY on outer-fold
+     training rows ``tr = (folds != k)`` with incompatible ``unit_family`` AND signed-log
+     scale vetoes enforced at **all three stages** (seeding, Lloyd assignment, and final
+     routing) plus post-Lloyd merging, so cross-scale concepts (e.g. ``12`` vs ``240,000``)
+     never merge even under high textual similarity.
+   - Routes ``tr``, ``va``, and ``q`` mentions independently (``cos_sim >= tau`` + unit/scale
+     compatibility), emits value-only features (``last``, plus ``mean``, ``delta = last - first``,
+     ``min``, ``max`` for multi-visit clusters) with fold-local winsorization, heavy-tail
+     ``log1p``, ``tr``-median imputation, robust scaling, and ``|r| > 0.98`` dedup strictly
+     on ``tr``.
+   - Routes ALL cluster missingness indicators and per-cluster mention counts STRICTLY into
+     the isolated ``"cadence"`` block to preserve M-bias collider separation.
+
+Strictly ZERO ``benchmarks`` imports, ZERO ``np.empty``, ZERO hardcoded clinical vocabulary,
+ZERO causally trained PFN weights.
+"""
+from __future__ import annotations
+
+from collections import OrderedDict
+from dataclasses import dataclass, field
+import gc
+import hashlib
+import math
+import os
+from pathlib import Path
+import re
+import threading
+import time
+from typing import Any, Callable, Literal, Sequence
+
+import numpy as np
+
+from .neural_text import (
+    DEFAULT_CLINICAL_ENCODER_PATH,
+    _clean_markdown_text,
+)
+from .schema import FactualStudy, PatientHistory, PatientNote
+
+TEXT_NUM_NEURAL_BLOCK_NAME = "text_num_neural"
+PREPROCESSING_VERSION = "num_v2_si_2026_12_19"
+
+# General identifier-safe numeric pattern:
+# - Ignores alphanumeric codes (R05.9, T2N0M0, BRCA1) via negative lookbehind (?<![\w.])
+# - Supports comma-grouped thousands (150,000), integers/decimals, leading decimals (.7),
+#   and scientific notation (1.2e-3, 1.5E+4).
+HTR_NUMBER_PATTERN = re.compile(
+    r"(?<![\w.])(?:(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+)
+HTR_NUMBER_MAX_VALUE = 1e12
+_MAX_UNCOMMA_INT = 1_000_000.0  # 7+ contiguous digits without commas/units -> MRN/ID
+_UNARY_MINUS_PREV_CHARS = frozenset(" \t(:=<>[,;")
+
+# General clause splitter (preserves decimal points and comma-grouped thousands).
+_CLAUSE_SPLIT_RE = re.compile(r"(?:\n+|;\s+|(?<!\d)\.(?:\s+|$)|(?:\s+-\s+))")
+# NOTE: Do NOT strip leading ASCII '-' when immediately preceding a digit/dot ("-3.5 kg").
+_CLAUSE_STRIP_CHARS_NO_MINUS = " \t\r\n*\u2022:|#`"
+_WS_RE = re.compile(r"\s+")
+
+# General non-measurement exclusions (calendar dates, IDs, headers, list bullets, phones, ranges).
+_DAY_MARKER_RE = re.compile(r"(?i)\[\s*day\s+[-+]?\d+\s*\]|\bday\s+[-+]?\d+\s*:")
+_ISO_DATE_RE = re.compile(r"\b(?:19|20)\d{2}[-/]\d{1,2}[-/]\d{1,2}\b")
+_US_DATE_RE = re.compile(r"\b\d{1,2}[-/]\d{1,2}[-/](?:19|20)?\d{2}\b")
+_MONTH_DATE_RE = re.compile(
+    r"(?i)\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+"
+    r"\d{1,2}(?:st|nd|rd|th)?(?:,?\s*(?:19|20)\d{2})?\b"
+)
+_MONTH_YEAR_RE = re.compile(
+    r"(?i)\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+(?:19|20)\d{2}\b"
+)
+_YEAR_CONTEXT_RE = re.compile(
+    r"(?i)\b(?:in|since|from|until|circa|year|dated|on)\s+(?:19|20)\d{2}\b"
+)
+_HYPHEN_ID_RE = re.compile(r"\b[A-Za-z]{2,6}-(?:\d{2,}|\d+-\d+)(?:-\d+)*\b")
+_LIST_BULLET_RE = re.compile(r"^\s*\d{1,2}[.)]\s+")
+_PHONE_RE = re.compile(r"\b\d{3}[-.\s]\d{3}[-.\s]\d{4}\b")
+
+# Inline reference / normal range exclusions (strictly general, zero clinical lab names)
+_NUM_SIMPLE = r"(?:[+-]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?|\.[0-9]+)"
+_PAREN_REF_RANGE_RE = re.compile(
+    rf"(?i)\(\s*(?:(?:ref(?:erence)?|normal|norm|nl|range)\s*[:=]?\s*)?"
+    rf"{_NUM_SIMPLE}\s*(?:[-\u2013\u2014]|\bto\b)\s*{_NUM_SIMPLE}"
+    rf"(?:\s*[A-Za-z0-9/%^\u00b5\u03bc\u00d7*.]+(?:\s*/\s*[A-Za-z0-9^]+)?)?\s*\)"
+)
+_LABELED_REF_RANGE_RE = re.compile(
+    rf"(?i)\b(?:ref(?:erence)?(?:\s+range)?|normal(?:\s+range)?|nl\s+range)\s*[:=]?\s*"
+    rf"{_NUM_SIMPLE}\s*(?:[-\u2013\u2014]|\bto\b)\s*{_NUM_SIMPLE}"
+)
+
+# ---------------------------------------------------------------------------
+# 100% Domain-Agnostic Physical / SI Unit Parser (ZERO lab/disease names)
+# ---------------------------------------------------------------------------
+# Ordered longest/most-specific match first; each entry maps to:
+#   (regex_anchored_at_start, unit_family, multiplier_to_canonical, canonical_unit_str)
+_SCI_COUNT_VOL_RE = re.compile(
+    r"^\s*(?:[xX\u00d7*]\s*)?10\s*\^\s*([+-]?\d+)\s*(?:cells\s*)?/\s*(uL|ul|mcL|mcl|\u00b5L|\u03bcL|mm3|mm\^3|L|l)\b"
+)
+_UNIT_SPECS: tuple[tuple[re.Pattern[str], str, float, str], ...] = (
+    # Count density -> canonical "/uL"
+    (re.compile(r"^\s*(?:thousand|thous)\s*/\s*(?:uL|mcL|\u00b5L|\u03bcL|mm3|mm\^3)\b", re.I), "count_per_vol", 1e3, "/uL"),
+    (re.compile(r"^\s*[kK]\s*/\s*(?:uL|mcL|\u00b5L|\u03bcL|mm3|mm\^3)\b"), "count_per_vol", 1e3, "/uL"),
+    (re.compile(r"^\s*(?:million|mil)\s*/\s*(?:uL|mcL|\u00b5L|\u03bcL|mm3|mm\^3)\b", re.I), "count_per_vol", 1e6, "/uL"),
+    (re.compile(r"^\s*M\s*/\s*(?:uL|mcL|\u00b5L|\u03bcL|mm3|mm\^3)\b"), "count_per_vol", 1e6, "/uL"),
+    (re.compile(r"^\s*(?:cells\s*)?/\s*(?:uL|mcL|\u00b5L|\u03bcL|mm3|mm\^3)\b", re.I), "count_per_vol", 1.0, "/uL"),
+    (re.compile(r"^\s*per\s+(?:uL|mcL|\u00b5L|\u03bcL|mm3|mm\^3)\b", re.I), "count_per_vol", 1.0, "/uL"),
+    # Mass concentration -> canonical "g/dL"
+    (re.compile(r"^\s*(?:gm|g)\s*/\s*dL\b", re.I), "mass_conc", 1.0, "g/dL"),
+    (re.compile(r"^\s*(?:gm|g)\s*/\s*L\b", re.I), "mass_conc", 0.1, "g/dL"),
+    (re.compile(r"^\s*mg\s*/\s*dL\b", re.I), "mass_conc", 1e-3, "g/dL"),
+    (re.compile(r"^\s*(?:mg\s*/\s*L|(?:ug|mcg|\u00b5g|\u03bcg)\s*/\s*mL)\b", re.I), "mass_conc", 1e-4, "g/dL"),
+    (re.compile(r"^\s*(?:ng\s*/\s*mL|(?:ug|mcg|\u00b5g|\u03bcg)\s*/\s*L)\b", re.I), "mass_conc", 1e-7, "g/dL"),
+    (re.compile(r"^\s*(?:pg\s*/\s*mL|ng\s*/\s*L)\b", re.I), "mass_conc", 1e-10, "g/dL"),
+    # Activity concentration -> canonical "U/L"
+    (re.compile(r"^\s*(?:IU|U|units?)\s*/\s*mL\b", re.I), "activity_per_vol", 1e3, "U/L"),
+    (re.compile(r"^\s*(?:IU|U|units?)\s*/\s*L\b", re.I), "activity_per_vol", 1.0, "U/L"),
+    # Molar / equivalent concentration -> canonical "mmol/L"
+    (re.compile(r"^\s*(?:mmol|mEq)\s*/\s*L\b", re.I), "molar_conc", 1.0, "mmol/L"),
+    (re.compile(r"^\s*(?:umol|\u00b5mol|\u03bcmol)\s*/\s*L\b", re.I), "molar_conc", 1e-3, "mmol/L"),
+    (re.compile(r"^\s*mol\s*/\s*L\b", re.I), "molar_conc", 1e3, "mmol/L"),
+    # Pressure -> canonical "mmHg"
+    (re.compile(r"^\s*mm\s*Hg\b", re.I), "pressure", 1.0, "mmHg"),
+    # Rate -> canonical "/min"
+    (re.compile(r"^\s*(?:bpm|beats/min|breaths/min|/min)\b", re.I), "rate_min", 1.0, "/min"),
+    # Percent -> canonical "%"
+    (re.compile(r"^\s*(?:%|percent\b|pct\b)", re.I), "percent", 1.0, "%"),
+    # Length -> canonical "cm" (checked AFTER mmHg / mm3)
+    (re.compile(r"^\s*mm\b(?!/|\^)", re.I), "length", 0.1, "cm"),
+    (re.compile(r"^\s*cm\b(?!/|\^)", re.I), "length", 1.0, "cm"),
+    (re.compile(r"^\s*m\b(?!/|\^)"), "length", 100.0, "cm"),
+    # Mass -> canonical "g" (checked AFTER g/dL, mg/dL, etc.)
+    (re.compile(r"^\s*kg\b(?!/|\^)", re.I), "mass", 1e3, "g"),
+    (re.compile(r"^\s*lbs?\b(?!/|\^)", re.I), "mass", 453.59237, "g"),
+    (re.compile(r"^\s*(?:[gG][mM]|g)\b(?!/|\^)"), "mass", 1.0, "g"),
+    (re.compile(r"^\s*mg\b(?!/|\^)", re.I), "mass", 1e-3, "g"),
+    (re.compile(r"^\s*(?:ug|mcg|\u00b5g|\u03bcg)\b(?!/|\^)", re.I), "mass", 1e-6, "g"),
+    (re.compile(r"^\s*ng\b(?!/|\^)", re.I), "mass", 1e-9, "g"),
+    (re.compile(r"^\s*pg\b(?!/|\^)", re.I), "mass", 1e-12, "g"),
+    # Volume -> canonical "mL"
+    (re.compile(r"^\s*(?:uL|mcL|\u00b5L|\u03bcL)\b(?!/|\^)", re.I), "volume", 1e-3, "mL"),
+    (re.compile(r"^\s*(?:mL|ml|cc)\b(?!/|\^)", re.I), "volume", 1.0, "mL"),
+    (re.compile(r"^\s*dL\b(?!/|\^)", re.I), "volume", 100.0, "mL"),
+    (re.compile(r"^\s*(?:L|liters?)\b(?!/|\^)"), "volume", 1000.0, "mL"),
+)
+
+_IQR_TO_SD = 1.3489795003921634
+_MAX_GLOBAL_TEMPLATE_CACHE = 250_000
+_MAX_SAFE_CUDA_BATCH = 64
+_DEFAULT_MAX_LENGTH = 96
+
+# Process-wide pure content-hash cache:
+# key = sha256(weights_sha | tokenizer_sha | dtype | preproc_ver | max_len | mask \x00 template)
+_TEMPLATE_CACHE_LOCK = threading.Lock()
+_GLOBAL_TEMPLATE_CACHE: OrderedDict[str, np.ndarray] = OrderedDict()
+_GLOBAL_TEMPLATE_HITS = 0
+_GLOBAL_TEMPLATE_MISSES = 0
+
+_MODEL_SHA_CACHE: dict[tuple[str, tuple[tuple[str, int, int], ...]], str] = {}
+_TOKENIZER_SHA_CACHE: dict[tuple[str, tuple[tuple[str, int, int], ...]], str] = {}
+
+
+def clear_global_numeric_cache() -> None:
+    """Clear the process-wide [MASK]-template embedding cache and counters."""
+    global _GLOBAL_TEMPLATE_HITS, _GLOBAL_TEMPLATE_MISSES
+    with _TEMPLATE_CACHE_LOCK:
+        _GLOBAL_TEMPLATE_CACHE.clear()
+        _GLOBAL_TEMPLATE_HITS = 0
+        _GLOBAL_TEMPLATE_MISSES = 0
+
+
+def global_numeric_cache_stats() -> dict[str, int]:
+    """Return process-wide [MASK]-template cache size, hits, and misses."""
+    with _TEMPLATE_CACHE_LOCK:
+        return {
+            "entries": len(_GLOBAL_TEMPLATE_CACHE),
+            "hits": _GLOBAL_TEMPLATE_HITS,
+            "misses": _GLOBAL_TEMPLATE_MISSES,
+        }
+
+
+def _hash_dir_files(
+    model_path: str | Path,
+    *,
+    predicate: Callable[[Path], bool],
+    cache_dict: dict[tuple[str, tuple[tuple[str, int, int], ...]], str],
+) -> str | None:
+    p = Path(model_path)
+    if not p.exists():
+        return None
+    if p.is_file():
+        files = [p]
+    else:
+        files = [f for f in sorted(p.iterdir()) if f.is_file() and predicate(f)]
+        if not files:
+            return None
+    sig = tuple((f.name, int(f.stat().st_size), int(f.stat().st_mtime_ns)) for f in files)
+    ck = (str(p.resolve()), sig)
+    if ck in cache_dict:
+        return cache_dict[ck]
+    h = hashlib.sha256()
+    for f in files:
+        h.update(f.name.encode("utf-8"))
+        with f.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+    dig = h.hexdigest()
+    cache_dict[ck] = dig
+    return dig
+
+
+def compute_encoder_weights_sha256(model_path: str | Path) -> str | None:
+    """Compute a deterministic SHA-256 digest over local encoder weight & config files."""
+    return _hash_dir_files(
+        model_path,
+        predicate=lambda f: f.suffix in (".safetensors", ".bin", ".json"),
+        cache_dict=_MODEL_SHA_CACHE,
+    )
+
+
+def compute_tokenizer_sha256(model_path: str | Path) -> str | None:
+    """Compute a deterministic SHA-256 digest over local tokenizer definition files."""
+    return _hash_dir_files(
+        model_path,
+        predicate=lambda f: ("tokenizer" in f.name.lower() or "vocab" in f.name.lower())
+        and f.suffix in (".json", ".txt", ".model"),
+        cache_dict=_TOKENIZER_SHA_CACHE,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. Pure Label-Free Mention Parser & SI Unit Canonicalizer (Row-Independent)
+# ---------------------------------------------------------------------------
+
+
+def _parse_trailing_unit(raw: str, pos: int) -> tuple[int, str, float, str]:
+    """Parse optional immediately following scientific multiplier + physical SI unit.
+
+    Returns ``(end_pos, unit_family, multiplier_to_canonical, canonical_unit_str)``.
+    Returns ``(pos, "unknown", 1.0, "")`` when no recognized physical unit follows.
+    """
+    tail = raw[pos:]
+    if not tail:
+        return pos, "unknown", 1.0, ""
+
+    m_sci = _SCI_COUNT_VOL_RE.match(tail)
+    if m_sci is not None:
+        exp = int(m_sci.group(1))
+        vol = m_sci.group(2).lower()
+        # Canonical count_per_vol is /uL; 1 L = 1e6 uL
+        vol_scale = 1e-6 if vol == "l" else 1.0
+        mult = (10.0 ** exp) * vol_scale
+        return pos + m_sci.end(), "count_per_vol", float(mult), "/uL"
+
+    for pat, fam, mult, canon in _UNIT_SPECS:
+        m_u = pat.match(tail)
+        if m_u is not None:
+            return pos + m_u.end(), fam, float(mult), canon
+
+    return pos, "unknown", 1.0, ""
+
+
+def _fmt_canonical_number(val: float) -> str:
+    """Format canonical float as a clean plain decimal string (no scientific notation)."""
+    if not math.isfinite(val):
+        return "0"
+    if abs(val) >= 1e9:
+        return str(int(round(val)))
+    s = f"{val:.8f}".rstrip("0").rstrip(".")
+    if s in ("", "-0"):
+        return "0"
+    return s
+
+
+def _strip_clause_preserving_leading_minus(piece: str) -> str:
+    """Strip clause decoration without stripping a leading minus before a numeric value."""
+    s = piece.strip(_CLAUSE_STRIP_CHARS_NO_MINUS)
+    # Strip trailing hyphens/dashes
+    s = s.rstrip("-")
+    # Strip leading ASCII hyphen ONLY if it is a bullet (not immediately followed by digit/dot)
+    while s.startswith("-"):
+        rest = s[1:]
+        if rest and (rest[0].isdigit() or (rest[0] == "." and len(rest) > 1 and rest[1].isdigit())):
+            break
+        s = rest.lstrip(_CLAUSE_STRIP_CHARS_NO_MINUS)
+    return s
+
+
+def _excluded_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for pat in (
+        _DAY_MARKER_RE,
+        _ISO_DATE_RE,
+        _US_DATE_RE,
+        _MONTH_DATE_RE,
+        _MONTH_YEAR_RE,
+        _YEAR_CONTEXT_RE,
+        _HYPHEN_ID_RE,
+        _PHONE_RE,
+        _PAREN_REF_RANGE_RE,
+        _LABELED_REF_RANGE_RE,
+    ):
+        for m in pat.finditer(text):
+            spans.append((m.start(), m.end()))
+    m_bul = _LIST_BULLET_RE.match(text)
+    if m_bul is not None:
+        spans.append((m_bul.start(), m_bul.end()))
+    return spans
+
+
+def _overlaps_any(start: int, end: int, spans: list[tuple[int, int]]) -> bool:
+    for s0, s1 in spans:
+        if start < s1 and end > s0:
+            return True
+    return False
+
+
+@dataclass(frozen=True)
+class _ParsedSpanMention:
+    span_start: int
+    span_end: int
+    canonical_value: float
+    unit_family: str
+    canonical_unit: str
+
+
+def _find_clause_span_mentions(raw: str) -> list[_ParsedSpanMention]:
+    """Find all valid numeric measurement spans in ``raw`` (after Unicode-minus normalization)."""
+    if not raw or HTR_NUMBER_PATTERN.search(raw) is None:
+        return []
+    blocked = _excluded_spans(raw)
+    kept: list[_ParsedSpanMention] = []
+    consumed_until = 0
+
+    for m in HTR_NUMBER_PATTERN.finditer(raw):
+        ms, me = m.start(), m.end()
+        if ms < consumed_until:
+            # Skip exponent/denominator digits already consumed by a preceding multiplier/unit
+            continue
+        if _overlaps_any(ms, me, blocked):
+            continue
+        tok = m.group(0)
+        unit_end, unit_fam, unit_mult, canon_unit = _parse_trailing_unit(raw, me)
+        has_unit = unit_fam != "unknown"
+
+        # Exclude standalone 4-digit calendar years 1900..2099 ONLY when NOT followed by a unit
+        if (not has_unit) and len(tok) == 4 and tok.isdigit():
+            yr = int(tok)
+            if 1900 <= yr <= 2099:
+                continue
+        # Exclude 7+ digit uncomma'd integers (>= 1_000_000) without units (MRNs / accession IDs)
+        if (
+            (not has_unit)
+            and ("," not in tok)
+            and ("." not in tok)
+            and ("e" not in tok.lower())
+            and len(tok) >= 7
+        ):
+            if float(tok) >= _MAX_UNCOMMA_INT:
+                continue
+
+        try:
+            val = float(tok.replace(",", ""))
+        except ValueError:
+            continue
+        if not math.isfinite(val):
+            continue
+
+        # Genuine unary negative sign only (never range separator "12.0-16.0" or "grade-3")
+        span_start = ms
+        if ms > 0 and raw[ms - 1] == "-":
+            if ms == 1 or raw[ms - 2] in _UNARY_MINUS_PREV_CHARS:
+                val = -val
+                span_start = ms - 1
+
+        c_val = val * unit_mult
+        if not math.isfinite(c_val):
+            continue
+        c_val = max(-HTR_NUMBER_MAX_VALUE, min(HTR_NUMBER_MAX_VALUE, float(c_val)))
+        span_end = unit_end if has_unit else me
+        consumed_until = span_end
+        kept.append(
+            _ParsedSpanMention(
+                span_start=span_start,
+                span_end=span_end,
+                canonical_value=c_val,
+                unit_family=unit_fam,
+                canonical_unit=canon_unit,
+            )
+        )
+    return kept
+
+
+def extract_masked_clause_mentions_with_units(
+    clause: str,
+    *,
+    mask_token: str = "[MASK]",
+) -> tuple[str, tuple[float, ...], tuple[str, ...]]:
+    """Extract canonicalized numeric measurements + unit families, replacing ``<num><unit>`` with ``[MASK]``."""
+    raw = str(clause or "").replace("\u2212", "-")
+    if not raw:
+        return "", (), ()
+    if mask_token and mask_token in raw:
+        raw = raw.replace(mask_token, " ")
+    kept = _find_clause_span_mentions(raw)
+    if not kept:
+        return raw, (), ()
+
+    parts: list[str] = []
+    cursor = 0
+    for sp in kept:
+        parts.append(raw[cursor : sp.span_start])
+        parts.append(f" {mask_token} ")
+        cursor = sp.span_end
+    parts.append(raw[cursor:])
+    masked = _WS_RE.sub(" ", "".join(parts)).strip()
+    return (
+        masked,
+        tuple(sp.canonical_value for sp in kept),
+        tuple(sp.unit_family for sp in kept),
+    )
+
+
+def extract_masked_clause_mentions(
+    clause: str,
+    *,
+    mask_token: str = "[MASK]",
+) -> tuple[str, tuple[float, ...]]:
+    """Extract canonicalized numeric measurements in a clause and replace each span with ``mask_token``."""
+    masked, vals, _ = extract_masked_clause_mentions_with_units(clause, mask_token=mask_token)
+    return masked, vals
+
+
+def canonicalize_note_units_text(text: str) -> str:
+    """Row-independent SI physical unit canonicalization of raw clinical text (ZERO lab names).
+
+    Replaces recognized ``<number><SI unit>`` spans (e.g. ``135 K/uL``, ``135 x10^3/uL``,
+    ``135,000 cells/uL``, ``42mm``, ``4.2 cm``) with canonical plain-decimal value + canonical
+    unit (``135000 /uL``, ``4.2 cm``), ensuring all downstream lexical and neural blocks are
+    strictly invariant to equivalent physical unit expressions.
+    """
+    if not text:
+        return ""
+    raw = str(text).replace("\u2212", "-")
+    if HTR_NUMBER_PATTERN.search(raw) is None:
+        return raw
+    kept = _find_clause_span_mentions(raw)
+    if not kept:
+        return raw
+    parts: list[str] = []
+    cursor = 0
+    changed = False
+    for sp in kept:
+        if sp.unit_family == "unknown":
+            continue
+        parts.append(raw[cursor : sp.span_start])
+        num_str = _fmt_canonical_number(sp.canonical_value)
+        rep = f"{num_str} {sp.canonical_unit}" if sp.canonical_unit else num_str
+        parts.append(rep)
+        cursor = sp.span_end
+        changed = True
+    if not changed:
+        return raw
+    parts.append(raw[cursor:])
+    return "".join(parts)
+
+
+def canonicalize_study_notes_units(study: FactualStudy) -> FactualStudy:
+    """Return a shallow FactualStudy copy with SI physical units canonicalized per note independently."""
+    if study.histories_ctx is None and study.histories_q is None:
+        return study
+
+    def _canon_hists(hists: Sequence[PatientHistory] | None) -> tuple[PatientHistory, ...] | None:
+        if hists is None:
+            return None
+        out: list[PatientHistory] = []
+        for h in hists:
+            if not h.notes:
+                out.append(h)
+                continue
+            new_notes = tuple(
+                PatientNote(
+                    day=nt.day,
+                    note_type=nt.note_type,
+                    text=canonicalize_note_units_text(nt.text),
+                )
+                for nt in h.notes
+            )
+            out.append(
+                PatientHistory(
+                    notes=new_notes,
+                    labs=h.labs,
+                    vitals=h.vitals,
+                    pros=h.pros,
+                )
+            )
+        return tuple(out)
+
+    return FactualStudy(
+        study_id=study.study_id,
+        outcome_type=study.outcome_type,
+        modality=study.modality,
+        A_ctx=study.A_ctx,
+        Y_ctx=study.Y_ctx,
+        n_q=study.n_q,
+        X_manual_ctx=study.X_manual_ctx,
+        X_manual_q=study.X_manual_q,
+        manual_feature_names=study.manual_feature_names,
+        histories_ctx=_canon_hists(study.histories_ctx),
+        histories_q=_canon_hists(study.histories_q),
+        event_time_ctx=study.event_time_ctx,
+        event_indicator_ctx=study.event_indicator_ctx,
+        rmst_horizon=study.rmst_horizon,
+    )
+
+
+def _trim_local_window(
+    masked_clause: str,
+    slot_idx: int,
+    *,
+    mask_token: str = "[MASK]",
+    max_words: int = 44,
+) -> tuple[str, int]:
+    """If a masked clause is very long, slice a deterministic word window centered on slot_idx."""
+    words = masked_clause.split()
+    if len(words) <= max_words:
+        return masked_clause, slot_idx
+    mask_positions = [i for i, w in enumerate(words) if w == mask_token]
+    if slot_idx >= len(mask_positions):
+        return masked_clause, slot_idx
+    center = mask_positions[slot_idx]
+    half = max_words // 2
+    lo = max(0, center - half)
+    hi = min(len(words), lo + max_words)
+    lo = max(0, hi - max_words)
+    sub = words[lo:hi]
+    new_slot = sum(1 for i in range(lo, center) if words[i] == mask_token)
+    return " ".join(sub), new_slot
+
+
+@dataclass(frozen=True)
+class RawPatientMention:
+    """One parsed numeric mention from a single pre-index clinical note."""
+
+    template: str
+    slot_idx: int
+    value: float
+    note_day: float
+    note_pos: float
+    unit_family: str = "unknown"
+
+
+def parse_patient_numeric_mentions(
+    history: Any,
+    *,
+    mask_token: str = "[MASK]",
+    strip_markdown: bool = True,
+    max_mentions_per_patient: int = 512,
+    max_window_words: int = 44,
+) -> list[RawPatientMention]:
+    """Strictly row-independent & note-order-invariant parsing of one PatientHistory.
+
+    Filters strictly to pre-index notes (``day <= 0``), sorts canonically by
+    ``(day, canonical_text)`` so permuting ``history.notes`` has zero effect,
+    and returns parsed ``RawPatientMention`` entries with canonical SI values & unit families.
+    """
+    if history is None:
+        return []
+    raw_notes = getattr(history, "notes", None) or ()
+    norm_notes: list[tuple[float, str]] = []
+    for nt in raw_notes:
+        if isinstance(nt, dict):
+            day_raw = nt.get("day", nt.get("day_from_index", 0.0))
+            txt_raw = str(nt.get("text", "") or "")
+        else:
+            day_raw = getattr(nt, "day", getattr(nt, "day_from_index", 0.0))
+            txt_raw = str(getattr(nt, "text", "") or "")
+        try:
+            day = float(day_raw)
+        except Exception:
+            day = 0.0
+        if not math.isfinite(day) or day > 0.0:
+            continue
+        txt = _clean_markdown_text(txt_raw) if strip_markdown else txt_raw.strip()
+        if txt:
+            norm_notes.append((day, txt))
+
+    if not norm_notes:
+        return []
+
+    norm_notes.sort(key=lambda item: (item[0], item[1]))
+    days = [d for d, _ in norm_notes]
+    min_d, max_d = min(days), max(days)
+    day_span = max_d - min_d
+
+    out: list[RawPatientMention] = []
+    for n_idx, (day, txt) in enumerate(norm_notes):
+        if day_span > 1e-9:
+            note_pos = float((day - min_d) / day_span)
+        elif len(norm_notes) > 1:
+            note_pos = float(n_idx) / float(len(norm_notes) - 1)
+        else:
+            note_pos = 1.0
+
+        cleaned_txt = _DAY_MARKER_RE.sub(" ", txt)
+        for piece in _CLAUSE_SPLIT_RE.split(cleaned_txt):
+            clause = _strip_clause_preserving_leading_minus(piece)
+            if len(clause) < 3 or not any(ch.isalpha() for ch in clause) or not any(ch.isdigit() for ch in clause):
+                continue
+            masked, vals, fams = extract_masked_clause_mentions_with_units(
+                clause, mask_token=mask_token
+            )
+            if not vals:
+                continue
+            for s_i, (val, ufam) in enumerate(zip(vals, fams)):
+                win_tpl, win_slot = _trim_local_window(
+                    masked, s_i, mask_token=mask_token, max_words=max_window_words
+                )
+                out.append(
+                    RawPatientMention(
+                        template=win_tpl,
+                        slot_idx=win_slot,
+                        value=float(val),
+                        note_day=day,
+                        note_pos=note_pos,
+                        unit_family=ufam,
+                    )
+                )
+                if len(out) >= max_mentions_per_patient:
+                    return out
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 2. Stage 1 Container & Frozen [MASK]-Anchor Encoder (Zero Cross-Row Stats)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class EncodedMentionSet:
+    """Row-independent encoded [MASK]-anchored numeric mentions for a patient split."""
+
+    unique_anchors: tuple[tuple[str, int, str], ...]  # canonical sorted (template, slot_idx, unit_family)
+    unique_embs: np.ndarray                           # (U, D) float64 L2-normalized
+    patient_ids: np.ndarray                           # (M,) int64 in [0, n_patients)
+    anchor_ids: np.ndarray                            # (M,) int64 in [0, U)
+    values: np.ndarray                                # (M,) float64 canonical SI values
+    note_days: np.ndarray                             # (M,) float64 (<= 0)
+    note_pos: np.ndarray                              # (M,) float64 in [0, 1]
+    n_patients: int
+    embed_dim: int
+    n_unique_templates: int
+
+    def subset_patients(self, idx: np.ndarray) -> EncodedMentionSet:
+        """Restrict to patient indices ``idx`` (re-indexing patients to 0..len(idx)-1)."""
+        idx_arr = np.asarray(idx, dtype=np.int64)
+        n_sub = int(idx_arr.size)
+        if n_sub == 0 or self.anchor_ids.size == 0:
+            return EncodedMentionSet(
+                unique_anchors=(),
+                unique_embs=np.zeros((0, self.embed_dim), dtype=np.float64),
+                patient_ids=np.zeros(0, dtype=np.int64),
+                anchor_ids=np.zeros(0, dtype=np.int64),
+                values=np.zeros(0, dtype=np.float64),
+                note_days=np.zeros(0, dtype=np.float64),
+                note_pos=np.zeros(0, dtype=np.float64),
+                n_patients=n_sub,
+                embed_dim=self.embed_dim,
+                n_unique_templates=0,
+            )
+        old_to_new = np.full(self.n_patients, -1, dtype=np.int64)
+        old_to_new[idx_arr] = np.arange(n_sub, dtype=np.int64)
+        mapped_p = old_to_new[self.patient_ids]
+        keep = mapped_p >= 0
+        if not np.any(keep):
+            return EncodedMentionSet(
+                unique_anchors=(),
+                unique_embs=np.zeros((0, self.embed_dim), dtype=np.float64),
+                patient_ids=np.zeros(0, dtype=np.int64),
+                anchor_ids=np.zeros(0, dtype=np.int64),
+                values=np.zeros(0, dtype=np.float64),
+                note_days=np.zeros(0, dtype=np.float64),
+                note_pos=np.zeros(0, dtype=np.float64),
+                n_patients=n_sub,
+                embed_dim=self.embed_dim,
+                n_unique_templates=0,
+            )
+        sub_p = mapped_p[keep]
+        sub_a_old = self.anchor_ids[keep]
+        sub_v = self.values[keep]
+        sub_d = self.note_days[keep]
+        sub_pos = self.note_pos[keep]
+        used_a, inv_a = np.unique(sub_a_old, return_inverse=True)
+        sub_anchors = tuple(self.unique_anchors[int(i)] for i in used_a)
+        sub_embs = np.ascontiguousarray(self.unique_embs[used_a], dtype=np.float64)
+        n_uniq_tpl = len({tpl for tpl, _, _ in sub_anchors})
+        return EncodedMentionSet(
+            unique_anchors=sub_anchors,
+            unique_embs=sub_embs,
+            patient_ids=np.ascontiguousarray(sub_p, dtype=np.int64),
+            anchor_ids=np.ascontiguousarray(inv_a, dtype=np.int64),
+            values=np.ascontiguousarray(sub_v, dtype=np.float64),
+            note_days=np.ascontiguousarray(sub_d, dtype=np.float64),
+            note_pos=np.ascontiguousarray(sub_pos, dtype=np.float64),
+            n_patients=n_sub,
+            embed_dim=self.embed_dim,
+            n_unique_templates=n_uniq_tpl,
+        )
+
+
+@dataclass(frozen=True)
+class NumericStudyCache:
+    """Stage 1 cache holding separately encoded context and query [MASK]-anchor mentions."""
+
+    ctx: EncodedMentionSet
+    query: EncodedMentionSet
+    active: bool
+    model_path: str | None
+    weights_sha256: str | None
+    device_used: str | None
+    fallback_reason: str | None
+    encode_stats: dict[str, float] = field(default_factory=dict)
+
+
+class NeuralNumericMentionEncoder:
+    """Frozen [MASK]-anchor encoder for clinical numeric mentions (Stage 1).
+
+    Encodes unique masked templates with fixed padding ``max_length=96`` so batch
+    composition never perturbs any template's embedding, caches by immutable
+    ``(weights_sha256, tokenizer_sha256, resolved_dtype, preprocessing_version,
+    masked_template)``, and encodes context templates completely separately from
+    query templates.
+    """
+
+    def __init__(
+        self,
+        *,
+        model_name_or_path: str | Path | None = None,
+        device: str = "auto",
+        precision: Literal["auto", "fp16", "bf16", "fp32"] = "auto",
+        batch_size: int = 32,
+        max_length: int = _DEFAULT_MAX_LENGTH,
+        strip_markdown: bool = True,
+        mask_token: str = "[MASK]",
+        cpu_auto_template_budget: int = 256,
+        use_global_cache: bool = True,
+        encode_fn: Callable[[Sequence[str]], Sequence[np.ndarray]] | None = None,
+        encode_fn_id: str | None = None,
+    ) -> None:
+        self.model_name_or_path = (
+            DEFAULT_CLINICAL_ENCODER_PATH
+            if model_name_or_path is None
+            else str(model_name_or_path)
+        )
+        self.device = str(device)
+        if precision not in ("auto", "fp16", "bf16", "fp32"):
+            raise ValueError(f"Unsupported precision={precision!r}")
+        self.precision = str(precision)
+        self.batch_size = max(1, min(int(batch_size), _MAX_SAFE_CUDA_BATCH))
+        self.max_length = max(16, min(int(max_length), 256))
+        self.strip_markdown = bool(strip_markdown)
+        self.mask_token = str(mask_token)
+        self.cpu_auto_template_budget = max(0, int(cpu_auto_template_budget))
+        self.use_global_cache = bool(use_global_cache)
+        self._encode_fn = encode_fn
+        self._encode_fn_id = encode_fn_id or (
+            f"custom:{id(encode_fn)}" if encode_fn is not None else None
+        )
+        self._local_cache: dict[str, np.ndarray] = {}
+        self._last_peak_vram_gib: float = 0.0
+        self._last_encode_stats: dict[str, float] = {}
+
+    @property
+    def last_peak_vram_gib(self) -> float:
+        return self._last_peak_vram_gib
+
+    @property
+    def last_encode_stats(self) -> dict[str, float]:
+        return dict(self._last_encode_stats)
+
+    def _resolved_dtype_tag(self) -> str:
+        if self._encode_fn is not None:
+            return "custom:fp32"
+        try:
+            import torch
+
+            dev, dt, _ = self._resolve_device_and_dtype(torch)
+            return f"{dev.type}:{str(dt).replace('torch.', '')}"
+        except Exception:
+            return f"{self.device}:{self.precision}"
+
+    @property
+    def encoder_fingerprint(self) -> str:
+        if self._encode_fn is not None:
+            return f"num_fn={self._encode_fn_id}|pre={PREPROCESSING_VERSION}|md={int(self.strip_markdown)}"
+        w_sha = compute_encoder_weights_sha256(self.model_name_or_path) or "missing_weights"
+        t_sha = compute_tokenizer_sha256(self.model_name_or_path) or "missing_tok"
+        dt_tag = self._resolved_dtype_tag()
+        return (
+            f"w={w_sha}|tok={t_sha}|dt={dt_tag}|pre={PREPROCESSING_VERSION}"
+            f"|len={self.max_length}|md={int(self.strip_markdown)}|mask={self.mask_token}"
+        )
+
+    def _cache_key(self, template: str) -> str:
+        payload = f"{self.encoder_fingerprint}\x00{template}".encode("utf-8", errors="replace")
+        return hashlib.sha256(payload).hexdigest()
+
+    def _cache_get(self, key: str) -> np.ndarray | None:
+        global _GLOBAL_TEMPLATE_HITS
+        if self.use_global_cache:
+            with _TEMPLATE_CACHE_LOCK:
+                val = _GLOBAL_TEMPLATE_CACHE.get(key)
+                if val is not None:
+                    _GLOBAL_TEMPLATE_CACHE.move_to_end(key)
+                    _GLOBAL_TEMPLATE_HITS += 1
+                    return val
+            return None
+        return self._local_cache.get(key)
+
+    def _cache_put_many(self, items: Sequence[tuple[str, np.ndarray]]) -> None:
+        global _GLOBAL_TEMPLATE_MISSES
+        if not items:
+            return
+        if self.use_global_cache:
+            with _TEMPLATE_CACHE_LOCK:
+                for key, arr_f32 in items:
+                    _GLOBAL_TEMPLATE_CACHE[key] = arr_f32
+                    _GLOBAL_TEMPLATE_CACHE.move_to_end(key)
+                    _GLOBAL_TEMPLATE_MISSES += 1
+                while len(_GLOBAL_TEMPLATE_CACHE) > _MAX_GLOBAL_TEMPLATE_CACHE:
+                    _GLOBAL_TEMPLATE_CACHE.popitem(last=False)
+        else:
+            for key, arr_f32 in items:
+                self._local_cache[key] = arr_f32
+
+    def _resolve_device_and_dtype(self, torch_mod: Any) -> tuple[Any, Any, bool]:
+        has_cuda = bool(torch_mod.cuda.is_available())
+        req = self.device.strip().lower()
+        if req == "cpu":
+            use_cuda = False
+            dev = torch_mod.device("cpu")
+        elif req == "auto":
+            use_cuda = has_cuda
+            dev = torch_mod.device("cuda:0" if has_cuda else "cpu")
+        elif req.startswith("cuda"):
+            use_cuda = has_cuda
+            dev = torch_mod.device(req if has_cuda else "cpu")
+        else:
+            raise ValueError(f"Unsupported device={self.device!r}")
+
+        if not use_cuda:
+            return dev, torch_mod.float32, False
+        if self.precision == "fp32":
+            return dev, torch_mod.float32, True
+        if self.precision == "bf16":
+            dt = torch_mod.bfloat16 if torch_mod.cuda.is_bf16_supported() else torch_mod.float16
+            return dev, dt, True
+        return dev, torch_mod.float16, True
+
+    def _encode_missing_custom(
+        self, missing_templates: list[str]
+    ) -> tuple[list[np.ndarray], dict[str, float]]:
+        assert self._encode_fn is not None
+        t0 = time.perf_counter()
+        raw = self._encode_fn(missing_templates)
+        if len(raw) != len(missing_templates):
+            raise ValueError(
+                f"Custom encode_fn returned {len(raw)} items for {len(missing_templates)} templates"
+            )
+        out: list[np.ndarray] = []
+        for item in raw:
+            arr = np.asarray(item, dtype=np.float64)
+            if arr.ndim == 1:
+                arr = arr[None, :]
+            if arr.ndim != 2:
+                raise ValueError(f"Expected 1D or 2D anchor array per template, got shape {arr.shape}")
+            arr = np.where(np.isfinite(arr), arr, 0.0)
+            norms = np.linalg.norm(arr, axis=1, keepdims=True)
+            unit = np.divide(arr, np.maximum(norms, 1e-12))
+            out.append(np.ascontiguousarray(unit, dtype=np.float32))
+        dt = time.perf_counter() - t0
+        return out, {
+            "n_templates_encoded": float(len(missing_templates)),
+            "t_encode_s": float(dt),
+            "peak_alloc_gib": 0.0,
+            "peak_reserved_gib": 0.0,
+            "used_cuda": 0.0,
+        }
+
+    def _encode_missing_transformer(
+        self, missing_templates: list[str]
+    ) -> tuple[list[np.ndarray], dict[str, float], str]:
+        """Encode unique masked templates with fixed max_length padding & immediate VRAM cleanup."""
+        os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+        import torch
+        from transformers import AutoModel, AutoTokenizer
+
+        torch.set_num_threads(1)
+        dev, amp_dtype, use_cuda = self._resolve_device_and_dtype(torch)
+        dev_str = str(dev)
+
+        t_load0 = time.perf_counter()
+        tok = AutoTokenizer.from_pretrained(self.model_name_or_path, local_files_only=True)
+        load_kwargs: dict[str, Any] = {"local_files_only": True}
+        if use_cuda and amp_dtype != torch.float32:
+            load_kwargs["dtype"] = amp_dtype
+        try:
+            model = AutoModel.from_pretrained(self.model_name_or_path, **load_kwargs)
+        except TypeError:
+            if "dtype" in load_kwargs:
+                load_kwargs["torch_dtype"] = load_kwargs.pop("dtype")
+            model = AutoModel.from_pretrained(self.model_name_or_path, **load_kwargs)
+        model.eval()
+
+        if use_cuda:
+            torch.cuda.init()
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats(dev)
+
+        model.to(dev)
+        t_load = time.perf_counter() - t_load0
+
+        mask_id = getattr(tok, "mask_token_id", None)
+        if mask_id is None:
+            mask_id = getattr(tok, "unk_token_id", None)
+        if mask_id is None:
+            raise RuntimeError("Tokenizer lacks mask_token_id/unk_token_id for [MASK] anchor encoding")
+        mask_id = int(mask_id)
+        max_pos = int(getattr(model.config, "max_position_embeddings", 512) or 512)
+        eff_len = min(self.max_length, max_pos)
+        hidden_dim = int(getattr(model.config, "hidden_size", 0))
+        if hidden_dim <= 0:
+            raise RuntimeError(f"Could not read hidden_size from {self.model_name_or_path!r}")
+
+        t_enc0 = time.perf_counter()
+        results: list[np.ndarray] = [
+            np.zeros((0, hidden_dim), dtype=np.float32) for _ in range(len(missing_templates))
+        ]
+        try:
+            with torch.no_grad():
+                for start in range(0, len(missing_templates), self.batch_size):
+                    batch_txt = missing_templates[start : start + self.batch_size]
+                    enc = tok(
+                        batch_txt,
+                        padding="max_length",
+                        truncation=True,
+                        max_length=eff_len,
+                        return_tensors="pt",
+                        return_attention_mask=True,
+                    )
+                    inp_t = enc["input_ids"].to(dev, non_blocking=False)
+                    mask_t = enc["attention_mask"].to(dev, non_blocking=False)
+                    if use_cuda and amp_dtype != torch.float32:
+                        with torch.autocast(device_type="cuda", dtype=amp_dtype):
+                            hidden = model(input_ids=inp_t, attention_mask=mask_t).last_hidden_state
+                    else:
+                        hidden = model(input_ids=inp_t, attention_mask=mask_t).last_hidden_state
+                    hidden_f = hidden.float()
+                    is_mask = inp_t == mask_id
+                    for r in range(len(batch_txt)):
+                        cols = torch.nonzero(is_mask[r], as_tuple=False).squeeze(-1)
+                        if cols.numel() == 0:
+                            results[start + r] = np.zeros((0, hidden_dim), dtype=np.float32)
+                            continue
+                        mpos = cols.tolist()
+                        am_r = mask_t[r]
+                        seq_len = int(am_r.sum().item())
+                        if len(mpos) == 1:
+                            mp = int(mpos[0])
+                            vm = hidden_f[r, mp]
+                            vm = vm / torch.linalg.vector_norm(vm).clamp_min(1e-12)
+                            am_f = am_r.unsqueeze(-1).float()
+                            vc = (hidden_f[r] * am_f).sum(dim=0) / am_f.sum().clamp_min(1.0)
+                            vc = vc / torch.linalg.vector_norm(vc).clamp_min(1e-12)
+                            v = 0.25 * vm + 0.75 * vc
+                            v = v / torch.linalg.vector_norm(v).clamp_min(1e-12)
+                            results[start + r] = np.ascontiguousarray(
+                                v.unsqueeze(0).cpu().numpy(), dtype=np.float32
+                            )
+                        else:
+                            inp_r = inp_t[r]
+                            slot_vecs: list[np.ndarray] = []
+                            for s_i, mp in enumerate(mpos):
+                                vm = hidden_f[r, mp]
+                                vm = vm / torch.linalg.vector_norm(vm).clamp_min(1e-12)
+                                prev_m = mpos[s_i - 1] if s_i > 0 else 0
+                                next_m = mpos[s_i + 1] if s_i + 1 < len(mpos) else max(seq_len - 1, 1)
+                                lo = max(1, prev_m + 1, mp - 6)
+                                hi = min(max(seq_len - 1, 2), next_m, mp + 4)
+                                w_idx = [
+                                    j for j in range(lo, hi) if int(inp_r[j].item()) != mask_id
+                                ]
+                                if w_idx:
+                                    vl = hidden_f[r, w_idx].mean(dim=0)
+                                    vl = vl / torch.linalg.vector_norm(vl).clamp_min(1e-12)
+                                else:
+                                    vl = vm
+                                v = 0.35 * vm + 0.65 * vl
+                                v = v / torch.linalg.vector_norm(v).clamp_min(1e-12)
+                                slot_vecs.append(v.cpu().numpy())
+                            results[start + r] = np.ascontiguousarray(
+                                np.stack(slot_vecs, axis=0), dtype=np.float32
+                            )
+                    del enc, inp_t, mask_t, hidden, hidden_f, is_mask
+
+            if use_cuda:
+                torch.cuda.synchronize(dev)
+            t_enc = time.perf_counter() - t_enc0
+            peak_alloc = (
+                float(torch.cuda.max_memory_allocated(dev)) / (1024.0**3) if use_cuda else 0.0
+            )
+            peak_res = (
+                float(torch.cuda.max_memory_reserved(dev)) / (1024.0**3) if use_cuda else 0.0
+            )
+        finally:
+            del model, tok
+            gc.collect()
+            if use_cuda:
+                torch.cuda.empty_cache()
+
+        self._last_peak_vram_gib = peak_res
+        stats = {
+            "n_templates_encoded": float(len(missing_templates)),
+            "t_load_s": float(t_load),
+            "t_encode_s": float(t_enc),
+            "peak_alloc_gib": float(peak_alloc),
+            "peak_reserved_gib": float(peak_res),
+            "used_cuda": 1.0 if use_cuda else 0.0,
+        }
+        return results, stats, dev_str
+
+    def encode_templates(
+        self, templates: Sequence[str]
+    ) -> tuple[dict[str, np.ndarray], dict[str, float], str]:
+        """Encode unique masked templates deterministically with immutable content-hash caching."""
+        uniq = sorted(set(templates))
+        if not uniq:
+            return {}, {"n_templates_encoded": 0.0, "n_cache_hits": 0.0}, "none"
+
+        out_map: dict[str, np.ndarray] = {}
+        missing_tpls: list[str] = []
+        missing_keys: list[str] = []
+        n_hits = 0
+        for tpl in uniq:
+            ck = self._cache_key(tpl)
+            hit = self._cache_get(ck)
+            if hit is not None:
+                out_map[tpl] = hit
+                n_hits += 1
+            else:
+                missing_tpls.append(tpl)
+                missing_keys.append(ck)
+
+        stats: dict[str, float] = {
+            "n_templates_total": float(len(uniq)),
+            "n_cache_hits": float(n_hits),
+            "n_templates_encoded": 0.0,
+            "peak_alloc_gib": 0.0,
+            "peak_reserved_gib": 0.0,
+        }
+        dev_str = "custom_callable" if self._encode_fn is not None else self.device
+        if missing_tpls:
+            if self._encode_fn is not None:
+                encoded, st = self._encode_missing_custom(missing_tpls)
+                dev_str = "custom_callable"
+            else:
+                encoded, st, dev_str = self._encode_missing_transformer(missing_tpls)
+            stats.update(st)
+            to_store: list[tuple[str, np.ndarray]] = []
+            for tpl, ck, arr in zip(missing_tpls, missing_keys, encoded):
+                out_map[tpl] = arr
+                to_store.append((ck, arr))
+            self._cache_put_many(to_store)
+        elif self._encode_fn is None:
+            try:
+                import torch
+
+                dev_str = str(self._resolve_device_and_dtype(torch)[0])
+            except Exception:
+                dev_str = self.device
+
+        self._last_encode_stats = dict(stats)
+        return out_map, stats, dev_str
+
+    def _build_encoded_set(
+        self,
+        per_pat_mentions: list[list[RawPatientMention]],
+        tpl_to_slots: dict[str, np.ndarray],
+    ) -> EncodedMentionSet:
+        n_pats = len(per_pat_mentions)
+        embed_dim = 0
+        for arr in tpl_to_slots.values():
+            if arr.ndim == 2 and arr.shape[1] > 0:
+                embed_dim = int(arr.shape[1])
+                break
+        if embed_dim == 0:
+            return EncodedMentionSet(
+                unique_anchors=(),
+                unique_embs=np.zeros((0, 0), dtype=np.float64),
+                patient_ids=np.zeros(0, dtype=np.int64),
+                anchor_ids=np.zeros(0, dtype=np.int64),
+                values=np.zeros(0, dtype=np.float64),
+                note_days=np.zeros(0, dtype=np.float64),
+                note_pos=np.zeros(0, dtype=np.float64),
+                n_patients=n_pats,
+                embed_dim=0,
+                n_unique_templates=0,
+            )
+
+        valid_triples: set[tuple[str, int, str]] = set()
+        kept_rows: list[tuple[int, str, int, str, float, float, float]] = []
+        for p_i, mentions in enumerate(per_pat_mentions):
+            for m in mentions:
+                slots = tpl_to_slots.get(m.template)
+                if slots is None or m.slot_idx >= slots.shape[0]:
+                    continue
+                valid_triples.add((m.template, m.slot_idx, m.unit_family))
+                kept_rows.append(
+                    (p_i, m.template, m.slot_idx, m.unit_family, m.value, m.note_day, m.note_pos)
+                )
+
+        if not kept_rows:
+            return EncodedMentionSet(
+                unique_anchors=(),
+                unique_embs=np.zeros((0, embed_dim), dtype=np.float64),
+                patient_ids=np.zeros(0, dtype=np.int64),
+                anchor_ids=np.zeros(0, dtype=np.int64),
+                values=np.zeros(0, dtype=np.float64),
+                note_days=np.zeros(0, dtype=np.float64),
+                note_pos=np.zeros(0, dtype=np.float64),
+                n_patients=n_pats,
+                embed_dim=embed_dim,
+                n_unique_templates=0,
+            )
+
+        uniq_anchors = tuple(sorted(valid_triples))
+        anchor_to_id = {tri: idx for idx, tri in enumerate(uniq_anchors)}
+        unique_embs = np.zeros((len(uniq_anchors), embed_dim), dtype=np.float64)
+        for idx, (tpl, s_i, _) in enumerate(uniq_anchors):
+            v = tpl_to_slots[tpl][s_i].astype(np.float64)
+            nrm = float(np.linalg.norm(v))
+            unique_embs[idx] = v / max(nrm, 1e-12)
+
+        m_tot = len(kept_rows)
+        patient_ids = np.zeros(m_tot, dtype=np.int64)
+        anchor_ids = np.zeros(m_tot, dtype=np.int64)
+        values = np.zeros(m_tot, dtype=np.float64)
+        note_days = np.zeros(m_tot, dtype=np.float64)
+        note_pos = np.zeros(m_tot, dtype=np.float64)
+        for idx, (p_i, tpl, s_i, ufam, val, nd, np_v) in enumerate(kept_rows):
+            patient_ids[idx] = p_i
+            anchor_ids[idx] = anchor_to_id[(tpl, s_i, ufam)]
+            values[idx] = val
+            note_days[idx] = nd
+            note_pos[idx] = np_v
+
+        n_uniq_tpl = len({tpl for tpl, _, _ in uniq_anchors})
+        return EncodedMentionSet(
+            unique_anchors=uniq_anchors,
+            unique_embs=unique_embs,
+            patient_ids=patient_ids,
+            anchor_ids=anchor_ids,
+            values=values,
+            note_days=note_days,
+            note_pos=note_pos,
+            n_patients=n_pats,
+            embed_dim=embed_dim,
+            n_unique_templates=n_uniq_tpl,
+        )
+
+    def prepare_study_cache(self, study: Any) -> NumericStudyCache:
+        """Parse and encode context and query mentions SEPARATELY (zero cross-split leakage)."""
+        n_ctx = int(study.n_ctx)
+        n_q = int(study.n_q)
+        empty_ctx = EncodedMentionSet(
+            unique_anchors=(),
+            unique_embs=np.zeros((0, 0), dtype=np.float64),
+            patient_ids=np.zeros(0, dtype=np.int64),
+            anchor_ids=np.zeros(0, dtype=np.int64),
+            values=np.zeros(0, dtype=np.float64),
+            note_days=np.zeros(0, dtype=np.float64),
+            note_pos=np.zeros(0, dtype=np.float64),
+            n_patients=n_ctx,
+            embed_dim=0,
+            n_unique_templates=0,
+        )
+        empty_q = EncodedMentionSet(
+            unique_anchors=(),
+            unique_embs=np.zeros((0, 0), dtype=np.float64),
+            patient_ids=np.zeros(0, dtype=np.int64),
+            anchor_ids=np.zeros(0, dtype=np.int64),
+            values=np.zeros(0, dtype=np.float64),
+            note_days=np.zeros(0, dtype=np.float64),
+            note_pos=np.zeros(0, dtype=np.float64),
+            n_patients=n_q,
+            embed_dim=0,
+            n_unique_templates=0,
+        )
+
+        hist_ctx = getattr(study, "histories_ctx", None)
+        hist_q = getattr(study, "histories_q", None)
+        has_notes = hist_ctx is not None and any(len(getattr(h, "notes", ())) > 0 for h in hist_ctx)
+        if not has_notes:
+            return NumericStudyCache(
+                ctx=empty_ctx,
+                query=empty_q,
+                active=False,
+                model_path=None,
+                weights_sha256=None,
+                device_used=None,
+                fallback_reason="no_notes_in_study",
+            )
+
+        ctx_parsed = [
+            parse_patient_numeric_mentions(
+                h, mask_token=self.mask_token, strip_markdown=self.strip_markdown
+            )
+            for h in hist_ctx
+        ]
+        ctx_tpls = sorted({m.template for ms in ctx_parsed for m in ms})
+        if not ctx_tpls:
+            return NumericStudyCache(
+                ctx=empty_ctx,
+                query=empty_q,
+                active=False,
+                model_path=None,
+                weights_sha256=None,
+                device_used=None,
+                fallback_reason="no_numeric_mentions_in_notes",
+            )
+
+        q_parsed = (
+            [
+                parse_patient_numeric_mentions(
+                    h, mask_token=self.mask_token, strip_markdown=self.strip_markdown
+                )
+                for h in hist_q
+            ]
+            if hist_q is not None
+            else [[] for _ in range(n_q)]
+        )
+        q_tpls = sorted({m.template for ms in q_parsed for m in ms})
+
+        model_path: str | None = (
+            "custom_callable" if self._encode_fn is not None else self.model_name_or_path
+        )
+        weights_sha: str | None = None
+        if self._encode_fn is None:
+            if not Path(self.model_name_or_path).exists():
+                return NumericStudyCache(
+                    ctx=empty_ctx,
+                    query=empty_q,
+                    active=False,
+                    model_path=model_path,
+                    weights_sha256=None,
+                    device_used=None,
+                    fallback_reason=f"model_path_missing:{self.model_name_or_path}",
+                )
+            weights_sha = compute_encoder_weights_sha256(self.model_name_or_path)
+            try:
+                import torch
+
+                if self.device.strip().lower() == "auto" and not torch.cuda.is_available():
+                    if self.cpu_auto_template_budget > 0 and len(ctx_tpls) > self.cpu_auto_template_budget:
+                        return NumericStudyCache(
+                            ctx=empty_ctx,
+                            query=empty_q,
+                            active=False,
+                            model_path=model_path,
+                            weights_sha256=weights_sha,
+                            device_used=None,
+                            fallback_reason=f"cpu_template_budget_exceeded:{len(ctx_tpls)}",
+                        )
+            except Exception as exc:
+                return NumericStudyCache(
+                    ctx=empty_ctx,
+                    query=empty_q,
+                    active=False,
+                    model_path=model_path,
+                    weights_sha256=weights_sha,
+                    device_used=None,
+                    fallback_reason=f"load_error:{type(exc).__name__}:{exc}",
+                )
+
+        # Encode context unique templates COMPLETELY SEPARATELY from query unique templates
+        try:
+            ctx_map, ctx_stats, dev_str = self.encode_templates(ctx_tpls)
+            q_map, q_stats, _ = self.encode_templates(q_tpls) if q_tpls else ({}, {}, dev_str)
+        except Exception as exc:
+            return NumericStudyCache(
+                ctx=empty_ctx,
+                query=empty_q,
+                active=False,
+                model_path=model_path,
+                weights_sha256=weights_sha,
+                device_used=None,
+                fallback_reason=f"encode_error:{type(exc).__name__}:{exc}",
+            )
+
+        ctx_set = self._build_encoded_set(ctx_parsed, ctx_map)
+        q_set = self._build_encoded_set(q_parsed, q_map)
+        if ctx_set.anchor_ids.size == 0 or ctx_set.embed_dim == 0:
+            return NumericStudyCache(
+                ctx=empty_ctx,
+                query=empty_q,
+                active=False,
+                model_path=model_path,
+                weights_sha256=weights_sha,
+                device_used=dev_str,
+                fallback_reason="no_valid_mask_anchors",
+            )
+
+        merged_stats = dict(ctx_stats)
+        merged_stats["n_query_templates_total"] = float(len(q_tpls))
+        merged_stats["peak_reserved_gib"] = max(
+            float(ctx_stats.get("peak_reserved_gib", 0.0)),
+            float(q_stats.get("peak_reserved_gib", 0.0)),
+        )
+        return NumericStudyCache(
+            ctx=ctx_set,
+            query=q_set,
+            active=True,
+            model_path=model_path,
+            weights_sha256=weights_sha,
+            device_used=dev_str,
+            fallback_reason=None,
+            encode_stats=merged_stats,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 3. Stage 2 — Strictly Fold-Local NumKM with 3-Stage Unit & Scale Vetoes
+# ---------------------------------------------------------------------------
+
+
+def _slog1p(v: float) -> float:
+    return math.copysign(math.log1p(abs(v)), v)
+
+
+def _units_compatible(fam_a: str, fam_b: str) -> bool:
+    """Two known unit families must match; 'unknown' is checked by the signed-log scale guard."""
+    if fam_a == "unknown" or fam_b == "unknown":
+        return True
+    return fam_a == fam_b
+
+
+def _scales_compatible(
+    med_a: float,
+    iqr_a: float,
+    med_b: float,
+    iqr_b: float,
+    *,
+    min_tol: float = 2.5,
+    iqr_mult: float = 2.5,
+) -> bool:
+    tol = max(float(min_tol), float(iqr_mult) * max(float(iqr_a), float(iqr_b)))
+    return abs(float(med_a) - float(med_b)) <= tol
+
+
+@dataclass
+class _TypedCentroidSet:
+    """Converged tr centroids carrying unit_family and signed-log scale bounds for safe routing."""
+
+    embs: np.ndarray            # (K, D) float64 L2-normalized
+    unit_families: list[str]    # len K ("unknown" or canonical family)
+    slog_meds: np.ndarray       # (K,) float64
+    slog_iqrs: np.ndarray       # (K,) float64
+
+
+def _fit_typed_spherical_kmeans_np(
+    pool_embs: np.ndarray,
+    pool_fams: Sequence[str],
+    anchor_slog_meds: np.ndarray,
+    anchor_slog_iqrs: np.ndarray,
+    k: int,
+    *,
+    weights: np.ndarray,
+    n_iter: int = 12,
+    seed_stop_sim: float = 0.80,
+    merge_sim: float = 0.72,
+) -> _TypedCentroidSet:
+    """Deterministic, row-order-invariant spherical k-means with unit & scale vetoes at ALL stages.
+
+    Enforces incompatible ``unit_family`` AND signed-log scale vetoes during:
+    1. Farthest-point seeding (so distinct units / scales always spawn separate seeds even
+       at 0.96 cosine similarity),
+    2. Lloyd assignment iterations (so anchors can never drift into an incompatible cluster),
+    3. Post-Lloyd centroid merging (so only close, unit- and scale-compatible synonyms merge).
+    """
+    n_pool, dim = pool_embs.shape
+    k_max = min(int(k), n_pool)
+    if k_max <= 0 or dim <= 0:
+        return _TypedCentroidSet(
+            embs=np.zeros((0, dim), dtype=np.float64),
+            unit_families=[],
+            slog_meds=np.zeros(0, dtype=np.float64),
+            slog_iqrs=np.zeros(0, dtype=np.float64),
+        )
+
+    w = np.maximum(np.asarray(weights, dtype=np.float64), 1e-6)
+    w_sqrt = np.sqrt(w)
+    mean_v = np.sum(pool_embs * w[:, None], axis=0)
+    mean_v /= max(float(np.linalg.norm(mean_v)), 1e-12)
+
+    # First seed: extreme anchor farthest from weighted mean
+    s0 = np.maximum(1.0 - (pool_embs @ mean_v), 0.0) * w_sqrt
+    first_idx = int(np.argmax(np.round(s0, 12)))
+
+    seed_embs: list[np.ndarray] = [pool_embs[first_idx].copy()]
+    seed_fams: list[str] = [str(pool_fams[first_idx])]
+    seed_meds: list[float] = [float(anchor_slog_meds[first_idx])]
+    seed_iqrs: list[float] = [float(anchor_slog_iqrs[first_idx])]
+
+    def _compat_sim_to_seed(si: int) -> np.ndarray:
+        raw_s = pool_embs @ seed_embs[si]
+        c_fam, c_med, c_iqr = seed_fams[si], seed_meds[si], seed_iqrs[si]
+        out = np.full(n_pool, -2.0, dtype=np.float64)
+        for i in range(n_pool):
+            if _units_compatible(pool_fams[i], c_fam) and _scales_compatible(
+                anchor_slog_meds[i], anchor_slog_iqrs[i], c_med, c_iqr, min_tol=2.5, iqr_mult=2.5
+            ):
+                out[i] = raw_s[i]
+        return out
+
+    max_compat_sim = _compat_sim_to_seed(0)
+    for _ in range(1, k_max):
+        uncovered = max_compat_sim < float(seed_stop_sim)
+        if not np.any(uncovered):
+            break
+        # Completely incompatible anchors (max_compat_sim == -2.0) get maximum distance priority!
+        eff_dist = np.where(max_compat_sim < -1.5, 2.0, np.maximum(1.0 - max_compat_sim, 0.0))
+        score = np.where(uncovered, eff_dist * w_sqrt, -1.0)
+        if float(np.max(score)) <= 0.0:
+            break
+        nxt = int(np.argmax(np.round(score, 12)))
+        seed_embs.append(pool_embs[nxt].copy())
+        seed_fams.append(str(pool_fams[nxt]))
+        seed_meds.append(float(anchor_slog_meds[nxt]))
+        seed_iqrs.append(float(anchor_slog_iqrs[nxt]))
+        max_compat_sim = np.maximum(max_compat_sim, _compat_sim_to_seed(len(seed_embs) - 1))
+
+    centroids = np.ascontiguousarray(np.stack(seed_embs, axis=0), dtype=np.float64)
+    c_fams = list(seed_fams)
+    c_meds = np.asarray(seed_meds, dtype=np.float64)
+    c_iqrs = np.asarray(seed_iqrs, dtype=np.float64)
+    k_eff = centroids.shape[0]
+
+    def _compute_compat_sims() -> np.ndarray:
+        raw_sims = pool_embs @ centroids.T  # (n_pool, k_eff)
+        compat = np.full((n_pool, k_eff), -2.0, dtype=np.float64)
+        for i in range(n_pool):
+            fi, mi, qi = pool_fams[i], float(anchor_slog_meds[i]), float(anchor_slog_iqrs[i])
+            for ci in range(k_eff):
+                if _units_compatible(fi, c_fams[ci]) and _scales_compatible(
+                    mi, qi, float(c_meds[ci]), float(c_iqrs[ci]), min_tol=2.5, iqr_mult=2.5
+                ):
+                    compat[i, ci] = raw_sims[i, ci]
+        return compat
+
+    # Stage 2: Constrained Lloyd iterations (unit & scale vetoes enforced every step!)
+    for _ in range(n_iter):
+        compat_sims = _compute_compat_sims()
+        best_c = np.argmax(np.round(compat_sims, 12), axis=1)
+        best_s = compat_sims[np.arange(n_pool), best_c]
+        labels = np.where(best_s > -1.5, best_c, -1)
+
+        new_c = np.zeros_like(centroids)
+        new_fams: list[str] = list(c_fams)
+        new_meds = c_meds.copy()
+        new_iqrs = c_iqrs.copy()
+        for ci in range(k_eff):
+            m = labels == ci
+            if np.any(m):
+                wm = w[m]
+                new_c[ci] = np.sum(pool_embs[m] * wm[:, None], axis=0)
+                wsum = float(np.sum(wm))
+                new_meds[ci] = float(np.sum(wm * anchor_slog_meds[m]) / wsum)
+                new_iqrs[ci] = float(np.max(anchor_slog_iqrs[m]))
+                # Majority known unit family among assigned members
+                fam_w: dict[str, float] = {}
+                for idx_m in np.where(m)[0]:
+                    fm = pool_fams[int(idx_m)]
+                    if fm != "unknown":
+                        fam_w[fm] = fam_w.get(fm, 0.0) + float(w[int(idx_m)])
+                if fam_w:
+                    new_fams[ci] = max(sorted(fam_w), key=lambda f: fam_w[f])
+        norms = np.linalg.norm(new_c, axis=1)
+        empty_idx = np.where(norms < 1e-8)[0]
+        if empty_idx.size > 0:
+            worst_order = np.argsort(np.round(best_s, 12), kind="mergesort")
+            for pos_e, ci in enumerate(empty_idx):
+                pick = int(worst_order[pos_e % n_pool])
+                new_c[ci] = pool_embs[pick]
+                new_fams[ci] = str(pool_fams[pick])
+                new_meds[ci] = float(anchor_slog_meds[pick])
+                new_iqrs[ci] = float(anchor_slog_iqrs[pick])
+            norms = np.linalg.norm(new_c, axis=1)
+        centroids = new_c / np.maximum(norms[:, None], 1e-12)
+        c_fams, c_meds, c_iqrs = new_fams, new_meds, new_iqrs
+
+    # Stage 3: Deterministic post-Lloyd merge of close, unit- & scale-compatible centroids
+    if centroids.shape[0] > 1:
+        compat_sims = _compute_compat_sims()
+        best_c = np.argmax(np.round(compat_sims, 12), axis=1)
+        best_s = compat_sims[np.arange(n_pool), best_c]
+        labels = np.where(best_s > -1.5, best_c, -1)
+
+        c_list = [centroids[ci].copy() for ci in range(k_eff)]
+        w_list = [max(float(np.sum(w[labels == ci])), 1e-6) for ci in range(k_eff)]
+        f_list = list(c_fams)
+        m_list = [float(x) for x in c_meds]
+        q_list = [float(x) for x in c_iqrs]
+
+        while len(c_list) > 1:
+            C_mat = np.stack(c_list, axis=0)
+            S_cc = C_mat @ C_mat.T
+            np.fill_diagonal(S_cc, -2.0)
+            for i in range(len(c_list)):
+                for j in range(i + 1, len(c_list)):
+                    ok_u = _units_compatible(f_list[i], f_list[j])
+                    ok_s = _scales_compatible(
+                        m_list[i], q_list[i], m_list[j], q_list[j], min_tol=1.5, iqr_mult=1.5
+                    )
+                    if not (ok_u and ok_s):
+                        S_cc[i, j] = -2.0
+                        S_cc[j, i] = -2.0
+            flat_best = int(np.argmax(np.round(S_cc, 12)))
+            bi, bj = divmod(flat_best, len(c_list))
+            if float(S_cc[bi, bj]) < float(merge_sim):
+                break
+            a, b = (bi, bj) if bi < bj else (bj, bi)
+            wa, wb = w_list[a], w_list[b]
+            merged = wa * c_list[a] + wb * c_list[b]
+            merged /= max(float(np.linalg.norm(merged)), 1e-12)
+            c_list[a] = merged
+            w_list[a] = wa + wb
+            if f_list[a] == "unknown" and f_list[b] != "unknown":
+                f_list[a] = f_list[b]
+            m_list[a] = (wa * m_list[a] + wb * m_list[b]) / (wa + wb)
+            q_list[a] = max(q_list[a], q_list[b])
+            del c_list[b], w_list[b], f_list[b], m_list[b], q_list[b]
+
+        centroids = np.ascontiguousarray(np.stack(c_list, axis=0), dtype=np.float64)
+        c_fams = f_list
+        c_meds = np.asarray(m_list, dtype=np.float64)
+        c_iqrs = np.asarray(q_list, dtype=np.float64)
+
+    return _TypedCentroidSet(
+        embs=centroids,
+        unit_families=c_fams,
+        slog_meds=c_meds,
+        slog_iqrs=c_iqrs,
+    )
+
+
+@dataclass
+class _ClusterRawAggregation:
+    """Raw per-(patient, cluster) mention series routed against fixed typed tr centroids."""
+
+    last_raw: np.ndarray        # (n, K) float64 with NaN where absent
+    counts: np.ndarray          # (n, K) float64 mention counts
+    distinct_days: np.ndarray   # (n, K) int64 count of distinct pre-index days
+    series: dict[tuple[int, int], list[tuple[float, float, float, float]]]
+
+
+def _route_and_collect_mentions(
+    mset: EncodedMentionSet,
+    tcent: _TypedCentroidSet,
+    *,
+    sim_threshold: float,
+) -> _ClusterRawAggregation:
+    """Independently route each mention to its best COMPATIBLE fixed tr centroid (unit + scale veto)."""
+    n_pats = mset.n_patients
+    k = int(tcent.embs.shape[0])
+    last_raw = np.full((n_pats, k), np.nan, dtype=np.float64)
+    counts = np.zeros((n_pats, k), dtype=np.float64)
+    distinct_days = np.zeros((n_pats, k), dtype=np.int64)
+    series: dict[tuple[int, int], list[tuple[float, float, float, float]]] = {}
+
+    if n_pats == 0 or k == 0 or mset.anchor_ids.size == 0:
+        return _ClusterRawAggregation(last_raw, counts, distinct_days, series)
+
+    # Raw similarities on unique anchors once, masked by unit_family compatibility!
+    n_u = mset.unique_embs.shape[0]
+    sims_u = mset.unique_embs @ tcent.embs.T  # (U, K)
+    unit_ok = np.zeros((n_u, k), dtype=bool)
+    for aid in range(n_u):
+        uf = mset.unique_anchors[aid][2]
+        for ci in range(k):
+            if _units_compatible(uf, tcent.unit_families[ci]):
+                unit_ok[aid, ci] = True
+    sims_u_masked = np.where(unit_ok, sims_u, -2.0)
+
+    # Precompute per-cluster routing scale tolerance (allows broad biological tails, blocks cross-scale)
+    scale_tols = np.maximum(2.8, 3.0 * tcent.slog_iqrs)
+
+    cell_day_hits: dict[tuple[int, int], dict[float, list[tuple[float, float, float]]]] = {}
+    for idx in range(mset.anchor_ids.size):
+        aid = int(mset.anchor_ids[idx])
+        val = float(mset.values[idx])
+        if not math.isfinite(val):
+            continue
+        sv = _slog1p(val)
+        row_s = sims_u_masked[aid]
+        # Apply per-mention signed-log scale veto across all clusters
+        scale_ok = np.abs(sv - tcent.slog_meds) <= scale_tols
+        cand_s = np.where(scale_ok, row_s, -2.0)
+        best_c = int(np.argmax(np.round(cand_s, 12)))
+        best_sim = float(cand_s[best_c])
+        if best_sim < sim_threshold:
+            continue
+
+        p = int(mset.patient_ids[idx])
+        nd = float(mset.note_days[idx])
+        npos = float(mset.note_pos[idx])
+        counts[p, best_c] += 1.0
+        key = (p, best_c)
+        dmap = cell_day_hits.get(key)
+        if dmap is None:
+            dmap = {}
+            cell_day_hits[key] = dmap
+        lst = dmap.get(nd)
+        if lst is None:
+            dmap[nd] = [(best_sim, npos, val)]
+        else:
+            lst.append((best_sim, npos, val))
+
+    for (p, c), dmap in cell_day_hits.items():
+        day_entries: list[tuple[float, float, float, float]] = []
+        for nd in sorted(dmap.keys()):
+            hits = dmap[nd]
+            scores = [s + 0.15 * npos for s, npos, _ in hits]
+            best_sc = max(scores)
+            win_vals = [v for (s, npos, v), sc in zip(hits, scores) if sc >= best_sc - 1e-6]
+            win_sims = [s for (s, npos, _), sc in zip(hits, scores) if sc >= best_sc - 1e-6]
+            win_pos = [npos for (_, npos, _), sc in zip(hits, scores) if sc >= best_sc - 1e-6]
+            day_entries.append(
+                (
+                    nd,
+                    float(np.mean(win_vals)),
+                    float(np.max(win_sims)),
+                    float(np.max(win_pos)),
+                )
+            )
+        distinct_days[p, c] = len(day_entries)
+        series[(p, c)] = day_entries
+        last_raw[p, c] = day_entries[-1][1]
+
+    return _ClusterRawAggregation(last_raw, counts, distinct_days, series)
+
+
+class _FoldNumericScaler:
+    """Strictly tr-fitted median imputation + IQR/SD clip + z-score (ZERO np.empty)."""
+
+    def __init__(self, clip_value: float = 10.0) -> None:
+        self.clip_value = float(clip_value)
+        self.n_in: int = 0
+        self.medians: np.ndarray = np.zeros(0, dtype=np.float64)
+        self.loc1: np.ndarray = np.zeros(0, dtype=np.float64)
+        self.scale1: np.ndarray = np.ones(0, dtype=np.float64)
+        self.loc2: np.ndarray = np.zeros(0, dtype=np.float64)
+        self.scale2: np.ndarray = np.ones(0, dtype=np.float64)
+        self.keep_mask: np.ndarray = np.zeros(0, dtype=bool)
+
+    def fit_transform(self, X: np.ndarray) -> np.ndarray:
+        X = np.asarray(X, dtype=np.float64)
+        n, p = X.shape
+        self.n_in = p
+        if p == 0 or n == 0:
+            self.keep_mask = np.zeros(p, dtype=bool)
+            return np.zeros((n, 0), dtype=np.float64)
+
+        bad = ~np.isfinite(X)
+        meds = np.zeros(p, dtype=np.float64)
+        for j in range(p):
+            col = X[:, j]
+            fin = col[~bad[:, j]]
+            meds[j] = float(np.median(np.sort(fin))) if fin.size > 0 else 0.0
+        X_imp = np.where(bad, meds[None, :], X)
+
+        loc1 = np.zeros(p, dtype=np.float64)
+        scale1 = np.ones(p, dtype=np.float64)
+        loc2 = np.zeros(p, dtype=np.float64)
+        scale2 = np.ones(p, dtype=np.float64)
+        keep = np.zeros(p, dtype=bool)
+        Z = np.zeros((n, p), dtype=np.float64)
+        c = self.clip_value
+
+        for j in range(p):
+            col = X_imp[:, j]
+            s_col = np.sort(col)
+            sd = float(np.std(s_col))
+            if sd <= 1e-12:
+                continue
+            med = float(np.median(s_col))
+            q25, q75 = np.percentile(s_col, [25.0, 75.0])
+            iqr_sd = float(q75 - q25) / _IQR_TO_SD
+            sc = iqr_sd if iqr_sd > 1e-8 else sd
+            u = np.clip((col - med) / sc, -c, c)
+            s_u = np.sort(u)
+            u_mu = float(np.mean(s_u))
+            u_sd = float(np.std(s_u))
+            if u_sd <= 1e-12:
+                continue
+            loc1[j], scale1[j] = med, sc
+            loc2[j], scale2[j] = u_mu, u_sd
+            keep[j] = True
+            Z[:, j] = np.clip((u - u_mu) / u_sd, -c, c)
+
+        self.medians = meds
+        self.loc1, self.scale1 = loc1, scale1
+        self.loc2, self.scale2 = loc2, scale2
+        self.keep_mask = keep
+        return np.ascontiguousarray(Z[:, keep], dtype=np.float64)
+
+    def transform(self, X: np.ndarray) -> np.ndarray:
+        X = np.asarray(X, dtype=np.float64)
+        n, p = X.shape
+        if p != self.n_in:
+            raise ValueError(f"Expected {self.n_in} columns, got {p}")
+        if p == 0 or not np.any(self.keep_mask):
+            return np.zeros((n, 0), dtype=np.float64)
+        bad = ~np.isfinite(X)
+        X_imp = np.where(bad, self.medians[None, :], X)
+        c = self.clip_value
+        u = np.clip((X_imp - self.loc1[None, :]) / self.scale1[None, :], -c, c)
+        Z = np.clip((u - self.loc2[None, :]) / self.scale2[None, :], -c, c)
+        return np.ascontiguousarray(Z[:, self.keep_mask], dtype=np.float64)
+
+
+@dataclass(frozen=True)
+class FoldNumKMResult:
+    """Strictly fold-local NumKM value block, cadence additions, and diagnostics."""
+
+    Z_tr: np.ndarray            # (n_tr, p_val) float64 -> "text_num_neural"
+    Z_va: np.ndarray            # (n_va, p_val) float64
+    Z_q: np.ndarray             # (n_q, p_val) float64
+    val_names: list[str]
+    cad_tr: np.ndarray          # (n_tr, p_cad) float64 -> append to "cadence"
+    cad_va: np.ndarray          # (n_va, p_cad) float64
+    cad_q: np.ndarray           # (n_q, p_cad) float64
+    cad_names: list[str]
+    n_clusters_kept: int
+    mean_coverage: float
+    cluster_labels: list[str]
+    cluster_unit_families: list[str] = field(default_factory=list)
+
+
+def _transform_cluster_value(v: float, lo: float, hi: float, use_log1p: bool) -> float:
+    vc = min(max(v, lo), hi) if hi > lo else v
+    if use_log1p:
+        return math.log1p(max(vc, 0.0))
+    return vc
+
+
+def _extract_split_matrices(
+    agg: _ClusterRawAggregation,
+    kept_clusters: list[int],
+    multi_flags: list[bool],
+    bounds: list[tuple[float, float, bool]],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build raw value matrix (with NaNs) and raw cadence matrix (missingness + log1p counts)."""
+    n = agg.last_raw.shape[0]
+    val_cols: list[np.ndarray] = []
+    cad_cols: list[np.ndarray] = []
+    for c_orig, is_multi, (lo, hi, use_log) in zip(kept_clusters, multi_flags, bounds):
+        col_last = np.full(n, np.nan, dtype=np.float64)
+        col_miss = np.ones(n, dtype=np.float64)
+        col_cnt = np.log1p(agg.counts[:, c_orig])
+        col_mean = np.full(n, np.nan, dtype=np.float64) if is_multi else None
+        col_delta = np.full(n, np.nan, dtype=np.float64) if is_multi else None
+        col_min = np.full(n, np.nan, dtype=np.float64) if is_multi else None
+        col_max = np.full(n, np.nan, dtype=np.float64) if is_multi else None
+
+        for p in range(n):
+            entries = agg.series.get((p, c_orig))
+            if not entries:
+                continue
+            col_miss[p] = 0.0
+            tvals = [_transform_cluster_value(v, lo, hi, use_log) for _, v, _, _ in entries]
+            col_last[p] = tvals[-1]
+            if is_multi and col_mean is not None and col_delta is not None and col_min is not None and col_max is not None:
+                col_mean[p] = float(np.mean(tvals))
+                col_min[p] = float(np.min(tvals))
+                col_max[p] = float(np.max(tvals))
+                if len(tvals) >= 2:
+                    col_delta[p] = float(tvals[-1] - tvals[0])
+
+        val_cols.append(col_last)
+        if is_multi and col_mean is not None and col_delta is not None and col_min is not None and col_max is not None:
+            val_cols.extend((col_mean, col_delta, col_min, col_max))
+        cad_cols.extend((col_miss, col_cnt))
+
+    V = np.column_stack(val_cols) if val_cols else np.zeros((n, 0), dtype=np.float64)
+    C = np.column_stack(cad_cols) if cad_cols else np.zeros((n, 0), dtype=np.float64)
+    return V, C
+
+
+def fit_transform_fold_num_km(
+    ctx_mentions: EncodedMentionSet,
+    q_mentions: EncodedMentionSet,
+    tr_idx: np.ndarray,
+    va_idx: np.ndarray,
+    *,
+    max_clusters: int = 32,
+    sim_threshold: float = 0.70,
+    max_pool: int = 4096,
+    n_iter: int = 12,
+    lexical_num_tr: np.ndarray | None = None,
+    lexical_dedup_corr: float = 0.98,
+    internal_dedup_corr: float = 0.995,
+) -> FoldNumKMResult:
+    """Fit typed NumKM STRICTLY on ``tr_idx`` and project ``tr``, ``va``, and ``q`` independently.
+
+    ZERO validation/query/label leakage: ``va_idx`` and ``q_mentions`` never touch centroid
+    fitting, unit/scale bounds, coverage filtering, winsorization, log1p decisions, median
+    imputation, robust scaling, or collinearity deduplication.
+    """
+    tr_set = ctx_mentions.subset_patients(tr_idx)
+    va_set = ctx_mentions.subset_patients(va_idx)
+    n_tr, n_va, n_q = tr_set.n_patients, va_set.n_patients, q_mentions.n_patients
+
+    empty = FoldNumKMResult(
+        Z_tr=np.zeros((n_tr, 0), dtype=np.float64),
+        Z_va=np.zeros((n_va, 0), dtype=np.float64),
+        Z_q=np.zeros((n_q, 0), dtype=np.float64),
+        val_names=[],
+        cad_tr=np.zeros((n_tr, 0), dtype=np.float64),
+        cad_va=np.zeros((n_va, 0), dtype=np.float64),
+        cad_q=np.zeros((n_q, 0), dtype=np.float64),
+        cad_names=[],
+        n_clusters_kept=0,
+        mean_coverage=0.0,
+        cluster_labels=[],
+        cluster_unit_families=[],
+    )
+
+    if max_clusters <= 0 or n_tr < 4 or tr_set.anchor_ids.size == 0 or tr_set.unique_embs.shape[0] == 0:
+        return empty
+
+    n_u = tr_set.unique_embs.shape[0]
+    counts_u = np.bincount(tr_set.anchor_ids, minlength=n_u).astype(np.float64)
+    nz = np.where(counts_u > 0)[0]
+    if nz.size == 0:
+        return empty
+
+    pool_embs = tr_set.unique_embs[nz]
+    pool_w = np.log1p(counts_u[nz])
+    pool_anchors = [tr_set.unique_anchors[int(i)] for i in nz]
+    pool_orig_ids = nz.tolist()
+
+    # Per-anchor signed-log1p median & IQR strictly on tr (label-free scale guard)
+    anchor_vals: dict[int, list[float]] = {}
+    for aid_v, val_v in zip(tr_set.anchor_ids.tolist(), tr_set.values.tolist()):
+        if math.isfinite(val_v):
+            anchor_vals.setdefault(aid_v, []).append(_slog1p(val_v))
+
+    if pool_w.size > max_pool:
+        n_top = min(max_pool // 2, pool_w.size)
+        order_sup = sorted(
+            range(pool_w.size),
+            key=lambda i: (-round(float(pool_w[i]), 9), pool_anchors[i]),
+        )
+        top_set = set(order_sup[:n_top])
+        rem = [i for i in range(pool_w.size) if i not in top_set]
+        n_rem = max_pool - n_top
+        if len(rem) > n_rem:
+            take_r = np.linspace(0, len(rem) - 1, num=n_rem, dtype=np.int64)
+            rem = [rem[int(j)] for j in take_r]
+        sel = sorted(list(top_set) + rem)
+        pool_embs = pool_embs[sel]
+        pool_w = pool_w[sel]
+        pool_anchors = [pool_anchors[i] for i in sel]
+        pool_orig_ids = [pool_orig_ids[i] for i in sel]
+
+    pool_fams = [a[2] for a in pool_anchors]
+    anchor_slog_meds = np.zeros(len(pool_orig_ids), dtype=np.float64)
+    anchor_slog_iqrs = np.full(len(pool_orig_ids), 0.25, dtype=np.float64)
+    for pi, oid in enumerate(pool_orig_ids):
+        vs = anchor_vals.get(oid)
+        if vs:
+            sv = np.sort(np.asarray(vs, dtype=np.float64))
+            anchor_slog_meds[pi] = float(np.median(sv))
+            q25, q75 = np.percentile(sv, [25.0, 75.0])
+            anchor_slog_iqrs[pi] = max(float(q75 - q25), 0.25)
+
+    k_num = min(int(max_clusters), pool_embs.shape[0])
+    tcent = _fit_typed_spherical_kmeans_np(
+        pool_embs,
+        pool_fams,
+        anchor_slog_meds,
+        anchor_slog_iqrs,
+        k_num,
+        weights=pool_w,
+        n_iter=n_iter,
+        seed_stop_sim=max(float(sim_threshold), 0.80),
+        merge_sim=max(float(sim_threshold), 0.72),
+    )
+    if tcent.embs.shape[0] == 0:
+        return empty
+
+    # Route tr mentions strictly to typed tr centroids; filter sparse & constant clusters on tr ONLY
+    agg_tr = _route_and_collect_mentions(tr_set, tcent, sim_threshold=sim_threshold)
+    min_patients = min(8, max(3, int(0.03 * n_tr)))
+    min_multi_patients = max(8, int(0.05 * n_tr))
+
+    obs_counts_tr = np.sum(np.isfinite(agg_tr.last_raw), axis=0)
+    multi_counts_tr = np.sum(agg_tr.distinct_days >= 2, axis=0)
+
+    sims_pool = pool_embs @ tcent.embs.T
+    raw_labels: list[str] = []
+    for ci in range(tcent.embs.shape[0]):
+        sc = sims_pool[:, ci] * pool_w
+        best_p = int(np.argmax(np.round(sc, 12)))
+        tpl, s_i, ufam = pool_anchors[best_p]
+        raw_labels.append(f"{tpl[:60]}[#{s_i}:{ufam}]")
+
+    cand_clusters: list[int] = []
+    for ci in range(tcent.embs.shape[0]):
+        if int(obs_counts_tr[ci]) < min_patients:
+            continue
+        vals_fin = agg_tr.last_raw[np.isfinite(agg_tr.last_raw[:, ci]), ci]
+        if vals_fin.size < 2 or float(np.std(vals_fin)) <= 1e-12:
+            continue
+        cand_clusters.append(ci)
+
+    if not cand_clusters:
+        return empty
+
+    cand_clusters.sort(key=lambda ci: (-int(obs_counts_tr[ci]), raw_labels[ci], ci))
+
+    kept_bounds: list[tuple[float, float, bool]] = []
+    kept_multi: list[bool] = []
+    kept_labels: list[str] = []
+    kept_fams: list[str] = []
+    cov_rates: list[float] = []
+    for ci in cand_clusters:
+        vals_fin = np.sort(agg_tr.last_raw[np.isfinite(agg_tr.last_raw[:, ci]), ci])
+        q01, q50, q99 = np.percentile(vals_fin, [1.0, 50.0, 99.0])
+        span = float(q99 - q01)
+        if span > 1e-8:
+            pad = 0.5 * span
+            lo, hi = float(q01) - pad, float(q99) + pad
+        else:
+            lo, hi = float(vals_fin[0]), float(vals_fin[-1])
+        use_log1p = bool(
+            float(q01) >= 0.0
+            and float(q99) > 50.0
+            and (float(q99) - float(q50)) > 10.0 * max(float(q50) - float(q01), 1e-3)
+        )
+        kept_bounds.append((lo, hi, use_log1p))
+        kept_multi.append(bool(int(multi_counts_tr[ci]) >= min_multi_patients))
+        kept_labels.append(raw_labels[ci])
+        kept_fams.append(tcent.unit_families[ci])
+        cov_rates.append(float(obs_counts_tr[ci]) / float(max(n_tr, 1)))
+
+    # Route va & q mentions independently against frozen typed tr centroids
+    agg_va = _route_and_collect_mentions(va_set, tcent, sim_threshold=sim_threshold)
+    agg_q = _route_and_collect_mentions(q_mentions, tcent, sim_threshold=sim_threshold)
+
+    V_tr, C_tr = _extract_split_matrices(agg_tr, cand_clusters, kept_multi, kept_bounds)
+    V_va, C_va = _extract_split_matrices(agg_va, cand_clusters, kept_multi, kept_bounds)
+    V_q, C_q = _extract_split_matrices(agg_q, cand_clusters, kept_multi, kept_bounds)
+
+    raw_val_names: list[str] = []
+    raw_cad_names: list[str] = []
+    for j, is_m in enumerate(kept_multi):
+        raw_val_names.append(f"num_km__c{j:02d}__last")
+        if is_m:
+            raw_val_names.extend(
+                (
+                    f"num_km__c{j:02d}__mean",
+                    f"num_km__c{j:02d}__delta",
+                    f"num_km__c{j:02d}__min",
+                    f"num_km__c{j:02d}__max",
+                )
+            )
+        raw_cad_names.extend((f"num_km_cad__c{j:02d}__missing", f"num_km_cad__c{j:02d}__count"))
+
+    val_scaler = _FoldNumericScaler(clip_value=10.0)
+    Z_tr = val_scaler.fit_transform(V_tr)
+    Z_va = val_scaler.transform(V_va)
+    Z_q = val_scaler.transform(V_q)
+    val_names = [nm for nm, k_flag in zip(raw_val_names, val_scaler.keep_mask) if k_flag]
+
+    cad_scaler = _FoldNumericScaler(clip_value=10.0)
+    cad_tr = cad_scaler.fit_transform(C_tr)
+    cad_va = cad_scaler.transform(C_va)
+    cad_q = cad_scaler.transform(C_q)
+    cad_names = [nm for nm, k_flag in zip(raw_cad_names, cad_scaler.keep_mask) if k_flag]
+
+    # Strictly tr-only collinearity deduplication (internal + vs lexical text_numeric)
+    if Z_tr.shape[1] > 0:
+        keep_cols: list[int] = []
+        Z_norm = Z_tr - np.mean(Z_tr, axis=0, keepdims=True)
+        norms = np.linalg.norm(Z_norm, axis=0)
+        U_tr = np.divide(Z_norm, np.maximum(norms[None, :], 1e-12))
+
+        U_lex: np.ndarray | None = None
+        if lexical_num_tr is not None and lexical_num_tr.shape[0] == n_tr and lexical_num_tr.shape[1] > 0:
+            L_f = np.asarray(lexical_num_tr, dtype=np.float64)
+            L_f = np.where(np.isfinite(L_f), L_f, 0.0)
+            L_c = L_f - np.mean(L_f, axis=0, keepdims=True)
+            L_n = np.linalg.norm(L_c, axis=0)
+            valid_l = L_n > 1e-8
+            if np.any(valid_l):
+                U_lex = L_c[:, valid_l] / L_n[None, valid_l]
+
+        for j in range(Z_tr.shape[1]):
+            if norms[j] <= 1e-8:
+                continue
+            uj = U_tr[:, j]
+            if U_lex is not None:
+                max_lex_r = float(np.max(np.abs(U_lex.T @ uj)))
+                if max_lex_r > lexical_dedup_corr:
+                    continue
+            if keep_cols:
+                max_int_r = float(np.max(np.abs(U_tr[:, keep_cols].T @ uj)))
+                if max_int_r > internal_dedup_corr:
+                    continue
+            keep_cols.append(j)
+
+        if keep_cols:
+            Z_tr = np.ascontiguousarray(Z_tr[:, keep_cols], dtype=np.float64)
+            Z_va = np.ascontiguousarray(Z_va[:, keep_cols], dtype=np.float64)
+            Z_q = np.ascontiguousarray(Z_q[:, keep_cols], dtype=np.float64)
+            val_names = [val_names[j] for j in keep_cols]
+        else:
+            Z_tr = np.zeros((n_tr, 0), dtype=np.float64)
+            Z_va = np.zeros((n_va, 0), dtype=np.float64)
+            Z_q = np.zeros((n_q, 0), dtype=np.float64)
+            val_names = []
+
+    return FoldNumKMResult(
+        Z_tr=Z_tr,
+        Z_va=Z_va,
+        Z_q=Z_q,
+        val_names=val_names,
+        cad_tr=cad_tr,
+        cad_va=cad_va,
+        cad_q=cad_q,
+        cad_names=cad_names,
+        n_clusters_kept=len(cand_clusters),
+        mean_coverage=float(np.mean(cov_rates)) if cov_rates else 0.0,
+        cluster_labels=kept_labels,
+        cluster_unit_families=kept_fams,
+    )
+
+
+__all__ = [
+    "DEFAULT_CLINICAL_ENCODER_PATH",
+    "EncodedMentionSet",
+    "FoldNumKMResult",
+    "HTR_NUMBER_MAX_VALUE",
+    "HTR_NUMBER_PATTERN",
+    "NeuralNumericMentionEncoder",
+    "NumericStudyCache",
+    "PREPROCESSING_VERSION",
+    "RawPatientMention",
+    "TEXT_NUM_NEURAL_BLOCK_NAME",
+    "canonicalize_note_units_text",
+    "canonicalize_study_notes_units",
+    "clear_global_numeric_cache",
+    "compute_encoder_weights_sha256",
+    "compute_tokenizer_sha256",
+    "extract_masked_clause_mentions",
+    "extract_masked_clause_mentions_with_units",
+    "fit_transform_fold_num_km",
+    "global_numeric_cache_stats",
+    "parse_patient_numeric_mentions",
+]
