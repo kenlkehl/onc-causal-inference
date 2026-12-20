@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Learning one hidden patient characteristic</title>
+<style>
+:root{color-scheme:light;--paper:#fbfaf5;--ink:#182c33;--dim:#475b62;--teal:#006c66;--rust:#9c4624;--hair:#d2dbd6;--tint:#edf4ef}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.55 ui-sans-serif,system-ui,sans-serif}main{max-width:1140px;padding:26px 34px 48px;margin:auto}
+a{color:var(--teal);text-underline-offset:3px}h1,h2,p,figure{margin:0}h1,h2{font:normal 43px/1.12 Georgia,serif;letter-spacing:-.025em}h1{max-width:800px;margin:21px 0 12px}h2{font-size:25px;margin-bottom:9px}header{display:flex;justify-content:space-between;align-items:baseline;gap:6px 20px;flex-wrap:wrap;padding-bottom:12px;border-bottom:1px solid var(--hair);font-size:14px}
+.kicker{color:var(--dim);text-transform:uppercase;font-size:12px;letter-spacing:.13em;font-weight:700}.intro{max-width:88ch;color:var(--dim)}
+.panel{display:grid;grid-template-columns:255px minmax(0,1fr);border-block:1px solid var(--hair);margin:24px 0;gap:34px;padding:23px 0 25px}
+.options{border-right:1px solid var(--hair);padding-right:25px;min-width:0}label{display:block;margin-top:12px;font-weight:600;font-size:14px}
+input,select,button{font:inherit;color:inherit;font-size:15px;border:1px solid #9ba9a9;padding:7px 9px;background:white;border-radius:5px;min-width:0}
+input[type=number],select{width:100%;margin-top:4px}input[type=range]{width:100%;accent-color:var(--teal);padding:0;margin:10px 0 0}button{cursor:pointer;background:transparent;border-color:#6d9588;color:var(--teal);font-weight:600;font-size:13px;padding:6px 10px}button:hover{background:var(--tint)}:focus-visible{outline:3px solid var(--rust);outline-offset:2px}
+.row{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.row h2{margin:0;font-size:23px}.note{font-size:13px;color:var(--dim);line-height:1.45}
+.body{min-width:0}.headline{display:flex;align-items:center;gap:18px;min-height:85px}.headline strong{display:block;white-space:nowrap;font-size:52px;line-height:1.05;letter-spacing:-.05em;font-weight:600;color:var(--teal);font-variant-numeric:tabular-nums}.headline p{font-size:16px;max-width:440px}
+.legend{font-size:13px;display:flex;gap:5px 20px;flex-wrap:wrap}.legend span{display:flex;align-items:center;gap:6px}
+.legend span:before{content:"";width:23px;display:inline-block;border-top:3px solid var(--teal)}.legend span+span:before{border-color:var(--rust);border-top-style:dashed}
+svg{display:block;width:100%;margin:4px 0;overflow:visible}
+caption{text-align:left;font-size:14px;color:var(--dim)}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;font-size:14px;margin:12px 0 10px}
+th,td{text-align:right;border-bottom:1px solid var(--hair);padding:7px 4px}th{text-align:left;font-weight:600}td{width:19%}thead th:not(:first-child){text-align:right}
+tbody tr:first-child{background:var(--tint);color:#154d44}
+.explain{display:grid;grid-template-columns:1fr 1fr;gap:40px}.explain p{max-width:65ch;font-size:15px;margin:7px 0 12px}
+footer{margin-top:18px;border-top:1px solid var(--hair);padding:14px 0;color:var(--dim);font-size:14px}
+@media(max-width:800px){main{padding:21px}.panel{grid-template-columns:1fr;gap:19px;margin:20px 0;padding:19px 0}.options{border-right:none;padding:0}.inputs{display:grid;grid-template-columns:1fr 1fr;gap:0 16px}.inputs>div{min-width:0}label{margin-top:13px}.explain{grid-template-columns:1fr;gap:15px}h1{font-size:35px}}
+@media(max-width:520px){main{padding:16px}.kicker{font-size:10px}h1{font-size:30px}.intro{font-size:15px}h2{font-size:23px}.headline{display:block;margin-bottom:14px}.headline strong{font-size:43px;margin:0 0 6px}.headline p{font-size:15px}table{font-size:13px}td{width:22%}input,select{font-size:14px;padding:7px 4px}.inputs{gap:0 10px}.legend{gap:4px 14px}header a{font-size:13px}label{font-size:13px}}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<header><span class="kicker">Oncology causal inference &nbsp; / &nbsp; Theory</span><a href="pfn_unknown_direction_2026-12-20.md">Read the derivation ↗</a></header>
+<h1>How well can a study recover differences in treatment benefit?</h1>
+<p class="intro">Imagine one important trait spread across many features of a chart. We give the model the other factors and the form of the treatment effect. How much of the variation between patients could it recover from a randomized study?</p>
+<div class="panel">
+<form class="options" onsubmit="return false">
+<div class="row"><h2>Study design</h2><button id="reset" type="button">Reset</button></div>
+<div class="inputs">
+<div><label for="ot">Outcome</label>
+<select id="ot"><option value="binary">Binary</option><option value="continuous">Continuous</option><option value="rmst">Restricted time</option></select></div>
+<div id="extra"><label for="setting" id="settingTitle">Event rate</label><select id="setting"></select></div>
+<div><label for="size">Context patients</label><input id="size" type="number" value="20000" min="100" max="1000000" step="any"><input id="slide" type="range" aria-label="Logarithmic patient count" min="2" max="6" step="0.001" value="4.30103"></div>
+<div><label for="width">Unknown dimensions</label><input id="width" type="number" min="2" max="5000" value="500"></div>
+<div><label for="spread">SD of true effects</label><select id="spread"></select></div>
+<div><label for="retained">Trait variance recorded</label>
+<select id="retained"><option value="1">100% · clean</option><option value=".8">80%</option><option value=".6">60%</option><option value=".3">30%</option><option value=".1">10%</option></select></div>
+</div>
+<p class="note" id="units" style="margin-top:14px"></p>
+</form>
+<section class="body">
+<div class="headline" aria-live="polite"><strong id="top"></strong><p id="msg"></p></div>
+<figure><div class="legend"><span id="which"></span><span id="other"></span></div>
+<svg id="plot" role="img" aria-label="Upper limit on recoverable treatment-effect variation as study size rises"></svg>
+<figcaption class="note">Both lines are upper bounds averaged over possible orientations. The horizontal axis uses equal spacing for each tenfold increase in study size.</figcaption></figure>
+<table aria-label="Predicted limits and linear rule">
+<thead><tr><th scope="col" id="ntitle"></th><th scope="col" id="first"></th><th scope="col" id="last"></th></tr></thead>
+<tbody>
+<tr><th scope="row">Upper bound</th><td id="c1"></td><td id="c2"></td></tr>
+<tr><th scope="row">Fixed linear rule</th><td id="l1"></td><td id="l2"></td></tr>
+<tr><th scope="row">Minimum patients for 50%*</th><td id="s1"></td><td id="s2"></td></tr>
+</tbody></table>
+<p class="note">* A necessary condition under these assumptions. Actual studies can require more. A dash means no finite study size is enough.</p>
+</section>
+</div>
+<div class="explain">
+<section><h2>What the percentage means</h2>
+<p>Compare a model’s patient-specific differences in benefit with assigning everyone the same treatment effect. A gain of 50% cuts mean squared error in that variation by half, after removing the mean. It says nothing about the accuracy of the average benefit.</p>
+<p id="loss"></p>
+</section>
+<section><h2>Why the dimensions matter</h2>
+<p>In this example a patient’s features are independent standard normal variables. The hidden trait is a weighted sum of these features before measurement error. The direction is drawn uniformly. When prior knowledge narrows the search, fewer dimensions remain unknown. The model can know the identities of one or two other factors interacting with it. Learning those too can be harder.</p>
+<p>The fixed linear rule uses an ideal scale chosen for the example. Its expected gain is achievable with that information. The gap to the upper bound shows how much a more flexible model could still gain in this problem.</p>
+</section>
+</div>
+<footer>This illustration uses a mathematical model. It cannot size a clinical study or establish performance on real charts. <a href="pfn_reader_evidence.html">Explore the simulated record studies</a></footer>
+</main>
+<script>
+"use strict";
+const laws=__LAWS__;
+const el=id=>document.getElementById(id);
+const fmt=x=>Math.round(x).toLocaleString("en-US");
+const pct=f=>f>0&&f<.00005?"<0.01%":(100*f).toFixed(2)+"%";
+const clamp=(x,a,b)=>Math.max(a,Math.min(b,Math.round(x)));
+function options(id, pairs,i) {
+ const select=el(id);select.replaceChildren();
+ for(const [v,label] of pairs){const o=document.createElement("option");o.value=v;o.textContent=label;select.append(o)}
+ select.selectedIndex=i;
+}
+function fields(){
+ const ot=el("ot").value;
+ el("extra").hidden=ot==="continuous";
+ el("settingTitle").textContent=ot==="rmst"?"Complete follow-up":"Average event rate";
+ options("setting",ot==="rmst"?[[1,"100%"],[.7,"70%"],[.4,"40%"]]:[[.5,"50%"],[.2,"20%"]],ot==="rmst"?1:0);
+ const unit=ot==="binary"?" pp":ot==="continuous"?" SD":"% of horizon";
+ options("spread",[.025,.05,.10,.15,.20].map(v=>[ot==="continuous"?3*v:v,Number((v*(ot==="continuous"?3:100)).toFixed(3))+unit]),1);
+ el("units").textContent=ot==="binary"?"Effect size is the standard deviation of risk differences in percentage points.":ot==="continuous"?"Effect size is in standard deviations of the outcome noise.":"Events occur at 20% of the horizon or after it. Early censoring is random. Effect size is in percent of the horizon.";
+}
+function bound(t,n,d){
+ const a=t.spread*t.spread,c=t.linear*t.linear;
+ return (t.available-c*(d-1)/(d-1+n*t.info))/a;
+}
+function fixed(t,n,d){
+ const a=t.spread*t.spread,c=t.linear*t.linear;
+ return n*c*c/(a*(4*(d*t.variance+t.excess)+(n-1)*c));
+}
+function minimum(t,d){
+ const gap=t.available-.5*t.spread*t.spread;
+ if(gap<=1e-14)return "—";
+ return fmt(Math.ceil(Math.max(0,(d-1)*(t.linear*t.linear/gap-1)/t.info)));
+}
+function graph(t,n,d,e){
+ const svg=el("plot"), w=Math.max(280,Math.floor(svg.getBoundingClientRect().width)),h=w<500?225:260;
+ svg.replaceChildren();svg.setAttribute("viewBox","0 0 "+w+" "+h);
+ function add(key,attrs,text){
+  const shape=document.createElementNS("http://www.w3.org/2000/svg",key);
+  for(const [k,v] of Object.entries(attrs))shape.setAttribute(k,v);
+  if(text!==undefined)shape.textContent=text;
+  svg.append(shape);
+ }
+ function label(x,y,text,anchor="middle",color="#485e64"){
+  add("text",{x,y,"font-size":12,"text-anchor":anchor,fill:color},text)
+ }
+ const left=45,right=w-18,top=22,base=h-32,xx=z=>left+(right-left)*(z-2)/4,yy=v=>base-v*(base-top);
+ for(const v of [0,.25,.5,.75,1]){
+  const y=yy(v);
+  add("line",{x1:left,x2:right,y1:y,y2:y,stroke:"#d7dfdc"});
+  label(left-8,y+4,Math.round(v*100)+"%","end");
+ }
+ for(let j=0;j<=4;j++)label(xx(j+2),base+20,["100","1k","10k","100k","1M"][j]);
+ const current=xx(Math.log10(n));
+ add("line",{x1:current,x2:current,y1:top,y2:base,stroke:"#708385","stroke-dasharray":"2 3"});
+ label(Math.min(right-21,Math.max(left+25,current)),14,fmt(n),"middle","#1a3e44");
+ for(const [m,color,dash] of [[e,"#9c4624","7 5"],[d,"#006c66","none"]]){
+   const points=Array.from({length:181},(_,i)=>{const l=2+4*i/180;return xx(l)+","+yy(bound(t,10**l,m))}).join(" ");
+   add("polyline",{points,fill:"none",stroke:color,"stroke-width":2.7,"stroke-dasharray":dash});
+   add("circle",{cx:current,cy:yy(bound(t,n,m)),r:5,stroke:"#fbfaf5","stroke-width":1.5,fill:color});
+ }
+}
+function refresh(){
+ const ot=el("ot").value,extra=Number(el("setting").value),rho=Number(el("retained").value);
+ const n=clamp(Number(el("size").value),100,1e6),p=clamp(Number(el("width").value),2,5000),alt=p>20?20:500;
+ const t=laws.find(r=>r.ot===ot&&Math.abs(r.spread-Number(el("spread").value))<1e-9&&r.retained===rho&&(ot==="continuous"||(ot==="binary"?r.incidence:r.observed)===extra));
+ if(!t)throw Error("missing input");
+ const gain=bound(t,n,p),remaining=Math.min(1,t.available/(t.spread*t.spread));
+ el("top").textContent=pct(gain);
+ el("msg").textContent="is an upper bound on the share of variation a model could recover with "+fmt(n)+" patients and "+fmt(p)+" unknown dimensions.";
+ el("which").textContent=fmt(p)+" dimensions";el("other").textContent=fmt(alt)+" dimensions";
+ el("ntitle").textContent=fmt(n)+" patients";el("first").textContent=fmt(p)+" dims";el("last").textContent=fmt(alt)+" dims";
+ for(const [v,i] of [[p,1],[alt,2]]){
+  el("c"+i).textContent=pct(bound(t,n,v));el("l"+i).textContent=pct(fixed(t,n,v));el("s"+i).textContent=minimum(t,v)
+ }
+ const known=(1-remaining)<.00005?"The chart preserves all the information in the trait.":"Even with its exact direction, this representation preserves only "+pct(remaining)+" of treatment-effect variation.";
+ el("loss").textContent=known+" With "+fmt(n)+" patients, uncertainty about the direction costs at least "+(100*(remaining-gain)).toFixed(2)+" percentage points of potential gain.";
+ graph(t,n,p,alt);
+}
+el("ot").onchange=()=>{fields();refresh()};
+for(const id of ["setting","spread","retained"])el(id).onchange=refresh;
+for(const id of ["size","width"]){
+ el(id).oninput=()=>{if(id==="size")el("slide").value=Math.log10(clamp(el(id).value,100,1e6));refresh()};
+ el(id).onchange=()=>{el(id).value=clamp(el(id).value,Number(el(id).min),Number(el(id).max));refresh()};
+}
+el("slide").oninput=()=>{el("size").value=Math.round(10**Number(el("slide").value));refresh()};
+function reset(){el("ot").value="binary";fields();el("size").value=20000;el("width").value=500;el("retained").value="1";el("slide").value=Math.log10(20000);refresh()}
+el("reset").onclick=reset;
+window.addEventListener("resize",refresh);
+reset();
+</script>
+</body>
+</html>

@@ -38,6 +38,7 @@ DASHBOARD = {
     "calibrated_reader/summary": "overall",
 }
 EXTRA = {
+    "direction_sizes": "laws limits observations",
     "study_mix": "changes families",
     "evaluation/summary": "coverage paired strength detail paired_policy censor draws",
     "evaluation/summary/profiles": "all variation type assignment population",
@@ -206,6 +207,8 @@ SENSITIVE = {
     "tokens",
 }
 README = """# Synthetic reader study results
+
+The direction_sizes tables contain theoretical and simulated examples for one relevant direction hidden in a continuous representation. Laws gives the distributional constants. Limits gives a ceiling (upper), a linear benchmark with the population scale supplied (fixed) and the minimum sample size permitted by the ceiling for recovering half the variation. A blank means no finite size qualifies. Observations gives mean gain (estimate) and its simulation standard error (se) for the scale estimated from factual responses. Gains are fractions. See pfn_unknown_direction_2026-12-20.md.
 
 The visit_shapes tables compare four smooth time summaries (curve) and eight continuous visit percentiles (rank). Half and rankhalf average the corresponding prediction with the original reader. The numeric_transfer tables compare prediction of paired records from notes with amounts (amount), without amounts (masked) and the reader trained using historical responses (text_curve). Distribution denotes uncorrected frequency summaries of the value and date. See pfn_visit_transfer_2026-12-20.md and pfn_pairing_transfer_2026-12-20.md.
 
