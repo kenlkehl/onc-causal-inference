@@ -36,10 +36,12 @@ DASHBOARD = {
     "calibrated_reader/summary": "overall",
 }
 EXTRA = {
+    "study_mix": "changes families",
     "evaluation/summary": "coverage paired strength detail paired_policy censor draws",
     "evaluation/summary/profiles": "all variation type assignment population",
     "evaluation/summary/combination": "overall law constant policy cohort omit",
     "evaluation/summary/selection": "overall law cohort censor omit",
+    "evaluation/summary/order": "overall population law policy strength variation",
     "evaluation/replicate/summary": (
         "overall cohort policy mechanism strength source design omissions support "
         "followup_overall followup_policy followup_cohort followup_source followup_case followup_layers"
@@ -47,7 +49,7 @@ EXTRA = {
     "transport/summary": "order changes",
     "pathway/summary": "family family_policy size omit probes conditions",
     "discovered/paired": "overall law family cohort policy size omit probes recognition",
-    "large_binary/paired": "overall by_order signal allocation omitted",
+    "large_binary/paired": "overall by_order signal allocation omitted replicates",
     "support/summary": "cohort law omit",
     "coverage_cases/summary": "cohort law omit",
     "sensitivity": "mechanism omit population gates",
@@ -66,11 +68,40 @@ EXTRA = {
     "risk_formula/summary": "conditions overall law panel cohort strength detailed sample sample_law assignment omit",
     "risk_clinical/summary": "conditions overall law panel cohort strength detailed sample sample_law assignment omit",
     "language": "diagnostics",
+    "products": "site averages",
+    "degree": "draws summary",
+    "sequence/recovery": "site averages",
+    "lagged/summary": "coverage overall site law policy size shared censor variation omit",
+    "sequence/summary": "overall cohort family law policy size omit agreement",
+    "jitter/summary": "overall cohort family law policy size omit events counts",
+    "jitter_common/summary": "overall cohort family law policy size omit events counts",
     "language/summary": BASIC,
+    "hidden_dates/summary": BASIC,
+    "temporal_sources/summary": "overall cohort family law policy size omit probes numerics",
+    "transport_paths/summary": "coverage weights overall setting site law policy censor balanced paired",
+    "transport_paths/rank_trial": "resolution overall setting variation policy law coverage",
     "language/occupancy/summary": BASIC,
     "environment/summary": BASIC,
+    "person/fit": "factual",
+    "person/summary": "overall by_variation panel_weighted case_weighted constant sample omit",
+    "edits/summary": BASIC,
+    "paired_numbers/summary": BASIC,
+    "differences/trial/summary": BASIC,
+    "differences/paired/summary": BASIC,
+    "rotation/scores": BASIC + " terms",
     "mixed_vectors/summary": "overall policy law n_law stratum size kind conditional omit alignment diagnostics",
+    "product_pilot": "mean details",
+    "selection/summary": "overall law policy conditional kind count omit details choices alignment",
+    "clinical_adjust/summary": "overall policy conditional population omit details inventory activation randomized",
     "overlap": "counts earlier",
+    **{
+        f"group_{panel}/summary": (
+            "overall coverage scale factors assignment case setting site controls category all information"
+        )
+        for panel in ("vectors", "clinical")
+    },
+    "replay/quarter": "features overall",
+    "replay/whole": "features overall precision",
     **{
         k: BASIC
         for k in (
@@ -108,7 +139,12 @@ PROBES = (
     "anonymous/probes",
     "excluded/probes",
     "environment/probes",
+    "edits/summary",
+    "paired_numbers/summary",
+    "differences/trial/summary",
+    "differences/paired/summary",
     "language/probes",
+    "hidden_dates/summary",
     "language/occupancy/probes",
 )
 MEASURES = ("mse", "bias", "pvar", "var", "cov", "calsq", "cmse", "ave")
@@ -145,16 +181,28 @@ SENSITIVE = {
 }
 README = """# Synthetic reader study results
 
+The study_mix tables use the two kidney and melanoma samples on common follow-up support. Families contains mean squared errors on each independent draw. Changes transfers a fraction of the study mix to make a method comparison least favorable on one draw (opt), then evaluates the same weights on the other draw (check). The tie column is the smallest reallocation that removes a reduction in error. Empty tie means no family can reverse it.
+
 This package contains tables of aggregate results for simulated clinical studies. All included patient populations are from the unsealed synthetic training corpus or separate statistical simulations. No patient-level data, model parameters or documents are included.
 
 ## Main comparisons
 
 * Start with evaluation/summary/eligible/overall.csv and paired.csv for the kidney and melanoma cohorts. The parent directory combines all three populations. Many people in the ovarian cohort were in an earlier exploratory study. See overlap/earlier.csv. The two prespecified choices and their rationale are in evaluation/plan.json. The reference names are explained in evaluation/labels.json. The other built-in references are unadjusted arm means, eight routine fields, both trained modalities plus these fields and all documented measurements.
 * In evaluation/summary, draws describes each condition and coverage counts supported outcomes. The size column in this comparison indicates the strength class of the simulated effect. The law, strength, site and assignment tables break down the primary comparisons. Policy comparisons restricted to matched supported scenarios appear in paired_policy. The subfolders contain model combination comparisons, calibration profiles and a separate diagnostic of sensitivity to treatment selection.
+* The order tables in evaluation/summary/eligible/order give scores of the ordering of patients and increasingly optimistic bounds on correction of prediction scale. They use the true conditional means after all forecasting was finished. A gain of zero corresponds to predicting no variation. The columns pairs, fifth and half compare how well predictions rank people with the ranking using the true values.
 * Each row of evaluation/study_scores.csv is one fitted method in one study. No row is a patient. The five fields ot, cohort, law, repeat and policy identify a study. Cases under two policies share the patient sample and true means. Use paired comparisons.
 * evaluation/replicate covers a second independent draw of the treatments and outcomes for the same patients. Compare method and channel within endpoint. The c, t and d channels refer to arm zero, arm one and the treatment contrast. The fraction columns estimate how much squared error depends on sampling the treatments and outcomes. Sampling error can put an estimate above one. The supplementary followup files compare methods for handling loss to follow-up in the second study.
 * transport contains between-cohort comparisons. The 22 underlying cohorts are grouped by six cancer families. The external rows score new cohorts. The development and exploratory comparisons reuse the same patients in multiple simulations. Do not pool studies across tables.
 * width15, dev6, whole, order, pretreatment, exposure and cross_plan cover numerical content, reader training and how to present learned features. pathway, discovered and tree cover raw time courses and inferred measurement types. large_binary and pooled compare context sizes. geometry, axes and mixed_vectors use separate statistical simulations of anonymous features. anonymous examines representations learned without treatment supervision. excluded removes certain types of measurements from the historical response simulator.
+* paired_numbers and hidden_dates compare two ways of pretraining from pretreatment records alone. temporal_sources compares these with historical trial supervision on the same 252 longitudinal treatment conditions. The dates and paired versions include separate amount-hidden controls. None of the readers was given the measurement rules of a treatment study. The amounts themselves could also occur in ordinary prose.
+* edits examines changes to groups of text. differences uses derivatives of a neural network with respect to individual numbers. Both estimate directions from historical charts without access to the treatment questions they will be used to answer.
+* product_pilot rechecks treatment selection in three of the mixed_vectors populations. Its mean table describes retrospective changes in ATE before bounding patient predictions. selection/summary uses twelve new simulations to test the product correction on full forecasts.
+* clinical_adjust checks the same selection rule and a split-sample alternative on learned text and on shuffled documented measurements. randomized.csv counts distinct randomized assignments.
+* jitter tests imprecision in matching numbers in historical notes to separate structured data. Its counts and events tables compare extractions with exact records. The treatment results use the same clinical studies as pathway.
+* person/fit compares changes in squared loss on a separate set of individuals with one randomized outcome each. Negative numbers indicate improvement over the original treatment estimator, or over the study adjustment for the explicit individual_vs_study comparison. The four outcomes of the optimization have training units. person/summary reports error on earlier development studies with simulated reference means. Its panel_weighted table gives the same weight to each panel within an endpoint.
+* group_vectors and group_clinical compare estimators of uncommon treatment effects. Inside and outside errors average over studies, giving each group the same study weight. Scale denotes the step in treatment response. The assignment table separates selected and randomized studies.
+* replay tests inference from raw histories in one development population. The change columns measure the RMS difference in predictions from two software paths. The reference and runtime columns measure errors against the same simulated means. The annotated protocol explains precision controls.
+* environment, variance_lab, ambiguity and oriented study the orientation of learned features. language covers features learned from counts without treatment outcomes. risk_formula and risk_clinical examine the role of the risk scale in binary studies.
 * support, coverage_cases, sensitivity and calibrated_reader compare changes in record availability. followup, support_slope, censor_stress and hybrid_followup concern time-to-event estimation. calibration and reliability concern adjustment of predictions. overlap counts records and exact text matches.
 
 ## Units and calculations
@@ -193,9 +241,61 @@ def names():
     return sorted(paths)
 
 
+RANK_HEADER = [
+    "n",
+    "amplitude",
+    "metric",
+    "repeats",
+    "true",
+    "prediction",
+    "se",
+    "empirical",
+    "average_se",
+    "average",
+    "width_half",
+    "expected_sign",
+    "positive",
+    "clear",
+    "negative",
+    "coverage",
+]
+RANK_METRICS = (
+    "rank",
+    "fifth_contrast",
+    "fifth_allocation",
+    "half_contrast",
+    "half_allocation",
+)
+
+
+def resolution(rows):
+    """Only the 45 aggregate trial summaries in the designed power example."""
+    cells = set(product((500, 4000, 20000), (0.0, 0.03, 0.12), RANK_METRICS))
+    values = []
+    for row in rows:
+        if len(row) != len(RANK_HEADER) or row[3] != "256":
+            raise ValueError("different trial grid")
+        cell = (int(row[0]), float(row[1]), row[2])
+        if cell not in cells or not all(math.isfinite(float(x)) for x in row[4:]):
+            raise ValueError("unexpected trial summary")
+        cells.remove(cell)
+        values.append(row)
+    if cells:
+        raise ValueError("missing trial cell")
+    return values
+
+
 def parse(name, rows):
     rows = iter(rows)
     first = next(rows, None)
+    if (
+        Path(name).as_posix().endswith("/rank_trial/resolution.csv")
+        and first == RANK_HEADER
+    ):
+        # This column is the expectation of a rank statistic in an artificial
+        # trial. No person-level predictions go into the archive.
+        rows = resolution(rows)
+        first = ["predicted_statistic" if k == "prediction" else k for k in first]
     if (
         not first
         or len(first) != len(set(first))

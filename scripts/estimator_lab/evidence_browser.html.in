@@ -57,6 +57,15 @@ tr.ref{background:var(--pale)}tr.sel{background:var(--water)}
 td.sep,th.sep{border-left:1px solid var(--line)}
 details{padding-top:12px}summary{cursor:pointer;color:var(--teal);font-weight:580}
 details p{margin:.6rem 0;font-size:.92rem}
+.recovery{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:18px 0 12px}
+.recovery>div{display:flex;flex-direction:column;gap:6px;font-size:.86rem;color:var(--soft);padding:12px;background:#f0f6f5;border-radius:8px}
+.recovery b{font-weight:620;font-size:1.5rem;line-height:1;color:var(--teal)}
+.resize{display:grid;grid-template-columns:1fr auto;gap:8px 20px;align-items:center;margin:22px 0 10px}
+.resize label{display:block;grid-column:1/-1;font-size:.95rem;color:var(--ink)}
+.resize output{font-size:1.12rem;color:var(--teal);font-weight:750}
+.resize input{width:100%;min-height:30px;accent-color:var(--teal);cursor:pointer}
+#whatif{margin:0 0 8px}
+@media(max-width:620px){.recovery{grid-template-columns:1fr;gap:5px}.recovery>div{display:grid;grid-template-columns:90px 1fr;align-items:center;padding:10px}.recovery b{font-size:1.18rem}.resize{gap:8px 12px}}
 #profile .row{gap:14px;margin-top:14px}#profile label{min-width:200px;flex:1}
 #decilePlot{max-width:850px;margin:0 auto}svg{display:block;width:100%;height:auto;font:13px system-ui,sans-serif}
 #plotMessage{font-size:.9rem}
@@ -118,7 +127,7 @@ footer{font-size:.88rem;display:flex;flex-wrap:wrap;justify-content:space-betwee
 </section>
 <section id="profile" hidden>
 <h2>Do larger predictions correspond to larger effects?</h2>
-<p>Group patients by predicted value within each study. Compare predictions and simulated means in each tenth of the ranking. The chart and repetition analysis always use all supported mechanisms in kidney cancer and melanoma, independent of the filter above.</p>
+<p>Group patients by predicted value within each study. Compare predictions and simulated means in each tenth of the ranking. The chart, ranking and repetition analyses always use all supported mechanisms in kidney cancer and melanoma, independent of the filter above.</p>
 <div class="row">
 <label>Reader<select id="profileMethod"></select></label>
 <label>Quantity<select id="profileTarget"><option value="d">Treatment difference</option><option value="c">Outcome under treatment 0</option><option value="t">Outcome under treatment 1</option></select></label>
@@ -133,6 +142,30 @@ footer{font-size:.88rem;display:flex;flex-wrap:wrap;justify-content:space-betwee
 <p>Points show averages of study-specific group means. Opposite errors across studies can cancel. The root mean squared gap describes the size of the individual study discrepancies. Tied values share their occupied rank range in this display.</p>
 </details>
 </section>
+<section id="ordering" hidden>
+<div class="top"><h2>Could recalibration fix the errors?</h2><a href="pfn_ranking_and_calibration_2026-12-20.md">See the calculation</a></div>
+<p id="orderInfo"></p>
+<div class="recovery" aria-live="polite">
+<div><b id="orderScore"></b>Weighted ranking score</div>
+<div><b id="orderFifth"></b>Separation of top and bottom fifths vs perfect ranking</div>
+<div><b id="orderHalf"></b>Separation of top and bottom halves vs perfect ranking</div>
+</div>
+<p class="note">The ranking score gives the most weight to pairs of people whose true outcomes or treatment effects differ most. A perfect ordering gets 100%, random ordering averages zero and reversed order gets −100%. The other two scores compare the true gap from the highest predictions to the lowest with the gap under perfect ranking. A tie at a cutoff splits the group proportionately.</p>
+<div class="resize">
+<label for="scale">Multiply each prediction’s distance from the study mean by <output id="stretch" for="scale"></output></label>
+<input id="scale" type="range" min="0" max="300" value="100" step="5">
+<button type="button" id="reset">Original scale</button>
+</div>
+<p id="whatif" class="summary" aria-live="polite"></p>
+<p class="note">The study mean stays fixed. Zero assigns that mean to every patient. This calculation uses the true variation and errors from the simulation and leaves the transformed predictions unbounded.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Recalibration bounds">
+<table>
+<thead><tr><th scope="col">Adjustment</th><th scope="col">Variation recovered</th><th scope="col">Total RMSE</th></tr></thead>
+<tbody id="orderTable"></tbody>
+</table>
+</div>
+<p class="note">Only the first row uses the model’s original output. The last three rows give the best possible fits on the very patients being scored, with their true values known. They show how much error could remain even after fixing the scale, holding study means fixed. The final fit can merge ranks but cannot reverse them.</p>
+</section>
 <section id="variation" hidden>
 <div class="top"><h2>What if the same study were repeated?</h2><a href="pfn_repeated_trials_2026-12-20.md">How this works</a></div>
 <p id="repeatInfo"></p>
@@ -140,6 +173,22 @@ footer{font-size:.88rem;display:flex;flex-wrap:wrap;justify-content:space-betwee
 <div class="scroll" tabindex="0" role="region" aria-label="Replication error">
 <table><thead><tr><th scope="col">Prediction</th><th scope="col">Total RMSE</th><th scope="col">Variable share of MSE</th><th scope="col">Persistent share of MSE</th></tr></thead><tbody id="repeatTable"></tbody></table></div>
 <p class="note">The percentages split the mean squared error before taking the square root. Persistent error can reflect incomplete measurements, confounding, model limitations or the patients in this particular study. These are estimates from two draws. Sampling noise can give a negative estimate of the persistent part. A dash indicates negligible total error.</p>
+</section>
+<section id="mixBox" hidden>
+<div class="top"><h2>Could the study mix change the conclusion?</h2><a href="pfn_study_mix_2026-12-20.md">See the calculation</a></div>
+<p>This separate comparison uses all supported kidney and melanoma studies in both draws. Reassign some studies to the mechanism that makes the comparison model look least favorable on the first draw. Use the same weights when checking it on the second draw. Each error has its own worst mix.</p>
+<div class="row">
+<label for="mixPair">Comparison
+<select id="mixPair"></select></label>
+<label for="mixBudget">Share that can change
+<select id="mixBudget"><option value="0">Original mix</option><option value="10">10%</option><option value="25" selected>25%</option><option value="50">50%</option><option value="100">No limit</option></select></label>
+</div>
+<p id="mixWhich"></p>
+<div class="scroll" tabindex="0" role="region" aria-label="Tests on altered mixtures">
+<table><thead><tr><th scope="col">Error</th><th scope="col">Original gap</th><th scope="col">Reweighted gap</th><th scope="col">Second draw</th><th scope="col">Share to tie</th></tr></thead><tbody id="mixRows"></tbody></table>
+</div>
+<p id="mixNote" aria-live="polite" class="summary"></p>
+<p class="note">A positive gap means the comparison lowers RMSE. The first two gaps use the same draw. The third repeats the reweighted comparison on new assignments and outcomes for the same patients. The last column gives the smallest shift that removes an advantage on the first draw. Zero means no initial advantage. The result describes these simulations alone.</p>
 </section>
 <footer><p>Unsealed synthetic data only. These comparisons do not validate a treatment recommendation.</p><button type="button" id="export">Save this table as CSV</button></footer>
 </main>
@@ -197,6 +246,7 @@ function options(id,pairs,key){
  x.value=key;
 }
 function describe(k){
+ if(study.terms?.[k])return study.terms[k];
  if(k==="all")return study.profiles?"Kidney and melanoma · All supported":labels.all;
  const [group,value]=k.split("=");
  const clean=value.replace(/_q0?(\d+)$/," · $1").replaceAll("_"," ");
@@ -260,6 +310,31 @@ function render(){
    calibration.append(slope);
  }
  drawProfile();
+ drawMix();
+}
+function drawMix(){
+ const box=get("mixBox");box.hidden=!study.mix;
+ if(!study.mix)return;
+ if(!get("mixPair").options.length){
+   options("mixPair",Object.fromEntries(study.mix.map(r=>[r.id,r.description])),study.mix[0].id);
+ }
+ const item=study.mix.find(r=>r.id===get("mixPair").value);
+ const outcome=get("outcome").value,cap=get("mixBudget").value;
+ const rows=item.values[outcome],digits=outcome==="continuous"?4:3;
+ get("mixWhich").textContent="Reference is "+study.methods[item.before]+". Comparison is "+study.methods[item.after]+". Gaps use "+units[outcome]+".";
+ const target=get("mixRows");target.replaceChildren();
+ const gap=(v,i)=>v[i]-v[i+1];
+ for(const [k,title] of Object.entries({cate:"CATE",ate:"ATE",centered:"Centered effect",arm0:"Arm 0",arm1:"Arm 1"})){
+   const r=el("tr"),head=el("th",title);head.scope="row";r.append(head);
+   const v=rows[k][cap],original=rows[k]["0"];
+   for(const val of [gap(original,0),gap(v,0),gap(v,2)]){
+     const text=number(val,digits,true);
+     r.append(el("td",text,text.startsWith("+")?"better":text.startsWith("−")?"worse":""));
+   }
+   r.append(el("td",v[4]==null?"Never":number(v[4]*100,1)+"%"));target.append(r);
+ }
+ const worst=rows.cate[cap][5];
+ get("mixNote").textContent="For CATE, the least favorable family on the first draw was “"+(labels[worst]??worst)+"”. The mix is chosen by comparing squared errors.";
 }
 function svg(tag,attrs,text){
  const n=document.createElementNS("http://www.w3.org/2000/svg",tag);
@@ -284,7 +359,39 @@ function drawRepeat(){
    rows.append(tr);
  }
 }
+function drawScale(){
+ const r=study.ranking?.[get("profileMethod").value]?.[get("outcome").value]?.[get("profileTarget").value];
+ if(!r)return;
+ const v=r.sd**2,p=r.pred_sd**2,l=r.average_error**2;
+ const twiceCovariance=l+v+p-r.error**2;
+ const a=Number(get("scale").value)/100;
+ const gain=100*a*(twiceCovariance-a*p)/v;
+ const error=Math.sqrt(Math.max(0,l+v*(1-gain/100)));
+ get("stretch").textContent=number(a,2)+"×";
+ get("whatif").textContent="At this scale, the predictions recover "+fmt("gain",gain)+" of the variation between patients. Total RMSE is "+number(error)+" "+units[get("outcome").value]+".";
+}
+function drawOrder(){
+ const box=get("ordering"),m=get("profileMethod").value,k=get("profileTarget").value,t=get("outcome").value;
+ const r=study.ranking?.[m]?.[t]?.[k];
+ box.hidden=!r;
+ if(!r)return;
+ const name={d:"treatment difference",c:"treatment 0",t:"treatment 1"}[k];
+ get("orderInfo").textContent=study.methods[m]+" · "+name+" · All supported kidney cancer and melanoma studies. Use the reader and quantity above to change these results.";
+ for(const [field,id] of [["pairs","orderScore"],["fifth","orderFifth"],["half","orderHalf"]]) get(id).textContent=fmt("gain",r[field]);
+ const rows=get("orderTable");rows.replaceChildren();
+ for(const [field,label] of [["","Original predictions"],["shared","One best multiplier for every study"],["separate","A best multiplier for each study"],["monotone","A best ordered curve for each study"]]){
+  const row=el("tr"),head=el("th",label);head.scope="row";
+  const gain=field?r["best_"+field]:r.gain,error=field?r["error_"+field]:r.error;
+  row.append(head,el("td",fmt("gain",gain)),el("td",number(error)));
+  rows.append(row);
+ }
+ get("scale").value="100";
+ drawScale();
+}
+get("scale").oninput=drawScale;
+get("reset").onclick=()=>{get("scale").value="100";drawScale()};
 function drawProfile(){
+ drawOrder();
  drawRepeat();
  if(!study.profiles)return;
  const t=get("outcome").value;
@@ -334,6 +441,7 @@ get("focus").onchange=()=>{
 };
 for(const id of ["base","outcome","subset"])get(id).onchange=render;
 for(const id of ["profileMethod","profileTarget"])get(id).onchange=drawProfile;
+for(const id of ["mixPair","mixBudget"])get(id).onchange=drawMix;
 window.addEventListener("resize",drawProfile);
 choose(0);
 </script>

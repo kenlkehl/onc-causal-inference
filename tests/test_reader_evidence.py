@@ -215,3 +215,22 @@ def test_reconstructs_a_complete_comparison(tmp_path):
     archive.serialize(parts[:-1] + [("evaluation/labels.json", b"{}")], path)
     with pytest.raises(ValueError, match="label"):
         archive.verify(path)
+
+
+def test_release_only_designed_aggregate_trial_values():
+    from itertools import product
+
+    path = "transport_paths/rank_trial/resolution.csv"
+    data = [archive.RANK_HEADER]
+    for n, amp, metric in product(
+        (500, 4000, 20000), (0.0, 0.03, 0.12), archive.RANK_METRICS
+    ):
+        data.append([str(n), str(amp), metric, "256"] + ["0"] * 12)
+    assert b"predicted_statistic" in archive.parse(path, data)
+    for file, rows in [
+        ("ordinary.csv", data),
+        (path, data[:-1]),
+        (path, data + data[1:2]),
+    ]:
+        with pytest.raises(ValueError):
+            archive.parse(file, rows)

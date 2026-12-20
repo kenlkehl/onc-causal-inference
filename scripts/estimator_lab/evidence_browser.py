@@ -5,6 +5,7 @@ import csv
 import json
 import math
 from collections import defaultdict
+from itertools import pairwise
 from pathlib import Path
 
 OUTCOMES = ("binary", "continuous", "rmst")
@@ -87,6 +88,10 @@ def tables(sources, subsets, methods):
                 if tag in cell:
                     raise ValueError("ambiguous series")
                 cell[tag] = summary(r)
+    return validate(data, methods)
+
+
+def validate(data, methods):
     if "all" not in data:
         raise ValueError("missing overall comparison")
     for item in data.values():
@@ -233,6 +238,180 @@ def pathways(root):
         "focus": "curves",
         "data": data,
         "source": "pfn_unseen_trajectories_2026-12-19.md",
+    }
+
+
+def logging(root):
+    methods = {
+        "text": "Note reader alone",
+        "complete": "Clean measurements, exact labels",
+        "exact": "Noisy measurements, exact labels",
+        "sparse": "Noisy measurements, rare matches",
+        "window": "Noisy measurements, wider window",
+        "excess": "Window, adjusted for chance matches",
+        "held_window": "Fixed vocabulary, wider window",
+        "held_excess": "Fixed vocabulary, chance adjustment",
+    }
+
+    def matched(row):
+        m = "held_" + row["method"]
+        return m if m in methods else None
+
+    data = tables(
+        [
+            (
+                root / "jitter/summary",
+                lambda r: r["method"] if r["method"] in methods else None,
+            ),
+            (root / "jitter_common/summary", matched),
+        ],
+        [("overall", ""), ("law", "law"), ("policy", "policy"), ("cohort", "cohort")],
+        methods,
+    )
+    data = {("law=joint" if k == "law=pair" else k): v for k, v in data.items()}
+    return {
+        "title": "Noisy measurements",
+        "heading": "How precise must historical records be?",
+        "text": "A classifier learns measurement types by looking for the same event in two systems. The noisy version drops a quarter of structured readings and changes the dates and amounts slightly. It admits 62 possible types. The fixed list holds these to the initial 38. Each new study supplies text only. All comparisons use the same six development populations and the same observed responses.",
+        "methods": methods,
+        "base": "complete",
+        "focus": "window",
+        "data": data,
+        "source": "pfn_imprecise_pairing_2026-12-20.md",
+    }
+
+
+def changing(root):
+    methods = {"means": "Study arm means"}
+    for k, s in [("text", "Notes"), ("combined", "Notes and measurements")]:
+        methods.update(
+            {
+                k + "_base": s + " · base",
+                k + "_curves": s + " · add curves",
+                k + "_half": s + " · average the two fits",
+                k + "_adaptive": s + " · estimate weights",
+            }
+        )
+    data = tables(
+        [
+            (
+                root / "transport_paths/summary",
+                lambda r: r["method"] if r["origin"] == "external" else None,
+            )
+        ],
+        [("overall", ""), ("setting", "setting")],
+        methods,
+    )
+    return {
+        "title": "Transferring trajectories",
+        "heading": "Should the reader always add trajectories?",
+        "text": "Fit in source cohorts across six cancer types and score new patients from another cohort of each type. The simulator can rely on summary fields, on dated series, or on both. Curves use only text when separate records are unavailable. The adaptive model estimates the value of adding curves using observed study responses.",
+        "methods": methods,
+        "base": "text_base",
+        "focus": "text_curves",
+        "data": data,
+        "terms": {
+            "setting=table": "Summary fields",
+            "setting=series": "Dated trajectories",
+            "setting=mixed": "Fields and trajectories",
+        },
+        "source": "pfn_transporting_curves_2026-12-20.md",
+    }
+
+
+def confounding(root):
+    methods = {
+        "notes_reference": "Text · original",
+        "notes_shift": "Text · shift",
+        "notes_repeat": "Text · repeated pattern",
+        "notes_prognosis": "Text · shift and prognosis",
+        "measured_reference": "All documented fields · original",
+        "measured_shift": "All fields · shift",
+        "measured_repeat": "All fields · repeated pattern",
+        "measured_prognosis": "All fields · shift and prognosis",
+    }
+    # Pool by policy or vary the mechanism with selection held fixed.
+    data = defaultdict(lambda: defaultdict(dict))
+    terms = {
+        "pair": "Shared pair, zero effect",
+        "triple": "Shared triple, zero effect",
+        "separate": "Separate pairs, zero effect",
+        "one": "Single shared factor",
+        "modifier": "Effect modification",
+        "link": "Constant relative effect",
+    }
+    folder = root / "clinical_adjust/summary"
+    for name in ("overall", "policy", "conditional"):
+        for r in rows(folder / (name + ".csv")):
+            key = r["view"] + "_" + r["method"]
+            if key not in methods or (
+                name == "conditional" and r["policy"] != "observed"
+            ):
+                continue
+            group = "all"
+            if name == "conditional":
+                group = "cause=" + r["interaction"]
+            elif name == "policy":
+                group = "policy=" + r["policy"]
+            entries = data[group][r["ot"]]
+            if key in entries:
+                raise ValueError("multiple clinical comparisons")
+            entries[key] = summary(r)
+    if set(data) != {
+        "all",
+        "policy=observed",
+        "policy=random",
+        *("cause=" + k for k in terms),
+    }:
+        raise ValueError("missing assignment or clinical comparison")
+    validate(data, methods)
+    return {
+        "title": "Confounding",
+        "heading": "Could a treatment pattern explain an apparent benefit?",
+        "text": "In the shared pair and triple studies, treatment does nothing. The same interaction influences both who is treated and their expected outcome. Shift adjusts for a pattern in treatment choice. Repeat first tests whether a pattern learned in one group predicts treatment in another. Each mechanism listed below uses selective assignment. The six populations were used for development.",
+        "base": "notes_reference",
+        "focus": "notes_repeat",
+        "methods": methods,
+        "data": data,
+        "terms": {"cause=" + k: "Treatment selection · " + v for k, v in terms.items()},
+        "start": "cause=pair",
+        "source": "pfn_adjusting_text_predictions_2026-12-20.md",
+    }
+
+
+def numerical_training(root):
+    methods = {
+        "text": "Shared and local text",
+        "trial": "Add PFN trained on simulated trials",
+        "trial_without": "Simulated trials, amounts hidden",
+        "paired": "Add PFN trained on paired records",
+        "paired_without": "Paired records, amounts hidden",
+        "dates": "Add PFN trained on hidden visits",
+        "dates_without": "Hidden visits, amounts hidden",
+        "separate": "Fit separate trends from text",
+        "curves": "Fit curves using matched channel types",
+        "recorded": "Fit curves from the original series",
+    }
+    data = tables(
+        [
+            (
+                root / "temporal_sources/summary",
+                lambda r: r["method"] if r["method"] in methods else None,
+            )
+        ],
+        [("overall", ""), ("law", "law"), ("policy", "policy"), ("cohort", "cohort")],
+        methods,
+    )
+    data = {("law=joint" if k == "law=pair" else k): v for k, v in data.items()}
+    return {
+        "title": "Training the numeric reader",
+        "heading": "What taught the reader to use numbers?",
+        "text": "Compare three training tasks in the same studies of changing measurements. All readers start with the same 144 features from notes. Each pair of PFN readers differs in whether the network sees the exact amounts in the numeric input. The tasks use different training sample sizes and output widths. Only the final reference receives a separate measurement series at prediction time.",
+        "methods": methods,
+        "base": "trial",
+        "focus": "dates",
+        "data": data,
+        "source": "pfn_predicting_hidden_dates_2026-12-20.md",
     }
 
 
@@ -489,6 +668,153 @@ def repeated(path, profiles):
     return data
 
 
+def ranking(path, profiles, estimates):
+    """Link aggregate errors to upper bounds from *the same* frozen forecasts."""
+    data = defaultdict(lambda: defaultdict(dict))
+    for r in rows(path):
+        reader = r["method"]
+        if reader not in profiles:
+            continue
+        t, k = r["ot"], r["target"]
+        dest = data[reader][t]
+        if t not in OUTCOMES or k not in ("c", "t", "d") or k in dest:
+            raise ValueError("invalid or repeated ranking result")
+        y = {
+            field: float(r[field])
+            for field in (
+                "error",
+                "average_error",
+                "sd",
+                "pred_sd",
+                "best_shared",
+                "best_separate",
+                "best_monotone",
+                "error_shared",
+                "error_separate",
+                "error_monotone",
+                "gain",
+                "pairs",
+                "fifth",
+                "half",
+            )
+        }
+        ref = estimates[t][reader]
+        if not all(map(math.isfinite, y.values())) or int(r["cases"]) != ref["cases"]:
+            raise ValueError("inconsistent number or score in ranking")
+        metric = {"c": "cerr", "t": "terr", "d": "cate"}[k]
+        if (
+            not math.isclose(y["error"], ref[metric], abs_tol=1.0e-6)
+            or k == "d"
+            and not math.isclose(y["average_error"], ref["avg"], abs_tol=1.0e-6)
+        ):
+            raise ValueError("different studies underlying errors")
+        if (
+            min(y[x] for x in ("sd", "pred_sd", "average_error")) < 0
+            or y["sd"] == 0
+            or max(abs(y[x]) for x in ("pairs", "fifth", "half")) > 100.000001
+        ):
+            raise ValueError("invalid score range")
+        previous = y["gain"]
+        variance = y["sd"] ** 2
+        location = y["average_error"] ** 2
+        for term in ("", "shared", "separate", "monotone"):
+            gain = y["best_" + term] if term else y["gain"]
+            error = y["error_" + term] if term else y["error"]
+            if (
+                gain + 1.0e-6 < previous
+                or gain > 100.000001
+                or error < 0
+                or not math.isclose(
+                    error**2,
+                    location + variance * (1.0 - gain / 100.0),
+                    abs_tol=1.0e-7,
+                    rel_tol=1.0e-6,
+                )
+            ):
+                raise ValueError("inconsistent bounds on prediction error")
+            previous = gain
+        dest[k] = y
+    if set(data) != set(profiles) or any(
+        set(v[t]) != {"c", "t", "d"} for v in data.values() for t in OUTCOMES
+    ):
+        raise ValueError("missing ranking result")
+    return data
+
+
+def mixture(folder, plan):
+    """Worst-case reweighting, with a second outcome draw for checking."""
+    pairs = {
+        (
+            "both",
+            plan["combined"],
+        ): "Numbers in notes when a separate series is available",
+        ("large", plan["text"]): "Numbers in notes alone",
+        (
+            plan["text"],
+            plan["combined"],
+        ): "Add separate measurements to the complete note reader",
+        (
+            "documented",
+            plan["combined"],
+        ): "Compare the combined reader with documented fields",
+    }
+    out = []
+    shifts = [0, 10, 25, 50, 100]
+    expected = {"cate", "ate", "centered", "arm0", "arm1"}
+    methods = {p: {} for p in pairs}
+    for r in rows(folder / "study_mix/changes.csv"):
+        if r["learn_on"] != "first" or r["policy"] != "both":
+            continue
+        pair = r["baseline"], r["candidate"]
+        k = r["metric"]
+        t = r["ot"]
+        budget = round(100.0 * float(r["budget"]), 6)
+        if (
+            pair not in methods
+            or k not in expected
+            or t not in OUTCOMES
+            or budget not in shifts
+        ):
+            raise ValueError("different study mix comparison")
+        subset = methods[pair].setdefault(t, {}).setdefault(k, {})
+        if int(budget) in subset:
+            raise ValueError("duplicate mixture")
+        values = [
+            float(r[j])
+            for j in ("opt_base", "opt_candidate", "check_base", "check_candidate")
+        ]
+        if min(values) < 0 or not all(map(math.isfinite, values)):
+            raise ValueError("invalid study mix errors")
+        radius = None if not r["tie"] else float(r["tie"])
+        if radius is not None and not 0.0 <= radius <= 1.0 + 1.0e-9:
+            raise ValueError("invalid mixture break point")
+        subset[int(budget)] = [*(round(x, 9) for x in values), radius, r["worst"]]
+    for p, data in methods.items():
+        if set(data) != set(OUTCOMES) or any(set(d) != expected for d in data.values()):
+            raise ValueError("missing study mix endpoint")
+        for d in data.values():
+            for cell in d.values():
+                if sorted(cell) != shifts or any(
+                    v[4:] != cell[0][4:] for v in cell.values()
+                ):
+                    raise ValueError("incomplete reweighting path")
+                # The worst improvement on the first draw can only decrease
+                # with budget. The independent check can move either way.
+                gains = [cell[x][0] ** 2 - cell[x][1] ** 2 for x in shifts]
+                if any(b > a + 1.0e-5 for a, b in pairwise(gains)):
+                    raise ValueError("invalid least favorable profile")
+        out.append(
+            {
+                "id": p[0] + "_" + p[1],
+                "before": p[0],
+                "after": p[1],
+                "description": pairs[p],
+                "values": data,
+            }
+        )
+    return out
+
+
 def reserved(folder, plan, labels):
     methods = {
         "means": "Study arm means",
@@ -528,6 +854,8 @@ def reserved(folder, plan, labels):
         "focus": plan["combined"] if plan["combined"] != "both" else plan["text"],
         "data": data,
         "profiles": deciles,
+        "mix": mixture(folder.parent.parent, plan),
+        "ranking": ranking(folder / "eligible/order/overall.csv", deciles, data["all"]),
         "repeated": repeated(
             folder.parent / "replicate/summary/eligible/overall.csv",
             {"means", "large", "both", "documented", plan["text"], plan["combined"]},
@@ -567,6 +895,10 @@ def main(a):
         studies.extend(
             (
                 pathways(a.root),
+                numerical_training(a.root),
+                changing(a.root),
+                logging(a.root),
+                confounding(a.root),
                 learning(a.root),
                 incomplete(a.root),
                 unknown_rule(a.root),
