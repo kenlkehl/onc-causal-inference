@@ -77,6 +77,7 @@ EXTRA = {
     "lagged/summary": "coverage overall site law policy size shared censor variation omit",
     "history_distribution/summary": "coverage overall site law policy size shared censor variation omit",
     "sequence/summary": "overall cohort family law policy size omit agreement",
+    "probability/summary": "overall cohort family law policy size omit agreement measurement measurement_by_cohort calibration",
     "event_rates/summary": "overall exposure law realized population paired zero",
     "local_stability/summary": "concentration coverage overall cohort law agreement rare",
     "reader_choice/summary": "weights setting policy law site pilots balanced",
@@ -188,7 +189,9 @@ SENSITIVE = {
 }
 README = """# Synthetic reader study results
 
-The sign_value tables are probability calculations on hypothetical binary experiments. Bounds assumes hard signs, flagged retains information on which signs were guesses. The output uses fractions. See pfn_noisy_interactions_2026-12-20.md for the derivation and assumptions.
+The sign_value tables are probability calculations on hypothetical binary experiments. The bounds file assumes hard signs. The flagged file retains information on which signs were guesses. The output uses fractions. See pfn_noisy_interactions_2026-12-20.md for the derivation and assumptions.
+
+The probability folder reports a model trained to reconstruct a separate numerical record from dated notes. The measurement summaries and calibration table score recovered percentiles (degree 0) and signs or products of signs (degrees 1–3). Measurement gain is in percent and its calibration error is in fractions. The other tables give treatment prediction results. See pfn_trajectory_confidence_2026-12-20.md for definitions.
 
 The study_mix tables use the two kidney and melanoma samples on common follow-up support. Families contains mean squared errors on each independent draw. Changes transfers a fraction of the study mix to make a method comparison least favorable on one draw (opt), then evaluates the same weights on the other draw (check). The tie column is the smallest reallocation that removes a reduction in error. Empty tie means no family can reverse it.
 
