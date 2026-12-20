@@ -78,3 +78,35 @@ key=$("${run[@]}")
 "${run[@]}" --frozen "$key" --indices {0..199}
 python -m scripts.estimator_lab.linked_report "$d" --frozen "$key"
 ~~~
+
+## Findings
+
+**A random sample of records with the right measurements corrected much of the bias in the average benefit. It did very little for identifying which patients benefit most.** We completed all 200 draws. Each row below pools 600 selective-assignment conditions from the three sign experiments at 5,120 linked records. The errors are root mean squares in percentage points. The average refers to the effect across the 3,072 new patients. Within-study error removes each study's average effect from both predictions and truth. Arm calibration compares estimated and true risks in up to ten groups per arm, keeping ties together and weighting by patient count.
+
+| Method | Average effect | Patient effect | Within study | Risk A | Risk B | Calibration A | Calibration B |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Unadjusted | 9.12 | 12.14 | 8.01 | 16.32 | 16.35 | 4.64 | 4.74 |
+| Notes | 4.37 | 7.60 | 6.22 | 10.48 | 10.59 | 2.59 | 2.79 |
+| Measured | 1.39 | 6.38 | 6.22 | 10.30 | 10.36 | 1.71 | 1.73 |
+| Augmented | **0.83** | **6.28** | 6.22 | **10.27** | **10.33** | **1.52** | **1.56** |
+| Half | 2.22 | 6.61 | 6.22 | 10.31 | 10.39 | 1.81 | 1.93 |
+| Transfer | 0.83 | 6.34 | 6.28 | 10.64 | 10.68 | 2.52 | 2.49 |
+| Subset | 1.38 | 6.43 | 6.28 | 10.67 | 10.71 | 2.63 | 2.60 |
+
+The change in average effect error for Augmented relative to Notes was −3.54 points [−3.93, −3.14] and relative to Measured was −0.56 [−0.65, −0.46]. The change in patient effect error relative to Notes was −1.33 [−1.57, −1.10]. All of that improvement to the displayed precision came from correcting the average. Transfer changed within-study error by +0.06 [−0.01, +0.14]. Its pooled arm error rose by 0.13 [0.07, 0.19] compared with Notes.
+
+With linked records on one patient in eight, one in four and everyone, average effect error for Augmented was 1.05, 0.83 and 0.72 points. For Measured the corresponding errors were 1.94, 1.39 and 0.72. In the quarter sample, the difference between the two effect scores retained about 12% of the variance of the linked effect score. This is why the notes could help with precision even though using them alone gave biased estimates.
+
+### When linkage failed
+
+| Source of confounding | Notes | Augmented |
+|---|---:|---:|
+| One measured sign | 3.02 | 0.83 |
+| Pair of measured signs | 4.30 | 0.83 |
+| Triple of measured signs | 5.44 | 0.83 |
+| Smooth interaction with shifted thresholds | 2.10 | 2.00 |
+| Alternative trajectory summaries | 7.69 | 8.02 |
+
+These are average effect errors with 5,120 linked records and selective assignment. For the last two mechanisms jointly, the change in error was +0.21 [+0.16, +0.26]. Randomized treatment with the first three mechanisms gave 0.70 for Notes and 0.73 for Augmented.
+
+The practical lesson is to verify what the extra measurements can resolve. In the favorable cases they contained precisely the signs which could explain selection. If treatment decisions instead used changes over time absent from those measurements, even perfect linkage could leave substantial confounding. The experiment is evidence for a study design when such measurements exist. It does not establish that a particular clinical data source is sufficient.
