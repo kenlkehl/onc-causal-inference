@@ -62,6 +62,7 @@ EXTRA = {
     "axes/summary": "overall source law stratum size treatment updates",
     "variance_lab/summary": "axes agreement contrast performance",
     "ambiguity/summary": "overall matches original paired",
+    "oriented/summary": "overall law draw",
     "environment/summary": BASIC,
     "mixed_vectors/summary": "overall policy law n_law stratum size kind conditional omit alignment diagnostics",
     "overlap": "counts",

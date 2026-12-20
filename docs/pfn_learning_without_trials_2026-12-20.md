@@ -50,3 +50,37 @@ paths=(--paths "$d/values/develop" "$w"/{foreground/develop,tree/values/develop}
 "${study[@]}" "${paths[@]}"
 "${study[@]}" --report "$d/summary"
 ~~~
+
+## Results
+
+**Automatically discovered numbers and visit times helped.** The three sources together improved the root mean squared error of patient benefit in 17 of 18 comparisons with phrases alone, counting each cancer and outcome type once. They improved average effect error in 16 and combined arm error in all 18. The gap-filling objective offered little further improvement.
+
+Each cell shows CATE / ATE / combined arm error, using percentage points of binary risk, multiples of continuous noise and percentage points of the survival horizon.
+
+| Reading | Binary | Continuous | RMST |
+|---|---|---|---|
+| Phrases | 8.21 / 2.99 / 17.30 | .306 / .112 / .825 | 10.35 / 3.57 / 15.46 |
+| Phrases and visits | 8.11 / 2.65 / 17.05 | .301 / .102 / .817 | 10.05 / 2.73 / 15.31 |
+| Phrases and numbers | 7.71 / 2.47 / 13.38 | .275 / .087 / .613 | 9.29 / 2.20 / 12.05 |
+| All three | 7.70 / 2.37 / 13.34 | .270 / .080 / .612 | 8.86 / 2.22 / 11.89 |
+| All three and gap choices | 7.72 / 2.37 / 13.30 | .270 / .082 / .604 | 8.85 / 2.24 / 11.83 |
+| All three and gap counts | 7.72 / 2.37 / 13.27 | .270 / .082 / .602 | 8.85 / 2.24 / 11.77 |
+| Reference with historical outcome supervision | 7.00 / 2.00 / 10.22 | .228 / .063 / .464 | 7.56 / 1.64 / 9.09 |
+
+The three-source method recovered 12.8%, 23.3% and 27.1% of the variation in benefit. Under exact null effects the standard deviations of predicted differences were .32 points, .004 units and .24 points respectively. Grouped calibration errors in arms zero and one were 2.76 / 2.53, .104 / .099 and 2.75 / 2.92. For binary outcomes, the lab interaction yielded 25.5% recovery, the timing interaction 0.7% and the triple −0.9%. Correctly recovering large numbers of lab values is only part of the problem.
+
+### Information preserved by the two representations
+
+To see what is missing, use separate diagnostic regressions with the documented measurements from context patients. Compare predictions with documented measurements on new patients, and average the resulting R² values across cohorts. These regressions have privileged supervision. Their predictions do not enter the treatment study.
+
+| Clinical quantity | Three sources | Reference trained with historical trials |
+|---|---:|---:|
+| Hemoglobin | .929 | .907 |
+| Creatinine | .886 | .810 |
+| Weight change | .564 | .668 |
+| Number of frailty indicators | .562 | .960 |
+| Cognitive impairment indicator | .239 | .988 |
+| Help with activities of daily living | .077 | .983 |
+| Incontinence indicator | −.004 | .985 |
+
+These items illustrate the range of findings after examining the 70 common fields. The discrepancy includes some relatively simple binary findings. The outcome-supervised model has evidence from other simulated patients about which features deserve part of its representation. A method learning from text alone can devote much of its capacity to language or documentation style that predicts other text well. The table motivates checking how much information remains in the complete vocabulary before compressing the notes.
