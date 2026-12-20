@@ -44,7 +44,8 @@ EXTRA = {
     "evaluation/summary/order": "overall population law policy strength variation",
     "evaluation/replicate/summary": (
         "overall cohort policy mechanism strength source design omissions support "
-        "followup_overall followup_policy followup_cohort followup_source followup_case followup_layers"
+        "followup_overall followup_policy followup_cohort followup_source followup_case followup_layers "
+        "shift_support shift_overall shift_site shift_censor shift_law"
     ),
     "transport/summary": "order changes",
     "pathway/summary": "family family_policy size omit probes conditions",
