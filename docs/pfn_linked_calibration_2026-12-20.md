@@ -166,3 +166,25 @@ key=$("${run[@]}")
 "${run[@]}" --frozen "$key" --indices {0..99}
 python -m scripts.estimator_lab.linkage_summary "$d" --frozen "$key"
 ~~~
+
+### What changed for individual patients?
+
+**Most of the improvement went to patients with more complete records.** The primary blend reduced error in the differences among patients by .25 percentage points. The linked measurements already did most of what could be achieved for the average. A simpler blend that omitted the explicit bias formula performed at least as well on individual benefit and made fewer errors in the contrast between documentation groups.
+
+The table summarizes 300 conditions with selective prescribing based on one, two or three signs and uneven documentation. The same 100 draws underlie the three versions of confounding. All entries are root mean squared errors in binary percentage points. Within removes the mean treatment effect in each study before computing error. Sparse and Regular are CATE errors in the two equally sized groups. Gap measures error in the estimated difference between their average benefits.
+
+| Method | CATE | ATE | Within | Sparse | Regular | Gap | Arm error | Calibration |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Notes | 9.79 | 6.76 | 7.07 | 10.33 | 9.21 | .44 | 13.64 | 3.76 |
+| Augmented | 7.13 | .90 | 7.07 | 7.84 | 6.35 | .44 | 13.20 | 1.53 |
+| Apply the explicit bias correction alone | 7.71 | .90 | 7.66 | 8.26 | 7.12 | 3.81 | 13.26 | 1.75 |
+| Blend without the explicit correction | **6.87** | .90 | **6.81** | **7.79** | **5.80** | **.28** | 13.10 | 1.51 |
+| Full blend | 6.88 | .90 | 6.82 | 7.80 | 5.81 | .56 | 13.10 | **1.49** |
+
+The primary difference in within-study error for the full blend versus Augmented was −.251 points, with a paired resampling range of −.296 to −.210. Arm error fell by .107 points, calibration error by .043, and ATE error moved by less than .001. Because half the patients were in each documentation group, we can decompose the change in squared CATE error by comparing each group's contribution. **93% of the reduction came from the regular group.** The corresponding fraction for the simpler blend was 91%. These fractions concern improvements beyond the Augmented estimator. Both groups had benefited from correcting the overall average.
+
+The simpler blend reduced within-study error by .263 points compared with Augmented [−.309, −.220]. Adding the bias term to it improved pooled arm calibration by .028 points but increased the error in the group gap by .279 [.120, .444]. With zero true effect, the simpler blend reduced the spurious standard deviation of patient effects from 1.82 to .51 points. It also increased the share of variation recovered for true three-way effects from 6.8% to 12.7%. Most of the person-to-person differences still eluded the estimator.
+
+With all the original note scores available, within-study error for Augmented, the simpler blend and the full blend was 6.08, 5.64 and 5.65. Under randomized assignment with uneven documentation it was 6.98, 6.78 and 6.79. When the missing confounder was a change over time that the linked signs did not adequately describe, both Augmented and the full blend had roughly 8.6 points of average-effect error. The benefit of linkage still depends on what the extra measurements tell us about treatment choice.
+
+For the next comparison I would keep the two-component blend. I would track accuracy separately for patients with fewer measurements, since an improvement in the pooled score can almost entirely bypass that group. The resampling calculations vary the simulated treatment questions and condition on these patients and these fitted readers.

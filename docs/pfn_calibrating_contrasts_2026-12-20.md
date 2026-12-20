@@ -70,3 +70,87 @@ python -m scripts.estimator_lab.projection_summary "$out" --frozen "$key"
 ~~~
 
 The [projection tests](../tests/test_residual_projection.py) cover the constrained solver, overlap and population targets, treatment coding, restriction horizons, data separation and independence of predictions from other patients in the query. The [simulation tests](../tests/test_projection_studies.py) check identical information in both representations, exact mean survival time by quadrature and isolation of simulation answers from the estimator.
+
+## Should we use the projection?
+
+**I would keep the original hybrid.** Estimating the magnitude of the effect again inside each study made the patient predictions worse on all six comparisons in the new populations. It helped continuous responses in the six clinical replays. That improvement did not generalize.
+
+All 864 new and 576 clinical study conditions passed the follow-up checks. Each had two representations. The arrows go from the original hybrid to the proposed projection. Each number is a root mean squared error, so lower is better. The last column is the paired 95% resampling range for the **change** in CATE error. Positive values indicate harm. Binary errors are in percentage points, continuous errors in standard deviations of response noise, and RMST errors in percent of the study horizon.
+
+| Patients and input | Outcome | CATE | ATE | Arm error | Calibration | Change in CATE error |
+|---|---|---:|---:|---:|---:|---:|
+| New, table | Binary | 5.02 → 6.59 | 2.30 → 4.76 | 8.69 → 9.07 | 3.75 → 4.88 | .33 to 2.71 |
+| New, table | Continuous | .154 → .254 | .067 → .207 | .328 → .329 | .087 → .152 | .071 to .124 |
+| New, table | RMST | 4.34 → 6.30 | 1.71 → 4.82 | 8.05 → 8.17 | 3.51 → 4.56 | .86 to 3.02 |
+| New, mixed | Binary | 7.69 → 8.16 | 5.49 → 6.07 | 15.54 → 15.62 | 4.84 → 5.21 | .20 to .75 |
+| New, mixed | Continuous | .296 → .339 | .218 → .271 | .776 → .781 | .191 → .225 | .025 to .061 |
+| New, mixed | RMST | 7.84 → 8.08 | 5.60 → 6.02 | 15.02 → 15.12 | 4.70 → 5.18 | .13 to .37 |
+| Clinical, table | Binary | 6.79 → 6.99 | 2.32 → 1.83 | 6.60 → 6.71 | 2.55 → 2.61 | .06 to .32 |
+| Clinical, table | Continuous | .263 → .197 | .094 → .044 | .379 → .244 | .109 → .107 | −.094 to −.033 |
+| Clinical, table | RMST | 5.91 → 5.95 | 1.96 → 1.67 | 6.78 → 6.31 | 2.50 → 2.61 | −.12 to .21 |
+| Clinical, notes | Binary | 7.43 → 7.70 | 2.78 → 2.87 | 8.56 → 8.72 | 2.95 → 3.01 | .21 to .32 |
+| Clinical, notes | Continuous | .324 → .302 | .165 → .161 | .551 → .528 | .153 → .157 | −.049 to .001 |
+| Clinical, notes | RMST | 7.21 → 7.47 | 2.88 → 3.24 | 9.44 → 9.46 | 2.82 → 3.05 | .10 to .40 |
+
+The table and mixed rows in the new populations contain the same information. Mixing distributes the measurements over many coordinates. The original hybrid itself recovered only −1.6%, −.6% and −5.0% of the variation in benefit there, versus 30%, 52% and 44% on separate variables. Negative recovery means a constant estimate would have been better after removing the study average. Simply keeping the original hybrid leaves a serious representation issue.
+
+### Where did the new method lose accuracy?
+
+**It often got the study average wrong.** A study's mean squared error for the patient effects is the sum of its squared error for the average effect and the mean squared error after removing each mean. With the new tables, the change in the first term accounted for 95% of the increase for binary outcomes, 94% for continuous outcomes and 98% for RMST.
+
+The difference was concentrated in studies where the treatment groups had different initial prognoses. On new tables with randomized treatment, binary ATE error fell slightly from 1.45 to 1.38 points. Under selective treatment it rose from 2.92 to 6.58. Treatment assignment in six of the 24 populations depended partly on the product of three signs, and the same product influenced prognosis. Across all six treatment questions in those selectively treated populations, ATE error increased from 3.00 to 12.10 points for binary outcomes, .090 to .510 for continuous outcomes and 1.40 to 12.14 for RMST.
+
+Averaging the hybrid fits trained on smaller samples kept the corresponding errors at 3.03, .101 and 1.61. Refitting the common shift alone already raised them to 12.11, .510 and 12.12. Dropping inverse-variance weights gave 12.10, .507 and 12.08. In the binary case, the whole projection also worsened grouped calibration for each treatment on the new tables. The errors went from 3.87 to 5.18 points for control and 3.64 to 4.56 for treatment.
+
+One diagnostic keeps the hybrid's estimated average and uses the projection's centered contrasts. Its squared patient error is exactly the hybrid's squared average error plus the projection's squared centered error. This ignores any effect of bounding the two arms. It gave CATE errors of 5.11, .161 and 4.40 on the new tables, all higher than the original hybrid. On the mixed inputs only RMST improved, from 7.84 to 7.78.
+
+### What happened to the differences among patients?
+
+The projection sometimes reduced spurious differences when the effect was constant. In the selectively treated clinical tables, the standard deviation of predicted benefit in those continuous studies fell from .243 to .063. On clinical notes it fell from .258 to .185. For binary outcomes on notes, it rose from .30 to 1.34 points. With a large treatment effect in an uncommon two-variable clinical subgroup, binary error **inside that group** under selective treatment increased from 22.62 to 23.57 points using notes. For the independently generated small subgroup on the new tables the corresponding change was 16.76 to 16.77. Neither result supports a change in the default.
+
+The new survival benchmark varies the censoring rule jointly with family and sample size. Within a family, changing sample size also changes the censoring mechanism. We cannot separate those two sources of difficulty from this design.
+
+## Why did the average shift when the true effect was zero?
+
+I reran the two tree regressions from the residual fit on the zero-effect binary studies. Each prediction of treatment probability $\hat e_i$ and response $\hat m_i$ used only factual data in the other two folds. The [diagnostic](../scripts/estimator_lab/projection_diagnosis.py) uses each simulated treatment probability $e_i$ and common arm risk $m_i$ for scoring after estimating the shift.
+
+Write $r_i=A_i-\hat e_i$ and $w_i=1/[\hat e_i(1-\hat e_i)]$. The unbounded constant in the fitted model with no varying effect is
+
+$$
+\hat c = \frac{\sum_i w_i r_i(Y_i-\hat m_i)}{\sum_i w_i r_i^2}.
+$$
+
+Its numerator has an exact decomposition. The product inside the sum is
+
+$$
+r_i(Y_i-\hat m_i)=
+(e_i-\hat e_i)(m_i-\hat m_i)
++(A_i-e_i)(m_i-\hat m_i)
++r_i(Y_i-m_i).
+$$
+
+The first term measures whether the two errors point in the same or opposite directions for the same patients. Even when the two regressions each have small mean error, the average product of their errors can be substantial. The other two terms describe variation in treatment and response. The components below use the same observed denominator as the fitted constant. Their signed values add in every study. Their root mean squares need not add.
+
+Each row uses six independent populations, scored in binary percentage points. The first two outcome columns show error in the **estimated average effect**. Constant refers to the unbounded fitted constant. The last two columns give the first term and the sum of the two remaining terms in that decomposition.
+
+| Source of confounding | Input | Treatment | Hybrid | Projection | Constant | Shared error | Remaining error |
+|---|---|---|---:|---:|---:|---:|---:|
+| Curved | table | selected | 1.70 | 2.44 | 2.47 | 2.52 | 1.10 |
+| Two conditions | table | selected | 1.26 | 3.72 | 3.73 | 3.16 | 1.93 |
+| Many terms | table | selected | 2.26 | 2.39 | 2.44 | 2.61 | 2.34 |
+| Three signs | table | selected | .73 | 12.11 | 12.09 | 11.66 | 1.54 |
+| Three signs | table | random | .68 | .78 | .78 | .04 | .76 |
+| Three signs | rotation | selected | 11.41 | 11.81 | 11.84 | 11.49 | 1.54 |
+
+In the three-sign tables, the two boosted regressions missed the same pattern. Under selective treatment, their errors in treatment probability and marginal response were 21.21 and 17.11 points. In every one of those six studies the product term had the sign of the fitted shift. Its size explains why fitting the intercept again introduced such a large false effect. Under randomization the response regression had the same error of 17.11, but the product term almost vanished. Mixing the inputs also compromised the original hybrid. That is a separate problem from the change in the intercept.
+
+This is a narrow check of a specific residual estimator. The [tests](../tests/test_projection_diagnosis.py) compare its calculations with the original cross-fitting code and verify that either exact regression removes the product term. Across 96 comparisons, the largest difference between the raw constant and the corresponding stored constant after bounding the two arms was .016 points. The full projection also fits patient contrasts, so its average need not match that constant.
+
+I would test future corrections against **both** selective treatment with a known null and selective treatment with real variation in benefit. Matching the marginal predictions in each observed arm alone can leave a coherent, false difference between treatment arms.
+
+~~~bash
+d=lab/reader_work/projection
+out=lab/reader_work/projection_diagnosis
+python -m scripts.estimator_lab.projection_diagnosis "$d" "$out" --indices {0..23}
+python -m scripts.estimator_lab.projection_diagnosis "$d" "$out" --report
+~~~
