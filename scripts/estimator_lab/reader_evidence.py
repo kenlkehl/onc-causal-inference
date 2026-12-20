@@ -73,6 +73,8 @@ EXTRA = {
     "sequence/recovery": "site averages",
     "lagged/summary": "coverage overall site law policy size shared censor variation omit",
     "sequence/summary": "overall cohort family law policy size omit agreement",
+    "event_rates/summary": "overall exposure law realized population paired zero",
+    "reader_choice/summary": "weights setting policy law site pilots balanced",
     "jitter/summary": "overall cohort family law policy size omit events counts",
     "jitter_common/summary": "overall cohort family law policy size omit events counts",
     "language/summary": BASIC,
