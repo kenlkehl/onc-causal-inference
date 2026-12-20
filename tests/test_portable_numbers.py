@@ -99,3 +99,46 @@ def test_slicing_failure(tmp_path):
         pack.declaration(f, "read", member="missing")
     with pytest.raises(ValueError):
         pack.declaration(f, "unknown")
+
+
+def test_fictional_inputs_are_optional_and_have_no_query_outcomes(tmp_path):
+    from scripts.estimator_lab.predict import prepare
+
+    d, bert = artificial(tmp_path)
+    for use in (False, True):
+        name = tmp_path / ("with.zip" if use else "without.zip")
+        pack.export(name, d, backbone=bert, with_examples=use)
+        with ZipFile(name) as archive:
+            present = {x for x in archive.namelist() if "/examples/" in x}
+            assert len(present) == (5 if use else 0)
+            if use:
+                archive.extractall(tmp_path / "check")
+    path = tmp_path / "check/learned_study/examples"
+    for source, queries, ot in [
+        ("notes", "new_notes", "binary"),
+        ("continuous", "new_combined", "continuous"),
+        ("followup", "new_combined", "rmst"),
+    ]:
+        x, ids = prepare(
+            path / (source + ".jsonl"),
+            path / (queries + ".jsonl"),
+            ot,
+            horizon=365.0 if ot == "rmst" else None,
+        )
+        assert len(ids) == 5 and len(x["y"]) == 80
+        assert ("series" in x) == ("x" in x) == (ot != "binary")
+        assert ("event" in x) == (ot == "rmst")
+        assert all(
+            note["day_from_index"] < 0
+            for patient in x["query_notes"]
+            for note in patient
+        )
+        if ot == "rmst":
+            for arm in (0, 1):
+                observed = [
+                    (y, f)
+                    for y, f, a in zip(x["y"], x["event"], x["treatment"], strict=True)
+                    if a == arm
+                ]
+                assert (365, 0) in observed and any(f for _, f in observed)
+                assert any(y < 365 and not f for y, f in observed)

@@ -36,6 +36,43 @@ def generate(out: Path) -> None:
                 print(json.dumps(example(i, query=name == "query")), file=file)
 
 
+def examples():
+    """Generate offline format examples using invented rows, never a study folder."""
+    files = {}
+    for name, indices, endpoint in (
+        ("notes", range(80), "binary"),
+        ("new_notes", range(90, 95), None),
+        ("continuous", range(80), "continuous"),
+        ("followup", range(80), "rmst"),
+        ("new_combined", range(90, 95), None),
+    ):
+        lines = []
+        for i in indices:
+            row = example(i, query=endpoint is None)
+            if name not in ("notes", "new_notes"):
+                row["x"] = [i % 3, float(i % 11) if i % 7 else None]
+                row["series"] = {
+                    "lab|hemoglobin|g/dL": [
+                        [-175 + 40 * j, round(10 + 0.13 * (i % 29) + 0.07 * j, 1)]
+                        for j in range(5)
+                    ],
+                    "vital|weight_kg": [
+                        [-175 + 40 * j, round(65 + 0.41 * (i % 12) - 0.41 * j, 1)]
+                        for j in range(5)
+                    ],
+                }
+            if endpoint == "continuous":
+                row["y"] = round(0.25 * (i % 11) - 0.2 * (i % 7), 2)
+            if endpoint == "rmst":
+                # Within each arm include events, early censoring and
+                # follow-up through the demonstration horizon of 365 days.
+                row["y"] = min(365, 36 + (41 * (i // 2) + i % 2) % 447)
+                row["event"] = int(row["y"] < 365 and (i // 2) % 4 != 0)
+            lines.append(json.dumps(row, allow_nan=False))
+        files["examples/" + name + ".jsonl"] = ("\n".join(lines) + "\n").encode("utf-8")
+    return files
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)

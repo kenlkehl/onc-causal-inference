@@ -158,13 +158,23 @@ def checked(folder, files, expected):
 
 
 def export(
-    out, numbers, *, history=MODEL / "learned_history_large", backbone=None, tagger=None
+    out,
+    numbers,
+    *,
+    history=MODEL / "learned_history_large",
+    backbone=None,
+    tagger=None,
+    with_examples=False,
 ):
     files = dict(portable.contents(history))
     code = inference_sources()
     if files.keys() & code.keys():
         raise ValueError("ambiguous archive path")
     files.update(code)
+    if with_examples:
+        from .stability_example import examples
+
+        files.update(examples())
     manifest = (numbers / "model.json").read_bytes()
     spec = json.loads(manifest)
     ref = json.loads(files["learned_history/model.json"])
@@ -211,9 +221,19 @@ if __name__ == "__main__":
         type=Path,
         help="also include the time feature classifier from research_models/learned_mentions",
     )
+    parser.add_argument(
+        "--with-examples",
+        action="store_true",
+        help="include fictional input examples for all three outcomes",
+    )
     a = parser.parse_args()
     print(
         export(
-            a.out, a.numbers, history=a.history, backbone=a.backbone, tagger=a.tagger
+            a.out,
+            a.numbers,
+            history=a.history,
+            backbone=a.backbone,
+            tagger=a.tagger,
+            with_examples=a.with_examples,
         )
     )

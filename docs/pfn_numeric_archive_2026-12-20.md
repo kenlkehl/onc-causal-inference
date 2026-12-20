@@ -14,6 +14,34 @@ python -m scripts.estimator_lab.portable_numbers study-numbers.zip
 
 It defaults to the large history reader. To select another trusted, matching fit, give its directory with `--numbers`. By default, the four files of the local TinyOncBERT model must be supplied separately at prediction time. To make a self-contained archive on a machine that has this model, add `--backbone artifacts/tinyoncbert_6l_384d` to the build command. Only the four files listed in the numeric manifest are included. Neither form needs access to the simulation package or any historical patients at prediction time.
 
+## Try the three outcomes on fictional histories
+
+Add `--with-examples` when building the archive to include a small practice set. Its 80 study patients have invented measurements and artificial treatment and response patterns. Each input for the five new patients contains only pretreatment information. The example checks that a prediction works. Its size and recording patterns do not support an accuracy claim.
+
+For a complete build, run this in the research checkout with the matching language model available locally.
+
+~~~bash
+python -m scripts.estimator_lab.portable_numbers study-numbers.zip \
+    --backbone artifacts/tinyoncbert_6l_384d \
+    --tagger research_models/learned_mentions --with-examples
+~~~
+
+After extracting a trusted copy, enter `learned_study`. In a Python environment with the project dependencies, run the following commands. All three use the CPU by default.
+
+~~~bash
+sha256sum -c SHA256SUMS
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+
+python -I run_numbers.py examples/notes.jsonl examples/new_notes.jsonl \
+    binary.json --endpoint binary
+python -I run_numbers.py examples/continuous.jsonl examples/new_combined.jsonl \
+    continuous.json --endpoint continuous --series
+python -I run_numbers.py examples/followup.jsonl examples/new_combined.jsonl \
+    survival.json --endpoint rmst --horizon 365 --series
+~~~
+
+The first study uses dated notes including numbers. The other two also use a table and two structured measurement histories. For each new patient, `mu0` and `mu1` are predicted probabilities, expected response values or mean days alive through day 365. Subtracting `mu0` from `mu1` gives `cate`. The output's `ate` averages this difference over the five new patients. A higher response can be favorable or unfavorable depending on what the study counts. The examples use an arbitrary direction of response.
+
 ## Make predictions
 
 On the destination machine, extract a trusted archive. Enter its `learned_study` directory. See `README.md` there for the study schema and the ordinary text and series readers. The numeric branch additionally needs the Python packages `transformers` and `safetensors` in the project environment. For the smaller archive, replace the example backbone path with the location of the matching model. For the self-contained archive omit the entire `--backbone` option.
@@ -77,3 +105,9 @@ I tested extraction to a separate directory, with the repository off the Python 
 The exporter takes the inference definitions for the note-pooling operation, model configuration and temporal layers directly from the corresponding sources. It leaves out the surrounding training classes. The reader keeps the original PFN's text preprocessing, including code that recognizes date strings and note headings. Its numeric features use contextual embeddings, quantities and relative times. It also includes the ordinary learned readers and fitted regression weights. Byte equality on this example does not imply identical results across hardware, software versions or batch sizes.
 
 A separate CPU check used 80 synthetic study histories with five notes each and five new patients. Both time options identified three anonymous channels and added 12 features per patient. With `curves`, the JSON from the isolated archive was byte-for-byte identical to the checkout's output. The archive with the tagger and without the backbone was about 7.1 MiB.
+
+## Check of the complete package
+
+I ran the three example studies offline on the CPU with the backbone, mention tagger and example data packaged together. The self-contained archive was about 88 MiB. All three produced five finite patient estimates. Each treatment difference matched the difference of its two arm predictions, and the reported average matched the mean of the five differences. The binary probabilities and restricted times fell within their natural bounds. A second binary run using smaller batches (`--patients 7 --block 29`) differed by less than 0.000001 across arm means and effects. The optional `--time-features curves` also ran with the packaged tagger.
+
+With one CPU thread under concurrent load these examples took 48 to 59 seconds each and used about 1.2 GiB of resident memory per process. Larger studies, longer notes and different library versions can have very different costs. The measurements here describe a software test on 85 fictional records.
