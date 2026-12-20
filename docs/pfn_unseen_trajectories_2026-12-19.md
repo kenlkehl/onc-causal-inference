@@ -153,3 +153,20 @@ key=$("${raw[@]}")
 **Result of the measurement check.** This procedure retained 903,973 of the 1,080,272 matched mentions (83.68%). The original 32 groups retained 39.19%. Among retained matches, 865,313 (95.72%) decoded to the right type. This gives 80.10% of all matches both retained and correctly decoded. Retention ranged from 82.4% to 87.5% across sites. Same-day disagreements among the selected patient-day groups occurred in 4.02% of occupied cells. This last figure has a different denominator from the table covering all 128 original groups.
 
 The procedure used a total of 54–56 of the fine types at each site, with 13 or 14 of the 32 chosen curves containing multiple types. Across cohorts its total score for predicting held-out dates was 22.1% higher than choosing 32 individual fine types by the same score. This comparison uses the dates that chose the groups, so it favors the more flexible method. In contrast, the type check used patients excluded from selection. Matched mentions can repeat within patient. Counts of mentions overstate the number of independent observations.
+
+## Treatment effects on the original development cases
+
+We also ran the five extraction strategies on the 90 standard development conditions. These use the original clinical table to define effects. The names below describe what was **added to** the same 144 text features. All are computed from text and dates in the study. The historical pairing method used separate measurements to train a classifier in other patients. Each cell gives CATE / ATE / combined arm RMSE.
+
+| Additional trajectories | Binary | Continuous | Restricted time |
+|---|---|---|---|
+| None | 7.00 / 2.00 / 10.22 | .228 / .063 / .464 | 7.56 / 1.64 / 9.09 |
+| Group by words | 6.90 / 2.08 / 10.12 | .227 / .062 / .442 | 7.61 / 1.60 / 8.91 |
+| Group by predicted distribution | 7.52 / 2.04 / 10.32 | .233 / .061 / .450 | 8.07 / 1.67 / 9.13 |
+| Group by both | 7.54 / 2.08 / 10.37 | .258 / .066 / .466 | 8.51 / 1.78 / 9.27 |
+| Merge fine groups using held-out dates | 7.09 / 2.14 / 10.25 | .230 / .065 / .454 | 7.66 / 1.78 / 9.03 |
+| Train on historical pairs | 6.95 / 2.06 / 9.90 | .221 / .060 / .430 | 7.34 / 1.57 / 8.66 |
+
+A more complete and accurate grouping of matched mentions helped compared with the original joint grouping. It still slightly worsened treatment-effect error relative to the existing text model on all three endpoints. Training with historical pairs gave the lowest arm error on these cases and lowered continuous and RMST treatment-effect error. Binary ATE error increased somewhat. For comparison, equipping the same text model with a learned representation of separate numerical records yielded CATE errors of 6.74, .222 and 7.30.
+
+One further check removed historical outcome supervision from the entire representation by replacing the large reader with 64 local word features and keeping the joint grouping. CATE errors were 8.03, .299 and 9.99. This isolates a particularly challenging configuration. Other choices for [learning from clinical text without treatment labels](pfn_learning_without_trials_2026-12-20.md) also deserve examination.

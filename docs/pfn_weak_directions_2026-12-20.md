@@ -57,3 +57,38 @@ python -m scripts.estimator_lab.uncertain_directions "$d" --report "$d/summary"
 ~~~
 
 The [model tests](../tests/test_uncertain_axes.py) include an angular calculation, rotation invariance of the residual correction, a bounded-outcome check and insensitivity to adding other query patients. The [replay tests](../tests/test_uncertain_directions.py) cover recovery of the original inputs, paired scores and the equivalence of compact and uncompressed averages in the prediction archive.
+
+## What the study found
+
+All 576 original study conditions passed the replay checks. **Both problems proved partly addressable.** The cost was some extra variation in settings where everyone had the same treatment effect. These observations come from 32 populations that helped motivate the statistical changes.
+
+### Recovery of individual variation
+
+Each entry measures the percentage reduction in squared error relative to assigning everyone the same benefit, after subtracting each study's mean from the true effects and the predictions. The three numbers in a cell refer to binary, continuous and RMST outcomes.
+
+| Measurement and mechanism | Original | Fixed | Soft | Integrated | Integrated with residual block |
+|---|---|---|---|---|---|
+| Normal, three variables | −.2 / 12.8 / −.1 | 9.6 / 16.9 / 10.9 | 15.5 / 23.6 / 17.2 | 14.3 / 23.5 / 17.4 | 14.2 / 23.5 / 17.4 |
+| Noisy binary, three variables | 93.6 / 99.7 / 90.3 | 93.6 / 99.7 / 90.3 | 93.6 / 99.7 / 90.3 | 93.6 / 99.7 / 90.3 | 93.5 / 99.7 / 90.3 |
+| Both types, one leading variable | 65.3 / 75.7 / 62.9 | 69.6 / 72.6 / 68.2 | 72.0 / 75.9 / 71.7 | 75.5 / 79.5 / 75.2 | 75.5 / 79.5 / 75.2 |
+| Both types, two leading variables | 58.2 / 69.8 / 57.1 | 62.4 / 67.2 / 61.7 | 66.1 / 70.2 / 66.1 | 67.6 / 71.3 / 66.9 | 67.4 / 71.3 / 66.9 |
+| Both types, one background variable | −.3 / .0 / −.1 | −.3 / .0 / −.1 | −.3 / .0 / −.1 | −2.8 / .0 / −.1 | 8.4 / 31.8 / 12.6 |
+
+The residual model alone recovered **10.9%, 31.8% and 12.6%** in the last row. The integrated version sometimes added spurious variation in the leading dimensions. It also raised the typical spread under a common nonzero effect from .003 to .017 units in continuous outcomes. Under exact nulls the combined method had predicted spreads of .54 binary points, .014 continuous units and .30 RMST points. The original values were .34, .003 and .19.
+
+The amount of information about each axis mattered. For binary three-way effects among normal variables, the integrated version recovered 11.7% and approximately 0% at 5,000 context patients with 16 and 40 leading directions. At 20,000, the figures were 54.5% and 16.0%. Only four draws contribute to each cell and the patients and effects differ by size. A study with nested patients is needed to isolate the role of sample size. Given the unmixed coordinates the original treatment estimator reached 75.4% over these conditions. The remaining gap is large.
+
+### Overall estimation
+
+The table summarizes root mean squared errors over 192 conditions per outcome. Binary units are probability points out of 100, continuous errors are in noise standard deviations and RMST units are percentage points of the horizon. The last column uses up to ten groups per arm.
+
+| Outcome | Fit | CATE | ATE | Arm 0 / 1 | Calibration 0 / 1 |
+|---|---|---:|---:|---:|---:|
+| Binary | Original | 7.27 | 2.10 | 5.79 / 5.83 | 2.07 / 2.09 |
+| | Combined | 6.73 | 2.10 | 5.62 / 5.66 | 2.04 / 2.07 |
+| Continuous | Original | .335 | .093 | .259 / .261 | .084 / .082 |
+| | Combined | .301 | .091 | .249 / .250 | .078 / .076 |
+| RMST | Original | 5.69 | 1.72 | 4.57 / 4.61 | 1.69 / 1.68 |
+| | Combined | 5.16 | 1.70 | 4.42 / 4.45 | 1.61 / 1.61 |
+
+Leaving the starting arm averages largely alone limited ATE improvements. Feeding alternative coordinates into the entire estimator in the [earlier study](pfn_embedding_geometry_2026-12-19.md) gave better average-effect accuracy and usually better arm calibration. Here a background direction could modify treatment without being a common cause of treatment assignment and prognosis. A practically useful remedy should also address the case in which discarding a direction causes confounding.
