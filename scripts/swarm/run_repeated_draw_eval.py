@@ -38,7 +38,11 @@ from benchmarks.swarm_bench_v1.repeated_draw_eval import (
 )
 from oci.swarm_pipeline.schema import CausalEstimator, CausalPrediction
 from oci.swarm_pipeline.unified_v2 import UnifiedCausalPipelineV22
-from oci.swarm_pipeline.unified_v3 import NestedSmallBaseline, UnifiedCausalPipelineV3
+from oci.swarm_pipeline.unified_v3 import (
+    NestedSmallBaseline,
+    UnifiedCausalPipelineV3,
+    UnifiedCausalPipelineV31,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_OUT = REPO_ROOT / "docs" / "swarm" / "results_repeated_draw_v3_vs_v22.json"
@@ -90,7 +94,14 @@ def _git_head() -> str:
         return "unknown"
 
 
-def _make_cpu_estimators() -> list[CausalEstimator]:
+def _make_cpu_estimators(profile: str = "v3_vs_v22") -> list[CausalEstimator]:
+    if profile == "v31_fresh":
+        return [
+            UnifiedCausalPipelineV22(use_neural_text=False),
+            NestedSmallBaseline(use_neural_text=False),
+            UnifiedCausalPipelineV3(use_neural_text=False),
+            UnifiedCausalPipelineV31(use_neural_text=False),
+        ]
     return [
         CrossFitDRRidgeBaseline(),
         UnifiedCausalPipelineV22(use_neural_text=False),
@@ -127,10 +138,17 @@ def _augment_law_summary(
         ("tmle_score_residual", "tmle_score_residual_max"),
         ("selected_alpha", "selected_alpha_mean"),
         ("propensity_clip_rate", "propensity_clip_rate_mean"),
+        ("oof_gate_margin", "oof_gate_margin_mean"),
     ):
         vals = [float(r[extra_key]) for r in rows if extra_key in r and np.isfinite(r[extra_key])]
         if vals:
             out[out_key] = float(np.max(vals)) if out_key.endswith("_max") else float(np.mean(vals))
+    if any("recal_chosen_counts" in r for r in rows):
+        tot_counts: dict[str, int] = {}
+        for r in rows:
+            for k_rc, v_rc in (r.get("recal_chosen_counts") or {}).items():
+                tot_counts[k_rc] = tot_counts.get(k_rc, 0) + int(v_rc)
+        out["midpoint_recal_chosen_counts"] = tot_counts
     for flag_key, out_key in (
         ("sparse_outcome_warning", "sparse_outcome_warning_rate"),
         ("abstained", "abstention_rate"),
@@ -161,11 +179,21 @@ def _extract_extra_fields(pred: CausalPrediction) -> dict[str, Any]:
         "abstained",
         "selected_alpha",
         "propensity_clip_rate",
+        "oof_gate_margin",
     ):
         if k in pred.extra:
             val = pred.extra[k]
             if isinstance(val, (bool, int, float, str)) or val is None:
                 out[k] = val
+    if "midpoint_recalibration" in pred.extra and isinstance(pred.extra["midpoint_recalibration"], list):
+        counts: dict[str, int] = {}
+        for f_rec in pred.extra["midpoint_recalibration"]:
+            if isinstance(f_rec, Mapping):
+                ch = (f_rec.get("const_path") or {}).get("chosen")
+                if ch is not None:
+                    counts[str(ch)] = counts.get(str(ch), 0) + 1
+        if counts:
+            out["recal_chosen_counts"] = counts
     return out
 
 
@@ -175,6 +203,7 @@ def run_laws_subset(
     *,
     reps_map: Mapping[str, int],
     seed: int = 0,
+    draw_offset: int = 0,
 ) -> dict[str, Any]:
     """Run estimators on identical draws for the requested subset of laws."""
     t_all = time.perf_counter()
@@ -188,8 +217,12 @@ def run_laws_subset(
 
     for law in selected:
         R = int(reps_map.get(law.law_id, law.default_reps))
-        print(f"[repeated_draw] Sampling {law.law_id} (R={R}, n_ctx={law.n_ctx}, n_q={law.n_q})...", flush=True)
-        draws = [law.sample_draw(d_idx) for d_idx in range(R)]
+        print(
+            f"[repeated_draw] Sampling {law.law_id} (R={R}, draw_offset={draw_offset}, "
+            f"n_ctx={law.n_ctx}, n_q={law.n_q})...",
+            flush=True,
+        )
+        draws = [law.sample_draw(draw_offset + d_idx) for d_idx in range(R)]
         draw_digests[law.law_id] = [st.input_digest() for st, _ in draws]
         summary_by_law[law.law_id] = {}
         per_draw_rows[law.law_id] = {}
@@ -202,6 +235,7 @@ def run_laws_subset(
             "n_ctx": law.n_ctx,
             "n_q": law.n_q,
             "reps": R,
+            "draw_offset": draw_offset,
             "is_null_cate": law.is_null_cate,
             "target_population": law.target_population,
             "adjustment_assumption": law.adjustment_assumption,
@@ -219,7 +253,7 @@ def run_laws_subset(
                     pred = est.fit_predict(study, seed=seed)
                     dt = time.perf_counter() - ts
                     row = score_prediction(pred, truth, method_name=est.name)
-                    row["draw_idx"] = d_idx
+                    row["draw_idx"] = draw_offset + d_idx
                     row["input_digest"] = draw_digests[law.law_id][d_idx]
                     row["runtime_sec"] = float(dt)
                     row.update(_extract_extra_fields(pred))
@@ -253,6 +287,7 @@ def run_laws_subset(
         "schema_version": "repeated_draw_eval_v1",
         "git_head": _git_head(),
         "seed": seed,
+        "draw_offset": draw_offset,
         "runtime_sec": round(time.perf_counter() - t_all, 2),
         "methods": [e.name for e in estimators],
         "laws_meta": laws_meta,
@@ -433,17 +468,23 @@ def merge_shards(
         return paired_method_comparison({"per_draw_rows": aligned_rows}, m_a, m_b)
 
     paired_comparisons = {
+        "v3_1_vs_v3": _paired_aligned("unified_causal_pipeline_v3_1", "unified_causal_pipeline_v3"),
+        "v3_1_vs_nested_small_baseline": _paired_aligned("unified_causal_pipeline_v3_1", "nested_small_baseline"),
+        "v3_1_vs_v2_2": _paired_aligned("unified_causal_pipeline_v3_1", "unified_causal_pipeline_v2_2"),
         "v3_vs_nested_small_baseline": _paired_aligned("unified_causal_pipeline_v3", "nested_small_baseline"),
         "v3_vs_v2_2": _paired_aligned("unified_causal_pipeline_v3", "unified_causal_pipeline_v2_2"),
         "nested_small_baseline_vs_v2_2": _paired_aligned("nested_small_baseline", "unified_causal_pipeline_v2_2"),
         "v3_vs_crossfit_dr_ridge": _paired_aligned("unified_causal_pipeline_v3", "crossfit_dr_ridge"),
     }
+    paired_comparisons = {k: v for k, v in paired_comparisons.items() if v}
 
     # Strip heavyweight per-draw fields slightly? Keep full compact per-draw rows for reproducibility!
+    draw_offsets = {m.get("draw_offset", 0) for m in ordered_meta.values()}
     final_obj = {
         "schema_version": "repeated_draw_eval_v1",
         "git_head": git_head,
         "seed": 0,
+        "draw_offset": next(iter(draw_offsets)) if len(draw_offsets) == 1 else sorted(draw_offsets),
         "sum_shard_runtime_sec": round(total_runtime, 2),
         "methods": methods,
         "strata": strata,
@@ -471,14 +512,28 @@ def main() -> None:
     parser.add_argument("--shard-b", type=Path, default=Path("/tmp/rd_shard_b.json"))
     parser.add_argument("--gpu-out", type=Path, default=Path("/tmp/rd_gpu_ablation.json"))
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--draw-offset", type=int, default=0)
+    parser.add_argument("--profile", choices=("v3_vs_v22", "v31_fresh"), default="v3_vs_v22")
     args = parser.parse_args()
 
     if args.mode == "shard_a":
-        res = run_laws_subset(SHARD_A_LAWS, _make_cpu_estimators(), reps_map=DEFAULT_REPS, seed=args.seed)
+        res = run_laws_subset(
+            SHARD_A_LAWS,
+            _make_cpu_estimators(args.profile),
+            reps_map=DEFAULT_REPS,
+            seed=args.seed,
+            draw_offset=args.draw_offset,
+        )
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(res, indent=2), encoding="utf-8")
     elif args.mode == "shard_b":
-        res = run_laws_subset(SHARD_B_LAWS, _make_cpu_estimators(), reps_map=DEFAULT_REPS, seed=args.seed)
+        res = run_laws_subset(
+            SHARD_B_LAWS,
+            _make_cpu_estimators(args.profile),
+            reps_map=DEFAULT_REPS,
+            seed=args.seed,
+            draw_offset=args.draw_offset,
+        )
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(res, indent=2), encoding="utf-8")
     elif args.mode == "gpu_ablation":
@@ -489,7 +544,13 @@ def main() -> None:
         merge_shards([args.shard_a, args.shard_b], args.gpu_out if args.gpu_out.exists() else None, args.out)
     else:
         all_ids = [lw.law_id for lw in get_repeated_draw_laws()]
-        res = run_laws_subset(all_ids, _make_cpu_estimators(), reps_map=DEFAULT_REPS, seed=args.seed)
+        res = run_laws_subset(
+            all_ids,
+            _make_cpu_estimators(args.profile),
+            reps_map=DEFAULT_REPS,
+            seed=args.seed,
+            draw_offset=args.draw_offset,
+        )
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(res, indent=2), encoding="utf-8")
 
