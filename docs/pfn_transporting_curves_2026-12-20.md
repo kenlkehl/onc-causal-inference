@@ -41,6 +41,18 @@ $$
 
 Use $B/(1+B)$ as the weight on the expanded forecast. The formula follows from dividing a normal density with variance 17 by the corresponding density with variance one and averaging over the possible shifted coordinates. It defaults to half if the projection leaves too few degrees of freedom or no new columns. The working model simplifies dependence among the scores and the features. The resulting [weight](../oci/representation_lab/curve_mixer.py) is a candidate prediction rule. Its numerical value has no guaranteed posterior or frequentist interpretation. Detecting residual associations can help adjustment while contributing little to individual effect prediction.
 
+## Exploring the weight on trajectories
+
+In the [interactive comparison](pfn_reader_evidence.html) select **Using trajectories**. Choose a setting, outcome, type of record and prediction. The graph shows how error would change if the weight on the expanded model were the same in every study. The planned equal weighting is at 50%. Searching this graph for a minimum is an exploratory analysis.
+
+Let $a$, $b$ and $c$ be the root mean squared errors with the base forecast, the equal mixture and the expanded forecast. All three use the same patients and the same study weights. For a weight $w$ on the expanded model, the mean squared error is
+
+$$
+(1-w)a^2+wc^2-w(1-w)(2a^2+2c^2-4b^2).
+$$
+
+To see this, write the error of the mixture as the same combination of the two errors and square it. The expression in parentheses is the mean squared difference between the two forecasts. This works for arm means, contrasts, averages and deviations from study averages, which each combine linearly. Calibration groups can change with the ranking, so their errors cannot be reconstructed using this calculation. The display rounds the three inputs to seven decimal places. The [portable prediction command](pfn_numeric_archive_2026-12-20.md) can apply a prespecified weight to new patients.
+
 ## Reproduction
 
 ~~~bash

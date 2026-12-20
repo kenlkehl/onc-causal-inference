@@ -212,6 +212,87 @@ def external(root):
     }
 
 
+def time_comparison(root):
+    """External patients only. The pooled target equally weights three design families."""
+    folder = root / "transport_paths/summary"
+    methods = {"means": "Study arm means"}
+    for label, base in (("text", "Text"), ("combined", "Text + series")):
+        for rule, version in (
+            ("base", "base"),
+            ("curves", "added trajectories"),
+            ("half", "50–50 blend"),
+            ("adaptive", "study weight"),
+        ):
+            methods[label + "_" + rule] = base + " · " + version
+
+    settings = {
+        "table": "Clinical attributes",
+        "series": "Repeated measurements",
+        "mixed": "Both sources",
+    }
+    terms = {"all": "Equal weight for the three settings"}
+    for key, name in settings.items():
+        terms[key] = name + " · Both policies"
+        terms[key + "_random"] = name + " · Randomized"
+        terms[key + "_observed"] = name + " · Clinical selection"
+
+    data = {key: defaultdict(dict) for key in terms}
+    for src in ("balanced", "setting", "policy"):
+        for r in rows(folder / (src + ".csv")):
+            if r["origin"] != "external":
+                continue
+            key = "all" if src == "balanced" else r["setting"]
+            if src == "policy":
+                key += "_" + r["policy"]
+            if key not in data or r["method"] in data[key][r["ot"]]:
+                raise ValueError("unmatched treatment studies")
+            data[key][r["ot"]][r["method"]] = summary(r)
+    validate(data, methods)
+    for ot in OUTCOMES:
+        for method in methods:
+
+            def query(setting, metric, endpoint=ot, reader=method):
+                return data[setting][endpoint][reader][metric]
+
+            if sum(query(s, "cases") for s in settings) != query("all", "cases"):
+                raise ValueError("missing settings for treatment comparison")
+            for s in settings:
+                if sum(
+                    query(s + "_" + p, "cases") for p in ("random", "observed")
+                ) != query(s, "cases"):
+                    raise ValueError("missing policy")
+            for m in ("cate", "avg", "within", "cerr", "terr", "ccal", "tcal"):
+                combined = sum(query(s, m) ** 2 for s in settings) / len(settings)
+                if not math.isclose(
+                    combined, query("all", m) ** 2, rel_tol=1.0e-5, abs_tol=2.0e-7
+                ):
+                    raise ValueError("mismatched balanced analysis")
+        for sub in data.values():
+            for prefix in ("text", "combined"):
+                low, mid, high = [
+                    sub[ot][prefix + "_" + k] for k in ("base", "half", "curves")
+                ]
+                for name in ("cate", "avg", "within", "cerr", "terr"):
+                    if (
+                        not abs(low[name] - high[name]) - 3.0e-7
+                        <= 2 * mid[name]
+                        <= low[name] + high[name] + 3.0e-7
+                    ):
+                        raise ValueError("inconsistent mixture of forecasts")
+    return {
+        "title": "Using trajectories",
+        "heading": "When do repeated measurements help?",
+        "text": "Each study predicts outcomes in a different cohort within the same cancer. The base includes PFN numbers. Text uses the notes to estimate trajectories. Text + series uses separate dated measurements as well and fits trajectories to those. Each setting has both randomized and clinically selected treatment. The default gives the three settings equal importance. This exploratory comparison uses six cancers and 22 cohorts.",
+        "methods": methods,
+        "data": data,
+        "terms": terms,
+        "base": "text_base",
+        "focus": "text_half",
+        "blend": True,
+        "source": "pfn_transporting_curves_2026-12-20.md",
+    }
+
+
 def pathways(root):
     methods = {
         "means": "Study arm means",
@@ -889,7 +970,7 @@ def main(a):
             )
         )
     if not a.partial:
-        studies.append(external(a.root))
+        studies.extend((external(a.root), time_comparison(a.root)))
     studies.append(development(a.root, full=not a.partial))
     if not a.partial:
         studies.extend(
