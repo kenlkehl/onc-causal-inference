@@ -75,11 +75,24 @@ def features(a, i, spec):
         raise ValueError("wrong base")
     base = x["view_large"]
     for k, v in METHODS.items():
+        label = k.removesuffix("_wide")
+        old = x["view_temporal" if label == "notes" else "view_longitudinal"]
+        width = old.shape[1]
+        if not 4 <= width <= 128 or width % 4:
+            raise ValueError("wrong channel count")
+        wide = k.endswith("_wide")
         if tags[v] != spec["inputs"][DEVELOP[i]] or x[v].shape != (
             len(rows),
-            256 if k.endswith("_wide") else 128,
+            width * (2 if wide else 1),
         ):
             raise ValueError("wrong representation")
+        if wide:
+            subset = x[v].reshape(len(rows), -1, 8)[:, :, [0, 1, 2, 6]]
+            np.testing.assert_array_equal(
+                subset.reshape(len(rows), -1), x[METHODS[label]]
+            )
+        elif not np.array_equal(np.isnan(x[v]), np.isnan(old)):
+            raise ValueError("different patient coverage")
         matrices[k] = np.column_stack((base, x[v]))
     original = np.column_stack((base, x["view_temporal"]))
     return matrices, original, rows
