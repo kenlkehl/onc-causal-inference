@@ -191,3 +191,36 @@ key=$("${run[@]}")
 ~~~
 
 The [experimental driver](../scripts/estimator_lab/hybrid_followup.py) substitutes the working response inside a single process for one fit at a time. Run disjoint parts in separate processes. The [tests](../tests/test_hybrid_followup.py) check the equivalence with the original predictor, restoration on failure, the correction for each arm and the rejection of unsupported follow-up.
+
+## Results with the full hybrid
+
+The [fixed comparison](../scripts/estimator_lab/hybrid_followup.py) completed all 672 stress conditions and 192 clinical simulations. The study digest was `92915f7d91cc364b8a57cc9fb3443c7f02af40d646eab64ce51ca6842145e0cb`. In the six external cohorts, the proposed mean correction improved overall CATE, ATE, pooled arm error and grouped calibration compared with the original predictor, including after omitting each cancer. **Calibrating the censoring model accounted for almost all of that improvement.** The bound on the weights and the separate correction for the mean made little difference in these histories.
+
+Each entry is RMSE in percentage points of the restricted time horizon. Arm and calibration pool the two arms.
+
+| External patients | CATE | ATE | Arm | Calibration |
+|---|---:|---:|---:|---:|
+| Original | 7.033 | 2.408 | 8.332 | 2.711 |
+| Calibrated with limit of 20 | 6.922 | 2.264 | 8.250 | 2.658 |
+| Calibrated with limit of 5 | 6.922 | 2.264 | 8.250 | 2.658 |
+| Limit of 5 with adjustment for arm means | 6.922 | 2.264 | 8.250 | 2.658 |
+
+The first calibration step lowered random-assignment ATE error from 1.616 to 1.416 and selective-assignment error from 2.998 to 2.872. CATE error changed from 6.855 to 6.716 and from 7.206 to 7.121, respectively. The clinical data here are generated records with simulated survival and loss to follow-up.
+
+### Censoring stress test
+
+Each cell gives CATE / ATE RMSE. Each row pools 24 draws, two sample sizes and both allocation policies.
+
+| Loss to follow-up | Original | Calibrated | Lower limit | Lower limit with corrected mean |
+|---|---|---|---|---|
+| None | 4.32 / 2.10 | 4.32 / 2.10 | 4.32 / 2.10 | 4.32 / 2.10 |
+| Depends on arm | 4.71 / 2.37 | 4.62 / 2.35 | 4.62 / 2.35 | 4.62 / 2.35 |
+| Simple covariate model | 4.80 / 2.50 | 4.68 / 2.31 | 4.81 / 2.39 | 4.82 / 2.41 |
+| Pair of covariates | 4.87 / 2.49 | 4.77 / 2.44 | 4.88 / 2.53 | 4.88 / 2.54 |
+| Changes over time | 4.74 / 2.49 | 4.68 / 2.39 | 4.71 / 2.41 | 4.73 / 2.45 |
+| Weak support | 5.83 / 3.20 | 5.73 / 3.12 | 5.35 / 2.68 | 5.46 / 2.89 |
+| Shared hidden cause | 6.97 / 5.57 | 6.92 / 5.56 | 6.92 / 5.56 | 6.92 / 5.56 |
+
+The primary mean adjustment was unfavorable in the pair case. CATE improved under just one of the 24 omissions there and ATE under none. Calibration with the higher weight limit improved CATE and ATE in all 24 omissions for both the pair and simple covariate scenarios. Conversely the lower limit alone performed best with weak support. No choice resolved the effect of a shared hidden cause.
+
+On this evidence, the most promising general change is to test calibrated censoring with the existing weight limit. The [reserved comparison](pfn_reserved_histories_2026-12-19.md) retains the original estimator as primary. The second, independently drawn follow-up experiment can also test the primary mean adjustment above without substituting one model into the main comparison.

@@ -40,6 +40,10 @@ EXTRA = {
     "evaluation/summary/profiles": "all variation type assignment population",
     "evaluation/summary/combination": "overall law constant policy cohort omit",
     "evaluation/summary/selection": "overall law cohort censor omit",
+    "evaluation/replicate/summary": (
+        "overall cohort policy mechanism strength source design omissions support "
+        "followup_overall followup_policy followup_cohort followup_source followup_case followup_layers"
+    ),
     "transport/summary": "order changes",
     "pathway/summary": "family family_policy size omit probes conditions",
     "discovered/paired": "overall law family cohort policy size omit probes recognition",
@@ -125,8 +129,9 @@ This package contains tables of aggregate results for simulated clinical studies
 * Start with evaluation/summary/overall.csv and paired.csv. The two prespecified choices and their rationale are in evaluation/plan.json. The reference names are explained in evaluation/labels.json. The other built-in references are unadjusted arm means, eight routine fields, both trained modalities plus these fields and all documented measurements.
 * In evaluation/summary, draws describes each condition and coverage counts supported outcomes. The size column in this comparison indicates the strength class of the simulated effect. The law, strength, site and assignment tables break down the primary comparisons. Policy comparisons restricted to matched supported scenarios appear in paired_policy. The subfolders contain model combination comparisons, calibration profiles and a separate diagnostic of sensitivity to treatment selection.
 * Each row of evaluation/study_scores.csv is one fitted method in one study. No row is a patient. The five fields ot, cohort, law, repeat and policy identify a study. Cases under two policies share the patient sample and true means. Use paired comparisons.
+* evaluation/replicate covers a second independent draw of the treatments and outcomes for the same patients. Compare method and channel within endpoint. The c, t and d channels refer to arm zero, arm one and the treatment contrast. The fraction columns estimate how much squared error depends on sampling the treatments and outcomes. Sampling error can put an estimate above one. The supplementary followup files compare methods for handling loss to follow-up in the second study.
 * transport contains between-cohort comparisons. The 22 underlying cohorts are grouped by six cancer families. The external rows score new cohorts. The development and exploratory comparisons reuse the same patients in multiple simulations. Do not pool studies across tables.
-* width15, dev6, whole, order, pretreatment, exposure and cross_plan cover numerical content, reader training and how to present learned features. pathway, discovered and tree cover raw time courses and inferred measurement types. large_binary and pooled compare context sizes. geometry and axes use a separate statistical simulation. anonymous examines representations learned without treatment supervision. excluded removes certain types of measurements from the historical response simulator.
+* width15, dev6, whole, order, pretreatment, exposure and cross_plan cover numerical content, reader training and how to present learned features. pathway, discovered and tree cover raw time courses and inferred measurement types. large_binary and pooled compare context sizes. geometry, axes and mixed_vectors use separate statistical simulations of anonymous features. anonymous examines representations learned without treatment supervision. excluded removes certain types of measurements from the historical response simulator.
 * support, coverage_cases, sensitivity and calibrated_reader compare changes in record availability. followup, support_slope, censor_stress and hybrid_followup concern time-to-event estimation. calibration and reliability concern adjustment of predictions. overlap counts records and exact text matches.
 
 ## Units and calculations
@@ -245,6 +250,18 @@ def paths(a):
     yield "evaluation/labels.json", dump(labels)
     yield "evaluation/plan.json", dump(protocol["plan"])
     yield "evaluation/protocol.json", dump(protocol)
+    again = root / "evaluation/replicate"
+    yield (
+        "evaluation/replicate/protocol.json",
+        dump(json.loads((again / "protocol.json").read_text())),
+    )
+    with gzip.open(
+        again / "summary/study_moments.csv.gz", "rt", newline="", encoding="utf-8"
+    ) as f:
+        yield (
+            "evaluation/replicate/study_moments.csv",
+            parse("replicated moments", csv.reader(f)),
+        )
 
 
 def serialize(items, file):
@@ -387,6 +404,76 @@ def reproduce(protocol, conditions, scores, overall):
         raise ValueError("incomplete summary")
 
 
+def check_replication(protocol, audit, support, moments, summary):
+    key = hashlib.sha256(
+        json.dumps(protocol, sort_keys=True, allow_nan=False).encode()
+    ).hexdigest()
+    if key != audit["primary"]:
+        raise ValueError("different primary protocol")
+
+    def group(row):
+        return tuple(row[k] for k in SCORES[:5])
+
+    expected = set(
+        product(
+            protocol["outcomes"],
+            protocol["groups"],
+            protocol["scenarios"],
+            map(str, range(protocol["draws"])),
+            protocol["policies"],
+        )
+    )
+    paired = set()
+    for row in support:
+        k = group(row)
+        if k not in expected or row["paired"] != str(
+            row["first"] == row["second"] == "True"
+        ):
+            raise ValueError("unexpected replication condition")
+        expected.remove(k)
+        if row["paired"] == "True":
+            paired.add(k)
+    if expected:
+        raise ValueError("missing repeated studies")
+    requested = set(product(paired, audit["readers"], "ctd"))
+    by = defaultdict(list)
+    for row in moments:
+        k = group(row), row["method"], row["channel"]
+        if k not in requested:
+            raise ValueError("unexpected replicated scores")
+        requested.remove(k)
+        by[row["ot"], k[1], k[2]].append(row)
+    if requested:
+        raise ValueError("missing replicated scores")
+    for line in summary:
+        k = line["ot"], line["method"], line["channel"]
+        group_rows = by.pop(k, [])
+        if not group_rows or len(group_rows) != int(line["cases"]):
+            raise ValueError("unexpected replicated totals")
+        scale = 1.0 if k[0] == "continuous" else 100.0
+        for prefix in ("", "mean_", "within_"):
+            total, noise, systematic = [
+                math.fsum(float(row[prefix + stat]) for row in group_rows)
+                / len(group_rows)
+                for stat in ("mse", "noise", "persistent")
+            ]
+            if not math.isclose(
+                total, noise + systematic, rel_tol=1.0e-9, abs_tol=1.0e-11
+            ):
+                raise ValueError("replicated decomposition")
+            for suffix, value in (
+                ("error", scale * math.sqrt(total)),
+                ("variable", scale * math.sqrt(noise)),
+                ("systematic_mse", scale * scale * systematic),
+            ):
+                if not math.isclose(
+                    value, float(line[prefix + suffix]), rel_tol=1.0e-8, abs_tol=1.0e-9
+                ):
+                    raise ValueError("replicated error missed")
+    if by:
+        raise ValueError("incomplete replication")
+
+
 def check_study(z):
     def records(name):
         with z.open("evaluation/" + name + ".csv") as f:
@@ -397,6 +484,15 @@ def check_study(z):
         protocol["plan"]["methods"]
     ) != set(json.loads(z.read("evaluation/labels.json"))):
         raise ValueError("label mismatch")
+    if "evaluation/replicate/protocol.json" in z.namelist():
+        audit = json.loads(z.read("evaluation/replicate/protocol.json"))
+        check_replication(
+            protocol,
+            audit,
+            records("replicate/summary/support"),
+            records("replicate/study_moments"),
+            records("replicate/summary/overall"),
+        )
     reproduce(
         protocol,
         records("summary/draws"),
