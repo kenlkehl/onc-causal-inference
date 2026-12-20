@@ -333,3 +333,62 @@ def test_same_control_for_external_number_comparison(tmp_path):
     path.write_text(path.read_text().replace("text_curve", "missing", 1))
     with pytest.raises(ValueError, match="missing reference"):
         evidence.numeric_transfer(tmp_path)
+
+
+def test_classical_controls_keep_the_same_patients(tmp_path):
+    folder = tmp_path / "reader_controls/summary"
+    folder.mkdir(parents=True)
+    groups = {
+        "overall": ("none", ("overall",)),
+        "policy": ("policy", ("observed", "random")),
+        "draw": ("draw", ("first", "second")),
+        "population": ("cohort", ("kidney_q04", "melanoma_q03")),
+        "law": (
+            "law",
+            [
+                "zero",
+                "common",
+                "link",
+                "single",
+                "rare",
+                "pair",
+                "triple",
+                "boundary",
+                "hierarchy",
+                "many",
+            ],
+        ),
+    }
+    methods = [
+        "hybrid",
+        "mean",
+        "ridge_r",
+        "sparse_constant",
+        "sparse_soft",
+        "separate",
+    ]
+    for file, (key, labels) in groups.items():
+        records = [
+            {**row(m, ot), key: label, "reader": reader}
+            for reader in ("all", "full")
+            for label in labels
+            for ot in evidence.OUTCOMES
+            for m in methods
+        ]
+        with (folder / (file + ".csv")).open("w") as f:
+            w = csv.DictWriter(f, fieldnames=list(records[0]))
+            w.writeheader()
+            w.writerows(records)
+    page = evidence.history_controls(tmp_path)
+    assert len(page["data"]) == 34
+    assert page["terms"]["all"] == "Notes and series · All studies"
+    assert set(page["data"]["regression=full_law_rare"]["rmst"]) == set(methods)
+    assert page["base"] == "sparse_soft" and page["focus"] == "hybrid"
+    path = folder / "draw.csv"
+    lines = path.read_text().splitlines()
+    path.write_text("\n".join(lines[:-1]))
+    with pytest.raises(ValueError):
+        evidence.history_controls(tmp_path)
+    path.write_text("\n".join(lines[:-18]))
+    with pytest.raises(ValueError, match="incomplete study breakdown"):
+        evidence.history_controls(tmp_path)

@@ -1115,6 +1115,75 @@ def numeric_transfer(root):
     }
 
 
+def history_controls(root):
+    """Compare estimators using exactly the same chart features and studies."""
+    methods = {
+        "sparse_soft": "Sparse interaction regression",
+        "hybrid": "Hybrid",
+        "mean": "Study arm means",
+        "separate": "Independent arm models",
+        "ridge_r": "Ridge R-learner",
+        "sparse_constant": "Sparse constant effect",
+    }
+    sources = {"full": "Notes", "all": "Notes and series"}
+    subgroups = {
+        "overall": ("", {"": "All studies"}),
+        "policy": ("policy", {"observed": "Selected", "random": "Randomized"}),
+        "population": ("cohort", {"kidney_q04": "Kidney", "melanoma_q03": "Melanoma"}),
+        "draw": ("draw", {"first": "First draw", "second": "Second draw"}),
+        "law": (
+            "law",
+            {
+                "zero": "Zero effect",
+                "common": "Constant difference",
+                "link": "Common multiplier",
+                "single": "One factor",
+                "rare": "Rare subgroup",
+                "pair": "Pair product",
+                "triple": "Three-factor product",
+                "boundary": "Smooth boundary",
+                "hierarchy": "Shared factors",
+                "many": "Six components",
+            },
+        ),
+    }
+
+    def conditions():
+        folder = root / "reader_controls/summary"
+        for source, caption in sources.items():
+            for file, (field, labels) in subgroups.items():
+                for r in rows(folder / (file + ".csv")):
+                    if r["reader"] not in sources or r["method"] not in methods:
+                        raise ValueError("unknown reader or estimator")
+                    if r["reader"] != source:
+                        continue
+                    value = r[field] if field else ""
+                    key = (
+                        "all"
+                        if source == "all" and not field
+                        else f"regression={source}_{file}_{value}"
+                    )
+                    yield key, caption + " · " + labels[value], r["method"], r
+
+    section = comparisons(
+        methods,
+        conditions(),
+        "What does the hybrid add after reading the notes?",
+        "Every method sees identical learned features and study outcomes. The notes include numeric mentions. The series adds separately recorded measurements. Both factual draws reuse the same patients in kidney cancer and melanoma. Use the study arm means to see how far each fit moves beyond a constant prediction.",
+        "pfn_same_reader_2026-12-20.md",
+    )
+    if len(section["data"]) != len(sources) * sum(
+        len(v) for _, v in subgroups.values()
+    ):
+        raise ValueError("incomplete study breakdown")
+    return {
+        **section,
+        "title": "Same features",
+        "base": "sparse_soft",
+        "focus": "hybrid",
+    }
+
+
 def projection(root):
     methods = {
         "reference": "Hybrid · full sample",
@@ -1342,6 +1411,8 @@ def main(a):
         )
     if not a.partial:
         studies.extend((external(a.root), time_comparison(a.root)))
+        if a.reserved:
+            studies.append(history_controls(a.root))
     studies.append(development(a.root, full=not a.partial))
     if not a.partial:
         studies.extend(
