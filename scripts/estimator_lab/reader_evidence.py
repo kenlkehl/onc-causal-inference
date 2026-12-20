@@ -80,6 +80,10 @@ EXTRA = {
     "probability/summary": "overall cohort family law policy size omit agreement measurement measurement_by_cohort calibration",
     "event_rates/summary": "overall exposure law realized population paired zero",
     "selection_null/summary": "partition components nuisance",
+    "projection/summary": (
+        "support overall policy heterogeneity family law size site censor "
+        "weights paired paired_policy paired_effect"
+    ),
     "local_stability/summary": "concentration coverage overall cohort law agreement rare",
     "reader_choice/summary": "weights setting policy law site pilots balanced",
     "jitter/summary": "overall cohort family law policy size omit events counts",
@@ -189,6 +193,8 @@ SENSITIVE = {
     "tokens",
 }
 README = """# Synthetic reader study results
+
+The projection folder compares held-out calibrations of treatment effects against full and reduced-data hybrid fits. Tables keep the clinical replays and newly simulated populations separate. The measurements, data splits and controls are in pfn_calibrating_contrasts_2026-12-20.md.
 
 The selection_null tables describe the decomposition of false continuous treatment effects in the group_clinical panel. Rows describe a full simulated study, a method within a study or a group of patients. See pfn_spurious_effects_2026-12-20.md for measures and interpretation.
 
