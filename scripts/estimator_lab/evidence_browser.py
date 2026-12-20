@@ -1040,6 +1040,81 @@ def subgroups(root):
     }
 
 
+def numeric_transfer(root):
+    """Matched numeric supervision and timing contrasts in different cohorts."""
+    methods = {
+        "text_curve": "Notes · smooth curves",
+        "text_rank": "Notes · visit percentiles",
+        "text_distribution": "Notes · dates and values",
+        "amount": "Notes · paired PFN with amounts",
+        "masked": "Notes · paired PFN with amounts hidden",
+        "text_base": "Notes · background alone",
+        "both_base": "Both sources · background alone",
+        "both_curve": "Both sources · smooth curves",
+        "both_rank": "Both sources · visit percentiles",
+        "both_distribution": "Both sources · dates and values",
+    }
+    families = {
+        "series": "Trajectory",
+        "windows": "Time window",
+        "mixed": "Mixed",
+        "table": "Table",
+    }
+
+    def entries():
+        repeats = {}
+        for file in ("overall", "policy"):
+            for source in ("visit_shapes", "numeric_transfer", "history_distribution"):
+                for r in rows(root / source / "summary" / (file + ".csv")):
+                    if r["origin"] != "external":
+                        continue
+                    key = r["method"]
+                    if source == "history_distribution":
+                        setting = "windows"
+                        if key not in ("text_raw", "both_raw"):
+                            continue
+                        key = key.removesuffix("_raw") + "_distribution"
+                    else:
+                        setting = r["setting"]
+                    if key not in methods:
+                        continue
+                    label = families[setting]
+                    if file == "policy":
+                        label += (
+                            " · "
+                            + {"observed": "Selected", "random": "Randomized"}[
+                                r["policy"]
+                            ]
+                        )
+                    part = "all" if label == "Trajectory" else "numeric=" + label
+                    if key in ("text_curve", "both_curve"):
+                        token = part, r["ot"], key
+                        if source == "numeric_transfer":
+                            if summary(r) != repeats.pop(token, None):
+                                raise ValueError("different reference predictions")
+                            continue
+                        repeats[token] = summary(r)
+                    yield part, label, key, r
+        if repeats:
+            raise ValueError("missing reference comparison")
+
+    view = comparisons(
+        methods,
+        entries(),
+        "Which number reader transfers to new patients?",
+        "Each group shares the same patients, assigned treatments and outcomes. Compare new patients in a separate cohort for each of six cancers. The notes background includes words and a numeric PFN trained on randomized responses. The two paired PFNs replace that component while retaining the same smooth curves. Hiding amounts only affects the paired PFN. Models using both sources also see a separate dated record. The option labeled ‘dates and values’ summarizes their joint distribution within each patient.",
+        "pfn_pairing_transfer_2026-12-20.md",
+    )
+    if len(view["data"]) != 12:
+        raise ValueError("missing treatment or time setting")
+    return {
+        **view,
+        "title": "Numbers across cohorts",
+        "base": "text_curve",
+        "focus": "text_rank",
+    }
+
+
 def projection(root):
     methods = {
         "reference": "Hybrid · full sample",
@@ -1273,6 +1348,7 @@ def main(a):
             (
                 pathways(a.root),
                 numerical_training(a.root),
+                numeric_transfer(a.root),
                 changing(a.root),
                 logging(a.root),
                 confounding(a.root),

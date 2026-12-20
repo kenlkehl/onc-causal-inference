@@ -278,3 +278,58 @@ def test_causal_comparisons_hold_assignment_constant(tmp_path):
     panel = evidence.logging(tmp_path)
     assert "law=joint" in panel["data"]
     assert "held_window" in panel["methods"]
+
+
+def test_same_control_for_external_number_comparison(tmp_path):
+    for file in ("overall", "policy"):
+        for folder in ("visit_shapes", "numeric_transfer", "history_distribution"):
+            path = tmp_path / folder / "summary" / (file + ".csv")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            data = []
+            for setting in ("table", "series", "mixed", "windows"):
+                groups = {
+                    "visit_shapes": [
+                        "text_curve",
+                        "both_curve",
+                        "text_rank",
+                        "both_rank",
+                        "text_base",
+                        "both_base",
+                    ],
+                    "numeric_transfer": [
+                        "text_curve",
+                        "both_curve",
+                        "amount",
+                        "masked",
+                        *(
+                            ("text_distribution", "both_distribution")
+                            if setting != "windows"
+                            else ()
+                        ),
+                    ],
+                    "history_distribution": ["text_raw", "both_raw"]
+                    if setting == "windows"
+                    else [],
+                }
+                for policy in ("random", "observed") if file == "policy" else ("",):
+                    for ot in evidence.OUTCOMES:
+                        for k in groups[folder]:
+                            data.append(
+                                {
+                                    **row(k, ot),
+                                    "setting": setting,
+                                    "policy": policy,
+                                    "origin": "external",
+                                }
+                            )
+            with path.open("w") as f:
+                writer = csv.DictWriter(f, fieldnames=data[0])
+                writer.writeheader()
+                writer.writerows(data)
+    result = evidence.numeric_transfer(tmp_path)
+    assert len(result["methods"]) == 10 and len(result["terms"]) == 12
+    assert "both_distribution" in result["data"]["numeric=Time window"]["binary"]
+    path = tmp_path / "numeric_transfer/summary/overall.csv"
+    path.write_text(path.read_text().replace("text_curve", "missing", 1))
+    with pytest.raises(ValueError, match="missing reference"):
+        evidence.numeric_transfer(tmp_path)

@@ -95,6 +95,7 @@ EXTRA = {
     "local_stability/summary": "concentration coverage overall cohort law agreement rare",
     "linked/summary": "overall law effects paired efficiency",
     "moments/summary": "support overall law activation omit",
+    "repeated_directions/summary": "support overall law agreement omit",
     "visit_shapes/summary": "coverage overall site law policy",
     "numeric_transfer/summary": "coverage overall site law policy",
     "reader_choice/summary": "weights setting policy law site pilots balanced",
@@ -208,7 +209,7 @@ README = """# Synthetic reader study results
 
 The visit_shapes tables compare four smooth time summaries (curve) and eight continuous visit percentiles (rank). Half and rankhalf average the corresponding prediction with the original reader. The numeric_transfer tables compare prediction of paired records from notes with amounts (amount), without amounts (masked) and the reader trained using historical responses (text_curve). Distribution denotes uncorrected frequency summaries of the value and date. See pfn_visit_transfer_2026-12-20.md and pfn_pairing_transfer_2026-12-20.md.
 
-The moments tables compare average effects under linear, quadratic and cubic adjustments for shared features. Half refers to an equal mixture with the reference. These arm errors concern the population mean. See pfn_shared_variation_2026-12-20.md.
+The moments tables compare average effects under linear, quadratic and cubic adjustments for shared features. The repeated_directions tables compare nonlinear directions learned in separate patient groups. Half refers to an equal mixture with the reference. These arm errors concern the population mean. See pfn_shared_variation_2026-12-20.md and pfn_repeated_directions_2026-12-20.md.
 
 The product_trials folder compares a broad randomized-trial search on anonymous signs with and without confidence, a learned rank, rotated signs and a measured reference. Values are in percentage points for errors, percentages for gain and fractions for the alignment scores. See pfn_interactions_in_notes_2026-12-20.md.
 
