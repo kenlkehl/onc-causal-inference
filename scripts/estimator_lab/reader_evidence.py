@@ -119,6 +119,7 @@ EXTRA = {
     "person/summary": "overall by_variation panel_weighted case_weighted constant sample omit",
     "edits/summary": BASIC,
     "paired_numbers/summary": BASIC,
+    "training_exposure/summary": BASIC,
     "differences/trial/summary": BASIC,
     "differences/paired/summary": BASIC,
     "rotation/scores": BASIC + " terms",
@@ -174,6 +175,7 @@ PROBES = (
     "environment/probes",
     "edits/summary",
     "paired_numbers/summary",
+    "training_exposure/summary",
     "differences/trial/summary",
     "differences/paired/summary",
     "language/probes",
@@ -221,6 +223,8 @@ The prescription tables combine the previous treatment-only search with out-of-f
 The linked folder compares estimates of the average benefit using notes and extra measurements available on a subset. The linkage folder checks for variation in bias between documentation groups. Gap reports the RMSE in the difference between groups in percentage points. See pfn_linked_calibration_2026-12-20.md.
 
 The reader_controls folder compares regression and hybrid treatment methods given the same 224 or 288 learned features from the notes or combined histories. Negative paired differences indicate less error with the hybrid. The cohort and sample restrictions are explained in pfn_same_reader_2026-12-20.md.
+
+The training_exposure folder compares the same neural history reader trained with one, eight or 64 observations per historical patient from each of two sets of randomized questions. The b0 and b1 suffixes identify these sets and k0 gives untrained weights. See pfn_training_exposure_2026-12-20.md for the controls and study design.
 
 The thresholds folder compares searches over median or several candidate cutoffs per measurement. Second refits once on residuals. Paired changes subtract the base from the method. Risk errors are in percentage points and treatment gain is a percentage. See pfn_learning_cutoffs_2026-12-20.md.
 
