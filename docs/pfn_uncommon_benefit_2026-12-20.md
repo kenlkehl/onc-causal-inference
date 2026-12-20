@@ -92,3 +92,43 @@ for panel in vectors clinical; do
     "${study[@]}" --frozen "$key" --report "$d/summary"
 done
 ~~~
+
+## What happened on the oncology records?
+
+**The search could locate a larger part of the true subgroup difference with a complete table. It often did little for text and could invent differences under treatment selection.** All 936 clinical conditions had the required support. The table below uses only the 144 uncommon-group conditions per endpoint. On average, 9.0% of the new patients were in the group. Each entry compares the original hybrid with the prespecified guarded search. Rows labeled text include the 144 text features and the 80 numeric features.
+
+Errors are percentage points for binary outcomes, noise standard deviations for continuous outcomes and percentages of the horizon for RMST. Recovery is the average estimated gap in the correct direction divided by the actual gap, calculated within each study before averaging.
+
+| Outcome and input | CATE | Inside group | Outside group | Gap recovered | ATE | Arm calibration |
+|---|---:|---:|---:|---:|---:|---:|
+| Binary, table | 6.65 → 6.10 | 20.26 → 18.03 | 3.44 → 3.65 | 12.8 → 22.4% | 2.37 → 2.38 | 2.58 → 2.56 |
+| Binary, text | 7.13 → 7.08 | 20.30 → 19.79 | 4.22 → 4.35 | 8.3 → 10.0% | 2.78 → 2.79 | 2.93 → 2.93 |
+| Continuous, table | .264 → .277 | .705 → .712 | .175 → .198 | 21.4 → 32.9% | .093 → .099 | .112 → .110 |
+| Continuous, text | .323 → .330 | .759 → .779 | .246 → .251 | 14.2 → 13.1% | .166 → .167 | .154 → .149 |
+| RMST, table | 5.88 → 5.24 | 18.37 → 15.79 | 2.98 → 3.12 | 26.4 → 45.9% | 1.96 → 1.99 | 2.58 → 2.87 |
+| RMST, text | 7.02 → 7.18 | 21.11 → 21.01 | 3.53 → 3.96 | 14.5 → 17.4% | 2.81 → 2.83 | 2.84 → 2.97 |
+
+An average gap can move closer to the truth while errors for individual patients grow. For example, with continuous outcomes on the table, replacing the estimate in a few damaging cases outweighed smaller improvements elsewhere. The guarded search improved CATE error in 44% of those studies and worsened it in 18%. The rest were essentially unchanged. The blend that always uses half the search reduced pooled CATE error from .264 to .253, but the average conceals different behavior under selection and randomization. For small effects under selection, a common treatment effect gave .197, the original gave .299, and the half blend gave .313. The corresponding randomized values were .148, .125 and .119.
+
+For binary outcomes replacing the entire variation estimate with the subgroup search reduced error **inside** the group to 17.44 points on the table and 19.89 on text. Outside, errors rose to 3.71 and 4.53. Text CATE error overall rose from 7.13 to 7.22. At this prevalence apparent success at finding a minority has to be judged alongside errors in the other 91% of patients.
+
+The zero-effect conditions exposed a more serious problem. Under selection the original text model had a within-study predicted standard deviation of .99% of the RMST horizon, even though treatment changed nothing. This rose to 3.41% with full replacement and 3.48% with the guarded method. Continuous outcomes had large false estimates even with the original model. The [diagnostic replay](pfn_spurious_effects_2026-12-20.md) traces those errors, and a [matched study](pfn_calibrating_contrasts_2026-12-20.md) tests a correction using out-of-fold observations.
+
+## Does a larger sample make up for mixing all the measurements together?
+
+**In these studies it did very little.** There are 1,872 synthetic settings including controls, with both sample sizes supported. The same 78 features were supplied directly or standardized and multiplied by an orthogonal matrix. The transformation preserves every distance in standardized space. In this comparison the estimators treat all supplied columns as candidate measurements. They have no inverse transformation. The [separate experiment on dense inputs](pfn_embedding_geometry_2026-12-19.md) considers learning new axes from the context patients.
+
+The table compares the hybrid to the guarded search on 144 uncommon-group conditions per cell, averaged across the two sizes of benefit and both treatment policies. The 12 populations share the same new patients at each study size. Average prevalence among them was 8.46%. “Gap” measures recovery of the difference in effects between groups. It is distinct from the percentage of patient variation recovered in squared error.
+
+| Outcome | Representation | Gap at 4,096 | Gap at 16,384 | CATE at 16,384 | Error inside group at 16,384 | ATE at 16,384 |
+|---|---|---:|---:|---:|---:|---:|
+| Binary | Table | 17 → 23% | 39 → 53% | 5.00 → 4.10 | 14.90 → 12.23 | 1.55 → 1.57 |
+| | Rotated | 0.5 → 0.5% | 3.7 → 2.7% | 6.75 → 6.78 | 21.78 → 22.02 | 2.02 → 2.02 |
+| Continuous | Table | 30 → 42% | 47 → 65% | .175 → .165 | .464 → .420 | .054 → .056 |
+| | Rotated | 2.5 → 1.4% | 5.5 → 3.2% | .249 → .246 | .722 → .729 | .088 → .088 |
+| RMST | Table | 31 → 48% | 51 → 70% | 4.52 → 3.60 | 12.16 → 9.41 | 1.10 → 1.13 |
+| | Rotated | 2.1 → 2.0% | 5.9 → 4.3% | 7.03 → 7.11 | 21.26 → 21.72 | 2.16 → 2.16 |
+
+With 16,384 patients, binary characteristics and large subgroup effects, the guarded search recovered 91%, 95% and 97% of the gap on the table. Rotation reduced these to 5%, 6% and 7%. With graded characteristics, the corresponding changes were 57% to 2%, 61% to 2% and 66% to 2%. The search's short list of possible cut points is better suited to binary characteristics. In the rotated setting the response still depends on at most three of the original measurements, but a single condition on such a measurement can involve every observed coordinate.
+
+Under a true zero effect with selective assignment, the larger table sample still produced false variation. Its standard deviation for RMST rose from 1.89 to 2.72% of the horizon with the guard. At this sample size and across the uncommon groups, estimating the whole effect with a constant gave lower continuous CATE error on rotated inputs (.238) than the hybrid (.249), the guard (.246) or the half blend (.241). I would keep the subgroup search available for research where the individual columns can be interpreted and a rare response is plausible. These data give little reason to apply it automatically to a learned embedding.
