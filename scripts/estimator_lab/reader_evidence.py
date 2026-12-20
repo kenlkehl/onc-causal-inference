@@ -39,6 +39,7 @@ DASHBOARD = {
 }
 EXTRA = {
     "assignment_cells/summary": "support overall law censor decisions focus omit paired",
+    "prescription/summary": "support overall focus law censor paired decisions",
     "thresholds/summary": "overall category law strength order paired paired_law",
     "linked_directions/summary": "observations overall category law strength paired paired_law",
     "direction_sizes": "laws limits observations",
@@ -212,6 +213,8 @@ SENSITIVE = {
 README = """# Synthetic reader study results
 
 The assignment_cells tables compare adjustments chosen from prescription patterns before seeing responses. Avg is RMSE in the mean effect. Control and treated are RMSEs for the corresponding population arm mean. The paired table compares the methods for treatment choices and prognosis driven by the same pair or triple, subtracting the base from the method. See pfn_treatment_cells_2026-12-20.md.
+
+The prescription tables combine the previous treatment-only search with out-of-fold errors in predicting the observed response. The focus and paired comparisons restrict to the shared pair and shared triple. Slope in decisions refers to the fitted coefficient on the initial forecast of benefit among activated studies. See pfn_prescription_update_2026-12-20.md.
 
 The thresholds folder compares searches over median or several candidate cutoffs per measurement. Second refits once on residuals. Paired changes subtract the base from the method. Risk errors are in percentage points and treatment gain is a percentage. See pfn_learning_cutoffs_2026-12-20.md.
 
