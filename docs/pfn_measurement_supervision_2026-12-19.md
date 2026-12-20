@@ -78,3 +78,20 @@ python -m scripts.estimator_lab.reader_panel "$w/cross_plan/dev" {0..5} \
 python -m scripts.estimator_lab.reader_panel "$w/cross_plan/dev" {0..5} \
    --views "${views[@]}" --report "$w/cross_plan/summary"
 ~~~
+
+### Result of swapping the projections
+
+Both stages mattered. In this table the first objective trains the reader and the second chooses directions within it. “Trials” uses factual responses in historical randomized tasks. “Measurements” uses only pretreatment series. The same 64 local phrase measurements accompany every version.
+
+| Reader | Projection | CATE error, binary / continuous / restricted time | ATE error | Pooled arm error | Variation recovered |
+|---|---|---|---|---|---|
+| Measurements | Measurements | 8.03 / .300 / 9.98 | 2.46 / .097 / 2.48 | 15.30 / .716 / 13.77 | 5.1% / 6.9% / 7.3% |
+| Measurements | Trials | 7.97 / .290 / 9.55 | 2.38 / .088 / 2.11 | 14.88 / .707 / 13.36 | 6.1% / 11.6% / 13.9% |
+| Trials | Measurements | 7.97 / .291 / 9.60 | 2.36 / .083 / 2.09 | 12.59 / .561 / 11.28 | 6.0% / 10.2% / 12.8% |
+| Trials | Trials | 7.38 / .248 / 8.22 | 2.12 / .067 / 1.80 | 11.81 / .536 / 10.48 | 18.8% / 33.8% / 36.2% |
+
+A diagnostic with labels for weight change could reconstruct that quantity equally well from the two trial-trained representations (R² .770 and .762). Averaging the diagnostic R² over all general clinical measurements also gave almost the same results (.661 and .662). Yet changing just the projection cut recovery of binary treatment-effect variation from 18.8% to 6.0%. Having information in a representation and being able to discover its relevance from observed study responses are different requirements.
+
+Moving in the other direction, the trial projection learned from the measurement-trained reader recovered little additional information about weight change (.285 to .288) or performance status (.533 to .540). It could improve use of the information available. Across all six populations on all three endpoints the combination trained and projected using trials had lower CATE and pooled arm error than either swap. The corresponding counts for ATE were five, six and six against each. Calibration was less consistent.
+
+When appended to the existing 144 text features, the trial-trained reader projected on pretreatment measurements gave CATE errors of 7.00, .225 and 7.52. The converse gave 7.06, .227 and 7.67. The complete trial procedure gave 6.78, .223 and 7.32. The transfer question remains important here. The historical response simulations share sources of clinical information with these development tasks. A [separate comparison](pfn_unseen_trajectories_2026-12-19.md) draws outcomes directly from raw time series.

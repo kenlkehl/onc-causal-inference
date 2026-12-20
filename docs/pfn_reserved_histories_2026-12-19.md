@@ -118,3 +118,24 @@ Each match involved a different patient. None had every long note matched. An in
 ~~~bash
 python -m scripts.estimator_lab.history_overlap lab/reader_work/overlap
 ~~~
+
+## How much of the unadjusted selection effect is left?
+
+A small signed bias can conceal errors in opposite directions. Under selection one study may preferentially treat patients with high prognosis, while another favors those with low prognosis. The following [scoring calculation](../scripts/estimator_lab/selection_audit.py) asks whether errors tend to follow the *particular* selection effect in each study. All predictions must be saved before this calculation.
+
+For a given treatment $a$, let $m_{ai}$ be the true mean response in context patient $i$ and $p_{ai}$ the probability of receiving that treatment under clinical selection. The expected-mass shift of the mean from allocation is
+
+$$
+b_a=\frac{\sum_i p_{ai}m_{ai}}{\sum_i p_{ai}}-\frac{1}{n}\sum_i m_{ai}.
+$$
+
+The reference for the contrast is $b=b_1-b_0$. This is a ratio of expected totals. Sampling variation in the treatment counts and observed outcomes can affect an actual unadjusted comparison. The formula also does not include errors in estimating survival with incomplete follow-up.
+
+For each pair of supported studies let $\Delta$ be the selected-treatment ATE prediction minus its randomized counterpart on the **same query patients**. The true ATE is identical. Report the slope through zero, $\sum b\Delta/\sum b^2$, and the root mean square of both $b$ and $\Delta$. A slope of one would correspond to passing through the entire selection signal on average, and a value near zero would mean little linear association with that signal. The estimate can lie outside this range. Repeat this calculation for individual arm means. Also report the errors themselves and repeat omitting each population. These [implementation checks](../tests/test_selection_audit.py) include a case in which averaging signed errors hides a 40% residual.
+
+This measures a direction of sensitivity. It cannot establish that treatment was exchangeable given an embedding. A model that always predicts zero can have slope zero and substantial CATE and ATE error. Selection also changes statistical precision, the population of patients with short follow-up and the amount of evidence for a modifier. Treat differences in predictions as a composite of these changes and imperfect adjustment.
+
+~~~bash
+python -m scripts.estimator_lab.selection_audit "$model_plan" "$results" \
+  --frozen "$digest" --report "$results/summary/selection"
+~~~

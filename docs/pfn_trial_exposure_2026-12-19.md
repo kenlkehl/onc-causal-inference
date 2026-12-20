@@ -38,3 +38,28 @@ panel=(python -m scripts.estimator_lab.reader_panel "$w/dev" {0..5})
     --views "${limited[@]}"
 "${panel[@]}" --views "${fixed[@]}" "${limited[@]}" --report "$dest/summary"
 ~~~
+
+## Measured dependence on historical responses
+
+**One trial per person was insufficient for this projection.** With so few responses, directions learned from word counts alone usually worked better. The larger model's results depend on having unusually rich historical supervision. The experience of supplying many responses from a simulator may differ materially from what can be learned from independent people in real trials.
+
+The common penalty was .15. With one question per person, even the least populated question had 625 observations in the first panel and 623 in the second. The numbers below are RMSE for patient treatment effects, with each column using the same 30 simulations on six populations. In the limited conditions each cell gives panel one and panel two, in that order. The full and word-based projections use one panel apiece. Binary errors are percentage points, continuous errors are on the noise scale and restricted time errors are percentages of the horizon.
+
+| Training of underlying reader | Projection | Binary | Continuous | Restricted time |
+|---|---|---:|---:|---:|
+| Historical outcomes | Recurring words | 7.80 | .278 | 9.01 |
+| | 1 per person | 7.91 / 7.93 | .295 / .296 | 9.71 / 9.90 |
+| | 8 per person | 7.65 / 7.81 | .265 / .284 | 8.62 / 9.11 |
+| | 128 per person | 7.43 / 7.74 | .243 / .278 | 7.94 / 8.96 |
+| | All 1,536 | 7.12 | .233 | 7.77 |
+| Paired records | Recurring words | 8.08 | .301 | 9.92 |
+| | 1 per person | 8.25 / 8.21 | .305 / .305 | 10.33 / 10.28 |
+| | 8 per person | 8.10 / 8.10 | .302 / .302 | 9.87 / 10.12 |
+| | 128 per person | 8.06 / 8.08 | .300 / .302 | 9.83 / 9.85 |
+| | All 1,536 | 8.06 | .298 | 9.64 |
+
+The original, separately fitted note reader used in the primary experiments scored **7.00, .228 and 7.56**. Use the all-1,536 row in the table as the comparable reference for the limited conditions.
+
+Increasing the number of observations from one to 128 reduced **both arm error and ATE error** for each endpoint, panel and underlying reader. For example, with the outcome-trained reader, binary arm error went from 14.18 and 13.96 to 11.38 and 11.30, and binary ATE error from 2.48 and 2.61 to 2.13 and 2.30. The paired-record reader remained limited even with the full projection. There is no evidence here that improving the projection alone can substitute for learning the right information from the original text.
+
+The gap between two panels of the same size matters. Using 128 responses per person, the outcome-trained reader recovered 37% of the continuous treatment variation on one panel but only 19% on the other. **Which past questions were asked** can matter as much as the number of answers. The questions share both the historical patients and the underlying mechanism distribution. The two panels provide a sensitivity check, with little precision for estimating variation across future sets of questions.

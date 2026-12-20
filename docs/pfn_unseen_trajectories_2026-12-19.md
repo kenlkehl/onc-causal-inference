@@ -65,3 +65,91 @@ key=$("${run[@]}")
 The [raw-path simulator](../scripts/estimator_lab/path_study.py) averages same-day observations independently of the [reader](../oci/representation_lab/random_curves.py). The [evaluation](../scripts/estimator_lab/path_panel.py) records the hashes of all arrays, the treatment model and the scoring code before drawing outcomes. A pair of [tests for the representation](../tests/test_random_curves.py) and [study design](../tests/test_path_trial.py) covers transformations of units, event order, coincident observations, query isolation, observed-only inputs and common query means across the assignment rules.
 
 As in the reserved protocol, report any study for which an arm lacks adequate support at the survival horizon. The code sets all methods aside for that study. One path of each type is drawn per population with the two assignments using the same outcome model and the same hidden uniform draws. Three populations receive smaller effects and three larger for each mechanism, alternating between mechanisms. The resulting comparison is exploratory. Its 252 conditions do not represent 252 independent patient samples.
+
+## Can the measurement types themselves be learned from prose alone?
+
+The previous extraction learns from agreement with a second record. Here we ask how far **historical text and the actual numbers in it** can get us on their own. The task is to predict the distribution of a missing number given the surrounding text. A passage describing a blood count might support a quite different range of values from one about weight. If the distributions differ across measurements, predicting the values should teach the network something about measurement identity.
+
+Suppose $K$ is an unobserved type, $C$ is the language surrounding a masked value, and $B$ is a bin containing that value. Cross-entropy for the missing bin has conditional expectation $H(B\mid C=c) + \mathrm{KL}\{p(\cdot\mid c)\Vert f(\cdot\mid c)\}$. At the population optimum the predictor $f$ recovers the conditional probabilities on contexts with support. If the type is determined by the text, and $B$ is independent of $C$ given $K$, then each type has a single such distribution. Types with distinct distributions can be separated.
+
+Both conditions can fail. An abbreviated term can be ambiguous. Words such as “high” change the expected number even within one lab type. Two different scores can both take values from zero through ten. A successful missing-number task therefore need not yield useful clinical measurements. This is a reason to test the approach on new patients and on treatment prediction.
+
+### Training and comparison
+
+Use every 24th block of 64 historical patients in each of the 21 populations, retaining the established training and validation split. Sample at most 1,024 mentions per person. Historical values determine at most 256 bins by empirical quantiles, keeping ties together. The [network](../oci/representation_lab/amount_identity.py) sees a frozen 384-dimensional TinyOncBERT state at a masked number. It has two 192-unit hidden layers and a softmax output. Select the best of 14 epochs by log loss on different people. The historical training code reads no structured series, treatments or outcomes.
+
+Fit each of three dictionaries with 128 centers to the same sample of 131,072 training mentions. Use cosine similarity to the closest center and the same initialization indices for all. The [input representations](../scripts/estimator_lab/amount_read.py) are
+
+* **Words** uses the normalized context vector alone.
+* **Distribution** uses the square roots of the fitted bin probabilities. Their inner product equals one minus the squared Hellinger distance.
+* **Both** takes the mean of the two similarities. This protects against measurements occupying similar numerical ranges and is the primary combined proposal.
+
+The number itself is excluded when choosing a type. After choosing a type, use the original value and date to estimate a trajectory with the same random-coefficient model as above. Each reader chooses its own 32 or fewer channels by observed coverage in the study. This is an unsupervised way to learn the numeric branch. As before, the original 144-dimensional note representation and treatment estimator that receive these features have had historical outcome supervision.
+
+### What counts as recognizing a measurement?
+
+Only after saving all feature matrices for a site, compare the assignments to a reference list of channels from the earlier paired study. Keep mentions matching exactly one channel by patient, day and amount. For this diagnostic alone, let each slot take the name of its most frequent match among the 4,096 context patients and count correct labels on matched mentions among the 512 new patients. A context slot without a match receives no credit. This assesses matched numbers. It cannot measure precision among unmatched mentions. Also report how often a slot on a single patient-day holds more than one distinct number, using all mentions, and the fraction of matched mentions covered by the chosen curves. Real same-day repeats can lead to disagreement even with a correct type. No code assignment from this diagnostic enters the estimator.
+
+### Comparing the learned dictionaries with the other readers
+
+Estimate treatment responses on all seven raw-series conditions above. Verify the identity of treatments, outcomes and targets from the first study. Add a version with the 64 local directions learned from [recurring language](pfn_unlabeled_words_2026-12-19.md) in place of the trial-trained history reader. This last representation has no historical treatment outcome supervision. Its downstream treatment estimator still has supervision from different historical studies.
+
+Repeat with the same four representations on the five more familiar development mechanisms in the [earlier numeric study](pfn_numeric_transfer_2026-12-19.md). Include the curves from paired measurement types there for comparison. Age, performance status, cancer characteristics and care patterns can all matter in those cases. Measurements that improve the raw path predictions could be much less useful there.
+
+~~~bash
+w=lab/reader_work
+d=$w/discovered
+python -m scripts.estimator_lab.amount_fit "$cache" "$d"
+python -m scripts.estimator_lab.amount_read "$cache" "$d" {0..5} --audit
+views=(view_large+view_bins_{word,density,joint} view_unlabeled_phrase+view_bins_joint view_large+view_temporal)
+clinical=(python -m scripts.estimator_lab.reader_panel "$d/dev" {0..5} --views "${views[@]}")
+"${clinical[@]}" --paths "$d/values/develop" "$w"/{foreground/develop,recorded/develop,pathway/inputs}
+"${clinical[@]}" --report "$d/summary"
+~~~
+
+The [historical fit](../scripts/estimator_lab/amount_fit.py) used 2,773,541 mentions from a sample of 3,691 training patients and evaluated 330,125 mentions from a sample of 450 validation patients. The procedure found 147 bins after accounting for ties. Among validation mentions an unconditional frequency model gave an average negative log likelihood of 4.655 nats per number. With the masked text as input, this fell to 1.103. All 128 centers received training examples in each version. The [paired comparison](../scripts/estimator_lab/amount_assess.py) uses separate cases for treatment prediction.
+
+### Measurement accuracy and what gets through the bottleneck
+
+In the six cohorts, 1,080,272 of 2,425,392 query mentions matched one reference type by patient, date and amount. A coincidental match is possible. Accuracy is conditional on having this match. The last two columns concern only the slots passed to the treatment estimator. All six cohorts had 32 retained types for each approach.
+
+| Grouping by | Correct among matches | Range across sites | Multiple values on the same patient-day | Matches reaching selected slots | Accuracy in those slots |
+|---|---:|---:|---:|---:|---:|
+| Words | 77.75% | 77.19–78.03% | 9.48% | 41.08% | 72.61% |
+| Predicted distribution | 90.15% | 89.02–90.97% | 4.59% | 69.80% | 88.78% |
+| Both | 94.02% | 92.60–94.80% | 2.84% | 39.19% | 90.04% |
+
+The same-day figure is the fraction of occupied patient, day and inferred-type combinations with at least two distinct numbers, including unmatched mentions. Supplying the predicted distributions clearly helped organize the measurements. However, the grouping with the highest apparent accuracy passed only 423,315 matched mentions to the final set of curves, compared with 753,987 for the distribution alone. A single underlying channel may be split across several styles of wording. More precise groups can also compete with recurring, less informative quantities for the available columns. Treatment prediction is the more consequential comparison.
+
+## Can the same 32 trajectories preserve more information?
+
+A single measurement might be recorded in two phrases and assigned two inferred types. Either could be too rare for a stable trajectory by itself. We therefore tried organizing and selecting the types by their ability to predict numbers on other days. This is a follow-up to the preceding coverage check. Its score uses only numbers and dates in the notes.
+
+1. Start with the 128 combined centers. For each, take its coordinates in the square-root probability space, square and normalize. Build a hierarchy with Ward's method in the space of square-root probabilities. A parent proposes recording its two child groups as one measurement. At a patient visit the group uses the average of the amounts in its constituent slots, counting each distinct slot once per day.
+2. Set aside one quarter of the 4,096 context patients. On the others fit the previous random-coefficient model for each eligible group. Require at least four observed dates in at least 12% of these fitting patients. Individual measurements need 64 patient-day readings and nonzero variability after winsorizing the outer 1% in each tail to contribute to the validation score.
+3. In a held-out person, predict the value on a given day from all the other dates in the same group. Compare with using the mean in the **original fine slot** estimated from the fitting people. Score the reduction in squared error summed over fine slots and days. Standardize and limit both predictions and observed amounts to six standard deviations using that original slot's fitted scale.
+4. Choose a set of groups with the highest total score using at most 32 groups, so that a fine slot appears in at most one. Refit each chosen trajectory on all context patients. Apply to the new histories without changing the grouping, and then audit against paired measurements.
+
+One calculation makes the leave-day-out score tractable. For fixed model parameters, use the diagonal leverage $h_j=B_j C_i B_j^T/v$ for date $j$. Its estimated value using the other dates is $(B_j u_i-h_j y_j)/(1-h_j)$ in standardized units. This follows by removing one rank-one term from the posterior precision matrix. Holding out the entire date prevents a repeated mention in the same visit from directly revealing the answer.
+
+There is also an exact solution to the grouping problem for this hierarchy. If $F_g(k)$ is the best score obtainable under node $g$ with $k$ slots, compare taking the node itself, taking nothing, and all sums of scores from its children subject to the total budget. Each feasible selection has one of those forms. The [implementation](../oci/representation_lab/path_dictionary.py) keeps the maximizing selection for each subtree and budget. The calculation does not guarantee that the hierarchy is optimal, or that improved prediction of a number makes that number important for treatment. The [tests](../tests/test_path_dictionary.py) compare with exhaustive enumeration and direct refitting, and check query isolation.
+
+~~~bash
+d=lab/reader_work/tree
+run=(python -m scripts.estimator_lab.dictionary_paths "$cache" "$d" {0..5})
+"${run[@]}"
+"${run[@]}" --check
+clinical=(python -m scripts.estimator_lab.reader_panel "$d/dev" {0..5} --views view_large+view_cut)
+"${clinical[@]}" --paths "$w/recorded/develop" "$d/values/develop"
+"${clinical[@]}" --report "$d/summary"
+
+# Score all learned dictionaries together on the new raw-series tasks.
+raw=(python -m scripts.estimator_lab.amount_assess "$w/discovered")
+key=$("${raw[@]}")
+"${raw[@]}" --frozen "$key" --indices {0..5}
+"${raw[@]}" --frozen "$key" --report "$w/discovered/paired"
+~~~
+
+**Result of the measurement check.** This procedure retained 903,973 of the 1,080,272 matched mentions (83.68%). The original 32 groups retained 39.19%. Among retained matches, 865,313 (95.72%) decoded to the right type. This gives 80.10% of all matches both retained and correctly decoded. Retention ranged from 82.4% to 87.5% across sites. Same-day disagreements among the selected patient-day groups occurred in 4.02% of occupied cells. This last figure has a different denominator from the table covering all 128 original groups.
+
+The procedure used a total of 54–56 of the fine types at each site, with 13 or 14 of the 32 chosen curves containing multiple types. Across cohorts its total score for predicting held-out dates was 22.1% higher than choosing 32 individual fine types by the same score. This comparison uses the dates that chose the groups, so it favors the more flexible method. In contrast, the type check used patients excluded from selection. Matched mentions can repeat within patient. Counts of mentions overstate the number of independent observations.
