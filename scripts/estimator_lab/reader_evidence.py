@@ -63,6 +63,8 @@ EXTRA = {
     "variance_lab/summary": "axes agreement contrast performance",
     "ambiguity/summary": "overall matches original paired",
     "oriented/summary": "overall law draw",
+    "language": "diagnostics",
+    "language/summary": BASIC,
     "environment/summary": BASIC,
     "mixed_vectors/summary": "overall policy law n_law stratum size kind conditional omit alignment diagnostics",
     "overlap": "counts",
@@ -92,6 +94,8 @@ PROBES = (
     "anonymous/probes",
     "excluded/probes",
     "environment/probes",
+    "language/probes",
+    "language/occupancy/probes",
 )
 MEASURES = ("mse", "bias", "pvar", "var", "cov", "calsq", "cmse", "ave")
 SCORES = (
