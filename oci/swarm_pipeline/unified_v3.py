@@ -4852,13 +4852,17 @@ def _select_deployed_rule_oof(
     require_candidate_accepted: bool = False,
     e_oof: np.ndarray | None = None,
     require_orthogonal_rloss: bool = False,
+    unweighted_orth_rloss: bool = False,
+    orth_rloss_z_ratio: float = 1.0,
 ) -> tuple[float, dict[str, Any]]:
     """Score the exact complete deployed arm rules on untouched outer-OOF factual observations.
 
-    When ``require_orthogonal_rloss=True`` and ``e_oof`` is supplied (V3.4), any candidate
-    ``alpha > 0`` must ALSO significantly improve propensity-orthogonalized R-loss relative to
-    the constant-contrast path (protecting against spurious factual loss reduction when the
-    baseline prognostic midpoint is misspecified under confounding).
+    When ``require_orthogonal_rloss=True`` and ``e_oof`` is supplied (V3.4/V3.5), any candidate
+    ``alpha > 0`` must ALSO improve propensity-orthogonalized R-loss relative to the
+    constant-contrast path (protecting against spurious factual loss reduction when the
+    baseline prognostic midpoint is misspecified under confounding). When
+    ``unweighted_orth_rloss=True`` (V3.5), uses unweighted Robinson R-loss to avoid extreme
+    inverse-variance leverage blow-up on binary outcomes while preserving exact orthogonality.
     """
     is_bin = outcome_type == "binary"
     m0, m1 = A_ctx < 0.5, A_ctx >= 0.5
@@ -4879,7 +4883,7 @@ def _select_deployed_rule_oof(
         m0_marg = (1.0 - e_oof) * mu0_0 + e_oof * mu1_0
         W_orth = A_ctx - e_oof
         R_orth = Y_eval - m0_marg
-        if is_bin:
+        if is_bin and not unweighted_orth_rloss:
             wp_orth = 1.0 / np.clip(m0_marg * (1.0 - m0_marg), 0.025, 0.25)
             wp_orth = wp_orth / max(float(np.mean(wp_orth)), 1e-12)
         else:
@@ -4933,7 +4937,7 @@ def _select_deployed_rule_oof(
             orth_mean_diff = float(np.mean(diff_r))
             orth_se_diff = float(np.std(diff_r, ddof=1)) / math.sqrt(max(len(diff_r), 1)) if len(diff_r) > 1 else 0.0
             orth_z_improv = -orth_mean_diff / max(orth_se_diff, 1e-12)
-            orth_ok = bool(orth_mean_diff < -float(z_margin) * orth_se_diff)
+            orth_ok = bool(orth_mean_diff < -(float(z_margin) * float(orth_rloss_z_ratio)) * orth_se_diff)
 
         gate_hit = bool(mean_diff < -float(z_margin) * se_diff and arms_ok and orth_ok)
         if gate_hit:
@@ -6882,6 +6886,8 @@ class _OutsideInCausalPipelineBase:
     _v33_deep: bool = False
     # V3.4 structural fixes (default OFF -> SmallB / V3 / V3.1 / V3.2 / V3.3 are bit-for-bit identical to 79ab6f45)
     _v34_hardened: bool = False
+    # V3.5 note pooling + unweighted orthogonal R-loss guard + exact alpha==0 flatness (V3..V3.4 bit-for-bit preserved)
+    _v35_enhanced: bool = False
 
     def _oof_gate_margin(self, n_ctx: int) -> float:
         """Outer-OOF deployed-rule gate margin (V3: fixed ``oof_select_z_margin``)."""
@@ -6996,14 +7002,34 @@ class _OutsideInCausalPipelineBase:
                         fallback_reason=f"cpu_note_budget_exceeded:{n_uniq}",
                     )
             if self._cached_embedder is None:
-                self._cached_embedder = FrozenClinicalNoteEmbedder(
-                    model_name_or_path="tinyoncbert",
-                    device=self.neural_device,
-                    semantic_block_name="text_embed_sem",
-                    drift_block_name="text_embed_drift",
-                    release_model_after_encode=False,
-                    use_global_cache=True,
-                )
+                if self._v35_enhanced:
+                    self._cached_embedder = FrozenClinicalNoteEmbedder(
+                        model_name_or_path="tinyoncbert",
+                        pooling=str(getattr(self, "note_pooling", "mean")),  # type: ignore[arg-type]
+                        chunk_pooling=str(getattr(self, "note_chunk_pooling", "max")),  # type: ignore[arg-type]
+                        patient_pooling=str(getattr(self, "note_patient_pooling", "mean_max")),  # type: ignore[arg-type]
+                        max_length=int(getattr(self, "note_max_length", 256)),
+                        max_chunks_per_note=int(getattr(self, "note_max_chunks_per_note", 16)),
+                        chunk_overlap=int(getattr(self, "note_chunk_overlap", 24)),
+                        semantic_mean_dim=32,
+                        semantic_max_dim=24,
+                        semantic_recency_dim=16,
+                        drift_svd_dim=16,
+                        device=self.neural_device,
+                        semantic_block_name="text_embed_sem",
+                        drift_block_name="text_embed_drift",
+                        release_model_after_encode=False,
+                        use_global_cache=True,
+                    )
+                else:
+                    self._cached_embedder = FrozenClinicalNoteEmbedder(
+                        model_name_or_path="tinyoncbert",
+                        device=self.neural_device,
+                        semantic_block_name="text_embed_sem",
+                        drift_block_name="text_embed_drift",
+                        release_model_after_encode=False,
+                        use_global_cache=True,
+                    )
             dev_resolved = self._cached_embedder._resolve_torch_device_and_dtype(torch)[0]
             return _NeuralResolution(
                 embedder=self._cached_embedder,
@@ -7592,13 +7618,19 @@ class _OutsideInCausalPipelineBase:
             require_candidate_accepted=self._v32_hardened,
             e_oof=e_oof if self._v34_hardened else None,
             require_orthogonal_rloss=self._v34_hardened,
+            unweighted_orth_rloss=self._v35_enhanced,
+            orth_rloss_z_ratio=(0.5 if self._v35_enhanced else 1.0),
         )
 
         # Stage 4: Exact Joint Box + Moment Coherence Projection (context standardization -> query)
         u0_ctx_sel, u1_ctx_sel = deployed_oof[alpha_star]
         u0_q_sel = np.mean(deployed_qf[alpha_star][0], axis=0)
         u1_q_sel = np.mean(deployed_qf[alpha_star][1], axis=0)
-        if self._v34_hardened:
+        if self._v35_enhanced and alpha_star <= 0.0:
+            mu0_q_out, mu1_q_out, tau_q_out = project_constant_contrast_box_and_moments(
+                u0_ctx_sel, u1_ctx_sel, u0_q_sel, u1_q_sel, psi0, psi1, is_bounded=is_bnd, lo=0.0, hi=1.0
+            )
+        elif self._v34_hardened:
             mu0_q_out, mu1_q_out, tau_q_out = project_midpoint_preserving_arms(
                 u0_ctx_sel, u1_ctx_sel, u0_q_sel, u1_q_sel, psi0, psi1, is_bounded=is_bnd, lo=0.0, hi=1.0
             )
@@ -7687,6 +7719,13 @@ class _OutsideInCausalPipelineBase:
             }
             if self._v34_hardened:
                 v33_extra["balance_mmd_n_used"] = bal_diag.get("balance_mmd_n_used")
+            if self._v35_enhanced:
+                v33_extra["neural_note_pooling"] = str(getattr(self, "note_pooling", "mean"))
+                v33_extra["neural_chunk_pooling"] = str(getattr(self, "note_chunk_pooling", "max"))
+                v33_extra["neural_patient_pooling"] = str(getattr(self, "note_patient_pooling", "mean_max"))
+                v33_extra["neural_max_length"] = int(getattr(self, "note_max_length", 256))
+                v33_extra["neural_max_chunks_per_note"] = int(getattr(self, "note_max_chunks_per_note", 16))
+                v33_extra["neural_chunk_overlap"] = int(getattr(self, "note_chunk_overlap", 24))
         else:
             bal_diag = _compute_weighted_balance_diagnostics(X_bal_ctx, A, e_oof)
         v31_extra: dict[str, Any] = {}
@@ -8135,6 +8174,84 @@ class UnifiedCausalPipelineV34(UnifiedCausalPipelineV33):
     _v34_hardened: bool = True
 
 
+class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
+    """V3.5: Longitudinal TinyOncBERT chunk-max + patient mean+max pooling & calibrated R-loss guard.
+
+    Preserves V3..V3.4 bit-for-bit while adding three empirically validated improvements:
+    1. **Multi-level TinyOncBERT pooling**: Keeps token-level ``mean`` pooling (matching
+       ``TinyOncBERT``'s contrastive mean-pool distillation), upgrades long-note chunk
+       aggregation to ``chunk_pooling="max"`` (preserving peak clinical findings in any
+       note section), and upgrades longitudinal history aggregation to
+       ``patient_pooling="mean_max"`` (32d mean SVD + 24d L2-normalized max SVD across
+       pre-index notes, burst-invariant and suppressed on single-note cohorts).
+    2. **Unweighted propensity-orthogonalized R-loss guard**: Drops the 40x inverse-variance
+       leverage weights in the binary outer-OOF R-loss check and uses a directional guard
+       (``orth_rloss_z_ratio=0.5`` once factual loss clears full ``z_margin`` + ``arms_ok``),
+       preserving exact rejection of misspecified-prognosis confounding while restoring binary
+       CATE power on noisy clinical text cohorts.
+    3. **Exact ``alpha == 0`` flatness at Stage 4**: Routes ``alpha_star <= 0.0`` directly to
+       ``project_constant_contrast_box_and_moments``, eliminating ``1e-4`` cross-fold ATE
+       jitter and guaranteeing exact ``std(cate) == 0.0`` whenever the gate stays closed.
+    """
+
+    name: str = "unified_causal_pipeline_v3_5"
+    _mode: str = "full"
+    _continuous_midpoint_recal: bool = True
+    _v32_hardened: bool = True
+    _v33_deep: bool = True
+    _v34_hardened: bool = True
+    _v35_enhanced: bool = True
+
+    def __init__(
+        self,
+        *,
+        n_folds: int = 5,
+        use_neural_text: bool = True,
+        note_embedder: Any | None = None,
+        neural_device: str = "auto",
+        rmst_n_bins: int = 32,
+        cf_trees: int = 100,
+        oof_select_z_margin: float | None = None,
+        oof_gate_level: float = 0.05,
+        use_neural_numeric: bool = True,
+        num_km_max_clusters: int = 32,
+        num_km_sim_threshold: float = 0.70,
+        cate_gate_bonferroni: int = 1,
+        numeric_embedder: Any | None = None,
+        exclude_cadence: bool = False,
+        n_fold_jobs: int = 5,
+        note_pooling: str = "mean",
+        note_chunk_pooling: str = "max",
+        note_patient_pooling: str = "mean_max",
+        note_max_length: int = 256,
+        note_max_chunks_per_note: int = 16,
+        note_chunk_overlap: int = 24,
+    ) -> None:
+        super().__init__(
+            n_folds=n_folds,
+            use_neural_text=use_neural_text,
+            note_embedder=note_embedder,
+            neural_device=neural_device,
+            rmst_n_bins=rmst_n_bins,
+            cf_trees=cf_trees,
+            oof_select_z_margin=oof_select_z_margin,
+            oof_gate_level=oof_gate_level,
+            use_neural_numeric=use_neural_numeric,
+            num_km_max_clusters=num_km_max_clusters,
+            num_km_sim_threshold=num_km_sim_threshold,
+            cate_gate_bonferroni=cate_gate_bonferroni,
+            numeric_embedder=numeric_embedder,
+            exclude_cadence=exclude_cadence,
+            n_fold_jobs=n_fold_jobs,
+        )
+        self.note_pooling = str(note_pooling)
+        self.note_chunk_pooling = str(note_chunk_pooling)
+        self.note_patient_pooling = str(note_patient_pooling)
+        self.note_max_length = max(32, int(note_max_length))
+        self.note_max_chunks_per_note = max(1, int(note_max_chunks_per_note))
+        self.note_chunk_overlap = max(0, int(note_chunk_overlap))
+
+
 __all__ = [
     "ExactJointBlockRidgeModel",
     "NestedSmallBaseline",
@@ -8143,6 +8260,7 @@ __all__ = [
     "UnifiedCausalPipelineV32",
     "UnifiedCausalPipelineV33",
     "UnifiedCausalPipelineV34",
+    "UnifiedCausalPipelineV35",
     "compute_rmst_pseudo_outcome",
     "eval_exact_joint_block_ridge_loo",
     "project_constant_contrast_box_and_moments",

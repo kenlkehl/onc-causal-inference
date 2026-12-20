@@ -175,10 +175,12 @@ def resolve_offline_encoder(
 
     if pooling == "auto":
         resolved_pool = default_pool
-    elif pooling in ("mean", "cls", "last"):
+    elif pooling in ("mean", "max", "mean_max", "cls", "last"):
         resolved_pool = pooling
     else:
-        raise ValueError(f"Unsupported pooling={pooling!r}; expected 'auto', 'mean', 'cls', or 'last'")
+        raise ValueError(
+            f"Unsupported pooling={pooling!r}; expected 'auto', 'mean', 'max', 'mean_max', 'cls', or 'last'"
+        )
     return resolved_id, resolved_pool
 
 
@@ -188,6 +190,7 @@ def _chunk_token_ids(
     inner_len: int,
     strategy: str,
     max_chunks: int,
+    chunk_overlap: int = 0,
 ) -> list[list[int]]:
     """Split token IDs into bounded chunks so long clinical notes retain late sections."""
     n = len(token_ids)
@@ -199,7 +202,12 @@ def _chunk_token_ids(
         return [list(token_ids[:inner_len]), list(token_ids[-inner_len:])]
     if strategy == "sliding":
         cap = max(2, int(max_chunks))
-        n_chunks = min(cap, max(2, math.ceil(n / float(inner_len))))
+        ov = max(0, min(int(chunk_overlap), inner_len - 1))
+        if ov > 0:
+            stride = max(1, inner_len - ov)
+            n_chunks = min(cap, max(2, 1 + math.ceil((n - inner_len) / float(stride))))
+        else:
+            n_chunks = min(cap, max(2, math.ceil(n / float(inner_len))))
         if n_chunks == 2:
             return [list(token_ids[:inner_len]), list(token_ids[-inner_len:])]
         span = n - inner_len
@@ -435,6 +443,7 @@ class PatientNeuralBatch:
     has_temporal_span: np.ndarray # shape (n,), bool
     encoder_fingerprint: str = ""
     encode_stats: dict[str, float] = field(default_factory=dict)
+    max_embeds: np.ndarray | None = None  # shape (n, D), float64, optional patient-level max pool
 
     @property
     def n_samples(self) -> int:
@@ -455,6 +464,11 @@ class PatientNeuralBatch:
             has_temporal_span=np.ascontiguousarray(self.has_temporal_span[idx], dtype=bool),
             encoder_fingerprint=self.encoder_fingerprint,
             encode_stats=dict(self.encode_stats),
+            max_embeds=(
+                np.ascontiguousarray(self.max_embeds[idx], dtype=np.float64)
+                if self.max_embeds is not None
+                else None
+            ),
         )
 
 
@@ -546,16 +560,20 @@ class FrozenClinicalNoteEmbedder:
         self,
         *,
         model_name_or_path: str | Path | None = None,
-        pooling: Literal["auto", "mean", "cls", "last"] = "auto",
+        pooling: Literal["auto", "mean", "max", "mean_max", "cls", "last"] = "auto",
+        chunk_pooling: Literal["mean", "max", "mean_max"] = "mean",
+        patient_pooling: Literal["mean", "max", "mean_max"] = "mean",
         device: str = "auto",
         precision: Literal["auto", "fp16", "bf16", "fp32"] = "auto",
         batch_size: int = 32,
         max_length: int = 256,
         chunk_strategy: Literal["sliding", "head_tail", "head"] = "sliding",
         max_chunks_per_note: int = 4,
+        chunk_overlap: int = 0,
         strip_markdown: bool = True,
         recency_tau_days: float = 60.0,
         semantic_mean_dim: int = 32,
+        semantic_max_dim: int = 24,
         semantic_recency_dim: int = 16,
         drift_svd_dim: int = 16,
         clip_value: float = 10.0,
@@ -567,8 +585,14 @@ class FrozenClinicalNoteEmbedder:
         encode_fn_id: str | None = None,
     ) -> None:
         resolved_model, resolved_pool = resolve_offline_encoder(model_name_or_path, pooling)
+        if chunk_pooling not in ("mean", "max", "mean_max"):
+            raise ValueError(f"Unsupported chunk_pooling={chunk_pooling!r}")
+        if patient_pooling not in ("mean", "max", "mean_max"):
+            raise ValueError(f"Unsupported patient_pooling={patient_pooling!r}")
         self.model_name_or_path = resolved_model
         self.pooling = resolved_pool
+        self.chunk_pooling = str(chunk_pooling)
+        self.patient_pooling = str(patient_pooling)
         self.device = str(device)
         self.precision = str(precision)
         if self.precision not in ("auto", "fp16", "bf16", "fp32"):
@@ -579,9 +603,11 @@ class FrozenClinicalNoteEmbedder:
             raise ValueError(f"Unsupported chunk_strategy={chunk_strategy!r}")
         self.chunk_strategy = str(chunk_strategy)
         self.max_chunks_per_note = max(1, int(max_chunks_per_note))
+        self.chunk_overlap = max(0, int(chunk_overlap))
         self.strip_markdown = bool(strip_markdown)
         self.recency_tau_days = max(1.0, float(recency_tau_days))
         self.semantic_mean_dim = max(0, int(semantic_mean_dim))
+        self.semantic_max_dim = max(0, int(semantic_max_dim))
         self.semantic_recency_dim = max(0, int(semantic_recency_dim))
         self.drift_svd_dim = max(0, int(drift_svd_dim))
         self.clip_value = float(clip_value)
@@ -611,6 +637,11 @@ class FrozenClinicalNoteEmbedder:
         self._mean_s_mu: np.ndarray = np.zeros(0, dtype=np.float64)
         self._mean_s_rms: float = 1.0
 
+        self._max_mu: np.ndarray = np.zeros(0, dtype=np.float64)
+        self._max_proj: np.ndarray = np.zeros((0, 0), dtype=np.float64)
+        self._max_s_mu: np.ndarray = np.zeros(0, dtype=np.float64)
+        self._max_s_rms: float = 1.0
+
         self._rec_mu: np.ndarray = np.zeros(0, dtype=np.float64)
         self._rec_proj: np.ndarray = np.zeros((0, 0), dtype=np.float64)
         self._rec_s_mu: np.ndarray = np.zeros(0, dtype=np.float64)
@@ -639,14 +670,19 @@ class FrozenClinicalNoteEmbedder:
 
     @property
     def encoder_fingerprint(self) -> str:
+        pool_suffix = ""
+        if self.chunk_pooling != "mean" or self.patient_pooling != "mean":
+            pool_suffix += f"|cp={self.chunk_pooling}|pp={self.patient_pooling}"
+        if self.chunk_overlap > 0:
+            pool_suffix += f"|ov={self.chunk_overlap}"
         if self._encode_fn is not None:
             return (
-                f"fn={self._encode_fn_id}|md={int(self.strip_markdown)}"
+                f"fn={self._encode_fn_id}|md={int(self.strip_markdown)}{pool_suffix}"
             )
         return (
             f"model={self.model_name_or_path}|pool={self.pooling}"
             f"|len={self.max_length}|ch={self.chunk_strategy}:{self.max_chunks_per_note}"
-            f"|md={int(self.strip_markdown)}|prec={self.precision}"
+            f"|md={int(self.strip_markdown)}|prec={self.precision}{pool_suffix}"
         )
 
     def clone(self) -> FrozenClinicalNoteEmbedder:
@@ -654,15 +690,19 @@ class FrozenClinicalNoteEmbedder:
         other = FrozenClinicalNoteEmbedder(
             model_name_or_path=self.model_name_or_path,
             pooling=self.pooling,  # type: ignore[arg-type]
+            chunk_pooling=self.chunk_pooling,  # type: ignore[arg-type]
+            patient_pooling=self.patient_pooling,  # type: ignore[arg-type]
             device=self.device,
             precision=self.precision,  # type: ignore[arg-type]
             batch_size=self.batch_size,
             max_length=self.max_length,
             chunk_strategy=self.chunk_strategy,  # type: ignore[arg-type]
             max_chunks_per_note=self.max_chunks_per_note,
+            chunk_overlap=self.chunk_overlap,
             strip_markdown=self.strip_markdown,
             recency_tau_days=self.recency_tau_days,
             semantic_mean_dim=self.semantic_mean_dim,
+            semantic_max_dim=self.semantic_max_dim,
             semantic_recency_dim=self.semantic_recency_dim,
             drift_svd_dim=self.drift_svd_dim,
             clip_value=self.clip_value,
@@ -814,6 +854,7 @@ class FrozenClinicalNoteEmbedder:
                 inner_len=inner_len,
                 strategy=self.chunk_strategy,
                 max_chunks=self.max_chunks_per_note,
+                chunk_overlap=self.chunk_overlap,
             )
             for ch in chunks:
                 seq = (
@@ -840,8 +881,9 @@ class FrozenClinicalNoteEmbedder:
         for ci, b_len in enumerate(chunk_buckets):
             bucket_groups.setdefault(b_len, []).append(ci)
 
-        chunk_embs = np.empty((n_chunks, hidden), dtype=np.float32)
-        chunk_norms = np.empty(n_chunks, dtype=np.float32)
+        chunk_dim = hidden * 2 if self.pooling == "mean_max" else hidden
+        chunk_embs = np.zeros((n_chunks, chunk_dim), dtype=np.float32)
+        chunk_norms = np.zeros(n_chunks, dtype=np.float32)
 
         bs_cap = self.batch_size
         t_enc0 = time.perf_counter()
@@ -854,11 +896,18 @@ class FrozenClinicalNoteEmbedder:
                         bs = len(idxs)
                         inp_np = np.full((bs, b_len), pad_id, dtype=np.int64)
                         mask_np = np.zeros((bs, b_len), dtype=np.int64)
+                        content_np = np.zeros((bs, b_len), dtype=bool)
                         for r, ci in enumerate(idxs):
                             s = chunk_seqs[ci]
                             sl = len(s)
                             inp_np[r, :sl] = s
                             mask_np[r, :sl] = 1
+                            c_start = 1 if (cls_id is not None and sl > 1) else 0
+                            c_end = (sl - 1) if (sep_id is not None and sl > c_start + 1) else sl
+                            if c_end > c_start:
+                                content_np[r, c_start:c_end] = True
+                            else:
+                                content_np[r, :sl] = True
                         inp_t = torch.from_numpy(inp_np).to(dev, non_blocking=False)
                         mask_t = torch.from_numpy(mask_np).to(dev, non_blocking=False)
 
@@ -871,24 +920,50 @@ class FrozenClinicalNoteEmbedder:
                         if self.pooling == "mean":
                             m_f = mask_t.unsqueeze(-1).to(out.dtype)
                             pooled = (out * m_f).sum(dim=1) / m_f.sum(dim=1).clamp_min(1e-6)
+                            pooled_f = pooled.float()
+                            norms = torch.linalg.vector_norm(pooled_f, dim=-1).clamp_min(1e-12)
+                            unit = (pooled_f / norms.unsqueeze(-1)).cpu().numpy()
+                        elif self.pooling == "max":
+                            cm_t = torch.from_numpy(content_np).to(dev, non_blocking=False)
+                            out_f = out.float().masked_fill(~cm_t.unsqueeze(-1), -1e9)
+                            pooled_f = out_f.max(dim=1).values
+                            norms = torch.linalg.vector_norm(pooled_f, dim=-1).clamp_min(1e-12)
+                            unit = (pooled_f / norms.unsqueeze(-1)).cpu().numpy()
+                            del cm_t, out_f
+                        elif self.pooling == "mean_max":
+                            m_f = mask_t.unsqueeze(-1).to(out.dtype)
+                            mean_p = ((out * m_f).sum(dim=1) / m_f.sum(dim=1).clamp_min(1e-6)).float()
+                            mean_n = torch.linalg.vector_norm(mean_p, dim=-1).clamp_min(1e-12)
+                            mean_u = mean_p / mean_n.unsqueeze(-1)
+                            cm_t = torch.from_numpy(content_np).to(dev, non_blocking=False)
+                            out_f = out.float().masked_fill(~cm_t.unsqueeze(-1), -1e9)
+                            max_p = out_f.max(dim=1).values
+                            max_n = torch.linalg.vector_norm(max_p, dim=-1).clamp_min(1e-12)
+                            max_u = max_p / max_n.unsqueeze(-1)
+                            pooled_f = torch.cat([mean_u, max_u], dim=-1)
+                            norms = 0.5 * (mean_n + max_n)
+                            cat_n = torch.linalg.vector_norm(pooled_f, dim=-1).clamp_min(1e-12)
+                            unit = (pooled_f / cat_n.unsqueeze(-1)).cpu().numpy()
+                            del cm_t, out_f, mean_p, mean_n, mean_u, max_p, max_n, max_u, cat_n
                         elif self.pooling == "cls":
-                            pooled = out[:, 0]
+                            pooled_f = out[:, 0].float()
+                            norms = torch.linalg.vector_norm(pooled_f, dim=-1).clamp_min(1e-12)
+                            unit = (pooled_f / norms.unsqueeze(-1)).cpu().numpy()
                         elif self.pooling == "last":
                             seq_l = mask_t.sum(dim=1).clamp_min(1) - 1
                             b_idx = torch.arange(bs, device=dev)
-                            pooled = out[b_idx, seq_l]
+                            pooled_f = out[b_idx, seq_l].float()
+                            norms = torch.linalg.vector_norm(pooled_f, dim=-1).clamp_min(1e-12)
+                            unit = (pooled_f / norms.unsqueeze(-1)).cpu().numpy()
                         else:  # pragma: no cover
                             raise ValueError(f"Unknown pooling {self.pooling!r}")
 
-                        pooled_f = pooled.float()
-                        norms = torch.linalg.vector_norm(pooled_f, dim=-1).clamp_min(1e-12)
-                        unit = (pooled_f / norms.unsqueeze(-1)).cpu().numpy()
                         norms_np = norms.cpu().numpy()
                         for r, ci in enumerate(idxs):
                             chunk_embs[ci] = unit[r]
                             chunk_norms[ci] = norms_np[r]
 
-                        del inp_t, mask_t, out, pooled, pooled_f, norms
+                        del inp_t, mask_t, out, pooled_f, norms
 
             if use_cuda:
                 torch.cuda.synchronize(dev)
@@ -902,23 +977,35 @@ class FrozenClinicalNoteEmbedder:
                 if use_cuda:
                     torch.cuda.empty_cache()
 
-        # Token-weighted chunk pooling back to per-note unit embeddings + mean raw norm
+        # Chunk pooling back to per-note unit embeddings + mean raw norm
         n_notes = len(missing_texts)
-        note_embs = np.zeros((n_notes, hidden), dtype=np.float64)
+        note_mean = np.zeros((n_notes, chunk_dim), dtype=np.float64)
+        note_max = np.full((n_notes, chunk_dim), -np.inf, dtype=np.float64)
         note_norms = np.zeros(n_notes, dtype=np.float64)
         note_wsum = np.zeros(n_notes, dtype=np.float64)
         for ci in range(n_chunks):
             ni = chunk_note_idx[ci]
             w = chunk_weights[ci]
-            note_embs[ni] += w * chunk_embs[ci].astype(np.float64)
+            ce64 = chunk_embs[ci].astype(np.float64)
+            note_mean[ni] += w * ce64
+            note_max[ni] = np.maximum(note_max[ni], ce64)
             note_norms[ni] += w * float(chunk_norms[ci])
             note_wsum[ni] += w
 
         note_wsum = np.maximum(note_wsum, 1e-12)
-        note_embs /= note_wsum[:, None]
+        note_mean /= note_wsum[:, None]
         note_norms /= note_wsum
-        e_norms = np.linalg.norm(note_embs, axis=1, keepdims=True)
-        note_embs = np.divide(note_embs, np.maximum(e_norms, 1e-12))
+        note_mean = np.divide(note_mean, np.maximum(np.linalg.norm(note_mean, axis=1, keepdims=True), 1e-12))
+        note_max = np.where(np.isfinite(note_max), note_max, 0.0)
+        note_max = np.divide(note_max, np.maximum(np.linalg.norm(note_max, axis=1, keepdims=True), 1e-12))
+
+        if self.chunk_pooling == "mean":
+            note_embs = note_mean
+        elif self.chunk_pooling == "max":
+            note_embs = note_max
+        else:  # "mean_max"
+            note_embs = np.hstack([note_mean, note_max])
+            note_embs = np.divide(note_embs, np.maximum(np.linalg.norm(note_embs, axis=1, keepdims=True), 1e-12))
 
         stats = {
             "n_encoded": float(n_notes),
@@ -1107,6 +1194,7 @@ class FrozenClinicalNoteEmbedder:
         d = int(uniq_embs.shape[1])
 
         mean_embeds = np.zeros((n, d), dtype=np.float64)
+        max_embeds = np.zeros((n, d), dtype=np.float64)
         recency_embeds = np.zeros((n, d), dtype=np.float64)
         drift_embeds = np.zeros((n, d), dtype=np.float64)
         traj_scalars = np.zeros((n, n_scalars), dtype=np.float64)
@@ -1126,12 +1214,20 @@ class FrozenClinicalNoteEmbedder:
             E = uniq_embs[uids]    # (m, d), unit vectors
             N = uniq_norms[uids]   # (m,), pre-norm magnitudes
 
-            # 1. Overall mean embedding (L2-normalized)
+            # 1. Overall mean & elementwise max embeddings (both L2-normalized;
+            #    L2 normalization removes bulk radial sqrt(2 log m) growth with note count m,
+            #    and max(v, v, ..., v) == v is strictly burst-invariant!)
             me = np.mean(E, axis=0, dtype=np.float64)
             me_norm = float(np.linalg.norm(me))
             if me_norm > 1e-12:
                 me = me / me_norm
             mean_embeds[i] = me
+
+            mx = np.max(E, axis=0)
+            mx_norm = float(np.linalg.norm(mx))
+            if mx_norm > 1e-12:
+                mx = mx / mx_norm
+            max_embeds[i] = mx
 
             # 2. Index-anchored exponential recency-weighted mean (day <= 0)
             # Normalized exp(day/tau) == exp((day - max_day)/tau) / sum(...), zero underflow.
@@ -1211,6 +1307,7 @@ class FrozenClinicalNoteEmbedder:
             has_temporal_span=has_temporal_span,
             encoder_fingerprint=self.encoder_fingerprint,
             encode_stats=dict(self._last_encode_stats),
+            max_embeds=np.ascontiguousarray(max_embeds, dtype=np.float64),
         )
 
     def prepare_cache(self, study: Any) -> NeuralStudyCache:
@@ -1322,6 +1419,10 @@ class FrozenClinicalNoteEmbedder:
             self._mean_proj = np.zeros((d, 0), dtype=np.float64)
             self._mean_s_mu = np.zeros(0, dtype=np.float64)
             self._mean_s_rms = 1.0
+            self._max_mu = np.zeros(d, dtype=np.float64)
+            self._max_proj = np.zeros((d, 0), dtype=np.float64)
+            self._max_s_mu = np.zeros(0, dtype=np.float64)
+            self._max_s_rms = 1.0
             self._rec_mu = np.zeros(d, dtype=np.float64)
             self._rec_proj = np.zeros((d, 0), dtype=np.float64)
             self._rec_s_mu = np.zeros(0, dtype=np.float64)
@@ -1343,22 +1444,54 @@ class FrozenClinicalNoteEmbedder:
         self._has_temporal = int(np.sum(batch.has_temporal_span)) >= min_temporal
         self._has_multi = int(np.sum(batch.has_multi_notes)) >= min_temporal
 
-        # --- Block 1: neural_semantic_svd (mean SVD + recency-shift SVD, block-RMS scaled) ---
+        # --- Block 1: neural_semantic_svd (mean/max SVD + recency-shift SVD, block-RMS scaled) ---
         sem_parts: list[np.ndarray] = []
         sem_names: list[str] = []
 
+        primary_embeds = (
+            batch.max_embeds
+            if (self.patient_pooling == "max" and batch.max_embeds is not None)
+            else batch.mean_embeds
+        )
+        primary_tag = "max" if self.patient_pooling == "max" else "mean"
         self._mean_mu, self._mean_proj, S_mean = _fit_dense_centered_svd(
-            batch.mean_embeds, batch.has_notes, self.semantic_mean_dim
+            primary_embeds, batch.has_notes, self.semantic_mean_dim
         )
         if S_mean.shape[1] > 0:
             Z_mean, self._mean_s_mu, self._mean_s_rms = _rms_standardize_fit(
                 S_mean, clip_value=self.clip_value
             )
             sem_parts.append(Z_mean)
-            sem_names.extend(f"nsem__mean_{j:02d}" for j in range(Z_mean.shape[1]))
+            sem_names.extend(f"nsem__{primary_tag}_{j:02d}" for j in range(Z_mean.shape[1]))
         else:
             self._mean_s_mu = np.zeros(0, dtype=np.float64)
             self._mean_s_rms = 1.0
+
+        # Additional patient-level max-pool SVD block when patient_pooling == "mean_max"
+        # (only when multi-note patients exist so single-note studies avoid collinear copies)
+        if (
+            self.patient_pooling == "mean_max"
+            and self._has_multi
+            and self.semantic_max_dim > 0
+            and batch.max_embeds is not None
+        ):
+            self._max_mu, self._max_proj, S_max = _fit_dense_centered_svd(
+                batch.max_embeds, batch.has_notes, self.semantic_max_dim
+            )
+            if S_max.shape[1] > 0:
+                Z_max, self._max_s_mu, self._max_s_rms = _rms_standardize_fit(
+                    S_max, clip_value=self.clip_value
+                )
+                sem_parts.append(Z_max)
+                sem_names.extend(f"nsem__max_{j:02d}" for j in range(Z_max.shape[1]))
+            else:
+                self._max_s_mu = np.zeros(0, dtype=np.float64)
+                self._max_s_rms = 1.0
+        else:
+            self._max_mu = np.zeros(d, dtype=np.float64)
+            self._max_proj = np.zeros((d, 0), dtype=np.float64)
+            self._max_s_mu = np.zeros(0, dtype=np.float64)
+            self._max_s_rms = 1.0
 
         # Recency embedding SVD (only when temporal span exists so single-note studies avoid collinear copies)
         if self._has_temporal and self.semantic_recency_dim > 0:
@@ -1456,6 +1589,7 @@ class FrozenClinicalNoteEmbedder:
         # If query split happened to have zero notes while train had notes, construct zero-padded batch
         if batch.embed_dim == 0:
             mean_e = np.zeros((n, self._embed_dim), dtype=np.float64)
+            max_e = np.zeros((n, self._embed_dim), dtype=np.float64)
             rec_e = np.zeros((n, self._embed_dim), dtype=np.float64)
             drift_e = np.zeros((n, self._embed_dim), dtype=np.float64)
             has_notes = np.zeros(n, dtype=bool)
@@ -1467,17 +1601,24 @@ class FrozenClinicalNoteEmbedder:
                     f"Embedding dim mismatch: fitted with {self._embed_dim}, got {batch.embed_dim}"
                 )
             mean_e = batch.mean_embeds
+            max_e = batch.max_embeds if batch.max_embeds is not None else batch.mean_embeds
             rec_e = batch.recency_embeds
             drift_e = batch.drift_embeds
             has_notes = batch.has_notes
             has_span = batch.has_temporal_span
             traj_sc = batch.traj_scalars
 
+        primary_e = max_e if self.patient_pooling == "max" else mean_e
         sem_parts: list[np.ndarray] = []
         if self._mean_proj.shape[1] > 0:
-            S_mean = _transform_dense_centered_svd(mean_e, has_notes, self._mean_mu, self._mean_proj)
+            S_mean = _transform_dense_centered_svd(primary_e, has_notes, self._mean_mu, self._mean_proj)
             sem_parts.append(
                 _rms_standardize_transform(S_mean, self._mean_s_mu, self._mean_s_rms, clip_value=self.clip_value)
+            )
+        if self.patient_pooling == "mean_max" and self._has_multi and self._max_proj.shape[1] > 0:
+            S_max = _transform_dense_centered_svd(max_e, has_notes, self._max_mu, self._max_proj)
+            sem_parts.append(
+                _rms_standardize_transform(S_max, self._max_s_mu, self._max_s_rms, clip_value=self.clip_value)
             )
         if self._has_temporal and self._rec_proj.shape[1] > 0:
             S_rec = _transform_dense_centered_svd(rec_e, has_notes, self._rec_mu, self._rec_proj)
