@@ -80,3 +80,44 @@ The table gives the mean absolute correlation with each original variable on sep
 | Neural number features | 4,096 | .372 | .507 | .553 | .536 | 55 / 480 |
 
 The contrast between binary table variables and hard measurement decisions is striking. Both have only two levels per variable before rotation. The experiments also differ in number of variables, prevalence, dependencies and population. Two-level structure by itself is insufficient grounds to expect this procedure to recover the original features. In particular, the fact that the best possible rotation has low error does not mean an algorithm starting at a different set of directions will find it.
+
+## Did recovering the measurements help predict benefit?
+
+**Yes for effects defined by binary table variables. Very little for effects defined by graded variables or values learned from notes.** All the transformations used the inputs alone. The hybrid and the separate trial search then used factual assignments and responses.
+
+### Randomized studies with features learned from notes
+
+These are the 96 three-way binary study designs at each sample size. Recovery measures the reduction in centered squared error relative to giving everyone the same treatment effect. Negative values indicate an increase in error. Root mean squared errors for the larger studies are in percentage points.
+
+| Input to the treatment search | Recovery at 4,096 | Recovery at 20,480 | CATE error | ATE error | Pooled arm error |
+|---|---:|---:|---:|---:|---:|
+| Original measurement estimates | 16.49% | 39.23% | 6.62 | .61 | 8.89 |
+| Mixed coordinates | −.28% | −.15% | 8.49 | .62 | 9.29 |
+| Start | −.10% | .25% | 8.47 | .62 | 9.28 |
+| Rotate | −.47% | 1.31% | 8.43 | .63 | 9.27 |
+| Check | −.10% | .25% | 8.47 | .62 | 9.28 |
+
+At 20,480 patients the planned comparison of Check with the mixed coordinates gave a gain of 0.40 percentage points in recovery. The 95% paired resampling interval was −0.01 to 1.06. CATE error changed by −0.017 points (−0.045 to +0.0003). These intervals describe variation across study designs for these patient histories. Recovering enough information to predict the study average required much less than finding the relevant product of three signs.
+
+In a [separate experiment with linked records](pfn_linked_directions_2026-12-20.md), pairing the mixed coordinates with the corresponding measurements in 4,096 people recovered 38% of the variation. The better result depended on strong information about the measurement structure. We cannot count on reorienting a general text representation from its distribution in the new study.
+
+### Simulated uncommon responses
+
+The next table uses the larger outcome differences in the 16,384-patient studies. Each row combines 36 conditions per outcome across six populations, three definitions of the affected group and two assignment policies. The columns separate the type of variable that defines group membership from the type of outcome. Each entry is the percentage of benefit variation recovered. The guarded version allows a [subgroup search](pfn_uncommon_benefit_2026-12-20.md) to replace the hybrid's estimate of how benefit varies.
+
+| Variables defining the group | Procedure | Binary outcome | Continuous outcome | RMST |
+|---|---|---:|---:|---:|
+| Binary | Original, guarded | 95.7 | 94.9 | 99.2 |
+| Binary | Mixed, guarded | 4.2 | −2.8 | 5.7 |
+| Binary | Mixed, hybrid told the input is dense | 64.1 | 48.3 | 69.5 |
+| Binary | Check | 77.0 | 71.3 | 90.1 |
+| Binary | Check, guarded | 91.5 | 82.4 | 96.1 |
+| Graded | Original, guarded | 57.5 | 41.1 | 61.3 |
+| Graded | Mixed, guarded | 1.5 | −2.0 | .8 |
+| Graded | Mixed, hybrid told the input is dense | 5.0 | −11.0 | 7.6 |
+| Graded | Check | 1.5 | −5.6 | 3.5 |
+| Graded | Check, guarded | −1.1 | −3.9 | 1.9 |
+
+Even in the favorable binary-variable, binary-outcome example, Check with the guard left average-effect error at 2.42 points compared with 2.46 on the guarded mixed input and 1.74 on the guarded original variables. The corresponding errors for individual effects were 3.38, 8.29 and 2.41. With selective treatment, Check and the guard recovered 87% of variation in that favorable example but had a 3.15-point average-effect error. With random assignment the values were 96% and 1.35 points.
+
+The controls also show a cost to specializing. With binary variables and a binary outcome, Check with the guard recovered 97.5% for the sign product and only 0.4% for the smooth response. Under a zero effect the same method had 2.21 points of CATE error, compared with 1.69 on the guarded mixed input. We should retain the option of using a general patient representation even when individual measurements can be isolated.

@@ -1,6 +1,6 @@
 # What the model can learn from an oncology chart
 
-Research update for December 19–20, 2026 · Results available at 11:57 a.m. Eastern · Synthetic studies
+Research update for December 19–20, 2026 · Results through 11:12 a.m. Eastern · Synthetic studies
 
 **I would keep the hybrid estimator, the learned text reader and the PFN’s numeric pathway. I would hold off on a large training run.** The most useful improvement came from preserving the measurements in a chart and how they changed over time. The main risk is drawing a treatment conclusion from differences in who received treatment. Even with no true treatment effect, the model using notes produced average-effect errors of about eight percentage points in a difficult set of binary studies.
 
@@ -59,6 +59,8 @@ I separated those two problems in a [randomized binary experiment](pfn_linked_di
 
 The map was fitted to paired notes and structured measurements without using treatment outcomes. It could undo an artificial mixing of well-preserved features. A linear map from the general embedding recovered the underlying measurements too poorly to give the same result. This experiment was especially favorable because the linked records measured exactly the quantities used by the simulator.
 
+I also tried to [recover the original measurements](pfn_blind_recovery_2026-12-20.md) using only how features varied together in the new study. That worked well for a small artificial table with distinct yes-or-no variables. For the 216 measurements inferred from notes, even the best of three methods recovered only 1.3% of benefit variation in the three-way experiment. Pairing historical notes with measurements looks much more promising.
+
 Even separate measurements leave a statistical problem. Searching [three possible cutoffs per measurement](pfn_learning_cutoffs_2026-12-20.md) raised recovery from 3% to 30% when the true cutoffs moved away from the median. At a five-percentage-point effect coefficient, recovery was only 5%. Most of the aggregate gain came from larger effects. When the relevant trajectory summaries changed, recovery was under 4%.
 
 The [mathematical analysis](pfn_unknown_direction_2026-12-20.md) explains why scale alone can disappoint. In one deliberately simple randomized binary model, the only unknown is a direction spread uniformly across 500 Gaussian features. At 20,000 patients and a five-point standard deviation in benefit, the upper bound on average recovery was 9.13% even with perfect retention of the information. This is specific to that family of problems. Historical information that identifies relevant directions changes the bound. The [interactive calculation](pfn_direction_limits.html) lets you vary these assumptions.
@@ -78,6 +80,12 @@ I simulated selective prescribing and **zero treatment effect**. The same pair o
 In a [separate linkage experiment](pfn_linked_calibration_2026-12-20.md), obtaining richer data for a random quarter of 20,480 people reduced binary ATE error from 4.37 to .83 points when the additional measurements captured treatment selection. The error in differences between patients stayed at 6.22. When the linked summaries missed the important information, ATE error changed from 7.69 to 8.02. I would prioritize measuring why a treatment was chosen and checking that those facts survive encoding.
 
 For binary outcomes I would keep [structural modifier labels separate from absolute benefit](pfn_absolute_risk_2026-12-20.md). A common risk ratio of .8 gives two points of absolute reduction at 10% baseline risk and ten points at 50%. A predictor of baseline risk can therefore help predict absolute benefit without changing the risk ratio. Smoothing the relationship to baseline risk improved CATE error from 4.13 to 2.91 under a common risk ratio but worsened it from 6.82 to 8.99 with a true abrupt change. I would allow both relationships.
+
+## What could we check with observed outcomes alone?
+
+A [randomized evaluation](pfn_randomized_audit_2026-12-19.md) estimated **which of two frozen models had lower squared error** from each patient’s one observed outcome. It used treatment probabilities known by design. In repeated simulated trials of about 500 people, comparing an earlier hybrid with the two study arm averages, it picked the better binary CATE predictor 71% of the time. For the average effect it was right 68% of the time. For differences in benefit among patients it was right only 60% of the time.
+
+I would use this test in an independent randomized dataset and check how small a difference it could detect before interpreting a close result. These simulations had complete follow-up. Selective treatment in real records introduces the additional problem of confounding.
 
 ## What the model knew, and what remains open
 
