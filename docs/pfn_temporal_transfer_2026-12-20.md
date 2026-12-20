@@ -41,6 +41,40 @@ key=$("${run[@]}")
 "${run[@]}" --frozen "$key" --report
 ~~~
 
+## What would a second set of visits tell us?
+
+A fourth representation asks whether the difference between patients can be distinguished from the variation in repeat measurements within a person. A few unusually high or low readings can reflect true differences, random error or both. This alternative was developed after specifying the response functions and before inspecting the treatment estimation results. The same pre-index data and treatment studies are used throughout.
+
+The [new reader](../oci/representation_lab/distribution_history.py) takes the same measurement types, dates and numbers as the other readers. It places both dates and values on percentile scales within type, using context data only. At each date map these two percentiles $u,v$ to twenty smooth functions. Write $b_0(x)=1$ and $b_k(x)=\sqrt{2}\cos(k\pi x)$ for $k>0$. The coordinates are
+
+$$
+g_{k\ell}(u,v)=\frac{b_k(u)b_\ell(v)}{\sqrt{k^2+\ell^2}},
+\qquad k=0,\ldots,4,\quad \ell=1,\ldots,4.
+$$
+
+The averages estimate how the distribution of a measurement changes with time. The factor in the denominator gives less emphasis to very rapid changes. Every feature involves the value. A simple reader uses the first three principal components of each patient's vector of averages across dates, estimated in context. The fourth feature is precisely the same short-term volatility measure as in the two-clock model.
+
+### Predictable variation
+
+Consider a working model in which the observation vectors for person $i$ are independent draws around that person's stable mean $\theta_i$, with a common within-person covariance $W$. Let $m_i$ be the number of dates. If the count is independent of $\theta_i$ and measurement noise, the covariance of patient averages is
+
+$$
+\operatorname{Cov}(\bar g_i)=B + E(1/m_i) W,\qquad B=\operatorname{Cov}(\theta_i).
+$$
+
+Estimate $W$ from the pooled deviations from each person's mean. Subtract the estimated noise contribution from the covariance of patient averages and replace negative eigenvalues of the difference by zero to get $\widehat B$. In this working model the optimal affine predictor of a person's centered mean, with known parameters, is $B(B+W/m_i)^{-1}(\bar g_i-\mu)$. This follows by multiplying the covariance of $\theta_i$ and $\bar g_i$ by the inverse covariance of $\bar g_i$ conditional on the count. Use the estimated matrices and a small ridge in this inverse. The second reader keeps the three leading components after this shrinkage, plus the same volatility feature.
+
+This correction can be wrong. Visit frequency can depend on disease, time points can be serially correlated, and a short excursion can matter even if it will never recur. The primary comparison is the resulting patient-effect error against the two-clock model on the external patients. The uncorrected version separates a possible benefit of the representation from a benefit of shrinkage. Check both estimated arm outcomes, their grouped calibration, study averages and false variation. Keep the 432 conditions and all earlier exclusions. Repeat the six conditions of the first design for both original curve readers in each cancer, and require the same scores within $10^{-7}$ before accepting the results.
+
+~~~bash
+d=lab/reader_work/history_distribution
+python -m scripts.estimator_lab.distribution_inputs "$cache" "$d"
+compare=(python -m scripts.estimator_lab.distribution_comparison "$d")
+key=$("${compare[@]}")
+"${compare[@]}" --frozen "$key" --indices {0..5}
+"${compare[@]}" --frozen "$key" --report
+~~~
+
 ## Range of simulated settings
 
 All 432 planned study fingerprints were distinct. Changing the treatment policy preserved the two underlying outcomes for each prediction patient. All six populations supplied 38 candidate measurement types to the simulator. The readers select their own smaller lists using context coverage alone. In the 360 heterogeneous conditions, each combination of smaller or larger effects and shared or separate drivers of selection and effect was represented 90 times.

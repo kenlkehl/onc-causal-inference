@@ -74,6 +74,7 @@ EXTRA = {
     "degree": "draws summary",
     "sequence/recovery": "site averages",
     "lagged/summary": "coverage overall site law policy size shared censor variation omit",
+    "history_distribution/summary": "coverage overall site law policy size shared censor variation omit",
     "sequence/summary": "overall cohort family law policy size omit agreement",
     "event_rates/summary": "overall exposure law realized population paired zero",
     "local_stability/summary": "concentration coverage overall cohort law agreement rare",
