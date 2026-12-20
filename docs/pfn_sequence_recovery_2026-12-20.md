@@ -66,3 +66,29 @@ The nonlinear diagnostic approximately doubled recovery of the three-way product
 ### Units and patient isolation
 
 A [separate test](../tests/test_irregular_units.py) rescaled time and changed measurement units and offsets consistently in a synthetic panel. The learned features agreed within numerical tolerance. Changing units in the prediction sample alone changed predictions of the path coordinates. A site that switches reporting units without identifying the conversion still presents a problem. These checks apply to the sequence model after grouping observations. They do not demonstrate that the text classifier recognizes new unit conventions.
+
+## What the treatment estimates gained
+
+The richer note history lowered patient-level effect error in 15 of the 18 cancer and endpoint pairs. It also lowered the pooled arm prediction error in 12 of 18. **Average treatment effects and calibration were less consistent.** Error fell in only 8 pairs for the average effect and 6 for the calibration of the arms pooled together. On RMST the richer history worsened grouped calibration in all six cancers. The two comparisons on which we would most hesitate to replace the original features are RMST calibration and three-way effect modification.
+
+The table uses 84 study conditions per endpoint, with the same simulated patients for each reader. Binary quantities are percentage points, continuous quantities are in units of outcome noise, and restricted mean survival time (RMST) quantities are percentages of follow-up. The first four columns give root mean square errors. For the next two, compare prediction and truth within groups of similar predictions and average squared differences by the size of each group. All six are better when smaller. The last column gives the percentage reduction in mean squared error of patient effects after centering within each study. Its reference assigns everyone the same effect. Negative values mean the predictions made the individual differences harder to estimate.
+
+| Endpoint and representation | Patient effect | Mean effect | Arm 0 | Arm 1 | Calibration 0 | Calibration 1 | Within-study gain |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Binary, original | 6.42 | 2.30 | 9.14 | 8.49 | 2.58 | 2.46 | 25.9% |
+| Binary, compact | 6.15 | 2.37 | 9.23 | 8.69 | 2.43 | 2.42 | 33.5% |
+| Binary, expanded | 6.11 | 2.20 | 9.07 | 8.51 | 2.53 | 2.46 | 33.0% |
+| Continuous, original | .339 | .109 | .636 | .660 | .135 | .130 | 38.4% |
+| Continuous, compact | .335 | .124 | .660 | .682 | .139 | .131 | 41.9% |
+| Continuous, expanded | .314 | .109 | .610 | .630 | .132 | .126 | 47.9% |
+| RMST, original | 5.89 | 1.90 | 8.34 | 8.45 | 2.34 | 2.32 | 30.1% |
+| RMST, compact | 5.77 | 2.05 | 8.54 | 8.62 | 2.41 | 2.26 | 34.7% |
+| RMST, expanded | 5.74 | 1.98 | 8.22 | 8.32 | 2.51 | 2.35 | 34.8% |
+
+* Removing any one cancer left all three overall patient-effect improvements intact. The corresponding improvement on the mean binary effect ranged from 0.01 to 0.15 points. Mean RMST effect error increased by 0.04 to 0.13 points across those same omissions. These six populations share the process used to create their notes, so omissions only check sensitivity to the mix of cancers.
+* On three-way effects the expanded representation lost 0.6%, 0.03% and 1.4% against a constant effect after centering, in table order. On pairs it gained 32.7%, 43.9% and 30.7%. Recovering a little information about a product with direct measurement labels did not suffice to learn it from outcomes.
+* In the 12 conditions per endpoint with no individual variation in effect, the standard deviation of predicted effects changed from 1.36 to 1.43 points, .026 to .011 noise units and .64 to .62 points of follow-up, respectively. The improved mean binary estimate explains the improvement in its overall error in these conditions.
+* Giving the expanded representation the original dated structured measurements changed patient-effect error to 6.12, .305 and 5.78. This comparison suggests the downstream estimator warrants at least as much scrutiny as errors reading the text. It also changes the eligible channels and feature count.
+* [The GPU solver check](../scripts/estimator_lab/sequence_studies.py) covered 12 reference conditions including all endpoint types, both treatment policies and two mechanisms. The largest absolute difference across saved score components was below 2.3 × 10⁻¹³.
+
+These comparisons reuse development data. Keep the two-clock representation as a candidate for independent testing with new histories and mechanisms. A reader that preserves more individual variation can also make the population average less precise. A treatment estimator that lets different representations contribute to the two tasks can test that tradeoff directly.
