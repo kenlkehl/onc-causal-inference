@@ -42,6 +42,14 @@ def infer(a):
     if (a.series_model is not None) != ("series" in data):
         raise ValueError("provide series and their trained timeline model together")
     timed = getattr(a, "time_features", None)
+    local = getattr(a, "local_fit", None)
+    amount = getattr(a, "time_weight", None)
+    if amount is not None:
+        if not timed:
+            raise ValueError("--time-weight requires --time-features")
+        from oci.representation_lab import time_blend
+
+        amount = time_blend.weight(amount)
     tagger = getattr(a, "tagger", None)
     if tagger is not None and (not timed or a.series_model is not None):
         raise ValueError("--tagger applies only to time features from text")
@@ -59,7 +67,15 @@ def infer(a):
         from oci.representation_lab import study_time
 
         model = study_time.attach(model, a.numbers, mode=timed, tagger=tagger)
-    prediction = model.predict(**data, diagnostics=True)
+    if local is not None:
+        from oci.representation_lab import local_support
+
+        model = local_support.attach(model, local)
+    prediction = (
+        model.predict(**data, diagnostics=True)
+        if amount is None
+        else time_blend.predict(model, **data, time_weight=amount)
+    )
     out = {
         k: prediction[k]
         for k in (
@@ -76,6 +92,10 @@ def infer(a):
     }
     if timed:
         out["time_features"] = prediction["time_features"]
+    if amount is not None:
+        out["time_weight"] = prediction["time_weight"]
+    if local is not None:
+        out["local_support"] = prediction["local_support"]
     fields = ("mu0", "mu1", "cate")
     if "order_repeats" in prediction:
         fields += (
@@ -146,6 +166,15 @@ def options(solve):
     )
     solve.add_argument("--patients", type=int, default=16)
     solve.add_argument("--block", type=int, default=384)
+    solve.add_argument(
+        "--local-fit",
+        choices=("original", "guarded", "compact", "shared"),
+        help="screen or reduce the language features fitted on the current study",
+    )
+    solve.add_argument(
+        "--time-weight",
+        help="with --time-features, mix base and extended arm predictions using 0 to 1 or adaptive",
+    )
     solve.add_argument(
         "--time-features",
         choices=("curves", "modes"),

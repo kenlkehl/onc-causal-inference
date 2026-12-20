@@ -73,6 +73,9 @@ def inference_sources():
         "longitudinal/note_numbers",
         "representation_lab/number_inference",
         "representation_lab/study_time",
+        "representation_lab/curve_mixer",
+        "representation_lab/time_blend",
+        "representation_lab/local_support",
         "representation_lab/irregular_basis",
         "representation_lab/random_curves",
     ):

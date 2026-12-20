@@ -41,6 +41,31 @@ Pass `--tagger research_models/learned_mentions` when building the archive to in
 
 With `--series`, this step uses the supplied measurement series and does not need the classifier. Without `--series`, it groups amounts using the language surrounding the masked numbers. In both cases it selects at most 32 channels with at least four dates each for at least 12% of the study sample. The output's `time_features` section reports support. When `status` is `insufficient_repeats`, prediction proceeds without the extra features. The input holder is responsible for consistent units and for excluding information unavailable at treatment assignment.
 
+### How sensitive is the result to including the trajectories?
+
+For either option, supply `--time-weight 0.5` to average the original and expanded estimates under each treatment. You can request any number from 0 to 1, where 1 uses only the expanded predictions. With `--time-weight adaptive`, the weight comes from the extra associations between the trajectories, treatment and observed response in the context. The weight is a modeling choice. It does not give the probability that a treatment will help.
+
+~~~bash
+python -I run_numbers.py context.jsonl query.jsonl comparison.json \
+    --endpoint binary --backbone /path/to/tinyoncbert_6l_384d \
+    --time-features curves --time-weight 0.5
+~~~
+
+The extra option fits both study models from a single reading of the notes. The `time_weight` section in the JSON shows the requested and applied weights, both unblended average effects, and how much the patient effects differ between the two fits. These differences measure sensitivity to a representation choice. Sampling uncertainty requires a separate analysis. If the study has no qualifying time series, the applied weight is zero and the estimator fits the base once. With order averaging it combines the two sets of predictions for each permutation before computing the reported spread. Omitting `--time-weight` retains the ordinary single fit.
+
+## Stability in small studies
+
+The study learns some of its language features again using the context patients' text. In a small study one person can account for most of the variation in a feature. This can make the predicted treatment effect depend on hardware or row order. Specify `--local-fit` to check the effect of changing the number of these features.
+
+| Setting | What happens to the study-specific language features |
+|---|---|
+| `original` | Fit the full set, as when the option is omitted. |
+| `guarded` | Drop features where deleting one person removes at least a quarter of the variation. |
+| `compact` | Limit the number fitted to the integer square root of the context size, then apply the same deletion check. |
+| `shared` | Omit the study-specific language features. |
+
+When you supply this option the JSON includes `local_support` with diagnostics from the context patients. The check acts on the extra language features only. It leaves the shared reader and measured quantities in place. It can discard real but uncommon signals. See [the comparison](pfn_local_stability_2026-12-20.md) for an example and the limits of this approach.
+
 ## Verification
 
 I tested extraction to a separate directory, with the repository off the Python path, on the same 64 small fictional study histories and separate prediction histories. I included the structured series reader and three repetitions over patient order. Binary prediction with a bundled backbone and continuous prediction with an external local backbone each gave byte-identical files to the matching checkout command. Both files were created with mode 0600. On this checkout the archive with the matched language model was about 87.5 MiB and the smaller archive was about 6.8 MiB. Sizes depend on the selected files.
