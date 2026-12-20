@@ -12,6 +12,8 @@ The [second draw](../scripts/estimator_lab/replicate_draw.py) uses the primary s
 
 Use the original large text reader, the historical text and series combination, the two primary reader choices and the model using all available structured features. Identical entries count once. Also use the arm means to provide a reference for average-effect noise. The [evaluation code](../scripts/estimator_lab/reader_replication.py) keeps the repeat predictions in a separate directory. The main forecasts need only be available at scoring time.
 
+The main repetition analysis uses the [two populations with fresh evaluation patients](pfn_reserved_histories_2026-12-19.md#patients-and-independence), kidney cancer and melanoma. Tables under `replicate/summary/eligible` cover these patients. The parent directory retains results for all three populations, including the earlier ovarian histories.
+
 ## What we can estimate
 
 Consider a scalar patient prediction $F$ and the true conditional mean $t$. For this simulation, condition on the full context and target covariates, the treatment mechanism, the response distributions, and the frozen readers and model. Write $F_1$ and $F_2$ for independent estimates made in the two studies. Independence and identical distributions give

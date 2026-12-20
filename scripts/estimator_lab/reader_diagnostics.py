@@ -10,7 +10,7 @@ from itertools import product
 import numpy as np
 import pandas as pd
 
-from . import calibration_bins, metrics, reader_eval, reader_outputs
+from . import calibration_bins, metrics, reader_eval, reader_outputs, reader_summary
 from . import reader_trials as sim
 from .development import Example
 
@@ -179,6 +179,11 @@ def collect(items):
             "all",
             info["policy"],
             "flat" if info["constant"] else "variable",
+            *(
+                ["new_patients"]
+                if info.get("cohort") in reader_summary.NEW_PATIENTS
+                else []
+            ),
         ]:
             for target in "ctd":
                 key = (*base, selection, target)
@@ -240,7 +245,16 @@ def audit(a, protocol, samples):
         ).any()
     ):
         raise ValueError("missing or repeated results")
-    out.mkdir(exist_ok=True)
+    save(out, data, profile[profile["set"] != "new_patients"])
+    distinct = profile[profile["set"] == "new_patients"].copy()
+    if distinct.empty:
+        raise ValueError("missing deciles for independent population")
+    distinct["set"] = "all"
+    save(a.report / "eligible/profiles", reader_summary.eligible(data), distinct)
+
+
+def save(out, data, profile):
+    out.mkdir(exist_ok=True, parents=True)
     data.to_csv(
         out / "cases.csv.gz", index=False, compression={"method": "gzip", "mtime": 0}
     )

@@ -22,6 +22,8 @@ FIELDS = (
     "cbias",
     "tbias",
     "slope",
+    "cslope",
+    "tslope",
 )
 TEMPLATE = Path(__file__).with_suffix(".html.in")
 
@@ -34,7 +36,7 @@ def rows(file):
 def summary(row):
     v = {}
     for k in FIELDS:
-        if row[k] == "" and k in ("gain", "slope"):
+        if row[k] == "" and k in ("gain", "slope", "cslope", "tslope"):
             v[k] = None
         else:
             x = float(row[k])
@@ -380,6 +382,113 @@ def profiles(directory, methods):
     return info
 
 
+def learning(root):
+    methods = {
+        "phrases": "Distinctive phrases",
+        "timing": "Phrases + visit counts",
+        "values": "Phrases + trajectories",
+        "together": "Phrases, visits and trajectories",
+        "language": "Also use grouped expressions",
+        "occupancy": "Also use one-time mentions",
+        "both": "All five sources",
+        "reference": "Historical trial supervision",
+    }
+    initial = "view_unlabeled_phrase"
+    visits = initial + "+view_clock"
+    raw = visits + "+view_cut"
+    grouped = raw + "+view_graph_grouped"
+
+    def match(mapping):
+        return lambda r: mapping.get(r["view"]) if r["method"] == "selected" else None
+
+    sources = [
+        (
+            root / "anonymous/summary",
+            match(
+                {
+                    initial: "phrases",
+                    visits: "timing",
+                    initial + "+view_cut": "values",
+                    raw: "together",
+                }
+            ),
+        ),
+        (root / "language/summary", match({grouped: "language"})),
+        (
+            root / "language/occupancy/summary",
+            match(
+                {
+                    raw + "+view_frequent": "occupancy",
+                    grouped + "+view_uncovered": "both",
+                }
+            ),
+        ),
+        (root / "dev6", match({"learned_fusion": "reference"})),
+    ]
+    data = tables(
+        sources, [("overall", ""), ("law", "law"), ("cohort", "cohort")], methods
+    )
+    return {
+        "title": "Learning from notes alone",
+        "heading": "What can the reader learn from notes without treatment labels?",
+        "text": "The first seven readers learn from pretreatment notes and dates. They see no named findings or historical treatment outcomes. The last learned from thousands of simulated trials on other patients. All use the same treatment model and 4,096 observed responses in each development study. Both additions start from phrases, visits and trajectories. Extra measurements increase the number of features.",
+        "methods": methods,
+        "base": "together",
+        "focus": "both",
+        "data": data,
+        "source": "pfn_context_language_2026-12-20.md",
+    }
+
+
+def repeated(path, profiles):
+    data = defaultdict(lambda: defaultdict(dict))
+    count = {}
+    for r in rows(path):
+        key = r["method"]
+        if key not in profiles:
+            continue
+        channel = r["channel"]
+        ot = r["ot"]
+        cases = int(r["cases"])
+        if (
+            ot not in OUTCOMES
+            or channel not in ("c", "t", "d")
+            or cases <= 0
+            or count.setdefault(ot, cases) != cases
+            or channel in data[key][ot]
+        ):
+            raise ValueError("inconsistent repeated study")
+        out = {"cases": cases}
+        for prefix in ("", "mean_", "within_"):
+            size = float(r[prefix + "error"])
+            variable = float(r[prefix + "variable"])
+            fixed = float(r[prefix + "systematic_mse"])
+            if (
+                not all(map(math.isfinite, [size, variable, fixed]))
+                or min(size, variable) < 0
+                or not math.isclose(
+                    size**2, variable**2 + fixed, abs_tol=1e-8, rel_tol=1e-6
+                )
+            ):
+                raise ValueError("inconsistent error partition")
+            out[prefix + "error"] = size
+            out[prefix + "variable"] = variable
+            out[prefix + "persistent"] = fixed
+        if not math.isclose(
+            out["mean_error"] ** 2 + out["within_error"] ** 2,
+            out["error"] ** 2,
+            abs_tol=1.0e-8,
+            rel_tol=1.0e-6,
+        ):
+            raise ValueError("mismatched mean and within errors")
+        data[key][ot][channel] = out
+    if set(data) != set(profiles) or any(
+        set(d[ot]) != {"c", "t", "d"} for d in data.values() for ot in OUTCOMES
+    ):
+        raise ValueError("missing repeated study")
+    return data
+
+
 def reserved(folder, plan, labels):
     methods = {
         "means": "Study arm means",
@@ -391,22 +500,38 @@ def reserved(folder, plan, labels):
     if set(labels) != set(plan["methods"]):
         raise ValueError("give every frozen reader a label")
     data = tables(
-        [(folder, lambda r: r["method"])],
+        [(folder / "eligible", lambda r: r["method"])],
         [("overall", ""), ("assignment", "policy"), ("law", "law"), ("site", "cohort")],
         methods,
     )
-    deciles = profiles(folder, methods)
+    wider = tables(
+        [(folder, lambda r: r["method"])],
+        [("overall", ""), ("site", "cohort")],
+        methods,
+    )
+    if set(data["all"]) != set(wider["all"]) or any(
+        data["cohort=" + name] != wider["cohort=" + name]
+        for name in ("kidney_q04", "melanoma_q03")
+    ):
+        raise ValueError("different studies in the population subsets")
+    data["additional=ovarian"] = wider["cohort=ovary_q01"]
+    data["additional=three"] = wider["all"]
+    deciles = profiles(folder / "eligible", methods)
     if not {"large", "both", plan["text"], plan["combined"]} <= set(deciles):
         raise ValueError("missing primary reader profile")
     return {
         "title": "Reserved patients",
         "heading": "What held up in the reserved comparison?",
-        "text": "Three new patient samples from familiar cancer populations. Each study has 4,096 labeled patients and 1,024 new patients. The readers were selected before generating assignments and outcomes. All methods use the same supported studies. These patients come from the unsealed synthetic training corpus.",
+        "text": "The primary comparison uses new kidney cancer and melanoma patients. Most ovarian histories occurred in an earlier exploratory study. The last two choices under Population show this additional cohort alone and with the other two. Each study uses 4,096 observed responses and 1,024 separate patients for prediction. Readers were chosen before simulating the treatments or outcomes.",
         "methods": methods,
         "base": "both",
         "focus": plan["combined"] if plan["combined"] != "both" else plan["text"],
         "data": data,
         "profiles": deciles,
+        "repeated": repeated(
+            folder.parent / "replicate/summary/eligible/overall.csv",
+            {"means", "large", "both", "documented", plan["text"], plan["combined"]},
+        ),
         "source": "pfn_reserved_histories_2026-12-19.md",
     }
 
@@ -439,7 +564,14 @@ def main(a):
         studies.append(external(a.root))
     studies.append(development(a.root, full=not a.partial))
     if not a.partial:
-        studies.extend((pathways(a.root), incomplete(a.root), unknown_rule(a.root)))
+        studies.extend(
+            (
+                pathways(a.root),
+                learning(a.root),
+                incomplete(a.root),
+                unknown_rule(a.root),
+            )
+        )
     a.output.write_text(render(studies), encoding="utf-8")
 
 

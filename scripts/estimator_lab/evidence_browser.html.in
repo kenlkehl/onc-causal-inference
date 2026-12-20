@@ -101,6 +101,12 @@ footer{font-size:.88rem;display:flex;flex-wrap:wrap;justify-content:space-betwee
 <table><thead><tr><th scope="col">Inputs or model</th><th scope="col">CATE</th><th scope="col">ATE</th><th scope="col">Gain</th><th class="sep" scope="col">Arm 0</th><th scope="col">Arm 1</th><th class="sep" scope="col">Cal. 0</th><th scope="col">Cal. 1</th></tr></thead><tbody id="table"></tbody></table>
 </div>
 <p class="note">Gain measures recovery of variation. Higher is better. A dash means there was too little true variation to define it.</p>
+<details>
+<summary>Check bias and calibration slopes</summary>
+<p>Bias is the average prediction minus the average simulated outcome. The slope compares true and predicted differences between patients after subtracting each study mean. A slope below one suggests that the predictions vary too much for the differences they identify. A dash indicates practically constant predictions. A slope near one can coexist with substantial missed variation.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Bias and calibration">
+<table><thead><tr><th scope="col">Method</th><th scope="col">Bias 0</th><th scope="col">Bias 1</th><th scope="col">Slope 0</th><th scope="col">Slope 1</th><th scope="col">CATE slope</th></tr></thead><tbody id="calibration"></tbody></table>
+</div></details>
 <details><summary>How to interpret the measures</summary>
 <p><b>Reader</b> means a model that turns pretreatment records into measurements. The PFN (prior-data fitted network) label refers to a reader adapted from the earlier foundation model. The treatment estimator is held fixed for the comparisons of readers. It learns from the factual observations in each new study.</p>
 <p><b>Patient effect (CATE)</b> is the expected outcome under treatment 1 minus the expected outcome under treatment 0 for someone with that baseline state. We know these means in a simulation. A person's two possible outcomes cannot both be observed in a clinical trial.</p>
@@ -112,7 +118,7 @@ footer{font-size:.88rem;display:flex;flex-wrap:wrap;justify-content:space-betwee
 </section>
 <section id="profile" hidden>
 <h2>Do larger predictions correspond to larger effects?</h2>
-<p>Across all supported reserved studies for this outcome, group patients by predicted value within each study. Compare predictions and simulated means in each tenth of the ranking. This panel always uses all mechanisms and sites, independent of the filter above.</p>
+<p>Group patients by predicted value within each study. Compare predictions and simulated means in each tenth of the ranking. The chart and repetition analysis always use all supported mechanisms in kidney cancer and melanoma, independent of the filter above.</p>
 <div class="row">
 <label>Reader<select id="profileMethod"></select></label>
 <label>Quantity<select id="profileTarget"><option value="d">Treatment difference</option><option value="c">Outcome under treatment 0</option><option value="t">Outcome under treatment 1</option></select></label>
@@ -127,6 +133,14 @@ footer{font-size:.88rem;display:flex;flex-wrap:wrap;justify-content:space-betwee
 <p>Points show averages of study-specific group means. Opposite errors across studies can cancel. The root mean squared gap describes the size of the individual study discrepancies. Tied values share their occupied rank range in this display.</p>
 </details>
 </section>
+<section id="variation" hidden>
+<div class="top"><h2>What if the same study were repeated?</h2><a href="pfn_repeated_trials_2026-12-20.md">How this works</a></div>
+<p id="repeatInfo"></p>
+<p>Keep the patients and the biological and recording mechanisms fixed. Draw a second set of treatments, outcomes and censoring times. Fit the model separately on each draw. Half the squared difference between the two estimates measures how much error varies with the observed data.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Replication error">
+<table><thead><tr><th scope="col">Prediction</th><th scope="col">Total RMSE</th><th scope="col">Variable share of MSE</th><th scope="col">Persistent share of MSE</th></tr></thead><tbody id="repeatTable"></tbody></table></div>
+<p class="note">The percentages split the mean squared error before taking the square root. Persistent error can reflect incomplete measurements, confounding, model limitations or the patients in this particular study. These are estimates from two draws. Sampling noise can give a negative estimate of the persistent part. A dash indicates negligible total error.</p>
+</section>
 <footer><p>Unsealed synthetic data only. These comparisons do not validate a treatment recommendation.</p><button type="button" id="export">Save this table as CSV</button></footer>
 </main>
 <script id="data" type="application/json">__PAYLOAD__</script>
@@ -136,6 +150,7 @@ const get=id=>document.getElementById(id);
 const studies=JSON.parse(get("data").textContent);
 const units={binary:"percentage points of risk",continuous:"noise standard deviations",rmst:"percentage points of the time horizon"};
 const labels={
+  ovarian:"Ovarian histories alone",three:"All three populations",
   all:"All supported studies",random:"Random assignment",randomized:"Random assignment",selected:"Treatment selection",observed:"Treatment selection",
   recent:"Only the last 90 days",lag:"The last 14 days are missing",fragment:"Random 20% of notes",
   uniform:"Equal mixture",volume:"Depends on visit volume",short:"Short notes preferred",
@@ -147,7 +162,7 @@ const labels={
   step1:"Step · one factor",step2:"Step · two factors",step3:"Step · three factors",
   surface1:"Smooth · one factor",surface2:"Smooth · two factors",surface3:"Smooth · three factors",
 };
-const groupNames={cohort:"Cohort",family:"Cancer",assignment:"Policy",policy:"Policy",law:"Effect",visibility:"Records"};
+const groupNames={additional:"Sensitivity",cohort:"Cohort",family:"Cancer",assignment:"Policy",policy:"Policy",law:"Effect",visibility:"Records"};
 const fields=["cate","avg","gain","cerr","terr","ccal","tcal"];
 const titles=[
   ["cate","Patient effect","CATE error"],
@@ -182,7 +197,7 @@ function options(id,pairs,key){
  x.value=key;
 }
 function describe(k){
- if(k==="all")return labels.all;
+ if(k==="all")return study.profiles?"Kidney and melanoma · All supported":labels.all;
  const [group,value]=k.split("=");
  const clean=value.replace(/_q0?(\d+)$/," · $1").replaceAll("_"," ");
  return groupNames[group]+" · "+(labels[value]??clean.charAt(0).toUpperCase()+clean.slice(1));
@@ -234,11 +249,15 @@ function render(){
  const intro=a.gain==null?"With essentially constant effects, gauge false personalization by the predicted spread.":"Variation explained relative to a constant prediction is "+fmt("gain",a.gain)+" for the reference and "+fmt("gain",b.gain)+" for the comparison.";
  get("explained").replaceChildren(el("strong",intro),document.createTextNode(" Across these studies, the true within-study spread is "+number(a.sd)+". The two predictions have spreads of "+number(a.pred)+" and "+number(b.pred)+". Spread alone cannot establish that the right patients were identified."));
  const table=get("table");table.replaceChildren();
+ const calibration=get("calibration");calibration.replaceChildren();
  for(const [k,label] of Object.entries(study.methods)){
    const tr=el("tr",undefined,k===key?"ref":k===k2?"sel":"");
    const th=el("th",label);th.scope="row";tr.append(th);
    for(const field of fields)tr.append(el("td",fmt(field,data[k][field]),["cerr","ccal"].includes(field)?"sep":""));
    table.append(tr);
+   const slope=el("tr",undefined,tr.className),h=el("th",label);h.scope="row";slope.append(h);
+   for(const f of ["cbias","tbias","cslope","tslope","slope"])slope.append(el("td",number(data[k][f],f.endsWith("slope")?2:digits)));
+   calibration.append(slope);
  }
  drawProfile();
 }
@@ -248,7 +267,25 @@ function svg(tag,attrs,text){
  if(text!=null)n.textContent=text;
  return n;
 }
+function drawRepeat(){
+ const box=get("variation"),method=get("profileMethod").value;
+ if(!study.repeated?.[method]){box.hidden=true;return}
+ box.hidden=false;
+ const t=get("outcome").value,k=get("profileTarget").value;
+ const name={d:"treatment difference",c:"treatment 0",t:"treatment 1"}[k];
+ const data=study.repeated[method][t][k];
+ get("repeatInfo").textContent=study.methods[method]+" · "+name+" · "+data.cases+" pairs of studies in kidney cancer and melanoma with support in both draws. Use the reader and quantity above to change this comparison.";
+ const rows=get("repeatTable");rows.replaceChildren();
+ for(const [p,label] of [["","For one patient"],["mean_","Study average"],["within_","Variation between patients"]]){
+   const error=data[p+"error"];
+   const share=x=>error<1.e-6?"—":number(100*x/(error*error),1)+"%";
+   const tr=el("tr"),h=el("th",label);h.scope="row";
+   tr.append(h,el("td",number(error)),el("td",share(data[p+"variable"]**2)),el("td",share(data[p+"persistent"])));
+   rows.append(tr);
+ }
+}
 function drawProfile(){
+ drawRepeat();
  if(!study.profiles)return;
  const t=get("outcome").value;
  const deciles=study.profiles[get("profileMethod").value][t][get("profileTarget").value];

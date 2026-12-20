@@ -92,3 +92,47 @@ def test_mixed_scores_require_every_rule_and_method(tmp_path):
     bad.write_text("\n".join(bad.read_text().splitlines()[:-1]) + "\n")
     with pytest.raises(ValueError):
         evidence.unknown_rule(tmp_path)
+
+
+def test_repetition_error_decomposition(tmp_path):
+    file = tmp_path / "repeated.csv"
+
+    def write(rows):
+        with file.open("w") as f:
+            w = csv.DictWriter(f, fieldnames=rows[0].keys())
+            w.writeheader()
+            w.writerows(rows)
+
+    records = []
+    for ot in evidence.OUTCOMES:
+        for channel in "ctd":
+            # Negative estimated persistent error can occur with two draws.
+            records.append(
+                {
+                    "ot": ot,
+                    "cases": 12,
+                    "method": "a",
+                    "channel": channel,
+                    "error": 5,
+                    "variable": 5,
+                    "systematic_mse": 0,
+                    "mean_error": 3,
+                    "mean_variable": 0,
+                    "mean_systematic_mse": 9,
+                    "within_error": 4,
+                    "within_variable": 5,
+                    "within_systematic_mse": -9,
+                }
+            )
+    write(records)
+    info = evidence.repeated(file, {"a"})
+    assert info["a"]["rmst"]["c"]["within_persistent"] == -9
+    for wrong in [
+        records[:-1],
+        records + records[:1],
+        [dict(records[0], error=3), *records[1:]],
+        [dict(records[0], cases=24), *records[1:]],
+    ]:
+        write(wrong)
+        with pytest.raises(ValueError):
+            evidence.repeated(file, {"a"})

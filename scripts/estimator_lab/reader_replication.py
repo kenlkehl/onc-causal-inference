@@ -24,6 +24,7 @@ from . import (
     reader_diagnostics,
     reader_eval,
     reader_outputs,
+    reader_summary,
 )
 from . import reader_trials as sim
 from . import replicate_draw as draw
@@ -278,6 +279,16 @@ def report(a, protocol, samples, plan):
     ):
         raise ValueError("incomplete comparison")
     dest = a.out / "replicate/summary"
+    save(dest, cover, data, fd)
+    save(
+        dest / "eligible",
+        reader_summary.eligible(cover),
+        reader_summary.eligible(data),
+        reader_summary.eligible(fd),
+    )
+
+
+def save(dest, cover, data, fd):
     dest.mkdir(exist_ok=True, parents=True)
     cover.to_csv(dest / "support.csv", index=False)
     data.to_csv(dest / "study_moments.csv.gz", index=False)
@@ -292,7 +303,10 @@ def report(a, protocol, samples, plan):
     ):
         summarize(data, cols).to_csv(dest / (name + ".csv"), index=False)
     pd.concat(
-        [summarize(data[data.cohort != k], []).assign(omit=k) for k in NAMES]
+        [
+            summarize(data[data.cohort != k], []).assign(omit=k)
+            for k in sorted(data.cohort.unique())
+        ]
     ).to_csv(dest / "omissions.csv", index=False)
     for name, cols in (
         ("overall", []),

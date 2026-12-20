@@ -96,6 +96,7 @@ def test_run_and_recover_all_scores(tmp_path, monkeypatch):
         monkeypatch.setattr(obj, "CONTEXT", n)
         monkeypatch.setattr(obj, "QUERY", q)
         monkeypatch.setattr(obj, "NAMES", ("demo",))
+    monkeypatch.setattr(rep.reader_summary, "NEW_PATIENTS", ("demo",))
     monkeypatch.setattr(sim, "LAWS", ("common",))
     monkeypatch.setattr(sim, "REPEATS", 1)
     protocol = {
@@ -133,6 +134,7 @@ def test_run_and_recover_all_scores(tmp_path, monkeypatch):
     rep.report(a, protocol, sample, spec)
     dest = a.out / "replicate/summary"
     out = pd.read_csv(dest / "overall.csv")
+    pd.testing.assert_frame_equal(out, pd.read_csv(dest / "eligible/overall.csv"))
     assert len(out) == 3 * len(spec["readers"]) * 3
     assert len(pd.read_csv(dest / "followup_overall.csv")) == 4
     released = {

@@ -6,7 +6,19 @@ The target is the conditional mean under each treatment given the simulated pret
 
 ## Patients and independence
 
-Reserve 5,120 additional people per population in the ovarian, kidney and melanoma cancer cohorts. These are the three large families with enough remaining records for the comparison. Use the unsealed synthetic training corpus. Each person has a pre-index note history and a separately stored series of recorded measurements. Remove the standardized summary line before tokenization. The makeup and writing styles of these populations are familiar. These patients are distinct from the large and compact readers’ auxiliary populations and from the matched study rows previously sampled in each cohort. Reusing a family may preserve disease wording and documentation conventions. The [external-cohort experiment](pfn_estimator_transport_2026-12-19.md) addresses a different part of this problem.
+**The primary patient comparison is kidney cancer and melanoma.** It has 10,240 people, 80 mechanism draws and 480 conditions before checking survival support. We report the full 720-condition analysis and the ovarian cohort separately. This division was made on December 20 from a patient inventory before generating the study assignments or outcomes. All three populations use exactly the same protocol.
+
+The [membership audit](../scripts/estimator_lab/reader_membership.py) reconstructed the patient sample for each of five earlier exploratory mechanisms and verified the corresponding outcome and feature fingerprints. An earlier experiment sampled people separately for each mechanism. Taking the union of those samples made a larger group than the fixed development partition in the token inventory. The counts below refer to previous use in that experiment, even if a person appeared only as a context patient.
+
+| Proposed population | Previously sampled context patients of 4,096 | Previously sampled prediction patients of 1,024 |
+|---|---:|---:|
+| Kidney | 0 | 0 |
+| Melanoma | 0 | 0 |
+| Ovarian | 3,915 | 983 |
+
+None of the new assignment or outcome draws are shared with these earlier experiments. No one in these three groups was in the auxiliary training population for the readers. Some earlier work computed measurements for entire cohorts. Independence here concerns the specified training and evaluation samples. Shared pretraining, documentation conventions and cancer populations limit the interpretation.
+
+Reserve 5,120 additional people per population in the ovarian, kidney and melanoma cancer cohorts. These are the three large families with enough remaining records for the comparison. Use the unsealed synthetic training corpus. Each person has a pre-index note history and a separately stored series of recorded measurements. Remove the standardized summary line before tokenization. The makeup and writing styles of these populations are familiar. The fixed development, earlier check and auxiliary training groups are disjoint from this sample. Reusing a family may preserve disease wording and documentation conventions. The [external-cohort experiment](pfn_estimator_transport_2026-12-19.md) addresses a different part of this problem.
 
 The [patient selector](../scripts/estimator_lab/reader_holdout.py) orders eligible individuals using a predetermined random seed. Use 4,096 people as context and the remaining 1,024 for all query metrics. Reuse the same individuals so all comparisons are paired. Any study-specific learning of representations must use context patients only. The representations are frozen before generating treatments or outcomes.
 
@@ -102,7 +114,7 @@ Add `--group-device cuda --retain-predictions` alongside `--compare-weights lab/
 
 ## Independence check before estimating treatment effects
 
-I checked the [patient inventory and exact text matches](../scripts/estimator_lab/history_overlap.py) in the local corpus. Each identifier was unique across the 194,887 eligible records. Each of the 186,494 selected patients occurred in one split and once in that split. All cached dates preceded the index. No two complete histories had identical token sequences after removing metadata and note boundaries.
+I checked the [patient inventory and exact text matches](../scripts/estimator_lab/history_overlap.py) in the local corpus. Each identifier was unique across the 194,887 eligible records. Each of the 186,494 selected patients occurred once across the six sets in this table. The earlier experiment with varying samples per mechanism is counted separately in the membership audit above. All cached dates preceded the index. No two complete histories had identical token sequences after removing metadata and note boundaries.
 
 | Use | Patients | Notes with at least 64 tokens | Of those notes, exact matches in the historical sample |
 |---|---:|---:|---:|
@@ -117,6 +129,7 @@ Each match involved a different patient. None had every long note matched. An in
 
 ~~~bash
 python -m scripts.estimator_lab.history_overlap lab/reader_work/overlap
+python -m scripts.estimator_lab.reader_membership lab/reader_work/overlap/earlier.csv
 ~~~
 
 ## How much of the unadjusted selection effect is left?

@@ -14,7 +14,7 @@ import numpy as np
 from oci.estimator_lab import network
 from oci.representation_lab import calibration
 
-from . import metrics, projection_check
+from . import metrics, projection_check, reader_summary
 from . import reader_trials as sim
 from .confirm_models import digest
 from .development import Example
@@ -157,6 +157,13 @@ def report(a, protocol, path_for):
                 )
     df = pd.DataFrame(records)
     dest = a.report / "combination"
+    save(dest, df)
+    save(a.report / "eligible/combination", reader_summary.eligible(df))
+
+
+def save(dest, df):
+    import pandas as pd
+
     dest.mkdir(parents=True, exist_ok=True)
     df.to_csv(dest / "cases.csv", index=False)
     group = ["reader", "method", "ot"]
@@ -164,7 +171,7 @@ def report(a, protocol, path_for):
     for key in ("cohort", "constant", "law", "policy"):
         metrics.summary(df, [*group, key]).to_csv(dest / (key + ".csv"), index=False)
     omissions = []
-    for site in protocol["groups"]:
+    for site in sorted(df.cohort.unique()):
         omissions.append(
             metrics.summary(df[df.cohort != site], group).assign(omitted=site)
         )

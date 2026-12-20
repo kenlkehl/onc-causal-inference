@@ -9,6 +9,17 @@ import pandas as pd
 from . import metrics, reader_outputs
 from . import reader_trials as sim
 
+# Chosen by chart membership before simulating any responses. See
+# reader_membership for the check against the earlier repeated sampling.
+NEW_PATIENTS = ("kidney_q04", "melanoma_q03")
+
+
+def eligible(frame):
+    keep = frame[frame.cohort.isin(NEW_PATIENTS)]
+    if set(keep.cohort) != set(NEW_PATIENTS):
+        raise ValueError("missing the independent patient populations")
+    return keep
+
 
 def score_frame(a, protocol, path_for):
     rows = []
@@ -129,7 +140,11 @@ def paired(df, ref):
 
 def report(a, protocol, path_for):
     cases, df = score_frame(a, protocol, path_for)
-    out = a.report
+    summarize(cases, df, a.report)
+    summarize(eligible(cases), eligible(df), a.report / "eligible")
+
+
+def summarize(cases, df, out):
     out.mkdir(exist_ok=True, parents=True)
     cases.to_csv(out / "draws.csv", index=False)
     cases.groupby(["ot", "policy", "censor"]).supported.agg(["count", "sum"]).to_csv(

@@ -67,9 +67,10 @@ EXTRA = {
     "risk_clinical/summary": "conditions overall law panel cohort strength detailed sample sample_law assignment omit",
     "language": "diagnostics",
     "language/summary": BASIC,
+    "language/occupancy/summary": BASIC,
     "environment/summary": BASIC,
     "mixed_vectors/summary": "overall policy law n_law stratum size kind conditional omit alignment diagnostics",
-    "overlap": "counts",
+    "overlap": "counts earlier",
     **{
         k: BASIC
         for k in (
@@ -86,6 +87,17 @@ EXTRA = {
         )
     },
 }
+# Include both the full comparison and the two populations that had
+# no patients in the earlier multi-draw development experiment.
+for folder_map in (DASHBOARD, EXTRA):
+    for location, entries in tuple(folder_map.items()):
+        if location.startswith("evaluation/summary") and not location.endswith(
+            "/selection"
+        ):
+            folder_map[location.replace("/summary", "/summary/eligible")] = entries
+        elif location == "evaluation/replicate/summary":
+            folder_map[location + "/eligible"] = entries
+
 # Aggregate diagnostics for clinical measurements. Keys describe simulated
 # quantities. No row corresponds to a patient.
 PROBES = (
@@ -137,7 +149,7 @@ This package contains tables of aggregate results for simulated clinical studies
 
 ## Main comparisons
 
-* Start with evaluation/summary/overall.csv and paired.csv. The two prespecified choices and their rationale are in evaluation/plan.json. The reference names are explained in evaluation/labels.json. The other built-in references are unadjusted arm means, eight routine fields, both trained modalities plus these fields and all documented measurements.
+* Start with evaluation/summary/eligible/overall.csv and paired.csv for the kidney and melanoma cohorts. The parent directory combines all three populations. Many people in the ovarian cohort were in an earlier exploratory study. See overlap/earlier.csv. The two prespecified choices and their rationale are in evaluation/plan.json. The reference names are explained in evaluation/labels.json. The other built-in references are unadjusted arm means, eight routine fields, both trained modalities plus these fields and all documented measurements.
 * In evaluation/summary, draws describes each condition and coverage counts supported outcomes. The size column in this comparison indicates the strength class of the simulated effect. The law, strength, site and assignment tables break down the primary comparisons. Policy comparisons restricted to matched supported scenarios appear in paired_policy. The subfolders contain model combination comparisons, calibration profiles and a separate diagnostic of sensitivity to treatment selection.
 * Each row of evaluation/study_scores.csv is one fitted method in one study. No row is a patient. The five fields ot, cohort, law, repeat and policy identify a study. Cases under two policies share the patient sample and true means. Use paired comparisons.
 * evaluation/replicate covers a second independent draw of the treatments and outcomes for the same patients. Compare method and channel within endpoint. The c, t and d channels refer to arm zero, arm one and the treatment contrast. The fraction columns estimate how much squared error depends on sampling the treatments and outcomes. Sampling error can put an estimate above one. The supplementary followup files compare methods for handling loss to follow-up in the second study.
@@ -415,7 +427,7 @@ def reproduce(protocol, conditions, scores, overall):
         raise ValueError("incomplete summary")
 
 
-def check_replication(protocol, audit, support, moments, summary):
+def check_replication(protocol, audit, support, moments, summary, *, groups=None):
     key = hashlib.sha256(
         json.dumps(protocol, sort_keys=True, allow_nan=False).encode()
     ).hexdigest()
@@ -428,7 +440,7 @@ def check_replication(protocol, audit, support, moments, summary):
     expected = set(
         product(
             protocol["outcomes"],
-            protocol["groups"],
+            protocol["groups"] if groups is None else groups,
             protocol["scenarios"],
             map(str, range(protocol["draws"])),
             protocol["policies"],
@@ -510,6 +522,28 @@ def check_study(z):
         records("study_scores"),
         records("summary/overall"),
     )
+    if "evaluation/summary/eligible/overall.csv" in z.namelist():
+        primary = ["kidney_q04", "melanoma_q03"]
+        if not set(primary) <= set(protocol["groups"]):
+            raise ValueError("unexpected evaluation populations")
+
+        def subset_scores(name):
+            return (row for row in records(name) if row["cohort"] in primary)
+
+        reproduce(
+            {**protocol, "groups": primary},
+            records("summary/eligible/draws"),
+            subset_scores("study_scores"),
+            records("summary/eligible/overall"),
+        )
+        check_replication(
+            protocol,
+            json.loads(z.read("evaluation/replicate/protocol.json")),
+            records("replicate/summary/eligible/support"),
+            subset_scores("replicate/study_moments"),
+            records("replicate/summary/eligible/overall"),
+            groups=primary,
+        )
 
 
 def verify(file):
