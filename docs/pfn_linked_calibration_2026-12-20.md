@@ -110,3 +110,59 @@ With linked records on one patient in eight, one in four and everyone, average e
 These are average effect errors with 5,120 linked records and selective assignment. For the last two mechanisms jointly, the change in error was +0.21 [+0.16, +0.26]. Randomized treatment with the first three mechanisms gave 0.70 for Notes and 0.73 for Augmented.
 
 The practical lesson is to verify what the extra measurements can resolve. In the favorable cases they contained precisely the signs which could explain selection. If treatment decisions instead used changes over time absent from those measurements, even perfect linkage could leave substantial confounding. The experiment is evidence for a study design when such measurements exist. It does not establish that a particular clinical data source is sufficient.
+
+## Can learning where confounding remains improve predictions for individuals?
+
+The first correction shifted each treatment arm's mean by a constant. Consider a second case where the study records leave out some measurements for half the participants. The first group may have well measured prognosis, and the second much less. Under selective prescribing, the difference in observed outcomes between treatments could be biased more in the second group. A constant correction would leave this difference in place.
+
+### A working model of information missing from the notes
+
+A sign $W_j$ in a linked record takes values $-1,0,1$. Zero means that the measurement is missing. Using links from the training folds, estimate its conditional mean $u_j$ and second moment $v_j$ given the estimated sign in the notes. Use 16 equal-width bins and a separate bin for zero. Shrink deviations of the mean from the input and the estimated missing fraction toward zero with a weight of 32 patients. Restrict the moments to $|u_j|\le v_j\le1$.
+
+For products of signs indexed by sets $S,T$, conditional independence given the reader estimates would give
+
+$$
+\operatorname{Cov}(W_S,W_T\mid X)=
+\prod_{j\in S\triangle T}u_j
+\left(\prod_{j\in S\cap T}v_j-\prod_{j\in S\cap T}u_j^2\right).
+$$
+
+Here $W_S=\prod_{j\in S}W_j$. A variable appearing in both products contributes its second moment to the expected joint product. All remaining factors appear once. The expression is exact for this working model. Real measurements can remain dependent after observing the chart.
+
+The linked regressions predict treatment and both outcomes using sums of these products. Multiply the corresponding coefficients by this covariance and sum over the fitted terms. For treated patients, divide the result by the estimated treatment probability. For controls, divide it by the negative of the estimated control probability. This estimates the two biases in the first equation in this report. We use the underlying linear functions for the covariance and clip fitted probabilities, another approximation near the boundaries.
+
+### Learning from a quarter of the patients
+
+For each arm let $R$ indicate linkage, $r$ its probability and define
+
+$$
+Z=G+\frac{R}{r}(D-G).
+$$
+
+The mean over study patients equals the Augmented estimate. Under random linkage within held-out folds and with functions fixed outside each fold, $Z$ also has conditional expectation $E[D\mid X]$. This gives a noisy training target for variation across patients. Its use depends on the quality of the adjustment using the linked records.
+
+The [model](../oci/representation_lab/conditional_linkage.py) has three possible shapes for each treatment arm.
+
+1. Use the original regression on reader estimates.
+2. Project the model from linked patients onto the estimated conditional moments of the measurements.
+3. Subtract the predicted bias from the original regression on the reader estimates.
+
+Use predictions made on separate folds. For the outcome midpoint and treatment effect separately, regress the corresponding components of $Z$ on these three proposals with a free intercept, nonnegative weights and sum at most one. Any remaining weight goes to a constant. Clip combined predictions to the feasible risk range and shift both arm levels by the same procedure used for Augmented. Repeat without the bias model to check what the explicit covariance calculation adds. The fitted coefficients use factual outcomes, so they must be evaluated on new patients.
+
+### Comparison
+
+The [experiment](../scripts/estimator_lab/linkage_heterogeneity.py) uses another 100 draws of the mechanism parameters with the original patients and 5,120 randomly linked records out of 20,480. For each draw retain the original note scores, then mask them unequally in a paired second comparison. Assign half the study patients and half the prediction patients at random to sparse records. For each of these patients independently retain each measurement type with probability one quarter, setting every score for the other types to zero. This simulates missing groups of readings after extraction. It does not simulate changes in the writing of the notes.
+
+Treatment, factual outcomes and actual benefit stay fixed between the two comparisons. Each new prediction uses only the available note scores. The assignment to sparse records, measured signs of new patients, mechanism, chosen measurements and true arm outcomes are unavailable to the estimator. The [tests](../tests/test_conditional_linkage.py) check both bias signs against exact enumeration, equality with the earlier estimators, predictions independent of other new patients and the constrained fit.
+
+Compare the three-shape blend with Augmented primarily on **within-study benefit error under selective treatment in the sparse-record comparison** for the three sign mechanisms. Also measure error in the contrast in mean benefit between the two documentation groups. Check performance with randomized assignment and the two alternative confounding mechanisms separately. Report 95% sensitivity ranges using 3,000 resamples of paired draws within effect type. Each resample keeps the paired methods and confounding laws together within each comparison.
+
+The protocol digest is `4c8b88c380bd99244eeea78f4905a1c30ad581e1cfeccc3d20fac1df03b661e2`.
+
+~~~bash
+d=lab/reader_work/linkage
+run=(python -m scripts.estimator_lab.linkage_heterogeneity "$d")
+key=$("${run[@]}")
+"${run[@]}" --frozen "$key" --indices {0..99}
+python -m scripts.estimator_lab.linkage_summary "$d" --frozen "$key"
+~~~

@@ -99,6 +99,7 @@ EXTRA = {
     ),
     "local_stability/summary": "concentration coverage overall cohort law agreement rare",
     "linked/summary": "overall law effects paired efficiency",
+    "linkage/summary": "overall law effects paired weights",
     "moments/summary": "support overall law activation omit",
     "repeated_directions/summary": "support overall law agreement omit",
     "visit_shapes/summary": "coverage overall site law policy",
@@ -215,6 +216,8 @@ README = """# Synthetic reader study results
 The assignment_cells tables compare adjustments chosen from prescription patterns before seeing responses. Avg is RMSE in the mean effect. Control and treated are RMSEs for the corresponding population arm mean. The paired table compares the methods for treatment choices and prognosis driven by the same pair or triple, subtracting the base from the method. See pfn_treatment_cells_2026-12-20.md.
 
 The prescription tables combine the previous treatment-only search with out-of-fold errors in predicting the observed response. The focus and paired comparisons restrict to the shared pair and shared triple. Slope in decisions refers to the fitted coefficient on the initial forecast of benefit among activated studies. See pfn_prescription_update_2026-12-20.md.
+
+The linked folder compares estimates of the average benefit using notes and extra measurements available on a subset. The linkage folder checks for variation in bias between documentation groups. Gap reports the RMSE in the difference between groups in percentage points. See pfn_linked_calibration_2026-12-20.md.
 
 The thresholds folder compares searches over median or several candidate cutoffs per measurement. Second refits once on residuals. Paired changes subtract the base from the method. Risk errors are in percentage points and treatment gain is a percentage. See pfn_learning_cutoffs_2026-12-20.md.
 
