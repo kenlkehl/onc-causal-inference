@@ -80,6 +80,10 @@ EXTRA = {
     "probability/summary": "overall cohort family law policy size omit agreement measurement measurement_by_cohort calibration",
     "event_rates/summary": "overall exposure law realized population paired zero",
     "selection_null/summary": "partition components nuisance",
+    "product_trials/summary": (
+        "overall setting law strength weights alignment paired paired_law "
+        "comparison control_law"
+    ),
     "projection/summary": (
         "support overall policy heterogeneity family law size site censor "
         "weights paired paired_policy paired_effect"
@@ -193,6 +197,8 @@ SENSITIVE = {
     "tokens",
 }
 README = """# Synthetic reader study results
+
+The product_trials folder compares a broad randomized-trial search on anonymous signs with and without confidence, a learned rank, rotated signs and a measured reference. Values are in percentage points for errors, percentages for gain and fractions for the alignment scores. See pfn_interactions_in_notes_2026-12-20.md.
 
 The projection folder compares held-out calibrations of treatment effects against full and reduced-data hybrid fits. Tables keep the clinical replays and newly simulated populations separate. The measurements, data splits and controls are in pfn_calibrating_contrasts_2026-12-20.md.
 

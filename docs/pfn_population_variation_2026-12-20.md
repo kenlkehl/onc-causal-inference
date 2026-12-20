@@ -179,6 +179,32 @@ An independent set of 672 people from the same historical populations yielded th
 | Pretreatment supervision | Span | .018 | .310 |
 | | Whole note | .015 | .191 |
 
+### Which changes helped estimate benefit?
+
+The comparison below keeps all 90 treatment studies fixed. For each pair of rows, the observed trials have the same patient splits, treatment and outcome data and underlying effects. As above, the units are percentage points for binary outcomes, residual standard deviations for continuous outcomes and percent of the time horizon for restricted mean survival. The shared reader was trained on other synthetic trials. The step that chooses directions sees only changes in its output on historical patient records.
+
+| Source of changes to the 80 scrambled coordinates | Binary CATE | Continuous CATE | RMST CATE | Variation recovered, binary / continuous / RMST |
+|---|---:|---:|---:|---:|
+| None | 7.84 | .293 | 9.60 | 9.7 / 10.3 / 13.9% |
+| Difference between people | 8.00 | .297 | 9.86 | 8.0 / 11.3 / 13.3% |
+| Eight tokens | 7.71 | .279 | 9.21 | 13.0 / 18.5 / 20.8% |
+| A note | 7.64 | .263 | 8.60 | 14.1 / 27.0 / 30.2% |
+| Eight tokens without whitening | **7.38** | **.257** | **8.59** | **20.1 / 30.0 / 30.1%** |
+| For reference, before scrambling | 7.00 | .228 | 7.56 | 27.0 / 44.6 / 46.0% |
+
+In this experiment, we know that an orthogonal rotation can undo the change. Adding a whitening step can distort a solution that is already orthogonal. The best version for CATE reduced squared error in all six populations on each endpoint. For binary outcomes the reductions ranged from 3% to 24%, for continuous from 15% to 31% and for RMST from 7% to 30%. ATE errors fell from 2.41 to 2.26, .093 to .073 and 2.34 to 1.82. Arm errors fell from 13.14 to 11.47, .562 to .506 and 11.35 to 10.13. Grouped errors fell from 2.88 to 2.49, .116 to .096 and 3.05 to 2.62. These are repeated comparisons on the development set.
+
+The next test starts with the 128 hidden units themselves. There are no deliberately scrambled directions to undo. In the table each triplet gives errors for binary, continuous and RMST outcomes in order.
+
+| Historical training | Orientation | CATE | ATE | Arm error | Grouped error |
+|---|---|---|---|---|---|
+| Includes response data | As learned | 7.94 / .296 / 9.83 | 2.56 / .102 / 2.65 | 13.51 / .571 / 11.53 | 3.35 / .136 / 3.45 |
+| | Delete note | 7.72 / .275 / 8.79 | 2.36 / .083 / 2.12 | 11.89 / .524 / 10.55 | 2.73 / .097 / 2.78 |
+| Pretreatment records alone | As learned | 8.16 / .304 / 10.33 | 2.78 / .107 / 3.45 | 15.94 / .705 / 14.03 | 4.97 / .186 / 4.53 |
+| | Delete note | 8.12 / .303 / 10.17 | 2.59 / .105 / 3.02 | 15.16 / .671 / 13.31 | 3.63 / .138 / 3.78 |
+
+Changes to a record can reveal directions relevant to prognosis. This helped even the reader trained on pretreatment data alone. Its treatment-effect estimates barely improved. If a reader has already discarded useful details, a change of basis cannot bring them back. The experiment relies on being able to run an encoder on altered auxiliary records. Once the directions have been fitted, prediction on a new patient requires just one encoding and a fixed linear transformation.
+
 ## A change to a single number
 
 The phrase experiment can affect an entire concept, a date, a unit or the grammar of a sentence. The [numeric branch](pfn_numeric_transfer_2026-12-19.md) of the PFN gives us a more specific experiment. Keep the context vector, date, note and position of every number fixed. Ask which hidden patient features respond to a **small change to one of the amounts**.
@@ -222,3 +248,41 @@ done
 Of the 3,153,392 numeric mentions in these historical patients, 3,143,406 were eligible for the gradient calculation. In a GPU check using 24 histories and 21,261 mentions, taking eight outputs at a time gave a root mean squared change in the derivative of about 0.00000012 compared with differentiating one output at a time. The typical size, measured by root mean square, was .130.
 
 For the reader trained on simulated trials, scrambling the 80 coordinates left a mean best squared cosine of .093 with their previous directions. Rotating on the basis of how the reader responds to an amount recovered **.697** of this axis alignment measure. Whitening the gradients first gave .575. The mean sum of fourth powers on independent histories went from .029 to .375 and .029 to .144 respectively. These are averages over axes or changes. They say nothing by themselves about which direction matters for a particular patient's outcome.
+
+### Does orienting each axis help with treatment estimation?
+
+Giving the estimator better axes improved patient effects across all six cancers and all three outcomes in two comparisons. This was true when starting from a rotation of the trial projection and when starting from raw hidden units. **The original trial projection remained better than its recovered version in all 18 comparisons.** Recovering the geometry of an encoder is useful but does not recover all of the information a set of trial responses can supply about which directions matter.
+
+These are the errors across 30 conditions per outcome, including the zero-effect control, on the six development cohorts. Values use percentage points for binary outcomes, noise standard deviations for continuous outcomes and percentages of follow-up for RMST. Arm error combines both arms. Calibration errors are separate for arms 0 and 1. The local word features are the same in every row.
+
+| Outcome | Representation | CATE | ATE | Arms | Calibration 0 | Calibration 1 | Gain |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Binary | Original trial projection | 6.92 | 2.12 | 10.00 | 2.36 | 2.06 | 29.6% |
+| | Scrambled | 7.73 | 2.41 | 12.69 | 2.85 | 2.65 | 12.6% |
+| | Scrambled then reoriented | 7.25 | 2.19 | 10.92 | 2.74 | 2.33 | 22.5% |
+| | Hidden units | 7.93 | 2.57 | 13.61 | 3.58 | 3.42 | 8.7% |
+| | Reoriented hidden units | 7.72 | 2.31 | 12.05 | 2.76 | 2.44 | 12.0% |
+| Continuous | Original trial projection | .228 | .059 | .457 | .081 | .068 | 44.1% |
+| | Scrambled | .285 | .081 | .548 | .109 | .103 | 13.8% |
+| | Scrambled then reoriented | .254 | .073 | .495 | .102 | .080 | 31.3% |
+| | Hidden units | .296 | .102 | .580 | .150 | .139 | 10.7% |
+| | Reoriented hidden units | .282 | .085 | .527 | .124 | .102 | 16.1% |
+| RMST | Original trial projection | 7.61 | 1.64 | 8.98 | 2.35 | 2.27 | 45.1% |
+| | Scrambled | 9.58 | 2.10 | 11.11 | 2.88 | 2.80 | 13.4% |
+| | Scrambled then reoriented | 8.25 | 1.85 | 9.74 | 2.64 | 2.45 | 35.9% |
+| | Hidden units | 9.90 | 3.01 | 11.57 | 3.68 | 3.91 | 11.7% |
+| | Reoriented hidden units | 9.09 | 2.19 | 10.77 | 2.87 | 2.95 | 22.8% |
+
+The reoriented rows use a rotation up to a common scale. Whitening the gradients led to higher patient-effect error in these comparisons. For example, on the scrambled projection binary error was 7.505 points with whitening and 7.25 without. The full set of results, including alternative transforms, is in the evidence archive.
+
+### What if the reader has never seen treatment tasks?
+
+Repeat the hidden-unit experiment with the [reader trained on paired text and structured measurements](pfn_cross_record_learning_2026-12-19.md) and the same local vocabulary learned without trial responses. The outcome estimator still has its usual historical training. A reorientation based on numerical gradients improved patient effect error in 17 of 18 comparisons. The largest gains were in prediction of each arm and calibration. These are the same response draws used above.
+
+| Outcome | CATE before → after | ATE | Arms | Calibration 0 | Calibration 1 | Gain |
+|---|---:|---:|---:|---:|---:|---:|
+| Binary | 8.17 → 8.07 | 2.77 → 2.58 | 15.96 → 14.38 | 5.15 → 3.12 | 4.96 → 2.99 | 4.2 → 5.1% |
+| Continuous | .305 → .302 | .108 → .102 | .715 → .642 | .188 → .133 | .177 → .120 | 6.2 → 6.5% |
+| RMST | 10.32 → 10.10 | 3.44 → 2.84 | 14.07 → 12.85 | 4.50 → 3.11 | 4.56 → 3.24 | 6.1 → 6.7% |
+
+The percentage gain compares centered patient effect error to using a constant treatment effect. Its small change here matters. Orienting features by their numerical sensitivity seems to help describe prognostic information, but it still leaves very little variation in benefit that the system can recover. Several things differ from the reader trained on trial tasks, including its pretraining target and local vocabulary. The comparison between readers cannot identify how much each difference contributed.
