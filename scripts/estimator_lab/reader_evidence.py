@@ -38,6 +38,7 @@ DASHBOARD = {
     "calibrated_reader/summary": "overall",
 }
 EXTRA = {
+    "thresholds/summary": "overall category law strength order paired paired_law",
     "linked_directions/summary": "observations overall category law strength paired paired_law",
     "direction_sizes": "laws limits observations",
     "study_mix": "changes families",
@@ -208,6 +209,8 @@ SENSITIVE = {
     "tokens",
 }
 README = """# Synthetic reader study results
+
+The thresholds folder compares searches over median or several candidate cutoffs per measurement. Second refits once on residuals. Paired changes subtract the base from the method. Risk errors are in percentage points and treatment gain is a percentage. See pfn_learning_cutoffs_2026-12-20.md.
 
 The linked_directions folder compares anonymous embeddings before and after matching historical records to measured signs. Measurement recovery is a fraction, treatment gain is a percentage, and risk errors are in percentage points. Paired changes subtract the listed base from the method. See pfn_linked_directions_2026-12-20.md.
 
