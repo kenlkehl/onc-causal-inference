@@ -54,3 +54,7 @@ key=$("${run[@]}")
 ~~~
 
 Inputs include the original transport files and the two historical readers. The manifest fixes the code, historical projections, patient order, inputs and design before treatment simulation. Each population can be divided among workers with `--parts K --part j` for $0\leq j<K$.
+
+### Independent checks
+
+A separate set of validation calculations can consume the frozen arm forecasts. To avoid refitting, each condition retains a private local file with those nine pairs of forecast columns. There are no outcomes in that file. Its digest travels with the aggregate scores and is verified before reporting. The reporting step independently reconstructs the signatures of the simulated studies. Across the six cancers and the 31 draws per cancer, this gave 1,116 distinct fingerprints before any fits. The design and estimator were fixed in commit `05dcb31b`. The code that saves these predictions was added before the fits.

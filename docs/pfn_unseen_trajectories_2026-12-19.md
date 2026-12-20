@@ -170,3 +170,92 @@ We also ran the five extraction strategies on the 90 standard development condit
 A more complete and accurate grouping of matched mentions helped compared with the original joint grouping. It still slightly worsened treatment-effect error relative to the existing text model on all three endpoints. Training with historical pairs gave the lowest arm error on these cases and lowered continuous and RMST treatment-effect error. Binary ATE error increased somewhat. For comparison, equipping the same text model with a learned representation of separate numerical records yielded CATE errors of 6.74, .222 and 7.30.
 
 One further check removed historical outcome supervision from the entire representation by replacing the large reader with 64 local word features and keeping the joint grouping. CATE errors were 8.03, .299 and 9.99. This isolates a particularly challenging configuration. Other choices for [learning from clinical text without treatment labels](pfn_learning_without_trials_2026-12-20.md) also deserve examination.
+
+## When changes in real-valued measurements drive treatment benefit
+
+In all 252 conditions, both arms had support through the requested follow-up horizon where applicable. Each population supplied 4,096 context patients and 512 prediction patients. Six populations, seven mechanisms and two assignment policies give 84 conditions per endpoint. Each endpoint uses the same clinical histories. Six independent patient samples are the more informative count for assessing stability across populations.
+
+**The fitted trajectories convey information that is easy to lose when encoding a whole chart.** From the notes alone, fitting curves after learning types in historical pairs reduced all three errors in all 18 cancer-by-endpoint comparisons. It improved arm 0 calibration in 16 and arm 1 calibration in 12. The largest ATE improvement was in studies with confounding. Under covariate-dependent assignment, the binary ATE error fell from 3.92 to 2.90, continuous from .303 to .149 and restricted time from 4.13 to 2.46. Under random assignment the corresponding changes were 1.42 to 1.48, .046 to .037 and 1.15 to 1.09. Better measurement of shared causes can matter even when forecasting the average effect.
+
+### Errors and personalization
+
+Errors are root mean squared errors in percentage points for binary risks, simulation noise units for continuous responses and percentage points of the horizon for restricted mean survival time (RMST). Arm error averages squared error over both arms before taking the root. Cal 0 and Cal 1 measure error of average predictions in up to ten groups within each arm. Gain compares centered effect predictions against assigning everyone the same effect. It can be negative. None of the estimators sees the channel used to generate a study or the true arm means.
+
+| Outcome | Inputs | CATE | ATE | Arm | Cal 0 | Cal 1 | Gain |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Binary | Arm means | 7.80 | 3.50 | 11.63 | 2.21 | 1.99 | 0.0% |
+|  | Notes | 7.37 | 2.95 | 10.57 | 2.76 | 2.61 | 5.9% |
+|  | Add trial PFN | 7.23 | 2.98 | 10.50 | 2.82 | 2.64 | 10.6% |
+|  | Add numeric summaries | 6.83 | 2.49 | 9.11 | 2.53 | 2.44 | 16.5% |
+|  | Add curves from text | 6.42 | 2.30 | 8.82 | 2.58 | 2.46 | 25.9% |
+|  | Add series reader | 7.18 | 2.96 | 10.44 | 2.81 | 2.67 | 11.7% |
+|  | Add curves from series | 6.46 | 2.26 | 8.75 | 2.58 | 2.48 | 24.6% |
+|  | Add both series readers | 6.46 | 2.32 | 8.81 | 2.60 | 2.49 | 25.0% |
+| Continuous | Arm means | .522 | .324 | 1.027 | .189 | .168 | 0.0% |
+|  | Notes | .443 | .217 | .884 | .197 | .181 | 10.5% |
+|  | Add trial PFN | .442 | .222 | .878 | .196 | .179 | 12.5% |
+|  | Add numeric summaries | .383 | .116 | .720 | .142 | .139 | 20.4% |
+|  | Add curves from text | .339 | .109 | .648 | .135 | .130 | 38.4% |
+|  | Add series reader | .441 | .219 | .870 | .193 | .174 | 12.6% |
+|  | Add curves from series | .331 | .093 | .636 | .132 | .127 | 39.5% |
+|  | Add both series readers | .331 | .095 | .641 | .127 | .125 | 39.9% |
+| RMST | Arm means | 7.46 | 3.34 | 11.73 | 2.09 | 1.83 | 0.0% |
+|  | Notes | 7.20 | 3.03 | 10.57 | 2.64 | 2.38 | 4.3% |
+|  | Add trial PFN | 7.15 | 3.01 | 10.52 | 2.64 | 2.38 | 5.6% |
+|  | Add numeric summaries | 6.41 | 2.22 | 8.95 | 2.32 | 2.32 | 18.7% |
+|  | Add curves from text | 5.89 | 1.90 | 8.40 | 2.34 | 2.32 | 30.1% |
+|  | Add series reader | 7.12 | 2.98 | 10.49 | 2.67 | 2.45 | 5.9% |
+|  | Add curves from series | 5.87 | 1.95 | 8.31 | 2.37 | 2.43 | 31.0% |
+|  | Add both series readers | 5.83 | 1.89 | 8.36 | 2.38 | 2.42 | 31.6% |
+
+The comparison with separate measurements helps locate the limitation. Giving the same treatment estimator direct access to trajectories from the records produced similar results. This agreement may depend on the high correspondence between the two synthetic streams. The record writer and the underlying measurements share a source. A real laboratory feed or a clinic using different notation may produce larger gaps.
+
+### What survived the encoder?
+
+Average held-patient $R^2$ for reconstructing time summaries, giving each population equal weight. The decoder has access to the true measured summary for context patients. It is a separate diagnostic. The treatment estimator never uses the decoder.
+
+| Reader | Recent level | Change | Bend | Fluctuation |
+|---|---:|---:|---:|---:|
+| Notes | 0.452 | 0.110 | 0.003 | 0.212 |
+| Add trial PFN | 0.472 | 0.125 | 0.005 | 0.216 |
+| Add numeric summaries | 0.740 | 0.476 | 0.042 | 0.244 |
+| Merged groups | 0.740 | 0.475 | 0.232 | 0.464 |
+| Historical pairs | 0.779 | 0.565 | 0.322 | 0.559 |
+| Separate measurements | 0.790 | 0.570 | 0.348 | 0.607 |
+| Add series reader | 0.504 | 0.146 | 0.019 | 0.232 |
+
+The PFN improved prediction of benefit driven by a recent level. In binary studies of that type, gain rose from 31% to 52%. When benefit depended on a change over time, the corresponding gains were −0.5% for both. The fitted curves from notes reached 70% and 13%, respectively. In continuous studies where the modifier was a bend, those curves raised gain from 2% to 33%.
+
+With the product of change in one measurement and fluctuations in another, the text trajectories recovered **22%, 26% and 20%** of the patient variation for binary, continuous and RMST outcomes. On the three-way threshold product they recovered **−0.8%, −0.1% and −1.0%**. Even direct access to the structured curves gave −0.8%, approximately 0% and −0.9%. This comparison still includes imperfect estimation of the three constituent time summaries. It cannot isolate the remaining penalty from identifying and fitting the interaction.
+
+When the treatment benefit really was constant, the model sometimes invented differences. The root mean squared within-study standard deviations of predicted benefit rose from 1.16 to 1.36 binary percentage points, .017 to .026 continuous units and .46 to .64 percentage points of the horizon when the text trajectories were added.
+
+### Can prose supply its own grouping of numbers?
+
+These rows use the same 252 conditions. Except for the last row of each outcome, retain the original learned 144 text features. The final row uses 64 local word features and joint grouping, omitting historical treatment response training from the representation. The downstream estimator is shared.
+
+| Outcome | Added trajectories | CATE | ATE | Arm | Gain |
+|---|---|---:|---:|---:|---:|
+| Binary | Notes | 7.37 | 2.95 | 10.57 | 5.9% |
+|  | Group by words | 7.18 | 2.85 | 10.36 | 10.5% |
+|  | Predicted amounts | 7.01 | 2.94 | 9.79 | 16.4% |
+|  | Joint groups | 7.06 | 2.85 | 10.09 | 14.0% |
+|  | Merged groups | 6.69 | 2.60 | 9.14 | 21.5% |
+|  | Historical pairs | 6.42 | 2.30 | 8.82 | 25.9% |
+|  | Local language and joint groups | 7.22 | 2.83 | 10.55 | 8.9% |
+| Continuous | Notes | .443 | .217 | .884 | 10.5% |
+|  | Group by words | .427 | .203 | .853 | 15.2% |
+|  | Predicted amounts | .408 | .185 | .797 | 20.8% |
+|  | Joint groups | .419 | .186 | .838 | 15.4% |
+|  | Merged groups | .363 | .123 | .696 | 30.0% |
+|  | Historical pairs | .339 | .109 | .648 | 38.4% |
+|  | Local language and joint groups | .449 | .225 | .888 | 9.9% |
+| RMST | Notes | 7.20 | 3.03 | 10.57 | 4.3% |
+|  | Group by words | 7.08 | 3.01 | 10.29 | 7.7% |
+|  | Predicted amounts | 6.69 | 2.43 | 9.72 | 12.7% |
+|  | Joint groups | 6.84 | 2.60 | 10.06 | 10.0% |
+|  | Merged groups | 6.27 | 2.04 | 8.84 | 21.1% |
+|  | Historical pairs | 5.89 | 1.90 | 8.40 | 30.1% |
+|  | Local language and joint groups | 6.97 | 2.67 | 10.48 | 7.0% |
+
+Merging fine groups using their ability to predict amounts on held-out dates reduced CATE and arm error in 17 and 18 of the 18 comparisons with notes, respectively. It recovered less effect variation than learning from historical pairs. The difference between these results and the original development cases motivates the [cross-cohort comparison](pfn_transporting_curves_2026-12-20.md) using one common strategy regardless of the mechanism.

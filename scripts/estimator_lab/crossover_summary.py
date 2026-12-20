@@ -5,6 +5,7 @@ import json
 import numpy as np
 
 from . import crossover_trial, metrics, reader_trials
+from .confirm_models import digest
 
 METHODS = (
     "means",
@@ -17,13 +18,19 @@ METHODS = (
 MEASURES = ("cate", "avg", "arm", "ccal", "tcal", "gain")
 
 
-def validate(case, expected):
+def validate(case, expected, *, file=None):
     if case["info"] != expected or not expected["sample"]:
         raise ValueError("mismatched trial")
     if any(
         case["details"][k] != expected[k] for k in ("ot", "policy", "law", "repeat")
     ):
         raise ValueError("incorrect study labels")
+    if (
+        file is not None
+        and case["supported"]
+        and digest(file.with_suffix(".npz")) != case["forecasts"]
+    ):
+        raise ValueError("different forecasts")
     if not case["supported"]:
         if case["rows"] or case["weights"]:
             raise ValueError("unsupported follow-up included")
@@ -73,7 +80,9 @@ def retrieve(folder, key, groups, destination, samples):
                         "policy": policy,
                         "sample": samples[i, protocol, ot, policy],
                     }
-                    validate(d, expect)
+                    validate(
+                        d, expect, file=destination(folder, i, protocol, ot, policy)
+                    )
                     tags = {
                         "family": s.family,
                         "site": i,

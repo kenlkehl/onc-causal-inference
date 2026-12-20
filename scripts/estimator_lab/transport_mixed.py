@@ -81,7 +81,7 @@ def infer(data, study, model, *, estimator=predict):
     }, w
 
 
-def evaluate(data, n, internal, obs, ot, model, *, estimator=predict):
+def evaluate(data, n, internal, obs, ot, model, *, estimator=predict, retain=None):
     """The scorer alone uses target means, units of evaluation and cohort labels."""
     x = data["text"].base
     base = Study(x[:n], obs.treatment, obs.response, x[n:], ot, obs.event, obs.horizon)
@@ -95,6 +95,8 @@ def evaluate(data, n, internal, obs, ot, model, *, estimator=predict):
         out["weights"][label] = weight
         for method, v in predictions.items():
             values[label + "_" + method] = v
+    if retain is not None:
+        retain.update(values)
     if not 0 < internal < len(base.query) or len(obs.target) != len(base.query):
         raise ValueError("wrong number of patients")
     for origin, sl in (
@@ -140,7 +142,7 @@ def protocol(a, groups):
         ),
     ]
     return {
-        "version": "crossover-1",
+        "version": "crossover-1-save-forecasts",
         "baseline": checksum(old),
         "features": features,
         "panel": [list(z) for z in crossover_trial.design()],
@@ -152,6 +154,18 @@ def protocol(a, groups):
 def destination(folder, i, design, ot, policy):
     name, r, k = design
     return folder / "studies" / str(i) / f"{name}_{r}_{k}_{ot}_{policy}.json"
+
+
+def save_forecasts(file, values):
+    if set(values) != set(crossover_summary.METHODS):
+        raise ValueError("missing forecast")
+    tmp = file.with_suffix(".hold")
+    file.parent.mkdir(exist_ok=True, parents=True)
+    with tmp.open("wb") as f:
+        np.savez(f, **values)
+    path = file.with_suffix(".npz")
+    tmp.replace(path)
+    return digest(path)
 
 
 def simulate(a, s, i, old, table, weights):
@@ -180,11 +194,16 @@ def simulate(a, s, i, old, table, weights):
                 "sample": reader_eval.study_id(obs),
             }
             if file.exists():
-                crossover_summary.validate(json.loads(file.read_text()), info)
+                crossover_summary.validate(
+                    json.loads(file.read_text()), info, file=file
+                )
                 continue
-            values = evaluate(data, s.n, s.internal, obs, ot, weights)
+            forecasts = {}
+            values = evaluate(data, s.n, s.internal, obs, ot, weights, retain=forecasts)
             block = {"info": info, "details": obs.description, **values}
-            crossover_summary.validate(block, info)
+            if forecasts:
+                block["forecasts"] = save_forecasts(file, forecasts)
+            crossover_summary.validate(block, info, file=file)
             reader_eval.write(file, block)
             print(
                 i, *design, ot, policy, round(time.monotonic() - start, 1), flush=True
@@ -210,7 +229,7 @@ def run(a):
         raise ValueError("invalid partition")
     groups = transport_records.populations(a.root)
     info, old = protocol(a, groups)
-    lock = a.out / "protocol.json"
+    lock = a.out / "forecast_protocol.json"
     if a.frozen is None:
         if a.report or a.indices:
             raise ValueError("lock the full design first")

@@ -67,6 +67,35 @@ def test_no_oracle_assignment_or_destination_labels():
         summary.validate(case, info)
 
 
+def test_forecast_archive_has_no_targets(tmp_path):
+    n, views, obs = data()
+    saved = {}
+    path = tmp_path / "condition.json"
+    result = panel.evaluate(
+        views,
+        n,
+        40,
+        obs,
+        "continuous",
+        None,
+        estimator=lambda s, m: s.query[:, :2],
+        retain=saved,
+    )
+    info = {**obs.description, "sample": "sample"}
+    result.update(
+        info=info, details=obs.description, forecasts=panel.save_forecasts(path, saved)
+    )
+    summary.validate(result, info, file=path)
+    with np.load(path.with_suffix(".npz"), allow_pickle=False) as f:
+        assert set(f.files) == set(summary.METHODS)
+        for m in f.files:
+            assert f[m].shape == obs.target.shape
+    with path.with_suffix(".npz").open("ab") as f:
+        f.write(b"xx")
+    with pytest.raises(ValueError, match="different forecasts"):
+        summary.validate(result, info, file=path)
+
+
 def test_no_horizon_support():
     n, views, obs = data()
     case = replace(obs, response=np.full(n, 3.0), event=np.zeros(n), horizon=10.0)
