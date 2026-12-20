@@ -66,3 +66,20 @@ key=$("${run[@]}")
 python -m scripts.estimator_lab.prescription_report "$d" --frozen "$key"
 python -m pytest -q tests/test_prescription_update.py
 ~~~
+
+## Findings
+
+In the 48 selective-prescribing conditions per outcome with no true benefit, the answer depended on what the model could observe. Each cell shows the root mean squared error of Reference followed by Calibrated. Binary results use percentage points, continuous results use noise standard deviations and RMST results use percentage points of the horizon.
+
+| Outcome and input | Patient effect | Average effect | Arm predictions | Arm calibration |
+|---|---:|---:|---:|---:|
+| Binary, measured | 7.78 → 4.31 | 4.27 → 2.81 | 9.89 → 7.57 | 4.83 → 3.34 |
+| Binary, notes | 11.54 → 11.67 | 7.96 → 9.23 | 15.17 → 16.59 | 6.09 → 8.29 |
+| Continuous, measured | .543 → .290 | .273 → .124 | .569 → .341 | .256 → .114 |
+| Continuous, notes | .743 → .742 | .467 → .510 | .876 → .885 | .366 → .380 |
+| RMST, measured | 7.76 → 4.07 | 4.29 → 1.93 | 9.87 → 6.68 | 4.93 → 2.83 |
+| RMST, notes | 12.47 → 12.39 | 9.13 → 9.76 | 15.56 → 16.24 | 6.53 → 7.63 |
+
+With the original measurements the change in binary average-effect error was −1.46 points (95% interval −2.19 to −.64 across repeated draws). With notes it was +1.27 (+.79 to +1.79). The corresponding changes in patient-effect error were −3.47 (−4.59 to −2.20) and +.13 (−.39 to +.63). These intervals condition on the same populations and patients.
+
+In the binary note studies the correction reduced error in **variation** between patients from 8.36 to 7.14 points, yet moved the estimated average farther from zero. Those changes largely offset each other in the patient-effect error. A rule that flattens the predicted benefit has an advantage in this particular zero-effect test. I would keep the hybrid as the reference and require gains on genuine effect variation as well as this test before adopting the correction.

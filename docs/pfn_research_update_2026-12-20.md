@@ -1,10 +1,12 @@
 # What the model can learn from an oncology chart
 
-Research update for December 19–20, 2026 · Results through 11:12 a.m. Eastern · Synthetic studies
+Research update for December 19–20, 2026 · Updated December 20 at 12:18 p.m. Eastern · Synthetic studies
 
 **I would keep the hybrid estimator, the learned text reader and the PFN’s numeric pathway. I would hold off on a large training run.** The most useful improvement came from preserving the measurements in a chart and how they changed over time. The main risk is drawing a treatment conclusion from differences in who received treatment. Even with no true treatment effect, the model using notes produced average-effect errors of about eight percentage points in a difficult set of binary studies.
 
 The evidence also changes how I would design the foundation model. I would give the estimator access to separate learned measurements alongside a general patient embedding. It should be possible to learn those measurements from dated records without an investigator specifying the relevant clinical variables for every new treatment question.
+
+**The strongest warning came from a correction that looked sensible on paper.** When the same three-way interaction affected both prescribing and prognosis, two regressions missed it together. Using their errors to recalibrate treatment benefit turned an average-effect error of 0.73 percentage points into 12.11 in a binary simulation with zero true benefit. I would test every proposed adjustment in selectively treated populations with zero true benefit before adopting it.
 
 ## How the candidate works
 
@@ -41,6 +43,14 @@ I repeated the [numeric comparison](pfn_numeric_scale_2026-12-19.md) with the ad
 On [22 additional synthetic cohorts](pfn_temporal_transfer_2026-12-20.md), I made outcomes depend on features such as a period of unusually high values or the difference between recent and longer-term measurements. These cohorts contained 18,989 people across six cancer families. They were separate from reader training and the six development populations, though earlier experiments had used them. Average binary risks ranged from 10% to 84% and average treatment effects from −17 to +10 percentage points.
 
 Adding explicit estimates of level, trend, curvature and scatter to the learned notes and structured representations reduced CATE error in all 18 cancer-family and outcome comparisons. With notes alone, inferring trajectories from the values in the text also helped. Binary CATE error fell from 7.28 to 6.69 points, continuous from .426 to .362 and RMST from 6.78 to 6.08. **Calibration needs its own check.** With both input sources, binary arm prediction became more accurate but pooled calibration error rose from 3.22 to 3.40 points.
+
+## Should the model choose different weights for each patient?
+
+A [new version](pfn_patient_adjustment_2026-12-20.md) sees how much the 14 methods disagree for each person. For example, it can rely less on a regression that gives an unusually large treatment effect for just one patient. I compared it with a network that can change the weights only once for the whole study.
+
+Across 1,024 new simulated studies from the same source used for training, each with 768 randomized assessment patients, patient-specific weights reduced squared error for both arm predictions, individual benefit and average benefit. The estimated improvement in individual benefit was about 2.8 standard errors above zero across outcomes. Evidence was weaker within each outcome. Accuracy of the two arm averages did not improve. This comparison needed only one observed outcome per randomized patient.
+
+The test on seven earlier collections with different clinical mechanisms was still running at the cutoff. I would retain patient-specific weights as a candidate until that comparison shows whether the improvement transfers.
 
 ## Why is individual treatment benefit still hard?
 
@@ -79,7 +89,33 @@ I simulated selective prescribing and **zero treatment effect**. The same pair o
 | Balance on predictors of prescribing using notes | 9.70 | .544 | 10.11 |
 | Same balancing method with directly recorded variables | 3.50 | .158 | 2.72 |
 
+In those same studies I tried a [second regression](pfn_prescription_update_2026-12-20.md) to correct errors in prognosis using the features that predicted treatment. With the original structured measurements, it reduced binary ATE error from 4.27 to 2.81 points. With features learned from the notes, the error **increased from 7.96 to 9.23**. The same reversal occurred for continuous outcomes and RMST. An adjustment that succeeds with measured confounders can fail with their learned proxies.
+
+### What does better documentation buy us?
+
 In a [separate linkage experiment](pfn_linked_calibration_2026-12-20.md), obtaining richer data for a random quarter of 20,480 people reduced binary ATE error from 4.37 to .83 points when the additional measurements captured treatment selection. The error in differences between patients stayed at 6.22. When the linked summaries missed the important information, ATE error changed from 7.69 to 8.02. I would prioritize measuring why a treatment was chosen and checking that those facts survive encoding.
+
+I also tested [uneven documentation](pfn_linked_calibration_2026-12-20.md#what-changed-for-individual-patients). Half the patients had only a quarter of measurement types retained on average. After correcting the study average using linked records, a learned combination reduced CATE error from 7.13 to 6.88 points. **Patients with more complete records received 93% of the additional reduction in squared error.** Their CATE error fell from 6.35 to 5.81. Among patients with sparse records it barely changed, from 7.84 to 7.80. I would report these groups separately.
+
+### Why can a correction create an effect?
+
+In [24 new synthetic populations](pfn_calibrating_contrasts_2026-12-20.md) I tried recalibrating treatment effects with two additional predictions for each study patient. One estimated how likely the patient was to receive treatment. The other estimated the expected outcome under the study’s prescribing pattern. Each was fitted on other patients. The proposed correction looked for a relationship between what remained unexplained in treatment and in outcome.
+
+The problem is that both regressions can miss the same feature. Imagine that three features together predict both who gets the drug and who does well anyway. Among patients whose chance of treatment the model underestimates, it may also underestimate their untreated prognosis. That pattern can look like a treatment benefit even if the drug does nothing.
+
+Six of the new populations had that three-way pattern. In their **zero-effect binary studies**, average-effect errors in percentage points were as follows.
+
+| Input and assignment | Hybrid | After recalibration |
+|---|---:|---:|
+| Separate variables, randomized | .68 | .78 |
+| Separate variables, selective | .73 | 12.11 |
+| Same variables mixed together, selective | 11.41 | 11.81 |
+
+I could use the simulator after prediction to measure how much the two regressions erred together. In the middle row that component alone had a root mean square of 11.66 points in the fitted constant effect. In the randomized row it was about .04. Across all 24 new populations the correction worsened CATE error for all three outcomes with either representation. I would leave it out. The last row also shows how badly the original hybrid can fail once the useful variables are mixed together.
+
+Another [experiment with 500 features](pfn_interaction_adjustment_2026-12-20.md) exposed a problem in how the search compared possible interactions. One method could report arbitrarily small probabilities. The other used 511 simulations and could go no lower than 1/512. Treating smaller values as tied and using the stronger treatment association to break the tie reduced binary ATE error from 8.24 to 5.67 points for a shared pair at 20,000 patients. This was a retrospective calculation of an unbounded average. It left the three-way results unchanged. [Estimating shared variation directly](pfn_shared_variation_2026-12-20.md) and [learning the interaction twice](pfn_repeated_directions_2026-12-20.md) also helped on some artificial vectors. Both performed worse than the hybrid on the synthetic notes.
+
+### How does baseline risk affect absolute benefit?
 
 For binary outcomes I would keep [structural modifier labels separate from absolute benefit](pfn_absolute_risk_2026-12-20.md). A common risk ratio of .8 gives two points of absolute reduction at 10% baseline risk and ten points at 50%. A predictor of baseline risk can therefore help predict absolute benefit without changing the risk ratio. Smoothing the relationship to baseline risk improved CATE error from 4.13 to 2.91 under a common risk ratio but worsened it from 6.82 to 8.99 with a true abrupt change. I would allow both relationships.
 
@@ -95,6 +131,6 @@ For study patients the estimators received pretreatment histories, observed trea
 
 **There is still substantial dependence on the simulated history of training questions.** The [large reader](pfn_estimator_parallel_2026-12-19.md) learned from repeated randomized questions on 84,945 historical people. Each contributed one observed arm per question, but could appear in thousands of questions. In a [controlled removal experiment](pfn_historical_variable_overlap_2026-12-20.md), excluding measurement-related variables from the historical questions reduced recovery of hemoglobin from 88% to 40% and weight change from 76% to 18%, even with the numeric input present. The reader can learn to ignore information that historical tasks never reward.
 
-The [kidney and melanoma study](pfn_reserved_histories_2026-12-19.md) is the next check. It includes 10,240 people, with two independent draws of treatments and outcomes on the same histories. I excluded ovarian cancer from the primary comparison after finding that 4,898 of 5,120 proposed patients had appeared in earlier exploratory work. The first draw finished and the second was running at this cutoff. I had not examined their scores. A [matched comparison](pfn_same_reader_2026-12-20.md) with simpler treatment regressions was also running. A [one-, eight- and 64-response training comparison](pfn_training_exposure_2026-12-20.md) passed a short software pilot. Its full training had not started.
+The [kidney and melanoma study](pfn_reserved_histories_2026-12-19.md) is the next check. It includes 10,240 people, with two independent draws of treatments and outcomes on the same histories. I excluded ovarian cancer from the primary comparison after finding that 4,898 of 5,120 proposed patients had appeared in earlier exploratory work. The first draw finished and the second was running at this cutoff. I had not examined their scores. A [matched comparison](pfn_same_reader_2026-12-20.md) with simpler treatment regressions was also running. The additional numeric reader comparison was in progress. I excluded unfinished results from the conclusions. A [one-, eight- and 64-response training comparison](pfn_training_exposure_2026-12-20.md) passed a short software pilot. Its full training had not started.
 
 All findings here are exploratory. The sealed benchmark was untouched. The [offline research model](pfn_numeric_archive_2026-12-20.md) ran on CPU for all three outcomes. Its fictional examples check the software. Clinical accuracy, reliable individual treatment recommendations and generalization to real documentation remain unestablished.

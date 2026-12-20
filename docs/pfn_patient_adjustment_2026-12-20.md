@@ -64,3 +64,20 @@ python -m scripts.estimator_lab.update_evaluation "$d/fit" "$d/summary" --frozen
 ~~~
 
 The simulation protocol has SHA-256 `265c1aff57020d029605564a55e03848fa3252e7569f9a6fa5863953d5dc8009`.
+
+## What did the randomized patients tell us?
+
+There were 8,189 usable historical studies out of 8,192. The learner trained on 6,141 and selected its training duration on 1,024 others. The comparison used 1,024 untouched historical studies, each with 768 randomized patients. The final set comprised 421 binary, 298 continuous and 305 RMST studies. Each model made both predictions before the scorer used the assigned treatment and single observed outcome.
+
+The table gives **changes in mean squared error multiplied by one million** in the normalized training units. Standard errors across studies are in parentheses. Negative values favor the model named in the row. The first three rows compare with Reference. The last row asks what access to the individual predictions added on top of Study. The first column averages the error of each arm over patients. The last column asks how accurately each model estimated the two study-wide arm averages.
+
+| Comparison | Arm predictions | Patient benefit | Average benefit | Benefit after removing the mean | Arm averages |
+|---|---:|---:|---:|---:|---:|
+| Study | −600.6 (78.5) | −232.0 (116.3) | 0.9 (5.6) | −232.8 (116.4) | 7.3 (4.2) |
+| Individual | −1102.7 (91.1) | −477.8 (148.4) | −70.8 (31.7) | −407.0 (143.9) | 22.4 (14.5) |
+| Half | −780.3 (47.6) | −383.3 (77.9) | −44.0 (15.9) | −339.2 (75.5) | 4.7 (7.2) |
+| Individual versus Study | −502.1 (54.5) | −245.8 (88.7) | −71.7 (31.4) | −174.2 (80.7) | 15.1 (14.2) |
+
+Individual improved the measured historical loss over Study on arm forecasts, average benefit and variation in benefit. The loss on the two average arm levels moved slightly in the other direction, with uncertainty of about the same size. Study averages and average benefit measure different things. A model can miss both arm levels by similar amounts and still give an accurate treatment difference.
+
+The treatment signal in this comparison was less precise within each outcome type. For example, in the binary simulations the change for Individual versus Reference was −.57 squared percentage points with standard error .38. This comes from multiplying the change of −.000354 in normalized squared error by $40^2$. One cannot infer a decrease in root mean squared error of .57 points from that calculation. In the RMST experiments the corresponding change was −1.35 squared percentage points of the horizon, with standard error .47.
