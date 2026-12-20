@@ -169,3 +169,33 @@ def test_refuse_misaligned_replay():
     row["signature"] = "other"
     with pytest.raises(ValueError, match="population"):
         run.validate(blob, "tag", [info])
+
+
+def test_same_law_on_four_distinct_clinical_draws():
+    from itertools import product
+
+    import pandas as pd
+
+    from scripts.estimator_lab import direction_report as report
+
+    rows = []
+    for panel, n, laws, count, repeats in [
+        ("vector", 5000, 7, 12, 1),
+        ("vector", 20000, 7, 12, 1),
+        ("notes", 4096, 6, 6, 4),
+        ("measured", 4096, 6, 6, 4),
+    ]:
+        for site, law, ot, policy, repeat in product(
+            range(count), range(laws), range(3), range(2), range(repeats)
+        ):
+            rows.append((panel, n, ot, policy, law, site, repeat))
+    frame = pd.DataFrame(
+        rows, columns=["panel", "n", "ot", "policy", "law", "site", "repeat"]
+    )
+    report.check_repeats(frame)
+    frame.loc[len(frame) - 1, "repeat"] = 2
+    with pytest.raises(ValueError, match="incomplete"):
+        report.check_repeats(frame)
+    frame.loc[len(frame) - 1, "repeat"] = 8
+    with pytest.raises(ValueError, match="wrong mechanism"):
+        report.check_repeats(frame)

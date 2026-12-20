@@ -22,9 +22,10 @@ def collect(a):
                 file = base.path(a, panel, i, view, n)
                 pairs = run.validate(json.loads(file.read_text()), tag, previous)
                 for item, old in zip(pairs, previous, strict=True):
-                    _, _, law, policy, ot = item["key"]
+                    _, repeat, law, policy, ot = item["key"]
                     mark = {
                         "site": i,
+                        "repeat": repeat if panel == "histories" else 0,
                         "n": n,
                         "panel": view,
                         "law": law,
@@ -72,9 +73,20 @@ def collect(a):
     return pd.DataFrame(rows), pd.DataFrame(eligibility)
 
 
-def summarize(df, check):
-    if check.duplicated([*control.KEYS, "law", "site"]).any() or len(check) != 2736:
+def check_repeats(check):
+    # A clinical population contributes four separate mechanism draws per law.
+    # The same field in a vector study is n, already included in KEYS.
+    keys = [*control.KEYS, "law", "site"]
+    if check.duplicated([*keys, "repeat"]).any() or len(check) != 2736:
         raise ValueError("incomplete panel")
+    for panel, group in check.groupby("panel"):
+        required = set(range(1 if panel == "vector" else 4))
+        if any(set(g) != required for _, g in group.groupby(keys)["repeat"]):
+            raise ValueError("wrong mechanism draws")
+
+
+def summarize(df, check):
+    check_repeats(check)
     yield (
         "support",
         check.groupby(control.KEYS, as_index=False).agg(
