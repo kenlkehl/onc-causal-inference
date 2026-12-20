@@ -93,6 +93,7 @@ EXTRA = {
         "subgroups subgroup_inputs subgroup_policy subgroup_laws subgroup_cases subgroup_sites"
     ),
     "local_stability/summary": "concentration coverage overall cohort law agreement rare",
+    "linked/summary": "overall law effects paired efficiency",
     "reader_choice/summary": "weights setting policy law site pilots balanced",
     "jitter/summary": "overall cohort family law policy size omit events counts",
     "jitter_common/summary": "overall cohort family law policy size omit events counts",
