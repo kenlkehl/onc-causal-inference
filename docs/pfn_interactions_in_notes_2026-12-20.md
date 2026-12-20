@@ -74,3 +74,9 @@ python -m scripts.estimator_lab.product_report "$d" --frozen "$key"
 ~~~
 
 The [aggregate results](pfn_reader_evidence_2026-12-20.zip) include the alternative score and study-specific strength groups. In comparisons with the adjusted soft representation, the change is its value minus the comparator's. Paired resampling intervals use 4,000 draws of whole trial designs within the four strength groups, reusing the same patients. They measure sensitivity to those draws alone.
+
+### Computational cost at 500 features
+
+On a shared local RTX A6000, a [separate timing run](../scripts/estimator_lab/product_benchmark.py) with 20,480 synthetic context vectors and 3,072 queries tested 500 features, 124,750 pairs and 20,708,500 triples. Preparing the dictionary took 1.70 seconds. Fitting the score and predicting all queries took 0.56 seconds on average across three repetitions of the same input. Peak allocated GPU memory reported by PyTorch was 1,326 MiB. The computation used single precision with TF32 disabled. Reproduce with `python -m scripts.estimator_lab.product_benchmark --p 500`.
+
+This measures one step of a study with a ready-made response score. Reading the notes, fitting the nuisance regressions and making a valid comparison with nonrandom treatment require separate work. An exhaustive search being affordable says nothing about whether there is enough information to distinguish a particular triple from all the others.

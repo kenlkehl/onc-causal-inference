@@ -49,3 +49,28 @@ python -m scripts.estimator_lab.clinical_check "$out" --frozen "$key" --report
 ~~~
 
 [Assignment tests](../tests/test_repeatable_selection.py) change the confirmation assignments and new patients to verify isolation of earlier searches. [Simulator tests](../tests/test_clinical_selection.py) verify the paired conditions, effect definitions and treatment probabilities.
+
+## What happened
+
+**The search declared an interaction for every randomized assignment with both inputs.** The original screening threshold fails on these clinical features. Of 24 distinct randomizations, the independent confirmation step triggered zero times with text and twice with the full table. Under selection through a shared pair it triggered only once with each input. The more defensible test had little power for the kind of confounding present here.
+
+In the randomized controls, all 48 winning scores involved a product of two principal components and the remaining feature block. The median squared alignment used by the screen was .099 for text and .190 for the table. Both look large under a reference that regards the remaining directions as randomly oriented. But after regressing actual treatment on individual variables, adding the selected interaction block explained median fractions .050 and .013 of the residual variance. With 200 and 54 added directions, respectively, even a fixed irrelevant block would explain roughly .052 and .013 under spherical noise. A few observations can strongly influence the search statistic without yielding useful prediction. The real allocation checks are the most direct evidence of this failure.
+
+### Confounding with zero benefit
+
+Each row gives root mean squared error of the average treatment effect over 24 studies. All have **exactly zero effect in every patient**. The units are percentage points for events, noise standard deviations for continuous responses and percent of the restriction horizon for RMST.
+
+| Cause | Outcome | Text | Text + Shift | Text + Repeat | Full table | Table + Shift |
+|---|---|---:|---:|---:|---:|---:|
+| Pair | Binary | 6.60 | 6.54 | 6.48 | 2.88 | 2.87 |
+| | Continuous | .389 | .391 | .391 | .114 | .114 |
+| | RMST | 8.45 | 8.37 | 8.40 | 3.06 | 3.02 |
+| Triple | Binary | 9.12 | 9.03 | 9.12 | 5.31 | 5.32 |
+| | Continuous | .533 | .527 | .533 | .368 | .367 |
+| | RMST | 9.76 | 9.66 | 9.78 | 5.24 | 5.22 |
+
+With text in Pair, omitting liver cancer erased the entire change from Repeat. Shift slightly reduced binary and RMST errors in all six omissions. Under randomization it raised the text model's average-effect error across settings from 1.43 to 1.44, .033 to .034 and 1.16 to 1.19.
+
+**What the comparison isolates.** Keeping the same outcome mechanism and switching treatment selection to a different pair reduced average-effect error for the hybrid using text from 6.60 to 1.22, .389 to .040 and 8.45 to .80. The hybrid already fits both outcomes and treatment allocation. The presence of a common driver matters considerably more than the choice between these corrections. The remaining error even with the full table shows that reading the notes is only one source of the problem.
+
+The individual estimates also showed little improvement. For Pair, Shift moved text CATE error from 9.58 to 9.54, .594 to .596 and 10.67 to 10.60. Across all selected studies, adding the prognostic adjustment worsened error in arm means from 12.90 to 12.97, .772 to .777 and 13.56 to 13.64, despite modest improvements in grouped calibration for binary and RMST. I would leave all three adjustments out of the default estimator.
