@@ -90,4 +90,31 @@ trial=(python -m scripts.estimator_lab.reader_panel "$d/clinical" {0..5}
        --views view_unlabeled_phrase+view_clock+view_cut+view_{graph_grouped,graph_pivot,unadjusted_grouped})
 "${trial[@]}" "${reads[@]}"
 "${trial[@]}" --report "$d/summary"
+extras=(python -m scripts.estimator_lab.reader_panel "$d/occupancy/clinical" {0..5}
+        --views view_unlabeled_phrase+view_clock+view_cut+view_{graph_grouped+view_uncovered,frequent})
+"${extras[@]}" "${reads[@]}"
+"${extras[@]}" --report "$d/occupancy/summary"
 ~~~
+
+## Which features helped treatment estimation?
+
+The extra information about common binary fields did little to improve the treatment contrast. What helped most was preserving evidence about cancer-specific findings. For the single cancer-specific modifier, adding the 80 occupancy features increased the fraction of treatment variation recovered from 18% to 34% for binary, 22% to 37% for continuous and 20% to 32% for RMST outcomes. The same addition had little effect on the timing pair or the three-way interaction. The clinical relevance of this result depends on how often a finding appears once in a new documentation system.
+
+The reference has distinctive phrases, visit features and trajectories inferred from the words around numbers. All additions use only pretreatment text. The last input for each endpoint adds the grouped expressions and the 64 complementary count features. Results combine all 30 conditions per endpoint. Errors use percentage points for binary, units of the simulation noise for continuous and percentage of the horizon for RMST. Arm error pools the two mean outcomes. Calibration uses groups ordered by the corresponding arm prediction.
+
+| Outcome | Added features | CATE | ATE | Arm error | Calibration 0 | Calibration 1 | Variation recovered |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Binary | None | 7.70 | 2.37 | 13.34 | 2.76 | 2.53 | 12.8% |
+| Binary | Grouped expressions | 7.76 | 2.36 | 13.17 | 2.68 | 2.42 | 11.5% |
+| Binary | Occupancy | 7.55 | 2.35 | 13.25 | 2.72 | 2.45 | 16.5% |
+| Binary | Both | 7.55 | 2.37 | 13.04 | 2.71 | 2.43 | 16.6% |
+| Continuous | None | .270 | .080 | .612 | .104 | .099 | 23.3% |
+| Continuous | Grouped expressions | .270 | .081 | .592 | .099 | .097 | 23.1% |
+| Continuous | Occupancy | .265 | .082 | .604 | .105 | .098 | 26.7% |
+| Continuous | Both | .266 | .082 | .584 | .100 | .096 | 26.0% |
+| RMST | None | 8.86 | 2.22 | 11.89 | 2.75 | 2.92 | 27.1% |
+| RMST | Grouped expressions | 8.85 | 2.22 | 11.65 | 2.74 | 2.88 | 27.2% |
+| RMST | Occupancy | 8.67 | 2.20 | 11.79 | 2.77 | 2.84 | 30.2% |
+| RMST | Both | 8.68 | 2.19 | 11.57 | 2.72 | 2.81 | 30.0% |
+
+The larger input improved arm prediction on all three endpoints. The two count options were close for CATE and neither solved the interaction problem. The shared wording and the repeated use of these development cohorts make these exploratory findings. They support testing text representations with a broad mix of prediction questions.
