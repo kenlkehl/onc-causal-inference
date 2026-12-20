@@ -91,11 +91,11 @@ def tables(sources, subsets, methods):
     return validate(data, methods)
 
 
-def validate(data, methods):
+def validate(data, methods, *, expected=OUTCOMES):
     if "all" not in data:
         raise ValueError("missing overall comparison")
     for item in data.values():
-        if set(item) != set(OUTCOMES):
+        if set(item) != set(expected):
             raise ValueError("incomplete outcome set")
         for cell in item.values():
             if (
@@ -945,6 +945,229 @@ def reserved(folder, plan, labels):
     }
 
 
+def comparisons(methods, panels, heading, description, page, *, outcome=None):
+    """Build named comparisons. Each condition must have every fitted estimator."""
+    display = defaultdict(lambda: defaultdict(dict))
+    labels = {}
+    for tag, caption, method, r in panels:
+        if method not in methods:
+            continue
+        if not tag or not caption or labels.setdefault(tag, caption) != caption:
+            raise ValueError("ambiguous condition label")
+        if outcome and r.get("ot", outcome) != outcome:
+            raise ValueError("different endpoint")
+        row = display[tag][outcome or r["ot"]]
+        if method in row:
+            raise ValueError("duplicate estimator and condition")
+        values = summary(r)
+        if "inside" in r:
+            extra = {
+                k: float(r[k]) for k in ("inside", "outside", "proportion", "fraction")
+            }
+            if (
+                not all(math.isfinite(v) for v in extra.values())
+                or min(extra["inside"], extra["outside"]) < 0
+                or not 0.0 < extra["proportion"] < 1.0
+            ):
+                raise ValueError("invalid subgroup measurements")
+            values.update(extra)
+        row[method] = values
+    validate(display, methods, expected=OUTCOMES if not outcome else (outcome,))
+    for conditions in display.values():
+        for entries in conditions.values():
+            if len({v.get("proportion") for v in entries.values()}) != 1:
+                raise ValueError("unpaired subgroup rates")
+    return {
+        "heading": heading,
+        "text": description,
+        "terms": labels,
+        "data": display,
+        "source": page,
+        "methods": methods,
+        "only": outcome,
+    }
+
+
+def subgroups(root):
+    methods = {
+        "reference": "Hybrid",
+        "guarded": "Guarded search",
+        "partition": "Full subgroup search",
+        "half": "Equal blend",
+        "common": "Common difference",
+    }
+    info = {"observed": "Selected", "random": "Randomized"}
+    views = {
+        ("clinical", "table"): "Clinical records · table",
+        ("clinical", "amount"): "Clinical records · text",
+        ("vectors", "rotation"): "Artificial features · rotated",
+        ("vectors", "table"): "Artificial features · original",
+    }
+
+    def groups():
+        for panel in ("clinical", "vectors"):
+            folder = root / f"group_{panel}" / "summary"
+            for file in ("overall", "assignment"):
+                for r in rows(folder / (file + ".csv")):
+                    view = panel, r["view"]
+                    if view not in views:
+                        continue
+                    source = views[view]
+                    cohort = f"{source} · {int(r['n']):,}"
+                    if file == "assignment":
+                        cohort += f" · {info[r['policy']]} · {r['step']} effect"
+                    key = (
+                        "all"
+                        if view == ("clinical", "amount") and file == "overall"
+                        else "group=" + cohort
+                    )
+                    yield key, cohort, r["method"], r
+
+    section = comparisons(
+        methods,
+        groups(),
+        "How well does the model find an uncommon response?",
+        "Each study has a group defined by one, two or three conditions. Only 4% to 17% of context patients meet them all. Compare the hybrid with a method that looks for an unusual treatment response. The guard requires stronger evidence before changing an estimate. Check the errors inside and outside the group separately.",
+        "pfn_uncommon_benefit_2026-12-20.md",
+    )
+    if len(section["data"]) != 30:
+        raise ValueError("incomplete subgroup design")
+    return {
+        **section,
+        "title": "Uncommon responses",
+        "base": "reference",
+        "focus": "guarded",
+    }
+
+
+def projection(root):
+    methods = {
+        "reference": "Hybrid · full sample",
+        "project": "Calibrated combination",
+        "bag": "Hybrid · average of folds",
+        "trees": "Separate treatment trees",
+        "fixed": "Constant effect",
+        "shift": "Shift only",
+        "scale": "Shift and scale",
+        "overlap": "Overlap weighting",
+        "half": "Equal blend with hybrid",
+    }
+    names = {
+        ("clinical", "table"): "Replay · table",
+        ("clinical", "amount"): "Replay · text",
+        ("new", "table"): "New · table",
+        ("new", "rotation"): "New · rotated",
+    }
+
+    def conditions():
+        folder = root / "projection/summary"
+        for file in ("overall", "policy", "heterogeneity", "law"):
+            for r in rows(folder / (file + ".csv")):
+                if file == "law" and r["law"] != "zero":
+                    continue
+                pair = r["panel"], r["view"]
+                label = names[pair]
+                if file != "overall":
+                    label += (
+                        " · "
+                        + {"observed": "Selected", "random": "Randomized"}[r["policy"]]
+                    )
+                if file == "heterogeneity":
+                    label += (
+                        " · "
+                        + {"constant": "Constant effect", "varied": "Varying effects"}[
+                            r["effect"]
+                        ]
+                    )
+                if file == "law":
+                    label += " · Zero effect"
+                key = (
+                    "all"
+                    if pair == ("new", "table") and file == "overall"
+                    else "projection=" + label
+                )
+                yield key, label, r["method"], r
+
+    section = comparisons(
+        methods,
+        conditions(),
+        "Can the observed outcomes correct spurious differences?",
+        "Use each patient's observed response to calibrate estimates made without that patient. The replays use six synthetic oncology populations where errors under selection prompted this experiment. The new studies use 24 different populations with four patterns of treatment choice and prognosis. Check constant and varying effects to see whether a correction hides true variation.",
+        "pfn_calibrating_contrasts_2026-12-20.md",
+    )
+    if len(section["data"]) != 36:
+        raise ValueError("incomplete projection design")
+    return {
+        **section,
+        "title": "Correcting false effects",
+        "base": "reference",
+        "focus": "project",
+    }
+
+
+def trial_search(root):
+    methods = {
+        "hard_adjusted": "Notes · yes or no",
+        "soft_adjusted": "Notes · individual confidence",
+        "rank_adjusted": "Notes · percentile",
+        "rotate_adjusted": "Confidence after rotation",
+        "soft_raw": "Confidence without adjusting for prognosis",
+        "soft_same": "Common difference",
+        "record_adjusted": "Separate structured signs",
+    }
+    labels = {
+        "zero": "Zero effect",
+        "constant": "Constant effect",
+        "single": "One factor",
+        "pair": "Two factors",
+        "triple": "Three factors",
+        "offset": "Shifted cutoffs",
+        "progression": "Change over time",
+        "smooth": "Smooth interaction",
+        "mixed": "Two interactions",
+    }
+
+    def conditions():
+        folder = root / "product_trials/summary"
+        for file in ("overall", "law", "strength"):
+            for r in rows(folder / (file + ".csv")):
+                if file == "strength" and r["law"] != "triple":
+                    continue
+                n = int(r["n"])
+                label = f"{n:,} patients · "
+                label += "All settings" if file == "overall" else labels[r["law"]]
+                if file == "strength":
+                    label += (
+                        " · ±"
+                        + {
+                            "low": "2–4",
+                            "five": "5",
+                            "moderate": "7–9.5",
+                            "strong": "12–15.5",
+                        }[r["band"]]
+                        + " points"
+                    )
+                key = "all" if file == "overall" and n == 20480 else "trial=" + label
+                yield key, label, r["view"] + "_" + r["method"], r
+
+    section = comparisons(
+        methods,
+        conditions(),
+        "Does uncertainty help a search over 1.68 million terms?",
+        "A reader estimates whether a measurement is above its median and how certain it is. In these simulated randomized trials, the search considers every single coordinate, pair and triple. Both study sizes predict for the same 3,072 people. The one-, two- and three-factor rows deliberately match the form of the search. The shifted and more complex settings test what happens when that assumption fails.",
+        "pfn_interactions_in_notes_2026-12-20.md",
+        outcome="binary",
+    )
+    if len(section["data"]) != 28:
+        raise ValueError("incomplete trial search")
+    return {
+        **section,
+        "title": "Searching interactions",
+        "base": "hard_adjusted",
+        "focus": "soft_adjusted",
+    }
+
+
 def reading_limits(root):
     """Read only aggregate entries of the independent sign experiment."""
     bucket = root / "sign_value"
@@ -1053,6 +1276,9 @@ def main(a):
                 changing(a.root),
                 logging(a.root),
                 confounding(a.root),
+                subgroups(a.root),
+                projection(a.root),
+                trial_search(a.root),
                 learning(a.root),
                 incomplete(a.root),
                 unknown_rule(a.root),

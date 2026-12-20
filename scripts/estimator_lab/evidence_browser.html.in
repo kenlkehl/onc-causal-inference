@@ -21,6 +21,10 @@ header p{font-size:1.02rem}
 .kicker{font-weight:730;text-transform:uppercase;letter-spacing:1.8px;color:var(--teal);font-size:.74rem}
 nav,.row,.legend{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}
 nav{margin:20px 0 14px}
+#panels{display:contents}
+#also{flex:1 1 auto;width:auto;max-width:22rem;min-width:0}
+#also.chosen{border-color:var(--ink);color:var(--ink);background:#e2f2ee}
+#outcome:disabled{opacity:1;color:var(--soft);background:#f0f3f2;cursor:default}
 section,.results{border:1px solid var(--line);border-radius:12px;background:var(--paper);padding:clamp(14px,2.45vw,26px);margin-bottom:14px}
 button,select{font:inherit;color:var(--ink);background:white;border:1px solid #829b9c;border-radius:7px;padding:.52rem .77rem;max-width:100%;cursor:pointer}
 button{font-weight:600;font-size:.92rem}
@@ -91,7 +95,9 @@ footer{font-size:.88rem;display:flex;flex-wrap:wrap;justify-content:space-betwee
 <p>Compare how well each model predicts an outcome under each treatment, the average difference, and how much the difference varies from person to person.</p>
 </header>
 <noscript>This local comparison needs JavaScript. The accompanying reports contain the main tables.</noscript>
-<nav id="panels" aria-label="Study comparison"></nav>
+<nav aria-label="Study comparison"><div id="panels"></div>
+<select aria-label="More studies" id="also"><option value="" disabled>More studies…</option></select>
+</nav>
 <section>
 <div class="top"><h2 id="heading"></h2><a id="methods">Read the study design</a></div>
 <p id="design"></p>
@@ -273,12 +279,14 @@ const titles=[
   ["cate","Patient effect","CATE error"],
   ["avg","Average effect","ATE error"],
   ["within","Variation in effect","Error after centering"],
+  ["inside","Patient effect","Inside the subgroup"],
+  ["outside","Patient effect","Outside the subgroup"],
   ["cerr","Expected outcome","Treatment 0"],
   ["terr","Expected outcome","Treatment 1"],
   ["ccal","Grouped calibration","Treatment 0"],
   ["tcal","Grouped calibration","Treatment 1"]
 ];
-let study,active=0;
+let study,active=0,preferred="binary";
 const current=()=>study.data[get("subset").value][get("outcome").value];
 function el(tag,text,style){
  const x=document.createElement(tag);
@@ -313,7 +321,13 @@ function change(a,b){
  return number(100*(b/a-1),1,true)+"%";
 }
 function choose(i){
+ if(!study?.only)preferred=get("outcome").value;
  active=i;study=studies[i];
+ const selector=get("also"),secondary=i>=get("panels").childElementCount;
+ selector.value=secondary?String(i):"";
+ selector.classList.toggle("chosen",secondary);
+ get("outcome").disabled=Boolean(study.only);
+ get("outcome").value=study.only||preferred;
  [...get("panels").children].forEach((b,j)=>b.setAttribute("aria-pressed",i===j?"true":"false"));
  get("methods").setAttribute("href",study.source);
  get("heading").textContent=study.heading;
@@ -338,8 +352,12 @@ function render(){
  const digits=t==="continuous"?4:3;
  const phrase=(label,x,y)=>number(x,digits)===number(y,digits)?label+" is "+number(x,digits)+" for both at this precision.":label+" changes from "+number(x,digits)+" to "+number(y,digits)+".";
  get("summary").textContent=phrase("Patient effect error",a.cate,b.cate)+" "+phrase("Average effect error",a.avg,b.avg);
+ if("proportion" in a){
+   get("summary").textContent+=" The subgroup averages "+number(100*a.proportion,1)+"% of the prediction sample. The models recover "+number(100*a.fraction,1)+"% and "+number(100*b.fraction,1)+"% of the true gap in benefit between groups, averaged across studies.";
+ }
  get("bars").replaceChildren();
  for(const [k,title,note] of titles){
+   if(!(k in a))continue;
    const r=el("div",undefined,"compare"),name=el("div"),plot=el("div",undefined,"track");
    name.append(el("b",title),el("small",note));
    const max=Math.max(a[k],b[k],1.e-9);
@@ -525,7 +543,12 @@ get("export").onclick=()=>{
  const a=el("a");a.href=URL.createObjectURL(new Blob([csv],{type:"text/csv;charset=utf-8;"}));
  a.download="reader-study-"+(active+1)+"-"+t+".csv";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000);
 };
-studies.forEach((p,i)=>{const b=el("button",p.title);b.type="button";b.onclick=()=>choose(i);get("panels").append(b)});
+studies.forEach((p,i)=>{
+ if(i<3){const b=el("button",p.title);b.type="button";b.onclick=()=>choose(i);get("panels").append(b)}
+ else {const o=el("option",p.title);o.value=String(i);get("also").append(o)}
+});
+get("also").hidden=studies.length<=3;
+get("also").onchange=()=>{if(get("also").value!=="")choose(Number(get("also").value))};
 get("focus").onchange=()=>{
  if(study.profiles?.[get("focus").value])get("profileMethod").value=get("focus").value;
  render();
