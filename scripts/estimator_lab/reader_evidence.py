@@ -60,6 +60,8 @@ EXTRA = {
     "hybrid_followup/summary": "support stress_overall stress_policy stress_law stress_n stress_omit clinical_overall clinical_policy clinical_family clinical_law clinical_omit",
     "geometry/summary": "overall family geometry allocation size triples shapes",
     "axes/summary": "overall source law stratum size treatment updates",
+    "variance_lab/summary": "axes agreement contrast performance",
+    "environment/summary": BASIC,
     "mixed_vectors/summary": "overall policy law n_law stratum size kind conditional omit alignment diagnostics",
     "overlap": "counts",
     **{
@@ -87,6 +89,7 @@ PROBES = (
     "exposure/probes",
     "anonymous/probes",
     "excluded/probes",
+    "environment/probes",
 )
 MEASURES = ("mse", "bias", "pvar", "var", "cov", "calsq", "cmse", "ave")
 SCORES = (
