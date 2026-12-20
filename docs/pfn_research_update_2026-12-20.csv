@@ -1,0 +1,45 @@
+comparison,outcome,model_or_input,study_conditions,error_units,cate_rmse,ate_rmse,arm_rmse,control_rmse,treated_rmse,control_calibration_rmse,treated_calibration_rmse,benefit_variation_recovered_pct,source_table,source_method,source_input,source_condition
+Development,binary,Notes,30,percentage points,7.00045210,1.99819043,10.22437928,10.47045763,9.97223047,2.30174225,2.14597911,26.97987767,dev6/overall.csv,selected,learned_fusion,
+Development,binary,Notes and numeric attention,30,percentage points,6.81054320,2.02363193,9.45413241,9.74967502,9.14904784,2.26488366,1.96541743,31.40056609,whole/summary/overall.csv,selected,view_large+view_pfn,
+Development,binary,Notes and numeric attention and series,30,percentage points,6.64120509,2.00392375,9.42617721,9.69858088,9.14566360,2.17830447,1.96640871,34.96695854,whole/summary/overall.csv,selected,view_large+view_pfn+view_series,
+Development,binary,Notes and masked numeric attention,30,percentage points,7.02586779,2.02511188,10.30552864,10.53103227,10.07497893,2.21072977,2.08763517,26.57729236,whole/summary/overall.csv,selected,view_large+view_masked,
+Development,binary,No benefit for any patient,30,percentage points,8.54114787,3.36240718,9.95479248,10.21016217,9.69269701,2.61945952,2.38959935,0.00000000,whole/summary/overall.csv,null_effect,view_large+view_pfn+view_series,
+Development,binary,Study arm means,30,percentage points,13.36272595,10.81281739,21.16846897,21.24237148,21.09430755,4.97777202,6.11744620,0.00000000,whole/summary/overall.csv,means,view_large+view_pfn+view_series,
+Development,continuous,Notes,30,noise SD,0.22761738,0.06305142,0.46354018,0.47379306,0.45305533,0.08240646,0.07899884,44.63228863,dev6/overall.csv,selected,learned_fusion,
+Development,continuous,Notes and numeric attention,30,noise SD,0.21674933,0.05656387,0.42205596,0.43395006,0.40981680,0.07401806,0.07168408,49.32406089,whole/summary/overall.csv,selected,view_large+view_pfn,
+Development,continuous,Notes and numeric attention and series,30,noise SD,0.21596344,0.05503970,0.41849077,0.43033500,0.40630141,0.07400793,0.06957284,49.52078741,whole/summary/overall.csv,selected,view_large+view_pfn+view_series,
+Development,continuous,Notes and masked numeric attention,30,noise SD,0.22607372,0.06059996,0.46243914,0.47240590,0.45225279,0.07857516,0.07481219,45.09206909,whole/summary/overall.csv,selected,view_large+view_masked,
+Development,continuous,No benefit for any patient,30,noise SD,0.32056911,0.12794879,0.44346069,0.45513455,0.43147109,0.09953324,0.09653115,0.00000000,whole/summary/overall.csv,null_effect,view_large+view_pfn+view_series,
+Development,continuous,Study arm means,30,noise SD,0.64148160,0.57017978,1.08139894,1.08540614,1.07737683,0.26427492,0.31793043,0.00000000,whole/summary/overall.csv,means,view_large+view_pfn+view_series,
+Development,rmst,Notes,30,percent of horizon,7.55898238,1.63618057,9.09249831,9.02356180,9.16091608,2.35358546,2.36479394,45.95010348,dev6/overall.csv,selected,learned_fusion,
+Development,rmst,Notes and numeric attention,30,percent of horizon,7.27707810,1.59158083,8.40591755,8.29133506,8.51895901,2.26957198,2.30775252,49.95800153,whole/summary/overall.csv,selected,view_large+view_pfn,
+Development,rmst,Notes and numeric attention and series,30,percent of horizon,7.19300816,1.62869897,8.36433194,8.23806823,8.48871778,2.29886416,2.34093131,51.28394341,whole/summary/overall.csv,selected,view_large+view_pfn+view_series,
+Development,rmst,Notes and masked numeric attention,30,percent of horizon,7.54915923,1.63077057,9.12900253,9.05591597,9.20150860,2.36181442,2.35162651,46.07985159,whole/summary/overall.csv,selected,view_large+view_masked,
+Development,rmst,No benefit for any patient,30,percent of horizon,11.64978846,5.91242208,9.80677395,9.52679498,10.07897853,3.36863282,3.96189566,0.00000000,whole/summary/overall.csv,null_effect,view_large+view_pfn+view_series,
+Development,rmst,Study arm means,30,percent of horizon,13.78510835,9.44819432,19.17347883,18.98216053,19.36290687,4.27204495,5.43554700,0.00000000,whole/summary/overall.csv,means,view_large+view_pfn+view_series,
+Three-way interaction with linkage,binary,Separate measurements,96,percentage points,6.62226094,0.61253516,9.14295955,9.14336685,9.14255222,2.36403514,2.37449290,39.26013826,linked_directions/summary/law.csv,original,,triple
+Three-way interaction with linkage,binary,Mixed measurements,96,percentage points,8.48906656,0.62244977,9.52913694,9.53068291,9.52759072,2.53936642,2.52301945,-0.13167946,linked_directions/summary/law.csv,rotated,,triple
+Three-way interaction with linkage,binary,Mixed plus 512 linked records,96,percentage points,7.27936715,0.61320610,9.27024004,9.27362298,9.26685587,2.43002864,2.42671160,26.50001153,linked_directions/summary/law.csv,link512,,triple
+Three-way interaction with linkage,binary,Mixed plus 4096 linked records,96,percentage points,6.66863796,0.61508904,9.15178553,9.15341496,9.15015582,2.36991243,2.37957767,38.40342514,linked_directions/summary/law.csv,link4096,,triple
+Three-way interaction with linkage,binary,Mixed plus shuffled links,96,percentage points,8.48351925,0.62253595,9.52789476,9.52952433,9.52626491,2.54097296,2.52339396,-0.00000002,linked_directions/summary/law.csv,sham,,triple
+Three-way interaction with linkage,binary,General notes embedding plus 4096 linked records,96,percentage points,8.48619276,0.66339775,13.69126071,13.69170424,13.69081717,1.47748532,1.44610210,0.01002607,linked_directions/summary/law.csv,learn_amount,,triple
+Three-way interaction without linkage,binary,Separate measurements,96,percentage points,6.62409530,0.61277749,8.89019305,8.89378633,8.88659833,2.36471720,2.37537269,39.22660823,blind/summary/effects.csv,original,,triple
+Three-way interaction without linkage,binary,Mixed measurements,96,percentage points,8.48965889,0.62284203,9.28703701,9.29483691,9.27923055,2.53323382,2.52242115,-0.14504646,blind/summary/effects.csv,mixed,,triple
+Three-way interaction without linkage,binary,Start,96,percentage points,8.47293125,0.62287929,9.28308408,9.29087553,9.27528608,2.52966107,2.52021042,0.25140548,blind/summary/effects.csv,start,,triple
+Three-way interaction without linkage,binary,Rotate,96,percentage points,8.42809928,0.62510695,9.27186235,9.27794631,9.26577440,2.52426464,2.50846016,1.31379672,blind/summary/effects.csv,rotate,,triple
+Three-way interaction without linkage,binary,Check,96,percentage points,8.47281875,0.62283367,9.28306401,9.29087523,9.27524622,2.52982462,2.52107964,0.25398931,blind/summary/effects.csv,check,,triple
+Selection with no treatment effect,binary,Unadjusted,48,percentage points,,12.37906944,,,,,,,assignment_cells/summary/focus.csv,unadjusted,notes,observed
+Selection with no treatment effect,binary,Hybrid with notes,48,percentage points,,7.96096583,,,,,,,assignment_cells/summary/focus.csv,reference,notes,observed
+Selection with no treatment effect,binary,Hybrid with direct measurements,48,percentage points,,4.27221793,,,,,,,assignment_cells/summary/focus.csv,reference,measured,observed
+Selection with no treatment effect,binary,Balance with notes,48,percentage points,,9.69593300,,,,,,,assignment_cells/summary/focus.csv,mixture,notes,observed
+Selection with no treatment effect,binary,Balance with direct measurements,48,percentage points,,3.50406164,,,,,,,assignment_cells/summary/focus.csv,mixture,measured,observed
+Selection with no treatment effect,continuous,Unadjusted,48,noise SD,,0.68162603,,,,,,,assignment_cells/summary/focus.csv,unadjusted,notes,observed
+Selection with no treatment effect,continuous,Hybrid with notes,48,noise SD,,0.46670560,,,,,,,assignment_cells/summary/focus.csv,reference,notes,observed
+Selection with no treatment effect,continuous,Hybrid with direct measurements,48,noise SD,,0.27263741,,,,,,,assignment_cells/summary/focus.csv,reference,measured,observed
+Selection with no treatment effect,continuous,Balance with notes,48,noise SD,,0.54446068,,,,,,,assignment_cells/summary/focus.csv,mixture,notes,observed
+Selection with no treatment effect,continuous,Balance with direct measurements,48,noise SD,,0.15829997,,,,,,,assignment_cells/summary/focus.csv,mixture,measured,observed
+Selection with no treatment effect,rmst,Unadjusted,48,percent of horizon,,12.73605121,,,,,,,assignment_cells/summary/focus.csv,unadjusted,notes,observed
+Selection with no treatment effect,rmst,Hybrid with notes,48,percent of horizon,,9.13074578,,,,,,,assignment_cells/summary/focus.csv,reference,notes,observed
+Selection with no treatment effect,rmst,Hybrid with direct measurements,48,percent of horizon,,4.29120695,,,,,,,assignment_cells/summary/focus.csv,reference,measured,observed
+Selection with no treatment effect,rmst,Balance with notes,48,percent of horizon,,10.11286505,,,,,,,assignment_cells/summary/focus.csv,mixture,notes,observed
+Selection with no treatment effect,rmst,Balance with direct measurements,48,percent of horizon,,2.71913256,,,,,,,assignment_cells/summary/focus.csv,mixture,measured,observed
