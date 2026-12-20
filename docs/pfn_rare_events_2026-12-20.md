@@ -48,3 +48,29 @@ key=$("${run[@]}")
 ~~~
 
 The device solver is limited to the experimental process. The deterministic zero-event demonstration uses the original CPU solver. [Tests of the adjustments](../tests/test_event_margins.py) check the two coding symmetries and independence from the query batch. [Study tests](../tests/test_event_studies.py) check the truth boundary, matched samples, exact effect scales and paired comparisons.
+
+## Results across 1,440 conditions
+
+**A shared correction helped when the true rate was extremely low and the study was large enough to provide evidence of it.** The direction of change reversed for several other settings. Each row below covers 144 conditions. Errors are measured per 10,000 patients. Arm and calibration columns combine the two arms with equal weight before taking square roots.
+
+| Study size | Control target per 10,000 | Estimate | ATE | CATE | Arms | Calibration |
+|---:|---:|---|---:|---:|---:|---:|
+| 16,384 | 1.5 | Hybrid | 1.23 | 2.39 | 4.52 | 3.05 |
+| | | Shared log odds | .82 | 2.14 | 3.44 | .97 |
+| | | Tolerance band | 1.00 | 2.22 | 3.64 | 1.53 |
+| | | Same pooled rate for all | .95 | 2.18 | 3.44 | .87 |
+| 16,384 | 10 | Hybrid | 4.73 | 12.89 | 19.63 | 5.13 |
+| | | Shared log odds | 4.85 | 12.91 | 19.67 | 5.23 |
+| | | Same pooled rate for all | 6.36 | 13.71 | 20.51 | 3.96 |
+| 1,024 | 1.5 | Hybrid | 2.88 | 6.96 | 7.66 | 4.89 |
+| | | Shared log odds | 3.34 | 6.41 | 8.00 | 5.91 |
+| | | Same pooled rate for all | .95 | 2.18 | 6.08 | 5.09 |
+| 1,024 | 10 | Hybrid | 10.20 | 16.59 | 24.19 | 12.89 |
+| | | Shared log odds | 12.08 | 18.02 | 25.28 | 14.71 |
+| | | Same pooled rate for all | 6.36 | 13.71 | 23.31 | 11.76 |
+
+At the lowest target rate and larger study size, shared log odds reduced error in the control arm from 4.28 to 3.19 and in the treated arm from 4.73 to 3.67. The change in pooled arm error was −1.08 with a paired resampling range from −1.44 to −.83. The corresponding calibration change was −2.08 [−2.22, −1.94]. All 18 populations improved on both metrics. At 10 per 10,000 the changes were +.04 [−.01, .09] and +.10 [−.09, .30]. In the zero-event illustration above the shared adjustment implied .5 events instead of 8.45. In the small studies at the lowest rate 130 of 144 conditions had no observed events, and adjusting all studies to the smoothed target made average-effect error worse.
+
+The tolerance band left forecasts unchanged at 10 events per 10,000 and modified 121 of 144 studies at 1.5 in the larger samples. It also fired on 13 of 144 at a target rate of 10%, where it **increased** CATE error from 167.97 to 169.26 per 10,000. The paired increase was 1.29 [.64, 1.84]. Restricting the offset to unusually large discrepancies cannot guarantee an improvement.
+
+The constant pooled forecast gives exactly the same zero treatment effect at both sample sizes. It was competitive in the most extreme cases, then became costly. At a target control rate of 10% and the larger study size its ATE error was 478.39 against 54.54 for the hybrid. Very few outcome events make it hard to show that personalized differences carry information. A sensible intercept alone does little to solve that problem. These findings do not justify a general postprocessing change.
