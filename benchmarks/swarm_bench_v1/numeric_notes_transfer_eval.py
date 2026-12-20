@@ -451,9 +451,15 @@ def _build_transfer_law(
     if outcome_type == "binary":
         y_scale = 1.0
     else:
+        # Exact total variance of factual Y = (1 - A) Y(0) + A Y(1):
+        # Var(E[Y|X]) + E[(1-e) sigma0^2 + e sigma1^2] + E[e(1-e) tau(X)^2]
         y_var = float(
             np.var((1.0 - ev_ref["prop"]) * ev_ref["mu0"] + ev_ref["prop"] * ev_ref["mu1"])
-            + np.mean((1.0 - ev_ref["prop"]) * ev_ref["sigma0_sq"] + ev_ref["prop"] * ev_ref["sigma1_sq"])
+            + np.mean(
+                (1.0 - ev_ref["prop"]) * ev_ref["sigma0_sq"]
+                + ev_ref["prop"] * ev_ref["sigma1_sq"]
+                + ev_ref["prop"] * (1.0 - ev_ref["prop"]) * (ev_ref["cate"] ** 2)
+            )
         )
         y_scale = math.sqrt(max(y_var, 1e-12))
 
@@ -876,15 +882,23 @@ def evaluate_extraction_fidelity(
             best_col_last_q[k[len("last_"):]] = best_idx_q
 
     pair_reports: dict[str, dict[str, Any]] = {}
-    false_joins = 0
+    raw_index_collisions = 0
+    unseparated_or_unrecovered = 0
+    min_recovery_r2 = 0.25
+    min_col_abs_r = 0.30
     diff_r2s: list[float] = []
     cross_leaks: list[float] = []
     for fam, f1, f2 in _SAME_UNIT_PAIRS:
         c1 = best_col_last_q[f1]
         c2 = best_col_last_q[f2]
+        r2_1 = float(per_factor[f"last_{f1}"]["probe_r2_q"])
+        r2_2 = float(per_factor[f"last_{f2}"]["probe_r2_q"])
+        absr_1 = float(per_factor[f"last_{f1}"]["best_abs_r_q"])
+        absr_2 = float(per_factor[f"last_{f2}"]["best_abs_r_q"])
         same_col = bool(c1 >= 0 and c1 == c2)
-        if same_col or c1 < 0 or c2 < 0:
-            false_joins += 1
+        raw_collision = bool(same_col or c1 < 0 or c2 < 0)
+        if raw_collision:
+            raw_index_collisions += 1
         y1_q = np.asarray(exact_features_q[f"last_{f1}"], dtype=np.float64)
         y2_q = np.asarray(exact_features_q[f"last_{f2}"], dtype=np.float64)
         leak_12 = float(_safe_abs_corr_vec(Fq[:, c1 : c1 + 1], y2_q)[0]) if c1 >= 0 else 0.0
@@ -902,10 +916,27 @@ def evaluate_extraction_fidelity(
         diff_r2, diff_mae = _ridge_transfer_probe(Fc, Fq, z1_c - z2_c, z1_q - z2_q)
         diff_r2s.append(diff_r2)
 
+        # A same-unit pair is genuinely separated ONLY if both factors AND their contrast
+        # are recovered out-of-sample on unseen templates AND map to distinct columns
+        # (so independent Gaussian noise fails at 1.00 instead of passing via non-collision!).
+        both_recovered = bool(
+            r2_1 >= min_recovery_r2
+            and r2_2 >= min_recovery_r2
+            and absr_1 >= min_col_abs_r
+            and absr_2 >= min_col_abs_r
+            and diff_r2 >= min_recovery_r2
+        )
+        recovered_and_separated = bool((not raw_collision) and both_recovered)
+        if not recovered_and_separated:
+            unseparated_or_unrecovered += 1
+
         pair_reports[fam] = {
             "factors": [f1, f2],
             "best_cols_q": [c1, c2],
-            "false_join": bool(same_col or c1 < 0 or c2 < 0),
+            "raw_index_collision": raw_collision,
+            "both_recovered": both_recovered,
+            "recovered_and_separated": recovered_and_separated,
+            "false_join": bool(not recovered_and_separated),
             "cross_factor_leakage_abs_r": max_leak,
             "same_unit_diff_probe_r2_q": diff_r2,
             "same_unit_diff_probe_mae_norm_q": diff_mae,
@@ -931,7 +962,11 @@ def evaluate_extraction_fidelity(
         "mean_delta_probe_r2_q": float(np.mean(delta_r2s)),
         "mean_last_best_abs_r_q": float(np.mean(last_rs)),
         "mean_delta_best_abs_r_q": float(np.mean(delta_rs)),
-        "same_unit_false_join_rate": float(false_joins / len(_SAME_UNIT_PAIRS)),
+        "same_unit_false_join_rate": float(unseparated_or_unrecovered / len(_SAME_UNIT_PAIRS)),
+        "same_unit_raw_index_collision_rate": float(raw_index_collisions / len(_SAME_UNIT_PAIRS)),
+        "same_unit_recovered_separation_rate": float(
+            (len(_SAME_UNIT_PAIRS) - unseparated_or_unrecovered) / len(_SAME_UNIT_PAIRS)
+        ),
         "mean_same_unit_cross_leakage_abs_r": float(np.mean(cross_leaks)),
         "mean_same_unit_diff_probe_r2_q": float(np.mean(diff_r2s)),
         "distractor_max_abs_r_q": distractor_max_abs_r,

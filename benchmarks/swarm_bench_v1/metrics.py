@@ -358,6 +358,42 @@ def score_prediction(
     """Score one frozen ``CausalPrediction`` against ``OracleTruth`` across all 3 targets."""
     pred.validate(truth.n_q, truth.outcome_type, horizon=truth.horizon)
     scale = float(truth.outcome_scale) if truth.outcome_scale > 0 else 1.0
+    abstained = bool(pred.extra.get("abstained", False)) if isinstance(pred.extra, Mapping) else False
+    withheld = bool(
+        abstained
+        and isinstance(pred.extra, Mapping)
+        and pred.extra.get("point_estimate_withheld", False)
+        and not np.isfinite(pred.ate)
+    )
+    if withheld:
+        return {
+            "method": method_name,
+            "study_id": truth.study_id,
+            "tier": truth.tier,
+            "regime": truth.regime,
+            "outcome_type": truth.outcome_type,
+            "modality": truth.modality,
+            "n_ctx": truth.n_ctx,
+            "n_q": truth.n_q,
+            "outcome_scale": scale,
+            "prediction_digest": prediction_digest or pred.digest(truth.study_id, method_name),
+            "abstained": True,
+            "point_estimate_withheld": True,
+            "abstention_reason": pred.extra.get("abstention_reason") if isinstance(pred.extra, Mapping) else None,
+            "failed": False,
+            "status": "abstained",
+            "ate_pred": float("nan"),
+            "ate_true_pop": truth.ate_pop,
+            "ate_true_query": truth.ate_query,
+            "ate_se_reported": float("nan"),
+            "ate_se_raw": float("nan"),
+            "ate_ci_covered_pop": float("nan"),
+            "cov95_pop_ate": float("nan"),
+            "pehe": float("nan"),
+            "pehe_norm": float("nan"),
+            "kappa_ess": truth.kappa_ess,
+            "ess_n": truth.ess_n,
+        }
 
     # --- Target 1: ATE (separate raw SE vs t_crit & population vs descriptive query hit) ---
     ate_bias_pop = float(pred.ate - truth.ate_pop)

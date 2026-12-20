@@ -495,3 +495,61 @@ def test_real_tinyoncbert_astra_counterexamples2_3_unit_and_multiplier_equivalen
             f"{tag}: unit mismatch max_diff={float(np.max(np.abs(q_orig - q_alt)))}"
         )
         assert abs(float(np.corrcoef(q_alt, v_q)[0, 1])) > 0.999
+
+
+def test_v34_unit_parser_audit_regressions() -> None:
+    """Comprehensive regressions for Astra 2026-12-20 §5.4 & §6.1 parser findings."""
+    # 1. All 6 equivalent platelet unit spellings canonicalize to identical template, value & text
+    equiv_6 = [
+        "Platelets were 135,000 cells/uL.",
+        "Platelets were 135 K/uL.",
+        "Platelets were 135 K/ul.",
+        "Platelets were 135 \u00d7 10\u2079/L.",
+        "Platelets were 135 10*3/uL.",
+        "Platelets were 135 x10^3/uL.",
+    ]
+    tpls = set()
+    canons = set()
+    for s in equiv_6:
+        tpl, vs, us = extract_masked_clause_mentions_with_units(s)
+        assert vs == pytest.approx((135000.0,)), f"{s!r} -> {vs}"
+        assert us == ("count_per_vol",), f"{s!r} -> {us}"
+        tpls.add(tpl)
+        canons.add(canonicalize_note_units_text(s))
+    assert len(tpls) == 1, f"Equivalent unit spellings diverged: {tpls}"
+    assert len(canons) == 1 and next(iter(canons)) == "Platelets were 135000 /uL."
+
+    # 2. Ultra-low concentrations must NOT round to 0 g/dL (precision-preserving formatting)
+    c1 = canonicalize_note_units_text("Biomarker 1 pg/mL")
+    c20 = canonicalize_note_units_text("Biomarker 20 pg/mL")
+    c45 = canonicalize_note_units_text("Biomarker 45 pg/mL")
+    c004 = canonicalize_note_units_text("Troponin 0.04 ng/mL")
+    assert len({c1, c20, c45}) == 3, f"Precision loss collapsed distinct pg/mL values: {c1}, {c20}, {c45}"
+    assert " 0 g/dL" not in c1 and " 0 g/dL" not in c20 and " 0 g/dL" not in c45 and " 0 g/dL" not in c004
+    assert extract_masked_clause_mentions_with_units(c1)[1][0] == pytest.approx(1e-10)
+    assert extract_masked_clause_mentions_with_units(c20)[1][0] == pytest.approx(2e-9)
+    assert extract_masked_clause_mentions_with_units(c45)[1][0] == pytest.approx(4.5e-9)
+    assert extract_masked_clause_mentions_with_units(c004)[1][0] == pytest.approx(4e-9)
+
+    # 3. Incompatible quantities: mEq/L MUST stay separate from mmol/L (valence-dependent)
+    _, v_meq, u_meq = extract_masked_clause_mentions_with_units("Electrolyte 4.2 mEq/L")
+    _, v_mm, u_mm = extract_masked_clause_mentions_with_units("Electrolyte 4.2 mmol/L")
+    assert u_meq == ("equiv_conc",) and u_mm == ("molar_conc",)
+    assert u_meq != u_mm
+    assert "mEq/L" in canonicalize_note_units_text("Electrolyte 4.2 mEq/L")
+    assert v_meq == pytest.approx((4.2,)) and v_mm == pytest.approx((4.2,))
+
+    # 4. Whole-unit slash parsing: '5 mg/mL' and '5 mg / mL' both parse as mass_conc, NEVER mass!
+    for s_conc in ("Solution 5 mg/mL", "Solution 5 mg / mL"):
+        _, v_c, u_c = extract_masked_clause_mentions_with_units(s_conc)
+        assert u_c == ("mass_conc",), f"{s_conc!r} misparsed as {u_c}"
+        assert v_c == pytest.approx((0.5,)), f"{s_conc!r} -> {v_c}"
+
+    # 5. Malformed scientific overflow ('3 x10^400/L') must NEVER raise OverflowError
+    tpl_ov, v_ov, u_ov = extract_masked_clause_mentions_with_units("Malformed 3 x10^400/L and Hgb 12.1 g/dL")
+    assert v_ov == pytest.approx((12.1,)) and u_ov == ("mass_conc",)
+    assert "3 x10^400/L" in canonicalize_note_units_text("Malformed 3 x10^400/L")
+
+    # 6. Embedded 'Pre-index day -90' header must NOT be parsed as a clinical numeric measurement (§6.1)
+    _, v_day, _ = extract_masked_clause_mentions_with_units("Pre-index day -90 | Hgb 11.2 g/dL")
+    assert v_day == pytest.approx((11.2,)), f"Embedded Pre-index day leaked into numeric values: {v_day}"

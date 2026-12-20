@@ -340,36 +340,42 @@ class CausalPrediction:
         *,
         horizon: float | None = None,
     ) -> None:
+        withheld = bool(
+            isinstance(self.extra, Mapping)
+            and self.extra.get("abstained")
+            and self.extra.get("point_estimate_withheld")
+        )
         for name in ("mu0", "mu1", "cate"):
             arr = getattr(self, name)
             if arr.shape != (n_q,):
                 raise ValueError(f"{name} shape {arr.shape} != ({n_q},)")
-            if not np.all(np.isfinite(arr)):
+            if not withheld and not np.all(np.isfinite(arr)):
                 raise ValueError(f"{name} contains non-finite values")
-        for sname in ("ate", "ate_se", "ate_ci_low", "ate_ci_high"):
-            val = getattr(self, sname)
-            if not np.isfinite(val):
-                raise ValueError(f"{sname} is non-finite: {val}")
-        if self.ate_se < 0.0:
-            raise ValueError(f"ate_se must be >= 0, got {self.ate_se}")
-        if self.ate_ci_low > self.ate_ci_high:
-            raise ValueError("ate_ci_low > ate_ci_high")
-        if outcome_type == "binary":
-            for name in ("mu0", "mu1"):
-                arr = getattr(self, name)
-                if arr.min() < -1e-6 or arr.max() > 1.0 + 1e-6:
-                    raise ValueError(
-                        f"Binary {name} out of [0, 1] range: [{arr.min():.6f}, {arr.max():.6f}]"
-                    )
-        elif outcome_type == "rmst":
-            for name in ("mu0", "mu1"):
-                arr = getattr(self, name)
-                hi = float("inf") if horizon is None else float(horizon) * (1.0 + 1e-6)
-                lo = -1e-6 if horizon is None else -1e-6 * float(horizon)
-                if arr.min() < lo or arr.max() > hi:
-                    raise ValueError(
-                        f"RMST {name} out of [0, {horizon}] range: [{arr.min():.6f}, {arr.max():.6f}]"
-                    )
+        if not withheld:
+            for sname in ("ate", "ate_se", "ate_ci_low", "ate_ci_high"):
+                val = getattr(self, sname)
+                if not np.isfinite(val):
+                    raise ValueError(f"{sname} is non-finite: {val}")
+            if self.ate_se < 0.0:
+                raise ValueError(f"ate_se must be >= 0, got {self.ate_se}")
+            if self.ate_ci_low > self.ate_ci_high:
+                raise ValueError("ate_ci_low > ate_ci_high")
+            if outcome_type == "binary":
+                for name in ("mu0", "mu1"):
+                    arr = getattr(self, name)
+                    if arr.min() < -1e-6 or arr.max() > 1.0 + 1e-6:
+                        raise ValueError(
+                            f"Binary {name} out of [0, 1] range: [{arr.min():.6f}, {arr.max():.6f}]"
+                        )
+            elif outcome_type == "rmst":
+                for name in ("mu0", "mu1"):
+                    arr = getattr(self, name)
+                    hi = float("inf") if horizon is None else float(horizon) * (1.0 + 1e-6)
+                    lo = -1e-6 if horizon is None else -1e-6 * float(horizon)
+                    if arr.min() < lo or arr.max() > hi:
+                        raise ValueError(
+                            f"RMST {name} out of [0, {horizon}] range: [{arr.min():.6f}, {arr.max():.6f}]"
+                        )
         if self.propensity_q is not None:
             if self.propensity_q.shape != (n_q,) or not np.all(np.isfinite(self.propensity_q)):
                 raise ValueError("propensity_q invalid shape or non-finite")

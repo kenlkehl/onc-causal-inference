@@ -246,3 +246,33 @@ def test_units_only_parser_fails_same_unit_separation_while_structured_oracle_su
     assert float(np.mean(ate_err_o)) < float(np.mean(ate_err_u)) - 0.08, (
         f"Oracle |ATE err| {np.mean(ate_err_o):.4f} did not clearly beat units-only {np.mean(ate_err_u):.4f}"
     )
+
+
+def test_extraction_fidelity_noise_control_and_exact_factual_y_scale() -> None:
+    """Regression for Astra §5.3 (Gaussian noise must fail same_unit_false_join_rate) & §6.3 (exact Y SD)."""
+    laws = {lw.law_id: lw for lw in get_numeric_transfer_laws()}
+    law_t3 = laws["lawT3_transfer_overlap_cont_het"]
+    study, truth = law_t3.sample_draw(0)
+
+    # §5.3: 50 independent Gaussian noise columns must score 1.00 failure (never 0.03!)
+    rng = np.random.default_rng(20261220)
+    noise_ctx = rng.standard_normal((study.n_ctx, 50))
+    noise_q = rng.standard_normal((study.n_q, 50))
+    fid_noise = evaluate_extraction_fidelity(
+        noise_ctx,
+        noise_q,
+        truth.metadata["exact_features_ctx"],
+        truth.metadata["exact_features_q"],
+    )
+    assert fid_noise["same_unit_false_join_rate"] == 1.0
+    assert fid_noise["same_unit_recovered_separation_rate"] == 0.0
+
+    # §6.3: continuous outcome_scale must include E[e(1-e) tau^2] and match empirical SD of factual Y
+    ys = []
+    for d in range(12):
+        st_d, _ = law_t3.sample_draw(d)
+        ys.append(st_d.Y_ctx)
+    emp_sd = float(np.std(np.concatenate(ys)))
+    assert abs(truth.outcome_scale - emp_sd) / emp_sd < 0.04, (
+        f"truth.outcome_scale={truth.outcome_scale:.4f} deviates from empirical factual Y SD={emp_sd:.4f}"
+    )

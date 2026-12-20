@@ -63,7 +63,7 @@ from .neural_text import (
 from .schema import FactualStudy, PatientHistory, PatientNote
 
 TEXT_NUM_NEURAL_BLOCK_NAME = "text_num_neural"
-PREPROCESSING_VERSION = "num_v2_si_2026_12_19"
+PREPROCESSING_VERSION = "num_v3_si_2026_12_20"
 
 # General identifier-safe numeric pattern:
 # - Ignores alphanumeric codes (R05.9, T2N0M0, BRCA1) via negative lookbehind (?<![\w.])
@@ -83,7 +83,9 @@ _CLAUSE_STRIP_CHARS_NO_MINUS = " \t\r\n*\u2022:|#`"
 _WS_RE = re.compile(r"\s+")
 
 # General non-measurement exclusions (calendar dates, IDs, headers, list bullets, phones, ranges).
-_DAY_MARKER_RE = re.compile(r"(?i)\[\s*day\s+[-+]?\d+\s*\]|\bday\s+[-+]?\d+\s*:")
+_DAY_MARKER_RE = re.compile(
+    r"(?i)\[\s*day\s+[-+]?\d+\s*\]|\b(?:pre-?index\s+)?day\s+[-+]?\d+\b(?:\s*:)?"
+)
 _ISO_DATE_RE = re.compile(r"\b(?:19|20)\d{2}[-/]\d{1,2}[-/]\d{1,2}\b")
 _US_DATE_RE = re.compile(r"\b\d{1,2}[-/]\d{1,2}[-/](?:19|20)?\d{2}\b")
 _MONTH_DATE_RE = re.compile(
@@ -117,20 +119,28 @@ _LABELED_REF_RANGE_RE = re.compile(
 # ---------------------------------------------------------------------------
 # Ordered longest/most-specific match first; each entry maps to:
 #   (regex_anchored_at_start, unit_family, multiplier_to_canonical, canonical_unit_str)
-_SCI_COUNT_VOL_RE = re.compile(
-    r"^\s*(?:[xX\u00d7*]\s*)?10\s*\^\s*([+-]?\d+)\s*(?:cells\s*)?/\s*(uL|ul|mcL|mcl|\u00b5L|\u03bcL|mm3|mm\^3|L|l)\b"
+_SUPERSCRIPT_MAP = str.maketrans(
+    "\u2070\u00b9\u00b2\u00b3\u2074\u2075\u2076\u2077\u2078\u2079\u207a\u207b",
+    "0123456789+-",
 )
+_SUP_EXP_RE = r"(?:(?:\^|\*\*|\*)\s*([+-]?\d+)|([\u207a\u207b]?[\u2070\u00b9\u00b2\u00b3\u2074\u2075\u2076\u2077\u2078\u2079]+))"
+_SCI_COUNT_VOL_RE = re.compile(
+    rf"^\s*(?:[xX\u00d7*]\s*)?10\s*{_SUP_EXP_RE}\s*(?:cells\s*)?/\s*"
+    r"(uL|ul|mcL|mcl|\u00b5L|\u03bcL|\u00b5l|\u03bcl|mm3|mm\^3|mm\u00b3|L|l)\b"
+)
+_VOL_UL_PAT = r"(?:uL|mcL|\u00b5L|\u03bcL|mm3|mm\^3|mm\u00b3)"
 _UNIT_SPECS: tuple[tuple[re.Pattern[str], str, float, str], ...] = (
     # Count density -> canonical "/uL"
-    (re.compile(r"^\s*(?:thousand|thous)\s*/\s*(?:uL|mcL|\u00b5L|\u03bcL|mm3|mm\^3)\b", re.I), "count_per_vol", 1e3, "/uL"),
-    (re.compile(r"^\s*[kK]\s*/\s*(?:uL|mcL|\u00b5L|\u03bcL|mm3|mm\^3)\b"), "count_per_vol", 1e3, "/uL"),
-    (re.compile(r"^\s*(?:million|mil)\s*/\s*(?:uL|mcL|\u00b5L|\u03bcL|mm3|mm\^3)\b", re.I), "count_per_vol", 1e6, "/uL"),
-    (re.compile(r"^\s*M\s*/\s*(?:uL|mcL|\u00b5L|\u03bcL|mm3|mm\^3)\b"), "count_per_vol", 1e6, "/uL"),
-    (re.compile(r"^\s*(?:cells\s*)?/\s*(?:uL|mcL|\u00b5L|\u03bcL|mm3|mm\^3)\b", re.I), "count_per_vol", 1.0, "/uL"),
-    (re.compile(r"^\s*per\s+(?:uL|mcL|\u00b5L|\u03bcL|mm3|mm\^3)\b", re.I), "count_per_vol", 1.0, "/uL"),
+    (re.compile(rf"^\s*(?:thousand|thous)\s*/\s*{_VOL_UL_PAT}\b", re.I), "count_per_vol", 1e3, "/uL"),
+    (re.compile(rf"^\s*[kK]\s*/\s*{_VOL_UL_PAT}\b", re.I), "count_per_vol", 1e3, "/uL"),
+    (re.compile(rf"^\s*(?:million|mil)\s*/\s*{_VOL_UL_PAT}\b", re.I), "count_per_vol", 1e6, "/uL"),
+    (re.compile(rf"^\s*M\s*/\s*(?:uL|ul|mcL|mcl|\u00b5L|\u03bcL|\u00b5l|\u03bcl|mm3|mm\^3|mm\u00b3)\b"), "count_per_vol", 1e6, "/uL"),
+    (re.compile(rf"^\s*(?:cells\s*)?/\s*{_VOL_UL_PAT}\b", re.I), "count_per_vol", 1.0, "/uL"),
+    (re.compile(rf"^\s*per\s+{_VOL_UL_PAT}\b", re.I), "count_per_vol", 1.0, "/uL"),
     # Mass concentration -> canonical "g/dL"
     (re.compile(r"^\s*(?:gm|g)\s*/\s*dL\b", re.I), "mass_conc", 1.0, "g/dL"),
     (re.compile(r"^\s*(?:gm|g)\s*/\s*L\b", re.I), "mass_conc", 0.1, "g/dL"),
+    (re.compile(r"^\s*mg\s*/\s*mL\b", re.I), "mass_conc", 0.1, "g/dL"),
     (re.compile(r"^\s*mg\s*/\s*dL\b", re.I), "mass_conc", 1e-3, "g/dL"),
     (re.compile(r"^\s*(?:mg\s*/\s*L|(?:ug|mcg|\u00b5g|\u03bcg)\s*/\s*mL)\b", re.I), "mass_conc", 1e-4, "g/dL"),
     (re.compile(r"^\s*(?:ng\s*/\s*mL|(?:ug|mcg|\u00b5g|\u03bcg)\s*/\s*L)\b", re.I), "mass_conc", 1e-7, "g/dL"),
@@ -138,33 +148,35 @@ _UNIT_SPECS: tuple[tuple[re.Pattern[str], str, float, str], ...] = (
     # Activity concentration -> canonical "U/L"
     (re.compile(r"^\s*(?:IU|U|units?)\s*/\s*mL\b", re.I), "activity_per_vol", 1e3, "U/L"),
     (re.compile(r"^\s*(?:IU|U|units?)\s*/\s*L\b", re.I), "activity_per_vol", 1.0, "U/L"),
-    # Molar / equivalent concentration -> canonical "mmol/L"
-    (re.compile(r"^\s*(?:mmol|mEq)\s*/\s*L\b", re.I), "molar_conc", 1.0, "mmol/L"),
+    # Equivalent concentration -> canonical "mEq/L" (kept distinct from charge-dependent mmol/L!)
+    (re.compile(r"^\s*mEq\s*/\s*L\b", re.I), "equiv_conc", 1.0, "mEq/L"),
+    # Molar concentration -> canonical "mmol/L"
+    (re.compile(r"^\s*mmol\s*/\s*L\b", re.I), "molar_conc", 1.0, "mmol/L"),
     (re.compile(r"^\s*(?:umol|\u00b5mol|\u03bcmol)\s*/\s*L\b", re.I), "molar_conc", 1e-3, "mmol/L"),
     (re.compile(r"^\s*mol\s*/\s*L\b", re.I), "molar_conc", 1e3, "mmol/L"),
     # Pressure -> canonical "mmHg"
     (re.compile(r"^\s*mm\s*Hg\b", re.I), "pressure", 1.0, "mmHg"),
     # Rate -> canonical "/min"
-    (re.compile(r"^\s*(?:bpm|beats/min|breaths/min|/min)\b", re.I), "rate_min", 1.0, "/min"),
+    (re.compile(r"^\s*(?:bpm|beats\s*/\s*min|breaths\s*/\s*min|/\s*min)\b", re.I), "rate_min", 1.0, "/min"),
     # Percent -> canonical "%"
     (re.compile(r"^\s*(?:%|percent\b|pct\b)", re.I), "percent", 1.0, "%"),
-    # Length -> canonical "cm" (checked AFTER mmHg / mm3)
-    (re.compile(r"^\s*mm\b(?!/|\^)", re.I), "length", 0.1, "cm"),
-    (re.compile(r"^\s*cm\b(?!/|\^)", re.I), "length", 1.0, "cm"),
-    (re.compile(r"^\s*m\b(?!/|\^)"), "length", 100.0, "cm"),
-    # Mass -> canonical "g" (checked AFTER g/dL, mg/dL, etc.)
-    (re.compile(r"^\s*kg\b(?!/|\^)", re.I), "mass", 1e3, "g"),
-    (re.compile(r"^\s*lbs?\b(?!/|\^)", re.I), "mass", 453.59237, "g"),
-    (re.compile(r"^\s*(?:[gG][mM]|g)\b(?!/|\^)"), "mass", 1.0, "g"),
-    (re.compile(r"^\s*mg\b(?!/|\^)", re.I), "mass", 1e-3, "g"),
-    (re.compile(r"^\s*(?:ug|mcg|\u00b5g|\u03bcg)\b(?!/|\^)", re.I), "mass", 1e-6, "g"),
-    (re.compile(r"^\s*ng\b(?!/|\^)", re.I), "mass", 1e-9, "g"),
-    (re.compile(r"^\s*pg\b(?!/|\^)", re.I), "mass", 1e-12, "g"),
-    # Volume -> canonical "mL"
-    (re.compile(r"^\s*(?:uL|mcL|\u00b5L|\u03bcL)\b(?!/|\^)", re.I), "volume", 1e-3, "mL"),
-    (re.compile(r"^\s*(?:mL|ml|cc)\b(?!/|\^)", re.I), "volume", 1.0, "mL"),
-    (re.compile(r"^\s*dL\b(?!/|\^)", re.I), "volume", 100.0, "mL"),
-    (re.compile(r"^\s*(?:L|liters?)\b(?!/|\^)"), "volume", 1000.0, "mL"),
+    # Length -> canonical "cm" (whole-unit guard: never match numerator of "<unit> / <denom>")
+    (re.compile(r"^\s*mm\b(?!(?:\s*/|\^|\u00b3))", re.I), "length", 0.1, "cm"),
+    (re.compile(r"^\s*cm\b(?!(?:\s*/|\^|\u00b3))", re.I), "length", 1.0, "cm"),
+    (re.compile(r"^\s*m\b(?!(?:\s*/|\^|\u00b3))"), "length", 100.0, "cm"),
+    # Mass -> canonical "g" (checked AFTER g/dL, mg/mL, mg/dL, etc.; whole-unit guard)
+    (re.compile(r"^\s*kg\b(?!(?:\s*/|\^))", re.I), "mass", 1e3, "g"),
+    (re.compile(r"^\s*lbs?\b(?!(?:\s*/|\^))", re.I), "mass", 453.59237, "g"),
+    (re.compile(r"^\s*(?:[gG][mM]|g)\b(?!(?:\s*/|\^))"), "mass", 1.0, "g"),
+    (re.compile(r"^\s*mg\b(?!(?:\s*/|\^))", re.I), "mass", 1e-3, "g"),
+    (re.compile(r"^\s*(?:ug|mcg|\u00b5g|\u03bcg)\b(?!(?:\s*/|\^))", re.I), "mass", 1e-6, "g"),
+    (re.compile(r"^\s*ng\b(?!(?:\s*/|\^))", re.I), "mass", 1e-9, "g"),
+    (re.compile(r"^\s*pg\b(?!(?:\s*/|\^))", re.I), "mass", 1e-12, "g"),
+    # Volume -> canonical "mL" (whole-unit guard)
+    (re.compile(r"^\s*(?:uL|mcL|\u00b5L|\u03bcL)\b(?!(?:\s*/|\^))", re.I), "volume", 1e-3, "mL"),
+    (re.compile(r"^\s*(?:mL|ml|cc)\b(?!(?:\s*/|\^))", re.I), "volume", 1.0, "mL"),
+    (re.compile(r"^\s*dL\b(?!(?:\s*/|\^))", re.I), "volume", 100.0, "mL"),
+    (re.compile(r"^\s*(?:L|liters?)\b(?!(?:\s*/|\^))"), "volume", 1000.0, "mL"),
 )
 
 _IQR_TO_SD = 1.3489795003921634
@@ -268,11 +280,23 @@ def _parse_trailing_unit(raw: str, pos: int) -> tuple[int, str, float, str]:
 
     m_sci = _SCI_COUNT_VOL_RE.match(tail)
     if m_sci is not None:
-        exp = int(m_sci.group(1))
-        vol = m_sci.group(2).lower()
+        exp_raw = m_sci.group(1) if m_sci.group(1) is not None else m_sci.group(2).translate(_SUPERSCRIPT_MAP)
+        try:
+            exp = int(exp_raw)
+        except ValueError:
+            return pos, "unknown", 1.0, ""
+        # Guard against malformed extreme exponents (e.g. "3 x10^400/L") overflowing float64
+        if abs(exp) > 30:
+            return pos + m_sci.end(), "overflow", float("nan"), ""
+        vol = m_sci.group(3).lower()
         # Canonical count_per_vol is /uL; 1 L = 1e6 uL
         vol_scale = 1e-6 if vol == "l" else 1.0
-        mult = (10.0 ** exp) * vol_scale
+        try:
+            mult = (10.0 ** exp) * vol_scale
+        except OverflowError:
+            return pos + m_sci.end(), "overflow", float("nan"), ""
+        if not math.isfinite(mult):
+            return pos + m_sci.end(), "overflow", float("nan"), ""
         return pos + m_sci.end(), "count_per_vol", float(mult), "/uL"
 
     for pat, fam, mult, canon in _UNIT_SPECS:
@@ -284,11 +308,14 @@ def _parse_trailing_unit(raw: str, pos: int) -> tuple[int, str, float, str]:
 
 
 def _fmt_canonical_number(val: float) -> str:
-    """Format canonical float as a clean plain decimal string (no scientific notation)."""
+    """Format canonical float preserving full precision for both ordinary and trace scales."""
     if not math.isfinite(val):
         return "0"
-    if abs(val) >= 1e9:
-        return str(int(round(val)))
+    if val == 0.0:
+        return "0"
+    av = abs(val)
+    if av < 1e-4 or av >= 1e9:
+        return f"{val:.8g}"
     s = f"{val:.8f}".rstrip("0").rstrip(".")
     if s in ("", "-0"):
         return "0"
@@ -364,6 +391,9 @@ def _find_clause_span_mentions(raw: str) -> list[_ParsedSpanMention]:
             continue
         tok = m.group(0)
         unit_end, unit_fam, unit_mult, canon_unit = _parse_trailing_unit(raw, me)
+        if unit_fam == "overflow":
+            consumed_until = unit_end
+            continue
         has_unit = unit_fam != "unknown"
 
         # Exclude standalone 4-digit calendar years 1900..2099 ONLY when NOT followed by a unit
