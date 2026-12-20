@@ -80,3 +80,72 @@ The [aggregate results](pfn_reader_evidence_2026-12-20.zip) include the alternat
 On a shared local RTX A6000, a [separate timing run](../scripts/estimator_lab/product_benchmark.py) with 20,480 synthetic context vectors and 3,072 queries tested 500 features, 124,750 pairs and 20,708,500 triples. Preparing the dictionary took 1.70 seconds. Fitting the score and predicting all queries took 0.56 seconds on average across three repetitions of the same input. Peak allocated GPU memory reported by PyTorch was 1,326 MiB. The computation used single precision with TF32 disabled. Reproduce with `python -m scripts.estimator_lab.product_benchmark --p 500`.
 
 This measures one step of a study with a ready-made response score. Reading the notes, fitting the nuisance regressions and making a valid comparison with nonrandom treatment require separate work. An exhaustive search being affordable says nothing about whether there is enough information to distinguish a particular triple from all the others.
+
+## What could be learned from the notes?
+
+**Matching the underlying measurements mattered more than making the search exhaustive.** On three-factor effects defined by median signs, 20,480 randomized patients sufficed to recover almost all of the variation given the separate record. With confidence scores inferred from the notes, the same search recovered 39%. Mixing the confidence scores with an orthogonal matrix erased the gain even though all the information was still present.
+
+### Which contrasts did the model recover?
+
+Each entry below is the percentage reduction in centered squared effect error in 96 trials of size 20,480. The data-generating law may define its quantities differently from the reader. For example, shifting the thresholds moves the points at which any one measurement reverses the effect while leaving the trajectory summaries intact. Progression uses different summaries entirely.
+
+| How benefit varies | Hard decisions | Confidence scores | Predicted ranks | Rotated scores | Recorded signs |
+|---|---:|---:|---:|---:|---:|
+| One sign | 74.6 | 76.3 | 63.7 | 4.0 | 98.7 |
+| Two signs | 51.3 | 54.1 | 37.6 | −.1 | 97.4 |
+| Three signs | 35.6 | 39.2 | 21.9 | −.1 | 97.0 |
+| Shifted thresholds | 1.5 | 2.9 | 5.8 | −.1 | 2.4 |
+| Progression | 1.3 | 2.9 | 4.0 | −.2 | 1.8 |
+| Smooth transitions | 14.7 | 23.4 | 22.8 | −.6 | 30.6 |
+| Multiple products | 20.6 | 22.9 | 12.2 | −.3 | 53.8 |
+
+The scorer could also look up the correct three coordinates and compute the squared correlation of their product with the true difference, averaged equally over draws. For hard predictions this was .411, for the confidence scores .451 and for ranks .276. This measures the usefulness of a **particular representation and product** if exactly the right factors were known. The treatment model received none of those answers. The treatment gain above pools squared errors across draws, so larger contrasts get more weight. The two percentages are related but need not match.
+
+### What changed with sample size and signal?
+
+Here only the three matched signs matter. Each group has 24 draws per sample size. An amplitude of five points means that the contrast moves five points above or below a separate common effect. Missing signs contribute zero.
+
+| Amplitude in points | 4,096 patients, scores | 4,096, record | 20,480, scores | 20,480, record |
+|---|---:|---:|---:|---:|
+| 2–4 | −10.4% | −2.5% | −.4% | 28.2% |
+| 5 | −.3% | −1.0% | 21.8% | 94.4% |
+| 7–9.5 | 8.0% | 45.6% | 44.0% | 99.5% |
+| 12–15.5 | 22.7% | 99.1% | 41.6% | 99.7% |
+
+At five points and 20,480 patients, the true within-study standard deviation was 4.75. The estimates had standard deviation 2.01 from the note scores and 4.53 from the record. The corresponding patient-level errors were 4.23 and 1.22. Average-effect error was about .49 under either condition. Under an exactly zero effect at this size the note method produced a within-study standard deviation of .21 points across all strengths. It was .15 under a constant nonzero effect.
+
+For three signs at 20,480, across strengths, using the soft estimates instead of hard decisions reduced CATE RMSE by .19 points, with a paired resampling range of .14 to .24. The gain difference was 3.61 points, range 2.63 to 4.57. Adjusting for prognosis using the rank features improved CATE RMSE for soft estimates by another .056 points relative to their unadjusted version, range .022 to .095.
+
+### What happened to the arm predictions?
+
+The table uses the same adjusted score and risk regression on 20,480 patients. The reference uses the mean estimated effect for everyone. Arm prediction and grouped calibration errors pool both arms. Units are percentage points of binary risk.
+
+| Mechanisms | Contrast model | CATE | ATE | Arm predictions | Arm calibration |
+|---|---|---:|---:|---:|---:|
+| Zero or common | Reference | .62 | .62 | 8.27 | 2.53 |
+| | Confidence scores | .65 | .62 | 8.27 | 2.53 |
+| One, two or three signs | Reference | 8.52 | .66 | 9.29 | 2.67 |
+| | Confidence scores | 5.63 | .65 | 8.71 | 2.36 |
+| Four altered mechanisms | Reference | 7.16 | .62 | 9.00 | 2.54 |
+| | Confidence scores | 6.81 | .61 | 8.93 | 2.51 |
+
+This illustrates how a very precise average and satisfactory calibration in groups can occur alongside poor recovery of individual differences. The [experiment on rotating the measurements back](pfn_blind_recovery_2026-12-20.md) asks whether the coordinate system can be inferred from the patient vectors alone.
+
+## Comparison with the hybrid on identical trial draws
+
+The smaller comparison uses 12 draws at each size. There are 36 matched settings, 48 altered settings and 24 with zero or common effect. These are repeated responses on the same patients. At 20,480 patients we obtained the following errors in percentage points.
+
+| Representation | Mechanisms | Estimator | CATE | ATE | Arms | Arm calibration |
+|---|---|---|---:|---:|---:|---:|
+| Rank | Matched | Product search | 6.03 | .72 | 8.35 | 1.89 |
+| | | Hybrid | 5.75 | .67 | 6.49 | 1.27 |
+| | Altered | Product search | 6.05 | .63 | 8.36 | 1.97 |
+| | | Hybrid | 6.10 | .58 | 6.56 | 1.38 |
+| Confidence | Matched | Product search | 5.35 | .72 | 8.24 | 1.84 |
+| | | Hybrid | 5.49 | .66 | 7.00 | 1.20 |
+| | Altered | Product search | 5.99 | .62 | 8.35 | 1.96 |
+| | | Hybrid | 6.10 | .57 | 7.12 | 1.33 |
+
+For the three-way effect on confidence scores, the product search and hybrid recovered 33% and 30% in this smaller study. On ranks those values were 20% and 24%. Under a true zero effect, the corresponding spurious spreads were .07 and .16 points for confidence scores, .18 and .17 for ranks. At 4,096 participants the rank-based hybrid had lower individual-effect error for the matched cases, 6.68 versus 6.90. With confidence scores the product search had the lower error on those cases, 6.35 versus 6.52.
+
+**I would keep the hybrid for the full prediction task.** The exhaustive treatment search had an interesting edge for some individual contrasts. The hybrid was better at average effects, arm prediction and grouped arm calibration for both representations in each of the three mechanism groups at both sizes. Only the rank comparison uses identical input representations for every part of the two estimators. The product method also knows how randomization worked. Its performance here is specific to randomized studies.

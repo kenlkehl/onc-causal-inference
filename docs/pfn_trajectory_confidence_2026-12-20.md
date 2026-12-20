@@ -45,6 +45,27 @@ Use the [same 252 simulated studies](pfn_unseen_trajectories_2026-12-19.md) as f
 
 Add eight coordinates per supported measurement in each of four ways. Compare the centered percentile computed directly on the notes, the hard sign, the signed probability score and the expected centered percentile from all eight bins. Use the [two-clock sequence model](pfn_sequence_recovery_2026-12-20.md) as an equal-width reference and the original four population curve summaries as a smaller reference. The [comparison](../scripts/estimator_lab/trajectory_studies.py) checks the same patients, channel list and simulated observations, and reruns the two-clock reference for the level questions. Require agreement with its earlier scores within $10^{-7}$. The key comparisons are the signed score versus the hard sign and the expected percentile versus the direct percentile. A useful representation should improve treatment estimates as well as reconstructions.
 
+## How much of the independent record survived?
+
+**Knowing when to be uncertain improved the recovery of combinations.** For all six cancers, keeping the individual confidence score reduced squared error compared with using the average confidence for each predicted sign. The finding held for single coordinates, pairs and triples in both versions of the input.
+
+The following percentages give the reduction in squared error against predicting zero for the signed quantity. A negative percentage means the estimate was worse than abstaining. Each entry averages errors across the six cohorts before expressing the change as a percentage. The first row uses 3,072 distinct prediction patients and 648,608 measurable patient-coordinate combinations. Products and repeated measurements on those patients do not increase the number of independent patients.
+
+| Input | Signs multiplied | Direct | Hard | Fixed confidence | Individual confidence |
+|---|---:|---:|---:|---:|---:|
+| Available notes | 1 | 72.2 | 69.9 | 72.1 | 75.1 |
+| | 2 | 49.2 | 45.0 | 51.5 | 56.2 |
+| | 3 | 30.9 | 25.0 | 36.6 | 42.2 |
+| Half the dates kept on average | 1 | −20.4 | −15.6 | 21.7 | 26.9 |
+| | 2 | −62.9 | −60.8 | 5.2 | 7.4 |
+| | 3 | −80.3 | −80.5 | 1.4 | 1.7 |
+
+For predicting the centered **continuous percentile** of a measurement summary, taking it directly from the extracted readings did about as well as the network on full notes, with 87.3% versus 87.1% reductions in squared error. On the thinned histories the values were 4.9% and 36.6%, with the network ahead in all six cancers. The network trained for 18 epochs and selected the last epoch on the separate pancreatic cohort.
+
+The numerical probabilities still needed calibration. For products of three signs the slope of the true value on the soft prediction was 1.23 for the full record and .61 after thinning. The former predictions tended to be too close to zero and the latter too far from zero. In ten equal-width probability intervals, the root mean squared gap between predicted and observed frequencies on full records was 9.7 percentage points, about the same as for the fixed confidence predictions. It was 5.3 points after thinning, compared with 1.2 points for fixed confidence. Weak predictions concentrated near 50% can be well calibrated.
+
+These combinations are drawn from the same measurement summaries used for historical pretraining. They tell us how well the reader can reconstruct a measurement under a defined comparison. The treatment search has to discover which features matter from one outcome per patient, and its relevant histories can differ from the summaries used here.
+
 ## Reproduction
 
 Use the same note cache, paired data and historical tagger as in the [numeric pathway experiments](pfn_numeric_scale_2026-12-19.md). The treatment comparison needs the existing sequence experiment.
@@ -60,3 +81,34 @@ key=$("${run[@]}")
 "${run[@]}" --frozen "$key" --report
 python -m scripts.estimator_lab.trajectory_calibration "$d"
 ~~~
+
+## What happened on treatment prediction?
+
+**Confidence helped when the alternative was a yes-or-no classification. Keeping a continuous measure of the patient history helped more.** Soft signs reduced individual-effect and arm errors in all 18 cancer and outcome comparisons with hard decisions. Average-effect and calibration errors fell in 12 each. For a different question, using the network to predict the expected percentile instead of taking the percentile of the measured history, individual-effect error fell in eight and rose in ten.
+
+There are 84 simulated studies per endpoint. Entries give root mean square errors, pooling both arms equally for the last two columns. Binary errors are percentage points, continuous errors are noise standard deviations and RMST errors are percentages of the follow-up horizon. The two-clock control reproduced its prior scores exactly in all 36 checks.
+
+| Outcome | Added to the same 144 text features | CATE | ATE | Arms | Arm calibration |
+|---|---|---:|---:|---:|---:|
+| Binary | Four curve summaries | 6.42 | 2.30 | 8.82 | 2.52 |
+| | Eight features from two clocks | 6.11 | 2.20 | 8.79 | 2.50 |
+| | Hard signs | 6.57 | 2.22 | 9.35 | 2.64 |
+| | Individual confidence | 6.31 | 2.13 | 8.98 | 2.56 |
+| | Expected percentile | 5.97 | 1.98 | 8.22 | 2.26 |
+| | Direct percentile | 5.97 | 2.04 | 8.19 | 2.22 |
+| Continuous | Four curve summaries | .339 | .109 | .648 | .133 |
+| | Eight features from two clocks | .314 | .109 | .620 | .129 |
+| | Hard signs | .350 | .133 | .707 | .132 |
+| | Individual confidence | .326 | .117 | .658 | .121 |
+| | Expected percentile | .297 | .097 | .568 | .106 |
+| | Direct percentile | .299 | .097 | .569 | .108 |
+| RMST | Four curve summaries | 5.89 | 1.90 | 8.40 | 2.33 |
+| | Eight features from two clocks | 5.74 | 1.98 | 8.27 | 2.43 |
+| | Hard signs | 6.02 | 2.00 | 8.83 | 2.38 |
+| | Individual confidence | 5.78 | 2.05 | 8.37 | 2.39 |
+| | Expected percentile | 5.29 | 1.87 | 7.52 | 2.19 |
+| | Direct percentile | 5.29 | 1.88 | 7.53 | 2.14 |
+
+The direct percentiles improved CATE over four curve summaries in 17 of 18 comparisons, the mean effect in 14, both arms pooled in 18 and pooled calibration in 16. The reader reached very different conclusions depending on which histories mattered. With the direct percentiles the reductions in centered effect error for a level were 76%, 82% and 71%, and for two measurements interacting they were 42%, 51% and 41%. The corresponding figures for a three-way interaction were −.8%, −.2% and −1.0%. In the [separate randomized study](pfn_interactions_in_notes_2026-12-20.md) with effects that depended on precisely the **sign** of a summary, confidence scores had an advantage over expected ranks. No universal ordering of the representations follows.
+
+The close results for the two continuous options on the available histories do not settle how to handle incomplete records. The earlier reconstruction result on thinned histories favors estimating the expected percentile. That result has yet to be demonstrated on treatment error in new populations with similarly incomplete histories.
