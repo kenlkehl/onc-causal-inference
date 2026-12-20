@@ -6,7 +6,7 @@ December 20, 2026 · Exploratory transfer across synthetic cohorts
 
 A history model can look good when the simulator uses summaries similar to those the model computes. This comparison tests other functions of time and value on the [22 transfer cohorts](pfn_transporting_curves_2026-12-20.md). We will fit the same estimator for every study without telling it how a history matters. The 18,989 synthetic people in these cohorts were used in earlier cross-cohort comparisons. They were separate from training the readers and from the six [sequence development cohorts](pfn_sequence_recovery_2026-12-20.md).
 
-The main comparison is between **two four-coordinate representations per type of measurement**. One uses the estimated level, trend, curvature and scatter from the original population curves. One uses three principal components of the history on two clocks and short-term variability. Both use the same measurements, days, channel selection and text inputs. An additional reference omits these trajectory features. We will repeat the comparison for text alone and for text with a separate dated numeric record. The common features include the [full PFN numeric attention](pfn_numeric_scale_2026-12-19.md) in all settings. The expanded eight-coordinate representation is confined to the development study.
+The main comparison is between **two four-coordinate representations per type of measurement**. One uses the estimated level, trend, curvature and scatter from the original population curves. One uses three principal components of the history on two clocks and short-term variability. Both use the same measurements, days, channel selection and text inputs. An additional reference omits these trajectory features. We will repeat the comparison for text alone and for text with a separate dated numeric record. The common features include the [full PFN numeric attention](pfn_numeric_scale_2026-12-19.md) in all settings. The two-clock model with eight coordinates was evaluated separately in the development study.
 
 ## Simulations and interpretation
 
@@ -86,3 +86,52 @@ All 432 planned study fingerprints were distinct. Changing the treatment policy 
 | RMST | 16.5–88.3% | −10.3 to 10.6 points | 1.6–13.8 points |
 
 The ranges use the continuous noise scale and percentage of the RMST horizon. Benefit in this table means the signed contrast of treatment one minus zero. The average treatment probability ranged from .164 to .834. All 144 survival studies met the horizon support check. Half had independent censoring and half had censoring that depended on patient characteristics and treatment. Between 1.5% and 44.0% of outcomes ended early due to censoring. These checks describe the simulated designs, before assessing prediction accuracy.
+
+## Independent functions of time and value
+
+**The four population curve summaries transferred best among these choices.** On patients from a different cohort, adding these summaries reduced patient-effect error for all six cancers and all three outcomes, for text alone and for text with a dated numeric record. They also beat the four two-clock features on this measure in 15 of 18 comparisons for text and 17 of 18 for both sources. In each input setting the overall advantage persisted for all three outcomes after omitting any one cancer.
+
+The rows average 144 simulated conditions per outcome with equal weight for each condition. The 144 reuse patients, so they do not constitute 144 independent populations. CATE and ATE are root mean squared errors for patient and group effects. The two arm columns measure prediction error against each patient's true conditional mean under that arm. Calibration is the root mean squared difference of predicted and true means in groups ordered by predicted outcome within each arm and study, pooled over arms. Lower is better in each error column. Gain measures the percentage of effect variation recovered compared with giving everyone the same effect, after removing each study's mean error. Binary units are percentage points, continuous units are noise standard deviations and RMST units are percent of the horizon.
+
+| Outcome | Histories | CATE | ATE | Arm 0 | Arm 1 | Calibration | Gain |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Binary | Base | 7.20 | 3.13 | 10.69 | 10.92 | 3.22 | 3.8% |
+| | Two clocks | 6.77 | 3.04 | 9.88 | 10.07 | 3.39 | 16.1% |
+| | Population curves | 6.67 | 2.90 | 9.70 | 9.90 | 3.40 | 17.4% |
+| Continuous | Base | .423 | .231 | .820 | .796 | .200 | 21.0% |
+| | Two clocks | .361 | .169 | .687 | .672 | .165 | 35.9% |
+| | Population curves | .346 | .158 | .647 | .635 | .157 | 40.5% |
+| RMST | Base | 6.73 | 3.30 | 10.89 | 10.81 | 3.17 | 20.4% |
+| | Two clocks | 6.23 | 2.82 | 9.63 | 9.39 | 3.04 | 28.4% |
+| | Population curves | 6.07 | 2.82 | 9.35 | 9.11 | 3.05 | 33.1% |
+
+The table uses both sources. Each baseline includes the PFN's numeric pathway on notes and a separate learned representation of the dated record. Adding the four curve summaries to **text alone**, using only numbers inferred from the notes, reduced CATE error from 7.28 to 6.69, .426 to .362 and 6.78 to 6.08, respectively. The largest extra benefit of supplying the actual numeric record was in predicting outcomes under each arm.
+
+### What the averages conceal
+
+* **Binary risk calibration.** With both sources, grouped error increased from 3.37 to 3.47 points in arm zero and from 3.07 to 3.34 in arm one. This occurred despite lower individual error and pooled slopes closer to one. For example the arm-one slope moved from 1.11 to 1.09. The group averages can reveal local discrepancies hidden by a single pooled slope. The grouped score also depends on which patients get grouped together and how many there are in each group.
+* **Treatment selection.** With the population curves and both inputs, ATE error in the randomized cases was 1.81, .055 and 1.79, compared with 3.69, .217 and 3.57 under treatment selection. Adding curves improved those last three errors from 4.04, .322 and 4.33. The signed mean bias under selection increased in all three cases. Most of the error still differed across studies. A small overall signed bias gives limited reassurance about any one study.
+* **Interactions.** With both inputs, the percentage of variation recovered for the localized burden of a single measurement was 35%, 75% and 77%. For two measurements acting together it was −0.5%, 22.8% and 0.8%. For the three-way product it was −0.8%, −0.3% and −0.9%. The confidence in the overall improvement does not extend to these three-way effects.
+* **Invented differences.** In the 24 conditions per outcome with no variation in effect, the predicted patient differences nevertheless had root mean squared within-study standard deviations of 1.28, .032 and 1.19. For comparison, in the 120 heterogeneous settings the corresponding spreads were 2.85, .288 and 3.88, against actual spreads of 7.24, .437 and 7.20. In aggregate, useful prediction coexists with large unresolved individual variation.
+
+The evidence favors retaining the small curve summaries when response depends on the pre-treatment trajectory. The [broader study](pfn_transporting_curves_2026-12-20.md) asks how to weight them when the investigator has no indication which part of a record will matter.
+
+## What did modeling the distribution of readings add?
+
+All 432 comparisons had support for the selected follow-up. The 36 replays returned exactly the original scores. Our proposed correction for differences in measurement count had mixed results. Compared with the two-clock representation, it improved CATE error in eight of 18 cancer and outcome comparisons from notes and 11 of 18 with separate measurements. Compared with using the very same distributional features without correction, the correction improved arm error in **zero of 18** and **two of 18**, respectively. The small sample of patients at each visit, serial correlation and genuinely short-lived changes are possible reasons the working model failed.
+
+With the separate numeric record the **uncorrected** distributional summaries improved CATE in 12 of 18 comparisons, ATE in 14, arm prediction in 15 and grouped calibration in 14 compared with the original smooth curves. These are overall errors on the external patients.
+
+| Outcome | Four features per series | CATE | ATE | Arms | Calibration |
+|---|---|---:|---:|---:|---:|
+| Binary | Population curves | 6.67 | 2.90 | 9.80 | 3.40 |
+| | Distribution | 6.60 | 2.71 | 9.49 | 3.30 |
+| | Distribution with correction | 6.69 | 2.73 | 9.63 | 3.31 |
+| Continuous | Population curves | .346 | .158 | .641 | .157 |
+| | Distribution | .344 | .153 | .625 | .149 |
+| | Distribution with correction | .355 | .175 | .655 | .160 |
+| RMST | Population curves | 6.07 | 2.82 | 9.23 | 3.05 |
+| | Distribution | 5.91 | 2.54 | 9.00 | 2.85 |
+| | Distribution with correction | 6.11 | 2.70 | 9.27 | 2.90 |
+
+When the only measurements came from text, the uncorrected representation improved arm error in 14 comparisons and calibration in 13. For CATE and ATE the count was nine of 18 in each case. Even with separate measurements the distributional gains were modest. Switches between the three readers in this table matter less than whether a time-dependent signal is included in the first place. The [comparison with visit percentiles](pfn_visit_transfer_2026-12-20.md) tests whether a larger description of the fluctuations carries over across study designs.

@@ -101,3 +101,25 @@ forms=(--views view_linked_{pfn,masked,pfn_hidden,masked_hidden}+view_unlabeled_
 ~~~
 
 In a reproducibility check, regenerating the 128 tasks from scratch yielded identical patient rows, task definitions and target values to the earlier training file. The implementation file's fingerprint differed and was refreshed by rebuilding these data. The new input file for both readers has SHA-256 `c3854e98592e1f5e42a94c9fbca626530b83c6e73c710fda1504bd75e4e61756`.
+
+## What the PFN learned from paired histories
+
+**Giving the reader the number helped it predict the outcome under each treatment. The evidence for learning who benefits is much weaker.** When paired with the same local language features, the reader trained with numbers reduced arm error in all 18 comparisons of a cancer population and an endpoint. It reduced grouped arm calibration error in 16 and ATE error in 14. Its CATE error was lower in 12. Much of the CATE gain came from a better study average. The percentage of within-study effect variation recovered was 5.2% with either input for binary outcomes, 6.4% with either for continuous outcomes, and 6.2% with amounts against 6.3% with numbers masked for RMST.
+
+Here are root mean squared errors for the 30 conditions per endpoint. Binary outcomes use percentage points, continuous outcomes use noise standard deviations and RMST uses percent of the horizon. Arm error is against the two true conditional means. Calibration compares averages in groups defined by predicted outcome within each study and arm. Both columns pool the arms equally.
+
+| Outcome | Numeric features alongside local words | CATE | ATE | Arms | Calibration |
+|---|---|---:|---:|---:|---:|
+| Binary | Predicted summaries, masked | 8.12 | 2.72 | 16.92 | 3.56 |
+| | Predicted summaries, amounts | 8.07 | 2.59 | 14.18 | 3.07 |
+| | Internal coordinates, amounts | 8.17 | 2.77 | 15.96 | 5.06 |
+| Continuous | Predicted summaries, masked | .303 | .104 | .802 | .148 |
+| | Predicted summaries, amounts | .302 | .103 | .635 | .121 |
+| | Internal coordinates, amounts | .305 | .108 | .715 | .182 |
+| RMST | Predicted summaries, masked | 10.20 | 3.12 | 15.18 | 3.54 |
+| | Predicted summaries, amounts | 10.10 | 2.73 | 12.78 | 3.10 |
+| | Internal coordinates, amounts | 10.32 | 3.44 | 14.07 | 4.53 |
+
+Predictions of the 128 specific tasks also gave better arm prediction and calibration than the 128 internal features in all 18 comparisons. The network had access to the same observations in each case. The treatment estimator appears to benefit from an orientation in which individual coordinates have a common meaning across patients.
+
+**The other features matter.** After adding timing and co-occurrence, keeping the amounts improved all four error measures in all 18 comparisons against the same combination with masked numbers. Adding the separately learned trajectories to the amount model then reduced CATE error from 8.01 to 7.72, .290 to .267 and 9.55 to 8.75. In the studies driven by interacting laboratory measurements, the percentages of variation recovered rose from 0.9%, 0.8% and 4.3% to 23%, 47% and 49%. For the mixed three-factor mechanisms they remained near zero at −1.0%, 1.4% and 3.6%. This is a development finding on repeated records. A system that identifies which numbers belong together across visits deserves its own test on unfamiliar populations.
