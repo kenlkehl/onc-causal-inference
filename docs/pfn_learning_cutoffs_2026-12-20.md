@@ -46,3 +46,25 @@ key=$("${run[@]}")
 python -m scripts.estimator_lab.threshold_report "$d" --frozen "$key"
 python -m pytest -q tests/test_threshold_products.py
 ~~~
+
+## How much did uncertainty about the cutoffs matter?
+
+The wider search reduced patient effect error when the cutoffs were away from the median. At 20,480 study patients that error fell from 8.34 to 7.10 risk points. The paired change was −1.24 points with a 95% resampling range from −1.44 to −1.05. The reduction was smaller at 4,096 study patients, from 8.60 to 8.24, a change of −.36 with a range from −.63 to −.14. Each true cutoff was independently 10 to 28 percentile points above or below the median. The search used the quartiles, so it could approximate the true cutoffs without being given them.
+
+The numbers below are the percentages of patient-to-patient treatment variation recovered relative to a constant prediction. Each row uses the same 96 designs in every method.
+
+| Mechanism | 4,096 median | 4,096 three cutoffs | 20,480 median | 20,480 three cutoffs | 20,480 second fit |
+|---|---:|---:|---:|---:|---:|
+| One factor | 66.9 | 65.8 | 76.3 | 76.3 | 76.3 |
+| Two factors | 38.5 | 37.4 | 54.1 | 53.9 | 53.9 |
+| Three factors at the median | 16.5 | 13.9 | 39.2 | 38.7 | 38.7 |
+| Three shifted cutoffs | −.3 | 8.3 | 3.0 | 29.8 | 30.2 |
+| Three smooth changes | 1.2 | 2.4 | 23.5 | 33.8 | 34.4 |
+| Different summaries of time | −.4 | −.3 | 2.9 | 3.8 | 3.9 |
+| Two interacting terms | 2.1 | 1.4 | 22.9 | 21.9 | 30.3 |
+
+**Effect magnitude matters.** With 20,480 patients and shifted cutoffs, three-cutoff recovery was −.2%, 4.6%, 32.0% and 33.5% as the absolute effect coefficient increased from 2–4 to 5, 7–9.5 and 12–15.5 percentage points. That coefficient is the multiplier of a signed product. It is distinct from the study average. The pooled results weight large true differences heavily.
+
+For the shifted cutoffs at 20,480 patients, ATE error rose from .61 to .62 points, pooled arm error fell from 9.26 to 8.99 and arm calibration errors fell from 2.55 and 2.53 to 2.43 and 2.41. With no true effect the spurious spread of predictions fell from .21 to .14 points, and rose to .17 with a second pass. At the smaller sample size, searching over cutoffs cost .12 points of CATE error on the exact median products. The resampling range on the cost was .04 to .20. It cost .03 points at the larger size.
+
+A larger search is worth testing when the reader can already measure the quantities entering the effect. Even a search over nearly 45 million products gave little help when the model had the wrong summaries of time. The [linked-record experiment](pfn_linked_directions_2026-12-20.md) also finds little recovery when those quantities cannot be decoded accurately. These are favorable randomized examples under a relatively narrow set of treatment mechanisms. The evidence is insufficient to make this method a general treatment estimator.
