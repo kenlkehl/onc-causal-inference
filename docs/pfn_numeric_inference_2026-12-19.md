@@ -58,6 +58,14 @@ python -m scripts.estimator_lab.numeric_patient predict \
 
 Use `--endpoint continuous` for ordinary real-valued outcomes or `--endpoint rmst --horizon 730` for restricted mean time up to 730 time units. Add `--device cuda` for local GPU execution. Adjust `--patients` and `--block` to control the number of patients per group and the language encoder batch size. Include `--series-model research_models/learned_series` when every row also contains a `series` field. Specify `--order-repeats 4` for an optional analysis averaging the treatment estimator over four permutations. Its reported spread describes sensitivity to data order. It has no confidence-level interpretation. Predictions are written to a new file only.
 
+## Choosing a device
+
+To use GPU neural encoders with the study-specific language fit on CPU, pass `--device cuda --cpu-local`. The setting fixes the device used to learn and apply the study vocabulary projection. It preserves the number of candidate features and can be combined with any `--local-fit` setting. CPU memory use and runtime can increase. The output records `local_device` when the option is present. On CPU this setting leaves the computation unchanged.
+
+The treatment regressions still use the CPU. The shared neural readers, including the quantity model, continue to run on the requested device. They can themselves produce slightly different values across hardware or precision settings. Use identical code, model artifacts, processor settings and input ordering for a repeatable analysis. A fixed device alone cannot ensure individual predictions are robust.
+
+See the [paired device study](pfn_local_stability_2026-12-20.md) for the measured size of this effect and the implications for studies with few examples.
+
 ## Adding dates and repeated measurements
 
 Two optional settings retain up to four features each for 32 kinds of measurement. Choose one before comparing treatments.

@@ -61,6 +61,11 @@ def infer(a):
     model = numbers.attach(
         model, a.numbers, a.backbone, patients=a.patients, block=a.block
     )
+    host_local = getattr(a, "cpu_local", False)
+    if host_local:
+        from oci.representation_lab import host_local as local_device
+
+        model = local_device.attach(model, a.history)
     if a.series_model is not None:
         model = events.attach(model, a.series_model, device=a.device)
     if timed:
@@ -96,6 +101,8 @@ def infer(a):
         out["time_weight"] = prediction["time_weight"]
     if local is not None:
         out["local_support"] = prediction["local_support"]
+    if host_local:
+        out["local_device"] = "cpu"
     fields = ("mu0", "mu1", "cate")
     if "order_repeats" in prediction:
         fields += (
@@ -158,6 +165,11 @@ def options(solve):
     solve.add_argument("--endpoint", choices=ENDPOINTS, required=True)
     solve.add_argument("--horizon", type=float)
     solve.add_argument("--device", default="cpu")
+    solve.add_argument(
+        "--cpu-local",
+        action="store_true",
+        help="fit and apply the study-specific language projection on CPU while neural readers use --device",
+    )
     solve.add_argument("--embedded", type=int, default=0)
     solve.add_argument(
         "--order-repeats",

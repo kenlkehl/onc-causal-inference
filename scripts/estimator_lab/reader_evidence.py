@@ -88,6 +88,10 @@ EXTRA = {
         "support overall policy heterogeneity family law size site censor "
         "weights paired paired_policy paired_effect"
     ),
+    "blind/summary": (
+        "measurements recovery trials categories effects strength uncertainty "
+        "subgroups subgroup_inputs subgroup_policy subgroup_laws subgroup_cases subgroup_sites"
+    ),
     "local_stability/summary": "concentration coverage overall cohort law agreement rare",
     "reader_choice/summary": "weights setting policy law site pilots balanced",
     "jitter/summary": "overall cohort family law policy size omit events counts",
@@ -201,6 +205,8 @@ README = """# Synthetic reader study results
 The product_trials folder compares a broad randomized-trial search on anonymous signs with and without confidence, a learned rank, rotated signs and a measured reference. Values are in percentage points for errors, percentages for gain and fractions for the alignment scores. See pfn_interactions_in_notes_2026-12-20.md.
 
 The projection folder compares held-out calibrations of treatment effects against full and reduced-data hybrid fits. Tables keep the clinical replays and newly simulated populations separate. The measurements, data splits and controls are in pfn_calibrating_contrasts_2026-12-20.md.
+
+The blind folder contains reconstructions of mixed clinical measurements, the randomized trials with learned orientations and the large-effect subgroup comparisons. The measurement columns high and perfect count original features above .90 and .9999999 absolute correlation respectively. The table of resampling intervals uses Check minus the named comparison. See pfn_blind_recovery_2026-12-20.md.
 
 The selection_null tables describe the decomposition of false continuous treatment effects in the group_clinical panel. Rows describe a full simulated study, a method within a study or a group of patients. See pfn_spurious_effects_2026-12-20.md for measures and interpretation.
 

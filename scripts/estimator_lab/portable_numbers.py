@@ -76,6 +76,7 @@ def inference_sources():
         "representation_lab/curve_mixer",
         "representation_lab/time_blend",
         "representation_lab/local_support",
+        "representation_lab/host_local",
         "representation_lab/irregular_basis",
         "representation_lab/random_curves",
     ):

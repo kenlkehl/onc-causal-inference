@@ -55,6 +55,10 @@ The extra option fits both study models from a single reading of the notes. The 
 
 ## Stability in small studies
 
+To use GPU neural encoders with the study-specific language fit on CPU, pass `--device cuda --cpu-local`. The setting fixes the device used to learn and apply the study vocabulary projection. It preserves the number of candidate features and can be combined with any `--local-fit` setting. CPU memory use and runtime can increase. The output records `local_device` when the option is present. On CPU this setting leaves the computation unchanged.
+
+The treatment regressions still use the CPU. The shared neural readers, including the quantity model, continue to run on the requested device. They can themselves produce slightly different values across hardware or precision settings. Use identical code, model artifacts, processor settings and input ordering for a repeatable analysis. A fixed device alone cannot ensure individual predictions are robust.
+
 The study learns some of its language features again using the context patients' text. In a small study one person can account for most of the variation in a feature. This can make the predicted treatment effect depend on hardware or row order. Specify `--local-fit` to check the effect of changing the number of these features.
 
 | Setting | What happens to the study-specific language features |

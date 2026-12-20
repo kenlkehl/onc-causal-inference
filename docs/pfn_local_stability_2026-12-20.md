@@ -78,10 +78,10 @@ The first two numeric columns compare patient-level treatment estimates computed
 | Patients | Outcome | RMS change across devices | Largest change for one patient | CATE error | ATE error | Pooled arm error |
 |---:|---|---:|---:|---:|---:|---:|
 | 80 | Binary | .0007 → 0 | .02 → 0 | 9.20 → 9.19 | 3.63 → 3.63 | 22.51 → 24.63 |
-| | Continuous | .0001 → 0 | .001 → 0 | .333 → .332 | .121 → .120 | .868 → 1.103 |
+| | Continuous | .0001 → 0 | .001 → 0 | .332 → .332 | .121 → .120 | .868 → 1.103 |
 | | RMST | .012 → 0 | .18 → 0 | 11.19 → 11.27 | 5.29 → 5.41 | 20.20 → 21.52 |
 | 256 | Binary | .089 → .059 | .45 → .29 | 9.20 → 9.21 | 3.61 → 3.60 | 15.91 → 15.77 |
-| | Continuous | .004 → .001 | .034 → .012 | .330 → .330 | .113 → .115 | .623 → .617 |
+| | Continuous | .004 → .001 | .034 → .012 | .330 → .330 | .113 → .115 | .623 → .618 |
 | | RMST | 1.11 → .90 | 13.92 → 36.11 | 10.41 → 10.35 | 4.00 → 3.75 | 14.11 → 13.99 |
 | 1,024 | Binary | .606 → .605 | 10.56 → 10.70 | 8.66 → 8.62 | 2.66 → 2.66 | 12.25 → 12.21 |
 | | Continuous | .027 → .028 | .531 → .525 | .275 → .274 | .096 → .096 | .485 → .485 |
@@ -92,3 +92,13 @@ Small average changes can conceal much larger changes for individual patients. I
 In the six uncommon-response studies about 7.9% of new patients were in the affected group. Even with 1,024 context patients, the guard gave a binary CATE error within the group of 36.77 percentage points against an average true effect magnitude of 39.51. The corresponding errors and magnitudes were .839 versus 1.40 and 23.40 versus 33.13 for continuous outcomes and RMST.
 
 This study changes one source of instability in isolation. The large discrepancy in the introductory example was unusual among the 80-patient analyses here. The result is a reason to check sensitivity to how local features are fitted. It does not show that any of the four settings supports clinical decisions at these sample sizes.
+
+## Reusing the CPU fit with GPU neural encoders
+
+The [local study code](../oci/note_learning/study_space.py) calls a randomized low-rank principal component routine and then rotates the whitened coordinates. Giving CPU and GPU routines the same numerical seed does not require their random draws or linear algebra to agree. Repeating a fit on the same device checks a different property from agreement between devices.
+
+A [new option](../oci/representation_lab/host_local.py) keeps the original number of language features and uses the CPU for fitting and applying the local projection. To try it with the numeric reader, add `--device cuda --cpu-local` to the prediction command. The larger, shared text and number encoders still run on the GPU. The default remains to use the selected device for both steps.
+
+On the introductory example I exported the model, verified the checksums, used the same five prediction histories and ran the text trajectory option on the extracted package with deterministic PyTorch algorithms. With the full 64 local features the ATE was 1.9212 points on CPU, 8.9625 with GPU features and 1.8926 with the split. Against CPU, the maximum individual change fell from 7.09 to .033 points. The two repetitions of the split gave identical arm predictions. In a separate test the local coordinates matched exactly on all 85 histories, including the five new ones.
+
+To estimate the effect of this choice on accuracy, the original CPU and GPU columns of the six-population comparison already isolate this exact change of projection device. At 1,024 patients, replacing the GPU projection with the CPU one changed CATE error from 8.66 to 8.65, .276 to .275 and 8.57 to 8.60. The largest absolute change in average-effect error over the three study sizes was .0161 binary points, .00067 noise units and .0632% of the restriction horizon. The corresponding changes in pooled arm error were at most .065, .0061 and .161. Individual populations could move more. None of these results tests the stability of refitting on a new sample. Keep the local device fixed when comparing runs and check sensitivity before interpreting individual results.
