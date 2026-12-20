@@ -73,8 +73,10 @@ Use the development study conditions without any selection based on measurement 
 
 ~~~bash
 dest=lab/reader_work/temporal_sources
-run=(python -m scripts.estimator_lab.temporal_sources "$dest")
+run=(python -m scripts.estimator_lab.temporal_device "$dest")
 key=$("${run[@]}")
 "${run[@]}" --frozen "$key" --indices {0..5}
 "${run[@]}" --frozen "$key" --report
 ~~~
+
+The [numerical driver](../scripts/estimator_lab/temporal_device.py) holds the patient and reader selection fixed. It uses the [tensor implementation of the arm fits](pfn_arm_solver_2026-12-20.md) and requires an original CPU comparison for each of the seven representations. Controls cover all three outcomes and both assignment rules on the first trajectory question. The report requires agreement of every error and calibration statistic within 0.0000001.
