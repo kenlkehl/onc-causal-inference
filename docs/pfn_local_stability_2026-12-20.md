@@ -68,3 +68,27 @@ key=$("${run[@]}")
 "${run[@]}" --frozen "$key" --indices {0..5}
 "${run[@]}" --frozen "$key" --report
 ~~~
+
+## What the six populations showed
+
+**Removing highly concentrated coordinates made some predictions more reproducible. It was not a reliable fix.** All 324 combinations of cohort, sample size, mechanism and outcome were supported. At 80 patients the guard discarded every one of the 64 fitted directions in all twelve cohort and device combinations. The median fraction of variance lost by removing the most influential person was 98.8% across these fits. At 256 patients the guard retained a median of seven directions. At 1,024 patients it retained 31. At 4,096 it retained all 64 in the six archived GPU fits.
+
+The first two numeric columns compare patient-level treatment estimates computed from the two projections. The final columns compare each estimate against its simulated answer. Scores against truth are arithmetic averages of the separate CPU and GPU root mean squared errors. Each device fitted each of 36 studies in a row. Binary errors are risk points, continuous errors are in noise standard deviations and survival errors are in percent of the restriction horizon. Arrows compare the original local fit with the guard.
+
+| Patients | Outcome | RMS change across devices | Largest change for one patient | CATE error | ATE error | Pooled arm error |
+|---:|---|---:|---:|---:|---:|---:|
+| 80 | Binary | .0007 → 0 | .02 → 0 | 9.20 → 9.19 | 3.63 → 3.63 | 22.51 → 24.63 |
+| | Continuous | .0001 → 0 | .001 → 0 | .333 → .332 | .121 → .120 | .868 → 1.103 |
+| | RMST | .012 → 0 | .18 → 0 | 11.19 → 11.27 | 5.29 → 5.41 | 20.20 → 21.52 |
+| 256 | Binary | .089 → .059 | .45 → .29 | 9.20 → 9.21 | 3.61 → 3.60 | 15.91 → 15.77 |
+| | Continuous | .004 → .001 | .034 → .012 | .330 → .330 | .113 → .115 | .623 → .617 |
+| | RMST | 1.11 → .90 | 13.92 → 36.11 | 10.41 → 10.35 | 4.00 → 3.75 | 14.11 → 13.99 |
+| 1,024 | Binary | .606 → .605 | 10.56 → 10.70 | 8.66 → 8.62 | 2.66 → 2.66 | 12.25 → 12.21 |
+| | Continuous | .027 → .028 | .531 → .525 | .275 → .274 | .096 → .096 | .485 → .485 |
+| | RMST | 1.01 → .85 | 21.58 → 21.37 | 8.58 → 8.56 | 2.83 → 2.82 | 10.26 → 10.24 |
+
+Small average changes can conceal much larger changes for individual patients. In the 256-patient survival studies the guard improved RMS agreement while increasing the largest discrepancy. The compact fit still showed differences as large as 39.41 points for RMST with 1,024 patients. Discarding the local block makes this particular comparison identical by construction. At 1,024 patients that option increased CATE error to 8.81, .285 and 8.73. Grouped arm calibration with the guard changed from 3.82 to 3.78, .105 to .105 and 3.28 to 3.31 at the same size.
+
+In the six uncommon-response studies about 7.9% of new patients were in the affected group. Even with 1,024 context patients, the guard gave a binary CATE error within the group of 36.77 percentage points against an average true effect magnitude of 39.51. The corresponding errors and magnitudes were .839 versus 1.40 and 23.40 versus 33.13 for continuous outcomes and RMST.
+
+This study changes one source of instability in isolation. The large discrepancy in the introductory example was unusual among the 80-patient analyses here. The result is a reason to check sensitivity to how local features are fitted. It does not show that any of the four settings supports clinical decisions at these sample sizes.
