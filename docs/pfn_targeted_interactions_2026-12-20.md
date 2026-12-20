@@ -57,3 +57,21 @@ Blockwise matrix multiplications accumulate each product’s evidence, forecast 
 The [tests](../tests/test_contrast_search.py) compare against enumerating every alternative on small inputs, including every prior scale, sign reversal, ties, changing the query set and constant features. A deterministic test recovers a known three-way term while preserving an independent effect. The end-to-end examples check the original hybrid is reproduced and both arm predictions remain valid for binary, continuous and restricted-time responses. These are software checks.
 
 Use the unchanged hybrid as the reference. The primary comparison is the full weighted correction. Also examine a half correction, a replacement using just the product estimates centered around the context mean benefit, and a constant benefit equal to that mean. Report CATE, ATE, centered variation, arm errors and grouped arm calibration. Keep truly constant, abruptly varying and smooth treatment effects separate. Compare selected and randomized assignments and under both explicit measurements and mixed vectors. Evaluate the procedure on development populations independently of the fixed kidney and melanoma reader study.
+
+## Matched evaluation plan
+
+Use the populations and cases from the [within-study projection experiment](pfn_calibrating_contrasts_2026-12-20.md). These cases give both procedures identical context size, patient ordering, measurements, treatments, follow-up and scoring targets. This is an exploratory replay. Each of the six clinical cohorts has two families of mechanisms with 8 settings each, three outcomes and two assignment policies. Each of the 24 generated populations has 6 mechanisms, three outcomes and two assignment policies. The comparisons cover 1,440 conditions before follow-up checks. Each is run on two representations.
+
+The [scorer](../scripts/estimator_lab/contrast_study.py) verifies the original study checksum and compares every hybrid score to the independently generated reference. It reports sensitivity of differences to resampling populations within family and sample size, with both methods contributing the same studies. A software pilot reproduced both reference representations in one clinical and one synthetic case. The full analysis requires the completed projection study.
+
+~~~bash
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+out=lab/reader_work/interaction_update
+run=(python -m scripts.estimator_lab.contrast_study "$out")
+key=$("${run[@]}")
+"${run[@]}" --frozen "$key" --panel clinical --indices {0..5}
+"${run[@]}" --frozen "$key" --panel new --indices {0..23}
+"${run[@]}" --frozen "$key" --report
+~~~
+
+The protocol checksum on the research checkout was `f78729a84865ecf9de54a8ff6560eb3e91be0c2159cf7dc63c559fe843cb2286`.
