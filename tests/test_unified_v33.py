@@ -608,3 +608,52 @@ def test_v33_high_dim_200_noise_probe_and_core_equivariances() -> None:
     ):
         res = fn(est, seed=0)
         assert res.passed, f"V3.3 probe {res.name} FAILED: {res.details}"
+
+
+# ---------------------------------------------------------------------------
+# 10. Parallel Outer-Fold Execution (n_fold_jobs=5 default) Bit-for-Bit Exactness
+# ---------------------------------------------------------------------------
+
+
+def test_v33_parallel_fold_jobs_bit_for_bit_exact() -> None:
+    """Default n_fold_jobs=5 matches n_fold_jobs=1 bit-for-bit on binary, continuous & RMST."""
+    est_par = UnifiedCausalPipelineV33(use_neural_text=False, use_neural_numeric=False)
+    est_seq = UnifiedCausalPipelineV33(use_neural_text=False, use_neural_numeric=False, n_fold_jobs=1)
+    assert est_par.n_fold_jobs == 5
+    assert est_seq.n_fold_jobs == 1
+
+    rng = np.random.default_rng(2026)
+    n_c, n_q = 180, 32
+    X = rng.normal(size=(n_c + n_q, 6))
+    p_a = 1.0 / (1.0 + np.exp(-(0.5 * X[:, 0] - 0.4 * X[:, 1])))
+    A = (rng.random(n_c) < p_a[:n_c]).astype(np.int8)
+
+    y_cont = 1.0 + 0.8 * X[:n_c, 0] + A * (0.4 + 0.6 * X[:n_c, 1]) + rng.normal(0.0, 0.5, size=n_c)
+    st_cont = FactualStudy("par_cont", "continuous", "tabular_only", A, y_cont, n_q, X[:n_c], X[n_c:])
+
+    p_y = 1.0 / (1.0 + np.exp(-(-0.2 + 0.7 * X[:n_c, 0] + A * (0.5 + 0.5 * X[:n_c, 1]))))
+    y_bin = (rng.random(n_c) < p_y).astype(np.float64)
+    st_bin = FactualStudy("par_bin", "binary", "tabular_only", A, y_bin, n_q, X[:n_c], X[n_c:])
+
+    t_ev = rng.exponential(scale=np.exp(5.3 - 0.3 * X[:n_c, 0] + 0.25 * A))
+    t_ce = rng.exponential(scale=450.0, size=n_c)
+    t_obs = np.minimum(np.minimum(t_ev, t_ce), 365.0)
+    ev_ind = ((t_ev <= t_ce) & (t_ev < 365.0)).astype(np.int8)
+    st_rmst = FactualStudy(
+        "par_rmst", "rmst", "tabular_only", A, t_obs, n_q, X[:n_c], X[n_c:],
+        event_time_ctx=t_obs, event_indicator_ctx=ev_ind, rmst_horizon=365.0,
+    )
+
+    for st in (st_cont, st_bin, st_rmst):
+        p_seq = est_seq.fit_predict(st, seed=0)
+        p_par = est_par.fit_predict(st, seed=0)
+        p_seq.validate(n_q, st.outcome_type, horizon=st.rmst_horizon)
+        p_par.validate(n_q, st.outcome_type, horizon=st.rmst_horizon)
+        assert p_seq.extra["fold_parallel_backend"] == "sequential"
+        assert p_par.extra["n_fold_jobs"] == 5
+        assert p_par.extra["fold_parallel_backend"] in ("process_spawn", "thread_fallback")
+        for fld in ("mu0", "mu1", "cate", "propensity_q"):
+            diff = float(np.max(np.abs(getattr(p_par, fld) - getattr(p_seq, fld))))
+            assert diff == 0.0, f"{st.study_id} {fld} parallel vs sequential drift: {diff}"
+        for fld in ("ate", "ate_se", "ate_ci_low", "ate_ci_high"):
+            assert getattr(p_par, fld) == getattr(p_seq, fld), f"{st.study_id} {fld} drift"

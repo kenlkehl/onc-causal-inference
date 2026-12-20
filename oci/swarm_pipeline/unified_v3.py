@@ -45,9 +45,12 @@ importing shared factual contracts solely from ``oci.swarm_pipeline.schema``
 """
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass, field
 import hashlib
 import math
+import multiprocessing as mp
+import os
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 import warnings
@@ -5952,6 +5955,83 @@ def _fit_outer_fold_universe(
     )
 
 
+_ORIG_FIT_OUTER_FOLD_UNIVERSE = _fit_outer_fold_universe
+
+
+def _init_outer_fold_worker() -> None:
+    """Pin single-threaded BLAS/OpenMP/PyTorch inside spawned outer-fold workers."""
+    for env_k in (
+        "OPENBLAS_NUM_THREADS",
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "VECLIB_MAXIMUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+    ):
+        os.environ[env_k] = "1"
+    try:
+        import torch as _torch_w
+
+        _torch_w.set_num_threads(1)
+    except Exception:
+        pass
+    try:
+        from threadpoolctl import threadpool_limits as _tp_limits
+
+        _tp_limits(limits=1)
+    except Exception:
+        pass
+
+
+def _run_outer_fold_worker(fold_kwargs: dict[str, Any]) -> _OuterFoldResult:
+    """Top-level picklable entrypoint executing one hermetically sealed outer fold."""
+    return _ORIG_FIT_OUTER_FOLD_UNIVERSE(**fold_kwargs)
+
+
+def _execute_outer_fold_universes(
+    fold_kwargs_list: list[dict[str, Any]],
+    *,
+    n_fold_jobs: int,
+) -> tuple[list[_OuterFoldResult], str]:
+    """Execute independent outer folds sequentially or in parallel with exact fold ordering."""
+    K = len(fold_kwargs_list)
+    eff_jobs = max(1, min(int(n_fold_jobs), K))
+    if eff_jobs <= 1 or _fit_outer_fold_universe is not _ORIG_FIT_OUTER_FOLD_UNIVERSE:
+        return [_fit_outer_fold_universe(**kw) for kw in fold_kwargs_list], "sequential"
+
+    thread_env_keys = (
+        "OPENBLAS_NUM_THREADS",
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "VECLIB_MAXIMUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+    )
+    saved_env = {k: os.environ.get(k) for k in thread_env_keys}
+    try:
+        for k in thread_env_keys:
+            os.environ[k] = "1"
+        ctx = mp.get_context("spawn")
+        with ProcessPoolExecutor(
+            max_workers=eff_jobs,
+            mp_context=ctx,
+            initializer=_init_outer_fold_worker,
+        ) as pool:
+            results = list(pool.map(_run_outer_fold_worker, fold_kwargs_list))
+        return results, "process_spawn"
+    except (OSError, PermissionError, RuntimeError):
+        try:
+            with ThreadPoolExecutor(max_workers=eff_jobs) as tpool:
+                results = list(tpool.map(_run_outer_fold_worker, fold_kwargs_list))
+            return results, "thread_fallback"
+        except Exception:
+            return [_fit_outer_fold_universe(**kw) for kw in fold_kwargs_list], "sequential"
+    finally:
+        for k, prev in saved_env.items():
+            if prev is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = prev
+
+
 # ---------------------------------------------------------------------------
 # 10. Base Outside-In Engine & Public Estimators
 # ---------------------------------------------------------------------------
@@ -6005,6 +6085,7 @@ class _OutsideInCausalPipelineBase:
         rmst_n_bins: int = 32,
         cf_trees: int = 100,
         oof_select_z_margin: float = 0.75,
+        n_fold_jobs: int = 1,
     ) -> None:
         self.n_folds = max(2, int(n_folds))
         self.use_neural_text = bool(use_neural_text)
@@ -6013,6 +6094,7 @@ class _OutsideInCausalPipelineBase:
         self.rmst_n_bins = max(8, int(rmst_n_bins))
         self.cf_trees = max(40, int(cf_trees))
         self.oof_select_z_margin = float(oof_select_z_margin)
+        self.n_fold_jobs = max(1, int(n_fold_jobs))
         self._cached_embedder: Any | None = None
 
     def _resolve_note_embedder_with_provenance(self, study: FactualStudy) -> _NeuralResolution:
@@ -6415,6 +6497,8 @@ class _OutsideInCausalPipelineBase:
         fold_num_cols: list[int] = []
         X_bal_ctx = study.X_manual_ctx
 
+        fold_meta: list[tuple[int, np.ndarray, _BlockBundle]] = []
+        fold_kwargs_list: list[dict[str, Any]] = []
         for k in range(K):
             tr = np.where(folds != k)[0]
             va = np.where(folds == k)[0]
@@ -6448,29 +6532,38 @@ class _OutsideInCausalPipelineBase:
                 fold_num_covs.append(float(fn_res.mean_coverage))
                 fold_num_cols.append(int(fn_res.Z_tr.shape[1]))
 
-            # Hermetically sealed outer-fold call: Y_ctx[va] and A_ctx[va] are NOT PASSED!
-            fk = _fit_outer_fold_universe(
-                fold_k=k,
-                bf_tr=bf_tr,
-                bf_va=bf_va,
-                bf_q=bf_q,
-                A_tr_int=a_int[tr],
-                Y_tr_raw=y_raw[tr],
-                t_tr_norm=t_norm_ctx[tr] if t_norm_ctx is not None else None,
-                ev_tr=ev_ctx[tr] if ev_ctx is not None else None,
-                outcome_type=ot,
-                mode=self._mode,
-                alpha_grid=self._alpha_grid,
-                rmst_n_bins=self.rmst_n_bins,
-                cf_trees=self.cf_trees,
-                seed=seed,
-                continuous_midpoint_recal=self._continuous_midpoint_recal,
-                exact_unrounded_rmst_edges=self._v32_hardened,
-                nonneg_linear_recal=self._v32_hardened,
-                tr_only_het_activation=self._v32_hardened,
-                v33_deep=self._v33_deep,
+            # Hermetically sealed outer-fold kwargs: Y_ctx[va] and A_ctx[va] are NOT PASSED!
+            fold_meta.append((k, va, bf_va))
+            fold_kwargs_list.append(
+                {
+                    "fold_k": k,
+                    "bf_tr": bf_tr,
+                    "bf_va": bf_va,
+                    "bf_q": bf_q,
+                    "A_tr_int": a_int[tr],
+                    "Y_tr_raw": y_raw[tr],
+                    "t_tr_norm": t_norm_ctx[tr] if t_norm_ctx is not None else None,
+                    "ev_tr": ev_ctx[tr] if ev_ctx is not None else None,
+                    "outcome_type": ot,
+                    "mode": self._mode,
+                    "alpha_grid": self._alpha_grid,
+                    "rmst_n_bins": self.rmst_n_bins,
+                    "cf_trees": self.cf_trees,
+                    "seed": seed,
+                    "continuous_midpoint_recal": self._continuous_midpoint_recal,
+                    "exact_unrounded_rmst_edges": self._v32_hardened,
+                    "nonneg_linear_recal": self._v32_hardened,
+                    "tr_only_het_activation": self._v32_hardened,
+                    "v33_deep": self._v33_deep,
+                }
             )
 
+        fold_results, fold_parallel_backend = _execute_outer_fold_universes(
+            fold_kwargs_list,
+            n_fold_jobs=int(getattr(self, "n_fold_jobs", 1)),
+        )
+
+        for (k, va, bf_va), fk in zip(fold_meta, fold_results, strict=True):
             e_oof[va], e_qf[k] = fk.e_va, fk.e_q
             mu0_oof[va], mu0_qf[k] = fk.mu0_va, fk.mu0_q
             mu1_oof[va], mu1_qf[k] = fk.mu1_va, fk.mu1_q
@@ -6612,6 +6705,8 @@ class _OutsideInCausalPipelineBase:
             bal_diag = _compute_full_adjustment_balance_diagnostics(Z_adj_diag, adj_names, A, e_oof)
             v33_extra = {
                 "exclude_cadence": excl_cad,
+                "n_fold_jobs": int(getattr(self, "n_fold_jobs", 1)),
+                "fold_parallel_backend": fold_parallel_backend,
                 "point_estimate_withheld": False,
                 "ate_bound_low": None,
                 "ate_bound_high": None,
@@ -7017,6 +7112,7 @@ class UnifiedCausalPipelineV33(UnifiedCausalPipelineV32):
         cate_gate_bonferroni: int = 1,
         numeric_embedder: Any | None = None,
         exclude_cadence: bool = False,
+        n_fold_jobs: int = 5,
     ) -> None:
         super().__init__(
             n_folds=n_folds,
@@ -7034,6 +7130,7 @@ class UnifiedCausalPipelineV33(UnifiedCausalPipelineV32):
             numeric_embedder=numeric_embedder,
         )
         self.exclude_cadence = bool(exclude_cadence)
+        self.n_fold_jobs = max(1, int(n_fold_jobs))
 
 
 __all__ = [
