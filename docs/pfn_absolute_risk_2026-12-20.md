@@ -74,3 +74,71 @@ for panel in formula clinical; do
     "${task[@]}" --frozen "$digest" --report "$d/summary"
 done
 ~~~
+
+## Direct measurement results
+
+The main proposal to replace the estimated risk relationship while retaining the residual **did not consistently improve treatment prediction**. The equal blend of that proposal and the original hybrid gave a modest gain. The overall CATE error reduction for the blend ranged from 0.094 to 0.136 percentage points after omitting each of the 20 populations in turn. The full replacement improved on the reference in only three of those omissions. The comparison of the blend is secondary.
+
+Errors below are in percentage points. Each entry combines 1,080 conditions. We pool the two arm errors using squared differences from the true risk for each patient. Calibration errors use groups defined by predicted risk within each arm.
+
+| Estimate | CATE | ATE | Arm error | Calibration 0 | Calibration 1 | Variation recovered |
+|---|---:|---:|---:|---:|---:|---:|
+| Unadjusted arm means | 11.40 | 7.89 | 20.84 | 4.26 | 4.26 | 0% |
+| Estimated common difference | 8.59 | 2.49 | 5.96 | 4.13 | 3.60 | 0% |
+| Original hybrid | 5.24 | 2.42 | 4.85 | 3.33 | 2.88 | 68.1% |
+| Apply bounds alone | 5.24 | 2.42 | 4.85 | 3.33 | 2.88 | 68.1% |
+| Learned risk relationship alone | 7.60 | 2.47 | 5.57 | 3.45 | 3.12 | 23.7% |
+| Replace relationship and keep residual | 5.27 | 2.42 | 4.86 | 3.32 | 2.91 | 67.6% |
+| Equal blend with original | 5.12 | 2.42 | 4.82 | 3.28 | 2.84 | 69.9% |
+
+The blend reduced CATE error from 5.04 to 4.91 under randomized treatment and from 5.43 to 5.32 under clinical selection. ATE errors were nearly identical. The difference between treatment policies was much larger than any difference in ATE between these methods.
+
+### Which assumptions paid off?
+
+The model had to infer the relationship between benefit and background risk from one assigned treatment and one observed binary response per patient. The simulator knows which relationship applies. This table groups results by the true relationship once estimation is complete. Each row covers 120 settings and reports CATE error.
+
+| Treatment mechanism | Original | Risk relationship alone | Replace and keep residual | Equal blend |
+|---|---:|---:|---:|---:|
+| No effect | 1.94 | 1.95 | 1.99 | 1.95 |
+| Common risk difference | 3.74 | 2.54 | 3.06 | 3.21 |
+| Common odds ratio | 2.78 | 3.03 | 3.15 | 2.88 |
+| Common event risk ratio | 4.90 | 3.12 | 3.76 | 4.06 |
+| Common non-event risk ratio | 4.68 | 3.27 | 3.75 | 4.03 |
+| Step at a risk threshold | 8.20 | 10.76 | 9.39 | 8.51 |
+| Separate single modifier | 5.46 | 12.33 | 5.58 | 5.48 |
+| Separate pair | 5.97 | 10.91 | 6.00 | 5.96 |
+| Separate triple | 6.55 | 9.63 | 6.57 | 6.54 |
+
+It is possible to improve performance under a stable risk ratio without discarding all effects that depend on other features. A restricted risk model can also systematically erase a genuine abrupt change. At 16,384 patients the blend gave CATE errors of 2.41 points for common risk ratios and 5.93 for thresholds, compared with 2.98 and 5.02 for the original. More data exposed the wrong shape particularly clearly.
+
+For interpretation, a baseline predictor can matter for absolute benefit through the level of risk. It need not modify a log odds coefficient. The [interaction audit](pfn_effect_order_2026-12-20.md) quantifies how a relative-scale assumption can even add higher-order interactions to the absolute contrast.
+
+## What happened with the clinical notes
+
+The 216 new binary studies showed the same tradeoff. The original model sometimes overestimated differences in benefit when the treatment had a common risk ratio. Enforcing a smoother relationship helped in those cases. It could erase a real change in benefit at a particular baseline risk.
+
+With the 144-feature reader pretrained on historical treatment outcomes, each row pools 24 settings. Numbers are patient effect RMSEs in percentage points.
+
+| Treatment mechanism | Original | Risk relationship alone | Replace and keep residual | Equal blend |
+|---|---:|---:|---:|---:|
+| No effect | 1.17 | .92 | 1.11 | 1.13 |
+| Common risk difference | 3.11 | 1.61 | 2.30 | 2.58 |
+| Common odds ratio | 2.55 | 2.65 | 2.61 | 2.53 |
+| Common event risk ratio | 4.13 | 2.66 | 2.91 | 3.31 |
+| Common non-event risk ratio | 4.22 | 2.23 | 3.35 | 3.62 |
+| Step at a risk threshold | 6.82 | 10.11 | 8.99 | 7.61 |
+| Separate single modifier | 4.03 | 10.76 | 4.19 | 4.07 |
+| Separate pair | 5.38 | 7.51 | 5.39 | 5.37 |
+| Separate triple | 5.98 | 6.42 | 5.99 | 5.97 |
+
+Across all mechanisms, replacing the risk relationship and keeping the residual raised CATE error from 4.47 to 4.67. It also raised error on every other input representation. The blend was more forgiving. The following table compares the original with the equal blend. Calibration uses decile groups of each arm's predictions, keeping ties together. These are errors against the simulation means, under each arm. None of those means was available during fitting.
+
+| Features | CATE | ATE | Arm error | Calibration in control | Calibration in treatment | Variation recovered |
+|---|---:|---:|---:|---:|---:|---:|
+| Distinctive phrases, visits, trajectories and both word-count models | 5.10 → 5.07 | 1.55 → 1.54 | 7.88 → 7.87 | 2.77 → 2.74 | 3.10 → 3.06 | 51.7 → 52.4% |
+| Text with historical treatment supervision | 4.47 → 4.44 | 1.52 → 1.51 | 5.17 → 5.16 | 2.44 → 2.39 | 2.70 → 2.69 | 63.9 → 64.4% |
+| All documented variables | 4.03 → 4.02 | 1.49 → 1.49 | 4.00 → 3.99 | 2.19 → 2.14 | 2.36 → 2.35 | 71.3 → 71.6% |
+
+Omitting one cancer population at a time, the change in CATE error for the historical reader ranged from about −.08 to zero points. With all documented variables, the range was −.09 to +.02. Correlated expressions alone recovered 54.7% with the original estimator, compared with 19.0% using local distinctive phrases alone. These studies deliberately selected binary factors, many of which are expressed clearly in text. This is a particularly favorable setting for the word-occurrence method.
+
+**Recommendation.** Keep structural roles and absolute benefit separate in the interpretation. A prognosis variable may be valuable for predicting absolute benefit under a common relative effect. An extra fit enforcing smoothness offers little overall advantage here, and its cost depends on how often the real effect has a sharp threshold. I would report the fitted relationship as a sensitivity analysis and leave the original estimator in place.
