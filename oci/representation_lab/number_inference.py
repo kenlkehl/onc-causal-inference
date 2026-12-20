@@ -169,7 +169,7 @@ class NumericReader:
         return next(self.pooling.parameters()).device
 
     @torch.inference_mode()
-    def transform(self, docs, codec):
+    def transform(self, docs, codec, *, capture=None):
         docs.validate()
         present = np.flatnonzero(np.diff(docs.patient) > 0)
         columns = len(self.axes.singular)
@@ -190,6 +190,8 @@ class NumericReader:
                 mentions += len(data.values)
                 state = self.pooling(data).float().cpu().numpy()
                 out[idx] = self.axes.transform(state)
+                if capture is not None:
+                    capture(idx, data)
         if not np.isfinite(out[present]).all():
             raise ValueError("invalid numeric representation")
         return out, {
@@ -207,6 +209,7 @@ class NumericReader:
 class JoinedReader:
     history: LearnedReader
     numbers: NumericReader
+    timeline: object | None = None
 
     def read(self, context, query):
         """Fit the local word transformation on the study only."""
@@ -214,9 +217,20 @@ class JoinedReader:
         test = self.history.encode(ordered(query))
         frozen, left = self.history.fit_context(ctx)
         right = frozen.transform(test)
-        extra, used = self.numbers.transform(ctx, self.history.tokenizer)
-        other, applied = self.numbers.transform(test, self.history.tokenizer)
         info = frozen.diagnostics()
+        codec = self.history.tokenizer
+        if self.timeline is None:
+            extra, used = self.numbers.transform(ctx, codec)
+            other, applied = self.numbers.transform(test, codec)
+        else:
+            # Each study gets fresh state. Use the same language-model pass for
+            # the amount attention and the optional measurement histories.
+            trace = self.timeline(ctx.n, test.n)
+            extra, used = self.numbers.transform(ctx, codec, capture=trace.context)
+            other, applied = self.numbers.transform(test, codec, capture=trace.query)
+            z, info["time_features"] = trace.finish()
+            extra = np.column_stack([extra, z[: ctx.n]])
+            other = np.column_stack([other, z[ctx.n :]])
         info.update(
             reader="history_and_amounts",
             numeric_context=used,

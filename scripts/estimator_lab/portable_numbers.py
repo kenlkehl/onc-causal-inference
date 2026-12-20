@@ -72,6 +72,9 @@ def inference_sources():
         "longitudinal/note_types",
         "longitudinal/note_numbers",
         "representation_lab/number_inference",
+        "representation_lab/study_time",
+        "representation_lab/irregular_basis",
+        "representation_lab/random_curves",
     ):
         files["oci/" + src + ".py"] = (base / (src + ".py")).read_bytes()
     files["oci/longitudinal/events.py"] = (
@@ -131,6 +134,9 @@ from oci.models.htr_number_summary import ChunkNumberSummary
 """
         + declaration(reads / "readers.py", "Config", "times", "PFNReader")
     ).encode()
+    files["oci/representation_lab/pairing.py"] = (
+        "from torch import nn\n\n" + declaration(reads / "pairing.py", "Tagger")
+    ).encode()
     files["run_numbers.py"] = Path(__file__).with_name("numeric_driver.py").read_bytes()
     for name, body in files.items():
         compile(body, name, "exec")
@@ -147,7 +153,9 @@ def checked(folder, files, expected):
         yield name, data
 
 
-def export(out, numbers, *, history=MODEL / "learned_history_large", backbone=None):
+def export(
+    out, numbers, *, history=MODEL / "learned_history_large", backbone=None, tagger=None
+):
     files = dict(portable.contents(history))
     code = inference_sources()
     if files.keys() & code.keys():
@@ -166,6 +174,15 @@ def export(out, numbers, *, history=MODEL / "learned_history_large", backbone=No
     files["learned_numbers/model.json"] = manifest
     for name, b in checked(numbers, spec["sha256"], HEAD):
         files["learned_numbers/" + name] = b
+    if tagger is not None:
+        from oci.representation_lab.study_time import validate
+
+        tag = (tagger / "model.json").read_bytes()
+        instructions = json.loads(tag)
+        validate(instructions, spec)
+        files["learned_mentions/model.json"] = tag
+        for name, b in checked(tagger, instructions["sha256"], {"mentions.pt"}):
+            files["learned_mentions/" + name] = b
     if backbone is not None:
         for name, b in checked(backbone, spec["backbone"], BACKBONE):
             files["backbone/" + name] = b
@@ -185,5 +202,14 @@ if __name__ == "__main__":
         type=Path,
         help="also include the four files of the matching local TinyOncBERT model",
     )
+    parser.add_argument(
+        "--tagger",
+        type=Path,
+        help="also include the time feature classifier from research_models/learned_mentions",
+    )
     a = parser.parse_args()
-    print(export(a.out, a.numbers, history=a.history, backbone=a.backbone))
+    print(
+        export(
+            a.out, a.numbers, history=a.history, backbone=a.backbone, tagger=a.tagger
+        )
+    )

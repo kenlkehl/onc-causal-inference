@@ -1,0 +1,17 @@
+{
+  "backbone": {
+    "config.json": "7d4089c13c056e8e6f32f2be97002e02e0d8a6b36af167de67d2f1835c32d83e",
+    "model.safetensors": "2c05dbfec432ab9ff4f9be76815e109cb9d885ee59c0391094b62f5ecc539f36",
+    "tokenizer.json": "9355eae89d401cee6b1f7c9acaf4791191e3b22c918e5f616b6baea13b66e748",
+    "tokenizer_config.json": "9f0c2c65a70ea18113ffa2e717103e7210ea826e7acc3442b69b346686b55a48"
+  },
+  "channels": 38,
+  "format": "measurement_mentions_v1",
+  "history_codec": "ae56bd8be1f89b5d195017784ef51b13f826e9dc2819042f8dd9c4d17cc55d71",
+  "sha256": {
+    "mentions.pt": "31d641e21132f3a000a8a57e56e0c0b47a1a3748bcd76cc8c2bd70aec62bd0e6"
+  },
+  "source": "4775593b1aaf1cbabb2cb32bdb281ac4eaeae146240d7de2ff5a37973b2d5a47",
+  "threshold": 0.8,
+  "width": 160
+}

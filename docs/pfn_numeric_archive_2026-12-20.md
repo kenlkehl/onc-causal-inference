@@ -35,8 +35,16 @@ The code loads local files and checks them against the model manifest. This veri
 
 Each output row includes the patient ID, `mu0`, `mu1` and `cate`, the second prediction minus the first. The top-level `ate` averages that difference over the requested patients. A positive difference can be beneficial or harmful depending on the outcome. Inspect the counts of missing and truncated records, the series matches if applicable, and the model identities. A numerical mention can refer to a historical measurement, a dose, a reference range or something else. The number of mentions is not a measure of accuracy.
 
+## Optional time features
+
+Pass `--tagger research_models/learned_mentions` when building the archive to include the small measurement classifier. At prediction time add `--time-features curves` for patient-specific levels, trends, curvature and scatter, or `--time-features modes` for patterns learned from relative visit order and elapsed time. Both are research options. The default remains the reader without this additional step.
+
+With `--series`, this step uses the supplied measurement series and does not need the classifier. Without `--series`, it groups amounts using the language surrounding the masked numbers. In both cases it selects at most 32 channels with at least four dates each for at least 12% of the study sample. The output's `time_features` section reports support. When `status` is `insufficient_repeats`, prediction proceeds without the extra features. The input holder is responsible for consistent units and for excluding information unavailable at treatment assignment.
+
 ## Verification
 
 I tested extraction to a separate directory, with the repository off the Python path, on the same 64 small fictional study histories and separate prediction histories. I included the structured series reader and three repetitions over patient order. Binary prediction with a bundled backbone and continuous prediction with an external local backbone each gave byte-identical files to the matching checkout command. Both files were created with mode 0600. On this checkout the archive with the matched language model was about 87.5 MiB and the smaller archive was about 6.8 MiB. Sizes depend on the selected files.
 
 The exporter takes the inference definitions for the note-pooling operation, model configuration and temporal layers directly from the corresponding sources. It leaves out the surrounding training classes. The reader keeps the original PFN's text preprocessing, including code that recognizes date strings and note headings. Its numeric features use contextual embeddings, quantities and relative times. It also includes the ordinary learned readers and fitted regression weights. Byte equality on this example does not imply identical results across hardware, software versions or batch sizes.
+
+A separate CPU check used 80 synthetic study histories with five notes each and five new patients. Both time options identified three anonymous channels and added 12 features per patient. With `curves`, the JSON from the isolated archive was byte-for-byte identical to the checkout's output. The archive with the tagger and without the backbone was about 7.1 MiB.

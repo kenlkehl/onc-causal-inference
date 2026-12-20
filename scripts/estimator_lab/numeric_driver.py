@@ -41,12 +41,24 @@ def infer(a):
         raise ValueError("the numeric reader requires dated text")
     if (a.series_model is not None) != ("series" in data):
         raise ValueError("provide series and their trained timeline model together")
+    timed = getattr(a, "time_features", None)
+    tagger = getattr(a, "tagger", None)
+    if tagger is not None and (not timed or a.series_model is not None):
+        raise ValueError("--tagger applies only to time features from text")
+    if timed and a.series_model is None:
+        tagger = tagger or a.numbers.parent / "learned_mentions"
+        if not (tagger / "model.json").is_file():
+            raise ValueError("include the measurement model or specify --tagger")
     model = history.load(a.history, device=a.device)
     model = numbers.attach(
         model, a.numbers, a.backbone, patients=a.patients, block=a.block
     )
     if a.series_model is not None:
         model = events.attach(model, a.series_model, device=a.device)
+    if timed:
+        from oci.representation_lab import study_time
+
+        model = study_time.attach(model, a.numbers, mode=timed, tagger=tagger)
     prediction = model.predict(**data, diagnostics=True)
     out = {
         k: prediction[k]
@@ -62,6 +74,8 @@ def infer(a):
             "local_method",
         )
     }
+    if timed:
+        out["time_features"] = prediction["time_features"]
     fields = ("mu0", "mu1", "cate")
     if "order_repeats" in prediction:
         fields += (
@@ -132,6 +146,16 @@ def options(solve):
     )
     solve.add_argument("--patients", type=int, default=16)
     solve.add_argument("--block", type=int, default=384)
+    solve.add_argument(
+        "--time-features",
+        choices=("curves", "modes"),
+        help="add optional trajectories from supplied series, or infer them from text",
+    )
+    solve.add_argument(
+        "--tagger",
+        type=Path,
+        help="measurement classifier for text trajectories (defaults to sibling learned_mentions)",
+    )
 
 
 def main(root):
