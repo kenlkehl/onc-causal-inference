@@ -1,0 +1,25 @@
+{
+  "alternates": [
+    "calibrated",
+    "limited",
+    "mean"
+  ],
+  "code": {
+    "oci/representation_lab/followup.py": "0f3e5b52b2d9883207ea08fc85e1cb2f3b809a2cb75f321651c33d13aeaf0179",
+    "scripts/estimator_lab/hybrid_followup.py": "2fbffdb940990ae084de9cff6074cd81d493a4a992764f78cbdadab149e3aaec",
+    "scripts/estimator_lab/reader_replication.py": "aa5c72f547e6da71443ceabe063a962358b32aec2b6cb6418ae3af69d4a57c0f",
+    "scripts/estimator_lab/replicate_draw.py": "d101aa98325496fa6edf4500891019c286ff47a3b9895936357865e130ef7c9d"
+  },
+  "followup": "all",
+  "primary": "08241537aa7c1a97563df6bc1ef7f8987b0379f98fc5346f6be283553595730a",
+  "purpose": "second-independent-factual-draw-v1",
+  "readers": [
+    "all",
+    "both",
+    "documented",
+    "full",
+    "large",
+    "means"
+  ],
+  "schedule": 259904
+}

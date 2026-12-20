@@ -1,0 +1,339 @@
+{
+  "algorithm": "7ebceb89c071a2d8c696c8f1a874d084c7f185c784337a6bb74052e3e62c9137",
+  "code": {
+    "oci/estimator_lab/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "oci/estimator_lab/adaptive.py": "e3ee7ed5a3f610549d5aa016e877e82b2c581bd9818bb3ed17e5cfa398c91198",
+    "oci/estimator_lab/adjustment.py": "2c915979be62692cee7e4165ac50949efb8fe0e4dddcc3458e1151eee0c80cc7",
+    "oci/estimator_lab/agreement.py": "075956bc66d3c840c2eb755e4c5b2d02d3798bd701d5b311222092dc3a8dd8d8",
+    "oci/estimator_lab/api.py": "7d18c8d962de797ddff4f446a4765e9e5d084d721879b58bc539f5dbe03a6d58",
+    "oci/estimator_lab/arrangement.py": "126e7387bc6f67064bbc48c4ba3449e0cb605112d49042e506df0b1d7da8cd65",
+    "oci/estimator_lab/basis.py": "505a9eb48c38ae0f12423ee332a52e67616a43a0bcb7cd2d7835259b47688ab3",
+    "oci/estimator_lab/candidates.py": "1622a7528bc324339ef7517b2016e53091632042f6ce791f529886bef5a164e2",
+    "oci/estimator_lab/censor.py": "61b3f4d502d7b4c2da9554f32231b476d5fa630c7294fb488700410b13123c43",
+    "oci/estimator_lab/clauses.py": "ab6a1f85e0d529397f8c32ee47ad926da48df5a57a61dfa5c9bf45bef7b42e19",
+    "oci/estimator_lab/dialect.py": "d9a276c0c5964818cfaadbc9343c5f29368f523fc08a2b20c425a0c59cb00db0",
+    "oci/estimator_lab/embedding.py": "852d5f77506f56415fa255ea456ba2a70110dc9f9d25ed7ba796e75ee317efc9",
+    "oci/estimator_lab/encoder.py": "a1e7dbb6969dd8bc5ef2fb1f695c16741e82e200c5ad0ccd11195713093e1ca0",
+    "oci/estimator_lab/enrichment.py": "e6d9ed746e00de57a3344f7c9443bca330b150ad3b9edf6c9e8911cbfb8ebe9b",
+    "oci/estimator_lab/events.py": "c0e2cee3173d247ea1a68a0a10a0b8715977a805755777f5d9aea2fd43b7a0b6",
+    "oci/estimator_lab/experts.py": "79092eaa66d741d63d1d0d0bc80f1bc0723931fb4308908371016407ebf6b147",
+    "oci/estimator_lab/group_words.py": "6747eddc1b35aeae0543b08c826d92bfb0ffaf4bf7fe37054a869301da48ff1d",
+    "oci/estimator_lab/incidence.py": "8e1a2da98c9ecfdfd1e795555bc2bb2e8661447b0b7980879fd634b2deb08559",
+    "oci/estimator_lab/information.py": "62ea1a116360f872dcf21d0d6ee3a95dcd548588c76fb5ae45bed30dd875d51a",
+    "oci/estimator_lab/interaction.py": "1fd6b58c1f3a2fb59825dc76c62fa35a6ed816121e0b9ada5c5dbaaf4975caba",
+    "oci/estimator_lab/inventory.py": "090925ff071a701cd98e7f78b0e609ad1add00920548254f1a4b5d96cf521f9c",
+    "oci/estimator_lab/irregular.py": "574c75d0aede80cde8dbbfe71a0e9a099fe03716a49268ac187174db3d4b236f",
+    "oci/estimator_lab/joint.py": "4aabd61d198c10a1655fa7a63f7585ae488fa3ce640f4ba6b6f63b7031995b98",
+    "oci/estimator_lab/language.py": "99e509de87de47c2f5b39dea6ea2aac2d899d6c6826b104cc45e630c5ebd29fb",
+    "oci/estimator_lab/language_bridge.py": "a795d1050c5d7040ffc9344ce1bdeca4d7e1a1bfeae2bf9dbf3acc5c74852aad",
+    "oci/estimator_lab/lexical.py": "5973e5a317d01ac7ff54847fa0ab58aaf674e59b83e2756402dff87074e063f3",
+    "oci/estimator_lab/lexical_axes.py": "eff491c6001a0dd923b89bed8650bfecc4131d7f1b2fc17f051e9aeb43166e7c",
+    "oci/estimator_lab/meaning.py": "cf99e63e69a032b225aa9a9b1840f125322eac335cdd8749132fdd8b23272935",
+    "oci/estimator_lab/neighbors.py": "fd72e401bd1c6978e93379fc3562c8ea2c013b047043f47f5600cf909bf22ec9",
+    "oci/estimator_lab/network.py": "87da10c95cd89cf156571a4f8014e7542ca5ffdde82d56f6e4bf7dcb9d277a1d",
+    "oci/estimator_lab/opposition.py": "29cedea46e0693c14ae364af7a62aa2fb017bae7d8c7a6691e77066a6d72af9d",
+    "oci/estimator_lab/orient.py": "21debc41b4d9edab774eebd09fdcbf046c7a05a54efbc1f7cdd5dd3ff8ae78e5",
+    "oci/estimator_lab/orthogonal.py": "dc5c7ace00dcebaa4fea6d016ff7a181b1644c833071fc355e29be957f63f7dc",
+    "oci/estimator_lab/packed.py": "6e80299e6e81a8e2bd39fe7960f527a2dd066f81e6ba65f7edd677b9ea85ba4d",
+    "oci/estimator_lab/phrase_groups.py": "30a342b270eccdd06c8beb5eb9e0ba87f86740229e8b93b33fd0c3ef4b9f2675",
+    "oci/estimator_lab/phrases.py": "8db53d63f765060546b4c785c5aa77c1dc565587238135d931155acebb800a27",
+    "oci/estimator_lab/posterior.py": "10c58fbf61f9f071dd2a29a9f97dad4664fe45e2369691bcb3de840c012ada43",
+    "oci/estimator_lab/projections.py": "dd01eade680ac191210b2a411f2c4fac273f1e6f54c548a0b13b7c8f0b195764",
+    "oci/estimator_lab/pseudo.py": "ad17b30d6557de115b7cd688b8c5cbded83a4beaed0e10792846788c59a41e47",
+    "oci/estimator_lab/pursuit.py": "4ac75ccb9dcac507c9873685e095b076127a44752b42b03c44fb905adcb8f1d0",
+    "oci/estimator_lab/quantities.py": "aeb9c9779f1942e94b6aeee8a5d05f0592e13ab84f86dad2d90480c986ec586f",
+    "oci/estimator_lab/quantize.py": "9e34ef68e0265dc5edafce45e6e0975478f12883868e1cfdaba801ad4d113ad5",
+    "oci/estimator_lab/semantic.py": "2ec2507264b3c857a1074e12384c9214a890c755873f6d8f1a8cda1d95a97012",
+    "oci/estimator_lab/sentence_spectrum.py": "e63705a5512d41d460571549d6b48011ac7c6fa2405e35e4e8a6e55efb2c9256",
+    "oci/estimator_lab/shared_language.py": "06ffd8a268035680ba4881b1e41a9b5267f0157d8102cb823d7a23d39fbfb1e5",
+    "oci/estimator_lab/signs.py": "2ba1da2904163dd66a490efef734ca86ebf297294faee9122a7122fe5df99453",
+    "oci/estimator_lab/spans.py": "e7004a5556c0840bac95ce77aa7155398e1710eecbc1a1f315441c2386cc5471",
+    "oci/estimator_lab/sparse.py": "878a13cf13da3154107acbfa89092e5484b41ce1de8c8f422b1eea83c5ef0fff",
+    "oci/estimator_lab/study.py": "c72b1cebe7271be36aa7a41ba3864ada991d4c0e60a8331f929dcfa0359ad0f1",
+    "oci/estimator_lab/temporal.py": "b8a41f8369d1d677942fca447473235815595c91b56fc868889848a14a328649",
+    "oci/estimator_lab/tokens.py": "f2a3e0b5726734734418b7568a23b70794aded9b9d479a56a4e9e3fd89e3238b",
+    "oci/estimator_lab/visit_topics.py": "631dc31d9ad54108dd0cd5ebc7ce7d716a2fe90093fad5bb0c30c4c80c942138",
+    "scripts/estimator_lab/calibration_bins.py": "e9a474384b3a1581827a3857b9e2706f154d1365eb2d740d055c7c1a2cdff5ee",
+    "scripts/estimator_lab/extra_panel.py": "15939ba4d97c35fc97d2a2ab7a29edcad4e4d275848198ec1e6b466c9dd60aa5",
+    "scripts/estimator_lab/history.py": "0ab5a21a6da50287815f5efc873a1e94837eef401a714e8ebfc94a75b8806ae2",
+    "scripts/estimator_lab/metrics.py": "b4c3f54c2217bbd75ce94696112ea9c592a066ff3475be0a0d396b6e475228fa",
+    "scripts/estimator_lab/notes_panel.py": "d11d609231a25a976b2319647c9b6c4ef0a29318c543459bde196965f10f8f56",
+    "scripts/estimator_lab/reader_diagnostics.py": "44ddb1272dc1389b8e20e5819b91801e14a20b1081b870bdf2f19031492941f4",
+    "scripts/estimator_lab/reader_eval.py": "b8bd00fa08608c683a3d94910422ab01665cc89eaecaed5d178ef03cebc8b0c3",
+    "scripts/estimator_lab/reader_holdout.py": "affb7ee54a2d9e60eaa96093efd4992f44ac2ca4cf452f33d2b75205dcfcd2ac",
+    "scripts/estimator_lab/reader_outputs.py": "295271a02b5460168053066ae06a7411ab94cdfa3cd9047132031ff148fb0ebf",
+    "scripts/estimator_lab/reader_summary.py": "fe838d86ac75d55a329391ff6b613886219cc1743bdae13d6b1daa21ee00c726",
+    "scripts/estimator_lab/reader_trials.py": "3eb65b26753ee31f273f5b408f5d97dc99ecfe37d54ff4b53cc09c0167832240"
+  },
+  "draws": 4,
+  "forecasts": true,
+  "groups": [
+    "ovary_q01",
+    "kidney_q04",
+    "melanoma_q03"
+  ],
+  "inputs": {
+    "kidney_q04": {
+      "selection": "aa589b92e7c44afe425058fc7fd4b4541e25418a2d72a6c3e1e92d6a55b3371c",
+      "sources": {
+        "recorded": "1c1e5d40a2e113724768f03f9d27cdbf32683c1b5d284154f42d4c3ba19b01ec",
+        "whole/masked/values": "98b73952f6d1f10e95b911800d527e5d361cda136b575a1392d4255a0dcbac90",
+        "whole/pfn/values": "f0c3076b84d5ff54b33f12c4cb10de11c3c2196f6ab43f594f3cd9f7ffbf1171",
+        "width15/pfn/values": "79db6686afce8bf79b1f912320b30c3393ddcf46fcac303c47a21b3442702391"
+      },
+      "width": {
+        "all": 288,
+        "blank": 224,
+        "both": 208,
+        "full": 224,
+        "large": 144,
+        "noamount": 288,
+        "numeric": 64,
+        "quarter": 224
+      }
+    },
+    "melanoma_q03": {
+      "selection": "71d7e5a5c1b094ebfad3eaa428f1e436272e2ecbd28b9174c8ef12b8b0cdeb86",
+      "sources": {
+        "recorded": "638d1c16194f0b98c5ae5b61214607e605dc0932fd76bf54d84083ad15e57ec3",
+        "whole/masked/values": "ec25ff8f70ae4b09b95b48452dee9cd4e0aba10f8bc91fd2877ad258bd5be80f",
+        "whole/pfn/values": "803f13d8024cc70576fc73bd2c850482c3cc25ccaefa8b8793ef59dd06eb4a56",
+        "width15/pfn/values": "1ab2f4bc3459742f0c3ebcb0a348b4822112f381e5d6ead72d3fe0daca666155"
+      },
+      "width": {
+        "all": 288,
+        "blank": 224,
+        "both": 208,
+        "full": 224,
+        "large": 144,
+        "noamount": 288,
+        "numeric": 64,
+        "quarter": 224
+      }
+    },
+    "ovary_q01": {
+      "selection": "53480dc3770c2543b3e98cbfce7123dacba3d185730c22cc57af0bc1cad20b50",
+      "sources": {
+        "recorded": "a1f1780daad4df2bea252190c987f09b10dd780562f099a38a5b68eb7b25a5fd",
+        "whole/masked/values": "06d2bd713c3d65a19d200debdd74b34d9cb2b687d09914abf242944cb7c131f5",
+        "whole/pfn/values": "2cebea0b65f691aaf632918c1dce6e8126fee0d760a73437b59e9370669c651b",
+        "width15/pfn/values": "dd5abff5fba448a2f25d0174c8d1032d9e67aee7dfc5d1d6527c4667d1cfe2d9"
+      },
+      "width": {
+        "all": 288,
+        "blank": 224,
+        "both": 208,
+        "full": 224,
+        "large": 144,
+        "noamount": 288,
+        "numeric": 64,
+        "quarter": 224
+      }
+    }
+  },
+  "meta": "a0d998ba0f646f132695fde405f05ff0eb13cf5719a264233ca3d70ea2a08810",
+  "n": 4096,
+  "outcomes": [
+    "binary",
+    "continuous",
+    "rmst"
+  ],
+  "plan": {
+    "combined": "all",
+    "methods": {
+      "all": [
+        [
+          "recorded",
+          "view_large"
+        ],
+        [
+          "whole/pfn/values",
+          "view_pfn"
+        ],
+        [
+          "recorded",
+          "view_series"
+        ]
+      ],
+      "blank": [
+        [
+          "recorded",
+          "view_large"
+        ],
+        [
+          "whole/masked/values",
+          "view_masked"
+        ]
+      ],
+      "both": [
+        [
+          "recorded",
+          "view_large"
+        ],
+        [
+          "recorded",
+          "view_series"
+        ]
+      ],
+      "full": [
+        [
+          "recorded",
+          "view_large"
+        ],
+        [
+          "whole/pfn/values",
+          "view_pfn"
+        ]
+      ],
+      "large": [
+        [
+          "recorded",
+          "view_large"
+        ]
+      ],
+      "noamount": [
+        [
+          "recorded",
+          "view_large"
+        ],
+        [
+          "whole/masked/values",
+          "view_masked"
+        ],
+        [
+          "recorded",
+          "view_series"
+        ]
+      ],
+      "numeric": [
+        [
+          "recorded",
+          "view_series"
+        ]
+      ],
+      "quarter": [
+        [
+          "recorded",
+          "view_large"
+        ],
+        [
+          "width15/pfn/values",
+          "view_pfn"
+        ]
+      ]
+    },
+    "rationale": "Use the original 144-coordinate text reader with the full numeric note reader, and both of these with the separate 64-coordinate dated series for mixed input. On the six development populations, adding the full numeric reader lowered overall CATE error on every endpoint in each input setting and lowered mixed-input CATE error in 17 of 18 population by endpoint comparisons. Each improvement survived omitting any one population. The smaller numeric model tested on additional cohorts had a similar pattern but small gains in the presence of series. Retain the full scale for arm predictions and the additional information about time trends. Check the mixed results for binary mean effect and calibration, null controls and weak three-way interactions. Primary populations are kidney and melanoma because a pre-simulation membership audit found earlier exploratory use of many ovarian records. Also retain ovarian separately and the three-population sensitivity analysis.",
+    "text": "full"
+  },
+  "policies": [
+    "random",
+    "observed"
+  ],
+  "q": 1024,
+  "routine": [
+    "age",
+    "male",
+    "ecog",
+    "creatinine",
+    "hemoglobin",
+    "albumin",
+    "platelets",
+    "diabetes"
+  ],
+  "scenarios": [
+    "zero",
+    "common",
+    "link",
+    "single",
+    "rare",
+    "pair",
+    "triple",
+    "boundary",
+    "hierarchy",
+    "many"
+  ],
+  "secondary": {
+    "code": {
+      "calibration.py": "2b50acdd9da7b5a8f7175320badaefec685076ca467836c2c9804c457d7ca104",
+      "projection_check.py": "4f89767dd16f36ded271a24d5366e2298c1d6819c28e45857cbf90d8066b7129",
+      "reader_weights.py": "abe0229c70de04c53f812e52c4c5ccb74048d8b8fdd045b18ab17cce84786406",
+      "shrink.py": "70a5bd965ae5bd61227c0d3ec4d0b8b8bddc2616c066aaf37fd575de3658c11e"
+    },
+    "components": [
+      "pooled",
+      "unadjusted",
+      "common",
+      "varying",
+      "strong",
+      "conservative",
+      "response_link",
+      "projected",
+      "orthogonal",
+      "dense",
+      "standardized",
+      "targeted",
+      "null_effect",
+      "selective"
+    ],
+    "group_comparison": {
+      "anchors": 512,
+      "code": {
+        "align_means.py": "7b11a7e4ecdb348c9b133dfd64112018818f10076ac6b2fa38321ca1681bfcef",
+        "common_product.py": "96097eb803ec03bcaab0a5bb836732e5b7b75d8676f81fb4a818bc0906aa0522",
+        "followup.py": "0f3e5b52b2d9883207ea08fc85e1cb2f3b809a2cb75f321651c33d13aeaf0179",
+        "product_spaces.py": "4ae7abbf263fb14479a6b4df5a0fb469980663ca43b157302f4414d4152259fd",
+        "shape_blend.py": "f829a080fe600cc53840861350fd4e3fc9aa2705ef7aa066b3ffcaec7531bea9",
+        "space_fit.py": "e6f3d8e242a7cb340f0ae22c0717bfe46bdd471fd47d4ce91898e8b7ca273a7a"
+      },
+      "control": "hybrid",
+      "device": "cuda",
+      "methods": [
+        "groups",
+        "groups_half",
+        "groups_shifted",
+        "groups_shifted_half"
+      ],
+      "primary": "groups_shifted_half",
+      "rmst": "calibrated"
+    },
+    "methods": [
+      "reference",
+      "directions",
+      "variation",
+      "unshrunk",
+      "equal",
+      "pooled",
+      "unadjusted",
+      "common",
+      "varying",
+      "strong",
+      "conservative",
+      "response_link",
+      "projected",
+      "orthogonal",
+      "dense",
+      "standardized",
+      "targeted",
+      "null_effect",
+      "selective",
+      "groups",
+      "groups_half",
+      "groups_shifted",
+      "groups_shifted_half"
+    ],
+    "models": {
+      "directions": "3db53662b24163d67697112eebb0090213c31907dcf31105b7b42aa4cdbbaa80",
+      "reference": "7ebceb89c071a2d8c696c8f1a874d084c7f185c784337a6bb74052e3e62c9137",
+      "variation": "11e3ac57dc2c97cdb8c7c870b40b3ae8d9fb12952f934f8f70b822006c76c296"
+    },
+    "readers": [
+      "all",
+      "both",
+      "documented",
+      "full",
+      "large"
+    ]
+  },
+  "table": "86a4b81f2ffe2786ecef1be49efedbb288b51b8da643cd40b0f170a27cf9f8ff",
+  "version": "reader-reserved-2"
+}

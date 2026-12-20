@@ -74,11 +74,19 @@ On a small program test with stand-in covariates, an arm lost follow-up before t
 The [evaluation driver](../scripts/estimator_lab/reader_eval.py) reads complete feature matrices, verifies row order, and stores hashes of the matrices, scoring code, treatment weights, cohort definitions and underlying records. With the experiment directory prepared, a first invocation without a hash records the entire protocol before any simulation. Independent workers can run disjoint pairs of site and repeat indices with the same hash. The report checks every expected condition, the equality of the oracle surfaces across policies, and the decomposition of squared errors into variation and squared mean errors.
 
 ~~~bash
-model_plan=reader_plan.json
 results=lab/reader_work/evaluation
-digest=$(python -m scripts.estimator_lab.reader_eval "$model_plan" "$results")
-python -m scripts.estimator_lab.reader_eval "$model_plan" "$results" --frozen "$digest"
-python -m scripts.estimator_lab.reader_eval "$model_plan" "$results" --frozen "$digest" --report "$results/summary"
+mkdir -p "$results"
+cp docs/reader_study_2026-12-20/{labels,plan}.json "$results/"
+model_plan="$results/plan.json"
+fit=(python -m scripts.estimator_lab.reader_eval "$model_plan" "$results"
+     --compare-weights lab/reader_work/calibration --group-device cuda --retain-predictions)
+digest=$("${fit[@]}")
+rerun=(python -m scripts.estimator_lab.reader_replication "$model_plan" "$results" --frozen "$digest")
+repeat=$("${rerun[@]}")
+"${fit[@]}" --frozen "$digest"
+"${rerun[@]}" --replication "$repeat"
+"${fit[@]}" --frozen "$digest" --report "$results/summary"
+"${rerun[@]}" --replication "$repeat" --report
 ~~~
 
 ## Separate test of the treatment combination rule
@@ -152,3 +160,29 @@ This measures a direction of sensitivity. It cannot establish that treatment was
 python -m scripts.estimator_lab.selection_audit "$model_plan" "$results" \
   --frozen "$digest" --report "$results/summary/selection"
 ~~~
+
+## Reader choice before the first treatment draw
+
+The two primary candidates both include the full PFN number pathway. They differ by the presence of a separate record of dated measurements. The choices use the [full-scale development results](pfn_numeric_scale_2026-12-19.md), [tests on different clinical populations with the smaller fit](pfn_numeric_transfer_cohorts_2026-12-19.md) and the membership audit above. Predictions under the two treatment policies, including the second set of observed responses, will use these choices throughout.
+
+| Name in the results | Data available for each new patient | Role |
+|---|---|---|
+| `large` | Learned convolutional history model and local vocabulary | Text reference |
+| `full` | Same text and an 80-coordinate PFN reading of numerical mentions | Primary text candidate |
+| `both` | Text reference and 64 features learned from the dated series | Multimodal reference |
+| `all` | Primary text candidate and dated series | Primary multimodal candidate |
+| `blank`, `noamount` | Same input dimensions as `full` and `all`, with the amount signal disabled in training and reading | Control for the extra layers and input width |
+| `quarter` | Text reference with an 80-coordinate PFN fit on the smaller historical sample | Effect of training scale |
+| `numeric` | Dated measurements alone | Series reference |
+| `routine`, `both_routine` | Eight routine fields alone and with the multimodal reference | Additional structured information |
+| `documented` | All 78 variables with their order shuffled | Reference with unusually complete information |
+| `means` | Observed mean response by arm | Unadjusted reference |
+
+The larger PFN fit improved patient-level effect error in the presence of series in 17 of 18 development cohort and outcome pairs. Differences in the mean effect were less consistent, especially for the binary outcome. The supplementary number comparisons were chosen to distinguish the benefit of a new measurement from the effect of more training data or additional inputs. Both text candidates increase the number of input features at treatment fitting. All methods using estimated features rely on how synthetic records were documented.
+
+Both protocols were frozen December 20 at 03:33 UTC before drawing assignments or patient outcomes. The [choice file](reader_study_2026-12-20/plan.json) names both primary representations and every feature source used. The [second trial](pfn_repeated_trials_2026-12-20.md) estimates how much of the error would be expected to recur.
+
+| Frozen protocol | Digest of canonical JSON |
+|---|---|
+| [Primary study](reader_study_2026-12-20/primary.json) | `08241537aa7c1a97563df6bc1ef7f8987b0379f98fc5346f6be283553595730a` |
+| [Independent repetition](reader_study_2026-12-20/repeat.json) | `f057956ec8c3ccf53eabe99b6d5058135c9c68cffea6d4fdc6f23e85b309051a` |

@@ -1,0 +1,10 @@
+{
+  "all": "Text + PFN numbers + series",
+  "blank": "Text + PFN hidden",
+  "both": "Text + series",
+  "full": "Text + PFN numbers",
+  "large": "Text",
+  "noamount": "Text + PFN hidden + series",
+  "numeric": "Dated series",
+  "quarter": "Text + PFN numbers (smaller fit)"
+}

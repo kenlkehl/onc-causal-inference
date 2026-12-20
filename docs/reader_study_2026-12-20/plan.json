@@ -1,0 +1,87 @@
+{
+  "combined": "all",
+  "methods": {
+    "all": [
+      [
+        "recorded",
+        "view_large"
+      ],
+      [
+        "whole/pfn/values",
+        "view_pfn"
+      ],
+      [
+        "recorded",
+        "view_series"
+      ]
+    ],
+    "blank": [
+      [
+        "recorded",
+        "view_large"
+      ],
+      [
+        "whole/masked/values",
+        "view_masked"
+      ]
+    ],
+    "both": [
+      [
+        "recorded",
+        "view_large"
+      ],
+      [
+        "recorded",
+        "view_series"
+      ]
+    ],
+    "full": [
+      [
+        "recorded",
+        "view_large"
+      ],
+      [
+        "whole/pfn/values",
+        "view_pfn"
+      ]
+    ],
+    "large": [
+      [
+        "recorded",
+        "view_large"
+      ]
+    ],
+    "noamount": [
+      [
+        "recorded",
+        "view_large"
+      ],
+      [
+        "whole/masked/values",
+        "view_masked"
+      ],
+      [
+        "recorded",
+        "view_series"
+      ]
+    ],
+    "numeric": [
+      [
+        "recorded",
+        "view_series"
+      ]
+    ],
+    "quarter": [
+      [
+        "recorded",
+        "view_large"
+      ],
+      [
+        "width15/pfn/values",
+        "view_pfn"
+      ]
+    ]
+  },
+  "rationale": "Use the original 144-coordinate text reader with the full numeric note reader, and both of these with the separate 64-coordinate dated series for mixed input. On the six development populations, adding the full numeric reader lowered overall CATE error on every endpoint in each input setting and lowered mixed-input CATE error in 17 of 18 population by endpoint comparisons. Each improvement survived omitting any one population. The smaller numeric model tested on additional cohorts had a similar pattern but small gains in the presence of series. Retain the full scale for arm predictions and the additional information about time trends. Check the mixed results for binary mean effect and calibration, null controls and weak three-way interactions. Primary populations are kidney and melanoma because a pre-simulation membership audit found earlier exploratory use of many ovarian records. Also retain ovarian separately and the three-population sensitivity analysis.",
+  "text": "full"
+}
