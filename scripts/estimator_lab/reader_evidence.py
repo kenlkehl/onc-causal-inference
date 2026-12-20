@@ -38,6 +38,7 @@ DASHBOARD = {
     "calibrated_reader/summary": "overall",
 }
 EXTRA = {
+    "linked_directions/summary": "observations overall category law strength paired paired_law",
     "direction_sizes": "laws limits observations",
     "study_mix": "changes families",
     "evaluation/summary": "coverage paired strength detail paired_policy censor draws",
@@ -207,6 +208,8 @@ SENSITIVE = {
     "tokens",
 }
 README = """# Synthetic reader study results
+
+The linked_directions folder compares anonymous embeddings before and after matching historical records to measured signs. Measurement recovery is a fraction, treatment gain is a percentage, and risk errors are in percentage points. Paired changes subtract the listed base from the method. See pfn_linked_directions_2026-12-20.md.
 
 The direction_sizes tables contain theoretical and simulated examples for one relevant direction hidden in a continuous representation. Laws gives the distributional constants. Limits gives a ceiling (upper), a linear benchmark with the population scale supplied (fixed) and the minimum sample size permitted by the ceiling for recovering half the variation. A blank means no finite size qualifies. Observations gives mean gain (estimate) and its simulation standard error (se) for the scale estimated from factual responses. Gains are fractions. See pfn_unknown_direction_2026-12-20.md.
 
