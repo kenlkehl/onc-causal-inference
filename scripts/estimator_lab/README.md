@@ -4,7 +4,16 @@ This is a research model on the estimator lab branch. It takes a cohort with tre
 
 The model has a learned text encoder, a study-specific vocabulary, statistical outcome and treatment regressions, interaction searches, and a neural network that learns to combine the estimates across studies. Regression and feature discovery run when a study is supplied. That step can take appreciable CPU time. No gradient update, cloud service or external language model is required for ordinary prediction.
 
-Two [research bundles](../../research_models) accept the same files. The command detects the model from its manifest. The default below uses a hybrid reader with a shared encoder, study-specific word patterns and visit timing. To use the [learned reader](../../research_models/learned_history/README.md), set `model=research_models/learned_history` instead. It uses a full-note neural network and a local vocabulary whose usefulness is learned across studies. Both use the same treatment regressions. Additional reader options further down this page apply to the hybrid bundle.
+For the learned reader studied on additional cohorts, start with [the larger text bundle](../../research_models/learned_history_large/README.md). It can be combined with structured baseline fields and dated measurements. The table gives the local choices for reading a chart.
+
+| Data available | Model or option |
+|---|---|
+| Pretreatment notes | `research_models/learned_history_large` for 80 shared and up to 64 local features. The [compact reader](../../research_models/learned_history/README.md) uses 64 shared features. |
+| Numbers within the notes | Add the [trained PFN number reader](../../research_models/learned_numbers/README.md) with its matched local TinyOncBERT. |
+| Named observations at multiple times | Attach the [dated series reader](../../research_models/learned_series/README.md) when the channel identifiers and units agree. |
+| Manually exploring alternate measurement methods | `research_models/study_effects` supports the experimental text switches below. |
+
+The [standard portable archive](../../docs/pfn_estimator_portable_2026-12-19.md) and [archive with number attention](../../docs/pfn_numeric_archive_2026-12-20.md) run independently of the historical training data. All evidence is from synthetic studies. These estimators are for research.
 
 ## Run a complete example
 
@@ -12,7 +21,7 @@ Use the repository environment from the checkout root. Python 3.12 or 3.13 and t
 
 ~~~bash
 export OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1
-model=research_models/study_effects
+model=research_models/learned_history_large
 run=artifacts/text_study_example
 
 python -m scripts.estimator_lab.example "$run"
@@ -22,7 +31,7 @@ python -m scripts.estimator_lab.predict "$model" \
 python -m scripts.estimator_lab.example "$run" --check "$run/predictions.json"
 ~~~
 
-The example deliberately repeats simple phrases. Three findings together influence the benefit. Another variable influences both treatment choice and prognosis. The last command reads the known answer for the demonstration after prediction. The predictor has access only to the two input files and the fitted model. Example results illustrate the interface. Use the separate transfer study for performance assessment.
+The example deliberately repeats simple phrases. Three findings together influence the benefit. Another variable influences both treatment choice and prognosis. The last command reads the known answer for the demonstration after prediction. The predictor has access only to the two input files and the fitted model. Example results illustrate the interface. With the large learned reader on the example seed, all 16 predicted signs were correct. The mean prediction was +0.4 percentage points against +4.0 true, and the estimated difference between the two benefit groups was 14.4 points against 26.0 true. This is a useful illustration of shrinkage in this deliberately repetitive example. See the [cohort transfer study](../../docs/pfn_cohort_transfer_results_2026-12-19.md) for the broader comparison.
 
 ## Prepare a study
 
@@ -74,7 +83,7 @@ For any fixed patient and target, the average of the squared errors over shuffle
 
 ### Optional text readers
 
-The default learns features from anonymous language patterns, numbers and note dates. No vocabulary of clinical traits is required. The following experimental options address different measurement problems.
+The following options are specific to the `research_models/study_effects` bundle. To try them, pass that directory as the first argument to `scripts.estimator_lab.predict`. The learned history bundles have their own built-in word and date models.
 
 * With a local sentence model, add `--group-phrases` for alternative ways of saying the same thing. The model learns which phrases may indicate different states of one measurement from context co-occurrence. See the [wording study](../../docs/pfn_estimator_synonyms_2026-12-18.md).
 * `--learn-numbers` or `model.with_quantities()` looks for recurring levels, changes and curvature of quantitative observations over time. The measurements it adds appear in the `numeric_columns` count. It needs at least 48 nonempty context histories. It learns from the notes without a list of variable names. Different units, ambiguous dates, altered names and mixed measurements can defeat it. See the [serial assay test](../../docs/pfn_estimator_quantities_2026-12-19.md).
@@ -91,9 +100,9 @@ Add `--group-phrases` to the sentence option to learn [groups of alternative des
 ## Use Python
 
 ~~~python
-from oci.estimator_lab.api import Estimator
+from oci.note_learning.inference import load
 
-model = Estimator.load("research_models/study_effects")
+model = load("research_models/learned_history_large")
 result = model.predict(
     treatment=assignment, y=observed_response, endpoint="binary",
     notes=context_histories, query_notes=new_histories,

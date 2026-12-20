@@ -125,7 +125,8 @@ def test_reader_export_contains_no_training_tensors(tmp_path):
 
 
 def test_cli_ordering_and_series(tmp_path, monkeypatch):
-    cli = numeric_patient
+    from scripts.estimator_lab import numeric_driver as cli
+
     body = {
         "notes": [{"text": "Some text", "day_from_index": -1}],
         "series": {"measurement": [[-1, 5]]},
@@ -199,6 +200,7 @@ def test_cli_ordering_and_series(tmp_path, monkeypatch):
         block=384,
     )
     cli.infer(args)
+    assert args.out.stat().st_mode & 0o077 == 0
     row = json.loads(args.out.read_text())
     assert row["patients"][0]["order_cate_sd"] == 0.0
     assert (

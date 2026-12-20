@@ -21,3 +21,5 @@ python -m scripts.estimator_lab.portable artifacts/learned_study/large.zip --his
 ~~~
 
 Manifest SHA-256 `e1239a94320b12ca3fd355283995d3b5d68a2918228122a38071e2d52912e2ca`. Only load trusted artifacts. The checkpoint contains learned weights, a tokenizer and aggregate statistics. The reader was trained entirely on synthetic data. The clinical relevance of the measurements, validity of adjustment and calibration of predictions have yet to be demonstrated in real populations.
+
+The [numeric note reader](../learned_numbers/README.md) reads amounts within free text. This differs from the series reader, which expects dated structured values. Use either or both with this history model. An [extended export](../../docs/pfn_numeric_archive_2026-12-20.md) can also package the language weights required for number attention.

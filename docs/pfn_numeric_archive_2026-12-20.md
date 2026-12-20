@@ -1,0 +1,42 @@
+# Running the numeric note reader away from the research checkout
+
+This archive adds a second way to read the same pretreatment notes. The main reader learns from the sequence of words and dates. The numeric branch learns from the actual numbers and their context. A separate, optional reader handles dated measurements in structured records.
+
+All results in this project use simulated outcomes and records. Use the package for research only. The outputs are conditional mean estimates. Observational treatment contrasts require adequate measurement and control of confounding and treatment overlap. The restricted mean time calculation also depends on adequate follow-up and assumptions about censoring. Do not use predictions for treatment decisions.
+
+## Make an archive
+
+Use a trusted checkout of the research branch. Run this command from the repository root to package the trained heads, tokenizer, regression weights and prediction code.
+
+~~~bash
+python -m scripts.estimator_lab.portable_numbers study-numbers.zip
+~~~
+
+It defaults to the large history reader. To select another trusted, matching fit, give its directory with `--numbers`. By default, the four files of the local TinyOncBERT model must be supplied separately at prediction time. To make a self-contained archive on a machine that has this model, add `--backbone artifacts/tinyoncbert_6l_384d` to the build command. Only the four files listed in the numeric manifest are included. Neither form needs access to the simulation package or any historical patients at prediction time.
+
+## Make predictions
+
+On the destination machine, extract a trusted archive. Enter its `learned_study` directory. See `README.md` there for the study schema and the ordinary text and series readers. The numeric branch additionally needs the Python packages `transformers` and `safetensors` in the project environment. For the smaller archive, replace the example backbone path with the location of the matching model. For the self-contained archive omit the entire `--backbone` option.
+
+~~~bash
+sha256sum -c SHA256SUMS
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+python -I run_numbers.py context.jsonl query.jsonl predictions.json \
+    --endpoint binary --backbone /path/to/tinyoncbert_6l_384d
+~~~
+
+The code loads local files and checks them against the model manifest. This verifies consistency within a trusted package. It cannot establish who built the package.
+
+* Include `notes` on every line. Each note contains `day_from_index` and `text`. Exclude all information unavailable at the decision. A patient can have missing notes. At least one study patient needs text.
+* Use `--endpoint continuous` for continuous responses, or for example `--endpoint rmst --horizon 365` when the horizon is 365 in the units of recorded follow-up. Include an event indicator on each context line for RMST.
+* Add `--series` if both files contain dated structured measurements under `series`. These require the same channel identifiers and units as the series reader. Numeric values in the text need no named fields.
+* Use `--device cuda` for a CUDA device. Lower `--patients` and `--block` to reduce memory use during language encoding. Defaults are 16 patients per batch and 384 chunks per language model call. The statistical treatment fitting also needs CPU time and memory.
+* Keep all input and output files on systems approved for the data. Supply an unused path for the predictions. Access permissions on the new file exclude group and other users on POSIX systems.
+
+Each output row includes the patient ID, `mu0`, `mu1` and `cate`, the second prediction minus the first. The top-level `ate` averages that difference over the requested patients. A positive difference can be beneficial or harmful depending on the outcome. Inspect the counts of missing and truncated records, the series matches if applicable, and the model identities. A numerical mention can refer to a historical measurement, a dose, a reference range or something else. The number of mentions is not a measure of accuracy.
+
+## Verification
+
+I tested extraction to a separate directory, with the repository off the Python path, on the same 64 small fictional study histories and separate prediction histories. I included the structured series reader and three repetitions over patient order. Binary prediction with a bundled backbone and continuous prediction with an external local backbone each gave byte-identical files to the matching checkout command. Both files were created with mode 0600. On this checkout the archive with the matched language model was about 87.5 MiB and the smaller archive was about 6.8 MiB. Sizes depend on the selected files.
+
+The exporter takes the inference definitions for the note-pooling operation, model configuration and temporal layers directly from the corresponding sources. It leaves out the surrounding training classes. The reader keeps the original PFN's text preprocessing, including code that recognizes date strings and note headings. Its numeric features use contextual embeddings, quantities and relative times. It also includes the ordinary learned readers and fitted regression weights. Byte equality on this example does not imply identical results across hardware, software versions or batch sizes.

@@ -1,0 +1,25 @@
+{
+  "backbone": {
+    "config.json": "7d4089c13c056e8e6f32f2be97002e02e0d8a6b36af167de67d2f1835c32d83e",
+    "model.safetensors": "2c05dbfec432ab9ff4f9be76815e109cb9d885ee59c0391094b62f5ecc539f36",
+    "tokenizer.json": "9355eae89d401cee6b1f7c9acaf4791191e3b22c918e5f616b6baea13b66e748",
+    "tokenizer_config.json": "9f0c2c65a70ea18113ffa2e717103e7210ea826e7acc3442b69b346686b55a48"
+  },
+  "config": {
+    "dropout": 0.12,
+    "kind": "pfn",
+    "slots": 64,
+    "targets": 96,
+    "width": 128
+  },
+  "format": "research_note_numbers_v1",
+  "history_codec": "ae56bd8be1f89b5d195017784ef51b13f826e9dc2819042f8dd9c4d17cc55d71",
+  "sha256": {
+    "axes.npz": "bcfe7c1390640bbeee218d181d48d1f9a4ed87a107f619396d7367900549904b",
+    "pooling.pt": "1e3f872856ba70c09a1195e99cb4de00ba18c0428025ea4568388ce19cdb3ae1"
+  },
+  "source": {
+    "axes": "c12611a4a9bc995e8e7411a2f90cb2e4be636e90e61a07d0400c40b24f1b6970",
+    "weights": "08004f08dcfa11b57044309b63eb6742cb92d29d00a983cffb8d758acccd4fd6"
+  }
+}
