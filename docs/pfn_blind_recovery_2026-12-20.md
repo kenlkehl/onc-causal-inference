@@ -60,3 +60,23 @@ done
 ~~~
 
 The recorded plan identifiers are `69b0489d3bf2869bf76ca2cd8ac369bcb487c3a71b85f75efaefe3a2727ec1fa` for measurements and `cf4128a46b35f213e2d698345cfa9f750c0df3a22479cd03c66e344076732d57` for outcomes.
+
+## Can the old measurements be recovered?
+
+**The result depended strongly on the kind of measurement.** At 16,384 patients, Check recovered every binary variable from the 12 rotated artificial tables with absolute correlation above .9999999 on new patients. On the learned measurements, much of the original information was still distributed across many coordinates after reorientation.
+
+The table gives the mean absolute correlation with each original variable on separate patients. The last column counts how many matched correlations exceeded .90 for Check. The scores summarize a one-to-one assignment determined without outcomes, with the original axes available to the scorer alone. A high correlation does not imply that the axis is important for treatment.
+
+| Source | Context patients | As mixed | Start | Rotate | Check | Above .90 with Check |
+|---|---:|---:|---:|---:|---:|---:|
+| Binary table variables | 4,096 | .292 | .766 | .782 | .993 | 475 / 480 |
+| Binary table variables | 16,384 | .295 | .915 | .921 | 1.000 | 480 / 480 |
+| Continuous table variables | 16,384 | .295 | .362 | .364 | .378 | 0 / 456 |
+| Hard measurement signs | 20,480 | .226 | .235 | .247 | .243 | 3 / 216 |
+| Confidence scores | 4,096 | .223 | .233 | .249 | .233 | 0 / 216 |
+| Confidence scores | 20,480 | .227 | .290 | .358 | .291 | 6 / 216 |
+| Confidence scores plus noise | 20,480 | .221 | .228 | .254 | .228 | 0 / 216 |
+| Neural word features | 4,096 | .313 | .490 | .462 | .527 | 156 / 864 |
+| Neural number features | 4,096 | .372 | .507 | .553 | .536 | 55 / 480 |
+
+The contrast between binary table variables and hard measurement decisions is striking. Both have only two levels per variable before rotation. The experiments also differ in number of variables, prevalence, dependencies and population. Two-level structure by itself is insufficient grounds to expect this procedure to recover the original features. In particular, the fact that the best possible rotation has low error does not mean an algorithm starting at a different set of directions will find it.

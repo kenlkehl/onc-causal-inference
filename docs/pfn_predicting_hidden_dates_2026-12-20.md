@@ -80,3 +80,46 @@ key=$("${run[@]}")
 ~~~
 
 The [numerical driver](../scripts/estimator_lab/temporal_device.py) holds the patient and reader selection fixed. It uses the [tensor implementation of the arm fits](pfn_arm_solver_2026-12-20.md) and requires an original CPU comparison for each of the seven representations. Controls cover all three outcomes and both assignment rules on the first trajectory question. The report requires agreement of every error and calibration statistic within 0.0000001.
+
+## Do hidden visits teach the reader useful features?
+
+**Yes, with a useful simpler comparison.** Within the PFN architecture, supplying the scalar values on visible dates reduced patient-effect error in 17 of 18 cancer and outcome combinations. It reduced arm error in all 18, ATE error in 13 and grouped calibration error in 14. The model trained to complete missing dates generally trailed a separate regression that estimated each patient's level and trend for one type of measurement at a time. Learning from additional patients was more useful for predicting a missing value than for preserving every difference that mattered for treatment response.
+
+These are errors on 84 simulated studies per outcome in the six development populations. All entries include the same text representation, with the indicated features added. Each cell gives root mean squared errors for **individual effect / average effect / outcomes pooled over both arms**. Units are percentage points for binary outcomes, noise standard deviations for continuous outcomes and percent of follow-up for RMST.
+
+| Additional features | Binary | Continuous | RMST |
+|---|---|---|---|
+| Predict hidden dates, amounts masked | 7.36 / 2.91 / 10.58 | .444 / .218 / .887 | 7.19 / 3.02 / 10.58 |
+| Predict hidden dates, amounts supplied | 6.96 / 2.75 / 9.73 | .413 / .178 / .797 | 6.66 / 2.33 / 9.66 |
+| Separate regressions on the same anonymous types | 6.94 / 2.63 / 9.49 | .399 / .137 / .754 | 6.57 / 2.07 / 9.30 |
+| Predict paired measurements, amounts masked | 7.36 / 2.93 / 10.48 | .439 / .208 / .877 | 7.19 / 3.03 / 10.47 |
+| Predict paired measurements, amounts supplied | 6.98 / 2.25 / 9.51 | .387 / .124 / .754 | 6.46 / 2.08 / 9.31 |
+| Predict historical trial outcomes, amounts masked | 7.33 / 2.94 / 10.57 | .443 / .217 / .885 | 7.20 / 3.04 / 10.58 |
+| Predict historical trial outcomes, amounts supplied | 7.19 / 2.98 / 10.46 | .440 / .219 / .874 | 7.10 / 3.00 / 10.49 |
+| Infer each measurement type and fit population curves | 6.42 / 2.30 / 8.82 | .339 / .109 / .648 | 5.89 / 1.90 / 8.40 |
+
+The additional features trained with paired measurements benefited from the numeric input in 17 of 18 comparisons of patient-effect error and 16 of 18 comparisons of average effects. The features trained on historical treatment outcomes benefited in 14 and 12 respectively. The seven solver checks had a maximum discrepancy below $4.1\times10^{-14}$.
+
+A separate check helps explain the ordering. Supply direct labels for a diagnostic regression on recent measurements and changes during development. With the amount supplied, the hidden-date features and shared text captured 68.4% and 31.5% of the variation in those quantities. Hiding the amount reduced these percentages to 45.6% and 11.1%. The separate regressions gave 73.7% and 39.7%. None of the three recovered even 5% of variation in **curvature**. The population curve representation recovered 32.2%. These labels are available to the diagnostic alone.
+
+The value of a reader depends on which aspect of the history is relevant. A useful predictor of a typical value can smooth away an unusual change in direction. For applications that need both, these results support keeping access to the dated measurements alongside features learned by completing masked visits.
+
+## Does the training objective choose the best reader for treatment studies?
+
+**The answer depended on what mattered to treatment.** On the 2,125 participants used to choose the epoch, the mean squared numerical score error on the hidden dates was .372 with the amount, .678 with the amount masked and .398 from the separate regression. Both neural fits selected epoch 24, the last epoch tested. Predicting zero gave .839. Shuffling the predictions from the model with amounts gave 1.303. This is an assessment on the epoch selection sample. It is sensitive to which values the documentation process chose to repeat.
+
+For the separate five-mechanism development study, there are 30 conditions for each outcome, six cancers times five mechanisms. The left part of each entry is individual-effect RMSE, the middle number is average-effect RMSE and the right number is arm RMSE. Units are the same as in the history-dependent experiment above.
+
+| Shared input | Added hidden-date features | Binary | Continuous | RMST |
+|---|---|---|---|---|
+| Local phrases | Model with amounts masked | 8.05 / 2.45 / 16.09 | .298 / .097 / .779 | 9.79 / 2.46 / 14.46 |
+| | Model with amounts | 8.09 / 2.49 / 15.37 | .291 / .092 / .730 | 9.63 / 2.36 / 13.81 |
+| | Separate regressions | 7.87 / 2.48 / 15.51 | .286 / .093 / .728 | 9.47 / 2.41 / 13.89 |
+| Local phrases, timing and co-occurrence | None | 8.10 / 2.56 / 16.44 | .300 / .097 / .778 | 9.98 / 2.60 / 14.72 |
+| | Model with amounts | 8.03 / 2.30 / 15.08 | .290 / .083 / .707 | 9.57 / 2.27 / 13.51 |
+| Historical treatment studies and local phrases | Model with amounts masked | 7.10 / 2.01 / 10.27 | .229 / .063 / .461 | 7.63 / 1.66 / 9.12 |
+| | Model with amounts | 7.03 / 2.03 / 10.23 | .229 / .063 / .459 | 7.60 / 1.67 / 9.04 |
+
+With just the local phrases, supplying amounts helped the neural reader's arm prediction in 18 of 18 comparisons by cancer and outcome. It helped individual-effect prediction in 10 and grouped arm calibration in nine. The separate regressions beat the neural reader with amounts on individual effects in 16 of 18. Where kidney function and performance jointly modified benefit, the separate regressions reduced the centered error in treatment effects by 16%, 32% and 35% relative to predicting constant benefit. The model with amounts recovered 1%, 19% and 28%. Neither recovered even 1% on the interaction with a third factor. Using the neural model's hidden layer in place of its predicted coefficients also worsened individual-effect error in 16 of 18.
+
+This suggests an important check when training on the patient's own history. A reader can improve on completion of the record by learning the common part of a test result. Identifying who responds to a treatment can depend on the remaining deviations. I would retain the separate fits as a comparison whenever testing a more elaborate temporal model.
