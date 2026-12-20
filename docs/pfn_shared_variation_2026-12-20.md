@@ -95,3 +95,50 @@ $$
 In the squared sum, two ordered pairs can share two, one or zero patients. The sums of products of the corresponding entries of $C$ in the three classes are respectively $2,-4,2$ times $\|C\|_F^2$ by the row-sum and diagonal constraints. Multiplying by the probabilities of treating two, three and four distinct patients gives the expression above. The [tests](../tests/test_moment_balance.py) also check it by enumerating every assignment in a small study.
 
 Divide the observed quadratic form by this reference standard deviation. Use weight zero up to three and $1-9/z^2$ for larger positive scores $z$. Guarded starts with Linear, adds the change from Linear to Pair multiplied by the larger of the two weights, then adds the change from Pair to Triple multiplied by the third-order weight. This decision uses treatment assignments alone. The scale is an exact reference under the stated randomization model. Neither a normal distribution of the score nor a particular false activation rate follows.
+
+## What happened?
+
+**The primary correction had little effect.** When treatment and prognosis depended on a shared pair in a 500-dimensional vector, estimating their common variation directly helped substantially. The rule for deciding when to use that estimate missed most of the opportunities. Applying the correction more broadly did serious harm on some clinical histories. I would keep the hybrid for those studies.
+
+All 2,736 conditions passed the follow-up checks. The table gives root mean squared error in the **average** treatment effect, in binary percentage points, noise standard deviations for continuous outcomes and percent of the RMST horizon. Each row includes the 12 simulated populations with selective treatment based on the shared pair. Half uses equal weights on the original hybrid and Pair, averaging each estimated arm mean before scoring.
+
+| Patients | Outcome | Unadjusted | Hybrid | Linear | Pair | Triple | Guarded | Half |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 5,000 | Binary | 10.84 | 9.04 | 10.26 | 6.53 | 7.47 | 10.26 | 7.59 |
+| 5,000 | Continuous | .511 | .460 | .491 | .291 | .318 | .491 | .371 |
+| 5,000 | RMST | 7.49 | 6.58 | 7.32 | 4.86 | 5.03 | 7.32 | 5.64 |
+| 20,000 | Binary | 11.02 | 9.50 | 10.36 | 4.80 | 5.76 | 10.08 | 7.00 |
+| 20,000 | Continuous | .501 | .448 | .472 | .254 | .265 | .463 | .344 |
+| 20,000 | RMST | 7.58 | 6.83 | 7.26 | 3.90 | 5.67 | 7.05 | 5.21 |
+
+At 20,000 patients, Guarded used an interaction in only 3 of the 12 studies. The average pair score was 1.86 against a threshold of 3. At 5,000 it used none. Dropping one population at a time at 20,000, the improvement over Linear for binary outcomes ranged from .07 to .33 points for Guarded and 5.04 to 5.82 points for Pair. All three outcomes share the same treatment decisions.
+
+The improvement from Pair appeared in both arm averages as well. At 20,000, the binary errors in the control and treated means fell from 6.38 and 4.68 points with Linear to 3.00 and 2.22. The corresponding changes for continuous outcomes were .265 and .236 to .153 and .122. For RMST they were 4.65 and 3.07 to 2.58 and 1.76.
+
+### How dependent was the result on the mechanism?
+
+At 20,000 patients the unguarded Pair reduced binary average-effect error from 8.56 to 5.30 when both factors were weak. When treatment and prognosis depended on different pairs, it increased error from .99 to 1.97. With a shared triple, Linear gave 8.28, Pair 8.35 and Triple 6.27. In all 84 randomized designs at that size the pooled errors were .79, 1.68 and 3.61, respectively. Guarded left Linear unchanged throughout that randomized comparison.
+
+### What happened with clinical histories?
+
+Each row here contains 144 selectively treated studies, covering all six treatment questions in the six development populations at 4,096 patients. Recorded uses the shuffled table of 78 measurements. The same patient records appear in the two input conditions.
+
+| Input | Outcome | Unadjusted | Hybrid | Linear | Pair | Triple | Guarded | Half |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Notes | Binary | 10.61 | 6.17 | 9.03 | 16.56 | 11.29 | 16.25 | 9.63 |
+| Notes | Continuous | .639 | .376 | .541 | 1.182 | .680 | 1.147 | .679 |
+| Notes | RMST | 10.92 | 7.17 | 9.33 | 18.12 | 12.12 | 17.75 | 10.81 |
+| Recorded | Binary | 10.61 | 3.56 | 9.03 | 9.08 | 8.73 | 8.69 | 5.87 |
+| Recorded | Continuous | .639 | .204 | .544 | .547 | .530 | .526 | .336 |
+| Recorded | RMST | 10.92 | 3.35 | 9.27 | 9.24 | 8.76 | 8.85 | 5.80 |
+
+The average over notes hides an unstable calculation. For three of the 144 conditions, the pair adjustment reached the lower limit on residual treatment variance. They came from **the same population and draw**, under three different questions. Guarded still gave the pair correction a weight of .986. These three conditions accounted for 64% of its squared binary error, 66% for continuous outcomes and 60% for RMST. In one binary case the estimated treatment difference missed by 96 points. Even excluding those three conditions after inspection, the binary error remained 9.81 points. The main table keeps all of them.
+
+The reason for concern is mathematical. Evidence that some features jointly predict treatment can coexist with an inaccurate estimate of how much they predict prognosis. Dividing by a small residual variance can amplify that error. A check that the first association is strong provides little protection against this failure. In the [independent fit comparison](pfn_repeated_directions_2026-12-20.md) I checked whether evidence from more than one patient sample would help.
+
+The [scoring code](../scripts/estimator_lab/interaction_report.py) checks the squared average errors against the signed arm errors from the two reference experiments. Once their saved fits and the moment fits are available, run the following.
+
+~~~bash
+python -m scripts.estimator_lab.interaction_report lab/reader_work/moments \
+  --frozen 8baafce41721cba81536af8e4fde9ee85e0e3de6cd4e499e0818455df269d3b7 --scope final
+~~~

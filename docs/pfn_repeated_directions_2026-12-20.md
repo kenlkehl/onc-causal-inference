@@ -64,3 +64,41 @@ key=$("${fit[@]}")
 "${fit[@]}" --frozen "$key" --panel vectors --indices {0..11}
 python -m scripts.estimator_lab.direction_report "$out" --frozen "$key"
 ~~~
+
+## What did we learn?
+
+**At 20,000 patients, two separately trained scores sometimes distinguished a shared interaction from noise.** The correction helped most for continuous responses. At 5,000 patients, the fitted scores rarely agreed enough to support the correction. On the synthetic clinical notes the original hybrid was more accurate.
+
+The tables give root mean squared error in the **average treatment effect**. Binary errors are in percentage points, continuous errors in noise standard deviations and RMST errors in percent of the requested horizon. All 2,736 conditions had adequate observed follow-up for this comparison. Some records recur under many treatment questions.
+
+The primary comparison concerns selective treatment that depends on the same two latent quantities as prognosis. Each row below summarizes 12 populations. Direct fits a linear regression with both learned pair scores. Corrected pair uses the covariance between the scores. Corrected triple repeats that calculation with products of three directions. Adaptive chooses the order with closer agreement in each evaluation group. Moment pair is the [separate quadratic estimate](pfn_shared_variation_2026-12-20.md) of shared variation.
+
+| Patients | Outcome | Hybrid | Linear | Direct | Corrected pair | Corrected triple | Adaptive | Moment pair |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 5,000 | Binary | 9.04 | 10.53 | 10.55 | 10.53 | 10.53 | 10.53 | 6.53 |
+| 5,000 | Continuous | .460 | .486 | .485 | .486 | .486 | .486 | .291 |
+| 5,000 | RMST | 6.58 | 7.56 | 7.56 | 7.56 | 7.56 | 7.56 | 4.86 |
+| 20,000 | Binary | 9.50 | 10.47 | 9.49 | 8.62 | 10.47 | 8.62 | 4.80 |
+| 20,000 | Continuous | .448 | .475 | .314 | .229 | .475 | .229 | .254 |
+| 20,000 | RMST | 6.83 | 7.35 | 6.72 | 6.18 | 7.35 | 6.18 | 3.90 |
+
+At 20,000, allowing for imperfect measurement reduced binary average-effect error from 9.49 with Direct to 8.62. The corresponding errors fell from .314 to .229 for continuous outcomes and 6.72 to 6.18 for RMST. For binary outcomes the errors in the two arm means fell from 6.08 and 4.10 to 5.85 and 3.37 points. Across all twelve analyses that omitted one population at a time, Corrected pair beat Linear. The reduction in average-effect error ranged from 1.03 to 2.66 points for binary outcomes, .179 to .273 for continuous responses and .43 to 1.75 for RMST.
+
+**What led to the outcome differences?** In those large studies the mean agreement statistic for pair scores was .060 for binary, .239 for continuous and .049 for RMST. Adaptive used a correction in at least one split in 3, 9 and 4 populations, respectively. At 5,000 patients the counts were 0, 0 and 1. Detecting the same feature twice requires enough signal in each discovery sample. Agreement can also reflect the same mistake in each fit.
+
+The larger studies with two weak directions showed a similar pattern. For binary outcomes the errors were 8.64 with Linear and 7.07 with Corrected pair. With a shared triple, Corrected triple gave 8.16 versus 8.34 with Linear. Its clearest gain there was for the continuous response, .215 versus .326. With different pairs affecting assignment and response, binary errors were .97 for both Linear and Adaptive. Across all randomized mechanisms at 20,000 the two gave .80 each.
+
+### Repeating the comparison with clinical histories
+
+These results average across 144 selective-treatment conditions per input and outcome in six synthetic oncology populations. Each study has 4,096 observed patients and 512 new patients. The same records underlie both representations.
+
+| Input | Outcome | Hybrid | Linear | Direct | Corrected pair | Corrected triple | Adaptive | Moment pair |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Notes | Binary | 6.17 | 8.90 | 8.89 | 8.90 | 8.90 | 8.90 | 16.56 |
+| Notes | Continuous | .376 | .534 | .532 | .534 | .534 | .534 | 1.182 |
+| Notes | RMST | 7.17 | 9.32 | 9.30 | 9.32 | 9.32 | 9.32 | 18.12 |
+| Recorded | Binary | 3.56 | 8.90 | 7.86 | 7.69 | 8.88 | 7.69 | 9.08 |
+| Recorded | Continuous | .204 | .539 | .403 | .368 | .529 | .367 | .547 |
+| Recorded | RMST | 3.35 | 9.23 | 7.34 | 6.81 | 9.07 | 6.80 | 9.24 |
+
+With notes, Adaptive changed at least one split in only 6 of 144 binary conditions, 9 continuous and 9 RMST conditions. Averaging its estimates equally with the hybrid made all three outcomes worse than the hybrid alone. Recorded measurements enabled more useful adjustment. The gap to the hybrid remained substantial. I would use the repeated fits to study what can be discovered in large datasets and retain the original estimator for these clinical inputs.

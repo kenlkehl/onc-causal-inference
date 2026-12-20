@@ -93,3 +93,61 @@ python -m scripts.estimator_lab.selection_experiment "$out" --frozen "$key" --re
 ```
 
 The prospective CUDA protocol digest is `0f33e5c120c5c6594d5167f3a41642c0094887f92965ee6927116da8cd3e2845`. All 24 feature-only fits passed before forecasting, retaining 12 to 25 leading directions. The smallest treatment arm had 1,045 patients at the smaller size.
+
+## Results with complete patient predictions
+
+**The change in the average treatment effect helped when the shared cause involved two factors. Substantial confounding remained.** For a shared triple, the improvement was small. These results cover all 1,008 conditions and seven fits per condition.
+
+This table gives average-effect root mean squared error under selective treatment, where the true effect is zero. The primary comparison is Shift against Joint. Hybrid uses the original treatment estimator. The units are percentage points for binary outcomes, noise standard deviations for continuous responses and percent of the horizon for RMST. Each entry summarizes twelve populations.
+
+| Shared cause | Patients | Outcome | Hybrid | Joint | Shift | Prognosis |
+|---|---:|---|---:|---:|---:|---:|
+| Pair | 5,000 | Binary | 9.04 | 9.45 | 6.31 | 6.31 |
+| Pair | 5,000 | Continuous | .460 | .464 | .284 | .284 |
+| Pair | 5,000 | RMST | 6.58 | 6.81 | 4.56 | 4.56 |
+| Pair | 20,000 | Binary | 9.50 | 9.76 | 8.24 | 8.23 |
+| Pair | 20,000 | Continuous | .448 | .449 | .375 | .375 |
+| Pair | 20,000 | RMST | 6.83 | 6.97 | 5.76 | 5.76 |
+| Triple | 5,000 | Binary | 7.70 | 7.67 | 7.67 | 7.67 |
+| Triple | 5,000 | Continuous | .319 | .326 | .326 | .326 |
+| Triple | 5,000 | RMST | 4.90 | 5.21 | 5.21 | 5.21 |
+| Triple | 20,000 | Binary | 7.75 | 7.88 | 7.61 | 7.61 |
+| Triple | 20,000 | Continuous | .307 | .311 | .297 | .297 |
+| Triple | 20,000 | RMST | 5.01 | 5.20 | 5.02 | 5.02 |
+
+Pooling both sizes, Shift reduced binary error for Pair from 9.61 to 7.34 points. The reduction ranged from 1.72 to 2.45 points when omitting one population at a time. For continuous outcomes error dropped from .457 to .333, and for RMST from 6.89 to 5.19. Selection activated in 7 of 12 smaller and 12 of 12 larger Pair studies. For Triple, the corresponding numbers were 1 and 4. The correction moved the average for binary Pair studies but left 1.60 points of spurious within-study variation in benefit.
+
+Prognosis primarily improved the two arm predictions. For Pair the binary arm error dropped from 16.09 with Joint to 15.76 with Shift and 14.47 with Prognosis. Pooled grouped calibration error fell from 5.82 to 4.83 and 4.62. The analogous arm errors were .743, .724 and .648 for continuous outcomes, and 11.32, 11.07 and 10.10 for RMST.
+
+### Other treatment questions
+
+* With selective assignment, binary average-effect error fell from 7.69 to 5.63 for Modifier and from 10.78 to 9.48 for Mixture. For Two weak it barely moved, from 8.16 to 8.08.
+* Separate triggered the correction in 20 of 24 studies. The treatment interaction was present, but a different combination of measurements predicted prognosis. Binary average-effect error was .75 points with both Joint and Shift. Detecting an assignment interaction does not establish that it causes bias.
+* Across 168 randomized settings per outcome, Shift activated five times. Binary average-effect error went from 1.10 to 1.11 points. Both had patient-level error of 3.96. The original hybrid had lower patient-level error of 3.74. Across the selective settings the three CATE errors were 8.82 with Joint, 8.01 with Shift and 10.07 with the hybrid. These comparisons support retaining the randomized and observational settings separately.
+
+The [average-only comparison](pfn_shared_variation_2026-12-20.md) evaluates a different way to adjust for all pairs simultaneously. A [second comparison](pfn_repeated_directions_2026-12-20.md) tries to learn the same interaction independently on different patients.
+
+## Why was Pair worse with more patients?
+
+Part of the answer was how the algorithm chose between a single principal component and a learned combination. One search used a beta tail and could return arbitrarily small values. The other drew 511 reference maxima, so its smallest possible tail was 1/512. As evidence strengthened, the first method could win purely because the other had reached the limit of its numerical resolution.
+
+I checked this explanation in a [retrospective calculation](../scripts/estimator_lab/selection_resolution.py). I kept the decision to apply a correction fixed. When two or more candidate tails were at or below 1/512 before the fourfold adjustment, I used the candidate that explained more of the treatment signal, as measured by $J$. This respects the common resolution limit. Favoring the largest raw alignment can itself favor a more flexible model. It is a heuristic to evaluate prospectively.
+
+The recalculation uses the signed error of the original Joint mean and recomputes the change in its average contrast. It omits the clipping of individual predictions to the allowable outcome range. For the original corrections the largest absolute difference due to clipping was below .00006 in the reporting units. This does not guarantee that the revised corrections behave identically. I did not recompute patient-specific errors or calibration.
+
+| Pair with selective prescribing | Binary | Continuous | RMST |
+|---|---:|---:|---:|
+| 5,000 patients, original choice | 6.314 | .284 | 4.564 |
+| 5,000 patients, common resolution | 6.012 | .270 | 4.531 |
+| 20,000 patients, original choice | 8.237 | .375 | 5.756 |
+| 20,000 patients, common resolution | **5.675** | **.235** | **4.378** |
+
+At 20,000 patients the revised comparison picked a different direction in eight of the twelve Pair studies. Binary error improved in seven of the eight. The improvement in the root mean squared error across populations ranged from 1.91 to 2.94 points when leaving out one at a time. One population still had 16.60 points of error. At that study size none of the Triple or Single choices changed. For Separate, continuous error rose from .022 to .026 and RMST error from .445 to .480. None of the randomized settings reached the resolution limit.
+
+The [tests](../tests/test_selection_resolution.py) check the activation rule, complete crossing of conditions, agreement with the original projection and agreement of the new unregularized shift with direct least squares. This calculation leaves the original fits and the offline reader unchanged. To reproduce it, use the saved comparison above and the same simulation inputs.
+
+~~~bash
+d=lab/reader_work/selection_resolution
+python -m scripts.estimator_lab.selection_resolution "$d" --indices {0..11}
+python -m scripts.estimator_lab.selection_resolution "$d" --report
+~~~
