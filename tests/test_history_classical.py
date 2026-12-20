@@ -83,3 +83,29 @@ def test_matched_bootstrap_preserves_case_repetitions():
         np.testing.assert_allclose(paired[column], expected)
     with pytest.raises(ValueError):
         analysis.paired(q.iloc[:-1], n=10)
+
+
+def test_second_draw_followup_forecasts(tmp_path):
+    from scripts.estimator_lab.history_classical_report import forecast_names
+
+    plan = {"followup": "all", "alternates": ["calibrated", "limited", "mean"]}
+    spec = {"secondary": {"methods": ["reference", "groups"]}}
+    assert (
+        forecast_names(True, spec, plan, "all", "rmst") == spec["secondary"]["methods"]
+    )
+    for reader, outcome in (("full", "rmst"), ("all", "binary"), ("all", "continuous")):
+        assert forecast_names(False, spec, plan, reader, outcome) == ["reference"]
+
+    names = forecast_names(False, spec, plan, "all", "rmst")
+    dst = tmp_path / "predictions.json"
+    data = {
+        k: np.full((5, 2), float(i))
+        for i, k in enumerate(["reference", *plan["alternates"]])
+    }
+    checksum = check.archive.save(dst, "all", data, 5)
+    values = check.archive.read(dst, "all", checksum, 5, names)
+    np.testing.assert_array_equal(values["reference"], data["reference"])
+    del data["limited"]
+    checksum = check.archive.save(dst, "all", data, 5)
+    with pytest.raises(ValueError, match="different forecasts"):
+        check.archive.read(dst, "all", checksum, 5, names)

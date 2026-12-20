@@ -352,9 +352,34 @@ def resolution(rows):
     return values
 
 
+def trajectory_weights(rows):
+    """Only the 18 mean weights for the two representations, never note text."""
+    cells = set(
+        product(
+            ("table", "mixed", "series"),
+            ("binary", "continuous", "rmst"),
+            ("random", "observed"),
+        )
+    )
+    for row in rows:
+        if len(row) != 5 or tuple(row[:3]) not in cells:
+            raise ValueError("unexpected trajectory weight group")
+        cells.remove(tuple(row[:3]))
+        if not all(0.0 <= float(value) <= 1.0 for value in row[3:]):
+            raise ValueError("invalid trajectory weight")
+        yield row
+    if cells:
+        raise ValueError("incomplete trajectory weights")
+
+
 def parse(name, rows):
     rows = iter(rows)
     first = next(rows, None)
+    if Path(name).as_posix() == "transport_paths/summary/weights.csv":
+        if first != ["setting", "ot", "policy", "text", "combined"]:
+            raise ValueError("unexpected trajectory weight columns")
+        first = [*first[:3], "text_weight", "combined_weight"]
+        rows = trajectory_weights(rows)
     if (
         Path(name).as_posix().endswith("/rank_trial/resolution.csv")
         and first == RANK_HEADER

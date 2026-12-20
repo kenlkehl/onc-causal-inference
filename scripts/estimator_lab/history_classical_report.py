@@ -13,6 +13,14 @@ CONTRAST = ["cate", "avg", "within", "cerr", "terr", "ccal", "tcal"]
 STATS = ["dmse", "dave", "dcmse", "cmse", "tmse", "ccalsq", "tcalsq"]
 
 
+def forecast_names(first, spec, plan, reader, outcome):
+    """Match the frozen archive layout even when scoring only the reference."""
+    if first:
+        return spec["secondary"]["methods"]
+    extra = outcome == "rmst" and reader == plan["followup"]
+    return ["reference", *(plan["alternates"] if extra else [])]
+
+
 def matched(a):
     if not a.frozen:
         raise ValueError("the supplemental protocol is required")
@@ -39,7 +47,9 @@ def matched(a):
             old = original["scores"][reader]
             if not first:
                 old = old["reference"]
-            names = spec["secondary"]["methods"] if first else ["reference"]
+            names = forecast_names(first, spec, plan, reader, info["ot"])
+            if not first and set(original["scores"][reader]) != set(names):
+                raise ValueError("incomplete second-draw scores")
             forecasts = control.archive.read(
                 source,
                 reader,

@@ -81,3 +81,26 @@ The table gives **changes in mean squared error multiplied by one million** in t
 Individual improved the measured historical loss over Study on arm forecasts, average benefit and variation in benefit. The loss on the two average arm levels moved slightly in the other direction, with uncertainty of about the same size. Study averages and average benefit measure different things. A model can miss both arm levels by similar amounts and still give an accurate treatment difference.
 
 The treatment signal in this comparison was less precise within each outcome type. For example, in the binary simulations the change for Individual versus Reference was −.57 squared percentage points with standard error .38. This comes from multiplying the change of −.000354 in normalized squared error by $40^2$. One cannot infer a decrease in root mean squared error of .57 points from that calculation. In the RMST experiments the corresponding change was −1.35 squared percentage points of the horizon, with standard error .47.
+
+## Did the advantage transfer?
+
+The frozen adjustments were scored in 4,392 conditions from seven development collections. The primary summary gives the same weight to each collection that includes the endpoint. There were seven for binary outcomes and four each for continuous outcomes and RMST. The following values are root mean squared errors on the original reporting scales. Unlike the randomized estimates above, these measurements use the simulator’s conditional means for scoring.
+
+| Outcome | Adjustment | Patient effect | Average effect | Arm predictions | Calibration 0 / 1 |
+|---|---|---:|---:|---:|---:|
+| Binary | Reference | 6.245 | 2.958 | 6.649 | 2.887 / 2.908 |
+| Binary | Study | 6.216 | 2.958 | 6.612 | 2.799 / 2.822 |
+| Binary | Individual | 6.268 | 2.955 | 6.615 | 2.821 / 2.848 |
+| Binary | Half | 6.205 | 2.956 | 6.602 | 2.797 / 2.829 |
+| Continuous | Reference | .3016 | .1590 | .3550 | .1265 / .1236 |
+| Continuous | Study | .3022 | .1590 | .3555 | .1251 / .1239 |
+| Continuous | Individual | .3006 | .1586 | .3552 | .1253 / .1223 |
+| Continuous | Half | .3006 | .1588 | .3543 | .1245 / .1214 |
+| RMST | Reference | 6.042 | 3.099 | 6.445 | 2.672 / 2.963 |
+| RMST | Study | 6.071 | 3.101 | 6.424 | 2.603 / 2.893 |
+| RMST | Individual | 6.017 | 3.089 | 6.375 | 2.537 / 2.812 |
+| RMST | Half | 6.013 | 3.094 | 6.385 | 2.562 / 2.847 |
+
+The differences in benefit prediction were small and depended on which studies received the most weight. Giving each condition the same weight changed binary patient-effect error from 5.647 for Reference to 5.631 for Individual, reversing the direction in the main comparison. One collection with cancellation of signals had binary errors of 4.02 and 4.45 respectively. In the clinical collection Individual also slightly worsened patient-effect error for all three endpoints. The more consistent improvement was in grouped arm calibration. The evidence supports retaining Reference for the next independent comparison.
+
+The [aggregate archive](pfn_reader_evidence_2026-12-20.zip) contains both weighting schemes in `person/summary` and the historical comparison in `person/fit/factual.csv`.

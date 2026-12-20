@@ -234,3 +234,25 @@ def test_release_only_designed_aggregate_trial_values():
     ]:
         with pytest.raises(ValueError):
             archive.parse(file, rows)
+
+
+def test_aggregate_reader_weights_are_numeric_and_complete():
+    from itertools import product
+
+    path = "transport_paths/summary/weights.csv"
+    header = ["setting", "ot", "policy", "text", "combined"]
+    grid = product(
+        ("table", "mixed", "series"),
+        ("binary", "continuous", "rmst"),
+        ("random", "observed"),
+    )
+    data = [header, *[[*key, "0.4", "0.7"] for key in grid]]
+    assert b"text_weight,combined_weight" in archive.parse(path, data)
+    with pytest.raises(ValueError):
+        archive.parse("notes.csv", data)
+    for rows in [data[:-1], data + [data[1]], [header + ["id"], *data[1:]]]:
+        with pytest.raises(ValueError):
+            archive.parse(path, rows)
+    for value in ("nan", "inf", "1.5", "note text"):
+        with pytest.raises(ValueError):
+            archive.parse(path, [header, [*data[1][:3], value, "0.5"], *data[2:]])
