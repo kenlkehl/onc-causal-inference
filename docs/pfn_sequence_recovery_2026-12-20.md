@@ -30,3 +30,39 @@ out=lab/reader_work/sequence
 python -m scripts.estimator_lab.sequence_inputs "$cache" "$out" {0..5}
 python -m scripts.estimator_lab.sequence_probe "$out"
 ~~~
+
+The [treatment comparison](../scripts/estimator_lab/sequence_studies.py) uses the isolated [regression solver](pfn_arm_solver_2026-12-20.md) for all four new readers. It compares each treatment, response, follow-up record and expected outcome with the original comparison using the study fingerprint. The comparison also repeats earlier predictions under the two treatment policies for the level and triple studies at all three endpoints in the first cohort. A discrepancy above 0.0000001 in any stored score stops the comparison. The study digest for this run is `2c17f5c2314209062c9b47d34ada6c3e6e74266a686eb4ae8ad08a834b78b304`.
+
+~~~bash
+trial=(python -m scripts.estimator_lab.sequence_studies "$out")
+key=$("${trial[@]}")
+"${trial[@]}" --frozen "$key" --indices {0..5}
+"${trial[@]}" --frozen "$key" --report
+~~~
+
+## How much of each trajectory survived?
+
+A larger representation made several quantities much easier to recover. Short-term variability benefited even at the same width. Simple population curves were better at estimating recent level and change than three principal components of the two-clock paths.
+
+The entries below are mean percentages of variance recovered across six cohorts. The first five columns use the same diagnostic linear regression. The last two columns show how well the product of three threshold indicators could be reconstructed, first using linear estimates of the indicators and then using a learned monotone calibration of each. Each product uses a recent level, change and bend in three different measurement types.
+
+| Source and path representation | Recent level | Change | Bend | Variability | Change × variability | Three indicators, linear | Three indicators, calibrated |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Notes, original curves | 77.9 | 56.5 | 32.2 | 55.9 | 30.5 | 2.5 | 5.5 |
+| Notes, two clocks, 4 features | 68.8 | 49.4 | 24.5 | 68.7 | 34.7 | 1.6 | 3.0 |
+| Notes, two clocks, 8 features | 77.0 | 64.8 | 47.5 | 68.2 | 44.3 | 5.3 | 9.8 |
+| Notes, visits, 4 features | 71.7 | 53.6 | 42.0 | 68.7 | 37.2 | 3.7 | 6.3 |
+| Notes, visits, 8 features | 78.0 | 67.3 | 53.8 | 68.2 | 45.7 | 6.2 | 12.0 |
+| Recorded, original curves | 79.0 | 57.0 | 34.7 | 60.7 | 33.2 | 2.8 | 6.1 |
+| Recorded, two clocks, 4 features | 69.6 | 49.6 | 27.1 | 75.7 | 37.9 | 1.8 | 3.5 |
+| Recorded, two clocks, 8 features | 78.0 | 65.9 | 52.6 | 75.3 | 49.2 | 5.9 | 11.4 |
+| Recorded, visits, 4 features | 72.5 | 52.4 | 48.9 | 75.6 | 39.8 | 4.2 | 7.4 |
+| Recorded, visits, 8 features | 79.1 | 68.8 | 60.9 | 75.3 | 51.0 | 7.2 | 14.6 |
+
+Several errors compound. With eight features per measurement and both clocks, the calibrated note readout recovered 60.2%, 47.6% and 32.4% of the variation in the three separate indicators. Multiplying these would give 9.3% if the factors and their measurement errors behaved independently. The actual average was 9.8%. The bend in this particular simulation depends heavily on two observations in the middle of the visit sequence. That favors visit position as a clock. In a different study, elapsed time relative to the treatment decision might matter more.
+
+The nonlinear diagnostic approximately doubled recovery of the three-way product for the original curves. Even the best diagnostic in this table left over 85% of the variation unresolved. The treatment learner has the harder task of working with one response per patient, without even knowing the measurements or thresholds involved.
+
+### Units and patient isolation
+
+A [separate test](../tests/test_irregular_units.py) rescaled time and changed measurement units and offsets consistently in a synthetic panel. The learned features agreed within numerical tolerance. Changing units in the prediction sample alone changed predictions of the path coordinates. A site that switches reporting units without identifying the conversion still presents a problem. These checks apply to the sequence model after grouping observations. They do not demonstrate that the text classifier recognizes new unit conventions.
