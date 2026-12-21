@@ -95,7 +95,7 @@ _V3_BLOCK_ORDER: tuple[str, ...] = (
     "cadence",
 )
 _BLOCK_PRIORITY: Mapping[str, int] = {nm: i for i, nm in enumerate(_V3_BLOCK_ORDER)}
-_COMPACT_SET: frozenset[str] = frozenset(COMPACT_BLOCKS_V2) | frozenset({"text_num_neural"})
+_COMPACT_SET: frozenset[str] = frozenset(COMPACT_BLOCKS_V2) | frozenset({"text_num_neural", "neural_mil"})
 
 # Process-local memoization cache for model directory SHA-256 provenance hashing
 _WEIGHTS_HASH_CACHE: dict[tuple[str, tuple[tuple[str, int, int], ...]], str] = {}
@@ -380,6 +380,31 @@ def _attach_fold_num_km_to_bundles(
         _one(bf_va, fn_res.Z_va, fn_res.cad_va),
         _one(bf_q, fn_res.Z_q, fn_res.cad_q),
     )
+
+
+def _attach_fold_mil_to_bundles(
+    bf_tr: _BlockBundle,
+    bf_va: _BlockBundle,
+    bf_q: _BlockBundle,
+    mil_res: Any,
+) -> tuple[_BlockBundle, _BlockBundle, _BlockBundle]:
+    """Attach strictly fold-local narrow MIL bottleneck block without mutating inputs."""
+    if mil_res is None or mil_res.Z_tr.shape[1] == 0:
+        return bf_tr, bf_va, bf_q
+
+    def _one(bf: _BlockBundle, Z_m: np.ndarray) -> _BlockBundle:
+        nb = dict(bf.blocks)
+        nn = {k: list(v) for k, v in bf.feature_names.items()}
+        order_list = list(bf.block_order)
+        nb["neural_mil"] = np.ascontiguousarray(
+            np.where(np.isfinite(Z_m), Z_m, 0.0), dtype=np.float64
+        )
+        nn["neural_mil"] = list(mil_res.feature_names)
+        if "neural_mil" not in order_list:
+            order_list.append("neural_mil")
+        return _BlockBundle(nb, nn, tuple(order_list))
+
+    return _one(bf_tr, mil_res.Z_tr), _one(bf_va, mil_res.Z_va), _one(bf_q, mil_res.Z_q)
 
 
 _CADENCE_NAME_TOKENS: tuple[str, ...] = (
@@ -6192,6 +6217,7 @@ def _fit_outer_fold_universe(
     tr_only_het_activation: bool = False,
     v33_deep: bool = False,
     v34_hardened: bool = False,
+    in_folds_override: np.ndarray | None = None,
 ) -> _OuterFoldResult:
     """Hermetically sealed outer-fold universe: NEVER receives Y_va or A_va!
 
@@ -6224,8 +6250,12 @@ def _fit_outer_fold_universe(
 
     n0_tr, n1_tr = int(np.sum(A_tr < 0.5)), int(np.sum(A_tr >= 0.5))
     n_min_tr = min(n0_tr, n1_tr)
-    M_in = 3 if (n_min_tr >= 12 and n_tr >= 60) else 2
-    in_folds = _swap_symmetric_folds(A_tr_int, M_in, seed=seed + 101 + fold_k * 31)
+    if in_folds_override is not None and len(in_folds_override) == n_tr:
+        in_folds = np.asarray(in_folds_override, dtype=np.int64)
+        M_in = int(len(np.unique(in_folds)))
+    else:
+        M_in = 3 if (n_min_tr >= 12 and n_tr >= 60) else 2
+        in_folds = _swap_symmetric_folds(A_tr_int, M_in, seed=seed + 101 + fold_k * 31)
     uniq_in = np.unique(in_folds)
 
     pi_min_tr = min(float(np.mean(A_tr)), 1.0 - float(np.mean(A_tr)))
@@ -7326,14 +7356,25 @@ class _OutsideInCausalPipelineBase:
                 fallback_reason=None,
                 encoder_fingerprint=fp,
             )
-        if not self.use_neural_text:
+        if not self.use_neural_text or (
+            bool(getattr(self, "use_neural_mil", False))
+            and bool(getattr(self, "mil_replace_note_embedder", True))
+        ):
             return _NeuralResolution(
                 embedder=None,
                 active=False,
                 model_path=None,
                 weights_sha256=None,
                 device_used=None,
-                fallback_reason="disabled_by_config",
+                fallback_reason=(
+                    "replaced_by_neural_mil"
+                    if (
+                        self.use_neural_text
+                        and bool(getattr(self, "use_neural_mil", False))
+                        and bool(getattr(self, "mil_replace_note_embedder", True))
+                    )
+                    else "disabled_by_config"
+                ),
             )
 
         try:
@@ -7755,6 +7796,22 @@ class _OutsideInCausalPipelineBase:
         base_feat = MultimodalLongitudinalFeaturizerV2(note_embedder=neural_res.embedder)
         cache = base_feat.prepare_cache(study_feat)
         num_cache = self._prepare_neural_numeric_cache(study_feat)
+        mil_cache = None
+        if bool(getattr(self, "use_neural_mil", False)):
+            from oci.swarm_pipeline.neural_mil import prepare_mil_chunk_cache
+            from oci.swarm_pipeline.neural_text import DEFAULT_CLINICAL_ENCODER_PATH
+
+            mil_mode_u = str(getattr(self, "mil_mode", "tier1_frozen"))
+            mil_model_u = str(getattr(self, "mil_model_path", None) or DEFAULT_CLINICAL_ENCODER_PATH)
+            mil_cache = prepare_mil_chunk_cache(
+                study_feat,
+                model_path=mil_model_u,
+                device=str(getattr(self, "neural_device", "auto")),
+                max_chunks_per_patient=int(getattr(self, "mil_max_chunks_per_patient", 1024)),
+                need_token_ids=(mil_mode_u == "tier2_unfrozen"),
+                exclude_cadence=excl_cad,
+                encode_fn=getattr(self, "mil_encode_fn", None),
+            )
 
         if self._v34_hardened and is_rmst:
             assert t_norm_ctx is not None and ev_ctx is not None
@@ -7831,6 +7888,10 @@ class _OutsideInCausalPipelineBase:
         fold_num_clusters: list[int] = []
         fold_num_covs: list[float] = []
         fold_num_cols: list[int] = []
+        fold_mil_cols: list[int] = []
+        fold_mil_dina_acc: list[bool] = []
+        fold_mil_times: list[float] = []
+        fold_mil_inner_m: list[int] = []
         X_bal_ctx = study.X_manual_ctx
 
         fold_meta: list[tuple[int, np.ndarray, _BlockBundle]] = []
@@ -7868,6 +7929,46 @@ class _OutsideInCausalPipelineBase:
                 fold_num_covs.append(float(fn_res.mean_coverage))
                 fold_num_cols.append(int(fn_res.Z_tr.shape[1]))
 
+            in_folds_k: np.ndarray | None = None
+            if mil_cache is not None and mil_cache.active:
+                from oci.swarm_pipeline.neural_mil import fit_transform_fold_mil
+
+                a_tr_k = a_int[tr]
+                n_tr_k = len(tr)
+                n_min_tr_k = int(min(np.sum(a_tr_k == 0), np.sum(a_tr_k == 1)))
+                req_m = max(2, int(getattr(self, "mil_inner_folds", 5)))
+                if n_min_tr_k >= 4 * req_m and n_tr_k >= 16 * req_m:
+                    m_in_k = req_m
+                elif n_min_tr_k >= 12 and n_tr_k >= 60:
+                    m_in_k = 3
+                else:
+                    m_in_k = 2
+                in_folds_k = _swap_symmetric_folds(a_tr_k, m_in_k, seed=seed + 101 + k * 31)
+                mil_res = fit_transform_fold_mil(
+                    mil_cache,
+                    tr,
+                    va,
+                    a_tr_k,
+                    y_raw[tr],
+                    ot,
+                    in_folds_k,
+                    t_tr_norm=t_norm_ctx[tr] if t_norm_ctx is not None else None,
+                    ev_tr=ev_ctx[tr] if ev_ctx is not None else None,
+                    mode=str(getattr(self, "mil_mode", "tier1_frozen")),  # type: ignore[arg-type]
+                    device=str(getattr(self, "neural_device", "auto")),
+                    top_k_chunks=int(getattr(self, "mil_top_k_chunks", 32)),
+                    unfreeze_layers=int(getattr(self, "mil_unfreeze_layers", 6)),
+                    max_epochs_tier1=int(getattr(self, "mil_max_epochs_tier1", 32)),
+                    max_epochs_tier2=int(getattr(self, "mil_max_epochs_tier2", 10)),
+                    seed=seed,
+                    fold_k=k,
+                )
+                bf_tr, bf_va, bf_q = _attach_fold_mil_to_bundles(bf_tr, bf_va, bf_q, mil_res)
+                fold_mil_cols.append(int(mil_res.Z_tr.shape[1]))
+                fold_mil_dina_acc.append(bool(mil_res.dina_accepted))
+                fold_mil_times.append(float(mil_res.fit_time_s))
+                fold_mil_inner_m.append(int(m_in_k))
+
             # Hermetically sealed outer-fold kwargs: Y_ctx[va] and A_ctx[va] are NOT PASSED!
             fold_meta.append((k, va, bf_va))
             fold_kwargs_list.append(
@@ -7892,6 +7993,7 @@ class _OutsideInCausalPipelineBase:
                     "tr_only_het_activation": self._v32_hardened,
                     "v33_deep": self._v33_deep,
                     "v34_hardened": self._v34_hardened,
+                    "in_folds_override": in_folds_k,
                 }
             )
 
@@ -8252,6 +8354,18 @@ class _OutsideInCausalPipelineBase:
                     v33_extra["neural_max_length"] = None
                     v33_extra["neural_max_chunks_per_note"] = None
                     v33_extra["neural_chunk_overlap"] = None
+                if mil_cache is not None:
+                    v33_extra["neural_mil_active"] = bool(mil_cache.active and bool(fold_mil_cols))
+                    v33_extra["neural_mil_mode"] = str(getattr(self, "mil_mode", "tier1_frozen"))
+                    v33_extra["neural_mil_model_path"] = mil_cache.model_path
+                    v33_extra["neural_mil_fallback_reason"] = mil_cache.fallback_reason
+                    v33_extra["neural_mil_inner_folds"] = int(fold_mil_inner_m[0]) if fold_mil_inner_m else None
+                    v33_extra["neural_mil_n_features"] = int(fold_mil_cols[0]) if fold_mil_cols else 0
+                    v33_extra["neural_mil_dina_accepted_folds"] = int(sum(fold_mil_dina_acc))
+                    v33_extra["neural_mil_encode_time_s"] = round(float(mil_cache.encode_time_s), 2)
+                    v33_extra["neural_mil_fit_time_s"] = round(float(sum(fold_mil_times)), 2)
+                else:
+                    v33_extra["neural_mil_active"] = False
         else:
             bal_diag = _compute_weighted_balance_diagnostics(X_bal_ctx, A, e_oof)
         v31_extra: dict[str, Any] = {}
@@ -8759,6 +8873,17 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         note_max_length: int = 256,
         note_max_chunks_per_note: int = 16,
         note_chunk_overlap: int = 24,
+        use_neural_mil: bool = False,
+        mil_mode: str = "tier1_frozen",
+        mil_model_path: str | None = None,
+        mil_replace_note_embedder: bool = True,
+        mil_inner_folds: int = 5,
+        mil_max_chunks_per_patient: int = 1024,
+        mil_top_k_chunks: int = 32,
+        mil_unfreeze_layers: int = 6,
+        mil_max_epochs_tier1: int = 32,
+        mil_max_epochs_tier2: int = 10,
+        mil_encode_fn: Any | None = None,
     ) -> None:
         super().__init__(
             n_folds=n_folds,
@@ -8783,6 +8908,17 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         self.note_max_length = max(32, int(note_max_length))
         self.note_max_chunks_per_note = max(1, int(note_max_chunks_per_note))
         self.note_chunk_overlap = max(0, int(note_chunk_overlap))
+        self.use_neural_mil = bool(use_neural_mil)
+        self.mil_mode = str(mil_mode)
+        self.mil_model_path = mil_model_path
+        self.mil_replace_note_embedder = bool(mil_replace_note_embedder)
+        self.mil_inner_folds = max(2, int(mil_inner_folds))
+        self.mil_max_chunks_per_patient = max(32, int(mil_max_chunks_per_patient))
+        self.mil_top_k_chunks = max(4, int(mil_top_k_chunks))
+        self.mil_unfreeze_layers = max(1, int(mil_unfreeze_layers))
+        self.mil_max_epochs_tier1 = max(2, int(mil_max_epochs_tier1))
+        self.mil_max_epochs_tier2 = max(1, int(mil_max_epochs_tier2))
+        self.mil_encode_fn = mil_encode_fn
 
 
 __all__ = [
