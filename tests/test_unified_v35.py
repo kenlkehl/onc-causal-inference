@@ -137,16 +137,18 @@ def test_v35_unweighted_orth_rloss_rejects_misspecified_prognosis_and_preserves_
         assert float(np.ptp(p35.cate)) == 0.0, f"Expected exact constant CATE at alpha=0, got ptp={np.ptp(p35.cate)}"
         assert float(np.std(p35.cate)) < 1e-15
 
-    # 3. V3.4 determinism & provenance check
+    # 3. V3.4 determinism & resolved provenance check (Astra §7.2: None when neural_text disabled!)
     p34a = UnifiedCausalPipelineV34(n_folds=3, use_neural_text=False, use_neural_numeric=False, n_fold_jobs=1).fit_predict(st, seed=0)
     p34b = UnifiedCausalPipelineV34(n_folds=3, use_neural_text=False, use_neural_numeric=False, n_fold_jobs=1).fit_predict(st, seed=0)
     assert float(np.max(np.abs(p34a.cate - p34b.cate))) == 0.0
-    assert p35.extra["neural_note_pooling"] == "mean"
-    assert p35.extra["neural_chunk_pooling"] == "max"
-    assert p35.extra["neural_patient_pooling"] == "mean_max"
-    assert p35.extra["neural_max_length"] == 256
-    assert p35.extra["neural_max_chunks_per_note"] == 16
-    assert p35.extra["neural_chunk_overlap"] == 24
+    assert p35.extra["neural_text_active"] is False
+    assert p35.extra["neural_embedder_class"] is None
+    assert p35.extra["neural_note_pooling"] is None
+    assert p35.extra["neural_chunk_pooling"] is None
+    assert p35.extra["neural_patient_pooling"] is None
+    assert p35.extra["neural_max_length"] is None
+    assert p35.extra["neural_max_chunks_per_note"] is None
+    assert p35.extra["neural_chunk_overlap"] is None
 
 
 def test_sliding_chunk_overlap_and_high_chunk_cap() -> None:
@@ -165,3 +167,195 @@ def test_sliding_chunk_overlap_and_high_chunk_cap() -> None:
     assert ch_long[0][0] == 0 and ch_long[-1][-1] == 3499
     for c1, c2 in zip(ch_long[:-1], ch_long[1:]):
         assert len(set(c1) & set(c2)) >= 24
+
+
+def test_v35_audit_probe1_rloss_baseline_contrast_and_offset_invariance() -> None:
+    """Astra V3.5 Audit §2.1: exact R0 = R - W*tau0 baseline residual & treatment-offset invariance."""
+    g = np.repeat([1.0, 1.0, -1.0, -1.0], 100)
+    p = np.repeat([0.7, 0.3, 0.9, 0.1], 100)
+    a = (np.tile(np.arange(100), 4) < p * 100).astype(float)
+    b = np.repeat([0.6, -0.6, -0.6, 0.6], 100)
+    alphas = (0.0, 0.25, 0.5, 0.75, 1.0)
+    d = 0.5 * g
+    seen: dict[tuple[float, float], tuple[float, float]] = {}
+    for tau in (2.0, 0.0):
+        y = b + a * tau
+        dep = {al: (-d * al / 2.0, tau + d * al / 2.0) for al in alphas}
+        W = a - p
+        R = y - p * tau
+        for ratio in (0.5, 1.0):
+            chosen, diag = _select_deployed_rule_oof(
+                alphas,
+                dep,
+                a,
+                y,
+                outcome_type="continuous",
+                z_margin=1.66,
+                require_candidate_accepted=True,
+                e_oof=p,
+                require_orthogonal_rloss=True,
+                unweighted_orth_rloss=(ratio == 0.5),
+                orth_rloss_z_ratio=ratio,
+            )
+            assert chosen == 0.0, f"Falsely opened at tau={tau}, ratio={ratio}: {diag}"
+            for al in alphas[1:]:
+                exp_diff = float(np.mean((R - W * (tau + al * d)) ** 2 - (R - W * tau) ** 2))
+                got = diag["alpha_scores"][str(al)]
+                assert got["orth_rloss_mean_diff"] == pytest.approx(exp_diff, abs=1e-12)
+            s1 = diag["alpha_scores"]["1.0"]
+            seen[(tau, ratio)] = (float(s1["orth_rloss_mean_diff"]), float(s1["orth_rloss_z_improv"]))
+    for ratio in (0.5, 1.0):
+        assert seen[(2.0, ratio)][0] == pytest.approx(seen[(0.0, ratio)][0], abs=1e-12)
+        assert seen[(2.0, ratio)][1] == pytest.approx(seen[(0.0, ratio)][1], abs=1e-12)
+
+
+@pytest.mark.parametrize("outcome_type", ["binary", "continuous", "rmst"])
+def test_v35_audit_probe2_complete_treatment_separation_abstains(outcome_type: str) -> None:
+    """Astra V3.5 Audit §2.2: complete separation (A = X) must abstain cleanly across all endpoints."""
+    a = np.tile([0, 1], 200).astype(np.int8)
+    x = a.astype(float)[:, None]
+    y = a.astype(float)
+    kw: dict = {}
+    if outcome_type == "rmst":
+        y = 0.1 + 0.9 * y
+        kw.update(event_time_ctx=y, event_indicator_ctx=(1 - a), rmst_horizon=1.0)
+    st = FactualStudy("no_overlap", outcome_type, "tabular_only", a, y, 20, x, x[:20], **kw)
+    p = UnifiedCausalPipelineV35(
+        n_folds=5, n_fold_jobs=1, use_neural_numeric=False, use_neural_text=False
+    ).fit_predict(st, seed=0)
+    p.validate(20, outcome_type)
+    assert p.extra["abstained"] is True
+    assert p.extra["point_estimate_withheld"] is True
+    assert p.extra["abstention_reason"] == "treatment_positivity_violation"
+    assert not np.isfinite(p.ate)
+    assert p.extra["overlap_population_mass"] == pytest.approx(0.0, abs=1e-9)
+    assert p.extra["propensity_oof_auroc"] == pytest.approx(1.0, abs=1e-6)
+    if outcome_type in ("binary", "rmst"):
+        mlo, mhi = p.extra["manski_ate_bound"]
+        assert mlo <= 0.0 <= mhi
+
+
+def test_v35_audit_probe3_and_4_rmst_small_parity_support_and_confounded_bounds() -> None:
+    """Astra V3.5 Audit §3.1–§3.2: k=18/20 + 3-bit parity abstain; 4-bit confounded bounds safe."""
+    from oci.swarm_pipeline.unified_v3 import _check_conditional_rmst_support_and_bounds
+
+    n = 200
+    a = np.tile([0, 1], n).astype(np.int8)
+    for k in (18, 20, 30):
+        s = np.arange(n * 2) // 2 < k
+        t = np.where(s, np.where(a, 0.2, 0.3), 1.0)
+        e = (s & (a == 0)).astype(np.int8)
+        r = _check_conditional_rmst_support_and_bounds(
+            t_norm_ctx=t, ev_ctx=e, a_int=a, Z_ctx=s[:, None].astype(float), horizon=1.0, g_min_threshold=0.03, seed=0
+        )
+        assert r["support_failed"] is True, f"small{k} escaped conditional support check"
+
+    # 3-bit parity fully censored subgroup
+    X3 = np.repeat(((np.arange(8)[:, None] >> np.arange(3)) & 1), 50, axis=0).astype(float)
+    s3 = X3.sum(axis=1) % 2 == 1
+    r3 = _check_conditional_rmst_support_and_bounds(
+        t_norm_ctx=np.where(s3, np.where(a, 0.2, 0.3), 1.0),
+        ev_ctx=(s3 & (a == 0)).astype(np.int8),
+        a_int=a,
+        Z_ctx=X3,
+        horizon=1.0,
+        g_min_threshold=0.03,
+        seed=0,
+    )
+    assert r3["support_failed"] is True
+
+    # 4-bit parity confounded RMST: withhold standardized bounds & ensure true Manski covers 0.0!
+    X4 = np.repeat(((np.arange(16)[:, None] >> np.arange(4)) & 1), 50, axis=0).astype(float)
+    hi4 = X4.sum(axis=1) % 2 == 1
+    a4 = (np.arange(len(X4)) % 50 < np.where(hi4, 40, 10)).astype(np.int8)
+    r4 = _check_conditional_rmst_support_and_bounds(
+        t_norm_ctx=np.where(hi4, 0.9, 0.1),
+        ev_ctx=(~hi4).astype(np.int8),
+        a_int=a4,
+        Z_ctx=X4,
+        horizon=1.0,
+        g_min_threshold=0.03,
+        seed=0,
+    )
+    assert r4["support_failed"] is True
+    ib4 = r4["identification_bounds"]
+    assert ib4["ate_bound_low"] is None and ib4["ate_bound_high"] is None
+    assert ib4["standardized_bounds_withheld_reason"] == "unresolved_within_stratum_confounding"
+    assert ib4["manski_ate_bound"][0] <= 0.0 <= ib4["manski_ate_bound"][1]
+
+
+def test_v35_audit_survival_tie_cv_compact_breslow_and_digest_contract() -> None:
+    """Astra V3.5 Audit §3.3, §3.4 & §7.2: tie Brier algebra, compact Breslow exactness, digest."""
+    from oci.swarm_pipeline.schema import CausalPrediction
+    from oci.swarm_pipeline.unified_v3 import _ExactTimeRMSTArmModel, _smooth_time_basis_v33
+
+    # §3.3 exact event-first tie algebra: independent 1/2 event & 1/2 censor at tau=0.5
+    t = np.array([0.5] * 200 + [0.5] * 100 + [1.0] * 100, dtype=np.float64)
+    ev = np.array([1] * 200 + [0] * 100 + [0] * 100, dtype=np.int8)
+    by_ev, bw_ev = _ExactTimeRMSTArmModel._compute_ipcw_brier_targets(
+        t, ev, np.array([0.5]), np.array([1.0, 0.5]), np.array([0.5]), is_censor=False, eta_g=0.03
+    )
+    by_ce, bw_ce = _ExactTimeRMSTArmModel._compute_ipcw_brier_targets(
+        t, ev, np.array([0.5]), np.array([1.0, 0.5]), np.array([0.5]), is_censor=True, eta_g=0.03
+    )
+    assert float(np.sum(bw_ev * by_ev) / np.sum(bw_ev)) == pytest.approx(0.5, abs=1e-12)
+    assert float(np.sum(bw_ce * by_ce) / np.sum(bw_ce)) == pytest.approx(0.5, abs=1e-12)
+
+    # §3.4 chunked compact Breslow matches dense to < 1e-10
+    rng = np.random.default_rng(71)
+    Z = rng.normal(size=(160, 4))
+    t_a = rng.uniform(0.0, 1.0, size=160)
+    t_a[:6] = 0.0
+    t_a[6:16] = 0.4
+    ev_a = (rng.random(160) < 0.6).astype(np.int8)
+    m = _ExactTimeRMSTArmModel(v34_exact_rmst=True, max_times=100_000)
+    for is_c in (False, True):
+        grid = m._extract_exact_grid(t_a, ev_a, is_censor=is_c)
+        at_d, dm_d = m._event_counts_and_risk(t_a, ev_a, grid, is_censor=is_c, include_zero=True)
+        r_e, hr, hp, nr, ds = m._event_counts_and_risk_compact(t_a, ev_a, grid, is_censor=is_c, include_zero=True)
+        phi = _smooth_time_basis_v33(grid)
+        for phi_use in (None, phi):
+            l0_d, c_d = m._fit_breslow_beta(Z, at_d, dm_d, phi_use, 16.0)
+            l0_c, c_c = m._fit_breslow_beta_compact(Z, r_e, hr, hp, nr, ds, phi_use, 16.0, max_chunk_elems=2048)
+            assert np.allclose(l0_d, l0_c, atol=1e-10)
+            assert np.allclose(c_d, c_c, atol=1e-10)
+
+    # §7.2 digest hashes abstention metadata & validate rejects finite ate when withheld
+    p1 = CausalPrediction(
+        mu0=np.full(2, np.nan), mu1=np.full(2, np.nan), cate=np.full(2, np.nan),
+        ate=float("nan"), ate_se=float("nan"), ate_ci_low=float("nan"), ate_ci_high=float("nan"),
+        propensity_q=np.array([0.5, 0.5]),
+        extra={"abstained": True, "point_estimate_withheld": True, "abstention_reason": "r1"},
+    )
+    p2 = CausalPrediction(
+        mu0=np.full(2, np.nan), mu1=np.full(2, np.nan), cate=np.full(2, np.nan),
+        ate=float("nan"), ate_se=float("nan"), ate_ci_low=float("nan"), ate_ci_high=float("nan"),
+        propensity_q=np.array([0.5, 0.5]),
+        extra={"abstained": True, "point_estimate_withheld": True, "abstention_reason": "r2"},
+    )
+    p1.validate(2, "continuous")
+    assert p1.digest("s1", "v35") != p2.digest("s1", "v35")
+    p_bad = CausalPrediction(
+        mu0=np.full(2, np.nan), mu1=np.full(2, np.nan), cate=np.full(2, np.nan),
+        ate=0.1, ate_se=float("nan"), ate_ci_low=float("nan"), ate_ci_high=float("nan"),
+        propensity_q=np.array([0.5, 0.5]),
+        extra={"abstained": True, "point_estimate_withheld": True, "abstention_reason": "r1"},
+    )
+    with pytest.raises(ValueError, match="non-finite"):
+        p_bad.validate(2, "continuous")
+
+    # Small-n inner-fold simplex guard (n=40, 3 folds -> inner sub_mask < 16)
+    st_small = FactualStudy(
+        "small_n",
+        "continuous",
+        "tabular_only",
+        np.tile([0, 1], 20).astype(np.int8),
+        np.arange(40.0) / 40.0,
+        4,
+        X_manual_ctx=np.arange(40.0)[:, None] / 40.0,
+        X_manual_q=np.arange(4.0)[:, None] / 40.0,
+    )
+    p_sm = UnifiedCausalPipelineV35(
+        n_folds=3, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False
+    ).fit_predict(st_small, seed=0)
+    p_sm.validate(4, "continuous")

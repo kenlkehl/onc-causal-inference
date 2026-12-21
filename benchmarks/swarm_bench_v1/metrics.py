@@ -363,7 +363,6 @@ def score_prediction(
         abstained
         and isinstance(pred.extra, Mapping)
         and pred.extra.get("point_estimate_withheld", False)
-        and not np.isfinite(pred.ate)
     )
     if withheld:
         return {

@@ -69,7 +69,7 @@ def _make_note_study(seed: int = 0) -> FactualStudy:
     return FactualStudy(
         study_id="test_splade_study",
         outcome_type="continuous",
-        modality="notes_only",
+        modality="longitudinal_text_only",
         A_ctx=A,
         Y_ctx=Y,
         n_q=len(h_q),
@@ -127,6 +127,38 @@ def test_splade_embedder_zero_leakage_order_and_burst_invariance() -> None:
     for bname in enc.block_order:
         assert np.max(np.abs(bf_tr1.blocks[bname] - bf_tr2.blocks[bname])) == 0.0
         assert np.max(np.abs(bf_va1.blocks[bname] - bf_va2.blocks[bname])) == 0.0
+
+    # 1b. Stale cache content-hash rejection (Astra §7.2): reusing cache built on different query notes MUST rebuild!
+    study_q_a = FactualStudy(
+        study_id="same_id",
+        outcome_type="continuous",
+        modality="longitudinal_text_only",
+        A_ctx=study.A_ctx[:8],
+        Y_ctx=study.Y_ctx[:8],
+        n_q=1,
+        histories_ctx=study.histories_ctx[:8],
+        histories_q=(PatientHistory(notes=(PatientNote(day=-1.0, note_type="clinical_note", text="Patient reports falls."),)),),
+    )
+    study_q_b = FactualStudy(
+        study_id="same_id",
+        outcome_type="continuous",
+        modality="longitudinal_text_only",
+        A_ctx=study.A_ctx[:8],
+        Y_ctx=study.Y_ctx[:8],
+        n_q=1,
+        histories_ctx=study.histories_ctx[:8],
+        histories_q=(PatientHistory(notes=(PatientNote(day=-1.0, note_type="clinical_note", text="Patient reports pain."),)),),
+    )
+    study_q_a.validate()
+    study_q_b.validate()
+    cache_a = enc.prepare_cache(study_q_a)
+    _, _, q_b_fresh = enc.clone().fit_transform_fold_with_query(
+        study_q_b, np.arange(6, dtype=np.int64), np.arange(6, 8, dtype=np.int64)
+    )
+    _, _, q_b_stale = enc.clone().fit_transform_fold_with_query(
+        study_q_b, np.arange(6, dtype=np.int64), np.arange(6, 8, dtype=np.int64), cache=cache_a
+    )
+    assert np.allclose(q_b_fresh.blocks["text_splade_sparse"], q_b_stale.blocks["text_splade_sparse"], atol=1e-12)
 
     # 2. Zero validation-fold leakage
     alt_ctx = list(study.histories_ctx)
@@ -237,7 +269,7 @@ def test_sparse_csr_numkm_compatibility_and_interpretable_labels() -> None:
 
 
 def test_static_ast_hygiene_splade_modules() -> None:
-    root = Path("/data1/ken/pcori_dev/onc-causal-inference-swarm-lab")
+    root = Path(__file__).resolve().parents[1]
     for rel in ("oci/longitudinal/clinical_splade.py", "oci/swarm_pipeline/neural_splade.py"):
         src = (root / rel).read_text(encoding="utf-8")
         tree = ast.parse(src)
@@ -301,14 +333,18 @@ def test_trained_checkpoint_intrinsic_polarity_synonyms_buried_and_numeric() -> 
     Zsn = Z_syn / np.maximum(np.linalg.norm(Z_syn, axis=1, keepdims=True), 1e-12)
     assert float(np.dot(Zsn[0], Zsn[1])) > float(np.dot(Zsn[0], Zsn[2])) + 0.15
 
-    # 3. Buried-sentence retention inside a long routine oncology note
+    # 3. Buried-sentence retention inside a long routine oncology note + matched filler-only negative control
     filler = "Routine oncology visit for interval surveillance imaging and medication reconciliation. " * 60
     short_s = "Patient had two falls last month and uses a walker."
     long_s = filler + " " + short_s + " " + filler
-    Z_bur = _to_dense([short_s, long_s])
+    filler_only = filler + " " + filler
+    Z_bur = _to_dense([short_s, long_s, filler_only])
     top_short = np.argsort(-Z_bur[0])[:10]
     retention = float(np.mean(Z_bur[1, top_short] >= 0.70 * Z_bur[0, top_short]))
     assert retention >= 0.70, f"Buried sentence peak retention too low: {retention:.2f}"
+    # Filler-only negative control must NOT fire on the inserted falls/walker top terms!
+    filler_fp = float(np.mean(Z_bur[2, top_short] >= 0.50 * Z_bur[0, top_short]))
+    assert filler_fp <= 0.20, f"Filler-only negative control false positive rate too high: {filler_fp:.2f}"
 
     # 4. NeuralNumericMentionEncoder works in BOTH splade_local AND hidden modes!
     h_num = tuple(
@@ -330,13 +366,14 @@ def test_trained_checkpoint_intrinsic_polarity_synonyms_buried_and_numeric() -> 
     st = FactualStudy(
         study_id="test_splade_num",
         outcome_type="continuous",
-        modality="notes_only",
+        modality="longitudinal_text_only",
         A_ctx=np.array([i % 2 for i in range(16)], dtype=np.int64),
         Y_ctx=np.zeros(16, dtype=np.float64),
         n_q=4,
         histories_ctx=h_num,
         histories_q=h_num[:4],
     )
+    st.validate()
     for smode in ("splade_local", "hidden"):
         n_enc = NeuralNumericMentionEncoder(
             model_name_or_path=DEFAULT_CLINICAL_SPLADE_PATH,
@@ -354,3 +391,84 @@ def test_trained_checkpoint_intrinsic_polarity_synonyms_buried_and_numeric() -> 
             sim_threshold=0.30 if smode == "splade_local" else 0.70,
         )
         assert res.n_clusters_kept >= 2, f"Expected >=2 numeric clusters in {smode}, got {res.n_clusters_kept}"
+
+    # 5. Astra §5.2 Probe 8: AST / ALT independent same-unit labs across all 6 templates (0.70 & 0.30)
+    def _hist_pair(u_v: int, v_v: int, k: int) -> PatientHistory:
+        a_s = f"AST {u_v} U/L"
+        b_s = f"ALT {v_v} U/L"
+        t = [a_s + ", " + b_s, b_s + ", " + a_s, a_s + "; " + b_s, b_s + "; " + a_s, a_s, b_s][k]
+        return PatientHistory(notes=(PatientNote(-2.0, "clinic", t),))
+
+    g_vals = np.arange(8) * 5 + 20
+    x_ast, y_alt = np.repeat(g_vals, 8), np.tile(g_vals, 8)
+    h_pair_ctx = tuple(_hist_pair(int(a), int(b), 0) for a, b in zip(x_ast, y_alt))
+    h_pair_q = tuple(_hist_pair(int(a), int(b), k) for k in range(6) for a, b in zip(x_ast, y_alt))
+    st_pair = FactualStudy(
+        study_id="test_ast_alt_pair",
+        outcome_type="continuous",
+        modality="longitudinal_text_only",
+        A_ctx=np.tile([0, 1], 32).astype(np.int8),
+        Y_ctx=np.zeros(64, dtype=np.float64),
+        n_q=len(h_pair_q),
+        histories_ctx=h_pair_ctx,
+        histories_q=h_pair_q,
+    )
+    st_pair.validate()
+    p_enc = NeuralNumericMentionEncoder(
+        model_name_or_path=DEFAULT_CLINICAL_SPLADE_PATH,
+        device="auto",
+        slot_mode="splade_local",
+        use_global_cache=False,
+    )
+    pcache = p_enc.prepare_study_cache(st_pair)
+    for thr in (0.70, 0.30):
+        pres = fit_transform_fold_num_km(
+            pcache.ctx, pcache.query, np.arange(56, dtype=np.int64), np.arange(56, 64, dtype=np.int64), sim_threshold=thr
+        )
+        assert pres.n_clusters_kept == 2, f"AST/ALT merged at thr={thr}: {pres.cluster_labels}"
+        for k_idx, Z_k in enumerate(np.array_split(pres.Z_q, 6)):
+            r_ast = max(abs(float(np.corrcoef(Z_k[:, c], x_ast)[0, 1])) if np.ptp(Z_k[:, c]) > 1e-9 else 0.0 for c in range(Z_k.shape[1]))
+            r_alt = max(abs(float(np.corrcoef(Z_k[:, c], y_alt)[0, 1])) if np.ptp(Z_k[:, c]) > 1e-9 else 0.0 for c in range(Z_k.shape[1]))
+            if k_idx != 5:
+                assert r_ast > 0.99, f"AST lost on template {k_idx} at thr={thr}: r={r_ast}"
+            if k_idx != 4:
+                assert r_alt > 0.99, f"ALT lost on template {k_idx} at thr={thr}: r={r_alt}"
+
+
+def test_splade_implicit_sparse_svd_and_public_api_provenance() -> None:
+    """Verify implicit sparse LinearOperator SVD exactness and resolved V3.5 provenance on SPLADE."""
+    from oci.swarm_pipeline.neural_splade import _fit_sparse_centered_svd, _transform_sparse_centered_svd
+    from oci.swarm_pipeline.unified_v3 import UnifiedCausalPipelineV35
+
+    # 1. Implicit sparse centered SVD matches transform to < 1e-10 without densifying
+    X_sp = sp_sparse.random(1200, 3500, density=0.015, format="csr", random_state=7, dtype=np.float64)
+    vm = np.ones(1200, dtype=bool)
+    ac = np.arange(3500, dtype=np.int64)
+    mu, V, S_fit = _fit_sparse_centered_svd(X_sp, vm, ac, 8)
+    S_tr = _transform_sparse_centered_svd(X_sp, vm, ac, mu, V)
+    assert np.allclose(S_fit, S_tr, atol=1e-10)
+
+    # 2. Public-API end-to-end V3.5 with SPLADE provider exports actual 64/16/128 provenance (not TinyOncBERT 256/24/16!)
+    vocab = ("falls", "dyspnea", "fatigue", "neuropathy", "anemia", "metastatic", "alone", "pain")
+    enc = FrozenClinicalSpladeEmbedder(
+        encode_fn=_synthetic_splade_encode_fn(vocab),
+        encode_fn_terms=vocab,
+        encode_fn_id="unit_prov_v1",
+        use_global_cache=False,
+        include_sparse_block=False,
+    )
+    st = _make_note_study(seed=21)
+    st.validate()
+    pred = UnifiedCausalPipelineV35(
+        n_folds=3,
+        n_fold_jobs=1,
+        use_neural_text=True,
+        use_neural_numeric=False,
+        note_embedder=enc,
+    ).fit_predict(st, seed=0)
+    pred.validate(st.n_q, "continuous")
+    assert pred.extra["neural_embedder_class"] == "FrozenClinicalSpladeEmbedder"
+    assert pred.extra["neural_max_length"] == 64
+    assert pred.extra["neural_chunk_overlap"] == 16
+    assert pred.extra["neural_max_chunks_per_note"] == 128
+    assert pred.extra["neural_include_sparse_block"] is False

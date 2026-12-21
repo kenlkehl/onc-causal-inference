@@ -388,8 +388,7 @@ def test_v33_exact_time_rmst_many_jump_convergence_73_74_and_sharp_manski_bounds
     assert p_ac.extra["abstention_reason"] == "insufficient_followup_support"
     assert p_ac.extra["ate_bound_low"] == pytest.approx(-0.8, abs=1e-12)
     assert p_ac.extra["ate_bound_high"] == pytest.approx(0.8, abs=1e-12)
-    assert p_ac.ate_ci_low == pytest.approx(-0.8, abs=1e-12)
-    assert p_ac.ate_ci_high == pytest.approx(0.8, abs=1e-12)
+    assert not np.isfinite(p_ac.ate) and not np.isfinite(p_ac.ate_ci_low) and not np.isfinite(p_ac.ate_ci_high)
 
     # 4) Asymmetric partial-event early stop: arm 1 has 50% events at 0.1 + 50% censored at 0.2 -> [0.15, 0.55]
     #    arm 0 all censored at 0.2 -> [0.2, 1.0]; sharp ATE bounds == [0.15 - 1.0, 0.55 - 0.2] == [-0.85, +0.35]

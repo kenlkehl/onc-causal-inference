@@ -437,6 +437,7 @@ def precompute_teacher_embeddings(
                 meta.get("teacher_model") == teacher_model
                 and meta.get("prompt_name") == prompt_name
                 and meta.get("corpus_signature") == manifest.get("signature")
+                and int(meta.get("max_length", -1)) == int(max_length)
                 and arr.shape[0] == expected_n
             ):
                 if _is_main(rank):

@@ -203,6 +203,8 @@ def _compute_model_dir_sha256(model_path: str | Path) -> str | None:
             "tokenizer_config.json",
             "vocab.txt",
             "special_tokens_map.json",
+            "pruned_vocab.json",
+            "splade_config.json",
         }
         files = sorted(
             [
@@ -400,11 +402,22 @@ _CADENCE_NAME_TOKENS: tuple[str, ...] = (
 
 
 _CADENCE_HEADER_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?i)\b(?:pre[-\s]?index\s+)?day\s*[+-]?\d+(?:\.\d+)?\b"),
-    re.compile(r"(?i)\b(?:registry|patient|record|case|chart|visit|encounter)\s*(?:id|no\.?|number|#)?\s*[:#-]?\s*[A-Za-z0-9_-]*\d[A-Za-z0-9_-]*\b"),
+    # Full ISO-8601 timestamps and explicit dates FIRST (before administrative visit labels)
+    re.compile(r"\b(?:19|20)\d{2}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"),
+    re.compile(r"\b(?:19|20)\d{2}-\d{2}-\d{2}\b"),
+    re.compile(r"\b\d{1,2}/\d{1,2}/\d{2,4}(?:\s+(?:at\s+)?\d{1,2}:\d{2}(?::\d{2})?)?\b"),
+    # Pre-index / study day markers (not prose like "day 3 of cycle 4" unless bracketed or pre-index)
+    re.compile(r"(?i)\[\s*(?:pre[-\s]?index\s+)?day\s*[+-]?\d+(?:\.\d+)?\s*\]"),
+    re.compile(r"(?i)\bpre[-\s]?index\s+day\s*[+-]?\d+(?:\.\d+)?\b"),
+    re.compile(r"(?i)(?:^|(?<=\|)\s*)day\s*[+-]?\d+(?:\.\d+)?\s*(?=:|\||$)"),
+    # Explicit administrative identifiers ONLY (requires explicit ID/No/#/colon delimiter so
+    # ordinary clinical prose like "Patient 68-year-old", "Patient 2+ edema", or "Patient 7.2 mg/dL"
+    # is never corrupted!)
+    re.compile(
+        r"(?i)\b(?:registry|patient|record|case|chart|visit|encounter)\s*"
+        r"(?:(?:id|no\.?|number)\s*[:#-]?\s*|[#:]\s*)[A-Za-z0-9_-]*\d[A-Za-z0-9_-]*\b"
+    ),
     re.compile(r"(?i)\b(?:mrn|fin|csn|har)\s*[:#-]?\s*[A-Za-z0-9_-]*\d[A-Za-z0-9_-]*\b"),
-    re.compile(r"\b\d{4}-\d{2}-\d{2}\b"),
-    re.compile(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b"),
 )
 
 
@@ -3372,16 +3385,106 @@ def _check_conditional_rmst_support_and_bounds(
     failed_leaf_info: list[dict[str, Any]] = []
     if Z_use is not None:
         is_cens_before_h = ((ev == 0) & (t_clip < 1.0 - 1e-12)).astype(np.int8)
+        n_cols_z = Z_use.shape[1]
+        low_card_cols = [
+            j for j in range(n_cols_z) if 2 <= np.unique(np.round(Z_use[:, j], 6)).size <= 4
+        ]
+
+        def _eval_stratum_support(
+            arm_v: int,
+            ta_sub: np.ndarray,
+            eva_sub: np.ndarray,
+            source: str,
+            *,
+            p_arm_cens: float,
+            n_strata_tested: int,
+            min_n_leaf: int = 8,
+        ) -> None:
+            nonlocal conditional_failed
+            n_l = int(len(ta_sub))
+            if n_l < min_n_leaf:
+                return
+            n_cens_l = int(np.sum((eva_sub == 0) & (ta_sub < 1.0 - 1e-12)))
+            # Require severe early-censoring dominance (>=85% and >=8 censored patients)
+            # AND statistically indisputable excess censoring over the arm marginal rate
+            # (Bonferroni-corrected exact binomial tail < 0.002 across tested strata),
+            # preventing small-cell random false abstentions on smooth survival studies.
+            if n_cens_l < max(min_n_leaf, int(math.ceil(0.85 * n_l))):
+                return
+            p_null = min(max(float(p_arm_cens), 1e-4), 0.85)
+            p_bonf = float(max(1, n_strata_tested)) * float(sp_stats.binom.sf(n_cens_l - 1, n_l, p_null))
+            if p_bonf >= 0.002:
+                return
+            _, _, g_l, _ = _compute_sharp_rmst_bounds(ta_sub, eva_sub, horizon=H)
+            n_risk_l = int(np.sum(ta_sub >= 1.0 - 1e-12))
+            worst_leaf_g[f"arm{arm_v}"] = min(worst_leaf_g[f"arm{arm_v}"], float(g_l))
+            # Trigger on either G_KM(1-) < g_min_threshold OR complete loss of risk set at H
+            risk_exhausted = bool(n_risk_l == 0)
+            if g_l < g_min_threshold or risk_exhausted:
+                conditional_failed = True
+                failed_leaf_info.append(
+                    {
+                        "arm": arm_v,
+                        "source": source,
+                        "n_leaf_oof": n_l,
+                        "n_cens_oof": n_cens_l,
+                        "n_at_risk_h_oof": n_risk_l,
+                        "g_km_h_minus_oof": float(g_l),
+                        "p_bonf": float(p_bonf),
+                    }
+                )
+
         for arm_v in (0, 1):
             ma = a_int == arm_v
             idx_arm = np.where(ma)[0]
             n_a = len(idx_arm)
             y_cens_a = is_cens_before_h[idx_arm]
-            if int(np.sum(y_cens_a)) < 10 or n_a < 40 or np.unique(y_cens_a).size < 2:
+            n_cens_arm = int(np.sum(y_cens_a))
+            if n_cens_arm < 8 or n_a < 24 or np.unique(y_cens_a).size < 2:
                 continue
-            # 2-fold cross-fitted subgroup censoring check strictly inside arm a:
-            # Prevents in-sample tree overfitting on random censoring while detecting genuine
-            # covariate-defined censoring collapse (G_KM(1- | X in leaf, A=a) < g_min_threshold).
+            p_arm_c = float(n_cens_arm) / float(n_a)
+
+            # 2a. Direct exact low-cardinality stratum checks (1D and joint discrete cells when compact):
+            # catches small fully-censored subgroups (k=18, 20) and parity interactions (X1^X2^X3)
+            # deterministically with exact binomial multiplicity control.
+            lc_scan = low_card_cols[:32]
+            n_1d_cells = sum(int(np.unique(np.round(Z_use[idx_arm, j], 6)).size) for j in lc_scan)
+            for j in lc_scan:
+                vals_j = np.round(Z_use[idx_arm, j], 6)
+                for uv in np.unique(vals_j):
+                    sm = vals_j == uv
+                    _eval_stratum_support(
+                        arm_v,
+                        t_clip[idx_arm[sm]],
+                        ev[idx_arm[sm]],
+                        f"1d_col{j}",
+                        p_arm_cens=p_arm_c,
+                        n_strata_tested=max(1, n_1d_cells),
+                        min_n_leaf=8,
+                    )
+
+            if 2 <= len(low_card_cols) <= 8:
+                Z_lc = np.round(Z_use[idx_arm][:, low_card_cols], 6)
+                cell_map: dict[tuple[float, ...], list[int]] = {}
+                for loc_i in range(n_a):
+                    key = tuple(float(v) for v in Z_lc[loc_i])
+                    cell_map.setdefault(key, []).append(loc_i)
+                if len(cell_map) <= 32:
+                    min_cell = max(12, int(round(0.03 * n_a)))
+                    elig_cells = [loc_list for loc_list in cell_map.values() if len(loc_list) >= min_cell]
+                    for loc_list in elig_cells:
+                        loc_arr = np.asarray(loc_list, dtype=np.int64)
+                        _eval_stratum_support(
+                            arm_v,
+                            t_clip[idx_arm[loc_arr]],
+                            ev[idx_arm[loc_arr]],
+                            "joint_lowcard_cell",
+                            p_arm_cens=p_arm_c,
+                            n_strata_tested=max(1, len(cell_map)),
+                            min_n_leaf=min_cell,
+                        )
+
+            # 2b. 2-fold cross-fitted depth-2 tree check for continuous covariates
             rng_cf = np.random.default_rng(seed + 701 + arm_v)
             perm_a = rng_cf.permutation(n_a)
             half_a = n_a // 2
@@ -3391,7 +3494,7 @@ def _check_conditional_rmst_support_and_bounds(
                 y_ftr = y_cens_a[f_tr_loc]
                 if np.unique(y_ftr).size < 2:
                     continue
-                msl_a = max(12, int(round(0.10 * n_ftr)))
+                msl_a = max(6, int(round(0.03 * n_ftr)))
                 if 2 * msl_a > n_ftr:
                     continue
                 clf = DecisionTreeClassifier(
@@ -3400,29 +3503,19 @@ def _check_conditional_rmst_support_and_bounds(
                 clf.fit(Z_use[idx_arm[f_tr_loc]], y_ftr)
                 va_idx = idx_arm[f_va_loc]
                 leaf_ids = clf.apply(Z_use[va_idx])
+                uniq_lids = np.unique(leaf_ids)
                 ta_va, eva_va = t_clip[va_idx], ev[va_idx]
-                for lid in np.unique(leaf_ids):
+                for lid in uniq_lids:
                     lm = leaf_ids == lid
-                    n_l = int(np.sum(lm))
-                    if n_l < 10:
-                        continue
-                    n_cens_l = int(np.sum((eva_va[lm] == 0) & (ta_va[lm] < 1.0 - 1e-12)))
-                    if n_cens_l < max(5, int(0.5 * n_l)):
-                        continue
-                    _, _, g_l, _ = _compute_sharp_rmst_bounds(ta_va[lm], eva_va[lm], horizon=H)
-                    n_risk_l = int(np.sum(ta_va[lm] >= 1.0 - 1e-12))
-                    worst_leaf_g[f"arm{arm_v}"] = min(worst_leaf_g[f"arm{arm_v}"], float(g_l))
-                    if g_l < g_min_threshold:
-                        conditional_failed = True
-                        failed_leaf_info.append(
-                            {
-                                "arm": arm_v,
-                                "n_leaf_oof": n_l,
-                                "n_cens_oof": n_cens_l,
-                                "n_at_risk_h_oof": n_risk_l,
-                                "g_km_h_minus_oof": float(g_l),
-                            }
-                        )
+                    _eval_stratum_support(
+                        arm_v,
+                        ta_va[lm],
+                        eva_va[lm],
+                        "tree_d2",
+                        p_arm_cens=p_arm_c,
+                        n_strata_tested=max(4, 2 * len(uniq_lids)),
+                        min_n_leaf=6,
+                    )
 
     support_failed = bool(marginal_failed or conditional_failed)
     reason = (
@@ -3443,7 +3536,21 @@ def _check_conditional_rmst_support_and_bounds(
     if not support_failed:
         return out
 
-    # Covariate-standardized sharp identification bounds over a shared covariate partition
+    # 1. TRUE population assumption-free Manski (1990) RMST bounds (NO exchangeability assumption
+    #    on any learned shallow partition — provably valid under arbitrary confounding including parity!)
+    known_ev_or_h = (ev == 1) | (t_clip >= 1.0 - 1e-12)
+    y_obs_lo = t_clip * H
+    y_obs_hi = np.where(known_ev_or_h, t_clip * H, H)
+    m0_lo = float(np.mean(np.where(a_int == 0, y_obs_lo, 0.0)))
+    m0_hi = float(np.mean(np.where(a_int == 0, y_obs_hi, H)))
+    m1_lo = float(np.mean(np.where(a_int == 1, y_obs_lo, 0.0)))
+    m1_hi = float(np.mean(np.where(a_int == 1, y_obs_hi, H)))
+    true_manski_ate = [float(m1_lo - m0_hi), float(m1_hi - m0_lo)]
+
+    # 2. Covariate-standardized conditional bounds — certified ONLY when within-stratum confounding
+    #    is resolved (checked against higher-capacity cross-fitted ExtraTrees; suppressed when unresolved!)
+    strata = np.zeros(n, dtype=np.int64)
+    unresolved_confounding = False
     if Z_use is not None and n >= 24:
         msl_all = max(10, int(round(0.05 * n)))
         if 2 * msl_all <= n:
@@ -3461,33 +3568,73 @@ def _check_conditional_rmst_support_and_bounds(
             )
             tree_p.fit(Z_use, Y_part)
             strata = tree_p.apply(Z_use)
-        else:
-            strata = np.zeros(n, dtype=np.int64)
-    else:
-        strata = np.zeros(n, dtype=np.int64)
+
+            # Check whether Z_use carries substantial confounding signal beyond the shallow partition
+            # (e.g. 4-way parity where shallow tree R^2 ~ 0 while ExtraTrees R^2 >> 0)
+            a_f = a_int.astype(np.float64)
+            var_a = float(np.var(a_f))
+            var_t = float(np.var(t_clip))
+            if var_a > 1e-8 and var_t > 1e-8:
+                part_a = np.zeros(n, dtype=np.float64)
+                part_t = np.zeros(n, dtype=np.float64)
+                for sid in np.unique(strata):
+                    sm = strata == sid
+                    part_a[sm] = float(np.mean(a_f[sm]))
+                    part_t[sm] = float(np.mean(t_clip[sm]))
+                r2_part_a = 1.0 - float(np.mean((a_f - part_a) ** 2)) / var_a
+                r2_part_t = 1.0 - float(np.mean((t_clip - part_t) ** 2)) / var_t
+
+                rng_u = np.random.default_rng(seed + 743)
+                perm_u = rng_u.permutation(n)
+                h_u = n // 2
+                oof_a = np.zeros(n, dtype=np.float64)
+                oof_t = np.zeros(n, dtype=np.float64)
+                for tr_u, va_u in ((perm_u[:h_u], perm_u[h_u:]), (perm_u[h_u:], perm_u[:h_u])):
+                    et_a = ExtraTreesRegressor(
+                        n_estimators=40, max_depth=8, min_samples_leaf=4, random_state=seed + 751, n_jobs=1
+                    ).fit(Z_use[tr_u], a_f[tr_u])
+                    et_t = ExtraTreesRegressor(
+                        n_estimators=40, max_depth=8, min_samples_leaf=4, random_state=seed + 757, n_jobs=1
+                    ).fit(Z_use[tr_u], t_clip[tr_u])
+                    oof_a[va_u] = et_a.predict(Z_use[va_u])
+                    oof_t[va_u] = et_t.predict(Z_use[va_u])
+                r2_et_a = 1.0 - float(np.mean((a_f - oof_a) ** 2)) / var_a
+                r2_et_t = 1.0 - float(np.mean((t_clip - oof_t) ** 2)) / var_t
+                if (r2_et_a - r2_part_a) > 0.05 and (r2_et_t - r2_part_t) > 0.05:
+                    unresolved_confounding = True
+
+    if unresolved_confounding:
+        out["identification_bounds"] = {
+            "method": "assumption_free_manski_rmst",
+            "n_strata": 1,
+            "standardized_bounds_withheld_reason": "unresolved_within_stratum_confounding",
+            "rmst0_bound": [m0_lo, m0_hi],
+            "rmst1_bound": [m1_lo, m1_hi],
+            "ate_bound_low": None,
+            "ate_bound_high": None,
+            "manski_rmst0_bound": [m0_lo, m0_hi],
+            "manski_rmst1_bound": [m1_lo, m1_hi],
+            "manski_ate_bound": true_manski_ate,
+        }
+        return out
 
     r0_km_lo = r0_km_hi = r1_km_lo = r1_km_hi = 0.0
-    r0_mk_lo = r0_mk_hi = r1_mk_lo = r1_mk_hi = 0.0
     n_strata = 0
     for sid in np.unique(strata):
         sm = strata == sid
         w_s = float(np.sum(sm)) / float(n)
         n_strata += 1
         s_bounds_km: dict[int, tuple[float, float]] = {}
-        s_bounds_mk: dict[int, tuple[float, float]] = {}
         for arm_v in (0, 1):
             sma = sm & (a_int == arm_v)
             n_sa = int(np.sum(sma))
             if n_sa < 4:
                 s_bounds_km[arm_v] = (0.0, H)
-                s_bounds_mk[arm_v] = (0.0, H)
             else:
                 mk_lo, mk_hi = _compute_manski_rmst_bounds_stratum(t_clip[sma], ev[sma], horizon=H)
-                s_bounds_mk[arm_v] = (mk_lo, mk_hi)
                 km_lo, km_hi, g_sa, _ = _compute_sharp_rmst_bounds(t_clip[sma], ev[sma], horizon=H)
                 has_cens_sa = bool(np.any((ev[sma] == 0) & (t_clip[sma] < 1.0 - 1e-12)))
                 if has_cens_sa and g_sa < g_min_threshold and float(np.max(t_clip[sma])) >= 1.0 - 1e-12:
-                    # KM tail extrapolates from near-zero uncensored risk set -> use assumption-free Manski
                     s_bounds_km[arm_v] = (mk_lo, mk_hi)
                 else:
                     s_bounds_km[arm_v] = (km_lo, km_hi)
@@ -3495,21 +3642,18 @@ def _check_conditional_rmst_support_and_bounds(
         r0_km_hi += w_s * s_bounds_km[0][1]
         r1_km_lo += w_s * s_bounds_km[1][0]
         r1_km_hi += w_s * s_bounds_km[1][1]
-        r0_mk_lo += w_s * s_bounds_mk[0][0]
-        r0_mk_hi += w_s * s_bounds_mk[0][1]
-        r1_mk_lo += w_s * s_bounds_mk[1][0]
-        r1_mk_hi += w_s * s_bounds_mk[1][1]
 
     out["identification_bounds"] = {
         "method": "covariate_standardized_conditional_rmst" if n_strata > 1 else "marginal_rmst",
         "n_strata": n_strata,
+        "standardized_bounds_withheld_reason": None,
         "rmst0_bound": [float(r0_km_lo), float(r0_km_hi)],
         "rmst1_bound": [float(r1_km_lo), float(r1_km_hi)],
         "ate_bound_low": float(r1_km_lo - r0_km_hi),
         "ate_bound_high": float(r1_km_hi - r0_km_lo),
-        "manski_rmst0_bound": [float(r0_mk_lo), float(r0_mk_hi)],
-        "manski_rmst1_bound": [float(r1_mk_lo), float(r1_mk_hi)],
-        "manski_ate_bound": [float(r1_mk_lo - r0_mk_hi), float(r1_mk_hi - r0_mk_lo)],
+        "manski_rmst0_bound": [m0_lo, m0_hi],
+        "manski_rmst1_bound": [m1_lo, m1_hi],
+        "manski_ate_bound": true_manski_ate,
     }
     return out
 
@@ -3584,6 +3728,179 @@ class _ExactTimeRMSTArmModel:
             return uniq
         idx = np.unique(np.linspace(0, uniq.size - 1, self.max_times, dtype=np.int64))
         return uniq[idx]
+
+    @staticmethod
+    def _event_counts_and_risk_compact(
+        t_a: np.ndarray,
+        ev_a: np.ndarray,
+        grid: np.ndarray,
+        *,
+        is_censor: bool,
+        include_zero: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """O(n + K) compact representation of at-risk prefixes and event positions (exact match to dense)."""
+        n = len(t_a)
+        K = len(grid)
+        if K == 0 or n == 0:
+            z_i = np.zeros(0, dtype=np.int64)
+            z_f = np.zeros(K, dtype=np.float64)
+            return np.zeros(n, dtype=np.int64), z_i, z_i, np.ones(K, dtype=np.float64), z_f
+        t_lo = (t_a >= 0.0) if include_zero else (t_a > 0.0)
+        is_hit = ((ev_a == 0) if is_censor else (ev_a == 1)) & t_lo & (t_a < 1.0)
+        hit_rows = np.where(is_hit)[0].astype(np.int64)
+        hit_pos = (
+            np.clip(np.searchsorted(grid, t_a[hit_rows], side="left"), 0, K - 1).astype(np.int64)
+            if hit_rows.size > 0
+            else np.zeros(0, dtype=np.int64)
+        )
+        if is_censor:
+            risk_end = np.where(
+                ev_a == 0,
+                np.searchsorted(grid, t_a + 1e-15, side="right"),
+                np.searchsorted(grid, t_a, side="left"),
+            ).astype(np.int64)
+        else:
+            risk_end = np.searchsorted(grid, t_a, side="right").astype(np.int64)
+        if hit_rows.size > 0:
+            risk_end[hit_rows] = np.maximum(risk_end[hit_rows], hit_pos + 1)
+        risk_end = np.clip(risk_end, 0, K)
+        # Exact at-risk counts per grid point in O(n + K) without allocating (n, K)
+        rc = np.bincount(risk_end, minlength=K + 1)
+        n_risk = np.maximum(np.cumsum(rc[::-1])[::-1][1:].astype(np.float64), 1.0)
+        d_sum = (
+            np.bincount(hit_pos, minlength=K).astype(np.float64)
+            if hit_rows.size > 0
+            else np.zeros(K, dtype=np.float64)
+        )
+        return risk_end, hit_rows, hit_pos, n_risk, d_sum
+
+    @staticmethod
+    def _fit_breslow_beta_compact(
+        Z: np.ndarray,
+        risk_end: np.ndarray,
+        hit_rows: np.ndarray,
+        hit_pos: np.ndarray,
+        n_risk: np.ndarray,
+        d_sum: np.ndarray,
+        phi_t: np.ndarray | None,
+        lam: float,
+        *,
+        max_chunk_elems: int = 524_288,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Memory-bounded exact Breslow partial-likelihood L2 PH/non-PH hazard (chunked over jump times)."""
+        n, d = Z.shape
+        K = len(d_sum)
+        r_basis = 1 if phi_t is None else (1 + phi_t.shape[1])
+        Phi_full = np.ones((K, 1), dtype=np.float64) if phi_t is None else np.column_stack([np.ones(K), phi_t])
+        z_mu = np.mean(Z, axis=0, keepdims=True)
+        z_sd = np.maximum(np.std(Z - z_mu, axis=0, keepdims=True), 1e-8)
+        Zs = np.clip((Z - z_mu) / z_sd, -8.0, 8.0)
+
+        if d == 0 or float(np.sum(d_sum)) < 3.0 or K == 0:
+            lam0 = np.clip(-np.log(np.clip(1.0 - d_sum / np.maximum(n_risk, 1.0), 1e-6, 1.0)), 0.0, 12.0)
+            return lam0, np.zeros((d + 1, r_basis), dtype=np.float64)
+
+        pen_vec = np.ones((r_basis, d), dtype=np.float64) * float(lam)
+        if r_basis > 1:
+            pen_vec[1:, :] *= 2.0
+        pen_flat = pen_vec.ravel()
+        chunk_k = max(32, min(K, int(max_chunk_elems) // max(n, 1)))
+        Phi_hits = Phi_full[hit_pos] if hit_rows.size > 0 else np.zeros((0, r_basis), dtype=np.float64)
+
+        def _obj_grad(b_flat: np.ndarray) -> tuple[float, np.ndarray]:
+            B = b_flat.reshape(r_basis, d)
+            eta_r = Zs @ B.T  # (n, r_basis)
+            nll = 0.5 * float(np.sum(pen_flat * b_flat * b_flat))
+            g_eta_phi = np.zeros((n, r_basis), dtype=np.float64)
+            if hit_rows.size > 0:
+                eta_h = np.clip(np.sum(eta_r[hit_rows] * Phi_hits, axis=1), -8.0, 8.0)
+                nll -= float(np.sum(eta_h))
+                np.add.at(g_eta_phi, hit_rows, -Phi_hits)
+            for j0 in range(0, K, chunk_k):
+                j1 = min(K, j0 + chunk_k)
+                cols = np.arange(j0, j1, dtype=np.int64)
+                at_c = (risk_end[:, None] > cols[None, :]).astype(np.float64)
+                Phi_c = Phi_full[j0:j1]
+                eta_c = np.clip(eta_r @ Phi_c.T, -8.0, 8.0)
+                exp_c = np.exp(eta_c) * at_c
+                denom_c = np.maximum(np.sum(exp_c, axis=0), 1e-12)
+                ds_c = d_sum[j0:j1]
+                nll += float(np.sum(ds_c * np.log(denom_c)))
+                g_eta_phi += (exp_c * (ds_c / denom_c)[None, :]) @ Phi_c
+            g_B = g_eta_phi.T @ Zs + pen_vec * B
+            return nll, g_B.ravel()
+
+        res = minimize(
+            _obj_grad,
+            np.zeros(r_basis * d, dtype=np.float64),
+            jac=True,
+            method="L-BFGS-B",
+            options={"maxiter": 40, "ftol": 1e-7},
+        )
+        B_hat = res.x.reshape(r_basis, d) if (np.all(np.isfinite(res.x))) else np.zeros((r_basis, d), dtype=np.float64)
+        eta_rf = Zs @ B_hat.T
+        lam0 = np.zeros(K, dtype=np.float64)
+        for j0 in range(0, K, chunk_k):
+            j1 = min(K, j0 + chunk_k)
+            cols = np.arange(j0, j1, dtype=np.int64)
+            at_c = (risk_end[:, None] > cols[None, :]).astype(np.float64)
+            eta_c = np.clip(eta_rf @ Phi_full[j0:j1].T, -8.0, 8.0)
+            denom_c = np.maximum(np.sum(np.exp(eta_c) * at_c, axis=0), 1e-12)
+            lam0[j0:j1] = np.clip(d_sum[j0:j1] / denom_c, 0.0, 12.0)
+        B_raw = B_hat / z_sd
+        bias_raw = -(z_mu @ B_raw.T).ravel()
+        return lam0, np.vstack([bias_raw[None, :], B_raw.T])
+
+    @staticmethod
+    def _compute_ipcw_brier_targets(
+        t_va: np.ndarray,
+        e_va: np.ndarray,
+        comp_grid: np.ndarray,
+        G_comp: np.ndarray,
+        tau_eval: np.ndarray,
+        *,
+        is_censor: bool,
+        eta_g: float,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Exact event-first IPCW Brier targets (Y, W) at checkpoints ``tau_eval``."""
+        n_va = len(t_va)
+        m_tau = len(tau_eval)
+        brier_y = np.zeros((n_va, m_tau), dtype=np.float64)
+        brier_w = np.zeros((n_va, m_tau), dtype=np.float64)
+        for m_idx, tau in enumerate(tau_eval):
+            if not is_censor:
+                # Event survival S(tau) under event-first ties:
+                # - failed by tau: (ev == 1 and t <= tau) -> Y=0, weighted by 1/G(t-)
+                # - survived event step at tau: (t > tau) OR (t == tau and ev == 0) -> Y=1,
+                #   weighted by 1/G(tau-) (since event precedes censoring at t == tau!)
+                hit_ev = (e_va == 1) & (t_va <= tau + 1e-15)
+                surv_tau = (t_va > tau + 1e-15) | ((np.abs(t_va - tau) <= 1e-15) & (e_va == 0))
+                known = hit_ev | surv_tau
+                y_m = surv_tau.astype(np.float64)
+                t_w = np.where(hit_ev, t_va, tau)
+                g_idx = (
+                    np.searchsorted(comp_grid, t_w, side="left")
+                    if len(comp_grid) > 0
+                    else np.zeros(n_va, dtype=np.int64)
+                )
+            else:
+                # Censoring survival G(tau) under event-first ties:
+                # - censored by tau: (ev == 0 and t <= tau) -> Y=0, weighted by 1/S(t)
+                # - known uncensored past tau: (t > tau) -> Y=1, weighted by 1/S(tau)
+                # - event at t == tau precedes censoring decision -> EXCLUDED!
+                hit_ce = (e_va == 0) & (t_va <= tau + 1e-15)
+                surv_tau = t_va > tau + 1e-15
+                known = hit_ce | surv_tau
+                y_m = surv_tau.astype(np.float64)
+                t_w = np.where(hit_ce, t_va, tau)
+                g_idx = (
+                    np.searchsorted(comp_grid, t_w, side="right")
+                    if len(comp_grid) > 0
+                    else np.zeros(n_va, dtype=np.int64)
+                )
+            brier_y[:, m_idx] = y_m
+            brier_w[:, m_idx] = np.where(known, 1.0 / np.maximum(G_comp[g_idx], eta_g), 0.0)
+        return brier_y, brier_w
 
     @staticmethod
     def _event_counts_and_risk(
@@ -3723,6 +4040,35 @@ class _ExactTimeRMSTArmModel:
         idx = np.searchsorted(grid, checkpoints, side="right")
         return S_all[:, idx]
 
+    @classmethod
+    def _eval_breslow_at_checkpoints_chunked(
+        cls,
+        Z: np.ndarray,
+        grid: np.ndarray,
+        lam0: np.ndarray,
+        coef: np.ndarray,
+        use_time_basis: bool,
+        checkpoints: np.ndarray,
+        *,
+        max_chunk_elems: int = 1_000_000,
+    ) -> np.ndarray:
+        """Evaluate survival curve S(tau | x) at checkpoints using row-chunked hazard evaluation."""
+        n = Z.shape[0]
+        K = len(grid)
+        M = len(checkpoints)
+        if K == 0 or M == 0 or n == 0:
+            return np.ones((n, M), dtype=np.float64)
+        if n * K <= max_chunk_elems:
+            hp = cls._pred_breslow_h(Z, grid, lam0, coef, use_time_basis)
+            return cls._eval_surv_curve_at_checkpoints(hp, grid, checkpoints)
+        out = np.ones((n, M), dtype=np.float64)
+        row_bs = max(16, int(max_chunk_elems) // max(K, 1))
+        for i0 in range(0, n, row_bs):
+            i1 = min(n, i0 + row_bs)
+            hp = cls._pred_breslow_h(Z[i0:i1], grid, lam0, coef, use_time_basis)
+            out[i0:i1] = cls._eval_surv_curve_at_checkpoints(hp, grid, checkpoints)
+        return out
+
     def _fit_hazard_cv(
         self,
         bf_a: _BlockBundle,
@@ -3736,11 +4082,18 @@ class _ExactTimeRMSTArmModel:
         K = len(grid)
         if K == 0:
             return {"mode": "empty", "km": np.zeros(0, dtype=np.float64)}
-        at_all, d_all = self._event_counts_and_risk(
-            t_a, ev_a, grid, is_censor=is_censor, include_zero=self.v34_exact_rmst
-        )
-        n_risk_all = np.maximum(np.sum(at_all, axis=0).astype(np.float64), 1.0)
-        d_sum_all = np.sum(d_all, axis=0)
+        if self.v34_exact_rmst:
+            risk_all, hit_r_all, hit_p_all, n_risk_all, d_sum_all = self._event_counts_and_risk_compact(
+                t_a, ev_a, grid, is_censor=is_censor, include_zero=True
+            )
+            at_all = d_all = None
+        else:
+            at_all, d_all = self._event_counts_and_risk(
+                t_a, ev_a, grid, is_censor=is_censor, include_zero=False
+            )
+            n_risk_all = np.maximum(np.sum(at_all, axis=0).astype(np.float64), 1.0)
+            d_sum_all = np.sum(d_all, axis=0)
+            risk_all = hit_r_all = hit_p_all = np.zeros(0, dtype=np.int64)
         km_all = np.clip(d_sum_all / n_risk_all, 0.0, 1.0 - 1e-6)
 
         n_events = int(np.sum(d_sum_all))
@@ -3757,11 +4110,9 @@ class _ExactTimeRMSTArmModel:
         phi_g = _smooth_time_basis_v33(grid)
 
         if len(uniq) >= 2 and self.v34_exact_rmst:
-            # V3.4 continuous-time integrated survival Brier CV: each inner training fold builds
-            # its OWN exact jump grid (zero leakage of held-out jump times; valid when all times
-            # are unique continuous floats!).
-            q_pts = np.linspace(0.10, 0.90, 9)
-            tau_eval = np.unique(np.clip(np.quantile(grid, q_pts), 1e-6, 1.0 - 1e-6))
+            # V3.4 continuous-time integrated survival Brier CV on a prespecified fixed horizon grid
+            # (zero dependence on held-out validation times; exact event-first tie handling at t == tau).
+            tau_eval = np.linspace(0.10, 0.90, 9, dtype=np.float64)
             M_tau = len(tau_eval)
             oof_s_km = np.full((bf_a.n_rows, M_tau), np.nan, dtype=np.float64)
             oof_s_ph = {lam: np.full((bf_a.n_rows, M_tau), np.nan, dtype=np.float64) for lam in lam_grid}
@@ -3782,60 +4133,39 @@ class _ExactTimeRMSTArmModel:
                 jb_t_i, jb_e_i, ad_i = self._fit_z(bf_itr, t_a[itr], ev_a[itr])
                 Z_itr = self._apply_z(bf_itr, jb_t_i, jb_e_i, ad_i)
                 Z_iva = self._apply_z(bf_iva, jb_t_i, jb_e_i, ad_i)
-                at_tr, d_tr = self._event_counts_and_risk(
+                r_tr, hr_tr, hp_tr, nr_tr, ds_tr = self._event_counts_and_risk_compact(
                     t_a[itr], ev_a[itr], grid_tr, is_censor=is_censor, include_zero=True
                 )
-                nr_tr = np.maximum(np.sum(at_tr, axis=0).astype(np.float64), 1.0)
-                km_tr = np.clip(np.sum(d_tr, axis=0) / nr_tr, 0.0, 1.0 - 1e-6)
-                oof_s_km[iva] = self._eval_surv_curve_at_checkpoints(
-                    np.broadcast_to(km_tr[None, :], (len(iva), len(grid_tr))), grid_tr, tau_eval
-                )
+                km_tr = np.clip(ds_tr / nr_tr, 0.0, 1.0 - 1e-6)
+                S_km_1d = np.concatenate([[1.0], np.cumprod(1.0 - km_tr)])
+                oof_s_km[iva] = S_km_1d[np.searchsorted(grid_tr, tau_eval, side="right")][None, :]
                 phi_tr = _smooth_time_basis_v33(grid_tr)
                 for lam in lam_grid:
-                    l0_p, c_p = self._fit_breslow_beta(Z_itr, at_tr, d_tr, None, lam)
-                    hp_va = self._pred_breslow_h(Z_iva, grid_tr, l0_p, c_p, False)
-                    oof_s_ph[lam][iva] = self._eval_surv_curve_at_checkpoints(hp_va, grid_tr, tau_eval)
-                    l0_n, c_n = self._fit_breslow_beta(Z_itr, at_tr, d_tr, phi_tr, lam)
-                    hn_va = self._pred_breslow_h(Z_iva, grid_tr, l0_n, c_n, True)
-                    oof_s_nph[lam][iva] = self._eval_surv_curve_at_checkpoints(hn_va, grid_tr, tau_eval)
+                    l0_p, c_p = self._fit_breslow_beta_compact(Z_itr, r_tr, hr_tr, hp_tr, nr_tr, ds_tr, None, lam)
+                    oof_s_ph[lam][iva] = self._eval_breslow_at_checkpoints_chunked(
+                        Z_iva, grid_tr, l0_p, c_p, False, tau_eval
+                    )
+                    l0_n, c_n = self._fit_breslow_beta_compact(Z_itr, r_tr, hr_tr, hp_tr, nr_tr, ds_tr, phi_tr, lam)
+                    oof_s_nph[lam][iva] = self._eval_breslow_at_checkpoints_chunked(
+                        Z_iva, grid_tr, l0_n, c_n, True, tau_eval
+                    )
 
                 # Training-fold KM of the competing process for IPCW Brier weights on iva
                 comp_grid = self._extract_exact_grid(t_a[itr], ev_a[itr], is_censor=(not is_censor))
                 if len(comp_grid) > 0:
-                    at_c, d_c = self._event_counts_and_risk(
+                    _, _, _, nr_c, ds_c = self._event_counts_and_risk_compact(
                         t_a[itr], ev_a[itr], comp_grid, is_censor=(not is_censor), include_zero=True
                     )
-                    h_c = np.clip(
-                        np.sum(d_c, axis=0) / np.maximum(np.sum(at_c, axis=0).astype(np.float64), 1.0),
-                        0.0,
-                        1.0 - 1e-6,
-                    )
+                    h_c = np.clip(ds_c / nr_c, 0.0, 1.0 - 1e-6)
                     G_comp = np.concatenate([[1.0], np.cumprod(1.0 - h_c)])
                 else:
                     G_comp = np.array([1.0], dtype=np.float64)
 
-                t_va, e_va = t_a[iva], ev_a[iva]
-                for m_idx, tau in enumerate(tau_eval):
-                    if not is_censor:
-                        # Event survival S(tau): known if T_i > tau (Y=1) or (T_i <= tau and ev=1, Y=0)
-                        hit_ev = (e_va == 1) & (t_va <= tau)
-                        surv_tau = t_va > tau
-                        known = hit_ev | surv_tau
-                        y_m = surv_tau.astype(np.float64)
-                        t_w = np.where(hit_ev, t_va, tau)
-                        g_idx = np.searchsorted(comp_grid, t_w, side="left") if len(comp_grid) > 0 else np.zeros(len(iva), dtype=np.int64)
-                    else:
-                        # Censoring survival G(tau): known if (t > tau) or (t == tau and ev == 1) (Y=1),
-                        # or (t <= tau and ev == 0) (Y=0)
-                        hit_ce = (e_va == 0) & (t_va <= tau)
-                        surv_tau = (t_va > tau) | ((np.abs(t_va - tau) <= 1e-15) & (e_va == 1))
-                        known = hit_ce | surv_tau
-                        y_m = surv_tau.astype(np.float64)
-                        t_w = np.where(hit_ce, t_va, tau)
-                        g_idx = np.searchsorted(comp_grid, t_w, side="right") if len(comp_grid) > 0 else np.zeros(len(iva), dtype=np.int64)
-                    w_m = np.where(known, 1.0 / np.maximum(G_comp[g_idx], self.eta_g), 0.0)
-                    brier_y[iva, m_idx] = y_m
-                    brier_w[iva, m_idx] = w_m
+                by_i, bw_i = self._compute_ipcw_brier_targets(
+                    t_a[iva], ev_a[iva], comp_grid, G_comp, tau_eval, is_censor=is_censor, eta_g=self.eta_g
+                )
+                brier_y[iva] = by_i
+                brier_w[iva] = bw_i
 
             mask_b = valid_rows[:, None] & (brier_w > 0.0) & np.isfinite(oof_s_km)
             if np.any(mask_b):
@@ -3914,8 +4244,17 @@ class _ExactTimeRMSTArmModel:
 
         assert self.jb_t is not None and self.jb_ev is not None
         Z_full = self._apply_z(bf_a, self.jb_t, self.jb_ev, self.adapter)
-        l0_ph_f, c_ph_f = self._fit_breslow_beta(Z_full, at_all, d_all, None, best_ph_lam)
-        l0_nph_f, c_nph_f = self._fit_breslow_beta(Z_full, at_all, d_all, phi_g, best_nph_lam)
+        if self.v34_exact_rmst:
+            l0_ph_f, c_ph_f = self._fit_breslow_beta_compact(
+                Z_full, risk_all, hit_r_all, hit_p_all, n_risk_all, d_sum_all, None, best_ph_lam
+            )
+            l0_nph_f, c_nph_f = self._fit_breslow_beta_compact(
+                Z_full, risk_all, hit_r_all, hit_p_all, n_risk_all, d_sum_all, phi_g, best_nph_lam
+            )
+        else:
+            assert at_all is not None and d_all is not None
+            l0_ph_f, c_ph_f = self._fit_breslow_beta(Z_full, at_all, d_all, None, best_ph_lam)
+            l0_nph_f, c_nph_f = self._fit_breslow_beta(Z_full, at_all, d_all, phi_g, best_nph_lam)
         return {
             "mode": "stacked",
             "km": km_all,
@@ -4007,11 +4346,9 @@ class _ExactTimeRMSTArmModel:
         m_u = u_arr + int_u_1 / np.maximum(s_val, 1e-8)
         return rmst, np.clip(m_u, u_arr, 1.0)
 
-    def predict_mu_and_pseudo(
-        self, bf: _BlockBundle, t_norm: np.ndarray | None = None, ev: np.ndarray | None = None
+    def _predict_mu_and_pseudo_chunk(
+        self, Z: np.ndarray, t_norm: np.ndarray | None = None, ev: np.ndarray | None = None
     ) -> tuple[np.ndarray, np.ndarray | None, float]:
-        assert self.jb_t is not None and self.jb_ev is not None
-        Z = self._apply_z(bf, self.jb_t, self.jb_ev, self.adapter)
         n = Z.shape[0]
         h_ev = self._pred_h(Z, self.ev_grid, self.ev_bundle)
         if t_norm is None or ev is None:
@@ -4068,6 +4405,31 @@ class _ExactTimeRMSTArmModel:
         k_risk = np.where(delta_H > 0.5, k_ev, k_ce)
         y_rr = term1 + term2 - cum_int[rows, k_risk]
         return rmst, y_rr, g_floor_rate
+
+    def predict_mu_and_pseudo(
+        self, bf: _BlockBundle, t_norm: np.ndarray | None = None, ev: np.ndarray | None = None
+    ) -> tuple[np.ndarray, np.ndarray | None, float]:
+        assert self.jb_t is not None and self.jb_ev is not None
+        Z = self._apply_z(bf, self.jb_t, self.jb_ev, self.adapter)
+        n = Z.shape[0]
+        k_max = max(len(self.ev_grid), len(self.ce_grid), 1)
+        max_elems = 1_000_000
+        if n == 0 or n * k_max <= max_elems:
+            return self._predict_mu_and_pseudo_chunk(Z, t_norm, ev)
+        row_bs = max(16, max_elems // k_max)
+        rmst_out = np.zeros(n, dtype=np.float64)
+        y_out = np.zeros(n, dtype=np.float64) if (t_norm is not None and ev is not None) else None
+        g_rate_acc = 0.0
+        for i0 in range(0, n, row_bs):
+            i1 = min(n, i0 + row_bs)
+            t_sl = None if t_norm is None else t_norm[i0:i1]
+            e_sl = None if ev is None else ev[i0:i1]
+            r_b, y_b, gr_b = self._predict_mu_and_pseudo_chunk(Z[i0:i1], t_sl, e_sl)
+            rmst_out[i0:i1] = r_b
+            if y_out is not None and y_b is not None:
+                y_out[i0:i1] = y_b
+            g_rate_acc += float(i1 - i0) * float(gr_b)
+        return rmst_out, y_out, g_rate_acc / float(max(n, 1))
 
 
 # ---------------------------------------------------------------------------
@@ -4884,14 +5246,18 @@ def _select_deployed_rule_oof(
         m0_marg = (1.0 - e_oof) * mu0_0 + e_oof * mu1_0
         W_orth = A_ctx - e_oof
         R_orth = Y_eval - m0_marg
+        # Exact incremental Robinson R-loss baseline residual includes baseline contrast tau_0:
+        #   R0 = (Y - m) - (A - e) * tau_0  =>  R - W * (tau_0 + d_tau) == R0 - W * d_tau
+        # Preserves exact treatment-offset invariance (Y -> Y + c*A, mu1 -> mu1 + c).
+        R0_orth = R_orth - W_orth * tau_0
         if is_bin and not unweighted_orth_rloss:
             wp_orth = 1.0 / np.clip(m0_marg * (1.0 - m0_marg), 0.025, 0.25)
             wp_orth = wp_orth / max(float(np.mean(wp_orth)), 1e-12)
         else:
             wp_orth = np.ones(len(A_ctx), dtype=np.float64)
-        lr0 = wp_orth * (R_orth ** 2)
+        lr0 = wp_orth * (R0_orth ** 2)
     else:
-        W_orth = R_orth = wp_orth = lr0 = np.zeros(0, dtype=np.float64)
+        W_orth = R_orth = R0_orth = wp_orth = lr0 = np.zeros(0, dtype=np.float64)
 
     diag: dict[str, Any] = {
         "z_margin": float(z_margin),
@@ -4933,7 +5299,7 @@ def _select_deployed_rule_oof(
         orth_z_improv = 0.0
         if use_orth:
             d_tau = (mu1_a - mu0_a) - tau_0
-            lra = wp_orth * ((R_orth - W_orth * d_tau) ** 2)
+            lra = wp_orth * ((R0_orth - W_orth * d_tau) ** 2)
             diff_r = lra - lr0
             orth_mean_diff = float(np.mean(diff_r))
             orth_se_diff = float(np.std(diff_r, ddof=1)) / math.sqrt(max(len(diff_r), 1)) if len(diff_r) > 1 else 0.0
@@ -6595,7 +6961,9 @@ def _fit_outer_fold_universe(
 
     def _fit_cate_simplex(sub_mask: np.ndarray) -> np.ndarray:
         if not active_c or int(np.sum(sub_mask)) < 16:
-            return np.array([1.0], dtype=np.float64)
+            w0 = np.zeros(len(active_c) + 1, dtype=np.float64)
+            w0[0] = 1.0
+            return w0
         C_sub = np.column_stack([np.zeros(int(np.sum(sub_mask)), dtype=np.float64)] + [c_in_base[nm][sub_mask] for nm in active_c])
         W_sub = W_in[sub_mask]
         rc_sub = r_const_in[sub_mask]
@@ -7205,19 +7573,15 @@ class _OutsideInCausalPipelineBase:
         r1_min, r1_max, g1_h, _ = _compute_sharp_rmst_bounds(t_norm_ctx[m1], ev_ctx[m1], horizon=H)
         ate_lo = float(r1_min - r0_max)
         ate_hi = float(r1_max - r0_min)
-        ate_mid = 0.5 * (ate_lo + ate_hi)
-        ate_half = 0.5 * (ate_hi - ate_lo)
-        mu0_mid = 0.5 * (r0_min + r0_max)
-        mu1_mid = 0.5 * (r1_min + r1_max)
         reason = "insufficient_followup_support"
         return CausalPrediction(
-            mu0=np.full(n_q, mu0_mid, dtype=np.float64),
-            mu1=np.full(n_q, mu1_mid, dtype=np.float64),
-            cate=np.full(n_q, mu1_mid - mu0_mid, dtype=np.float64),
-            ate=ate_mid,
-            ate_se=ate_half,
-            ate_ci_low=ate_lo,
-            ate_ci_high=ate_hi,
+            mu0=np.full(n_q, np.nan, dtype=np.float64),
+            mu1=np.full(n_q, np.nan, dtype=np.float64),
+            cate=np.full(n_q, np.nan, dtype=np.float64),
+            ate=float("nan"),
+            ate_se=float("nan"),
+            ate_ci_low=float("nan"),
+            ate_ci_high=float("nan"),
             propensity_q=np.full(n_q, pi_hat, dtype=np.float64),
             extra={
                 "abstained": True,
@@ -7296,6 +7660,7 @@ class _OutsideInCausalPipelineBase:
                 },
                 "ate_bound_low": id_bounds.get("ate_bound_low"),
                 "ate_bound_high": id_bounds.get("ate_bound_high"),
+                "manski_ate_bound": id_bounds.get("manski_ate_bound"),
                 "rmst0_bound": id_bounds.get("rmst0_bound"),
                 "rmst1_bound": id_bounds.get("rmst1_bound"),
                 "rmst_g_km_h_minus": support_diag.get("rmst_g_km_h_minus"),
@@ -7379,21 +7744,22 @@ class _OutsideInCausalPipelineBase:
 
         folds = _swap_symmetric_folds(a_int, K, seed=seed + 17)
 
+        # Strip embedded administrative headers BEFORE SI unit canonicalization so header regexes
+        # never corrupt canonical decimals or age/severity prose!
+        excl_cad = bool(self._v33_deep and getattr(self, "exclude_cadence", False))
+        study_feat = (
+            _strip_cadence_from_study(study, strip_embedded_headers=self._v34_hardened)
+            if excl_cad
+            else study
+        )
         if self._v32_hardened and bool(getattr(self, "use_neural_numeric", False)):
             from oci.swarm_pipeline.neural_numeric import canonicalize_study_notes_units
 
-            study_feat = canonicalize_study_notes_units(study)
-        else:
-            study_feat = study
-
-        excl_cad = bool(self._v33_deep and getattr(self, "exclude_cadence", False))
-        if excl_cad:
-            study_feat = _strip_cadence_from_study(
-                study_feat, strip_embedded_headers=self._v34_hardened
-            )
+            study_feat = canonicalize_study_notes_units(study_feat)
 
         base_feat = MultimodalLongitudinalFeaturizerV2(note_embedder=neural_res.embedder)
         cache = base_feat.prepare_cache(study_feat)
+        num_cache = self._prepare_neural_numeric_cache(study_feat)
 
         if self._v34_hardened and is_rmst:
             assert t_norm_ctx is not None and ev_ctx is not None
@@ -7405,6 +7771,21 @@ class _OutsideInCausalPipelineBase:
                     study_feat, all_sup_idx, all_sup_idx[:1], cache=cache
                 )
                 bf_sup = _sanitize_blocks(b_sup_all, n)
+                if num_cache is not None and num_cache.active:
+                    from oci.swarm_pipeline.neural_numeric import fit_transform_fold_num_km
+
+                    fn_sup = fit_transform_fold_num_km(
+                        num_cache.ctx,
+                        num_cache.query,
+                        all_sup_idx,
+                        all_sup_idx[:1],
+                        max_clusters=int(getattr(self, "num_km_max_clusters", 32)),
+                        sim_threshold=float(getattr(self, "num_km_sim_threshold", 0.70)),
+                    )
+                    if fn_sup.Z_tr.shape[1] > 0:
+                        bf_sup = _append_numeric_blocks_to_bundle(
+                            bf_sup, fn_sup.Z_tr, fn_sup.val_names, fn_sup.cad_tr, fn_sup.cad_names
+                        )
                 if excl_cad:
                     bf_sup = _strip_cadence_from_bundle(bf_sup)
                 Z_support_ctx = bf_sup.compact_matrix()
@@ -7422,8 +7803,6 @@ class _OutsideInCausalPipelineBase:
                 return self._abstain_insufficient_followup_v34(
                     study, a_int, support_diag, neural_res
                 )
-
-        num_cache = self._prepare_neural_numeric_cache(study_feat)
 
         # Initialize ALL outer-fold arrays with NaN sentinels + write-once counters (ZERO np.empty!)
         e_oof = np.full(n, np.nan, dtype=np.float64)
@@ -7589,6 +7968,113 @@ class _OutsideInCausalPipelineBase:
         _assert_complete_fold_dict(cate_experts_oof, sorted(cate_experts_oof), n, stage="outer_cate_experts")
 
         eta_clip_eff = float(np.mean(fold_eta_clips))
+        # Stage 1.5 (V3.4+): Treatment positivity / complete separation support gate!
+        # Withholds full-population ATE/CATE point estimates under demonstrable separation
+        # instead of merely emitting a propensity clipping warning.
+        if self._v34_hardened:
+            at_lo = e_oof <= eta_clip_eff + 1e-9
+            at_hi = e_oof >= 1.0 - eta_clip_eff - 1e-9
+            clip_rate_pos = float(np.mean(at_lo | at_hi))
+            ov_margin = max(2.0 * eta_clip_eff, 0.025)
+            in_ov = (e_oof > ov_margin) & (e_oof < 1.0 - ov_margin)
+            overlap_mass = float(np.mean(in_ov))
+            # Exact tie-aware Mann-Whitney U AUROC (no sklearn NameError)
+            n1_u = int(np.sum(a_int == 1))
+            n0_u = int(np.sum(a_int == 0))
+            if n1_u > 0 and n0_u > 0:
+                ord_u = np.argsort(e_oof, kind="mergesort")
+                s_u = e_oof[ord_u]
+                rk_u = np.arange(1.0, len(s_u) + 1.0, dtype=np.float64)
+                i_u = 0
+                m_u = len(s_u)
+                while i_u < m_u:
+                    j_u = i_u + 1
+                    while j_u < m_u and s_u[j_u] == s_u[i_u]:
+                        j_u += 1
+                    if j_u > i_u + 1:
+                        rk_u[i_u:j_u] = 0.5 * (i_u + 1 + j_u)
+                    i_u = j_u
+                pos_auroc = float((float(np.sum(rk_u[a_int[ord_u] == 1])) - 0.5 * n1_u * (n1_u + 1)) / float(n1_u * n0_u))
+            else:
+                pos_auroc = 0.5
+            n_lo_clip = int(np.sum(at_lo))
+            n_hi_clip = int(np.sum(at_hi))
+            n1_in_lo = int(np.sum(a_int[at_lo] == 1)) if n_lo_clip > 0 else 0
+            n0_in_hi = int(np.sum(a_int[at_hi] == 0)) if n_hi_clip > 0 else 0
+            unrepresented_lo = bool(n_lo_clip >= 15 and (n_lo_clip / float(n)) >= 0.15 and n1_in_lo == 0)
+            unrepresented_hi = bool(n_hi_clip >= 15 and (n_hi_clip / float(n)) >= 0.15 and n0_in_hi == 0)
+            positivity_failed = bool(
+                overlap_mass < 0.50
+                or clip_rate_pos >= 0.50
+                or (pos_auroc >= 0.995 and clip_rate_pos >= 0.25)
+                or unrepresented_lo
+                or unrepresented_hi
+            )
+            if positivity_failed:
+                id_b_pos: dict[str, Any] = {
+                    "overlap_population_mass": overlap_mass,
+                    "propensity_clip_rate": clip_rate_pos,
+                    "propensity_oof_auroc": pos_auroc,
+                    "n_clipped_low": n_lo_clip,
+                    "n_clipped_high": n_hi_clip,
+                }
+                if is_bnd:
+                    h_b = rmst_H if is_rmst else 1.0
+                    if is_rmst and t_norm_ctx is not None and ev_ctx is not None:
+                        tc = np.clip(t_norm_ctx, 0.0, 1.0)
+                        kn = (ev_ctx == 1) | (tc >= 1.0 - 1e-12)
+                        ylo = tc * h_b
+                        yhi = np.where(kn, tc * h_b, h_b)
+                    else:
+                        ylo = np.clip(y_raw, 0.0, 1.0)
+                        yhi = ylo
+                    p0_lo = float(np.mean(np.where(a_int == 0, ylo, 0.0)))
+                    p0_hi = float(np.mean(np.where(a_int == 0, yhi, h_b)))
+                    p1_lo = float(np.mean(np.where(a_int == 1, ylo, 0.0)))
+                    p1_hi = float(np.mean(np.where(a_int == 1, yhi, h_b)))
+                    id_b_pos["method"] = "assumption_free_manski_positivity"
+                    id_b_pos["manski_ate_bound"] = [float(p1_lo - p0_hi), float(p1_hi - p0_lo)]
+                e_q_pos = np.clip(np.mean(e_qf, axis=0), eta_clip_eff, 1.0 - eta_clip_eff)
+                return CausalPrediction(
+                    mu0=np.full(n_q, np.nan, dtype=np.float64),
+                    mu1=np.full(n_q, np.nan, dtype=np.float64),
+                    cate=np.full(n_q, np.nan, dtype=np.float64),
+                    ate=float("nan"),
+                    ate_se=float("nan"),
+                    ate_ci_low=float("nan"),
+                    ate_ci_high=float("nan"),
+                    propensity_q=e_q_pos,
+                    extra={
+                        "abstained": True,
+                        "point_estimate_withheld": True,
+                        "abstention_reason": "treatment_positivity_violation",
+                        "overlap_population_mass": overlap_mass,
+                        "propensity_clip_rate": clip_rate_pos,
+                        "propensity_oof_auroc": pos_auroc,
+                        "identification_bounds": id_b_pos,
+                        "manski_ate_bound": id_b_pos.get("manski_ate_bound"),
+                        "ate_bound_low": None,
+                        "ate_bound_high": None,
+                        "exclude_cadence": excl_cad,
+                        "n0_ctx": n0,
+                        "n1_ctx": n1,
+                        "eta_clip": eta_clip_eff,
+                        "selected_alpha": 0.0,
+                        "cate_weights": {"null_anchor": 1.0},
+                        "fallbacks": [{"stage": "root", "candidate": "positivity", "reason": "treatment_positivity_violation"}],
+                        **self._v32_extra_fields(
+                            num_cache,
+                            (),
+                            (),
+                            (),
+                            self._oof_gate_margin(n),
+                            abstained=True,
+                            abstention_reason="treatment_positivity_violation",
+                        ),
+                        **neural_res.to_extra(),
+                    },
+                )
+
         # Stage 2: Exact cross-fitted TMLE ATE + boundary-aware variance on untouched outer-OOF predictions
         ate_res = _honest_tmle_ate_and_ci(
             A,
@@ -7721,12 +8207,25 @@ class _OutsideInCausalPipelineBase:
             if self._v34_hardened:
                 v33_extra["balance_mmd_n_used"] = bal_diag.get("balance_mmd_n_used")
             if self._v35_enhanced:
-                v33_extra["neural_note_pooling"] = str(getattr(self, "note_pooling", "mean"))
-                v33_extra["neural_chunk_pooling"] = str(getattr(self, "note_chunk_pooling", "max"))
-                v33_extra["neural_patient_pooling"] = str(getattr(self, "note_patient_pooling", "mean_max"))
-                v33_extra["neural_max_length"] = int(getattr(self, "note_max_length", 256))
-                v33_extra["neural_max_chunks_per_note"] = int(getattr(self, "note_max_chunks_per_note", 16))
-                v33_extra["neural_chunk_overlap"] = int(getattr(self, "note_chunk_overlap", 24))
+                emb_obj = neural_res.embedder if neural_res.active else None
+                if emb_obj is not None:
+                    v33_extra["neural_embedder_class"] = type(emb_obj).__name__
+                    v33_extra["neural_note_pooling"] = getattr(emb_obj, "pooling", "splade_dual_max")
+                    v33_extra["neural_chunk_pooling"] = getattr(emb_obj, "chunk_pooling", "max")
+                    v33_extra["neural_patient_pooling"] = getattr(emb_obj, "patient_pooling", "max_rec_delta")
+                    v33_extra["neural_max_length"] = getattr(emb_obj, "max_length", None)
+                    v33_extra["neural_max_chunks_per_note"] = getattr(emb_obj, "max_chunks_per_note", None)
+                    v33_extra["neural_chunk_overlap"] = getattr(emb_obj, "chunk_overlap", None)
+                    if hasattr(emb_obj, "include_sparse_block"):
+                        v33_extra["neural_include_sparse_block"] = bool(emb_obj.include_sparse_block)
+                else:
+                    v33_extra["neural_embedder_class"] = None
+                    v33_extra["neural_note_pooling"] = None
+                    v33_extra["neural_chunk_pooling"] = None
+                    v33_extra["neural_patient_pooling"] = None
+                    v33_extra["neural_max_length"] = None
+                    v33_extra["neural_max_chunks_per_note"] = None
+                    v33_extra["neural_chunk_overlap"] = None
         else:
             bal_diag = _compute_weighted_balance_diagnostics(X_bal_ctx, A, e_oof)
         v31_extra: dict[str, Any] = {}
@@ -8140,7 +8639,12 @@ class UnifiedCausalPipelineV33(UnifiedCausalPipelineV32):
 
 
 class UnifiedCausalPipelineV34(UnifiedCausalPipelineV33):
-    """V3.4: Structural correctness fixes addressing every verified defect in V3.3 (V3..V3.3 bit-for-bit preserved).
+    """V3.4: Structural correctness fixes addressing verified defects in V3.3.
+
+    Note on legacy classes (§7.4 provenance): legacy estimator classes (``V3``–``V3.3``) preserve
+    their own control-flow branches inside ``unified_v3.py``, but share updated helper modules
+    (such as ``neural_numeric.py`` unit canonicalization and regex exclusions). Reproduce historical
+    baselines from pinned commits/manifests rather than assuming shared helper modules are frozen.
 
     1. Survival / RMST exactness:
        - Compatible floored censoring hazard ``h_ce_eff = 1 - G_eff(t)/G_eff(t-)`` preserving the
@@ -8178,7 +8682,8 @@ class UnifiedCausalPipelineV34(UnifiedCausalPipelineV33):
 class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
     """V3.5: Longitudinal TinyOncBERT chunk-max + patient mean+max pooling & calibrated R-loss guard.
 
-    Preserves V3..V3.4 bit-for-bit while adding three empirically validated improvements:
+    Preserves V3.4 control-flow branches while adding three research enhancements (currently kept
+    research-only / opt-in for Clinical SPLADE pending fresh-cohort confirmation):
     1. **Multi-level TinyOncBERT pooling**: Keeps token-level ``mean`` pooling (matching
        ``TinyOncBERT``'s contrastive mean-pool distillation), upgrades long-note chunk
        aggregation to ``chunk_pooling="max"`` (preserving peak clinical findings in any

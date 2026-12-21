@@ -351,7 +351,18 @@ class CausalPrediction:
                 raise ValueError(f"{name} shape {arr.shape} != ({n_q},)")
             if not withheld and not np.all(np.isfinite(arr)):
                 raise ValueError(f"{name} contains non-finite values")
-        if not withheld:
+        if withheld:
+            for sname in ("ate", "ate_se", "ate_ci_low", "ate_ci_high"):
+                if np.isfinite(getattr(self, sname)):
+                    raise ValueError(
+                        f"Withheld abstention prediction must have non-finite {sname} (NaN)"
+                    )
+            for name in ("mu0", "mu1", "cate"):
+                if np.any(np.isfinite(getattr(self, name))):
+                    raise ValueError(
+                        f"Withheld abstention prediction must have non-finite {name} (NaN)"
+                    )
+        else:
             for sname in ("ate", "ate_se", "ate_ci_low", "ate_ci_high"):
                 val = getattr(self, sname)
                 if not np.isfinite(val):
@@ -393,6 +404,16 @@ class CausalPrediction:
                 h.update(np.ascontiguousarray(arr, dtype="<f8").tobytes())
         for name in ("ate", "ate_se", "ate_ci_low", "ate_ci_high"):
             h.update(f"{name}={getattr(self, name):.17g}|".encode())
+        if isinstance(self.extra, Mapping):
+            ab = bool(self.extra.get("abstained", False))
+            wh = bool(self.extra.get("point_estimate_withheld", False))
+            rs = self.extra.get("abstention_reason")
+            h.update(f"ab={int(ab)}|wh={int(wh)}|reason={rs}|".encode())
+            ib = self.extra.get("identification_bounds")
+            if isinstance(ib, Mapping) and ib:
+                import json as _json
+
+                h.update(_json.dumps(ib, sort_keys=True, default=str).encode())
         return h.hexdigest()
 
 

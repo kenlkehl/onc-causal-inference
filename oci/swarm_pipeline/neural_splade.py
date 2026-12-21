@@ -5,16 +5,15 @@ for ``MultimodalLongitudinalFeaturizerV2`` and ``UnifiedCausalPipelineV35+`` wit
 
 1. **Strictly offline frozen inference** (``local_files_only=True``, zero backprop,
    zero causal-pattern priors, immediate GPU weight release & ``empty_cache()``).
-2. **Row-independent, burst-invariant Stage 1 encoding & longitudinal pooling:**
-   - Full-note overlapping chunks (``max_length=256``, ``chunk_overlap=24``,
-     ``max_chunks_per_note=32`` -> ~7,500 tokens/note coverage).
-   - Compact ``(uint16 indices, float32 values)`` SHA-256 content-hash caching
-     (~400 bytes/chunk vs ~20–64 KB dense).
+2. **Row-independent, same-day burst-invariant Stage 1 encoding & longitudinal pooling:**
+   - Overlapping 64-token chunks by default (``max_length=64``, ``chunk_overlap=16``,
+     ``max_chunks_per_note=128`` -> up to ~5,904 content tokens/note coverage).
+   - Compact ``(uint16 indices, float32 values)`` SHA-256 content-hash caching.
    - Exact elementwise ``max`` across chunks -> per-note sparse vector in ``R^{2*V_p}``.
-   - Per-day elementwise ``max`` first, then patient-level ``splade_max`` (exact
-     elementwise max across pre-index days), ``splade_rec60`` (index-anchored
-     exponential recency across distinct days), ``splade_delta`` (late_max - early_max),
-     and 9 burst-invariant semantic cosine trajectory scalars (zero cadence counts).
+   - Per-day elementwise ``max`` first (guaranteeing exact same-day duplicate invariance),
+     then patient-level ``splade_max`` (exact elementwise max across all pre-index days),
+     ``splade_rec60`` (index-anchored exponential recency across distinct days),
+     ``splade_delta`` (late_max - early_max), and 9 semantic cosine trajectory scalars.
 3. **Strictly fold-local ``p >> n``-safe Stage 2 compression & named sparse block:**
    - Fits strictly on training rows ``tr`` (EXACT ``0.0`` query-batch and validation-fold
      leakage, exact row-order and duplicate-burst invariance).
@@ -43,7 +42,7 @@ from typing import Any, Literal, Sequence
 
 import numpy as np
 from scipy import sparse as sp_sparse
-from scipy.sparse.linalg import svds
+from scipy.sparse.linalg import LinearOperator, svds
 
 from oci.longitudinal.clinical_splade import (
     is_clinical_splade_checkpoint,
@@ -60,8 +59,8 @@ from .neural_text import (
     _rms_standardize_transform,
 )
 
-DEFAULT_CLINICAL_SPLADE_PATH = (
-    "/data1/ken/pcori_dev/onc-causal-inference-swarm-lab/artifacts/clinical_splade_biomedbert"
+DEFAULT_CLINICAL_SPLADE_PATH = str(
+    Path(__file__).resolve().parents[2] / "artifacts" / "clinical_splade_biomedbert"
 )
 DEFAULT_SPLADE_SPARSE_BLOCK_NAME = "text_splade_sparse"
 
@@ -242,17 +241,18 @@ def _fit_sparse_centered_svd(
             np.zeros((n_rows, 0), dtype=np.float64),
         )
 
-    X_sub = X_csr[:, active_cols]
-    X_val_dense = X_sub[valid_idx].toarray().astype(np.float64, copy=False)
-    mu = np.mean(X_val_dense, axis=0)
-    Xc = X_val_dense - mu[None, :]
+    X_val_csr = X_csr[valid_idx][:, active_cols].tocsr()
+    mu = np.asarray(X_val_csr.mean(axis=0), dtype=np.float64).ravel()
 
     max_rank = min(int(n_components), int(valid_idx.size) - 1, p_act)
     if max_rank <= 0:
         return mu, np.zeros((p_act, 0), dtype=np.float64), np.zeros((n_rows, 0), dtype=np.float64)
 
-    # Full dense economy SVD when compact (exact & deterministic); ARPACK svds if very wide
-    if min(Xc.shape) <= 512 or p_act <= 2048:
+    # Full dense economy SVD when compact (< 32 MB); implicit-centering sparse LinearOperator svds when large
+    # (avoids multi-GB dense allocation at n=20k x 19,792 active SPLADE columns, Astra §7.3).
+    n_v = int(valid_idx.size)
+    if (n_v * p_act <= 4_000_000) and (min(n_v, p_act) <= 512 or p_act <= 2048):
+        Xc = X_val_csr.toarray().astype(np.float64, copy=False) - mu[None, :]
         _, s_vals, vt = np.linalg.svd(Xc, full_matrices=False)
         keep = s_vals[:max_rank] > 1e-10
         k_eff = int(np.sum(keep))
@@ -260,7 +260,33 @@ def _fit_sparse_centered_svd(
             return mu, np.zeros((p_act, 0), dtype=np.float64), np.zeros((n_rows, 0), dtype=np.float64)
         V = vt[:k_eff].T.copy()
     else:
-        _, s_vals, vt = svds(Xc, k=max_rank, random_state=42)
+        X_val_csc = X_val_csr.tocsc()
+
+        def _matvec(v: np.ndarray) -> np.ndarray:
+            v1 = np.asarray(v, dtype=np.float64).ravel()
+            return np.asarray(X_val_csr @ v1, dtype=np.float64).ravel() - float(np.dot(mu, v1))
+
+        def _rmatvec(u: np.ndarray) -> np.ndarray:
+            u1 = np.asarray(u, dtype=np.float64).ravel()
+            return np.asarray(X_val_csc.T @ u1, dtype=np.float64).ravel() - mu * float(np.sum(u1))
+
+        def _matmat(M: np.ndarray) -> np.ndarray:
+            M2 = np.asarray(M, dtype=np.float64)
+            return np.asarray(X_val_csr @ M2, dtype=np.float64) - (mu @ M2)[None, :]
+
+        def _rmatmat(U: np.ndarray) -> np.ndarray:
+            U2 = np.asarray(U, dtype=np.float64)
+            return np.asarray(X_val_csc.T @ U2, dtype=np.float64) - mu[:, None] * np.sum(U2, axis=0, keepdims=True)
+
+        linop = LinearOperator(
+            shape=(n_v, p_act),
+            matvec=_matvec,
+            rmatvec=_rmatvec,
+            matmat=_matmat,
+            rmatmat=_rmatmat,
+            dtype=np.float64,
+        )
+        _, s_vals, vt = svds(linop, k=max_rank, random_state=42)
         ord_s = np.argsort(-s_vals)
         s_vals = s_vals[ord_s]
         vt = vt[ord_s]
@@ -278,7 +304,7 @@ def _fit_sparse_centered_svd(
             V[:, j] = -col
 
     scores = np.zeros((n_rows, V.shape[1]), dtype=np.float64)
-    scores[valid_idx] = Xc @ V
+    scores[valid_idx] = np.asarray(X_val_csr @ V, dtype=np.float64) - (mu @ V)[None, :]
     return np.ascontiguousarray(mu, dtype=np.float64), np.ascontiguousarray(V, dtype=np.float64), scores
 
 
@@ -296,8 +322,8 @@ def _transform_sparse_centered_svd(
     scores = np.zeros((n_rows, k_eff), dtype=np.float64)
     valid_idx = np.where(valid_mask)[0]
     if valid_idx.size > 0:
-        X_sub = X_csr[valid_idx][:, active_cols].toarray().astype(np.float64, copy=False)
-        scores[valid_idx] = (X_sub - mu[None, :]) @ V
+        X_sub_csr = X_csr[valid_idx][:, active_cols].tocsr()
+        scores[valid_idx] = np.asarray(X_sub_csr @ V, dtype=np.float64) - (mu @ V)[None, :]
     return scores
 
 
@@ -342,9 +368,31 @@ class PatientSpladeBatch:
         )
 
 
+def _hash_histories_content(histories: Sequence[Any] | None) -> str:
+    """Fast deterministic SHA-256 over ordered patient pre-index note contents for cache safety."""
+    if histories is None:
+        return "none"
+    h = hashlib.sha256()
+    h.update(f"n={len(histories)}|".encode("utf-8"))
+    for p_i, hist in enumerate(histories):
+        notes = getattr(hist, "notes", None) or ()
+        h.update(f"p{p_i}:{len(notes)};".encode("utf-8"))
+        for nt in notes:
+            if isinstance(nt, dict):
+                d = nt.get("day", nt.get("day_from_index", 0.0))
+                t = str(nt.get("text", "") or "")
+            else:
+                d = getattr(nt, "day", getattr(nt, "day_from_index", 0.0))
+                t = str(getattr(nt, "text", "") or "")
+            h.update(f"{d}:".encode("utf-8"))
+            h.update(t.encode("utf-8", errors="replace"))
+            h.update(b"\x00")
+    return h.hexdigest()
+
+
 @dataclass(frozen=True)
 class SpladeStudyCache:
-    """Row-independent Stage 1 Clinical SPLADE cache for a study (ZERO cross-patient stats)."""
+    """Row-independent Stage 1 Clinical SPLADE cache bound to exact ordered history contents."""
 
     study_id: str
     n_ctx: int
@@ -353,6 +401,8 @@ class SpladeStudyCache:
     recency_tau_days: float
     ctx_embeds: PatientSpladeBatch | None
     q_embeds: PatientSpladeBatch | None
+    ctx_content_sha256: str = ""
+    q_content_sha256: str = ""
     encode_stats: dict[str, float] = field(default_factory=dict)
 
     def matches(
@@ -362,13 +412,19 @@ class SpladeStudyCache:
         encoder_fingerprint: str,
         recency_tau_days: float,
     ) -> bool:
-        return (
+        if not (
             self.study_id == study.study_id
             and self.n_ctx == int(study.n_ctx)
             and self.n_q == int(study.n_q)
             and self.encoder_fingerprint == encoder_fingerprint
             and abs(self.recency_tau_days - float(recency_tau_days)) < 1e-12
-        )
+        ):
+            return False
+        if self.ctx_content_sha256 != _hash_histories_content(getattr(study, "histories_ctx", None)):
+            return False
+        if self.q_content_sha256 != _hash_histories_content(getattr(study, "histories_q", None)):
+            return False
+        return True
 
 
 # ---------------------------------------------------------------------------
@@ -505,14 +561,12 @@ class FrozenClinicalSpladeEmbedder:
                 f"splade_fn={self._encode_fn_id}|vsha={vsha[:16]}|md={int(self.strip_markdown)}"
                 f"|len={self.max_length}|ov={self.chunk_overlap}|mc={self.max_chunks_per_note}"
             )
-        p = Path(self.model_name_or_path)
-        w_sig = "missing"
-        sf = p / "splade_head.safetensors"
-        if sf.exists():
-            st = sf.stat()
-            w_sig = f"{st.st_size}:{st.st_mtime_ns}"
+        from .neural_numeric import compute_encoder_weights_sha256, compute_tokenizer_sha256
+
+        w_sha = compute_encoder_weights_sha256(self.model_name_or_path) or "missing_w"
+        t_sha = compute_tokenizer_sha256(self.model_name_or_path) or "missing_t"
         return (
-            f"splade_model={self.model_name_or_path}|vsha={vsha[:16]}|wsig={w_sig}"
+            f"splade_model={self.model_name_or_path}|vsha={vsha[:16]}|w={w_sha[:16]}|t={t_sha[:16]}"
             f"|prec={self.precision}|len={self.max_length}|ov={self.chunk_overlap}"
             f"|mc={self.max_chunks_per_note}|md={int(self.strip_markdown)}|eps={self.min_active_val}"
         )
@@ -621,60 +675,60 @@ class FrozenClinicalSpladeEmbedder:
             raise FileNotFoundError(
                 f"Clinical SPLADE checkpoint not found at {self.model_name_or_path!r}"
             )
+        prev_torch_threads = torch.get_num_threads()
         torch.set_num_threads(1)
         dev, amp_dtype, use_cuda = self._resolve_device_and_dtype(torch)
         t_load0 = time.perf_counter()
-        if use_cuda:
-            torch.cuda.init()
-            torch.cuda.empty_cache()
-            torch.cuda.reset_peak_memory_stats(dev)
-
-        model, tok, vocab_meta, splade_cfg = load_clinical_splade_checkpoint(
-            self.model_name_or_path,
-            device=dev,
-            dtype=amp_dtype if (use_cuda and amp_dtype != torch.float32) else None,
-            local_files_only=True,
-        )
-        t_load = time.perf_counter() - t_load0
-        sparse_dim = int(splade_cfg["total_sparse_dim"])
-        max_pos = int(getattr(model.bert.config, "max_position_embeddings", 512) or 512)
-        eff_len = min(self.max_length, max_pos)
-        inner_len = max(8, eff_len - 2)
-        stride = max(1, inner_len - min(self.chunk_overlap, inner_len // 2))
-        cls_id = int(tok.cls_token_id)
-        sep_id = int(tok.sep_token_id)
-        pad_id = int(tok.pad_token_id)
-
-        t_enc0 = time.perf_counter()
-        chunk_ids_list: list[list[int]] = []
-        chunk_owner: list[int] = []
-
-        for n_i, txt in enumerate(missing_texts):
-            tok_ids = tok.encode(txt, add_special_tokens=False, truncation=False)
-            if not tok_ids:
-                chunk_ids_list.append([cls_id, sep_id])
-                chunk_owner.append(n_i)
-                continue
-            starts = list(range(0, len(tok_ids), stride))
-            if len(starts) > 1 and starts[-1] + inner_len >= len(tok_ids):
-                # Ensure final tail isn't redundantly duplicated
-                while len(starts) > 1 and starts[-2] + inner_len >= len(tok_ids):
-                    starts.pop()
-            if len(starts) > self.max_chunks_per_note:
-                # Evenly spaced head-to-tail selection preserving beginning & Assessment/Plan end
-                pick = np.linspace(0, len(starts) - 1, num=self.max_chunks_per_note, dtype=np.int64)
-                starts = [starts[int(j)] for j in pick]
-            for st in starts:
-                sub = tok_ids[st : st + inner_len]
-                chunk_ids_list.append([cls_id, *sub, sep_id])
-                chunk_owner.append(n_i)
-
-        # Length-bucketed encoding with fixed bucket step for speed + determinism
-        n_chunks = len(chunk_ids_list)
-        order = sorted(range(n_chunks), key=lambda i: (len(chunk_ids_list[i]), i))
-        per_note_chunks: list[list[tuple[np.ndarray, np.ndarray]]] = [[] for _ in range(len(missing_texts))]
-
+        model: Any = None
+        tok: Any = None
         try:
+            if use_cuda:
+                torch.cuda.init()
+                torch.cuda.empty_cache()
+                torch.cuda.reset_peak_memory_stats(dev)
+
+            model, tok, vocab_meta, splade_cfg = load_clinical_splade_checkpoint(
+                self.model_name_or_path,
+                device=dev,
+                dtype=amp_dtype if (use_cuda and amp_dtype != torch.float32) else None,
+                local_files_only=True,
+            )
+            t_load = time.perf_counter() - t_load0
+            sparse_dim = int(splade_cfg["total_sparse_dim"])
+            max_pos = int(getattr(model.bert.config, "max_position_embeddings", 512) or 512)
+            eff_len = min(self.max_length, max_pos)
+            inner_len = max(8, eff_len - 2)
+            stride = max(1, inner_len - min(self.chunk_overlap, inner_len // 2))
+            cls_id = int(tok.cls_token_id)
+            sep_id = int(tok.sep_token_id)
+            pad_id = int(tok.pad_token_id)
+
+            t_enc0 = time.perf_counter()
+            chunk_ids_list: list[list[int]] = []
+            chunk_owner: list[int] = []
+
+            for n_i, txt in enumerate(missing_texts):
+                tok_ids = tok.encode(txt, add_special_tokens=False, truncation=False)
+                if not tok_ids:
+                    chunk_ids_list.append([cls_id, sep_id])
+                    chunk_owner.append(n_i)
+                    continue
+                starts = list(range(0, len(tok_ids), stride))
+                if len(starts) > 1 and starts[-1] + inner_len >= len(tok_ids):
+                    while len(starts) > 1 and starts[-2] + inner_len >= len(tok_ids):
+                        starts.pop()
+                if len(starts) > self.max_chunks_per_note:
+                    pick = np.linspace(0, len(starts) - 1, num=self.max_chunks_per_note, dtype=np.int64)
+                    starts = [starts[int(j)] for j in pick]
+                for st in starts:
+                    sub = tok_ids[st : st + inner_len]
+                    chunk_ids_list.append([cls_id, *sub, sep_id])
+                    chunk_owner.append(n_i)
+
+            n_chunks = len(chunk_ids_list)
+            order = sorted(range(n_chunks), key=lambda i: (len(chunk_ids_list[i]), i))
+            per_note_chunks: list[list[tuple[np.ndarray, np.ndarray]]] = [[] for _ in range(len(missing_texts))]
+
             with torch.inference_mode():
                 for off in range(0, n_chunks, self.batch_size):
                     b_idx = order[off : off + self.batch_size]
@@ -707,6 +761,7 @@ class FrozenClinicalSpladeEmbedder:
             gc.collect()
             if use_cuda:
                 torch.cuda.empty_cache()
+            torch.set_num_threads(prev_torch_threads)
 
         t_enc = time.perf_counter() - t_enc0
         note_pairs = [_sparse_elemwise_max_pairs(cs) for cs in per_note_chunks]
@@ -958,6 +1013,8 @@ class FrozenClinicalSpladeEmbedder:
             recency_tau_days=self.recency_tau_days,
             ctx_embeds=ctx_embeds,
             q_embeds=q_embeds,
+            ctx_content_sha256=_hash_histories_content(getattr(study, "histories_ctx", None)),
+            q_content_sha256=_hash_histories_content(getattr(study, "histories_q", None)),
             encode_stats=combined,
         )
 
@@ -1112,18 +1169,18 @@ class FrozenClinicalSpladeEmbedder:
         Z_drift = np.hstack(drift_parts) if drift_parts else np.zeros((n, 0), dtype=np.float64)
         self._drift_feat_names = drift_names
 
-        # --- Block 3: High-dim fold-filtered named sparse SPLADE terms (up to max_sparse_features) ---
+        # --- Block 3: High-dim fold-filtered named sparse SPLADE terms (sparse moments first!) ---
         Z_sparse = np.zeros((n, 0), dtype=np.float64)
         self._sparse_feat_names = []
         if self.include_sparse_block and self.max_sparse_features > 0:
-            X_act = batch.max_csr[:, active_cols].toarray().astype(np.float64, copy=False)
-            mu_c = np.mean(X_act, axis=0)
-            sd_c = np.std(X_act, axis=0)
-            var_c = sd_c * sd_c
+            X_act_csr = batch.max_csr[:, active_cols].tocsr()
+            mu_c = np.asarray(X_act_csr.mean(axis=0), dtype=np.float64).ravel()
+            ex2_c = np.asarray(X_act_csr.multiply(X_act_csr).mean(axis=0), dtype=np.float64).ravel()
+            var_c = np.maximum(ex2_c - mu_c * mu_c, 0.0)
+            sd_c = np.sqrt(var_c)
             keep_nz = sd_c > 1e-8
             if np.any(keep_nz):
                 cand_loc = np.where(keep_nz)[0]
-                # Deterministic variance ranking (tie-broken by term name)
                 order_loc = sorted(
                     cand_loc.tolist(),
                     key=lambda loc: (
@@ -1131,7 +1188,6 @@ class FrozenClinicalSpladeEmbedder:
                         batch.term_names[int(active_cols[loc])],
                     ),
                 )[: self.max_sparse_features]
-                # Store in canonical term-name order for strict column determinism
                 order_loc.sort(key=lambda loc: batch.term_names[int(active_cols[loc])])
                 sel_cols = active_cols[order_loc]
                 sel_mu = mu_c[order_loc]
@@ -1140,8 +1196,10 @@ class FrozenClinicalSpladeEmbedder:
                 self._sparse_mean = np.ascontiguousarray(sel_mu, dtype=np.float64)
                 self._sparse_scale = np.ascontiguousarray(sel_sd, dtype=np.float64)
                 self._sparse_feat_names = [batch.term_names[int(c)] for c in sel_cols]
+                # Densify ONLY the selected <= max_sparse_features columns (never all active cols!)
+                X_sel_tr = batch.max_csr[:, sel_cols].toarray().astype(np.float64, copy=False)
                 Z_sparse = np.clip(
-                    (X_act[:, order_loc] - sel_mu[None, :]) / sel_sd[None, :],
+                    (X_sel_tr - sel_mu[None, :]) / sel_sd[None, :],
                     -self.clip_value,
                     self.clip_value,
                 )

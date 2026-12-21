@@ -64,7 +64,7 @@ from .neural_text import (
 from .schema import FactualStudy, PatientHistory, PatientNote
 
 TEXT_NUM_NEURAL_BLOCK_NAME = "text_num_neural"
-PREPROCESSING_VERSION = "num_v3_si_2026_12_20"
+PREPROCESSING_VERSION = "num_v4_si_slot_2026_12_20"
 
 # General identifier-safe numeric pattern:
 # - Ignores alphanumeric codes (R05.9, T2N0M0, BRCA1) via negative lookbehind (?<![\w.])
@@ -87,15 +87,19 @@ _WS_RE = re.compile(r"\s+")
 _DAY_MARKER_RE = re.compile(
     r"(?i)\[\s*day\s+[-+]?\d+\s*\]|\b(?:pre-?index\s+)?day\s+[-+]?\d+\b(?:\s*:)?"
 )
+_ISO_TIMESTAMP_RE = re.compile(
+    r"\b(?:19|20)\d{2}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"
+)
 _ISO_DATE_RE = re.compile(r"\b(?:19|20)\d{2}[-/]\d{1,2}[-/]\d{1,2}\b")
 _US_DATE_RE = re.compile(r"\b\d{1,2}[-/]\d{1,2}[-/](?:19|20)?\d{2}\b")
+_EXACT_MONTH = (
+    r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+)
 _MONTH_DATE_RE = re.compile(
-    r"(?i)\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+"
-    r"\d{1,2}(?:st|nd|rd|th)?(?:,?\s*(?:19|20)\d{2})?\b"
+    rf"(?i)\b{_EXACT_MONTH}\.?\s+(?:3[01]|[12]\d|0?[1-9])(?:st|nd|rd|th)?(?:,?\s*(?:19|20)\d{{2}})?\b"
 )
-_MONTH_YEAR_RE = re.compile(
-    r"(?i)\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+(?:19|20)\d{2}\b"
-)
+_MONTH_YEAR_RE = re.compile(rf"(?i)\b{_EXACT_MONTH}\.?\s+(?:19|20)\d{{2}}\b")
 _YEAR_CONTEXT_RE = re.compile(
     r"(?i)\b(?:in|since|from|until|circa|year|dated|on)\s+(?:19|20)\d{2}\b"
 )
@@ -126,58 +130,59 @@ _SUPERSCRIPT_MAP = str.maketrans(
 )
 _SUP_EXP_RE = r"(?:(?:\^|\*\*|\*)\s*([+-]?\d+)|([\u207a\u207b]?[\u2070\u00b9\u00b2\u00b3\u2074\u2075\u2076\u2077\u2078\u2079]+))"
 _SCI_COUNT_VOL_RE = re.compile(
-    rf"^\s*(?:[xX\u00d7*]\s*)?10\s*{_SUP_EXP_RE}\s*(?:cells\s*)?/\s*"
-    r"(uL|ul|mcL|mcl|\u00b5L|\u03bcL|\u00b5l|\u03bcl|mm3|mm\^3|mm\u00b3|L|l)\b"
+    rf"^\s*(?:[xX\u00d7*]\s*)?10\s*{_SUP_EXP_RE}\s*(?:cells\s*)?(?:/\s*|per\s+)"
+    r"(uL|ul|mcL|mcl|\u00b5L|\u03bcL|\u00b5l|\u03bcl|mm3|mm\^3|mm\u00b3|L|l)\b(?!(?:\s*/|\s+per\b))"
 )
+_NO_TRAIL_DIV = r"(?!(?:\s*/|\s+per\b|\^|\u00b2|\u00b3))"
 _VOL_UL_PAT = r"(?:uL|mcL|\u00b5L|\u03bcL|mm3|mm\^3|mm\u00b3)"
 _UNIT_SPECS: tuple[tuple[re.Pattern[str], str, float, str], ...] = (
     # Count density -> canonical "/uL"
-    (re.compile(rf"^\s*(?:thousand|thous)\s*/\s*{_VOL_UL_PAT}\b", re.I), "count_per_vol", 1e3, "/uL"),
-    (re.compile(rf"^\s*[kK]\s*/\s*{_VOL_UL_PAT}\b", re.I), "count_per_vol", 1e3, "/uL"),
-    (re.compile(rf"^\s*(?:million|mil)\s*/\s*{_VOL_UL_PAT}\b", re.I), "count_per_vol", 1e6, "/uL"),
-    (re.compile(rf"^\s*M\s*/\s*(?:uL|ul|mcL|mcl|\u00b5L|\u03bcL|\u00b5l|\u03bcl|mm3|mm\^3|mm\u00b3)\b"), "count_per_vol", 1e6, "/uL"),
-    (re.compile(rf"^\s*(?:cells\s*)?/\s*{_VOL_UL_PAT}\b", re.I), "count_per_vol", 1.0, "/uL"),
-    (re.compile(rf"^\s*per\s+{_VOL_UL_PAT}\b", re.I), "count_per_vol", 1.0, "/uL"),
-    # Mass concentration -> canonical "g/dL"
-    (re.compile(r"^\s*(?:gm|g)\s*/\s*dL\b", re.I), "mass_conc", 1.0, "g/dL"),
-    (re.compile(r"^\s*(?:gm|g)\s*/\s*L\b", re.I), "mass_conc", 0.1, "g/dL"),
-    (re.compile(r"^\s*mg\s*/\s*mL\b", re.I), "mass_conc", 0.1, "g/dL"),
-    (re.compile(r"^\s*mg\s*/\s*dL\b", re.I), "mass_conc", 1e-3, "g/dL"),
-    (re.compile(r"^\s*(?:mg\s*/\s*L|(?:ug|mcg|\u00b5g|\u03bcg)\s*/\s*mL)\b", re.I), "mass_conc", 1e-4, "g/dL"),
-    (re.compile(r"^\s*(?:ng\s*/\s*mL|(?:ug|mcg|\u00b5g|\u03bcg)\s*/\s*L)\b", re.I), "mass_conc", 1e-7, "g/dL"),
-    (re.compile(r"^\s*(?:pg\s*/\s*mL|ng\s*/\s*L)\b", re.I), "mass_conc", 1e-10, "g/dL"),
+    (re.compile(rf"^\s*(?:thousand|thous)\s*(?:cells\s*)?(?:/\s*|per\s+){_VOL_UL_PAT}\b{_NO_TRAIL_DIV}", re.I), "count_per_vol", 1e3, "/uL"),
+    (re.compile(rf"^\s*[kK]\s*/\s*{_VOL_UL_PAT}\b{_NO_TRAIL_DIV}", re.I), "count_per_vol", 1e3, "/uL"),
+    (re.compile(rf"^\s*(?:million|mil)\s*(?:cells\s*)?(?:/\s*|per\s+){_VOL_UL_PAT}\b{_NO_TRAIL_DIV}", re.I), "count_per_vol", 1e6, "/uL"),
+    (re.compile(rf"^\s*M\s*/\s*(?:uL|ul|mcL|mcl|\u00b5L|\u03bcL|\u00b5l|\u03bcl|mm3|mm\^3|mm\u00b3)\b{_NO_TRAIL_DIV}"), "count_per_vol", 1e6, "/uL"),
+    (re.compile(rf"^\s*(?:cells\s*)?/\s*{_VOL_UL_PAT}\b{_NO_TRAIL_DIV}", re.I), "count_per_vol", 1.0, "/uL"),
+    (re.compile(rf"^\s*per\s+{_VOL_UL_PAT}\b{_NO_TRAIL_DIV}", re.I), "count_per_vol", 1.0, "/uL"),
+    # Mass concentration -> canonical "g/dL" (whole-unit guard blocks compound rates like ng/mL/hr)
+    (re.compile(rf"^\s*(?:gm|g)\s*/\s*dL\b{_NO_TRAIL_DIV}", re.I), "mass_conc", 1.0, "g/dL"),
+    (re.compile(rf"^\s*(?:gm|g)\s*/\s*L\b{_NO_TRAIL_DIV}", re.I), "mass_conc", 0.1, "g/dL"),
+    (re.compile(rf"^\s*mg\s*/\s*mL\b{_NO_TRAIL_DIV}", re.I), "mass_conc", 0.1, "g/dL"),
+    (re.compile(rf"^\s*mg\s*/\s*dL\b{_NO_TRAIL_DIV}", re.I), "mass_conc", 1e-3, "g/dL"),
+    (re.compile(rf"^\s*(?:mg\s*/\s*L|(?:ug|mcg|\u00b5g|\u03bcg)\s*/\s*mL)\b{_NO_TRAIL_DIV}", re.I), "mass_conc", 1e-4, "g/dL"),
+    (re.compile(rf"^\s*(?:ng\s*/\s*mL|(?:ug|mcg|\u00b5g|\u03bcg)\s*/\s*L)\b{_NO_TRAIL_DIV}", re.I), "mass_conc", 1e-7, "g/dL"),
+    (re.compile(rf"^\s*(?:pg\s*/\s*mL|ng\s*/\s*L)\b{_NO_TRAIL_DIV}", re.I), "mass_conc", 1e-10, "g/dL"),
     # Activity concentration -> canonical "U/L"
-    (re.compile(r"^\s*(?:IU|U|units?)\s*/\s*mL\b", re.I), "activity_per_vol", 1e3, "U/L"),
-    (re.compile(r"^\s*(?:IU|U|units?)\s*/\s*L\b", re.I), "activity_per_vol", 1.0, "U/L"),
-    # Equivalent concentration -> canonical "mEq/L" (kept distinct from charge-dependent mmol/L!)
-    (re.compile(r"^\s*mEq\s*/\s*L\b", re.I), "equiv_conc", 1.0, "mEq/L"),
+    (re.compile(rf"^\s*(?:IU|U|units?)\s*/\s*mL\b{_NO_TRAIL_DIV}", re.I), "activity_per_vol", 1e3, "U/L"),
+    (re.compile(rf"^\s*(?:IU|U|units?)\s*/\s*L\b{_NO_TRAIL_DIV}", re.I), "activity_per_vol", 1.0, "U/L"),
+    # Equivalent concentration -> canonical "mEq/L"
+    (re.compile(rf"^\s*mEq\s*/\s*L\b{_NO_TRAIL_DIV}", re.I), "equiv_conc", 1.0, "mEq/L"),
     # Molar concentration -> canonical "mmol/L"
-    (re.compile(r"^\s*mmol\s*/\s*L\b", re.I), "molar_conc", 1.0, "mmol/L"),
-    (re.compile(r"^\s*(?:umol|\u00b5mol|\u03bcmol)\s*/\s*L\b", re.I), "molar_conc", 1e-3, "mmol/L"),
-    (re.compile(r"^\s*mol\s*/\s*L\b", re.I), "molar_conc", 1e3, "mmol/L"),
+    (re.compile(rf"^\s*mmol\s*/\s*L\b{_NO_TRAIL_DIV}", re.I), "molar_conc", 1.0, "mmol/L"),
+    (re.compile(rf"^\s*(?:umol|\u00b5mol|\u03bcmol)\s*/\s*L\b{_NO_TRAIL_DIV}", re.I), "molar_conc", 1e-3, "mmol/L"),
+    (re.compile(rf"^\s*mol\s*/\s*L\b{_NO_TRAIL_DIV}", re.I), "molar_conc", 1e3, "mmol/L"),
     # Pressure -> canonical "mmHg"
-    (re.compile(r"^\s*mm\s*Hg\b", re.I), "pressure", 1.0, "mmHg"),
+    (re.compile(rf"^\s*mm\s*Hg\b{_NO_TRAIL_DIV}", re.I), "pressure", 1.0, "mmHg"),
     # Rate -> canonical "/min"
-    (re.compile(r"^\s*(?:bpm|beats\s*/\s*min|breaths\s*/\s*min|/\s*min)\b", re.I), "rate_min", 1.0, "/min"),
+    (re.compile(rf"^\s*(?:bpm|beats\s*/\s*min|breaths\s*/\s*min|/\s*min)\b{_NO_TRAIL_DIV}", re.I), "rate_min", 1.0, "/min"),
     # Percent -> canonical "%"
-    (re.compile(r"^\s*(?:%|percent\b|pct\b)", re.I), "percent", 1.0, "%"),
-    # Length -> canonical "cm" (whole-unit guard: never match numerator of "<unit> / <denom>")
-    (re.compile(r"^\s*mm\b(?!(?:\s*/|\^|\u00b3))", re.I), "length", 0.1, "cm"),
-    (re.compile(r"^\s*cm\b(?!(?:\s*/|\^|\u00b3))", re.I), "length", 1.0, "cm"),
-    (re.compile(r"^\s*m\b(?!(?:\s*/|\^|\u00b3))"), "length", 100.0, "cm"),
-    # Mass -> canonical "g" (checked AFTER g/dL, mg/mL, mg/dL, etc.; whole-unit guard)
-    (re.compile(r"^\s*kg\b(?!(?:\s*/|\^))", re.I), "mass", 1e3, "g"),
-    (re.compile(r"^\s*lbs?\b(?!(?:\s*/|\^))", re.I), "mass", 453.59237, "g"),
-    (re.compile(r"^\s*(?:[gG][mM]|g)\b(?!(?:\s*/|\^))"), "mass", 1.0, "g"),
-    (re.compile(r"^\s*mg\b(?!(?:\s*/|\^))", re.I), "mass", 1e-3, "g"),
-    (re.compile(r"^\s*(?:ug|mcg|\u00b5g|\u03bcg)\b(?!(?:\s*/|\^))", re.I), "mass", 1e-6, "g"),
-    (re.compile(r"^\s*ng\b(?!(?:\s*/|\^))", re.I), "mass", 1e-9, "g"),
-    (re.compile(r"^\s*pg\b(?!(?:\s*/|\^))", re.I), "mass", 1e-12, "g"),
-    # Volume -> canonical "mL" (whole-unit guard)
-    (re.compile(r"^\s*(?:uL|mcL|\u00b5L|\u03bcL)\b(?!(?:\s*/|\^))", re.I), "volume", 1e-3, "mL"),
-    (re.compile(r"^\s*(?:mL|ml|cc)\b(?!(?:\s*/|\^))", re.I), "volume", 1.0, "mL"),
-    (re.compile(r"^\s*dL\b(?!(?:\s*/|\^))", re.I), "volume", 100.0, "mL"),
-    (re.compile(r"^\s*(?:L|liters?)\b(?!(?:\s*/|\^))"), "volume", 1000.0, "mL"),
+    (re.compile(rf"^\s*(?:%|percent\b|pct\b){_NO_TRAIL_DIV}", re.I), "percent", 1.0, "%"),
+    # Length -> canonical "cm" (whole-unit guard blocks cm2, mm^2, mm/hr, etc.)
+    (re.compile(r"^\s*mm\b(?!(?:\s*/|\s+per\b|\^|\u00b2|\u00b3|[23]\b))", re.I), "length", 0.1, "cm"),
+    (re.compile(r"^\s*cm\b(?!(?:\s*/|\s+per\b|\^|\u00b2|\u00b3|[23]\b))", re.I), "length", 1.0, "cm"),
+    (re.compile(r"^\s*m\b(?!(?:\s*/|\s+per\b|\^|\u00b2|\u00b3|[23]\b))"), "length", 100.0, "cm"),
+    # Mass -> canonical "g" (checked AFTER g/dL, mg/mL, mg/dL, etc.; whole-unit guard blocks mg/kg/day)
+    (re.compile(rf"^\s*kg\b{_NO_TRAIL_DIV}", re.I), "mass", 1e3, "g"),
+    (re.compile(rf"^\s*lbs?\b{_NO_TRAIL_DIV}", re.I), "mass", 453.59237, "g"),
+    (re.compile(rf"^\s*(?:[gG][mM]|g)\b{_NO_TRAIL_DIV}"), "mass", 1.0, "g"),
+    (re.compile(rf"^\s*mg\b{_NO_TRAIL_DIV}", re.I), "mass", 1e-3, "g"),
+    (re.compile(rf"^\s*(?:ug|mcg|\u00b5g|\u03bcg)\b{_NO_TRAIL_DIV}", re.I), "mass", 1e-6, "g"),
+    (re.compile(rf"^\s*ng\b{_NO_TRAIL_DIV}", re.I), "mass", 1e-9, "g"),
+    (re.compile(rf"^\s*pg\b{_NO_TRAIL_DIV}", re.I), "mass", 1e-12, "g"),
+    # Volume -> canonical "mL"
+    (re.compile(rf"^\s*(?:uL|mcL|\u00b5L|\u03bcL)\b{_NO_TRAIL_DIV}", re.I), "volume", 1e-3, "mL"),
+    (re.compile(rf"^\s*(?:mL|ml|cc)\b{_NO_TRAIL_DIV}", re.I), "volume", 1.0, "mL"),
+    (re.compile(rf"^\s*dL\b{_NO_TRAIL_DIV}", re.I), "volume", 100.0, "mL"),
+    (re.compile(rf"^\s*(?:L|liters?)\b{_NO_TRAIL_DIV}"), "volume", 1000.0, "mL"),
 )
 
 _IQR_TO_SD = 1.3489795003921634
@@ -341,6 +346,7 @@ def _excluded_spans(text: str) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
     for pat in (
         _DAY_MARKER_RE,
+        _ISO_TIMESTAMP_RE,
         _ISO_DATE_RE,
         _US_DATE_RE,
         _MONTH_DATE_RE,
@@ -695,7 +701,7 @@ class EncodedMentionSet:
     """Row-independent encoded [MASK]-anchored numeric mentions for a patient split."""
 
     unique_anchors: tuple[tuple[str, int, str], ...]  # canonical sorted (template, slot_idx, unit_family)
-    unique_embs: Any                                  # (U, D) float64 dense ndarray OR scipy CSR matrix
+    unique_embs: np.ndarray | sp_sparse.csr_matrix    # (U, D) float64 dense ndarray OR scipy CSR matrix
     patient_ids: np.ndarray                           # (M,) int64 in [0, n_patients)
     anchor_ids: np.ndarray                            # (M,) int64 in [0, U)
     values: np.ndarray                                # (M,) float64 canonical SI values
@@ -1169,49 +1175,79 @@ class NeuralNumericMentionEncoder:
         cls_id = int(tok.cls_token_id)
         sep_id = int(tok.sep_token_id)
         pad_id = int(tok.pad_token_id)
+        # Separator token IDs used to prevent cross-slot leakage in comma/list clauses ("AST [MASK], ALT [MASK]")
+        sep_tok_ids: set[int] = set()
+        for sym in (",", ";", "|", "/", "and", "or"):
+            tid = tok.convert_tokens_to_ids(sym)
+            if isinstance(tid, int) and tid >= 0 and tid != tok.unk_token_id:
+                sep_tok_ids.add(tid)
         max_pos = int(getattr(model.bert.config, "max_position_embeddings", 512) or 512)
         eff_len = min(self.max_length, max_pos)
         inner_cap = max(8, eff_len - 2)
         full_dim = int(splade_cfg["total_sparse_dim"])
 
-        # Tokenize segments around mask_token WITHOUT emitting [MASK] tokens, tracking slot boundaries
-        seq_ids_all: list[list[int]] = []
-        slot_bounds_all: list[list[int]] = []
-        for tpl in missing_templates:
-            parts = tpl.split(self.mask_token)
-            if len(parts) < 2:
-                seq_ids_all.append([cls_id, sep_id])
-                slot_bounds_all.append([])
-                continue
+        # Split list-style multi-slot clauses ("AST [MASK] , ALT [MASK]" or "WBC [MASK], Hgb [MASK]")
+        # into isolated sub-clauses whenever each segment has its own [MASK] and alphabetic label,
+        # eliminating cross-slot BERT attention leakage and aligning list slots with singletons.
+        sub_seqs_all: list[list[int]] = []
+        sub_bounds_all: list[list[int]] = []
+        tpl_sub_spans: list[tuple[int, int]] = []  # (start_sub_idx, end_sub_idx) per original tpl
+
+        def _encode_seq_with_slots(text_seg: str) -> tuple[list[int], list[int]]:
+            parts_s = text_seg.split(self.mask_token)
+            if len(parts_s) < 2:
+                return [cls_id, sep_id], []
             toks_acc: list[int] = [cls_id]
             s_pos: list[int] = []
-            for p_i, seg in enumerate(parts):
+            for p_i, seg in enumerate(parts_s):
                 seg_clean = seg.strip()
                 if seg_clean:
                     seg_ids = tok.encode(seg_clean, add_special_tokens=False, truncation=False)
                     rem = inner_cap - (len(toks_acc) - 1)
                     if rem > 0:
                         toks_acc.extend(seg_ids[:rem])
-                if p_i < len(parts) - 1:
+                if p_i < len(parts_s) - 1:
                     s_pos.append(len(toks_acc))
             toks_acc.append(sep_id)
-            seq_ids_all.append(toks_acc)
-            slot_bounds_all.append(s_pos)
+            return toks_acc, s_pos
+
+        for tpl in missing_templates:
+            n_slots_tpl = tpl.count(self.mask_token)
+            st_sub = len(sub_seqs_all)
+            split_ok = False
+            if n_slots_tpl >= 2:
+                raw_segs = [s.strip() for s in re.split(r"[,;|]+", tpl)]
+                mask_segs = [s for s in raw_segs if self.mask_token in s]
+                if (
+                    len(mask_segs) >= 2
+                    and sum(s.count(self.mask_token) for s in mask_segs) == n_slots_tpl
+                    and all(re.search(r"[A-Za-z]", s.replace(self.mask_token, "")) for s in mask_segs)
+                ):
+                    split_ok = True
+                    for ms in mask_segs:
+                        sq, sb = _encode_seq_with_slots(ms)
+                        sub_seqs_all.append(sq)
+                        sub_bounds_all.append(sb)
+            if not split_ok:
+                sq, sb = _encode_seq_with_slots(tpl)
+                sub_seqs_all.append(sq)
+                sub_bounds_all.append(sb)
+            tpl_sub_spans.append((st_sub, len(sub_seqs_all)))
 
         t_enc0 = time.perf_counter()
-        results: list[sp_sparse.csr_matrix] = [
-            sp_sparse.csr_matrix((0, full_dim), dtype=np.float32) for _ in range(len(missing_templates))
-        ]
+        sub_slot_rows: list[list[tuple[np.ndarray, np.ndarray]]] = [[] for _ in range(len(sub_seqs_all))]
         try:
             with torch.inference_mode():
-                for start in range(0, len(missing_templates), self.batch_size):
-                    hi_b = min(len(missing_templates), start + self.batch_size)
+                for start in range(0, len(sub_seqs_all), self.batch_size):
+                    hi_b = min(len(sub_seqs_all), start + self.batch_size)
                     b_n = hi_b - start
-                    inp_t = torch.full((b_n, eff_len), pad_id, dtype=torch.long, device=dev)
-                    mask_t = torch.zeros((b_n, eff_len), dtype=torch.long, device=dev)
+                    # Dynamic batch padding (strictly identical attention output; avoids wasted FLOPs on short templates)
+                    b_len = min(eff_len, max(2, max(len(sub_seqs_all[start + r]) for r in range(b_n))))
+                    inp_t = torch.full((b_n, b_len), pad_id, dtype=torch.long, device=dev)
+                    mask_t = torch.zeros((b_n, b_len), dtype=torch.long, device=dev)
                     for r in range(b_n):
-                        seq = seq_ids_all[start + r]
-                        l_s = min(len(seq), eff_len)
+                        seq = sub_seqs_all[start + r]
+                        l_s = min(len(seq), b_len)
                         inp_t[r, :l_s] = torch.tensor(seq[:l_s], dtype=torch.long, device=dev)
                         mask_t[r, :l_s] = 1
 
@@ -1227,10 +1263,11 @@ class NeuralNumericMentionEncoder:
                     z_full_clause = out_s["z_full"].float()     # (B, 2*V_p)
 
                     for r in range(b_n):
-                        mpos = slot_bounds_all[start + r]
+                        mpos = sub_bounds_all[start + r]
                         if not mpos:
                             continue
                         seq_len = int(mask_t[r].sum().item())
+                        seq_list = sub_seqs_all[start + r][:seq_len]
                         slot_rows: list[tuple[np.ndarray, np.ndarray]] = []
                         if len(mpos) == 1:
                             v = z_full_clause[r]
@@ -1244,11 +1281,26 @@ class NeuralNumericMentionEncoder:
                                 prev_m = mpos[s_i - 1] if s_i > 0 else 1
                                 next_m = mpos[s_i + 1] if s_i + 1 < len(mpos) else max(seq_len - 1, 1)
                                 lo = max(1, prev_m, mp - 6)
-                                hi = min(max(seq_len - 1, 2), next_m, mp + 4)
-                                if hi > lo:
-                                    sub_act = act_tok[r, lo:hi]
-                                    sub_ga = g_aff[r, lo:hi]
-                                    sub_gn = g_neg[r, lo:hi]
+                                for pos_j in range(mp - 1, lo - 1, -1):
+                                    if pos_j < len(seq_list) and seq_list[pos_j] in sep_tok_ids:
+                                        lo = pos_j + 1
+                                        break
+                                hi_lim = min(max(seq_len - 1, 2), next_m, mp + 4)
+                                hi = mp
+                                for pos_j in range(mp, hi_lim):
+                                    if pos_j < len(seq_list) and seq_list[pos_j] in sep_tok_ids:
+                                        break
+                                    hi = pos_j + 1
+                                if mp > lo:
+                                    w_lo, w_hi = lo, min(hi, mp + 2)
+                                    if mp < len(seq_list) and seq_list[mp] in sep_tok_ids:
+                                        w_hi = mp
+                                else:
+                                    w_lo, w_hi = lo, hi
+                                if w_hi > w_lo:
+                                    sub_act = act_tok[r, w_lo:w_hi]
+                                    sub_ga = g_aff[r, w_lo:w_hi]
+                                    sub_gn = g_neg[r, w_lo:w_hi]
                                     za = (sub_ga * sub_act).max(dim=0).values
                                     zn = (sub_gn * sub_act).max(dim=0).values
                                     v = torch.cat([za, zn], dim=-1)
@@ -1261,22 +1313,32 @@ class NeuralNumericMentionEncoder:
                                 v_np = (v / nrm).cpu().numpy()
                                 nz = np.where(v_np > 1e-4)[0]
                                 slot_rows.append((nz.astype(np.int32), v_np[nz].astype(np.float32)))
+                        sub_slot_rows[start + r] = slot_rows
 
-                        indptr = np.zeros(len(slot_rows) + 1, dtype=np.int32)
-                        tot = 0
-                        for k_i, (ix, _) in enumerate(slot_rows):
-                            tot += int(ix.size)
-                            indptr[k_i + 1] = tot
-                        if tot > 0:
-                            indices = np.concatenate([ix for ix, _ in slot_rows]).astype(np.int32)
-                            data = np.concatenate([vl for _, vl in slot_rows]).astype(np.float32)
-                            results[start + r] = sp_sparse.csr_matrix(
-                                (data, indices, indptr), shape=(len(slot_rows), full_dim), dtype=np.float32
-                            )
-                        else:
-                            results[start + r] = sp_sparse.csr_matrix(
-                                (len(slot_rows), full_dim), dtype=np.float32
-                            )
+            results: list[sp_sparse.csr_matrix] = [
+                sp_sparse.csr_matrix((0, full_dim), dtype=np.float32) for _ in range(len(missing_templates))
+            ]
+            for t_idx, (s0, s1) in enumerate(tpl_sub_spans):
+                slot_rows_t: list[tuple[np.ndarray, np.ndarray]] = []
+                for si in range(s0, s1):
+                    slot_rows_t.extend(sub_slot_rows[si])
+                if not slot_rows_t:
+                    continue
+                indptr = np.zeros(len(slot_rows_t) + 1, dtype=np.int32)
+                tot = 0
+                for k_i, (ix, _) in enumerate(slot_rows_t):
+                    tot += int(ix.size)
+                    indptr[k_i + 1] = tot
+                if tot > 0:
+                    indices = np.concatenate([ix for ix, _ in slot_rows_t]).astype(np.int32)
+                    data = np.concatenate([vl for _, vl in slot_rows_t]).astype(np.float32)
+                    results[t_idx] = sp_sparse.csr_matrix(
+                        (data, indices, indptr), shape=(len(slot_rows_t), full_dim), dtype=np.float32
+                    )
+                else:
+                    results[t_idx] = sp_sparse.csr_matrix(
+                        (len(slot_rows_t), full_dim), dtype=np.float32
+                    )
                     del inp_t, mask_t, out_s, act_tok, g_aff, g_neg, z_full_clause
 
             if use_cuda:
@@ -1694,8 +1756,9 @@ def _fit_typed_spherical_kmeans_np(
     n_iter: int = 12,
     seed_stop_sim: float = 0.80,
     merge_sim: float = 0.72,
+    cannot_merge_pairs: set[tuple[int, int]] | None = None,
 ) -> _TypedCentroidSet:
-    """Deterministic, row-order-invariant spherical k-means with unit & scale vetoes at ALL stages.
+    """Deterministic, row-order-invariant spherical k-means with unit, scale & same-clause slot vetoes.
 
     Supports both dense float64 arrays and ``scipy.sparse.csr_matrix`` (Clinical SPLADE slots).
     """
@@ -1708,6 +1771,12 @@ def _fit_typed_spherical_kmeans_np(
             slog_meds=np.zeros(0, dtype=np.float64),
             slog_iqrs=np.zeros(0, dtype=np.float64),
         )
+
+    cm_pairs = cannot_merge_pairs if cannot_merge_pairs else set()
+    cm_adj: dict[int, set[int]] = {}
+    for a_i, b_i in cm_pairs:
+        cm_adj.setdefault(a_i, set()).add(b_i)
+        cm_adj.setdefault(b_i, set()).add(a_i)
 
     w = np.maximum(np.asarray(weights, dtype=np.float64), 1e-6)
     w_sqrt = np.sqrt(w)
@@ -1722,12 +1791,17 @@ def _fit_typed_spherical_kmeans_np(
     seed_fams: list[str] = [str(pool_fams[first_idx])]
     seed_meds: list[float] = [float(anchor_slog_meds[first_idx])]
     seed_iqrs: list[float] = [float(anchor_slog_iqrs[first_idx])]
+    seed_pool_idxs: list[int] = [first_idx]
 
     def _compat_sim_to_seed(si: int) -> np.ndarray:
         raw_s = np.asarray(pool_embs @ seed_embs[si], dtype=np.float64).ravel()
         c_fam, c_med, c_iqr = seed_fams[si], seed_meds[si], seed_iqrs[si]
+        s_pi = seed_pool_idxs[si]
+        blocked = cm_adj.get(s_pi)
         out = np.full(n_pool, -2.0, dtype=np.float64)
         for i in range(n_pool):
+            if blocked and i in blocked:
+                continue
             if _units_compatible(pool_fams[i], c_fam) and _scales_compatible(
                 anchor_slog_meds[i], anchor_slog_iqrs[i], c_med, c_iqr, min_tol=2.5, iqr_mult=2.5
             ):
@@ -1739,7 +1813,7 @@ def _fit_typed_spherical_kmeans_np(
         uncovered = max_compat_sim < float(seed_stop_sim)
         if not np.any(uncovered):
             break
-        # Completely incompatible anchors (max_compat_sim == -2.0) get maximum distance priority!
+        # Completely incompatible / cannot-merge anchors get maximum distance priority!
         eff_dist = np.where(max_compat_sim < -1.5, 2.0, np.maximum(1.0 - max_compat_sim, 0.0))
         score = np.where(uncovered, eff_dist * w_sqrt, -1.0)
         if float(np.max(score)) <= 0.0:
@@ -1749,6 +1823,7 @@ def _fit_typed_spherical_kmeans_np(
         seed_fams.append(str(pool_fams[nxt]))
         seed_meds.append(float(anchor_slog_meds[nxt]))
         seed_iqrs.append(float(anchor_slog_iqrs[nxt]))
+        seed_pool_idxs.append(nxt)
         max_compat_sim = np.maximum(max_compat_sim, _compat_sim_to_seed(len(seed_embs) - 1))
 
     centroids = np.ascontiguousarray(np.stack(seed_embs, axis=0), dtype=np.float64)
@@ -1769,12 +1844,34 @@ def _fit_typed_spherical_kmeans_np(
                     compat[i, ci] = raw_sims[i, ci]
         return compat
 
-    # Stage 2: Constrained Lloyd iterations (unit & scale vetoes enforced every step!)
-    for _ in range(n_iter):
-        compat_sims = _compute_compat_sims()
+    def _assign_with_cannot_merge(compat_sims: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         best_c = np.argmax(np.round(compat_sims, 12), axis=1)
         best_s = compat_sims[np.arange(n_pool), best_c]
         labels = np.where(best_s > -1.5, best_c, -1)
+        if cm_pairs and k_eff > 1:
+            # Deterministic conflict resolution: keep higher-affinity anchor in contested cluster,
+            # route the other distinct same-clause slot to its best non-conflicting compatible cluster.
+            for a_i, b_i in sorted(cm_pairs):
+                la, lb = int(labels[a_i]), int(labels[b_i])
+                if la >= 0 and la == lb:
+                    sa, sb = float(compat_sims[a_i, la]), float(compat_sims[b_i, lb])
+                    # Prefer keeping the anchor with stronger margin over its runner-up
+                    ord_a = np.argsort(-np.round(compat_sims[a_i], 12), kind="mergesort")
+                    ord_b = np.argsort(-np.round(compat_sims[b_i], 12), kind="mergesort")
+                    alt_a = int(ord_a[1]) if len(ord_a) > 1 else -1
+                    alt_b = int(ord_b[1]) if len(ord_b) > 1 else -1
+                    marg_a = sa - (float(compat_sims[a_i, alt_a]) if alt_a >= 0 else -2.0)
+                    marg_b = sb - (float(compat_sims[b_i, alt_b]) if alt_b >= 0 else -2.0)
+                    if round(marg_a, 12) >= round(marg_b, 12):
+                        labels[b_i] = alt_b if (alt_b >= 0 and float(compat_sims[b_i, alt_b]) > -1.5) else -1
+                    else:
+                        labels[a_i] = alt_a if (alt_a >= 0 and float(compat_sims[a_i, alt_a]) > -1.5) else -1
+        return labels, best_s
+
+    # Stage 2: Constrained Lloyd iterations (unit, scale & same-clause slot vetoes enforced every step!)
+    for _ in range(n_iter):
+        compat_sims = _compute_compat_sims()
+        labels, best_s = _assign_with_cannot_merge(compat_sims)
 
         new_c = np.zeros_like(centroids)
         new_fams: list[str] = list(c_fams)
@@ -1810,18 +1907,17 @@ def _fit_typed_spherical_kmeans_np(
         centroids = new_c / np.maximum(norms[:, None], 1e-12)
         c_fams, c_meds, c_iqrs = new_fams, new_meds, new_iqrs
 
-    # Stage 3: Deterministic post-Lloyd merge of close, unit- & scale-compatible centroids
+    # Stage 3: Deterministic post-Lloyd merge of close, unit-, scale- & slot-compatible centroids
     if centroids.shape[0] > 1:
         compat_sims = _compute_compat_sims()
-        best_c = np.argmax(np.round(compat_sims, 12), axis=1)
-        best_s = compat_sims[np.arange(n_pool), best_c]
-        labels = np.where(best_s > -1.5, best_c, -1)
+        labels, _ = _assign_with_cannot_merge(compat_sims)
 
         c_list = [centroids[ci].copy() for ci in range(k_eff)]
         w_list = [max(float(np.sum(w[labels == ci])), 1e-6) for ci in range(k_eff)]
         f_list = list(c_fams)
         m_list = [float(x) for x in c_meds]
         q_list = [float(x) for x in c_iqrs]
+        mem_list = [set(np.where(labels == ci)[0].tolist()) for ci in range(k_eff)]
 
         while len(c_list) > 1:
             C_mat = np.stack(c_list, axis=0)
@@ -1833,7 +1929,14 @@ def _fit_typed_spherical_kmeans_np(
                     ok_s = _scales_compatible(
                         m_list[i], q_list[i], m_list[j], q_list[j], min_tol=1.5, iqr_mult=1.5
                     )
-                    if not (ok_u and ok_s):
+                    ok_cm = True
+                    if cm_pairs:
+                        for mi in mem_list[i]:
+                            adj_mi = cm_adj.get(mi)
+                            if adj_mi and (adj_mi & mem_list[j]):
+                                ok_cm = False
+                                break
+                    if not (ok_u and ok_s and ok_cm):
                         S_cc[i, j] = -2.0
                         S_cc[j, i] = -2.0
             flat_best = int(np.argmax(np.round(S_cc, 12)))
@@ -1846,11 +1949,12 @@ def _fit_typed_spherical_kmeans_np(
             merged /= max(float(np.linalg.norm(merged)), 1e-12)
             c_list[a] = merged
             w_list[a] = wa + wb
+            mem_list[a] = mem_list[a] | mem_list[b]
             if f_list[a] == "unknown" and f_list[b] != "unknown":
                 f_list[a] = f_list[b]
             m_list[a] = (wa * m_list[a] + wb * m_list[b]) / (wa + wb)
             q_list[a] = max(q_list[a], q_list[b])
-            del c_list[b], w_list[b], f_list[b], m_list[b], q_list[b]
+            del c_list[b], w_list[b], f_list[b], m_list[b], q_list[b], mem_list[b]
 
         centroids = np.ascontiguousarray(np.stack(c_list, axis=0), dtype=np.float64)
         c_fams = f_list
@@ -2196,6 +2300,50 @@ def fit_transform_fold_num_km(
             q25, q75 = np.percentile(sv, [25.0, 75.0])
             anchor_slog_iqrs[pi] = max(float(q75 - q25), 0.25)
 
+    # Identify distinct co-occurring same-clause slots on tr (Astra §5.2):
+    # Two different slots inside the same clause template represent distinct measurements unless
+    # their paired tr values on shared (patient, day) observations are near-duplicate repeats.
+    tpl_to_pool: dict[str, list[int]] = {}
+    for pi, (tpl_s, _slot_s, _fam_s) in enumerate(pool_anchors):
+        tpl_to_pool.setdefault(tpl_s, []).append(pi)
+    cannot_merge_pairs: set[tuple[int, int]] = set()
+    multi_tpls = [pis for pis in tpl_to_pool.values() if len(pis) >= 2]
+    if multi_tpls:
+        oid_to_pi = {oid: pi for pi, oid in enumerate(pool_orig_ids)}
+        # Map (pool_idx, patient_id, note_day) -> value strictly on tr
+        pd_vals: dict[int, dict[tuple[int, float], float]] = {}
+        for p_v, aid_v, d_v, val_v in zip(
+            tr_set.patient_ids.tolist(),
+            tr_set.anchor_ids.tolist(),
+            tr_set.note_days.tolist(),
+            tr_set.values.tolist(),
+        ):
+            pi_m = oid_to_pi.get(aid_v)
+            if pi_m is not None and math.isfinite(val_v):
+                pd_vals.setdefault(pi_m, {})[(p_v, d_v)] = float(val_v)
+        for pis in multi_tpls:
+            for idx_a in range(len(pis)):
+                for idx_b in range(idx_a + 1, len(pis)):
+                    pa, pb = pis[idx_a], pis[idx_b]
+                    if pool_anchors[pa][1] == pool_anchors[pb][1]:
+                        continue
+                    ma, mb = pd_vals.get(pa, {}), pd_vals.get(pb, {})
+                    shared_keys = [k for k in ma if k in mb]
+                    is_repeat = False
+                    if len(shared_keys) >= 4:
+                        va_arr = np.asarray([ma[k] for k in shared_keys], dtype=np.float64)
+                        vb_arr = np.asarray([mb[k] for k in shared_keys], dtype=np.float64)
+                        sd_a, sd_b = float(np.std(va_arr)), float(np.std(vb_arr))
+                        if sd_a > 1e-12 and sd_b > 1e-12:
+                            corr_ab = abs(float(np.corrcoef(va_arr, vb_arr)[0, 1]))
+                            med_diff = float(np.median(np.abs(va_arr - vb_arr)))
+                            if corr_ab >= 0.98 and med_diff <= 0.05 * max(sd_a, sd_b):
+                                is_repeat = True
+                        elif float(np.max(np.abs(va_arr - vb_arr))) <= 1e-9:
+                            is_repeat = True
+                    if not is_repeat:
+                        cannot_merge_pairs.add((min(pa, pb), max(pa, pb)))
+
     k_num = min(int(max_clusters), pool_embs.shape[0])
     tcent = _fit_typed_spherical_kmeans_np(
         pool_embs,
@@ -2207,6 +2355,7 @@ def fit_transform_fold_num_km(
         n_iter=n_iter,
         seed_stop_sim=max(float(sim_threshold), 0.80),
         merge_sim=max(float(sim_threshold), 0.72),
+        cannot_merge_pairs=cannot_merge_pairs,
     )
     if tcent.embs.shape[0] == 0:
         return empty

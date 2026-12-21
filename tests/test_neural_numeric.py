@@ -553,3 +553,80 @@ def test_v34_unit_parser_audit_regressions() -> None:
     # 6. Embedded 'Pre-index day -90' header must NOT be parsed as a clinical numeric measurement (§6.1)
     _, v_day, _ = extract_masked_clause_mentions_with_units("Pre-index day -90 | Hgb 11.2 g/dL")
     assert v_day == pytest.approx((11.2,)), f"Embedded Pre-index day leaked into numeric values: {v_day}"
+
+
+def test_v35_audit_probe9_month_compound_units_and_cadence_headers() -> None:
+    """Astra V3.5 Audit §7.1: exact month regex, compound unit guard, and non-destructive header stripping."""
+    from oci.swarm_pipeline.unified_v3 import _strip_embedded_cadence_text
+
+    # 1. Words starting with month prefixes ("Marker", "Marrow", "Septum", "Decubitus") must NOT be eaten as dates
+    for txt, exp_val, exp_fam in (
+        ("Marker 20 pg/mL", 2e-9, "mass_conc"),
+        ("Marrow 10 %", 10.0, "percent"),
+        ("Septum 12 mm", 1.2, "length"),
+        ("Decubitus 15 cm", 15.0, "length"),
+        ("Platelets 135 x 10^9 per L", 135000.0, "count_per_vol"),
+    ):
+        for z in (
+            canonicalize_note_units_text(_strip_embedded_cadence_text(txt)),
+            _strip_embedded_cadence_text(canonicalize_note_units_text(txt)),
+        ):
+            ms = parse_patient_numeric_mentions(PatientHistory(notes=(PatientNote(-1.0, "x", z),)))
+            assert len(ms) == 1 and ms[0].unit_family == exp_fam and ms[0].value == pytest.approx(exp_val)
+
+    # 2. Compound units ("500 ng/mL/hr", "Dose 2 mg/kg/day", "Size 2 cm2") must NOT be truncated into base units
+    for txt, exp_val in (("500 ng/mL/hr", 500.0), ("Dose 2 mg/kg/day", 2.0), ("Size 2 cm2", 2.0)):
+        z = canonicalize_note_units_text(txt)
+        ms = parse_patient_numeric_mentions(PatientHistory(notes=(PatientNote(-1.0, "x", z),)))
+        assert len(ms) == 1 and ms[0].unit_family == "unknown" and ms[0].value == pytest.approx(exp_val)
+    ms_plain = parse_patient_numeric_mentions(
+        PatientHistory(notes=(PatientNote(-1.0, "x", canonicalize_note_units_text("500 ng/mL")),))
+    )
+    assert len(ms_plain) == 1 and ms_plain[0].unit_family == "mass_conc" and ms_plain[0].value == pytest.approx(5e-5)
+
+    # 3. Non-destructive cadence stripping preserves clinical prose while removing timestamps/dates
+    for txt, expected_sub in (
+        ("Patient 68-year-old male, stage 3 disease", "68-year-old"),
+        ("Patient 2+ edema", "2+ edema"),
+    ):
+        assert expected_sub in _strip_embedded_cadence_text(txt)
+    z_mg = canonicalize_note_units_text(_strip_embedded_cadence_text("Patient 7.2 mg/dL on day 3"))
+    ms_mg = parse_patient_numeric_mentions(PatientHistory(notes=(PatientNote(-1.0, "x", z_mg),)))
+    assert len(ms_mg) == 1 and ms_mg[0].unit_family == "mass_conc" and ms_mg[0].value == pytest.approx(0.0072)
+    for ts_txt in ("Visit 3/22/2024 at 15:40", "Note 2024-05-13T12:10:04Z", "Last seen on 01/05/2026."):
+        z_ts = canonicalize_note_units_text(_strip_embedded_cadence_text(ts_txt))
+        ms_ts = parse_patient_numeric_mentions(PatientHistory(notes=(PatientNote(-1.0, "x", z_ts),)))
+        assert ms_ts == [], f"Timestamp leaked numeric values from {ts_txt!r}: {ms_ts}"
+
+
+def test_v35_audit_probe8_same_clause_distinct_slots_anti_merge() -> None:
+    """Astra V3.5 Audit §5.2: independent same-unit same-clause slots never merge despite high cosine."""
+    g = np.arange(8) * 5 + 20
+    x, y = np.repeat(g, 8), np.tile(g, 8)
+    h = tuple(
+        PatientHistory(notes=(PatientNote(-2.0, "clinic", f"AST {a} U/L, ALT {b} U/L"),))
+        for a, b in zip(x, y)
+    )
+    st = FactualStudy(
+        "pair_syn", "continuous", "longitudinal_text_only",
+        np.tile([0, 1], 32).astype(np.int8), np.zeros(64), 64, histories_ctx=h, histories_q=h,
+    )
+
+    def _high_sim_two_slot_enc(templates: list[str]) -> list[np.ndarray]:
+        # Intentionally assign cosine = 0.88 (> merge_sim=0.72 and > seed_stop_sim=0.80) between slot 0 & slot 1!
+        v0 = np.array([0.97, 0.243, 0.0], dtype=np.float32)
+        v1 = np.array([0.74, 0.673, 0.0], dtype=np.float32)
+        v0 /= np.linalg.norm(v0)
+        v1 /= np.linalg.norm(v1)
+        out = []
+        for tpl in templates:
+            n_s = tpl.count("[MASK]")
+            out.append(np.stack([v0 if s == 0 else v1 for s in range(n_s)], axis=0))
+        return out
+
+    enc = NeuralNumericMentionEncoder(encode_fn=_high_sim_two_slot_enc, encode_fn_id="high_sim_v1", use_global_cache=False)
+    cache = enc.prepare_study_cache(st)
+    res = fit_transform_fold_num_km(cache.ctx, cache.query, np.arange(56), np.arange(56, 64), sim_threshold=0.70)
+    assert res.n_clusters_kept == 2, f"Same-clause distinct slots merged: {res.cluster_labels}"
+    corrs = [[abs(float(np.corrcoef(res.Z_q[:, c], t)[0, 1])) for t in (x, y)] for c in range(res.Z_q.shape[1])]
+    assert max(c[0] for c in corrs) > 0.99 and max(c[1] for c in corrs) > 0.99
