@@ -1169,7 +1169,8 @@ class NeuralNumericMentionEncoder:
             local_files_only=True,
         )
         words = [str(t) for t in vocab_meta.get("vocab_terms", ())]
-        self._cached_vocab_terms = tuple(f"aff:{w}" for w in words) + tuple(f"neg:{w}" for w in words)
+        ch_names = [str(c) for c in splade_cfg.get("channels", ["aff", "neg"])]
+        self._cached_vocab_terms = tuple(f"{ch}:{w}" for ch in ch_names for w in words)
         t_load = time.perf_counter() - t_load0
 
         cls_id = int(tok.cls_token_id)
@@ -1259,8 +1260,9 @@ class NeuralNumericMentionEncoder:
 
                     act_tok = out_s["act_tok"].float()          # (B, L, V_p)
                     g_aff = out_s["g_aff"].float()              # (B, L, 1)
-                    g_neg = 1.0 - g_aff
-                    z_full_clause = out_s["z_full"].float()     # (B, 2*V_p)
+                    g_neg = out_s["g_neg"].float() if "g_neg" in out_s else (1.0 - g_aff)
+                    g_unc = out_s["g_unc"].float() if "g_unc" in out_s else None
+                    z_full_clause = out_s["z_full"].float()     # (B, C*V_p)
 
                     for r in range(b_n):
                         mpos = sub_bounds_all[start + r]
@@ -1303,7 +1305,12 @@ class NeuralNumericMentionEncoder:
                                     sub_gn = g_neg[r, w_lo:w_hi]
                                     za = (sub_ga * sub_act).max(dim=0).values
                                     zn = (sub_gn * sub_act).max(dim=0).values
-                                    v = torch.cat([za, zn], dim=-1)
+                                    if g_unc is not None:
+                                        sub_gu = g_unc[r, w_lo:w_hi]
+                                        zu = (sub_gu * sub_act).max(dim=0).values
+                                        v = torch.cat([za, zn, zu], dim=-1)
+                                    else:
+                                        v = torch.cat([za, zn], dim=-1)
                                     if float(torch.linalg.vector_norm(v).item()) < 0.05:
                                         v = z_full_clause[r]
                                 else:

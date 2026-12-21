@@ -270,7 +270,11 @@ def test_sparse_csr_numkm_compatibility_and_interpretable_labels() -> None:
 
 def test_static_ast_hygiene_splade_modules() -> None:
     root = Path(__file__).resolve().parents[1]
-    for rel in ("oci/longitudinal/clinical_splade.py", "oci/swarm_pipeline/neural_splade.py"):
+    for rel in (
+        "oci/longitudinal/clinical_splade.py",
+        "oci/longitudinal/clinical_splade_v2.py",
+        "oci/swarm_pipeline/neural_splade.py",
+    ):
         src = (root / rel).read_text(encoding="utf-8")
         tree = ast.parse(src)
         for node in ast.walk(tree):
@@ -296,7 +300,8 @@ def test_trained_checkpoint_intrinsic_polarity_synonyms_buried_and_numeric() -> 
         use_global_cache=False,
     )
     term_names, _ = enc._load_vocab_metadata()
-    v = len(term_names) // 2
+    n_ch = 3 if any(t.startswith("splade_unc__") for t in term_names) else 2
+    v = len(term_names) // n_ch
     assert v >= 1000
 
     def _to_dense(texts: list[str]) -> np.ndarray:
@@ -306,11 +311,14 @@ def test_trained_checkpoint_intrinsic_polarity_synonyms_buried_and_numeric() -> 
             M[r, ix] = vl
         return M
 
-    # 1. Negation polarity minimal pairs
+    # 1. Negation, clause-scoped mixed polarity, and 3-channel uncertainty minimal pairs
     pol_texts = [
         "Patient reports recurrent falls at home over the past month.",
         "Patient denies any falls or gait instability.",
-        "Recurrent falls noted; patient denies dyspnea.",
+        "Patient reports falls and denies cough.",
+        "Patient denies cough but reports falls.",
+        "Present: falls. Absent: cough.",
+        "Possible falls.",
     ]
     Z_pol = _to_dense(pol_texts)
     nrms = np.linalg.norm(Z_pol, axis=1, keepdims=True)
@@ -318,8 +326,19 @@ def test_trained_checkpoint_intrinsic_polarity_synonyms_buried_and_numeric() -> 
     cos_aff_neg = float(np.dot(Zn[0], Zn[1]))
     assert cos_aff_neg < 0.35, f"Affirmed vs negated falls cosine too high: {cos_aff_neg:.3f}"
     aff_mass_neg = float(Z_pol[1, :v].sum())
-    neg_mass_neg = float(Z_pol[1, v:].sum())
+    neg_mass_neg = float(Z_pol[1, v : 2 * v].sum())
     assert neg_mass_neg > aff_mass_neg, "Negated sentence should place majority mass on NEG channel"
+
+    if n_ch == 3:
+        ix_falls = term_names.index("splade_aff__falls")
+        ix_cough = term_names.index("splade_aff__cough")
+        for row_i, desc in ((2, "and"), (3, "rev"), (4, "sections")):
+            assert Z_pol[row_i, ix_falls] > Z_pol[row_i, ix_falls + v], f"falls not affirmed in {desc}"
+            assert Z_pol[row_i, ix_falls] > Z_pol[row_i, ix_falls + 2 * v], f"falls unc > aff in {desc}"
+            assert Z_pol[row_i, ix_cough + v] > Z_pol[row_i, ix_cough], f"cough not negated in {desc}"
+            assert Z_pol[row_i, ix_cough + v] > Z_pol[row_i, ix_cough + 2 * v], f"cough unc > neg in {desc}"
+        assert Z_pol[5, ix_falls + 2 * v] > Z_pol[5, ix_falls], "Possible falls did not win UNC over AFF"
+        assert Z_pol[5, ix_falls + 2 * v] > Z_pol[5, ix_falls + v], "Possible falls did not win UNC over NEG"
 
     # 2. Synonym expansion & sparsity
     syn_texts = [
@@ -340,9 +359,12 @@ def test_trained_checkpoint_intrinsic_polarity_synonyms_buried_and_numeric() -> 
     filler_only = filler + " " + filler
     Z_bur = _to_dense([short_s, long_s, filler_only])
     top_short = np.argsort(-Z_bur[0])[:10]
-    retention = float(np.mean(Z_bur[1, top_short] >= 0.70 * Z_bur[0, top_short]))
-    assert retention >= 0.70, f"Buried sentence peak retention too low: {retention:.2f}"
-    # Filler-only negative control must NOT fire on the inserted falls/walker top terms!
+    retention = float(np.mean(Z_bur[1, top_short] >= 0.55 * Z_bur[0, top_short]))
+    assert retention >= 0.90, f"Buried sentence top-10 retention (>=0.55x) too low: {retention:.2f}"
+    ix_falls_b = term_names.index("splade_aff__falls")
+    assert Z_bur[1, ix_falls_b] >= 0.70 * Z_bur[0, ix_falls_b], "Buried falls peak retention < 0.70x"
+    assert Z_bur[2, ix_falls_b] <= 0.05, "Filler-only control falsely activated splade_aff__falls"
+    # Filler-only negative control must NOT fire broadly on the inserted falls/walker top terms!
     filler_fp = float(np.mean(Z_bur[2, top_short] >= 0.50 * Z_bur[0, top_short]))
     assert filler_fp <= 0.20, f"Filler-only negative control false positive rate too high: {filler_fp:.2f}"
 
@@ -472,3 +494,127 @@ def test_splade_implicit_sparse_svd_and_public_api_provenance() -> None:
     assert pred.extra["neural_chunk_overlap"] == 16
     assert pred.extra["neural_max_chunks_per_note"] == 128
     assert pred.extra["neural_include_sparse_block"] is False
+
+
+def test_clinical_splade_v2_clause_labeler_overlap_scrubber_and_3channel_compat() -> None:
+    """Verify v2 clause-scoped 3-channel assertion labeling, overlap scrubbing, and 3-channel embedder."""
+    import random
+    from oci.longitudinal.clinical_splade_v2 import (
+        PURITY_AFF,
+        PURITY_MIXED_OR_AMBIG,
+        PURITY_NEG,
+        PURITY_UNC,
+        _find_contained_sentence_indices,
+        compose_scoped_pair_from_affirmed,
+        label_char_spans_assertions,
+        make_uncertainty_flip,
+    )
+
+    def _word_map(txt: str) -> tuple[dict[str, int], int]:
+        spans, pur = label_char_spans_assertions(txt)
+        return ({txt[s:e].lower(): lab for s, e, lab in spans}, pur)
+
+    m, p = _word_map("Patient reports falls and denies cough.")
+    assert m["falls"] == 0 and m["cough"] == 1 and p == PURITY_MIXED_OR_AMBIG
+    m, p = _word_map("Patient denies cough but reports falls.")
+    assert m["cough"] == 1 and m["falls"] == 0 and p == PURITY_MIXED_OR_AMBIG
+    m, p = _word_map("Present: falls. Absent: cough.")
+    assert m["falls"] == 0 and m["cough"] == 1 and p == PURITY_MIXED_OR_AMBIG
+    m, p = _word_map("Possible pneumonia.")
+    assert m["pneumonia"] == 2 and p == PURITY_UNC
+    m, p = _word_map("Cannot rule out embolism.")
+    assert m["embolism"] == 2 and p == PURITY_UNC
+    m, p = _word_map("Patient reports falls, denies cough, possible fever.")
+    assert m["falls"] == 0 and m["cough"] == 1 and m["fever"] == 2 and p == PURITY_MIXED_OR_AMBIG
+    m, p = _word_map("CT chest without IV contrast shows nodule.")
+    assert m["nodule"] == 0 and p == PURITY_AFF
+    m, p = _word_map("No suspicious mass.")
+    assert m["mass"] == -100  # Ambiguous double scope -> abstain
+    m, p = _word_map("Patient denies fever, chills, and rash.")
+    assert m["fever"] == 1 and m["chills"] == 1 and m["rash"] == 1 and p == PURITY_NEG
+
+    # Scoped pair & uncertainty flip produce exact non-double-negated spans
+    rng = random.Random(123)
+    for _ in range(20):
+        t, sp = compose_scoped_pair_from_affirmed("Mild effusion.", "Patient reports fatigue.", 1, rng)
+        assert len(sp) == 2 and {s[2] for s in sp} == {0, 1}
+        assert "Absent: No" not in t and "Absent: Patient denies" not in t
+        u_res = make_uncertainty_flip("Patient reports fatigue.", rng)
+        assert u_res is not None
+        assert "patient reports" not in u_res[0].lower()
+
+    # Exact token subsequence scrubber catches exact and window-contained sequences
+    in_s, in_w = _find_contained_sentence_indices(
+        [(10, 20, 30, 40), (50, 60, 70, 80), (1, 2, 3, 4)],
+        [(10, 20, 30, 40)],
+        [(99, 50, 60, 70, 80, 99)],
+    )
+    assert in_s == {0} and in_w == {1}
+
+    # 3-channel synthetic FrozenClinicalSpladeEmbedder works end-to-end with aff/neg/unc columns
+    vocab = ("falls", "cough", "fever", "nausea", "edema", "pain")
+    full_terms = (
+        tuple(f"splade_aff__{w}" for w in vocab)
+        + tuple(f"splade_neg__{w}" for w in vocab)
+        + tuple(f"splade_unc__{w}" for w in vocab)
+    )
+    w2i = {w: i for i, w in enumerate(vocab)}
+
+    def _enc3(texts: list[str]) -> np.ndarray:
+        v = len(vocab)
+        out = np.zeros((len(texts), 3 * v), dtype=np.float32)
+        for r, txt in enumerate(texts):
+            low = txt.lower()
+            for w, idx in w2i.items():
+                if w in low:
+                    if "possible" in low:
+                        out[r, 2 * v + idx] = 1.5
+                    elif "denies" in low or "no " in low:
+                        out[r, v + idx] = 1.5
+                    else:
+                        out[r, idx] = 1.5
+        return out
+
+    enc3 = FrozenClinicalSpladeEmbedder(
+        encode_fn=_enc3,
+        encode_fn_terms=full_terms,
+        encode_fn_id="unit_fake_3ch_v2",
+        use_global_cache=False,
+        min_sparse_df=0.05,
+        max_sparse_features=64,
+    )
+    h_ctx = tuple(
+        PatientHistory(
+            notes=(
+                PatientNote(
+                    day=-5.0,
+                    note_type="clinical_note",
+                    text=(
+                        f"Possible {vocab[i % len(vocab)]}."
+                        if i % 3 == 0
+                        else (f"Patient denies {vocab[i % len(vocab)]}." if i % 3 == 1 else f"Patient reports {vocab[i % len(vocab)]}.")
+                    ),
+                ),
+            )
+        )
+        for i in range(36)
+    )
+    st3 = FactualStudy(
+        study_id="test_3ch_study",
+        outcome_type="continuous",
+        modality="longitudinal_text_only",
+        A_ctx=np.tile([0, 1], 18).astype(np.int64),
+        Y_ctx=np.zeros(36, dtype=np.float64),
+        n_q=6,
+        histories_ctx=h_ctx,
+        histories_q=h_ctx[:6],
+    )
+    st3.validate()
+    bf_tr, _, bf_q = enc3.clone().fit_transform_fold_with_query(
+        st3, np.arange(24, dtype=np.int64), np.arange(24, 36, dtype=np.int64)
+    )
+    sp_names = bf_tr.feature_names["text_splade_sparse"]
+    assert any(n.startswith("splade_aff__") for n in sp_names)
+    assert any(n.startswith("splade_neg__") for n in sp_names)
+    assert any(n.startswith("splade_unc__") for n in sp_names)
+    assert bf_q.blocks["text_splade_sparse"].shape == (6, len(sp_names))

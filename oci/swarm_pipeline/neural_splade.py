@@ -60,7 +60,7 @@ from .neural_text import (
 )
 
 DEFAULT_CLINICAL_SPLADE_PATH = str(
-    Path(__file__).resolve().parents[2] / "artifacts" / "clinical_splade_biomedbert"
+    Path(__file__).resolve().parents[2] / "artifacts" / "clinical_splade_v2_biomedbert"
 )
 DEFAULT_SPLADE_SPARSE_BLOCK_NAME = "text_splade_sparse"
 
@@ -548,7 +548,17 @@ class FrozenClinicalSpladeEmbedder:
             return (), "missing_vocab"
         meta = json.loads(vp.read_text(encoding="utf-8"))
         words = list(meta["vocab_terms"])
-        full = tuple(f"splade_aff__{w}" for w in words) + tuple(f"splade_neg__{w}" for w in words)
+        cfg_p = Path(self.model_name_or_path) / "splade_config.json"
+        channels = ["aff", "neg"]
+        if cfg_p.exists():
+            try:
+                scfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+                ch_raw = scfg.get("channels")
+                if isinstance(ch_raw, list) and len(ch_raw) in (2, 3):
+                    channels = [str(c) for c in ch_raw]
+            except Exception:
+                pass
+        full = tuple(f"splade_{ch}__{w}" for ch in channels for w in words)
         sha = str(meta.get("vocab_sha256", "unknown"))
         self._term_names_cache, self._vocab_sha_cache = full, sha
         return full, sha

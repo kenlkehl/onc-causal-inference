@@ -663,8 +663,11 @@ class BiomedClinicalSpladeModel(nn.Module):
         pad_token_id: int = 0,
         mask_token_id: int = 4,
         dropout: float = 0.1,
+        n_channels: int = 2,
     ) -> None:
         super().__init__()
+        if int(n_channels) not in (2, 3):
+            raise ValueError(f"n_channels must be 2 or 3, got {n_channels}")
         self.bert = bert
         self.mlm_transform = mlm_transform
         self.register_buffer(
@@ -688,6 +691,7 @@ class BiomedClinicalSpladeModel(nn.Module):
         self.pad_token_id = int(pad_token_id)
         self.mask_token_id = int(mask_token_id)
         self.pruned_vocab_size = int(len(pruned_token_ids))
+        self.n_channels = int(n_channels)
 
     @classmethod
     def from_pretrained_base(
@@ -697,6 +701,7 @@ class BiomedClinicalSpladeModel(nn.Module):
         tokenizer: PreTrainedTokenizerBase,
         *,
         local_files_only: bool = True,
+        n_channels: int = 2,
     ) -> BiomedClinicalSpladeModel:
         base_mlm = BertForMaskedLM.from_pretrained(base_model, local_files_only=local_files_only)
         bert = base_mlm.bert
@@ -715,6 +720,7 @@ class BiomedClinicalSpladeModel(nn.Module):
             pad_token_id=int(tokenizer.pad_token_id or 0),
             mask_token_id=int(tokenizer.mask_token_id or 4),
             dropout=float(getattr(bert.config, "hidden_dropout_prob", 0.1)),
+            n_channels=int(n_channels),
         )
 
     def _content_mask(
@@ -760,21 +766,31 @@ class BiomedClinicalSpladeModel(nn.Module):
         act_tok = torch.log1p(F.relu(logits)) * cmask_f  # (B, L, V_p)
         pol_probs = F.softmax(pol_logits_tok, dim=-1)
         g_aff = pol_probs[..., 0:1]          # (B, L, 1)
-        g_neg = 1.0 - g_aff                  # (B, L, 1) negated + uncertain
-
-        z_aff = (g_aff * act_tok).max(dim=1).values  # (B, V_p)
-        z_neg = (g_neg * act_tok).max(dim=1).values  # (B, V_p)
-        z_full = torch.cat([z_aff, z_neg], dim=-1)   # (B, 2*V_p)
+        if self.n_channels == 3:
+            g_neg = pol_probs[..., 1:2]      # (B, L, 1) strictly negated
+            g_unc = pol_probs[..., 2:3]      # (B, L, 1) strictly uncertain / conditional
+            z_aff = (g_aff * act_tok).max(dim=1).values  # (B, V_p)
+            z_neg = (g_neg * act_tok).max(dim=1).values  # (B, V_p)
+            z_unc = (g_unc * act_tok).max(dim=1).values  # (B, V_p)
+            z_full = torch.cat([z_aff, z_neg, z_unc], dim=-1)  # (B, 3*V_p)
+        else:
+            g_neg = 1.0 - g_aff              # (B, L, 1) v1 legacy merged neg+unc
+            g_unc = None
+            z_aff = (g_aff * act_tok).max(dim=1).values  # (B, V_p)
+            z_neg = (g_neg * act_tok).max(dim=1).values  # (B, V_p)
+            z_unc = None
+            z_full = torch.cat([z_aff, z_neg], dim=-1)   # (B, 2*V_p)
 
         denom = cmask_f.sum(dim=1).clamp_min(1.0)
         pol_logits_sent = (pol_logits_tok * cmask_f).sum(dim=1) / denom  # (B, 3)
         h_mean = (hidden.float() * cmask_f).sum(dim=1) / denom           # (B, H)
 
-        return {
+        out_dict: dict[str, torch.Tensor] = {
             "hidden": hidden,
             "h_mean": h_mean,
             "act_tok": act_tok,
             "g_aff": g_aff,
+            "g_neg": g_neg,
             "z_aff": z_aff,
             "z_neg": z_neg,
             "z_full": z_full,
@@ -782,6 +798,10 @@ class BiomedClinicalSpladeModel(nn.Module):
             "pol_logits_sent": pol_logits_sent,
             "content_mask": cmask,
         }
+        if g_unc is not None and z_unc is not None:
+            out_dict["g_unc"] = g_unc
+            out_dict["z_unc"] = z_unc
+        return out_dict
 
     def compute_mlm_loss(
         self,
@@ -854,16 +874,18 @@ def save_clinical_splade_checkpoint(
 
     # 3. Immutable vocabulary + SPLADE metadata
     (out / "pruned_vocab.json").write_text(json.dumps(vocab_payload, indent=2), encoding="utf-8")
+    channels = ["aff", "neg", "unc"] if model.n_channels == 3 else ["aff", "neg"]
     splade_cfg = {
         "architecture": "BiomedClinicalSpladeModel",
-        "version": 1,
+        "version": 2 if model.n_channels == 3 else 1,
         "base_model": cfg.base_model,
         "teacher_model": cfg.teacher_model,
         "teacher_prompt_name": cfg.teacher_prompt_name,
-        "dual_channel": True,
-        "channels": ["aff", "neg"],
+        "dual_channel": model.n_channels == 2,
+        "n_channels": int(model.n_channels),
+        "channels": channels,
         "pruned_vocab_size": int(vocab_payload["vocab_size"]),
-        "total_sparse_dim": int(2 * int(vocab_payload["vocab_size"])),
+        "total_sparse_dim": int(model.n_channels * int(vocab_payload["vocab_size"])),
         "vocab_sha256": str(vocab_payload["vocab_sha256"]),
         "cls_token_id": int(model.cls_token_id),
         "sep_token_id": int(model.sep_token_id),
@@ -920,6 +942,7 @@ def load_clinical_splade_checkpoint(
     pol_sd = {k[len("polarity_head.") :]: v for k, v in head_sd.items() if k.startswith("polarity_head.")}
     mlm_transform.load_state_dict(mt_sd, strict=True)
 
+    n_ch = int(splade_cfg.get("n_channels", len(splade_cfg.get("channels", ["aff", "neg"]))))
     model = BiomedClinicalSpladeModel(
         bert=bert,
         mlm_transform=mlm_transform,
@@ -931,6 +954,7 @@ def load_clinical_splade_checkpoint(
         pad_token_id=int(splade_cfg["pad_token_id"]),
         mask_token_id=int(splade_cfg["mask_token_id"]),
         dropout=float(getattr(bert.config, "hidden_dropout_prob", 0.1)),
+        n_channels=n_ch,
     )
     model.polarity_head.load_state_dict(pol_sd, strict=True)
     if dtype is not None:
